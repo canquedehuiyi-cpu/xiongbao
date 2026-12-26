@@ -83,16 +83,23 @@ pub fn normalize_server(input: &str) -> Result<String, String> {
 }
 
 /// An address as a person types it: `bot.example.com` means `https://bot.example.com`, and a name of
-/// this very computer means plain `http`. Anything that names a scheme keeps it.
+/// this very computer means plain `http`. Anything that names a scheme keeps it. They are asked for
+/// the address they open in the browser, so a sign-in page, a conversation or an invitation link is
+/// what many paste: only the server it is on counts, and nothing of the rest is sent anywhere.
 pub fn complete_server(input: &str) -> Result<String, String> {
     let input = input.trim();
     if input.is_empty() {
         return Err("请输入服务器地址。".into());
     }
-    if input.contains("://") {
-        return normalize_server(input);
+    let (scheme, rest) = match input.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, input),
+    };
+    let input = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if let Some(scheme) = scheme {
+        return normalize_server(&format!("{scheme}://{input}"));
     }
-    let host = input.split(['/', ':']).next().unwrap_or_default();
+    let host = input.split(':').next().unwrap_or_default();
     let scheme = if matches!(host, "localhost" | "127.0.0.1") {
         "http"
     } else {
@@ -727,6 +734,14 @@ mod tests {
             ("127.0.0.1:4780", "http://127.0.0.1:4780"),
             // A scheme that was typed is kept: plain http on the person's own network still works.
             ("http://10.0.0.5:3000", "http://10.0.0.5:3000"),
+            // What the browser's address bar or an invitation holds: a page, of which only the server counts.
+            ("https://bot.example.com/sign", "https://bot.example.com"),
+            (
+                "bot.example.com/sign?invited=1#invitation=a/b",
+                "https://bot.example.com",
+            ),
+            ("https://bot.example.com?next=/x", "https://bot.example.com"),
+            ("localhost:4780/channel/1", "http://localhost:4780"),
         ] {
             assert_eq!(complete_server(typed).as_deref(), Ok(server));
         }

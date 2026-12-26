@@ -44,6 +44,11 @@ export type DeploymentCapabilities = {
    * paired. A server from before this field says nothing, and the page then promises neither.
    */
   employeesRunOn?: "cloud" | "device";
+  /**
+   * Where a person downloads the desktop app for another computer, when the operator set it
+   * (XIONGBAO_DEVICE_DOWNLOAD_URL). Absent, the page says to ask an administrator.
+   */
+  deviceDownloadUrl?: string;
   transcription?: boolean;
   voice?: boolean;
   /**
@@ -97,6 +102,7 @@ export function deploymentCapabilitiesQueryOptions() {
         localEvaluation?: boolean;
         edition?: string;
         employeesRunOn?: string;
+        deviceDownloadUrl?: string | null;
         transcription?: boolean;
         voice?: boolean;
         chatServerComputerTools?: boolean;
@@ -114,6 +120,10 @@ export function deploymentCapabilitiesQueryOptions() {
         ...(typeof body.memory === "boolean" ? { memory: body.memory } : {}),
         ...(body.employeesRunOn === "cloud" || body.employeesRunOn === "device"
           ? { employeesRunOn: body.employeesRunOn }
+          : {}),
+        // Drawn as a link, so only a web address is one.
+        ...(/^https?:\/\//.test(body.deviceDownloadUrl ?? "")
+          ? { deviceDownloadUrl: body.deviceDownloadUrl as string }
           : {}),
       };
     },

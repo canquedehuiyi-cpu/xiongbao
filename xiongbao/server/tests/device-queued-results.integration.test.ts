@@ -11,7 +11,7 @@ import { personSeat } from "../src/computer/computer-key";
 import { createComputerGateway } from "../src/computer/gateway";
 import { createRunnerTransport } from "../src/computer/runner-transport";
 import { createDatabase } from "../src/db/client";
-import { threadRuns, threads, workItems } from "../src/db/schema";
+import { threadRuns, threads, users, workItems } from "../src/db/schema";
 import {
   createDeviceChannel,
   type DispatchTarget,
@@ -27,6 +27,7 @@ import {
   queuedResultRunId,
   queuedResultText,
 } from "../src/devices/queued-results";
+import { createDeviceStore } from "../src/devices/store";
 import { configureConsentGate } from "../src/legal/gate";
 import { runAsTenant } from "../src/tenant/context";
 import { withWorkSignIn } from "../src/tenant/sign-in-frame";
@@ -446,6 +447,71 @@ test("a refused action and a non-command action read as what they are", () => {
   expect(long).toContain("（已截断）");
   expect(long.length).toBeLessThan(2000);
   expect(long.split("```")).toHaveLength(3);
+});
+
+test("a removed computer never carries out what waited for it, and the conversation is told so at once", async () => {
+  const asked = await conversation("removed");
+  const target = { tenantId: asked.tenant, deviceId: "laptop" };
+  await runAsTenant(asked.tenant, () =>
+    database.insert(users).values({
+      id: asked.tenant,
+      email: `${asked.tenant}@example.test`,
+      name: "Owner",
+    }),
+  );
+  const { channel, results } = deployment();
+  const announced: Promise<number>[] = [];
+  const store = createDeviceStore(database, {
+    onRevoked: (revoked) => {
+      channel.revoke(revoked);
+      announced.push(results.announce(revoked));
+    },
+  });
+  const pair = async () => {
+    const { code } = await store.mintPairCode(asked.tenant, asked.tenant);
+    const paired = await store.redeemPairCode({
+      code,
+      deviceId: target.deviceId,
+      name: "旧电脑",
+      platform: "win32",
+    });
+    if (!paired) throw new Error("The computer was not paired.");
+    return paired.device.id;
+  };
+  const gateway = gatewayFor(channel, target);
+
+  // Paired again without being removed: it is the same computer, and what waits for it still counts.
+  await pair();
+  await runCommand(gateway, asked, "echo kept");
+  const id = await pair();
+  expect(await queue.pending(target)).toBe(1);
+
+  // Somebody else's press removes nothing and gives up nothing.
+  expect(await store.remove("somebody-else", id)).toBe(false);
+  expect(await queue.pending(target)).toBe(1);
+
+  expect(await store.remove(asked.tenant, id)).toBe(true);
+  expect(await queue.pending(target)).toBe(0);
+  await Promise.all(announced);
+  const said = notices(await messagesOf(asked.tenant, asked.threadId));
+  expect(said).toHaveLength(1);
+  expect(String(said[0]?.content)).toContain("echo kept");
+  expect(String(said[0]?.content)).toContain("电脑就被移除了");
+  expect(String(said[0]?.content)).toContain("没有执行");
+
+  // Asked for in the same moment, and so written down after the removal: nothing on this server did
+  // that before, but an older one left such rows behind.
+  await runCommand(gateway, asked, "echo late");
+  expect(await queue.pending(target)).toBe(1);
+  await pair();
+  const back = machine(channel, target, { ok: true, output: {} });
+  back.attach();
+  await channel.flush(target);
+  await settle(100);
+  expect(back.frames.filter((frame) => frame.type === "action")).toEqual([]);
+  expect(await queue.pending(target)).toBe(0);
+  // Nothing about it is uncertain, so the computer takes new work.
+  expect(await queue.uncertain(target)).toBe(0);
 });
 
 test("another tenant never sees the result, and a conversation that is not the asker's is never written", async () => {

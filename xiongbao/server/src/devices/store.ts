@@ -12,6 +12,7 @@ import {
 import type { QuotaService } from "../quota/limits";
 import { accessNotRevoked, isAccessRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
+import { dropWaiting } from "./queue";
 
 /**
  * Devices and the pairing that admits one (ticket 016).
@@ -423,26 +424,31 @@ export function createDeviceStore(
             });
           if (!code) return null;
           // A refusal rolls the code claim back too. Re-pairing an existing id consumes no new seat.
-          if (quota) {
+          if (quota)
             await transaction.execute(
               sql`select pg_advisory_xact_lock(hashtextextended(${`quota:${code.tenantId}`}, 0))`,
             );
-            const [existing] = await transaction
-              .select({ id: registeredDevices.id })
-              .from(registeredDevices)
-              .where(
-                and(
-                  eq(registeredDevices.tenantId, code.tenantId),
-                  eq(registeredDevices.deviceId, input.deviceId),
-                ),
-              )
-              .limit(1);
-            if (!existing)
-              await quota.assertCapacityWithin(
-                transaction,
-                code.tenantId,
-                "devices",
-              );
+          const [existing] = await transaction
+            .select({ id: registeredDevices.id })
+            .from(registeredDevices)
+            .where(
+              and(
+                eq(registeredDevices.tenantId, code.tenantId),
+                eq(registeredDevices.deviceId, input.deviceId),
+              ),
+            )
+            .limit(1);
+          if (!existing) {
+            await quota?.assertCapacityWithin(
+              transaction,
+              code.tenantId,
+              "devices",
+            );
+            // Nothing asked of it before it was removed is carried out now that it is back.
+            await dropWaiting(transaction, {
+              tenantId: code.tenantId,
+              deviceId: input.deviceId,
+            });
           }
           /*
            * Spent or expired codes are refused the same way and for the same reason: a code that reads
@@ -650,19 +656,24 @@ export function createDeviceStore(
     },
 
     async remove(tenantId, id) {
-      const [removed] = await runAsTenant(tenantId, () =>
-        database
-          .delete(registeredDevices)
-          .where(
-            and(
-              eq(registeredDevices.tenantId, tenantId),
-              eq(registeredDevices.id, id),
-            ),
-          )
-          .returning({
-            id: registeredDevices.id,
-            deviceId: registeredDevices.deviceId,
-          }),
+      const removed = await runAsTenant(tenantId, () =>
+        database.transaction(async (transaction) => {
+          const [device] = await transaction
+            .delete(registeredDevices)
+            .where(
+              and(
+                eq(registeredDevices.tenantId, tenantId),
+                eq(registeredDevices.id, id),
+              ),
+            )
+            .returning({ deviceId: registeredDevices.deviceId });
+          if (device)
+            await dropWaiting(transaction, {
+              tenantId,
+              deviceId: device.deviceId,
+            });
+          return device;
+        }),
       );
       if (removed) revoke({ tenantId, deviceId: removed.deviceId });
       return Boolean(removed);

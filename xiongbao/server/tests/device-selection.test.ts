@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import {
   isOwnersMachineTool,
   LOCAL_TOOL_NAMES,
@@ -309,9 +309,20 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
     devices: () => PersonDevice[],
     connected: Set<string>,
     now?: () => number,
+    /** Since when each machine has been there without a gap; the others, while they are, always. */
+    since: Record<string, number | null> = {},
   ) {
     return createPersonDeviceSelector({
       ...(now ? { now } : {}),
+      presence: ({ deviceId }) => {
+        const there =
+          connected.has(deviceId) ||
+          devices().some((each) => each.deviceId === deviceId && each.online);
+        const from = deviceId in since ? since[deviceId] : there ? 0 : null;
+        return typeof from === "number"
+          ? { since: from, last: now?.() ?? Date.now() }
+          : null;
+      },
       ownerOf: async (botId) => (botId.startsWith("bot-") ? TENANT : null),
       devicesOf: async (tenantId) => (tenantId === TENANT ? devices() : []),
       isReachable: ({ deviceId }) => connected.has(deviceId),
@@ -355,20 +366,25 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
     expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
   });
 
+  const at = (day: number, minutes = 0) =>
+    Date.UTC(2026, 11, day) + minutes * 60_000;
+
   test("a computer connected because the old one was away is the one in use, also when the old one is back first", async () => {
-    const day = (date: number) => Date.UTC(2026, 11, date);
-    let time = day(20);
+    let time = at(20);
     let devices = [machine("old", 1)];
     const connected = new Set(["old"]);
+    const since: Record<string, number | null> = { old: at(1) };
     const selector = person(
       () => devices,
       connected,
       () => time,
+      since,
     );
     expect((await selector.forBot("bot-1")).deviceId).toBe("old");
     // Days later the person has a new computer and connects it from the card. Before the coworker
     // acts, somebody switches the old one on.
-    time = day(26) + 5_000;
+    time = at(26, 2);
+    since.old = at(26, 1);
     devices = [machine("old", 1), machine("new", 26)];
     connected.add("new");
     expect(selector.among(TENANT, devices)?.deviceId).toBe("new");
@@ -378,21 +394,299 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
     expect((await selector.forBot("bot-1")).deviceId).toBe("new");
   });
 
-  test("pairing another computer does not take work off the one being used this minute", async () => {
-    const paired = Date.UTC(2026, 11, 26);
-    let time = paired - 10_000;
-    let devices = [machine("desktop", 1)];
-    const connected = new Set(["desktop"]);
+  test("the new computer is used at once while the old one's dead line still looks open", async () => {
+    let time = at(25, 24 * 60 - 2);
+    let devices = [machine("old", 1)];
+    const connected = new Set(["old"]);
+    const since: Record<string, number | null> = { old: at(1) };
     const selector = person(
       () => devices,
       connected,
       () => time,
+      since,
     );
-    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
-    time = paired + 10_000;
-    devices = [machine("laptop", 26), machine("desktop", 1)];
-    connected.add("laptop");
-    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
+    expect((await selector.forBot("bot-1")).deviceId).toBe("old");
+    // Its lid was closed: not heard from for a minute, though its socket has not been given up yet.
+    time = at(26, 1);
+    since.old = null;
+    devices = [machine("new", 26), machine("old", 1, false)];
+    connected.add("new");
+    expect((await selector.forBot("bot-1")).deviceId).toBe("new");
+  });
+
+  test("pairing another computer does not take work off one that is there, however long it had nothing to do", async () => {
+    for (const idleMinutes of [0.3, 5, 3 * 24 * 60]) {
+      let time = at(26, -idleMinutes);
+      let devices = [machine("desktop", 1)];
+      const connected = new Set(["desktop"]);
+      const selector = person(
+        () => devices,
+        connected,
+        () => time,
+        { desktop: at(1) },
+      );
+      expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
+      time = at(26, 1);
+      devices = [machine("laptop", 26), machine("desktop", 1)];
+      connected.add("laptop");
+      expect(selector.among(TENANT, devices)?.deviceId).toBe("desktop");
+      expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
+      // Its line drops and is back within the minute: it was there all along.
+      connected.delete("desktop");
+      expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
+      connected.add("desktop");
+      expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
+    }
+  });
+
+  /**
+   * The real channel, on a clock of its own: machines that beat every 20 seconds while they are on,
+   * and a socket that stays open when a lid is closed on it.
+   */
+  const desk = () => {
+    let time = at(26);
+    setSystemTime(time);
+    const channel = createDeviceChannel();
+    const paired = new Map<string, number>();
+    const on = new Set<string>();
+    const target = (deviceId: string) => ({ tenantId: TENANT, deviceId });
+    const list = (): PersonDevice[] =>
+      [...paired].map(([deviceId, pairedAt]) => ({
+        deviceId,
+        online: channel.presence(target(deviceId)) !== null,
+        pairedAt: new Date(pairedAt),
+      }));
+    const selector = createPersonDeviceSelector({
+      ownerOf: async () => TENANT,
+      devicesOf: async () => list(),
+      isReachable: (each) => channel.isReachable(each),
+      presence: (each) => channel.presence(each),
+    });
+    return {
+      selector,
+      switchOn: (deviceId: string) => {
+        on.add(deviceId);
+        channel.attach(target(deviceId), { send: () => undefined });
+      },
+      switchOff: (deviceId: string) => {
+        on.delete(deviceId);
+        channel.detach(channel.connectionOf(target(deviceId)) as string);
+      },
+      closeLid: (deviceId: string) => on.delete(deviceId),
+      pair: (deviceId: string) => paired.set(deviceId, time),
+      remove: (deviceId: string) => paired.delete(deviceId),
+      wait: (seconds: number) => {
+        for (const until = time + seconds * 1000; time < until; ) {
+          time = Math.min(until, time + 20_000);
+          setSystemTime(time);
+          for (const deviceId of on) channel.heard(target(deviceId));
+        }
+      },
+      act: async () => {
+        const { deviceId } = await selector.forBot("bot-1");
+        // Whoever only reads is told the same.
+        expect(selector.among(TENANT, list())?.deviceId).toBe(deviceId);
+        return deviceId;
+      },
+    };
+  };
+
+  test("asked to connect a computer because the old one is off, the person connects a new one: it is used in whatever order the two come up", async () => {
+    try {
+      for (const oldIsBack of ["before", "after", "never"]) {
+        const { act, pair, selector, switchOff, switchOn, wait } = desk();
+        pair("old");
+        switchOn("old");
+        expect(await act()).toBe("old");
+        switchOff("old");
+        wait(24 * 60 * 60);
+        // The card is put in front of them, and they go and install the client on the new one.
+        selector.askedToConnect(TENANT);
+        wait(120);
+        if (oldIsBack === "before") switchOn("old");
+        wait(300);
+        pair("new");
+        switchOn("new");
+        if (oldIsBack === "after") {
+          wait(3);
+          switchOn("old");
+        }
+        wait(5);
+        expect(await act()).toBe("new");
+        wait(600);
+        expect(await act()).toBe("new");
+      }
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("once work has gone on with the old computer, having been asked before does not move it to one paired later", async () => {
+    try {
+      const { act, pair, selector, switchOff, switchOn, wait } = desk();
+      pair("old");
+      switchOn("old");
+      expect(await act()).toBe("old");
+      switchOff("old");
+      wait(600);
+      selector.askedToConnect(TENANT);
+      wait(30);
+      // They switched the old one on instead.
+      switchOn("old");
+      wait(30);
+      expect(await act()).toBe("old");
+      wait(300);
+      pair("laptop");
+      switchOn("laptop");
+      wait(5);
+      expect(await act()).toBe("old");
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("being asked while the line was only down for a moment is no absence", async () => {
+    try {
+      const { act, pair, selector, switchOff, switchOn, wait } = desk();
+      pair("old");
+      switchOn("old");
+      expect(await act()).toBe("old");
+      wait(300);
+      switchOff("old");
+      wait(5);
+      selector.askedToConnect(TENANT);
+      wait(5);
+      switchOn("old");
+      wait(300);
+      pair("laptop");
+      switchOn("laptop");
+      wait(5);
+      expect(await act()).toBe("old");
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("a call into the old computer's dead line does not hold the work there", async () => {
+    try {
+      for (const woken of [false, true]) {
+        const { act, closeLid, pair, switchOn, wait } = desk();
+        pair("old");
+        switchOn("old");
+        expect(await act()).toBe("old");
+        wait(1800);
+        closeLid("old");
+        wait(20);
+        pair("new");
+        switchOn("new");
+        wait(5);
+        // Heard from 25 seconds ago, its socket still open: nothing tells it apart from one that is there.
+        expect(await act()).toBe("old");
+        wait(woken ? 600 : 45);
+        if (woken) switchOn("old");
+        expect(await act()).toBe("new");
+      }
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("with several paired, a live one comes before one whose lid was closed; alone, a silent one is still named", async () => {
+    try {
+      const { act, closeLid, pair, switchOff, switchOn, wait } = desk();
+      pair("desktop");
+      wait(60);
+      pair("laptop");
+      switchOn("desktop");
+      switchOn("laptop");
+      closeLid("laptop");
+      wait(80);
+      expect(await act()).toBe("desktop");
+      switchOff("desktop");
+      wait(80);
+      expect(await act()).toBe("laptop");
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("the computer the person chose is used, whoever was used before, and stays chosen while it is away", async () => {
+    try {
+      const { act, pair, selector, switchOff, switchOn, wait } = desk();
+      pair("old");
+      switchOn("old");
+      expect(await act()).toBe("old");
+      switchOff("old");
+      wait(600);
+      selector.askedToConnect(TENANT);
+      wait(60);
+      // Back first, and another conversation's coworker has worked on it by the time the new one is paired.
+      switchOn("old");
+      wait(60);
+      expect(await act()).toBe("old");
+      wait(60);
+      pair("new");
+      switchOn("new");
+      wait(5);
+      selector.use({ tenantId: TENANT, deviceId: "new" });
+      expect(await act()).toBe("new");
+      // Asleep: the work does not turn up on the old one, which is on all along.
+      switchOff("new");
+      wait(3600);
+      expect(await act()).toBe("new");
+      switchOn("new");
+      wait(5);
+      expect(await act()).toBe("new");
+      // Until they say otherwise.
+      selector.use({ tenantId: TENANT, deviceId: "old" });
+      expect(await act()).toBe("old");
+      wait(3600);
+      expect(await act()).toBe("old");
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("a chosen computer that was away gives way to one connected since, and to any once it is removed", async () => {
+    try {
+      const { act, pair, remove, selector, switchOff, switchOn, wait } = desk();
+      pair("first");
+      switchOn("first");
+      selector.use({ tenantId: TENANT, deviceId: "first" });
+      expect(await act()).toBe("first");
+      switchOff("first");
+      wait(600);
+      pair("second");
+      switchOn("second");
+      wait(5);
+      expect(await act()).toBe("second");
+      selector.use({ tenantId: TENANT, deviceId: "second" });
+      switchOn("first");
+      switchOff("second");
+      wait(600);
+      expect(await act()).toBe("second");
+      remove("second");
+      expect(await act()).toBe("first");
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("a computer paired before the one in use was last worked on does not take over when it wakes up", async () => {
+    let time = at(26, 10);
+    const devices = [machine("old", 1), machine("new", 26)];
+    const connected = new Set(["old"]);
+    // Back since after the new one was paired; the new one has been shut down meanwhile.
+    const selector = person(
+      () => devices,
+      connected,
+      () => time,
+      { old: at(26, 5) },
+    );
+    expect((await selector.forBot("bot-1")).deviceId).toBe("old");
+    time = at(26, 20);
+    connected.add("new");
+    expect((await selector.forBot("bot-1")).deviceId).toBe("old");
   });
 
   test("a connected machine comes before one only heard from; all away names the one heard from last", async () => {

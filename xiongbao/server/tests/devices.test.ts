@@ -12,6 +12,7 @@ import {
 } from "../src/db/schema";
 import { createDeviceChannel } from "../src/devices/channel";
 import { createDeviceRoutes, createRunnerRoutes } from "../src/devices/routes";
+import { createPersonDeviceSelector } from "../src/devices/selection";
 import { runnerMessage } from "../src/devices/socket";
 import { createDeviceStore } from "../src/devices/store";
 import { runAsTenant } from "../src/tenant/context";
@@ -470,6 +471,76 @@ test("a heartbeat over the socket marks the machine alive and is acknowledged", 
   expect(
     (await store.list(tenant)).find((row) => row.id === device.id)?.online,
   ).toBeTrue();
+});
+
+test("the person says which of their computers is used: their own, one that is there, and the list says which", async () => {
+  const [desk, lap] = [`${suite}-use-desk`, `${suite}-use-lap`];
+  const devices = createDeviceChannel();
+  const selector = createPersonDeviceSelector({
+    ownerOf: async () => tenant,
+    devicesOf: (id) => store.list(id),
+    isReachable: (target) => devices.isReachable(target),
+    presence: (target) => devices.presence(target),
+  });
+  const routes = (who: string) =>
+    createDeviceRoutes(
+      store,
+      actor(who),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      selector,
+    );
+  const first = (await pair(desk, "办公室")).device;
+  const second = (await pair(lap, "笔记本")).device;
+  for (const deviceId of [desk, lap]) {
+    devices.attach({ tenantId: tenant, deviceId }, { send: () => undefined });
+    await store.heartbeat(tenant, deviceId);
+  }
+  const used = async () =>
+    (
+      await call<{ devices: (DeviceRow & { inUse: boolean })[] }>(
+        routes(tenant),
+        "GET",
+        "/",
+      )
+    ).body.devices
+      .filter((device) => device.inUse)
+      .map((device) => device.name);
+  expect(await used()).toEqual(["笔记本"]);
+  // Somebody else's session cannot say it, nor learn that the computer exists.
+  expect((await call(routes(other), "POST", `/${first.id}/use`)).status).toBe(
+    404,
+  );
+  expect(await used()).toEqual(["笔记本"]);
+  expect((await call(routes(tenant), "POST", `/${first.id}/use`)).status).toBe(
+    204,
+  );
+  expect(await used()).toEqual(["办公室"]);
+  expect((await selector.forBot("bot")).deviceId).toBe(desk);
+  // One that has gone since the page was drawn is refused by name, and nothing changes.
+  await runAsTenant(tenant, () =>
+    database
+      .update(registeredDevices)
+      .set({ lastSeenAt: new Date(Date.now() - OFFLINE_AFTER_MS - 1_000) })
+      .where(eq(registeredDevices.id, second.id)),
+  );
+  const gone = await call<{ error: string }>(
+    routes(tenant),
+    "POST",
+    `/${second.id}/use`,
+  );
+  expect(gone.status).toBe(409);
+  expect(gone.body.error).toContain("「笔记本」刚刚断开了");
+  expect(await used()).toEqual(["办公室"]);
+  // A deployment where every task picks its own says nothing about one in use.
+  const plain = await call<{ devices: Record<string, unknown>[] }>(
+    mine,
+    "GET",
+    "/",
+  );
+  expect(plain.body.devices.some((device) => "inUse" in device)).toBeFalse();
 });
 
 test("an unknown frame is answered by name and rubbish is refused", async () => {

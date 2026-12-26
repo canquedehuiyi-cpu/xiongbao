@@ -80,8 +80,11 @@ export function connectScope(employeesRunOn) {
 export function describeConnect(answer) {
   if (answer.prompt) {
     const { account, server, employeesRunOn } = answer.prompt;
+    // 只有熊宝账号的人，邮箱是服务器编的占位（server/src/xiongbao-account/identity.ts），本人没见过。
     const who =
-      account.email && account.email !== account.name
+      account.email &&
+      account.email !== account.name &&
+      !account.email.endsWith("@account.xiongbao.invalid")
         ? `${account.name}（${account.email}）`
         : account.name;
     return {

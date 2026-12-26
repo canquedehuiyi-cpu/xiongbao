@@ -37,6 +37,12 @@ describe("offer_connect_computer", () => {
     expect(await tools({ devicesOf: one })).toEqual([]);
   });
 
+  test("and while the one they chose is away, though another is on: moving over is theirs to say", async () => {
+    // The composition root passes the machine in use alone; the other one does not count.
+    const inUse = async () => [{ online: false }];
+    expect(await tools({ devicesOf: inUse })).toHaveLength(1);
+  });
+
   test("is never put in front of somebody whose computer the Bot could not use", async () => {
     let read = 0;
     const devicesOf = async () => {
@@ -63,10 +69,18 @@ describe("offer_connect_computer", () => {
 
   test("tells the Bot what is on the card, and that nothing is reachable yet", async () => {
     let machines: { online: boolean }[] = [{ online: false }];
-    const [tool] = await tools({ devicesOf: async () => machines });
+    const asked: string[] = [];
+    const [tool] = await tools({
+      devicesOf: async () => machines,
+      onAsked: (tenantId) => asked.push(tenantId),
+    });
+    // Holding the tool asks nobody anything; showing the card does.
+    expect(asked).toEqual([]);
     expect(await tool?.execute({})).toContain("连接之前，不要说自己看得到");
+    expect(asked).toEqual(["owner"]);
     // Connected since the turn began.
     machines = [{ online: true }];
     expect(await tool?.execute({})).toContain("已经连接了电脑");
+    expect(asked).toEqual(["owner"]);
   });
 });

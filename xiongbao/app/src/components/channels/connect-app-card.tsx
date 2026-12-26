@@ -104,7 +104,7 @@ export function ConnectAppCard({
               : `${title} 已连接。再问一次，员工就能用它了。`}
           </p>
           {offer ? (
-            <Button onClick={offer} size="sm">
+            <Button onClick={() => offer()} size="sm">
               继续
             </Button>
           ) : null}

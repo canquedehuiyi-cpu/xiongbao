@@ -83,6 +83,7 @@ export function useCarryOn({
   blockedWhenAsked,
   waited = false,
   hold = false,
+  before,
   app,
   message,
 }: {
@@ -96,10 +97,20 @@ export function useCarryOn({
    * them. Continue is offered instead, for them to press.
    */
   hold?: boolean;
+  /**
+   * What has to be settled before the message goes out. If it fails nothing is sent, `error` says why
+   * and Continue is offered. It is given what `offer` was pressed with, nothing when the card carries
+   * on by itself.
+   */
+  before?: (picked?: string) => Promise<void>;
   app: string;
   /** What is sent instead of {@link carryOnMessage}, for something that is not an app. */
   message?: string;
-}): { carried: boolean; offer: (() => void) | null } {
+}): {
+  carried: boolean;
+  offer: ((picked?: string) => void) | null;
+  error: Error | null;
+} {
   const ask = useConversation()?.ask;
   const sawBlocked = useRef(false);
   // Only re-renders this card once it has sent, so `carried` is read again.
@@ -113,23 +124,53 @@ export function useCarryOn({
   const can = Boolean(ask && toolCallId && place?.latest && ready === true);
   const itself = can && !hold;
 
+  const [error, setError] = useState<Error | null>(null);
   const send = () => {
     if (!ask || !toolCallId || !markCarriedOn(toolCallId)) return;
     ask(message ?? carryOnMessage(app));
     rerender((count) => count + 1);
   };
+  const settling = useRef(false);
+  /** Whether this card, as it is drawn now, may still speak: gone or moved on from, it may not. */
+  const may = useRef(false);
+  useEffect(() => {
+    may.current = can;
+    return () => {
+      may.current = false;
+    };
+  }, [can]);
+  const go = async (picked?: string) => {
+    if (!before) return send();
+    if (!can || settling.current || carried) return;
+    settling.current = true;
+    setError(null);
+    try {
+      await before(picked);
+      if (may.current) sendRef.current();
+    } catch (failed) {
+      setError(failed as Error);
+    } finally {
+      settling.current = false;
+    }
+  };
   const sendRef = useRef(send);
   sendRef.current = send;
+  const goRef = useRef(go);
+  goRef.current = go;
 
   useEffect(() => {
-    if (itself && (sawBlocked.current || waited)) sendRef.current();
+    if (itself && (sawBlocked.current || waited)) void goRef.current();
   }, [itself, waited]);
 
   return {
     carried,
     offer:
-      can && !carried && blockedWhenAsked && (hold || !sawBlocked.current)
-        ? send
+      can &&
+      !carried &&
+      blockedWhenAsked &&
+      (hold || error !== null || !sawBlocked.current)
+        ? (picked) => void go(picked)
         : null,
+    error,
   };
 }
