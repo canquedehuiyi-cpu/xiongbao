@@ -109,7 +109,7 @@ const SAME: NonNullable<DirectoryClaim["decision"]> = {
 /** 打开成员页，名单由 `answer` 现给；写请求连同内容记下来，由 `reply` 回答。 */
 async function openPeople(
   answer: () => { claims: DirectoryClaim[]; more?: boolean },
-  reply: () => Response = () => Response.json({ ok: true }),
+  reply: () => Response | Promise<Response> = () => Response.json({ ok: true }),
 ) {
   const { container } = await renderAt("/settings/team/people", "team-admin", {
     reads: { [PATH]: () => Response.json({ more: false, ...answer() }) },
@@ -214,6 +214,11 @@ describe("成员页 › 目录认不出的人", () => {
         ],
         [{ account: { admin: true } }, /这个账号是管理员/],
         [{ directory: { active: false } }, /会马上停用/],
+        // 目录里也停用着，就不说会重新启用。
+        [
+          { directory: { active: false }, account: { revokedBy: "directory" } },
+          /会马上停用/,
+        ],
         [{ account: { revokedBy: "directory" } }, /会重新启用它/],
         [
           { account: { revokedBy: "administrator" } },
@@ -273,6 +278,73 @@ describe("成员页 › 目录认不出的人", () => {
   );
 
   test(
+    "账号这边该看到的都列出来，每种停用说得不一样",
+    async () => {
+      const account = {
+        emailVerified: false,
+        admin: true,
+        companySignIns: [{ providerId: "okta", id: "old-1" }],
+        xiongbao: { name: "敏敏", since: "2026-12-20T02:00:00.000Z" },
+        formerIds: ["gone-1"],
+        stoppedUnnamed: true,
+      };
+      for (const [revokedBy, access] of [
+        ["directory", "被公司目录停用"],
+        ["administrator", "已移除"],
+        ["self", "本人已注销"],
+        ["xiongbao", "随熊宝账号停用"],
+      ] as const) {
+        const { user } = await openPeople(() => ({
+          claims: [claimWith({ account: { ...account, revokedBy } })],
+        }));
+        const dialog = await openDialog(user);
+        const facts = within(
+          dialog.getByRole("region", { name: "这里的账号" }),
+        );
+        for (const fact of [
+          access,
+          "管理员",
+          "zhou.min@example.com（没有验证过）",
+          "Okta：old-1",
+          "停用时目录没有给能用的编号、gone-1",
+        ])
+          facts.getByText(fact);
+        facts.getByText(/^敏敏（.*绑定）$/);
+        cleanup();
+        queryClient.clear();
+        globalThis.fetch = originalFetch;
+      }
+    },
+    TEST_MS,
+  );
+
+  test(
+    "正在保存的时候关不掉，保存好了才关",
+    async () => {
+      const answered = Promise.withResolvers<Response>();
+      const { user, writes } = await openPeople(
+        () => ({ claims: [claimWith()] }),
+        () => answered.promise,
+      );
+      const dialog = await openDialog(user);
+      await user.click(dialog.getByRole("button", { name: "是同一个人" }));
+      await user.click(dialog.getByRole("combobox", { name: "怎么核实的" }));
+      await user.click(
+        await screen().findByRole("option", { name: "当面核对过本人" }),
+      );
+      await user.type(dialog.getByLabelText("核实经过"), "看过工牌");
+      await user.click(save(dialog));
+      await dialog.findByRole("button", { name: "正在保存…" });
+      await user.keyboard("{Escape}");
+      expect(screen().queryByRole("dialog")).not.toBeNull();
+      answered.resolve(Response.json({ ok: true }));
+      await waitFor(() => expect(screen().queryByRole("dialog")).toBeNull());
+      expect(writes).toHaveLength(1);
+    },
+    TEST_MS,
+  );
+
+  test(
     "没有要留意的就不列；目录删掉的旧编号不再提醒",
     async () => {
       const { user } = await openPeople(() => ({
@@ -322,6 +394,7 @@ describe("成员页 › 目录认不出的人", () => {
             account: {
               companySignIns: [{ providerId: "okta", id: "dir-77" }],
               olderSignIn: true,
+              xiongbao: { name: "敏敏", since: "2026-12-20T02:00:00.000Z" },
             },
           },
           /在所有设备上都会退出.*其他登录方式也会断开，不能再加回来。.*熊宝账号、聊天账号和外部账号，配对的电脑，还有手机上的通知，也都会断开，要由主人重新设置。$/,
@@ -407,12 +480,13 @@ describe("成员页 › 目录认不出的人", () => {
       let claims = [claimWith()];
       const { user } = await openPeople(() => ({ claims }));
       const dialog = await openDialog(user);
+      await user.type(dialog.getByLabelText("核实经过"), "看过工牌");
+      await user.click(dialog.getByRole("button", { name: "是同一个人" }));
+      expect(save(dialog).disabled).toBe(true);
       await user.click(dialog.getByRole("combobox", { name: "怎么核实的" }));
       await user.click(
         await screen().findByRole("option", { name: "当面核对过本人" }),
       );
-      await user.type(dialog.getByLabelText("核实经过"), "看过工牌");
-      await user.click(dialog.getByRole("button", { name: "是同一个人" }));
       expect(dialog.getByRole("status").textContent).toMatch(
         /姓名和分组以目录为准/,
       );
