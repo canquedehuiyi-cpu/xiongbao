@@ -490,8 +490,11 @@ export function blockedRound(
 ): { lastStep: string | null; voided?: true } | null {
   const at = history.findLastIndex((line) => !NOT_A_SEQUEL.has(line.kind));
   const ended = history[at];
+  const reason = ended?.detail?.reason;
+  // 停用、断开以前就说完了的一轮，照实记成说完了；卡一样停在这里。
+  if (ended?.kind === "run_ended" && reason === "account_cut")
+    return { lastStep: null, voided: true };
   if (ended?.kind !== "run_failed") return null;
-  const reason = ended.detail?.reason;
   if (reason === "reassigned" || reason === "superseded") return null;
   if (reason === "account_cut") return { lastStep: null, voided: true };
   /*

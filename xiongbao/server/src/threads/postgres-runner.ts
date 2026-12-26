@@ -890,7 +890,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       adoptedCard.getStore() === undefined &&
       !!carriedOn &&
       carriedOnAfterDenial();
-    // And so does every turn that carries another on, when the card says that its work is void.
+    // And every turn that carries another on leaves a group's card that says its work is void.
     const voidStays = adoptedCard.getStore() === undefined && !!carriedOn;
     /*
      * A thread id another tenant holds here is refused before anything else is asked: the parent's
@@ -1147,7 +1147,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     personChat = false,
     /** This turn carries another on: a card its denial ended stays failed (`carryOnRunnerCard`). */
     settledStays = false,
-    /** This turn carries another on: a card voided while it ended stays void, whatever it says. */
+    /** This turn carries another on: a group's card voided while it ended stays void (`keepVoidedOutside`). */
     voidStays = false,
     /** Whether a cut of the person's 熊宝 account since it was accepted ends it. */
     cutSince: () => Promise<boolean | undefined> = async () => false,
@@ -1381,11 +1381,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               ? { keepFailed: true }
               : {}),
             /*
-             * Its person was let back while this turn was ending, and the card was voided then: only when
-             * this turn's answer did not count (others in the group would read it, and their word on that
-             * was still owed). What the card says about the action that was done is all they are told.
+             * Its person was let back while this turn was ending, and a group's card was voided with the
+             * line this turn was to answer on. What the card says about the action that was done is then
+             * all they are told.
              */
-            ...(voidStays ? { keepVoided: true } : {}),
+            ...(voidStays ? { keepVoidedOutside: threadId } : {}),
             // A question this run left open parks the card it worked for.
             ...(cardRef !== runId ? { runId } : {}),
           });

@@ -1,14 +1,22 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import { from, mergeMap } from "rxjs";
+import { configureTurnArtifacts } from "../src/computer/turn-artifacts";
 import { runAsTenant } from "../src/tenant/context";
 import { withSignInFrame } from "../src/tenant/sign-in-frame";
 import { VOIDED_REASON } from "../src/tenant/voided";
 import {
   asking,
+  board,
+  COMPUTER,
   firing,
+  listingFiles,
+  parkedWait,
+  SaysAll,
   setUp,
   signInsOf,
   submitSignIn,
+  talks,
   tearDown,
   until,
   type World,
@@ -183,3 +191,65 @@ for (const by of ["管理员", "熊宝账号"] as const)
   }, 30_000);
 
 /** 接着做的一轮说到一半，5 秒一次的检查看见了：停不停、怎么记。 */
+
+/** 恢复由另一个服务进程处理：同一个数据库，那边不知道这边哪一轮已经说完。 */
+async function backFromAnotherProcess(tenantId: string) {
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `import { createDatabase } from "./src/db/client";
+       import { restoreTenant } from "./src/platform/store";
+       await restoreTenant(createDatabase(process.env.TEST_DATABASE_URL, { max: 2 }), process.argv.at(-1));
+       process.exit(0);`,
+      tenantId,
+    ],
+    { cwd: `${import.meta.dir}/..`, stderr: "pipe" },
+  );
+  const said = await new Response(child.stderr).text();
+  expect({ code: await child.exited, said }).toEqual({ code: 0, said: "" });
+}
+
+test("交还电脑以后接着做的一轮说完了、正在列文件，停用，由另一个进程恢复：回答在对话里，卡是待查收，不叫他重新交代", async () => {
+  const w = await world("mail");
+  const agent = new SaysAll({ agentId: w.bot });
+  w.agent.current = agent;
+  w.tools.current = [COMPUTER];
+  await talks(w);
+  const first = randomUUID();
+  await runAsTenant(w.id, () =>
+    board.opened({
+      tenantId: w.id,
+      title: "登录商城，把订单提交了",
+      source: "chat",
+      runRef: first,
+      executorAgentId: w.bot,
+      channelRef: `thread-${w.id}`,
+    }),
+  );
+  await parkedWait(w, { runId: first });
+  await board.finished({ tenantId: w.id, runRef: first });
+  w.handoff.status = "completed";
+  const files = listingFiles();
+  try {
+    const ticked = w.tick();
+    await files.listing;
+    await w.ban();
+    await backFromAnotherProcess(w.id);
+    files.release();
+    await ticked;
+    await Bun.sleep(300);
+    expect({
+      ran: agent.ran,
+      said: w.recorded.map((line) => line.text),
+      cards: await w.cards(),
+    }).toEqual({
+      ran: 1,
+      said: ["订单都提交了"],
+      cards: [{ status: "awaiting_review", why: null }],
+    });
+  } finally {
+    files.release();
+    configureTurnArtifacts(undefined);
+  }
+}, 40_000);

@@ -136,8 +136,11 @@ export type TaskProjector = {
      * turn only stopped for them again, or never ran. It stays as it is, filed away if they filed it.
      */
     keepFailed?: boolean;
-    /** A card that says its work is void (`VOIDED_WORDS`) stays as it is. */
-    keepVoided?: boolean;
+    /**
+     * A card that says its work is void (`VOIDED_WORDS`) stays as it is, unless it is this conversation's
+     * own (its `channel_ref`): there the turn's answer itself is what the person reads.
+     */
+    keepVoidedOutside?: string;
     /**
      * Not failed but void: its person's account was disabled while it waited or ran, and the card says
      * so (`VOIDED_REASON`). One nobody had begun is given back to the month's count.
@@ -692,9 +695,9 @@ export function createTaskProjector(
                 ? [sql`${tasks.status} in ('running', 'needs_action')`]
                 : []),
               ...(input.keepFailed ? [sql`${tasks.status} <> 'failed'`] : []),
-              ...(input.keepVoided
+              ...(input.keepVoidedOutside
                 ? [
-                    sql`not (${tasks.status} = 'failed' and coalesce(${tasks.lastError}, '') in ${[...VOIDED_WORDS]})`,
+                    sql`not (${tasks.status} = 'failed' and ${tasks.channelRef} is distinct from ${input.keepVoidedOutside} and coalesce(${tasks.lastError}, '') in ${[...VOIDED_WORDS]})`,
                   ]
                 : []),
               ...(input.pipelineRunId

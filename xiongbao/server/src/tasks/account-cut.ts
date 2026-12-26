@@ -65,7 +65,13 @@ export async function holdCards(
         onlyTask === undefined ? undefined : eq(tasks.id, onlyTask),
       ),
     )
-    .returning({ id: tasks.id, round: tasks.activeRunRef });
+    .returning({
+      id: tasks.id,
+      // 这一轮又接下了另一件活时，编号已经挪到那张卡上（`Delivery.accept`）；它收尾时，这张卡也要认得出是它。
+      round: sql<
+        string | null
+      >`coalesce("tasks"."active_run_ref", (select other.active_run_ref from tasks other where other.tenant_id = "tasks"."tenant_id" and other.thread_ref = "tasks"."thread_ref" and other.executor_agent_id = "tasks"."executor_agent_id" and other.active_run_ref is not null limit 1))`,
+    });
   for (const { id, round } of held) {
     const own = reasons?.get(id);
     if (own)

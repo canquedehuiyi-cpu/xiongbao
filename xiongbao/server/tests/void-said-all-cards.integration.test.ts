@@ -1,6 +1,9 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import type { BaseEvent, RunAgentInput } from "@ag-ui/client";
 import { eq } from "drizzle-orm";
+import { concatMap, defer, type Observable } from "rxjs";
+import { blockedRound } from "../../app/src/lib/tasks/delivery-chat";
 import { reopenStoppedApproval } from "../src/approvals/reopen";
 import { createApprovalResumeTick } from "../src/approvals/resume-sweep";
 import { createApprovalService } from "../src/approvals/service";
@@ -13,6 +16,7 @@ import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { heldSinceCut } from "../src/tasks/account-cut";
 import { createDelivery } from "../src/tasks/delivery";
+import { roundOnCard } from "../src/tasks/turn-cards";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { withSignInFrame } from "../src/tenant/sign-in-frame";
 import {
@@ -286,61 +290,106 @@ for (const mode of ["quick", "slow"] as const)
     }
   }, 30_000);
 
-test("普通对话：挂在跟的卡上的一轮说完了、正在列文件，停用又恢复：卡停着等本人，不叫下一轮从断点接着做", async () => {
-  const w = await world("mail");
-  const { id, bot } = w;
-  const threadId = `thread-${id}`;
-  await talks(w);
-  const delivery = createDelivery(database);
-  const first = randomUUID();
-  const card = (await board.opened({
-    tenantId: id,
-    title: "发报价",
-    source: "chat",
-    runRef: first,
-    executorAgentId: bot,
-    channelRef: threadId,
-  })) as string;
-  await delivery.accept(id, card, {
-    runId: first,
-    threadRef: threadId,
-    dueAt: null,
-    actor: `agent:${bot}`,
-  } as never);
-  await delivery.runEnded(id, card, { runId: first, failed: false });
-  const agent = new SaysAll({ agentId: bot });
-  const turn = createTurnRunner({
-    ...w.ports,
-    buildAgentFor: async () => agent,
-    toolsForTurn: async () => [COMPUTER],
-  });
-  const files = listingFiles();
-  try {
-    const ran = runAsTenant(id, () =>
-      turn({
-        ownerUserId: id,
-        routineId: "follow-up",
-        agentId: bot,
-        threadId,
-        instruction: "把订单提交了",
-        initiator: { kind: "person" },
-      } as never),
-    );
-    await files.listing;
-    await w.ban();
-    await w.back();
-    files.release();
-    await ran;
-    await Bun.sleep(300);
-    const handoff = await asPlatform(() =>
-      delivery.peekFailureHandoff(id, card),
-    );
-    expect(await runAsTenant(id, () => heldSinceCut(database, id, card))).toBe(
-      true,
-    );
-    expect(handoff).toBeNull();
-  } finally {
-    files.release();
-    configureTurnArtifacts(undefined);
+/** 说完以前先接下另一件活（`accept_task`）：这一轮的编号从原来的卡挪到新开的那一张上。 */
+class TakesOnAnother extends SaysAll {
+  constructor(
+    agentId: string,
+    private readonly takeOn: (runId: string) => Promise<unknown>,
+  ) {
+    super({ agentId });
   }
-}, 30_000);
+  override run(input: RunAgentInput): Observable<BaseEvent> {
+    return defer(() => this.takeOn(input.runId)).pipe(
+      concatMap(() => super.run(input)),
+    );
+  }
+}
+
+for (const another of [false, true])
+  test(`普通对话：挂在跟的卡上的一轮${another ? "又接下了另一件活，" : ""}说完了、正在列文件，停用又恢复：卡停着等本人，对话里也写已停下，不自己催、不叫下一轮从断点接着做`, async () => {
+    const w = await world("mail");
+    const { id, bot } = w;
+    const threadId = `thread-${id}`;
+    await talks(w);
+    const delivery = createDelivery(database);
+    const open = (title: string, runRef?: string) =>
+      board.opened({
+        tenantId: id,
+        title,
+        source: "chat",
+        ...(runRef ? { runRef } : {}),
+        executorAgentId: bot,
+        channelRef: threadId,
+      } as never) as Promise<string>;
+    const accept = (card: string, runId: string) =>
+      delivery.accept(id, card, {
+        runId,
+        threadRef: threadId,
+        dueAt: null,
+        actor: `agent:${bot}`,
+      } as never);
+    const first = randomUUID();
+    const cards = [await open("发报价", first)];
+    await accept(cards[0] as string, first);
+    await delivery.runEnded(id, cards[0] as string, {
+      runId: first,
+      failed: false,
+    });
+    const agent = another
+      ? new TakesOnAnother(bot, async (runId) => {
+          const card = await open("记到表里");
+          await accept(card, runId);
+          roundOnCard(runId, id, card);
+          cards.push(card);
+        })
+      : new SaysAll({ agentId: bot });
+    const turn = createTurnRunner({
+      ...w.ports,
+      buildAgentFor: async () => agent,
+      toolsForTurn: async () => [COMPUTER],
+    });
+    const files = listingFiles();
+    try {
+      const ran = runAsTenant(id, () =>
+        turn({
+          ownerUserId: id,
+          routineId: "follow-up",
+          agentId: bot,
+          threadId,
+          instruction: "把订单提交了",
+          initiator: { kind: "person" },
+        } as never),
+      );
+      await files.listing;
+      await w.ban();
+      await w.back();
+      files.release();
+      await ran;
+      await Bun.sleep(300);
+      expect(cards).toHaveLength(another ? 2 : 1);
+      for (const card of cards) {
+        const history = await runAsTenant(id, () =>
+          database
+            .select()
+            .from(taskEvents)
+            .where(eq(taskEvents.taskId, card))
+            .orderBy(taskEvents.createdAt),
+        );
+        expect({
+          // 停着的卡，检查交付的不催（`delivery-checker.ts`）。
+          held: await runAsTenant(id, () => heldSinceCut(database, id, card)),
+          shown: blockedRound(history as never),
+          handoff: await asPlatform(() =>
+            delivery.peekFailureHandoff(id, card),
+          ),
+        }).toEqual({
+          held: true,
+          shown: { lastStep: null, voided: true },
+          handoff: null,
+        });
+      }
+    } finally {
+      files.release();
+      configureTurnArtifacts(undefined);
+    }
+  }, 30_000);

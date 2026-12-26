@@ -340,6 +340,23 @@ describe("本轮结束，任务受阻", () => {
     // 停用前那一轮的失败交接还在流水里：最后成功的一步是那一轮的，不算在这里。
     const events = [...failedRound(), cut];
     expect(blockedRound(events)).toEqual({ lastStep: null, voided: true });
+    // 停用以前就说完了、停用时还在收尾的一轮记成说完了，卡一样停着，不能又显示「已接下」。
+    expect(
+      blockedRound([
+        ...events,
+        flow("progress", "2026-11-30T02:20:01.000Z", { runId: RUN }),
+        flow("run_ended", "2026-11-30T02:20:01.000Z", {
+          runId: RUN,
+          reason: "account_cut",
+        }),
+      ]),
+    ).toEqual({ lastStep: null, voided: true });
+    expect(
+      blockedRound([
+        ...events,
+        flow("run_ended", "2026-11-30T02:21:00.000Z", { runId: "run-9" }),
+      ]),
+    ).toBeNull();
     serve({ card: card({ lastError: VOIDED_REASON }), events });
     const view = withQueries(
       <DeliveryChatCard agentName="小周" event={accepted} />,
