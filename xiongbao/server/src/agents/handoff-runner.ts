@@ -27,7 +27,7 @@ import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { isEndpointRefusal } from "./endpoint";
 import { HANDOFF_KIND } from "./handoff";
 import { ThreadBusyError } from "./handoff-delivery";
-import { whyNotRun } from "./lifecycle";
+import { whyNotRun, workVoided } from "./lifecycle";
 
 /** What a hop carries, as `handoff.ts` wrote it. */
 export type HandoffWork = {
@@ -618,6 +618,19 @@ export function createHandoffRunner(options: {
                 },
               });
             } catch (error) {
+              // Void with the rest: its person's account was disabled while it ran. Nobody is told by a
+              // Bot, whose notice would be a turn of its own once they are back.
+              if (await workVoided(work.actorId)) {
+                ours.delete(item.key);
+                await notDelivered(
+                  report,
+                  work,
+                  item,
+                  VOIDED_REASON,
+                  startedAt,
+                );
+                return;
+              }
               const reason =
                 error instanceof Error
                   ? error.message
