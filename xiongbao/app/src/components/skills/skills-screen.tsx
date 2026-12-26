@@ -14,7 +14,6 @@ import {
 import { EditSkill } from "@/components/skills/edit-skill";
 import { NewSkill } from "@/components/skills/new-skill";
 import { SkillView, SkillViewLink } from "@/components/skills/skill-view";
-import { TranslateButton } from "@/components/translations/translate-button";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -134,7 +133,6 @@ export function SkillsScreen({
     skill.ownerUserId !== null && skill.ownerUserId === meId;
   const mine = visible.filter(isMine);
   const deployment = visible.filter((skill) => skill.ownerUserId === null);
-  const shownSkills = [...mine, ...deployment];
   const anyOwnOrDeployment = skills.some(
     (skill) => skill.ownerUserId === null || isMine(skill),
   );
@@ -271,12 +269,6 @@ export function SkillsScreen({
           <NoMatch onClear={() => onQuery("")} title="没有匹配的技能" />
         ) : (
           <>
-            <TranslateButton
-              also={shownSkills.map((skill) => skill.title)}
-              className="mt-4"
-              texts={shownSkills.map((skill) => skill.summary)}
-              what="这一页技能的名字和简介"
-            />
             <SkillGroup
               empty={
                 query.trim()

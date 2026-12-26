@@ -109,12 +109,7 @@ export type ApprovalInbox = {
        * Why it asked. A check-in task's approval (`source` "task") offers no standing rule;
        * 删除类（`destructive_tool`）和对外发送（`outbound_send`）底线问的也只能「允许一次」。
        */
-      policy?: {
-        behaviour?: string;
-        source: string;
-        reason: string;
-        closed?: boolean;
-      };
+      policy?: { behaviour?: string; source: string; reason: string };
     };
   }[];
   questions?: {

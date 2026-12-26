@@ -187,7 +187,7 @@ export const SERVER_CAPABILITIES = [
   groups: {},
 }));
 
-export const ENTERPRISE = {
+const ENTERPRISE = {
   capabilities: SERVER_CAPABILITIES,
   settings: {
     ssoRequired: false,

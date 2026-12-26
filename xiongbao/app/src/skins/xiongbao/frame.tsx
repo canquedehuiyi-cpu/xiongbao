@@ -26,10 +26,9 @@ import { WorkbenchRail } from "./rail";
  * 最左 68px 的入口栏，300px 的列表栏，右边是主区。主区照常画路由页面（`children`），更新横幅和自托管
  * 横幅在它顶上，和原来的外壳一样。
  *
- * 亮哪个入口跟着地址走（`railForPath`），刷新、直达链接都落到对的入口。点一下入口栏，列表栏和主区一起
- * 过去：「通讯录」「工作台」「我」落到各自的页面（组织架构 `/contacts`、工作台首页 `/workbench`、「我」页面
- * `/me`），「消息」回到刚才那段对话（`lastMessagePage`），没有就是首页的输入框。以前「消息」只切列表栏、
- * 主区不动，从设置里点它，右边还停在设置，看着像没点上（Feng 2026-12-26 实测）。
+ * 亮哪个入口跟着地址走（`railForPath`），刷新、直达链接都落到对的入口。点一下入口栏，列表栏先切过去，
+ * 主区不动，像微信那样；地址一变，入口又回到地址所属的那个。「通讯录」「工作台」「我」例外：它们直接落到
+ * 自己的页面（组织架构 `/contacts`、工作台首页 `/workbench`、「我」页面 `/me`）。
  *
  * 员工名片（右侧抽屉）挂在这里，盖在列表栏和主区的右边：任何地方用 `useEmployeeCard()` 拿到
  * `openEmployeeCard(agentId)` 打开它。地址一变它就收起，和入口栏的「先切过去」是同一个办法。
@@ -83,9 +82,6 @@ function visitsOf(history: object): Map<number, string> {
   return visits;
 }
 
-/** 最近一次停在「消息」入口里的地址（带查询串），点「消息」就回到这里。和 `visitedPaths` 一样按历史记。 */
-const lastMessagePage = new WeakMap<object, string>();
-
 export function WorkbenchFrame({ children }: { children: ReactNode }) {
   // 整个应用一条推送连接，开在名册保持最新的地方，和原来的侧栏一样。
   useChannelEvents();
@@ -104,7 +100,6 @@ export function WorkbenchFrame({ children }: { children: ReactNode }) {
     select: (state) =>
       (state.location.state as { __TSR_index?: number }).__TSR_index ?? 0,
   });
-  const href = useRouterState({ select: (state) => state.location.href });
   const markedCard = useRouterState({
     select: (state) => cardInState(state.location.state),
   });
@@ -120,10 +115,6 @@ export function WorkbenchFrame({ children }: { children: ReactNode }) {
   useEffect(() => {
     visitsOf(router.history).set(historyIndex, pathname);
   }, [router.history, historyIndex, pathname]);
-  useEffect(() => {
-    if (railForPath(pathname) === "msg")
-      lastMessagePage.set(router.history, href);
-  }, [router.history, pathname, href]);
   const [chosen, setChosen] = useState<Rail | null>(null);
   const [card, setCard] = useState<string | null>(null);
   // 地址一变（点链接、浏览器后退前进都算），点出来的临时入口就作废，回到地址所属的入口；名片也收起。
@@ -250,11 +241,6 @@ export function WorkbenchFrame({ children }: { children: ReactNode }) {
             if (next === "work") void navigate({ to: "/workbench" });
             // 手机上没有并排的列表栏，「消息」就是回到会话列表那一屏。
             if (next === "msg" && phone) void navigate({ to: "/" });
-            // 桌面上回到刚才那段对话；人已经在「消息」里时，主区就是对的，不动。
-            if (next === "msg" && !phone && railForPath(pathname) !== "msg")
-              void navigate({
-                href: lastMessagePage.get(router.history) ?? "/",
-              });
           }}
           rail={rail}
         />

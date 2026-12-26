@@ -10,10 +10,6 @@ import {
 } from "@tabler/icons-react";
 import { outcomeForPerson } from "@xiongbao/shared/approval-outcomes";
 import {
-  COMPUTER_ALREADY_CONNECTED,
-  OFFER_CONNECT_COMPUTER_TOOL,
-} from "@xiongbao/shared/connect-computer";
-import {
   readConnectPrompt,
   SHOW_APP_ACCESS_TOOL,
 } from "@xiongbao/shared/connect-prompt";
@@ -29,7 +25,6 @@ import {
   ownToolAttempt,
   readToolName,
 } from "@xiongbao/shared/tool-name";
-import { SEARCH_TOOLS } from "@xiongbao/shared/tool-search";
 import {
   useCallback,
   useContext,
@@ -198,8 +193,7 @@ function foldable(item: ToolItem, isDrawn: (name: string) => boolean): boolean {
    * registry cannot say so. Never folded — not even while its answer is still on the way, or the
    * card would land inside a group and then jump out of it.
    */
-  if (name === SHOW_APP_ACCESS_TOOL || name === OFFER_CONNECT_COMPUTER_TOOL)
-    return false;
+  if (name === SHOW_APP_ACCESS_TOOL) return false;
   // 招聘与组群的起草也画成一张等人确认的卡片，同样不折进「用了几个工具」，答复还没回来时也不折。
   if (isStaffingProposalTool(name)) return false;
   return !asksThePerson(item.result);
@@ -251,62 +245,16 @@ function asksThePerson(result: string | undefined): boolean {
   return readTeamBotConsent(body) !== null || readConnectPrompt(body) !== null;
 }
 
-/** The app a call draws a card for, or null when it draws none. */
-function cardApp(name: string, result: string | undefined): string | null {
-  if (result === undefined) return null;
-  const answer = asText(result);
-  // The one card for the person's computer, unless it was connected by then and nothing was asked.
-  if (name === OFFER_CONNECT_COMPUTER_TOOL)
-    return answer === COMPUTER_ALREADY_CONNECTED
-      ? null
-      : OFFER_CONNECT_COMPUTER_TOOL;
+/** The app a tool item draws a card for, or null when it draws none. */
+function cardApp(item: ToolItem): string | null {
+  if (item.result === undefined) return null;
+  const answer = asText(item.result);
   const prompt = answer.startsWith(REFUSAL_MARKER)
     ? readConnectPrompt(answer.slice(REFUSAL_MARKER.length).trim())
-    : name === SHOW_APP_ACCESS_TOOL
+    : item.toolCall.function.name === SHOW_APP_ACCESS_TOOL
       ? readConnectPrompt(answer)
       : null;
   return prompt?.serverId ?? null;
-}
-
-/** Whether a card a step draws is folded into the one its turn already drew for the same thing. */
-const foldsAway = (name: string): boolean =>
-  name === SHOW_APP_ACCESS_TOOL || name === OFFER_CONNECT_COMPUTER_TOOL;
-
-/** What a card a step drew asks the person for, or null when the step drew none that asks. */
-function askedFor(name: string, result: string): string | null {
-  const answer = asText(result);
-  const consent = answer.startsWith(REFUSAL_MARKER)
-    ? readTeamBotConsent(answer.slice(REFUSAL_MARKER.length).trim())
-    : null;
-  if (consent) return `consent:${consent.botId}:${consent.serverId}`;
-  // This one only says that the app is ready.
-  if (
-    name === SHOW_APP_ACCESS_TOOL &&
-    readConnectPrompt(answer)?.blocked === false
-  )
-    return null;
-  return cardApp(name, result);
-}
-
-/**
- * The call whose card is all a turn came to: it asked the person for one thing, and did nothing else.
- *
- * Beside it only what touches nothing: looking for a tool, calling one the Bot does not have, and asking
- * for the same thing again, which is drawn as the one card ({@link dropRepeatedAppCards}).
- */
-export function onlyAsked(
-  calls: readonly { id: string; name: string; result: string | undefined }[],
-): string | undefined {
-  let card: { id: string; asks: string } | undefined;
-  for (const { id, name, result } of calls) {
-    if (result === undefined) return undefined;
-    if (name === SEARCH_TOOLS || unofferedTool(result)) continue;
-    const asks = askedFor(name, result);
-    if (asks === null) return undefined;
-    if (card && (card.asks !== asks || !foldsAway(name))) return undefined;
-    card ??= { id, asks };
-  }
-  return card?.id;
 }
 
 /**
@@ -324,10 +272,10 @@ export function dropRepeatedAppCards(
   return items.filter((item) => {
     if (item.kind === "text" && item.role === "user") drawn.clear();
     if (item.kind !== "tool") return true;
-    const { name } = item.toolCall.function;
-    const app = cardApp(name, item.result);
+    const app = cardApp(item);
     if (app === null) return true;
-    const repeat = drawn.has(app) && foldsAway(name);
+    const repeat =
+      drawn.has(app) && item.toolCall.function.name === SHOW_APP_ACCESS_TOOL;
     drawn.add(app);
     return !repeat;
   });

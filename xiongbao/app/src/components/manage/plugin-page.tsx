@@ -10,7 +10,6 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import * as React from "react";
 import { useState } from "react";
 import { ASK_FIRST_TITLE } from "@/components/approvals/ask-first-copy";
-import { ReturnToConversation } from "@/components/channels/composer/return-to-conversation";
 import {
   PageEmpty,
   PageRows,
@@ -30,7 +29,6 @@ import {
   SettingsPart,
   SettingsSection,
 } from "@/components/settings/settings-section";
-import { TranslateButton } from "@/components/translations/translate-button";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -957,7 +955,6 @@ export function PluginPage({
         description={zh(entry?.summary ?? server?.summary ?? "") || undefined}
         title={title}
       >
-        <ReturnToConversation />
         {children}
       </PageShell>
     );
@@ -1006,7 +1003,7 @@ export function PluginPage({
               <ItemContent>
                 <ItemTitle>添加 {title}</ItemTitle>
                 <ItemDescription>
-                  连接它，你的员工就能用它的工具。员工可以马上用它，删除、发送、分享和发布之前会先问你。
+                  连接它，你的员工就能用它的工具。员工可以马上用它读取，改动任何东西之前会先问你。
                 </ItemDescription>
               </ItemContent>
               <ItemActions>
@@ -1729,15 +1726,6 @@ export function PluginPage({
           }
           title="工具"
         >
-          <TranslateButton
-            also={[server.title]}
-            texts={[
-              server.summary,
-              // The personal edition shows each tool in its own words, not its description.
-              ...(personal ? [] : listed.map((tool) => tool.description)),
-            ]}
-            what="这个应用和它的工具的说明"
-          />
           <SkippedToolsNotice
             names={server.skippedTools ?? []}
             serverId={personal ? key : undefined}

@@ -11,12 +11,10 @@ import {
 } from "@/components/ui/item";
 import type { SectionAudience } from "@/lib/settings/audience";
 import { clearTeamBotConsentsMutationOptions } from "@/lib/team-bots";
-import { queryClient } from "@/query-client";
 
 /**
  * A Bot someone shared with you uses its owner's connected apps unless you let it use yours on the
- * card it shows you. This forgets every one of those answers at once, so each such Bot asks again;
- * taking back one of them is in 「你已经给的授权」 on the same page.
+ * card it shows you. This forgets every one of those answers, so each such Bot asks again.
  *
  * On 审批与安全 rather than Connections because it is an answer to "may this Bot use my apps",
  * which is the question every other row there answers, not a connection of its own. Team edition
@@ -25,7 +23,7 @@ import { queryClient } from "@/query-client";
 const TEAM_EDITION: SectionAudience = { who: "everyone", edition: "team" };
 
 export function TeamBotConsents() {
-  const clear = useMutation(clearTeamBotConsentsMutationOptions(queryClient));
+  const clear = useMutation(clearTeamBotConsentsMutationOptions());
   return (
     <SettingsSection
       audience={TEAM_EDITION}
@@ -42,10 +40,10 @@ export function TeamBotConsents() {
         <Item size="sm">
           <ItemContent>
             <ItemTitle>你允许共享员工使用的应用</ItemTitle>
-            <ItemDescription className="line-clamp-none">
+            <ItemDescription>
               {clear.isSuccess
                 ? "已重置。每位共享员工都会重新问你。"
-                : "一次清除所有回答，让每位共享员工重新问你。只想收回一个应用的，在上面「你已经给的授权」里撤销。"}
+                : "清除所有回答，让每位共享员工重新问你。"}
             </ItemDescription>
           </ItemContent>
           <ItemActions>

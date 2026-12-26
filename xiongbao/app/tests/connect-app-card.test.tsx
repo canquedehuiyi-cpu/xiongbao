@@ -111,7 +111,6 @@ function mounted(
         status,
         headers: { "content-type": "application/json" },
       });
-    if (url.includes("/last-turn")) return json({ last: true });
     if (url.includes("/api/plugins/connections"))
       return json({
         connections: recorded
@@ -144,17 +143,14 @@ function mounted(
       const drawn = (
         <ConnectAppCard
           message="You have not connected your Notion account. Connect it and ask again."
-          place={{ toolCallId, latest: true, settled: true }}
+          place={{ toolCallId, latest: true }}
           serverId="srv_notion"
           title="Notion"
         />
       );
       const { asked } = options;
       return asked ? (
-        <ConversationProvider
-          ask={(text) => asked.push(text)}
-          turn={{ how: "well", threadId: "t-1", runId: "run-1" }}
-        >
+        <ConversationProvider ask={(text) => asked.push(text)}>
           {drawn}
         </ConversationProvider>
       ) : (
@@ -251,9 +247,7 @@ test("says where to type a key for an app that has no page to visit", async () =
   const link = await waitFor(() =>
     card.view.getByRole("link", { name: /Notion 的页面/ }),
   );
-  expect(link.getAttribute("href")).toBe(
-    "/settings/connections/apps/srv_notion",
-  );
+  expect(link.getAttribute("href")).toBe("/settings/connections/apps/srv_notion");
   // The blank tab claimed on the click is let go rather than left sitting on about:blank.
   expect(card.tabsClosed()).toBe(1);
 });

@@ -29,21 +29,18 @@ import {
   connectAppRefusal,
   SHOW_APP_ACCESS_TOOL,
 } from "@xiongbao/shared/connect-prompt";
-import { type ReactNode, useState } from "react";
+import type { ReactNode } from "react";
 import {
   AppAccessCard,
   AppAccessRequestCard,
-  goWithoutMessage,
   readAppAccessCard,
 } from "@/components/channels/app-access-card";
 import { ServerToolLine } from "@/components/channels/chat-transcript";
 import type { AppAccess } from "@/lib/app-access/queries";
-import type { TurnEnd } from "@/lib/channels/turn-end";
 import { ActiveBotProvider, useActiveBot } from "@/lib/copilot/active-bot";
-import { carryOnMessage, sawAsked } from "@/lib/copilot/carry-on";
+import { carryOnMessage } from "@/lib/copilot/carry-on";
 import { ConversationProvider } from "@/lib/copilot/conversation";
 import { REFUSAL_MARKER } from "@/lib/plugins/tool-result";
-import { forgetSession } from "@/lib/session-memory";
 import { writeAppAccessRequestAnswer } from "../../shared/app-access-request";
 import { appAccess } from "./app-access-fixture";
 import { settleReactWork } from "./settle-react-work";
@@ -283,20 +280,6 @@ test("not connected: names the app and offers Connect", async () => {
   expect(view.getByRole("button", { name: "连接 Gmail" })).toBeTruthy();
 });
 
-test("what the person can allow says how far it reaches, for how long and where it is taken back; what only an administrator can do does not", async () => {
-  serving(appAccess({ state: "owner_grantable", account: "personal" }));
-  const view = mount(<AppAccessCard prompt={prompt()} />);
-  const drawn = await card(view);
-  expect(drawn.textContent).toContain("只能读取，不能改动或发送。");
-  expect(drawn.textContent).toContain("一直有效，随时可以在员工的");
-  expect(view.getByRole("button", { name: "暂不使用 Gmail" })).toBeTruthy();
-  cleanup();
-  serving(appAccess({ state: "not_granted" }));
-  const admin = mount(<AppAccessCard prompt={prompt()} />);
-  expect((await card(admin)).textContent).not.toContain("一直有效");
-  expect(admin.queryByRole("button", { name: /^暂不/ })).toBeNull();
-});
-
 test("connected since the refusal: says so and offers nothing stale", async () => {
   serving(appAccess({ state: "ready" }));
   const view = mount(<AppAccessCard prompt={prompt()} />);
@@ -529,15 +512,9 @@ describe("carrying the task on once the app is ready", () => {
   };
 
   /** Answers the live read with whatever `state.live` is now, so a test can change it. */
-  function servingNow(state: {
-    live: AppAccess;
-    /** What the server says of the turn the card asks about; the last one of its conversation. */
-    last?: (url: string) => Response | Promise<Response>;
-  }) {
+  function servingNow(state: { live: AppAccess }) {
     global.fetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.includes("/last-turn"))
-        return state.last?.(url) ?? Response.json({ last: true });
       if (url.includes("/apps/")) return Response.json({ app: state.live });
       if (url.includes("/api/plugins/connections"))
         return Response.json({ connections: [], redirectUri: null });
@@ -545,19 +522,12 @@ describe("carrying the task on once the app is ready", () => {
     }) as unknown as typeof fetch;
   }
 
-  /** The page watched the turn end as turns do, unless a test says otherwise. */
-  const ENDED: TurnEnd = { how: "well", threadId: "t-1", runId: "run-1" };
-
   function inConversation(
     children: ReactNode,
-    turn: TurnEnd | null = ENDED,
   ): ReturnType<typeof mount> & { asked: string[] } {
     const asked: string[] = [];
     const view = mount(
-      <ConversationProvider
-        ask={(text) => asked.push(text)}
-        turn={turn ?? undefined}
-      >
+      <ConversationProvider ask={(text) => asked.push(text)}>
         {children}
       </ConversationProvider>,
     );
@@ -567,8 +537,7 @@ describe("carrying the task on once the app is ready", () => {
   test("a card that sees the app become ready carries on, once", async () => {
     const state = { live: appAccess({ state: "not_connected" }) };
     servingNow(state);
-    const place = { toolCallId: nextId(), latest: true, settled: true };
-    sawAsked(place.toolCallId);
+    const place = { toolCallId: nextId(), latest: true };
     const view = inConversation(
       <AppAccessCard place={place} prompt={prompt()} />,
     );
@@ -583,206 +552,6 @@ describe("carrying the task on once the app is ready", () => {
     await settleReactWork();
     expect(view.asked).toHaveLength(1);
     expect(view.queryByRole("button", { name: "继续" })).toBeNull();
-  });
-
-  test("a turn this page did not watch end well, or with a no in it, is theirs to go on with, also after pressing Connect on the card", async () => {
-    const originalOpen = window.open;
-    window.open = (() => null) as typeof window.open;
-    for (const [turn, settled] of [
-      [null, true],
-      [ENDED, false],
-    ] as [TurnEnd | null, boolean][])
-      for (const acted of [false, true]) {
-        const state = { live: appAccess({ state: "not_connected" }) };
-        servingNow(state);
-        const place = { toolCallId: nextId(), latest: true, settled };
-        sawAsked(place.toolCallId);
-        const view = inConversation(
-          <AppAccessCard place={place} prompt={prompt()} />,
-          turn,
-        );
-        const connect = await view.findByRole("button", { name: "连接 Gmail" });
-        if (acted) fireEvent.click(connect);
-        state.live = appAccess({ state: "ready" });
-        await act(() => view.client.invalidateQueries());
-        await view.findByRole("button", { name: "继续" });
-        expect(view.asked).toEqual([]);
-        cleanup();
-      }
-    window.open = originalOpen;
-  });
-
-  test("asks the server first whether the turn is still the last one: anything but yes leaves it to them", async () => {
-    const asked: string[] = [];
-    const answers: [string, () => Response | Promise<Response>, boolean][] = [
-      ["still the last", () => Response.json({ last: true }), true],
-      ["another has run", () => Response.json({ last: false }), false],
-      ["no such page", () => Response.json({}, { status: 404 }), false],
-      ["not an answer", () => new Response("<html>"), false],
-      [
-        "not reached",
-        () => Promise.reject(new TypeError("Failed to fetch")),
-        false,
-      ],
-    ];
-    for (const [answer, last, speaks] of answers) {
-      const state = {
-        live: appAccess({ state: "not_connected" }),
-        last: (url: string) => {
-          asked.push(url);
-          return last();
-        },
-      };
-      servingNow(state);
-      const place = { toolCallId: nextId(), latest: true, settled: true };
-      sawAsked(place.toolCallId);
-      const view = inConversation(
-        <AppAccessCard place={place} prompt={prompt()} />,
-      );
-      await view.findByRole("button", { name: "连接 Gmail" });
-      state.live = appAccess({ state: "ready" });
-      await act(() => view.client.invalidateQueries());
-      if (speaks)
-        await waitFor(() =>
-          expect(view.asked).toEqual([carryOnMessage("Gmail")]),
-        );
-      else {
-        const go = await view.findByRole("button", { name: "继续" });
-        expect([answer, view.asked]).toEqual([answer, []]);
-        // Their own press is not asked about.
-        fireEvent.click(go);
-        expect(view.asked).toEqual([carryOnMessage("Gmail")]);
-      }
-      cleanup();
-    }
-    expect(asked).toEqual(
-      answers.map(() => "/api/threads/t-1/last-turn?runId=run-1"),
-    );
-  });
-
-  test("something that takes the turn's good end away while the server is asked is heard", async () => {
-    let reply = (_response: Response) => {};
-    const state = {
-      live: appAccess({ state: "not_connected" }),
-      last: () =>
-        new Promise<Response>((resolve) => {
-          reply = resolve;
-        }),
-    };
-    servingNow(state);
-    const place = { toolCallId: nextId(), latest: true, settled: true };
-    sawAsked(place.toolCallId);
-    let stop = () => {};
-    const asked: string[] = [];
-    function Conversation() {
-      const [turn, setTurn] = useState<TurnEnd | undefined>(ENDED);
-      stop = () => setTurn(undefined);
-      return (
-        <ConversationProvider ask={(text) => asked.push(text)} turn={turn}>
-          <AppAccessCard place={place} prompt={prompt()} />
-        </ConversationProvider>
-      );
-    }
-    const view = mount(<Conversation />);
-    await view.findByRole("button", { name: "连接 Gmail" });
-    state.live = appAccess({ state: "ready" });
-    await act(() => view.client.invalidateQueries());
-    await settleReactWork();
-    expect(asked).toEqual([]);
-    act(() => stop());
-    await act(async () => reply(Response.json({ last: true })));
-    await view.findByRole("button", { name: "继续" });
-    expect(asked).toEqual([]);
-  });
-
-  test("a card read back from before this sign-in waits for the person", async () => {
-    const state = { live: appAccess({ state: "not_connected" }) };
-    servingNow(state);
-    const place = { toolCallId: nextId(), latest: true, settled: true };
-    sawAsked(place.toolCallId);
-    // Disabled and restored, or simply signed in again: what was seen before does not count.
-    forgetSession();
-    const view = inConversation(
-      <AppAccessCard place={place} prompt={prompt()} />,
-    );
-    await view.findByRole("button", { name: "连接 Gmail" });
-    state.live = appAccess({ state: "ready" });
-    await act(() => view.client.invalidateQueries());
-    expect(await view.findByRole("button", { name: "继续" })).toBeTruthy();
-    expect(view.asked).toEqual([]);
-  });
-
-  test("暂不 gives nothing, lets the task go on without the app, and can be taken back on the same card", async () => {
-    servingNow({ live: appAccess({ state: "not_connected" }) });
-    const view = inConversation(
-      <AppAccessCard
-        place={{ toolCallId: nextId(), latest: true }}
-        prompt={prompt()}
-      />,
-    );
-    fireEvent.click(
-      await view.findByRole("button", { name: "暂不使用 Gmail" }),
-    );
-    expect(view.asked).toEqual([goWithoutMessage("Gmail")]);
-    expect((await card(view)).textContent).toContain(
-      "先不用 Gmail，没有给出任何权限。",
-    );
-    expect(view.queryByRole("button", { name: "连接 Gmail" })).toBeNull();
-    fireEvent.click(view.getByRole("button", { name: "重新选择" }));
-    expect(view.getByRole("button", { name: "连接 Gmail" })).toBeTruthy();
-    // Looking again says nothing for the person.
-    expect(view.asked).toHaveLength(1);
-  });
-
-  test("after 暂不 an app that becomes ready elsewhere is theirs to go on with, also when their word never went out", async () => {
-    const state = { live: appAccess({ state: "not_connected" }) };
-    servingNow(state);
-    const toolCallId = nextId();
-    sawAsked(toolCallId);
-    const view = inConversation(
-      <AppAccessCard place={{ toolCallId, latest: true }} prompt={prompt()} />,
-    );
-    fireEvent.click(
-      await view.findByRole("button", { name: "暂不使用 Gmail" }),
-    );
-    expect(view.asked).toEqual([goWithoutMessage("Gmail")]);
-    // The card is still the latest thing: what was said for them did not get through.
-    state.live = appAccess({ state: "ready" });
-    await act(() => view.client.invalidateQueries());
-    fireEvent.click(await view.findByRole("button", { name: "继续" }));
-    expect(view.asked).toEqual([
-      goWithoutMessage("Gmail"),
-      carryOnMessage("Gmail"),
-    ]);
-  });
-
-  test("暂不 pressed while the Bot is still talking counts: each redraw of its turn takes nothing back", async () => {
-    const state = { live: appAccess({ state: "not_connected" }) };
-    servingNow(state);
-    const toolCallId = nextId();
-    sawAsked(toolCallId);
-    let over = () => {};
-    function Talking() {
-      const [ended, setEnded] = useState(false);
-      over = () => setEnded(true);
-      return (
-        <AppAccessCard
-          place={{ toolCallId, latest: ended, settled: true }}
-          prompt={prompt()}
-        />
-      );
-    }
-    const view = inConversation(<Talking />);
-    fireEvent.click(
-      await view.findByRole("button", { name: "暂不使用 Gmail" }),
-    );
-    expect(view.asked).toEqual([]);
-    sawAsked(toolCallId);
-    act(() => over());
-    state.live = appAccess({ state: "ready" });
-    await act(() => view.client.invalidateQueries());
-    await view.findByRole("button", { name: "继续" });
-    expect(view.asked).toEqual([]);
   });
 
   test("a card the conversation has moved on from only says the app is ready", async () => {

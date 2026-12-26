@@ -54,10 +54,6 @@ export function memoryDeviceStore() {
         lastSeenAt: null,
         pairedAt: new Date(),
         online: false,
-        // The first computer is the one employees use; a further one does not take its place.
-        inUse:
-          devices.get(`${tenantId}/${input.deviceId}`)?.inUse ??
-          ![...devices.values()].some((other) => other.tenantId === tenantId),
         pairedByUserId: minters.get(input.code) ?? null,
         // The read-only folders the machine offers (F1 stage 2); a fresh pairing offers none.
         roots: [],
@@ -70,15 +66,6 @@ export function memoryDeviceStore() {
     },
     async list(tenantId) {
       return [...devices.values()].filter((d) => d.tenantId === tenantId);
-    },
-    async choose({ tenantId, deviceId }) {
-      for (const device of devices.values())
-        if (device.tenantId === tenantId)
-          device.inUse = device.deviceId === deviceId;
-    },
-    async sayOnCard() {},
-    async goesOn() {
-      return "yes";
     },
     async tenantForCode(code) {
       return codes.get(code) ?? null;

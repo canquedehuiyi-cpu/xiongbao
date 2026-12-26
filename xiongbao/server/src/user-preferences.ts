@@ -121,15 +121,8 @@ function workHoursOf(stored: StoredPreferences): WorkHours {
  * back to a build that has it brings it back, but this build answers with its default.
  */
 function withDefaults(stored: StoredPreferences): StoredUserPreferences {
-  // The run-end switches, the quiet hours and the computer have their own reads; the general one keeps
-  // its old shape.
-  const {
-    runEndNotice: _own,
-    quietHours: _quiet,
-    computer: _computer,
-    computerCards: _cards,
-    ...general
-  } = stored;
+  // The run-end switches and the quiet hours have their own reads; the general one keeps its old shape.
+  const { runEndNotice: _own, quietHours: _quiet, ...general } = stored;
   const preferences = { ...DEFAULT_USER_PREFERENCES, ...general };
   // A row may hold a skin id this build does not ship; it reads as the default.
   return {

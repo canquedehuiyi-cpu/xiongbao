@@ -39,16 +39,6 @@ export type DeploymentCapabilities = {
    * need of it under Settings. A server from before the switch reads as `team`.
    */
   edition: "team" | "personal";
-  /**
-   * Where employees work: `cloud` on the deployment's computers, `device` on the machine the person
-   * paired. A server from before this field says nothing, and the page then promises neither.
-   */
-  employeesRunOn?: "cloud" | "device";
-  /**
-   * Where a person downloads the desktop app for another computer, when the operator set it
-   * (XIONGBAO_DEVICE_DOWNLOAD_URL). Absent, the page says to ask an administrator.
-   */
-  deviceDownloadUrl?: string;
   transcription?: boolean;
   voice?: boolean;
   /**
@@ -101,8 +91,6 @@ export function deploymentCapabilitiesQueryOptions() {
         selfHostBanner?: boolean;
         localEvaluation?: boolean;
         edition?: string;
-        employeesRunOn?: string;
-        deviceDownloadUrl?: string | null;
         transcription?: boolean;
         voice?: boolean;
         chatServerComputerTools?: boolean;
@@ -118,13 +106,6 @@ export function deploymentCapabilitiesQueryOptions() {
         voice: body.voice === true,
         chatServerComputerTools: body.chatServerComputerTools === true,
         ...(typeof body.memory === "boolean" ? { memory: body.memory } : {}),
-        ...(body.employeesRunOn === "cloud" || body.employeesRunOn === "device"
-          ? { employeesRunOn: body.employeesRunOn }
-          : {}),
-        // Drawn as a link, so only a web address is one.
-        ...(/^https?:\/\//.test(body.deviceDownloadUrl ?? "")
-          ? { deviceDownloadUrl: body.deviceDownloadUrl as string }
-          : {}),
       };
     },
   });

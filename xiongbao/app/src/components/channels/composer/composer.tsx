@@ -60,6 +60,7 @@ import {
   canSendDraft,
   clearStashedDraft,
   enforceSingleAgent,
+  peekReturnPoint,
   readStashedDraft,
   stashDraft,
   takeReturnPoint,
@@ -217,9 +218,6 @@ export type ComposerProps = {
    * again, so a person who had clicked into something else — a search box, another channel's row —
    * had the cursor yanked back the moment a turn finished. A send of their own still returns the
    * caret, because that one they asked for.
-   *
-   * Turned off and on again by the screen, it is a new request and is honoured once more: the new
-   * conversation gives the caret up while its To: field is being answered, and wants it back after.
    */
   autoFocus?: boolean;
   /**
@@ -510,7 +508,7 @@ export function Composer({
     },
     disabled || voiceCall?.active === true,
   );
-  /** `autoFocus` has been honoured, and is not owed again until the screen turns it off and on. */
+  /** `autoFocus` has been honoured once, and is not owed again for the life of this composer. */
   const claimedAutoFocus = useRef(false);
   /**
    * EVERY REFUSAL THIS COMPOSER HAS EVER MADE, BECAUSE NOTHING ELSE REMEMBERS THEM.
@@ -687,8 +685,7 @@ export function Composer({
 
   /*
    * 回到了这段对话：存下的草稿已经读进来了，清掉；带回来的附件的服务器行记进 `uploadedRows`，取下时照样还给
-   * 服务器，发出时照样交给消息。返回点也取走，设置页不再提醒回来；打开的是另一段对话时也一样，人已经不是从
-   * 原来那段过去的了（那段的草稿另存着，不受影响）。
+   * 服务器，发出时照样交给消息。返回点也取走，连接页不再提醒回来。
    */
   useEffect(() => {
     if (!channelId) return;
@@ -699,7 +696,7 @@ export function Composer({
         if (rowId !== undefined) uploadedRows.current.add(rowId);
       }
     }
-    takeReturnPoint();
+    if (peekReturnPoint()?.channelId === channelId) takeReturnPoint();
   }, [channelId, restored]);
 
   /**
@@ -1772,7 +1769,6 @@ export function Composer({
   useEffect(() => {
     if (wasDictating.current && !dictation.busy) wantsFocus.current = true;
     wasDictating.current = dictation.busy;
-    if (!autoFocus) claimedAutoFocus.current = false;
     if (disabled || isBusy || dictation.busy) {
       return;
     }

@@ -3,7 +3,6 @@ import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import type { AgentActor } from "../agents/profile-types";
 import { PERSON_INITIATOR } from "../audit";
 import type { ChannelStore } from "../channels/routes";
-import { type HoldConversation, oneAtATime } from "../threads/one-at-a-time";
 import {
   ASK_LINE,
   FAILED_LINE,
@@ -82,18 +81,7 @@ export function createTaskTurn(deps: {
   actorFor: (ownerUserId: string) => Promise<AgentActor>;
   /** The approval continuation runner, so a write the Bot tries is held for the person. */
   runTurn: TurnRunner;
-  /**
-   * Take the conversation for the turn (`threads/one-at-a-time.ts`). A task's first run has a new
-   * conversation to itself; one tried again waits, here under its lease, for what runs there meanwhile.
-   */
-  hold?: HoldConversation;
 }): TaskTurn {
-  const runTurn = deps.hold
-    ? // Its lease lost or its server stopping ends the wait (`signal`); a pause or a ban, the turn itself.
-      oneAtATime(deps.hold, deps.runTurn, {
-        stillWanted: async () => undefined,
-      })
-    : deps.runTurn;
   return async (scope, input) => {
     const actor = await deps.actorFor(scope.ownerUserId);
     const record = (text: string, agentId: string | null, id: string) =>
@@ -106,7 +94,7 @@ export function createTaskTurn(deps: {
     await record(input.text, null, `${input.askId}${ASK_LINE}`);
     await deps.channels.signalBusy(scope.threadId, true).catch(() => {});
     try {
-      const result = await runTurn({
+      const result = await deps.runTurn({
         ...scope,
         ...(input.tenantId ? { tenantId: input.tenantId } : {}),
         routineId: input.runId,

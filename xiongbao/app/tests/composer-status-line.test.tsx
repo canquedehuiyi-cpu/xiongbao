@@ -26,15 +26,11 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { text } from "prompt-area/helpers";
 import type { ReactNode } from "react";
 import { Composer } from "@/components/channels/composer/composer";
 import {
   clearStashedDraft,
   peekReturnPoint,
-  readStashedDraft,
-  saveReturnPoint,
-  stashDraft,
   takeReturnPoint,
 } from "@/components/channels/composer/draft";
 import {
@@ -676,20 +672,6 @@ describe("发送区状态行", () => {
     expect(await view.findByText("季度报表.xlsx")).toBeTruthy();
     // 回来了，返回点和存下的草稿都清掉。
     expect(takeReturnPoint()).toBeNull();
-  });
-
-  test("去了设置又打开别的对话，设置就不再说「你是从一段对话过来的」；原来那段的草稿还在", async () => {
-    saveReturnPoint("c1");
-    stashDraft("c1", { segments: [text("写到一半")], attachments: [] });
-    const { view } = drawRoutes(seededClient({ apps: [] }), () => (
-      <Composer channelId="c2" compact onSubmit={() => undefined} />
-    ));
-    await waitFor(() =>
-      expect(view.container.querySelector("[contenteditable]")).toBeTruthy(),
-    );
-    expect(peekReturnPoint()).toBeNull();
-    expect(readStashedDraft("c1")).not.toBeNull();
-    clearStashedDraft("c1");
   });
 
   test("切到别的对话再回来，没发出的字和附件都在（交付前审计 F10）", async () => {

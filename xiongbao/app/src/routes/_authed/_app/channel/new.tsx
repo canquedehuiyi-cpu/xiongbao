@@ -14,8 +14,6 @@ import {
 import {
   type ComposerDraft,
   toAgentOptions,
-  toGroupOptions,
-  withGroupMembers,
 } from "@/components/channels/composer";
 import { ComposerModel } from "@/components/channels/composer/model-picker";
 import { ConversationView } from "@/components/channels/conversation-view";
@@ -34,28 +32,20 @@ import {
   ComboboxList,
   useComboboxAnchor,
 } from "@/components/ui/combobox";
-import { defaultAgentProfile } from "@/lib/agents/default-agent";
 import {
   type AgentProfile,
   agentListQueryOptions,
   agentQueryOptions,
 } from "@/lib/agents/queries";
-import { firstMessagePreview } from "@/lib/channels/start";
-import { useStartFromWords } from "@/lib/channels/start-from-words";
+import { firstMessagePreview, useStartChannel } from "@/lib/channels/start";
 import { useEveryModel } from "@/lib/models/choices";
 import { useDraftModel } from "@/lib/models/run-model";
-import {
-  useAnyBotSkillCommands,
-  useSkillCommands,
-} from "@/lib/plugins/skill-commands";
+import { useSkillCommands } from "@/lib/plugins/skill-commands";
 import { searchTextEntry } from "@/lib/search-text";
-import { wakerGroupsQueryOptions } from "@/lib/waker-groups/queries";
 import { newId } from "../../../../lib/new-id";
 
 /**
- * Creates the conversation on first send. The To: field may stay empty: the message then goes the way
- * a message from home goes, to the employee it is for, so a new person is never asked to choose
- * between employees they have not met. One employee in the To: field is an ordinary channel; two
+ * Creates the conversation on first send. One employee in the To: field is an ordinary channel; two
  * or more are a group (群聊), answering in the order they were picked. The first employee stays in
  * the URL so profile links and reloads preserve the pending recipient without creating an empty
  * channel; the whole To: field, in order, is in the history entry's state (`newConversationTo`), so
@@ -196,21 +186,15 @@ function NewConversation({
   const { agent } = Route.useSearch();
   const queryClient = useQueryClient();
   const [creatingBot, setCreatingBot] = useState(false);
-  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState<boolean | undefined>(undefined);
   const navigate = Route.useNavigate();
+  const { startChosen, startGroup, pending } = useStartChannel();
   const { data: profiles, isError: rosterError } = useQuery(
     agentListQueryOptions(),
   );
-  /** Who an unaddressed message goes to when picking cannot run; the same choice home makes. */
-  const fallback = defaultAgentProfile(
-    profiles,
-    profiles?.find((profile) => profile.visibility === "public"),
-  );
-  const { startFromWords, startChosen, startGroup, pending } =
-    useStartFromWords(fallback?.id);
 
   const [error, setError] = useState<string | null>(null);
-  /** Enter or Send was pressed with nobody in To: and nobody to route to. Said until one is chosen. */
+  /** Enter or Send was pressed with nobody in To:. Said until a Bot is chosen. */
   const [askedForBot, setAskedForBot] = useState(false);
   const pickerInput = useRef<HTMLInputElement>(null);
   // Optimistic seed shown before the first channel record exists.
@@ -240,15 +224,14 @@ function NewConversation({
     retry: false,
   });
   /*
-   * The URL names a recipient up front (a Bot's own Message link). Without one, To: starts empty and
-   * closed, saying that the employee is picked for you, and the caret is in the message: home routes
-   * an unaddressed message, and + asking 「先选一位员工」 about the very same words contradicted it
-   * (Feng, 2026-12-26). Nobody is put in To: on the person's behalf, which was one they had to notice
-   * and remove; the field stays theirs to answer when they want somebody in particular.
+   * The URL names a recipient up front (a Bot's own Message link). Without one, To: starts empty
+   * with the Bot menu open, in either edition and however many Bots there are: + is a question,
+   * who is this for, and the menu is the answer to pick from. A Bot picked on the person's behalf
+   * was one they had to notice and remove.
    *
-   * FOUND ON WINDOWS: a message typed with nobody in To: once went nowhere. It now starts a
-   * conversation; only with no employee to route to at all does Send open To: and say so, keeping
-   * the message.
+   * FOUND ON WINDOWS: a message typed with nobody in To: once went nowhere. The open menu says
+   * from the start that a Bot is needed, and Send with nobody picked says "Choose a Bot first."
+   * and opens it again, keeping the message.
    */
   // The detail answers too (cached from its profile, or read because the person hid it), and a
   // preset original it answers is no more a recipient than one in the roster (Codex review).
@@ -390,30 +373,14 @@ function NewConversation({
   });
   const draftModel = useDraftModel(models);
   // A group's first message goes to all of its employees, so no one employee's commands are offered.
-  const chosenCommands = useSkillCommands(
+  const skillCommands = useSkillCommands(
     group ? "" : (recipients[0]?.id ?? ""),
   );
-  /** Nobody in To:, and the message can still find its employee: what home does with the same words. */
-  const unaddressed = recipients.length === 0;
-  // As on home: which Bot it will be is not known yet, so the menu offers every skill any of them has.
-  const { commands: anyCommands } = useAnyBotSkillCommands(
-    unaddressed ? (profiles?.map((profile) => profile.id) ?? []) : [],
-  );
-  const groups = useQuery({
-    ...wakerGroupsQueryOptions(),
-    enabled: unaddressed,
-  }).data;
-  const roster = toAgentOptions(profiles);
 
   const submit = async (draft: ComposerDraft) => {
     const recipient = recipients[0];
     const files = draft.files ?? [];
-    if (holdsUnreadable) return;
-    if (!recipient) {
-      setError(null);
-      await startFromWords(draft);
-      return;
-    }
+    if (!recipient || holdsUnreadable) return;
     /*
      * 群组的第一条消息还带不了附件：它由群组自己的发送接口发出，那里只收字。先选一位员工时放进来的附件，
      * 在加了第二位之后还在输入框里；悄悄丢掉不行，所以说清楚，抛出去让输入框把草稿原样留着。
@@ -477,8 +444,8 @@ function NewConversation({
           发给：
         </span>
         <Combobox
-          // Never opens by itself: nobody has to be chosen before writing.
-          open={pickerOpen}
+          // Do not auto-open when a recipient is already chosen; the field is already answered.
+          open={pickerOpen ?? (!chosen && !loadError && !waitingForUrlAgent)}
           onOpenChange={setPickerOpen}
           autoHighlight
           items={offered ?? []}
@@ -518,13 +485,12 @@ function NewConversation({
             ))}
             <ComboboxChipsInput
               ref={pickerInput}
-              aria-label="发给"
+              // The popup opening is not enough on its own: typing filters through this input, so
+              // the caret starts here whenever the recipient question is still open. A recipient
+              // already chosen means the composer takes focus instead.
+              autoFocus={!chosen}
               placeholder={
-                selected.length
-                  ? "再加一位员工，建个群组…"
-                  : fallback
-                    ? "自动交给合适的员工，也可以自己选"
-                    : "选择一位员工…"
+                selected.length ? "再加一位员工，建个群组…" : "选择一位员工…"
               }
             />
           </ComboboxChips>
@@ -611,20 +577,17 @@ function NewConversation({
         /*
          * `@` offers the Bots in To:. The conversation does not exist until the first message is
          * sent, so the people it is with are the ones picked here, and a first message can address
-         * one of them as every later one can. With nobody there, it offers everyone, as home does.
+         * one of them as every later one can.
          */
-        agents={
-          unaddressed
-            ? withGroupMembers(roster, toGroupOptions(groups, roster))
-            : toAgentOptions(
-                selected.filter((profile) => !isUnreadable(profile)),
-              )
-        }
-        // The message is what the person came to write, so the caret starts in it. While To: is being
-        // answered it is given up, and it comes back the moment somebody is picked or To: is closed.
-        autoFocus={recipients.length > 0 || !pickerOpen}
+        agents={toAgentOptions(
+          selected.filter((profile) => !isUnreadable(profile)),
+        )}
+        // Choosing a coworker answers the "To:" field, so the message is what remains: the caret
+        // lands in the composer the moment a recipient exists, whether picked here or in the URL.
+        // Not before: an empty To: keeps the caret, even though the composer below takes words.
+        autoFocus={recipients.length > 0}
         // Commands must be loaded before the first channel message is sent.
-        commands={unaddressed ? anyCommands : chosenCommands}
+        commands={skillCommands}
         // 一对一的对话：附件先放在输入框里，对话建好之后、第一条消息发出之前上传。群组的第一条消息走群组
         // 自己的发送接口，带不了附件，所以群组照旧没有附件入口。
         deferUploads={!group}
@@ -653,29 +616,26 @@ function NewConversation({
               description={
                 selected[0]
                   ? selected[0].title || "说说要做的事，附件和 @ 都可以用。"
-                  : fallback
-                    ? "会自动交给合适的员工。想自己选，就在上面的「发给」里选；选两位以上就是群组。"
-                    : "在上面的「发给」里选一位员工，再写下要做的事；选两位以上就是群组。"
+                  : "在上面的「发给」里选一位员工，再写下要做的事；选两位以上就是群组。"
               }
-              mood={selected[0] || fallback ? "happy" : "cute"}
+              mood={selected[0] ? "happy" : "cute"}
               title={
                 selected[0]
                   ? `给${selected[0].name}发第一条消息`
-                  : fallback
-                    ? "直接写下要做的事"
-                    : "先选一位员工"
+                  : "先选一位员工"
               }
             />
           )
         }
         disabled={Boolean(loadError) || waitingForUrlAgent}
         /*
-         * WRITING FIRST IS FINE, AND SO IS SENDING. The composer used to be disabled until To: had
-         * somebody in it, a dead end that took a paste but no typing; then it held the send until
-         * somebody was picked. Now the message is routed, as from home. It is held only when there is
-         * no employee at all: To: opens and says why, and the words stay put.
+         * WRITING FIRST IS FINE; SENDING WAITS FOR A BOT. The composer used to be disabled until To:
+         * had somebody in it, and a disabled composer is a dead end: it took a paste but no typing,
+         * no caret, and an Enter that went nowhere with nothing said. Now it takes words as home's
+         * does, and Enter or Send with nobody chosen opens To: and says why. The words stay put, and
+         * the caret comes back to them once a Bot is picked.
          */
-        {...(unaddressed && !fallback
+        {...(recipients.length === 0
           ? {
               onSendHeld: () => {
                 setAskedForBot(true);

@@ -788,23 +788,8 @@ export const auditEventTypes = [
    * sign-in that bypasses the rule.
    */
   "session.break_glass",
-  /*
-   * SCIM 2.0: a directory creating, suspending and restoring somebody. `provision_refused` is one it
-   * could not take over: their address has an account here that nothing shows to be theirs, so the
-   * directory will not be able to stop that account when they leave.
-   */
+  /* SCIM 2.0: a directory creating, suspending and restoring somebody. */
   "person.provisioned",
-  "person.provision_refused",
-  /*
-   * What an administrator found out about somebody the directory could not take over
-   * (`auth/directory-claims.ts`): the account at the address is theirs, or it is somebody else's, or the
-   * answer was taken back. Target the person whose account it is; payload `externalId`, `directory` and
-   * `account` as they were compared, and for an answer `basis` (how it was checked) and `note`. `own`
-   * when the administrator settled their own.
-   */
-  "person.directory_confirmed",
-  "person.directory_declined",
-  "person.directory_reopened",
   "person.deprovisioned",
   "person.reprovisioned",
   /* An administrator ending a member's computers, and the sweep that ends unused ones. */

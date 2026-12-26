@@ -25,15 +25,7 @@ import {
   MAX_RESUME_ATTEMPTS,
 } from "../src/computer/waits";
 import { createDatabase } from "../src/db/client";
-import {
-  agents,
-  channels,
-  computerWaits,
-  intelligenceChannelMappings,
-  routineRuns,
-  routines,
-  users,
-} from "../src/db/schema";
+import { computerWaits, users } from "../src/db/schema";
 import { createLegalConsent } from "../src/legal/consent";
 import { configureConsentGate } from "../src/legal/gate";
 import { createWaitResumer } from "../src/passwords/resume";
@@ -835,36 +827,6 @@ describe("the sweep", () => {
     expect((await w.rows())[0]?.attempts).toBe(MAX_RESUME_ATTEMPTS);
   });
 
-  test("a conversation in use is waited for, and is no failed try", async () => {
-    const w = await world("sweep-busy", { maxMs: 100, pollMs: 10 });
-    await suspension(
-      w.call("computer_request_help", { reason: "Sign in" }, "w5"),
-    );
-    w.computer.handBack("req-w5");
-    let busy = true;
-    let carriedOn = 0;
-    const sweep = createComputerWaitSweep({
-      store: w.store,
-      gateway: w.computer.gateway as never,
-      resume: async () => {
-        if (busy)
-          throw Object.assign(new Error("in use"), { name: "ThreadBusyError" });
-        carriedOn += 1;
-      },
-      log: () => undefined,
-    });
-    for (let tries = 0; tries <= MAX_RESUME_ATTEMPTS; tries += 1)
-      await Promise.all(await sweep.tick());
-    expect((await w.rows())[0]).toMatchObject({
-      status: "waiting",
-      attempts: 0,
-    });
-    busy = false;
-    await Promise.all(await sweep.tick());
-    expect((await w.rows())[0]?.status).toBe("done");
-    expect(carriedOn).toBe(1);
-  });
-
   test("a computer that cannot be reached is not an answer and not a failed try", async () => {
     const w = await world("sweep-offline", { maxMs: 100, pollMs: 10 });
     await suspension(
@@ -1018,66 +980,6 @@ describe("the resume of a turn that waited", () => {
     await expect(
       runAsTenant(`nobody-${suite}`, () => resume(answer("wait-2"))),
     ).resolves.toBeUndefined();
-  });
-
-  test("a turn that fails with nobody left to hear it is told in the conversation, and its routine run is failed", async () => {
-    const owner = await person("late");
-    const { resume, replies } = resumer({
-      continueTurn: async () => {
-        throw new Error("the model is down");
-      },
-      failedUnheard: (error) => `没能接着做：${(error as Error).message}`,
-    });
-    const channelId = `late-channel-${suite}`;
-    const agentId = `late-bot-${suite}`;
-    const routineId = `late-routine-${suite}`;
-    const runId = `late-run-${suite}`;
-    await runAsTenant(owner, async () => {
-      await database.insert(agents).values({
-        id: agentId,
-        name: agentId,
-        type: "built_in",
-        configuration: {},
-      });
-      await database
-        .insert(channels)
-        .values({ id: channelId, name: "对话", description: "" });
-      await database.insert(intelligenceChannelMappings).values({
-        channelId,
-        userId: owner,
-        threadId: snapshot.threadId,
-      } as typeof intelligenceChannelMappings.$inferInsert);
-      await database.insert(routines).values({
-        id: routineId,
-        ownerUserId: owner,
-        agentId,
-        channelId,
-        instruction: "x",
-        cron: "0 9 * * *",
-        timezone: "UTC",
-        nextRunAt: new Date(),
-      } as typeof routines.$inferInsert);
-      await database.insert(routineRuns).values({
-        id: runId,
-        routineId,
-        status: "waiting",
-        waiting: { waitId: "wait-late" },
-      } as typeof routineRuns.$inferInsert);
-      await resume({ ...answer("wait-late"), ownerUserId: owner });
-      expect(replies).toEqual(["没能接着做：the model is down"]);
-      const [run] = await database
-        .select()
-        .from(routineRuns)
-        .where(eq(routineRuns.id, runId));
-      expect(run).toMatchObject({
-        status: "failed",
-        error: "没能接着做：the model is down",
-        waiting: null,
-      });
-      await database.delete(routines).where(eq(routines.id, routineId));
-      await database.delete(channels).where(eq(channels.id, channelId));
-      await database.delete(agents).where(eq(agents.id, agentId));
-    });
   });
 
   test("a turn that fails is thrown on, for the sweep to count", async () => {

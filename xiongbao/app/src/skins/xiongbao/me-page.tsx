@@ -5,7 +5,6 @@ import {
   IconDeviceLaptop,
   IconLogout,
   IconPalette,
-  IconShieldCheck,
   IconUserEdit,
 } from "@tabler/icons-react";
 import { useQuery } from "@tanstack/react-query";
@@ -153,16 +152,6 @@ export function useMeMenu(): MeMenu {
       claims: true,
     },
     {
-      id: "approvals",
-      label: "审批与安全",
-      icon: IconShieldCheck,
-      // 以前要先进「设置」再找：看和撤销已经给出的授权，不该比给的时候多走一步。
-      detail: "查看和撤销授权",
-      link: { to: "/settings/approvals" },
-      path: "/settings/approvals",
-      claims: true,
-    },
-    {
       id: "notifications",
       label: "主动与通知",
       icon: IconBell,
@@ -290,7 +279,7 @@ const menuClassName = cn(
 
 /**
  * 「我」页面（`/me`，设计稿「我」那一屏）：个人卡（头像、名字、套餐徽标、已召唤几位员工），下面分组的菜单
- * 取代原来的账户菜单——个人资料、我的分身、电脑与设备、审批与安全、主动与通知；套餐与用量、外观、设置；
+ * 取代原来的账户菜单——个人资料、我的分身、电脑与设备、主动与通知；套餐与用量、外观、设置；
  * 最后是退出登录（只在有登录可退的部署上）。
  */
 export function MePage() {

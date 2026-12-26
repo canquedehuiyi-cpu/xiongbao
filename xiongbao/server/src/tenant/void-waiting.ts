@@ -119,8 +119,6 @@ export const ENDED_KINDS = {
   "proactive.run": 1,
   "responsibility.run": 2,
   "routine.fire": DEFAULT_MAX_ATTEMPTS,
-  "routine.turn": 1,
-  "sign-in.turn": 2,
 } as const;
 
 /** Kinds that end another way, each for its own reason ({@link voidQueue}, {@link voidDeviceActions}). */

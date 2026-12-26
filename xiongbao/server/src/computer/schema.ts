@@ -71,7 +71,16 @@ export const COMPUTER_ACTING_TOOLS = [
   "computer_glob",
 ] as const;
 
-export { CODING_TOOL_GOVERNED_LIKE } from "@xiongbao/shared/rule-match";
+/**
+ * The coding tools stand beside an older tool and follow its rules (期五): a rule or a switch that
+ * disables saving files disables replacing a passage of one, a rule about reading covers a content
+ * search, a rule about listing covers a search by name.
+ */
+export const CODING_TOOL_GOVERNED_LIKE: Readonly<Record<string, string>> = {
+  computer_edit_file: "computer_write_file",
+  computer_grep: "computer_read_file",
+  computer_glob: "computer_list_files",
+};
 
 export type ComputerActingToolName = (typeof COMPUTER_ACTING_TOOLS)[number];
 

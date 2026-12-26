@@ -10,23 +10,17 @@ import { runAsTenant } from "../../src/tenant/context";
  * `xiongbao_role_writer` on the same database as `TEST_DATABASE_URL`; `initializeRoleWriter` checks
  * both roles against its restricted-authority contract, so no fake facts are involved. Returns the
  * release, which joins the admitted writes and closes the writer's connection.
- *
- * `databaseName` is for a pool on a one-time database (`createDisposableTestDatabase`): the same role,
- * on that one.
  */
 export async function bindTestRoleWriter(
   application: Database,
-  databaseName?: string,
 ): Promise<() => Promise<void>> {
-  const raw = process.env.TEST_ROLE_WRITER_DATABASE_URL?.trim();
-  if (!raw) {
+  const url = process.env.TEST_ROLE_WRITER_DATABASE_URL?.trim();
+  if (!url) {
     throw new Error(
       "TEST_ROLE_WRITER_DATABASE_URL must connect to the TEST_DATABASE_URL database as xiongbao_role_writer.",
     );
   }
-  const url = new URL(raw);
-  if (databaseName) url.pathname = `/${databaseName}`;
-  const writer = createDatabase(url.toString(), { max: 1 });
+  const writer = createDatabase(url, { max: 1 });
   try {
     // Role and catalogue facts belong to no tenant: asked as `platform`, never by the fallback (G01-D).
     await runAsTenant("platform", () =>

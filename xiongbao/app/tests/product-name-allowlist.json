@@ -1,10 +1,5 @@
 [
   {
-    "file": "app/src/components/people/directory-claim-dialog.tsx",
-    "text": "熊宝账号",
-    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
-  },
-  {
     "file": "app/src/routes/sign.tsx",
     "text": "熊宝账号",
     "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
