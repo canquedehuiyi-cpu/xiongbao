@@ -27,7 +27,7 @@ import { botLifecycle, updateRoutingPreferences } from "../db/schema/lifecycle";
 import { currentTenant, runAsTenant } from "../tenant/context";
 import { VOIDED_REASON } from "../tenant/voided";
 import { workingSince } from "../tenant/working-since";
-import { conversationBusy, NeverBeganError } from "../threads/one-at-a-time";
+import { neverBegan } from "../threads/one-at-a-time";
 
 /** The sentence every skipped dispatch records, so the trail and the run rows say the same thing. */
 export const BOT_PAUSED_REASON = "The Bot is paused, so it did not run.";
@@ -44,13 +44,11 @@ export class BotPausedError extends Error {
 }
 
 /**
- * How far a void turn had come when it ended with this error: one refused at the door, or that found its
- * conversation taken, had not begun.
+ * How far a void turn had come when it ended with this error: one refused at the door, or that never had
+ * its conversation, had not begun.
  */
 export const voidedAt = (error: unknown): "begun" | "not begun" =>
-  (error instanceof BotPausedError && !error.begun) ||
-  error instanceof NeverBeganError ||
-  conversationBusy(error)
+  (error instanceof BotPausedError && !error.begun) || neverBegan(error)
     ? "not begun"
     : "begun";
 

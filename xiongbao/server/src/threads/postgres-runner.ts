@@ -75,6 +75,7 @@ import {
   signInGone,
   stoppedInQueue,
 } from "../tenant/sign-in-frame";
+import { VOIDED_UNSTARTED } from "../tenant/voided";
 import { workingRow, workingSince } from "../tenant/working-since";
 import { runErrorCode } from "../wire-codes";
 import {
@@ -99,6 +100,7 @@ import {
 } from "./stopped-runs";
 import { watched } from "./thread-viewers";
 import {
+  answeredWork,
   carriedOnAfterDenial,
   carriedOnCardRef,
   clearPersonChat,
@@ -224,6 +226,10 @@ type EnteringTurn = {
   asksAnew?: boolean;
   stopped?: Stopper;
   cut?: Stopper;
+  /** What its conversation says where its agent's answer would have been. */
+  told?: string;
+  /** Since when it is its person's: their account disabled at any moment after this ends it. */
+  since?: number;
 };
 
 /** Whose stop the turn is to end with, as far as is known by now. */
@@ -475,12 +481,33 @@ function endsWhenGivenUp(agent: AbstractAgent, givenUp: Promise<void>): void {
 
 /**
  * For a turn that is to end before it begins: the runtime closes it like any stopped one, with what the
- * person said kept in the thread, and its agent is never asked -- no model, no tool.
+ * person said kept in the thread, and its agent is never asked -- no model, no tool. `told` is said there
+ * in its place.
  */
-function neverRuns(agent: AbstractAgent): void {
+function neverRuns(
+  agent: AbstractAgent,
+  input: AgentRunnerRunRequest["input"],
+  told?: string,
+): void {
   const runAgent = agent.runAgent;
-  agent.runAgent = async () => {
+  agent.runAgent = async (_, subscriber) => {
     agent.runAgent = runAgent;
+    if (told) {
+      const { threadId, runId } = input;
+      const { messages, state } = agent;
+      const messageId = `not-started-${runId}`;
+      for (const event of [
+        { type: EventType.RUN_STARTED, threadId, runId },
+        { type: EventType.TEXT_MESSAGE_START, messageId, role: "assistant" },
+        { type: EventType.TEXT_MESSAGE_CONTENT, messageId, delta: told },
+        { type: EventType.TEXT_MESSAGE_END, messageId },
+      ] as BaseEvent[])
+        subscriber?.onEvent?.({ event, messages, state, agent, input });
+      agent.setMessages([
+        ...messages,
+        { id: messageId, role: "assistant", content: told },
+      ]);
+    }
     return { result: undefined, newMessages: [] };
   };
 }
@@ -1016,6 +1043,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     const cardIsTaken = runnerCardSuppressed();
     // The key of that card, when the entry filed it under something other than the run id.
     const entryCardRef = suppressedCardRef();
+    // The work it goes on with when neither says so: a person's answer to a question started it.
+    const answers = answeredWork(request.input.runId);
     // Whether that entry hung the turn on a followed card first (a group turn), read here for the same reason.
     const hungByEntry = cardIsTaken && entryHungRound();
     // The followed card a person's decision started this turn for (a 退回), read here for the same reason.
@@ -1096,6 +1125,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       };
       arriving.asksAnew =
         (personChat || heldRuns.has(runId)) && !isModelFree(request.agent);
+      arriving.since ??= workingSince(tenant) ?? Date.now();
       if (
         idleOnly &&
         (storeRunning(threadId) || enteringOthers(threadId, runId))
@@ -1189,8 +1219,16 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           throw new ThreadBusyError();
         }
         // Refused before anything is written for it. From here on `stopIfRevoked` (in `stream`) watches.
-        if (await accessLost(this.database, tenant))
-          throw new ThreadUnavailableError();
+        if (await accessLost(this.database, tenant, arriving.since)) {
+          if (!personChat || !arriving.asksAnew)
+            throw new ThreadUnavailableError();
+          // What a person has just sent from the page is kept nowhere else: it is closed like one they
+          // stopped themselves (`neverRuns`), with why nothing came of it.
+          arriving.stopped ??= stoppingForLostAccess;
+          arriving.told = VOIDED_UNSTARTED;
+          const cutSince = async () => true;
+          return { followed: null, receiptAsked: false, cutSince };
+        }
         const via = await signIn;
         const endsWithAccount =
           (await cutOnArrival) === false &&
@@ -1239,6 +1277,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               voidStays,
               cutSince,
               arriving,
+              answers,
             ).subscribe(subscriber);
           } catch (thrown) {
             enter();
@@ -1558,6 +1597,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     cutSince: () => Promise<boolean | undefined> = async () => false,
     /** The turn as it came in, which may be stopped before it begins. */
     arriving: EnteringTurn = { tenant },
+    /** The work it goes on with after its person's answer (`answerFor`). */
+    answers?: string,
   ): Observable<BaseEvent> {
     const { threadId } = request;
     const runId = request.input.runId;
@@ -1576,7 +1617,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     const agentId = request.agent.agentId ?? "unknown";
     const startedAt = Date.now();
     /** Whose access was gone at any moment since: the turn is void. */
-    const since = workingSince(tenant) ?? startedAt;
+    const since = workingSince(tenant) ?? arriving.since ?? startedAt;
     const events: BaseEvent[] = [];
     /*
      * The turn's events go to the database while it runs (期九·二), a batch every `FLUSH_EVERY_EVENTS`
@@ -1675,6 +1716,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       this.delivery.runEnded(tenantId, taskId, {
         runId,
         failed,
+        workRef: entryCardRef ?? adopted ?? answers,
         ...(failed
           ? {
               error:
@@ -1778,7 +1820,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             tenantId: tenant,
             runRef: cardRef,
             ...(voided
-              ? { failed: true, voided: "begun" as const }
+              ? {
+                  failed: true,
+                  voided: arriving.told ? ("not begun" as const) : "begun",
+                }
               : { ...end, deliverableRef }),
             // A card the person's denial ended stays failed (`carryOnRunnerCard`), and so does a failed one
             // whose turn, carried on, only stopped for them again: nothing is done yet. A void one says so.
@@ -1852,10 +1897,12 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         endsWhenGivenUp(request.agent, held.givenUp);
       }
       const asStopped = stopperOf(arriving);
-      if (neverBegins(arriving)) neverRuns(request.agent);
+      if (neverBegins(arriving))
+        neverRuns(request.agent, request.input, arriving.told);
       const watch = watchForStop(request.agent, runId, events, {
         ref: entryCardRef ?? cardRef,
         row: workingRow(tenant),
+        since,
         lost: () => accessLost(this.database, tenant, since),
       });
       // Running from here, as the store counts it; `finally` covers a `run` that throws instead.
@@ -1977,9 +2024,24 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         }),
       );
     };
+    /** Disabled while its card was opened: its person reads why, as when it was a moment before (`run`). */
+    const toldWhy = async () => {
+      if (
+        personChat &&
+        arriving.stopped &&
+        arriving.asksAnew &&
+        (await accessLost(this.database, tenant, since).catch(() => false))
+      )
+        arriving.told = VOIDED_UNSTARTED;
+    };
     const before: Promise<unknown> | undefined = card ?? attached;
     const turn = before
-      ? from(before).pipe(switchMap((value) => stream(value !== false)))
+      ? from(
+          before.then(async (value) => {
+            await toldWhy();
+            return value;
+          }),
+        ).pipe(switchMap((value) => stream(value !== false)))
       : stream();
     /*
      * THE SERVER FOLLOWS ITS OWN TURN TO THE END, WHOEVER IS WATCHING.

@@ -145,6 +145,13 @@ export type RunAssertion = {
    * them, and the Bot's call may be answered by another, or by this one after a restart.
    */
   endsWithAccount?: string;
+  /**
+   * When the work this run does was accepted, or began to wait. A Bot can take seconds to get ready before
+   * its assertion is signed: its person's account disabled and given back in between ended the run all the
+   * same, and judged by when it was signed the assertion would work again. One signed before this existed
+   * is judged by that.
+   */
+  acceptedAt?: number;
 };
 
 type SignedRun = RunAssertion & { exp: number };
@@ -235,6 +242,9 @@ export function readRunAssertion(
       ...(payload.handoff ? { handoff: payload.handoff } : {}),
       ...(typeof payload.endsWithAccount === "string" && payload.endsWithAccount
         ? { endsWithAccount: payload.endsWithAccount }
+        : {}),
+      ...(typeof payload.acceptedAt === "number"
+        ? { acceptedAt: payload.acceptedAt }
         : {}),
     };
   } catch {
@@ -464,7 +474,7 @@ export async function authoriseAgentCall(options: {
   try {
     held = await options.accessHeldSince?.(
       assertion.actorId,
-      mintedAt(run, encryptionKey),
+      assertion.acceptedAt ?? mintedAt(run, encryptionKey),
     );
   } catch (error) {
     console.error(

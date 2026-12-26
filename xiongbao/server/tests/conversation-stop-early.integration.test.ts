@@ -18,19 +18,22 @@ import { createAcpTurnStore } from "../src/agents/acp/turns";
 import { createDatabase } from "../src/db/client";
 import {
   acpTurns,
+  revokedAccess,
   tasks,
   threadRunLiveness,
   threadRuns,
   threads,
   users,
 } from "../src/db/schema";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createTaskProjector } from "../src/tasks/projector";
-import { runAsTenant } from "../src/tenant/context";
+import { asPlatform, runAsTenant } from "../src/tenant/context";
 import {
   type SignedInWith,
   withSignInFrame,
   withWorkSignIn,
 } from "../src/tenant/sign-in-frame";
+import { VOIDED_REASON, VOIDED_UNSTARTED } from "../src/tenant/voided";
 import { markModelFree } from "../src/threads/model-free";
 import {
   PostgresAgentRunner,
@@ -184,12 +187,13 @@ const cardsOf = (runRef: string) =>
     database.select().from(tasks).where(eq(tasks.runRef, runRef)),
   );
 /** 库里存着的这段对话。 */
-async function stored({ threadId }: Turn) {
+async function kept({ threadId }: Turn) {
   const [row] = await as(alice, () =>
     database.select().from(threads).where(eq(threads.id, threadId)),
   );
-  return JSON.stringify(row?.messagesSnapshot ?? []);
+  return (row?.messagesSnapshot ?? []) as { role: string; content: string }[];
 }
+const stored = async (turn: Turn) => JSON.stringify(await kept(turn));
 
 beforeAll(async () => {
   for (const id of [alice, bob])
@@ -204,6 +208,11 @@ beforeEach(() => {
   stay = false;
 });
 afterAll(async () => {
+  await asPlatform(() =>
+    database
+      .delete(revokedAccess)
+      .where(eq(revokedAccess.email, `${alice}@example.test`)),
+  );
   for (const id of [alice, bob])
     await as(id, async () => {
       await database.delete(acpTurns).where(eq(acpTurns.tenantId, id));
@@ -722,6 +731,43 @@ test("停用整个人时，新对话的第一轮还没有主人，也停得住",
   expect(await others).toContain(EventType.TEXT_MESSAGE_CONTENT);
   expect(worked).toEqual([other.input.runId]);
 });
+
+for (const when of ["entering", "card"] as const)
+  for (const back of ["马上恢复", "过后才恢复"] as const)
+    test(`网页上刚发的一句，${when === "card" ? "正在开卡" : "还在进来"}时整个账号停用，${back}：说的话留着，写明没有交给员工，下一句照常`, async () => {
+      const door = gate();
+      const here = server({ [when]: door.pass });
+      const turn = said("整理周报");
+      const { runId } = turn.input;
+      const ended = heard(here, turn);
+      await door.arrived;
+      await suspendTenant(database, alice, { id: "boss" });
+      await here.stopTenant(alice);
+      if (back === "马上恢复") await restoreTenant(database, alice);
+      door.open();
+      expect((await ended).at(-1)).toBe(EventType.RUN_FINISHED);
+      if (back !== "马上恢复") await restoreTenant(database, alice);
+      expect(worked).toEqual([]);
+      expect(
+        (await kept(turn)).map(({ role, content }) => [role, content]),
+      ).toEqual([
+        ["user", "整理周报"],
+        ["assistant", VOIDED_UNSTARTED],
+      ]);
+      expect(await as(alice, () => whole(runId)).catch(String)).toContain(
+        "cancelled",
+      );
+      // 没开的不开，开了的收好：不当作答完。
+      await until(async () =>
+        (await cardsOf(runId)).every(({ status }) => status === "failed"),
+      );
+      expect((await cardsOf(runId)).map(({ lastError }) => lastError)).toEqual(
+        when === "card" ? [VOIDED_REASON] : [],
+      );
+      const next = said("那就先核对账单", turn.threadId);
+      expect(await heard(here, next)).toContain(EventType.TEXT_MESSAGE_CONTENT);
+      expect(worked).toEqual([next.input.runId]);
+    });
 
 test("停用整个人、别的副本传来的停止，也停得住还在进来的", async () => {
   for (const stop of [

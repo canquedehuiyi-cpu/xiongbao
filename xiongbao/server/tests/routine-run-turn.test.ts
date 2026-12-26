@@ -136,8 +136,8 @@ function harness(options: {
   tools?: HeadlessTool[];
   /** Defaults to the server's own, which admits everything while nothing is configured. */
   admission?: TurnAdmission;
-  /** What leaves nothing undone in a turn that is called off after it. */
-  handInStands?: (toolName: string, result: string) => boolean;
+  /** What counts as a turn's hand-in. */
+  handedIn?: (toolName: string, result: string) => boolean;
   /** A turn picked up again at the step it stopped on, as an approval's resume runs one. */
   continuation?: Parameters<
     ReturnType<typeof createTurnRunner>
@@ -242,7 +242,7 @@ function harness(options: {
       return agent;
     },
     ...(options.tools ? { toolsForTurn: async () => options.tools ?? [] } : {}),
-    ...(options.handInStands ? { handInStands: options.handInStands } : {}),
+    ...(options.handedIn ? { handedIn: options.handedIn } : {}),
     ...(options.turnTimeoutMs === undefined
       ? {}
       : { turnTimeoutMs: options.turnTimeoutMs }),
@@ -1185,7 +1185,7 @@ describe("a turn's admission", () => {
     const running = Promise.withResolvers<void>();
     const { run, calls } = harness({
       admission: async () => paused.signal,
-      handInStands: acceptedDelivery,
+      handedIn: acceptedDelivery,
       abortGraceMs: 40,
       drive: ({ agent, observer }) => {
         agent.messages = [

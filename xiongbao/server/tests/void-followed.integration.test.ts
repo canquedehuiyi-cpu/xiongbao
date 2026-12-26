@@ -53,7 +53,7 @@ import {
 } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
-const { done } = VOIDED_ACTION_REASONS;
+const { done, unsure } = VOIDED_ACTION_REASONS;
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const queue = createWorkQueue(database);
 const board = createTaskProjector(
@@ -160,7 +160,14 @@ async function person() {
     disabled.set(accountId, stop);
     await service.check(accountId);
   };
-  const seen = { sent: 0, spoke: 0, told: [] as string[], busy: true };
+  const seen = {
+    sent: 0,
+    spoke: 0,
+    told: [] as string[],
+    busy: true,
+    /** 动作发出去了，没等到回话：不知道做成没有。 */
+    lost: false,
+  };
   /** 员工接着做的一轮。没给就说一句「好了」。 */
   let next: (() => Promise<never>) | undefined;
   const tick = createApprovalResumeTick({
@@ -180,6 +187,7 @@ async function person() {
         continuation: currentApprovalContext(),
       });
       seen.sent += 1;
+      if (seen.lost) throw new Error("connection reset");
       return "发出去了";
     },
     database,
@@ -379,8 +387,14 @@ async function followed(who: Person, title = "发报价") {
       expect(await delivery.attachRun(who.id, id, runId)).toBe(true);
       return runId;
     },
-    end: (runId: string) =>
-      delivery.runEnded(who.id, id, { runId, failed: false }),
+    /** `workRef`：批准以后接着做的一轮，记着它接的是哪一轮。`cut`：没说完就被停下。 */
+    end: (runId: string, workRef?: string, cut = false) =>
+      delivery.runEnded(who.id, id, {
+        runId,
+        workRef,
+        failed: cut,
+        ...(cut ? { error: "The headless turn was cancelled." } : {}),
+      }),
   };
   const face = async () =>
     (await who.left()).cards.find((card) => card.id === id);
@@ -390,28 +404,34 @@ async function followed(who: Person, title = "发报价") {
 const suspends = (approvalId: string) =>
   new HeadlessToolSuspension("等你批准。", { kind: "approval", approvalId });
 
-test("A 在跟的卡，后来的一轮：第一个动作做了，接着做的一轮又停在第二个批准上，停用又恢复：卡上要说前一个做过了", async () => {
-  const who = await person();
-  const card = await followed(who);
-  await card.end(card.runRef);
-  const second = await card.begin();
-  const first = await who.ask(second, {});
-  await card.end(second);
-  await who.approve(first);
-  who.seen.busy = false;
-  await who.turn(async () => {
-    // 接着做的一轮，按真的运行器那样挂到对话里在跟的卡上。
-    const next = await card.begin();
-    // 真的运行器接着做时，卡还记着头一次停下的那一轮。
-    const approvalId = await who.ask(next, { n: 2, cardRef: second });
-    await card.end(next);
-    throw suspends(approvalId);
-  });
-  expect(who.seen).toMatchObject({ sent: 1, spoke: 1 });
-  await who.stop();
-  await who.back();
-  expect((await card.face())?.why).toBe(done);
-}, 30_000);
+test.each(["", "，他没理，说了句别的，员工答完了"])(
+  "A 在跟的卡，后来的一轮：第一个动作做了，接着做的一轮又停在第二个批准上%s，停用又恢复：卡上要说前一个做过了",
+  async (chats) => {
+    const who = await person();
+    const card = await followed(who);
+    await card.end(card.runRef);
+    const second = await card.begin();
+    const first = await who.ask(second, {});
+    await card.end(second);
+    await who.approve(first);
+    who.seen.busy = false;
+    await who.turn(async () => {
+      // 接着做的一轮，按真的运行器那样挂到对话里在跟的卡上。
+      const next = await card.begin();
+      // 真的运行器接着做时，卡还记着头一次停下的那一轮。
+      const approvalId = await who.ask(next, { n: 2, cardRef: second });
+      await card.end(next, second);
+      throw suspends(approvalId);
+    });
+    expect(who.seen).toMatchObject({ sent: 1, spoke: 1 });
+    if (chats) await card.end(await card.begin());
+    expect((await card.face())?.pending).toBeString();
+    await who.stop();
+    await who.back();
+    expect((await card.face())?.why).toBe(done);
+  },
+  30_000,
+);
 
 test("B 在跟的卡，后来的一轮动作做了，断开时说过；账号恢复，后来管理员停用又恢复：卡上仍说动作做过了", async () => {
   const who = await person();
@@ -472,23 +492,28 @@ test("D 同一段对话里在跟两张卡，老卡的一轮里动作做了，停
   }).toEqual({ older: done, newer: VOIDED_REASON });
 }, 30_000);
 
-test("E 例行任务的动作做了，同一段对话里还在跟另一件活，停用又恢复：那张卡不说动作做了", async () => {
-  const who = await person();
-  const report = await followed(who, "写周报");
-  await report.end(report.runRef);
-  const ref = await who.card();
-  const approvalId = await who.ask(randomUUID(), {
-    cardRef: ref,
-    initiator: { kind: "routine", id: ref },
-  });
-  await routine(who, ref, approvalId);
-  await who.approve(approvalId);
-  await who.stop();
-  await who.back();
-  const { runs } = await who.left();
-  expect(runs[0]).toEqual({ status: "skipped", why: done });
-  expect((await report.face())?.why).toBe(VOIDED_REASON);
-}, 30_000);
+test.each(["", "，员工接着做的一轮还挂过那张卡"])(
+  "E 例行任务的动作做了，同一段对话里还在跟另一件活%s，停用又恢复：那张卡不说动作做了",
+  async (hung) => {
+    const who = await person();
+    const report = await followed(who, "写周报");
+    await report.end(report.runRef);
+    const ref = await who.card();
+    const approvalId = await who.ask(randomUUID(), {
+      cardRef: ref,
+      initiator: { kind: "routine", id: ref },
+    });
+    await routine(who, ref, approvalId);
+    await who.approve(approvalId);
+    if (hung) await report.end(await report.begin(), ref);
+    await who.stop();
+    await who.back();
+    const { runs } = await who.left();
+    expect(runs[0]).toEqual({ status: "skipped", why: done });
+    expect((await report.face())?.why).toBe(VOIDED_REASON);
+  },
+  30_000,
+);
 
 test("F 任务里第一个动作做了，又停在第二个批准上，停用又恢复：任务列表也要说动作做过了", async () => {
   const who = await person();
@@ -531,4 +556,88 @@ test("F 任务里第一个动作做了，又停在第二个批准上，停用又
     return (await readTaskStates(database, who.id, rows, new Date())).get(id);
   });
   expect(state).toMatchObject({ failure: done, working: false });
+}, 30_000);
+
+test.each(
+  ["例行任务", "在跟的卡"].flatMap((kind) =>
+    ["又恢复", "停下来以后才恢复"].map((when) => [kind, when] as const),
+  ),
+)(
+  "%s：头一个动作没确认做成，第二个他没批准，员工正往下说时停用，%s：仍叫他先看看头一个有没有生效",
+  async (kind, when) => {
+    const who = await person();
+    const card = kind === "在跟的卡" ? await followed(who) : undefined;
+    const ref = card?.runRef ?? (await who.card());
+    const named = card ? {} : { initiator: { kind: "routine", id: ref } };
+    const first = await who.ask(card ? ref : randomUUID(), {
+      cardRef: ref,
+      ...named,
+    });
+    await card?.end(ref);
+    if (!card) await routine(who, ref, first);
+    who.seen.lost = true;
+    await who.approve(first);
+    who.seen.busy = false;
+    let second = "";
+    await who.turn(async () => {
+      const next = (await card?.begin()) ?? randomUUID();
+      second = await who.ask(next, { n: 2, cardRef: ref, ...named });
+      await card?.end(next, ref);
+      throw suspends(second);
+    });
+    await who.own(() => store.decide(who.id, second, "deny", "web"));
+    await who.turn(async () => {
+      const last = (await card?.begin()) ?? randomUUID();
+      await who.stop();
+      if (when === "又恢复") await who.back();
+      await card?.end(last, ref, true);
+      throw new Error("The headless turn was cancelled.");
+    });
+    if (when !== "又恢复") await who.back();
+    const { cards, runs } = await who.left();
+    expect(who.seen).toMatchObject({ sent: 1, spoke: 2 });
+    // 例行任务的写在那一次的运行记录里。
+    expect((card ? cards : runs).map(({ why }) => why)).toEqual([unsure]);
+  },
+  30_000,
+);
+
+test.each([
+  ["动作做了", done],
+  ["动作没确认做成", unsure],
+  ["没有停在哪个动作上", VOIDED_REASON],
+] as const)(
+  "在跟的卡，%s，停用又恢复，又一轮刚挂上来、没开始就让开了：卡上还写停住它时的那一句",
+  async (_, said) => {
+    const who = await person();
+    const card = await followed(who);
+    const asked =
+      said === VOIDED_REASON ? undefined : await who.ask(card.runRef, {});
+    await card.end(card.runRef);
+    who.seen.lost = said === unsure;
+    if (asked) await who.approve(asked);
+    await who.stop();
+    await who.back();
+    expect((await card.face())?.why).toBe(said);
+    const nudge = await card.begin();
+    // 挂上来就不说作废了：它要接着做。
+    expect((await card.face())?.why).toBeNull();
+    await delivery.detachRun(who.id, card.id, nudge);
+    expect((await card.face())?.why).toBe(said);
+  },
+  30_000,
+);
+
+test("只断开过熊宝，卡正等着本人批准，又一轮挂上来又让开了：卡上不说账号停用过", async () => {
+  const who = await person();
+  const card = await followed(who);
+  await who.ask(card.runRef, {});
+  await card.end(card.runRef);
+  await who.account(true);
+  const nudge = await card.begin();
+  await delivery.detachRun(who.id, card.id, nudge);
+  expect(await card.face()).toMatchObject({
+    status: "needs_action",
+    why: null,
+  });
 }, 30_000);

@@ -25,6 +25,7 @@ import { deliveryTools } from "../src/tasks/delivery-tools";
 import { createEvidenceGate } from "../src/tasks/evidence-gate";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { withSignInFrame } from "../src/tenant/sign-in-frame";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { testDatabaseUrl } from "./support/database";
 import { untilBlockedBy } from "./support/locks";
 import {
@@ -35,6 +36,7 @@ import {
   setUp,
   talks,
   tearDown,
+  until,
   type World,
   world,
 } from "./support/parked-world";
@@ -52,10 +54,19 @@ const takeOn = (title?: string): Call => [
   "accept_task",
   { ...(title ? { title } : {}), due_at: "1 小时", criteria: "都核对" },
 ];
+const handIn: Call = [
+  "deliver_task",
+  {
+    items: [{ kind: "note", ref: "报价 3 万", title: "报价" }],
+    checks: ["看过一遍"],
+  },
+];
 
 /** 停用以前调 `early`，放开以后（那时已经恢复）才调 `late`，都是真的看板工具；然后停着，直到有人停它。 */
 class TakesOnLate extends SaysAll {
   readonly half = Promise.withResolvers<void>();
+  /** 看板工具每一次的答复。 */
+  readonly answers: string[] = [];
   readonly #go = Promise.withResolvers<void>();
   readonly #acted = Promise.withResolvers<void>();
   #stop: () => void = () => {};
@@ -63,6 +74,7 @@ class TakesOnLate extends SaysAll {
     private readonly w: World,
     private readonly late: Call[],
     private readonly early: Call[] = [],
+    private readonly gate = createEvidenceGate(database),
   ) {
     super({ agentId: w.bot });
   }
@@ -75,7 +87,7 @@ class TakesOnLate extends SaysAll {
     this.ran += 1;
     const tools = deliveryTools({
       delivery,
-      gate: createEvidenceGate(database),
+      gate: this.gate,
       board,
       ownerUserId: this.w.id,
       agentId: this.w.bot,
@@ -89,7 +101,13 @@ class TakesOnLate extends SaysAll {
           new Observable<BaseEvent>((inner) => {
             runAsTenant(this.w.id, async () => {
               for (const [name, args] of calls)
-                await tools.find((tool) => tool.name === name)?.execute(args);
+                this.answers.push(
+                  String(
+                    await tools
+                      .find((tool) => tool.name === name)
+                      ?.execute(args),
+                  ),
+                );
             })
               .then(resolve, reject)
               .finally(() => inner.complete());
@@ -200,16 +218,7 @@ for (const [what, before, calls, early, cards] of [
       delivery.markTracked(w.id, await opened(w), `user:${w.id}`, {
         threadRef: `thread-${w.id}`,
       }),
-    [
-      takeOn(),
-      [
-        "deliver_task",
-        {
-          items: [{ kind: "note", ref: "报价 3 万", title: "报价" }],
-          checks: ["看过一遍"],
-        },
-      ],
-    ],
+    [takeOn(), handIn],
   ],
 ] as [
   string,
@@ -250,6 +259,57 @@ for (const [what, before, calls, early, cards] of [
     expect(await cardsOf(w)).toHaveLength(cards ?? 1);
     expect(await nudgedLater(w)).toEqual([]);
   }, 40_000);
+
+for (const [what, calls] of [
+  ["接下以后交的", [takeOn(), handIn]],
+  ["没接下就交的", [handIn]],
+] as [string, Call[]][])
+  test(`${what}活，正在核对时停用：不收，卡不算交了，恢复以后也不自己接着做`, async () => {
+    const w = await world("mail");
+    const checking = Promise.withResolvers<void>();
+    const checked = Promise.withResolvers<void>();
+    const gate = createEvidenceGate(database);
+    const agent = new TakesOnLate(w, calls, [], {
+      ...gate,
+      checkEvidence: async (input) => {
+        checking.resolve();
+        await checked.promise;
+        return gate.checkEvidence(input);
+      },
+    });
+    const turn = createTurnRunner({
+      ...w.ports,
+      buildAgentFor: async () => agent,
+      toolsForTurn: async () => [COMPUTER],
+    });
+    const ran = runAsTenant(w.id, () =>
+      turn({
+        ownerUserId: w.id,
+        routineId: "follow-up",
+        agentId: w.bot,
+        threadId: `thread-${w.id}`,
+        instruction: "把这件事办了",
+        initiator: { kind: "person" },
+      } as never),
+    ).catch(() => undefined);
+    await agent.half.promise;
+    await until(w.cards, (cards) => cards.length > 0);
+    const acted = agent.goOn();
+    await checking.promise;
+    await w.ban();
+    checked.resolve();
+    await acted;
+    expect(agent.answers).toHaveLength(calls.length);
+    expect(agent.answers.at(-1)).toContain("账号停用过");
+    await checkRunningTurnsForTests();
+    await ran;
+    await w.back();
+    expect(await w.cards()).toEqual([
+      { status: "running", why: VOIDED_REASON },
+    ]);
+    expect(await cardsOf(w)).toEqual([true]);
+    expect(await nudgedLater(w)).toEqual([]);
+  }, 30_000);
 
 for (const failed of [true, false])
   test(`恢复那一笔还没写完，停用前的那一轮${failed ? "被停下" : "说完"}收尾：卡仍停着，不自己接着做`, async () => {

@@ -3,7 +3,7 @@ import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { isThreadBusy } from "@xiongbao/toolkit/lease";
 import { askedForAToolBefore } from "@xiongbao/toolkit/run-turn";
-import { BotPausedError, whyNotRun } from "../agents/lifecycle";
+import { voidedAt, whyNotRun } from "../agents/lifecycle";
 import { worthTryingAgain } from "../provider-error";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import {
@@ -18,6 +18,7 @@ import {
   type HoldConversation,
   NEVER_FREE_REASON,
 } from "../threads/one-at-a-time";
+import { recording } from "../threads/stopped-runs";
 import { isRunErrorCode } from "../wire-codes";
 import type { WorkQueue } from "../work/queue";
 import {
@@ -134,9 +135,7 @@ const computerWasAway = (error: unknown) =>
 
 /** Whether a turn that ended with this error had not begun. */
 const neverStarted = (error: unknown) =>
-  isThreadBusy(error) ||
-  computerWasAway(error) ||
-  (error instanceof BotPausedError && !error.begun);
+  computerWasAway(error) || voidedAt(error) === "not begun";
 
 /** The longest a run waits in all, in whole minutes, for the sentence that says it gave up. */
 function waitedFor({ firstMs, maxMs, tries }: BusyRetry): string {
@@ -512,6 +511,7 @@ export function createResponsibilityEngine(options: {
             );
         };
         const controller = new AbortController();
+        const { during, recorded } = recording();
         /** Put back on the queue to wait for its conversation, or ended as void: not finished here. */
         let released = false;
         /** The conversation, once it is this run's. */
@@ -577,10 +577,12 @@ export function createResponsibilityEngine(options: {
               // runner's own card is the only mark this run leaves.
               cardOwnedByCaller: carded,
             });
-          const result = await runWaitingAsTenant(context.tenantId, item, () =>
-            signIn
-              ? withWorkSignIn(context.ownerUserId, signIn.via, turn)
-              : turn(),
+          const result = await during(() =>
+            runWaitingAsTenant(context.tenantId, item, () =>
+              signIn
+                ? withWorkSignIn(context.ownerUserId, signIn.via, turn)
+                : turn(),
+            ),
           );
           if (lostLease) throw lostLease;
           // Its person stopped it half-way: what it had said is not the goal's result, and is not sent.
@@ -599,7 +601,8 @@ export function createResponsibilityEngine(options: {
           report.succeeded.push(runId);
           // The reply is a thing to look at, not a done deal: the review lane is where it goes.
           await closeCard(false, deliverableRefOf(result));
-          if (onReply) {
+          // Empty when it ended by handing its card in: that is on the card, not a line to say.
+          if (onReply && result.replyText) {
             try {
               await runAsTenant(context.tenantId, () =>
                 onReply(context, result.replyText),
@@ -747,8 +750,12 @@ export function createResponsibilityEngine(options: {
           stopped = true;
           if (timer) clearTimeout(timer);
           await renewing;
-          await conversation?.release();
-          if (!released) await finish(item.key);
+          try {
+            await conversation?.release();
+            if (!released) await finish(item.key);
+          } finally {
+            recorded();
+          }
         }
       }
       return report;

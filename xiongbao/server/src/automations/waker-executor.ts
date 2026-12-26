@@ -46,6 +46,7 @@ import {
   type Try,
   WAIT_AT_MOST_MS,
 } from "../threads/one-at-a-time";
+import { untilRecorded } from "../threads/stopped-runs";
 import { markUntrusted } from "../untrusted-content";
 import { automationFlowInputs } from "../wakerflows/plan";
 import type { WakerFlowStore } from "../wakerflows/store";
@@ -639,7 +640,8 @@ export function createWakerAutomationExecutor(
       return;
     }
 
-    await say(replyText);
+    // Empty when it ended by handing its card in: that is on the card, not a line to say.
+    if (replyText) await say(replyText);
     await store.finishFiring(firing.id, "succeeded");
     const deliverableRef = deliverableRefOf(produced);
     // Its owner's account was disabled and is back since it answered: the card says void, and so does
@@ -691,14 +693,19 @@ export function createWakerAutomationExecutor(
               const taken: Try = carded ? { card: "before" } : {};
               let outcome: "busy" | undefined;
               try {
-                outcome = await runAsOwner(
-                  firing,
-                  ownerUserId,
-                  event,
-                  since,
-                  queued || since !== undefined,
-                  taken,
-                );
+                const fire = () =>
+                  runAsOwner(
+                    firing,
+                    ownerUserId,
+                    event,
+                    since,
+                    queued || since !== undefined,
+                    taken,
+                  );
+                // A WakerFlow only starts here: its steps go on past this, and each records its own end.
+                outcome = await (target.kind === "waker"
+                  ? untilRecorded(fire)
+                  : fire());
               } finally {
                 await taken.held?.release();
               }

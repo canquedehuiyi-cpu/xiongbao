@@ -1706,8 +1706,8 @@ export function createGroupConversations(deps: {
     rowId: string;
     runId: string;
     text: string;
-    /** The turn listed files of its own, which are shown only with the row. */
-    hasFiles?: boolean;
+    /** Files the turn listed, which are shown only with the row. */
+    files?: readonly GroupTurnArtifacts[];
     continuation?: ApprovalContinuation;
   }): Promise<
     | { status: "allowed" }
@@ -1715,8 +1715,13 @@ export function createGroupConversations(deps: {
     | { status: "pending"; details: Record<string, unknown> }
   > {
     if (!deps.privateShare) return { status: "allowed" };
+    // Files without a word are asked about by their names: what is allowed once is those, and no others.
+    const files = input.text
+      ? []
+      : (input.files ?? []).flatMap(({ value }) => value.files);
+    const content = input.text || files.map(({ path }) => path).join("\n");
     // Nothing said and nothing listed has nothing of the owner's to hold back; files are held either way.
-    if (!input.text && !input.hasFiles) return { status: "allowed" };
+    if (!content) return { status: "allowed" };
     const recipients = await deps.store.members(input.channelId);
     const continuation: ApprovalContinuation = input.continuation ?? {
       runId: input.runId,
@@ -1738,7 +1743,8 @@ export function createGroupConversations(deps: {
         recipientUserIds: recipients,
         label: "this group conversation",
       },
-      content: input.text,
+      content,
+      versions: files.flatMap(({ sha256 }) => sha256 ?? []),
       origin: { kind: "unknown" },
       continuation,
     });
@@ -2335,6 +2341,7 @@ export function createGroupConversations(deps: {
        * posted (`announceHandoff`), with its hirer.
        */
       const detached = (result as { detached?: boolean }).detached === true;
+      const shownArtifacts = detached || bot.hiredBy ? [] : artifacts;
       const gate = detached
         ? ({ status: "allowed" } as const)
         : await shareGate({
@@ -2345,11 +2352,11 @@ export function createGroupConversations(deps: {
             rowId: id,
             runId,
             text: result.replyText,
+            files: shownArtifacts,
           });
       const shownMarks = detached ? [] : ownMarks();
       // 外部员工的轮次不走这里的步数（它在自己那台电脑上跑），不记。
       const shownLimit = detached || bot.hiredBy ? null : limited;
-      const shownArtifacts = detached || bot.hiredBy ? [] : artifacts;
       const shownPlan = detached ? null : ownPlan();
       const shownReasoning = detached ? null : ownReasoning();
       if (gate.status === "pending") {
@@ -2404,11 +2411,18 @@ export function createGroupConversations(deps: {
         });
       saved = true;
       savedReply = result.replyText;
-      consentsPosted = relayStarted = off;
-      await deps.activity?.(turn, agentId, result.replyText, `group:${id}`);
+      // Ended by handing its card in, it has no words to preview or to hand to another employee.
+      const handedIn = !detached && !result.replyText;
+      consentsPosted = off;
+      relayStarted = off || handedIn;
+      if (handedIn)
+        await announceTranscript(turn.channelId).catch(() => undefined);
+      else
+        await deps.activity?.(turn, agentId, result.replyText, `group:${id}`);
       if (off) return;
       consentsPosted = true;
       await postConsents(turn, agentId, threadId, id, consents);
+      if (handedIn) return;
       relayStarted = true;
       await relay(turn, bot, id, result.replyText, bots, runId);
     } catch (error) {
@@ -2522,7 +2536,7 @@ export function createGroupConversations(deps: {
                 rowId: id,
                 runId,
                 text: shown,
-                hasFiles: true,
+                files: leftFiles,
               }).catch(() => ({ status: "denied", message: shown }) as const);
         if (gate.status === "pending") {
           await settle(id, "", "waiting", {
@@ -2917,6 +2931,7 @@ export function createGroupConversations(deps: {
         | { text?: unknown; continuation?: ApprovalContinuation }
         | undefined;
       if (held && typeof held.text === "string") {
+        const files = storedTurnArtifacts(row.details.heldTurnArtifacts);
         // A reply held for the owner's permission: nothing to re-run, only whether to show it now.
         const gate = await shareGate({
           ownerUserId: row.ownerUserId,
@@ -2926,6 +2941,7 @@ export function createGroupConversations(deps: {
           rowId: row.id,
           runId: runIdFor(row.id),
           text: held.text,
+          files,
           ...(held.continuation ? { continuation: held.continuation } : {}),
         });
         if (gate.status === "pending") return { replyText: "" };
@@ -2946,14 +2962,14 @@ export function createGroupConversations(deps: {
         }
         const {
           privateShare: _held,
-          heldTurnArtifacts,
+          heldTurnArtifacts: _files,
           heldFailure,
           ...rest
         } = row.details;
         // 主人放行了回复：扣着的文件清单随它一起放出来。
         const kept = {
           ...rest,
-          ...withTurnArtifacts(storedTurnArtifacts(heldTurnArtifacts)),
+          ...withTurnArtifacts(files),
         };
         if (heldFailure === true) {
           // A failed turn's message and files, held the same way: shown as the failure it was.
@@ -2976,6 +2992,11 @@ export function createGroupConversations(deps: {
           undefined,
           true,
         );
+        // Only files, from one that handed its work in: no words to preview or to hand on (`runBot`).
+        if (!held.text) {
+          await announceTranscript(row.channelId).catch(() => undefined);
+          return { replyText: "" };
+        }
         const shown: GroupTurn = {
           ownerUserId: row.ownerUserId,
           channelId: row.channelId,
@@ -3141,8 +3162,14 @@ export function createGroupConversations(deps: {
         if (off || (await workVoided(row.ownerUserId))) {
           await deps.store.finish(
             row.id,
-            // Going on from an action that was allowed, and may be done: nobody is asked to say it again.
-            row.details.approvalId ? GROUP_WAITING_ENDED : VOIDED_IN_GROUP,
+            // Going on from an action that was allowed, and may be done, or with its work handed in: nobody
+            // is asked to say it again.
+            row.details.approvalId ||
+              [...earlier, ...resumedMarks].some(
+                ({ kind }) => kind === "delivered",
+              )
+              ? GROUP_WAITING_ENDED
+              : VOIDED_IN_GROUP,
             "failed",
             allMarks(),
           );

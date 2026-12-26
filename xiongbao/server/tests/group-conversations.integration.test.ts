@@ -1322,11 +1322,16 @@ describe("group conversations in PostgreSQL", () => {
     const state = {
       decision: "pending" as "pending" | "approved" | "denied",
       asked: 0,
+      /** 问的是哪一样：放行一次只放行它。 */
+      about: [] as string[],
     };
     const privateShare = createPrivateShareCheck({
       approvals: {
-        open: async () => {
+        open: async (action) => {
           state.asked += 1;
+          state.about.push(
+            `${(action.args as { preview?: string }).preview} ${action.actionDigest}`,
+          );
           return { id, status: state.decision } as never;
         },
         list: async () => [],
@@ -1472,6 +1477,125 @@ describe("group conversations in PostgreSQL", () => {
       }
       const raw = await rawTranscript(teammate, channel.id);
       for (const secret of DELIVERY_CONTENT) expect(raw).not.toContain(secret);
+    });
+
+  // 没有话可问，电脑上留下的文件名还是派活人自己的：和有话的回复一样先问他。
+  for (const decided of ["approved", "denied"] as const)
+    test(`交了成果、一句话没说，只留下了文件：放行以前群里看不到文件名，${decided === "approved" ? "放行了文件跟着出来，不发空预览，也不转给别的员工" : "不放行就一直看不到"}`, async () => {
+      const owner = await person();
+      const teammate = await person();
+      const ada = await as(owner, () => bot(owner, "Ada"));
+      const grace = await as(owner, () => bot(owner, "Grace"));
+      const shareId = `${prefix}-silent-files-${decided}`;
+      const { state, privateShare } = askingShare(shareId);
+      const said: string[] = [];
+      let reread = 0;
+      const files = [
+        { ...leftFile("工资表-2026.xlsx"), sha256: "a".repeat(64) },
+        { ...leftFile("工资表-2026.xlsx"), sha256: "b".repeat(64) },
+        leftFile("花名册.xlsx"),
+      ];
+      const { conversations, calls, audit } = service({
+        replies: {
+          [ada]: (input) => {
+            input.onCustom?.({
+              name: TURN_ARTIFACTS_EVENT,
+              value: {
+                botId: ada,
+                files: [files[calls.length - 1]],
+                scanned: 1,
+                scanTruncated: false,
+                omitted: 0,
+              },
+            });
+            input.onCustom?.({ name: "delivery.delivered", value: DELIVERED });
+            return "";
+          },
+        },
+        privateShare,
+        activity: async (_turn, _agentId, text) => {
+          said.push(text);
+        },
+        announce: async () => {
+          reread += 1;
+        },
+      });
+      const channel = await as(owner, () =>
+        conversations.create(owner.id, { agentIds: [ada, grace] }),
+      );
+      await as(owner, async () => {
+        await conversations.addMember(owner.id, channel.id, {
+          email: await emailOf(teammate),
+        });
+        await conversations.send(owner.id, channel.id, {
+          id: `${shareId}-ask`,
+          text: "整理一下工资表",
+          agentId: ada,
+        });
+        await drain(conversations);
+      });
+      said.length = 0;
+      reread = 0;
+      /** 同事读到的那一行，和他在库里能查到的有没有文件名。 */
+      const seen = async () => {
+        const { messages } = await as(teammate, () =>
+          conversations.list(teammate.id, channel.id),
+        );
+        const row = messages.find((message) => message.agentId === ada);
+        const raw = await rawTranscript(teammate, channel.id);
+        return {
+          status: row?.status,
+          files: (row?.turnArtifacts ?? []).flatMap(({ value }) =>
+            value.files.map(({ path }) => path),
+          ),
+          inRows: raw.includes("工资表-2026"),
+        };
+      };
+      expect({ asked: state.asked, ...(await seen()) }).toEqual({
+        asked: 1,
+        status: "waiting",
+        files: [],
+        inRows: false,
+      });
+
+      state.decision = decided;
+      const decision = await as(owner, () =>
+        conversations.continueWaiting(shareId, async () => {
+          throw new Error("a held reply is shown, not re-run");
+        }),
+      );
+      await as(owner, () => drain(conversations));
+      expect(decision).toEqual({ replyText: "" });
+      expect(await seen()).toEqual(
+        decided === "approved"
+          ? { status: "completed", files: ["工资表-2026.xlsx"], inRows: true }
+          : { status: "failed", files: [], inRows: false },
+      );
+      expect(said).toEqual([]);
+      // 没有话可发，开着的群页面靠这一下重读。
+      if (decided === "approved") expect(reread).toBe(1);
+      expect(calls.map(({ agentId }) => agentId)).toEqual([ada]);
+      expect(audit).toEqual([]);
+      // 问的时候说得出是哪个文件；放行的时候问的是同一件事。
+      expect(state.about).toEqual([
+        expect.stringContaining("工资表-2026.xlsx "),
+        state.about[0] as string,
+      ]);
+
+      // 同一个名字换了内容、又一个文件，都要再问：放行一次只放行那一份。
+      state.decision = "pending";
+      for (const again of [1, 2])
+        await as(owner, async () => {
+          await conversations.send(owner.id, channel.id, {
+            id: `${shareId}-again-${again}`,
+            text: "再整理一份",
+            agentId: ada,
+          });
+          await drain(conversations);
+        });
+      expect(state.about).toHaveLength(4);
+      expect(new Set(state.about).size).toBe(3);
+      expect(state.about[3]).toContain("花名册.xlsx ");
     });
 
   test("轮次中途等工具审批：等之前和恢复后走的步骤都记在这一行上，分享检查照常", async () => {

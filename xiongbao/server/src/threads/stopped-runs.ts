@@ -51,7 +51,9 @@ type Running = {
   ref: string;
   /** 这一轮的活是从队列的哪一行领来的（`rowName`，tenant/working-since.ts）。 */
   row?: string;
-  /** 它的人能不能用断过没有。 */
+  /** 这一轮的活是什么时候收下的，或者从什么时候起等着的。 */
+  since: number;
+  /** 从那以后，它的人能不能用断过没有。 */
   lost: () => Promise<boolean>;
   last?: LastWord;
   /** 它的交付被接受的那一刻问的，和说完最后一句时问的一样。 */
@@ -140,6 +142,14 @@ export const endingInTime = (): { refs: string[]; rows: string[] } => {
 export const accessLostSince = async (runId: string): Promise<boolean> =>
   (await running.get(runId)?.lost()) === true;
 
+/** 正在跑的这一轮，它的活是什么时候收下的，或者从什么时候起等着的。写进交给别处运行的员工的凭证里。 */
+export const acceptedSince = (runId: string): number | undefined =>
+  running.get(runId)?.since;
+
+/** 正在跑的这一轮，它的活挂在哪张卡、哪条运行记录上：接着做的一轮有自己的编号，它的活还是原来那一件。 */
+export const workOf = (runId: string): string | undefined =>
+  running.get(runId)?.ref;
+
 /** 这一轮的员工跑在别处，走网址连的：它问过本人以后停不停，我们管不到。 */
 export function runsElsewhere(runId: string): void {
   const run = running.get(runId);
@@ -182,6 +192,14 @@ function noteEnding(runId: string, ending: Ending, last?: LastWord): void {
 /** 收了尾的这一轮，活是停用以前就做完的：照实记做完，后来停用的不作废它。问过 {@link saidAll} 以后才答得准。 */
 export const endedInTime = (runId: string): boolean =>
   endings.get(runId)?.last?.inTime === true;
+
+/** 刚被停下的这一轮，活在停用以前就做完了没有：先听说它被停、还没问过 {@link saidAll} 的那一处问。 */
+export async function doneBeforeStop(runId: string): Promise<boolean> {
+  const run = running.get(runId);
+  const last = run ? doneAt(run) : endings.get(runId)?.last;
+  await last?.asked;
+  return last?.inTime === true;
+}
 
 /**
  * 还没开始就被停下、又碰上对话正忙的一轮：没有开工，也不再回去等，所以没经过 {@link watchForStop}。照停下的记，不然
@@ -246,15 +264,29 @@ export const carryOnsInTime = (): string[] =>
   [...carrying.keys()].filter(carryOnInTime);
 
 /** 领活的那一处记结果的时候，它的那一轮：流已经关了，{@link endingInTime} 还要认得它。 */
-const beingRecorded = new AsyncLocalStorage<{ forget?: () => void }>();
+type Recording = { forget?: () => void; over?: true };
+const beingRecorded = new AsyncLocalStorage<Recording>();
 
-/** 领来的一件活，从起那一轮到结果都记好（包括领来的那一行收掉）为止。 */
+/** 领来的一件活，从起那一轮到结果都记好（包括领来的那一行收掉）为止：`during` 里起那一轮，都记好了叫 `recorded`。 */
+export function recording() {
+  const held: Recording = {};
+  return {
+    during: <T>(work: () => Promise<T>): Promise<T> =>
+      beingRecorded.run(held, work),
+    recorded: () => {
+      held.over = true;
+      held.forget?.();
+    },
+  };
+}
+
+/** 同上，`work` 从起那一轮做到都记好。 */
 export async function untilRecorded<T>(work: () => Promise<T>): Promise<T> {
-  const held: { forget?: () => void } = {};
+  const { during, recorded } = recording();
   try {
-    return await beingRecorded.run(held, work);
+    return await during(work);
   } finally {
-    held.forget?.();
+    recorded();
   }
 }
 
@@ -285,7 +317,7 @@ export function watchForStop(
   agent: AbstractAgent,
   runId: string,
   events: readonly BaseEvent[],
-  about: Pick<Running, "ref" | "row" | "lost">,
+  about: Pick<Running, "ref" | "row" | "since" | "lost">,
 ): {
   saw: (event: BaseEvent) => void;
   short: () => boolean;
@@ -305,9 +337,9 @@ export function watchForStop(
   const forget = () => {
     if (running.get(runId) === run) running.delete(runId);
   };
-  // 也只认领来的活自己的那一轮。
+  // 也只认领来的活自己的那一轮。都记好以后才叫起来的，没有人再来收它。
   const held = beingRecorded.getStore();
-  const recorded = held !== undefined && !held.forget;
+  const recorded = held !== undefined && !held.forget && !held.over;
   if (recorded) held.forget = forget;
   const abort = agent.abortRun;
   agent.abortRun = () => {

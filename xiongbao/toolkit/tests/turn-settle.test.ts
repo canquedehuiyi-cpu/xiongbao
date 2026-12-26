@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import type { Message } from "@ag-ui/client";
+import { AbstractAgent, type Message } from "@ag-ui/client";
+import { EMPTY, Observable } from "rxjs";
 import {
   HeadlessToolSuspension,
   XIONGBAO_WAITING_METADATA,
 } from "../src/headless-tools";
 import {
+  createTurnRunner,
   settle,
   type TurnEvidence,
   turnInput,
@@ -413,5 +415,92 @@ describe("turnInput", () => {
     expect(input.tools.map((tool) => tool.name)).toEqual(["offered"]);
     expect(input.context).toEqual([]);
     expect("resume" in input).toBe(false);
+  });
+});
+
+/** 只有这一处真的跑一轮：交付被接受以后才被叫停的，等它收尾等多久。 */
+describe("交付以后被叫停的一轮", () => {
+  const HANDED_IN = [
+    {
+      id: "assistant_call",
+      role: "assistant",
+      content: "",
+      toolCalls: [
+        {
+          id: "call_1",
+          type: "function",
+          function: { name: "deliver_task", arguments: "{}" },
+        },
+      ],
+    },
+    { id: "tool_1", role: "tool", toolCallId: "call_1", content: "收下了" },
+  ] as Message[];
+
+  class Employee extends AbstractAgent {
+    readonly stopped = Promise.withResolvers<void>();
+    run = () => EMPTY;
+    override abortRun = () => this.stopped.resolve();
+  }
+
+  /** 停下以后过 `closesAfter` 毫秒它的流才关；停下的宽限只有 20 毫秒，列文件的另有 `observeGraceMs`。 */
+  async function calledOff(
+    closesAfter: number,
+    observed: Partial<Parameters<typeof createTurnRunner>[0]>,
+  ) {
+    const agent = new Employee({ agentId: "bot" });
+    const calledOffBy = new AbortController();
+    const running = Promise.withResolvers<void>();
+    const turn = createTurnRunner({
+      intelligence: {
+        getOrCreateThread: async () => ({}),
+        getThreadMessages: async () => ({ messages: [] }),
+        ɵacquireThreadLock: async (lock: object) => lock,
+        ɵrenewThreadLock: async () => ({}),
+        ɵcleanupThreadLock: async () => undefined,
+      } as never,
+      runner: {
+        run: () =>
+          new Observable((out) => {
+            agent.messages = [...agent.messages, ...HANDED_IN];
+            void agent.stopped.promise
+              .then(() => Bun.sleep(closesAfter))
+              .then(() => out.complete());
+            running.resolve();
+          }),
+        stop: async () => true,
+      } as never,
+      admission: async () => calledOffBy.signal,
+      buildAgentFor: async () => agent,
+      handedIn: (_tool, result) => result === "收下了",
+      abortGraceMs: 20,
+      ...observed,
+    })({
+      ownerUserId: "person",
+      routineId: "routine",
+      agentId: "bot",
+      threadId: "thread",
+      instruction: "把订单提交了",
+    });
+    await running.promise;
+    calledOffBy.abort();
+    return turn.then(
+      ({ replyText }) => ({ replyText }),
+      (error: Error) => error.message,
+    );
+  }
+  const listing = { observeTurn: <T>(stream: T) => stream };
+
+  test("停下以后还要列它留下的文件：等到列完，算它做完了", async () => {
+    expect(
+      await calledOff(150, { ...listing, observeGraceMs: 10_000 }),
+    ).toEqual({ replyText: "" });
+  });
+
+  test("没有文件要列的不多等；要列的，等过了头也不再等", async () => {
+    const cancelled = "The headless turn was cancelled.";
+    expect(await calledOff(5_000, { observeGraceMs: 10_000 })).toBe(cancelled);
+    expect(await calledOff(5_000, { ...listing, observeGraceMs: 20 })).toBe(
+      cancelled,
+    );
   });
 });

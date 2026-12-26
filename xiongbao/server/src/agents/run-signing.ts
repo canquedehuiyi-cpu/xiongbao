@@ -1,4 +1,6 @@
 import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
+import { workingSince } from "../tenant/working-since";
+import { acceptedSince } from "../threads/stopped-runs";
 import { runEndsWithAccount } from "../xiongbao-account/sign-in";
 import { mintedAt, mintRunAssertion, readRunAssertion } from "./callback-token";
 
@@ -46,11 +48,13 @@ export const createRunSigner =
         mintedAt(previousAssertion, encryptionKey),
       );
     }
+    const acceptedAt = acceptedSince(runId) ?? workingSince(actorId);
     return mintRunAssertion(
       {
         botId,
         actorId,
         runId,
+        ...(acceptedAt === undefined ? {} : { acceptedAt }),
         ...(threadId === undefined ? {} : { threadId }),
         initiator,
         ...(depth ? { depth } : {}),

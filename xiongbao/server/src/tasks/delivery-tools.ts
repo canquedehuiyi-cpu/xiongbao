@@ -870,6 +870,11 @@ export function deliveryTools(options: {
             : undefined;
         // Each hand-in its own line id: a second, identical hand-in after a 退回 is its own card.
         const deliveredLine = randomUUID();
+        // 上面的检查要花时间：这中间停用的，和一开始就问到的一样不收。
+        if (await accessLostSince(run.runId)) {
+          if (autoAccepted) await delivery.holdTakenOn(tenantId, run.runId);
+          return VOIDED_ROUND;
+        }
         const merged = await delivery.delivered(tenantId, card.id, {
           eventId: deliveredLine,
           runId: run.runId,

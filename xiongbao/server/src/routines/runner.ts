@@ -43,6 +43,7 @@ import {
   type Try,
   WAIT_AT_MOST_MS,
 } from "../threads/one-at-a-time";
+import { untilRecorded } from "../threads/stopped-runs";
 import {
   type SignInOfWork,
   WORK_CUT_REASON,
@@ -660,7 +661,8 @@ export function createRoutineRunner(options: {
        * order can lose the run row — this one is the browser's order: what was said lands in the
        * channel, and then the firing is closed.
        */
-      await say(replyText);
+      // Empty when it ended by handing its card in: that is on the card, not a line to say.
+      if (replyText) await say(replyText);
       await routineStore.finishRun(routineRunId, "succeeded");
       if (carded && board) {
         await board
@@ -738,7 +740,7 @@ export function createRoutineRunner(options: {
        * alternative is a firing that vanishes without a line anywhere.
        */
       try {
-        const waits = await runOnce(routineRunId);
+        const waits = await untilRecorded(() => runOnce(routineRunId));
         if (waits && (await options.conversation?.keep(waits)) === false) {
           await runAsTenant(waits.tenantId, () =>
             routineStore.finishRun(

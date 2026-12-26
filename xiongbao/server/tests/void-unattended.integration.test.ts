@@ -53,6 +53,7 @@ import { accessLost, isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { cardOfTurn } from "../src/tenant/void-records";
 import { VOIDED_IN_GROUP, VOIDED_REASON } from "../src/tenant/voided";
+import { ThreadUnavailableError } from "../src/threads/postgres-runner";
 import { runErrorCode } from "../src/wire-codes";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -348,6 +349,8 @@ describe("长期目标", () => {
         code: "THREAD_LOCK_FAILED",
       }),
     );
+  /** 门已经进了，组装员工的时候停用：对话运行器不让它开始。 */
+  const refused: Moment = () => Promise.reject(new ThreadUnavailableError());
   /** 供应商那边忙，员工已经开过口。 */
   const limited: Moment = () => Promise.reject(new Error("rate limited"));
 
@@ -450,7 +453,7 @@ describe("长期目标", () => {
       }, 30_000);
 
   test("领在手里、员工还没开工，停用又恢复：作废，次数退回，不放回去再等", async () => {
-    for (const reason of [offline, busy, undefined]) {
+    for (const reason of [offline, busy, refused, undefined]) {
       const id = await person();
       const runId = await asked(id, await goal(id));
       happens = async (user) => {

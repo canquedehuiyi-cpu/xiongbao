@@ -163,7 +163,9 @@ export function createTurnRunner(
   const run = createToolkitTurnRunner({
     admission: serverTurnAdmission,
     modelNamedIn,
-    handInStands: acceptedDelivery,
+    // 交付即收尾（`tasks/delivery-end.ts`）：交付被接受以后没再说话的一轮算做完了，不算什么也没说；
+    // 交付以后才被停下的也一样。
+    handedIn: acceptedDelivery,
     answered: serverTurnAnswered,
     scope: serverTurnScope,
     observeTurn: serverTurnObserved,

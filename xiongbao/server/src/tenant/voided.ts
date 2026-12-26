@@ -8,6 +8,13 @@ export {
   withoutWhoseAccount,
 } from "@xiongbao/shared/voided-work";
 
+/**
+ * What a conversation says under what its person had just sent from the page as their account was disabled,
+ * when no employee had been given it yet.
+ */
+export const VOIDED_UNSTARTED =
+  "账号停用过，这句话还没有交给员工，什么都没有做，也不会自己接着做。还需要的话，请重新交代。";
+
 /** `VOIDED_REASON` in a group, where everybody reads it and nobody else's account is their business. */
 export const VOIDED_IN_GROUP = "这一轮没有接着做，需要的话请重新说一遍。";
 /** The same, of a round whose approved action may have been done: said again, it would be done twice. */

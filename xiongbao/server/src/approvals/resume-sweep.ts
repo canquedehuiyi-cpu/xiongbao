@@ -882,6 +882,8 @@ export function createApprovalResumeTick(deps: {
                 input.ownerUserId,
                 { id: input.approvalId, action },
                 voided ?? VOIDED_REASON,
+                // Another action of the same work may have been done: what says so is not taken back.
+                voided ? undefined : [VOIDED_REASON],
               );
               const { inGroup } = await endWaiters(
                 action,

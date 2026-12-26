@@ -39,6 +39,7 @@ import {
   notInArray,
   or,
   type SQL,
+  type SQLWrapper,
   sql,
 } from "drizzle-orm";
 import { ATTEMPTS } from "../approvals/lines";
@@ -94,6 +95,7 @@ import { PHONE_TASK_RUNS } from "../phone-tasks/store";
 import { nextOccurrence, ScheduleRefusedError } from "../routines/schedule";
 import { holdCards } from "../tasks/account-cut";
 import { TASK_RUNS } from "../tasks/state";
+import { steadyRunId } from "../threads/one-at-a-time";
 import {
   carryOnInTime,
   carryOnsInTime,
@@ -110,8 +112,11 @@ import {
   endGroupWaiting,
   followedCardOf,
   giveBackQuota,
+  handedInBy,
+  isInSharedGroup,
   onCard,
   sayTurnsVoid,
+  sayWhyClosed,
   uncount,
   voidAfterAction,
   voidGroupTurn,
@@ -211,9 +216,11 @@ const waiting = (userId: string, tries: Readonly<Record<string, number>>) =>
 /**
  * An answer from the employee somebody was asked through, still to be written where it was asked
  * (`goesHome`, agents/handoff-runner.ts). The work was done before the ban, and this is all of it anybody
- * is shown.
+ * is shown. Not in a group others are in: what an employee says there waits for its owner's word, who was
+ * out (`overBeforeTheBan`).
  */
-const answersGoingHome = sql`(${workItems.kind} = 'bot.message' and ${workItems.payload}->>'answerIn' <> '' and ${workItems.payload}->>'answer' <> '')`;
+const answersGoingHome = sql`(${workItems.kind} = 'bot.message' and ${workItems.payload}->>'answerIn' <> '' and ${workItems.payload}->>'answer' <> ''
+  and not ${isInSharedGroup(sql`${workItems.payload}->>'answerIn'`)})`;
 
 /** End everything of this person's that is queued or waiting, inside the transaction that lets them back in. */
 export async function voidWaitingWork(
@@ -230,6 +237,7 @@ export async function voidWaitingWork(
     .orderBy(responsibilities.id)
     .for("update");
   const { over, rows } = await overBeforeTheBan(tx, userId);
+  const goingOn = await workGoingOn(tx, userId);
   // Before the queue rows and the turns they are looked up by.
   const followed = await voidAfterActions(tx, userId, over);
   await voidGoalsAfterActions(tx, userId, over);
@@ -246,10 +254,12 @@ export async function voidWaitingWork(
   // After the queue: a firing writes its run and then asks whether its item is still its own.
   await voidRuns(tx, userId, over);
   await voidGroupReplies(tx, userId, replies, over);
+  await sayWhyClosed(tx, userId, refs);
   await giveBackQuota(tx, userId, [...unstarted, ...goals, ...refs]);
   // Then the board, which says of every card what became of the work above.
-  for (const [card, reason] of await lastRounds(tx, userId))
-    if (!followed.has(card)) followed.set(card, reason);
+  for (const [card, reason] of await lastRounds(tx, userId, goingOn))
+    if (!followed.has(card) || reason === VOIDED_ACTION_REASONS.unsure)
+      followed.set(card, reason);
   await voidCards(
     tx,
     userId,
@@ -431,6 +441,9 @@ async function sayWhatWasDone(tx: Transaction, userId: string): Promise<void> {
         await voidAfterAction(tx, userId, one.request, reason, [VOIDED_REASON]);
 }
 
+/** What an external employee's turn goes by on the board; one taken off its queue runs under a name of its own. */
+const refOfTurn = sql`coalesce(turn.prompt->>'runRef', 'acp-' || turn.turn_id)`;
+
 /**
  * The work an action was for, by the ref its card and its run go by. An external employee's permission is
  * answered inside its turn and names only that.
@@ -438,7 +451,7 @@ async function sayWhatWasDone(tx: Transaction, userId: string): Promise<void> {
 const workOfAction = sql<
   string | null
 >`case when ${approvalRequests.runId} like 'acp:%' then
-  (select coalesce(turn.prompt->>'runRef', 'acp-' || turn.turn_id) from ${acpTurns} turn
+  (select ${refOfTurn} from ${acpTurns} turn
     where turn.tenant_id = ${approvalRequests.ownerUserId} and turn.turn_id = substr(${approvalRequests.runId}, 5))
   else coalesce(${approvalRequests.action}->'continuation'->>'cardRef', ${approvalRequests.action}->'continuation'->>'runId') end`;
 
@@ -447,7 +460,9 @@ async function begunActions(
   tx: Transaction,
   userId: string,
   which: SQL | undefined,
-): Promise<{ request: ApprovalRecord; work: string; reason: string }[]> {
+): Promise<
+  { request: ApprovalRecord; runId: string; work: string; reason: string }[]
+> {
   const begun = await tx
     .select({
       id: approvalRequests.id,
@@ -474,7 +489,7 @@ async function begunActions(
     const request = row as ApprovalRecord;
     if (!work) return [];
     if (!runId.startsWith("acp:"))
-      return [{ request, work, reason: voidedReasonSince(request) }];
+      return [{ request, runId, work, reason: voidedReasonSince(request) }];
     // The computer was told to go ahead, and nothing it has reported says what came of that.
     if (!request.decision?.startsWith("allow")) return [];
     const { action } = request;
@@ -490,6 +505,7 @@ async function begunActions(
             continuation: { ...continuation, cardRef: work },
           },
         },
+        runId,
         work,
         reason: VOIDED_ACTION_REASONS.unsure,
       },
@@ -498,32 +514,116 @@ async function begunActions(
 }
 
 /**
- * What became of the actions of each followed card's last round, where that round had not ended by itself:
- * still on, stopped for a decision that is void now, or broken off. The rounds before it are over, and have
- * said what they did. A round that was carried on is the same one, by the card its first turn is filed under.
+ * The work an employee was going on with, or was next to, from what the person has dealt with: a decision,
+ * a question, the computer, a site to sign in to. By the ref the work goes by, and read before any of that
+ * is ended: a turn that carries work on has a run of its own, and nothing else says whose work it is until
+ * it is over. Not what the person never answered: they may have gone on with something else since.
+ */
+async function workGoingOn(tx: Transaction, userId: string): Promise<string[]> {
+  // Not one out of tries, which nobody takes again: the work has gone on without it since.
+  const due = (kind: "approval.resume" | "person.response" | "sign-in.turn") =>
+    and(
+      eq(workItems.kind, kind),
+      isNull(workItems.finishedAt),
+      or(
+        lt(workItems.attempts, ENDED_KINDS[kind]),
+        gt(workItems.leaseUntil, now),
+      ),
+    );
+  const inQueue = (kind: Parameters<typeof due>[0], key: SQLWrapper) =>
+    sql`exists (select 1 from ${workItems} where ${due(kind)} and ${workItems.key} = ${key})`;
+  const rows: { continuation: unknown }[] = [
+    ...(await tx
+      .select({
+        continuation: sql`${approvalRequests.action}->'continuation'`,
+      })
+      .from(approvalRequests)
+      .where(
+        and(
+          eq(approvalRequests.ownerUserId, userId),
+          inQueue("approval.resume", approvalRequests.id),
+        ),
+      )),
+    ...(await tx
+      .select({ continuation: sql`${workItems.payload}->'question'` })
+      .from(workItems)
+      .where(and(due("person.response"), theirs(userId)))),
+    ...(await tx
+      .select({ continuation: computerWaits.continuation })
+      .from(computerWaits)
+      .where(
+        and(
+          eq(computerWaits.ownerUserId, userId),
+          eq(computerWaits.status, "resuming"),
+        ),
+      )),
+    ...(await tx
+      .select({ continuation: signInRequests.continuation })
+      .from(signInRequests)
+      .where(
+        and(
+          eq(signInRequests.ownerUserId, userId),
+          inQueue("sign-in.turn", signInRequests.id),
+        ),
+      )),
+  ];
+  return [
+    ...new Set(rows.flatMap(({ continuation }) => cardOf(continuation) ?? [])),
+  ];
+}
+
+/**
+ * What became of the actions of each followed card's last round, and of the one it still waits for a
+ * decision in. The other rounds are over, and have said what they did. A round that was carried on is the
+ * same one, by the ref its first turn goes by: the lines of the turns after it name that (`workRef`), and
+ * what is still being gone on with says it itself (`goingOn`).
+ *
+ * A turn of other work may have hung on the card, being in the same conversation: a routine's, carried on.
+ * Its own ref is on no line of the card, and what it did says nothing of the card.
  */
 async function lastRounds(
   tx: Transaction,
   userId: string,
+  goingOn: readonly string[],
 ): Promise<Map<string, string>> {
+  /** Whether `ref` is work of this card, and not only of the conversation it is in. */
+  const its = (card: "card" | "chain" | "work", ref: SQL) => {
+    const of = sql.raw(card);
+    return sql`(${ref} = ${of}.run_ref or exists (
+      select 1 from ${taskEvents} own
+      where own.tenant_id = ${userId} and own.task_id = ${of}.id and own.detail->>'runId' = ${ref}))`;
+  };
   const open = (await tx.execute(sql`
-    with last as materialized (
-      select card.id, card.active_run_ref is not null or card.last_error is not null as unfinished,
-        coalesce(card.active_run_ref, (
-          select line.detail->>'runId' from ${taskEvents} line
-          where line.tenant_id = card.tenant_id and line.task_id = card.id
-            and line.kind in ('run_ended', 'run_failed') and line.detail->>'runId' is not null
-          order by line.created_at desc limit 1), card.run_ref) as run
+    with recursive last as materialized (
+      select card.id, card.run_ref, card.pending_approval_id,
+        coalesce(card.active_run_ref, line.run, card.run_ref) as run
       from ${tasks} card
-      where card.tenant_id = ${userId} and card.tracked and card.status in ('running', 'needs_action'))
-    select last.id as card, coalesce(asked.work, last.run) as round
-    from last
-    left join lateral (
-      select ${workOfAction} as work, bool_or(${approvalRequests.result}->>'error' = ${VOIDED_REASON}) as voided
-      from ${approvalRequests}
-      where ${approvalRequests.ownerUserId} = ${userId} and ${approvalRequests.runId} = last.run
-      group by 1 limit 1) asked on true
-    where last.run is not null and (last.unfinished or asked.voided)`)) as unknown as {
+      left join lateral (
+        select line.detail->>'runId' as run from ${taskEvents} line
+        where line.tenant_id = card.tenant_id and line.task_id = card.id
+          and line.kind in ('run_ended', 'run_failed') and line.detail->>'runId' is not null
+          and (line.detail->>'workRef' is null or ${its("card", sql`line.detail->>'workRef'`)})
+        order by line.created_at desc limit 1) line on true
+      where card.tenant_id = ${userId} and card.tracked and card.status in ('running', 'needs_action')),
+    chain as (
+      select last.id, last.run_ref, ${workOfAction} as ref from last join ${approvalRequests}
+        on ${approvalRequests.ownerUserId} = ${userId}
+          and (${approvalRequests.runId} = last.run or ${approvalRequests.id} = last.pending_approval_id)
+      union
+      select last.id, last.run_ref, going.ref
+        from last, jsonb_array_elements_text(${JSON.stringify(goingOn)}::text::jsonb) going(ref)),
+    work as (
+      (select last.id, last.run_ref, last.run as ref from last where last.run is not null
+        union
+        select chain.* from chain where ${its("chain", sql`chain.ref`)})
+      union
+      select work.id, work.run_ref, line.detail->>'workRef' from work join ${taskEvents} line
+        on line.tenant_id = ${userId} and line.task_id = work.id and line.detail->>'runId' = work.ref
+        where ${its("work", sql`line.detail->>'workRef'`)})
+    select work.id as card, work.ref as round from work
+    union
+    select last.id, ${refOfTurn} from last join ${acpTurns} turn
+      on turn.tenant_id = ${userId} and starts_with(last.run, 'acp-' || turn.turn_id)`)) as unknown as {
     card: string;
     round: string;
   }[];
@@ -797,7 +897,20 @@ async function voidTurns(tx: Transaction, userId: string): Promise<string[]> {
     .set({ status: "interrupted", updatedAt: now })
     .where(and(mine, turnNotOver))
     .returning({ turnId: acpTurns.turnId, threadId: acpTurns.threadId });
-  await sayTurnsVoid(tx, [...queued, ...stopped]);
+  // Said once more where the computer had been told to go ahead with something, that would be done twice.
+  const permission = (turnId: string) => `acp:${turnId}`;
+  const allowed = await begunActions(
+    tx,
+    userId,
+    among(
+      approvalRequests.runId,
+      stopped.map(({ turnId }) => permission(turnId)),
+    ),
+  );
+  const acted = stopped.flatMap(({ turnId }) =>
+    allowed.some(({ runId }) => runId === permission(turnId)) ? turnId : [],
+  );
+  await sayTurnsVoid(tx, [...queued, ...stopped], new Set(acted));
   return queued.map(({ turnId, runRef }) => cardOfTurn(turnId, runRef));
 }
 
@@ -1412,12 +1525,16 @@ async function voidQueue(
   }));
   await recordUnfired(tx, userId, rows);
   return {
-    // A routine's firing has its card only if a person wrote in the conversation just as it was to start.
-    refs: rows.flatMap(({ kind, key, attempts }) =>
-      ["channel.dispatch", "routine.turn"].includes(kind) && attempts === 0
-        ? [key]
-        : [],
-    ),
+    // Most have a card only if a person wrote in the conversation just as they were to start.
+    refs: rows.flatMap(({ kind, key, attempts, payload }) => {
+      // A hand-off's tries each have a run of their own (`steadyRunId`, agents/handoff-runner.ts). One
+      // that was put back after it had begun is only to be told of.
+      if (kind === "bot.message")
+        return payload.begun ? [] : steadyRunId(kind, key, attempts + 1);
+      if (attempts > 0) return [];
+      if (kind === "bot.wakeup") return steadyRunId(kind, key);
+      return ["channel.dispatch", "routine.turn"].includes(kind) ? key : [];
+    }),
     replies: rows.flatMap(({ kind, key, payload }) =>
       kind === "group.turn" && Array.isArray(payload.agentIds)
         ? [
@@ -1525,21 +1642,17 @@ async function voidGroupReplies(
     .orderBy(groupMessages.id)
     .for("update");
   const ended = open.filter(({ id }) => !isOver(id));
-  // One that went on from an action and stopped again: said once more, that action would be done twice.
-  const acted = new Set(
-    ended.length === 0
-      ? []
-      : (
-          await begunActions(
-            tx,
-            userId,
-            among(
-              workOfAction,
-              ended.map(({ id }) => runIdFor(id)),
-            ),
-          )
-        ).flatMap(({ work, reason }) => (reason === VOIDED_REASON ? [] : work)),
-  );
+  const runs = ended.map(({ id }) => runIdFor(id));
+  // One that handed its work in, or went on from an action and stopped again: said once more, that would
+  // be done twice.
+  const acted = new Set(await handedInBy(tx, userId, runs));
+  if (runs.length > 0)
+    for (const { work, reason } of await begunActions(
+      tx,
+      userId,
+      among(workOfAction, runs),
+    ))
+      if (reason !== VOIDED_REASON) acted.add(work);
   for (const text of [GROUP_WAITING_ENDED, VOIDED_IN_GROUP]) {
     const lines = ended.flatMap(({ id }) =>
       acted.has(runIdFor(id)) === (text === GROUP_WAITING_ENDED) ? id : [],

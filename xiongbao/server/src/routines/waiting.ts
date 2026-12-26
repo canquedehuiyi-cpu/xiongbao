@@ -25,6 +25,7 @@ import {
   backToWaiting,
   waitingFrom,
 } from "../threads/one-at-a-time";
+import { untilRecorded } from "../threads/stopped-runs";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkItem, WorkQueue } from "../work/queue";
 import type { WaitingFiring } from "./runner";
@@ -133,7 +134,7 @@ export function createWaitingFirings(deps: {
         maxAttempts: 1,
       });
       return items.map((item) =>
-        carryOn(item).catch((error) =>
+        untilRecorded(() => carryOn(item)).catch((error) =>
           console.error(
             JSON.stringify({
               type: "routine-waiting-error",
