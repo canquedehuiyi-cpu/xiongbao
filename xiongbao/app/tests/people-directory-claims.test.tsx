@@ -207,7 +207,7 @@ describe("成员页 › 目录认不出的人", () => {
   test(
     "要留意的事按这个人的情况列出来",
     async () => {
-      const cases: [Changes, RegExp][] = [
+      const cases: [Changes, ...RegExp[]][] = [
         [
           { account: { providers: ["credential"], emailVerified: false } },
           /邮箱没有验证过，谁都可能填这个邮箱/,
@@ -259,16 +259,25 @@ describe("成员页 › 目录认不出的人", () => {
         [
           { inherits: true, account: { formerIds: ["gone-1"] } },
           /原来的条目（编号 gone-1）交给这个人/,
+          /现在没有停用，原来的主人还能登录。.*移除他的访问权限/,
+        ],
+        [
+          {
+            inherits: true,
+            account: { formerIds: ["gone-1"], revokedBy: "administrator" },
+          },
+          /原来的条目（编号 gone-1）交给这个人/,
+          /访问权限已经移除/,
         ],
       ];
-      for (const [changes, words] of cases) {
+      for (const [changes, ...words] of cases) {
         const { user } = await openPeople(() => ({
           claims: [claimWith(changes)],
         }));
         const dialog = await openDialog(user);
         expect(
           dialog.getAllByRole("listitem").map((one) => one.textContent),
-        ).toEqual([expect.stringMatching(words)]);
+        ).toEqual(words.map((one) => expect.stringMatching(one)));
         cleanup();
         queryClient.clear();
         globalThis.fetch = originalFetch;

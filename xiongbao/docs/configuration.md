@@ -921,17 +921,21 @@ been confirmed. The directory believes that it is done with them, so once they a
 made to send them again (Okta: force a sync; Entra: provision on demand). For somebody else, change the
 user name as well as the address there.
 
-It also makes no difference whether the directory stopped them first, or had them active again in between.
-Whoever the new id is could sign in to the account through the company, so once anybody has signed in to
-it, the entry gets another id only when the account's own company sign-in shows that id or an administrator
-confirms that it is the same person. Until then the directory is answered with 409 and nothing else
-in that request is done, unless it deactivates them, which always goes through; whoever uses the account
-goes on using it. Correcting the `externalId` mapping needs nobody for people who have never signed in, and
-none for those whose company sign-in carries the corrected id: set `SCIM_SIGN_IN_PROVIDER` first.
-Everybody else is confirmed one by one. That is also so when the company moves to another identity
-provider and its directory takes over the entries of the old one. If an older version let such a change
-through, the new id opens nothing here and is listed when this version starts, and nobody is stopped.
-Once they are confirmed, make the directory send them again, or restart the server.
+It also makes no difference whether the directory stopped them first, or had them active again in
+between. Whoever the new id is could sign in to the account through the company, so once anybody has
+signed in to it, the entry gets another id only when the account's own company sign-in shows that id or
+an administrator confirms that it is the same person. Until then the directory is answered with 409 and
+nothing else in that request is done, unless it deactivates them, which always goes through; whoever
+uses the account goes on using it. That includes somebody who has left and whom the directory had
+active again before it gave their entry away: the account is open to them until the directory
+deactivates them again or an administrator removes them. The page says so.
+
+Correcting the `externalId` mapping needs nobody for people who have never signed in, and none for
+those whose company sign-in carries the corrected id: set `SCIM_SIGN_IN_PROVIDER` first. Everybody else
+is confirmed one by one. That is also so when the company moves to another identity provider and its
+directory takes over the entries of the old one. If an older version let such a change through, the new
+id opens nothing here and is listed when this version starts, and nobody is stopped. Once they are
+confirmed, make the directory send them again, or restart the server.
 
 Confirming who somebody is lifts no ban. Somebody an administrator removed stays out until an
 administrator lets them in again. Somebody the directory itself had stopped comes back only when the

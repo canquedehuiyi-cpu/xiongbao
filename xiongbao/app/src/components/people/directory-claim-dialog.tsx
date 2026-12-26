@@ -180,6 +180,9 @@ function cautions(claim: DirectoryClaim, own: boolean): string[] {
       `公司目录里还有这个账号的旧条目${held.externalId ? `（编号 ${held.externalId}）` : ""}。请先在目录里删除旧条目，才能确认是同一个人。`,
     claim.inherits &&
       `目录想把原来的条目${account.formerIds[0] ? `（编号 ${account.formerIds[0]}）` : ""}交给这个人。用户名和邮箱可能换了人用，请先问清楚。`,
+    claim.inherits &&
+      account.revokedBy === null &&
+      "这个账号现在没有停用，原来的主人还能登录。他要是已经离职，请在成员名单里另外移除他的访问权限。",
     account.stoppedUnnamed &&
       "目录停用这个账号的时候没有给能用的编号，所以从编号看不出以前是谁在用。请问清楚账号的主人是谁。",
     own &&
