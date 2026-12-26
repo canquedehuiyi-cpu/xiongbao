@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -20,19 +21,56 @@ import {
   runTransfer,
 } from "./offsite-backup";
 
-function findPgBinDir(): string | null {
-  for (const candidate of [
-    "/usr/lib/postgresql/16/bin",
-    "/usr/lib/postgresql/17/bin",
-    "/usr/lib/postgresql/15/bin",
-  ]) {
-    if (
-      existsSync(join(candidate, "initdb")) &&
-      existsSync(join(candidate, "pg_ctl")) &&
-      existsSync(join(candidate, "pg_dump")) &&
-      existsSync(join(candidate, "pg_restore")) &&
-      existsSync(join(candidate, "psql"))
-    ) {
+const REQUIRED_PG_BINARIES = [
+  "initdb",
+  "pg_ctl",
+  "pg_dump",
+  "pg_restore",
+  "psql",
+] as const;
+const KNOWN_PG_MAJORS = ["18", "17", "16", "15"] as const;
+const MIN_SUPPORTED_PG_MAJOR = 15;
+const REAL_PG_TEST_TIMEOUT_MS = 30_000;
+
+function hasAllPgBinaries(dir: string): boolean {
+  return REQUIRED_PG_BINARIES.every((name) => {
+    const full = join(dir, name);
+    try {
+      return existsSync(full) && statSync(full).isFile();
+    } catch {
+      return false;
+    }
+  });
+}
+
+function findPgBinDir(options?: {
+  rootDir?: string;
+  overrideDir?: string;
+}): string | null {
+  const overrideRaw =
+    options?.overrideDir ?? process.env.OFFSITE_BACKUP_PG_BIN_DIR;
+  if (overrideRaw !== undefined && overrideRaw.trim() !== "") {
+    const trimmed = overrideRaw.trim();
+    return hasAllPgBinaries(trimmed) ? trimmed : null;
+  }
+
+  const rootDir = options?.rootDir ?? "/usr/lib/postgresql";
+  const majors = new Set<string>(KNOWN_PG_MAJORS);
+  if (existsSync(rootDir)) {
+    try {
+      for (const entry of readdirSync(rootDir)) {
+        if (/^\d+$/.test(entry) && Number(entry) >= MIN_SUPPORTED_PG_MAJOR) {
+          majors.add(entry);
+        }
+      }
+    } catch {
+      // Ignore unreadable root directories and fall back to known majors.
+    }
+  }
+  const sortedMajors = [...majors].sort((a, b) => Number(b) - Number(a));
+  for (const major of sortedMajors) {
+    const candidate = join(rootDir, major, "bin");
+    if (hasAllPgBinaries(candidate)) {
       return candidate;
     }
   }
@@ -73,11 +111,67 @@ function mustExec(cmd: string, args: string[], env: NodeJS.ProcessEnv, input?: s
   return res.stdout;
 }
 
+test("findPgBinDir supports PostgreSQL 18+, preserves older versions, skips incomplete dirs, and honors overrideDir", () => {
+  const root = mkdtempSync(join(tmpdir(), "xb-pg-detect-"));
+  cleanupDirs.push(root);
+
+  const populate = (dir: string, bins: readonly string[]) => {
+    mkdirSync(dir, { recursive: true });
+    for (const bin of bins) {
+      writeFileSync(join(dir, bin), "");
+    }
+  };
+
+  // Only PG 16 present (older supported version preserved).
+  populate(join(root, "16", "bin"), REQUIRED_PG_BINARIES);
+  expect(findPgBinDir({ rootDir: root, overrideDir: "" })).toBe(
+    join(root, "16", "bin"),
+  );
+
+  // Incomplete PG 18 dir is skipped in favor of complete PG 16.
+  populate(join(root, "18", "bin"), ["psql", "pg_dump"]);
+  expect(findPgBinDir({ rootDir: root, overrideDir: "" })).toBe(
+    join(root, "16", "bin"),
+  );
+
+  // Complete PG 18 is preferred over PG 16.
+  populate(join(root, "18", "bin"), REQUIRED_PG_BINARIES);
+  expect(findPgBinDir({ rootDir: root, overrideDir: "" })).toBe(
+    join(root, "18", "bin"),
+  );
+
+  // Complete future major (e.g. PG 19) is detected numerically descending.
+  populate(join(root, "19", "bin"), REQUIRED_PG_BINARIES);
+  expect(findPgBinDir({ rootDir: root, overrideDir: "" })).toBe(
+    join(root, "19", "bin"),
+  );
+
+  // Unsupported older major (PG 14) is ignored when newer supported dirs are absent.
+  const oldRoot = mkdtempSync(join(tmpdir(), "xb-pg-detect-old-"));
+  cleanupDirs.push(oldRoot);
+  populate(join(oldRoot, "14", "bin"), REQUIRED_PG_BINARIES);
+  expect(findPgBinDir({ rootDir: oldRoot, overrideDir: "" })).toBeNull();
+
+  // Explicit overrideDir takes precedence, and incomplete overrideDir returns null instead of falling back.
+  const customDir = join(root, "custom-pg", "bin");
+  populate(customDir, REQUIRED_PG_BINARIES);
+  expect(findPgBinDir({ rootDir: root, overrideDir: customDir })).toBe(
+    customDir,
+  );
+  const incompleteCustom = join(root, "incomplete-pg", "bin");
+  populate(incompleteCustom, ["psql"]);
+  expect(
+    findPgBinDir({ rootDir: root, overrideDir: incompleteCustom }),
+  ).toBeNull();
+});
+
 test.skipIf(!PG_BIN && !REQUIRE_REAL_PG)(
   "real PostgreSQL pg_dump -Fc, encrypted archive, corruption refusal, and isolated empty-DB restore drill",
   () => {
     if (!PG_BIN) {
-      throw new Error("OFFSITE_BACKUP_REQUIRE_REAL_PG=1 but PostgreSQL server binaries were not found");
+      throw new Error(
+        "OFFSITE_BACKUP_REQUIRE_REAL_PG=1 but PostgreSQL server binaries (initdb/pg_ctl/pg_dump/pg_restore/psql) were not found under /usr/lib/postgresql/<18|17|16|15>/bin or OFFSITE_BACKUP_PG_BIN_DIR",
+      );
     }
     const initdb = join(PG_BIN, "initdb");
     const pgCtl = join(PG_BIN, "pg_ctl");
@@ -350,5 +444,5 @@ GRANT SELECT ON public.synthetic_notes TO xiongbao_app;
 
     mustExec(psql, ["-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", `DROP DATABASE "${targetDb}";`], sockEnv);
   },
-  30_000,
+  REAL_PG_TEST_TIMEOUT_MS,
 );

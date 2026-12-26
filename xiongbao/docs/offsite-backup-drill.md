@@ -5,7 +5,7 @@
 - 工具：[scripts/ops/offsite-backup.ts](../scripts/ops/offsite-backup.ts)
 - 安全策略与脱敏守卫：[scripts/ops/offsite-backup-guards.ts](../scripts/ops/offsite-backup-guards.ts)
 - 合成数据自动测试：[scripts/ops/offsite-backup.test.ts](../scripts/ops/offsite-backup.test.ts)
-- PostgreSQL 16 隔离实库演练测试：[scripts/ops/offsite-backup-pg.test.ts](../scripts/ops/offsite-backup-pg.test.ts)
+- PostgreSQL 隔离实库演练测试（自动探测 PG 18/17/16/15 及更高主版本）：[scripts/ops/offsite-backup-pg.test.ts](../scripts/ops/offsite-backup-pg.test.ts)
 
 ## 安全边界与默认约束
 
@@ -88,12 +88,18 @@ bun scripts/ops/offsite-backup.ts drill \
 
 ```bash
 cd xiongbao
-# 无外部依赖的离线合成测试（使用合成 pg_dump/pg_restore/psql 桩）
+# 无外部依赖的离线合成测试（使用合成 pg_dump/pg_restore/psql 桩；多步骤/子进程流程已单列 30s/20s 超时）
 bun test --config=/dev/null ./scripts/ops/offsite-backup.test.ts
 
-# 真实 PostgreSQL 16 隔离实库演练（无 PG 服务端二进制时自动 skip；设 OFFSITE_BACKUP_REQUIRE_REAL_PG=1 强制执行）
+# 真实 PostgreSQL 隔离实库演练（自动按主版本降序探测 /usr/lib/postgresql/<18|17|16|15|...>/bin；无 PG 服务端二进制时自动 skip）
+# 设 OFFSITE_BACKUP_REQUIRE_REAL_PG=1 强制执行；自定义路径可通过 OFFSITE_BACKUP_PG_BIN_DIR 指定（含全部 5 个二进制）
 OFFSITE_BACKUP_REQUIRE_REAL_PG=1 bun test --config=/dev/null ./scripts/ops/offsite-backup-pg.test.ts
 ```
+
+超时与探测说明：
+
+- `offsite-backup.test.ts` 中涉及多轮备份/传输/校验/隔离演练的 `full offline lifecycle` 与损坏拒绝测试单列 `30s` 超时；其余含子进程/多步操作测试单列 `20s` 超时，避免受 Bun 默认 `5s` 超时限制。
+- `offsite-backup-pg.test.ts` 中的 `findPgBinDir` 会跳过缺件目录，按主版本数值降序优先选用完整安装的 `18` / `17` / `16` / `15`（及更高主版本）；显式设置 `OFFSITE_BACKUP_PG_BIN_DIR` 时仅校验该目录，不静默回退到其他版本。实库演练用例单列 `30s` 超时。
 
 （在已安装依赖的完整环境中可直接运行 `bun test ./scripts/ops/`。）
 

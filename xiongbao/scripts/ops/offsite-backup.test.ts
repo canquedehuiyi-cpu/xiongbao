@@ -35,6 +35,9 @@ import {
   redactValue,
 } from "./offsite-backup-guards";
 
+const LIFECYCLE_TEST_TIMEOUT_MS = 30_000;
+const SUBPROCESS_TEST_TIMEOUT_MS = 20_000;
+
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -443,7 +446,7 @@ test("full offline lifecycle: backup -> transfer -> verify -> freshness -> isola
   expect(readStubState(ctx.stubs.stateFile).existingDbs).not.toContain(
     "xb_offsite_drill_happy_01",
   );
-});
+}, LIFECYCLE_TEST_TIMEOUT_MS);
 
 test("refuses unquiesced backup, insecure key mode, co-located key, and wrong key", () => {
   const root = makeScratch();
@@ -531,7 +534,7 @@ test("refuses unquiesced backup, insecure key mode, co-located key, and wrong ke
       pgRestoreBin: ctx.stubs.pgRestorePath,
     }),
   ).toThrow(/MANIFEST_SIGNATURE_INVALID/i);
-});
+}, SUBPROCESS_TEST_TIMEOUT_MS);
 
 test("blocks plaintext config files, secret content, symlinks escaping root, and stray slot files", () => {
   const root = makeScratch();
@@ -621,7 +624,7 @@ test("blocks plaintext config files, secret content, symlinks escaping root, and
       pgRestoreBin: ctx.stubs.pgRestorePath,
     }),
   ).toThrow(/Unexpected file/i);
-});
+}, SUBPROCESS_TEST_TIMEOUT_MS);
 
 test("rejects truncated, bit-flipped, trailing-byte, tampered-manifest, swapped-archive, and corrupted-dump restores before creating DB", () => {
   const root = makeScratch();
@@ -772,7 +775,7 @@ test("rejects truncated, bit-flipped, trailing-byte, tampered-manifest, swapped-
       pgRestoreBin: ctx.stubs.pgRestorePath,
     }),
   ).toThrow(/valid archive/i);
-});
+}, LIFECYCLE_TEST_TIMEOUT_MS);
 
 test("chunked AEAD encryption catches wrong key, tail truncation, bit flip, and trailing bytes", () => {
   const root = makeScratch();
@@ -937,7 +940,7 @@ test("isolation guards refuse production DB names, existing DBs, non-empty resto
       psqlBin: ctx.stubs.psqlPath,
     }),
   ).toThrow(/must be empty/i);
-});
+}, SUBPROCESS_TEST_TIMEOUT_MS);
 
 test("freshness alerts detect OK, STALE_WARN, EXPIRED, CLOCK_SKEW, MISSING, and leftover .partial transfers", () => {
   const root = makeScratch();
@@ -1022,7 +1025,7 @@ test("freshness alerts detect OK, STALE_WARN, EXPIRED, CLOCK_SKEW, MISSING, and 
   expect(partial.alerts.some((a) => a.code === "PARTIAL_TRANSFER_PRESENT")).toBe(
     true,
   );
-});
+}, SUBPROCESS_TEST_TIMEOUT_MS);
 
 test("receipts and CLI failure output redact credentials, emails, tokens, and IPv4 addresses", () => {
   const dirty = redactValue({
@@ -1092,7 +1095,7 @@ test("receipts and CLI failure output redact credentials, emails, tokens, and IP
   const parsed = JSON.parse(res.stdout) as { status: string; unverified: string[] };
   expect(parsed.status).toBe("FAIL");
   expect(parsed.unverified.length).toBeGreaterThan(0);
-});
+}, SUBPROCESS_TEST_TIMEOUT_MS);
 
 test("rejects malicious tar traversal and mismatched cross-component database/files inside encrypted archive", () => {
   const root = makeScratch();
@@ -1312,5 +1315,5 @@ test("rejects malicious tar traversal and mismatched cross-component database/fi
       pgRestoreBin: ctx.stubs.pgRestorePath,
     }),
   ).toThrow(/CROSS_COMPONENT_TOKEN_MISMATCH/i);
-});
+}, SUBPROCESS_TEST_TIMEOUT_MS);
 
