@@ -273,8 +273,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // M5: one `asPlatform` is `adminRead`, the reads behind admin drafting
   // routes (audit questions, what-if, grant decisions), taken only while the capability is held.
   // 又一个 `asPlatform`：`configureSignIn` 按请求头问是哪次登录，和旁边的 `getSession` 一样。
-  // 再一个：启动时读「强制 SSO」，决定只留熊宝账号登录生不生效；那时还没有人，只读这一项部署设置。
-  "src/index.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 11 },
+  // 再两个：读「强制 SSO」这一项部署设置，那时都还没有人。一个在启动时，决定只留熊宝账号登录生不生效；一个在拒绝
+  // 没受到邀请的手机请求时，决定要不要提示他先登录原来的账户再绑定。
+  "src/index.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 12 },
   "src/memory/ingestion.ts": { 'runAsTenant("platform"': 2 },
   // 本人注销前问「还有没有别的管理员进得来」：只读管理员里绑着没停用的熊宝账号的有哪些人，答的只是能不能注销。
   "src/people/closure.ts": { "asPlatform(": 1 },

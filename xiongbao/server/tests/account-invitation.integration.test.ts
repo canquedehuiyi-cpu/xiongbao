@@ -47,6 +47,7 @@ import { accountEmail } from "../src/xiongbao-account/identity";
 import {
   createInviteeLookup,
   UNINVITED_MESSAGE,
+  UNINVITED_NO_LINK_MESSAGE,
 } from "../src/xiongbao-account/invitee";
 import {
   ACCOUNT_ONLY_SETTING,
@@ -231,10 +232,12 @@ const tapped = (sent: Record<string, unknown> = {}) => ({
   agreedAt: new Date().toISOString(),
   ...sent,
 });
+let canLink = true;
 const phoneDeps = {
   key: PHONE_KEY,
   enabled: true,
   accounts: invited.service,
+  canLink: async () => canLink,
   store,
   runner,
 };
@@ -488,20 +491,37 @@ test("只留熊宝账号登录时，管理员的熊宝账号停用、整个人�
 
     link.disabled = true;
     expect(await invited.service.check(bossAccount)).toBe("closed");
-    expect(await isAccessRevoked(database, boss)).toBe(true);
+    expect(await invited.service.closed(boss)).toBe(true);
     expect(await listed()).toBe(false);
     expect((await invited.enter(newcomer)).at).toBe("/sign?account=uninvited");
+    // 这时退回原来的登录，他又进得来了，以前发出的邀请照样作废。
+    configureSignIn({ database, accountOnly: false, initialAdminEmails: [] });
+    expect(await listed()).toBe(false);
+    configureSignIn({ database, accountOnly: true, initialAdminEmails: [] });
+    // 断开那一刻正在写的，停着的时候一样不能用，他恢复了也不能用。
+    const late = newAccount();
+    await invite(late, boss);
+    expect((await invited.enter(late)).at).toBe("/sign?account=uninvited");
 
     link.disabled = false;
     expect(await invited.service.check(bossAccount)).toBe("active");
-    expect(await isAccessRevoked(database, boss)).toBe(false);
+    expect(await invited.service.closed(boss)).toBe(false);
     expect(await listed()).toBe(false);
     expect((await invited.enter(newcomer)).at).toBe("/sign?account=uninvited");
+    expect((await invited.enter(late)).at).toBe("/sign?account=uninvited");
     expect(await personOf(newcomer)).toBeUndefined();
 
     // 回来以后重新发的，照常能用。
     await invite(newcomer, boss);
     expect((await invited.enter(newcomer)).at).toBe("/");
+
+    // 原来的登录还开着时，他只是断开熊宝账号，人没有停：发出的邀请不动。
+    configureSignIn({ database, accountOnly: false, initialAdminEmails: [] });
+    const other = newAccount();
+    await invite(other, boss);
+    link.disabled = true;
+    expect(await invited.service.check(bossAccount)).toBe("closed");
+    expect((await invited.enter(other)).at).toBe("/");
   } finally {
     configureSignIn({});
     await asPlatform(async () => {
@@ -818,6 +838,19 @@ test("从手机来的一样：没受邀答不用重试的 403，反复问只记�
     ),
   ).toHaveLength(1);
 
+  // 绑定不了的部署，不叫他先登录原来的账户再绑定。
+  canLink = false;
+  try {
+    expect(await (await phoneCall(id)).json()).toEqual({
+      error: {
+        code: "invitation_required",
+        message: UNINVITED_NO_LINK_MESSAGE,
+      },
+    });
+  } finally {
+    canLink = true;
+  }
+
   await invite(id);
   expect((await phoneCall(id)).status).toBe(200);
   expect((await personOf(id))?.role).toBe("user");
@@ -847,6 +880,17 @@ test("按编号邀请前先问清楚是谁，不能邀请的说明原因", async
     message: expect.stringContaining("已经是成员"),
   });
   const userId = (await personOf(member))?.id ?? "";
+  // 绑在原来账户上的，熊宝账号停用时人没有停，可是用它也登录不了。
+  await runAsTenant(userId, () =>
+    database
+      .update(xiongbaoAccountLinks)
+      .set({ disabled: true })
+      .where(eq(xiongbaoAccountLinks.userId, userId)),
+  );
+  expect(await lookup(member)).toMatchObject({
+    status: 409,
+    message: expect.stringContaining("现在停用着"),
+  });
   await asPlatform(() => people.revoke(userId, "admin"));
   expect(await lookup(member)).toMatchObject({
     status: 409,

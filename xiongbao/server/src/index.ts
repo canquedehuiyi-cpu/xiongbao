@@ -5615,6 +5615,9 @@ await startupLifecycle.run(async (startup) => {
     config.xiongbaoAccount && betterAuth
       ? createAccountSessions(betterAuth)
       : undefined;
+  const accountClient = config.xiongbaoAccount
+    ? createAccountClient(config.xiongbaoAccount)
+    : undefined;
   const ssoOnly = async () =>
     (await createEnterpriseStore(database).settings()).ssoRequired;
   const tellEndedWait = async (
@@ -5634,9 +5637,6 @@ await startupLifecycle.run(async (startup) => {
         }),
       );
   };
-  const accountClient = config.xiongbaoAccount
-    ? createAccountClient(config.xiongbaoAccount)
-    : undefined;
   /** 熊宝账号这条路断开以后，正在跑的都停下。 */
   const stopAccountWork = async (userId: string) => {
     // 登录已经退出，开着的旧页面也断开：它一断就会去问自己是谁，然后回到登录页。
@@ -8262,6 +8262,8 @@ await startupLifecycle.run(async (startup) => {
         key: config.phoneTasks.key,
         enabled: config.phoneTasks.enabled,
         accounts: accountService,
+        canLink: async () =>
+          !config.xiongbaoAccount?.only && !(await asPlatform(ssoOnly)),
         store: phoneTaskStore,
         runner: phoneTaskRunner,
         ...(legalConsent

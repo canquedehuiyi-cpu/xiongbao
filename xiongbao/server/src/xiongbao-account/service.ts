@@ -16,6 +16,7 @@ import {
   createAuditStore,
   recordAuditEvent,
 } from "../audit";
+import { withdrawInvitationsOf } from "../auth/invitations";
 import type { Database } from "../db/client";
 import { againIfDeadlocked } from "../db/deadlock";
 import {
@@ -45,7 +46,7 @@ import {
 import { voidCodes } from "./codes";
 import { accountEmail, asAccountProvisioner, isAccountEmail } from "./identity";
 import { actAs } from "./link";
-import { endRunsAtCut, hasLiveWork } from "./sign-in";
+import { endRunsAtCut, hasLiveWork, ownAlsoEnds } from "./sign-in";
 
 /**
  * 熊宝账号和本站用户的对应：第一次来就建好用户和工作区，之后按账号 id 认人。
@@ -213,6 +214,9 @@ export function createAccountService(deps: {
             .update(pushDevices)
             .set({ enabled: false })
             .where(eq(pushDevices.ownerUserId, userId));
+          // 只留了熊宝账号登录，他就是整个人停着：以前发出的邀请作废，恢复了也不回来。还能用原来的登录的不动。
+          if (await ownAlsoEnds(userId, transaction))
+            await withdrawInvitationsOf(transaction, userId);
           await actAs(transaction, userId);
           // 和断开一起记下：写在后面的话，写不成就连暂停和停下也不做了。
           if (deps.auditStore)

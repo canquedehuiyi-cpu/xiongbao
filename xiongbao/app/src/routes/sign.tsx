@@ -65,10 +65,10 @@ type PasswordMode = "sign-in" | "sign-up";
 /** 从熊宝账号登录回来却没登上时，地址里带的原因（服务端 `xiongbao-account/routes.ts`）。 */
 const ACCOUNT_PROBLEMS = {
   expired: "登录已过期，请再点一次「用熊宝账号登录」。",
-  disabled: "这个账号已停用或注销，请联系管理员。",
+  disabled: "这个账号已停用，请联系管理员。",
+  closed: "这个账号已由本人注销。要恢复请联系管理员。",
   sso: "你的组织要求使用单点登录，不能用熊宝账号登录。",
   link: "没有绑定：原来的账户已经退出登录。请先用原来的方式登录，再到「设置」里绑定。",
-  closed: "这个账号已由本人注销。要恢复请联系管理员。",
   unavailable: "暂时连不上熊宝账号，请稍后再试。",
   uninvited: "这个熊宝账号还没有受到邀请，不能直接登录。",
 } as const;
@@ -780,6 +780,7 @@ function SignScreen() {
               />
             ) : null}
             {options?.xiongbaoAccount &&
+            !invitation &&
             options.emailPassword &&
             !options.ssoRequired &&
             !invitation &&
@@ -866,7 +867,10 @@ function SignScreen() {
               </p>
             ) : null}
             {problem === "uninvited" ? (
-              <UninvitedHelp canBind={!accountOnly} id={accountId} />
+              <UninvitedHelp
+                canBind={!accountOnly && !options?.ssoRequired}
+                id={accountId}
+              />
             ) : null}
           </motion.div>
           <LegalFooter />

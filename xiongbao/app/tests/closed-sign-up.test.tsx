@@ -371,17 +371,19 @@ describe("登录页", () => {
     cleanup();
     queryClient.clear();
 
-    // 只能用熊宝账号登录的部署没有「原来的方式」。
-    const only = open(
-      "/sign?account=uninvited",
-      signedOut({ xiongbaoAccount: { only: true }, emailPassword: false }),
-    );
-    await only.findByLabelText("你的熊宝账号编号");
-    await waitFor(() =>
-      expect(only.queryByText(/先用原来的方式登录/)).toBeNull(),
-    );
-    cleanup();
-    queryClient.clear();
+    // 只能用熊宝账号登录的部署没有「原来的方式」；要求单点登录的，登录以后也绑定不了。
+    for (const options of [
+      { xiongbaoAccount: { only: true }, emailPassword: false },
+      { ...account, ssoRequired: true },
+    ]) {
+      const only = open("/sign?account=uninvited", signedOut(options));
+      await only.findByLabelText("你的熊宝账号编号");
+      await waitFor(() =>
+        expect(only.queryByText(/先用原来的方式登录/)).toBeNull(),
+      );
+      cleanup();
+      queryClient.clear();
+    }
 
     // 编号只认 cookie：地址里写的别人的编号不显示。
     // biome-ignore lint/suspicious/noDocumentCookie: 同上

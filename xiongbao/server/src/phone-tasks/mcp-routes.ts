@@ -15,6 +15,7 @@ import {
 import {
   AccountUninvitedError,
   UNINVITED_MESSAGE,
+  UNINVITED_NO_LINK_MESSAGE,
 } from "../xiongbao-account/invitee";
 import type {
   AccountService,
@@ -165,6 +166,8 @@ export type PhoneMcpDeps = {
   /** 总开关：关着时不收新任务，别的照常。 */
   enabled: boolean;
   accounts: Pick<AccountService, "resolve">;
+  /** 没受到邀请的，要不要告诉他还能先登录原来的账户再绑定。不给就告诉。 */
+  canLink?: () => Promise<boolean>;
   store: PhoneTaskStore;
   runner: Pick<PhoneTaskRunner, "kick" | "cancel">;
   /** 没公布协议就没有：不用同意。 */
@@ -432,18 +435,25 @@ export function createPhoneMcpRoutes(deps: PhoneMcpDeps) {
       account = await deps.accounts.resolve(accountId);
     } catch (error) {
       if (error instanceof AccountUninvitedError)
-        return refuse(context, 403, "invitation_required", UNINVITED_MESSAGE);
+        return refuse(
+          context,
+          403,
+          "invitation_required",
+          (await deps.canLink?.()) === false
+            ? UNINVITED_NO_LINK_MESSAGE
+            : UNINVITED_MESSAGE,
+        );
       if (error instanceof AccountRefusedError) {
         if (error.reason === "missing")
           return refuse(context, 404, "account_missing", MISSING);
-        return error.reason === "sso"
-          ? refuse(context, 403, "sso_required", SSO_REQUIRED)
-          : refuse(
-              context,
-              403,
-              "account_disabled",
-              error.reason === "closed" ? CLOSED_ACCOUNT_MESSAGE : DISABLED,
-            );
+        if (error.reason === "sso")
+          return refuse(context, 403, "sso_required", SSO_REQUIRED);
+        return refuse(
+          context,
+          403,
+          "account_disabled",
+          error.reason === "closed" ? CLOSED_ACCOUNT_MESSAGE : DISABLED,
+        );
       }
       if (error instanceof AccountUnreachableError)
         return refuse(context, 503, "account_unavailable", UNAVAILABLE);
