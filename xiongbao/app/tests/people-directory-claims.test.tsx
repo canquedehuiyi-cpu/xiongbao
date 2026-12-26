@@ -221,6 +221,11 @@ describe("成员页 › 目录认不出的人", () => {
         ],
         [{ account: { revokedBy: "self" } }, /是本人注销的。.*不会恢复访问/],
         [
+          { account: { revokedBy: "xiongbao" } },
+          /熊宝账号停用了，所以这里也停着。.*不会恢复访问/,
+        ],
+        [{ account: { stoppedUnnamed: true } }, /没有给能用的编号/],
+        [
           {
             account: {
               xiongbao: { name: "敏敏", since: "2026-12-20T02:00:00.000Z" },
@@ -300,7 +305,7 @@ describe("成员页 › 目录认不出的人", () => {
       await user.click(dialog.getByRole("button", { name: "不是同一个人" }));
       // 目录里已经换过邮箱了，不用再换。
       expect(dialog.getByRole("status").textContent).toMatch(
-        /不能用公司登录打开这个账号.*会用新邮箱给对方另建账号。$/,
+        /公司登录不能打开这个账号.*谁都不能凭这个邮箱.*会用新邮箱给对方另建账号。$/,
       );
     },
     TEST_MS,
@@ -314,9 +319,36 @@ describe("成员页 › 目录认不出的人", () => {
         [{ inherits: true }, /换一个用户名和邮箱，再重新推送。$/],
         [
           {
-            account: { companySignIns: [{ providerId: "okta", id: "dir-77" }] },
+            account: {
+              companySignIns: [{ providerId: "okta", id: "dir-77" }],
+              olderSignIn: true,
+            },
           },
-          /在所有设备上都会退出.*熊宝账号、配对的电脑和绑定的聊天账号也会断开，要由主人重新设置。$/,
+          /在所有设备上都会退出.*其他登录方式也会断开，不能再加回来。.*熊宝账号、聊天账号和外部账号，配对的电脑，还有手机上的通知，也都会断开，要由主人重新设置。$/,
+        ],
+        [
+          {
+            account: {
+              companySignIns: [{ providerId: "okta", id: "dir-77" }],
+              providers: ["github", "okta"],
+            },
+          },
+          /没有更早的登录方式，所以其他登录方式（GitHub）会留下，请和主人核对/,
+        ],
+        [
+          {
+            account: {
+              companySignIns: [{ providerId: "okta", id: "dir-77" }],
+              providers: ["okta"],
+            },
+          },
+          /没有别的登录方式，断开以后谁也登录不了/,
+        ],
+        [
+          {
+            account: { companySignIns: [{ providerId: "okta", id: "old-1" }] },
+          },
+          /（Okta：old-1）编号不一样，不会断开，仍然能登录。.*改正编号/,
         ],
         [
           {

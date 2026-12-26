@@ -43,6 +43,8 @@ import { bindTestRoleWriter } from "./role-writer";
 export const BASE = "http://127.0.0.1:3000";
 export const TENANT = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
 export const OTHER_TENANT = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+/** Where the app has a refused social sign-in sent back to. */
+export const SIGN_IN_PAGE = `${BASE}/sign?next=%2Fchat`;
 const SCIM_ENV = [
   "SCIM_BEARER_TOKEN",
   "SCIM_BEARER_TOKEN_NEXT",
@@ -75,14 +77,40 @@ export let database: Database;
 let disposable: DisposableTestDatabase | undefined;
 let auditStore: AuditStore;
 
+/** A connection of its own to that database, as one of the tests' roles. */
+export const connected = (
+  variable:
+    | "TEST_DATABASE_URL"
+    | "TEST_DATABASE_ADMIN_URL"
+    | "TEST_ROLE_WRITER_DATABASE_URL",
+) => {
+  const url = new URL(process.env[variable] ?? "");
+  url.pathname = `/${disposable?.databaseName}`;
+  return { url: url.href, client: postgres(url.href, { max: 1 }) };
+};
+
+/** Run this while every write to a table waits: what it started goes on once it is over. */
+export async function whileWritesWait(
+  table: string,
+  work: () => Promise<void>,
+): Promise<void> {
+  const { client: owner } = connected("TEST_DATABASE_ADMIN_URL");
+  try {
+    await owner.begin(async (transaction) => {
+      await transaction.unsafe(`LOCK TABLE ${table} IN SHARE MODE`);
+      await work();
+    });
+  } finally {
+    await owner.end({ timeout: 5 });
+  }
+}
+
 /** Run this while the database refuses every write to a table, as its owner has to arrange. */
 export async function whileWritesFail(
   table: string,
   work: () => Promise<void>,
 ): Promise<void> {
-  const url = new URL(process.env.TEST_DATABASE_ADMIN_URL ?? "");
-  url.pathname = `/${disposable?.databaseName}`;
-  const owner = postgres(url.href, { max: 1 });
+  const { client: owner } = connected("TEST_DATABASE_ADMIN_URL");
   try {
     await owner.unsafe(`
       CREATE FUNCTION refuse_write() RETURNS trigger LANGUAGE plpgsql
@@ -234,12 +262,26 @@ export function deployment(
       }),
     );
 
+  /** What the last sign-in that was refused was told, and where the browser was sent with it. */
+  let told: { page: string; code: string | null; message: string | null };
+
   /** Who the browser is signed in as after this answer, or the refusal it was sent back with. */
   async function outcome(response: Response) {
     const location = response.headers.get("location");
-    const error = location
-      ? new URL(location, BASE).searchParams.get("error")
-      : null;
+    const back = location ? new URL(location, BASE) : null;
+    const error = back?.searchParams.get("error") ?? null;
+    if (back && error) {
+      const message = back.searchParams.get("error_description");
+      back.searchParams.delete("error");
+      back.searchParams.delete("error_description");
+      told = { page: back.href, code: error, message };
+    } else if (response.status >= 400) {
+      const { code = null, message = null } = await response
+        .clone()
+        .json()
+        .catch(() => ({}));
+      told = { page: "", code, message };
+    }
     const cookie = cookiesOf(response);
     const session = cookie
       ? await auth.api.getSession({ headers: new Headers({ cookie }) })
@@ -303,6 +345,7 @@ export function deployment(
         await post("/sign-in/email", { email, password: PASSWORD }),
       );
     },
+    told: () => told,
     /** An administrator adds a company's OIDC sign-in, in the running product. */
     async registers(idp: CompanyIdp, providerId: string) {
       const admin = await post("/sign-up/email", {
@@ -390,7 +433,11 @@ export function deployment(
       signed?: Claims,
     ) {
       return through(
-        await post("/sign-in/social", { provider, callbackURL: `${BASE}/` }),
+        await post("/sign-in/social", {
+          provider,
+          callbackURL: `${BASE}/`,
+          errorCallbackURL: SIGN_IN_PAGE,
+        }),
         `/callback/${provider}`,
         idp,
         claims,

@@ -183,6 +183,15 @@ export function enterpriseControls(): EnterpriseControls | undefined {
   return installed;
 }
 
+const awaited: ((controls: EnterpriseControls) => void)[] = [];
+
+/** The controls once they are installed, for what is found while the server is still starting. */
+export function installedControls(): Promise<EnterpriseControls> {
+  return installed
+    ? Promise.resolve(installed)
+    : new Promise((resolve) => awaited.push(resolve));
+}
+
 function refusal(matched: string, reason: string): PolicyDecision {
   return {
     allowed: false,
@@ -989,6 +998,7 @@ async function initializeEnterpriseControls(
       stop,
     };
     installed = controls;
+    for (const tell of awaited.splice(0)) tell(controls);
     return controls;
   } catch {
     try {

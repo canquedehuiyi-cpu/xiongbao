@@ -17,7 +17,9 @@ import type { DeploymentConfig } from "../config";
 import type { Database } from "../db/client";
 import {
   accounts,
+  directoryClaims,
   directoryStops,
+  revokedAccess,
   scimConnectionBindings,
   scimGroupMembers,
   scimGroups,
@@ -47,9 +49,12 @@ import {
   accountSignInPlugin,
 } from "../xiongbao-account/session";
 import { markSession } from "../xiongbao-account/sign-in";
+import { denyListTable } from "./deny-list";
 import { createDirectoryClaims } from "./directory-claims";
+import { directoryRefusals } from "./directory-refusal";
 import {
   createDirectorySignIn,
+  DIRECTORY_AGAIN_MESSAGE,
   type DirectoryArrival,
   type DirectoryRefusal,
 } from "./directory-sign-in";
@@ -287,13 +292,13 @@ export function createAuth(
       microsoft: authConfig.microsoft?.tenantId,
     },
   };
-  const directoryClaims = createDirectoryClaims(
+  const claims = createDirectoryClaims(
     database,
     scimStatus(process.env).connectionId,
   );
   const scimPlugins = scimOptions({
     ...scimDeps,
-    claims: directoryClaims,
+    claims,
   });
   const enterpriseStore = createEnterpriseStore(database);
   /** 只留熊宝账号登录时，别的登录方式和「必须走 SSO」一样挡住，管理员应急登录也一样放行并留痕。 */
@@ -416,10 +421,11 @@ export function createAuth(
           ...(authConfig.okta ? ["okta"] : []),
           ...addressVouchingProviders,
         ],
-        claims: directoryClaims,
+        claims,
         onRefused: recordDirectoryRefusal,
       })
     : undefined;
+  const refusals = directory && directoryRefusals();
 
   /**
    * The same for the company sign-ins set in the environment, Okta and Microsoft.
@@ -468,7 +474,9 @@ export function createAuth(
       );
     }
     const refusal = await directory.refusal(arrival, adapter);
-    if (refusal) await recordDirectoryRefusal(arrival, refusal);
+    if (!refusal) return;
+    await refusals?.remember(refusal);
+    await recordDirectoryRefusal(arrival, refusal);
   };
 
   /**
@@ -512,6 +520,7 @@ export function createAuth(
      * SCIM 2.0 at /api/auth/scim/v2, only when SCIM_BEARER_TOKEN is set. See scim.ts.
      */
     ...(scimPlugins ? [scim(scimPlugins.options), scimPlugins.catchUp] : []),
+    ...(refusals ? [refusals.plugin, denyListTable] : []),
     ...(config.xiongbaoAccount ? [accountSignInPlugin()] : []),
     electron({ clientID: "xiongbao-desktop", codeExpiresIn: 120 }),
     ...(authConfig.okta
@@ -647,6 +656,12 @@ export function createAuth(
       },
     },
     baseURL: authConfig.baseUrl,
+    /*
+     * Nothing here takes a sign-in off an account or joins one to it on request. Left open, somebody in
+     * an account that is not theirs could take the owner's off, or their own, by which what they set
+     * up there is told from the owner's when they are put out (`directory-eviction.ts`).
+     */
+    disabledPaths: ["/unlink-account", "/link-social"],
     secret: authConfig.secret,
     trustedOrigins: [
       ...authConfig.trustedOrigins,
@@ -674,9 +689,13 @@ export function createAuth(
           scimSubjects,
           scimUsers,
           directoryStops,
+          // Read inside its transactions, as is the deny list below.
+          directoryClaims,
           scimProjectionGrants,
           scimGroups,
           scimGroupMembers,
+          // Read inside its transactions (`deny-list.ts`).
+          removals: revokedAccess,
         },
         // The SCIM plugin needs interactive transactions; nothing else here asked for them.
         transaction: Boolean(scimPlugins),
@@ -955,6 +974,10 @@ export function createAuth(
             return { data: session };
           },
           after: async (session, context) => {
+            if (directory && (await claims.overtaken(session)))
+              throw new APIError("FORBIDDEN", {
+                message: DIRECTORY_AGAIN_MESSAGE,
+              });
             await stampSignIn(database, session.userId, session.createdAt);
             await markSession(
               database,
@@ -1028,5 +1051,24 @@ export function createAuth(
 
   // Typed by what is needed of it: the context's own type repeats every option above.
   storage = async () => (await auth.$context) as unknown as Storage;
-  return auth;
+  return Object.assign(auth, {
+    /**
+     * Whether the company's directory has stopped the person a provider set in the environment calls
+     * `personId`, or this account is not theirs. For whoever takes that provider's word outside a sign-in here (`entra.ts`).
+     */
+    async directoryStopped(
+      providerId: string,
+      personId: string,
+      userId: string,
+    ): Promise<boolean> {
+      if (!directory) return false;
+      const { adapter } = await storage();
+      const refusal = await directory.stopped(
+        { via: "oauth", providerId, personId, email: undefined },
+        adapter,
+        userId,
+      );
+      return refusal !== undefined;
+    },
+  });
 }

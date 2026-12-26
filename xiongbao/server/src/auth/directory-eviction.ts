@@ -15,6 +15,7 @@ import type { Database } from "../db/client";
 import {
   accounts,
   chatIdentities,
+  credentials,
   deliveryBindings,
   identityLinks,
   pendingAuthorizations,
@@ -32,6 +33,7 @@ import {
   TenantContextError,
 } from "../tenant/context";
 import { voidCodes } from "../xiongbao-account/codes";
+import { directoryIdOf } from "./directory-sign-in";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
@@ -57,43 +59,97 @@ export async function asDeployment<T>(
   return done;
 }
 
+/** Sign-ins that are no company's. What any other calls somebody is worth comparing. */
+export const PERSONAL_PROVIDERS = new Set(["credential", "google", "github"]);
+
+/** Whether this is a company sign-in of the directory's person with this id. */
+export const isTheirs = (
+  signIn: Pick<
+    typeof accounts.$inferSelect,
+    "providerId" | "accountId" | "issuer" | "idToken"
+  >,
+  externalId: string,
+): boolean =>
+  !PERSONAL_PROVIDERS.has(signIn.providerId) &&
+  directoryIdOf(signIn) === externalId;
+
 /** When the first of somebody's sign-ins on an account was joined to it. */
 export const joinedAt = (signIns: { createdAt: Date }[]): Date =>
   new Date(Math.min(...signIns.map(({ createdAt }) => createdAt.getTime())));
 
-/** What was taken off the account, for the trail. */
+/**
+ * What was taken off the account, for the trail: nothing when no company sign-in of theirs is on it.
+ *
+ * Whoever is at one of the ways in at this very moment either gets there first, and is seen by what
+ * follows, or finds it shut. So in the order they go through them: a code before what it pairs or binds,
+ * a sign-in before the account it opens. A session waits for the account's row, which this holds, and
+ * one that was let through before is looked at again once it is there (`overtaken`).
+ */
 export async function evict(
   transaction: Transaction,
   userId: string,
-  /** Their company sign-ins on it. */
-  theirs: (typeof accounts.$inferSelect)[],
+  externalId: string,
 ): Promise<string[]> {
-  const since = joinedAt(theirs);
-  const signIns = await transaction
-    .select()
-    .from(accounts)
-    .where(eq(accounts.userId, userId));
-  // Not the last way in: with nothing older, whatever came later is all the owner can have.
-  const owners = signIns.some(({ createdAt }) => createdAt < since);
-  const going = owners
-    ? signIns.filter(({ createdAt }) => createdAt >= since)
-    : theirs;
-  await transaction.delete(accounts).where(
-    inArray(
-      accounts.id,
-      going.map(({ id }) => id),
-    ),
-  );
-  // A session does not say which sign-in began it, and goes on for as long as it is used.
-  await transaction.delete(sessions).where(eq(sessions.userId, userId));
-  // Nor does this: the last one known to be the owner's is no later. It is also what tells a start that
-  // only 熊宝 accounts may sign in on that somebody without one came in since (`only.ts`).
-  await transaction
-    .update(users)
-    .set({ lastSignedInAt: since })
-    .where(and(eq(users.id, userId), gt(users.lastSignedInAt, since)));
-
+  const signInsOf = () =>
+    transaction.select().from(accounts).where(eq(accounts.userId, userId));
+  const theirsOf = async () =>
+    (await signInsOf()).filter((one) => isTheirs(one, externalId));
+  const holdAccount = () =>
+    transaction
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.id, userId))
+      .for("update");
   return asDeployment(transaction, async () => {
+    if ((await theirsOf()).length === 0) {
+      // Unless it is being joined to the account at this moment, which has to wait for that row too.
+      await holdAccount();
+      if ((await theirsOf()).length === 0) return [];
+    }
+    await voidCodes(transaction, userId);
+    await transaction
+      .delete(wechatBindAttempts)
+      .where(eq(wechatBindAttempts.userId, userId));
+    // An app's consent somebody is in the middle of giving would connect their account to the owner's.
+    await transaction
+      .update(pendingAuthorizations)
+      .set({
+        completedAt: sql`date_trunc('milliseconds', now())`,
+        outcome: "withdrawn",
+      })
+      .where(
+        and(
+          eq(pendingAuthorizations.actorId, userId),
+          isNull(pendingAuthorizations.completedAt),
+        ),
+      );
+    await signInsOf().for("update");
+    await holdAccount();
+
+    const signIns = await signInsOf();
+    const theirs = signIns.filter((one) => isTheirs(one, externalId));
+    if (theirs.length === 0) return [];
+    const since = joinedAt(theirs);
+    // Not the last way in: with nothing older, whatever came later is all the owner can have.
+    const owners = signIns.some(({ createdAt }) => createdAt < since);
+    const going = owners
+      ? signIns.filter(({ createdAt }) => createdAt >= since)
+      : theirs;
+    await transaction.delete(accounts).where(
+      inArray(
+        accounts.id,
+        going.map(({ id }) => id),
+      ),
+    );
+    // A session does not say which sign-in began it, and goes on for as long as it is used.
+    await transaction.delete(sessions).where(eq(sessions.userId, userId));
+    // Nor does this: the last one known to be the owner's is no later. It is also what tells a start that
+    // only 熊宝 accounts may sign in on that somebody without one came in since (`only.ts`).
+    await transaction
+      .update(users)
+      .set({ lastSignedInAt: since })
+      .where(and(eq(users.id, userId), gt(users.lastSignedInAt, since)));
+
     const account = await transaction
       .delete(xiongbaoAccountLinks)
       .where(
@@ -115,7 +171,28 @@ export async function evict(
         ),
       )
       .returning({ id: registeredDevices.id });
+    const wechat = await transaction
+      .update(wechatAccounts)
+      .set({
+        status: "unbound",
+        cursor: null,
+        contextToken: null,
+        leaseOwner: null,
+        leaseUntil: null,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(wechatAccounts.userId, userId),
+          gte(
+            sql`coalesce(${wechatAccounts.boundAt}, ${wechatAccounts.createdAt})`,
+            since,
+          ),
+        ),
+      )
+      .returning({ credentialId: wechatAccounts.credentialId });
     const chats = [
+      ...wechat,
       ...(await transaction
         .delete(chatIdentities)
         .where(
@@ -134,57 +211,36 @@ export async function evict(
           ),
         )
         .returning({ id: deliveryBindings.id })),
-      ...(await transaction
-        .update(wechatAccounts)
-        .set({
-          status: "unbound",
-          cursor: null,
-          contextToken: null,
-          leaseOwner: null,
-          leaseUntil: null,
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(wechatAccounts.userId, userId),
-            gte(
-              sql`coalesce(${wechatAccounts.boundAt}, ${wechatAccounts.createdAt})`,
-              since,
-            ),
-          ),
-        )
-        .returning({ id: wechatAccounts.id })),
     ];
+    // Not kept to be connected again, as a removed person's are: theirs has to be free for them to link to
+    // the account they get.
     const outside = await transaction
-      .update(identityLinks)
-      .set({ status: "needs_reconnect", updatedAt: new Date() })
+      .delete(identityLinks)
       .where(
         and(
           eq(identityLinks.userId, userId),
           gte(identityLinks.createdAt, since),
         ),
       )
-      .returning({ id: identityLinks.id });
+      .returning({ credentialId: identityLinks.credentialId });
+    const secrets = [...wechat, ...outside].flatMap(
+      ({ credentialId }) => credentialId ?? [],
+    );
+    const revokedAt = new Date();
+    await transaction
+      .update(credentials)
+      .set({ revokedAt, updatedAt: revokedAt })
+      .where(
+        and(inArray(credentials.id, secrets), isNull(credentials.revokedAt)),
+      );
     // As when signing out on that phone: nothing is sent to it until it is switched on again there.
     await transaction
       .update(pushDevices)
       .set({ enabled: false })
-      .where(eq(pushDevices.ownerUserId, userId));
-    await voidCodes(transaction, userId);
-    await transaction
-      .delete(wechatBindAttempts)
-      .where(eq(wechatBindAttempts.userId, userId));
-    // An app's consent somebody is in the middle of giving would connect their account to the owner's.
-    await transaction
-      .update(pendingAuthorizations)
-      .set({
-        completedAt: sql`date_trunc('milliseconds', now())`,
-        outcome: "withdrawn",
-      })
       .where(
         and(
-          eq(pendingAuthorizations.actorId, userId),
-          isNull(pendingAuthorizations.completedAt),
+          eq(pushDevices.ownerUserId, userId),
+          gte(pushDevices.createdAt, since),
         ),
       );
     // A page is asked who it is only when it connects, and one of theirs may be open. Sent as this commits.

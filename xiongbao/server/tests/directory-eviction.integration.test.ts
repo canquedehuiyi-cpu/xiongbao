@@ -1,13 +1,13 @@
 import { describe, expect } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import postgres from "postgres";
 import type { DirectoryClaim } from "../src/auth/directory-claims";
 import { asDeployment } from "../src/auth/directory-eviction";
 import {
   CHANNEL_ACTIVITY_TOPIC,
   type ChannelActivityEvent,
 } from "../src/channels/events";
+import { createCredentialStore } from "../src/credentials";
 import {
   accounts,
   agents,
@@ -16,6 +16,7 @@ import {
   chatConnections,
   chatIdentities,
   chatLinkCodes,
+  credentials,
   deliveryBindings,
   deliveryChallenges,
   identityLinkChallenges,
@@ -30,22 +31,29 @@ import {
   wechatBindAttempts,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
+import { createWechatBind } from "../src/delivery/wechat/bind";
+import { createWechatStore } from "../src/delivery/wechat/store";
 import {
   authenticateDeviceToken,
   createDeviceStore,
 } from "../src/devices/store";
+import { createIdentityStore } from "../src/identity/store";
 import { runAsTenant } from "../src/tenant/context";
 import {
   accountsOf,
+  acme,
+  BASE,
   claimsOf,
+  connected,
   database,
   deployment,
   github,
   person,
   sessionsOf,
   useDirectoryDeployments,
+  whileWritesWait,
 } from "./support/directory-deployment";
-import { colleague, office } from "./support/directory-office";
+import { aWhileLater, colleague, office } from "./support/directory-office";
 import { ways } from "./support/directory-ways";
 import { beforeEach, test } from "./support/platform-frame";
 
@@ -54,7 +62,7 @@ import { beforeEach, test } from "./support/platform-frame";
  * that person's company sign-in had been joined to it. They are out: not by that sign-in alone, but by
  * whatever they may have set up while they were in.
  */
-useDirectoryDeployments();
+useDirectoryDeployments({ max: 8 });
 
 type Who = ReturnType<typeof person>;
 const HOUR = 3_600_000;
@@ -79,6 +87,7 @@ async function settle(who: Who, decision: "same" | "different") {
     decision,
   );
   expect(status, body.error).toBe(200);
+  await aWhileLater();
 }
 
 /** The directory asks about them, without a sign-in named as its own that would answer by itself. */
@@ -99,6 +108,12 @@ async function shared() {
     .where(and(eq(accounts.userId, userId), eq(accounts.providerId, "okta")));
   if (!joined) throw new Error("their sign-in is not on the account");
   return { app, arrive, who, userId, joined: joined.at };
+}
+
+/** Until this many requests wait to write to a table that `whileWritesWait` has. */
+async function somebodyWaitsFor(table: string, many = 1) {
+  const waiting = sql`select 1 from pg_locks where not granted and relation = ${table}::regclass`;
+  while ((await database.execute(waiting)).length < many) await Bun.sleep(5);
 }
 
 const disconnectedFor = async (userId: string) => {
@@ -245,12 +260,12 @@ async function working(userId: string, token: string) {
         .from(wechatAccounts)
         .where(eq(wechatAccounts.userId, userId))
     )[0],
-    outside: (
-      await database
-        .select({ status: identityLinks.status })
+    outside: await count(
+      database
+        .select({ id: identityLinks.id })
         .from(identityLinks)
-        .where(eq(identityLinks.userId, userId))
-    )[0]?.status,
+        .where(eq(identityLinks.userId, userId)),
+    ),
   };
 }
 
@@ -261,7 +276,7 @@ const ALL_WORKING = {
   chats: 1,
   channels: 1,
   wechat: { status: "bound", token: "token" },
-  outside: "active",
+  outside: 1,
 } as const;
 
 describe("whoever an administrator found to be somebody else", () => {
@@ -279,7 +294,7 @@ describe("whoever an administrator found to be somebody else", () => {
       chats: 0,
       channels: 0,
       wechat: { status: "unbound", token: null },
-      outside: "needs_reconnect",
+      outside: 0,
     });
     expect(await disconnectedFor(userId)).toEqual([
       "okta",
@@ -413,16 +428,200 @@ describe("whoever an administrator found to be somebody else", () => {
     ).toEqual([{ outcome: "withdrawn" }]);
   });
 
+  test("nor a sign-in of their own that vouches for the address, wherever the directory has them", async () => {
+    const { app, who, userId } = await shared();
+    const own = { ...claimsOf(who), sub: randomUUID() };
+    expect((await app.social("github", github, own)).userId).toBe(userId);
+    await settle(who, "different");
+    const again = () => app.social("github", github, own);
+    expect((await again()).error).toBe("directory_person_not_matched");
+    await app.directoryTries({
+      email: `moved-${who.email}`,
+      externalId: who.id,
+    });
+    expect((await again()).error).toBe("directory_person_not_matched");
+    // Nor by another company's, whose id for them is not the directory's.
+    await app.registers(acme, "acme");
+    expect((await app.sso("acme", acme, own)).error).toBe(
+      "directory_person_not_matched",
+    );
+    expect(await sessionsOf(userId)).toEqual([]);
+    expect(await app.social("github", github, claimsOf(who))).toEqual({
+      userId,
+      error: null,
+    });
+  });
+
+  test("nor a sign-in that was let through just before", async () => {
+    const { app, arrive, who, userId } = await shared();
+    const claim = await claimOf(who);
+    let arriving: ReturnType<typeof arrive> | undefined;
+    await whileWritesWait("sessions", async () => {
+      arriving = arrive(who);
+      await somebodyWaitsFor("sessions");
+      // The answer is given while it waits, and has to get past it.
+      void desk.decide(admin, claim, "different");
+      await somebodyWaitsFor("sessions", 2);
+    });
+    expect((await arriving)?.userId).toBeNull();
+    expect(await sessionsOf(userId)).toEqual([]);
+    // For a few seconds that is so for whoever arrives, since nothing tells one from the other.
+    const owner = () => app.social("github", github, claimsOf(who));
+    expect((await owner()).userId).toBeNull();
+    expect(await sessionsOf(userId)).toEqual([]);
+    await aWhileLater();
+    expect(await owner()).toEqual({ userId, error: null });
+  });
+
+  test("nor by taking their sign-in off the account first, or joining another to it", async () => {
+    const { app } = await shared();
+    for (const path of ["/unlink-account", "/link-social"]) {
+      const response = await app.auth.handler(
+        new Request(`${BASE}/api/auth${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: BASE },
+          body: JSON.stringify({ providerId: "okta", provider: "github" }),
+        }),
+      );
+      expect(response.status, path).toBe(404);
+    }
+  });
+
+  test("nor a computer that is being paired while they are put out", async () => {
+    const { who, userId } = await shared();
+    const devices = createDeviceStore(database);
+    const { code } = await devices.mintPairCode(userId, userId);
+    const claim = await claimOf(who);
+    let both: Promise<[{ status: number }, unknown]> | undefined;
+    await whileWritesWait("wechat_accounts", async () => {
+      const answering = desk.decide(admin, claim, "different");
+      await somebodyWaitsFor("wechat_accounts");
+      both = Promise.all([
+        answering,
+        devices.redeemPairCode({
+          code,
+          deviceId: randomUUID(),
+          name: "他的电脑",
+          platform: null,
+        }),
+      ]);
+      await Bun.sleep(100);
+    });
+    expect((await both)?.[0].status).toBe(200);
+    expect((await both)?.[1]).toBeNull();
+  });
+
+  test("nor a WeChat that scans the code while they are put out", async () => {
+    const { who, userId } = await shared();
+    const scanned = Promise.withResolvers<void>();
+    const asked = Promise.withResolvers<void>();
+    const bind = createWechatBind({
+      database,
+      store: createWechatStore(database),
+      credentials: createCredentialStore(database),
+      encryptionKey: Buffer.alloc(32, 7).toString("base64"),
+      ilink: {
+        getBotQrcode: async () => ({ qrcode: "qr", imageContent: "image" }),
+        getQrcodeStatus: async () => {
+          asked.resolve();
+          await scanned.promise;
+          return {
+            status: "confirmed",
+            session: {
+              baseUrl: "https://ilinkai.weixin.qq.com",
+              botToken: "token",
+              botId: "bot",
+              userId: "their-wechat",
+            },
+          };
+        },
+      } as never,
+    });
+    const { attemptId } = await runAsTenant(userId, () => bind.start(userId));
+    const checking = runAsTenant(userId, () => bind.check(userId, attemptId));
+    await asked.promise;
+    await settle(who, "different");
+    scanned.resolve();
+    expect(await checking).toMatchObject({ status: "expired" });
+    expect(
+      await database
+        .select({ id: wechatAccounts.id })
+        .from(wechatAccounts)
+        .where(eq(wechatAccounts.userId, userId)),
+    ).toEqual([]);
+  });
+
+  test("and an account elsewhere that they linked can be linked to their own", async () => {
+    const { who, userId } = await shared();
+    const secret = await runAsTenant(userId, () =>
+      createCredentialStore(database).create({
+        kind: "connector",
+        provider: "github-user-token",
+        keyId: "test",
+        metadata: {},
+        encryptedValue: "theirs",
+      }),
+    );
+    const elsewhere = {
+      provider: "github",
+      realm: "github.com",
+      subject: randomUUID(),
+    } as const;
+    const identities = createIdentityStore(database, {
+      revoke: async () => {},
+    } as never);
+    const linked = { method: "oauth", credentialId: secret.id } as const;
+    await identities.linkVerified(elsewhere, userId, linked);
+    await settle(who, "different");
+    const [kept] = await database
+      .select({ revokedAt: credentials.revokedAt })
+      .from(credentials)
+      .where(eq(credentials.id, secret.id));
+    expect(kept?.revokedAt).toBeInstanceOf(Date);
+    const own = await colleague("user");
+    expect(
+      await identities.linkVerified(elsewhere, own, { method: "oauth" }),
+    ).toMatchObject({ userId: own });
+  });
+
+  test("while the phone the owner had before goes on being told", async () => {
+    const { who, userId, joined } = await shared();
+    const phone = (id: string, createdAt: Date) => ({
+      id,
+      ownerUserId: userId,
+      token: id,
+      projectId: "app",
+      platform: "android" as const,
+      createdAt,
+    });
+    const [before, since] = [randomUUID(), randomUUID()];
+    await runAsTenant(userId, () =>
+      database
+        .insert(pushDevices)
+        .values([
+          phone(before, new Date(joined.getTime() - 1)),
+          phone(since, new Date(joined.getTime() + 1)),
+        ]),
+    );
+    await settle(who, "different");
+    expect(
+      await database
+        .select({ id: pushDevices.id })
+        .from(pushDevices)
+        .where(
+          and(
+            eq(pushDevices.ownerUserId, userId),
+            eq(pushDevices.enabled, true),
+          ),
+        ),
+    ).toEqual([{ id: before }]);
+  });
+
   test("nor a page that is still open", async () => {
     const { who, userId } = await shared();
     const claim = await claimOf(who);
     const told: ChannelActivityEvent[] = [];
-    const [here] = await database.execute<{ name: string }>(
-      sql`select current_database() as name`,
-    );
-    const url = new URL(process.env.TEST_DATABASE_URL ?? "");
-    url.pathname = `/${here?.name}`;
-    const listener = postgres(url.href, { max: 1 });
+    const { client: listener } = connected("TEST_DATABASE_URL");
     try {
       await listener.listen(CHANNEL_ACTIVITY_TOPIC, (event) => {
         told.push(JSON.parse(event));

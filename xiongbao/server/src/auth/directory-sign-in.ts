@@ -19,6 +19,7 @@ import { acquireActiveSCIMUserLink } from "@better-auth/scim";
 import type { SSOOptions } from "@better-auth/sso";
 import type { DBTransactionAdapter } from "better-auth";
 import { decodeJwt } from "jose";
+import { removedAt } from "./deny-list";
 import type { DirectoryClaims } from "./directory-claims";
 
 /** Shown when the sign-in is for somebody the directory has deactivated or deleted. */
@@ -33,9 +34,17 @@ export const DIRECTORY_UNMATCHED_MESSAGE =
 export const DIRECTORY_NOT_THEIRS_MESSAGE =
   "管理员核实过，这个账号属于另一个人，不能用这次登录打开。请联系管理员。";
 
+/** Shown when the account at the sign-in's address turned out to have been two people's address. */
+export const DIRECTORY_SHARED_MESSAGE =
+  "管理员核实过，这个邮箱不止一个人用过，所以不能凭邮箱用新的登录方式打开这个账号。请用原来的登录方式，或者联系管理员。";
+
 /** Shown when an administrator found their account, and the directory has yet to take it over. */
 export const DIRECTORY_PENDING_MESSAGE =
   "管理员已经核实过你的账号，要等公司目录更新以后，才能用公司登录打开它。请稍后再试，或者联系管理员。";
+
+/** Shown when an administrator put somebody out of the account while this sign-in was on its way. */
+export const DIRECTORY_AGAIN_MESSAGE =
+  "管理员刚刚核实过这个账号，所有登录都退出了。请过几秒再登录一次。";
 
 /** A sign-in as its provider has already proven it. */
 export type DirectoryArrival = {
@@ -109,20 +118,26 @@ export function directoryIdOf({
   return byToken ?? accountId;
 }
 
+/** Under which id the directory has this account's person stopped, or had when it deleted them. */
+const stoppedAs = async (
+  userId: string,
+  database: Pick<DBTransactionAdapter, "findOne">,
+): Promise<string | undefined> =>
+  (
+    await database.findOne<{ externalId: string }>({
+      model: "directoryStop",
+      where: [{ field: "id", value: userId }],
+    })
+  )?.externalId;
+
 /**
  * Whether the directory had this account's person stopped, and not as whoever its entry names now. The
  * database forgets a stop as soon as the same person is active again.
  */
-export async function stoppedAsAnother(
+export const stoppedAsAnother = async (
   userId: string,
   database: Pick<DBTransactionAdapter, "findOne">,
-): Promise<boolean> {
-  const stop = await database.findOne({
-    model: "directoryStop",
-    where: [{ field: "id", value: userId }],
-  });
-  return stop !== null;
-}
+): Promise<boolean> => (await stoppedAs(userId, database)) !== undefined;
 
 export function createDirectorySignIn(options: {
   /** The SCIM connection this deployment has (`SCIM_CONNECTION_ID`). */
@@ -132,7 +147,7 @@ export function createDirectorySignIn(options: {
   /** The sign-ins set in the environment that are one company's own: Okta, single-tenant Microsoft. */
   companyProviders: readonly string[];
   /** What administrators have settled about the people no sign-in shows (`directory-claims.ts`). */
-  claims: Pick<DirectoryClaims, "settled" | "confirmed">;
+  claims: Pick<DirectoryClaims, "settled" | "contested" | "confirmed">;
   /** Told of each refusal at a registered provider, to put it on the trail. */
   onRefused: (
     arrival: DirectoryArrival,
@@ -220,7 +235,10 @@ export function createDirectorySignIn(options: {
     return holder ? await manages(holder.id, database) : false;
   }
 
-  /** Whether the directory made this person, whatever has become of them there since. */
+  /**
+   * Whether the directory made this person, whatever has become of them there since. One it deleted
+   * without an id left nothing there, but was put down as stopped.
+   */
   async function manages(
     userId: string,
     database: DBTransactionAdapter,
@@ -235,13 +253,54 @@ export function createDirectorySignIn(options: {
       });
       if (row) return true;
     }
-    return false;
+    return stoppedAsAnother(userId, database);
+  }
+
+  /** Whom the directory had under this very id when it deleted them. */
+  const deletedUnder = async (
+    arrival: DirectoryArrival,
+    database: DBTransactionAdapter,
+  ): Promise<string | undefined> =>
+    (await standing(arrival, database)) === "deleted"
+      ? (
+          await database.findOne<{ userId: string }>({
+            model: "scimIdentityTombstone",
+            where: [
+              { field: "connectionId", value: connectionId },
+              { field: "externalId", value: arrival.personId ?? "" },
+            ],
+          })
+        )?.userId
+      : undefined;
+
+  /**
+   * Whoever was deleted under this id, once an administrator has let them back in: they are the
+   * administrator's to stop from then on, and have no other way in to come back by. Not somebody the
+   * directory has under another id. That one is theirs now, and this one is given up. Nor whoever it had
+   * passed a stopped person's entry on to before it deleted that: the account is the other's.
+   */
+  async function letBackIn(
+    arrival: DirectoryArrival,
+    database: DBTransactionAdapter,
+  ): Promise<string | undefined> {
+    const userId = await deletedUnder(arrival, database);
+    if (!userId) return undefined;
+    const as = await stoppedAs(userId, database);
+    if (as !== undefined && as !== arrival.personId) return undefined;
+    const anew = await database.findOne({
+      model: "scimUser",
+      where: [
+        { field: "connectionId", value: connectionId },
+        { field: "userId", value: userId },
+      ],
+    });
+    return anew || (await removedAt(userId, database)) ? undefined : userId;
   }
 
   /**
-   * The person the directory made whom this sign-in is, or undefined. Only somebody active there: the
+   * The person the directory made whom this sign-in is, or undefined. Somebody active there: the
    * plugin's own lookup, by the exact connection and id, which a change to the same person at that
-   * moment makes fail rather than miss.
+   * moment makes fail rather than miss. Or somebody it deleted who may be here all the same.
    */
   async function personOf(
     arrival: DirectoryArrival,
@@ -253,10 +312,14 @@ export function createDirectorySignIn(options: {
       { connectionId, externalId },
       { database },
     );
-    if (!link || (await stoppedAsAnother(link.userId, database)))
-      return undefined;
-    const { notTheirs } = await claims.settled(externalId);
-    return notTheirs.includes(link.userId) ? undefined : link.userId;
+    const found = link
+      ? (await stoppedAsAnother(link.userId, database))
+        ? undefined
+        : link.userId
+      : await letBackIn(arrival, database);
+    if (!found) return undefined;
+    const { notTheirs } = await claims.settled(externalId, database);
+    return notTheirs.includes(found) ? undefined : found;
   }
 
   const inactive: DirectoryRefusal = {
@@ -277,30 +340,41 @@ export function createDirectorySignIn(options: {
    * account over on the strength of it. That holds for any company's sign-in, since one can be
    * registered again under another name. Or found one, and until the directory has acted on that, the
    * directory's sign-in with another address must not make a second one of them.
+   *
+   * Nor does any other sign-in join an account by an address that two people have had. A GitHub or Google
+   * account of whoever was put out vouches for it as well as the owner's would, and goes on doing so
+   * when the directory has another address for them.
    */
   async function settledOtherwise(
     arrival: DirectoryArrival,
     database: DBTransactionAdapter,
   ): Promise<DirectoryRefusal | undefined> {
-    const externalId = usableId(arrival);
-    if (!externalId) return undefined;
-    const found = await claims.settled(externalId);
-    if (!found.theirs && found.notTheirs.length === 0) return undefined;
-    const holder =
-      arrival.email &&
-      (await database.findOne<{ id: string }>({
-        model: "user",
-        where: [{ field: "email", value: arrival.email.toLowerCase() }],
-      }));
-    if (holder && found.notTheirs.includes(holder.id)) return notTheirs;
-    return mayBeTheirs(arrival) &&
-      found.theirs &&
-      (!holder || holder.id !== found.theirs)
+    const externalId = isCompanys(arrival) ? usableId(arrival) : undefined;
+    const found = externalId
+      ? await claims.settled(externalId, database)
+      : undefined;
+    const holder = arrival.email
+      ? await database.findOne<{ id: string }>({
+          model: "user",
+          where: [{ field: "email", value: arrival.email.toLowerCase() }],
+        })
+      : null;
+    if (holder && found?.notTheirs.includes(holder.id)) return notTheirs;
+    if (found?.theirs && mayBeTheirs(arrival))
+      return holder?.id === found.theirs
+        ? undefined
+        : {
+            code: "directory_person_not_matched",
+            message: DIRECTORY_PENDING_MESSAGE,
+            reason:
+              "an administrator confirmed which account is this person's, and the directory has not taken it over yet",
+          };
+    return holder && (await claims.contested(holder.id, database))
       ? {
           code: "directory_person_not_matched",
-          message: DIRECTORY_PENDING_MESSAGE,
+          message: DIRECTORY_SHARED_MESSAGE,
           reason:
-            "an administrator confirmed which account is this person's, and the directory has not taken it over yet",
+            "an administrator found that two people have had this address, so it does not show whose sign-in this is",
         }
       : undefined;
   }
@@ -325,9 +399,7 @@ export function createDirectorySignIn(options: {
       !known &&
       !(arrival.email && (await managedAt(arrival.email, database)))
     )
-      return isCompanys(arrival)
-        ? settledOtherwise(arrival, database)
-        : undefined;
+      return settledOtherwise(arrival, database);
     const why =
       theirs !== true
         ? theirs
@@ -346,13 +418,18 @@ export function createDirectorySignIn(options: {
   }
 
   /**
-   * Why somebody with an account on file may not use it: the directory has them deactivated. By their
-   * id, because the deny list is by address, and the directory can change that, or know them here
-   * under another one than they first signed in with. Somebody deleted there is on the deny list and
-   * no longer the directory's to stop: an administrator may let them back in. Unless they came back
-   * under another id: that one is theirs then, and the deny list is lifted for it, not for the old one.
+   * Why somebody with an account on file may not use it: the directory has stopped them. By their id,
+   * because the deny list is by address, and the directory can change that, or know them here under
+   * another one than they first signed in with.
    *
-   * Nor one that an administrator found to be somebody else's, however they came to be joined to it.
+   * Somebody deleted there is no longer the directory's to stop, and an administrator may let them back
+   * in. Until one does they are out of every account their sign-in opens, whichever of them the
+   * directory had: it has nothing more to say about a deleted id, so nothing would put them out later.
+   * Nor is an id it deleted good for somebody who came back under another: that one is theirs then, and the
+   * deny list is lifted for it, not for the old one. The same goes for an id it took from their entry once
+   * they were stopped, whoever that is for now.
+   *
+   * Nor an account that an administrator found to be somebody else's, however they came to be joined to it.
    */
   async function stopped(
     arrival: DirectoryArrival,
@@ -365,28 +442,38 @@ export function createDirectorySignIn(options: {
       userId &&
       externalId &&
       isCompanys(arrival) &&
-      (await claims.settled(externalId)).notTheirs.includes(userId)
+      (await claims.settled(externalId, database)).notTheirs.includes(userId)
     )
       return notTheirs;
     if (isTheirs(arrival) !== true) return undefined;
     const known = await standing(arrival, database);
     if (known === "inactive") return inactive;
-    if (known !== "deleted") return undefined;
-    const ours = { field: "connectionId", value: connectionId };
-    const old = await database.findOne<{ userId: string }>({
-      model: "scimIdentityTombstone",
-      where: [ours, { field: "externalId", value: arrival.personId ?? "" }],
+    const old =
+      known === undefined &&
+      userId &&
+      externalId === (await stoppedAs(userId, database))
+        ? userId
+        : await deletedUnder(arrival, database);
+    if (!old) return undefined;
+    const anew = await database.findOne({
+      model: "scimUser",
+      where: [
+        { field: "connectionId", value: connectionId },
+        { field: "userId", value: old },
+      ],
     });
-    const anew =
-      old &&
-      (await database.findOne({
-        model: "scimUser",
-        where: [ours, { field: "userId", value: old.userId }],
-      }));
-    return anew
+    if (anew)
+      return {
+        ...inactive,
+        reason: known
+          ? "the directory deleted this id, and has them under another"
+          : "the directory stopped them under this id, and has their account under another",
+      };
+    const address = await removedAt(old, database);
+    return address
       ? {
           ...inactive,
-          reason: "the directory deleted this id, and has them under another",
+          reason: `the directory deleted this person, and nobody has restored ${address} since`,
         }
       : undefined;
   }

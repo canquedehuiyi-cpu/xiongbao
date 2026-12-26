@@ -41,22 +41,26 @@ import {
 /** 对方的公司登录断开以后，这个账号还剩哪些登录方式。 */
 function signInsLeft(claim: DirectoryClaim): string {
   const { providers, olderSignIn } = claim.account;
-  if (olderSignIn) return "那次登录连上以后才加的其他登录方式也会断开。";
+  if (olderSignIn)
+    return "那次登录连上以后才加的其他登录方式也会断开，不能再加回来。";
   const theirs = signInsOf(claim).theirs.map(({ providerId }) => providerId);
   const left = providers.filter((one) => !theirs.includes(one));
   return left.length > 0
-    ? `这个账号没有更早的登录方式，所以${left.map(nameOf).join("、")}登录会留下，请和主人核对那是不是自己加的。`
+    ? `这个账号没有更早的登录方式，所以其他登录方式（${left.map(nameOf).join("、")}）会留下，请和主人核对是不是自己加的。`
     : "这个账号没有别的登录方式，断开以后谁也登录不了。";
 }
 
 /** 选了这个结论以后会怎样。 */
 function effect(answer: DirectoryAnswer, claim: DirectoryClaim): string {
   if (answer === "different") {
-    const joined = signInsOf(claim).theirs.length > 0;
+    const { theirs, others } = signInsOf(claim);
+    const joined = theirs.length > 0;
     return [
-      `对方不能用公司登录打开这个账号，目录也不能把它交给对方。${afterDifferent(claim)}。`,
+      `编号和目录里一样的公司登录不能打开这个账号，目录也不能把它交给对方。以后谁都不能凭这个邮箱给账号加新的登录方式，原来有的照用。${afterDifferent(claim)}。`,
+      others.length > 0 &&
+        `这个账号连着的公司登录（${listed(others)}）编号不一样，不会断开，仍然能登录。如果那是对方的，请先在公司目录里改正编号，等目录重新发来再核实。`,
       joined &&
-        `对方连在这个账号上的公司登录会断开，这个账号在所有设备上都会退出，账号的主人要重新登录。${signInsLeft(claim)}从那以后绑定的熊宝账号、聊天账号和外部账号，配对的电脑，还有手机通知，也都会断开，要由主人重新设置。`,
+        `对方连在这个账号上的公司登录会断开，这个账号在所有设备上都会退出，账号的主人要重新登录。${signInsLeft(claim)}从那以后绑定的熊宝账号、聊天账号和外部账号，配对的电脑，还有手机上的通知，也都会断开，要由主人重新设置。`,
       !joined &&
         claim.account.xiongbao &&
         "没有记录说明对方登录进来过，所以这个账号绑着的熊宝账号不会断开。",

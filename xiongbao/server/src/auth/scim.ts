@@ -22,7 +22,7 @@
 import type { SCIMOptions } from "@better-auth/scim";
 import type { BetterAuthPlugin } from "better-auth";
 import { and, eq } from "drizzle-orm";
-import { enterpriseControls } from "../admin/controls";
+import { enterpriseControls, installedControls } from "../admin/controls";
 import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import {
@@ -37,7 +37,7 @@ import { asPlatform, assertPersonTenant, runAsTenant } from "../tenant/context";
 import type { DirectoryClaims } from "./directory-claims";
 import {
   createDirectoryTakeover,
-  DIRECTORY_STOPS,
+  DIRECTORY_TABLES,
   type DirectoryEntry,
 } from "./directory-takeover";
 import { roleForEmail } from "./roles";
@@ -87,6 +87,10 @@ export async function reconcileDirectoryState(
   state: { userId: string; active: boolean },
   /** What the directory has on file for them, to tell whether they are whom it stopped. */
   onFile?: DirectoryEntry,
+  /** What stops the rest of theirs. */
+  controls: () =>
+    | ReturnType<typeof enterpriseControls>
+    | ReturnType<typeof installedControls> = enterpriseControls,
 ): Promise<void> {
   const person = await personOf(deps.database, state.userId);
   if (!person) return;
@@ -110,7 +114,7 @@ export async function reconcileDirectoryState(
       .returning({ email: revokedAccess.email });
     setTimeout(() => {
       void runAsTenant(tenant, async () => {
-        await enterpriseControls()?.offboard(tenant, by);
+        await (await controls())?.offboard(tenant, by);
         if (deps.auditStore && inserted.length > 0) {
           await recordPersonAuditEvent(deps.auditStore, tenant, {
             eventType: "person.deprovisioned",
@@ -135,7 +139,7 @@ export async function reconcileDirectoryState(
     return;
   }
 
-  await onFile?.isTheirs(deps.database);
+  await onFile?.isTheirs();
   const confirmedBy = await onFile?.comesBack(deps.database);
   const [entry] = await deps.database
     .select({ revokedBy: revokedAccess.revokedBy })
@@ -168,7 +172,9 @@ export async function reconcileDirectoryState(
  * That one takes the directory's word that somebody is active as being about whoever it stopped, and
  * lets them back in. The database went on writing down whom it stopped, so they are found here and dealt
  * with as they would have been: stopped again and put to an administrator, unless something shows that
- * it is the same person.
+ * it is the same person. Their entry is left as refusing the directory would have left it, not active.
+ * Otherwise every start would find them again, whoever has let them back in since, and a directory that
+ * sends no more than what differs would have nothing to send once they are confirmed.
  */
 function catchUp(
   deps: ScimDeps,
@@ -178,7 +184,7 @@ function catchUp(
   const { database } = deps;
   return {
     id: "directory-stops",
-    schema: DIRECTORY_STOPS,
+    schema: DIRECTORY_TABLES,
     init: async ({ adapter }) => {
       await asPlatform(async () => {
         const passedOn = await database
@@ -191,10 +197,28 @@ function catchUp(
         for (const { userId } of passedOn) {
           const entry = await takeover.entryOf(userId, adapter);
           try {
-            await entry?.comesBack(database);
+            await reconcileDirectoryState(
+              deps,
+              { userId, active: true },
+              entry,
+            );
           } catch {
-            await reconcileDirectoryState(deps, { userId, active: false });
+            await reconcileDirectoryState(
+              deps,
+              { userId, active: false },
+              undefined,
+              installedControls,
+            );
             await database.delete(sessions).where(eq(sessions.userId, userId));
+            await database
+              .update(scimUsers)
+              .set({ active: false, updatedAt: new Date() })
+              .where(
+                and(
+                  eq(scimUsers.connectionId, connectionId),
+                  eq(scimUsers.userId, userId),
+                ),
+              );
           }
         }
       }).catch((error) =>
@@ -256,6 +280,29 @@ export function scimOptions(
           state,
           await takeover.entryOf(state.userId, database),
         );
+        const { active } = state;
+        // Whoever the directory means is stopped, whatever a sign-in set up wrongly does to the rest.
+        const others = await takeover
+          .alsoTheirs(state, database)
+          .catch((error): string[] => {
+            console.error(
+              JSON.stringify({
+                type: "scim-second-account-not-looked-up",
+                error: String(error),
+              }),
+            );
+            return [];
+          });
+        for (const userId of others) {
+          // Their sign-in with this very id is what found them, so there is nobody to ask.
+          await reconcileDirectoryState(deps, { userId, active });
+          // The plugin ends the sessions of the person it is about, and knows of no other.
+          if (!active)
+            await database.deleteMany({
+              model: "session",
+              where: [{ field: "userId", value: userId }],
+            });
+        }
       },
     },
     /*

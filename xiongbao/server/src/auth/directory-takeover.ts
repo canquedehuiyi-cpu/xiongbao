@@ -40,12 +40,13 @@ import {
 type ResolveUser = NonNullable<
   NonNullable<SCIMOptions["identity"]>["resolveUser"]
 >;
-type Reads = Pick<DBAdapter, "findOne">;
-type Writes = Pick<DBAdapter, "findOne" | "delete">;
-type Statements = NonNullable<Parameters<DirectoryClaims["settled"]>[1]>;
+type Reads = Pick<DBAdapter, "findOne" | "findMany">;
+type Writes = Reads & Pick<DBAdapter, "delete">;
+type Statements = NonNullable<Parameters<DirectoryClaims["returns"]>[2]>;
 
 type Account = {
   userId: string;
+  accountId: string;
   issuer: string | null;
   idToken: string | null;
 };
@@ -64,11 +65,17 @@ type Sent = Pick<
   Parameters<ResolveUser>[0]["resource"],
   "primaryEmail" | "userName" | "displayName" | "active"
 >;
+/** Somebody in the directory, or an id it has deleted, which keeps no address. */
+type Listed = Pick<ScimUserRow, "externalId"> &
+  Partial<Pick<ScimUserRow, "primaryEmail" | "userName">>;
 type Provider = {
   issuer: string;
   oidcConfig: string | null;
   samlConfig: string | null;
 };
+
+/** How many accounts are looked through at a time, where none can be found by the id. */
+const PAGE = 500;
 
 /** A directory asks again for everybody it could not create, several times an hour. Said once a day. */
 const REFUSED_AGAIN_MS = 24 * 3_600_000;
@@ -167,15 +174,25 @@ function takeoverRecorder(auditStore: AuditStore | undefined) {
   };
 }
 
-/** `directory_stops`, as Better Auth has to be told of a table to read it in its own transaction. */
-export const DIRECTORY_STOPS = {
+/** What is read of these tables in Better Auth's own transactions, which has to be told of them for that. */
+export const DIRECTORY_TABLES = {
   directoryStop: { fields: { externalId: { type: "string", required: true } } },
+  directoryClaim: {
+    fields: {
+      connectionId: { type: "string", required: true },
+      externalId: { type: "string", required: true },
+      userId: { type: "string", required: true },
+      decision: { type: "string", required: false },
+      notTheirs: { type: "string[]", required: true },
+      lastAskedAt: { type: "date", required: true },
+    },
+  },
 } satisfies BetterAuthPlugin["schema"];
 
 /** What the directory has on file for an account, as the change it is making leaves that. */
 export type DirectoryEntry = {
   /** Refuses the change when an administrator found that the account is not this person's. */
-  isTheirs(statements: Statements): Promise<void>;
+  isTheirs(): Promise<void>;
   /**
    * Refuses the change unless the person it is about is the one it had stopped. The administrator who
    * said so, when it took one.
@@ -199,32 +216,41 @@ export function createDirectoryTakeover(options: {
     userId: string,
     database: Writes,
   ): Promise<DirectoryEntry | undefined>;
+  alsoTheirs(
+    state: { userId: string; active: boolean },
+    database: Reads,
+  ): Promise<string[]>;
 } {
-  const { signInProvider, environment, claims } = options;
+  const { connectionId, signInProvider, environment, claims } = options;
   const record = takeoverRecorder(options.auditStore);
 
   /**
-   * Which accounts the directory's sign-in left on file: who issued them, and where they keep the id
-   * the directory uses. The name of a provider is not enough, because it can be registered again for
-   * another company.
+   * How to read the directory's id from an account its sign-in left on file, or null when no sign-in
+   * is the directory's. The name of a provider is not enough to be that sign-in's, because it can be
+   * registered again for another company: who issued the account decides.
    */
   async function theirs(database: Reads): Promise<{
-    issued: (issuer: string) => boolean;
-    byObjectId: boolean;
+    idIn: (account: Account) => string | undefined;
+    /** Whether that id is what the account is kept by, so that one can be found by it. */
+    keptById: boolean;
   } | null> {
     if (!signInProvider) return null;
+    const byAccountId = (issued: (issuer: string) => boolean) => ({
+      idIn: ({ issuer, accountId }: Account) =>
+        issuer && issued(issuer) ? accountId : undefined,
+      keptById: true,
+    });
     if (signInProvider === "okta" && environment.okta) {
       const okta = environment.okta.replace(/\/$/, "");
-      return { issued: (issuer) => issuer === okta, byObjectId: false };
+      return byAccountId((issuer) => issuer === okta);
     }
     if (signInProvider === "microsoft" && environment.microsoft) {
       const tenant = environment.microsoft.trim().toLowerCase();
-      return {
-        issued: (issuer) =>
+      return byAccountId(
+        (issuer) =>
           isEntraIssuer(issuer) &&
           new URL(issuer).pathname.split("/")[1]?.toLowerCase() === tenant,
-        byObjectId: false,
-      };
+      );
     }
     const provider = await database.findOne<Provider>({
       model: "ssoProvider",
@@ -234,9 +260,24 @@ export function createDirectoryTakeover(options: {
     const issuedBy = provider.samlConfig
       ? deriveSAMLIdentityProviderEntityID(JSON.parse(provider.samlConfig))
       : provider.issuer;
+    if (!provider.oidcConfig || !isEntraIssuer(issuedBy))
+      return byAccountId((issuer) => issuer === issuedBy);
+    /*
+     * A registered Entra's accounts are kept by the token's subject, which is another in every
+     * application. The object id is in the ID token kept with the account, checked when it arrived.
+     */
     return {
-      issued: (issuer) => issuer === issuedBy,
-      byObjectId: Boolean(provider.oidcConfig) && isEntraIssuer(issuedBy),
+      idIn: ({ issuer, idToken }) => {
+        if (issuer !== issuedBy || !idToken) return undefined;
+        try {
+          const { oid } = decodeJwt(idToken);
+          return typeof oid === "string" ? oid : undefined;
+        } catch {
+          // One that cannot be read is nobody's, and does not hide the accounts after it.
+          return undefined;
+        }
+      },
+      keptById: false,
     };
   }
 
@@ -246,56 +287,76 @@ export function createDirectoryTakeover(options: {
       where: [{ field: "email", value: address.toLowerCase() }],
     });
 
-  /** The person whose account from the directory's sign-in carries this id. */
+  /** Accounts the directory's sign-in may have left: whether it did, `theirs` says. */
+  const accountsOf = (
+    database: Reads,
+    by?: { field: "accountId" | "userId"; value: string },
+    offset = 0,
+  ) =>
+    database.findMany<Account>({
+      model: "account",
+      where: [
+        { field: "providerId", value: signInProvider ?? "" },
+        ...(by ? [by] : []),
+      ],
+      sortBy: { field: "id", direction: "asc" },
+      limit: PAGE,
+      offset,
+    });
+
+  /**
+   * The person whose account from the directory's sign-in carries this id. `addresses` are the ones the
+   * directory has for them, or null when it has deleted them and none is left.
+   */
   async function holderOf(
     externalId: string,
-    addresses: readonly string[],
+    addresses: readonly string[] | null,
     database: Reads,
   ): Promise<string | undefined> {
     const sign = await theirs(database);
     if (!sign) return undefined;
-    const accountWhere = async (
-      field: "accountId" | "userId",
-      value: string,
-    ) => {
-      const account = await database.findOne<Account>({
-        model: "account",
-        where: [
-          { field: "providerId", value: signInProvider ?? "" },
-          { field, value },
-        ],
-      });
-      return account?.issuer && sign.issued(account.issuer)
-        ? account
-        : undefined;
-    };
-    if (!sign.byObjectId)
-      return (await accountWhere("accountId", externalId))?.userId;
+    const among = (accounts: Account[]) =>
+      accounts.find((account) => sign.idIn(account) === externalId)?.userId;
+    if (sign.keptById)
+      return among(
+        await accountsOf(database, { field: "accountId", value: externalId }),
+      );
     /*
-     * A registered Entra's accounts are kept by the token's subject, which is another in every
-     * application. The object id is in the ID token kept with the account, checked when it arrived. No
-     * account can be found by it, so the address says whose to look at, and the token whether it is them.
+     * No account can be found by the id, so the address says whose to look at, and the account whether it
+     * is them. Without one every account is looked at. That is only when somebody is deleted: a full
+     * sync of the directory would otherwise read them all once for each person in it.
      */
-    for (const address of addresses) {
+    for (const address of addresses ?? []) {
       const person = await at(address, database);
-      const account = person && (await accountWhere("userId", person.id));
-      if (account?.idToken && decodeJwt(account.idToken).oid === externalId)
-        return account.userId;
+      const held =
+        person &&
+        among(
+          await accountsOf(database, { field: "userId", value: person.id }),
+        );
+      if (held) return held;
+    }
+    for (let offset = 0; !addresses; offset += PAGE) {
+      const page = await accountsOf(database, undefined, offset);
+      const held = among(page);
+      if (held || page.length < PAGE) return held;
     }
     return undefined;
   }
+
+  const rowOf = (userId: string, database: Reads) =>
+    database.findOne<ScimUserRow>({
+      model: "scimUser",
+      where: [
+        { field: "connectionId", value: connectionId },
+        { field: "userId", value: userId },
+      ],
+    });
 
   async function entryOf(
     userId: string,
     database: Writes,
   ): Promise<DirectoryEntry | undefined> {
-    const row = await database.findOne<ScimUserRow>({
-      model: "scimUser",
-      where: [
-        { field: "connectionId", value: options.connectionId },
-        { field: "userId", value: userId },
-      ],
-    });
+    const row = await rowOf(userId, database);
     if (!row) return undefined;
     const externalId = usable(row.externalId);
     const person = () =>
@@ -330,14 +391,29 @@ export function createDirectoryTakeover(options: {
         "An administrator has to confirm that this User is the person who has the account",
       );
     };
+    /** An id it had deleted this account with once: nobody signs in with one that is down as deleted. */
+    const usedAgain = async () => {
+      if (externalId)
+        await database.delete({
+          model: "scimIdentityTombstone",
+          where: [
+            { field: "connectionId", value: connectionId },
+            { field: "externalId", value: externalId },
+            { field: "userId", value: userId },
+          ],
+        });
+    };
     return {
-      async isTheirs(statements) {
+      async isTheirs() {
         if (!externalId) return;
-        const { notTheirs } = await claims.settled(externalId, statements);
+        const { notTheirs } = await claims.settled(externalId, database);
         if (notTheirs.includes(userId)) refuse(DECLINED);
       },
       async comesBack(statements) {
-        if (!(await stoppedAsAnother(userId, database))) return undefined;
+        if (!(await stoppedAsAnother(userId, database))) {
+          await usedAgain();
+          return undefined;
+        }
         if (!externalId) return refuse(STOPPED_WITH_ID);
         const addresses = [row.primaryEmail, row.userName];
         const proven =
@@ -353,23 +429,83 @@ export function createDirectoryTakeover(options: {
           model: "directoryStop",
           where: [{ field: "id", value: userId }],
         });
-        // An id it had deleted once and has again: nobody signs in with it while it is down as deleted.
-        await database.delete({
-          model: "scimIdentityTombstone",
-          where: [
-            { field: "connectionId", value: options.connectionId },
-            { field: "externalId", value: externalId },
-          ],
-        });
+        await usedAgain();
         return answer?.by;
       },
     };
   }
 
-  const resolveUser: ResolveUser = async (
-    { connectionId, resource },
-    { database },
-  ) => {
+  /** Whether the directory has somebody active under one of the ids this person signs in with. */
+  async function activeByAnotherId(
+    userId: string,
+    database: Reads,
+  ): Promise<boolean> {
+    const sign = await theirs(database);
+    if (!sign) return false;
+    const accounts = await accountsOf(database, {
+      field: "userId",
+      value: userId,
+    });
+    for (const externalId of accounts.map(sign.idIn)) {
+      if (!externalId) continue;
+      const listed = await database.findOne<{ active: boolean }>({
+        model: "scimUser",
+        where: [
+          { field: "connectionId", value: connectionId },
+          { field: "externalId", value: externalId },
+        ],
+      });
+      if (listed?.active) return true;
+    }
+    return false;
+  }
+
+  const deletedEntriesOf = (userId: string, database: Reads) =>
+    database.findMany<Listed>({
+      model: "scimIdentityTombstone",
+      where: [
+        { field: "connectionId", value: connectionId },
+        { field: "userId", value: userId },
+      ],
+    });
+
+  /**
+   * The accounts that are this person's too, and that become active or inactive with them: their own
+   * company sign-in opens them, and the directory has another here under the same id. It made that one
+   * before `SCIM_SIGN_IN_PROVIDER` said which sign-in is its own, when it could recognise nobody. What it
+   * says of somebody holds for all they have here.
+   *
+   * Not an account it has under an id of its own. It speaks for that one by that id. Nor is one stopped
+   * by an id somebody no longer uses, while it has them active under another that opens the same
+   * account. And one it had and deleted is not let back in by this: that is for an administrator.
+   * Nor is it one that an administrator found to be somebody else's.
+   */
+  async function alsoTheirs(
+    { userId, active }: { userId: string; active: boolean },
+    database: Reads,
+  ): Promise<string[]> {
+    const entry = await rowOf(userId, database);
+    const known = entry ? [entry] : await deletedEntriesOf(userId, database);
+    const others = new Set<string>();
+    for (const { primaryEmail, userName, ...listed } of known) {
+      const externalId = usable(listed.externalId);
+      const addresses =
+        entry && [primaryEmail, userName].filter((at) => at !== undefined);
+      const holder =
+        externalId && (await holderOf(externalId, addresses, database));
+      if (!holder || holder === userId || (await rowOf(holder, database)))
+        continue;
+      const asItWas = active
+        ? (await deletedEntriesOf(holder, database)).length > 0
+        : await activeByAnotherId(holder, database);
+      if (asItWas) continue;
+      const { notTheirs } = await claims.settled(externalId, database);
+      if (!notTheirs.includes(holder)) others.add(holder);
+    }
+    return [...others];
+  }
+
+  const resolveUser: ResolveUser = async ({ resource }, { database }) => {
     const { primaryEmail, userName } = resource;
     const externalId = usable(resource.externalId);
     const signedIn = externalId
@@ -407,13 +543,7 @@ export function createDirectoryTakeover(options: {
       return { action: "create" };
     }
     // Somebody the directory has already, under another id. The plugin refuses to have them twice.
-    const had = await database.findOne({
-      model: "scimUser",
-      where: [
-        { field: "connectionId", value: connectionId },
-        { field: "userId", value: userId },
-      ],
-    });
+    const had = await rowOf(userId, database);
     await record(
       primaryEmail,
       had
@@ -428,5 +558,5 @@ export function createDirectoryTakeover(options: {
     };
   };
 
-  return { resolveUser, entryOf };
+  return { resolveUser, entryOf, alsoTheirs };
 }

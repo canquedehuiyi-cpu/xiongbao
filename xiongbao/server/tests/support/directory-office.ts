@@ -1,5 +1,6 @@
 import { expect } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
 import { createApp } from "../../src/app";
 import { createAuditStore } from "../../src/audit";
 import {
@@ -9,7 +10,7 @@ import {
 import { createRoleRepository } from "../../src/auth/guards";
 import { setRole } from "../../src/auth/roles";
 import { loadConfig } from "../../src/config";
-import { users } from "../../src/db/schema";
+import { directoryClaims, users } from "../../src/db/schema";
 import { database } from "./directory-deployment";
 import { testEnvironment } from "./environment";
 
@@ -30,6 +31,13 @@ export async function colleague(role: "admin" | "user") {
   await setRole(database, id, role);
   return id;
 }
+
+/** Some time after somebody was put out. For the first few seconds nobody can sign in to the account. */
+export const aWhileLater = () =>
+  database
+    .update(directoryClaims)
+    .set({ decidedAt: sql`${directoryClaims.decidedAt} - interval '1 minute'` })
+    .where(eq(directoryClaims.decision, "different"));
 
 /** The people screen's requests, by whoever is signed in, over the server's own routes. */
 export function office(

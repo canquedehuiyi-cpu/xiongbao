@@ -132,4 +132,8 @@ export const directoryStops = pgTable("directory_stops", {
     .primaryKey()
     .references(() => users.id, { onDelete: "cascade" }),
   externalId: text("external_id").notNull(),
+  /** What the directory deleted since is an id that their entry was only given once they were out. */
+  stoppedAt: timestamp("stopped_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
 });

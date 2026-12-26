@@ -21,6 +21,7 @@
  *     恢复了，也要重新核实。
  * - `directory_stops`：公司目录停着谁，停的时候他在目录里是哪个编号（目录没给能用的编号就是空串），一人一行。目录以后说
  *   「在职」的是另一个编号，就不是解除停用，要等管理员核实。
+ *   - `stopped_at`：什么时候停的。停了以后条目才换上的编号不是他的，核实页面不把它当成他以前的编号。
  *   - 由触发器 `xiongbao_directory_stops` 跟着 `scim_users` 记：停用、删除时记下头一次的编号，同一个编号重新在职时
  *     去掉。写在库里，退回 0.2.28 期间目录停的人也记得下来。
  *   - 目录里还在职、这边却停着的人（管理员停的，或者从备份恢复后补回停用名单的），目录给他换编号时，记下原来的编号。
@@ -129,6 +130,7 @@ CREATE TRIGGER xiongbao_directory_answers_leave AFTER UPDATE OF disabled ON publ
 CREATE TABLE public.directory_stops (
     user_id text NOT NULL,
     external_id text NOT NULL,
+    stopped_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT directory_stops_pkey PRIMARY KEY (user_id),
     CONSTRAINT directory_stops_user_id_users_id_fk FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE
 );
@@ -153,13 +155,15 @@ BEGIN
   IF TG_OP <> 'DELETE' THEN
     is_now := CASE WHEN btrim(NEW.external_id) <> '' AND POSITION('@' IN NEW.external_id) = 0 THEN NEW.external_id ELSE '' END;
   END IF;
-  IF TG_OP = 'DELETE' THEN
+  -- 停用和换编号可以是同一次请求：停的是原来那个人，不是新换上的。
+  IF TG_OP = 'DELETE' OR (TG_OP = 'UPDATE' AND NOT NEW.active) THEN
     stopped := was;
-  ELSIF TG_OP = 'UPDATE' AND was <> is_now AND EXISTS (
-      SELECT 1 FROM public.users u JOIN public.revoked_access r ON r.email = lower(u.email) WHERE u.id = OLD.user_id) THEN
-    stopped := was;
-  ELSIF NOT NEW.active THEN
+  ELSIF TG_OP = 'INSERT' AND NOT NEW.active THEN
     stopped := is_now;
+  -- 换编号和换邮箱也可以是同一次请求：这时 users 已经是新邮箱，停用名单上还是旧的。
+  ELSIF TG_OP = 'UPDATE' AND was <> is_now AND EXISTS (
+      SELECT 1 FROM public.users u JOIN public.revoked_access r ON r.email IN (lower(u.email), lower(OLD.primary_email)) WHERE u.id = OLD.user_id) THEN
+    stopped := was;
   END IF;
   -- 头一次停的时候是谁，就一直是谁，直到他回来。账号整个删掉的不用再记，换过连接、另一条还在职的也不算停。
   IF stopped IS NOT NULL THEN
@@ -177,9 +181,10 @@ END $$;
 --> statement-breakpoint
 CREATE TRIGGER xiongbao_directory_stops AFTER INSERT OR DELETE OR UPDATE OF external_id, active ON public.scim_users FOR EACH ROW EXECUTE FUNCTION public.xiongbao_directory_stops();
 --> statement-breakpoint
-INSERT INTO public.directory_stops (user_id, external_id)
+INSERT INTO public.directory_stops (user_id, external_id, stopped_at)
 SELECT DISTINCT ON (s.user_id) s.user_id,
-       CASE WHEN btrim(s.external_id) <> '' AND POSITION('@' IN s.external_id) = 0 THEN s.external_id ELSE '' END
+       CASE WHEN btrim(s.external_id) <> '' AND POSITION('@' IN s.external_id) = 0 THEN s.external_id ELSE '' END,
+       s.updated_at
   FROM public.scim_users s
  WHERE NOT s.active
    AND NOT EXISTS (SELECT 1 FROM public.scim_users a WHERE a.user_id = s.user_id AND a.active)
