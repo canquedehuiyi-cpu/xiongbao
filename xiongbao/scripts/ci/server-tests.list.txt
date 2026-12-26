@@ -354,6 +354,7 @@ tests/control-refusal-end-to-end.test.ts
 tests/conversation-rename.integration.test.ts
 tests/conversation-sidebar-schema.integration.test.ts
 tests/conversation-sidebar.integration.test.ts
+tests/conversation-stop-early.integration.test.ts
 tests/conversation-title.integration.test.ts
 tests/conversation-turns.integration.test.ts
 tests/copilot-forwarded-headers.test.ts
