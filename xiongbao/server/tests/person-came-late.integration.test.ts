@@ -526,6 +526,28 @@ async function start(
     automations: store,
     say: async () => true,
   } as unknown as Parameters<typeof createApprovalResumeTick>[0]);
+  /** 员工那张卡、交了什么；流程停在哪、那一步上写了什么。 */
+  const look = (): Promise<Record<string, unknown>> =>
+    own(async () => {
+      const [card] = await database
+        .select({ status: tasks.status, delivered: tasks.deliverableRef })
+        .from(tasks)
+        .where(eq(tasks.executorAgentId, bot));
+      const [run] = runId
+        ? await database
+            .select({
+              status: groupTaskRuns.status,
+              steps: groupTaskRuns.steps,
+            })
+            .from(groupTaskRuns)
+            .where(eq(groupTaskRuns.id, runId))
+        : [];
+      return {
+        卡: card?.status,
+        交了: card?.delivered != null,
+        ...(run ? { 流程: run.status, 写着: run.steps[0]?.error } : {}),
+      };
+    });
   return {
     script,
     computer,
@@ -555,28 +577,16 @@ async function start(
       );
       await asPlatform(tick);
     },
-    /** 员工那张卡、交了什么；流程停在哪、那一步上写了什么。 */
-    look: (): Promise<Record<string, unknown>> =>
-      own(async () => {
-        const [card] = await database
-          .select({ status: tasks.status, delivered: tasks.deliverableRef })
-          .from(tasks)
-          .where(eq(tasks.executorAgentId, bot));
-        const [run] = runId
-          ? await database
-              .select({
-                status: groupTaskRuns.status,
-                steps: groupTaskRuns.steps,
-              })
-              .from(groupTaskRuns)
-              .where(eq(groupTaskRuns.id, runId))
-          : [];
-        return {
-          卡: card?.status,
-          交了: card?.delivered != null,
-          ...(run ? { 流程: run.status, 写着: run.steps[0]?.error } : {}),
-        };
-      }),
+    look,
+    /** 那一步上写了话以后再看：话写在收卡之后，收了卡不等于已经写上。 */
+    noted: async () => {
+      for (let waited = 0; waited < 10_000; waited += 10) {
+        const seen = await look();
+        if (seen.写着 !== undefined) return seen;
+        await Bun.sleep(10);
+      }
+      throw new Error("等不到：那一步上写的话");
+    },
   };
 }
 
@@ -646,7 +656,7 @@ describe("群组流程的一步停着等本人", () => {
       if (approvalFirst) await s.carriesOn(s.approve);
       expect(await s.look()).toEqual(PARKED);
       await s.carriesOn(s.answers("cancelled"));
-      expect(await s.look()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
+      expect(await s.noted()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
       await s.abort();
       expect(await s.look()).toMatchObject(ABORTED);
     },
@@ -658,14 +668,14 @@ describe("群组流程的一步停着等本人", () => {
     expect(await s.look()).toEqual(PARKED);
     s.computer.held = true;
     await s.carriesOn(s.signsIn);
-    expect(await s.look()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
+    expect(await s.noted()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
   }, 30_000);
 
   test("批准以后停在他正占着的电脑前：也写明", async () => {
     const s = await start("群组流程", ["打开网页"], true);
     s.computer.held = true;
     await s.carriesOn(s.approve);
-    expect(await s.look()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
+    expect(await s.noted()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
   }, 30_000);
 
   test("他来了，员工做完了：这一步的卡待查收，流程等他点「我处理完了」", async () => {
