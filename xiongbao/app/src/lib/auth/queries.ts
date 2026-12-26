@@ -5,7 +5,7 @@ import { client, tryClient } from "@/lib/client";
  * Where this person is in first-run onboarding.
  *
  * On the user rather than its own query, so the `_authed` gate learns it from the request it
- * already makes. A null `completedAt` is what sends the app to /onboarding.
+ * already makes. A null `completedAt` sends somebody whose name is unknown to /onboarding.
  */
 export type OnboardingStatus = {
   step: number;
@@ -29,9 +29,29 @@ export type AuthenticatedUser = {
   xiongbaoVersion?: string | null;
 };
 
-/** Whether the gate holds: there is an onboarding to do and this person has not finished it. */
+/** Whether the account has a name a person gave, rather than none or the address standing in for one. */
+export function hasOwnName(user: AuthenticatedUser): boolean {
+  return (
+    user.needsName !== true &&
+    Boolean(user.name?.trim()) &&
+    user.name !== user.email
+  );
+}
+
+/**
+ * Whether the gate holds: this person has not been through it, and there is something only they can
+ * answer.
+ *
+ * The one thing it asks is a name. Everything it used to show first (permissions, a model, where the
+ * 分身 finds its material) has a safe default or waits for the task that needs it, so somebody whose
+ * sign-up or company sign-in already gave a name goes straight to the conversation.
+ */
 export function needsOnboarding(user: AuthenticatedUser): boolean {
-  return user.onboarding !== null && user.onboarding.completedAt === null;
+  return (
+    user.onboarding !== null &&
+    user.onboarding.completedAt === null &&
+    !hasOwnName(user)
+  );
 }
 
 export const authKeys = {

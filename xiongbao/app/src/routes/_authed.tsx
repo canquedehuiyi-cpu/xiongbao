@@ -30,10 +30,12 @@ export const Route = createFileRoute("/_authed")({
     /*
      * Somebody who has not finished onboarding goes there and nowhere else. Here rather than in
      * `_app`, so admin and settings are behind the same gate; checked against the destination so
-     * the onboarding route itself stays reachable.
+     * the onboarding route itself stays reachable. 原来要去的那一页一起带上（同一个 `safeReturnPath`），
+     * 填完名字回到那里，不落到首页。
      */
     if (needsOnboarding(user) && location.pathname !== "/onboarding") {
-      throw redirect({ to: "/onboarding" });
+      const next = safeReturnPath(location.href);
+      throw redirect({ to: "/onboarding", search: next ? { next } : {} });
     }
     if (!needsOnboarding(user)) {
       const token = takeShareImport();
