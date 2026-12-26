@@ -695,12 +695,18 @@ test("a program that nobody can tell from the person's own keeps the computer wh
 
 test("a command that was cut off by the end of the runner is not written down as done", async () => {
   const pc = await jias();
-  const work = { command: `bun "${SLOW}"` };
+  const workspace = join(pc.data, "runner-workspace");
+  const work = { command: `bun "${DAEMON}" work` };
   void pc.ask("jia", "exec", work, "job-1");
-  await until("it runs", () =>
-    existsSync(join(pc.data, "runner-workspace", "ran.txt")),
-  );
-  await pc.pair("yi");
+  await until("it runs", () => existsSync(join(workspace, "late.txt")));
+  if (process.platform === "win32") {
+    // Nothing ends it here: that is the device app's job object. So nothing changes hands either.
+    await pc.stop();
+    const code = pc.server.code("yi");
+    await expect(pc.start("yi", code)).rejects.toThrow("文件和账号都没有变");
+    process.kill(Number(readFileSync(join(workspace, "late.pid"), "utf8")));
+    await pc.start("yi", code);
+  } else await pc.pair("yi");
   await pc.pair("jia");
   expect(await pc.ask("jia", "exec", work, "job-1")).toMatchObject({
     ok: false,
