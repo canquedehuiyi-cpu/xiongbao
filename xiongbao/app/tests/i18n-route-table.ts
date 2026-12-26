@@ -332,7 +332,8 @@ export const SCANNED: readonly Scanned[] = [
   {
     at: "/settings/devices",
     file: "_authed/settings/devices.tsx",
-    minLines: { pending: 7, loaded: 8, failed: 9 },
+    // 三态实测（2026-12-26 页面精简后重量）：加载中 7 行、读完了 8 行、请求失败 8 行。
+    minLines: { pending: 7, loaded: 8, failed: 8 },
   },
   // 员工与模型：以团队版管理员量，团队的模型一节也画出来。三态实测：加载中 22 行、读完了 41 行、
   // 请求失败 33 行。
