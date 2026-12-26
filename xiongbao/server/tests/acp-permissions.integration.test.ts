@@ -183,11 +183,11 @@ async function harness(
   const tenantId = hirer.id;
   const turns = createMemoryAcpTurnStore();
   const down: Frame[] = [];
-  const line = { up: true };
+  let gone = false;
   const relay = createAcpRelay({
     channel: {
       notify: (_target, frame) => {
-        if (!line.up) return false;
+        if (gone) return false;
         down.push(frame);
         return true;
       },
@@ -323,18 +323,17 @@ async function harness(
     agentId,
     turnId,
     threadId,
-    line,
-    // As a disable leaves it: the row says so, and nobody told this server (`voidTurns`).
-    endedElsewhere: () =>
-      runAsTenant(tenantId, () =>
-        turns.setStatus(tenantId, turnId, "interrupted"),
-      ),
     events,
     subscription,
     device,
     request,
     answers,
     approvals,
+    turns,
+    /** The computer goes offline, or comes back. */
+    away: (value: boolean) => {
+      gone = value;
+    },
     card,
     settled,
     bridge,
@@ -410,39 +409,6 @@ describe("an external employee's permission requests", () => {
       status: "needs_action",
       pendingApprovalId: row.id,
     });
-  });
-
-  test("a turn that is over is allowed nothing more: not what its rules let through, not an answer that had not arrived", async () => {
-    const hirer = await person("hirer");
-    const { request, approvals, answers, endedElsewhere, line, bridge } =
-      await harness(hirer);
-    // Allowed by the employee's own rules without a question.
-    await request("req-1", "ls");
-    expect(answers()).toMatchObject([{ requestId: "req-1", optionId: "yes" }]);
-    await request("req-2", "git push origin main");
-    const [asked] = await approvals();
-    // Answered while the computer is away: kept to send when it is back.
-    line.up = false;
-    expect(
-      (await decide(hirer.id, asked?.id as string, "allow_once")).status,
-    ).toBe(200);
-    await bridge.poll();
-    await endedElsewhere();
-    line.up = true;
-    await bridge.poll();
-    await request("req-2", "git push origin main");
-    expect(
-      answers().filter((answer) => answer.optionId !== "no"),
-    ).toMatchObject([{ requestId: "req-1" }]);
-
-    // Asked while the turn already waits on another question, which is when nothing else reads the row.
-    const other = await harness(hirer);
-    await other.request("req-1", "git push origin main");
-    await other.endedElsewhere();
-    await other.request("req-2", "ls");
-    expect(
-      other.answers().filter((answer) => answer.optionId !== "no"),
-    ).toEqual([]);
   });
 
   test("a group member who is not the hirer cannot decide (not theirs: 404)", async () => {
@@ -821,5 +787,47 @@ describe("an external employee's permission requests", () => {
     // Reported again: not answered again.
     await request("req-1", "git push origin main");
     expect(answers()).toHaveLength(1);
+  });
+});
+
+/*
+ * As a disable leaves a turn: its row says it is over (`voidTurns`, tenant/void-waiting.ts), and nobody
+ * told the server that follows it.
+ */
+describe("a turn that is over", () => {
+  test("is allowed nothing more: not what the rules let through, not an answer that had not arrived", async () => {
+    const hirer = await person("hirer");
+    const first = await harness(hirer);
+    const over = ({ turns, turnId }: typeof first) =>
+      runAsTenant(hirer.id, () =>
+        turns.setStatus(hirer.id, turnId, "interrupted"),
+      );
+    const allowed = ({ answers }: typeof first) =>
+      answers()
+        .filter((answer) => answer.optionId !== "no")
+        .map((answer) => answer.requestId);
+    // Allowed by the employee's own rules without a question.
+    await first.request("req-1", "ls");
+    expect(allowed(first)).toEqual(["req-1"]);
+    await first.request("req-2", "git push origin main");
+    const [asked] = await first.approvals();
+    // Answered while the computer is away: kept to send when it is back.
+    first.away(true);
+    expect(
+      (await decide(hirer.id, asked?.id as string, "allow_once")).status,
+    ).toBe(200);
+    await first.bridge.poll();
+    await over(first);
+    first.away(false);
+    await first.bridge.poll();
+    await first.request("req-2", "git push origin main");
+    expect(allowed(first)).toEqual(["req-1"]);
+
+    // Asked while the turn already waits on another question, which is when nothing else reads the row.
+    const second = await harness(hirer);
+    await second.request("req-1", "git push origin main");
+    await over(second);
+    await second.request("req-2", "ls");
+    expect(allowed(second)).toEqual([]);
   });
 });
