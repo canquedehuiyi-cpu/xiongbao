@@ -2505,6 +2505,75 @@ test("熊宝账号断开时还在做的活：到点只提醒本人，不自己�
   }
 });
 
+for (const other of ["", "随后交付了", "随后被取消了"])
+  for (const failed of [false, true])
+    test(`熊宝账号断开以前，这一轮又接下另一件活${other && `，${other}`}，${failed ? "说到一半被停下" : "赶在停下以前说完"}：两张卡都不自己催，本人又让它跑完一轮的照常检查`, async () => {
+      configureSignIn({ database });
+      const base = new Date(Date.now() + HOUR);
+      const { tenantId, agentId, threadId, taskId } = await acceptedCard(
+        `two-${randomUUID().slice(0, 8)}`,
+        { acceptedAt: at(base, -HOUR), dueAt: base },
+      );
+      const second = await card(tenantId, {
+        executorAgentId: agentId,
+        threadRef: threadId,
+        channelRef: threadId,
+      });
+      const round = `run-${randomUUID()}`;
+      expect(await delivery.attachRun(tenantId, taskId, round)).toBe(true);
+      noteRunEndsWithAccount(round, tenantId);
+      expect(
+        await delivery.accept(tenantId, second, {
+          runId: round,
+          threadRef: threadId,
+          dueAt: base,
+          actor: `agent:${agentId}`,
+        } as never),
+      ).not.toBeNull();
+      // 编号挪到了新接的那张卡上。
+      expect((await row(tenantId, taskId)).activeRunRef).toBeNull();
+      await runAsTenant(tenantId, async () => {
+        if (other)
+          await database
+            .update(tasks)
+            .set(
+              other === "随后交付了"
+                ? { status: "awaiting_review" }
+                : { status: "cancelled", activeRunRef: null },
+            )
+            .where(eq(tasks.id, second));
+        await database.transaction(async (transaction) => {
+          await transaction.insert(xiongbaoAccountLinks).values({
+            userId: tenantId,
+            accountId: randomUUID(),
+            userName: "熊宝用户",
+            disabled: true,
+          });
+          await holdCards(transaction, tenantId);
+        });
+      });
+      for (const id of [taskId, second])
+        await delivery.runEnded(tenantId, id, {
+          runId: round,
+          failed,
+          ...(failed ? { error: "停下了" } : { firstSentence: "两件都在做。" }),
+        });
+      const { check, nudges } = checker([tenantId]);
+      await check(at(base, 6 * MINUTE));
+      await check(at(base, 40 * MINUTE));
+      await check(at(base, 5 * HOUR));
+      expect(nudges).toEqual([]);
+
+      const again = `run-${randomUUID()}`;
+      expect(await delivery.attachRun(tenantId, taskId, again)).toBe(true);
+      await delivery.runEnded(tenantId, taskId, {
+        runId: again,
+        failed: false,
+      });
+      await check(at(base, 9 * HOUR));
+      expect(nudges.map((nudge) => nudge.taskId)).toEqual([taskId]);
+    });
+
 test("停卡只停指定的那一件，原因默认是熊宝断开；整个账号停用时停全部，写的是作废的原因", async () => {
   const base = new Date(Date.now() + HOUR);
   const window = { acceptedAt: at(base, -HOUR), dueAt: base };

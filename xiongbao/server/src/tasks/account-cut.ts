@@ -65,13 +65,7 @@ export async function holdCards(
         onlyTask === undefined ? undefined : eq(tasks.id, onlyTask),
       ),
     )
-    .returning({
-      id: tasks.id,
-      // 这一轮又接下了另一件活时，编号已经挪到那张卡上（`Delivery.accept`）；它收尾时，这张卡也要认得出是它。
-      round: sql<
-        string | null
-      >`coalesce("tasks"."active_run_ref", (select other.active_run_ref from tasks other where other.tenant_id = "tasks"."tenant_id" and other.thread_ref = "tasks"."thread_ref" and other.executor_agent_id = "tasks"."executor_agent_id" and other.active_run_ref is not null limit 1))`,
-    });
+    .returning({ id: tasks.id, round: tasks.activeRunRef });
   for (const { id, round } of held) {
     const own = reasons?.get(id);
     if (own)
@@ -113,9 +107,14 @@ export async function voidedRound(
         eq(taskEvents.taskId, taskId),
         eq(taskEvents.kind, "run_failed"),
         inArray(sql`${taskEvents.detail}->>'error'`, [...VOIDED_WORDS]),
-        sql`${taskEvents.detail}->>'round' = ${runId}`,
+        or(
+          sql`${taskEvents.detail}->>'round' = ${runId}`,
+          // 那一轮在停用以前又接下了另一件活：编号挪到了那张卡上（`Delivery.accept`），停住这张卡时没写是哪一轮。
+          sql`(${taskEvents.detail}->>'round' is null and exists (select 1 from task_events moved where moved.tenant_id = ${tenantId} and moved.kind = 'accepted' and moved.detail->>'runId' = ${runId} and moved.created_at <= "task_events"."created_at"))`,
+        ),
       ),
     )
+    .orderBy(desc(taskEvents.createdAt))
     .limit(1);
   return held && (await heldSinceCut(database, tenantId, taskId))
     ? held.why
@@ -193,7 +192,11 @@ export async function heldSinceCut(
           and(
             isNotNull(runId),
             or(
-              sql`${runId} is distinct from ${cut.detail.round ?? null}::text`,
+              // 停住这张卡时没写是哪一轮的（同上），它收尾的那一笔认得出：它写的别的行也不算又接着做了。
+              and(
+                sql`${runId} is distinct from ${cut.detail.round ?? null}::text`,
+                sql`not exists (select 1 from task_events ended where ended.tenant_id = ${tenantId} and ended.task_id = ${taskId} and ended.kind in ('run_ended', 'run_failed') and ended.detail->>'reason' = ${ACCOUNT_CUT} and ended.detail->>'runId' = ${runId})`,
+              ),
               // 被别的一轮接替的不算：它自己怎么收的尾没人知道。
               and(
                 inArray(taskEvents.kind, ["run_ended", "run_failed"]),

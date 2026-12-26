@@ -5,6 +5,7 @@ import { configureTurnArtifacts } from "../src/computer/turn-artifacts";
 import { runAsTenant } from "../src/tenant/context";
 import { withSignInFrame } from "../src/tenant/sign-in-frame";
 import { VOIDED_REASON } from "../src/tenant/voided";
+import { testDatabaseUrl } from "./support/database";
 import {
   asking,
   board,
@@ -200,11 +201,17 @@ async function backFromAnotherProcess(tenantId: string) {
       "-e",
       `import { createDatabase } from "./src/db/client";
        import { restoreTenant } from "./src/platform/store";
-       await restoreTenant(createDatabase(process.env.TEST_DATABASE_URL, { max: 2 }), process.argv.at(-1));
+       const database = createDatabase(process.env.SAME_DATABASE, { max: 2 });
+       await restoreTenant(database, process.argv.at(-1));
+       await database.$client.close();
        process.exit(0);`,
       tenantId,
     ],
-    { cwd: `${import.meta.dir}/..`, stderr: "pipe" },
+    {
+      cwd: `${import.meta.dir}/..`,
+      env: { ...process.env, SAME_DATABASE: testDatabaseUrl() },
+      stderr: "pipe",
+    },
   );
   const said = await new Response(child.stderr).text();
   expect({ code: await child.exited, said }).toEqual({ code: 0, said: "" });

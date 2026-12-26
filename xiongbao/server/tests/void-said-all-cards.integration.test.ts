@@ -305,8 +305,8 @@ class TakesOnAnother extends SaysAll {
   }
 }
 
-for (const another of [false, true])
-  test(`普通对话：挂在跟的卡上的一轮${another ? "又接下了另一件活，" : ""}说完了、正在列文件，停用又恢复：卡停着等本人，对话里也写已停下，不自己催、不叫下一轮从断点接着做`, async () => {
+for (const another of ["", "接下了", "接下又交付了", "接下又被取消了"])
+  test(`普通对话：挂在跟的卡上的一轮${another ? `把另一件活也${another}，` : ""}说完了、正在列文件，停用又恢复：卡停着等本人，对话里也写已停下，不自己催、不叫下一轮从断点接着做`, async () => {
     const w = await world("mail");
     const { id, bot } = w;
     const threadId = `thread-${id}`;
@@ -340,7 +340,18 @@ for (const another of [false, true])
           const card = await open("记到表里");
           await accept(card, runId);
           roundOnCard(runId, id, card);
-          cards.push(card);
+          if (another === "接下了") cards.push(card);
+          else
+            await runAsTenant(id, () =>
+              database
+                .update(tasks)
+                .set(
+                  another === "接下又交付了"
+                    ? { status: "awaiting_review" }
+                    : { status: "cancelled", activeRunRef: null },
+                )
+                .where(eq(tasks.id, card)),
+            );
         })
       : new SaysAll({ agentId: bot });
     const turn = createTurnRunner({
@@ -366,7 +377,7 @@ for (const another of [false, true])
       files.release();
       await ran;
       await Bun.sleep(300);
-      expect(cards).toHaveLength(another ? 2 : 1);
+      expect(cards).toHaveLength(another === "接下了" ? 2 : 1);
       for (const card of cards) {
         const history = await runAsTenant(id, () =>
           database
