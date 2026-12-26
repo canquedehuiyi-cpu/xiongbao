@@ -12,7 +12,8 @@
  * itself, and earlier, to say why it skipped; asked again here it also reaches a turn that had passed
  * that question and was not yet running when the access went, which nothing else would stop. And access
  * given back does not start or carry on what was asked for before it went: a turn is held to the moment
- * its work began waiting (`tenant/working-since.ts`), or else to the moment it started.
+ * its work began waiting (`tenant/working-since.ts`), or else to the moment it started. Such work is
+ * void rather than paused, and says so ({@link whyNotRun}): resuming the Bot would not bring it back.
  *
  * FAILS CLOSED. When the deployment has wired this module and the question cannot be answered, the
  * answer is "paused": a Bot that might have been stopped must not be started on a guess.
@@ -24,6 +25,7 @@ import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { botLifecycle, updateRoutingPreferences } from "../db/schema/lifecycle";
 import { currentTenant, runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import { workingSince } from "../tenant/working-since";
 
 /** The sentence every skipped dispatch records, so the trail and the run rows say the same thing. */
@@ -31,8 +33,8 @@ export const BOT_PAUSED_REASON = "The Bot is paused, so it did not run.";
 
 export class BotPausedError extends Error {
   override name = "BotPausedError";
-  constructor() {
-    super(BOT_PAUSED_REASON);
+  constructor(reason: string = BOT_PAUSED_REASON) {
+    super(reason);
   }
 }
 
@@ -134,14 +136,18 @@ export function resetBotLifecycleForTests() {
   state.watcher = undefined;
 }
 
-/** Whether this person has paused this Bot or lost their access, or `undefined` when the read failed (and is logged). */
+/**
+ * Why nothing of this Bot's runs for this person: the pause, or their access gone, which goes first. Null
+ * when it may, `undefined` when the read failed (and is logged).
+ */
 async function readPause(
   database: Database,
   ownerUserId: string,
   agentId: string,
   since: number | undefined,
-): Promise<boolean | undefined> {
+): Promise<string | null | undefined> {
   try {
+    if (await state.accessRevokedOf?.(ownerUserId, since)) return VOIDED_REASON;
     const [row] = await database
       .select({ pausedAt: botLifecycle.pausedAt })
       .from(botLifecycle)
@@ -152,10 +158,7 @@ async function readPause(
         ),
       )
       .limit(1);
-    return (
-      Boolean(row?.pausedAt) ||
-      (await state.accessRevokedOf?.(ownerUserId, since)) === true
-    );
+    return row?.pausedAt ? BOT_PAUSED_REASON : null;
   } catch (error) {
     console.error(
       JSON.stringify({
@@ -169,18 +172,49 @@ async function readPause(
 }
 
 /**
- * Whether this person has paused this Bot.
+ * Why this Bot does not run for this person now, as whatever it leaves undone says it, or null when it
+ * may run.
  *
- * Fails closed once wired: a read that throws answers `true` and says why in the log.
+ * Fails closed once wired: a read that throws answers as a pause does, and is in the log.
  */
-export async function isBotPaused(
+export async function whyNotRun(
   ownerUserId: string,
   agentId: string,
   since: number | undefined = workingSince(ownerUserId),
-): Promise<boolean> {
+): Promise<string | null> {
   const database = state.database;
-  if (!database) return false;
-  return (await readPause(database, ownerUserId, agentId, since)) ?? true;
+  if (!database) return null;
+  const why = await readPause(database, ownerUserId, agentId, since);
+  return why === undefined ? BOT_PAUSED_REASON : why;
+}
+
+/** Whether this person has paused this Bot, or their access is gone. See {@link whyNotRun}. */
+export const isBotPaused = async (
+  ...asked: Parameters<typeof whyNotRun>
+): Promise<boolean> => (await whyNotRun(...asked)) !== null;
+
+/**
+ * Whether what is in hand for this person is void: their access is gone, or was after it began waiting.
+ * For a loop to say so of work it ends, not for letting work start: a read that fails is logged and
+ * answers no, and what starts work asks {@link whyNotRun}.
+ */
+export async function workVoided(ownerUserId: string): Promise<boolean> {
+  try {
+    return (
+      (await state.accessRevokedOf?.(
+        ownerUserId,
+        workingSince(ownerUserId),
+      )) === true
+    );
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        type: "work-voided-check-failed",
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return false;
+  }
 }
 
 /**
@@ -194,8 +228,8 @@ export async function guardBotTurn(input: {
 }): Promise<AbortSignal> {
   // Taken before the question is asked, so that access gone and given back meanwhile counts.
   const now = Date.now();
-  if (await isBotPaused(input.ownerUserId, input.agentId))
-    throw new BotPausedError();
+  const refused = await whyNotRun(input.ownerUserId, input.agentId);
+  if (refused) throw new BotPausedError(refused);
   const controller = new AbortController();
   // Read from the frame the guard itself just read the pause in, never from the input.
   const tenant = currentTenant();
@@ -273,12 +307,12 @@ async function checkRunningTurns() {
     // One turn at a time: access that was gone and is back stops those from before it, not newer ones.
     let unread = false;
     for (const turn of [...turns]) {
-      const paused = await runAsTenant(turn.tenant, () =>
+      const why = await runAsTenant(turn.tenant, () =>
         readPause(database, ownerUserId, agentId, turn.since),
       );
-      if (paused === undefined) unread = true;
-      else if (paused) {
-        turn.controller.abort(new BotPausedError());
+      if (why === undefined) unread = true;
+      else if (why) {
+        turn.controller.abort(new BotPausedError(why));
         turns.delete(turn);
       }
     }

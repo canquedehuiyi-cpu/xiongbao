@@ -10,9 +10,10 @@
  * somebody out is read where each of them keeps it (`xiongbao_account_links.disabled`,
  * `scim_users.active`), and a ban lifted while one of them does becomes that side's.
  */
-import { and, eq, inArray, like, or, type SQL, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, like, or, type SQL, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
+  auditEvents,
   revokedAccess,
   scimConnectionBindings,
   scimUsers,
@@ -21,7 +22,7 @@ import {
 } from "../db/schema";
 import { accountEmail } from "../xiongbao-account/identity";
 import { lockedOutByAccount } from "../xiongbao-account/sign-in";
-import { letBackIn } from "./access";
+import { letBackIn, unpairComputers } from "./access";
 import { runAsTenant } from "./context";
 
 /**
@@ -170,6 +171,55 @@ export async function banPerson(
   return person ? recordBan(transaction, person.email, revokedBy) : null;
 }
 
+/** What the trail says of somebody's access: gone for good, gone for a while, or back. */
+const TOLD = {
+  "person.access_revoked": "removed",
+  "person.deprovisioned": "removed",
+  "platform.tenant_suspended": "suspended",
+  "person.access_restored": "back",
+  "person.reprovisioned": "back",
+  "platform.tenant_restored": "back",
+} as const;
+
+/**
+ * Whether a ban was, or may have been, for good, so that no computer paired before it connects again.
+ *
+ * Whoever removes somebody unpairs their computers there and then (`unpairComputers`). 0.2.28 and older did
+ * not, and a deployment can have such a ban from before its upgrade, or from while it was rolled back. The
+ * row does not tell a removal from a suspension, the trail does; where it does not say, because it is not
+ * kept that long, it counts as a removal. Pairing a computer again puts everything back, and a computer
+ * that connects by itself for somebody who had been removed cannot be taken back.
+ */
+async function wasRemoval(
+  database: Database,
+  userId: string,
+  revokedBy: string,
+): Promise<boolean> {
+  const side = banSide(revokedBy);
+  // A deactivation in the directory is always for good, and a disabled 熊宝 account never is.
+  if (side !== "here") return side === "directory";
+  const trail = await database
+    .select({ eventType: auditEvents.eventType })
+    .from(auditEvents)
+    .where(
+      and(
+        eq(auditEvents.targetType, "person"),
+        eq(auditEvents.targetId, userId),
+        inArray(auditEvents.eventType, Object.keys(TOLD)),
+      ),
+    )
+    .orderBy(desc(auditEvents.createdAt), desc(auditEvents.id))
+    .limit(20);
+  let suspended = false;
+  for (const { eventType } of trail) {
+    const told = TOLD[eventType as keyof typeof TOLD];
+    if (told === "removed") return true;
+    if (told === "back") break;
+    suspended = true;
+  }
+  return !suspended;
+}
+
 export type Lifted = {
   /** Whether this side had them out, and does not any more. */
   lifted: boolean;
@@ -255,8 +305,11 @@ export async function liftBan(
 
       const asRead = and(theirs, eq(revokedAccess.revokedBy, ban.revokedBy));
       const left = await others();
+      if (left === now) return { lifted: handed !== null, heldBy: left };
+      // Before this ban is gone, or another side's: nothing tells afterwards what it was.
+      if (await wasRemoval(database, userId, ban.revokedBy))
+        await unpairComputers(database, userId);
       if (left) {
-        if (left === now) return { lifted: handed !== null, heldBy: left };
         const passed = await database
           .update(revokedAccess)
           .set({ revokedBy: REVOKERS[left], revokedAt: new Date() })

@@ -73,7 +73,6 @@ import {
   staffingProposals,
   stepIsSettled,
   tasks,
-  usageCounters,
   wechatBindAttempts,
   wechatPrompts,
   workItems,
@@ -85,6 +84,12 @@ import { holdCards } from "../tasks/account-cut";
 import { TASK_RUNS } from "../tasks/state";
 import { flowRunEventWriter } from "../wakerflows/store";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
+import {
+  giveBackQuota,
+  sayInGroup,
+  uncount,
+  voidGroupTurn,
+} from "./void-records";
 import { VOIDED_IN_GROUP, VOIDED_REASON } from "./voided";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -400,29 +405,6 @@ async function voidTurns(tx: Transaction, userId: string): Promise<string[]> {
   }
   return queued.map(({ turnId, runRef }) => runRef ?? `acp-${turnId}`);
 }
-
-/**
- * One line in a group, from an employee whose answer is not coming, to whoever asked. Filed as the group's
- * other lines are (`stampFor`, channels/group.ts).
- */
-const sayInGroup = (
-  tx: Transaction,
-  line: {
-    id: string;
-    channelId: string;
-    ownerUserId: string;
-    agentId: string;
-    threadId?: string;
-  },
-) =>
-  tx.execute(sql`
-    insert into ${groupMessages} (id, tenant_id, channel_id, owner_user_id, agent_id, thread_id, text, status)
-    select ${line.id}, case when ${channels.tenantId} = ${TEAM_TENANT} then ${TEAM_TENANT} else ${line.ownerUserId} end,
-      ${channels.id}, ${line.ownerUserId}, ${line.agentId}, ${line.threadId ?? null}, ${VOIDED_IN_GROUP}, 'failed'
-    from ${channels}
-    where ${channels.id} = ${line.channelId}
-    on conflict do nothing
-  `);
 
 /** Runs of goals, routines, automations, heartbeats and check-ins that are queued, under way or waiting. */
 async function voidRuns(tx: Transaction, userId: string): Promise<void> {
@@ -946,70 +928,9 @@ async function voidGroupReplies(
     await tx
       .delete(groupMessagePrivate)
       .where(inArray(groupMessagePrivate.messageId, ids));
-  for (const { messageId, channelId, agentIds } of replies)
-    for (const agentId of agentIds)
-      await sayInGroup(tx, {
-        id: `${messageId}:${agentId}`,
-        channelId,
-        ownerUserId: userId,
-        agentId,
-      });
+  for (const reply of replies)
+    await voidGroupTurn(tx, { ...reply, ownerUserId: userId });
 }
-
-/**
- * Work nobody had started is not counted against the month: asked for again it is counted then, and once.
- * What had started stays counted, as anything that is stopped half way does. So does a card that is
- * followed: it stays open, and going on with it counts nothing more.
- */
-async function giveBackQuota(
-  tx: Transaction,
-  userId: string,
-  refs: readonly string[],
-): Promise<void> {
-  if (refs.length === 0) return;
-  const cards = await tx
-    .select({
-      id: tasks.id,
-      units: tasks.quotaUnits,
-      createdAt: tasks.createdAt,
-    })
-    .from(tasks)
-    .where(
-      and(
-        eq(tasks.tenantId, userId),
-        inArray(tasks.runRef, [...refs]),
-        gt(tasks.quotaUnits, 0),
-        eq(tasks.tracked, false),
-        inArray(tasks.status, ["running", "needs_action"]),
-      ),
-    )
-    .for("update");
-  for (const { id, units, createdAt } of cards) {
-    await tx.update(tasks).set({ quotaUnits: 0 }).where(eq(tasks.id, id));
-    await uncount(tx, userId, createdAt, units);
-  }
-}
-
-/** Take `units` back off the month they were counted in. */
-const uncount = (
-  tx: Transaction,
-  userId: string,
-  countedAt: Date,
-  units: number,
-) =>
-  tx
-    .update(usageCounters)
-    .set({
-      value: sql`greatest(${usageCounters.value} - ${units}, 0)`,
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(usageCounters.tenantId, userId),
-        eq(usageCounters.metric, "tasks"),
-        eq(usageCounters.period, countedAt.toISOString().slice(0, 7)),
-      ),
-    );
 
 /**
  * The board. A card nobody follows ends with its run. One that is followed is only the person's to end:

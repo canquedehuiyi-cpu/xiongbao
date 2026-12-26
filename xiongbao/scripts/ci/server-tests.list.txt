@@ -999,6 +999,7 @@ tests/voice-session-store.integration.test.ts
 tests/voice-sessions.test.ts
 tests/voice-summary-model.test.ts
 tests/void-waiting.integration.test.ts
+tests/void-while-out.integration.test.ts
 tests/wake-up-settle.integration.test.ts
 tests/waker-group-channel-link-migration.integration.test.ts
 tests/waker-group-channel-link.integration.test.ts

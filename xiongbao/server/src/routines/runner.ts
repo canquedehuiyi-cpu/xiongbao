@@ -24,12 +24,13 @@
 
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
-import { BOT_PAUSED_REASON, isBotPaused } from "../agents/lifecycle";
+import { whyNotRun } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { ChannelStore } from "../channels/routes";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant, runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import {
   type SignInOfWork,
   WORK_CUT_REASON,
@@ -277,11 +278,7 @@ export function createRoutineRunner(options: {
      * person is barred. This firing is not made up once they are back; the routine goes on with its next.
      */
     if (await accessRevokedOf?.(ownerUserId)) {
-      await routineStore.finishRun(
-        routineRunId,
-        "skipped",
-        "access to this workspace has been revoked",
-      );
+      await routineStore.finishRun(routineRunId, "skipped", VOIDED_REASON);
       return;
     }
 
@@ -292,8 +289,9 @@ export function createRoutineRunner(options: {
     }
 
     // A paused Bot's firing is skipped, not failed, so a long pause never trips the fatigue rule.
-    if (await isBotPaused(ownerUserId, agentId)) {
-      await routineStore.finishRun(routineRunId, "skipped", BOT_PAUSED_REASON);
+    const refused = await whyNotRun(ownerUserId, agentId);
+    if (refused) {
+      await routineStore.finishRun(routineRunId, "skipped", refused);
       return;
     }
     /*

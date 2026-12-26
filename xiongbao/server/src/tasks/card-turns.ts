@@ -13,6 +13,7 @@ import { groupBotThreads } from "../db/schema";
 import type { NoticeRunner } from "../devices/queued-results";
 import type { TurnRunner } from "../routines/run-turn";
 import { runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import { markModelFree } from "../threads/model-free";
 import { emitRunEvent } from "../threads/run-side-events";
 import {
@@ -190,7 +191,10 @@ function isLockConflict(error: unknown): boolean {
 function refusalOf(error: unknown): CardTurnRefused {
   if (error instanceof CardTurnRefused) return error;
   const name = error instanceof Error ? error.name : "";
-  if (name === "BotPausedError") return new CardTurnRefused(PAUSED);
+  if (name === "BotPausedError")
+    return new CardTurnRefused(
+      reasonOf(error) === VOIDED_REASON ? VOIDED_REASON : PAUSED,
+    );
   // "Use Bots" switched off, or the model is not on the allowlist: the gate's own sentence.
   if (name === "CapabilityRefusedError" && error instanceof Error)
     return new CardTurnRefused(error.message);

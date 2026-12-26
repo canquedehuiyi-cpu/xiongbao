@@ -32,6 +32,7 @@ import type { Message } from "@ag-ui/client";
 import { and, eq } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
+import { workVoided } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import { PERSON_INITIATOR } from "../audit";
 import type { AppVariables } from "../auth/guards";
@@ -47,6 +48,7 @@ import {
 import type { TaskProjector } from "../tasks/projector";
 import { DISPATCH_LEDGER_KIND } from "../tasks/reclaim";
 import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import type { WorkQueue } from "../work/queue";
 
 /** The work-queue kind of a dispatched turn. `tasks/reclaim.ts` reads it as the dispatch ledger. */
@@ -220,6 +222,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
     tenantId: string,
     runId: string,
     failed: boolean,
+    voided?: "begun" | "not begun",
   ) => {
     try {
       const deliverableRef = failed
@@ -230,6 +233,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         runRef: runId,
         failed,
         onlyUnsettled: true,
+        ...(voided ? { voided } : {}),
         ...(deliverableRef ? { deliverableRef } : {}),
       });
     } catch (error) {
@@ -265,14 +269,21 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
     }
   }
 
+  /** Answers why the work is over without having been done, where its row in the queue should say so. */
   async function run(
     tenantId: string,
     runId: string,
     payload: z.infer<typeof payloadSchema>,
-  ) {
+  ): Promise<string | undefined> {
     const actor = await deps.actorFor(payload.ownerUserId);
     const channel = await deps.channel(actor, payload.channelId);
     const bot = channel ? await deps.bot(actor, payload.agentId) : null;
+    // Its person's account was disabled while this waited. Asked after the coworker, whom somebody who is
+    // out has none of, so that being out by then is never taken for a coworker that is gone.
+    if (await workVoided(payload.ownerUserId)) {
+      await closeCard(tenantId, runId, true, "not begun");
+      return VOIDED_REASON;
+    }
     if (!channel || !bot) {
       // Left the conversation, or lost the coworker, while this waited: nothing runs, and the card
       // (if the request opened one) says so instead of staying "in progress".
@@ -355,13 +366,17 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         );
         return;
       }
-      if (carded) await closeCard(tenantId, runId, true);
+      // Whatever it failed with, a turn whose person was disabled under it is void.
+      const voided = await workVoided(payload.ownerUserId);
+      if (carded)
+        await closeCard(tenantId, runId, true, voided ? "begun" : undefined);
       await say(
         actor,
         channel,
         runId,
-        `${bot.name} 没有完成这次任务：${reasonOf(error)}`,
+        `${bot.name} 没有完成这次任务：${voided ? VOIDED_REASON : reasonOf(error)}`,
       );
+      if (voided) return VOIDED_REASON;
     } finally {
       await deps.busy?.(channel.threadId, false).catch(() => undefined);
     }
@@ -426,6 +441,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
       if (!item) return false;
       const tenantId = item.tenantId;
       await runWaitingAsTenant(tenantId, item.createdAt, async () => {
+        let reason: string | undefined;
         try {
           const parsed = payloadSchema.safeParse(item.payload);
           if (!parsed.success) {
@@ -436,7 +452,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
             log("channel-dispatch-tenant-mismatch", { runId: item.key });
             await closeCard(tenantId, item.key, true);
           } else {
-            await run(tenantId, item.key, parsed.data);
+            reason = await run(tenantId, item.key, parsed.data);
           }
         } catch (error) {
           log("channel-dispatch-error", {
@@ -449,6 +465,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
             kind: item.kind,
             key: item.key,
             owner: deps.owner,
+            ...(reason ? { reason } : {}),
           });
         }
       });
