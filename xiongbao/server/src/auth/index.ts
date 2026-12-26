@@ -280,6 +280,10 @@ export function createAuth(
     database,
     initialAdminEmails: authConfig.initialAdminEmails,
     ...(auditStore ? { auditStore } : {}),
+    signIns: {
+      okta: authConfig.okta?.issuer,
+      microsoft: authConfig.microsoft?.tenantId,
+    },
   };
   const scimPluginOptions = scimOptions(scimDeps);
   const enterpriseStore = createEnterpriseStore(database);

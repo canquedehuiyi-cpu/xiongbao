@@ -6,7 +6,8 @@
  *
  * - Creating a user there creates the XiongBao user, with the `user` role (or `admin` for an address
  *   in INITIAL_ADMIN_EMAILS). They still sign in through the company's SSO, which is matched to them
- *   in `directory-sign-in.ts`; SCIM never creates a password or any other way in.
+ *   in `directory-sign-in.ts`; SCIM never creates a password or any other way in. Somebody who has an
+ *   account here already is taken over, when their company sign-in proves it (`directory-takeover.ts`).
  * - Group membership there becomes `users.groups` here, which is what per-group capability switches
  *   and per-group network policies read (and what `channels.allowed_groups` was always waiting for).
  * - Deactivating or deleting the user there ends their sessions (the plugin does that) and, here,
@@ -23,6 +24,7 @@ import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import { revokedAccess, userRoles, users } from "../db/schema";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
+import { createDirectoryTakeover } from "./directory-takeover";
 import { roleForEmail } from "./roles";
 
 export const SCIM_REVOKED_BY_PREFIX = "scim:";
@@ -44,6 +46,8 @@ export type ScimDeps = {
   database: Database;
   auditStore?: AuditStore;
   initialAdminEmails: readonly string[];
+  /** The company sign-ins set in the environment (`directory-takeover.ts`). */
+  signIns?: { okta?: string | undefined; microsoft?: string | undefined };
 };
 
 async function personOf(database: Database, userId: string) {
@@ -143,7 +147,7 @@ export function scimOptions(
   const token = env.SCIM_BEARER_TOKEN?.trim();
   if (!token) return undefined;
   const next = env.SCIM_BEARER_TOKEN_NEXT?.trim();
-  const connectionId = env.SCIM_CONNECTION_ID?.trim() || "directory";
+  const { connectionId, signInProvider } = scimStatus(env);
 
   return {
     connections: [
@@ -164,6 +168,11 @@ export function scimOptions(
       },
     ],
     identity: {
+      resolveUser: createDirectoryTakeover({
+        signInProvider,
+        environment: deps.signIns ?? {},
+        auditStore: deps.auditStore,
+      }),
       reconcileUser: async (state) => {
         await reconcileDirectoryState(deps, state);
       },

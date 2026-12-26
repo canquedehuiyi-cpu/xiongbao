@@ -763,6 +763,21 @@ id stops somebody the directory deactivates, whichever address they arrive with.
 GitHub and Microsoft open to every tenant (`common`, `organizations`, `consumers`) are nobody's
 directory, and do not let its people in.
 
+**People who were here before the directory.** When the directory sends somebody who has an account
+already, it takes that account over instead of making a second one, on the same proof: they have signed in
+through the sign-in `SCIM_SIGN_IN_PROVIDER` names, and it carried the `externalId` the directory sends. From
+then on deactivating them there stops them here, and their XiongBao Work groups are the directory's: groups
+an administrator had set by hand are replaced. Their address stays the one they have, and somebody an
+administrator removed stays out. Whoever left and comes back under the same id gets their account back the
+same way.
+
+Where nothing shows that, the directory is answered with `409`, the account is left as it is, and
+`person.provision_refused` is on the audit trail (once a day for an address, because directories keep
+asking). The directory cannot stop such an account when its person leaves: an administrator has to remove
+them. It is what happens to somebody who has only a password, or signs in with GitHub or Google, or comes
+back under a new id. Sharing an address is not proof. Somebody who signs in once through the company
+sign-in, and has it added to their account, is taken over the next time the directory asks.
+
 A sign-in that uses an address the directory manages without proving to be that person is refused with
 `directory_person_not_matched`, and one for somebody deactivated or deleted there with
 `directory_person_inactive`. With Okta or Microsoft set in the environment the first can also read

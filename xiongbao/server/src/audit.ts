@@ -779,8 +779,13 @@ export const auditEventTypes = [
    * sign-in that bypasses the rule.
    */
   "session.break_glass",
-  /* SCIM 2.0: a directory creating, suspending and restoring somebody. */
+  /*
+   * SCIM 2.0: a directory creating, suspending and restoring somebody. `provision_refused` is one it
+   * could not take over: their address has an account here that nothing shows to be theirs, so the
+   * directory will not be able to stop that account when they leave.
+   */
   "person.provisioned",
+  "person.provision_refused",
   "person.deprovisioned",
   "person.reprovisioned",
   /* An administrator ending a member's computers, and the sweep that ends unused ones. */

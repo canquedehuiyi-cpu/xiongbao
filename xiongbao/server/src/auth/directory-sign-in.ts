@@ -55,6 +55,12 @@ const ENTRA_ISSUERS = new Set([
   "sts.chinacloudapi.cn",
 ]);
 
+export const isEntraIssuer = (issuer: string): boolean =>
+  URL.canParse(issuer) && ENTRA_ISSUERS.has(new URL(issuer).host);
+
+/** An address is nobody's id: those move from one person to the next. */
+export const isAddress = (id: string): boolean => id.includes("@");
+
 /**
  * The directory's own id for whoever this OIDC sign-in is about.
  *
@@ -65,8 +71,7 @@ export function oidcPersonId(
   issuer: string,
   claims: Record<string, unknown>,
 ): string | undefined {
-  const host = URL.canParse(issuer) ? new URL(issuer).host : "";
-  const id = ENTRA_ISSUERS.has(host) ? claims.oid : claims.sub;
+  const id = isEntraIssuer(issuer) ? claims.oid : claims.sub;
   return typeof id === "string" ? id : undefined;
 }
 
@@ -100,9 +105,8 @@ export function createDirectorySignIn(options: {
     return true;
   }
 
-  /** The id to match on, unless it is an address: those move from one person to the next. */
   const usableId = (arrival: DirectoryArrival) =>
-    arrival.personId?.trim() && !arrival.personId.includes("@")
+    arrival.personId?.trim() && !isAddress(arrival.personId)
       ? arrival.personId
       : undefined;
 

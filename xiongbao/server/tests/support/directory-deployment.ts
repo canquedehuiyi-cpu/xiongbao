@@ -2,7 +2,11 @@ import { afterAll, afterEach, beforeAll, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import postgres from "postgres";
-import { type AuditStore, createAuditStore } from "../../src/audit";
+import {
+  type AuditEventType,
+  type AuditStore,
+  createAuditStore,
+} from "../../src/audit";
 import { createAuth } from "../../src/auth";
 import type { DeploymentConfig } from "../../src/config";
 import { createDatabase, type Database } from "../../src/db/client";
@@ -123,6 +127,13 @@ export function useDirectoryDeployments(pool: { max?: number } = { max: 4 }) {
     await runAsTenant("platform", () => database.delete(ssoProviders));
   });
 }
+
+type DirectoryPerson = {
+  email: string;
+  externalId?: string;
+  userName?: string;
+  active?: boolean;
+};
 
 /** A deployment with these settings, on the one database: `createAuth` as `index.ts` calls it. */
 export function deployment(
@@ -373,13 +384,8 @@ export function deployment(
         await post("/sign-in/social", { provider, idToken: tokens }),
       );
     },
-    /** The directory creates somebody. Answers the directory's own id for them, and their user id. */
-    async directoryCreates(person: {
-      email: string;
-      externalId?: string;
-      userName?: string;
-      active?: boolean;
-    }) {
+    /** The directory sends somebody new, and is answered: their ids, or why not. */
+    async directoryTries(person: DirectoryPerson) {
       const response = await scim("POST", "/Users", {
         schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
         userName: person.userName ?? person.email,
@@ -387,13 +393,27 @@ export function deployment(
         emails: [{ value: person.email, primary: true, type: "work" }],
         active: person.active ?? true,
       });
-      const body = (await response.json()) as { id: string };
-      expect(response.status, JSON.stringify(body)).toBe(201);
+      const { id = "", detail } = (await response.json()) as {
+        id?: string;
+        detail?: string;
+      };
       const [row] = await database
         .select({ userId: scimUsers.userId })
         .from(scimUsers)
-        .where(eq(scimUsers.id, body.id));
-      return { scimId: body.id, userId: row?.userId ?? "" };
+        .where(eq(scimUsers.id, id));
+      return {
+        status: response.status,
+        detail,
+        scimId: id,
+        userId: row?.userId ?? "",
+      };
+    },
+    /** The same, where nothing stands in its way. */
+    async directoryCreates(person: DirectoryPerson) {
+      const { status, detail, scimId, userId } =
+        await this.directoryTries(person);
+      expect(status, detail).toBe(201);
+      return { scimId, userId };
     },
     async directoryGroups(displayName: string, members: string[]) {
       const response = await scim("POST", "/Groups", {
@@ -460,18 +480,21 @@ export const accountsOf = (userId: string) =>
     .where(eq(accounts.userId, userId));
 export const sessionsOf = (userId: string) =>
   database.select().from(sessions).where(eq(sessions.userId, userId));
-export const refusalsAt = async (email: string) =>
+/** What the trail has of this kind about an address: the reason given, where it gives one. */
+export const eventsAt = async (email: string, eventType: AuditEventType) =>
   (
     await database
       .select({ payload: auditEvents.payload })
       .from(auditEvents)
       .where(
         and(
-          eq(auditEvents.eventType, "session.refused"),
+          eq(auditEvents.eventType, eventType),
           sql`${auditEvents.payload}->>'email' = ${email}`,
         ),
       )
   ).map((row) => (row.payload as { reason?: string }).reason ?? "");
+
+export const refusalsAt = (email: string) => eventsAt(email, "session.refused");
 
 /** Nothing of theirs was attached to anybody, and no second person was made of them. */
 export async function expectNobodyJoined(userId: string, email: string) {
