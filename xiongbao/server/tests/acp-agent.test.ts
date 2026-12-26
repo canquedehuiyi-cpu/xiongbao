@@ -1254,6 +1254,49 @@ describe("startQueuedTurn", () => {
     });
     await t.relay.resumeQueued(t.target);
     expect(t.turns.rows[0]?.status).toBe("cancelled");
+
+    // Stopped between its claim and its start: nothing runs, and nobody waits for a session.
+    await t.turns.enqueue({
+      tenantId: dbTenant,
+      agentId: "agent-1",
+      threadId,
+      deviceId: "laptop",
+      turnId: `turn-stopped-${suite}`,
+      prompt: [{ type: "text", text: "不用了" }],
+    });
+    t.state.startQueuedTurn = createAcpTurnStarter({
+      database,
+      turns: t.turns,
+      runner: {
+        hydrate: async () => undefined,
+        isRunning: async () => {
+          await t.turns.setStatus(
+            dbTenant,
+            `turn-stopped-${suite}`,
+            "cancelled",
+          );
+          return false;
+        },
+        getThreadMessages: () => [],
+        run: () => {
+          ran += 1;
+          throw new Error("must not run");
+        },
+      },
+      employeeFor: async () => ({
+        id: "agent-1",
+        name: "小码",
+        ownerUserId: "user-1",
+        deviceId: "laptop",
+        harness: "codex",
+        workdirRef: "fld_work",
+        persona: "",
+      }),
+      agentFor: (_employee, row) => t.agent({ claimed: row }),
+    });
+    await t.relay.resumeQueued(t.target);
+    expect(ran).toBe(0);
+    expect(t.turns.rows[1]?.status).toBe("cancelled");
   });
 });
 

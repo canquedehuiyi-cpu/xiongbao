@@ -1817,6 +1817,8 @@ describe("an external employee, end to end", () => {
       expect(said).toContain("第一件做完了。");
       expect(said).not.toContain("这件活已停止。");
       expect(d.down.filter(({ type }) => type === "acp.cancel")).toEqual([]);
+      // What it had said when the message came in is half an answer: not told as one.
+      expect(d.announced.map(({ text }) => text)).not.toContain("在做。");
       for (const { runId } of [run, next])
         await until(
           async () => (await d.card(runId))[0]?.status === "awaiting_review",

@@ -1265,7 +1265,10 @@ class AcpRun {
         .catch(() => undefined);
     const working = (this.left ?? this.phase) === "running" && this.turnId;
     this.handle.reject(new Error("a later message took the run's place"));
-    this.finish([this.finished()]);
+    this.finish([
+      { type: EventType.CUSTOM, name: MADE_WAY_EVENT, value: {} } as BaseEvent,
+      this.finished(),
+    ]);
     if (working) void this.config.relay.followAgain(this.target, working);
   }
 
@@ -1521,6 +1524,9 @@ export type AcpTurnStarter = ((row: AcpTurnRow) => Promise<void>) & {
   adopt: (row: AcpTurnRow) => Promise<boolean>;
 };
 
+/** A later message took the run's place while the computer goes on with the work: not an answer yet. */
+const MADE_WAY_EVENT = "acp.made-way";
+
 export function createAcpTurnStarter(options: {
   database: Database;
   turns: AcpTurnStore;
@@ -1596,6 +1602,9 @@ export function createAcpTurnStarter(options: {
       await runner.hydrate();
       if (await runner.isRunning({ threadId: row.threadId }))
         throw new Error(`thread ${row.threadId} is mid-run`);
+      // Stopped since it was claimed: a run of it would wait for a session nobody opens.
+      const stored = adopted ? null : await turns.get(row.tenantId, row.turnId);
+      if (stored && isFinalAcpTurnStatus(stored.status)) return false;
       const history = runner.getThreadMessages(row.threadId);
       agent.threadId = row.threadId;
       agent.setMessages(history);
@@ -1603,6 +1612,7 @@ export function createAcpTurnStarter(options: {
       const said: string[] = [];
       let error: string | null = null;
       let queuedAgain = false;
+      let goesOn = false;
       let prompted = false;
       agent.started.then(
         () => {
@@ -1668,6 +1678,8 @@ export function createAcpTurnStarter(options: {
                 : `${employee.name}没能完成这件活。`;
           else if (event.type === EventType.CUSTOM && name === "acp.queued")
             queuedAgain = true;
+          else if (event.type === EventType.CUSTOM && name === MADE_WAY_EVENT)
+            goesOn = true;
         },
         error: (reason) => {
           runFailed(reason);
@@ -1678,6 +1690,8 @@ export function createAcpTurnStarter(options: {
           runFailed(new Error("the run ended before its prompt was written"));
           // Before its prompt went out the turn is back in the queue: nothing to say yet.
           if (queuedAgain || !prompted) return;
+          // Half of an answer: the run that follows the work from here on tells it.
+          if (goesOn) return;
           const text = said.join("").trim();
           if (error) tell(text ? `${text}\n\n${error}` : error, true);
           else if (text) tell(text, false);
