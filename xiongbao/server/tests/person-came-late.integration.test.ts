@@ -590,6 +590,14 @@ const PARKED = {
   写着: undefined,
 };
 const ABORTED = { ...FAILED, 流程: "aborted" };
+/** 停着的那一步上写明员工不会自己回来。它在收卡以后才写，等到写上为止。 */
+const saysNotComingBack = async (s: Awaited<ReturnType<typeof start>>) => {
+  for (let waited = 0; waited < 5_000; waited += 10) {
+    if ((await s.look()).写着 !== undefined) break;
+    await Bun.sleep(10);
+  }
+  expect(await s.look()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
+};
 
 describe("没等到本人，已经记成没做完的卡", () => {
   test("请求过期以后员工又请他来，他当场来了、做完了：待查收，交的东西在", async () => {
@@ -646,7 +654,7 @@ describe("群组流程的一步停着等本人", () => {
       if (approvalFirst) await s.carriesOn(s.approve);
       expect(await s.look()).toEqual(PARKED);
       await s.carriesOn(s.answers("cancelled"));
-      expect(await s.look()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
+      await saysNotComingBack(s);
       await s.abort();
       expect(await s.look()).toMatchObject(ABORTED);
     },
@@ -658,14 +666,14 @@ describe("群组流程的一步停着等本人", () => {
     expect(await s.look()).toEqual(PARKED);
     s.computer.held = true;
     await s.carriesOn(s.signsIn);
-    expect(await s.look()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
+    await saysNotComingBack(s);
   }, 30_000);
 
   test("批准以后停在他正占着的电脑前：也写明", async () => {
     const s = await start("群组流程", ["打开网页"], true);
     s.computer.held = true;
     await s.carriesOn(s.approve);
-    expect(await s.look()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
+    await saysNotComingBack(s);
   }, 30_000);
 
   test("他来了，员工做完了：这一步的卡待查收，流程等他点「我处理完了」", async () => {
