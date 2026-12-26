@@ -22,12 +22,14 @@ import {
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
 import { VOIDED_REASON } from "../tenant/voided";
-import { endedAtCut } from "../xiongbao-account/sign-in";
+import { canReview, endedAtCut } from "../xiongbao-account/sign-in";
 import {
   ACCOUNT_CUT,
   CARD_CUT_REASON,
+  cutOnCardFace,
   heldSinceCut,
   holdCards,
+  holdUnseen,
   ROUND_CUT,
   voidedRound,
 } from "./account-cut";
@@ -963,26 +965,39 @@ export function createDelivery(database: Database): Delivery {
       }),
 
     runEnded: async (tenantId, taskId, round) => {
-      const endedByCut = await endedAtCut(tenantId, round.runId);
+      // 只有熊宝账号这一种登录的，整个人都停了，没有原来的登录来看过：不停在这里等，恢复以后照常接着做。
+      const endedByCut =
+        (await endedAtCut(tenantId, round.runId)) &&
+        (await canReview(database, tenantId));
       return runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
-          // 断开时停下的一轮照常收尾，看着像做完了。卡上还是写断开的原因，也不算断开以后又跑过一轮。
           const voided = await voidedRound(
             transaction,
             tenantId,
             taskId,
             round.runId,
           );
+          // 断开时停下的：卡上写断开的原因，等本人看过再接着做。赶在停下以前自己说完的，照实记说完了，卡一样等着。
           const cut =
             voided ||
-            (endedByCut && (await heldSinceCut(transaction, tenantId, taskId)));
-          const error = cut
-            ? voided
-              ? VOIDED_REASON
-              : CARD_CUT_REASON
-            : round.failed
-              ? (round.error?.trim() || UNNAMED_FAILURE).slice(0, ERROR_CHARS)
-              : null;
+            (endedByCut &&
+              ((await heldSinceCut(transaction, tenantId, taskId)) ||
+                (await holdUnseen(
+                  transaction,
+                  tenantId,
+                  taskId,
+                  round.runId,
+                ))));
+          const error = voided
+            ? VOIDED_REASON
+            : !round.failed
+              ? null
+              : cut
+                ? CARD_CUT_REASON
+                : (round.error?.trim() || UNNAMED_FAILURE).slice(
+                    0,
+                    ERROR_CHARS,
+                  );
           /*
            * The row first, locked: two ends of the same round (the runner's and an entry's own, for a
            * card taken on mid-turn) queue here, and the second one's check below then sees the lines the
@@ -998,7 +1013,8 @@ export function createDelivery(database: Database): Delivery {
           const [card] = await transaction
             .update(tasks)
             .set({
-              lastError: error,
+              // Handed in, or waiting on the person, it waits for them as any other does.
+              lastError: cut && !voided ? cutOnCardFace(null) : error,
               // The round is over; a later round of the card writes its own.
               activeRunRef: sql`case when ${tasks.activeRunRef} = ${round.runId} then null else ${tasks.activeRunRef} end`,
               updatedAt: new Date(),
@@ -1035,7 +1051,10 @@ export function createDelivery(database: Database): Delivery {
             actor: "system",
             detail:
               error === null
-                ? { runId: round.runId }
+                ? {
+                    runId: round.runId,
+                    ...(cut ? { reason: ACCOUNT_CUT } : {}),
+                  }
                 : {
                     runId: round.runId,
                     ...(cut

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { createDeliveryRouter } from "../src/delivery/router";
 import {
   type DeliveryBinding,
@@ -48,6 +49,7 @@ const binding: DeliveryBinding & { tenantId: string } = {
 function fixture(
   override: Partial<DeliveryBinding> = {},
   turnHook?: (router: ReturnType<typeof createDeliveryRouter>) => Promise<void>,
+  turn: { replyText: string; stopped?: true } = { replyText: "Reply" },
 ) {
   const ownedBinding = { ...binding, ...override };
   const inbox: DeliveryInbox & { tenantId: string } = {
@@ -181,7 +183,7 @@ function fixture(
     runTurn: async (input) => {
       calls.push(input);
       await turnHook?.(router);
-      return { replyText: "Reply" };
+      return turn;
     },
     say: async (line) => said.push(line),
     providers: {
@@ -248,6 +250,28 @@ test("queue invokes selected Bot and original conversation, emits durable async 
     kind: "reply",
   });
   expect(f.statuses.at(-1)).toMatchObject({ state: "sent" });
+});
+test("half a reply of a turn its person stopped says so in the chat app, queued or not", async () => {
+  for (const [replyText, sent] of [
+    ["我先看看", `${RUN_ENDED_EARLY}\n\n我先看看`],
+    [RUN_ENDED_EARLY, RUN_ENDED_EARLY],
+  ] as const) {
+    const turn = { replyText, stopped: true } as const;
+    const queued = fixture({}, undefined, turn);
+    await queued.router.sweep("delivery.inbound");
+    expect(queued.offered[0]).toMatchObject({ text: sent, kind: "reply" });
+    const paired = fixture({}, undefined, turn);
+    expect(
+      await paired.router.converse({
+        transport: "slack",
+        realm: "T",
+        identity: "U",
+        externalId: "m1",
+        text: "Hi",
+        signal: new AbortController().signal,
+      }),
+    ).toMatchObject({ kind: "replied", replyText: sent });
+  }
 });
 test("a turn knows where its message was written, so its surface can be told", async () => {
   const queued = fixture();

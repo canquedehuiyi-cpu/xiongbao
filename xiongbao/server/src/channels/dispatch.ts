@@ -33,6 +33,7 @@
  */
 import { createHash } from "node:crypto";
 import type { Message } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { and, eq, inArray } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
@@ -63,7 +64,7 @@ import {
 } from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
-import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
+import { forEveryone, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 
 /** The work-queue kind of a dispatched turn. `tasks/reclaim.ts` reads it as the dispatch ledger. */
 export const CHANNEL_DISPATCH_KIND = DISPATCH_LEDGER_KIND;
@@ -338,7 +339,12 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
     }
     if (await stoppedInQueue(tenantId)) {
       await closeCard(tenantId, runId, true);
-      await say(actor, channel, runId, `${bot.name}：${QUEUED_CUT_REASON}`);
+      await say(
+        actor,
+        channel,
+        runId,
+        `${bot.name}：${forEveryone(QUEUED_CUT_REASON)}`,
+      );
       return;
     }
     let carded = false;
@@ -406,6 +412,8 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         // A round of the card the person handed over: no page is drawing for it (`asBoardTurn`).
         boardCard: true,
       });
+      // Stopped half-way by its person: not finished, and half a reply is not said as one.
+      if (result.stopped) throw new Error(RUN_ENDED_EARLY);
       if (carded) await closeCard(tenantId, runId, false);
       await say(actor, channel, runId, `${bot.name}：${result.replyText}`);
     } catch (error) {
@@ -454,8 +462,8 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         channel,
         runId,
         (await stoppedInQueue(tenantId))
-          ? `${bot.name}：${QUEUED_CUT_REASON}`
-          : `${bot.name} 没有完成这次任务：${reasonOf(error)}`,
+          ? `${bot.name}：${forEveryone(QUEUED_CUT_REASON)}`
+          : `${bot.name} 没有完成这次任务：${forEveryone(reasonOf(error))}`,
       );
     } finally {
       await taken.held?.release();

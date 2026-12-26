@@ -11,6 +11,8 @@
  * PostgreSQL runner directly and have no counterpart elsewhere.
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import type { TurnAnswered, TurnScope } from "@xiongbao/toolkit/ports";
 import {
@@ -40,6 +42,7 @@ import {
   isPersonTenant,
   isTenantFramed,
 } from "../tenant/context";
+import { saidAll } from "../threads/stopped-runs";
 import {
   apartFromCarriedOnCard,
   asBoardTurn,
@@ -47,7 +50,6 @@ import {
   clearPersonChat,
   suppressRunnerCard,
 } from "../threads/unattended-card";
-import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
 
 export type { DrawnComponent, IntelligenceLike, RunnerLike, TurnRunner };
 export { frameFiring };
@@ -76,10 +78,13 @@ export const serverTurnAnswered: TurnAnswered = async ({
     runId: runRef ?? runId,
     ...(observedModel ? { observedModel } : {}),
   });
-  // Stopped by the cut of its person's 熊宝 account, it ends like one that answered, with whatever it
-  // had said so far. Every caller hears it did not finish, rather than sending half an answer on.
-  if (await endedAtCut(ownerUserId, runId)) throw new AccountCutError();
-  return { attachments: producedAttachments(added) };
+  // Stopped because its person's access went, it ends like one that answered, with whatever it had said
+  // so far. Every caller hears it did not finish, rather than sending half an answer on.
+  const whole = await saidAll({ runId, ownerUserId, agentId });
+  return {
+    attachments: producedAttachments(added),
+    ...(whole ? {} : { stopped: true as const }),
+  };
 };
 
 /**
@@ -161,12 +166,36 @@ export function createTurnRunner(
     try {
       return await run({ ...input, runId });
     } catch (error) {
-      // Stopped by the cut before it said a word: not a turn that looked and had nothing to say.
+      // Stopped before it said a word: not a turn that looked and had nothing to say, and not one to
+      // try again either, when its person stopped it.
       if (
         error instanceof EmptyTurnError &&
-        (await endedAtCut(input.ownerUserId, runId))
+        !(await saidAll({
+          runId,
+          ownerUserId: input.ownerUserId,
+          agentId: input.agentId,
+        }))
       )
-        throw new AccountCutError();
+        return { replyText: RUN_ENDED_EARLY, stopped: true };
+      /*
+       * Stopped just as it parked at the computer for its person. Cut, that wait is over already
+       * (`computer/account-cut.ts`): recorded as waiting, it would wait for good. So would a page that asks
+       * for them and is on no record to carry on from, once they stopped the turn themselves.
+       */
+      if (
+        error instanceof HeadlessToolSuspension &&
+        (error.waiting.kind === "computer_handoff" ||
+          error.waiting.waitId ||
+          error.waiting.signInRequestId) &&
+        !(await saidAll({
+          runId,
+          ownerUserId: input.ownerUserId,
+          agentId: input.agentId,
+        })) &&
+        !error.waiting.waitId &&
+        !error.waiting.signInRequestId
+      )
+        return { replyText: RUN_ENDED_EARLY, stopped: true };
       throw error;
     }
   };

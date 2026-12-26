@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { isThreadBusy } from "@xiongbao/toolkit/lease";
 import { askedForAToolBefore } from "@xiongbao/toolkit/run-turn";
@@ -39,6 +40,8 @@ export type RunResponsibilityTurn = (
   /** What the turn drew and handed over, for the board's 查收 (spec A9). */
   components?: DeliverableComponent[];
   attachments?: string[];
+  /** Its person stopped it before it was finished; see `TurnRunner`. */
+  stopped?: true;
 }>;
 export type ResponsibilityDispatchReport = {
   succeeded: string[];
@@ -517,6 +520,11 @@ export function createResponsibilityEngine(options: {
                 : turn(),
           );
           if (lostLease) throw lostLease;
+          // Its person stopped it half-way: what it had said is not the goal's result, and is not sent.
+          if (result.stopped) {
+            await failed(RUN_ENDED_EARLY, { ran: true });
+            continue;
+          }
           await store.settleRun(runId, {
             status: "succeeded",
             replyText: result.replyText,

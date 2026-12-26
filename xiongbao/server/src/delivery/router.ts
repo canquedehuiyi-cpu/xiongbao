@@ -1,3 +1,4 @@
+import { replyShown } from "@xiongbao/shared/run-stop";
 import type { DrawnComponent } from "@xiongbao/toolkit/run-turn";
 import {
   resolveUpdateRoute,
@@ -171,6 +172,8 @@ export function createDeliveryRouter(deps: {
     replyText: string;
     components?: DrawnComponent[];
     waiting?: boolean;
+    /** Its person stopped it before it was finished; see `TurnRunner`. */
+    stopped?: true;
   }>;
   /** Says one line in a Bot's own conversation, no model asked. */
   say?(input: {
@@ -957,7 +960,7 @@ export function createDeliveryRouter(deps: {
         kind: extras.approvals.length || result.waiting ? "waiting" : "replied",
         binding,
         inboxId: row.id,
-        replyText: result.replyText,
+        replyText: replyShown(result),
         ...(result.components?.length ? { components: result.components } : {}),
         extras,
       };
@@ -1104,7 +1107,7 @@ export function createDeliveryRouter(deps: {
         if (result.replyText)
           await notify(row, {
             id: row.id,
-            text: result.replyText,
+            text: replyShown(result),
             kind: "reply",
           });
         await deps.store.setInbox(row.id, "sent");

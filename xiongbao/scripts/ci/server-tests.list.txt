@@ -935,6 +935,7 @@ tests/stall-guard.test.ts
 tests/starter-tour-routes.test.ts
 tests/step-hints.test.ts
 tests/stop-revoked-manual.integration.test.ts
+tests/stopped-turns.integration.test.ts
 tests/stream-keep-alive.test.ts
 tests/stream-sign-out.test.ts
 tests/subagent-budget.test.ts
@@ -1090,7 +1091,9 @@ tests/work-queue.integration.test.ts
 tests/workbuddy-judge-workflow.test.ts
 tests/workspace-files-written.test.ts
 tests/wrap-up-wiring.test.ts
+tests/xiongbao-account-cut-consent.integration.test.ts
 tests/xiongbao-account-cut-turns.integration.test.ts
+tests/xiongbao-account-cut-waits.integration.test.ts
 tests/xiongbao-account-link.integration.test.ts
 tests/xiongbao-package-skill-copy.test.ts
 tests/xiongbao-package.test.ts

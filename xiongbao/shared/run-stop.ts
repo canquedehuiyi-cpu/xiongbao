@@ -25,6 +25,18 @@ const RUN_ENDED_EARLY_BEFORE =
   "The Bot stopped before it finished answering. Try again.";
 const endedEarly = [RUN_ENDED_EARLY, RUN_ENDED_EARLY_BEFORE];
 
+/**
+ * 一轮的回复送到别处（聊天软件、会话列表、叫它做事的员工）时怎么写：没说完就停下的，先写明没说完，再是说到的地方。
+ * 写在前面，太长截断时也还在。
+ */
+export const replyShown = (reply: {
+  replyText: string;
+  stopped?: boolean;
+}): string =>
+  reply.stopped && reply.replyText !== RUN_ENDED_EARLY
+    ? `${RUN_ENDED_EARLY}\n\n${reply.replyText}`
+    : reply.replyText;
+
 /** What the run's error says when a turn used up its rounds of tool calls. A host may recognise it. */
 export const SEGMENT_LIMIT_MESSAGE =
   "The headless tool continuation limit was reached.";

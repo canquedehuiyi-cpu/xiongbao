@@ -8,6 +8,7 @@ import {
 } from "@xiongbao/shared/computer-tool-words";
 import {
   type HeadlessTool,
+  type HeadlessToolContext,
   HeadlessToolSuspension,
   type HeadlessWaiting,
 } from "@xiongbao/toolkit/headless-tools";
@@ -230,7 +231,7 @@ function headlessComputerTools(options: {
     schema: T,
     execute: (
       input: z.output<T>,
-      context: { toolCallId: string; signal: AbortSignal },
+      context: HeadlessToolContext,
     ) => Promise<unknown>,
   ): HeadlessTool {
     return {
@@ -300,6 +301,9 @@ function headlessComputerTools(options: {
    */
   const waits =
     options.waits === false ? undefined : (options.waits ?? computerWaiting());
+  /** Waiting ends with the turn, not only once nobody reads the result: a wait acts on nothing. */
+  const untilStopped = ({ signal, stopped }: HeadlessToolContext) =>
+    stopped ? AbortSignal.any([signal, stopped]) : signal;
   /**
    * A wait that used its time with the person still not done. The turn ends as 「需要你」, and the wait is
    * written down so the server carries the turn on when they answer. One last look is taken once it is
@@ -314,6 +318,7 @@ function headlessComputerTools(options: {
     message: string;
     suspension: HeadlessWaiting;
     read: () => Promise<Reading>;
+    signal: AbortSignal;
   }): Promise<Record<string, unknown>> {
     const continuation = currentApprovalContext();
     // Nothing to carry the turn on from: it stops, with the request open, as before.
@@ -329,7 +334,15 @@ function headlessComputerTools(options: {
       threadId: continuation.threadId,
       continuation,
     });
+    // Stopped while this was written down, or during the last look: whoever stopped the turn may
+    // already have looked for what it left waiting, so it leaves nothing that would carry it on later.
+    const over = async () => {
+      await waits.store.finish(wait.id);
+      return { ok: false, stopped: true, reason: "Stopped waiting." };
+    };
+    if (input.signal.aborted) return over();
     const again = await input.read().catch((): Reading => ({ open: true }));
+    if (input.signal.aborted) return over();
     if (!again.open && (await waits.store.claim(wait.id))) {
       await waits.store.finish(wait.id);
       return again.result;
@@ -578,7 +591,9 @@ function headlessComputerTools(options: {
         ? "Create a durable request for the person to take the browser and sign in or clear a challenge. This call waits for them, up to ten minutes, and returns when they hand the browser back; if they have not by then this turn stops and is carried on once they do. Never ask them to send you a password."
         : "Create a durable request for the person to take the browser and sign in or clear a challenge. This unattended turn pauses until a person helps; never ask them to send you a password.",
       z.strictObject({ reason: text }),
-      async ({ reason }, { toolCallId, signal }) => {
+      async ({ reason }, context) => {
+        const { toolCallId } = context;
+        const signal = untilStopped(context);
         const state = await gateway.requestHelp(
           seat,
           actor,
@@ -630,6 +645,7 @@ function headlessComputerTools(options: {
           },
           // Read late: the computer is asked once more, for a request that may have ended just now.
           read: () => readHandoff(gateway, seat, { id: request.id, reason }),
+          signal,
         });
       },
     ),
@@ -639,7 +655,9 @@ function headlessComputerTools(options: {
         ? "Ask the person to enter one secret directly into the focused field. Click the field first. You must never receive the secret. This call waits for them, up to ten minutes, and returns when it is entered; if it is not by then this turn stops and is carried on once it is."
         : "Ask the person to enter one secret directly into the focused field. Click the field first. You must never receive the secret; this unattended turn pauses for the person.",
       z.strictObject({ label: text, ref, snapshotId }),
-      async (input, { toolCallId, signal }) => {
+      async (input, context) => {
+        const { toolCallId } = context;
+        const signal = untilStopped(context);
         const state = await gateway.requestSecret(seat, actor, input);
         if (!waits)
           return waiting(
@@ -664,6 +682,7 @@ function headlessComputerTools(options: {
           message: `The person must enter ${input.label} directly into the page.`,
           suspension: { kind: "computer_secret", botId },
           read: () => readSecret(gateway, seat, input.label, true),
+          signal,
         });
       },
     ),
@@ -721,7 +740,9 @@ function headlessComputerTools(options: {
         "computer_request_sign_in",
         SIGN_IN_TOOL_DESCRIPTION,
         z.strictObject({ site: text, reason: z.string().optional() }),
-        async ({ site, reason }, { toolCallId, signal }) => {
+        async ({ site, reason }, context) => {
+          const { toolCallId } = context;
+          const signal = untilStopped(context);
           const continuation = currentApprovalContext();
           const owner = actor.userId ?? actor.id;
           /*
@@ -786,7 +807,8 @@ function headlessComputerTools(options: {
             read,
           });
           if (waited.kind === "answered") return waited.result;
-          if (waited.kind === "stopped")
+          // Stopped just as the time ran out: the turn is not hung on the request either.
+          if (waited.kind === "stopped" || signal.aborted)
             return {
               ok: false,
               stopped: true,

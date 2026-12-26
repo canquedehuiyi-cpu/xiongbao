@@ -20,6 +20,7 @@
  */
 import { createHash } from "node:crypto";
 import type { Message } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import {
@@ -113,7 +114,11 @@ import {
 import { conversationBusy } from "../threads/one-at-a-time";
 import { roundHungByEntry } from "../threads/unattended-card";
 import type { WorkQueue } from "../work/queue";
-import { markIfCut, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
+import {
+  forEveryone,
+  markIfCut,
+  QUEUED_CUT_REASON,
+} from "../xiongbao-account/sign-in";
 import type { ChannelActivityEvent } from "./events";
 import {
   GROUP_PERSON_SPEAKER,
@@ -2104,7 +2109,7 @@ export function createGroupConversations(deps: {
     }
     // Before a card is touched: a round written on a followed card would count as the work going on.
     if (await stoppedInQueue(turn.ownerUserId)) {
-      await deps.store.finish(id, QUEUED_CUT_REASON, "failed");
+      await deps.store.finish(id, forEveryone(QUEUED_CUT_REASON), "failed");
       return;
     }
     // Before the card, which is its hirer's and counts against their month: nothing opens for somebody
@@ -2355,6 +2360,8 @@ export function createGroupConversations(deps: {
         }),
       );
       await writing;
+      // Its person stopped it half-way: a failure on its row and card, and no Bot it named is started.
+      if (result.stopped) throw new Error(RUN_ENDED_EARLY);
       /*
        * A detached turn (an external employee's, `createAcpGroupTurn`) answers only this server's own
        * notice that it started: nothing of anyone's to hold back. Its real answer is gated when it is
@@ -2513,6 +2520,7 @@ export function createGroupConversations(deps: {
           ? QUEUED_CUT_REASON
           : (error instanceof Error ? error.message : String(error)) ||
             "这一轮没能完成。";
+        const shown = forEveryone(message);
         const failedDetails = {
           ...withMarks(ownMarks()),
           ...withPlan(ownPlan()),
@@ -2535,7 +2543,7 @@ export function createGroupConversations(deps: {
                 threadId,
                 rowId: id,
                 runId,
-                text: message,
+                text: shown,
                 hasFiles: true,
               }).catch(() => ({ status: "denied", message }) as const);
         if (gate.status === "pending") {
@@ -2551,7 +2559,7 @@ export function createGroupConversations(deps: {
         }
         await deps.store.finish(
           id,
-          gate.status === "denied" ? gate.message : message,
+          gate.status === "denied" ? gate.message : shown,
           "failed",
           {
             ...failedDetails,
@@ -2867,8 +2875,8 @@ export function createGroupConversations(deps: {
         onToolCall?: (call: { name: string; args: unknown }) => void;
         /** 恢复后这一轮的思考：接在等待前记下的后面。 */
         onReasoning?: (reasoning: { text: string; ms?: number }) => void;
-      }) => Promise<{ replyText: string }>,
-    ): Promise<{ replyText: string }> {
+      }) => Promise<{ replyText: string; stopped?: true }>,
+    ): Promise<{ replyText: string; stopped?: true }> {
       const row = await deps.store.waitingFor(approvalId);
       if (!row?.agentId) return run();
       const agentId = row.agentId;
@@ -2979,6 +2987,22 @@ export function createGroupConversations(deps: {
             : earlierThought,
         ),
       });
+      const endUnfinished = async (reason: string) => {
+        await deps.store.finish(
+          row.id,
+          forEveryone(reason),
+          "failed",
+          allMarks(),
+        );
+        await closeCard(
+          { ownerUserId: row.ownerUserId, channelId: row.channelId },
+          agentId,
+          runIdFor(row.id),
+          true,
+        );
+        // 行变成失败了：开着的群页面同样要重读，才看得到这一轮没做完。
+        await announceTranscript(row.channelId).catch(() => undefined);
+      };
       try {
         const outcome = await run({
           onToolCall: ({ name, args }) => {
@@ -2993,6 +3017,12 @@ export function createGroupConversations(deps: {
             if (mark) resumedMarks.push(mark);
           },
         });
+        // Stopped half-way by its person, as in `runBot`. Not thrown: whoever carries turns on would
+        // take it for one to try again.
+        if (outcome.stopped) {
+          await endUnfinished(RUN_ENDED_EARLY);
+          return { replyText: "", stopped: true };
+        }
         /*
          * The resumed reply is a reply like any other: with other people in the group, it waits on
          * the owner's permission before they read it, exactly as `runBot` holds one. Its words come
@@ -3086,22 +3116,10 @@ export function createGroupConversations(deps: {
             ...allMarks(),
           });
         // Suspended again: the new ask parked the card, and it stays there until that is answered.
-        else {
-          await deps.store.finish(
-            row.id,
+        else
+          await endUnfinished(
             error instanceof Error ? error.message : String(error),
-            "failed",
-            allMarks(),
           );
-          await closeCard(
-            { ownerUserId: row.ownerUserId, channelId: row.channelId },
-            agentId,
-            runIdFor(row.id),
-            true,
-          );
-          // 行变成失败了：开着的群页面同样要重读，才看得到这一轮没做完。
-          await announceTranscript(row.channelId).catch(() => undefined);
-        }
         throw error;
       }
     },
@@ -3114,7 +3132,7 @@ export function createGroupConversations(deps: {
       const row = await deps.store.waitingFor(approvalId);
       if (!row?.agentId) return false;
       const { details } = row;
-      await deps.store.finish(row.id, reason, "failed", {
+      await deps.store.finish(row.id, forEveryone(reason), "failed", {
         ...withMarks(marksOf(details)),
         ...(details.privateShare
           ? {}
@@ -3171,6 +3189,7 @@ export function createGroupConversations(deps: {
       return runAsTenant(thread.ownerUserId, () =>
         announceHandoff({
           ...line,
+          text: forEveryone(line.text),
           actorId: thread.ownerUserId,
           via: "device_acp",
           fixed: id,

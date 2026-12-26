@@ -7,7 +7,11 @@ import {
 } from "@ag-ui/client";
 import { CUT_OFF_BEFORE_START } from "@xiongbao/shared/approval-outcomes";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
-import { HeadlessToolsMiddleware, stopSignal } from "../src/headless-tools";
+import {
+  type HeadlessToolContext,
+  HeadlessToolsMiddleware,
+  stopSignal,
+} from "../src/headless-tools";
 import { TURN_LIMITS, toolSegmentsFor } from "../src/limits";
 
 /*
@@ -202,6 +206,7 @@ test("a tool that stops with its outcome unknown says so in a field, and an ordi
 
 test("a stop that lands while a tool runs is kept: that tool's answer stands, nothing starts after it", async () => {
   const run: string[] = [];
+  const heard: unknown[] = [];
   let requests = 0;
   const agent = new HttpAgent({
     agentId: "bot",
@@ -235,17 +240,22 @@ test("a stop that lands while a tool runs is kept: that tool's answer stands, no
       description: name,
       parameters: { type: "object", properties: {} },
     },
-    execute: async () => {
+    execute: async (
+      _args: unknown,
+      { signal, stopped: calledOff }: HeadlessToolContext,
+    ) => {
       run.push(name);
       then?.();
+      heard.push([signal.aborted, calledOff?.aborted]);
       return `${name} done`;
     },
   });
+  const stopped = stopSignal(agent);
   agent.use(
     new HeadlessToolsMiddleware(
       [tool("first", () => agent.abortRun()), tool("second")],
       undefined,
-      { stopped: stopSignal(agent) },
+      { stopped, calledOff: stopped },
     ),
   );
   agent.threadId = "thread";
@@ -258,6 +268,8 @@ test("a stop that lands while a tool runs is kept: that tool's answer stands, no
     .catch(() => undefined);
 
   expect(run).toEqual(["first"]);
+  // It hears of the stop, for one that only waits, and its result is still wanted, for one that acts.
+  expect(heard).toEqual([[false, true]]);
   expect(requests).toBe(1);
   expect(
     events.flatMap((event) =>

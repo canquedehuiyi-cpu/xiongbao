@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { replyShown } from "@xiongbao/shared/run-stop";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
 import type { RunAssertion } from "../agents/callback-token";
@@ -80,6 +82,29 @@ export function createPersonResponseTick(deps: {
     actorFor,
   } = deps;
   const leaseMs = 10 * 60_000;
+  /**
+   * The turn an answer started did not get through it, and nothing starts it again: the card that asked,
+   * moved back to 进行中 by the answer, is not left there with nobody on it. One that stopped to ask
+   * again waits on a card of its own, so the one that asked first has been handed on and goes to review,
+   * as it does for an answer given in the open conversation. A responsibility's run closes its own.
+   */
+  const leftUndone = async (
+    tenantId: string,
+    item: { payload: { question?: unknown } },
+    error: unknown,
+  ): Promise<void> => {
+    const asked = personQuestionSchema.safeParse(item.payload.question);
+    if (!asked.success || asked.data.initiator?.kind === "responsibility")
+      return;
+    await deps.board
+      ?.finished({
+        tenantId,
+        runRef: questionCardRef(asked.data),
+        stopped: !(error instanceof HeadlessToolSuspension),
+        onlyUnsettled: true,
+      })
+      .catch((failed) => console.error("task projection failed", failed));
+  };
   /** One answer, if one is due. True when it was put back with its line, and the next may be. */
   const carryOne = async (): Promise<boolean> => {
     let putBack = false;
@@ -182,6 +207,7 @@ export function createPersonResponseTick(deps: {
                 .finished({
                   tenantId,
                   runRef: questionCardRef(payload.question),
+                  stopped: outcome.stopped,
                   onlyUnsettled: true,
                 })
                 .catch((error) =>
@@ -197,7 +223,7 @@ export function createPersonResponseTick(deps: {
                 await actorFor(payload.ownerUserId),
                 source.channelId,
                 {
-                  text: outcome.replyText,
+                  text: replyShown(outcome),
                   agentId: questionConversationBot(payload.question),
                   at: new Date(),
                 },
@@ -213,7 +239,7 @@ export function createPersonResponseTick(deps: {
                 },
                 {
                   id: answerId,
-                  text: outcome.replyText,
+                  text: replyShown(outcome),
                   kind: "reply",
                 },
               );
@@ -233,6 +259,7 @@ export function createPersonResponseTick(deps: {
             if (await givenBack().catch(() => false)) return;
             // Another turn has the conversation: nothing ran, so its one try is given back.
             const busy = conversationBusy(error);
+            if (!busy) await leftUndone(tenantId, item, error);
             await approvalQueue.release({
               kind: item.kind,
               key: item.key,

@@ -520,8 +520,7 @@ const belongingsOf = (userId: string) =>
 let releaseRoleWriter: (() => Promise<void>) | undefined;
 const signInDeps: Parameters<typeof configureSignIn>[0] = {
   database,
-  sessionOf: async (headers) =>
-    (await asPlatform(() => auth.api.getSession({ headers })))?.session ?? null,
+  signedIn: (headers) => asPlatform(() => auth.api.getSession({ headers })),
 };
 beforeAll(async () => {
   releaseRoleWriter = await bindTestRoleWriter(database);
@@ -2612,6 +2611,27 @@ test("断开之前打开的员工网页认得出来：没断开、重新登录�
   expect(await service.signedOutSince(other.id, before)).toBe(false);
 });
 
+test("凭公司账号的令牌打开的员工网页：没有登录会话也照常给看，断开也不影响，整个人停用了才不给看", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  await asPlatform(() =>
+    database.delete(sessions).where(eq(sessions.userId, user.id)),
+  );
+  const seen = async (byToken?: boolean) =>
+    !(await service.signedOutSince(user.id, new Date(), byToken));
+  expect([await seen(), await seen(true)]).toEqual([false, true]);
+  aigc.accounts.set(id, { userName: "小王", disabled: true });
+  await service.check(id);
+  expect(await seen(true)).toBe(true);
+
+  const only = newAccount();
+  const person = await service.enter(ticketFor(only));
+  aigc.accounts.set(only, { userName: "小李", disabled: true });
+  await service.check(only);
+  expect(await service.signedOutSince(person, new Date(), true)).toBe(true);
+});
+
 test("升级前登的、没记来源的登录：绑定时记成原来的登录，绑好以后安排的照样算本人的；换绑时不补记", async () => {
   const id = newAccount();
   const user = await ready(id);
@@ -2929,6 +2949,37 @@ test(
   },
   SLOW_MS,
 );
+
+test("巡查时一个人没断开成，排在后面的人照常断开，最后仍报出来", async () => {
+  // 比一批多一个：没断开成的在头一批，另一个停用的排到下一批。
+  const ids = Array.from({ length: 11 }, () => newAccount());
+  const people: string[] = [];
+  for (const [at, id] of ids.entries()) {
+    people.push((await service.resolve(id)).userId);
+    await asPlatform(() =>
+      database
+        .update(xiongbaoAccountLinks)
+        .set({ checkedAt: new Date(at) })
+        .where(eq(xiongbaoAccountLinks.accountId, id)),
+    );
+  }
+  const [stuck, last] = [people[0], people.at(-1)];
+  for (const id of [ids[0], ids.at(-1)]) {
+    const account = aigc.accounts.get(id ?? "");
+    if (!account) throw new Error("no account");
+    account.disabled = true;
+  }
+  const sweeping = createAccountService({
+    ...serviceDeps,
+    onDisabled: async (userId) => {
+      if (userId === stuck) throw new Error("数据库忙");
+      await serviceDeps.onDisabled?.(userId);
+    },
+  });
+  await expect(sweeping.sweep()).rejects.toThrow("数据库忙");
+  expect(cancelled).toContain(last ?? "");
+  expect(cancelled).not.toContain(stuck ?? "");
+});
 
 test("专用地址早被别人注册过：本人不会登进他的账户，仍能绑到自己原来的账户", async () => {
   const id = newAccount();

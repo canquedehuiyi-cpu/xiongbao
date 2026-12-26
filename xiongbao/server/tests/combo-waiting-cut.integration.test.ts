@@ -301,7 +301,10 @@ test("说不清是谁安排的例行任务正等着对话，只断开熊宝又�
   );
   configureSignIn({
     database,
-    sessionOf: async () => ({ id: session, userId: alice.id }),
+    signedIn: async () => ({
+      user: { id: alice.id },
+      session: { id: session },
+    }),
   });
   await asAlice(async () =>
     withRequestSignIn(new Headers(), () =>

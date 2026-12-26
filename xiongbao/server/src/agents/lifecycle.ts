@@ -241,7 +241,9 @@ function stopRunningTurns(key: string): number {
   let stopped = 0;
   for (const turn of turns) {
     if (Date.now() - turn.startedAt <= TURN_RETENTION_MS) stopped += 1;
-    turn.controller.abort(new BotPausedError());
+    // In the frame it was started in: one that lands from the watcher's, or from another person's, is
+    // not theirs to stop, and the turn is then filed as broken off, whatever it had already asked.
+    runAsTenant(turn.tenant, () => turn.controller.abort(new BotPausedError()));
   }
   state.running.delete(key);
   state.unreadable.delete(key);
@@ -296,7 +298,10 @@ async function checkRunningTurns() {
       );
       if (reason === undefined) unread = true;
       else if (reason !== null) {
-        turn.controller.abort(new BotPausedError(reason));
+        // In the frame it was started in, as in `stopRunningTurns`.
+        runAsTenant(turn.tenant, () =>
+          turn.controller.abort(new BotPausedError(reason)),
+        );
         turns.delete(turn);
       }
     }

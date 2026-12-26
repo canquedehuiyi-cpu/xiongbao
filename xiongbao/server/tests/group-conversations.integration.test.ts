@@ -13,6 +13,7 @@ import { Observable } from "rxjs";
 import { STEP_LIMIT_EVENT } from "../../shared/step-limit";
 import { REASONING_TEXT_LIMIT } from "../../shared/thinking";
 import { TURN_ARTIFACTS_EVENT } from "../../shared/turn-artifacts";
+import { DROPPED_TURN } from "../src/agents/acp/account-cut";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import {
@@ -63,8 +64,12 @@ import {
 } from "../src/threads/run-side-events";
 import { createWorkQueue } from "../src/work/queue";
 import {
+  ACTION_CUT_REASONS,
+  AccountCutError,
   configureSignIn,
+  forEveryone,
   QUEUED_CUT_REASON,
+  STARTED_TURN_CUT_REASONS,
   stopQueuedTurns,
 } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -78,6 +83,9 @@ const profileStore = createAgentProfileStore(
 const threadIdentity = createThreadIdentity("test-deployment");
 const channelStore = createChannelStore(database, profileStore, threadIdentity);
 const prefix = `group-${randomUUID()}`;
+/** 断开时停下的一件活，群里读到的：不写是谁的账号停用了。 */
+const STOPPED_HERE =
+  "这件活停在这里，没有做完，也不会自己接着做。需要的话请重新交代，已经做了的部分就不用再说一遍。";
 const createdUsers: string[] = [];
 const createdAgents: string[] = [];
 const createdChannels: string[] = [];
@@ -3463,7 +3471,7 @@ describe("group conversations in PostgreSQL", () => {
           [ada, grace].map((agentId) => ({
             agentId,
             status: "failed" as const,
-            text: QUEUED_CUT_REASON,
+            text: STOPPED_HERE,
           })),
         );
       });
@@ -3510,7 +3518,7 @@ describe("group conversations in PostgreSQL", () => {
       const { messages } = await conversations.list(owner.id, channel.id);
       expect(
         messages
-          .filter(({ text }) => text === QUEUED_CUT_REASON)
+          .filter(({ text }) => text === STOPPED_HERE)
           .map(({ id, agentId, status }) => ({ id, agentId, status })),
       ).toEqual(
         ["one", "two"].map((id) => ({
@@ -4319,6 +4327,58 @@ describe("a group turn carried on after an approval, with nothing said", () => {
     // Asked again, as a retry would: nothing waits any more.
     await as(owner, () => conversations.endWaiting(approvalId, "又一次"));
     expect((await last())?.text).toBe("停了");
+  });
+
+  test("断开时停下的每一种说法，写进群里都不提账号停用，后面该怎么办照留", () => {
+    for (const reason of [
+      ...Object.values(ACTION_CUT_REASONS),
+      ...Object.values(STARTED_TURN_CUT_REASONS),
+      DROPPED_TURN,
+    ]) {
+      expect(reason).toContain("熊宝账号");
+      const shown = forEveryone(reason);
+      expect(shown).not.toMatch(/账号|停用|注销/);
+      expect(reason.endsWith(shown.split("，").at(-1) ?? "")).toBe(true);
+    }
+  });
+
+  test("批准的动作做成以后本人的熊宝账号断开：群里写明动作已经做了，不写是谁的账号停用", async () => {
+    const done = "等你决定的那个动作已经做了，不用再做一遍；";
+    for (const [name, end, text] of [
+      [
+        "cut-not-begun",
+        (group: Awaited<ReturnType<typeof waitingGroup>>) =>
+          group.conversations.endWaiting(
+            group.approvalId,
+            ACTION_CUT_REASONS.done,
+          ),
+        `这件活停在这里。${done}后面的没有接着做，也不会自己接着做。需要的话只交代剩下的。`,
+      ],
+      [
+        "cut-half-way",
+        (group: Awaited<ReturnType<typeof waitingGroup>>) =>
+          group.conversations
+            .continueWaiting(group.approvalId, async () => {
+              throw new AccountCutError(STARTED_TURN_CUT_REASONS.done);
+            })
+            .catch(() => undefined),
+        `这件活停在这里。${done}后面的没有做完，也不会自己接着做。需要的话请先看看做到哪了，只交代剩下的。`,
+      ],
+    ] as const) {
+      const owner = await person();
+      const colleague = await person();
+      await as(owner, async () => {
+        const group = await waitingGroup(owner, name);
+        await group.conversations.addMember(owner.id, group.channel.id, {
+          email: await emailOf(colleague),
+        });
+        await end(group);
+        const { messages } = await as(colleague, () =>
+          group.conversations.list(colleague.id, group.channel.id),
+        );
+        expect(messages.at(-1)).toMatchObject({ status: "failed", text });
+      });
+    }
   });
 
   test("started and failed: the row fails and the group is told to read it again", async () => {

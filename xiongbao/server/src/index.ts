@@ -274,6 +274,11 @@ import { createChannelTitler } from "./channels/titler";
 import { headlessComponentCatalog } from "./components/headless";
 import { createSandboxedStore } from "./components/sandboxed";
 import { createComponentStore } from "./components/store";
+import {
+  type EndedWait,
+  sayWhenFree,
+  takeBackWaits,
+} from "./computer/account-cut";
 import { createArtifactAccessDeps } from "./computer/artifact-access-store";
 import {
   botOwnership,
@@ -873,6 +878,7 @@ import {
   createSignInOfWork,
   endRunsAtCut,
   FLOW_CUT_REASON,
+  forEveryone,
   markedAtCut,
   ownAlsoEnds,
   pauseAccountWork,
@@ -1607,7 +1613,7 @@ await startupLifecycle.run(async (startup) => {
     database,
     accountOnly: config.xiongbaoAccount?.only === true,
     initialAdminEmails: config.auth?.initialAdminEmails ?? [],
-    sessionOf: async (headers) => (await sessionFor(headers))?.session ?? null,
+    signedIn: (headers) => sessionFor(headers),
   });
   const { resolveRequestActor, identifyUser, identifyActor } =
     createRequestActor({
@@ -4045,7 +4051,7 @@ await startupLifecycle.run(async (startup) => {
       const actor = await actorFor(origin.actorId).catch(() => null);
       if (!actor) return;
       await channelStore.recordActivity(actor, mapped.channelId, {
-        text,
+        text: forEveryone(text),
         agentId: origin.botId,
         at: new Date(),
       });
@@ -5603,6 +5609,23 @@ await startupLifecycle.run(async (startup) => {
       : undefined;
   const ssoOnly = async () =>
     (await createEnterpriseStore(database).settings()).ssoRequired;
+  const tellEndedWait = async (
+    { id, tenantId, botId, threadId }: EndedWait,
+    reason: string,
+  ) => {
+    // 群里等着的那一行自己写明原因，别的说在员工自己的对话里。
+    if (await groupConversations.endWaiting(id, reason)) return;
+    if (threadId)
+      await sayWhenFree(() =>
+        sayAsBot({
+          tenantId,
+          agentId: botId,
+          threadId,
+          id: `wait-cut-${id}`,
+          text: reason,
+        }),
+      );
+  };
   const accountClient = config.xiongbaoAccount
     ? createAccountClient(config.xiongbaoAccount)
     : undefined;
@@ -5612,17 +5635,24 @@ await startupLifecycle.run(async (startup) => {
     await announceSessionEnded(database, userId);
     await phoneTaskRunner?.cancel(userId);
     // 人整个停了，正在答的对话都停；只关掉熊宝账号这条路的，凭原来的登录跑着的留下。
-    const keepOwn =
-      !(await isAccessRevoked(database, userId)) &&
-      !(await ownAlsoEnds(userId));
+    const whole = await isAccessRevoked(database, userId);
+    const keepOwn = !whole && !(await ownAlsoEnds(userId));
     await localThreadRunner.stopTenant(userId, { keepOwn });
-    // 停下之前的那一刻又排给电脑的，也收回来。
-    await runAsTenant(userId, () =>
+    // 停下之前的那一刻又排给电脑的、又停下来等本人的，也收回来。
+    const endWaits = await runAsTenant(userId, () =>
       database.transaction(async (transaction) => {
         await dropWaitingActions(transaction, userId, { keepOwn });
         await takeBackAcpTurns(transaction, userId, { keepOwn });
+        // 只断开熊宝账号的，断开时已经收过一遍；整个人停用的不在这里收。
+        if (whole) return undefined;
+        return takeBackWaits(transaction, userId, {
+          keepOwn,
+          board: taskProjector,
+          tell: tellEndedWait,
+        });
       }),
     );
+    endWaits?.();
     await tellDroppedTurns?.(userId);
   };
   const accountService =
@@ -5639,7 +5669,7 @@ await startupLifecycle.run(async (startup) => {
           onDisabled: stopAccountWork,
           pauseWork,
           takeBackUndone: (transaction, userId) =>
-            takeBackUndone(transaction, userId, taskProjector),
+            takeBackUndone(transaction, userId, taskProjector, tellEndedWait),
         })
       : undefined;
   const phoneTaskStore = config.phoneTasks

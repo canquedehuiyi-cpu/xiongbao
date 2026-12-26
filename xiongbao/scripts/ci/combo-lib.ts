@@ -312,8 +312,11 @@ function sourceHost(): Host {
     async restore() {
       await host.stop();
       // 手册的次序：停掉原来的，取出停用名单，装回备份，补上名单，作废备份里的登录和邀请。
-      const stopped = psql(manualSql("restore-revoked"));
-      writeFileSync("/tmp/revoked.tsv", stopped && `${stopped}\n`);
+      const keepsList = inManual("restore-revoked");
+      if (keepsList) {
+        const stopped = psql(manualSql("restore-revoked"));
+        writeFileSync("/tmp/revoked.tsv", stopped && `${stopped}\n`);
+      }
       admin(`DROP DATABASE ${DATABASE};`);
       admin(`CREATE DATABASE ${DATABASE};`);
       run([
@@ -324,7 +327,7 @@ function sourceHost(): Host {
         owner,
         join(work, "database.dump"),
       ]);
-      psql(manualSql("restore"));
+      if (keepsList) psql(manualSql("restore"));
       await host.start("新");
     },
     async quiet() {
@@ -340,6 +343,11 @@ function sourceHost(): Host {
   return host;
 }
 
+/** 手册里有没有这一段：恢复要先取停用名单、最后单独启动，是 #170 加的；只合了 #163 的手册里没有。 */
+const inManual = (marker: string) =>
+  readFileSync("docs/deployment-xiongbao.md", "utf8").includes(
+    `<!-- ${marker}:start -->`,
+  );
 /** 部署手册里标着这个名字的那一段，去掉代码框。 */
 function manualBlock(marker: string): string {
   const lines = readFileSync("docs/deployment-xiongbao.md", "utf8").split("\n");
@@ -479,9 +487,9 @@ function dockerHost(): Host {
       await healthy("在旁边起一个新的", 3780);
       docker(["stop", "--time", "30", NAME]);
       keepLogs(`${String(runs).padStart(2, "0")}-before-restore`);
-      manual("restore-revoked");
+      if (inManual("restore-revoked")) manual("restore-revoked");
       manual("restore");
-      manual("restore-start");
+      if (inManual("restore-start")) manual("restore-start");
       await healthy("装回备份以后起来", 3780);
       manual("restore-switch");
       volumes = restored;

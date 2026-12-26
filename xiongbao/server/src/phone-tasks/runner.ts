@@ -130,7 +130,7 @@ export function createPhoneTaskRunner(deps: {
     const seen = new Set<string>();
     try {
       const tools = await toolsFor(task, seen);
-      const { replyText } = await inPhoneTaskTurn(tools, () =>
+      const { replyText, stopped } = await inPhoneTaskTurn(tools, () =>
         deps.runTurn({
           ownerUserId,
           tenantId: ownerUserId,
@@ -146,7 +146,7 @@ export function createPhoneTaskRunner(deps: {
       );
       // 停用时对话也可能好好地停下，只写了一半：不能当成做成了。
       if (await endedByDisable()) return;
-      const reply = readReply(task, replyText, seen);
+      const reply = stopped ? undefined : readReply(task, replyText, seen);
       await store.finish(
         ownerUserId,
         id,

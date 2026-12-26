@@ -58,7 +58,10 @@ import { EventType } from "@ag-ui/client";
 import { NOT_RUN_WHILE_WAITING } from "@xiongbao/shared/approval-outcomes";
 import { NOT_SHOWN } from "@xiongbao/shared/component-markers";
 import { frameFiring } from "@xiongbao/shared/routine-firing";
-import { routineTimeoutMessage } from "@xiongbao/shared/run-stop";
+import {
+  routineTimeoutMessage,
+  runStopReasonOf,
+} from "@xiongbao/shared/run-stop";
 import { waitingIn } from "@xiongbao/shared/waiting";
 import type { Observable } from "rxjs";
 import type { ApprovalContinuation } from "./continuation";
@@ -183,6 +186,12 @@ export type TurnRunner = (input: {
   components?: DrawnComponent[];
   /** Attachment ids the Bot's own messages carried in this turn. */
   attachments?: string[];
+  /**
+   * Its person stopped the turn before it was finished: `replyText` is as far as it had got. Whoever
+   * asked for the turn records it as not finished and passes no half answer on; not thrown, because it
+   * is not a failure to try again -- they stopped it.
+   */
+  stopped?: true;
 }>;
 
 /** A display component the Bot drew in a turn and the server allowed, with the props it drew. */
@@ -996,6 +1005,20 @@ export function createTurnRunner(options: {
     agent.setMessages(messages);
     if (continuation) agent.setState(continuation.snapshot.state);
     const stoppedAgent = stopSignal(agent);
+    /** Whether the deadline stopped this turn. See `settle`. */
+    let stopped = false;
+    /*
+     * Stopped by somebody, or because this turn may not go on: what a tool waiting for a person hears. Not
+     * the turn's own deadline: that wait outlives it, and the turn is carried on from there when they answer.
+     */
+    const calledOff = new AbortController();
+    stoppedAgent.addEventListener(
+      "abort",
+      () => {
+        if (!stopped) calledOff.abort();
+      },
+      { once: true },
+    );
     const computerTools =
       (await toolsForTurn?.({
         ownerUserId,
@@ -1029,6 +1052,7 @@ export function createTurnRunner(options: {
         new HeadlessToolsMiddleware(headlessTools, initiator, {
           maxSegments: maxToolSegments,
           stopped: stoppedAgent,
+          calledOff: calledOff.signal,
         }),
       );
     }
@@ -1104,8 +1128,6 @@ export function createTurnRunner(options: {
     let waiting: HeadlessToolSuspension | undefined;
     /** The first model the stream named — what a remote Bot, which chooses its own, is recorded as. */
     let observedModel: string | undefined;
-    /** Whether the deadline stopped this turn. See `settle`. */
-    let stopped = false;
     /** Set when the run's promise rejected, so it can be reported after the lock is released. */
     let failed: { error: unknown } | undefined;
     /**
@@ -1209,6 +1231,14 @@ export function createTurnRunner(options: {
                 "message" in event && typeof event.message === "string"
                   ? event.message
                   : "The routine's turn failed.";
+              // Stopped from this end, a Bot that holds tools ends this way. Not a failure to try again:
+              // the host says in `answered` that it did not finish.
+              if (
+                answered &&
+                stoppedAgent.aborted &&
+                runStopReasonOf(message)?.reason === "ended_early"
+              )
+                return;
               terminal = new Error(message);
               terminal.name = "RoutineTurnRunError";
               // The sender's code, so a reader can tell whose refusal this was (`wire-codes.ts`).
@@ -1299,7 +1329,7 @@ export function createTurnRunner(options: {
      * model and handed nothing over, so the host hears of none of them.
      */
     if (!answered) return reply;
-    const { attachments } = await answered({
+    const { attachments, stopped: short } = await answered({
       ownerUserId,
       agentId,
       threadId,
@@ -1309,9 +1339,11 @@ export function createTurnRunner(options: {
       ...(observedModel ? { observedModel } : {}),
       added,
     });
-    return attachments && attachments.length > 0
-      ? { ...reply, attachments }
-      : reply;
+    return {
+      ...reply,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      ...(short ? { stopped: true as const } : {}),
+    };
   };
 
   /*

@@ -39,6 +39,7 @@ import { CARD_CUT_REASON, heldSinceCut } from "../src/tasks/account-cut";
 import { createCardAutonomy } from "../src/tasks/card-autonomy";
 import { createBoardCards } from "../src/tasks/claim";
 import { createDelivery } from "../src/tasks/delivery";
+import { appendTaskEvent, listTaskEvents } from "../src/tasks/events";
 import { createNudgeRuns } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
@@ -52,6 +53,7 @@ import {
 } from "../src/tenant/sign-in-frame";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { createWorkQueue } from "../src/work/queue";
+import { accountEmail } from "../src/xiongbao-account/identity";
 import {
   configureSignIn,
   endedAtCut,
@@ -82,12 +84,16 @@ afterAll(async () => {
 });
 
 /** 绑着熊宝账号的老用户，带一个员工。 */
-async function person() {
+async function person(onlyAccount = false) {
   const id = randomUUID();
   const agentId = `bot-${id}`;
+  const accountId = randomUUID();
   people.push(id);
   await asPlatform(() =>
-    database.insert(users).values({ id, email: `${id}@cut.test` }),
+    database.insert(users).values({
+      id,
+      email: onlyAccount ? accountEmail(accountId) : `${id}@cut.test`,
+    }),
   );
   await runAsTenant(id, async () => {
     await database.insert(agents).values({
@@ -98,7 +104,7 @@ async function person() {
     });
     await database.insert(xiongbaoAccountLinks).values({
       userId: id,
-      accountId: randomUUID(),
+      accountId,
       userName: "熊宝用户",
     });
   });
@@ -248,6 +254,30 @@ test.each([
       expect(outcome).toBeInstanceOf(Error);
       expect((outcome as Error).message).toBe(QUEUED_CUT_REASON);
     } else expect(outcome).toBe("我先看看");
+  },
+);
+
+test.each([
+  ["聊天软件里来的", undefined, true],
+  ["凭邮箱登录安排的", "own", false],
+] as const)(
+  "在别的副本上断开、账号马上又恢复了，停止才传到这里：%s，该停的停，停下的不当作答完了",
+  async (_, via, stops) => {
+    const who = await person();
+    const { runner, agent, runId, ended } = await halfSaid(who, (work) =>
+      via ? withWorkSignIn(who.id, via, work) : work(),
+    );
+    expect(
+      await runner.stopFromRemote({
+        tenantId: who.id,
+        threadId: `thread-${runId}`,
+        accessLost: "account",
+      }),
+    ).toBe(stops);
+    if (!stops) agent.finish();
+    const outcome = await ended;
+    if (stops) expect((outcome as Error).message).toBe(QUEUED_CUT_REASON);
+    else expect(outcome).toBe("我先看看");
   },
 );
 
@@ -536,7 +566,7 @@ test("原来的登录安排的活，有一次没查到断没断开：还是原�
  */
 async function cutOnCard(
   via: SignedInWith | null,
-  when: "preparing" | "hanging" | "running" = "preparing",
+  when: "preparing" | "hanging" | "running" | "waiting" = "preparing",
 ) {
   const who = await person();
   const channelId = `channel-${who.id}`;
@@ -593,7 +623,7 @@ async function cutOnCard(
       return attachRun(...round);
     };
   }
-  const started = await createCardAutonomy({
+  const autonomy = createCardAutonomy({
     cards,
     board,
     delivery,
@@ -609,14 +639,23 @@ async function cutOnCard(
     },
     enabled: () => true,
     maxParallel: () => 1,
-  }).claimAndStart(who.id, who.agentId);
-  if (when === "running") {
+  });
+  const claim = () => autonomy.claimAndStart(who.id, who.agentId);
+  // 跑着的一轮要卡和叫醒员工的都是邮箱，才算邮箱的。
+  const started = await (via === "own" && when === "running"
+    ? withWorkSignIn(who.id, "own", claim)
+    : claim());
+  if (when === "running" || when === "waiting") {
     await agent.said.promise;
+    if (when === "waiting")
+      await runAsTenant(who.id, () =>
+        database.update(tasks).set({ status: "needs_action" }),
+      );
     await disconnect(who.id);
     await runner.stopTenant(who.id, { keepOwn: true });
   }
   // 断开时该停的自己会停，不用等它做完。
-  if (when === "preparing") agent.finish();
+  if (when === "preparing" || via === "own") agent.finish();
   return runAsTenant(who.id, async () => {
     const taskOf = async () => {
       const [task] = await database
@@ -687,3 +726,183 @@ test.each(["hanging", "running"] as const)(
   },
   15_000,
 );
+
+test("断开时卡正停着等本人许可：一样记下，不自己催；卡上还是等他许可，不叫他点那里没有的「再催」", async () => {
+  expect(await cutOnCard("unknown", "waiting")).toMatchObject({
+    task: { status: "needs_action", lastError: null },
+    round: null,
+    held: true,
+  });
+}, 15_000);
+
+test("邮箱放的卡跑着时断开：没被停，照常说完，之后照常检查交付", async () => {
+  expect(await cutOnCard("own", "running")).toMatchObject({
+    ran: true,
+    task: { status: "running", lastError: null },
+    round: null,
+    held: false,
+  });
+}, 15_000);
+
+/** 断开时停下的一轮，收尾时手上有这件活。`before`、`after`：断开前后发生的事。 */
+async function roundEndsAtCut(
+  steps: {
+    before?: (at: CutRound) => Promise<unknown>;
+    after?: (at: CutRound) => Promise<unknown>;
+  },
+  {
+    failed = true,
+    onlyAccount = false,
+    own = false,
+  }: {
+    failed?: boolean;
+    /** 他只有熊宝账号这一种登录：断开就是整个人停用。 */
+    onlyAccount?: boolean;
+    /** 这一轮是邮箱安排的，断开不停它。 */
+    own?: boolean;
+  } = {},
+) {
+  const who = await person(onlyAccount);
+  const delivery = createDelivery(database);
+  const runId = randomUUID();
+  const [card] = await runAsTenant(who.id, () =>
+    database
+      .insert(tasks)
+      .values({
+        title: "核对发票",
+        source: "chat",
+        status: "running",
+        executorAgentId: who.agentId,
+      })
+      .returning({ id: tasks.id }),
+  );
+  if (!card) throw new Error("没有看板卡");
+  const at: CutRound = {
+    delivery,
+    tenantId: who.id,
+    taskId: card.id,
+    agentId: who.agentId,
+    runId,
+  };
+  if (!own) noteRunEndsWithAccount(runId, who.id);
+  await steps.before?.(at);
+  await (onlyAccount ? setCut(who.id) : disconnect(who.id));
+  await steps.after?.(at);
+  await delivery.runEnded(who.id, card.id, {
+    runId,
+    failed,
+    ...(failed ? { error: "模型没接上" } : {}),
+  });
+  return runAsTenant(who.id, async () => {
+    const [task] = await database
+      .select({ status: tasks.status, lastError: tasks.lastError })
+      .from(tasks)
+      .where(eq(tasks.id, card.id));
+    const lines = await listTaskEvents(database, {
+      tenantId: who.id,
+      taskId: card.id,
+    });
+    return {
+      ...task,
+      held: await heldSinceCut(database, who.id, card.id),
+      ended: lines
+        .filter(({ detail }) => detail?.runId === runId)
+        .map(({ kind }) => kind)
+        .filter((kind) => kind === "run_ended" || kind === "run_failed"),
+    };
+  });
+}
+type CutRound = {
+  delivery: ReturnType<typeof createDelivery>;
+  tenantId: string;
+  taskId: string;
+  agentId: string;
+  runId: string;
+};
+const takeOn = ({ delivery, tenantId, taskId, agentId, runId }: CutRound) =>
+  delivery.accept(tenantId, taskId, {
+    runId,
+    actor: `agent:${agentId}`,
+    threadRef: `thread-${tenantId}`,
+    dueAt: null,
+  });
+const follow = ({ delivery, tenantId, taskId, agentId }: CutRound) =>
+  delivery.markTracked(tenantId, taskId, `agent:${agentId}`);
+const nudged = ({ tenantId, taskId }: CutRound) =>
+  runAsTenant(tenantId, () =>
+    appendTaskEvent(database, {
+      tenantId,
+      taskId,
+      kind: "nudged",
+      actor: `user:${tenantId}`,
+    }),
+  );
+
+test.each([
+  ["断开以后、停下以前才接下的", { after: takeOn }, true],
+  ["断开以后、停下以前才派出的", { after: follow }, true],
+  ["断开以前接下、断开时记过的", { before: takeOn }, true],
+  ["断开时记过、本人已经又催过的", { before: takeOn, after: nudged }, false],
+  [
+    "断开以后别的一轮接下的",
+    { after: (at: CutRound) => takeOn({ ...at, runId: randomUUID() }) },
+    false,
+  ],
+] as const)(
+  "断开停下的一轮收尾时，手上的活是%s：等不等本人看过",
+  async (_, steps, held) => {
+    expect(await roundEndsAtCut(steps)).toMatchObject({
+      status: "running",
+      held,
+      ended: ["run_failed"],
+      ...(held ? { lastError: CARD_CUT_REASON } : {}),
+    });
+  },
+);
+
+test("赶在断开停下以前说完的：照实记说完了；没交的等本人看过，已经交了的不挂着断开的原因", async () => {
+  expect(await roundEndsAtCut({ before: takeOn }, { failed: false })).toEqual({
+    status: "running",
+    lastError: CARD_CUT_REASON,
+    held: true,
+    ended: ["run_ended"],
+  });
+  const handIn = ({ taskId }: CutRound) =>
+    asPlatform(() =>
+      database
+        .update(tasks)
+        .set({ status: "awaiting_review" })
+        .where(eq(tasks.id, taskId)),
+    );
+  expect(
+    await roundEndsAtCut({ before: takeOn, after: handIn }, { failed: false }),
+  ).toMatchObject({
+    status: "awaiting_review",
+    lastError: null,
+    ended: ["run_ended"],
+  });
+});
+
+test("邮箱安排的一轮断开时跑着，后来自己出错了：和平时一样记出错，照常检查交付", async () => {
+  expect(await roundEndsAtCut({ before: takeOn }, { own: true })).toEqual({
+    status: "running",
+    lastError: "模型没接上",
+    held: false,
+    ended: ["run_failed"],
+  });
+});
+
+test("断开时跑着的一轮，随后被别的一轮接替：它怎么收的尾没人知道，这件活还停着等本人看", async () => {
+  const next = ({ delivery, tenantId, taskId }: CutRound) =>
+    delivery.attachRun(tenantId, taskId, randomUUID());
+  expect(await roundEndsAtCut({ before: takeOn, after: next })).toMatchObject({
+    held: true,
+    ended: ["run_failed"],
+  });
+});
+
+test("只有熊宝账号的人停用时，同一轮才接下的活：不记成等他复核，恢复以后照常检查", async () => {
+  expect(
+    await roundEndsAtCut({ after: takeOn }, { onlyAccount: true }),
+  ).toMatchObject({ status: "running", lastError: "模型没接上", held: false });
+});

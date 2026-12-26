@@ -32,7 +32,7 @@ import {
 import { createServerApprovalService } from "../src/approvals/wiring";
 import { type AuditInitiator, PERSON_INITIATOR } from "../src/audit";
 import { reconcileDirectoryState } from "../src/auth/scim";
-import { automationFiringInitiator } from "../src/automations/waker-executor";
+import { automationFiringInitiator } from "../src/automations/initiator";
 import { MAX_SESSION_AGE_MS } from "../src/content/token";
 import { createDatabase } from "../src/db/client";
 import {
