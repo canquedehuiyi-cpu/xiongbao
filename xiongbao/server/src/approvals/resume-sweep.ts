@@ -147,6 +147,13 @@ export type ResumablePipeline = {
     /** false: the answer is recorded, and the rest of the plan is left to {@link advance}. */
     drive?: boolean;
   }): Promise<{ status: string }>;
+  /** The step done in this conversation waits on this approval: its resumed turn stopped to ask again. */
+  waitOnNext(input: {
+    tenantId: string;
+    runId: string;
+    threadId: string;
+    approvalId: string;
+  }): Promise<unknown>;
   advance(input: { tenantId: string; runId: string }): Promise<unknown>;
 };
 
@@ -381,6 +388,26 @@ export function createApprovalResumeTick(deps: {
                 return;
               }
             }
+            /** The crew's run with a step parked on this approval, if there is one and it is this owner's. */
+            const crewParkedOn = async (approvalId: string) => {
+              const parked = await pipeline?.runHoldingApproval({ approvalId });
+              const tenantId = parked
+                ? ownedBy(
+                    parked,
+                    input.ownerUserId,
+                    "parked-crew-owner-mismatch",
+                    approvalId,
+                  )
+                : undefined;
+              return pipeline && parked && tenantId
+                ? {
+                    pipeline,
+                    tenantId,
+                    runId: parked.runId,
+                    flowId: parked.flowId,
+                  }
+                : undefined;
+            };
             /**
              * A crew's step parked on this approval gets its answer, or why there is none, in its owner's
              * frame; what follows in its plan is left for after this decision. `stoppedAt`: its turn, carried
@@ -394,36 +421,38 @@ export function createApprovalResumeTick(deps: {
                 | { error: string }
                 | { stoppedAt: Record<string, unknown> },
             ): Promise<void> => {
-              const parkedCrew = await pipeline?.runHoldingApproval({
-                approvalId,
-              });
-              const crewTenant = parkedCrew
-                ? ownedBy(
-                    parkedCrew,
-                    input.ownerUserId,
-                    "parked-crew-owner-mismatch",
-                    approvalId,
-                  )
-                : undefined;
-              if (!pipeline || !parkedCrew || !crewTenant) return;
+              const crew = await crewParkedOn(approvalId);
+              if (!crew) return;
               const waited =
                 "stoppedAt" in said
-                  ? stepAtComputer(said.stoppedAt, Boolean(parkedCrew.flowId))
+                  ? stepAtComputer(said.stoppedAt, Boolean(crew.flowId))
                   : undefined;
               // The runner leaves its card open and says beside it whether the Bot comes back to it.
               if (waited && !waited.fails) return;
               const answer =
                 "stoppedAt" in said ? { error: NOBODY_CAME } : said;
-              const resumed = await runAsTenant(crewTenant, () =>
-                pipeline.resume({
-                  tenantId: crewTenant,
-                  runId: parkedCrew.runId,
+              const { tenantId, runId } = crew;
+              const resumed = await runAsTenant(tenantId, () =>
+                crew.pipeline.resume({
+                  tenantId,
+                  runId,
                   ...answer,
                   drive: false,
                 }),
               );
-              if (resumed.status === "running")
-                driveOn(crewTenant, parkedCrew.runId);
+              if (resumed.status === "running") driveOn(tenantId, runId);
+            };
+            /** Its turn went on and stopped on another request: the step waits on that one from now on. */
+            const crewWaitsOn = async (
+              answered: string,
+              next: { threadId: string; approvalId: string },
+            ): Promise<void> => {
+              const crew = await crewParkedOn(answered);
+              if (!crew) return;
+              const { tenantId, runId } = crew;
+              await runAsTenant(tenantId, () =>
+                crew.pipeline.waitOnNext({ tenantId, runId, ...next }),
+              );
             };
             /** An automation firing that waits on this approval ends: succeeded, or failed for `undone`. */
             const settleFiring = async (
@@ -700,10 +729,18 @@ export function createApprovalResumeTick(deps: {
                     });
                 });
               }
-              // A routine run waiting on this decision now waits on what its turn stopped for: another
-              // request, or its person at the computer, whose answer looks the run up by that wait.
+              // A crew's step or a routine run waiting on this decision now waits on what its turn stopped
+              // for: another request, or (the routine run) its person at the computer, whose answer looks
+              // the run up by that wait.
               if (waitingOn) {
                 const { approvalId: next, waiting, message } = waitingOn;
+                if (next)
+                  await tell("crew", () =>
+                    crewWaitsOn(approvalId, {
+                      threadId: snapshot.threadId,
+                      approvalId: next,
+                    }),
+                  );
                 if (next || waiting.waitId || waiting.signInRequestId)
                   await database
                     .update(routineRuns)
@@ -729,8 +766,6 @@ export function createApprovalResumeTick(deps: {
                     settleFiring(snapshot.initiator, NOBODY_CAME),
                   );
                 }
-                // M3: a crew step parked on this approval stays parked on it; the pipeline has no
-                // way yet to move its wait to the request the carried-on turn opened.
                 return;
               }
               /*
