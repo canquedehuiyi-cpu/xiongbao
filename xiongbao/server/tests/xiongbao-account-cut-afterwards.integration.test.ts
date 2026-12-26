@@ -43,9 +43,9 @@ import {
 import { createHeartbeatRunner } from "../src/heartbeat/runner";
 import { HEARTBEAT_KIND, heartbeatKey } from "../src/heartbeat/schedule";
 import { createHeartbeatStore } from "../src/heartbeat/store";
-import { createResponsibilityEngine } from "../src/responsibilities/engine";
 import { PHONE_TASK_KIND } from "../src/phone-tasks/runner";
 import { PHONE_TASK_RUNS } from "../src/phone-tasks/store";
+import { createResponsibilityEngine } from "../src/responsibilities/engine";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { PROACTIVE_TASK_KIND, TASK_RUNS } from "../src/tasks/state";
 import { isAccessRevoked } from "../src/tenant/access";

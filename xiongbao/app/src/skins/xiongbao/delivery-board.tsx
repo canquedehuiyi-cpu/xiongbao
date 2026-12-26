@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
+import { saysVoided } from "@xiongbao/shared/voided-work";
 import { type ReactNode, useState } from "react";
 import { AbstractAvatar } from "@/components/agents/abstract-avatar";
 import {
@@ -209,7 +209,7 @@ function DeliveryCard({
         {waitingChip ?? (
           <span className={CHIP}>
             {/* 账号停用过的卡，员工不会再被自动叫。 */}
-            {card.lastError === VOIDED_REASON
+            {saysVoided(card.lastError)
               ? "还没接下 · 已停下"
               : (card.nudges ?? 0) > 0
                 ? `还没接下 · 已催 ${card.nudges} 次`

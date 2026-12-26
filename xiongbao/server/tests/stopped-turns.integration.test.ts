@@ -81,17 +81,17 @@ afterAll(async () => {
   configureSignIn({});
   resetBotLifecycleForTests();
   await asPlatform(async () => {
-    await database.delete(revokedAccess).where(
-      inArray(
-        revokedAccess.email,
-        made.map(({ email }) => email),
-      ),
-    );
-    // 答过的还排着：留在队列里，别的文件会先领到它。
+    // 没领走的活留在共用的队列里，别的测试领活时会先领到它们。
     await database.delete(workItems).where(
       inArray(
         workItems.tenantId,
         made.map(({ id }) => id),
+      ),
+    );
+    await database.delete(revokedAccess).where(
+      inArray(
+        revokedAccess.email,
+        made.map(({ email }) => email),
       ),
     );
     await database.delete(users).where(
@@ -842,9 +842,8 @@ test.each(
   20_000,
 );
 
-// 整个账号停用和上面几种不一样：停用前没做完的活作废（`tenant/void-waiting.ts`），问过的也不再等他答。
 test.each(AGENTS)(
-  "问了本人以后、话没说完时管理员停用，员工%s：作废，不再等本人回答，恢复以后也不接着做",
+  "问了本人以后、话没说完管理员就停用，员工%s：连问题一起作废，不等着他回来答",
   async (_, Agent) => {
     const who = await person("mail");
     const agent = new Agent({ agentId: who.agentId });
@@ -852,28 +851,50 @@ test.each(AGENTS)(
     const turn = await halfWay(who, { agent });
     const key = await askedIn(turn);
     await suspended(turn);
-    expect(await turn.ended).toStartWith("做完了：我先看看");
-    const voided = { status: "failed" as const, on: null };
-    expect(await settledAs(who, turn.runId, voided)).toEqual(voided);
+    // 说了一半的话不是结果：叫它起来的例行任务、长期目标都不能记成做完。
+    expect(await turn.ended).toStartWith("没做完");
+    const over = { status: "failed" as const, on: null };
+    expect(await settledAs(who, turn.runId, over)).toEqual(over);
     expect((await cardOf(turn)).lastError).toBe(VOIDED_REASON);
 
+    // 放回来以后问题已经不在了，答不了，卡也不会自己接着做。
     await restoreTenant(database, who.id);
-    await runAsTenant(who.id, () =>
-      questions.respond(who.id, key, "main"),
-    ).catch(() => undefined);
-    expect(await waitingOn(who, turn.runId)).toEqual(voided);
-    const queued = await runAsTenant(who.id, () =>
-      database
-        .select({ key: workItems.key })
-        .from(workItems)
-        .where(
-          and(
-            eq(workItems.tenantId, who.id),
-            eq(workItems.kind, "person.response"),
-          ),
-        ),
-    );
-    expect(queued).toEqual([]);
+    await expect(
+      runAsTenant(who.id, () => questions.respond(who.id, key, "main")),
+    ).rejects.toThrow();
+    expect(await waitingOn(who, turn.runId)).toEqual(over);
+  },
+  20_000,
+);
+
+test.each([
+  [
+    "别的副本传来的停止",
+    async (turn: Started) => {
+      await suspended(turn);
+      await turn.runner.stopFromRemote({
+        tenantId: turn.who.id,
+        threadId: turn.threadId,
+        accessLost: "all",
+      });
+    },
+  ],
+  // 它自己每 5 秒看一次。
+  ["没有谁来叫停，等它自己发现", suspended],
+])(
+  "问了本人、还没开口说别的，整个账号停用，%s：不算做完",
+  async (_, stop) => {
+    const who = await person("mail");
+    const agent = new HalfSaid({ agentId: who.agentId });
+    agent.asked = true;
+    agent.silent = true;
+    const turn = await halfWay(who, { agent });
+    await askedIn(turn);
+    await stop(turn);
+    expect(await turn.ended).toStartWith("没做完");
+    const over = { status: "failed" as const, on: null };
+    expect(await settledAs(who, turn.runId, over)).toEqual(over);
+    expect((await cardOf(turn)).lastError).toBe(VOIDED_REASON);
   },
   20_000,
 );
@@ -959,41 +980,60 @@ test.each([
       await suspended(turn);
       expect(await turn.runner.stopTenant(turn.who.id)).toBe(1);
     },
-    // 话留在对话里；卡按整个账号停用的规则算没做完，写明作废。
-    "failed",
-    VOIDED_REASON,
   ],
-  ["本人点了停止", byHand, "awaiting_review", null],
-] as const)(
-  "话已经说完，正在列这一轮留下的文件，%s：对话里是做完的，卡记成 %s",
-  async (_, stop, status, why) => {
-    const listing = Promise.withResolvers<void>();
-    const listed = Promise.withResolvers<void>();
-    const seat = { key: { kind: "bot", id: "seat" } } as never;
-    configureTurnArtifacts({
-      gateway: {
-        markTurn: async () => undefined as never,
-        turnChanges: async () => {
-          listing.resolve();
-          await listed.promise;
-          return null as never;
-        },
+  [
+    "管理员停用，马上又恢复",
+    async (turn: Started) => {
+      await suspended(turn);
+      await turn.runner.stopTenant(turn.who.id);
+      await restoreTenant(database, turn.who.id);
+    },
+  ],
+  ["管理员停用，没有谁来叫停", suspended],
+  [
+    "管理员停用，马上又恢复，没有谁来叫停",
+    async (turn: Started) => {
+      await suspended(turn);
+      await restoreTenant(database, turn.who.id);
+    },
+  ],
+  [
+    "管理员在成员页移除，没有谁来叫停",
+    ({ who }: Started) => asPlatform(() => store.revoke(who.id, "boss")),
+  ],
+  ["本人点了停止", byHand],
+])("话已经说完，正在列这一轮留下的文件，%s：照实记做完", async (_, stop) => {
+  const listing = Promise.withResolvers<void>();
+  const listed = Promise.withResolvers<void>();
+  const seat = { key: { kind: "bot", id: "seat" } } as never;
+  configureTurnArtifacts({
+    gateway: {
+      markTurn: async () => undefined as never,
+      turnChanges: async () => {
+        listing.resolve();
+        await listed.promise;
+        return null as never;
       },
-      seatOf: async () => seat,
+    },
+    seatOf: async () => seat,
+  });
+  try {
+    const who = await person("mail");
+    const turn = await halfWay(who, {
+      agent: new SaysAll({ agentId: who.agentId }),
     });
-    try {
-      const who = await person("mail");
-      const turn = await halfWay(who, {
-        agent: new SaysAll({ agentId: who.agentId }),
-      });
-      await listing.promise;
-      await stop(turn);
-      listed.resolve();
-      expect(await turn.ended).toBe("做完了：都查完了");
-      expect(await cardOf(turn)).toMatchObject({ status, lastError: why });
-    } finally {
-      listed.resolve();
-      configureTurnArtifacts(undefined);
-    }
-  },
-);
+    await listing.promise;
+    await stop(turn);
+    listed.resolve();
+    expect(await turn.ended).toBe("做完了：都查完了");
+    // 恢复那一刻先把它记成作废，这一轮收好尾再改过来，所以要等它。
+    await settledAs(who, turn.runId, { status: "awaiting_review", on: null });
+    expect(await cardOf(turn)).toMatchObject({
+      status: "awaiting_review",
+      lastError: null,
+    });
+  } finally {
+    listed.resolve();
+    configureTurnArtifacts(undefined);
+  }
+});

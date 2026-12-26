@@ -58,6 +58,7 @@ import { createDelivery } from "../src/tasks/delivery";
 import { createTaskProjector } from "../src/tasks/projector";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { VOIDED_WORDS } from "../src/tenant/voided";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { createWakerGroupLink } from "../src/waker-groups/channel-link";
 import { createWorkQueue } from "../src/work/queue";
@@ -639,6 +640,39 @@ test.each(STOPS)(
   },
   30_000,
 );
+
+test("恢复以后说「停用前的活作废了」：同事在会话列表里看不出是谁停用过，本人和员工的单聊里照原话说", async () => {
+  const { wang, ada, channel, liSees } = await group(
+    "管理员停用",
+    async () => ({
+      replyText: "",
+    }),
+  );
+  const own = await runAsTenant(wang.id, () =>
+    channelStore.create(wang.actor, [ada]),
+  );
+  const said = VOIDED_WORDS.filter((text) => text.startsWith("账号停用过"));
+  expect(said.length).toBe(VOIDED_WORDS.length / 2);
+  for (const [n, text] of said.entries()) {
+    for (const { id } of [channel, own])
+      await runAsTenant(wang.id, () =>
+        channelStore.recordActivity(wang.actor, id, {
+          text,
+          agentId: ada,
+          at: new Date(Date.now() + 1000 * (n + 1)),
+        }),
+      );
+    const { preview } = await liSees();
+    expect(preview).toEqual([expect.stringContaining("不会自己接着做")]);
+    expect(JSON.stringify(preview)).not.toMatch(TELLS);
+    const mine = await runAsTenant(wang.id, () =>
+      channelStore.list(wang.actor),
+    );
+    expect(
+      mine.channels.find(({ id }) => id === own.id)?.lastMessage,
+    ).toStartWith("账号停用过");
+  }
+}, 30_000);
 
 test.each(["正说到一半", "还排着队"])(
   "一对一派活，%s就断开了熊宝：本人在自己的卡片、对话或会话列表里看得到为什么停",

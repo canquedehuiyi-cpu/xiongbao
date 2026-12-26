@@ -1,9 +1,12 @@
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
+import { workVoided } from "../agents/lifecycle";
 import type { Database } from "../db/client";
 import { computerWaits } from "../db/schema/computer-waits";
 import { consentGiven } from "../legal/gate";
+import { accessLost, accessNotRevoked } from "../tenant/access";
 import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
 import { withWorkSignIn } from "../tenant/sign-in-frame";
+import { workingFrom } from "../tenant/working-since";
 import { carriedOn } from "../threads/stopped-runs";
 import { endsWaitAtCut } from "./account-cut";
 import type { ComputerSeat } from "./computer-key";
@@ -48,7 +51,8 @@ export type ComputerWaitStore = {
   /**
    * Write a wait down, in the owner's frame. Nothing is written, and undefined answered, for a turn the
    * cut of its person's 熊宝 account has ended: a tool may still be waiting after the turn's own time
-   * limit, where the cut neither reaches it nor finds a wait to take back.
+   * limit, where the cut neither reaches it nor finds a wait to take back. Nor for one whose person's
+   * whole account was disabled since it began, back already or not: what it left is void.
    */
   open(input: {
     ownerUserId: string;
@@ -81,8 +85,9 @@ export function createComputerWaitStore(
   const graceMs = options.graceMs ?? WAIT_GRACE_MS;
   return {
     async open(input) {
+      const { ownerUserId, continuation } = input;
+      if (await accessLost(database, ownerUserId)) return undefined;
       return database.transaction(async (transaction) => {
-        const { ownerUserId, continuation } = input;
         if (await endsWaitAtCut(transaction, ownerUserId, continuation))
           return undefined;
         const [row] = await transaction
@@ -136,6 +141,7 @@ export function createComputerWaitStore(
               sql`${computerWaits.createdAt} <= now() - (${graceMs} * interval '1 millisecond')`,
               // Looking at a cloud computer starts it, so it waits for its person to agree to the terms.
               consentGiven(computerWaits.tenantId),
+              accessNotRevoked(computerWaits.ownerUserId),
               or(
                 eq(computerWaits.status, "waiting"),
                 and(
@@ -423,6 +429,17 @@ export function createComputerWaitSweep(deps: {
             await deps.store.finish(wait.id);
             carriedOn(wait.id);
           } catch (error) {
+            // Not a try: their account is disabled now. It ends with its card as they come back
+            // (tenant/void-waiting.ts); one still here after that is given up like any other.
+            const { ownerUserId } = wait;
+            if (
+              await workingFrom(ownerUserId, new Date(), () =>
+                workVoided(ownerUserId),
+              )
+            ) {
+              await deps.store.release(wait.id);
+              return;
+            }
             const gaveUp = await deps.store.retry(wait.id);
             log({
               type: gaveUp ? "computer-wait-abandoned" : "computer-wait-retry",

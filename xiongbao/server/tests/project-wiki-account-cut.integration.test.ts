@@ -8,6 +8,11 @@ import {
 } from "@ag-ui/client";
 import { eq, inArray } from "drizzle-orm";
 import { Observable } from "rxjs";
+import {
+  configureBotLifecycle,
+  guardBotTurn,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
 import { DEFAULT_EMPLOYEE_SECURITY } from "../src/approvals/types";
 import { createDatabase } from "../src/db/client";
 import {
@@ -21,6 +26,7 @@ import {
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createDeviceStore } from "../src/devices/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createProjectWikiJobStore } from "../src/project-wiki/jobs";
 import { createProjectWikiRunner } from "../src/project-wiki/runner";
 import { createProjectWikiStore } from "../src/project-wiki/store";
@@ -28,11 +34,13 @@ import { projectWikiTurnNow } from "../src/project-wiki/turn-scope";
 import { writersFor } from "../src/project-wiki/writers";
 import { createProjectStore } from "../src/projects/store";
 import { createTurnRunner } from "../src/routines/run-turn";
+import { accessLost } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import {
   type SignedInWith,
   withSignInFrame,
 } from "../src/tenant/sign-in-frame";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { createAccountService } from "../src/xiongbao-account/service";
 import {
@@ -56,9 +64,16 @@ const projects = createProjectStore(database);
 const devices = createDeviceStore(database);
 const wiki = createProjectWikiStore(database);
 const jobs = createProjectWikiJobStore(database);
-beforeAll(() => configureSignIn({ database }));
+beforeAll(() => {
+  configureSignIn({ database });
+  configureBotLifecycle({
+    database,
+    accessRevokedOf: (userId, since) => accessLost(database, userId, since),
+  });
+});
 afterAll(async () => {
   configureSignIn({});
+  resetBotLifecycleForTests();
   await asPlatform(() =>
     database.delete(workItems).where(inArray(workItems.tenantId, people)),
   );
@@ -237,7 +252,8 @@ async function setUp() {
   };
   let bot: WikiBot | undefined;
   const turn = createTurnRunner({
-    admission: async ({ signal }) => signal ?? new AbortController().signal,
+    admission: ({ ownerUserId, agentId, signal }) =>
+      guardBotTurn({ ownerUserId, agentId, signal }),
     intelligence: {
       getOrCreateThread: async ({ threadId }: { threadId: string }) => ({
         thread: { id: threadId },
@@ -561,3 +577,31 @@ test.each([
   },
   60_000,
 );
+
+test("整个账号在两轮之间停用，电脑一秒后才断线，过一阵恢复：不再接着写，说明书说清楚为什么", async () => {
+  const who = await setUp();
+  let started = 0;
+  who.state.starting = async () => {
+    started += 1;
+    if (started !== 2) return;
+    await suspendTenant(database, who.id, { id: "boss" });
+    who.state.phase = "断开后";
+    // 停用的人的电脑一秒内断线（`validateConnections`，devices/channel.ts）。
+    setTimeout(() => {
+      who.state.online = false;
+    }, 1_000);
+  };
+  await who.wikis.start(who.id, who.project.id, who.botId);
+  await who.wikis.idle();
+  await restoreTenant(database, who.id);
+  who.state.online = true;
+  await who.wikis.resume(who.target);
+  await who.wikis.idle();
+  expect(after(who.state.turns)).toEqual([]);
+  expect(await who.pages()).toBe(0);
+  expect(await who.wikis.status(who.id, who.project.id)).toMatchObject({
+    state: "incomplete",
+    waitingForDevice: false,
+    note: VOIDED_REASON,
+  });
+}, 30_000);

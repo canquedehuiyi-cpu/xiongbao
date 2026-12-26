@@ -87,13 +87,15 @@ export const UPDATE_TRANSPORTS: readonly UpdateTransport[] = [
 /**
  * `tenant` is the frame the turn was started in, which is the tenant its pause row lives in (G01).
  * The cross-replica watcher has no frame of its own, so it re-reads each pause as that tenant.
- * `since` is the moment from which the person must have had access without a break.
+ * `since` is the moment from which the person must have had access without a break. `over`: it has said
+ * all it had to, and only its files are being listed: there is nothing left to stop.
  */
 type RunningTurn = {
   controller: AbortController;
   startedAt: number;
   since: number;
   tenant: string;
+  over?: () => boolean;
 };
 
 /**
@@ -239,6 +241,7 @@ export async function guardBotTurn(input: {
   ownerUserId: string;
   agentId: string;
   signal?: AbortSignal;
+  over?: () => boolean;
 }): Promise<AbortSignal> {
   // Taken before the question is asked, so that access gone and given back meanwhile counts.
   const now = Date.now();
@@ -256,6 +259,7 @@ export async function guardBotTurn(input: {
     startedAt: now,
     since: workingSince(input.ownerUserId) ?? now,
     tenant,
+    ...(input.over ? { over: input.over } : {}),
   });
   state.running.set(key, turns);
   startWatcher();
@@ -264,6 +268,17 @@ export async function guardBotTurn(input: {
     : controller.signal;
 }
 
+/**
+ * In the frame it was started in: one that lands from the watcher's, or from another person's, is not
+ * theirs to stop, and the turn is then filed as broken off, whatever it had already asked.
+ */
+const stopTurn = (turn: RunningTurn, why?: string) => {
+  if (turn.over?.()) return;
+  runAsTenant(turn.tenant, () =>
+    turn.controller.abort(new BotPausedError(why, true)),
+  );
+};
+
 /** Stop every turn this replica is running for this person and Bot. Returns how many. */
 function stopRunningTurns(key: string): number {
   const turns = state.running.get(key);
@@ -271,11 +286,7 @@ function stopRunningTurns(key: string): number {
   let stopped = 0;
   for (const turn of turns) {
     if (Date.now() - turn.startedAt <= TURN_RETENTION_MS) stopped += 1;
-    // In the frame it was started in: one that lands from the watcher's, or from another person's, is
-    // not theirs to stop, and the turn is then filed as broken off, whatever it had already asked.
-    runAsTenant(turn.tenant, () =>
-      turn.controller.abort(new BotPausedError(undefined, true)),
-    );
+    stopTurn(turn);
   }
   state.running.delete(key);
   state.unreadable.delete(key);
@@ -330,10 +341,7 @@ async function checkRunningTurns() {
       );
       if (why === undefined) unread = true;
       else if (why) {
-        // In the frame it was started in, as in `stopRunningTurns`.
-        runAsTenant(turn.tenant, () =>
-          turn.controller.abort(new BotPausedError(why, true)),
-        );
+        stopTurn(turn, why);
         turns.delete(turn);
       }
     }

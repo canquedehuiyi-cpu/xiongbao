@@ -100,6 +100,8 @@ export async function endCarriedOnGoals(
         keepOwn ? notOwn(responsibilities) : undefined,
       ),
     )
+    // 外面来的一件事也按这个先后锁（`store.ts` 的 `ingestEvent`），不然两边互相等住。
+    .orderBy(responsibilities.id)
     .for("update");
   if (goals.length === 0) return () => {};
   const queued = await transaction

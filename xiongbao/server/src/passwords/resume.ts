@@ -1,11 +1,13 @@
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq, sql } from "drizzle-orm";
+import { workVoided } from "../agents/lifecycle";
 import { arrangedBy } from "../approvals/arranged-by";
 import {
   type ApprovalContinuation,
   parseApprovalContinuation,
 } from "../approvals/types";
+import { cardOf } from "../computer/account-cut";
 import type { Database } from "../db/client";
 import { intelligenceChannelMappings, routineRuns } from "../db/schema";
 import { responsibilityRuns } from "../db/schema/responsibilities";
@@ -17,6 +19,7 @@ import {
   stoppedInQueue,
   withWorkSignIn as withSignInOf,
 } from "../tenant/sign-in-frame";
+import { workingFrom } from "../tenant/working-since";
 import { carriedOn, carryingOn } from "../threads/stopped-runs";
 import {
   AccountCutError,
@@ -126,7 +129,9 @@ export function createWaitResumer(deps: {
           !(
             error instanceof AccountCutError ||
             (await stoppedInQueue(answer.ownerUserId))
-          )
+          ) ||
+          // Their whole account is disabled: what waited is void, and is closed so as they come back.
+          (await workVoided(answer.ownerUserId))
         )
           throw error;
         // The runner's own refusal: it was cut before the turn could start.
@@ -248,6 +253,9 @@ export function createWaitResumer(deps: {
  * itself, and hangs the turn on the request only when it stops waiting.
  *
  * The tool result is `signInToolResult`, which is built from the row and carries no credential.
+ *
+ * The turn has been waiting since the answer: its person's whole account disabled after that, back
+ * already or not, makes it void. Nothing else closes its card then, as the request was no longer open.
  */
 export function createSignInResumer(
   deps: Parameters<typeof createWaitResumer>[0],
@@ -255,18 +263,33 @@ export function createSignInResumer(
   const resume = createWaitResumer(deps);
   return async (request: SignInRequestRecord) => {
     if (!request.continuation) return;
-    // Answered already, so a cut finds nothing of it to take back: how it ended is not asked again.
-    await resume({
-      key: "signInRequestId",
-      id: request.id,
-      ownerUserId: request.ownerUserId,
-      botId: request.botId,
-      continuation: request.continuation,
-      content: JSON.stringify(signInToolResult(request)),
-      messageId: (snapshot) =>
-        `sign-in-result:${request.id}:${snapshot.toolCallId}`,
+    const { id, ownerUserId, botId, continuation, resolvedAt } = request;
+    await workingFrom(ownerUserId, resolvedAt, async () => {
+      try {
+        // Answered already, so a cut finds nothing of it to take back: how it ended is not asked again.
+        await resume({
+          key: "signInRequestId",
+          id,
+          ownerUserId,
+          botId,
+          continuation,
+          content: JSON.stringify(signInToolResult(request)),
+          messageId: (snapshot) =>
+            `sign-in-result:${id}:${snapshot.toolCallId}`,
+        });
+      } catch (error) {
+        const card = cardOf(continuation);
+        if (card && (await workVoided(ownerUserId)))
+          await deps.board?.finished({
+            tenantId: ownerUserId,
+            runRef: card,
+            failed: true,
+            voided: "begun",
+          });
+        throw error;
+      }
     });
-    carriedOn(request.id);
+    carriedOn(id);
   };
 }
 

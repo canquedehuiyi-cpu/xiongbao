@@ -176,6 +176,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     "asAdminPlatform(": 4,
     'runAsTenant("platform"': 4,
   },
+  // Carrying on after an approval whose person is out: whether it was asked for in a group, by thread id
+  // alone, and ending the group's own waiting line for it, which that person can no longer see.
+  "src/approvals/resume-sweep.ts": { 'runAsTenant("platform"': 2 },
   // M3: the second is prune of everybody's check-in ledger and pings (housekeeping).
   "src/audit-retention.ts": {
     'runAsTenant("platform"': 2,
@@ -193,9 +196,10 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // 管理员看没用过的邀请：发邀请的人还进不进得来，要看别人的停用和绑定，管理员自己那一帧里看不见。只读，入口已验过管理员。
   "src/auth/invitations.ts": { "asPlatform(": 1 },
   "src/auth/role-writer-lifecycle.ts": { 'runAsTenant("platform"': 3 },
+  // A group turn whose owner was out is ended for everyone in the group; the lines name that owner. Whether
+  // that group is shared (one yes or no, by its id) is asked the same way: the owner can no longer read it.
   // 等本人同意新协议的那条群聊消息里，断在半路的员工的位置：认不出是谁的，所以一次看全部，只收尾这几行。
-  // A group turn whose owner was out is ended for everyone in the group; the lines name that owner.
-  "src/channels/group.ts": { 'runAsTenant("platform"': 2, "asPlatform(": 1 },
+  "src/channels/group.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 1 },
   "src/channels/summary.ts": { 'runAsTenant("platform"': 2 },
   "src/computer/policy-store.ts": { 'runAsTenant("platform"': 1 },
   "src/computer/routes.ts": { "asAdminPlatform(": 1 },

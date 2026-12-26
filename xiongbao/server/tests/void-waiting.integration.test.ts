@@ -206,9 +206,11 @@ describe("停用一下马上恢复", () => {
       expect(one(work.approvals, { id: id(left) })).toEqual(
         one(before.approvals, { id: id(left) }),
       );
-    expect(one(work.queue, { key: id("begun") })).toEqual(
-      one(before.queue, { key: id("begun") }),
-    );
+    // 恢复了才说得出口，所以马上轮到它。
+    expect(one(work.queue, { key: id("begun") })).toEqual({
+      ...one(before.queue, { key: id("begun") }),
+      runAt: expect.any(Date),
+    });
     expect(work.signIns).toMatchObject([
       { status: "cancelled", outcome: VOIDED_REASON, continuation: null },
     ]);

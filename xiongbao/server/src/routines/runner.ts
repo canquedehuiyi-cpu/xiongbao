@@ -423,7 +423,9 @@ export function createRoutineRunner(options: {
         // Stopped half-way by its person: what it had said is not this firing's result.
         if (produced.stopped) throw new Error(RUN_ENDED_EARLY);
       } catch (error) {
-        if (error instanceof HeadlessToolSuspension) {
+        // Its owner's account was disabled while it ran, back already or not.
+        const voided = await accessRevokedOf?.(ownerUserId).catch(() => false);
+        if (error instanceof HeadlessToolSuspension && !voided) {
           await routineStore.finishRun(
             routineRunId,
             "waiting",
@@ -455,8 +457,8 @@ export function createRoutineRunner(options: {
           await say(error.message);
           return;
         }
-        // Stopped because its owner's account was disabled: void, and nothing for the fatigue rule.
-        if (await accessRevokedOf?.(ownerUserId).catch(() => false)) {
+        // Void, whatever it had stopped for, and nothing for the fatigue rule.
+        if (voided) {
           await routineStore.finishRun(routineRunId, "skipped", VOIDED_REASON);
           if (carded && board)
             await board

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { PLATFORM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
 import { type SignedInWith, withQueuedSignIn } from "./sign-in-frame";
-import { workingFrom } from "./working-since";
+import { type QueueRow, workingFrom } from "./working-since";
 
 /**
  * Which tenant the current operation belongs to.
@@ -146,7 +146,7 @@ export async function runAsClaimedTenant<T>(
   return {
     ran: true,
     value: await runAsTenant(tenant, () =>
-      workingFrom(tenant, item.createdAt, async () =>
+      workingFrom(tenant, item, async () =>
         withQueuedSignIn(item, tenant, () => work(tenant), await via?.(tenant)),
       ),
     ),
@@ -154,12 +154,12 @@ export async function runAsClaimedTenant<T>(
 }
 
 /**
- * `runAsTenant` for work that has been waiting for this person since `since`: a claimed row's `createdAt`.
+ * `runAsTenant` for work that has been waiting for this person since `since`: a moment, or a claimed row.
  * What starts a turn in here refuses it when their access was gone at any moment after (`workingFrom`).
  */
 export const runWaitingAsTenant = <T>(
   tenantId: string,
-  since: Date | number | undefined,
+  since: Date | number | QueueRow | undefined,
   work: () => T,
 ): T => runAsTenant(tenantId, () => workingFrom(tenantId, since, work));
 

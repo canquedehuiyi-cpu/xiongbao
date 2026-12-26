@@ -108,7 +108,11 @@ import {
 } from "../tenant/context";
 import { currentSignIn, stoppedInQueue } from "../tenant/sign-in-frame";
 import { voidGroupTurn } from "../tenant/void-records";
-import { VOIDED_IN_GROUP, VOIDED_REASON } from "../tenant/voided";
+import {
+  GROUP_WAITING_ENDED,
+  VOIDED_IN_GROUP,
+  VOIDED_REASON,
+} from "../tenant/voided";
 import {
   COMPACTION_DONE_EVENT,
   COMPACTION_FAILED_EVENT,
@@ -121,6 +125,7 @@ import {
   QUEUED_CUT_REASON,
 } from "../xiongbao-account/sign-in";
 import type { ChannelActivityEvent } from "./events";
+import { runIdFor } from "./group-run-id";
 import {
   GROUP_PERSON_SPEAKER,
   GROUP_TRANSCRIPT_HEADER,
@@ -288,6 +293,8 @@ export type GroupStore = {
    * sender's account was disabled, so the group is out of their sight.
    */
   voidTurn(turn: GroupTurn): Promise<void>;
+  /** Whether it is a group others can be in, and not the person's own conversation. */
+  isShared(channelId: string): Promise<boolean>;
   /**
    * The reply so far, while the Bot is still running: kept for its sender only, and shown by `list`
    * to them alone. A finished row is never overwritten.
@@ -1042,7 +1049,7 @@ export function createGroupStore(
        */
       const { shared, held } = splitDetails(details);
       const waiting = status === "waiting";
-      const voided = sql`(${groupMessages.status} = 'failed' and ${groupMessages.text} = ${VOIDED_IN_GROUP})`;
+      const voided = sql`(${groupMessages.status} = 'failed' and ${inArray(groupMessages.text, [VOIDED_IN_GROUP, GROUP_WAITING_ENDED])})`;
       return database.transaction(async (tx) => {
         const [row] = await tx
           .update(groupMessages)
@@ -1076,6 +1083,13 @@ export function createGroupStore(
     voidTurn: (turn) =>
       runAsTenant("platform", () =>
         database.transaction((tx) => voidGroupTurn(tx, turn)),
+      ),
+    // Read as nobody: the disable has taken its sender out of a shared one.
+    isShared: (channelId) =>
+      runAsTenant(
+        "platform",
+        async () =>
+          (await stampFor(database, channelId)).tenantId === TEAM_TENANT,
       ),
     async progress(id, text) {
       // Into the sender's private row, and only while the shared row is still running.
@@ -1670,12 +1684,6 @@ function chainFrom(
   };
 }
 
-/** A run id the platform lock accepts, derived from the durable row so a retry reuses it. */
-function runIdFor(rowId: string): string {
-  const hex = createHash("sha256").update(rowId).digest("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-}
-
 export function createGroupConversations(deps: {
   store: GroupStore;
   queue: WorkQueue;
@@ -1811,7 +1819,7 @@ export function createGroupConversations(deps: {
     });
     if (verdict.status === "allowed") return { status: "allowed" };
     if (verdict.status === "denied")
-      return { status: "denied", message: verdict.message };
+      return { status: "denied", message: forEveryone(verdict.message) };
     return {
       status: "pending",
       details: {
@@ -2037,7 +2045,7 @@ export function createGroupConversations(deps: {
      * followed card -- one this turn hung on, or the card it opened and followed while it ran -- keeps
      * its status (`finished` skips it) and records the round instead (`tasks/delivery.ts`).
      */
-    round?: { taskId: string | null; said?: string },
+    round?: { taskId: string | null; said?: string; inTime?: boolean },
     /**
      * A close after a person's decision (an approval's carry-on): a card their denial ended
      * (`resumed`) stays failed rather than being read as an answer to review (审计 F04).
@@ -2092,7 +2100,10 @@ export function createGroupConversations(deps: {
         failed,
         ...(failed
           ? { error: round.said }
-          : { firstSentence: firstSentenceOf(round.said ?? "") }),
+          : {
+              firstSentence: firstSentenceOf(round.said ?? ""),
+              ...(round.inTime ? { inTime: true } : {}),
+            }),
       });
     } catch (error) {
       logged(error);
@@ -2394,8 +2405,11 @@ export function createGroupConversations(deps: {
         }),
       );
       await writing;
-      // Before the share check, which asks the owner about a reply that is off.
-      if (await workVoided(turn.ownerUserId)) throw new GroupTurnVoidError();
+      // Before the share check, which asks the owner about a reply that is off. One that had said everything
+      // before that is recorded as it is; nothing goes on from it.
+      const off = await workVoided(turn.ownerUserId);
+      if (off && !(await staysAnswered(turn.channelId, result)))
+        throw new GroupTurnVoidError();
       // Its person stopped it half-way: a failure on its row and card, and no Bot it named is started.
       if (result.stopped) throw new Error(RUN_ENDED_EARLY);
       /*
@@ -2467,16 +2481,15 @@ export function createGroupConversations(deps: {
        * does the work, which finishes it and announces its answer here (`announceHandoff`).
        */
       if (!detached)
-        await closeCard(
-          cardTurn,
-          agentId,
-          runId,
-          false,
-          round(result.replyText),
-        );
+        await closeCard(cardTurn, agentId, runId, false, {
+          ...round(result.replyText),
+          inTime: off,
+        });
       saved = true;
       savedReply = result.replyText;
+      consentsPosted = relayStarted = off;
       await deps.activity?.(turn, agentId, result.replyText, `group:${id}`);
+      if (off) return;
       consentsPosted = true;
       await postConsents(turn, agentId, threadId, id, consents);
       relayStarted = true;
@@ -2657,6 +2670,13 @@ export function createGroupConversations(deps: {
           }),
         ),
       );
+
+  /**
+   * Whether an answer stays although its owner's account is disabled: it had said everything before that,
+   * and nobody else reads it. What others would read waits for the owner's word, who is out.
+   */
+  const staysAnswered = async (channelId: string, turn: { inTime?: true }) =>
+    turn.inTime === true && !(await deps.store.isShared(channelId));
 
   /** A turn whose sender's account was disabled: every answer still owed, and the cards of those begun. */
   async function voidTurn(turn: GroupTurn, unbegun?: string): Promise<void> {
@@ -2969,7 +2989,7 @@ export function createGroupConversations(deps: {
         onToolCall?: (call: { name: string; args: unknown }) => void;
         /** 恢复后这一轮的思考：接在等待前记下的后面。 */
         onReasoning?: (reasoning: { text: string; ms?: number }) => void;
-      }) => Promise<{ replyText: string; stopped?: true }>,
+      }) => Promise<{ replyText: string; stopped?: true; inTime?: true }>,
     ): Promise<{ replyText: string; stopped?: true }> {
       const row = await deps.store.waitingFor(approvalId);
       if (!row?.agentId) return run();
@@ -3112,7 +3132,9 @@ export function createGroupConversations(deps: {
             if (mark) resumedMarks.push(mark);
           },
         });
-        if (await workVoided(row.ownerUserId)) throw new GroupTurnVoidError();
+        const over = await workVoided(row.ownerUserId);
+        if (over && !(await staysAnswered(row.channelId, outcome)))
+          throw new GroupTurnVoidError();
         // Stopped half-way by its person, as in `runBot`. Not thrown: whoever carries turns on would
         // take it for one to try again.
         if (outcome.stopped) {
@@ -3184,6 +3206,7 @@ export function createGroupConversations(deps: {
           outcome.replyText,
           `group:${row.id}`,
         );
+        if (over) return outcome;
         const bots = await orderedRoster(row.ownerUserId, row.channelId);
         const bot = bots?.find((candidate) => candidate.id === row.agentId);
         if (bots && bot)
@@ -3201,7 +3224,8 @@ export function createGroupConversations(deps: {
         if (off || (await workVoided(row.ownerUserId))) {
           await deps.store.finish(
             row.id,
-            VOIDED_IN_GROUP,
+            // Going on from an action that was allowed, and may be done: nobody is asked to say it again.
+            row.details.approvalId ? GROUP_WAITING_ENDED : VOIDED_IN_GROUP,
             "failed",
             allMarks(),
           );

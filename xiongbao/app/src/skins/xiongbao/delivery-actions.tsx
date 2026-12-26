@@ -4,7 +4,7 @@ import {
   runStopReasonOf,
   runStopText,
 } from "@xiongbao/shared/run-stop";
-import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
+import { saysVoided } from "@xiongbao/shared/voided-work";
 import { type CSSProperties, type ReactNode, useRef, useState } from "react";
 import {
   Dialog,
@@ -269,7 +269,7 @@ export function LastError({
   className?: string;
 }) {
   // 不是出错：账号停用过，这件活不会自己接着做。
-  if (raw === VOIDED_REASON)
+  if (saysVoided(raw))
     return (
       <p
         className={cn(

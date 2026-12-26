@@ -170,6 +170,11 @@ export function createResponsibilityEngine(options: {
     context: ResponsibilityRunContext,
     replyText: string,
   ) => Promise<void>;
+  /**
+   * What a run says that went on from what it had stopped for, and is void: whether the action it had
+   * stopped for was done (`approvals/voided-after.ts`).
+   */
+  voidedReasonOf?: (context: ResponsibilityRunContext) => Promise<string>;
   busyRetry?: BusyRetry;
   failedRetry?: BusyRetry;
   /** Whether a failed turn is tried again later. Defaults to {@link passedBeforeAnyTool}. */
@@ -264,8 +269,11 @@ export function createResponsibilityEngine(options: {
          * month's count.
          */
         const endVoid = async (carded: boolean, started: boolean) => {
+          const voidedReason =
+            (goesOn && (await options.voidedReasonOf?.(context))) ||
+            VOIDED_REASON;
           await store
-            .settleRun(runId, { status: "skipped", error: VOIDED_REASON })
+            .settleRun(runId, { status: "skipped", error: voidedReason })
             .catch((error) => {
               if (!(error instanceof ResponsibilityRefusedError)) throw error;
             });
@@ -279,6 +287,7 @@ export function createResponsibilityEngine(options: {
                   started || goesOn || item.payload.failedRetries !== undefined
                     ? "begun"
                     : "not begun",
+                ...(goesOn ? { voidedReason } : {}),
               })
               .catch((error) =>
                 console.error(
@@ -293,7 +302,7 @@ export function createResponsibilityEngine(options: {
             kind: RESPONSIBILITY_RUN_KIND,
             key: item.key,
             owner: input.owner,
-            reason: VOIDED_REASON,
+            reason: voidedReason,
           });
           report.skipped.push(runId);
         };
@@ -507,18 +516,19 @@ export function createResponsibilityEngine(options: {
               // runner's own card is the only mark this run leaves.
               cardOwnedByCaller: carded,
             });
-          const result = await runWaitingAsTenant(
-            context.tenantId,
-            item.createdAt,
-            () =>
-              signIn
-                ? withWorkSignIn(context.ownerUserId, signIn.via, turn)
-                : turn(),
+          const result = await runWaitingAsTenant(context.tenantId, item, () =>
+            signIn
+              ? withWorkSignIn(context.ownerUserId, signIn.via, turn)
+              : turn(),
           );
           if (lostLease) throw lostLease;
           // Its person stopped it half-way: what it had said is not the goal's result, and is not sent.
           if (result.stopped) {
-            await failed(RUN_ENDED_EARLY, { ran: true });
+            // Unless it was their account being disabled: then it is void.
+            if (await accessLost().catch(() => false)) {
+              await endVoid(carded, true);
+              released = true;
+            } else await failed(RUN_ENDED_EARLY, { ran: true });
             continue;
           }
           await store.settleRun(runId, {

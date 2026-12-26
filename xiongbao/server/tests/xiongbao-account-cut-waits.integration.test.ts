@@ -67,11 +67,13 @@ import { createPasswordStore } from "../src/passwords/store";
 import { GROUP_RUN_PREFIX } from "../src/pipeline/initiator";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { createTaskProjector } from "../src/tasks/projector";
-import { isAccessRevoked } from "../src/tenant/access";
+import { accessLost } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { withSignInFrame } from "../src/tenant/sign-in-frame";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import type { AccountClient } from "../src/xiongbao-account/client";
+import { accountEmail } from "../src/xiongbao-account/identity";
 import { createAccountService } from "../src/xiongbao-account/service";
 import {
   AccountCutError,
@@ -117,7 +119,7 @@ beforeAll(() => {
   configureSignIn({ database });
   configureBotLifecycle({
     database,
-    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
+    accessRevokedOf: (userId, since) => accessLost(database, userId, since),
   });
 });
 afterAll(async () => {
@@ -192,13 +194,17 @@ class Speaks extends AbstractAgent {
   }
 }
 
-async function world() {
+/** `only`：只有熊宝账号这一种登录的人，断开就是整个人停用。 */
+async function world(only = false) {
   const id = `xbw-${randomUUID()}`;
   const bot = `${id}-bot`;
   const accountId = randomUUID();
   made.push(id);
   await asPlatform(() =>
-    database.insert(users).values({ id, email: `${id}@example.test` }),
+    database.insert(users).values({
+      id,
+      email: only ? accountEmail(accountId) : `${id}@example.test`,
+    }),
   );
   await runAsTenant(id, async () => {
     await database.insert(xiongbaoAccountLinks).values({
@@ -565,6 +571,27 @@ test("熊宝安排的例行任务停在这里时断开：那一次记没做完�
   expect(await settled(read)).toEqual(CUT);
   w.handoff.status = "interrupted";
   await w.tick();
+  expect(w.agent.ran).toBe(0);
+}, 30_000);
+
+test("只有熊宝账号的人，例行任务停在这里时账号停用，停着的时候交还了电脑：那一次作废，恢复以后不接着跑", async () => {
+  const w = await world(true);
+  const read = await firing(
+    w,
+    { kind: "computer_handoff", waitId: w.waitId },
+    "xiongbao",
+  );
+  w.handoff.status = "completed";
+  await w.cut(true);
+  await w.tick();
+  await w.cut(false);
+  await w.tick();
+  expect(await read()).toEqual({
+    status: "skipped",
+    error: VOIDED_REASON,
+    card: "failed",
+  });
+  expect(await w.row()).toBe("done");
   expect(w.agent.ran).toBe(0);
 }, 30_000);
 
