@@ -24,6 +24,7 @@ afterAll(async () => {
 const originalFetch = global.fetch;
 afterEach(() => {
   global.fetch = originalFetch;
+  runs = [];
 });
 
 const goal = (id: string, agentId: string, title: string) => ({
@@ -54,6 +55,8 @@ const channel = (id: string, name: string, agentIds: string[]) => ({
   lastReadAt: null,
 });
 
+/** What the goals' run history answers. */
+let runs: object[] = [];
 const writes: { request: string; body: unknown }[] = [];
 const twoGoals = () => [
   goal("g1", "expenses", "Reconcile receipts"),
@@ -91,7 +94,7 @@ function serving(goals: ReturnType<typeof goal>[] = twoGoals()) {
         ],
       });
     }
-    return Response.json({ runs: [], triggers: [], requests: [] });
+    return Response.json({ runs, triggers: [], requests: [] });
   }) as unknown as typeof fetch;
 }
 
@@ -166,4 +169,23 @@ test("the section, its buttons, its empty state and its dialog all call it a goa
   expect(view.getByRole("button", { name: "创建长期职责" })).toBeTruthy();
   // One word for one thing: 长期职责 everywhere, never 目标 or an English word for it.
   expect(document.body.textContent).not.toMatch(/responsibilit|goal|目标/i);
+});
+
+test("a run that ended while it waited for its person no longer asks them", async () => {
+  const run = (id: string, status: string, error: string | null) => ({
+    id,
+    status,
+    error,
+    waiting: { kind: "computer_sign_in", signInRequestId: id },
+    replyText: null,
+    createdAt: "2026-10-09T10:00:00Z",
+  });
+  runs = [run("r1", "waiting", null), run("r2", "skipped", "熊宝账号停用了")];
+  serving();
+  const view = draw();
+  const user = userEvent.setup({ document });
+  await user.click(await view.findByText("Reconcile receipts"));
+  await user.click(await view.findByRole("button", { name: "查看运行记录" }));
+  expect(await view.findByText("熊宝账号停用了")).toBeTruthy();
+  expect(view.getAllByText(/^在等你/)).toHaveLength(1);
 });
