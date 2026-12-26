@@ -211,6 +211,7 @@ tests/check-ins-admin.test.tsx
 tests/check-ins-settings.test.tsx
 tests/checklist-card.test.tsx
 tests/chinese-ui-copy.test.ts
+tests/closed-sign-up.test.tsx
 tests/code-highlighting-lazy.test.ts
 tests/code-highlighting.test.tsx
 tests/coding-calls.test.ts

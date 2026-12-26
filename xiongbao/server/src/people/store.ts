@@ -21,6 +21,7 @@ import {
   liftBan,
   type OutsideSide,
 } from "../tenant/bans";
+import { SELF_CLOSURE } from "./self-closure";
 
 /**
  * Everybody who has signed in, and what an administrator may do about them.
@@ -44,6 +45,8 @@ export type Person = {
   revoked: boolean;
   /** Who has them out when it is not this deployment, so restoring them here would do nothing. */
   heldBy?: OutsideSide;
+  /** Whether it was the person themselves, closing their own account (`people/closure.ts`). */
+  closedBySelf: boolean;
   /**
    * Whether this person's role is fixed by `INITIAL_ADMIN_EMAILS`.
    *
@@ -232,6 +235,7 @@ export function createPeopleStore(
         >`coalesce(array_agg(distinct ${accounts.providerId}) filter (where ${accounts.providerId} is not null), '{}')`,
         lastSignedInAt: users.lastSignedInAt,
         revoked: sql<boolean>`bool_or(${revokedAccess.email} is not null)`,
+        closedBySelf: sql<boolean>`coalesce(bool_or(${revokedAccess.revokedBy} = ${SELF_CLOSURE}), false)`,
         emailVerified: users.emailVerified,
         // Arrived through an identity provider an administrator registered: see `holdsTrustedAddress`.
         viaRegisteredProvider: sql<boolean>`coalesce(bool_or(${accounts.providerId} in (select ${ssoProviders.providerId} from ${ssoProviders})), false)`,
@@ -278,6 +282,7 @@ export function createPeopleStore(
           : null,
         revoked: row.revoked === true,
         ...(held.has(row.id) ? { heldBy: held.get(row.id) } : {}),
+        closedBySelf: row.closedBySelf === true,
         /*
          * The same test the sign-in floor applies, so the 409s on demote and remove guard only the
          * rows it will actually promote again. An unverified or password-held row carrying a listed

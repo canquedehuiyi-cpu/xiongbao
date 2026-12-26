@@ -47,6 +47,7 @@ function person(id: string, role: "admin" | "user"): Person {
     providers: ["google"],
     lastSignedInAt: null,
     revoked: false,
+    closedBySelf: false,
     configuredAdmin: false,
   };
 }

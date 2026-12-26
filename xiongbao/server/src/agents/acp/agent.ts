@@ -16,10 +16,12 @@ import type {
 import type { Database } from "../../db/client";
 import { threads } from "../../db/schema";
 import type { DeviceChannel } from "../../devices/channel";
+import { CONSENT_DUE_MESSAGE, consentDue } from "../../legal/gate";
 import { dueSaidIn } from "../../tasks/due-time";
 import { runAsTenant } from "../../tenant/context";
 import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
 import { sayTurnsVoid } from "../../tenant/void-records";
+import { markModelFree } from "../../threads/model-free";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
 import { saidItsLast, stoppedOnItsOwn } from "../../threads/stopped-runs";
@@ -28,6 +30,7 @@ import {
   onlyOnIdleThread,
 } from "../../threads/unattended-card";
 import { runErrorCode } from "../../wire-codes";
+import { BotPausedError } from "../lifecycle";
 import type { AcpModelAccess } from "../model-proxy/access";
 import { type AcpContextLoader, messageText } from "./context";
 import type { AcpDelivery, AcpDeliveryTurn } from "./delivery";
@@ -188,6 +191,9 @@ export function createAcpGroupTurn(options: {
      * goes back to the group thread it was asked in (`announceExternal`).
      */
     const tenantId = employee.ownerUserId;
+    // Not queued to wait for its hirer: whoever asked is told now, as with any other Bot of theirs.
+    if (await consentDue(tenantId))
+      throw new BotPausedError(CONSENT_DUE_MESSAGE);
     const target = { tenantId, deviceId: employee.deviceId };
     const text = messageText(input.userMessage?.content) || input.instruction;
     await options.turns.enqueue({
@@ -1564,6 +1570,11 @@ export function createAcpTurnStarter(options: {
       const agent = agentFor(employee, row, adopted);
       if (!(agent instanceof DeviceAcpAgent))
         throw new Error("external employees cannot run on this server");
+      /*
+       * It asks for nothing new: the turn is already on the device and is only followed. A refusal here
+       * would be read as "not taken in", and the device would reconnect and send it again for ever.
+       */
+      if (adopted) markModelFree(agent);
       await runner.hydrate();
       if (await runner.isRunning({ threadId: row.threadId }))
         throw new Error(`thread ${row.threadId} is mid-run`);

@@ -21,6 +21,8 @@ import { createDatabase } from "../src/db/client";
 import { approvalRequests } from "../src/db/schema/approvals";
 import { users } from "../src/db/schema/core";
 import { workItems } from "../src/db/schema/work";
+import { createLegalConsent } from "../src/legal/consent";
+import { configureConsentGate } from "../src/legal/gate";
 import type { ResponsibilityStore } from "../src/responsibilities/types";
 import { runAsTenant, tenantFrame } from "../src/tenant/context";
 import { holdWhileWorking, leaveHeld } from "../src/work/loop";
@@ -34,7 +36,6 @@ const queue = createWorkQueue(database);
 const owner = `lines-${randomUUID()}`;
 const keys: string[] = [];
 const people = [owner];
-const asOwner = <T>(work: () => T) => runAsTenant(owner, work);
 const asPlatform = <T>(work: () => T) => runAsTenant("platform", work);
 
 beforeAll(async () => {
@@ -54,15 +55,15 @@ afterAll(async () => {
 
 type Kind = Parameters<typeof claimInLine>[0];
 /** Work of ours, waiting; `ago` seconds old, so what came first is not left to the clock. */
-async function waiting(kind: Kind, payload: object, ago: number) {
+async function waiting(kind: Kind, payload: object, ago: number, of = owner) {
   const key = randomUUID();
   keys.push(key);
   const at = new Date(Date.now() - ago * 1000);
-  await asOwner(() =>
+  await runAsTenant(of, () =>
     database.insert(workItems).values({
       kind,
       key,
-      payload: { ownerUserId: owner, ...payload },
+      payload: { ownerUserId: of, ...payload },
       createdAt: at,
       runAt: at,
     }),
@@ -192,6 +193,69 @@ test("a decision and an answer in one conversation are carried on one after the 
   await done("approval.resume", decision);
   expect(await take("person.response")).toBe(answer);
   await done("person.response", answer);
+});
+
+describe("while its person has new terms to agree to", () => {
+  const publish = () => {
+    const legal = createLegalConsent(database, {
+      version: `lines-${randomUUID()}`,
+      contentDigest: "digest",
+    });
+    configureConsentGate(legal);
+    return legal;
+  };
+  afterEach(() => configureConsentGate(undefined));
+  const attempts = async (key: string) =>
+    (
+      await asPlatform(() =>
+        database
+          .select({ attempts: workItems.attempts })
+          .from(workItems)
+          .where(eq(workItems.key, key)),
+      )
+    )[0]?.attempts;
+
+  test("a decision and an answer wait, another person's in the same conversation go on, and both follow once they agree", async () => {
+    const legal = publish();
+    const other = `other-${owner}`;
+    await legal.accept(other);
+    const lines = { threadId: `group-${owner}` };
+    const decision = await waiting("approval.resume", lines, 40);
+    const answer = await waiting("person.response", lines, 30);
+    const theirs = [
+      ["approval.resume", await waiting("approval.resume", lines, 20, other)],
+      ["person.response", await waiting("person.response", lines, 10, other)],
+    ] as const;
+
+    for (const [kind, key] of theirs) {
+      expect(await take(kind)).toBe(key);
+      await done(kind, key);
+    }
+    expect(await take("approval.resume")).toBeUndefined();
+    expect(await take("person.response")).toBeUndefined();
+    // An answer has one try: spent here, it would never be carried on.
+    expect(await attempts(decision)).toBe(0);
+    expect(await attempts(answer)).toBe(0);
+
+    await legal.accept(owner);
+    expect(await take("approval.resume")).toBe(decision);
+    await done("approval.resume", decision);
+    expect(await take("person.response")).toBe(answer);
+    await done("person.response", answer);
+  });
+
+  test("what was under way when the terms were published still holds its line", async () => {
+    const other = `beside-${owner}`;
+    const lines = { threadId: `under-way-${owner}` };
+    const running = await waiting("approval.resume", lines, 20);
+    const behind = await waiting("approval.resume", lines, 10, other);
+    expect(await take("approval.resume")).toBe(running);
+    await publish().accept(other);
+    expect(await take("approval.resume")).toBeUndefined();
+    await done("approval.resume", running);
+    expect(await take("approval.resume")).toBe(behind);
+    await done("approval.resume", behind);
+  });
 });
 
 /*

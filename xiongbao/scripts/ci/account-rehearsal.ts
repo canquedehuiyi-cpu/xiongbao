@@ -248,6 +248,8 @@ const accountOn = {
   XIONGBAO_ACCOUNT_LOGIN_URL: `http://localhost:${standIns.port}/?open=employee`,
   XIONGBAO_ACCOUNT_SERVICE_KEY: serviceKey,
   XIONGBAO_ACCOUNT_ONLY: "false",
+  // 演练里的人自己注册；0.2.28 不认得它。
+  SIGNUP_MODE: "open",
   PHONE_MCP_KEY: phoneKey,
 };
 
@@ -658,6 +660,7 @@ const OURS = [
   "0016_account_paused_at",
   "0017_standing_work_signed_in_with",
   "0018_board_cards_signed_in_with",
+  "0019_invitations_and_consents",
 ];
 const migrationFile = (tag: string) =>
   readFileSync(`server/drizzle/${tag}.sql`, "utf8");

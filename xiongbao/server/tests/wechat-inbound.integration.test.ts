@@ -25,7 +25,10 @@ import {
 import { createDeliveryRouter } from "../src/delivery/router";
 import { createDeliveryScopes } from "../src/delivery/scope";
 import { createDeliveryStore } from "../src/delivery/store";
-import type { DeliveryScope } from "../src/delivery/types";
+import {
+  DeliveryRefusedError,
+  type DeliveryScope,
+} from "../src/delivery/types";
 import type { IlinkMessage } from "../src/delivery/wechat/ilink";
 import { IlinkWindowClosedError } from "../src/delivery/wechat/ilink";
 import {
@@ -37,6 +40,7 @@ import {
 } from "../src/delivery/wechat/inbound";
 import { matchPromptReply } from "../src/delivery/wechat/prompts";
 import { createWechatStore } from "../src/delivery/wechat/store";
+import { CONSENT_DUE_MESSAGE } from "../src/legal/gate";
 import type { PeopleStore } from "../src/people/store";
 import { runAsTenant } from "../src/tenant/context";
 import { createWorkQueue } from "../src/work/queue";
@@ -636,6 +640,37 @@ describe("回复", () => {
     expect(parts.join("")).toBe(`【代码熊】${long}`);
     for (const part of parts)
       expect(Array.from(part).length).toBeLessThanOrEqual(2000);
+  });
+
+  test("这一轮被拒绝：中文的原因照说（还没同意协议），英文的换成兜底，收件箱记下原因", async () => {
+    const r = await person("refused");
+    await bot(r, "代码熊");
+    const refusedWith = async (reason: string) => {
+      const m = message(r, "@代码熊 看下报错");
+      answer = () => {
+        throw new DeliveryRefusedError(reason);
+      };
+      try {
+        await deliver(r, m);
+      } finally {
+        answer = (text) => `收到：${text}`;
+      }
+      const [row] = await runAsTenant(r.userId, () =>
+        database
+          .select({ state: deliveryInbox.state, error: deliveryInbox.error })
+          .from(deliveryInbox)
+          .where(eq(deliveryInbox.externalId, m.id)),
+      );
+      expect(row).toEqual({ state: "failed", error: reason });
+      return sentTo(r).at(-1)?.text;
+    };
+    expect(await refusedWith(CONSENT_DUE_MESSAGE)).toBe(
+      `【代码熊】${CONSENT_DUE_MESSAGE}`,
+    );
+    expect(await refusedWith("Conversation access has been revoked.")).toBe(
+      "【代码熊】这一轮没有完成，请到熊宝里看看。",
+    );
+    expect(sentTo(r)).toHaveLength(2);
   });
 
   test("发回微信失败（时间窗已关等）：inbound 不抛错，员工的那一轮照样记在熊宝里，日志里没有 context_token", async () => {

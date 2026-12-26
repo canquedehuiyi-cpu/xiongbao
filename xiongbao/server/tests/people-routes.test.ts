@@ -27,6 +27,7 @@ function person(overrides: Partial<Person> = {}): Person {
     providers: ["google"],
     lastSignedInAt: null,
     revoked: false,
+    closedBySelf: false,
     configuredAdmin: false,
     ...overrides,
   };

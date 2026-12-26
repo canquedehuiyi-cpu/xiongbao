@@ -7,6 +7,7 @@ import {
 import type { Database } from "../db/client";
 import { taskEvents, tasks } from "../db/schema";
 import type { NoticeRunner } from "../devices/queued-results";
+import { consentGiven } from "../legal/gate";
 import { accessNotRevoked } from "../tenant/access";
 import {
   asPlatform,
@@ -585,6 +586,8 @@ async function cardsAfter(
           eq(tasks.status, "running"),
           // Nobody is reminded of anything while they are out.
           accessNotRevoked(tasks.tenantId),
+          // Nobody is reminded about work that waits for them to agree to the terms.
+          consentGiven(tasks.tenantId),
           ...(deps.onlyTenants
             ? [inArray(tasks.tenantId, [...deps.onlyTenants])]
             : []),

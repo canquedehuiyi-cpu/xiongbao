@@ -1128,6 +1128,10 @@ export function createDeliveryRouter(deps: {
             ? error.message
             : "The agent turn failed. Inspect the conversation before retrying.",
         );
+        // A reason meant for the person is sent back the way their message came: an SMS has no reply to
+        // carry it.
+        if (error instanceof DeliveryRefusedError)
+          await notify(row, { id: row.id, text: error.message, kind: "reply" });
         throw error;
       }
       return;

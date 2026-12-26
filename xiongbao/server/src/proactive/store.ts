@@ -25,6 +25,7 @@ import {
 } from "../db/schema/proactive";
 import { botTasks } from "../db/schema/tasks";
 import { workItems } from "../db/schema/work";
+import { consentGiven } from "../legal/gate";
 import { lockDefaults, recordOptOut } from "../memory/defaults";
 import { accessNotRevoked } from "../tenant/access";
 import {
@@ -185,13 +186,16 @@ function violates(error: unknown, constraint: string): boolean {
  * or a Run now), where it records why it stopped; here they keep a turned-off person's settings from
  * being claimed, and so from costing even a ledger row, every hour.
  */
-const claimable = and(
-  eq(proactiveSettings.enabled, true),
-  // Out, they miss it: the next one is counted from the day they are back (`tenant/void-waiting.ts`).
-  accessNotRevoked(proactiveSettings.ownerUserId),
-  sql`not exists (select 1 from ${users} where ${users.id} = ${proactiveSettings.ownerUserId} and ${users.preferences}->>'proactive' = 'off')`,
-  sql`not exists (select 1 from ${botLifecycle} where ${botLifecycle.ownerUserId} = ${proactiveSettings.ownerUserId} and ${botLifecycle.agentId} = ${proactiveSettings.agentId} and ${botLifecycle.pausedAt} is not null)`,
-);
+const claimable = () =>
+  and(
+    eq(proactiveSettings.enabled, true),
+    // Out, they miss it: the next one is counted from the day they are back (`tenant/void-waiting.ts`).
+    accessNotRevoked(proactiveSettings.ownerUserId),
+    // Due again the moment they agree to the terms, instead of recording a refusal every interval.
+    consentGiven(proactiveSettings.ownerUserId),
+    sql`not exists (select 1 from ${users} where ${users.id} = ${proactiveSettings.ownerUserId} and ${users.preferences}->>'proactive' = 'off')`,
+    sql`not exists (select 1 from ${botLifecycle} where ${botLifecycle.ownerUserId} = ${proactiveSettings.ownerUserId} and ${botLifecycle.agentId} = ${proactiveSettings.agentId} and ${botLifecycle.pausedAt} is not null)`,
+  );
 
 /**
  * A moment on this server's clock, for SQL that counts a next check-in from it.
@@ -575,7 +579,7 @@ export function createProactiveStore(database: Database) {
       const due = await database
         .select({ id: proactiveSettings.id })
         .from(proactiveSettings)
-        .where(and(claimable, lte(proactiveSettings.nextRunAt, new Date())))
+        .where(and(claimable(), lte(proactiveSettings.nextRunAt, new Date())))
         .limit(Math.min(limit, 10));
       const claimed: StampedProactiveSetting[] = [];
       for (const { id } of due) {

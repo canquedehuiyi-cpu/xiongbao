@@ -15,6 +15,8 @@
  * its work began waiting (`tenant/working-since.ts`), or else to the moment it started. Such work is
  * void rather than paused, and says so ({@link whyNotRun}): resuming the Bot would not bring it back.
  *
+ * So does a person who has not agreed to the published terms (`legal/gate.ts`); the reason says so.
+ *
  * FAILS CLOSED. When the deployment has wired this module and the question cannot be answered, the
  * answer is "paused": a Bot that might have been stopped must not be started on a guess.
  *
@@ -24,6 +26,7 @@
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { botLifecycle, updateRoutingPreferences } from "../db/schema/lifecycle";
+import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import { currentTenant, runAsTenant } from "../tenant/context";
 import { VOIDED_REASON } from "../tenant/voided";
 import { workingSince } from "../tenant/working-since";
@@ -153,8 +156,8 @@ export function resetBotLifecycleForTests() {
 }
 
 /**
- * Why nothing of this Bot's runs for this person: the pause, or their access gone, which goes first. Null
- * when it may, `undefined` when the read failed (and is logged).
+ * Why nothing of this Bot's runs for this person: their access gone, which goes first, the pause, or terms
+ * they have not agreed to. Null when it may, `undefined` when the read failed (and is logged).
  */
 async function readPause(
   database: Database,
@@ -174,7 +177,8 @@ async function readPause(
         ),
       )
       .limit(1);
-    return row?.pausedAt ? BOT_PAUSED_REASON : null;
+    if (row?.pausedAt) return BOT_PAUSED_REASON;
+    return (await consentDue(ownerUserId)) ? CONSENT_DUE_MESSAGE : null;
   } catch (error) {
     console.error(
       JSON.stringify({

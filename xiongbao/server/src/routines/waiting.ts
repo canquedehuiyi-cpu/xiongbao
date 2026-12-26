@@ -8,7 +8,9 @@
  *
  * Nothing is decided here about whether it should still run. Each try goes through everything a firing is
  * asked as it starts (`runner.ts`), so a routine paused, deleted, or whose person was banned or cut off
- * while it waited is closed there, and no month's task is charged before the conversation is its own.
+ * while it waited is closed there, and no month's task is charged before the conversation is its own. One
+ * whose person has new terms to agree to stays until they have (`legal/gate.ts`): it was taken on already,
+ * unlike one that only comes due then, which is skipped.
  *
  * ONE LINE PER CONVERSATION, in the order they came due. An item is held for as long as its turn runs, so
  * the next of the line is not even handed out, and one of another conversation never waits for it.
@@ -132,6 +134,7 @@ export function createWaitingFirings(deps: {
         oneAtATimeBy: "threadId",
         limit: AT_ONCE,
         maxAttempts: 1,
+        keepUntilAgreed: true,
       });
       return items.map((item) =>
         untilRecorded(() => carryOn(item)).catch((error) =>

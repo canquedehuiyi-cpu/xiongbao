@@ -16,6 +16,7 @@ import {
   recordAuditEvent,
 } from "../audit";
 import { cutAtCodeUnits } from "../channels/text";
+import { CONSENT_DUE_MESSAGE } from "../legal/gate";
 import {
   assertPersonTenant,
   runAsTenant,
@@ -461,6 +462,7 @@ export function createHandoffRunner(options: {
         owner,
         leaseMs,
         limit,
+        keepUntilAgreed: true,
         /*
          * The same ceiling the notice below is gated on, because two different ceilings is two
          * different ideas of when a hop is over.
@@ -574,6 +576,20 @@ export function createHandoffRunner(options: {
             // A hop to a Bot its person paused, or of somebody whose account was disabled, is dropped, not
             // delivered, and recorded as such. See agents/lifecycle.ts.
             const refused = await whyNotRun(work.actorId, work.toBotId);
+            // New terms to agree to since it was claimed: it stays, and goes on once they are.
+            if (refused === CONSENT_DUE_MESSAGE) {
+              ours.delete(item.key);
+              await queue.release({
+                kind: HANDOFF_KIND,
+                key: item.key,
+                owner,
+                delayMs: 0,
+                reason: refused,
+                uncounted: true,
+              });
+              report.skipped.push({ key: item.key, reason: refused });
+              return;
+            }
             if (refused) {
               ours.delete(item.key);
               if (refused === VOIDED_REASON) {

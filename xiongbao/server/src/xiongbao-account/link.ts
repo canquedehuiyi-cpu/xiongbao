@@ -11,6 +11,7 @@ import {
   verifications,
   xiongbaoAccountLinks,
 } from "../db/schema";
+import { SELF_CLOSURE } from "../people/self-closure";
 import { ACCOUNT_REVOKER } from "../platform/store";
 import { letBackIn } from "../tenant/access";
 import { asPlatform } from "../tenant/context";
@@ -54,6 +55,7 @@ export type LinkRefusal =
   | "account_changed"
   | "already_linked"
   | "account_taken"
+  | "account_closed"
   | "account_in_use";
 
 export class LinkRefusedError extends Error {
@@ -500,12 +502,15 @@ async function release(
     .where(eq(users.id, userId))
     .for("update", { of: users });
   if (!holder || !isAccountEmail(holder.email)) return "account_taken";
-  if (holder.revokedBy && holder.revokedBy !== ACCOUNT_REVOKER)
+  const closed = holder.revokedBy === SELF_CLOSURE;
+  if (holder.revokedBy && !closed && holder.revokedBy !== ACCOUNT_REVOKER)
     return "account_taken";
   await actAs(transaction, userId);
   const used = await workspaceUsed(transaction, userId, options);
   await actAs(transaction, "platform");
   if (used) return "account_in_use";
+  // 本人注销过的只有管理员能恢复。空的才这样说：用过的恢复了也绑不上，不叫人白跑一趟。
+  if (closed) return "account_closed";
   await transaction
     .delete(xiongbaoAccountLinks)
     .where(eq(xiongbaoAccountLinks.userId, userId));

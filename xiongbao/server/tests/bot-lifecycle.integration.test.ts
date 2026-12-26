@@ -13,6 +13,7 @@ import {
   isBotPaused,
   resetBotLifecycleForTests,
   resolveUpdateRoute,
+  whyNotRun,
 } from "../src/agents/lifecycle";
 import { createBotReset } from "../src/agents/lifecycle-reset";
 import {
@@ -47,6 +48,8 @@ import {
 } from "../src/db/schema/responsibilities";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
 import { workItems } from "../src/db/schema/work";
+import { createLegalConsent } from "../src/legal/consent";
+import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createRoutineRunner } from "../src/routines/runner";
 import { isAccessRevoked } from "../src/tenant/access";
@@ -360,6 +363,55 @@ describe("pause", () => {
     await expect(start(gone)).rejects.toBeInstanceOf(BotPausedError);
     await restoreTenant(database, gone);
     expect((await start(gone)).aborted).toBe(false);
+  });
+
+  test("a person who has yet to agree to the terms has no Bot started for them, with that as the reason, until they agree", async () => {
+    const consent = createLegalConsent(database, {
+      version: `${prefix}-terms`,
+      contentDigest: "test",
+    });
+    const start = (person: string) =>
+      as(person, () => guardBotTurn({ ownerUserId: person, agentId: bot }));
+
+    configureConsentGate(consent);
+    try {
+      await consent.accept(other);
+      expect((await start(other)).aborted).toBe(false);
+      expect(await as(owner, () => isBotPaused(owner, bot))).toBe(true);
+      const refused = await start(owner).catch((error: unknown) => error);
+      expect(refused).toBeInstanceOf(BotPausedError);
+      expect((refused as Error).message).toBe(CONSENT_DUE_MESSAGE);
+
+      // Paused as well, it is still paused once they agree, so that is the reason given.
+      await as(owner, () => lifecycle.pause(owner, bot));
+      expect(await as(owner, () => whyNotRun(owner, bot))).toBe(
+        BOT_PAUSED_REASON,
+      );
+      await as(owner, () => lifecycle.resume(owner, bot));
+
+      await consent.accept(owner);
+      expect(await as(owner, () => isBotPaused(owner, bot))).toBe(false);
+      expect((await start(owner)).aborted).toBe(false);
+    } finally {
+      configureConsentGate(undefined);
+    }
+  });
+
+  test("whether they agreed cannot be read: the Bot does not start", async () => {
+    configureConsentGate({
+      version: `${prefix}-unreadable`,
+      contentDigest: "",
+      due: async () => {
+        throw new Error("connection terminated unexpectedly");
+      },
+    });
+    try {
+      await expect(
+        as(owner, () => guardBotTurn({ ownerUserId: owner, agentId: bot })),
+      ).rejects.toBeInstanceOf(BotPausedError);
+    } finally {
+      configureConsentGate(undefined);
+    }
   });
 
   test("a routine firing for a paused Bot is skipped, never run", async () => {

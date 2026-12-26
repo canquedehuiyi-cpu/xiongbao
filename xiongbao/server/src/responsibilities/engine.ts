@@ -234,6 +234,7 @@ export function createResponsibilityEngine(options: {
         leaseMs,
         limit: input.limit ?? 5,
         maxAttempts: 2,
+        keepUntilAgreed: true,
       });
       for (const item of items) {
         const runId = item.payload.runId;

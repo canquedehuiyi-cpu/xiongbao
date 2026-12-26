@@ -100,6 +100,7 @@ const auth = createAuth(
       trustedOrigins: [],
       initialAdminEmails: [],
       allowedEmailDomains: [],
+      signUp: "open",
       github: { clientId: "github-client-id", clientSecret: "github-secret" },
     },
     keyEncryptionKey: Buffer.alloc(32, 7).toString("base64"),

@@ -1,10 +1,12 @@
 import { afterAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
+import { ATTEMPTS } from "../src/approvals/lines";
 import { createDatabase } from "../src/db/client";
 import {
   acpTurns,
   agents,
+  approvalRequests,
   responsibilities,
   responsibilityEvents,
   responsibilityRuns,
@@ -15,6 +17,7 @@ import {
   threadRuns,
   threads,
   users,
+  workItems,
 } from "../src/db/schema";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
@@ -324,6 +327,71 @@ test("a card whose run is still open in its own ledger is left alone", async () 
 });
 
 /*
+ * The turn that asked is over by its own ledger, or in none: an automation, a follow-up and a watch write
+ * no run. The card is `running` for the turn that carries the person's decision on, which can wait for days
+ * while they have new terms to agree to.
+ */
+test("an unattended card whose person has decided or answered is left alone until that has been carried on", async () => {
+  const run = (key: string) => `${suite}-asked-${key}`;
+  const cards = {
+    automation: { id: randomUUID(), source: "responsibility" },
+    followUp: { id: randomUUID(), source: "routine" },
+    routine: { id: randomUUID(), source: "routine" },
+    carriedOn: { id: randomUUID(), source: "responsibility" },
+    gaveUp: { id: randomUUID(), source: "routine" },
+  } as const;
+  for (const [key, card] of Object.entries(cards))
+    await seed({
+      ...card,
+      status: "running",
+      ageMs: 3 * 24 * 60 * 60_000,
+      runRef: run(key),
+    });
+  const continuation = (key: keyof typeof cards) => ({
+    runId: `${run(key)}-turn`,
+    cardRef: run(key),
+  });
+  const decided = async (
+    key: keyof typeof cards,
+    item: { attempts?: number; finishedAt?: Date } = {},
+  ) => {
+    const id = `${suite}-approval-of-${key}`;
+    await database.insert(approvalRequests).values({
+      id,
+      ownerUserId: tenant,
+      runId: run(key),
+      toolCallId: "call",
+      actionDigest: "digest",
+      action: { continuation: continuation(key) } as never,
+      status: "approved",
+    });
+    await database
+      .insert(workItems)
+      .values({ kind: "approval.resume", key: id, ...item });
+  };
+  await runAsTenant(tenant, async () => {
+    await decided("automation");
+    await decided("followUp");
+    await database.insert(workItems).values({
+      kind: "person.response",
+      key: `${suite}-answer-of-routine`,
+      payload: { question: continuation("routine") },
+    });
+    await decided("carriedOn", { attempts: 1, finishedAt: new Date() });
+    await decided("gaveUp", { attempts: ATTEMPTS["approval.resume"] });
+  });
+
+  await projector.reclaimAbandoned({ olderThanMs: 10 * 60_000 });
+
+  expect(await statusOf(cards.automation.id)).toBe("running");
+  expect(await statusOf(cards.followUp.id)).toBe("running");
+  expect(await statusOf(cards.routine.id)).toBe("running");
+  // Over, and nothing more is coming.
+  expect(await statusOf(cards.carriedOn.id)).toBe("failed");
+  expect(await statusOf(cards.gaveUp.id)).toBe("failed");
+});
+
+/*
  * A person's chat card stranded at `running` after its turn is over. The turn's own book says so:
  * `thread_runs` has the turn, and `thread_run_liveness` says it finished, was interrupted, or (a turn
  * from before that table) has no row at all. Nothing else will ever close such a card -- the turn that
@@ -343,6 +411,9 @@ test("a chat card whose turn is over is closed; one whose turn is running or wai
     fresh: randomUUID(),
     unwrittenToday: randomUUID(),
     unwrittenForDays: randomUUID(),
+    decided: randomUUID(),
+    answered: randomUUID(),
+    gaveUp: randomUUID(),
   };
   const stale = 60 * 60_000;
   const threadOf = (key: string) => `${suite}-thread-${key}`;
@@ -430,8 +501,47 @@ test("a chat card whose turn is over is closed; one whose turn is running or wai
   // ...but no turn runs for days without writing one.
   await chatCard("unwrittenForDays", { ageMs: 3 * 24 * 60 * 60_000 });
 
+  // The turn asked something and ended there. Its person has decided or answered, and the turn that
+  // carries on is still to come, however long it waits for their computer or their agreement.
+  const continuation = (key: keyof typeof chat) => ({
+    runId: `${runOf(key)}-asked`,
+    cardRef: runOf(key),
+  });
+  const decision = async (key: "decided" | "gaveUp", attempts: number) => {
+    await chatCard(key, { ageMs: 3 * 24 * 60 * 60_000, turn: "finished" });
+    const id = `${suite}-approval-${key}`;
+    await runAsTenant(tenant, async () => {
+      await database.insert(approvalRequests).values({
+        id,
+        ownerUserId: tenant,
+        runId: runOf(key),
+        toolCallId: "call",
+        actionDigest: "digest",
+        action: { continuation: continuation(key) } as never,
+        status: "approved",
+      });
+      await database
+        .insert(workItems)
+        .values({ kind: "approval.resume", key: id, attempts });
+    });
+  };
+  await decision("decided", 0);
+  await decision("gaveUp", ATTEMPTS["approval.resume"]);
+  await chatCard("answered", { ageMs: stale, turn: "finished" });
+  await runAsTenant(tenant, () =>
+    database.insert(workItems).values({
+      kind: "person.response",
+      key: `${suite}-answer`,
+      payload: { question: continuation("answered") },
+    }),
+  );
+
   await projector.reclaimAbandoned({ olderThanMs: 10 * 60_000 });
 
+  expect(await statusOf(chat.decided)).toBe("running");
+  expect(await statusOf(chat.answered)).toBe("running");
+  // It is not coming any more.
+  expect(await statusOf(chat.gaveUp)).toBe("failed");
   expect(await statusOf(chat.over)).toBe("failed");
   expect(await statusOf(chat.interrupted)).toBe("failed");
   expect(await statusOf(chat.legacy)).toBe("failed");
