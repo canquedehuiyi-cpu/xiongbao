@@ -1732,7 +1732,7 @@ async function directoryUpgrade() {
   await boot("新");
   const known = () =>
     platform(
-      "SELECT string_agg(directory_id, ',' ORDER BY directory_id) FROM revoked_access;",
+      "SELECT string_agg(external_id, ',' ORDER BY external_id) FROM directory_stops;",
     );
   same(
     "升级时补上了目录停的是谁，两位还是进不来",
