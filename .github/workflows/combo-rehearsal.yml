@@ -42,7 +42,7 @@ jobs:
           - script: newcomer
             name: 新手：受邀注册、直接聊、没同意不花钱、换电脑、同时点
           - script: combo
-            alone: a1de0729df7f63ac576c61c00f0602f3828904d3
+            alone: 4d3c15a9fbd595d45cd1207d2665a60da5f25e29
             name: "只有 #163：升级、退回、断开、复核、恢复"
     runs-on: ubuntu-latest
     timeout-minutes: 75

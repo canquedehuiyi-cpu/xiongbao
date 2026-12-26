@@ -623,9 +623,14 @@ export function createWakerAutomationExecutor(
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) {
         if (waitsAtComputer(error.waiting)) {
-          // What the Bot asked for is still open on their screen, so it is said too.
+          /*
+           * Not done, but nothing is broken: its person may come later and the Bot then finishes, day after
+           * day. So it is no step towards the breaker (`countsAsFailure` in `store.ts`). What the Bot asked
+           * for is still open on their screen, and is what is said.
+           */
+          await store.finishFiring(firing.id, "failed", NOBODY_CAME);
+          await closeCard({ failed: true });
           await say(error.message);
-          await fail(NOBODY_CAME);
           return;
         }
         await store.finishFiring(firing.id, "waiting", error.message);

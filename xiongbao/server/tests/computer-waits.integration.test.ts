@@ -257,11 +257,23 @@ async function world(label: string, waits: { maxMs: number; pollMs: number }) {
     args: unknown,
     toolCallId: string,
     signal: AbortSignal = new AbortController().signal,
+    /** The turn's own time limit, running out while the tool waits. */
+    timeUp?: AbortSignal,
   ) =>
     runAsTenant(tenant, () =>
       withApprovalContext(
         snapshotFor(`thread-${label}-${suite}`, toolCallId, name),
-        () => tool(name).execute(args, { toolCallId, signal }),
+        () =>
+          tool(name).execute(args, {
+            toolCallId,
+            signal,
+            ...(timeUp
+              ? {
+                  forPerson: <T>(wait: (timeUp: AbortSignal) => Promise<T>) =>
+                    wait(timeUp),
+                }
+              : {}),
+          }),
       ),
     );
   const resumed: Resumed[] = [];
@@ -729,6 +741,30 @@ describe("computer_request_sign_in waits for the person", () => {
 /* ------------------------------------------------------------------------------------------------
  * The sweep and the resume
  * ---------------------------------------------------------------------------------------------- */
+
+/** 流程的一步靠它分清：这一轮自己先到时限的，记没做完；工具先等满的，群组流程停着等他点「我处理完了」。 */
+test.each([
+  {
+    name: "computer_request_help",
+    args: { reason: "Sign in" },
+  },
+  {
+    name: "computer_request_sign_in",
+    args: { site: "https://example.com", reason: "the report" },
+  },
+])(
+  "$name ：是这一轮先到了时限，还是工具先等满，写在等的原因里",
+  async ({ name, args }) => {
+    const w = await world(name, { maxMs: 60, pollMs: 10 });
+    const none = new AbortController().signal;
+    const waited = await suspension(w.call(name, args, "o1", none));
+    expect(waited.waiting.outOfTime).toBeUndefined();
+    const cutShort = await suspension(
+      w.call(name, args, "o2", none, AbortSignal.timeout(20)),
+    );
+    expect(cutShort.waiting.outOfTime).toBe(true);
+  },
+);
 
 /**
  * 自动任务、例行任务的卡不是按这一轮的编号开的。没记下是哪张，本人处理完接着做的那一轮就另开一张对不上号的待查收，

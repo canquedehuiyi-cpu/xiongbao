@@ -240,6 +240,7 @@ export function createWaitResumer(deps: {
           tenantId: answer.ownerUserId,
           runRef,
           stopped: true,
+          keepFailed: true,
         });
   };
   return (answer: WaitAnswer) => carryingOn(answer.id, () => resume(answer));

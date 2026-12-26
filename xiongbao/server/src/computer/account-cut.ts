@@ -265,7 +265,8 @@ export async function takeBackWaits(
   return () => {
     for (const runRef of cards)
       void board
-        ?.finished({ tenantId, runRef, stopped: true })
+        // 没等到本人时已经记成没做完的卡，这里没有新的可说：再记一次，本人归档过的又会冒出来。
+        ?.finished({ tenantId, runRef, stopped: true, keepFailed: true })
         .catch((error) => console.error("task projection failed", error));
     for (const { id, botId, threadId } of ended)
       void runAsTenant(tenantId, async () =>

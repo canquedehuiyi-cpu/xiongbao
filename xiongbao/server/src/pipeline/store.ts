@@ -100,6 +100,8 @@ export type PipelineStepRunner = (input: {
   prior: string[];
   initiatedBy: string;
   runId: string;
+  /** The WakerFlow this is a run of: its page can retry from the step that failed, a crew's cannot. */
+  flowId?: string;
   /**
    * The id this step's card is keyed by, and the id the turn must run under.
    *
@@ -1749,6 +1751,7 @@ export function createPipelineStore(options: {
                         : prior,
                       initiatedBy: initiator,
                       runId: input.runId,
+                      ...(run.flowId ? { flowId: run.flowId } : {}),
                       stepRunRef: runRef,
                       signal: controller.signal,
                     }),

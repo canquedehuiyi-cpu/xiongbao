@@ -229,7 +229,7 @@ COMMIT;
 
 退回期间还有两件事旧程序管不了：已经断开的老用户，他在跟的看板任务到期会照样催员工接着做；他自己关掉的任务，升级回来还列在暂停的里面，要用原来的登录才能打开。介意前一件的，退回之前先在看板上取消那些任务。
 
-有人断开着的时候退回，先做两步，旧程序看不懂断开时留的记号：请他用原来的登录把退回来的批准和问题处理掉，旧程序不管是凭哪种登录答的；再等断开时还排着队的收完，下面这句隔一分钟查一次，连着两次答 0 才停服务，不然旧程序会照样开工。查两次，是因为对话正忙的会放回队里过几秒再来，正好那一刻查会先答 0。没人会再领的不算在里面：网页对话里还没点的选择，和次数已经用完的，后者的次数各种活不一样，句子里照旧程序的写着。排给还没上线的电脑的操作也不算：凭熊宝账号或者分不清来源的，断开时已经作废，留下的都是凭原来的登录安排的，旧程序等电脑上线照做就是对的。定在一分钟以后的也不算，退回期间到了点旧程序会照样做：
+有人断开着的时候退回，先做两步，旧程序看不懂断开时留的记号：请他用原来的登录把退回来的批准和问题处理掉，旧程序不管是凭哪种登录答的；再等断开时还排着队的收完，下面这句隔一分钟查一次，连着两次答 0 才停服务，不然旧程序会照样开工。查两次，是因为对话正忙的会放回队里过几秒再来，正好那一刻查会先答 0。没人会再领的不算在里面：网页对话里还没点的选择，和次数已经用完的，后者的次数各种活不一样，句子里照旧程序的写着。排给还没上线的电脑的操作也不算：凭熊宝账号或者分不清来源的，断开时已经作废，留下的都是凭原来的登录安排的，旧程序等电脑上线照做就是对的。只有一种照算：断开时正被服务占着、还没发给电脑，服务又突然停了的，旧程序等电脑连上会照做；数到它就让那台电脑连上新程序，连上就会收掉，不会执行。定在一分钟以后的也不算，退回期间到了点旧程序会照样做：
 
 ```sql
 BEGIN;
@@ -237,7 +237,9 @@ SELECT set_config('app.tenant_id', 'platform', true);
 SELECT count(*) FROM work_items
 WHERE finished_at IS NULL AND payload ? 'accountCut'
   AND kind <> 'person.decision' AND run_at <= now() + interval '1 minute'
-  AND (lease_until > now() OR kind NOT LIKE 'runner.action/%' AND attempts < CASE
+  AND (lease_until > now()
+    OR kind LIKE 'runner.action/%' AND attempts = 0 AND claimed_by IS NOT NULL
+    OR kind NOT LIKE 'runner.action/%' AND attempts < CASE
     WHEN kind IN ('person.response', 'bot.wakeup', 'proactive.run', 'channel.dispatch') THEN 1
     WHEN kind IN ('responsibility.run', 'group.turn', 'proactive.task', 'phone.task') THEN 2
     WHEN kind = 'heartbeat.run' THEN 3

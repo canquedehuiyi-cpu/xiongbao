@@ -114,7 +114,15 @@ export function createPipelineStepRunner(options: {
       return { status: "done", output: replyText };
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) {
-        if (waitsAtComputer(error.waiting))
+        /*
+         * Its person did not come to the computer in time. A WakerFlow's step fails, and is retried from
+         * there. A crew's run has no retry: its page has 「我处理完了」, which carries it on from this step,
+         * so it stays parked, unless the turn ran out of its own time, which has always been a failure.
+         */
+        if (
+          waitsAtComputer(error.waiting) &&
+          (input.flowId || error.waiting.outOfTime)
+        )
           return { status: "failed", error: NOBODY_CAME };
         const approvalId = approvalIdOf(error.waiting);
         // WF8: a turn waiting on a question (and only that kind of wait) says what it asked, so the

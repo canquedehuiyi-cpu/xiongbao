@@ -114,6 +114,8 @@ export const serverTurnScope: TurnScope = (input, run) =>
               input.continuation.snapshot.cardRef ??
                 input.continuation.snapshot.runId,
               run,
+              // 拒绝、没批成的，答复里带着原因；本人处理好了的没有。
+              input.continuation.result.error !== undefined,
             )
           : // 从一轮续跑里面起的另一轮（子代理等）是另一件活，不挂到续跑的卡上。
             apartFromCarriedOnCard(run),
