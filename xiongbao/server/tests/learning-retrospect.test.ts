@@ -126,6 +126,7 @@ describe("the trace: what was done and whether it worked", () => {
     expect(answerFailed('{"ok":false}')).toBe(true);
     expect(answerFailed('{"isError":true}')).toBe(true);
     expect(answerFailed("Refused. no")).toBe(true);
+    expect(answerFailed('{"bounced":true,"reason":"缺文件"}')).toBe(true);
     expect(answerFailed("The vendor reported an error:\nboom")).toBe(true);
     expect(answerFailed('{"ok":true,"error":""}')).toBe(false);
     expect(answerFailed("done")).toBe(false);

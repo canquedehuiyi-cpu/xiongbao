@@ -722,7 +722,7 @@ test("退回旧版前要等到 0 的那句查询：过几秒再来的也算，�
   expect(await queued(device, 0, false, "gone")).toBe(1);
   // 那台电脑不会再来了，照文档收掉；还占着的不动。
   const close = doc.match(
-    /UPDATE work_items SET finished_at[\s\S]*?(?=;)/,
+    /UPDATE work_items SET finished_at = now\(\), claimed_by[\s\S]*?(?=;)/,
   )?.[0];
   if (!close) throw new Error("文档里没有收掉的那句了");
   const closed = async () => {
