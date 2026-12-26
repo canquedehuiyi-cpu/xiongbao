@@ -29,6 +29,7 @@ import {
   ownToolAttempt,
   readToolName,
 } from "@xiongbao/shared/tool-name";
+import { SEARCH_TOOLS } from "@xiongbao/shared/tool-search";
 import {
   useCallback,
   useContext,
@@ -250,21 +251,62 @@ function asksThePerson(result: string | undefined): boolean {
   return readTeamBotConsent(body) !== null || readConnectPrompt(body) !== null;
 }
 
-/** The app a tool item draws a card for, or null when it draws none. */
-function cardApp(item: ToolItem): string | null {
-  if (item.result === undefined) return null;
-  const answer = asText(item.result);
+/** The app a call draws a card for, or null when it draws none. */
+function cardApp(name: string, result: string | undefined): string | null {
+  if (result === undefined) return null;
+  const answer = asText(result);
   // The one card for the person's computer, unless it was connected by then and nothing was asked.
-  if (item.toolCall.function.name === OFFER_CONNECT_COMPUTER_TOOL)
+  if (name === OFFER_CONNECT_COMPUTER_TOOL)
     return answer === COMPUTER_ALREADY_CONNECTED
       ? null
       : OFFER_CONNECT_COMPUTER_TOOL;
   const prompt = answer.startsWith(REFUSAL_MARKER)
     ? readConnectPrompt(answer.slice(REFUSAL_MARKER.length).trim())
-    : item.toolCall.function.name === SHOW_APP_ACCESS_TOOL
+    : name === SHOW_APP_ACCESS_TOOL
       ? readConnectPrompt(answer)
       : null;
   return prompt?.serverId ?? null;
+}
+
+/** Whether a card a step draws is folded into the one its turn already drew for the same thing. */
+const foldsAway = (name: string): boolean =>
+  name === SHOW_APP_ACCESS_TOOL || name === OFFER_CONNECT_COMPUTER_TOOL;
+
+/** What a card a step drew asks the person for, or null when the step drew none that asks. */
+function askedFor(name: string, result: string): string | null {
+  const answer = asText(result);
+  const consent = answer.startsWith(REFUSAL_MARKER)
+    ? readTeamBotConsent(answer.slice(REFUSAL_MARKER.length).trim())
+    : null;
+  if (consent) return `consent:${consent.botId}:${consent.serverId}`;
+  // This one only says that the app is ready.
+  if (
+    name === SHOW_APP_ACCESS_TOOL &&
+    readConnectPrompt(answer)?.blocked === false
+  )
+    return null;
+  return cardApp(name, result);
+}
+
+/**
+ * The call whose card is all a turn came to: it asked the person for one thing, and did nothing else.
+ *
+ * Beside it only what touches nothing: looking for a tool, calling one the Bot does not have, and asking
+ * for the same thing again, which is drawn as the one card ({@link dropRepeatedAppCards}).
+ */
+export function onlyAsked(
+  calls: readonly { id: string; name: string; result: string | undefined }[],
+): string | undefined {
+  let card: { id: string; asks: string } | undefined;
+  for (const { id, name, result } of calls) {
+    if (result === undefined) return undefined;
+    if (name === SEARCH_TOOLS || unofferedTool(result)) continue;
+    const asks = askedFor(name, result);
+    if (asks === null) return undefined;
+    if (card && (card.asks !== asks || !foldsAway(name))) return undefined;
+    card ??= { id, asks };
+  }
+  return card?.id;
 }
 
 /**
@@ -282,12 +324,10 @@ export function dropRepeatedAppCards(
   return items.filter((item) => {
     if (item.kind === "text" && item.role === "user") drawn.clear();
     if (item.kind !== "tool") return true;
-    const app = cardApp(item);
-    if (app === null) return true;
     const { name } = item.toolCall.function;
-    const repeat =
-      drawn.has(app) &&
-      (name === SHOW_APP_ACCESS_TOOL || name === OFFER_CONNECT_COMPUTER_TOOL);
+    const app = cardApp(name, item.result);
+    if (app === null) return true;
+    const repeat = drawn.has(app) && foldsAway(name);
     drawn.add(app);
     return !repeat;
   });

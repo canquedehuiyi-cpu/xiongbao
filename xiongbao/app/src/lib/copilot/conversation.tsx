@@ -1,5 +1,6 @@
 import { createContext, type ReactNode, useContext, useMemo } from "react";
 import { saveReturnPoint } from "@/components/channels/composer/draft";
+import type { TurnEnd } from "@/lib/channels/turn-end";
 
 /**
  * Lets transcript-rendered components add a user turn back into the containing conversation.
@@ -15,6 +16,8 @@ type Conversation = {
    * the way back here, and what was typed and not sent is kept (`saveReturnPoint`).
    */
   leave: () => void;
+  /** How its last turn ended, as far as this page saw it; absent when it did not. */
+  turn?: TurnEnd | undefined;
 };
 
 const ConversationContext = createContext<Conversation | null>(null);
@@ -22,13 +25,18 @@ const ConversationContext = createContext<Conversation | null>(null);
 export function ConversationProvider({
   ask,
   channelId,
+  turn,
   children,
 }: {
   ask: (text: string) => void;
   /** The conversation to come back to. Without one, leaving records nothing. */
   channelId?: string;
+  turn?: TurnEnd | undefined;
   children: ReactNode;
 }) {
+  const how = turn?.how;
+  const threadId = turn?.how === "well" ? turn.threadId : undefined;
+  const runId = turn?.how === "well" ? turn.runId : undefined;
   // Keep context identity stable across unrelated composer renders.
   const value = useMemo(
     () => ({
@@ -37,8 +45,14 @@ export function ConversationProvider({
       leave: () => {
         if (channelId) saveReturnPoint(channelId);
       },
+      turn:
+        how === "well"
+          ? threadId && runId
+            ? { how, threadId, runId }
+            : undefined
+          : how && { how },
     }),
-    [ask, channelId],
+    [ask, channelId, how, threadId, runId],
   );
   return (
     <ConversationContext.Provider value={value}>

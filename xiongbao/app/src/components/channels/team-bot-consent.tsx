@@ -5,7 +5,12 @@ import { connectorName } from "@xiongbao/shared/tool-name";
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { agentQueryOptions } from "@/lib/agents/queries";
-import { type CardPlace, sawAsked, useCarryOn } from "@/lib/copilot/carry-on";
+import {
+  actedOnCard,
+  type CardPlace,
+  leaveToThem,
+  useCarryOn,
+} from "@/lib/copilot/carry-on";
 import { useConversation } from "@/lib/copilot/conversation";
 import {
   type TeamBotConsentDecision,
@@ -116,12 +121,14 @@ export function TeamBotConsentCard({
   const toldWithout = useRef(false);
   const decline = () => {
     setDeclined(true);
+    // Kept beside the card's own state, which is gone when the conversation is opened again.
+    if (place) leaveToThem(place.toolCallId);
     if (!place?.latest || toldWithout.current) return;
     toldWithout.current = true;
     conversation?.ask(withoutAccountMessage(app));
   };
   const choose = (decision: TeamBotConsentDecision) => {
-    if (place) sawAsked(place.toolCallId);
+    if (place) actedOnCard(place.toolCallId);
     answer.mutate({ botId, serverId, decision });
   };
   const waiting = !allowed && !declined;

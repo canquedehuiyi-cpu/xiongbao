@@ -24,6 +24,7 @@ import {
 } from "./folders.js";
 import { createLook } from "./look.js";
 import {
+  codeTaken,
   describeState,
   forgetServer,
   forgetWarning,
@@ -57,8 +58,8 @@ let askedIn = "";
 let lastView = {};
 
 function render(view) {
-  if (codeTyped && view.state.state === "online") {
-    // Connected by the code: what the page asked for is done, and with the account the code was for.
+  if (codeTyped && codeTaken(view)) {
+    // Paired by the code: what the page asked for is done, and with the account the code was for.
     codeTyped = false;
     askedToConnect = false;
   }

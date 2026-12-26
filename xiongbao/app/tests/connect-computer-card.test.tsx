@@ -23,6 +23,13 @@ import {
 import { act, cleanup, render, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
+  ALREADY_WAITING,
+  CUT_OFF_BEFORE_START,
+  CUT_OFF_BY_STOP,
+  DECLINED_BY_PERSON,
+  NOT_RUN_WHILE_WAITING,
+} from "@xiongbao/shared/approval-outcomes";
+import {
   COMPUTER_ALREADY_CONNECTED,
   DEVICE_CLIENT_CONNECT_PATH,
   OFFER_CONNECT_COMPUTER_TOOL,
@@ -36,6 +43,7 @@ import {
   WITHOUT_COMPUTER_MESSAGE,
 } from "@/components/channels/connect-computer-card";
 import { dropRepeatedAppCards } from "@/components/channels/tool-activity";
+import type { TurnEnd } from "@/lib/channels/turn-end";
 import { type CardPlace, sawAsked } from "@/lib/copilot/carry-on";
 import { ConversationProvider } from "@/lib/copilot/conversation";
 import { deploymentKeys } from "@/lib/deployment/queries";
@@ -61,10 +69,14 @@ let opened: string[] = [];
 let refuseUse: string | undefined;
 /** 「用这一台」要等多久才有答案。 */
 let useAnswers: Promise<void> | undefined;
-/** 同一张卡片在另一个窗口里（设备端和浏览器各开着一个）已经接着做了。 */
-let goneOnElsewhere = false;
+/** 这个地址一直不回话，要到页面自己不等了为止。 */
+let silent: string | undefined;
+/** 服务器对没人按、或者没说「再说一次」的「用这一台」怎么答：在另一个窗口里接着做过了，或者该由他说。 */
+let notHere: "gone" | "theirs" | undefined;
 /** 「用这一台」带了什么去问。 */
 let told: unknown[] = [];
+/** 他在卡片上选了什么，告诉过服务器的。 */
+let saidOnCard: unknown[] = [];
 
 beforeAll(() => {
   GlobalRegistrator.register({ url: "http://localhost/" });
@@ -77,8 +89,10 @@ beforeEach(() => {
   opened = [];
   refuseUse = undefined;
   useAnswers = undefined;
-  goneOnElsewhere = false;
+  silent = undefined;
+  notHere = undefined;
   told = [];
+  saidOnCard = [];
   window.open = ((url: string) => {
     opened.push(url);
     return null;
@@ -87,6 +101,12 @@ beforeEach(() => {
     async (input: string | URL | Request, init?: RequestInit) => {
       const path = String(input instanceof Request ? input.url : input);
       if (init?.method) requests.push(`${init.method} ${path}`);
+      if (silent && path.endsWith(silent))
+        return new Promise<Response>((_, fail) => {
+          init?.signal?.addEventListener("abort", () =>
+            fail(init.signal?.reason),
+          );
+        });
       if (path.endsWith("/api/quota"))
         return Response.json({
           plan: { id: "free", name: "Free" },
@@ -108,11 +128,14 @@ beforeEach(() => {
         const said = init.body ? JSON.parse(String(init.body)) : null;
         told.push(said);
         await useAnswers;
-        if (goneOnElsewhere && said?.byItself)
-          return Response.json({ elsewhere: true });
+        if (notHere && !said?.again) return Response.json({ not: notHere });
         return refuseUse
           ? Response.json({ error: refuseUse }, { status: 409 })
           : new Response(null, { status: 204 });
+      }
+      if (init?.method === "POST" && path.endsWith("/api/devices/cards")) {
+        saidOnCard.push(JSON.parse(String(init.body)));
+        return new Response(null, { status: 204 });
       }
       return Response.json({ devices });
     },
@@ -133,17 +156,28 @@ afterAll(async () => {
 });
 
 let calls = 0;
-/** 员工当着他的面问的。`readBack` 是翻回来看到的：刷新过、重新登录过，页面没有看见员工问。 */
+/** 页面看着正常说完的一轮。 */
+const ENDED: TurnEnd = { how: "well", threadId: "t-1", runId: "run-1" };
+const AFTER = { threadId: "t-1", runId: "run-1" };
+const readBackCards = new Set<string>();
+/**
+ * 员工当着他的面问的，问完这一轮就正常说完了。`readBack` 是翻回来看到的：刷新过、重新登录过，页面没有看见员工问，也没有
+ * 看见怎么收的尾。
+ */
 const place = (latest = true, readBack = false): CardPlace => {
   const toolCallId = `computer-${++calls}`;
-  if (!readBack) sawAsked(toolCallId);
-  return { toolCallId, latest };
+  if (readBack) readBackCards.add(toolCallId);
+  else sawAsked(toolCallId);
+  return { toolCallId, latest, settled: true };
 };
 
 function draw(
   at?: CardPlace,
   employeesRunOn: "cloud" | "device" = "cloud",
   conversation = "c-1",
+  turn: TurnEnd | undefined = at && readBackCards.has(at.toolCallId)
+    ? undefined
+    : ENDED,
 ) {
   const asked: string[] = [];
   const queryClient = new QueryClient({
@@ -176,19 +210,22 @@ function draw(
     ]),
     history: createMemoryHistory({ initialEntries: ["/"] }),
   });
-  const view = render(
+  const page = (ended: TurnEnd | undefined) => (
     <QueryClientProvider client={queryClient}>
       <ConversationProvider
         ask={(text) => asked.push(text)}
         channelId={conversation}
+        turn={ended}
       >
         <RouterProvider router={router as never} />
       </ConversationProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const view = render(page(turn));
   return {
     ...view,
     asked,
+    turn: (ended: TurnEnd) => view.rerender(page(ended)),
     user: userEvent.setup({ document }),
     /** 这份读数是不是已经作废、等着再读。 */
     stale: (key: readonly unknown[]) =>
@@ -348,7 +385,7 @@ test("with the plan's only seat taken by the old computer, the card says so and 
   await view.user.click(
     await view.findByRole("button", { name: "连接这台电脑" }),
   );
-  expect(requests).toEqual(["DELETE /api/devices/d1"]);
+  expect(requests[0]).toBe("DELETE /api/devices/d1");
   // 输入框下面那行还写着旧电脑的名字，要跟着再读一次。
   expect(view.stale(sidebarKeys.of({ threadId: "t1" }))).toBe(true);
   expect(opened).toEqual([DEVICE_CLIENT_CONNECT_PATH]);
@@ -436,7 +473,7 @@ test("a card from before a reload or another sign-in: the computer coming on is 
   }
 });
 
-test("on such a card, connecting this computer from it is asking again: the task goes on by itself", async () => {
+test("on such a card, connecting this computer from it says it is connected, and going on is one more press", async () => {
   window.xiongbaoDevice = { version: "0.2.29", deviceId: null };
   const view = draw(place(true, true));
   await view.user.click(
@@ -447,6 +484,13 @@ test("on such a card, connecting this computer from it is asking again: the task
     window.dispatchEvent(new Event("xiongbao-device"));
   });
   await view.read([{ ...laptop, online: true }]);
+  // 页面没有看着那一轮怎么收的尾，也许他当时按了停止：连上归连上，话由他说。
+  await view.findByText("「我的笔记本」现在可以用了。");
+  await settle();
+  expect(view.asked).toEqual([]);
+  await view.user.click(
+    await view.findByRole("button", { name: "继续刚才的事" }),
+  );
   await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
 });
 
@@ -487,6 +531,7 @@ test("in a conversation: what the Bot asked while the page was open goes on by i
           <ConversationProvider
             ask={(text) => asked.push(text)}
             channelId="c-1"
+            turn={busy || !wasHere ? undefined : ENDED}
           >
             <ChatTranscript busy={busy} messages={shown} restoring={false} />
           </ConversationProvider>
@@ -633,7 +678,8 @@ test("left while the server was being told: nothing is said behind the person's 
   useAnswers = new Promise((resolve) => {
     answer = resolve;
   });
-  const view = draw(place());
+  const at = place();
+  const view = draw(at);
   await view.findByRole("link", { name: "去连接另一台" });
   await view.read([{ ...old, online: true }]);
   await waitFor(() => expect(uses()).toHaveLength(1));
@@ -641,6 +687,14 @@ test("left while the server was being told: nothing is said behind the person's 
   await act(async () => answer());
   await settleReactWork();
   expect(view.asked).toEqual([]);
+  // 回来以后，服务器那边这张卡已经算接着做过了；是这一页自己说的，不当成别的窗口。
+  notHere = "gone";
+  const here = draw(at);
+  await here.user.click(
+    await here.findByRole("button", { name: "继续刚才的事" }),
+  );
+  await waitFor(() => expect(here.asked).toEqual([COMPUTER_READY_MESSAGE]));
+  expect(told.at(-1)).toMatchObject({ byItself: false, again: true });
 });
 
 test("the one employees use is away and another is on: it does not move by itself, one press moves it", async () => {
@@ -1068,6 +1122,7 @@ function talk() {
             queueMicrotask(() => act(() => view.rerender(page())));
           }}
           channelId="c-1"
+          turn={busy ? undefined : ENDED}
         >
           <ChatTranscript busy={busy} messages={shown} restoring={false} />
         </ConversationProvider>
@@ -1171,30 +1226,152 @@ test("a card was drawn and the Bot went on and got something done: going on is t
   await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
 });
 
-test("what it tried after the card and did not get does not count: the task goes on by itself, once", async () => {
-  for (const [round, after] of [
-    [],
-    step("tried", "computer_desktop_windows", "Refused. 这台电脑现在不在线。"),
-  ].entries()) {
+test("asked, said so, and the turn was over: the task goes on by itself, once", async () => {
+  devices = away;
+  const view = talk();
+  const start = asks("call-plain", CARD);
+  view.show(start.slice(0, 2), true);
+  view.show(start, true);
+  view.show([...start, says("a2", "要连上你的电脑才能做。")], false);
+  await settle();
+  expect(view.card()?.textContent).toContain("员工会接着做");
+  await view.read(back);
+  await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
+  await view.read(away);
+  await view.read(back);
+  await settle();
+  expect(view.asked).toHaveLength(1);
+});
+
+/*
+ * 除了上面那一种，别的都只给按钮。一轮里有一步没做成、被拒绝、在等他、被截断、没有结果，写在卡片前面还是后面都一样；
+ * 卡片后面哪怕只是看了一眼，也是又做了别的。
+ */
+test("any other step after the card, and any step left to the person before it, leaves going on to them", async () => {
+  const unanswered = (id: string, name: string) =>
+    step(id, name, "").slice(0, 1);
+  const rounds: [string, Message[], "before" | "after"][] = [
+    ["looked something up", step("s1", "web_search", "找到了"), "after"],
+    [
+      "tried and was refused",
+      step("s2", "computer_desktop_windows", "Refused. 这台电脑现在不在线。"),
+      "after",
+    ],
+    ...(["before", "after"] as const).flatMap(
+      (where): [string, Message[], "before" | "after"][] => [
+        [
+          `declined ${where}`,
+          step(`s3-${where}`, "mcp__gmail__send", DECLINED_BY_PERSON),
+          where,
+        ],
+        [
+          `declined behind the marker ${where}`,
+          step(
+            `s4-${where}`,
+            "mcp__gmail__send",
+            `Refused. ${DECLINED_BY_PERSON}`,
+          ),
+          where,
+        ],
+        [
+          `disagreed ${where}`,
+          step(
+            `s5-${where}`,
+            "askApproval",
+            JSON.stringify({ decision: "declined" }),
+          ),
+          where,
+        ],
+        [
+          `waits ${where}`,
+          step(`s6-${where}`, "mcp__gmail__send", ALREADY_WAITING),
+          where,
+        ],
+        [
+          `stood aside ${where}`,
+          step(`s7-${where}`, "mcp__gmail__send", NOT_RUN_WHILE_WAITING),
+          where,
+        ],
+        [
+          `cut off by a stop ${where}`,
+          step(
+            `s8-${where}`,
+            "computer_desktop_windows",
+            JSON.stringify({ ok: false, error: CUT_OFF_BY_STOP }),
+          ),
+          where,
+        ],
+        [
+          `not begun ${where}`,
+          step(`s9-${where}`, "mcp__gmail__send", CUT_OFF_BEFORE_START),
+          where,
+        ],
+        [
+          `no answer ${where}`,
+          unanswered(`s10-${where}`, "mcp__gmail__send"),
+          where,
+        ],
+      ],
+    ),
+  ];
+  for (const [round, steps, where] of rounds) {
     devices = away;
     const view = talk();
-    const start = asks(`call-plain-${round}`, CARD);
-    view.show(start.slice(0, 2), true);
-    view.show(start, true);
-    view.show(
-      [...start, ...after, says("a2", "要连上你的电脑才能做。")],
-      false,
-    );
+    const [question, ...card] = asks(`call-${round}`, CARD);
+    const turn = [
+      question as Message,
+      ...(where === "before" ? steps : []),
+      ...card,
+      ...(where === "after" ? steps : []),
+    ];
+    view.show(turn, true);
+    view.show([...turn, says("a2", "先这样。")], false);
     await settle();
-    expect(view.card()?.textContent).toContain("员工会接着做");
-    await view.read(back);
-    await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
-    await view.read(away);
+    const text = view.card()?.textContent ?? "";
+    expect([round, text.includes("员工会接着做")]).toEqual([round, false]);
+    expect(text).toContain("连上后在这里点「继续刚才的事」");
     await view.read(back);
     await settle();
-    expect(view.asked).toHaveLength(1);
+    expect([round, view.asked]).toEqual([round, []]);
+    await view.findByRole("button", { name: "继续刚才的事" });
     cleanup();
   }
+}, 20_000);
+
+test("a turn this page did not see end well: stopped, waiting for them, or unknown", async () => {
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: old.deviceId };
+  devices = away;
+  const at = place();
+  // `undefined` 作参数会用默认值，所以这里自己说是翻回来看到的。
+  readBackCards.add(at.toolCallId);
+  const view = draw(at, "cloud", "c-1", undefined);
+  await view.findByText(/连上后在这里点「继续刚才的事」/);
+  // 他在这张卡上点了连接也一样：连上是连上，接着做由他按。
+  await view.user.click(
+    await view.findByRole("button", { name: "重新连接这台电脑" }),
+  );
+  await view.read(back);
+  await settle();
+  expect(view.asked).toEqual([]);
+  await view.user.click(
+    await view.findByRole("button", { name: "继续刚才的事" }),
+  );
+  await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
+});
+
+test("a turn that has only just ended is neither spoken for nor left to them until it is known how", async () => {
+  devices = away;
+  const at = place();
+  const view = draw(at, "cloud", "c-1", { how: "checking" });
+  await view.findByText(/「我的笔记本」不在线/);
+  expect(view.container.textContent).not.toContain("连上后在这里点");
+  await view.read(back);
+  await view.findByText("「我的笔记本」现在可以用了。");
+  await settle();
+  expect(view.asked).toEqual([]);
+  expect(view.queryByRole("button", { name: "继续刚才的事" })).toBeNull();
+  view.turn(ENDED);
+  await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
 });
 
 test("继续 was offered and not pressed: the computer going to sleep and waking does not press it, and the card says so", async () => {
@@ -1218,7 +1395,9 @@ test("继续 was offered and not pressed: the computer going to sleep and waking
     await view.findByRole("button", { name: "继续刚才的事" }),
   );
   await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
-  expect(told).toEqual([{ card: at.toolCallId, byItself: false }]);
+  expect(told).toEqual([
+    { card: at.toolCallId, conversation: "c-1", byItself: false },
+  ]);
 });
 
 test("after 暂不 in a conversation the next card there only offers, until they choose to connect or go on", async () => {
@@ -1292,23 +1471,111 @@ test("暂不 pressed in another tab while the server is being told: nothing is s
   await view.findByText("「我的笔记本」现在可以用了。");
 });
 
-test("the same card in another window has gone on already: this one says nothing, and leaves a button", async () => {
+test("what is pressed on the card is told to the server, for their other windows, in the order it was pressed", async () => {
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: old.deviceId };
   devices = away;
-  goneOnElsewhere = true;
+  const at = place();
+  const view = draw(at);
+  await view.user.click(await view.findByRole("button", { name: "暂不" }));
+  await view.user.click(await view.findByRole("button", { name: "重新选择" }));
+  await view.user.click(
+    await view.findByRole("button", { name: "重新连接这台电脑" }),
+  );
+  await view.read(back);
+  await waitFor(() => expect(told).toHaveLength(1));
+  const card = { card: at.toolCallId, conversation: "c-1" };
+  expect(saidOnCard).toEqual([
+    { ...card, said: "later" },
+    { ...card, said: "connect" },
+  ]);
+});
+
+test("in another window they said no, or spoke since: this one says nothing, and leaves a button", async () => {
+  devices = away;
+  notHere = "theirs";
+  const at = place();
+  const view = draw(at);
+  await view.findByRole("button", { name: "暂不" });
+  await view.read(back);
+  await waitFor(() => expect(told).toHaveLength(1));
+  await settle();
+  expect(view.asked).toEqual([]);
+  await view.findByText("「我的笔记本」现在可以用了。");
+  await view.findByRole("button", { name: "继续刚才的事" });
+  // 又断开再连上，也不再去问一次。
+  await view.read(away);
+  await view.read(back);
+  await settle();
+  expect(told).toHaveLength(1);
+});
+
+test("the same card in another window has gone on already: this one says so, and once more only when pressed", async () => {
+  devices = away;
+  notHere = "gone";
   const at = place();
   const view = draw(at);
   await view.findByRole("button", { name: "暂不" });
   await view.read(back);
   await waitFor(() =>
-    expect(told).toEqual([{ card: at.toolCallId, byItself: true }]),
+    expect(told).toEqual([
+      {
+        card: at.toolCallId,
+        conversation: "c-1",
+        byItself: true,
+        after: AFTER,
+      },
+    ]),
   );
   await settle();
   expect(view.asked).toEqual([]);
-  // 他自己按的，照说。
-  await view.user.click(
-    await view.findByRole("button", { name: "继续刚才的事" }),
-  );
+  await view.findByText(/多半已经在你的另一个窗口里接着做了/);
+  expect(view.queryByRole("button", { name: "继续刚才的事" })).toBeNull();
+  // 他看过这句还按的，照说。
+  await view.user.click(await view.findByRole("button", { name: "再说一次" }));
   await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
+  expect(told.at(-1)).toMatchObject({ byItself: false, again: true });
+});
+
+test("the server never answers: the card stops waiting for it, and is left with a button", async () => {
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: old.deviceId };
+  const limits: number[] = [];
+  const timeout = AbortSignal.timeout;
+  // 不真的等那么久：到时候就是这样断开的。
+  AbortSignal.timeout = (ms) => {
+    limits.push(ms);
+    return timeout.call(AbortSignal, 50);
+  };
+  try {
+    devices = away;
+    silent = "/use";
+    const view = draw(place());
+    await view.findByRole("button", { name: "暂不" });
+    await view.read(back);
+    expect((await view.findByRole("alert")).textContent).toContain(
+      "服务器一直没有回应",
+    );
+    expect(view.asked).toEqual([]);
+    silent = undefined;
+    await view.user.click(
+      await view.findByRole("button", { name: "继续刚才的事" }),
+    );
+    await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
+    cleanup();
+
+    // 记下选择的那个地址不回话，也不把事情拦住。
+    devices = away;
+    silent = "/api/devices/cards";
+    const next = draw(place());
+    await next.user.click(
+      await next.findByRole("button", { name: "重新连接这台电脑" }),
+    );
+    await next.read(back);
+    await waitFor(() => expect(next.asked).toEqual([COMPUTER_READY_MESSAGE]));
+    expect(limits.length).toBeGreaterThan(0);
+    for (const ms of limits) expect(ms).toBeLessThanOrEqual(10_000);
+  } finally {
+    AbortSignal.timeout = timeout;
+  }
 });
 
 test("signed out and in again on the same page: what was chosen before is not what they press now", async () => {

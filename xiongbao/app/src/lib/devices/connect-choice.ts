@@ -6,9 +6,10 @@ import {
   useRef,
   useSyncExternalStore,
 } from "react";
-import { sawAsked } from "@/lib/copilot/carry-on";
+import { actedOnCard } from "@/lib/copilot/carry-on";
 import { rememberForSession } from "@/lib/session-memory";
 import { readCompat, removeCompat, writeCompat } from "@/lib/storage-compat";
+import { sayOnCard } from "./mutations";
 import { askToConnectThisComputer } from "./this-computer";
 
 /**
@@ -108,11 +109,17 @@ function store(
   chosenHere.set(key, said);
   if (toolCallId) {
     writeCompat(KEY + toolCallId, said);
-    if (next.kind === "later") setDeclined(conversationId, toolCallId);
+    const card = { card: toolCallId, conversation: conversationId };
+    if (next.kind === "later") {
+      setDeclined(conversationId, toolCallId);
+      // 他的另一个窗口（设备端、浏览器各存各的）也不能替他接着做。
+      sayOnCard({ ...card, said: "later" });
+    }
     // 又点了连接，这张卡就重新等着它；「重新选择」还没有选，不算。
     else if (next.kind !== "open") {
       setDeclined(conversationId, null);
-      sawAsked(toolCallId);
+      actedOnCard(toolCallId);
+      sayOnCard({ ...card, said: "connect" });
     }
   }
   window.dispatchEvent(new Event(CHANGED));
