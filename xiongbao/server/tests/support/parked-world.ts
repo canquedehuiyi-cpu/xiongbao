@@ -121,7 +121,7 @@ export const tearDown = async () => {
       .where(inArray(xiongbaoAccountLinks.userId, made));
     await database.delete(users).where(inArray(users.id, made));
   });
-  // 连接不在这里关：同一片里好几个文件共用这一个，先做完的关了，后面的就全连不上。
+  // Left open: the files that use this world share one process on a CI shard, and this one pool with it.
 };
 
 /** 接着做的员工：说一句话就完。 */

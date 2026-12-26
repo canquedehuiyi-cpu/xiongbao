@@ -1302,7 +1302,6 @@ export function createAuth(
               throw new APIError("FORBIDDEN", {
                 message: DIRECTORY_AGAIN_MESSAGE,
               });
-
             const by = isAccountSignIn()
               ? "xiongbao"
               : await desktopSignIn(database, context);

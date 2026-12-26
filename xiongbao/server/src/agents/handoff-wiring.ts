@@ -162,10 +162,10 @@ export async function startHandoffDelivery(deps: {
   quota?: QuotaService;
   /** F03：员工有没有模型可调，见 `createHandoffDelivery` 的同名选项。 */
   modelNotConnected?: (agentId: string) => Promise<Error | null>;
-  /** Says a line where the hop was asked. False: that conversation is mid-run. */
-  say?: (line: Line) => Promise<boolean>;
   /** Take the conversation a hop runs in (`threads/one-at-a-time.ts`). */
   hold?: HoldConversation;
+  /** Says a line where the hop was asked. False: that conversation is mid-run. */
+  say?: (line: Line) => Promise<boolean>;
   startup?: Pick<StartupScope, "acquire" | "acquireSync">;
 }): Promise<WorkOfferedListener> {
   const {
