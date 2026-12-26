@@ -120,6 +120,7 @@ export function createTakenCheck(deps: {
                 and(
                   inArray(attachments.id, known),
                   eq(attachments.uploadedBy, actor.id),
+                  eq(attachments.channelId, channel.id),
                 ),
               )
           ).map(({ id }) => id),
@@ -133,6 +134,56 @@ export function createTakenCheck(deps: {
   };
 }
 
+const DEFAULT_TAKEN_LIMIT = 60;
+const DEFAULT_TAKEN_WINDOW_MS = 60_000;
+const MAX_TRACKED_ACTORS = 1_000;
+
+export type TakenRateLimit = {
+  /** Max requests allowed per actor within one sliding window. */
+  max?: number;
+  /** Window duration in milliseconds. */
+  windowMs?: number;
+  /** Clock override for deterministic tests. */
+  now?: () => number;
+};
+
+function createTakenLimiter(options: TakenRateLimit = {}) {
+  const max = options.max ?? DEFAULT_TAKEN_LIMIT;
+  const windowMs = options.windowMs ?? DEFAULT_TAKEN_WINDOW_MS;
+  const now = options.now ?? Date.now;
+  const seen = new Map<string, number[]>();
+
+  return (
+    actorId: string,
+  ): { allowed: true } | { allowed: false; retryAfterSeconds: number } => {
+    const at = now();
+    const cutoff = at - windowMs;
+    if (seen.size > MAX_TRACKED_ACTORS) {
+      for (const [id, stamps] of seen) {
+        const recent = stamps.filter((stamp) => stamp > cutoff);
+        if (recent.length === 0) seen.delete(id);
+        else seen.set(id, recent);
+      }
+    }
+    const existing = seen.get(actorId);
+    const recent = existing ? existing.filter((stamp) => stamp > cutoff) : [];
+    if (recent.length >= max) {
+      seen.set(actorId, recent);
+      const oldest = recent[0] ?? at;
+      return {
+        allowed: false,
+        retryAfterSeconds: Math.max(
+          1,
+          Math.ceil((oldest + windowMs - at) / 1000),
+        ),
+      };
+    }
+    recent.push(at);
+    seen.set(actorId, recent);
+    return { allowed: true };
+  };
+}
+
 const missing = (context: Context) =>
   context.json({ error: "Couldn't find that conversation." }, 404);
 
@@ -140,9 +191,16 @@ const missing = (context: Context) =>
 export function createTakenRoutes(
   check: ReturnType<typeof createTakenCheck>,
   requireUser: MiddlewareHandler<{ Variables: AppVariables }>,
+  rateLimit?: TakenRateLimit,
 ) {
+  const take = createTakenLimiter(rateLimit);
   const routes = new Hono<{ Variables: AppVariables }>();
   routes.post("/:channelId/taken", requireUser, async (context) => {
+    const quota = take(context.var.actor.id);
+    if (!quota.allowed) {
+      context.header("Retry-After", String(quota.retryAfterSeconds));
+      return context.json({ error: "核对过于频繁，请稍后再试。" }, 429);
+    }
     const parsed = askedSchema.safeParse(
       await context.req.json().catch(() => null),
     );

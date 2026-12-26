@@ -329,12 +329,26 @@ test("派给别的员工的、发在群组里的：按本人发出时的编号�
   );
 });
 
-test("附件被清掉了：说得出是哪一个；别人的对话、别人的附件一样都不说", async () => {
+test("附件被清掉了：说得出是哪一个；别人的对话、别人的附件、本人别的对话的附件一样都不说", async () => {
   const who = await person();
   const id = await file(who);
+  const secondChannelId = `ch-${randomUUID()}`;
+  rooms.push(secondChannelId);
+  await runAsTenant(who.id, async () => {
+    await database
+      .insert(channels)
+      .values({ id: secondChannelId, name: "另一段对话", description: "" });
+    await database
+      .insert(channelMemberships)
+      .values({ channelId: secondChannelId, userId: who.id });
+  });
+  const otherChannelFile = await file({ ...who, channelId: secondChannelId });
   const other = await person();
   const lost = randomUUID();
-  expect((await ask(who, [], [id, lost]))?.gone).toEqual([lost]);
+  expect((await ask(who, [], [id, lost, otherChannelFile]))?.gone).toEqual([
+    lost,
+    otherChannelFile,
+  ]);
   expect((await ask(other, [], [id]))?.gone).toEqual([id]);
   expect(
     await runAsTenant(other.id, () =>
