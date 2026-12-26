@@ -11,6 +11,7 @@
  * `scim_users.active`), and a ban lifted while one of them does becomes that side's.
  */
 import { and, eq, gte, inArray, like, or, type SQL, sql } from "drizzle-orm";
+import { SCIM_REVOKED_BY_PREFIX } from "../auth/deny-list";
 import { endLiveConnections } from "../channels/events";
 import type { Database } from "../db/client";
 import {
@@ -31,7 +32,6 @@ import { runAsTenant } from "./context";
  * 解除带这个记号的停用（`xiongbao-account/service.ts`）。
  */
 export const ACCOUNT_REVOKER = "xiongbao-account";
-export const SCIM_REVOKED_BY_PREFIX = "scim:";
 export const DIRECTORY_REVOKER = `${SCIM_REVOKED_BY_PREFIX}directory`;
 
 /** The sides an administrator here cannot speak for. */
