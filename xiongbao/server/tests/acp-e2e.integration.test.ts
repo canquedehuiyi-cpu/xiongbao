@@ -34,6 +34,7 @@ import {
   useDeviceAcp,
 } from "../src/agents/acp/agent";
 import { createAcpContextLoader } from "../src/agents/acp/context";
+import { createAcpDelivery } from "../src/agents/acp/delivery";
 import {
   type AcpPermissionBridge,
   createAcpApprovalHirer,
@@ -42,7 +43,11 @@ import {
 } from "../src/agents/acp/permissions";
 import { type AcpRelay, createAcpRelay } from "../src/agents/acp/relay";
 import { createExternalAgentRoutes } from "../src/agents/acp/routes";
-import { type AcpTurnRow, createAcpTurnStore } from "../src/agents/acp/turns";
+import {
+  type AcpTurnRow,
+  acpPromptOf,
+  createAcpTurnStore,
+} from "../src/agents/acp/turns";
 import {
   type AgentPresence,
   type PresenceDeviceReachable,
@@ -86,6 +91,9 @@ import {
 import { createDeviceStore } from "../src/devices/store";
 import { createQuotaService } from "../src/quota/limits";
 import { CARD_CUT_REASON, holdCards } from "../src/tasks/account-cut";
+import { createDelivery } from "../src/tasks/delivery";
+import { type DiffFile, diffSummary } from "../src/tasks/diff-summary";
+import { createEvidenceGate } from "../src/tasks/evidence-gate";
 import { createTaskProjector } from "../src/tasks/projector";
 import { isAccessRevoked } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
@@ -388,6 +396,10 @@ async function deployment(
     script?: FakeAcpScript;
     computer?: DeviceSide;
     turnTimeoutMs?: number;
+    /** Work handed to it from another conversation (派活): its card is followed. */
+    dispatched?: boolean;
+    /** How long the hand-in takes to settle, on top of its questions to the database. */
+    handInMs?: number;
   } = {},
 ) {
   const target = { tenantId: hirer.id, deviceId: device.deviceId };
@@ -451,6 +463,11 @@ async function deployment(
     );
   const reachableAnywhere: PresenceDeviceReachable = async (where) =>
     channel.isReachable(where) || (await onlineElsewhere(where));
+  const delivery = createAcpDelivery({
+    delivery: createDelivery(database),
+    gate: createEvidenceGate(database),
+    dispatched: async () => options.dispatched === true,
+  });
   useDeviceAcp({
     relay,
     turns,
@@ -459,6 +476,13 @@ async function deployment(
     context: createAcpContextLoader(database),
     onlineElsewhere,
     turnTimeoutMs,
+    delivery: {
+      ...delivery,
+      ended: async (...args) => {
+        if (options.handInMs) await Bun.sleep(options.handInMs);
+        return delivery.ended(...args);
+      },
+    },
   });
   const approvals = createApprovalService(
     createApprovalStore(database, projector),
@@ -1593,8 +1617,14 @@ describe("an external employee, end to end", () => {
     {
       fromPage,
       away = false,
-      turnTimeoutMs,
-    }: { fromPage: boolean; away?: boolean; turnTimeoutMs?: number },
+      ...options
+    }: {
+      fromPage: boolean;
+      away?: boolean;
+      turnTimeoutMs?: number;
+      dispatched?: boolean;
+      handInMs?: number;
+    },
   ) => {
     const hirer = await person();
     const device = await computer(hirer);
@@ -1603,7 +1633,7 @@ describe("an external employee, end to end", () => {
         ...SCRIPT,
         turns: [{ steps }, { steps: [{ update: chunk("第二件做完了。") }] }],
       },
-      turnTimeoutMs,
+      ...options,
     });
     const agentId = await hire(d, device);
     await d.connect();
@@ -2077,6 +2107,193 @@ describe("an external employee, end to end", () => {
     await d.stop(threadId);
     await isOver(turn);
     expect((await d.approvalRows())[0]?.status).toBe("denied");
+  }, 60_000);
+
+  /** Beats until the card of this run says so: one that never does is what these tests are for. */
+  const cardSays = async ({ d }: AtWork, runId: string, status: string) => {
+    await until(async () => {
+      await d.beat();
+      return (await d.card(runId))[0]?.status === status;
+    }, `the card of ${runId} to say ${status}`);
+    // What it shows as changed: a plain one file by file, a followed one added up.
+    const { components, diffs } = ((await d.card(runId))[0]?.deliverableRef ??
+      {}) as {
+      components?: { args: { files: DiffFile[] } }[];
+      diffs?: { files: number; added: number; removed: number }[];
+    };
+    return diffs?.[0]
+      ? { ...diffs[0], ref: undefined }
+      : diffSummary(components?.flatMap(({ args }) => args.files) ?? []);
+  };
+  const changed = (path: string, id: string) => edit(id, path, "a\n", "b\nc\n");
+
+  for (const dispatched of [false, true]) {
+    const card = dispatched ? "a followed card" : "a plain card";
+    test(`a file changed before a second message comes in is on the card (${card})`, async () => {
+      const turn = await atWork(
+        [
+          { update: chunk("在做。") },
+          { update: changed("src/login.ts", "edit-1") },
+          { update: chunk("改好了，再看一遍。") },
+          { sleepMs: 900 },
+          { update: chunk("第一件做完了。") },
+        ],
+        { fromPage: true, dispatched },
+      );
+      const { d, agentId, threadId, run } = turn;
+      await until(() => texts(run.events).includes("再看一遍"), "the edit");
+      await d.say(agentId, threadId, "顺便看看今天星期几", { fromPage: true });
+      const done = await cardSays(turn, run.runId, "awaiting_review");
+      expect(done).toEqual({ files: 1, added: 2, removed: 1 });
+    }, 60_000);
+
+    test(`a change that waits for permission while a second message comes in is on the card (${card})`, async () => {
+      const waiting = {
+        toolCallId: "edit-1",
+        kind: "edit",
+        title: "Edit /etc/login.conf",
+        locations: [{ path: "/etc/login.conf" }],
+      };
+      const turn = await atWork(
+        [
+          { update: chunk("在做。") },
+          {
+            update: {
+              ...changed("/etc/login.conf", "edit-1"),
+              ...waiting,
+              status: "pending",
+            },
+          },
+          { permission: { ...push.permission, toolCall: waiting } },
+          {
+            // What was changed was said before the question, and is not said again.
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "edit-1",
+              status: "completed",
+            },
+          },
+          { update: chunk("第一件做完了。") },
+        ],
+        { fromPage: true, dispatched },
+      );
+      const { d, agentId, threadId, run } = turn;
+      const asked = async () => (await d.approvalRows())[0];
+      await until(
+        async () => (await asked())?.status === "pending",
+        "the approval",
+      );
+      await d.say(agentId, threadId, "再做第二件", { fromPage: true });
+      await until(
+        async () => (await d.turnRows(agentId)).length === 2,
+        "the second to wait in its lane",
+      );
+      await d.call("POST", `/approvals/${(await asked())?.id}/decision`, {
+        decision: "allow_once",
+      });
+      const done = await cardSays(turn, run.runId, "awaiting_review");
+      expect(done).toEqual({ files: 1, added: 2, removed: 1 });
+    }, 60_000);
+  }
+
+  for (const fromPage of [true, false])
+    test(`a second message while the first is done and its hand-in is being settled (${fromPage ? "from the page" : "elsewhere"}): the first is done, with its files`, async () => {
+      const turn = await atWork(
+        [
+          { update: chunk("在做。") },
+          { update: changed("src/login.ts", "edit-1") },
+          { update: chunk("第一件做完了。") },
+        ],
+        { fromPage, handInMs: 400 },
+      );
+      const { d, agentId, threadId, run } = turn;
+      await until(
+        async () => (await d.turnRows(agentId))[0]?.status === "done",
+        "the first to be done on the computer",
+      );
+      const next = await d.say(agentId, threadId, "再做第二件", { fromPage });
+      await cardSays(turn, next.runId, "awaiting_review");
+      const done = await cardSays(turn, run.runId, "awaiting_review");
+      expect(done).toEqual({ files: 1, added: 2, removed: 1 });
+      expect(JSON.stringify(await d.threadEvents(threadId))).not.toContain(
+        "已停止",
+      );
+    }, 60_000);
+
+  const AWAY = "电脑现在不在线，还不知道做完没有";
+  for (const [how, asked] of [
+    ["asked from the page", { fromPage: true }],
+    ["asked elsewhere", { fromPage: false }],
+    ["a followed card", { fromPage: true, dispatched: true }],
+  ] as const)
+    test(`the work was done in its time, on a computer that was away and is back only after it (${how}): it counts as done`, async () => {
+      const turn = await atWork(
+        [
+          { update: chunk("在做。") },
+          { update: changed("src/login.ts", "edit-1") },
+          { update: chunk("改了一处。") },
+          { sleepMs: 700 },
+          { update: changed("src/form.ts", "edit-2") },
+          { update: chunk("第一件做完了。") },
+        ],
+        { ...asked, turnTimeoutMs: LIMIT_MS },
+      );
+      const { d, agentId, threadId, run } = turn;
+      await until(() => texts(run.events).includes("改了一处"), "the edit");
+      d.disconnect();
+      await until(() => run.state.done, "its time to be up");
+      // Not known yet, so nobody is asked to have it done again.
+      expect(texts(run.events)).toContain(AWAY);
+      expect(texts(run.events)).not.toContain("继续");
+      expect(run.events.map(({ name }) => name)).not.toContain(
+        TURN_LIMIT_EVENT,
+      );
+      expect((await d.turnRows(agentId))[0]?.status).toBe("running");
+      await d.connect();
+      const done = await cardSays(turn, run.runId, "awaiting_review");
+      expect(done).toEqual({ files: 2, added: 4, removed: 2 });
+      expect((await d.turnRows(agentId))[0]?.status).toBe("done");
+      expect(d.down.some(({ type }) => type === "acp.cancel")).toBeFalse();
+      const said = JSON.stringify(await d.threadEvents(threadId));
+      expect(said.split("第一件做完了。")).toHaveLength(2);
+      expect(said.split("改了一处。")).toHaveLength(2);
+    }, 60_000);
+
+  test("its time is up while its computer is away, and it is still at it when the computer is back: stopped there", async () => {
+    const { d, run, ...where } = await atWork(talkingFor(5_000), {
+      fromPage: true,
+      turnTimeoutMs: LIMIT_MS,
+    });
+    d.disconnect();
+    await until(() => run.state.done, "its time to be up");
+    expect(texts(run.events)).toContain(AWAY);
+    await d.connect();
+    await d.beat();
+    await hadItsTime(d, { ...where, runId: run.runId });
+  }, 60_000);
+
+  test("messages that come in as its time is nearly up do not put it off", async () => {
+    const turn = await atWork(quiet, {
+      fromPage: true,
+      turnTimeoutMs: LIMIT_MS,
+    });
+    const { d, hirer, agentId, threadId } = turn;
+    const [row] = await runAsTenant(hirer.id, () =>
+      database
+        .select({ prompt: acpTurns.prompt })
+        .from(acpTurns)
+        .where(eq(acpTurns.agentId, agentId)),
+    );
+    const since = row ? (acpPromptOf(row).claimedAt ?? 0) : 0;
+    expect(since).toBeGreaterThan(0);
+    await Bun.sleep(since + LIMIT_MS - 500 - Date.now());
+    await d.say(agentId, threadId, "再做第二件", { fromPage: true });
+    await until(
+      () => d.received().some(({ method }) => method === "session/cancel"),
+      "the agent to be told",
+    );
+    // Another `LIMIT_MS` from the message on, it would be.
+    expect(Date.now() - since).toBeLessThan(LIMIT_MS + 1_500);
   }, 60_000);
 
   /** It is at work well before `LIMIT_MS`, and would be done well after it. */

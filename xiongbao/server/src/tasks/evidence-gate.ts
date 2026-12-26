@@ -13,7 +13,7 @@ import {
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
 import { runEventsSoFar } from "../threads/run-side-events";
-import { diffSummary, editedFiles } from "./diff-summary";
+import { type DiffFile, diffSummary } from "./diff-summary";
 import {
   newShellState,
   type ShellStateChange,
@@ -133,7 +133,7 @@ export type EvidenceGate = {
      * Absent, as for every `deliver_task`, a `diff` item is refused: a change summary is the server's
      * reading of an external employee's edits, not something a coworker can report.
      */
-    externalRun?: string;
+    externalRun?: { runId: string; files: readonly DiffFile[] };
     /** The employee handing in: whose workspace a `workspace_file` item is looked for in. */
     agentId?: string;
   }): Promise<EvidenceVerdict>;
@@ -1797,16 +1797,16 @@ export function createEvidenceGate(
             case "diff": {
               const runId = item.ref.trim();
               const round =
-                input.externalRun !== undefined && runId === input.externalRun
+                runId === input.externalRun?.runId
                   ? rounds.find((candidate) => candidate.runId === runId)
                   : undefined;
-              if (!round)
+              if (!round || !input.externalRun)
                 return {
                   ok: false,
                   reason: "改动汇总只能来自外部员工的轮次，不能自己报。",
                   missing: [name],
                 };
-              const files = editedFiles(round.events);
+              const { files } = input.externalRun;
               if (files.length === 0)
                 return {
                   ok: false,

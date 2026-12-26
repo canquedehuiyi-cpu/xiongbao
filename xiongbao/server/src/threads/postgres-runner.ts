@@ -84,7 +84,7 @@ import {
   ownAlsoEnds,
   QUEUED_CUT_REASON,
 } from "../xiongbao-account/sign-in";
-import { dropSoFar, makeWayFor, soFarOf, workGoesOn } from "./making-way";
+import { makeWayFor, takeSoFar, workGoesOn } from "./making-way";
 import { isModelFree } from "./model-free";
 import {
   FLUSH_EVERY_EVENTS,
@@ -1722,8 +1722,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        * run is let go of before its agent is told.
        */
       if (workGoesOn(runId)) return;
-      const before = soFarOf(tenant, cardRef);
-      dropSoFar(tenant, cardRef);
+      const before = takeSoFar(tenant, cardRef, runId);
       const otherRounds = async (done?: string | null) => {
         for (const round of rounds)
           if (round.taskId !== done)

@@ -104,7 +104,9 @@ export { acpPromptOf };
  *
  * ITS TIME. One piece of work gets 25 minutes from the moment it is handed to the computer, whoever asked
  * for it and however many runs follow it; what it waits for (a permission answer) counts. Then it is
- * stopped as a Stop does, and the conversation says so with 「继续」 (`CUSTOM turn-limit`).
+ * stopped as a Stop does, and the conversation says so with 「继续」 (`CUSTOM turn-limit`). A computer that
+ * is away then may have done it already: the run ends, saying that this is not known yet, and the turn is
+ * left as it is. Once the computer is back it is followed again, with the moment it needs to say so.
  *
  * STOP. `abortRun` sends the device `acp.cancel` and ends the run here at once.
  */
@@ -127,6 +129,10 @@ export const ACP_DELIVERY_SETTLE_MS = 15_000;
 
 /** How long a computer that is back gets to replay what it kept, a turn that ended meanwhile above all. */
 const ACP_REPLAY_MS = 10_000;
+
+/** Said when its time is up and its computer is not connected: what it did there is not known yet. */
+const timeUpAway = (minutes: number) =>
+  `这一轮已经跑满 ${minutes} 分钟，电脑现在不在线，还不知道做完没有。电脑连回来以后，做完的会补在这里，没做完的会停下。`;
 
 /** Said when the hand-in was not settled within {@link ACP_DELIVERY_SETTLE_MS}. */
 export const ACP_DELIVERY_LATE_NOTE =
@@ -531,7 +537,6 @@ class AcpRun {
     private readonly subscriber: Subscriber<BaseEvent>,
     private readonly handle: StartHandle,
   ) {
-    this.translator = createAcpTranslator({ idPrefix: input.runId });
     this.lane = {
       tenantId: config.tenantId,
       agentId: config.agentId,
@@ -547,6 +552,10 @@ class AcpRun {
     const before = config.adopted
       ? soFarOf(config.tenantId, this.cardRef)
       : undefined;
+    this.translator = createAcpTranslator({
+      idPrefix: input.runId,
+      unfinished: before?.unfinished,
+    });
     if (!before) return;
     this.reply = before.reply;
     for (const event of before.events) {
@@ -671,17 +680,19 @@ class AcpRun {
     return this.config.turnTimeoutMs ?? TURN_LIMITS.workTurnTimeoutMs;
   }
 
-  /** A turn followed again goes on with the time it had: at least the moment its computer needs to say it is done. */
+  /** A turn followed again goes on with the time it had. */
   private timeLeft() {
     const { adopted, claimed } = this.config;
     const since =
       adopted && claimed ? acpPromptOf(claimed).claimedAt : undefined;
     return since === undefined
       ? this.limitMs
-      : Math.max(
-          since + this.limitMs - Date.now(),
-          Math.min(this.limitMs, ACP_REPLAY_MS),
-        );
+      : Math.max(0, since + this.limitMs - Date.now());
+  }
+
+  private setClock(ms: number) {
+    this.clock = setTimeout(() => this.timeUp(), ms);
+    this.clock.unref?.();
   }
 
   start() {
@@ -691,8 +702,7 @@ class AcpRun {
       runId: this.input.runId,
     } as BaseEvent);
     timesItself(this.input.runId);
-    this.clock = setTimeout(() => this.timeUp(), this.timeLeft());
-    this.clock.unref?.();
+    this.setClock(this.timeLeft());
     const waitingMs = this.config.waitingMs ?? ACP_WAITING_MS;
     this.stopWaiting = (this.config.every ?? defaultEvery)(waitingMs, () => {
       this.emit({
@@ -1220,25 +1230,41 @@ class AcpRun {
    */
   abort() {
     if (this.aborted || (this.phase === "over" && !this.left)) return;
-    if (isMakingWay() && (this.left || this.config.claimed)) {
-      this.makeWay();
-      return;
+    if (isMakingWay()) {
+      // Done, and only its hand-in is being settled: that goes on without the run.
+      if (this.ending) return this.finish([this.finished()]);
+      if (this.left || this.config.claimed) return this.makeWay();
     }
     this.cutShort(this.note("这件活已停止。"));
   }
 
   /**
    * It has had its time (Feng, 2026-12-26): stopped as {@link abort} stops it, on the computer too, whatever
-   * it waits for. Not while its hand-in is settled: it is done, and that wait has its own end.
+   * it waits for. Not while its hand-in is settled: it is done, and that wait has its own end. Nor what its
+   * computer may have done while it was away: a computer just back says so first.
    */
   private timeUp() {
     if (this.phase === "over" || this.ending) return;
+    const working = this.turnId !== null && this.phase === "running";
+    const away = working && !this.config.reachable();
+    if (working && !away) {
+      const back = this.config.relay.backAt(this.target);
+      const replaying =
+        back === undefined
+          ? 0
+          : back + Math.min(this.limitMs, ACP_REPLAY_MS) - Date.now();
+      if (replaying > 0) return this.setClock(replaying);
+    }
     // It ends like one that answered; whoever records the work is not to take it for done.
     stoppedOnItsOwn(this.input.runId);
+    const minutes = Math.max(1, Math.round(this.limitMs / 60_000));
+    if (away) {
+      this.leaveToNext();
+      this.finish([...this.note(timeUpAway(minutes)), this.finished()]);
+      return;
+    }
     this.cutShort([
-      ...this.note(
-        timeUpNotice(Math.max(1, Math.round(this.limitMs / 60_000))),
-      ),
+      ...this.note(timeUpNotice(minutes)),
       {
         type: EventType.CUSTOM,
         name: TURN_LIMIT_EVENT,
@@ -1272,6 +1298,16 @@ class AcpRun {
     this.finish([...last, this.finished()]);
   }
 
+  /** What the turn has done and said, for the run that follows it after this one. */
+  private leaveToNext() {
+    leaveSoFar(this.config.tenantId, this.cardRef, {
+      runId: this.input.runId,
+      events: this.produced.filter(({ type }) => type === EventType.CUSTOM),
+      reply: this.reply,
+      unfinished: this.translator.unfinished(),
+    });
+  }
+
   /**
    * A later message in the thread takes the run's place. That is no stop: the turn goes on, another run
    * follows it (`followAgain`), and the message waits in its lane. Not for a run
@@ -1285,11 +1321,7 @@ class AcpRun {
         .unclaim(this.config.tenantId, this.turnId)
         .catch(() => undefined);
     const working = (this.left ?? this.phase) === "running" && this.turnId;
-    if (working)
-      leaveSoFar(this.config.tenantId, this.cardRef, {
-        events: this.produced.filter(({ type }) => type === EventType.CUSTOM),
-        reply: this.reply,
-      });
+    if (working) this.leaveToNext();
     this.handle.reject(new Error("a later message took the run's place"));
     leaveGoingOn(this.input.runId);
     this.finish([this.finished()]);
