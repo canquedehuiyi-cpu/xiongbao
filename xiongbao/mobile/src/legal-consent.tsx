@@ -133,33 +133,34 @@ function AskConsent({ consent, action }: Asking) {
   const [changed, setChanged] = useState(false);
   const shown = useRef<string>(undefined);
   const { refresh } = consent;
+  // Only to say why somebody who agreed before is asked again. Not being able to read it stops nobody.
+  const [because, setBecause] = useState<string>();
+  const explained = useRef<string>(undefined);
+  const explain = useCallback((revision: string) => {
+    if (explained.current === revision) return;
+    api<{ because?: string | null }>("/api/me/legal-consent").then(
+      (history) => {
+        explained.current = revision;
+        setBecause(history.because ?? undefined);
+      },
+      () => {},
+    );
+  }, []);
   const loadLegal = useCallback(async () => {
     const summary = await api<LegalSummary>("/api/legal");
     if (summary.published) {
       if (shown.current && shown.current !== summary.revision) setChanged(true);
       shown.current = summary.revision;
+      // The sentence names the version in force, so newer texts need it read again.
+      explain(summary.revision);
     }
     // Nothing published any more, so nothing to agree to: the server says so on /api/me too.
     else await refresh();
     return summary;
-  }, [refresh]);
+  }, [refresh, explain]);
   const legal = useLoad(loadLegal);
   const published = legal.data?.published ? legal.data : undefined;
   const revision = published?.revision;
-  // Only to say why somebody who agreed before is asked again. Not being able to read it stops nobody.
-  const [because, setBecause] = useState<string>();
-  useEffect(() => {
-    let left = false;
-    api<{ because?: string | null }>("/api/me/legal-consent").then(
-      (history) => {
-        if (!left) setBecause(history.because ?? undefined);
-      },
-      () => {},
-    );
-    return () => {
-      left = true;
-    };
-  }, []);
   const agreed = revision !== undefined && ticked === revision;
 
   const agree = () =>

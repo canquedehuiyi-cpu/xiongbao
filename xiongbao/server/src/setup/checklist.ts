@@ -1,3 +1,4 @@
+import { TEST_ONLY } from "@xiongbao/shared/legal-materials";
 import { Hono, type MiddlewareHandler } from "hono";
 import type { AppVariables } from "../auth/guards";
 import { supportUrl } from "../brand";
@@ -314,7 +315,9 @@ function legalRow(problems: readonly string[]) {
     status:
       problems.length === 0 ? ("ready" as const) : ("needs_setup" as const),
     readyDetail: "登录页和设置里都能打开，新注册的人要先同意。",
-    gapDetail: `还没有公布，请补齐部署包 legal 目录里的这些内容：${problems.join("；")}。`,
+    gapDetail: problems.includes(TEST_ONLY)
+      ? `已经公布，但${TEST_ONLY}。`
+      : `还没有公布，请补齐部署包 legal 目录里的这些内容：${problems.join("；")}。`,
     fix: null,
   };
 }

@@ -331,6 +331,28 @@ describe("the gate", () => {
     expect(passed.status).toBe(0);
   });
 
+  test("a set that says it is only for testing never goes into a commercial version", () => {
+    const { settings, privacy, terms } = complete();
+    const packaged = (test_only) =>
+      packageWith({
+        "legal.yaml": Bun.YAML.stringify({ ...settings, test_only }, null, 2),
+        "privacy.md": privacy,
+        "terms.md": terms,
+      });
+    for (const tag of ["v1.0.0", "device-v1.0.0"]) {
+      const sold = gate(tag, packaged(true));
+      expect(sold.stdout).toContain("::error::法律材料 这一份写着只供测试");
+      expect(sold.status).toBe(1);
+      // Written so that nobody can tell what was meant: stopped too, not taken for "no".
+      expect(gate(tag, packaged("true")).stdout).toContain(
+        "只供测试（test_only）：只能写 true 或 false",
+      );
+      expect(gate(tag, packaged("true")).status).toBe(1);
+      expect(gate(tag, packaged(false)).status).toBe(0);
+    }
+    expect(gate("v1.0.0-rc.1", packaged(true)).status).toBe(0);
+  });
+
   test("keeps a value with a line break in it on one line", () => {
     const { lines } = legalReport("v1.0.0", ["名称：「一\n::notice::二」"]);
     expect(lines[0]).toBe("::error::法律材料 名称：「一 ::notice::二」");

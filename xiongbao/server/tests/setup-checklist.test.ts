@@ -12,6 +12,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { TEST_ONLY } from "@xiongbao/shared/legal-materials";
 import { reservePort } from "../../tests/support/reserved-port";
 import { createApp } from "../src/app";
 import { withPolicyPushOnWake } from "../src/computer/policy-network";
@@ -146,6 +147,16 @@ describe("setup rows", () => {
       "legal",
     );
     expect(member.detail).not.toContain("version");
+    // A test set is published, and still not what a service for the public can stand on.
+    const trying = row(
+      setupRows(
+        { ...READY, legal: [TEST_ONLY] },
+        { productName: PRODUCT, audience: "admin" },
+      ),
+      "legal",
+    );
+    expect(trying.ready).toBe(false);
+    expect(trying.detail).toStartWith("已经公布，但这一份写着只供测试");
     expect(
       row(
         setupRows(

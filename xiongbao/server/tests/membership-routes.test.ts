@@ -19,6 +19,7 @@ const ME = {
 };
 
 const LEGAL: PublishedLegal = {
+  testOnly: false,
   version: "v1",
   effectiveDate: "2026-12-01",
   operator: {

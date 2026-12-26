@@ -543,6 +543,74 @@ describe("协议和隐私政策", () => {
     );
   });
 
+  test("交上去才发现正文换了：勾清掉，只说一次刚更新过；看过新的再勾，旧的报错不再出现", async () => {
+    const REFUSED = "《用户协议》和《隐私政策》刚刚更新过。请刷新页面。";
+    let legal = PUBLISHED;
+    const newer = { ...PUBLISHED, revision: "测试版本 1-new" };
+    const view = open("/legal-consent", {
+      ...signedOut(),
+      "GET /api/legal": () => Response.json(legal),
+      "GET /api/me": () => Response.json(member(true)),
+      "POST /api/me/legal-consent": () => {
+        const first = legal !== newer;
+        legal = newer;
+        return first
+          ? Response.json({ error: REFUSED }, { status: 409 })
+          : Response.json({ ok: true });
+      },
+    });
+    const go = (await view.findByRole("button", {
+      name: "同意并继续",
+    })) as HTMLButtonElement;
+    const box = view.getByRole("checkbox", { name: /我已阅读并同意/ });
+    await view.findByText(/测试用运营主体/);
+    await view.user.click(box);
+    await view.user.click(go);
+    await view.findByText(/刚刚更新过，请阅读新的版本后再同意/);
+    expect(box.getAttribute("aria-checked")).toBe("false");
+    expect(view.queryByText(REFUSED)).toBeNull();
+
+    await view.user.click(box);
+    expect(go.disabled).toBe(false);
+    expect(view.queryByRole("alert")).toBeNull();
+    await view.user.click(go);
+    await waitFor(() =>
+      expect(
+        view.calls
+          .filter((call) => call.at === "POST /api/me/legal-consent")
+          .map((call) => call.body),
+      ).toEqual([
+        { version: PUBLISHED.revision },
+        { version: "测试版本 1-new" },
+      ]),
+    );
+  });
+
+  test("正文刚换过时，退出登录没退成也要说", async () => {
+    let legal = PUBLISHED;
+    const view = open("/legal-consent", {
+      ...signedOut(),
+      "GET /api/legal": () => Response.json(legal),
+      "GET /api/me": () => Response.json(member(true)),
+      "POST /api/auth/sign-out": () => Response.json({}, { status: 500 }),
+    });
+    await view.findByText(/测试用运营主体/);
+    legal = { ...PUBLISHED, revision: "测试版本 1-new" };
+    await reconnect();
+    await view.findByText(/刚刚更新过，请阅读新的版本后再同意/);
+    await view.user.click(view.getByRole("button", { name: "退出登录" }));
+    await waitFor(() => expect(view.getAllByRole("alert")).toHaveLength(2));
+    expect(view.at()).toStartWith("/legal-consent");
+  });
+
+  test("在手机上同意过了，再点去确认的链接：回到来的那一页，不落到首页", async () => {
+    const view = open("/legal-consent?redirect=/settings/about", {
+      ...signedOut({}, PUBLISHED),
+      "GET /api/me": () => Response.json(member(false)),
+    });
+    await waitFor(() => expect(view.at()).toStartWith("/settings/about"));
+  });
+
   test("同一个标签页换了人：后来的人看不到前一个人的原因和记录", async () => {
     const signedOutHere = signedOut({}, PUBLISHED);
     let here = true;
@@ -822,6 +890,7 @@ describe("我的同意记录", () => {
         Response.json({ error: "坏了" }, { status: 500 }),
     });
     await view.findByText("我的同意记录", {}, { timeout: 15_000 });
+    expect(view.getByText("坏了").getAttribute("role")).toBe("alert");
     expect(view.queryByRole("button", { name: /我的同意记录/ })).toBeNull();
   }, 20_000);
 

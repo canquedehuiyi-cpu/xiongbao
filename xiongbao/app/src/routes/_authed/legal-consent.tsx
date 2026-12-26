@@ -30,13 +30,16 @@ export const Route = createFileRoute("/_authed/legal-consent")({
     );
     return back ? { redirect: back } : {};
   },
-  beforeLoad: async ({ context }) => {
+  beforeLoad: async ({ context, search }) => {
     // Asked now: a page that has been open since before the texts were published still remembers "not due".
     const user = await context.queryClient.fetchQuery({
       ...currentUserQueryOptions(),
       staleTime: 0,
     });
-    if (!user?.legalConsentDue) throw redirect({ to: "/" });
+    // Agreed meanwhile, on the phone for one: back to the page that sent this person here.
+    if (user?.legalConsentDue) return;
+    if (search.redirect) throw redirect({ href: search.redirect });
+    throw redirect({ to: "/" });
   },
   component: LegalConsentPage,
 });
@@ -53,7 +56,9 @@ function LegalConsentPage() {
   const [closing, setClosing] = useState(false);
   const revision = legal.data?.published ? legal.data.revision : undefined;
   const tick = useConsentTick(revision);
-  const failure = accept.error ?? signOut.error ?? legal.error;
+  // The line over the box already says that the texts changed; the refusal that found out says it again.
+  const failure =
+    signOut.error ?? legal.error ?? (tick.outdated ? null : accept.error);
 
   return (
     <main className="min-h-dvh bg-background">
@@ -69,8 +74,16 @@ function LegalConsentPage() {
             </p>
           ) : null}
           {again ? <p className="text-sm">{again}</p> : null}
-          <LegalConsentCheckbox tick={tick} />
-          {failure && !tick.outdated ? (
+          <LegalConsentCheckbox
+            tick={{
+              ...tick,
+              setAgreed: (next) => {
+                accept.reset();
+                tick.setAgreed(next);
+              },
+            }}
+          />
+          {failure ? (
             <p className="text-destructive text-sm" role="alert">
               {failure.message}
             </p>

@@ -682,8 +682,11 @@ test("手机上的同意带得出处：替哪个熊宝账号、哪次请求、�
     { ...sent, consentRequestId: "req 1" },
     { ...sent, agreedAt: undefined },
     { ...sent, agreedAt: "2020-01-01T08:00:00" },
+    // 没赋值的时间带上时区，格式是对的，却不是真的几点。
+    { ...sent, agreedAt: "0001-01-01T00:00:00+08:00" },
   ]) {
-    expect((await call("acceptTerms", wrong)).refused).toBe(true);
+    // 参数错误：没有 `error.code`，更不是「这边出错了，稍后再试」。
+    expect(await call("acceptTerms", wrong)).toEqual({ refused: true });
     expect(await consentsOf(id)).toEqual([]);
   }
 
@@ -713,6 +716,30 @@ test("手机上的同意带得出处：替哪个熊宝账号、哪次请求、�
   expect(kept[0]?.acceptedAt.toISOString()).toBe(first.recorded.at);
   // 数据库和这里是同一台机器的钟，留一秒的余地。
   expect(kept[0]?.acceptedAt.getTime()).toBeGreaterThan(before - 1000);
+});
+
+test("这边出错时，手机拿到的是固定的一句，不是数据库的原话；没有记下同意", async () => {
+  configureConsentGate(consent);
+  const id = newAccount();
+  await invite(id);
+  const broken = async () => {
+    throw new Error("Failed query: insert into legal_acceptances params: 某人");
+  };
+  const routes = createPhoneMcpRoutes({
+    ...phoneDeps,
+    store: { ...store, list: broken },
+    legal: { ...consent, ...TEXTS, accept: broken },
+  });
+  const call = await phoneFor(id, routes);
+  for (const [tool, args] of [
+    ["acceptTerms", tapped()],
+    ["listTasks", {}],
+  ] as const)
+    expect(await call(tool, args)).toEqual({
+      refused: true,
+      error: { code: "unavailable", message: "没有做成，请稍后再试。" },
+    });
+  expect(await consentsOf(id)).toEqual([]);
 });
 
 test("库里也守着：手机端报来的三样出处一样不能少，不是从手机来的一样也不收", async () => {
@@ -880,8 +907,11 @@ test("又要确认一次时，写明为什么；第一次的和不用确认的�
     version: VERSION,
     contentDigest: "e".repeat(64),
   });
-  expect((await consentPage(webUser, edited)).because).toContain(
-    "《用户协议》或《隐私政策》的内容改过",
+  expect((await consentPage(webUser, edited)).because).toBe(
+    "你上次同意以后，《用户协议》或《隐私政策》的内容改过，请重新确认。",
+  );
+  expect((await consentPage(phoneUser, edited)).because).toBe(
+    "熊宝手机端报来过你同意的记录，那以后《用户协议》或《隐私政策》的内容改过，请重新确认。",
   );
   await relink(phoneUser, newAccount());
   expect((await consentPage(phoneUser)).because).toContain("另一个熊宝账号");

@@ -80,6 +80,7 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 | `consent_outdated` | 交来的 `version` 不是现在这一版，`error.consent` 里是新的，重新给本人看 |
 | `consent_not_needed` | 这里没有公布协议，不用同意 |
 | `account_mismatch` | 只有 `acceptTerms` 会答：这个熊宝账号不是他现在绑定的那个，没有记下同意 |
+| `unavailable` | 这边出错了，没有做成。稍后再试，`createTask` 要用同一个 `requestId` 和同样的内容 |
 
 参数缺了或格式不对时不是这个样子：同样是 `isError: true`，内容却是一句以 `MCP error -32602` 开头的英文，不是 JSON，也没有 `error.code`。
 这是调用方写错了，记进日志去改，不要重试，也不要拿给本人看。
@@ -102,7 +103,7 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 1. `getQuota` 的 `consent` 不是 `null`，或者 `createTask` 答 `consent_required`，就给本人看一页：两份文本的链接、一个默认不勾的「我已阅读并同意」。
 2. 本人勾选并确认以后，用看到的那个 `version` 调 `acceptTerms`，再派任务。**不能替他同意，也不能预先勾好。** 不同意就不派，其他功能不受影响。
    `consentRequestId` 是手机服务端日志里这次请求的编号，最多 200 个字符，只用英文、数字和符号，不能有空格；`agreedAt` 是它那边记的
-   同意时间，ISO 8601，要写时区，例如 `2026-12-26T11:20:00+08:00`（写 `+08:00` 或 `Z`，`+0800` 不收）。**两样都要传**，缺了或格式不对当成参数错误，不记同意：没有出处的
+   同意时间，ISO 8601，要写时区，例如 `2026-12-26T11:20:00+08:00`（写 `+08:00` 或 `Z`，`+0800` 不收，2000 年以前的也不收）。**两样都要传**，缺了或格式不对当成参数错误，不记同意：没有出处的
    同意以后没法核对。答复里的 `recorded` 是这边算数的那一条，请和自己的日志一起存。已经同意过的再调一次不会多记，`recorded` 答的是以前那一条，
    `consentRequestId` 也是以前的；本人在网页上也同意过的，答的是网页上那一条，它是 `null`。
 3. 答 `consent_outdated` 时，用 `error.consent` 里新的一版重新给他看。

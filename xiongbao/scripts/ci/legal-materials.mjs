@@ -13,6 +13,7 @@ import { join } from "node:path";
 import {
   checkLegalMaterials,
   readLegalFiles,
+  TEST_ONLY,
 } from "../../shared/legal-materials.ts";
 
 export const DEFAULT_PACKAGE = join("examples", "xiongbao");
@@ -42,8 +43,13 @@ export function legalReport(tag, problems) {
 
 if (import.meta.main) {
   const [tag, directory = DEFAULT_PACKAGE] = process.argv.slice(2);
-  const { problems } = checkLegalMaterials(readLegalFiles(directory));
-  const { code, lines } = legalReport(tag, problems);
+  const { materials, problems } = checkLegalMaterials(
+    readLegalFiles(directory),
+  );
+  const { code, lines } = legalReport(
+    tag,
+    materials?.testOnly ? [TEST_ONLY] : problems,
+  );
   for (const line of lines) console.log(line);
   process.exit(code);
 }

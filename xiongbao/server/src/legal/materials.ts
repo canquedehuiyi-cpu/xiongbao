@@ -3,6 +3,7 @@ import {
   checkLegalMaterials,
   type LegalMaterials,
   readLegalFiles,
+  TEST_ONLY,
 } from "@xiongbao/shared/legal-materials";
 import { resolveTenantPackageDirectory } from "../tenant-package-path";
 
@@ -27,6 +28,7 @@ export type PublishedLegal = LegalMaterials & {
 
 export type LegalState = {
   published: PublishedLegal | null;
+  /** What is missing, or, with a test set published, that it is one. */
   problems: readonly string[];
 };
 
@@ -45,6 +47,6 @@ export function loadLegalMaterials(packageDirectory: string): LegalState {
         )
         .digest("hex"),
     },
-    problems: [],
+    problems: materials.testOnly ? [TEST_ONLY] : [],
   };
 }

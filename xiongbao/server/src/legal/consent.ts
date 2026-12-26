@@ -237,7 +237,9 @@ export function createLegalConsent(
             ? `熊宝手机端报来过你同意版本 ${last.version} 的记录，现在是版本 ${version}，请重新确认。`
             : `你以前同意的是版本 ${last.version}，现在是版本 ${version}，请重新确认。`;
         case "text":
-          return "你上次同意以后，《用户协议》或《隐私政策》的内容改过，请重新确认。";
+          return reported
+            ? "熊宝手机端报来过你同意的记录，那以后《用户协议》或《隐私政策》的内容改过，请重新确认。"
+            : "你上次同意以后，《用户协议》或《隐私政策》的内容改过，请重新确认。";
         case "account":
           return "熊宝手机端报来的同意记录，用的是另一个熊宝账号，不是你现在绑定的这个，请重新确认。";
         default:

@@ -1401,6 +1401,13 @@ await startupLifecycle.run(async (startup) => {
         missing: legal.problems,
       }),
     );
+  else if (signsPeopleIn && legal.published?.testOnly)
+    console.warn(
+      JSON.stringify({
+        type: "legal-materials-test-only",
+        note: "The published privacy policy and terms are a test set. Not for a service offered to the public.",
+      }),
+    );
   const legalConsent =
     signsPeopleIn && legal.published
       ? createLegalConsent(database, legal.published)

@@ -72,6 +72,8 @@ const FAILURES: Record<string, string> = {
   interrupted: "服务中断，任务没有做完，请重新派一次。",
 };
 const FAILED = "没有做成，请稍后再试。";
+/** 早于这一年的「同意时间」是没赋值的时间，不是真的几点。 */
+const EARLIEST_AGREED_YEAR = 2000;
 
 const digest = (value: string) => createHash("sha256").update(value).digest();
 
@@ -99,6 +101,32 @@ const consentRefusal = (
   }),
   isError: true,
 });
+
+/**
+ * 工具里没接住的错。SDK 会把错误原话当成答复，数据库出错时那是整条 SQL 和参数；这里统一答一句固定的，原因只进日志。
+ */
+function answeringFailures(server: McpServer): McpServer {
+  const register = server.registerTool.bind(server);
+  server.registerTool = (name, config, run) =>
+    register(name, config, (async (...given: unknown[]) => {
+      try {
+        return await (run as (...given: unknown[]) => unknown)(...given);
+      } catch (error) {
+        console.error(
+          JSON.stringify({
+            type: "phone-mcp-tool-error",
+            tool: name,
+            error: error instanceof Error ? error.name : "unknown",
+          }),
+        );
+        return {
+          ...answer({ error: { code: "unavailable", message: FAILED } }),
+          isError: true,
+        };
+      }
+    }) as typeof run);
+  return server;
+}
 
 const READ = { readOnlyHint: true, openWorldHint: false } as const;
 
@@ -135,7 +163,9 @@ function phoneServer(
   /** 他还要同意的那一版；同意过了、或者没公布就没有。 */
   const consentNeeded = async () =>
     legal && (await consentDue(userId)) ? legal : null;
-  const server = new McpServer({ name: "xiongbao-phone", version: "1.0.0" });
+  const server = answeringFailures(
+    new McpServer({ name: "xiongbao-phone", version: "1.0.0" }),
+  );
 
   const shown = (task: PhoneTask) => ({
     taskId: task.id,
@@ -233,7 +263,9 @@ function phoneServer(
       inputSchema: {
         version: z.string().min(1).max(300),
         consentRequestId: z.string().regex(/^[\x21-\x7e]{1,200}$/),
-        agreedAt: z.iso.datetime({ offset: true }),
+        agreedAt: z.iso
+          .datetime({ offset: true })
+          .refine((at) => new Date(at).getFullYear() >= EARLIEST_AGREED_YEAR),
       },
       annotations: {
         readOnlyHint: false,

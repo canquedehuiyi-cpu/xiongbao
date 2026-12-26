@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TEST_ONLY } from "@xiongbao/shared/legal-materials";
 import { Hono } from "hono";
 import { agreedTerms } from "../../scripts/ci/sign-up-terms.mjs";
 import { createLegalConsent } from "../src/legal/consent";
@@ -24,7 +25,7 @@ const publishedWith = (changed: Partial<typeof FICTIONAL_LEGAL> = {}) => {
     writeFileSync(join(packaged, "legal", name), text);
   const { published, problems } = loadLegalMaterials(packaged);
   if (!published) throw new Error(problems.join("；"));
-  return published;
+  return { ...published, problems };
 };
 
 describe("要同意的是哪一份", () => {
@@ -53,6 +54,16 @@ describe("要同意的是哪一份", () => {
       ),
     ).toBe(before);
   });
+});
+
+test("写着只供测试的那一份照样公布，但说明它是测试用的", () => {
+  const legal = publishedWith({
+    "legal.yaml": `test_only: true
+${FICTIONAL_LEGAL["legal.yaml"]}`,
+  });
+  expect(legal.testOnly).toBe(true);
+  expect(legal.problems).toEqual([TEST_ONLY]);
+  expect(publishedWith()).toMatchObject({ testOnly: false, problems: [] });
 });
 
 test("发版检查里的脚本拿 /api/legal 的答复去注册，服务器收", async () => {

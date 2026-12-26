@@ -19,7 +19,16 @@ import { join } from "node:path";
  * No dependencies beyond the runtime's: the release's first job runs this before anything is installed.
  */
 
+/**
+ * Said of a complete set that calls itself a test one (`test_only: true` in legal.yaml): made-up texts for
+ * trying the consent page out. A deployment publishes them; no commercial version is built with them.
+ */
+export const TEST_ONLY =
+  "这一份写着只供测试（legal.yaml 里的 test_only: true），对外提供服务以前要换成真实的";
+
 export type LegalMaterials = {
+  /** Whether `legal.yaml` calls this set a test one. */
+  testOnly: boolean;
   version: string;
   /** `YYYY-MM-DD`. */
   effectiveDate: string;
@@ -205,6 +214,9 @@ export function checkLegalMaterials(files: LegalFiles): LegalCheck {
   const optional = (...given: Parameters<typeof value>): string =>
     typeof given[0] === "number" || text(given[0]) ? value(...given) : "";
 
+  const testOnly = settings.test_only ?? false;
+  if (typeof testOnly !== "boolean")
+    problems.push("只供测试（test_only）：只能写 true 或 false，不加引号");
   const version = value(settings.version, "版本号（version）");
   const effectiveDate = value(
     settings.effective_date,
@@ -307,6 +319,7 @@ export function checkLegalMaterials(files: LegalFiles): LegalCheck {
   return {
     problems: [],
     materials: {
+      testOnly: testOnly === true,
       version,
       effectiveDate,
       operator: {
