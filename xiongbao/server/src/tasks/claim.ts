@@ -230,15 +230,17 @@ export function createBoardCards(
       });
     },
 
-    /** 断开时停下、还没人领的一张，本人复核过了：算原来的登录放的，等员工下次来领。答有没有这一张。 */
+    /** 停下、还没人领的一张，本人复核过了：算他这次登录放的，等员工下次来领。答有没有这一张。 */
     async reopen(id: string): Promise<boolean> {
+      const owner = currentTenant();
+      const signedInWith = await arrangedNow(owner);
       const rows = await database
         .update(boardCards)
-        .set({ status: "open", signedInWith: "own", accountPausedAt: null })
+        .set({ status: "open", signedInWith, accountPausedAt: null })
         .where(
           and(
             eq(boardCards.id, id),
-            eq(boardCards.ownerUserId, currentTenant()),
+            eq(boardCards.ownerUserId, owner),
             ne(boardCards.status, "claimed"),
             isNotNull(boardCards.accountPausedAt),
           ),

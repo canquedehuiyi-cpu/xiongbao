@@ -228,6 +228,40 @@ test("没接熊宝账号的部署、本来就用熊宝账号建的工作区，�
   await waitFor(() => expect(native.container.innerHTML).toBe(""));
 });
 
+test("本来就用熊宝账号建的工作区，整个账号停用过：等人领的卡列在这一节里，用熊宝登录就能恢复", async () => {
+  link = {
+    ...NONE,
+    native: true,
+    account: { userName: "小王", disabled: false, closed: false },
+  };
+  paused = {
+    items: [
+      {
+        kind: "board_card",
+        id: "card-1",
+        title: "整理发票",
+        instruction: null,
+        schedule: null,
+        intervalMinutes: null,
+        reason: "xiongbao",
+        pausedAt: new Date(Date.now() - 3_600_000).toISOString(),
+      },
+    ],
+    canResume: true,
+  };
+  const view = draw();
+  const list = within(await view.findByRole("region", { name: "暂停的任务" }));
+  expect(view.container.querySelector("#xiongbao-account")).not.toBeNull();
+  // 没有绑定要说。
+  expect(view.queryByText("绑定熊宝账号")).toBeNull();
+  answer = () => {
+    paused = { ...paused, items: [] };
+    return Response.json({ nextRunAt: null });
+  };
+  await person().click(list.getByRole("button", { name: "恢复「整理发票」" }));
+  await list.findByText("「整理发票」已恢复，等岗位上的员工来领。");
+});
+
 test("没成的原因只认自己写的那几种", async () => {
   expect(linkProblem("mismatch")).toBe("mismatch");
   for (const other of ["toString", "<b>", "", undefined, 1])

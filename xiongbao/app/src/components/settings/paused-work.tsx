@@ -1,6 +1,7 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { PageRows } from "@/components/layout/page-shell";
+import { SettingsSection } from "@/components/settings/settings-section";
 import { Button } from "@/components/ui/button";
 import {
   Item,
@@ -54,9 +55,9 @@ function resumed({ kind, title }: PausedWork, nextRunAt: string | null) {
 
 /**
  * 熊宝账号停用或注销时替本人暂停的任务：写明为什么停、原来怎么安排的，本人看过以后一件一件恢复。
- * 一件都没有就不画。
+ * 一件都没有就不画。`alone`：这个工作区本来就是用熊宝账号建的，没有绑定要说，有暂停的才画「熊宝账号」这一节。
  */
-export function PausedWorkList() {
+export function PausedWorkList({ alone = false }: { alone?: boolean }) {
   const only = useQuery(authProvidersQueryOptions()).data?.xiongbaoAccount
     ?.only;
   const { data, error } = useQuery(pausedWorkQueryOptions());
@@ -70,7 +71,7 @@ export function PausedWorkList() {
   const items = data?.items ?? [];
   const unread = data ? undefined : error?.message;
   if (items.length === 0 && !unread && !done) return null;
-  return (
+  const list = (
     <section aria-label="暂停的任务">
       <PageRows>
         <Item size="sm">
@@ -140,5 +141,12 @@ export function PausedWorkList() {
         ))}
       </PageRows>
     </section>
+  );
+  return alone ? (
+    <SettingsSection id="xiongbao-account" title="熊宝账号">
+      {list}
+    </SettingsSection>
+  ) : (
+    list
   );
 }

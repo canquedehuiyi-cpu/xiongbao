@@ -572,6 +572,25 @@ const hasOwnSignIn = (email: string | undefined): email is string =>
   Boolean(email) && !isAccountEmail(email);
 
 /**
+ * 停下的活，本人现在能不能看过以后放开：他在场，用的是原来的登录。只有熊宝账号这一种登录的人没有别的可用，整个账号
+ * 停用过再回来的，用熊宝登录在场就算。自己跑起来的活、断开时已经收回的，都不算在场。
+ */
+export async function presentToReview(
+  database: Database,
+  userId: string,
+): Promise<boolean> {
+  if (await presentWithOwn(userId)) return true;
+  const { userId: here, via, unattended, stopped } = await signInFrame();
+  return (
+    here === userId &&
+    via === "xiongbao" &&
+    !unattended &&
+    !stopped &&
+    !(await canReview(database, userId))
+  );
+}
+
+/**
  * 绑定用户的熊宝账号断开时，把不是凭原来登录安排的活都停下：例行任务、自动任务、长期目标、主动巡检和员工心跳关掉，
  * 看板上派给岗位的卡没人再领，正在跑的流程中止，排着队还没开工的作废，免得恢复以后又补上，运行记录里写明没做。配置和历史都留着，停的时间记在
  * `account_paused_at`。重复调用没有副作用：本人用原来的登录恢复的，已经是 `own`。
