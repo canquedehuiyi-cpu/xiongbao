@@ -641,6 +641,41 @@ for (const [when, answered] of [
     expect((await eventsOf(id)).at(-1)?.type).toBe("platform.tenant_suspended");
   });
 
+test("先后两次询问落在同一毫秒：照样分得出谁先问，停着的不会被放回来，也放得回来", async () => {
+  const { accountId, id } = await bearPerson();
+  await account(accountId, true);
+  const still = new Date();
+  const here = createAccountService({
+    database,
+    client,
+    createUser: () => Promise.reject(new Error("nobody new")),
+    now: () => still,
+  });
+  await here.check(accountId).catch(() => undefined);
+  // 先问的「正常」还在路上，后问的答「停用」。
+  aigc.set(accountId, false);
+  const answer = client.user;
+  let first = true;
+  client.user = async (asking) => {
+    if (!first) return answer(asking);
+    first = false;
+    const normal = await answer(asking);
+    aigc.set(accountId, true);
+    await here.check(accountId).catch(() => undefined);
+    return normal;
+  };
+  try {
+    expect(await here.check(accountId)).toBe("closed");
+  } finally {
+    client.user = answer;
+  }
+  expect(await banned(id)).toBe(true);
+  // 后来真的启用了，再问就回来，不用等下一毫秒。
+  aigc.set(accountId, false);
+  await here.check(accountId);
+  expect(await banned(id)).toBe(false);
+});
+
 test("「正常」刚记下、人还没放，后问的「停用」这时来：不能只当他本来就停着", async () => {
   const { accountId, id, connects } = await bearPerson();
   await account(accountId, true);

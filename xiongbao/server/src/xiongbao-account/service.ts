@@ -67,6 +67,15 @@ export function createAccountService(deps: {
 }) {
   const { database, client } = deps;
   const now = () => deps.now?.() ?? new Date();
+  let last = 0;
+  /**
+   * 「什么时候问的、什么时候记下的」用的钟：每次都比上次晚，同一毫秒里的两次也排得出先后。两个进程的还可能
+   * 落在同一毫秒，那时以停用为准（见 {@link settle}），下次核对再放。
+   */
+  const tick = () => {
+    last = Math.max(last + 1, now().getTime());
+    return new Date(last);
+  };
 
   const linkOf = (accountId: string) =>
     asPlatform(async () => {
@@ -116,7 +125,7 @@ export function createAccountService(deps: {
     await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
     await deps.onDisabled?.(userId);
     await audit("platform.tenant_suspended", userId);
-    await mark(userId, { disabled: true, checkedAt: now() });
+    await mark(userId, { disabled: true, checkedAt: tick() });
     // 停到一半时，迟到的「正常」可能又把人放开了（见 settle 末尾）：记下已停以后再补停一次。
     if (!(await isAccessRevoked(database, userId)))
       await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
@@ -255,7 +264,7 @@ export function createAccountService(deps: {
           link.disabled &&
           (await mark(
             link.userId,
-            { checkedAt: now() },
+            { checkedAt: tick() },
             eq(xiongbaoAccountLinks.disabled, true),
           ));
         // 人却没停着的也补停一次：以前的版本里，管理员点「恢复」会把这一方停的也放开。
@@ -264,7 +273,7 @@ export function createAccountService(deps: {
       }
       throw new AccountRefusedError("disabled");
     }
-    if (link?.disabled && link.checkedAt > asked)
+    if (link?.disabled && link.checkedAt >= asked)
       throw new AccountRefusedError("disabled");
     const userId = link?.userId ?? (await userFor(account));
     // 只留了熊宝账号登录时，绑着它的人停用名单里可能没有：记下「正常」就回来了，下面没有名单可解除，先记住。
@@ -274,10 +283,10 @@ export function createAccountService(deps: {
     const normal = (on: Pick<Database, "update">) =>
       mark(
         userId,
-        { disabled: false, userName: account.userName, checkedAt: now() },
+        { disabled: false, userName: account.userName, checkedAt: tick() },
         or(
           eq(xiongbaoAccountLinks.disabled, false),
-          lte(xiongbaoAccountLinks.checkedAt, asked),
+          lt(xiongbaoAccountLinks.checkedAt, asked),
         ),
         on,
       );
@@ -302,7 +311,7 @@ export function createAccountService(deps: {
 
   /** 重查一个已经有对应用户的账号。账号没了按停用处理。 */
   async function recheck(accountId: string): Promise<string> {
-    const asked = now();
+    const asked = tick();
     let account: AccountUser;
     try {
       account = await client.user(accountId);
@@ -321,7 +330,7 @@ export function createAccountService(deps: {
   return {
     /** 用一次性票据换本站用户 id。 */
     async enter(ticket: string): Promise<string> {
-      const asked = now();
+      const asked = tick();
       return settle(await client.exchange(ticket), asked);
     },
 

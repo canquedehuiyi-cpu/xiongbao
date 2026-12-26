@@ -185,6 +185,16 @@ describe("停用一下马上恢复", () => {
       status: "completed",
       decision: "deny",
     });
+    // 结果留着，但也办完了，不会一直显示员工还在做。
+    for (const [name, result] of [
+      ["handled", { content: "本人自己做了" }],
+      ["not-let-through", { content: "没有放行", error: "没有放行" }],
+    ] as const)
+      expect(one(work.approvals, { id: id(name) })).toMatchObject({
+        status: "completed",
+        result,
+        completedAt: expect.any(Date),
+      });
     expect(one(work.approvals, { id: id("acp-allowed") })).toMatchObject({
       status: "completed",
       result: reason,
