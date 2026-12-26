@@ -12,6 +12,7 @@
  * bought — kept here, on disk, in a file this process creates for itself. There is no password to
  * enter, no login to keep alive, and nothing a screenshot could give away.
  */
+import { dlopen } from "bun:ffi";
 import {
   existsSync,
   mkdirSync,
@@ -1648,21 +1649,33 @@ async function handleFrame(
   }
 }
 
-/** Not SIGHUP where it was turned off before the start (`nohup`): answering it would turn it on again. */
+/** Whether a closed terminal does not matter: SIGHUP was turned off before the start, as `nohup` does. */
+function hangupIgnored(): boolean {
+  if (process.platform === "linux") {
+    // A hexadecimal mask, the first signal, SIGHUP, last.
+    const mask = /^SigIgn:\s*[0-9a-f]*([0-9a-f])$/m.exec(
+      readFileSync("/proc/self/status", "utf8"),
+    )?.[1];
+    return mask !== undefined && (Number.parseInt(mask, 16) & 1) === 1;
+  }
+  try {
+    const system = dlopen("/usr/lib/libSystem.B.dylib", {
+      sigaction: { args: ["i32", "ptr", "ptr"], returns: "i32" },
+    });
+    // What is in force comes back in a `struct sigaction`: the handler first, and SIG_IGN is 1.
+    const inForce = new BigUint64Array(4);
+    const answer = system.symbols.sigaction(1, null, inForce);
+    system.close();
+    return answer === 0 && inForce[0] === 1n;
+  } catch {
+    // Not known is not ignored: then nothing this one started outlives it.
+    return false;
+  }
+}
+
+/** Not SIGHUP where it is ignored: answering it would turn it on again. */
 function stopSignals(): NodeJS.Signals[] {
   if (process.platform === "win32") return ["SIGINT", "SIGTERM"];
-  // Both write the ignored signals as a hexadecimal mask, the first signal, SIGHUP, last. What cannot
-  // be read counts as not ignored: then nothing this one started outlives it.
-  const hangupIgnored = () => {
-    const said =
-      process.platform === "linux"
-        ? /^SigIgn:(.*)$/m.exec(readFileSync("/proc/self/status", "utf8"))?.[1]
-        : Bun.spawnSync(["/bin/ps", "-o", "ignored=", "-p", `${process.pid}`], {
-            stderr: "ignore",
-          }).stdout.toString();
-    const last = /^\s*[0-9a-f]*([0-9a-f])\s*$/i.exec(said ?? "")?.[1];
-    return last !== undefined && (Number.parseInt(last, 16) & 1) === 1;
-  };
   return [
     "SIGINT",
     "SIGTERM",

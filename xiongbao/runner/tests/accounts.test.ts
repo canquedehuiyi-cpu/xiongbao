@@ -3,7 +3,7 @@
  * hard to stop: a process that ends in the middle, a file that is in use, a clock that was changed.
  * `account-switch.test.ts` has the runner itself do it.
  */
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, setSystemTime, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
@@ -34,7 +34,14 @@ import { createActionJournal } from "../src/journal";
 import { createRootRegistry } from "../src/roots";
 
 const scratch = mkdtempSync(join(tmpdir(), "accounts-"));
-afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+afterAll(() => {
+  try {
+    rmSync(scratch, { recursive: true, force: true });
+  } catch (error) {
+    // Whoever took over here lets go when this process ends, and Windows removes nothing before that.
+    if (process.platform !== "win32") throw error;
+  }
+});
 
 const SERVER = "https://bot.example.com";
 
@@ -238,6 +245,7 @@ test("a process that ends at any point of a switch: whoever the token is for get
 test("a file in use: the switch does not happen, nothing has moved, and it works once the file is free", () => {
   const pc = shared();
   const busy = createAccounts(pc.places, {
+    patienceMs: 0,
     rename: (from, to) => {
       if (String(from).endsWith("runner-roots.json"))
         throw Object.assign(new Error("in use"), { code: "EBUSY" });
@@ -286,6 +294,7 @@ test("asked beforehand whether a switch can be done: moves nothing, and says so 
   expect(pc.open()).toEqual(allOf("乙"));
   expect(pc.settle("token-yi")).not.toBeNull();
   const busy = createAccounts(pc.places, {
+    patienceMs: 0,
     rename: (from, to) => {
       if (String(from).endsWith("runner-workspace"))
         throw Object.assign(new Error("in use"), { code: "EBUSY" });
@@ -509,6 +518,7 @@ test("what cannot be looked at for a moment does not decide whose it is", async 
     "",
   );
   const blind = createAccounts(pc.places, {
+    patienceMs: 0,
     read: (file) => {
       if (file.endsWith("runner-roots.json"))
         throw Object.assign(new Error("in use"), { code: "EBUSY" });
@@ -689,6 +699,63 @@ test("a server that did not name the account for a while: what was chosen again 
   expect(pc.open().folders).toBe("");
 });
 
+test("which of an account's things are the latest does not hang on the clock of the computer", () => {
+  const day = 24 * 60 * 60 * 1000;
+  // It stands still, or was set back, between one connection and the next.
+  for (const step of [0, -day])
+    try {
+      let now = Date.now();
+      const tick = () => {
+        now += step;
+        setSystemTime(new Date(now));
+      };
+      tick();
+      const pc = shared();
+      tick();
+      const between = pc.connect("token-yi-2", undefined);
+      pc.fill("新");
+      pc.accounts.choseAgain(between.id, "folders");
+      pc.accounts.named(between.id, "yi");
+      createRootRegistry({ dataDir: pc.dataDir }).remove("新");
+      tick();
+      pc.connect("token-jia-2", "jia");
+      tick();
+      pc.connect("token-yi-3", "yi");
+      // What 乙 had long ago was replaced since, and that was taken back.
+      expect(pc.open().folders, String(step)).toBe("");
+      expect(pc.open().apps, String(step)).toBe("新");
+    } finally {
+      setSystemTime();
+    }
+});
+
+test("a server that did not name the account twice: what was chosen again after the first time stays replaced", async () => {
+  // By way of somebody else, or on the next start.
+  for (const way of ["connected", "started"]) {
+    const pc = shared();
+    const first = pc.connect("token-yi-2", undefined);
+    pc.fill("新");
+    pc.accounts.choseAgain(first.id, "folders");
+    pc.accounts.named(first.id, "yi");
+    // Taken back, all of it.
+    createRootRegistry({ dataDir: pc.dataDir }).remove("新");
+    createAppRegistry({ dataDir: pc.dataDir }).remove("新");
+    for (const folder of ["runner-workspace", "runner-projects"])
+      rmSync(join(pc.dataDir, folder), { recursive: true });
+    rmSync(pc.places.profileRoot, { recursive: true });
+    const second = pc.connect("token-yi-3", undefined);
+    pc.accounts.named(second.id, "yi");
+    if (way === "connected") {
+      pc.connect("token-jia-2", "jia");
+      pc.connect("token-yi-4", "yi");
+    } else {
+      await pc.accounts.takeOver();
+      pc.settle("token-yi-3");
+    }
+    expect(pc.open().folders, way).toBe("");
+  }
+});
+
 test("a server that did not name the account for a while: what is empty never stands in for what the account has", async () => {
   // The order in which a folder lists the boxes is not ours to choose.
   for (let round = 0; round < 12; round++) {
@@ -720,10 +787,11 @@ test("nothing changes hands while a runner still works here, whatever its versio
   expect(() => next.command(false)).toThrow("请稍等一会儿再试");
   pc.written("token-yi");
   expect(running.askedToLeave()).toBe(false);
-  const taken = next.takeOver();
+  // Caught here: Bun's `rejects` never comes back on Windows for what had begun before.
+  const taken = next.takeOver().catch(String);
   await Bun.sleep(150);
   expect(running.askedToLeave()).toBe(true);
-  await expect(taken).rejects.toThrow("还有另一个设备端在运行");
+  expect(await taken).toContain("还有另一个设备端在运行");
   // Nothing is left behind that would end a runner started later.
   expect(running.askedToLeave()).toBe(false);
 

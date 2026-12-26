@@ -454,13 +454,6 @@ export function createAccounts(
       throw error;
     }
   };
-  const fresh = (pairings: string[], server: string | null): Note => ({
-    id: randomUUID(),
-    server,
-    account: null,
-    pairings,
-    connectedAt: new Date().toISOString(),
-  });
   const boxNames = (): string[] => {
     try {
       return readdirSync(boxes).filter((name) => BOX.test(name));
@@ -469,6 +462,28 @@ export function createAccounts(
       throw error;
     }
   };
+  /** Later than every connection known here: the last one stays the last, whatever the clock was set to. */
+  const connectedNow = (): string => {
+    let now = Date.now();
+    for (const file of [
+      noteFile,
+      ...boxNames().map((box) => join(boxes, box, ACCOUNT_FILE)),
+    ])
+      try {
+        const before = Date.parse(readNote(file)?.connectedAt ?? "");
+        if (before >= now) now = before + 1;
+      } catch {
+        // Whoever needs what it says finds out.
+      }
+    return new Date(now).toISOString();
+  };
+  const fresh = (pairings: string[], server: string | null): Note => ({
+    id: randomUUID(),
+    server,
+    account: null,
+    pairings,
+    connectedAt: connectedNow(),
+  });
   /** The accounts that are not connected, the one that was last connected first. */
   const boxed = (): Note[] =>
     boxNames()
@@ -496,16 +511,21 @@ export function createAccounts(
     );
   const isNothing = (held: Held) => !held.folders && !held.apps && !held.files;
 
-  /** Whether this box still holds something that was not chosen again since, as `latest` tells. */
-  const isMissed = (box: string, latest: Note) =>
-    !latest.chosen?.folders.includes(box) &&
-    !latest.chosen?.apps.includes(box) &&
-    !isNothing(lyingIn(box));
+  /** Which of an account's boxes still holds something that was not chosen again since, in any of them. */
+  const missed = (own: Note[]): Note | undefined =>
+    own.find(
+      ({ id }) =>
+        !own.some(
+          ({ chosen }) =>
+            chosen?.folders.includes(id) || chosen?.apps.includes(id),
+        ) && !isNothing(lyingIn(id)),
+    );
   /** An account's box. It has more than one if the server did not name it for a while ({@link reunite}). */
   const boxOf = (theirs: (note: Note) => boolean): Note | undefined => {
-    const [latest, ...before] = boxed().filter(theirs);
+    const own = boxed().filter(theirs);
+    const [latest] = own;
     if (!latest || !isNothing(lyingIn(latest.id))) return latest;
-    return before.find((note) => isMissed(note.id, latest)) ?? latest;
+    return missed(own) ?? latest;
   };
 
   /** The boxes of {@link Held} for this account. */
@@ -697,17 +717,18 @@ export function createAccounts(
   const reunite = (here: Note): Note => {
     if (here.account === null || !isNothing(lying(places.dataDir, openPaths)))
       return here;
-    const before = boxed().find(
-      (note) =>
-        note.account === here.account &&
-        note.server === here.server &&
-        isMissed(note.id, here),
-    );
+    const before = missed([
+      here,
+      ...boxed().filter(
+        ({ account, server }) =>
+          account === here.account && server === here.server,
+      ),
+    ]);
     if (!before) return here;
     const next: Note = {
       ...before,
       pairings: [...before.pairings, ...here.pairings].slice(-PAIRINGS_KEPT),
-      connectedAt: here.connectedAt,
+      connectedAt: connectedNow(),
     };
     replace(here, next);
     return next;
@@ -799,7 +820,7 @@ export function createAccounts(
         ...(own ?? fresh([], server)),
         server,
         account: paired.account ?? null,
-        connectedAt: new Date().toISOString(),
+        connectedAt: connectedNow(),
       };
       note.pairings = [...note.pairings, hashOf(paired.token)].slice(
         -PAIRINGS_KEPT,

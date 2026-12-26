@@ -809,6 +809,13 @@ test("a server that does not say whose computer it is: every pairing starts empt
   pc.server.learnsNames();
   // Told on the next connection, without pairing.
   await pc.start("jia");
+  // Written down once the server answered, and on Windows a stop does not wait for that.
+  await until(
+    "the runner wrote down whose computer it is",
+    () =>
+      JSON.parse(readFileSync(join(pc.data, "runner-account.json"), "utf8"))
+        .account === "id-jia",
+  );
   expect(pc.told("jia").folders).toEqual(["再加一次"]);
   await pc.pair("yi");
   expect(pc.told("yi")).toEqual(NOTHING);
