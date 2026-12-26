@@ -1495,7 +1495,7 @@ INSERT INTO accounts (id, account_id, provider_id, user_id, issuer) VALUES ('${r
   same(
     "剩下的是最后一位进得来的管理员，不能注销自己",
     [
-      /唯一的管理员/.test((await refusal(stays)) ?? ""),
+      /唯一还能登录的管理员/.test((await refusal(stays)) ?? ""),
       await leave(stays),
       await who(stays.open),
     ],
