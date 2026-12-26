@@ -48,6 +48,7 @@ import {
 import {
   type DesktopSessionCache,
   type DesktopSessionStatus,
+  type DesktopStopHeard,
   desktopSessionKey,
   desktopSessionMintedAt,
   desktopTaskOf,
@@ -307,14 +308,21 @@ function withoutToken(error: unknown, token: string): unknown {
  * Only for the re-check or run of that very approval, asked inside a session (the gate still
  * compares the whole action), and only when the device says the session was stopped by the person,
  * ran out or was cut off before they decided. A request a standing rule answered was decided while the
- * session was on, so it never qualifies. `heardAt` is when the device's answer arrived, so the time
- * on the way makes an end look later than it was, never earlier.
+ * session was on, so it never qualifies.
+ *
+ * WHEN IT ENDED is only known as "not later than". Two times bound it, and either will do. The device's
+ * own notice of the stop got here at `told.heardAt`: it is sent the moment the owner stops, so this is
+ * the close one. Or the answer to this question arrived at `heardAt` saying how long ago it was, and
+ * every moment that answer took makes the end look that much later. The notice counts only for the very
+ * stop the device reports now (same way, same time by its own clock): after a newer stop whose notice is
+ * still on its way, the last one heard of is an older one and says nothing.
  */
 function reopens(
   toolName: string,
   action: DesktopWriteAction,
   ended: DesktopSessionStatus["ended"],
   heardAt: number,
+  told: DesktopStopHeard | undefined,
 ): boolean {
   const bound = approvedActionUnderway();
   const decision = approvedDecisionUnderway();
@@ -328,16 +336,24 @@ function reopens(
   )
     return false;
   if (!isRecord(ended)) return false;
-  const { reason, agoMs } = ended;
-  return (
-    typeof reason === "string" &&
-    (reason === "expired" ||
+  const { reason, at, agoMs } = ended;
+  if (
+    typeof reason !== "string" ||
+    !(
+      reason === "expired" ||
       reason === "disconnected" ||
-      STOP_METHODS.has(reason)) &&
-    typeof agoMs === "number" &&
-    agoMs >= 0 &&
-    heardAt - agoMs <= decision.decidedAt.getTime()
+      STOP_METHODS.has(reason)
+    ) ||
+    typeof agoMs !== "number" ||
+    !(agoMs >= 0)
+  )
+    return false;
+  const thisStop = told?.reason === reason && told.at === at;
+  const endedBy = Math.min(
+    heardAt - agoMs,
+    thisStop ? told.heardAt : Number.POSITIVE_INFINITY,
   );
+  return endedBy <= decision.decidedAt.getTime();
 }
 
 export function createDesktopWriteGate(deps: {
@@ -599,7 +615,14 @@ export function createDesktopWriteGate(deps: {
       if (mine) opening.set(openingKey, mine);
       const session = current;
       const reopening =
-        !session && reopens(toolName, input.action, status.ended, heardAt);
+        !session &&
+        reopens(
+          toolName,
+          input.action,
+          status.ended,
+          heardAt,
+          deps.sessions.lastStop(key),
+        );
 
       // 4. Decided, recorded and, with no session, asked about (the session floor).
       try {
@@ -719,8 +742,9 @@ function untilAborted<T>(
 
 /**
  * A heartbeat's `desktopStopped` (the owner stopped a session on the device): this replica forgets
- * the session and the trail gets one refusal row naming how it was stopped. Wired to the runner
- * socket's `onDesktopStopped`. Other replicas learn it from the device on their next write.
+ * the session, keeps when the notice came (`reopens` above), and the trail gets one refusal row naming
+ * how it was stopped. Wired to the runner socket's `onDesktopStopped`. Other replicas learn it from the
+ * device on their next write.
  *
  * The row is filed in the machine owner's tenant (G01): `target.tenantId` comes from the runner's
  * credential, the identity layer, never from the frame. The person the frame names is recorded only
@@ -729,9 +753,16 @@ function untilAborted<T>(
 export function createDesktopStoppedHandler(deps: {
   sessions: DesktopSessionCache;
   auditStore: AuditStore;
-}): (target: DispatchTarget, info: DesktopStoppedInfo) => Promise<void> {
-  return async (target, info) => {
-    deps.sessions.drop(desktopSessionKey(target, info.botId, info.actorId));
+}): (
+  target: DispatchTarget,
+  info: DesktopStoppedInfo,
+  heardAt: number,
+) => Promise<void> {
+  return async (target, info, heardAt) => {
+    const key = desktopSessionKey(target, info.botId, info.actorId);
+    deps.sessions.drop(key);
+    if (info.at !== undefined)
+      deps.sessions.stopped(key, { reason: info.reason, at: info.at, heardAt });
     await recordPersonAuditEvent(deps.auditStore, target.tenantId, {
       eventType: "computer.action_refused",
       targetType: "computer",
