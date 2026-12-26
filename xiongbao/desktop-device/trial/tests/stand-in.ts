@@ -10,7 +10,9 @@
  * the connected runner one frame and answers with the runner's frames for it; `GET /__seen` is the list.
  * `POST /__as/<id>` has another account signed in from then on. As on the real server, every pairing gets
  * a token nobody had before and ends the account's earlier one, another account's stays when this one
- * pairs the same computer, and the runner is told whose computer it is.
+ * pairs the same computer, and the runner is told whose computer it is. A computer that can only go on as
+ * the account it has is refused to another one, without a pairing. `POST /__lose` has the next pairing
+ * done and its answer lost on the way, as something between here and the computer can.
  */
 import type { Server, ServerWebSocket } from "bun";
 
@@ -38,7 +40,9 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
   let account = ACCOUNT;
   /** Each account's token. The first one is there from the start, for a runner that was paired before. */
   const tokens = new Map([[ACCOUNT.id, TOKEN]]);
+  /** The pairings so far. */
   let minted = 0;
+  let losesAnswer = false;
   /** By account, the computer it paired. */
   const paired = new Map<string, string | undefined>();
   let waiting: { of: (frame: Frame) => boolean; tell: () => void } | undefined;
@@ -116,15 +120,23 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
             code?: string;
             deviceId?: string;
             keepsAccountsApart?: boolean;
+            openAccount?: string | null;
+            onlyOpenAccount?: boolean;
           };
           if (body.keepsAccountsApart !== true)
             return json({ error: "It would mix two accounts' files." }, 409);
           if (body.code !== CODE)
             return json({ error: "The code is wrong." }, 400);
+          if (body.onlyOpenAccount && body.openAccount !== account.id)
+            return json({ error: "Another one's.", otherAccount: true }, 409);
           paired.set(account.id, body.deviceId);
           minted += 1;
           const token = `${TOKEN}-${minted}`;
           tokens.set(account.id, token);
+          if (losesAnswer) {
+            losesAnswer = false;
+            return new Response("Bad gateway", { status: 502 });
+          }
           return json({ token, account: account.id });
         }
         case "GET /api/runner/ws": {
@@ -139,7 +151,7 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
         case "GET /__seen":
           return json({
             ...{ seen, frames, connected: runner !== undefined },
-            as: runner?.data.of,
+            ...{ as: runner?.data.of, pairings: minted },
           });
         case "POST /__ask": {
           const { frame, count } = (await request.json()) as {
@@ -148,6 +160,9 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
           };
           return json(await ask(frame, count));
         }
+        case "POST /__lose":
+          losesAnswer = true;
+          return json({});
         case "POST /__as/u1":
         case "POST /__as/u2":
           account = url.pathname === "/__as/u1" ? ACCOUNT : OTHER;

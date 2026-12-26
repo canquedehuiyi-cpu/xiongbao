@@ -189,6 +189,8 @@ export function deployment(
     scim?: boolean;
     /** SCIM_SIGN_IN_PROVIDER. Unset, no sign-in is the directory's. */
     signInProvider?: string;
+    /** SCIM_CONNECTION_ID. */
+    connectionId?: string;
     okta?: boolean;
     microsoft?: string;
     initialAdminEmails?: string[];
@@ -203,6 +205,8 @@ export function deployment(
   if (options.scim !== false) process.env.SCIM_BEARER_TOKEN = token;
   if (options.signInProvider)
     process.env.SCIM_SIGN_IN_PROVIDER = options.signInProvider;
+  if (options.connectionId)
+    process.env.SCIM_CONNECTION_ID = options.connectionId;
   const revoked = async (email: string) => {
     const rows = await database
       .select({ email: revokedAccess.email })

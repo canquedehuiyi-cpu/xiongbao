@@ -405,14 +405,20 @@ function catchUp(
   };
 }
 
-/** The plugin's options, and the one that goes with it. Undefined when SCIM is not configured. */
+/** The plugin's options, and the two that go with it. Undefined when SCIM is not configured. */
 export function scimOptions(
   deps: ScimDeps & {
     /** What administrators have settled about the people nothing here recognises. */
     claims: Pick<DirectoryClaims, "ask" | "proves" | "returns" | "settled">;
   },
   env: Record<string, string | undefined> = process.env,
-): { options: SCIMOptions; catchUp: BetterAuthPlugin } | undefined {
+):
+  | {
+      options: SCIMOptions;
+      catchUp: BetterAuthPlugin;
+      recorder: BetterAuthPlugin;
+    }
+  | undefined {
   const token = env.SCIM_BEARER_TOKEN?.trim();
   if (!token) return undefined;
   const next = env.SCIM_BEARER_TOKEN_NEXT?.trim();
@@ -502,7 +508,11 @@ export function scimOptions(
     },
     compatibility: { microsoftEntra: { acceptLegacyGroupSchema: true } },
   };
-  return { options, catchUp: catchUp(deps, connectionId, takeover) };
+  return {
+    options,
+    catchUp: catchUp(deps, connectionId, takeover),
+    recorder: takeover.recorder,
+  };
 }
 
 /**
