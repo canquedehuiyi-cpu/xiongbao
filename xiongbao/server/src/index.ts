@@ -263,6 +263,7 @@ import {
   offerChannelsAwaitingSummary,
   summariseClaimedChannels,
 } from "./channels/summary";
+import { createTakenCheck, createTakenRoutes } from "./channels/taken";
 import { createThreadIdentity } from "./channels/thread-identity";
 import { createChannelTitler } from "./channels/titler";
 import { headlessComponentCatalog } from "./components/headless";
@@ -7770,6 +7771,25 @@ await startupLifecycle.run(async (startup) => {
     "/api/channels",
     createNextStepRoutes(
       nextSteps,
+      config.singleUser
+        ? createDevRequireUser(config.singleUserAccess)
+        : createRequireUser(auth as AuthService, roleRepository),
+    ),
+  );
+
+  /*
+   * `POST /api/channels/:channelId/taken`: whether messages a page never heard back about got here. Asked
+   * before the page offers to send one again, so nothing is done twice.
+   */
+  app.route(
+    "/api/channels",
+    createTakenRoutes(
+      createTakenCheck({
+        database,
+        channel: (actor, channelId) => channelStore.get(actor, channelId),
+        took: (threadId, ids, since) =>
+          localThreadRunner.tookMessages(threadId, ids, since),
+      }),
       config.singleUser
         ? createDevRequireUser(config.singleUserAccess)
         : createRequireUser(auth as AuthService, roleRepository),

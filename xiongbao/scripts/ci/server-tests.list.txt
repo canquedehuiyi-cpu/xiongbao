@@ -582,6 +582,7 @@ tests/memory-store.integration.test.ts
 tests/memory-unconfirmed.test.ts
 tests/memory.test.ts
 tests/merge-deliverables.test.ts
+tests/message-taken.integration.test.ts
 tests/migrate-teardown.test.ts
 tests/migration-baseline.test.ts
 tests/migration-journal.test.ts

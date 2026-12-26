@@ -36,6 +36,8 @@ import {
   localRunPlan,
   takeLocalRunTicket,
 } from "../approvals/continuation-target-local";
+import { attachmentIdsIn } from "../channels/attachment-parts";
+import { markAttachmentsSent } from "../channels/attachments";
 import {
   parkedNote,
   waitsAtComputer,
@@ -1948,9 +1950,12 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               }),
             )
             .catch((error) => console.error("task projection failed", error));
+        // Nothing of it is kept here: whoever sent it hears whether anything was done, and holds on to it.
         if (cutOff)
           return new Observable<BaseEvent>((subscriber) =>
-            subscriber.error(new ThreadUnavailableError(QUEUED_CUT_REASON)),
+            subscriber.error(
+              new ThreadUnavailableError(arriving.told ?? QUEUED_CUT_REASON),
+            ),
           );
         return standBack(threadId, runId, arriving);
       }
@@ -1966,8 +1971,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         endsWhenGivenUp(request.agent, held.givenUp);
       }
       const asStopped = stopperOf(arriving);
-      if (neverBegins(arriving))
+      if (neverBegins(arriving)) {
         neverRuns(request.agent, request.input, arriving.told);
+        void this.keepItsFiles(tenant, request.input);
+      }
       const watch = watchForStop(request.agent, runId, events);
       // Running from here, as the store counts it; `finally` covers a `run` that throws instead.
       let started: Observable<BaseEvent>;
@@ -2517,6 +2524,82 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     }
     if (!isTenantFramed()) return false;
     return this.isRemotelyRunning(request.threadId);
+  }
+
+  /**
+   * Which of a person's messages reached a turn of their thread: asked by a page that never heard back
+   * (`channels/taken.ts`). `since` is when the oldest was sent, by the page's clock.
+   *
+   * Read from what every turn records first, the messages it was given, so a turn that broke off, was
+   * stopped or never began ({@link neverRuns}) answers as one that ended well does. A turn with a row and
+   * no such record is one whose process went down in its first seconds: what it was given is not known.
+   */
+  async tookMessages(
+    threadId: string,
+    ids: readonly string[],
+    since: number,
+  ): Promise<{ running: boolean; taken: string[]; unclear: boolean }> {
+    const running = await this.isRunning({ threadId });
+    await whenThreadPersisted(threadId);
+    // Both columns hold their JSON as a string (the driver writes it so), or as itself.
+    const event = sql`(${threadRunEvents.event} #>> '{}')::jsonb`;
+    const given = sql<string>`jsonb_path_query(${event}, '$.input.messages[*].id') #>> '{}'`;
+    const kept = sql<string>`jsonb_path_query((${threads.messagesSnapshot} #>> '{}')::jsonb, '$[*].id') #>> '{}'`;
+    const started = and(
+      eq(threadRunEvents.threadId, threadId),
+      // The first thing a turn records, with room for a note written ahead of it.
+      lt(threadRunEvents.seq, 4),
+      sql`${event} ->> 'type' = ${EventType.RUN_STARTED}`,
+    );
+    const [inRuns, inThread, [lost]] = await Promise.all([
+      this.database.select({ id: given }).from(threadRunEvents).where(started),
+      this.database
+        .select({ id: kept })
+        .from(threads)
+        .where(eq(threads.id, threadId)),
+      this.database
+        .select({ id: threadRuns.id })
+        .from(threadRuns)
+        .where(
+          and(
+            eq(threadRuns.threadId, threadId),
+            // The page's clock is not this one.
+            gt(threadRuns.createdAt, new Date(since - 10 * 60_000)),
+            sql`${threadRuns.id} not like 'ap-local-%'`,
+            sql`not exists (${this.database
+              .select({ one: sql`1` })
+              .from(threadRunEvents)
+              .where(and(started, eq(threadRunEvents.runId, threadRuns.id)))})`,
+          ),
+        )
+        .limit(1),
+    ]);
+    const seen = new Set([...inRuns, ...inThread].map(({ id }) => id));
+    return {
+      running,
+      taken: ids.filter((id) => seen.has(id)),
+      // One that is running has written nothing yet: it will have by the next time it is asked.
+      unclear: !running && lost !== undefined,
+    };
+  }
+
+  /**
+   * The files of a message whose turn ended before it began. The message stays in the thread, and nobody
+   * asked its agent, which is where files are otherwise marked as sent: unmarked, the sweep takes them a day
+   * later (`scripts/cull-staged-attachments.ts`) from under a message that still shows them.
+   */
+  private async keepItsFiles(
+    tenant: string,
+    { threadId, messages }: AgentRunnerRunRequest["input"],
+  ): Promise<void> {
+    const last = messages.at(-1);
+    const ids = last?.role === "user" ? attachmentIdsIn(last.content) : [];
+    if (ids.length === 0) return;
+    await runAsTenant(tenant, () =>
+      markAttachmentsSent(this.database, { actorId: tenant, threadId }, ids),
+    ).catch((error) =>
+      console.error("files of an unstarted turn not kept", loggable(error)),
+    );
   }
 
   /**

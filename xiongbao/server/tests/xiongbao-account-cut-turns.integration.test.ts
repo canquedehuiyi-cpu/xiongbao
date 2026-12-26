@@ -476,7 +476,8 @@ test("同一段对话里另一轮断开时被停下、还在收尾，又发来�
     },
     `thread-${first.runId}`,
   );
-  expect([second.ran, second.refused]).toEqual([false, QUEUED_CUT_REASON]);
+  // 那句话没有留下，由页面替他留着；说的也是「没有交给员工」，不是「没有做完」。
+  expect([second.ran, second.refused]).toEqual([false, NOT_STARTED_CUT_REASON]);
   first.agent.finish();
   await first.ended;
   await whenRunPersisted(first.runId);
@@ -495,7 +496,7 @@ test("同一段对话里凭邮箱登录交代的正在做，又凭熊宝发了�
     `thread-${first.runId}`,
   );
   expect(second.ran).toBe(false);
-  expect(second.refused).toBe(QUEUED_CUT_REASON);
+  expect(second.refused).toBe(NOT_STARTED_CUT_REASON);
   first.agent.finish();
   expect(await first.ended).toBe("我先看看");
 });
