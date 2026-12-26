@@ -589,6 +589,55 @@ try {
     Say 'INFO 审计：网页用实时通话时，网页组件开的端口和问过路的地址（只问走哪块网卡，不发数据）：'
     @($deeds.Listening) + @($deeds.Udp) + @($deeds.Connections -notmatch $loopback) | ForEach-Object { Say "       $_" }
 
+    # PROBE: what the web component asks of the account's start-at-login key, and whether a switch stops it.
+    try {
+        $library = (Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue | Select-Object -First 1).Path
+        $library = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application\*\msedge.dll" | Select-Object -Last 1 -ExpandProperty FullName
+        $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($library))
+        $features = @([regex]::Matches($text, '(?<=\0)[A-Za-z][A-Za-z0-9]{0,60}?(StartupBoost|AutoLaunch|LaunchOnStartup|LaunchOnLogin|LaunchAtLogin|BackgroundMode|StartupLaunch|AutoStart)[A-Za-z0-9]{0,60}(?=\0)') | ForEach-Object Value | Sort-Object -Unique)
+        $switches = @([regex]::Matches($text, '(?<=\0)[a-z][a-z-]{0,60}?(startup-boost|auto-launch|launch-on|background-mode|autostart|win-session-start)[a-z-]{0,60}(?=\0)') | ForEach-Object Value | Sort-Object -Unique)
+        $text = $null
+        Write-Host "PROBE features: $($features -join ' ')"
+        Write-Host "PROBE switches: $($switches -join ' ')"
+        $tries = [ordered]@{
+            plain    = ''
+            mode     = '--disable-background-mode'
+            features = "--disable-features=$(@($features | Where-Object Length -lt 60) -join ',')"
+            network  = '--disable-background-networking --disable-component-update --disable-sync'
+        }
+        foreach ($name in $tries.Keys) {
+            $etl = Join-Path ([IO.Path]::GetTempPath()) "trial-keys-$name.etl"
+            & logman start trial-keys -p Microsoft-Windows-Kernel-Registry 0xB411 5 -o $etl -ets -bs 1024 -nb 64 256 | Select-Object -First 1 | Write-Host
+            $from = Get-Date
+            $last = [Ordinary]::Open($trial, @{ WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $tries[$name] })
+            $null = Wait-Until 45 { Get-WebViews $folder }
+            Start-Sleep -Seconds 20
+            $main = Get-WebViews $folder | Where-Object CommandLine -notmatch ' --type=' | Select-Object -First 1
+            Write-Host "PROBE $name command: $("$($main.CommandLine)" -replace '^.*--user-data-dir="[^"]*"')"
+            Get-Process -Name 'xiongbao-trial', 'xiongbao-trial-runner' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            $null = Wait-Until 20 { -not (Get-Ids 'xiongbao-trial') -and -not (Get-WebViews $folder) }
+            & logman stop trial-keys -ets | Out-Null
+            $found = Get-Deeds 'xiongbao-trial.exe' $last.Id $from
+            Write-Host "PROBE $name objects: $($found.Objects -join ' | ')"
+            $keys = [Collections.Generic.HashSet[string]]::new()
+            $count = 0
+            Get-WinEvent -Path $etl -Oldest -FilterXPath "*[System[Execution[@ProcessID=$($main.ProcessId)]]]" -ErrorAction SilentlyContinue | ForEach-Object {
+                $count++
+                $values = @($_.Properties | ForEach-Object { "$($_.Value)" })
+                if ($values -match 'CurrentVersion\\Run$') {
+                    $xml = ([xml]$_.ToXml()).Event.EventData.Data
+                    $null = $keys.Add(($xml | Where-Object Name -eq 'KeyObject').'#text')
+                    Write-Host "PROBE $name $($_.Id) $(($xml | ForEach-Object { "$($_.Name)=$($_.'#text')" }) -join ' ')"
+                } elseif ($keys.Count -and $_.Id -notin 1, 2) {
+                    $xml = ([xml]$_.ToXml()).Event.EventData.Data
+                    if ($keys.Contains(($xml | Where-Object Name -eq 'KeyObject').'#text')) { Write-Host "PROBE $name $($_.Id) $(($xml | ForEach-Object { "$($_.Name)=$($_.'#text')" }) -join ' ')" }
+                    if ($_.Id -eq 13) { $null = $keys.Remove(($xml | Where-Object Name -eq 'KeyObject').'#text') }
+                }
+            }
+            Write-Host "PROBE $name events: $count"
+        }
+    } catch { Write-Host "PROBE failed: $_ $($_.ScriptStackTrace)" }
+
     # Opened from inside the zip, Explorer unpacks that one file somewhere of its own.
     $alone = Join-Path ([IO.Path]::GetTempPath()) 'trial-alone'
     New-Item -ItemType Directory -Path $alone | Out-Null
