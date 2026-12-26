@@ -33,6 +33,7 @@ import {
 } from "../db/schema";
 import { boardCards } from "../db/schema/board-cards";
 import { taskArchives } from "../db/schema/task-archives";
+import { REASSIGN_SIGN_IN_AGAIN } from "../xiongbao-account/sign-in";
 import type { CardTurns } from "./card-turns";
 import { createDelivery, type Delivery, stageOf } from "./delivery";
 import { DEFAULT_TIME_ZONE, DELIVERY_EVENTS } from "./delivery-tools";
@@ -1016,7 +1017,7 @@ export function createTaskRoutes(
                 : moved.why === "waiting_on_you"
                   ? "这件活在等你处理（审批或提问），处理完再换人。"
                   : moved.why === "account_cut"
-                    ? "熊宝账号已停用或注销，请退出后用原来的登录再来换人。"
+                    ? REASSIGN_SIGN_IN_AGAIN
                     : "这件活不在跟或已经结束。",
         },
         409,
