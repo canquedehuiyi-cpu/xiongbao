@@ -358,6 +358,25 @@ async function comesBack(
     ),
   ).toBe(true);
 }
+/** A step of the run its person approved, and which was done. */
+async function carriedOut(runId: string) {
+  const approvalId = randomUUID();
+  await runAsTenant(ownerId, () =>
+    database.insert(approvalRequests).values({
+      id: approvalId,
+      ownerUserId: ownerId,
+      runId,
+      toolCallId: `call-${runId}`,
+      actionDigest: approvalId,
+      action: { threadId, toolRef: "mail/send" } as never,
+      status: "consumed",
+      decision: "allow_once",
+      consumedAt: new Date(),
+      result: { content: "已发送" } as never,
+    }),
+  );
+  return approvalId;
+}
 const stops = () =>
   runAsTenant(ownerId, () =>
     database.transaction((transaction) =>
@@ -400,21 +419,7 @@ test("approved and carried out, and stopped before the goal went on: what became
   const runId = await runNow();
   await sweep();
   acquired.length = 0;
-  const approvalId = randomUUID();
-  await runAsTenant(ownerId, () =>
-    database.insert(approvalRequests).values({
-      id: approvalId,
-      ownerUserId: ownerId,
-      runId,
-      toolCallId: `call-${runId}`,
-      actionDigest: approvalId,
-      action: { threadId, toolRef: "mail/send" } as never,
-      status: "consumed",
-      decision: "allow_once",
-      consumedAt: new Date(),
-      result: { content: "已发送" } as never,
-    }),
-  );
+  const approvalId = await carriedOut(runId);
   await comesBack(
     runId,
     { kind: "approval", approvalId },
@@ -442,6 +447,49 @@ test("they said no, and stopped it before the goal went on with that: it does no
   expect((await sweep()).skipped).toContain(runId);
   expect(acquired).toEqual([]);
   expect(said[0]).toContain("你就按了停止");
+});
+
+test("answered a question, stopped, and later said no to a step: the goal goes on with their no", async () => {
+  const runId = await runNow();
+  await sweep();
+  acquired.length = 0;
+  const answered = await momentAgo(database, 0);
+  await stops();
+  // What it goes on as is still the answer; when they last decided is the no.
+  await comesBack(
+    runId,
+    { kind: "approval", approvalId: randomUUID() },
+    { said: true, at: answered },
+    await momentAgo(database, 0),
+  );
+  expect((await sweep()).succeeded).toContain(runId);
+  expect(said).toEqual([]);
+});
+
+test("the employee paused before they approved a step, and still: that it was carried out is said", async () => {
+  const lifecycle = createBotLifecycleStore(database);
+  configureBotLifecycle({ database });
+  try {
+    const runId = await runNow();
+    await sweep();
+    acquired.length = 0;
+    await runAsTenant(ownerId, () => lifecycle.pause(ownerId, botId));
+    const approvalId = await carriedOut(runId);
+    const at = await momentAgo(database, 0);
+    await comesBack(runId, { kind: "approval", approvalId }, { at }, at);
+    expect((await sweep()).skipped).toContain(runId);
+    expect(acquired).toEqual([]);
+    expect(said).toEqual([
+      "这一步已经执行了，这位员工还暂停着，所以没有接着做后面的。",
+    ]);
+    expect(await runOf(runId)).toMatchObject({
+      status: "skipped",
+      error: said[0],
+    });
+  } finally {
+    await runAsTenant(ownerId, () => lifecycle.resume(ownerId, botId));
+    resetBotLifecycleForTests();
+  }
 });
 
 test("the goal or its employee paused after the answer, and left so: they are told, once", async () => {
@@ -479,7 +527,7 @@ test("the goal or its employee paused after the answer, and left so: they are to
         async (runId: string) => {
           await store.transition(ownerId, await goalOf(runId), "active");
         },
-        "这个长期目标就停下或结束了",
+        "这个长期目标已经停下或结束了",
       ],
     ] as const) {
       said.length = 0;

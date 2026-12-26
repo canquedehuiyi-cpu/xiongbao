@@ -806,7 +806,7 @@ export function createResponsibilityStore(
               waiting: run.waiting,
               response,
               ...(resumed ? { resumed } : {}),
-              ...(answeredAt && !resumed?.at ? { answeredAt } : {}),
+              ...(answeredAt ? { answeredAt } : {}),
             },
             error: null,
           })
