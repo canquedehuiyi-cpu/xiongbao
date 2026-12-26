@@ -35,6 +35,7 @@ import type { Database } from "../db/client";
 import { workItems } from "../db/schema";
 import { NOBODY_TENANTS } from "../db/schema/tenant";
 import { consentGiven } from "../legal/gate";
+import { accessNotRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
 
 /**
@@ -343,7 +344,9 @@ export function createWorkQueue(database: Database): WorkQueue {
     }) {
       const given = keepUntilAgreed ? consentGiven(workItems.tenantId) : null;
       const agreed = given
-        ? sql`(${inArray(workItems.tenantId, [...NOBODY_TENANTS])} or ${given})`
+        ? // Handed out for somebody whose access was removed as well: nothing runs for them (each loop asks
+          // first), and what waits on a decision of theirs has to be told so and closed.
+          sql`(${inArray(workItems.tenantId, [...NOBODY_TENANTS])} or ${given} or not ${accessNotRevoked(workItems.tenantId)})`
         : null;
       const lineFields = [oneAtATimeBy ?? []].flat();
       const caps = Object.entries({ ...inLineWith, [kind]: maxAttempts }).sort(

@@ -8,6 +8,7 @@ import {
   users,
   xiongbaoAccountLinks,
 } from "../db/schema";
+import { closedBySelf } from "../people/self-closure";
 import {
   ACCOUNT_REVOKER,
   restoreTenant,
@@ -121,6 +122,21 @@ export function createAccountService(deps: {
       await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
   }
 
+  /**
+   * 正在给哪些账号建用户。手机一打开就同时问好几件事，第一次进来的人会一下来几个请求，而邀请只认领得到一次：
+   * 晚的那个等先来的建好，不能当成没受邀。
+   */
+  const creating = new Map<string, Promise<string>>();
+  function createOnce(account: AccountUser, email: string): Promise<string> {
+    const under = creating.get(account.id);
+    if (under) return under;
+    const made = asAccountProvisioner(() =>
+      asPlatform(() => deps.createUser({ email, name: account.userName })),
+    ).finally(() => creating.delete(account.id));
+    creating.set(account.id, made);
+    return made;
+  }
+
   async function userFor(account: AccountUser): Promise<string> {
     const email = accountEmail(account.id);
     /**
@@ -149,9 +165,7 @@ export function createAccountService(deps: {
     let userId = await existing();
     if (!userId) {
       try {
-        userId = await asAccountProvisioner(() =>
-          asPlatform(() => deps.createUser({ email, name: account.userName })),
-        );
+        userId = await createOnce(account, email);
       } catch (error) {
         // 两个请求同时第一次进来：另一个先建好了，就用它的。
         userId = await existing();
@@ -276,10 +290,23 @@ export function createAccountService(deps: {
       await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
       throw new AccountRefusedError("disabled");
     }
-    // 管理员在本站停用的人，账号正常也不放行。
-    if (await isAccessRevoked(database, userId))
-      throw new AccountRefusedError("disabled");
+    // 在本站停用或注销的人，账号正常也不放行。
+    await assertNotStopped(userId);
     return userId;
+  }
+
+  /** 在本站停着的人进不来。本人注销的单独说：他的熊宝账号是好的，说成账号停用会让他去找错人。 */
+  async function assertNotStopped(userId: string): Promise<void> {
+    if (!(await isAccessRevoked(database, userId))) return;
+    const closed = await asPlatform(async () => {
+      const [user] = await database
+        .select({ email: users.email })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
+      return user !== undefined && (await closedBySelf(database, user.email));
+    });
+    throw new AccountRefusedError(closed ? "closed" : "disabled");
   }
 
   /** 重查一个已经有对应用户的账号。账号没了按停用处理。 */
@@ -314,16 +341,15 @@ export function createAccountService(deps: {
         link !== undefined &&
         link.checkedAt.getTime() > now().getTime() - RECHECK_MS;
       if (fresh && !link.disabled) {
-        if (await isAccessRevoked(database, link.userId))
-          throw new AccountRefusedError("disabled");
+        await assertNotStopped(link.userId);
         return { userId: link.userId, verified: true };
       }
       try {
         return { userId: await recheck(accountId), verified: true };
       } catch (error) {
         if (!(error instanceof AccountUnreachableError) || !link) throw error;
-        if (link.disabled || (await isAccessRevoked(database, link.userId)))
-          throw new AccountRefusedError("disabled");
+        if (link.disabled) throw new AccountRefusedError("disabled");
+        await assertNotStopped(link.userId);
         return { userId: link.userId, verified: false };
       }
     },

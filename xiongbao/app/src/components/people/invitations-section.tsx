@@ -32,7 +32,7 @@ const until = (expiresAt: string) =>
   });
 
 /** 管理员认得出的叫法：邮箱，或者熊宝账号的名字。 */
-const nameOf = (one: Invitation) =>
+const nameOf = (one: Omit<Invitation, "invitedBy">) =>
   one.account ? `熊宝账号「${one.account.name}」` : one.email;
 
 /**
@@ -167,6 +167,9 @@ export function InvitationsSection() {
                   <ItemDescription>
                     {one.role === "admin" ? "注册后是管理员 · " : ""}
                     {one.account ? `编号 ${one.account.id} · ` : ""}
+                    {one.invitedBy
+                      ? `${one.invitedBy} 邀请 · `
+                      : "在服务器上邀请 · "}
                     还没有注册 · {until(one.expiresAt)} 前有效
                   </ItemDescription>
                 </ItemContent>

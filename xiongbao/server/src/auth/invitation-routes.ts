@@ -123,7 +123,7 @@ export function createInvitationRoutes(options: {
     if (options.accountOnly)
       return context.json(
         { error: "这里只能用熊宝账号登录，请填对方的熊宝账号编号。" },
-        400,
+        409,
       );
     const email = typeof body?.email === "string" ? body.email.trim() : "";
     if (email.length > 254 || !EMAIL.test(email) || isAccountEmail(email))

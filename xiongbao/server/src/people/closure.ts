@@ -15,21 +15,24 @@
  * is erased is the operator's to decide and to write in the privacy policy; until there is such a rule, a
  * closed account is a request an administrator can see on the People screen, act on, or undo.
  */
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, like, or, sql } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import type { AppVariables } from "../auth/guards";
 import { isConfiguredAdmin } from "../auth/roles";
+import { SCIM_REVOKED_BY_PREFIX } from "../auth/scim";
 import type { Database } from "../db/client";
 import {
   accounts,
   revokedAccess,
   routines,
   sessions,
+  ssoProviders,
   userRoles,
   users,
   xiongbaoAccountLinks,
 } from "../db/schema";
+import { ACCOUNT_REVOKER } from "../platform/store";
 import { asPlatform } from "../tenant/context";
 import { SELF_CLOSURE } from "./self-closure";
 import type { PeopleStore } from "./store";
@@ -60,11 +63,15 @@ export function createClosureStore(
   database: Database,
   people: Pick<PeopleStore, "find" | "retireOwned">,
   verify: (input: { hash: string; password: string }) => Promise<boolean>,
-  /**
-   * Set where only 熊宝 accounts may sign in: the addresses let in another way all the same, which are the
-   * administrators the configuration names.
-   */
-  accountOnly?: { except: readonly string[] },
+  /** Which ways in are open here, for telling an administrator who can still sign in from one who cannot. */
+  ways: {
+    /** Let in whatever is closed (`decideSignInMethod`). */
+    initialAdminEmails?: readonly string[];
+    /** Only 熊宝 accounts may sign in. */
+    accountOnly?: boolean;
+    /** Only the company's own identity provider may. Asked each time: an administrator switches it. */
+    ssoRequired?: () => Promise<boolean>;
+  } = {},
 ): ClosureStore {
   const passwordHash = async (userId: string) => {
     const [row] = await database
@@ -81,18 +88,24 @@ export function createClosureStore(
    * An administrator can only go while another one who can still sign in stays. One with no way to sign
    * in is not one: `dev-local-user`, which a deployment that began on one machine still has, is an
    * administrator with no password and no provider. A 熊宝 account that is not disabled (`linked`) is a way
-   * in, and where it is the only one, a password is not.
+   * in, and where it is the only one, a password is not. While the company's own sign-in is required, only
+   * that is, by the rule `sso-required.ts` ends sessions with.
    */
   const isLastAdmin = async (
     reader: Pick<Database, "select">,
     userId: string,
-    linked: ReadonlySet<string>,
+    { linked, sso }: { linked: ReadonlySet<string>; sso: boolean },
   ): Promise<boolean> => {
     const admins = await reader
       .select({
         id: users.id,
         email: users.email,
         ownWay: sql<boolean>`exists (select 1 from ${accounts} where ${accounts.userId} = ${users.id})`,
+        company: sql<boolean>`exists (
+          select 1 from ${accounts}
+          join ${ssoProviders} on ${ssoProviders.providerId} = ${accounts.providerId}
+          where ${accounts.userId} = ${users.id}
+        )`,
       })
       .from(users)
       .innerJoin(
@@ -104,10 +117,15 @@ export function createClosureStore(
         eq(revokedAccess.email, sql`lower(${users.email})`),
       )
       .where(isNull(revokedAccess.email));
-    const signsIn = (admin: (typeof admins)[number]) =>
-      linked.has(admin.id) ||
-      (admin.ownWay &&
-        (!accountOnly || isConfiguredAdmin(admin.email, accountOnly.except)));
+    const signsIn = (admin: (typeof admins)[number]) => {
+      if (
+        admin.ownWay &&
+        isConfiguredAdmin(admin.email, ways.initialAdminEmails ?? [])
+      )
+        return true;
+      if (sso) return admin.company;
+      return linked.has(admin.id) || (admin.ownWay && !ways.accountOnly);
+    };
     return (
       admins.some((admin) => admin.id === userId) &&
       !admins.some((admin) => admin.id !== userId && signsIn(admin))
@@ -134,6 +152,12 @@ export function createClosureStore(
       ).map(({ id }) => id),
     );
 
+  /** What the last-administrator rule goes by. Asked as nobody, so before the closing transaction. */
+  const waysIn = async () => ({
+    linked: await linkedAdmins(),
+    sso: (await ways.ssoRequired?.()) === true,
+  });
+
   /** Fixed while the server runs, so it is asked before the transaction and not again inside it. */
   const isConfigured = async (userId: string): Promise<boolean> =>
     (await people.find(userId))?.configuredAdmin === true;
@@ -143,7 +167,7 @@ export function createClosureStore(
       return {
         refusal: (await isConfigured(userId))
           ? "configured_admin"
-          : (await isLastAdmin(database, userId, await linkedAdmins()))
+          : (await isLastAdmin(database, userId, await waysIn()))
             ? "last_admin"
             : null,
         needsPassword: (await passwordHash(userId)) !== undefined,
@@ -157,13 +181,13 @@ export function createClosureStore(
 
     async close(userId) {
       if (await isConfigured(userId)) return "configured_admin";
-      const linked = await linkedAdmins();
+      const open = await waysIn();
       return database.transaction(async (tx) => {
         // One at a time, so the last two administrators cannot both leave at once.
         await tx.execute(
           sql`select pg_advisory_xact_lock(hashtextextended('xiongbao.account-closure', 0))`,
         );
-        if (await isLastAdmin(tx, userId, linked)) return "last_admin";
+        if (await isLastAdmin(tx, userId, open)) return "last_admin";
         const [user] = await tx
           .select({ email: users.email })
           .from(users)
@@ -176,7 +200,16 @@ export function createClosureStore(
             email: user.email.trim().toLowerCase(),
             revokedBy: SELF_CLOSURE,
           })
-          .onConflictDoNothing();
+          // Written over a ban of their 熊宝 account or of the company directory, which that side lifts
+          // again by itself and would let them back in. An administrator's stays the administrator's.
+          .onConflictDoUpdate({
+            target: revokedAccess.email,
+            set: { revokedBy: SELF_CLOSURE, revokedAt: sql`now()` },
+            setWhere: or(
+              eq(revokedAccess.revokedBy, ACCOUNT_REVOKER),
+              like(revokedAccess.revokedBy, `${SCIM_REVOKED_BY_PREFIX}%`),
+            ),
+          });
         await tx.delete(sessions).where(eq(sessions.userId, userId));
         await tx
           .update(routines)

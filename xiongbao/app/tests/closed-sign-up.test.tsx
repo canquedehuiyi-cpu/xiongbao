@@ -24,8 +24,7 @@ import {
   keptInvitation,
 } from "@/lib/auth/invitation";
 import { signInRefusal } from "@/lib/auth/sign-in-refusal";
-import { RequestError } from "@/lib/client";
-import { askConsentIfRefused } from "@/lib/legal/consent-watch";
+import { tryClient } from "@/lib/client";
 import { queryClient } from "@/query-client";
 import { OfflineWebSocket, renderAt } from "./settings-audience-kit";
 import { settleReactWork } from "./settle-react-work";
@@ -55,6 +54,14 @@ mock.module("@/lib/auth/client", () => ({
   },
 }));
 const { routeTree } = await import("@/routeTree.gen");
+const { uploadToChannel } = await import(
+  "@/components/channels/composer/attachments"
+);
+
+const CONSENT_REFUSAL = {
+  error: "请先同意",
+  code: "legal_consent_required",
+};
 
 const PUBLISHED = {
   published: true,
@@ -432,29 +439,51 @@ describe("协议和隐私政策", () => {
     const view = open("/settings/account", {
       ...signedOut({}, PUBLISHED),
       "GET /api/me": () => Response.json(member(due)),
+      "POST /api/writes/refused": () =>
+        Response.json(CONSENT_REFUSAL, { status: 403 }),
     });
     await waitFor(() => expect(view.at()).toStartWith("/settings"));
     await waitFor(() => expect(queryClient.isFetching()).toBe(0));
     due = true;
-    askConsentIfRefused(
-      new RequestError("请先同意", 403, { code: "legal_consent_required" }),
-    );
+    // 自己看答复、不抛错的那种请求也算，内容照样留给它读。
+    const refused = await tryClient("/api/writes/refused", { method: "POST" });
+    expect(await refused.json()).toMatchObject({ error: "请先同意" });
     await view.findByRole("button", { name: "同意并继续" });
     expect(view.at()).toStartWith("/legal-consent");
+  });
+
+  test("不走公共客户端的上传，被拒时也会去问协议", async () => {
+    let due = false;
+    const view = open("/settings/account", {
+      ...signedOut({}, PUBLISHED),
+      "GET /api/me": () => Response.json(member(due)),
+      "POST /api/channels/c1/attachments": () =>
+        Response.json(CONSENT_REFUSAL, { status: 403 }),
+    });
+    await waitFor(() => expect(view.at()).toStartWith("/settings"));
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    due = true;
+    await expect(
+      uploadToChannel("c1", "group")(new File(["x"], "a.txt")),
+    ).rejects.toThrow("请先同意");
+    await view.findByRole("button", { name: "同意并继续" });
   });
 
   test("别的拒绝不会去问协议", async () => {
     const view = open("/settings/account", {
       ...signedOut({}, PUBLISHED),
       "GET /api/me": () => Response.json(member(false)),
+      "POST /api/writes/forbidden": () =>
+        Response.json({ error: "没有权限" }, { status: 403 }),
     });
     await waitFor(() => expect(view.at()).toStartWith("/settings"));
     await waitFor(() => expect(queryClient.isFetching()).toBe(0));
     const asked = () =>
       view.calls.filter((call) => call.at === "GET /api/me").length;
     const before = asked();
-    askConsentIfRefused(new RequestError("没有权限", 403, {}));
-    askConsentIfRefused(new Error("断网"));
+    expect(
+      (await tryClient("/api/writes/forbidden", { method: "POST" })).status,
+    ).toBe(403);
     await settleReactWork();
     expect(asked()).toBe(before);
   });
@@ -567,6 +596,7 @@ describe("邀请新成员", () => {
     role: "user",
     createdAt: "2026-12-25T00:00:00.000Z",
     expiresAt: "2027-01-01T00:00:00.000Z",
+    invitedBy: "张三",
   };
   const link =
     "https://employees.test/sign?invited=new%40team.test#invitation=c";
@@ -603,6 +633,7 @@ describe("邀请新成员", () => {
     await user.click(page.getByRole("button", { name: "生成邀请链接" }));
     const shown = (await page.findByLabelText("邀请链接")) as HTMLInputElement;
     expect(shown.value).toBe(link);
+    page.getByText(/张三 邀请 · 还没有注册/);
     await user.click(
       page.getByRole("button", { name: "撤回给 new@team.test 的邀请" }),
     );

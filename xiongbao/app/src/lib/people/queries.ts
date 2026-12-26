@@ -43,6 +43,8 @@ export type Invitation = {
   role: "admin" | "user";
   createdAt: string;
   expiresAt: string;
+  /** Who sent it, or null when it was made in the server's own shell. */
+  invitedBy: string | null;
 };
 
 export type InvitationList =

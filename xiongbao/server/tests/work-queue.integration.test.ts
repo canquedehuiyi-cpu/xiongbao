@@ -9,7 +9,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { createDatabase } from "../src/db/client";
-import { workItems } from "../src/db/schema";
+import { revokedAccess, users, workItems } from "../src/db/schema";
 import { createLegalConsent } from "../src/legal/consent";
 import { configureConsentGate } from "../src/legal/gate";
 import { runAsTenant } from "../src/tenant/context";
@@ -543,6 +543,29 @@ describe("work kept until its person agrees to the terms in force", () => {
 
     await legal.accept(waiting);
     expect(await take()).toEqual([{ key: "waiting", attempts: 1 }]);
+  });
+
+  test("a disabled person's is handed out all the same, for its loop to end what waits on it", async () => {
+    const removed = `removed-${randomUUID()}`;
+    const email = `${removed}@example.test`;
+    publish();
+    await runAsTenant(removed, async () => {
+      await database.insert(users).values({ id: removed, name: "", email });
+      await queue.offer({ kind, key: "removed" });
+    });
+    expect(await claim({ keepUntilAgreed: true })).toEqual([]);
+    await asPlatform(() =>
+      database.insert(revokedAccess).values({ email, revokedBy: "an-admin" }),
+    );
+    expect(
+      (await claim({ keepUntilAgreed: true })).map(({ key }) => key),
+    ).toEqual(["removed"]);
+    await asPlatform(async () => {
+      await database
+        .delete(revokedAccess)
+        .where(eq(revokedAccess.email, email));
+      await database.delete(users).where(eq(users.id, removed));
+    });
   });
 
   test("a claim that does not ask for it hands out everybody's work", async () => {

@@ -36,6 +36,7 @@ import {
   desktopSignIn,
 } from "../xiongbao-account/desktop-sign-in";
 import {
+  ACCOUNT_ONLY_CODE,
   ACCOUNT_ONLY_MESSAGE,
   ACCOUNT_RESERVED_MESSAGE,
   isAccountEmail,
@@ -82,7 +83,9 @@ export const SSO_REQUIRED_MESSAGE =
  *
  * Better Auth's `validateUserInfo` is told how the identity arrived (`oauth` for Google, Microsoft
  * and Okta-by-OAuth; `sso-oidc` / `sso-saml` for a registered enterprise provider; `scim` for a
- * directory). While `sso_required` is on, only the last three are admitted.
+ * directory). While `sso_required` is on, only the last three are admitted. Where only 熊宝 accounts
+ * may sign in (`accountOnly`), a company's own provider is one more way in that is closed; a directory
+ * only keeps the list of people and signs nobody in.
  *
  * BREAK-GLASS: an address in INITIAL_ADMIN_EMAILS may still sign in another way, so a broken or
  * misconfigured identity provider cannot lock every administrator out. Each such sign-in is written
@@ -91,18 +94,16 @@ export const SSO_REQUIRED_MESSAGE =
 export async function decideSignInMethod(input: {
   method: string;
   email: string | undefined;
+  accountOnly: boolean;
   ssoRequired: () => Promise<boolean>;
   initialAdminEmails: readonly string[];
 }): Promise<"allow" | "break_glass" | "refuse"> {
-  if (["sso-oidc", "sso-saml", "scim", ACCOUNT_METHOD].includes(input.method))
-    return "allow";
-  let required: boolean;
-  try {
-    required = await input.ssoRequired();
-  } catch {
-    required = true;
+  if (["scim", ACCOUNT_METHOD].includes(input.method)) return "allow";
+  if (!input.accountOnly) {
+    if (["sso-oidc", "sso-saml"].includes(input.method)) return "allow";
+    const required = await input.ssoRequired().catch(() => true);
+    if (!required) return "allow";
   }
-  if (!required) return "allow";
   if (input.email && isConfiguredAdmin(input.email, input.initialAdminEmails)) {
     return "break_glass";
   }
@@ -288,10 +289,10 @@ export function createAuth(
   };
   const scimPluginOptions = scimOptions(scimDeps);
   const enterpriseStore = createEnterpriseStore(database);
-  /** 只留熊宝账号登录时，别的登录方式和「必须走 SSO」一样挡住，管理员应急登录也一样放行并留痕。 */
+  /** 只留熊宝账号登录时，别的登录方式全挡住，公司的单点登录也是；管理员应急登录照样放行并留痕。 */
   const accountOnly = config.xiongbaoAccount?.only === true;
-  const otherWaysClosed = async () =>
-    accountOnly || (await enterpriseStore.settings()).ssoRequired;
+  const ssoRequired = async () =>
+    (await enterpriseStore.settings()).ssoRequired;
   const closedMessage = accountOnly
     ? ACCOUNT_ONLY_MESSAGE
     : SSO_REQUIRED_MESSAGE;
@@ -332,7 +333,8 @@ export function createAuth(
     const verdict = await decideSignInMethod({
       method: "password",
       email,
-      ssoRequired: otherWaysClosed,
+      accountOnly,
+      ssoRequired,
       initialAdminEmails: authConfig.initialAdminEmails,
     });
     if (verdict === "allow") return;
@@ -451,7 +453,10 @@ export function createAuth(
    * The invitation an account being created came in on, from the check before it exists to the hook
    * after. Keyed on the endpoint context, which is one object from one to the other.
    */
-  const arrivingOn = new WeakMap<object, InvitationGrant>();
+  const arrivingOn = new WeakMap<
+    object,
+    { invitation: InvitationGrant; arrival: SignUpArrival }
+  >();
 
   /**
    * When a 熊宝 account nobody invited was last recorded as refused. The phone service asks again on every
@@ -554,12 +559,17 @@ export function createAuth(
               errorDescription: SIGN_UP_CLOSED_MESSAGE,
             };
           }
-          if (admitted.invitation) arrivingOn.set(context, admitted.invitation);
+          if (admitted.invitation)
+            arrivingOn.set(context, {
+              invitation: admitted.invitation,
+              arrival,
+            });
         }
         const verdict = await decideSignInMethod({
           method: source.method,
           email: typeof user.email === "string" ? user.email : undefined,
-          ssoRequired: otherWaysClosed,
+          accountOnly,
+          ssoRequired,
           initialAdminEmails: authConfig.initialAdminEmails,
         });
         if (verdict === "allow") return;
@@ -587,7 +597,7 @@ export function createAuth(
           },
         });
         return {
-          error: "sso_required",
+          error: accountOnly ? ACCOUNT_ONLY_CODE : "sso_required",
           errorDescription: closedMessage,
         };
       },
@@ -797,6 +807,22 @@ export function createAuth(
                 message: `Your access to ${englishName()} has been removed.`,
               });
             }
+            // Last, with nothing left that could refuse: from here the invitation is used.
+            const arriving = context ? arrivingOn.get(context) : undefined;
+            if (
+              context &&
+              arriving &&
+              !(await invitations.claim(arriving.invitation.id))
+            ) {
+              arrivingOn.delete(context);
+              if (!signUpGate.admitsUninvited(arriving.arrival)) {
+                await recordSignUpRefusal(arriving.arrival);
+                throw new APIError("FORBIDDEN", {
+                  code: SIGN_UP_CLOSED_CODE,
+                  message: SIGN_UP_CLOSED_MESSAGE,
+                });
+              }
+            }
             return { data: user };
           },
           after: async (user, context) => {
@@ -815,10 +841,12 @@ export function createAuth(
             );
             // Every arrival path gets its tenant: a Free subscription and its 分身.
             await provisionTenant(database, user, { withStaffing: true });
-            const invitation = context ? arrivingOn.get(context) : undefined;
-            const role =
-              invitation && (await invitations.accept(invitation.id, user.id));
-            if (role) {
+            const invitation = context
+              ? arrivingOn.get(context)?.invitation
+              : undefined;
+            if (invitation) {
+              const { role } = invitation;
+              await invitations.accept(invitation.id, user.id);
               // Only the server's own shell writes an administrator invitation (`grant-admin.ts`).
               if (role === "admin") await setRole(database, user.id, "admin");
               await record(

@@ -382,10 +382,16 @@ describe("network policy selection", () => {
 });
 
 describe("SSO required", () => {
-  const decide = (method: string, email: string, required: boolean) =>
+  const decide = (
+    method: string,
+    email: string,
+    required: boolean,
+    accountOnly = false,
+  ) =>
     decideSignInMethod({
       method,
       email,
+      accountOnly,
       ssoRequired: async () => required,
       initialAdminEmails: ["root@acme.test"],
     });
@@ -402,11 +408,25 @@ describe("SSO required", () => {
     expect(await decide("oauth", "ROOT@acme.test", true)).toBe("break_glass");
   });
 
+  test("where only 熊宝 accounts sign in, the company's provider does not, whatever is required", async () => {
+    for (const required of [false, true]) {
+      const only = (method: string, email = "a@acme.test") =>
+        decide(method, email, required, true);
+      expect(await only("xiongbao-account")).toBe("allow");
+      expect(await only("scim")).toBe("allow");
+      for (const method of ["sso-saml", "sso-oidc", "oauth", "password"]) {
+        expect(await only(method)).toBe("refuse");
+        expect(await only(method, "root@acme.test")).toBe("break_glass");
+      }
+    }
+  });
+
   test("settings that cannot be read refuse", async () => {
     expect(
       await decideSignInMethod({
         method: "oauth",
         email: "a@acme.test",
+        accountOnly: false,
         ssoRequired: async () => {
           throw new Error("database down");
         },

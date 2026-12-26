@@ -21,7 +21,7 @@ import {
   proactiveAdmin,
   summaryCallRefusal,
 } from "./admin/controls";
-import { fixSettings } from "./admin/settings-store";
+import { createEnterpriseStore, fixSettings } from "./admin/settings-store";
 import {
   type AcpTurnStarter,
   acpPermissionRequestOf,
@@ -1415,21 +1415,38 @@ await startupLifecycle.run(async (startup) => {
     : undefined;
   // 先定下来再建登录：原来的登录关不关，要看有没有人会因此进不来。
   if (config.xiongbaoAccount) {
-    const { only, blockers } = await settleAccountOnly(
+    const { ssoRequired } = await createEnterpriseStore(database).settings();
+    const {
+      only,
+      blockers,
+      shutOut = [],
+    } = await settleAccountOnly(
       {
         database,
         client: createAccountClient(config.xiongbaoAccount),
         initialAdminEmails: config.auth?.initialAdminEmails ?? [],
       },
-      config.xiongbaoAccount.only,
+      // 两样都开着，两边的登录就互相关掉，谁也进不来。
+      config.xiongbaoAccount.only && !ssoRequired,
     );
     if (config.xiongbaoAccount.only && !only)
       console.error(
         JSON.stringify({
           type: "xiongbao-account-only-refused",
-          note: "XIONGBAO_ACCOUNT_ONLY 没有生效，原来的登录照旧开着：这些人切换以后会进不来。",
+          note: ssoRequired
+            ? "XIONGBAO_ACCOUNT_ONLY 没有生效，原来的登录照旧开着：管理员开着「强制 SSO」，两样只能开一样。"
+            : "XIONGBAO_ACCOUNT_ONLY 没有生效，原来的登录照旧开着：这些人切换以后会进不来。",
           count: blockers.length,
           blockers: blockers.slice(0, 20),
+        }),
+      );
+    if (shutOut.length > 0)
+      console.warn(
+        JSON.stringify({
+          type: "xiongbao-account-only-shut-out",
+          note: "XIONGBAO_ACCOUNT_ONLY 开着，这些人没绑，进不来。要让他们进来，先设回 false 重启，等他们用原来的登录绑好。",
+          count: shutOut.length,
+          users: shutOut.slice(0, 20),
         }),
       );
     config.xiongbaoAccount = { ...config.xiongbaoAccount, only };
@@ -1468,6 +1485,7 @@ await startupLifecycle.run(async (startup) => {
           auth: betterAuth,
           database,
           isRevoked: (email) => peopleStore.isRevoked(email),
+          accountOnly: config.xiongbaoAccount?.only === true,
         })
       : undefined;
   const entra = entraService
@@ -5048,6 +5066,8 @@ await startupLifecycle.run(async (startup) => {
           groupConversations: {
             continueWaiting: (approvalId, run) =>
               groupConversations.continueWaiting(approvalId, run),
+            endWaiting: (approvalId, reason) =>
+              groupConversations.endWaiting(approvalId, reason),
           },
           approvalContinuationRunner: continuationRunner,
           channelStore,
@@ -5898,6 +5918,8 @@ await startupLifecycle.run(async (startup) => {
       return "off_person" as const;
     if (await proactiveStore.paused(ownerUserId, agentId))
       return "paused" as const;
+    // Asked by itself, because `allowed` answers no for this too and the log would then blame an administrator.
+    if (await consentDue(ownerUserId)) return "consent_due" as const;
     if (!(await proactiveEngine.allowed(ownerUserId)))
       return "off_admin" as const;
     try {
@@ -6891,6 +6913,7 @@ await startupLifecycle.run(async (startup) => {
         pickedModel: unboundModelOf,
         people: peopleStore,
         initialAdminEmails: config.auth?.initialAdminEmails ?? [],
+        accountOnly: config.xiongbaoAccount?.only === true,
       }),
     (controls) => controls.stop(),
   );
@@ -7429,14 +7452,12 @@ await startupLifecycle.run(async (startup) => {
                   }),
                 }
               : {}),
-            closure: createClosureStore(
-              database,
-              peopleStore,
-              verifyPassword,
-              config.xiongbaoAccount?.only
-                ? { except: config.auth?.initialAdminEmails ?? [] }
-                : undefined,
-            ),
+            closure: createClosureStore(database, peopleStore, verifyPassword, {
+              initialAdminEmails: config.auth?.initialAdminEmails ?? [],
+              accountOnly: config.xiongbaoAccount?.only === true,
+              ssoRequired: async () =>
+                (await createEnterpriseStore(database).settings()).ssoRequired,
+            }),
           }
         : {}),
     },

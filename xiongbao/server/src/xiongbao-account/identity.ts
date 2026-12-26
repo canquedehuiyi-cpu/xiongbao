@@ -13,6 +13,8 @@ const ACCOUNT_EMAIL_DOMAIN = "account.xiongbao.invalid";
 export const ACCOUNT_METHOD = "xiongbao-account";
 
 export const ACCOUNT_RESERVED_MESSAGE = "这个邮箱不能用来注册。";
+/** 只留熊宝账号登录时，别的登录方式答的代码；登录页按它说话（`app/src/lib/auth/sign-in-refusal.ts`）。 */
+export const ACCOUNT_ONLY_CODE = "account_only";
 export const ACCOUNT_ONLY_MESSAGE = "请用熊宝账号登录。";
 
 export function accountEmail(accountId: string): string {

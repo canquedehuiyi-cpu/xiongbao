@@ -6,6 +6,7 @@ import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import type { LegalConsent } from "../legal/consent";
 import { consentDue } from "../legal/gate";
+import { CLOSED_ACCOUNT_MESSAGE } from "../people/self-closure";
 import {
   ACCOUNT_ID,
   AccountRefusedError,
@@ -60,7 +61,8 @@ const CONSENT_OUTDATED = "协议刚刚更新过，请重新阅读新的版本再
 const NO_CONSENT_NEEDED = "现在没有要同意的协议。";
 
 const FAILURES: Record<string, string> = {
-  consent_required: "还没有同意《用户协议》和《隐私政策》，任务没有开始。",
+  consent_required:
+    "协议换了新版本，这件没有做完。同意新版本以后，请重新派一次。",
   timeout: "时间到了还没做完，请把要求说得更具体再试。",
   budget: "可用的模型额度用完了。",
   no_answer: "没有写出内容，请换个说法再试。",
@@ -195,7 +197,9 @@ function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
       // 核对不了账号是不是停用了，就先不花钱。
       if (!account.verified) return refusal("account_unavailable");
       const consent = await consentNeeded();
-      if (consent) return consentRefusal("consent_required", consent);
+      // 已经派成的那件照答：他的手机没收到上一次的回答，要靠这次重试才知道派成了。
+      if (consent && !(await store.made(userId, input.requestId)))
+        return consentRefusal("consent_required", consent);
       let created: Awaited<ReturnType<PhoneTaskStore["create"]>>;
       try {
         created = await store.create(userId, input);
@@ -205,7 +209,8 @@ function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
       }
       const { task, reused } = created;
       if (task.purgedAt) return refusal("not_found");
-      if (task.status === "queued") await runner.kick(userId, task.id);
+      if (task.status === "queued" && !consent)
+        await runner.kick(userId, task.id);
       return answer({ ...shown(task), reused });
     },
   );
@@ -351,7 +356,12 @@ export function createPhoneMcpRoutes(deps: PhoneMcpDeps) {
       if (error instanceof AccountRefusedError)
         return error.reason === "missing"
           ? refuse(context, 404, "account_missing", MISSING)
-          : refuse(context, 403, "account_disabled", DISABLED);
+          : refuse(
+              context,
+              403,
+              "account_disabled",
+              error.reason === "closed" ? CLOSED_ACCOUNT_MESSAGE : DISABLED,
+            );
       if (error instanceof AccountUnreachableError)
         return refuse(context, 503, "account_unavailable", UNAVAILABLE);
       throw error;

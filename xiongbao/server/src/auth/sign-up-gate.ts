@@ -77,25 +77,31 @@ export function createSignUpGate(options: {
     return undefined;
   }
 
+  /** Whether this arrival would get in with no invitation at all. */
+  function admitsUninvited(arrival: SignUpArrival): boolean {
+    if (options.mode === "open") return true;
+    if (DIRECTORY_METHODS.has(arrival.method)) return true;
+    if (arrival.method !== "oauth") return false;
+    if (
+      arrival.providerId &&
+      options.directoryProviders.includes(arrival.providerId)
+    )
+      return true;
+    return (
+      arrival.emailVerified &&
+      arrival.email !== undefined &&
+      (isConfiguredAdmin(arrival.email, options.initialAdminEmails) ||
+        (options.allowedEmailDomains.length > 0 &&
+          emailDomainAllowed(arrival.email, options.allowedEmailDomains)))
+    );
+  }
+
   return {
+    admitsUninvited,
     async admit(arrival: SignUpArrival): Promise<SignUpVerdict> {
       const invitation = await invitationOf(arrival);
       if (invitation) return { allowed: true, invitation };
-      if (options.mode === "open") return { allowed: true };
-      if (DIRECTORY_METHODS.has(arrival.method)) return { allowed: true };
-      if (arrival.method !== "oauth") return { allowed: false };
-      if (
-        arrival.providerId &&
-        options.directoryProviders.includes(arrival.providerId)
-      )
-        return { allowed: true };
-      const named =
-        arrival.emailVerified &&
-        arrival.email !== undefined &&
-        (isConfiguredAdmin(arrival.email, options.initialAdminEmails) ||
-          (options.allowedEmailDomains.length > 0 &&
-            emailDomainAllowed(arrival.email, options.allowedEmailDomains)));
-      return { allowed: named };
+      return { allowed: admitsUninvited(arrival) };
     },
   };
 }

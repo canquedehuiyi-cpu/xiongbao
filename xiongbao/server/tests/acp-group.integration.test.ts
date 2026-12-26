@@ -47,7 +47,7 @@ import {
   workItems,
 } from "../src/db/schema";
 import { createLegalConsent } from "../src/legal/consent";
-import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
+import { configureConsentGate } from "../src/legal/gate";
 import {
   type CheckPrivateShare,
   createPrivateShareCheck,
@@ -656,6 +656,14 @@ describe("an external employee in a group", () => {
     configureConsentGate(legal);
     cleanups.push(() => configureConsentGate(undefined));
     await legal.accept(teammate.id);
+    const usedBefore = (await quota.usageFor(owner.id)).tasks;
+    const cards = () =>
+      asPlatform(() =>
+        database
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(eq(tasks.executorAgentId, external)),
+      );
     const ask = async (id: string) => {
       await runAsTenant(teammate.id, () =>
         conversations.send(teammate.id, channel.id, {
@@ -670,10 +678,16 @@ describe("an external employee in a group", () => {
     };
 
     expect(await ask("terms-1")).toEqual([
-      expect.objectContaining({ status: "failed", text: CONSENT_DUE_MESSAGE }),
+      expect.objectContaining({
+        status: "failed",
+        text: "雇用这位员工的人还没有同意《用户协议》和《隐私政策》，等对方同意以后再请它做。",
+      }),
     ]);
     expect(turns.rows).toEqual([]);
     expect(down).toEqual([]);
+    // No card, and none of the hirer's month used up.
+    expect(await cards()).toEqual([]);
+    expect((await quota.usageFor(owner.id)).tasks).toBe(usedBefore);
 
     await legal.accept(owner.id);
     expect((await ask("terms-2")).at(-1)?.text).toBe(

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq, inArray, like } from "drizzle-orm";
 import { setRole } from "../src/auth/roles";
+import { SCIM_REVOKED_BY_PREFIX } from "../src/auth/scim";
 import { createDatabase } from "../src/db/client";
 import {
   accounts,
@@ -11,6 +12,7 @@ import {
   routines,
   sessions,
   signupInvitations,
+  ssoProviders,
   userRoles,
   users,
   xiongbaoAccountLinks,
@@ -18,6 +20,11 @@ import {
 import { createClosureStore } from "../src/people/closure";
 import { SELF_CLOSURE } from "../src/people/self-closure";
 import { createPeopleStore } from "../src/people/store";
+import {
+  ACCOUNT_REVOKER,
+  restoreTenant,
+  suspendTenant,
+} from "../src/platform/store";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -211,6 +218,39 @@ describe("closing an account", () => {
     expect(row?.by).not.toBe(SELF_CLOSURE);
   });
 
+  test("stands when the 熊宝 account or the directory that had them out as well lets them back in", async () => {
+    const by = async (email: string) =>
+      (
+        await asPlatform(() =>
+          database
+            .select({ by: revokedAccess.revokedBy })
+            .from(revokedAccess)
+            .where(eq(revokedAccess.email, email)),
+        )
+      )[0]?.by;
+    for (const side of [
+      ACCOUNT_REVOKER,
+      `${SCIM_REVOKED_BY_PREFIX}directory`,
+    ]) {
+      const who = await account(
+        side === ACCOUNT_REVOKER ? "out-there" : "out-in-directory",
+      );
+      await asPlatform(() =>
+        database
+          .insert(revokedAccess)
+          .values({ email: who.email, revokedBy: side }),
+      );
+      await close(who.id);
+      expect(await by(who.email)).toBe(SELF_CLOSURE);
+      // And the other way round: closed first, disabled there after, and enabled there again.
+      if (side === ACCOUNT_REVOKER) {
+        await suspendTenant(database, who.id, { id: side });
+        await restoreTenant(database, who.id, side);
+        expect(await by(who.email)).toBe(SELF_CLOSURE);
+      }
+    }
+  });
+
   test("asks for the password only where the account has one", async () => {
     const provider = await account("provider");
     expect((await status(provider.id)).needsPassword).toBe(false);
@@ -240,7 +280,10 @@ describe("closing an account", () => {
     expect(await refusal(mail.id)).toBeNull();
     // Where only 熊宝 accounts sign in, a password is no way in, and an address the configuration names is.
     const only = (except: string[]) =>
-      createClosureStore(database, people, async () => true, { except });
+      createClosureStore(database, people, async () => true, {
+        accountOnly: true,
+        initialAdminEmails: except,
+      });
     expect(await refusal(bear.id, only([]))).toBe("last_admin");
     expect(await refusal(bear.id, only([mail.email]))).toBeNull();
 
@@ -261,6 +304,57 @@ describe("closing an account", () => {
         })),
       ),
     );
+  });
+
+  test("counts only the company's own sign-in while it is required", async () => {
+    const company = await account("company-admin", { admin: true });
+    const typed = await account("typed-admin", { admin: true, password: "p" });
+    const providerId = `company-${suite}`;
+    await asPlatform(async () => {
+      await database.insert(ssoProviders).values({
+        id: providerId,
+        providerId,
+        issuer: "https://idp.closure.test",
+        domain: "closure.test",
+      });
+      await database.insert(accounts).values({
+        id: `sso-${company.id}`,
+        accountId: company.id,
+        providerId,
+        userId: company.id,
+      });
+    });
+    let required = true;
+    const sso = (initialAdminEmails: string[] = []) =>
+      createClosureStore(database, people, async () => true, {
+        initialAdminEmails,
+        ssoRequired: async () => required,
+      });
+    const refusal = async (who: string, using = sso()) =>
+      (await runAsTenant(who, () => using.status(who))).refusal;
+
+    // Nobody would be left who can sign in: the other administrator has only a password.
+    expect(await refusal(company.id)).toBe("last_admin");
+    expect(await runAsTenant(company.id, () => sso().close(company.id))).toBe(
+      "last_admin",
+    );
+    expect(await refusal(typed.id)).toBeNull();
+    // The configuration lets that one in whatever is required, and so does switching it off.
+    expect(await refusal(company.id, sso([typed.email]))).toBeNull();
+    required = false;
+    expect(await refusal(company.id)).toBeNull();
+
+    await asPlatform(async () => {
+      await database
+        .delete(ssoProviders)
+        .where(eq(ssoProviders.providerId, providerId));
+      await database.insert(revokedAccess).values(
+        [company, typed].map(({ email }) => ({
+          email,
+          revokedBy: `test ${suite}`,
+        })),
+      );
+    });
   });
 
   test("leaves at least one administrator, however many go at once", async () => {
@@ -396,6 +490,24 @@ describe("scripts/grant-admin.ts", () => {
     );
     expect(row?.role).toBe("admin");
     expect(await run(randomUUID())).toEqual({ code: 2, said: null });
+  });
+
+  test("does not make an administrator of whoever took a number's address with a password", async () => {
+    const number = randomUUID();
+    const taken = await account("squatter", { password: "p" });
+    await asPlatform(() =>
+      database
+        .update(users)
+        .set({ email: `xb-${number}@account.xiongbao.invalid` })
+        .where(eq(users.id, taken.id)),
+    );
+    expect(
+      await run(number, { XIONGBAO_ACCOUNT_URL: "https://aigc.example" }),
+    ).toEqual({ code: 1, said: null });
+    const roles = await asPlatform(() =>
+      database.select().from(userRoles).where(eq(userRoles.userId, taken.id)),
+    );
+    expect(roles).toEqual([]);
   });
 
   test("prints no password link nobody could use, except for an address the configuration names", async () => {

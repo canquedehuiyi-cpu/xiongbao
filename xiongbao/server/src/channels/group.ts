@@ -22,7 +22,19 @@ import { createHash } from "node:crypto";
 import type { Message } from "@ag-ui/client";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
-import { and, asc, desc, eq, inArray, isNull, min, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNull,
+  lte,
+  min,
+  or,
+  sql,
+} from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import { isFileVersion } from "../../../shared/file-version";
@@ -71,6 +83,11 @@ import {
 } from "../db/schema/group";
 import { TEAM_TENANT } from "../db/schema/tenant";
 import { workItems } from "../db/schema/work";
+import {
+  CONSENT_UNREAD_MESSAGE,
+  consentDue,
+  consentGiven,
+} from "../legal/gate";
 import { leadingSkillCommand } from "../plugins/picked-skill";
 import type { CheckPrivateShare } from "../proactive/private-share";
 import {
@@ -81,6 +98,7 @@ import { type Delivery, firstSentenceOf } from "../tasks/delivery";
 import { DELIVERY_EVENTS } from "../tasks/delivery-events";
 import type { TaskProjector } from "../tasks/projector";
 import {
+  asPlatform,
   currentTenant,
   runAsClaimedTenant,
   runAsTenant,
@@ -181,6 +199,13 @@ const PERSON_MESSAGE_ID = /^[^:>]+$/;
 const PERSON_MESSAGE_ID_REFUSED = "A message id cannot contain ':' or '>'.";
 
 /** Not a member, not a group, or gone. One answer for all three, so membership cannot be probed. */
+/** What a Bot's place says once its turn was cut off by a restart: what it did is unknown. */
+const TURN_CUT_OFF =
+  "This Bot's earlier turn stopped before its outcome was saved. It was not repeated.";
+/** An external employee works in its hirer's name, so it waits for the hirer's agreement and not the asker's. */
+const HIRER_CONSENT_DUE =
+  "雇用这位员工的人还没有同意《用户协议》和《隐私政策》，等对方同意以后再请它做。";
+
 export class GroupNotFoundError extends Error {
   constructor() {
     super("That group conversation was not found.");
@@ -218,6 +243,12 @@ export type GroupStore = {
     agentId: string,
     threadId: string | null,
   ): Promise<"run" | "done" | "unknown" | "taken">;
+  /**
+   * Close the places of Bots whose turn was cut off, where the message waits for its sender to agree to
+   * new terms. Claiming it again is what closes them otherwise, and until the sender agrees everybody
+   * else in the group would see those Bots as answering. The Bots that had not begun still answer then.
+   */
+  endCutOff(): Promise<void>;
   /**
    * The outcome of this turn's own Bot row. The shared row gets the status and the details every
    * member may read; a `waiting` row's text and other details are held for its sender alone
@@ -910,6 +941,60 @@ export function createGroupStore(
       )
         return "taken";
       return row.status === "running" ? "unknown" : "done";
+    },
+    async endCutOff() {
+      const agreed = consentGiven(workItems.tenantId);
+      if (!agreed) return;
+      await asPlatform(() =>
+        database.transaction(async (tx) => {
+          const held = await tx
+            .select({
+              key: workItems.key,
+              tenantId: workItems.tenantId,
+              payload: workItems.payload,
+            })
+            .from(workItems)
+            .where(
+              and(
+                eq(workItems.kind, GROUP_TURN_KIND),
+                isNull(workItems.finishedAt),
+                gt(workItems.attempts, 0),
+                or(
+                  isNull(workItems.leaseUntil),
+                  lte(workItems.leaseUntil, sql`now()`),
+                ),
+                sql`not ${agreed}`,
+              ),
+            )
+            // One being claimed right now, for a sender who has just agreed, is that worker's.
+            .for("update", { skipLocked: true });
+          for (const { key, tenantId, payload } of held) {
+            const turn = turnSchema.safeParse(payload);
+            if (!turn.success) continue;
+            const ended = await tx
+              .update(groupMessages)
+              .set({ text: TURN_CUT_OFF, status: "failed", details: {} })
+              .where(
+                and(
+                  inArray(
+                    groupMessages.id,
+                    turn.data.agentIds.map((agentId) => `${key}:${agentId}`),
+                  ),
+                  eq(groupMessages.ownerUserId, tenantId),
+                  eq(groupMessages.status, "running"),
+                ),
+              )
+              .returning({ id: groupMessages.id });
+            if (ended.length > 0)
+              await tx.delete(groupMessagePrivate).where(
+                inArray(
+                  groupMessagePrivate.messageId,
+                  ended.map(({ id }) => id),
+                ),
+              );
+          }
+        }),
+      );
     },
     async finish(id, text, status, details = {}) {
       /*
@@ -1981,11 +2066,7 @@ export function createGroupConversations(deps: {
       return reason;
     }
     if (started === "unknown") {
-      await deps.store.finish(
-        id,
-        "This Bot's earlier turn stopped before its outcome was saved. It was not repeated.",
-        "failed",
-      );
+      await deps.store.finish(id, TURN_CUT_OFF, "failed");
       return;
     }
     if (!bots || !bot || !threadId) {
@@ -1995,6 +2076,18 @@ export function createGroupConversations(deps: {
         "failed",
       );
       return;
+    }
+    // Before the card, which is its hirer's and counts against their month: nothing opens for somebody
+    // who has not agreed. Whoever asked may well have, so they are told whom it waits for.
+    if (bot.hiredBy) {
+      const refusal = await consentDue(bot.hiredBy).then(
+        (due) => (due ? HIRER_CONSENT_DUE : undefined),
+        () => CONSENT_UNREAD_MESSAGE,
+      );
+      if (refusal) {
+        await deps.store.finish(id, refusal, "failed");
+        return;
+      }
     }
     const names = new Map(
       bots.map((candidate) => [candidate.id, candidate.name]),
@@ -3244,7 +3337,10 @@ export function createGroupConversations(deps: {
         // Sent before the terms changed, and asked for once.
         keepUntilAgreed: true,
       });
-      if (!item) return false;
+      if (!item) {
+        await deps.store.endCutOff();
+        return false;
+      }
       const turn = turnSchema.parse(item.payload);
       /*
        * THE TURN OWNER'S TENANT, which is the item's stamp rather than anything on this connection.

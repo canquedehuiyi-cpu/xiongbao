@@ -64,7 +64,8 @@ type PasswordMode = "sign-in" | "sign-up";
 /** 从熊宝账号登录回来却没登上时，地址里带的原因（服务端 `xiongbao-account/routes.ts`）。 */
 const ACCOUNT_PROBLEMS = {
   expired: "登录已过期，请再点一次「用熊宝账号登录」。",
-  disabled: "这个账号已停用或注销，请联系管理员。",
+  disabled: "这个账号已停用，请联系管理员。",
+  closed: "这个账号已由本人注销。要恢复请联系管理员。",
   unavailable: "暂时连不上熊宝账号，请稍后再试。",
   uninvited: "这个熊宝账号还没有受到邀请，不能直接登录。",
 } as const;

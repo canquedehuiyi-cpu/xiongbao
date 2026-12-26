@@ -17,11 +17,6 @@ import {
   externalProtocol,
   externalTurnWaiting,
 } from "../src/agents/acp/delivery";
-import {
-  CHANNEL_DISPATCH_KIND,
-  channelDispatched,
-  createChannelDispatch,
-} from "../src/channels/dispatch";
 import { isExternalEmployee } from "../src/agents/acp/external";
 import { createAcpRelay } from "../src/agents/acp/relay";
 import { type AcpTurnRow, createAcpTurnStore } from "../src/agents/acp/turns";
@@ -30,6 +25,11 @@ import {
   resetBotLifecycleForTests,
 } from "../src/agents/lifecycle";
 import { createAgentProfileStore } from "../src/agents/profile-store";
+import {
+  CHANNEL_DISPATCH_KIND,
+  channelDispatched,
+  createChannelDispatch,
+} from "../src/channels/dispatch";
 import { createDatabase } from "../src/db/client";
 import {
   acpTurns,

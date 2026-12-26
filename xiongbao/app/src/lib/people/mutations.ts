@@ -52,14 +52,17 @@ export function invitePersonMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationFn: async (
       whom: { email: string } | { accountId: string },
-    ): Promise<{ invitation: Invitation; link: string }> =>
+    ): Promise<{ invitation: Omit<Invitation, "invitedBy">; link: string }> =>
       (
         await client("/api/admin/people/invitations", {
           method: "POST",
           body: whom,
           fallback: "没能生成邀请链接。",
         })
-      ).json() as Promise<{ invitation: Invitation; link: string }>,
+      ).json() as Promise<{
+        invitation: Omit<Invitation, "invitedBy">;
+        link: string;
+      }>,
     onSuccess: () => invalidatePeople(queryClient),
   });
 }

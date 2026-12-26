@@ -51,6 +51,7 @@ const invitations: InvitationStore = {
   forCode: (email, code) => asPlatform(() => store.forCode(email, code)),
   forVerifiedAddress: (email) =>
     asPlatform(() => store.forVerifiedAddress(email)),
+  claim: (id) => asPlatform(() => store.claim(id)),
   accept: (id, userId) => asPlatform(() => store.accept(id, userId)),
 };
 const suite = randomUUID().slice(0, 8);
@@ -442,16 +443,42 @@ describe("an invitation", () => {
     ).toEqual({ ok: false, reason: "access_removed" });
   });
 
-  test("grants nothing when it is withdrawn while its sign-up is on the way", async () => {
-    const email = address("crossed");
-    const { code, invitation } = await invite(email, "admin");
-    expect((await invitations.forCode(email, code))?.role).toBe("admin");
-    await invitations.revoke(invitation.id);
-    expect(await invitations.accept(invitation.id, "somebody")).toBeUndefined();
-    const second = await invite(email, "admin");
-    expect(await invitations.accept(second.invitation.id, "somebody")).toBe(
-      "admin",
-    );
+  test("makes no account when it is withdrawn while its sign-up is on the way", async () => {
+    // The last question before the row is written, asked after the invitation was found good.
+    const during = async (mode: SignUpMode, name: string) => {
+      const email = address(name);
+      const { code, invitation } = await invite(email, "admin");
+      const withdrawn: unknown[] = [];
+      const auth = authWith({ signUp: mode }, undefined, async () => {
+        withdrawn.push(await invitations.revoke(invitation.id));
+        return false;
+      });
+      const answer = await signUp(auth, email, { invitation: code });
+      expect(withdrawn[0]).toMatchObject({ id: invitation.id });
+      return {
+        status: answer.status,
+        role: (await person(email))?.role ?? null,
+      };
+    };
+    expect(await during("invite", "crossed")).toEqual({
+      status: 403,
+      role: null,
+    });
+    // Where anybody may register they still do, as anybody: not as the administrator it named.
+    expect(await during("open", "crossed-open")).toEqual({
+      status: 200,
+      role: "user",
+    });
+  });
+
+  test("is taken once, and not after it was withdrawn", async () => {
+    const taken = await invite(address("taken"));
+    expect(await invitations.claim(taken.invitation.id)).toBe(true);
+    expect(await invitations.claim(taken.invitation.id)).toBe(false);
+    expect(await invitations.revoke(taken.invitation.id)).toBeUndefined();
+    const withdrawn = await invite(address("withdrawn"));
+    await invitations.revoke(withdrawn.invitation.id);
+    expect(await invitations.claim(withdrawn.invitation.id)).toBe(false);
   });
 
   test("is stored as a digest, and its code travels in the part of a link no server sees", async () => {

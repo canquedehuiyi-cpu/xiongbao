@@ -23,6 +23,7 @@ import {
   queuedResultRunId,
   queuedResultText,
 } from "../src/devices/queued-results";
+import { configureConsentGate } from "../src/legal/gate";
 import { runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -134,7 +135,9 @@ function gatewayFor(
       name: "unused",
       isolation: "per-person",
       locate: async () => {
-        throw new Error("A paired machine is never located through the provider.");
+        throw new Error(
+          "A paired machine is never located through the provider.",
+        );
       },
       status: async (seat) => ({ botId: seat.botId, state: "ready" }),
       list: async () => [],
@@ -302,6 +305,41 @@ test("a command queued for an away machine reports its result into the conversat
   expect(second.frames.filter((frame) => frame.type === "action")).toEqual([]);
 });
 
+test("a command queued before new terms stays queued until its person agrees, then runs once", async () => {
+  const asked = await conversation("terms");
+  const target = { tenantId: asked.tenant, deviceId: "laptop" };
+  const { channel } = deployment();
+  const queued = await runCommand(
+    gatewayFor(channel, target),
+    asked,
+    "npm test",
+  );
+  expect(queued).toMatchObject({ queued: true });
+  let agreed = false;
+  configureConsentGate({
+    version: `queued-${suite}`,
+    due: async () => !agreed,
+  });
+  try {
+    const laptop = machine(channel, target, {
+      ok: true,
+      output: { command: "npm test", exitCode: 0, stdout: "", stderr: "" },
+    });
+    const ran = () =>
+      laptop.frames.filter((frame) => frame.type === "action").length;
+    laptop.attach();
+    await settle(100);
+    expect(await channel.flush(target)).toBe(0);
+    expect(ran()).toBe(0);
+    agreed = true;
+    // What its next heartbeat does.
+    expect(await channel.flush(target)).toBe(1);
+    expect(ran()).toBe(1);
+  } finally {
+    configureConsentGate(undefined);
+  }
+});
+
 test("two replicas told at once post the result once", async () => {
   const asked = await conversation("race");
   const target = { tenantId: asked.tenant, deviceId: "laptop" };
@@ -352,9 +390,10 @@ test("an outcome the machine never confirmed is reported as unknown, and the dev
   expect(said).toHaveLength(1);
   expect(String(said[0]?.content)).toContain("没有收到确认结果");
   expect(String(said[0]?.content)).toContain("暂停");
-  expect((await queue.receipt(target, (await noticeOf(target))[0]?.key ?? ""))?.state).toBe(
-    "unknown",
-  );
+  expect(
+    (await queue.receipt(target, (await noticeOf(target))[0]?.key ?? ""))
+      ?.state,
+  ).toBe("unknown");
 });
 
 test("a refused action and a non-command action read as what they are", () => {
@@ -388,7 +427,11 @@ test("a refused action and a non-command action read as what they are", () => {
     origin,
     receipt: {
       state: "completed",
-      output: { exitCode: 0, stdout: `${"x".repeat(5000)}\`\`\`end`, stderr: "" },
+      output: {
+        exitCode: 0,
+        stdout: `${"x".repeat(5000)}\`\`\`end`,
+        stderr: "",
+      },
     },
   });
   expect(long).toContain("（已截断）");
@@ -419,7 +462,9 @@ test("another tenant never sees the result, and a conversation that is not the a
     const rows = await noticeOf(target);
     return (
       rows.length === 2 &&
-      rows.every((row) => ["posted", "skipped"].includes(String(row.notice?.state)))
+      rows.every((row) =>
+        ["posted", "skipped"].includes(String(row.notice?.state)),
+      )
     );
   });
   const rows = await noticeOf(target);
@@ -427,7 +472,9 @@ test("another tenant never sees the result, and a conversation that is not the a
     "posted",
     "skipped",
   ]);
-  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(1);
+  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(
+    1,
+  );
 
   // The other tenant: its own conversation is untouched, and the owner's reads as nothing at all.
   expect(notices(await messagesOf(other.tenant, other.threadId))).toEqual([]);
@@ -475,6 +522,8 @@ test("a conversation that is mid-run is not interrupted: the result waits and is
       notices(await messagesOf(asked.tenant, asked.threadId)).length === 1,
   );
   await settle(100);
-  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(1);
+  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(
+    1,
+  );
   expect((await noticeOf(target))[0]?.notice?.state).toBe("posted");
 });

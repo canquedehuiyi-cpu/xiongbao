@@ -2207,6 +2207,80 @@ describe("group conversations in PostgreSQL", () => {
     });
   });
 
+  test("a turn cut off before new terms were published is closed for the group while its sender has yet to agree", async () => {
+    const owner = await person();
+    await as(owner, async () => {
+      const ada = await bot(owner, "Ada");
+      const grace = await bot(owner, "Grace");
+      let answered = 0;
+      const { conversations } = service({
+        replies: {
+          [grace]: () => {
+            answered += 1;
+            return "On it.";
+          },
+        },
+      });
+      const channel = await conversations.create(owner.id, {
+        agentIds: [ada, grace],
+      });
+      const id = `${prefix}-cut-off`;
+      await conversations.send(owner.id, channel.id, {
+        id,
+        text: "@Ada @Grace status?",
+      });
+      // What a server that stopped during Ada's turn leaves: her place, and the message handed out once.
+      await database.insert(groupMessages).values({
+        id: `${id}:${ada}`,
+        channelId: channel.id,
+        ownerUserId: owner.id,
+        agentId: ada,
+        text: "",
+        status: "running",
+      });
+      const lease = (leaseUntil: Date) =>
+        database
+          .update(workItems)
+          .set({ attempts: 1, claimedBy: "gone", leaseUntil })
+          .where(eq(workItems.key, id));
+      const placeOf = async (agentId: string) =>
+        (await database
+          .select({ status: groupMessages.status, text: groupMessages.text })
+          .from(groupMessages)
+          .where(eq(groupMessages.id, `${id}:${agentId}`))) as unknown[];
+      const legal = createLegalConsent(database, {
+        version: `group-${randomUUID()}`,
+        contentDigest: "digest",
+      });
+      configureConsentGate(legal);
+      try {
+        // Another worker may still have it.
+        await lease(new Date(Date.now() + 60_000));
+        await drain(conversations);
+        expect(await placeOf(ada)).toEqual([{ status: "running", text: "" }]);
+
+        await lease(new Date(Date.now() - 1_000));
+        await drain(conversations);
+        expect(await placeOf(ada)).toEqual([
+          {
+            status: "failed",
+            text: "This Bot's earlier turn stopped before its outcome was saved. It was not repeated.",
+          },
+        ]);
+        expect(await placeOf(grace)).toEqual([]);
+
+        await legal.accept(owner.id);
+        await drain(conversations);
+        expect(answered).toBe(1);
+        expect(await placeOf(grace)).toEqual([
+          { status: "completed", text: "On it." },
+        ]);
+      } finally {
+        configureConsentGate(undefined);
+      }
+    });
+  });
+
   test("a peer turn resumed after an approval keeps its depth in the Bot-to-Bot chain", async () => {
     const owner = await person();
     await as(owner, async () => {

@@ -11,10 +11,10 @@ export type AccountUser = {
 };
 export type Entitlement = { plan: string; expiresAt: Date | null };
 
-/** 账号服务说了「不行」：票据无效、账号停用、没有这个人。 */
+/** 不能进来：票据无效、账号停用、没有这个人；`closed` 是本人在本站注销了，熊宝账号那边是好的。 */
 export class AccountRefusedError extends Error {
   override name = "AccountRefusedError";
-  constructor(readonly reason: "ticket" | "disabled" | "missing") {
+  constructor(readonly reason: "ticket" | "disabled" | "missing" | "closed") {
     super(`account refused: ${reason}`);
   }
 }

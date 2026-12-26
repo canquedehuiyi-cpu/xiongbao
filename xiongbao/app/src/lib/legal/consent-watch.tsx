@@ -2,7 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { useEffect } from "react";
 import { authKeys } from "@/lib/auth/queries";
-import { CONSENT_DUE, RequestError } from "@/lib/client";
+import { CONSENT_DUE, onConsentDue } from "@/lib/client";
 
 /**
  * 页面开着的时候协议换了版本：服务器从那时起拒绝这个人的写入和对话（`server/src/legal/gate.ts`），页面却还
@@ -18,12 +18,7 @@ function askForConsent(): void {
   });
 }
 
-/** 任何读写失败都问一句：是不是因为没同意。 */
-export function askConsentIfRefused(error: unknown): void {
-  if (error instanceof RequestError && error.consentDue) askForConsent();
-}
-
-/** 一轮对话的 `RUN_ERROR` 也一样。 */
+/** 一轮对话的 `RUN_ERROR`。普通请求由 `client.ts` 的 `noticeConsent` 看，挂着的时候接过来。 */
 export function askConsentIfRunRefused(event: unknown): void {
   if ((event as { code?: unknown } | undefined)?.code === CONSENT_DUE)
     askForConsent();
@@ -42,8 +37,11 @@ export function ConsentWatch() {
       await router.invalidate();
     };
     goAndAsk = go;
+    onConsentDue(askForConsent);
     return () => {
-      if (goAndAsk === go) goAndAsk = undefined;
+      if (goAndAsk !== go) return;
+      goAndAsk = undefined;
+      onConsentDue(undefined);
     };
   }, [queryClient, router]);
   return null;

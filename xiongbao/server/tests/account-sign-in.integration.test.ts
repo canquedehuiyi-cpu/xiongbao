@@ -9,6 +9,7 @@ import {
 } from "@ag-ui/client";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { type Observable, ReplaySubject } from "rxjs";
+import { moveToTeam } from "../src/agents/profile-store";
 import { createWakeUpRunner, createWakeUpStore } from "../src/agents/wake-up";
 import { createAuth } from "../src/auth";
 import { createAutomationStore } from "../src/automations/store";
@@ -38,17 +39,16 @@ import {
 } from "../src/db/schema";
 import { createHeartbeatRunner } from "../src/heartbeat/runner";
 import { createHeartbeatStore } from "../src/heartbeat/store";
-import { moveToTeam } from "../src/agents/profile-store";
 import { createProactiveStore } from "../src/proactive/store";
+import { requireOpenGoal } from "../src/responsibilities/paused-goal";
+import { createResponsibilityStore } from "../src/responsibilities/store";
+import { createRoutineRunner } from "../src/routines/runner";
+import { createRoutineStore } from "../src/routines/store";
 import { createCardAutonomy } from "../src/tasks/card-autonomy";
 import { createBoardCards } from "../src/tasks/claim";
 import { createDelivery } from "../src/tasks/delivery";
 import { NotNudgeable } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
-import { requireOpenGoal } from "../src/responsibilities/paused-goal";
-import { createResponsibilityStore } from "../src/responsibilities/store";
-import { createRoutineRunner } from "../src/routines/runner";
-import { createRoutineStore } from "../src/routines/store";
 import {
   asPlatform,
   runAsClaimedTenant,

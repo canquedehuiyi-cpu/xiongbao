@@ -26,6 +26,7 @@ import type {
   SignInFillInput,
   SignInFillResult,
 } from "../src/computer/schema";
+import { configureConsentGate } from "../src/legal/gate";
 import {
   createPasswordRoutes,
   createSignInRoutes,
@@ -380,6 +381,32 @@ describe("the other answers", () => {
     await expect(
       service.submit("owner", request.id, actor, { password: PASSWORD }),
     ).rejects.toThrow(/no longer open/);
+  });
+
+  test("one a turn waits on does not expire while its person has new terms to agree to", async () => {
+    const { store, service, resolved } = setup();
+    const request = await service.request({
+      ownerUserId: "owner",
+      botId: "bot",
+      site: "example.com",
+      actor,
+    });
+    const row = store.requests.get(request.id);
+    if (!row) throw new Error("no request");
+    row.expiresAt = new Date(Date.now() - 1_000);
+    row.continuation = { runId: "run" } as never;
+    let agreed = false;
+    configureConsentGate({ version: "sign-in", due: async () => !agreed });
+    try {
+      // Closing it carries the turn on, and that one try would be refused and lost.
+      expect((await service.get("owner", request.id)).status).toBe("pending");
+      expect(resolved).toEqual([]);
+      agreed = true;
+      expect((await service.get("owner", request.id)).status).toBe("expired");
+      expect(resolved.map(({ id }) => id)).toEqual([request.id]);
+    } finally {
+      configureConsentGate(undefined);
+    }
   });
 
   test("an expired request closes itself", async () => {

@@ -21,6 +21,8 @@ import {
 } from "../src/db/schema";
 import { createLegalConsent } from "../src/legal/consent";
 import { configureConsentGate } from "../src/legal/gate";
+import { createClosureStore } from "../src/people/closure";
+import { CLOSED_ACCOUNT_MESSAGE } from "../src/people/self-closure";
 import { createPeopleStore } from "../src/people/store";
 import { createPhoneMcpRoutes } from "../src/phone-tasks/mcp-routes";
 import { createPhoneTaskRunner } from "../src/phone-tasks/runner";
@@ -35,6 +37,10 @@ import {
   createInviteeLookup,
   UNINVITED_MESSAGE,
 } from "../src/xiongbao-account/invitee";
+import {
+  forgetAccountOnly,
+  settleAccountOnly,
+} from "../src/xiongbao-account/only";
 import { createAccountRoutes } from "../src/xiongbao-account/routes";
 import { createAccountService } from "../src/xiongbao-account/service";
 import { createAccountSessions } from "../src/xiongbao-account/session";
@@ -80,7 +86,10 @@ const client = createAccountClient({
 
 const people = createPeopleStore(database, []);
 /** 同一个库，按登记方式配的一套登录：网页入口和认人的服务。 */
-function site(signUp: SignUpMode) {
+function site(
+  signUp: SignUpMode,
+  { only = false, admins = [] as string[] } = {},
+) {
   const auth = createAuth(
     {
       auth: {
@@ -88,10 +97,10 @@ function site(signUp: SignUpMode) {
         secret: "x".repeat(40),
         trustedOrigins: [APP],
         signUp,
-        initialAdminEmails: [],
+        initialAdminEmails: admins,
         allowedEmailDomains: [],
       },
-      xiongbaoAccount: { only: false },
+      xiongbaoAccount: { only },
       keyEncryptionKey: Buffer.alloc(32, 7).toString("base64"),
     } as unknown as DeploymentConfig,
     database,
@@ -135,7 +144,7 @@ function site(signUp: SignUpMode) {
       cookies: back.headers.getSetCookie(),
     };
   };
-  return { service, enter };
+  return { auth, service, enter };
 }
 const invited = site("invite");
 const open = site("open");
@@ -313,6 +322,16 @@ test("邀请只放编号对得上的那一个账号进来，只用一次，不�
   expect((await invited.enter(id)).at).toBe("/");
 });
 
+test("受邀的人第一次来就同时来了几个请求：都进得来，只开一个户", async () => {
+  const id = newAccount();
+  await invite(id);
+  const arrived = await Promise.all(
+    [1, 2, 3].map(() => invited.enter(id).then(({ at }) => at)),
+  );
+  expect(arrived).toEqual(["/", "/", "/"]);
+  expect((await personOf(id))?.role).toBe("user");
+});
+
 test("撤回的、过期的邀请不算数", async () => {
   const withdrawn = newAccount();
   const { id } = await invite(withdrawn);
@@ -331,7 +350,7 @@ test("撤回的、过期的邀请不算数", async () => {
   }
 });
 
-test("发邀请的管理员被移除或不再是管理员以后，他发出的邀请不算数", async () => {
+test("发邀请的管理员被移除或不再是管理员，他发出的邀请当场撤回，以后恢复了也不回来", async () => {
   const boss = `boss-${suite}`;
   await asPlatform(async () => {
     await database
@@ -340,23 +359,160 @@ test("发邀请的管理员被移除或不再是管理员以后，他发出的�
     await setRole(database, boss, "admin");
   });
   const id = newAccount();
-  const invitation = await invite(id, boss);
-  const listed = async () =>
-    (await asPlatform(() => invitationStore.listOpen())).some(
+  const listed = async (invitation: { id: string }) =>
+    (await asPlatform(() => invitationStore.listOpen())).find(
       (each) => each.id === invitation.id,
     );
-  expect(await listed()).toBe(true);
+  const leavings = [
+    {
+      leave: () => setRole(database, boss, "user"),
+      back: () => setRole(database, boss, "admin"),
+    },
+    {
+      leave: () => people.revoke(boss, "another-admin"),
+      back: () => people.restore(boss),
+    },
+  ];
+  // 别人发的不受影响。
+  const kept = await invite(newAccount());
+  for (const { leave, back } of leavings) {
+    const invitation = await invite(id, boss);
+    // 名单上写明是谁发的。
+    expect(await listed(invitation)).toMatchObject({ invitedBy: "Boss" });
+    await asPlatform(async () => void (await leave()));
+    expect(await listed(invitation)).toBeUndefined();
+    expect((await invited.enter(id)).at).toBe("/sign?account=uninvited");
+    await asPlatform(async () => void (await back()));
+    expect(await listed(invitation)).toBeUndefined();
+    expect((await invited.enter(id)).at).toBe("/sign?account=uninvited");
+    expect(await personOf(id)).toBeUndefined();
+  }
+  expect(await listed(kept)).toMatchObject({ invitedBy: null });
 
-  await asPlatform(() => setRole(database, boss, "user"));
-  expect((await invited.enter(id)).at).toBe("/sign?account=uninvited");
+  // 改成管理员时已经是管理员的，不算离开。
+  const again = await invite(id, boss);
   await asPlatform(() => setRole(database, boss, "admin"));
-  await asPlatform(() => people.revoke(boss, "another-admin"));
-  expect(await listed()).toBe(false);
-  expect((await invited.enter(id)).at).toBe("/sign?account=uninvited");
-  expect(await personOf(id)).toBeUndefined();
-
-  await asPlatform(() => people.restore(boss));
+  expect(await listed(again)).toBeDefined();
   expect((await invited.enter(id)).at).toBe("/");
+});
+
+test("本人注销以后再用熊宝账号来：说清是注销了，不说成熊宝账号停用；管理员停用的照旧", async () => {
+  const id = newAccount();
+  await invite(id);
+  await invited.enter(id);
+  const person = await personOf(id);
+  if (!person) throw new Error("no person");
+  const refusedAs = async () => {
+    const web = (await invited.enter(id)).at;
+    const answer = await phoneCall(id);
+    expect(answer.status).toBe(403);
+    return { web, phone: ((await answer.json()) as { error: unknown }).error };
+  };
+
+  await runAsTenant(person.id, () =>
+    createClosureStore(database, people, async () => true).close(person.id),
+  );
+  expect(await refusedAs()).toEqual({
+    web: "/sign?account=closed",
+    phone: { code: "account_disabled", message: CLOSED_ACCOUNT_MESSAGE },
+  });
+
+  await asPlatform(() => people.restore(person.id));
+  await asPlatform(() => people.revoke(person.id, "an-admin"));
+  expect(await refusedAs()).toEqual({
+    web: "/sign?account=disabled",
+    phone: { code: "account_disabled", message: "这个熊宝账号不可用。" },
+  });
+  await asPlatform(() => people.restore(person.id));
+  expect((await invited.enter(id)).at).toBe("/");
+});
+
+test("熊宝账号停用着、本人又注销的：熊宝那边重新启用，也不算恢复", async () => {
+  const id = newAccount();
+  await invite(id);
+  await invited.enter(id);
+  const person = await personOf(id);
+  const account = aigc.accounts.get(id);
+  if (!person || !account) throw new Error("no person");
+  account.disabled = true;
+  expect((await invited.enter(id)).at).toBe("/sign?account=disabled");
+  // 停用的那一刻，他页面上的「注销」已经点下去了。
+  await runAsTenant(person.id, () =>
+    createClosureStore(database, people, async () => true).close(person.id),
+  );
+  account.disabled = false;
+  expect((await invited.enter(id)).at).toBe("/sign?account=closed");
+  expect(await isAccessRevoked(database, person.id)).toBe(true);
+});
+
+test("只留熊宝账号登录：公司的单点登录也关上，配置里的管理员照旧能应急", async () => {
+  const boss = `boss-${suite}@xb-invite.test`;
+  const validate = (only: boolean) =>
+    site("invite", { only, admins: [boss] }).auth.options.user.validateUserInfo;
+  const arrive = (only: boolean, email: string, method: "sso-oidc" | "oauth") =>
+    validate(only)(
+      {
+        user: { email, emailVerified: true },
+        source: { method, action: "sign-in" },
+      } as never,
+      null as never,
+    );
+  const refused = {
+    error: "account_only",
+    errorDescription: "请用熊宝账号登录。",
+  };
+  const worker = `worker-${suite}@xb-invite.test`;
+  expect(await arrive(false, worker, "sso-oidc")).toBeUndefined();
+  expect(await arrive(true, worker, "sso-oidc")).toEqual(refused);
+  expect(await arrive(true, worker, "oauth")).toEqual(refused);
+  expect(await arrive(true, boss, "sso-oidc")).toBeUndefined();
+});
+
+test("只留熊宝账号登录以后，恢复一个没绑的邮箱用户：重启不会因此放开原来的登录；中途退回时用过原来登录的才算", async () => {
+  const old = `old-${suite}`;
+  const email = `${old}@xb-invite.test`;
+  const past = new Date(Date.now() - 86_400_000);
+  await asPlatform(async () => {
+    await database
+      .insert(users)
+      .values({ id: old, name: "老成员", email, createdAt: past });
+    await database
+      .insert(revokedAccess)
+      .values({ email, revokedBy: "an-admin" });
+  });
+  // 库里别的测试留下的人不算。
+  const others = (
+    await asPlatform(() => database.select({ email: users.email }).from(users))
+  )
+    .map((each) => each.email.toLowerCase())
+    .filter((each) => each !== email);
+  const deps = { database, client, initialAdminEmails: others };
+  const settle = () => settleAccountOnly(deps, true);
+  try {
+    expect((await settle()).only).toBe(true);
+    await asPlatform(() => people.restore(old));
+    // 他还是进不来，启动日志里点名；别人的登录不受影响。
+    expect(await settle()).toEqual({
+      only: true,
+      blockers: [],
+      shutOut: [old],
+    });
+
+    // 退回旧版期间他用邮箱登录过：再升级回来，不能把他关在外面。
+    await asPlatform(() =>
+      database
+        .update(users)
+        .set({ lastSignedInAt: new Date(Date.now() + 1000) })
+        .where(eq(users.id, old)),
+    );
+    expect(await settle()).toEqual({
+      only: false,
+      blockers: [{ userId: old, reason: "unlinked" }],
+    });
+  } finally {
+    await forgetAccountOnly(database);
+    await asPlatform(() => database.delete(users).where(eq(users.id, old)));
+  }
 });
 
 test("关上公开注册以前就来过的熊宝账号照常登录、照常派任务", async () => {
@@ -488,6 +644,39 @@ test("排着队时协议换了版本：任务不开工、不花钱，写明还�
     error: { code: "consent_required" },
   });
   expect(turns).toBe(0);
+});
+
+test("派成了、手机没收到回答，协议又换了版本：同一个 requestId 重试照答原来那件，不开工；同意以后才开工", async () => {
+  const id = newAccount();
+  await invite(id);
+  const kicked: string[] = [];
+  const watching = {
+    ...runner,
+    kick: async (_owner: string, taskId: string) => void kicked.push(taskId),
+  };
+  const deps = { ...phoneDeps, runner: watching };
+  const sent = task();
+  const { taskId } = await (
+    await phoneFor(id, createPhoneMcpRoutes(deps))
+  )("createTask", sent);
+  expect(kicked).toEqual([taskId]);
+
+  configureConsentGate(consent);
+  const call = await phoneFor(
+    id,
+    createPhoneMcpRoutes({ ...deps, legal: { ...consent, ...SHOWN } }),
+  );
+  const again = { refused: false, taskId, reused: true };
+  expect(await call("createTask", sent)).toMatchObject(again);
+  expect(kicked).toEqual([taskId]);
+  // 新的一件还是要先同意。
+  expect(await call("createTask", task())).toMatchObject({
+    refused: true,
+    error: { code: "consent_required" },
+  });
+  await call("acceptTerms", { version: VERSION });
+  expect(await call("createTask", sent)).toMatchObject(again);
+  expect(kicked).toEqual([taskId, taskId]);
 });
 
 test("没有公布协议的部署：不用同意，也没有可同意的", async () => {

@@ -10,6 +10,8 @@
  *   - `accepted_at`、`accepted_user_id`：谁在什么时候用它注册；`revoked_at`：什么时候撤回。
  *     用过的不能撤回，撤回的不能再用（`signup_invitations_settled_once`）。
  *   - `signup_invitations_one_open`：一个邮箱同时最多一份还没用、没撤回的邀请。
+ *   - 发邀请的人被停用、移除、注销（`revoked_access` 多一行）或不再是管理员（`user_roles` 少一行 `admin`），他
+ *     还没用掉的邀请当场撤回（`xiongbao_invitations_leave_with_inviter`）；以后恢复了，也要重新邀请。
  *   - 部署级身份数据，与 `users`、`sessions`、`revoked_access` 一样没有租户列、不开行级安全；只有登录流程
  *     和管理员接口读写。不授予 DELETE：邀请只标记，不删除。
  * - `legal_acceptances`：谁在什么时候同意了哪一版用户协议和隐私政策。
@@ -20,6 +22,9 @@
  * - 先 REVOKE 再 GRANT：0000 的默认权限会把新表的四种权限都给 `xiongbao_app`。
  *
  * 回滚：
+ *   DROP TRIGGER "xiongbao_invitations_leave_with_inviter" ON "public"."revoked_access";
+ *   DROP TRIGGER "xiongbao_invitations_leave_with_inviter" ON "public"."user_roles";
+ *   DROP FUNCTION "public"."xiongbao_invitations_leave_with_inviter"();
  *   DROP TABLE "public"."legal_acceptances";
  *   DROP TABLE "public"."signup_invitations";
  */
@@ -47,6 +52,31 @@ CREATE UNIQUE INDEX signup_invitations_one_open ON public.signup_invitations USI
 REVOKE ALL ON TABLE public.signup_invitations FROM xiongbao_app;
 --> statement-breakpoint
 GRANT SELECT,INSERT,UPDATE ON TABLE public.signup_invitations TO xiongbao_app;
+--> statement-breakpoint
+-- SECURITY DEFINER：改 user_roles 的是 xiongbao_role_writer，它碰不到邀请表。
+CREATE FUNCTION public.xiongbao_invitations_leave_with_inviter() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public'
+    AS $$
+DECLARE
+  gone text[];
+BEGIN
+  IF TG_TABLE_NAME = 'user_roles' THEN
+    gone := ARRAY[OLD.user_id];
+  ELSE
+    SELECT array_agg(id) INTO gone FROM public.users WHERE lower(email) = NEW.email;
+  END IF;
+  UPDATE public.signup_invitations
+     SET revoked_at = now()
+   WHERE accepted_at IS NULL AND revoked_at IS NULL AND invited_by = ANY (gone);
+  RETURN NULL;
+END $$;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION public.xiongbao_invitations_leave_with_inviter() FROM PUBLIC;
+--> statement-breakpoint
+CREATE TRIGGER xiongbao_invitations_leave_with_inviter AFTER INSERT ON public.revoked_access FOR EACH ROW EXECUTE FUNCTION public.xiongbao_invitations_leave_with_inviter();
+--> statement-breakpoint
+CREATE TRIGGER xiongbao_invitations_leave_with_inviter AFTER DELETE ON public.user_roles FOR EACH ROW WHEN (OLD.role = 'admin'::public.role) EXECUTE FUNCTION public.xiongbao_invitations_leave_with_inviter();
 --> statement-breakpoint
 CREATE TABLE public.legal_acceptances (
     tenant_id text DEFAULT current_setting('app.tenant_id'::text, true) NOT NULL,

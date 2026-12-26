@@ -56,9 +56,10 @@ function invitationStore(
       asked.push(input);
       return made;
     },
-    listOpen: async () => [INVITATION],
+    listOpen: async () => [{ ...INVITATION, invitedBy: "Boss" }],
     revoke: async (id) => (id === INVITATION.id ? INVITATION : undefined),
     forCode: async () => undefined,
+    claim: async () => true,
     forVerifiedAddress: async () => undefined,
     accept: async () => undefined,
   };
@@ -239,7 +240,7 @@ describe("inviting somebody", () => {
       accountOnly: true,
     });
     expect((await request(PATH, json({ email: "a@team.test" }))).status).toBe(
-      400,
+      409,
     );
     expect(asked).toEqual([]);
     expect((await request(PATH, json({ accountId: ACCOUNT }))).status).toBe(

@@ -76,7 +76,7 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 | `daily_limit`、`monthly_limit` | 次数用完 |
 | `account_unavailable` | 暂时核对不了账号，稍后再派 |
 | `paused` | 总开关关着，不收新任务 |
-| `consent_required` | 本人还没同意协议，`error.consent` 里有要同意的那一版。没有建任务，不算次数 |
+| `consent_required` | 本人还没同意协议，`error.consent` 里有要同意的那一版。没有建任务，不算次数。用已经派成的 `requestId` 重试不会这样答，照旧答原来那件 |
 | `consent_outdated` | 交来的 `version` 不是现在这一版，`error.consent` 里是新的，重新给本人看 |
 | `consent_not_needed` | 这里没有公布协议，不用同意 |
 
@@ -85,7 +85,7 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 403 `invitation_required` 是这个熊宝账号还没受到邀请（见「[登录](#登录)」），这边没有建任何东西。**不要自动重试**，把 `message` 和他的账号编号给本人看：
 新成员把编号发给管理员，受到邀请以后再派；已经有账户的，在网页上用原来的方式登录，再到「设置」里绑定。
 
-`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`paused`（总开关关了）、`consent_required`（排队时协议换了新版本，没有开始）、`failed`。
+`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`paused`（总开关关了）、`consent_required`（协议换了新版本，这件没有做完；次数照算，同意以后换一个新的 `requestId` 再派）、`failed`。
 
 ### 先同意协议
 
@@ -188,14 +188,14 @@ COMMIT;
 
 ## 只留熊宝账号登录
 
-`XIONGBAO_ACCOUNT_ONLY` 默认关，一直关着就行。打开以后原来的登录全关，没绑好熊宝账号的人再也进不来，他的定时任务却没有人管得了，所以有一个这样的人就不切换。
+`XIONGBAO_ACCOUNT_ONLY` 默认关，一直关着就行。打开以后原来的登录全关，公司的单点登录和 Microsoft 令牌也关，没绑好熊宝账号的人再也进不来，他的定时任务却没有人管得了，所以有一个这样的人就不切换。和管理页的「强制 SSO」只能开一样：那个开着，这个不生效；这个开着，那个打不开。
 
 1. 切换前在服务端的环境里跑 `bun scripts/check-account-only.ts`（自带数据库的容器用下面那条命令）。它只读，逐个列出会进不来的人：`unlinked` 还没绑，`closed` 绑着的账号停用或注销了，`unverified` 是 AIGC 连不上、没法确认。`INITIAL_ADMIN_EMAILS` 里的人不用绑。退出码 0 才可以切换。
 
    ```bash
    docker exec <容器名> sh -c 'export DATABASE_URL="$(cat /run/s6/container_environment/DATABASE_URL)"; cd /app/server && bun scripts/check-account-only.ts'
    ```
-2. 设成 `true` 重启。服务端会自己再查一遍，没过就**不生效**：原来的登录照旧开着，日志里有一行 `xiongbao-account-only-refused`，写明是谁。查过、切换了，以后重启不再问 AIGC，但还会看有没有没绑的人：有就不算切换过，原来的登录重新打开。中途退回过旧版、或去掉过 `XIONGBAO_ACCOUNT_*` 的，期间可能有人用邮箱注册，再升级或加回来**之前**先设成 `false`，查过再切换。切换着的时候，管理员恢复一个以前移出的、没绑熊宝账号的邮箱用户，下次重启也会因为他把原来的登录全部重新打开。要恢复这样的人，先设回 `false` 重启，让他用原来的登录进来绑好，再重新切换。
+2. 设成 `true` 重启。服务端会自己再查一遍，没过就**不生效**：原来的登录照旧开着，日志里有一行 `xiongbao-account-only-refused`，写明是谁。查过、切换了，以后重启不再问 AIGC，但还会看有没有没绑的人在切换以后注册过、或者用原来的登录进来过：有就不算切换过，原来的登录重新打开。中途退回过旧版、或去掉过 `XIONGBAO_ACCOUNT_*` 的，期间可能有人用邮箱注册，再升级或加回来**之前**先设成 `false`，查过再切换。切换着的时候，管理员恢复一个以前移出的、没绑熊宝账号的邮箱用户，或者公司目录开通了新人，他们都进不来，原来的登录也不会因此打开；重启时日志里有一行 `xiongbao-account-only-shut-out` 点名。要让这样的人进来，先设回 `false` 重启，让他用原来的登录进来绑好，再重新切换。
 3. 切换以后，原来有别的登录、又绑了熊宝账号的人，熊宝账号一停用或注销，他所有的任务都停，邮箱安排的也停，因为他两头都进不来了。`INITIAL_ADMIN_EMAILS` 里的管理员还能应急登录，邮箱安排的照跑。
 4. 退回：设回 `false` 重启。原来的登录马上能用，内容都在；因此停下的任务，本人用原来的登录登录后在恢复入口里一件一件恢复。下次再切换要重新查。
 

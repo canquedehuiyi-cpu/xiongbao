@@ -62,6 +62,34 @@ function quotaDetails(value: unknown): QuotaErrorDetails | undefined {
 /** The server's code for it, on a refused request and on a turn's `RUN_ERROR` alike. */
 export const CONSENT_DUE = "legal_consent_required";
 
+let consentWatch: (() => void) | undefined;
+
+/** Who to tell that new terms are waiting for this person's agreement (`lib/legal/consent-watch.tsx`). */
+export function onConsentDue(ask: (() => void) | undefined): void {
+  consentWatch = ask;
+}
+
+/**
+ * The same response, looked at for one refusal: this person has not agreed to the terms in force.
+ *
+ * Read off the answer rather than off what the caller throws, because many callers turn a refusal into
+ * a value or into their own error and the person would then never be asked. Every request made here
+ * passes through; the few places that call `fetch` themselves wrap it.
+ */
+export function noticeConsent(response: Response): Response {
+  if (response.status === 403 && consentWatch)
+    void response
+      .clone()
+      .json()
+      .then(
+        (body: unknown) => {
+          if (errorRecord(body)?.code === CONSENT_DUE) consentWatch?.();
+        },
+        () => undefined,
+      );
+  return response;
+}
+
 /**
  * A refusal from the server: its own sentence, and the status it came with.
  *
@@ -73,29 +101,29 @@ export const CONSENT_DUE = "legal_consent_required";
 export class RequestError extends Error {
   readonly status: number;
   readonly quota: QuotaErrorDetails | undefined;
-  /** Refused because this person has not agreed to the terms in force (`lib/legal/consent-watch.tsx`). */
-  readonly consentDue: boolean;
 
   constructor(message: string, status: number, details: unknown = undefined) {
     super(message);
     this.status = status;
     this.quota = quotaDetails(details);
-    this.consentDue = errorRecord(details)?.code === CONSENT_DUE;
   }
 }
 
 /** Every request in this app is authenticated, and every one of them is JSON or nothing. */
 async function send(path: string, options: ClientOptions): Promise<Response> {
-  return fetch(path, {
-    method: options.method,
-    credentials: "include",
-    headers:
-      options.body === undefined
-        ? undefined
-        : { "content-type": "application/json" },
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
-    ...(options.signal ? { signal: options.signal } : {}),
-  });
+  return noticeConsent(
+    await fetch(path, {
+      method: options.method,
+      credentials: "include",
+      headers:
+        options.body === undefined
+          ? undefined
+          : { "content-type": "application/json" },
+      body:
+        options.body === undefined ? undefined : JSON.stringify(options.body),
+      ...(options.signal ? { signal: options.signal } : {}),
+    }),
+  );
 }
 
 /**

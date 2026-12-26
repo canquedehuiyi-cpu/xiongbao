@@ -21,14 +21,15 @@
  *   bun scripts/grant-admin.ts 0b0f1c1e-7f0a-4a43-9b57-8d8a4a3f6c11
  *
  * Somebody the number already signs in is promoted. Otherwise that account, and no other, comes in as an
- * administrator within the day; the sign-in page shows people their own number when they try.
+ * administrator within the day; the sign-in page shows people their own number when they try. A row that
+ * holds the number's own address with another way to sign in is somebody else's, and is never promoted.
  *
  * Needs DATABASE_URL (the application role) and ROLE_WRITER_DATABASE_URL (the only role allowed to
  * write identity roles), exactly as the server does; for a link, the address the app is served at too
  * (XIONGBAO_PUBLIC_URL or BETTER_AUTH_URL, which a deployment has set already). Writes an audit row saying who was promoted and
  * that the deployment, not a person in the product, did it.
  */
-import { eq, or, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   createAuditStore,
   recordAuditEvent,
@@ -48,7 +49,7 @@ import {
 } from "../src/auth/roles";
 import { appUrlFrom } from "../src/config";
 import { createDatabase } from "../src/db/client";
-import { users, xiongbaoAccountLinks } from "../src/db/schema";
+import { accounts, users, xiongbaoAccountLinks } from "../src/db/schema";
 import { runAsTenant } from "../src/tenant/context";
 import { ACCOUNT_ID } from "../src/xiongbao-account/client";
 import { accountEmail } from "../src/xiongbao-account/identity";
@@ -83,18 +84,16 @@ try {
 process.exit(code);
 
 async function grantAdmin(): Promise<number> {
-  const [user] = await application
-    .select({ id: users.id, email: users.email })
-    .from(users)
-    .leftJoin(xiongbaoAccountLinks, eq(xiongbaoAccountLinks.userId, users.id))
-    .where(
-      or(
-        eq(sql`lower(${users.email})`, email),
-        accountId ? eq(xiongbaoAccountLinks.accountId, accountId) : undefined,
-      ),
-    )
-    .limit(1);
+  const user = (await signedInBy(accountId)) ?? (await holderOf(email));
   if (!user) return inviteAdmin();
+  // Registered with a password before that was refused (0.2.28 and earlier): not the account's person, as
+  // `xiongbao-account/service.ts` answers it too.
+  if (accountId && "otherSignIn" in user && user.otherSignIn) {
+    console.error(
+      `Somebody else's sign-in already holds the address kept for ${accountId}, so nobody was made an administrator. Remove that person on the members page first (user id ${user.id}).`,
+    );
+    return 1;
+  }
   await initializeRoleWriter(application, writer);
   try {
     await setRole(application, user.id, "admin");
@@ -114,6 +113,28 @@ async function grantAdmin(): Promise<number> {
   });
   console.info(JSON.stringify({ type: "admin-granted", userId: user.id }));
   return 0;
+}
+
+/** Whoever a 熊宝 account signs in already, by its link. */
+async function signedInBy(accountId: string | undefined) {
+  if (!accountId) return undefined;
+  const [user] = await application
+    .select({ id: users.id, email: users.email })
+    .from(xiongbaoAccountLinks)
+    .innerJoin(users, eq(users.id, xiongbaoAccountLinks.userId))
+    .where(eq(xiongbaoAccountLinks.accountId, accountId))
+    .limit(1);
+  return user;
+}
+
+async function holderOf(address: string) {
+  const [user] = await application
+    .select({ id: users.id, email: users.email, otherSignIn: accounts.id })
+    .from(users)
+    .leftJoin(accounts, eq(accounts.userId, users.id))
+    .where(eq(sql`lower(${users.email})`, address))
+    .limit(1);
+  return user;
 }
 
 async function inviteAdmin(): Promise<number> {

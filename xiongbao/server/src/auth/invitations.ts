@@ -5,12 +5,13 @@
  * password sign-up verifies no mailbox, so without it anybody who guessed an invited address could take
  * it. Only the code's digest is stored, so reading the table does not let anybody in.
  *
- * USED ONCE, without a claim step. The account is created for the invited address and nothing else, and
- * `users.email` is unique, so two sign-ups racing on one link cannot both succeed. The row is marked
- * after the account exists, which leaves a sign-up that failed half-way free to try again.
+ * USED ONCE. It is claimed as the last step before the account is written, in one statement that also asks
+ * again whether it still works: one withdrawn, or whose sender was suspended, while its sign-up was on the
+ * way makes no account, and of two sign-ups racing on one link only one gets past. An account that then
+ * cannot be written leaves the invitation used, and an administrator invites again.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { and, desc, eq, gt, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
   revokedAccess,
@@ -48,6 +49,9 @@ export type OpenInvitation = {
   expiresAt: string;
 };
 
+/** One as the administrator's list shows it: with who sent it, or null for the server's own shell. */
+export type ListedInvitation = OpenInvitation & { invitedBy: string | null };
+
 export type InvitationGrant = { id: string; role: InvitationRole };
 
 /** Why an address could not be invited. */
@@ -71,7 +75,7 @@ export type InvitationStore = {
     | { ok: false; reason: InvitationRefusal }
   >;
   /** Invitations nobody has used and that still work, newest first. */
-  listOpen(): Promise<OpenInvitation[]>;
+  listOpen(): Promise<ListedInvitation[]>;
   /** Withdraw one. False when it is unknown, used or already withdrawn. */
   revoke(id: string): Promise<OpenInvitation | undefined>;
   /** The open invitation this code opens for this address. */
@@ -81,11 +85,10 @@ export type InvitationStore = {
    * for the mailbox, which is what the code stands in for, so no code is asked for.
    */
   forVerifiedAddress(email: string): Promise<InvitationGrant | undefined>;
-  /**
-   * Mark it used, and answer the role it grants. Undefined when it was withdrawn or replaced since it
-   * was looked up: then it grants nothing.
-   */
-  accept(id: string, userId: string): Promise<InvitationRole | undefined>;
+  /** Take it for the account about to be written. False when it stopped working since it was looked up. */
+  claim(id: string): Promise<boolean>;
+  /** Write down whose account a claimed one became. */
+  accept(id: string, userId: string): Promise<void>;
 };
 
 export const normalizeAddress = (email: string): string =>
@@ -113,7 +116,9 @@ export function createInvitationStore(database: Database): InvitationStore {
   );
   /**
    * Somebody removed, suspended or no longer an administrator lets nobody in any more, by an invitation
-   * they sent earlier either: it could be for an address of their own.
+   * they sent earlier either: it could be for an address of their own. The database withdraws those as
+   * they leave (`xiongbao_invitations_leave_with_inviter`, migration 0019), so that coming back does not
+   * bring them back. Asked here as well, for one written while its sender was leaving.
    */
   const inviterStands = or(
     eq(signupInvitations.invitedBy, SHELL_INVITER),
@@ -204,12 +209,16 @@ export function createInvitationStore(database: Database): InvitationStore {
 
     async listOpen() {
       const rows = await database
-        .select(columns)
+        .select({ row: columns, inviter: users.name, address: users.email })
         .from(signupInvitations)
+        .leftJoin(users, eq(users.id, signupInvitations.invitedBy))
         .where(working)
         .orderBy(desc(signupInvitations.createdAt))
         .limit(LIST_LIMIT);
-      return rows.map(shown);
+      return rows.map(({ row, inviter, address }) => ({
+        ...shown(row),
+        invitedBy: inviter?.trim() || address,
+      }));
     },
 
     async revoke(id) {
@@ -247,13 +256,26 @@ export function createInvitationStore(database: Database): InvitationStore {
       return row;
     },
 
-    async accept(id, userId) {
-      const [row] = await database
+    async claim(id) {
+      const taken = await database
         .update(signupInvitations)
-        .set({ acceptedAt: new Date(), acceptedUserId: userId })
-        .where(and(eq(signupInvitations.id, id), open))
-        .returning({ role: signupInvitations.role });
-      return row?.role;
+        .set({ acceptedAt: sql`now()` })
+        .where(and(eq(signupInvitations.id, id), working))
+        .returning({ id: signupInvitations.id });
+      return taken.length > 0;
+    },
+
+    async accept(id, userId) {
+      await database
+        .update(signupInvitations)
+        .set({ acceptedUserId: userId })
+        .where(
+          and(
+            eq(signupInvitations.id, id),
+            isNotNull(signupInvitations.acceptedAt),
+            isNull(signupInvitations.acceptedUserId),
+          ),
+        );
     },
   };
 }

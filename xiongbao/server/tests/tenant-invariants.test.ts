@@ -189,6 +189,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/auth/dev-actor.ts": { 'runAsTenant("platform"': 2 },
   "src/auth/guards.ts": { 'runAsTenant("platform"': 2 },
   "src/auth/role-writer-lifecycle.ts": { 'runAsTenant("platform"': 3 },
+  // 等本人同意新协议的那条群聊消息里，断在半路的员工的位置：认不出是谁的，所以一次看全部，只收尾这几行。
+  "src/channels/group.ts": { "asPlatform(": 1 },
   "src/channels/summary.ts": { 'runAsTenant("platform"': 2 },
   "src/computer/policy-store.ts": { 'runAsTenant("platform"': 1 },
   "src/computer/routes.ts": { "asAdminPlatform(": 1 },
@@ -353,7 +355,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/work/queue.ts": { 'runAsTenant("platform"': 6 },
   // 熊宝账号：来的人还没有会话，凭一次性票据或部署的服务密钥，所以按账号 id 找对应用户、建用户、开会话和
   // 巡查该核对谁都在 `platform` 帧；换套餐、留痕和更新对应关系在这个人自己的帧里。
-  "src/xiongbao-account/service.ts": { "asPlatform(": 5 },
+  "src/xiongbao-account/service.ts": { "asPlatform(": 6 },
   // 管理员按编号邀请熊宝账号前，问这个编号是不是已经是成员：只读对应的用户 id，答的只有「已是成员」或「已停用」。
   "src/xiongbao-account/invitee.ts": { "asPlatform(": 1 },
   // 会话和登录用的一次性码是部署的身份表，没有 tenant；认会话时还没有人的帧。只按会话 id、一次性码或用户 id

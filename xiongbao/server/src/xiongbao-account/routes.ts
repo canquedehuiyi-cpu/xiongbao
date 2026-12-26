@@ -22,7 +22,12 @@ const TICKET = /^[A-Za-z0-9_-]{16,256}$/;
 const UNINVITED_COOKIE = "xiongbao_account_uninvited";
 
 /** 登录页认得的几种失败，写在地址里。 */
-export type AccountSignInProblem = "expired" | "disabled" | "unavailable";
+export type AccountSignInProblem =
+  | "expired"
+  | "disabled"
+  /** 本人在本站注销了账号。 */
+  | "closed"
+  | "unavailable";
 
 /** 只留站内的页面路径：别的网站、协议相对地址和接口地址都当没有。 */
 export function pagePath(value: string | undefined): string | undefined {
@@ -127,7 +132,9 @@ export function createAccountRoutes(deps: {
       if (error instanceof AccountRefusedError)
         return refuse(
           context,
-          error.reason === "disabled" ? "disabled" : "expired",
+          error.reason === "disabled" || error.reason === "closed"
+            ? error.reason
+            : "expired",
         );
       console.error(
         JSON.stringify({

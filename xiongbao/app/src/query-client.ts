@@ -1,7 +1,6 @@
 import { MutationCache, QueryCache, QueryClient } from "@tanstack/react-query";
 import { checkSessionIfRefused } from "@/lib/auth/session-watch";
 import { RequestError } from "@/lib/client";
-import { askConsentIfRefused } from "@/lib/legal/consent-watch";
 import { reportIfQuotaError } from "@/lib/quota/guidance";
 
 /** How many times a failed read is retried, unless the failure is a quota refusal. */
@@ -27,14 +26,12 @@ export const queryClient = new QueryClient({
   queryCache: new QueryCache({
     onError: (error) => {
       checkSessionIfRefused(error);
-      askConsentIfRefused(error);
       reportIfQuotaError(error);
     },
   }),
   mutationCache: new MutationCache({
     onError: (error) => {
       checkSessionIfRefused(error);
-      askConsentIfRefused(error);
       reportIfQuotaError(error);
     },
   }),

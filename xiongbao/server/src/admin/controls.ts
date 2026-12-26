@@ -134,6 +134,8 @@ export type EnterpriseDeps = {
     restore: (userId: string) => Promise<void>;
   };
   initialAdminEmails?: readonly string[];
+  /** Only 熊宝 accounts may sign in (`XIONGBAO_ACCOUNT_ONLY`), so SSO cannot be required as well. */
+  accountOnly?: boolean;
   env?: Record<string, string | undefined>;
   /** Optional typed clock seam; production keeps the native interval implementation. */
   clock?: {

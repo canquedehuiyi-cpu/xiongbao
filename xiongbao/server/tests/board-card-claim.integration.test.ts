@@ -1,15 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq, inArray, sql } from "drizzle-orm";
+import { Hono } from "hono";
 import { createDatabase } from "../src/db/client";
-import { agentProfiles } from "../src/db/schema/coworker";
 import { boardCards } from "../src/db/schema/board-cards";
 import { agents, users } from "../src/db/schema/core";
+import { agentProfiles } from "../src/db/schema/coworker";
 import { tasks } from "../src/db/schema/tasks";
 import { createBoardCards, maxParallelCards } from "../src/tasks/claim";
-import { createTaskRoutes } from "../src/tasks/routes";
 import { createTaskProjector } from "../src/tasks/projector";
-import { Hono } from "hono";
+import { createTaskRoutes } from "../src/tasks/routes";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -138,7 +138,9 @@ describe("原子认领", () => {
     let during: unknown = "unset";
     await asOwner(() =>
       db.transaction(async (holder) => {
-        await holder.execute(sql`select id from board_cards where id = ${card.id} for update`);
+        await holder.execute(
+          sql`select id from board_cards where id = ${card.id} for update`,
+        );
         // 握着锁的这段时间里，另一个事务来领：卡在被锁，只能跳过。
         during = await store.claimNextCard(bob);
       }),
@@ -239,7 +241,9 @@ describe("挑哪一张、能不能领", () => {
     await reset();
     await put("普通但优先", { priority: 10 });
     const urgent = await put("急", { priority: 0, urgent: true });
-    const got = await asOwner(() => store.claimNextCard(alice, { onlyUrgent: true }));
+    const got = await asOwner(() =>
+      store.claimNextCard(alice, { onlyUrgent: true }),
+    );
     expect(got?.id).toBe(urgent.id);
   });
 
@@ -249,7 +253,13 @@ describe("挑哪一张、能不能领", () => {
     await asPlatform(async () => {
       await db
         .insert(agents)
-        .values({ id: teamBot, tenantId: "team", name: teamBot, type: "built_in", configuration: { heartbeat: { enabled: true } } });
+        .values({
+          id: teamBot,
+          tenantId: "team",
+          name: teamBot,
+          type: "built_in",
+          configuration: { heartbeat: { enabled: true } },
+        });
       await db.insert(agentProfiles).values({
         agentId: teamBot,
         tenantId: "team",
@@ -263,7 +273,9 @@ describe("挑哪一张、能不能领", () => {
     agentIds.push(teamBot);
     await put("我的卡");
     expect(await asOwner(() => store.claimNextCard(teamBot))).toBeNull();
-    expect(await asOwner(() => store.heartbeatEmployees(role))).not.toContain(teamBot);
+    expect(await asOwner(() => store.heartbeatEmployees(role))).not.toContain(
+      teamBot,
+    );
   });
 
   test("没有岗位的员工领不到；领了没开成卡的可以放回去", async () => {
@@ -310,7 +322,9 @@ describe("回收卡死在已领的卡", () => {
     expect(await asOwner(() => store.recoverStale())).toBe(0);
     await age(claimed?.id ?? "", 11);
     expect(await asOwner(() => store.recoverStale())).toBe(1);
-    expect((await asOwner(() => store.claimNextCard(bob)))?.title).toBe("卡住的");
+    expect((await asOwner(() => store.claimNextCard(bob)))?.title).toBe(
+      "卡住的",
+    );
   });
 
   test("看板卡失败好一会儿了：放回去重领，最多三次；被本人取消的不回收", async () => {
@@ -321,7 +335,10 @@ describe("回收卡死在已领的卡", () => {
       await put("被取消的");
       const first = await asOwner(() => store.claimNextCard(alice));
       const second = await asOwner(() => store.claimNextCard(alice));
-      const make = async (card: typeof first, status: "failed" | "cancelled") => {
+      const make = async (
+        card: typeof first,
+        status: "failed" | "cancelled",
+      ) => {
         const [task] = await asOwner(() =>
           db
             .insert(tasks)
@@ -330,7 +347,9 @@ describe("回收卡死在已领的卡", () => {
         );
         await asOwner(() => store.markStarted(card?.id ?? "", task?.id ?? ""));
         await asPlatform(() =>
-          db.execute(sql`update tasks set updated_at = now() - interval '11 minutes' where id = ${task?.id ?? ""}`),
+          db.execute(
+            sql`update tasks set updated_at = now() - interval '11 minutes' where id = ${task?.id ?? ""}`,
+          ),
         );
       };
       await make(first, "failed");
@@ -356,11 +375,21 @@ describe("回收卡死在已领的卡", () => {
     await put("看板卡被清掉的");
     const claimed = await asOwner(() => store.claimNextCard(alice));
     const [task] = await asOwner(() =>
-      db.insert(tasks).values({ title: "x", source: "routine" }).returning({ id: tasks.id }),
+      db
+        .insert(tasks)
+        .values({ title: "x", source: "routine" })
+        .returning({ id: tasks.id }),
     );
     await asOwner(() => store.markStarted(claimed?.id ?? "", task?.id ?? ""));
-    await asPlatform(() => db.delete(tasks).where(eq(tasks.id, task?.id ?? "")));
-    const [row] = await asOwner(() => db.select().from(boardCards).where(eq(boardCards.id, claimed?.id ?? "")));
+    await asPlatform(() =>
+      db.delete(tasks).where(eq(tasks.id, task?.id ?? "")),
+    );
+    const [row] = await asOwner(() =>
+      db
+        .select()
+        .from(boardCards)
+        .where(eq(boardCards.id, claimed?.id ?? "")),
+    );
     expect(row?.taskId).toBeNull();
     await age(claimed?.id ?? "", 11);
     expect(await asOwner(() => store.recoverStale())).toBe(1);
