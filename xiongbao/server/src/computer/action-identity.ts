@@ -21,8 +21,12 @@ export const computerActionOrigin = new AsyncLocalStorage<QueuedOrigin>();
  */
 const cameBack = new Map<string, string>();
 const CAME_BACK_KEPT_MS = 2 * 60 * 60_000;
-export const cameBackTo = (runId: string | undefined) =>
-  runId ? cameBack.get(runId) : undefined;
+/** The latest of them, where a turn goes on as another run and is still part of the first. */
+export const cameBackTo = (...runIds: (string | undefined)[]) =>
+  runIds
+    .flatMap((runId) => (runId && cameBack.get(runId)) || [])
+    .sort()
+    .at(-1);
 export function noteCameBack(runId: string, at: string): void {
   cameBack.set(runId, at);
   // Longer than any turn lasts.

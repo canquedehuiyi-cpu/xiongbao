@@ -85,7 +85,6 @@ import {
   CALLED_OFF,
   type CalledOff,
   momentAgo,
-  writeTakenBack,
 } from "../src/threads/called-off";
 import { createLocalThreadPlatform } from "../src/threads/local-platform";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
@@ -224,7 +223,12 @@ async function world(name: string) {
           void channel.settle(target, {
             id: frame.id,
             ok: true,
-            output: { exitCode: 0, stdout: "", stderr: "" },
+            output: {
+              command: frame.payload.command,
+              exitCode: 0,
+              stdout: "",
+              stderr: "",
+            },
           });
         ran.push(frame.payload.command);
         if (hold && ran.length === 1) void hold.then(answer);
@@ -397,10 +401,14 @@ const pipeline = createPipelineStore({
   board,
   canUse,
   events: flowRunEventWriter,
-  executeStep: async () => {
-    throw new Error("the steps here ask for themselves");
+  executeStep: async (input) => {
+    await stepOf.get(input.tenantId)?.(input);
+    return { status: "done", output: "好了" };
   },
 } as Parameters<typeof createPipelineStore>[0]);
+/** What a step of somebody's flow does, where it is driven. */
+const stepOf = new Map<string, (input: FlowStep) => Promise<void>>();
+type FlowStep = { agentId: string; stepRunRef: string };
 const flows = createWakerFlowStore({
   database,
   pipeline,
@@ -620,7 +628,7 @@ async function firing(
   });
 }
 /** A firing of an automation that runs a flow: what asks for the step is a run of the crew. */
-async function flowing(here: World): Promise<Arranged> {
+async function flowing(here: World) {
   return here.as(async () => {
     const made = await flows.create(here.tenant, { idea: "整理" });
     const { id: flowId, revision } = await flows.save(
@@ -642,20 +650,38 @@ async function flowing(here: World): Promise<Arranged> {
               inputKeys: [],
               outputKey: "done",
             },
+            {
+              id: "ask",
+              kind: "confirm",
+              question: "要继续吗？",
+              inputKeys: ["done"],
+              outputKey: "said",
+            },
+            {
+              id: "two",
+              agentId: here.botId,
+              instruction: "发布",
+              inputKeys: ["said"],
+              outputKey: "published",
+            },
           ],
         },
       },
     );
-    const { id, by } = await firing(here, {
+    const { id, by: fired } = await firing(here, {
       target: { kind: "wakerflow", flowId },
     });
     const { runId } = await flows.start(here.tenant, here.tenant, flowId, {
-      requestId: firingOfInitiator(by) ?? "",
+      requestId: firingOfInitiator(fired) ?? "",
       revision,
       inputs: {},
     });
-    expect(runId).not.toBeNull();
-    return { id, by: { kind: "routine", id: `${GROUP_RUN_PREFIX}${runId}` } };
+    if (!runId) throw new Error("the flow did not start");
+    const by: AuditInitiator = {
+      kind: "routine",
+      id: `${GROUP_RUN_PREFIX}${runId}`,
+    };
+    return { id, by, flowId, runId };
   });
 }
 /** The heartbeat of the employee, switched on, and one round of it that has begun. */
@@ -852,6 +878,18 @@ const automationOnAsBefore = (id: string) =>
     .update(automations)
     .set({ enabled: true })
     .where(eq(automations.id, id));
+/** What waits says of who asked only what a server before this one wrote down. */
+const asOlder = (here: World) =>
+  here.as(() =>
+    database
+      .update(workItems)
+      .set({
+        payload: sql`jsonb_set(payload, '{origin}', jsonb_build_object(
+          'botId', payload->'origin'->'botId', 'actorId', payload->'origin'->'actorId',
+          'threadId', payload->'origin'->'threadId', 'toolCallId', payload->'origin'->'toolCallId'))`,
+      })
+      .where(like(workItems.kind, "runner.action/%")),
+  );
 const outcome = (step: Promise<unknown>) =>
   step.then(
     () => "queued",
@@ -1040,33 +1078,34 @@ async function afterAnswer(
   await here.as(() => questions.respond(here.tenant, key, "要，做吧。"));
   await settle(5);
   await meanwhile();
-  let said = "nothing went on";
-  await runAsTenant("platform", () =>
-    createPersonResponseTick({
-      approvalQueue: createWorkQueue(database),
-      personResponseOwner: `back-${suite}`,
-      authoriseQuestion: async () => undefined,
-      approvalContinuationRunner: async (turn: {
-        agentId: string;
-        threadId: string;
-        initiator?: AuditInitiator;
-        ownerUserId: string;
-      }) => {
-        if (turn.ownerUserId !== here.tenant || !turn.initiator)
-          return { replyText: "" };
-        const at = { botId: turn.agentId, threadId: turn.threadId };
-        said = await outcome(
-          here.asks(command, {
-            in: at,
-            by: turn.initiator,
-            runId: await here.turn(at.threadId, at.botId),
-          }),
-        );
-        return { replyText: "好了" };
-      },
-      sourceForCoordinationRun: async () => null,
-    } as unknown as Parameters<typeof createPersonResponseTick>[0])(),
-  );
+  let said: string | undefined;
+  const tick = createPersonResponseTick({
+    approvalQueue: createWorkQueue(database),
+    personResponseOwner: `back-${suite}`,
+    authoriseQuestion: async () => undefined,
+    approvalContinuationRunner: async (turn: {
+      agentId: string;
+      threadId: string;
+      initiator?: AuditInitiator;
+      ownerUserId: string;
+    }) => {
+      if (turn.ownerUserId !== here.tenant || !turn.initiator)
+        return { replyText: "" };
+      const at = { botId: turn.agentId, threadId: turn.threadId };
+      said = await outcome(
+        here.asks(command, {
+          in: at,
+          by: turn.initiator,
+          runId: await here.turn(at.threadId, at.botId),
+        }),
+      );
+      return { replyText: "好了" };
+    },
+    sourceForCoordinationRun: async () => null,
+  } as unknown as Parameters<typeof createPersonResponseTick>[0]);
+  // An answer another test left behind may come first.
+  for (let pass = 0; pass < 50 && !said; pass++)
+    await runAsTenant("platform", tick);
   return said;
 }
 
@@ -1221,17 +1260,7 @@ for (const [what, { why, given, turns, asBefore }] of Object.entries(
     // Of another employee, whose work it is not. A flow is done by several.
     const flow = asked.by.kind === "routine" && what.startsWith("flow");
     if (!flow) await here.asks("echo beside", { in: here.beside });
-    // What a row of that version says of who asked.
-    await here.as(() =>
-      database
-        .update(workItems)
-        .set({
-          payload: sql`jsonb_set(payload, '{origin}', jsonb_build_object(
-            'botId', payload->'origin'->'botId', 'actorId', payload->'origin'->'actorId',
-            'threadId', payload->'origin'->'threadId', 'toolCallId', payload->'origin'->'toolCallId'))`,
-        })
-        .where(like(workItems.kind, "runner.action/%")),
-    );
+    await asOlder(here);
     await here.as(() => turns(here, asked.id, false));
     here.comesOnline();
     await poll(async () => (await queue.pending(here.target)) === 0);
@@ -1417,150 +1446,348 @@ test("another computer picked while a turn is going on: its next step goes to th
   expect(await outcome(here.asks("echo picked", { runId }))).toBe("queued");
 });
 
-test("a task handed to a colleague and stopped on 「动态」: what its turn had queued and what it still asks for is not done", async () => {
-  const here = await world("hop");
-  const hops = createWorkQueue(database);
-  const key = `hop-${suite}`;
-  await here.as(() =>
-    hops.offer({
-      kind: HANDOFF_KIND,
-      key,
-      payload: {
-        actorId: here.tenant,
-        fromBotId: here.botId,
-        toBotId: here.beside.botId,
-        threadId: here.threadId,
-        runId: randomUUID(),
-        depth: 1,
-        task: "整理",
-        initiator: { kind: "person" },
-      },
-    }),
-  );
-  let next = "";
-  await runAsTenant("platform", () =>
-    createHandoffRunner({
-      queue: hops,
-      owner: `back-${suite}`,
-      limit: 50,
-      sign: (work: never, claim: never) =>
-        signHandoffDeliveryRun(work, "k".repeat(44), undefined, claim),
-      auditStore: { insert: async () => undefined },
-      delivery: {
-        deliver: async ({
-          work,
-          runId,
-        }: {
-          work: {
-            actorId: string;
-            fromBotId: string;
-            initiator?: AuditInitiator;
-          };
-          runId: string;
-        }) => {
-          if (work.actorId !== here.tenant) return { answer: null };
-          const { botId: agentId, threadId } = here.beside;
-          await here.as(() =>
-            database
-              .insert(threadRuns)
-              .values({ id: runId, threadId, agentId, eventCount: 0 }),
-          );
-          const asked = {
-            in: here.beside,
-            by: handoffInitiator(work.fromBotId, work.initiator),
-            runId,
-          };
-          await here.asks("echo delegated", asked);
-          await here.asks("echo beside", { in: here.beside });
-          expect(
-            await here.as(() =>
-              createActivityStore(database).stopHandoff(
-                here.tenant,
-                here.botId,
-                key,
-              ),
-            ),
-          ).not.toBeNull();
-          next = await outcome(here.asks("echo next-step", asked));
-          return { answer: "好了" };
-        },
-      },
-    } as unknown as Parameters<typeof createHandoffRunner>[0]).sweep(),
-  );
-  expect(next).toBe(notDone("stopped"));
-  here.comesOnline();
-  await poll(async () => (await queue.pending(here.target)) === 0);
-  expect(here.ran).toEqual(["echo beside"]);
-  // Next to how the other one went.
-  const told = () => here.told(here.beside.threadId);
-  await poll(async () => (await told()).length === 2);
-  expect(await told()).toContain(voided("echo delegated", "stopped"));
-});
-
-test("paused and resumed while a tool waited for its person on the spot: what the turn does once they have handed back is done, and a task cancelled meanwhile is not", async () => {
-  for (const cancelled of [false, true]) {
-    const here = await world(`on-the-spot-${cancelled}`);
-    const runId = await here.turn();
-    const taskId = await here.card(runId);
-    await here.asks("echo before", { runId });
-    let request = { id: "", status: "waiting", finishedAt: "" };
-    const tools = createHeadlessComputerTools({
-      gateway: {
-        ...here.gateway,
-        requestHelp: async () => {
-          request = { ...request, id: "request" };
-          return { request };
-        },
-        control: async () => ({ request }),
-        snapshot: async () => ({ snapshotId: "one", elements: [] }),
-      } as unknown as typeof here.gateway,
-      seat: personSeat(here.tenant, here.botId),
-      actor: {
-        id: here.tenant,
-        userId: here.tenant,
-        initiator: { kind: "person" },
-      },
-      machine: "device",
-      waits: { store: {}, maxMs: 5000, pollMs: 10 },
-    } as unknown as Parameters<typeof createHeadlessComputerTools>[0]);
-    const call = (name: string, args: object) =>
-      here.as(() => {
-        const toolCallId = randomUUID();
-        const context = {
-          runId,
+for (const waited of [false, true])
+  test(`a task handed to a colleague and stopped on 「动态」${waited ? " while its turn waited for the person on the spot" : ""}: what its turn had queued and what it still asks for is not done`, async () => {
+    const here = await world(`hop-${waited}`);
+    const hops = createWorkQueue(database);
+    const key = `hop-${waited}-${suite}`;
+    await here.as(() =>
+      hops.offer({
+        kind: HANDOFF_KIND,
+        key,
+        payload: {
+          actorId: here.tenant,
+          fromBotId: here.botId,
+          toBotId: here.beside.botId,
           threadId: here.threadId,
-          toolCallId,
-          toolName: name,
-          args,
-          messages: [],
-        } as unknown as ApprovalContinuation;
-        const tool = tools.find(({ definition }) => definition.name === name);
-        return withApprovalContext(context, () =>
-          (tool as NonNullable<typeof tool>).execute(args, {
-            toolCallId,
-            signal: new AbortController().signal,
-          }),
-        );
-      });
-    const helped = call("computer_request_help", { reason: "请过一下验证" });
-    await poll(() => request.id !== "");
-    await here.back.pause();
-    await here.back.resume();
-    if (cancelled) await here.back.cancel(taskId);
-    await settle(5);
-    request = {
-      ...request,
-      status: "completed",
-      finishedAt: new Date().toISOString(),
-    };
-    expect(await helped).toMatchObject({ handoffStatus: "completed" });
-    expect(
-      await outcome(call("computer_run_command", { command: "echo after" })),
-    ).toBe(cancelled ? notDone("ended") : "queued");
+          runId: randomUUID(),
+          depth: 1,
+          task: "整理",
+          initiator: { kind: "person" },
+        },
+      }),
+    );
+    const next: string[] = [];
+    await runAsTenant("platform", () =>
+      createHandoffRunner({
+        queue: hops,
+        owner: `back-${suite}`,
+        limit: 50,
+        sign: (work: never, claim: never) =>
+          signHandoffDeliveryRun(work, "k".repeat(44), undefined, claim),
+        auditStore: { insert: async () => undefined },
+        delivery: {
+          deliver: async ({
+            work,
+            runId,
+          }: {
+            work: {
+              actorId: string;
+              fromBotId: string;
+              initiator?: AuditInitiator;
+            };
+            runId: string;
+          }) => {
+            if (work.actorId !== here.tenant) return { answer: null };
+            const { botId: agentId, threadId } = here.beside;
+            await here.as(() =>
+              database
+                .insert(threadRuns)
+                .values({ id: runId, threadId, agentId, eventCount: 0 }),
+            );
+            const asked = {
+              in: here.beside,
+              by: handoffInitiator(work.fromBotId, work.initiator),
+              runId,
+            };
+            await here.asks("echo delegated", asked);
+            await here.asks("echo beside", { in: here.beside });
+            const spot = waited ? await onTheSpot(here, asked) : undefined;
+            expect(
+              await here.as(() =>
+                createActivityStore(database).stopHandoff(
+                  here.tenant,
+                  here.botId,
+                  key,
+                ),
+              ),
+            ).not.toBeNull();
+            await spot?.handBack();
+            next.push(
+              spot
+                ? await spot.runs("echo next-step")
+                : await outcome(here.asks("echo next-step", asked)),
+            );
+            // Nobody came to what it asked then, and it goes on.
+            const alone = goesOn({ initiator: asked.by, runId }, undefined);
+            next.push(
+              await outcome(
+                here.asks("echo goes-on", {
+                  in: here.beside,
+                  by: carriedOnBy(asked.by, alone),
+                  runId: await here.turn(threadId, agentId),
+                }),
+              ),
+            );
+            return { answer: "好了" };
+          },
+        },
+      } as unknown as Parameters<typeof createHandoffRunner>[0]).sweep(),
+    );
+    expect(next).toEqual([notDone("stopped"), notDone("stopped")]);
     here.comesOnline();
     await poll(async () => (await queue.pending(here.target)) === 0);
-    expect(here.ran).toEqual(cancelled ? [] : ["echo after"]);
-  }
+    expect(here.ran).toEqual(["echo beside"]);
+    // Next to how the other one went.
+    const told = () => here.told(here.beside.threadId);
+    await poll(async () => (await told()).length === 2);
+    expect(await told()).toContain(voided("echo delegated", "stopped"));
+  });
+
+/** A turn whose tool waits on the spot for its person, how they give the browser back, and what it runs then. */
+async function onTheSpot(
+  here: World,
+  asked: {
+    runId: string;
+    by?: AuditInitiator;
+    in?: { botId: string; threadId: string };
+    person?: string;
+  },
+) {
+  const { runId, by = { kind: "person" }, person = here.tenant } = asked;
+  const { botId, threadId } = asked.in ?? here;
+  let request = { id: "", status: "waiting", finishedAt: "" };
+  const tools = createHeadlessComputerTools({
+    gateway: {
+      ...here.gateway,
+      requestHelp: async () => {
+        request = { ...request, id: "request" };
+        return { request };
+      },
+      control: async () => ({ request }),
+      snapshot: async () => ({ snapshotId: "one", elements: [] }),
+    } as unknown as typeof here.gateway,
+    seat: personSeat(person, botId),
+    actor: { id: person, userId: person, initiator: by },
+    machine: "device",
+    waits: { store: {}, maxMs: 5000, pollMs: 10 },
+  } as unknown as Parameters<typeof createHeadlessComputerTools>[0]);
+  const call = (name: string, args: object) =>
+    runAsTenant(person, () => {
+      const toolCallId = randomUUID();
+      const context = {
+        runId,
+        threadId,
+        toolCallId,
+        toolName: name,
+        args,
+        messages: [],
+      } as unknown as ApprovalContinuation;
+      const tool = tools.find(({ definition }) => definition.name === name);
+      return withApprovalContext(context, () =>
+        (tool as NonNullable<typeof tool>).execute(args, {
+          toolCallId,
+          signal: new AbortController().signal,
+        }),
+      );
+    });
+  const helped = call("computer_request_help", { reason: "请过一下验证" });
+  await poll(() => request.id !== "");
+  return {
+    handBack: async () => {
+      await settle(5);
+      request = {
+        ...request,
+        status: "completed",
+        finishedAt: new Date().toISOString(),
+      };
+      expect(await helped).toMatchObject({ handoffStatus: "completed" });
+      await settle(5);
+    },
+    runs: (command: string) =>
+      outcome(call("computer_run_command", { command })),
+  };
+}
+
+/** What the person does while the tool waits, and why nothing more is done although they hand back. */
+const MEANWHILE: Record<
+  string,
+  { does: (here: World, taskId: string) => Promise<unknown>; why?: CalledOff }
+> = {
+  "paused and resumed": {
+    does: async (here) => {
+      await here.back.pause();
+      await here.back.resume();
+    },
+  },
+  "paused, and not resumed": {
+    does: (here) => here.back.pause(),
+    why: "paused",
+  },
+  "paused and resumed, the task cancelled": {
+    does: async (here, taskId) => {
+      await here.back.pause();
+      await here.back.resume();
+      await here.back.cancel(taskId);
+    },
+    why: "ended",
+  },
+  "「停止」": { does: (here) => here.back.stop(), why: "stopped" },
+  "「暂不」": { does: (here) => here.back.later(), why: "declined" },
+};
+for (const [what, { does, why }] of Object.entries(MEANWHILE))
+  for (const there of [false, true])
+    test(`${what} while a tool waited for its person on the spot, who hands back then: what follows on a computer that is ${there ? "there" : "away"} is ${why ? "not " : ""}done`, async () => {
+      const here = await world(
+        `spot-${Object.keys(MEANWHILE).indexOf(what)}-${there}`,
+      );
+      if (there) here.comesOnline();
+      const runId = await here.turn();
+      const taskId = await here.card(runId);
+      await here.asks("echo before", { runId });
+      const spot = await onTheSpot(here, { runId });
+      await does(here, taskId);
+      await spot.handBack();
+      expect(await spot.runs("echo after")).toBe(why ? notDone(why) : "queued");
+      if (!there) here.comesOnline();
+      await poll(async () => (await queue.pending(here.target)) === 0);
+      expect(here.ran).toEqual([
+        ...(there ? ["echo before"] : []),
+        ...(why ? [] : ["echo after"]),
+      ]);
+    });
+
+test("a turn its person came back to on the spot after a pause goes on as another one: it is let do what they came back for", async () => {
+  const here = await world("spot-goes-on");
+  const runId = await here.turn();
+  const spot = await onTheSpot(here, { runId });
+  await here.back.pause();
+  await here.back.resume();
+  await spot.handBack();
+  const waited = { initiator: { kind: "person" as const }, runId };
+  const by = carriedOnBy(waited.initiator, goesOn(waited, undefined));
+  const next = await here.turn();
+  expect(await outcome(here.asks("echo goes-on", { by, runId: next }))).toBe(
+    "queued",
+  );
+  // Which waits for them on the spot as well.
+  const again = await onTheSpot(here, { runId: next, by });
+  await here.back.pause();
+  await here.back.resume();
+  await again.handBack();
+  expect(await again.runs("echo again")).toBe("queued");
+});
+
+for (const way of ["stop", "later", "pause"] as const)
+  test(`a step approved after they had handed back on the spot and then said ${way}: it is done`, async () => {
+    const here = await world(`spot-approved-${way}`);
+    const runId = await here.turn();
+    await (await onTheSpot(here, { runId })).handBack();
+    await here.back[way]();
+    if (way === "pause") await here.back.resume();
+    expect(await outcome(here.asks("echo refused", { runId }))).toBe(
+      notDone(TAKEN[way]),
+    );
+    await settle(5);
+    const at = await here.as(() => momentAgo(database, 0));
+    const by = carriedOnBy({ kind: "person" }, { at });
+    expect(await outcome(here.asks("echo approved", { by, runId }))).toBe(
+      "queued",
+    );
+  });
+
+for (const [what, { why, given, turns }] of Object.entries(SWITCHED))
+  test(`a ${what} switched off while a tool of it waited for its person on the spot: what follows is done once they have handed back, until it is switched off again`, async () => {
+    const here = await world(`spot-off-${what.replace(/\W/g, "")}`);
+    const { id, by } = await given(here);
+    const spot = await onTheSpot(here, { runId: await here.turn(), by });
+    await here.as(() => turns(here, id, false));
+    await spot.handBack();
+    expect(await spot.runs("echo after")).toBe("queued");
+    await here.as(() => turns(here, id, true));
+    await here.as(() => turns(here, id, false));
+    expect(await spot.runs("echo later")).toBe(notDone(why));
+  });
+
+/** The steps of a flow, driven, each running a command on the computer in a conversation of its own. */
+function drives(
+  here: World,
+  { by, runId }: Awaited<ReturnType<typeof flowing>>,
+  called = "step",
+) {
+  const said: string[] = [];
+  stepOf.set(here.tenant, async ({ agentId, stepRunRef }) => {
+    const threadId = `group-run-${stepRunRef}`;
+    await here.as(() =>
+      database
+        .insert(threads)
+        .values({ id: threadId, agentId, messagesSnapshot: [] })
+        .onConflictDoNothing(),
+    );
+    said.push(
+      await outcome(
+        here.asks(`echo ${called}-${said.length + 1}`, {
+          in: { botId: agentId, threadId },
+          by,
+          runId: await here.turn(threadId, agentId),
+        }),
+      ),
+    );
+  });
+  return {
+    said,
+    on: () => pipeline.advance({ tenantId: here.tenant, runId }),
+  };
+}
+
+for (const settled of ["answered", "skipped"] as const)
+  for (const first of [true, false])
+    test(`a flow asks its person whether to go on, and its automation is switched off ${first ? "before" : "after"} it is ${settled}: the rest of that run is ${first ? "" : "not "}done`, async () => {
+      const here = await world(`flow-${settled}-${first}`);
+      const flow = await flowing(here);
+      const { said, on } = drives(here, flow);
+      await on();
+      const off = () => here.as(() => automated.setEnabled(flow.id, false));
+      if (first) await off();
+      await settle(5);
+      const [asked] = await flows.confirmations(
+        here.tenant,
+        flow.flowId,
+        flow.runId,
+      );
+      const of = [
+        here.tenant,
+        flow.flowId,
+        flow.runId,
+        asked?.id ?? "",
+      ] as const;
+      const requestId = randomUUID();
+      if (settled === "answered")
+        await flows.answer(...of, { requestId, answer: "继续" });
+      else await flows.skipConfirmation(...of, { requestId });
+      await settle(5);
+      if (!first) await off();
+      await settle(5);
+      await on();
+      expect(said).toEqual([
+        "queued",
+        first ? "queued" : notDone("automation"),
+      ]);
+      here.comesOnline();
+      await poll(async () => (await queue.pending(here.target)) === 0);
+      expect(here.ran).toEqual(first ? ["echo step-2"] : []);
+    });
+
+test("a step of a flow an older server queued, and the flow aborted since: not done. Of another flow: done", async () => {
+  const here = await world("older-flow");
+  const [kept, aborted] = [await flowing(here), await flowing(here)];
+  await drives(here, kept).on();
+  await drives(here, aborted, "of-aborted").on();
+  await asOlder(here);
+  await pipeline.abort({ tenantId: here.tenant, runId: aborted.runId });
+  here.comesOnline();
+  await poll(async () => (await queue.pending(here.target)) === 0);
+  expect(here.ran).toEqual(["echo step-1"]);
 });
 
 test("「停止」 that gets here only once the next turn has begun takes back the turn it was pressed on, and nothing of that one", async () => {
@@ -1584,7 +1811,7 @@ test("「停止」 that gets here only once the next turn has begun takes back t
 test("「停止」 written down in the very moment the next turn begins is about the turn it was pressed on, and what they approved until then", async () => {
   const here = await world("same-moment");
   const stopped = await here.turn();
-  await settle(5);
+  await settle(10);
   const at = await here.as(() => momentAgo(database, 0));
   // Found no later turn, whose row was being written.
   await here.back.stopAgo(0, stopped);
@@ -1592,14 +1819,11 @@ test("「停止」 written down in the very moment the next turn begins is about
   await here.as(() =>
     database
       .update(threadRuns)
-      .set({ createdAt: sql`created_at - interval '3 milliseconds'` })
+      .set({
+        createdAt: sql`(select finished_at from ${workItems}
+          where key = ${`${here.tenant}/thread:${here.threadId}`}) - interval '3 milliseconds'`,
+      })
       .where(eq(threadRuns.id, next)),
-  );
-  await here.as(() =>
-    writeTakenBack(database, here.tenant, `thread:${here.threadId}`, {
-      why: "stopped",
-      runId: stopped,
-    }),
   );
   expect(await outcome(here.asks("echo next", { runId: next }))).toBe("queued");
   const approved = carriedOnBy({ kind: "person" }, { at });
@@ -1823,3 +2047,22 @@ for (const who of ["colleague", "owner"] as const)
     ]);
     expect(here.ran).toEqual(who === "colleague" ? ["echo own"] : []);
   });
+
+test("a colleague waits on the spot with somebody's employee, whose owner pauses and resumes it meanwhile: it goes on once they hand back", async () => {
+  const here = await world("spot-owner");
+  const colleague = await world("spot-colleague");
+  const runId = await colleague.turn(colleague.threadId, here.botId);
+  const theirs = {
+    runId,
+    in: { botId: here.botId, threadId: colleague.threadId },
+    person: colleague.tenant,
+  };
+  const spot = await onTheSpot(here, theirs);
+  await here.back.pause();
+  await here.back.resume();
+  expect(await outcome(here.asks("echo before", theirs))).toBe(
+    notDone("withdrawn"),
+  );
+  await spot.handBack();
+  expect(await spot.runs("echo after")).toBe("queued");
+});

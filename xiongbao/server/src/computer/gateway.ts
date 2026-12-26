@@ -2119,7 +2119,7 @@ export function createComputerGateway(
     // The step approved, or its turn gone on with: the person's last word on it.
     const { at: cameBackAt, turn } = initiator?.resumed ?? {};
     const wanted = decidedAt?.toISOString() ?? cameBackAt;
-    const here = cameBackTo(runId);
+    const here = cameBackTo(runId, turn);
     const origin = threadId
       ? {
           botId: seat.botId,

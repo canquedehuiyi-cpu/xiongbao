@@ -11,6 +11,7 @@ import {
   automations,
   botLifecycle,
   channels,
+  flowConfirmations,
   groupBotThreads,
   groupTaskRuns,
   heartbeatRuns,
@@ -66,6 +67,11 @@ export type Work = {
    * had asked them. Whatever they had switched off before, they want this.
    */
   decidedAt?: Moment | undefined;
+  /**
+   * When they came back to its turn while that waited for them on the spot. A pause they had ended before
+   * then, and what had arranged it switched off before then, are not about what they came back for.
+   */
+  cameBackAt?: Moment | undefined;
   /** The computer it would run on. */
   deviceId?: string | undefined;
 };
@@ -225,7 +231,7 @@ const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 /** A crew's run and those it was started from, outermost included. */
 const runsOf = (runId: string) => sql`runs as (
-  select id, parent_run_id, status from ${groupTaskRuns} where id::text = ${runId}
+  select id, parent_run_id, status from ${groupTaskRuns} where id = ${runId}::uuid
   union select outer_run.id, outer_run.parent_run_id, outer_run.status
     from ${groupTaskRuns} outer_run join runs on outer_run.id = runs.parent_run_id)`;
 
@@ -258,12 +264,15 @@ function arrangement(
       on: sql`exists (select 1 from ${agents} where id = (select agent_id from beat)
         and configuration->${HEARTBEAT_KEY}::text->>'enabled' = 'true')`,
     };
-  // One firing, or the crew's run an automation had begun: what was switched off before is about earlier ones.
+  // One firing, or the crew's run an automation had begun: what was switched off before is about earlier
+  // ones, or, where the run has asked its person since and they answered, not about the rest of it.
   const firing =
     kind === "firing"
       ? sql`select automation_id, created_at from ${automationFirings} where id = ${named}::uuid`
       : kind === "run"
-        ? sql`select firing.automation_id, firing.created_at
+        ? sql`select firing.automation_id, greatest(firing.created_at, (select max(asked.updated_at)
+              from ${flowConfirmations} asked where asked.tenant_id = ${tenantId}
+                and asked.run_id in (select id from runs) and asked.status <> 'pending')) as created_at
             from runs join ${wakerFlowRequests} request on request.tenant_id = ${tenantId} and request.run_id = runs.id
             join ${automationFirings} firing on firing.id = request.request_id limit 1`
         : undefined;
@@ -304,7 +313,16 @@ export async function calledOff(
   about: About,
   marksSince: Moment = since,
 ): Promise<CalledOff | undefined> {
-  const { agentId, threadId, runId, turn, by, decidedAt, deviceId } = work;
+  const {
+    agentId,
+    threadId,
+    runId,
+    turn,
+    by,
+    decidedAt,
+    cameBackAt,
+    deviceId,
+  } = work;
   const cases: SQL[] = [];
   const when = (why: CalledOff, is: SQL) =>
     cases.push(sql`when ${is} then ${why}::text`);
@@ -328,6 +346,13 @@ export async function calledOff(
       ? sql` or (mark.payload->>'again' is null and not ${arranged?.on ?? sql`true`}
           ${arranged?.began ? sql`and mark.finished_at >= ${arranged.began}` : sql``})`
       : sql``;
+  // A pause that is still on is not among these: `paused` below.
+  const pauseOver = cameBackAt
+    ? sql`and not (mark.payload->>'why' = 'paused' and mark.finished_at < ${moment(cameBackAt)})`
+    : sql``;
+  const sinceBack = cameBackAt
+    ? sql` and mark.finished_at >= ${moment(cameBackAt)}`
+    : sql``;
   // Going on with another computer takes back what was for the others: asked once it is known which this is.
   const elsewhere = sql`mark.payload->>'deviceId' is null
     or mark.payload->>'deviceId' <> ${deviceId ?? null}::text`;
@@ -339,10 +364,10 @@ export async function calledOff(
     select mark.payload->>'why' from ${workItems} mark
     where mark.tenant_id = ${tenantId} and mark.kind = ${TAKEN_BACK} and (
       (mark.key in (${sql.join(keys, sql`, `)}) and mark.finished_at >= ${moment(marksSince)} and (${elsewhere})
-        and not ${next})
+        and not ${next} ${pauseOver})
       ${
         arranged
-          ? sql`or (mark.key = ${arranged.key} and (mark.finished_at >= ${moment(marksSince)}${offStill}))`
+          ? sql`or (mark.key = ${arranged.key} and (mark.finished_at >= ${moment(marksSince)}${offStill})${sinceBack})`
           : sql``
       })
     order by mark.finished_at desc limit 1)`;
@@ -376,7 +401,16 @@ export async function calledOff(
             and ((event.kind = 'cancelled' and task.thread_ref = ${threadId})
               or (event.kind = 'reassigned' and event.detail->>'previousThreadRef' = ${threadId})))`,
   );
-  if (by?.startsWith("run:")) when("run", runAborted(by.slice(4)));
+  if (by?.startsWith("run:") && UUID.test(by.slice(4)))
+    when("run", runAborted(by.slice(4)));
+  // An older server's step of a crew's run: its conversation is that step's own.
+  if (work.unsaid && threadId.startsWith("group-run-"))
+    when(
+      "run",
+      sql`exists (select 1 from ${groupTaskRuns} run, jsonb_array_elements(run.steps) step
+        where run.tenant_id = ${tenantId} and run.status = 'aborted' and run.updated_at >= ${moment(marksSince)}
+          and step->>'runRef' = ${threadId.slice("group-run-".length)})`,
+    );
   if (work.unsaid)
     when(
       "unsaid",

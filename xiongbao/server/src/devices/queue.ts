@@ -632,11 +632,11 @@ export function createDeviceQueue(
       by: origin.by,
       unsaid: !origin.askedAt,
       decidedAt: origin.decidedAt,
+      cameBackAt,
       deviceId,
     };
-    // A task they cancelled meanwhile stays cancelled: that they did what the turn had asked is not about it.
     const theirsOff = (tenant: string) =>
-      calledOff(tx, tenant, work, since, about, cameBackAt);
+      calledOff(tx, tenant, work, since, about);
     if (actorId === tenantId) return theirsOff(tenantId);
     await actAs(tx, actorId);
     const theirs = await theirsOff(actorId);
@@ -645,10 +645,9 @@ export function createDeviceQueue(
     const owners = await calledOff(
       tx,
       tenantId,
-      { agentId, threadId },
+      { agentId, threadId, cameBackAt },
       since,
       about,
-      cameBackAt,
     );
     return owners && "withdrawn";
   };

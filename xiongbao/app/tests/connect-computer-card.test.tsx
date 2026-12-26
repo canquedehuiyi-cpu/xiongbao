@@ -1833,23 +1833,30 @@ test("the network is down while a computer is removed: it says so in words they 
   const online = globalThis.fetch;
   globalThis.fetch = Object.assign(
     async (input: string | URL | Request, init?: RequestInit) => {
-      if (init?.method === "DELETE") throw new TypeError("Failed to fetch");
+      if (init?.method === "DELETE") {
+        there = thereAfter;
+        throw new TypeError("Failed to fetch");
+      }
       return online(input, init);
     },
     { preconnect: originalFetch.preconnect },
   );
   let there = true;
+  let thereAfter = true;
   Object.defineProperty(navigator, "onLine", {
     configurable: true,
     get: () => there,
   });
   try {
-    for (const [connected, said] of [
-      [false, "没有连上服务器，什么都没有改。请看一下网络，再试一次。"],
+    for (const [connected, after, said] of [
+      [false, false, "没有连上服务器，什么都没有改。请看一下网络，再试一次。"],
       // 发出去了，回话断在路上：也许已经移除了。
-      [true, "和服务器的连接断了，不知道改过来没有。请再试一次。"],
+      [true, true, "和服务器的连接断了，不知道改过来没有。请再试一次。"],
+      // 发出去以后，这台电脑自己也断了网。
+      [true, false, "和服务器的连接断了，不知道改过来没有。请再试一次。"],
     ] as const) {
       there = connected;
+      thereAfter = after;
       await view.user.click(
         await view.findByRole("button", { name: "确认移除" }),
       );
