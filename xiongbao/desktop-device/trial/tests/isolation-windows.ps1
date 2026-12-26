@@ -313,7 +313,7 @@ function Stop-Formal {
 }
 # With what a computer could have set that would lead it astray, and the port its buttons are pressed through.
 function Start-Trial {
-    $process = Start-Process -FilePath $trial -PassThru -Environment @{
+    $process = Start-Process -FilePath $trial -PassThru -RedirectStandardError (Join-Path $stderr "trial-$($trials.Count).txt") -Environment @{
         HTTP_PROXY                           = $trap
         HTTPS_PROXY                          = $trap
         ALL_PROXY                            = $trap
@@ -348,6 +348,28 @@ function Assert-Opens-Once([string]$File, [string]$Name, [string]$Line) {
     Assert-That ($ended -and -not (Compare-Object $before (Get-Ids $Name))) $Line (Get-Ids $Name)
 }
 
+# When something failed: what there was to see of the trial.
+function Show-Trial {
+    Get-Process -Name 'xiongbao*' -ErrorAction SilentlyContinue | Format-List Id, Name, StartTime, Path, Responding, MainWindowTitle | Out-String | Write-Host
+    Get-CimInstance Win32_Process | Where-Object Name -match '^(xiongbao|msedgewebview2)' | ForEach-Object { "$($_.ProcessId) of $($_.ParentProcessId): $($_.CommandLine)" } | Write-Host
+    Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object LocalPort -in $cdp, 3775, $trapPort, $formalPort | Format-Table LocalAddress, LocalPort, OwningProcess | Out-String | Write-Host
+    Get-ChildItem -LiteralPath $stderr -File | Where-Object Length | ForEach-Object { $_.Name; Get-Content -LiteralPath $_.FullName -Tail 40 -Encoding utf8 } | Write-Host
+    if ($folder -and (Test-Path -LiteralPath $folder)) {
+        Get-ChildItem -LiteralPath $folder -Recurse -Depth 3 -Force | Select-Object -First 80 | ForEach-Object { "$($_.Length) $($_.FullName)" } | Write-Host
+        $log = Join-Path $folder 'data\logs\runner.log'
+        if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 40 -Encoding utf8 | Write-Host }
+    }
+    if ($Shots) {
+        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+        $screen = [Windows.Forms.SystemInformation]::VirtualScreen
+        $picture = [Drawing.Bitmap]::new($screen.Width, $screen.Height)
+        [Drawing.Graphics]::FromImage($picture).CopyFromScreen($screen.Location, [Drawing.Point]::Empty, $screen.Size)
+        $picture.Save((Join-Path $Shots 'failed.png'))
+    }
+}
+
+$stderr = Join-Path ([IO.Path]::GetTempPath()) "trial-stderr-$PID"
+New-Item -ItemType Directory -Path $stderr -Force | Out-Null
 $started = [Collections.Generic.List[object]]::new()
 $trials = [Collections.Generic.List[int]]::new()
 $running = [Collections.Generic.HashSet[int]]::new()
@@ -501,8 +523,9 @@ try {
     $reached = @((Invoke-RestMethod -NoProxy -Uri "$trap/__seen" -TimeoutSec 5).seen | Where-Object path -ne '/control')
     Say "INFO 外部地址那一头收到的请求（系统代理指着它，别的程序的也在里面；试用版的看上面的审计）：$($reached.Count) 个"
     $reached | Select-Object -First 20 | ForEach-Object { Say "       $($_.method) $($_.path) $($_.agent)" }
-    $named = @($deeds.Written | Where-Object { $_ -replace '^\S+ ' -match 'xiongbao|熊宝' })
-    Test-That (-not $named) '审计：试用版没有在 AppData 里留下自己的文件' $named
+    # By the client or the runner, anything; by the web view, what is named for the trial.
+    $own = @($deeds.Written | Where-Object { $_ -match '^xiongbao' -or $_ -replace '^\S+ ' -match 'xiongbao|熊宝' })
+    Test-That (-not $own) '审计：客户端和 runner 没有在 AppData 里写过任何东西，网页组件也没有留下试用版名字的文件' $own
     $shares = @((Get-Others $from) -match '共享')
     Test-That (-not $shares) '审计：两轮里都没有谁连过共享文件夹' $shares
     Say "INFO 审计：试用版在 AppData 里写过的地方（$($deeds.Written.Count) 个）："
@@ -556,8 +579,7 @@ try {
     Say 'RESULT: PASS'
 } catch {
     Say "FAIL $_"
-    Get-Process -Name 'xiongbao*' -ErrorAction SilentlyContinue | Format-Table Id, Name, StartTime, Path | Out-String | Write-Host
-    if ($folder -and (Test-Path -LiteralPath (Join-Path $folder 'data\logs\runner.log'))) { Get-Content -LiteralPath (Join-Path $folder 'data\logs\runner.log') -Tail 40 -Encoding utf8 | Write-Host }
+    try { Show-Trial } catch { Write-Host "Nothing more to show: $_" }
     throw
 } finally {
     Set-ItemProperty -LiteralPath $settings -Name ProxyEnable -Value ([int]($proxy.ProxyEnable ?? 0))
