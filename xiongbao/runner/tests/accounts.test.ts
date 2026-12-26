@@ -5,6 +5,7 @@
  */
 import { afterAll, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -13,6 +14,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -428,6 +430,34 @@ test("a computer from the version before that was only ever paired once keeps ev
   other.close();
 });
 
+test.skipIf(process.platform === "win32")(
+  "a link in the work folder says when it was made, not what it leads to",
+  async () => {
+    const pc = await before();
+    pc.fill("甲");
+    symlinkSync("latest", join(pc.places.workspaceDir, "latest"));
+    symlinkSync(import.meta.path, join(pc.places.workspaceDir, "older"));
+    expect(pc.settle("old")?.held).toBeUndefined();
+    expect(pc.open()).toEqual(allOf("甲"));
+  },
+);
+
+test("a folder here that this person may not look into keeps nobody out", async () => {
+  const pc = await before();
+  pc.fill("甲");
+  const locked = join(pc.dataDir, "lost+found");
+  mkdirSync(locked);
+  chmodSync(locked, 0);
+  try {
+    await pc.accounts.takeOver(true);
+    expect(pc.settle("old")?.held).toBeUndefined();
+    pc.connect("token-yi", "yi");
+    expect(pc.open()).toEqual(allOf(""));
+  } finally {
+    chmodSync(locked, 0o700);
+  }
+});
+
 test("any sign that it was paired more than once, or that the files come from elsewhere: everything is put aside", async () => {
   // Paired again later: written over, so it is younger than its file. Also a folder added since then
   // is put aside: only the clock says when that was.
@@ -653,6 +683,29 @@ test("a server that did not name the account for a while: what was chosen again 
   rmSync(pc.places.profileRoot, { recursive: true });
   pc.settle("token-yi-2");
   expect(pc.open().folders).toBe("");
+  // Nor by way of somebody else.
+  pc.connect("token-jia-2", "jia");
+  pc.connect("token-yi-3", "yi");
+  expect(pc.open().folders).toBe("");
+});
+
+test("a server that did not name the account for a while: what is empty never stands in for what the account has", async () => {
+  // The order in which a folder lists the boxes is not ours to choose.
+  for (let round = 0; round < 12; round++) {
+    const pc = shared();
+    await pc.accounts.takeOver();
+    const between = pc.connect("token-yi-2", undefined);
+    pc.accounts.named(between.id, "yi");
+    if (round % 3 === 1) {
+      pc.settle("token-yi-2");
+      expect(pc.open()).toEqual(allOf("乙"));
+    }
+    if (round % 3) pc.connect("token-jia-2", "jia");
+    // Connected again before the next start, or after somebody else was.
+    expect(pc.connect("token-yi-3", "yi").held).toBeUndefined();
+    expect(pc.open()).toEqual(allOf("乙"));
+    expect(pc.settle("token-yi-3")?.held).toBeUndefined();
+  }
 });
 
 test("nothing changes hands while a runner still works here, whatever its version", async () => {

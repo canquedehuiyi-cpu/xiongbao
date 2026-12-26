@@ -92,7 +92,7 @@ export function queuedResultText(notice: QueuedNotice): string {
   if (notice.receipt.state === "failed" && changesNothing(notice.action))
     return `${what}没有拿到结果。这是只读操作，设备上没有改动；需要的话可以让我重新读取。`;
   if (notice.removed)
-    return `${what}还没发给那台电脑，电脑就被移除或换了账号，已经作废，没有执行。需要的话可以让我重新发起。`;
+    return `${what}还没发给那台电脑，电脑就被移除、换了账号或换了服务器地址，已经作废，没有执行。需要的话可以让我重新发起。`;
   if (notice.receipt.state === "failed")
     return `${what}被设备拒绝，没有执行。需要的话可以让我重新发起。`;
   if (notice.receipt.state !== "completed")

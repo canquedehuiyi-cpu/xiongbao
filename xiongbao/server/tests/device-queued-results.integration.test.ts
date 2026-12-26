@@ -451,7 +451,9 @@ test("a removed computer never carries out what waited for it, and the conversat
   const said = notices(await messagesOf(asked.tenant, asked.threadId));
   expect(said).toHaveLength(1);
   expect(String(said[0]?.content)).toContain("echo kept");
-  expect(String(said[0]?.content)).toContain("电脑就被移除或换了账号");
+  expect(String(said[0]?.content)).toContain(
+    "电脑就被移除、换了账号或换了服务器地址",
+  );
   expect(String(said[0]?.content)).toContain("没有执行");
 
   // Asked for in the same moment, and so written down after the removal: nothing on this server did

@@ -355,13 +355,18 @@ export function createAccounts(
       }
     };
     const own = new Set([boxes, ...openPaths]);
+    const anothers = (folder: string) => {
+      try {
+        return isThere(join(folder, "runner-workspace"));
+      } catch {
+        // Not this person's to look into, so nothing of theirs is kept there either.
+        return true;
+      }
+    };
     const folders = readdirSync(places.dataDir, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => join(places.dataDir, entry.name))
-      .filter(
-        (folder) =>
-          !own.has(folder) && !isThere(join(folder, "runner-workspace")),
-      );
+      .filter((folder) => !own.has(folder) && !anothers(folder));
     return [
       ...new Set([
         ...(isThere(places.journalFile) ? [places.journalFile] : []),
@@ -491,6 +496,18 @@ export function createAccounts(
     );
   const isNothing = (held: Held) => !held.folders && !held.apps && !held.files;
 
+  /** Whether this box still holds something that was not chosen again since, as `latest` tells. */
+  const isMissed = (box: string, latest: Note) =>
+    !latest.chosen?.folders.includes(box) &&
+    !latest.chosen?.apps.includes(box) &&
+    !isNothing(lyingIn(box));
+  /** An account's box. It has more than one if the server did not name it for a while ({@link reunite}). */
+  const boxOf = (theirs: (note: Note) => boolean): Note | undefined => {
+    const [latest, ...before] = boxed().filter(theirs);
+    if (!latest || !isNothing(lyingIn(latest.id))) return latest;
+    return before.find((note) => isMissed(note.id, latest)) ?? latest;
+  };
+
   /** The boxes of {@link Held} for this account. */
   const unclear = (own: Note): string[] =>
     boxNames().filter((box) => {
@@ -609,8 +626,9 @@ export function createAccounts(
       const made = state.birthtimeMs;
       if (!made || Math.abs(state.mtimeMs - made) > SAME_MOMENT_MS)
         return false;
+      // Of a link, when it was made here: what it leads to is older, or not there, or closed to us.
       const born = (file: string) =>
-        patiently(patienceMs, () => statSync(file, { throwIfNoEntry: false }))
+        patiently(patienceMs, () => lstatSync(file, { throwIfNoEntry: false }))
           ?.birthtimeMs;
       const older = (at: number) => !(at >= made - SAME_MOMENT_MS);
       const later = (at: number | undefined) =>
@@ -683,9 +701,7 @@ export function createAccounts(
       (note) =>
         note.account === here.account &&
         note.server === here.server &&
-        !here.chosen?.folders.includes(note.id) &&
-        !here.chosen?.apps.includes(note.id) &&
-        !isNothing(lyingIn(note.id)),
+        isMissed(note.id, here),
     );
     if (!before) return here;
     const next: Note = {
@@ -702,9 +718,10 @@ export function createAccounts(
      * Makes this process the one that serves what lies here, until it ends. One that serves already is
      * asked to end, and waited for: what it started works in folders that may be somebody else's next.
      * One from before cannot be asked. Beside it the same account can be served, as ever; where the
-     * computer may be about to change hands (`moving`), it has to be gone as well.
+     * computer may be about to change hands (`moving`), it has to be gone as well. True when there was
+     * one to ask.
      */
-    async takeOver(moving = false): Promise<void> {
+    async takeOver(moving = false): Promise<boolean> {
       const letGo = async (waitMs: number, tried: () => boolean) => {
         const until = Date.now() + (deps.letGoMs ?? waitMs);
         while (!tried()) {
@@ -712,17 +729,26 @@ export function createAccounts(
           await Bun.sleep(100);
         }
       };
+      let asked = false;
+      // Also when this process is told to end while it waits.
+      const nobodyWaits = () => rmSync(leave, { force: true });
+      process.on("exit", nobodyWaits);
       try {
         await letGo(LET_GO_MS, () => {
           serving ??= beginServing();
           // Written again each time: whoever was served first takes it away.
-          if (!serving) writeFileSync(leave, "", { mode: 0o600 });
+          if (!serving) {
+            writeFileSync(leave, "", { mode: 0o600 });
+            asked = true;
+          }
           return serving !== undefined;
         });
       } finally {
-        rmSync(leave, { force: true });
+        process.off("exit", nobodyWaits);
+        nobodyWaits();
       }
       if (moving) await letGo(OLDER_LET_GO_MS, () => !olderRuns());
+      return asked;
     },
 
     /** Another runner is waiting for this one to end ({@link takeOver}). */
@@ -745,7 +771,7 @@ export function createAccounts(
         // Not under a runner that serves what lies here.
         return opened(serving ? reunite(here) : here);
       // Cut off between moving the files and writing the token down: the token decides.
-      const own = boxed().find((note) => note.pairings.includes(hash));
+      const own = boxOf((note) => note.pairings.includes(hash));
       if (!own) return opened(adopt(credentials, here));
       replace(here, own);
       return opened(own);
@@ -768,7 +794,7 @@ export function createAccounts(
         note.server === server;
       const here = readNote(noteFile);
       const stays = here && (same(here) || here.pairings.length === 0);
-      const own = stays ? here : boxed().find(same);
+      const own = stays ? here : boxOf(same);
       const note: Note = {
         ...(own ?? fresh([], server)),
         server,
@@ -778,9 +804,18 @@ export function createAccounts(
       note.pairings = [...note.pairings, hashOf(paired.token)].slice(
         -PAIRINGS_KEPT,
       );
-      if (stays) write(note);
-      else replace(here, note);
-      return opened(note);
+      if (!stays) {
+        replace(here, note);
+        return opened(note);
+      }
+      write(note);
+      try {
+        return opened(reunite(note));
+      } catch (error) {
+        // It is connected all the same; the next start brings them back.
+        if (error instanceof FilesInUse && error.whole) return opened(note);
+        throw error;
+      }
     },
 
     /**

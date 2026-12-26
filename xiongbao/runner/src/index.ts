@@ -1174,6 +1174,9 @@ const LOOK_EVERY_MS = 2_000;
 const IN_USE_WAIT_MS = 60_000;
 const ANOTHER_STARTED =
   "另一个设备端接着用这台电脑上的文件，所以这一个停下来了。";
+/** Before what went wrong with a pairing, where another runner served until it was asked to end. */
+const STOPPED_FOR_THIS =
+  "原来在运行的设备端已经停下，好让这一次连接。这次没有连上，要接着用原来的账号，请不带 --pair 重新启动设备端。";
 /** The code was still good. Whether this computer is still connected is the shell's to say. */
 const NOT_CHANGED =
   "要先把这台电脑上原来的文件收起来，但其中有文件正在使用，所以这次没有连接，文件和账号都没有变。请关掉打开着这些文件的程序或文件夹窗口，再试一次。";
@@ -1313,7 +1316,7 @@ export async function main(
   }
   const credentials = credentialsAt(paths.stateFile);
   const stored = await credentials.load();
-  const deviceId = deviceIdFor(stored);
+  let deviceId = deviceIdFor(stored);
 
   const accounts = createAccounts(accountPlaces(paths));
   let token = stored?.token ?? "";
@@ -1325,8 +1328,9 @@ export async function main(
   };
   if (parsed.pair) {
     let spent = false;
+    let stoppedOne = false;
     try {
-      await accounts.takeOver(true);
+      stoppedOne = await accounts.takeOver(true);
       // What lies here is told apart by the pairing it was added under, so that comes first.
       const lies = await accounts.exclusive(async () => {
         accounts.settle(await credentials.load());
@@ -1351,6 +1355,7 @@ export async function main(
         return next;
       });
     } catch (error) {
+      if (stoppedOne) console.error(STOPPED_FOR_THIS);
       if (!(error instanceof AccountsError)) throw error;
       console.error(
         !(error instanceof FilesInUse)
@@ -1378,8 +1383,11 @@ export async function main(
       try {
         await accounts.takeOver();
         account = await accounts.exclusive(async () => {
+          // Whoever was waited for may have connected this computer to another account.
           const now = await credentials.load();
-          const mine = now?.token === token ? accounts.settle(now) : null;
+          if (now?.server !== parsed.server) return null;
+          ({ token, deviceId } = now);
+          const mine = accounts.settle(now);
           openJournal(mine);
           return mine;
         });
@@ -1397,7 +1405,7 @@ export async function main(
     }
   }
   if (!account || !journal) {
-    // Another process paired this computer between the two looks at its token.
+    // Between the two looks at its token, this computer was connected to another server, or to none.
     console.error(NOT_CONNECTED);
     return 2;
   }
@@ -1644,7 +1652,9 @@ async function handleFrame(
 function stopSignals(): NodeJS.Signals[] {
   if (process.platform === "win32") return ["SIGINT", "SIGTERM"];
   const hangupIgnored = () => {
-    if (process.platform !== "linux") return !process.stdout.isTTY;
+    // `nohup` sends both of them elsewhere; `| tee` and `>` leave one on the terminal.
+    if (process.platform !== "linux")
+      return !process.stdout.isTTY && !process.stderr.isTTY;
     const mask = /^SigIgn:\s*[0-9a-f]*([0-9a-f])$/m.exec(
       readFileSync("/proc/self/status", "utf8"),
     )?.[1];

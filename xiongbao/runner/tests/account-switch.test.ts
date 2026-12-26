@@ -70,6 +70,15 @@ function computer(options?: Parameters<typeof fakeDeployment>[0]) {
     );
   };
   cleanups.push(() => stop());
+  /** What happens while the running runner does not get to do anything. */
+  const pause = async (meanwhile: () => Promise<void>) => {
+    running?.kill("SIGSTOP");
+    try {
+      await meanwhile();
+    } finally {
+      running?.kill("SIGCONT");
+    }
+  };
   /** Starts the runner, with a code when it is to be paired, and waits until this person hears it. */
   const start = async (person: string, code?: string) => {
     await stop();
@@ -118,6 +127,7 @@ function computer(options?: Parameters<typeof fakeDeployment>[0]) {
     folder,
     start,
     stop,
+    pause,
     command,
     told,
     ask,
@@ -318,6 +328,63 @@ test("a runner that was left running for the first account ends before the compu
   await pc.addFolder("乙的", pc.folder("yi", "乙的内容"));
   expect(await pc.stop()).toContain("另一个设备端接着用这台电脑上的文件");
   expect(await pc.folders()).toEqual(["乙的"]);
+}, 60_000);
+
+test("a runner that starts while the computer is being connected to another account goes on for that one", async () => {
+  let accepted: (() => unknown) | undefined;
+  const pc = await jias({ accepted: () => accepted?.() });
+  await pc.stop();
+  const args = ["--server", pc.server.url, "--name", "pc", "--interval", "5"];
+  let late: ReturnType<typeof pc.spawn> | undefined;
+  // It was started for 甲, and waits its turn while 乙's code is taken.
+  accepted = () => {
+    late = pc.spawn(args);
+    return until("it waits", () =>
+      existsSync(join(pc.data, "runner-accounts", "leave")),
+    );
+  };
+  const pairing = pc.spawn([...args, "--pair", pc.server.code("yi")]);
+  cleanups.push(async () => {
+    for (const child of [pairing, late]) child?.kill();
+    await Promise.all([pairing.exited, late?.exited]);
+  });
+  await pairing.exited;
+  await until("乙 is connected", () => pc.server.online("yi"));
+  expect(late?.exitCode).toBeNull();
+  expect(pc.told("yi")).toEqual(NOTHING);
+  expect(pc.server.online("jia")).toBe(false);
+}, 60_000);
+
+test("a runner that is stopped while it waits for another one leaves nothing that ends a later one", async () => {
+  if (process.platform === "win32") return; // Ended from outside there, it is not told so.
+  const pc = await jias();
+  // The one that serves does not get to answer.
+  await pc.pause(async () => {
+    const waiting = pc.spawn([
+      ...["--server", pc.server.url, "--name", "pc", "--interval", "5"],
+    ]);
+    const leave = join(pc.data, "runner-accounts", "leave");
+    await until("it waits", () => existsSync(leave));
+    waiting.kill();
+    await waiting.exited;
+    expect(existsSync(leave)).toBe(false);
+  });
+  await Bun.sleep(2_500);
+  expect(pc.server.online("jia")).toBe(true);
+}, 60_000);
+
+test("a code that is refused beside a running runner: it says that one was stopped for it", async () => {
+  const pc = await jias();
+  const second = pc.spawn([
+    ...["--server", pc.server.url, "--name", "pc", "--interval", "5"],
+    ...["--pair", "WRONG123"],
+  ]);
+  await second.exited;
+  const said = await new Response(second.stderr).text();
+  expect(said).toContain("原来在运行的设备端已经停下");
+  expect(said).toContain("该配对码无效");
+  await pc.start("jia");
+  expect(pc.told("jia")).toEqual({ folders: ["合同"], apps: ["甲的邮箱"] });
 }, 60_000);
 
 test("a runner of a version from before that still runs: nothing changes hands, and the code is not spent", async () => {

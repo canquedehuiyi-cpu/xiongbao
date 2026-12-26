@@ -46,7 +46,7 @@ const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
 /** For the folders and apps, which are the connected account's. */
 const shared = createLook(invoke, readLists);
-/** The lists could not be read. They are read again once this computer is online, a few times at most. */
+/** The lists could not be read. They are read again once the runner settled one way or the other, a few times at most. */
 let unread = false;
 let readsLeft = 0;
 
@@ -67,8 +67,9 @@ function render(view) {
     askedToConnect = false;
   }
   const screen = submitting ? "pairing" : screenFor(view, askedToConnect);
-  const online = view.state.state === "online";
-  if (online && lastView.state?.state !== "online") readsLeft = 3;
+  // Not while it is still starting: whatever is in the way of the runner then may yet go.
+  const settled = ["online", "failed", "stopped"].includes(view.state.state);
+  if (settled && lastView.state?.state !== view.state.state) readsLeft = 3;
   lastView = view;
   $("start").hidden = screen !== "start";
   $("connect").hidden = screen !== "connect";
@@ -93,7 +94,7 @@ function render(view) {
   // Another account may have been connected since the lists were read.
   if (screen === "status" && shown !== "status") readShared();
   // What was in the way of the runner was in the way of the lists: files in use, for the most part.
-  else if (screen === "status" && online && unread && readsLeft > 0) {
+  else if (screen === "status" && settled && unread && readsLeft > 0) {
     readsLeft -= 1;
     unread = false;
     readLists();
