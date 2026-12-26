@@ -786,6 +786,12 @@ deny-lists the address, retires the connector credentials they granted and their
 (see Linked accounts), and stops their Bots' computers. Reactivating them lifts a deny-list entry
 SCIM wrote, never one an administrator wrote.
 
+An administrator, the directory and a person's 熊宝 account each take access away and give it back on
+their own: nobody is let in while one of them still has that person out. Restoring somebody in
+XiongBao Work therefore does nothing while the directory has them deactivated, and the member list says
+so. An administrator can let them in again once the directory reactivates or deletes them, or SCIM is
+off.
+
 ## One Bot handing work to another
 
 | Variable                   | Meaning                                                                                     |

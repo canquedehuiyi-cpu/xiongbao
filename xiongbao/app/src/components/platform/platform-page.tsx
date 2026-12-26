@@ -44,8 +44,17 @@ type TenantRow = {
   wakers: number;
   activeRoutines: number;
   suspended: boolean;
+  /** 不是这里停的：熊宝账号停用了，或者公司目录里停用了。要那边启用，这里恢复不了。 */
+  heldBy?: "account" | "directory";
   createdAt: string;
 };
+
+const HELD_BY = {
+  account: "熊宝账号已停用",
+  directory: "公司目录已停用",
+} as const;
+
+const restorable = (tenant: TenantRow) => tenant.suspended && !tenant.heldBy;
 
 async function loadTenants(): Promise<TenantRow[]> {
   const response = await fetch("/api/platform/tenants", {
@@ -138,19 +147,23 @@ export function PlatformPage() {
                     <StatusBadge
                       tone={tenant.suspended ? "attention" : "positive"}
                     >
-                      {tenant.suspended ? "已暂停" : "正常"}
+                      {tenant.heldBy
+                        ? HELD_BY[tenant.heldBy]
+                        : tenant.suspended
+                          ? "已暂停"
+                          : "正常"}
                     </StatusBadge>
                     <Button
                       disabled={act.isPending}
                       onClick={() =>
-                        tenant.suspended
+                        restorable(tenant)
                           ? act.mutate({ id: tenant.id, verb: "restore" })
                           : setSuspending(tenant)
                       }
                       size="sm"
-                      variant={tenant.suspended ? "outline" : "destructive"}
+                      variant={restorable(tenant) ? "outline" : "destructive"}
                     >
-                      {tenant.suspended ? "恢复" : "暂停"}
+                      {restorable(tenant) ? "恢复" : "暂停"}
                     </Button>
                   </ItemActions>
                 </Item>

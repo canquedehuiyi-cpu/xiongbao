@@ -140,7 +140,6 @@ import {
 import { waitForReplyInTranscript } from "./approvals/reply-in-transcript";
 import {
   createApprovalResumeTick,
-  GROUP_WAITING_ENDED,
   RESUME_WORKERS,
   WAITING_ACCESS_REVOKED,
 } from "./approvals/resume-sweep";
@@ -178,7 +177,11 @@ import {
 } from "./auth/dev-actor";
 import { bearerJwt, createEntra, withEntraBearer } from "./auth/entra";
 import type { AuthService } from "./auth/guards";
-import { createRequireUser, createRoleRepository } from "./auth/guards";
+import {
+  createRequireUser,
+  createRoleRepository,
+  rolesForRequest,
+} from "./auth/guards";
 import { createIdentityProviderStore } from "./auth/identity-provider-store";
 import { createInvitationStore } from "./auth/invitations";
 import { createOrganizationAuth } from "./auth/organization";
@@ -759,7 +762,12 @@ import { createTaskStore } from "./tasks/store";
 import { createTaskTurn } from "./tasks/turn";
 import { returnMembersTeamBots } from "./team-bots/return-members-bots";
 import { createTeamBots } from "./team-bots/team-bots";
-import { isAccessRevoked } from "./tenant/access";
+import {
+  accessHeldSince,
+  accessLost,
+  isAccessRevoked,
+  unpairComputers,
+} from "./tenant/access";
 import {
   asPlatform,
   capabilityFor,
@@ -768,6 +776,8 @@ import {
   runAsTenant,
 } from "./tenant/context";
 import { stoppedInQueue, withWorkSignIn } from "./tenant/sign-in-frame";
+import { cardOfTurn, voidPutBack } from "./tenant/void-records";
+import { GROUP_WAITING_ENDED } from "./tenant/voided";
 import {
   createPackageStatusReader,
   deploymentNameOf,
@@ -980,7 +990,7 @@ await startupLifecycle.run(async (startup) => {
   await startup.step(() => roleWriterLifecycle.start());
   configureBotLifecycle({
     database,
-    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
+    accessRevokedOf: (userId, since) => accessLost(database, userId, since),
   });
   await startup.step(() => initializeDevActorUser(database, config.singleUser));
   // After the user row: its admin role in `user_roles`, which RLS and the admin capability read.
@@ -1156,6 +1166,7 @@ await startupLifecycle.run(async (startup) => {
     sessions: createAcpSessionHints(),
     context: createAcpContextLoader(database),
     onlineElsewhere: deviceOnlineElsewhere,
+    accessHeldSince: (personId, at) => accessHeldSince(database, personId, at),
   });
   /*
    * Who holds the wheel of a coworker's browser on one of those machines. The gateway asks it before
@@ -1405,8 +1416,8 @@ await startupLifecycle.run(async (startup) => {
     /*
      * Removing somebody retires what they connected: their plugin credentials and connections, and
      * their linked outside accounts (which keep resolving to them, now refused; the tokens are revoked
-     * and every link needs reconnecting). Both halves run whichever fails, and the failure is rethrown
-     * after (see retireOwnedAccounts).
+     * and every link needs reconnecting), and their paired computers, which have to be paired again.
+     * Every part runs whichever fails, and the failure is rethrown after (see retireOwnedAccounts).
      *
      * A closure, because `pluginStore` is built further down: this has to exist before `auth` does,
      * and that one needs the vault and the policy. `pluginStore` is read only when the closure runs —
@@ -1428,6 +1439,8 @@ await startupLifecycle.run(async (startup) => {
               by,
             ),
           ),
+        devices: () =>
+          runAsTenant(userId, () => unpairComputers(database, userId)),
       }),
   );
   const identityProviderStore = createIdentityProviderStore(database);
@@ -1511,7 +1524,8 @@ await startupLifecycle.run(async (startup) => {
         }),
       );
     config.xiongbaoAccount = { ...config.xiongbaoAccount, only };
-  } else await forgetAccountOnly(database);
+  } else
+    await forgetAccountOnly(database, config.auth?.initialAdminEmails ?? []);
   const betterAuth =
     !organizationAuth && config.auth
       ? createAuth(
@@ -1598,7 +1612,8 @@ await startupLifecycle.run(async (startup) => {
     createRequestActor({
       singleUser: config.singleUser,
       getSession: (headers) => sessionFor(headers),
-      rolesForUser: (id) => asPlatform(() => roleRepository.rolesForUser(id)),
+      rolesForUser: (id) =>
+        asPlatform(() => rolesForRequest(roleRepository, id)),
     });
   // Each computer is pushed its network policy on the way to the action that woke it, because a
   // computer refuses every connection until one arrives (see `withPolicyPushOnWake`).
@@ -2296,7 +2311,7 @@ await startupLifecycle.run(async (startup) => {
     hold: (turn) => holdConversation(turn),
     standing: createWaitStanding(database),
     refused: async ({ id, ownerUserId }, arranged) => {
-      const reason = (await isAccessRevoked(database, ownerUserId))
+      const reason = (await accessLost(database, ownerUserId))
         ? WAITING_ACCESS_REVOKED
         : (await stoppedInQueue(ownerUserId)) ||
             (await signInOf(ownerUserId, arranged)).cut
@@ -4086,14 +4101,16 @@ await startupLifecycle.run(async (startup) => {
     turns: acpTurnStore,
     runner: localThreadRunner,
     employeeFor: (row) => loadDeviceAcpEmployee(database, row.agentId),
+    accessLost: (userId, since) => accessLost(database, userId, since),
     // A card the queueing run left open, for a turn that will now never run, is closed failed.
-    abandoned: async (row, runRef) => {
-      if (runRef)
+    abandoned: async (row, runRef, why) => {
+      if (runRef || why === "void")
         await taskProjector.finished({
           tenantId: row.tenantId,
-          runRef,
+          runRef: cardOfTurn(row.turnId, runRef),
           failed: true,
           onlyUnsettled: true,
+          ...(why === "void" ? { voided: "not begun" as const } : {}),
         });
     },
     announce: async ({ threadId, agentId, ownerUserId, text }) => {
@@ -4315,7 +4332,8 @@ await startupLifecycle.run(async (startup) => {
     deviceIdOf: deviceIdForBot,
     // Spec J5: a ban freezes the queue. Asked here, at the firing, because nothing else on this path
     // consults `revoked_access` — the session and page layers do, a clock does not.
-    accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    accessRevokedOf: (userId: string, since?: number) =>
+      accessLost(database, userId, since),
     signInOf,
     // F03：没有模型可调的触发在问额度、开卡之前跳过，和对话同一个判断。
     modelNotConnected: (agentId) =>
@@ -5019,7 +5037,8 @@ await startupLifecycle.run(async (startup) => {
     quota,
     hold: holdConversation,
     deviceIdOf: deviceIdForBot,
-    accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    accessRevokedOf: (userId: string, since?: number) =>
+      accessLost(database, userId, since),
     signInOf,
     machine: computerMachine,
     appsFor: usesDeviceApps,
@@ -5444,6 +5463,7 @@ await startupLifecycle.run(async (startup) => {
       ? { wechatWindow: createWechatWindow({ wechat: wechatStore }) }
       : {}),
     authoriseScope: authoriseDeliveryScope,
+    accessLost: (userId) => accessLost(database, userId),
     scopeFor: deliveryScopeFor,
     notifyEvent: (event) => responsibilityEngine.ingest(event),
     runTurn: async (input) => {
@@ -5956,7 +5976,8 @@ await startupLifecycle.run(async (startup) => {
     board: taskProjector,
     quota,
     deviceIdOf: deviceIdForBot,
-    accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    accessRevokedOf: (userId: string, since?: number) =>
+      accessLost(database, userId, since),
     signInOf,
     // AUT3: a WakerFlow target starts one run through the same path as the WakerFlow page's 运行.
     wakerflows: wakerFlowStore,
@@ -6062,6 +6083,7 @@ await startupLifecycle.run(async (startup) => {
     actorFor,
     channels: channelStore,
     hold: holdConversation,
+    putBackIsVoid: (userId, runId) => voidPutBack(database, userId, runId),
     runTurn: createTurnRunner({
       // A follow-up a Bot scheduled for itself runs unattended, on the working turn's clock (期五).
       turnTimeoutMs: turnTimeoutFor("unattended"),
@@ -6140,6 +6162,7 @@ await startupLifecycle.run(async (startup) => {
   }) => {
     if (await proactiveStore.personOff(ownerUserId))
       return "off_person" as const;
+    if (await accessLost(database, ownerUserId)) return "paused" as const;
     if (await proactiveStore.paused(ownerUserId, agentId))
       return "paused" as const;
     // Asked by itself, because `allowed` answers no for this too and the log would then blame an administrator.
@@ -6936,6 +6959,7 @@ await startupLifecycle.run(async (startup) => {
           actorFor,
           notify: (scope, input) => deliveryNotifications(scope, input),
           board: taskProjector,
+          accessLost: (userId) => accessLost(database, userId),
           reopen: (item) => reopenStoppedAnswer(database, item, taskProjector),
         }),
         2_000,
@@ -7171,9 +7195,13 @@ await startupLifecycle.run(async (startup) => {
           appUrl: config.appUrl,
           encryptionKey: config.keyEncryptionKey,
           // The people table is the deployment's: read as `platform`, as the request guard does (G01).
-          personIsActive: async (userId) => {
+          personIsActive: async (userId, since) => {
             const person = await asPlatform(() => peopleStore.find(userId));
-            return person !== undefined && !person.revoked;
+            return (
+              person !== undefined &&
+              !person.revoked &&
+              (await accessHeldSince(database, userId, since))
+            );
           },
           credentials: credentialStore,
           identity: identityStore,
@@ -7198,6 +7226,8 @@ await startupLifecycle.run(async (startup) => {
           canUseBot: computerAccessCheck(agentProfileStore),
           seatFor: (botId, personId) =>
             computerGateway.seatFor(botId, personId),
+          accessHeldSince: (personId, at) =>
+            accessHeldSince(database, personId, at),
           artifact: artifactAccessDeps,
           roleOf,
           ...(accountService
@@ -7618,6 +7648,8 @@ await startupLifecycle.run(async (startup) => {
       },
       // AUT3: the WakerFlow target is registered above, so the form may offer it.
       wakerflowAutomations: true,
+      accessHeldSince: (personId, at) =>
+        accessHeldSince(database, personId, at),
       lifecycle: {
         lifecycle: createBotLifecycleStore(database),
         reset: createBotReset({

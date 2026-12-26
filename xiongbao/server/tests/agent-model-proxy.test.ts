@@ -12,6 +12,7 @@ import {
 } from "../src/agents/model-proxy/proxy";
 import {
   AGENT_MODEL_TOKEN_PREFIX,
+  AGENT_MODEL_TOKEN_TTL_MS,
   createAgentModelTokens,
 } from "../src/agents/model-proxy/token";
 import type { AgentUpstream } from "../src/models/runtime-resolver";
@@ -765,6 +766,31 @@ describe("what acp.open carries", () => {
     expect(codex?.expiresAt).toBe(tokens.verify(codex?.token)?.expiresAt);
     const claude = await a.issue({ ...who, harness: "claude-code" });
     expect(claude?.wire).toBe("messages");
+  });
+
+  test("a pass given after a return is never void itself, also from a server whose clock is behind", async () => {
+    const clock = { at: 1_800_000_000_000 };
+    const passes = createAgentModelTokens({
+      encryptionKey: KEY,
+      now: () => clock.at,
+    });
+    const returned = { at: clock.at + 5_000 };
+    const access = createAcpModelAccess({
+      tokens: passes,
+      baseUrl: "https://xiongbao.test/api/agent-model",
+      boundModel: async () => "deepseek-chat",
+      voidBefore: async () => returned.at,
+    });
+    const issuedAt = async () => {
+      const open = await access.issue({ ...who, harness: "codex" });
+      // What the device goes by: every pass void since the return expires by then, this one later.
+      expect(open?.voidExpiringBy).toBe(returned.at + AGENT_MODEL_TOKEN_TTL_MS);
+      expect(open?.expiresAt).toBeGreaterThan(open?.voidExpiringBy ?? 0);
+      return passes.verify(open?.token)?.issuedAt ?? 0;
+    };
+    expect(await issuedAt()).toBeGreaterThan(returned.at);
+    clock.at = returned.at + 60_000;
+    expect(await issuedAt()).toBe(clock.at);
   });
 
   test("nothing for Hermes or the owner's own agent, an employee with no model, or a server nobody can reach", async () => {

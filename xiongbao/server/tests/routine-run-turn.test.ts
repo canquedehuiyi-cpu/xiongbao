@@ -24,6 +24,7 @@ import {
 import { EMPTY, type Observable, of } from "rxjs";
 import { serverTurnAdmission } from "../src/agents/turn-admission";
 import { HEADLESS_COMPONENTS } from "../src/components/headless";
+import { acceptedDelivery } from "../src/tasks/delivery-end";
 import { runAsTenant } from "../src/tenant/context";
 
 /**
@@ -135,6 +136,8 @@ function harness(options: {
   tools?: HeadlessTool[];
   /** Defaults to the server's own, which admits everything while nothing is configured. */
   admission?: TurnAdmission;
+  /** What counts as a turn's hand-in. */
+  handedIn?: (toolName: string, result: string) => boolean;
   /** A turn picked up again at the step it stopped on, as an approval's resume runs one. */
   continuation?: Parameters<
     ReturnType<typeof createTurnRunner>
@@ -239,6 +242,7 @@ function harness(options: {
       return agent;
     },
     ...(options.tools ? { toolsForTurn: async () => options.tools ?? [] } : {}),
+    ...(options.handedIn ? { handedIn: options.handedIn } : {}),
     ...(options.turnTimeoutMs === undefined
       ? {}
       : { turnTimeoutMs: options.turnTimeoutMs }),
@@ -1173,6 +1177,66 @@ describe("a turn's admission", () => {
     await expect(run()).rejects.toThrow("The headless turn was cancelled.");
     await over;
     expect(asked).toBe(1);
+  });
+
+  /** A turn that called `deliver_task`, was called off after `result`, and closed so many ms later, or never. */
+  const calledOffAfter = async (result: object, closesAfter?: number) => {
+    const paused = new AbortController();
+    const running = Promise.withResolvers<void>();
+    const { run, calls } = harness({
+      admission: async () => paused.signal,
+      handedIn: acceptedDelivery,
+      abortGraceMs: 40,
+      drive: ({ agent, observer }) => {
+        agent.messages = [
+          ...agent.messages,
+          {
+            id: "assistant_call",
+            role: "assistant",
+            content: "",
+            toolCalls: [
+              {
+                id: "call_1",
+                type: "function",
+                function: { name: "deliver_task", arguments: "{}" },
+              },
+            ],
+          },
+          {
+            id: "tool_1",
+            role: "tool",
+            toolCallId: "call_1",
+            content: JSON.stringify(result),
+          },
+        ] as typeof agent.messages;
+        agent.onAbort = () => {
+          if (closesAfter === 0) observer.complete();
+          else if (closesAfter)
+            setTimeout(() => observer.complete(), closesAfter);
+        };
+        running.resolve();
+      },
+    });
+    const turn = run();
+    await running.promise;
+    paused.abort();
+    const ended = await turn.catch((error: Error) => error.message);
+    expect(calls.stops).toHaveLength(1);
+    expect(calls.cleaned).toHaveLength(1);
+    return ended;
+  };
+
+  test("a turn called off after its hand-in was accepted has done its work, and is not cancelled", async () => {
+    for (const closesAfter of [0, 5])
+      expect(
+        await calledOffAfter({ delivered: true }, closesAfter),
+      ).toMatchObject({ replyText: "" });
+  });
+
+  test("called off after a hand-in that was sent back, or without ever closing, it is", async () => {
+    const cancelled = "The headless turn was cancelled.";
+    expect(await calledOffAfter({ bounced: true }, 5)).toBe(cancelled);
+    expect(await calledOffAfter({ delivered: true })).toBe(cancelled);
   });
 });
 

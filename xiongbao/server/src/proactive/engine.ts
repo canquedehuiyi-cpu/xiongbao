@@ -31,6 +31,7 @@ import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
 import { EmptyTurnError, type TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
 import { recordHeadlessUsage } from "../admin/controls";
+import { workVoided } from "../agents/lifecycle";
 import { toolParameters } from "../agents/tool-parameters";
 import type { AuditInitiator } from "../audit";
 import type { MemoryStore } from "../memory/store";
@@ -41,8 +42,10 @@ import type { TaskProjector } from "../tasks/projector";
 import {
   assertPersonTenant,
   runAsTenant,
+  runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkQueue } from "../work/queue";
 import { type SignInOfWork, withWorkSignIn } from "../xiongbao-account/sign-in";
@@ -649,6 +652,11 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
     // A `system` row is still visible from a person's frame; it is not theirs to run.
     if (settingTenant(setting) !== tenant)
       throw new TenantContextError("setting/tenant mismatch");
+    // Before the gates: the conversation of somebody who is out would read as no longer theirs.
+    if (await workVoided(setting.ownerUserId)) {
+      await deps.store.recordRun(setting.id, "error", VOIDED_REASON);
+      return;
+    }
     // Asking switches a cut-off one off, as if it had been off when its time came.
     const signIn = await deps.signInOf?.(setting.ownerUserId, setting);
     if (signIn?.cut) return;
@@ -750,7 +758,9 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
           : start());
         if (stopped) throw new Error(RUN_ENDED_EARLY);
       } catch (error) {
-        thrown = error;
+        thrown = (await workVoided(setting.ownerUserId))
+          ? new Error(VOIDED_REASON)
+          : error;
       } finally {
         running.delete(runId);
       }
@@ -810,7 +820,12 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
        * reads as failed when the run broke off after raising. A quiet one leaves none and costs no task.
        */
       if (raisedCount > 0 && (await openCard(tenant, setting, runId)))
-        await closeCard(tenant, runId, status === "error");
+        await closeCard(
+          tenant,
+          runId,
+          status === "error",
+          lastError === VOIDED_REASON,
+        );
     }
   }
 
@@ -845,9 +860,19 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
     }
   }
 
-  async function closeCard(tenant: string, runId: string, failed: boolean) {
+  async function closeCard(
+    tenant: string,
+    runId: string,
+    failed: boolean,
+    voided: boolean,
+  ) {
     try {
-      await deps.board?.finished({ tenantId: tenant, runRef: runId, failed });
+      await deps.board?.finished({
+        tenantId: tenant,
+        runRef: runId,
+        failed,
+        ...(voided ? { voided: "begun" as const } : {}),
+      });
     } catch (error) {
       console.error(
         JSON.stringify({
@@ -908,7 +933,7 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
     renew.unref?.();
     try {
       // The whole chain — turn, items, memories, ping, ledger row, card — in that tenant.
-      await runAsTenant(tenant, () =>
+      await runWaitingAsTenant(tenant, item, () =>
         work(tenant, item.payload, controller.signal),
       );
       await deps.queue.finish({ kind, key: item.key, owner: deps.owner });

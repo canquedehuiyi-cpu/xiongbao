@@ -191,7 +191,8 @@ function isLockConflict(error: unknown): boolean {
 function refusalOf(error: unknown): CardTurnRefused {
   if (error instanceof CardTurnRefused) return error;
   const name = error instanceof Error ? error.name : "";
-  // The pause's own reason is an English note; any other (the owner has yet to agree) is for the person.
+  // The pause's own reason is an English note; any other (void, or the owner has yet to agree) is for the
+  // person.
   if (name === "BotPausedError")
     return new CardTurnRefused(
       reasonOf(error) === BOT_PAUSED_REASON ? PAUSED : reasonOf(error),

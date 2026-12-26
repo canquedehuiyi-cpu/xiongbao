@@ -561,6 +561,109 @@ describe("DeviceAcpAgent", () => {
     expect(t.turns.rows[0]?.status).toBe("interrupted");
   });
 
+  /*
+   * Suspended and back: the computer stops the turn whose pass went void, or no longer knows it. The
+   * machine was on all along, and "电脑关机" would send the person looking at the wrong thing.
+   */
+  describe("a turn cut because its person's account was suspended says so", () => {
+    const interruptedRun = async (
+      extra: Partial<DeviceAcpAgentConfig>,
+      adopted = false,
+    ) => {
+      const t = setup();
+      let run: ReturnType<typeof watch>;
+      let turnId: string;
+      if (adopted) {
+        await t.turns.enqueue({
+          ...t.target,
+          agentId: "agent-1",
+          threadId: "thread-1",
+          turnId: "turn-old",
+          prompt: { content: [{ type: "text", text: "把测试跑完" }] },
+        });
+        const claimed = await t.turns.claim("tenant-a", "turn-old");
+        if (!claimed) throw new Error("not claimed");
+        run = watch(
+          t.agent({ ...extra, claimed, adopted: true }),
+          input("把测试跑完"),
+        );
+        turnId = "turn-old";
+      } else {
+        run = watch(t.agent(extra), input("把测试跑完"));
+        await until(() => t.sent("acp.open").length === 1, "acp.open");
+        await t.device({ type: "acp.session", sessionId: "s", loaded: true });
+        await until(() => t.sent("acp.prompt").length === 1, "acp.prompt");
+        turnId = String(t.sent("acp.prompt")[0]?.turnId);
+      }
+      await t.device(
+        end(turnId, { stopReason: "interrupted", interrupted: true }),
+      );
+      await until(() => run.state.done, "the run to end");
+      expect(run.events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+      const card = run.events.find(
+        (event) =>
+          event.type === EventType.CUSTOM && event.name === "acp.interrupted",
+      );
+      return { text: texts(run.events), card: card?.value, turnId };
+    };
+    const SAID = "账号停用过，这件活中断了。";
+
+    test("asked for the hirer, since the run began", async () => {
+      const asked: [string, number][] = [];
+      const before = Date.now();
+      const { text, card, turnId } = await interruptedRun({
+        accessHeldSince: async (person, at) => {
+          asked.push([person, at]);
+          return false;
+        },
+      });
+      expect(text).toBe(SAID);
+      expect(card).toEqual({
+        turnId,
+        prompt: "把测试跑完",
+        reason: "suspended",
+      });
+      expect(asked).toHaveLength(1);
+      expect(asked[0]?.[0]).toBe("user-1");
+      expect(asked[0]?.[1]).toBeGreaterThanOrEqual(before);
+      expect(asked[0]?.[1]).toBeLessThanOrEqual(Date.now());
+    });
+
+    test("a turn followed after a restart is as old as the turn", async () => {
+      let at = 0;
+      const { text } = await interruptedRun(
+        {
+          accessHeldSince: async (_person, since) => {
+            at = since;
+            return false;
+          },
+        },
+        true,
+      );
+      expect(text).toBe(SAID);
+      // The test store's clock, which is not this machine's.
+      expect(at).toBeGreaterThan(0);
+      expect(at).toBeLessThan(Date.now() - 60_000);
+    });
+
+    test("access never lost, or an answer that does not come: the computer", async () => {
+      for (const accessHeldSince of [
+        async () => true,
+        async () => {
+          throw new Error("no database");
+        },
+        () => new Promise<boolean>(() => {}),
+      ]) {
+        const { text, card, turnId } = await interruptedRun({
+          accessHeldSince,
+          deliverySettleMs: 20,
+        });
+        expect(text).toBe("电脑关机，这件活中断了。");
+        expect(card).toEqual({ turnId, prompt: "把测试跑完" });
+      }
+    });
+  });
+
   test("one cancel backstop interrupting several turns of the employee ends each run", async () => {
     const t = setup();
     const runs = ["thread-1", "thread-2"].map((threadId) =>

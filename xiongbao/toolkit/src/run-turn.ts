@@ -193,6 +193,8 @@ export type TurnRunner = (input: {
    * is not a failure to try again -- they stopped it.
    */
   stopped?: true;
+  /** Its person's access was asked about as it said its last word, and was there: gone since, it is done. */
+  inTime?: true;
 }>;
 
 /** A display component the Bot drew in a turn and the server allowed, with the props it drew. */
@@ -843,8 +845,9 @@ export function createTurnRunner(options: {
   /**
    * Whether a tool result is the turn's hand-in (for the server, an accepted `deliver_task`). A turn
    * that made one and then said nothing completed with an empty reply: it answered by handing in,
-   * and the agent may well have been stopped right after on purpose. Absent, a turn that said
-   * nothing is always {@link EmptyTurnError}.
+   * and the agent may well have been stopped right after on purpose. Nor is one called off after it
+   * reported as cancelled: it answered, with what it had said by then. Absent, a turn that said nothing
+   * is always {@link EmptyTurnError}.
    */
   handedIn?: (toolName: string, result: string) => boolean;
   /**
@@ -907,7 +910,13 @@ export function createTurnRunner(options: {
     const { runRef, tenantId } = hostTurn;
     if (signal?.aborted) throw new Error("The headless turn was cancelled.");
     // A paused Bot or a refused capability throws here; a pause mid-turn aborts the returned signal.
-    signal = await admission({ ownerUserId, agentId, threadId, signal });
+    signal = await admission({
+      ownerUserId,
+      agentId,
+      threadId,
+      ...(suppliedRunId ? { runId: suppliedRunId } : {}),
+      signal,
+    });
     if (continuation && continuation.snapshot.threadId !== threadId)
       throw new Error(
         "The interrupted conversation does not match this thread.",
@@ -1154,6 +1163,9 @@ export function createTurnRunner(options: {
      */
     let stopPromise: Promise<boolean | undefined> | undefined;
     let cancelTurn: (() => void) | undefined;
+    const calledOffError = new Error("The headless turn was cancelled.");
+    /** The run has closed its stream, however it ended. */
+    let closed: Promise<unknown> | undefined;
 
     /** Stop this exact run, both ends: the agent's own abort and the runner's stop flag. */
     const stopTurn = () => {
@@ -1191,7 +1203,7 @@ export function createTurnRunner(options: {
       const cancelled = new Promise<never>((_resolve, reject) => {
         cancelTurn = () => {
           stopTurn();
-          reject(new Error("The headless turn was cancelled."));
+          reject(calledOffError);
         };
         signal?.addEventListener("abort", cancelTurn, { once: true });
         if (signal?.aborted) cancelTurn();
@@ -1294,9 +1306,32 @@ export function createTurnRunner(options: {
         stopAfter(turnTimeoutMs);
       });
 
+      closed = completed.catch(() => undefined);
       await Promise.race([completed, timeout, cancelled]);
     } catch (error) {
       failed = { error };
+      /*
+       * Called off with its hand-in accepted: what it was asked for is done, and only a closing word is
+       * missing. Reported as cancelled, it would be done a second time. The host says in `answered` whether
+       * that stands, once the run has closed.
+       */
+      if (
+        error === calledOffError &&
+        handedInDuring(agent.messages, handedIn)
+      ) {
+        let late: ReturnType<typeof setTimeout> | undefined;
+        failed = await Promise.race([
+          closed?.then(() => undefined),
+          new Promise<{ error: unknown }>((resolve) => {
+            late = setTimeout(
+              () => resolve({ error }),
+              // What it left on the computer is listed after the stop, as in `giveUp`.
+              abortGraceMs + (observeTurn ? observeGraceMs : 0),
+            );
+          }),
+        ]);
+        clearTimeout(late);
+      }
     } finally {
       /*
        * THE SINGLE MOST IMPORTANT LINES IN THIS FILE, on every exit path — success, a thrown run, the
@@ -1351,7 +1386,11 @@ export function createTurnRunner(options: {
      * model and handed nothing over, so the host hears of none of them.
      */
     if (!answered) return reply;
-    const { attachments, stopped: short } = await answered({
+    const {
+      attachments,
+      stopped: short,
+      inTime,
+    } = await answered({
       ownerUserId,
       agentId,
       threadId,
@@ -1365,6 +1404,7 @@ export function createTurnRunner(options: {
       ...reply,
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
       ...(short ? { stopped: true as const } : {}),
+      ...(inTime ? { inTime } : {}),
     };
   };
 

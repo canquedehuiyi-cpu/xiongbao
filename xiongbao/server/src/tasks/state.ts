@@ -1,6 +1,17 @@
 import { runStopReasonOf } from "@xiongbao/shared/run-stop";
 import { approvalPhrase } from "@xiongbao/shared/tool-name";
-import { and, desc, eq, inArray, isNull, or, type SQL, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  notInArray,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import { DECISION_KIND } from "../approvals/decision-waits";
 import { ATTEMPTS } from "../approvals/lines";
 import { channelUserGroupAccessSql } from "../auth/org-groups";
@@ -10,9 +21,17 @@ import {
   botTasks,
   channels,
   intelligenceChannelMappings,
+  tasks,
   workItems,
 } from "../db/schema";
 import type { TaskStatus } from "../proactive/contracts";
+import {
+  APPROVAL_ACCESS_REVOKED,
+  saysVoided,
+  VOIDED_ACTION_REASONS,
+  VOIDED_REASON,
+  VOIDED_WORDS,
+} from "../tenant/voided";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 
 /*
@@ -27,6 +46,10 @@ import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
  * if the first run threw or was cut off by a restart. A turn that has run out of runs stays on the
  * queue unfinished, with its count and its last error, which is the queue's own terminal state
  * (work/queue.ts). That row is the failure and its reason; nothing else records it.
+ *
+ * SO IS WORK A DISABLED ACCOUNT LEFT VOID (tenant/void-waiting.ts). A turn that stopped for the person
+ * is finished; when what it waited on is ended with their account, that request's own row says why the
+ * task goes no further, and with nothing read from it the task would look done.
  *
  * Ported from OpenDuet's task store, less what XiongBao does differently: a person replies in a
  * task's conversation as an ordinary chat turn, not as a queued turn of the task's, so nothing here
@@ -74,7 +97,7 @@ const NEVER_STARTED = "it never started";
  */
 export function plainFailure(error: string | null | undefined): string {
   if (!error) return CUT_OFF;
-  if (error === NEVER_STARTED) return NEVER_STARTED;
+  if (error === NEVER_STARTED || saysVoided(error)) return error;
   // The timeout sentence is read where it is written (shared/run-stop), anchored to the whole sentence.
   const stopped = runStopReasonOf(error);
   if (stopped?.reason === "timeout" && stopped.seconds !== undefined) {
@@ -374,8 +397,8 @@ export async function readTaskStates(
   };
 
   const taskIds = rows.map((row) => row.id);
-  const [approvals, questions, decisions, turns, carriedOn] = await Promise.all(
-    [
+  const [approvals, questions, decisions, turns, carriedOn, voided] =
+    await Promise.all([
       // Waiting on the person: an action its turn paused on for Allow once.
       database
         .select({
@@ -504,8 +527,65 @@ export async function readTaskStates(
             ),
           ),
       ]).then(([resuming, answering]) => [...resuming, ...answering]),
-    ],
-  );
+      // What it waited on, or was being carried on with, when the person's account was disabled.
+      Promise.all([
+        database
+          .select({
+            channelId: sql<string | null>`null`,
+            threadId: approvalThread,
+            askedAt: approvalRequests.createdAt,
+            endedAt: approvalRequests.completedAt,
+            begun: sql<boolean>`false`,
+            // An earlier action of the same work may have been done: its card says so.
+            why: sql<string>`coalesce((select card.last_error from ${tasks} card
+              where card.tenant_id = ${owner} and card.last_error in ${[...VOIDED_WORDS]} and card.run_ref in
+                (${approvalRequests.action}->'continuation'->>'cardRef', ${approvalRequests.action}->'continuation'->>'runId')
+              limit 1), ${VOIDED_REASON})`,
+          })
+          .from(approvalRequests)
+          .where(
+            and(
+              eq(approvalRequests.ownerUserId, owner),
+              eq(approvalRequests.status, "completed"),
+              // Ended as they came back, or by the loop that met it while they were out.
+              sql`${approvalRequests.result}->>'error' in (${VOIDED_REASON}, ${APPROVAL_ACCESS_REVOKED})`,
+              inThreads(approvalThread),
+            ),
+          ),
+        database
+          .select({
+            channelId: sql<string | null>`${payload("channelId")}`,
+            threadId: sql<string>`coalesce(${payload("threadId")}, ${answeredThread})`,
+            askedAt: workItems.createdAt,
+            endedAt: workItems.finishedAt,
+            // One that says what became of its action was ended by the sweep that said so, just then.
+            begun: sql<boolean>`${workItems.attempts} > 0 and ${notInArray(workItems.lastError, Object.values(VOIDED_ACTION_REASONS))}`,
+            why: sql<string>`${workItems.lastError}`,
+          })
+          .from(workItems)
+          .where(
+            and(
+              inArray(workItems.kind, [
+                "person.question",
+                DECISION_KIND,
+                "person.response",
+                "approval.resume",
+              ]),
+              isNotNull(workItems.finishedAt),
+              inArray(workItems.lastError, [...VOIDED_WORDS]),
+              or(
+                sql`${payload("actorId")} = ${owner}`,
+                sql`${payload("ownerUserId")} = ${owner}`,
+              ),
+              or(
+                inArray(payload("channelId"), channelIds),
+                inThreads(payload("threadId")),
+                inThreads(answeredThread),
+              ),
+            ),
+          ),
+      ]).then(([asked, queued]) => [...asked, ...queued]),
+    ]);
   for (const row of approvals)
     waitsFor(
       channelOfThread.get(row.threadId),
@@ -533,6 +613,28 @@ export async function readTaskStates(
       waitingLine({ kind: "question", question: question.question ?? "" }),
     );
 
+  const saidIn = new Map(lastSaid.map((said) => [said.id, said]));
+  /** When what each task waited on was ended with its person's account, and what it says; the last of several. */
+  const voidedAt = new Map<TaskState, { at: Date; why: string }>();
+  for (const { channelId, threadId, askedAt, endedAt, begun, why } of voided) {
+    const channel = channelId ?? channelOfThread.get(threadId);
+    const entry = entryOfChannel(channel);
+    if (!entry || !endedAt) continue;
+    // Marked done in between: it held the task open no longer, as in `waitsFor`.
+    if (
+      entry.resolvedAt &&
+      askedAt <= entry.resolvedAt &&
+      endedAt > entry.resolvedAt
+    )
+      continue;
+    // One that had been taken on may have been over long before: something said since then is what it
+    // came to, or the conversation going on without it.
+    const lastSaidAt = saidIn.get(channel ?? "")?.lastMessageAt;
+    if (begun && lastSaidAt && lastSaidAt > askedAt) continue;
+    const known = voidedAt.get(entry);
+    if (!known || endedAt > known.at) voidedAt.set(entry, { at: endedAt, why });
+  }
+
   const latestOutcome = new Map<string, (typeof turns)[number]>();
   const unfinished = new Map<string, (typeof turns)[number]>();
   for (const turn of turns) {
@@ -553,7 +655,6 @@ export async function readTaskStates(
       unfinished.set(turn.taskId, turn);
   }
 
-  const saidIn = new Map(lastSaid.map((said) => [said.id, said]));
   for (const row of rows) {
     const entry = state.get(row.id);
     if (!entry) continue;
@@ -590,6 +691,27 @@ export async function readTaskStates(
       }
       continue;
     }
+    /*
+     * A failure stands until something is said in its conversation after: the person replying there, and
+     * the Bot answering, is the task carrying on. The Bot's own "I couldn't finish this" is the failure
+     * itself, not something said after it.
+     */
+    const saidSince = (failedAt: Date) =>
+      said?.lastMessageAt != null &&
+      said.lastMessageAt > failedAt &&
+      ![FAILED_LINE, STOPPED_LINE].some((end) => said.sourceId?.endsWith(end));
+    const ended = voidedAt.get(entry);
+    if (
+      ended &&
+      ended.at.getTime() > turn.outcomeAt * 1000 &&
+      !saidSince(ended.at)
+    ) {
+      entry.failure = plainFailure(ended.why);
+      entry.failedAt = ended.at;
+      // The Bot's last words ask for what cannot be given any more.
+      entry.next = null;
+      continue;
+    }
     const stopped = turn.finished && turn.lastError === STOPPED_BY_PERSON;
     if (turn.finished && !stopped) continue;
     // Working while queued, running, or below the attempt cap after a throw or restart.
@@ -604,16 +726,7 @@ export async function readTaskStates(
     const cutOff = turn.claimed && turn.leaseUntil !== null;
     const failedAt =
       cutOff && turn.leaseUntil ? turn.leaseUntil : turn.updatedAt;
-    /*
-     * Failed until something is said in its conversation after: the person replying there, and the
-     * Bot answering, is the task carrying on. The Bot's own "I couldn't finish this" is the failure
-     * itself, not something said after it.
-     */
-    const saidSince =
-      said?.lastMessageAt != null &&
-      said.lastMessageAt > failedAt &&
-      ![FAILED_LINE, STOPPED_LINE].some((end) => said.sourceId?.endsWith(end));
-    if (saidSince) continue;
+    if (saidSince(failedAt)) continue;
     entry.failure = plainFailure(cutOff ? null : turn.lastError);
     entry.failedAt = failedAt;
   }

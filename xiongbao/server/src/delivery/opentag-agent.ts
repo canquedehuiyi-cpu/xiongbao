@@ -37,6 +37,7 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { isVoided, VOIDED_REASON } from "../tenant/voided";
 import { forEveryone } from "../xiongbao-account/sign-in";
 import {
   agUiStream,
@@ -74,6 +75,7 @@ export type PairedApprovals = {
       id: string,
     ): Promise<{
       status: string;
+      result?: { error?: string } | null;
       action: {
         botId: string;
         toolRef: string;
@@ -726,7 +728,9 @@ async function decideAsBinding(
     };
   if (record.status !== "pending")
     return {
-      text: `这个审批已经决定过了。可以在${shortName()}里查看结果。`,
+      text: isVoided(record)
+        ? VOIDED_REASON
+        : `这个审批已经决定过了。可以在${shortName()}里查看结果。`,
     };
   // An older card may still offer "Always allow" on a check-in task's approval: that is once.
   // 删除类底线问的动作没有「总是允许」：旧卡片上按的 always 只当作这一次。

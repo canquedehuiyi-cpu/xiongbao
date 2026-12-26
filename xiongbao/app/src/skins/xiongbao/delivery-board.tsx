@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
+import { saysVoided } from "@xiongbao/shared/voided-work";
 import { type ReactNode, useState } from "react";
 import { AbstractAvatar } from "@/components/agents/abstract-avatar";
 import {
@@ -207,9 +208,12 @@ function DeliveryCard({
         </Who>
         {waitingChip ?? (
           <span className={CHIP}>
-            {(card.nudges ?? 0) > 0
-              ? `还没接下 · 已催 ${card.nudges} 次`
-              : "还没接下 · 5 分钟内没回应会再叫一次"}
+            {/* 账号停用过的卡，员工不会再被自动叫。 */}
+            {saysVoided(card.lastError)
+              ? "还没接下 · 已停下"
+              : (card.nudges ?? 0) > 0
+                ? `还没接下 · 已催 ${card.nudges} 次`
+                : "还没接下 · 5 分钟内没回应会再叫一次"}
           </span>
         )}
         {error}

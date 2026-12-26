@@ -20,6 +20,7 @@ import {
   DELEGATE_EFFECT,
   HANDOFF_REF,
 } from "../src/approvals/delegation-freed";
+import { WAITING_ACCESS_REVOKED } from "../src/approvals/resume-sweep";
 import type { AuditEventInput } from "../src/audit";
 import { setRole } from "../src/auth/roles";
 import type { ChannelActivityEvent } from "../src/channels/events";
@@ -1323,11 +1324,16 @@ describe("group conversations in PostgreSQL", () => {
     const state = {
       decision: "pending" as "pending" | "approved" | "denied",
       asked: 0,
+      /** 问的是哪一样：放行一次只放行它。 */
+      about: [] as string[],
     };
     const privateShare = createPrivateShareCheck({
       approvals: {
-        open: async () => {
+        open: async (action) => {
           state.asked += 1;
+          state.about.push(
+            `${(action.args as { preview?: string }).preview} ${action.actionDigest}`,
+          );
           return { id, status: state.decision } as never;
         },
         list: async () => [],
@@ -1474,6 +1480,216 @@ describe("group conversations in PostgreSQL", () => {
       const raw = await rawTranscript(teammate, channel.id);
       for (const secret of DELIVERY_CONTENT) expect(raw).not.toContain(secret);
     });
+
+  // 没有话可问，电脑上留下的文件名还是派活人自己的：和有话的回复一样先问他。
+  for (const decided of ["approved", "denied"] as const)
+    test(`交了成果、一句话没说，只留下了文件：放行以前群里看不到文件名，${decided === "approved" ? "放行了文件跟着出来，不发空预览，也不转给别的员工" : "不放行就一直看不到"}`, async () => {
+      const owner = await person();
+      const teammate = await person();
+      const ada = await as(owner, () => bot(owner, "Ada"));
+      const grace = await as(owner, () => bot(owner, "Grace"));
+      const shareId = `${prefix}-silent-files-${decided}`;
+      const { state, privateShare } = askingShare(shareId);
+      const said: string[] = [];
+      let reread = 0;
+      const wages = (letter: string) => ({
+        ...leftFile("工资表-2026.xlsx"),
+        sha256: letter.repeat(64),
+      });
+      // 太大的文件没有校验值，看大小和改动的时间。
+      const roll = leftFile("花名册.xlsx");
+      const turns = [
+        { files: [wages("a")], text: "" },
+        { files: [wages("b")], text: "" },
+        { files: [roll], text: "" },
+        { files: [{ ...roll, modifiedMs: roll.modifiedMs + 1 }], text: "" },
+        { files: [wages("a"), roll], text: "" },
+        { files: [wages("a")], text: "整理好了。" },
+        { files: [wages("b")], text: "整理好了。" },
+      ];
+      const { conversations, calls, audit } = service({
+        replies: {
+          [ada]: (input) => {
+            const turn = turns[calls.length - 1];
+            input.onCustom?.({
+              name: TURN_ARTIFACTS_EVENT,
+              value: {
+                botId: ada,
+                files: turn?.files,
+                scanned: 1,
+                scanTruncated: false,
+                omitted: 0,
+              },
+            });
+            input.onCustom?.({ name: "delivery.delivered", value: DELIVERED });
+            return turn?.text ?? "";
+          },
+        },
+        privateShare,
+        activity: async (_turn, _agentId, text) => {
+          said.push(text);
+        },
+        announce: async () => {
+          reread += 1;
+        },
+      });
+      const channel = await as(owner, () =>
+        conversations.create(owner.id, { agentIds: [ada, grace] }),
+      );
+      await as(owner, async () => {
+        await conversations.addMember(owner.id, channel.id, {
+          email: await emailOf(teammate),
+        });
+        await conversations.send(owner.id, channel.id, {
+          id: `${shareId}-ask`,
+          text: "整理一下工资表",
+          agentId: ada,
+        });
+        await drain(conversations);
+      });
+      said.length = 0;
+      reread = 0;
+      /** 同事读到的那一行，和他在库里能查到的有没有文件名。 */
+      const seen = async () => {
+        const { messages } = await as(teammate, () =>
+          conversations.list(teammate.id, channel.id),
+        );
+        const row = messages.find((message) => message.agentId === ada);
+        const raw = await rawTranscript(teammate, channel.id);
+        return {
+          status: row?.status,
+          files: (row?.turnArtifacts ?? []).flatMap(({ value }) =>
+            value.files.map(({ path }) => path),
+          ),
+          inRows: raw.includes("工资表-2026"),
+        };
+      };
+      expect({ asked: state.asked, ...(await seen()) }).toEqual({
+        asked: 1,
+        status: "waiting",
+        files: [],
+        inRows: false,
+      });
+
+      state.decision = decided;
+      const decision = await as(owner, () =>
+        conversations.continueWaiting(shareId, async () => {
+          throw new Error("a held reply is shown, not re-run");
+        }),
+      );
+      await as(owner, () => drain(conversations));
+      expect(decision).toEqual({ replyText: "" });
+      expect(await seen()).toEqual(
+        decided === "approved"
+          ? { status: "completed", files: ["工资表-2026.xlsx"], inRows: true }
+          : { status: "failed", files: [], inRows: false },
+      );
+      expect(said).toEqual([]);
+      // 没有话可发，开着的群页面靠这一下重读。
+      if (decided === "approved") expect(reread).toBe(1);
+      expect(calls.map(({ agentId }) => agentId)).toEqual([ada]);
+      expect(audit).toEqual([]);
+      // 问的时候说得出是哪个文件；放行的时候问的是同一件事。
+      expect(state.about).toEqual([
+        expect.stringContaining("工资表-2026.xlsx "),
+        state.about[0] as string,
+      ]);
+
+      // 同一个名字换了内容、又一个文件，都要再问，有话没话都一样：放行一次只放行那一份。
+      state.decision = "pending";
+      for (const again of turns.slice(1).keys())
+        await as(owner, async () => {
+          await conversations.send(owner.id, channel.id, {
+            id: `${shareId}-again-${again}`,
+            text: "再整理一份",
+            agentId: ada,
+          });
+          await drain(conversations);
+        });
+      expect(state.about).toHaveLength(turns.length + 1);
+      expect(new Set(state.about).size).toBe(turns.length);
+      expect(state.about[3]).toContain("花名册.xlsx ");
+      expect(state.about[5]).toContain("共 2 个文件：");
+      // 有话的也说带着文件出去，不只给他看那句话。
+      expect(state.about[6]).toContain(
+        "附 1 个文件：工资表-2026.xlsx\n整理好了。 ",
+      );
+    });
+
+  test.each(["整理好了。", ""])(
+    "升级前问的、还没说有哪些文件的回复（话是「%s」），升级后放行：照当时问的认，话和文件都放出来",
+    async (text) => {
+      const owner = await person();
+      const teammate = await person();
+      const ada = await as(owner, () => bot(owner, "Ada"));
+      const grace = await as(owner, () => bot(owner, "Grace"));
+      const shareId = `${prefix}-before-upgrade-${text.length}`;
+      const { state, privateShare } = askingShare(shareId);
+      const asks: Parameters<typeof privateShare>[0][] = [];
+      const { conversations } = service({
+        replies: {
+          [ada]: (input) => {
+            input.onCustom?.({
+              name: TURN_ARTIFACTS_EVENT,
+              value: {
+                botId: ada,
+                files: [leftFile("工资表-2026.xlsx")],
+                scanned: 1,
+                scanTruncated: false,
+                omitted: 0,
+              },
+            });
+            input.onCustom?.({ name: "delivery.delivered", value: DELIVERED });
+            return text;
+          },
+        },
+        privateShare: async (input) => {
+          asks.push(input);
+          return privateShare(input);
+        },
+      });
+      const channel = await as(owner, () =>
+        conversations.create(owner.id, { agentIds: [ada, grace] }),
+      );
+      await as(owner, async () => {
+        await conversations.addMember(owner.id, channel.id, {
+          email: await emailOf(teammate),
+        });
+        await conversations.send(owner.id, channel.id, {
+          id: `${shareId}-ask`,
+          text: "整理一下工资表",
+          agentId: ada,
+        });
+        await drain(conversations);
+        // 旧版问的只有那句话，等着的那一行也没有记问过文件。
+        await database.execute(
+          sql`update group_message_private set details = details #- '{privateShare,filesNamed}'
+            where details->>'approvalId' = ${shareId}`,
+        );
+      });
+      const { versions: _, ...asked } = asks[0] as (typeof asks)[number];
+      await privateShare({ ...asked, content: text });
+      state.decision = "approved";
+      await as(owner, () =>
+        conversations.continueWaiting(shareId, async () => {
+          throw new Error("a held reply is shown, not re-run");
+        }),
+      );
+      expect(state.about).toHaveLength(3);
+      expect(state.about[2]).toBe(state.about[1] as string);
+      const { messages } = await as(teammate, () =>
+        conversations.list(teammate.id, channel.id),
+      );
+      const row = messages.find((message) => message.agentId === ada);
+      expect({
+        status: row?.status,
+        text: row?.text,
+        files: (row?.turnArtifacts ?? []).flatMap(({ value }) =>
+          value.files.map(({ path }) => path),
+        ),
+      }).toEqual({ status: "completed", text, files: ["工资表-2026.xlsx"] });
+    },
+  );
 
   test("轮次中途等工具审批：等之前和恢复后走的步骤都记在这一行上，分享检查照常", async () => {
     const owner = await person();
@@ -4340,6 +4556,7 @@ describe("a group turn carried on after an approval, with nothing said", () => {
       expect(shown).not.toMatch(/账号|停用|注销/);
       expect(reason.endsWith(shown.split("，").at(-1) ?? "")).toBe(true);
     }
+    expect(forEveryone(WAITING_ACCESS_REVOKED)).toBe("没有接着做。");
   });
 
   test("批准的动作做成以后本人的熊宝账号断开：群里写明动作已经做了，不写是谁的账号停用", async () => {

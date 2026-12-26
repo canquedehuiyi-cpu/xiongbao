@@ -5,6 +5,21 @@
     "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
   },
   {
+    "file": "app/src/components/audit/audit-cells.tsx",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/components/platform/platform-page.tsx",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/routes/_authed/settings/team/people.tsx",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
     "file": "server/src/xiongbao-account/identity.ts",
     "text": "熊宝账号",
     "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
@@ -61,11 +76,6 @@
   },
   {
     "file": "app/src/components/tasks/post-role-card.tsx",
-    "text": "熊宝账号",
-    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
-  },
-  {
-    "file": "app/src/components/autonomous/paused-work-notice.tsx",
     "text": "熊宝账号",
     "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
   },

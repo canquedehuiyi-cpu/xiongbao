@@ -20,6 +20,7 @@ import {
   isNotNull,
   isNull,
   ne,
+  notInArray,
   or,
   sql,
 } from "drizzle-orm";
@@ -28,9 +29,10 @@ import type { Database } from "../db/client";
 import { type BoardCardStatus, boardCards } from "../db/schema/board-cards";
 import { agents } from "../db/schema/core";
 import { agentProfiles } from "../db/schema/coworker";
-import { tasks } from "../db/schema/tasks";
 import { xiongbaoAccountLinks } from "../db/schema/phone-tasks";
+import { tasks } from "../db/schema/tasks";
 import { currentTenant } from "../tenant/context";
+import { VOIDED_WORDS } from "../tenant/voided";
 import {
   arrangedNow,
   canReview,
@@ -182,7 +184,8 @@ export function createBoardCards(
           )
           .limit(1);
         if (!profile?.title) return null;
-        // 在做的：领了还没开出看板卡的，和看板卡还在做、在等人处理的。交出去等验收的不占名额。
+        // 在做的：领了还没开出看板卡的，和看板卡还在做、在等人处理的。交出去等验收的不占名额；账号停用时停住、本人还没
+        // 叫人接着做的也不占：叫他重新交代，重新放的那张却没有人领。
         const [busy] = await transaction
           .select({ count: sql<number>`count(*)::int` })
           .from(boardCards)
@@ -193,7 +196,12 @@ export function createBoardCards(
               eq(boardCards.status, "claimed"),
               or(
                 isNull(boardCards.taskId),
-                inArray(tasks.status, ["running", "needs_action"]),
+                and(
+                  inArray(tasks.status, ["running", "needs_action"]),
+                  notInArray(sql`coalesce(${tasks.lastError}, '')`, [
+                    ...VOIDED_WORDS,
+                  ]),
+                ),
               ),
             ),
           );
@@ -230,15 +238,17 @@ export function createBoardCards(
       });
     },
 
-    /** 断开时停下、还没人领的一张，本人复核过了：算原来的登录放的，等员工下次来领。答有没有这一张。 */
+    /** 停下、还没人领的一张，本人复核过了：算他这次登录放的，等员工下次来领。答有没有这一张。 */
     async reopen(id: string): Promise<boolean> {
+      const owner = currentTenant();
+      const signedInWith = await arrangedNow(owner);
       const rows = await database
         .update(boardCards)
-        .set({ status: "open", signedInWith: "own", accountPausedAt: null })
+        .set({ status: "open", signedInWith, accountPausedAt: null })
         .where(
           and(
             eq(boardCards.id, id),
-            eq(boardCards.ownerUserId, currentTenant()),
+            eq(boardCards.ownerUserId, owner),
             ne(boardCards.status, "claimed"),
             isNotNull(boardCards.accountPausedAt),
           ),
@@ -312,8 +322,8 @@ export function createBoardCards(
     },
 
     /**
-     * 领走以后断开了：放回来就停着，等本人复核。没有原来的登录来复核的人照旧放回去，他停用时本来就没人领，恢复后
-     * 接着领。答的那一步要和取消看板任务在同一笔事务里做。
+     * 领走以后断开了：放回来就停着，等本人复核。没有原来的登录来复核的人照旧放回去，他停用时本来就没人领，恢复时
+     * 还等人领的一起停下（`tenant/void-waiting.ts`）。答的那一步要和取消看板任务在同一笔事务里做。
      */
     async putBackAtCut(
       id: string,

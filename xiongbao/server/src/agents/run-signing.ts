@@ -1,6 +1,8 @@
 import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
+import { workingSince } from "../tenant/working-since";
+import { acceptedSince } from "../threads/stopped-runs";
 import { runEndsWithAccount } from "../xiongbao-account/sign-in";
-import { mintRunAssertion, readRunAssertion } from "./callback-token";
+import { mintedAt, mintRunAssertion, readRunAssertion } from "./callback-token";
 
 /**
  * What the deployment tells a remote Bot about the run it is starting.
@@ -36,15 +38,23 @@ export const createRunSigner =
         throw new Error(
           "The delegated run identity does not match this Bot and owner.",
         );
-      // The hop's own statement, except whether the run answering it now ends with the account.
+      // The hop's own statement, except whether the run answering it now ends with the account. As old as
+      // it was, too: signed again after its person's account was disabled and given back, it would be
+      // taken for one from after that (`accessHeldSince`).
       const { endsWithAccount: _of, ...hop } = previous;
-      return mintRunAssertion({ ...hop, ...ends }, encryptionKey);
+      return mintRunAssertion(
+        { ...hop, ...ends },
+        encryptionKey,
+        mintedAt(previousAssertion, encryptionKey),
+      );
     }
+    const acceptedAt = acceptedSince(runId) ?? workingSince(actorId);
     return mintRunAssertion(
       {
         botId,
         actorId,
         runId,
+        ...(acceptedAt === undefined ? {} : { acceptedAt }),
         ...(threadId === undefined ? {} : { threadId }),
         initiator,
         ...(depth ? { depth } : {}),

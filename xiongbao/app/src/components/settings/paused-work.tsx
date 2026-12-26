@@ -1,6 +1,7 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { PageRows } from "@/components/layout/page-shell";
+import { SettingsSection } from "@/components/settings/settings-section";
 import { Button } from "@/components/ui/button";
 import {
   Item,
@@ -29,7 +30,7 @@ const KINDS: Partial<Record<PausedWork["kind"], string>> = {
 const REASONS: Record<PausedWork["reason"], string> = {
   xiongbao: "用熊宝账号登录安排或改过",
   unknown: "看不出是用哪种方式登录安排或改的",
-  own: "用原来的方式登录安排的，当时只能用熊宝账号登录，所以一起暂停",
+  own: "用原来的方式登录安排的，当时整个账号都登录不了，所以一起暂停",
 };
 
 function describe(item: PausedWork): string {
@@ -54,9 +55,9 @@ function resumed({ kind, title }: PausedWork, nextRunAt: string | null) {
 
 /**
  * 熊宝账号停用或注销时替本人暂停的任务：写明为什么停、原来怎么安排的，本人看过以后一件一件恢复。
- * 一件都没有就不画。
+ * 一件都没有就不画。`alone`：这个工作区本来就是用熊宝账号建的，没有绑定要说，有暂停的才画「熊宝账号」这一节。
  */
-export function PausedWorkList() {
+export function PausedWorkList({ alone = false }: { alone?: boolean }) {
   const only = useQuery(authProvidersQueryOptions()).data?.xiongbaoAccount
     ?.only;
   const { data, error } = useQuery(pausedWorkQueryOptions());
@@ -70,7 +71,7 @@ export function PausedWorkList() {
   const items = data?.items ?? [];
   const unread = data ? undefined : error?.message;
   if (items.length === 0 && !unread && !done) return null;
-  return (
+  const list = (
     <section aria-label="暂停的任务">
       <PageRows>
         <Item size="sm">
@@ -78,7 +79,7 @@ export function PausedWorkList() {
             <ItemTitle>暂停的任务</ItemTitle>
             {items.length > 0 ? (
               <ItemDescription className="line-clamp-none">
-                熊宝账号停用或注销后，没法证明是用原来的方式登录安排的任务都会暂停，内容和记录都还在。看过没问题的，可以一件一件恢复，暂停期间错过的不会补做。
+                熊宝账号停用或注销后，没法证明是用原来的方式登录安排的任务都会暂停；整个账号停用过的，等人领的卡也会暂停。内容和记录都还在。看过没问题的，可以一件一件恢复，暂停期间错过的不会补做。
                 {data?.canResume
                   ? null
                   : only
@@ -140,5 +141,12 @@ export function PausedWorkList() {
         ))}
       </PageRows>
     </section>
+  );
+  return alone ? (
+    <SettingsSection id="xiongbao-account" title="熊宝账号">
+      {list}
+    </SettingsSection>
+  ) : (
+    list
   );
 }
