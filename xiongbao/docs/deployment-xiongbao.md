@@ -765,15 +765,18 @@ docker exec -it xiongbao-local sh -c \
 
 外接库用第 4 节 `.env.migration` 里的 owner 串连接。
 
-**第一步：停用 0207 的停用触发器。** 这一步单独做，与第二步的数据回滚无关，换回旧镜像时就做。下面这段先自动核对这张表上只有 0207 建的那一个触发器，多出别的就报错停下，不会停用任何东西；核对通过才停用：
+**第一步：停用 0207 的停用触发器。** 这一步单独做，与第二步的数据回滚无关，换回旧镜像时就做。下面这段先自动核对这张表上除了作废离任管理员邀请的那个（迁移 0019 建的，留着），只有 0207 建的一个触发器，多出别的就报错停下，不会停用任何东西；核对通过才停用：
 
 ```sql
 DO $$
+DECLARE
+  hand_over text[] := ARRAY(SELECT tgname::text FROM pg_trigger WHERE tgrelid = 'public.revoked_access'::regclass
+    AND NOT tgisinternal AND tgname <> 'xiongbao_invitations_leave_with_inviter');
 BEGIN
-  IF (SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.revoked_access'::regclass AND NOT tgisinternal) <> 1 THEN
-    RAISE EXCEPTION 'public.revoked_access 上的用户触发器不是恰好一个，先查清楚再停用';
+  IF cardinality(hand_over) <> 1 THEN
+    RAISE EXCEPTION 'public.revoked_access 上要停用的触发器不是恰好一个，先查清楚再停用';
   END IF;
-  EXECUTE 'ALTER TABLE public.revoked_access DISABLE TRIGGER USER';
+  EXECUTE format('ALTER TABLE public.revoked_access DISABLE TRIGGER %I', hand_over[1]);
 END
 $$;
 ```
