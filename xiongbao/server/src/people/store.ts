@@ -1,4 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { hasSomebodyElsesAddress } from "../auth/former-addresses";
 import {
   holdsTrustedAddress,
   isConfiguredAdmin,
@@ -239,6 +240,7 @@ export function createPeopleStore(
         emailVerified: users.emailVerified,
         // Arrived through an identity provider an administrator registered: see `holdsTrustedAddress`.
         viaRegisteredProvider: sql<boolean>`coalesce(bool_or(${accounts.providerId} in (select ${ssoProviders.providerId} from ${ssoProviders})), false)`,
+        somebodyElses: hasSomebodyElsesAddress,
       })
       .from(users)
       .leftJoin(userRoles, eq(userRoles.userId, users.id))
@@ -286,10 +288,12 @@ export function createPeopleStore(
         /*
          * The same test the sign-in floor applies, so the 409s on demote and remove guard only the
          * rows it will actually promote again. An unverified or password-held row carrying a listed
-         * address is not the person the list names, and an administrator must be able to deal with it.
+         * address, or somebody else's before them, is not the person the list names, and an
+         * administrator must be able to deal with it.
          */
         configuredAdmin:
           isConfiguredAdmin(row.email, initialAdminEmails) &&
+          !row.somebodyElses &&
           holdsTrustedAddress({
             emailVerified: row.emailVerified === true,
             providerIds: row.providers,

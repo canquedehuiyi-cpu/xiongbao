@@ -3,8 +3,8 @@
 //   bun scripts/ci/release-tag.mjs <ref_name> [--check-ancestry] [--notes-file <path>]
 //
 // Run from xiongbao/. Accepts vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N (no leading zeros),
-// requires package.json's version to equal the base version and CHANGELOG.md to carry a non-empty
-// "## <base>" section, and writes tag, version, base and prerelease to $GITHUB_OUTPUT. With
+// requires package.json's version to equal the base version, CHANGELOG.md to carry a non-empty
+// "## <base>" section and server/drizzle to skip no migration number, and writes tag, version, base and prerelease to $GITHUB_OUTPUT. With
 // --check-ancestry the tagged commit (HEAD) must already be on origin/main. This script never
 // creates, moves or pushes a tag.
 import { execFileSync } from "node:child_process";
@@ -47,7 +47,27 @@ export function changelogSection(changelog, base) {
   return `${body.join("\n").trim()}\n`;
 }
 
-/** Checks package.json and CHANGELOG.md under root against the tag; returns the parsed tag and notes. */
+/**
+ * The migration numbers the journal under root skips.
+ *
+ * Branches take numbers ahead of each other, and one may be merged first. Drizzle runs a migration only
+ * when it is stamped later than the newest a database has, so a database that got the later one from a
+ * release can never be given the skipped one: the next release would refuse to start on it.
+ */
+export function skippedMigrations(root) {
+  const journal = JSON.parse(
+    readFileSync(join(root, "server/drizzle/meta/_journal.json"), "utf8"),
+  );
+  const present = new Set(journal.entries.map(({ idx }) => idx));
+  return Array.from({ length: Math.max(...present) + 1 }, (_, idx) => idx)
+    .filter((idx) => !present.has(idx))
+    .map((idx) => String(idx).padStart(4, "0"));
+}
+
+/**
+ * Checks package.json, CHANGELOG.md and the migrations under root against the tag; returns the parsed
+ * tag and notes.
+ */
 export function verifyRelease(ref, root) {
   const parsed = parseTag(ref);
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -65,6 +85,12 @@ export function verifyRelease(ref, root) {
   }
   if (notes.trim() === "") {
     throw new Error(`CHANGELOG.md section "## ${parsed.base}" is empty`);
+  }
+  const skipped = skippedMigrations(root);
+  if (skipped.length > 0) {
+    throw new Error(
+      `server/drizzle skips migration ${skipped.join(", ")}: a database released with a later one could never run it. Merge it first.`,
+    );
   }
   return { ...parsed, notes };
 }
