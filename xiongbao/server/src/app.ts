@@ -493,6 +493,8 @@ export function createApp(
   userPreferences?: UserPreferencesStore,
   voiceSessions?: VoiceSessionServices,
   coworker?: {
+    /** Whether a person has had access without a break since then (`tenant/access.ts`). */
+    accessHeldSince?: (personId: string, at: number) => Promise<boolean>;
     /** AUT3: whether an automation may target a WakerFlow (its executor is registered). */
     wakerflowAutomations?: boolean;
     approvals?: ApprovalService;
@@ -1636,19 +1638,27 @@ export function createApp(
         return context.json({ error: "不能移除你自己的访问权限。" }, 409);
       }
 
-      if (person.revoked !== revoked) {
-        if (revoked) {
-          await peopleStore.revoke(userId, context.var.actor.id);
-        } else {
-          await peopleStore.restore(userId);
-        }
-        await recordPersonEvent(
-          auditStore,
-          context,
-          revoked ? "person.access_revoked" : "person.access_restored",
-          person,
-          {},
-        );
+      if (revoked) {
+        // Also for somebody their 熊宝 account or the directory has out already: without the
+        // administrator's own ban they would be back the moment that one ends.
+        if (await peopleStore.revoke(userId, context.var.actor.id))
+          await recordPersonEvent(
+            auditStore,
+            context,
+            "person.access_revoked",
+            person,
+            {},
+          );
+      } else if (person.revoked) {
+        const restored = await peopleStore.restore(userId);
+        if (restored?.lifted)
+          await recordPersonEvent(
+            auditStore,
+            context,
+            "person.access_restored",
+            person,
+            restored.heldBy ? { stillHeldBy: restored.heldBy } : {},
+          );
       }
 
       if (revoked && adminScope) {
@@ -2638,6 +2648,9 @@ export function createApp(
         legacyToken,
         lookup: async (hash) =>
           (await agentProfileStore?.agentForCallbackToken(hash)) ?? null,
+        ...(coworker?.accessHeldSince
+          ? { accessHeldSince: coworker.accessHeldSince }
+          : {}),
       });
       if (!verdict.ok) {
         /*

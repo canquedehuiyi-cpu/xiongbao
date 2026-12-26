@@ -212,6 +212,7 @@ tests/avatar-notebook-connector.integration.test.ts
 tests/avatar-sources.test.ts
 tests/baidu-netdisk-rest.test.ts
 tests/ban-freezes-execution.test.ts
+tests/ban-sources.integration.test.ts
 tests/batch-grants-shared-use.integration.test.ts
 tests/board-card-claim.integration.test.ts
 tests/board-turn-marker.test.ts

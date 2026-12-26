@@ -20,12 +20,14 @@ import {
   users,
 } from "../src/db/schema";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createPluginStore } from "../src/plugins/store";
 import { REFUSAL_MARKER } from "../src/plugins/tools";
 import {
   createTeamBots,
   TEAM_BOT_CONSENT_MARKER,
 } from "../src/team-bots/team-bots";
+import { accessHeldSince } from "../src/tenant/access";
 import { asPlatform, currentTenant, runAsTenant } from "../src/tenant/context";
 import { seedAdministrator } from "./support/admin-request";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -124,7 +126,11 @@ function appWith(environment: Record<string, string>) {
     undefined,
     undefined,
     undefined,
-    { teamBots },
+    {
+      teamBots,
+      accessHeldSince: (personId, at) =>
+        accessHeldSince(database, personId, at),
+    },
   );
 }
 const app = appWith({});
@@ -537,5 +543,60 @@ describe("a `team` Bot's callback reaches the account its in-process turn would 
       false,
     ]);
     expect(vendorAccounts).toEqual([owner.id, teammate.id]);
+  });
+});
+
+describe("a callback for somebody whose account was suspended", () => {
+  /** One run's assertion, sent as often as asked: the agent's server keeps it for the whole run. */
+  async function startRun(botId: string, actorId: string) {
+    const run = mintRunAssertion(
+      { botId, actorId, runId: `${suite}-${randomUUID()}` },
+      KEY,
+    );
+    return async (token: string, via = app) => {
+      const response = await via.request(
+        "http://xiongbao.local/api/agent-tools/call",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-xiongbao-agent-token": token,
+          },
+          body: JSON.stringify({ name: toolName, args: {}, run }),
+        },
+      );
+      return response.status;
+    };
+  }
+
+  test("is refused during the suspension and after it, and the next run's is not", async () => {
+    const { botId, token } = await createBot("private");
+    const call = await startRun(botId, owner.id);
+    expect(await call(token)).toBe(200);
+    vendorFrames.length = 0;
+
+    await suspendTenant(database, owner.id, { id: "operator" });
+    try {
+      expect(await call(token)).toBe(401);
+      expect(await call(LEGACY_TOKEN, legacyApp)).toBe(401);
+    } finally {
+      await restoreTenant(database, owner.id);
+    }
+    expect(await call(token)).toBe(401);
+    expect(await call(LEGACY_TOKEN, legacyApp)).toBe(401);
+    expect(vendorFrames).toEqual([]);
+
+    await Bun.sleep(2);
+    expect(await (await startRun(botId, owner.id))(token)).toBe(200);
+  });
+
+  test("is refused for a teammate on a team Bot too", async () => {
+    const { botId, token } = await createTeamBot();
+    const call = await startRun(botId, teammate.id);
+    expect(await call(token)).toBe(200);
+    await suspendTenant(database, teammate.id, { id: "operator" });
+    const during = await call(token);
+    await restoreTenant(database, teammate.id);
+    expect(during).toBe(401);
   });
 });

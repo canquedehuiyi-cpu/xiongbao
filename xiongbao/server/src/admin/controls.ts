@@ -127,9 +127,9 @@ export type EnterpriseDeps = {
   ) => Promise<string | { name: string } | undefined>;
   /** Offboarding: ends sessions and deny-lists, and retires what a person granted. */
   people?: {
-    revoke: (userId: string, by: string) => Promise<void>;
+    revoke: (userId: string, by: string) => Promise<unknown>;
     retireOwned: (userId: string, by: string) => Promise<void>;
-    restore: (userId: string) => Promise<void>;
+    restore: (userId: string) => Promise<unknown>;
   };
   initialAdminEmails?: readonly string[];
   env?: Record<string, string | undefined>;

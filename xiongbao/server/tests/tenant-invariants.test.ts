@@ -266,7 +266,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // the tenant list and one tenant's audit trail as `platform`, and each listed tenant's model tokens
   // in that tenant's own frame (`model_token_calls` is owner-only), through the audited owner door.
   "src/platform/routes.ts": { "adminActAsOwner(": 1, "asAdminPlatform(": 2 },
-  "src/platform/store.ts": { 'runAsTenant("platform"': 3 },
+  "src/platform/store.ts": { 'runAsTenant("platform"': 2 },
   "src/plugins/logos.ts": { 'runAsTenant("platform"': 2 },
   // 授予时进入 Bot 主人的帧（asBotOwner），以及申请访问的收件箱（迁移 0153）：持有 capability 的管理员
   // 在 platform 帧里列出所有人的 pending 申请、按 id 读一条，处理结果经 adminActAsOwner 写回申请人的帧。
@@ -323,6 +323,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     'runAsTenant("system"': 2,
   },
   "src/tenant/access.ts": { 'runAsTenant("platform"': 3 },
+  // Whose ban it is, and whether another side still has the person out: read and written for them.
+  "src/tenant/bans.ts": { 'runAsTenant("platform"': 2 },
   // `asPlatform` itself.
   "src/tenant/context.ts": { 'runAsTenant("platform"': 1 },
   // 群组挂接（设计稿 group-unify 3.1、4.5）：`facts()` 以 `platform` 读一行频道的 tenant_id、

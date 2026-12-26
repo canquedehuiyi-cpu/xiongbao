@@ -248,7 +248,12 @@ export function createAccountService(deps: {
   async function settle(account: AccountUser, asked: Date): Promise<string> {
     const link = await linkOf(account.id);
     if (account.disabled) {
-      if (link && !link.disabled) await disable(link.userId);
+      // 人却没停着的补停一次：以前的版本里，管理员点「恢复」会把这一方停的也放开。
+      if (
+        link &&
+        (!link.disabled || !(await isAccessRevoked(database, link.userId)))
+      )
+        await disable(link.userId);
       else if (link) await mark(link.userId, { checkedAt: now() });
       throw new AccountRefusedError("disabled");
     }
@@ -256,8 +261,9 @@ export function createAccountService(deps: {
       throw new AccountRefusedError("disabled");
     const userId = link?.userId ?? (await userFor(account));
     if (link?.disabled) {
-      await restoreTenant(database, userId, ACCOUNT_REVOKER);
-      await audit("platform.tenant_restored", userId);
+      const restored = await restoreTenant(database, userId, ACCOUNT_REVOKER);
+      // 管理员或者公司目录也停着他的，人还没回来。
+      if (!restored?.heldBy) await audit("platform.tenant_restored", userId);
     }
     await syncPlan(userId, account.id);
     const marked = await mark(

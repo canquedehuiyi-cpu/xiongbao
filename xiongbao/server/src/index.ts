@@ -7323,6 +7323,8 @@ await startupLifecycle.run(async (startup) => {
       },
       // AUT3: the WakerFlow target is registered above, so the form may offer it.
       wakerflowAutomations: true,
+      accessHeldSince: (personId, at) =>
+        accessHeldSince(database, personId, at),
       lifecycle: {
         lifecycle: createBotLifecycleStore(database),
         reset: createBotReset({

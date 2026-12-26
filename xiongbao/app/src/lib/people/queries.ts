@@ -19,6 +19,11 @@ export type Person = {
   /** Whether an administrator has removed them. They keep their row and their history. */
   revoked: boolean;
   /**
+   * Who has them out when it is not this deployment: their 熊宝 account is disabled, or the company
+   * directory has them deactivated. They come back once that side lets them, not from here.
+   */
+  heldBy?: "account" | "directory";
+  /**
    * Whether the deployment's configuration fixes their role.
    *
    * The server's verdict, rendered rather than recomputed here: this screen does not know what is in

@@ -1,0 +1,468 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
+import { eq, inArray } from "drizzle-orm";
+import { Hono } from "hono";
+import { createApp } from "../src/app";
+import { createAuditStore } from "../src/audit";
+import { createAuth } from "../src/auth";
+import { createAdminScope } from "../src/auth/admin-scope";
+import { createRequireUser } from "../src/auth/guards";
+import { reconcileDirectoryState } from "../src/auth/scim";
+import { type DeploymentConfig, loadConfig } from "../src/config";
+import { createDatabase } from "../src/db/client";
+import {
+  auditEvents,
+  registeredDevices,
+  revokedAccess,
+  scimUsers,
+  users,
+  xiongbaoAccountLinks,
+} from "../src/db/schema";
+import { createDeviceStore } from "../src/devices/store";
+import { createPeopleStore } from "../src/people/store";
+import { createPlatformRoutes } from "../src/platform/routes";
+import { isAccessRevoked } from "../src/tenant/access";
+import { asPlatform, runAsTenant } from "../src/tenant/context";
+import type { AccountClient } from "../src/xiongbao-account/client";
+import { createAccountService } from "../src/xiongbao-account/service";
+import { TEST_POOL, testDatabaseUrl } from "./support/database";
+import { testEnvironment } from "./support/environment";
+import { bindTestRoleWriter } from "./support/role-writer";
+
+/*
+ * 停一个人的有三方：这里的管理员、熊宝账号、公司目录。各停各的，任何一方还停着就不放人（`tenant/bans.ts`）。
+ * 真的：数据库、成员页和平台管理的接口、熊宝账号服务、目录的回调、电脑的令牌。假的：AIGC 和管理员的登录。
+ */
+const database = createDatabase(testDatabaseUrl(), TEST_POOL);
+const auditStore = createAuditStore(database);
+const suite = randomUUID().slice(0, 8);
+const made: string[] = [];
+
+/** AIGC 里的账号，值是停没停用。 */
+const aigc = new Map<string, boolean>();
+const answer = async (id: string) => ({
+  id,
+  userName: "熊宝用户",
+  disabled: aigc.get(id) ?? true,
+});
+const service = createAccountService({
+  database,
+  client: {
+    exchange: answer,
+    user: answer,
+    entitlement: async () => ({ plan: "free", expiresAt: null }),
+  } as unknown as AccountClient,
+  createUser: async ({ email, name }) => {
+    const id = randomUUID();
+    await database.insert(users).values({ id, email, name });
+    return id;
+  },
+  auditStore,
+});
+
+const adminId = `admin-${suite}`;
+const roles = { rolesForUser: async () => ["admin" as const] };
+const signedIn = {
+  handler: () => new Response(null, { status: 204 }),
+  api: {
+    getSession: async () => ({
+      user: {
+        id: adminId,
+        email: `${adminId}@acme.test`,
+        name: "管理员",
+        image: null,
+      },
+    }),
+  },
+} as never;
+const people = createPeopleStore(database, [], async () => ({ retired: 0 }));
+const app = createApp(
+  loadConfig(testEnvironment()),
+  signedIn,
+  roles,
+  ...(Array.from({ length: 9 }) as never[]),
+  auditStore as never,
+  ...(Array.from({ length: 4 }) as never[]),
+  people as never,
+);
+const platform = new Hono().route(
+  "/api/platform",
+  createPlatformRoutes(
+    database,
+    createRequireUser(signedIn, roles) as never,
+    auditStore,
+    { adminScope: createAdminScope({ roleRepository: roles }) },
+  ),
+);
+
+/** 成员页上的「移除」和「恢复」，答这个人现在的样子。 */
+async function access(userId: string, revoked: boolean) {
+  const response = await app.request(
+    `http://x.test/api/admin/people/${userId}/access`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ revoked }),
+    },
+  );
+  expect(response.status).toBe(200);
+  return (await response.json()).person;
+}
+/** 平台管理上的「暂停」和「恢复」。 */
+async function operator(userId: string, verb: "suspend" | "restore") {
+  const response = await platform.request(
+    `http://x.test/api/platform/tenants/${userId}/${verb}`,
+    { method: "POST" },
+  );
+  expect(response.status).toBe(200);
+}
+async function tenantRow(userId: string) {
+  const response = await platform.request("http://x.test/api/platform/tenants");
+  const { tenants } = (await response.json()) as { tenants: { id: string }[] };
+  return tenants.find(({ id }) => id === userId);
+}
+const directory = (userId: string, active: boolean) =>
+  runAsTenant("platform", () =>
+    reconcileDirectoryState(
+      { database, initialAdminEmails: [] },
+      { userId, active },
+    ),
+  );
+/** 熊宝那边停用或启用，这边核对过一次。 */
+async function account(accountId: string, disabled: boolean) {
+  aigc.set(accountId, disabled);
+  await service.check(accountId);
+}
+const banned = (userId: string) => isAccessRevoked(database, userId);
+const entered = (accountId: string) =>
+  service.enter(accountId).then(
+    () => true,
+    () => false,
+  );
+const eventsOf = (userId: string) =>
+  asPlatform(async () =>
+    (
+      await database
+        .select({ type: auditEvents.eventType, payload: auditEvents.payload })
+        .from(auditEvents)
+        .where(eq(auditEvents.targetId, userId))
+        .orderBy(auditEvents.createdAt)
+    ).map(({ type, payload }) => ({
+      type,
+      ...(payload as { stillHeldBy?: string }),
+    })),
+  );
+
+/** 只有熊宝账号的人，和问他的电脑还连不连得上。 */
+async function bearPerson() {
+  const accountId = randomUUID();
+  aigc.set(accountId, false);
+  const id = await service.enter(accountId);
+  made.push(id);
+  const token = `obot_dev_${randomUUID()}`;
+  await runAsTenant(id, () =>
+    database.insert(registeredDevices).values({
+      tenantId: id,
+      deviceId: `dev-${id}`,
+      name: "电脑",
+      tokenHash: createHash("sha256").update(token).digest("hex"),
+    }),
+  );
+  const connects = async () =>
+    (await createDeviceStore(database).deviceForToken(token)) !== null;
+  return { accountId, id, connects };
+}
+async function mailPerson(name: string) {
+  const id = `${name}-${suite}`;
+  made.push(id);
+  await asPlatform(() =>
+    database.insert(users).values({ id, email: `${id}@acme.test`, name }),
+  );
+  return id;
+}
+/** 公司目录自己建的人，走真实的 SCIM 接口。 */
+async function directoryPerson(name: string) {
+  const auth = createAuth(
+    {
+      auth: {
+        baseUrl: "https://work.example",
+        secret: "x".repeat(40),
+        trustedOrigins: [],
+        initialAdminEmails: [],
+        allowedEmailDomains: [],
+        emailAndPassword: true,
+      },
+      keyEncryptionKey: Buffer.alloc(32, 7).toString("base64"),
+    } as unknown as DeploymentConfig,
+    database,
+    (email) => people.isRevoked(email),
+    auditStore,
+  );
+  const email = `${name}-${suite}@acme.test`;
+  const send = async (method: string, path: string, body?: object) => {
+    const response = await asPlatform(() =>
+      auth.handler(
+        new Request(`https://work.example/api/auth/scim/v2${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${process.env.SCIM_BEARER_TOKEN}`,
+            "content-type": "application/scim+json",
+          },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        }),
+      ),
+    );
+    expect(response.status).toBeLessThan(300);
+    return response;
+  };
+  const created = (await (
+    await send("POST", "/Users", {
+      schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+      userName: email,
+      externalId: `${name}-${suite}`,
+      name: { givenName: "目录", familyName: "的人" },
+      emails: [{ value: email, primary: true, type: "work" }],
+      active: true,
+    })
+  ).json()) as { id: string };
+  const [user] = await asPlatform(() =>
+    database.select({ id: users.id }).from(users).where(eq(users.email, email)),
+  );
+  const id = user?.id ?? "";
+  made.push(id);
+  return {
+    id,
+    active: (value: boolean) =>
+      send("PATCH", `/Users/${created.id}`, {
+        schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        Operations: [{ op: "replace", path: "active", value }],
+      }),
+    remove: () => send("DELETE", `/Users/${created.id}`),
+  };
+}
+/** 同一个人也在目录里：照登录组件存的样子写，再走一次它的回调。 */
+async function inDirectory(userId: string, active: boolean) {
+  const at = new Date();
+  await asPlatform(() =>
+    database
+      .insert(scimUsers)
+      .values({
+        id: `scim-${userId}`,
+        connectionId: "directory",
+        provisioningDomainId: "directory",
+        userId,
+        connectionUserKey: `key-${userId}`,
+        userName: userId,
+        userNameKey: `name-${userId}`,
+        primaryEmail: `${userId}@acme.test`,
+        workEmailValueIndex: "",
+        emailValueIndex: "",
+        displayName: userId,
+        formattedName: userId,
+        serializedEmails: "[]",
+        active,
+        orderKey: userId,
+        createdAt: at,
+        updatedAt: at,
+      })
+      .onConflictDoUpdate({ target: scimUsers.id, set: { active } }),
+  );
+  await directory(userId, active);
+}
+
+let release: (() => Promise<void>) | undefined;
+const scimToken = process.env.SCIM_BEARER_TOKEN;
+beforeAll(async () => {
+  release = await bindTestRoleWriter(database);
+  process.env.SCIM_BEARER_TOKEN = "directory-token";
+  await mailPerson("admin");
+});
+afterAll(async () => {
+  if (scimToken === undefined) delete process.env.SCIM_BEARER_TOKEN;
+  else process.env.SCIM_BEARER_TOKEN = scimToken;
+  await asPlatform(async () => {
+    const rows = await database
+      .select({ email: users.email })
+      .from(users)
+      .where(inArray(users.id, made));
+    await database.delete(revokedAccess).where(
+      inArray(
+        revokedAccess.email,
+        rows.map((row) => row.email.toLowerCase()),
+      ),
+    );
+    await database.delete(users).where(inArray(users.id, made));
+  });
+  await release?.();
+  await database.$client.close();
+});
+
+test("只是熊宝停着的人，管理员点恢复放不开；熊宝启用了才回来", async () => {
+  const { accountId, id, connects } = await bearPerson();
+  await account(accountId, true);
+
+  expect(await access(id, false)).toMatchObject({
+    revoked: true,
+    heldBy: "account",
+  });
+  await operator(id, "restore");
+  expect(await tenantRow(id)).toMatchObject({
+    suspended: true,
+    heldBy: "account",
+  });
+  expect(await banned(id)).toBe(true);
+  expect(await connects()).toBe(false);
+  // 什么都没放开，就不记「已恢复」。
+  expect((await eventsOf(id)).map(({ type }) => type)).toEqual([
+    "platform.tenant_suspended",
+  ]);
+
+  await account(accountId, false);
+  expect(await banned(id)).toBe(false);
+  expect(await connects()).toBe(true);
+  expect(await access(id, false)).not.toHaveProperty("heldBy");
+});
+
+for (const first of ["管理员", "熊宝"] as const)
+  test(`两边都停了，${first}先停的：管理员恢复以后还停着，熊宝启用了才回来`, async () => {
+    const { accountId, id, connects } = await bearPerson();
+    if (first === "熊宝") await account(accountId, true);
+    await operator(id, "suspend");
+    if (first === "管理员") await account(accountId, true);
+    // 管理员也停了，这里就有东西可以恢复。
+    expect(await tenantRow(id)).toEqual(
+      expect.not.objectContaining({ heldBy: "account" }),
+    );
+
+    await operator(id, "restore");
+    expect(await banned(id)).toBe(true);
+    expect(await connects()).toBe(false);
+    expect(await entered(accountId)).toBe(false);
+    expect(await tenantRow(id)).toMatchObject({ heldBy: "account" });
+    expect(await eventsOf(id)).toContainEqual({
+      type: "platform.tenant_restored",
+      stillHeldBy: "account",
+    });
+
+    await account(accountId, false);
+    expect(await banned(id)).toBe(false);
+    expect(await connects()).toBe(true);
+  });
+
+test("熊宝停着的时候管理员移除了他：记得下来，熊宝启用了也不回来，管理员恢复才回来", async () => {
+  const { accountId, id } = await bearPerson();
+  await account(accountId, true);
+
+  expect(await access(id, true)).toMatchObject({ revoked: true });
+  expect((await eventsOf(id)).map(({ type }) => type)).toContain(
+    "person.access_revoked",
+  );
+  await account(accountId, false);
+  expect(await banned(id)).toBe(true);
+  expect(await entered(accountId)).toBe(false);
+  // 人还停着，审计不写「已恢复」。
+  expect((await eventsOf(id)).map(({ type }) => type)).not.toContain(
+    "platform.tenant_restored",
+  );
+
+  // 已经移除的再移除一次，不多记一条。
+  const before = (await eventsOf(id)).length;
+  await access(id, true);
+  expect(await eventsOf(id)).toHaveLength(before);
+
+  expect(await access(id, false)).toMatchObject({ revoked: false });
+  expect(await entered(accountId)).toBe(true);
+});
+
+for (const [how, stop] of [
+  ["移除", (id: string) => access(id, true)],
+  ["暂停", (id: string) => operator(id, "suspend")],
+] as const)
+  test(`目录停着的时候管理员${how}了他：目录启用了也不回来`, async () => {
+    const person = await directoryPerson(how === "移除" ? "gone" : "off");
+    await person.active(false);
+    await stop(person.id);
+    await person.active(true);
+    expect(await banned(person.id)).toBe(true);
+    await operator(person.id, "restore");
+    expect(await banned(person.id)).toBe(false);
+  });
+
+test("目录还停着的人，管理员恢复放不开；目录管不着他了才放得开", async () => {
+  const { id, active, remove } = await directoryPerson("holds");
+  const heldByDirectory = { revoked: true, heldBy: "directory" };
+  await active(false);
+  expect(await access(id, false)).toMatchObject(heldByDirectory);
+  // 管理员也移除过、又恢复：还是目录停着。
+  expect(await access(id, true)).not.toHaveProperty("heldBy");
+  expect(await access(id, false)).toMatchObject(heldByDirectory);
+  await active(true);
+  expect(await banned(id)).toBe(false);
+
+  // 目录同步关了，那边再也启用不了他。
+  await active(false);
+  const token = process.env.SCIM_BEARER_TOKEN;
+  delete process.env.SCIM_BEARER_TOKEN;
+  try {
+    expect(await access(id, false)).toMatchObject({ revoked: false });
+  } finally {
+    process.env.SCIM_BEARER_TOKEN = token;
+  }
+
+  // 从目录里删掉的人也一样。
+  await active(true);
+  await remove();
+  expect(await banned(id)).toBe(true);
+  expect(await access(id, false)).toMatchObject({ revoked: false });
+});
+
+test("熊宝和目录都停了：先启用哪一边都不放人", async () => {
+  for (const first of ["熊宝", "目录"]) {
+    const { accountId, id } = await bearPerson();
+    if (first === "熊宝") await account(accountId, true);
+    await inDirectory(id, false);
+    await account(accountId, true);
+
+    if (first === "熊宝") await account(accountId, false);
+    else await inDirectory(id, true);
+    expect(await banned(id)).toBe(true);
+
+    await inDirectory(id, true);
+    await account(accountId, false);
+    expect(await banned(id)).toBe(false);
+  }
+});
+
+test("以前的版本里管理员把熊宝停着的人放开过：下次核对补停", async () => {
+  const { accountId, id, connects } = await bearPerson();
+  await account(accountId, true);
+  await asPlatform(async () => {
+    const [user] = await database
+      .select({ email: users.email })
+      .from(users)
+      .where(eq(users.id, id));
+    await database
+      .delete(revokedAccess)
+      .where(eq(revokedAccess.email, user?.email ?? ""));
+  });
+  expect(await connects()).toBe(true);
+  await service.check(accountId);
+  expect(await banned(id)).toBe(true);
+  expect(await connects()).toBe(false);
+});
+
+test("有自己邮箱的老用户，绑着的熊宝账号停用不算整个人停用：管理员恢复就回来", async () => {
+  const id = await mailPerson("bound");
+  await runAsTenant(id, () =>
+    database.insert(xiongbaoAccountLinks).values({
+      tenantId: id,
+      userId: id,
+      accountId: randomUUID(),
+      userName: "熊宝",
+      disabled: true,
+    }),
+  );
+  await access(id, true);
+  expect(await access(id, false)).toMatchObject({ revoked: false });
+  expect(await banned(id)).toBe(false);
+});

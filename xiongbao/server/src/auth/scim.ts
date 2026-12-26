@@ -23,11 +23,12 @@ import { enterpriseControls } from "../admin/controls";
 import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import { revokedAccess, userRoles, users } from "../db/schema";
-import { endEarlierAccess, unpairComputers } from "../tenant/access";
+import { unpairComputers } from "../tenant/access";
+import { liftBan, recordBan, SCIM_REVOKED_BY_PREFIX } from "../tenant/bans";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
 import { roleForEmail } from "./roles";
 
-export const SCIM_REVOKED_BY_PREFIX = "scim:";
+export { SCIM_REVOKED_BY_PREFIX };
 
 export function scimStatus(env: Record<string, string | undefined>) {
   const configured = Boolean(env.SCIM_BEARER_TOKEN?.trim());
@@ -82,17 +83,13 @@ export async function reconcileDirectoryState(
   const by = `${SCIM_REVOKED_BY_PREFIX}directory`;
 
   if (!state.active) {
-    const inserted = await deps.database
-      .insert(revokedAccess)
-      .values({ email: normalized, revokedBy: by })
-      .onConflictDoNothing()
-      .returning({ email: revokedAccess.email });
+    const inserted = await recordBan(deps.database, normalized, by);
     // Not left to the part below, which a restart loses: a reactivation would find them as they were.
     await runAsTenant(tenant, () => unpairComputers(deps.database, tenant));
     setTimeout(() => {
       void runAsTenant(tenant, async () => {
         await enterpriseControls()?.offboard(tenant, by);
-        if (deps.auditStore && inserted.length > 0) {
+        if (deps.auditStore && inserted) {
           await recordPersonAuditEvent(deps.auditStore, tenant, {
             eventType: "person.deprovisioned",
             targetType: "person",
@@ -123,11 +120,7 @@ export async function reconcileDirectoryState(
     .limit(1);
   // An administrator's removal stands until an administrator lifts it.
   if (entry?.revokedBy.startsWith(SCIM_REVOKED_BY_PREFIX)) {
-    // Before the ban goes, so that nothing handed out before it works again.
-    await endEarlierAccess(deps.database, state.userId);
-    await deps.database
-      .delete(revokedAccess)
-      .where(eq(revokedAccess.email, normalized));
+    await liftBan(deps.database, state.userId, "directory");
     if (deps.auditStore) {
       await recordPersonAuditEvent(deps.auditStore, tenant, {
         eventType: "person.reprovisioned",

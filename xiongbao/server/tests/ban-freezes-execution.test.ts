@@ -15,8 +15,8 @@ import {
   approvalAction,
 } from "../src/approvals/types";
 import { createServerApprovalService } from "../src/approvals/wiring";
-import { automationFiringInitiator } from "../src/automations/waker-executor";
 import { reconcileDirectoryState } from "../src/auth/scim";
+import { automationFiringInitiator } from "../src/automations/waker-executor";
 import { MAX_SESSION_AGE_MS } from "../src/content/token";
 import { createDatabase } from "../src/db/client";
 import {
