@@ -194,18 +194,19 @@ export function parseAndValidateKeyMaterial(rawText: string): Buffer {
   if (!trimmed) {
     throw new Error("Key file is empty");
   }
-  let key: Buffer | null = null;
+  let key: Buffer;
   if (/^[0-9a-f]{64}$/i.test(trimmed)) {
     key = Buffer.from(trimmed, "hex");
   } else {
     const decoded = Buffer.from(trimmed, "base64");
     const canonical = decoded.toString("base64").replace(/=+$/, "");
     const inputNoPad = trimmed.replace(/=+$/, "");
-    if (decoded.length === 32 && canonical === inputNoPad) {
-      key = decoded;
+    if (decoded.length !== 32 || canonical !== inputNoPad) {
+      throw new Error("Key file must contain a 32-byte base64 or hex key");
     }
+    key = decoded;
   }
-  if (!key || key.length !== 32) {
+  if (key.length !== 32) {
     throw new Error("Key file must contain a 32-byte base64 or hex key");
   }
   let allZero = true;
@@ -272,7 +273,7 @@ export function assertOfflineDbUrl(rawUrl: string): URL {
     throw new Error("Database URL must use postgres:// or postgresql:// scheme");
   }
   const socketHost = parsed.searchParams.get("host");
-  if (socketHost && socketHost.startsWith("/")) {
+  if (socketHost?.startsWith("/")) {
     return parsed;
   }
   const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();

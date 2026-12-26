@@ -648,11 +648,11 @@ function buildLibpqEnv(options: {
     delete cleanEnv[key];
   }
   if (options.urlEnvName) {
-    const raw = process.env[options.urlEnvName];
-    if (!raw || !raw.trim()) {
+    const raw = process.env[options.urlEnvName]?.trim();
+    if (!raw) {
       throw new Error(`Environment variable ${options.urlEnvName} is empty or unset`);
     }
-    const parsed = assertOfflineDbUrl(raw.trim());
+    const parsed = assertOfflineDbUrl(raw);
     const socketHost = parsed.searchParams.get("host");
     cleanEnv.PGHOST = socketHost?.startsWith("/")
       ? socketHost
@@ -852,9 +852,14 @@ function verifyConsistencyRefs(
     const cleanRel = assertValidRelativePath(ref.relPath);
     const targetMap = ref.scope === "workspace" ? wsMap : profMap;
     const found = targetMap.get(cleanRel);
-    if (!found || found.type !== "file") {
+    if (!found) {
       throw new Error(
         `WORKSPACE_PROFILE_DB_REF_MISMATCH: missing referenced file in ${redactPathLabel(`${ref.scope}/${cleanRel}`)}`,
+      );
+    }
+    if (found.type !== "file") {
+      throw new Error(
+        `WORKSPACE_PROFILE_DB_REF_MISMATCH: referenced entry is not a file in ${redactPathLabel(`${ref.scope}/${cleanRel}`)}`,
       );
     }
     if (ref.sha256 && found.sha256 !== ref.sha256) {
@@ -1082,9 +1087,8 @@ function validateOuterManifest(raw: unknown): OuterManifest {
   }
   const policy = m.plaintextConfigPolicy as Record<string, unknown> | undefined;
   if (
-    !policy ||
-    policy.blockedCount !== 0 ||
-    typeof policy.scannedFiles !== "number"
+    policy?.blockedCount !== 0 ||
+    typeof policy?.scannedFiles !== "number"
   ) {
     throw new Error("Manifest plaintextConfigPolicy failed validation");
   }
@@ -2499,10 +2503,11 @@ END $$;
 }
 
 function requiredOpt(name: string, val: string | undefined): string {
-  if (!val || !val.trim()) {
+  const trimmed = val?.trim();
+  if (!trimmed) {
     throw new Error(`Missing required option --${name}`);
   }
-  return val.trim();
+  return trimmed;
 }
 
 function numberOpt(name: string, val: string | undefined): number | undefined {
