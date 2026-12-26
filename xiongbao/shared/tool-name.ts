@@ -528,7 +528,7 @@ export function ruleTitle(rule: { toolRef: string; scope: string }): {
   place: boolean;
 } {
   const upper = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
-  if (rule.toolRef === "*") return { title: "任何操作", place: false };
+  if (rule.toolRef === "*") return { title: ANY_ACTION, place: false };
   if (rule.toolRef === "host/*")
     return { title: "你的文件夹中的任何操作", place: false };
   const ref = rule.toolRef.replace(/^mcp\//, "");
@@ -549,6 +549,21 @@ export function ruleTitle(rule: { toolRef: string; scope: string }): {
     title: upper(approvalWords({ toolRef: ref, scope: rule.scope }).action),
     place: false,
   };
+}
+
+const ANY_ACTION = "任何操作";
+
+/**
+ * A saved rule by one whole name, place and all: 「在 chat.example.com 上点击」, 「Gmail 上的任何操作」. Two
+ * rules for one action on two sites share a {@link ruleTitle}, so wherever a rule is named away from
+ * its own row (what was just taken back, what still covers it) the title alone would not say which.
+ */
+export function ruleName(rule: { toolRef: string; scope: string }): string {
+  const { title, place } = ruleTitle(rule);
+  if (place || rule.scope === "*") return title;
+  return title === ANY_ACTION
+    ? `${rule.scope} 上的${ANY_ACTION}`
+    : atPlace(title, rule.scope);
 }
 
 /** What a browser action asks to do, said as its step says it. */

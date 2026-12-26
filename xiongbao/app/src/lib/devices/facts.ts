@@ -26,6 +26,29 @@ export function devicePresence(
     : "还没有连上过";
 }
 
+const isNamesake = (
+  device: RegisteredDevice,
+  list: readonly RegisteredDevice[],
+) => list.some((other) => other.id !== device.id && other.name === device.name);
+
+/** 「办公室」；`list` 里有重名的，再加编号尾号，和 `deviceFacts` 写的一样。 */
+export function deviceCalled(
+  device: RegisteredDevice,
+  list: readonly RegisteredDevice[],
+): string {
+  return isNamesake(device, list)
+    ? `「${device.name}」（尾号 ${device.deviceId.slice(-6)}）`
+    : `「${device.name}」`;
+}
+
+/**
+ * 电脑是有的，可是还没有选员工用哪一台（几台都没选过，或者选的那台移除了）。服务器不替人选，要用到电脑的事会停下来问。
+ * 每件任务各选各的（设备模式）和旧服务器不说 `inUse`，不算。
+ */
+export function noneChosen(list: readonly RegisteredDevice[]): boolean {
+  return list.length > 0 && list.every((device) => device.inUse === false);
+}
+
 /**
  * 认出是哪一台用的几样：连没连着、系统、哪天配对的。电脑的名字常常一样（同一批机器、重装过的系统），`list` 里有
  * 重名的再加编号最后几位，和「技术细节」里的编号对得上。
@@ -34,14 +57,11 @@ export function deviceFacts(
   device: RegisteredDevice,
   list: readonly RegisteredDevice[],
 ): string[] {
-  const namesake = list.some(
-    (other) => other.id !== device.id && other.name === device.name,
-  );
   return [
     devicePresence(device),
     platformName(device.platform),
     pairedOn(device.pairedAt),
-    namesake ? `编号尾号 ${device.deviceId.slice(-6)}` : null,
+    isNamesake(device, list) ? `编号尾号 ${device.deviceId.slice(-6)}` : null,
   ].filter((fact) => fact !== null);
 }
 
@@ -51,11 +71,15 @@ export function deviceFacts(
  * 电脑从页面上消失，所以请他先去看。
  */
 export function removalRisks(
-  device: Pick<RegisteredDevice, "online" | "queued" | "uncertain">,
+  device: Pick<RegisteredDevice, "inUse" | "online" | "queued" | "uncertain">,
   here: boolean,
 ): string[] {
   const risks: string[] = [];
   if (here) risks.push("这就是你正在用的这台电脑。");
+  if (device.inUse)
+    risks.push(
+      "员工用的是这台。移除后不会自己换到别的电脑，要用到电脑的事会先停下来问你。",
+    );
   if (device.online)
     risks.push(
       "它现在连着，移除后马上断开。员工正在它上面做的事会停在半路，已经做了的不会撤回。",
