@@ -21,11 +21,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as accounts from "../src/accounts";
 import {
   ACCOUNT_FILE,
   ACCOUNTS_DIR,
   AccountsError,
-  createAccounts,
   FilesInUse,
   NoteUnreadable,
   StillRunning,
@@ -34,8 +34,13 @@ import { createAppRegistry } from "../src/apps";
 import { createCommandGroups } from "../src/commands";
 import { profilesOf } from "../src/index";
 import { createActionJournal } from "../src/journal";
+import type { StillHere } from "../src/leftovers";
 import { createRootRegistry } from "../src/roots";
 import { removeScratch } from "./fixtures/scratch";
+
+/** Nothing runs in these folders. What does is looked for in `account-switch.test.ts`. */
+const createAccounts: typeof accounts.createAccounts = (places, deps) =>
+  accounts.createAccounts(places, { clearLeftovers: () => null, ...deps });
 
 const scratch = mkdtempSync(join(tmpdir(), "accounts-"));
 afterAll(() => removeScratch(scratch));
@@ -951,35 +956,49 @@ test("a box whose note is spoilt is nobody's: its account starts empty, and is t
   expect(pc.open()).toEqual(allOf(""));
 });
 
-test("what an account left running ends before anything is moved, and what will not end keeps the computer where it is", () => {
+test("nothing is moved while a program goes on in it, or while nobody can tell", () => {
   const pc = shared();
-  const seen: ReturnType<typeof pc.open>[] = [];
-  let left: string[] = [];
+  const seen: [string[], ReturnType<typeof pc.open>][] = [];
+  let still: StillHere | null = null;
   const runner = createAccounts(pc.places, {
-    endLeftovers: () => {
-      seen.push(pc.open());
-      return left;
+    clearLeftovers: (folders) => {
+      seen.push([folders, pc.open()]);
+      return still;
     },
   });
   pc.connect("token-jia-2", "jia", runner);
-  expect(seen).toEqual([allOf("乙")]);
+  // Asked before the first move, and about whatever one account has.
+  expect(seen.map(([, open]) => open)).toEqual([allOf("乙")]);
+  expect(seen[0]?.[0]).toEqual(
+    expect.arrayContaining([
+      pc.places.workspaceDir,
+      join(pc.dataDir, "runner-projects"),
+      join(pc.dataDir, ACCOUNTS_DIR),
+    ]),
+  );
   expect(pc.open()).toEqual(allOf("甲"));
 
-  left = ["tmux（进程号 7）"];
-  let refused: unknown;
-  try {
-    // Asked before the code is spent.
-    runner.exclusive(() => runner.rehearse());
-  } catch (error) {
-    refused = error;
+  for (const [why, said] of [
+    ["will not end", "没停下来的是：tmux（进程号 7）"],
+    ["works here", "正在运行的是：tmux（进程号 7）"],
+    ["cannot tell", "查不出原来账号的程序是不是都停了"],
+  ] as const) {
+    still = { why, programs: ["tmux（进程号 7）"] };
+    let refused: unknown;
+    try {
+      // Asked before the code is spent.
+      runner.exclusive(() => runner.rehearse());
+    } catch (error) {
+      refused = error;
+    }
+    expect(refused, why).toBeInstanceOf(FilesInUse);
+    expect((refused as FilesInUse).whole, why).toBe(true);
+    expect((refused as FilesInUse).message, why).toContain(said);
+    expect(() => pc.connect("token-yi-2", "yi", runner), why).toThrow(
+      FilesInUse,
+    );
+    expect(pc.open(), why).toEqual(allOf("甲"));
   }
-  expect(refused).toBeInstanceOf(FilesInUse);
-  expect((refused as FilesInUse).whole).toBe(true);
-  expect((refused as FilesInUse).detail).toBe(
-    "停不下来的程序是：tmux（进程号 7）。",
-  );
-  expect(() => pc.connect("token-yi-2", "yi", runner)).toThrow(FilesInUse);
-  expect(pc.open()).toEqual(allOf("甲"));
   // The same account goes on: nothing has to be moved for it.
   pc.connect("token-jia-3", "jia", runner);
   expect(pc.open()).toEqual(allOf("甲"));

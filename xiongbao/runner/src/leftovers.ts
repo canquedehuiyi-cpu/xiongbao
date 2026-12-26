@@ -11,26 +11,37 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, relative, resolve } from "node:path";
 
 /**
- * The programs that this computer's coworkers started and that outlived what started them.
+ * The programs that would go on in one account's folders after the computer moved to another.
  *
  * A command's own group is ended with the runner (`commands.ts`). A program that made a session of its
  * own (tmux, screen, a daemon) is in no such group any more, and nobody's child: on macOS and Linux it
  * goes on when the runner has ended, was killed, or serves another account by now. It knows the folders
  * it works in by their full path, and that path is the next account's folder after a move
- * (`accounts.ts`). So everything a coworker starts here is marked ({@link Leftovers.mark}), what it
- * starts inherits the mark, and whatever bears it is ended with the runner and once more before
- * anything is moved. On Windows the device app's job object ends all of it.
+ * (`accounts.ts`). So nothing is moved before {@link Leftovers.clear} has found nobody. On Windows the
+ * device app's job object ends all of it, and a folder that somebody works in cannot be moved.
  *
- * WHAT IS NOT MARKED. The versions from before marked nothing, but gave each command the workspace as
- * its HOME, which nothing else on a computer has (unless it is the owner's own). macOS shows nobody the environment of the system's own
- * programs (`/bin/sh`, `/usr/bin/perl`): one of those that nobody started any more, in a folder of this
- * data directory, is taken for a leftover too. A program that wiped its environment and went elsewhere is
- * not found. Neither are the owner's local apps, which run as the owner's own programs do.
+ * A COWORKER'S ARE ENDED. Everything a coworker starts here is marked ({@link Leftovers.mark}), and what
+ * it starts inherits the mark. The versions from before marked nothing, but gave each command the
+ * workspace as its HOME, which nothing else on a computer has (unless it is the owner's own). macOS
+ * shows nobody the environment of the system's own programs (`/bin/sh`, `/usr/bin/perl`): one of those
+ * that nobody started any more, in one of these folders, is taken for a coworker's too. They are asked
+ * first (SIGTERM), because it may be an editor that a coworker opened for the person. And only here, not
+ * whenever the runner ends: the device app is restarted and updated with the same account's work open.
+ *
+ * ANYBODY ELSE'S IS IN THE WAY. A coworker can also start one through a program of the owner's, a tmux
+ * they had open, and then nothing tells it from the owner's own. So what works in these folders, or
+ * was started with one of them in its arguments, is not ended but named, and nothing is moved.
+ *
+ * NOT KNOWING IS NOT NOBODY. When the system does not say what is running, nothing is moved either.
+ *
+ * NOT FOUND: one that wiped its environment, or was started through the owner's own programs, and that
+ * neither works in these folders nor names them; and one that Linux shows only to root (`ssh-agent`). The owner's local apps are theirs, and are not marked.
  */
 export const STARTED_FOR = "XB_STARTED_FOR";
 
-/** Killed and looked at again until nothing is found, at most this long. */
-const END_MS = 2_000;
+/** Looked at again until nothing is found, at most this long; asked to end first, then killed. */
+const CLEAR_MS = 5_000;
+const ASKED_MS = 2_000;
 
 export type RunningProgram = {
   pid: number;
@@ -38,18 +49,25 @@ export type RunningProgram = {
   name: string;
   /** What it was started with; null where the system shows it to nobody. */
   env: { mark: string | null; home: string | null } | null;
-  /** Where it works, looked up only for those whose environment cannot be seen. */
+  args: string;
+  /** Where it works. Looked up only when asked, since on macOS that takes a program of its own. */
   cwd?: () => string | null;
+};
+
+/** Why nothing may be moved, and the programs it is about. */
+export type StillHere = {
+  why: "will not end" | "works here" | "cannot tell";
+  programs: string[];
 };
 
 export type Leftovers = {
   /** Goes into the environment of whatever a coworker starts. */
   mark: Record<string, string>;
   /**
-   * Ends what bears the mark, and gives the names of what would not end. What this process itself still
-   * has running is left alone unless `mine`: it is ended by whoever started it, in good order.
+   * Ends what coworkers left running, and says what still keeps these folders from being moved; null
+   * when nothing does. What this process started, and what it was started from, does not count.
    */
-  end: (options?: { mine?: boolean }) => string[];
+  clear: (folders: string[]) => StillHere | null;
 };
 
 const real = (path: string) => {
@@ -61,7 +79,19 @@ const real = (path: string) => {
 };
 const isWithin = (folder: string, path: string) => {
   const way = relative(folder, path);
-  return !way.startsWith("..") && !isAbsolute(way);
+  return way !== ".." && !way.startsWith("../") && !isAbsolute(way);
+};
+/** Whether this path, or one below it, stands in what a program was started with. */
+const names = (args: string, folder: string) => {
+  const isPartOfName = (letter = "") => /[\p{L}\p{N}._-]/u.test(letter);
+  for (
+    let at = args.indexOf(folder);
+    at >= 0;
+    at = args.indexOf(folder, at + 1)
+  )
+    if (!isPartOfName(args[at - 1]) && !isPartOfName(args[at + folder.length]))
+      return true;
+  return false;
 };
 
 /** The processes that parent links lead to from these, themselves included. */
@@ -85,15 +115,16 @@ export function createLeftovers(
   places: { dataDir: string; workspaceDir: string },
   deps: {
     look?: () => RunningProgram[];
-    kill?: (pid: number) => void;
+    kill?: (pid: number, signal: "SIGTERM" | "SIGKILL") => void;
     self?: number;
-    endMs?: number;
+    clearMs?: number;
+    askedMs?: number;
     platform?: NodeJS.Platform;
   } = {},
 ): Leftovers {
   const platform = deps.platform ?? process.platform;
   const look = deps.look ?? (platform === "darwin" ? lookOnMacOS : lookOnLinux);
-  const kill = deps.kill ?? ((pid) => process.kill(pid, "SIGKILL"));
+  const kill = deps.kill ?? ((pid, signal) => process.kill(pid, signal));
   const self = deps.self ?? process.pid;
   // Not the path itself: an external employee in a shared folder has no business with where this is.
   const markOf = () =>
@@ -102,63 +133,98 @@ export function createLeftovers(
       .digest("hex")
       .slice(0, 32);
 
-  const found = (mine: boolean): RunningProgram[] => {
+  const find = (folders: string[]) => {
     const programs = look();
     const byPid = new Map(programs.map((program) => [program.pid, program]));
+    // A list without the one who asks is not the list.
+    if (!byPid.has(self)) throw new Error("this process is not on the list");
     const mark = markOf();
     const homes = new Set([places.workspaceDir, real(places.workspaceDir)]);
     // `--workspace` may be the owner's home folder itself: then everything they run has it.
-    for (const own of [homedir(), process.env.HOME ?? homedir()])
-      if (homes.has(own) || homes.has(real(own))) homes.clear();
-    const dataDir = real(places.dataDir);
-    const isLeft = ({ parent, env, cwd }: RunningProgram): boolean => {
-      if (env) return env.mark === mark || homes.has(env.home ?? "");
-      // Somebody's own terminal in that folder has the terminal above it; this has nobody.
-      const above = byPid.get(parent);
-      if (parent !== 1 && above?.name !== "systemd") return false;
+    const owners = [homedir(), process.env.HOME ?? homedir()].map(real);
+    if (owners.includes(real(places.workspaceDir))) homes.clear();
+    const isHere = ({ args, cwd }: RunningProgram) => {
       const where = cwd?.() ?? null;
-      return where !== null && isWithin(dataDir, where);
+      return folders.some(
+        (folder) =>
+          (where !== null && isWithin(real(folder), where)) ||
+          [folder, real(folder)].some((path) => names(args, path)),
+      );
     };
+    /** Nobody started it any more; somebody's own terminal in that folder has the terminal above it. */
+    const isAlone = ({ parent }: RunningProgram) =>
+      parent === 1 || byPid.get(parent)?.name === "systemd";
+    const isCoworkers = (program: RunningProgram): boolean =>
+      program.env
+        ? program.env.mark === mark || homes.has(program.env.home ?? "")
+        : isAlone(program) && isHere(program);
+
+    // This process, what it started, and what it was itself started from.
+    const ours = withChildren([self], programs);
+    for (let pid = self; pid > 1; pid = byPid.get(pid)?.parent ?? 0)
+      ours.add(pid);
+    const others = programs.filter(({ pid }) => !ours.has(pid));
     const left = withChildren(
-      programs.filter(isLeft).map(({ pid }) => pid),
+      programs.filter(isCoworkers).map(({ pid }) => pid),
       programs,
     );
-    // Never this process, or what it was itself started from.
-    for (let pid = self; pid > 1; pid = byPid.get(pid)?.parent ?? 0)
-      left.delete(pid);
-    if (!mine)
-      for (const pid of withChildren([self], programs)) left.delete(pid);
-    return programs.filter(({ pid }) => left.has(pid));
+    const theirs = others.filter(({ pid }) => left.has(pid));
+    return {
+      theirs,
+      // Asked only once the coworkers' are gone.
+      others: () => others.filter((one) => !left.has(one.pid) && isHere(one)),
+      say: ({ name, pid, parent }: RunningProgram) => {
+        const above = parent > 1 ? byPid.get(parent)?.name : undefined;
+        return above && above !== "systemd"
+          ? `${name}（进程号 ${pid}，由 ${above} 打开）`
+          : `${name}（进程号 ${pid}）`;
+      },
+    };
   };
 
   return {
     get mark() {
       return { [STARTED_FOR]: markOf() };
     },
-    end({ mine = false } = {}) {
-      if (platform !== "darwin" && platform !== "linux") return [];
-      const until = Date.now() + (deps.endMs ?? END_MS);
+    clear(folders) {
+      if (platform !== "darwin" && platform !== "linux") return null;
+      const began = Date.now();
+      const askedMs = deps.askedMs ?? ASKED_MS;
+      const asked = new Set<number>();
       for (;;) {
-        let left: RunningProgram[];
+        let still: StillHere | null;
+        let because = "";
         try {
-          left = found(mine);
-        } catch (error) {
-          console.error(
-            `runner: could not look for programs left running (${error instanceof Error ? error.message : String(error)})`,
-          );
-          return [];
-        }
-        if (!left.length) return [];
-        if (Date.now() >= until)
-          return left.map(({ name, pid }) => `${name}（进程号 ${pid}）`);
-        for (const { pid } of left)
-          try {
-            kill(pid);
-          } catch {
-            // Over already, or not ours to end: the next look tells.
+          const { theirs, others, say } = find(folders);
+          for (const { pid } of theirs) {
+            const late = Date.now() - began >= askedMs;
+            if (asked.has(pid) && !late) continue;
+            asked.add(pid);
+            try {
+              kill(pid, late ? "SIGKILL" : "SIGTERM");
+            } catch {
+              // Over already, or not ours to end: the next look tells.
+            }
           }
-        // What it was just starting is found by the next look.
-        Bun.sleepSync(30);
+          const inTheWay = theirs.length ? [] : others();
+          still = theirs.length
+            ? { why: "will not end", programs: theirs.map(say) }
+            : inTheWay.length
+              ? { why: "works here", programs: inTheWay.map(say) }
+              : null;
+        } catch (error) {
+          still = { why: "cannot tell", programs: [] };
+          because = error instanceof Error ? error.message : String(error);
+        }
+        if (!still || Date.now() - began >= (deps.clearMs ?? CLEAR_MS)) {
+          if (because)
+            console.error(
+              `runner: could not look for programs left running (${because})`,
+            );
+          return still;
+        }
+        // One that is just ending, or was just started by one that is.
+        Bun.sleepSync(Math.min(100, askedMs));
       }
     },
   };
@@ -192,6 +258,7 @@ function lookOnLinux(): RunningProgram[] {
             env: env.some((entry) => /^(PATH|HOME)=/.test(entry))
               ? { mark: valueIn(env, STARTED_FOR), home: valueIn(env, "HOME") }
               : null,
+            args: readFileSync(`${at}/cmdline`, "utf8").replaceAll("\0", " "),
             cwd: () => {
               try {
                 return readlinkSync(`${at}/cwd`);
@@ -208,44 +275,43 @@ function lookOnLinux(): RunningProgram[] {
     });
 }
 
-/** What `ps` prints on macOS with `-E`: the environment stands after the arguments, with nothing between. */
+/**
+ * What `ps` prints on macOS, without the environments and with them (`-E`): there the environment
+ * stands after the arguments, with nothing between.
+ */
 export function readMacOSPrograms(
-  printed: string,
+  printed: { plain: string; withEnv: string },
   uid: number | undefined,
-  cwdOf: (pids: number[]) => Map<number, string>,
+  readPlaces: () => Map<number, string>,
 ): RunningProgram[] {
-  const unseen: number[] = [];
+  const read = (lines: string) =>
+    lines.split("\n").flatMap((line) => {
+      const [, pid, parent, owner, state, command] =
+        /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line) ?? [];
+      return pid && command && Number(owner) === uid && !state?.startsWith("Z")
+        ? [{ pid: Number(pid), parent: Number(parent), command }]
+        : [];
+    });
+  const args = new Map(
+    read(printed.plain).map(({ pid, command }) => [pid, command]),
+  );
   let places: Map<number, string> | undefined;
-  return printed.split("\n").flatMap((line) => {
-    const [, pid, parent, owner, state, command] =
-      /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line) ?? [];
-    if (!pid || !command || Number(owner) !== uid || state?.startsWith("Z"))
-      return [];
+  return read(printed.withEnv).map(({ pid, parent, command }) => {
     const shown = / (PATH|HOME)=/.test(command);
     const mark = new RegExp(` ${STARTED_FOR}=([0-9a-f]+)`).exec(command);
     // A path may hold spaces, so it ends where the next name begins.
     const home = / HOME=(.*?)(?= [A-Za-z_][A-Za-z0-9_]*=|$)/.exec(command);
-    // The system's own services and the person's applications: nobody started them here.
-    const isService =
-      /^(\/System\/|\/usr\/libexec\/|\/Library\/|\/Applications\/)|\.app\/Contents\//.test(
-        command,
-      );
-    if (!shown && Number(parent) === 1 && !isService) unseen.push(Number(pid));
-    return [
-      {
-        pid: Number(pid),
-        parent: Number(parent),
-        name: basename(command.split(" ")[0] ?? ""),
-        env: shown
-          ? { mark: mark?.[1] ?? null, home: home?.[1] ?? null }
-          : null,
-        cwd: () => {
-          if (!unseen.includes(Number(pid))) return null;
-          places ??= cwdOf(unseen);
-          return places.get(Number(pid)) ?? null;
-        },
+    return {
+      pid,
+      parent,
+      name: basename(command.split(" ")[0] ?? ""),
+      env: shown ? { mark: mark?.[1] ?? null, home: home?.[1] ?? null } : null,
+      args: args.get(pid) ?? "",
+      cwd: () => {
+        places ??= readPlaces();
+        return places.get(pid) ?? null;
       },
-    ];
+    };
   });
 }
 
@@ -261,28 +327,41 @@ export function readCwds(printed: string): Map<number, string> {
 }
 
 function lookOnMacOS(): RunningProgram[] {
-  const print = (command: string, args: string[]) =>
-    spawnSync(command, args, {
+  const print = (command: string, args: string[]) => {
+    const { stdout, error, signal } = spawnSync(command, args, {
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
-      timeout: 5_000,
+      timeout: 10_000,
       stdio: ["ignore", "pipe", "ignore"],
-    }).stdout ?? "";
+    });
+    // Its status says little: `lsof` gives 1 when one of many had ended meanwhile.
+    if (error || signal || !stdout)
+      throw (
+        error ?? new Error(`${command} said nothing (${signal ?? "ended"})`)
+      );
+    return stdout;
+  };
+  const columns = ["pid", "ppid", "uid", "state", "command"].flatMap((name) => [
+    "-o",
+    `${name}=`,
+  ]);
+  const uid = process.getuid?.();
   return readMacOSPrograms(
-    print("/bin/ps", [
-      ...["-A", "-E", "-ww"],
-      ...["-o", "pid=", "-o", "ppid=", "-o", "uid=", "-o", "state="],
-      ...["-o", "command="],
-    ]),
-    process.getuid?.(),
-    (pids) =>
-      pids.length
-        ? readCwds(
-            print("/usr/sbin/lsof", [
-              ...["-a", "-n", "-P", "-d", "cwd", "-Fpn"],
-              ...["-p", pids.join(",")],
-            ]),
-          )
-        : new Map(),
+    {
+      withEnv: print("/bin/ps", ["-A", "-E", "-ww", ...columns]),
+      plain: print("/bin/ps", ["-A", "-ww", ...columns]),
+    },
+    uid,
+    () => {
+      const places = readCwds(
+        print("/usr/sbin/lsof", [
+          ...["-a", "-n", "-P", "-w", "-d", "cwd", "-Fpn"],
+          ...["-u", String(uid)],
+        ]),
+      );
+      if (!places.has(process.pid))
+        throw new Error("lsof did not say where this process works");
+      return places;
+    },
   );
 }

@@ -78,7 +78,7 @@ import {
 } from "./execute";
 import { createGit } from "./git";
 import { createActionJournal } from "./journal";
-import { createLeftovers, type Leftovers } from "./leftovers";
+import { createLeftovers } from "./leftovers";
 import { createRedialWait, holdLink, linkTiming } from "./link";
 import { createRootRegistry, type RootMode, type RootRegistry } from "./roots";
 import { createRunnerScreens } from "./screencast";
@@ -1222,11 +1222,11 @@ const notPaired = (before: Before) =>
 const STOPPED_FOR_THIS =
   "原来在运行的设备端已经停下，好让这一次连接。这次没有连上，要接着用原来的账号，请重新启动设备端；还是连不上，就再连接一次。";
 /** The code was still good. Whether this computer is still connected is the shell's to say. */
-const NOT_CHANGED =
-  "要先把这台电脑上原来的文件收起来，但其中有文件正在使用，所以这次没有连接，文件和账号都没有变。请关掉打开着这些文件的程序或文件夹窗口，再试一次。";
+const notChanged = ({ what, advice }: FilesInUse) =>
+  `要先把这台电脑上原来的文件收起来，但${what}，所以这次没有连接，文件和账号都没有变。${advice}`;
 /** It was not. Whoever pressed a button never saw a code: the window speaks of it to whoever typed one. */
-const CODE_SPENT =
-  "服务器已经同意连接，但原来账号的文件正在使用，收不起来，所以这次没有连上。请关掉打开着这些文件的程序或文件夹窗口，再连接一次。";
+const codeSpent = ({ what, advice }: FilesInUse) =>
+  `服务器已经同意连接，但要先把这台电脑上原来的文件收起来，而${what}，所以这次没有连上。${advice.replaceAll("再试一次", "再连接一次")}`;
 const othersUnreadable = (file: string) =>
   `读不出这台电脑上另一个账号留下的记录，分不清哪些文件是谁的，所以这次没有连接，文件和账号都没有变。读不出的是「${file}」。请重新启动电脑，再试一次。`;
 const pairedElsewhere = (server: string) =>
@@ -1424,7 +1424,7 @@ export async function main(
       if (!(error instanceof AccountsError)) throw error;
       let why = error.message;
       if (error instanceof FilesInUse)
-        why = `${before === "untouched" ? NOT_CHANGED : CODE_SPENT}${error.detail}`;
+        why = before === "untouched" ? notChanged(error) : codeSpent(error);
       if (error === inTheWay && error instanceof NoteUnreadable)
         why = othersUnreadable(error.file);
       console.error(why);
@@ -1517,12 +1517,12 @@ export async function main(
   desktopControl.onStop(() => desktopBeat.now?.());
   // --- end desktop control ---
   const commands = createCommandGroups();
-  leftovers = createLeftovers(paths);
+  const { mark } = createLeftovers(paths);
   const executor = createRunnerExecutor(
     paths.workspaceDir,
     browser,
     roots,
-    createGit({ env: leftovers.mark }),
+    createGit({ env: mark }),
     appHost,
     {
       // --- app discovery (sub-project 3) ---
@@ -1543,7 +1543,7 @@ export async function main(
       }),
       // --- end desktop control ---
       commands,
-      mark: leftovers.mark,
+      mark,
     },
   );
   running = executor;
@@ -1560,7 +1560,7 @@ export async function main(
     apps: (ref) => apps.byRef(ref) ?? null,
     adapterDir: acpAdapterDir(parsed.paths.dataDir),
     beginWork,
-    mark: leftovers.mark,
+    mark,
   });
   runningAcp = acpHost;
 
@@ -1574,7 +1574,6 @@ export async function main(
       // Before anything that takes a while: what they work in may be the next account's already.
       journal?.cutOff();
       commands.endAll();
-      leftovers?.end();
       if (code === 2) console.error(reason);
       void shutDown(reason, code);
     },
@@ -1610,7 +1609,6 @@ const SHUTDOWN_BUDGET_MS = 8_000;
 
 let running: RunnerExecutor | undefined;
 let runningAcp: AcpHost | undefined;
-let leftovers: Leftovers | undefined;
 let stopping = false;
 
 /**
@@ -1647,8 +1645,6 @@ async function shutDown(reason: string, code = 0): Promise<void> {
   } catch {
     // Best effort. A browser that would not close is not a reason to stay alive.
   }
-  // What left its command behind goes on otherwise. The commands' own groups end with the process.
-  leftovers?.end({ mine: true });
   process.exit(code);
 }
 

@@ -587,6 +587,10 @@ if (mode === "start") {
   spawn(process.execPath, [__filename, "work", folder], { detached: true, stdio: "ignore" }).unref();
 } else {
   fs.writeFileSync(path.join(folder, "late.pid"), String(process.pid));
+  process.on("SIGTERM", () => {
+    fs.writeFileSync(path.join(folder, "saved.txt"), "存好了");
+    process.exit();
+  });
   setInterval(() => fs.appendFileSync(path.join(folder, "late.txt"), "甲的订单\\n"), 50);
 }`,
 );
@@ -614,18 +618,12 @@ for (const [kind, command] of Object.entries(DAEMONS))
       cleanups.push(() => {
         if (isAlive(pid)) process.kill(pid, "SIGKILL");
       });
-      // The same person's own program, in the same folder, is nobody's to end.
-      const theirs = Bun.spawn(["sleep", "60"], {
-        cwd: workspace,
-        stdin: "ignore",
-      });
-      cleanups.push(() => theirs.kill());
 
-      if (end === "killed") await pc.stop("SIGKILL");
-      else {
-        await pc.stop();
-        expect(isAlive(pid)).toBe(false);
-      }
+      await pc.stop(end === "killed" ? "SIGKILL" : undefined);
+      // The device app was restarted, or updated: it may be a document opened for the person.
+      await pc.start("jia");
+      await pc.stop();
+      expect(isAlive(pid)).toBe(true);
       await pc.pair("yi");
       expect(isAlive(pid)).toBe(false);
       await Bun.sleep(300);
@@ -633,7 +631,6 @@ for (const [kind, command] of Object.entries(DAEMONS))
         ok: true,
         output: { entries: [] },
       });
-      expect(theirs.exitCode).toBeNull();
       // What it wrote until then is 甲's, and is there again.
       await pc.pair("jia");
       expect(await pc.ask("jia", "files.read", { path: "late.txt" })).toEqual(
@@ -657,6 +654,43 @@ test("what a coworker left running in a shared folder ends with the account too"
   await pc.stop("SIGKILL");
   await pc.pair("yi");
   expect(isAlive(pid)).toBe(false);
+  // It was asked to end, not cut off.
+  expect(existsSync(join(pc.contracts, "saved.txt"))).toBe(true);
+}, 60_000);
+
+test("a program that nobody can tell from the person's own keeps the computer where it is, and is not ended", async () => {
+  if (process.platform === "win32") return; // Windows does not move a folder that somebody works in.
+  const pc = await jias();
+  const workspace = join(pc.data, "runner-workspace");
+  await pc.ask("jia", "files.write", { path: "order.txt", contents: "甲的" });
+  // What a coworker starts through a terminal the person had open (`tmux new-session`) is that
+  // terminal's: its environment is the person's, and only where it works says anything.
+  const own = Bun.spawn([process.execPath, DAEMON, "work"], {
+    cwd: workspace,
+    stdin: "ignore",
+    env: { PATH: process.env.PATH, HOME: process.env.HOME },
+  });
+  cleanups.push(() => own.kill());
+  await until("it goes on", () => existsSync(join(workspace, "late.txt")));
+  await pc.stop();
+  const code = pc.server.code("yi");
+  await expect(pc.start("yi", code)).rejects.toThrow(
+    new RegExp(`文件和账号都没有变。正在运行的是：.*进程号 ${own.pid}`),
+  );
+  expect(own.exitCode).toBeNull();
+  // The account it is connected to goes on beside it, also with a new code.
+  await pc.start("jia");
+  await pc.pair("jia");
+  await pc.stop();
+
+  own.kill();
+  await own.exited;
+  // The code is still good, and nothing of 甲's is there.
+  await pc.start("yi", code);
+  expect(await pc.ask("yi", "files.list", {})).toMatchObject({
+    ok: true,
+    output: { entries: [] },
+  });
 }, 60_000);
 
 test("a command that was cut off by the end of the runner is not written down as done", async () => {

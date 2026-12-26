@@ -17,7 +17,7 @@ import { dirname, join } from "node:path";
 import { APPS_FILE, createAppRegistry } from "./apps";
 import { type RunnerCredentials, readCredentials } from "./credentials";
 import { claimUnmarked } from "./journal";
-import { createLeftovers } from "./leftovers";
+import { createLeftovers, type StillHere } from "./leftovers";
 import { createRootRegistry, PROJECTS_DIR, ROOTS_FILE } from "./roots";
 
 /**
@@ -47,7 +47,8 @@ import { createRootRegistry, PROJECTS_DIR, ROOTS_FILE } from "./roots";
  * as it runs. Another one that starts asks it to end, and waits until it has, before anything is moved
  * ({@link Accounts.takeOver}); a runner of a version that knows nothing of this is noticed by its journal.
  * What an account's coworkers started and left running, also under a runner that was killed, is ended
- * before the move (`leftovers.ts`); what cannot be ended keeps the computer where it is.
+ * before the move (`leftovers.ts`). What will not end, any other program that works in these folders,
+ * and not being able to tell keep the computer where it is.
  *
  * WHO THE OWNER IS, THE SERVER SAYS (`account`, when pairing and in its welcome). A server that does
  * not say leaves every pairing on its own: the same account starts empty after pairing again, which is
@@ -117,14 +118,43 @@ export class AccountsError extends Error {
 /** Something here could not be moved, so the switch was taken back. */
 export class FilesInUse extends AccountsError {
   /**
-   * `whole`: everything is where it was. Otherwise the next start puts the rest right. `detail`: what is
-   * in the way, as a sentence.
+   * `whole`: everything is where it was. Otherwise the next start puts the rest right. `what` is in the
+   * way, as a clause, and the `advice` to a person, as sentences.
    */
   constructor(
     readonly whole: boolean,
-    readonly detail = "",
+    readonly what = "其中有文件正在使用",
+    readonly advice = "请关掉打开着这些文件的程序或文件夹窗口，再试一次。",
   ) {
-    super(`${FILES_IN_USE}${detail}`);
+    super(`要先把以前的文件收起来，但${what}。${advice}`);
+  }
+
+  /** `path` could not be moved. */
+  static at(whole: boolean, path: string): FilesInUse {
+    const { what, advice } = new FilesInUse(whole);
+    return new FilesInUse(whole, what, `${advice}挪不动的是「${path}」。`);
+  }
+
+  /** Nothing was moved, because of what still runs here. */
+  static by({ why, programs }: StillHere): FilesInUse {
+    const which = programs.join("、");
+    if (why === "will not end")
+      return new FilesInUse(
+        true,
+        "原来账号的员工启动的程序停不下来",
+        `没停下来的是：${which}。请关掉它，或者重新启动电脑，再试一次。`,
+      );
+    if (why === "works here")
+      return new FilesInUse(
+        true,
+        "还有程序在这些文件夹里运行",
+        `正在运行的是：${which}。请先关掉它，再试一次。`,
+      );
+    return new FilesInUse(
+      true,
+      "查不出原来账号的程序是不是都停了",
+      "请过一会儿再试；还是这样，就重新启动电脑，再试一次。",
+    );
   }
 }
 
@@ -154,8 +184,6 @@ const STILL_RUNNING =
 const BUSY_HERE = "设备端正在整理这台电脑上的文件，请稍等一会儿再试。";
 const UNREADABLE =
   "读不出这台电脑现在属于哪个账号，所以没有打开任何账号的文件夹和本机应用。请重新打开设备端再试。";
-const FILES_IN_USE =
-  "要先把以前的文件收起来，但其中有文件正在使用。请关掉打开着这些文件的程序或文件夹窗口，再试一次。";
 
 const hashOf = (token: string) =>
   createHash("sha256").update(token).digest("hex");
@@ -267,12 +295,12 @@ export function createAccounts(
     read?: (file: string) => string;
     patienceMs?: number;
     letGoMs?: number;
-    /** Ends what an account left running here, and names what would not end. */
-    endLeftovers?: () => string[];
+    /** Ends what an account left running here, and says what still works in these folders. */
+    clearLeftovers?: (folders: string[]) => StillHere | null;
   } = {},
 ) {
   const rename = deps.rename ?? renameSync;
-  const endLeftovers = deps.endLeftovers ?? createLeftovers(places).end;
+  const clearLeftovers = deps.clearLeftovers ?? createLeftovers(places).clear;
   const read = deps.read ?? ((file: string) => readFileSync(file, "utf8"));
   // Windows refuses to move what a program has open, and a scanner opens a file for a moment.
   const patienceMs =
@@ -418,9 +446,8 @@ export function createAccounts(
       // Only a command comes here beside a runner that serves; whoever connects took over first.
       if (!held) throw new StillRunning(BUSY_HERE);
       if (olderRuns()) throw new StillRunning();
-      const left = endLeftovers();
-      if (left.length)
-        throw new FilesInUse(true, `停不下来的程序是：${left.join("、")}。`);
+      const still = clearLeftovers([...openPaths, boxes]);
+      if (still) throw FilesInUse.by(still);
       change();
     } finally {
       if (held !== serving) held?.close();
@@ -455,7 +482,7 @@ export function createAccounts(
       console.error(
         `runner: could not move this account's files (${error instanceof Error ? error.message : String(error)})`,
       );
-      throw new FilesInUse(whole, `挪不动的是「${at}」。`);
+      throw FilesInUse.at(whole, at);
     }
   };
   /** The note goes last: while it is still here, what is left here is its account's. */
