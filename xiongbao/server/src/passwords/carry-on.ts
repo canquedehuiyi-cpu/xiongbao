@@ -184,6 +184,8 @@ export function createSignInTurns(deps: {
         oneAtATimeBy: "threadId",
         limit: AT_ONCE,
         maxAttempts: HAND_OUTS,
+        // Not agreed to the terms in force is not the end of it: it goes on once they have.
+        keepUntilAgreed: true,
       });
       return items.map((item) =>
         // Left with its lease, for the next hand-out to close.
