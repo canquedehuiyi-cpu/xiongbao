@@ -448,11 +448,22 @@ export async function authoriseAgentCall(options: {
     };
   }
 
-  // As good as expired, and answered the same.
-  const held = await options.accessHeldSince?.(
-    assertion.actorId,
-    mintedAt(run, encryptionKey),
-  );
+  // As good as expired, and answered the same. Not known is not held: nothing runs on a guess.
+  let held: boolean | undefined;
+  try {
+    held = await options.accessHeldSince?.(
+      assertion.actorId,
+      mintedAt(run, encryptionKey),
+    );
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        type: "agent-call-access-unread",
+        error: error instanceof Error ? error.name : "UnknownError",
+      }),
+    );
+    held = false;
+  }
   if (held === false)
     return { ok: false, status: 401, reason: "Not authorised." };
 
