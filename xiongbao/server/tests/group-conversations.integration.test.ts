@@ -1490,26 +1490,37 @@ describe("group conversations in PostgreSQL", () => {
       const { state, privateShare } = askingShare(shareId);
       const said: string[] = [];
       let reread = 0;
-      const files = [
-        { ...leftFile("工资表-2026.xlsx"), sha256: "a".repeat(64) },
-        { ...leftFile("工资表-2026.xlsx"), sha256: "b".repeat(64) },
-        leftFile("花名册.xlsx"),
+      const wages = (letter: string) => ({
+        ...leftFile("工资表-2026.xlsx"),
+        sha256: letter.repeat(64),
+      });
+      // 太大的文件没有校验值，看大小和改动的时间。
+      const roll = leftFile("花名册.xlsx");
+      const turns = [
+        { files: [wages("a")], text: "" },
+        { files: [wages("b")], text: "" },
+        { files: [roll], text: "" },
+        { files: [{ ...roll, modifiedMs: roll.modifiedMs + 1 }], text: "" },
+        { files: [wages("a"), roll], text: "" },
+        { files: [wages("a")], text: "整理好了。" },
+        { files: [wages("b")], text: "整理好了。" },
       ];
       const { conversations, calls, audit } = service({
         replies: {
           [ada]: (input) => {
+            const turn = turns[calls.length - 1];
             input.onCustom?.({
               name: TURN_ARTIFACTS_EVENT,
               value: {
                 botId: ada,
-                files: [files[calls.length - 1]],
+                files: turn?.files,
                 scanned: 1,
                 scanTruncated: false,
                 omitted: 0,
               },
             });
             input.onCustom?.({ name: "delivery.delivered", value: DELIVERED });
-            return "";
+            return turn?.text ?? "";
           },
         },
         privateShare,
@@ -1582,9 +1593,9 @@ describe("group conversations in PostgreSQL", () => {
         state.about[0] as string,
       ]);
 
-      // 同一个名字换了内容、又一个文件，都要再问：放行一次只放行那一份。
+      // 同一个名字换了内容、又一个文件，都要再问，有话没话都一样：放行一次只放行那一份。
       state.decision = "pending";
-      for (const again of [1, 2])
+      for (const again of turns.slice(1).keys())
         await as(owner, async () => {
           await conversations.send(owner.id, channel.id, {
             id: `${shareId}-again-${again}`,
@@ -1593,9 +1604,10 @@ describe("group conversations in PostgreSQL", () => {
           });
           await drain(conversations);
         });
-      expect(state.about).toHaveLength(4);
-      expect(new Set(state.about).size).toBe(3);
+      expect(state.about).toHaveLength(turns.length + 1);
+      expect(new Set(state.about).size).toBe(turns.length);
       expect(state.about[3]).toContain("花名册.xlsx ");
+      expect(state.about[5]).toContain("共 2 个文件：");
     });
 
   test("轮次中途等工具审批：等之前和恢复后走的步骤都记在这一行上，分享检查照常", async () => {

@@ -4,6 +4,7 @@ import {
   AbstractAgent,
   type BaseEvent,
   EventType,
+  type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
 import { eq, inArray } from "drizzle-orm";
@@ -33,7 +34,11 @@ import {
   withSignInFrame,
   withWorkSignIn,
 } from "../src/tenant/sign-in-frame";
-import { VOIDED_REASON, VOIDED_UNSTARTED } from "../src/tenant/voided";
+import {
+  VOIDED_GOING_ON,
+  VOIDED_REASON,
+  VOIDED_UNSTARTED,
+} from "../src/tenant/voided";
 import { markModelFree } from "../src/threads/model-free";
 import {
   PostgresAgentRunner,
@@ -129,9 +134,16 @@ function server(
 }
 
 const used: string[] = [];
-function said(text: string, threadId = `se-thread-${randomUUID()}`) {
+function said(
+  text: string,
+  threadId = `se-thread-${randomUUID()}`,
+  since: Message[] = [],
+) {
   used.push(threadId);
-  const messages = [{ id: randomUUID(), role: "user" as const, content: text }];
+  const messages: Message[] = [
+    { id: randomUUID(), role: "user", content: text },
+    ...since,
+  ];
   const agent = new Worker();
   agent.threadId = threadId;
   agent.setMessages(messages);
@@ -768,6 +780,54 @@ for (const when of ["entering", "card"] as const)
       expect(await heard(here, next)).toContain(EventType.TEXT_MESSAGE_CONTENT);
       expect(worked).toEqual([next.input.runId]);
     });
+
+for (const when of ["entering", "card"] as const)
+  test(`网页办完一步、带着结果接着问的那一轮，${when === "card" ? "正在开卡" : "还在进来"}时整个账号停用又恢复：不说什么都没有做，叫他先看看`, async () => {
+    const door = gate();
+    const here = server({ [when]: door.pass });
+    const toolCallId = randomUUID();
+    const turn = said("把报价单发给王总", undefined, [
+      {
+        id: randomUUID(),
+        role: "assistant",
+        toolCalls: [
+          {
+            id: toolCallId,
+            type: "function",
+            function: { name: "askApproval", arguments: "{}" },
+          },
+        ],
+      },
+      {
+        id: randomUUID(),
+        role: "tool",
+        toolCallId,
+        content: '{"ok":true,"sent":true}',
+      },
+    ]);
+    const { runId } = turn.input;
+    const ended = heard(here, turn);
+    await door.arrived;
+    await suspendTenant(database, alice, { id: "boss" });
+    await here.stopTenant(alice);
+    await restoreTenant(database, alice);
+    door.open();
+    expect((await ended).at(-1)).toBe(EventType.RUN_FINISHED);
+    expect(worked).toEqual([]);
+    expect((await kept(turn)).map(({ role }) => role)).toEqual([
+      "user",
+      "assistant",
+      "tool",
+      "assistant",
+    ]);
+    expect((await kept(turn)).at(-1)?.content).toBe(VOIDED_GOING_ON);
+    await until(async () =>
+      (await cardsOf(runId)).every(({ status }) => status === "failed"),
+    );
+    expect((await cardsOf(runId)).map(({ lastError }) => lastError)).toEqual(
+      when === "card" ? [VOIDED_GOING_ON] : [],
+    );
+  });
 
 test("停用整个人、别的副本传来的停止，也停得住还在进来的", async () => {
   for (const stop of [

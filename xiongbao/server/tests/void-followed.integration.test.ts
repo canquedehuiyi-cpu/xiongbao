@@ -1,14 +1,15 @@
 /**
  * 批准过的动作已经做了，后来整个账号停用又恢复：本人在卡片、运行记录、任务列表里读到的，都要说那个动作做过了。只写
  * 「请重新交代」的话，他照做，同一封报价就发了两遍。动作可能不是停用时正等着的那一个：接着做的一轮又停在第二个批准上，
- * 或者先断开过熊宝账号，断开那一边已经把停着的活收了一部分。
+ * 或者先断开过熊宝账号，断开那一边已经把停着的活收了一部分。做过的动作是不是这张卡的，认不准时只说「前面的动作有的可能
+ * 已经做了」，请他先看看。
  *
  * 真的：数据库、审批、看板、停用、断开和恢复、任务状态。假的：动作和员工接着说的话。
  */
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import {
   configureBotLifecycle,
   resetBotLifecycleForTests,
@@ -21,6 +22,7 @@ import { approvalAction, currentApprovalContext } from "../src/approvals/types";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
+  approvalRequests,
   botTasks,
   channelAgents,
   channels,
@@ -35,6 +37,7 @@ import {
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { PRIVATE_SHARE_EFFECT } from "../src/proactive/private-share";
 import { createQuotaService } from "../src/quota/limits";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createDelivery } from "../src/tasks/delivery";
@@ -53,7 +56,7 @@ import {
 } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
-const { done, unsure } = VOIDED_ACTION_REASONS;
+const { done, maybe, unsure } = VOIDED_ACTION_REASONS;
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const queue = createWorkQueue(database);
 const board = createTaskProjector(
@@ -363,19 +366,22 @@ const routine = (who: Person, id: string, approvalId: string) =>
 
 const delivery = createDelivery(database);
 
-/** 在跟的一张卡，真的看板写的：员工在开卡的那一轮里接下它。 */
-async function followed(who: Person, title = "发报价") {
+/**
+ * 在跟的一张卡，真的看板写的：员工在开卡的那一轮里接下它。`during`：做着别的活的一轮里又接下的，和 `accept_task` 一样，卡上
+ * 不记是哪一轮开的。
+ */
+async function followed(who: Person, title = "发报价", during?: string) {
   const runRef = randomUUID();
   const id = (await board.opened({
     tenantId: who.id,
     title,
     source: "chat",
-    runRef,
+    ...(during ? {} : { runRef }),
     executorAgentId: who.bot,
     channelRef: who.thread,
   })) as string;
   await delivery.accept(who.id, id, {
-    runId: runRef,
+    runId: during ?? runRef,
     threadRef: who.thread,
     dueAt: null,
     actor: `agent:${who.bot}`,
@@ -469,10 +475,10 @@ test("C 在跟的卡，头一轮的动作早做完、早说过了，现在停在
   await who.stop();
   await who.back();
   expect(who.seen.sent).toBe(1);
-  expect((await card.face())?.why).toBe(VOIDED_REASON);
+  expect((await card.face())?.why).toBe(maybe);
 }, 30_000);
 
-test("D 同一段对话里在跟两张卡，老卡的一轮里动作做了，停用又恢复：说在老卡上，不说在新卡上", async () => {
+test("D 同一段对话里在跟两张卡，老卡的一轮里动作做了，停用又恢复：说在老卡上，新卡上只叫他先看看", async () => {
   const who = await person();
   const older = await followed(who, "发报价");
   await older.end(older.runRef);
@@ -489,11 +495,75 @@ test("D 同一段对话里在跟两张卡，老卡的一轮里动作做了，停
   expect({
     older: (await older.face())?.why,
     newer: (await newer.face())?.why,
-  }).toEqual({ older: done, newer: VOIDED_REASON });
+  }).toEqual({ older: done, newer: maybe });
 }, 30_000);
 
+test("接着做的一轮里又接下另一件活，它的动作也做了，停用又恢复：两张卡都不能只叫他重新交代", async () => {
+  const who = await person();
+  const older = await followed(who, "发报价");
+  const first = await who.ask(older.runRef, {});
+  await older.end(older.runRef);
+  await who.approve(first);
+  who.seen.busy = false;
+  let newer: typeof older | undefined;
+  let second = "";
+  await who.turn(async () => {
+    const next = await older.begin();
+    newer = await followed(who, "发合同", next);
+    second = await who.ask(next, { n: 2, cardRef: older.runRef });
+    // 两张卡的经过里，这一轮记的都是它接的那一轮，新卡上没有那个编号。
+    for (const card of [older, newer]) await card.end(next, older.runRef);
+    throw suspends(second);
+  });
+  who.seen.busy = true;
+  await who.approve(second);
+  await who.stop();
+  await who.back();
+  expect({
+    older: (await older.face())?.why,
+    newer: (await newer?.face())?.why,
+  }).toEqual({ older: done, newer: maybe });
+}, 30_000);
+
+test.each([
+  ["动作做了", maybe],
+  ["他没批准", VOIDED_REASON],
+] as const)(
+  "换了人接手的卡，原来那位员工手上%s，停用又恢复",
+  async (_, said) => {
+    const who = await person();
+    const card = await followed(who);
+    const asked = await who.ask(card.runRef, {});
+    await card.end(card.runRef);
+    if (said === maybe) await who.approve(asked);
+    else await who.own(() => store.decide(who.id, asked, "deny", "web"));
+    who.seen.busy = false;
+    await who.turn();
+    const other = `${who.bot}-2`;
+    await who.own(() =>
+      database.insert(agents).values({
+        id: other,
+        name: "小钱",
+        type: "built_in",
+        configuration: {},
+      }),
+    );
+    const moved = await delivery.reassign(who.id, card.id, {
+      agentId: other,
+      threadRef: `${who.thread}-2`,
+      actor: `user:${who.id}`,
+    });
+    expect(moved.ok).toBe(true);
+    await card.end(await card.begin());
+    await who.stop();
+    await who.back();
+    expect((await card.face())?.why).toBe(said);
+  },
+  30_000,
+);
+
 test.each(["", "，员工接着做的一轮还挂过那张卡"])(
-  "E 例行任务的动作做了，同一段对话里还在跟另一件活%s，停用又恢复：那张卡不说动作做了",
+  "E 例行任务的动作做了，同一段对话里还在跟另一件活%s，停用又恢复：那张卡不说是它的动作做了",
   async (hung) => {
     const who = await person();
     const report = await followed(who, "写周报");
@@ -510,7 +580,7 @@ test.each(["", "，员工接着做的一轮还挂过那张卡"])(
     await who.back();
     const { runs } = await who.left();
     expect(runs[0]).toEqual({ status: "skipped", why: done });
-    expect((await report.face())?.why).toBe(VOIDED_REASON);
+    expect((await report.face())?.why).toBe(maybe);
   },
   30_000,
 );
@@ -640,4 +710,56 @@ test("只断开过熊宝，卡正等着本人批准，又一轮挂上来又让�
     status: "needs_action",
     why: null,
   });
+}, 30_000);
+
+test.each(["允许过给别人看一句话", "两天前做过一个动作"])(
+  "在跟的卡，这段对话里只%s，停用又恢复：照旧请他重新交代",
+  async (what) => {
+    const who = await person();
+    const card = await followed(who);
+    const asked = await who.ask(card.runRef, {});
+    await card.end(card.runRef);
+    await who.approve(asked);
+    who.seen.busy = false;
+    await who.turn();
+    await card.end(await card.begin());
+    const before = new Date(Date.now() - 48 * 3_600_000);
+    await who.own(() =>
+      database
+        .update(approvalRequests)
+        .set(
+          what === "两天前做过一个动作"
+            ? { createdAt: before }
+            : {
+                action: sql`${approvalRequests.action} || ${{ effect: PRIVATE_SHARE_EFFECT }}::jsonb`,
+              },
+        )
+        .where(eq(approvalRequests.id, asked)),
+    );
+    await who.stop();
+    await who.back();
+    expect((await card.face())?.why).toBe(VOIDED_REASON);
+  },
+  30_000,
+);
+
+test("网页接着办的一轮没开始就作废：卡上叫他先看看，不只叫他重新交代，这一轮的次数退回", async () => {
+  const who = await person();
+  const runRef = await who.card();
+  const units = () =>
+    who.own(() =>
+      database
+        .select({ why: tasks.lastError, units: tasks.quotaUnits })
+        .from(tasks)
+        .where(eq(tasks.tenantId, who.id)),
+    );
+  expect(await units()).toEqual([{ why: null, units: 1 }]);
+  await board.finished({
+    tenantId: who.id,
+    runRef,
+    failed: true,
+    voided: "not begun",
+    voidedReason: maybe,
+  });
+  expect(await units()).toEqual([{ why: maybe, units: 0 }]);
 }, 30_000);

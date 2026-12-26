@@ -47,6 +47,7 @@ const now = sql`now()`;
 /** What a card or a run may say until what became of its action is known. */
 const SAID_LESS: readonly string[] = [
   VOIDED_REASON,
+  VOIDED_ACTION_REASONS.maybe,
   VOIDED_ACTION_REASONS.unsure,
 ];
 
@@ -487,7 +488,11 @@ export async function giveBackQuota(
         eq(tasks.tracked, false),
         or(
           inArray(tasks.status, ["running", "needs_action"]),
-          and(eq(tasks.status, "failed"), cardSays([VOIDED_REASON])),
+          and(
+            eq(tasks.status, "failed"),
+            // The second is said of a run that only went on with an earlier one, which was counted itself.
+            cardSays([VOIDED_REASON, VOIDED_ACTION_REASONS.maybe]),
+          ),
         ),
       ),
     )

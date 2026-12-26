@@ -92,6 +92,7 @@ import {
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
 import { PHONE_TASK_RUNS } from "../phone-tasks/store";
+import { PRIVATE_SHARE_EFFECT } from "../proactive/private-share";
 import { nextOccurrence, ScheduleRefusedError } from "../routines/schedule";
 import { holdCards } from "../tasks/account-cut";
 import { TASK_RUNS } from "../tasks/state";
@@ -260,6 +261,8 @@ export async function voidWaitingWork(
   for (const [card, reason] of await lastRounds(tx, userId, goingOn))
     if (!followed.has(card) || reason === VOIDED_ACTION_REASONS.unsure)
       followed.set(card, reason);
+  for (const card of await afterOtherActions(tx, userId))
+    if (!followed.has(card)) followed.set(card, VOIDED_ACTION_REASONS.maybe);
   await voidCards(
     tx,
     userId,
@@ -579,7 +582,8 @@ async function workGoingOn(tx: Transaction, userId: string): Promise<string[]> {
  * what is still being gone on with says it itself (`goingOn`).
  *
  * A turn of other work may have hung on the card, being in the same conversation: a routine's, carried on.
- * Its own ref is on no line of the card, and what it did says nothing of the card.
+ * Its own ref is on no line of the card, and what it did says nothing of the card. An external employee's
+ * is the card's all the same: a message to it in a group goes by a ref that is written on no card.
  */
 async function lastRounds(
   tx: Transaction,
@@ -602,7 +606,8 @@ async function lastRounds(
         select line.detail->>'runId' as run from ${taskEvents} line
         where line.tenant_id = card.tenant_id and line.task_id = card.id
           and line.kind in ('run_ended', 'run_failed') and line.detail->>'runId' is not null
-          and (line.detail->>'workRef' is null or ${its("card", sql`line.detail->>'workRef'`)})
+          and (line.detail->>'workRef' is null or ${its("card", sql`line.detail->>'workRef'`)}
+            or starts_with(line.detail->>'runId', 'acp-'))
         order by line.created_at desc limit 1) line on true
       where card.tenant_id = ${userId} and card.tracked and card.status in ('running', 'needs_action')),
     chain as (
@@ -646,6 +651,56 @@ async function lastRounds(
       )
         said.set(card, reason);
   return said;
+}
+
+/**
+ * The followed cards in whose conversation an action was begun since the work came up, or before they went
+ * to somebody else. Not every way a round comes to its card is written down (an answer typed in the open
+ * conversation, a second piece of work taken on in one turn), so one of these, with nothing better known
+ * of it, is never to say only "ask for it again".
+ */
+async function afterOtherActions(
+  tx: Transaction,
+  userId: string,
+): Promise<string[]> {
+  const thread = sql`${approvalRequests.action}->>'threadId'`;
+  const cards = await tx
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(
+      and(
+        eq(tasks.tenantId, userId),
+        eq(tasks.tracked, true),
+        inArray(tasks.status, ["running", "needs_action"]),
+        exists(
+          tx
+            .select({ one: sql`1` })
+            .from(approvalRequests)
+            .where(
+              and(
+                eq(approvalRequests.ownerUserId, userId),
+                // The turn a card is taken on in may have begun, and acted, before the card was there.
+                gt(
+                  approvalRequests.createdAt,
+                  sql`${tasks.createdAt} - interval '1 day'`,
+                ),
+                or(
+                  isNotNull(approvalRequests.consumedAt),
+                  eq(approvalRequests.decision, "handled"),
+                ),
+                // Leave to show something does nothing by itself (`actionBecame`).
+                sql`${approvalRequests.action}->>'effect' is distinct from ${PRIVATE_SHARE_EFFECT}`,
+                or(
+                  sql`${thread} = ${tasks.threadRef}`,
+                  sql`${thread} in (select moved.detail->>'previousThreadRef' from task_events moved
+                    where moved.tenant_id = ${userId} and moved.task_id = ${tasks.id} and moved.kind = 'reassigned')`,
+                ),
+              ),
+            ),
+        ),
+      ),
+    );
+  return cards.map(({ id }) => id);
 }
 
 /**

@@ -40,7 +40,7 @@ import { createDelivery } from "../src/tasks/delivery";
 import { accessLost } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { withSignInFrame } from "../src/tenant/sign-in-frame";
-import { VOIDED_ACTION_REASONS, VOIDED_REASON } from "../src/tenant/voided";
+import { VOIDED_ACTION_REASONS } from "../src/tenant/voided";
 import { oneAtATime } from "../src/threads/one-at-a-time";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { createWorkQueue } from "../src/work/queue";
@@ -65,7 +65,7 @@ import {
 beforeAll(setUp);
 afterAll(tearDown);
 
-const { done, unsure } = VOIDED_ACTION_REASONS;
+const { done, maybe, unsure } = VOIDED_ACTION_REASONS;
 const queue = createWorkQueue(database);
 const delivery = createDelivery(database);
 const questions = createApprovalQuestions(database, async () => {}, board);
@@ -364,11 +364,17 @@ async function carriedOn(
         accessLost: (userId) => accessLost(database, userId),
       }),
     );
-  const reply = () =>
+  const reply = (how = {}) =>
     own(async () => {
       const [question] = await questions.list(id);
-      await questions.respond(id, question?.id as string, "发给老王");
+      return questions.respond(id, question?.id as string, "发给老王", how);
     });
+  /** 对话里他说的一句，员工答完了，挂在在跟的卡上。 */
+  const answersHere = async () => {
+    const runId = randomUUID();
+    expect(await delivery.attachRun(id, card, runId)).toBe(true);
+    await delivery.runEnded(id, card, { runId, failed: false });
+  };
 
   await answer("allow_once");
   await settle();
@@ -383,6 +389,7 @@ async function carriedOn(
     wants,
     sent: () => sent,
     reply,
+    answersHere,
     heard,
     /** 从这时起对话正忙着：批准的动作照做，员工过一会儿才接着说。 */
     busy() {
@@ -451,7 +458,7 @@ test("动作做了，员工接着做，又问他一句话，他答了，还没�
 }, 30_000);
 
 test.each([...STOPS])(
-  "动作做了，员工接着做，%s，他一直没理，后来的一轮又停在另一个没批准的动作上，停用又恢复：卡上不说动作做过了",
+  "动作做了，员工接着做，%s，他一直没理，后来的一轮又停在另一个没批准的动作上，停用又恢复：卡上只叫他先看看，不说是等他决定的那个动作",
   async (stops) => {
     const w = await world();
     const work = await carriedOn(w, stops);
@@ -460,13 +467,13 @@ test.each([...STOPS])(
     await w.back();
     expect({ sent: work.sent(), card: await work.face() }).toEqual({
       sent: 1,
-      card: { status: "running", why: VOIDED_REASON, pending: null },
+      card: { status: "running", why: maybe, pending: null },
     });
   },
   30_000,
 );
 
-test("动作做了，员工又问他一句话，他答了，接着做的那一轮没跑成；后来又停在另一个没批准的动作上，停用又恢复：卡上不说动作做过了", async () => {
+test("动作做了，员工又问他一句话，他答了，接着做的那一轮没跑成；后来又停在另一个没批准的动作上，停用又恢复：卡上只叫他先看看，不说是等他决定的那个动作", async () => {
   const w = await world();
   const work = await carriedOn(w, ASKS);
   await work.reply();
@@ -476,7 +483,20 @@ test("动作做了，员工又问他一句话，他答了，接着做的那一�
   await work.wants(3);
   await w.ban();
   await w.back();
-  expect((await work.face())?.why).toBe(VOIDED_REASON);
+  expect((await work.face())?.why).toBe(maybe);
+}, 30_000);
+
+test("动作做了，员工又问他一句话，他在打开的对话里当场答了，停用又恢复：卡上不能只叫他重新交代", async () => {
+  const w = await world();
+  const work = await carriedOn(w, ASKS);
+  // 答的话就是对话的下一轮，不排队，也不记它接的是哪一轮。
+  expect(await work.reply({ inConversation: true })).toHaveProperty(
+    "continueHere",
+  );
+  await work.answersHere();
+  await w.ban();
+  await w.back();
+  expect((await work.face())?.why).toBe(maybe);
 }, 30_000);
 
 test("头一个动作没确认做成，员工接着做，第二个批准了、做了，还没往下说时停用又恢复：卡上先叫他看看头一个有没有生效", async () => {

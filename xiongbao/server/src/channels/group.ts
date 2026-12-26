@@ -1715,11 +1715,15 @@ export function createGroupConversations(deps: {
     | { status: "pending"; details: Record<string, unknown> }
   > {
     if (!deps.privateShare) return { status: "allowed" };
-    // Files without a word are asked about by their names: what is allowed once is those, and no others.
-    const files = input.text
-      ? []
-      : (input.files ?? []).flatMap(({ value }) => value.files);
-    const content = input.text || files.map(({ path }) => path).join("\n");
+    // What is allowed once is these files, and no others. Without a word they are asked about by name.
+    const files = (input.files ?? []).flatMap(({ value }) => value.files);
+    const names = files.map(({ path }) => path);
+    const content =
+      input.text ||
+      [
+        ...(names.length > 1 ? [`共 ${names.length} 个文件：`] : []),
+        ...names,
+      ].join("\n");
     // Nothing said and nothing listed has nothing of the owner's to hold back; files are held either way.
     if (!content) return { status: "allowed" };
     const recipients = await deps.store.members(input.channelId);
@@ -1744,7 +1748,10 @@ export function createGroupConversations(deps: {
         label: "this group conversation",
       },
       content,
-      versions: files.flatMap(({ sha256 }) => sha256 ?? []),
+      versions: files.map(
+        ({ path, sha256, bytes, modifiedMs }) =>
+          `${path}\n${sha256 ?? `${bytes}:${modifiedMs}`}`,
+      ),
       origin: { kind: "unknown" },
       continuation,
     });

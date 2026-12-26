@@ -36,6 +36,7 @@ import {
   localRunPlan,
   takeLocalRunTicket,
 } from "../approvals/continuation-target-local";
+import { continuesTurn } from "../computer/turn-artifacts";
 import type { Database } from "../db/client";
 import { loggable } from "../db/query-failure";
 import {
@@ -75,7 +76,7 @@ import {
   signInGone,
   stoppedInQueue,
 } from "../tenant/sign-in-frame";
-import { VOIDED_UNSTARTED } from "../tenant/voided";
+import { VOIDED_GOING_ON, VOIDED_UNSTARTED } from "../tenant/voided";
 import { workingRow, workingSince } from "../tenant/working-since";
 import { runErrorCode } from "../wire-codes";
 import {
@@ -478,6 +479,10 @@ function endsWhenGivenUp(agent: AbstractAgent, givenUp: Promise<void>): void {
     ]);
   };
 }
+
+/** What the conversation says where a turn from the page was void before it began. */
+const voidedWords = ({ messages }: AgentRunnerRunRequest["input"]): string =>
+  continuesTurn(messages) ? VOIDED_GOING_ON : VOIDED_UNSTARTED;
 
 /**
  * For a turn that is to end before it begins: the runtime closes it like any stopped one, with what the
@@ -1225,7 +1230,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           // What a person has just sent from the page is kept nowhere else: it is closed like one they
           // stopped themselves (`neverRuns`), with why nothing came of it.
           arriving.stopped ??= stoppingForLostAccess;
-          arriving.told = VOIDED_UNSTARTED;
+          arriving.told = voidedWords(request.input);
           const cutSince = async () => true;
           return { followed: null, receiptAsked: false, cutSince };
         }
@@ -1823,6 +1828,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               ? {
                   failed: true,
                   voided: arriving.told ? ("not begun" as const) : "begun",
+                  ...(arriving.told === VOIDED_GOING_ON
+                    ? { voidedReason: VOIDED_GOING_ON }
+                    : {}),
                 }
               : { ...end, deliverableRef }),
             // A card the person's denial ended stays failed (`carryOnRunnerCard`), and so does a failed one
@@ -2032,7 +2040,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         arriving.asksAnew &&
         (await accessLost(this.database, tenant, since).catch(() => false))
       )
-        arriving.told = VOIDED_UNSTARTED;
+        arriving.told = voidedWords(request.input);
     };
     const before: Promise<unknown> | undefined = card ?? attached;
     const turn = before
