@@ -32,6 +32,7 @@ afterAll(async () => {
   configureConsentGate(undefined);
   await clearWaitingWork(database, closed);
   await clearWaitingWork(database, reading);
+  await database.$client.end({ timeout: 5 });
 });
 
 /** 能领到谁的活，领到的马上放回去。 */
