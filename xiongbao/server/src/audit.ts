@@ -1,5 +1,5 @@
 import { currentApprovalContext } from "@xiongbao/toolkit/continuation";
-import type { AuditInitiator } from "@xiongbao/toolkit/initiator";
+import type { AuditInitiator, Resumed } from "@xiongbao/toolkit/initiator";
 import {
   and,
   desc,
@@ -941,6 +941,18 @@ export const PERSON_INITIATOR: AuditInitiator = { kind: "person" };
 
 /** The deployment acting as itself: at start-up, or refusing a caller it could not identify. */
 export const DEPLOYMENT_INITIATOR: AuditInitiator = { kind: "deployment" };
+
+/**
+ * The initiator of a turn that is carried on: the one it had, and how its person came back to it. Nothing
+ * where nobody did, as when the time they were given ran out or they said no.
+ */
+export function carriedOnBy(
+  source: AuditInitiator | undefined,
+  resumed: Resumed | undefined,
+): AuditInitiator {
+  const { resumed: _earlier, ...initiator } = source ?? PERSON_INITIATOR;
+  return { ...initiator, ...(resumed ? { resumed } : {}) } as AuditInitiator;
+}
 
 /**
  * The initiator a hop from `fromBotId` runs under.

@@ -252,7 +252,7 @@ export function responsibilityTools(options: {
         const repeats = action === "complete" ? await repeatsInRun(id) : null;
         if (repeats) throw new ResponsibilityRefusedError(repeats);
         return store.transition(ownerUserId, id, status, {
-          byItself: inGoalRun || inTurnOfItsOwn(),
+          byItself: inTurnOfItsOwn(),
         });
       }),
     );

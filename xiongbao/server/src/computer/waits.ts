@@ -216,7 +216,8 @@ export type WaitGateway = Pick<ComputerGateway, "control" | "snapshot">;
 
 export type Reading =
   | { open: true }
-  | { open: false; result: Record<string, unknown> };
+  /** `handedBackAt`: when the person was done, where they did it and the computer says when. */
+  | { open: false; result: Record<string, unknown>; handedBackAt?: string };
 
 /**
  * What the Bot is told when the person hands control back after doing what it asked. The same words the
@@ -264,6 +265,7 @@ export async function readHandoff(
         ...snapshot,
         requestId: request.id,
       },
+      ...(current.finishedAt ? { handedBackAt: current.finishedAt } : {}),
     };
   }
   return {
@@ -368,7 +370,11 @@ export async function waitForPerson(options: {
 export function createComputerWaitSweep(deps: {
   store: ComputerWaitStore;
   gateway: WaitGateway & Pick<ComputerGateway, "seatFor">;
-  resume: (wait: ComputerWaitRecord, content: string) => Promise<void>;
+  resume: (
+    wait: ComputerWaitRecord,
+    content: string,
+    handedBackAt?: string,
+  ) => Promise<void>;
   /** How many due waits one tick looks at. */
   batch?: number;
   log?: (line: Record<string, unknown>) => void;
@@ -409,11 +415,11 @@ export function createComputerWaitSweep(deps: {
             // ended in the meantime, and its person told that it does not go on. So it is asked again then.
             const ended = async () => !(await deps.store.held(wait.id));
             if (await ended()) return;
-            const { result } = reading;
+            const { result, handedBackAt } = reading;
             await withWorkSignIn(
               wait.ownerUserId,
               "unknown",
-              () => deps.resume(wait, JSON.stringify(result)),
+              () => deps.resume(wait, JSON.stringify(result), handedBackAt),
               ended,
             );
             await deps.store.finish(wait.id);

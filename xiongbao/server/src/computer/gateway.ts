@@ -2104,7 +2104,10 @@ export function createComputerGateway(
     const from = askedFrom.getStore();
     const threadId = from?.threadId ?? continuation?.threadId;
     const runId = from ? from.runId : continuation?.runId;
-    const by = arrangementOf(actor.initiator ?? continuation?.initiator);
+    const initiator = actor.initiator ?? continuation?.initiator;
+    const by = arrangementOf(initiator);
+    // The step approved, or its turn gone on with: the person's last word on it.
+    const wanted = decidedAt?.toISOString() ?? initiator?.resumed?.at;
     const origin = threadId
       ? {
           botId: seat.botId,
@@ -2115,7 +2118,7 @@ export function createComputerGateway(
             : {}),
           ...(runId ? { runId } : {}),
           ...(by ? { by } : {}),
-          ...(decidedAt ? { decidedAt: decidedAt.toISOString() } : {}),
+          ...(wanted ? { decidedAt: wanted } : {}),
         }
       : undefined;
     let result: T;

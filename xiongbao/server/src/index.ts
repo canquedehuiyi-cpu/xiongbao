@@ -4658,7 +4658,7 @@ await startupLifecycle.run(async (startup) => {
     const computerWaitSweep = createComputerWaitSweep({
       store: computerWaitStore,
       gateway: computerGateway,
-      resume: (wait, content) =>
+      resume: (wait, content, handedBackAt) =>
         resumeWait({
           key: "waitId",
           id: wait.id,
@@ -4666,6 +4666,7 @@ await startupLifecycle.run(async (startup) => {
           botId: wait.botId,
           continuation: wait.continuation as Record<string, unknown>,
           content,
+          ...(handedBackAt ? { cameBackAt: handedBackAt } : {}),
           messageId: (snapshot) =>
             `computer-wait-result:${wait.id}:${snapshot.toolCallId}`,
         }),
@@ -4999,16 +5000,12 @@ await startupLifecycle.run(async (startup) => {
   const responsibilityAnswerTurn = ({
     responsibility,
     responsibilityRunId,
+    initiator,
   }: {
     responsibility: Responsibility;
     responsibilityRunId: string | undefined;
+    initiator: AuditInitiator;
   }) => {
-    // A goal on trial stays on trial when a person answers its question: read off the goal now.
-    const initiator: AuditInitiator = {
-      kind: "responsibility",
-      id: responsibility.id,
-      ...(responsibility.trial ? { trial: true as const } : {}),
-    };
     const tools = responsibilityTools({
       store: responsibilityStore,
       engine: responsibilityEngine,

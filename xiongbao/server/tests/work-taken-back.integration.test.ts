@@ -20,7 +20,7 @@ import {
   type ApprovalContinuation,
   withApprovalContext,
 } from "../src/approvals/types";
-import { handoffInitiator } from "../src/audit";
+import { carriedOnBy, handoffInitiator } from "../src/audit";
 import { automationFiringInitiator } from "../src/automations/initiator";
 import { createAutomationStore } from "../src/automations/store";
 import { createChannelStore } from "../src/channels/routes";
@@ -64,7 +64,11 @@ import { responsibilityTools } from "../src/responsibilities/tools";
 import { createRoutineStore } from "../src/routines/store";
 import { createDelivery } from "../src/tasks/delivery";
 import { runAsTenant } from "../src/tenant/context";
-import { CALLED_OFF, type CalledOff } from "../src/threads/called-off";
+import {
+  CALLED_OFF,
+  type CalledOff,
+  momentAgo,
+} from "../src/threads/called-off";
 import { createLocalThreadPlatform } from "../src/threads/local-platform";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -742,12 +746,7 @@ for (const [what, { given, off }] of Object.entries(TOOLS)) {
     const here = await world(`own-${Object.keys(TOOLS).indexOf(what)}`);
     const { id, by } = await given(here);
     await here.asks("echo own", { by });
-    // Its own run calls the tool directly: that run is all there is to tell it by.
-    await here.as(() =>
-      what.endsWith("own run")
-        ? off(here, id)
-        : inTurnOf(by, () => off(here, id)),
-    );
+    await here.as(() => inTurnOf(by, () => off(here, id)));
     await settle(5);
     const { botId, threadId } = here.beside;
     await here.asks("echo handed-off", {
@@ -760,29 +759,68 @@ for (const [what, { given, off }] of Object.entries(TOOLS)) {
     expect(here.ran.toSorted()).toEqual(["echo handed-off", "echo own"]);
   });
 
-  if (!what.endsWith("own run"))
-    test(`${what}: done because its person says so in the conversation, it takes back what waited`, async () => {
-      const here = await world(`told-${Object.keys(TOOLS).indexOf(what)}`);
+  for (const [where, told] of Object.entries({
+    "in the conversation": (): AuditInitiator => ({ kind: "person" }),
+    "in answer to what its last turn had asked": (by: AuditInitiator) =>
+      carriedOnBy(by, { said: true }),
+  }))
+    test(`${what}: done because its person says so ${where}, it takes back what waited`, async () => {
+      const here = await world(
+        `told-${where.length}-${Object.keys(TOOLS).indexOf(what)}`,
+      );
       const { id, by } = await given(here);
       await here.asks("echo own", { by });
-      await here.as(() => inTurnOf({ kind: "person" }, () => off(here, id)));
+      await here.as(() => inTurnOf(told(by), () => off(here, id)));
       here.comesOnline();
       await poll(async () => (await queue.pending(here.target)) === 0);
       expect(here.ran).toEqual([]);
     });
 }
 
-for (const [what, { given, turns }] of Object.entries(SWITCHED))
-  test(`a ${what} switched off, and its person answers what its last turn had asked them: what that turn goes on to do is done`, async () => {
-    const here = await world(`answered-${what}`);
+/*
+ * A turn that had waited for its person goes on in one that begins later: after they came back to it, or
+ * after the time they were given ran out, and then only once the conversation is free.
+ */
+for (const [what, { why, given, turns }] of Object.entries(SWITCHED))
+  test(`a ${what} switched off while a turn of it waited for its person: what that goes on to do is done only if they came back to it afterwards`, async () => {
+    const here = await world(`goes-on-${what}`);
     const { id, by } = await given(here);
+    const now = () => here.as(() => momentAgo(database, 0));
+    const goesOn = async (
+      command: string,
+      resumed?: AuditInitiator["resumed"],
+    ) =>
+      outcome(
+        here.asks(command, {
+          by: carriedOnBy(by, resumed),
+          runId: await here.turn(),
+        }),
+      );
+    const before = await now();
     await here.as(() => turns(here, id, false));
-    await settle(5);
-    // The turn an answer starts has the initiator of the one that asked (`approvals/questions.ts`).
-    await here.asks("echo answered", { by, runId: await here.turn() });
+    const after = await now();
+    expect(await goesOn("echo nobody-came")).toBe(notDone(why));
+    expect(await goesOn("echo before", { at: before })).toBe(notDone(why));
+    expect(await goesOn("echo after", { at: after })).toBe("queued");
     here.comesOnline();
     await poll(() => here.ran.length > 0);
-    expect(here.ran).toEqual(["echo answered"]);
+    expect(here.ran).toEqual(["echo after"]);
+  });
+
+for (const way of ["stop", "later", "pause"] as const)
+  test(`the person answers, and then says ${way} before the turn that goes on finds its conversation free: its step is not left waiting`, async () => {
+    const here = await world(`then-${way}`);
+    const at = await here.as(() => momentAgo(database, 0));
+    await here.back[way]();
+    const by = carriedOnBy({ kind: "person" }, { at, said: true });
+    expect(
+      await outcome(
+        here.asks("echo answered", { by, runId: await here.turn() }),
+      ),
+    ).toBe(notDone(TAKEN[way]));
+    here.comesOnline();
+    await settle(50);
+    expect(here.ran).toEqual([]);
   });
 
 for (const [what, { why, given, turns }] of Object.entries(SWITCHED)) {

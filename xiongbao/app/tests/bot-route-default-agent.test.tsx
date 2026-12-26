@@ -2,8 +2,8 @@ import "./bot-route-default-agent.fixture";
 
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import {
-  CopilotKitContext,
-  type CopilotKitContextValue,
+  CopilotKitContext as ChatRuntimeContext,
+  type CopilotKitContextValue as ChatRuntimeValue,
 } from "@copilotkit/react-core/v2/context";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -159,7 +159,7 @@ const runtime = {
     stopAgent: ({ agent }: { agent: { agentId: string } }) =>
       stoppedAgents.push(agent.agentId),
   },
-} as unknown as CopilotKitContextValue;
+} as unknown as ChatRuntimeValue;
 
 function renderBot(queryClient: QueryClient, initialEntry = "/bot") {
   const router = createRouter({
@@ -167,11 +167,11 @@ function renderBot(queryClient: QueryClient, initialEntry = "/bot") {
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
   });
   return render(
-    <CopilotKitContext.Provider value={runtime}>
+    <ChatRuntimeContext.Provider value={runtime}>
       <QueryClientProvider client={queryClient}>
         <RouterProvider router={router} />
       </QueryClientProvider>
-    </CopilotKitContext.Provider>,
+    </ChatRuntimeContext.Provider>,
   );
 }
 

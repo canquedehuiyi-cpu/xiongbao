@@ -37,9 +37,11 @@ export function isUnattended(mode: RunMode | undefined): boolean {
 }
 
 /**
- * Whether the tool being called is an employee's own doing: its turn is one nobody is watching. What it
- * switches off then is its own decision, not the person taking back what they had asked for
- * (`threads/called-off.ts`).
+ * Whether the tool being called is an employee's own doing: its turn is one nobody is watching, and not
+ * one that goes on because the person has just told it something. What it switches off then is its own
+ * decision, not the person taking back what they had asked for (`threads/called-off.ts`).
  */
-export const inTurnOfItsOwn = () =>
-  isUnattended(runModeOf(currentApprovalContext()?.initiator));
+export function inTurnOfItsOwn(): boolean {
+  const initiator = currentApprovalContext()?.initiator;
+  return isUnattended(runModeOf(initiator)) && !initiator?.resumed?.said;
+}
