@@ -8,7 +8,9 @@
  * person: the id the directory gave them there (`externalId`) is the id the sign-in carries.
  *
  * That id means something only from the sign-in that belongs to the directory. Another company's
- * provider can put any value in it, so its word is never taken: see `isTheirs`.
+ * provider can put any value in it, so its word is never taken, and which sign-in it is has to be said
+ * (`SCIM_SIGN_IN_PROVIDER`). It is not guessed, not even with one sign-in here: providers are added and
+ * removed while people work, and the one left over may be somebody else's.
  *
  * An address the directory manages opens nothing by itself, whoever vouches for it, and makes no
  * second person either. Everybody the directory does not know signs in as they always have.
@@ -71,7 +73,7 @@ export function oidcPersonId(
 export function createDirectorySignIn(options: {
   /** The SCIM connection this deployment has (`SCIM_CONNECTION_ID`). */
   connectionId: string;
-  /** `SCIM_SIGN_IN_PROVIDER`: which sign-in is the directory's, for a deployment with several. */
+  /** `SCIM_SIGN_IN_PROVIDER`: which sign-in is the directory's. Without it nobody is matched. */
   signInProvider: string | undefined;
   /** The sign-ins set in the environment that are one company's own: Okta, single-tenant Microsoft. */
   companyProviders: readonly string[];
@@ -83,40 +85,18 @@ export function createDirectorySignIn(options: {
 }) {
   const { connectionId, signInProvider } = options;
 
-  /**
-   * Is this arrival's provider the one the directory's people sign in with?
-   *
-   * It is when it is the only company sign-in there is, or when the deployment named it. With several
-   * and none named there is no telling, so nobody is matched rather than somebody by a guess. Answers
-   * why not, for the trail.
-   */
-  async function isTheirs(
-    arrival: DirectoryArrival,
-    database: DBTransactionAdapter,
-  ): Promise<true | string> {
-    const registered = await database.findMany<{ providerId: string }>({
-      model: "ssoProvider",
-      select: ["providerId"],
-      ...(signInProvider
-        ? { where: [{ field: "providerId", value: signInProvider }] }
-        : {}),
-    });
-    const all = [
-      ...options.companyProviders.map((id) => ({ via: "oauth", id })),
-      ...registered.map((row) => ({ via: "registered", id: row.providerId })),
-    ];
-    const theirs = signInProvider
-      ? all.filter(({ id }) => id === signInProvider)
-      : all;
-    const [only, another] = theirs;
-    if (!only)
-      return signInProvider
-        ? `SCIM_SIGN_IN_PROVIDER names ${signInProvider}, which is no company sign-in here`
-        : "this deployment has no company sign-in for the directory's people";
-    if (another)
-      return "several company sign-ins could be the directory's; set SCIM_SIGN_IN_PROVIDER to the one that is";
-    if (only.via !== arrival.via || only.id !== arrival.providerId)
-      return `the directory's people sign in with ${only.id}`;
+  /** An environment sign-in's id is never a registered provider's too: Better Auth reserves it. */
+  const theirKind =
+    signInProvider && options.companyProviders.includes(signInProvider)
+      ? "oauth"
+      : "registered";
+
+  /** Is this arrival's provider the one the directory's people sign in with? If not, why, for the trail. */
+  function isTheirs(arrival: DirectoryArrival): true | string {
+    if (!signInProvider)
+      return "SCIM_SIGN_IN_PROVIDER does not say which company sign-in is the directory's";
+    if (arrival.via !== theirKind || arrival.providerId !== signInProvider)
+      return `SCIM_SIGN_IN_PROVIDER is ${signInProvider}, and this is not that company's own sign-in`;
     return true;
   }
 
@@ -125,6 +105,31 @@ export function createDirectorySignIn(options: {
     arrival.personId?.trim() && !arrival.personId.includes("@")
       ? arrival.personId
       : undefined;
+
+  /**
+   * What the directory says of the person with this very id. Asked to turn somebody away, never to let
+   * them in, so an id that is an address counts here.
+   */
+  async function standing(
+    arrival: DirectoryArrival,
+    database: DBTransactionAdapter,
+  ): Promise<"active" | "inactive" | "deleted" | undefined> {
+    if (!arrival.personId?.trim()) return undefined;
+    const where = [
+      { field: "connectionId", value: connectionId },
+      { field: "externalId", value: arrival.personId },
+    ];
+    const listed = await database.findOne<{ active: boolean }>({
+      model: "scimUser",
+      where,
+    });
+    if (listed) return listed.active ? "active" : "inactive";
+    const deleted = await database.findOne({
+      model: "scimIdentityTombstone",
+      where,
+    });
+    return deleted ? "deleted" : undefined;
+  }
 
   /** The person here whose address, or name in the directory, this is, when the directory made them. */
   async function managedAt(
@@ -172,8 +177,7 @@ export function createDirectorySignIn(options: {
     database: DBTransactionAdapter,
   ): Promise<string | undefined> {
     const externalId = usableId(arrival);
-    if (!externalId || (await isTheirs(arrival, database)) !== true)
-      return undefined;
+    if (!externalId || isTheirs(arrival) !== true) return undefined;
     const link = await acquireActiveSCIMUserLink(
       { connectionId, externalId },
       { database },
@@ -181,48 +185,64 @@ export function createDirectorySignIn(options: {
     return link?.userId;
   }
 
+  const inactive: DirectoryRefusal = {
+    code: "directory_person_inactive",
+    message: DIRECTORY_INACTIVE_MESSAGE,
+    reason: "the directory has deactivated or deleted this person",
+  };
+
   /**
    * Why this sign-in may neither join an account nor make one, or undefined when the directory has no
    * say in it. For one that no account is on file for and `personOf` did not match.
+   *
+   * Both the id and the address are asked about. By the address alone, somebody the directory stopped,
+   * or could not be matched at this moment, would become somebody new here by arriving with another.
    */
   async function refusal(
     arrival: DirectoryArrival,
     database: DBTransactionAdapter,
   ): Promise<DirectoryRefusal | undefined> {
-    const externalId = usableId(arrival);
-    const theirs = await isTheirs(arrival, database);
-    if (externalId && theirs === true) {
-      const where = [
-        { field: "connectionId", value: connectionId },
-        { field: "externalId", value: externalId },
-      ];
-      const stopped =
-        (await database.findOne({
-          model: "scimUser",
-          where: [...where, { field: "active", value: false }],
-        })) ??
-        (await database.findOne({ model: "scimIdentityTombstone", where }));
-      // At whatever address they arrive: a new one there must not make them somebody new here.
-      if (stopped)
-        return {
-          code: "directory_person_inactive",
-          message: DIRECTORY_INACTIVE_MESSAGE,
-          reason: "the directory has deactivated or deleted this person",
-        };
-    }
-    if (!arrival.email || !(await managedAt(arrival.email, database)))
+    const theirs = isTheirs(arrival);
+    const mayBeTheirs = signInProvider
+      ? theirs === true
+      : arrival.via === "registered" ||
+        options.companyProviders.includes(arrival.providerId);
+    const known = mayBeTheirs ? await standing(arrival, database) : undefined;
+    if (known === "inactive" || known === "deleted") return inactive;
+    if (
+      !known &&
+      !(arrival.email && (await managedAt(arrival.email, database)))
+    )
       return undefined;
     const why =
       theirs !== true
         ? theirs
-        : externalId
-          ? "its id for them is not the externalId the directory sent"
-          : "it names them by an address, which is not an id";
+        : known
+          ? usableId(arrival)
+            ? "the directory was changing them at that moment, or its connection is closed"
+            : "it names them by an address, which is not an id"
+          : "its id for them is not the externalId the directory sent";
     return {
       code: "directory_person_not_matched",
       message: DIRECTORY_UNMATCHED_MESSAGE,
-      reason: `the directory manages this address, and the sign-in did not prove it is that person: ${why}`,
+      reason: `the directory manages this person, and the sign-in did not prove it is them: ${why}`,
     };
+  }
+
+  /**
+   * Why somebody with an account on file may not use it: the directory has them deactivated. By their
+   * id, because the deny list is by address, and the directory can change that, or know them here
+   * under another one than they first signed in with. Somebody deleted there is on the deny list and
+   * no longer the directory's to stop: an administrator may let them back in.
+   */
+  async function stopped(
+    arrival: DirectoryArrival,
+    database: DBTransactionAdapter,
+  ): Promise<DirectoryRefusal | undefined> {
+    return isTheirs(arrival) === true &&
+      (await standing(arrival, database)) === "inactive"
+      ? inactive
+      : undefined;
   }
 
   /**
@@ -241,15 +261,6 @@ export function createDirectorySignIn(options: {
         { field: "accountId", value: accountId },
       ],
     });
-    if (known) {
-      if (known.providerId !== input.providerId)
-        await database.update({
-          model: "account",
-          where: [{ field: "id", value: known.id }],
-          update: { providerId: input.providerId },
-        });
-      return { action: "continue" };
-    }
     const arrival: DirectoryArrival = {
       via: "registered",
       providerId: input.providerId,
@@ -259,15 +270,32 @@ export function createDirectorySignIn(options: {
           ? oidcPersonId(issuer, input.verifiedIdTokenClaims)
           : accountId,
     };
+    const refuse = async (refused: DirectoryRefusal) => {
+      await options.onRefused(arrival, refused);
+      return {
+        action: "reject",
+        code: refused.code,
+        message: refused.message,
+      } as const;
+    };
+    if (known) {
+      const refused = await stopped(arrival, database);
+      if (refused) return refuse(refused);
+      if (known.providerId !== input.providerId)
+        await database.update({
+          model: "account",
+          where: [{ field: "id", value: known.id }],
+          update: { providerId: input.providerId },
+        });
+      return { action: "continue" };
+    }
     const userId = await personOf(arrival, database);
     if (userId) return { action: "link", userId, profile: "preserve" };
     const refused = await refusal(arrival, database);
-    if (!refused) return { action: "continue" };
-    await options.onRefused(arrival, refused);
-    return { action: "reject", code: refused.code, message: refused.message };
+    return refused ? refuse(refused) : { action: "continue" };
   };
 
-  return { personOf, refusal, resolveUser };
+  return { personOf, refusal, stopped, resolveUser };
 }
 
 export type DirectorySignIn = ReturnType<typeof createDirectorySignIn>;

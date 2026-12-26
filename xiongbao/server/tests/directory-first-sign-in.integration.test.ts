@@ -20,6 +20,7 @@ import {
   TENANT,
   useDirectoryDeployments,
   usersAt,
+  whileWritesFail,
 } from "./support/directory-deployment";
 import { test } from "./support/platform-frame";
 
@@ -32,7 +33,7 @@ useDirectoryDeployments();
 describe("a company sign-in an administrator registered", () => {
   test("lets somebody nobody has seen in, with and without a directory", async () => {
     for (const scim of [false, true]) {
-      const app = deployment({ scim });
+      const app = deployment({ scim, signInProvider: "acme" });
       await app.registers(acme, "acme");
       const who = person("anybody");
       const first = await app.sso("acme", acme, claimsOf(who));
@@ -44,7 +45,7 @@ describe("a company sign-in an administrator registered", () => {
   });
 
   test("lets in by SAML", async () => {
-    const app = deployment();
+    const app = deployment({ signInProvider: "acme-saml" });
     await app.registersSaml("acme-saml");
     const who = person("anybody");
     const first = await app.samlSignIn("acme-saml", {
@@ -58,7 +59,7 @@ describe("a company sign-in an administrator registered", () => {
 
 describe("somebody the directory created", () => {
   test("signs in as the person the directory made, with the groups it gave them", async () => {
-    const app = deployment();
+    const app = deployment({ signInProvider: "acme" });
     await app.registers(acme, "acme");
     const who = person();
     const made = await app.directoryCreates({
@@ -83,7 +84,7 @@ describe("somebody the directory created", () => {
   });
 
   test("signs in by SAML when the NameID is the directory's id", async () => {
-    const app = deployment();
+    const app = deployment({ signInProvider: "acme-saml" });
     await app.registersSaml("acme-saml");
     const who = person();
     const made = await app.directoryCreates({
@@ -96,7 +97,7 @@ describe("somebody the directory created", () => {
   });
 
   test("signs in with a registered Entra by its object id, which is not the token's subject", async () => {
-    const app = deployment();
+    const app = deployment({ signInProvider: "entra" });
     await app.registers(entra, "entra");
     const who = person();
     const made = await app.directoryCreates({
@@ -118,7 +119,7 @@ describe("somebody the directory created", () => {
   });
 
   test("an `oid` from anybody but Entra is not the directory's id", async () => {
-    const app = deployment();
+    const app = deployment({ signInProvider: "acme" });
     await app.registers(acme, "acme");
     const who = person();
     const made = await app.directoryCreates({
@@ -136,7 +137,7 @@ describe("somebody the directory created", () => {
   });
 
   test("signs in with Okta set in the environment", async () => {
-    const app = deployment({ okta: true });
+    const app = deployment({ okta: true, signInProvider: "okta" });
     const who = person();
     const made = await app.directoryCreates({
       email: who.email,
@@ -150,8 +151,20 @@ describe("somebody the directory created", () => {
     expect(await app.social("okta", okta, claimsOf(who))).toEqual(arrived);
   });
 
+  test("signs in with an Okta whose ID token says no more than who they are", async () => {
+    const app = deployment({ okta: true, signInProvider: "okta" });
+    const who = person();
+    const made = await app.directoryCreates({
+      email: who.email,
+      externalId: who.id,
+    });
+    expect(
+      await app.social("okta", okta, claimsOf(who), { sub: who.id }),
+    ).toEqual({ userId: made.userId, error: null });
+  });
+
   test("signs in with Microsoft limited to the company's own tenant", async () => {
-    const app = deployment({ microsoft: TENANT });
+    const app = deployment({ microsoft: TENANT, signInProvider: "microsoft" });
     const who = person();
     const made = await app.directoryCreates({
       email: who.email,
@@ -188,14 +201,14 @@ describe("somebody the directory created", () => {
       email_verified: true,
       name: "Newcomer",
     });
-    expect(arrived.userId).toBeNull();
+    expect(arrived).toEqual({ userId: null, error: "account_not_linked" });
     await expectNobodyJoined(made.userId, who.email);
   });
 });
 
 describe("the same address is not the same person", () => {
   test("another id at the company's sign-in is refused, and says why on the trail", async () => {
-    const app = deployment();
+    const app = deployment({ signInProvider: "acme" });
     await app.registers(acme, "acme");
     const who = person();
     const made = await app.directoryCreates({
@@ -215,7 +228,7 @@ describe("the same address is not the same person", () => {
   });
 
   test("an address is not an id, even where the directory and the sign-in both send it as one", async () => {
-    const app = deployment();
+    const app = deployment({ signInProvider: "acme" });
     await app.registers(acme, "acme");
     const who = person();
     const made = await app.directoryCreates({
@@ -231,7 +244,7 @@ describe("the same address is not the same person", () => {
   });
 
   test("the directory's user name is theirs too, so no second person is made of it", async () => {
-    const app = deployment();
+    const app = deployment({ signInProvider: "acme" });
     await app.registers(acme, "acme");
     const who = person();
     const userName = `upn-${who.id}@acme.test`;
@@ -249,7 +262,7 @@ describe("the same address is not the same person", () => {
   });
 
   test("GitHub vouching for the address does not let anybody in as them, before or after", async () => {
-    const app = deployment({ okta: true });
+    const app = deployment({ okta: true, signInProvider: "okta" });
     const who = person();
     const made = await app.directoryCreates({
       email: who.email,
@@ -274,7 +287,7 @@ describe("the same address is not the same person", () => {
   });
 
   test("another Okta account given the same address later is not them", async () => {
-    const app = deployment({ okta: true });
+    const app = deployment({ okta: true, signInProvider: "okta" });
     const who = person();
     const made = await app.directoryCreates({
       email: who.email,
@@ -289,8 +302,45 @@ describe("the same address is not the same person", () => {
     expect(await accountsOf(made.userId)).toHaveLength(1);
   });
 
+  test("somebody else's Okta access token does not open their account, new here or not", async () => {
+    const app = deployment({ okta: true, signInProvider: "okta" });
+    const newcomer = person();
+    const made = await app.directoryCreates({
+      email: newcomer.email,
+      externalId: newcomer.id,
+    });
+    const regular = person("regular");
+    const theirs = await app.social("okta", okta, claimsOf(regular));
+    for (const victim of [newcomer, regular]) {
+      const arrived = await app.withTokens("okta", {
+        token: await okta.idToken({ sub: randomUUID() }, "client"),
+        accessToken: okta.accessToken(claimsOf(victim)),
+      });
+      expect(arrived).toEqual({ userId: null, error: "http 401" });
+    }
+    await expectNobodyJoined(made.userId, newcomer.email);
+    expect(await sessionsOf(theirs.userId ?? "")).toHaveLength(1);
+  });
+
+  test("a registered provider is believed by its signed token, not by what it says beside it", async () => {
+    const app = deployment({ signInProvider: "entra" });
+    await app.registers(entra, "entra");
+    const who = person();
+    const made = await app.directoryCreates({
+      email: who.email,
+      externalId: who.id,
+    });
+    const said = { ...claimsOf(who), sub: "pairwise", oid: who.id };
+    const arrived = await app.sso("entra", entra, said, {
+      ...said,
+      oid: randomUUID(),
+    });
+    expect(arrived.error).toBe("directory_person_not_matched");
+    await expectNobodyJoined(made.userId, who.email);
+  });
+
   test("somebody who registered the address with a password first keeps their account, and only theirs", async () => {
-    const app = deployment();
+    const app = deployment({ signInProvider: "acme" });
     await app.registers(acme, "acme");
     const who = person();
     const squatter = (await (
@@ -315,6 +365,26 @@ describe("the same address is not the same person", () => {
 });
 
 describe("which sign-in is the directory's", () => {
+  test("the only sign-in here is not taken for the directory's until it is named", async () => {
+    // Another company's: the first to be registered, or the one left when the directory's is removed.
+    const app = deployment();
+    await app.registers(globex, "globex");
+    const who = person();
+    const made = await app.directoryCreates({
+      email: who.email,
+      externalId: who.id,
+    });
+    const elsewhere = person("elsewhere").email;
+    for (const email of [who.email, elsewhere])
+      expect(
+        await app.sso("globex", globex, { ...claimsOf(who), email }),
+      ).toEqual({ userId: null, error: "directory_person_not_matched" });
+    await expectNobodyJoined(made.userId, who.email);
+    expect((await refusalsAt(elsewhere)).join()).toContain(
+      "SCIM_SIGN_IN_PROVIDER",
+    );
+  });
+
   test("with two companies' sign-ins and none named, nobody new is joined", async () => {
     const app = deployment();
     await app.registers(acme, "acme");
@@ -408,7 +478,7 @@ describe("which sign-in is the directory's", () => {
   });
 
   test("two people the directory made each get their own account and groups", async () => {
-    const app = deployment();
+    const app = deployment({ signInProvider: "acme" });
     await app.registers(acme, "acme");
     const one = person("one");
     const two = person("two");
@@ -431,7 +501,7 @@ describe("which sign-in is the directory's", () => {
   });
 
   test("somebody who already signs in keeps doing so after the provider is registered again", async () => {
-    const app = deployment();
+    const app = deployment({ signInProvider: "acme" });
     await app.registers(acme, "acme");
     const who = person("regular");
     const first = await app.sso("acme", acme, claimsOf(who));
@@ -446,7 +516,7 @@ describe("which sign-in is the directory's", () => {
 
 describe("somebody the directory has stopped", () => {
   test("is refused while inactive, by any address, and gets in once active", async () => {
-    const app = deployment();
+    const app = deployment({ signInProvider: "acme" });
     await app.registers(acme, "acme");
     const who = person();
     const made = await app.directoryCreates({
@@ -472,7 +542,7 @@ describe("somebody the directory has stopped", () => {
 
   test("is refused after being deleted there, and is not made anew at another address", async () => {
     for (const via of ["acme", "okta"] as const) {
-      const app = deployment({ okta: via === "okta" });
+      const app = deployment({ okta: via === "okta", signInProvider: via });
       if (via === "acme") await app.registers(acme, "acme");
       const who = person();
       const made = await app.directoryCreates({
@@ -496,7 +566,7 @@ describe("somebody the directory has stopped", () => {
   });
 
   test("stays out once they have signed in and the directory deactivates them", async () => {
-    const app = deployment();
+    const app = deployment({ signInProvider: "acme" });
     await app.registers(acme, "acme");
     const who = person();
     const made = await app.directoryCreates({
@@ -511,8 +581,130 @@ describe("somebody the directory has stopped", () => {
     expect(await sessionsOf(made.userId)).toEqual([]);
   });
 
+  const ways = ["acme", "okta"] as const;
+  const open = async (via: (typeof ways)[number], named = true) => {
+    const app = deployment({
+      okta: via === "okta",
+      ...(named ? { signInProvider: via } : {}),
+    });
+    if (via === "acme") await app.registers(acme, "acme");
+    const arrive = (claims: ReturnType<typeof claimsOf>) =>
+      via === "acme"
+        ? app.sso("acme", acme, claims)
+        : app.social("okta", okta, claims);
+    return { app, arrive };
+  };
+  const refused = { userId: null, error: "directory_person_inactive" };
+
+  for (const via of ways)
+    test(`stays out when the directory changes their address as well, ${via}`, async () => {
+      const { app, arrive } = await open(via);
+      for (const atOnce of [true, false]) {
+        const who = person();
+        const made = await app.directoryCreates({
+          email: who.email,
+          externalId: who.id,
+        });
+        expect((await arrive(claimsOf(who))).userId).toBe(made.userId);
+        if (!atOnce) await app.directorySetsActive(made.scimId, false);
+        const email = `left-${who.email}`;
+        await app.directorySends(made.scimId, {
+          email,
+          externalId: who.id,
+          active: false,
+        });
+        for (const claims of [claimsOf(who), { ...claimsOf(who), email }])
+          expect(await arrive(claims)).toEqual(refused);
+        expect(await sessionsOf(made.userId)).toEqual([]);
+      }
+    });
+
+  for (const via of ways)
+    test(`stays out of the account they had before the directory came, ${via}`, async () => {
+      const { app, arrive } = await open(via);
+      const who = person();
+      const before = await arrive(claimsOf(who));
+      expect(before.error).toBeNull();
+      const made = await app.directoryCreates({
+        email: `alias-${who.email}`,
+        externalId: who.id,
+      });
+      // Theirs all the same, while the directory has them active.
+      expect(await arrive(claimsOf(who))).toEqual(before);
+      await app.directorySetsActive(made.scimId, false);
+      expect(await arrive(claimsOf(who))).toEqual(refused);
+      await app.directorySetsActive(made.scimId, true);
+      expect(await arrive(claimsOf(who))).toEqual(before);
+    });
+
+  for (const via of ways)
+    test(`is not made anew where no sign-in is named, ${via}`, async () => {
+      const { app, arrive } = await open(via, false);
+      for (const stop of ["directorySetsActive", "directoryDeletes"] as const) {
+        const who = person();
+        const made = await app.directoryCreates({
+          email: who.email,
+          externalId: who.id,
+        });
+        await app[stop](made.scimId, false);
+        const email = person("elsewhere").email;
+        expect((await arrive({ ...claimsOf(who), email })).userId).toBeNull();
+        expect(await usersAt(email)).toEqual([]);
+      }
+    });
+
+  test("is not made anew when their id is an address, stopped or not", async () => {
+    const { app, arrive } = await open("acme");
+    for (const active of [true, false]) {
+      const who = person();
+      const id = `login-${who.email}`;
+      await app.directoryCreates({ email: who.email, externalId: id, active });
+      const email = person("elsewhere").email;
+      expect((await arrive({ ...claimsOf(who), sub: id, email })).error).toBe(
+        active ? "directory_person_not_matched" : refused.error,
+      );
+      expect(await usersAt(email)).toEqual([]);
+    }
+  });
+
+  test("GitHub is not added to the account of somebody deleted there", async () => {
+    const { app, arrive } = await open("okta");
+    const who = person();
+    const made = await app.directoryCreates({
+      email: who.email,
+      externalId: who.id,
+    });
+    expect((await arrive(claimsOf(who))).userId).toBe(made.userId);
+    await app.directoryDeletes(made.scimId);
+    expect(await app.social("github", github, claimsOf(who))).toEqual({
+      userId: null,
+      error: "directory_person_not_matched",
+    });
+    expect(await accountsOf(made.userId)).toHaveLength(1);
+  });
+
+  for (const via of ways)
+    test(`a match that breaks half-way makes nobody new, ${via}`, async () => {
+      const { app, arrive } = await open(via);
+      const who = person();
+      const made = await app.directoryCreates({
+        email: who.email,
+        externalId: who.id,
+      });
+      const elsewhere = person("elsewhere").email;
+      const claims = { ...claimsOf(who), email: elsewhere };
+      await whileWritesFail("scim_subjects", async () => {
+        expect((await arrive(claims)).userId).toBeNull();
+      });
+      expect(await usersAt(elsewhere)).toEqual([]);
+      expect(await arrive(claims)).toEqual({
+        userId: made.userId,
+        error: null,
+      });
+    });
+
   test("an administrator's removal holds against a first sign-in", async () => {
-    const app = deployment();
+    const app = deployment({ signInProvider: "acme" });
     await app.registers(acme, "acme");
     const who = person();
     const made = await app.directoryCreates({

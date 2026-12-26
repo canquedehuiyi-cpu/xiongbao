@@ -8,6 +8,7 @@ import { betterAuth, type DBAdapter } from "better-auth";
 import { APIError } from "better-auth/api";
 import { genericOAuth, okta } from "better-auth/plugins";
 import { and, eq, sql } from "drizzle-orm";
+import { decodeJwt } from "jose";
 import { createEnterpriseStore } from "../admin/settings-store";
 import type { AuditEventInput, AuditStore } from "../audit";
 import { recordPersonAuditEvent, recordPlatformAuditEvent } from "../audit";
@@ -413,6 +414,9 @@ export function createAuth(
    * to. So the account is put on file first, from the profile the provider has just proven, and
    * nothing else about the sign-in changes. Without a match nothing is written, and the sign-in is
    * refused by the rules for an address that is taken, or in `validateUserInfo` below.
+   *
+   * A match that fails is no match. It is not the end either: `refusal` finds the person by the same
+   * id, so nobody new is made of them, and if that cannot be asked the sign-in goes no further.
    */
   const joinDirectoryPerson = async (
     providerId: string,
@@ -428,10 +432,10 @@ export function createAuth(
       personId: accountId,
       email: typeof email === "string" ? email : undefined,
     };
+    const { adapter, internalAdapter } = await storage();
+    const key = { issuer, accountId };
+    if (await internalAdapter.findAccountByKey(key)) return;
     try {
-      const { adapter, internalAdapter } = await storage();
-      const key = { issuer, accountId };
-      if (await internalAdapter.findAccountByKey(key)) return;
       const userId = await adapter.transaction((database) =>
         directory.personOf(arrival, database),
       );
@@ -439,10 +443,8 @@ export function createAuth(
         await internalAdapter.createAccount({ ...key, providerId, userId });
         return;
       }
-      const refusal = await directory.refusal(arrival, adapter);
-      if (refusal) await recordDirectoryRefusal(arrival, refusal);
     } catch (error) {
-      // Not joined, so refused. Said here because the refusal itself will not say why.
+      // Said here because the refusal itself will not say why.
       console.error(
         JSON.stringify({
           type: "directory-sign-in-join-failed",
@@ -451,18 +453,35 @@ export function createAuth(
         }),
       );
     }
+    const refusal = await directory.refusal(arrival, adapter);
+    if (refusal) await recordDirectoryRefusal(arrival, refusal);
   };
 
-  const joiningDirectory = (provider: ReturnType<typeof okta>) => ({
+  /**
+   * Okta, whose person is the one its signed ID token names.
+   *
+   * Better Auth checks that token, and then, when it carries no address, takes the whole profile from
+   * the userinfo endpoint, by the access token, without checking that the two are about one person. The
+   * access token can be the caller's to choose (`/sign-in/social` with an `idToken`), so somebody else's
+   * from any application in the same Okta would open that person's account. OpenID Connect Core 5.3.2
+   * has the subjects compared, and the answer thrown away when they differ.
+   */
+  const oktaPerson = (provider: ReturnType<typeof okta>) => ({
     ...provider,
-    mapProfileToUser: async (profile: Record<string, unknown>) => {
-      await joinDirectoryPerson(
-        provider.providerId,
-        provider.accountIssuer,
-        profile.sub,
-        profile.email,
-      );
-      return {};
+    accountSubject: async ({
+      tokens,
+      profile,
+    }: {
+      tokens: { idToken?: string | undefined };
+      profile: Record<string, unknown>;
+    }) => {
+      const { sub, email } = profile;
+      if (typeof sub !== "string" || !sub)
+        throw new Error("Okta did not say who signed in");
+      if (tokens.idToken && decodeJwt(tokens.idToken).sub !== sub)
+        throw new Error("Okta's ID token and userinfo are about two people");
+      await joinDirectoryPerson("okta", provider.accountIssuer, sub, email);
+      return sub;
     },
   });
 
@@ -485,7 +504,7 @@ export function createAuth(
       ? [
           genericOAuth({
             config: [
-              joiningDirectory(
+              oktaPerson(
                 okta({
                   clientId: authConfig.okta.clientId,
                   clientSecret: authConfig.okta.clientSecret,
@@ -550,13 +569,10 @@ export function createAuth(
       validateUserInfo: async ({ user, source }) => {
         /*
          * An outside sign-in about to join an account by its address, or to make one. Google and
-         * GitHub verify an address, and that is not enough to be somebody the directory manages.
+         * GitHub verify an address, and that is not enough to be somebody the directory manages. One
+         * that has an account already is only asked whether the directory has stopped them.
          */
-        if (
-          directory &&
-          source.method === "oauth" &&
-          source.action !== "sign-in"
-        ) {
+        if (directory && source.method === "oauth") {
           const { providerId, profile } = source.oauth ?? {};
           const arrival: DirectoryArrival = {
             via: "oauth",
@@ -564,13 +580,14 @@ export function createAuth(
             personId: personIdOf(providerId, profile),
             email: typeof user.email === "string" ? user.email : undefined,
           };
-          const refusal = await directory.refusal(
+          const known = source.action === "sign-in";
+          const refusal = await (known ? directory.stopped : directory.refusal)(
             arrival,
             (await storage()).adapter,
           );
           if (refusal) {
             // The company's own were recorded when the account was looked for, before this.
-            if (providerId !== "okta" && providerId !== "microsoft")
+            if (known || (providerId !== "okta" && providerId !== "microsoft"))
               await recordDirectoryRefusal(arrival, refusal);
             return { error: refusal.code, errorDescription: refusal.message };
           }

@@ -16,11 +16,12 @@ export async function createCompanyIdp(
   options: {
     /** What its ID tokens say of who issued them. Its own origin, unless it is Microsoft. */
     issuer?: string;
-    tokenPath?: string;
+    /** Where it answers for tokens; the first is the one it advertises. */
+    tokenPaths?: string[];
   } = {},
 ) {
   const issuer = options.issuer ?? origin;
-  const tokenPath = options.tokenPath ?? "/token";
+  const tokenPaths = options.tokenPaths ?? ["/token"];
   const { publicKey, privateKey } = await generateKeyPair("RS256");
   const kid = randomUUID();
   const jwk = {
@@ -31,9 +32,15 @@ export async function createCompanyIdp(
   };
   const arrivals = new Map<
     string,
-    { claims: Claims; clientId: string; nonce?: string }
+    { claims: Claims; signed: Claims; clientId: string; nonce?: string }
   >();
   const issued = new Map<string, Claims>();
+
+  const accessToken = (claims: Claims) => {
+    const token = randomUUID();
+    issued.set(token, claims);
+    return token;
+  };
 
   const idToken = (claims: Claims, clientId: string) =>
     new SignJWT(claims)
@@ -48,17 +55,21 @@ export async function createCompanyIdp(
     origin,
     issuer,
     idToken,
+    /** One it gave out for this person, to whichever application they were using. */
+    accessToken,
     /**
      * Somebody has just signed in at this provider: the code it sends their browser back with.
      *
      * `authorizeUrl` is where this server sent them. A provider puts the `nonce` in it into the ID
-     * token, and a sign-in that asked for one refuses a token without it.
+     * token, and a sign-in that asked for one refuses a token without it. `signed` is what the ID
+     * token says, where that is not what the userinfo endpoint does.
      */
-    arrives(claims: Claims, authorizeUrl: string): string {
+    arrives(claims: Claims, authorizeUrl: string, signed = claims): string {
       const code = randomUUID();
       const asked = new URL(authorizeUrl).searchParams;
       arrivals.set(code, {
         claims,
+        signed,
         clientId: asked.get("client_id") ?? "client",
         nonce: asked.get("nonce") ?? undefined,
       });
@@ -73,7 +84,7 @@ export async function createCompanyIdp(
         return Response.json({
           issuer,
           authorization_endpoint: `${origin}/authorize`,
-          token_endpoint: `${origin}${tokenPath}`,
+          token_endpoint: `${origin}${tokenPaths[0]}`,
           jwks_uri: `${origin}/jwks`,
           userinfo_endpoint: `${origin}/userinfo`,
           response_types_supported: ["code"],
@@ -81,24 +92,22 @@ export async function createCompanyIdp(
           id_token_signing_alg_values_supported: ["RS256"],
         });
       if (path === "/jwks") return Response.json({ keys: [jwk] });
-      if (path === tokenPath) {
+      if (tokenPaths.includes(path)) {
         const code =
           new URLSearchParams(await request.text()).get("code") ?? "";
         const arrival = arrivals.get(code);
         if (!arrival)
           return Response.json({ error: "invalid_grant" }, { status: 400 });
         arrivals.delete(code);
-        const accessToken = randomUUID();
-        issued.set(accessToken, arrival.claims);
         return Response.json({
-          access_token: accessToken,
+          access_token: accessToken(arrival.claims),
           token_type: "Bearer",
           expires_in: 300,
           scope: "openid email profile",
           id_token: await idToken(
             arrival.nonce
-              ? { ...arrival.claims, nonce: arrival.nonce }
-              : arrival.claims,
+              ? { ...arrival.signed, nonce: arrival.nonce }
+              : arrival.signed,
             arrival.clientId,
           ),
         });

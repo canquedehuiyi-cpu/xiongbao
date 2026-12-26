@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
+import postgres from "postgres";
 import { type AuditStore, createAuditStore } from "../../src/audit";
 import { createAuth } from "../../src/auth";
 import type { DeploymentConfig } from "../../src/config";
@@ -52,7 +53,7 @@ export const entra = await createCompanyIdp(
   "https://login.microsoftonline.com",
   {
     issuer: `https://login.microsoftonline.com/${TENANT}/v2.0`,
-    tokenPath: `/${TENANT}/oauth2/v2.0/token`,
+    tokenPaths: [TENANT, "common"].map((of) => `/${of}/oauth2/v2.0/token`),
   },
 );
 export const saml = createCompanySaml("https://saml.acme.test/metadata");
@@ -67,7 +68,29 @@ const graph = {
 
 /** The one database every deployment in the file runs on. */
 export let database: Database;
+let disposable: DisposableTestDatabase | undefined;
 let auditStore: AuditStore;
+
+/** Run this while the database refuses every write to a table, as its owner has to arrange. */
+export async function whileWritesFail(
+  table: string,
+  work: () => Promise<void>,
+): Promise<void> {
+  const url = new URL(process.env.TEST_DATABASE_ADMIN_URL ?? "");
+  url.pathname = `/${disposable?.databaseName}`;
+  const owner = postgres(url.href, { max: 1 });
+  try {
+    await owner.unsafe(`
+      CREATE FUNCTION refuse_write() RETURNS trigger LANGUAGE plpgsql
+        AS $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$;
+      CREATE TRIGGER refuse_write BEFORE UPDATE ON ${table}
+        FOR EACH ROW EXECUTE FUNCTION refuse_write();`);
+    await work();
+  } finally {
+    await owner.unsafe("DROP FUNCTION IF EXISTS refuse_write() CASCADE");
+    await owner.end({ timeout: 5 });
+  }
+}
 
 /**
  * Give the test file a database of its own, and answer its requests to the providers above. Of its own
@@ -75,7 +98,6 @@ let auditStore: AuditStore;
  * and a row another suite left would be one of them. They are cleared between tests for that reason.
  */
 export function useDirectoryDeployments(pool: { max?: number } = { max: 4 }) {
-  let disposable: DisposableTestDatabase | undefined;
   let releaseRoleWriter: (() => Promise<void>) | undefined;
   let answerNetwork: (() => void) | undefined;
 
@@ -107,7 +129,7 @@ export function deployment(
   options: {
     /** Off, there is no directory at all. */
     scim?: boolean;
-    /** SCIM_SIGN_IN_PROVIDER. */
+    /** SCIM_SIGN_IN_PROVIDER. Unset, no sign-in is the directory's. */
     signInProvider?: string;
     okta?: boolean;
     microsoft?: string;
@@ -217,11 +239,12 @@ export function deployment(
     callback: string,
     idp: Pick<CompanyIdp, "arrives">,
     claims: Claims,
+    signed?: Claims,
   ) {
     const { url } = (await start.json()) as { url: string };
     const state = new URL(url).searchParams.get("state") ?? "";
     const query = new URLSearchParams({
-      code: idp.arrives(claims, url),
+      code: idp.arrives(claims, url, signed),
       state,
     });
     return outcome(
@@ -288,12 +311,19 @@ export function deployment(
       );
       expect(response.status, await response.clone().text()).toBe(200);
     },
-    async sso(providerId: string, idp: CompanyIdp, claims: Claims) {
+    /** `signed` is what the ID token says, where it is not what the userinfo endpoint does. */
+    async sso(
+      providerId: string,
+      idp: CompanyIdp,
+      claims: Claims,
+      signed?: Claims,
+    ) {
       return through(
         await post("/sign-in/sso", { providerId, callbackURL: `${BASE}/` }),
         `/sso/callback/${providerId}`,
         idp,
         claims,
+        signed,
       );
     },
     async samlSignIn(
@@ -324,12 +354,23 @@ export function deployment(
       provider: "okta" | "microsoft" | "github",
       idp: Pick<CompanyIdp, "arrives">,
       claims: Claims,
+      signed?: Claims,
     ) {
       return through(
         await post("/sign-in/social", { provider, callbackURL: `${BASE}/` }),
         `/callback/${provider}`,
         idp,
         claims,
+        signed,
+      );
+    },
+    /** A sign-in with tokens the caller already holds, which no browser went anywhere for. */
+    async withTokens(
+      provider: "okta",
+      tokens: { token: string; accessToken: string },
+    ) {
+      return outcome(
+        await post("/sign-in/social", { provider, idToken: tokens }),
       );
     },
     /** The directory creates somebody. Answers the directory's own id for them, and their user id. */
@@ -368,6 +409,20 @@ export function deployment(
         Operations: [{ op: "replace", path: "active", value: active }],
       });
       expect(response.status).toBeLessThan(300);
+    },
+    /** The directory sends somebody again, whole, as Okta does for every change. */
+    async directorySends(
+      scimId: string,
+      person: { email: string; externalId: string; active: boolean },
+    ) {
+      const response = await scim("PUT", `/Users/${scimId}`, {
+        schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        userName: person.email,
+        externalId: person.externalId,
+        emails: [{ value: person.email, primary: true, type: "work" }],
+        active: person.active,
+      });
+      expect(response.status, await response.text()).toBe(200);
     },
     async directoryDeletes(scimId: string) {
       expect((await scim("DELETE", `/Users/${scimId}`)).status).toBe(204);
