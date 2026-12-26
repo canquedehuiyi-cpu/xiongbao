@@ -384,8 +384,8 @@ async function sentFromPage(
         ),
     ),
   ).then(
-    () => undefined,
-    (error: Error) => error,
+    () => null,
+    (error: Error) => error.message,
   );
   await whenRunPersisted(runId);
   const [row] = await runAsTenant(who.id, () =>
@@ -411,7 +411,7 @@ test.each([
       ),
     ).toEqual({
       ran: !stops,
-      refused: undefined,
+      refused: null,
       said: ["查一下订单", stops ? NOT_STARTED_CUT_REASON : "我先看看"],
     });
   },
@@ -429,7 +429,7 @@ test("同一段对话里凭邮箱登录交代的正在做，又凭熊宝发了�
     `thread-${first.runId}`,
   );
   expect(second.ran).toBe(false);
-  expect(second.refused?.message).toBe(QUEUED_CUT_REASON);
+  expect(second.refused).toBe(QUEUED_CUT_REASON);
   first.agent.finish();
   expect(await first.ended).toBe("我先看看");
 });
