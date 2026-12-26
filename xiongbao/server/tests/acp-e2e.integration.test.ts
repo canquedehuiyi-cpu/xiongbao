@@ -426,6 +426,7 @@ async function deployment(
       return startAcpTurn.adopt(row);
     },
     suspended: (tenantId) => isAccessRevoked(database, tenantId),
+    removed: async (where) => !(await deviceStore.isRegistered(where)),
     permission: (row, frame) => {
       void bridgeLate?.onRequest(acpPermissionRequestOf(row, frame));
     },
@@ -739,6 +740,12 @@ async function deployment(
   const stopTenant = ({ keepOwn = true } = {}) =>
     runner.stopTenant(hirer.id, { keepOwn });
 
+  /** The person takes the computer away on the settings page (index.ts `deviceStore`). */
+  const remove = () =>
+    createDeviceStore(database, {
+      onRemoved: (where) => channel.letGo(where),
+    }).remove(hirer.id, device.id);
+
   const closeCard = (tenantId: string, runRef: string) =>
     projector.finished({
       tenantId,
@@ -760,6 +767,7 @@ async function deployment(
     sayDirect,
     stop,
     stopTenant,
+    remove,
     threadEvents,
     announced,
     notices,
@@ -2001,6 +2009,91 @@ describe("an external employee, end to end", () => {
     await d.stop(threadId);
     await isOver(turn);
     expect((await d.approvalRows())[0]?.status).toBe("denied");
+  }, 60_000);
+
+  for (const [kind, steps] of Object.entries({ quiet, talking: talkingLong }))
+    for (const fromPage of [true, false])
+      test(`its person takes the computer away while the employee is at work (${kind}, ${fromPage ? "asked from the page" : "asked elsewhere"}): the computer is told before its connection is closed, and nothing of it goes on`, async () => {
+        const { d, agentId, threadId, run } = await atWork(steps, { fromPage });
+        const next = await d.say(agentId, threadId, "再做第二件", { fromPage });
+        await until(() => next.state.done, "the second message to be queued");
+        expect(await d.remove()).toBeTrue();
+        expect(d.closed).toEqual(["Device access was revoked."]);
+        await until(
+          () => d.received().some(({ method }) => method === "session/cancel"),
+          "the agent to be told",
+          5_000,
+        );
+        // Past the point where the script would have been done.
+        await Bun.sleep(3_500);
+        expect((await d.turnRows(agentId)).map(({ status }) => status)).toEqual(
+          ["cancelled", "cancelled"],
+        );
+        expect(d.down.filter(({ type }) => type === "acp.prompt")).toHaveLength(
+          1,
+        );
+        const said = JSON.stringify(await d.threadEvents(threadId));
+        expect(said).toContain("在做。");
+        expect(said).not.toContain("做完了");
+        for (const { runId } of [run, next])
+          expect((await d.card(runId))[0]?.status).toBe("failed");
+      }, 60_000);
+
+  test("its person takes the computer away while the employee waits for permission: the request is over", async () => {
+    const { d, run } = await atWork([{ update: chunk("在做。") }, push], {
+      fromPage: true,
+    });
+    await until(
+      async () => (await d.approvalRows())[0]?.status === "pending",
+      "the approval",
+    );
+    await d.remove();
+    await until(() => run.state.done, "the run to end");
+    expect(texts(run.events)).toBe("在做。这件活已取消。");
+    expect((await d.approvalRows())[0]?.status).toBe("denied");
+    await until(
+      () => d.received().some(({ method }) => method === "session/cancel"),
+      "the agent to be told",
+      5_000,
+    );
+    expect((await d.card(run.runId))[0]?.status).toBe("failed");
+  }, 60_000);
+
+  test("its person takes the computer away while it is offline, and pairs it again: what it was at is not gone on with", async () => {
+    const { d, device, hirer, agentId, threadId, run } = await atWork(
+      talkingLong,
+      { fromPage: true },
+    );
+    d.disconnect();
+    expect(await d.remove()).toBeTrue();
+    await until(() => run.state.done, "the run to end");
+    device.credentialVersion = randomUUID();
+    await runAsTenant(hirer.id, () =>
+      database.insert(registeredDevices).values({
+        id: device.id,
+        tenantId: hirer.id,
+        deviceId: device.deviceId,
+        name: "电脑",
+        pairedByUserId: hirer.id,
+        tokenHash: device.credentialVersion,
+        lastSeenAt: new Date(),
+      }),
+    );
+    await d.connect();
+    await d.beat();
+    await until(
+      () => d.received().some(({ method }) => method === "session/cancel"),
+      "the agent to be told",
+      5_000,
+    );
+    await d.beat();
+    expect((await d.turnRows(agentId)).map(({ status }) => status)).toEqual([
+      "cancelled",
+    ]);
+    expect(JSON.stringify(await d.threadEvents(threadId))).not.toContain(
+      "做完了",
+    );
+    expect((await d.card(run.runId))[0]?.status).toBe("failed");
   }, 60_000);
 
   /** It is at work well before `LIMIT_MS`, and would be done well after it. */

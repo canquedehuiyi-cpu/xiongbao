@@ -994,6 +994,7 @@ await startupLifecycle.run(async (startup) => {
    */
   const deviceStore = createDeviceStore(database, {
     onRevoked: (target) => deviceChannel.revoke(target),
+    onRemoved: (target) => deviceChannel.letGo(target),
   });
 
   /*
@@ -1097,6 +1098,7 @@ await startupLifecycle.run(async (startup) => {
       return startAcpTurn.adopt(row);
     },
     suspended: (tenantId) => isAccessRevoked(database, tenantId),
+    removed: async (target) => !(await deviceStore.isRegistered(target)),
     // A permission request no run carries still reaches its hirer.
     permission: (row, frame) => {
       void acpPermissionBridge?.onRequest(acpPermissionRequestOf(row, frame));

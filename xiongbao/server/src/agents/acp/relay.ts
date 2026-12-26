@@ -120,11 +120,13 @@ export type AcpRelay = {
    * devices/channel.ts). When its person's access was taken away (`suspended`), every turn on it is
    * told to stop first: once the connection is gone it goes on by itself, and is not let back in to
    * hear it. Only told: the runs here are ended by whoever stops them (`stopIfRevoked` in
-   * threads/postgres-runner.ts), and the rows stay as they are. For any other reason nothing is
-   * stopped: a computer paired again comes back and goes on. Never throws, and never keeps the
-   * connection open long.
+   * threads/postgres-runner.ts), and the rows stay as they are. When the owner took the device itself
+   * away (`removed`), nobody else ends them: every turn on it and every one that waits for it is
+   * cancelled (`cancelTurn`), so that none is gone on with when the same computer comes back later. For
+   * any other reason nothing is stopped: a computer paired again comes back and goes on. Never throws,
+   * and never keeps the connection open long. True: what the device is doing had to stop.
    */
-  leave(target: DispatchTarget): Promise<void>;
+  leave(target: DispatchTarget): Promise<boolean>;
   /**
    * Called once per heartbeat. Starts, through `startQueuedTurn`, the oldest queued turn of every
    * lane of this device with no turn on the device, and answers how many started; one at work there
@@ -188,6 +190,8 @@ export type AcpRelayDeps = {
   closed?: (turn: AcpClosedTurn, info: { followed: boolean }) => Promise<void>;
   /** Whether this tenant's person has lost their access altogether (`leave`). Absent: nobody has. */
   suspended?: (tenantId: string) => Promise<boolean>;
+  /** Whether its owner took this device away (`leave`). Absent: nobody did. */
+  removed?: (target: DispatchTarget) => Promise<boolean>;
   /** `ACP_RELAY_JOB_TIMEOUT_MS` unless set. */
   jobTimeoutMs?: number;
   log?: (message: string) => void;
@@ -1106,8 +1110,20 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
     async leave({ tenantId, deviceId }) {
       const target = { tenantId, deviceId };
       const until = Date.now() + LEAVE_MS;
+      let stop = false;
       const tell = async () => {
-        if (!deps.suspended || !(await deps.suspended(tenantId))) return;
+        const suspended = (await deps.suspended?.(tenantId)) === true;
+        if (!suspended && !(await deps.removed?.(target))) return;
+        stop = true;
+        if (!suspended) {
+          // What waits first: a turn that ends lets the next one of its lane start.
+          for (const row of [
+            ...(await store.queuedForDevice(tenantId, deviceId)),
+            ...(await store.activeForDevice(tenantId, deviceId)),
+          ])
+            await relay.cancelTurn(tenantId, row.turnId);
+          return;
+        }
         const active = await store.activeForDevice(tenantId, deviceId);
         // Too late: the connection there is now may be another one.
         if (Date.now() < until)
@@ -1129,6 +1145,7 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
             `acp: ${tenantId}/${deviceId} could not be told to stop before it was let go: ${error instanceof Error ? error.message : String(error)}`,
           ),
       );
+      return stop;
     },
 
     resumeQueued(target) {
