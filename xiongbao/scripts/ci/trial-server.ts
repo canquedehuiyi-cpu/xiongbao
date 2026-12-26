@@ -5,7 +5,7 @@
  *   bun scripts/ci/trial-server.ts --clean    停了以后收拾：删掉试用的数据库和设置
  *
  * 和正在用的分开：
- * - 只连本机，地址 http://localhost:3775，用 `TRIAL_PORT` 换端口；
+ * - 只有这台电脑连得上，地址 http://localhost:3775，用 `TRIAL_PORT` 换端口；
  * - 自己建一个数据库 `xiongbao_trial`，别的数据库一个不碰；
  * - 模型是假的，不花钱，你写的话不离开这台电脑。说到「电脑」时，它会请你连接这台电脑。
  *
@@ -23,7 +23,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, networkInterfaces } from "node:os";
 import { join, resolve } from "node:path";
 import { SQL } from "bun";
 import {
@@ -37,6 +37,10 @@ const PORT = Number(process.env.TRIAL_PORT ?? 3775);
 const DATABASE = "xiongbao_trial";
 const HOME = join(homedir(), ".xiongbao-trial");
 const SITE = `http://localhost:${PORT}`;
+
+// 全程只连本机，开着代理软件的电脑也一样。
+for (const name of Object.keys(process.env))
+  if (/^(http|https|all)_proxy$/i.test(name)) delete process.env[name];
 
 const wanted = (what: string, ...names: string[]): string => {
   for (const name of names) {
@@ -169,43 +173,55 @@ const plain = Object.fromEntries(
       ),
   ),
 );
-const server = Bun.spawn([process.execPath, "src/index.ts"], {
-  cwd: join(ROOT, "server"),
-  env: {
-    ...plain,
-    ...secrets,
-    NODE_ENV: "development",
-    PORT: String(PORT),
-    DATABASE_URL: inTrial(app),
-    ROLE_WRITER_DATABASE_URL: inTrial(writer),
-    APP_DIST_DIR: pages,
-    TENANT_PACKAGE_DIR: join(ROOT, "examples/xiongbao"),
-    TENANT_RUNTIME: "cloud",
-    XIONGBAO_PUBLIC_URL: SITE,
-    BETTER_AUTH_URL: SITE,
-    TRUSTED_ORIGINS: SITE,
-    SERVER_INTERNAL_URL: SITE,
-    AGENT_COMPUTER_URL: "http://127.0.0.1:4100",
-    INITIAL_ADMIN_EMAILS: "admin@example.test",
-    // 省去发邀请这一步。正式的默认是只许邀请，见部署手册。
-    SIGNUP_MODE: "open",
-    XIONGBAO_MEMORY_EXTRACT: "off",
-    OPENAI_BASE_URL: `${model.url}/v1`,
-    OPENAI_API_KEY: "trial",
-    BOT_MODEL: "trial-model",
-    BOT_PROVIDER: "openai",
-    DO_NOT_TRACK: "1",
+// 服务器平时听所有网卡，注册又开着：试用的只听本机，同一个网络里的别人连不上。
+const onlyHere = join(HOME, "only-this-computer.ts");
+writeFileSync(
+  onlyHere,
+  `const serve = Bun.serve;
+Bun.serve = ((options) =>
+  serve({ ...options, hostname: "127.0.0.1" })) as typeof Bun.serve;
+`,
+);
+const server = Bun.spawn(
+  [process.execPath, "--preload", onlyHere, "src/index.ts"],
+  {
+    cwd: join(ROOT, "server"),
+    env: {
+      ...plain,
+      ...secrets,
+      NODE_ENV: "development",
+      PORT: String(PORT),
+      DATABASE_URL: inTrial(app),
+      ROLE_WRITER_DATABASE_URL: inTrial(writer),
+      APP_DIST_DIR: pages,
+      TENANT_PACKAGE_DIR: join(ROOT, "examples/xiongbao"),
+      TENANT_RUNTIME: "cloud",
+      XIONGBAO_PUBLIC_URL: SITE,
+      BETTER_AUTH_URL: SITE,
+      TRUSTED_ORIGINS: SITE,
+      SERVER_INTERNAL_URL: SITE,
+      AGENT_COMPUTER_URL: "http://127.0.0.1:4100",
+      INITIAL_ADMIN_EMAILS: "admin@example.test",
+      // 省去发邀请这一步。正式的默认是只许邀请，见部署手册。
+      SIGNUP_MODE: "open",
+      XIONGBAO_MEMORY_EXTRACT: "off",
+      OPENAI_BASE_URL: `${model.url}/v1`,
+      OPENAI_API_KEY: "trial",
+      BOT_MODEL: "trial-model",
+      BOT_PROVIDER: "openai",
+      DO_NOT_TRACK: "1",
+    },
+    stdout: out,
+    stderr: out,
   },
-  stdout: out,
-  stderr: out,
-});
-const stop = () => {
+);
+const stop = (code = 0) => {
   server.kill();
   model.stop();
-  process.exit(0);
+  process.exit(code);
 };
-process.on("SIGINT", stop);
-process.on("SIGTERM", stop);
+process.on("SIGINT", () => stop());
+process.on("SIGTERM", () => stop());
 
 console.log("3/3 启动服务器……");
 for (let tries = 0; ; tries += 1) {
@@ -221,6 +237,22 @@ for (let tries = 0; ; tries += 1) {
     process.exit(1);
   }
   await Bun.sleep(1000);
+}
+// 不只相信上面那句设置：从这台电脑的其他地址试连一次，连得上就停。
+for (const { address, family, internal } of Object.values(
+  networkInterfaces(),
+).flatMap((one) => one ?? [])) {
+  if (internal || family !== "IPv4") continue;
+  const open = await Promise.race([
+    Bun.connect({ hostname: address, port: PORT, socket: { data() {} } }).then(
+      () => true,
+      () => false,
+    ),
+    Bun.sleep(3000).then(() => false),
+  ]);
+  if (!open) continue;
+  console.error(`没有只听本机：从 ${address} 也连得上，已经停掉。`);
+  stop(1);
 }
 console.log(`
 起来了：${SITE}
