@@ -281,7 +281,13 @@ export function createPhoneTaskStore(deps: {
               })
               .returning();
             if (!task) throw new Error("phone task was not written");
-            await quota.recordTaskWithin(transaction, ownerId);
+            // 记在建它的那一刻所在的月份，退的时候才退得回同一个月。
+            await quota.recordTaskWithin(
+              transaction,
+              ownerId,
+              1,
+              task.createdAt,
+            );
             return { task, reused: false };
           }),
         );
@@ -374,6 +380,7 @@ export function createPhoneTaskStore(deps: {
 
     /**
      * 不做了，不怪本人。从没开过工的没花过模型的钱，退回次数；开过工的照算。
+     * 传了 `quietMs`，就只收这么久没动静的：巡查列出来以后刚开工的不收。
      *
      * 改状态和退次数在同一笔里，只有把它从没结束改成结束的那一次才退：重复收不会多退。和 {@link start} 抢同一行，
      * 它先开了工就照算，这边先收了它就开不了工。
@@ -382,6 +389,7 @@ export function createPhoneTaskStore(deps: {
       ownerId: string,
       id: string,
       errorCode: StoppedShort,
+      quietMs?: number,
     ): Promise<void> {
       await runAsTenant(ownerId, () =>
         database.transaction(async (transaction) => {
@@ -394,7 +402,16 @@ export function createPhoneTaskStore(deps: {
               updatedAt: now(),
             })
             .where(
-              and(mine(ownerId, id), inArray(phoneTasks.status, [...ACTIVE])),
+              and(
+                mine(ownerId, id),
+                inArray(phoneTasks.status, [...ACTIVE]),
+                quietMs === undefined
+                  ? undefined
+                  : lt(
+                      phoneTasks.updatedAt,
+                      new Date(now().getTime() - quietMs),
+                    ),
+              ),
             )
             .returning({
               startedAt: phoneTasks.startedAt,

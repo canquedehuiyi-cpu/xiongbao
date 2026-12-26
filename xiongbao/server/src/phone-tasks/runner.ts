@@ -295,7 +295,7 @@ export function createPhoneTaskRunner(deps: {
       if (over && (await consentDue(task.ownerId)))
         await store.stopShort(task.ownerId, task.id, "consent_required");
       else if (lost)
-        await store.stopShort(task.ownerId, task.id, "interrupted");
+        await store.stopShort(task.ownerId, task.id, "interrupted", LOST_MS);
       else if (over)
         await store.finish(task.ownerId, task.id, {
           status: "failed",
