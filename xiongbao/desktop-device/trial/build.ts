@@ -2,12 +2,13 @@
 /**
  * Builds the trial package: a folder to unpack anywhere and open (see README.md).
  *
- *   bun desktop-device/trial/build.ts [--allow-changes]
+ *   bun desktop-device/trial/build.ts [--pulls-of OWNER/REPOSITORY] [--allow-changes]
  *
  * Writes `target/package/xiongbao-trial-<version>-<commit>/` with the shell, the runner, the licences and
  * the note for whoever tries it, and prints the folder and each program's SHA-256. The commit is the one
  * checked out, so it is refused when anything differs from it or is there besides, unless
- * `--allow-changes` says that nobody will be given the result.
+ * `--allow-changes` says that nobody will be given the result. With `--pulls-of` the note says which
+ * of that repository's open pull requests are in the package, and at which commit (included.ts).
  *
  * It needs what the device app's own build needs: the packages installed, the pinned Tauri CLI
  * (`tools/tauri-cli`) and Rust. It is built for this machine.
@@ -23,6 +24,7 @@ import {
 import { join } from "node:path";
 import { BUILD_CWD, compileArgs, hostTriple } from "../scripts/build-sidecar";
 import { APP, BUILD, derive, PRODUCT, RUNNER, SERVER } from "./derive";
+import { type Included, included, openPulls } from "./included";
 
 const EXE = process.platform === "win32" ? ".exe" : "";
 
@@ -38,10 +40,15 @@ function run(command: string[], cwd: string): string {
 }
 
 /** For Notepad, which Windows opens it with: Chinese is read as UTF-8 for certain only with the mark. */
-export function note(version: string, commit: string): string {
+export function note(
+  version: string,
+  commit: string,
+  list: readonly Included[] = [],
+): string {
+  const holds = list.map(({ commit, what }) => `${commit}  ${what}\n`).join("");
   const text = `${PRODUCT} ${version}
 提交：${commit}
-
+${holds && `\n【里面有哪些提交】\n${holds}`}
 【怎么开】
 1. 先在这台电脑上启动试用服务，它的地址是 ${SERVER}。
 2. 双击 ${APP}.exe。它没有签名，Windows 可能提示「已保护你的电脑」，点「更多信息」，再点「仍要运行」。
@@ -70,12 +77,13 @@ AppData、整个磁盘和装着正式版的文件夹不能添加。
   return `\uFEFF${text.replaceAll("\n", "\r\n")}`;
 }
 
-export function build(allowChanges: boolean): string {
+export function build(allowChanges: boolean, pullsOf?: string): string {
   const root = join(BUILD_CWD, "..");
   const commit = run(["git", "rev-parse", "HEAD"], root);
   const changed = run(["git", "status", "--porcelain"], root);
   if (changed && !allowChanges)
     throw new Error(`These differ from ${commit}:\n${changed}`);
+  const list = pullsOf ? included(root, commit, openPulls(pullsOf)) : [];
   // Written anew: git ignores it, so an old one would not show as a difference.
   run([process.execPath, "scripts/brand/third-party-notices.ts"], BUILD_CWD);
 
@@ -116,9 +124,10 @@ export function build(allowChanges: boolean): string {
   );
   for (const name of ["LICENSE", "THIRD-PARTY-NOTICES.md"])
     copyFileSync(join(BUILD_CWD, name), join(folder, name));
-  writeFileSync(join(folder, "说明.txt"), note(version, commit));
+  writeFileSync(join(folder, "说明.txt"), note(version, commit, list));
 
   console.log(`commit: ${commit}`);
+  for (const one of list) console.log(`holds: ${one.commit}  ${one.what}`);
   for (const program of [APP, RUNNER]) {
     const bytes = readFileSync(join(folder, `${program}${EXE}`));
     const sum = createHash("sha256").update(bytes).digest("hex");
@@ -128,4 +137,10 @@ export function build(allowChanges: boolean): string {
   return folder;
 }
 
-if (import.meta.main) build(process.argv.includes("--allow-changes"));
+if (import.meta.main) {
+  const at = process.argv.indexOf("--pulls-of");
+  build(
+    process.argv.includes("--allow-changes"),
+    at === -1 ? undefined : process.argv[at + 1],
+  );
+}

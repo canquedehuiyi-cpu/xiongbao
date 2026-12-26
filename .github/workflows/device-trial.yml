@@ -21,6 +21,8 @@ on:
 
 permissions:
   contents: read
+  # To say in the package which of them it holds.
+  pull-requests: read
 
 concurrency:
   group: device-trial-${{ github.event.pull_request.number || github.ref }}
@@ -45,6 +47,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+          # Every branch: which commit of each pull request is in this one is looked up in git.
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
@@ -57,9 +61,11 @@ jobs:
         working-directory: xiongbao/tools/tauri-cli
         run: bun install --frozen-lockfile --ignore-scripts
       - name: What the trial is made of, and its runner compiled and connected (bun test)
-        run: bun test ./desktop-device/trial/tests/check-source.ts ./desktop-device/trial/tests/check-guard.ts ./desktop-device/trial/tests/check-runner.ts
+        run: bun test ./desktop-device/trial/tests/check-source.ts ./desktop-device/trial/tests/check-guard.ts ./desktop-device/trial/tests/check-included.ts ./desktop-device/trial/tests/check-runner.ts
       - name: Build the trial
-        run: bun desktop-device/trial/build.ts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun desktop-device/trial/build.ts --pulls-of $env:GITHUB_REPOSITORY
       - name: The trial's shell keeps to this computer (cargo test)
         working-directory: xiongbao/desktop-device/trial/target/src-tauri
         run: cargo test --release --locked trial
