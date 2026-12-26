@@ -34,6 +34,7 @@ import type { CardPlace } from "@/lib/copilot/carry-on";
 import { ConversationProvider } from "@/lib/copilot/conversation";
 import { deploymentKeys } from "@/lib/deployment/queries";
 import { deviceKeys, type RegisteredDevice } from "@/lib/devices/queries";
+import { sidebarKeys } from "@/lib/threads/sidebar";
 import { settleReactWork } from "./settle-react-work";
 
 /**
@@ -108,6 +109,7 @@ function draw(at?: CardPlace, employeesRunOn: "cloud" | "device" = "cloud") {
     staleTime: Number.POSITIVE_INFINITY,
   });
   queryClient.setQueryData(deploymentKeys.capabilities(), { employeesRunOn });
+  queryClient.setQueryData(sidebarKeys.of({ threadId: "t1" }), {});
   const root = createRootRoute({ component: Outlet });
   const router = createRouter({
     routeTree: root.addChildren([
@@ -141,6 +143,9 @@ function draw(at?: CardPlace, employeesRunOn: "cloud" | "device" = "cloud") {
     ...view,
     asked,
     user: userEvent.setup({ document }),
+    /** 这份读数是不是已经作废、等着再读。 */
+    stale: (key: readonly unknown[]) =>
+      queryClient.getQueryState(key)?.isInvalidated,
     /** 设备列表的下一次读数到了。 */
     async read(next: Partial<RegisteredDevice>[]) {
       devices = next;
@@ -263,6 +268,7 @@ test("with the plan's only seat taken by the old computer, the card says so and 
   seats = 1;
   devices = [{ ...old, online: false }];
   const view = draw(place());
+  expect(view.stale(sidebarKeys.of({ threadId: "t1" }))).toBe(false);
   // 直接连会被服务器拒绝，所以先不给这个按钮；旧的那台只在他点了以后才移除。
   const remove = await view.findByRole("button", {
     name: "移除「我的笔记本」",
@@ -280,6 +286,8 @@ test("with the plan's only seat taken by the old computer, the card says so and 
     await view.findByRole("button", { name: "连接这台电脑" }),
   );
   expect(requests).toEqual(["DELETE /api/devices/d1"]);
+  // 输入框下面那行还写着旧电脑的名字，要跟着再读一次。
+  expect(view.stale(sidebarKeys.of({ threadId: "t1" }))).toBe(true);
   expect(opened).toEqual([DEVICE_CLIENT_CONNECT_PATH]);
   expect(view.asked).toEqual([]);
 });
