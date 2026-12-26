@@ -57,6 +57,11 @@ test("any other step not done keeps why, and loses the Bot's next step", () => {
       "Not done: The rule that allowed this was removed before it ran. Ask the person again if it is still needed.",
     ),
   ).toBe("没有执行：允许它的规则在它执行前被删除了。");
+  expect(
+    outcomeForPerson(
+      "Not done: The approved action or resolved target has changed. Ask the person again if it is still needed.",
+    ),
+  ).toBe("没有执行：要做的事或要用的电脑变了，需要重新问你。");
   // A why it has no words for is kept as it came, after 「没有执行：」.
   expect(
     outcomeForPerson(

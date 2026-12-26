@@ -295,6 +295,9 @@ function resumeLoop(
         crew.push(input);
         return { status: "running" };
       },
+      waitOnNext: async (input) => {
+        crew.push(input);
+      },
       advance: async (run) => {
         droveOn.push({ run, finished: calls.finish });
         await options.crewWorks;

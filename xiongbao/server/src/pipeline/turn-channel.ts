@@ -3,7 +3,7 @@ import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
 import { NOBODY_CAME, waitsAtComputer } from "../computer/nobody-came";
 import type { TurnRunner } from "../routines/runner";
-import { GROUP_RUN_PREFIX } from "./initiator";
+import { GROUP_RUN_PREFIX, stepThreadId } from "./initiator";
 import type { PipelineStepRunner } from "./store";
 
 /**
@@ -36,23 +36,7 @@ function approvalIdOf(
 export function createPipelineStepRunner(options: {
   /** The deployment's headless turn channel, already wired with its intelligence, runner and tools. */
   runTurn: TurnRunner;
-  /**
-   * Which conversation one step happens in.
-   *
-   * Defaults to one thread per step, named by the step's own run reference — the id the store keeps when
-   * a step parks, so the resume after an approval lands in the SAME thread and the coworker finishes its
-   * own turn instead of starting a second one.
-   */
-  threadIdFor?: (input: {
-    tenantId: string;
-    runId: string;
-    stepRunRef: string;
-  }) => string;
 }): PipelineStepRunner {
-  const threadIdFor =
-    options.threadIdFor ??
-    ((input: { stepRunRef: string }) => `group-run-${input.stepRunRef}`);
-
   return async (input) => {
     try {
       const { replyText, stopped } = await options.runTurn({
@@ -61,7 +45,9 @@ export function createPipelineStepRunner(options: {
         // crew run it belongs to rather than to a schedule nobody created.
         routineId: `${GROUP_RUN_PREFIX}${input.runId}`,
         agentId: input.agentId,
-        threadId: threadIdFor(input),
+        // One conversation per step, named by the reference the store keeps when a step parks, so the
+        // resume after an approval lands in the SAME one and the coworker finishes its own turn there.
+        threadId: stepThreadId(input.stepRunRef),
         instruction: input.instruction,
         /*
          * A crew's step is not a schedule, and the channel's default message says it is.

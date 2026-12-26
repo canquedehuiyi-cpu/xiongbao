@@ -662,6 +662,7 @@ tests/physical-gate.test.ts
 tests/picked-harness-auth.test.ts
 tests/picked-skill-tenancy.integration.test.ts
 tests/picked-skill.test.ts
+tests/pipeline-asked-again.integration.test.ts
 tests/pipeline-control.integration.test.ts
 tests/pipeline-decision.test.ts
 tests/pipeline-routes.test.ts
