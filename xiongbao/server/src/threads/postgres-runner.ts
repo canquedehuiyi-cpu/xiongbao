@@ -93,6 +93,7 @@ import {
 import {
   endedWaiting,
   onlyStopped,
+  stoppedBeforeItBegan,
   stoppingForLostAccess,
   watchForStop,
 } from "./stopped-runs";
@@ -245,18 +246,20 @@ function neverBegins(turn: EnteringTurn): boolean {
 }
 
 /**
- * What a turn hears that stands back for another: to come again later. Stopped meanwhile, it is `over`
- * instead: put back on its queue, it would be done after all.
+ * What a turn hears that stands back for another: to come again later. Stopped meanwhile, it is over
+ * instead, and noted as stopped: put back on its queue, or taken for one that had its say, it would be done
+ * after all, or shown as done.
  */
 function standBack(
   threadId: string,
   runId: string,
-  over: boolean,
+  turn: EnteringTurn,
 ): Observable<BaseEvent> {
-  if (!over)
+  if (!neverBegins(turn))
     return new Observable((subscriber) =>
       subscriber.error(new ThreadBusyError()),
     );
+  stopperOf(turn)?.(() => stoppedBeforeItBegan(runId));
   return from([
     { type: EventType.RUN_STARTED, threadId, runId } as BaseEvent,
     { type: EventType.RUN_FINISHED, threadId, runId } as BaseEvent,
@@ -1101,9 +1104,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         idleOnly &&
         (storeRunning(threadId) || enteringOthers(threadId, runId))
       )
-        return standBack(threadId, runId, neverBegins(arriving)).subscribe(
-          subscriber,
-        );
+        return standBack(threadId, runId, arriving).subscribe(subscriber);
       threadSignIns.delete(threadId);
       latestRuns.set(threadId, runId);
       const knownSignIn = signIn.then((via) => {
@@ -1251,9 +1252,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         (thrown: unknown) => {
           enter();
           if (thrown instanceof ThreadBusyError)
-            standBack(threadId, runId, neverBegins(arriving)).subscribe(
-              subscriber,
-            );
+            standBack(threadId, runId, arriving).subscribe(subscriber);
           else subscriber.error(thrown);
         },
       );
@@ -1575,8 +1574,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
      */
     const busyHere = () =>
       storeRunning(threadId) || enteringOthers(threadId, runId);
-    if (idleOnly && busyHere())
-      return standBack(threadId, runId, neverBegins(arriving));
+    if (idleOnly && busyHere()) return standBack(threadId, runId, arriving);
     // `RunAgentInput` carries no agent id, so the agent instance is the only place it lives; the
     // fallback is honest about a caller that ran an anonymous agent rather than inventing one.
     const agentId = request.agent.agentId ?? "unknown";
@@ -1844,7 +1842,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           return new Observable<BaseEvent>((subscriber) =>
             subscriber.error(new ThreadUnavailableError(QUEUED_CUT_REASON)),
           );
-        return standBack(threadId, runId, neverBegins(arriving));
+        return standBack(threadId, runId, arriving);
       }
       /*
        * Open for the delivery tools from here to the turn's end (`finish`, or a stop: `finalize`), with
