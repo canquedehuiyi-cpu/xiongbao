@@ -3,6 +3,7 @@ import type { AuditEventInput } from "../src/audit";
 import { createHostAccessBroker } from "../src/host-access/broker";
 import {
   DENIED_ON_DESKTOP,
+  HOST_OPERATION_FAILED,
   hostAccessTools,
   offeredHostAccessTools,
 } from "../src/host-access/tools";
@@ -256,6 +257,48 @@ describe("host access tools", () => {
       payload: { action: "host/list_folders", reason },
     });
   });
+
+  test.each([
+    ["the desktop had taken it: it may have run", true],
+    ["the desktop never took it: refused", false],
+  ])(
+    "a command cut off when the folder is taken back, %s",
+    async (_name, taken) => {
+      const broker = createHostAccessBroker();
+      broker.rememberGrant({
+        id: "grant-1",
+        botId: "bot-a",
+        actorId: "user-a",
+        displayName: "Project",
+        revoked: false,
+      });
+      broker.nextDesktopOperation();
+      const { auditStore, events } = auditRecorder();
+      const answer = hostAccessTools({
+        broker,
+        botId: "bot-a",
+        actorId: "user-a",
+        auditStore,
+      })
+        .find((tool) => tool.name === "host_run_command")!
+        .execute({ grantId: "grant-1", command: "sort list.txt" });
+      const waiting = () => broker.statusFor("user-a").pending.length > 0;
+      for (let index = 0; index < 20 && !waiting(); index++)
+        await Promise.resolve();
+      expect(waiting()).toBe(true);
+      if (taken)
+        expect(broker.nextDesktopOperation()?.operations).toHaveLength(1);
+
+      broker.revokeGrant("grant-1", "user-a");
+      expect(await answer).toBe(
+        `${taken ? HOST_OPERATION_FAILED : REFUSAL_MARKER} That folder grant was revoked before the operation finished.`,
+      );
+      expect(events.at(-1)?.eventType).toBe(
+        taken ? "computer.action_failed" : "computer.action_refused",
+      );
+    },
+  );
+
   /*
    * The folder worker's Deny says "The local owner denied this operation.", which the person read about
    * themselves. The server reads that sentence to record the refusal as the person's own, so Activity

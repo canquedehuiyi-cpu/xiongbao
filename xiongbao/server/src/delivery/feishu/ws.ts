@@ -1,3 +1,4 @@
+import { outsideRequest } from "../../tenant/sign-in-frame";
 import type { FeishuClient, FeishuWsEndpoint } from "./client";
 import {
   decodeFeishuFrame,
@@ -412,7 +413,8 @@ export function createFeishuWsRunner(deps: FeishuWsRunnerDeps): FeishuWsRunner {
           // ignore
         }
       }
-      void connect(generation);
+      // 管理员保存配置时叫起来的，连上以后一直开着。
+      outsideRequest(() => void connect(generation));
     },
 
     state() {

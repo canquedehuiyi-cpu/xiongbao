@@ -8,6 +8,7 @@
 import type { BaseEvent } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
 import { askedPerson } from "../agents/ask-end";
+import { answerFailed } from "../learning/tool-outcome";
 import { acceptedDelivery } from "./delivery-end";
 
 type ToolEvent = BaseEvent & {
@@ -71,6 +72,46 @@ export function endsOnQuestion(
           (type === EventType.TEXT_MESSAGE_CONTENT ||
             type === EventType.TEXT_MESSAGE_CHUNK)),
     );
+}
+
+const ASKS_PERSON_OVER: ReadonlySet<string> = new Set([
+  "computer_request_help",
+  "computer_request_secret",
+  "computer_request_sign_in",
+]);
+
+/** 这个工具是不是请本人到电脑前或登录网站。 */
+export const asksPersonOver = (tool: string): boolean =>
+  ASKS_PERSON_OVER.has(tool);
+
+/** 这一轮里请本人到电脑前或登录网站，他当场来做了。 */
+export const personCame = (events: readonly BaseEvent[]): boolean =>
+  resultIndexes(
+    events,
+    (tool, result) => ASKS_PERSON_OVER.has(tool) && !answerFailed(result),
+  ).length > 0;
+
+/** 这一轮里做成了的工具，照模型看到的名字。没认出名字的是空的。 */
+export function toolsDone(events: readonly BaseEvent[]): ReadonlySet<string> {
+  const done = new Set<string>();
+  resultIndexes(events, (tool, result) => {
+    if (mayHaveWorked(result)) done.add(tool);
+    return false;
+  });
+  return done;
+}
+
+/** 这个工具做成了，或者没等到确认：发出去了，对方有没有照做不知道（`outcomeUnknown`）。 */
+function mayHaveWorked(result: string): boolean {
+  if (!answerFailed(result)) return true;
+  try {
+    return (
+      (JSON.parse(result) as { outcomeUnknown?: unknown } | null)
+        ?.outcomeUnknown === true
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** 模型的输出或工具调用：说明这一轮在错误之后还继续了。 */

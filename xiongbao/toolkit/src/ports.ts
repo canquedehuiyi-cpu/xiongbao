@@ -107,16 +107,22 @@ export type TurnAnswered = (input: {
 export type TurnScope = <T>(
   /**
    * `runRef`: the key the caller's own card is filed under, when it is not the run id. `continuation`:
-   * the turn carries on one that stopped for a person, whose run id the snapshot names; the result says
-   * why when what it stopped for was not done (they declined it).
+   * the turn carries on one that stopped for a person, whose run id the snapshot names, with what started
+   * it; the result says so when what it stopped for was not done (`error`, when they declined it).
    */
   input: {
     cardOwnedByCaller?: boolean;
     runRef?: string;
     boardCard?: boolean;
     continuation?: {
-      snapshot: { runId: string; cardRef?: string };
-      result: { error?: string };
+      snapshot: {
+        runId: string;
+        /** The tool the turn stopped at. */
+        toolName: string;
+        cardRef?: string;
+        initiator?: AuditInitiator;
+      };
+      result: { content: string; error?: string };
     };
   },
   run: () => Promise<T>,

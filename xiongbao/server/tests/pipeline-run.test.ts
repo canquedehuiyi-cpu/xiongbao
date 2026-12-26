@@ -14,6 +14,7 @@ import {
   wakerGroups,
   workItems,
 } from "../src/db/schema";
+import { noteOnParkedStep } from "../src/pipeline/parked";
 import type { StepResult } from "../src/pipeline/store";
 import {
   createPipelineStore,
@@ -231,9 +232,9 @@ test("three steps run in order and become three cards under one parent", async (
   for (const row of rows.slice(1)) {
     expect(row.parentTaskId).toBe(started.parentTaskId);
     expect(row.status).toBe("awaiting_review");
-    expect(
-      STEPS.map((step): string | null => step.agentId),
-    ).toContain(row.executorAgentId);
+    expect(STEPS.map((step): string | null => step.agentId)).toContain(
+      row.executorAgentId,
+    );
   }
 
   /*
@@ -1009,7 +1010,9 @@ test("a denied approval stops the run and takes the ask off the board", async ()
   expect(parked.status).toBe("awaiting_action");
   const stepRunRef = parked.steps[1]?.runRef;
 
-  await runAsTenant(tenant, () => approvals.decide(tenant, asked, "deny", "web"));
+  await runAsTenant(tenant, () =>
+    approvals.decide(tenant, asked, "deny", "web"),
+  );
 
   /*
    * The refusal reaches the run through the same door an approval does: the replayed turn's own
@@ -1103,6 +1106,61 @@ test("driving a parked run re-runs nothing, and the answer can find the run it b
   expect(
     await pipeline.runHoldingApproval({ approvalId: "ap-quiet" }),
   ).toBeNull();
+});
+
+test("a step nobody comes back to says why while it is parked, and no longer once the person moves on", async () => {
+  const note = "员工不会自己回来做这一步。";
+  const pipeline = build(async ({ agentId }) =>
+    agentId === STEPS[1]!.agentId
+      ? ({ status: "awaiting_action", note } as const)
+      : ({ status: "done", output: `ok:${agentId}` } as const),
+  );
+  const templateId = await pipeline.createTemplate({
+    tenantId: tenant,
+    groupId,
+    name: "停在网页验证上的流水线",
+    steps: STEPS,
+  });
+  const parked = async () => {
+    const { runId } = await pipeline.start({
+      tenantId: tenant,
+      templateId,
+      task: "停在网页验证上",
+      initiatedBy: tenant,
+    });
+    const { steps } = await pipeline.advance({ tenantId: tenant, runId });
+    expect([steps[1]?.state, steps[1]?.error]).toEqual([
+      "awaiting_action",
+      note,
+    ]);
+    return { tenantId: tenant, runId };
+  };
+  for (const [moved, state] of [
+    [await pipeline.resume({ ...(await parked()), output: "好了" }), "done"],
+    [await pipeline.skip(await parked()), "skipped"],
+    [await pipeline.abort(await parked()), "aborted"],
+  ] as const) {
+    const step = moved.steps[1];
+    expect([step?.state, step?.error ?? "没有原因"]).toEqual([
+      state,
+      "没有原因",
+    ]);
+  }
+  // Said later, it reaches only the step it is about, while the run is still parked there.
+  const run = await parked();
+  const say = async (reason: string, at: number) =>
+    runAsTenant(tenant, async () => {
+      const runRef = (await pipeline.inspect(run))?.steps[at]?.runRef as string;
+      await noteOnParkedStep(database, { ...run, runRef, reason });
+    });
+  await say("晚了", 0);
+  await say("熊宝账号断开了。", 1);
+  expect((await pipeline.inspect(run))?.steps[1]?.error).toBe(
+    "熊宝账号断开了。",
+  );
+  await pipeline.resume({ ...run, output: "好了" });
+  await say("晚了", 1);
+  expect(JSON.stringify(await pipeline.inspect(run))).not.toContain("晚了");
 });
 
 /**

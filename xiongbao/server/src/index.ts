@@ -530,6 +530,7 @@ import { createPhoneTaskStore } from "./phone-tasks/store";
 import { phoneTaskToolsNow } from "./phone-tasks/turn-scope";
 import { createActionStepRunner } from "./pipeline/action-step";
 import { createDecisionReview } from "./pipeline/decision-review";
+import { runCalledOff } from "./pipeline/parked";
 import { createPipelineRoutes } from "./pipeline/routes";
 import { createPipelineStore } from "./pipeline/store";
 import { createPipelineStepRunner } from "./pipeline/turn-channel";
@@ -5266,6 +5267,7 @@ await startupLifecycle.run(async (startup) => {
           }),
           pipeline: pipelineStore,
           automations: automationStore,
+          board: taskProjector,
         }),
         2_000,
       ),
@@ -6936,6 +6938,8 @@ await startupLifecycle.run(async (startup) => {
           actorFor,
           notify: (scope, input) => deliveryNotifications(scope, input),
           board: taskProjector,
+          calledOff: (tenantId, initiator) =>
+            runCalledOff(database, tenantId, initiator),
           reopen: (item) => reopenStoppedAnswer(database, item, taskProjector),
         }),
         2_000,

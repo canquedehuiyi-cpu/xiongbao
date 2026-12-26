@@ -19,11 +19,13 @@ import {
   routineRuns,
   signInRequests,
 } from "../db/schema";
+import { crewRunOf, noteOnParkedStep } from "../pipeline/parked";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
 import { carryOnSaid } from "../threads/stopped-runs";
 import {
   cutSinceNoted,
+  FLOW_WAIT_CUT_REASON,
   ownAlsoEnds,
   QUEUED_CUT_REASON,
   refusedAtCut,
@@ -88,7 +90,7 @@ export async function endsWaitAtCut(
   const { runId } = (continuation ?? {}) as { runId?: unknown };
   if (
     typeof runId !== "string" ||
-    !(await cutSinceNoted(ownerUserId, runId, async () => cutNow))
+    !(await cutSinceNoted(ownerUserId, runId, async () => cutNow, transaction))
   )
     return false;
   const work = await arrangedBy(
@@ -254,6 +256,17 @@ export async function takeBackWaits(
         )
         .returning({ id: automationFirings.id })
     : [];
+  for (const { continuation } of ended) {
+    const runId = crewRunOf(initiatorOf(continuation));
+    const runRef = cardOf(continuation);
+    if (runId && runRef)
+      await noteOnParkedStep(transaction, {
+        tenantId,
+        runId,
+        runRef,
+        reason: FLOW_WAIT_CUT_REASON,
+      });
+  }
   const cards = new Set(
     [
       ...firings.map(({ id }) => id),

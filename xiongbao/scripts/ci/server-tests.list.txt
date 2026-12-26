@@ -260,6 +260,7 @@ tests/channel-summary.integration.test.ts
 tests/channel-titler.test.ts
 tests/channel-turn-work.integration.test.ts
 tests/channel-work.integration.test.ts
+tests/chat-app-accepted.test.ts
 tests/chat-server-computer-tools-config.test.ts
 tests/chat-server-tools.integration.test.ts
 tests/chat-turn-notice.integration.test.ts
@@ -647,6 +648,7 @@ tests/passwords-store.integration.test.ts
 tests/people-last-sign-in.integration.test.ts
 tests/people-paging.integration.test.ts
 tests/people-routes.test.ts
+tests/person-came-late.integration.test.ts
 tests/person-chat-marker.test.ts
 tests/persona.test.ts
 tests/personal-activity-report.integration.test.ts
@@ -988,6 +990,7 @@ tests/tool-selection-environment-restoration-driver.test.ts
 tests/tool-selection-environment-restoration.test.ts
 tests/tool-selection.integration.test.ts
 tests/toolkit-imports.test.ts
+tests/turn-acted.integration.test.ts
 tests/turn-artifacts-chat.integration.test.ts
 tests/turn-artifacts-replay.integration.test.ts
 tests/turn-artifacts-turns.test.ts

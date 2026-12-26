@@ -477,7 +477,7 @@ export function createWakerAutomationExecutor(
             inputs,
           });
         ({ status, error: reason } = await (signIn
-          ? withWorkSignIn(ownerUserId, signIn.via, start)
+          ? withWorkSignIn(ownerUserId, signIn, start)
           : start()));
       } catch (error) {
         if (error instanceof QuotaExceeded) {
@@ -624,7 +624,7 @@ export function createWakerAutomationExecutor(
           cardOwnedByCaller: carded,
         });
       ({ replyText, ...produced } = await (signIn
-        ? withWorkSignIn(ownerUserId, signIn.via, turn)
+        ? withWorkSignIn(ownerUserId, signIn, turn)
         : turn()));
       // Stopped half-way by its person: what it had said is not this firing's result.
       if (produced.stopped) throw new Error(RUN_ENDED_EARLY);

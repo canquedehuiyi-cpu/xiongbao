@@ -1,17 +1,19 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   AbstractAgent,
   type AgentSubscriber,
   type BaseEvent,
   EventType,
+  type Message,
   type RunAgentInput,
   type RunAgentParameters,
   type RunAgentResult,
 } from "@ag-ui/client";
 import { eq, inArray } from "drizzle-orm";
-import { EMPTY } from "rxjs";
+import { EMPTY, lastValueFrom } from "rxjs";
 import {
+  mintedAt,
   mintRunAssertion,
   readRunAssertion,
 } from "../src/agents/callback-token";
@@ -35,6 +37,7 @@ import {
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createTurnRunner } from "../src/routines/run-turn";
+import { createRoutineRunner } from "../src/routines/runner";
 import { CARD_CUT_REASON, heldSinceCut } from "../src/tasks/account-cut";
 import { createCardAutonomy } from "../src/tasks/card-autonomy";
 import { createBoardCards } from "../src/tasks/claim";
@@ -51,13 +54,20 @@ import {
   withSignInFrame,
   withWorkSignIn,
 } from "../src/tenant/sign-in-frame";
-import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import {
+  PostgresAgentRunner,
+  whenRunPersisted,
+} from "../src/threads/postgres-runner";
+import { asPersonChat } from "../src/threads/unattended-card";
 import { createWorkQueue } from "../src/work/queue";
 import { accountEmail } from "../src/xiongbao-account/identity";
 import {
   configureSignIn,
+  createSignInOfWork,
   endedAtCut,
   markedAtCut,
+  NOT_STARTED_CUT_REASON,
+  noteCutAt,
   noteRunEndsWithAccount,
   pauseAccountWork,
   QUEUED_CUT_REASON,
@@ -280,6 +290,314 @@ test.each([
     else expect(outcome).toBe("我先看看");
   },
 );
+
+test("别的副本断开又马上恢复，停止没传到这里：断开前收下的一轮自己停下，凭证按收下的时刻记；断开以后才来的照常答完", async () => {
+  const who = await person();
+  const key = "x".repeat(44);
+  const before = await halfSaid(who);
+  await Bun.sleep(5);
+  const at = Date.now();
+  await asPlatform(() => noteCutAt(database, who.id, at));
+  await Bun.sleep(5);
+  // 员工这时才拿到凭证：签得比断开晚，这一轮却是断开前收下的。
+  const assertion = createRunSigner(key)(who.id)(who.agentId, before.runId);
+  const signed = readRunAssertion(assertion, key);
+  expect(signed?.endsWithAccount).toBe(before.runId);
+  expect(signed?.acceptedAt).toBeLessThan(at);
+  expect(mintedAt(assertion, key)).toBeGreaterThan(at);
+  const after = await halfSaid(who);
+  expect(((await before.ended) as Error).message).toBe(QUEUED_CUT_REASON);
+  after.agent.finish();
+  expect(await after.ended).toBe("我先看看");
+}, 20_000);
+
+/** 断开又马上恢复：对应看起来一直是好的，只有那个时刻记着。 */
+const cutAndBack = async (userId: string) => {
+  await Bun.sleep(5);
+  await setCut(userId);
+  await asPlatform(() => noteCutAt(database, userId));
+  await setCut(userId, false);
+  await Bun.sleep(5);
+};
+
+test.each([
+  ["凭熊宝登录", "xiongbao", true],
+  ["凭邮箱登录", "own", false],
+] as const)(
+  "网页上%s交代的一句，还在准备员工时断开又恢复了：凭熊宝的不开跑，凭邮箱的照做",
+  async (_, via, stops) => {
+    const who = await person();
+    const { agent, ended } = startTurn(
+      who,
+      (work) => withSignInFrame(async () => ({ userId: who.id, via }), work),
+      () => cutAndBack(who.id),
+    );
+    if (!stops) await agent.said.promise;
+    agent.finish();
+    const outcome = await ended;
+    expect(agent.ran).toBe(!stops);
+    if (stops) expect((outcome as Error).message).toBe(QUEUED_CUT_REASON);
+    else expect(outcome).toBe("我先看看");
+  },
+);
+
+/** 本人在网页对话里发一句，`meanwhile`：收下以后、开始以前发生的事。答这段对话里留下的话。 */
+async function sentFromPage(
+  who: { id: string; agentId: string },
+  via: SignedInWith,
+  meanwhile: () => Promise<void>,
+  threadId = `thread-${randomUUID()}`,
+  messages: Message[] = [
+    { id: randomUUID(), role: "user", content: "查一下订单" },
+  ],
+) {
+  const agent = new HalfSaid({ agentId: who.agentId });
+  agent.setMessages(messages);
+  agent.finish();
+  const runId = randomUUID();
+  // 开跑以前要问的那几件事，问到这里时。
+  const runner = new PostgresAgentRunner(
+    database,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async () => {
+      await meanwhile();
+      return null;
+    },
+  );
+  const input = {
+    threadId,
+    runId,
+    messages,
+    state: {},
+    tools: [],
+    context: [],
+    forwardedProps: {},
+  };
+  const refused = await runAsTenant(who.id, () =>
+    withSignInFrame(
+      async () => ({ userId: who.id, via }),
+      () =>
+        asPersonChat(() =>
+          lastValueFrom(runner.run({ threadId, agent, input })),
+        ),
+    ),
+  ).then(
+    () => null,
+    (error: Error) => error.message,
+  );
+  await whenRunPersisted(runId);
+  return { ran: agent.ran, refused, said: await saidIn(who.id, threadId) };
+}
+
+/** 这段对话里留下的话。 */
+async function saidIn(userId: string, threadId: string) {
+  const [row] = await runAsTenant(userId, () =>
+    database.select().from(threads).where(eq(threads.id, threadId)),
+  );
+  return ((row?.messagesSnapshot ?? []) as { content: string }[]).map(
+    ({ content }) => content,
+  );
+}
+
+test.each([
+  ["凭熊宝登录", "xiongbao", "断开着", true],
+  ["凭熊宝登录", "xiongbao", "又恢复了", true],
+  ["凭邮箱登录", "own", "又恢复了", false],
+] as const)(
+  "网页对话里%s（%s）刚发的一句，还没开始就断开，%s：说的话留在对话里；没做的写明没有交给员工",
+  async (_, via, then, stops) => {
+    const who = await person();
+    expect(
+      await sentFromPage(who, via, () =>
+        then === "又恢复了" ? cutAndBack(who.id) : setCut(who.id),
+      ),
+    ).toEqual({
+      ran: !stops,
+      refused: null,
+      said: ["查一下订单", stops ? NOT_STARTED_CUT_REASON : "我先看看"],
+    });
+  },
+);
+
+test("员工发过邮件、画了张图，页面带着结果自己再叫它一次，还没开始就断开：不说什么都没有做", async () => {
+  const who = await person();
+  const called = (id: string, name: string, content: string): Message[] => [
+    {
+      id: randomUUID(),
+      role: "assistant",
+      content: "",
+      toolCalls: [
+        { id, type: "function", function: { name, arguments: "{}" } },
+      ],
+    },
+    { id: randomUUID(), role: "tool", toolCallId: id, content },
+  ];
+  const threadId = `thread-${randomUUID()}`;
+  const messages: Message[] = [
+    { id: randomUUID(), role: "user", content: "把报价发给客户，再画张图" },
+    ...called("a", "mail_send", "发好了"),
+    ...called("b", "showBarChart", "画好了"),
+  ];
+  const { said, ...rest } = await sentFromPage(
+    who,
+    "xiongbao",
+    () => cutAndBack(who.id),
+    threadId,
+    messages,
+  );
+  expect(rest).toEqual({ ran: false, refused: null });
+  expect(said.slice(-2)).toEqual(["画好了", QUEUED_CUT_REASON]);
+  // 已经在对话里的一句，页面又交来一次：也说不准做过没有。
+  const again = await sentFromPage(
+    who,
+    "xiongbao",
+    () => cutAndBack(who.id),
+    threadId,
+    messages.slice(0, 1),
+  );
+  expect(again.said).not.toContain(NOT_STARTED_CUT_REASON);
+});
+
+test("同一段对话里另一轮断开时被停下、还在收尾，又发来的一句还没开始：那一轮说过的话留着", async () => {
+  const who = await person();
+  const first = await halfSaid(who, (work) => work());
+  const stopping = Promise.withResolvers<void>();
+  first.agent.abortRun = () => stopping.resolve();
+  const second = await sentFromPage(
+    who,
+    "xiongbao",
+    async () => {
+      await cutAndBack(who.id);
+      await first.runner.stopTenant(who.id, { keepOwn: true });
+      await stopping.promise;
+    },
+    `thread-${first.runId}`,
+  );
+  expect([second.ran, second.refused]).toEqual([false, QUEUED_CUT_REASON]);
+  first.agent.finish();
+  await first.ended;
+  await whenRunPersisted(first.runId);
+  expect(await saidIn(who.id, `thread-${first.runId}`)).toContain("我先看看");
+});
+
+test("同一段对话里凭邮箱登录交代的正在做，又凭熊宝发了一句，还没开始就断开：正在做的不被它顶掉", async () => {
+  const who = await person();
+  const first = await halfSaid(who, (work) =>
+    withWorkSignIn(who.id, "own", work),
+  );
+  const second = await sentFromPage(
+    who,
+    "xiongbao",
+    () => cutAndBack(who.id),
+    `thread-${first.runId}`,
+  );
+  expect(second.ran).toBe(false);
+  expect(second.refused).toBe(QUEUED_CUT_REASON);
+  first.agent.finish();
+  expect(await first.ended).toBe("我先看看");
+});
+
+test.each([
+  ["刚收下", "xiongbao", "failed"],
+  ["刚收下", "own", "succeeded"],
+  ["准备员工", "xiongbao", "failed"],
+  ["排队等对话", "xiongbao", "failed"],
+] as const)(
+  "点了立即运行，%s时断开又恢复了（%s）：运行记录写着 %s",
+  async (when, via, status) => {
+    const who = await person();
+    const { agent, turn } = turnsOf(who, async () => {
+      if (when === "准备员工") await cutAndBack(who.id);
+    });
+    agent.finish();
+    const finished: unknown[] = [];
+    const runner = createRoutineRunner({
+      routineStore: {
+        runContext: async () => {
+          if (when === "刚收下") await cutAndBack(who.id);
+          return {
+            routineId: "routine",
+            ownerUserId: who.id,
+            tenantId: who.id,
+            agentId: who.agentId,
+            channelId: "channel",
+            instruction: "查一下订单",
+            signedInWith: via,
+          };
+        },
+        finishRun: async (_id: string, ...how: unknown[]) => {
+          finished.push(how.slice(0, 2));
+        },
+        consecutiveFailures: async () => 1,
+      },
+      channelStore: {
+        get: async () => ({ id: "channel", threadId: `t-${randomUUID()}` }),
+        recordActivity: async () => undefined,
+        signalBusy: async () => undefined,
+      },
+      runTurn: turn,
+      signInOf: createSignInOfWork({
+        database,
+        abortRun: async () => undefined,
+      }),
+    } as unknown as Parameters<typeof createRoutineRunner>[0]);
+    const runs = () =>
+      when === "排队等对话"
+        ? runner.attempt(
+            { routineRunId: "run", tenantId: who.id, carded: false },
+            Date.now() - 60_000,
+          )
+        : runner.run("run");
+    if (when === "排队等对话") await cutAndBack(who.id);
+    await withSignInFrame(async () => ({ userId: who.id, via }), runs);
+    expect(agent.ran).toBe(status === "succeeded");
+    expect(finished).toMatchObject([
+      status === "failed" ? [status, QUEUED_CUT_REASON] : [status],
+    ]);
+  },
+);
+
+test("服务器的钟和数据库的差几秒：断开前后收下的一轮照样分得清", async () => {
+  try {
+    for (const skew of [2_000, -2_000]) {
+      const who = await person();
+      const cut = Date.now() + skew;
+      setSystemTime(cut);
+      await asPlatform(() => noteCutAt(database, who.id));
+      expect([
+        await endedAtCut(who.id, randomUUID(), cut - 100),
+        await endedAtCut(who.id, randomUUID(), cut + 100),
+      ]).toEqual([true, false]);
+      setSystemTime();
+    }
+  } finally {
+    setSystemTime();
+  }
+});
+
+test("查不到断没断开时：别处运行的员工拿凭证来的不放行，一轮收尾照旧算答完", async () => {
+  const who = await person();
+  configureSignIn({
+    database: {
+      select: () => {
+        throw new Error("数据库连不上");
+      },
+    } as never,
+  });
+  const [mine, theirs] = [randomUUID(), randomUUID()];
+  noteRunEndsWithAccount(mine, who.id);
+  try {
+    expect([
+      await endedAtCut(who.id, mine),
+      await endedAtCut(who.id, theirs, Date.now()),
+    ]).toEqual([false, true]);
+  } finally {
+    configureSignIn({ database });
+  }
+});
 
 test("断开时一个字还没说的一轮：说成停下了，不说成看过了、没什么要说", async () => {
   for (const cut of [true, false]) {

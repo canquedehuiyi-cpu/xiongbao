@@ -6,9 +6,17 @@
  * 不一定。所以由对话运行器在它停下的那一刻记，收尾的各处来问这里，不靠事后去猜。
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { type AbstractAgent, type BaseEvent, EventType } from "@ag-ui/client";
+import {
+  type AbstractAgent,
+  type BaseEvent,
+  EventType,
+  type Message,
+} from "@ag-ui/client";
 import { onlyEndedEarly } from "@xiongbao/shared/run-stop";
-import { isHeadlessWaitingEvent } from "@xiongbao/toolkit/headless-tools";
+import {
+  type HeadlessWaiting,
+  isHeadlessWaitingEvent,
+} from "@xiongbao/toolkit/headless-tools";
 import { isBotPaused } from "../agents/lifecycle";
 import { endsOnQuestion, ownDeliveryAccepted } from "../tasks/delivery-stream";
 import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
@@ -17,9 +25,31 @@ const waits = (event: BaseEvent): boolean =>
   event.type === EventType.CUSTOM &&
   isHeadlessWaitingEvent((event as { name?: unknown }).name);
 
-/** 这一轮停下来是在等人（批准、到电脑前），不是说完了：等到了另起一轮接着做。 */
-export const endedWaiting = (events: readonly BaseEvent[]): boolean =>
-  events.some(waits);
+/** 这一轮停下来是在等人（批准、到电脑前），不是说完了：等到了另起一轮接着做。答它等的是什么。 */
+export const endedWaiting = (
+  events: readonly BaseEvent[],
+): HeadlessWaiting | undefined =>
+  (events.find(waits) as { value?: HeadlessWaiting } | undefined)?.value;
+
+/** 这一轮一句话也没说，不算做完了什么。`earlier`：开始以前就有的那些话。 */
+export const saidNothing = (
+  events: readonly BaseEvent[],
+  earlier: ReadonlySet<string>,
+): boolean =>
+  !events.some((event) => {
+    if (
+      event.type === EventType.TEXT_MESSAGE_CONTENT ||
+      event.type === EventType.TEXT_MESSAGE_CHUNK
+    )
+      return Boolean((event as { delta?: string }).delta?.trim());
+    if (event.type !== EventType.MESSAGES_SNAPSHOT) return false;
+    return (event as { messages?: Message[] }).messages?.some(
+      (message) =>
+        message.role === "assistant" &&
+        !earlier.has(message.id) &&
+        Boolean(message.content?.trim()),
+    );
+  });
 
 const ends = (event: BaseEvent): boolean =>
   event.type === EventType.RUN_FINISHED ||

@@ -645,7 +645,7 @@ export class TokenRefusedError extends McpServerError {
     message: string,
     readonly code: string | null,
   ) {
-    super(message);
+    super(message, false, true);
     this.name = "TokenRefusedError";
   }
 }

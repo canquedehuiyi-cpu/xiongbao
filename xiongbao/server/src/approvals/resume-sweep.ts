@@ -13,7 +13,11 @@ import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import type { GroupConversations } from "../channels/group";
 import type { ChannelStore } from "../channels/routes";
-import { NOBODY_CAME, waitsAtComputer } from "../computer/nobody-came";
+import {
+  NOBODY_CAME,
+  stepAtComputer,
+  waitsAtComputer,
+} from "../computer/nobody-came";
 import type { Database } from "../db/client";
 import {
   approvalRequests,
@@ -22,8 +26,10 @@ import {
   routineRuns,
 } from "../db/schema";
 import type { DeliveryScope } from "../delivery/types";
+import { CALLED_OFF_REASONS, runCalledOff } from "../pipeline/parked";
 import { APPROVAL_RESUME_GATED_REASON } from "../recovery/abandoned-work";
 import type { ResponsibilityStore } from "../responsibilities/types";
+import type { TaskProjector } from "../tasks/projector";
 import { isAccessRevoked } from "../tenant/access";
 import {
   assertPersonTenant,
@@ -105,7 +111,9 @@ export type ResumablePipeline = {
   }): Promise<unknown>;
   runHoldingApproval(input: {
     approvalId: string;
-  }): Promise<{ runId: string; tenantId: string } | null | undefined>;
+  }): Promise<
+    { runId: string; tenantId: string; flowId?: string } | null | undefined
+  >;
   resume(input: {
     tenantId: string;
     runId: string;
@@ -184,6 +192,8 @@ export function createApprovalResumeTick(deps: {
    * (`reopenStoppedApproval`). Answers whether it did: one already carried out does not.
    */
   reopen?: (approval: { id: string; ownerUserId: string }) => Promise<boolean>;
+  /** The board, whose card of work that was called off is closed here: no turn is there to. */
+  board?: Pick<TaskProjector, "finished">;
   /** An automation firing that stopped for this approval (D06), settled once the turn continued. */
   automations?: {
     /** With `failure`, the carried-on turn started and failed: the firing fails with it. */
@@ -347,11 +357,16 @@ export function createApprovalResumeTick(deps: {
             }
             /**
              * A crew's step parked on this approval gets its answer, or why there is none, in its owner's
-             * frame; what follows in its plan is left for after this decision.
+             * frame; what follows in its plan is left for after this decision. `stoppedAt`: its turn, carried
+             * on, stopped for its person at the computer, and the step does as when a turn first stops there
+             * (`pipeline/turn-channel.ts`).
              */
             const answerCrew = async (
               approvalId: string,
-              answer: { output: string } | { error: string },
+              said:
+                | { output: string }
+                | { error: string }
+                | { stoppedAt: Record<string, unknown> },
             ): Promise<void> => {
               const parkedCrew = await pipeline?.runHoldingApproval({
                 approvalId,
@@ -365,6 +380,14 @@ export function createApprovalResumeTick(deps: {
                   )
                 : undefined;
               if (!pipeline || !parkedCrew || !crewTenant) return;
+              const waited =
+                "stoppedAt" in said
+                  ? stepAtComputer(said.stoppedAt, Boolean(parkedCrew.flowId))
+                  : undefined;
+              // The runner leaves its card open and says beside it whether the Bot comes back to it.
+              if (waited && !waited.fails) return;
+              const answer =
+                "stoppedAt" in said ? { error: NOBODY_CAME } : said;
               const resumed = await runAsTenant(crewTenant, () =>
                 pipeline.resume({
                   tenantId: crewTenant,
@@ -659,10 +682,10 @@ export function createApprovalResumeTick(deps: {
                         sql`${routineRuns.waiting}->>'approvalId' = ${approvalId}`,
                       ),
                     );
-                // Its person at the computer, or a sign-in: the crew step and the firing end here.
+                // Its person at the computer, or a sign-in: the firing ends here, and so does a flow's step.
                 if (!next && waitsAtComputer(waiting)) {
                   await tell("crew", () =>
-                    answerCrew(approvalId, { error: NOBODY_CAME }),
+                    answerCrew(approvalId, { stoppedAt: waiting }),
                   );
                   await tell("firing", () =>
                     settleFiring(snapshot.initiator, NOBODY_CAME),
@@ -775,6 +798,33 @@ export function createApprovalResumeTick(deps: {
                     GROUP_WAITING_ENDED,
                   );
                   return APPROVAL_ACCESS_REVOKED;
+                }
+                /*
+                 * The crew's run that asked was called off by its person since: what they allow now is not
+                 * done, and nothing goes on. Whoever it had handed the work to has a card of its own.
+                 */
+                const { continuation } = action;
+                if (
+                  await runCalledOff(
+                    database,
+                    action.actorId,
+                    continuation?.initiator,
+                  )
+                ) {
+                  const reason = CALLED_OFF_REASONS[became];
+                  await endWaiters(continuation?.initiator, reason);
+                  if (continuation)
+                    await deps.board
+                      ?.finished({
+                        tenantId: action.actorId,
+                        runRef: continuation.cardRef ?? continuation.runId,
+                        stopped: true,
+                        onlyUnsettled: true,
+                      })
+                      .catch((error) =>
+                        console.error("task projection failed", error),
+                      );
+                  return reason;
                 }
                 /*
                  * Decided before the person's 熊宝 account was cut and not gone on with since: denied, done

@@ -46,6 +46,8 @@ export type ComputerControlState = {
   secretWanted?: string;
   secretRef?: string;
   secretSnapshotId?: number;
+  /** Nobody entered the last value asked for: its request ran out of time. A computer from before this never says. */
+  secretExpired?: true;
   /**
    * Set when this Bot's browser runs on the tenant's own machine rather than in a container (F2).
    * The surface offers the live screen from there, and says whose machine it is.

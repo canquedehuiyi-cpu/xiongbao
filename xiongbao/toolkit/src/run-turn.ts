@@ -726,21 +726,53 @@ export function settle(evidence: TurnEvidence): TurnOutcome {
  * turn completed, with an empty reply.
  */
 /**
- * Whether a turn that failed had asked for a tool first, keyed by the error it failed with.
+ * The tools a turn that failed had asked for first, keyed by the error it failed with.
  *
  * A failure before any tool was asked for did nothing anywhere, so its work can be done again from
- * the start; after one, doing it again may do that thing twice. Read with {@link askedForAToolBefore}.
+ * the start; after one, doing it again may do that thing twice. Read with {@link askedForAToolBefore}
+ * and {@link toolsAskedBefore}.
  */
-const toolsBeforeFailure = new WeakMap<object, boolean>();
+const toolsBeforeFailure = new WeakMap<object, readonly AskedTool[]>();
+
+/** A tool a turn asked for, and what it answered: no `result` for one that never did. */
+export type AskedTool = { name: string; result?: string };
+
+/** Which tools the turn that failed with `error` had asked for: none for an error no turn recorded. */
+export function toolsAskedBefore(error: unknown): readonly AskedTool[] {
+  return typeof error === "object" && error !== null
+    ? (toolsBeforeFailure.get(error) ?? [])
+    : [];
+}
+
+/** The tools asked for in these messages, in order. A result whose call is not among them has no name. */
+function toolsAskedIn(messages: readonly Message[]): AskedTool[] {
+  const asked = new Map<string, AskedTool>();
+  for (const message of messages) {
+    if (message.role === "assistant")
+      for (const call of message.toolCalls ?? [])
+        asked.set(call.id, { name: call.function.name });
+    if (message.role === "tool")
+      asked.set(message.toolCallId, {
+        name: asked.get(message.toolCallId)?.name ?? "",
+        result:
+          typeof message.content === "string"
+            ? message.content
+            : JSON.stringify(message.content),
+      });
+  }
+  return [...asked.values()];
+}
 
 /**
  * Whether the turn that failed with `error` had asked for a tool before it did: `undefined` for an
  * error no turn recorded, which a caller treats as "it may have".
  */
 export function askedForAToolBefore(error: unknown): boolean | undefined {
-  return typeof error === "object" && error !== null
-    ? toolsBeforeFailure.get(error)
-    : undefined;
+  const tools =
+    typeof error === "object" && error !== null
+      ? toolsBeforeFailure.get(error)
+      : undefined;
+  return tools && tools.length > 0;
 }
 
 export class EmptyTurnError extends Error {
@@ -1331,21 +1363,19 @@ export function createTurnRunner(options: {
       componentNames: components?.names ?? new Set(),
       ...(handedIn ? { handedIn, conversation: [...agent.messages] } : {}),
     });
-    if (
-      outcome.kind === "failed" &&
-      typeof outcome.error === "object" &&
-      outcome.error !== null
-    )
-      toolsBeforeFailure.set(
-        outcome.error,
-        added.some(
-          (message) =>
-            message.role === "tool" ||
-            (message.role === "assistant" &&
-              (message.toolCalls?.length ?? 0) > 0),
-        ),
-      );
-    const reply = await conclude(outcome, stopPromise, turnTimeoutMs);
+    const asked = toolsAskedIn(added);
+    const reply = await conclude(outcome, stopPromise, turnTimeoutMs).catch(
+      (error: unknown) => {
+        // One that ended without a word or ran out of time is only recorded for having asked.
+        if (
+          typeof error === "object" &&
+          error !== null &&
+          (asked.length > 0 || outcome.kind === "failed")
+        )
+          toolsBeforeFailure.set(error, asked);
+        throw error;
+      },
+    );
     /*
      * Only here, once the turn has answered: a refused, failed or waiting turn did not finish on any
      * model and handed nothing over, so the host hears of none of them.

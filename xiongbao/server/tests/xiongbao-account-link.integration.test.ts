@@ -2557,10 +2557,20 @@ test("断开前的登录不会复活：账号恢复、注销后改绑新的，�
       expect(await open.whoAmI()).toBe(user.id);
     const run = randomUUID();
     noteRunEndsWithAccount(run, user.id);
+    const accepted = Date.now();
     expect(await endedAtCut(user.id, run)).toBe(false);
+    await Bun.sleep(5);
+    // 断开它的是旧版本：没有记下时刻。
+    const unnoted = () =>
+      asPlatform(() =>
+        database
+          .delete(verifications)
+          .where(eq(verifications.id, `xiongbao-account-cut:${user.id}`)),
+      );
     if (next === "恢复") {
       aigc.accounts.set(id, { userName: "小王", disabled: true });
       await service.check(id);
+      await unnoted();
       aigc.accounts.set(id, { userName: "小王", disabled: false });
       expect(await service.check(id)).toBe("active");
     } else {
@@ -2572,6 +2582,7 @@ test("断开前的登录不会复活：账号恢复、注销后改绑新的，�
         expired: true,
       });
       await service.check(id);
+      await unnoted();
       await back.signIn(user.email);
       expect((await back.start()).status).toBe(200);
       expect(await back.enter(ticketFor(other))).toBe(CONFIRM_PAGE);
@@ -2582,6 +2593,8 @@ test("断开前的登录不会复活：账号恢复、注销后改绑新的，�
     for (const old of [user, page, phone])
       expect(await old.whoAmI()).toBeUndefined();
     expect(await endedAtCut(user.id, run)).toBe(true);
+    // 别的进程不认得这一轮，只能照凭证上收下的时刻问。
+    expect(await endedAtCut(user.id, randomUUID(), accepted)).toBe(true);
     await phone.signIn(user.email);
     expect(await phone.whoAmI()).toBe(user.id);
   }
