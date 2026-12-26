@@ -6,9 +6,22 @@ import {
 } from "@xiongbao/shared/legal-materials";
 import { resolveTenantPackageDirectory } from "../tenant-package-path";
 
+/**
+ * What somebody agrees to: the version and the texts themselves. Screens send it back as they got it, so
+ * that a text changed without a new version is never agreed to by a page that still showed the old one.
+ */
+export const revisionOf = ({
+  version,
+  contentDigest,
+}: Pick<PublishedLegal, "version" | "contentDigest">): string =>
+  `${version}-${contentDigest.slice(0, 12)}`;
+
+/** The words, whichever way the file ends its lines: a checkout on Windows must not ask everybody again. */
+const words = (text: string) => text.replace(/\r\n?/g, "\n").trim();
+
 /** What this deployment publishes, or everything that still keeps it from publishing anything. */
 export type PublishedLegal = LegalMaterials & {
-  /** SHA-256 of both texts, kept with each agreement: what was agreed to, whatever the version says. */
+  /** SHA-256 of both texts, kept with each agreement: another text is asked for again, whatever the version says. */
   contentDigest: string;
 };
 
@@ -27,7 +40,9 @@ export function loadLegalMaterials(packageDirectory: string): LegalState {
     published: {
       ...materials,
       contentDigest: createHash("sha256")
-        .update(JSON.stringify([materials.terms, materials.privacy]))
+        .update(
+          JSON.stringify([words(materials.terms), words(materials.privacy)]),
+        )
         .digest("hex"),
     },
     problems: [],

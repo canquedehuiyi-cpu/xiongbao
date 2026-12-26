@@ -248,7 +248,7 @@ function SignScreen() {
   const { data: options } = useQuery(authProvidersQueryOptions());
   const { data: legal } = useQuery(legalSummaryQueryOptions());
   /** The texts a new account agrees to, where this deployment has published them. */
-  const legalVersion = legal?.published ? legal.version : undefined;
+  const legalVersion = legal?.published ? legal.revision : undefined;
   const [agreed, setAgreed] = useState(false);
   /** Registering is offered to anybody only where it is open, and otherwise to whoever holds a link. */
   const maySignUp = options?.openSignUp === true || invitation !== null;

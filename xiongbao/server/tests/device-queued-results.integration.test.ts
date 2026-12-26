@@ -318,6 +318,7 @@ test("a command queued before new terms stays queued until its person agrees, th
   let agreed = false;
   configureConsentGate({
     version: `queued-${suite}`,
+    contentDigest: "",
     due: async () => !agreed,
   });
   try {

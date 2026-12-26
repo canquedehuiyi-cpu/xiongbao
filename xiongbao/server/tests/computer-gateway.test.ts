@@ -1563,6 +1563,7 @@ describe("resolving a computer's address", () => {
     let agreed = false;
     configureConsentGate({
       version: "computer-gateway",
+      contentDigest: "",
       due: async (id) => id === "person-1" && !agreed,
     });
     try {

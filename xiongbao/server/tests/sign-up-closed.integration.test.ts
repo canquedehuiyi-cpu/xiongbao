@@ -598,6 +598,7 @@ describe("agreeing to the published texts", () => {
     version: `v-${suite}`,
     contentDigest: "d".repeat(64),
   });
+  const { revision } = legal;
   const auth = authWith({ signUp: "open" }, legal);
 
   test("a password sign-up is refused until it names the version in force", async () => {
@@ -612,7 +613,12 @@ describe("agreeing to the published texts", () => {
     );
     expect(await person(email)).toBeUndefined();
 
-    const agreed = await signUp(auth, email, { legalVersion: `v-${suite}` });
+    // The version alone does not say which texts were on screen.
+    expect(
+      (await signUp(auth, email, { legalVersion: `v-${suite}` })).status,
+    ).toBe(400);
+
+    const agreed = await signUp(auth, email, { legalVersion: revision });
     expect(agreed.status).toBe(200);
     const id = (await person(email))?.id ?? "";
     expect(await legal.due(id)).toBe(false);
@@ -621,11 +627,13 @@ describe("agreeing to the published texts", () => {
     );
     expect(kept).toEqual([
       {
+        id: expect.any(String),
         tenantId: id,
         version: `v-${suite}`,
         contentDigest: "d".repeat(64),
         acceptedVia: "web",
         acceptedAt: expect.any(Date),
+        reportedAccountId: null,
         reportedRequestId: null,
         reportedAt: null,
       },
@@ -641,8 +649,9 @@ describe("agreeing to the published texts", () => {
         .status,
     ).toBe(200);
     expect(await legal.due(id)).toBe(true);
-    await legal.accept(id);
-    await legal.accept(id);
+    const first = await legal.accept(id);
+    expect(await legal.accept(id)).toEqual(first);
+    expect(await legal.history(id)).toEqual([first]);
     expect(await legal.due(id)).toBe(false);
   });
 
@@ -660,8 +669,9 @@ describe("agreeing to the published texts", () => {
     expect((await agree({})).status).toBe(409);
     expect(await legal.due(id)).toBe(true);
     expect((await agree({ version: `v-${suite}`, via: "app" })).status).toBe(
-      200,
+      409,
     );
+    expect((await agree({ version: revision, via: "app" })).status).toBe(200);
     const kept = await runAsTenant(id, () =>
       database.select().from(legalAcceptances),
     );
@@ -670,7 +680,7 @@ describe("agreeing to the published texts", () => {
 
   test("an agreement cannot be changed or taken back by the application itself", async () => {
     const email = address("signed");
-    await signUp(auth, email, { legalVersion: `v-${suite}` });
+    await signUp(auth, email, { legalVersion: revision });
     const id = (await person(email))?.id ?? "";
     const own = eq(legalAcceptances.tenantId, id);
     await expect(

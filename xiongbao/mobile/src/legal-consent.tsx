@@ -128,7 +128,7 @@ function CheckConsent({ consent, action }: Asking) {
 
 function AskConsent({ consent, action }: Asking) {
   const palette = usePalette();
-  // The version the tick was set for, so that a newer one starts without it.
+  // What the tick was set for, so that newer texts start without it.
   const [ticked, setTicked] = useState<string>();
   const [changed, setChanged] = useState(false);
   const shown = useRef<string>(undefined);
@@ -136,8 +136,8 @@ function AskConsent({ consent, action }: Asking) {
   const loadLegal = useCallback(async () => {
     const summary = await api<LegalSummary>("/api/legal");
     if (summary.published) {
-      if (shown.current && shown.current !== summary.version) setChanged(true);
-      shown.current = summary.version;
+      if (shown.current && shown.current !== summary.revision) setChanged(true);
+      shown.current = summary.revision;
     }
     // Nothing published any more, so nothing to agree to: the server says so on /api/me too.
     else await refresh();
@@ -145,15 +145,15 @@ function AskConsent({ consent, action }: Asking) {
   }, [refresh]);
   const legal = useLoad(loadLegal);
   const published = legal.data?.published ? legal.data : undefined;
-  const version = published?.version;
-  const agreed = version !== undefined && ticked === version;
+  const revision = published?.revision;
+  const agreed = revision !== undefined && ticked === revision;
 
   const agree = () =>
     action.run("agree", async () => {
       try {
         await api("/api/me/legal-consent", {
           method: "POST",
-          body: { version, via: "app" },
+          body: { version: revision, via: "app" },
         });
       } catch (failure) {
         if (!(failure instanceof RequestError) || failure.status !== 409)
@@ -188,12 +188,12 @@ function AskConsent({ consent, action }: Asking) {
       <LegalLink title="《隐私政策》" path="/legal/privacy" />
       <Pressable
         accessibilityRole="checkbox"
-        accessibilityState={{ checked: agreed, disabled: !version }}
-        disabled={!version || Boolean(action.busy)}
+        accessibilityState={{ checked: agreed, disabled: !revision }}
+        disabled={!revision || Boolean(action.busy)}
         onPress={() => {
           action.setError("");
           setChanged(false);
-          setTicked(agreed ? undefined : version);
+          setTicked(agreed ? undefined : revision);
         }}
         style={{
           flexDirection: "row",

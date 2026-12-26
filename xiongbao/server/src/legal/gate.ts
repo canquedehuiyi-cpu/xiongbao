@@ -1,7 +1,6 @@
-import { type AnyColumn, type SQL, sql } from "drizzle-orm";
-import { legalAcceptances } from "../db/schema/sign-up";
+import type { AnyColumn, SQL } from "drizzle-orm";
 import { NOBODY_TENANTS } from "../db/schema/tenant";
-import type { LegalConsent } from "./consent";
+import { agreedTo, type LegalConsent } from "./consent";
 
 /**
  * Nothing paid and no task starts for somebody who has not agreed to the terms and the privacy policy
@@ -34,18 +33,11 @@ export class LegalConsentRequiredError extends Error {
   }
 }
 
-let consent: Pick<LegalConsent, "version" | "due"> | undefined;
-/**
- * Who has agreed to the version this process publishes. Never taken back (`legal_acceptances` is
- * insert-only) and the version changes only with a restart, so an answer of "agreed" holds.
- */
-const agreed = new Set<string>();
+type Gate = Pick<LegalConsent, "version" | "contentDigest" | "due">;
+let consent: Gate | undefined;
 
-export function configureConsentGate(
-  inForce: Pick<LegalConsent, "version" | "due"> | undefined,
-) {
+export function configureConsentGate(inForce: Gate | undefined) {
   consent = inForce;
-  agreed.clear();
 }
 
 /**
@@ -53,12 +45,10 @@ export function configureConsentGate(
  * every caller starts nothing then.
  */
 export async function consentDue(userId: string): Promise<boolean> {
-  if (!consent || !userId || agreed.has(userId)) return false;
+  if (!consent || !userId) return false;
   // The deployment's own work and a team's shared rows belong to nobody who could agree.
   if ((NOBODY_TENANTS as readonly string[]).includes(userId)) return false;
-  if (await consent.due(userId)) return true;
-  agreed.add(userId);
-  return false;
+  return consent.due(userId);
 }
 
 /**
@@ -66,9 +56,4 @@ export async function consentDue(userId: string): Promise<boolean> {
  * column, has agreed. Nothing to add to the query while nothing is published.
  */
 export const consentGiven = (userId: AnyColumn): SQL | undefined =>
-  consent &&
-  sql`exists (
-    select 1 from ${legalAcceptances}
-    where ${legalAcceptances.tenantId} = ${userId}
-      and ${legalAcceptances.version} = ${consent.version}
-  )`;
+  consent && agreedTo(consent, userId);

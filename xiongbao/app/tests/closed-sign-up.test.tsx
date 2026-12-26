@@ -66,6 +66,7 @@ const CONSENT_REFUSAL = {
 const PUBLISHED = {
   published: true,
   version: "测试版本 1",
+  revision: "测试版本 1-abc",
   effectiveDate: "2026-12-01",
   operator: {
     name: "测试用运营主体",
@@ -75,6 +76,20 @@ const PUBLISHED = {
   },
   icpNumber: "测试用备案号",
   policeNumber: null,
+};
+
+/** 熊宝手机端报来的一条同意。 */
+const ON_PHONE = {
+  id: "c-1",
+  version: "测试版本 1",
+  acceptedAt: "2026-12-26T03:20:00.000Z",
+  via: "phone",
+  report: {
+    accountId: "account-7",
+    requestId: "req-42",
+    agreedAt: "2026-12-26T03:19:58.000Z",
+  },
+  lapsed: null,
 };
 
 const originalFetch = globalThis.fetch;
@@ -285,7 +300,7 @@ describe("登录页", () => {
     expect(create.disabled).toBe(false);
     await view.user.click(create);
     await waitFor(() => expect(signedUp).toHaveLength(1));
-    expect(signedUp[0]?.legalVersion).toBe("测试版本 1");
+    expect(signedUp[0]?.legalVersion).toBe("测试版本 1-abc");
   });
 
   test("页脚写明运营主体和备案号；没有公布就什么都不画", async () => {
@@ -431,7 +446,61 @@ describe("协议和隐私政策", () => {
     await waitFor(() => expect(view.at()).toStartWith("/settings"));
     expect(
       view.calls.find((call) => call.at === "POST /api/me/legal-consent")?.body,
-    ).toEqual({ version: "测试版本 1" });
+    ).toEqual({ version: "测试版本 1-abc" });
+  });
+
+  test.each([
+    ["version", "你以前同意的是版本 旧版，现在是版本 测试版本 1，请重新确认。"],
+    ["text", "这两份文本的内容改过，请重新确认。"],
+    ["account", /用另一个熊宝账号在手机上同意的.*请重新确认/],
+  ] as const)("又要确认一次时写明为什么（%s）", async (lapsed, said) => {
+    const view = open("/legal-consent", {
+      ...signedOut({}, PUBLISHED),
+      "GET /api/me": () => Response.json(member(true)),
+      "GET /api/me/legal-consent": () =>
+        Response.json({
+          published: true,
+          version: "测试版本 1",
+          due: true,
+          records: [{ ...ON_PHONE, version: "旧版", lapsed }],
+        }),
+    });
+    await view.findByText(said);
+  });
+
+  test("第一次同意的人看不到「重新确认」；记录读不到也能同意", async () => {
+    for (const answer of [
+      () =>
+        Response.json({
+          published: true,
+          version: "测试版本 1",
+          due: true,
+          records: [],
+        }),
+      () => Response.json({ error: "坏了" }, { status: 500 }),
+    ]) {
+      const view = open("/legal-consent", {
+        ...signedOut({}, PUBLISHED),
+        "GET /api/me": () => Response.json(member(true)),
+        "GET /api/me/legal-consent": answer,
+      });
+      const go = (await view.findByRole("button", {
+        name: "同意并继续",
+      })) as HTMLButtonElement;
+      await waitFor(() =>
+        expect(view.calls.map((call) => call.at)).toContain(
+          "GET /api/me/legal-consent",
+        ),
+      );
+      await settleReactWork();
+      expect(view.container.textContent).not.toContain("重新确认");
+      await view.user.click(
+        view.getByRole("checkbox", { name: /我已阅读并同意/ }),
+      );
+      expect(go.disabled).toBe(false);
+      view.unmount();
+      queryClient.clear();
+    }
   });
 
   test("页面开着时协议换了版本：下一次被拒就带去确认页", async () => {
@@ -586,6 +655,71 @@ describe("注销账号", () => {
     expect(container.textContent).toContain(
       "测试用运营主体 · 测试用地址 · 测试用电话",
     );
+  });
+});
+
+describe("我的同意记录", () => {
+  const settings = (records: object[]) => ({
+    "/api/legal": PUBLISHED,
+    "/api/me/closure": { available: false },
+    "/api/me/legal-consent": {
+      published: true,
+      version: "测试版本 1",
+      due: false,
+      records,
+    },
+  });
+  const openRecords = async (records: object[]) => {
+    const { container } = await renderAt("/settings", "team-member", {
+      reads: settings(records),
+    });
+    const row = within(container).getByRole("button", { name: /我的同意记录/ });
+    await userEvent.setup({ document }).click(row);
+    const dialog = await within(document.body).findByRole("dialog");
+    return { row, dialog };
+  };
+
+  test("手机上同意过的，网页上看得到哪一版、几点、谁报来的、编号多少；失效的写明为什么", async () => {
+    const { row, dialog } = await openRecords([
+      ON_PHONE,
+      {
+        id: "c-0",
+        version: "旧版",
+        acceptedAt: "2026-12-01T03:20:00.000Z",
+        via: "web",
+        report: null,
+        lapsed: "version",
+      },
+    ]);
+    expect(row.textContent).toContain("版本 测试版本 1，2026年12月26日");
+    expect(row.textContent).toContain("由它的服务器报来");
+    expect(dialog.textContent).toContain(
+      "请求编号 req-42，熊宝账号编号 account-7",
+    );
+    expect(dialog.textContent).toContain("如果你没有在手机上同意过");
+    expect(dialog.textContent).toContain("在网页上同意");
+    expect(dialog.textContent).toContain("协议已经换了版本，这一条不再有效。");
+    expect(within(dialog).getAllByText("有效")).toHaveLength(1);
+    expect(within(dialog).getAllByText("已失效")).toHaveLength(1);
+  });
+
+  test("只在网页上同意过的，不提手机", async () => {
+    const { row, dialog } = await openRecords([
+      { ...ON_PHONE, via: "web", report: null },
+    ]);
+    expect(row.textContent).toContain("在网页上同意。");
+    expect(dialog.textContent).not.toContain("手机");
+  });
+
+  test("没有公布协议时没有这一行", async () => {
+    const { container } = await renderAt("/settings", "team-member", {
+      reads: {
+        "/api/legal": { published: false },
+        "/api/me/closure": { available: false },
+        "/api/me/legal-consent": { published: false },
+      },
+    });
+    expect(container.textContent).not.toContain("同意记录");
   });
 });
 

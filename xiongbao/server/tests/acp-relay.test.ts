@@ -479,6 +479,7 @@ describe("acp relay", () => {
     let agreed = false;
     configureConsentGate({
       version: "acp-relay",
+      contentDigest: "",
       due: async (id) => id === target.tenantId && !agreed,
     });
     try {

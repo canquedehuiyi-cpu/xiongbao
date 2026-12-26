@@ -15,10 +15,12 @@
  *   - 部署级身份数据，与 `users`、`sessions`、`revoked_access` 一样没有租户列、不开行级安全；只有登录流程
  *     和管理员接口读写。不授予 DELETE：邀请只标记，不删除。
  * - `legal_acceptances`：谁在什么时候同意了哪一版用户协议和隐私政策。
- *   - 主键 `(tenant_id, version)`；`content_digest`：当时两份文本的 SHA-256，证明同意的是哪份内容。
+ *   - `content_digest`：当时两份文本的 SHA-256，证明同意的是哪份内容。还算不算数在读的时候判断：版本、正文都和现在的
+ *     一样，手机端报来的还要求那个熊宝账号仍是他的。不算数的留着不动，重新同意另写一行，所以一人可以有几行。
  *   - `accepted_via`：在网页（`web`）、数字员工的手机应用（`app`），还是在熊宝手机端（`phone`，由它的服务端报来）同意的（`legal_acceptances_via_check`）。
- *   - `reported_request_id`、`reported_at`：熊宝手机的服务端报来的请求编号和它那边的时间，可以不报，只用来和
- *     它的日志对账（`legal_acceptances_reported_check`：只有手机端报来的才有）。什么时候同意的以 `accepted_at` 为准。
+ *   - `reported_account_id`、`reported_request_id`、`reported_at`：熊宝手机的服务端报来的，替哪个熊宝账号、它日志里的
+ *     请求编号、它那边的时间，用来和它的日志核对，证明不了是本人点的。手机端报来的三样都要有，别处同意的都没有
+ *     （`legal_acceptances_reported_check`）。什么时候同意的以 `accepted_at` 为准。
  *   - 开启并强制行级安全，四条策略都只认本人与 `platform`；不授予 UPDATE、DELETE，写下就不改。
  * - 已有数据：不动。已有的人不需要邀请，照常登录。
  * - 先 REVOKE 再 GRANT：0000 的默认权限会把新表的四种权限都给 `xiongbao_app`。
@@ -81,18 +83,26 @@ CREATE TRIGGER xiongbao_invitations_leave_with_inviter AFTER INSERT ON public.re
 CREATE TRIGGER xiongbao_invitations_leave_with_inviter AFTER DELETE ON public.user_roles FOR EACH ROW WHEN (OLD.role = 'admin'::public.role) EXECUTE FUNCTION public.xiongbao_invitations_leave_with_inviter();
 --> statement-breakpoint
 CREATE TABLE public.legal_acceptances (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
     tenant_id text DEFAULT current_setting('app.tenant_id'::text, true) NOT NULL,
     version text NOT NULL,
     content_digest text NOT NULL,
     accepted_via text DEFAULT 'web'::text NOT NULL,
     accepted_at timestamp with time zone DEFAULT now() NOT NULL,
+    reported_account_id text,
     reported_request_id text,
     reported_at timestamp with time zone,
-    CONSTRAINT legal_acceptances_pkey PRIMARY KEY (tenant_id, version),
+    CONSTRAINT legal_acceptances_pkey PRIMARY KEY (id),
     CONSTRAINT legal_acceptances_via_check CHECK ((accepted_via = ANY (ARRAY['web'::text, 'app'::text, 'phone'::text]))),
-    CONSTRAINT legal_acceptances_reported_check CHECK (((accepted_via = 'phone'::text) OR ((reported_request_id IS NULL) AND (reported_at IS NULL)))),
+    CONSTRAINT legal_acceptances_reported_check CHECK ((num_nonnulls(reported_account_id, reported_request_id, reported_at) =
+CASE
+    WHEN (accepted_via = 'phone'::text) THEN 3
+    ELSE 0
+END)),
     CONSTRAINT legal_acceptances_owner CHECK ((tenant_id <> ALL (ARRAY['system'::text, 'platform'::text, 'team'::text])))
 );
+--> statement-breakpoint
+CREATE INDEX legal_acceptances_owner_idx ON public.legal_acceptances USING btree (tenant_id, accepted_at);
 --> statement-breakpoint
 ALTER TABLE public.legal_acceptances ENABLE ROW LEVEL SECURITY;
 --> statement-breakpoint

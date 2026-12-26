@@ -336,7 +336,11 @@ test("a suggestion runs no model for somebody who has not agreed to the terms in
   const managedAgentToken = process.env.MANAGED_AGENT_TOKEN;
   process.env.MANAGED_AGENT_TOKEN = "deployment-token";
   let agreed = false;
-  configureConsentGate({ version: "suggest", due: async () => !agreed });
+  configureConsentGate({
+    version: "suggest",
+    contentDigest: "",
+    due: async () => !agreed,
+  });
   try {
     const harness = await remoteBot("consenting", "x-api-key", "its-own-key");
     harness.headers = {

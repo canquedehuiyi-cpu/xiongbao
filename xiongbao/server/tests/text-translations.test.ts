@@ -204,6 +204,7 @@ test("a reader who has yet to agree to the terms sees the Chinese there is and q
   let agreed = false;
   configureConsentGate({
     version: `translations-${suite}`,
+    contentDigest: "",
     due: async (id) => id === reader && !agreed,
   });
   try {

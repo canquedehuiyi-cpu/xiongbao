@@ -53,7 +53,7 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 | 工具 | 参数 | 答什么 |
 | --- | --- | --- |
 | `getQuota` | 无 | `enabled`（总开关）、`plan`、`today { used, limit, resetsAt }`、`month { used, limit }`、`consent`（还要本人同意的协议，不用就是 `null`，见「[先同意协议](#先同意协议)」） |
-| `acceptTerms` | `version`，可以加 `consentRequestId`、`agreedAt` | `{ accepted: true, version }`。只在本人看过两份文本、亲手点了同意以后调 |
+| `acceptTerms` | `version`、`consentRequestId`、`agreedAt`，都要传 | `{ accepted: true, version, recorded }`，`recorded` 是这边算数的那一条 `{ at, via, consentRequestId }`。只在本人看过两份文本、亲手点了同意以后调 |
 | `createTask` | `requestId`（UUID）、`kind`、`request`（最多 2000 字） | 任务，加 `reused` |
 | `getTask` | `taskId` | 任务，加 `request`、`result { format: "markdown", content }`、`sources [{ title, url }]` |
 | `listTasks` | `limit`（1 到 50，默认 20） | `tasks`，新的在前，不含正文 |
@@ -89,20 +89,27 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 
 ### 先同意协议
 
-公布了用户协议和隐私政策的部署（[法律材料](legal-materials.md)），本人同意现在这一版以前派不了任务。在网页上同意过的，手机上不用再同意，反过来也一样。
+公布了用户协议和隐私政策的部署（[法律材料](legal-materials.md)），本人同意现在这一版以前派不了任务。在网页上同意过的，手机上不用再同意；在手机上同意过的，同一个人在网页上也不用再同意，在「设置 › 关于 › 我的同意记录」里看得到哪一版、几点、请求编号多少。
 
 手机应用要先换上带同意页的新版本，再在它连的环境公布协议：旧版本（包括内测包 `0805524a`）会显示连不上、派不出任务。
 
-`consent` 是 `{ version, termsUrl, privacyUrl }`，两个网址不用登录就能打开。手机端要这样做：
+`consent` 是 `{ version, label, termsUrl, privacyUrl }`，两个网址不用登录就能打开。`version` 是要同意的这一份的编号，原样带回，不要拆开或自己拼：**正文改了它也会变**，哪怕版本号没换。`label` 是写给人看的版本号。手机端要这样做：
 
 1. `getQuota` 的 `consent` 不是 `null`，或者 `createTask` 答 `consent_required`，就给本人看一页：两份文本的链接、一个默认不勾的「我已阅读并同意」。
 2. 本人勾选并确认以后，用看到的那个 `version` 调 `acceptTerms`，再派任务。**不能替他同意，也不能预先勾好。** 不同意就不派，其他功能不受影响。
-   能带就带上 `consentRequestId`（手机服务端日志里这次请求的编号，最多 200 个字符，只用英文、数字和符号，不能有空格）和
-   `agreedAt`（它那边记的同意时间，ISO 8601，要写时区，例如 `2026-12-26T11:20:00+08:00`）。两样存进同意记录，只用来和它的日志对账，
-   **证明不了是本人点的**；什么时候同意的，以这边收到为准。不传照样算同意；格式不对会当成参数错误，不记同意。同一版再调一次不改原来的记录。
+   `consentRequestId` 是手机服务端日志里这次请求的编号，最多 200 个字符，只用英文、数字和符号，不能有空格；`agreedAt` 是它那边记的
+   同意时间，ISO 8601，要写时区，例如 `2026-12-26T11:20:00+08:00`。**两样都要传**，缺了或格式不对当成参数错误，不记同意：没有出处的
+   同意以后没法核对。答复里的 `recorded` 是这边算数的那一条，请和自己的日志一起存。已经同意过的再调一次不会多记，`recorded` 答的是以前那一条，
+   `consentRequestId` 也是以前的；以前是在网页上同意的，它是 `null`。
 3. 答 `consent_outdated` 时，用 `error.consent` 里新的一版重新给他看。
 
 同意以前，查进度、取结果、取消和删除照常能用。
+
+这些情况以前的同意不再算数，要本人重新确认：换了版本，改了正文，或者他换绑了别的熊宝账号（以前是替原来那个账号报来的，核对不上了）。
+旧记录留着，不改也不删。
+
+**这份记录写的是「手机服务端报来的」，不是「已证明本人点过」。** 服务密钥能代表任何熊宝账号，这边看不到手机上的那一下。能核对的是：
+报的是哪个账号、哪次请求、它那边几点，以及这边几点收到。
 
 ## 员工能做什么
 

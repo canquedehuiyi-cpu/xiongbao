@@ -100,8 +100,10 @@ const consentRefusal = (
 
 const READ = { readOnlyHint: true, openWorldHint: false } as const;
 
-/** 公布着的协议：哪一版、在哪里看。 */
-type PhoneConsent = { version: string; termsUrl: string; privacyUrl: string };
+/** 公布着的协议：在哪里看。 */
+type PhoneTexts = { termsUrl: string; privacyUrl: string };
+/** 给手机看的那一份。`version` 要原样带回来，正文改了也会变；`label` 是写给人看的版本号。 */
+type PhoneConsent = PhoneTexts & { version: string; label: string };
 
 export type PhoneMcpDeps = {
   key: string;
@@ -111,14 +113,20 @@ export type PhoneMcpDeps = {
   store: PhoneTaskStore;
   runner: Pick<PhoneTaskRunner, "kick" | "cancel">;
   /** 没公布协议就没有：不用同意。 */
-  legal?: PhoneConsent & Pick<LegalConsent, "refusalOf" | "accept">;
+  legal?: PhoneTexts &
+    Pick<LegalConsent, "version" | "revision" | "refusalOf" | "accept">;
 };
 
-function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
+function phoneServer(
+  deps: PhoneMcpDeps,
+  accountId: string,
+  account: LinkedAccount,
+): McpServer {
   const { store, runner } = deps;
   const { userId } = account;
-  const legal = deps.legal && {
-    version: deps.legal.version,
+  const legal: PhoneConsent | undefined = deps.legal && {
+    version: deps.legal.revision,
+    label: deps.legal.version,
     termsUrl: deps.legal.termsUrl,
     privacyUrl: deps.legal.privacyUrl,
   };
@@ -219,14 +227,11 @@ function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
     "acceptTerms",
     {
       description:
-        "记下本人同意了《用户协议》和《隐私政策》。只在本人看到这两份文本、亲手点了同意之后才调，不能替他同意。version 用 getQuota 或 createTask 答的那一版。consentRequestId 是手机服务端日志里这次请求的编号，agreedAt 是它那边记的同意时间，都可以不传，只用来对账；同意从这边收到时算起。",
+        "记下本人同意了《用户协议》和《隐私政策》。只在本人看到这两份文本、亲手点了同意之后才调，不能替他同意。version 用 getQuota 或 createTask 答的那一版，原样带回。consentRequestId 是手机服务端日志里这次请求的编号，agreedAt 是它那边记的同意时间，都要传：没有出处的同意以后没法核对，不能算数。答复里是这边记下、算数的那一条。",
       inputSchema: {
-        version: z.string().min(1).max(100),
-        consentRequestId: z
-          .string()
-          .regex(/^[\x21-\x7e]{1,200}$/)
-          .optional(),
-        agreedAt: z.iso.datetime({ offset: true }).optional(),
+        version: z.string().min(1).max(300),
+        consentRequestId: z.string().regex(/^[\x21-\x7e]{1,200}$/),
+        agreedAt: z.iso.datetime({ offset: true }),
       },
       annotations: {
         readOnlyHint: false,
@@ -245,11 +250,22 @@ function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
         };
       if (deps.legal.refusalOf(version))
         return consentRefusal("consent_outdated", legal);
-      await deps.legal.accept(userId, "phone", {
+      const counts = await deps.legal.accept(userId, {
+        via: "phone",
+        accountId,
         requestId: consentRequestId,
-        agreedAt: agreedAt === undefined ? undefined : new Date(agreedAt),
+        agreedAt: new Date(agreedAt),
       });
-      return answer({ accepted: true, version });
+      // 已经同意过的，算数的是以前那一条：手机服务端照着它对，不会拿这次的编号来找不存在的记录。
+      return answer({
+        accepted: true,
+        version,
+        recorded: {
+          at: counts.acceptedAt.toISOString(),
+          via: counts.via,
+          consentRequestId: counts.report?.requestId ?? null,
+        },
+      });
     },
   );
 
@@ -376,7 +392,7 @@ export function createPhoneMcpRoutes(deps: PhoneMcpDeps) {
         return refuse(context, 503, "account_unavailable", UNAVAILABLE);
       throw error;
     }
-    const server = phoneServer(deps, account);
+    const server = phoneServer(deps, accountId, account);
     const transport = new WebStandardStreamableHTTPServerTransport({
       enableJsonResponse: true,
     });

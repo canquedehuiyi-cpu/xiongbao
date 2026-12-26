@@ -72,6 +72,8 @@ export type LegalSummary =
   | {
       published: true;
       version: string;
+      /** Sent back as it came when the person agrees: it changes with the texts, even under one version. */
+      revision: string;
       effectiveDate: string;
       operator: { name: string };
     };

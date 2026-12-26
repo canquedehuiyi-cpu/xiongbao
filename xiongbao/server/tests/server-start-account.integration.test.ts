@@ -275,10 +275,24 @@ test(
         });
 
         const { consent } = (await phone(origin, "getQuota")).result;
-        expect(consent.version).toBe("1.0");
+        expect(consent.label).toBe("1.0");
         expect(
-          (await phone(origin, "acceptTerms", { version: "1.0" })).result,
+          (
+            await phone(origin, "acceptTerms", {
+              version: consent.version,
+              consentRequestId: "boot-1",
+              agreedAt: new Date().toISOString(),
+            })
+          ).result,
         ).toMatchObject({ accepted: true });
+        // 同一个人在网页上看得到手机报来的这一条，不用再同意。
+        const kept = await fetch(`${origin}/api/me/legal-consent`, {
+          headers: { cookie },
+        });
+        expect(await kept.json()).toMatchObject({
+          due: false,
+          records: [{ via: "phone", report: { requestId: "boot-1" } }],
+        });
         expect((await addGroup()).status).toBe(201);
         expect((await phone(origin, "createTask", task)).result).toMatchObject({
           status: "queued",

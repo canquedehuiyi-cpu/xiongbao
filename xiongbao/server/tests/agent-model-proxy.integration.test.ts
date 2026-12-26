@@ -317,6 +317,7 @@ describe("the model proxy against the real tables", () => {
     let agreed = false;
     configureConsentGate({
       version: `amp-${marker}`,
+      contentDigest: "",
       due: async (id) => id === tenantA && !agreed,
     });
     try {
@@ -332,6 +333,7 @@ describe("the model proxy against the real tables", () => {
       // Not knowing is not a yes, though an allowance that can't be read lets a call through.
       configureConsentGate({
         version: `amp-${marker}`,
+        contentDigest: "",
         due: async () => {
           throw new Error("the database is away");
         },
@@ -345,6 +347,7 @@ describe("the model proxy against the real tables", () => {
 
       configureConsentGate({
         version: `amp-${marker}`,
+        contentDigest: "",
         due: async (id) => id === tenantA && !agreed,
       });
       agreed = true;

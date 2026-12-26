@@ -449,7 +449,11 @@ test("somebody who has yet to agree to the terms decides nothing: they read why,
     const told: string[] = [];
     service.onDecided((request) => told.push(request.id));
     let agreed = false;
-    configureConsentGate({ version: "approvals", due: async () => !agreed });
+    configureConsentGate({
+      version: "approvals",
+      contentDigest: "",
+      due: async () => !agreed,
+    });
     try {
       for (const decision of ["allow_once", "allow_always", "deny"] as const) {
         const refused = await service

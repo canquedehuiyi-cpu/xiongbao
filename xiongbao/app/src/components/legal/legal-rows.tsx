@@ -22,6 +22,7 @@ import { closureStatusQueryOptions } from "@/lib/closure/queries";
 import { LEGAL_TITLES, legalSummaryQueryOptions } from "@/lib/legal/queries";
 import { useSettingsAudience } from "@/lib/settings/audience";
 import { CloseAccountDialog } from "./close-account-dialog";
+import { ConsentRecordsRow } from "./consent-records";
 import { ICP_LOOKUP, POLICE_LOOKUP } from "./legal-links";
 
 const TEXTS = [
@@ -83,6 +84,7 @@ export function LegalRows() {
           </Item>
         </Fragment>
       ))}
+      {legal.published ? <ConsentRecordsRow /> : null}
       {legal.published ? (
         <>
           <Separator />

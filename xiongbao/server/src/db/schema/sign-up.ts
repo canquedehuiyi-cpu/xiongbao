@@ -1,9 +1,9 @@
 import { sql } from "drizzle-orm";
 import {
   check,
+  index,
   pgPolicy,
   pgTable,
-  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -62,19 +62,21 @@ export const signupInvitations = pgTable(
 const ownerOrPlatform = sql`tenant_id = current_setting('app.tenant_id', true) OR current_setting('app.tenant_id', true) = 'platform'`;
 
 /**
- * Which version of the terms and the privacy policy each person agreed to, and when (migration 0019).
+ * Which version of the terms and the privacy policy each person agreed to, when, and where (migration 0019).
  *
- * Evidence, so it is insert-only: there is no policy and no grant to change or delete a row.
- * `content_digest` is the digest of the two texts as they stood, which says what was agreed to even
- * if somebody later edits a text without giving it a new version.
+ * Evidence, so it is insert-only: there is no policy and no grant to change or delete a row. Which rows
+ * still count is decided when they are read (`legal/consent.ts`), so one person can have several, and one
+ * that stopped counting stays as it was written. `content_digest` is the digest of the two texts as they
+ * stood, which says what was agreed to even if somebody later edits a text without giving it a new version.
  */
 export const legalAcceptances = pgTable(
   "legal_acceptances",
   {
+    id: uuid("id").primaryKey().defaultRandom(),
     tenantId: tenantId(),
     version: text("version").notNull(),
     contentDigest: text("content_digest").notNull(),
-    /** Where they agreed (`ConsentVia`): the web page, this product's phone app, or 熊宝接话, which reports it. */
+    /** Where they agreed (`ConsentBy`): the web page, this product's phone app, or 熊宝接话, which reports it. */
     acceptedVia: text("accepted_via")
       .$type<"web" | "app" | "phone">()
       .notNull()
@@ -83,24 +85,22 @@ export const legalAcceptances = pgTable(
       .notNull()
       .defaultNow(),
     /**
-     * What 熊宝接话's server says about the tap it reports: its own number for that request, and its own
-     * clock. Only for comparing the two logs. When somebody agreed is `accepted_at`, and never this.
+     * What 熊宝接话's server said about the tap: the 熊宝 account it spoke for, its own number for that request
+     * and its own clock. All three for a report and none otherwise. When somebody agreed is `accepted_at`.
      */
+    reportedAccountId: text("reported_account_id"),
     reportedRequestId: text("reported_request_id"),
     reportedAt: timestamp("reported_at", { withTimezone: true }),
   },
   (table) => [
-    primaryKey({
-      name: "legal_acceptances_pkey",
-      columns: [table.tenantId, table.version],
-    }),
+    index("legal_acceptances_owner_idx").on(table.tenantId, table.acceptedAt),
     check(
       "legal_acceptances_via_check",
       sql`${table.acceptedVia} IN ('web', 'app', 'phone')`,
     ),
     check(
       "legal_acceptances_reported_check",
-      sql`${table.acceptedVia} = 'phone' OR (${table.reportedRequestId} IS NULL AND ${table.reportedAt} IS NULL)`,
+      sql`num_nonnulls(${table.reportedAccountId}, ${table.reportedRequestId}, ${table.reportedAt}) = CASE WHEN ${table.acceptedVia} = 'phone' THEN 3 ELSE 0 END`,
     ),
     check(
       "legal_acceptances_owner",

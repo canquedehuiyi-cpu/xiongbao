@@ -681,6 +681,7 @@ describe("stillAllowed", () => {
     let agreed = false;
     configureConsentGate({
       version: "content-open",
+      contentDigest: "",
       due: async (id) => id === "m2" && !agreed,
     });
     try {

@@ -144,6 +144,7 @@ function consentDueUntilAgreed() {
   let agreed = false;
   configureConsentGate({
     version: `aut-exec-${suite}`,
+    contentDigest: "",
     due: async (id) => id === tenant && !agreed,
   });
   return {

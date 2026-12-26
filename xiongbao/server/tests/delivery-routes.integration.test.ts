@@ -689,6 +689,7 @@ test("a return whose person has yet to agree to the terms in force says so, and 
   let agreed = false;
   configureConsentGate({
     version: `dr-${suite}`,
+    contentDigest: "",
     due: async (id) => id === tenantId && !agreed,
   });
   try {

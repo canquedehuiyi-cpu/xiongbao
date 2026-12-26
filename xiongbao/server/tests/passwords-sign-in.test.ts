@@ -396,7 +396,11 @@ describe("the other answers", () => {
     row.expiresAt = new Date(Date.now() - 1_000);
     row.continuation = { runId: "run" } as never;
     let agreed = false;
-    configureConsentGate({ version: "sign-in", due: async () => !agreed });
+    configureConsentGate({
+      version: "sign-in",
+      contentDigest: "",
+      due: async () => !agreed,
+    });
     try {
       // Closing it carries the turn on, and that one try would be refused and lost.
       expect((await service.get("owner", request.id)).status).toBe("pending");

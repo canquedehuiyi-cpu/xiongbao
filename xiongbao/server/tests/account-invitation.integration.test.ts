@@ -20,7 +20,12 @@ import {
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createLegalConsent } from "../src/legal/consent";
-import { configureConsentGate } from "../src/legal/gate";
+import {
+  configureConsentGate,
+  consentDue,
+  consentGiven,
+} from "../src/legal/gate";
+import { createConsentRoutes } from "../src/legal/routes";
 import { createClosureStore } from "../src/people/closure";
 import { CLOSED_ACCOUNT_MESSAGE } from "../src/people/self-closure";
 import { createPeopleStore } from "../src/people/store";
@@ -200,11 +205,23 @@ const consent = createLegalConsent(database, {
   version: VERSION,
   contentDigest: "d".repeat(64),
 });
-const SHOWN = {
-  version: VERSION,
+const TEXTS = {
   termsUrl: `${APP}/legal/terms`,
   privacyUrl: `${APP}/legal/privacy`,
 };
+/** 手机上看到的那一份：`version` 原样带回来，`label` 写给人看。 */
+const SHOWN = {
+  version: consent.revision,
+  label: VERSION,
+  ...TEXTS,
+};
+/** 本人在手机上勾选并点了同意，手机服务端报来的那一下。 */
+const tapped = (sent: Record<string, unknown> = {}) => ({
+  version: consent.revision,
+  consentRequestId: `req-${randomUUID()}`,
+  agreedAt: new Date().toISOString(),
+  ...sent,
+});
 const phoneDeps = {
   key: PHONE_KEY,
   enabled: true,
@@ -214,7 +231,7 @@ const phoneDeps = {
 };
 const phone = createPhoneMcpRoutes({
   ...phoneDeps,
-  legal: { ...consent, ...SHOWN },
+  legal: { ...consent, ...TEXTS },
 });
 const phoneCall = (accountId: string) =>
   phone.request("http://phone.test/", {
@@ -264,13 +281,19 @@ const consentsOf = async (accountId: string) => {
       .where(eq(legalAcceptances.tenantId, userId)),
   );
 };
-/** 受到邀请、已经开了户的一个人。 */
-const signedUp = async () => {
-  const id = newAccount();
-  await invite(id);
-  await (await phoneFor(id))("getQuota");
-  return id;
+/** 受邀的这个账号进来过，答他在本站的用户 id。 */
+const signedUp = async (accountId: string) => {
+  await (await phoneFor(accountId))("getQuota");
+  return (await personOf(accountId))?.id ?? "";
 };
+/** 本人登录网页看到的同意记录。 */
+const consentPage = async (userId: string, inForce = consent) =>
+  (
+    await createConsentRoutes(async (context, next) => {
+      context.set("actor", { id: userId } as never);
+      await next();
+    }, inForce).request("/")
+  ).json();
 const task = () => ({
   requestId: randomUUID(),
   kind: "research",
@@ -618,92 +641,218 @@ test("手机上没同意协议：派不了任务，也不算次数；本人同�
   expect((await call("getQuota")).today.used).toBe(0);
   expect((await call("listTasks")).tasks).toEqual([]);
 
-  expect(await call("acceptTerms", { version: "old" })).toMatchObject({
+  expect(await call("acceptTerms", tapped({ version: "old" }))).toMatchObject({
     refused: true,
     error: { code: "consent_outdated", consent: SHOWN },
   });
   expect((await call("getQuota")).consent).toEqual(SHOWN);
 
-  expect(await call("acceptTerms", { version: VERSION })).toMatchObject({
+  const agreed = await call("acceptTerms", tapped());
+  expect(agreed).toMatchObject({
     refused: false,
     accepted: true,
-    version: VERSION,
+    version: consent.revision,
+    recorded: { via: "phone" },
   });
   expect((await call("getQuota")).consent).toBeNull();
   const created = await call("createTask", task());
   expect(created).toMatchObject({ refused: false, status: "queued" });
-
-  expect(await consentsOf(id)).toMatchObject([
-    {
-      version: VERSION,
-      acceptedVia: "phone",
-      reportedRequestId: null,
-      reportedAt: null,
-    },
-  ]);
 });
 
-test("手机服务端报来的请求编号和时间存进同意记录，只用来对账：什么时候同意的以这边收到为准，再报一次不改", async () => {
+test("手机上的同意带得出处：替哪个熊宝账号、哪次请求、它那边几点；缺一样都不记，什么时候同意的以这边收到为准", async () => {
   configureConsentGate(consent);
   const id = newAccount();
   await invite(id);
   const call = await phoneFor(id);
+  const sent = tapped({
+    consentRequestId: "req-1",
+    agreedAt: "2020-01-01T08:00:00+08:00",
+  });
 
-  // 编号有空格、时间没写时区：当成参数错误，什么都不记。
   for (const wrong of [
-    { consentRequestId: "req 1" },
-    { agreedAt: "2026-12-26T11:20:00" },
+    { ...sent, consentRequestId: undefined },
+    { ...sent, consentRequestId: "req 1" },
+    { ...sent, agreedAt: undefined },
+    { ...sent, agreedAt: "2020-01-01T08:00:00" },
   ]) {
-    expect(
-      await call("acceptTerms", { version: VERSION, ...wrong }),
-    ).toMatchObject({ refused: true });
+    expect((await call("acceptTerms", wrong)).refused).toBe(true);
     expect(await consentsOf(id)).toEqual([]);
   }
-  // 看到的不是现在这一版：编号和时间都对也不算同意。
-  expect(
-    await call("acceptTerms", {
-      version: "old",
-      consentRequestId: "req-0",
-      agreedAt: "2020-01-01T08:00:00+08:00",
-    }),
-  ).toMatchObject({ refused: true, error: { code: "consent_outdated" } });
-  expect(await consentsOf(id)).toEqual([]);
 
   const before = Date.now();
-  for (const consentRequestId of ["req-1", "req-2"])
-    expect(
-      await call("acceptTerms", {
-        version: VERSION,
-        consentRequestId,
-        agreedAt: "2020-01-01T08:00:00+08:00",
-      }),
-    ).toMatchObject({ refused: false, accepted: true });
+  const first = await call("acceptTerms", sent);
+  // 他的手机没收到回答，换了编号又报一次：不再记一条，答的是算数的那一条。
+  const again = await call(
+    "acceptTerms",
+    tapped({ consentRequestId: "req-2" }),
+  );
+  expect(first.recorded).toMatchObject({
+    via: "phone",
+    consentRequestId: "req-1",
+  });
+  expect(again.recorded).toEqual(first.recorded);
   const kept = await consentsOf(id);
   expect(kept).toMatchObject([
     {
+      version: VERSION,
+      contentDigest: consent.contentDigest,
       acceptedVia: "phone",
+      reportedAccountId: id,
       reportedRequestId: "req-1",
       reportedAt: new Date("2020-01-01T00:00:00Z"),
     },
   ]);
+  expect(kept[0]?.acceptedAt.toISOString()).toBe(first.recorded.at);
   // 数据库和这里是同一台机器的钟，留一秒的余地。
   expect(kept[0]?.acceptedAt.getTime()).toBeGreaterThan(before - 1000);
+});
 
-  // 不是从手机来的同意，库里不收这两样。
-  const web = (await personOf(await signedUp()))?.id ?? "";
-  const refusal = await runAsTenant(web, () =>
-    database.insert(legalAcceptances).values({
-      tenantId: web,
-      version: VERSION,
-      contentDigest: "x",
-      acceptedVia: "web",
-      reportedRequestId: "req-3",
-    }),
-  ).then(
-    () => null,
-    (error: { cause?: { constraint?: string } }) => error.cause?.constraint,
+test("库里也守着：手机端报来的三样出处一样不能少，不是从手机来的一样也不收", async () => {
+  const id = newAccount();
+  await invite(id);
+  const tenantId = await signedUp(id);
+  const refusalOf = (row: Partial<typeof legalAcceptances.$inferInsert>) =>
+    runAsTenant(tenantId, () =>
+      database.insert(legalAcceptances).values({
+        tenantId,
+        version: VERSION,
+        contentDigest: "x",
+        ...row,
+      }),
+    ).then(
+      () => null,
+      (error: { cause?: { constraint?: string } }) => error.cause?.constraint,
+    );
+  const report = {
+    reportedAccountId: id,
+    reportedRequestId: "req-1",
+    reportedAt: new Date(),
+  };
+  const refused = "legal_acceptances_reported_check";
+  expect(await refusalOf({ acceptedVia: "web", ...report })).toBe(refused);
+  expect(await refusalOf({ acceptedVia: "phone" })).toBe(refused);
+  expect(
+    await refusalOf({ acceptedVia: "phone", ...report, reportedAt: null }),
+  ).toBe(refused);
+  expect(await refusalOf({ acceptedVia: "phone", ...report })).toBeNull();
+});
+
+test("在手机上同意过的，同一个人在网页上不用再同意，看得到记录；别人看不到他的", async () => {
+  const id = newAccount();
+  await invite(id);
+  const call = await phoneFor(id);
+  await call("acceptTerms", tapped({ consentRequestId: "req-web" }));
+  const userId = await signedUp(id);
+  expect(await consentPage(userId)).toMatchObject({
+    published: true,
+    version: VERSION,
+    due: false,
+    records: [
+      {
+        version: VERSION,
+        via: "phone",
+        report: { accountId: id, requestId: "req-web" },
+        lapsed: null,
+      },
+    ],
+  });
+
+  const other = newAccount();
+  await invite(other);
+  expect(await consentPage(await signedUp(other))).toMatchObject({
+    due: true,
+    records: [],
+  });
+});
+
+test("换绑了别的熊宝账号：以前在手机上报来的同意当场不算数，要重新确认；自己在网页上同意的不受影响", async () => {
+  const [byPhone, byWeb] = [newAccount(), newAccount()];
+  await invite(byPhone);
+  await invite(byWeb);
+  const phoneUser = await signedUp(byPhone);
+  const webUser = await signedUp(byWeb);
+  await (await phoneFor(byPhone))("acceptTerms", tapped());
+  await consent.accept(webUser);
+  configureConsentGate(consent);
+  // 先问过一次：答过「同意了」也不能记着不再问。
+  expect(await consentDue(phoneUser)).toBe(false);
+  expect(await consentDue(webUser)).toBe(false);
+  const mayStart = (userId: string) =>
+    asPlatform(async () => {
+      const [row] = await database
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.id, userId), consentGiven(users.id)));
+      return row !== undefined;
+    });
+  expect(await mayStart(phoneUser)).toBe(true);
+
+  const relink = (userId: string, accountId: string) =>
+    runAsTenant(userId, () =>
+      database
+        .update(xiongbaoAccountLinks)
+        .set({ accountId })
+        .where(eq(xiongbaoAccountLinks.userId, userId)),
+    );
+  await relink(phoneUser, newAccount());
+  await relink(webUser, newAccount());
+  expect(await consentDue(phoneUser)).toBe(true);
+  expect(await mayStart(phoneUser)).toBe(false);
+  expect(await consentPage(phoneUser)).toMatchObject({
+    due: true,
+    records: [{ via: "phone", lapsed: "account" }],
+  });
+  expect(await consentDue(webUser)).toBe(false);
+  expect(await mayStart(webUser)).toBe(true);
+
+  // 重新确认：旧的一条留着，另记一条。
+  await consent.accept(phoneUser);
+  expect(await consentDue(phoneUser)).toBe(false);
+  expect(await consentPage(phoneUser)).toMatchObject({
+    due: false,
+    records: [
+      { via: "web", lapsed: null },
+      { via: "phone", lapsed: "account" },
+    ],
+  });
+});
+
+test("正文改了、版本号没换：以前的同意不算数，看着旧正文的手机和网页交回来的也不算", async () => {
+  const id = newAccount();
+  await invite(id);
+  await (await phoneFor(id))("acceptTerms", tapped());
+  const userId = await signedUp(id);
+  // 改了正文要重启，重启以后是另一份。
+  const edited = createLegalConsent(database, {
+    version: VERSION,
+    contentDigest: "e".repeat(64),
+  });
+  configureConsentGate(edited);
+  expect(await consentDue(userId)).toBe(true);
+  const call = await phoneFor(
+    id,
+    createPhoneMcpRoutes({ ...phoneDeps, legal: { ...edited, ...TEXTS } }),
   );
-  expect(refusal).toBe("legal_acceptances_reported_check");
+  expect(await call("acceptTerms", tapped())).toMatchObject({
+    refused: true,
+    error: {
+      code: "consent_outdated",
+      consent: { ...SHOWN, version: edited.revision },
+    },
+  });
+  expect(await consentDue(userId)).toBe(true);
+  expect(await consentPage(userId, edited)).toMatchObject({
+    due: true,
+    records: [{ version: VERSION, lapsed: "text" }],
+  });
+  expect(
+    await call("acceptTerms", tapped({ version: edited.revision })),
+  ).toMatchObject({ refused: false });
+  expect(await consentDue(userId)).toBe(false);
+  expect(await consentPage(userId, edited)).toMatchObject({
+    due: false,
+    records: [{ lapsed: null }, { lapsed: "text" }],
+  });
 });
 
 test("排着队时协议换了版本：任务不开工、不花钱，写明还没有同意", async () => {
@@ -755,7 +904,7 @@ test("派成了、手机没收到回答，协议又换了版本：同一个 requ
     refused: true,
     error: { code: "consent_required" },
   });
-  await call("acceptTerms", { version: VERSION });
+  await call("acceptTerms", tapped());
   expect(await call("createTask", sent)).toMatchObject(again);
   expect(kicked).toEqual([taskId, taskId]);
 });
@@ -765,7 +914,7 @@ test("没有公布协议的部署：不用同意，也没有可同意的", async
   await invite(id);
   const call = await phoneFor(id, createPhoneMcpRoutes(phoneDeps));
   expect((await call("getQuota")).consent).toBeNull();
-  expect(await call("acceptTerms", { version: VERSION })).toMatchObject({
+  expect(await call("acceptTerms", tapped())).toMatchObject({
     refused: true,
     error: { code: "consent_not_needed" },
   });

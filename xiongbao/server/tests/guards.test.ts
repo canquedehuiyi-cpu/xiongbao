@@ -140,6 +140,7 @@ describe("before the terms in force are agreed to", () => {
     let agreed = false;
     configureConsentGate({
       version: "guards-change",
+      contentDigest: "",
       due: async () => !agreed,
     });
     const { ask, reached } = guarded("member");
@@ -163,7 +164,11 @@ describe("before the terms in force are agreed to", () => {
   });
 
   test("reading, agreeing, closing the account and leaving the push list stay possible", async () => {
-    configureConsentGate({ version: "guards-open", due: async () => true });
+    configureConsentGate({
+      version: "guards-open",
+      contentDigest: "",
+      due: async () => true,
+    });
     const { ask } = guarded("member");
 
     for (const [method, path] of [
@@ -180,6 +185,7 @@ describe("before the terms in force are agreed to", () => {
   test("one person's agreement still to come refuses nobody else", async () => {
     configureConsentGate({
       version: "guards-other",
+      contentDigest: "",
       due: async (id) => id === "member",
     });
 

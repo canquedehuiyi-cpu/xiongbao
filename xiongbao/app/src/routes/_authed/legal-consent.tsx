@@ -3,13 +3,17 @@ import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { PageShell } from "@/components/layout/page-shell";
 import { CloseAccountDialog } from "@/components/legal/close-account-dialog";
+import { askedAgainBecause } from "@/components/legal/consent-records";
 import { LegalConsentCheckbox } from "@/components/legal/legal-links";
 import { Button } from "@/components/ui/button";
 import { signOutMutationOptions } from "@/lib/auth/mutations";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { safeReturnPath } from "@/lib/auth/return-to";
 import { acceptLegalMutationOptions } from "@/lib/legal/mutations";
-import { legalSummaryQueryOptions } from "@/lib/legal/queries";
+import {
+  consentHistoryQueryOptions,
+  legalSummaryQueryOptions,
+} from "@/lib/legal/queries";
 import { searchTextEntry } from "@/lib/search-text";
 import { queryClient } from "@/query-client";
 
@@ -37,11 +41,14 @@ function LegalConsentPage() {
   const back = safeReturnPath(Route.useSearch().redirect);
   const navigate = useNavigate();
   const legal = useQuery(legalSummaryQueryOptions());
+  // 只为说明为什么又问一次。读不到也不妨碍同意，所以它出错不写在页面上。
+  const history = useQuery(consentHistoryQueryOptions());
+  const again = history.data && askedAgainBecause(history.data);
   const accept = useMutation(acceptLegalMutationOptions(queryClient));
   const signOut = useMutation(signOutMutationOptions(queryClient));
   const [agreed, setAgreed] = useState(false);
   const [closing, setClosing] = useState(false);
-  const version = legal.data?.published ? legal.data.version : undefined;
+  const revision = legal.data?.published ? legal.data.revision : undefined;
   const failure = accept.error ?? signOut.error ?? legal.error;
 
   return (
@@ -57,6 +64,7 @@ function LegalConsentPage() {
               {legal.data.effectiveDate} 起生效。
             </p>
           ) : null}
+          {again ? <p className="text-sm">{again}</p> : null}
           <LegalConsentCheckbox checked={agreed} onCheckedChange={setAgreed} />
           {failure ? (
             <p className="text-destructive text-sm" role="alert">
@@ -65,10 +73,10 @@ function LegalConsentPage() {
           ) : null}
           <div className="flex flex-wrap gap-2">
             <Button
-              disabled={!agreed || version === undefined || accept.isPending}
+              disabled={!agreed || revision === undefined || accept.isPending}
               onClick={() => {
-                if (version === undefined) return;
-                accept.mutate(version, {
+                if (revision === undefined) return;
+                accept.mutate(revision, {
                   onSuccess: () =>
                     back ? navigate({ href: back }) : navigate({ to: "/" }),
                   onError: () => setAgreed(false),

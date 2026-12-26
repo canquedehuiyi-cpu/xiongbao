@@ -380,6 +380,7 @@ describe("updating a project wiki after a sync", () => {
     let agreed = false;
     configureConsentGate({
       version: `wiki-${suite}`,
+      contentDigest: "",
       due: async (id) => id === person && !agreed,
     });
     try {

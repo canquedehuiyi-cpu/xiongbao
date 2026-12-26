@@ -399,6 +399,7 @@ describe("pause", () => {
   test("whether they agreed cannot be read: the Bot does not start", async () => {
     configureConsentGate({
       version: `${prefix}-unreadable`,
+      contentDigest: "",
       due: async () => {
         throw new Error("connection terminated unexpectedly");
       },

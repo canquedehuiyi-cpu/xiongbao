@@ -15,6 +15,8 @@ export type LegalSummary =
   | {
       published: true;
       version: string;
+      /** Sent back when somebody agrees, as it came: it changes with the texts, even under one version. */
+      revision: string;
       effectiveDate: string;
       operator: {
         name: string;
@@ -32,10 +34,34 @@ export type LegalText = {
   text: string;
 };
 
+/**
+ * One time this person agreed. `report` is what 熊宝接话's server said about it, only for its own (`phone`).
+ * `lapsed` is why it no longer counts, or null: another version, changed texts, another 熊宝 account.
+ */
+export type ConsentRecord = {
+  id: string;
+  version: string;
+  acceptedAt: string;
+  via: "web" | "app" | "phone";
+  report: { accountId: string; requestId: string; agreedAt: string } | null;
+  lapsed: "version" | "text" | "account" | null;
+};
+
+/** Newest first. `due` is the server's verdict, never worked out from the records. */
+export type ConsentHistory =
+  | { published: false }
+  | {
+      published: true;
+      version: string;
+      due: boolean;
+      records: ConsentRecord[];
+    };
+
 export const legalKeys = {
   all: ["legal"] as const,
   summary: () => ["legal", "summary"] as const,
   text: (document: LegalDocument) => ["legal", "text", document] as const,
+  consent: () => ["legal", "consent"] as const,
 };
 
 export function legalSummaryQueryOptions() {
@@ -57,5 +83,18 @@ export function legalTextQueryOptions(document: LegalDocument) {
           fallback: `读不到${LEGAL_TITLES[document]}。`,
         })
       ).json() as Promise<LegalText>,
+  });
+}
+
+/** What the person signed in agreed to, and whether that still counts. */
+export function consentHistoryQueryOptions() {
+  return queryOptions({
+    queryKey: legalKeys.consent(),
+    queryFn: async (): Promise<ConsentHistory> =>
+      (
+        await client("/api/me/legal-consent", {
+          fallback: "读不到你的同意记录。",
+        })
+      ).json() as Promise<ConsentHistory>,
   });
 }

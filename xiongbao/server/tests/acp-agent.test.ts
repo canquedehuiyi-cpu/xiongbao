@@ -960,6 +960,7 @@ describe("startQueuedTurn", () => {
   test("a turn already on the computer is followed to its end while its hirer has yet to agree; a queued one is not started", async () => {
     configureConsentGate({
       version: `acp-agent-${suite}`,
+      contentDigest: "",
       due: async (id) => id === dbTenant,
     });
     try {

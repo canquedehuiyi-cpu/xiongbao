@@ -106,6 +106,7 @@ const SCAN_SKILL_PAGE = JSON.stringify({
 const SCAN_LEGAL = JSON.stringify({
   published: true,
   version: "测试版本",
+  revision: "测试版本-abc",
   effectiveDate: "2026-12-25",
   operator: {
     name: "测试用运营主体",

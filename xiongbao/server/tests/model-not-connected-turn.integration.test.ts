@@ -335,6 +335,7 @@ describe("没有模型可调的一轮不开卡、不扣额度", () => {
     let agreed = false;
     configureConsentGate({
       version: `mnc-${suite}`,
+      contentDigest: "",
       due: async (id) => id === tenantId && !agreed,
     });
     try {

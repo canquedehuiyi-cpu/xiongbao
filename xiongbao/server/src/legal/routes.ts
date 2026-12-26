@@ -1,7 +1,7 @@
 import { Hono, type MiddlewareHandler } from "hono";
 import type { AppVariables } from "../auth/guards";
 import type { LegalConsent } from "./consent";
-import type { PublishedLegal } from "./materials";
+import { type PublishedLegal, revisionOf } from "./materials";
 
 /**
  * The published texts, for anybody: they have to be readable before there is an account.
@@ -17,6 +17,8 @@ export function createLegalRoutes(published: PublishedLegal | null) {
         ? {
             published: true,
             version: published.version,
+            // What a page sends back when somebody agrees to what it showed.
+            revision: revisionOf(published),
             effectiveDate: published.effectiveDate,
             operator: {
               name: published.operator.name,
@@ -43,12 +45,27 @@ export function createLegalRoutes(published: PublishedLegal | null) {
   return routes;
 }
 
-/** A signed-in person agreeing to the version they were shown. */
+/** A signed-in person agreeing to what they were shown, and what they agreed to before. */
 export function createConsentRoutes(
   requireUser: MiddlewareHandler<{ Variables: AppVariables }>,
   consent: LegalConsent | undefined,
 ) {
   const routes = new Hono<{ Variables: AppVariables }>();
+  /**
+   * Their own records only: which version, when, where, and what the phone's server reported about it. With
+   * why the last one no longer counts, when they are asked again.
+   */
+  routes.get("/", requireUser, async (context) => {
+    context.header("cache-control", "no-store");
+    if (!consent) return context.json({ published: false });
+    const records = await consent.history(context.var.actor.id);
+    return context.json({
+      published: true,
+      version: consent.version,
+      due: await consent.due(context.var.actor.id),
+      records,
+    });
+  });
   routes.post("/", requireUser, async (context) => {
     if (!consent) return context.json({ error: "这份文本还没有公布。" }, 404);
     const body = (await context.req.json().catch(() => null)) as {
@@ -57,10 +74,9 @@ export function createConsentRoutes(
     } | null;
     const refusal = consent.refusalOf(body?.version);
     if (refusal) return context.json({ error: refusal }, 409);
-    await consent.accept(
-      context.var.actor.id,
-      body?.via === "app" ? "app" : "web",
-    );
+    await consent.accept(context.var.actor.id, {
+      via: body?.via === "app" ? "app" : "web",
+    });
     return context.json({ ok: true });
   });
   return routes;
