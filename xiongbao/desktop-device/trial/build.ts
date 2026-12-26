@@ -2,13 +2,13 @@
 /**
  * Builds the trial package: a folder to unpack anywhere and open (see README.md).
  *
- *   bun desktop-device/trial/build.ts [--pulls-of OWNER/REPOSITORY] [--allow-changes]
+ *   bun desktop-device/trial/build.ts [--holds FILE] [--allow-changes]
  *
  * Writes `target/package/xiongbao-trial-<version>-<commit>/` with the shell, the runner, the licences and
  * the note for whoever tries it, and prints the folder and each program's SHA-256. The commit is the one
  * checked out, so it is refused when anything differs from it or is there besides, unless
- * `--allow-changes` says that nobody will be given the result. With `--pulls-of` the note says which
- * of that repository's open pull requests are in the package, and at which commit (included.ts).
+ * `--allow-changes` says that nobody will be given the result. FILE is what
+ * included.ts wrote for this commit: with it the note says which pull requests are in the package.
  *
  * It needs what the device app's own build needs: the packages installed, the pinned Tauri CLI
  * (`tools/tauri-cli`) and Rust. It is built for this machine.
@@ -24,7 +24,7 @@ import {
 import { join } from "node:path";
 import { BUILD_CWD, compileArgs, hostTriple } from "../scripts/build-sidecar";
 import { APP, BUILD, derive, PRODUCT, RUNNER, SERVER } from "./derive";
-import { type Included, included, openPulls } from "./included";
+import type { Holds, Included } from "./included";
 
 const EXE = process.platform === "win32" ? ".exe" : "";
 
@@ -77,13 +77,17 @@ AppData、整个磁盘和装着正式版的文件夹不能添加。
   return `\uFEFF${text.replaceAll("\n", "\r\n")}`;
 }
 
-export function build(allowChanges: boolean, pullsOf?: string): string {
+export function build(allowChanges: boolean, holdsFile?: string): string {
   const root = join(BUILD_CWD, "..");
   const commit = run(["git", "rev-parse", "HEAD"], root);
   const changed = run(["git", "status", "--porcelain"], root);
   if (changed && !allowChanges)
     throw new Error(`These differ from ${commit}:\n${changed}`);
-  const list = pullsOf ? included(root, commit, openPulls(pullsOf)) : [];
+  const holds: Holds = holdsFile
+    ? JSON.parse(readFileSync(holdsFile, "utf8"))
+    : { commit, list: [] };
+  if (holds.commit !== commit)
+    throw new Error(`${holdsFile} is about ${holds.commit}, not ${commit}.`);
   // Written anew: git ignores it, so an old one would not show as a difference.
   run([process.execPath, "scripts/brand/third-party-notices.ts"], BUILD_CWD);
 
@@ -124,10 +128,9 @@ export function build(allowChanges: boolean, pullsOf?: string): string {
   );
   for (const name of ["LICENSE", "THIRD-PARTY-NOTICES.md"])
     copyFileSync(join(BUILD_CWD, name), join(folder, name));
-  writeFileSync(join(folder, "说明.txt"), note(version, commit, list));
+  writeFileSync(join(folder, "说明.txt"), note(version, commit, holds.list));
 
   console.log(`commit: ${commit}`);
-  for (const one of list) console.log(`holds: ${one.commit}  ${one.what}`);
   for (const program of [APP, RUNNER]) {
     const bytes = readFileSync(join(folder, `${program}${EXE}`));
     const sum = createHash("sha256").update(bytes).digest("hex");
@@ -138,7 +141,7 @@ export function build(allowChanges: boolean, pullsOf?: string): string {
 }
 
 if (import.meta.main) {
-  const at = process.argv.indexOf("--pulls-of");
+  const at = process.argv.indexOf("--holds");
   build(
     process.argv.includes("--allow-changes"),
     at === -1 ? undefined : process.argv[at + 1],

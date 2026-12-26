@@ -21,8 +21,6 @@ on:
 
 permissions:
   contents: read
-  # To say in the package which of them it holds.
-  pull-requests: read
 
 concurrency:
   group: device-trial-${{ github.event.pull_request.number || github.ref }}
@@ -38,6 +36,10 @@ jobs:
     name: trial package (windows-latest)
     runs-on: windows-latest
     timeout-minutes: 40
+    permissions:
+      contents: read
+      # To say in the package which of them it holds.
+      pull-requests: read
     outputs:
       name: ${{ steps.zip.outputs.name }}
       sha256: ${{ steps.zip.outputs.sha256 }}
@@ -47,7 +49,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          # Every branch: which commit of each pull request is in this one is looked up in git.
+          # All of it: which commit of each pull request is in this one is looked up in git.
           fetch-depth: 0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -62,10 +64,13 @@ jobs:
         run: bun install --frozen-lockfile --ignore-scripts
       - name: What the trial is made of, and its runner compiled and connected (bun test)
         run: bun test ./desktop-device/trial/tests/check-source.ts ./desktop-device/trial/tests/check-guard.ts ./desktop-device/trial/tests/check-included.ts ./desktop-device/trial/tests/check-runner.ts
-      - name: Build the trial
+      # Apart from the build, which runs a lot of other people's code and gets no token.
+      - name: Which commit of each pull request it holds
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bun desktop-device/trial/build.ts --pulls-of $env:GITHUB_REPOSITORY
+        run: bun desktop-device/trial/included.ts $env:GITHUB_REPOSITORY "$env:RUNNER_TEMP/holds.json"
+      - name: Build the trial
+        run: bun desktop-device/trial/build.ts --holds "$env:RUNNER_TEMP/holds.json"
       - name: The trial's shell keeps to this computer (cargo test)
         working-directory: xiongbao/desktop-device/trial/target/src-tauri
         run: cargo test --release --locked trial
