@@ -8,10 +8,11 @@
  *
  * 部署开关 `XIONGBAO_ASK_ENDS_TURN=off` 回到原样。默认开。
  *
- * A LEAF MODULE: it imports only the shared marker, so the model runtime's wiring (`copilot.ts`) can
+ * A LEAF MODULE: it imports only from `shared/`, so the model runtime's wiring (`copilot.ts`) can
  * read it without pulling in the escalation tool and what it reaches.
  */
 import { PUT_TO } from "@xiongbao/shared/handoff-markers";
+import { resultText } from "@xiongbao/shared/tool-result";
 
 export const ASK_ENDS_TURN_ENV = "XIONGBAO_ASK_ENDS_TURN";
 
@@ -27,5 +28,5 @@ const ASK_TOOL = "ask_person";
 
 /** 这个工具结果是不是「问题送到了人」：`ask_person` 返回以 `Put to ` 开头的那句。 */
 export function askedPerson(toolName: string, result: string): boolean {
-  return toolName === ASK_TOOL && result.startsWith(PUT_TO);
+  return toolName === ASK_TOOL && resultText(result).startsWith(PUT_TO);
 }

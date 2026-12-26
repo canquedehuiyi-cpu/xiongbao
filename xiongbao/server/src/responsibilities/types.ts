@@ -374,11 +374,20 @@ export type ResponsibilityStore = {
   repeats(ownerUserId: string, id: string): Promise<GoalRepeats | null>;
   listRuns(ownerUserId: string, id: string): Promise<ResponsibilityRun[]>;
   ingestEvent(input: unknown): Promise<ResponsibilityEventResult>;
+  /**
+   * `accessLost`: whether its owner's account was disabled. Such a run is begun without looking for its
+   * conversation, which somebody who is out may have none of, and it is the caller's to end.
+   */
   beginRun(
     runId: string,
-    options?: { recovered: boolean },
+    options?: {
+      recovered: boolean;
+      accessLost?: (ownerUserId: string) => Promise<boolean>;
+    },
   ): Promise<ResponsibilityRunContext | null>;
   settleRun(runId: string, outcome: ResponsibilityRunOutcome): Promise<void>;
+  /** 断开熊宝账号以后没往下做的一轮，写什么原因（`account-cut.ts`）。 */
+  cutReason(continuation: ResponsibilityContinuation | null): Promise<string>;
   /**
    * Put a run that started back in the queue, unrun: its conversation was busy, so nothing happened.
    * False when it is no longer running.

@@ -29,9 +29,11 @@
  */
 import { createHash } from "node:crypto";
 import type { Message } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { and, eq } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
+import { voidedAt, workVoided } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import { PERSON_INITIATOR } from "../audit";
 import type { AppVariables } from "../auth/guards";
@@ -46,8 +48,11 @@ import {
 } from "../tasks/auto-delivery";
 import type { TaskProjector } from "../tasks/projector";
 import { DISPATCH_LEDGER_KIND } from "../tasks/reclaim";
-import { runAsTenant } from "../tenant/context";
+import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
+import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
+import { VOIDED_IN_GROUP, VOIDED_REASON } from "../tenant/voided";
 import type { WorkQueue } from "../work/queue";
+import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 
 /** The work-queue kind of a dispatched turn. `tasks/reclaim.ts` reads it as the dispatch ledger. */
 export const CHANNEL_DISPATCH_KIND = DISPATCH_LEDGER_KIND;
@@ -220,6 +225,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
     tenantId: string,
     runId: string,
     failed: boolean,
+    voided?: "begun" | "not begun",
   ) => {
     try {
       const deliverableRef = failed
@@ -230,6 +236,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         runRef: runId,
         failed,
         onlyUnsettled: true,
+        ...(voided ? { voided } : {}),
         ...(deliverableRef ? { deliverableRef } : {}),
       });
     } catch (error) {
@@ -265,18 +272,30 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
     }
   }
 
+  /** Answers why the work is over without having been done, where its row in the queue should say so. */
   async function run(
     tenantId: string,
     runId: string,
     payload: z.infer<typeof payloadSchema>,
-  ) {
+  ): Promise<string | undefined> {
     const actor = await deps.actorFor(payload.ownerUserId);
     const channel = await deps.channel(actor, payload.channelId);
     const bot = channel ? await deps.bot(actor, payload.agentId) : null;
+    // Its person's account was disabled while this waited. Asked after the coworker, whom somebody who is
+    // out has none of, so that being out by then is never taken for a coworker that is gone.
+    if (await workVoided(payload.ownerUserId)) {
+      await closeCard(tenantId, runId, true, "not begun");
+      return VOIDED_REASON;
+    }
     if (!channel || !bot) {
       // Left the conversation, or lost the coworker, while this waited: nothing runs, and the card
       // (if the request opened one) says so instead of staying "in progress".
       await closeCard(tenantId, runId, true);
+      return;
+    }
+    if (await stoppedInQueue(tenantId)) {
+      await closeCard(tenantId, runId, true);
+      await say(actor, channel, runId, `${bot.name}：${QUEUED_CUT_REASON}`);
       return;
     }
     let carded = false;
@@ -321,6 +340,8 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         // A round of the card the person handed over: no page is drawing for it (`asBoardTurn`).
         boardCard: true,
       });
+      // Stopped half-way by its person: not finished, and half a reply is not said as one.
+      if (result.stopped) throw new Error(RUN_ENDED_EARLY);
       if (carded) await closeCard(tenantId, runId, false);
       await say(actor, channel, runId, `${bot.name}：${result.replyText}`);
     } catch (error) {
@@ -355,13 +376,25 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         );
         return;
       }
-      if (carded) await closeCard(tenantId, runId, true);
+      // Whatever it failed with, a turn whose person was disabled under it is void.
+      const voided = await workVoided(payload.ownerUserId);
+      if (carded)
+        await closeCard(
+          tenantId,
+          runId,
+          true,
+          voided ? voidedAt(error) : undefined,
+        );
+      // Why is on the card, which is the person's own: this line may be read by others in the conversation.
       await say(
         actor,
         channel,
         runId,
-        `${bot.name} 没有完成这次任务：${reasonOf(error)}`,
+        !voided && (await stoppedInQueue(tenantId))
+          ? `${bot.name}：${QUEUED_CUT_REASON}`
+          : `${bot.name} 没有完成这次任务：${voided ? VOIDED_IN_GROUP : reasonOf(error)}`,
       );
+      if (voided) return VOIDED_REASON;
     } finally {
       await deps.busy?.(channel.threadId, false).catch(() => undefined);
     }
@@ -422,10 +455,13 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         limit: 1,
         // Handed out once, ever: a second attempt could only be a replay of a turn that may have run.
         maxAttempts: 1,
+        // Asked for once, so new terms published meanwhile hold it: that one try is not theirs to use up.
+        keepUntilAgreed: true,
       });
       if (!item) return false;
       const tenantId = item.tenantId;
-      await runAsTenant(tenantId, async () => {
+      const turn = async () => {
+        let reason: string | undefined;
         try {
           const parsed = payloadSchema.safeParse(item.payload);
           if (!parsed.success) {
@@ -436,7 +472,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
             log("channel-dispatch-tenant-mismatch", { runId: item.key });
             await closeCard(tenantId, item.key, true);
           } else {
-            await run(tenantId, item.key, parsed.data);
+            reason = await run(tenantId, item.key, parsed.data);
           }
         } catch (error) {
           log("channel-dispatch-error", {
@@ -449,9 +485,13 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
             kind: item.kind,
             key: item.key,
             owner: deps.owner,
+            ...(reason ? { reason } : {}),
           });
         }
-      });
+      };
+      await runWaitingAsTenant(tenantId, item.createdAt, () =>
+        withQueuedSignIn(item, tenantId, turn),
+      );
       return true;
     },
   };

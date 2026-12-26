@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { PLATFORM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
-import { withoutSignIn } from "./sign-in-frame";
+import { type SignedInWith, withQueuedSignIn } from "./sign-in-frame";
+import { workingFrom } from "./working-since";
 
 /**
  * Which tenant the current operation belongs to.
@@ -118,12 +119,19 @@ export function assertPersonTenant(
  * `platform`, `team`, empty), a payload naming somebody else, or a caller already acting for another person
  * comes back `{ ran: false }` without `work` being called, and the caller ends the item from the
  * queue's own frame. Everything `work` does — success, failure, audit, notify, cleanup — runs in the
- * stamped tenant.
+ * stamped tenant, and knows since when the item has been waiting (`workingFrom`).
  */
 export async function runAsClaimedTenant<T>(
-  item: { tenantId?: unknown },
+  item: {
+    tenantId?: unknown;
+    createdAt?: unknown;
+    kind?: unknown;
+    key?: unknown;
+  },
   owner: unknown,
   work: (tenant: string) => Promise<T>,
+  /** 它接着做的是哪种登录安排的活（`withQueuedSignIn`）。 */
+  via?: (tenant: string) => Promise<SignedInWith | undefined>,
 ): Promise<{ ran: true; value: T } | { ran: false; reason: string }> {
   let tenant: string;
   try {
@@ -137,9 +145,23 @@ export async function runAsClaimedTenant<T>(
   }
   return {
     ran: true,
-    value: await runAsTenant(tenant, () => withoutSignIn(() => work(tenant))),
+    value: await runAsTenant(tenant, () =>
+      workingFrom(tenant, item.createdAt, async () =>
+        withQueuedSignIn(item, tenant, () => work(tenant), await via?.(tenant)),
+      ),
+    ),
   };
 }
+
+/**
+ * `runAsTenant` for work that has been waiting for this person since `since`: a claimed row's `createdAt`.
+ * What starts a turn in here refuses it when their access was gone at any moment after (`workingFrom`).
+ */
+export const runWaitingAsTenant = <T>(
+  tenantId: string,
+  since: Date | number | undefined,
+  work: () => T,
+): T => runAsTenant(tenantId, () => workingFrom(tenantId, since, work));
 
 export function runAsTenant<T>(tenantId: string, fn: () => T): T {
   // Checked before the frame opens, so `fn` never runs as the shared tenant.

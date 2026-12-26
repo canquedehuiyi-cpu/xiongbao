@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, like } from "drizzle-orm";
 import postgres from "postgres";
 import { reservePort } from "../../tests/support/reserved-port";
 import { runsIsolated } from "../src/agents/isolation";
@@ -22,8 +22,10 @@ import {
   OPEN_TOKEN_TTL_MS,
 } from "../src/content/token";
 import { createDatabase } from "../src/db/client";
-import { userRoles } from "../src/db/schema/core";
+import { userRoles, verifications } from "../src/db/schema/core";
 import { startHttpServer } from "../src/http-server";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { accessHeldSince } from "../src/tenant/access";
 import { asPlatform, runAsTenant, tenantFrame } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { removePeople, seedPerson } from "./support/people";
@@ -54,16 +56,21 @@ const personId = `content-frame-${randomUUID()}`;
 const BOT = "employee-1";
 const seat = personSeat(personId, BOT);
 const clock = { now: Date.now() };
+/** 这个人什么时候被断开过登录。 */
+let signedOutAt: number | undefined;
 
 const access = createContentAccess({
   canUseBot: async () => true,
   seatFor: async (botId, person) => personSeat(person, botId),
   // A request that names no conversation never asks the artifact rules.
   artifact: {} as never,
+  accessHeldSince: (person, at) => accessHeldSince(database, person, at),
   roleOf: createRoleOf({
     singleUser: false,
     roles: createRoleRepository(database),
   }),
+  signedOutSince: async (_person, openedAt) =>
+    signedOutAt !== undefined && openedAt.getTime() <= signedOutAt,
 });
 
 const grant = (over: Partial<ContentGrant> = {}): ContentGrant => ({
@@ -122,12 +129,44 @@ beforeAll(async () => {
 
 afterAll(async () => {
   front.stop(true);
-  await runAsTenant("platform", () => removePeople(database, [personId]));
+  await runAsTenant("platform", async () => {
+    await removePeople(database, [personId]);
+    await database
+      .delete(verifications)
+      .where(like(verifications.id, `%${personId}`));
+  });
   await writer.$client.close();
   await database.$client.end();
 });
 
 describe("the content port with real sign-in", () => {
+  test("断开登录之前打开的网页不再给看，马上重新登录再打开的照常", async () => {
+    const page = async (cookie: string) =>
+      (await fetch(`${origin}/`, { headers: { cookie } })).status;
+    const target = { kind: "app", port: 4001, path: "" } as const;
+    const old = cookieOf(await open(grant({ target, born: clock.now })));
+    expect(await page(old)).toBe(200);
+    try {
+      signedOutAt = clock.now;
+      const link = issueOpenToken(grant({ target, born: clock.now }), KEY);
+      // 重新登录后再打开的，跟旧的问的是同一个程序，答案各是各的。
+      const fresh = cookieOf(
+        await open(grant({ target, born: clock.now + 1 })),
+      );
+      expect(await page(fresh)).toBe(200);
+      // 问过的答案记一分钟。
+      clock.now += 61_000;
+      expect(await page(old)).toBe(404);
+      expect(await page(fresh)).toBe(200);
+      const late = await fetch(`${origin}/__open/${link}`, {
+        redirect: "manual",
+      });
+      expect(await page(cookieOf(late))).toBe(404);
+    } finally {
+      signedOutAt = undefined;
+    }
+  });
+
   test("a folder opens: the link is taken, the cookie is set, and the page is served", async () => {
     const opened = await open(grant());
     expect(opened.status).toBe(302);
@@ -164,6 +203,40 @@ describe("the content port with real sign-in", () => {
         writer.insert(userRoles).values({ userId: personId, role: "user" }),
       );
     }
+  });
+
+  /*
+   * A page an employee made is opened on a cookie of its own, which no sign-out reaches: it is asked
+   * about again within the minute, and that is where a suspension has to end it, for good.
+   */
+  test("a page opened before a suspension closes, and stays closed once the person is let back in", async () => {
+    const target = { kind: "app", port: 4002, path: "" } as const;
+    const look = async (cookie: string) =>
+      (await fetch(`${origin}/`, { headers: { cookie } })).status;
+    const born = Date.now();
+    const old = cookieOf(await open(grant({ target, born })));
+    const link = issueOpenToken(grant({ target, born }), KEY);
+    expect(await look(old)).toBe(200);
+
+    await suspendTenant(database, personId, { id: "op", email: "op@x.test" });
+    try {
+      // An answer is remembered for a minute.
+      clock.now += 61_000;
+      expect(await look(old)).toBe(404);
+    } finally {
+      await restoreTenant(database, personId);
+    }
+    // A page opened after the return works at once, whatever was just answered about the old one.
+    await Bun.sleep(2);
+    const fresh = cookieOf(await open(grant({ target, born: Date.now() })));
+    expect(await look(fresh)).toBe(200);
+    clock.now += 61_000;
+    expect(await look(old)).toBe(404);
+    expect(await look(fresh)).toBe(200);
+    const late = await fetch(`${origin}/__open/${link}`, {
+      redirect: "manual",
+    });
+    expect(late.status).toBe(404);
   });
 
   test("a grant that names nobody who can be acted as is refused, not thrown", async () => {

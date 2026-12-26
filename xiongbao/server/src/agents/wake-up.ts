@@ -15,6 +15,7 @@
  * Bot are bound when the tools are built.
  */
 import { randomUUID } from "node:crypto";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
@@ -29,8 +30,10 @@ import {
   assertPersonTenant,
   requireTenant,
   runAsTenant,
+  runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import { fileRunnerCardAs } from "../threads/postgres-runner";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkQueue } from "../work/queue";
@@ -44,10 +47,11 @@ import {
   EXTERNAL_UNATTENDED_REFUSAL,
   isExternalEmployee,
 } from "./acp/external";
-import { BotPausedError } from "./lifecycle";
+import { BotPausedError, workVoided } from "./lifecycle";
+import { WAKE_UP_KIND } from "./light-model";
 import type { AgentActor } from "./profile-types";
 
-export const WAKE_UP_KIND = "bot.wakeup";
+export { WAKE_UP_KIND };
 export const WAKE_UP_MIN_DELAY_MS = 60_000;
 export const WAKE_UP_MAX_DELAY_MS = 7 * 24 * 60 * 60_000;
 /** Follow-ups one Bot may have waiting for one person at once. */
@@ -352,7 +356,7 @@ export function createWakeUpStore(
       return cancelled.length;
     },
 
-    /** Record how a follow-up ended, on its own row. */
+    /** Record how a follow-up ended, on its own row. One that was made void meanwhile keeps what it says. */
     async settle(id: string, outcome: NonNullable<WakeUpPayload["outcome"]>) {
       await database
         .update(workItems)
@@ -366,7 +370,13 @@ export function createWakeUpStore(
           payload: sql`${payloadObject} || ${{ outcome }}::jsonb`,
           updatedAt: sql`now()`,
         })
-        .where(and(eq(workItems.kind, WAKE_UP_KIND), eq(workItems.key, id)));
+        .where(
+          and(
+            eq(workItems.kind, WAKE_UP_KIND),
+            eq(workItems.key, id),
+            sql`${workItems.lastError} is distinct from ${VOIDED_REASON}`,
+          ),
+        );
     },
   };
 }
@@ -476,7 +486,7 @@ export type WakeUpTurn = (input: {
   threadId: string;
   instruction: string;
   initiator: AuditInitiator;
-}) => Promise<{ replyText: string }>;
+}) => Promise<{ replyText: string; stopped?: true }>;
 
 /**
  * Run the follow-ups that are due, one claim at a time.
@@ -540,6 +550,7 @@ export function createWakeUpRunner(options: {
         leaseMs,
         limit: 1,
         maxAttempts: 1,
+        keepUntilAgreed: true,
       });
       for (const item of claimed) {
         const payload = readWakeUpPayload(item.payload);
@@ -612,8 +623,14 @@ export function createWakeUpRunner(options: {
             }
           }
         }
-        await runAsTenant(tenant, async () => {
+        await runWaitingAsTenant(tenant, item.createdAt, async () => {
           try {
+            // Before their conversation is looked for, which somebody who is out has none of.
+            if (await workVoided(payload.ownerUserId)) {
+              await done("skipped", VOIDED_REASON);
+              report.skipped.push(item.key);
+              return;
+            }
             const signIn = await options.signInOf?.(
               payload.ownerUserId,
               payload,
@@ -648,13 +665,15 @@ export function createWakeUpRunner(options: {
                   instruction: wakeUpInstruction(payload),
                   initiator,
                 });
-              const { replyText } = await fileRunnerCardAs(
+              const { replyText, stopped } = await fileRunnerCardAs(
                 { source: "routine", triggerSource: "wake_up" },
                 () =>
                   signIn
                     ? withWorkSignIn(payload.ownerUserId, signIn.via, turn)
                     : turn(),
               );
+              // Its person stopped it: what it had said so far is not news to bring them.
+              if (stopped) throw new Error(RUN_ENDED_EARLY);
               await channels.recordActivity(
                 actor,
                 channel.id,
@@ -675,7 +694,11 @@ export function createWakeUpRunner(options: {
                 console.warn("Could not notify about a follow-up.", error),
               );
             } catch (error) {
-              if (error instanceof BotPausedError) {
+              // Whatever it ended with, one whose person was disabled under it is void.
+              if (await workVoided(payload.ownerUserId)) {
+                await done("skipped", VOIDED_REASON);
+                report.skipped.push(item.key);
+              } else if (error instanceof BotPausedError) {
                 await done("skipped", error.message);
                 report.skipped.push(item.key);
               } else if (error instanceof HeadlessToolSuspension) {

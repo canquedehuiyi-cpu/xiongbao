@@ -10,7 +10,12 @@
  *
  * A person whose access was taken away counts as having paused every Bot. What starts work asks that
  * itself, and earlier, to say why it skipped; asked again here it also reaches a turn that had passed
- * that question and was not yet running when the access went, which nothing else would stop.
+ * that question and was not yet running when the access went, which nothing else would stop. And access
+ * given back does not start or carry on what was asked for before it went: a turn is held to the moment
+ * its work began waiting (`tenant/working-since.ts`), or else to the moment it started. Such work is
+ * void rather than paused, and says so ({@link whyNotRun}): resuming the Bot would not bring it back.
+ *
+ * So does a person who has not agreed to the published terms (`legal/gate.ts`); the reason says so.
  *
  * FAILS CLOSED. When the deployment has wired this module and the question cannot be answered, the
  * answer is "paused": a Bot that might have been stopped must not be started on a guess.
@@ -18,20 +23,34 @@
  * A process that never wired it (a unit test of some other module) answers "not paused", because
  * there is nobody who could have paused anything.
  */
+import { isThreadBusy } from "@xiongbao/toolkit/lease";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { botLifecycle, updateRoutingPreferences } from "../db/schema/lifecycle";
+import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import { currentTenant, runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
+import { workingSince } from "../tenant/working-since";
 
 /** The sentence every skipped dispatch records, so the trail and the run rows say the same thing. */
 export const BOT_PAUSED_REASON = "The Bot is paused, so it did not run.";
 
 export class BotPausedError extends Error {
   override name = "BotPausedError";
-  constructor() {
-    super(BOT_PAUSED_REASON);
+  /** `begun`: stopped part way. Otherwise refused at the door, with nothing done. */
+  constructor(
+    reason: string = BOT_PAUSED_REASON,
+    readonly begun = false,
+  ) {
+    super(reason);
   }
 }
+
+/** How far a void turn had come when it ended with this error: refused at the door, or its conversation in use, it had not begun. */
+export const voidedAt = (error: unknown): "begun" | "not begun" =>
+  (error instanceof BotPausedError && !error.begun) || isThreadBusy(error)
+    ? "not begun"
+    : "begun";
 
 export type BotNotify = "all" | "needs_input" | "none";
 /**
@@ -68,10 +87,12 @@ export const UPDATE_TRANSPORTS: readonly UpdateTransport[] = [
 /**
  * `tenant` is the frame the turn was started in, which is the tenant its pause row lives in (G01).
  * The cross-replica watcher has no frame of its own, so it re-reads each pause as that tenant.
+ * `since` is the moment from which the person must have had access without a break.
  */
 type RunningTurn = {
   controller: AbortController;
   startedAt: number;
+  since: number;
   tenant: string;
 };
 
@@ -92,9 +113,12 @@ const CROSS_REPLICA_CHECK_MS = 5_000;
  */
 const UNREADABLE_CHECKS_BEFORE_STOP = 3;
 
+/** Whether this person's access is gone, or was at any moment after `since` (`accessLost`, tenant/access.ts). */
+type AccessRevokedOf = (userId: string, since?: number) => Promise<boolean>;
+
 const state: {
   database?: Database;
-  accessRevokedOf?: (userId: string) => Promise<boolean>;
+  accessRevokedOf?: AccessRevokedOf;
   running: Map<string, Set<RunningTurn>>;
   /** Consecutive failed pause reads per pair, reset by the next read that answers. */
   unreadable: Map<string, number>;
@@ -107,8 +131,7 @@ const keyOf = (ownerUserId: string, agentId: string) =>
 /** Wire the pause switch to the deployment's database. Called once at start-up. */
 export function configureBotLifecycle(options: {
   database: Database;
-  /** Whether this person's access was taken away (`tenant/access.ts`). */
-  accessRevokedOf?: (userId: string) => Promise<boolean>;
+  accessRevokedOf?: AccessRevokedOf;
 }) {
   state.database = options.database;
   state.accessRevokedOf = options.accessRevokedOf;
@@ -127,13 +150,18 @@ export function resetBotLifecycleForTests() {
   state.watcher = undefined;
 }
 
-/** Whether this person has paused this Bot or lost their access, or `undefined` when the read failed (and is logged). */
+/**
+ * Why nothing of this Bot's runs for this person: their access gone, which goes first, the pause, or terms
+ * they have not agreed to. Null when it may, `undefined` when the read failed (and is logged).
+ */
 async function readPause(
   database: Database,
   ownerUserId: string,
   agentId: string,
-): Promise<boolean | undefined> {
+  since: number | undefined,
+): Promise<string | null | undefined> {
   try {
+    if (await state.accessRevokedOf?.(ownerUserId, since)) return VOIDED_REASON;
     const [row] = await database
       .select({ pausedAt: botLifecycle.pausedAt })
       .from(botLifecycle)
@@ -144,10 +172,8 @@ async function readPause(
         ),
       )
       .limit(1);
-    return (
-      Boolean(row?.pausedAt) ||
-      (await state.accessRevokedOf?.(ownerUserId)) === true
-    );
+    if (row?.pausedAt) return BOT_PAUSED_REASON;
+    return (await consentDue(ownerUserId)) ? CONSENT_DUE_MESSAGE : null;
   } catch (error) {
     console.error(
       JSON.stringify({
@@ -161,17 +187,48 @@ async function readPause(
 }
 
 /**
- * Whether this person has paused this Bot.
+ * Why this Bot does not run for this person now, as whatever it leaves undone says it, or null when it
+ * may run.
  *
- * Fails closed once wired: a read that throws answers `true` and says why in the log.
+ * Fails closed once wired: a read that throws answers as a pause does, and is in the log.
  */
-export async function isBotPaused(
+export async function whyNotRun(
   ownerUserId: string,
   agentId: string,
-): Promise<boolean> {
+  since: number | undefined = workingSince(ownerUserId),
+): Promise<string | null> {
   const database = state.database;
-  if (!database) return false;
-  return (await readPause(database, ownerUserId, agentId)) ?? true;
+  if (!database) return null;
+  const why = await readPause(database, ownerUserId, agentId, since);
+  return why === undefined ? BOT_PAUSED_REASON : why;
+}
+
+/** Whether this person has paused this Bot, or their access is gone. See {@link whyNotRun}. */
+export const isBotPaused = async (
+  ...asked: Parameters<typeof whyNotRun>
+): Promise<boolean> => (await whyNotRun(...asked)) !== null;
+
+/**
+ * Whether what is in hand for this person is void: their access is gone, or was after it began waiting.
+ * For a loop to say so of work it ends, not for letting work start: a read that fails twice is logged and
+ * answers no, and what starts work asks {@link whyNotRun}.
+ */
+export async function workVoided(ownerUserId: string): Promise<boolean> {
+  const read = async () =>
+    (await state.accessRevokedOf?.(ownerUserId, workingSince(ownerUserId))) ===
+    true;
+  try {
+    // Asked again, because whoever asks ends the work for good on the answer.
+    return await read().catch(read);
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        type: "work-voided-check-failed",
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return false;
+  }
 }
 
 /**
@@ -183,17 +240,23 @@ export async function guardBotTurn(input: {
   agentId: string;
   signal?: AbortSignal;
 }): Promise<AbortSignal> {
-  if (await isBotPaused(input.ownerUserId, input.agentId))
-    throw new BotPausedError();
+  // Taken before the question is asked, so that access gone and given back meanwhile counts.
+  const now = Date.now();
+  const refused = await whyNotRun(input.ownerUserId, input.agentId);
+  if (refused) throw new BotPausedError(refused);
   const controller = new AbortController();
   // Read from the frame the guard itself just read the pause in, never from the input.
   const tenant = currentTenant();
   const key = keyOf(input.ownerUserId, input.agentId);
-  const now = Date.now();
   const turns = state.running.get(key) ?? new Set<RunningTurn>();
   for (const turn of turns)
     if (now - turn.startedAt > TURN_RETENTION_MS) turns.delete(turn);
-  turns.add({ controller, startedAt: now, tenant });
+  turns.add({
+    controller,
+    startedAt: now,
+    since: workingSince(input.ownerUserId) ?? now,
+    tenant,
+  });
   state.running.set(key, turns);
   startWatcher();
   return input.signal
@@ -208,7 +271,11 @@ function stopRunningTurns(key: string): number {
   let stopped = 0;
   for (const turn of turns) {
     if (Date.now() - turn.startedAt <= TURN_RETENTION_MS) stopped += 1;
-    turn.controller.abort(new BotPausedError());
+    // In the frame it was started in: one that lands from the watcher's, or from another person's, is
+    // not theirs to stop, and the turn is then filed as broken off, whatever it had already asked.
+    runAsTenant(turn.tenant, () =>
+      turn.controller.abort(new BotPausedError(undefined, true)),
+    );
   }
   state.running.delete(key);
   state.unreadable.delete(key);
@@ -255,24 +322,29 @@ async function checkRunningTurns() {
      * pause row: the read answered "not paused" and a pause made on another replica never stopped the
      * turn running here.
      */
-    const answers: (boolean | undefined)[] = [];
-    for (const tenant of new Set([...turns].map((turn) => turn.tenant)))
-      answers.push(
-        await runAsTenant(tenant, () =>
-          readPause(database, ownerUserId, agentId),
-        ),
+    // One turn at a time: access that was gone and is back stops those from before it, not newer ones.
+    let unread = false;
+    for (const turn of [...turns]) {
+      const why = await runAsTenant(turn.tenant, () =>
+        readPause(database, ownerUserId, agentId, turn.since),
       );
-    const paused = answers.includes(undefined)
-      ? undefined
-      : answers.includes(true);
-    if (paused === undefined) {
-      const failures = (state.unreadable.get(key) ?? 0) + 1;
-      state.unreadable.set(key, failures);
-      if (failures >= UNREADABLE_CHECKS_BEFORE_STOP) stopRunningTurns(key);
+      if (why === undefined) unread = true;
+      else if (why) {
+        // In the frame it was started in, as in `stopRunningTurns`.
+        runAsTenant(turn.tenant, () =>
+          turn.controller.abort(new BotPausedError(why, true)),
+        );
+        turns.delete(turn);
+      }
+    }
+    if (turns.size === 0) state.running.delete(key);
+    if (!unread) {
+      state.unreadable.delete(key);
       continue;
     }
-    state.unreadable.delete(key);
-    if (paused) stopRunningTurns(key);
+    const failures = (state.unreadable.get(key) ?? 0) + 1;
+    state.unreadable.set(key, failures);
+    if (failures >= UNREADABLE_CHECKS_BEFORE_STOP) stopRunningTurns(key);
   }
 }
 

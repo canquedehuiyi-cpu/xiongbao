@@ -19,13 +19,21 @@ import { cutAtCodeUnits } from "../channels/text";
 import {
   assertPersonTenant,
   runAsTenant,
+  runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import {
+  stoppedInQueue,
+  withQueuedSignIn,
+  withWorkSignIn,
+} from "../tenant/sign-in-frame";
+import { VOIDED_REASON } from "../tenant/voided";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
+import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import { isEndpointRefusal } from "./endpoint";
 import { HANDOFF_KIND } from "./handoff";
 import { ThreadBusyError } from "./handoff-delivery";
-import { BOT_PAUSED_REASON, isBotPaused } from "./lifecycle";
+import { whyNotRun, workVoided } from "./lifecycle";
 
 /** What a hop carries, as `handoff.ts` wrote it. */
 export type HandoffWork = {
@@ -166,6 +174,16 @@ export function createHandoffRunner(options: {
    * the hop is in flight, so it cannot be the one that says it is over. Best-effort: never thrown.
    */
   onSettled?: (work: HandoffWork) => Promise<void>;
+  /**
+   * Says in the conversation that asked that a hop queued before its person's 熊宝 account was cut
+   * was given up. False: that conversation is mid-run, and the hop waits to be given up until it is not.
+   */
+  sayStopped?: (line: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    id: string;
+  }) => Promise<boolean>;
 }) {
   const {
     queue,
@@ -180,6 +198,7 @@ export function createHandoffRunner(options: {
     busyRetryFirstMs = BUSY_RETRY_FIRST_MS,
     answerGone,
     onSettled,
+    sayStopped,
   } = options;
 
   /**
@@ -193,7 +212,8 @@ export function createHandoffRunner(options: {
     reason: string,
     startedAt?: number,
   ) => {
-    await queue.finish({ kind: HANDOFF_KIND, key: item.key, owner });
+    // Kept on the row, which is how the Bot's activity tells it from one that was delivered.
+    await queue.finish({ kind: HANDOFF_KIND, key: item.key, owner, reason });
     report.skipped.push({ key: item.key, reason });
     await settled(work);
     await recordAuditEvent(auditStore, {
@@ -213,6 +233,41 @@ export function createHandoffRunner(options: {
         ...(startedAt === undefined ? {} : { ms: Date.now() - startedAt }),
       },
     });
+  };
+
+  /**
+   * A hop its person's 熊宝 account was cut on, waiting or being answered: said where it was asked, and
+   * over. While that conversation is mid-run it waits to be said. False: it was not cut.
+   */
+  const givenUpAtCut = async (
+    report: HandoffRunReport,
+    work: HandoffWork,
+    item: { key: string; attempts: number },
+    tenant: string,
+    startedAt?: number,
+  ): Promise<boolean> => {
+    if (!(await stoppedInQueue(tenant))) return false;
+    const said = await sayStopped?.({
+      tenantId: tenant,
+      threadId: work.threadId,
+      // A notice is the asking Bot's to say already; a hop is said by the Bot that asked.
+      agentId: work.answerIn ? work.toBotId : work.fromBotId,
+      id: `handoff-cut-${item.key}`,
+    }).catch((error: unknown) =>
+      console.warn("Could not say that a hop was stopped.", error),
+    );
+    if (said === false) {
+      await queue.release({
+        kind: HANDOFF_KIND,
+        key: item.key,
+        owner,
+        delayMs: busyRetryFirstMs,
+        reason: QUEUED_CUT_REASON,
+        uncounted: true,
+      });
+      report.skipped.push({ key: item.key, reason: QUEUED_CUT_REASON });
+    } else await notDelivered(report, work, item, QUEUED_CUT_REASON, startedAt);
+    return true;
   };
 
   const settled = async (work: HandoffWork) => {
@@ -360,6 +415,7 @@ export function createHandoffRunner(options: {
         owner,
         leaseMs,
         limit,
+        keepUntilAgreed: true,
         /*
          * The same ceiling the notice below is gated on, because two different ceilings is two
          * different ideas of when a hop is over.
@@ -459,12 +515,18 @@ export function createHandoffRunner(options: {
             report.skipped.push({ key: item.key, reason: "tenant_unresolved" });
             continue;
           }
-          await runAsTenant(tenant, async () => {
-            // A hop to a Bot its person paused is dropped, not delivered, and recorded as such. See
-            // agents/lifecycle.ts.
-            if (await isBotPaused(work.actorId, work.toBotId)) {
+          const deliverHop = async () => {
+            // A hop to a Bot its person paused, or of somebody whose account was disabled, is dropped, not
+            // delivered, and recorded as such. See agents/lifecycle.ts.
+            const refused = await whyNotRun(work.actorId, work.toBotId);
+            if (refused) {
               ours.delete(item.key);
-              await notDelivered(report, work, item, BOT_PAUSED_REASON);
+              await notDelivered(report, work, item, refused);
+              return;
+            }
+            // Queued before the person's 熊宝 account was cut: it starts nothing, now or later.
+            if (await givenUpAtCut(report, work, item, tenant)) {
+              ours.delete(item.key);
               return;
             }
 
@@ -609,6 +671,24 @@ export function createHandoffRunner(options: {
                 },
               });
             } catch (error) {
+              // Void with the rest: its person's account was disabled while it ran. Nobody is told by a
+              // Bot, whose notice would be a turn of its own once they are back.
+              if (await workVoided(work.actorId)) {
+                ours.delete(item.key);
+                await notDelivered(
+                  report,
+                  work,
+                  item,
+                  VOIDED_REASON,
+                  startedAt,
+                );
+                return;
+              }
+              // Being answered as it was cut: not tried again, and said where it was asked.
+              if (await givenUpAtCut(report, work, item, tenant, startedAt)) {
+                ours.delete(item.key);
+                return;
+              }
               const reason =
                 error instanceof Error
                   ? error.message
@@ -725,7 +805,14 @@ export function createHandoffRunner(options: {
                 },
               });
             }
-          });
+          };
+          await runWaitingAsTenant(tenant, item.createdAt, () =>
+            // An answer already given is only carried home, word for word: no model runs, so a cut that
+            // came while it waited does not hold it back.
+            work.answerIn && work.answer
+              ? withWorkSignIn(tenant, "unknown", deliverHop)
+              : withQueuedSignIn(item, tenant, deliverHop),
+          );
         }
       } finally {
         clearInterval(heartbeat);

@@ -9,6 +9,7 @@ import {
   test,
 } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { claimInLine, LEAVE_WITHIN_MS, linesOf } from "../src/approvals/lines";
 import { createPersonResponseTick } from "../src/approvals/person-response-sweep";
@@ -20,10 +21,13 @@ import { createDatabase } from "../src/db/client";
 import { approvalRequests } from "../src/db/schema/approvals";
 import { users } from "../src/db/schema/core";
 import { workItems } from "../src/db/schema/work";
+import { createLegalConsent } from "../src/legal/consent";
+import { configureConsentGate } from "../src/legal/gate";
 import type { ResponsibilityStore } from "../src/responsibilities/types";
 import { runAsTenant, tenantFrame } from "../src/tenant/context";
 import { holdWhileWorking, leaveHeld } from "../src/work/loop";
 import { createWorkQueue } from "../src/work/queue";
+import { configureSignIn } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /** What a decision and an answer wait behind before they are carried on (`approvals/lines.ts`). */
@@ -32,7 +36,6 @@ const queue = createWorkQueue(database);
 const owner = `lines-${randomUUID()}`;
 const keys: string[] = [];
 const people = [owner];
-const asOwner = <T>(work: () => T) => runAsTenant(owner, work);
 const asPlatform = <T>(work: () => T) => runAsTenant("platform", work);
 
 beforeAll(async () => {
@@ -52,15 +55,15 @@ afterAll(async () => {
 
 type Kind = Parameters<typeof claimInLine>[0];
 /** Work of ours, waiting; `ago` seconds old, so what came first is not left to the clock. */
-async function waiting(kind: Kind, payload: object, ago: number) {
+async function waiting(kind: Kind, payload: object, ago: number, of = owner) {
   const key = randomUUID();
   keys.push(key);
   const at = new Date(Date.now() - ago * 1000);
-  await asOwner(() =>
+  await runAsTenant(of, () =>
     database.insert(workItems).values({
       kind,
       key,
-      payload: { ownerUserId: owner, ...payload },
+      payload: { ownerUserId: of, ...payload },
       createdAt: at,
       runAt: at,
     }),
@@ -114,6 +117,33 @@ test("one person's two decisions about their computer are carried on one after t
   await done("approval.resume", command);
 });
 
+test("a decision put back only to be told what became of it holds nobody up at the computer", async () => {
+  const click = (threadId: string, ago: number) =>
+    waiting(
+      "approval.resume",
+      linesOf(owner, { threadId, toolRef: "computer_desktop_click" }),
+      ago,
+    );
+  const first = await click("told-later", 40);
+  const second = await click("goes-on", 30);
+  expect(await take("approval.resume")).toBe(first);
+  await asPlatform(() =>
+    queue.release({
+      kind: "approval.resume",
+      key: first,
+      owner,
+      delayMs: 0,
+      uncounted: true,
+      payload: { computer: null },
+    }),
+  );
+  // Both at once: the later one does not wait for it to have been told.
+  expect(await take("approval.resume")).toBe(second);
+  expect(await take("approval.resume")).toBe(first);
+  await done("approval.resume", first);
+  await done("approval.resume", second);
+});
+
 test("a server that stops holds its lines a little longer than its dead turn holds the conversation, and another server's stay held", async () => {
   const other = createWorkQueue(database);
   const leaseMs = 900_000;
@@ -165,12 +195,77 @@ test("a decision and an answer in one conversation are carried on one after the 
   await done("person.response", answer);
 });
 
+describe("while its person has new terms to agree to", () => {
+  const publish = () => {
+    const legal = createLegalConsent(database, {
+      version: `lines-${randomUUID()}`,
+      contentDigest: "digest",
+    });
+    configureConsentGate(legal);
+    return legal;
+  };
+  afterEach(() => configureConsentGate(undefined));
+  const attempts = async (key: string) =>
+    (
+      await asPlatform(() =>
+        database
+          .select({ attempts: workItems.attempts })
+          .from(workItems)
+          .where(eq(workItems.key, key)),
+      )
+    )[0]?.attempts;
+
+  test("a decision and an answer wait, another person's in the same conversation go on, and both follow once they agree", async () => {
+    const legal = publish();
+    const other = `other-${owner}`;
+    await legal.accept(other);
+    const lines = { threadId: `group-${owner}` };
+    const decision = await waiting("approval.resume", lines, 40);
+    const answer = await waiting("person.response", lines, 30);
+    const theirs = [
+      ["approval.resume", await waiting("approval.resume", lines, 20, other)],
+      ["person.response", await waiting("person.response", lines, 10, other)],
+    ] as const;
+
+    for (const [kind, key] of theirs) {
+      expect(await take(kind)).toBe(key);
+      await done(kind, key);
+    }
+    expect(await take("approval.resume")).toBeUndefined();
+    expect(await take("person.response")).toBeUndefined();
+    // An answer has one try: spent here, it would never be carried on.
+    expect(await attempts(decision)).toBe(0);
+    expect(await attempts(answer)).toBe(0);
+
+    await legal.accept(owner);
+    expect(await take("approval.resume")).toBe(decision);
+    await done("approval.resume", decision);
+    expect(await take("person.response")).toBe(answer);
+    await done("person.response", answer);
+  });
+
+  test("what was under way when the terms were published still holds its line", async () => {
+    const other = `beside-${owner}`;
+    const lines = { threadId: `under-way-${owner}` };
+    const running = await waiting("approval.resume", lines, 20);
+    const behind = await waiting("approval.resume", lines, 10, other);
+    expect(await take("approval.resume")).toBe(running);
+    await publish().accept(other);
+    expect(await take("approval.resume")).toBeUndefined();
+    await done("approval.resume", running);
+    expect(await take("approval.resume")).toBe(behind);
+    await done("approval.resume", behind);
+  });
+});
+
 /*
  * Up to 0.2.28 an item named no line. What such a server left waiting, or still saves beside this one in
  * a rolling upgrade, is named by the loops themselves, in the frame of the person whose row it is.
  */
 describe("work that names no line is named and put back the first time it is claimed", () => {
   const ran: { by: string; what: string }[] = [];
+  const reopened: string[] = [];
+  const closed: { runRef: string; stopped?: boolean }[] = [];
   let inOneConversation = 0;
   let most = 0;
   const work = async (by: string, what: string) => {
@@ -222,12 +317,33 @@ describe("work that names no line is named and put back the first time it is cla
         approvalContinuationRunner: async ({ ownerUserId, threadId }) => {
           expect(tenantFrame()).toBe(ownerUserId);
           await work(ownerUserId, threadId);
-          return { replyText: "" };
+          if (threadId.startsWith("silent-"))
+            throw new Error("The turn finished without saying anything.");
+          if (threadId.startsWith("again-"))
+            throw new HeadlessToolSuspension("Waiting for you.", {
+              kind: "approval",
+              approvalId: randomUUID(),
+            });
+          return threadId.startsWith("stopped-")
+            ? { replyText: "", stopped: true }
+            : { replyText: "" };
+        },
+        board: {
+          finished: async ({ runRef, stopped }) => {
+            closed.push({ runRef, stopped });
+          },
         },
         responsibilityAnswerTurn: () => {
           throw new Error("no responsibility asked these");
         },
         sourceForCoordinationRun: async () => null,
+        reopen: async ({ key, tenantId }) => {
+          expect(tenantFrame()).toBe(tenantId);
+          reopened.push(key);
+          await asPlatform(() =>
+            database.delete(workItems).where(eq(workItems.key, key)),
+          );
+        },
       }),
     };
   };
@@ -376,6 +492,96 @@ describe("work that names no line is named and put back the first time it is cla
         ],
       );
       expect((await row(answer.key))?.finishedAt).not.toBeNull();
+    }
+  });
+
+  test("the card a question was asked on hears whether its person stopped the turn their answer started", async () => {
+    const id = await person("stops");
+    closed.length = 0;
+    for (const threadId of [`stopped-${id}`, `whole-${id}`]) {
+      const { question, ...rest } = answerTo(id, threadId);
+      await item("person.response", id, {
+        ...rest,
+        question: { ...question, runId: threadId },
+        threadId,
+      });
+    }
+    for (let pass = 0; pass < 3; pass++) {
+      await due();
+      await passes(one);
+    }
+    expect(closed.map(({ stopped }) => stopped).sort()).toEqual([
+      true,
+      undefined,
+    ]);
+  });
+
+  test("an answer whose turn failed leaves no card at 进行中 with nobody on it; one that stopped to ask again hands it on", async () => {
+    const id = await person("fails");
+    closed.length = 0;
+    for (const threadId of [`silent-${id}`, `again-${id}`]) {
+      const { question, ...rest } = answerTo(id, threadId);
+      await item("person.response", id, {
+        ...rest,
+        question: { ...question, runId: threadId },
+        threadId,
+      });
+    }
+    for (let pass = 0; pass < 3; pass++) {
+      await due();
+      await passes(one);
+    }
+    expect(ran).toHaveLength(2);
+    // The new request waits on the card of the turn that asked it: nothing would ever move this one.
+    expect(closed).toHaveLength(2);
+    expect(closed).toContainEqual({ runRef: `silent-${id}`, stopped: true });
+    expect(closed).toContainEqual({ runRef: `again-${id}`, stopped: false });
+  });
+
+  test("an answer to a goal's question leaves the card to the goal, also when its turn fails", async () => {
+    const id = await person("goal");
+    closed.length = 0;
+    const { question, ...rest } = answerTo(id, `goal-${id}`);
+    await item("person.response", id, {
+      ...rest,
+      question: {
+        ...question,
+        initiator: { kind: "responsibility", id: randomUUID() },
+      },
+      threadId: question.threadId,
+    });
+    for (let pass = 0; pass < 3; pass++) {
+      await due();
+      await passes(one);
+    }
+    // Its turn is the goal's own, which this server has none of: it fails.
+    expect(ran).toEqual([]);
+    expect(logged).toHaveBeenCalled();
+    expect(closed).toEqual([]);
+  });
+
+  test("an answer its person's 熊宝 account was cut on is given back to them, not carried on", async () => {
+    const id = await person("cut");
+    configureSignIn({ database });
+    try {
+      const cut = await item("person.response", id, {
+        ...answerTo(id, `cut-${id}`),
+        threadId: `cut-${id}`,
+        accountCut: true,
+      });
+      const since = await item("person.response", id, {
+        ...answerTo(id, `since-${id}`),
+        threadId: `since-${id}`,
+      });
+      for (let pass = 0; pass < 3; pass++) {
+        await due();
+        await passes(one);
+      }
+      expect(reopened).toEqual([cut]);
+      expect(ran).toEqual([{ by: id, what: `since-${id}` }]);
+      expect((await row(since))?.finishedAt).not.toBeNull();
+    } finally {
+      configureSignIn({});
     }
   });
 

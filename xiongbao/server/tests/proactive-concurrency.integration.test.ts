@@ -51,38 +51,38 @@ async function setting(subject: string, agentId = bot, person = owner) {
 
 test("concurrent acceptance creates one schedule per target, while distinct targets stay separate", async () => {
   await as(owner, async () => {
-  const accepted = await Promise.all(
-    Array.from({ length: 8 }, (_, index) =>
-      store.create(
-        owner,
-        {
-          agentId: bot,
-          channelId: `${prefix}-channel`,
-          subject: index % 2 ? "Inbox" : "inbox",
-        },
-        randomUUID(),
+    const accepted = await Promise.all(
+      Array.from({ length: 8 }, (_, index) =>
+        store.create(
+          owner,
+          {
+            agentId: bot,
+            channelId: `${prefix}-channel`,
+            subject: index % 2 ? "Inbox" : "inbox",
+          },
+          randomUUID(),
+        ),
       ),
-    ),
-  );
-  expect(new Set(accepted.map((row) => row.id)).size).toBe(1);
-  const linked = await Promise.all(
-    Array.from({ length: 8 }, (_, index) =>
-      store.create(
-        owner,
-        {
-          agentId: bot,
-          channelId: `${prefix}-channel`,
-          subject: `Document ${index}`,
-          sourceLink: "https://example.test/document",
-        },
-        randomUUID(),
+    );
+    expect(new Set(accepted.map((row) => row.id)).size).toBe(1);
+    const linked = await Promise.all(
+      Array.from({ length: 8 }, (_, index) =>
+        store.create(
+          owner,
+          {
+            agentId: bot,
+            channelId: `${prefix}-channel`,
+            subject: `Document ${index}`,
+            sourceLink: "https://example.test/document",
+          },
+          randomUUID(),
+        ),
       ),
-    ),
-  );
-  expect(new Set(linked.map((row) => row.id)).size).toBe(1);
-  const distinct = await setting("Another subject");
-  expect(distinct.id).not.toBe(accepted[0]?.id);
-  expect(distinct.id).not.toBe(linked[0]?.id);
+    );
+    expect(new Set(linked.map((row) => row.id)).size).toBe(1);
+    const distinct = await setting("Another subject");
+    expect(distinct.id).not.toBe(accepted[0]?.id);
+    expect(distinct.id).not.toBe(linked[0]?.id);
   });
 });
 
@@ -111,16 +111,18 @@ test("daily counts combine a Bot's settings, exclude skipped/old runs and isolat
         skipReason: outcome === "skipped" ? ("capped" as const) : null,
       }),
     );
-  await as(owner, () => database.insert(proactiveCheckInRuns).values({
-    id: randomUUID(),
-    settingId: first.id,
-    ownerUserId: owner,
-    agentId: bot,
-    trigger: "schedule",
-    outcome: "quiet",
-    finishedAt: new Date(),
-    startedAt: new Date(Date.now() - 25 * 60 * 60_000),
-  }));
+  await as(owner, () =>
+    database.insert(proactiveCheckInRuns).values({
+      id: randomUUID(),
+      settingId: first.id,
+      ownerUserId: owner,
+      agentId: bot,
+      trigger: "schedule",
+      outcome: "quiet",
+      finishedAt: new Date(),
+      startedAt: new Date(Date.now() - 25 * 60 * 60_000),
+    }),
+  );
   expect(await as(owner, () => store.runsToday(owner, bot))).toBe(2);
   expect(await as(owner, () => store.runsToday(owner, secondBot))).toBe(1);
   expect(await as(other, () => store.runsToday(other, bot))).toBe(1);
@@ -133,13 +135,15 @@ test("concurrent settings reserve only the remaining daily slot", async () => {
   ]);
   const results = await Promise.all(
     settings.map((row) =>
-      as(other, () => store.beginRun({
-        id: randomUUID(),
-        setting: row,
-        trigger: "schedule",
-        threadId: randomUUID(),
-        dailyLimit: 1,
-      })),
+      as(other, () =>
+        store.beginRun({
+          id: randomUUID(),
+          setting: row,
+          trigger: "schedule",
+          threadId: randomUUID(),
+          dailyLimit: 1,
+        }),
+      ),
     ),
   );
   expect(results.filter((result) => result === true)).toHaveLength(1);

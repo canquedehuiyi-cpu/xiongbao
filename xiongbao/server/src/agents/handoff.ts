@@ -19,7 +19,7 @@ import { createHash } from "node:crypto";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import type { WorkQueue } from "../work/queue";
 import type { RunAssertion } from "./callback-token";
-import { isBotPaused } from "./lifecycle";
+import { BOT_PAUSED_REASON, whyNotRun } from "./lifecycle";
 import type { AgentProfileStore } from "./profile-store";
 import type { AgentActor, AgentProfile } from "./profile-types";
 
@@ -417,12 +417,15 @@ export function createHandoffDesk(options: {
         );
       }
       // Paused by this person: say so now rather than queue a hop that will be dropped.
-      if (await isBotPaused(from.actorId, found.id)) {
+      const paused = await whyNotRun(from.actorId, found.id);
+      if (paused) {
         return refuse(
           from,
           target,
           "paused",
-          `${found.name} is paused, so nothing was sent. The person can resume it from its profile.`,
+          paused === BOT_PAUSED_REASON
+            ? `${found.name} is paused, so nothing was sent. The person can resume it from its profile.`
+            : paused,
         );
       }
 

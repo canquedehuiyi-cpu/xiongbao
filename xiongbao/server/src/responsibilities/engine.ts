@@ -1,7 +1,8 @@
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { isThreadBusy } from "@xiongbao/toolkit/lease";
 import { askedForAToolBefore } from "@xiongbao/toolkit/run-turn";
-import { BOT_PAUSED_REASON, isBotPaused } from "../agents/lifecycle";
+import { BotPausedError, whyNotRun } from "../agents/lifecycle";
 import { worthTryingAgain } from "../provider-error";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import {
@@ -9,7 +10,8 @@ import {
   deliverableRefOf,
   type TaskProjector,
 } from "../tasks/projector";
-import { runAsTenant } from "../tenant/context";
+import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import { isRunErrorCode } from "../wire-codes";
 import type { WorkQueue } from "../work/queue";
 import {
@@ -17,7 +19,11 @@ import {
   WORK_CUT_REASON,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
-import type { ResponsibilityRunContext, ResponsibilityStore } from "./types";
+import {
+  ResponsibilityRefusedError,
+  type ResponsibilityRunContext,
+  type ResponsibilityStore,
+} from "./types";
 
 export const RESPONSIBILITY_RUN_KIND = "responsibility.run";
 export type RunResponsibilityTurn = (
@@ -31,6 +37,8 @@ export type RunResponsibilityTurn = (
   /** What the turn drew and handed over, for the board's 查收 (spec A9). */
   components?: DeliverableComponent[];
   attachments?: string[];
+  /** Its person stopped it before it was finished; see `TurnRunner`. */
+  stopped?: true;
 }>;
 export type ResponsibilityDispatchReport = {
   succeeded: string[];
@@ -105,6 +113,20 @@ export const PAUSED_AFTER_FAILURES =
 /** How the failure of a run whose conversation stayed busy begins, so it is not counted as one that ran. */
 export const NEVER_STARTED = "This goal's conversation was busy";
 
+/** What a waiting item counts its tries under, by why it waits. */
+const WAITED = ["busyRetries", "offlineRetries", "failedRetries"];
+
+/** An external employee's computer was away, or still busy: nothing was sent to it. */
+const computerWasAway = (error: unknown) =>
+  error instanceof Error &&
+  isRunErrorCode((error as Error & { code?: unknown }).code, "ACP_NOT_STARTED");
+
+/** Whether a turn that ended with this error had not begun. */
+const neverStarted = (error: unknown) =>
+  isThreadBusy(error) ||
+  computerWasAway(error) ||
+  (error instanceof BotPausedError && !error.begun);
+
 /** The longest a run waits in all, in whole minutes, for the sentence that says it gave up. */
 function waitedFor({ firstMs, maxMs, tries }: BusyRetry): string {
   let total = 0;
@@ -125,7 +147,7 @@ export function createResponsibilityEngine(options: {
     ResponsibilityStore,
     "ingestEvent" | "beginRun" | "settleRun" | "requeueRun"
   > &
-    Partial<Pick<ResponsibilityStore, "pauseAfterFailures">>;
+    Partial<Pick<ResponsibilityStore, "pauseAfterFailures" | "cutReason">>;
   queue: Pick<WorkQueue, "claim" | "renew" | "finish" | "release">;
   runTurn: RunResponsibilityTurn;
   /**
@@ -141,7 +163,7 @@ export function createResponsibilityEngine(options: {
    * Whether an administrator has revoked this workspace's access (spec J5). A ban freezes the queue;
    * an event that arrives for a banned account must not be spent on that account's models.
    */
-  accessRevokedOf?: (userId: string) => Promise<boolean>;
+  accessRevokedOf?: (userId: string, since?: number) => Promise<boolean>;
   /** 这件活凭哪种登录安排的，是不是因为熊宝账号断开了不能跑（`xiongbao-account/sign-in.ts`）。 */
   signInOf?: SignInOfWork;
   onReply?: (
@@ -191,6 +213,7 @@ export function createResponsibilityEngine(options: {
         leaseMs,
         limit: input.limit ?? 5,
         maxAttempts: 2,
+        keepUntilAgreed: true,
       });
       for (const item of items) {
         const runId = item.payload.runId;
@@ -205,20 +228,18 @@ export function createResponsibilityEngine(options: {
           }))
         )
           throw new Error("Responsibility work lease expired before dispatch.");
+        /*
+         * Asked of all the time this run has been waiting: one from before a ban is not carried out after
+         * it either.
+         */
+        const lostSince = async (ownerUserId: string) =>
+          (await accessRevokedOf?.(ownerUserId, item.createdAt?.getTime())) ??
+          false;
         const context = await store.beginRun(runId, {
           recovered: item.attempts > 1,
+          accessLost: lostSince,
         });
         if (!context) {
-          await finish(item.key);
-          report.skipped.push(runId);
-          continue;
-        }
-        // A paused Bot's run is skipped, not failed. See agents/lifecycle.ts.
-        if (await isBotPaused(context.ownerUserId, context.agentId)) {
-          await store.settleRun(runId, {
-            status: "skipped",
-            error: BOT_PAUSED_REASON,
-          });
           await finish(item.key);
           report.skipped.push(runId);
           continue;
@@ -227,12 +248,65 @@ export function createResponsibilityEngine(options: {
          * Spec J5, and it is asked before anything is spent: an administrator's ban freezes this
          * workspace's work, and an incoming event is the one thing that would otherwise walk straight
          * past it. Skipped rather than failed, with the lease handed back like every other skip here —
-         * lifting a ban should resume the responsibility, not require repairing a broken integration.
+         * lifting a ban should not require repairing a broken integration.
          */
-        if (await accessRevokedOf?.(context.ownerUserId)) {
+        const accessLost = () => lostSince(context.ownerUserId);
+        /** It goes on from what it stopped for: what came before that was a start, with a card of its own. */
+        const goesOn = context.continuation != null;
+        /** Put back to wait before: the card of its first try is open. */
+        const cardOpen =
+          goesOn || WAITED.some((key) => item.payload[key] !== undefined);
+        /**
+         * Its person's account was disabled while it waited or ran: void, whatever it came to, and not
+         * put back to wait. If they are back already, the run and its queue row were ended with that
+         * (`tenant/void-waiting.ts`), and only the card is left to close. `started` is of this try; one
+         * whose earlier try failed, or stopped to wait for something, had started too, and stays in the
+         * month's count.
+         */
+        const endVoid = async (carded: boolean, started: boolean) => {
+          await store
+            .settleRun(runId, { status: "skipped", error: VOIDED_REASON })
+            .catch((error) => {
+              if (!(error instanceof ResponsibilityRefusedError)) throw error;
+            });
+          if (carded && board)
+            await board
+              .finished({
+                tenantId: context.ownerUserId,
+                runRef: runId,
+                failed: true,
+                voided:
+                  started || goesOn || item.payload.failedRetries !== undefined
+                    ? "begun"
+                    : "not begun",
+              })
+              .catch((error) =>
+                console.error(
+                  JSON.stringify({
+                    type: "responsibility-board-close-failed",
+                    runId,
+                    reason: errorText(error),
+                  }),
+                ),
+              );
+          await queue.finish({
+            kind: RESPONSIBILITY_RUN_KIND,
+            key: item.key,
+            owner: input.owner,
+            reason: VOIDED_REASON,
+          });
+          report.skipped.push(runId);
+        };
+        if (await accessLost()) {
+          await endVoid(cardOpen, false);
+          continue;
+        }
+        // A paused Bot's run is skipped, not failed. See agents/lifecycle.ts.
+        const refused = await whyNotRun(context.ownerUserId, context.agentId);
+        if (refused) {
           await store.settleRun(runId, {
             status: "skipped",
-            error: "access to this workspace has been revoked",
+            error: refused,
           });
           await finish(item.key);
           report.skipped.push(runId);
@@ -242,8 +316,19 @@ export function createResponsibilityEngine(options: {
         if (signIn?.cut) {
           await store.settleRun(runId, {
             status: "skipped",
-            error: WORK_CUT_REASON,
+            error:
+              (await store.cutReason?.(context.continuation)) ??
+              WORK_CUT_REASON,
           });
+          // Carried on after an answer: its card has been open since the turn that asked.
+          if (context.continuation)
+            await board
+              ?.finished({
+                tenantId: context.ownerUserId,
+                runRef: runId,
+                stopped: true,
+              })
+              .catch((error) => console.error("task projection failed", error));
           await finish(item.key);
           report.skipped.push(runId);
           continue;
@@ -316,6 +401,8 @@ export function createResponsibilityEngine(options: {
               runRef: runId,
               failed,
               deliverableRef,
+              // The person said no to what it stopped for: that ended the card, and this only tells them.
+              ...(goesOn ? { keepFailed: true } : {}),
             });
           } catch (error) {
             console.error(
@@ -372,7 +459,7 @@ export function createResponsibilityEngine(options: {
             );
         };
         const controller = new AbortController();
-        /** Put back on the queue to wait for its conversation, so not finished here. */
+        /** Put back on the queue to wait for its conversation, or ended as void: not finished here. */
         let released = false;
         let stopped = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -420,12 +507,20 @@ export function createResponsibilityEngine(options: {
               // runner's own card is the only mark this run leaves.
               cardOwnedByCaller: carded,
             });
-          const result = await runAsTenant(context.tenantId, () =>
-            signIn
-              ? withWorkSignIn(context.ownerUserId, signIn.via, turn)
-              : turn(),
+          const result = await runWaitingAsTenant(
+            context.tenantId,
+            item.createdAt,
+            () =>
+              signIn
+                ? withWorkSignIn(context.ownerUserId, signIn.via, turn)
+                : turn(),
           );
           if (lostLease) throw lostLease;
+          // Its person stopped it half-way: what it had said is not the goal's result, and is not sent.
+          if (result.stopped) {
+            await failed(RUN_ENDED_EARLY, { ran: true });
+            continue;
+          }
           await store.settleRun(runId, {
             status: "succeeded",
             replyText: result.replyText,
@@ -446,7 +541,10 @@ export function createResponsibilityEngine(options: {
             }
           }
         } catch (error) {
-          if (error instanceof HeadlessToolSuspension) {
+          if (await accessLost().catch(() => false)) {
+            await endVoid(carded, !neverStarted(error));
+            released = true;
+          } else if (error instanceof HeadlessToolSuspension) {
             await store.settleRun(runId, {
               status: "waiting",
               waiting: error.waiting,
@@ -496,14 +594,7 @@ export function createResponsibilityEngine(options: {
                 );
               report.busy.push(runId);
             }
-          } else if (
-            !lostLease &&
-            error instanceof Error &&
-            isRunErrorCode(
-              (error as Error & { code?: unknown }).code,
-              "ACP_NOT_STARTED",
-            )
-          ) {
+          } else if (!lostLease && computerWasAway(error)) {
             /*
              * AN EXTERNAL EMPLOYEE'S COMPUTER WAS AWAY, OR STILL BUSY IN THIS CONVERSATION. Nothing
              * started there and nothing was sent: the run goes back to queued and waits as a failed

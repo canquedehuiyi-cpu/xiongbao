@@ -4,6 +4,7 @@ import type { AcpTurnRow } from "../src/agents/acp/turns";
 import { createDeviceChannel } from "../src/devices/channel";
 import { runnerClose, runnerMessage, runnerOpen } from "../src/devices/socket";
 import type { DeviceOwner, DeviceStore } from "../src/devices/store";
+import { configureConsentGate } from "../src/legal/gate";
 import { createMemoryAcpTurnStore } from "./support/acp-turns-memory";
 
 /*
@@ -472,6 +473,38 @@ describe("acp relay", () => {
     state.reachable = false;
     expect(await relay.resumeQueued(target)).toBe(0);
     expect(started).toEqual([]);
+  });
+
+  test("queued turns wait for their hirer to agree to the terms in force; a heartbeat still settles what ended", async () => {
+    let agreed = false;
+    configureConsentGate({
+      version: "acp-relay",
+      contentDigest: "",
+      due: async (id) => id === target.tenantId && !agreed,
+    });
+    try {
+      const { relay, turn, statusOf, started, from, settle } = setup();
+      await turn("turn-ended", { threadId: "thread-2" }, "running");
+      await turn("turn-1");
+      relay.fromRunner(
+        from(),
+        inventory([
+          { turnId: "turn-ended", threadId: "thread-2", state: "ended" },
+        ]),
+      );
+      expect(await settle()).toBeTrue();
+      for (let beat = 0; beat < 3; beat += 1)
+        expect(await relay.resumeQueued(target)).toBe(0);
+      expect(started).toEqual([]);
+      expect(statusOf("turn-1")).toBe("queued");
+      expect(statusOf("turn-ended")).toBe("interrupted");
+
+      agreed = true;
+      expect(await relay.resumeQueued(target)).toBe(1);
+      expect(started.map((row) => row.turnId)).toEqual(["turn-1"]);
+    } finally {
+      configureConsentGate(undefined);
+    }
   });
 
   test("an update whose status write failed is taken in when it is replayed", async () => {

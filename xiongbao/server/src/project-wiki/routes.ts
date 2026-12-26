@@ -1,11 +1,12 @@
 import { Hono, type MiddlewareHandler } from "hono";
 import type { AppVariables } from "../auth/guards";
 import type { Project, ProjectStore } from "../projects/store";
+import { AccountCutError } from "../xiongbao-account/sign-in";
 import {
   NO_PROJECT,
   NOT_A_WRITER,
-  type ProjectWikiRunner,
   ProjectWikiRefusal,
+  type ProjectWikiRunner,
 } from "./runner";
 import type { writersFor } from "./writers";
 
@@ -73,6 +74,8 @@ export function createProjectWikiRoutes(deps: {
       const status = await deps.runner.start(personId, project.id, agentId);
       return context.json({ status }, 202);
     } catch (error) {
+      if (error instanceof AccountCutError)
+        return context.json({ error: error.message }, 409);
       if (!(error instanceof ProjectWikiRefusal)) throw error;
       return context.json({ error: error.message }, error.status);
     }

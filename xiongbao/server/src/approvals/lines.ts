@@ -21,12 +21,18 @@ export const ATTEMPTS = {
   "person.response": 1,
 };
 
+/** What the person reads on an approved action that was not carried out because their access was revoked. */
+export const APPROVAL_ACCESS_REVOKED =
+  "这个账号的访问权限已被收回，这一步没有执行。";
+
 /** How the two loops claim. */
 export const claimInLine = (kind: keyof typeof ATTEMPTS) => ({
   kind,
   maxAttempts: ATTEMPTS[kind],
   oneAtATimeBy: ["threadId", "computer"],
   inLineWith: ATTEMPTS,
+  // What the person decided is kept, not used up by a refusal, while they have new terms to agree to.
+  keepUntilAgreed: true,
 });
 
 /**

@@ -10,8 +10,9 @@
  * - Group membership there becomes `users.groups` here, which is what per-group capability switches
  *   and per-group network policies read (and what `channels.allowed_groups` was always waiting for).
  * - Deactivating or deleting the user there ends their sessions (the plugin does that) and, here,
- *   deny-lists the address, retires every connector credential they granted, and stops their Bots'
- *   computers. Reactivating them lifts a deny-list entry SCIM wrote, never one an administrator did.
+ *   deny-lists the address, unpairs their own computers, retires every connector credential they
+ *   granted, and stops their Bots' computers. Reactivating them lifts a deny-list entry SCIM wrote,
+ *   never one an administrator did.
  *
  * `SCIM_BEARER_TOKEN_NEXT` is accepted alongside the current token for rotation. Off entirely when
  * `SCIM_BEARER_TOKEN` is unset.
@@ -21,11 +22,13 @@ import { eq } from "drizzle-orm";
 import { enterpriseControls } from "../admin/controls";
 import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
-import { revokedAccess, userRoles, users } from "../db/schema";
+import { userRoles, users } from "../db/schema";
+import { unpairComputers } from "../tenant/access";
+import { liftBan, recordBan, SCIM_REVOKED_BY_PREFIX } from "../tenant/bans";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
 import { roleForEmail } from "./roles";
 
-export const SCIM_REVOKED_BY_PREFIX = "scim:";
+export { SCIM_REVOKED_BY_PREFIX };
 
 export function scimStatus(env: Record<string, string | undefined>) {
   const configured = Boolean(env.SCIM_BEARER_TOKEN?.trim());
@@ -80,15 +83,13 @@ export async function reconcileDirectoryState(
   const by = `${SCIM_REVOKED_BY_PREFIX}directory`;
 
   if (!state.active) {
-    const inserted = await deps.database
-      .insert(revokedAccess)
-      .values({ email: normalized, revokedBy: by })
-      .onConflictDoNothing()
-      .returning({ email: revokedAccess.email });
+    const inserted = await recordBan(deps.database, normalized, by);
+    // Not left to the part below, which a restart loses: a reactivation would find them as they were.
+    await runAsTenant(tenant, () => unpairComputers(deps.database, tenant));
     setTimeout(() => {
       void runAsTenant(tenant, async () => {
         await enterpriseControls()?.offboard(tenant, by);
-        if (deps.auditStore && inserted.length > 0) {
+        if (deps.auditStore && inserted) {
           await recordPersonAuditEvent(deps.auditStore, tenant, {
             eventType: "person.deprovisioned",
             targetType: "person",
@@ -112,24 +113,16 @@ export async function reconcileDirectoryState(
     return;
   }
 
-  const [entry] = await deps.database
-    .select({ revokedBy: revokedAccess.revokedBy })
-    .from(revokedAccess)
-    .where(eq(revokedAccess.email, normalized))
-    .limit(1);
-  // An administrator's removal stands until an administrator lifts it.
-  if (entry?.revokedBy.startsWith(SCIM_REVOKED_BY_PREFIX)) {
-    await deps.database
-      .delete(revokedAccess)
-      .where(eq(revokedAccess.email, normalized));
-    if (deps.auditStore) {
-      await recordPersonAuditEvent(deps.auditStore, tenant, {
-        eventType: "person.reprovisioned",
-        targetType: "person",
-        targetId: state.userId,
-        payload: { email, via: "SCIM" },
-      }).catch(() => undefined);
-    }
+  // An administrator's removal stands until an administrator lifts it, and a disabled 熊宝 account's
+  // until that is enabled.
+  const back = await liftBan(deps.database, state.userId, "directory");
+  if (deps.auditStore && back?.lifted && !back.heldBy) {
+    await recordPersonAuditEvent(deps.auditStore, tenant, {
+      eventType: "person.reprovisioned",
+      targetType: "person",
+      targetId: state.userId,
+      payload: { email, via: "SCIM" },
+    }).catch(() => undefined);
   }
 }
 

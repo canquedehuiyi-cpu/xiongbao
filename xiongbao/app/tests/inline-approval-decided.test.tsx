@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render } from "@testing-library/react";
+import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
 import { InlineApproval } from "@/components/approvals/inline-approval";
 import { settleReactWork } from "./settle-react-work";
 
@@ -69,6 +70,15 @@ function serving() {
           request("always", "approved", "allow_always", "a.txt"),
           request("conversation", "consumed", "allow_conversation", "b.txt"),
           request("waiting", "pending", null, "c.txt"),
+          // 账号停用时还没答的，和答了还没做的。
+          {
+            ...request("voided", "completed", null, "d.txt"),
+            result: { error: VOIDED_REASON },
+          },
+          {
+            ...request("voided-allowed", "completed", "allow_once", "e.txt"),
+            result: { error: VOIDED_REASON },
+          },
         ],
       });
     return Response.json({ error: "not served" }, { status: 404 });
@@ -141,6 +151,21 @@ test("the standing answers name where they hold", async () => {
   expect(
     await view.findByText("已在这段对话里都允许：保存文件 b.txt"),
   ).toBeDefined();
+});
+
+test("账号停用时还没办的：写已作废和怎么办，批准过的也不写「已允许」", async () => {
+  serving();
+  for (const [call, path] of [
+    ["call-voided", "d.txt"],
+    ["call-voided-allowed", "e.txt"],
+  ] as const) {
+    const view = drawFresh(call);
+    expect(await view.findByText(`已作废：保存文件 ${path}`)).toBeDefined();
+    expect(view.getByText(VOIDED_REASON)).toBeDefined();
+    expect(view.queryByText(/已允许/)).toBeNull();
+    expect(view.queryByRole("button")).toBeNull();
+    cleanup();
+  }
 });
 
 test("a request still waiting draws the card, not an outcome", async () => {

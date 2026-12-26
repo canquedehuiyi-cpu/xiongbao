@@ -16,14 +16,20 @@ import {
   createDeviceChannel,
   type DispatchTarget,
 } from "../src/devices/channel";
-import { createDeviceQueue, runnerQueueKind } from "../src/devices/queue";
+import {
+  createDeviceQueue,
+  dropWaitingActions,
+  runnerQueueKind,
+} from "../src/devices/queue";
 import {
   createQueuedResultNotices,
   createThreadResultPoster,
   queuedResultRunId,
   queuedResultText,
 } from "../src/devices/queued-results";
+import { configureConsentGate } from "../src/legal/gate";
 import { runAsTenant } from "../src/tenant/context";
+import { withWorkSignIn } from "../src/tenant/sign-in-frame";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -134,7 +140,9 @@ function gatewayFor(
       name: "unused",
       isolation: "per-person",
       locate: async () => {
-        throw new Error("A paired machine is never located through the provider.");
+        throw new Error(
+          "A paired machine is never located through the provider.",
+        );
       },
       status: async (seat) => ({ botId: seat.botId, state: "ready" }),
       list: async () => [],
@@ -302,6 +310,42 @@ test("a command queued for an away machine reports its result into the conversat
   expect(second.frames.filter((frame) => frame.type === "action")).toEqual([]);
 });
 
+test("a command queued before new terms stays queued until its person agrees, then runs once", async () => {
+  const asked = await conversation("terms");
+  const target = { tenantId: asked.tenant, deviceId: "laptop" };
+  const { channel } = deployment();
+  const queued = await runCommand(
+    gatewayFor(channel, target),
+    asked,
+    "npm test",
+  );
+  expect(queued).toMatchObject({ queued: true });
+  let agreed = false;
+  configureConsentGate({
+    version: `queued-${suite}`,
+    contentDigest: "",
+    due: async () => !agreed,
+  });
+  try {
+    const laptop = machine(channel, target, {
+      ok: true,
+      output: { command: "npm test", exitCode: 0, stdout: "", stderr: "" },
+    });
+    const ran = () =>
+      laptop.frames.filter((frame) => frame.type === "action").length;
+    laptop.attach();
+    await settle(100);
+    expect(await channel.flush(target)).toBe(0);
+    expect(ran()).toBe(0);
+    agreed = true;
+    // What its next heartbeat does.
+    expect(await channel.flush(target)).toBe(1);
+    expect(ran()).toBe(1);
+  } finally {
+    configureConsentGate(undefined);
+  }
+});
+
 test("two replicas told at once post the result once", async () => {
   const asked = await conversation("race");
   const target = { tenantId: asked.tenant, deviceId: "laptop" };
@@ -352,9 +396,10 @@ test("an outcome the machine never confirmed is reported as unknown, and the dev
   expect(said).toHaveLength(1);
   expect(String(said[0]?.content)).toContain("没有收到确认结果");
   expect(String(said[0]?.content)).toContain("暂停");
-  expect((await queue.receipt(target, (await noticeOf(target))[0]?.key ?? ""))?.state).toBe(
-    "unknown",
-  );
+  expect(
+    (await queue.receipt(target, (await noticeOf(target))[0]?.key ?? ""))
+      ?.state,
+  ).toBe("unknown");
 });
 
 test("a refused action and a non-command action read as what they are", () => {
@@ -388,7 +433,11 @@ test("a refused action and a non-command action read as what they are", () => {
     origin,
     receipt: {
       state: "completed",
-      output: { exitCode: 0, stdout: `${"x".repeat(5000)}\`\`\`end`, stderr: "" },
+      output: {
+        exitCode: 0,
+        stdout: `${"x".repeat(5000)}\`\`\`end`,
+        stderr: "",
+      },
     },
   });
   expect(long).toContain("（已截断）");
@@ -419,7 +468,9 @@ test("another tenant never sees the result, and a conversation that is not the a
     const rows = await noticeOf(target);
     return (
       rows.length === 2 &&
-      rows.every((row) => ["posted", "skipped"].includes(String(row.notice?.state)))
+      rows.every((row) =>
+        ["posted", "skipped"].includes(String(row.notice?.state)),
+      )
     );
   });
   const rows = await noticeOf(target);
@@ -427,7 +478,9 @@ test("another tenant never sees the result, and a conversation that is not the a
     "posted",
     "skipped",
   ]);
-  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(1);
+  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(
+    1,
+  );
 
   // The other tenant: its own conversation is untouched, and the owner's reads as nothing at all.
   expect(notices(await messagesOf(other.tenant, other.threadId))).toEqual([]);
@@ -475,6 +528,102 @@ test("a conversation that is mid-run is not interrupted: the result waits and is
       notices(await messagesOf(asked.tenant, asked.threadId)).length === 1,
   );
   await settle(100);
-  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(1);
+  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(
+    1,
+  );
   expect((await noticeOf(target))[0]?.notice?.state).toBe("posted");
+});
+
+test("熊宝账号断开时还等着电脑上线的命令作废：一连上也不执行，对话里说明；凭原来的登录要做的照做", async () => {
+  const { tenant, botId, threadId } = await conversation("cut");
+  const other = await conversation("cut-other");
+  const target = { tenantId: tenant, deviceId: `qres-cut-${suite}` };
+  const theirs = { tenantId: other.tenant, deviceId: `qres-cut-o-${suite}` };
+  const { channel } = deployment();
+  const gateway = gatewayFor(channel, target);
+  const here = { tenant, botId, threadId };
+  await withWorkSignIn(tenant, "xiongbao", () =>
+    runCommand(gateway, here, "echo by-account"),
+  );
+  await runCommand(gateway, here, "echo nobody-knows");
+  await withWorkSignIn(tenant, "own", () =>
+    runCommand(gateway, here, "echo by-email"),
+  );
+  await runCommand(gatewayFor(channel, theirs), other, "echo someone-else");
+
+  await runAsTenant(tenant, () =>
+    database.transaction((transaction) =>
+      dropWaitingActions(transaction, tenant, { keepOwn: true }),
+    ),
+  );
+  const answer = { ok: true, result: { exitCode: 0, stdout: "做了" } };
+  const mine = machine(channel, target, answer);
+  const others = machine(channel, theirs, answer);
+  mine.attach();
+  others.attach();
+  await poll(
+    async () => notices(await messagesOf(tenant, threadId)).length === 3,
+  );
+  await poll(
+    async () =>
+      notices(await messagesOf(other.tenant, other.threadId)).length === 1,
+  );
+  const sent = (frames: Record<string, unknown>[]) =>
+    frames
+      .filter(({ type }) => type === "action")
+      .map(({ payload }) => (payload as { command?: string }).command);
+  expect(sent(mine.frames)).toEqual(["echo by-email"]);
+  expect(sent(others.frames)).toEqual(["echo someone-else"]);
+  const said = notices(await messagesOf(tenant, threadId)).map(({ content }) =>
+    String(content),
+  );
+  for (const command of ["echo by-account", "echo nobody-knows"])
+    expect(said).toContain(
+      `之前排队的命令 \`${command}\`还没发给电脑，熊宝账号就停用或注销了，已经作废，没有执行。需要的话可以让我重新发起。`,
+    );
+  // 再连一次也不会补上。
+  mine.attach();
+  await settle(200);
+  expect(sent(mine.frames)).toEqual(["echo by-email"]);
+});
+
+test("断开和电脑刚连上撞在一起：要么作废，要么照常执行一次，不会作废了还执行", async () => {
+  for (let round = 0; round < 6; round += 1) {
+    const { tenant, botId, threadId } = await conversation(`race-${round}`);
+    const target = {
+      tenantId: tenant,
+      deviceId: `qres-race-${round}-${suite}`,
+    };
+    const { channel } = deployment();
+    await runCommand(
+      gatewayFor(channel, target),
+      { tenant, botId, threadId },
+      "echo once",
+    );
+    const mine = machine(channel, target, {
+      ok: true,
+      result: { exitCode: 0 },
+    });
+    const cut = () =>
+      runAsTenant(tenant, () =>
+        database.transaction((transaction) =>
+          dropWaitingActions(transaction, tenant, { keepOwn: true }),
+        ),
+      );
+    if (round % 2) {
+      mine.attach();
+      await cut();
+    } else {
+      const cutting = cut();
+      mine.attach();
+      await cutting;
+    }
+    await poll(
+      async () => notices(await messagesOf(tenant, threadId)).length === 1,
+    );
+    const [said] = notices(await messagesOf(tenant, threadId));
+    expect(mine.frames.filter(({ type }) => type === "action")).toHaveLength(
+      String(said?.content).includes("已经作废") ? 0 : 1,
+    );
+  }
 });

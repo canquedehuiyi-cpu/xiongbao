@@ -1,7 +1,11 @@
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { computerWaits } from "../db/schema/computer-waits";
-import { runAsTenant } from "../tenant/context";
+import { consentGiven } from "../legal/gate";
+import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
+import { withWorkSignIn } from "../tenant/sign-in-frame";
+import { carriedOn } from "../threads/stopped-runs";
+import { endsWaitAtCut } from "./account-cut";
 import type { ComputerSeat } from "./computer-key";
 import type { ComputerGateway } from "./gateway";
 
@@ -41,7 +45,11 @@ export const MAX_RESUME_ATTEMPTS = 5;
 export type ComputerWaitRecord = typeof computerWaits.$inferSelect;
 
 export type ComputerWaitStore = {
-  /** Write a wait down, in the owner's frame. */
+  /**
+   * Write a wait down, in the owner's frame. Nothing is written, and undefined answered, for a turn the
+   * cut of its person's 熊宝 account has ended: a tool may still be waiting after the turn's own time
+   * limit, where the cut neither reaches it nor finds a wait to take back.
+   */
   open(input: {
     ownerUserId: string;
     botId: string;
@@ -51,9 +59,11 @@ export type ComputerWaitStore = {
     toolCallId: string;
     threadId: string;
     continuation: unknown;
-  }): Promise<ComputerWaitRecord>;
+  }): Promise<ComputerWaitRecord | undefined>;
   /** Take one wait for the caller alone. False when somebody else has it or it is finished. */
   claim(id: string): Promise<boolean>;
+  /** Whether one taken is still being carried on: the cut of its person's 熊宝 account ends it at once. */
+  held(id: string): Promise<boolean>;
   /** Take the waits that are due, from every tenant, for the sweep. */
   claimDue(input: { limit: number }): Promise<ComputerWaitRecord[]>;
   /** The person has not answered yet: give it back, without counting a try. */
@@ -71,21 +81,26 @@ export function createComputerWaitStore(
   const graceMs = options.graceMs ?? WAIT_GRACE_MS;
   return {
     async open(input) {
-      const [row] = await database
-        .insert(computerWaits)
-        .values({
-          ownerUserId: input.ownerUserId,
-          botId: input.botId,
-          kind: input.kind,
-          requestId: input.requestId ?? null,
-          label: input.label,
-          toolCallId: input.toolCallId,
-          threadId: input.threadId,
-          continuation: input.continuation,
-        })
-        .returning();
-      if (!row) throw new Error("The wait was not recorded.");
-      return row;
+      return database.transaction(async (transaction) => {
+        const { ownerUserId, continuation } = input;
+        if (await endsWaitAtCut(transaction, ownerUserId, continuation))
+          return undefined;
+        const [row] = await transaction
+          .insert(computerWaits)
+          .values({
+            ownerUserId,
+            botId: input.botId,
+            kind: input.kind,
+            requestId: input.requestId ?? null,
+            label: input.label,
+            toolCallId: input.toolCallId,
+            threadId: input.threadId,
+            continuation,
+          })
+          .returning();
+        if (!row) throw new Error("The wait was not recorded.");
+        return row;
+      });
     },
     async claim(id) {
       const rows = await database
@@ -100,6 +115,16 @@ export function createComputerWaitStore(
         .returning({ id: computerWaits.id });
       return rows.length > 0;
     },
+    async held(id) {
+      const rows = await database
+        .select({ id: computerWaits.id })
+        .from(computerWaits)
+        .where(
+          and(eq(computerWaits.id, id), eq(computerWaits.status, "resuming")),
+        )
+        .limit(1);
+      return rows.length > 0;
+    },
     async claimDue({ limit }) {
       // The platform's frame reads and updates every tenant's rows; each is carried on in its own.
       return runAsTenant("platform", () => {
@@ -109,6 +134,8 @@ export function createComputerWaitStore(
           .where(
             and(
               sql`${computerWaits.createdAt} <= now() - (${graceMs} * interval '1 millisecond')`,
+              // Looking at a cloud computer starts it, so it waits for its person to agree to the terms.
+              consentGiven(computerWaits.tenantId),
               or(
                 eq(computerWaits.status, "waiting"),
                 and(
@@ -147,7 +174,10 @@ export function createComputerWaitStore(
           leaseUntil: null,
           status: sql`case when ${computerWaits.attempts} + 1 >= ${MAX_RESUME_ATTEMPTS} then 'done' else 'waiting' end`,
         })
-        .where(eq(computerWaits.id, id))
+        // Not one ended meanwhile (its person's 熊宝 account was cut): that is not opened again.
+        .where(
+          and(eq(computerWaits.id, id), eq(computerWaits.status, "resuming")),
+        )
         .returning({ attempts: computerWaits.attempts });
       return (row?.attempts ?? 0) >= MAX_RESUME_ATTEMPTS;
     },
@@ -295,30 +325,37 @@ export type Waited =
   | { kind: "timeout" };
 
 /**
- * Ask until the person has answered, the turn is stopped, or `maxMs` has passed. A read that fails is
- * asked again: a computer that blinks does not end the wait, and one that stays unreachable ends it as
- * a timeout, which the durable wait then carries.
+ * Ask until the person has answered, the turn is stopped, or `maxMs` or the turn's own time (`timeUp`) has
+ * passed. A read that fails is asked again: a computer that blinks does not end the wait, and one that
+ * stays unreachable ends it as a timeout, which the durable wait then carries.
  */
 export async function waitForPerson(options: {
   maxMs: number;
   pollMs: number;
   signal: AbortSignal;
+  timeUp?: AbortSignal;
   read: () => Promise<Reading>;
 }): Promise<Waited> {
+  const { signal, timeUp } = options;
+  const either = timeUp ? AbortSignal.any([signal, timeUp]) : signal;
   const deadline = Date.now() + options.maxMs;
   for (;;) {
     // Stop must actually stop, including out of a wait.
-    if (options.signal.aborted) return { kind: "stopped" };
+    if (signal.aborted) return { kind: "stopped" };
+    if (timeUp?.aborted) return { kind: "timeout" };
     try {
       const reading = await options.read();
-      if (!reading.open) return { kind: "answered", result: reading.result };
+      // An answer that came with the turn's last moment is left to the durable wait: this turn has no
+      // time left to go on with it.
+      if (!reading.open && !timeUp?.aborted)
+        return { kind: "answered", result: reading.result };
     } catch {
       // Asked again below.
     }
     if (Date.now() >= deadline) return { kind: "timeout" };
     await pause(
       Math.min(options.pollMs, Math.max(0, deadline - Date.now())),
-      options.signal,
+      either,
     );
   }
 }
@@ -346,7 +383,9 @@ export function createComputerWaitSweep(deps: {
       const due = await deps.store.claimDue({ limit: deps.batch ?? 10 });
       const started: Promise<void>[] = [];
       for (const wait of due) {
-        const one = runAsTenant(wait.tenantId, async () => {
+        const { tenantId, createdAt } = wait;
+        // The computer is read over the network: the person may be out and back in meanwhile.
+        const one = runWaitingAsTenant(tenantId, createdAt, async () => {
           let reading: Reading;
           try {
             const seat = await deps.gateway.seatFor(
@@ -370,8 +409,19 @@ export function createComputerWaitSweep(deps: {
             return;
           }
           try {
-            await deps.resume(wait, JSON.stringify(reading.result));
+            // Reading the computer takes a while, and so does making the Bot ready: the wait may have been
+            // ended in the meantime, and its person told that it does not go on. So it is asked again then.
+            const ended = async () => !(await deps.store.held(wait.id));
+            if (await ended()) return;
+            const { result } = reading;
+            await withWorkSignIn(
+              wait.ownerUserId,
+              "unknown",
+              () => deps.resume(wait, JSON.stringify(result)),
+              ended,
+            );
             await deps.store.finish(wait.id);
+            carriedOn(wait.id);
           } catch (error) {
             const gaveUp = await deps.store.retry(wait.id);
             log({

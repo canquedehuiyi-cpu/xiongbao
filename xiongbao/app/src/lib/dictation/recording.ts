@@ -4,6 +4,7 @@ import {
   dictationMediaType,
   MAX_DICTATION_BYTES,
 } from "@xiongbao/shared/dictation";
+import { noticeConsent } from "@/lib/client";
 
 export interface Recording {
   /** Shared with the visualizer; the recorder owns this stream's lifetime. */
@@ -112,16 +113,18 @@ export async function transcribeRecording(
   }
   const body = new FormData();
   body.set("file", audio, `recording.${extension}`);
-  const response = await fetch("/api/audio/transcriptions", {
-    method: "POST",
-    credentials: "include",
-    headers: { "x-xiongbao-dictation": "1" },
-    body,
-    signal: AbortSignal.any([
-      signal,
-      AbortSignal.timeout(DICTATION_TIMEOUT_MS + 5_000),
-    ]),
-  });
+  const response = noticeConsent(
+    await fetch("/api/audio/transcriptions", {
+      method: "POST",
+      credentials: "include",
+      headers: { "x-xiongbao-dictation": "1" },
+      body,
+      signal: AbortSignal.any([
+        signal,
+        AbortSignal.timeout(DICTATION_TIMEOUT_MS + 5_000),
+      ]),
+    }),
+  );
   const result: unknown = await response.json().catch(() => null);
   if (!response.ok) {
     throw new Error(

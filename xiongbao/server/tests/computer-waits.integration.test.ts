@@ -3,12 +3,17 @@ import { randomUUID } from "node:crypto";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq } from "drizzle-orm";
 import {
+  configureBotLifecycle,
+  guardBotTurn,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
+import {
   type ApprovalContinuation,
   parseApprovalContinuation,
   withApprovalContext,
 } from "../src/approvals/types";
 import { PERSON_INITIATOR } from "../src/audit";
-import { personSeat } from "../src/computer/computer-key";
+import { type ComputerSeat, personSeat } from "../src/computer/computer-key";
 import {
   type ComputerGateway,
   HumanHasControlError,
@@ -21,10 +26,14 @@ import {
 } from "../src/computer/waits";
 import { createDatabase } from "../src/db/client";
 import { computerWaits, users } from "../src/db/schema";
+import { createLegalConsent } from "../src/legal/consent";
+import { configureConsentGate } from "../src/legal/gate";
 import { createWaitResumer } from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createMemoryPasswordStore } from "../src/passwords/store";
 import type { SignInRequestRecord } from "../src/passwords/types";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { accessLost } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -363,6 +372,37 @@ describe("computer_request_help waits for the person", () => {
     expect(w.resumed).toHaveLength(1);
   });
 
+  test("answered by somebody who has yet to agree to the terms: the computer is left alone until they agree, then the turn is carried on", async () => {
+    const w = await world("help-consent", { maxMs: 100, pollMs: 10 });
+    const agreedAlready = await person("help-consent-other");
+    await suspension(
+      w.call("computer_request_help", { reason: "Sign in" }, "h6"),
+    );
+    w.computer.handBack("req-h6");
+    const consent = createLegalConsent(database, {
+      version: `waits-${randomUUID()}`,
+      contentDigest: "test",
+    });
+
+    configureConsentGate(consent);
+    try {
+      await consent.accept(agreedAlready);
+      await Promise.all(await w.sweep.tick());
+      expect(w.resumed).toHaveLength(0);
+      expect(w.computer.snapshots).toHaveLength(0);
+      expect(await w.rows()).toMatchObject([
+        { status: "waiting", attempts: 0 },
+      ]);
+
+      await consent.accept(w.tenant);
+      await Promise.all(await w.sweep.tick());
+      expect(w.resumed).toHaveLength(1);
+      expect((await w.rows())[0]?.status).toBe("done");
+    } finally {
+      configureConsentGate(undefined);
+    }
+  });
+
   test("cancelled after the wait ran out: the turn is carried on with the cancellation", async () => {
     const w = await world("help-late-cancel", { maxMs: 100, pollMs: 10 });
     await suspension(
@@ -392,6 +432,28 @@ describe("computer_request_help waits for the person", () => {
     expect(result.stopped).toBe(true);
     expect(w.computer.handoffs.get("req-h5")?.status).toBe("cancelled");
     expect(await w.rows()).toHaveLength(0);
+  });
+
+  test("Stop as the wait is being recorded leaves nothing behind that would carry the turn on", async () => {
+    const w = await world("help-stop-late", { maxMs: 40, pollMs: 10 });
+    const stop = new AbortController();
+    const open = w.store.open.bind(w.store);
+    w.store.open = async (input) => {
+      const row = await open(input);
+      stop.abort();
+      return row;
+    };
+    const result = (await w.call(
+      "computer_request_help",
+      { reason: "Sign in" },
+      "h9",
+      stop.signal,
+    )) as Record<string, unknown>;
+    expect(result.stopped).toBe(true);
+    expect((await w.rows()).map(({ status }) => status)).toEqual(["done"]);
+    w.computer.handBack("req-h9");
+    await Promise.all(await w.sweep.tick());
+    expect(w.resumed).toHaveLength(0);
   });
 
   test("a person who holds the wheel still has the Bot's own actions refused: the tool stops the turn, it does not act", async () => {
@@ -634,6 +696,25 @@ describe("computer_request_sign_in waits for the person", () => {
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(result.stopped).toBe(true);
   });
+
+  test("Stop during the last look does not hang the turn on the request", async () => {
+    const w = await world("signin-stop-late", { maxMs: 0, pollMs: 10 });
+    const stop = new AbortController();
+    const request = w.signInStore.request.bind(w.signInStore);
+    w.signInStore.request = async (owner, id) => {
+      stop.abort();
+      return request(owner, id);
+    };
+    const result = (await w.call(
+      "computer_request_sign_in",
+      args,
+      "g6",
+      stop.signal,
+    )) as Record<string, unknown>;
+    expect(result.stopped).toBe(true);
+    const [open] = await w.signInStore.pendingRequests(w.tenant);
+    expect(open?.continuation ?? null).toBeNull();
+  });
 });
 
 /* ------------------------------------------------------------------------------------------------
@@ -702,6 +783,53 @@ describe("the sweep", () => {
     const [row] = await w.rows();
     expect(row?.status).toBe("waiting");
     expect(row?.attempts).toBe(0);
+  });
+
+  test("a wait in hand while its person is let back in is not carried on: it is from before the disable", async () => {
+    configureBotLifecycle({
+      database,
+      accessRevokedOf: (userId, since) => accessLost(database, userId, since),
+    });
+    try {
+      const w = await world("sweep-restored", { maxMs: 100, pollMs: 10 });
+      await suspension(
+        w.call("computer_request_help", { reason: "Sign in" }, "w5"),
+      );
+      w.computer.handBack("req-w5");
+      const started: string[] = [];
+      let restore = true;
+      const sweep = createComputerWaitSweep({
+        store: w.store,
+        gateway: {
+          ...w.computer.gateway,
+          control: async (seat: ComputerSeat, requestId?: string) => {
+            if (restore) await restoreTenant(database, w.tenant);
+            restore = false;
+            return w.computer.gateway.control(seat, requestId);
+          },
+        } as never,
+        // As every headless turn does before it starts (routines/run-turn.ts).
+        resume: async (wait) => {
+          await guardBotTurn({ ownerUserId: w.tenant, agentId: BOT });
+          started.push(wait.id);
+        },
+        log: () => undefined,
+      });
+      await suspendTenant(database, w.tenant, { id: "admin" });
+      await Promise.all(await sweep.tick());
+      expect(started).toEqual([]);
+      expect((await w.rows())[0]?.status).toBe("done");
+
+      // What the person asks for after that is carried on as ever.
+      await suspension(
+        w.call("computer_request_help", { reason: "Again" }, "w6"),
+      );
+      w.computer.handBack("req-w6");
+      await Promise.all(await sweep.tick());
+      expect(started).toHaveLength(1);
+    } finally {
+      resetBotLifecycleForTests();
+    }
   });
 
   test("a wait is only found in the frame of its own tenant", async () => {

@@ -70,6 +70,8 @@ describe("哪个结果算交付被接受", () => {
       }),
     );
     expect(acceptedDelivery(DELIVER_TASK, handed)).toBe(true);
+    // 员工自带的运行时把结果再包一层 JSON 才发出来。
+    expect(acceptedDelivery(DELIVER_TASK, JSON.stringify(handed))).toBe(true);
   });
 
   test("真的 deliver_task 被挡回的结果，不算", async () => {

@@ -11,7 +11,7 @@ import {
   readStaffingProposalAnswer,
   type StaffingProposalKind,
 } from "../../../../shared/staffing-proposal";
-import { CardShell, ClosedNote, isClosed } from "./card-parts";
+import { CardShell, ClosedNote, isClosed, stepsOf } from "./card-parts";
 import { EmployeeChangeProposal } from "./employee-change-proposal";
 import { EmployeeProposal } from "./employee-proposal";
 import { GroupChangeProposal, GroupProposal } from "./group-proposal";
@@ -129,11 +129,12 @@ export function StaffingProposalCard({
 
   const { proposal } = view.data;
   const title = titleOf(proposal);
+  const { steps, voided } = stepsOf(proposal);
   // 作废了的部分完成提议：仍然逐项给出做成了什么（做成的不回滚），只是不再重试。
   const settled =
     proposal.status === "applied" ||
     proposal.status === "partially_applied" ||
-    (proposal.status === "discarded" && (proposal.result?.length ?? 0) > 0);
+    (proposal.status === "discarded" && steps.length > 0);
   if (settled) return <ProposalResult proposal={proposal} title={title} />;
   if (isClosed(proposal.status))
     return (
@@ -142,7 +143,7 @@ export function StaffingProposalCard({
         status={proposal.status}
         title={title}
       >
-        <ClosedNote status={proposal.status} />
+        <ClosedNote status={proposal.status} voided={voided} />
       </CardShell>
     );
   if (proposal.status === "applying")

@@ -11,9 +11,11 @@
  *
  * 部署开关 `XIONGBAO_DELIVER_ENDS_TURN=off` 回到原样：交付之后模型再说一句收尾的话。默认开。
  *
- * A LEAF MODULE: it imports nothing, so the model runtime's wiring (`copilot.ts`) can read it without
+ * A LEAF MODULE: it imports only from `shared/`, so the model runtime's wiring (`copilot.ts`) can read it without
  * pulling in the delivery tools and what they reach.
  */
+
+import { resultText } from "@xiongbao/shared/tool-result";
 
 export const DELIVER_ENDS_TURN_ENV = "XIONGBAO_DELIVER_ENDS_TURN";
 
@@ -34,7 +36,7 @@ const DELIVER_TOOL = "deliver_task";
 export function acceptedDelivery(toolName: string, result: string): boolean {
   if (toolName !== DELIVER_TOOL) return false;
   try {
-    const parsed: unknown = JSON.parse(result);
+    const parsed: unknown = JSON.parse(resultText(result));
     return (
       typeof parsed === "object" &&
       parsed !== null &&
