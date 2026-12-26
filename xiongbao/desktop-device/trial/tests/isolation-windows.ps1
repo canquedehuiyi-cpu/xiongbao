@@ -371,6 +371,7 @@ $started = [Collections.Generic.List[object]]::new()
 $trials = [Collections.Generic.List[int]]::new()
 $running = [Collections.Generic.HashSet[int]]::new()
 $settings = "HKCU:\$version\Internet Settings"
+$loopback = ' (127\.\d+\.\d+\.\d+|::1):\d+$'
 $proxy = Get-ItemProperty -LiteralPath $settings
 try {
     # Another address of this very computer: whatever reaches it did not stay on localhost.
@@ -481,7 +482,21 @@ try {
     $account = $now
 
     Stop-Trial
-    # The usual order: the installed app starts at login, and the trial is opened later.
+    # As a person opens it: nothing of this script's in its environment. The port its buttons were pressed
+    # through came from there, and nothing in the package asks for one.
+    $plain = Get-Date
+    $last = [Ordinary]::Open($trial, @{})
+    if (-not (Wait-Until 45 { (Get-Trial).connected -and (Get-WebViews $folder) })) { throw 'Opened as a person opens it, the trial did not come online within 45 s.' }
+    Start-Sleep -Seconds 5
+    $asked = @(Get-WebViews $folder | Where-Object CommandLine -match 'remote-debugging' | ForEach-Object CommandLine)
+    $inside = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($trial)).Replace("`0", '').Contains('remote-debugging')
+    $deeds = Get-Deeds 'xiongbao-trial.exe' $last.Id $plain
+    Get-Process -Name 'xiongbao-trial', 'xiongbao-trial-runner' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    if (-not (Wait-Until 20 { -not (Get-Ids 'xiongbao-trial') -and -not (Get-Ids 'xiongbao-trial-runner') -and -not (Get-WebViews $folder) })) { throw 'The trial did not end.' }
+    Test-That (-not $asked -and -not $inside -and -not $deeds.Listening) '不带任何测试设置、照平常那样打开：能上线，没有调试端口，也没有开别的端口；客户端程序里也没有这个开关' ($asked + $inside + $deeds.Listening)
+    Test-That (-not $deeds.Objects -and -not ($deeds.Connections -notmatch $loopback)) '审计：照平常那样打开时，同样没有碰正式版，只连本机' ($deeds.Objects + $deeds.Connections)
+    # The usual order: the installed app starts at login, and the trial is opened later. This time after a
+    # trial that was ended from outside.
     $null = Start-Trial
     Invoke-Driver again
     $now = Get-FormalIds
@@ -513,7 +528,6 @@ try {
     # A web view's own helpers (`--type=`) belong to the one that started them.
     $elsewhere = @($deeds.Programs | Where-Object { $_.Path -like '*\msedgewebview2.exe' -and $_.Command -notmatch ' --type=' -and -not "$($_.Command)".Contains((Join-Path $folder 'data\webview'), 'OrdinalIgnoreCase') } | ForEach-Object Command)
     Test-That (-not $elsewhere) '审计：试用版的每个网页组件用的都是它自己文件夹里的数据' $elsewhere
-    $loopback = ' (127\.\d+\.\d+\.\d+|::1):\d+$'
     $silent = @($parts | Where-Object { -not ($deeds.Connections -match "^$([regex]::Escape($_)) .*:3775`$") })
     Test-That (-not $silent) '审计：客户端、runner、网页组件连试用服务，都被记下来了' ($silent + '---' + $deeds.Connections)
     Test-That (-not ($deeds.Connections -notmatch $loopback)) "审计：试用版只连过本机回环地址（$($deeds.Connections.Count) 个不同的地址和端口）" ($deeds.Connections -notmatch $loopback)
