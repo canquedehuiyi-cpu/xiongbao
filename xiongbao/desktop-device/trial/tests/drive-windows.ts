@@ -169,13 +169,11 @@ async function seen() {
     seen: { method: string; path: string }[];
     frames: { type: string; of: string; roots?: { ref: string }[] }[];
     as?: string;
+    pairings: number;
   };
 }
-/** How often this computer was paired, so far. */
-async function pairings() {
-  const { seen: requests } = await seen();
-  return requests.filter(({ path }) => path === "/api/runner/register").length;
-}
+/** How often the server paired this computer so far, whether or not its answer arrived. */
+const pairings = async () => (await seen()).pairings;
 
 async function ask(frame: object, count = 1): Promise<object[]> {
   const answer = await fetch(`${server}/__ask`, {
@@ -588,22 +586,77 @@ const earlier = (when: When, root?: string): Action[] =>
     key: `first-${when === "换了账号" ? "change" : "back"}-${index}`,
   }));
 
-/** Signs `account` in and connects this computer to it, past the warning, which it gives. */
-async function connectAs(window: Page, account: string) {
-  const before = await pairings();
+/** Signs `account` in and asks to connect this computer to it. Gives the warning the window has for it. */
+async function offerTo(window: Page, account: string) {
   await fetch(`${server}/__as/${account}`, { method: "POST" });
   await askToConnect(window, await workspace());
-  const warning = await until("the warning", async () =>
+  return until("the warning", async () =>
     (await window.visible("connect-again")) ? window.text("connect-again") : "",
   );
-  await window.shot(`7-to-${account}`);
-  await window.click("connect-yes");
-  await until(
+}
+
+const onlineAs = (window: Page, account: string) =>
+  until(
     `online as ${account}`,
     async () => (await seen()).as === account && (await online(window)),
   );
+
+/** Presses the button of that step, the first time or once more, and it works. */
+async function connectNow(window: Page, account: string) {
+  const before = await pairings();
+  await window.click("connect-yes");
+  await onlineAs(window, account);
   check((await pairings()) === before + 1, "改绑：重新配对了一次，已经在线");
-  return warning;
+}
+
+/**
+ * Presses it, and it does not work. What the window then says: why, and what became of the connection
+ * from before, with both ways on from there in sight.
+ */
+async function connectInVain(window: Page, what: string) {
+  await window.click("connect-yes");
+  const why = await until("why it did not work", async () =>
+    (await window.visible("connect-error")) ? window.text("connect-error") : "",
+  );
+  const left = await window.text("connect-stopped");
+  await window.shot(`7-${what}`);
+  const ids = ["error", "stopped", "yes", "restore", "later"];
+  const whole = await Promise.all(
+    ids.map((id) => window.whole(`connect-${id}`)),
+  );
+  const again = await window.text("connect-yes");
+  const restore = await window.text("connect-restore");
+  check(
+    whole.every(Boolean) &&
+      again === "再连接一次" &&
+      restore === "恢复原来的连接",
+    `${what}：没有连上，这一步还开着，原因和「再连接一次」「恢复原来的连接」「暂不」都整个露在窗口里`,
+    [why, left, whole, again, restore],
+  );
+  // Whoever pressed a button never saw a code, and has no command line.
+  check(
+    !/配对码|--|runner|token/i.test(why + left),
+    `${what}：说的都是看得懂的话，不提配对码和命令`,
+    [why, left],
+  );
+  return { why, left };
+}
+
+/** A program somebody left running in `folder`, until `work` is done. */
+async function whileUsed(folder: string, work: () => Promise<void>) {
+  const code = 'console.log("here"); setInterval(() => {}, 1000);';
+  const program = Bun.spawn([process.execPath, "-e", code], {
+    ...{ cwd: folder, stdin: "ignore", stdout: "pipe", stderr: "ignore" },
+  });
+  try {
+    await program.stdout.getReader().read();
+    await work();
+    if (program.exitCode !== null)
+      throw new Error("The program in the folder ended by itself.");
+  } finally {
+    program.kill();
+    await program.exited;
+  }
 }
 
 /** The files below `folder` that hold `text`, by whatever name or only by `name`. */
@@ -719,13 +772,63 @@ async function change() {
     [written, answers],
   );
 
-  const warning = await connectAs(window, "u2");
-  await keptApart(window, "换了账号", []);
+  const warning = await offerTo(window, "u2");
+  await window.shot("7-to-u2");
   check(
-    warning.includes("添加过的文件夹不会给这个账号用"),
-    "改绑前的提醒写明：别的账号添加过的文件夹不会给新账号用",
+    warning.includes("添加过的文件夹不会给这个账号用") &&
+      warning.includes("连回原来的账号，它的文件夹和工作文件都会恢复"),
+    "改绑前的提醒写明：别的账号添加过的文件夹不会给新账号用，连回原来的账号会恢复",
     warning,
   );
+
+  // Somebody still works in the first account's files: nobody else gets this computer.
+  const paired = await pairings();
+  const open = join(option("trial"), "data", "runner", "runner-workspace");
+  await whileUsed(open, async () => {
+    const { why, left } = await connectInVain(window, "旧程序还没停");
+    check(
+      why.includes("文件和账号都没有变") && /关掉|停/.test(why),
+      "旧程序还没停：不许换账号，写明什么都没变、要先关掉什么",
+      why,
+    );
+    check(
+      left.includes("不影响它") &&
+        (await pairings()) === paired &&
+        holding(open, FIRST).length === 1,
+      "旧程序还没停：这次连接没有用掉，第一个账号的文件原样没动",
+      [left, await pairings()],
+    );
+    await window.click("connect-restore");
+    await onlineAs(window, "u1");
+    const { list } = await folders(window);
+    const [note, file] = [
+      await act("files.read", { path: NOTE }),
+      await act("files.read", { root, path: "试用.txt" }),
+    ];
+    check(
+      (await pairings()) === paired &&
+        list.includes(option("work")) &&
+        JSON.stringify(note).includes(FIRST) &&
+        JSON.stringify(file).includes("改在试用版里"),
+      "点「恢复原来的连接」：还是第一个账号，不用再配对，文件夹和工作文件都在",
+      [await pairings(), list, note, file],
+    );
+  });
+
+  // The server took this one, and its answer never arrived.
+  await offerTo(window, "u2");
+  await fetch(`${server}/__lose`, { method: "POST" });
+  const lost = await connectInVain(window, "服务器的答复丢了");
+  check(
+    lost.why.includes("没有答复") &&
+      lost.left.includes("说不准") &&
+      (await pairings()) === paired + 1 &&
+      holding(open, FIRST).length === 1,
+    "服务器的答复丢了：照实说不知道有没有连上，第一个账号的文件原样没动",
+    [lost, await pairings()],
+  );
+  await connectNow(window, "u2");
+  await keptApart(window, "换了账号", []);
   await window.shot("8-another-account");
 
   mkdirSync(theirs(), { recursive: true });
@@ -764,7 +867,8 @@ async function back() {
     "online again",
     async () => (await seen()).as === "u2" && (await online(window)),
   );
-  check((await pairings()) === 2, "重开以后：新账号自动连上，不用再配对");
+  // The first account's, the one whose answer was lost, and the other account's.
+  check((await pairings()) === 3, "重开以后：新账号自动连上，不用再配对");
   await keptApart(window, "重开以后", [NOTE]);
   check(
     (await folders(window)).list.includes(theirs()),
@@ -772,7 +876,9 @@ async function back() {
   );
   const own = await folderOf("u2");
 
-  await connectAs(window, "u1");
+  await offerTo(window, "u1");
+  await window.shot("9-to-u1");
+  await connectNow(window, "u1");
   const shown = await folders(window);
   check(
     shown.list.includes(option("work")) &&
