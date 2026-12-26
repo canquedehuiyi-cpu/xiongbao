@@ -463,6 +463,11 @@ describe("somebody the directory has twice, from before its sign-in was named", 
       const { arrive, userId } = await hadTwice(way, who, (app, scimId) =>
         app.directoryDeletes(scimId),
       );
+      // Its own word counts however far ahead the clock is that the database wrote it down by.
+      await database
+        .update(revokedAccess)
+        .set({ revokedAt: new Date(Date.now() + 3_600_000) })
+        .where(eq(revokedAccess.email, `alias-${who.email}`));
       expect(await arrive(who)).toEqual({
         userId: null,
         error: "directory_person_inactive",
