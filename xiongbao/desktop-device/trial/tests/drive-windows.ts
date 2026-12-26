@@ -359,10 +359,7 @@ async function first() {
   );
   await window.shot("2-connect");
   await window.click("connect-yes");
-  await until(
-    "this computer is online",
-    async () => (await window.text("state")) === "在线",
-  );
+  await until("this computer is online", () => online(window));
   pass("连接这台电脑：在线");
   check(
     (await window.text("autostart")) === "未开启",
@@ -484,10 +481,7 @@ async function first() {
 
 async function again() {
   const window = await deviceWindow();
-  await until(
-    "online again",
-    async () => (await window.text("state")) === "在线",
-  );
+  await until("online again", () => online(window));
   const page = await workspace();
   const signedIn = await until("the page answers", () =>
     page.run("return (await fetch('/api/me')).status === 200;"),
@@ -565,12 +559,17 @@ async function folderOf(account: string) {
   return beat.roots?.[0]?.ref;
 }
 
+/** Whether the window shows this computer as online. While another step is shown its text is an old one. */
+const online = async (window: Page) =>
+  (await window.visible("state")) && (await window.text("state")) === "在线";
+
 /**
- * What the window says about folders. It empties the list as another account comes on and asks for the
+ * What the window shows about folders. It empties the list as another account comes on and asks for the
  * new one, so an empty list says nothing until it also says that there are none.
  */
 const folders = (window: Page) =>
   until("the window's list of folders", async () => {
+    if (!(await window.visible("folders"))) return undefined;
     const [list, none, held] = await window.run<string[]>(
       'return ["folder-list", "folder-empty", "folder-held"].map((id) => $(id).textContent.trim());',
     );
@@ -601,8 +600,7 @@ async function connectAs(window: Page, account: string) {
   await window.click("connect-yes");
   await until(
     `online as ${account}`,
-    async () =>
-      (await seen()).as === account && (await window.text("state")) === "在线",
+    async () => (await seen()).as === account && (await online(window)),
   );
   check((await pairings()) === before + 1, "改绑：重新配对了一次，已经在线");
   return warning;
@@ -764,8 +762,7 @@ async function back() {
   const window = await deviceWindow();
   await until(
     "online again",
-    async () =>
-      (await seen()).as === "u2" && (await window.text("state")) === "在线",
+    async () => (await seen()).as === "u2" && (await online(window)),
   );
   check((await pairings()) === 2, "重开以后：新账号自动连上，不用再配对");
   await keptApart(window, "重开以后", [NOTE]);
