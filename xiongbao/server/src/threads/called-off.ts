@@ -44,6 +44,8 @@ export type Work = {
   runId?: string | undefined;
   /** What had arranged that turn, where the person did not start it themselves ({@link arrangementOf}). */
   by?: string | undefined;
+  /** When the person approved it, where they did: whatever they had switched off before, they want this. */
+  decidedAt?: Moment | undefined;
   /** The computer it would run on. */
   deviceId?: string | undefined;
 };
@@ -99,6 +101,20 @@ export async function writeTakenBack(
       where ${workItems.finishedAt} < excluded.finished_at`);
 }
 
+/**
+ * What arranges work was switched on again by the person. What they took back stays taken back; what is
+ * asked for from now on is not theirs to have called off.
+ */
+export async function switchedOnAgain(
+  handle: Handle,
+  tenantId: string,
+  scope: Scope,
+): Promise<void> {
+  await handle.execute(sql`
+    update ${workItems} set payload = payload || '{"again":true}'::jsonb, updated_at = now()
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and key = ${keyOf(tenantId, scope)}`);
+}
+
 /** The moment `ago` milliseconds before now, by the clock everything here is written down with. */
 export async function momentAgo(handle: Handle, ago: number): Promise<string> {
   const [then] = await handle.execute<{ at: string }>(
@@ -143,17 +159,26 @@ export function arrangementOf(
 }
 
 /**
- * Where it is written down that what had arranged this was switched off or deleted. Not asked about a turn
- * going on: that is let finish.
+ * Whether what had arranged this was switched off or deleted by the person. Not asked about a turn going
+ * on: that is let finish. `off`: also when that was before the turn began and it is off still. A colleague
+ * it was handed to begins later, and nobody asked for it again.
  */
-function arrangementKey(tenantId: string, by: string): SQL | undefined {
+function arrangementOff(
+  tenantId: string,
+  by: string,
+  since: SQL,
+  off: boolean,
+): SQL | undefined {
   const kind = by.slice(0, by.indexOf(":"));
   const named = by.slice(kind.length + 1);
   if (kind === "goal" || kind === "routine")
-    return sql`${keyOf(tenantId, `${kind}:${named}`)}`;
+    return sql`(mark.key = ${keyOf(tenantId, `${kind}:${named}`)}
+      and (mark.finished_at >= ${since}${off ? sql` or mark.payload->>'again' is null` : sql``}))`;
+  // One firing: what was switched off before it is about earlier ones.
   if (kind === "firing")
-    return sql`(select ${keyOf(tenantId, "automation:")}::text || ${automationFirings.automationId}::text
-      from ${automationFirings} where ${automationFirings.id}::text = ${named})`;
+    return sql`exists (select 1 from ${automationFirings} firing where firing.id::text = ${named}
+      and mark.key = ${keyOf(tenantId, "automation:")}::text || firing.automation_id::text
+      and (mark.finished_at >= ${since}${off ? sql` or (mark.finished_at >= firing.created_at and mark.payload->>'again' is null)` : sql``}))`;
   return undefined;
 }
 
@@ -189,7 +214,7 @@ export async function calledOff(
   about: About,
   marksSince: Moment = since,
 ): Promise<CalledOff | undefined> {
-  const { agentId, threadId, runId, by, deviceId } = work;
+  const { agentId, threadId, runId, by, decidedAt, deviceId } = work;
   const cases: SQL[] = [];
   const when = (why: CalledOff, is: SQL) =>
     cases.push(sql`when ${is} then ${why}::text`);
@@ -199,16 +224,21 @@ export async function calledOff(
   const keys = scopes.map((scope) => sql`${keyOf(tenantId, scope)}`);
   const arranged =
     by && (about === "waiting" || about === "approved")
-      ? arrangementKey(tenantId, by)
+      ? arrangementOff(
+          tenantId,
+          by,
+          moment(marksSince),
+          about === "waiting" && !decidedAt,
+        )
       : undefined;
-  if (arranged) keys.push(arranged);
   // Going on with another computer takes back what was for the others: asked once it is known which this is.
-  const elsewhere = sql`payload->>'deviceId' is null
-    or payload->>'deviceId' <> ${deviceId ?? null}::text`;
-  const mark = sql`(select payload->>'why' from ${workItems}
-    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and key in (${sql.join(keys, sql`, `)})
-      and finished_at >= ${moment(marksSince)} and (${elsewhere})
-    order by finished_at desc limit 1)`;
+  const elsewhere = sql`mark.payload->>'deviceId' is null
+    or mark.payload->>'deviceId' <> ${deviceId ?? null}::text`;
+  const mark = sql`(select mark.payload->>'why' from ${workItems} mark
+    where mark.tenant_id = ${tenantId} and mark.kind = ${TAKEN_BACK} and (
+      (mark.key in (${sql.join(keys, sql`, `)}) and mark.finished_at >= ${moment(marksSince)} and (${elsewhere}))
+      ${arranged ? sql`or ${arranged}` : sql``})
+    order by mark.finished_at desc limit 1)`;
   /*
    * Paused now, whenever it was: nothing is left waiting and nobody is spoken for. A step under way counts
    * from when it was asked for, since a person may talk to an employee they have paused.

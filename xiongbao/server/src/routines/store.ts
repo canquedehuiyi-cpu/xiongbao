@@ -59,7 +59,7 @@ import {
   workItems,
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
-import { writeTakenBack } from "../threads/called-off";
+import { switchedOnAgain, writeTakenBack } from "../threads/called-off";
 import {
   afterEdit,
   arrangedNow,
@@ -925,11 +925,7 @@ export function createRoutineStore(database: Database): RoutineStore {
       ) {
         throw new RoutineLimitError(TOO_MANY_ENABLED);
       }
-      if (patch.enabled === false && existing.enabled && !byItself)
-        await writeTakenBack(transaction, ownerUserId, `routine:${id}`, {
-          why: "routine",
-        });
-      return await transaction
+      const rows = await transaction
         .update(routines)
         .set({
           ...values,
@@ -939,6 +935,14 @@ export function createRoutineStore(database: Database): RoutineStore {
         })
         .where(and(eq(routines.id, id), eq(routines.ownerUserId, ownerUserId)))
         .returning();
+      // After the routine's own row, as `remove` does: the two of them at once wait for each other.
+      if (rows.length > 0 && patch.enabled === false && !byItself)
+        await writeTakenBack(transaction, ownerUserId, `routine:${id}`, {
+          why: "routine",
+        });
+      if (enabling)
+        await switchedOnAgain(transaction, ownerUserId, `routine:${id}`);
+      return rows;
     });
     if (!row) throw new RoutineNotFoundError();
     return toRoutine(row);

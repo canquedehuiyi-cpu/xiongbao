@@ -15,6 +15,7 @@ import {
   actedOnCard,
   type CardPlace,
   leaveToThem,
+  UNSURE_CARRIED_ON,
   useCarryOn,
 } from "@/lib/copilot/carry-on";
 import { useConversation } from "@/lib/copilot/conversation";
@@ -198,7 +199,7 @@ function LiveAppAccessCard({
     // 这张卡还是对话里最新的一件事时，替他说一句，员工就换个办法接着做，不停在这里。
     if (place?.latest) conversation?.ask(goWithoutMessage(name));
   };
-  const { carried, offer, byItself, busy } = useCarryOn({
+  const { carried, unsure, offer, byItself, busy } = useCarryOn({
     place,
     ready: access ? access.state === "ready" : null,
     // A refusal was blocked by definition; `show_app_access` says what it found.
@@ -235,7 +236,7 @@ function LiveAppAccessCard({
               {access.state !== "ready"
                 ? refusedSentence(access, prompt, bot, edition)
                 : carried || offer || byItself || busy
-                  ? `${name} 现在可以用了。`
+                  ? `${name} 现在可以用了。${unsure ? UNSURE_CARRIED_ON : ""}`
                   : prompt.reason !== "access"
                     ? `${name} 现在可以用了。再说一次，员工就能用它。`
                     : refusedSentence(access, prompt, bot, edition)}

@@ -10,6 +10,7 @@ import {
 import type { AuditInitiator } from "@xiongbao/toolkit/initiator";
 import { eq } from "drizzle-orm";
 import { Observable } from "rxjs";
+import { auditRoutineStore } from "../src/admin/controls";
 import { createBotLifecycleStore } from "../src/agents/lifecycle";
 import { createBotReset } from "../src/agents/lifecycle-reset";
 import { createAgentProfileStore } from "../src/agents/profile-store";
@@ -19,6 +20,7 @@ import {
   type ApprovalContinuation,
   withApprovalContext,
 } from "../src/approvals/types";
+import { handoffInitiator } from "../src/audit";
 import { automationFiringInitiator } from "../src/automations/initiator";
 import { createAutomationStore } from "../src/automations/store";
 import { createChannelStore } from "../src/channels/routes";
@@ -345,7 +347,10 @@ const store = createDeviceStore(database, {
   onGivenUp: (computers) => void tell(computers),
 });
 
-const routines = createRoutineStore(database);
+// As the server has it: the runner that switches one off goes through what writes the audit trail.
+const routines = auditRoutineStore(createRoutineStore(database), {
+  insert: async () => undefined,
+});
 const automated = createAutomationStore(database);
 const goals = createResponsibilityStore(database, {
   // Whichever conversation it reports to: the steps here name their own.
@@ -482,16 +487,16 @@ const WAYS: Record<
   },
   "the employee reset": {
     why: "gone",
-    back: (here) =>
-      here.as(() =>
-        createBotReset({
-          database,
-          softDeleteChannel: (actor, channelId) =>
-            conversations.softDelete(actor, channelId),
-        }).execute(here.actor, here.botId),
-      ),
+    back: (here) => here.as(() => reset(here)),
   },
 };
+
+const reset = (here: World) =>
+  createBotReset({
+    database,
+    softDeleteChannel: (actor, channelId) =>
+      conversations.softDelete(actor, channelId),
+  }).execute(here.actor, here.botId);
 
 type Arranged = { by: AuditInitiator; id: string };
 /** Work the person arranged to be done by itself: a goal, a routine, and one firing of an automation. */
@@ -530,30 +535,31 @@ async function firing(
       .insert(automations)
       .values({ name: "每天整理", target, ...values })
       .returning({ id: automations.id });
-    const automationId = automation?.id ?? "";
-    const [trigger] = await database
-      .insert(automationTriggers)
-      .values({
-        automationId,
-        config: { kind: "schedule", cron: "0 9 * * *", timezone: "UTC" },
-      })
-      .returning({ id: automationTriggers.id });
-    const [fired] = await database
-      .insert(automationFirings)
-      .values({
-        automationId,
-        triggerId: trigger?.id ?? "",
-        externalId: randomUUID(),
-        fingerprint: "seed",
-        target,
-        status: "running",
-      })
-      .returning({ id: automationFirings.id });
-    return {
-      id: automationId,
-      by: automationFiringInitiator(fired?.id ?? ""),
-    };
+    const id = automation?.id ?? "";
+    return { id, by: await fire(id, here) };
   });
+}
+/** One firing of it, going on now. */
+async function fire(automationId: string, here: World) {
+  const [trigger] = await database
+    .insert(automationTriggers)
+    .values({
+      automationId,
+      config: { kind: "schedule", cron: "0 9 * * *", timezone: "UTC" },
+    })
+    .returning({ id: automationTriggers.id });
+  const [fired] = await database
+    .insert(automationFirings)
+    .values({
+      automationId,
+      triggerId: trigger?.id ?? "",
+      externalId: randomUUID(),
+      fingerprint: "seed",
+      target: { kind: "waker", agentId: here.botId },
+      status: "running",
+    })
+    .returning({ id: automationFirings.id });
+  return automationFiringInitiator(fired?.id ?? "");
 }
 
 for (const [index, [way, { why, given, back }]] of Object.entries(
@@ -645,15 +651,134 @@ for (const [what, { given, trips }] of Object.entries(FAILING))
     expect(here.ran).toEqual(["echo good-run"]);
   });
 
-test("asked for after it was switched off, as a run by hand is or a step approved since: that is done", async () => {
-  const here = await world("since-off");
-  const { by, id } = await routine(here);
-  await here.as(() => routines.setEnabled(here.tenant, id, false));
-  await here.asks("echo since", { by, runId: await here.turn() });
+/** Switched on and off as its person does, and what the conversation reads then. */
+const SWITCHED: Record<
+  string,
+  {
+    why: CalledOff;
+    given: (here: World) => Promise<Arranged>;
+    turns: (here: World, id: string, on: boolean) => Promise<unknown>;
+  }
+> = {
+  goal: {
+    why: "goal",
+    given: goal,
+    turns: (here, id, on) =>
+      goals.transition(here.tenant, id, on ? "active" : "paused"),
+  },
+  routine: {
+    why: "routine",
+    given: routine,
+    turns: (here, id, on) => routines.setEnabled(here.tenant, id, on),
+  },
+  automation: {
+    why: "automation",
+    given: (here) => firing(here, {}),
+    turns: (_here, id, on) => automated.setEnabled(id, on),
+  },
+};
+const outcome = (step: Promise<unknown>) =>
+  step.then(
+    () => "queued",
+    (error: Error) => error.message,
+  );
+for (const [what, { why, given, turns }] of Object.entries(SWITCHED)) {
+  test(`a ${what} switched off, and a colleague it had handed work to begins only then: not left waiting. Switched on again: done`, async () => {
+    const here = await world(`handed-${what}`);
+    const { id, by } = await given(here);
+    const { botId, threadId } = here.beside;
+    const colleague = async (command: string) =>
+      outcome(
+        here.asks(command, {
+          in: here.beside,
+          by: handoffInitiator(here.botId, by),
+          runId: await here.turn(threadId, botId),
+        }),
+      );
+    expect(await colleague("echo before")).toBe("queued");
+    await here.as(() => turns(here, id, false));
+    await settle(5);
+    expect(await colleague("echo handed-off")).toBe(notDone(why));
+    await here.as(() => turns(here, id, true));
+    expect(await colleague("echo again")).toBe("queued");
+    here.comesOnline();
+    await poll(async () => (await queue.pending(here.target)) === 0);
+    expect(here.ran).toEqual(["echo again"]);
+  });
+
+  test(`a ${what} the server had switched off already, and then its person does: what waited is called off`, async () => {
+    const here = await world(`twice-${what}`);
+    const asked = await given(here);
+    await here.asks("echo earlier", { by: asked.by });
+    await here.as(() => FAILING[what]?.trips(here, asked) as Promise<unknown>);
+    await here.as(() => turns(here, asked.id, false));
+    here.comesOnline();
+    await poll(async () => (await queue.pending(here.target)) === 0);
+    expect(here.ran).toEqual([]);
+  });
+
+  test(`a ${what} its person switched off and on, and the server off since: what was asked for in between is done`, async () => {
+    const here = await world(`then-${what}`);
+    const asked = await given(here);
+    await here.as(() => turns(here, asked.id, false));
+    await here.as(() => turns(here, asked.id, true));
+    await settle(5);
+    const { botId, threadId } = here.beside;
+    await here.asks("echo good-run", {
+      in: here.beside,
+      by: handoffInitiator(here.botId, asked.by),
+      runId: await here.turn(threadId, botId),
+    });
+    await here.as(() => FAILING[what]?.trips(here, asked) as Promise<unknown>);
+    here.comesOnline();
+    await poll(async () => (await queue.pending(here.target)) === 0);
+    expect(here.ran).toEqual(["echo good-run"]);
+  });
+}
+
+test("an automation run by hand after it was switched off: that is done", async () => {
+  const here = await world("by-hand");
+  const { id, by } = await firing(here, {});
+  await here.as(() => automated.setEnabled(id, false));
+  await settle(5);
+  const byHand = await here.as(() => fire(id, here));
+  expect(byHand).not.toEqual(by);
+  await here.asks("echo by-hand", { by: byHand, runId: await here.turn() });
   here.comesOnline();
   await poll(() => here.ran.length > 0);
-  expect(here.ran).toEqual(["echo since"]);
+  expect(here.ran).toEqual(["echo by-hand"]);
 });
+
+for (const [what, given] of Object.entries({ goal, routine }))
+  test(`a ${what} deleted with its employee's reset: what a colleague still had waiting for it is called off`, async () => {
+    const here = await world(`reset-${what}`);
+    const { by } = await given(here);
+    await here.asks("echo of-deleted", {
+      in: here.beside,
+      by: handoffInitiator(here.botId, by),
+    });
+    await here.asks("echo of-colleague", { in: here.beside });
+    await here.as(() => reset(here));
+    here.comesOnline();
+    await poll(async () => (await queue.pending(here.target)) === 0);
+    expect(here.ran).toEqual(["echo of-colleague"]);
+  });
+
+test("a routine switched off and deleted at the same moment: neither fails because of the other", async () => {
+  const here = await world("at-once");
+  for (let round = 0; round < 15; round++) {
+    const { id } = await routine(here);
+    const said = await here.as(() =>
+      Promise.allSettled([
+        routines.setEnabled(here.tenant, id, false),
+        routines.remove(here.tenant, id),
+      ]),
+    );
+    expect(said[1]).toMatchObject({ status: "fulfilled" });
+    if (said[0]?.status === "rejected")
+      expect(String(said[0].reason)).toContain("does not exist");
+  }
+}, 20_000);
 
 for (const how of IN_FLIGHT)
   test(`a step still looked at when the person says ${how} is neither queued nor sent`, async () => {
@@ -717,6 +842,57 @@ test("another task of the same conversation cancelled does not end the step of t
   await first;
   await step;
   expect(here.ran).toEqual(["echo first", "echo second"]);
+});
+
+test("a turn going on when its routine is switched off is let finish on a computer that is there", async () => {
+  const here = await world("let-finish");
+  here.comesOnline();
+  const { id, by } = await routine(here);
+  const runId = await here.turn();
+  await here.asks("echo one", { by, runId });
+  await here.as(() => routines.setEnabled(here.tenant, id, false));
+  await here.asks("echo two", { by, runId });
+  expect(here.ran).toEqual(["echo one", "echo two"]);
+});
+
+test("another computer picked while a turn is going on: its next step goes to the one picked, not to the one before", async () => {
+  const here = await world("picked");
+  const runId = await here.turn();
+  const pick = (deviceId: string) =>
+    store.goesOn(here.tenant, {
+      card: `card-${deviceId}`,
+      conversation: here.channelId,
+      deviceId,
+      choose: false,
+      byItself: false,
+    });
+  await pick("new");
+  expect(await outcome(here.asks("echo before", { runId }))).toBe(
+    notDone("moved"),
+  );
+  await pick(here.target.deviceId);
+  expect(await outcome(here.asks("echo picked", { runId }))).toBe("queued");
+});
+
+test("an earlier 「停止」 that gets through only after a later one changes nothing about the later one", async () => {
+  const here = await world("late");
+  const runId = await here.turn();
+  await here.back.stop();
+  await here.back.stopAgo(60_000);
+  expect(await outcome(here.asks("echo stopped", { runId }))).toBe(
+    notDone("stopped"),
+  );
+});
+
+test("an employee reset: what it had waiting in a conversation the reset leaves alone is called off too", async () => {
+  const here = await world("reset-elsewhere");
+  await here.asks("echo elsewhere", {
+    in: { botId: here.botId, threadId: here.beside.threadId },
+  });
+  await here.as(() => reset(here));
+  here.comesOnline();
+  await poll(async () => (await queue.pending(here.target)) === 0);
+  expect(here.ran).toEqual([]);
 });
 
 test("「停止」 sent again takes back the turn it was pressed for, not the one after it", async () => {

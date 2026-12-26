@@ -310,6 +310,15 @@ export function createBotReset(options: {
             ),
           )
           .returning({ id: responsibilities.id });
+        // And what they had a colleague do, whom this reset does not touch.
+        for (const { id } of deletedRoutines)
+          await writeTakenBack(transaction, ownerUserId, `routine:${id}`, {
+            why: "routine",
+          });
+        for (const { id } of deletedGoals)
+          await writeTakenBack(transaction, ownerUserId, `goal:${id}`, {
+            why: "goal",
+          });
         const followUps = await transaction
           .update(workItems)
           .set({

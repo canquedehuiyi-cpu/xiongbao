@@ -40,8 +40,15 @@ import { ServerToolLine } from "@/components/channels/chat-transcript";
 import type { AppAccess } from "@/lib/app-access/queries";
 import type { TurnEnd } from "@/lib/channels/turn-end";
 import { ActiveBotProvider, useActiveBot } from "@/lib/copilot/active-bot";
-import { carryOnMessage, sentByItself } from "@/lib/copilot/carry-on";
-import { ConversationProvider } from "@/lib/copilot/conversation";
+import {
+  carryOnMessage,
+  sentByItself,
+  UNSURE_CARRIED_ON,
+} from "@/lib/copilot/carry-on";
+import {
+  ConversationProvider,
+  type SendFailure,
+} from "@/lib/copilot/conversation";
 import { REFUSAL_MARKER } from "@/lib/plugins/tool-result";
 import { forgetSession } from "@/lib/session-memory";
 import { writeAppAccessRequestAnswer } from "../../shared/app-access-request";
@@ -551,17 +558,28 @@ describe("carrying the task on once the app is ready", () => {
   function inConversation(
     children: ReactNode,
     turn: TurnEnd | null = ENDED,
-  ): ReturnType<typeof mount> & { asked: string[] } {
+  ): ReturnType<typeof mount> & {
+    asked: string[];
+    /** What was just said for them got no answer. */
+    failed: (how: SendFailure) => void;
+  } {
     const asked: string[] = [];
+    let failed: ((how: SendFailure) => void) | undefined;
     const view = mount(
       <ConversationProvider
-        ask={(text) => asked.push(text)}
+        ask={(text, heard) => {
+          asked.push(text);
+          failed = heard;
+        }}
         turn={turn ?? undefined}
       >
         {children}
       </ConversationProvider>,
     );
-    return Object.assign(view, { asked });
+    return Object.assign(view, {
+      asked,
+      failed: (how: SendFailure) => act(() => failed?.(how)),
+    });
   }
 
   /** Presses Connect on the card, in a browser that has no other tab to show. */
@@ -595,6 +613,12 @@ describe("carrying the task on once the app is ready", () => {
     await act(() => view.client.invalidateQueries());
     await settleReactWork();
     expect(view.asked).toHaveLength(1);
+    expect(view.queryByRole("button", { name: "继续" })).toBeNull();
+    // The line broke: it may have been heard, so it says so rather than offer to say it again.
+    view.failed("unknown");
+    expect((await card(view)).textContent).toContain(
+      `Gmail 现在可以用了。${UNSURE_CARRIED_ON}`,
+    );
     expect(view.queryByRole("button", { name: "继续" })).toBeNull();
   });
 

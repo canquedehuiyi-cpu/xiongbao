@@ -239,7 +239,7 @@ class NotHeardError extends Error {
   }
 }
 /** Answered by something in front of the server, which gave up on it with the request perhaps passed on. */
-const PASSED_ON = [502, 504];
+const PASSED_ON = [502, 504, 520, 522, 524];
 
 type ChannelActivitySignature = {
   agentId: string;
@@ -1471,6 +1471,10 @@ export function ChannelChat({
       },
       onRunStartedEvent: () => {
         begun = true;
+      },
+      // Said by the server before it began the turn: a month's tasks used up, no model, another turn running.
+      onRunErrorEvent: () => {
+        refused = true;
       },
       onRunFailed: ({ error }) => {
         const { status } = error as { status?: unknown };

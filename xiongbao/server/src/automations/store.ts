@@ -47,7 +47,7 @@ import {
 import { SYSTEM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
 import { nextOccurrence, ScheduleRefusedError } from "../routines/schedule";
 import { currentTenant, runAsTenant } from "../tenant/context";
-import { writeTakenBack } from "../threads/called-off";
+import { switchedOnAgain, writeTakenBack } from "../threads/called-off";
 import {
   afterEdit,
   arrangedNow,
@@ -977,6 +977,8 @@ export function createAutomationStore(
             throw new AutomationRefusedError(END_DATE_PASSED);
           }
         }
+        // Also when it had switched itself off by then: now they say so.
+        if (!enabled) await takenBack(tx, tenant, current.id);
         if (current.enabled === enabled) return current;
         if (enabled && !reopen(current))
           throw new AutomationRefusedError(reviewNeeded(REOPEN_NEEDS_REVIEW));
@@ -998,7 +1000,8 @@ export function createAutomationStore(
         }
         if (enabled && current.accountPausedAt)
           await skipMissed(tx, current, now);
-        if (!enabled) await takenBack(tx, tenant, current.id);
+        if (enabled)
+          await switchedOnAgain(tx, tenant, `automation:${current.id}`);
         const [updated] = await tx
           .update(automations)
           .set({

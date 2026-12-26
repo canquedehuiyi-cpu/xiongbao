@@ -583,8 +583,8 @@ export function createDeviceQueue(
     since: string | Date,
     about: About,
   ): Promise<CalledOff | undefined> => {
-    const { botId: agentId, actorId, threadId, runId, by } = origin;
-    const work = { agentId, threadId, runId, by, deviceId };
+    const { botId: agentId, actorId, threadId, runId, by, decidedAt } = origin;
+    const work = { agentId, threadId, runId, by, decidedAt, deviceId };
     if (actorId === tenantId)
       return calledOff(tx, tenantId, work, since, about);
     await actAs(tx, actorId);

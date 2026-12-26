@@ -113,8 +113,10 @@ let stopFails = 0;
 let stopFailsAs: "slow" | "offline" | 502 | 403 = "slow";
 /** 页面替他说的那一句，头几次没有送到服务器。 */
 let sayFails = 0;
-/** 送出去以后断的：根本没有回话、回话开了头就断、报错却没说开始没有、已经开始了才断。 */
-type Broken = "no answer" | "cut" | "error first" | "begun";
+/** 服务器怎么不收的：直接拒绝，或者没有开始那一轮就报错（额度用完、没有模型）。 */
+let sayFailsAs: 503 | "run error" = 503;
+/** 送出去以后断的：根本没有回话、回话开了头就断、已经开始了才断。 */
+type Broken = "no answer" | "cut" | "begun";
 let sayBreaks: Broken | null = null;
 /** 这一轮跑起来以后，收件箱里有什么。 */
 let waiting: { requests: unknown[]; questions: unknown[] } | "unreadable";
@@ -225,7 +227,10 @@ beforeAll(() => {
           )
         )
           return answer(run, body);
-        if (sayFails-- > 0) return NativeResponse.json({}, { status: 503 });
+        if (sayFails-- > 0)
+          return sayFailsAs === 503
+            ? NativeResponse.json({}, { status: 503 })
+            : sse([{ type: "RUN_ERROR", message: "这个月的任务用完了" }]);
         if (sayBreaks === "no answer") throw new TypeError("Failed to fetch");
         if (sayBreaks === "cut")
           return new NativeResponse(
@@ -237,7 +242,7 @@ beforeAll(() => {
           );
         if (sayBreaks)
           return sse([
-            ...(sayBreaks === "begun" ? [{ type: "RUN_STARTED", ...run }] : []),
+            { type: "RUN_STARTED", ...run },
             { type: "RUN_ERROR", message: "连接断了" },
           ]);
         return sse([
@@ -343,6 +348,7 @@ beforeEach(() => {
   stopFails = 0;
   stopFailsAs = "slow";
   sayFails = 0;
+  sayFailsAs = 503;
   sayBreaks = null;
   replay = [];
   joined = null;
@@ -546,38 +552,40 @@ test("connected from the card after a turn that ended as turns do: the task goes
   expect(words()).toHaveLength(2);
 }, 20_000);
 
-test("the sentence never reached the server: the card does not say the employee is on it, and theirs to press again", async () => {
-  answer = (run) => {
-    replay = [
-      { type: "RUN_STARTED", ...run },
-      ...offers(),
-      { type: "RUN_FINISHED", ...run },
-    ];
-    return sse(replay);
-  };
-  sayFails = 1;
-  const view = render(page());
-  await ask(view);
-  await pressConnect(view);
-  await comesOnline();
-  await waitFor(() => expect(words()).toHaveLength(2));
-  await view.findByRole("button", { name: "继续刚才的事" });
-  expect(cardOf(view)).not.toContain("员工接着做");
-  // 没送到的那一句不留在对话里，看起来像说过了一样。
-  expect(view.queryByText(COMPUTER_BY_ITSELF)).toBeNull();
-  // 睡一下再醒，走开再回来，都不再自己说。
-  await comesOnline(false);
-  await comesOnline();
-  view.rerender(page(false));
-  view.rerender(page());
-  const go = await view.findByRole("button", { name: "继续刚才的事" });
-  await pause();
-  expect(words()).toHaveLength(2);
-  await userEvent.setup({ document }).click(go);
-  await waitFor(() => expect(words()).toHaveLength(3));
-  expect(words().at(-1)).toBe(COMPUTER_READY_MESSAGE);
-  await waitFor(() => expect(cardOf(view)).toContain("员工接着做"));
-}, 20_000);
+for (const how of [503, "run error"] as const)
+  test(`the server did not take the sentence (${how}): the card does not say the employee is on it, and theirs to press again`, async () => {
+    answer = (run) => {
+      replay = [
+        { type: "RUN_STARTED", ...run },
+        ...offers(),
+        { type: "RUN_FINISHED", ...run },
+      ];
+      return sse(replay);
+    };
+    sayFails = 1;
+    sayFailsAs = how;
+    const view = render(page());
+    await ask(view);
+    await pressConnect(view);
+    await comesOnline();
+    await waitFor(() => expect(words()).toHaveLength(2));
+    await view.findByRole("button", { name: "继续刚才的事" });
+    expect(cardOf(view)).not.toContain("员工接着做");
+    // 没送到的那一句不留在对话里，看起来像说过了一样。
+    expect(view.queryByText(COMPUTER_BY_ITSELF)).toBeNull();
+    // 睡一下再醒，走开再回来，都不再自己说。
+    await comesOnline(false);
+    await comesOnline();
+    view.rerender(page(false));
+    view.rerender(page());
+    const go = await view.findByRole("button", { name: "继续刚才的事" });
+    await pause();
+    expect(words()).toHaveLength(2);
+    await userEvent.setup({ document }).click(go);
+    await waitFor(() => expect(words()).toHaveLength(3));
+    expect(words().at(-1)).toBe(COMPUTER_READY_MESSAGE);
+    await waitFor(() => expect(cardOf(view)).toContain("员工接着做"));
+  }, 20_000);
 
 test("the connection broke after the turn had begun: it reached the server, so it is not said again", async () => {
   answer = plainTurn;
@@ -591,7 +599,7 @@ test("the connection broke after the turn had begun: it reached the server, so i
   expect(view.queryByRole("button", { name: "继续刚才的事" })).toBeNull();
 }, 20_000);
 
-for (const how of ["no answer", "cut", "error first"] as const)
+for (const how of ["no answer", "cut"] as const)
   test(`the line broke (${how}) before anything came back: the server may be at it, so the card says it does not know and nothing is said twice`, async () => {
     answer = plainTurn;
     const view = render(page());
