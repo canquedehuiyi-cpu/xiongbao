@@ -56,7 +56,6 @@ for (const way of ["registered", "okta"] as const)
         expect(holders.map((holder) => holder.id)).toEqual([
           answers[index]?.userId ?? "",
         ]);
-        if (known)
-          expect(answers[index]?.userId).toBe(made.get(who.email) ?? "");
+        if (known) expect(answers[index]?.userId).toBe(made.get(who.email));
       }
     }, 20_000);
