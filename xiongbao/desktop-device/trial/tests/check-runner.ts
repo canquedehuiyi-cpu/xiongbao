@@ -44,7 +44,7 @@ const PROXY = {
 };
 
 beforeAll(() => {
-  scratch = realpathSync(mkdtempSync(join(tmpdir(), "trial-runner-")));
+  scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "trial-runner-")));
   home = join(scratch, "trial");
   program = join(home, `${RUNNER}${EXE}`);
   dataDir = join(home, "data", "runner");

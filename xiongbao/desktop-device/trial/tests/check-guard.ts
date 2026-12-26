@@ -34,7 +34,7 @@ let installed = "";
 let work = "";
 
 beforeAll(() => {
-  scratch = realpathSync(mkdtempSync(join(tmpdir(), "trial-guard-")));
+  scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "trial-guard-")));
   home = join(scratch, "Downloads", "trial");
   roaming = join(scratch, "AppData", "Roaming");
   installed = join(roaming, "com.xiongbao.device");
@@ -111,6 +111,14 @@ describe("the runner's arguments", () => {
     expect(
       trialArgs(["--server", "http://localhost:3775"], home),
     ).toHaveProperty("message");
+  });
+
+  test("its own data directory is known by another name of it too", () => {
+    const other = join(scratch, "other-name");
+    symlinkSync(home, other, WINDOWS ? "junction" : "dir");
+    expect(
+      trialArgs(["--data-dir", join(other, "data", "runner")], home),
+    ).toEqual(["--data-dir", join(home, "data", "runner")]);
   });
 
   test("a flag the trial does not know is refused, and so is one given twice", () => {

@@ -108,8 +108,14 @@ export function trialArgs(
 
   const dataDir = join(home, "data", "runner");
   const given = passed.get("data-dir") ?? "";
-  if (!given || relative(dataDir, resolve(given)) !== "")
+  // Windows can know one folder by two names: `C:\Users\RUNNER~1` is also `C:\Users\runneradmin`.
+  if (
+    !given ||
+    (relative(dataDir, resolve(given)) !== "" &&
+      relative(realOf(dataDir), realOf(resolve(given))) !== "")
+  )
     return { message: `The trial keeps its files in ${dataDir} only.` };
+  passed.set("data-dir", dataDir);
 
   const server = passed.get("server");
   if (server !== undefined) {
