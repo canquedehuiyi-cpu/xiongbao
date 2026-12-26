@@ -1,6 +1,7 @@
 import type { Message } from "@ag-ui/client";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
+import { NOBODY_CAME, waitsAtComputer } from "../computer/nobody-came";
 import type { TurnRunner } from "../routines/runner";
 import { GROUP_RUN_PREFIX } from "./initiator";
 import type { PipelineStepRunner } from "./store";
@@ -113,6 +114,8 @@ export function createPipelineStepRunner(options: {
       return { status: "done", output: replyText };
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) {
+        if (waitsAtComputer(error.waiting))
+          return { status: "failed", error: NOBODY_CAME };
         const approvalId = approvalIdOf(error.waiting);
         // WF8: a turn waiting on a question (and only that kind of wait) says what it asked, so the
         // WakerFlow page can take the answer. A device or sign-in wait is not a question.

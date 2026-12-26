@@ -25,6 +25,7 @@ import { currentApprovalContext } from "../approvals/types";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import { isFinalSignIn, signInToolResult } from "../passwords/service";
 import type { SignInRequestRecord } from "../passwords/types";
+import { entryCardRefOf } from "../tasks/turn-cards";
 import {
   createReadLedger,
   offloadCommandResult,
@@ -310,6 +311,16 @@ function headlessComputerTools(options: {
     wait: (timeUp?: AbortSignal) => Promise<T>,
   ) => (forPerson ? forPerson(wait) : wait());
   /**
+   * The turn as it stands, for the server to carry on once the person is done, with the key of the card
+   * its entry filed when that is not the run id (a routine's, a firing's, a carried-on turn's): carried on
+   * without it, the turn files a second card for the same piece of work (审计 F04, as `approvalAction`).
+   */
+  const turnToCarryOn = () => {
+    const turn = currentApprovalContext();
+    const cardRef = turn && (turn.cardRef ?? entryCardRefOf(turn.runId));
+    return turn && cardRef ? { ...turn, cardRef } : turn;
+  };
+  /**
    * A wait that used its time with the person still not done. The turn ends as 「需要你」, and the wait is
    * written down so the server carries the turn on when they answer. One last look is taken once it is
    * on record: an answer that came in between is returned as the tool's result, unless the sweep has
@@ -329,7 +340,7 @@ function headlessComputerTools(options: {
     /** The person is not asked any more: the request is taken off their screen. */
     withdraw?: () => Promise<unknown>;
   }): Promise<Record<string, unknown>> {
-    const continuation = currentApprovalContext();
+    const continuation = turnToCarryOn();
     // Nothing to carry the turn on from: it stops, with the request open, as before.
     if (!waits || !continuation?.threadId)
       throw new HeadlessToolSuspension(input.message, input.suspension);
@@ -769,7 +780,7 @@ function headlessComputerTools(options: {
         async ({ site, reason }, context) => {
           const { toolCallId } = context;
           const signal = untilStopped(context);
-          const continuation = currentApprovalContext();
+          const continuation = turnToCarryOn();
           const owner = actor.userId ?? actor.id;
           /*
            * Waiting here needs the request as it stands and a way to hang the turn on it once the turn

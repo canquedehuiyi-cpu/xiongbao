@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "../src/computer/headless-tools";
+import { NOBODY_CAME } from "../src/computer/nobody-came";
 import type { PipelineStepRunner } from "../src/pipeline/store";
 import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
 import { frameFiring } from "../src/routines/run-turn";
@@ -124,6 +125,34 @@ test("a turn parked on an approval reports the row, and a turn parked on a reque
     status: "awaiting_action",
   });
 });
+
+/**
+ * 员工自己请本人到电脑前、去登录网站，没等到：以后本人处理了，也没有谁来告诉这一步。停着等就是一直等，后面的步骤
+ * 永远不做，所以记成没做完，写明原因，可以重试。以前 25 分钟的时限先到会记失败，工具先等满十分钟的就一直停着。
+ */
+test.each([
+  { wait: "到电脑前", waiting: { kind: "computer_handoff", waitId: "w-1" } },
+  { wait: "交密码", waiting: { kind: "computer_secret", waitId: "w-2" } },
+  {
+    wait: "登录网站",
+    waiting: { kind: "computer_sign_in", signInRequestId: "s-1" },
+  },
+  // 页面自己弹出验证、本人正占着电脑：没有记下以后要接着做。
+  { wait: "页面要验证", waiting: { kind: "computer_handoff" } },
+])(
+  "一步请本人处理（$wait ），没等到：记成没做完，不一直停着",
+  async ({ waiting }) => {
+    const runner = createPipelineStepRunner({
+      runTurn: async () => {
+        throw new HeadlessToolSuspension("请登录", waiting);
+      },
+    });
+    await expect(runner(step())).resolves.toEqual({
+      status: "failed",
+      error: NOBODY_CAME,
+    });
+  },
+);
 
 /**
  * A turn that answered nothing did not do the step.
