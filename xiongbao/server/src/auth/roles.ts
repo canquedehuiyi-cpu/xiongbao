@@ -1,7 +1,6 @@
 import { and, eq, ne, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { accounts, ssoProviders, userRoles, users } from "../db/schema";
-import { hasSomebodyElsesAddress, wasSomebodyElses } from "./former-addresses";
 
 export type XiongBaoRole = "admin" | "user";
 
@@ -227,9 +226,6 @@ export async function lockRoleAuthority(
  * A floor, not the whole answer. Somebody named here is always an administrator and cannot be
  * demoted from the admin screen, which is what makes it the way back in when the last administrator
  * demotes themselves by accident. Everybody else's role is whatever an administrator has set.
- *
- * About the address alone. Whoever has it now may have been given it after the person the list means:
- * `applyConfiguredAdmin` and the People page ask that as well (`former-addresses.ts`).
  */
 export function isConfiguredAdmin(
   email: string,
@@ -334,8 +330,7 @@ export function holdsTrustedAddress(identity: {
  * The list is honoured only for a verified address. Local sign-up does not verify email, so an
  * unverified account carrying a listed address is whoever registered it first, not the person the
  * deployment named; it starts as a user. A provider that does not report the flag is promoted by
- * `applyConfiguredAdmin` at the sign-in that follows instead. Nor for an address somebody else had here
- * before: whoever wrote the list meant them, and whoever is given the address next is somebody else.
+ * `applyConfiguredAdmin` at the sign-in that follows instead.
  *
  * Never demotes: "user" is only added when the account has no role yet, so a provisioning hook that
  * runs for somebody already here cannot take away a role the admin screen gave them.
@@ -347,11 +342,7 @@ export async function seedRole(
   emailVerified: boolean,
   initialAdminEmails: readonly string[],
 ): Promise<XiongBaoRole> {
-  if (
-    emailVerified === true &&
-    isConfiguredAdmin(email, initialAdminEmails) &&
-    !(await wasSomebodyElses(database, email, userId))
-  ) {
+  if (emailVerified === true && isConfiguredAdmin(email, initialAdminEmails)) {
     return setRole(database, userId, "admin");
   }
   await writeRole(database, userId, "user", false);
@@ -361,8 +352,7 @@ export async function seedRole(
 /**
  * Re-apply the configured floor, on every sign-in.
  *
- * Only ever promotes, and only for a trusted address the deployment names (`holdsTrustedAddress`) that
- * nobody else had here before them (`former-addresses.ts`).
+ * Only ever promotes, and only for a trusted address the deployment names (`holdsTrustedAddress`).
  * Somebody added to the list after they first signed in becomes an administrator at their next
  * sign-in, which is the trap this exists to close: the role used to be written once at account
  * creation, so editing the list did nothing at all and no screen could fix it.
@@ -389,11 +379,7 @@ export async function applyConfiguredAdmin(
   if (initialAdminEmails.length === 0) return false;
 
   const [user] = await database
-    .select({
-      email: users.email,
-      emailVerified: users.emailVerified,
-      somebodyElses: hasSomebodyElsesAddress,
-    })
+    .select({ email: users.email, emailVerified: users.emailVerified })
     .from(users)
     .where(eq(users.id, userId))
     .limit(1);
@@ -429,20 +415,6 @@ export async function applyConfiguredAdmin(
     .from(userRoles)
     .where(and(eq(userRoles.userId, userId), eq(userRoles.role, "admin")))
     .limit(1);
-
-  if (user.somebodyElses) {
-    // Said, because whoever put the address on the list will look for why it does nothing.
-    if (!already)
-      console.warn(
-        JSON.stringify({
-          type: "configured-admin-passed-over",
-          userId,
-          reason:
-            "INITIAL_ADMIN_EMAILS names this address, which was somebody else's before. Grant the role on the People page or with scripts/grant-admin.ts",
-        }),
-      );
-    return false;
-  }
 
   await setRole(database, userId, "admin");
 

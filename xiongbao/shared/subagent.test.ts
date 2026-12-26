@@ -146,7 +146,6 @@ test("a subagent is not offered the tools that belong to the conversation it cam
     "deliver_task",
     "list_follow_ups",
     "offer_check_in",
-    "offer_connect_computer",
     "request_extension",
     "schedule_follow_up",
     "show_app_access",

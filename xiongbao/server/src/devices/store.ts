@@ -12,7 +12,6 @@ import {
 import type { QuotaService } from "../quota/limits";
 import { accessNotRevoked, isAccessRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
-import { dropWaiting } from "./queue";
 
 /**
  * Devices and the pairing that admits one (ticket 016).
@@ -37,10 +36,8 @@ export type DeviceRecord = {
   platform: string | null;
   lastSeenAt: Date | null;
   online: boolean;
-  /** When this machine was last paired: how the page tells the one paired just now. */
+  /** When this machine was last paired: what orders a person's machines (`devices/selection.ts`). */
   pairedAt: Date;
-  /** The one the person's coworkers use where there is one per person ({@link computerInUse}). */
-  inUse: boolean;
   /** Who minted the pair code that admitted this machine; null for a machine paired before this was recorded. */
   pairedByUserId: string | null;
   /** The read-only folders the machine offers (story F1, stage 2): a reference and a name, no path. */
@@ -225,33 +222,8 @@ export type DeviceStore = {
     ref: string,
     trusted: boolean,
   ) => Promise<AppTrustResult>;
-  /** The person says which of their machines their coworkers use, from here on and on every server. */
-  choose: (target: { tenantId: string; deviceId: string }) => Promise<void>;
   remove: (tenantId: string, id: string) => Promise<boolean>;
 };
-
-/**
- * Which of a person's machines their coworkers use: the one they said, whether it is there or not.
- *
- * Somebody with a single machine never has to say it. In every other case nothing is assumed, and the
- * answer is none until they say: several and none of them said (paired before this was kept), or the
- * one they said is no longer theirs. Its work does not go to another by itself.
- */
-export function computerInUse<Machine extends { deviceId: string }>(
-  machines: readonly Machine[],
-  chosen: string | null | undefined,
-): Machine | undefined {
-  if (chosen) return machines.find((each) => each.deviceId === chosen);
-  return machines.length === 1 ? machines[0] : undefined;
-}
-
-/** What the person said, read from the row that keeps their preferences. */
-const CHOSEN = sql<string | null>`${users.preferences} ->> 'computer'`;
-/** Merged in Postgres, so a preference saved at the same moment is not lost. */
-const choosing = (deviceId: string) => ({
-  preferences: sql`${users.preferences} || ${{ computer: deviceId }}::jsonb`,
-  updatedAt: new Date(),
-});
 
 function mintCode(): string {
   const bytes = randomBytes(CODE_LENGTH);
@@ -330,7 +302,6 @@ export type DeviceOwner = {
 };
 
 const record = (row: {
-  inUse: boolean;
   id: string;
   deviceId: string;
   name: string;
@@ -348,7 +319,6 @@ const record = (row: {
   platform: row.platform,
   lastSeenAt: row.lastSeenAt,
   pairedAt: row.createdAt,
-  inUse: row.inUse,
   pairedByUserId: row.pairedByUserId ?? null,
   roots: reportedRoots(row.roots) ?? [],
   apps: withTrust(
@@ -453,31 +423,26 @@ export function createDeviceStore(
             });
           if (!code) return null;
           // A refusal rolls the code claim back too. Re-pairing an existing id consumes no new seat.
-          if (quota)
+          if (quota) {
             await transaction.execute(
               sql`select pg_advisory_xact_lock(hashtextextended(${`quota:${code.tenantId}`}, 0))`,
             );
-          // The person's row is held first, so of two machines paired at once one sees the other.
-          const [person] = await transaction
-            .select({ chosen: CHOSEN })
-            .from(users)
-            .where(eq(users.id, code.tenantId))
-            .for("no key update");
-          const before = await transaction
-            .select({ deviceId: registeredDevices.deviceId })
-            .from(registeredDevices)
-            .where(eq(registeredDevices.tenantId, code.tenantId));
-          if (!before.some((each) => each.deviceId === input.deviceId)) {
-            await quota?.assertCapacityWithin(
-              transaction,
-              code.tenantId,
-              "devices",
-            );
-            // Nothing asked of it before it was removed is carried out now that it is back.
-            await dropWaiting(transaction, {
-              tenantId: code.tenantId,
-              deviceId: input.deviceId,
-            });
+            const [existing] = await transaction
+              .select({ id: registeredDevices.id })
+              .from(registeredDevices)
+              .where(
+                and(
+                  eq(registeredDevices.tenantId, code.tenantId),
+                  eq(registeredDevices.deviceId, input.deviceId),
+                ),
+              )
+              .limit(1);
+            if (!existing)
+              await quota.assertCapacityWithin(
+                transaction,
+                code.tenantId,
+                "devices",
+              );
           }
           /*
            * Spent or expired codes are refused the same way and for the same reason: a code that reads
@@ -503,31 +468,13 @@ export function createDeviceStore(
                 pairedByUserId: code.mintedByUserId,
                 tokenHash: hashDeviceToken(token),
                 lastSeenAt: new Date(),
-                // When it was paired: pairing it again is told from one that was there all along.
+                // When it was paired: pairing a machine again is how its owner says "this one".
                 createdAt: new Date(),
                 updatedAt: new Date(),
               },
             })
             .returning();
-          /*
-           * The first one is the one that is used, and a second does not take its place: from here on it
-           * is written down which. Somebody who changed computers says so (`choose`).
-           */
-          const inUse =
-            computerInUse(before, person?.chosen)?.deviceId ??
-            (before.length === 0 ? input.deviceId : null);
-          if (inUse && inUse !== person?.chosen)
-            await transaction
-              .update(users)
-              .set(choosing(inUse))
-              .where(eq(users.id, code.tenantId));
-          return {
-            token,
-            device: {
-              ...device,
-              inUse: (inUse ?? person?.chosen) === input.deviceId,
-            },
-          };
+          return { token, device };
         }),
       );
       if (!claimed) return null;
@@ -541,24 +488,12 @@ export function createDeviceStore(
     async list(tenantId) {
       const rows = await runAsTenant(tenantId, () =>
         database
-          .select({ device: registeredDevices, chosen: CHOSEN })
+          .select()
           .from(registeredDevices)
-          .leftJoin(users, eq(users.id, registeredDevices.tenantId))
           .where(eq(registeredDevices.tenantId, tenantId))
           .orderBy(desc(registeredDevices.lastSeenAt)),
       );
-      const machines = rows.map((row) => row.device);
-      const used = computerInUse(machines, rows[0]?.chosen);
-      return machines.map((each) => record({ ...each, inUse: each === used }));
-    },
-
-    async choose({ tenantId, deviceId }) {
-      await runAsTenant(tenantId, () =>
-        database
-          .update(users)
-          .set(choosing(deviceId))
-          .where(eq(users.id, tenantId)),
-      );
+      return rows.map(record);
     },
 
     async tenantForCode(code) {
@@ -715,24 +650,19 @@ export function createDeviceStore(
     },
 
     async remove(tenantId, id) {
-      const removed = await runAsTenant(tenantId, () =>
-        database.transaction(async (transaction) => {
-          const [device] = await transaction
-            .delete(registeredDevices)
-            .where(
-              and(
-                eq(registeredDevices.tenantId, tenantId),
-                eq(registeredDevices.id, id),
-              ),
-            )
-            .returning({ deviceId: registeredDevices.deviceId });
-          if (device)
-            await dropWaiting(transaction, {
-              tenantId,
-              deviceId: device.deviceId,
-            });
-          return device;
-        }),
+      const [removed] = await runAsTenant(tenantId, () =>
+        database
+          .delete(registeredDevices)
+          .where(
+            and(
+              eq(registeredDevices.tenantId, tenantId),
+              eq(registeredDevices.id, id),
+            ),
+          )
+          .returning({
+            id: registeredDevices.id,
+            deviceId: registeredDevices.deviceId,
+          }),
       );
       if (removed) revoke({ tenantId, deviceId: removed.deviceId });
       return Boolean(removed);

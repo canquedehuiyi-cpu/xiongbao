@@ -61,8 +61,7 @@ const list = (value: string) =>
 function TeamBotsPage() {
   const data = useQuery(teamBotsQueryOptions());
   const me = useQuery(currentUserQueryOptions()).data;
-  const queryClient = useQueryClient();
-  const clear = useMutation(clearTeamBotConsentsMutationOptions(queryClient));
+  const clear = useMutation(clearTeamBotConsentsMutationOptions());
   const bots = data.data?.teamBots ?? [];
   const isAdmin = me?.role === "admin";
   /*
@@ -179,7 +178,7 @@ function TeamBotsPage() {
                 {clear.isSuccess ? (
                   <span role="status">已清除。团队 Bot 会重新问你。</span>
                 ) : (
-                  "你给过的允许一直有效。清除后，它会重新问你。"
+                  "你点过的允许和拒绝，团队 Bot 会记住。"
                 )}
               </span>
               <Button

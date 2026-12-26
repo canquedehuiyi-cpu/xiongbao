@@ -27,7 +27,6 @@ import userEvent from "@testing-library/user-event";
 import { DesktopWordsSection } from "@/components/approvals/team-settings";
 import { queryClient as appQueryClient } from "@/query-client";
 import {
-  ENTERPRISE,
   OfflineWebSocket,
   renderAt,
   SERVER_CAPABILITIES,
@@ -365,28 +364,6 @@ describe("团队管理", () => {
       const row = within(section).getByRole("link", { name: /成员/ });
       expect(row.getAttribute("href")).toBe("/settings/team/people");
       expect(row.textContent).toContain("6 位成员");
-    },
-    TEST_MS,
-  );
-
-  test(
-    "登录：开了 SCIM 却没写目录的人用哪个公司登录，就提醒；写了就不提醒",
-    async () => {
-      for (const signInProvider of [undefined, "okta"]) {
-        const { container } = await renderAt("/settings/team", "team-admin", {
-          reads: {
-            "/api/admin/enterprise": {
-              ...ENTERPRISE,
-              scim: { ...ENTERPRISE.scim, configured: true, signInProvider },
-            },
-          },
-        });
-        const text = container.querySelector("section#sign-in")?.textContent;
-        expect(text).toContain("已开启");
-        expect(text?.includes("SCIM_SIGN_IN_PROVIDER")).toBe(!signInProvider);
-        cleanup();
-        appQueryClient.clear();
-      }
     },
     TEST_MS,
   );

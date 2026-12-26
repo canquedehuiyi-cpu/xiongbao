@@ -1,15 +1,10 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { cleanup, render, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MyDevices } from "@/components/settings/my-devices";
-import { authKeys } from "@/lib/auth/queries";
-import { deploymentKeys } from "@/lib/deployment/queries";
 import { deviceKeys, type RegisteredDevice } from "@/lib/devices/queries";
-import { quotaKeys } from "@/lib/quota/queries";
 
 /**
  * Ticket 016 acceptance, at the screen where a person actually decides it: pairing a machine has to
@@ -47,15 +42,11 @@ const laptop: RegisteredDevice = {
   online: false,
 };
 
-function draw(
-  devices: RegisteredDevice[],
-  employeesRunOn?: "cloud" | "device",
-) {
+function draw(devices: RegisteredDevice[]) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
-  queryClient.setQueryData(deviceKeys.list(), [...devices]);
-  queryClient.setQueryData(deploymentKeys.capabilities(), { employeesRunOn });
+  queryClient.setQueryData(deviceKeys.list(), devices);
 
   globalThis.fetch = (async (
     path: Parameters<typeof fetch>[0],
@@ -93,7 +84,6 @@ function draw(
   }) as typeof fetch;
 
   return {
-    queryClient,
     view: render(
       <QueryClientProvider client={queryClient}>
         <MyDevices />
@@ -106,81 +96,9 @@ test("the list says which machines are here now", async () => {
   const { view } = draw([studio, laptop]);
 
   expect(await view.findByText("Studio desktop")).toBeTruthy();
-  expect(view.getByText("已连接")).toBeTruthy();
+  expect(view.getByText("在线")).toBeTruthy();
   // An absent machine is said to be absent, with the last moment it was seen — not left blank.
   expect(view.getByText(/最后在线 /)).toBeTruthy();
-});
-
-/** 收起来的 `<details>` 之外，人一眼看得到的字。 */
-function visibleText(root: HTMLElement): string {
-  const copy = root.cloneNode(true) as HTMLElement;
-  for (const details of copy.querySelectorAll("details:not([open])"))
-    for (const child of [...details.children])
-      if (child.tagName !== "SUMMARY") child.remove();
-  return copy.textContent ?? "";
-}
-
-test("a connected computer comes first: that it is connected, what it is for and what is missing; pairing another is the smaller step", async () => {
-  const { view } = draw(
-    [
-      {
-        ...studio,
-        roots: [
-          { ref: "root_a", name: "合同", mode: "read" },
-          { ref: "root_b", name: "报表", mode: "write" },
-        ],
-      },
-      laptop,
-    ],
-    "cloud",
-  );
-  await view.findByText("Studio desktop");
-  const text = visibleText(view.container);
-  expect(text).toContain("已连接");
-  expect(text).toContain("· Windows");
-  expect(text).toContain("员工现在可以");
-  expect(text).toContain("每个任务都先请你当场允许");
-  expect(text).toContain("合同（只能读）、报表（可以改）");
-  // The one that is away says how it comes back, and what it is for once it does.
-  expect(text).toContain("不在线，最后在线");
-  expect(text).toContain(
-    "通常会自动连上。一直连不上，就在那台电脑上重新连接一次。",
-  );
-  expect(text).toContain("连上以后，员工可以");
-  // It shares no folder, and says so once: the other one has two.
-  expect(view.getAllByText("还缺什么")).toHaveLength(1);
-  // The devices are read before the button that adds another.
-  const add = view.getByRole("button", { name: "配对另一台电脑" });
-  expect(
-    view.getByText("Studio desktop").compareDocumentPosition(add) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
-  // Nothing about how it connects before somebody opens 技术细节.
-  for (const technical of ["端口", "网络地址转换", "win32", "studio-1"])
-    expect(text).not.toContain(technical);
-  expect(view.getAllByText("技术细节")).toHaveLength(2);
-  expect(view.container.textContent).toContain("不开放任何端口");
-});
-
-test("with no computer the page says chatting needs none, and does not say so where employees run on one", async () => {
-  const cloud = draw([], "cloud");
-  expect(
-    await cloud.view.findByText("还没有连接电脑，不影响聊天。"),
-  ).toBeTruthy();
-  cleanup();
-  const onDevice = draw([], "device");
-  expect(
-    await onDevice.view.findByText(/要员工动手做事时再连接一台/),
-  ).toBeTruthy();
-  expect(onDevice.view.container.textContent).not.toContain("不影响聊天");
-});
-
-test("what is uncertain stays in the open, with the way to settle it", async () => {
-  const { view } = draw([{ ...studio, uncertain: 2 }], "cloud");
-  await view.findByText("Studio desktop");
-  const text = visibleText(view.container);
-  expect(text).toContain("2 项结果不明，已暂停自动执行");
-  expect(text).toContain("核查并恢复");
 });
 
 test("a device with apps shows 本机应用：Excel、Blender, and one without shows none", async () => {
@@ -267,7 +185,7 @@ test("pairing mints a code and shows the desktop app's two fields, with the comm
 
   await userEvent
     .setup({ document: view.baseElement.ownerDocument })
-    .click(await view.findByRole("button", { name: "配对一台电脑" }));
+    .click(await view.findByRole("button", { name: /配对一台设备/ }));
 
   await waitFor(() =>
     expect(calls.some((c) => c.path.includes("/api/devices/pair"))).toBeTrue(),
@@ -282,282 +200,34 @@ test("pairing mints a code and shows the desktop app's two fields, with the comm
   expect(command.textContent).toContain("--server");
 });
 
-test("the pairing card says by itself that the computer connected, for a new one and for one paired again", async () => {
-  for (const [before, after, name] of [
-    [[], [studio], "Studio desktop"],
-    [
-      [{ ...studio, pairedAt: "2026-12-01T00:00:00.000Z" }],
-      [{ ...studio, pairedAt: "2026-12-26T00:00:00.000Z" }],
-      "Studio desktop",
-    ],
-  ] as const) {
-    const { view, queryClient } = draw([...before]);
-    await userEvent
-      .setup({ document: view.baseElement.ownerDocument })
-      .click(await view.findByRole("button", { name: /^配对.*电脑$/ }));
-    expect(await view.findByText("K7M2QP4R")).toBeTruthy();
-    expect(view.queryByText(/已经连接，可以用了/)).toBeNull();
-    queryClient.setQueryData(deviceKeys.list(), [...after]);
-    expect(
-      await view.findByText(`「${name}」已经连接，可以用了。`),
-    ).toBeTruthy();
-    // The code is spent, so it is gone from the screen.
-    expect(view.queryByText("K7M2QP4R")).toBeNull();
-    cleanup();
-  }
-});
-
 test("pairing names the desktop app by its window title, with the space between product and 设备端", async () => {
   const { view } = draw([]);
 
   await userEvent
     .setup({ document: view.baseElement.ownerDocument })
-    .click(await view.findByRole("button", { name: "配对一台电脑" }));
+    .click(await view.findByRole("button", { name: /配对一台设备/ }));
 
   // The desktop app's window is titled 「熊宝数字员工 设备端」 (tauri.conf.json productName); a person
   // looks for that exact title, so the sentence must not run the two words together.
-  const step = await view.findByText(/还没有安装/);
-  expect(step.textContent).toContain("打开「熊宝数字员工 设备端」");
+  const sentence = await view.findByText(/里填写下面两项/);
+  expect(sentence.textContent).toContain("「熊宝数字员工 设备端」");
 });
 
-test("pairing says the steps on the other computer in order: install or open, unfold 用配对码连接, then the two values", async () => {
-  const { queryClient, view } = draw([]);
-  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
-  await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
-  const steps = () =>
-    view.getAllByRole("listitem").map((item) => item.textContent ?? "");
-  await view.findByText("K7M2QP4R");
-  expect(steps()).toHaveLength(3);
-  expect(steps()[0]).toContain("找管理员要安装包，装好再打开。");
-  expect(steps()[1]).toContain("点开「用配对码连接」。");
-  expect(steps()[2]).toContain("填上下面两项，点「配对」。");
-  expect(view.queryByRole("link", { name: "下载安装包" })).toBeNull();
-  // Only an administrator can do something about there being no link.
-  expect(view.container.textContent).not.toContain("DEVICE_DOWNLOAD_URL");
-  act(() => {
-    queryClient.setQueryData(authKeys.currentUser(), { role: "admin" });
-  });
-  await view.findByText(/XIONGBAO_DEVICE_DOWNLOAD_URL/);
+test("removing a device is a delete against that device alone", async () => {
+  const { view } = draw([studio, laptop]);
 
-  // The operator said where the app is: the same step leads there, for everybody.
-  act(() => {
-    queryClient.setQueryData(deploymentKeys.capabilities(), {
-      deviceDownloadUrl: "https://files.example.com/device",
-    });
-  });
-  const link = await view.findByRole("link", { name: "下载安装包" });
-  expect(link.getAttribute("href")).toBe("https://files.example.com/device");
-  expect(steps()[0]).not.toContain("找管理员");
-  expect(view.container.textContent).not.toContain("DEVICE_DOWNLOAD_URL");
-});
-
-test("the words for the steps are the ones on the desktop app's own screen", () => {
-  const client = readFileSync(
-    join(import.meta.dir, "../../desktop-device/ui/index.html"),
-    "utf8",
-  );
-  expect(client).toContain("<summary>用配对码连接</summary>");
-  expect(client).toContain('<button type="submit">配对</button>');
-  expect(client).toContain("更换服务器</button>");
-  expect(client).toContain("<summary>高级</summary>");
-});
-
-test("removing a device asks first, and is then a delete against that device alone", async () => {
-  const { view } = draw([studio, { ...laptop, queued: 3 }]);
-  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
-  const deletes = () => calls.filter((call) => call.method === "DELETE");
-  const remove = await view.findByRole("button", {
-    name: "移除 Travel laptop",
-  });
-
-  // A double click opens the question and answers nothing: the question is not drawn under the cursor.
-  await user.dblClick(remove);
-  const asking = view.getByRole("group", { name: "移除「Travel laptop」" });
-  expect(asking.textContent).toContain(
-    "有 3 项操作在等它上线，移除后作废，不再执行。",
-  );
-  expect(asking.textContent).not.toContain("它现在连着");
-  await user.click(view.getByRole("button", { name: "取消" }));
-  expect(view.queryByRole("group", { name: /^移除/ })).toBeNull();
-  // By keyboard: Enter opens it, and one more by habit takes it back, with the focus where it was.
-  remove.focus();
-  await user.keyboard("{Enter}");
-  expect(view.getByRole("group", { name: /^移除/ })).toBeTruthy();
-  await user.keyboard("{Enter}");
-  expect(view.queryByRole("group", { name: /^移除/ })).toBeNull();
-  expect(document.activeElement).toBe(remove);
-  expect(deletes()).toEqual([]);
-
-  await user.click(remove);
-  await user.click(view.getByRole("button", { name: "确认移除" }));
-  await waitFor(() =>
-    expect(deletes().map((call) => call.path)).toEqual([
-      "/api/devices/device-2",
-    ]),
-  );
-});
-
-test("removing a connected computer says what stops halfway, and which one this is", async () => {
-  inTheClient("studio-1");
-  try {
-    const { view } = draw([{ ...studio, queued: 1, uncertain: 2 }]);
-    await userEvent
-      .setup({ document: view.baseElement.ownerDocument })
-      .click(await view.findByRole("button", { name: "移除 Studio desktop" }));
-    const text =
-      view.getByRole("group", { name: "移除「Studio desktop」" }).textContent ??
-      "";
-    expect(text).toContain("这就是你正在用的这台电脑。");
-    expect(text).toContain("移除后马上断开");
-    expect(text).toContain("有 1 项操作还没做完，没开始的会作废，不再执行。");
-    expect(text).toContain("有 2 项操作结果不明，还没核查。");
-    expect(text).toContain("那台电脑上的文件不受影响。");
-    expect(calls.some((call) => call.method === "DELETE")).toBe(false);
-  } finally {
-    delete window.xiongbaoDevice;
-  }
-});
-
-test("this very computer, not getting through, can be connected again from its own card", async () => {
-  inTheClient("studio-1");
-  const originalOpen = window.open;
-  const opened: string[] = [];
-  window.open = ((url: string) => {
-    opened.push(url);
-    return null;
-  }) as typeof window.open;
-  try {
-    const { view } = draw([{ ...studio, online: false }]);
-    await userEvent
-      .setup({ document: view.baseElement.ownerDocument })
-      .click(await view.findByRole("button", { name: "重新连接这台电脑" }));
-    expect(opened).toEqual(["/__xiongbao-device/connect"]);
-    expect(view.queryByText(/这台电脑还没有连接/)).toBeNull();
-  } finally {
-    window.open = originalOpen;
-    delete window.xiongbaoDevice;
-  }
-});
-
-test("with two connected, the page says which one employees use and moves them on one press", async () => {
-  const both = [
-    { ...studio, inUse: true },
-    { ...laptop, online: true, inUse: false },
-  ];
-  const { view } = draw(both);
-  await view.findByText("Travel laptop");
-  const card = (id: string) =>
-    view.container.querySelector(`[data-device="${id}"]`)?.textContent;
-  expect(card("device-1")).toContain("员工用的是这台");
-  expect(card("device-2")).not.toContain("员工用的是这台");
-  expect(
-    view.queryByRole("button", { name: "让员工改用 Studio desktop" }),
-  ).toBeNull();
   await userEvent
     .setup({ document: view.baseElement.ownerDocument })
-    .click(view.getByRole("button", { name: "让员工改用 Travel laptop" }));
+    .click(await view.findByRole("button", { name: "移除 Travel laptop" }));
+
   await waitFor(() =>
     expect(
-      calls.filter((call) => call.method === "POST").map((call) => call.path),
-    ).toEqual(["/api/devices/device-2/use"]),
+      calls.some(
+        (c) =>
+          c.method === "DELETE" && c.path.endsWith("/api/devices/device-2"),
+      ),
+    ).toBeTrue(),
   );
-});
-
-test("one computer needs no word about which, and one that is off cannot be switched to", async () => {
-  const { view } = draw([{ ...studio, inUse: true }]);
-  await view.findByText("Studio desktop");
-  expect(view.container.textContent).not.toContain("员工用的是这台");
-  cleanup();
-  const two = draw([
-    { ...studio, inUse: true },
-    { ...laptop, online: false, inUse: false },
-  ]);
-  await two.view.findByText("Travel laptop");
-  expect(two.view.queryByRole("button", { name: /^让员工改用/ })).toBeNull();
-});
-
-test("none said to be the one: the page says so first, and one press says it", async () => {
-  const none = [
-    { ...studio, inUse: false },
-    { ...laptop, inUse: false },
-  ];
-  const { view } = draw(none);
-  await view.findByText(/还没有选员工用哪一台电脑/);
-  expect(view.container.textContent).toContain("会先停下来问你");
-  // The one that is off waits; nothing is said to be 「改」, as there is nothing to change from.
-  expect(view.queryByRole("button", { name: /Travel laptop.*用|改用/ })).toBe(
-    null,
-  );
-  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
-  const use = view.getByRole("button", { name: "让员工用 Studio desktop" });
-  // What the server answers from here on.
-  none[0] = { ...studio, inUse: true };
-  await user.click(use);
-  await waitFor(() =>
-    expect(
-      calls.filter((call) => call.method === "POST").map((call) => call.path),
-    ).toEqual(["/api/devices/device-1/use"]),
-  );
-  await waitFor(() =>
-    expect(view.queryByText(/还没有选员工用哪一台电脑/)).toBeNull(),
-  );
-  // An older server, and one where every task picks its own, say nothing about it.
-  cleanup();
-  const silent = draw([studio, laptop]);
-  await silent.view.findByText("Travel laptop");
-  expect(silent.view.queryByText(/还没有选员工用哪一台电脑/)).toBeNull();
-});
-
-test("a second computer paired from here does not take the work: the card says which one is used and how to change it", async () => {
-  const { view, queryClient } = draw([{ ...studio, inUse: true }]);
-  await userEvent
-    .setup({ document: view.baseElement.ownerDocument })
-    .click(await view.findByRole("button", { name: "配对另一台电脑" }));
-  await view.findByText("K7M2QP4R");
-  queryClient.setQueryData(deviceKeys.list(), [
-    { ...studio, inUse: true },
-    { ...laptop, online: true, inUse: false },
-  ]);
-  const said = (await view.findByText(/「Travel laptop」已经连接。/)).closest(
-    '[role="status"]',
-  );
-  expect(said?.textContent).toContain(
-    "员工用的还是「Studio desktop」，不会自己换。要换成新连接的，在上面点「改用这台」。",
-  );
-  expect(said?.textContent).not.toContain("可以用了");
-});
-
-test("removing the one employees use says that no other takes its place by itself", async () => {
-  const { view } = draw([
-    { ...studio, inUse: true },
-    { ...laptop, inUse: false },
-  ]);
-  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
-  await user.click(
-    await view.findByRole("button", { name: "移除 Studio desktop" }),
-  );
-  const asking = () => view.getByRole("group", { name: /^移除/ }).textContent;
-  expect(asking()).toContain("移除后不会自己换到别的电脑");
-  await user.click(view.getByRole("button", { name: "取消" }));
-  await user.click(view.getByRole("button", { name: "移除 Travel laptop" }));
-  expect(asking()).not.toContain("员工用的是这台");
-});
-
-test("computers of one name are told apart, and one of its own name needs no number", async () => {
-  const twin = {
-    ...laptop,
-    id: "device-3",
-    deviceId: "laptop-00c4d2",
-    name: studio.name,
-    pairedAt: "2024-03-02T04:00:00.000Z",
-  };
-  const { view } = draw([studio, twin, laptop]);
-  await view.findByText("Travel laptop");
-  const line = (id: string) =>
-    view.container.querySelector(`[data-device="${id}"] h3 + p`)?.textContent;
-  expect(line("device-1")).toBe("已连接· Windows· 编号尾号 udio-1");
-  expect(line("device-3")).toContain("· 2024年3月2日配对· 编号尾号 00c4d2");
-  expect(line("device-2")).not.toContain("编号");
 });
 
 test("a refusal from the server is said on the screen in its own words", async () => {
@@ -573,7 +243,7 @@ test("a refusal from the server is said on the screen in its own words", async (
 
   await userEvent
     .setup({ document: view.baseElement.ownerDocument })
-    .click(await view.findByRole("button", { name: "配对一台电脑" }));
+    .click(await view.findByRole("button", { name: /配对一台设备/ }));
 
   // The server's sentence rather than a generic one: "pairing is switched off" is the answer, and a
   // fallback would send the person looking for a bug that is not there.
@@ -670,99 +340,4 @@ test("a rejected review keeps the paused receipt visible and displays the server
   expect(await view.findByRole("alert")).toBeTruthy();
   expect(view.getByText(/Refresh its receipt/)).toBeTruthy();
   expect(view.getByText(/项结果不明，已暂停/)).toBeTruthy();
-});
-
-/** 设备端写在它自己窗口里那一页上的话（`desktop-device/src-tauri/src/workspace.rs` 的 `page_note`）。 */
-function inTheClient(deviceId: string | null) {
-  window.xiongbaoDevice = Object.freeze({ version: "0.2.29", deviceId });
-  window.dispatchEvent(new Event("xiongbao-device"));
-}
-
-test("inside the desktop client, the computer in front of the person is connected with one button and no code", async () => {
-  inTheClient(null);
-  const originalOpen = window.open;
-  const opened: string[] = [];
-  window.open = ((url: string) => {
-    opened.push(url);
-    return null;
-  }) as typeof window.open;
-  try {
-    const { queryClient, view } = draw([]);
-    await userEvent
-      .setup({ document })
-      .click(await view.findByRole("button", { name: "连接这台电脑" }));
-    expect(opened).toEqual(["/__xiongbao-device/connect"]);
-    // Pairing another computer stays, as the smaller step; no code was minted for this one.
-    expect(view.getByRole("button", { name: "配对另一台电脑" })).toBeTruthy();
-    expect(calls.some((call) => call.method === "POST")).toBe(false);
-    // The client says who this computer is once it is paired, and the list has it by then.
-    act(() => {
-      queryClient.setQueryData(deviceKeys.list(), [studio, laptop]);
-      inTheClient("studio-1");
-    });
-    await view.findByText("· 就是这台电脑");
-    expect(view.queryByRole("button", { name: "连接这台电脑" })).toBeNull();
-  } finally {
-    window.open = originalOpen;
-    delete window.xiongbaoDevice;
-  }
-});
-
-test("with the plan's seats full it says to remove one first, instead of buttons that would be refused", async () => {
-  const seats = (devices: number) => ({
-    plan: { id: "free", name: "Free" },
-    limits: { devices },
-  });
-  window.xiongbaoDevice = { version: "0.2.29", deviceId: null };
-  try {
-    const { queryClient, view } = draw([laptop], "cloud");
-    // The read this screen makes of itself has answered (with nothing) before the plan is set.
-    await waitFor(() =>
-      expect(queryClient.getQueryData(quotaKeys.usage())).toBeDefined(),
-    );
-    act(() => {
-      queryClient.setQueryData(quotaKeys.usage(), seats(1));
-    });
-    await view.findByText(/你的套餐最多连接 1 台电脑，不在线的也算。/);
-    expect(
-      view.getByText("先移除下面一台不再用的电脑，再连接这一台。"),
-    ).toBeTruthy();
-    expect(view.queryByRole("button", { name: "连接这台电脑" })).toBeNull();
-    expect(view.queryByRole("button", { name: /^配对/ })).toBeNull();
-    expect(
-      view.getByRole("button", { name: "移除 Travel laptop" }),
-    ).toBeTruthy();
-    // 还有空位，或者移除了一台，就和平时一样。
-    act(() => {
-      queryClient.setQueryData(quotaKeys.usage(), seats(3));
-    });
-    await view.findByRole("button", { name: "连接这台电脑" });
-    expect(view.getByRole("button", { name: "配对另一台电脑" })).toBeTruthy();
-    expect(view.container.textContent).not.toContain("套餐");
-  } finally {
-    delete window.xiongbaoDevice;
-  }
-});
-
-test("a computer removed here, or paired to another account, can be connected again", async () => {
-  inTheClient("gone-3");
-  try {
-    const { view } = draw([laptop]);
-    expect(await view.findByText("这台电脑还没有连接")).toBeTruthy();
-  } finally {
-    delete window.xiongbaoDevice;
-  }
-});
-
-test("anything else calling itself the client is not believed", async () => {
-  for (const said of [null, "0.2.29", {}, { version: 3 }]) {
-    window.xiongbaoDevice = said;
-    const { view } = draw([]);
-    expect(
-      await view.findByRole("button", { name: "配对一台电脑" }),
-    ).toBeTruthy();
-    expect(view.queryByRole("button", { name: "连接这台电脑" })).toBeNull();
-    cleanup();
-  }
-  delete window.xiongbaoDevice;
 });

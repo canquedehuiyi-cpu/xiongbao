@@ -6,7 +6,6 @@ import { expect, test } from "bun:test";
 import {
   describeState,
   forgetServer,
-  forgetWarning,
   normalizeServer,
   screenFor,
   submitPairing,
@@ -31,16 +30,10 @@ test("a filled-in form is tidied and passed on", () => {
 });
 
 test("each field says what is wrong with it, in Chinese", () => {
-  expect(validatePairing({ ...form, server: "ftp://bot.example.com" })).toEqual(
-    {
-      ok: false,
-      field: "server",
-      error: "服务器地址需要以 https:// 或 http:// 开头。",
-    },
-  );
-  expect(validatePairing({ ...form, server: " " })).toMatchObject({
+  expect(validatePairing({ ...form, server: "bot.example.com" })).toEqual({
+    ok: false,
     field: "server",
-    error: "请输入服务器地址。",
+    error: "服务器地址需要以 https:// 或 http:// 开头。",
   });
   expect(validatePairing({ ...form, code: "   " })).toMatchObject({
     ok: false,
@@ -62,39 +55,6 @@ test("server addresses match the runner's own rule", () => {
   });
   expect(normalizeServer("https://").error).toBe("服务器地址不完整。");
   expect(normalizeServer("ftp://x").error).toBeDefined();
-});
-
-test("an address may be typed without its scheme, as the shell completes it (sidecar.rs)", () => {
-  expect(normalizeServer("bot.example.com").server).toBe(
-    "https://bot.example.com",
-  );
-  expect(normalizeServer("bot.example.com:8443/").server).toBe(
-    "https://bot.example.com:8443",
-  );
-  expect(normalizeServer("localhost:4780").server).toBe(
-    "http://localhost:4780",
-  );
-  expect(normalizeServer("127.0.0.1:4780").server).toBe(
-    "http://127.0.0.1:4780",
-  );
-  expect(normalizeServer("localhost.example.com").server).toBe(
-    "https://localhost.example.com",
-  );
-});
-
-test("what people copy from the browser is a page on the server: only the server counts (sidecar.rs does the same)", () => {
-  for (const typed of [
-    "https://bot.example.com/sign",
-    "bot.example.com/sign?invited=1#invitation=abc",
-    "https://bot.example.com/sign?invited=1#invitation=a/b",
-    "https://bot.example.com?next=/x",
-    "https://bot.example.com#top",
-  ])
-    expect(normalizeServer(typed).server).toBe("https://bot.example.com");
-  expect(normalizeServer("http://10.0.0.5:3000/channel/1").server).toBe(
-    "http://10.0.0.5:3000",
-  );
-  expect(normalizeServer("https:///sign").error).toBe("服务器地址不完整。");
 });
 
 test("submitting checks first and never calls the shell with a bad form", async () => {
@@ -125,45 +85,17 @@ test("a refusal from the shell is shown as it was given", async () => {
   );
 });
 
-test("the window asks for a sign-in first, then offers to connect this computer, then shows the status", () => {
-  const server = "https://bot.example.com";
-  const unpaired = { state: "unpaired" };
-  expect(screenFor({ paired: false, server: null, state: unpaired })).toBe(
-    "start",
+test("the window shows the form until a pairing works, then the status", () => {
+  expect(screenFor({ paired: false, state: { state: "unpaired" } })).toBe(
+    "form",
   );
-  // Signed in to a server without pairing: chatting works, connecting is offered.
-  expect(screenFor({ paired: false, server, state: unpaired })).toBe("connect");
-  expect(
-    screenFor({ paired: false, server, state: { state: "pairing" } }),
-  ).toBe("pairing");
-  // A refused pairing goes back to where it was tried.
-  expect(screenFor({ paired: false, server, state: { state: "failed" } })).toBe(
-    "connect",
-  );
-  expect(
-    screenFor({ paired: false, server: null, state: { state: "failed" } }),
-  ).toBe("start");
-  expect(screenFor({ paired: true, server, state: { state: "offline" } })).toBe(
-    "status",
-  );
-});
-
-test("a computer paired before can be connected again when the workspace page asks, and only then", () => {
-  const view = {
-    paired: true,
-    server: "https://bot.example.com",
-    state: { state: "offline" },
-  };
-  expect(screenFor(view)).toBe("status");
-  expect(screenFor(view, true)).toBe("connect");
-  expect(screenFor({ ...view, state: { state: "pairing" } }, true)).toBe(
+  expect(screenFor({ paired: false, state: { state: "pairing" } })).toBe(
     "pairing",
   );
-});
-
-test("changing the server says what is lost, and nothing about a device record there never was", () => {
-  expect(forgetWarning(true)).toContain("「设置 › 电脑与设备」里手动移除");
-  expect(forgetWarning(false)).not.toContain("设备");
+  expect(screenFor({ paired: false, state: { state: "failed" } })).toBe("form");
+  expect(screenFor({ paired: true, state: { state: "offline" } })).toBe(
+    "status",
+  );
 });
 
 test("every state the shell reports has words, matching the tray's", () => {

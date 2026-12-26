@@ -397,7 +397,7 @@ test("device not paired by me shows 这台电脑还没认主人…", async () =>
   const { screen } = draw("/bots?source=computer");
 
   expect(
-    await screen.findByText(/这台电脑还没认主人，在那台电脑的桌面端重新连接一次即可认领/),
+    await screen.findByText(/这台电脑还没认主人，在桌面端重新登录一次即可认领/),
   ).toBeTruthy();
   expect(screen.queryAllByRole("button", { name: /招进来/ })).toEqual([]);
   expect(discoveries()).toEqual([]);

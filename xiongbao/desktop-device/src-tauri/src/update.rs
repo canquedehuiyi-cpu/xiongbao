@@ -62,16 +62,6 @@ pub enum Channel {
     Beta,
 }
 
-/// reqwest is built without a crypto provider of its own; the updater plugin installs this same one
-/// when it checks. Asked for before every client this app makes.
-pub fn use_the_ring_provider() {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        // The plugin's own provider, deprecated only for lacking post-quantum key exchange.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-}
-
 /// `plugins.xiongbao-device-update`, as the release workflow writes it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]

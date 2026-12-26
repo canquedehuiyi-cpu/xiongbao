@@ -15,7 +15,6 @@ import {
   PageShell,
 } from "@/components/layout/page-shell";
 import { StaggerItem } from "@/components/layout/stagger";
-import { DirectoryClaimsSection } from "@/components/people/directory-claims-section";
 import { InvitationsSection } from "@/components/people/invitations-section";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -120,10 +119,9 @@ function PeoplePage() {
       description="所有登录过的人。管理员能打开团队管理，其他人只和员工对话。"
       title="成员"
     >
-      <DirectoryClaimsSection />
       <InvitationsSection />
       <PageSection
-        description="列在 INITIAL_ADMIN_EMAILS 里的地址无论这里怎么显示都是管理员，所以不能在这里修改。地址以前是别人的，不算在内。"
+        description="列在 INITIAL_ADMIN_EMAILS 里的地址无论这里怎么显示都是管理员，所以不能在这里修改。"
         title="有哪些人"
       >
         {failure ? (

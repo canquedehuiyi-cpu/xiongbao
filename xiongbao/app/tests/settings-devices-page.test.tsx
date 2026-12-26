@@ -142,36 +142,9 @@ describe("团队版管理员有「团队的电脑」「网络」「闲置电脑�
   }
 
   test(
-    "团队的三节默认收着，共用一台电脑的风险提示留在外面；带锚点来就自己展开",
-    async () => {
-      const folded = (container: HTMLElement, id: string) =>
-        container.querySelector(`section#${id}`)?.closest("[hidden]") !== null;
-      const { container } = await renderAt("/settings/devices", "team-admin");
-      for (const id of ["team-computers", "network", "idle"])
-        expect({ id, folded: folded(container, id) }).toEqual({
-          id,
-          folded: true,
-        });
-      expect(folded(container, "my-devices")).toBe(false);
-      const notice = await within(container).findByText(
-        /一位员工运行的命令能读到别人的文件。展开可以看怎么分开/,
-      );
-      expect(notice.closest("[hidden]")).toBeNull();
-      cleanup();
-      queryClient.clear();
-      const linked = await renderAt("/settings/devices#network", "team-admin");
-      expect(folded(linked.container, "network")).toBe(false);
-    },
-    TEST_MS,
-  );
-
-  test(
     "团队的电脑：这个部署里的电脑（停止、重置、出口）和每位员工的文件夹",
     async () => {
-      const { container } = await renderAt(
-        "/settings/devices#team-computers",
-        "team-admin",
-      );
+      const { container } = await renderAt("/settings/devices", "team-admin");
       const team = container.querySelector("#team-computers") as HTMLElement;
       await within(team).findByText("dev@xiongbao.local · 数据分析员");
       const text = team.textContent ?? "";
@@ -197,10 +170,7 @@ describe("团队版管理员有「团队的电脑」「网络」「闲置电脑�
   test(
     "网络：组织一行带 network.policy.organization，每个分组一行不带键，可以添加分组策略",
     async () => {
-      const { container } = await renderAt(
-        "/settings/devices#network",
-        "team-admin",
-      );
+      const { container } = await renderAt("/settings/devices", "team-admin");
       const network = container.querySelector("#network") as HTMLElement;
       const organization = await within(network).findByRole("button", {
         name: /组织/,
@@ -225,10 +195,7 @@ describe("团队版管理员有「团队的电脑」「网络」「闲置电脑�
   test(
     "闲置电脑：停掉闲置电脑一行带 enterprise.inactiveComputerDays，另有立即停掉",
     async () => {
-      const { container } = await renderAt(
-        "/settings/devices#idle",
-        "team-admin",
-      );
+      const { container } = await renderAt("/settings/devices", "team-admin");
       const idle = container.querySelector("#idle") as HTMLElement;
       const row = await within(idle).findByRole("button", {
         name: /^停掉闲置电脑/,
@@ -336,7 +303,7 @@ test(
 );
 
 describe("页面描述说得出这个人在这页能做什么", () => {
-  const OWN = "看哪些电脑已经连接，员工能用它们做什么。";
+  const OWN = "配对你自己的电脑，让员工在上面替你干活。";
   const ADMIN = `${OWN}作为管理员，你还可以管理团队的电脑、员工的电脑能连到哪里，以及闲置多久后停掉。`;
   const EXPECTED: Record<AudienceName, string> = {
     "team-admin": ADMIN,

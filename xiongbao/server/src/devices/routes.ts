@@ -41,18 +41,13 @@ export function createDeviceRoutes(
   },
   /** Where a change to which local apps' read-only claims count is written down. */
   audit?: AuditStore,
-  /** Whether a person's coworkers all use one machine of theirs; otherwise every task has its own. */
-  onePerPerson = false,
 ) {
   const routes = new Hono<Ctx>();
 
   routes.get("/", requireUser, async (context) => {
-    const tenantId = context.var.actor.id;
-    const listed = await store.list(tenantId);
-    const devices = onePerPerson
-      ? listed
-      : listed.map(({ inUse: _none, ...device }) => device);
+    const devices = await store.list(context.var.actor.id);
     if (!queue) return context.json({ devices });
+    const tenantId = context.var.actor.id;
     const withBacklog = await Promise.all(
       devices.map(async (device) => {
         const queued = await queue.pending({
@@ -82,27 +77,6 @@ export function createDeviceRoutes(
       context.var.actor.id,
     );
     return context.json({ code: code.code, expiresAt: code.expiresAt }, 201);
-  });
-
-  /*
-   * The person says which of their machines their coworkers use from here on: the one they connected
-   * from the card in a conversation, or picked there or in the settings. Only their own, and only one that is
-   * there, so a choice never waits for a machine that may not come back.
-   */
-  routes.post("/:id/use", requireUser, async (context) => {
-    const tenantId = context.var.actor.id;
-    const device = (await store.list(tenantId)).find(
-      (row) => row.id === context.req.param("id"),
-    );
-    if (!device) return context.json({ error: "找不到该设备。" }, 404);
-    if (!device.online)
-      return context.json(
-        { error: `「${device.name}」刚刚断开了，等它连上再试。` },
-        409,
-      );
-    if (onePerPerson)
-      await store.choose({ tenantId, deviceId: device.deviceId });
-    return context.body(null, 204);
   });
 
   routes.get("/:id/actions", requireUser, async (context) => {
@@ -341,15 +315,8 @@ export function createRunnerRoutes(
         quota,
       );
     } catch (thrown) {
-      // This sentence is what the desktop client shows, so it is in Chinese and says what to do.
       if (thrown instanceof QuotaExceeded)
-        return context.json(
-          {
-            ...thrown.body,
-            error: `你的套餐最多连接 ${thrown.limit} 台电脑，已经连了 ${thrown.used} 台，不在线的也算。请先在网页「设置 › 电脑与设备」里移除不再用的，再连接这一台。`,
-          },
-          402,
-        );
+        return context.json(thrown.body, 402);
       throw thrown;
     }
     if (!claimed) {

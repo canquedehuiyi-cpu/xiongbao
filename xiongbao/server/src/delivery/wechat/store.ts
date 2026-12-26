@@ -364,28 +364,6 @@ export function createWechatStore(database: Database) {
       return row ? { ...row.attempt, expired: Boolean(row.expired) } : null;
     },
 
-    /**
-     * 存账号之前，在同一个事务里再看一眼这次绑定还在不在，并锁住它。问微信要等几十秒，这期间管理员可能核实出扫码的
-     * 不是账号的主人，把它删了（`auth/directory-eviction.ts`）。
-     */
-    async holdAttempt(
-      userId: string,
-      id: string,
-      executor: WechatExecutor,
-    ): Promise<boolean> {
-      const [row] = await executor
-        .select({ id: wechatBindAttempts.id })
-        .from(wechatBindAttempts)
-        .where(
-          and(
-            eq(wechatBindAttempts.id, id),
-            eq(wechatBindAttempts.userId, userId),
-          ),
-        )
-        .for("update");
-      return row !== undefined;
-    },
-
     async setAttemptStatus(
       userId: string,
       id: string,

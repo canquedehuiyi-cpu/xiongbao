@@ -34,8 +34,6 @@ import {
   isNull,
   lte,
   ne,
-  not,
-  or,
   sql,
 } from "drizzle-orm";
 import { refuseExternalEmployeeWork } from "../agents/acp/external";
@@ -67,7 +65,6 @@ import {
   reviewNeeded,
 } from "../xiongbao-account/sign-in";
 import { describeCron, nextOccurrence, ScheduleRefusedError } from "./schedule";
-import { ROUTINE_TURN_KIND } from "./waiting";
 
 const SWEEP_ID = "routines";
 
@@ -452,19 +449,6 @@ type RoutineRow = typeof routines.$inferSelect;
 
 /** What drizzle hands the callback of `database.transaction`. */
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
-
-/**
- * A run that waits for its conversation, or was started from that wait and is running (`waiting.ts`): not
- * abandoned, however long ago it came due. Handed out and no longer held is what a server that died with
- * it leaves.
- */
-const inItsLine = sql`exists (
-  select 1 from ${workItems}
-  where ${workItems.kind} = ${ROUTINE_TURN_KIND}
-    and ${workItems.key} = ${routineRuns.id}
-    and ${workItems.finishedAt} is null
-    and (${workItems.attempts} = 0 or ${workItems.leaseUntil} > now())
-)`;
 
 function toRoutine(row: RoutineRow): Routine {
   return {
@@ -1163,10 +1147,7 @@ export function createRoutineStore(database: Database): RoutineStore {
               eq(routineRuns.routineId, id),
               isNull(routineRuns.status),
               // Younger than the reaper's cutoff: an older open row is abandoned, not running.
-              or(
-                sql`${routineRuns.startedAt} > now() - interval '10 minutes'`,
-                inItsLine,
-              ),
+              sql`${routineRuns.startedAt} > now() - interval '10 minutes'`,
             ),
           )
           .limit(1);
@@ -1385,8 +1366,7 @@ export function createRoutineStore(database: Database): RoutineStore {
             agentId: routines.agentId,
             channelId: routines.channelId,
             instruction: routines.instruction,
-            // One that waited since before the routine was switched off is not made up for once it is on again.
-            enabled: sql<boolean>`(${routines.enabled} and (${routines.enabledAt} is null or ${routineRuns.startedAt} >= ${routines.enabledAt}))`,
+            enabled: routines.enabled,
             signedInWith: routines.signedInWith,
             status: routineRuns.status,
             createdAt: routineRuns.startedAt,
@@ -1483,7 +1463,6 @@ export function createRoutineStore(database: Database): RoutineStore {
           .where(
             and(
               isNull(routineRuns.status),
-              not(inItsLine),
               lte(
                 routineRuns.startedAt,
                 sql`now() - (${olderThanMs} * interval '1 millisecond')`,

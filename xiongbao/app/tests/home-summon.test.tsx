@@ -193,23 +193,8 @@ test("with every preset summoned, 发现员工 says so instead of listing anybod
   expect(section.queryAllByRole("button")).toHaveLength(0);
 });
 
-const FIRST_LINE = "在下面写一句要做的事，按回车就开始。";
-
-test("a person with no conversation yet is told to write, with the caret in the composer and what always asks beside it", async () => {
+test("a person with no conversation yet is sent to 人才市场 to summon one", async () => {
   const { view } = renderHome();
-  expect(await view.findByText(FIRST_LINE, {}, SLOW)).toBeTruthy();
-  // One next step: nobody is sent to summon somebody first.
-  expect(view.queryByText(/先去「人才市场」/)).toBeNull();
-  await waitFor(() =>
-    expect(document.activeElement).toBe(
-      view.getByRole("textbox", { name: "消息" }),
-    ),
-  );
-  expect(view.getByText(/删除.*发送/)).toBeTruthy();
-});
-
-test("with nobody to answer at all, the page says to summon somebody", async () => {
-  const { view } = renderHome({ agents: [] });
   expect(
     await view.findByText(
       "先去「人才市场」召唤一位员工，再和它对话。",
@@ -221,7 +206,6 @@ test("with nobody to answer at all, the page says to summon somebody", async () 
     .getAllByRole("link", { name: "去人才市场" })
     .map((link) => link.getAttribute("href"));
   expect(links).toContain("/bots");
-  expect(view.queryByText(FIRST_LINE)).toBeNull();
 });
 
 test("once there is a conversation, the home page no longer says how to start", async () => {
@@ -244,7 +228,6 @@ test("once there is a conversation, the home page no longer says how to start", 
     ],
   });
   await discover(view);
-  expect(view.queryByText(FIRST_LINE)).toBeNull();
   expect(
     view.queryByText("先去「人才市场」召唤一位员工，再和它对话。"),
   ).toBeNull();

@@ -13,7 +13,6 @@ import {
   useConnectInNewTab,
 } from "@/components/plugins/connect-in-new-tab";
 import { AppInitial } from "@/components/plugins/plugin-logo";
-import { TranslateButton } from "@/components/translations/translate-button";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -57,10 +56,7 @@ import {
   pluginsPageQueryOptions,
 } from "@/lib/plugins/queries";
 import { useSettingsAudience } from "@/lib/settings/audience";
-import {
-  LOOKUP_MAX_TEXTS,
-  useLookupTranslations,
-} from "@/lib/translations/queries";
+import { useLookupZh } from "@/lib/translations/queries";
 
 /**
  * The active broker's directory, searched rather than listed.
@@ -109,6 +105,11 @@ export function BrokerDirectory({ provider }: { provider: PluginsProvider }) {
     ...pluginQuotaQueryOptions(),
     enabled: paths.edition === "team",
   });
+  /*
+   * 熊宝：目录里的说明是厂商的英文，翻好了就画中文，没翻好照原文（原来管理 › 插件 › composio 那一页就这样，
+   * 两个目录页合一以后两个版本都这样）。
+   */
+  const zh = useLookupZh((apps.data?.apps ?? []).map((app) => app.description));
   /*
    * WHAT A FAILED ADD SAID, KEPT WHERE A SECOND ADD CANNOT ERASE IT.
    *
@@ -180,15 +181,6 @@ export function BrokerDirectory({ provider }: { provider: PluginsProvider }) {
     },
   });
   const listed = matchingApps(searchDirectory(apps.data?.apps ?? [], query));
-  /*
-   * 熊宝：目录里的说明是厂商的英文，翻好了就画中文，没翻好照原文（原来管理 › 插件 › composio 那一页就这样，
-   * 两个目录页合一以后两个版本都这样）。整个目录有上千条，查和翻都只管列在最前面的几十条，搜索会换掉它们。
-   */
-  const described = listed
-    .slice(0, LOOKUP_MAX_TEXTS)
-    .map((app) => app.description);
-  const chinese = useLookupTranslations(described);
-  const zh = (text: string) => chinese?.[text] ?? text;
   const stateOf = (entry: ComposioApp) =>
     directoryAppState(entry, {
       provider,
@@ -389,14 +381,6 @@ export function BrokerDirectory({ provider }: { provider: PluginsProvider }) {
                 ? `${listed.length.toLocaleString("zh-CN")} 个匹配`
                 : `共 ${listed.length.toLocaleString("zh-CN")} 个应用。按名字搜索可以缩小范围。`}
             </p>
-            {isAdmin && chinese ? (
-              <TranslateButton
-                className="mt-2"
-                known={chinese}
-                texts={described}
-                what={`列表前 ${described.length} 个应用的简介`}
-              />
-            ) : null}
             <PageRows className="mt-2">
               {listed.map((entry, index) => {
                 // One mutation serves every row, so which rows are mid-request is tracked beside it

@@ -61,8 +61,6 @@ import {
 import { type AuditVocabulary, createAuditAskRoutes } from "./audit-ask";
 import { createAdminScope } from "./auth/admin-scope";
 import { createDevRequireUser } from "./auth/dev-actor";
-import { createDirectoryClaimRoutes } from "./auth/directory-claim-routes";
-import type { DirectoryClaims } from "./auth/directory-claims";
 import {
   type AppVariables,
   type AuthService,
@@ -541,11 +539,6 @@ export function createApp(
         webhooks: Parameters<typeof createWeComWebhookRoutes>[0];
       };
     };
-    /**
-     * The people the company's directory sends whom nothing here recognises
-     * (auth/directory-claims.ts). Absent where there is no directory.
-     */
-    directoryClaims?: DirectoryClaims;
     memory?: { store: MemoryStore; ingestion: MemoryIngestion };
     proactive?: { store: ProactiveStore; engine: ProactiveEngine };
     /**
@@ -772,14 +765,6 @@ export function createApp(
       localEvaluation: config.singleUser,
       // Which product this is: the app shows the personal edition's screens instead of Admin.
       edition: config.edition,
-      /*
-       * Where employees work: on this deployment's own computers, or on the machine each person
-       * paired. 电脑与设备 reads it to say what a paired computer is for, and whether chatting needs
-       * one at all.
-       */
-      employeesRunOn: config.tenantRuntime,
-      // Where to get the desktop app, for the step that needs it installed. Null: ask an administrator.
-      deviceDownloadUrl: config.deviceDownloadUrl ?? null,
       transcription: Boolean(config.transcription),
       voice: Boolean(config.voice),
       /*
@@ -1513,14 +1498,6 @@ export function createApp(
         ...(auditStore ? { auditStore } : {}),
       }),
     );
-  app.route(
-    "/api/admin/people/directory-claims",
-    createDirectoryClaimRoutes({
-      requireAdminUser,
-      denied: (context) => requireAdmin(context) ?? staleAdminRefusal(context),
-      claims: coworker?.directoryClaims,
-    }),
-  );
   app.route(
     "/api/admin/people/invitations",
     createInvitationRoutes({

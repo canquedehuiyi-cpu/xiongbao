@@ -1,6 +1,5 @@
-# 只给组合验证分支用，不合并：#163、#169、#170、#171 合在一起，各走一遍升级、退回、再升级和从备份恢复。
-# combo-rehearsal.ts 管绑定用户的任务，closed-rehearsal.ts 管邀请、管理员、停用后恢复、旧凭据和同意页，
-# queued-rehearsal.ts 管停用前排着队的活。旧镜像是上一个正式发布版，按发布时记下的校验值从 GHCR 下载；新镜像由本分支
+# 只给三端联调用，不合并：#163、#169、#170、#180 合在一起，各走一遍升级、退回、再升级和从备份恢复。
+# combo-rehearsal.ts 管绑定用户的任务，queued-rehearsal.ts 管停用前排着队的活。旧镜像是上一个正式发布版，按发布时记下的校验值从 GHCR 下载；新镜像由本分支
 # 现做。不推送、不发布。
 name: 组合演练（只验证）
 
@@ -10,9 +9,7 @@ on:
       - .github/workflows/combo-rehearsal.yml
       - xiongbao/scripts/ci/combo-lib.ts
       - xiongbao/scripts/ci/combo-rehearsal.ts
-      - xiongbao/scripts/ci/closed-rehearsal.ts
       - xiongbao/scripts/ci/queued-rehearsal.ts
-      - xiongbao/scripts/ci/newcomer-rehearsal.ts
 
 permissions:
   contents: read
@@ -35,15 +32,8 @@ jobs:
         include:
           - script: combo
             name: 绑定的任务：升级、退回、断开、复核、恢复
-          - script: closed
-            name: 邀请、管理员、停用后恢复、旧凭据：升级、退回、恢复
           - script: queued
             name: 停用前排着队的：作废、不补做、不重复扣费
-          - script: newcomer
-            name: 新手：受邀注册、直接聊、没同意不花钱、换电脑、同时点
-          - script: combo
-            alone: e9c0040a16190a48453f0283062e9398524336a3
-            name: "只有 #163：升级、退回、断开、复核、恢复"
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -54,18 +44,6 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
-      # 单独看一个 PR 合进主线会怎样：源码和手册换成它那个提交的，演练脚本仍用本分支的。
-      - name: 换成单独的那个提交
-        if: matrix.alone
-        env:
-          ALONE: ${{ matrix.alone }}
-        run: |
-          cp scripts/ci/combo-lib.ts scripts/ci/combo-rehearsal.ts "$RUNNER_TEMP/"
-          git fetch --quiet --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$ALONE"
-          git checkout --quiet --force --detach "$ALONE"
-          git clean -fdq .
-          cp "$RUNNER_TEMP/combo-lib.ts" "$RUNNER_TEMP/combo-rehearsal.ts" scripts/ci/
-          test "$(git rev-parse HEAD)" = "$ALONE"
       - run: bun install --frozen-lockfile
       - name: 上一个发布版的镜像
         env:
@@ -89,6 +67,6 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
-          name: ${{ matrix.script }}${{ matrix.alone && '-163' || '' }}-rehearsal-evidence
+          name: ${{ matrix.script }}-rehearsal-evidence
           path: ${{ runner.temp }}/combo/
           if-no-files-found: error

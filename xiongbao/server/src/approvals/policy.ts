@@ -1,8 +1,7 @@
 import type { Message } from "@ag-ui/client";
-import { globMatches, toolRefMatches } from "@xiongbao/shared/rule-match";
-import { ONCE_ONLY_SOURCES } from "@xiongbao/shared/standing-rule";
 import { z } from "zod";
 import { desktopActionWordsOf } from "../../../shared/desktop-control";
+import { CODING_TOOL_GOVERNED_LIKE } from "../computer/schema";
 import {
   activeDesktopSession,
   DESKTOP_SESSION_TOOL,
@@ -60,7 +59,15 @@ export const tightens = (behaviour: string): boolean =>
   (TIGHTENING_BEHAVIOURS as readonly string[]).includes(behaviour) ||
   !Object.hasOwn(RANK, behaviour);
 
-export { globMatches };
+/** `*` matches any run of characters; everything else is literal and the whole value must match. */
+export function globMatches(pattern: string, value: string): boolean {
+  if (pattern === "*") return true;
+  const source = pattern
+    .split("*")
+    .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+    .join(".*");
+  return new RegExp(`^${source}$`, "s").test(value);
+}
 
 type AnyRule = Pick<
   ApprovalRule,
@@ -235,6 +242,18 @@ export function strictestRule(
  * The layers arrive already filtered the way the gate filters them, so a tool hidden here is one the
  * gate would refuse on every call.
  */
+/**
+ * Whether a rule's tool names this call's tool: itself, or the older tool a coding tool stands beside
+ * and follows (期五). A rule about saving files is a rule about replacing a passage of one.
+ */
+function toolRefMatches(ruleRef: string, toolRef: string): boolean {
+  const like = CODING_TOOL_GOVERNED_LIKE[toolRef];
+  return (
+    globMatches(ruleRef, toolRef) ||
+    (like !== undefined && globMatches(ruleRef, like))
+  );
+}
+
 export function toolDisabled(
   input: { botId: string; toolRef: string },
   layers: readonly (readonly AnyRule[])[],
@@ -1453,7 +1472,7 @@ export const APP_TOOL_MAY_CHANGE =
  * 0012): asked like a write, and the card says where the claims can be trusted.
  */
 export const APP_TOOL_UNTRUSTED_READ_ONLY =
-  "这个本机应用说这个操作只读，但你还没有信任它的只读声明，所以先请你批准。如果信得过这个应用，可以在「设置 › 电脑与设备」里为它打开「只读免审」。";
+  "这个本机应用说这个操作只读，但你还没有信任它的只读声明，所以先请你批准。如果信得过这个应用，可以在「设置 › 我的设备」里为它打开「只读免审」。";
 // --- app discovery (sub-project 3) ---
 /** The tool that enables a discovered local app; it always needs the person's approval. */
 export const APP_ENABLE_TOOL = "computer_app_enable";
@@ -2088,7 +2107,7 @@ export async function decideAction(input: {
           floor.source === "dangerous_command"))) &&
     decided.behaviour === "ask";
   // --- end desktop control ---
-  const settled: ApprovalPolicyOutcome =
+  const outcome: ApprovalPolicyOutcome =
     floor && (decided.behaviour === "allow" || restated)
       ? {
           behaviour: "ask",
@@ -2103,17 +2122,6 @@ export async function decideAction(input: {
           ...(floor === onceOnly && closed ? { closed: true as const } : {}),
         }
       : decided;
-  /*
-   * A floor asks after every rule, so a standing answer given on this card would be saved and never
-   * read: the same step would ask again the next time. The card then offers Allow once and Deny only,
-   * whichever asked first (the floor itself, or the person's "ask before changes").
-   */
-  const outcome: ApprovalPolicyOutcome =
-    floor &&
-    settled.behaviour === "ask" &&
-    !ONCE_ONLY_SOURCES.has(settled.source)
-      ? { ...settled, closed: true }
-      : settled;
   // --- app discovery (sub-project 3) ---
   /*
    * Enabling an app asked about only because of the person's "ask before changes" default or the

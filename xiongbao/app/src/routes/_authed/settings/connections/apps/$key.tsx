@@ -8,6 +8,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, useParams } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useState } from "react";
+import { ReturnToConversation } from "@/components/channels/composer/return-to-conversation";
 import { IdentityConnectionPage } from "@/components/connections/identity-connection-page";
 import {
   PageEmpty,
@@ -498,6 +499,7 @@ function AppConnectionPage({
   if (connections.error) {
     return (
       <PageShell backButton={back} title={server?.title ?? key}>
+        <ReturnToConversation />
         <p className="mt-12 text-destructive text-sm" role="alert">
           读不到这个连接，所以这里什么都不显示，免得显示错的。请刷新页面；如果一直这样，请告诉管理员。
         </p>
@@ -515,6 +517,7 @@ function AppConnectionPage({
   if (!plugins.data) {
     return (
       <PageShell backButton={back} title={key}>
+        <ReturnToConversation />
         <p className="mt-12 text-destructive text-sm" role="alert">
           读不到这个应用。请刷新页面；如果一直这样，请告诉管理员。
         </p>
@@ -539,6 +542,7 @@ function AppConnectionPage({
   ) {
     return (
       <PageShell backButton={back} title={server.title}>
+        <ReturnToConversation />
         <PageEmpty icon={IconPlugOff} title="还没有设置">
           管理员要先打开 {server.title}，大家才能连接它。
         </PageEmpty>
@@ -553,6 +557,7 @@ function AppConnectionPage({
   if (besideSitePreset && found) {
     return (
       <PageShell backButton={back} title={entry?.title ?? found.title}>
+        <ReturnToConversation />
         <PageSection>
           <PageRows className="mt-0">
             <Item size="sm">
@@ -582,6 +587,7 @@ function AppConnectionPage({
   if (server?.accountMode === "shared") {
     return (
       <PageShell backButton={back} title={server.title}>
+        <ReturnToConversation />
         {/*
          * THE LANDING NOTICE BELONGS HERE TOO, because a Shared app's account is the deployment's
          * and the verifier lands BOTH holders on this page. Without it the one flow whose Authorize
@@ -650,6 +656,7 @@ function AppConnectionPage({
         description="这个应用不需要你自己连接。"
         title={server.title}
       >
+        <ReturnToConversation />
         <PageEmpty icon={IconUsers} title="只能作为团队账号">
           管理员把 {server.title} 作为团队账号连接一次，再把它给员工。
         </PageEmpty>
@@ -675,6 +682,7 @@ function AppConnectionPage({
         description="员工以你的身份使用它，只能看到你能看到的东西。"
         title={server.title}
       >
+        <ReturnToConversation />
         {notice ? (
           <p className="break-words text-destructive text-sm" role="alert">
             {notice}
@@ -742,6 +750,7 @@ function AppConnectionPage({
   if (server === undefined && entry === undefined) {
     return (
       <PageShell backButton={back} title="找不到这个应用">
+        <ReturnToConversation />
         <PageEmpty icon={IconAppsOff} title="可能已经删掉了">
           这个应用可能已经删掉，或者链接写错了。回到「连接」重新打开它。
         </PageEmpty>
@@ -762,6 +771,7 @@ function AppConnectionPage({
         description="这个应用不需要你自己连接。"
         title={entry?.title ?? server?.title ?? key}
       >
+        <ReturnToConversation />
         {mine ? (
           <PageEmpty icon={IconUsers} title="你自己的应用">
             员工用你在下面设置的东西访问它，只有你的员工会用。
@@ -786,6 +796,7 @@ function AppConnectionPage({
       description={entry.summary}
       title={entry.title}
     >
+      <ReturnToConversation />
       {notice ? (
         <p className="break-words text-destructive text-sm" role="alert">
           {notice}
