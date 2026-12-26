@@ -5,11 +5,15 @@ import {
   createHandoffRunner,
   type HandoffWork,
 } from "../src/agents/handoff-runner";
+import {
+  configureBotLifecycle,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
 import type { AuditStore } from "../src/audit";
 import { createDatabase } from "../src/db/client";
 import { workItems } from "../src/db/schema";
 import { createLegalConsent } from "../src/legal/consent";
-import { configureConsentGate } from "../src/legal/gate";
+import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
 import { runAsTenant } from "../src/tenant/context";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -225,6 +229,75 @@ test("a hop of somebody who has yet to agree to the terms waits for them, neithe
     configureConsentGate(undefined);
   }
   // Nothing failed and nothing was tried twice.
+  expect(audited).toEqual([
+    "agent.handoff_delivered",
+    "agent.handoff_delivered",
+  ]);
+});
+
+test("terms that change while a batch is being delivered: the hops still to go wait for them, uncounted", async () => {
+  const person = `midway-${randomUUID()}`;
+  const terms = () =>
+    createLegalConsent(database, {
+      version: `handoff-${randomUUID()}`,
+      contentDigest: "digest",
+    });
+  const before = terms();
+  const after = terms();
+  await before.accept(person);
+  const run = randomUUID();
+  for (const n of [0, 1])
+    await runAsTenant(person, () =>
+      queue.offer({
+        kind,
+        key: `${run}:${n}`,
+        payload: { ...hop(run, n), actorId: person },
+        runAt: new Date(Date.now() - 1_000 * (2 - n)),
+      }),
+    );
+  const audited: string[] = [];
+  const runner = createHandoffRunner({
+    queue,
+    owner: "replica-a",
+    sign: () => "signed",
+    auditStore: {
+      insert: async (event) => {
+        audited.push(event.eventType);
+      },
+    },
+    leaseMs: 30_000,
+    limit: 2,
+    delivery: {
+      deliver: async () => {
+        configureConsentGate(after);
+        return { answer: null };
+      },
+    },
+  });
+  configureBotLifecycle({ database });
+  configureConsentGate(before);
+  try {
+    expect(await runner.sweep()).toEqual({
+      delivered: ["bot-0"],
+      skipped: [{ key: `${run}:1`, reason: CONSENT_DUE_MESSAGE }],
+    });
+    expect(await runner.sweep()).toEqual({ delivered: [], skipped: [] });
+    const [left] = await runAsTenant("platform", () =>
+      database
+        .select({
+          attempts: workItems.attempts,
+          finishedAt: workItems.finishedAt,
+        })
+        .from(workItems)
+        .where(eq(workItems.key, `${run}:1`)),
+    );
+    expect(left).toEqual({ attempts: 0, finishedAt: null });
+    await after.accept(person);
+    expect(await runner.sweep()).toEqual({ delivered: ["bot-1"], skipped: [] });
+  } finally {
+    configureConsentGate(undefined);
+    resetBotLifecycleForTests();
+  }
   expect(audited).toEqual([
     "agent.handoff_delivered",
     "agent.handoff_delivered",

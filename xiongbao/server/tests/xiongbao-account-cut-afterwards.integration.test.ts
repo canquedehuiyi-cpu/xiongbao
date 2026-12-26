@@ -703,6 +703,8 @@ test("退回旧版前要等到 0 的那句查询：过几秒再来的也算，�
     "heartbeat.run": 3,
     "bot.message": DEFAULT_MAX_ATTEMPTS,
     "routine.fire": DEFAULT_MAX_ATTEMPTS,
+    "routine.turn": 1,
+    "sign-in.turn": 2,
   };
   for (const [kind, limit] of Object.entries(tries))
     expect({
