@@ -13,6 +13,7 @@ import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import { HEARTBEAT_KEY, heartbeatOf } from "../../../shared/heartbeat";
 import type { AppVariables } from "../auth/guards";
+import { lastPutOut } from "../auth/put-out";
 import type { AutomationStore } from "../automations/store";
 import {
   AutomationNotFoundError,
@@ -111,7 +112,10 @@ export function createPausedWork(deps: {
   const { database } = deps;
 
   async function list(userId: string): Promise<PausedWork[]> {
-    const cut = (await linkOf(database, userId))?.disabled === true;
+    const link = await linkOf(database, userId);
+    const cut = link
+      ? link.disabled
+      : (await lastPutOut(database, userId))?.toGoThrough === true;
     const ownEnds = cut && (await ownAlsoEnds(userId));
     const unproven = ownEnds ? () => sql`true` : notOwn;
     /** 停下的，加上断开了却还开着的。 */

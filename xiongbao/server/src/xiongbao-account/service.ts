@@ -16,6 +16,7 @@ import {
   createAuditStore,
   recordAuditEvent,
 } from "../audit";
+import { openedBeforePutOut } from "../auth/put-out";
 import { withdrawInvitationsOf } from "../auth/withdraw-invitations";
 import type { Database } from "../db/client";
 import { againIfDeadlocked } from "../db/deadlock";
@@ -486,13 +487,16 @@ export function createAccountService(deps: {
     /**
      * 断开之前打开的员工网页，凭自己的票据能看十二小时，不看登录。有熊宝账号这条路的人，那时的登录一个都不在了，就不再
      * 给看，账号很快又恢复了也一样；重新登录后再打开的照常。`byToken`：凭公司账号的令牌打开的，本来就没有登录会话，
-     * 断开也不影响那个令牌，只有整个人停用了才不给看。
+     * 断开也不影响那个令牌，只有整个人停用了才不给看。管理员核实时有人从这个账户被请出去过的，那以前打开的都不给看，
+     * 怎么打开的都一样。
      */
     async signedOutSince(
       userId: string,
       openedAt: Date,
       byToken = false,
     ): Promise<boolean> {
+      if (await openedBeforePutOut(database, userId, openedAt, byToken))
+        return true;
       if (byToken) return isAccessRevoked(database, userId);
       const [cut] = await asPlatform(() =>
         database

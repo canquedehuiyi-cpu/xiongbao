@@ -427,6 +427,7 @@ tests/page-shell-workbench.test.tsx
 tests/parallel-answers-send.test.tsx
 tests/parity-capture-args.test.ts
 tests/parity-fixture-audience.test.ts
+tests/people-directory-claims.test.tsx
 tests/permissions-describe.test.tsx
 tests/person-sent-message.test.ts
 tests/personal-app-page.test.tsx

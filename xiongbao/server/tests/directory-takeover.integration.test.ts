@@ -1,6 +1,7 @@
 import { describe, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
+import { createDirectoryClaims } from "../src/auth/directory-claims";
 import { createDirectoryTakeover } from "../src/auth/directory-takeover";
 import { accounts, revokedAccess, ssoProviders, users } from "../src/db/schema";
 import {
@@ -21,6 +22,7 @@ import {
   useDirectoryDeployments,
   usersAt,
 } from "./support/directory-deployment";
+import { renumbers } from "./support/directory-office";
 import { ways } from "./support/directory-ways";
 import { test } from "./support/platform-frame";
 
@@ -33,24 +35,6 @@ useDirectoryDeployments();
 
 type Who = { email: string; id: string };
 type App = ReturnType<typeof deployment>;
-
-const signUp = async (app: App, email: string) => {
-  const response = await app.auth.handler(
-    new Request("http://127.0.0.1:3000/api/auth/sign-up/email", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        origin: "http://127.0.0.1:3000",
-      },
-      body: JSON.stringify({
-        name: "Regular",
-        email,
-        password: "a-passphrase-long-enough",
-      }),
-    }),
-  );
-  return ((await response.json()) as { user: { id: string } }).user.id;
-};
 
 /** Refused, and nobody's account became the directory's to stop. */
 async function expectNotTakenOver(
@@ -128,7 +112,7 @@ describe("somebody who was here before the directory", () => {
   test("is not taken over by the address, whichever way they sign in", async () => {
     const { app } = await ways.acme();
     const typed = person("typed");
-    await expectNotTakenOver(app, typed, await signUp(app, typed.email));
+    await expectNotTakenOver(app, typed, await app.signsUp(typed.email));
     const vouched = person("vouched");
     const { userId } = await app.social("github", github, claimsOf(vouched));
     await expectNotTakenOver(app, vouched, userId ?? "");
@@ -378,10 +362,9 @@ describe("somebody who left and came back", () => {
       externalId: who.id,
     });
     expect(made.userId).toBe(userId ?? "");
-    await app.directorySends(made.scimId, {
+    await renumbers(app, made.scimId, {
       email: who.email,
       externalId: randomUUID(),
-      active: true,
     });
     const elsewhere = `alias-${who.email}`;
     const again = await app.directoryTries({
@@ -582,6 +565,7 @@ describe("somebody the directory has twice, from before its sign-in was named", 
         connectionId: "directory",
         signInProvider: "entra",
         environment: {},
+        claims: createDirectoryClaims(database, "directory"),
         auditStore: undefined,
       });
       let pages = 0;
@@ -783,7 +767,7 @@ describe("somebody the directory has twice, from before its sign-in was named", 
       [two, one.id],
       [one, two.id],
     ] as const)
-      await app.directorySends(scimId, { email, externalId, active: true });
+      await renumbers(app, scimId, { email, externalId });
     for (let round = 0; round < 5; round++) {
       await Promise.all(
         both.map((one) => app.directorySetsActive(one.scimId, false)),
@@ -839,10 +823,9 @@ describe("somebody the directory has twice, from before its sign-in was named", 
       externalId: moved.id,
     });
     expect(entry.userId).toBe(own.userId ?? "");
-    await app.directorySends(entry.scimId, {
+    await renumbers(app, entry.scimId, {
       email: moved.email,
       externalId: randomUUID(),
-      active: true,
     });
     for (const [externalId, userId] of [
       [id, theirs.userId],

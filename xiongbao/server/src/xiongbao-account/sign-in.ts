@@ -12,6 +12,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { HEARTBEAT_KEY } from "../../../shared/heartbeat";
+import { justPutOut, lastPutOut, TICKETS_LAST_MS } from "../auth/put-out";
 import { isConfiguredAdmin } from "../auth/roles";
 import type { Database } from "../db/client";
 import {
@@ -164,6 +165,22 @@ export async function linkOf(database: Database, userId: string) {
   return link;
 }
 
+/**
+ * 熊宝这条路对一件事来说断没断。对应还在，看它停没停用；管理员核实时连对应一起解掉的（`unbound.ts`），凭熊宝登录来的都算断开。
+ * 说不清的只算到收完第二遍为止（`goThroughUnbound`）：那时候已经在路上的，和停用时一样拦下；再往后来的是账户的主人。
+ */
+const roadCut = async (
+  database: Pick<Database, "select">,
+  userId: string,
+  link: { disabled: boolean } | undefined,
+  via: SignedInWith,
+): Promise<boolean> =>
+  link
+    ? link.disabled
+    : via === "xiongbao"
+      ? (await lastPutOut(database, userId)) !== undefined
+      : justPutOut(database, userId);
+
 /** 一次登录算哪种。没记的：这个人没有熊宝这条路，就只能是原来的登录；有，就看不出。 */
 const readSession = (
   signedInWith: string | null,
@@ -231,7 +248,8 @@ export async function signInOfWork(
   return {
     via,
     cut:
-      link?.disabled === true && (via !== "own" || (await ownAlsoEnds(userId))),
+      (via !== "own" || (await ownAlsoEnds(userId))) &&
+      (await roadCut(database, userId, link, via)),
   };
 }
 
@@ -356,7 +374,8 @@ export async function untilCut(
 
 /**
  * 一轮结束时问：它是不是断开时停下的。停下的一轮也照常收尾，交出来的可能只有半句，不能当作答完了。查不到的照旧
- * 算答完。`signed`：凭证上写着它断开就该停。在别的进程里跑的、重启以前跑的，这里没记过，照凭证补记。
+ * 算答完。`signed`：凭证上写着它断开就该停。在别的进程里跑的、重启以前跑的，这里没记过，照凭证补记；这种的凭证比「刚刚」
+ * 留得久，对应解掉一天之内都算。
  */
 export async function endedAtCut(
   userId: string,
@@ -366,10 +385,17 @@ export async function endedAtCut(
   try {
     if (await stoppedInQueue(userId)) return true;
     const { database } = state;
-    if (signed && !endingRuns.has(runId)) noteRunEndsWithAccount(runId, userId);
+    const elsewhere = signed && !endingRuns.has(runId);
+    if (elsewhere) noteRunEndsWithAccount(runId, userId);
     return (
       database !== undefined &&
-      (await cutSinceNoted(userId, runId, () => accountCut(database, userId)))
+      (await cutSinceNoted(
+        userId,
+        runId,
+        async () =>
+          (await accountCut(database, userId)) ??
+          (elsewhere && (await justPutOut(database, userId, TICKETS_LAST_MS))),
+      ))
     );
   } catch (error) {
     console.error(
@@ -471,7 +497,7 @@ export async function refusedAtCut(
     .from(xiongbaoAccountLinks)
     .where(eq(xiongbaoAccountLinks.userId, userId))
     .for("share");
-  return link?.disabled === true;
+  return roadCut(transaction, userId, link, via);
 }
 
 export const SIGN_IN_AGAIN =
@@ -480,11 +506,15 @@ export const SIGN_IN_AGAIN =
 export const REASSIGN_SIGN_IN_AGAIN =
   "熊宝账号已停用或注销，请退出后用原来的登录再来换人。";
 
-/** 绑着的熊宝账号现在是不是断开的；没绑过的答 undefined。 */
+/** 绑着的熊宝账号现在是不是断开的，刚刚连对应一起解掉的也算；没绑过的答 undefined。 */
 export const accountCut = async (
   database: Database,
   userId: string,
-): Promise<boolean | undefined> => (await linkOf(database, userId))?.disabled;
+): Promise<boolean | undefined> => {
+  const link = await linkOf(database, userId);
+  if (link) return link.disabled;
+  return (await justPutOut(database, userId)) || undefined;
+};
 
 export const WORK_CUT_REASON =
   "熊宝账号已停用或注销，这个任务已暂停。用原来的登录复核后可以恢复。";
@@ -585,7 +615,8 @@ const hasOwnSignIn = (email: string | undefined): email is string =>
   Boolean(email) && !isAccountEmail(email);
 
 /**
- * 绑定用户的熊宝账号断开时，把不是凭原来登录安排的活都停下：例行任务、自动任务、长期目标、主动巡检和员工心跳关掉，
+ * 绑定用户的熊宝账号断开时，把不是凭原来登录安排的活都停下（对应已经解掉、又收过第二遍的，说不清的是主人的，只停凭
+ * 熊宝登录安排的，见 {@link roadCut}）：例行任务、自动任务、长期目标、主动巡检和员工心跳关掉，
  * 看板上派给岗位的卡没人再领，正在跑的流程中止，排着队还没开工的作废，免得恢复以后又补上，运行记录里写明没做。配置和历史都留着，停的时间记在
  * `account_paused_at`。重复调用没有副作用：本人用原来的登录恢复的，已经是 `own`。
  *
@@ -608,8 +639,9 @@ export async function pauseAccountWork(
 }> {
   const { database } = deps;
   const link = await linkOf(database, userId);
+  const unbound = link ? undefined : await lastPutOut(database, userId);
   const email = await emailOf(database, userId);
-  if (!link || !hasOwnSignIn(email))
+  if ((!link && !unbound) || !hasOwnSignIn(email))
     return {
       routines: 0,
       automations: 0,
@@ -619,8 +651,14 @@ export async function pauseAccountWork(
       cards: 0,
       runs: 0,
     };
-  const ownEnds = ownEndsFor(email);
-  const unproven = ownEnds ? () => sql`true` : notOwn;
+  const stops = (arrangedWith: SQL | AnyColumn): SQL =>
+    unbound && !unbound.toGoThrough
+      ? sql`${arrangedWith} = 'xiongbao'`
+      : ownEndsFor(email)
+        ? sql`true`
+        : sql`${arrangedWith} is distinct from 'own'`;
+  const unproven = (table: { signedInWith: AnyColumn }) =>
+    stops(table.signedInWith);
   const { runs, ...paused } = await runAsTenant(userId, () =>
     database.transaction(async (tx) => {
       const now = new Date();
@@ -680,9 +718,7 @@ export async function pauseAccountWork(
           and(
             ownedAgent(database, userId),
             sql`(${heartbeat}) ->> 'enabled' = 'true'`,
-            ownEnds
-              ? undefined
-              : sql`(${heartbeat}) ->> 'signedInWith' is distinct from 'own'`,
+            stops(sql`(${heartbeat}) ->> 'signedInWith'`),
           ),
         )
         .returning({ id: agents.id });
@@ -719,9 +755,7 @@ export async function pauseAccountWork(
             isNull(workItems.finishedAt),
             isNull(workItems.claimedBy),
             sql`${workItems.payload} ->> 'ownerUserId' = ${userId}`,
-            ownEnds
-              ? undefined
-              : sql`${workItems.payload} ->> 'signedInWith' is distinct from 'own'`,
+            stops(sql`${workItems.payload} ->> 'signedInWith'`),
           ),
         );
       const dropped = [
@@ -765,14 +799,15 @@ export async function pauseAccountWork(
               ),
             ),
           );
-      // 停在等本人决定的不动，只记下断开过：之后要本人用原来的登录来决定，恢复或换绑了也一样。
+      // 停在等本人决定的不动，只记下断开过：之后要本人用原来的登录来决定，恢复或换绑了也一样。正在跑的也记，下面没能
+      // 当场中止的，谁再来接着跑都会停下。
       await tx
         .update(groupTaskRuns)
         .set({ accountPausedAt: now })
         .where(
           and(
             eq(groupTaskRuns.tenantId, userId),
-            eq(groupTaskRuns.status, "awaiting_action"),
+            inArray(groupTaskRuns.status, ["awaiting_action", "running"]),
             isNull(groupTaskRuns.accountPausedAt),
             unproven(groupTaskRuns),
           ),
@@ -814,8 +849,8 @@ export async function pauseAccountWork(
 }
 
 /**
- * 开工前问的 {@link signInOfWork}。断开时服务刚好中断、没来得及暂停的，这里补上：不然换绑或恢复以后，它们没经
- * 本人复核就又跑起来。
+ * 开工前问的 {@link signInOfWork}。断开时服务刚好中断、没来得及暂停的，和断开撞在同一刻才建好的，这里补上：不然换绑或
+ * 恢复以后，它们没经本人复核就又跑起来。
  */
 export const createSignInOfWork =
   (deps: Parameters<typeof pauseAccountWork>[0]): SignInOfWork =>

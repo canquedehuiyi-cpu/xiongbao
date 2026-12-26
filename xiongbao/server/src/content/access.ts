@@ -44,7 +44,7 @@ export function createContentAccess(deps: {
   artifact: ArtifactAccessDeps;
   /** The person's role, or null when they are gone. Roles are read fresh, never taken from a grant. */
   roleOf(personId: string): Promise<AgentActor["role"] | null>;
-  /** 这个人在那以后被断开过登录、那时的登录一个都不在了：那时打开的网页不再给看。 */
+  /** 这个人在那以后被断开过登录、那时的登录一个都不在了，或者有人从他的账户被请出去过：那时打开的网页不再给看。 */
   signedOutSince?(
     personId: string,
     openedAt: Date,
