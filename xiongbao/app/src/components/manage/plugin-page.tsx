@@ -10,6 +10,7 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import * as React from "react";
 import { useState } from "react";
 import { ASK_FIRST_TITLE } from "@/components/approvals/ask-first-copy";
+import { ReturnToConversation } from "@/components/channels/composer/return-to-conversation";
 import {
   PageEmpty,
   PageRows,
@@ -955,6 +956,7 @@ export function PluginPage({
         description={zh(entry?.summary ?? server?.summary ?? "") || undefined}
         title={title}
       >
+        <ReturnToConversation />
         {children}
       </PageShell>
     );
@@ -1003,7 +1005,7 @@ export function PluginPage({
               <ItemContent>
                 <ItemTitle>添加 {title}</ItemTitle>
                 <ItemDescription>
-                  连接它，你的员工就能用它的工具。员工可以马上用它读取，改动任何东西之前会先问你。
+                  连接它，你的员工就能用它的工具。员工可以马上用它，删除、发送、分享和发布之前会先问你。
                 </ItemDescription>
               </ItemContent>
               <ItemActions>

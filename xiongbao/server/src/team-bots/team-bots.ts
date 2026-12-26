@@ -36,6 +36,7 @@
  * tables are keyed by agent id, and a row a stranger stamped with their own tenant would otherwise
  * hold the key and block the owner's publish.
  */
+import { connectorName } from "@xiongbao/shared/tool-name";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { capabilityRefusal } from "../admin/capabilities";
 import { enterpriseControls } from "../admin/controls";
@@ -270,10 +271,18 @@ export function createTeamBots(options: {
         .returning({ serverId: teamBotConsents.serverId });
       if (spent.length) return;
     }
-    const message = `This Team Bot wants to use your own ${serverId} account. Choose Allow once, Always allow, or Skip, then ask again.`;
+    const [server] = await database
+      .select({ title: mcpServers.title })
+      .from(mcpServers)
+      .where(eq(mcpServers.id, serverId))
+      .limit(1);
+    // The card reads the marker up to its first brace, so a name may not hold one.
+    const title =
+      server?.title.replace(/[{}]/g, "").trim() || connectorName(serverId);
+    const message = `这位共享员工想用你自己的 ${title} 账号做这一步。请在卡片上选「允许一次」「对这位员工一直允许」或「暂不」。`;
     listening.get(`${actorId}\n${botId}`)?.push({ botId, serverId, message });
     throw new PluginRefusedError(
-      `${TEAM_BOT_CONSENT_MARKER}${JSON.stringify({ botId, serverId })} ${message}`,
+      `${TEAM_BOT_CONSENT_MARKER}${JSON.stringify({ botId, serverId, title })} ${message}`,
       null,
     );
   }

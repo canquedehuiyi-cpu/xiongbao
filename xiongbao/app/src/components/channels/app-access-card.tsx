@@ -1,7 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ConnectPrompt } from "@xiongbao/shared/connect-prompt";
+import { useState } from "react";
 import {
   AppAccessAction,
+  appAccessScope,
   appAccessSentence,
 } from "@/components/plugins/app-access-action";
 import { PluginLogo } from "@/components/plugins/plugin-logo";
@@ -10,6 +12,8 @@ import { agentQueryOptions } from "@/lib/agents/queries";
 import { type AppAccess, botAppQueryOptions } from "@/lib/app-access/queries";
 import { useDeclaredBotId } from "@/lib/copilot/active-bot";
 import { type CardPlace, useCarryOn } from "@/lib/copilot/carry-on";
+import { useConversation } from "@/lib/copilot/conversation";
+import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import {
   accessRequestKeys,
   accessRequestQueryOptions,
@@ -22,6 +26,11 @@ import {
   readAppAccessRequestAnswer,
 } from "../../../../shared/app-access-request";
 import { ConnectAppCard } from "./connect-app-card";
+
+/** What is sent as the person when they decide not to allow an app now: the task goes on without it. */
+export function goWithoutMessage(app: string): string {
+  return `先不用 ${app}，请用别的办法继续。`;
+}
 
 /**
  * `request_app_access` 的回答里的卡片，不是这个工具或不是卡片时为 null。
@@ -171,6 +180,17 @@ function LiveAppAccessCard({
   const name = access?.displayName ?? prompt.title;
   // Only asked for by "Let Research Bot use your Gmail?", the one sentence that names the Bot.
   const bot = useQuery(agentQueryOptions(agentId)).data?.name;
+  const edition =
+    useQuery(deploymentCapabilitiesQueryOptions()).data?.edition ?? "team";
+  const conversation = useConversation();
+  /** 「暂不」：这张卡先收起按钮，随时能再打开。没有给出任何权限，也不用记到服务器上。 */
+  const [declined, setDeclined] = useState(false);
+  const scope = access ? appAccessScope(access, edition) : null;
+  const decline = () => {
+    setDeclined(true);
+    // 这张卡还是对话里最新的一件事时，替他说一句，员工就换个办法接着做，不停在这里。
+    if (place?.latest) conversation?.ask(goWithoutMessage(name));
+  };
   const { carried, offer } = useCarryOn({
     place,
     ready: access ? access.state === "ready" : null,
@@ -206,12 +226,15 @@ function LiveAppAccessCard({
           {live.isPending ? null : access ? (
             <p className="text-muted-foreground text-sm">
               {access.state !== "ready"
-                ? refusedSentence(access, prompt, bot)
+                ? refusedSentence(access, prompt, bot, edition)
                 : carried || offer
                   ? `${name} 现在可以用了。`
                   : prompt.reason !== "access"
                     ? `${name} 现在可以用了。再说一次，员工就能用它。`
-                    : refusedSentence(access, prompt, bot)}
+                    : refusedSentence(access, prompt, bot, edition)}
+              {access.state !== "ready" && scope ? (
+                <span className="mt-1 block">{scope}</span>
+              ) : null}
             </p>
           ) : (
             <p className="text-muted-foreground text-sm" role="alert">
@@ -220,8 +243,28 @@ function LiveAppAccessCard({
           )}
         </div>
       </div>
-      {access && access.state !== "ready" ? (
-        <div className="flex justify-end">
+      {access && access.state !== "ready" && declined ? (
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <p className="text-muted-foreground text-sm" role="status">
+            先不用 {name}，没有给出任何权限。
+          </p>
+          <Button onClick={() => setDeclined(false)} size="sm" variant="ghost">
+            重新选择
+          </Button>
+        </div>
+      ) : access && access.state !== "ready" ? (
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {/* 只有这一步归他自己做时才有「暂不」；要管理员做的，他本来就没有要答应的。 */}
+          {scope ? (
+            <Button
+              aria-label={`暂不使用 ${name}`}
+              onClick={decline}
+              size="sm"
+              variant="ghost"
+            >
+              暂不
+            </Button>
+          ) : null}
           <AppAccessAction
             access={access}
             account={prompt.account}
@@ -281,6 +324,7 @@ function refusedSentence(
   access: AppAccess,
   prompt: ConnectPrompt,
   bot: string | undefined,
+  edition: "team" | "personal",
 ): string {
   if (
     access.state === "shared_not_connected" &&
@@ -288,5 +332,5 @@ function refusedSentence(
     !access.requestKind
   )
     return `组织的 ${access.displayName} 账号需要重新连接，只有管理员能重新连接。`;
-  return appAccessSentence(access, bot);
+  return appAccessSentence(access, bot, edition);
 }

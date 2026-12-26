@@ -1,4 +1,5 @@
 import type { Message } from "@ag-ui/client";
+import { ONCE_ONLY_SOURCES } from "@xiongbao/shared/standing-rule";
 import { z } from "zod";
 import { desktopActionWordsOf } from "../../../shared/desktop-control";
 import { CODING_TOOL_GOVERNED_LIKE } from "../computer/schema";
@@ -1472,7 +1473,7 @@ export const APP_TOOL_MAY_CHANGE =
  * 0012): asked like a write, and the card says where the claims can be trusted.
  */
 export const APP_TOOL_UNTRUSTED_READ_ONLY =
-  "这个本机应用说这个操作只读，但你还没有信任它的只读声明，所以先请你批准。如果信得过这个应用，可以在「设置 › 我的设备」里为它打开「只读免审」。";
+  "这个本机应用说这个操作只读，但你还没有信任它的只读声明，所以先请你批准。如果信得过这个应用，可以在「设置 › 电脑与设备」里为它打开「只读免审」。";
 // --- app discovery (sub-project 3) ---
 /** The tool that enables a discovered local app; it always needs the person's approval. */
 export const APP_ENABLE_TOOL = "computer_app_enable";
@@ -2107,7 +2108,7 @@ export async function decideAction(input: {
           floor.source === "dangerous_command"))) &&
     decided.behaviour === "ask";
   // --- end desktop control ---
-  const outcome: ApprovalPolicyOutcome =
+  const settled: ApprovalPolicyOutcome =
     floor && (decided.behaviour === "allow" || restated)
       ? {
           behaviour: "ask",
@@ -2122,6 +2123,17 @@ export async function decideAction(input: {
           ...(floor === onceOnly && closed ? { closed: true as const } : {}),
         }
       : decided;
+  /*
+   * A floor asks after every rule, so a standing answer given on this card would be saved and never
+   * read: the same step would ask again the next time. The card then offers Allow once and Deny only,
+   * whichever asked first (the floor itself, or the person's "ask before changes").
+   */
+  const outcome: ApprovalPolicyOutcome =
+    floor &&
+    settled.behaviour === "ask" &&
+    !ONCE_ONLY_SOURCES.has(settled.source)
+      ? { ...settled, closed: true }
+      : settled;
   // --- app discovery (sub-project 3) ---
   /*
    * Enabling an app asked about only because of the person's "ask before changes" default or the

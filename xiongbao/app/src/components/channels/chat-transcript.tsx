@@ -2080,7 +2080,7 @@ export function ServerToolLine({
   const body = refused ? reason : answer;
   // A Team Bot asking to use this person's own account draws its consent card, not the sentence.
   const consent = refused ? readTeamBotConsent(body) : null;
-  if (consent) return <TeamBotConsentCard {...consent} />;
+  if (consent) return <TeamBotConsentCard {...consent} place={place} />;
   /*
    * An app this call could not use draws a card with the step that fixes it, not the name of a
    * screen: a refusal carrying the marker, or the answer of the one tool whose whole job is to put

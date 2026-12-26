@@ -189,9 +189,13 @@ export function clearTeamBotConsentsMutationOptions(queryClient: QueryClient) {
 export const TEAM_BOT_CONSENT_MARKER = "[team-bot-consent]";
 
 /** A consent refusal's card data, or null for any other tool result. */
-export function readTeamBotConsent(
-  text: string | undefined,
-): { botId: string; serverId: string; message: string } | null {
+export function readTeamBotConsent(text: string | undefined): {
+  botId: string;
+  serverId: string;
+  /** The app's own name. Absent from a refusal written before the server said it. */
+  title?: string;
+  message: string;
+} | null {
   if (!text?.startsWith(TEAM_BOT_CONSENT_MARKER)) return null;
   const rest = text.slice(TEAM_BOT_CONSENT_MARKER.length);
   const end = rest.indexOf("}");
@@ -200,12 +204,14 @@ export function readTeamBotConsent(
     const parsed = JSON.parse(rest.slice(0, end + 1)) as {
       botId?: unknown;
       serverId?: unknown;
+      title?: unknown;
     };
     if (typeof parsed.botId !== "string" || typeof parsed.serverId !== "string")
       return null;
     return {
       botId: parsed.botId,
       serverId: parsed.serverId,
+      ...(typeof parsed.title === "string" ? { title: parsed.title } : {}),
       message: rest.slice(end + 1).trim(),
     };
   } catch {

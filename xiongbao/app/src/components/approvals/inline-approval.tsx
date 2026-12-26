@@ -78,7 +78,7 @@ const CHOICE_WORDS: Record<
   },
   deny: {
     label: "拒绝",
-    description: "员工不去做，并知道你拒绝了。",
+    description: "员工不做这一步，会知道你拒绝了。想让它再试，跟它说一声就行。",
     done: "已拒绝",
     tone: "negative",
   },

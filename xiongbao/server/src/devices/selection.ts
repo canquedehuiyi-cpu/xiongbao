@@ -56,7 +56,7 @@ const DEFAULT_MAX_PINS = 10_000;
 const noTenant = (botId: string) =>
   `${botId} does not belong to a tenant with machines of its own.`;
 const NO_PAIRED_MACHINE =
-  "This workspace has no paired machine to carry out the work on. Pair one from the Devices page.";
+  "这件事要在你的电脑上做，但还没有连接电脑。请到「设置 › 电脑与设备」连接一台，再让员工接着做。";
 
 type Pin = { tenantId: string; deviceId: string; at: number };
 

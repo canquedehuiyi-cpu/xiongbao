@@ -66,7 +66,7 @@ function markCarriedOn(toolCallId: string): boolean {
 
 /** What is sent as the person when the task carries on. Short, and true whoever made it ready. */
 export function carryOnMessage(app: string): string {
-  return `${app} is ready now. Please carry on.`;
+  return `${app} 已经可以用了，请继续刚才的任务。`;
 }
 
 /**

@@ -1778,6 +1778,34 @@ describe("SEC1: the floors in the decision (§4.2)", () => {
     ).toBe("allow");
   });
 
+  test("a floor that asks after every rule offers no standing answer, whichever asked first", async () => {
+    // Asked by the floor over an allow rule, and by the person's own "ask before changes" with the
+    // floor behind it: 总是允许 or 在这段对话里都允许 would be saved and then never read.
+    for (const over of [
+      { personal: [rule("allow", { toolRef: "computer_run_command" })] },
+      { askBeforeChanges: true },
+    ]) {
+      const outcome = await decideAction({
+        ...base,
+        candidate: command("rm -rf ~"),
+        ...over,
+        security,
+      });
+      expect(outcome).toMatchObject({ behaviour: "ask", closed: true });
+      expect(offersStandingRule({ policy: outcome })).toBe(false);
+    }
+    // An ordinary command asked about only by the person's own setting still offers one.
+    const ordinary = await decideAction({
+      ...base,
+      candidate: command("ls -la"),
+      askBeforeChanges: true,
+      security,
+    });
+    expect(ordinary.behaviour).toBe("ask");
+    expect(ordinary.closed).toBeUndefined();
+    expect(offersStandingRule({ policy: ordinary })).toBe(true);
+  });
+
   test("the floor only raises: a hand-off rule keeps the hand-off", async () => {
     const outcome = await decideAction({
       ...base,

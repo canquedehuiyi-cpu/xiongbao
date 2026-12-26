@@ -227,7 +227,7 @@ describe("each task picks its own machine", () => {
   test("a tenant with no paired machine is refused, and a Bot with no tenant too", async () => {
     const selector = selectorFor([], () => false);
     await expect(selector.forTask("bot-1", "run-1")).rejects.toThrow(
-      "no paired machine",
+      "还没有连接电脑",
     );
     await expect(selector.forBot("stray")).rejects.toThrow(
       "does not belong to a tenant",
@@ -368,7 +368,7 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
   test("no machine, or a Bot of nobody's, is a refusal", async () => {
     const selector = person(() => [], new Set());
     expect(selector.among(TENANT, [])).toBeNull();
-    await expect(selector.forBot("bot-1")).rejects.toThrow("no paired machine");
+    await expect(selector.forBot("bot-1")).rejects.toThrow("还没有连接电脑");
     await expect(selector.forBot("shipped")).rejects.toThrow(
       "does not belong to a tenant",
     );
