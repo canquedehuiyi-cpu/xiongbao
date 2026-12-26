@@ -314,6 +314,7 @@ test("an answer resumes the responsibility run that is waiting for it", async ()
     ownerUserId: owner,
     question: question(),
     response: "Latte, please.",
+    answeredAt: "2026-12-01T08:00:00.000Z",
     messageId: "person-response:2",
     runTurn: never,
     responsibilities: store,
@@ -324,7 +325,12 @@ test("an answer resumes the responsibility run that is waiting for it", async ()
     responsibilityId: responsibility.id,
   });
   expect(resumed).toEqual([
-    [owner, "run-asked", { content: "The person answered: Latte, please." }],
+    [
+      owner,
+      "run-asked",
+      { content: "The person answered: Latte, please." },
+      { said: true, at: "2026-12-01T08:00:00.000Z" },
+    ],
   ]);
 });
 

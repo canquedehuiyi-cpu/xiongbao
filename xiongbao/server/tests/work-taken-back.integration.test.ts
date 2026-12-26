@@ -20,7 +20,7 @@ import {
   type ApprovalContinuation,
   withApprovalContext,
 } from "../src/approvals/types";
-import { carriedOnBy, handoffInitiator } from "../src/audit";
+import { carriedOnBy, goesOn, handoffInitiator } from "../src/audit";
 import { automationFiringInitiator } from "../src/automations/initiator";
 import { createAutomationStore } from "../src/automations/store";
 import { createChannelStore } from "../src/channels/routes";
@@ -762,6 +762,12 @@ for (const [what, { given, off }] of Object.entries(TOOLS)) {
   for (const [where, told] of Object.entries({
     "in the conversation": (): AuditInitiator => ({ kind: "person" }),
     "in answer to what its last turn had asked": (by: AuditInitiator) =>
+      carriedOnBy(by, {
+        said: true,
+        at: new Date(Date.now() + 1).toISOString(),
+      }),
+    // As an earlier version saved it.
+    "in an answer nobody noted the time of": (by: AuditInitiator) =>
       carriedOnBy(by, { said: true }),
   }))
     test(`${what}: done because its person says so ${where}, it takes back what waited`, async () => {
@@ -775,7 +781,45 @@ for (const [what, { given, off }] of Object.entries(TOOLS)) {
       await poll(async () => (await queue.pending(here.target)) === 0);
       expect(here.ran).toEqual([]);
     });
+
+  test(`${what}: in the turn its person's answer began, it takes back what waited before the answer and not what the answer asked for`, async () => {
+    const here = await world(`word-${Object.keys(TOOLS).indexOf(what)}`);
+    const { id, by } = await given(here);
+    await here.asks("echo earlier", { by });
+    await settle(5);
+    const at = await here.as(() => momentAgo(database, 0));
+    const answered = carriedOnBy(by, { said: true, at });
+    const runId = await here.turn();
+    await here.asks("echo as-answered", { by: answered, runId });
+    await here.as(() => inTurnOf(answered, () => off(here, id)));
+    await here.asks("echo rest-of-it", { by: answered, runId });
+    here.comesOnline();
+    await poll(async () => (await queue.pending(here.target)) === 0);
+    expect(here.ran).toEqual(["echo as-answered", "echo rest-of-it"]);
+  });
 }
+
+test("a routine its person switched off and on again since: a turn that switches it off on their earlier answer has it off", async () => {
+  const here = await world("word-late");
+  const { id, by } = await routine(here);
+  const before = await here.as(() => momentAgo(database, 0));
+  await settle(5);
+  await here.as(() => routines.setEnabled(here.tenant, id, false));
+  await here.as(() => routines.setEnabled(here.tenant, id, true));
+  await here.as(() =>
+    routines.update(here.tenant, id, { enabled: false }, { before }),
+  );
+  const { botId, threadId } = here.beside;
+  expect(
+    await outcome(
+      here.asks("echo handed-off", {
+        in: here.beside,
+        by: handoffInitiator(here.botId, by),
+        runId: await here.turn(threadId, botId),
+      }),
+    ),
+  ).toBe(notDone("routine"));
+});
 
 /*
  * A turn that had waited for its person goes on in one that begins later: after they came back to it, or
@@ -821,6 +865,41 @@ for (const way of ["stop", "later", "pause"] as const)
     here.comesOnline();
     await settle(50);
     expect(here.ran).toEqual([]);
+  });
+
+/** They cancelled 「请登录网站」, said no to a step, or never came: the turn goes on, and it is the one it was. */
+for (const way of ["stop", "later", "pause"] as const)
+  test(`a turn that waited says it goes on without its person, who had said ${way}: its step is not left waiting`, async () => {
+    const here = await world(`alone-${way}`);
+    const waited = {
+      initiator: { kind: "person" as const },
+      runId: await here.turn(),
+    };
+    await settle(5);
+    await here.back[way]();
+    if (way === "pause") await here.back.resume();
+    // A second wait that nobody came to either: still the first turn.
+    const once = carriedOnBy(waited.initiator, goesOn(waited, undefined));
+    const twice = carriedOnBy(
+      once,
+      goesOn({ initiator: once, runId: await here.turn() }, undefined),
+    );
+    for (const by of [once, twice])
+      expect(
+        await outcome(
+          here.asks("echo without-them", { by, runId: await here.turn() }),
+        ),
+      ).toBe(notDone(TAKEN[way]));
+    // What they had said before that turn began is not about it.
+    const next = { initiator: waited.initiator, runId: await here.turn() };
+    expect(
+      await outcome(
+        here.asks("echo the-next", {
+          by: carriedOnBy(next.initiator, goesOn(next, undefined)),
+          runId: await here.turn(),
+        }),
+      ),
+    ).toBe("queued");
   });
 
 for (const [what, { why, given, turns }] of Object.entries(SWITCHED)) {

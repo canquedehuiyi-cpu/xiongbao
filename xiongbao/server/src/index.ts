@@ -2330,8 +2330,8 @@ await startupLifecycle.run(async (startup) => {
     resume: (request, hold, failed) =>
       createSignInResumer({
         database,
-        resumeResponsibility: (owner, runId, result) =>
-          responsibilityStore.resumeWaiting(owner, runId, result),
+        resumeResponsibility: (owner, runId, result, resumed) =>
+          responsibilityStore.resumeWaiting(owner, runId, result, resumed),
         continueTurn: (input) => continueWaitingTurn("sign-in", input, hold),
         recordReply: recordWaitReply,
         board: taskProjector,
@@ -4718,8 +4718,8 @@ await startupLifecycle.run(async (startup) => {
     });
     const resumeWait = createWaitResumer({
       database,
-      resumeResponsibility: (owner, runId, result) =>
-        responsibilityStore.resumeWaiting(owner, runId, result),
+      resumeResponsibility: (owner, runId, result, resumed) =>
+        responsibilityStore.resumeWaiting(owner, runId, result, resumed),
       continueTurn: (input) => continueWaitingTurn("computer-wait", input),
       recordReply: recordWaitReply,
       board: taskProjector,

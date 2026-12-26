@@ -39,6 +39,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { refuseExternalEmployeeWork } from "../agents/acp/external";
+import type { SwitchedOff } from "../agents/run-mode";
 import { channelUserGroupAccessSql } from "../auth/org-groups";
 import {
   conversationCalled,
@@ -278,9 +279,6 @@ export type RoutinePatch = Partial<{
   enabled: boolean;
 }>;
 
-/** The server switched it off after too many failures, or an employee did on its own: nobody took anything back. */
-type ByItself = { byItself?: boolean };
-
 export type RoutineStore = {
   create(input: RoutineInput): Promise<Routine>;
   /**
@@ -298,9 +296,9 @@ export type RoutineStore = {
     ownerUserId: string,
     id: string,
     patch: RoutinePatch,
-    options?: ByItself,
+    options?: SwitchedOff,
   ): Promise<Routine>;
-  remove(ownerUserId: string, id: string, options?: ByItself): Promise<void>;
+  remove(ownerUserId: string, id: string, options?: SwitchedOff): Promise<void>;
   /**
    * Record that this routine runs this goal, when it records none yet: its firing ran the goal with
    * `run_goal`. False when it is not this owner's and Bot's routine, or already records a goal.
@@ -315,7 +313,7 @@ export type RoutineStore = {
     ownerUserId: string,
     id: string,
     enabled: boolean,
-    options?: ByItself,
+    options?: SwitchedOff,
   ): Promise<void>;
   /**
    * Run now (the page's Test): opens a run row for the owner's own enabled routine. Refused for a
@@ -862,7 +860,7 @@ export function createRoutineStore(database: Database): RoutineStore {
     ownerUserId: string,
     id: string,
     patch: RoutinePatch,
-    { byItself = false }: ByItself = {},
+    { byItself, before }: SwitchedOff = {},
   ): Promise<Routine> {
     const { enabled: _enabled, title: _title, ...content } = patch;
     const edited = Object.values(content).some((value) => value !== undefined);
@@ -944,6 +942,7 @@ export function createRoutineStore(database: Database): RoutineStore {
       if (rows.length > 0 && patch.enabled === false && !byItself)
         await writeTakenBack(transaction, ownerUserId, `routine:${id}`, {
           why: "routine",
+          ...(before ? { before } : {}),
         });
       if (enabling)
         await switchedOnAgain(transaction, ownerUserId, `routine:${id}`);
@@ -1134,7 +1133,7 @@ export function createRoutineStore(database: Database): RoutineStore {
       );
     },
 
-    async remove(ownerUserId, id, { byItself = false } = {}) {
+    async remove(ownerUserId, id, { byItself, before } = {}) {
       // Hard, unlike a channel: nothing reads a routine that was deleted, and its runs cascade.
       await database.transaction(async (transaction) => {
         const deleted = await transaction
@@ -1147,6 +1146,7 @@ export function createRoutineStore(database: Database): RoutineStore {
         if (!byItself)
           await writeTakenBack(transaction, ownerUserId, `routine:${id}`, {
             why: "routine",
+            ...(before ? { before } : {}),
           });
       });
     },

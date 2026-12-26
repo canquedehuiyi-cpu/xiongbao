@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
-import { CopilotKitContext as ChatRuntimeContext } from "@copilotkit/react-core/v2/context";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, renderHook } from "@testing-library/react";
@@ -19,6 +18,7 @@ import {
   type ToolGroup,
   useDrawnTool,
 } from "../src/components/channels/tool-activity";
+import { ChatCoreProvider } from "./chat-core-provider";
 
 beforeAll(() => GlobalRegistrator.register());
 afterEach(cleanup);
@@ -201,18 +201,14 @@ test("a tool step is named in words and counted as tools", () => {
 
 test("the tools the agent SDK has a renderer for are the ones the app draws", () => {
   const wrapper = ({ children }: { children: ReactNode }) => (
-    <ChatRuntimeContext.Provider
-      value={
-        {
-          copilotkit: {
-            renderToolCalls: [{ name: "showBarChart" }],
-            subscribe: () => ({ unsubscribe() {} }),
-          },
-        } as never
-      }
+    <ChatCoreProvider
+      core={{
+        renderToolCalls: [{ name: "showBarChart" }],
+        subscribe: () => ({ unsubscribe() {} }),
+      }}
     >
       {children}
-    </ChatRuntimeContext.Provider>
+    </ChatCoreProvider>
   );
   const { result } = renderHook(() => useDrawnTool(), { wrapper });
   expect(result.current("showBarChart")).toBe(true);

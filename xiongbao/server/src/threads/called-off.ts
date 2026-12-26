@@ -88,20 +88,35 @@ type Scope =
   | `automation:${string}`;
 const keyOf = (tenantId: string, scope: Scope) => `${tenantId}/${scope}`;
 
-/** Write down that the person took back what they had asked for until `at`, or now. In their own frame. */
+/**
+ * Write down that the person took back what they had asked for until `at`, or now. `before`: until just
+ * before then, where what they asked for at that very moment is wanted. In their own frame.
+ */
 export async function writeTakenBack(
   handle: Handle,
   tenantId: string,
   scope: Scope,
-  { at, why, deviceId }: { at?: string; why: CalledOff; deviceId?: string },
+  {
+    at,
+    before,
+    why,
+    deviceId,
+  }: { at?: string; before?: string; why: CalledOff; deviceId?: string },
 ): Promise<void> {
   const said = JSON.stringify({ why, ...(deviceId ? { deviceId } : {}) });
+  const until = before
+    ? sql`${moment(before)} - interval '1 microsecond'`
+    : at
+      ? moment(at)
+      : sql`clock_timestamp()`;
   await handle.execute(sql`
     insert into ${workItems} (tenant_id, kind, key, finished_at, payload)
-    values (${tenantId}, ${TAKEN_BACK}, ${keyOf(tenantId, scope)}, ${at ? moment(at) : sql`clock_timestamp()`}, ${said}::text::jsonb)
+    values (${tenantId}, ${TAKEN_BACK}, ${keyOf(tenantId, scope)}, ${until}, ${said}::text::jsonb)
     on conflict (kind, key) do update
-      set finished_at = excluded.finished_at, payload = excluded.payload, updated_at = now()
-      where ${workItems.finishedAt} < excluded.finished_at`);
+      set finished_at = greatest(${workItems.finishedAt}, excluded.finished_at),
+        payload = case when ${workItems.finishedAt} < excluded.finished_at then excluded.payload
+          else ${workItems.payload} - 'again' end,
+        updated_at = now()`);
 }
 
 /**
@@ -127,19 +142,24 @@ export async function momentAgo(handle: Handle, ago: number): Promise<string> {
 }
 
 /**
- * When a step was asked for: when its turn began, or when the person last had it go on ({@link Work}
- * `decidedAt`), which may be a while before the turn that goes on finds its conversation free. Not when it
+ * When a step was asked for: when its turn began, or the one that turn is still part of (`turn`), or when the
+ * person last had it go on ({@link Work} `decidedAt`), which may be a while before the turn that goes on
+ * finds its conversation free. Not when it
  * turns up at the computer: it may have been looked at for a while on its way there, and what they did
  * meanwhile counts. In the frame of the person whose turn it is.
  */
 export async function askedAt(
   handle: Handle,
-  { runId, decidedAt }: { runId?: string | undefined; decidedAt?: string },
+  {
+    runId,
+    turn,
+    decidedAt,
+  }: { runId?: string | undefined; turn?: string; decidedAt?: string },
 ): Promise<string> {
   const [asked] = await handle.execute<{ at: string }>(sql`
     select coalesce(
       ${decidedAt ?? null}::text::timestamptz,
-      (select created_at from ${threadRuns} where ${threadRuns.id} = ${runId ?? ""}),
+      (select min(created_at) from ${threadRuns} where ${threadRuns.id} in (${runId ?? ""}, ${turn ?? ""})),
       clock_timestamp())::text as at`);
   return (asked as { at: string }).at;
 }

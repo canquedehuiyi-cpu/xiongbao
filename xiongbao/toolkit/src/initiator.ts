@@ -4,13 +4,16 @@
  */
 export type AuditInitiator = Cause & {
   /**
-   * The turn is one carried on because its person came back to it: when they did, and whether with words
-   * of their own (`said`) or by approving something. Of this one turn: whoever carries on the next writes
-   * it anew (`carriedOnBy` in audit.ts), and an initiator read back from storage may be without it.
+   * The turn is one that had waited for its person and goes on. Whoever carries on the next says it anew
+   * (`carriedOnBy` in audit.ts), and an initiator read back from storage may be without it.
    */
   resumed?: Resumed;
 };
-export type Resumed = { at?: string; said?: true };
+/**
+ * `at`: when its person came back to it, with words of their own (`said`) or by approving something. Without
+ * it, `turn`: the turn it is still part of, since nobody came back. They said no, or the time ran out.
+ */
+export type Resumed = { at?: string; said?: true; turn?: string };
 type Cause =
   | {
       kind: "person";
