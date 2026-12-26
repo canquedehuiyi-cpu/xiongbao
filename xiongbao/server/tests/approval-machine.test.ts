@@ -179,8 +179,10 @@ function deployment() {
       gateway.callApp(BOT, actor, { app: "Files", tool: "delete" }),
     computer_desktop_launch: () =>
       gateway.launchDesktopApp(BOT, actor, { app: "notepad" }),
-  };
+  } satisfies Record<string, () => Promise<unknown>>;
   type Call = keyof typeof calls;
+  /** What a call answers differs per tool, and no test here reads it. */
+  const callTool = (toolName: Call): Promise<unknown> => calls[toolName]();
 
   return {
     sent,
@@ -207,15 +209,15 @@ function deployment() {
     },
     call: (toolName: Call, toolCallId?: string) =>
       withApprovalContext(continuation(toolName, toolCallId), () =>
-        calls[toolName](),
-      ) as Promise<unknown>,
+        callTool(toolName),
+      ),
     /** The person allows it, and the server carries it out as the resume sweep does. */
     async allow(toolName: Call, during?: () => void) {
       const row = rows.get("approval-call-1") as ApprovalRecord;
       row.status = "approved";
       row.decidedAt = new Date();
       const tool = () =>
-        withApprovalContext(continuation(toolName), () => calls[toolName]());
+        withApprovalContext(continuation(toolName), () => callTool(toolName));
       await service.resume(OWNER, row.id, {
         validate: (action: ApprovalRecord["action"]) =>
           service.validateReentry(action, tool),
