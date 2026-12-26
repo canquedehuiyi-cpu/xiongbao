@@ -1,15 +1,18 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { createFileRoute, Link, useSearch } from "@tanstack/react-router";
+import {
+  createFileRoute,
+  Link,
+  useNavigate,
+  useRouter,
+  useSearch,
+} from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import { AgentCard } from "@/components/agents/agent-card";
-import {
-  ALWAYS_ASKS,
-  HANDED_TO_YOU,
-} from "@/components/approvals/ask-first-copy";
 import { summonAnchor } from "@/components/bots/summon-card";
 import {
   Composer,
+  type ComposerDraft,
   toAgentOptions,
   toGroupOptions,
   withGroupMembers,
@@ -26,7 +29,6 @@ import {
   BearMascot,
   WorkbenchEmpty,
 } from "@/components/layout/workbench-empty";
-import { AccountLinkGuide } from "@/components/onboarding/account-link-guide";
 import { StarterSuggestions } from "@/components/starter-tour/starter-suggestions";
 import { TalentMarketLink } from "@/components/summon/talent-market-link";
 import { Empty, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
@@ -34,11 +36,23 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { defaultAgentProfile } from "@/lib/agents/default-agent";
 import { type AgentProfile, agentListQueryOptions } from "@/lib/agents/queries";
 import type { AuthenticatedUser } from "@/lib/auth/queries";
-import { currentUserQueryOptions, hasOwnName } from "@/lib/auth/queries";
-import { onFailedStart, takeFailedStart } from "@/lib/channels/pending-start";
+import { currentUserQueryOptions } from "@/lib/auth/queries";
+import {
+  beginPendingStart,
+  endPendingStart,
+  onFailedStart,
+  pendingStartPath,
+  stashFailedStart,
+  takeFailedStart,
+} from "@/lib/channels/pending-start";
 import { channelListQueryOptions } from "@/lib/channels/queries";
-import { useStartFromWords } from "@/lib/channels/start-from-words";
+import {
+  CoworkerRoutingRefusedError,
+  routeMessage,
+} from "@/lib/channels/route";
+import { firstMessagePreview, useStartChannel } from "@/lib/channels/start";
 import { appConfig } from "@/lib/generated/application-config";
+import { newId } from "@/lib/new-id";
 import { useAnyBotSkillCommands } from "@/lib/plugins/skill-commands";
 import { wakerGroupsQueryOptions } from "@/lib/waker-groups/queries";
 
@@ -72,8 +86,10 @@ function homeGreeting(
   user: AuthenticatedUser | null | undefined,
   noConversations: boolean,
 ): string {
-  if (!noConversations || !user || !hasOwnName(user)) return "开始新对话";
-  return `${user.name?.trim()}，你好！今天想做点什么？`;
+  const name = user?.name?.trim();
+  if (!noConversations || !name || user?.needsName || name === user?.email)
+    return "开始新对话";
+  return `${name}，你好！今天想做点什么？`;
 }
 
 function RouteComponent() {
@@ -89,6 +105,9 @@ function RouteComponent() {
   // Groups expand into their members in the `@` menu (spec B1); a failed read just lists no Groups.
   const groups = useQuery(wakerGroupsQueryOptions()).data;
   const roster = toAgentOptions(agents);
+  const { start, startChosen, pending } = useStartChannel();
+  const router = useRouter();
+  const navigate = useNavigate();
   // A start that failed behind its placeholder comes back here: its words in the box, its reason
   // under it, the way a failed send always left them. Taken on mount, and again whenever one fails
   // while this page is open (somebody who came back here before it failed is looking at it).
@@ -155,9 +174,64 @@ function RouteComponent() {
     agents,
     agents?.find((agent) => agent.visibility === "public"),
   );
-  const { startFromWords, startChosen, pending } = useStartFromWords(
-    fallback?.id,
-  );
+
+  /**
+   * Pick the Bot and make the channel behind the placeholder `pendingId`.
+   *
+   * A channel is pinned to one coworker for the life of its thread, so the coworker is chosen now,
+   * before it is created. An `@` is an explicit choice and is honoured as-is. With no `@`, the
+   * message is routed to the coworker it is for; if that routing cannot run, it falls back to the
+   * same default the composer used to always use.
+   *
+   * Runs on after this page has unmounted, which is the point. A failure goes back to the home
+   * composer with the words and the reason, and the person is taken there only if they are still
+   * looking at the placeholder; otherwise the next home page they open shows it.
+   */
+  const startBehind = async (pendingId: string, draft: ComposerDraft) => {
+    // A `/` skill stays at the start of the words, where the server finds it and gives the Bot its
+    // instructions, only if the Bot holds it (server/src/plugins/picked-skill.ts).
+    // 附件先放在输入框里（`deferUploads`），和新对话页一样由开始对话的流程在建好对话之后上传。
+    const files = draft.files ?? [];
+    try {
+      if (draft.agentId) {
+        // Recorded and started as one sequence, shared with `/channel/new`: the person already
+        // decided, and the trail has to say so wherever they decided it.
+        await startChosen(
+          draft.agentId,
+          draft.text,
+          undefined,
+          pendingId,
+          files,
+        );
+        return;
+      }
+      let agentId: string | undefined;
+      try {
+        agentId = (await routeMessage(draft.text, undefined, draft.commandIds))
+          .agentId;
+      } catch (caught) {
+        if (
+          draft.commandIds.length ||
+          caught instanceof CoworkerRoutingRefusedError
+        )
+          throw caught;
+        agentId = fallback?.id;
+      }
+      if (!agentId) throw new Error("没有可以接收这条消息的员工，请刷新页面。");
+      await start(agentId, draft.text, undefined, pendingId, files);
+    } catch (caught) {
+      // 附件和字一起回到首页的输入框（审计 F10）：没开始成的对话，选过的文件也不该丢。
+      stashFailedStart({
+        text: draft.text,
+        error: caught instanceof Error ? caught.message : "对话没能开始。",
+        ...(files.length > 0 ? { files } : {}),
+      });
+      if (router.state.location.pathname === pendingStartPath(pendingId))
+        await navigate({ replace: true, to: "/" });
+    } finally {
+      endPendingStart(pendingId);
+    }
+  };
 
   return (
     <>
@@ -177,22 +251,15 @@ function RouteComponent() {
           <h1 className="mt-1.5 font-semibold text-[26px] leading-[1.18] tracking-[-0.02em]">
             {homeGreeting(user, noConversations)}
           </h1>
-          {/*
-           * 新人的下一步只有一个：在下面写一句。自己的分身从注册那一刻起就能接活，不用先召唤谁；真的一位
-           * 员工都没有时才指去人才市场。
-           */}
-          {!noConversations || agents === undefined ? null : fallback ? (
-            <p className="mt-[10px] text-[13px] text-muted-foreground">
-              在下面写一句要做的事，按回车就开始。
-            </p>
-          ) : (
+          {noConversations ? (
+            // A new person: every conversation starts from an employee they summoned on 人才市场.
             <div className="mt-[10px] flex flex-col items-center gap-2">
               <p className="text-[13px] text-muted-foreground">
                 先去「人才市场」召唤一位员工，再和它对话。
               </p>
               <TalentMarketLink />
             </div>
-          )}
+          ) : null}
         </div>
         <div
           className="mt-[26px] w-full flex flex-col items-center"
@@ -233,8 +300,6 @@ function RouteComponent() {
             // 还没有对话：附件先放在输入框里，发出第一条消息、对话建好之后再上传，和新对话页一样（审计 F10）。
             deferUploads
             disabled={!fallback}
-            // 新人到了首页就能直接打字。下面示例、交接来的话各有自己的 `autoFocus`，会盖过这一个。
-            autoFocus={noConversations}
             // The box reads its words once, when it mounts; a start that fails while this page is
             // open, or an example picked under it, is a new box with them in it.
             key={restores}
@@ -257,8 +322,21 @@ function RouteComponent() {
                   ? { initialValue: asked, autoFocus: true }
                   : {})}
             onSubmit={async (draft) => {
+              // The conversation opens NOW, as a placeholder showing the message, and the Bot is
+              // picked and the channel made behind it; see `pending-start.ts`. Waiting here for
+              // both is what kept send looking dead for seconds.
               setError(null);
-              await startFromWords(draft);
+              const pendingId = newId();
+              // 占位页画的那一条：带附件时说一句附件正在上传，和新对话页一样。
+              beginPendingStart(pendingId, {
+                text: firstMessagePreview(draft.text, draft.files ?? []),
+                agentId: draft.agentId,
+              });
+              await navigate({
+                params: { startId: pendingId },
+                to: "/start/$startId",
+              });
+              void startBehind(pendingId, draft);
             }}
           />
           {fallback ? (
@@ -268,14 +346,6 @@ function RouteComponent() {
               会自动交给对应的员工。输入 <code>@</code> 可以自己选。
             </p>
           ) : null}
-          {/* 第一次来就说清楚哪些事一定先问：不用设置，默认就是这样。设置 › 审批与安全 里是同一句。 */}
-          {fallback && noConversations ? (
-            <p className="mt-1 w-full max-w-2xl text-[12px] text-faint text-center">
-              {ALWAYS_ASKS}
-              {HANDED_TO_YOU}
-            </p>
-          ) : null}
-          {noConversations ? <AccountLinkGuide /> : null}
           {error ? (
             <p
               className="mt-2 w-full max-w-2xl rounded-[12px] border border-signal/30 bg-signal-soft px-3 py-2 text-[13px] text-signal-ink"

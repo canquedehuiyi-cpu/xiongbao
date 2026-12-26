@@ -85,7 +85,6 @@ tests/approval-exact-object-header.test.ts
 tests/approval-exact-object-wire.test.ts
 tests/approval-fresh-producer.test.ts
 tests/approval-lines.integration.test.ts
-tests/approval-machine.test.ts
 tests/approval-needs-conversation.test.ts
 tests/approval-open-transaction.integration.test.ts
 tests/approval-outcomes-for-person.test.ts
@@ -268,18 +267,13 @@ tests/chat-turn-notice.integration.test.ts
 tests/check-in-offer.test.ts
 tests/codex-parity-prompt.test.ts
 tests/coding-tools.test.ts
-tests/combo-address-race.integration.test.ts
 tests/combo-approvals.integration.test.ts
 tests/combo-closure-voids.integration.test.ts
-tests/combo-company-sign-in.integration.test.ts
 tests/combo-half-answer.integration.test.ts
 tests/combo-leftovers.integration.test.ts
 tests/combo-phone-leftovers.integration.test.ts
 tests/combo-seams.integration.test.ts
-tests/combo-sign-in-consent.integration.test.ts
 tests/combo-void.integration.test.ts
-tests/combo-waiting-cut.integration.test.ts
-tests/combo-waiting-void.integration.test.ts
 tests/combo-waits.integration.test.ts
 tests/combo-who-stopped.integration.test.ts
 tests/command-timeout.test.ts
@@ -352,7 +346,6 @@ tests/computer-waits.integration.test.ts
 tests/computer-wire-headers.test.ts
 tests/config-github-app.test.ts
 tests/config.test.ts
-tests/connect-computer-offer.test.ts
 tests/connection-siblings.integration.test.ts
 tests/connections-team-account-shape.integration.test.ts
 tests/connector-tokens-never-reach-computer.test.ts
@@ -375,7 +368,6 @@ tests/conversation-rename.integration.test.ts
 tests/conversation-sidebar-schema.integration.test.ts
 tests/conversation-sidebar.integration.test.ts
 tests/conversation-title.integration.test.ts
-tests/conversation-turns.integration.test.ts
 tests/copilot-forwarded-headers.test.ts
 tests/copilot-runtime-frames.integration.test.ts
 tests/copilot.test.ts
@@ -449,18 +441,6 @@ tests/dictation-provider.test.ts
 tests/dictation-routes.test.ts
 tests/dingtalk-wecom-channel.test.ts
 tests/directory-cache.test.ts
-tests/directory-claims-address.integration.test.ts
-tests/directory-claims-at-once.integration.test.ts
-tests/directory-claims.integration.test.ts
-tests/directory-entra-token.integration.test.ts
-tests/directory-eviction.integration.test.ts
-tests/directory-first-sign-in.integration.test.ts
-tests/directory-rename-with-work.integration.test.ts
-tests/directory-sign-in-address.integration.test.ts
-tests/directory-sign-in-at-once.integration.test.ts
-tests/directory-sign-in-bans.integration.test.ts
-tests/directory-sign-in-closed-sign-up.integration.test.ts
-tests/directory-takeover.integration.test.ts
 tests/dockerfile-coding-tools.test.ts
 tests/dockerfile-runtime-tree.test.ts
 tests/drizzle-column-mappers.test.ts
@@ -498,8 +478,6 @@ tests/feishu-store.integration.test.ts
 tests/file-evidence.test.ts
 tests/file-format-check.test.ts
 tests/form-check-guidance.test.ts
-tests/former-address-invitation.integration.test.ts
-tests/former-address.integration.test.ts
 tests/generated-media-group.integration.test.ts
 tests/generated-media.integration.test.ts
 tests/git-tools-approval-real.test.ts
@@ -509,7 +487,6 @@ tests/github-oauth-signup.test.ts
 tests/goal-conversation.integration.test.ts
 tests/goal-event-fold.test.ts
 tests/goal-run-busy-conversation.integration.test.ts
-tests/goal-run-cost.integration.test.ts
 tests/goal-run-one-card.integration.test.ts
 tests/goal-run-recurring.integration.test.ts
 tests/goal-run-restart.test.ts
@@ -645,7 +622,6 @@ tests/next-steps.test.ts
 tests/oauth-refresh-redirect.test.ts
 tests/offboarding-retirement.integration.test.ts
 tests/onboarding-routes.test.ts
-tests/one-at-a-time.test.ts
 tests/openai-compatible-endpoint.test.ts
 tests/org-group-channel-isolation.integration.test.ts
 tests/organization-auth.test.ts
@@ -866,7 +842,6 @@ tests/runner-browser.test.ts
 tests/runner-channel.test.ts
 tests/runner-dispatch.test.ts
 tests/runner-previous-release.test.ts
-tests/runner-socket-stubs.test.ts
 tests/runs-that-finish.test.ts
 tests/runtime-agents.integration.test.ts
 tests/runtime-own-runs.test.ts
@@ -875,7 +850,6 @@ tests/sandboxed-publication.integration.test.ts
 tests/sandboxed-routes.test.ts
 tests/sandboxed-save-fields.test.ts
 tests/schema.test.ts
-tests/scim-address-change.integration.test.ts
 tests/search-conversation-tool.test.ts
 tests/security-headers.test.ts
 tests/self-host-banner.test.ts
@@ -904,7 +878,6 @@ tests/shared-use-store.integration.test.ts
 tests/shared-use-unconfigured.test.ts
 tests/shared-use.test.ts
 tests/shipped-bot-instructions.test.ts
-tests/sign-in-carry-on.integration.test.ts
 tests/sign-up-closed.integration.test.ts
 tests/single-user-identity-store.integration.test.ts
 tests/single-user-identity.integration.test.ts

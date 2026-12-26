@@ -28,7 +28,7 @@ Rename-Item "$env:APPDATA\com.xiongbao.device" com.xiongbao.device.prod
 bun scripts/desktop-acceptance/run.ts
 ```
 
-**3. 配对到本机。** 打开设备端，展开「用配对码连接」，服务器填 `http://127.0.0.1:4780`，配对码填 `test`，点「配对」。连上后验收自动开始。
+**3. 配对到本机。** 打开设备端，服务器填 `http://127.0.0.1:4780`，配对码填 `test`，点「配对」。连上后验收自动开始。
 
 **4. 看着屏幕。** 脚本没让你动的时候，不要碰鼠标和键盘。第 6、7 项会请你按 Ctrl+Alt+Esc、动一下鼠标、连续晃动鼠标。
 

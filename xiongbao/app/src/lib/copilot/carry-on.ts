@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { rememberForSession } from "@/lib/session-memory";
 import { readCompat, writeCompat } from "@/lib/storage-compat";
 import { useConversation } from "./conversation";
 
@@ -29,13 +28,6 @@ import { useConversation } from "./conversation";
  * person was here, and the change is what they were waiting for. A card drawn already ready, in a
  * conversation opened after the change (an admin approved overnight), cannot know the person still
  * wants the task done, so it offers Continue and leaves it to them.
- *
- * AND ONLY A TASK OF THIS VISIT. Seeing the change is not enough for a card read back from the
- * history: an account that was disabled and restored, or signed in to another way, must not have what
- * it was doing before made up for it (docs/phone-tasks.md), and a computer that dials in by itself is
- * not the person asking again. So this page must have been there when the Bot asked
- * ({@link sawAsked}), or the person must have pressed something on the card in it. Kept in memory and
- * dropped with the sign-in, so a reload, another tab and the next sign-in all get the button.
  */
 
 /** Where an app card sits in its conversation, as the transcript knows it. */
@@ -72,18 +64,9 @@ function markCarriedOn(toolCallId: string): boolean {
   return true;
 }
 
-/** Tool calls this page was there for, and cards acted on in it, since the person signed in. */
-const ofThisVisit = new Set<string>();
-rememberForSession(() => ofThisVisit.clear());
-
-/** The Bot is making this call now, in front of the person, or they pressed something on its card. */
-export function sawAsked(toolCallId: string): void {
-  ofThisVisit.add(toolCallId);
-}
-
 /** What is sent as the person when the task carries on. Short, and true whoever made it ready. */
 export function carryOnMessage(app: string): string {
-  return `${app} 已经可以用了，请继续刚才的任务。`;
+  return `${app} is ready now. Please carry on.`;
 }
 
 /**
@@ -92,45 +75,19 @@ export function carryOnMessage(app: string): string {
  * `ready` is null until the card knows; only a known `false` counts as having seen the app blocked.
  * `blockedWhenAsked` says whether the app was out of reach when the Bot asked — what lets a card
  * drawn already ready offer Continue only where something changed since. Returns `carried` once
- * this card has carried on (here or in another tab), `offer` when a Continue is worth drawing, and
- * `byItself` when none will be needed.
+ * this card has carried on (here or in another tab), and `offer` when a Continue is worth drawing.
  */
 export function useCarryOn({
   place,
   ready,
   blockedWhenAsked,
-  waited = false,
-  hold = false,
-  before,
   app,
-  message,
 }: {
   place: CardPlace | undefined;
   ready: boolean | null;
   blockedWhenAsked: boolean;
-  /** The person set about making it ready from this card, in this page: as good as having seen it change. */
-  waited?: boolean;
-  /**
-   * What became ready is not what the person chose, or they chose to go without: never carry on for
-   * them. Continue is offered instead, for them to press.
-   */
-  hold?: boolean;
-  /**
-   * What has to be settled before the message goes out. If it fails nothing is sent, `error` says why
-   * and Continue is offered. It is given what `offer` was pressed with, nothing when the card carries
-   * on by itself.
-   */
-  before?: (picked?: string) => Promise<void>;
   app: string;
-  /** What is sent instead of {@link carryOnMessage}, for something that is not an app. */
-  message?: string;
-}): {
-  carried: boolean;
-  offer: ((picked?: string) => void) | null;
-  /** Once what it waits for is ready, the task goes on without a press: what the card may promise. */
-  byItself: boolean;
-  error: Error | null;
-} {
+}): { carried: boolean; offer: (() => void) | null } {
   const ask = useConversation()?.ask;
   const sawBlocked = useRef(false);
   // Only re-renders this card once it has sent, so `carried` is read again.
@@ -142,57 +99,22 @@ export function useCarryOn({
   const toolCallId = place?.toolCallId;
   const carried = toolCallId ? hasCarriedOn(toolCallId) : false;
   const can = Boolean(ask && toolCallId && place?.latest && ready === true);
-  const itself = can && !hold;
 
-  const [error, setError] = useState<Error | null>(null);
   const send = () => {
     if (!ask || !toolCallId || !markCarriedOn(toolCallId)) return;
-    ask(message ?? carryOnMessage(app));
+    ask(carryOnMessage(app));
     rerender((count) => count + 1);
-  };
-  const settling = useRef(false);
-  /** Whether this card, as it is drawn now, may still speak: gone or moved on from, it may not. */
-  const may = useRef(false);
-  useEffect(() => {
-    may.current = can;
-    return () => {
-      may.current = false;
-    };
-  }, [can]);
-  const go = async (picked?: string) => {
-    if (!before) return send();
-    if (!can || settling.current || carried) return;
-    settling.current = true;
-    setError(null);
-    try {
-      await before(picked);
-      if (may.current) sendRef.current();
-    } catch (failed) {
-      setError(failed as Error);
-    } finally {
-      settling.current = false;
-    }
   };
   const sendRef = useRef(send);
   sendRef.current = send;
-  const goRef = useRef(go);
-  goRef.current = go;
 
-  const present =
-    waited || (toolCallId !== undefined && ofThisVisit.has(toolCallId));
-  const seen = waited || (present && sawBlocked.current);
   useEffect(() => {
-    if (itself && (waited || (present && sawBlocked.current)))
-      void goRef.current();
-  }, [itself, present, waited]);
+    if (can && sawBlocked.current) sendRef.current();
+  }, [can]);
 
   return {
     carried,
     offer:
-      can && !carried && blockedWhenAsked && (hold || error !== null || !seen)
-        ? (picked) => void go(picked)
-        : null,
-    byItself: Boolean(place?.latest) && present,
-    error,
+      can && !carried && !sawBlocked.current && blockedWhenAsked ? send : null,
   };
 }

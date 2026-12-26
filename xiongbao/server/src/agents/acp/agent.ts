@@ -25,10 +25,7 @@ import { markModelFree } from "../../threads/model-free";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
 import { saidItsLast, stoppedOnItsOwn } from "../../threads/stopped-runs";
-import {
-  clearPersonChat,
-  onlyOnIdleThread,
-} from "../../threads/unattended-card";
+import { clearPersonChat } from "../../threads/unattended-card";
 import { runErrorCode } from "../../wire-codes";
 import { BotPausedError } from "../lifecycle";
 import type { AcpModelAccess } from "../model-proxy/access";
@@ -1628,9 +1625,9 @@ export function createAcpTurnStarter(options: {
             forwardedProps: {},
           },
         });
-      // Refused, not started over a turn that came in since the question above: it is tried again.
-      onlyOnIdleThread(() =>
-        runRef ? adoptRunnerCard(runRef, start) : clearPersonChat(start),
+      (runRef
+        ? adoptRunnerCard(runRef, start)
+        : clearPersonChat(start)
       ).subscribe({
         next: (event) => {
           const { delta, message, name } = event as {

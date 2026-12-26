@@ -106,40 +106,6 @@ describe("the identity provider config in the database", () => {
     expect(fake.stored[0]?.samlConfig).not.toContain("BEGIN PRIVATE KEY");
   });
 
-  test("comes back in the clear inside a transaction too, and goes in encrypted", async () => {
-    // The SSO plugin reads the provider again in the transaction that signs somebody in, through the
-    // adapter that transaction hands it, and refuses when it is not what it read outside.
-    const outside = fakeAdapter();
-    const inside = fakeAdapter();
-    inside.holds({
-      providerId: "acme",
-      oidcConfig: await encryptSecret(KEY, OIDC_CONFIG),
-    });
-    const wrapped = encryptSsoConfig(
-      () => ({
-        ...outside.adapter,
-        transaction: async <T>(
-          work: (adapter: typeof inside.adapter) => Promise<T>,
-        ) => work(inside.adapter),
-      }),
-      KEY,
-    )({});
-
-    const row = await wrapped.transaction(async (adapter) => {
-      await adapter.create({
-        model: "ssoProvider",
-        data: { providerId: "acme", oidcConfig: OIDC_CONFIG },
-      });
-      return adapter.findOne({ model: "ssoProvider" });
-    });
-
-    expect(row?.oidcConfig).toBe(OIDC_CONFIG);
-    expect(inside.stored[0]?.oidcConfig).not.toContain(
-      "the-customers-directory-secret",
-    );
-    expect(outside.stored).toEqual([]);
-  });
-
   test("every other model passes straight through", async () => {
     // A wrapper that touched user or session rows would be a second, worse copy of the adapter.
     const fake = fakeAdapter();

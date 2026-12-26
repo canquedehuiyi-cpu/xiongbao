@@ -33,16 +33,14 @@ import type { ReactNode } from "react";
 import {
   AppAccessCard,
   AppAccessRequestCard,
-  goWithoutMessage,
   readAppAccessCard,
 } from "@/components/channels/app-access-card";
 import { ServerToolLine } from "@/components/channels/chat-transcript";
 import type { AppAccess } from "@/lib/app-access/queries";
 import { ActiveBotProvider, useActiveBot } from "@/lib/copilot/active-bot";
-import { carryOnMessage, sawAsked } from "@/lib/copilot/carry-on";
+import { carryOnMessage } from "@/lib/copilot/carry-on";
 import { ConversationProvider } from "@/lib/copilot/conversation";
 import { REFUSAL_MARKER } from "@/lib/plugins/tool-result";
-import { forgetSession } from "@/lib/session-memory";
 import { writeAppAccessRequestAnswer } from "../../shared/app-access-request";
 import { appAccess } from "./app-access-fixture";
 import { settleReactWork } from "./settle-react-work";
@@ -280,20 +278,6 @@ test("not connected: names the app and offers Connect", async () => {
   expect(drawn.textContent).toContain("Gmail");
   expect(drawn.textContent).toContain("你还没连接自己的 Gmail 账号。");
   expect(view.getByRole("button", { name: "连接 Gmail" })).toBeTruthy();
-});
-
-test("what the person can allow says how far it reaches, for how long and where it is taken back; what only an administrator can do does not", async () => {
-  serving(appAccess({ state: "owner_grantable", account: "personal" }));
-  const view = mount(<AppAccessCard prompt={prompt()} />);
-  const drawn = await card(view);
-  expect(drawn.textContent).toContain("只能读取，不能改动或发送。");
-  expect(drawn.textContent).toContain("一直有效，随时可以在员工的");
-  expect(view.getByRole("button", { name: "暂不使用 Gmail" })).toBeTruthy();
-  cleanup();
-  serving(appAccess({ state: "not_granted" }));
-  const admin = mount(<AppAccessCard prompt={prompt()} />);
-  expect((await card(admin)).textContent).not.toContain("一直有效");
-  expect(admin.queryByRole("button", { name: /^暂不/ })).toBeNull();
 });
 
 test("connected since the refusal: says so and offers nothing stale", async () => {
@@ -554,7 +538,6 @@ describe("carrying the task on once the app is ready", () => {
     const state = { live: appAccess({ state: "not_connected" }) };
     servingNow(state);
     const place = { toolCallId: nextId(), latest: true };
-    sawAsked(place.toolCallId);
     const view = inConversation(
       <AppAccessCard place={place} prompt={prompt()} />,
     );
@@ -569,58 +552,6 @@ describe("carrying the task on once the app is ready", () => {
     await settleReactWork();
     expect(view.asked).toHaveLength(1);
     expect(view.queryByRole("button", { name: "继续" })).toBeNull();
-  });
-
-  test("a card read back from before this sign-in waits for the person, unless they acted on it", async () => {
-    const originalOpen = window.open;
-    window.open = (() => null) as typeof window.open;
-    for (const acted of [false, true]) {
-      const state = { live: appAccess({ state: "not_connected" }) };
-      servingNow(state);
-      const place = { toolCallId: nextId(), latest: true };
-      sawAsked(place.toolCallId);
-      // Disabled and restored, or simply signed in again: what was seen before does not count.
-      forgetSession();
-      const view = inConversation(
-        <AppAccessCard place={place} prompt={prompt()} />,
-      );
-      const connect = await view.findByRole("button", { name: "连接 Gmail" });
-      if (acted) fireEvent.click(connect);
-      state.live = appAccess({ state: "ready" });
-      await act(() => view.client.invalidateQueries());
-      if (acted)
-        await waitFor(() =>
-          expect(view.asked).toEqual([carryOnMessage("Gmail")]),
-        );
-      else {
-        expect(await view.findByRole("button", { name: "继续" })).toBeTruthy();
-        expect(view.asked).toEqual([]);
-      }
-      cleanup();
-    }
-    window.open = originalOpen;
-  });
-
-  test("暂不 gives nothing, lets the task go on without the app, and can be taken back on the same card", async () => {
-    servingNow({ live: appAccess({ state: "not_connected" }) });
-    const view = inConversation(
-      <AppAccessCard
-        place={{ toolCallId: nextId(), latest: true }}
-        prompt={prompt()}
-      />,
-    );
-    fireEvent.click(
-      await view.findByRole("button", { name: "暂不使用 Gmail" }),
-    );
-    expect(view.asked).toEqual([goWithoutMessage("Gmail")]);
-    expect((await card(view)).textContent).toContain(
-      "先不用 Gmail，没有给出任何权限。",
-    );
-    expect(view.queryByRole("button", { name: "连接 Gmail" })).toBeNull();
-    fireEvent.click(view.getByRole("button", { name: "重新选择" }));
-    expect(view.getByRole("button", { name: "连接 Gmail" })).toBeTruthy();
-    // Looking again says nothing for the person.
-    expect(view.asked).toHaveLength(1);
   });
 
   test("a card the conversation has moved on from only says the app is ready", async () => {

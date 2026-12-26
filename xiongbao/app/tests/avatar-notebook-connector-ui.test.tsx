@@ -4,7 +4,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
-import { AvatarSourcesPanel } from "@/components/avatar/avatar-sources";
+import {
+  AvatarSourcesPanel,
+  SourcesStep,
+} from "@/components/avatar/avatar-sources";
 import type { AvatarConnectorOption, AvatarSource } from "@/lib/avatar/sources";
 import type { KnowledgeNotebook } from "@/lib/knowledge/queries";
 import { settleReactWork } from "./settle-react-work";
@@ -329,4 +332,47 @@ test("the limit counts every kind: at ten sources nothing more can be added", as
   ).toBeTruthy();
   expect(view.queryByRole("button", { name: "知识库" })).toBeNull();
   expect(view.queryByRole("button", { name: "连接器" })).toBeNull();
+});
+
+test("in onboarding a notebook can be picked and saved before moving on; with no account the step names the place and can be skipped", async () => {
+  serve({ notebooks: notebooksOf([MEETINGS, "客户纪要"]), connectors: [] });
+  let advanced = 0;
+  const first = draw(
+    <SourcesStep nextStep={2} onAdvanced={() => (advanced += 1)} />,
+  );
+  await first.view.findByText("还没有登记信息来源。");
+  await first.user.click(button(first.view, "知识库"));
+  await first.user.click(await first.view.findByLabelText(/客户纪要/));
+  expect(button(first.view, "保存并继续").disabled).toBeTrue();
+  await first.user.click(
+    first.view.getByRole("checkbox", { name: NOTEBOOK_CONSENT }),
+  );
+  await first.user.click(button(first.view, "保存并继续"));
+  await waitFor(() => expect(advanced).toBe(1));
+  expect(writes()).toEqual([
+    {
+      method: "POST",
+      path: "/api/me/avatar/sources",
+      body: { kind: "notebook", notebookId: MEETINGS, label: "", note: "" },
+    },
+    { method: "POST", path: "/api/me/onboarding", body: { step: 2 } },
+  ]);
+  cleanup();
+  calls.length = 0;
+
+  serve({ notebooks: [], connectors: [] });
+  const second = draw(
+    <SourcesStep nextStep={2} onAdvanced={() => (advanced += 1)} />,
+  );
+  await second.view.findByText("还没有登记信息来源。");
+  await second.user.click(button(second.view, "连接器"));
+  expect(await second.view.findByText("还没有已连接的账号")).toBeTruthy();
+  // The rest of the app opens after onboarding, so the step names the place rather than linking.
+  expect(second.view.getByText(/「设置 ›\s*连接与技能 › 连接」/)).toBeTruthy();
+  expect(second.view.queryByRole("link")).toBeNull();
+  await second.user.click(button(second.view, "跳过，稍后在分身详情页配置"));
+  await waitFor(() => expect(advanced).toBe(2));
+  expect(writes()).toEqual([
+    { method: "POST", path: "/api/me/onboarding", body: { step: 2 } },
+  ]);
 });

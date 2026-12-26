@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
 import type { AppVariables } from "../src/auth/guards";
 import { createDatabase } from "../src/db/client";
@@ -12,11 +12,9 @@ import {
 } from "../src/db/schema";
 import { createDeviceChannel } from "../src/devices/channel";
 import { createDeviceRoutes, createRunnerRoutes } from "../src/devices/routes";
-import { createPersonDeviceSelector } from "../src/devices/selection";
 import { runnerMessage } from "../src/devices/socket";
 import { createDeviceStore } from "../src/devices/store";
 import { runAsTenant } from "../src/tenant/context";
-import { createUserPreferencesStore } from "../src/user-preferences";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -472,199 +470,6 @@ test("a heartbeat over the socket marks the machine alive and is acknowledged", 
   expect(
     (await store.list(tenant)).find((row) => row.id === device.id)?.online,
   ).toBeTrue();
-});
-
-/** Somebody of their own with their computers, on a server where a person's coworkers share one. */
-async function person(name: string) {
-  const id = `dev-${name}-${suite}`;
-  await runAsTenant(id, () =>
-    database
-      .insert(users)
-      .values({ id, email: `${id}@example.test`, name: id }),
-  );
-  const routes = createDeviceRoutes(
-    store,
-    actor(id),
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    true,
-  );
-  const list = async () =>
-    (
-      await call<{ devices: (DeviceRow & { inUse: boolean })[] }>(
-        routes,
-        "GET",
-        "/",
-      )
-    ).body.devices;
-  const row = async (device: string) => {
-    const found = (await list()).find((each) => each.name === device);
-    if (!found) throw new Error(`${device} is not on the list.`);
-    return found;
-  };
-  return {
-    id,
-    routes,
-    row,
-    pair: async (device: string) => {
-      const { code } = await store.mintPairCode(id, id);
-      const claimed = await store.redeemPairCode({
-        code,
-        deviceId: `${suite}-${name}-${device}`,
-        name: device,
-        platform: "win32",
-      });
-      return claimed?.device.inUse;
-    },
-    use: async (device: string, by = routes) =>
-      call<{ error?: string }>(by, "POST", `/${(await row(device)).id}/use`),
-    remove: async (device: string) =>
-      call(routes, "DELETE", `/${(await row(device)).id}`),
-    away: async (device: string) =>
-      runAsTenant(id, () =>
-        database
-          .update(registeredDevices)
-          .set({ lastSeenAt: new Date(Date.now() - OFFLINE_AFTER_MS - 1_000) })
-          .where(eq(registeredDevices.deviceId, `${suite}-${name}-${device}`)),
-      ),
-    /** As a row written before the choice was kept. */
-    neverSaid: () =>
-      runAsTenant(id, () =>
-        database
-          .update(users)
-          .set({ preferences: sql`${users.preferences} - 'computer'` })
-          .where(eq(users.id, id)),
-      ),
-    /** The one that is used, or what a coworker is told. The page and the coworker never disagree. */
-    used: async () => {
-      const shown = (await list())
-        .filter((device) => device.inUse)
-        .map((device) => device.deviceId);
-      // A server that has just started: nothing but the database is asked.
-      const restarted = createDeviceStore(database);
-      const target = await createPersonDeviceSelector({
-        ownerOf: async () => id,
-        devicesOf: (tenantId) => restarted.list(tenantId),
-      })
-        .forBot("bot")
-        .catch((error: Error) => error.message);
-      if (typeof target === "string") {
-        expect(shown).toEqual([]);
-        return target;
-      }
-      expect(shown).toEqual([target.deviceId]);
-      return target.deviceId.replace(`${suite}-${name}-`, "");
-    },
-  };
-}
-
-test("the computer employees use is the one the person said, also away, also after a restart, and no other by itself", async () => {
-  const me = await person("chooser");
-  expect(await me.used()).toContain("还没有连接电脑");
-  expect(await me.pair("desk")).toBeTrue();
-  expect(await me.used()).toBe("desk");
-  // One more is there. It does not take the work, not even while the first one is off.
-  expect(await me.pair("laptop")).toBeFalse();
-  expect(await me.used()).toBe("desk");
-  await me.away("desk");
-  expect(await me.used()).toBe("desk");
-  expect((await me.use("laptop")).status).toBe(204);
-  expect(await me.used()).toBe("laptop");
-  // Paired again, for a lost credential say: that is no change of mind.
-  expect(await me.pair("desk")).toBeFalse();
-  expect(await me.used()).toBe("laptop");
-  // One that has gone since the page was drawn is refused by name, and nothing changes.
-  await me.away("desk");
-  const gone = await me.use("desk");
-  expect(gone.status).toBe(409);
-  expect(gone.body.error).toContain("「desk」刚刚断开了");
-  expect(await me.used()).toBe("laptop");
-});
-
-test("only the person says it: somebody else's session does not, nor learns that the computer exists", async () => {
-  const me = await person("mine");
-  await me.pair("desk");
-  await me.pair("laptop");
-  expect((await me.use("laptop", theirs)).status).toBe(404);
-  expect(await me.used()).toBe("desk");
-});
-
-test("removing the one in use leaves none: the work does not turn up on what is left", async () => {
-  const me = await person("remover");
-  await me.pair("desk");
-  await me.pair("laptop");
-  await me.remove("desk");
-  expect(await me.used()).toContain("还没有选员工用哪一台");
-  // Not on another new one either, until it is said.
-  expect(await me.pair("tablet")).toBeFalse();
-  expect(await me.used()).toContain("还没有选员工用哪一台");
-  expect((await me.use("tablet")).status).toBe(204);
-  expect(await me.used()).toBe("tablet");
-  // With nothing left there is nothing to mix up: the next one connected is the one.
-  for (const device of ["laptop", "tablet"]) await me.remove(device);
-  expect(await me.used()).toContain("还没有连接电脑");
-  expect(await me.pair("new")).toBeTrue();
-  expect(await me.used()).toBe("new");
-});
-
-test("computers from before this was kept: a single one is used, of several none is until the person says", async () => {
-  const me = await person("before");
-  await me.pair("desk");
-  await me.neverSaid();
-  expect(await me.used()).toBe("desk");
-  // From here on it is written down, so pairing one more moves nothing.
-  await me.pair("laptop");
-  expect(await me.used()).toBe("desk");
-  await me.neverSaid();
-  expect(await me.used()).toContain("还没有选员工用哪一台");
-  // Pairing one of them again, or a third, does not say it.
-  expect(await me.pair("desk")).toBeFalse();
-  expect(await me.pair("tablet")).toBeFalse();
-  expect(await me.used()).toContain("还没有选员工用哪一台");
-  await me.use("laptop");
-  expect(await me.used()).toBe("laptop");
-});
-
-test("two computers paired at the same moment: one of them is used, and both know which", async () => {
-  for (let round = 0; round < 5; round += 1) {
-    const me = await person(`twins-${round}`);
-    const said = await Promise.all([me.pair("desk"), me.pair("laptop")]);
-    expect(said.filter(Boolean)).toHaveLength(1);
-    expect(await me.used()).toBe(said[0] ? "desk" : "laptop");
-  }
-});
-
-test("the choice lives beside the preferences: neither overwrites the other, and settings do not answer it", async () => {
-  const me = await person("settings");
-  await me.pair("desk");
-  await me.pair("laptop");
-  const preferences = createUserPreferencesStore(database);
-  const save = (patch: Parameters<typeof preferences.patch>[1]) =>
-    runAsTenant(me.id, () => preferences.patch(me.id, patch));
-  await Promise.all([
-    me.use("laptop"),
-    save({ skin: "xiongbao" }),
-    save({ workHours: { start: "08:00" } }),
-  ]);
-  expect(await me.used()).toBe("laptop");
-  const read = await runAsTenant(me.id, () => preferences.read(me.id));
-  expect(read).toMatchObject({
-    skin: "xiongbao",
-    workHours: { start: "08:00" },
-  });
-  expect(read).not.toHaveProperty("computer");
-});
-
-test("where every task picks its own computer, the list names none", async () => {
-  const { body } = await call<{ devices: Record<string, unknown>[] }>(
-    mine,
-    "GET",
-    "/",
-  );
-  expect(body.devices.length).toBeGreaterThan(0);
-  expect(body.devices.some((device) => "inUse" in device)).toBeFalse();
 });
 
 test("an unknown frame is answered by name and rubbish is refused", async () => {

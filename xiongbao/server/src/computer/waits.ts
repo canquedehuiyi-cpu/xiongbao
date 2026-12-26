@@ -3,7 +3,6 @@ import type { Database } from "../db/client";
 import { computerWaits } from "../db/schema/computer-waits";
 import { consentGiven } from "../legal/gate";
 import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
-import { conversationBusy } from "../threads/one-at-a-time";
 import type { ComputerSeat } from "./computer-key";
 import type { ComputerGateway } from "./gateway";
 
@@ -397,11 +396,6 @@ export function createComputerWaitSweep(deps: {
             await deps.resume(wait, JSON.stringify(reading.result));
             await deps.store.finish(wait.id);
           } catch (error) {
-            // Another turn has the conversation: nothing ran, and it is no failed try.
-            if (conversationBusy(error)) {
-              await deps.store.release(wait.id);
-              return;
-            }
             const gaveUp = await deps.store.retry(wait.id);
             log({
               type: gaveUp ? "computer-wait-abandoned" : "computer-wait-retry",

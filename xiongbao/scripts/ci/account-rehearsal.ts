@@ -661,8 +661,6 @@ const OURS = [
   "0017_standing_work_signed_in_with",
   "0018_board_cards_signed_in_with",
   "0019_invitations_and_consents",
-  "0020_former_addresses",
-  "0021_directory_claims",
 ];
 const migrationFile = (tag: string) =>
   readFileSync(`server/drizzle/${tag}.sql`, "utf8");
@@ -1599,15 +1597,17 @@ async function bindUnfinished(person: Person, account: Account) {
     atAigc = account;
     const page = await signedInPage(chrome, person);
     await page.goto(`${SITE}/settings#xiongbao-account`);
-    const toBind = page.getByRole("button", { name: "绑定", exact: true });
-    await toBind.waitFor();
+    const wayOut = page.getByRole("button", { name: "跳过引导，去绑定" });
+    await wayOut.waitFor();
+    same("打开设置，被引导页拦下", new URL(page.url()).pathname, "/onboarding");
+    await page.screenshot({ path: join(evidence, "onboarding.png") });
+    await wayOut.click();
+    await page.getByRole("button", { name: "绑定", exact: true }).click();
     same(
-      "引导没做完，名字早就有：打开设置不拦，直接到绑定",
+      "点「跳过引导，去绑定」，到了设置里的绑定",
       new URL(page.url()).pathname,
       "/settings",
     );
-    await page.screenshot({ path: join(evidence, "to-bind.png") });
-    await toBind.click();
     await page.getByLabel("这个账户现在的密码").fill(password);
     await page.getByRole("button", { name: "去登录熊宝账号" }).click();
     await page.getByRole("button", { name: "确认绑定" }).click();

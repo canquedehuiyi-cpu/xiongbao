@@ -27,12 +27,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import {
   Empty,
-  EmptyContent,
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
 } from "@/components/ui/empty";
-import { useIsMobile } from "@/hooks/use-mobile";
 import { GONE_BOT, useBotNames } from "@/lib/agents/bot-names";
 import { hiredRun, useExternalDevices } from "@/lib/agents/external";
 import {
@@ -373,7 +371,6 @@ function EmptyNote({
   /** 还有更早的会话没加载。 */
   more: boolean;
 }) {
-  const phone = useIsMobile();
   const [title, description] = search
     ? [
         more ? "已加载的会话里没有匹配的" : "没有匹配的会话",
@@ -397,17 +394,6 @@ function EmptyNote({
           </EmptyDescription>
         ) : null}
       </EmptyHeader>
-      {/* 手机上「/」画的就是这张列表，没有首页的输入框：新人的下一步得在这里。桌面上它就在右边。 */}
-      {phone && filter === "all" && !search ? (
-        <EmptyContent>
-          <Link
-            className="inline-flex h-10 items-center rounded-(--wb-radius-sm) bg-(--wb-accent) px-4 font-medium text-[14px] text-white outline-none focus-visible:outline-2 focus-visible:outline-(--wb-accent) focus-visible:outline-offset-2"
-            to="/channel/new"
-          >
-            写下要做的事
-          </Link>
-        </EmptyContent>
-      ) : null}
     </Empty>
   );
 }

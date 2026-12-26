@@ -27,11 +27,11 @@ import {
   withQueuedSignIn,
   withWorkSignIn,
 } from "../tenant/sign-in-frame";
-import { conversationBusy, steadyRunId } from "../threads/one-at-a-time";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import { isEndpointRefusal } from "./endpoint";
 import { HANDOFF_KIND } from "./handoff";
+import { ThreadBusyError } from "./handoff-delivery";
 import { whyNotRun } from "./lifecycle";
 
 /** What a hop carries, as `handoff.ts` wrote it. */
@@ -101,8 +101,6 @@ export type HandoffDelivery = {
     shown?: string;
     /** The signed statement of the run it is starting, carrying its depth. */
     assertion: string;
-    /** The run id to ask for. The same for each try that found the conversation busy. */
-    runId?: string;
   }) => Promise<{ answer: string | null }>;
 };
 
@@ -598,7 +596,6 @@ export function createHandoffRunner(options: {
                 message: attribute(work),
                 ...(shown ? { shown } : {}),
                 assertion: sign(work, { key: item.key, owner }),
-                runId: steadyRunId(HANDOFF_KIND, item.key, item.attempts),
               });
               const kept = await queue.finish({
                 kind: HANDOFF_KIND,
@@ -690,7 +687,7 @@ export function createHandoffRunner(options: {
                * backing off to a minute between tries, until the conversation frees, or until there
                * is no conversation or Bot left to answer in, which is recorded as not delivered.
                */
-              if (conversationBusy(error)) {
+              if (error instanceof ThreadBusyError) {
                 ours.delete(item.key);
                 const gone = await answerGone?.(work).catch(() => null);
                 if (gone) {

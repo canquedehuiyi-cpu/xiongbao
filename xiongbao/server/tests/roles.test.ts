@@ -241,9 +241,9 @@ function databaseWithUser(
   const written: string[] = [];
   const database = {
     execute: async () => [unitRoleFacts],
-    // Four different reads go through here: the user's address, whether they already hold the
-    // role, their accounts, and who had the address before (nobody). Told apart by the
-    // projection, because that is the only thing the double can see.
+    // Three different reads go through here: the user's address, whether they already hold the
+    // role, and their accounts. Told apart by the projection, because that is the only thing the
+    // double can see.
     select: (projection?: Record<string, unknown>) => ({
       from: () => ({
         leftJoin: () => ({
@@ -254,7 +254,6 @@ function databaseWithUser(
             if (projection && "role" in projection) {
               return alreadyAdmin ? [{ role: "admin" }] : [];
             }
-            if (projection && "userId" in projection) return [];
             return email === null ? [] : [{ email, emailVerified }];
           },
         }),

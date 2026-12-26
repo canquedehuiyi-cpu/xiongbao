@@ -129,7 +129,7 @@
         line-height: 1.55;
         color: var(--muted);
       }
-      section, details.fold, #waiting {
+      section, #form, #waiting {
         border-radius: var(--radius);
         border: 1px solid var(--line);
         background: var(--card);
@@ -224,16 +224,6 @@
       dt { color: var(--muted); font-weight: 500; }
       dd { margin: 0; word-break: break-all; color: var(--fg); font-variant-numeric: tabular-nums; }
       #forget-confirm { margin-top: 14px; }
-      details.fold > summary {
-        cursor: pointer;
-        font-size: 12.5px;
-        font-weight: 600;
-        color: var(--fg2);
-      }
-      details.fold[open] > summary { margin-bottom: 10px; }
-      #connect-scope { margin: 0; padding-left: 18px; color: var(--fg2); font-size: 13px; }
-      #connect-scope li { margin-bottom: 4px; }
-      #connect-again { margin: 12px 0 0; }
       #restart, button.quiet {
         background: var(--card2);
         color: var(--fg);
@@ -439,68 +429,28 @@
         <img class="brand-logo" src="logo-gold.webp" alt="" width="42" height="42" />
         <div class="brand-copy">
           <h1>熊宝数字员工 设备端</h1>
-          <p>在这里和数字员工对话。需要时，也可以让他们使用这台电脑。</p>
+          <p>这台电脑主动连接你的熊宝服务器，供数字员工使用本机的文件、命令行和浏览器。本机不开放任何端口。</p>
         </div>
       </header>
 
       <div id="browser" class="notice" hidden>
-        未检测到 Chrome 或 Edge，员工没法在这台电脑上打开网页，其他的不受影响。安装 Chrome 或 Edge 后重新启动本应用即可。
+        未检测到 Chrome 或 Edge。设备可以配对并执行文件和命令行任务，但浏览器相关任务无法执行，安装 Chrome 或 Edge 后重新启动本应用即可。
       </div>
 
-      <section id="start" hidden>
-        <h2>登录后就能开始聊天</h2>
-        <p>只用登录一次，以后打开直接进入。</p>
-        <form id="start-form">
-          <div id="start-address" hidden>
-            <label for="start-server">服务器地址</label>
-            <input id="start-server" placeholder="bot.example.com" autocomplete="url" spellcheck="false" />
-          </div>
-          <div id="start-hint" class="hint"></div>
-          <button id="sign-in" type="submit">登录</button>
-          <button id="start-other" type="button" class="quiet" hidden>使用其他服务器</button>
-          <div id="start-error" class="error" role="alert"></div>
-        </form>
-      </section>
-
-      <section id="connect" hidden>
-        <h2>让员工使用这台电脑</h2>
-        <p>聊天不需要这一步，任务要用到这台电脑时再连接。</p>
-        <dl>
-          <dt>连接到</dt>
-          <dd id="connect-account"></dd>
-          <dt>服务器</dt>
-          <dd id="connect-server"></dd>
-        </dl>
-        <div id="connect-terms" hidden>
-          <h3>连接后，员工可以</h3>
-          <ul id="connect-scope"></ul>
-          <p id="connect-lasts" class="hint"></p>
-        </div>
-        <p id="connect-again" class="notice" hidden>这台电脑以前连接过。再连接一次，会改成连接到上面这个账号。</p>
-        <button id="connect-yes" type="button">连接这台电脑</button>
-        <button id="connect-sign-in" type="button" hidden>去工作台登录</button>
-        <button id="connect-later" type="button" class="quiet">暂不</button>
-        <div id="connect-error" class="error" role="alert"></div>
-      </section>
-
-      <details id="by-code" class="fold" hidden>
-        <summary>用配对码连接</summary>
-        <form id="form">
-          <p class="hint">要连接到别的账号，或在别的电脑上看着网页操作时用。在网页「设置 › 电脑与设备」里点「配对一台电脑」，把显示的两项填到这里。</p>
-          <label for="server-input">服务器地址</label>
-          <input id="server-input" placeholder="bot.example.com" autocomplete="url" spellcheck="false" required />
-          <label for="code-input">配对码</label>
-          <input id="code-input" autocomplete="off" spellcheck="false" required />
-          <div class="hint">十分钟内有效，只能使用一次。</div>
-          <label for="name-input">设备名称（可选）</label>
-          <input id="name-input" maxlength="120" placeholder="留空则使用本机名称" />
-          <button type="submit">配对</button>
-          <div id="form-error" class="error" role="alert"></div>
-        </form>
-      </details>
+      <form id="form" hidden>
+        <label for="server-input">服务器地址</label>
+        <input id="server-input" type="url" placeholder="https://bot.example.com" autocomplete="url" required />
+        <label for="code-input">配对码</label>
+        <input id="code-input" autocomplete="off" spellcheck="false" required />
+        <div class="hint">在熊宝的「我的设备」页面生成，十分钟内有效，只能使用一次。</div>
+        <label for="name-input">设备名称（可选）</label>
+        <input id="name-input" maxlength="120" placeholder="留空则使用本机名称" />
+        <button type="submit">配对</button>
+        <div id="form-error" class="error" role="alert"></div>
+      </form>
 
       <div id="waiting" hidden>
-        <p style="margin: 0">正在连接这台电脑，请稍候…</p>
+        <p style="margin: 0">正在配对，请稍候…</p>
       </div>
 
       <section id="status" hidden>
@@ -515,10 +465,21 @@
           <dd id="name"></dd>
           <dt>开机自动启动</dt>
           <dd id="autostart"></dd>
+          <dt>日志</dt>
+          <dd id="log"></dd>
           <dt>设备端版本</dt>
           <dd><span id="version"></span> <button id="update-action" type="button" hidden></button></dd>
         </dl>
         <button id="restart" type="button" hidden>重新启动设备端服务</button>
+        <button id="forget" type="button" class="quiet">更换服务器</button>
+        <div id="forget-confirm" class="notice" hidden>
+          <span id="forget-warning"></span>
+          <div>
+            <button id="forget-yes" type="button">确认更换</button>
+            <button id="forget-no" type="button" class="quiet">取消</button>
+          </div>
+        </div>
+        <div id="forget-error" class="error" role="alert"></div>
         <p class="hint">关闭此窗口后，设备端会继续在托盘中运行。要停止，请在托盘菜单中选择「退出」。</p>
       </section>
 
@@ -606,24 +567,6 @@
         </p>
         <div id="desktop-error" class="error" role="alert"></div>
       </section>
-
-      <details id="advanced" class="fold" hidden>
-        <summary>高级</summary>
-        <dl>
-          <dt>日志</dt>
-          <dd id="log"></dd>
-        </dl>
-        <button id="forget" type="button" class="quiet">更换服务器</button>
-        <div id="forget-confirm" class="notice" hidden>
-          <span id="forget-warning"></span>
-          <div>
-            <button id="forget-yes" type="button">确认更换</button>
-            <button id="forget-no" type="button" class="quiet">取消</button>
-          </div>
-        </div>
-        <div id="forget-error" class="error" role="alert"></div>
-        <p class="hint">这台电脑主动连接服务器，本机不开放任何端口。</p>
-      </details>
 
       <section id="about">
         <h2>关于</h2>

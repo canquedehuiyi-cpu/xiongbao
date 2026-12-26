@@ -9,6 +9,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import * as React from "react";
+import { ReturnToConversation } from "@/components/channels/composer/return-to-conversation";
 import {
   PageEmpty,
   PageSection,
@@ -434,6 +435,7 @@ function RouteComponent() {
       }
       title="连接"
     >
+      <ReturnToConversation />
       {/*
        * For `?connected=` only the failure is worth saying. A success needs no sentence: the row it
        * came back to now reads "Connected", which is the same news told by the thing it is news
