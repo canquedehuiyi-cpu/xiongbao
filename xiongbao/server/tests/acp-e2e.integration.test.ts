@@ -2060,9 +2060,9 @@ describe("an external employee, end to end", () => {
       ]);
       // The next message, done in its time, may have one of its own.
       expect(d.notices.slice(0, notices.length)).toMatchObject([...notices]);
-      expect(d.notices.filter(({ kind }) => kind === "limit")).toHaveLength(
-        notices.length,
-      );
+      expect(
+        d.notices.filter((end) => (end as { kind: string }).kind === "limit"),
+      ).toHaveLength(notices.length);
     }, 60_000);
 
   test("the server restarts while the work goes on: whoever follows it again stops it when it has had its time", async () => {
