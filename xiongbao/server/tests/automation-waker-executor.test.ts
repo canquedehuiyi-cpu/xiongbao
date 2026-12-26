@@ -44,6 +44,7 @@ import { QuotaExceeded } from "../src/quota/limits";
 import type { TurnRunner } from "../src/routines/runner";
 import { createTaskProjector } from "../src/tasks/projector";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import type { WakerFlowStore } from "../src/wakerflows/store";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -480,6 +481,27 @@ describe("the gates, in the routine runner's order", () => {
     // The conversation is resolved first, as the routine runner reads its channel first.
     // The automation's own conversation, never the person's direct one with the Waker.
     expect(calls).toEqual([`automation:${tenant}:${automation.id}:${waker}`]);
+  });
+
+  test("an account disabled under the turn leaves the firing void, and the breaker counts nothing", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    let out = false;
+    turnOutcome = async () => {
+      out = true;
+      throw new Error("The headless turn was cancelled.");
+    };
+    await fire(firing, { accessRevokedOf: async () => out });
+
+    expect(await firingRow(firing.id)).toMatchObject({
+      status: "skipped",
+      error: VOIDED_REASON,
+    });
+    expect(await cardFor(firing.id)).toMatchObject([
+      { status: "failed", lastError: VOIDED_REASON },
+    ]);
+    expect(said).toEqual([]);
+    expect(await as(() => store.consecutiveFailures(automation.id))).toBe(0);
   });
 
   test("a paused Waker is skipped", async () => {

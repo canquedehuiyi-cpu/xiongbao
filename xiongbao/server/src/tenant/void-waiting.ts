@@ -51,7 +51,6 @@ import {
   computerWaits,
   deliveryInbox,
   deliveryOutbox,
-  groupBotThreads,
   groupMessagePrivate,
   groupMessages,
   groupTaskRuns,
@@ -73,7 +72,6 @@ import {
   staffingProposals,
   stepIsSettled,
   tasks,
-  usageCounters,
   wechatBindAttempts,
   wechatPrompts,
   workItems,
@@ -85,6 +83,13 @@ import { holdCards } from "../tasks/account-cut";
 import { TASK_RUNS } from "../tasks/state";
 import { flowRunEventWriter } from "../wakerflows/store";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
+import {
+  cardOfTurn,
+  giveBackQuota,
+  sayTurnsVoid,
+  uncount,
+  voidGroupTurn,
+} from "./void-records";
 import { VOIDED_IN_GROUP, VOIDED_REASON } from "./voided";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -361,8 +366,6 @@ const turnNotOver = notInArray(acpTurns.status, [
 /**
  * External employees' turns: queued for a computer, or on one and not reported over. Answers which cards
  * belong to turns no computer had been sent.
- *
- * One asked for in a group had been promised there, maybe to a colleague who can see nothing else of it.
  */
 async function voidTurns(tx: Transaction, userId: string): Promise<string[]> {
   const mine = eq(acpTurns.tenantId, userId);
@@ -382,47 +385,9 @@ async function voidTurns(tx: Transaction, userId: string): Promise<string[]> {
     .set({ status: "interrupted", updatedAt: now })
     .where(and(mine, turnNotOver))
     .returning({ turnId: acpTurns.turnId, threadId: acpTurns.threadId });
-  const ended = [...queued, ...stopped];
-  const groups = ended.length
-    ? await tx
-        .select()
-        .from(groupBotThreads)
-        .where(
-          inArray(
-            groupBotThreads.threadId,
-            ended.map(({ threadId }) => threadId),
-          ),
-        )
-    : [];
-  for (const { turnId, threadId } of ended) {
-    const group = groups.find((one) => one.threadId === threadId);
-    if (group) await sayInGroup(tx, { id: `${turnId}:voided`, ...group });
-  }
-  return queued.map(({ turnId, runRef }) => runRef ?? `acp-${turnId}`);
+  await sayTurnsVoid(tx, [...queued, ...stopped]);
+  return queued.map(({ turnId, runRef }) => cardOfTurn(turnId, runRef));
 }
-
-/**
- * One line in a group, from an employee whose answer is not coming, to whoever asked. Filed as the group's
- * other lines are (`stampFor`, channels/group.ts).
- */
-const sayInGroup = (
-  tx: Transaction,
-  line: {
-    id: string;
-    channelId: string;
-    ownerUserId: string;
-    agentId: string;
-    threadId?: string;
-  },
-) =>
-  tx.execute(sql`
-    insert into ${groupMessages} (id, tenant_id, channel_id, owner_user_id, agent_id, thread_id, text, status)
-    select ${line.id}, case when ${channels.tenantId} = ${TEAM_TENANT} then ${TEAM_TENANT} else ${line.ownerUserId} end,
-      ${channels.id}, ${line.ownerUserId}, ${line.agentId}, ${line.threadId ?? null}, ${VOIDED_IN_GROUP}, 'failed'
-    from ${channels}
-    where ${channels.id} = ${line.channelId}
-    on conflict do nothing
-  `);
 
 /** Runs of goals, routines, automations, heartbeats and check-ins that are queued, under way or waiting. */
 async function voidRuns(tx: Transaction, userId: string): Promise<void> {
@@ -766,6 +731,7 @@ async function voidQueue(
       kind: workItems.kind,
       key: workItems.key,
       attempts: workItems.attempts,
+      createdAt: workItems.createdAt,
       payload: workItems.payload,
     });
 
@@ -856,23 +822,32 @@ type VoidedItem = {
   kind: string;
   key: string;
   attempts: number;
+  createdAt: Date;
   payload: Record<string, unknown>;
 };
 
-/** A firing nobody had taken has no line in its history yet: one that says it was not done. */
+/**
+ * A firing that has no line in its history yet gets one that says it was not done. One that was taken may
+ * have its line: a routine's is a run opened since it was queued, which cannot appear while this has the
+ * queue row (`insertRun`, routines/store.ts), and an automation's has the same identity as this one.
+ */
 async function recordUnfired(
   tx: Transaction,
   userId: string,
   items: readonly VoidedItem[],
 ): Promise<void> {
-  for (const { kind, key, attempts, payload } of items) {
-    if (attempts > 0) continue;
+  for (const { kind, key, attempts, createdAt, payload } of items) {
     if (kind === "routine.fire") {
       await tx.execute(sql`
         insert into ${routineRuns} (id, tenant_id, routine_id, finished_at, status, error)
         select ${`routine_run_${crypto.randomUUID()}`}, ${userId}, ${routines.id}, now(), 'skipped', ${VOIDED_REASON}
         from ${routines}
         where ${routines.id} = ${String(payload.routineId)} and ${routines.ownerUserId} = ${userId}
+          and (${attempts} = 0 or not exists (
+            select 1 from ${routineRuns}
+            where ${routineRuns.routineId} = ${routines.id} and ${routineRuns.source} = 'schedule'
+              and ${routineRuns.startedAt} >= ${createdAt.toISOString()}::timestamptz
+          ))
       `);
     } else if (kind === "automation.fire") {
       const trigger = and(
@@ -887,13 +862,15 @@ async function recordUnfired(
         typeof payload.externalId === "string"
           ? payload.externalId
           : (scheduled ?? `item:${key}`);
-      await tx.execute(sql`
+      const made = (await tx.execute(sql`
         insert into ${automationFirings} (tenant_id, automation_id, trigger_id, external_id, fingerprint, target, status, error)
         select ${userId}, ${automations.id}, ${automationTriggers.id}, ${externalId}, ${key}, ${automations.target}, 'skipped', ${VOIDED_REASON}
         from ${automationTriggers} join ${automations} on ${automations.id} = ${automationTriggers.automationId}
         where ${trigger}
         on conflict do nothing
-      `);
+        returning id
+      `)) as unknown as unknown[];
+      if (made.length === 0) continue;
       // A one-off was used up when its firing was queued: it says why nothing came of it.
       await tx
         .update(automationTriggers)
@@ -946,70 +923,9 @@ async function voidGroupReplies(
     await tx
       .delete(groupMessagePrivate)
       .where(inArray(groupMessagePrivate.messageId, ids));
-  for (const { messageId, channelId, agentIds } of replies)
-    for (const agentId of agentIds)
-      await sayInGroup(tx, {
-        id: `${messageId}:${agentId}`,
-        channelId,
-        ownerUserId: userId,
-        agentId,
-      });
+  for (const reply of replies)
+    await voidGroupTurn(tx, { ...reply, ownerUserId: userId });
 }
-
-/**
- * Work nobody had started is not counted against the month: asked for again it is counted then, and once.
- * What had started stays counted, as anything that is stopped half way does. So does a card that is
- * followed: it stays open, and going on with it counts nothing more.
- */
-async function giveBackQuota(
-  tx: Transaction,
-  userId: string,
-  refs: readonly string[],
-): Promise<void> {
-  if (refs.length === 0) return;
-  const cards = await tx
-    .select({
-      id: tasks.id,
-      units: tasks.quotaUnits,
-      createdAt: tasks.createdAt,
-    })
-    .from(tasks)
-    .where(
-      and(
-        eq(tasks.tenantId, userId),
-        inArray(tasks.runRef, [...refs]),
-        gt(tasks.quotaUnits, 0),
-        eq(tasks.tracked, false),
-        inArray(tasks.status, ["running", "needs_action"]),
-      ),
-    )
-    .for("update");
-  for (const { id, units, createdAt } of cards) {
-    await tx.update(tasks).set({ quotaUnits: 0 }).where(eq(tasks.id, id));
-    await uncount(tx, userId, createdAt, units);
-  }
-}
-
-/** Take `units` back off the month they were counted in. */
-const uncount = (
-  tx: Transaction,
-  userId: string,
-  countedAt: Date,
-  units: number,
-) =>
-  tx
-    .update(usageCounters)
-    .set({
-      value: sql`greatest(${usageCounters.value} - ${units}, 0)`,
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(usageCounters.tenantId, userId),
-        eq(usageCounters.metric, "tasks"),
-        eq(usageCounters.period, countedAt.toISOString().slice(0, 7)),
-      ),
-    );
 
 /**
  * The board. A card nobody follows ends with its run. One that is followed is only the person's to end:

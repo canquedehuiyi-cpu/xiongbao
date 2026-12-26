@@ -189,6 +189,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/auth/dev-actor.ts": { 'runAsTenant("platform"': 2 },
   "src/auth/guards.ts": { 'runAsTenant("platform"': 2 },
   "src/auth/role-writer-lifecycle.ts": { 'runAsTenant("platform"': 3 },
+  // A group turn whose owner was out is ended for everyone in the group; the lines name that owner.
+  "src/channels/group.ts": { 'runAsTenant("platform"': 2 },
   "src/channels/summary.ts": { 'runAsTenant("platform"': 2 },
   "src/computer/policy-store.ts": { 'runAsTenant("platform"': 1 },
   "src/computer/routes.ts": { "asAdminPlatform(": 1 },

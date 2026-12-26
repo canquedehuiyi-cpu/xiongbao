@@ -46,7 +46,7 @@ import {
   EXTERNAL_UNATTENDED_REFUSAL,
   isExternalEmployee,
 } from "./acp/external";
-import { BotPausedError } from "./lifecycle";
+import { BotPausedError, workVoided } from "./lifecycle";
 import type { AgentActor } from "./profile-types";
 
 export const WAKE_UP_KIND = "bot.wakeup";
@@ -622,6 +622,12 @@ export function createWakeUpRunner(options: {
         }
         await runWaitingAsTenant(tenant, item.createdAt, async () => {
           try {
+            // Before their conversation is looked for, which somebody who is out has none of.
+            if (await workVoided(payload.ownerUserId)) {
+              await done("skipped", VOIDED_REASON);
+              report.skipped.push(item.key);
+              return;
+            }
             const signIn = await options.signInOf?.(
               payload.ownerUserId,
               payload,

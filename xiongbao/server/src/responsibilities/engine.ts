@@ -1,7 +1,7 @@
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { isThreadBusy } from "@xiongbao/toolkit/lease";
 import { askedForAToolBefore } from "@xiongbao/toolkit/run-turn";
-import { BOT_PAUSED_REASON, isBotPaused } from "../agents/lifecycle";
+import { whyNotRun } from "../agents/lifecycle";
 import { worthTryingAgain } from "../provider-error";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import {
@@ -10,6 +10,7 @@ import {
   type TaskProjector,
 } from "../tasks/projector";
 import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import { isRunErrorCode } from "../wire-codes";
 import type { WorkQueue } from "../work/queue";
 import {
@@ -213,16 +214,6 @@ export function createResponsibilityEngine(options: {
           report.skipped.push(runId);
           continue;
         }
-        // A paused Bot's run is skipped, not failed. See agents/lifecycle.ts.
-        if (await isBotPaused(context.ownerUserId, context.agentId)) {
-          await store.settleRun(runId, {
-            status: "skipped",
-            error: BOT_PAUSED_REASON,
-          });
-          await finish(item.key);
-          report.skipped.push(runId);
-          continue;
-        }
         /*
          * Spec J5, and it is asked before anything is spent: an administrator's ban freezes this
          * workspace's work, and an incoming event is the one thing that would otherwise walk straight
@@ -238,7 +229,18 @@ export function createResponsibilityEngine(options: {
         ) {
           await store.settleRun(runId, {
             status: "skipped",
-            error: "access to this workspace has been revoked",
+            error: VOIDED_REASON,
+          });
+          await finish(item.key);
+          report.skipped.push(runId);
+          continue;
+        }
+        // A paused Bot's run is skipped, not failed. See agents/lifecycle.ts.
+        const refused = await whyNotRun(context.ownerUserId, context.agentId);
+        if (refused) {
+          await store.settleRun(runId, {
+            status: "skipped",
+            error: refused,
           });
           await finish(item.key);
           report.skipped.push(runId);

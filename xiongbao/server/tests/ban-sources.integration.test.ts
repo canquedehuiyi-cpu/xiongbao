@@ -45,7 +45,7 @@ import {
   isAccessRevoked,
   letBackIn,
 } from "../src/tenant/access";
-import { recordBan } from "../src/tenant/bans";
+import { banPerson, recordBan } from "../src/tenant/bans";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { VOIDED_REASON } from "../src/tenant/voided";
 import {
@@ -461,6 +461,26 @@ for (const first of ["管理员", "熊宝"] as const)
     expect(await banned(id)).toBe(false);
     expect(await connects()).toBe(true);
   });
+
+test("0.2.28 里移除的人，熊宝也停着：管理员恢复时电脑就解绑，熊宝启用、人回来以后也连不上", async () => {
+  const { accountId, id, connects } = await bearPerson();
+  // 那一版移除时不解绑电脑，只写下停用和审计。
+  await asPlatform(() => banPerson(database, id, adminId));
+  await runAsTenant(id, () =>
+    auditStore.insert({
+      eventType: "person.access_revoked",
+      targetType: "person",
+      targetId: id,
+      actorUserId: adminId,
+      payload: {},
+    }),
+  );
+  await account(accountId, true);
+  expect(await access(id, false)).toMatchObject({ heldBy: "account" });
+  await account(accountId, false);
+  expect(await banned(id)).toBe(false);
+  expect(await connects()).toBe(false);
+});
 
 test("熊宝停着的时候管理员移除了他：记得下来，熊宝启用了也不回来，管理员恢复才回来", async () => {
   const { accountId, id } = await bearPerson();

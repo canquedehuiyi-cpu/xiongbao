@@ -27,12 +27,13 @@ import {
   withQueuedSignIn,
   withWorkSignIn,
 } from "../tenant/sign-in-frame";
+import { VOIDED_REASON } from "../tenant/voided";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import { isEndpointRefusal } from "./endpoint";
 import { HANDOFF_KIND } from "./handoff";
 import { ThreadBusyError } from "./handoff-delivery";
-import { BOT_PAUSED_REASON, isBotPaused } from "./lifecycle";
+import { whyNotRun } from "./lifecycle";
 
 /** What a hop carries, as `handoff.ts` wrote it. */
 export type HandoffWork = {
@@ -514,11 +515,12 @@ export function createHandoffRunner(options: {
             continue;
           }
           const deliverHop = async () => {
-            // A hop to a Bot its person paused is dropped, not delivered, and recorded as such. See
-            // agents/lifecycle.ts.
-            if (await isBotPaused(work.actorId, work.toBotId)) {
+            // A hop to a Bot its person paused, or of somebody whose account was disabled, is dropped, not
+            // delivered, and recorded as such. See agents/lifecycle.ts.
+            const refused = await whyNotRun(work.actorId, work.toBotId);
+            if (refused) {
               ours.delete(item.key);
-              await notDelivered(report, work, item, BOT_PAUSED_REASON);
+              await notDelivered(report, work, item, refused);
               return;
             }
             // Queued before the person's 熊宝 account was cut: it starts nothing, now or later.

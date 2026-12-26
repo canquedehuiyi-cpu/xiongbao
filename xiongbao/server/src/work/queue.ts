@@ -207,6 +207,8 @@ export type WorkQueue = {
      * claim still says, truthfully, that the work has not run.
      */
     uncounted?: boolean;
+    /** Not to be tried again: the hand-outs then count as this many, and the row stays, with its reason. */
+    spent?: number;
     /** Fields written over the payload's, for what the work keeps between tries. */
     payload?: Record<string, unknown>;
   }) => Promise<boolean>;
@@ -524,7 +526,16 @@ export function createWorkQueue(database: Database): WorkQueue {
       return Boolean(finished);
     },
 
-    async release({ kind, key, owner, delayMs, reason, uncounted, payload }) {
+    async release({
+      kind,
+      key,
+      owner,
+      delayMs,
+      reason,
+      uncounted,
+      spent,
+      payload,
+    }) {
       // Freed and pushed out, rather than finished: the work still wants doing, just not immediately
       // and not by whoever just gave up on it. The reason stays on the row so an item that runs out
       // of attempts says why rather than simply stopping.
@@ -540,6 +551,9 @@ export function createWorkQueue(database: Database): WorkQueue {
             ...(uncounted
               ? { attempts: sql`greatest(${workItems.attempts} - 1, 0)` }
               : {}),
+            ...(spent === undefined
+              ? {}
+              : { attempts: sql`greatest(${workItems.attempts}, ${spent})` }),
             ...(payload === undefined
               ? {}
               : {

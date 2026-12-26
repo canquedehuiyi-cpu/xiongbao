@@ -26,6 +26,7 @@ import {
 import { botTasks } from "../db/schema/tasks";
 import { workItems } from "../db/schema/work";
 import { lockDefaults, recordOptOut } from "../memory/defaults";
+import { accessNotRevoked } from "../tenant/access";
 import {
   afterEdit,
   arrangedNow,
@@ -186,6 +187,8 @@ function violates(error: unknown, constraint: string): boolean {
  */
 const claimable = and(
   eq(proactiveSettings.enabled, true),
+  // Out, they miss it: the next one is counted from the day they are back (`tenant/void-waiting.ts`).
+  accessNotRevoked(proactiveSettings.ownerUserId),
   sql`not exists (select 1 from ${users} where ${users.id} = ${proactiveSettings.ownerUserId} and ${users.preferences}->>'proactive' = 'off')`,
   sql`not exists (select 1 from ${botLifecycle} where ${botLifecycle.ownerUserId} = ${proactiveSettings.ownerUserId} and ${botLifecycle.agentId} = ${proactiveSettings.agentId} and ${botLifecycle.pausedAt} is not null)`,
 );
