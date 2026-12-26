@@ -790,7 +790,7 @@ export function createTaskRoutes(
       { delivery, turns: options.turns },
       tenantId,
       taskId,
-      { actor: `user:${tenantId}`, reason: body.data.reason },
+      { actor: `user:${tenantId}`, reason: body.data.reason, fromPage: true },
     );
     if (!returned.ok) {
       if (returned.why === "unavailable")
@@ -1001,6 +1001,7 @@ export function createTaskRoutes(
       taskId,
       agentId,
       `user:${tenantId}`,
+      { fromPage: true },
     );
     if (!moved.ok) {
       if (moved.why === "no_coworker")
@@ -1014,7 +1015,9 @@ export function createTaskRoutes(
                 ? "这件活已提交，验收或退回之后才能换人。"
                 : moved.why === "waiting_on_you"
                   ? "这件活在等你处理（审批或提问），处理完再换人。"
-                  : "这件活不在跟或已经结束。",
+                  : moved.why === "account_cut"
+                    ? "熊宝账号已停用或注销，请退出后用原来的登录再来换人。"
+                    : "这件活不在跟或已经结束。",
         },
         409,
       );

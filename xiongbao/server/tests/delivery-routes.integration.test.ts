@@ -842,14 +842,17 @@ async function groupAsk(label: string, ask: string, adaReply: string) {
       .where(and(eq(tasks.tenantId, ownerId), eq(tasks.executorAgentId, ada))),
   );
   const taskId = adaCard?.id as string;
+  const fromPages: unknown[] = [];
   const call = routesFor(ownerId, {
     acceptTaskDisabled: async () => false,
     turns: createCardTurns({
       database,
       runTurn,
       runner: new PostgresAgentRunner(database, projector, quota),
-      groupSend: (ownerUserId, channelId, input, options) =>
-        conversations.send(ownerUserId, channelId, input, options),
+      groupSend: (ownerUserId, channelId, input, options) => {
+        fromPages.push(options?.fromPage);
+        return conversations.send(ownerUserId, channelId, input, options);
+      },
       botName: async (tenantId, agentId) =>
         (await profileStore.get({ id: tenantId, role: "user" }, agentId))
           ?.name ?? null,
@@ -864,6 +867,7 @@ async function groupAsk(label: string, ask: string, adaReply: string) {
     groupLines,
     taskId,
     call,
+    fromPages,
   };
 }
 
@@ -878,6 +882,7 @@ test("return and the extension answer on a group card are said in the group, and
     groupLines,
     taskId,
     call,
+    fromPages,
   } = await groupAsk(
     "group-return",
     "@Ada 做一张供应商对账表",
@@ -916,6 +921,8 @@ test("return and the extension answer on a group card are said in the group, and
   // In the group's transcript, as the person's own message to Ada.
   const posted = (await groupLines()).find((line) => line.id === messageId);
   expect(posted?.text).toBe("@Ada 退回：表头不对");
+  // Pressed on a page: a sign-in the cut took away is not taken for one that never was.
+  expect(fromPages).toEqual([true]);
   expect(posted?.agentId).toBeNull();
   const after = await row(ownerId, taskId);
   expect(after?.status).toBe("running");

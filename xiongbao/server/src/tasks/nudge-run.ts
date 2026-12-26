@@ -77,6 +77,8 @@ export type NudgeRuns = {
     taskId: string,
     agentId: string,
     actor: TaskEventActor,
+    /** `fromPage`: asked for on a web page, so a sign-in that cannot be found was taken away by the cut. */
+    options?: { fromPage?: boolean },
   ): Promise<
     | { ok: true; threadRef: string; started: boolean }
     | {
@@ -86,7 +88,8 @@ export type NudgeRuns = {
           | "not_open"
           | "handed_in"
           | "waiting_on_you"
-          | "same_coworker";
+          | "same_coworker"
+          | "account_cut";
       }
   >;
 };
@@ -284,8 +287,8 @@ export function createNudgeRuns(deps: NudgeRunsDeps): NudgeRuns {
       return { ok: true, nudges: nudged?.nudges ?? 0 };
     },
 
-    async reassignTask(tenantId, taskId, agentId, actor) {
-      await currentSignIn(tenantId);
+    async reassignTask(tenantId, taskId, agentId, actor, options) {
+      const signedInWith = await currentSignIn(tenantId);
       /*
        * What the card itself refuses is asked first, before the new coworker's conversation is looked
        * up -- which opens one when there is none. `reassign` asks again under the row's lock.
@@ -324,6 +327,9 @@ export function createNudgeRuns(deps: NudgeRunsDeps): NudgeRuns {
         agentId,
         threadRef,
         actor,
+        ...(signedInWith !== "unknown" || options?.fromPage
+          ? { signedInWith }
+          : {}),
       });
       if (!moved.ok) return moved;
       // The old coworker's round is over: it is stopped, and its late hand-in is refused by the card.

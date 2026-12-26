@@ -279,11 +279,12 @@ export function createWakerAutomationExecutor(
     // Switched off or deleted while it waited. One that switched itself off with its last run is not, but it
     // ends like the others once its person's 熊宝 account was cut, even if that is back by now.
     if (waited && store.get) {
-      const now = await store.get(automation.id);
-      const spent = now !== null && exhausted(now, new Date()) === "max_runs";
+      // Before the automation is read: a cut pauses it in the same moment, and that is what is said.
       const cut =
         (await deps.signInOf?.(ownerUserId, automation))?.cut ||
         (await cutSinceNoted(ownerUserId, firing.id, async () => false));
+      const now = await store.get(automation.id);
+      const spent = now !== null && exhausted(now, new Date()) === "max_runs";
       const off = !now?.enabled && !spent;
       if (cut || off) {
         await store.finishFiring(

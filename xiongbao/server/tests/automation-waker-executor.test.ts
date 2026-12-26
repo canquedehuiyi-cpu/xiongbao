@@ -1369,6 +1369,8 @@ describe("the automation's conversation is in use", () => {
       ["paused", "xiongbao", "cut", WORK_CUT_REASON],
       // 断开发生在另一个服务进程里，这里没有记号，只查得到账号断开了。
       ["paused", "xiongbao", "cut elsewhere", WORK_CUT_REASON],
+      // 查账号的时候正好断开，自动任务也是这时才停下的。
+      ["paused meanwhile", "xiongbao", "cut elsewhere", WORK_CUT_REASON],
       // 本人自己先停的，不用复核就能打开。
       ["", "xiongbao", "cut and back", AUTOMATION_SKIPPED_SWITCHED_OFF],
       ["", "xiongbao", undefined, AUTOMATION_SKIPPED_SWITCHED_OFF],
@@ -1387,6 +1389,13 @@ describe("the automation's conversation is in use", () => {
       const shared = executor({
         signInOf: async () => {
           asked += 1;
+          if (cut && ended === "paused meanwhile")
+            await as(() =>
+              database
+                .update(automations)
+                .set({ enabled: false, accountPausedAt: new Date() })
+                .where(eq(automations.id, automation.id)),
+            );
           return { via, cut };
         },
       });
@@ -1396,7 +1405,7 @@ describe("the automation's conversation is in use", () => {
         database
           .update(automations)
           .set({
-            enabled: ended === "not paused",
+            enabled: ended === "not paused" || ended === "paused meanwhile",
             ...(ended === "maxRuns" ? { maxRuns: 2 } : {}),
             ...(ended === "paused" ? { accountPausedAt: new Date() } : {}),
           })
