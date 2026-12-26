@@ -146,6 +146,8 @@ export type Delivery = {
       failed: boolean;
       error?: string;
       firstSentence?: string;
+      /** It had said everything before its person's account was disabled: it ended, though its card is held. */
+      inTime?: boolean;
       /** The round's events, when the caller has them: the last of them may not be stored yet. */
       events?: readonly BaseEvent[];
     },
@@ -972,15 +974,16 @@ export function createDelivery(database: Database): Delivery {
         (await canReview(database, tenantId));
       return runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
-          const voided = await voidedRound(
+          const held = await voidedRound(
             transaction,
             tenantId,
             taskId,
             round.runId,
           );
+          const voided = round.inTime && !round.failed ? null : held;
           // 断开时停下的：卡上写断开的原因，等本人看过再接着做。赶在停下以前自己说完的，照实记说完了，卡一样等着。
           const cut =
-            voided !== null ||
+            held !== null ||
             (endedByCut &&
               ((await heldSinceCut(transaction, tenantId, taskId)) ||
                 (await holdUnseen(
@@ -1015,7 +1018,7 @@ export function createDelivery(database: Database): Delivery {
             .update(tasks)
             .set({
               // Handed in, or waiting on the person, it waits for them as any other does.
-              lastError: cut && !voided ? cutOnCardFace(null) : error,
+              lastError: held ?? (cut ? cutOnCardFace(null) : error),
               // The round is over; a later round of the card writes its own.
               activeRunRef: sql`case when ${tasks.activeRunRef} = ${round.runId} then null else ${tasks.activeRunRef} end`,
               updatedAt: new Date(),

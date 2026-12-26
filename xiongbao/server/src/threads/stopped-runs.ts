@@ -221,6 +221,19 @@ export const carryOnInTime = (waitId: string): boolean =>
 export const carryOnsInTime = (): string[] =>
   [...carrying.keys()].filter(carryOnInTime);
 
+/** 领活的那一处记结果的时候，它的那一轮：流已经关了，{@link endingInTime} 还要认得它。 */
+const beingRecorded = new AsyncLocalStorage<{ forget?: () => void }>();
+
+/** 领来的一件活，从起那一轮到结果都记好（包括领来的那一行收掉）为止。 */
+export async function untilRecorded<T>(work: () => Promise<T>): Promise<T> {
+  const held: { forget?: () => void } = {};
+  try {
+    return await beingRecorded.run(held, work);
+  } finally {
+    held.forget?.();
+  }
+}
+
 /** 从头到尾说完了：没有人停它，没有出错，也没有又停下来等本人。 */
 function saidWhole({ events, said = -1, stopped }: Running): boolean {
   const started = events.findLastIndex(
@@ -264,6 +277,13 @@ export function watchForStop(
       said: () => saidWhole(run),
       inTime: () => finishedInTime(run),
     });
+  const forget = () => {
+    if (running.get(runId) === run) running.delete(runId);
+  };
+  // 也只认领来的活自己的那一轮。
+  const held = beingRecorded.getStore();
+  const recorded = held !== undefined && !held.forget;
+  if (recorded) held.forget = forget;
   const abort = agent.abortRun;
   agent.abortRun = () => {
     const before = run.stopped;
@@ -300,7 +320,7 @@ export function watchForStop(
       return finishedInTime(run);
     },
     release: () => {
-      if (running.get(runId) === run) running.delete(runId);
+      if (!recorded || !nothingLeft(run)) forget();
       if (carried && carrying.has(waitId)) {
         // 只留答案，这一轮的事件不跟着留。
         const said = saidWhole(run);

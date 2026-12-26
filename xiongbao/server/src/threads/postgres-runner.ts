@@ -890,6 +890,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       adoptedCard.getStore() === undefined &&
       !!carriedOn &&
       carriedOnAfterDenial();
+    // And so does every turn that carries another on, when the card says that its work is void.
+    const voidStays = adoptedCard.getStore() === undefined && !!carriedOn;
     /*
      * A thread id another tenant holds here is refused before anything else is asked: the parent's
      * `run` would supersede that tenant's live turn, append this run to their history, and the
@@ -1056,6 +1058,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               idleOnly,
               personChat,
               settledStays,
+              voidStays,
               cutSince,
             ).subscribe(subscriber);
           } catch (thrown) {
@@ -1144,6 +1147,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     personChat = false,
     /** This turn carries another on: a card its denial ended stays failed (`carryOnRunnerCard`). */
     settledStays = false,
+    /** This turn carries another on: a card voided while it ended stays void, whatever it says. */
+    voidStays = false,
     /** Whether a cut of the person's 熊宝 account since it was accepted ends it. */
     cutSince: () => Promise<boolean | undefined> = async () => false,
   ): Observable<BaseEvent> {
@@ -1256,7 +1261,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
      * and followed while it ran (`accept_task`): its status stays, and the card records the round and
      * the reply's first sentence. For a card nobody follows `runEnded` matches nothing.
      */
-    const roundEnded = (
+    const roundEnded = async (
       taskId: string,
       failed: boolean,
       thrown?: unknown,
@@ -1274,7 +1279,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               // Its own events, for the failure hand-over: the last of them are not stored yet.
               events,
             }
-          : { firstSentence: firstSentenceOf(replyTextOf(events)) }),
+          : {
+              firstSentence: firstSentenceOf(replyTextOf(events)),
+              inTime: (await over?.()) === true,
+            }),
       });
     /** Whether it broke, rather than was stopped: a stop leaves an error of its own in some streams. */
     const broke = () =>
@@ -1372,6 +1380,12 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             ...(settledStays || (!voided && endedWaiting(events))
               ? { keepFailed: true }
               : {}),
+            /*
+             * Its person was let back while this turn was ending, and the card was voided then: only when
+             * this turn's answer did not count (others in the group would read it, and their word on that
+             * was still owed). What the card says about the action that was done is all they are told.
+             */
+            ...(voidStays ? { keepVoided: true } : {}),
             // A question this run left open parks the card it worked for.
             ...(cardRef !== runId ? { runId } : {}),
           });

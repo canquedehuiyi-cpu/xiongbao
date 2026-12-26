@@ -9,7 +9,11 @@ import { taskArchives } from "../db/schema/task-archives";
 import type { QuotaService } from "../quota/limits";
 import { runAsTenant } from "../tenant/context";
 import { giveBackQuota } from "../tenant/void-records";
-import { VOIDED_ACTION_REASONS, VOIDED_REASON } from "../tenant/voided";
+import {
+  VOIDED_ACTION_REASONS,
+  VOIDED_REASON,
+  VOIDED_WORDS,
+} from "../tenant/voided";
 import { withoutVoid } from "./account-cut";
 import { editedFiles } from "./diff-summary";
 import { staleUnattendedCards } from "./reclaim";
@@ -132,6 +136,8 @@ export type TaskProjector = {
      * turn only stopped for them again, or never ran. It stays as it is, filed away if they filed it.
      */
     keepFailed?: boolean;
+    /** A card that says its work is void (`VOIDED_WORDS`) stays as it is. */
+    keepVoided?: boolean;
     /**
      * Not failed but void: its person's account was disabled while it waited or ran, and the card says
      * so (`VOIDED_REASON`). One nobody had begun is given back to the month's count.
@@ -686,6 +692,11 @@ export function createTaskProjector(
                 ? [sql`${tasks.status} in ('running', 'needs_action')`]
                 : []),
               ...(input.keepFailed ? [sql`${tasks.status} <> 'failed'`] : []),
+              ...(input.keepVoided
+                ? [
+                    sql`not (${tasks.status} = 'failed' and coalesce(${tasks.lastError}, '') in ${[...VOIDED_WORDS]})`,
+                  ]
+                : []),
               ...(input.pipelineRunId
                 ? [
                     sql`exists (select 1 from ${groupTaskRuns} where ${groupTaskRuns.id} = ${input.pipelineRunId} and ${groupTaskRuns.tenantId} = ${input.tenantId} and ${groupTaskRuns.status} not in ('aborted', 'failed'))`,

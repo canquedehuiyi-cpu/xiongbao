@@ -41,6 +41,7 @@ import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
 import { endGroupWaiting, voidAfterAction } from "../tenant/void-records";
 import { GROUP_WAITING_ENDED, VOIDED_ACTION_REASONS } from "../tenant/voided";
 import { workingFrom } from "../tenant/working-since";
+import { untilRecorded } from "../threads/stopped-runs";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import {
@@ -952,7 +953,7 @@ export function createApprovalResumeTick(deps: {
               continue: async (answer) => {
                 const turn = { started: false };
                 try {
-                  await carryOn(answer, turn);
+                  await untilRecorded(() => carryOn(answer, turn));
                 } catch (error) {
                   // Kept to tell what became of it, which starts no turn.
                   if (!turn.started || error instanceof SayLaterError)

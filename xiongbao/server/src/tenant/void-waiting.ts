@@ -105,6 +105,7 @@ import {
   cardOfTurn,
   closeCardsVoid,
   endGroupWaiting,
+  followedCardOf,
   giveBackQuota,
   sayTurnsVoid,
   uncount,
@@ -231,7 +232,7 @@ export async function voidWaitingWork(
   const { refs, replies } = await voidQueue(tx, userId, rows);
   // After the queue: a firing writes its run and then asks whether its item is still its own.
   await voidRuns(tx, userId, over);
-  const unsaid = await voidGroupReplies(tx, userId, replies, over);
+  await voidGroupReplies(tx, userId, replies, over);
   await giveBackQuota(tx, userId, [...unstarted, ...goals, ...refs]);
   // Then the board, which says of every card what became of the work above.
   for (const [card, reason] of await lastRounds(tx, userId))
@@ -241,8 +242,8 @@ export async function voidWaitingWork(
     userId,
     [...stopped, ...parked],
     followed,
-    // What is void itself takes the end of its own turn no more, whatever that came to.
-    over.filter((ref) => ![...crews.steps, ...unsaid].includes(ref)),
+    // A crew that is void takes the end of its own step no more, whatever that came to.
+    over.filter((ref) => !crews.steps.includes(ref)),
   );
   await sayWhatWasDone(tx, userId);
   // Last, when every card says what became of its work.
@@ -346,13 +347,16 @@ async function voidAfterActions(
     const reason = voidedReasonOf(request);
     if (reason === VOIDED_REASON) continue;
     const { continuation } = request.action;
-    // Gone on from, and all said before the ban.
-    if (over.includes(continuation?.cardRef ?? continuation?.runId ?? ""))
-      continue;
-    const card = await voidAfterAction(tx, userId, request, reason);
+    // Gone on from, and all said before the ban: only the card it is followed on is held, and says it.
+    const said = over.includes(
+      continuation?.cardRef ?? continuation?.runId ?? "",
+    );
+    const card = said
+      ? await followedCardOf(tx, userId, request.action)
+      : await voidAfterAction(tx, userId, request, reason);
     if (card && followed.get(card) !== VOIDED_ACTION_REASONS.unsure)
       followed.set(card, reason);
-    await endGroupWaiting(tx, userId, request.id);
+    if (!said) await endGroupWaiting(tx, userId, request.id);
   }
   if (begun.length > 0)
     await tx
@@ -887,7 +891,29 @@ async function overBeforeTheBan(
             ),
           );
   const { refs, rows } = endingInTime();
-  return { over: [...refs, ...carriedOn.map(({ id }) => id)], rows };
+  // One in a group others are in is void all the same: its owner is out, and cannot be asked whether they
+  // may read it (`staysAnswered`, channels/group.ts).
+  const shared = (
+    refs.length === 0
+      ? []
+      : await tx
+          .select({ id: groupMessages.id })
+          .from(groupMessages)
+          .where(
+            and(
+              eq(groupMessages.ownerUserId, userId),
+              ne(groupMessages.tenantId, userId),
+              inArray(groupMessages.status, ["queued", "running", "waiting"]),
+            ),
+          )
+  ).map(({ id }) => runIdFor(id));
+  return {
+    over: [
+      ...refs.filter((ref) => !shared.includes(ref)),
+      ...carriedOn.map(({ id }) => id),
+    ],
+    rows,
+  };
 }
 
 /**
@@ -1446,17 +1472,17 @@ async function recordUnfired(
 
 /**
  * Replies in groups: those begun or waiting, and those of employees whose turn had not come. Not one that
- * was `over` before in the person's own conversation; in a group others read it would still have to wait
- * for their word (`staysAnswered`, channels/group.ts). Answers the cards of those ended.
+ * was `over` before.
  */
 async function voidGroupReplies(
   tx: Transaction,
   userId: string,
   replies: readonly Unanswered[],
   over: readonly string[],
-): Promise<string[]> {
+): Promise<void> {
+  const isOver = (rowId: string) => over.includes(runIdFor(rowId));
   const open = await tx
-    .select({ id: groupMessages.id, tenantId: groupMessages.tenantId })
+    .select({ id: groupMessages.id })
     .from(groupMessages)
     .where(
       and(
@@ -1466,12 +1492,7 @@ async function voidGroupReplies(
     )
     .orderBy(groupMessages.id)
     .for("update");
-  const kept = open
-    .filter(
-      ({ id, tenantId }) => tenantId === userId && over.includes(runIdFor(id)),
-    )
-    .map(({ id }) => id);
-  const ended = open.filter(({ id }) => !kept.includes(id));
+  const ended = open.filter(({ id }) => !isOver(id));
   if (ended.length > 0)
     await tx
       .update(groupMessages)
@@ -1506,10 +1527,9 @@ async function voidGroupReplies(
       ...reply,
       ownerUserId: userId,
       agentIds: reply.agentIds.filter(
-        (agentId) => !kept.includes(`${reply.messageId}:${agentId}`),
+        (agentId) => !isOver(`${reply.messageId}:${agentId}`),
       ),
     });
-  return ended.map(({ id }) => runIdFor(id));
 }
 
 /**

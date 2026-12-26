@@ -2,7 +2,7 @@ import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import { workVoided } from "../agents/lifecycle";
 import type { Database } from "../db/client";
 import { computerWaits } from "../db/schema/computer-waits";
-import { accessLost } from "../tenant/access";
+import { accessLost, accessNotRevoked } from "../tenant/access";
 import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
 import { withWorkSignIn } from "../tenant/sign-in-frame";
 import { workingFrom } from "../tenant/working-since";
@@ -138,6 +138,7 @@ export function createComputerWaitStore(
           .where(
             and(
               sql`${computerWaits.createdAt} <= now() - (${graceMs} * interval '1 millisecond')`,
+              accessNotRevoked(computerWaits.ownerUserId),
               or(
                 eq(computerWaits.status, "waiting"),
                 and(

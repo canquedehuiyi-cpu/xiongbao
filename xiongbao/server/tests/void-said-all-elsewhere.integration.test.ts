@@ -232,10 +232,17 @@ for (const disabled of [true, false])
     }
   }, 30_000);
 
-for (const disabled of [true, false])
-  test(`批准以后接着做的一轮已经说完、正在列文件，${disabled ? "管理员停用又恢复" : "没有停用（对照）"}：例行任务照实记做完`, async () => {
+for (const when of [
+  "没有停用（对照）",
+  "管理员停用又恢复",
+  "管理员停用，等对话存好这句话时恢复",
+  "等对话存好这句话时管理员停用又恢复",
+] as const)
+  test(`批准以后接着做的一轮已经说完、正在列文件，${when}：例行任务照实记做完`, async () => {
     const w = await world("mail");
     const files = listingFiles();
+    const reached = Promise.withResolvers<void>();
+    const stored = Promise.withResolvers<void>();
     try {
       const store = createApprovalStore(database, board);
       const approvals = createApprovalService(store, undefined, undefined, {
@@ -303,6 +310,11 @@ for (const disabled of [true, false])
           ) => void said.push(text),
         } as never,
         actorFor: async () => ({ id: w.id }) as never,
+        // 真的接的是 `waitForReplyInTranscript`，最多等十秒。
+        transcriptHolds: async () => {
+          reached.resolve();
+          await stored.promise;
+        },
         notify: async () => undefined,
         reopen: (request) => reopenStoppedApproval(database, request, board),
         say: async ({ text }) => {
@@ -322,11 +334,13 @@ for (const disabled of [true, false])
       );
       const ticked = asPlatform(tick);
       await files.listing;
-      if (disabled) {
-        await w.ban();
-        await w.back();
-      }
+      if (when.startsWith("管理员停用")) await w.ban();
+      if (when === "管理员停用又恢复") await w.back();
       files.release();
+      await reached.promise;
+      if (when.startsWith("等对话存好")) await w.ban();
+      if (when.includes("等对话存好")) await w.back();
+      stored.resolve();
       await ticked;
       const left = await until(f.read, ({ card }) => card !== "running");
       expect({ sent, ran: agent.ran, said }).toEqual({
@@ -342,6 +356,7 @@ for (const disabled of [true, false])
       });
     } finally {
       files.release();
+      stored.resolve();
       configureTurnArtifacts(undefined);
     }
   }, 30_000);

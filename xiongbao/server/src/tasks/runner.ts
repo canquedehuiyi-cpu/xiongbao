@@ -10,6 +10,7 @@ import { proactiveSuggestions } from "../db/schema";
 import type { TaskService } from "../proactive/contracts";
 import { runAsClaimedTenant } from "../tenant/context";
 import { VOIDED_REASON } from "../tenant/voided";
+import { untilRecorded } from "../threads/stopped-runs";
 import type { WorkQueue } from "../work/queue";
 import { PROACTIVE_TASK_KIND, STOPPED_BY_PERSON, TASK_RUNS } from "./state";
 import { itemAsk, TaskRefusedError, type TaskStore, whyOf } from "./store";
@@ -287,7 +288,9 @@ export function createTaskRunner(deps: {
    * runs in the tenant stamped on the row, which the payload's owner may only confirm; a row stamped
    * as nobody's, or naming somebody else, is ended and never run.
    */
-  async function drainTask(): Promise<boolean> {
+  const drainTask = (): Promise<boolean> => untilRecorded(drainOne);
+
+  async function drainOne(): Promise<boolean> {
     const owner = `${deps.owner}:${randomUUID()}`;
     const [item] = await deps.queue.claim({
       kind: PROACTIVE_TASK_KIND,

@@ -1019,6 +1019,7 @@ tests/void-midway-after-action.integration.test.ts
 tests/void-parked-late.integration.test.ts
 tests/void-parked.integration.test.ts
 tests/void-restore-fast.integration.test.ts
+tests/void-said-all-cards.integration.test.ts
 tests/void-said-all-elsewhere.integration.test.ts
 tests/void-said-all-queue.integration.test.ts
 tests/void-said-all.integration.test.ts

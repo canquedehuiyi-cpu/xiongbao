@@ -1969,7 +1969,7 @@ export function createGroupConversations(deps: {
      * followed card -- one this turn hung on, or the card it opened and followed while it ran -- keeps
      * its status (`finished` skips it) and records the round instead (`tasks/delivery.ts`).
      */
-    round?: { taskId: string | null; said?: string },
+    round?: { taskId: string | null; said?: string; inTime?: boolean },
     /**
      * A close after a person's decision (an approval's carry-on): a card their denial ended
      * (`resumed`) stays failed rather than being read as an answer to review (审计 F04).
@@ -2024,7 +2024,10 @@ export function createGroupConversations(deps: {
         failed,
         ...(failed
           ? { error: round.said }
-          : { firstSentence: firstSentenceOf(round.said ?? "") }),
+          : {
+              firstSentence: firstSentenceOf(round.said ?? ""),
+              ...(round.inTime ? { inTime: true } : {}),
+            }),
       });
     } catch (error) {
       logged(error);
@@ -2394,13 +2397,10 @@ export function createGroupConversations(deps: {
        * does the work, which finishes it and announces its answer here (`announceHandoff`).
        */
       if (!detached)
-        await closeCard(
-          cardTurn,
-          agentId,
-          runId,
-          false,
-          round(result.replyText),
-        );
+        await closeCard(cardTurn, agentId, runId, false, {
+          ...round(result.replyText),
+          inTime: off,
+        });
       saved = true;
       savedReply = result.replyText;
       consentsPosted = relayStarted = off;

@@ -3,7 +3,18 @@ import { randomUUID } from "node:crypto";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { eq } from "drizzle-orm";
 import { createChannelDispatch } from "../src/channels/dispatch";
-import { approvalRequests, routines, tasks } from "../src/db/schema";
+import { personSeat } from "../src/computer/computer-key";
+import {
+  createComputerWaitStore,
+  createComputerWaitSweep,
+} from "../src/computer/waits";
+import {
+  approvalRequests,
+  computerWaits,
+  routines,
+  tasks,
+} from "../src/db/schema";
+import { createWaitResumer } from "../src/passwords/resume";
 import { createRoutineRunner } from "../src/routines/runner";
 import { createRoutineStore } from "../src/routines/store";
 import { accessLost } from "../src/tenant/access";
@@ -14,6 +25,7 @@ import {
   asking,
   board,
   database,
+  parkedWait,
   setUp,
   signInsOf,
   tearDown,
@@ -323,3 +335,56 @@ for (const expires of [true, false])
       { status: "failed", why: VOIDED_REASON },
     ]);
   }, 30_000);
+
+/** 巡查一次只看最早的十条：停用着的人留下的要是占着，没停用过的人答了，一直轮不到他。 */
+test("十个人停用着，各有一条等人的请求过期了：没停用过的人答了，他的一轮照常接着做", async () => {
+  const worlds: World[] = [];
+  for (let n = 0; n < 10; n += 1) {
+    const w = await world("mail");
+    await parkedWait(w);
+    w.handoff.status = "expired";
+    await w.ban();
+    worlds.push(w);
+  }
+  const ordinary = await world("mail");
+  await parkedWait(ordinary);
+  ordinary.handoff.status = "completed";
+  worlds.push(ordinary);
+  const byRequest = new Map(worlds.map((w) => [w.handoff.id, w]));
+  const byOwner = new Map(worlds.map((w) => [w.id, w]));
+  // 和 index.ts 一样接的：一次看几条用它自己的默认。
+  const sweep = createComputerWaitSweep({
+    store: createComputerWaitStore(database, { graceMs: 0 }),
+    gateway: {
+      seatFor: async (bot: string, person: string) => personSeat(person, bot),
+      control: async (_seat: unknown, id: string) => ({
+        request: { ...byRequest.get(id)?.handoff },
+      }),
+      snapshot: async () => ({ snapshotId: 1, elements: [] }),
+    } as never,
+    resume: (record, content) =>
+      createWaitResumer((byOwner.get(record.ownerUserId) as World).resumeDeps)({
+        key: "waitId",
+        id: record.id,
+        ownerUserId: record.ownerUserId,
+        botId: record.botId,
+        continuation: record.continuation as Record<string, unknown>,
+        content,
+        messageId: (snapshot) =>
+          `computer-wait-result:${record.id}:${snapshot.toolCallId}`,
+      }),
+    log: () => {},
+  });
+  for (let round = 0; round < 20; round += 1)
+    await Promise.all(await sweep.tick());
+  const [left] = await asPlatform(() =>
+    database
+      .select({ status: computerWaits.status })
+      .from(computerWaits)
+      .where(eq(computerWaits.ownerUserId, ordinary.id)),
+  );
+  expect({ status: left?.status, ran: ordinary.ran() }).toEqual({
+    status: "done",
+    ran: 1,
+  });
+}, 60_000);

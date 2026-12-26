@@ -208,7 +208,7 @@ export async function voidAfterAction(
  * is no longer named on its card, only in the card's history. Never a guess by the conversation: another
  * card of the same employee would say that something was done which nobody asked for on it.
  */
-async function followedCardOf(
+export async function followedCardOf(
   database: Pick<Database, "select">,
   userId: string,
   { continuation }: Pick<ApprovalAction, "continuation">,

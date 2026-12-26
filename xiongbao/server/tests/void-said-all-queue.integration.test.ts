@@ -64,25 +64,47 @@ const MOMENTS = [
   "停用又恢复",
   "停用，收尾以后才恢复",
 ] as const;
+/** 列完了文件，领活的那一处正在记结果（{@link recording}），这时恢复。 */
+const WRITING = ["停用，正在记结果时恢复", "正在记结果时停用又恢复"] as const;
+type Moment = (typeof MOMENTS)[number] | (typeof WRITING)[number];
+
+/** 记结果的那一下停在这里，等放开。 */
+let hold: { reached: () => void; go: Promise<void> } | undefined;
+const recording = async () => {
+  hold?.reached();
+  await hold?.go;
+};
 
 /** 有电脑的员工说完了、正在列文件，`when` 时停用和恢复，然后收尾。 */
 async function whileListing(
   w: World,
-  when: (typeof MOMENTS)[number],
+  when: Moment,
   work: () => Promise<unknown>,
 ) {
   const files = listingFiles();
+  const reached = Promise.withResolvers<void>();
+  const go = Promise.withResolvers<void>();
+  const late = when === WRITING[0] || when === WRITING[1];
+  if (late) hold = { reached: reached.resolve, go: go.promise };
   try {
     const done = work();
     await files.listing;
-    if (when !== MOMENTS[0]) await w.ban();
+    if (when !== MOMENTS[0] && when !== WRITING[1]) await w.ban();
     if (when === MOMENTS[1]) await w.back();
     files.release();
+    if (late) {
+      await reached.promise;
+      if (when === WRITING[1]) await w.ban();
+      await w.back();
+      go.resolve();
+    }
     await done;
     await Bun.sleep(300);
     if (when === MOMENTS[2]) await w.back();
   } finally {
     files.release();
+    go.resolve();
+    hold = undefined;
     configureTurnArtifacts(undefined);
   }
 }
@@ -101,7 +123,7 @@ const conversation = (w: World) =>
     return channelId;
   });
 
-for (const when of MOMENTS)
+for (const when of [...MOMENTS, ...WRITING])
   test(`到点的跟进说完了、正在列文件，${when}：记做完，话带到`, async () => {
     const w = await world("mail");
     const agent = new SaysAll({ agentId: w.bot });
@@ -133,7 +155,10 @@ for (const when of MOMENTS)
         get: async () => null,
         direct: async () =>
           ({ id: `c-${w.id}`, threadId: `thread-${w.id}` }) as never,
-        recordActivity: async (_a, _c, { text }) => void said.push(text),
+        recordActivity: async (_a, _c, { text }) => {
+          await recording();
+          said.push(text);
+        },
       },
       runTurn: createTurnRunner(withComputer(w, agent)),
     });
@@ -148,7 +173,7 @@ for (const when of MOMENTS)
     expect(await w.cards()).toEqual([{ status: "awaiting_review", why: null }]);
   }, 30_000);
 
-for (const when of MOMENTS)
+for (const when of [...MOMENTS, ...WRITING])
   test(`从巡检结果开的任务说完了、正在列文件，${when}：不写成没做成，点「再试一次」也不再做一遍`, async () => {
     const w = await world("mail");
     const store = createTaskStore(database);
@@ -198,7 +223,9 @@ for (const when of MOMENTS)
       }),
       runTask: createTaskTurn({
         channels: {
-          recordActivity: async () => {},
+          recordActivity: async () => {
+            if (agent.ran) await recording();
+          },
           signalBusy: async () => {},
         } as never,
         actorFor: async (id: string) => ({ id, role: "user" }) as never,
@@ -221,6 +248,7 @@ for (const when of MOMENTS)
     );
     await runner.idle();
     expect(agent.ran).toBe(1);
+    expect(await w.cards()).toEqual([{ status: "awaiting_review", why: null }]);
   }, 30_000);
 
 /** 一件长期目标，从它的队列里领。`asksFirst`：第一轮要本人批准一个动作，批准了也做了，正要接着往下做。 */
