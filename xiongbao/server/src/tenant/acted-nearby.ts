@@ -53,6 +53,13 @@ const threadsOfCard = sql`
   union all select moved.detail->>'previousThreadRef' from task_events moved
     where moved.tenant_id = "tasks"."tenant_id" and moved.task_id = "tasks"."id" and moved.kind = 'reassigned'`;
 
+/** Since when there is work that is followed in the conversation of an external employee's turn, if any. */
+const followedSince = sql`(
+    select min(card.created_at) from tasks card
+    where card.tenant_id = "acp_turns"."tenant_id" and card.tracked
+      and card.status in ('running', 'needs_action')
+      and card.thread_ref = "acp_turns"."thread_id")`;
+
 /**
  * The same of an external employee's turn that waits, as part of a statement about `acp_turns`: it may be a
  * later round of work that is followed since long before, which has done something already.
@@ -60,12 +67,14 @@ const threadsOfCard = sql`
 export const actedNearTurn: SQL<boolean> = actedInThreads(
   sql`"acp_turns"."tenant_id"`,
   sql`"acp_turns"."thread_id"`,
-  sql`least("acp_turns"."created_at", (
-    select min(card.created_at) from tasks card
-    where card.tenant_id = "acp_turns"."tenant_id" and card.tracked
-      and card.status in ('running', 'needs_action')
-      and card.thread_ref = "acp_turns"."thread_id")) - interval '1 day'`,
+  sql`least("acp_turns"."created_at", ${followedSince}) - interval '1 day'`,
 );
+
+/**
+ * And in a group, only where work is followed: such a round may be one nobody there had asked for, and "say
+ * it again" is then about the work itself. What a colleague asked for is theirs to say again.
+ */
+export const actedBeforeRound: SQL<boolean> = sql<boolean>`(${followedSince} is not null and ${actedNearTurn})`;
 
 /** `actedNearCard`, up to `until` where the card has been closed since: what was done later is other work. */
 export const actedNearCardUntil = (until?: SQL): SQL<boolean> =>

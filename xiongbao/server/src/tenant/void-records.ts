@@ -34,7 +34,7 @@ import {
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
 import { forEveryone } from "../xiongbao-account/sign-in";
-import { actedNearTurn } from "./acted-nearby";
+import { actedBeforeRound, actedNearTurn } from "./acted-nearby";
 import { runAsTenant } from "./context";
 import {
   GROUP_WAITING_ENDED,
@@ -123,7 +123,7 @@ export const isInSharedGroup = (threadId: SQLWrapper | string): SQL<boolean> =>
 /**
  * External employees' turns that are over. One asked for in a group had been promised there, maybe to a
  * colleague who can see nothing else of it. `acted`: those that may have done something they were allowed
- * to, which nobody is asked to have done again; nor what was done there before one that had not begun.
+ * to, which nobody is asked to have done again; nor what earlier rounds of the same work did.
  */
 export async function sayTurnsVoid(
   tx: Transaction,
@@ -140,7 +140,7 @@ export async function sayTurnsVoid(
           acpTurns.turnId,
           turns.map(({ turnId }) => turnId),
         ),
-        actedNearTurn,
+        actedBeforeRound,
       ),
     );
   const groups = await tx
