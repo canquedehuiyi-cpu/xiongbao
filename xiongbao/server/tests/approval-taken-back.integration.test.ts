@@ -6,6 +6,7 @@ import {
   createBotLifecycleStore,
   resetBotLifecycleForTests,
 } from "../src/agents/lifecycle";
+import { switchedOffBy } from "../src/agents/run-mode";
 import { createApprovedActionExecutor } from "../src/approvals/execute";
 import { createApprovalResumeTick } from "../src/approvals/resume-sweep";
 import { createApprovalStore } from "../src/approvals/store";
@@ -25,6 +26,7 @@ import { createRunnerTransport } from "../src/computer/runner-transport";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
+  approvalRequests,
   tasks,
   threadRuns,
   threads,
@@ -133,6 +135,7 @@ async function world(name: string) {
     approvalGate: approvals.gate,
   });
   const ran: string[] = [];
+  const turns = { refuse: false, whileItRuns: () => {} };
   const comesOnline = () =>
     channel.attach(target, {
       send(raw) {
@@ -144,6 +147,7 @@ async function world(name: string) {
         if (frame.type !== "action") return;
         const { command } = frame.payload;
         ran.push(command);
+        turns.whileItRuns();
         queueMicrotask(
           () =>
             void channel.settle(target, {
@@ -223,7 +227,6 @@ async function world(name: string) {
   };
   const said: string[] = [];
   const continued: string[] = [];
-  const turns = { refuse: false };
   const execute = createApprovedActionExecutor({
     sourceFor: async () => ({}),
     gate: approvals.gate,
@@ -373,6 +376,29 @@ test("a routine's step, approved and then the routine switched off: not carried 
   after.comesOnline();
   await settle(200);
   expect(after.ran).toEqual([COMMAND]);
+});
+
+test("what an approved step of a routine switches off is its person's doing, from when they approved it", async () => {
+  const here = await world("switches-off");
+  here.comesOnline();
+  let by: unknown;
+  here.turns.whileItRuns = () => {
+    by = switchedOffBy();
+  };
+  const answered = { said: true, at: "2026-01-01T00:00:00.000Z" } as const;
+  for (const asker of [ROUTINE, { ...ROUTINE, resumed: answered }]) {
+    const id = await here.approved(asker);
+    await settle(5);
+    await here.turnComes(id);
+    const [request] = await runAsTenant(here.target.tenantId, () =>
+      database
+        .select({ at: approvalRequests.decidedAt })
+        .from(approvalRequests)
+        .where(eq(approvalRequests.id, id)),
+    );
+    expect(by).toEqual({ before: request?.at?.toISOString() ?? "" });
+  }
+  expect(here.ran).toHaveLength(2);
 });
 
 test("approved and not taken back, it is carried out and the turn goes on", async () => {

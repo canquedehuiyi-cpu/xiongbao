@@ -971,8 +971,7 @@ export function carriedOnBy(
   source: AuditInitiator | undefined,
   resumed: Resumed | undefined,
 ): AuditInitiator {
-  const { resumed: _earlier, ...initiator } = source ?? PERSON_INITIATOR;
-  return { ...initiator, ...(resumed ? { resumed } : {}) } as AuditInitiator;
+  return { ...(source ?? PERSON_INITIATOR), ...(resumed ? { resumed } : {}) };
 }
 
 /**
