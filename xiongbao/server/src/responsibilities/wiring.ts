@@ -24,7 +24,7 @@ import {
   type RunnerLike,
 } from "../routines/run-turn";
 import type { TaskProjector } from "../tasks/projector";
-import { type HoldConversation, oneAtATime } from "../threads/one-at-a-time";
+import type { HoldConversation } from "../threads/one-at-a-time";
 import { markUntrusted } from "../untrusted-content";
 import { createWorkQueue } from "../work/queue";
 import type { SignInOfWork } from "../xiongbao-account/sign-in";
@@ -68,7 +68,7 @@ export function createServerResponsibilityEngine(deps: {
   ) => Promise<void>;
   /** How long a run waits for a busy conversation. `BUSY_RETRY` unless a test says otherwise. */
   busyRetry?: BusyRetry;
-  /** Take the conversation a run works in (`threads/one-at-a-time.ts`). Refused, the run waits. */
+  /** Take the conversation a run works in, before its card: see the engine's own `hold`. */
   hold?: HoldConversation;
   /** An event that woke a coworker is board work too (ticket 020): same projector, same ceiling. */
   board?: Pick<TaskProjector, "opened" | "finished">;
@@ -107,6 +107,7 @@ export function createServerResponsibilityEngine(deps: {
       store: responsibilityStore,
       queue: responsibilityQueue,
       ...(deps.busyRetry ? { busyRetry: deps.busyRetry } : {}),
+      ...(deps.hold ? { hold: deps.hold } : {}),
       ...(deps.board ? { board: deps.board } : {}),
       ...(deps.quota ? { quota: deps.quota } : {}),
       ...(deps.deviceIdOf ? { deviceIdOf: deps.deviceIdOf } : {}),
@@ -140,7 +141,7 @@ export function createServerResponsibilityEngine(deps: {
           context.ownerUserId,
           context.agentId,
         ).catch(() => false);
-        const turnRunner = createTurnRunner({
+        const runner = createTurnRunner({
           // A responsibility's patrol is a light turn and keeps the light clock (期五).
           turnTimeoutMs: external
             ? turnTimeoutFor("unattended")
@@ -200,9 +201,6 @@ export function createServerResponsibilityEngine(deps: {
             ];
           },
         });
-        const runner = deps.hold
-          ? oneAtATime(deps.hold, turnRunner)
-          : turnRunner;
         const saved = context.continuation;
         const snapshot = saved
           ? parseApprovalContinuation(saved.waiting.continuation)
@@ -215,6 +213,7 @@ export function createServerResponsibilityEngine(deps: {
           routineId: context.responsibilityId,
           agentId: context.agentId,
           threadId: context.threadId,
+          runId: context.turnRunId,
           initiator,
           signal: context.signal,
           /*

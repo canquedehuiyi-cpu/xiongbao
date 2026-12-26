@@ -475,6 +475,7 @@ tests/github-oauth-signup.test.ts
 tests/goal-conversation.integration.test.ts
 tests/goal-event-fold.test.ts
 tests/goal-run-busy-conversation.integration.test.ts
+tests/goal-run-cost.integration.test.ts
 tests/goal-run-recurring.integration.test.ts
 tests/goal-run-restart.test.ts
 tests/goal-run-retry.test.ts
@@ -863,6 +864,7 @@ tests/shared-use-store.integration.test.ts
 tests/shared-use-unconfigured.test.ts
 tests/shared-use.test.ts
 tests/shipped-bot-instructions.test.ts
+tests/sign-in-carry-on.integration.test.ts
 tests/single-user-identity-store.integration.test.ts
 tests/single-user-identity.integration.test.ts
 tests/single-user.test.ts
