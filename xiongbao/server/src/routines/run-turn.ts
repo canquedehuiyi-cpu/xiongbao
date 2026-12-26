@@ -42,7 +42,7 @@ import {
   isPersonTenant,
   isTenantFramed,
 } from "../tenant/context";
-import { saidAll } from "../threads/stopped-runs";
+import { askedThenStopped, saidAll } from "../threads/stopped-runs";
 import {
   apartFromCarriedOnCard,
   asBoardTurn,
@@ -166,6 +166,9 @@ export function createTurnRunner(
     try {
       return await run({ ...input, runId });
     } catch (error) {
+      // Stopped with its question already put to the person: tried again, it would ask it twice.
+      if (error instanceof EmptyTurnError && askedThenStopped(runId))
+        return { replyText: "" };
       // Stopped before it said a word: not a turn that looked and had nothing to say, and not one to
       // try again either, when its person stopped it.
       if (

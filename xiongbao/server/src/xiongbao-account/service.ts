@@ -30,6 +30,7 @@ import {
   restoreTenant,
   suspendTenant,
 } from "../platform/store";
+import { endWikiAtCut } from "../project-wiki/account-cut";
 import { isAccessRevoked } from "../tenant/access";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import {
@@ -202,6 +203,7 @@ export function createAccountService(deps: {
             createAuditStore(transaction as unknown as Database),
             accountEvent("auth.sessions_revoked", userId),
           );
+        await endWikiAtCut(transaction, userId);
         const after = await deps.takeBackUndone?.(transaction, userId);
         await actAs(transaction, "platform");
         return after ?? (() => {});

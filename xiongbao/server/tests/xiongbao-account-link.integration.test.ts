@@ -2221,6 +2221,7 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
           aigc.accounts.set(id, { userName: "小王", disabled: true });
           expect(await service.check(id)).toBe("closed");
           if (ending === "一句没说") throw new Error("这一轮没有说话");
+          return { replyText: "我先看看", stopped: true };
         }
         return { replyText: "我先看看" };
       },

@@ -33,6 +33,8 @@ describe("问到人之后这一轮只许再说一句（服务器的判断和开�
     const tool = escalationTool({ from: FROM, route: askTheirOwnPerson });
     const said = await tool.execute({ question: "用哪份价格？" });
     expect(askedPerson(tool.name, String(said))).toBe(true);
+    // 员工自带的运行时把结果再包一层 JSON 才发出来。
+    expect(askedPerson(tool.name, JSON.stringify(String(said)))).toBe(true);
   });
 
   test("真的 ask_person 没送到（路由出错、问题是空的），不算", async () => {

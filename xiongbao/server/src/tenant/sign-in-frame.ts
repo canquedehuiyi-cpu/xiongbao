@@ -120,6 +120,15 @@ export async function stoppedInQueue(userId: string): Promise<boolean> {
   return frame.userId === userId && frame.stopped === true;
 }
 
+/** 现在这一帧里做的事收回了没有。答以后随时能问的：接着做的那一轮自己另有一帧，也要问得到叫起它的这一处。 */
+export function stoppedFromHere(userId: string): () => Promise<boolean> {
+  const read = frames.getStore();
+  return async () => {
+    const frame = await read?.();
+    return frame?.userId === userId && frame.stopped === true;
+  };
+}
+
 /** 这次登录查不到了：网页请求进门时还在，断开的那一下删掉了。只问网页来的，别处来的本来就没有。 */
 export async function signInGone(userId: string): Promise<boolean> {
   return (await signInFrame()).userId !== userId;

@@ -13,6 +13,7 @@ import {
   approvalRequests,
   automationFirings,
   automations,
+  boardCards,
   groupTaskRuns,
   heartbeatRuns,
   responsibilities,
@@ -20,13 +21,14 @@ import {
   workItems,
 } from "../db/schema";
 import { GROUP_RUN_PREFIX } from "../pipeline/initiator";
+import { NUDGE_RUN_PREFIX } from "../tasks/initiator";
 import type { Arranged } from "../xiongbao-account/sign-in";
 
 const own = (found: Arranged | undefined) =>
   found?.signedInWith === "own" ? "own" : undefined;
 
 /**
- * 要这次批准的那件活（例行任务、自动任务、长期目标、流程、员工的心跳和跟进）是不是凭原来的登录安排的。是的话，批准后
+ * 要这次批准的那件活（例行任务、自动任务、长期目标、流程、看板上派给岗位的卡、员工的心跳和跟进）是不是凭原来的登录安排的。是的话，批准后
  * 接着跑的那一轮也算它的：熊宝账号断开，它照样跑完。看不出的答 undefined。在这个人自己的帧里调。
  */
 export async function arrangedWithOwn(
@@ -110,6 +112,20 @@ export async function arrangedBy(
           and(
             sql`${groupTaskRuns.id}::text = ${id.slice(GROUP_RUN_PREFIX.length)}`,
             eq(groupTaskRuns.tenantId, ownerUserId),
+          ),
+        )
+        .limit(1),
+    );
+  // 看板上派给岗位、员工领走的那张卡。
+  if (id.startsWith(NUDGE_RUN_PREFIX))
+    return first(
+      await database
+        .select({ signedInWith: boardCards.signedInWith })
+        .from(boardCards)
+        .where(
+          and(
+            sql`${boardCards.taskId}::text = ${id.slice(NUDGE_RUN_PREFIX.length)}`,
+            eq(boardCards.ownerUserId, ownerUserId),
           ),
         )
         .limit(1),

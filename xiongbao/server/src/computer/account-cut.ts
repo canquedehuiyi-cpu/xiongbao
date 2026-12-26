@@ -21,7 +21,13 @@ import {
 } from "../db/schema";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
-import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
+import { carryOnSaid } from "../threads/stopped-runs";
+import {
+  cutSinceNoted,
+  ownAlsoEnds,
+  QUEUED_CUT_REASON,
+  refusedAtCut,
+} from "../xiongbao-account/sign-in";
 
 /** 断开时停在电脑前等本人的一轮：等他接管、填一个值，或者登录一个网站。 */
 export type EndedWait = {
@@ -68,11 +74,40 @@ const initiatorOf = (continuation: unknown): AuditInitiator | undefined =>
   (continuation as { initiator?: AuditInitiator } | null)?.initiator;
 
 /**
+ * 一轮要停下来等本人，写下「以后接着做」的那笔事务里第一句先问：断开该让它到此为止的，就不写。断开可能正好在工具等完、
+ * 还没写下来的时候：没有写下的那一行可收，账号恢复以后更看不出来。
+ *
+ * 问的时候先锁对应：正在提交的断开等得到，没断开的要等这一行写完才能断开、把它收走，所以两边总有一边管得到。
+ */
+export async function endsWaitAtCut(
+  transaction: Pick<Database, "select">,
+  ownerUserId: string,
+  continuation: unknown,
+): Promise<boolean> {
+  const cutNow = await refusedAtCut(transaction, ownerUserId, "unknown");
+  const { runId } = (continuation ?? {}) as { runId?: unknown };
+  if (
+    typeof runId !== "string" ||
+    !(await cutSinceNoted(ownerUserId, runId, async () => cutNow))
+  )
+    return false;
+  const work = await arrangedBy(
+    transaction,
+    ownerUserId,
+    initiatorOf(continuation),
+  );
+  return (
+    work?.signedInWith !== "own" ||
+    (await ownAlsoEnds(ownerUserId, transaction))
+  );
+}
+
+/**
  * 绑着的熊宝账号断开时，停在电脑前等本人的那些轮次到此为止。以后交还了电脑、登录了网站，或者电脑重启打断了接管，都不再
  * 接着做，账号恢复或换绑了也一样。等的时候没记是凭哪种登录要的，所以都算说不清的；`keepOwn`：看得出是凭原来的登录
  * 安排的例行任务、自动任务和长期目标，照旧等着他。
  *
- * 正接着做的那一轮也一样收：停它的是断开，这里只是不让它再来一次。
+ * 正接着做的那一轮也一样收：停它的是断开，这里只是不让它再来一次。已经说完、只剩收尾的，照它自己的结果记，不说成没做完。
  *
  * 在这个人自己的帧里、和断开同一笔事务里调。答提交以后要做的事：关掉看板上的卡，在原来的对话里说一声。
  */
@@ -148,8 +183,6 @@ export async function takeBackWaits(
       )
       .for("update"),
   );
-  const ended = [...handoffs, ...signIns];
-  if (ended.length === 0) return () => {};
   if (handoffs.length > 0)
     await transaction
       .update(computerWaits)
@@ -177,6 +210,8 @@ export async function takeBackWaits(
           signIns.map(({ id }) => id),
         ),
       );
+  const ended = [...handoffs, ...signIns].filter(({ id }) => !carryOnSaid(id));
+  if (ended.length === 0) return () => {};
   const over = {
     status: "failed" as const,
     error: QUEUED_CUT_REASON,

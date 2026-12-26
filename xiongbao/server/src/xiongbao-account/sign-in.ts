@@ -46,6 +46,7 @@ import {
 } from "../tenant/sign-in-frame";
 import type { WorkQueue } from "../work/queue";
 import { isAccountEmail } from "./identity";
+import { recordUnfired } from "./unfired";
 
 /**
  * 一件活是凭哪种登录安排的（0015）。
@@ -222,12 +223,14 @@ export const withWorkSignIn = <T>(
   userId: string,
   via: SignedInWith,
   work: () => T,
+  alsoStopped?: () => Promise<boolean>,
 ): T =>
   withSignInOf(userId, via, work, async () => {
     const { database } = state;
     return (
-      database !== undefined &&
-      (await signInOfWork(database, userId, { signedInWith: via })).cut
+      (database !== undefined &&
+        (await signInOfWork(database, userId, { signedInWith: via })).cut) ||
+      (await alsoStopped?.()) === true
     );
   });
 
@@ -293,6 +296,33 @@ export function endRunsAtCut(userId: string): void {
     if (run.userId === userId) run.cut = true;
 }
 
+/** 记着的这一轮断开过没有。断开过一次就一直算，账号很快又恢复了也一样；没记着的不算。 */
+export async function cutSinceNoted(
+  userId: string,
+  runId: string,
+  cutNow: () => Promise<boolean | undefined>,
+): Promise<boolean> {
+  const run = endingRuns.get(runId);
+  if (run?.userId !== userId) return false;
+  if (!run.cut && (await cutNow())) run.cut = true;
+  return run.cut === true;
+}
+
+/**
+ * 等过本人的一轮（`runId`）现在要接着做：从它问起、或者从这一刻起断开的，它到此为止；断开以后才问的不算。答一个随时
+ * 可以再问的：准备员工的那一会儿里也会断开。
+ */
+export async function untilCut(
+  database: Database,
+  userId: string,
+  runId: string,
+): Promise<() => Promise<boolean>> {
+  const cutNow = () => accountCut(database, userId);
+  if (endingRuns.get(runId)?.userId !== userId && (await cutNow()) === false)
+    noteRunEndsWithAccount(runId, userId);
+  return () => cutSinceNoted(userId, runId, cutNow);
+}
+
 /**
  * 一轮结束时问：它是不是断开时停下的。停下的一轮也照常收尾，交出来的可能只有半句，不能当作答完了。查不到的照旧
  * 算答完。`signed`：凭证上写着它断开就该停。在别的进程里跑的、重启以前跑的，这里没记过，照凭证补记。
@@ -306,10 +336,10 @@ export async function endedAtCut(
     if (await stoppedInQueue(userId)) return true;
     const { database } = state;
     if (signed && !endingRuns.has(runId)) noteRunEndsWithAccount(runId, userId);
-    const run = endingRuns.get(runId);
-    if (!database || run?.userId !== userId) return false;
-    if (!run.cut && (await accountCut(database, userId))) run.cut = true;
-    return run.cut === true;
+    return (
+      database !== undefined &&
+      (await cutSinceNoted(userId, runId, () => accountCut(database, userId)))
+    );
   } catch (error) {
     console.error(
       JSON.stringify({
@@ -522,7 +552,7 @@ const hasOwnSignIn = (email: string | undefined): email is string =>
 
 /**
  * 绑定用户的熊宝账号断开时，把不是凭原来登录安排的活都停下：例行任务、自动任务、长期目标、主动巡检和员工心跳关掉，
- * 看板上派给岗位的卡没人再领，正在跑的流程中止，排着队还没开工的作废，免得恢复以后又补上。配置和历史都留着，停的时间记在
+ * 看板上派给岗位的卡没人再领，正在跑的流程中止，排着队还没开工的作废，免得恢复以后又补上，运行记录里写明没做。配置和历史都留着，停的时间记在
  * `account_paused_at`。重复调用没有副作用：本人用原来的登录恢复的，已经是 `own`。
  *
  * 正在跑的对话和单轮任务由 `PostgresAgentRunner.stopTenant` 停。
@@ -666,8 +696,8 @@ export async function pauseAccountWork(
         ["proactive.run", "settingId", stoppedCheckIns],
       ] as const;
       for (const [kind, field, stopped] of dropped)
-        if (stopped.length > 0)
-          await tx
+        if (stopped.length > 0) {
+          const unfired = await tx
             .update(workItems)
             .set({ finishedAt: now })
             .where(
@@ -679,7 +709,15 @@ export async function pauseAccountWork(
                   stopped.map(({ id }) => id),
                 ),
               ),
-            );
+            )
+            .returning({
+              key: workItems.key,
+              attempts: workItems.attempts,
+              payload: workItems.payload,
+            });
+          if (kind !== "proactive.run")
+            await recordUnfired(tx, unfired, kind, WORK_CUT_REASON);
+        }
       if (stoppedGoals.length > 0)
         await tx
           .update(responsibilityRuns)

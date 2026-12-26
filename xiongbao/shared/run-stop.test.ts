@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   isBareRunStop,
+  onlyEndedEarly,
   RUN_ENDED_EARLY,
   routineTimeoutMessage,
   runStopReasonOf,
@@ -35,6 +36,21 @@ test("认出三种停下", () => {
 test("提前结束不叫人重做：前面的动作可能已经做了", () => {
   expect(RUN_ENDED_EARLY).toContain("请先核对");
   expect(RUN_ENDED_EARLY).not.toMatch(/再试|重试|Try again/);
+});
+
+test("自己停下的一条流，收尾时的错误是不是只说了停下", () => {
+  // 员工自带的运行时写的，和掐断一条网上来的流时 AG-UI 的客户端写的。
+  expect(onlyEndedEarly({ message: RUN_ENDED_EARLY })).toBe(true);
+  expect(
+    onlyEndedEarly({
+      message: "BodyStreamBuffer was aborted",
+      code: "abort",
+    }),
+  ).toBe(true);
+  // 停的同时真出了错的，不算。
+  expect(onlyEndedEarly({ message: "insufficient_quota" })).toBe(false);
+  expect(onlyEndedEarly({ message: SEGMENT_LIMIT_MESSAGE })).toBe(false);
+  expect(onlyEndedEarly({})).toBe(false);
 });
 
 test("外面包了一层前缀也认得出", () => {

@@ -59,13 +59,14 @@ import { NOT_RUN_WHILE_WAITING } from "@xiongbao/shared/approval-outcomes";
 import { NOT_SHOWN } from "@xiongbao/shared/component-markers";
 import { frameFiring } from "@xiongbao/shared/routine-firing";
 import {
+  onlyEndedEarly,
   routineTimeoutMessage,
-  runStopReasonOf,
 } from "@xiongbao/shared/run-stop";
 import { waitingIn } from "@xiongbao/shared/waiting";
 import type { Observable } from "rxjs";
 import type { ApprovalContinuation } from "./continuation";
 import {
+  type ForPerson,
   type HeadlessTool,
   HeadlessToolSuspension,
   HeadlessToolsMiddleware,
@@ -1009,7 +1010,8 @@ export function createTurnRunner(options: {
     let stopped = false;
     /*
      * Stopped by somebody, or because this turn may not go on: what a tool waiting for a person hears. Not
-     * the turn's own deadline: that wait outlives it, and the turn is carried on from there when they answer.
+     * the turn's own deadline: it hears of that through `forPerson`, puts the wait on record and ends the
+     * turn there, and the turn is carried on when they answer.
      */
     const calledOff = new AbortController();
     stoppedAgent.addEventListener(
@@ -1019,6 +1021,17 @@ export function createTurnRunner(options: {
       },
       { once: true },
     );
+    const timeUp = new AbortController();
+    /** How many calls are only waiting for a person right now. */
+    let asking = 0;
+    const forPerson: ForPerson = async (wait) => {
+      asking += 1;
+      try {
+        return await wait(timeUp.signal);
+      } finally {
+        asking -= 1;
+      }
+    };
     const computerTools =
       (await toolsForTurn?.({
         ownerUserId,
@@ -1053,6 +1066,7 @@ export function createTurnRunner(options: {
           maxSegments: maxToolSegments,
           stopped: stoppedAgent,
           calledOff: calledOff.signal,
+          forPerson,
         }),
       );
     }
@@ -1233,11 +1247,7 @@ export function createTurnRunner(options: {
                   : "The routine's turn failed.";
               // Stopped from this end, a Bot that holds tools ends this way. Not a failure to try again:
               // the host says in `answered` that it did not finish.
-              if (
-                answered &&
-                stoppedAgent.aborted &&
-                runStopReasonOf(message)?.reason === "ended_early"
-              )
+              if (answered && stoppedAgent.aborted && onlyEndedEarly(event))
                 return;
               terminal = new Error(message);
               terminal.name = "RoutineTurnRunError";
@@ -1254,22 +1264,34 @@ export function createTurnRunner(options: {
       });
 
       const timeout = new Promise<never>((_resolve, reject) => {
-        deadline = setTimeout(() => {
-          stopped = true;
-          stopTurn();
-        }, turnTimeoutMs);
-        deadline.unref?.();
-        backstop = setTimeout(
-          () => {
-            reject(
-              new Error(
-                `The routine's turn did not finish within ${Math.round(turnTimeoutMs / 1000)}s and could not be stopped.`,
-              ),
-            );
-          },
-          turnTimeoutMs + abortGraceMs + (observeTurn ? observeGraceMs : 0),
-        );
-        backstop.unref?.();
+        const stopAfter = (ms: number) => {
+          deadline = setTimeout(() => {
+            // Only waiting for a person: that is put on record, and the turn ends by itself.
+            if (asking > 0 && !timeUp.signal.aborted) {
+              timeUp.abort();
+              stopAfter(abortGraceMs);
+              return;
+            }
+            stopped = true;
+            stopTurn();
+            giveUp();
+          }, ms);
+          deadline.unref?.();
+        };
+        const giveUp = () => {
+          backstop = setTimeout(
+            () => {
+              reject(
+                new Error(
+                  `The routine's turn did not finish within ${Math.round(turnTimeoutMs / 1000)}s and could not be stopped.`,
+                ),
+              );
+            },
+            abortGraceMs + (observeTurn ? observeGraceMs : 0),
+          );
+          backstop.unref?.();
+        };
+        stopAfter(turnTimeoutMs);
       });
 
       await Promise.race([completed, timeout, cancelled]);

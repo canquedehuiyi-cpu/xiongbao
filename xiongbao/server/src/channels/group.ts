@@ -2440,7 +2440,7 @@ export function createGroupConversations(deps: {
                 runId,
                 text: shown,
                 hasFiles: true,
-              }).catch(() => ({ status: "denied", message }) as const);
+              }).catch(() => ({ status: "denied", message: shown }) as const);
         if (gate.status === "pending") {
           await deps.store.finish(id, "", "waiting", {
             ...gate.details,
