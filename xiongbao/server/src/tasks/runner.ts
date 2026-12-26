@@ -2,12 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
+import { workVoided } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { ChannelStore } from "../channels/routes";
 import type { Database } from "../db/client";
 import { proactiveSuggestions } from "../db/schema";
 import type { TaskService } from "../proactive/contracts";
 import { runAsClaimedTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import type { WorkQueue } from "../work/queue";
 import { PROACTIVE_TASK_KIND, TASK_RUNS } from "./state";
 import { itemAsk, TaskRefusedError, type TaskStore, whyOf } from "./store";
@@ -310,14 +312,33 @@ export function createTaskRunner(deps: {
       const claimed = await runAsClaimedTenant(
         item,
         item.payload.ownerUserId,
-        (tenantId) =>
-          runTurn(
-            item.payload,
-            controller.signal,
-            item.attempts,
-            item.key,
-            tenantId,
-          ),
+        async (tenantId) => {
+          /*
+           * Its person's account was disabled while this waited, or under it. Asked before the task is
+           * looked for: somebody who is out has no conversation, and it would read as gone. Left as the
+           * restore leaves one (`tenant/void-waiting.ts`): out of tries, for the person to ask again.
+           */
+          const isVoid = async () =>
+            (await workVoided(tenantId)) &&
+            deps.queue.release({
+              ...held,
+              delayMs: 0,
+              reason: VOIDED_REASON,
+              spent: TASK_RUNS,
+            });
+          if (await isVoid()) return;
+          try {
+            await runTurn(
+              item.payload,
+              controller.signal,
+              item.attempts,
+              item.key,
+              tenantId,
+            );
+          } catch (error) {
+            if (!(await isVoid())) throw error;
+          }
+        },
       );
       await deps.queue.finish(held);
       if (!claimed.ran)

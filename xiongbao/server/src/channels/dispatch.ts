@@ -32,7 +32,7 @@ import type { Message } from "@ag-ui/client";
 import { and, eq } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
-import { workVoided } from "../agents/lifecycle";
+import { BotPausedError, workVoided } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import { PERSON_INITIATOR } from "../audit";
 import type { AppVariables } from "../auth/guards";
@@ -48,7 +48,7 @@ import {
 import type { TaskProjector } from "../tasks/projector";
 import { DISPATCH_LEDGER_KIND } from "../tasks/reclaim";
 import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
-import { VOIDED_REASON } from "../tenant/voided";
+import { VOIDED_IN_GROUP, VOIDED_REASON } from "../tenant/voided";
 import type { WorkQueue } from "../work/queue";
 
 /** The work-queue kind of a dispatched turn. `tasks/reclaim.ts` reads it as the dispatch ledger. */
@@ -368,13 +368,20 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
       }
       // Whatever it failed with, a turn whose person was disabled under it is void.
       const voided = await workVoided(payload.ownerUserId);
+      const refused = error instanceof BotPausedError && !error.begun;
       if (carded)
-        await closeCard(tenantId, runId, true, voided ? "begun" : undefined);
+        await closeCard(
+          tenantId,
+          runId,
+          true,
+          voided ? (refused ? "not begun" : "begun") : undefined,
+        );
+      // Why is on the card, which is the person's own: this line may be read by others in the conversation.
       await say(
         actor,
         channel,
         runId,
-        `${bot.name} 没有完成这次任务：${voided ? VOIDED_REASON : reasonOf(error)}`,
+        `${bot.name} 没有完成这次任务：${voided ? VOIDED_IN_GROUP : reasonOf(error)}`,
       );
       if (voided) return VOIDED_REASON;
     } finally {

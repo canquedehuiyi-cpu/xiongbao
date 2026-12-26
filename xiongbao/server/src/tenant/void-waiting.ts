@@ -51,7 +51,6 @@ import {
   computerWaits,
   deliveryInbox,
   deliveryOutbox,
-  groupBotThreads,
   groupMessagePrivate,
   groupMessages,
   groupTaskRuns,
@@ -85,8 +84,9 @@ import { TASK_RUNS } from "../tasks/state";
 import { flowRunEventWriter } from "../wakerflows/store";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 import {
+  cardOfTurn,
   giveBackQuota,
-  sayInGroup,
+  sayTurnsVoid,
   uncount,
   voidGroupTurn,
 } from "./void-records";
@@ -366,8 +366,6 @@ const turnNotOver = notInArray(acpTurns.status, [
 /**
  * External employees' turns: queued for a computer, or on one and not reported over. Answers which cards
  * belong to turns no computer had been sent.
- *
- * One asked for in a group had been promised there, maybe to a colleague who can see nothing else of it.
  */
 async function voidTurns(tx: Transaction, userId: string): Promise<string[]> {
   const mine = eq(acpTurns.tenantId, userId);
@@ -387,23 +385,8 @@ async function voidTurns(tx: Transaction, userId: string): Promise<string[]> {
     .set({ status: "interrupted", updatedAt: now })
     .where(and(mine, turnNotOver))
     .returning({ turnId: acpTurns.turnId, threadId: acpTurns.threadId });
-  const ended = [...queued, ...stopped];
-  const groups = ended.length
-    ? await tx
-        .select()
-        .from(groupBotThreads)
-        .where(
-          inArray(
-            groupBotThreads.threadId,
-            ended.map(({ threadId }) => threadId),
-          ),
-        )
-    : [];
-  for (const { turnId, threadId } of ended) {
-    const group = groups.find((one) => one.threadId === threadId);
-    if (group) await sayInGroup(tx, { id: `${turnId}:voided`, ...group });
-  }
-  return queued.map(({ turnId, runRef }) => runRef ?? `acp-${turnId}`);
+  await sayTurnsVoid(tx, [...queued, ...stopped]);
+  return queued.map(({ turnId, runRef }) => cardOfTurn(turnId, runRef));
 }
 
 /** Runs of goals, routines, automations, heartbeats and check-ins that are queued, under way or waiting. */

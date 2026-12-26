@@ -22,7 +22,7 @@ import {
   type HeartbeatSettings,
   isHeartbeatQuiet,
 } from "../../../shared/heartbeat";
-import { BotPausedError } from "../agents/lifecycle";
+import { BotPausedError, workVoided } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { AuditInitiator } from "../audit";
 import type { AgentChannel } from "../channels/routes";
@@ -32,6 +32,7 @@ import {
   runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkQueue } from "../work/queue";
 import { type SignInOfWork, withWorkSignIn } from "../xiongbao-account/sign-in";
@@ -366,7 +367,9 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
       if (claimed > 0) outcome = "acted";
     } catch (cause) {
       outcome = "failed";
-      if (cause instanceof BotPausedError) {
+      // 本人的账号停用了，这一次被打断：不是暂停，更不是「没事」。
+      const voided = await workVoided(payload.ownerUserId);
+      if (cause instanceof BotPausedError && !voided) {
         error = cause.message;
         // 被暂停的员工醒来没做事，不算一次失败的心跳。
         report.skipped.push({ key, reason: "paused" });
@@ -376,14 +379,13 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
         });
         return;
       }
-      error =
-        cause instanceof HeadlessToolSuspension
+      error = voided
+        ? VOIDED_REASON
+        : cause instanceof Error
           ? cause.message
-          : cause instanceof Error
-            ? cause.message
-            : String(cause);
+          : String(cause);
       // 停下来等人批准的，不算失败：它已经把等的话留在对话里了。
-      if (cause instanceof HeadlessToolSuspension) outcome = "acted";
+      if (cause instanceof HeadlessToolSuspension && !voided) outcome = "acted";
     }
     await deps.store.finishRun(runId, {
       outcome,

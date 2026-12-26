@@ -6,6 +6,7 @@ import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
   channels,
+  groupBotThreads,
   groupMessagePrivate,
   groupMessages,
   tasks,
@@ -40,6 +41,34 @@ export const sayInGroup = (
     where ${channels.id} = ${line.channelId}
     on conflict do nothing
   `);
+
+/**
+ * External employees' turns that are over. One asked for in a group had been promised there, maybe to a
+ * colleague who can see nothing else of it.
+ */
+export async function sayTurnsVoid(
+  tx: Transaction,
+  turns: readonly { turnId: string; threadId: string }[],
+): Promise<void> {
+  if (turns.length === 0) return;
+  const groups = await tx
+    .select()
+    .from(groupBotThreads)
+    .where(
+      inArray(
+        groupBotThreads.threadId,
+        turns.map(({ threadId }) => threadId),
+      ),
+    );
+  for (const { turnId, threadId } of turns) {
+    const group = groups.find((one) => one.threadId === threadId);
+    if (group) await sayInGroup(tx, { id: `${turnId}:voided`, ...group });
+  }
+}
+
+/** The card of a queued turn, where the run that queued it left none of its own. */
+export const cardOfTurn = (turnId: string, runRef?: string | null) =>
+  runRef ?? `acp-${turnId}`;
 
 /**
  * One group message's answers, from every employee it asked: those not begun, and one that was stopped at

@@ -253,6 +253,20 @@ export function createRoutineRunner(options: {
     }
 
     /*
+     * Spec J5, asked first: an administrator's ban freezes this workspace's work, and a clock is the
+     * one thing that would otherwise ignore it. Like the ceiling and a paused Bot, the firing is
+     * `skipped` rather than `failed` — the routine is fine and the integration is not broken; the
+     * person is barred. This firing is not made up once they are back; the routine goes on with its next.
+     *
+     * Before the channel is looked for: a shared group is out of the sight of somebody who is out, and
+     * would read as gone.
+     */
+    if (await accessRevokedOf?.(ownerUserId)) {
+      await routineStore.finishRun(routineRunId, "skipped", VOIDED_REASON);
+      return;
+    }
+
+    /*
      * `get` as the owner already filters soft-deleted channels and non-members, so null covers all
      * three ways this can be over: the channel was deleted, the row is gone, or the owner is no
      * longer in it. No second check, and no turn — a reply with nowhere to land is model spend for
@@ -268,17 +282,6 @@ export function createRoutineRunner(options: {
         "skipped",
         "the channel is gone",
       );
-      return;
-    }
-
-    /*
-     * Spec J5, asked first: an administrator's ban freezes this workspace's work, and a clock is the
-     * one thing that would otherwise ignore it. Like the ceiling and a paused Bot, the firing is
-     * `skipped` rather than `failed` — the routine is fine and the integration is not broken; the
-     * person is barred. This firing is not made up once they are back; the routine goes on with its next.
-     */
-    if (await accessRevokedOf?.(ownerUserId)) {
-      await routineStore.finishRun(routineRunId, "skipped", VOIDED_REASON);
       return;
     }
 
@@ -447,6 +450,29 @@ export function createRoutineRunner(options: {
               );
           }
           await say(error.message);
+          return;
+        }
+        // Stopped because its owner's account was disabled: void, and nothing for the fatigue rule.
+        if (await accessRevokedOf?.(ownerUserId).catch(() => false)) {
+          await routineStore.finishRun(routineRunId, "skipped", VOIDED_REASON);
+          if (carded && board)
+            await board
+              .finished({
+                tenantId: context.tenantId,
+                runRef: routineRunId,
+                failed: true,
+                voided: "begun",
+              })
+              .catch((boardError) =>
+                console.error(
+                  JSON.stringify({
+                    type: "routine-board-close-failed",
+                    routineId,
+                    routineRunId,
+                    reason: reasonOf(boardError),
+                  }),
+                ),
+              );
           return;
         }
         const reason = reasonOf(error);

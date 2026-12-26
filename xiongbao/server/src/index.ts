@@ -743,6 +743,7 @@ import {
   isTenantFramed,
   runAsTenant,
 } from "./tenant/context";
+import { cardOfTurn } from "./tenant/void-records";
 import {
   createPackageStatusReader,
   deploymentNameOf,
@@ -3937,14 +3938,16 @@ await startupLifecycle.run(async (startup) => {
     turns: acpTurnStore,
     runner: localThreadRunner,
     employeeFor: (row) => loadDeviceAcpEmployee(database, row.agentId),
+    accessLost: (userId, since) => accessLost(database, userId, since),
     // A card the queueing run left open, for a turn that will now never run, is closed failed.
-    abandoned: async (row, runRef) => {
-      if (runRef)
+    abandoned: async (row, runRef, why) => {
+      if (runRef || why === "void")
         await taskProjector.finished({
           tenantId: row.tenantId,
-          runRef,
+          runRef: cardOfTurn(row.turnId, runRef),
           failed: true,
           onlyUnsettled: true,
+          ...(why === "void" ? { voided: "not begun" as const } : {}),
         });
     },
     announce: async ({ threadId, agentId, ownerUserId, text }) => {

@@ -1067,6 +1067,37 @@ describe("恢复的那一刻，有人正领着活", () => {
     );
   });
 
+  test("例行任务：停用把它关了，停用期间被领走的照样记一条已作废", async () => {
+    const { person, id } = await seed("switched-off");
+    const before = await readWork(database, person);
+    await suspend(person);
+    await asPlatform(() =>
+      dispatchClaimedRoutines({
+        queue: createWorkQueue(database),
+        owner,
+        limit: 100,
+        dispatch: async () => {
+          throw new Error("不该派出去");
+        },
+        accessLost: (userId, since) => accessLost(database, userId, since),
+        routineStore: createRoutineStore(database),
+      }),
+    );
+    await restore(person);
+    const { routineRuns, queue } = await readWork(database, person);
+    expect(
+      routineRuns
+        .filter((row) => !before.routineRuns.some((old) => old.id === row.id))
+        .map(({ status, error }) => [status, error]),
+    ).toEqual([["skipped", VOIDED_REASON]]);
+    expect(one(queue, { kind: "routine.fire", key: id("fire") })).toMatchObject(
+      {
+        finishedAt: expect.any(Date),
+        lastError: VOIDED_REASON,
+      },
+    );
+  });
+
   test("四个进程一边抢、一边停用又恢复：旧的活没有一件在恢复以后开工", async () => {
     configureBotLifecycle({
       database,

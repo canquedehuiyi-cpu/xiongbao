@@ -33,7 +33,11 @@ export const BOT_PAUSED_REASON = "The Bot is paused, so it did not run.";
 
 export class BotPausedError extends Error {
   override name = "BotPausedError";
-  constructor(reason: string = BOT_PAUSED_REASON) {
+  /** `begun`: stopped part way. Otherwise refused at the door, with nothing done. */
+  constructor(
+    reason: string = BOT_PAUSED_REASON,
+    readonly begun = false,
+  ) {
     super(reason);
   }
 }
@@ -195,17 +199,16 @@ export const isBotPaused = async (
 
 /**
  * Whether what is in hand for this person is void: their access is gone, or was after it began waiting.
- * For a loop to say so of work it ends, not for letting work start: a read that fails is logged and
+ * For a loop to say so of work it ends, not for letting work start: a read that fails twice is logged and
  * answers no, and what starts work asks {@link whyNotRun}.
  */
 export async function workVoided(ownerUserId: string): Promise<boolean> {
+  const read = async () =>
+    (await state.accessRevokedOf?.(ownerUserId, workingSince(ownerUserId))) ===
+    true;
   try {
-    return (
-      (await state.accessRevokedOf?.(
-        ownerUserId,
-        workingSince(ownerUserId),
-      )) === true
-    );
+    // Asked again, because whoever asks ends the work for good on the answer.
+    return await read().catch(read);
   } catch (error) {
     console.error(
       JSON.stringify({
@@ -257,7 +260,7 @@ function stopRunningTurns(key: string): number {
   let stopped = 0;
   for (const turn of turns) {
     if (Date.now() - turn.startedAt <= TURN_RETENTION_MS) stopped += 1;
-    turn.controller.abort(new BotPausedError());
+    turn.controller.abort(new BotPausedError(undefined, true));
   }
   state.running.delete(key);
   state.unreadable.delete(key);
@@ -312,7 +315,7 @@ async function checkRunningTurns() {
       );
       if (why === undefined) unread = true;
       else if (why) {
-        turn.controller.abort(new BotPausedError(why));
+        turn.controller.abort(new BotPausedError(why, true));
         turns.delete(turn);
       }
     }

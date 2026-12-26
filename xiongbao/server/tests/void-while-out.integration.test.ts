@@ -7,9 +7,11 @@ import {
   test,
 } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq, inArray, like } from "drizzle-orm";
 import { createHandoffRunner } from "../src/agents/handoff-runner";
 import {
+  BotPausedError,
   checkRunningTurnsForTests,
   configureBotLifecycle,
   createBotLifecycleStore,
@@ -76,20 +78,29 @@ const bots: string[] = [];
 const rooms: string[] = [];
 const ran: { user: string; bot: string }[] = [];
 const said: { user: string; text: string }[] = [];
-/** 这一轮开始以后、回答以前要发生的事。 */
-let during: (user: string, bot: string) => Promise<void> = async () => {};
+const announced: { channelId: string; memberIds: readonly string[] }[] = [];
+/** 外部员工是谁招的。 */
+const hirers = new Map<string, string>();
+type Moment = (user: string, bot: string) => Promise<void>;
+/** 这一轮进门以前，和开始以后、回答以前，要发生的事。 */
+let ahead: Moment = async () => {};
+let during: Moment = async () => {};
+/** 巡查还没转到：停用又恢复，正在答的这一轮没察觉。 */
+let unnoticed = false;
+let answer = "做完了";
 
 const stop = (id: string) => suspendTenant(database, id, { id: "boss" });
 const back = (id: string) => restoreTenant(database, id);
 
 /** 真的一轮进门先过这道关，中途停用会被它打断（`routines/run-turn.ts`）。 */
 const turn = async (input: { ownerUserId: string; agentId: string }) => {
+  await ahead(input.ownerUserId, input.agentId);
   const signal = await guardBotTurn(input);
   ran.push({ user: input.ownerUserId, bot: input.agentId });
   await during(input.ownerUserId, input.agentId);
-  await checkRunningTurnsForTests();
+  if (!unnoticed) await checkRunningTurnsForTests();
   signal.throwIfAborted();
-  return { replyText: "做完了" };
+  return { replyText: answer };
 };
 
 const dispatch = createChannelDispatch({
@@ -122,12 +133,14 @@ const groups = createGroupConversations({
     const found = [];
     for (const id of channel.agentIds) {
       const profile = await profiles.get(actor, id);
-      if (profile) found.push({ id, name: profile.name });
+      const hiredBy = hirers.get(id);
+      if (profile)
+        found.push({ id, name: profile.name, ...(hiredBy ? { hiredBy } : {}) });
     }
     return found;
   },
   runTurn: turn,
-  caps: { maxDepth: 0, maxPerRun: 0 },
+  caps: { maxDepth: 1, maxPerRun: 1 },
   mayAddress: async () => true,
   auditStore: { insert: async () => {} },
   createChannel: async (ownerUserId, agentIds, options) => {
@@ -141,6 +154,9 @@ const groups = createGroupConversations({
   },
   progressEveryMs: 0,
   board,
+  announce: async ({ channelId, memberIds }) => {
+    announced.push({ channelId, memberIds });
+  },
 });
 
 /** 两圈都转到没活为止。 */
@@ -149,14 +165,23 @@ const loop = () =>
     while ((await dispatch.sweep()) || (await groups.sweep())) {}
   });
 
+/** 查停用名单的那一下出不出错。 */
+let reading = async () => {};
 beforeAll(() =>
   configureBotLifecycle({
     database,
-    accessRevokedOf: (userId, since) => accessLost(database, userId, since),
+    accessRevokedOf: async (userId, since) => {
+      await reading();
+      return accessLost(database, userId, since);
+    },
   }),
 );
 afterEach(() => {
+  ahead = async () => {};
   during = async () => {};
+  reading = async () => {};
+  unnoticed = false;
+  answer = "做完了";
 });
 afterAll(async () => {
   resetBotLifecycleForTests();
@@ -227,7 +252,7 @@ const queued = async (id: string, kind: string) =>
       .from(workItems)
       .where(and(eq(workItems.tenantId, id), eq(workItems.kind, kind))),
   );
-const voidCard = { status: "failed", lastError: VOIDED_REASON };
+const voidCard = { status: "failed" as const, lastError: VOIDED_REASON };
 const voidItem = { finishedAt: expect.any(Date), why: VOIDED_REASON };
 
 describe("从对话里派的活", () => {
@@ -328,6 +353,37 @@ describe("从对话里派的活", () => {
     expect(await counted(id)).toBe(1);
   }, 30_000);
 
+  test("领到以后、进门以前停用：没开工，次数退回", async () => {
+    const id = await person();
+    await submit(id);
+    ahead = async (user) => {
+      if (user === id) await stop(id);
+    };
+    await loop();
+    expect(ran.filter(({ user }) => user === id)).toEqual([]);
+    expect(await cards(id)).toEqual([voidCard]);
+    expect(await counted(id)).toBe(0);
+    // 对话列表里的这一句别人也可能看得到：不说是谁的账号停用过。
+    const [line] = said.filter(({ user }) => user === id);
+    expect(line?.text).toContain(VOIDED_IN_GROUP);
+  }, 30_000);
+
+  test("停用期间领走时，停用名单头一下没读出来：再读一次，照样写明作废", async () => {
+    const id = await person();
+    await submit(id);
+    await stop(id);
+    let failed = false;
+    reading = async () => {
+      if (failed) return;
+      failed = true;
+      throw new Error("连接断了一下");
+    };
+    await loop();
+    expect(failed).toBe(true);
+    expect(await cards(id)).toEqual([voidCard]);
+    expect(await counted(id)).toBe(0);
+  }, 30_000);
+
   test("本人只是把员工暂停了：不说成作废", async () => {
     const id = await person();
     await submit(id);
@@ -366,10 +422,10 @@ describe("群里的一轮", () => {
         : channelStore.create(actor, both),
     );
     if (!shared) rooms.push(channel.id);
-    const ask = async () => {
+    const ask = async (text = "@Ada @Grace 查一下") => {
       const key = `${prefix}-${randomUUID()}`;
       await runAsTenant(id, () =>
-        groups.send(id, channel.id, { id: key, text: "@Ada @Grace 查一下" }),
+        groups.send(id, channel.id, { id: key, text }),
       );
       return key;
     };
@@ -387,11 +443,11 @@ describe("群里的一轮", () => {
       );
       return both.map((agentId) => rows.find((row) => row.agentId === agentId));
     };
-    return { id, both, ask, lines };
+    return { id, channelId: channel.id, both, ask, lines };
   }
   const notDone = (agentId: string | undefined) => ({
-    agentId,
-    status: "failed",
+    agentId: agentId ?? null,
+    status: "failed" as const,
     text: VOIDED_IN_GROUP,
   });
 
@@ -455,6 +511,100 @@ describe("群里的一轮", () => {
       (await cards(id)).toSorted((a, b) => a.status.localeCompare(b.status)),
     ).toEqual([{ status: "awaiting_review", lastError: null }, voidCard]);
     expect(await counted(id)).toBe(2);
+  }, 30_000);
+
+  test("开了卡、进门以前停用：没开工的这一位退回次数", async () => {
+    const { id, both, ask, lines } = await room();
+    const key = await ask();
+    ahead = async (user) => {
+      if (user === id) await stop(id);
+    };
+    await loop();
+    expect(ran.filter(({ user }) => user === id)).toEqual([]);
+    expect(await lines(key)).toEqual(both.map(notDone));
+    expect(await cards(id)).toEqual([voidCard]);
+    expect(await counted(id)).toBe(0);
+  }, 30_000);
+
+  test("答着的时候停用又恢复，这一轮没察觉：答的话不算数，不转给别的员工，卡不翻回来", async () => {
+    const { id, both, ask, lines } = await room(false);
+    const key = await ask("@Ada 查一下");
+    unnoticed = true;
+    answer = "@Grace 请核对";
+    during = async (user) => {
+      if (user !== id) return;
+      await stop(id);
+      await back(id);
+    };
+    await loop();
+    during = async () => {};
+    await loop();
+    expect(ran.filter(({ user }) => user === id)).toEqual([
+      { user: id, bot: both[0] ?? "" },
+    ]);
+    expect((await lines(key))[0]).toEqual(notDone(both[0]));
+    expect(await cards(id)).toEqual([voidCard]);
+    expect(await counted(id)).toBe(1);
+  }, 30_000);
+
+  test("等着本人办一件事的一轮，停用以后被接着做：群里只说没接着做，不说谁的账号停用过", async () => {
+    const { id, both, ask, lines } = await room(false);
+    const key = await ask("@Ada 查一下");
+    const waitId = randomUUID();
+    during = async () => {
+      throw new HeadlessToolSuspension("等你到电脑前", {
+        kind: "computer",
+        waitId,
+      });
+    };
+    await loop();
+    expect((await lines(key))[0]).toMatchObject({ status: "waiting" });
+    during = async () => {};
+    await stop(id);
+    await expect(
+      runAsTenant(id, () =>
+        groups.continueWaiting(waitId, () =>
+          turn({ ownerUserId: id, agentId: both[0] ?? "" }),
+        ),
+      ),
+    ).rejects.toThrow(BotPausedError);
+    expect((await lines(key))[0]).toEqual(notDone(both[0]));
+  }, 30_000);
+
+  test("作废的话写进共用的群，群里别的人收到重读的通知；同事招的外部员工，它的卡也收尾", async () => {
+    const { id, both, channelId, ask, lines } = await room();
+    const colleague = await person();
+    await runAsTenant(id, () =>
+      groups.addMember(id, channelId, { email: `${colleague}@example.test` }),
+    );
+    hirers.set(both[0] ?? "", colleague);
+    const key = await ask();
+    ahead = async (user) => {
+      if (user === id) await stop(id);
+    };
+    await loop();
+    expect(await lines(key)).toEqual(both.map(notDone));
+    expect(
+      announced.filter((event) => event.channelId === channelId).at(-1)
+        ?.memberIds,
+    ).toEqual([colleague]);
+    expect((await cards(colleague)).map(({ status }) => status)).toEqual([
+      "failed",
+    ]);
+  }, 30_000);
+
+  test("停用名单只读得出一次：轮到这一位时读到了停用，就按作废收尾", async () => {
+    const { id, both, ask, lines } = await room();
+    const key = await ask();
+    await stop(id);
+    let reads = 0;
+    reading = async () => {
+      reads += 1;
+      if (reads > 1) throw new Error("连接断了");
+    };
+    await loop();
+    expect(await lines(key)).toEqual(both.map(notDone));
+    expect(await queued(id, "group.turn")).toEqual([voidItem]);
   }, 30_000);
 });
 

@@ -18,6 +18,7 @@ import { threads } from "../../db/schema";
 import type { DeviceChannel } from "../../devices/channel";
 import { dueSaidIn } from "../../tasks/due-time";
 import { runAsTenant } from "../../tenant/context";
+import { sayTurnsVoid } from "../../tenant/void-records";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
 import { clearPersonChat } from "../../threads/unattended-card";
@@ -1444,7 +1445,8 @@ export type AcpThreadRunner = {
  * throws (the turn goes back in the queue, tried again on the next heartbeat) when the thread is
  * mid-run or the device went away again. An employee that is gone or moved to another computer, or
  * a thread that is another tenant's or another employee's, cancels the turn (`abandoned` is told,
- * to close the card it left open).
+ * to close the card it left open). So does an account that was disabled since the turn was queued: the
+ * turn is void, and the group it was asked for in is told that it is not coming.
  *
  * Once the run is over, `announce` is told its answer, or that it failed (to bump the roster, or put
  * it in a group's shared transcript). A run that only found the turn queued again says nothing.
@@ -1478,7 +1480,13 @@ export function createAcpTurnStarter(options: {
     text: string;
     failed: boolean;
   }) => Promise<void>;
-  abandoned?: (row: AcpTurnRow, runRef: string | undefined) => Promise<void>;
+  abandoned?: (
+    row: AcpTurnRow,
+    runRef: string | undefined,
+    why: "gone" | "void",
+  ) => Promise<void>;
+  /** Whether this person's account is disabled, or was since then (`accessLost`, tenant/access.ts). */
+  accessLost?: (userId: string, since: number) => Promise<boolean>;
   log?: (message: string) => void;
 }): AcpTurnStarter {
   const { database, turns, runner } = options;
@@ -1495,6 +1503,18 @@ export function createAcpTurnStarter(options: {
   const post = (row: AcpTurnRow, adopted: boolean): Promise<boolean> =>
     runAsTenant(row.tenantId, async () => {
       const { runRef } = acpPromptOf(row);
+      if (
+        !adopted &&
+        (await options.accessLost?.(row.tenantId, row.createdAt.getTime()))
+      ) {
+        // Ended last: whatever fails before it leaves the turn queued, to be found void again.
+        await runAsTenant("platform", () =>
+          database.transaction((tx) => sayTurnsVoid(tx, [row])),
+        );
+        await options.abandoned?.(row, runRef, "void");
+        await turns.setStatus(row.tenantId, row.turnId, "cancelled");
+        return false;
+      }
       const employee = await options.employeeFor(row);
       const [thread] = await database
         .select({ agentId: threads.agentId, tenantId: threads.tenantId })
@@ -1513,7 +1533,7 @@ export function createAcpTurnStarter(options: {
           `acp: queued turn ${row.turnId} has no employee, computer or thread to run in any more; cancelled`,
         );
         await turns.setStatus(row.tenantId, row.turnId, "cancelled");
-        await options.abandoned?.(row, runRef)?.catch(() => undefined);
+        await options.abandoned?.(row, runRef, "gone")?.catch(() => undefined);
         return false;
       }
       const agent = agentFor(employee, row, adopted);

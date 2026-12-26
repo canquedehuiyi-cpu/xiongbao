@@ -174,13 +174,13 @@ const pairedAgain = () =>
   );
 
 /** What the platform console and the People screen write down beside what they do. */
-const told = (eventType: string) =>
+const told = (eventType: string, payload: Record<string, unknown> = {}) =>
   runAsTenant("platform", () =>
     database.insert(auditEvents).values({
       eventType,
       targetType: "person",
       targetId: tenant,
-      payload: {},
+      payload,
     }),
   );
 
@@ -241,42 +241,75 @@ test("a suspended person's computer comes back with them, a removed person's has
  * not whether for good. Whoever is let back in by this version is asked about the same: what the trail has
  * since they were last in, and where that does not say, as removed.
  */
-for (const [how, by, trail, paired] of [
-  ["removed them", "admin", ["person.access_revoked"], false],
-  ["took their access away, and the trail is gone", "admin", [], false],
+const SUSPENDED = ["platform.tenant_suspended"] as const;
+const REMOVED = ["person.access_revoked"] as const;
+type Told = readonly [event: string, payload?: Record<string, unknown>];
+const upgrades: [string, string, Told[], Told[], boolean][] = [
+  ["removed them", "admin", [], [REMOVED], false],
+  ["took their access away, and the trail is gone", "admin", [], [], false],
   [
     "suspended them and removed them after",
     "admin",
-    ["platform.tenant_suspended", "person.access_revoked"],
+    [],
+    [SUSPENDED, REMOVED],
     false,
   ],
   [
     "removed them and suspended them after",
     "admin",
-    ["person.access_revoked", "platform.tenant_suspended"],
+    [],
+    [REMOVED, SUSPENDED],
     false,
   ],
-  ["had the directory deactivate them", "scim:directory", [], false],
-  ["suspended them", "admin", ["platform.tenant_suspended"], true],
+  ["had the directory deactivate them", "scim:directory", [], [], false],
+  [
+    "suspended them, and the directory deactivated them after",
+    "admin",
+    [],
+    [SUSPENDED, ["computer.terminated", { by: "scim:directory" }]],
+    false,
+  ],
+  [
+    "took their access away, the trail is gone, and their 熊宝 account was disabled after",
+    "admin",
+    [],
+    [["platform.tenant_suspended", { reason: "xiongbao_account" }]],
+    false,
+  ],
+  ["suspended them", "admin", [], [SUSPENDED], true],
+  [
+    "suspended them and stopped their computers",
+    "admin",
+    [],
+    [SUSPENDED, ["computer.terminated", { by: "admin@acme.test" }]],
+    true,
+  ],
   [
     "suspended them, long after a removal that is over",
     "admin",
-    [
-      "person.access_revoked",
-      "person.access_restored",
-      "platform.tenant_suspended",
-    ],
+    [REMOVED, ["person.access_restored"]],
+    [SUSPENDED],
     true,
   ],
-] as const)
+  [
+    // The directory took it back at once: what it did was still being carried out, and written down last.
+    "suspended them, after a deactivation written down when it was over",
+    "admin",
+    [["person.reprovisioned"], ["person.deprovisioned"]],
+    [SUSPENDED],
+    true,
+  ],
+];
+for (const [how, by, earlier, since, paired] of upgrades)
   test(`0.2.28 ${how}: let back in here, their computer ${paired ? "comes back" : "has to be paired again"}`, async () => {
     await seed();
-    for (const event of trail) await told(event);
+    for (const event of earlier) await told(...event);
     await runAsTenant("platform", () =>
       database
         .insert(revokedAccess)
         .values({ email: email.toLowerCase(), revokedBy: by }),
     );
+    for (const event of since) await told(...event);
     expect(await devices.deviceForToken(token)).toBeNull();
     const back = await runAsTenant("platform", () =>
       restoreAccess(database, tenant, by === "admin" ? "here" : "directory"),
@@ -288,6 +321,22 @@ for (const [how, by, trail, paired] of [
     expect(await devices.list(tenant)).toHaveLength(1);
     if (!paired) await pairedAgain();
   });
+
+test("0.2.28 had the directory deactivate them, and this version suspended them: the computer stays unpaired", async () => {
+  await seed();
+  await runAsTenant("platform", () =>
+    database
+      .insert(revokedAccess)
+      .values({ email: email.toLowerCase(), revokedBy: "scim:directory" }),
+  );
+  await told("person.deprovisioned");
+  // Written over the directory's, which is then back before the administrator is.
+  await suspend();
+  await restoreTenant(database, tenant);
+  expect(await isAccessRevoked(database, tenant)).toBe(false);
+  expect(await devices.deviceForToken(token)).toBeNull();
+  await pairedAgain();
+});
 
 test("a computer of somebody the directory deactivated stays unpaired, even if nothing after the ban ran", async () => {
   await seed();

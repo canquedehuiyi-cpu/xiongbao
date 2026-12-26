@@ -28,6 +28,7 @@ import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import type { TurnRunner } from "../routines/runner";
 import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import { markUntrusted } from "../untrusted-content";
 import { automationFlowInputs } from "../wakerflows/plan";
 import type { WakerFlowStore } from "../wakerflows/store";
@@ -297,7 +298,11 @@ export function createWakerAutomationExecutor(
     }
 
     async function closeCard(
-      input: { failed?: boolean; deliverableRef?: unknown } = {},
+      input: {
+        failed?: boolean;
+        deliverableRef?: unknown;
+        voided?: "begun";
+      } = {},
     ) {
       if (!carded || !board) return;
       try {
@@ -550,6 +555,12 @@ export function createWakerAutomationExecutor(
         await store.finishFiring(firing.id, "waiting", error.message);
         await closeCard();
         await say(error.message);
+        return;
+      }
+      // Stopped because its owner's account was disabled: void, and nothing for the breaker to count.
+      if (await deps.accessRevokedOf?.(ownerUserId).catch(() => false)) {
+        await store.finishFiring(firing.id, "skipped", VOIDED_REASON);
+        await closeCard({ failed: true, voided: "begun" });
         return;
       }
       await fail(reasonOf(error));
