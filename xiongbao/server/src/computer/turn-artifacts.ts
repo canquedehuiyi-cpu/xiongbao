@@ -7,6 +7,7 @@ import {
   type TurnArtifactsValue,
 } from "../../../shared/turn-artifacts";
 import { withRunSideEvents } from "../threads/run-side-events";
+import { saidItsLast } from "../threads/stopped-runs";
 import { type ComputerSeat, computerKeyText } from "./computer-key";
 import type { ComputerGateway } from "./gateway";
 
@@ -287,6 +288,8 @@ export function withTurnArtifacts(
               if (own?.markId === markId) own.at = Date.now();
               return of(event);
             }
+            // 话已经说完了，下面只是在列文件：这时停下它，不算没说完。
+            saidItsLast(turn.runId);
             return defer(settle).pipe(
               concatMap((events) => from([...events, event])),
             );

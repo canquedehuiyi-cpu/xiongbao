@@ -28,6 +28,7 @@ import {
   EventType,
   type Message,
 } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import {
   SUBAGENT_BUDGET_ENV,
   SUBAGENT_DEFAULT_MAX_ANSWER_CHARS,
@@ -620,7 +621,7 @@ export function createSubagents(options: {
               : undefined;
           const runSignal = roundAbort?.signal ?? parentSignal;
           try {
-            const { replyText } = await runTurn({
+            const { replyText, stopped } = await runTurn({
               ownerUserId: parent.actorId,
               routineId: SUBAGENT_TOOL,
               agentId: parent.botId,
@@ -636,6 +637,8 @@ export function createSubagents(options: {
               depth: (parent.depth ?? 0) + 1,
               ...(runSignal ? { signal: runSignal } : {}),
             });
+            // Half a sentence is not an answer to go on from.
+            if (stopped) throw new Error(RUN_ENDED_EARLY);
             /*
              * What the subagent says comes back into the asking conversation and is sent again on every
              * step after it. A long one is kept in the workspace and only its head and tail come back,

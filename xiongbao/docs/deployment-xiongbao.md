@@ -70,13 +70,26 @@ PowerShell 可把命令写在一行，或用反引号续行。修改宿主端口
 
 `INITIAL_ADMIN_EMAILS` 只对经过验证的地址生效，也就是通过身份提供方（Google、Microsoft、Okta 或已登记的 SSO）登录的账号。
 用邮箱密码注册的账号无人验证过，所以即使地址在名单里也不会自动成为管理员：否则谁先抢注这个地址，谁就拿到平台管理员。
-只用邮箱密码登录的部署，请先用该地址注册，再在服务器容器里执行一次：
+只用邮箱密码登录的部署，请在服务器容器里执行一次：
 
 ```bash
 docker exec <容器名> sh -c 'export DATABASE_URL="$(cat /run/s6/container_environment/DATABASE_URL)" ROLE_WRITER_DATABASE_URL="$(cat /run/s6/container_environment/ROLE_WRITER_DATABASE_URL)"; cd /app/server && bun scripts/grant-admin.ts admin@example.com'
 ```
 
+- 这个邮箱还没有账号时，输出里的 `link` 是一条注册链接，打开它注册，注册好就是管理员。链接 1 天内有效，只能用一次，
+  谁拿到谁就能成为管理员，只发给本人。丢了或过期了就再执行一次，旧链接随之作废。
+- 这个邮箱已经有账号时，那个账号直接成为管理员。
+- 用熊宝账号登录的部署，可以把邮箱换成对方的熊宝账号编号：1 天内用这个账号登录的就是管理员，别的账号进不来。编号在登录页上，
+  没受到邀请的人登录一次就看得到。只留熊宝账号登录时（`XIONGBAO_ACCOUNT_ONLY=true`），名单以外的邮箱注册不了，要用编号。
+
 能在容器里执行命令的人已经掌握数据库和全部密钥，所以由他指定首位管理员。这条命令会写一条审计记录。
+
+**公开注册默认关闭。** 能打开登录页的人不会因此就能注册，直接调接口也一样。之后加人用「设置 › 团队管理 › 成员」里的邀请，
+每条邀请只给一个邮箱或一个熊宝账号，7 天内有效，只能用一次。发邀请的人被停用、移除或不再是管理员以后，他发出的邀请就不能用了。
+已经注册的人照常登录，不受影响。
+想让任何人都能注册，在 `.env.delivery` 里写 `SIGNUP_MODE=open`；各种登录方式下谁能成为新账号，见[配置参考](configuration.md)。
+
+隐私政策、用户协议和备案号怎样填写、填好以后显示在哪里，见[法律材料](legal-materials.md)。接着熊宝手机应用的环境，要等手机换上带同意页的新版本再公布。
 
 ```dotenv
 XIONGBAO_SINGLE_USER=false
@@ -523,8 +536,41 @@ docker run -d --name "$r" --restart unless-stopped --env-file .env.delivery \
    `XIONGBAO_PORT=3780 XIONGBAO_CONTENT_HOST_PORT=3781 XIONGBAO_IMAGE=<备份时的 digest 引用>`。
 2. 停掉原来的服务：`docker stop --time 30 xiongbao-local`，Compose 用原来的 project 名执行 `stop`。
    恢复出来的是一份完整的服务，启动后会照常跑定时任务、收发消息，两份同时开着，同一件事会做两遍。
-3. 执行下面这一段：停下新容器，删掉空库、建一个同名的库、装回备份，放回文件，再启动。它会**删掉 `c=` 那个容器的整个数据库**，
-   只能对第 1 步新起的容器执行；Compose 的 `c=` 写成 `"$r-app-1"`。最后一行打印出容器名，才算恢复完。
+   停掉以后，从原来的库里取出停用名单。不带过去的话，备份以后才停用、移除或注销的人，恢复以后又能用。
+   名单上还记着是哪个账号：备份以后改过邮箱的人，恢复出来还是旧邮箱，也要停着。Compose 的 `c=` 写原来那个容器。
+
+<!-- restore-revoked:start -->
+```bash
+c=xiongbao-local
+( set -e
+  umask 077
+  rm -f backup/revoked.tsv
+  docker stop --time 30 "$c" >&2
+  docker run --rm --volumes-from "$c" --entrypoint sh "$(docker inspect --format '{{.Image}}' "$c")" -c '
+    set -e
+    bin=/usr/lib/postgresql/16/bin
+    home=/var/lib/postgresql
+    export PGPASSWORD="$(cat $home/pgpassword)" PGHOST=127.0.0.1 PGUSER=xiongbao
+    postgres() { runuser -u postgres -- $bin/pg_ctl -D $home/data -l /tmp/postgres.log -w "$@" >&2; }
+    postgres start -o "-c listen_addresses=127.0.0.1"
+    trap "postgres stop -m fast" EXIT
+    $bin/psql -d xiongbao -X -q -v ON_ERROR_STOP=1 <<"SQL"
+COPY (SELECT email, revoked_at, revoked_by, to_jsonb(r) ->> $$directory_id$$,
+  (SELECT min(u.id) FROM users u WHERE lower(u.email) = r.email) FROM revoked_access r) TO STDOUT;
+SQL
+  ' > backup/revoked.tsv.new
+  mv backup/revoked.tsv.new backup/revoked.tsv
+)
+```
+<!-- restore-revoked:end -->
+
+   这一段报错就先查清原因再重做，不要往下走：没有这份名单，恢复不会停下来提醒。原来的库已经打不开的，跳过这一段，
+   并删掉 `backup/revoked.tsv`（如果有）；恢复以后在「成员」页照着记得的重新停用。
+3. 执行下面这一段：停下新容器，删掉空库、建一个同名的库、装回备份，补上停用名单，放回文件。它会**删掉 `c=` 那个容器的整个数据库**，
+   只能对第 1 步新起的容器执行；Compose 的 `c=` 写成 `"$r-app-1"`。最后一行写着「已恢复，还没有启动」，才算恢复完。
+   备份里的登录和没用过的邀请都作废：不然备份以后退出的登录、撤回的邀请又能用。所有人要重新登录，邀请要重新发。
+   外接库也要做这几件：停掉服务以后导出 `revoked_access`（整行，包括目录编号 `directory_id`；没有这一列的版本不用管）和每个邮箱现在是哪个账号（`users.id`），
+   装回备份以后、启动服务以前补回去，这些账号在备份里用的邮箱也写进去，再清空 `sessions`、撤回没用过的邀请。
 
 <!-- restore:start -->
 ```bash
@@ -535,11 +581,14 @@ c="$r"
   [ "$port" = 3780 ] || { echo "$c 不在 3780 上，不是第 1 步新起的容器" >&2; exit 1; }
   image="$(docker inspect --format '{{.Image}}' "$c")"
   docker stop --time 30 "$c"
-  docker run --rm -i --volumes-from "$c" --entrypoint sh "$image" -c '
+  files=database.dump
+  [ ! -f backup/revoked.tsv ] || files="$files revoked.tsv"
+  tar -C backup -cf - $files | docker run --rm -i --volumes-from "$c" --entrypoint sh "$image" -c '
     set -e
     bin=/usr/lib/postgresql/16/bin
     home=/var/lib/postgresql
-    cat > /tmp/database.dump
+    touch /tmp/revoked.tsv
+    tar -C /tmp -xf -
     export PGPASSWORD="$(cat $home/pgpassword)" PGHOST=127.0.0.1 PGUSER=xiongbao
     postgres() { runuser -u postgres -- $bin/pg_ctl -D $home/data -l /tmp/postgres.log -w "$@"; }
     postgres start -o "-c listen_addresses=127.0.0.1"
@@ -547,12 +596,38 @@ c="$r"
     $bin/dropdb --if-exists --maintenance-db=postgres xiongbao
     $bin/createdb --maintenance-db=postgres xiongbao
     $bin/pg_restore --exit-on-error --single-transaction -d xiongbao /tmp/database.dump
-  ' < backup/database.dump
+    $bin/psql -d xiongbao -X -q -v ON_ERROR_STOP=1 --single-transaction <<"SQL"
+CREATE TEMP TABLE kept (email text, revoked_at timestamptz, revoked_by text, directory_id text, account_id text);
+\copy kept from /tmp/revoked.tsv
+INSERT INTO kept (email, revoked_at, revoked_by, directory_id)
+  SELECT DISTINCT ON (lower(u.email)) lower(u.email), k.revoked_at, k.revoked_by, k.directory_id
+  FROM kept k JOIN users u ON u.id = k.account_id
+  WHERE NOT EXISTS (SELECT 1 FROM kept o WHERE o.email = lower(u.email));
+INSERT INTO revoked_access (email, revoked_at, revoked_by) SELECT email, revoked_at, revoked_by FROM kept
+  ON CONFLICT (email) DO UPDATE SET revoked_at = excluded.revoked_at, revoked_by = excluded.revoked_by;
+DO $$ BEGIN
+  UPDATE revoked_access r SET directory_id = k.directory_id FROM kept k WHERE k.email = r.email;
+EXCEPTION WHEN undefined_column THEN NULL; END $$;
+DELETE FROM sessions;
+DO $$ BEGIN
+  UPDATE signup_invitations SET revoked_at = now() WHERE accepted_at IS NULL AND revoked_at IS NULL;
+EXCEPTION WHEN undefined_table THEN NULL; END $$;
+SQL
+  '
   docker run --rm -i --volumes-from "$c" --entrypoint tar "$image" -C / -xzpf - < backup/files.tar.gz
-  docker start "$c"
+  echo "$c 已恢复，还没有启动"
 )
 ```
 <!-- restore:end -->
+
+   备份时是 v0.2.28 或更早版本的，启动以前先对这个停着的容器执行下面「退回上一个版本」里 `stop-revoked` 那段 SQL（`c=` 写 `"$r"`，Compose 写 `"$r-app-1"`），
+   不然停用了的人，他们员工的心跳、巡检、跟进和从对话中学习一启动就会跑。然后启动（Compose 也写 `"$r-app-1"`），打印出容器名：
+
+<!-- restore-start:start -->
+```bash
+docker start "$r"
+```
+<!-- restore-start:end -->
 
 4. 3780 上的 `/health` 正常之后，把入口切过来：用平时的名字、端口和这三个新卷重建，镜像还是第 1 步那个。
    原来的容器改名留着。原来的 `docker run` 带过别的参数（如 `--network`、内容源端口），这里也要带上。
@@ -582,9 +657,13 @@ c="$r"
    不对就退回：`docker stop --time 30 xiongbao-local`，把它改名放一边，再 `docker rename "$r-before" xiongbao-local`、
    `docker start xiongbao-local`；Compose 是停掉新的 project，把 `XIONGBAO_IMAGE` 改回来，用原来的 project 名 `up -d`。
 
+备份以后改过的权限会变回备份时的样子，例如已经不是管理员的又成了管理员；备份以后才恢复账号的人又是停用的。
+恢复以后到「设置 › 团队管理 › 成员」核对一遍。
+备份以后才同意协议的人，要再同意一次。
+
 接了熊宝账号的部署，备份比某个老用户绑定熊宝账号更早的，恢复以后他要重新绑。第 1 步起容器之前，先在 `.env.delivery` 里去掉 `PHONE_MCP_KEY`、
 把 `XIONGBAO_ACCOUNT_ONLY` 设成 `false`，等这些人用邮箱登录重新绑好，再把 `PHONE_MCP_KEY` 加回去重启。
-不先关手机入口的话，他在手机上一派任务，服务端就会给这个熊宝账号另建一个新工作区，之后就绑不回原来的了。
+不先关手机入口的话，开放注册（`SIGNUP_MODE=open`）的部署上，他在手机上一派任务，服务端就会给这个熊宝账号另建一个新工作区，之后就绑不回原来的了。
 
 一定要装进**刚建的空库**，外接库也一样。对着已经跑过迁移的库用 `pg_restore`（加了 `--clean` 也不行），库里的默认授权会
 盖到每张新建的表上：审计、角色这些应用只能读或只能追加的表，会变成应用能改能删，服务端查到就拒绝启动。
@@ -615,8 +694,69 @@ Compose 把 `.env.delivery` 中的 `XIONGBAO_IMAGE` 改为同样的 digest 引�
   **不要撤销迁移**：撤销会连同数据删掉新表和新列；源码里的 `scripts/rollback-after-baseline.ts` 更是撤掉 v0.2.17 以来的全部迁移，只用于回到 v0.2.16。
 - **其余的**：按上面「恢复」用升级前的备份恢复，再用上一个版本的镜像启动。备份之后产生的数据会丢。
 
+退回 v0.2.28 或更早的版本，停用、移除和注销了的人，他们员工的心跳、主动巡检、自己安排的跟进和「从对话中学习」会重新跑起来，会花模型的钱：旧版只在登录时看停用名单。
+停掉新版以后、启动旧版以前，执行下面这一段。恢复了账号的人，心跳、巡检和从对话中学习要自己重新打开。旧版也没有「先同意协议」这一步，没同意的人的任务照常跑。
+
+<!-- stop-revoked:start -->
+```sql
+BEGIN;
+SELECT set_config('app.tenant_id', 'platform', true);
+CREATE TEMP TABLE off ON COMMIT DROP AS
+  SELECT u.id FROM users u JOIN revoked_access r ON r.email = lower(u.email);
+UPDATE agents SET configuration = jsonb_set(configuration, '{heartbeat,enabled}', 'false')
+  WHERE configuration #>> '{heartbeat,enabled}' = 'true'
+    AND id IN (SELECT payload ->> 'agentId' FROM work_items
+      WHERE kind = 'heartbeat.run' AND payload ->> 'ownerUserId' IN (SELECT id FROM off));
+UPDATE proactive_settings SET enabled = false WHERE owner_user_id IN (SELECT id FROM off);
+UPDATE work_items SET finished_at = now()
+  WHERE kind = 'bot.wakeup' AND finished_at IS NULL AND payload ->> 'ownerUserId' IN (SELECT id FROM off);
+INSERT INTO local_learning_state (tenant_id, enabled) SELECT id, false FROM off
+  ON CONFLICT (tenant_id) DO UPDATE SET enabled = false;
+COMMIT;
+```
+<!-- stop-revoked:end -->
+
+内嵌库在停掉的容器上这样执行（把上面那段存成 `stop-revoked.sql`，`c=` 写那个停掉的容器）：
+
+<!-- stop-revoked-run:start -->
+```bash
+c=xiongbao-local
+docker stop --time 30 "$c" &&
+docker run --rm -i --volumes-from "$c" --entrypoint sh "$(docker inspect --format '{{.Image}}' "$c")" -c '
+  set -e
+  bin=/usr/lib/postgresql/16/bin
+  home=/var/lib/postgresql
+  export PGPASSWORD="$(cat $home/pgpassword)" PGHOST=127.0.0.1 PGUSER=xiongbao
+  postgres() { runuser -u postgres -- $bin/pg_ctl -D $home/data -l /tmp/postgres.log -w "$@"; }
+  postgres start -o "-c listen_addresses=127.0.0.1"
+  trap "postgres stop -m fast" EXIT
+  $bin/psql -d xiongbao -X -v ON_ERROR_STOP=1
+' < stop-revoked.sql
+```
+<!-- stop-revoked-run:end -->
+
+接了熊宝账号的部署，有老用户的熊宝账号断开着的，**停掉新版以前**还有两步要做，见 [phone-tasks.md](phone-tasks.md#账号注销或停用后马上生效)。
+
 接了熊宝账号的部署，从有任务来源（迁移 0015）的版本退回没有的版本，之后**再升级之前**要先清空任务来源，
 语句和核对办法见 [phone-tasks.md](phone-tasks.md) 里 `clear-origins` 那一段。不做的话，退回期间用熊宝账号改过的任务还会算成邮箱安排的。
+
+从同一段对话里的任务一件接一件做的版本退回 v0.2.28 或更早的版本，旧版不认识两种正在等对话的活：到点的例行任务，和处理完登录、要接着做的一轮。
+停服务之前查一次，等到 0 再停（在内嵌库里怎么执行 SQL，见 6.2）：
+
+```sql
+BEGIN;
+SELECT set_config('app.tenant_id', 'platform', true);
+SELECT count(*) FROM work_items
+WHERE finished_at IS NULL AND kind IN ('routine.turn', 'sign-in.turn')
+  AND (lease_until > now() OR attempts < CASE kind WHEN 'routine.turn' THEN 1 ELSE 2 END);
+COMMIT;
+```
+
+公布了协议的部署，本人还没同意现在这一版的，他的这两种都会一直留着，数不会到 0：请他先同意，等不到就不等了。
+
+不等就停的话，前一种这一次记成没做；后一种停在那里，旧版不做也不提示。一天以内再升级回来会接着做，隔了一天多的不补做，在对话里写明。
+所以**一天以内不升级回来的，才告诉本人重新交代**：重新交代过又很快升级回来，同一件事会做两遍。
+长期目标除外：隔多久都把登录的结果交回给目标，由目标自己接着做，不想要就先停掉目标。
 
 从 v0.2.25 到 v0.2.28 退回 v0.2.24：v0.2.24 能照常启动，但不认识长期职责的「试运行」，还在试运行的职责会真的去发消息、改东西。
 退回之前先把它们暂停，或者恢复备份。

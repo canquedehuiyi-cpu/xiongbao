@@ -104,6 +104,7 @@ const NOW = new Date("2026-11-20T10:07:00Z");
 function fixture(
   options: {
     reply?: string | Error;
+    stopped?: true;
     settings?: Partial<{
       enabled: boolean;
       checklist: string;
@@ -198,7 +199,10 @@ function fixture(
     runTurn: async (input) => {
       log.turns.push(input as unknown as Record<string, unknown>);
       if (options.reply instanceof Error) throw options.reply;
-      return { replyText: options.reply ?? HEARTBEAT_OK };
+      return {
+        replyText: options.reply ?? HEARTBEAT_OK,
+        ...(options.stopped ? { stopped: true } : {}),
+      };
     },
     mintThreadId: () => "hb-thread",
     actorFor: async () => ({ id: "alice", role: "user" as const }),
@@ -357,6 +361,13 @@ describe("醒来这一轮", () => {
     expect(log.activity).toEqual([]);
     expect(log.scheduled).toHaveLength(1);
   });
+});
+
+test("本人叫停了这一轮：说了一半的话不当成有事去告诉他", async () => {
+  const { runner, log } = fixture({ reply: "我先看看", stopped: true });
+  const report = await runner.sweep();
+  expect(report.ran[0]?.outcome).toBe("failed");
+  expect([log.activity, log.notified, log.cards]).toEqual([[], [], []]);
 });
 
 describe("这串心跳不会断", () => {

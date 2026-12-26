@@ -901,6 +901,58 @@ describe("desktop write gate", () => {
     expect(h.sent).toHaveLength(0);
   });
 
+  test("a stop is dated by when its heartbeat arrived, not by when the database let it through", async () => {
+    const sessions = createDesktopSessionCache();
+    const key = desktopSessionKey(MACHINE, "bot", OWNER);
+    sessions.set(key, tokenHere());
+    const before = Date.now();
+    let asked = 0;
+    const slowly = async () => {
+      asked ||= Date.now();
+      await Bun.sleep(20);
+      return true;
+    };
+    await runnerMessage(
+      {
+        data: { runner: { ...MACHINE, credentialVersion: 1 }, connection: "c" },
+        send: () => {},
+      } as never,
+      { isCurrent: slowly, heartbeat: slowly } as unknown as DeviceStore,
+      { flush: async () => undefined } as never,
+      JSON.stringify({
+        type: "heartbeat",
+        roots: [],
+        desktopStopped: {
+          botId: "bot",
+          actorId: OWNER,
+          reason: "mouse",
+          at: 7,
+          // Not the device's to say.
+          heardAt: 1,
+        },
+      }),
+      undefined,
+      {
+        onDesktopStopped: createDesktopStoppedHandler({
+          sessions,
+          auditStore: { insert: async () => {} },
+        }),
+      },
+    );
+    const stop = sessions.lastStop(key);
+    expect(stop).toEqual({
+      reason: "mouse",
+      at: 7,
+      heardAt: expect.any(Number),
+    });
+    expect(stop?.heardAt).toBeGreaterThanOrEqual(before);
+    expect(stop?.heardAt).toBeLessThanOrEqual(asked);
+    // The session is forgotten, the stop is not, also when a write later finds no session.
+    expect(sessions.get(key)).toBeUndefined();
+    sessions.drop(key);
+    expect(sessions.lastStop(key)).toBe(stop);
+  });
+
   test("a heartbeat's desktopStopped drops the session and writes one audit row", async () => {
     const sessions = createDesktopSessionCache();
     const key = desktopSessionKey(MACHINE, "bot", OWNER);

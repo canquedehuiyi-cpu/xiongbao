@@ -3,6 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq, like, type SQL, sql } from "drizzle-orm";
 import type { DirectoryClaim } from "../src/auth/directory-claims";
 import { asDeployment } from "../src/auth/directory-eviction";
+import { createInvitationStore } from "../src/auth/invitations";
+import { setRole } from "../src/auth/roles";
 import {
   CHANNEL_ACTIVITY_TOPIC,
   type ChannelActivityEvent,
@@ -26,6 +28,7 @@ import {
   pendingAuthorizations,
   pushDevices,
   registeredDevices,
+  signupInvitations,
   users,
   verifications,
   wechatAccounts,
@@ -447,6 +450,37 @@ describe("whoever an administrator found to be somebody else", () => {
     await settle(who, "different");
     expect(await working(userId, token)).toEqual(ALL_WORKING);
     expect(await disconnectedFor(userId)).toEqual(["okta"]);
+  });
+
+  test("nor an invitation they sent for an account of their own", async () => {
+    const { who, userId, joined } = await shared();
+    const other = await colleague("admin");
+    const store = createInvitationStore(database);
+    /** One that is open still, and whose it is. */
+    const sent = async (invitedBy: string, at: number) => {
+      const email = person("invited").email;
+      const made = await store.create({ email, role: "user", invitedBy });
+      if (!made.ok) throw new Error(made.reason);
+      await database
+        .update(signupInvitations)
+        .set({ createdAt: new Date(at) })
+        .where(eq(signupInvitations.email, email));
+      return email;
+    };
+    await setRole(database, userId, "admin");
+    const after = joined.getTime() + 1;
+    const theirs = await sent(userId, after);
+    const owners = await sent(userId, joined.getTime() - 1);
+    const others = await sent(other, after);
+    const opens = async (email: string) =>
+      (await store.forVerifiedAddress(email)) !== undefined;
+    expect(await opens(theirs)).toBe(true);
+
+    await settle(who, "different");
+    expect(await opens(theirs)).toBe(false);
+    expect(await opens(owners)).toBe(true);
+    expect(await opens(others)).toBe(true);
+    expect(await disconnectedFor(userId)).toEqual(["okta", "invitations"]);
   });
 
   test("nor a code that was never used", async () => {

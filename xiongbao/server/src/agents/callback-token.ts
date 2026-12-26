@@ -137,6 +137,14 @@ export type RunAssertion = {
   initiator?: AuditInitiator;
   /** The durable handoff claim under which a remote delivery may coordinate further work. */
   handoff?: { key: string; owner: string };
+  /**
+   * The run answering, when it ends as its person's 熊宝 account is cut (`xiongbao-account/sign-in.ts`
+   * `endedAtCut`). Its own field because a hop's `runId` is not the run that answers the hop.
+   *
+   * IT TRAVELS HERE FOR THE REASON `depth` DOES: which runs those are is held by the process running
+   * them, and the Bot's call may be answered by another, or by this one after a restart.
+   */
+  endsWithAccount?: string;
 };
 
 type SignedRun = RunAssertion & { exp: number };
@@ -225,6 +233,9 @@ export function readRunAssertion(
       // minted before this existed carries none, and a person is what those runs were.
       initiator: readInitiator(payload.initiator),
       ...(payload.handoff ? { handoff: payload.handoff } : {}),
+      ...(typeof payload.endsWithAccount === "string" && payload.endsWithAccount
+        ? { endsWithAccount: payload.endsWithAccount }
+        : {}),
     };
   } catch {
     return null;

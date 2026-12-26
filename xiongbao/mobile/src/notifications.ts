@@ -47,8 +47,24 @@ export async function registerPush() {
 }
 export async function unregisterPush() {
   const id = await SecureStore.getItemAsync(key);
-  if (id)
+  if (!id) return;
+  // Bounded: Android's fetch has no time limit, and signing out waits for this.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
     await api(`/api/delivery/devices/${encodeURIComponent(id)}`, {
       method: "DELETE",
+      signal: controller.signal,
     });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+/**
+ * Stops pushes from the phone's side, for when the server can't be told. Expo is not given the token
+ * that may replace this one until `registerPush` asks for one again.
+ */
+export async function dropPushToken() {
+  await Notifications.setAutoServerRegistrationEnabledAsync(false);
+  await Notifications.unregisterForNotificationsAsync();
 }

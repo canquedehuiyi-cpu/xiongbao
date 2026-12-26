@@ -190,7 +190,7 @@ export function PostRoleCard() {
                       <span className="min-w-0 truncate">
                         {card.title}
                         <span className="text-muted-foreground">
-                          {` · ${card.role}${card.urgent ? " · 紧急" : ""}`}
+                          {` · ${card.role}${card.urgent ? " · 紧急" : ""}${card.accountPausedAt ? " · 已暂停" : ""}`}
                         </span>
                       </span>
                       <Button
@@ -205,6 +205,12 @@ export function PostRoleCard() {
                     </li>
                   ))}
                 </ul>
+                {waiting.some((card) => card.accountPausedAt) ? (
+                  <p className="mt-1 text-muted-foreground text-sm">
+                    已暂停的是熊宝账号停用或注销时停下的，没有员工会来领。可以在「设置
+                    › 账户与外观」的「熊宝账号」里恢复。
+                  </p>
+                ) : null}
                 {withdraw.error ? (
                   <p className="mt-1 text-destructive text-sm" role="alert">
                     {withdraw.error.message}

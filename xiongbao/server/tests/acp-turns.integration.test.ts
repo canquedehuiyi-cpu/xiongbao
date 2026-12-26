@@ -1,11 +1,21 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { inArray } from "drizzle-orm";
+import {
+  createDroppedTurnNotices,
+  type DroppedTurn,
+  takeBackAcpTurns,
+} from "../src/agents/acp/account-cut";
 import { createAcpRelay } from "../src/agents/acp/relay";
-import { type AcpTurnRow, createAcpTurnStore } from "../src/agents/acp/turns";
+import {
+  type AcpTurnRow,
+  acpPromptOf,
+  createAcpTurnStore,
+} from "../src/agents/acp/turns";
 import { createDatabase } from "../src/db/client";
-import { acpTurns, users } from "../src/db/schema";
+import { acpTurns, users, xiongbaoAccountLinks } from "../src/db/schema";
 import { runAsTenant } from "../src/tenant/context";
+import type { SignedInWith } from "../src/tenant/sign-in-frame";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /*
@@ -84,6 +94,169 @@ function relayFor(tenantId: string) {
     target: { tenantId, deviceId: "laptop" },
   };
 }
+
+describe("the 熊宝 account is cut", () => {
+  const asked = async (
+    tenantId: string,
+    via: SignedInWith | "before",
+    status: AcpTurnRow["status"] = "queued",
+  ) => {
+    const id = turnId();
+    const content = [{ type: "text", text: id }];
+    await store.enqueue({
+      tenantId,
+      agentId: "agent-1",
+      threadId: `thread-${id}`,
+      deviceId: "laptop",
+      turnId: id,
+      prompt:
+        via === "before"
+          ? content
+          : { content, runRef: `run-${id}`, signedInWith: via },
+    });
+    if (status !== "queued") await setStatus(tenantId, id, status);
+    return id;
+  };
+  const cut = (tenantId: string, keepOwn = true) =>
+    runAsTenant(tenantId, () =>
+      database.transaction((tx) => takeBackAcpTurns(tx, tenantId, { keepOwn })),
+    );
+  const stateOf = async (tenantId: string, id: string) => {
+    const row = await store.get(tenantId, id);
+    if (!row) throw new Error("no turn");
+    return [row.status, acpPromptOf(row).accountCut === true] as const;
+  };
+
+  test("what was queued by it, or by nobody knows whom, is cancelled; what the computer has is marked; the original sign-in's stays", async () => {
+    const owner = await person();
+    const other = await person();
+    const [mail, bear, unknown, before] = [
+      await asked(owner, "own"),
+      await asked(owner, "xiongbao"),
+      await asked(owner, "unknown"),
+      await asked(owner, "before"),
+    ];
+    const running = await asked(owner, "xiongbao", "running");
+    const mine = await asked(owner, "own", "awaiting");
+    const over = await asked(owner, "xiongbao", "done");
+    const theirs = await asked(other, "xiongbao");
+    await cut(owner);
+    await cut(owner);
+    for (const id of [bear, unknown, before])
+      expect(await stateOf(owner, id)).toEqual(["cancelled", true]);
+    expect(await stateOf(owner, running)).toEqual(["running", true]);
+    expect(await stateOf(owner, mail)).toEqual(["queued", false]);
+    expect(await stateOf(owner, mine)).toEqual(["awaiting", false]);
+    expect(await stateOf(owner, over)).toEqual(["done", false]);
+    expect(await stateOf(other, theirs)).toEqual(["queued", false]);
+    // What was asked is still there to read.
+    const row = await store.get(owner, before);
+    expect(row && acpPromptOf(row).content).toEqual([
+      { type: "text", text: before },
+    ]);
+    // Where no other sign-in is left, nothing stays.
+    await cut(owner, false);
+    expect(await stateOf(owner, mail)).toEqual(["cancelled", true]);
+    expect(await stateOf(owner, mine)).toEqual(["awaiting", true]);
+  });
+
+  test("claimed at that very moment and put back: cancelled, not queued again", async () => {
+    const owner = await person();
+    const dropped: string[] = [];
+    const turns = createAcpTurnStore(database, {
+      onDropped: (tenantId) => dropped.push(tenantId),
+    });
+    const [bear, mail] = [
+      await asked(owner, "xiongbao"),
+      await asked(owner, "own"),
+    ];
+    for (const id of [bear, mail])
+      expect(await turns.claim(owner, id)).not.toBeNull();
+    await cut(owner);
+    for (const id of [bear, mail]) await turns.unclaim(owner, id);
+    expect(await stateOf(owner, bear)).toEqual(["cancelled", true]);
+    expect(await stateOf(owner, mail)).toEqual(["queued", false]);
+    expect(dropped).toEqual([owner]);
+  });
+
+  test("asked for by it and only stored after the cut: refused", async () => {
+    const owner = await person();
+    await runAsTenant(owner, () =>
+      database.insert(xiongbaoAccountLinks).values({
+        userId: owner,
+        accountId: owner,
+        userName: "小王",
+        disabled: true,
+      }),
+    );
+    await expect(asked(owner, "xiongbao")).rejects.toThrow("is cut");
+    expect(await stateOf(owner, await asked(owner, "own"))).toEqual([
+      "queued",
+      false,
+    ]);
+  });
+
+  test("its conversation is told once, later when it is busy or the telling failed", async () => {
+    const owner = await person();
+    const [first, second] = [
+      await asked(owner, "xiongbao"),
+      await asked(owner, "xiongbao"),
+    ];
+    await asked(owner, "xiongbao", "running");
+    await cut(owner);
+    const closed: string[] = [];
+    const told: string[] = [];
+    let answer: (turn: DroppedTurn) => Promise<boolean> = async () => false;
+    const tell = createDroppedTurnNotices({
+      database,
+      closeCard: async (_tenant, runRef) => void closed.push(runRef),
+      tell: async (turn) => {
+        const said = await answer(turn);
+        if (said) told.push(turn.turnId);
+        return said;
+      },
+    });
+    await tell(owner);
+    expect(told).toEqual([]);
+    answer = async ({ turnId: id }) => {
+      if (id === first) throw new Error("no such conversation");
+      return true;
+    };
+    await tell(owner);
+    expect(told).toEqual([second]);
+    answer = async () => true;
+    await tell(owner);
+    await tell(owner);
+    expect(told).toEqual([second, first]);
+    expect(new Set(closed)).toEqual(new Set([`run-${first}`, `run-${second}`]));
+  });
+
+  test("没说成的，不用等电脑再连上，过一会自己再说", async () => {
+    const owner = await person();
+    const turn = await asked(owner, "xiongbao");
+    await cut(owner);
+    const told: string[] = [];
+    let tries = 0;
+    const tell = createDroppedTurnNotices({
+      database,
+      closeCard: async () => undefined,
+      tell: async ({ turnId: id }) => {
+        // 对话正忙两次，第三次才说成。
+        if (++tries < 3) return false;
+        told.push(id);
+        return true;
+      },
+      tellAgainMs: 5,
+    });
+    await tell(owner);
+    expect(told).toEqual([]);
+    for (let i = 0; i < 200 && told.length === 0; i++) await Bun.sleep(10);
+    expect(told).toEqual([turn]);
+    // 说成了就不再说。
+    await Bun.sleep(50);
+    expect(tries).toBe(3);
+  });
+});
 
 describe("acp turn store", () => {
   test("enqueue is idempotent and reads are scoped to the tenant", async () => {

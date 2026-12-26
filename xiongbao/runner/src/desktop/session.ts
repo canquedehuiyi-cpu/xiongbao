@@ -71,8 +71,12 @@ export type DesktopSessions = {
   returnStopped(record: StopRecord): void;
 };
 
-/** `reason`: how the person stopped it (`mouse`, `hotkey`, ...), `expired`, or `disconnected`. */
-export type SessionEnd = { reason: string; agoMs: number };
+/**
+ * `reason`: how the person stopped it (`mouse`, `hotkey`, ...), `expired`, or `disconnected`. `at` is
+ * this device's clock, the same number the heartbeat's `StopRecord` carries for that stop: the server
+ * tells by it that both are about one stop, and compares it with nothing else.
+ */
+export type SessionEnd = { reason: string; at: number; agoMs: number };
 
 export type StopRecord = {
   botId: string;
@@ -242,7 +246,7 @@ export function createDesktopSessions(opts: {
       const { session, how, at } = lastEnded;
       if (session.botId !== botId || session.actorId !== actorId)
         return undefined;
-      return { reason: how, agoMs: Math.max(0, now() - at) };
+      return { reason: how, at, agoMs: Math.max(0, now() - at) };
     },
     check(token, botId, actorId) {
       if (typeof token !== "string") return "none";

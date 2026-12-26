@@ -19,6 +19,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import type { AgentProfile } from "@/lib/agents/queries";
 import { agentKeys } from "@/lib/agents/queries";
+import { authKeys } from "@/lib/auth/queries";
 import {
   type AutonomousSummary,
   autonomousKeys,
@@ -146,6 +147,11 @@ function draw(over: Partial<AutonomousSummary> = {}) {
     ...over,
   });
   queryClient.setQueryData(routineKeys.list(), []);
+  // No 熊宝账号 on this deployment, so the page asks for no paused work.
+  queryClient.setQueryData(authKeys.providers(), {
+    providers: [],
+    xiongbaoAccount: null,
+  });
   const root = createRootRoute({ component: () => <Outlet /> });
   const router = createRouter({
     context: {},

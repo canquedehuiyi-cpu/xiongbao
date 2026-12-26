@@ -61,6 +61,9 @@ function effect(answer: DirectoryAnswer, claim: DirectoryClaim): string {
         `这个账号连着的公司登录（${listed(others)}）编号不一样，不会断开，仍然能登录。如果那是对方的，请先在公司目录里改正编号，等目录重新发来再核实。`,
       joined &&
         `对方连在这个账号上的公司登录会断开，这个账号在所有设备上都会退出，账号的主人要重新登录。${signInsLeft(claim)}从那以后绑定的熊宝账号、聊天账号和外部账号，配对的电脑，还有手机上的通知，也都会断开，要由主人重新设置。`,
+      joined &&
+        claim.account.admin &&
+        "从那以后用这个账号发出、还没用掉的邀请也会作废。",
       !joined &&
         claim.account.xiongbao &&
         "没有记录说明对方登录进来过，所以这个账号绑着的熊宝账号不会断开。",

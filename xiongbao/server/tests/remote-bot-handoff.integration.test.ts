@@ -16,8 +16,8 @@ import type { ComposioBroker } from "../src/plugins/broker";
 import { createPluginStore } from "../src/plugins/store";
 import { runAsTenant } from "../src/tenant/context";
 import { createWorkQueue } from "../src/work/queue";
-import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { credentialDouble } from "./support/credential-double";
+import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
  * A Bot at its own endpoint hands work on, through the plugin store's own grant read.

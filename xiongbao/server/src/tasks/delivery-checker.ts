@@ -7,6 +7,7 @@ import {
 import type { Database } from "../db/client";
 import { taskEvents, tasks } from "../db/schema";
 import type { NoticeRunner } from "../devices/queued-results";
+import { consentGiven } from "../legal/gate";
 import {
   asPlatform,
   assertPersonTenant,
@@ -19,6 +20,7 @@ import {
   readWorkHours,
   type WorkHours,
 } from "../user-preferences";
+import { heldSinceCut } from "./account-cut";
 import { TurnNotStarted } from "./card-turns";
 import { createDelivery, type Delivery } from "./delivery";
 import { EXTERNAL_DELIVERY_GUIDE } from "./delivery-tools";
@@ -581,6 +583,8 @@ async function cardsAfter(
         and(
           eq(tasks.tracked, true),
           eq(tasks.status, "running"),
+          // Nobody is reminded about work that waits for them to agree to the terms.
+          consentGiven(tasks.tenantId),
           ...(deps.onlyTenants
             ? [inArray(tasks.tenantId, [...deps.onlyTenants])]
             : []),
@@ -682,7 +686,9 @@ async function checkCard(
       await waitingSinceOf(transaction, tenantId, card),
     );
     const due = dueOn(card, schedule, now, { inHours, today, startBriefing });
-    if (queued) due.nudge = false;
+    // Its person's account was disconnected under it: they are still reminded, but no round starts by itself.
+    if (queued || (await heldSinceCut(transaction, tenantId, taskId)))
+      due.nudge = false;
     if (!due.nudge && !due.overdue && !due.notify) return null;
     const notice = noticeOf(card, schedule, now, name, queued);
     await transaction

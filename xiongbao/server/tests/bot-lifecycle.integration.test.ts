@@ -4,7 +4,9 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { createActivityStore } from "../src/activity/activity";
 import { HANDOFF_KIND } from "../src/agents/handoff";
 import {
+  BOT_PAUSED_REASON,
   BotPausedError,
+  botPauseReason,
   checkRunningTurnsForTests,
   configureBotLifecycle,
   createBotLifecycleStore,
@@ -46,10 +48,13 @@ import {
 } from "../src/db/schema/responsibilities";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
 import { workItems } from "../src/db/schema/work";
+import { createLegalConsent } from "../src/legal/consent";
+import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createRoutineRunner } from "../src/routines/runner";
 import { isAccessRevoked } from "../src/tenant/access";
 import { runAsTenant, TenantContextError } from "../src/tenant/context";
+import { QUEUED_CUT_REASON } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -360,6 +365,55 @@ describe("pause", () => {
     expect((await start(gone)).aborted).toBe(false);
   });
 
+  test("a person who has yet to agree to the terms has no Bot started for them, with that as the reason, until they agree", async () => {
+    const consent = createLegalConsent(database, {
+      version: `${prefix}-terms`,
+      contentDigest: "test",
+    });
+    const start = (person: string) =>
+      as(person, () => guardBotTurn({ ownerUserId: person, agentId: bot }));
+
+    configureConsentGate(consent);
+    try {
+      await consent.accept(other);
+      expect((await start(other)).aborted).toBe(false);
+      expect(await as(owner, () => isBotPaused(owner, bot))).toBe(true);
+      const refused = await start(owner).catch((error: unknown) => error);
+      expect(refused).toBeInstanceOf(BotPausedError);
+      expect((refused as Error).message).toBe(CONSENT_DUE_MESSAGE);
+
+      // Paused as well, it is still paused once they agree, so that is the reason given.
+      await as(owner, () => lifecycle.pause(owner, bot));
+      expect(await as(owner, () => botPauseReason(owner, bot))).toBe(
+        BOT_PAUSED_REASON,
+      );
+      await as(owner, () => lifecycle.resume(owner, bot));
+
+      await consent.accept(owner);
+      expect(await as(owner, () => isBotPaused(owner, bot))).toBe(false);
+      expect((await start(owner)).aborted).toBe(false);
+    } finally {
+      configureConsentGate(undefined);
+    }
+  });
+
+  test("whether they agreed cannot be read: the Bot does not start", async () => {
+    configureConsentGate({
+      version: `${prefix}-unreadable`,
+      contentDigest: "",
+      due: async () => {
+        throw new Error("connection terminated unexpectedly");
+      },
+    });
+    try {
+      await expect(
+        as(owner, () => guardBotTurn({ ownerUserId: owner, agentId: bot })),
+      ).rejects.toBeInstanceOf(BotPausedError);
+    } finally {
+      configureConsentGate(undefined);
+    }
+  });
+
   test("a routine firing for a paused Bot is skipped, never run", async () => {
     await as(owner, () => lifecycle.pause(owner, bot));
     const finished: [string, string, string | undefined][] = [];
@@ -532,6 +586,38 @@ describe("Activity and attention", () => {
       )?.title,
     ).toBe("Keep the build green");
   });
+
+  ownerTest(
+    "a hop taken back unread reads as stopped, not as delivered",
+    async () => {
+      const over = {
+        "hop-done": null,
+        "hop-cut": QUEUED_CUT_REASON,
+        "hop-paused": BOT_PAUSED_REASON,
+      };
+      for (const [key, lastError] of Object.entries(over))
+        await database.insert(workItems).values({
+          kind: HANDOFF_KIND,
+          key: `${prefix}-${key}`,
+          finishedAt: new Date(),
+          lastError,
+          payload: {
+            fromBotId: bot,
+            toBotId: helper,
+            actorId: owner,
+            threadId: `${prefix}-thread-${owner}`,
+            task: key,
+          },
+        });
+      const { completed } = await activity.forBot(owner, bot);
+      expect(
+        Object.keys(over).map(
+          (key) =>
+            completed.find((item) => item.id === `${prefix}-${key}`)?.status,
+        ),
+      ).toEqual(["delivered", "stopped", "stopped"]);
+    },
+  );
 
   ownerTest("sections hold the owner's work and nobody else's", async () => {
     for (const result of [
