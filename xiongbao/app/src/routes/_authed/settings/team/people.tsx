@@ -75,7 +75,7 @@ function describe(person: Person): string {
   if (person.heldBy)
     return `${
       person.heldBy === "account"
-        ? "熊宝账号已停用，在熊宝那边启用后才能进来"
+        ? "熊宝账号已停用，在那边启用后才能进来"
         : "公司目录里已停用，在目录里启用后才能进来"
     } · ${providers || "无登录方式"} · ${when}`;
   if (person.revoked)
