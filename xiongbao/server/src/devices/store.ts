@@ -409,8 +409,10 @@ export async function authenticateDeviceToken(
         deviceId: registeredDevices.deviceId,
         pairedByUserId: registeredDevices.pairedByUserId,
         tokenHash: registeredDevices.tokenHash,
+        personSince: users.createdAt,
       })
-      .from(registeredDevices),
+      .from(registeredDevices)
+      .leftJoin(users, eq(users.id, registeredDevices.pairedByUserId)),
   );
   const wanted = hashDeviceToken(token);
   const hit = rows.find((row) => sameHash(row.tokenHash, wanted));
@@ -419,7 +421,7 @@ export async function authenticateDeviceToken(
         id: hit.id,
         tenantId: hit.tenantId,
         deviceId: hit.deviceId,
-        account: accountName(hit.tenantId, hit.pairedByUserId),
+        account: accountName(hit.tenantId, hit.pairedByUserId, hit.personSince),
         credentialVersion: hit.tokenHash,
       }
     : null;
@@ -430,15 +432,26 @@ export async function authenticateDeviceToken(
  * files from the next (`runner/src/accounts.ts`): the same for the same person in the same tenant,
  * another for anybody else. A hash, because the computer only ever compares it. Null for a computer
  * paired before it was recorded by whom: it is then told nothing, and shares nothing on a guess.
+ *
+ * With when the person's account was made, because without a sign-in everybody has the same id: a
+ * second such server at the address of the first would be taken for the same person. It never changes,
+ * also not when the database is restored somewhere else.
  */
 export function accountName(
   tenantId: string,
   pairedByUserId: string | null,
+  personSince: Date | null,
 ): string | null {
   return pairedByUserId === null
     ? null
     : createHash("sha256")
-        .update(JSON.stringify([tenantId, pairedByUserId]))
+        .update(
+          JSON.stringify([
+            tenantId,
+            pairedByUserId,
+            personSince?.toISOString() ?? null,
+          ]),
+        )
         .digest("base64url");
 }
 
@@ -574,7 +587,17 @@ export function createDeviceStore(
               mintedByUserId: devicePairCodes.mintedByUserId,
             });
           if (!code) return null;
-          const account = accountName(code.tenantId, code.mintedByUserId);
+          const [minter] = code.mintedByUserId
+            ? await transaction
+                .select({ since: users.createdAt })
+                .from(users)
+                .where(eq(users.id, code.mintedByUserId))
+            : [];
+          const account = accountName(
+            code.tenantId,
+            code.mintedByUserId,
+            minter?.since ?? null,
+          );
           if (input.onlyOpenAccount && input.openAccount !== account)
             throw new AnotherAccount();
           // A refusal rolls the code claim back too. Re-pairing an existing id consumes no new seat.
@@ -682,6 +705,7 @@ export function createDeviceStore(
               .where(eq(users.id, code.tenantId));
           return {
             token,
+            account,
             device: {
               ...device,
               inUse: (inUse ?? person?.chosen) === input.deviceId,
@@ -697,10 +721,7 @@ export function createDeviceStore(
       return {
         token: claimed.token,
         device: record(claimed.device),
-        account: accountName(
-          claimed.device.tenantId,
-          claimed.device.pairedByUserId,
-        ),
+        account: claimed.account,
       };
     },
 
