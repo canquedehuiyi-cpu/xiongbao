@@ -1152,8 +1152,8 @@ test("RES2: writing a file that may hold secrets in the project folder asks firs
 
 /*
  * AN APPROVAL IS FOR ONE COMPUTER (2026-12-26). The coworker's next call can go to another of the
- * person's machines (another task, a restart, a removed machine): what they allowed on the first one
- * is asked about again there, and never carried out unasked.
+ * person's machines, when the one they allowed it on was removed or its task has left it: it is asked
+ * about again there, and never carried out unasked.
  */
 test("a command allowed on one machine is not run on another one, and still runs once on its own", async () => {
   const runner = await governedRunner({ second: true });

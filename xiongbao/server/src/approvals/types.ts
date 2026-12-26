@@ -313,9 +313,10 @@ export type ApprovalCandidate = {
    * What the card shows besides the action and is not part of it: saved with the request, never in
    * its digest or its equivalence. A local app tool's description lives here, because the device
    * reports it afresh each time (or not at all while it is away), and an approved call must still
-   * be the same action when it runs.
+   * be the same action when it runs. So does what the person calls the computer it is for
+   * (`computerCalled`), when it is one of their own: which computer that is, is part of the action.
    */
-  display?: { description?: string };
+  display?: { description?: string; computer?: string };
   subject?: ApprovalSubject;
   /**
    * 应用把这个工具标为会删除或覆盖内容：MCP 的 `destructiveHint`，或 Composio 的破坏性标签，在列出

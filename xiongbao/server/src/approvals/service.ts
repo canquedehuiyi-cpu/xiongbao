@@ -154,6 +154,8 @@ export type ApprovedActionBinding = {
   toolRef: string;
   args: unknown;
   target: unknown;
+  /** The paired computer it was allowed on, in device mode (`ApprovalCandidate.machine`). */
+  machine?: string;
   /**
    * The device's reasons the card named, kept with the request (`policy.deviceReasons`, final review
    * round 4): what a desktop write approved is sent with, and nothing else. Not part of the action.
@@ -175,6 +177,7 @@ const bindingOf = (action: ApprovalAction): ApprovedActionBinding => {
     toolRef: action.toolRef,
     args: action.args,
     target: action.target,
+    ...(action.machine ? { machine: action.machine } : {}),
     ...(deviceReasons ? { deviceReasons } : {}),
   };
 };
@@ -1713,6 +1716,10 @@ function publicApproval(request: ApprovalRecord) {
       target: approvalPreview(action.target),
       // 卡片点名的账号：「send email（Gmail 账号 dana@work.example）」。
       ...(action.account ? { account: action.account } : {}),
+      // 在本人的哪一台电脑上：「在 你的电脑「办公室」 上执行命令」。
+      ...(action.display?.computer
+        ? { computer: action.display.computer }
+        : {}),
       ...(policy
         ? {
             policy: {

@@ -131,6 +131,8 @@ export type ApprovalInboxData = {
       target: unknown;
       /** Which of the person's accounts at the app, where they hold several. */
       account?: string;
+      /** 在本人的哪一台电脑上：「办公室」（带书名号）。 */
+      computer?: string;
       policy?: {
         behaviour: "allow" | "ask" | "hand_off" | "deny";
         source: string;
