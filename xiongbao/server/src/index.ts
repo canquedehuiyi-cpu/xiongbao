@@ -1415,7 +1415,9 @@ await startupLifecycle.run(async (startup) => {
     : undefined;
   // 先定下来再建登录：原来的登录关不关，要看有没有人会因此进不来。
   if (config.xiongbaoAccount) {
-    const { ssoRequired } = await createEnterpriseStore(database).settings();
+    const { ssoRequired } = await asPlatform(() =>
+      createEnterpriseStore(database).settings(),
+    );
     const {
       only,
       blockers,

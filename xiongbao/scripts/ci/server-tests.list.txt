@@ -849,6 +849,7 @@ tests/server-row-recorded-values.integration.test.ts
 tests/server-row-shape.integration.test.ts
 tests/server-shims.test.ts
 tests/server-side-tools.integration.test.ts
+tests/server-start-account.integration.test.ts
 tests/settings-instructions-routes.test.ts
 tests/setup-checklist-arcade.test.ts
 tests/setup-checklist-copy.test.ts

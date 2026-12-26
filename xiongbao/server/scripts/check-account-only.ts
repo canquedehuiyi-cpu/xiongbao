@@ -8,6 +8,7 @@
  */
 import { createEnterpriseStore } from "../src/admin/settings-store";
 import { createDatabase } from "../src/db/client";
+import { asPlatform } from "../src/tenant/context";
 import { createAccountClient } from "../src/xiongbao-account/client";
 import { xiongbaoAccountConfig } from "../src/xiongbao-account/config";
 import { accountOnlyBlockers } from "../src/xiongbao-account/only";
@@ -31,7 +32,9 @@ try {
       .map((each) => each.trim())
       .filter(Boolean),
   });
-  const { ssoRequired } = await createEnterpriseStore(database).settings();
+  const { ssoRequired } = await asPlatform(() =>
+    createEnterpriseStore(database).settings(),
+  );
   for (const blocker of blockers) console.log(JSON.stringify(blocker));
   if (ssoRequired)
     console.log("不能切换：管理员开着「强制 SSO」，两样只能开一样。");

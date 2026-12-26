@@ -689,9 +689,12 @@ describe("邀请新成员", () => {
     );
     await user.click(page.getByRole("button", { name: "生成邀请链接" }));
     await page.findByText(/已邀请熊宝账号「小王」。请核对名字/);
-    page.getByRole("button", { name: "撤回给 熊宝账号「小王」 的邀请" });
-    expect(container.textContent).toContain(`编号 ${id}`);
-    expect(container.textContent).not.toContain("account.xiongbao.invalid");
+    // 只看邀请这一块：下面的成员名单会照实写出别人的登录地址。
+    const invited = page
+      .getByRole("button", { name: "撤回给 熊宝账号「小王」 的邀请" })
+      .closest("section");
+    expect(invited?.textContent).toContain(`编号 ${id}`);
+    expect(invited?.textContent).not.toContain("account.xiongbao.invalid");
     expect(sent).toContainEqual({ accountId: id });
   });
 
