@@ -19,6 +19,7 @@ import type {
   ResponsibilityRunContext,
   ResponsibilityRunOutcome,
 } from "../src/responsibilities/types";
+import { NEVER_FREE_REASON } from "../src/threads/one-at-a-time";
 import { runErrorCode } from "../src/wire-codes";
 import type { WorkItem } from "../src/work/queue";
 
@@ -433,7 +434,8 @@ describe("a goal's run that failed", () => {
     }).dispatch({ owner: "worker" });
     expect(report.failed[0]?.error).toStartWith(NEVER_STARTED);
     expect(spent.paused).toEqual([]);
-    expect(spent.replies).toEqual([]);
+    // Said where it was to work: there is no card to show that it never started.
+    expect(spent.replies).toEqual([NEVER_FREE_REASON]);
   });
 
   test("a run cancelled while it failed is skipped, not settled again", async () => {

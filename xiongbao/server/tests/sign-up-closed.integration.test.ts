@@ -63,6 +63,27 @@ const address = (name: string) => `${name}-${suite}@closed.test`;
 const realFetch = globalThis.fetch;
 let releaseRoleWriter: (() => Promise<void>) | undefined;
 let githubPerson = { id: 0, email: "", verified: false };
+let microsoftPerson = { id: "", email: "" };
+const MICROSOFT_TENANT = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+/** Entra's ID token for `microsoftPerson`. Entra says nothing about the address being verified. */
+const microsoftToken = () =>
+  [
+    { alg: "RS256", typ: "JWT" },
+    {
+      iss: `https://login.microsoftonline.com/${MICROSOFT_TENANT}/v2.0`,
+      aud: "entra-client",
+      tid: MICROSOFT_TENANT,
+      sub: microsoftPerson.id,
+      oid: microsoftPerson.id,
+      email: microsoftPerson.email,
+      name: "Colleague",
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 600,
+    },
+    { signature: "none" },
+  ]
+    .map((part) => Buffer.from(JSON.stringify(part)).toString("base64url"))
+    .join(".");
 
 beforeAll(async () => {
   releaseRoleWriter = await bindTestRoleWriter(database);
@@ -74,6 +95,14 @@ beforeAll(async () => {
         token_type: "bearer",
         scope: "read:user,user:email",
       });
+    if (url.hostname === "login.microsoftonline.com")
+      return Response.json({
+        token_type: "Bearer",
+        access_token: `stub-${suite}`,
+        id_token: microsoftToken(),
+      });
+    if (url.hostname === "graph.microsoft.com")
+      return new Response(null, { status: 404 });
     if (url.hostname === "api.github.com" && url.pathname === "/user")
       return Response.json({
         id: githubPerson.id,
@@ -130,6 +159,7 @@ function authWith(
     signUp?: SignUpMode;
     initialAdminEmails?: string[];
     allowedEmailDomains?: string[];
+    microsoft?: { clientId: string; clientSecret: string; tenantId: string };
   } = {},
   legal?: LegalConsent,
   isRevoked: (email: string) => Promise<boolean> = async () => false,
@@ -155,6 +185,18 @@ function authWith(
   );
 }
 const closed = authWith();
+
+/** The same, on a server a company directory is connected to: read when `createAuth` runs. */
+function withDirectory<T>(make: () => T): T {
+  const before = process.env.SCIM_BEARER_TOKEN;
+  process.env.SCIM_BEARER_TOKEN = `directory-${suite}`;
+  try {
+    return make();
+  } finally {
+    if (before === undefined) delete process.env.SCIM_BEARER_TOKEN;
+    else process.env.SCIM_BEARER_TOKEN = before;
+  }
+}
 type Auth = ReturnType<typeof authWith>;
 
 /** One of Better Auth's endpoints, in the frame `app.ts` runs its handler in. */
@@ -202,14 +244,13 @@ async function invite(email: string, role: "user" | "admin" = "user") {
   return made;
 }
 
-/** Sign in with GitHub, start to callback, and answer where the browser is sent. */
-async function github(
+/** Sign in with a provider, start to callback, and answer where the browser is sent. */
+async function through(
   auth: Auth,
-  who: { email: string; verified: boolean },
+  provider: "github" | "microsoft",
 ): Promise<URL> {
-  githubPerson = { id: Math.floor(Math.random() * 1e9), ...who };
   const start = await post(auth, "/sign-in/social", {
-    provider: "github",
+    provider,
     callbackURL: `${BASE}/`,
     errorCallbackURL: `${BASE}/sign`,
   });
@@ -222,12 +263,22 @@ async function github(
   const callback = await asPlatform(() =>
     auth.handler(
       new Request(
-        `${BASE}/api/auth/callback/github?code=stub&state=${encodeURIComponent(state)}`,
+        `${BASE}/api/auth/callback/${provider}?code=stub&state=${encodeURIComponent(state)}`,
         { headers: { cookie, origin: BASE } },
       ),
     ),
   );
   return new URL(callback.headers.get("location") ?? "", BASE);
+}
+
+function github(auth: Auth, who: { email: string; verified: boolean }) {
+  githubPerson = { id: Math.floor(Math.random() * 1e9), ...who };
+  return through(auth, "github");
+}
+
+function microsoft(auth: Auth, email: string, id: string = randomUUID()) {
+  microsoftPerson = { id, email };
+  return through(auth, "microsoft");
 }
 
 describe("a password sign-up while public sign-up is closed", () => {
@@ -506,17 +557,19 @@ describe("an invitation", () => {
   });
 });
 
-describe("a directory's people", () => {
-  const gate = createSignUpGate({
-    mode: "invite",
-    initialAdminEmails: [],
-    allowedEmailDomains: [],
+describe("the company's own sign-in", () => {
+  const rules = {
+    mode: "invite" as const,
+    initialAdminEmails: [] as string[],
+    allowedEmailDomains: [] as string[],
     directoryProviders: ["microsoft", "okta"],
     vouchingProviders: ["microsoft"],
+    directoryConnected: false,
     invitations,
-  });
+  };
+  const gate = createSignUpGate(rules);
 
-  test("come in without an invitation, and use the one they have", async () => {
+  test("comes in without an invitation, and uses the one it has", async () => {
     const email = address("directory");
     const unverified = { email, emailVerified: false };
     const arrivals = [
@@ -546,6 +599,115 @@ describe("a directory's people", () => {
         ...unverified,
       }),
     ).toEqual({ allowed: false });
+  });
+
+  describe("where a directory is connected", () => {
+    const company = [
+      { method: "oauth", providerId: "microsoft" },
+      { method: "oauth", providerId: "okta" },
+      { method: "sso-oidc" },
+      { method: "sso-saml" },
+    ];
+    const connected = { ...rules, directoryConnected: true };
+
+    test("opens nothing for somebody the directory does not have, whatever their domain", async () => {
+      const strict = createSignUpGate({
+        ...connected,
+        allowedEmailDomains: ["closed.test"],
+      });
+      const email = address("not-listed");
+      for (const arrival of [
+        ...company,
+        { method: "oauth", providerId: "github" },
+      ])
+        for (const emailVerified of [false, true])
+          expect(
+            await strict.admit({ ...arrival, email, emailVerified }),
+          ).toEqual({ allowed: false });
+      expect(
+        await strict.admit({ method: "scim", email, emailVerified: false }),
+      ).toEqual({ allowed: true });
+      const open = createSignUpGate({ ...connected, mode: "open" });
+      for (const arrival of company)
+        expect(
+          await open.admit({ ...arrival, email, emailVerified: false }),
+        ).toEqual({ allowed: true });
+    });
+
+    test("admits the invited and the configured first administrator", async () => {
+      const guest = address("directory-guest");
+      const { invitation } = await invite(guest);
+      const admin = address("directory-admin");
+      const strict = createSignUpGate({
+        ...connected,
+        initialAdminEmails: [admin],
+      });
+      for (const arrival of company) {
+        // Okta says whether an address is verified, so it has to say so.
+        const emailVerified = arrival.providerId === "okta";
+        expect(
+          await strict.admit({ ...arrival, email: guest, emailVerified }),
+        ).toEqual({
+          allowed: true,
+          invitation: { id: invitation.id, role: "user" },
+        });
+        expect(
+          await strict.admit({ ...arrival, email: admin, emailVerified }),
+        ).toEqual({ allowed: true });
+      }
+      expect(
+        await strict.admit({
+          method: "oauth",
+          providerId: "okta",
+          email: admin,
+          emailVerified: false,
+        }),
+      ).toEqual({ allowed: false });
+    });
+
+    test("holds for a real sign-in, and leaves somebody with an account alone", async () => {
+      const entra = {
+        clientId: "entra-client",
+        clientSecret: "entra-secret",
+        tenantId: MICROSOFT_TENANT,
+      };
+      const without = authWith({ microsoft: entra });
+      const colleague = { email: address("entra-colleague"), id: randomUUID() };
+      await microsoft(without, colleague.email, colleague.id);
+      const before = await person(colleague.email);
+      expect(before?.role).toBe("user");
+
+      const connected = withDirectory(() => authWith({ microsoft: entra }));
+      const stranger = address("entra-stranger");
+      const refused = await microsoft(connected, stranger);
+      expect(refused.pathname).toBe("/sign");
+      expect(refused.searchParams.get("error")).toBe("signup_closed");
+      expect(await person(stranger)).toBeUndefined();
+      // A company app brings the same person again on every call: one row an hour is enough.
+      await microsoft(connected, stranger);
+      const rows = await asPlatform(() =>
+        database
+          .select({ id: auditEvents.id })
+          .from(auditEvents)
+          .where(
+            and(
+              eq(auditEvents.eventType, "session.refused"),
+              sql`${auditEvents.payload} ->> 'email' = ${stranger}`,
+            ),
+          ),
+      );
+      expect(rows).toHaveLength(1);
+
+      const again = await microsoft(connected, colleague.email, colleague.id);
+      expect(again.searchParams.get("error")).toBeNull();
+      expect(await person(colleague.email)).toEqual(before as never);
+
+      const guest = address("entra-guest");
+      await invite(guest);
+      const landed = await microsoft(connected, guest);
+      expect(landed.searchParams.get("error")).toBeNull();
+      expect((await person(guest))?.role).toBe("user");
+    });
   });
 });
 

@@ -1,12 +1,21 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
-import { createResponsibilityEngine } from "../src/responsibilities/engine";
+import {
+  BUSY_RETRY,
+  createResponsibilityEngine,
+  NEVER_STARTED,
+  type RunResponsibilityTurn,
+} from "../src/responsibilities/engine";
 import {
   parseResponsibilityEvent,
   parseResponsibilityInput,
   type ResponsibilityRunContext,
   type ResponsibilityRunOutcome,
 } from "../src/responsibilities/types";
+import {
+  type HoldConversation,
+  NEVER_FREE_REASON,
+} from "../src/threads/one-at-a-time";
 import type { WorkItem } from "../src/work/queue";
 
 function runContext(): ResponsibilityRunContext {
@@ -181,7 +190,7 @@ type Board = Pick<
 
 function cardFixture(
   runTurn: (
-    input: ResponsibilityRunContext & { signal: AbortSignal },
+    input: Parameters<RunResponsibilityTurn>[0],
   ) => Promise<{ replyText: string }>,
   options: {
     overQuota?: boolean;
@@ -189,14 +198,27 @@ function cardFixture(
     /** What its queue row says of earlier tries: it was put back to wait, its card open. */
     waited?: Record<string, unknown>;
     calledOff?: "gone" | "banned";
+    /** Take its conversation, or say it is in use; nothing to take when absent. */
+    hold?: HoldConversation;
+    /** Carried on after a person's answer. */
+    answered?: boolean;
+    cardFails?: boolean;
   } = {},
 ) {
   const cards: { kind: string; [key: string]: unknown }[] = [];
   const outcomes: ResponsibilityRunOutcome[] = [];
   const finished: string[] = [];
-  const context = {
+  const context: ResponsibilityRunContext = {
     ...runContext(),
     ...(options.trial ? { trial: true } : {}),
+    ...(options.answered
+      ? {
+          continuation: {
+            waiting: { kind: "computer_sign_in", signInRequestId: "s" },
+            response: "ok",
+          },
+        }
+      : {}),
   };
   const item: WorkItem = {
     kind: "responsibility.run",
@@ -207,6 +229,7 @@ function cardFixture(
   };
   const board: Board = {
     async opened(input) {
+      if (options.cardFails) throw new Error("Connection closed");
       cards.push({ kind: "opened", ...input });
       return "task-1";
     },
@@ -215,6 +238,7 @@ function cardFixture(
     },
   };
   let asked = 0;
+  const said: string[] = [];
   const engine = createResponsibilityEngine({
     store: {
       async ingestEvent() {
@@ -227,7 +251,7 @@ function cardFixture(
         outcomes.push(outcome);
       },
       async requeueRun() {
-        return false;
+        return Boolean(options.hold);
       },
     },
     queue: {
@@ -241,11 +265,17 @@ function cardFixture(
         finished.push(input.key);
         return true;
       },
-      async release() {
-        return false;
+      async release(input) {
+        if (!options.hold) return false;
+        item.payload = { ...item.payload, ...input.payload };
+        return true;
       },
     },
     runTurn,
+    ...(options.hold ? { hold: options.hold } : {}),
+    onReply: async (_context, text) => {
+      said.push(text);
+    },
     board,
     quota: {
       async assertCapacity() {
@@ -259,7 +289,7 @@ function cardFixture(
     deviceIdOf: async () => "laptop-1",
     accessRevokedOf: async () => options.calledOff === "banned",
   });
-  return { engine, cards, outcomes, finished, asked: () => asked };
+  return { engine, cards, outcomes, finished, said, item, asked: () => asked };
 }
 
 test("an event that woke a coworker opens one card and closes it on the same run", async () => {
@@ -366,6 +396,139 @@ test("a goal called off while it waited does not leave its card in progress", as
     ]);
     expect(again.finished).toEqual(["run-1"]);
   }
+});
+
+describe("a goal takes its conversation before it opens its card", () => {
+  const busy = () =>
+    Object.assign(new Error("Thread is already running"), {
+      name: "ThreadBusyError",
+    });
+
+  test("in use: nothing opened and nothing charged until the conversation is its own", async () => {
+    let inUse = true;
+    const order: string[] = [];
+    const { engine, cards, item } = cardFixture(
+      async (input) => {
+        order.push(`turn ${input.turnRunId}`);
+        return { replyText: "Done." };
+      },
+      {
+        hold: async (turn) => {
+          if (inUse) throw busy();
+          order.push(`held ${turn.threadId} ${turn.runId}`);
+          return {
+            release: async () => {
+              order.push("released");
+            },
+          };
+        },
+      },
+    );
+    for (const waited of [1, 2]) {
+      const report = await engine.dispatch({ owner: "replica-1" });
+      expect(report.busy).toEqual(["run-1"]);
+      expect(item.payload).toMatchObject({ busyRetries: waited });
+    }
+    expect(cards).toEqual([]);
+
+    inUse = false;
+    const report = await engine.dispatch({ owner: "replica-1" });
+    expect(report.succeeded).toEqual(["run-1"]);
+    expect(cards.map(({ kind }) => kind)).toEqual(["opened", "finished"]);
+    const turnRunId = order[0]?.split(" ")[2];
+    expect(turnRunId).toBeTruthy();
+    // Held for that very turn, and given back only once it is over.
+    expect(order).toEqual([
+      `held thread-1 ${turnRunId}`,
+      `turn ${turnRunId}`,
+      "released",
+    ]);
+  });
+
+  test("never free: it says so where it was to work, and has no card", async () => {
+    const { engine, cards, outcomes, said } = cardFixture(
+      async () => {
+        throw new Error("must not run");
+      },
+      {
+        waited: { busyRetries: BUSY_RETRY.tries },
+        hold: async () => {
+          throw busy();
+        },
+      },
+    );
+    const report = await engine.dispatch({ owner: "replica-1" });
+    expect(report.failed[0]?.error).toStartWith(NEVER_STARTED);
+    expect(outcomes.map(({ status }) => status)).toEqual(["failed"]);
+    expect(cards.filter(({ kind }) => kind === "opened")).toEqual([]);
+    expect(said).toEqual([NEVER_FREE_REASON]);
+  });
+
+  test("a person who writes just as it starts: its card is kept, and is not asked for again", async () => {
+    let first = true;
+    const { engine, cards, item, asked } = cardFixture(
+      async () => {
+        if (!first) return { replyText: "Done." };
+        first = false;
+        throw busy();
+      },
+      { hold: async () => ({ release: async () => {} }) },
+    );
+    expect((await engine.dispatch({ owner: "replica-1" })).busy).toEqual([
+      "run-1",
+    ]);
+    expect(item.payload).toMatchObject({ busyRetries: 1 });
+    expect(cards.map(({ kind }) => kind)).toEqual(["opened"]);
+    expect(asked()).toBe(1);
+
+    expect((await engine.dispatch({ owner: "replica-1" })).succeeded).toEqual([
+      "run-1",
+    ]);
+    // Its own card is not counted against it, and is closed with the run.
+    expect(asked()).toBe(1);
+    expect(cards.at(-1)).toMatchObject({ kind: "finished", runRef: "run-1" });
+  });
+
+  test("a dropped connection as it asks for the conversation: nothing ran, so it waits too", async () => {
+    const { engine, cards, outcomes, item } = cardFixture(
+      async () => {
+        throw new Error("must not run");
+      },
+      {
+        hold: async () => {
+          throw new Error("Connection closed");
+        },
+      },
+    );
+    expect((await engine.dispatch({ owner: "replica-1" })).busy).toEqual([
+      "run-1",
+    ]);
+    expect(item.payload).toMatchObject({ busyRetries: 1 });
+    expect(cards).toEqual([]);
+    expect(outcomes).toEqual([]);
+  });
+
+  test("carried on after a person's answer: its first half's card does not refuse it", async () => {
+    const { engine, outcomes, asked } = cardFixture(
+      async () => ({ replyText: "Done." }),
+      { overQuota: true, answered: true },
+    );
+    await engine.dispatch({ owner: "replica-1" });
+    expect(asked()).toBe(0);
+    expect(outcomes.map(({ status }) => status)).toEqual(["succeeded"]);
+  });
+
+  test("its card cannot be written on a later try: the one from before is closed with the run", async () => {
+    const { engine, cards, outcomes } = cardFixture(
+      async () => {
+        throw new Error("must not run");
+      },
+      { waited: { busyRetries: 1 }, cardFails: true },
+    );
+    await engine.dispatch({ owner: "replica-1" });
+    expect(outcomes.map(({ status }) => status)).toEqual(["failed"]);
+    expect(cards).toMatchObject([{ kind: "finished", failed: true }]);
+  });
 });
 
 test("over the month's ceiling the goal is skipped without a card and without a turn", async () => {

@@ -248,7 +248,7 @@ export function applyCommandChips(
  * 发送区状态行里的「去连接」「申请管理员授权」「去员工设置改」都会离开对话页，输入框跟着卸载。点之前先记一个
  * 返回点（`saveReturnPoint`），输入框卸载时看到返回点是自己这段对话的，就把没发出的字和已经传好的附件存下来
  * （`stashDraft`）；回到这段对话时输入框从存的草稿里接着写（`readStashedDraft`），并把返回点和草稿一起清掉。
- * 连接页和应用页顶部读返回点，画「回到原来的对话」。
+ * 设置的外壳和应用页顶部读返回点，画「回到原来的对话」。
  *
  * 存在本标签页的 sessionStorage 里：去连接时可能要跳到应用方的授权页再回来，整页重新加载，内存里的东西会丢。
  * 存储读写可能抛错（隐私窗口、禁用了站点数据），那时退回到本页内存，同一次加载里照样能用。附件只存已经传好
@@ -345,7 +345,7 @@ export function saveReturnPoint(channelId: string): void {
   writeFresh(RETURN_POINT_KEY, { channelId } satisfies ReturnPoint);
 }
 
-/** 看一眼返回点，不清掉。连接页和应用页画「回到原来的对话」用。 */
+/** 看一眼返回点，不清掉。画「回到原来的对话」用。 */
 export function peekReturnPoint(): ReturnPoint | null {
   const point = readFresh<ReturnPoint>(RETURN_POINT_KEY);
   return point && typeof point.channelId === "string" && point.channelId
@@ -353,7 +353,7 @@ export function peekReturnPoint(): ReturnPoint | null {
     : null;
 }
 
-/** 取走返回点：回到了那段对话，或者点了「回到原来的对话」。 */
+/** 取走返回点：打开了一段对话，或者点了「回到原来的对话」。 */
 export function takeReturnPoint(): ReturnPoint | null {
   const point = peekReturnPoint();
   removeItem(RETURN_POINT_KEY);

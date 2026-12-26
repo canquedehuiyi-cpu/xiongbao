@@ -12,30 +12,48 @@ import type { BetterAuthPlugin, DBAdapter } from "better-auth";
 /** `revoked_access`, under the name the adapter is given it by (`removals`: it adds the plural). */
 const TABLE = "removal";
 
+/** What `revoked_by` starts with when the company's directory put somebody there, and no administrator. */
+export const SCIM_REVOKED_BY_PREFIX = "scim:";
+
+/**
+ * And in full, for an account stopped because the directory stopped the same person under another one
+ * (`alsoTheirs`). It is lifted when that one is active again, also where the directory had this account
+ * itself once and deleted it.
+ */
+export const STOPPED_WITH_ANOTHER = `${SCIM_REVOKED_BY_PREFIX}directory:with-another`;
+
 export const denyListTable = {
   id: "deny-list",
   schema: {
     [TABLE]: {
-      fields: { email: { type: "string", required: true } },
+      fields: {
+        email: { type: "string", required: true },
+        revokedBy: { type: "string", required: true },
+        revokedAt: { type: "date", required: true },
+      },
       disableMigration: true,
     },
   },
 } satisfies BetterAuthPlugin;
 
-/** Whether this person is on the deny list, whoever put them there, and the address they are on it by. */
-export async function removedAt(
+/** This person's entry on the deny list, whoever put them there, or undefined when they are not on it. */
+export async function removalOf(
   userId: string,
   database: Pick<DBAdapter, "findOne">,
-): Promise<string | undefined> {
+): Promise<{ email: string; revokedBy: string; revokedAt: Date } | undefined> {
   const person = await database.findOne<{ email: string }>({
     model: "user",
     where: [{ field: "id", value: userId }],
   });
-  if (!person) return undefined;
-  const email = person.email.toLowerCase();
-  const removed = await database.findOne({
-    model: TABLE,
-    where: [{ field: "email", value: email }],
-  });
-  return removed ? email : undefined;
+  const removal =
+    person &&
+    (await database.findOne<{
+      email: string;
+      revokedBy: string;
+      revokedAt: Date;
+    }>({
+      model: TABLE,
+      where: [{ field: "email", value: person.email.toLowerCase() }],
+    }));
+  return removal ?? undefined;
 }

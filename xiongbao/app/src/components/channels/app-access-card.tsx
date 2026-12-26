@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import { agentQueryOptions } from "@/lib/agents/queries";
 import { type AppAccess, botAppQueryOptions } from "@/lib/app-access/queries";
 import { useDeclaredBotId } from "@/lib/copilot/active-bot";
-import { type CardPlace, useCarryOn } from "@/lib/copilot/carry-on";
+import { type CardPlace, sawAsked, useCarryOn } from "@/lib/copilot/carry-on";
 import { useConversation } from "@/lib/copilot/conversation";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import {
@@ -265,11 +265,17 @@ function LiveAppAccessCard({
               暂不
             </Button>
           ) : null}
-          <AppAccessAction
-            access={access}
-            account={prompt.account}
-            agentId={agentId}
-          />
+          {/* 他在这张卡上动了手，就是还要做这件事：办好以后员工接着做。 */}
+          <fieldset
+            className="contents"
+            onClickCapture={() => place && sawAsked(place.toolCallId)}
+          >
+            <AppAccessAction
+              access={access}
+              account={prompt.account}
+              agentId={agentId}
+            />
+          </fieldset>
         </div>
       ) : offer ? (
         <div className="flex justify-end">

@@ -140,6 +140,7 @@ import {
 import { waitForReplyInTranscript } from "./approvals/reply-in-transcript";
 import {
   createApprovalResumeTick,
+  GROUP_WAITING_ENDED,
   RESUME_WORKERS,
   WAITING_ACCESS_REVOKED,
 } from "./approvals/resume-sweep";
@@ -310,7 +311,7 @@ import {
   WAIT_POLL_MS,
   WAIT_SWEEP_MS,
 } from "./computer/waits";
-import { loadConfig } from "./config";
+import { configuredAuthProviders, loadConfig } from "./config";
 import { createContentAccess } from "./content/access";
 import { createContentServer } from "./content/server";
 import {
@@ -504,6 +505,7 @@ import {
   modelOf,
 } from "./models/runtime-resolver";
 import { databaseTokenCallSink } from "./models/token-metering";
+import { createSignInTurns } from "./passwords/carry-on";
 import {
   createSignInNotifier,
   createSignInResumer,
@@ -771,7 +773,7 @@ import {
   isTenantFramed,
   runAsTenant,
 } from "./tenant/context";
-import { withWorkSignIn } from "./tenant/sign-in-frame";
+import { stoppedInQueue, withWorkSignIn } from "./tenant/sign-in-frame";
 import {
   createPackageStatusReader,
   deploymentNameOf,
@@ -794,11 +796,7 @@ import {
   createLocalThreadReader,
   type ThreadPlatform,
 } from "./threads/local-platform";
-import {
-  type HoldConversation,
-  oneAtATime,
-  type WaitHere,
-} from "./threads/one-at-a-time";
+import { type HoldConversation, oneAtATime } from "./threads/one-at-a-time";
 import {
   PostgresAgentRunner,
   whenRunPersisted,
@@ -853,6 +851,7 @@ import { readAuditEvent, readWhatIfVocabulary } from "./what-if";
 import { leaveHeld, repeatAfterEach, repeatWithWorkers } from "./work/loop";
 import { createWorkQueue, startWorkOfferedListener } from "./work/queue";
 import { createAccountClient } from "./xiongbao-account/client";
+import { ACCOUNT_METHOD } from "./xiongbao-account/identity";
 import { createInviteeLookup } from "./xiongbao-account/invitee";
 import { createAccountLinking } from "./xiongbao-account/link";
 import {
@@ -872,10 +871,12 @@ import { createAccountSessions } from "./xiongbao-account/session";
 import {
   configureSignIn,
   createSignInOfWork,
+  endRunsAtCut,
   FLOW_CUT_REASON,
   markedAtCut,
   ownAlsoEnds,
   pauseAccountWork,
+  QUEUED_CUT_REASON,
 } from "./xiongbao-account/sign-in";
 import {
   ACCOUNT_NOTICE_ROUTE,
@@ -1866,10 +1867,7 @@ await startupLifecycle.run(async (startup) => {
   };
   const deviceSelector = createDeviceSelector(deviceSelection);
   // Cloud mode: the one machine of a person that all their coworkers see (desktop and local apps).
-  const personDevices = createPersonDeviceSelector({
-    ...deviceSelection,
-    presence: (target) => deviceChannel.presence(target),
-  });
+  const personDevices = createPersonDeviceSelector(deviceSelection);
   async function deviceForBot(botId: string): Promise<DispatchTarget> {
     return await deviceSelector.forBot(botId);
   }
@@ -2259,14 +2257,12 @@ await startupLifecycle.run(async (startup) => {
       messageId: string;
       waitKey: string;
     },
-    /** How it waits for its conversation when it has no queue to go back to. */
-    wait?: WaitHere,
+    hold: HoldConversation = holdConversation,
   ) =>
     groupConversations.continueWaiting(input.waitKey, (hooks) =>
       oneAtATime(
-        holdConversation,
+        hold,
         continuationRunner,
-        wait,
       )({
         ...(hooks?.onCustom ? { onCustom: hooks.onCustom } : {}),
         ...(hooks?.onToolCall ? { onToolCall: hooks.onToolCall } : {}),
@@ -2305,9 +2301,36 @@ await startupLifecycle.run(async (startup) => {
       { id: messageId },
     );
   };
+  const passwordStore = createPasswordStore(database);
+  const signInTurns = createSignInTurns({
+    queue: createWorkQueue(database),
+    owner: workOwner("sign-in-turn"),
+    request: passwordStore.request,
+    hold: (turn) => holdConversation(turn),
+    refused: async ({ id, ownerUserId }, arranged) => {
+      const reason = (await accessLost(database, ownerUserId))
+        ? WAITING_ACCESS_REVOKED
+        : (await stoppedInQueue(ownerUserId)) ||
+            (await signInOf(ownerUserId, arranged)).cut
+          ? QUEUED_CUT_REASON
+          : undefined;
+      // Everybody in a group reads its row, and why is not theirs to know.
+      if (reason) await groupConversations.endWaiting(id, GROUP_WAITING_ENDED);
+      return reason;
+    },
+    resume: (request, hold, failed) =>
+      createSignInResumer({
+        database,
+        resumeResponsibility: (owner, runId, result) =>
+          responsibilityStore.resumeWaiting(owner, runId, result),
+        continueTurn: (input) => continueWaitingTurn("sign-in", input, hold),
+        recordReply: recordWaitReply,
+        failedUnheard: failed,
+      })(request),
+  });
   const signInService = computerGateway
     ? createSignInService({
-        store: createPasswordStore(database),
+        store: passwordStore,
         gateway: computerGateway,
         // The admin switch, read at call time; installed further down, and absent in scripts.
         passwordManagerEnabled: async (ownerUserId) =>
@@ -2322,45 +2345,7 @@ await startupLifecycle.run(async (startup) => {
           appUrl: config.appUrl,
           notify: (scope, input) => deliveryNotifications(scope, input),
         }),
-        /*
-         * Carried on by the request that answered it. When the turn has to wait for its conversation the
-         * request is answered then, and the turn goes on by itself.
-         */
-        onResolved: (request) =>
-          new Promise<void>((answered, failed) => {
-            let waits = false;
-            createSignInResumer({
-              database,
-              resumeResponsibility: (owner, runId, result) =>
-                responsibilityStore.resumeWaiting(owner, runId, result),
-              continueTurn: (input) =>
-                continueWaitingTurn("sign-in", input, {
-                  onWaiting: () => {
-                    waits = true;
-                    answered();
-                  },
-                  stillWanted: async () => {
-                    if (await isAccessRevoked(database, input.ownerUserId))
-                      throw new Error(WAITING_ACCESS_REVOKED);
-                  },
-                }),
-              recordReply: recordWaitReply,
-              // The request was answered when the turn began to wait: the conversation hears of it instead.
-              failedUnheard: (error) =>
-                waits
-                  ? `你处理完登录以后，这件事没能接着做：${error instanceof Error ? error.message : String(error)}`
-                  : undefined,
-            })(request).then(answered, (error: unknown) => {
-              if (!waits) return failed(error);
-              console.error(
-                JSON.stringify({
-                  type: "sign-in-resume-failed",
-                  request: request.id,
-                  error: error instanceof Error ? error.message : String(error),
-                }),
-              );
-            });
-          }),
+        onResolved: signInTurns.answered,
       })
     : undefined;
 
@@ -3605,19 +3590,18 @@ await startupLifecycle.run(async (startup) => {
       composioConfigured: Boolean(composioBroker),
       ...(composioBroker ? { directory: () => composioBroker.listApps() } : {}),
     }),
-    // 连接自己的电脑：一台都没连着时才有（没配对过、都关着、或换了电脑），给主人看一张「连接这台电脑」的卡片。只读，什么都不连接。
+    // 连接自己的电脑：员工用的那台没连着时才有（没配对过、关着、换了电脑、几台里还没选过），给主人看一张卡片。只读，什么都不连接。
     ...(await connectComputerTools({
       botId,
       actorId,
       ownerOf: deviceSelection.ownerOf,
-      // 几台里员工用的是哪一台，就只看那一台：他选的那台不在，别的连着也不自己换过去，要问他。
+      // 只看员工用的那一台：它不在、或者几台里还没选过，别的连着也不自己换过去，要问他。
       devicesOf: async (tenantId) => {
         const machines = await deviceStore.list(tenantId);
-        if (computerMachine === "device") return machines;
-        const target = personDevices.among(tenantId, machines);
-        return machines.filter((each) => each.deviceId === target?.deviceId);
+        return computerMachine === "device"
+          ? machines
+          : machines.filter((each) => each.inUse);
       },
-      onAsked: personDevices.askedToConnect,
     })),
     ...offeredHostAccessTools({
       sharesFolders: Boolean(process.env.XIONGBAO_DESKTOP_HOST_TOKEN),
@@ -4679,12 +4663,40 @@ await startupLifecycle.run(async (startup) => {
     },
     (resource) => resource.stop(),
   );
+  startup.acquireSync(
+    () =>
+      repeatAfterEach(async () => {
+        try {
+          // The turns run on their own; the tick has only started the ones whose conversation is free.
+          await signInTurns.tick();
+        } catch (error) {
+          console.error(
+            JSON.stringify({
+              type: "sign-in-turn-sweep-error",
+              error: error instanceof Error ? error.message : String(error),
+              timestamp: new Date().toISOString(),
+            }),
+          );
+        }
+      }, 2_000),
+    (resource) => resource.stop(),
+  );
+  startup.acquireSync(
+    () =>
+      repeatAfterEach(
+        async () => {
+          await signInTurns.purge().catch(() => 0);
+        },
+        60 * 60 * 1_000,
+      ),
+    (resource) => resource.stop(),
+  );
   /*
    * A turn that asks a person at the computer (take the browser, type a value into a field, sign in)
    * waits for them in the tool, up to ten minutes, on every path that runs the computer on the server
    * (期九·三). One that outlasts that stops as 「需要你」; its wait is on record, and this sweep carries
    * the turn on once the person has handed control back, entered the value, or cancelled. A sign-in's
-   * own request carries its turn on when it is answered (`createSignInResumer`); this is the same
+   * own request carries its turn on when it is answered (`passwords/carry-on.ts`); this is the same
    * continuation for the other two, and for a group's turn it goes through the group.
    */
   if (computerGateway) {
@@ -5594,6 +5606,25 @@ await startupLifecycle.run(async (startup) => {
   const accountClient = config.xiongbaoAccount
     ? createAccountClient(config.xiongbaoAccount)
     : undefined;
+  /** 熊宝账号这条路断开以后，正在跑的都停下。 */
+  const stopAccountWork = async (userId: string) => {
+    // 登录已经退出，开着的旧页面也断开：它一断就会去问自己是谁，然后回到登录页。
+    await announceSessionEnded(database, userId);
+    await phoneTaskRunner?.cancel(userId);
+    // 人整个停了，正在答的对话都停；只关掉熊宝账号这条路的，凭原来的登录跑着的留下。
+    const keepOwn =
+      !(await isAccessRevoked(database, userId)) &&
+      !(await ownAlsoEnds(userId));
+    await localThreadRunner.stopTenant(userId, { keepOwn });
+    // 停下之前的那一刻又排给电脑的，也收回来。
+    await runAsTenant(userId, () =>
+      database.transaction(async (transaction) => {
+        await dropWaitingActions(transaction, userId, { keepOwn });
+        await takeBackAcpTurns(transaction, userId, { keepOwn });
+      }),
+    );
+    await tellDroppedTurns?.(userId);
+  };
   const accountService =
     config.xiongbaoAccount && accountClient && accountSessions
       ? createAccountService({
@@ -5605,24 +5636,7 @@ await startupLifecycle.run(async (startup) => {
             ? { plans: config.xiongbaoAccount.plans }
             : {}),
           ssoRequired: ssoOnly,
-          onDisabled: async (userId) => {
-            // 登录已经退出，开着的旧页面也断开：它一断就会去问自己是谁，然后回到登录页。
-            await announceSessionEnded(database, userId);
-            await phoneTaskRunner?.cancel(userId);
-            // 人整个停了，正在答的对话都停；只关掉熊宝账号这条路的，凭原来的登录跑着的留下。
-            const keepOwn =
-              !(await isAccessRevoked(database, userId)) &&
-              !(await ownAlsoEnds(userId));
-            await localThreadRunner.stopTenant(userId, { keepOwn });
-            // 停下之前的那一刻又排给电脑的，也收回来。
-            await runAsTenant(userId, () =>
-              database.transaction(async (transaction) => {
-                await dropWaitingActions(transaction, userId, { keepOwn });
-                await takeBackAcpTurns(transaction, userId, { keepOwn });
-              }),
-            );
-            await tellDroppedTurns?.(userId);
-          },
+          onDisabled: stopAccountWork,
           pauseWork,
           takeBackUndone: (transaction, userId) =>
             takeBackUndone(transaction, userId, taskProjector),
@@ -7378,6 +7392,12 @@ await startupLifecycle.run(async (startup) => {
             directoryClaims: createDirectoryClaims(
               database,
               scimStatus(process.env).connectionId,
+              undefined,
+              async (userId) => {
+                endRunsAtCut(userId);
+                await pauseAccountWork(accountWork, userId, { unbound: true });
+                await stopAccountWork(userId);
+              },
             ),
           }
         : {}),
@@ -7681,6 +7701,11 @@ await startupLifecycle.run(async (startup) => {
                 }
               : {}),
             closure: createClosureStore(database, peopleStore, verifyPassword, {
+              allowedEmailDomains: config.auth?.allowedEmailDomains ?? [],
+              providers: [
+                ...configuredAuthProviders(config.auth),
+                ...(config.xiongbaoAccount ? [ACCOUNT_METHOD] : []),
+              ],
               initialAdminEmails: config.auth?.initialAdminEmails ?? [],
               accountOnly: config.xiongbaoAccount?.only === true,
               ssoRequired: async () =>
@@ -7808,10 +7833,11 @@ await startupLifecycle.run(async (startup) => {
                 const owner = owners.get(agentId);
                 if (!owner) continue;
                 const machines = machinesByOwner.get(owner) ?? [];
+                const used = machines.find((each) => each.inUse);
                 const target =
                   computerMachine === "device"
                     ? deviceSelector.peek(agentId, owner, machines)
-                    : personDevices.among(owner, machines);
+                    : used && { tenantId: owner, deviceId: used.deviceId };
                 if (target) result.set(agentId, target);
               }
               return result;
@@ -7971,7 +7997,7 @@ await startupLifecycle.run(async (startup) => {
       },
       bootAuditStore,
       // 设备模式里每件任务各选各的电脑，没有「员工现在用的那一台」。
-      computerMachine === "device" ? undefined : personDevices,
+      computerMachine !== "device",
     ),
   );
   app.route("/api/runner", createRunnerRoutes(deviceStore, quota));

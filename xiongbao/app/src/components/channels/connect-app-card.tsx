@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 import { useConnectInNewTab } from "@/components/plugins/connect-in-new-tab";
 import { Button } from "@/components/ui/button";
-import { type CardPlace, useCarryOn } from "@/lib/copilot/carry-on";
+import { type CardPlace, sawAsked, useCarryOn } from "@/lib/copilot/carry-on";
 import { useConversation } from "@/lib/copilot/conversation";
 import {
   connectionsQueryOptions,
@@ -85,7 +85,10 @@ export function ConnectAppCard({
     was.current = connected;
   }, [connected, stopWaiting]);
 
-  const open = () => openTab(serverId);
+  const open = () => {
+    if (place) sawAsked(place.toolCallId);
+    openTab(serverId);
+  };
 
   return (
     <div

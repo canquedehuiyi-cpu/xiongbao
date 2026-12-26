@@ -535,3 +535,76 @@ test(
   },
   PAGE_MS,
 );
+
+test(
+  "two rules for one action are told apart by site and folder, by the same name in the list, in what is left, and after taking one back",
+  async () => {
+    const rule = (id: string, toolRef: string, scope: string) => ({
+      id,
+      botId: "*",
+      toolRef,
+      effect: "*",
+      scope,
+      behaviour: "allow",
+    });
+    const all = [
+      rule("shop", "computer_click", "shop.example.com"),
+      rule("chat", "computer_click", "chat.example.com"),
+      rule("wide", "*", "chat.example.com"),
+      rule("folder", "host/write_file", "host-grant-7"),
+    ];
+    let rules = all;
+    const { section, granted } = await open(
+      {
+        "/api/approvals": () => Response.json(approvals({ rules })),
+        "/api/devices": { devices: [] },
+        "/api/team-bots/consents": { consents: [], everyBot: [] },
+        "/api/host-access": {
+          connected: true,
+          desktop: true,
+          grants: [{ id: "host-grant-7", displayName: "报表", revoked: false }],
+          pending: [],
+        },
+      },
+      "team-member",
+      ({ path }) => {
+        rules = rules.filter((one) => !path.endsWith(`/${one.id}`));
+        return Response.json({ revoked: true });
+      },
+    );
+    await waitFor(() =>
+      expect(
+        granted
+          .getAllByRole("button", { name: /^撤销：/ })
+          .map((button) => button.getAttribute("aria-label")),
+      ).toEqual([
+        "撤销：在 shop.example.com 上点击",
+        "撤销：在 chat.example.com 上点击",
+        "撤销：chat.example.com 上的任何操作",
+        "撤销：保存文件（在 报表 中）",
+      ]),
+    );
+    expect(section.textContent).not.toContain("host-grant-7");
+    expect(
+      rowWith(section, "在 chat.example.com 上点击").textContent,
+    ).toContain(
+      "只撤销这一项还不够：「chat.example.com 上的任何操作」（所有员工）也允许同样的事，仍然有效。",
+    );
+    const user = userEvent.setup({ document });
+    for (const [name, said] of [
+      [
+        "在 shop.example.com 上点击",
+        /^已撤销「在 shop\.example\.com 上点击」。/,
+      ],
+      [
+        "在 chat.example.com 上点击",
+        /^已撤销「在 chat\.example\.com 上点击」，但「chat\.example\.com 上的任何操作」（所有员工）也允许/,
+      ],
+      ["保存文件（在 报表 中）", /^已撤销「保存文件（在 报表 中）」。/],
+    ] as const) {
+      await user.click(granted.getByRole("button", { name: `撤销：${name}` }));
+      await waitFor(() => expect(status(section)).toMatch(said));
+    }
+  },
+  PAGE_MS,
+);

@@ -312,9 +312,7 @@ function sourceHost(): Host {
     async restore() {
       await host.stop();
       // 手册的次序：停掉原来的，取出停用名单，装回备份，补上名单，作废备份里的登录和邀请。
-      const stopped = psql(
-        "COPY revoked_access (email, revoked_at, revoked_by) TO STDOUT;",
-      );
+      const stopped = psql(manualSql("restore-revoked"));
       writeFileSync("/tmp/revoked.tsv", stopped && `${stopped}\n`);
       admin(`DROP DATABASE ${DATABASE};`);
       admin(`CREATE DATABASE ${DATABASE};`);
@@ -326,11 +324,7 @@ function sourceHost(): Host {
         owner,
         join(work, "database.dump"),
       ]);
-      const kept = /<<"SQL"\n([\s\S]*?)\nSQL\n/.exec(
-        manualBlock("restore"),
-      )?.[1];
-      if (!kept) throw new Error("手册的恢复里没有补停用名单那一段");
-      psql(kept);
+      psql(manualSql("restore"));
       await host.start("新");
     },
     async quiet() {
@@ -358,6 +352,12 @@ function manualBlock(marker: string): string {
     .join("\n");
   if (!block.trim()) throw new Error(`手册里没有 ${marker} 这一段`);
   return block;
+}
+/** 那一段里交给 psql 的 SQL。 */
+function manualSql(marker: string): string {
+  const sql = /<<"SQL"\n([\s\S]*?)\nSQL\n/.exec(manualBlock(marker))?.[1];
+  if (!sql) throw new Error(`手册的 ${marker} 里没有交给 psql 的那一段`);
+  return sql;
 }
 /** 手册里在停掉的容器上执行一段 SQL 的命令，紧跟在 `stop-revoked` 后面。 */
 const manualSqlCommand = () =>

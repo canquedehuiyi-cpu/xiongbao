@@ -737,6 +737,26 @@ describe("somebody the directory has stopped", () => {
     expect(arrivals).toEqual(Array(12).fill(refused));
   });
 
+  test("arrives twice at once after being restored, and neither is on the trail as refused", async () => {
+    const { app, arrive } = await open("okta");
+    const who = person();
+    const made = await app.directoryCreates({
+      email: who.email,
+      externalId: who.id,
+    });
+    await app.directoryDeletes(made.scimId);
+    await letBackIn(who.email);
+    const arrivals = await Promise.all([
+      arrive(claimsOf(who)),
+      arrive(claimsOf(who)),
+    ]);
+    const { userId } = made;
+    const arrived = { userId, error: null };
+    expect(arrivals).toEqual([arrived, arrived]);
+    expect(await accountsOf(userId)).toHaveLength(1);
+    expect(await refusalsAt(who.email)).toEqual([]);
+  });
+
   test("is told that the directory has stopped them, also once deleted after signing in", async () => {
     for (const via of ways) {
       const { app, arrive } = await open(via);
@@ -942,6 +962,10 @@ describe("somebody the directory has stopped", () => {
     await database
       .insert(revokedAccess)
       .values({ email: who.email, revokedBy: "an-administrator" });
+    expect((await app.sso("acme", acme, claimsOf(who))).userId).toBeNull();
+    // The directory stopping them as well does not make it the directory's to lift.
+    await app.directorySetsActive(made.scimId, false);
+    await app.directorySetsActive(made.scimId, true);
     expect((await app.sso("acme", acme, claimsOf(who))).userId).toBeNull();
     await expectNobodyJoined(made.userId, who.email);
   });

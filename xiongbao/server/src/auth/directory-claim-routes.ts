@@ -9,8 +9,12 @@ import type { AppVariables } from "./guards";
 
 const REFUSALS: Record<
   DirectoryClaimRefusal,
-  { status: 404 | 409; error: string }
+  { status: 403 | 404 | 409; error: string }
 > = {
+  unauthorized: {
+    status: 403,
+    error: "你已经不是管理员了，这次没有改动。",
+  },
   gone: {
     status: 404,
     error:
@@ -25,6 +29,11 @@ const REFUSALS: Record<
     error:
       "公司目录里还有这个账号的旧条目，目录不能重复接管。请先在公司目录里删除旧条目，再来确认。",
   },
+  own: {
+    status: 409,
+    error:
+      "这是你自己的账号。答「不是同一个人」会把你自己请出去，请让另一位管理员来核实。",
+  },
   settled: {
     status: 409,
     error: "已经有管理员核实过这个人。要改结论，请先撤回原来的结论。",
@@ -34,6 +43,10 @@ const REFUSALS: Record<
     error: "公司目录正在接管这个账号，现在不能改结论。请过一分钟再来看。",
   },
   undecided: { status: 409, error: "这个人还没有核实结论，不用撤回。" },
+  busy: {
+    status: 409,
+    error: "这个账号正在被别的操作改动，这次没有改动。请稍后再试。",
+  },
 };
 
 /** A row id. Anything else is not one, and would only make the database complain. */

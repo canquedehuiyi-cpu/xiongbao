@@ -73,10 +73,7 @@ export const directoryClaims = pgTable(
      * The accounts an administrator said are not this person's. `userId` follows the address the
      * directory sends; this does not, so a "different" goes on holding for the account it was about.
      */
-    notTheirs: text("not_theirs")
-      .array()
-      .notNull()
-      .default(sql`'{}'::text[]`),
+    notTheirs: text("not_theirs").array().notNull().default(sql`'{}'::text[]`),
     /** When the directory last set out to take the account over on the strength of a "same". */
     actingSince: timestamp("acting_since", { withTimezone: true }),
   },
@@ -120,3 +117,23 @@ export const directoryClaims = pgTable(
     }),
   ],
 );
+
+/**
+ * Whom the company's directory has stopped, by the id it had for them then (0021): empty when it had none
+ * that is one. It gives entries and addresses to somebody else, and their being active says nothing about
+ * the person who had the account.
+ *
+ * Written by the database as `scim_users` changes, so that nothing is missed while an older version runs.
+ * One that is still here with the entry active is about somebody else than it names (`auth/scim.ts`).
+ */
+export const directoryStops = pgTable("directory_stops", {
+  // Named as Better Auth names a row's id: it reads this in the transaction of the directory's change.
+  id: text("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  externalId: text("external_id").notNull(),
+  /** What the directory deleted since is an id that their entry was only given once they were out. */
+  stoppedAt: timestamp("stopped_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});

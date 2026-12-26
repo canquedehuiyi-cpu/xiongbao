@@ -4,7 +4,6 @@ import {
   useRouterState,
 } from "@tanstack/react-router";
 import { useEffect } from "react";
-import { ReturnToConversation } from "@/components/channels/composer/return-to-conversation";
 import { PageShell } from "@/components/layout/page-shell";
 import {
   SharedComputerNotice,
@@ -81,7 +80,6 @@ function DevicesSettingsPage() {
       title="电脑与设备"
       width="workbench"
     >
-      <ReturnToConversation />
       <MyDevices />
       <ThisComputerSections />
       <SettingsFold

@@ -7,11 +7,16 @@
  *
  * With `SIGNUP_MODE=invite`, the default, a new account needs one of:
  *  - an invitation (`invitations.ts`), for an address or for a 熊宝 account by its number;
- *  - a directory whoever runs this deployment connected: SCIM, a registered SAML or OIDC provider,
- *    Okta, or Microsoft limited to one directory. Who is in it is their decision already;
+ *  - an identity provider whoever runs this deployment set up for their own people: a registered SAML
+ *    or OIDC provider, Okta, or Microsoft limited to one directory. Who is in it is their decision;
  *  - an address the provider verified that INITIAL_ADMIN_EMAILS names, or whose domain
  *    SIGNIN_ALLOWED_EMAIL_DOMAINS names. Verified by the provider, because a password sign-up only
  *    types an address, and a list checked against typed text admits anybody who can read it.
+ *
+ * Where a directory is connected over SCIM, it is the list of who belongs here, and it makes their
+ * accounts itself. Somebody it has made one for never arrives here as new. So a newcomer it does not
+ * have needs an invitation, by whichever sign-in they come: neither the company's sign-in nor its
+ * domain is enough any more. INITIAL_ADMIN_EMAILS still is, or nobody could be the first administrator.
  */
 import type { SignUpMode } from "../config";
 import { ACCOUNT_METHOD } from "../xiongbao-account/identity";
@@ -35,8 +40,10 @@ export type SignUpVerdict =
   | { allowed: true; invitation?: InvitationGrant }
   | { allowed: false };
 
-/** Methods where a directory an administrator connected decides who exists. */
-const DIRECTORY_METHODS = new Set(["scim", "sso-oidc", "sso-saml"]);
+/** The directory itself, adding somebody. */
+const DIRECTORY_METHOD = "scim";
+/** Methods where a provider an administrator connected decides who exists. */
+const DIRECTORY_METHODS = new Set([DIRECTORY_METHOD, "sso-oidc", "sso-saml"]);
 
 export function createSignUpGate(options: {
   mode: SignUpMode;
@@ -46,13 +53,26 @@ export function createSignUpGate(options: {
   directoryProviders: readonly string[];
   /** Of those, the ones whose word on an address is taken without a verified flag. */
   vouchingProviders: readonly string[];
+  /** Whether a company directory keeps the list of people here over SCIM. */
+  directoryConnected: boolean;
   invitations: Pick<InvitationStore, "forCode" | "forVerifiedAddress">;
 }) {
   /**
-   * The invitation this arrival proves it holds: by the code, or by a provider verifying the invited
-   * address, or by a directory whoever runs this deployment connected, whose word on an address is
-   * theirs (the same rule `applyConfiguredAdmin` follows). A directory lets its people in without an
-   * invitation; asking still matters, because an administrator's invitation carries the role.
+   * Whether the address is this person's by the word of somebody whoever runs this deployment trusts
+   * for it: a provider that verified it, or one of their own (the same rule `applyConfiguredAdmin`
+   * follows).
+   */
+  const addressVouched = (arrival: SignUpArrival): boolean =>
+    DIRECTORY_METHODS.has(arrival.method) ||
+    (arrival.method === "oauth" &&
+      (arrival.emailVerified ||
+        (arrival.providerId !== undefined &&
+          options.vouchingProviders.includes(arrival.providerId))));
+
+  /**
+   * The invitation this arrival proves it holds: by the code, or by arriving with the invited address
+   * vouched for. Some get in without one; asking still matters, because an administrator's invitation
+   * carries the role.
    *
    * A password sign-up on an invited address without the code proves nothing.
    *
@@ -66,20 +86,22 @@ export function createSignUpGate(options: {
     if (!arrival.email) return undefined;
     if (arrival.invitationCode)
       return options.invitations.forCode(arrival.email, arrival.invitationCode);
-    const vouched =
-      DIRECTORY_METHODS.has(arrival.method) ||
-      arrival.method === ACCOUNT_METHOD ||
-      (arrival.method === "oauth" &&
-        (arrival.emailVerified ||
-          (arrival.providerId !== undefined &&
-            options.vouchingProviders.includes(arrival.providerId))));
-    if (vouched) return options.invitations.forVerifiedAddress(arrival.email);
+    if (arrival.method === ACCOUNT_METHOD || addressVouched(arrival))
+      return options.invitations.forVerifiedAddress(arrival.email);
     return undefined;
   }
 
   /** Whether this arrival would get in with no invitation at all. */
   function admitsUninvited(arrival: SignUpArrival): boolean {
     if (options.mode === "open") return true;
+    if (arrival.method === DIRECTORY_METHOD) return true;
+    if (
+      arrival.email !== undefined &&
+      addressVouched(arrival) &&
+      isConfiguredAdmin(arrival.email, options.initialAdminEmails)
+    )
+      return true;
+    if (options.directoryConnected) return false;
     if (DIRECTORY_METHODS.has(arrival.method)) return true;
     if (arrival.method !== "oauth") return false;
     if (
@@ -90,9 +112,8 @@ export function createSignUpGate(options: {
     return (
       arrival.emailVerified &&
       arrival.email !== undefined &&
-      (isConfiguredAdmin(arrival.email, options.initialAdminEmails) ||
-        (options.allowedEmailDomains.length > 0 &&
-          emailDomainAllowed(arrival.email, options.allowedEmailDomains)))
+      options.allowedEmailDomains.length > 0 &&
+      emailDomainAllowed(arrival.email, options.allowedEmailDomains)
     );
   }
 

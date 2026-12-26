@@ -80,7 +80,6 @@ test("就地等：每次再问之前先问还要不要做，不要了就不做",
   const { hold, take } = conversation();
   take("别的活");
   let asked = 0;
-  let waiting = 0;
   let turns = 0;
   const run = (stillWanted: () => Promise<void>) =>
     oneAtATime(
@@ -89,13 +88,7 @@ test("就地等：每次再问之前先问还要不要做，不要了就不做",
         turns += 1;
         return "好了";
       },
-      {
-        stillWanted,
-        onWaiting: () => {
-          waiting += 1;
-        },
-        everyMs: 1,
-      },
+      { stillWanted, everyMs: 1 },
     )(TURN);
   expect(
     await run(async () => {
@@ -103,7 +96,7 @@ test("就地等：每次再问之前先问还要不要做，不要了就不做",
       if (asked === 3) take(null);
     }),
   ).toBe("好了");
-  expect({ asked, waiting, turns }).toEqual({ asked: 3, waiting: 1, turns: 1 });
+  expect({ asked, turns }).toEqual({ asked: 3, turns: 1 });
 
   take("别的活");
   await expect(

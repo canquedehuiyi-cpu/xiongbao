@@ -5,7 +5,7 @@ import {
   IconShieldCheck,
 } from "@tabler/icons-react";
 import { type UseMutationResult, useQuery } from "@tanstack/react-query";
-import { ruleTitle } from "@xiongbao/shared/tool-name";
+import { ruleName, ruleTitle } from "@xiongbao/shared/tool-name";
 import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -36,6 +36,7 @@ import {
 } from "@/components/ui/select";
 import { GONE_BOT, useBotNames } from "@/lib/agents/bot-names";
 import {
+  type ApprovalInboxData,
   type ApprovalRuleInput,
   type ApprovalRuleRow,
   BEHAVIOUR_LABELS,
@@ -46,6 +47,7 @@ import {
   type HostFolderGrant,
   hostAccessQueryOptions,
 } from "@/lib/computers/host-access";
+import type { StillAllowed } from "@/lib/settings/still-allowed";
 
 /**
  * The tool pattern the rule form shows as its example. It has to match real tool names, which start
@@ -145,6 +147,15 @@ function folderWords(
     : "在一个已不再共享的文件夹中";
 }
 
+/** Every folder shared from the person's computer, asked for only when a rule here is on one. */
+function useFolders(needed: boolean) {
+  return useQuery({
+    ...hostAccessQueryOptions(),
+    refetchInterval: false,
+    enabled: needed,
+  }).data?.grants;
+}
+
 /**
  * What a saved rule covers, in words: its title, and the rest of what it matches on one line.
  *
@@ -155,22 +166,21 @@ function folderWords(
 export function useRuleWords(rule: ApprovalRuleRow): {
   title: string;
   match: string;
+  /** `match` without the place, for a row titled by the rule's whole name ({@link useRuleNames}). */
+  beside: string;
 } {
   const { title, place } = ruleTitle(rule);
   const botName = useBotNames();
   const folderRule = rule.scope.startsWith(FOLDER_GRANT);
-  const folders = useQuery({
-    ...hostAccessQueryOptions(),
-    refetchInterval: false,
-    enabled: folderRule,
-  });
-  const match = [
-    EFFECT_WORDS[rule.effect] ?? null,
+  const folders = useFolders(folderRule);
+  const effect = EFFECT_WORDS[rule.effect] ?? null;
+  const where =
     rule.scope === "*" || place
       ? null
       : folderRule
-        ? folderWords(rule.scope, folders.data?.grants)
-        : `在 ${rule.scope} 上`,
+        ? folderWords(rule.scope, folders)
+        : `在 ${rule.scope} 上`;
+  const who = [
     // A rule saved for one of several accounts at the app covers that account only.
     rule.account ? `账号 ${rule.account}` : null,
     rule.botId === "*"
@@ -178,10 +188,73 @@ export function useRuleWords(rule: ApprovalRuleRow): {
       : rule.botId.includes("*")
         ? `名字匹配 ${rule.botId} 的员工`
         : forBot(botName(rule.botId)),
-  ]
-    .filter(Boolean)
-    .join("，");
-  return { title, match };
+  ];
+  const line = (parts: (string | null)[]) => parts.filter(Boolean).join("，");
+  return {
+    title,
+    match: line([effect, where, ...who]),
+    beside: line([effect, ...who]),
+  };
+}
+
+/** What names a rule, or an answer for one conversation: the action and the place. */
+type Named = { toolRef: string; scope: string };
+
+/**
+ * One name for a saved rule, the same in the list of what was given, in the sentence after it is taken
+ * back, and wherever another line says this rule still covers something.
+ */
+export function useRuleNames(rules: readonly Named[]): (rule: Named) => string {
+  const folders = useFolders(
+    rules.some((rule) => rule.scope.startsWith(FOLDER_GRANT)),
+  );
+  return (rule) =>
+    rule.scope.startsWith(FOLDER_GRANT)
+      ? `${ruleTitle(rule).title}（${folderWords(rule.scope, folders)}）`
+      : ruleName(rule);
+}
+
+/**
+ * 说清还剩哪几条授权在管同样的事；没有就是 null。清单里「撤销之前」和「撤销之后」、对话框上方那一行用的是同一句，
+ * 规则的名字也和清单里那一行的一样，照着名字就找得到。
+ */
+export function useStillWords(
+  lists: Pick<ApprovalInboxData, "rules" | "teamRules"> | undefined,
+): (left: StillAllowed) => string | null {
+  const botName = useBotNames();
+  const ruleNameOf = useRuleNames([
+    ...(lists?.rules ?? []),
+    ...(lists?.teamRules ?? []),
+  ]);
+  const label = (rule: ApprovalRuleRow) => {
+    const name = botName(rule.botId);
+    const who =
+      rule.botId === "*"
+        ? "所有员工"
+        : rule.botId.includes("*")
+          ? "部分员工"
+          : name
+            ? `员工 ${name}`
+            : "一位员工";
+    return `「${ruleNameOf(rule)}」（${who}）`;
+  };
+  return (left) => {
+    const rules = [
+      ...left.rules.map(label),
+      ...left.teamRules.map((rule) => `管理员的团队规则${label(rule)}`),
+    ];
+    const said = [
+      rules.length === 0
+        ? null
+        : left.whole
+          ? `${rules.join("、")}也允许同样的事，仍然有效`
+          : `${rules.join("、")}允许的那部分仍然有效`,
+      left.conversations > 0
+        ? `你在 ${left.conversations} 段对话里单独允许过，在那里仍然有效`
+        : null,
+    ].filter(Boolean);
+    return said.length ? `${said.join("；")}。` : null;
+  };
 }
 
 /**

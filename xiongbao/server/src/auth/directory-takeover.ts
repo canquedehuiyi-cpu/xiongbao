@@ -17,11 +17,12 @@
  *
  * Nor does the directory's own entry for an account say whose it is for good. Okta looks for one with the
  * same user name before it adds somebody, deletes none, and gives the one it finds the new person's id.
- * So whoever it stopped under one id comes back under another on the same proof as anybody else.
+ * So whoever it stopped under one id comes back under another on the same proof as anybody else. Whom it
+ * stopped is written down by the database (`directory_stops`), whatever version of this server is running.
  */
 import type { SCIMOptions } from "@better-auth/scim";
 import { deriveSAMLIdentityProviderEntityID } from "@better-auth/sso";
-import type { DBAdapter } from "better-auth";
+import type { BetterAuthPlugin, DBAdapter } from "better-auth";
 import { APIError } from "better-auth/api";
 import { decodeJwt } from "jose";
 import {
@@ -29,16 +30,23 @@ import {
   recordPersonAuditEvent,
   recordPlatformAuditEvent,
 } from "../audit";
+import { removalOf, STOPPED_WITH_ANOTHER } from "./deny-list";
 import type { DirectoryClaims, DirectoryPerson } from "./directory-claims";
-import { isAddress, isEntraIssuer } from "./directory-sign-in";
+import {
+  isAddress,
+  isEntraIssuer,
+  stoppedAsAnother,
+} from "./directory-sign-in";
 
 type ResolveUser = NonNullable<
   NonNullable<SCIMOptions["identity"]>["resolveUser"]
 >;
 type Reads = Pick<DBAdapter, "findOne" | "findMany">;
-type Statements = NonNullable<Parameters<DirectoryClaims["settled"]>[1]>;
+type Writes = Reads & Pick<DBAdapter, "delete">;
+type Statements = NonNullable<Parameters<DirectoryClaims["returns"]>[2]>;
 
 type Account = {
+  id: string;
   userId: string;
   accountId: string;
   issuer: string | null;
@@ -84,9 +92,9 @@ const DECLINED =
   "an administrator found that the account at this address is somebody else's: give this person another address in the directory";
 const HAD_ALREADY = "the directory has this person already, under another id";
 const STOPPED_AS_ANOTHER =
-  "the directory stopped whoever has this account under another id, and now says that the person with this one is active: they stay stopped until an administrator confirms that they are the same person";
+  "whoever has this account was stopped while the directory had them under another id, or none, and it now says that the person with this one is active: they stay stopped until an administrator confirms that they are the same person";
 const STOPPED_WITH_ID =
-  "the directory stopped whoever has this account under an id, and now says they are active without sending one that could be checked: map externalId to the person's id there";
+  "whoever has this account was stopped while the directory had them under an id, and it now says they are active without sending one that could be checked: map externalId to the person's id there";
 
 /** Answered to the directory, which shows it to whoever runs it. */
 const conflict = (detail: string) =>
@@ -168,20 +176,30 @@ function takeoverRecorder(auditStore: AuditStore | undefined) {
   };
 }
 
+/** What is read of these tables in Better Auth's own transactions, which has to be told of them for that. */
+export const DIRECTORY_TABLES = {
+  directoryStop: { fields: { externalId: { type: "string", required: true } } },
+  directoryClaim: {
+    fields: {
+      connectionId: { type: "string", required: true },
+      externalId: { type: "string", required: true },
+      userId: { type: "string", required: true },
+      decision: { type: "string", required: false },
+      notTheirs: { type: "string[]", required: true },
+      lastAskedAt: { type: "date", required: true },
+    },
+  },
+} satisfies BetterAuthPlugin["schema"];
+
 /** What the directory has on file for an account, as the change it is making leaves that. */
 export type DirectoryEntry = {
-  /** Its id for the person, when that is one. */
-  externalId: string | undefined;
   /** Refuses the change when an administrator found that the account is not this person's. */
-  isTheirs(statements: Statements): Promise<void>;
+  isTheirs(): Promise<void>;
   /**
    * Refuses the change unless the person it is about is the one it had stopped. The administrator who
    * said so, when it took one.
    */
-  comesBack(
-    stoppedAs: string | null,
-    statements: Statements,
-  ): Promise<string | undefined>;
+  comesBack(statements: Statements): Promise<string | undefined>;
 };
 
 export function createDirectoryTakeover(options: {
@@ -196,11 +214,14 @@ export function createDirectoryTakeover(options: {
   auditStore: AuditStore | undefined;
 }): {
   resolveUser: ResolveUser;
-  entryOf(userId: string, database: Reads): Promise<DirectoryEntry | undefined>;
+  entryOf(
+    userId: string,
+    database: Writes,
+  ): Promise<DirectoryEntry | undefined>;
   alsoTheirs(
     state: { userId: string; active: boolean },
-    database: Reads,
-  ): Promise<{ userId: string; onFile: DirectoryEntry }[]>;
+    database: Reads & Pick<DBAdapter, "update">,
+  ): Promise<string[]>;
 } {
   const { connectionId, signInProvider, environment, claims } = options;
   const record = takeoverRecorder(options.auditStore);
@@ -271,33 +292,33 @@ export function createDirectoryTakeover(options: {
   /** Accounts the directory's sign-in may have left: whether it did, `theirs` says. */
   const accountsOf = (
     database: Reads,
-    by?: { field: "accountId" | "userId"; value: string },
-    offset = 0,
+    by:
+      | { field: "accountId" | "userId"; value: string }
+      | { field: "id"; operator: "gt"; value: string },
   ) =>
     database.findMany<Account>({
       model: "account",
-      where: [
-        { field: "providerId", value: signInProvider ?? "" },
-        ...(by ? [by] : []),
-      ],
+      where: [{ field: "providerId", value: signInProvider ?? "" }, by],
       sortBy: { field: "id", direction: "asc" },
       limit: PAGE,
-      offset,
     });
 
   /**
-   * The person whose account from the directory's sign-in carries this id. `addresses` are the ones the
-   * directory has for them, or null when it has deleted them and none is left.
+   * Whose accounts from the directory's sign-in carry this id. `addresses` are the ones the directory has
+   * for them, or null when it has deleted them and none is left. It is one person, who can have two here:
+   * a registered Entra whose application was replaced finds nobody's account, and is given another.
    */
-  async function holderOf(
+  async function holdersOf(
     externalId: string,
     addresses: readonly string[] | null,
     database: Reads,
-  ): Promise<string | undefined> {
+  ): Promise<string[]> {
     const sign = await theirs(database);
-    if (!sign) return undefined;
+    if (!sign) return [];
     const among = (accounts: Account[]) =>
-      accounts.find((account) => sign.idIn(account) === externalId)?.userId;
+      accounts
+        .filter((account) => sign.idIn(account) === externalId)
+        .map(({ userId }) => userId);
     if (sign.keptById)
       return among(
         await accountsOf(database, { field: "accountId", value: externalId }),
@@ -307,21 +328,27 @@ export function createDirectoryTakeover(options: {
      * is them. Without one every account is looked at. That is only when somebody is deleted: a full
      * sync of the directory would otherwise read them all once for each person in it.
      */
+    const holders: string[] = [];
     for (const address of addresses ?? []) {
       const person = await at(address, database);
-      const held =
-        person &&
-        among(
-          await accountsOf(database, { field: "userId", value: person.id }),
+      if (person)
+        holders.push(
+          ...among(
+            await accountsOf(database, { field: "userId", value: person.id }),
+          ),
         );
-      if (held) return held;
     }
-    for (let offset = 0; !addresses; offset += PAGE) {
-      const page = await accountsOf(database, undefined, offset);
-      const held = among(page);
-      if (held || page.length < PAGE) return held;
+    let read = addresses ? undefined : "";
+    while (read !== undefined) {
+      const page = await accountsOf(database, {
+        field: "id",
+        operator: "gt",
+        value: read,
+      });
+      holders.push(...among(page));
+      read = page.length < PAGE ? undefined : page.at(-1)?.id;
     }
-    return undefined;
+    return holders;
   }
 
   const rowOf = (userId: string, database: Reads) =>
@@ -335,7 +362,7 @@ export function createDirectoryTakeover(options: {
 
   async function entryOf(
     userId: string,
-    database: Reads,
+    database: Writes,
   ): Promise<DirectoryEntry | undefined> {
     const row = await rowOf(userId, database);
     if (!row) return undefined;
@@ -372,22 +399,47 @@ export function createDirectoryTakeover(options: {
         "An administrator has to confirm that this User is the person who has the account",
       );
     };
+    /** An id it had deleted this account with once: nobody signs in with one that is down as deleted. */
+    const usedAgain = async () => {
+      if (externalId)
+        await database.delete({
+          model: "scimIdentityTombstone",
+          where: [
+            { field: "connectionId", value: connectionId },
+            { field: "externalId", value: externalId },
+            { field: "userId", value: userId },
+          ],
+        });
+    };
     return {
-      externalId,
-      async isTheirs(statements) {
+      async isTheirs() {
         if (!externalId) return;
-        const { notTheirs } = await claims.settled(externalId, statements);
+        const { notTheirs } = await claims.settled(externalId, database);
         if (notTheirs.includes(userId)) refuse(DECLINED);
       },
-      async comesBack(stoppedAs, statements) {
-        if (!stoppedAs || stoppedAs === externalId) return undefined;
+      async comesBack(statements) {
+        if (!(await stoppedAsAnother(userId, database))) {
+          await usedAgain();
+          return undefined;
+        }
         if (!externalId) return refuse(STOPPED_WITH_ID);
         const addresses = [row.primaryEmail, row.userName];
-        if ((await holderOf(externalId, addresses, database)) === userId)
-          return undefined;
-        const answer = await claims.returns(person(), userId, statements);
-        if (typeof answer === "object") return answer.by;
-        return refuse(answer === "unsettled" ? LOOK_AGAIN : STOPPED_AS_ANOTHER);
+        const proven = (
+          await holdersOf(externalId, addresses, database)
+        ).includes(userId);
+        const answer = proven
+          ? undefined
+          : await claims.returns(person(), userId, statements);
+        if (typeof answer === "string")
+          return refuse(
+            answer === "unsettled" ? LOOK_AGAIN : STOPPED_AS_ANOTHER,
+          );
+        await database.delete({
+          model: "directoryStop",
+          where: [{ field: "id", value: userId }],
+        });
+        await usedAgain();
+        return answer?.by;
       },
     };
   }
@@ -434,46 +486,53 @@ export function createDirectoryTakeover(options: {
    *
    * Not an account it has under an id of its own. It speaks for that one by that id. Nor is one stopped
    * by an id somebody no longer uses, while it has them active under another that opens the same
-   * account. And one it had and deleted is not let back in by this: that is for an administrator.
-   * Nor is it one that an administrator found to be somebody else's.
+   * account. And one it had and deleted is not let back in by this: that is for an administrator, and
+   * once they have, it lets in again only whom it stopped since. Nor is it one that an administrator found
+   * to be somebody else's.
    */
   async function alsoTheirs(
     { userId, active }: { userId: string; active: boolean },
-    database: Reads,
-  ): Promise<{ userId: string; onFile: DirectoryEntry }[]> {
+    database: Reads & Pick<DBAdapter, "update">,
+  ): Promise<string[]> {
     const entry = await rowOf(userId, database);
     const known = entry ? [entry] : await deletedEntriesOf(userId, database);
-    const others = new Map<string, DirectoryEntry>();
+    const others = new Set<string>();
     for (const { primaryEmail, userName, ...listed } of known) {
       const externalId = usable(listed.externalId);
       const addresses =
         entry && [primaryEmail, userName].filter((at) => at !== undefined);
-      const holder =
-        externalId && (await holderOf(externalId, addresses, database));
-      if (!holder || holder === userId || (await rowOf(holder, database)))
-        continue;
-      const asItWas = active
-        ? (await deletedEntriesOf(holder, database)).length > 0
-        : await activeByAnotherId(holder, database);
-      if (asItWas) continue;
-      const { notTheirs } = await claims.settled(externalId);
-      if (notTheirs.includes(holder)) continue;
-      // Their sign-in with this id is what found them, so there is nobody to ask.
-      others.set(holder, {
-        externalId,
-        isTheirs: async () => undefined,
-        comesBack: async () => undefined,
-      });
+      if (!externalId) continue;
+      const holders = await holdersOf(externalId, addresses, database);
+      for (const holder of new Set(holders.sort())) {
+        if (holder === userId) continue;
+        // Their row is kept until this is done, so that a change to another of their ids at this moment
+        // waits, and is then judged by what this one has become. Judged side by side, neither sees the other.
+        // Everything that is asked of them below is asked after the wait, for the same reason.
+        await database.update({
+          model: "user",
+          where: [{ field: "id", value: holder }],
+          update: { updatedAt: new Date() },
+        });
+        if (await rowOf(holder, database)) continue;
+        const { notTheirs } = await claims.settled(externalId, database);
+        if (notTheirs.includes(holder)) continue;
+        const asItWas = active
+          ? (await deletedEntriesOf(holder, database)).length > 0 &&
+            (await removalOf(holder, database))?.revokedBy !==
+              STOPPED_WITH_ANOTHER
+          : await activeByAnotherId(holder, database);
+        if (!asItWas) others.add(holder);
+      }
     }
-    return [...others].map(([id, onFile]) => ({ userId: id, onFile }));
+    return [...others];
   }
 
   const resolveUser: ResolveUser = async ({ resource }, { database }) => {
     const { primaryEmail, userName } = resource;
     const externalId = usable(resource.externalId);
-    const signedIn = externalId
-      ? await holderOf(externalId, [primaryEmail, userName], database)
-      : undefined;
+    const [signedIn] = externalId
+      ? await holdersOf(externalId, [primaryEmail, userName], database)
+      : [];
     // Unless an administrator found that this very account is somebody else's.
     const proven =
       externalId && signedIn && (await claims.proves(externalId, signedIn))

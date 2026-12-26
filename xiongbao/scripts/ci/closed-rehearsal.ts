@@ -1495,7 +1495,7 @@ INSERT INTO accounts (id, account_id, provider_id, user_id, issuer) VALUES ('${r
   same(
     "剩下的是最后一位进得来的管理员，不能注销自己",
     [
-      /唯一的管理员/.test((await refusal(stays)) ?? ""),
+      /唯一还能登录的管理员/.test((await refusal(stays)) ?? ""),
       await leave(stays),
       await who(stays.open),
     ],
@@ -1732,7 +1732,7 @@ async function directoryUpgrade() {
   await boot("新");
   const known = () =>
     platform(
-      "SELECT string_agg(directory_id, ',' ORDER BY directory_id) FROM revoked_access;",
+      "SELECT string_agg(external_id, ',' ORDER BY external_id) FROM directory_stops;",
     );
   same(
     "升级时补上了目录停的是谁，两位还是进不来",

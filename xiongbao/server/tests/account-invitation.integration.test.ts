@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { and, eq, sql } from "drizzle-orm";
@@ -11,6 +11,7 @@ import type { DeploymentConfig, SignUpMode } from "../src/config";
 import { createDatabase } from "../src/db/client";
 import {
   auditEvents,
+  enterpriseSettings,
   legalAcceptances,
   phoneTasks,
   revokedAccess,
@@ -48,12 +49,14 @@ import {
   UNINVITED_MESSAGE,
 } from "../src/xiongbao-account/invitee";
 import {
+  ACCOUNT_ONLY_SETTING,
   forgetAccountOnly,
   settleAccountOnly,
 } from "../src/xiongbao-account/only";
 import { createAccountRoutes } from "../src/xiongbao-account/routes";
 import { createAccountService } from "../src/xiongbao-account/service";
 import { createAccountSessions } from "../src/xiongbao-account/session";
+import { configureSignIn } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { bindTestRoleWriter } from "./support/role-writer";
 
@@ -450,6 +453,68 @@ test("发邀请的管理员被移除或不再是管理员，他发出的邀请�
   expect((await invited.enter(id)).at).toBe("/");
 });
 
+test("只留熊宝账号登录时，管理员的熊宝账号停用、整个人停着：他发出的邀请当场不能用，名单上也没有，恢复了也不回来", async () => {
+  const boss = `locked-${suite}`;
+  const viewer = `viewer-${suite}`;
+  const bossAccount = newAccount("老板");
+  await asPlatform(async () => {
+    await database.insert(users).values(
+      [boss, viewer].map((id) => ({
+        id,
+        name: id,
+        email: `${id}@xb-invite.test`,
+      })),
+    );
+    await setRole(database, boss, "admin");
+    await setRole(database, viewer, "admin");
+  });
+  await runAsTenant(boss, () =>
+    database
+      .insert(xiongbaoAccountLinks)
+      .values({ userId: boss, accountId: bossAccount, userName: "老板" }),
+  );
+  const newcomer = newAccount();
+  // 名单是别的管理员在自己那一帧里看的。
+  const listed = async () =>
+    (await runAsTenant(viewer, () => invitationStore.listOpen())).some(
+      ({ account }) => account?.id === newcomer,
+    );
+  const link = aigc.accounts.get(bossAccount);
+  if (!link) throw new Error("no account");
+  configureSignIn({ database, accountOnly: true, initialAdminEmails: [] });
+  try {
+    await invite(newcomer, boss);
+    expect(await listed()).toBe(true);
+
+    link.disabled = true;
+    expect(await invited.service.check(bossAccount)).toBe("closed");
+    expect(await isAccessRevoked(database, boss)).toBe(true);
+    expect(await listed()).toBe(false);
+    expect((await invited.enter(newcomer)).at).toBe("/sign?account=uninvited");
+
+    link.disabled = false;
+    expect(await invited.service.check(bossAccount)).toBe("active");
+    expect(await isAccessRevoked(database, boss)).toBe(false);
+    expect(await listed()).toBe(false);
+    expect((await invited.enter(newcomer)).at).toBe("/sign?account=uninvited");
+    expect(await personOf(newcomer)).toBeUndefined();
+
+    // 回来以后重新发的，照常能用。
+    await invite(newcomer, boss);
+    expect((await invited.enter(newcomer)).at).toBe("/");
+  } finally {
+    configureSignIn({});
+    await asPlatform(async () => {
+      for (const id of [boss, viewer]) {
+        await database
+          .delete(revokedAccess)
+          .where(eq(revokedAccess.email, `${id}@xb-invite.test`));
+        await database.delete(users).where(eq(users.id, id));
+      }
+    });
+  }
+});
+
 test("本人注销以后再用熊宝账号来：说清是注销了，不说成熊宝账号停用；管理员停用的照旧", async () => {
   const id = newAccount();
   await invite(id);
@@ -520,6 +585,16 @@ test("只留熊宝账号登录：公司的单点登录也关上，配置里的�
   expect(await arrive(true, worker, "sso-oidc")).toEqual(refused);
   expect(await arrive(true, worker, "oauth")).toEqual(refused);
   expect(await arrive(true, boss, "sso-oidc")).toBeUndefined();
+
+  // 没受邀的新人也先说这条路关着：要到了邀请，这样登录还是进不来。
+  const newcomer = {
+    user: { email: `newcomer-${suite}@xb-invite.test`, emailVerified: true },
+    source: { method: "oauth", action: "create-user" },
+  } as never;
+  const asked = (only: boolean) =>
+    asPlatform(async () => validate(only)(newcomer, {} as never));
+  expect(await asked(true)).toEqual(refused);
+  expect(await asked(false)).toMatchObject({ error: "signup_closed" });
 });
 
 test("只留熊宝账号登录以后，恢复一个没绑的邮箱用户：重启不会因此放开原来的登录；中途退回时用过原来登录的才算", async () => {
@@ -566,6 +641,148 @@ test("只留熊宝账号登录以后，恢复一个没绑的邮箱用户：重�
   } finally {
     await forgetAccountOnly(database);
     await asPlatform(() => database.delete(users).where(eq(users.id, old)));
+  }
+});
+
+test("只留熊宝账号登录以后，公司目录开通过又删掉的人：恢复他再重启，也不会放开原来的登录", async () => {
+  const gone = `gone-${suite}`;
+  const email = `${gone}@xb-invite.test`;
+  const others = (
+    await asPlatform(() => database.select({ email: users.email }).from(users))
+  ).map((each) => each.email.toLowerCase());
+  const settle = () =>
+    settleAccountOnly({ database, client, initialAdminEmails: others }, true);
+  try {
+    expect((await settle()).only).toBe(true);
+    // 切换以后目录才开通他，他从没登录过；目录删掉他以后，这边不再有他的目录条目，管理员又恢复了他。
+    await asPlatform(() =>
+      database.insert(users).values({
+        id: gone,
+        name: "目录来的",
+        email,
+        createdAt: new Date(Date.now() + 1000),
+      }),
+    );
+    expect(await settle()).toEqual({
+      only: true,
+      blockers: [],
+      shutOut: [gone],
+    });
+  } finally {
+    await forgetAccountOnly(database);
+    await asPlatform(() => database.delete(users).where(eq(users.id, gone)));
+  }
+});
+
+test("只留熊宝账号登录以后，应急登录过的管理员改了邮箱或不再应急：重启不会因此放开原来的登录；退回期间登录过的照旧算", async () => {
+  const email = `emergency-${suite}@xb-invite.test`;
+  const signs = async (only: boolean, action: "sign-up" | "sign-in") => {
+    const { auth } = site("open", { only, admins: [email] });
+    const answer = await asPlatform(() =>
+      auth.handler(
+        new Request(`${APP}/api/auth/${action}/email`, {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: APP },
+          body: JSON.stringify({
+            email,
+            password: "a-long-passphrase-1",
+            name: "应急管理员",
+          }),
+        }),
+      ),
+    );
+    expect(answer.status).toBe(200);
+  };
+  await signs(false, "sign-up");
+  const [{ id: boss } = { id: "" }] = await asPlatform(() =>
+    database.select({ id: users.id }).from(users).where(eq(users.email, email)),
+  );
+  const named = (
+    await asPlatform(() => database.select({ email: users.email }).from(users))
+  ).map((each) => each.email.toLowerCase());
+  const settle = (initialAdminEmails = named) =>
+    settleAccountOnly({ database, client, initialAdminEmails }, true);
+  const out = { only: true, blockers: [], shutOut: [boss] };
+  try {
+    expect((await settle()).only).toBe(true);
+    await Bun.sleep(5);
+    await signs(true, "sign-in");
+    expect(await settle(named.filter((each) => each !== email))).toEqual(out);
+    // 公司目录给他换了邮箱，配置里写的还是原来那个。
+    await asPlatform(() =>
+      database
+        .update(users)
+        .set({ email: `moved-${email}` })
+        .where(eq(users.id, boss)),
+    );
+    expect(await settle()).toEqual(out);
+
+    // 关掉这个功能的那段时间里用原来的登录进来过：不能把他关在外面。
+    await asPlatform(() =>
+      database.update(users).set({ email }).where(eq(users.id, boss)),
+    );
+    await Bun.sleep(5);
+    await signs(false, "sign-in");
+    expect(await settle(named.filter((each) => each !== email))).toEqual({
+      only: false,
+      blockers: [{ userId: boss, reason: "unlinked" }],
+    });
+  } finally {
+    await forgetAccountOnly(database);
+    await asPlatform(() => database.delete(users).where(eq(users.id, boss)));
+  }
+});
+
+test("只留熊宝账号登录时，熊宝账号在桌面端换登录不算应急：这期间真的用原来的登录进来过的人，下次重启照旧认得出", async () => {
+  const only = site("open", { only: true });
+  const { cookies } = await only.enter(newAccount());
+  const post = (path: string, body: unknown, cookie = "") =>
+    asPlatform(() =>
+      only.auth.handler(
+        new Request(`${APP}/api/auth${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: APP, cookie },
+          body: JSON.stringify(body),
+        }),
+      ),
+    );
+  const mark = async () =>
+    (
+      await asPlatform(() =>
+        database
+          .select({ value: enterpriseSettings.value })
+          .from(enterpriseSettings)
+          .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING)),
+      )
+    )[0]?.value;
+  const switched = { switchedAt: "2026-01-01T00:00:00.000Z" };
+  await asPlatform(() =>
+    database
+      .insert(enterpriseSettings)
+      .values({ key: ACCOUNT_ONLY_SETTING, value: switched })
+      .onConflictDoUpdate({
+        target: enterpriseSettings.key,
+        set: { value: switched },
+      }),
+  );
+  try {
+    const verifier = "a".repeat(43);
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const grant = await post(
+      `/electron/transfer-user?client_id=xiongbao-desktop&state=s&code_challenge=${challenge}`,
+      {},
+      cookies.map((each) => each.split(";")[0]).join("; "),
+    );
+    const { electron_authorization_code: token } = await grant.json();
+    const exchanged = await post("/electron/token", {
+      token,
+      state: "s",
+      code_verifier: verifier,
+    });
+    expect(exchanged.status).toBe(200);
+    expect(await mark()).toEqual(switched);
+  } finally {
+    await forgetAccountOnly(database);
   }
 });
 

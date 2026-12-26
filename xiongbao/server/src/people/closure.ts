@@ -18,6 +18,7 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { type AuditStore, recordAuditEvent } from "../audit";
+import { emailDomainAllowed } from "../auth/email-domain";
 import type { AppVariables } from "../auth/guards";
 import { isConfiguredAdmin } from "../auth/roles";
 import type { Database } from "../db/client";
@@ -33,6 +34,7 @@ import {
 } from "../db/schema";
 import { banPerson } from "../tenant/bans";
 import { asPlatform } from "../tenant/context";
+import { ACCOUNT_METHOD, isAccountEmail } from "../xiongbao-account/identity";
 import { SELF_CLOSURE } from "./self-closure";
 import type { PeopleStore } from "./store";
 
@@ -43,7 +45,7 @@ const REFUSALS: Record<ClosureRefusal, string> = {
   configured_admin:
     "你的邮箱写在部署配置的管理员名单（INITIAL_ADMIN_EMAILS）里，不能在这里注销。请先从名单里去掉它。",
   last_admin:
-    "你是这里唯一的管理员。请先在「团队管理 › 成员」里把另一个人设为管理员，再注销。",
+    "你是这里唯一还能登录的管理员。请先在「团队管理 › 成员」里把另一个能登录的人设为管理员，再注销。",
 };
 
 export type ClosureStore = {
@@ -64,6 +66,10 @@ export function createClosureStore(
   verify: (input: { hash: string; password: string }) => Promise<boolean>,
   /** Which ways in are open here, for telling an administrator who can still sign in from one who cannot. */
   ways: {
+    /** The domains an address has to be of, except a 熊宝 account's own; none is no opinion. */
+    allowedEmailDomains?: readonly string[];
+    /** The providers and 熊宝 accounts connected here. Left out, any that somebody once used counts. */
+    providers?: readonly string[];
     /** Let in whatever is closed (`decideSignInMethod`). */
     initialAdminEmails?: readonly string[];
     /** Only 熊宝 accounts may sign in. */
@@ -86,9 +92,11 @@ export function createClosureStore(
   /**
    * An administrator can only go while another one who can still sign in stays. One with no way to sign
    * in is not one: `dev-local-user`, which a deployment that began on one machine still has, is an
-   * administrator with no password and no provider. A 熊宝 account that is not disabled (`linked`) is a way
-   * in, and where it is the only one, a password is not. While the company's own sign-in is required, only
-   * that is, by the rule `sso-required.ts` ends sessions with.
+   * administrator with no password and no provider; so is one whose address is of a domain not let in any
+   * more, or whose provider has been taken out of the configuration. A 熊宝 account that is not disabled
+   * (`linked`) is a way in, and where it is the only one, a password is not. While the company's own
+   * sign-in is required, only that is, by the rule `sso-required.ts` ends sessions with, and the 熊宝
+   * account of somebody who never had another way in (`decideSignInMethod` lets it through).
    */
   const isLastAdmin = async (
     reader: Pick<Database, "select">,
@@ -99,7 +107,9 @@ export function createClosureStore(
       .select({
         id: users.id,
         email: users.email,
-        ownWay: sql<boolean>`exists (select 1 from ${accounts} where ${accounts.userId} = ${users.id})`,
+        methods: sql<string[]>`array(
+          select ${accounts.providerId} from ${accounts} where ${accounts.userId} = ${users.id}
+        )`,
         company: sql<boolean>`exists (
           select 1 from ${accounts}
           join ${ssoProviders} on ${ssoProviders.providerId} = ${accounts.providerId}
@@ -116,14 +126,27 @@ export function createClosureStore(
         eq(revokedAccess.email, sql`lower(${users.email})`),
       )
       .where(isNull(revokedAccess.email));
+    const connected = (method: string) =>
+      ways.providers === undefined || ways.providers.includes(method);
     const signsIn = (admin: (typeof admins)[number]) => {
       if (
-        admin.ownWay &&
+        !isAccountEmail(admin.email) &&
+        !emailDomainAllowed(admin.email, ways.allowedEmailDomains ?? [])
+      )
+        return false;
+      const ownWay =
+        admin.company ||
+        admin.methods.some(
+          (method) => method === "credential" || connected(method),
+        );
+      if (
+        ownWay &&
         isConfiguredAdmin(admin.email, ways.initialAdminEmails ?? [])
       )
         return true;
-      if (sso) return admin.company;
-      return linked.has(admin.id) || (admin.ownWay && !ways.accountOnly);
+      const bear = linked.has(admin.id) && connected(ACCOUNT_METHOD);
+      if (sso) return admin.company || (bear && isAccountEmail(admin.email));
+      return bear || (ownWay && !ways.accountOnly);
     };
     return (
       admins.some((admin) => admin.id === userId) &&

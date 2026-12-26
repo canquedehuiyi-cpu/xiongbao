@@ -17,6 +17,8 @@ import type { DeploymentConfig } from "../config";
 import type { Database } from "../db/client";
 import {
   accounts,
+  directoryClaims,
+  directoryStops,
   revokedAccess,
   scimConnectionBindings,
   scimGroupMembers,
@@ -46,6 +48,7 @@ import {
   isAccountProvisioner,
   isAccountSignIn,
 } from "../xiongbao-account/identity";
+import { noteEmergencySignIn } from "../xiongbao-account/only";
 import {
   ACCOUNT_METHOD,
   accountSignInPlugin,
@@ -56,6 +59,7 @@ import { createDirectoryClaims } from "./directory-claims";
 import { directoryRefusals } from "./directory-refusal";
 import {
   createDirectorySignIn,
+  DIRECTORY_AGAIN_MESSAGE,
   type DirectoryArrival,
   type DirectoryRefusal,
 } from "./directory-sign-in";
@@ -103,7 +107,7 @@ const FORMER_LINK_REFUSAL = {
  * the phone. Such a build is installed on somebody's phone and cannot be changed from here, so its
  * sign-in return stays accepted for good rather than until a release (shared/legacy-names.ts).
  */
-/** How long one uninvited 熊宝 account stays quiet in the audit after a row about it. */
+/** How long one uninvited account stays quiet in the audit after a row about it, where a program may keep asking. */
 const REFUSAL_AGAIN_MS = 3_600_000;
 const NATIVE_APP_ORIGINS = ["xiongbao://", LEGACY_NATIVE_APP_SCHEME];
 
@@ -345,15 +349,15 @@ export function createAuth(
       microsoft: authConfig.microsoft?.tenantId,
     },
   };
-  const directoryClaims = createDirectoryClaims(
+  const claims = createDirectoryClaims(
     database,
     scimStatus(process.env).connectionId,
   );
-  const scimPluginOptions = scimOptions({
+  const scimPlugins = scimOptions({
     ...scimDeps,
-    claims: directoryClaims,
+    claims,
   });
-  const adapterDatabase = scimPluginOptions
+  const adapterDatabase = scimPlugins
     ? withDirectoryChanges(database)
     : database;
   const enterpriseStore = createEnterpriseStore(database);
@@ -471,14 +475,14 @@ export function createAuth(
     });
 
   /** Whose account a sign-in opens when the directory made one, on a deployment that has one. */
-  const directory = scimPluginOptions
+  const directory = scimPlugins
     ? createDirectorySignIn({
         ...scimStatus(process.env),
         companyProviders: [
           ...(authConfig.okta ? ["okta"] : []),
           ...addressVouchingProviders,
         ],
-        claims: directoryClaims,
+        claims,
         onRefused: recordDirectoryRefusal,
       })
     : undefined;
@@ -530,6 +534,8 @@ export function createAuth(
         }),
       );
     }
+    // Arriving twice at once, the other of the two has just put their account on file.
+    if (await internalAdapter.findAccountByKey(key)) return;
     const refusal = await directory.refusal(arrival, adapter);
     if (!refusal) return;
     await refusals?.remember(refusal);
@@ -576,7 +582,7 @@ export function createAuth(
     /*
      * SCIM 2.0 at /api/auth/scim/v2, only when SCIM_BEARER_TOKEN is set. See scim.ts.
      */
-    ...(scimPluginOptions ? [scim(scimPluginOptions)] : []),
+    ...(scimPlugins ? [scim(scimPlugins.options), scimPlugins.catchUp] : []),
     ...(refusals ? [refusals.plugin, denyListTable] : []),
     ...(config.xiongbaoAccount ? [accountSignInPlugin()] : []),
     electron({ clientID: "xiongbao-desktop", codeExpiresIn: 120 }),
@@ -634,6 +640,7 @@ export function createAuth(
     allowedEmailDomains: authConfig.allowedEmailDomains,
     directoryProviders: [...addressVouchingProviders, "okta"],
     vouchingProviders: addressVouchingProviders,
+    directoryConnected: Boolean(scimPlugins),
     invitations,
   });
   /**
@@ -646,12 +653,18 @@ export function createAuth(
   >();
 
   /**
-   * When a 熊宝 account nobody invited was last recorded as refused. The phone service asks again on every
-   * call it makes for that account, and one row an hour says as much as a hundred would.
+   * When an account nobody invited was last recorded as refused, for the two that a program brings: a
+   * 熊宝 account through the phone service, and a Microsoft one through a company app's token. Both ask
+   * again on every call, and one row an hour says as much as a hundred would.
    */
   const refusedAccounts = new Map<string, number>();
-  const refusedLately = ({ method, email }: SignUpArrival): boolean => {
-    if (method !== ACCOUNT_METHOD || !email) return false;
+  const refusedLately = ({
+    method,
+    providerId,
+    email,
+  }: SignUpArrival): boolean => {
+    if (method !== ACCOUNT_METHOD && providerId !== "microsoft") return false;
+    if (!email) return false;
     const last = refusedAccounts.get(email) ?? 0;
     if (Date.now() - last < REFUSAL_AGAIN_MS) return true;
     if (refusedAccounts.size >= 10_000) refusedAccounts.clear();
@@ -784,7 +797,15 @@ export function createAuth(
             return { error: refusal.code, errorDescription: refusal.message };
           }
         }
-        if (source.action === "create-user") {
+        const verdict = await decideSignInMethod({
+          method: source.method,
+          email: typeof user.email === "string" ? user.email : undefined,
+          accountOnly,
+          ssoRequired,
+          initialAdminEmails: authConfig.initialAdminEmails,
+        });
+        // A way in that is closed to everybody is said first: an invitation would not open it.
+        if (source.action === "create-user" && verdict !== "refuse") {
           arrivingOn.delete(context);
           const arrival: SignUpArrival =
             source.method === "email-password"
@@ -810,13 +831,6 @@ export function createAuth(
               arrival,
             });
         }
-        const verdict = await decideSignInMethod({
-          method: source.method,
-          email: typeof user.email === "string" ? user.email : undefined,
-          accountOnly,
-          ssoRequired,
-          initialAdminEmails: authConfig.initialAdminEmails,
-        });
         if (verdict === "allow") return;
         const provider = source.oauth?.providerId ?? source.method;
         if (verdict === "break_glass") {
@@ -848,6 +862,12 @@ export function createAuth(
       },
     },
     baseURL: authConfig.baseUrl,
+    /*
+     * Nothing here takes a sign-in off an account or joins one to it on request. Left open, somebody in
+     * an account that is not theirs could take the owner's off, or their own, by which what they set
+     * up there is told from the owner's when they are put out (`directory-eviction.ts`).
+     */
+    disabledPaths: ["/unlink-account", "/link-social"],
     secret: authConfig.secret,
     trustedOrigins: [
       ...authConfig.trustedOrigins,
@@ -874,6 +894,9 @@ export function createAuth(
           scimIdentityTombstones,
           scimSubjects,
           scimUsers,
+          directoryStops,
+          // Read inside its transactions, as is the deny list below.
+          directoryClaims,
           scimProjectionGrants,
           scimGroups,
           scimGroupMembers,
@@ -881,7 +904,7 @@ export function createAuth(
           removals: revokedAccess,
         },
         // The SCIM plugin needs interactive transactions; nothing else here asked for them.
-        transaction: Boolean(scimPluginOptions),
+        transaction: Boolean(scimPlugins),
       }),
       config.keyEncryptionKey,
     ),
@@ -1247,14 +1270,20 @@ export function createAuth(
               });
             }
 
+            if (directory && (await claims.overtaken(session)))
+              throw new APIError("FORBIDDEN", {
+                message: DIRECTORY_AGAIN_MESSAGE,
+              });
+
+            const by = isAccountSignIn()
+              ? "xiongbao"
+              : await desktopSignIn(database, context);
+            // While only 熊宝 accounts sign in, whoever still comes in another way does so as an
+            // emergency. The desktop app's exchange is as the browser it came from was.
+            if (accountOnly && by !== "xiongbao")
+              await noteEmergencySignIn(database, session.createdAt);
             await stampSignIn(database, session.userId, session.createdAt);
-            await markSession(
-              database,
-              session,
-              isAccountSignIn()
-                ? "xiongbao"
-                : await desktopSignIn(database, context),
-            );
+            await markSession(database, session, by);
 
             /*
              * The configured floor, re-applied on every sign-in. Editing the list has to mean

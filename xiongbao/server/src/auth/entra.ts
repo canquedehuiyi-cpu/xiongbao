@@ -66,7 +66,12 @@ type Minted = { token: string; expiresAt: number; refreshToken?: string };
 /** How often a store of held tokens drops the ones that have expired. */
 const SWEEP_EVERY_MS = 60_000;
 
-type Held = { token: string; expiresAt: number };
+type Held = {
+  token: string;
+  expiresAt: number;
+  /** The Microsoft id it is about, where the key does not say. */
+  oid?: string;
+};
 
 /**
  * Tokens held by key until they expire.
@@ -139,12 +144,18 @@ export function createEntra(options: {
     new URL(`${AUTHORITY}/${tenant}/discovery/v2.0/keys`),
   );
 
-  /** The tokens people's apps sent, by person, kept so their run's calls can be exchanged on them. */
+  /** The last token an app sent of each person, kept so their run's calls can be exchanged on it. */
   const inbound = heldTokens();
-  /** Tokens Entra issued, by person and scope, until shortly before they expire. */
+  /**
+   * Tokens Entra issued, by person, Microsoft id and scope, until shortly before they expire. By id,
+   * because one person can have two: somebody who left and came back opens their one account here with
+   * both. The directory stops an id, and no token of that one is used then.
+   */
   const issued = heldTokens();
-  /** One request to Entra at a time per person and scope, so a burst of calls shares one token. */
+  /** One request to Entra at a time for each of those, so a burst of calls shares one token. */
   const pending = new Map<string, Promise<string>>();
+  const keyOf = (userId: string, oid: string, scope: string) =>
+    `${userId}\n${oid}\n${scope}`;
   /** Tokens verified here and being signed in with right now; see `vouchesForMicrosoftToken`. */
   const vouched = new Set<string>();
 
@@ -198,6 +209,11 @@ export function createEntra(options: {
     );
     return found?.kind === "owned" ? found.user : null;
   }
+
+  const microsoftAccountsOf = async (userId: string) =>
+    (await (await context()).internalAdapter.findAccounts(userId)).filter(
+      (account) => account.providerId === "microsoft",
+    );
 
   async function sessionFrom(headers: Headers): Promise<Session | null> {
     const token = acceptsInbound ? bearerJwt(headers) : null;
@@ -255,8 +271,12 @@ export function createEntra(options: {
 
     let user = await owner(claims);
     if (user) {
-      if (!(await admits(user.email)) || (await stopped(claims.oid, user.id))) {
+      if (!(await admits(user.email))) {
         forget(user.id);
+        return null;
+      }
+      if (await stopped(claims.oid, user.id)) {
+        forget(user.id, claims.oid);
         return null;
       }
     } else {
@@ -300,7 +320,11 @@ export function createEntra(options: {
       if (!user) return null;
     }
 
-    inbound.set(user.id, { token, expiresAt: claims.exp * 1_000 });
+    inbound.set(user.id, {
+      token,
+      expiresAt: claims.exp * 1_000,
+      oid: claims.oid,
+    });
     return {
       user: {
         id: user.id,
@@ -396,14 +420,21 @@ export function createEntra(options: {
     };
   }
 
+  /** What Entra issued under this key, unless it is about to lapse. */
+  function issuedStill(key: string): Held | undefined {
+    const held = issued.get(key);
+    return held && held.expiresAt - REUSE_MARGIN_MS > Date.now()
+      ? held
+      : undefined;
+  }
+
   /** A token from `issued`, or a new one from `mint`, shared by every call that asks meanwhile. */
   async function reused(
     key: string,
     mint: () => Promise<Minted>,
   ): Promise<string> {
-    const held = issued.get(key);
-    if (held && held.expiresAt - REUSE_MARGIN_MS > Date.now())
-      return held.token;
+    const held = issuedStill(key);
+    if (held) return held.token;
     const waiting = pending.get(key);
     if (waiting) return await waiting;
     const minting = mint().then(({ token, expiresAt }) => {
@@ -418,6 +449,14 @@ export function createEntra(options: {
     }
   }
 
+  /** The token this person's app sent, unless it is about to lapse. */
+  function sentBy(userId: string): Held | undefined {
+    const sent = inbound.get(userId);
+    return sent && sent.expiresAt - ASSERTION_MARGIN_MS > Date.now()
+      ? sent
+      : undefined;
+  }
+
   /**
    * A token to XiongBao's own API for this person: what the on-behalf-of exchange takes as its
    * assertion.
@@ -427,16 +466,15 @@ export function createEntra(options: {
    * grant, read and written through Better Auth so the row stays encrypted the way Better Auth wrote
    * it. Entra rotates the refresh token as it goes, and the new one is stored back.
    */
-  async function assertionFor(userId: string): Promise<string> {
-    const sent = inbound.get(userId);
-    if (sent && sent.expiresAt - ASSERTION_MARGIN_MS > Date.now())
-      return sent.token;
+  async function assertionFor(userId: string, oid: string): Promise<string> {
+    const sent = sentBy(userId);
+    if (sent?.oid === oid) return sent.token;
 
-    return await reused(`${userId}\n${microsoft.apiScope}`, async () => {
+    return await reused(keyOf(userId, oid, microsoft.apiScope), async () => {
       const ctx = await context();
-      const account = (await ctx.internalAdapter.findAccounts(userId))
-        .filter((row) => row.providerId === "microsoft" && row.refreshToken)
-        .sort((a, b) => +new Date(b.updatedAt) - +new Date(a.updatedAt))[0];
+      const account = (await microsoftAccountsOf(userId)).find(
+        (row) => row.accountId === oid,
+      );
       if (!account?.refreshToken) {
         throw new EntraTokenRefusedError(
           "no-sign-in",
@@ -462,11 +500,35 @@ export function createEntra(options: {
     });
   }
 
-  /** Every token held for this person: the one their app sent, and every one Entra issued them. */
-  function forget(userId: string): void {
-    inbound.delete(userId);
+  /**
+   * Which of these Microsoft ids of theirs to call the system as: the one their app has just sent a token
+   * of, then one the system's token is here for or on its way, then the one they last signed in with.
+   */
+  function idToCallAs(
+    userId: string,
+    scope: string,
+    accounts: Awaited<ReturnType<typeof microsoftAccountsOf>>,
+  ): string | undefined {
+    const sent = sentBy(userId)?.oid;
+    const latest = accounts.toSorted(
+      (a, b) => +new Date(b.updatedAt) - +new Date(a.updatedAt),
+    );
+    const one =
+      latest.find(({ accountId }) => accountId === sent) ??
+      latest.find(({ accountId }) => {
+        const key = keyOf(userId, accountId, scope);
+        return pending.has(key) || issuedStill(key);
+      }) ??
+      latest.find(({ refreshToken }) => refreshToken);
+    return one?.accountId;
+  }
+
+  /** Every token held for this person, or for one Microsoft id of theirs: sent by an app, or issued. */
+  function forget(userId: string, oid?: string): void {
+    if (!oid || inbound.get(userId)?.oid === oid) inbound.delete(userId);
+    const theirs = oid ? keyOf(userId, oid, "") : `${userId}\n`;
     for (const key of issued.keys())
-      if (key.startsWith(`${userId}\n`)) issued.delete(key);
+      if (key.startsWith(theirs)) issued.delete(key);
   }
 
   async function tokenFor(userId: string, scope: string): Promise<string> {
@@ -482,23 +544,28 @@ export function createEntra(options: {
      */
     const { internalAdapter } = await context();
     const person = await internalAdapter.findUserById(userId);
-    const theirs = (await internalAdapter.findAccounts(userId)).filter(
-      (account) => account.providerId === "microsoft",
-    );
+    const theirs = await microsoftAccountsOf(userId);
     const out = await Promise.all(
       theirs.map((account) => stopped(account.accountId, userId)),
     );
-    // Somebody who came back has two of them here, and only the old one is stopped.
-    const stoppedToo = out.length > 0 && !out.includes(false);
-    if (!person || !(await admits(person.email)) || stoppedToo) {
+    const usable = theirs.filter((_, at) => !out[at]);
+    const allStopped = theirs.length > 0 && usable.length === 0;
+    if (!person || !(await admits(person.email)) || allStopped) {
       forget(userId);
       throw new EntraTokenRefusedError(
         "not-admitted",
         `This person may no longer use ${englishName()}.`,
       );
     }
-    return await reused(`${userId}\n${scope}`, async () => {
-      const assertion = await assertionFor(userId);
+    const oid = idToCallAs(userId, scope, usable);
+    if (!oid) {
+      throw new EntraTokenRefusedError(
+        "no-sign-in",
+        "This person has no Microsoft sign-in stored.",
+      );
+    }
+    return await reused(keyOf(userId, oid, scope), async () => {
+      const assertion = await assertionFor(userId, oid);
       /*
        * At the person's own directory, which the assertion names. On a deployment that names its
        * directory that is the same one; on a multi-tenant one it is the person's, where the system's

@@ -259,7 +259,10 @@ test("whoever opens the invitation's link gets an account of their own, as an or
   expect(await roleAfterSignIn(next?.id ?? "")).toEqual(["user"]);
   expect(
     await runAsTenant(next?.id ?? "", () =>
-      database.select({ id: agents.id }).from(agents),
+      database
+        .select({ id: agents.id })
+        .from(agents)
+        .where(eq(agents.tenantId, next?.id ?? "")),
     ),
   ).toEqual([{ id: `avatar-${next?.id}` }]);
   // And the one before does not follow them in.

@@ -1,6 +1,6 @@
-import { isDevActorEmail } from "../auth/dev-actor-email";
 import { Hono, type MiddlewareHandler } from "hono";
 import type { BotAccessCheck } from "../agents/profile-policy";
+import { isDevActorEmail } from "../auth/dev-actor-email";
 import type { AppVariables } from "../auth/guards";
 import type { ActionActor } from "../computer/gateway";
 import type { SignInService } from "./service";
