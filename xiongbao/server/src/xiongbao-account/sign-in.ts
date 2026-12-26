@@ -470,6 +470,20 @@ export const mayReopen = async (
 };
 
 /**
+ * 断开时替他停下的，他有没有原来的登录来复核。只有熊宝账号这一种登录的人，整个人都停了，恢复后自己打开；替他记成
+ * 要复核，他就再也打不开了。
+ */
+export async function canReview(
+  database: Database,
+  userId: string,
+): Promise<boolean> {
+  return hasOwnSignIn(await emailOf(database, userId));
+}
+
+const hasOwnSignIn = (email: string | undefined): email is string =>
+  Boolean(email) && !isAccountEmail(email);
+
+/**
  * 绑定用户的熊宝账号断开时，把不是凭原来登录安排的活都停下：例行任务、自动任务、长期目标、主动巡检和员工心跳关掉，
  * 看板上派给岗位的卡没人再领，正在跑的流程中止，排着队还没开工的作废，免得恢复以后又补上。配置和历史都留着，停的时间记在
  * `account_paused_at`。重复调用没有副作用：本人用原来的登录恢复的，已经是 `own`。
@@ -494,8 +508,7 @@ export async function pauseAccountWork(
   const { database } = deps;
   const link = await linkOf(database, userId);
   const email = await emailOf(database, userId);
-  // 只有熊宝账号这一种登录的人，整个人都停了，恢复后自己打开；替他记成要复核，他就再也打不开了。
-  if (!link || !email || isAccountEmail(email))
+  if (!link || !hasOwnSignIn(email))
     return {
       routines: 0,
       automations: 0,

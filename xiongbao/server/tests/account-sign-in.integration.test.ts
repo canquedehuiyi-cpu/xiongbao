@@ -43,6 +43,8 @@ import { createProactiveStore } from "../src/proactive/store";
 import { createCardAutonomy } from "../src/tasks/card-autonomy";
 import { createBoardCards } from "../src/tasks/claim";
 import { createDelivery } from "../src/tasks/delivery";
+import { NotNudgeable } from "../src/tasks/nudge-run";
+import { createTaskProjector } from "../src/tasks/projector";
 import { requireOpenGoal } from "../src/responsibilities/paused-goal";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createRoutineRunner } from "../src/routines/runner";
@@ -1675,4 +1677,114 @@ test("领走以后断开、旧程序又把卡放回来：升级回来照样停�
     accountPausedAt: null,
   });
   expect((await claim(who))?.id).toBe(id);
+});
+
+/** 领一张卡到开工，看板任务和交付都是真的，只有起一轮是假的：和真的一样，结束了的任务不给起。 */
+async function claimAndStart(who: Person, whileOpening?: () => Promise<void>) {
+  const rounds: string[] = [];
+  const autonomy = createCardAutonomy({
+    cards: cardStore,
+    board: createTaskProjector(database),
+    delivery: createDelivery(database),
+    rounds: {
+      startNudgeRun: async (_owner: string, taskId: string) => {
+        const [task] = await database
+          .select({ status: tasks.status, tracked: tasks.tracked })
+          .from(tasks)
+          .where(eq(tasks.id, taskId));
+        if (task?.status !== "running" || !task.tracked)
+          throw new NotNudgeable();
+        rounds.push(taskId);
+      },
+    } as never,
+    actorFor: async () => ({ id: who.id }) as never,
+    channels: {
+      direct: async () => {
+        await whileOpening?.();
+        return { id: who.channelId } as never;
+      },
+    },
+    enabled: () => true,
+    maxParallel: () => 1,
+  });
+  const started = await autonomy.claimAndStart(who.id, who.agentId);
+  return { started, rounds };
+}
+
+const cut = async (who: Person) => {
+  await disconnect(who);
+  await pause(who);
+};
+
+test("刚领走就断开的卡，复核恢复后员工再领，真的开工", async () => {
+  const who = await person();
+  await link(who);
+  const { id } = await asRequest(who, await bearSession(who), () =>
+    cardFor("复核后要接着做的"),
+  );
+  expect(await claimAndStart(who, () => cut(who))).toEqual({
+    started: 0,
+    rounds: [],
+  });
+  expect((await cardOf(who, id)).status).toBe("paused");
+  await disconnect(who, false);
+  expect((await resume(who, "board_card", id)).status).toBe(200);
+  const { started, rounds } = await claimAndStart(who);
+  expect({ started, rounds: rounds.length }).toEqual({ started: 1, rounds: 1 });
+  expect((await cardOf(who, id)).taskId).toBe(rounds[0] ?? null);
+});
+
+test("只有熊宝账号的人，刚领走就停用：卡放回去，停用时领不走，恢复后照常开工", async () => {
+  const who = await person();
+  await link(who);
+  await asPlatform(() =>
+    database
+      .update(users)
+      .set({ email: accountEmail(randomUUID()) })
+      .where(eq(users.id, who.id)),
+  );
+  const { id } = await asRequest(who, await bearSession(who), () =>
+    cardFor("只有熊宝账号的"),
+  );
+  expect(await claimAndStart(who, () => cut(who))).toEqual({
+    started: 0,
+    rounds: [],
+  });
+  expect(await cardOf(who, id)).toMatchObject({
+    status: "open",
+    accountPausedAt: null,
+    taskId: null,
+  });
+  expect(await claimAndStart(who)).toEqual({ started: 0, rounds: [] });
+  await disconnect(who, false);
+  expect((await claimAndStart(who)).started).toBe(1);
+});
+
+test("领卡时遇到旧的看板任务：失败的另开一张，还开着的接着用，本人取消的不再开工", async () => {
+  const who = await person();
+  const { id } = await asRequest(who, who.mail, () => cardFor("要重领的"));
+  const putBack = () =>
+    runAsTenant(who.id, () => cardStore.release(id, { clearTask: true }));
+  const first = await claimAndStart(who);
+  // 开出来了、还没记到卡上进程就没了：接着用那一张。
+  await putBack();
+  const again = await claimAndStart(who);
+  expect(again).toEqual(first);
+  const failed = first.rounds[0] ?? "";
+  await runAsTenant(who.id, () =>
+    database
+      .update(tasks)
+      .set({ status: "failed", updatedAt: new Date(Date.now() - 3_600_000) })
+      .where(eq(tasks.id, failed)),
+  );
+  const retried = await claimAndStart(who);
+  expect(retried.started).toBe(1);
+  expect(retried.rounds).not.toEqual([failed]);
+  await createDelivery(database).cancelTask(
+    who.id,
+    retried.rounds[0] ?? "",
+    `user:${who.id}`,
+  );
+  expect(await claimAndStart(who)).toEqual({ started: 0, rounds: [] });
+  expect((await cardOf(who, id)).status).toBe("claimed");
 });

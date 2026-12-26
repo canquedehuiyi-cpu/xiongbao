@@ -16,7 +16,7 @@ import { runAsTenant } from "../tenant/context";
 import { currentSignIn, withWorkSignIn } from "../tenant/sign-in-frame";
 import type { QuietUntil } from "../user-preferences";
 import type { Delivery } from "./delivery";
-import type { NudgeRuns } from "./nudge-run";
+import { NotNudgeable, type NudgeRuns } from "./nudge-run";
 import {
   type BoardCard,
   type BoardCardsStore,
@@ -75,6 +75,8 @@ export function createCardAutonomy(deps: {
         triggerSource: "board_claim",
         channelRef: channel.id,
         runRef: `board-card:${card.id}`,
+        // 放回来又被领走的卡：上次那张看板卡取消了或失败了，就另开一张，不然没法开工。
+        renewEnded: true,
       });
     } catch (error) {
       // 没有开出看板卡（比如本月额度用完）：什么都没发生过，放回去。
@@ -122,6 +124,8 @@ export function createCardAutonomy(deps: {
         cardId: card.id,
         reason: error instanceof Error ? error.name : "UnknownError",
       });
+      // 看板卡刚被本人取消：不算开工，也不放回去重领，那是人的决定。
+      if (error instanceof NotNudgeable) return false;
     }
     return true;
   }
