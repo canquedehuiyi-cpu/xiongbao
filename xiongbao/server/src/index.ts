@@ -1109,6 +1109,7 @@ await startupLifecycle.run(async (startup) => {
     sessions: createAcpSessionHints(),
     context: createAcpContextLoader(database),
     onlineElsewhere: deviceOnlineElsewhere,
+    accessHeldSince: (personId, at) => accessHeldSince(database, personId, at),
   });
   /*
    * Who holds the wheel of a coworker's browser on one of those machines. The gateway asks it before
@@ -1408,7 +1409,8 @@ await startupLifecycle.run(async (startup) => {
         }),
       );
     config.xiongbaoAccount = { ...config.xiongbaoAccount, only };
-  } else await forgetAccountOnly(database);
+  } else
+    await forgetAccountOnly(database, config.auth?.initialAdminEmails ?? []);
   const betterAuth =
     !organizationAuth && config.auth
       ? createAuth(

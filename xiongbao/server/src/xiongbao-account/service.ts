@@ -13,7 +13,7 @@ import {
   restoreTenant,
   suspendTenant,
 } from "../platform/store";
-import { isAccessRevoked } from "../tenant/access";
+import { endEarlierAccess, isAccessRevoked } from "../tenant/access";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import {
   type AccountClient,
@@ -260,11 +260,9 @@ export function createAccountService(deps: {
     if (link?.disabled && link.checkedAt > asked)
       throw new AccountRefusedError("disabled");
     const userId = link?.userId ?? (await userFor(account));
-    if (link?.disabled) {
-      const restored = await restoreTenant(database, userId, ACCOUNT_REVOKER);
-      // 管理员或者公司目录也停着他的，人还没回来。
-      if (!restored?.heldBy) await audit("platform.tenant_restored", userId);
-    }
+    // 停用前发出去的，在记下「正常」以前作废。只留了熊宝账号登录时，绑着它的人也是整个停着，停用名单里却没有他，
+    // 记下「正常」就放回来了。
+    if (link?.disabled) await endEarlierAccess(database, userId);
     await syncPlan(userId, account.id);
     const marked = await mark(
       userId,
@@ -274,19 +272,17 @@ export function createAccountService(deps: {
         lte(xiongbaoAccountLinks.checkedAt, asked),
       ),
     );
-    if (!marked) {
-      // 更晚问的答「停用」。它来的时候人还停着，就没再停一次，可上面那一下刚把人放开：停回去。
-      if (!(await isAccessRevoked(database, userId)))
-        await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
-      throw new AccountRefusedError("disabled");
-    }
-    // 核对和停用撞在一起时，可能标记是好的、人却还停着。账号既然正常，因它而停的都解开。
-    await restoreTenant(database, userId, ACCOUNT_REVOKER);
+    if (!marked) throw new AccountRefusedError("disabled");
+    // 记下「正常」以后才放人：更晚问的答「停用」时上面就拒绝了，人一直停着。中途断了，下次核对再放。
+    const back = await restoreTenant(database, userId, ACCOUNT_REVOKER);
     // 刚才这一下也可能解开了同时进行的停用：已经记下停用的，停回去；还没记下的，那边记完会自己补停。
     if ((await linkOf(account.id))?.disabled) {
       await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
       throw new AccountRefusedError("disabled");
     }
+    // 管理员或者公司目录也停着他的，人还没回来。
+    if (back?.lifted && !back.heldBy)
+      await audit("platform.tenant_restored", userId);
     // 管理员在本站停用的人，账号正常也不放行。
     if (await isAccessRevoked(database, userId))
       throw new AccountRefusedError("disabled");

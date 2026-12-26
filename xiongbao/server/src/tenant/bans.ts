@@ -20,6 +20,7 @@ import {
   xiongbaoAccountLinks,
 } from "../db/schema";
 import { accountEmail } from "../xiongbao-account/identity";
+import { lockedOutByAccount } from "../xiongbao-account/sign-in";
 import { endEarlierAccess } from "./access";
 import { runAsTenant } from "./context";
 
@@ -194,6 +195,18 @@ export async function liftBan(
       return null;
     };
 
+    /**
+     * With only the 熊宝 sign-in left here, a disabled account keeps out whoever bound it too. Not written
+     * on the deny-list (they are back the day the deployment has their own sign-in again), but said.
+     */
+    const lockedOut = async (): Promise<OutsideSide | null> => {
+      const [out] = await database
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.id, userId), lockedOutByAccount()));
+      return out ? "account" : null;
+    };
+
     /** The side this one's ban was written over to, once it was. */
     let handed: OutsideSide | null = null;
     for (;;) {
@@ -235,7 +248,7 @@ export async function liftBan(
       // because there was one.
       const since = await others();
       if (since) await recordBan(list, user.email, REVOKERS[since]);
-      return { lifted: true, heldBy: since };
+      return { lifted: true, heldBy: since ?? (await lockedOut()) };
     }
   });
 }

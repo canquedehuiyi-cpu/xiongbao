@@ -5,7 +5,9 @@ import {
   exists,
   inArray,
   isNull,
+  notInArray,
   or,
+  type SQL,
   sql,
 } from "drizzle-orm";
 import { HEARTBEAT_KEY } from "../../../shared/heartbeat";
@@ -38,7 +40,7 @@ import {
   withSignInFrame,
   withWorkSignIn,
 } from "../tenant/sign-in-frame";
-import { isAccountEmail } from "./identity";
+import { accountEmail, isAccountEmail } from "./identity";
 
 /**
  * 一件活是凭哪种登录安排的（0015）。
@@ -105,6 +107,25 @@ export async function ownAlsoEnds(userId: string): Promise<boolean> {
   const email = await emailOf(state.database, userId);
   return email === undefined || ownEndsFor(email);
 }
+
+/**
+ * {@link ownAlsoEnds} 的人此刻是不是断开着：两头都进不来，就是整个人停着。用在查 `users` 的语句里，问的是那一行的人。
+ * 只有熊宝账号的人不在内，他记在停用名单里（`tenant/bans.ts`）。
+ */
+export const lockedOutByAccount = (): SQL => {
+  if (state.accountOnly !== true) return sql`false`;
+  const address = sql`lower(${users.email})`;
+  const admins = (state.initialAdminEmails ?? []).map((email) =>
+    email.trim().toLowerCase(),
+  );
+  return sql`(
+    ${address} not like ${accountEmail("%")} and ${notInArray(address, admins)}
+    and exists (
+      select 1 from ${xiongbaoAccountLinks}
+      where ${xiongbaoAccountLinks.userId} = ${users.id} and ${xiongbaoAccountLinks.disabled}
+    )
+  )`;
+};
 
 const known = (value: string | null | undefined): SignedInWith | null =>
   value === "own" || value === "xiongbao" || value === "unknown" ? value : null;

@@ -3,8 +3,10 @@ import {
   type AnyColumn,
   and,
   eq,
+  isNotNull,
   isNull,
   like,
+  or,
   type SQL,
   sql,
 } from "drizzle-orm";
@@ -21,10 +23,12 @@ import {
   users,
   verifications,
 } from "../db/schema";
+import { lockedOutByAccount } from "../xiongbao-account/sign-in";
 import { runAsTenant } from "./context";
 
 /**
- * Whether an administrator has taken this person's access away.
+ * Whether this person's whole access has been taken away: they are on the deny-list, or their disabled
+ * 熊宝 account was the only way in this deployment leaves them (`lockedOutByAccount`).
  *
  * Spec J5 says a ban does more than sign them out: it freezes the workspace's task queue and its
  * runner connections. The ban itself already existed — `revoked_access`, written by the platform
@@ -47,13 +51,18 @@ export async function isAccessRevoked(
   if (!userId) return false;
   const rows = await runAsTenant("platform", () =>
     database
-      .select({ email: revokedAccess.email })
+      .select({ id: users.id })
       .from(users)
-      .innerJoin(
+      .leftJoin(
         revokedAccess,
         eq(revokedAccess.email, sql`lower(${users.email})`),
       )
-      .where(eq(users.id, userId))
+      .where(
+        and(
+          eq(users.id, userId),
+          or(isNotNull(revokedAccess.email), lockedOutByAccount()),
+        ),
+      )
       .limit(1),
   );
   return rows.length > 0;
@@ -68,8 +77,9 @@ export async function isAccessRevoked(
 export const accessNotRevoked = (userId: AnyColumn): SQL =>
   sql`not exists (
     select 1 from ${users}
-    inner join ${revokedAccess} on ${revokedAccess.email} = lower(${users.email})
+    left join ${revokedAccess} on ${revokedAccess.email} = lower(${users.email})
     where ${users.id} = ${userId}
+      and (${revokedAccess.email} is not null or ${lockedOutByAccount()})
   )`;
 
 /*
@@ -109,7 +119,15 @@ export async function endEarlierAccess(
   database: Database,
   userId: string,
 ): Promise<void> {
-  if (!(await isAccessRevoked(database, userId))) return;
+  if (await isAccessRevoked(database, userId))
+    await endHandedOut(database, userId);
+}
+
+/** The same without asking, for a caller who knows they were out and the deployment no longer does. */
+export async function endHandedOut(
+  database: Database,
+  userId: string,
+): Promise<void> {
   await runAsTenant("platform", () =>
     database.transaction(async (transaction) => {
       // Deleted by the ban too; one written at the same instant, by a sign-in it raced, was not.

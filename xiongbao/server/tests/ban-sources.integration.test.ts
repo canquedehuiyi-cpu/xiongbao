@@ -1,6 +1,13 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  test,
+} from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { createApp } from "../src/app";
 import { createAuditStore } from "../src/audit";
@@ -12,6 +19,7 @@ import { type DeploymentConfig, loadConfig } from "../src/config";
 import { createDatabase, type Database } from "../src/db/client";
 import {
   auditEvents,
+  enterpriseSettings,
   registeredDevices,
   revokedAccess,
   scimUsers,
@@ -21,10 +29,24 @@ import {
 import { createDeviceStore } from "../src/devices/store";
 import { createPeopleStore } from "../src/people/store";
 import { createPlatformRoutes } from "../src/platform/routes";
-import { isAccessRevoked } from "../src/tenant/access";
+import { sealConnectState } from "../src/plugins/oauth";
+import {
+  accessHeldSince,
+  accessNotRevoked,
+  isAccessRevoked,
+} from "../src/tenant/access";
+import { recordBan } from "../src/tenant/bans";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
-import type { AccountClient } from "../src/xiongbao-account/client";
+import {
+  type AccountClient,
+  AccountRefusedError,
+} from "../src/xiongbao-account/client";
+import {
+  ACCOUNT_ONLY_SETTING,
+  forgetAccountOnly,
+} from "../src/xiongbao-account/only";
 import { createAccountService } from "../src/xiongbao-account/service";
+import { configureSignIn } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { testEnvironment } from "./support/environment";
 import { bindTestRoleWriter } from "./support/role-writer";
@@ -45,13 +67,21 @@ const answer = async (id: string) => ({
   userName: "熊宝用户",
   disabled: aigc.get(id) ?? true,
 });
+/** 问会员档位的那一刻，别处发生的事。答 `true` 是说档位在那以前就答了。 */
+let asked: (() => Promise<boolean>) | undefined;
 const service = createAccountService({
   database,
   client: {
     exchange: answer,
     user: answer,
-    entitlement: async () => ({ plan: "free", expiresAt: null }),
+    // 和 AIGC 一样，停着的账号问不出档位。
+    entitlement: async (id: string) => {
+      const answered = await asked?.();
+      if (aigc.get(id) && !answered) throw new AccountRefusedError("disabled");
+      return { plan: "free", expiresAt: null };
+    },
   } as unknown as AccountClient,
+  plans: new Map([["vip", "pro"]]),
   createUser: async ({ email, name }) => {
     const id = randomUUID();
     await database.insert(users).values({ id, email, name });
@@ -76,14 +106,35 @@ const signedIn = {
   },
 } as never;
 const people = createPeopleStore(database, [], async () => ({ retired: 0 }));
+const environment = testEnvironment({
+  XIONGBAO_PUBLIC_URL: "https://work.example",
+});
+/** 接上了的应用。 */
+const connected: string[] = [];
+const plugins = {
+  serverAddress: async () => undefined,
+  oauthClientFor: async () => ({ clientId: "dyn-1", clientSecret: "" }),
+  oauthOutboundFor: async () => ({}),
+  recordConnection: async ({ userId }: { userId: string }) => {
+    connected.push(userId);
+  },
+  discoverToolsOnConnect: async () => null,
+};
 const app = createApp(
-  loadConfig(testEnvironment()),
+  loadConfig(environment),
   signedIn,
   roles,
   ...(Array.from({ length: 9 }) as never[]),
   auditStore as never,
-  ...(Array.from({ length: 4 }) as never[]),
+  undefined,
+  plugins as never,
+  ...(Array.from({ length: 2 }) as never[]),
   people as never,
+  ...(Array.from({ length: 15 }) as never[]),
+  {
+    accessHeldSince: (personId: string, at: number) =>
+      accessHeldSince(database, personId, at),
+  } as never,
 );
 const platform = new Hono().route(
   "/api/platform",
@@ -145,7 +196,12 @@ const eventsOf = (userId: string) =>
       await database
         .select({ type: auditEvents.eventType, payload: auditEvents.payload })
         .from(auditEvents)
-        .where(eq(auditEvents.targetId, userId))
+        .where(
+          and(
+            eq(auditEvents.targetId, userId),
+            ne(auditEvents.eventType, "plan.changed"),
+          ),
+        )
         .orderBy(auditEvents.createdAt)
     ).map(({ type, payload }) => ({
       type,
@@ -159,6 +215,10 @@ async function bearPerson() {
   aigc.set(accountId, false);
   const id = await service.enter(accountId);
   made.push(id);
+  return { accountId, id, connects: await computerOf(id) };
+}
+/** 他配对过的一台电脑，答它现在连不连得上。 */
+async function computerOf(id: string) {
   const token = `obot_dev_${randomUUID()}`;
   await runAsTenant(id, () =>
     database.insert(registeredDevices).values({
@@ -168,9 +228,8 @@ async function bearPerson() {
       tokenHash: createHash("sha256").update(token).digest("hex"),
     }),
   );
-  const connects = async () =>
+  return async () =>
     (await createDeviceStore(database).deviceForToken(token)) !== null;
-  return { accountId, id, connects };
 }
 async function mailPerson(name: string) {
   const id = `${name}-${suite}`;
@@ -274,7 +333,6 @@ async function inDirectory(userId: string, active: boolean) {
 async function meanwhile<T>(
   other: (transaction: Database) => Promise<unknown>,
   act: () => Promise<T>,
-  beforeCommit?: () => Promise<unknown>,
 ): Promise<T> {
   const holding = Promise.withResolvers<void>();
   const waiting = Promise.withResolvers<void>();
@@ -298,7 +356,6 @@ async function meanwhile<T>(
     );
     blocked = rows.length > 0;
   }
-  await beforeCommit?.();
   waiting.resolve();
   await committed;
   return acting.finally(() => elsewhere.$client.close());
@@ -531,28 +588,95 @@ test("目录启用了、熊宝还停着：审计不写「重新添加」", async
   expect(await banned(id)).toBe(true);
 });
 
-test("迟到的「正常」正在放人，又来一个「停用」：最后停着", async () => {
+for (const [when, answered] of [
+  ["还没答", false],
+  ["已经答了", true],
+] as const)
+  test(`先问的「正常」还没办完，后问的答「停用」（那时会员档位${when}）：最后停着，审计也是`, async () => {
+    const { accountId, id, connects } = await bearPerson();
+    await account(accountId, true);
+    aigc.set(accountId, false);
+    asked = async () => {
+      asked = undefined;
+      aigc.set(accountId, true);
+      await service.check(accountId);
+      return answered;
+    };
+    await service.check(accountId).catch(() => undefined);
+    expect(await banned(id)).toBe(true);
+    expect(await connects()).toBe(false);
+    expect((await eventsOf(id)).at(-1)?.type).toBe("platform.tenant_suspended");
+  });
+
+test("熊宝和目录前后脚启用：人回来，审计写得出是哪一次", async () => {
   const { accountId, id } = await bearPerson();
   await account(accountId, true);
-  aigc.set(accountId, false);
-  await meanwhile(
-    (transaction) =>
-      transaction
-        .select()
-        .from(revokedAccess)
-        .where(
-          sql`${revokedAccess.email} = (select lower(email) from users where id = ${id})`,
-        )
-        .for("update"),
-    // 先问的答「正常」，卡在放人那一步。
-    () => service.check(accountId).catch(() => undefined),
-    // 后问的答「停用」，这时人还停着。
-    async () => {
-      aigc.set(accountId, true);
-      await service.check(accountId).catch(() => undefined);
-    },
+  await inDirectory(id, false);
+  // 熊宝那边先问到「正常」，正在问会员档位；目录这时启用了他。
+  asked = async () => {
+    asked = undefined;
+    await inDirectory(id, true);
+    return false;
+  };
+  await account(accountId, false);
+  expect(await banned(id)).toBe(false);
+  expect((await eventsOf(id)).at(-1)?.type).toBe("platform.tenant_restored");
+});
+
+test("停用前走到一半的「连接应用」：停用时和恢复以后都接不上，恢复后新开始的接得上", async () => {
+  const id = await mailPerson("consent");
+  const consent = () =>
+    sealConnectState(
+      { userId: id, serverId: "notion", verifier: "v".repeat(43) },
+      environment.KEY_ENCRYPTION_KEY ?? "",
+    );
+  /** 本人在厂商那边点了同意，厂商把他送回来。 */
+  const comesBack = async (state: string) => {
+    const fetched = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      Response.json({ refresh_token: "rt", scope: "read" })) as never;
+    try {
+      const query = new URLSearchParams({ code: "c", state });
+      await app.request(`http://x.test/api/plugins/oauth/callback?${query}`);
+    } finally {
+      globalThis.fetch = fetched;
+    }
+    return connected.includes(id);
+  };
+  const before = await consent();
+  await operator(id, "suspend");
+  expect(await comesBack(before)).toBe(false);
+  await operator(id, "restore");
+  expect(await comesBack(before)).toBe(false);
+  await Bun.sleep(2);
+  expect(await comesBack(await consent())).toBe(true);
+});
+
+test("本人注销的，熊宝或者目录那边恢复都不解除，哪怕是停着的时候注销的", async () => {
+  // `people/closure.ts` 的记号。这里不认识它，不认识的都算本站记的。
+  const CLOSED = "self-closure";
+  const { accountId, id } = await bearPerson();
+  await inDirectory(id, true);
+  await account(accountId, true);
+  await inDirectory(id, false);
+  const [user] = await asPlatform(() =>
+    database.select({ email: users.email }).from(users).where(eq(users.id, id)),
   );
+  const email = user?.email ?? "";
+  expect(await asPlatform(() => recordBan(database, email, CLOSED))).toBe(true);
+  await account(accountId, false);
+  await inDirectory(id, true);
   expect(await banned(id)).toBe(true);
+  // 之后别处再停、再恢复，也盖不掉。
+  await account(accountId, true);
+  await account(accountId, false);
+  const [row] = await asPlatform(() =>
+    database
+      .select({ by: revokedAccess.revokedBy })
+      .from(revokedAccess)
+      .where(eq(revokedAccess.email, email)),
+  );
+  expect(row?.by).toBe(CLOSED);
 });
 
 test("以前的版本里管理员把熊宝停着的人放开过：下次核对补停", async () => {
@@ -571,6 +695,129 @@ test("以前的版本里管理员把熊宝停着的人放开过：下次核对�
   await service.check(accountId);
   expect(await banned(id)).toBe(true);
   expect(await connects()).toBe(false);
+});
+
+describe("只留熊宝账号登录", () => {
+  /** 绑着熊宝账号的老用户，和他的电脑。绑定、断开时只改对应，不停人（`closeBound`）。 */
+  async function boundPerson(name: string) {
+    const id = await mailPerson(name);
+    const accountId = randomUUID();
+    aigc.set(accountId, false);
+    await runAsTenant(id, () =>
+      database.insert(xiongbaoAccountLinks).values({
+        tenantId: id,
+        userId: id,
+        accountId,
+        userName: "熊宝",
+      }),
+    );
+    const cut = async () => {
+      aigc.set(accountId, true);
+      await runAsTenant(id, () =>
+        database
+          .update(xiongbaoAccountLinks)
+          .set({ disabled: true })
+          .where(eq(xiongbaoAccountLinks.userId, id)),
+      );
+    };
+    return { id, accountId, cut, connects: await computerOf(id) };
+  }
+  const only = (accountOnly: boolean, initialAdminEmails: string[] = []) =>
+    configureSignIn({ database, accountOnly, initialAdminEmails });
+  afterEach(() => configureSignIn({}));
+
+  test("绑着的账号停用，这个人就整个停着；启用以后，停用前发的不能接着用", async () => {
+    const { id, accountId, cut, connects } = await boundPerson("only");
+    const before = Date.now();
+    await Bun.sleep(2);
+    const held = () => accessHeldSince(database, id, before);
+    const spends = async () =>
+      (
+        await asPlatform(() =>
+          database
+            .select({ id: registeredDevices.tenantId })
+            .from(registeredDevices)
+            .where(
+              and(
+                eq(registeredDevices.tenantId, id),
+                accessNotRevoked(registeredDevices.tenantId),
+              ),
+            ),
+        )
+      ).length > 0;
+
+    // 平常只断开熊宝这条路：邮箱还进得来，人没停。
+    await cut();
+    expect(await banned(id)).toBe(false);
+    expect(await held()).toBe(true);
+    expect(await connects()).toBe(true);
+
+    only(true);
+    expect(await banned(id)).toBe(true);
+    expect(await spends()).toBe(false);
+    expect(await held()).toBe(false);
+    expect(await connects()).toBe(false);
+
+    await account(accountId, false);
+    expect(await banned(id)).toBe(false);
+    expect(await spends()).toBe(true);
+    expect(await connects()).toBe(true);
+    expect(await held()).toBe(false);
+    await Bun.sleep(2);
+    expect(await accessHeldSince(database, id, Date.now())).toBe(true);
+  });
+
+  test("管理员恢复一位熊宝也停着的老用户：本站这边解除了，人还没回来，审计写明", async () => {
+    const { id, cut } = await boundPerson("only-both");
+    only(true);
+    await cut();
+    await access(id, true);
+    expect(await access(id, false)).toMatchObject({ revoked: false });
+    expect(await banned(id)).toBe(true);
+    expect((await eventsOf(id)).at(-1)).toMatchObject({
+      type: "person.access_restored",
+      stillHeldBy: "account",
+    });
+  });
+
+  test("还能用原来的登录应急的管理员，不算停着", async () => {
+    const { id, cut } = await boundPerson("boss");
+    await cut();
+    only(true, [`${id}@ACME.test`]);
+    expect(await banned(id)).toBe(false);
+  });
+
+  test("关掉这个设置，原来的登录又能进来：停用前发的一样不能接着用，别人的不动", async () => {
+    const out = await boundPerson("only-off");
+    const boss = await boundPerson("only-off-boss");
+    const fine = await boundPerson("only-off-fine");
+    const before = Date.now();
+    await Bun.sleep(2);
+    await asPlatform(() =>
+      database
+        .insert(enterpriseSettings)
+        .values({ key: ACCOUNT_ONLY_SETTING, value: {} })
+        .onConflictDoNothing(),
+    );
+    await out.cut();
+    await boss.cut();
+    const switchedOff = () =>
+      forgetAccountOnly(database, [`${boss.id}@acme.test`]);
+    await switchedOff();
+    const held = ({ id }: { id: string }) =>
+      accessHeldSince(database, id, before);
+    expect(await Promise.all([out, boss, fine].map(held))).toEqual([
+      false,
+      true,
+      true,
+    ]);
+    // 每次启动都走这里：没有切换过的，什么都不动。
+    await Bun.sleep(2);
+    const since = Date.now();
+    await Bun.sleep(2);
+    await switchedOff();
+    expect(await accessHeldSince(database, out.id, since)).toBe(true);
+  });
 });
 
 test("有自己邮箱的老用户，绑着的熊宝账号停用不算整个人停用：管理员恢复就回来", async () => {

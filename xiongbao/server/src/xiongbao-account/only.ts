@@ -7,6 +7,7 @@ import {
   users,
   xiongbaoAccountLinks,
 } from "../db/schema";
+import { endHandedOut } from "../tenant/access";
 import { asPlatform } from "../tenant/context";
 import {
   type AccountClient,
@@ -119,13 +120,38 @@ export async function accountOnlyBlockers(
   return blockers;
 }
 
-/** 当作没有切换过。没有配熊宝账号的部署，启动时也清一次。 */
-export async function forgetAccountOnly(database: Database): Promise<void> {
-  await asPlatform(() =>
-    database
-      .delete(enterpriseSettings)
-      .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING)),
-  );
+/**
+ * 当作没有切换过。没有配熊宝账号的部署，启动时也清一次。
+ *
+ * 切换着的时候熊宝账号停着的人，原来的登录一开就又进得来了：停用前发出去的先作废，和解除停用一样。
+ */
+export async function forgetAccountOnly(
+  database: Database,
+  initialAdminEmails: readonly string[] = [],
+): Promise<void> {
+  await asPlatform(async () => {
+    const setting = eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING);
+    const [switched] = await database
+      .select({ one: sql`1` })
+      .from(enterpriseSettings)
+      .where(setting);
+    if (!switched) return;
+    const out = await database
+      .select({ userId: users.id, email: users.email })
+      .from(users)
+      .innerJoin(
+        xiongbaoAccountLinks,
+        eq(xiongbaoAccountLinks.userId, users.id),
+      )
+      .where(eq(xiongbaoAccountLinks.disabled, true));
+    for (const { userId, email } of out)
+      if (
+        !isAccountEmail(email) &&
+        !isConfiguredAdmin(email, initialAdminEmails)
+      )
+        await endHandedOut(database, userId);
+    await database.delete(enterpriseSettings).where(setting);
+  });
 }
 
 /** 启动时问一次：这次能不能只留熊宝账号登录。`requested` 是部署设的。 */
@@ -135,13 +161,13 @@ export async function settleAccountOnly(
 ): Promise<{ only: boolean; blockers: AccountOnlyBlocker[] }> {
   const { database } = deps;
   if (!requested) {
-    await forgetAccountOnly(database);
+    await forgetAccountOnly(database, deps.initialAdminEmails);
     return { only: false, blockers: [] };
   }
   // 有没绑的人就一定不切换，不用再等 AIGC 答别的人。
   const unlinked = unlinkedOf(await affectedPeople(deps));
   if (unlinked.length > 0) {
-    await forgetAccountOnly(database);
+    await forgetAccountOnly(database, deps.initialAdminEmails);
     return { only: false, blockers: unlinked };
   }
   const [switched] = await asPlatform(() =>

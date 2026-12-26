@@ -2585,10 +2585,11 @@ export function createApp(
            * than assuming yes. It also cannot remove anybody, which is exactly why guessing here
            * would be a hole nothing else closes.
            */
-          personHasAccess: async (userId) => {
+          personHasAccess: async (userId, since) => {
             if (!peopleStore) return false;
             const person = await peopleStore.find(userId);
-            return person !== undefined && !person.revoked;
+            if (!person || person.revoked) return false;
+            return (await coworker?.accessHeldSince?.(userId, since)) ?? true;
           },
           // The deployment-wide fallback a Bot may present, as a yes or no. The secret itself stays
           // in config and is checked in `/api/agent-tools/call`; the surface only needs to know

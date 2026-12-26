@@ -16,6 +16,7 @@ import {
   usageCounters,
   users,
   verifications,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import {
   databaseTokenCallSink,
@@ -25,6 +26,9 @@ import { createPeopleStore } from "../src/people/store";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { billingPeriod, createQuotaService } from "../src/quota/limits";
 import { runAsTenant } from "../src/tenant/context";
+import type { AccountClient } from "../src/xiongbao-account/client";
+import { createAccountService } from "../src/xiongbao-account/service";
+import { configureSignIn } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /*
@@ -368,6 +372,27 @@ describe("the model proxy against the real tables", () => {
         { userId: tenantA, active },
       ),
     );
+  const accounts = createAccountService({
+    database,
+    client: {
+      user: async (id: string) => ({ id, userName: "熊宝", disabled: false }),
+    } as unknown as AccountClient,
+    createUser: async () => tenantA,
+  });
+  const disabledAccount = async () => {
+    configureSignIn({ database, accountOnly: true });
+    await runAsTenant(tenantA, () =>
+      database.insert(xiongbaoAccountLinks).values({
+        tenantId: tenantA,
+        userId: tenantA,
+        accountId: tenantA,
+        userName: "熊宝",
+        disabled: true,
+        // Before the account is asked about again.
+        checkedAt: new Date(Date.now() - 1_000),
+      }),
+    );
+  };
   const routes = [
     {
       name: "an operator's suspension",
@@ -383,6 +408,15 @@ describe("the model proxy against the real tables", () => {
       name: "the directory's deactivation",
       take: () => directory(false),
       give: () => directory(true),
+    },
+    {
+      // Where only 熊宝 accounts sign in, the one they bound is their only way in.
+      name: "a disabled 熊宝 account, where nothing else signs in,",
+      take: disabledAccount,
+      give: async () => {
+        await accounts.check(tenantA);
+        configureSignIn({});
+      },
     },
   ];
 
