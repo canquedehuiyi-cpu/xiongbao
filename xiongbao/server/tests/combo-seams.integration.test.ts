@@ -317,13 +317,9 @@ test("停用以前的转交，恢复以后重签的凭证不算新的：还认�
   const sign = createRunSigner(KEY)(who.id);
   const again = sign(who.bot, randomUUID(), undefined, old);
   // 回来叫工具时问的就是这一句（`callback-token.ts`）。
-  expect(await accessHeldSince(database, who.id, mintedAt(again))).toBe(
-    false,
-  );
+  expect(await accessHeldSince(database, who.id, mintedAt(again))).toBe(false);
   const fresh = sign(who.bot, randomUUID());
-  expect(await accessHeldSince(database, who.id, mintedAt(fresh))).toBe(
-    true,
-  );
+  expect(await accessHeldSince(database, who.id, mintedAt(fresh))).toBe(true);
 });
 
 /** 本人在跟的一张看板活，正跑着一轮。 */

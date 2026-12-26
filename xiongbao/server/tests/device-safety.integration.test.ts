@@ -602,7 +602,9 @@ test("a command the computer is at is stopped when its owner takes the computer 
   const ways = {
     removed: async ({ store, target }: AtWork) => {
       const [device] = await store.list(target.tenantId);
-      expect(await store.remove(target.tenantId, String(device?.id))).toBeTrue();
+      expect(
+        await store.remove(target.tenantId, String(device?.id)),
+      ).toBeTrue();
     },
     disabled: async ({ channel, target }: AtWork) => {
       await runAsTenant("platform", () =>

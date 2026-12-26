@@ -103,15 +103,13 @@ async function oneUnanswered(person: string) {
   const channelId = `channel-${person}`;
   const messageId = `said-${person}`;
   await runAsTenant(person, async () => {
-    await database
-      .insert(channels)
-      .values({
-        id: channelId,
-        tenantId: person,
-        name: "群",
-        description: "",
-        lastMessage: "",
-      } as never);
+    await database.insert(channels).values({
+      id: channelId,
+      tenantId: person,
+      name: "群",
+      description: "",
+      lastMessage: "",
+    } as never);
     await database.insert(groupMessages).values({
       id: messageId,
       tenantId: person,
