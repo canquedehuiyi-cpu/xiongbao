@@ -680,8 +680,9 @@ async function afterOtherActions(
               and(
                 eq(approvalRequests.ownerUserId, userId),
                 // The turn a card is taken on in may have begun, and acted, before the card was there.
+                // By when the action was done or answered: it may have been asked for days before.
                 gt(
-                  approvalRequests.createdAt,
+                  sql`coalesce(${approvalRequests.consumedAt}, ${approvalRequests.decidedAt}, ${approvalRequests.createdAt})`,
                   sql`${tasks.createdAt} - interval '1 day'`,
                 ),
                 or(

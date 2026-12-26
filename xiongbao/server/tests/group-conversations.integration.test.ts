@@ -1608,7 +1608,86 @@ describe("group conversations in PostgreSQL", () => {
       expect(new Set(state.about).size).toBe(turns.length);
       expect(state.about[3]).toContain("花名册.xlsx ");
       expect(state.about[5]).toContain("共 2 个文件：");
+      // 有话的也说带着文件出去，不只给他看那句话。
+      expect(state.about[6]).toContain(
+        "附 1 个文件：工资表-2026.xlsx\n整理好了。 ",
+      );
     });
+
+  test.each(["整理好了。", ""])(
+    "升级前问的、还没说有哪些文件的回复（话是「%s」），升级后放行：照当时问的认，话和文件都放出来",
+    async (text) => {
+      const owner = await person();
+      const teammate = await person();
+      const ada = await as(owner, () => bot(owner, "Ada"));
+      const grace = await as(owner, () => bot(owner, "Grace"));
+      const shareId = `${prefix}-before-upgrade-${text.length}`;
+      const { state, privateShare } = askingShare(shareId);
+      const asks: Parameters<typeof privateShare>[0][] = [];
+      const { conversations } = service({
+        replies: {
+          [ada]: (input) => {
+            input.onCustom?.({
+              name: TURN_ARTIFACTS_EVENT,
+              value: {
+                botId: ada,
+                files: [leftFile("工资表-2026.xlsx")],
+                scanned: 1,
+                scanTruncated: false,
+                omitted: 0,
+              },
+            });
+            input.onCustom?.({ name: "delivery.delivered", value: DELIVERED });
+            return text;
+          },
+        },
+        privateShare: async (input) => {
+          asks.push(input);
+          return privateShare(input);
+        },
+      });
+      const channel = await as(owner, () =>
+        conversations.create(owner.id, { agentIds: [ada, grace] }),
+      );
+      await as(owner, async () => {
+        await conversations.addMember(owner.id, channel.id, {
+          email: await emailOf(teammate),
+        });
+        await conversations.send(owner.id, channel.id, {
+          id: `${shareId}-ask`,
+          text: "整理一下工资表",
+          agentId: ada,
+        });
+        await drain(conversations);
+        // 旧版问的只有那句话，等着的那一行也没有记问过文件。
+        await database.execute(
+          sql`update group_message_private set details = details #- '{privateShare,filesNamed}'
+            where details->>'approvalId' = ${shareId}`,
+        );
+      });
+      const { versions: _, ...asked } = asks[0] as (typeof asks)[number];
+      await privateShare({ ...asked, content: text });
+      state.decision = "approved";
+      await as(owner, () =>
+        conversations.continueWaiting(shareId, async () => {
+          throw new Error("a held reply is shown, not re-run");
+        }),
+      );
+      expect(state.about).toHaveLength(3);
+      expect(state.about[2]).toBe(state.about[1] as string);
+      const { messages } = await as(teammate, () =>
+        conversations.list(teammate.id, channel.id),
+      );
+      const row = messages.find((message) => message.agentId === ada);
+      expect({
+        status: row?.status,
+        text: row?.text,
+        files: (row?.turnArtifacts ?? []).flatMap(({ value }) =>
+          value.files.map(({ path }) => path),
+        ),
+      }).toEqual({ status: "completed", text, files: ["工资表-2026.xlsx"] });
+    },
+  );
 
   test("轮次中途等工具审批：等之前和恢复后走的步骤都记在这一行上，分享检查照常", async () => {
     const owner = await person();

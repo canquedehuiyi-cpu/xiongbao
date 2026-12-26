@@ -1708,6 +1708,8 @@ export function createGroupConversations(deps: {
     text: string;
     /** Files the turn listed, which are shown only with the row. */
     files?: readonly GroupTurnArtifacts[];
+    /** Asked before the ask said anything of the files: it is settled as it was asked. */
+    wordsOnly?: boolean;
     continuation?: ApprovalContinuation;
   }): Promise<
     | { status: "allowed" }
@@ -1715,17 +1717,21 @@ export function createGroupConversations(deps: {
     | { status: "pending"; details: Record<string, unknown> }
   > {
     if (!deps.privateShare) return { status: "allowed" };
-    // What is allowed once is these files, and no others. Without a word they are asked about by name.
     const files = (input.files ?? []).flatMap(({ value }) => value.files);
-    const names = files.map(({ path }) => path);
-    const content =
-      input.text ||
-      [
-        ...(names.length > 1 ? [`共 ${names.length} 个文件：`] : []),
-        ...names,
-      ].join("\n");
     // Nothing said and nothing listed has nothing of the owner's to hold back; files are held either way.
-    if (!content) return { status: "allowed" };
+    if (!input.text && files.length === 0) return { status: "allowed" };
+    // What is allowed once is these files, and no others, so the ask names them. With words, the first
+    // and how many: only the start of a long ask is shown.
+    const names = files.map(({ path }) => path);
+    const listed = input.text
+      ? names.slice(0, 1).map((name) => `附 ${names.length} 个文件：${name}`)
+      : [
+          ...(names.length > 1 ? [`共 ${names.length} 个文件：`] : []),
+          ...names,
+        ];
+    const content = input.wordsOnly
+      ? input.text
+      : [...listed, ...(input.text ? [input.text] : [])].join("\n");
     const recipients = await deps.store.members(input.channelId);
     const continuation: ApprovalContinuation = input.continuation ?? {
       runId: input.runId,
@@ -1748,10 +1754,14 @@ export function createGroupConversations(deps: {
         label: "this group conversation",
       },
       content,
-      versions: files.map(
-        ({ path, sha256, bytes, modifiedMs }) =>
-          `${path}\n${sha256 ?? `${bytes}:${modifiedMs}`}`,
-      ),
+      ...(input.wordsOnly
+        ? {}
+        : {
+            versions: files.map(
+              ({ path, sha256, bytes, modifiedMs }) =>
+                `${path}\n${sha256 ?? `${bytes}:${modifiedMs}`}`,
+            ),
+          }),
       origin: { kind: "unknown" },
       continuation,
     });
@@ -1766,7 +1776,11 @@ export function createGroupConversations(deps: {
         // What it waits on, said to every member in their own words (`waitKind`): nothing else of it.
         shareWait: true,
         // What will be shown once the owner allows it. Never listed while it waits.
-        privateShare: { text: input.text, continuation },
+        privateShare: {
+          text: input.text,
+          continuation,
+          ...(input.wordsOnly ? {} : { filesNamed: true }),
+        },
       },
     };
   }
@@ -2935,7 +2949,12 @@ export function createGroupConversations(deps: {
       // 等待前已经记下的标记；这一行之后每次重写都带上（标记不带内容，放行与否都显示）。
       const earlier = marksOf(row.details);
       const held = row.details.privateShare as
-        | { text?: unknown; continuation?: ApprovalContinuation }
+        | {
+            text?: unknown;
+            continuation?: ApprovalContinuation;
+            /** 问的时候说了有哪些文件。升级前问的没有这一项：照当时问的算，不然放行了也对不上。 */
+            filesNamed?: unknown;
+          }
         | undefined;
       if (held && typeof held.text === "string") {
         const files = storedTurnArtifacts(row.details.heldTurnArtifacts);
@@ -2949,6 +2968,7 @@ export function createGroupConversations(deps: {
           runId: runIdFor(row.id),
           text: held.text,
           files,
+          wordsOnly: held.filesNamed !== true,
           ...(held.continuation ? { continuation: held.continuation } : {}),
         });
         if (gate.status === "pending") return { replyText: "" };

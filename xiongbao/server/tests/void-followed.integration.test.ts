@@ -712,9 +712,13 @@ test("只断开过熊宝，卡正等着本人批准，又一轮挂上来又让�
   });
 }, 30_000);
 
-test.each(["允许过给别人看一句话", "两天前做过一个动作"])(
-  "在跟的卡，这段对话里只%s，停用又恢复：照旧请他重新交代",
-  async (what) => {
+test.each([
+  ["只允许过给别人看一句话", VOIDED_REASON],
+  ["只在两天前做过一个动作", VOIDED_REASON],
+  ["刚做了一个两天前问的动作", maybe],
+])(
+  "在跟的卡，这段对话里%s，停用又恢复：分得清该不该请他重新交代",
+  async (what, why) => {
     const who = await person();
     const card = await followed(who);
     const asked = await who.ask(card.runRef, {});
@@ -728,17 +732,19 @@ test.each(["允许过给别人看一句话", "两天前做过一个动作"])(
       database
         .update(approvalRequests)
         .set(
-          what === "两天前做过一个动作"
-            ? { createdAt: before }
-            : {
-                action: sql`${approvalRequests.action} || ${{ effect: PRIVATE_SHARE_EFFECT }}::jsonb`,
-              },
+          what === "只在两天前做过一个动作"
+            ? { createdAt: before, decidedAt: before, consumedAt: before }
+            : what === "刚做了一个两天前问的动作"
+              ? { createdAt: before }
+              : {
+                  action: sql`${approvalRequests.action} || ${{ effect: PRIVATE_SHARE_EFFECT }}::jsonb`,
+                },
         )
         .where(eq(approvalRequests.id, asked)),
     );
     await who.stop();
     await who.back();
-    expect((await card.face())?.why).toBe(VOIDED_REASON);
+    expect((await card.face())?.why).toBe(why);
   },
   30_000,
 );
