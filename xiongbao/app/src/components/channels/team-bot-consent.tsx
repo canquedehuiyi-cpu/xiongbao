@@ -55,6 +55,7 @@ export function TeamBotConsentCard({
     place,
     ready: chosen !== null && chosen !== "skip",
     blockedWhenAsked: true,
+    waited: chosen !== null,
     app,
   });
   const choose = (decision: TeamBotConsentDecision) =>

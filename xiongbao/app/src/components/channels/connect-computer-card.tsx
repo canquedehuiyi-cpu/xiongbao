@@ -45,8 +45,8 @@ const named = (devices: readonly RegisteredDevice[]) =>
  * 只有还是最新一件事的卡片、在他自己的对话里、当场画着的时候才说，一次。没说成的（他去看别的对话了），回来时由他按
  * 「不用电脑，请继续」。
  *
- * 接着做，得是他要的那台连上了（`lib/devices/connect-choice.ts`）。什么都没点、旧电脑自己上线，算：卡片上就是
- * 这么说的。点了连接别的、或者「暂不」以后旧电脑上线，不算：只说它连上了，用不用它由人按。
+ * 接着做，得是他要的那台连上了（`lib/devices/connect-choice.ts`）。员工当着他的面问的，什么都没点、旧电脑自己上线，
+ * 算：卡片上就是这么说的。翻回来看到的旧卡片（刷新过、重新登录过、账号停用又恢复）不算，连上以后只给「继续刚才的事」。点了连接别的、或者「暂不」以后旧电脑上线，不算：只说它连上了，用不用它由人按。
  *
  * 接着做以前先告诉服务器用哪一台（`chooseDevice`），答应了才替他说。只连上不说的话，几台都连着时服务器要靠猜：
  * 旧电脑抢先上线，事情就会做到旧电脑上，而这里写的是新电脑。告诉不成就不说，写明没成，由他再按一次。
@@ -103,7 +103,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   /** 连着，但不是他要的那台。 */
   const others = ready ? [] : list.filter((device) => device.online);
   const later = choice?.kind === "later";
-  const { carried, offer, error } = useCarryOn({
+  const { carried, offer, byItself, error } = useCarryOn({
     place,
     ready: devices.data ? Boolean(ready) || others.length > 0 : null,
     // 有电脑连着时员工手上没有这个工具，所以问的时候一定都没连着。
@@ -125,6 +125,12 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   const able = ready ?? (later ? others[0] : undefined);
   const done = carried || able !== undefined;
   const own = pairedHere(here, list);
+  /** 连上以后会怎样。以前留下的卡片不自己接着做，要他点一下，也照实说。 */
+  const then = byItself
+    ? "，员工会接着做"
+    : place?.latest && conversation
+      ? "，连上后在这里点「继续刚才的事」"
+      : "";
   /** 该用的那台不在线，别的连着：写明是哪一台不在。 */
   const awaited = choice
     ? undefined
@@ -171,7 +177,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
             <p>
               「{own.name}
               」就是这台电脑，现在没有连上服务器。刚打开的话等一下就会连上
-              {!choice || choice.kind === "here" ? "，员工会接着做" : ""}
+              {!choice || choice.kind === "here" ? then : ""}
               ；一直连不上，就重新连接一次。
             </p>
           ) : list.length > 0 ? (
@@ -179,7 +185,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
               {named(list)}
               {list.length > 1 ? "都" : ""}不在线。还在用的话，打开它上面的「
               {productName()} 设备端」，通常会自动连上
-              {choice ? "" : "，员工会接着做"}。
+              {choice ? "" : then}。
               {full
                 ? null
                 : here

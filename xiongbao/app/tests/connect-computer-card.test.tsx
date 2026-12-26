@@ -8,6 +8,8 @@ import {
 } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { Message } from "@ag-ui/core";
+import { CopilotKitProvider as ChatRuntimeProvider } from "@copilotkit/react-core/v2";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -24,17 +26,21 @@ import {
   DEVICE_CLIENT_CONNECT_PATH,
   OFFER_CONNECT_COMPUTER_TOOL,
 } from "@xiongbao/shared/connect-computer";
-import { ServerToolLine } from "@/components/channels/chat-transcript";
+import {
+  ChatTranscript,
+  ServerToolLine,
+} from "@/components/channels/chat-transcript";
 import {
   COMPUTER_READY_MESSAGE,
   WITHOUT_COMPUTER_MESSAGE,
 } from "@/components/channels/connect-computer-card";
 import { dropRepeatedAppCards } from "@/components/channels/tool-activity";
-import type { CardPlace } from "@/lib/copilot/carry-on";
+import { type CardPlace, sawAsked } from "@/lib/copilot/carry-on";
 import { ConversationProvider } from "@/lib/copilot/conversation";
 import { deploymentKeys } from "@/lib/deployment/queries";
 import { deviceKeys, type RegisteredDevice } from "@/lib/devices/queries";
 import { askToConnectThisComputer } from "@/lib/devices/this-computer";
+import { forgetSession } from "@/lib/session-memory";
 import { sidebarKeys } from "@/lib/threads/sidebar";
 import { settleReactWork } from "./settle-react-work";
 
@@ -79,6 +85,14 @@ beforeEach(() => {
           plan: { id: "free", name: "Free" },
           limits: seats === undefined ? null : { devices: seats },
         });
+      if (path.endsWith("/api/approvals"))
+        return Response.json({
+          enabled: false,
+          requests: [],
+          rules: [],
+          teamRules: [],
+          questions: [],
+        });
       if (init?.method === "DELETE") {
         devices = devices.filter((device) => !path.endsWith(`/${device.id}`));
         return Response.json({ ok: true });
@@ -108,10 +122,12 @@ afterAll(async () => {
 });
 
 let calls = 0;
-const place = (latest = true): CardPlace => ({
-  toolCallId: `computer-${++calls}`,
-  latest,
-});
+/** 员工当着他的面问的。`readBack` 是翻回来看到的：刷新过、重新登录过，页面没有看见员工问。 */
+const place = (latest = true, readBack = false): CardPlace => {
+  const toolCallId = `computer-${++calls}`;
+  if (!readBack) sawAsked(toolCallId);
+  return { toolCallId, latest };
+};
 
 function draw(at?: CardPlace, employeesRunOn: "cloud" | "device" = "cloud") {
   const asked: string[] = [];
@@ -380,6 +396,108 @@ test("nothing chosen, the old computer switched on again carries on, as the card
   await view.findByRole("link", { name: "去连接另一台" });
   await view.read([{ ...old, online: true }]);
   await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
+});
+
+test("a card from before a reload or another sign-in: the computer coming on is not the person asking again", async () => {
+  // An account that was disabled and restored signs in again; the card still is the last thing said.
+  const old = place();
+  forgetSession();
+  for (const at of [place(true, true), old]) {
+    devices = [{ ...laptop, online: false }];
+    const view = draw(at);
+    await view.findByText(/「我的笔记本」不在线/);
+    const text = view.container.textContent ?? "";
+    expect(text).toContain("连上后在这里点「继续刚才的事」");
+    expect(text).not.toContain("员工会接着做");
+    await view.read([{ ...laptop, online: true }]);
+    const go = await view.findByRole("button", { name: "继续刚才的事" });
+    expect(view.asked).toEqual([]);
+    await view.user.click(go);
+    await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
+    cleanup();
+  }
+});
+
+test("on such a card, connecting this computer from it is asking again: the task goes on by itself", async () => {
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: null };
+  const view = draw(place(true, true));
+  await view.user.click(
+    await view.findByRole("button", { name: "连接这台电脑" }),
+  );
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: "laptop-1" };
+  act(() => {
+    window.dispatchEvent(new Event("xiongbao-device"));
+  });
+  await view.read([{ ...laptop, online: true }]);
+  await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
+});
+
+test("in a conversation: what the Bot asked while the page was open goes on by itself, what the history holds waits", async () => {
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: "laptop-1" };
+  for (const wasHere of [true, false]) {
+    devices = [{ ...laptop, online: false }];
+    const call = `call-live-${wasHere}`;
+    const messages = [
+      { id: "u1", role: "user", content: "看看我电脑上开着什么" },
+      {
+        id: "a1",
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          {
+            id: call,
+            type: "function",
+            function: { name: OFFER_CONNECT_COMPUTER_TOOL, arguments: "{}" },
+          },
+        ],
+      },
+      {
+        id: "r1",
+        role: "tool",
+        toolCallId: call,
+        content: JSON.stringify("对方面前有一张卡片。"),
+      },
+      { id: "a2", role: "assistant", content: "要连上你的电脑才能看到。" },
+    ] as Message[];
+    const asked: string[] = [];
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const page = (busy: boolean, shown: Message[]) => (
+      <QueryClientProvider client={queryClient}>
+        <ChatRuntimeProvider>
+          <ConversationProvider
+            ask={(text) => asked.push(text)}
+            channelId="c-1"
+          >
+            <ChatTranscript busy={busy} messages={shown} restoring={false} />
+          </ConversationProvider>
+        </ChatRuntimeProvider>
+      </QueryClientProvider>
+    );
+    // Either the turn runs in front of the person, or the page opens on what is already there.
+    const view = render(
+      wasHere ? page(true, messages.slice(0, 2)) : page(false, messages),
+    );
+    if (wasHere) {
+      view.rerender(page(true, messages.slice(0, 3)));
+      view.rerender(page(false, messages));
+    }
+    await view.findByText(/就是这台电脑，现在没有连上服务器/);
+    devices = [{ ...laptop, online: true }];
+    await act(() =>
+      queryClient.invalidateQueries({ queryKey: deviceKeys.list() }),
+    );
+    if (wasHere)
+      await waitFor(() => expect(asked).toEqual([COMPUTER_READY_MESSAGE]));
+    else {
+      expect(
+        await view.findByRole("button", { name: "继续刚才的事" }),
+      ).toBeTruthy();
+      expect(asked).toEqual([]);
+    }
+    cleanup();
+  }
 });
 
 test("after 暂不 the old computer coming back never speaks for the person, also after a change of mind", async () => {
