@@ -602,6 +602,7 @@ describe("runner socket and acp frames", () => {
     tenantId: "tenant-a",
     deviceId: "laptop",
     id: "dev-1",
+    account: "account-1",
     credentialVersion: "v1",
   };
   const store: RunnerStore = {
@@ -819,7 +820,7 @@ describe("runner socket and acp frames", () => {
     await beat;
     expect(order).toEqual(["acp.turn.end", "drain"]);
     expect(sent).toEqual([
-      JSON.stringify({ type: "welcome" }),
+      JSON.stringify({ type: "welcome", account: "account-1" }),
       JSON.stringify({ type: "ack" }),
     ]);
     runnerClose(ws, channel);

@@ -6,6 +6,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  codeTaken,
   describeState,
   forgetServer,
   forgetWarning,
@@ -166,6 +167,7 @@ test("a computer paired before can be connected again when the workspace page as
 
 test("changing the server says what is lost, and nothing about a device record there never was", () => {
   expect(forgetWarning(true)).toContain("「设置 › 电脑与设备」里手动移除");
+  expect(forgetWarning(true)).toContain("不会给别的账号用");
   expect(forgetWarning(false)).not.toContain("设备");
 });
 
@@ -200,12 +202,57 @@ test("changing the server asks the shell to forget the pairing and reports a ref
   ).toBe("无法清除原来的配对记录：拒绝访问");
 });
 
+test("a code counts as taken from the first state after the try, connected yet or not", () => {
+  for (const state of ["starting", "online", "offline", "restarting"])
+    expect(codeTaken({ state: { state } })).toBe(true);
+  // While it is tried, after a refusal, and with nothing paired at all, it was not.
+  for (const state of ["pairing", "failed", "stopped", "unpaired"])
+    expect(codeTaken({ state: { state } })).toBe(false);
+  // The states are the shell's own names, and a try is told apart from an ordinary start.
+  const shell = readFileSync(
+    join(import.meta.dir, "../src-tauri/src/supervise.rs"),
+    "utf8",
+  );
+  for (const state of ["Starting", "Online", "Offline", "Restarting"])
+    expect(shell).toContain(`State::${state}`);
+  expect(shell).toContain("shared.set(if pairing {");
+  // Once it was taken, whatever goes wrong is not said at the form any more.
+  const page = readFileSync(join(import.meta.dir, "../ui/main.js"), "utf8");
+  expect(page).toContain("if (codeTyped && codeTaken(view)) {");
+});
+
 test("a refused code says that the connection there was has stopped too, and offers the way back", () => {
-  const failed = { state: "failed", message: "配对失败：该配对码无效或已过期。" };
+  const failed = {
+    state: "failed",
+    message: "配对失败：该配对码无效或已过期。",
+  };
   expect(stoppedByCode({ paired: true, state: failed }, true)).toBe(true);
+  // The try never got as far as the code: the connection was stopped for it all the same.
+  const unstarted = {
+    state: "failed",
+    message: "无法启动设备端服务：os error 740",
+  };
+  expect(stoppedByCode({ paired: true, state: unstarted }, true)).toBe(true);
   // One that never had a connection lost none; and the button says it on the status page.
   expect(stoppedByCode({ paired: false, state: failed }, true)).toBe(false);
   expect(stoppedByCode({ paired: true, state: failed }, false)).toBe(false);
+  // The code was taken and this computer is on its account now: nothing from before to go back to.
+  const shell = readFileSync(
+    join(import.meta.dir, "../src-tauri/src/supervise.rs"),
+    "utf8",
+  );
+  for (const words of ['"配对失败：', '"配对失败，', '"无法启动设备端服务：'])
+    expect(shell).toContain(words);
+  for (const message of [
+    "设备端服务连续 5 次异常退出，已停止自动重启。日志：runner.log",
+    "设备端服务拒绝启动。",
+  ])
+    expect(
+      stoppedByCode(
+        { paired: true, state: { state: "failed", message } },
+        true,
+      ),
+    ).toBe(false);
   for (const state of ["online", "pairing", "starting", "offline"])
     expect(stoppedByCode({ paired: true, state: { state } }, true)).toBe(false);
   const page = readFileSync(join(import.meta.dir, "../ui/index.html"), "utf8");

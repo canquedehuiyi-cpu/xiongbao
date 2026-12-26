@@ -118,7 +118,13 @@ async function machine(person: string, folders: string[]) {
     runnerRoutes,
     "POST",
     "/register",
-    { code: minted.body.code, deviceId, name: "书房电脑", platform: "linux" },
+    {
+      code: minted.body.code,
+      deviceId,
+      name: "书房电脑",
+      platform: "linux",
+      keepsAccountsApart: true,
+    },
   );
   expect(claimed.status).toBe(201);
   const owner = await devices.deviceForToken(claimed.body.token);

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
   type DeviceApp,
@@ -12,6 +12,7 @@ import {
 import type { QuotaService } from "../quota/limits";
 import { isAccessRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
+import { isNewestRun, type WatchedTurn } from "../threads/last-turn";
 import { dropWaiting } from "./queue";
 
 /**
@@ -178,9 +179,21 @@ export type DeviceStore = {
       deviceId: string;
       name: string;
       platform: string | null;
+      /**
+       * Whose things lie open on the computer, as {@link accountName} names it: null when they are
+       * nobody's or an account's on another server, undefined when it did not say.
+       */
+      openAccount?: string | null | undefined;
+      /** Those things are in use there and cannot be put away: {@link AnotherAccount} for anybody else. */
+      onlyOpenAccount?: boolean;
     },
     quota?: QuotaService,
-  ) => Promise<{ token: string; device: DeviceRecord } | null>;
+  ) => Promise<{
+    token: string;
+    device: DeviceRecord;
+    /** {@link accountName} of whoever the computer belongs to now. */
+    account: string | null;
+  } | null>;
   list: (tenantId: string) => Promise<DeviceRecord[]>;
   /**
    * Whose machine a live code would admit, without spending it.
@@ -228,12 +241,28 @@ export type DeviceStore = {
   /** The person says which of their machines their coworkers use, from here on and on every server. */
   choose: (target: { tenantId: string; deviceId: string }) => Promise<void>;
   /**
-   * A card in a conversation goes on with its task, now that a computer is there. False when it has
-   * already, in another window: a browser and the desktop client keep nothing in common, and both may
-   * have been waiting for the same computer. The last such card is all that is kept, because only
-   * windows open at the same moment can meet here.
+   * What the person pressed on a card in a conversation that asks for a computer: not now, or connect
+   * one. Kept here for their other windows, since a browser and the desktop client share nothing: a
+   * computer that comes online by itself must not be taken for leave to go on where they said no in
+   * another.
    */
-  goesOn: (tenantId: string, card: string) => Promise<boolean>;
+  sayOnCard: (
+    tenantId: string,
+    said: OnCard & { said: "later" | "connect" },
+  ) => Promise<void>;
+  /**
+   * A card goes on with its task, now that a computer is there. `yes`, or why not: it has already, in
+   * another window perhaps (`gone`); or nobody pressed (`after` says which turn the page watched end)
+   * and since that turn the conversation has moved on, or the person said not now in it (`theirs`).
+   */
+  goesOn: (
+    tenantId: string,
+    going: OnCard & {
+      byItself: boolean;
+      after?: WatchedTurn | undefined;
+      again?: boolean;
+    },
+  ) => Promise<"yes" | "gone" | "theirs">;
   remove: (tenantId: string, id: string) => Promise<boolean>;
 };
 
@@ -252,13 +281,80 @@ export function computerInUse<Machine extends { deviceId: string }>(
   return machines.length === 1 ? machines[0] : undefined;
 }
 
+/** The code is not the account's whose things are in use on the computer. It is not spent. */
+export class AnotherAccount extends Error {}
+
 /** What the person said, read from the row that keeps their preferences. */
 const CHOSEN = sql<string | null>`${users.preferences} ->> 'computer'`;
+/** Kept where they have to say which one first. No runner's id: those are random and longer. */
+const NONE_SAID = "none";
 /** Merged in Postgres, so a preference saved at the same moment is not lost. */
 const choosing = (deviceId: string) => ({
   preferences: sql`${users.preferences} || ${{ computer: deviceId }}::jsonb`,
   updatedAt: new Date(),
 });
+
+/** The preferences row's note of what was said on cards that ask for a computer, the oldest first. */
+const CARDS = sql<unknown>`${users.preferences} -> 'computerCards'`;
+/** Enough for the conversations a person has open at once; an older card is nobody's to go on with. */
+const CARDS_KEPT = 20;
+/** A no is kept longer: its conversation may be opened again after many others. */
+const NOES_KEPT = 100;
+
+type OnCard = { card: string; conversation?: string | undefined };
+type Kept = OnCard & { said: "later" | "connect" | "gone" };
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
+const keptCards = (stored: unknown): Kept[] =>
+  Array.isArray(stored)
+    ? stored.filter(
+        (each): each is Kept =>
+          typeof each?.card === "string" && typeof each.said === "string",
+      )
+    : [];
+
+/**
+ * Reads the cards under the person's row, held so two windows answering at once are told apart, and puts
+ * down what `next` makes of them: one entry to a card, the newest last. Only the last one of a conversation
+ * says which it was in: that is its last word, whichever card it was said on.
+ */
+async function onCards(
+  transaction: Transaction,
+  tenantId: string,
+  next: (cards: Kept[]) => Kept | undefined | Promise<Kept | undefined>,
+): Promise<void> {
+  const [person] = await transaction
+    .select({ cards: CARDS })
+    .from(users)
+    .where(eq(users.id, tenantId))
+    .for("no key update");
+  if (!person) return;
+  const cards = keptCards(person.cards);
+  const said = await next(cards);
+  if (!said) return;
+  const all = [
+    ...cards
+      .filter((each) => each.card !== said.card)
+      .map((each) =>
+        said.conversation && each.conversation === said.conversation
+          ? { card: each.card, said: each.said }
+          : each,
+      ),
+    said,
+  ];
+  const computerCards = all
+    .filter(
+      (each, index) =>
+        index >= all.length - CARDS_KEPT || each.said === "later",
+    )
+    .slice(-NOES_KEPT);
+  await transaction
+    .update(users)
+    .set({
+      preferences: sql`${users.preferences} || ${{ computerCards }}::jsonb`,
+    })
+    .where(eq(users.id, tenantId));
+}
 
 function mintCode(): string {
   const bytes = randomBytes(CODE_LENGTH);
@@ -311,6 +407,7 @@ export async function authenticateDeviceToken(
         id: registeredDevices.id,
         tenantId: registeredDevices.tenantId,
         deviceId: registeredDevices.deviceId,
+        pairedByUserId: registeredDevices.pairedByUserId,
         tokenHash: registeredDevices.tokenHash,
       })
       .from(registeredDevices),
@@ -322,9 +419,27 @@ export async function authenticateDeviceToken(
         id: hit.id,
         tenantId: hit.tenantId,
         deviceId: hit.deviceId,
+        account: accountName(hit.tenantId, hit.pairedByUserId),
         credentialVersion: hit.tokenHash,
       }
     : null;
+}
+
+/**
+ * What a computer is told about whose it is, so that it can keep one account's folders, apps and
+ * files from the next (`runner/src/accounts.ts`): the same for the same person in the same tenant,
+ * another for anybody else. A hash, because the computer only ever compares it. Null for a computer
+ * paired before it was recorded by whom: it is then told nothing, and shares nothing on a guess.
+ */
+export function accountName(
+  tenantId: string,
+  pairedByUserId: string | null,
+): string | null {
+  return pairedByUserId === null
+    ? null
+    : createHash("sha256")
+        .update(JSON.stringify([tenantId, pairedByUserId]))
+        .digest("base64url");
 }
 
 /** Who a token belongs to: the row, the machine, and the tenant that owns the scope. */
@@ -332,6 +447,8 @@ export type DeviceOwner = {
   id: string;
   tenantId: string;
   deviceId: string;
+  /** {@link accountName}: what the machine is told about whose it is. */
+  account: string | null;
   /** A fingerprint, never the token; changes when the device is re-paired. */
   credentialVersion: string;
 };
@@ -457,6 +574,9 @@ export function createDeviceStore(
               mintedByUserId: devicePairCodes.mintedByUserId,
             });
           if (!code) return null;
+          const account = accountName(code.tenantId, code.mintedByUserId);
+          if (input.onlyOpenAccount && input.openAccount !== account)
+            throw new AnotherAccount();
           // A refusal rolls the code claim back too. Re-pairing an existing id consumes no new seat.
           if (quota)
             await transaction.execute(
@@ -469,21 +589,52 @@ export function createDeviceStore(
             .where(eq(users.id, code.tenantId))
             .for("no key update");
           const before = await transaction
-            .select({ deviceId: registeredDevices.deviceId })
+            .select({
+              deviceId: registeredDevices.deviceId,
+              pairedByUserId: registeredDevices.pairedByUserId,
+              pairedAt: registeredDevices.createdAt,
+            })
             .from(registeredDevices)
             .where(eq(registeredDevices.tenantId, code.tenantId));
-          if (!before.some((each) => each.deviceId === input.deviceId)) {
+          const listed = before.find(
+            (each) => each.deviceId === input.deviceId,
+          );
+          if (!listed)
             await quota?.assertCapacityWithin(
               transaction,
               code.tenantId,
               "devices",
             );
-            // Nothing asked of it before it was removed is carried out now that it is back.
+          const samePerson =
+            code.mintedByUserId !== null &&
+            listed?.pairedByUserId === code.mintedByUserId;
+          // Every code a computer ever spent is kept, with whose it was. Another tenant does not take
+          // it off this list: it only stopped answering here while it was theirs.
+          const [elsewhere] =
+            listed && samePerson
+              ? await transaction
+                  .select({ usedAt: devicePairCodes.usedAt })
+                  .from(devicePairCodes)
+                  .where(
+                    and(
+                      eq(devicePairCodes.deviceId, input.deviceId),
+                      ne(devicePairCodes.tenantId, code.tenantId),
+                      gt(devicePairCodes.usedAt, listed.pairedAt),
+                    ),
+                  )
+                  .limit(1)
+              : [];
+          // Nothing asked of it before it was removed is carried out now that it is back, nor what was
+          // asked of it while it was somebody else's, which on another server only the computer knows.
+          if (
+            !samePerson ||
+            elsewhere ||
+            (input.openAccount !== undefined && input.openAccount !== account)
+          )
             await dropWaiting(transaction, {
               tenantId: code.tenantId,
               deviceId: input.deviceId,
             });
-          }
           /*
            * Spent or expired codes are refused the same way and for the same reason: a code that reads
            * `expired` is a hint that the format was right, which is a hint nobody outside needs.
@@ -511,6 +662,9 @@ export function createDeviceStore(
                 // When it was paired: pairing it again is told from one that was there all along.
                 createdAt: new Date(),
                 updatedAt: new Date(),
+                // What somebody else shared there is not offered to this person, not even until the
+                // computer reports for the first time.
+                ...(samePerson ? {} : { roots: [], apps: [] }),
               },
             })
             .returning();
@@ -540,7 +694,14 @@ export function createDeviceStore(
         tenantId: claimed.device.tenantId,
         deviceId: claimed.device.deviceId,
       });
-      return { token: claimed.token, device: record(claimed.device) };
+      return {
+        token: claimed.token,
+        device: record(claimed.device),
+        account: accountName(
+          claimed.device.tenantId,
+          claimed.device.pairedByUserId,
+        ),
+      };
     },
 
     async list(tenantId) {
@@ -566,22 +727,39 @@ export function createDeviceStore(
       );
     },
 
-    async goesOn(tenantId, card) {
-      const rows = await runAsTenant(tenantId, () =>
-        database
-          .update(users)
-          .set({
-            preferences: sql`${users.preferences} || ${{ computerCard: card }}::jsonb`,
-          })
-          .where(
-            and(
-              eq(users.id, tenantId),
-              sql`${users.preferences} ->> 'computerCard' is distinct from ${card}`,
-            ),
-          )
-          .returning({ id: users.id }),
+    async sayOnCard(tenantId, { card, conversation, said }) {
+      await runAsTenant(tenantId, () =>
+        database.transaction((transaction) =>
+          onCards(transaction, tenantId, () => ({ card, conversation, said })),
+        ),
       );
-      return rows.length > 0;
+    },
+
+    async goesOn(tenantId, { card, conversation, byItself, after, again }) {
+      return runAsTenant(tenantId, () =>
+        database.transaction(async (transaction) => {
+          let answer: "yes" | "gone" | "theirs" = "yes";
+          await onCards(transaction, tenantId, async (cards) => {
+            const before = cards.find((each) => each.card === card)?.said;
+            const last = conversation
+              ? cards.find((each) => each.conversation === conversation)
+              : undefined;
+            if (before === "gone" && !again) answer = "gone";
+            else if (
+              byItself &&
+              (before === "later" ||
+                last?.said === "later" ||
+                !after ||
+                !(await isNewestRun(transaction, tenantId, after)))
+            )
+              answer = "theirs";
+            return answer === "yes"
+              ? { card, conversation, said: "gone" }
+              : undefined;
+          });
+          return answer;
+        }),
+      );
     },
 
     async tenantForCode(code) {
@@ -766,13 +944,13 @@ export function createDeviceStore(
           });
           /*
            * Several and none of them said: the last one left would be used without a word, as a single
-           * machine is, though nobody ever said it. Written down as if this one had been the one, so
-           * that the work stops and asks until they say (`computerInUse`).
+           * machine is, though nobody ever said it. A name no machine has is written down instead, so that
+           * the work stops and asks until they say (`computerInUse`), this one too if it comes back.
            */
           if (person && !person.chosen && before.length > 1)
             await transaction
               .update(users)
-              .set(choosing(device.deviceId))
+              .set(choosing(NONE_SAID))
               .where(eq(users.id, tenantId));
           return device;
         }),

@@ -306,7 +306,7 @@ phase_lifecycle() {
   until_true "the paired device is not online" 60 is_online
   [ "$(stat -c %a "$app_data/runner/runner-state.json")" = 600 ] || fail "runner-state.json is not 0600"
   pass "已安装的 $RUNNER_BIN 用配对码配对成功，设备在服务器上显示在线（runner-state.json 为 0600）"
-  [ "$(api POST /api/runner/register "$(jq -cn --arg code "$code" '{code: $code, deviceId: "second-use", name: "second-use"}')")" = 403 ] ||
+  [ "$(api POST /api/runner/register "$(jq -cn --arg code "$code" '{code: $code, deviceId: "second-use", name: "second-use", keepsAccountsApart: true}')")" = 403 ] ||
     fail "the pairing code could be spent twice"
   pass "配对码只能用一次（再次使用返回 403）"
 

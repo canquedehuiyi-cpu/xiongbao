@@ -86,7 +86,7 @@ export type QueuedAction = {
 /** A concluded queued action whose outcome is owed to the conversation that asked for it. */
 export type QueuedNotice = {
   key: string;
-  /** Never sent: its computer was removed while it waited ({@link dropWaiting}). */
+  /** Never sent: its computer was removed, or became somebody else's, while it waited ({@link dropWaiting}). */
   removed?: true;
   action: string;
   payload: unknown;
@@ -211,7 +211,8 @@ export type DeviceQueue = {
  * A removed computer takes what still waits for it along. The approval behind a waiting action was
  * spent when it was asked for, so the same computer paired again, weeks later, would carry it out the
  * moment it connects. Called where a computer is removed, so its conversation hears of it, and where
- * one is paired that is not on the list, for whatever slipped in between.
+ * one is paired that is not on the list, for whatever slipped in between, or that somebody else had
+ * paired: what one person asked for is not carried out on what is now another's.
  *
  * What was sent already, and what a live call holds, conclude themselves; what is uncertain stays
  * uncertain, and still pauses that computer if it is ever paired again.

@@ -23,6 +23,7 @@ import {
   TeamBotConsentCard,
   withoutAccountMessage,
 } from "@/components/channels/team-bot-consent";
+import type { TurnEnd } from "@/lib/channels/turn-end";
 import {
   type CardPlace,
   carryOnMessage,
@@ -69,6 +70,8 @@ beforeEach(() => {
       }
       if (String(input).endsWith("/api/team-bots/consents"))
         return Response.json(standing);
+      if (String(input).includes("/last-turn"))
+        return Response.json({ last: true });
       return Response.json({ agent: { id: "bot-1", name: "报销助手" } });
     },
     { preconnect: originalFetch.preconnect },
@@ -90,16 +93,24 @@ let calls = 0;
 const here = (latest = true): CardPlace => ({
   toolCallId: `consent-${++calls}`,
   latest,
+  settled: true,
 });
 
-function draw(place?: CardPlace) {
+/** The page watched the turn end as turns do, unless a test says otherwise. */
+const ENDED: TurnEnd = { how: "well", threadId: "t-1", runId: "run-1" };
+
+function draw(place?: CardPlace, turn: TurnEnd | null = ENDED) {
   const asked: string[] = [];
   const root = createRootRoute({ component: Outlet });
   const home = createRoute({
     getParentRoute: () => root,
     path: "/",
     component: () => (
-      <ConversationProvider ask={(text) => asked.push(text)} channelId="c-1">
+      <ConversationProvider
+        ask={(text) => asked.push(text)}
+        channelId="c-1"
+        turn={turn ?? undefined}
+      >
         <TeamBotConsentCard
           botId="bot-1"
           message="written for the employee"
@@ -168,6 +179,14 @@ test("allowing it carries the task on, once, without the person asking again", a
   expect(view.container.textContent).toContain(
     "已允许这一次。员工接着做刚才的事。",
   );
+});
+
+test("after a turn this page did not watch end well, allowing it says no more for them than that", async () => {
+  const view = draw(here(), null);
+  await view.user.click(await view.findByRole("button", { name: "允许一次" }));
+  await view.user.click(await view.findByRole("button", { name: "继续" }));
+  expect(sent).toHaveLength(1);
+  expect(view.asked).toEqual([carryOnMessage("Gmail")]);
 });
 
 test("a card the conversation has moved on from, or one in a group, says how to go on instead", async () => {

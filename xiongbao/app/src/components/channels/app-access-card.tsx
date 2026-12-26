@@ -12,9 +12,9 @@ import { agentQueryOptions } from "@/lib/agents/queries";
 import { type AppAccess, botAppQueryOptions } from "@/lib/app-access/queries";
 import { useDeclaredBotId } from "@/lib/copilot/active-bot";
 import {
+  actedOnCard,
   type CardPlace,
   leaveToThem,
-  sawAsked,
   useCarryOn,
 } from "@/lib/copilot/carry-on";
 import { useConversation } from "@/lib/copilot/conversation";
@@ -275,7 +275,7 @@ function LiveAppAccessCard({
           {/* 他在这张卡上动了手，就是还要做这件事：办好以后员工接着做。 */}
           <fieldset
             className="contents"
-            onClickCapture={() => place && sawAsked(place.toolCallId)}
+            onClickCapture={() => place && actedOnCard(place.toolCallId)}
           >
             <AppAccessAction
               access={access}

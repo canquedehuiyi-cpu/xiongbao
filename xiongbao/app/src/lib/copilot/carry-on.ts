@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { isLastTurn } from "@/lib/channels/turn-end";
 import { rememberForSession } from "@/lib/session-memory";
 import { readCompat, writeCompat } from "@/lib/storage-compat";
 import { useConversation } from "./conversation";
@@ -37,6 +38,16 @@ import { useConversation } from "./conversation";
  * ({@link sawAsked}), or the person must have pressed something on the card in it. Kept in memory and
  * dropped with the sign-in, so a reload, another tab and the next sign-in all get the button.
  *
+ * AND ONLY AFTER A TURN THAT ENDED AS TURNS DO. A turn the person stopped, one in which they said no to
+ * a step, one that waits for their answer, one that failed or ran out of time: each is a place where the
+ * next word is theirs, and a sentence sent as them would take it (it even lifts the rule that what they
+ * declined is not asked for again). There are more such endings than anybody lists, so none is listed
+ * here: this page must have watched the turn end well (`lib/channels/turn-end.ts`), and the turn must have
+ * done nothing but ask for what the card asks for ({@link CardPlace.settled}). Anything else, the unknown
+ * included, gets the button, also when the person pressed something on the card: that asks for the app, and
+ * says nothing about a turn this page cannot tell from one they stopped. And the server is asked last
+ * ({@link isLastTurn}): what has run in the conversation since may not have reached this page yet.
+ *
  * ONCE LEFT TO THEM, IT STAYS WITH THEM. A computer goes to sleep and wakes, a network drops and comes
  * back: what is ready turns not ready and ready again. Where Continue was drawn and nobody pressed it,
  * that is not the change the person was waiting for ({@link leaveToThem}).
@@ -49,10 +60,10 @@ export type CardPlace = {
   /** Nothing said or queued since the card, and the Bot is not working. */
   latest: boolean;
   /**
-   * The Bot went on after this call, in the same turn, and got something done. It may have finished the
-   * task without what the card asks for, so a card that knows it never asks for more by itself.
+   * This card is all its turn came to: the Bot asked for one thing on it and did nothing else
+   * (`cardOfTurn` in `chat-transcript.tsx`). Absent when it is not known.
    */
-  workedAfter?: boolean;
+  settled?: boolean;
 };
 
 const MARK = "xiongbao:carried-on:";
@@ -81,24 +92,35 @@ function markCarriedOn(toolCallId: string): boolean {
   return true;
 }
 
-/** Tool calls this page was there for, and cards acted on in it, since the person signed in. */
+/** Tool calls this page was there for since the person signed in. */
 const ofThisVisit = new Set<string>();
+/** Cards the person pressed something on, in this page, to make ready what they ask for. */
+const actedOn = new Set<string>();
 /** Cards that left it to the person since then, and were not acted on after. */
 const leftToThem = new Set<string>();
 rememberForSession(() => {
   ofThisVisit.clear();
+  actedOn.clear();
   leftToThem.clear();
 });
 
-/** The Bot is making this call now, in front of the person, or they pressed something on its card. */
+/**
+ * The Bot is making this call now, in front of the person. Said again on every redraw of a turn in
+ * flight, so it takes nothing back: what was left to them meanwhile stays with them.
+ */
 export function sawAsked(toolCallId: string): void {
   ofThisVisit.add(toolCallId);
+}
+
+/** The person pressed something on this card to make ready what it asks for. */
+export function actedOnCard(toolCallId: string): void {
+  actedOn.add(toolCallId);
   leftToThem.delete(toolCallId);
 }
 
 /**
  * This card offered to go on and was not pressed, or the person said no on it: whatever becomes ready
- * afterwards, going on is theirs to say, until they press something on it again ({@link sawAsked}).
+ * afterwards, going on is theirs to say, until they press something on it again ({@link actedOnCard}).
  */
 export function leaveToThem(toolCallId: string): void {
   leftToThem.add(toolCallId);
@@ -148,7 +170,8 @@ export function useCarryOn({
    * What has to be settled before the message goes out. If it fails nothing is sent, `error` says why
    * and Continue is offered; answering `false` sends nothing either, because the person changed their
    * mind while it was being settled, or the same card has gone on in another window. It is given what
-   * `offer` was pressed with, and whether nobody pressed and the card carries on by itself.
+   * `offer` was pressed with, and whether nobody pressed and the card carries on by itself. It is left to it
+   * then to ask whether the turn is still the last one; without it, that is asked here.
    */
   before?: (
     picked: string | undefined,
@@ -164,7 +187,9 @@ export function useCarryOn({
   byItself: boolean;
   error: Error | null;
 } {
-  const ask = useConversation()?.ask;
+  const conversation = useConversation();
+  const ask = conversation?.ask;
+  const turn = conversation?.turn?.how;
   const sawBlocked = useRef(false);
   // Only re-renders this card once it has sent, so `carried` is read again.
   const [, rerender] = useState(0);
@@ -174,7 +199,10 @@ export function useCarryOn({
 
   const toolCallId = place?.toolCallId;
   const carried = toolCallId ? hasCarriedOn(toolCallId) : false;
-  const can = Boolean(ask && toolCallId && place?.latest && ready === true);
+  // A turn that has just ended is still being looked at: neither spoken for nor left to them yet.
+  const can = Boolean(
+    ask && toolCallId && place?.latest && ready === true && turn !== "checking",
+  );
   const itself = can && !hold;
 
   const [error, setError] = useState<Error | null>(null);
@@ -193,15 +221,19 @@ export function useCarryOn({
     };
   }, [can]);
   const go = async (picked?: string, alone = false) => {
-    if (!before) return send();
+    if (!before && !alone) return send();
     if (!can || settling.current || carried) return;
     settling.current = true;
     setError(null);
     try {
-      if ((await before(picked, alone)) === false) {
+      const yes = before
+        ? (await before(picked, alone)) !== false
+        : await isLastTurn(conversation?.turn);
+      if (!yes) {
         leaveToThem(toolCallId as string);
         rerender((count) => count + 1);
-      } else if (may.current) sendRef.current();
+      } else if (may.current && (!alone || presentRef.current))
+        sendRef.current();
     } catch (failed) {
       setError(failed as Error);
     } finally {
@@ -212,12 +244,19 @@ export function useCarryOn({
   sendRef.current = send;
   const goRef = useRef(go);
   goRef.current = go;
+  /** Read again once the server has answered: what lets it speak by itself may be gone by then. */
+  const presentRef = useRef(false);
 
+  const pressed =
+    waited || (toolCallId !== undefined && actedOn.has(toolCallId));
   const present =
     !askFirst &&
     toolCallId !== undefined &&
     !leftToThem.has(toolCallId) &&
-    (waited || ofThisVisit.has(toolCallId));
+    (pressed || ofThisVisit.has(toolCallId)) &&
+    turn === "well" &&
+    place?.settled === true;
+  presentRef.current = present;
   const seen = present && (waited || sawBlocked.current);
   useEffect(() => {
     if (itself && present && (waited || sawBlocked.current))

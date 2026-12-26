@@ -1,6 +1,7 @@
 import {
   addApp,
   describeApps,
+  describeHeldApps,
   removeApp,
   setAppEnabled,
   testApp,
@@ -17,10 +18,13 @@ import { describeCandidates, toggleCandidate } from "./discover.js";
 import {
   addFolder,
   describeFolders,
+  describeHeldFolders,
   removeFolder,
   WRITE_WARNING,
 } from "./folders.js";
+import { createLook } from "./look.js";
 import {
+  codeTaken,
   describeState,
   forgetServer,
   forgetWarning,
@@ -40,6 +44,11 @@ import { describeUpdate, updateNow } from "./update.js";
 
 const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
+/** For the folders and apps, which are the connected account's. */
+const shared = createLook(invoke, readLists);
+/** The lists could not be read. They are read again once the runner settled one way or the other, a few times at most. */
+let unread = false;
+let readsLeft = 0;
 
 let submitting = false;
 /** The workspace page's 「连接这台电脑」 brought this window up (main.rs `show_connect`). */
@@ -52,12 +61,17 @@ let askedIn = "";
 let lastView = {};
 
 function render(view) {
-  if (codeTyped && view.state.state === "online") {
-    // Connected by the code: what the page asked for is done, and with the account the code was for.
+  if (codeTyped && codeTaken(view)) {
+    // Paired by the code: what the page asked for is done, and with the account the code was for.
     codeTyped = false;
     askedToConnect = false;
   }
   const screen = submitting ? "pairing" : screenFor(view, askedToConnect);
+  // Not while it is still starting: whatever is in the way of the runner then may yet go.
+  const settled = ["online", "offline", "failed", "stopped"].includes(
+    view.state.state,
+  );
+  if (settled && lastView.state?.state !== view.state.state) readsLeft = 3;
   lastView = view;
   $("start").hidden = screen !== "start";
   $("connect").hidden = screen !== "connect";
@@ -79,8 +93,16 @@ function render(view) {
       void refreshConnect(entering || connectDone);
     }
   }
+  // Another account may have been connected since the lists were read.
+  if (screen === "status" && shown !== "status") readShared();
+  // What was in the way of the runner was in the way of the lists: files in use, for the most part.
+  else if (screen === "status" && settled && unread && readsLeft > 0) {
+    readsLeft -= 1;
+    unread = false;
+    readLists();
+  }
   shown = screen;
-  // The folders are this computer's, offered once it is paired to somebody's 分身.
+  // The folders are the connected account's, offered once this computer is paired to it.
   $("folders").hidden = screen !== "status";
   $("apps").hidden = screen !== "status";
   $("desktop").hidden = screen !== "status";
@@ -410,9 +432,54 @@ $("form").addEventListener("submit", async (event) => {
   await refresh();
 });
 
+/** What nobody can be shown to have added is said above the list it is missing from. */
+function sayHeld(id, text) {
+  $(id).textContent = text;
+  $(id).hidden = !text;
+}
+
+/**
+ * The connected account's folders and apps, read again each time the window comes to show them. What
+ * the lists and forms held goes first: it may be another account's.
+ */
+function readShared() {
+  shared.afresh();
+  // A scan whose answer never arrives holds nothing up.
+  scansInFlight = 0;
+  for (const id of ["folder-list", "app-list", "discover-list"])
+    $(id).replaceChildren();
+  for (const id of [
+    "folder-empty",
+    "folder-error",
+    "app-empty",
+    "app-error",
+    "app-status",
+  ])
+    $(id).textContent = "";
+  sayHeld("folder-held", "");
+  sayHeld("app-held", "");
+  $("folder-form").reset();
+  renderWriteWarning();
+  $("app-form").reset();
+  renderAppKind();
+  lastDiscovered = undefined;
+  unread = false;
+  void refreshFolders();
+  void refreshApps();
+  void refreshDiscovered();
+}
+
+/** The lists only: what is being typed in the forms stays. */
+function readLists() {
+  void refreshFolders();
+  void refreshApps();
+  void refreshDiscovered();
+}
+
 /** The folder list, drawn from what the runner printed. Text only: a path is never markup. */
-function renderFolders(roots) {
+function renderFolders({ roots, held }) {
   const described = describeFolders(roots);
+  sayHeld("folder-held", describeHeldFolders(held));
   const list = $("folder-list");
   list.replaceChildren(
     ...described.items.map((item) => {
@@ -433,9 +500,9 @@ function renderFolders(roots) {
       remove.textContent = "移除";
       remove.setAttribute("aria-label", item.remove);
       remove.addEventListener("click", async () => {
-        const result = await removeFolder(item.ref, invoke);
+        const result = await removeFolder(item.ref, shared.change);
         if ("error" in result) $("folder-error").textContent = result.error;
-        else renderFolders(result.roots);
+        else renderFolders(result);
       });
       row.append(label, remove);
       return row;
@@ -446,8 +513,10 @@ function renderFolders(roots) {
 
 async function refreshFolders() {
   try {
-    renderFolders(await invoke("list_roots"));
+    renderFolders(await shared.ask("list_roots"));
+    $("folder-error").textContent = "";
   } catch (error) {
+    unread = true;
     $("folder-error").textContent = String(error);
   }
 }
@@ -469,7 +538,7 @@ $("folder-form").addEventListener("submit", async (event) => {
       path: $("folder-path").value,
       write: $("folder-write").checked,
     },
-    invoke,
+    shared.change,
   );
   if ("error" in result) {
     $("folder-error").textContent = result.error;
@@ -480,7 +549,7 @@ $("folder-form").addEventListener("submit", async (event) => {
   // Back to read only after each add, so the next folder is not made writable by accident.
   $("folder-write").checked = false;
   renderWriteWarning();
-  renderFolders(result.roots);
+  renderFolders(result);
 });
 
 /** The tray's 「添加本地文件夹…」 opens the window here (main.rs `show_folders`). */
@@ -493,8 +562,9 @@ window.showFolders = async () => {
 };
 
 /** The app list, drawn from what the runner printed (env values already masked). Text only. */
-function renderApps(apps) {
+function renderApps({ apps, held }) {
   const described = describeApps(apps);
+  sayHeld("app-held", describeHeldApps(held));
   $("app-list").replaceChildren(
     ...described.items.map((item) => {
       const row = document.createElement("li");
@@ -526,21 +596,21 @@ function renderApps(apps) {
         if ("error" in result) $("app-status").textContent = result.error;
         else if ("apps" in result) {
           $("app-status").textContent = "";
-          renderApps(result.apps);
+          renderApps(result);
         } else $("app-status").textContent = result.message;
       };
       actions.append(
         button("测试连接", `测试 ${item.name}`, async () => {
           $("app-status").textContent = "正在测试，请稍候…";
-          show(await testApp(item.ref, invoke));
+          show(await testApp(item.ref, shared.ask));
         }),
         button(item.toggle, `${item.toggle} ${item.name}`, async () => {
-          show(await setAppEnabled(item.ref, !item.enabled, invoke));
+          show(await setAppEnabled(item.ref, !item.enabled, shared.change));
         }),
         button(
           "删除",
           item.remove,
-          async () => show(await removeApp(item.ref, invoke)),
+          async () => show(await removeApp(item.ref, shared.change)),
           true,
         ),
       );
@@ -553,8 +623,10 @@ function renderApps(apps) {
 
 async function refreshApps() {
   try {
-    renderApps(await invoke("list_apps"));
+    renderApps(await shared.ask("list_apps"));
+    $("app-error").textContent = "";
   } catch (error) {
+    unread = true;
     $("app-error").textContent = String(error);
   }
 }
@@ -593,7 +665,7 @@ function renderDiscovered(reply) {
         $("discover-status").textContent = box.checked
           ? "正在启用并测试，请稍候…"
           : "";
-        const result = await toggleCandidate(item, box.checked, invoke);
+        const result = await toggleCandidate(item, box.checked, shared.change);
         $("discover-status").textContent =
           "error" in result ? result.error : result.message;
         // What the runner now says is the truth: redraw both lists from it.
@@ -616,7 +688,7 @@ async function refreshDiscovered(keepStatus) {
   scansInFlight += 1;
   $("discover-refresh").disabled = true;
   try {
-    const reply = await invoke("discover_apps");
+    const reply = await shared.ask("discover_apps");
     // A newer scan has been started since: its answer is the one to show.
     if (mine === scanSeq) {
       lastDiscovered = reply;
@@ -656,7 +728,7 @@ $("app-form").addEventListener("submit", async (event) => {
           cwd: $("app-cwd").value,
         }
       : { kind: "http", name: $("app-name").value, url: $("app-url").value },
-    invoke,
+    shared.change,
   );
   // The keys are write-only: gone from the field whether or not the add worked.
   $("app-env").value = "";
@@ -675,7 +747,7 @@ $("app-form").addEventListener("submit", async (event) => {
   ]) {
     $(id).value = "";
   }
-  renderApps(result.apps);
+  renderApps(result);
 });
 
 $("forget").addEventListener("click", () => {
@@ -727,10 +799,4 @@ $("restart").addEventListener("click", async () => {
 });
 
 await refresh();
-await refreshFolders();
-await refreshApps();
-// --- app discovery (sub-project 3) ---
-// Not awaited: a slow scan must not hold up the status polling below.
-refreshDiscovered();
-// --- end app discovery ---
 setInterval(refresh, 1000);
