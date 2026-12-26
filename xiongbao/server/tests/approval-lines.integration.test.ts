@@ -204,7 +204,11 @@ describe("work that names no line is named and put back the first time it is cla
   const closed: { runRef: string; stopped?: boolean }[] = [];
   let inOneConversation = 0;
   let most = 0;
+  /** Whether something else the server started has the conversation. */
+  let inUse = false;
   const work = async (by: string, what: string) => {
+    if (inUse)
+      throw Object.assign(new Error("in use"), { name: "ThreadBusyError" });
     ran.push({ by, what });
     inOneConversation += 1;
     most = Math.max(most, inOneConversation);
@@ -375,6 +379,44 @@ describe("work that names no line is named and put back the first time it is cla
         database.select().from(workItems).where(eq(workItems.key, key)),
       )
     )[0];
+
+  test("a decision and an answer whose conversation is in use wait for it: no try is spent, no computer held up", async () => {
+    const id = await person("busy");
+    const thread = `busy-${id}`;
+    const allowed = await approval(id, "host/run_command", thread);
+    const decision = await item("approval.resume", id, {
+      ownerUserId: id,
+      approvalId: allowed,
+      ...linesOf(id, { threadId: thread, toolRef: "host/run_command" }),
+    });
+    const answered = `busy-answer-${id}`;
+    const answer = await item("person.response", id, {
+      ...answerTo(id, answered),
+      threadId: answered,
+    });
+    inUse = true;
+    try {
+      for (let tries = 0; tries < 7; tries += 1) {
+        await passes(one);
+        await due();
+      }
+    } finally {
+      inUse = false;
+    }
+    expect(ran).toEqual([]);
+    for (const key of [decision, answer])
+      expect(await row(key)).toMatchObject({ attempts: 0, finishedAt: null });
+    expect((await row(decision))?.payload.computer).toBeNull();
+    await passes(one);
+    expect(ran.toSorted((a, b) => a.what.localeCompare(b.what))).toEqual(
+      [
+        { by: id, what: allowed },
+        { by: id, what: answered },
+      ].toSorted((a, b) => a.what.localeCompare(b.what)),
+    );
+    for (const key of [decision, answer])
+      expect((await row(key))?.finishedAt).not.toBeNull();
+  });
 
   test("different people: each one's work is given their own conversation and computer, then carried on once, as them", async () => {
     const left = [];
