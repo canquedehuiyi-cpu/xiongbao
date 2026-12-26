@@ -10,7 +10,7 @@ import { useConversation } from "@/lib/copilot/conversation";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import { deviceAbilities } from "@/lib/devices/abilities";
 import { useConnectChoice } from "@/lib/devices/connect-choice";
-import { deviceFacts } from "@/lib/devices/facts";
+import { deviceCalled, deviceFacts, noneChosen } from "@/lib/devices/facts";
 import { chooseDevice } from "@/lib/devices/mutations";
 import {
   deviceKeys,
@@ -25,8 +25,10 @@ export const COMPUTER_READY_MESSAGE = "电脑连接好了，请继续刚才的�
 /** 「暂不」以后替他说的一句，员工换个办法接着做。 */
 export const WITHOUT_COMPUTER_MESSAGE = "先不连接电脑，请用别的办法继续。";
 
-const named = (devices: readonly RegisteredDevice[]) =>
-  devices.map((device) => `「${device.name}」`).join("");
+const named = (
+  devices: readonly RegisteredDevice[],
+  list: readonly RegisteredDevice[] = devices,
+) => devices.map((device) => deviceCalled(device, list)).join("");
 
 /**
  * 任务要用到自己的电脑、而一台都没连着时画的卡片（`offer_connect_computer`）。
@@ -48,8 +50,8 @@ const named = (devices: readonly RegisteredDevice[]) =>
  * 接着做，得是他要的那台连上了（`lib/devices/connect-choice.ts`）。员工当着他的面问的，什么都没点、旧电脑自己上线，
  * 算：卡片上就是这么说的。翻回来看到的旧卡片（刷新过、重新登录过、账号停用又恢复）不算，连上以后只给「继续刚才的事」。点了连接别的、或者「暂不」以后旧电脑上线，不算：只说它连上了，用不用它由人按。
  *
- * 接着做以前先告诉服务器用哪一台（`chooseDevice`），答应了才替他说。只连上不说的话，几台都连着时服务器要靠猜：
- * 旧电脑抢先上线，事情就会做到旧电脑上，而这里写的是新电脑。告诉不成就不说，写明没成，由他再按一次。
+ * 接着做以前先告诉服务器用哪一台（`chooseDevice`），答应了才替他说。员工用哪一台是记着的，服务器从不自己换：只连上
+ * 不说，事情还是会去找原来那台。告诉不成就不说，写明没成，由他再按一次。几台里还没选过的，也在这里请他点一台。
  */
 export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   const queryClient = useQueryClient();
@@ -73,11 +75,8 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   /** 连着的、而且就是他要的那台。 */
   const wanted = (list: readonly RegisteredDevice[]) => {
     const online = list.filter((device) => device.online);
-    // 没有选过就跟着服务器：员工现在用的那台。它不在、别的连着，也不自己换过去。
-    if (!choice)
-      return list.some((device) => device.inUse)
-        ? online.find((device) => device.inUse)
-        : online[0];
+    // 没有点过就跟着服务器：员工用的那台。它不在、或者几台里还没选过，别的连着也不自己换过去。
+    if (!choice) return online.find((device) => device.inUse !== false);
     if (choice.kind === "here")
       return online.find((device) => device === pairedHere(here, list));
     if (choice.kind === "another")
@@ -135,6 +134,8 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   const awaited = choice
     ? undefined
     : list.find((device) => device.inUse && !device.online);
+  /** 电脑是有的，还没有选用哪一台：哪台连上了都不算，要他点。 */
+  const unsaid = !choice && noneChosen(list);
   /** 连满了，再连一台之前要先移除一台。 */
   const full = useFullSeats(own ? 0 : list.length);
   const [removing, setRemoving] = useState<string | null>(null);
@@ -163,12 +164,14 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
           {others.length > 0 ? (
             <p role="status">
               {awaited
-                ? `员工用的是「${awaited.name}」，它现在不在线。${named(others)}连着，不会自己换过去。`
-                : `${named(others)}现在连上了。${
-                    choice?.kind === "open"
-                      ? "你点过「暂不」"
-                      : "它不是你要连接的那台"
-                  }，所以员工没有接着做。`}
+                ? `员工用的是${deviceCalled(awaited, list)}，它现在不在线。${named(others, list)}连着，不会自己换过去。`
+                : unsaid
+                  ? `还没有选员工用哪一台电脑。现在连着的有${named(others, list)}。`
+                  : `${named(others, list)}现在连上了。${
+                      choice?.kind === "open"
+                        ? "你点过「暂不」"
+                        : "它不是你要连接的那台"
+                    }，所以员工没有接着做。`}
               {offer
                 ? `要用${others.length > 1 ? "其中一台" : "它"}，请点下面的按钮。`
                 : ""}
@@ -185,7 +188,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
               {named(list)}
               {list.length > 1 ? "都" : ""}不在线。还在用的话，打开它上面的「
               {productName()} 设备端」，通常会自动连上
-              {choice ? "" : then}。
+              {unsaid ? "，连上后在这里选用它" : choice ? "" : then}。
               {full
                 ? null
                 : here
@@ -268,7 +271,9 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
                 size="sm"
                 variant="outline"
               >
-                {others.length > 1 ? `用「${device.name}」继续` : "用它继续"}
+                {others.length > 1
+                  ? `用${deviceCalled(device, list)}继续`
+                  : "用它继续"}
               </Button>
             ))
           )}

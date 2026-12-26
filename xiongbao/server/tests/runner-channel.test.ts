@@ -1,12 +1,10 @@
-import { expect, setSystemTime, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { createRunnerTransport } from "../src/computer/runner-transport";
 import type { NavigateResult } from "../src/computer/schema";
 import {
   createDeviceChannel,
   DeviceOfflineError,
 } from "../src/devices/channel";
-import { runnerMessage } from "../src/devices/socket";
-import type { DeviceStore } from "../src/devices/store";
 
 /**
  * Ticket 017's dispatch channel: a request written to a socket the machine opened, answered by the
@@ -154,83 +152,6 @@ test("a connection says since when it is there; a new one starts again, and none
   expect(channel.connectedAt(tenant)).toBeNull();
 });
 
-test("a device is there since it was first heard from without a minute's gap, whatever its connections did", () => {
-  const minute = 60_000;
-  const start = Date.UTC(2026, 11, 26);
-  const other = { tenantId: "t-1", deviceId: "other" };
-  try {
-    setSystemTime(start);
-    const channel = createDeviceChannel();
-    expect(channel.presence(tenant)).toBeNull();
-    const first = channel.attach(tenant, fakeSocket([]));
-    setSystemTime(start + 0.9 * minute);
-    channel.heard(tenant);
-    // The line drops and is back within the minute: a new connection, the same presence.
-    channel.detach(first);
-    setSystemTime(start + 1.5 * minute);
-    expect(channel.presence(tenant)?.since).toBe(start);
-    channel.attach(tenant, fakeSocket([]));
-    expect(channel.connectedAt(tenant)).toBe(start + 1.5 * minute);
-    expect(channel.presence(tenant)?.since).toBe(start);
-    // Silent for a minute it is not there, though nobody has given its socket up yet.
-    setSystemTime(start + 2.5 * minute);
-    expect(channel.isReachable(tenant)).toBeTrue();
-    expect(channel.presence(tenant)).toBeNull();
-    // Another one's beat does not bring it back; its own starts again from here.
-    channel.heard(other);
-    expect(channel.presence(tenant)).toBeNull();
-    setSystemTime(start + 3 * minute);
-    channel.heard(tenant);
-    expect(channel.presence(tenant)?.since).toBe(start + 3 * minute);
-    expect(channel.presence(other)?.since).toBe(start + 2.5 * minute);
-    // Nobody else spoke in between, so nothing cleared its old entry: silent a minute, it starts again.
-    setSystemTime(start + 5 * minute);
-    channel.heard(tenant);
-    expect(channel.presence(tenant)).toEqual({
-      since: start + 5 * minute,
-      last: start + 5 * minute,
-    });
-  } finally {
-    setSystemTime();
-  }
-});
-
-test("a device that is talking is there, however long the database takes over what it says", async () => {
-  const start = Date.UTC(2026, 11, 26);
-  try {
-    setSystemTime(start);
-    const channel = createDeviceChannel();
-    const connection = channel.attach(tenant, fakeSocket([]));
-    const stalled = new Promise<never>(() => undefined);
-    const store = {
-      isCurrent: () => stalled,
-      heartbeat: () => stalled,
-    } as unknown as DeviceStore;
-    const beat = (from: string) =>
-      void runnerMessage(
-        { data: { runner: tenant, connection: from }, send: () => undefined },
-        store,
-        channel,
-        JSON.stringify({ type: "heartbeat" }),
-      );
-    for (let seconds = 20; seconds <= 120; seconds += 20) {
-      setSystemTime(start + seconds * 1000);
-      beat(connection);
-    }
-    expect(channel.presence(tenant)).toEqual({
-      since: start,
-      last: start + 120_000,
-    });
-    // A connection that is no longer the device's own says nothing about it.
-    channel.detach(connection);
-    setSystemTime(start + 200_000);
-    beat(connection);
-    expect(channel.presence(tenant)).toBeNull();
-  } finally {
-    setSystemTime();
-  }
-});
-
 test("nobody connected is said as an offline device, not as a failed action", async () => {
   const channel = createDeviceChannel();
   await expect(channel.dispatch(tenant, "exec", {})).rejects.toBeInstanceOf(
@@ -300,13 +221,18 @@ test("a browser action carries the employee the gateway named, not the one the c
   channel.attach(tenant, fakeSocket(sent));
   const transport = createRunnerTransport(channel);
 
-  const clicked = transport.post("runner:t-1/studio-1", "bot-1", "/click", {
-    ref: "deadbeef:e7",
-    snapshotId: 4,
-    // A forged pair, in the shape a caller could write it.
-    tenantId: "t-VICTIM",
-    botId: "someone-elses-bot",
-  });
+  const clicked = transport.post(
+    "runner:t-1/studio-1",
+    "bot-1",
+    "/click",
+    {
+      ref: "deadbeef:e7",
+      snapshotId: 4,
+      // A forged pair, in the shape a caller could write it.
+      tenantId: "t-VICTIM",
+      botId: "someone-elses-bot",
+    },
+  );
   const frame = JSON.parse(sent[0] ?? "{}") as {
     payload: Record<string, unknown>;
   };

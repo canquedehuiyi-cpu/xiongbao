@@ -1736,10 +1736,7 @@ await startupLifecycle.run(async (startup) => {
   };
   const deviceSelector = createDeviceSelector(deviceSelection);
   // Cloud mode: the one machine of a person that all their coworkers see (desktop and local apps).
-  const personDevices = createPersonDeviceSelector({
-    ...deviceSelection,
-    presence: (target) => deviceChannel.presence(target),
-  });
+  const personDevices = createPersonDeviceSelector(deviceSelection);
   async function deviceForBot(botId: string): Promise<DispatchTarget> {
     return await deviceSelector.forBot(botId);
   }
@@ -3438,19 +3435,18 @@ await startupLifecycle.run(async (startup) => {
       composioConfigured: Boolean(composioBroker),
       ...(composioBroker ? { directory: () => composioBroker.listApps() } : {}),
     }),
-    // 连接自己的电脑：一台都没连着时才有（没配对过、都关着、或换了电脑），给主人看一张「连接这台电脑」的卡片。只读，什么都不连接。
+    // 连接自己的电脑：员工用的那台没连着时才有（没配对过、关着、换了电脑、几台里还没选过），给主人看一张卡片。只读，什么都不连接。
     ...(await connectComputerTools({
       botId,
       actorId,
       ownerOf: deviceSelection.ownerOf,
-      // 几台里员工用的是哪一台，就只看那一台：他选的那台不在，别的连着也不自己换过去，要问他。
+      // 只看员工用的那一台：它不在、或者几台里还没选过，别的连着也不自己换过去，要问他。
       devicesOf: async (tenantId) => {
         const machines = await deviceStore.list(tenantId);
-        if (computerMachine === "device") return machines;
-        const target = personDevices.among(tenantId, machines);
-        return machines.filter((each) => each.deviceId === target?.deviceId);
+        return computerMachine === "device"
+          ? machines
+          : machines.filter((each) => each.inUse);
       },
-      onAsked: personDevices.askedToConnect,
     })),
     ...offeredHostAccessTools({
       sharesFolders: Boolean(process.env.XIONGBAO_DESKTOP_HOST_TOKEN),
@@ -7487,10 +7483,11 @@ await startupLifecycle.run(async (startup) => {
                 const owner = owners.get(agentId);
                 if (!owner) continue;
                 const machines = machinesByOwner.get(owner) ?? [];
+                const used = machines.find((each) => each.inUse);
                 const target =
                   computerMachine === "device"
                     ? deviceSelector.peek(agentId, owner, machines)
-                    : personDevices.among(owner, machines);
+                    : used && { tenantId: owner, deviceId: used.deviceId };
                 if (target) result.set(agentId, target);
               }
               return result;
@@ -7650,7 +7647,7 @@ await startupLifecycle.run(async (startup) => {
       },
       bootAuditStore,
       // 设备模式里每件任务各选各的电脑，没有「员工现在用的那一台」。
-      computerMachine === "device" ? undefined : personDevices,
+      computerMachine !== "device",
     ),
   );
   app.route("/api/runner", createRunnerRoutes(deviceStore, quota));

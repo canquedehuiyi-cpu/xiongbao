@@ -2,8 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { type AcpRelayDeps, createAcpRelay } from "../src/agents/acp/relay";
 import type { AcpTurnRow } from "../src/agents/acp/turns";
 import { createDeviceChannel } from "../src/devices/channel";
-import { runnerClose, runnerMessage, runnerOpen } from "../src/devices/socket";
-import type { DeviceOwner, DeviceStore } from "../src/devices/store";
+import {
+  type RunnerStore,
+  runnerClose,
+  runnerMessage,
+  runnerOpen,
+} from "../src/devices/socket";
+import type { DeviceOwner } from "../src/devices/store";
 import { createMemoryAcpTurnStore } from "./support/acp-turns-memory";
 
 /*
@@ -599,10 +604,10 @@ describe("runner socket and acp frames", () => {
     id: "dev-1",
     credentialVersion: "v1",
   };
-  const store = {
+  const store: RunnerStore = {
     isCurrent: async () => true,
     heartbeat: async () => undefined,
-  } as unknown as DeviceStore;
+  };
 
   function socket() {
     const channel = createDeviceChannel();
@@ -693,13 +698,13 @@ describe("runner socket and acp frames", () => {
   test("acp frames that arrive while the socket is still opening are taken in, in order, once it is registered", async () => {
     const channel = createDeviceChannel();
     let admit = (_value: boolean) => {};
-    const slowStore = {
+    const slowStore: RunnerStore = {
       isCurrent: () =>
         new Promise<boolean>((resolve) => {
           admit = resolve;
         }),
       heartbeat: async () => undefined,
-    } as unknown as DeviceStore;
+    };
     const ws = {
       data: { runner: owner } as {
         runner: typeof owner;
@@ -758,7 +763,7 @@ describe("runner socket and acp frames", () => {
     const channel = createDeviceChannel();
     let admit = (_value: boolean) => {};
     let calls = 0;
-    const store = {
+    const store: RunnerStore = {
       // The open's check is slow; the beat's own check is not.
       isCurrent: () =>
         ++calls === 1
@@ -767,7 +772,7 @@ describe("runner socket and acp frames", () => {
             })
           : Promise.resolve(true),
       heartbeat: async () => undefined,
-    } as unknown as DeviceStore;
+    };
     const sent: string[] = [];
     const ws = {
       data: { runner: owner } as {
@@ -822,10 +827,10 @@ describe("runner socket and acp frames", () => {
 
   test("acp frames held by a socket that is refused are dropped", async () => {
     const channel = createDeviceChannel();
-    const refusing = {
+    const refusing: RunnerStore = {
       isCurrent: async () => false,
       heartbeat: async () => undefined,
-    } as unknown as DeviceStore;
+    };
     const closed: number[] = [];
     const ws = {
       data: { runner: owner } as { runner: typeof owner; connection?: string },

@@ -681,6 +681,42 @@ test("with several on that were not chosen, each has a button with its own name"
   expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]);
 });
 
+test("several and none said to be the one: whichever is on waits to be picked, and is told by number from its namesake", async () => {
+  const twin = { id: "d3", deviceId: "laptop-9f31c2", name: old.name };
+  devices = [
+    { ...old, online: false, inUse: false },
+    { ...twin, online: false, inUse: false },
+  ];
+  const view = draw(place());
+  await view.findByText(/都不在线/);
+  expect(view.container.textContent).toContain("连上后在这里选用它");
+  expect(view.container.textContent).not.toContain("员工会接着做");
+  await view.read([
+    { ...old, online: true, inUse: false },
+    { ...twin, online: true, inUse: false },
+  ]);
+  await view.findByText(/还没有选员工用哪一台电脑。现在连着的有/);
+  expect(view.asked).toEqual([]);
+  expect(uses()).toEqual([]);
+  await view.user.click(
+    view.getByRole("button", { name: "用「我的笔记本」（尾号 9f31c2）继续" }),
+  );
+  await waitFor(() => expect(uses()).toEqual(["POST /api/devices/d3/use"]));
+  expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]);
+});
+
+test("the one they used was removed and one is left: it is not taken for the new one", async () => {
+  devices = [{ ...old, online: false, inUse: false }];
+  const view = draw(place());
+  await view.findByText(/不在线/);
+  await view.read([{ ...old, online: true, inUse: false }]);
+  await view.findByText(/还没有选员工用哪一台电脑。/);
+  await settleReactWork();
+  expect(view.asked).toEqual([]);
+  await view.user.click(view.getByRole("button", { name: "用它继续" }));
+  await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
+});
+
 test("an older card, and one in a group, change nothing about which computer is used", async () => {
   for (const at of [place(false), undefined]) {
     devices = [{ ...old, online: false, inUse: true }];
