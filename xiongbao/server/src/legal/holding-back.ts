@@ -32,6 +32,7 @@ const STOPS: readonly (readonly [method: string, path: string])[] = [
   ["POST", "/api/proactive/suggestions/:id/dismiss"],
   ["POST", "/api/approvals/questions/:id/dismiss"],
   // Tasks and flows.
+  ["DELETE", "/api/board-cards/:id"],
   ["POST", "/api/tasks/:id/cancel"],
   ["POST", "/api/group-pipelines/runs/:id/abort"],
   ["POST", "/api/wakerflows/:id/generate/cancel"],
@@ -46,30 +47,64 @@ const STOPS: readonly (readonly [method: string, path: string])[] = [
   ["POST", "/api/admin/enterprise/people/:id/terminate-computers"],
 ];
 
-/** One address switches both ways, so the body has to say it is the way that stops. */
-const SWITCHES: readonly (readonly [
-  method: string,
-  path: string,
-  field: string,
-  off: boolean,
-])[] = [
-  ["PUT", "/api/routines/:id/enabled", "enabled", false],
-  ["PUT", "/api/automations/:id/enabled", "enabled", false],
-  ["PUT", "/api/automations/:id/triggers/:trigger/enabled", "enabled", false],
-  ["PUT", "/api/responsibilities/triggers/:id/enabled", "enabled", false],
-  ["PATCH", "/api/proactive/settings/:id", "enabled", false],
-  ["PUT", "/api/agents/:id/heartbeat", "enabled", false],
-  ["POST", "/api/admin/people/:id/access", "revoked", true],
+/** One address goes both ways, so the body has to say it is the way that stops. */
+const SWITCHES: readonly {
+  method: string;
+  path: string;
+  /** The field that says which way, and what it says to stop. */
+  says: readonly [field: string, off: unknown];
+  /** What else the body may hold: only which one is meant. */
+  beside?: readonly string[];
+}[] = [
+  {
+    method: "PUT",
+    path: "/api/routines/:id/enabled",
+    says: ["enabled", false],
+  },
+  {
+    method: "PUT",
+    path: "/api/automations/:id/enabled",
+    says: ["enabled", false],
+  },
+  {
+    method: "PUT",
+    path: "/api/automations/:id/triggers/:trigger/enabled",
+    says: ["enabled", false],
+  },
+  {
+    method: "PUT",
+    path: "/api/responsibilities/triggers/:id/enabled",
+    says: ["enabled", false],
+  },
+  {
+    method: "PATCH",
+    path: "/api/proactive/settings/:id",
+    says: ["enabled", false],
+  },
+  {
+    method: "PUT",
+    path: "/api/agents/:id/heartbeat",
+    says: ["enabled", false],
+  },
+  {
+    method: "POST",
+    path: "/api/admin/people/:id/access",
+    says: ["revoked", true],
+  },
+  {
+    method: "POST",
+    path: "/api/computers/fleet",
+    says: ["action", "stop"],
+    beside: ["computer", "botId"],
+  },
 ];
 
 const matcher = (path: string) =>
   new RegExp(`^${path.replace(/:[a-z]+/g, "[^/]+")}$`);
 const stops = STOPS.map(([method, path]) => ({ method, path: matcher(path) }));
-const switches = SWITCHES.map(([method, path, field, off]) => ({
-  method,
-  path: matcher(path),
-  field,
-  off,
+const switches = SWITCHES.map((route) => ({
+  ...route,
+  path: matcher(route.path),
 }));
 
 /** Whether this request does nothing but end work, or switch it off. */
@@ -89,11 +124,13 @@ export async function onlyStopsWork(
   } catch {
     return false;
   }
-  // Nothing beside the switch, so an edit cannot come along with it.
+  if (typeof body !== "object" || body === null) return false;
+  const [field, off] = both.says;
+  // Nothing else in it, so an edit cannot come along with the switch.
   return (
-    typeof body === "object" &&
-    body !== null &&
-    Object.keys(body).length === 1 &&
-    (body as Record<string, unknown>)[both.field] === both.off
+    (body as Record<string, unknown>)[field] === off &&
+    Object.keys(body).every(
+      (key) => key === field || both.beside?.includes(key),
+    )
   );
 }

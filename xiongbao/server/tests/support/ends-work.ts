@@ -34,6 +34,7 @@ export const ENDS_WORK: readonly Ask[] = [
   ["POST", `/api/proactive/suggestions/${ID}/dismiss`],
   ["POST", `/api/approvals/questions/${ID}/dismiss`],
   ["PUT", `/api/agents/${ID}/heartbeat`, { enabled: false }],
+  ["DELETE", `/api/board-cards/${ID}`],
   ["POST", `/api/tasks/${ID}/cancel`],
   ["POST", `/api/group-pipelines/runs/${ID}/abort`],
   ["POST", `/api/wakerflows/${ID}/generate/cancel`, { requestId: OTHER }],
@@ -50,6 +51,11 @@ export const ADMIN_ENDS_WORK: readonly Ask[] = [
   ["POST", `/api/admin/people/${ID}/access`, { revoked: true }],
   ["POST", `/api/platform/tenants/${ID}/suspend`],
   ["POST", `/api/admin/enterprise/people/${ID}/terminate-computers`],
+  [
+    "POST",
+    "/api/computers/fleet",
+    { action: "stop", computer: `person:${ID}`, botId: OTHER },
+  ],
 ];
 
 /** What looks like one of them and starts work, answers a Bot, or loosens something. */
@@ -82,6 +88,18 @@ export const STILL_WAITS: readonly Ask[] = [
   ["POST", `/api/proactive/suggestions/${ID}/start`],
   ["POST", `/api/sign-in-requests/${ID}/cancel`],
   ["DELETE", `/api/approvals/rules/${ID}`],
+  ["POST", "/api/computers/fleet", { computer: `person:${ID}` }],
+  [
+    "POST",
+    "/api/computers/fleet",
+    { action: "reset", computer: `person:${ID}` },
+  ],
+  [
+    "POST",
+    "/api/computers/fleet",
+    { action: "stop", computer: `person:${ID}`, image: "new" },
+  ],
+  ["POST", "/api/board-cards", { title: "more" }],
   ["POST", `/api/computers/${ID}/control/release`],
   ["POST", `/api/computers/${ID}/computers/reset`],
   ["POST", `/api/group-pipelines/runs/${ID}/resume`],
