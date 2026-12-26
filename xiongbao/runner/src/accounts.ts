@@ -699,6 +699,25 @@ export function createAccounts(
     }
   };
 
+  /** It is opened by the token it was left with, so it was not replaced after all, whatever a note says. */
+  const usedAgain = (id: string) => {
+    const notes = boxed().map((note): [Note, string] => [
+      note,
+      join(boxes, note.id, ACCOUNT_FILE),
+    ]);
+    const here = readNote(noteFile);
+    if (here) notes.push([here, noteFile]);
+    for (const [note, file] of notes) {
+      const { folders = [], apps = [] } = note.chosen ?? {};
+      if (!folders.includes(id) && !apps.includes(id)) continue;
+      const others = (list: string[]) => list.filter((box) => box !== id);
+      write(
+        { ...note, chosen: { folders: others(folders), apps: others(apps) } },
+        file,
+      );
+    }
+  };
+
   /** What a version without accounts left here, for the one pairing it has. */
   const adopt = (credentials: RunnerCredentials, note: Note | null): Note => {
     const own = fresh(
@@ -721,9 +740,17 @@ export function createAccounts(
   const reunite = (here: Note): Note => {
     if (here.account === null || !isNothing(lying(places.dataDir, openPaths)))
       return here;
+    let others: Note[];
+    try {
+      others = boxed();
+    } catch (error) {
+      // One that cannot be read may say that another was replaced. Whose this is, is known all the same.
+      if (error instanceof AccountsError) return here;
+      throw error;
+    }
     const before = missed([
       here,
-      ...boxed().filter(
+      ...others.filter(
         ({ account, server }) =>
           account === here.account && server === here.server,
       ),
@@ -798,6 +825,7 @@ export function createAccounts(
       // Cut off between moving the files and writing the token down: the token decides.
       const own = boxOf((note) => note.pairings.includes(hash));
       if (!own) return opened(adopt(credentials, here));
+      usedAgain(own.id);
       replace(here, own);
       return opened(own);
     },

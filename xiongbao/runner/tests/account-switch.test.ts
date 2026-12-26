@@ -14,6 +14,8 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
+  rmdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -577,6 +579,26 @@ test("files in use, and the same account connects again: nothing has to be moved
   await pc.pair("jia");
   expect(pc.told("jia")).toEqual({ folders: ["合同"], apps: ["甲的邮箱"] });
   closed();
+}, 60_000);
+
+test("another account's note cannot be read: the connected one starts and connects again all the same", async () => {
+  const pc = await jias();
+  await pc.pair("yi");
+  await pc.stop();
+  const box = readdirSync(join(pc.data, "runner-accounts"))
+    .map((name) => join(pc.data, "runner-accounts", name))
+    .find((path) => existsSync(join(path, "runner-account.json")));
+  const note = join(String(box), "runner-account.json");
+  renameSync(note, `${note}.kept`);
+  mkdirSync(note);
+  await pc.start("yi");
+  await pc.pair("yi");
+  expect(pc.told("yi")).toEqual(NOTHING);
+  await pc.stop();
+  rmdirSync(note);
+  renameSync(`${note}.kept`, note);
+  await pc.pair("jia");
+  expect(pc.told("jia")).toEqual({ folders: ["合同"], apps: ["甲的邮箱"] });
 }, 60_000);
 
 test("files in use: the code is not spent, and the same one works once they are closed", async () => {
