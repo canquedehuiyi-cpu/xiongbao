@@ -95,7 +95,7 @@ export function describeHeldFolders(held) {
   const said = [];
   if (held?.folders) {
     said.push(
-      `以前在这台电脑上添加过 ${held.folders} 个文件夹，分不清是不是这个账号在这台服务器上添加的，所以现在没有给员工用。要用请在下面重新添加。`,
+      `以前在这台电脑上添加过 ${held.folders} 个文件夹，分不清是不是这个账号在这台服务器上添加的，所以现在没有给员工用。要用请在下面重新添加；添加一个以后，这句提醒就不再出现，请一次加全。`,
     );
   }
   if (held?.files) {

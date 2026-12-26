@@ -25,6 +25,7 @@ import {
   workItems,
 } from "../db/schema";
 import { NOBODY_TENANTS } from "../db/schema/tenant";
+import { consentDue, consentGiven } from "../legal/gate";
 import { isAccessRevoked } from "../tenant/access";
 import {
   assertPersonTenant,
@@ -102,6 +103,8 @@ export async function offerChannelsAwaitingSummary(
           isNull(channels.deletedAt),
           // Nobody's conversation has nobody to name it for, and must not take a place below.
           notInArray(channels.tenantId, [...NOBODY_TENANTS]),
+          // Naming asks the model, which nothing does for somebody who has yet to agree to the terms.
+          consentGiven(channels.tenantId),
           sql`${channels.lastMessageAt} is not null`,
           /*
            * Not one the queue already holds a row for, pending or settled.
@@ -357,7 +360,11 @@ async function summariseOne(
   if (!excerpt) return "not yet";
 
   // 停用了的人的对话不再花模型起名。没有名字的过一阵会再排上，恢复以后就有了。
-  if (await isAccessRevoked(options.database, tenant))
+  // 还没同意协议的人也一样。
+  if (
+    (await isAccessRevoked(options.database, tenant)) ||
+    (await consentDue(tenant))
+  )
     return "nothing to name it with";
 
   // Final, unlike the two above: no key or nothing usable does not change a minute later.

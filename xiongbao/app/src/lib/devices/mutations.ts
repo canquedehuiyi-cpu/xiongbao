@@ -39,8 +39,12 @@ type OnCard = { card: string; conversation?: string | undefined };
 
 /** What is about to go on with its task, and on whose word. */
 export type GoingOn = OnCard & {
-  /** Nobody pressed: only after the turn this page watched end, and while that is still the newest. */
+  /**
+   * Not the press itself but some time after one, now that the computer is there: only if that press is
+   * still the last thing they said on the card, and the turn this page watched end is still the newest.
+   */
   byItself: boolean;
+  press?: number | undefined;
   after?: { threadId: string; runId: string } | undefined;
   /** They were told it may have gone on already, or this page itself has said so before: once more. */
   again?: boolean;
@@ -52,8 +56,8 @@ export type GoingOn = OnCard & {
  *
  * `going` names the card that is about to go on. Then the answer may be that nothing was changed and
  * nothing may be said: `gone`, the same card went on already, perhaps in another window (a browser and
- * the desktop client share no storage); `theirs`, nobody pressed and the person has moved on or said no
- * in one, which this window has not read yet.
+ * the desktop client share no storage); `theirs`, it would go on by itself, and the person has moved on,
+ * said no or chosen otherwise since they pressed, which this window has not read yet.
  */
 export async function chooseDevice(
   id: string,
@@ -81,11 +85,13 @@ let saying: Promise<unknown> = Promise.resolve();
 
 /**
  * What the person pressed on a card that asks for a computer: not now, or connect one. Kept on the
- * server as well, for their other windows: a computer that comes online by itself is taken as leave to
- * go on there, unless they said no here. Tried twice; a window that cannot reach the server says so
- * about everything else already.
+ * server as well, for their other windows: only the one with the last word on a card may go on by itself
+ * once a computer is there. `press` says which 「connect」 it was. Tried twice; a window that cannot reach
+ * the server says so about everything else already.
  */
-export function sayOnCard(said: OnCard & { said: "later" | "connect" }): void {
+export function sayOnCard(
+  said: OnCard & ({ said: "later" } | { said: "connect"; press: number }),
+): void {
   const tell = () =>
     client("/api/devices/cards", {
       method: "POST",

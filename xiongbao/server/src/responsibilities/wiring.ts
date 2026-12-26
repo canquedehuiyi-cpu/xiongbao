@@ -7,11 +7,12 @@ import type { AgentProfileStore } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
 import { toolParameters } from "../agents/tool-parameters";
 import { serverTurnAdmission } from "../agents/turn-admission";
+import { PERSON_QUESTION_WAITING } from "../approvals/question-resume";
 import {
   parseApprovalContinuation,
   parseApprovalResult,
 } from "../approvals/types";
-import type { AuditInitiator, AuditStore } from "../audit";
+import { type AuditStore, carriedOnBy } from "../audit";
 import type { ChannelStore } from "../channels/routes";
 import type { ComputerGateway } from "../computer/gateway";
 import { createHeadlessComputerTools } from "../computer/headless-tools";
@@ -24,6 +25,7 @@ import {
   type RunnerLike,
 } from "../routines/run-turn";
 import type { TaskProjector } from "../tasks/projector";
+import type { HoldConversation } from "../threads/one-at-a-time";
 import { markUntrusted } from "../untrusted-content";
 import { createWorkQueue } from "../work/queue";
 import type { SignInOfWork } from "../xiongbao-account/sign-in";
@@ -67,6 +69,8 @@ export function createServerResponsibilityEngine(deps: {
   ) => Promise<void>;
   /** How long a run waits for a busy conversation. `BUSY_RETRY` unless a test says otherwise. */
   busyRetry?: BusyRetry;
+  /** Take the conversation a run works in, before its card: see the engine's own `hold`. */
+  hold?: HoldConversation;
   /** An event that woke a coworker is board work too (ticket 020): same projector, same ceiling. */
   board?: Pick<TaskProjector, "opened" | "finished">;
   quota?: QuotaService;
@@ -104,6 +108,7 @@ export function createServerResponsibilityEngine(deps: {
       store: responsibilityStore,
       queue: responsibilityQueue,
       ...(deps.busyRetry ? { busyRetry: deps.busyRetry } : {}),
+      ...(deps.hold ? { hold: deps.hold } : {}),
       ...(deps.board ? { board: deps.board } : {}),
       ...(deps.quota ? { quota: deps.quota } : {}),
       ...(deps.deviceIdOf ? { deviceIdOf: deps.deviceIdOf } : {}),
@@ -114,11 +119,16 @@ export function createServerResponsibilityEngine(deps: {
       runTurn: async (context) => {
         // A goal on trial is marked on its initiator, which every door that holds a run to reading
         // asks (`isReadOnlyInitiator`). Read off the goal as this run began, never from the event.
-        const initiator: AuditInitiator = {
-          kind: "responsibility",
-          id: context.responsibilityId,
-          ...(context.trial ? { trial: true as const } : {}),
-        };
+        const initiator = carriedOnBy(
+          {
+            kind: "responsibility",
+            id: context.responsibilityId,
+            ...(context.trial ? { trial: true as const } : {}),
+          },
+          context.continuation?.waiting.kind === PERSON_QUESTION_WAITING
+            ? { said: true }
+            : undefined,
+        );
         const tools = responsibilityTools({
           store: responsibilityStore,
           engine: responsibilityEngine,
@@ -209,6 +219,7 @@ export function createServerResponsibilityEngine(deps: {
           routineId: context.responsibilityId,
           agentId: context.agentId,
           threadId: context.threadId,
+          runId: context.turnRunId,
           initiator,
           signal: context.signal,
           /*

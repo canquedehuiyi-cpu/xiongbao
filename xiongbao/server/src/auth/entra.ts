@@ -103,7 +103,7 @@ function resourceOf(scope: string): string {
 }
 
 /** A bearer token shaped like a JWT, or nothing. Other bearer tokens here are not Entra's to read. */
-function bearerJwt(headers: Headers): string | null {
+export function bearerJwt(headers: Headers): string | null {
   const match = headers
     .get("authorization")
     ?.match(/^Bearer\s+([\w-]+\.[\w-]+\.[\w-]+)$/i);
@@ -116,6 +116,8 @@ export function createEntra(options: {
   auth: ReturnType<typeof createAuth>;
   database: Database;
   isRevoked?: (email: string) => Promise<boolean>;
+  /** Only 熊宝 accounts may sign in, and a Microsoft token is not one. */
+  accountOnly?: boolean;
 }) {
   const { microsoft, authConfig, auth } = options;
   const enterprise = createEnterpriseStore(options.database);
@@ -162,13 +164,14 @@ export function createEntra(options: {
    *
    * A browser's session is checked once, when it is created, and ended when the person is removed.
    * A token has no session for a removal to end, so the same three questions are asked of each
-   * request instead: whether SSO is required, whether the address's domain is admitted, and whether
+   * request instead: whether this way in is closed, whether the address's domain is admitted, and whether
    * an admin removed the person.
    */
   async function admits(email: string): Promise<boolean> {
     const verdict = await decideSignInMethod({
       method: "oauth",
       email,
+      accountOnly: options.accountOnly === true,
       ssoRequired: async () => (await enterprise.settings()).ssoRequired,
       initialAdminEmails: authConfig.initialAdminEmails,
     });

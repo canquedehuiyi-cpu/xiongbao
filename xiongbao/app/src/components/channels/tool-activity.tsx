@@ -710,7 +710,8 @@ const SUBTASK_SENTENCES: [RegExp, (matched: RegExpExecArray) => string][] = [
     () => "这次运行被取消了，没能给出答案。",
   ],
   [
-    /^The subagent did not finish: The Bot stopped before it finished/,
+    // 后一句是现在的说法，前一句是以前存下的。
+    /^The subagent did not finish: (?:The Bot stopped before it finished|员工还没说完就停下了)/,
     () => "它在给出答案之前停了下来。",
   ],
   [

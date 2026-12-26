@@ -20,6 +20,7 @@ import {
   sameToken,
 } from "./agents/callback-token";
 import { computerAccessCheck } from "./agents/computer-access";
+import { HANDOFF_KIND } from "./agents/handoff";
 import { deploymentCanIsolate } from "./agents/isolation";
 import {
   type BotLifecycleServices,
@@ -68,6 +69,8 @@ import {
   requireAdmin,
 } from "./auth/guards";
 import type { IdentityProviderStore } from "./auth/identity-provider-store";
+import { createInvitationRoutes } from "./auth/invitation-routes";
+import type { InvitationStore } from "./auth/invitations";
 import { desktopAuthPage } from "./auth/native-browser";
 import {
   type BotBrowserRouteDeps,
@@ -133,6 +136,9 @@ import type { HostAccessBroker } from "./host-access/broker";
 import { createHostAccessRoutes } from "./host-access/routes";
 import { identityRoutes } from "./identity/routes";
 import type { IdentityStore } from "./identity/store";
+import type { LegalConsent } from "./legal/consent";
+import type { PublishedLegal } from "./legal/materials";
+import { createConsentRoutes, createLegalRoutes } from "./legal/routes";
 import type { LocalLearningEngine } from "./local-learning/engine";
 import { createLocalLearningRoutes } from "./local-learning/routes";
 import type { MemoryIngestion } from "./memory/ingestion";
@@ -146,6 +152,7 @@ import type { DeploymentCredential } from "./models/run-credential";
 import { parsePageLimit } from "./paging";
 import { createPasswordRoutes, createSignInRoutes } from "./passwords/routes";
 import type { SignInService } from "./passwords/service";
+import { type ClosureStore, createClosureRoutes } from "./people/closure";
 import type { OnboardingStore } from "./people/onboarding";
 import { createProfileRoutes, type ProfileStore } from "./people/profile";
 import { MAX_PAGE, type PeopleStore } from "./people/store";
@@ -216,6 +223,7 @@ import type { TaskStore } from "./tasks/store";
 import { createTeamBotRoutes } from "./team-bots/routes";
 import type { TeamBots } from "./team-bots/team-bots";
 import { capabilityFor, currentTenant, runAsTenant } from "./tenant/context";
+import { withQueuedSignIn } from "./tenant/sign-in-frame";
 import type { PackageStatusReader } from "./tenant-package";
 import {
   INSTRUCTIONS_LIMIT,
@@ -233,7 +241,8 @@ import {
 } from "./web-bot-auth";
 import { createWhatIfRoutes } from "./what-if";
 import type { GovernanceReaders } from "./what-if-check";
-import { withRequestSignIn } from "./xiongbao-account/sign-in";
+import type { InviteeLookup } from "./xiongbao-account/invitee";
+import { endedAtCut, withRequestSignIn } from "./xiongbao-account/sign-in";
 
 /**
  * How much of a multipart body is boundary, headers and other fields rather than file.
@@ -670,6 +679,18 @@ export function createApp(
   /** The GitHub sign-in callback, built by the caller; mounted behind requireUser ahead of /api/identity. */
   identityGithubCallback?: Hono<{ Variables: AppVariables }>,
   profileStore?: ProfileStore,
+  /**
+   * Coming in and going out: the texts people agree to, the invitations that let somebody new register,
+   * and a person closing their own account. Each part absent answers that this deployment has none.
+   */
+  membership: {
+    legal?: PublishedLegal | null;
+    consent?: LegalConsent;
+    invitations?: InvitationStore;
+    /** Inviting a 熊宝 account by its number, where people sign in with one. */
+    invitee?: InviteeLookup;
+    closure?: ClosureStore;
+  } = {},
 ) {
   const app = new Hono<{ Variables: AppVariables }>();
   // 全站基础安全响应头：页面、/api 和静态文件都带上；路由自己设过的不覆盖（security-headers.ts）。
@@ -686,6 +707,7 @@ export function createApp(
 
   app.get("/health", (context) => context.json({ status: "ok" }));
   app.route("/", createReleaseStatusRoutes());
+  app.route("/api/legal", createLegalRoutes(membership.legal ?? null));
   // The public key Bots' browsers sign their requests with, where Cloudflare and any other verifier
   // look for it. Public by design, and absent when Web Bot Auth is off. See web-bot-auth.ts.
   const webBotAuth = config.webBotAuth;
@@ -694,6 +716,9 @@ export function createApp(
       webBotAuthDirectory(context.req.raw, webBotAuth),
     );
   }
+  const ssoRequired = () =>
+    enterpriseControls()?.snapshot()?.settings.ssoRequired === true;
+
   // Projected, never the raw runtime. config.runtime carries the Intelligence contract, including
   // INTELLIGENCE_API_KEY and the licence token, and this endpoint is reachable by anyone. Returning
   // the object wholesale would serve deployment secrets to the browser. Add fields here explicitly.
@@ -780,8 +805,7 @@ export function createApp(
        * Whether an administrator requires SSO. The screen then leads with SSO and keeps social
        * sign-in only as the administrators' audited break-glass; the server refuses everybody else.
        */
-      ssoRequired:
-        enterpriseControls()?.snapshot()?.settings.ssoRequired === true,
+      ssoRequired: ssoRequired(),
       /*
        * Whether this deployment answers the password form at all.
        *
@@ -795,6 +819,12 @@ export function createApp(
       xiongbaoAccount: config.xiongbaoAccount
         ? { only: config.xiongbaoAccount.only }
         : null,
+      /*
+       * Whether anybody may register here, or only somebody who was invited. The screen leaves out its
+       * registration half from this; the refusal is the server's (`auth/sign-up-gate.ts`).
+       */
+      openSignUp:
+        emailPasswordAvailable(config) && config.auth?.signUp === "open",
       /*
        * Whether a person's chat has its computer tools run by the server (期九): the page then only
        * draws them, and a turn goes on with the page closed. A deployment switch with nothing secret
@@ -1111,6 +1141,9 @@ export function createApp(
         onboarding: onboardingStore
           ? await onboardingStore.status(context.var.actor.id)
           : null,
+        // The published terms and privacy policy this person has not agreed to yet send them there first.
+        legalConsentDue:
+          (await membership.consent?.due(context.var.actor.id)) ?? false,
       },
       /*
        * The XiongBao release this server runs, drawn small under the person's name. Here rather than
@@ -1121,6 +1154,14 @@ export function createApp(
     }),
   );
   app.route("/api/me/profile", createProfileRoutes(requireUser, profileStore));
+  app.route(
+    "/api/me/legal-consent",
+    createConsentRoutes(requireUser, membership.consent),
+  );
+  app.route(
+    "/api/me/closure",
+    createClosureRoutes(requireUser, membership.closure, auditStore),
+  );
   app.post("/api/me/onboarding", requireUser, async (context) => {
     if (!onboardingStore) {
       return context.json({ error: "新手引导暂不可用。" }, 503);
@@ -1460,6 +1501,21 @@ export function createApp(
         ...(auditStore ? { auditStore } : {}),
       }),
     );
+  app.route(
+    "/api/admin/people/invitations",
+    createInvitationRoutes({
+      requireAdminUser,
+      denied: (context) => requireAdmin(context) ?? staleAdminRefusal(context),
+      invitations: membership.invitations,
+      invitee: membership.invitee,
+      accountOnly: config.xiongbaoAccount?.only === true,
+      signUp: config.auth?.signUp ?? "invite",
+      allowedEmailDomains: config.auth?.allowedEmailDomains ?? [],
+      ssoRequired,
+      appUrl: config.appUrl ?? config.auth?.baseUrl ?? "",
+      auditStore,
+    }),
+  );
   /*
    * Who is here, and what they may do.
    *
@@ -2707,16 +2763,39 @@ export function createApp(
       const frame = callbackFrameFor(verdict);
       if (frame === null)
         return context.json({ error: "Not authorised." }, 403);
+      // A Bot answering a hop: what it does is that hop's doing, as in its in-process turn.
+      const { handoff, endsWithAccount } = verdict.run;
+      const inHop = <T>(work: () => T): T =>
+        handoff
+          ? withQueuedSignIn(
+              { kind: HANDOFF_KIND, key: handoff.key },
+              verdict.actorId,
+              work,
+            )
+          : work();
+      /*
+       * A turn that ended when its person's 熊宝 sign-in was cut, while they still have their own: an
+       * agent on another server may be the last to hear. As good as expired, and answered the same.
+       * The credential says which run that is. A hop is known by its mark in the queue as well, unless
+       * the person let its Bot go on since: that turn does not end with the account.
+       */
+      if (
+        endsWithAccount &&
+        (await inHop(() => endedAtCut(verdict.actorId, endsWithAccount, true)))
+      )
+        return context.json({ error: "Not authorised." }, 401);
       return runAsTenant(frame, async () => {
         try {
-          const deploymentResult = await deploymentToolCaller?.({
-            name: parsedCall.value.ref,
-            args: parsedCall.value.args,
-            botId: verdict.botId,
-            actorId: verdict.actorId,
-            initiator: verdict.initiator,
-            run: verdict.run,
-          });
+          const deploymentResult = await inHop(() =>
+            deploymentToolCaller?.({
+              name: parsedCall.value.ref,
+              args: parsedCall.value.args,
+              botId: verdict.botId,
+              actorId: verdict.actorId,
+              initiator: verdict.initiator,
+              run: verdict.run,
+            }),
+          );
           if (deploymentResult) return context.json(deploymentResult);
 
           if (!pluginStore) {

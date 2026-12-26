@@ -14,6 +14,7 @@ import {
   responsibilityTriggers,
 } from "../db/schema/responsibilities";
 import { workItems } from "../db/schema/work";
+import { switchedOnAgain, writeTakenBack } from "../threads/called-off";
 import {
   afterEdit,
   arrangedNow,
@@ -21,6 +22,7 @@ import {
   REOPEN_NEEDS_REVIEW,
   reviewNeeded,
 } from "../xiongbao-account/sign-in";
+import { goalCutReason } from "./account-cut";
 import { NEVER_STARTED, RESPONSIBILITY_RUN_KIND } from "./engine";
 import {
   eventSubject,
@@ -284,7 +286,7 @@ export function createResponsibilityStore(
         return row;
       });
     },
-    async transition(ownerUserId, id, status) {
+    async transition(ownerUserId, id, status, { byItself = false } = {}) {
       if (!["active", "paused", "completed"].includes(status))
         throw new ResponsibilityRefusedError(
           "Choose active, paused or completed.",
@@ -301,6 +303,13 @@ export function createResponsibilityStore(
           throw new ResponsibilityRefusedError(
             reviewNeeded(REOPEN_NEEDS_REVIEW),
           );
+        // Nor one the server pauses after too many failures (`pauseAfterFailures`): nobody took that back.
+        if (status === "paused" && !byItself)
+          await writeTakenBack(transaction, ownerUserId, `goal:${id}`, {
+            why: "goal",
+          });
+        if (status === "active")
+          await switchedOnAgain(transaction, ownerUserId, `goal:${id}`);
         const [row] = await transaction
           .update(responsibilities)
           .set({
@@ -576,14 +585,21 @@ export function createResponsibilityStore(
           !target ||
           target.threadId !== goal.threadId
         ) {
+          // Paused by the cut while this run waited its turn to be carried on: what became of the action
+          // its person allowed is said, as it is for the ones the cut itself ended.
+          const cut =
+            goal.status !== "active" && goal.accountPausedAt && run.continuation
+              ? await goalCutReason(transaction, run.continuation)
+              : undefined;
           await transaction
             .update(responsibilityRuns)
             .set({
               status: "skipped",
               error:
-                goal.status !== "active"
+                cut ??
+                (goal.status !== "active"
                   ? `The goal is ${goal.status}.`
-                  : "Bot or conversation access changed.",
+                  : "Bot or conversation access changed."),
               finishedAt: new Date(),
             })
             .where(eq(responsibilityRuns.id, runId));
@@ -692,6 +708,7 @@ export function createResponsibilityStore(
             .where(eq(responsibilities.id, run.responsibilityId));
       });
     },
+    cutReason: (continuation) => goalCutReason(database, continuation),
     async requeueRun(runId) {
       const [requeued] = await database
         .update(responsibilityRuns)

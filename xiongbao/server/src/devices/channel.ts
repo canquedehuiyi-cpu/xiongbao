@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { changesNothing } from "../../../shared/runner-actions";
 import { computerActionOrigin } from "../computer/action-identity";
+import { consentDue } from "../legal/gate";
+import { arrangedNow } from "../xiongbao-account/sign-in";
 import {
   actionFingerprint,
   DEVICE_PAUSED,
@@ -345,6 +347,8 @@ export function createDeviceChannel(options?: {
     async flush(target) {
       const connectionId = byDevice.get(keyOf(target));
       if (!queue || !connectionId) return 0;
+      // What waited for the machine waits for its person's agreement too: the next heartbeat asks again.
+      if (await consentDue(target.tenantId)) return 0;
       try {
         return await queue.drain(target, connectionId, (item) =>
           sendDirect(
@@ -489,16 +493,23 @@ export function createDeviceChannel(options?: {
           return sendDirect<T>(target, action, payload, timeoutMs, key, caller);
         })();
       }
+      const origin = computerActionOrigin.getStore();
       const offer = (): Promise<T> => {
         if (!self.isReachable(target)) {
           if (!queue)
             return Promise.reject(new DeviceOfflineError(target.deviceId));
           return (async () => {
-            const origin = computerActionOrigin.getStore();
+            const signedInWith = await arrangedNow(target.tenantId);
+            // Stopped since it was asked for: it is not left waiting for the computer.
+            if (caller?.aborted)
+              throw new DeviceActionError(
+                "The device action was stopped before dispatch.",
+              );
             await queue.enqueue(target, {
               key,
               action,
               payload,
+              signedInWith,
               ...(origin ? { origin } : {}),
               ...(timeoutMs ? { timeoutMs } : {}),
             });
@@ -533,7 +544,7 @@ export function createDeviceChannel(options?: {
           ? queue
               .executeOnce<T>(
                 target,
-                { key, action, payload },
+                { key, action, payload, ...(origin ? { origin } : {}) },
                 () =>
                   sendDirect<T>(
                     target,

@@ -58,6 +58,7 @@ const DOORS = [
   "asAdminPlatform",
   "adminActAsOwner",
   "withCapability",
+  "actAs",
 ] as const;
 const DOOR_NAMES = new Set<string>(DOORS);
 
@@ -188,7 +189,11 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/auth/admin-scope.ts": { "asPlatform(": 3, "withCapability(": 1 },
   "src/auth/dev-actor.ts": { 'runAsTenant("platform"': 2 },
   "src/auth/guards.ts": { 'runAsTenant("platform"': 2 },
+  // 管理员看没用过的邀请：发邀请的人还进不进得来，要看别人的停用和绑定，管理员自己那一帧里看不见。只读，入口已验过管理员。
+  "src/auth/invitations.ts": { "asPlatform(": 1 },
   "src/auth/role-writer-lifecycle.ts": { 'runAsTenant("platform"': 3 },
+  // 等本人同意新协议的那条群聊消息里，断在半路的员工的位置：认不出是谁的，所以一次看全部，只收尾这几行。
+  "src/channels/group.ts": { "asPlatform(": 1 },
   "src/channels/summary.ts": { 'runAsTenant("platform"': 2 },
   "src/computer/policy-store.ts": { 'runAsTenant("platform"': 1 },
   "src/computer/routes.ts": { "asAdminPlatform(": 1 },
@@ -219,6 +224,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // 跨租户认领到期的已绑定账号（加租约），`renewLease` 只续自己持有的租约。处理每条消息都在
   // `runAsTenant(account.tenantId, …)` 里，不在 `platform` 帧写别的表。
   "src/delivery/wechat/store.ts": { 'runAsTenant("platform"': 3 },
+  // 同事用着电脑主人的员工时，排着的操作归主人，交代它的话归同事。轮到它以前要问两个人各自有没有收回，所以在占着这台电脑的
+  // 同一笔事务里换到同事的帧问一次，再换回来。只问出有没有收回；主人为什么停下员工，不告诉同事。
+  "src/devices/queue.ts": { "actAs(": 2 },
   "src/devices/store.ts": { 'runAsTenant("platform"': 4 },
   // The third is the background translator (migration 0145): it reads and writes only
   // `text_translations`, a deployment-wide cache with no tenant column and no row security, and
@@ -252,12 +260,16 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // M5: one `asPlatform` is `adminRead`, the reads behind admin drafting
   // routes (audit questions, what-if, grant decisions), taken only while the capability is held.
   // 又一个 `asPlatform`：`configureSignIn` 按请求头问是哪次登录，和旁边的 `getSession` 一样。
-  "src/index.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 11 },
+  // 再两个：读「强制 SSO」这一项部署设置，那时都还没有人。一个在启动时，决定只留熊宝账号登录生不生效；一个在拒绝
+  // 没受到邀请的手机请求时，决定要不要提示他先登录原来的账户再绑定。
+  "src/index.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 12 },
   "src/memory/ingestion.ts": { 'runAsTenant("platform"': 2 },
+  // 本人注销前问「还有没有别的管理员进得来」：只读管理员里绑着没停用的熊宝账号的有哪些人，答的只是能不能注销。
+  "src/people/closure.ts": { "asPlatform(": 1 },
   // 手机派来的任务：领活的循环在 `platform` 帧领队列，每件都在自己那行的 tenant 里跑（`runAsClaimedTenant`）；
-  // 巡查跨所有人找没动静的和过期的，只读编号和主人，改动都在各自主人的帧里。
+  // 巡查跨所有人找没动静的、过期的、删了以后又留下对话的，只读编号和主人，改动都在各自主人的帧里。
   "src/phone-tasks/runner.ts": { "asPlatform(": 1 },
-  "src/phone-tasks/store.ts": { "asPlatform(": 2 },
+  "src/phone-tasks/store.ts": { "asPlatform(": 3 },
   "src/pipeline/reap.ts": { 'runAsTenant("platform"': 1 },
   // Which run holds an approval (I3), and WF7's restart sweep for parents waiting on an ended child;
   // each run found is then settled in the tenant on its own row.
@@ -323,6 +335,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     'runAsTenant("system"': 2,
   },
   "src/tenant/access.ts": { 'runAsTenant("platform"': 1 },
+  // `actAs` itself: one transaction's statements, moved into the frame its caller names.
+  "src/tenant/act-as.ts": { "set_config('app.tenant_id', ${tenant}": 1 },
   // `asPlatform` itself.
   "src/tenant/context.ts": { 'runAsTenant("platform"': 1 },
   // 群组挂接（设计稿 group-unify 3.1、4.5）：`facts()` 以 `platform` 读一行频道的 tenant_id、
@@ -351,13 +365,19 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/work/queue.ts": { 'runAsTenant("platform"': 6 },
   // 熊宝账号：来的人还没有会话，凭一次性票据或部署的服务密钥，所以按账号 id 找对应用户、建用户、开会话和
   // 巡查该核对谁都在 `platform` 帧；换套餐、留痕和更新对应关系在这个人自己的帧里。
-  "src/xiongbao-account/service.ts": { "asPlatform(": 5 },
+  // 管理员按编号邀请熊宝账号前，问这个编号是不是已经是成员：只读对应的用户 id，答的只有「已是成员」或「已停用」。
+  "src/xiongbao-account/invitee.ts": { "asPlatform(": 1 },
+  // 绑定现有账户：没走完的绑定、登录和停用名单是部署的表，谁占着一个账号要跨人看，所以整笔在 `platform` 帧。
+  // `actAs` 只在那笔事务里换帧：问让出账号的空工作区用没用过，和给绑定的人留痕，都在各自的帧里。
+  "src/xiongbao-account/link.ts": { "actAs(": 3, "asPlatform(": 7 },
+  "src/xiongbao-account/link-routes.ts": { "asPlatform(": 2 },
+  "src/xiongbao-account/service.ts": { "actAs(": 2, "asPlatform(": 10 },
   // 会话和登录用的一次性码是部署的身份表，没有 tenant；认会话时还没有人的帧。只按会话 id、一次性码或用户 id
-  // 查登录方式和有没有绑熊宝账号，不读任何人的内容。
+  // 查登录方式和有没有绑熊宝账号，不读任何人的内容。轮到一项排队的活时还多查一次：它是不是断开前就排着的，只取这一笔。
   "src/xiongbao-account/desktop-sign-in.ts": { "asPlatform(": 2 },
-  "src/xiongbao-account/sign-in.ts": { "asPlatform(": 5 },
+  "src/xiongbao-account/sign-in.ts": { "asPlatform(": 6 },
   // 切换到只留熊宝账号登录前，在全部署里找会进不来的人，只取用户 id、邮箱和绑着的账号 id；切换过的记录是部署设置。
-  "src/xiongbao-account/only.ts": { "asPlatform(": 4 },
+  "src/xiongbao-account/only.ts": { "asPlatform(": 5 },
   "src/xiongbao-account/session.ts": { "asPlatform(": 1 },
 };
 

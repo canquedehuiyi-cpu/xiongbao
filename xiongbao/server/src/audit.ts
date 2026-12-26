@@ -1,5 +1,5 @@
 import { currentApprovalContext } from "@xiongbao/toolkit/continuation";
-import type { AuditInitiator } from "@xiongbao/toolkit/initiator";
+import type { AuditInitiator, Resumed } from "@xiongbao/toolkit/initiator";
 import {
   and,
   desc,
@@ -523,6 +523,14 @@ export const auditEventTypes = [
   "person.role_changed",
   "person.access_revoked",
   "person.access_restored",
+  /*
+   * How somebody new came to have an account while public sign-up is closed, and somebody closing their
+   * own. The invitation rows carry the address, never the link's code.
+   */
+  "person.invited",
+  "person.invitation_revoked",
+  "person.invitation_accepted",
+  "person.closed_account",
   "platform.tenant_suspended",
   "platform.tenant_restored",
   /*
@@ -692,7 +700,8 @@ export const auditEventTypes = [
    * built-in safety requirement, a custom rule, the auto-review model, or the person's default.
    * `approval.person_decided` is a human pressing allow once, always, deny or done
    * (`payload.decidedBy: "person"`). `approval.withdrawn` is a pending request closed without a
-   * decision, with its reason: approvals switched off, or a rule that now allows it.
+   * decision, with its reason: approvals switched off, or a rule that now allows it. It is also an
+   * approval taken back before it ran, when the 熊宝 sign-in it may have come from was cut.
    * Rule changes and settings changes, a person's own and the team's, are on the trail for the same
    * reason a grant is.
    */
@@ -940,6 +949,18 @@ export const PERSON_INITIATOR: AuditInitiator = { kind: "person" };
 
 /** The deployment acting as itself: at start-up, or refusing a caller it could not identify. */
 export const DEPLOYMENT_INITIATOR: AuditInitiator = { kind: "deployment" };
+
+/**
+ * The initiator of a turn that is carried on: the one it had, and how its person came back to it. Nothing
+ * where nobody did, as when the time they were given ran out or they said no.
+ */
+export function carriedOnBy(
+  source: AuditInitiator | undefined,
+  resumed: Resumed | undefined,
+): AuditInitiator {
+  const { resumed: _earlier, ...initiator } = source ?? PERSON_INITIATOR;
+  return { ...initiator, ...(resumed ? { resumed } : {}) } as AuditInitiator;
+}
 
 /**
  * The initiator a hop from `fromBotId` runs under.

@@ -1,6 +1,10 @@
 import "./bot-route-default-agent.fixture";
 
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import {
+  CopilotKitContext as ChatRuntimeContext,
+  type CopilotKitContextValue as ChatRuntimeValue,
+} from "@copilotkit/react-core/v2/context";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -146,15 +150,28 @@ const routeTree = rootRoute.addChildren([
   authedRoute.addChildren([appRoute.addChildren([testBotRoute])]),
 ]);
 
+/** Which agents were told to end their turn. The packaged chat itself is a stand-in here. */
+const stoppedAgents: string[] = [];
+const runtime = {
+  copilotkit: {
+    subscribe: () => ({ unsubscribe: () => undefined }),
+    getAgent: (agentId: string) => ({ agentId }),
+    stopAgent: ({ agent }: { agent: { agentId: string } }) =>
+      stoppedAgents.push(agent.agentId),
+  },
+} as unknown as ChatRuntimeValue;
+
 function renderBot(queryClient: QueryClient, initialEntry = "/bot") {
   const router = createRouter({
     routeTree,
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
   });
   return render(
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>,
+    <ChatRuntimeContext.Provider value={runtime}>
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    </ChatRuntimeContext.Provider>,
   );
 }
 
@@ -300,6 +317,38 @@ test("/bot still falls back to the first agent when no picked harness exists", a
   ).toBeTruthy();
   expect(view.getByTestId("copilot-chat").dataset.agentId).toBe(
     "general-assistant",
+  );
+});
+
+/** 这一页的停止和对话页一样：停下这一轮，还要告诉服务器，这段对话里等电脑上线的不用做了。 */
+test("/bot Stop ends the turn and tells the server what it left waiting is off", async () => {
+  const told: unknown[] = [];
+  global.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/stopped")) {
+        told.push([init?.method, url, JSON.parse(String(init?.body))]);
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ error: "Not found" }, { status: 404 });
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  stoppedAgents.length = 0;
+  const view = renderBot(
+    queryClientWithAgents([GENERAL_ASSISTANT, PICKED_HARNESS]),
+    "/bot?agent=general-assistant",
+  );
+  fireEvent.click(await view.findByRole("button", { name: "停止员工" }));
+  expect(stoppedAgents).toEqual(["general-assistant"]);
+  await waitFor(() =>
+    expect(told).toEqual([
+      [
+        "POST",
+        "/api/threads/thread-general-assistant-0/stopped",
+        { ago: expect.any(Number) },
+      ],
+    ]),
   );
 });
 

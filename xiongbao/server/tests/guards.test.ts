@@ -1,6 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { Hono } from "hono";
 import { createApp } from "../src/app";
+import { type AppVariables, createRequireUser } from "../src/auth/guards";
 import { loadConfig } from "../src/config";
+import {
+  CONSENT_DUE_CODE,
+  CONSENT_DUE_MESSAGE,
+  configureConsentGate,
+} from "../src/legal/gate";
 import { testEnvironment } from "./support/environment";
 
 const config = loadConfig({
@@ -74,6 +81,8 @@ describe("server authorization", () => {
         role: "user",
         // No store was passed, so this deployment tracks no onboarding and the app gates nobody.
         onboarding: null,
+        // Nothing is published here, so there is nothing to agree to.
+        legalConsentDue: false,
       },
       // The release the server runs rides beside the person; this test config sets none.
       version: null,
@@ -91,5 +100,105 @@ describe("server authorization", () => {
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({ status: "ok" });
+  });
+});
+
+describe("before the terms in force are agreed to", () => {
+  afterEach(() => configureConsentGate(undefined));
+
+  /** A route for everything behind the guard, saying which of them a request got through to. */
+  function guarded(userId: string) {
+    const reached: string[] = [];
+    const app = new Hono<{ Variables: AppVariables }>();
+    app.use(
+      "*",
+      createRequireUser(authenticatedAs(userId), {
+        rolesForUser: async () => ["user"],
+      }),
+    );
+    app.all("*", (context) => {
+      reached.push(`${context.req.method} ${context.req.path}`);
+      return context.json({ ok: true });
+    });
+    const ask = (method: string, path: string) =>
+      app.request(`http://xiongbao.local${path}`, { method });
+    return { ask, reached };
+  }
+
+  const CHANGES = [
+    ["POST", "/api/channels"],
+    ["PATCH", "/api/me/preferences"],
+    ["PUT", "/api/routines/r-1"],
+    ["DELETE", "/api/channels/c-1"],
+    // Only taking a phone off the push list is open, not putting one on it.
+    ["POST", "/api/delivery/devices"],
+    ["POST", "/api/delivery/devices/d-1"],
+    ["DELETE", "/api/delivery/devices/d-1/more"],
+    // Only 「停止」 is open of what a conversation has: what starts something is not.
+    ["POST", "/api/threads/t-1/stopped/again"],
+    ["POST", "/api/threads/t-1"],
+  ] as const;
+
+  test("a request that changes something is refused with its own code, until they agree", async () => {
+    let agreed = false;
+    configureConsentGate({
+      version: "guards-change",
+      contentDigest: "",
+      due: async () => !agreed,
+    });
+    const { ask, reached } = guarded("member");
+
+    for (const [method, path] of CHANGES) {
+      const response = await ask(method, path);
+      expect([method, path, response.status]).toEqual([method, path, 403]);
+      expect(await response.json()).toEqual({
+        error: CONSENT_DUE_MESSAGE,
+        code: CONSENT_DUE_CODE,
+      });
+    }
+    expect(reached).toEqual([]);
+
+    agreed = true;
+    for (const [method, path] of CHANGES)
+      expect((await ask(method, path)).status).toBe(200);
+    expect(reached).toEqual(
+      CHANGES.map(([method, path]) => `${method} ${path}`),
+    );
+  });
+
+  test("reading, agreeing, closing the account, leaving the push list and 「停止」 stay possible", async () => {
+    configureConsentGate({
+      version: "guards-open",
+      contentDigest: "",
+      due: async () => true,
+    });
+    const { ask } = guarded("member");
+
+    for (const [method, path] of [
+      ["GET", "/api/channels"],
+      ["POST", "/api/me/legal-consent"],
+      ["POST", "/api/me/closure"],
+      ["DELETE", "/api/delivery/devices/d-1"],
+      // Refused, what they stopped would be done by their computer once they agree.
+      ["POST", "/api/threads/t-1/stopped"],
+    ] as const) {
+      const response = await ask(method, path);
+      expect([method, path, response.status]).toEqual([method, path, 200]);
+    }
+  });
+
+  test("one person's agreement still to come refuses nobody else", async () => {
+    configureConsentGate({
+      version: "guards-other",
+      contentDigest: "",
+      due: async (id) => id === "member",
+    });
+
+    expect((await guarded("member").ask("POST", "/api/channels")).status).toBe(
+      403,
+    );
+    expect(
+      (await guarded("colleague").ask("POST", "/api/channels")).status,
+    ).toBe(200);
   });
 });

@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import type { AgentActor } from "../src/agents/profile-types";
@@ -12,13 +13,18 @@ import {
   ModelNotConnectedError,
 } from "../src/models/model-not-connected";
 import { QuotaExceeded } from "../src/quota/limits";
-import { createRoutineRunner } from "../src/routines/runner";
+import {
+  createRoutineRunner,
+  STILL_WAITING_REASON,
+  type WaitingFiring,
+} from "../src/routines/runner";
 import type {
   RoutineRunContext,
   RoutineRunOutcome,
   RoutineStore,
 } from "../src/routines/store";
 import type { TaskProjector } from "../src/tasks/projector";
+import { WAIT_AT_MOST_MS } from "../src/threads/one-at-a-time";
 
 /**
  * A routine's turn with nobody's browser open, asserted without a database and without a model.
@@ -128,6 +134,7 @@ function harness(options: {
   /** How the runner reads the owner's real role (交付前审计 F12); the channel is read as this actor. */
   actorFor?: (userId: string) => Promise<AgentActor>;
   expectedActor?: AgentActor;
+  conversation?: Parameters<typeof createRoutineRunner>[0]["conversation"];
 }) {
   const closes: Close[] = [];
   const recorded: Recorded = {
@@ -264,6 +271,7 @@ function harness(options: {
         },
       } as unknown as Parameters<typeof createRoutineRunner>[0]["quota"],
       ...(options.actorFor ? { actorFor: options.actorFor } : {}),
+      ...(options.conversation ? { conversation: options.conversation } : {}),
     }),
   };
 }
@@ -286,6 +294,8 @@ describe("createRoutineRunner", () => {
         agentId: CONTEXT.agentId,
         threadId: CHANNEL.threadId,
         instruction: CONTEXT.instruction,
+        // The turn's own id, minted before it starts: the conversation is held under it.
+        runId: expect.any(String),
         // The card's own key, so the model this turn ran on is read back onto that card (story H4).
         runRef: RUN_ID,
         // The firing opened this run's card above, so it tells the runner not to file a second one
@@ -318,6 +328,20 @@ describe("createRoutineRunner", () => {
     expect(recorded.finished).toEqual([
       { runId: RUN_ID, status: "failed", error: "the model refused" },
     ]);
+  });
+
+  test("a turn its person stopped half-way is recorded as a failure, and its half reply is not said", async () => {
+    const { runner, recorded } = harness({
+      runTurn: async () => ({ replyText: "先看了第一段", stopped: true }),
+      failures: 2,
+    });
+
+    await runner.run(RUN_ID);
+
+    expect(recorded.finished).toEqual([
+      { runId: RUN_ID, status: "failed", error: RUN_ENDED_EARLY },
+    ]);
+    expect(recorded.activity).toEqual([]);
   });
 
   test("says so once on the first failure after a success", async () => {
@@ -878,5 +902,127 @@ describe("the owner's real role", () => {
     });
     await runner.run(RUN_ID);
     expect(recorded.turns).toHaveLength(1);
+  });
+});
+
+describe("a firing whose conversation is in use", () => {
+  const taken = () =>
+    Object.assign(new Error("in use"), { name: "ThreadBusyError" });
+  const kept: WaitingFiring[] = [];
+  const conversation = (keeps: boolean, busy: () => boolean) => ({
+    hold: async () => {
+      if (busy()) throw taken();
+      return { release: async () => undefined };
+    },
+    keep: async (firing: WaitingFiring) => {
+      kept.push(firing);
+      return keeps;
+    },
+  });
+  beforeEach(() => {
+    kept.length = 0;
+  });
+
+  test("is kept, with nothing opened, said, recorded or shown as working", async () => {
+    const { runner, recorded } = harness({
+      conversation: conversation(true, () => true),
+    });
+    await runner.run(RUN_ID);
+    expect(kept).toEqual([
+      expect.objectContaining({
+        routineRunId: RUN_ID,
+        routineId: CONTEXT.routineId,
+        threadId: CHANNEL.threadId,
+        carded: false,
+      }),
+    ]);
+    expect(recorded).toEqual({
+      finished: [],
+      activity: [],
+      enabled: [],
+      turns: [],
+      board: { opened: [], finished: [] },
+      busy: [],
+    });
+  });
+
+  test("is skipped when the one before it has not started yet", async () => {
+    const { runner, recorded } = harness({
+      conversation: conversation(false, () => true),
+    });
+    await runner.run(RUN_ID);
+    expect(recorded.finished).toEqual([
+      { runId: RUN_ID, status: "skipped", error: STILL_WAITING_REASON },
+    ]);
+    expect(recorded.activity).toEqual([]);
+    expect(recorded.board.finished).toEqual([]);
+  });
+
+  test("a connection lost before it has its conversation leaves it waiting; after two hours it is raised", async () => {
+    let refuse: () => Error = taken;
+    const { runner, recorded } = harness({
+      conversation: {
+        hold: async () => {
+          throw refuse();
+        },
+        keep: async (firing) => {
+          kept.push(firing);
+          return true;
+        },
+      },
+    });
+    await runner.run(RUN_ID);
+    const [firing] = kept;
+    if (!firing) throw new Error("not kept");
+    refuse = () => new Error("connection lost");
+    expect(await runner.attempt(firing, Date.now())).toEqual({ carded: false });
+    expect(recorded.finished).toEqual([]);
+    await expect(
+      runner.attempt(firing, Date.now() - WAIT_AT_MOST_MS),
+    ).rejects.toThrow("connection lost");
+  });
+
+  test("a person writes as it starts: the card stays and is closed if it does not run after all", async () => {
+    const quotaAsked = { count: 0 };
+    let refusals = 1;
+    const options = {
+      quotaAsked,
+      context: { ...CONTEXT },
+      conversation: conversation(true, () => false),
+      runTurn: (async () => {
+        if (refusals-- > 0) throw taken();
+        return { replyText: "Three people are blocked." };
+      }) as TurnRunner,
+    };
+    const { runner, recorded, closes } = harness(options);
+    await runner.run(RUN_ID);
+    expect(kept.map((firing) => firing.carded)).toEqual([true]);
+    expect(recorded.finished).toEqual([]);
+    expect(recorded.board).toEqual({
+      opened: [expect.anything()],
+      finished: [],
+    });
+    const [firing] = kept;
+    if (!firing) throw new Error("not kept");
+
+    // Paused before it is its turn: skipped, and the card it left open is closed with it.
+    options.context.enabled = false;
+    expect(await runner.attempt(firing, Date.now())).toBeUndefined();
+    expect(recorded.finished.map((run) => run.status)).toEqual(["skipped"]);
+    expect(closes.map(({ input }) => input)).toEqual([
+      expect.objectContaining({
+        runRef: RUN_ID,
+        failed: true,
+        onlyUnsettled: true,
+      }),
+    ]);
+
+    // Not paused: it runs, on the same card, and the month is not asked again.
+    options.context.enabled = true;
+    recorded.finished.length = 0;
+    expect(await runner.attempt(firing, Date.now())).toBeUndefined();
+    expect(recorded.finished.map((run) => run.status)).toEqual(["succeeded"]);
+    expect(recorded.board.finished).toEqual(["failed", "review"]);
+    expect(quotaAsked.count).toBe(1);
   });
 });

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { AbstractAgent, type RunAgentInput } from "@ag-ui/client";
 import { and, eq, inArray } from "drizzle-orm";
 import { EMPTY } from "rxjs";
+import { PERSON_QUESTION_WAITING } from "../src/approvals/question-resume";
 import { createDatabase } from "../src/db/client";
 import { agents, users } from "../src/db/schema/core";
 import { responsibilityRuns } from "../src/db/schema/responsibilities";
@@ -89,6 +90,8 @@ let busyFor = 0;
 let retryable = true;
 const acquired: string[] = [];
 const replies: string[] = [];
+/** Whose doing each turn was, as the tools it calls are told. */
+const initiators: unknown[] = [];
 
 const intelligence = {
   getOrCreateThread: async () => ({}),
@@ -127,7 +130,10 @@ const engine = createServerResponsibilityEngine({
     stop: async () => true,
   } as never,
   componentCatalog: { names: new Set(), toolsForTurn: async () => [] },
-  buildAgentFor: async () => new Agent({ agentId: botId }),
+  buildAgentFor: async ({ initiator }) => {
+    initiators.push(initiator);
+    return new Agent({ agentId: botId });
+  },
   actorFor: async (id) => ({ id, role: "user" }),
   computerGateway: undefined,
   agentProfileStore: {} as never,
@@ -198,6 +204,7 @@ beforeEach(() => {
   retryable = true;
   acquired.length = 0;
   replies.length = 0;
+  initiators.length = 0;
 });
 
 afterAll(async () => {
@@ -236,6 +243,52 @@ test("a run refused because its conversation is busy waits, then runs once it is
   expect(acquired).toHaveLength(1);
   expect(replies).toEqual(["Checked the releases."]);
 });
+
+/*
+ * What it switches off in that turn is then the person's word, not its own decision (`inTurnOfItsOwn` in
+ * agents/run-mode.ts), and takes back what it had waiting.
+ */
+test.each([
+  [PERSON_QUESTION_WAITING, { resumed: { said: true } }],
+  ["approval", {}],
+])(
+  "a run that waited on %s goes on knowing whether its person had told it something",
+  async (kind, more) => {
+    const runId = await runNow();
+    await sweep();
+    const { responsibilityId } = await runOf(runId);
+    const own = { kind: "responsibility", id: responsibilityId };
+    const toolCallId = `call-${runId}`;
+    await database
+      .update(responsibilityRuns)
+      .set({
+        status: "waiting",
+        waiting: {
+          kind,
+          continuation: {
+            runId,
+            threadId: `${prefix}-thread`,
+            toolCallId,
+            toolName: "a_tool",
+            args: {},
+            messages: [{ id: "u", role: "user", content: "do it" }],
+            state: {},
+            context: [],
+            forwardedProps: {},
+            initiator: own,
+          },
+        },
+      })
+      .where(eq(responsibilityRuns.id, runId));
+    expect(
+      await store.resumeWaiting(ownerId, runId, {
+        content: "The person answered: 把它停掉。",
+      }),
+    ).toBe(true);
+    await sweep();
+    expect(initiators).toEqual([own, { ...own, ...more }]);
+  },
+);
 
 test("a conversation that stays busy past the waits fails the run in words a person reads", async () => {
   busyFor = Number.POSITIVE_INFINITY;

@@ -1,28 +1,32 @@
 import { describe, expect, test } from "bun:test";
-import type { AgentChannel } from "../src/channels/routes";
+import { Hono } from "hono";
 import {
   createWakeUpRunner,
   WAKE_UP_KIND,
   type WakeUpStore,
 } from "../src/agents/wake-up";
+import type { AgentChannel } from "../src/channels/routes";
+import { createDeliveryRouter } from "../src/delivery/router";
+import { createProactiveEngine } from "../src/proactive/engine";
+import { runAsTenant } from "../src/tenant/context";
+import {
+  ASK_AGAIN_MS,
+  type HoldConversation,
+  NEVER_FREE_REASON,
+  WAIT_AT_MOST_MS,
+} from "../src/threads/one-at-a-time";
 import {
   createQuietUntil,
   inQuietHours,
+  QuietHoursRefusedError,
   type QuietUntil,
   type QuietUser,
   quietHoursEnd,
   quietHoursMode,
   quietHoursOf,
-} from "../src/user-preferences";
-import { createDeliveryRouter } from "../src/delivery/router";
-import { createProactiveEngine } from "../src/proactive/engine";
-import { runAsTenant } from "../src/tenant/context";
-import { Hono } from "hono";
-import { userPreferencesRoutes } from "../src/user-preferences-routes";
-import {
-  QuietHoursRefusedError,
   type UserPreferencesStore,
 } from "../src/user-preferences";
+import { userPreferencesRoutes } from "../src/user-preferences-routes";
 
 /**
  * 安静时段（期 3·3.2）：判断本身（按本人时区、跨午夜、边界），和每个主动入口怎么用它：推迟、不丢、紧急的不拦。
@@ -140,8 +144,18 @@ const awake: QuietUntil = async () => null;
 const NIGHT = new Date("2026-11-20T15:30:00Z");
 
 describe("跟进（wake_up）", () => {
-  function runner(quietUntil: QuietUntil, payload: Record<string, unknown>) {
+  function runner(
+    quietUntil: QuietUntil,
+    payload: Record<string, unknown>,
+    hold?: HoldConversation,
+    /** 还在这个循环手里没有：中间被取消，就放不回去了。 */
+    stillMine = true,
+    stopped?: true,
+  ) {
     const released: Record<string, unknown>[] = [];
+    const runIds: unknown[] = [];
+    const settled: { status: string; detail?: string }[] = [];
+    const told: string[] = [];
     let turns = 0;
     const wake = createWakeUpRunner({
       queue: {
@@ -165,26 +179,100 @@ describe("跟进（wake_up）", () => {
         purge: async () => 0,
         release: async (input: Record<string, unknown>) => {
           released.push(input);
-          return true;
+          return stillMine;
         },
       },
-      store: { settle: async () => {} } as unknown as WakeUpStore,
+      store: {
+        settle: async (_id: string, outcome: (typeof settled)[number]) => {
+          settled.push(outcome);
+        },
+      } as unknown as WakeUpStore,
       owner: "test",
       actorFor: async () => ({ id: "alice", role: "user" as const }),
+      ...(hold ? { hold } : {}),
       channels: {
         get: async () => null,
         direct: async () =>
           ({ id: "c1", threadId: "t1" }) as unknown as AgentChannel,
-        recordActivity: async () => {},
+        recordActivity: async (_actor, _channel, { text }) =>
+          void told.push(text),
       },
-      runTurn: async () => {
+      runTurn: async ({ runId }) => {
         turns += 1;
-        return { replyText: "done" };
+        runIds.push(runId);
+        return { replyText: "done", ...(stopped ? { stopped } : {}) };
       },
+      notify: async (_scope, { text }) => void told.push(text),
       quietUntil,
     });
-    return { wake, released, turns: () => turns };
+    return { wake, released, settled, runIds, told, turns: () => turns };
   }
+
+  test("对话里有别的活：放回队列等它做完，不算一次尝试；等满两个小时才算没做成", async () => {
+    let released = 0;
+    let busy = true;
+    const hold: HoldConversation = async ({ threadId }) => {
+      expect(threadId).toBe("t1");
+      if (busy)
+        throw Object.assign(new Error("in use"), { name: "ThreadBusyError" });
+      return {
+        release: async () => {
+          released += 1;
+        },
+      };
+    };
+    const since = Date.now() - WAIT_AT_MOST_MS + 60_000;
+    const askedAt = Date.now() - 5_000;
+    const waits = runner(awake, { waitingSince: since, askedAt }, hold);
+    const report = await runAsTenant("platform", () => waits.wake.sweep());
+    expect(report.deferred).toEqual(["wake:1"]);
+    expect(waits.turns()).toBe(0);
+    expect(waits.settled).toEqual([]);
+    expect(waits.released).toEqual([
+      expect.objectContaining({
+        uncounted: true,
+        delayMs: ASK_AGAIN_MS,
+        payload: { waitingSince: since, askedAt: expect.any(Number) },
+      }),
+    ]);
+
+    const tooLong = runner(
+      awake,
+      { waitingSince: Date.now() - WAIT_AT_MOST_MS, askedAt },
+      hold,
+    );
+    await runAsTenant("platform", () => tooLong.wake.sweep());
+    expect(tooLong.released).toEqual([]);
+    expect(tooLong.settled).toEqual([
+      expect.objectContaining({ status: "failed", detail: NEVER_FREE_REASON }),
+    ]);
+
+    // 中间隔了一夜没有问过：重新算起，不算等了两个小时。
+    const overnight = runner(
+      awake,
+      { waitingSince: since - 8 * 3_600_000, askedAt: since },
+      hold,
+    );
+    await runAsTenant("platform", () => overnight.wake.sweep());
+    expect(overnight.settled).toEqual([]);
+    expect(overnight.released).toHaveLength(1);
+
+    // 等的时候被取消：不再放回去，也不在取消上面盖一个失败。
+    const cancelled = runner(awake, {}, hold, false);
+    await runAsTenant("platform", () => cancelled.wake.sweep());
+    expect(cancelled.settled).toEqual([]);
+
+    busy = false;
+    const free = runner(awake, {}, hold);
+    await runAsTenant("platform", () => free.wake.sweep());
+    expect(free.turns()).toBe(1);
+    expect(released).toBe(1);
+    // 再来多少次都是同一个编号，看板上就只有一张卡，只扣一次。
+    const again = runner(awake, {}, hold);
+    await runAsTenant("platform", () => again.wake.sweep());
+    expect(again.runIds).toEqual(free.runIds);
+    expect(free.runIds).toEqual([expect.any(String)]);
+  });
 
   test("安静时段里到点：放回队列推迟到时段结束，不算一次尝试，这一轮没有开", async () => {
     const { wake, released, turns } = runner(resting, {});
@@ -203,6 +291,13 @@ describe("跟进（wake_up）", () => {
     expect(released).toHaveLength(0);
     expect(turns()).toBe(1);
     expect(report.ran).toEqual(["wake:1"]);
+  });
+
+  test("本人叫停了这一轮：说了一半的话不当成消息去告诉他", async () => {
+    const { wake, told } = runner(awake, {}, undefined, true, true);
+    const report = await runAsTenant("platform", () => wake.sweep());
+    expect(report).toEqual({ ran: [], skipped: ["wake:1"] });
+    expect(told).toEqual([]);
   });
 
   test("不在安静时段照旧，报告里也没有 deferred 这一项", async () => {
@@ -476,7 +571,10 @@ describe("安静时段的读写接口", () => {
         patch: async () => {
           throw new QuietHoursRefusedError("start equals end");
         },
-      }).request("/api/settings/preferences/quiet-hours", patch({ end: "07:00" })),
+      }).request(
+        "/api/settings/preferences/quiet-hours",
+        patch({ end: "07:00" }),
+      ),
     );
     expect(response.status).toBe(400);
   });

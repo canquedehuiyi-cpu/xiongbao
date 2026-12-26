@@ -10,6 +10,8 @@ import {
   localSkillCandidates,
   skills,
 } from "../db/schema";
+import { consentDue } from "../legal/gate";
+import { THREAD_PREFIX } from "../phone-tasks/turn-scope";
 import { QuotaExceeded } from "../quota/limits";
 import { isAccessRevoked } from "../tenant/access";
 import { asPlatform, isPersonTenant, runAsTenant } from "../tenant/context";
@@ -86,7 +88,8 @@ export function createLocalLearningEngine(deps: LocalLearningEngineDeps) {
     const rows = await database.execute<{ tenant_id: string }>(sql`
       WITH active AS (
         SELECT r.tenant_id
-        FROM (SELECT DISTINCT tenant_id FROM thread_runs WHERE created_at > ${since}) r
+        FROM (SELECT DISTINCT tenant_id FROM thread_runs
+              WHERE created_at > ${since} AND thread_id NOT LIKE ${`${THREAD_PREFIX}%`}) r
         -- 只认还在的人：设置行随这个人删除（外键），删掉的人留下的运行不该再建行。
         JOIN users u ON u.id = r.tenant_id
         LEFT JOIN local_learning_state s ON s.tenant_id = r.tenant_id
@@ -128,6 +131,8 @@ export function createLocalLearningEngine(deps: LocalLearningEngineDeps) {
     // 访问权限被收回的人（spec J5）：对话不读，记录也不留。恢复后到下一次再学。
     if (await isAccessRevoked(database, tenantId))
       return { outcome: "skipped", reason: null };
+    // 还没同意协议的人也一样：学习要调模型，同意以后到下一次再学。
+    if (await consentDue(tenantId)) return { outcome: "skipped", reason: null };
     const runId = randomUUID();
     try {
       await database

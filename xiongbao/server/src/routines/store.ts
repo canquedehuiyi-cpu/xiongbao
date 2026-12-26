@@ -34,6 +34,8 @@ import {
   isNull,
   lte,
   ne,
+  not,
+  or,
   sql,
 } from "drizzle-orm";
 import { refuseExternalEmployeeWork } from "../agents/acp/external";
@@ -54,8 +56,10 @@ import {
   routineRuns,
   routineSweeps,
   routines,
+  workItems,
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
+import { switchedOnAgain, writeTakenBack } from "../threads/called-off";
 import {
   afterEdit,
   arrangedNow,
@@ -64,6 +68,7 @@ import {
   reviewNeeded,
 } from "../xiongbao-account/sign-in";
 import { describeCron, nextOccurrence, ScheduleRefusedError } from "./schedule";
+import { ROUTINE_TURN_KIND } from "./waiting";
 
 const SWEEP_ID = "routines";
 
@@ -238,6 +243,8 @@ export type RoutineRunContext = {
    * Run now that raced a pause) is closed as skipped instead of run. Paused never runs.
    */
   enabled?: boolean;
+  /** 熊宝账号断开时替本人停的，还没重新打开。 */
+  accountPausedAt?: Date | null;
   /** 凭哪种登录安排的（`xiongbao-account/sign-in.ts`）。 */
   signedInWith?: string | null;
   /**
@@ -271,6 +278,9 @@ export type RoutinePatch = Partial<{
   enabled: boolean;
 }>;
 
+/** The server switched it off after too many failures, or an employee did on its own: nobody took anything back. */
+type ByItself = { byItself?: boolean };
+
 export type RoutineStore = {
   create(input: RoutineInput): Promise<Routine>;
   /**
@@ -288,8 +298,9 @@ export type RoutineStore = {
     ownerUserId: string,
     id: string,
     patch: RoutinePatch,
+    options?: ByItself,
   ): Promise<Routine>;
-  remove(ownerUserId: string, id: string): Promise<void>;
+  remove(ownerUserId: string, id: string, options?: ByItself): Promise<void>;
   /**
    * Record that this routine runs this goal, when it records none yet: its firing ran the goal with
    * `run_goal`. False when it is not this owner's and Bot's routine, or already records a goal.
@@ -300,7 +311,12 @@ export type RoutineStore = {
     routineId: string,
     goalId: string,
   ): Promise<boolean>;
-  setEnabled(ownerUserId: string, id: string, enabled: boolean): Promise<void>;
+  setEnabled(
+    ownerUserId: string,
+    id: string,
+    enabled: boolean,
+    options?: ByItself,
+  ): Promise<void>;
   /**
    * Run now (the page's Test): opens a run row for the owner's own enabled routine. Refused for a
    * paused routine and while another run of it is still open, so a double click is one run.
@@ -426,6 +442,19 @@ type RoutineRow = typeof routines.$inferSelect;
 
 /** What drizzle hands the callback of `database.transaction`. */
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
+/**
+ * A run that waits for its conversation, or was started from that wait and is running (`waiting.ts`): not
+ * abandoned, however long ago it came due. Handed out and no longer held is what a server that died with
+ * it leaves.
+ */
+const inItsLine = sql`exists (
+  select 1 from ${workItems}
+  where ${workItems.kind} = ${ROUTINE_TURN_KIND}
+    and ${workItems.key} = ${routineRuns.id}
+    and ${workItems.finishedAt} is null
+    and (${workItems.attempts} = 0 or ${workItems.leaseUntil} > now())
+)`;
 
 function toRoutine(row: RoutineRow): Routine {
   return {
@@ -833,6 +862,7 @@ export function createRoutineStore(database: Database): RoutineStore {
     ownerUserId: string,
     id: string,
     patch: RoutinePatch,
+    { byItself = false }: ByItself = {},
   ): Promise<Routine> {
     const { enabled: _enabled, title: _title, ...content } = patch;
     const edited = Object.values(content).some((value) => value !== undefined);
@@ -900,7 +930,7 @@ export function createRoutineStore(database: Database): RoutineStore {
       ) {
         throw new RoutineLimitError(TOO_MANY_ENABLED);
       }
-      return await transaction
+      const rows = await transaction
         .update(routines)
         .set({
           ...values,
@@ -910,6 +940,14 @@ export function createRoutineStore(database: Database): RoutineStore {
         })
         .where(and(eq(routines.id, id), eq(routines.ownerUserId, ownerUserId)))
         .returning();
+      // After the routine's own row, as `remove` does: the two of them at once wait for each other.
+      if (rows.length > 0 && patch.enabled === false && !byItself)
+        await writeTakenBack(transaction, ownerUserId, `routine:${id}`, {
+          why: "routine",
+        });
+      if (enabling)
+        await switchedOnAgain(transaction, ownerUserId, `routine:${id}`);
+      return rows;
     });
     if (!row) throw new RoutineNotFoundError();
     return toRoutine(row);
@@ -1096,13 +1134,21 @@ export function createRoutineStore(database: Database): RoutineStore {
       );
     },
 
-    async remove(ownerUserId, id) {
+    async remove(ownerUserId, id, { byItself = false } = {}) {
       // Hard, unlike a channel: nothing reads a routine that was deleted, and its runs cascade.
-      const deleted = await database
-        .delete(routines)
-        .where(and(eq(routines.id, id), eq(routines.ownerUserId, ownerUserId)))
-        .returning({ id: routines.id });
-      if (deleted.length === 0) throw new RoutineNotFoundError();
+      await database.transaction(async (transaction) => {
+        const deleted = await transaction
+          .delete(routines)
+          .where(
+            and(eq(routines.id, id), eq(routines.ownerUserId, ownerUserId)),
+          )
+          .returning({ id: routines.id });
+        if (deleted.length === 0) throw new RoutineNotFoundError();
+        if (!byItself)
+          await writeTakenBack(transaction, ownerUserId, `routine:${id}`, {
+            why: "routine",
+          });
+      });
     },
 
     async startManualRun(ownerUserId, id) {
@@ -1124,7 +1170,10 @@ export function createRoutineStore(database: Database): RoutineStore {
               eq(routineRuns.routineId, id),
               isNull(routineRuns.status),
               // Younger than the reaper's cutoff: an older open row is abandoned, not running.
-              sql`${routineRuns.startedAt} > now() - interval '10 minutes'`,
+              or(
+                sql`${routineRuns.startedAt} > now() - interval '10 minutes'`,
+                inItsLine,
+              ),
             ),
           )
           .limit(1);
@@ -1157,10 +1206,10 @@ export function createRoutineStore(database: Database): RoutineStore {
         .limit(Math.min(Math.max(limit, 1), 100));
     },
 
-    async setEnabled(ownerUserId, id, enabled) {
+    async setEnabled(ownerUserId, id, enabled, options) {
       // One field through the same path, so enabling re-checks the cap and recomputes the next run
       // rather than having a second, quieter version of those rules.
-      await update(ownerUserId, id, { enabled });
+      await update(ownerUserId, id, { enabled }, options);
     },
 
     /* =========================================================================================
@@ -1320,7 +1369,9 @@ export function createRoutineStore(database: Database): RoutineStore {
             agentId: routines.agentId,
             channelId: routines.channelId,
             instruction: routines.instruction,
-            enabled: routines.enabled,
+            // One that waited since before the routine was switched off is not made up for once it is on again.
+            enabled: sql<boolean>`(${routines.enabled} and (${routines.enabledAt} is null or ${routineRuns.startedAt} >= ${routines.enabledAt}))`,
+            accountPausedAt: routines.accountPausedAt,
             signedInWith: routines.signedInWith,
             status: routineRuns.status,
           })
@@ -1416,6 +1467,7 @@ export function createRoutineStore(database: Database): RoutineStore {
           .where(
             and(
               isNull(routineRuns.status),
+              not(inItsLine),
               lte(
                 routineRuns.startedAt,
                 sql`now() - (${olderThanMs} * interval '1 millisecond')`,

@@ -348,6 +348,8 @@ export function createRunnerExecutor(
     desktop?: DesktopActions;
     /** Told every command that is started, so that none outlives the runner. */
     commands?: Pick<CommandGroups, "started">;
+    /** What is found by it afterwards ({@link Leftovers}): goes into every command's environment. */
+    mark?: Record<string, string>;
   },
   // --- end desktop control ---
 ): RunnerExecutor {
@@ -360,7 +362,11 @@ export function createRunnerExecutor(
    * A shell of its own for each command (`oneShot`), not agent-computer's live shell: this runs on a
    * person's own machine, where a Mac's bash is too old for the live shell and nobody watches it.
    */
-  const shellOptions = { oneShot: true, onSpawn: extras?.commands?.started };
+  const shellOptions = {
+    oneShot: true,
+    onSpawn: extras?.commands?.started,
+    env: extras?.mark,
+  };
   const shell = createShell(workspaceDir, process.env, shellOptions);
   /*
    * Built here, used only when a browser action arrives.

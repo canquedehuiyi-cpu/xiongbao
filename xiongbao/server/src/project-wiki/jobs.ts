@@ -2,9 +2,12 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, isNull, lt, lte, ne } from "drizzle-orm";
 import { COMMIT_PATTERN } from "../../../shared/projects";
 import type { Database } from "../db/client";
+import { isDeadlock } from "../db/deadlock";
 import { knowledgeNotebooks, projectWikiJobs } from "../db/schema";
 import { inActorTenant, KnowledgeNotFoundError } from "../knowledge/store";
 import type { Project, SyncChange } from "../projects/store";
+import { currentSignIn } from "../tenant/sign-in-frame";
+import { AccountCutError, refusedAtCut } from "../xiongbao-account/sign-in";
 import { reportedChangedPaths } from "./sanitize";
 import type { ProjectWikiStore } from "./store";
 
@@ -288,6 +291,31 @@ export function createProjectWikiJobStore(
     return row ? jobOf(row) : null;
   }
 
+  /**
+   * 要动这本书排着的和在跑的两条：照编号的先后一起锁，断开熊宝账号的那笔事务也是（`account-cut.ts`）。各锁各的先后，
+   * 两笔就会互相等住。
+   */
+  async function lockLive(tx: Tx, personId: string, jobId: string) {
+    if (!UUID.test(jobId)) return;
+    const [job] = await tx
+      .select({ notebookId: projectWikiJobs.notebookId })
+      .from(projectWikiJobs)
+      .where(and(mine(personId), eq(projectWikiJobs.id, jobId)));
+    if (!job) return;
+    await tx
+      .select({ id: projectWikiJobs.id })
+      .from(projectWikiJobs)
+      .where(
+        and(
+          mine(personId),
+          eq(projectWikiJobs.notebookId, job.notebookId),
+          inArray(projectWikiJobs.status, ["queued", "running"]),
+        ),
+      )
+      .orderBy(projectWikiJobs.id)
+      .for("update");
+  }
+
   async function withStatus(
     tx: Tx,
     personId: string,
@@ -346,7 +374,7 @@ export function createProjectWikiJobStore(
   }
 
   /**
-   * 在一个事务里做 `work`；撞上并发的另一个排队或开始（部分唯一索引）就重来，重来时会看到对方那行。
+   * 在一个事务里做 `work`；撞上并发的另一个排队或开始（部分唯一索引，或者锁互相等住）就重来，重来时会看到对方那行。
    */
   async function atomically<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
     for (let attempt = 1; ; attempt += 1) {
@@ -356,7 +384,9 @@ export function createProjectWikiJobStore(
         const constraint = constraintOf(error);
         if (
           attempt >= ATTEMPTS ||
-          (constraint !== ONE_QUEUED && constraint !== ONE_RUNNING)
+          (constraint !== ONE_QUEUED &&
+            constraint !== ONE_RUNNING &&
+            !isDeadlock(error))
         )
           throw error;
       }
@@ -411,9 +441,14 @@ export function createProjectWikiJobStore(
   }
 
   return {
-    enqueue: (personId, input) =>
-      inActorTenant(personId, () =>
+    enqueue: async (personId, input) => {
+      // 要在开事务之前问。
+      const via = await currentSignIn(personId);
+      return inActorTenant(personId, () =>
         atomically(async (tx) => {
+          // 点它的那次登录刚刚随熊宝账号断开了：断开已经把排着的收走，这里不能再排一个进去。
+          if (await refusedAtCut(tx, personId, via))
+            throw new AccountCutError();
           await assertBookOfProject(
             tx,
             personId,
@@ -457,7 +492,8 @@ export function createProjectWikiJobStore(
           if (!row) throw new Error("A queued job wrote nothing.");
           return jobOf(row);
         }),
-      ),
+      );
+    },
 
     active: (personId, notebookId) =>
       inActorTenant(personId, async () => {
@@ -506,6 +542,7 @@ export function createProjectWikiJobStore(
     claim: (personId, jobId, leaseMs) =>
       inActorTenant(personId, () =>
         atomically(async (tx) => {
+          await lockLive(tx, personId, jobId);
           const job = await jobIn(tx, personId, jobId);
           if (!job) return null;
           const expired = (at: string) =>
@@ -605,6 +642,7 @@ export function createProjectWikiJobStore(
     park: (personId, jobId, patch) =>
       inActorTenant(personId, () =>
         atomically(async (tx) => {
+          await lockLive(tx, personId, jobId);
           const job = await jobIn(tx, personId, jobId);
           if (!job) throw new KnowledgeNotFoundError("找不到这个任务。");
           if (job.status !== "running")

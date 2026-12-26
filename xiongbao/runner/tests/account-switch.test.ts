@@ -393,6 +393,7 @@ test("a code that is refused beside a running runner: it says that one was stopp
   const said = await new Response(second.stderr).text();
   expect(said).toContain("原来在运行的设备端已经停下");
   expect(said).toContain("该配对码无效");
+  expect(said).toContain("runner: not paired, the one before: untouched");
   await pc.start("jia");
   expect(pc.told("jia")).toEqual({ folders: ["合同"], apps: ["甲的邮箱"] });
 }, 60_000);
@@ -461,9 +462,9 @@ test("a runner that was stopped for a pairing is spoken of whatever then went wr
     ...["--pair", second.server.code("jia")],
   ]);
   expect(await lost.exited).not.toBe(0);
-  expect(await new Response(lost.stderr).text()).toContain(
-    "还是连不上，就用一个新的配对码连接",
-  );
+  const over = await new Response(lost.stderr).text();
+  expect(over).toContain("还是连不上，就再连接一次");
+  expect(over).toContain("runner: not paired, the one before: ended");
 }, 60_000);
 
 test("a runner that starts while the computer is being connected to another server says which one it is connected to", async () => {
@@ -571,6 +572,169 @@ test("a runner left running for an account whose computer was removed ends too, 
   expect(await pc.stop()).toContain("另一个设备端要用这台电脑上的文件");
 }, 60_000);
 
+/**
+ * Leaves the command that starts it at once, as tmux, a daemon or `setsid` does, and goes on by itself:
+ * a line each 50 ms, by the full path, so it follows nobody when folders are moved. `late.pid` is its
+ * own number. As Bun, and as a program of the system itself, whose environment macOS shows nobody.
+ */
+const DAEMON = join(scratch, "daemon.js");
+writeFileSync(
+  DAEMON,
+  `const fs = require("node:fs"), path = require("node:path");
+const [mode, folder = process.cwd()] = process.argv.slice(2);
+if (mode === "start") {
+  const { spawn } = require("node:child_process");
+  spawn(process.execPath, [__filename, "work", folder], { detached: true, stdio: "ignore" }).unref();
+} else {
+  fs.writeFileSync(path.join(folder, "late.pid"), String(process.pid));
+  process.on("SIGTERM", () => {
+    fs.writeFileSync(path.join(folder, "saved.txt"), "存好了");
+    process.exit();
+  });
+  setInterval(() => fs.appendFileSync(path.join(folder, "late.txt"), "甲的订单\\n"), 50);
+}`,
+);
+const DAEMONS = {
+  "a program of its own": `"${process.execPath}" "${DAEMON}" start`,
+  "a shell of the system": `perl -MPOSIX -e 'fork and exit; POSIX::setsid(); exec "/bin/sh", "-c", q(echo $$ > "$PWD/late.pid"; while :; do echo 甲的订单 >> "$PWD/late.txt"; sleep 0.05; done)' > /dev/null 2>&1 < /dev/null &`,
+};
+/** One that has ended and was not collected yet still has its number. */
+const isAlive = (pid: number) =>
+  /^[^Z\s]/.test(
+    Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)]).stdout.toString(),
+  );
+
+for (const [kind, command] of Object.entries(DAEMONS))
+  for (const end of ["as it should", "killed"] as const)
+    test(`what left its command behind does not go on into the next account's folder: ${kind}, the runner ended ${end}`, async () => {
+      if (process.platform === "win32") return; // The device app's job object ends what it ran there.
+      const pc = await jias();
+      const workspace = join(pc.data, "runner-workspace");
+      expect(await pc.ask("jia", "exec", { command })).toMatchObject({
+        ok: true,
+      });
+      await until("it goes on", () => existsSync(join(workspace, "late.txt")));
+      const pid = Number(readFileSync(join(workspace, "late.pid"), "utf8"));
+      cleanups.push(() => {
+        if (isAlive(pid)) process.kill(pid, "SIGKILL");
+      });
+
+      await pc.stop(end === "killed" ? "SIGKILL" : undefined);
+      // The device app was restarted, or updated: it may be a document opened for the person.
+      await pc.start("jia");
+      await pc.stop();
+      expect(isAlive(pid)).toBe(true);
+      await pc.pair("yi");
+      expect(isAlive(pid)).toBe(false);
+      await Bun.sleep(300);
+      expect(await pc.ask("yi", "files.list", {})).toMatchObject({
+        ok: true,
+        output: { entries: [] },
+      });
+      // What it wrote until then is 甲's, and is there again.
+      await pc.pair("jia");
+      expect(await pc.ask("jia", "files.read", { path: "late.txt" })).toEqual(
+        expect.objectContaining({ ok: true }),
+      );
+    }, 60_000);
+
+test("what a coworker left running in a shared folder ends with the account too", async () => {
+  if (process.platform === "win32") return;
+  const pc = await jias();
+  await pc.ask("jia", "exec", {
+    root: pc.shared.ref,
+    writable: true,
+    command: DAEMONS["a program of its own"],
+  });
+  await until("it goes on", () => existsSync(join(pc.contracts, "late.txt")));
+  const pid = Number(readFileSync(join(pc.contracts, "late.pid"), "utf8"));
+  cleanups.push(() => {
+    if (isAlive(pid)) process.kill(pid, "SIGKILL");
+  });
+  await pc.stop("SIGKILL");
+  await pc.pair("yi");
+  expect(isAlive(pid)).toBe(false);
+  // It was asked to end, not cut off.
+  expect(existsSync(join(pc.contracts, "saved.txt"))).toBe(true);
+}, 60_000);
+
+test("a program that nobody can tell from the person's own keeps the computer where it is, and is not ended", async () => {
+  if (process.platform === "win32") return; // Windows does not move a folder that somebody works in.
+  const pc = await jias();
+  const workspace = join(pc.data, "runner-workspace");
+  await pc.ask("jia", "files.write", { path: "order.txt", contents: "甲的" });
+  // What a coworker starts through a terminal the person had open (`tmux new-session`) is that
+  // terminal's: its environment is the person's, and only where it works says anything.
+  const own = Bun.spawn([process.execPath, DAEMON, "work"], {
+    cwd: workspace,
+    stdin: "ignore",
+    env: { PATH: process.env.PATH, HOME: process.env.HOME },
+  });
+  cleanups.push(() => own.kill());
+  await until("it goes on", () => existsSync(join(workspace, "late.txt")));
+  await pc.stop();
+  const code = pc.server.code("yi");
+  await expect(pc.start("yi", code)).rejects.toThrow(
+    new RegExp(`文件和账号都没有变。正在运行的是：.*进程号 ${own.pid}`),
+  );
+  expect(own.exitCode).toBeNull();
+  // The account it is connected to goes on beside it, also with a new code.
+  await pc.start("jia");
+  await pc.pair("jia");
+  await pc.stop();
+
+  own.kill();
+  await own.exited;
+  // The code is still good, and nothing of 甲's is there.
+  await pc.start("yi", code);
+  expect(await pc.ask("yi", "files.list", {})).toMatchObject({
+    ok: true,
+    output: { entries: [] },
+  });
+}, 60_000);
+
+test("a command that was cut off by the end of the runner is not written down as done", async () => {
+  const pc = await jias();
+  const workspace = join(pc.data, "runner-workspace");
+  const work = { command: `bun "${DAEMON}" work` };
+  void pc.ask("jia", "exec", work, "job-1");
+  await until("it runs", () => existsSync(join(workspace, "late.txt")));
+  if (process.platform === "win32") {
+    // Nothing ends it here: that is the device app's job object. So nothing changes hands either.
+    await pc.stop();
+    const code = pc.server.code("yi");
+    await expect(pc.start("yi", code)).rejects.toThrow("文件和账号都没有变");
+    process.kill(Number(readFileSync(join(workspace, "late.pid"), "utf8")));
+    await pc.start("yi", code);
+  } else await pc.pair("yi");
+  await pc.pair("jia");
+  expect(await pc.ask("jia", "exec", work, "job-1")).toMatchObject({
+    ok: false,
+    outcomeUnknown: true,
+  });
+}, 60_000);
+
+test("another account's record cannot be read: a third one is refused before its code is spent, and told which file", async () => {
+  const pc = await jias();
+  await pc.pair("yi");
+  const boxes = join(pc.data, "runner-accounts");
+  const [note = ""] = readdirSync(boxes)
+    .map((box) => join(boxes, box, "runner-account.json"))
+    .filter(existsSync);
+  // A folder in its place is there and cannot be read, for whoever asks.
+  renameSync(note, `${note}.kept`);
+  mkdirSync(note);
+  await pc.stop();
+  const code = pc.server.code("bing");
+  await expect(pc.start("bing", code)).rejects.toThrow(note);
+  await pc.start("yi");
+  rmdirSync(note);
+  renameSync(`${note}.kept`, note);
+  // Still good, and good for one account only.
+  await pc.start("bing", code);
+  expect(pc.told("bing")).toEqual(NOTHING);
+}, 60_000);
+
 test("files in use, and the same account connects again: nothing has to be moved, so it does", async () => {
   const pc = await jias();
   await pc.stop();
@@ -621,13 +785,48 @@ test("files opened between asking and moving: it says the code is spent, and not
   open = () => {
     closed = inTheWay(pc);
   };
-  await expect(pc.pair("yi")).rejects.toThrow("新的配对码");
+  const failed = await pc.pair("yi").catch(String);
+  // The code was somebody else's, so the token from before is still good.
+  expect(failed).toContain("runner: not paired, the one before: kept");
+  expect(failed).toContain("再连接一次。");
+  // Read by a person who may have pressed a button and never saw a code.
+  expect(failed).not.toContain("配对码");
   open = undefined;
   await pc.start("jia");
   expect(pc.told("jia").folders).toEqual(["合同"]);
   closed();
   await pc.pair("yi");
   expect(pc.told("yi")).toEqual(NOTHING);
+}, 60_000);
+
+test("a pairing that got no answer says so, and that nobody can tell what became of the one before", async () => {
+  let instead: Response | undefined;
+  const pc = await jias({ accepted: () => instead });
+  // It took the code, and what stands before it lost the answer.
+  instead = new Response("Bad gateway", { status: 502 });
+  const failed = await pc.pair("yi").catch(String);
+  expect(failed).toContain("runner: not paired, the one before: unsure");
+  expect(failed).toContain("服务器没有答复");
+
+  // One that is not there took nothing.
+  const { url } = pc.server;
+  pc.server.stop();
+  const gone = pc.spawn([
+    ...["--server", url, "--name", "pc", "--interval", "5"],
+    ...["--pair", "ANY12345"],
+  ]);
+  expect(await gone.exited).not.toBe(0);
+  const said = await new Response(gone.stderr).text();
+  expect(said).toContain("runner: not paired, the one before: untouched");
+  expect(said).toContain("连不上服务器");
+}, 60_000);
+
+test("a server that does not say whose the code was leaves open what became of the one before", async () => {
+  let accepted: (() => unknown) | undefined;
+  const pc = await jias({ names: false, accepted: () => accepted?.() });
+  accepted = () => inTheWay(pc);
+  const failed = await pc.pair("yi").catch(String);
+  expect(failed).toContain("runner: not paired, the one before: unsure");
 }, 60_000);
 
 test("a code that is refused changes nothing", async () => {

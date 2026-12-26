@@ -12,8 +12,13 @@ import type { Database } from "../db/client";
 import { threadRuns, threads } from "../db/schema";
 import { scrubCommand } from "../telemetry/scrub";
 import { runAsTenant } from "../tenant/context";
+import { CALLED_OFF } from "../threads/called-off";
 import { markModelFree } from "../threads/model-free";
-import { suppressRunnerCard } from "../threads/unattended-card";
+import { conversationBusy } from "../threads/one-at-a-time";
+import {
+  onlyOnIdleThread,
+  suppressRunnerCard,
+} from "../threads/unattended-card";
 import type { DispatchTarget } from "./channel";
 import type { DeviceQueue, QueuedNotice, QueuedOrigin } from "./queue";
 
@@ -88,6 +93,10 @@ export function queuedResultText(notice: QueuedNotice): string {
     : path
       ? `之前排队的操作（${notice.action}，\`${path}\`）`
       : `之前排队的操作（${notice.action}）`;
+  if (notice.accountCut)
+    return `${what}还没发给电脑，熊宝账号就停用或注销了，已经作废，没有执行。需要的话可以让我重新发起。`;
+  if (notice.calledOff)
+    return `${what}还没发给电脑，${CALLED_OFF[notice.calledOff]}，已经作废，没有执行。需要的话可以让我重新发起。`;
   // A read changes nothing, so a lost answer is a failure too, and never pauses the device.
   if (notice.receipt.state === "failed" && changesNothing(notice.action))
     return `${what}没有拿到结果。这是只读操作，设备上没有改动；需要的话可以让我重新读取。`;
@@ -153,7 +162,8 @@ export function createQueuedResultNotices(options: {
       let outcome: "posted" | "busy" | "gone";
       try {
         outcome = await post({
-          tenantId: target.tenantId,
+          // Where it was asked, which is a colleague's own conversation when they used this employee.
+          tenantId: notice.origin.actorId,
           origin: notice.origin,
           runId: queuedResultRunId(target, notice.key),
           text: queuedResultText(notice),
@@ -308,26 +318,34 @@ export function createThreadResultPoster(options: {
       const agent = new FixedReply(origin.botId, text);
       agent.threadId = origin.threadId;
       agent.setMessages(history);
-      await suppressRunnerCard(
-        () =>
-          new Promise<void>((resolve, reject) => {
-            runner
-              .run({
-                threadId: origin.threadId,
-                agent,
-                input: {
-                  threadId: origin.threadId,
-                  runId,
-                  messages: history,
-                  tools: [],
-                  context: [],
-                  state: {},
-                  forwardedProps: {},
-                },
-              })
-              .subscribe({ error: reject, complete: resolve });
-          }),
-      );
+      try {
+        await suppressRunnerCard(() =>
+          onlyOnIdleThread(
+            () =>
+              new Promise<void>((resolve, reject) => {
+                runner
+                  .run({
+                    threadId: origin.threadId,
+                    agent,
+                    input: {
+                      threadId: origin.threadId,
+                      runId,
+                      messages: history,
+                      tools: [],
+                      context: [],
+                      state: {},
+                      forwardedProps: {},
+                    },
+                  })
+                  .subscribe({ error: reject, complete: resolve });
+              }),
+          ),
+        );
+      } catch (error) {
+        // A turn came in since the question above: it is not stopped for this either.
+        if (conversationBusy(error)) return "busy";
+        throw error;
+      }
       await options
         .announce?.({ tenantId, origin, text })
         .catch(() => undefined);

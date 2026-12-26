@@ -1,4 +1,6 @@
 tests/account-argument.test.ts
+tests/account-closure.integration.test.ts
+tests/account-invitation.integration.test.ts
 tests/account-sign-in.integration.test.ts
 tests/acp-agent.test.ts
 tests/acp-cloud.test.ts
@@ -12,6 +14,7 @@ tests/acp-permissions.test.ts
 tests/acp-relay.test.ts
 tests/acp-translate.test.ts
 tests/acp-turns.integration.test.ts
+tests/action-became.test.ts
 tests/activity-folder-actions.integration.test.ts
 tests/activity-plumbing-rows.integration.test.ts
 tests/activity-report-counts.integration.test.ts
@@ -91,6 +94,7 @@ tests/approval-resume-handed-in.test.ts
 tests/approval-rule-backtest.test.ts
 tests/approval-rule-translate.test.ts
 tests/approval-rules-save.integration.test.ts
+tests/approval-taken-back.integration.test.ts
 tests/approvals-account.integration.test.ts
 tests/approvals-ask-once.test.ts
 tests/approvals-confirm-receipt.test.ts
@@ -355,7 +359,9 @@ tests/control-refusal-end-to-end.test.ts
 tests/conversation-rename.integration.test.ts
 tests/conversation-sidebar-schema.integration.test.ts
 tests/conversation-sidebar.integration.test.ts
+tests/conversation-stop-early.integration.test.ts
 tests/conversation-title.integration.test.ts
+tests/conversation-turns.integration.test.ts
 tests/copilot-forwarded-headers.test.ts
 tests/copilot-runtime-frames.integration.test.ts
 tests/copilot.test.ts
@@ -475,6 +481,7 @@ tests/github-oauth-signup.test.ts
 tests/goal-conversation.integration.test.ts
 tests/goal-event-fold.test.ts
 tests/goal-run-busy-conversation.integration.test.ts
+tests/goal-run-cost.integration.test.ts
 tests/goal-run-recurring.integration.test.ts
 tests/goal-run-restart.test.ts
 tests/goal-run-retry.test.ts
@@ -542,6 +549,7 @@ tests/knowledge-base.integration.test.ts
 tests/knowledge-tools.test.ts
 tests/learning-retrospect.test.ts
 tests/learning-sensitive.test.ts
+tests/legal-published.test.ts
 tests/light-model-routes.test.ts
 tests/light-model-store.integration.test.ts
 tests/light-model.test.ts
@@ -558,6 +566,7 @@ tests/mcp-result.test.ts
 tests/mcp-server-removal-every-person.integration.test.ts
 tests/media-group-computer.test.ts
 tests/media-tools.test.ts
+tests/membership-routes.test.ts
 tests/memory-default-source-tool.test.ts
 tests/memory-defaults.integration.test.ts
 tests/memory-embed.test.ts
@@ -607,6 +616,7 @@ tests/next-steps.test.ts
 tests/oauth-refresh-redirect.test.ts
 tests/offboarding-retirement.integration.test.ts
 tests/onboarding-routes.test.ts
+tests/one-at-a-time.test.ts
 tests/openai-compatible-endpoint.test.ts
 tests/org-group-channel-isolation.integration.test.ts
 tests/organization-auth.test.ts
@@ -719,6 +729,7 @@ tests/proactive.test.ts
 tests/production-loader-boundary.test.ts
 tests/profile-routes.test.ts
 tests/project-context.integration.test.ts
+tests/project-wiki-account-cut.integration.test.ts
 tests/project-wiki-context.integration.test.ts
 tests/project-wiki-generate.integration.test.ts
 tests/project-wiki-index.test.ts
@@ -848,6 +859,7 @@ tests/server-row-recorded-values.integration.test.ts
 tests/server-row-shape.integration.test.ts
 tests/server-shims.test.ts
 tests/server-side-tools.integration.test.ts
+tests/server-start-account.integration.test.ts
 tests/settings-instructions-routes.test.ts
 tests/setup-checklist-arcade.test.ts
 tests/setup-checklist-copy.test.ts
@@ -863,6 +875,8 @@ tests/shared-use-store.integration.test.ts
 tests/shared-use-unconfigured.test.ts
 tests/shared-use.test.ts
 tests/shipped-bot-instructions.test.ts
+tests/sign-in-carry-on.integration.test.ts
+tests/sign-up-closed.integration.test.ts
 tests/single-user-identity-store.integration.test.ts
 tests/single-user-identity.integration.test.ts
 tests/single-user.test.ts
@@ -893,7 +907,11 @@ tests/staffing-store.integration.test.ts
 tests/stall-guard.test.ts
 tests/starter-tour-routes.test.ts
 tests/step-hints.test.ts
+tests/stop-revoked-manual.integration.test.ts
+tests/stopped-turns-real-agents.integration.test.ts
+tests/stopped-turns.integration.test.ts
 tests/stream-keep-alive.test.ts
+tests/stream-sign-out.test.ts
 tests/subagent-budget.test.ts
 tests/subagent-folding.test.ts
 tests/subagent-model.test.ts
@@ -1043,8 +1061,15 @@ tests/who-can-check.test.ts
 tests/who-can.integration.test.ts
 tests/work-loop.test.ts
 tests/work-queue.integration.test.ts
+tests/work-taken-back.integration.test.ts
 tests/workbuddy-judge-workflow.test.ts
 tests/workspace-files-written.test.ts
 tests/wrap-up-wiring.test.ts
+tests/xiongbao-account-cut-afterwards.integration.test.ts
+tests/xiongbao-account-cut-consent.integration.test.ts
+tests/xiongbao-account-cut-others-see.integration.test.ts
+tests/xiongbao-account-cut-turns.integration.test.ts
+tests/xiongbao-account-cut-waits.integration.test.ts
+tests/xiongbao-account-link.integration.test.ts
 tests/xiongbao-package-skill-copy.test.ts
 tests/xiongbao-package.test.ts

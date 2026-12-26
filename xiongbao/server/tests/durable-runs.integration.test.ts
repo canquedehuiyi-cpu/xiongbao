@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   AbstractAgent,
@@ -7,29 +7,54 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
-import { asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { type Observable, ReplaySubject } from "rxjs";
 import { createDatabase } from "../src/db/client";
 import {
+  phoneTasks,
+  tasks,
   threadRunEvents,
   threadRunLiveness,
   threadRuns,
   threads,
   users,
+  workItems,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
+import { createPhoneTaskRunner } from "../src/phone-tasks/runner";
+import { createPhoneTaskStore } from "../src/phone-tasks/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { createQuotaService } from "../src/quota/limits";
 import {
   INTERRUPTED_CALL,
   INTERRUPTED_NOTICE,
   interruptStaleRuns,
   TURN_INTERRUPTED_EVENT,
 } from "../src/recovery/interrupted-runs";
-import { runAsTenant } from "../src/tenant/context";
-import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import { createTaskProjector } from "../src/tasks/projector";
+import { runAsClaimedTenant, runAsTenant } from "../src/tenant/context";
+import {
+  type SignedInWith,
+  withSignInFrame,
+  withWorkSignIn,
+} from "../src/tenant/sign-in-frame";
+import {
+  PostgresAgentRunner,
+  ThreadUnavailableError,
+} from "../src/threads/postgres-runner";
 import { compactRunEvents } from "../src/threads/run-event-compaction";
 import {
   FLUSH_EVERY_EVENTS,
+  FLUSH_EVERY_MS,
   RunEventWriter,
 } from "../src/threads/run-event-writer";
+import { asPersonChat } from "../src/threads/unattended-card";
+import { createWorkQueue } from "../src/work/queue";
+import {
+  configureSignIn,
+  QUEUED_CUT_REASON,
+  stopQueuedTurns,
+} from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -165,6 +190,7 @@ function start(runner: PostgresAgentRunner, tenant: string, threadId: string) {
   agent.setMessages([user]);
   const seen: BaseEvent[] = [];
   let ended = false;
+  let refused: unknown;
   const finished = new Promise<void>((resolve) => {
     runAsTenant(tenant, () =>
       runner
@@ -187,7 +213,10 @@ function start(runner: PostgresAgentRunner, tenant: string, threadId: string) {
             ended = true;
             resolve();
           },
-          error: () => resolve(),
+          error: (error) => {
+            refused = error;
+            resolve();
+          },
         }),
     );
   });
@@ -208,6 +237,9 @@ function start(runner: PostgresAgentRunner, tenant: string, threadId: string) {
     },
     get ended() {
       return ended;
+    },
+    get refused() {
+      return refused;
     },
   };
 }
@@ -234,6 +266,415 @@ test("停下一个租户的全部轮次：他的两个对话都停，别人的�
   await theirs.end();
   expect(await runner.stopTenant(other)).toBe(0);
 });
+
+test("停用时已经收下、还没跑起来的一轮不会再跑：停的那一下还看不到它，别人的照跑", async () => {
+  const [gone, other] = [await person("late"), await person("late-other")];
+  const asked: string[] = [];
+  const gate = Promise.withResolvers<void>();
+  const runner = new PostgresAgentRunner(
+    database,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (_agentId, { ownerUserId }) => {
+      asked.push(ownerUserId);
+      await gate.promise;
+      return null;
+    },
+  );
+  const begin = (owner: string) => {
+    const threadId = `thread-late-${owner}`;
+    const turn = start(runner, owner, threadId);
+    turn.push(textTurn(threadId, turn.runId, 2));
+    return turn;
+  };
+  const [stopped, theirs] = [begin(gone), begin(other)] as const;
+  await until(async () => asked.length === 2);
+
+  await suspendTenant(database, gone, { id: "account" });
+  await runner.stopTenant(gone);
+  gate.resolve();
+  await until(async () => theirs.seen.length > 0);
+  await until(async () => stopped.refused !== undefined);
+  expect(stopped.refused).toBeInstanceOf(ThreadUnavailableError);
+  expect(stopped.seen).toEqual([]);
+  await theirs.end();
+  // 什么都没为它写下；照跑的那一轮写了，说明查得到。
+  await until(async () => (await rowsOf(other, theirs.runId)).length > 0);
+  expect(await rowsOf(gone, stopped.runId)).toEqual([]);
+  await restoreTenant(database, gone);
+});
+
+test("停用时正在登记任务卡的一轮：停的那一下就记住了，不再跑起来，卡也收尾", async () => {
+  const gone = await person("carding");
+  const board = createTaskProjector(database);
+  const [reached, gate] = [
+    Promise.withResolvers<void>(),
+    Promise.withResolvers<void>(),
+  ];
+  const runner = new PostgresAgentRunner(database, {
+    ...board,
+    opened: async (input) => {
+      reached.resolve();
+      await gate.promise;
+      return board.opened(input);
+    },
+  });
+  const threadId = `thread-carding-${suite}`;
+  const turn = start(runner, gone, threadId);
+  turn.push(textTurn(threadId, turn.runId, 2));
+  await reached.promise;
+
+  await suspendTenant(database, gone, { id: "account" });
+  expect(await runner.stopTenant(gone)).toBe(1);
+  gate.resolve();
+  await until(async () => turn.ended, 2_000);
+  const cards = () =>
+    runAsTenant(gone, () =>
+      database
+        .select({ status: tasks.status })
+        .from(tasks)
+        .where(eq(tasks.runRef, turn.runId)),
+    );
+  await until(async () => (await cards())[0]?.status !== "running");
+  expect(await cards()).toHaveLength(1);
+  await restoreTenant(database, gone);
+});
+
+test("停的那一下没有通知到这个副本，正在跑的一轮自己也会发现，别人的照跑", async () => {
+  const [gone, other] = [await person("unheard"), await person("unheard-2")];
+  const runner = new PostgresAgentRunner(database);
+  const begin = (owner: string) => {
+    const threadId = `thread-unheard-${owner}`;
+    const turn = start(runner, owner, threadId);
+    turn.push(textTurn(threadId, turn.runId, 2));
+    return turn;
+  };
+  const [stopped, theirs] = [begin(gone), begin(other)] as const;
+  await until(async () => stopped.seen.length > 0);
+  await suspendTenant(database, gone, { id: "account" });
+  await until(async () => stopped.ended, FLUSH_EVERY_MS * 2);
+  expect(theirs.ended).toBe(false);
+  await theirs.end();
+  await restoreTenant(database, gone);
+}, 20_000);
+
+/** 绑过熊宝账号的老用户；`cut` 把这条登录断开，人不停。 */
+async function linked(label: string) {
+  const id = await person(label);
+  const set = (disabled: boolean) =>
+    runAsTenant(id, async () => {
+      await database
+        .insert(xiongbaoAccountLinks)
+        .values({ userId: id, accountId: id, userName: "小王", disabled })
+        .onConflictDoUpdate({
+          target: xiongbaoAccountLinks.userId,
+          set: { disabled },
+        });
+    });
+  await set(false);
+  return { id, cut: () => set(true), restore: () => set(false) };
+}
+
+test("绑定的老用户只断开熊宝：那一刻刚要开跑的，凭邮箱来的照跑，熊宝的和说不清的都不跑；断开以后从聊天软件来的照常", async () => {
+  const who = await linked("linked");
+  const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  let asked = 0;
+  // 进门时先问有没有断开，问到了才看是凭哪种登录来的：看过了，就是断开之前到的。
+  const arrived = new Set<string>();
+  const runner = new PostgresAgentRunner(
+    database,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async () => {
+      asked += 1;
+      await gates[asked <= 3 ? 0 : 1]?.promise;
+      return null;
+    },
+  );
+  const begin = (via: SignedInWith, label: string) =>
+    withWorkSignIn(
+      who.id,
+      via,
+      () => {
+        const threadId = `thread-${label}-${who.id}`;
+        const turn = start(runner, who.id, threadId);
+        turn.push(textTurn(threadId, turn.runId, 2));
+        return turn;
+      },
+      async () => {
+        arrived.add(label);
+        return false;
+      },
+    );
+  const [mail, bear, unknown] = [
+    begin("own", "mail"),
+    begin("xiongbao", "bear"),
+    begin("unknown", "unknown"),
+  ];
+  await until(async () => asked === 3 && arrived.size === 3);
+  await who.cut();
+  await runner.stopTenant(who.id, { keepOwn: true });
+  gates[0]?.resolve();
+  await until(async () => mail.seen.length > 0);
+  await until(async () => (bear.refused && unknown.refused) !== undefined);
+  for (const turn of [bear, unknown]) {
+    expect(turn.refused).toBeInstanceOf(ThreadUnavailableError);
+    expect(turn.seen).toEqual([]);
+  }
+
+  const late = begin("unknown", "late");
+  gates[1]?.resolve();
+  await until(async () => late.seen.length > 0);
+  // 过一次心跳，照跑的还在。
+  await Bun.sleep(FLUSH_EVERY_MS + 500);
+  expect([mail.ended, late.ended]).toEqual([false, false]);
+  await mail.end();
+  await late.end();
+}, 20_000);
+
+test("删掉正在跑的手机任务：停稳时又存回来的对话也删掉；只取消没删的留着", async () => {
+  const who = await linked("phone-delete");
+  /** 设了的话，开跑之前先停在这里。 */
+  let door: Promise<void> | undefined;
+  const turns = new PostgresAgentRunner(
+    database,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async () => {
+      await door;
+      return null;
+    },
+  );
+  const phoneStore = createPhoneTaskStore({
+    database,
+    quota: createQuotaService(database),
+    config: {
+      perDay: new Map([["default", 9]]),
+      maxActive: 9,
+      retentionDays: 7,
+    },
+    forget: (threadId) => turns.forget(threadId),
+  });
+  const begun = new Map<string, ReturnType<typeof start>>();
+  const phone = createPhoneTaskRunner({
+    store: phoneStore,
+    queue: createWorkQueue(database),
+    owner: `phone-delete-${suite}`,
+    // 和真的一样：一取消就答，对话过一会儿才停下。
+    runTurn: ({ threadId, signal }) => {
+      const turn = start(turns, who.id, threadId);
+      turn.push(textTurn(threadId, turn.runId, 2));
+      begun.set(threadId, turn);
+      return new Promise((_, reject) =>
+        signal?.addEventListener("abort", () => {
+          setTimeout(() => void turn.end(), 300);
+          reject(new Error("The headless turn was cancelled."));
+        }),
+      );
+    },
+    windDown: (threadId) => turns.windDown(threadId),
+    webTools: async () => [],
+    isRevoked: async () => false,
+    config: { enabled: true, timeoutMs: 20_000, webCalls: 1 },
+  });
+  const running = async (through = true) => {
+    const { task } = await phoneStore.create(who.id, {
+      requestId: randomUUID(),
+      kind: "document",
+      request: "写一份",
+    });
+    await phone.kick(who.id, task.id);
+    const threadId = `phone-task-${task.id}-1`;
+    await until(async () => {
+      const turn = begun.get(threadId);
+      return turn !== undefined && (!through || turn.seen.length > 0);
+    });
+    return { id: task.id, threadId };
+  };
+  const kept = () =>
+    runAsTenant(who.id, async () =>
+      (
+        await database
+          .select({ id: threads.id })
+          .from(threads)
+          .where(eq(threads.tenantId, who.id))
+      ).map(({ id }) => id),
+    );
+  const [deleted, cancelled] = [await running(), await running()];
+  await phone.cancel(who.id, deleted.id);
+  await phoneStore.purge(who.id, deleted.id);
+  await phone.cancel(who.id, cancelled.id);
+  await phone.idle();
+  // 答「删好了」的时候它还在写；都收尾了才算跑完。
+  expect(begun.get(deleted.threadId)?.ended).toBe(true);
+  expect(await kept()).toEqual([cancelled.threadId]);
+  // 内存里也没有了：网页那边是从内存里答的。
+  const inMemory = () =>
+    runAsTenant(who.id, async () => [
+      turns.listThreads().map(({ id }) => id),
+      turns.getThreadMessages(deleted.threadId).length,
+      turns.getThreadMessages(cancelled.threadId).length > 0,
+    ]);
+  expect(await inMemory()).toEqual([[cancelled.threadId], 0, true]);
+
+  // 还没跑起来就删：等它到了也不开跑，不拿删掉的要求去问模型。
+  const opened = Promise.withResolvers<void>();
+  door = opened.promise;
+  const arriving = await running(false);
+  await phone.cancel(who.id, arriving.id);
+  await phoneStore.purge(who.id, arriving.id);
+  await Bun.sleep(200);
+  opened.resolve();
+  await phone.idle();
+  const late = begun.get(arriving.threadId);
+  await until(async () => late?.refused !== undefined || late?.ended === true);
+  expect(late?.refused).toBeInstanceOf(ThreadUnavailableError);
+  expect(late?.seen).toEqual([]);
+  expect(await kept()).toEqual([cancelled.threadId]);
+  await runAsTenant(who.id, () =>
+    database.delete(phoneTasks).where(eq(phoneTasks.ownerUserId, who.id)),
+  );
+}, 20_000);
+
+test("断开前就排着队的：断开以后轮到了不跑，账号恢复了也不跑；一项里还没轮到的员工也不跑；断开以后才排进来的照常", async () => {
+  const who = await linked("linked-queued");
+  const runner = new PostgresAgentRunner(database);
+  configureSignIn({ database });
+  const offer = async () => {
+    const item = { kind: "group.turn", key: randomUUID(), tenantId: who.id };
+    await runAsTenant(who.id, () =>
+      database.insert(workItems).values({ ...item, payload: { text: "看看" } }),
+    );
+    return item;
+  };
+  const turnOf = (item: Awaited<ReturnType<typeof offer>>) => {
+    const threadId = `thread-queued-${randomUUID()}`;
+    const turn = start(runner, who.id, threadId);
+    turn.push(textTurn(threadId, turn.runId, 2));
+    return { item, turn };
+  };
+  try {
+    const [waiting, underWay] = [await offer(), await offer()];
+    await runAsClaimedTenant(underWay, who.id, async () => {
+      const first = turnOf(underWay).turn;
+      await until(async () => first.seen.length > 0);
+      await runAsTenant(who.id, () =>
+        database.transaction(async (tx) => {
+          await tx
+            .update(xiongbaoAccountLinks)
+            .set({ disabled: true })
+            .where(eq(xiongbaoAccountLinks.userId, who.id));
+          await stopQueuedTurns(tx, who.id);
+        }),
+      );
+      await runner.stopTenant(who.id, { keepOwn: true });
+      await until(async () => first.ended);
+      const second = turnOf(underWay).turn;
+      await until(async () => second.refused !== undefined);
+      expect(second.refused).toBeInstanceOf(ThreadUnavailableError);
+      expect(second.seen).toEqual([]);
+    });
+    // 账号恢复以后再轮到，也不接着做。
+    for (const restored of [false, true]) {
+      if (restored) await who.restore();
+      await runAsClaimedTenant(waiting, who.id, async () => {
+        const { turn } = turnOf(waiting);
+        await until(async () => turn.refused !== undefined);
+        expect(turn.refused).toBeInstanceOf(ThreadUnavailableError);
+        expect((turn.refused as Error).message).toBe(QUEUED_CUT_REASON);
+        expect(turn.seen).toEqual([]);
+      });
+    }
+    await runAsClaimedTenant(await offer(), who.id, async () => {
+      const { turn } = turnOf(waiting);
+      await until(async () => turn.seen.length > 0);
+      await turn.end();
+      expect(turn.refused).toBeUndefined();
+    });
+  } finally {
+    configureSignIn({});
+    await runAsTenant(who.id, () =>
+      database
+        .delete(workItems)
+        .where(
+          and(eq(workItems.kind, "group.turn"), eq(workItems.tenantId, who.id)),
+        ),
+    );
+  }
+}, 20_000);
+
+test("网页上的对话赶在断开那一下，登录已经查不到了：不跑；断开以后用邮箱重新登录的照跑", async () => {
+  const who = await linked("linked-web");
+  const runner = new PostgresAgentRunner(database);
+  await who.cut();
+  const chat = (frame: { userId: string; via: SignedInWith }) =>
+    withSignInFrame(
+      async () => frame,
+      () =>
+        asPersonChat(() => {
+          const threadId = `thread-web-${randomUUID()}`;
+          const turn = start(runner, who.id, threadId);
+          turn.push(textTurn(threadId, turn.runId, 2));
+          return turn;
+        }),
+    );
+  const lost = chat({ userId: "", via: "unknown" });
+  await until(async () => lost.refused !== undefined);
+  expect(lost.refused).toBeInstanceOf(ThreadUnavailableError);
+  expect(lost.seen).toEqual([]);
+  const mail = chat({ userId: who.id, via: "own" });
+  await until(async () => mail.seen.length > 0);
+  await mail.end();
+}, 20_000);
+
+test("断开的那一下没停到的熊宝那一轮，自己也会发现；凭邮箱跑着的留下", async () => {
+  const who = await linked("linked-unheard");
+  const runner = new PostgresAgentRunner(database);
+  const begin = (via: SignedInWith) =>
+    withWorkSignIn(who.id, via, () => {
+      const threadId = `thread-${via}-${who.id}`;
+      const turn = start(runner, who.id, threadId);
+      turn.push(textTurn(threadId, turn.runId, 2));
+      return turn;
+    });
+  const [mail, bear, unknown] = [
+    begin("own"),
+    begin("xiongbao"),
+    begin("unknown"),
+  ];
+  await until(async () =>
+    [mail, bear, unknown].every(({ seen }) => seen.length > 0),
+  );
+  await who.cut();
+  await until(async () => bear.ended && unknown.ended, FLUSH_EVERY_MS * 2);
+  expect(mail.ended).toBe(false);
+  await mail.end();
+}, 20_000);
+
+test("只留熊宝账号一种登录时，断开后凭原来的登录在跑的也停", async () => {
+  const who = await linked("linked-only");
+  const runner = new PostgresAgentRunner(database);
+  configureSignIn({ database, accountOnly: true });
+  try {
+    const mail = withWorkSignIn(who.id, "own", () => {
+      const threadId = `thread-only-${who.id}`;
+      const turn = start(runner, who.id, threadId);
+      turn.push(textTurn(threadId, turn.runId, 2));
+      return turn;
+    });
+    await until(async () => mail.seen.length > 0);
+    await who.cut();
+    await until(async () => mail.ended, FLUSH_EVERY_MS * 2);
+  } finally {
+    configureSignIn({});
+  }
+}, 20_000);
 
 describe("a turn is written while it runs", () => {
   test("its events are in the database before it ends, and the end adds only the rest", async () => {
@@ -334,6 +775,44 @@ describe("a turn is written while it runs", () => {
     ).toBe(true);
     expect((await headerOf(tenant, `huge-${suite}`))?.eventCount).toBe(total);
   }, 60_000);
+
+  test("a write that collides with the thread's deletion says why in the log, without what was said", async () => {
+    const tenant = await person("unlogged");
+    const threadId = `thread-unlogged-${suite}`;
+    const writer = new RunEventWriter(database, {
+      tenant,
+      threadId,
+      runId: `unlogged-${suite}`,
+      agentId: "worker",
+      startedAt: Date.now(),
+    });
+    const say = (delta: string) =>
+      writer.push({
+        type: EventType.TEXT_MESSAGE_CONTENT,
+        messageId: "m",
+        delta,
+      } as BaseEvent);
+    say("one ");
+    await writer.flush();
+    await runAsTenant(tenant, () =>
+      database.delete(threads).where(eq(threads.id, threadId)),
+    );
+    const logged = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      say("a private sentence");
+      writer.push({
+        type: EventType.TEXT_MESSAGE_END,
+        messageId: "m",
+      } as BaseEvent);
+      await writer.flush();
+      const lines = Bun.inspect(logged.mock.calls);
+      expect(lines).toContain("thread persistence failed");
+      expect(lines).toContain("violates foreign key constraint");
+      expect(lines).not.toContain("private");
+    } finally {
+      logged.mockRestore();
+    }
+  });
 
   test("one write of everything and a write in pieces store the same rows", async () => {
     const tenant = await person("same");

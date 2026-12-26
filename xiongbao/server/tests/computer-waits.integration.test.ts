@@ -20,11 +20,25 @@ import {
   MAX_RESUME_ATTEMPTS,
 } from "../src/computer/waits";
 import { createDatabase } from "../src/db/client";
-import { computerWaits, users } from "../src/db/schema";
-import { createWaitResumer } from "../src/passwords/resume";
+import {
+  agents,
+  channels,
+  computerWaits,
+  intelligenceChannelMappings,
+  routineRuns,
+  routines,
+  users,
+} from "../src/db/schema";
+import { createLegalConsent } from "../src/legal/consent";
+import { configureConsentGate } from "../src/legal/gate";
+import {
+  createSignInResumer,
+  createWaitResumer,
+} from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createMemoryPasswordStore } from "../src/passwords/store";
 import type { SignInRequestRecord } from "../src/passwords/types";
+import { beginTurn, endTurn } from "../src/tasks/turn-cards";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -74,6 +88,7 @@ type Handoff = {
   source: "model";
   createdAt: string;
   updatedAt: string;
+  finishedAt?: string;
   interruption?: string;
 };
 
@@ -152,12 +167,18 @@ function fakeComputer() {
     },
     handBack: (id: string) => {
       const request = handoffs.get(id);
-      if (request) request.status = "completed";
+      if (request) {
+        request.status = "completed";
+        request.finishedAt = HANDED_BACK_AT;
+      }
       held = false;
     },
     cancel: (id: string) => {
       const request = handoffs.get(id);
-      if (request) request.status = "cancelled";
+      if (request) {
+        request.status = "cancelled";
+        request.finishedAt = HANDED_BACK_AT;
+      }
     },
     /** The person types the value into the box: the computer keeps it, and clears the request. */
     enter: (value: string) => {
@@ -192,7 +213,9 @@ const snapshotFor = (
     initiator: { kind: "person" },
   });
 
-type Resumed = { wait: string; content: string };
+/** What the computer says of a request the person has dealt with. */
+const HANDED_BACK_AT = "2026-12-26T09:00:00.000Z";
+type Resumed = { wait: string; content: string; handedBackAt?: string };
 
 async function world(label: string, waits: { maxMs: number; pollMs: number }) {
   const tenant = await person(label);
@@ -239,19 +262,35 @@ async function world(label: string, waits: { maxMs: number; pollMs: number }) {
     args: unknown,
     toolCallId: string,
     signal: AbortSignal = new AbortController().signal,
+    /** The turn's own time limit, running out while the tool waits. */
+    timeUp?: AbortSignal,
   ) =>
     runAsTenant(tenant, () =>
       withApprovalContext(
         snapshotFor(`thread-${label}-${suite}`, toolCallId, name),
-        () => tool(name).execute(args, { toolCallId, signal }),
+        () =>
+          tool(name).execute(args, {
+            toolCallId,
+            signal,
+            ...(timeUp
+              ? {
+                  forPerson: <T>(wait: (timeUp: AbortSignal) => Promise<T>) =>
+                    wait(timeUp),
+                }
+              : {}),
+          }),
       ),
     );
   const resumed: Resumed[] = [];
   const sweep = createComputerWaitSweep({
     store,
     gateway: computer.gateway as never,
-    resume: async (wait, content) => {
-      resumed.push({ wait: wait.id, content });
+    resume: async (wait, content, handedBackAt) => {
+      resumed.push({
+        wait: wait.id,
+        content,
+        ...(handedBackAt ? { handedBackAt } : {}),
+      });
     },
     log: () => undefined,
   });
@@ -357,10 +396,43 @@ describe("computer_request_help waits for the person", () => {
     const content = JSON.parse(w.resumed[0]?.content ?? "{}");
     expect(content.ok).toBe(true);
     expect(content.handoffStatus).toBe("completed");
+    // When they did, which the steps after it count from (`threads/called-off.ts`).
+    expect(w.resumed[0]?.handedBackAt).toBe(HANDED_BACK_AT);
     expect((await w.rows())[0]?.status).toBe("done");
     // Asked again: nothing more is carried on.
     await Promise.all(await w.sweep.tick());
     expect(w.resumed).toHaveLength(1);
+  });
+
+  test("answered by somebody who has yet to agree to the terms: the computer is left alone until they agree, then the turn is carried on", async () => {
+    const w = await world("help-consent", { maxMs: 100, pollMs: 10 });
+    const agreedAlready = await person("help-consent-other");
+    await suspension(
+      w.call("computer_request_help", { reason: "Sign in" }, "h6"),
+    );
+    w.computer.handBack("req-h6");
+    const consent = createLegalConsent(database, {
+      version: `waits-${randomUUID()}`,
+      contentDigest: "test",
+    });
+
+    configureConsentGate(consent);
+    try {
+      await consent.accept(agreedAlready);
+      await Promise.all(await w.sweep.tick());
+      expect(w.resumed).toHaveLength(0);
+      expect(w.computer.snapshots).toHaveLength(0);
+      expect(await w.rows()).toMatchObject([
+        { status: "waiting", attempts: 0 },
+      ]);
+
+      await consent.accept(w.tenant);
+      await Promise.all(await w.sweep.tick());
+      expect(w.resumed).toHaveLength(1);
+      expect((await w.rows())[0]?.status).toBe("done");
+    } finally {
+      configureConsentGate(undefined);
+    }
   });
 
   test("cancelled after the wait ran out: the turn is carried on with the cancellation", async () => {
@@ -375,6 +447,8 @@ describe("computer_request_help waits for the person", () => {
       ok: false,
       handoffStatus: "cancelled",
     });
+    // Nobody asked for the rest.
+    expect(w.resumed[0]).not.toHaveProperty("handedBackAt");
   });
 
   test("Stop ends the wait at once and withdraws a request nobody has taken", async () => {
@@ -392,6 +466,28 @@ describe("computer_request_help waits for the person", () => {
     expect(result.stopped).toBe(true);
     expect(w.computer.handoffs.get("req-h5")?.status).toBe("cancelled");
     expect(await w.rows()).toHaveLength(0);
+  });
+
+  test("Stop as the wait is being recorded leaves nothing behind that would carry the turn on", async () => {
+    const w = await world("help-stop-late", { maxMs: 40, pollMs: 10 });
+    const stop = new AbortController();
+    const open = w.store.open.bind(w.store);
+    w.store.open = async (input) => {
+      const row = await open(input);
+      stop.abort();
+      return row;
+    };
+    const result = (await w.call(
+      "computer_request_help",
+      { reason: "Sign in" },
+      "h9",
+      stop.signal,
+    )) as Record<string, unknown>;
+    expect(result.stopped).toBe(true);
+    expect((await w.rows()).map(({ status }) => status)).toEqual(["done"]);
+    w.computer.handBack("req-h9");
+    await Promise.all(await w.sweep.tick());
+    expect(w.resumed).toHaveLength(0);
   });
 
   test("a person who holds the wheel still has the Bot's own actions refused: the tool stops the turn, it does not act", async () => {
@@ -634,11 +730,84 @@ describe("computer_request_sign_in waits for the person", () => {
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(result.stopped).toBe(true);
   });
+
+  test("Stop during the last look does not hang the turn on the request", async () => {
+    const w = await world("signin-stop-late", { maxMs: 0, pollMs: 10 });
+    const stop = new AbortController();
+    const request = w.signInStore.request.bind(w.signInStore);
+    w.signInStore.request = async (owner, id) => {
+      stop.abort();
+      return request(owner, id);
+    };
+    const result = (await w.call(
+      "computer_request_sign_in",
+      args,
+      "g6",
+      stop.signal,
+    )) as Record<string, unknown>;
+    expect(result.stopped).toBe(true);
+    const [open] = await w.signInStore.pendingRequests(w.tenant);
+    expect(open?.continuation ?? null).toBeNull();
+  });
 });
 
 /* ------------------------------------------------------------------------------------------------
  * The sweep and the resume
  * ---------------------------------------------------------------------------------------------- */
+
+/** 流程的一步靠它分清：这一轮自己先到时限的，记没做完；工具先等满的，群组流程停着等他点「我处理完了」。 */
+test.each([
+  {
+    name: "computer_request_help",
+    args: { reason: "Sign in" },
+  },
+  {
+    name: "computer_request_sign_in",
+    args: { site: "https://example.com", reason: "the report" },
+  },
+])(
+  "$name ：是这一轮先到了时限，还是工具先等满，写在等的原因里",
+  async ({ name, args }) => {
+    const w = await world(name, { maxMs: 60, pollMs: 10 });
+    const none = new AbortController().signal;
+    const waited = await suspension(w.call(name, args, "o1", none));
+    expect(waited.waiting.outOfTime).toBeUndefined();
+    const cutShort = await suspension(
+      w.call(name, args, "o2", none, AbortSignal.timeout(20)),
+    );
+    expect(cutShort.waiting.outOfTime).toBe(true);
+  },
+);
+
+/**
+ * 自动任务、例行任务的卡不是按这一轮的编号开的。没记下是哪张，本人处理完接着做的那一轮就另开一张对不上号的待查收，
+ * 还多扣一次任务（审计 F04，等批准的早就记着）。
+ */
+test("请本人到电脑前、去登录：接着做要用的那一段记着原来那张卡", async () => {
+  const w = await world("own-card", { maxMs: 60, pollMs: 10 });
+  const runId = `run-${suite}`;
+  beginTurn(runId, "the-firing");
+  try {
+    await suspension(
+      w.call("computer_request_help", { reason: "Sign in" }, "c1"),
+    );
+    await suspension(
+      w.call(
+        "computer_request_sign_in",
+        { site: "https://example.com", reason: "the report" },
+        "c2",
+      ),
+    );
+  } finally {
+    endTurn(runId);
+  }
+  const [wait] = await w.rows();
+  const [request] = [...w.signInStore.requests.values()].filter(
+    ({ ownerUserId }) => ownerUserId === w.tenant,
+  );
+  for (const { continuation } of [wait, request] as { continuation: unknown }[])
+    expect(parseApprovalContinuation(continuation).cardRef).toBe("the-firing");
+});
 
 describe("the sweep", () => {
   test("two sweeps over one wait carry the turn on once", async () => {
@@ -677,6 +846,36 @@ describe("the sweep", () => {
     // Given up on: not tried a sixth time.
     await Promise.all(await failing.tick());
     expect((await w.rows())[0]?.attempts).toBe(MAX_RESUME_ATTEMPTS);
+  });
+
+  test("a conversation in use is waited for, and is no failed try", async () => {
+    const w = await world("sweep-busy", { maxMs: 100, pollMs: 10 });
+    await suspension(
+      w.call("computer_request_help", { reason: "Sign in" }, "w5"),
+    );
+    w.computer.handBack("req-w5");
+    let busy = true;
+    let carriedOn = 0;
+    const sweep = createComputerWaitSweep({
+      store: w.store,
+      gateway: w.computer.gateway as never,
+      resume: async () => {
+        if (busy)
+          throw Object.assign(new Error("in use"), { name: "ThreadBusyError" });
+        carriedOn += 1;
+      },
+      log: () => undefined,
+    });
+    for (let tries = 0; tries <= MAX_RESUME_ATTEMPTS; tries += 1)
+      await Promise.all(await sweep.tick());
+    expect((await w.rows())[0]).toMatchObject({
+      status: "waiting",
+      attempts: 0,
+    });
+    busy = false;
+    await Promise.all(await sweep.tick());
+    expect((await w.rows())[0]?.status).toBe("done");
+    expect(carriedOn).toBe(1);
   });
 
   test("a computer that cannot be reached is not an answer and not a failed try", async () => {
@@ -723,6 +922,15 @@ describe("the sweep", () => {
     );
     expect(seen).toHaveLength(0);
   });
+});
+
+// `index.ts` cannot be imported without starting the server, so this one line of it is read as source.
+test("the server hands on when the person gave the browser back", async () => {
+  const source = await Bun.file(
+    new URL("../src/index.ts", import.meta.url),
+  ).text();
+  expect(source).toContain("resume: (wait, content, handedBackAt) =>");
+  expect(source).toContain("cameBackAt: handedBackAt");
 });
 
 describe("the resume of a turn that waited", () => {
@@ -774,6 +982,61 @@ describe("the resume of a turn that waited", () => {
     ]);
   });
 
+  test("it goes on as the turn it was, with when its person came back to it, or with nothing where they did not", async () => {
+    const initiators: unknown[] = [];
+    const { resume } = resumer({
+      continueTurn: async ({ snapshot: continued }) => {
+        initiators.push(continued.initiator);
+        return { replyText: "carried on" };
+      },
+    });
+    const earlier = {
+      ...snapshot,
+      initiator: { kind: "routine", id: "routine-1", resumed: { said: true } },
+    } as unknown as Record<string, unknown>;
+    await runAsTenant(`nobody-${suite}`, async () => {
+      await resume({ ...answer("wait-back"), cameBackAt: HANDED_BACK_AT });
+      await resume({ ...answer("wait-over"), continuation: earlier });
+    });
+    expect(initiators).toEqual([
+      { kind: "person", resumed: { at: HANDED_BACK_AT } },
+      { kind: "routine", id: "routine-1" },
+    ]);
+  });
+
+  test.each([
+    ["signed_in", { at: HANDED_BACK_AT }],
+    ["cancelled", undefined],
+    ["expired", undefined],
+  ] as const)(
+    "after 「请登录网站」 ended as %s, it goes on with when its person signed in, and only then",
+    async (status, resumedBy) => {
+      const initiators: unknown[] = [];
+      await runAsTenant(`nobody-${suite}`, () =>
+        createSignInResumer({
+          database,
+          resumeResponsibility: async () => undefined,
+          continueTurn: async ({ snapshot: continued }) => {
+            initiators.push(continued.initiator);
+            return { replyText: "carried on" };
+          },
+          recordReply: async () => undefined,
+        })({
+          id: randomUUID(),
+          ownerUserId: `nobody-${suite}`,
+          botId: BOT,
+          site: "https://example.com",
+          status,
+          resolvedAt: new Date(HANDED_BACK_AT),
+          continuation: snapshot,
+        } as unknown as SignInRequestRecord),
+      );
+      expect(initiators).toEqual([
+        { kind: "person", ...(resumedBy ? { resumed: resumedBy } : {}) },
+      ]);
+    },
+  );
+
   test("a turn that stops again, on another wait, has ended where it should and is not tried again", async () => {
     const { resume } = resumer({
       continueTurn: async () => {
@@ -785,6 +1048,66 @@ describe("the resume of a turn that waited", () => {
     await expect(
       runAsTenant(`nobody-${suite}`, () => resume(answer("wait-2"))),
     ).resolves.toBeUndefined();
+  });
+
+  test("a turn that fails with nobody left to hear it is told in the conversation, and its routine run is failed", async () => {
+    const owner = await person("late");
+    const { resume, replies } = resumer({
+      continueTurn: async () => {
+        throw new Error("the model is down");
+      },
+      failedUnheard: (error) => `没能接着做：${(error as Error).message}`,
+    });
+    const channelId = `late-channel-${suite}`;
+    const agentId = `late-bot-${suite}`;
+    const routineId = `late-routine-${suite}`;
+    const runId = `late-run-${suite}`;
+    await runAsTenant(owner, async () => {
+      await database.insert(agents).values({
+        id: agentId,
+        name: agentId,
+        type: "built_in",
+        configuration: {},
+      });
+      await database
+        .insert(channels)
+        .values({ id: channelId, name: "对话", description: "" });
+      await database.insert(intelligenceChannelMappings).values({
+        channelId,
+        userId: owner,
+        threadId: snapshot.threadId,
+      } as typeof intelligenceChannelMappings.$inferInsert);
+      await database.insert(routines).values({
+        id: routineId,
+        ownerUserId: owner,
+        agentId,
+        channelId,
+        instruction: "x",
+        cron: "0 9 * * *",
+        timezone: "UTC",
+        nextRunAt: new Date(),
+      } as typeof routines.$inferInsert);
+      await database.insert(routineRuns).values({
+        id: runId,
+        routineId,
+        status: "waiting",
+        waiting: { waitId: "wait-late" },
+      } as typeof routineRuns.$inferInsert);
+      await resume({ ...answer("wait-late"), ownerUserId: owner });
+      expect(replies).toEqual(["没能接着做：the model is down"]);
+      const [run] = await database
+        .select()
+        .from(routineRuns)
+        .where(eq(routineRuns.id, runId));
+      expect(run).toMatchObject({
+        status: "failed",
+        error: "没能接着做：the model is down",
+        waiting: null,
+      });
+      await database.delete(routines).where(eq(routines.id, routineId));
+      await database.delete(channels).where(eq(channels.id, channelId));
+      await database.delete(agents).where(eq(agents.id, agentId));
+    });
   });
 
   test("a turn that fails is thrown on, for the sweep to count", async () => {

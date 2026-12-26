@@ -1,3 +1,4 @@
+import { noticeConsent } from "@/lib/client";
 import type { ConnectVoice, VoiceEvent } from "./types";
 
 /** WebRTC owns audio buffering and interruption truncation; the data channel carries controls. */
@@ -110,13 +111,18 @@ export const connectWebRtc: ConnectVoice = async ({
     };
     const offer = await peer.createOffer();
     await peer.setLocalDescription(offer);
-    const response = await fetch("/api/voice/calls", {
-      method: "POST",
-      credentials: "include",
-      headers: { "Content-Type": "application/json", "x-xiongbao-voice": "1" },
-      body: JSON.stringify({ channelId, sdp: offer.sdp }),
-      signal,
-    });
+    const response = noticeConsent(
+      await fetch("/api/voice/calls", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          "x-xiongbao-voice": "1",
+        },
+        body: JSON.stringify({ channelId, sdp: offer.sdp }),
+        signal,
+      }),
+    );
     if (!response.ok) {
       const body: unknown = await response.json().catch(() => null);
       throw new Error(

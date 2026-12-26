@@ -363,6 +363,8 @@ export type ResponsibilityStore = {
     ownerUserId: string,
     id: string,
     status: ResponsibilityStatus,
+    /** `byItself`: an employee at work on its own pauses it, which takes nothing back for the person. */
+    options?: { byItself?: boolean },
   ): Promise<Responsibility>;
   recordProgress(
     ownerUserId: string,
@@ -379,6 +381,8 @@ export type ResponsibilityStore = {
     options?: { recovered: boolean },
   ): Promise<ResponsibilityRunContext | null>;
   settleRun(runId: string, outcome: ResponsibilityRunOutcome): Promise<void>;
+  /** 断开熊宝账号以后没往下做的一轮，写什么原因（`account-cut.ts`）。 */
+  cutReason(continuation: ResponsibilityContinuation | null): Promise<string>;
   /**
    * Put a run that started back in the queue, unrun: its conversation was busy, so nothing happened.
    * False when it is no longer running.

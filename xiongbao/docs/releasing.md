@@ -43,7 +43,10 @@ jobs, in order:
 
 - `tag-check`: the tag is `vX.Y.Z` or `vX.Y.Z-rc.N`, it names the commit being built, `package.json`
   is at `X.Y.Z`, `CHANGELOG.md` has a non-empty `## X.Y.Z` section (it becomes the release notes),
-  and the commit is on `origin/main` (`scripts/ci/release-tag.mjs`)
+  and the commit is on `origin/main` (`scripts/ci/release-tag.mjs`). A tag without `-rc.N` also needs
+  the real privacy policy, terms and operator in `examples/xiongbao/legal/`
+  (`scripts/ci/legal-materials.mjs`, [法律材料](legal-materials.md)): without them nothing is built. A
+  candidate only prints what is missing. The device workflow has the same step for `device-v*` tags
 - `checks`: the whole of `ci.yml` on the tagged commit, less its own image build. Nothing is built
   unless it passes
 - `image`: one `linux/amd64` image is built from `xiongbao/` and pushed to
@@ -294,6 +297,9 @@ tauri build … --config '{"plugins":{"xiongbao-device-server":{"url":"https://b
 3. **等不了的机器手动退回**：先在托盘里退出设备端，等 10 秒，再双击旧版本的安装包。向导会先问要不要卸载现在的版本，
    照默认的「卸载」走，不要勾「删除应用程序数据」：配对、授权的文件夹和开机启动都保留。
    一定要先做第 1 步：没断供的话，旧版本启动约 90 秒后又会自己更新回去。
+   退回 0.2.28 或更早、而服务器已经更新到把各账号分开的版本时，有两点要先告诉用的人：已经连着的照旧能用，
+   但**不能重新连接，也不能换账号**（服务器会提示先更新设备端，配对码不作废）；这台电脑上别的账号收好的文件夹和应用，
+   要等再更新以后才看得到。
 4. 新版本**一打开就崩**的机器收不到更新，只能手动装一次旧版本或修好的版本。
 
 为什么要先退出：0.2.28 及更早的安装包只结束应用本身，等半秒就开始换文件。静默安装（`/S`）遇到还被占用的文件会跳过，

@@ -26,6 +26,7 @@
  * started and hands it over; it runs no task turns of its own.
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
 import { EmptyTurnError, type TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
@@ -744,9 +745,10 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
             // Any card is this run's own, filed below; the runner files none.
             cardOwnedByCaller: deps.board !== undefined,
           });
-        await (signIn
+        const { stopped } = await (signIn
           ? withWorkSignIn(setting.ownerUserId, signIn.via, start)
           : start());
+        if (stopped) throw new Error(RUN_ENDED_EARLY);
       } catch (error) {
         thrown = error;
       } finally {

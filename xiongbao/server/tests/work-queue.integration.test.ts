@@ -1,8 +1,17 @@
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { createDatabase } from "../src/db/client";
-import { workItems } from "../src/db/schema";
+import { revokedAccess, users, workItems } from "../src/db/schema";
+import { createLegalConsent } from "../src/legal/consent";
+import { configureConsentGate } from "../src/legal/gate";
 import { runAsTenant } from "../src/tenant/context";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -475,6 +484,96 @@ describe("claiming durable work", () => {
         queue.purge({ kind, olderThanMs: 0, maxAttempts: 3 }),
       ),
     ).toBe(1);
+  });
+});
+
+describe("work kept until its person agrees to the terms in force", () => {
+  const publish = () => {
+    const legal = createLegalConsent(database, {
+      version: `work-queue-${randomUUID()}`,
+      contentDigest: "digest",
+    });
+    configureConsentGate(legal);
+    return legal;
+  };
+  afterEach(() => configureConsentGate(undefined));
+  const past = (ms: number) => new Date(Date.now() - ms);
+  const claim = (options: { keepUntilAgreed?: boolean } = {}) =>
+    asPlatform(() =>
+      queue.claim({ kind, owner: "replica-1", leaseMs: 30_000, ...options }),
+    );
+
+  test("theirs is passed over with its tries unspent, what is behind it is taken, and it goes on once they agree", async () => {
+    const waiting = `waiting-${randomUUID()}`;
+    const agreed = `agreed-${randomUUID()}`;
+    // What they agreed to before the text changed does not count for the one in force.
+    await publish().accept(waiting);
+    const legal = publish();
+    await legal.accept(agreed);
+    await runAsTenant(waiting, () =>
+      queue.offer({ kind, key: "waiting", runAt: past(3_000) }),
+    );
+    await runAsTenant(agreed, () =>
+      queue.offer({ kind, key: "agreed", runAt: past(2_000) }),
+    );
+    // The deployment's own work has nobody who could agree.
+    await asPlatform(() =>
+      queue.offer({ kind, key: "nobody", runAt: past(1_000) }),
+    );
+    const take = async () =>
+      (await claim({ keepUntilAgreed: true })).map(({ key, attempts }) => ({
+        key,
+        attempts,
+      }));
+
+    expect(await take()).toEqual([{ key: "agreed", attempts: 1 }]);
+    expect(await take()).toEqual([{ key: "nobody", attempts: 1 }]);
+    expect(await take()).toEqual([]);
+    const [held] = await asPlatform(() =>
+      database
+        .select({
+          attempts: workItems.attempts,
+          by: workItems.claimedBy,
+          done: workItems.finishedAt,
+        })
+        .from(workItems)
+        .where(and(eq(workItems.kind, kind), eq(workItems.key, "waiting"))),
+    );
+    expect(held).toEqual({ attempts: 0, by: null, done: null });
+
+    await legal.accept(waiting);
+    expect(await take()).toEqual([{ key: "waiting", attempts: 1 }]);
+  });
+
+  test("a disabled person's is handed out all the same, for its loop to end what waits on it", async () => {
+    const removed = `removed-${randomUUID()}`;
+    const email = `${removed}@example.test`;
+    publish();
+    await runAsTenant(removed, async () => {
+      await database.insert(users).values({ id: removed, name: "", email });
+      await queue.offer({ kind, key: "removed" });
+    });
+    expect(await claim({ keepUntilAgreed: true })).toEqual([]);
+    await asPlatform(() =>
+      database.insert(revokedAccess).values({ email, revokedBy: "an-admin" }),
+    );
+    expect(
+      (await claim({ keepUntilAgreed: true })).map(({ key }) => key),
+    ).toEqual(["removed"]);
+    await asPlatform(async () => {
+      await database
+        .delete(revokedAccess)
+        .where(eq(revokedAccess.email, email));
+      await database.delete(users).where(eq(users.id, removed));
+    });
+  });
+
+  test("a claim that does not ask for it hands out everybody's work", async () => {
+    publish();
+    await runAsTenant(`waiting-${randomUUID()}`, () =>
+      queue.offer({ kind, key: "waiting" }),
+    );
+    expect((await claim()).map((item) => item.key)).toEqual(["waiting"]);
   });
 });
 

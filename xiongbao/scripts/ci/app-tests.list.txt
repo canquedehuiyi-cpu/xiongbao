@@ -214,6 +214,7 @@ tests/check-ins-admin.test.tsx
 tests/check-ins-settings.test.tsx
 tests/checklist-card.test.tsx
 tests/chinese-ui-copy.test.ts
+tests/closed-sign-up.test.tsx
 tests/code-highlighting-lazy.test.ts
 tests/code-highlighting.test.tsx
 tests/coding-calls.test.ts
@@ -307,6 +308,7 @@ tests/design-tokens.test.ts
 tests/detail-panel-preview-routes.test.tsx
 tests/detail-panel-preview.test.tsx
 tests/detail-panel.test.tsx
+tests/device-connect-step.test.ts
 tests/device-live-screen.test.tsx
 tests/device-presence.test.ts
 tests/devices-settings.test.tsx
@@ -698,4 +700,5 @@ tests/workbench-tokens.test.ts
 tests/working-now.test.tsx
 tests/working-spinner.test.tsx
 tests/wp32-status-shots.test.tsx
+tests/xiongbao-account-link.test.tsx
 vite-listen-port.test.ts

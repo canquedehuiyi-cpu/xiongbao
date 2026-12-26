@@ -109,6 +109,37 @@ impl Crashes {
     }
 }
 
+/// What a try with a pairing code that did not work left of the pairing this computer had, whose runner
+/// was stopped for the try. The runner says which (`Before` in `runner/src/index.ts`, where the four are
+/// explained), and the window says from it whether there is anything to go back to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Before {
+    Untouched,
+    Kept,
+    Ended,
+    Unsure,
+}
+
+const NOT_PAIRED: &str = "runner: not paired, the one before: ";
+
+impl Before {
+    /// From what the runner wrote before it stopped. One that broke off without a word may have got
+    /// as far as the server or not.
+    fn read(stderr: &[String]) -> Self {
+        let said = stderr
+            .iter()
+            .rev()
+            .find_map(|line| line.trim().strip_prefix(NOT_PAIRED));
+        match said {
+            Some("untouched") => Before::Untouched,
+            Some("kept") => Before::Kept,
+            Some("ended") => Before::Ended,
+            _ => Before::Unsure,
+        }
+    }
+}
+
 /// What the tray and the window show.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
@@ -125,6 +156,9 @@ pub enum State {
     },
     Failed {
         message: String,
+        /// Only while a try with a code is what went wrong: not of anything after a code was taken.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        before: Option<Before>,
     },
     Stopped,
 }
@@ -142,7 +176,12 @@ impl State {
                 attempt,
                 in_seconds,
             } => format!("设备端服务已退出，{in_seconds} 秒后第 {attempt} 次重启"),
-            State::Failed { message } => format!("出错：{message}"),
+            // What did not work was connecting, and the reason begins with that.
+            State::Failed {
+                message,
+                before: Some(_),
+            } => message.clone(),
+            State::Failed { message, .. } => format!("出错：{message}"),
             State::Stopped => "已停止".into(),
         }
     }
@@ -207,7 +246,9 @@ pub fn reason(stderr: &[String]) -> Option<String> {
                 .iter()
                 .rev()
                 .map(|line| line.trim())
-                .find(|line| !line.is_empty() && !line.starts_with("at "))
+                .find(|line| {
+                    !line.is_empty() && !line.starts_with("at ") && !line.starts_with(NOT_PAIRED)
+                })
                 .map(str::to_string)
         })
         .filter(|line| !line.is_empty())
@@ -446,6 +487,7 @@ fn run<L: Launcher>(mut launcher: L, policy: Policy, mut pairing: bool, shared: 
                 shared.end_run();
                 shared.set(State::Failed {
                     message: format!("无法启动设备端服务：{error}"),
+                    before: pairing.then_some(Before::Untouched),
                 });
                 return;
             }
@@ -471,15 +513,19 @@ fn run<L: Launcher>(mut launcher: L, policy: Policy, mut pairing: bool, shared: 
         // Whatever the runner left running is not left running.
         child.kill_tree(Duration::ZERO);
         shared.end_run();
-        let said = reason(&shared.inner.lock().unwrap().stderr);
+        let (said, before) = {
+            let inner = shared.inner.lock().unwrap();
+            (reason(&inner.stderr), Before::read(&inner.stderr))
+        };
 
         if pairing {
             if !shared.inner.lock().unwrap().paired {
                 shared.set(State::Failed {
                     message: match said {
-                        Some(said) => format!("配对失败：{said}"),
-                        None => "配对失败，设备端服务没有说明原因。".into(),
+                        Some(said) => format!("没有连上：{said}"),
+                        None => "没有连上，设备端服务没有说明原因。".into(),
                     },
+                    before: Some(before),
                 });
                 return;
             }
@@ -504,12 +550,14 @@ fn run<L: Launcher>(mut launcher: L, policy: Policy, mut pairing: bool, shared: 
                         "设备端服务连续 {crashes} 次异常退出，已停止自动重启。日志：{}",
                         launcher.log_location()
                     ),
+                    before: None,
                 });
                 return;
             }
             Decision::Refused => {
                 shared.set(State::Failed {
                     message: said.unwrap_or_else(|| "设备端服务拒绝启动。".into()),
+                    before: None,
                 });
                 return;
             }
@@ -886,7 +934,7 @@ pub(crate) mod tests {
             policy.max_crashes,
             "started again after it was given up on"
         );
-        let State::Failed { message } = state else {
+        let State::Failed { message, before } = state else {
             unreachable!()
         };
         assert!(
@@ -897,7 +945,10 @@ pub(crate) mod tests {
             message.contains("/logs/runner.log"),
             "must point at the log: {message}"
         );
-        assert!(State::Failed { message }.label().starts_with("出错"));
+        assert_eq!(before, None, "no code was tried");
+        assert!(State::Failed { message, before }
+            .label()
+            .starts_with("出错"));
     }
 
     #[test]
@@ -912,7 +963,8 @@ pub(crate) mod tests {
         assert_eq!(
             state,
             State::Failed {
-                message: "runner: this machine is already paired to https://other".into()
+                message: "runner: this machine is already paired to https://other".into(),
+                before: None,
             }
         );
         std::thread::sleep(Duration::from_millis(50));
@@ -923,7 +975,11 @@ pub(crate) mod tests {
     fn a_failed_pairing_shows_the_server_s_reason_and_is_not_retried() {
         let rejected = Script {
             stdout: vec![],
-            stderr: vec!["error: 该配对码无效或已过期。", "    at pair (x)"],
+            stderr: vec![
+                "runner: not paired, the one before: untouched",
+                "error: 该配对码无效或已过期。",
+                "    at pair (x)",
+            ],
             exit: Some(Exit::Code(1)),
         };
         let (supervisor, record) = supervise(vec![rejected], quick(), true);
@@ -931,13 +987,55 @@ pub(crate) mod tests {
         assert_eq!(
             state,
             State::Failed {
-                message: "配对失败：该配对码无效或已过期。".into()
+                message: "没有连上：该配对码无效或已过期。".into(),
+                before: Some(Before::Untouched),
             }
         );
         std::thread::sleep(Duration::from_millis(50));
         let record = record.lock().unwrap();
         assert_eq!(record.launches.len(), 1, "a pairing code is single use");
         assert_eq!(record.paired, 0);
+    }
+
+    /// The window tells the person from this whether the connection they had can be brought back.
+    #[test]
+    fn a_failed_pairing_says_what_became_of_the_one_before() {
+        let shown = |stderr: Vec<&'static str>| {
+            let failed = Script {
+                stdout: vec![],
+                stderr,
+                exit: Some(Exit::Code(REFUSED_EXIT_CODE)),
+            };
+            let (supervisor, _) = supervise(vec![failed], quick(), true);
+            let state = until(&supervisor, |s| matches!(s, State::Failed { .. }));
+            serde_json::to_value(state).unwrap()
+        };
+        for word in ["untouched", "kept", "ended", "unsure"] {
+            let line: &'static str = Box::leak(format!("{NOT_PAIRED}{word}").into_boxed_str());
+            // The runner's reason comes last, and what it says before that stays out of the way.
+            let state = shown(vec![line, "原来在运行的设备端已经停下", "文件正在使用。"]);
+            assert_eq!(state["before"], word);
+            assert_eq!(state["message"], "没有连上：文件正在使用。");
+            // A line for this app is not a reason for a person.
+            assert_eq!(
+                shown(vec![line])["message"],
+                "没有连上，设备端服务没有说明原因。"
+            );
+        }
+        assert_eq!(shown(vec!["Segmentation fault"])["before"], "unsure");
+        // The words are the runner's own.
+        let runner = include_str!("../../../runner/src/index.ts");
+        assert!(runner.contains(&format!("`{NOT_PAIRED}${{before}}`")));
+        assert!(runner.contains(r#"type Before = "untouched" | "kept" | "ended" | "unsure";"#));
+        // Anything but a try with a code has nothing before it to speak of.
+        let ordinary = State::Failed {
+            message: "x".into(),
+            before: None,
+        };
+        assert!(serde_json::to_value(ordinary)
+            .unwrap()
+            .get("before")
+            .is_none());
     }
 
     #[test]

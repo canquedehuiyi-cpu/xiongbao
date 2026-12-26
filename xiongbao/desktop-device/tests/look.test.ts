@@ -179,5 +179,5 @@ test("the window asks about folders and apps in no other way", () => {
     expect(/\bshared\.(\w+)/.exec(calls[0] ?? "")?.[1], name).toBe(by);
   }
   // Each time the window comes to show them, it starts afresh.
-  expect(page).toMatch(/function readShared\(\) \{\s+shared\.afresh\(\);/);
+  expect(page).toMatch(/function readListsAfresh\(\) \{\s+shared\.afresh\(\);/);
 });
