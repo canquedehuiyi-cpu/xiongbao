@@ -227,19 +227,33 @@ function Get-Deeds([string]$Program, [int[]]$Roots, [datetime]$From, [int[]]$Run
     }
     $connections = [Collections.Generic.HashSet[string]]::new()
     $open = [Collections.Generic.HashSet[string]]::new()
+    $taken = [Collections.Generic.HashSet[string]]::new()
+    $talk = [Collections.Generic.HashSet[string]]::new()
     foreach ($event in Read-Audit 5154, 5156, 5157, 5158 $From) {
         if (-not (& $its $event)) { continue }
         $by = Split-Path -Leaf "$($event.Application)"
-        if ($event.Id -in 5156, 5157) { $null = $connections.Add("$by $($event.DestAddress):$($event.DestPort)") }
+        if ($event.Id -in 5156, 5157) {
+            $null = $connections.Add("$by $($event.DestAddress):$($event.DestPort)")
+            if ("$($event.Protocol)" -eq '17') { $null = $talk.Add("$by UDP $($event.DestAddress):$($event.DestPort)") }
+        }
         elseif ($event.Id -eq 5154) { $null = $open.Add("$by $($event.SourceAddress):$($event.SourcePort)") }
         # For UDP there is no listening, only the port taken.
-        elseif ("$($event.Protocol)" -eq '17') { $null = $open.Add("$by UDP $($event.SourceAddress):$($event.SourcePort)") }
+        elseif ("$($event.Protocol)" -eq '17') { $null = $taken.Add("$by UDP $($event.SourceAddress):$($event.SourcePort)") }
     }
     $names = [Collections.Generic.HashSet[string]]::new()
     foreach ($record in Get-WinEvent -FilterHashtable @{ LogName = $lookups; Id = 3006; StartTime = $From } -ErrorAction SilentlyContinue) {
         if (& $its @{ ProcessId = [long]$record.ProcessId; At = $record.TimeCreated.ToUniversalTime() }) { $null = $names.Add("$($record.Properties[0].Value)") }
     }
-    [pscustomobject]@{ Programs = $programs; Objects = @($objects | Sort-Object); Written = @($written | Sort-Object); Connections = @($connections | Sort-Object); Listening = @($open | Sort-Object); Names = @($names | Sort-Object); Seen = $seen }
+    [pscustomobject]@{ Programs = $programs; Objects = @($objects | Sort-Object); Written = @($written | Sort-Object); Connections = @($connections | Sort-Object); Listening = @($open | Sort-Object); Udp = @($taken | Sort-Object); UdpTalk = @($talk | Sort-Object); Names = @($names | Sort-Object); Seen = $seen }
+}
+# No port anyone could reach. The client's network library takes a UDP port of this computer's own address for
+# a moment to wake Windows' sockets, and the web view one of any address, to ask Windows whether there is a way
+# out by IPv6: neither has a switch, and neither sends anything, which is what is looked at.
+function Test-Ports($Deeds, [string[]]$Expected, [string]$Line) {
+    $more = @($Deeds.Listening | Where-Object { $_ -notin $Expected })
+    $wide = @($Deeds.Udp | Where-Object { $_ -notmatch ' UDP 127\.0\.0\.1:\d+$' -and $_ -notmatch '^msedgewebview2\.exe UDP ::' })
+    $missing = @($Expected | Where-Object { $_ -notin $Deeds.Listening })
+    Test-That (-not $more -and -not $wide -and -not $missing -and -not $Deeds.UdpTalk) $Line (@('多开的') + $more + $wide + '没开的' + $missing + 'UDP 收发' + $Deeds.UdpTalk)
 }
 # Who else opened the installed app's files since then. What a program has through a share, Windows itself
 # (process 4, which has no name) opens for it, and connects to port 445 for it.
@@ -303,7 +317,7 @@ function Get-WebViews([string]$Folder) {
 
 function Start-Formal {
     $since = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $null = [Ordinary]::Open($exe, @{})
+    $formals.Add([Ordinary]::Open($exe, @{}).Id)
     $link = Wait-Until 90 { Get-Seen | Where-Object { $_.at -gt $since -and $_.up } | Select-Object -Last 1 }
     if (-not $link) { throw 'The installed 0.2.28 did not come online within 90 s.' }
     $link
@@ -369,6 +383,7 @@ function Show-Trial {
 Add-Type -Path (Join-Path $PSScriptRoot 'ordinary.cs')
 $started = [Collections.Generic.List[object]]::new()
 $trials = [Collections.Generic.List[int]]::new()
+$formals = [Collections.Generic.List[int]]::new()
 $running = [Collections.Generic.HashSet[int]]::new()
 $settings = "HKCU:\$version\Internet Settings"
 $loopback = ' (127\.\d+\.\d+\.\d+|::1):\d+$'
@@ -416,6 +431,7 @@ try {
     Assert-That ((Test-Path -LiteralPath $trial) -and (Test-Path -LiteralPath (Join-Path $folder '说明.txt'))) "用资源管理器解压到带中文和空格的文件夹：$names" $names
     $refused = $data, $installed, $local, $env:APPDATA, $env:LOCALAPPDATA, $env:USERPROFILE, "$env:SystemDrive\", "\\localhost\$($data.Replace(':', '$'))", $folder
 
+    $formals.Clear()
     $audited = Get-Date
     Start-Audit
     # A person's own proxy, set for the whole account.
@@ -493,7 +509,8 @@ try {
     $deeds = Get-Deeds 'xiongbao-trial.exe' $last.Id $plain
     Get-Process -Name 'xiongbao-trial', 'xiongbao-trial-runner' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     if (-not (Wait-Until 20 { -not (Get-Ids 'xiongbao-trial') -and -not (Get-Ids 'xiongbao-trial-runner') -and -not (Get-WebViews $folder) })) { throw 'The trial did not end.' }
-    Test-That (-not $asked -and -not $inside -and -not $deeds.Listening) '不带任何测试设置、照平常那样打开：能上线，没有调试端口，也没有开别的端口；客户端程序里也没有这个开关' ($asked + $inside + $deeds.Listening)
+    Test-That (-not $asked -and -not $inside) '不带任何测试设置、照平常那样打开：能上线，网页组件没有调试端口，客户端程序里也没有这个开关' ($asked + $inside)
+    Test-Ports $deeds @() '审计：照平常那样打开时，没有监听任何端口，也没有收发过 UDP'
     Test-That (-not $deeds.Objects -and -not ($deeds.Connections -notmatch $loopback)) '审计：照平常那样打开时，同样没有碰正式版，只连本机' ($deeds.Objects + $deeds.Connections)
     # The usual order: the installed app starts at login, and the trial is opened later. This time after a
     # trial that was ended from outside.
@@ -532,9 +549,10 @@ try {
     Test-That (-not $silent) '审计：客户端、runner、网页组件连试用服务，都被记下来了' ($silent + '---' + $deeds.Connections)
     Test-That (-not ($deeds.Connections -notmatch $loopback)) "审计：试用版只连过本机回环地址（$($deeds.Connections.Count) 个不同的地址和端口）" ($deeds.Connections -notmatch $loopback)
     Test-That (-not ($deeds.Names -ne 'localhost')) '审计：除了 localhost，试用版没有查过别的域名' $deeds.Names
-    $port = @($deeds.Listening -match "^msedgewebview2\.exe 127\.0\.0\.1:$cdp`$")
-    $more = @($deeds.Listening | Where-Object { $_ -notin $port })
-    Test-That ($port -and -not $more) '审计：除了验证用的调试端口，试用版没有开端口，UDP 也没有' $deeds.Listening
+    Test-Ports $deeds "msedgewebview2.exe 127.0.0.1:$cdp" '审计：除了验证用的调试端口，试用版没有监听任何端口，也没有收发过 UDP'
+    $usual = Get-Deeds 'xiongbao-device.exe' $formals $from
+    Say 'INFO 审计：同一段时间里，正式版 0.2.28 自己的网页组件对开机启动项和 UDP 端口做的事：'
+    @($usual.Objects -match '^msedgewebview2.*\\Run') + @($usual.Udp) | ForEach-Object { Say "       $_" }
     $reached = @((Invoke-RestMethod -NoProxy -Uri "$trap/__seen" -TimeoutSec 5).seen | Where-Object path -ne '/control')
     Say "INFO 外部地址那一头收到的请求（系统代理指着它，别的程序的也在里面；试用版的看上面的审计）：$($reached.Count) 个"
     $reached | Select-Object -First 20 | ForEach-Object { Say "       $($_.method) $($_.path) $($_.agent)" }
@@ -569,7 +587,7 @@ try {
     $deeds = Get-Deeds 'xiongbao-trial.exe' $last.Id $from
     Test-That (-not ($deeds.Connections -match " $([regex]::Escape($address)):") -and -not $deeds.Objects) '审计：网页用实时通话时也没有连本机的局域网地址，没有碰正式版' ($deeds.Connections + $deeds.Objects)
     Say 'INFO 审计：网页用实时通话时，网页组件开的端口和问过路的地址（只问走哪块网卡，不发数据）：'
-    @($deeds.Listening) + @($deeds.Connections -notmatch $loopback) | ForEach-Object { Say "       $_" }
+    @($deeds.Listening) + @($deeds.Udp) + @($deeds.Connections -notmatch $loopback) | ForEach-Object { Say "       $_" }
 
     # Opened from inside the zip, Explorer unpacks that one file somewhere of its own.
     $alone = Join-Path ([IO.Path]::GetTempPath()) 'trial-alone'

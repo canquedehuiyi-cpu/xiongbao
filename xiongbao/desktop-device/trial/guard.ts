@@ -227,7 +227,7 @@ export function folderToAdd(
       refusal:
         "这个文件夹包含或位于试用版自己的文件夹，不能添加。请另选一个文件夹。",
     };
-  if (protectedFolders.some((own) => overlaps(real, realOf(own))))
+  if (protectedFolders.some((own) => overlaps(real, whereKept(own))))
     return { refusal: IN_APPDATA };
   if (inInstalledApp(real)) return { refusal: INSTALLED_HERE };
   return { path: real };
@@ -335,6 +335,24 @@ function realOf(path: string, links = 32): string {
   }
   const parent = dirname(path);
   return parent === path ? path : join(realOf(parent, links), basename(path));
+}
+
+/**
+ * Where a folder that is only to be kept away from really is. The installed app's own is not opened for
+ * that, not even to ask: the list of the folder above says whether it is a link, and one is followed.
+ */
+function whereKept(folder: string): string {
+  const above = realOf(dirname(folder));
+  const name = basename(folder).toLowerCase();
+  let entry: Dirent | undefined;
+  try {
+    entry = readdirSync(above, { withFileTypes: true }).find(
+      (one) => one.name.toLowerCase() === name,
+    );
+  } catch {
+    // Then it is asked for by its name.
+  }
+  return entry?.isDirectory() ? join(above, entry.name) : realOf(folder);
 }
 
 function overlaps(one: string, other: string): boolean {
