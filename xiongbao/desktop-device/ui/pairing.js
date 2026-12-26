@@ -93,14 +93,31 @@ export function screenFor(view, asked = false) {
 }
 
 /**
- * Whether a refused code also stopped the connection this computer had. Trying a code stops the runner
- * first, and a refusal does not start it again; the pairing from before is still there to go back to.
+ * Whether the code typed at the form was taken: this computer is on its account from here on, connected yet
+ * or not. The run that tries a code is in none of these; the shell comes to them once the runner paired.
  *
- * @param {{ paired: boolean, state: { state: string } }} view
+ * @param {{ state: { state: string } }} view
+ */
+export const codeTaken = (view) =>
+  ["online", "offline", "starting", "restarting"].includes(view.state.state);
+
+/**
+ * Whether a code that did not work also stopped the connection this computer had. Trying a code stops the
+ * runner first, and nothing starts it again after a refusal, or when the try itself could not be started;
+ * the pairing from before is still there to go back to.
+ *
+ * Only while the try itself is what went wrong. A code that was taken has already moved this computer
+ * to its account, so a runner that keeps failing after it has no connection from before to go back to.
+ *
+ * @param {{ paired: boolean, state: { state: string, message?: string } }} view
  * @param {boolean} codeTyped the last pairing was started from the code form
  */
 export const stoppedByCode = (view, codeTyped) =>
-  codeTyped && view.paired && view.state.state === "failed";
+  codeTyped &&
+  view.paired &&
+  view.state.state === "failed" &&
+  // The words `supervise.rs` opens these two with, and none of what goes wrong once a code was taken.
+  /^(配对失败|无法启动设备端服务)/.test(view.state.message ?? "");
 
 /**
  * Submit the form: check it, then hand it to the shell. Resolves to the message to show under the

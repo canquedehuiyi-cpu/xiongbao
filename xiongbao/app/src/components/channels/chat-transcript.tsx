@@ -151,6 +151,7 @@ import { ThinkingBlock } from "./thinking-block";
 import {
   dropRepeatedAppCards,
   groupToolSteps,
+  onlyAsked,
   resultFacts,
   ToolActivity,
   type ToolGroup,
@@ -1829,7 +1830,7 @@ const ToolCallBody = memo(function ToolCallBody({
   args,
   result,
   latest,
-  workedAfter,
+  settled,
   spokeAfter,
 }: {
   toolCallId: string;
@@ -1838,8 +1839,8 @@ const ToolCallBody = memo(function ToolCallBody({
   result?: string;
   /** Nothing said or queued since this call, and the Bot is not working. See `CardPlace`. */
   latest: boolean;
-  /** The Bot went on after this call and got something done. See `CardPlace`. */
-  workedAfter: boolean;
+  /** Its card is all its turn came to. See `CardPlace`. */
+  settled: boolean;
   /** The Bot said something after this call in its turn. See `ToolPlace`. */
   spokeAfter: boolean;
 }) {
@@ -1903,7 +1904,7 @@ const ToolCallBody = memo(function ToolCallBody({
               <ServerToolLine
                 args={args}
                 name={name}
-                place={{ toolCallId, latest, workedAfter }}
+                place={{ toolCallId, latest, settled }}
                 result={result}
               />
             }
@@ -1928,8 +1929,8 @@ type ToolRowProps = {
   /** The row's turn is still running. See `TurnInFlightContext`. */
   inFlight: boolean;
   latest: boolean;
-  /** The Bot went on after this row and got something done. See `CardPlace`. */
-  workedAfter: boolean;
+  /** The card of this row is all its turn came to. See `CardPlace`. */
+  settled: boolean;
   /** The Bot said something after this row in its turn. See `ToolPlace`. */
   spokeAfter: boolean;
   /** 这一轮走到哪一段，只有正在跑的那一行会说；见 `ChatTranscriptProps.stage`。 */
@@ -1953,7 +1954,7 @@ export function sameToolRow(a: ToolRowProps, b: ToolRowProps): boolean {
     a.active === b.active &&
     a.inFlight === b.inFlight &&
     a.latest === b.latest &&
-    a.workedAfter === b.workedAfter &&
+    a.settled === b.settled &&
     a.spokeAfter === b.spokeAfter &&
     // 阶段换了，正在跑的那一行要多说的那一行字也就换了：不参与比较就永远停在第一次说的那句。
     a.stage === b.stage &&
@@ -1980,7 +1981,7 @@ const ToolRow = memo(function ToolRow({
   active,
   inFlight,
   latest,
-  workedAfter,
+  settled,
   spokeAfter,
   stage,
   elapsed,
@@ -2007,7 +2008,7 @@ const ToolRow = memo(function ToolRow({
               result={only.result}
               spokeAfter={spokeAfter}
               toolCallId={only.toolCall.id}
-              workedAfter={workedAfter}
+              settled={settled}
             />
           </ArgumentsArrivingContext.Provider>
         ) : (
@@ -2271,13 +2272,46 @@ export function latestFrom(
   );
 }
 
-/** A step that did something: neither refused nor failed. One that nobody knows the end of counts. */
-function gotSomethingDone(step: ToolGroup["steps"][number]): boolean {
-  if (step.result === undefined) return false;
-  if (refusalOf(asText(step.result)) !== undefined) return false;
-  return (
-    !unofferedTool(step.result) &&
-    stepOutcome(step.toolCall.function.name, step.result) !== "failed"
+/**
+ * The one call of the turn that is in flight or has just ended whose card the task may be carried on from
+ * without a press (`CardPlace`), if there is one.
+ *
+ * ONE SHAPE OF TURN, AND NO OTHER: the Bot asked the person for one thing on a card, and that is all it did
+ * ({@link onlyAsked}). A turn with any other step in it may hold a no, a stop, something that failed or that
+ * nobody knows the end of, or something else that waits for them, each said in words of its own, and more
+ * of them with every new tool; so what a step answered is not judged here at all. Nor may it have drawn
+ * anything else for them, or put a question to them in words. The price is one press on Continue.
+ *
+ * Read from the messages rather than the rows, because a row may leave a step out.
+ */
+export function cardOfTurn(messages: readonly Message[]): string | undefined {
+  const start =
+    messages.findLastIndex((message) => message.role === "user") + 1;
+  const turn = messages.slice(start);
+  const answers = new Map(
+    turn.flatMap((message) =>
+      message.role === "tool" ? [[message.toolCallId, message.content]] : [],
+    ),
+  );
+  const said = turn.flatMap((message) =>
+    message.role === "assistant" ? [message] : [],
+  );
+  if (
+    turn.some((message) => message.role === "activity") ||
+    said.some(({ content }) => /[?？]/.test(content ?? ""))
+  )
+    return undefined;
+  return onlyAsked(
+    said.flatMap(({ toolCalls }) =>
+      (toolCalls ?? []).map((call) => {
+        const answer = answers.get(call.id);
+        return {
+          id: call.id,
+          name: call.function.name,
+          result: typeof answer === "string" ? answer : undefined,
+        };
+      }),
+    ),
   );
 }
 
@@ -2598,13 +2632,8 @@ export function ChatTranscript({
     (item) => item.kind === "text" && item.role === "assistant",
   );
 
-  /* The last row of steps that got something done, so a card can tell the Bot went on without it: see `CardPlace`. */
-  const lastWork = items.findLastIndex(
-    (item, index) =>
-      index >= turnStart &&
-      (item.kind === "tools" || item.kind === "tool") &&
-      (item.kind === "tools" ? item.steps : [item]).some(gotSomethingDone),
-  );
+  /* The card that is all this turn came to, which may carry its task on by itself: see `CardPlace`. */
+  const settled = cardOfTurn(messages);
 
   /* One rule for both kinds of row — see `anchorRowIds`, which is where it is written down. */
   const anchorRows = anchorRowIds(items);
@@ -2903,7 +2932,13 @@ export function ChatTranscript({
           spokeAfter={lastBotWords > index}
           stage={stage}
           steps={item.kind === "tools" ? item.steps : [item]}
-          workedAfter={lastWork > index}
+          // Only once the turn is over, so a turn in flight does not redraw it with every step.
+          settled={
+            !busy &&
+            (item.kind === "tools" ? item.steps : [item]).some(
+              (step) => step.toolCall.id === settled,
+            )
+          }
         />
         {after(item.id)}
       </MessageScrollerItem>

@@ -797,6 +797,7 @@ import {
 } from "./threads/compaction";
 import { contextBreakdownRecorder } from "./threads/context-usage";
 import { createContinuationRunner } from "./threads/continuation-clock";
+import { createLastTurnRoutes } from "./threads/last-turn";
 import {
   createLocalThreadPlatform,
   createLocalThreadReader,
@@ -804,6 +805,7 @@ import {
 } from "./threads/local-platform";
 import { type HoldConversation, oneAtATime } from "./threads/one-at-a-time";
 import {
+  latestRunOf,
   PostgresAgentRunner,
   whenRunPersisted,
 } from "./threads/postgres-runner";
@@ -7890,6 +7892,16 @@ await startupLifecycle.run(async (startup) => {
       ),
   );
   app.route("/api/threads", sidebarRoutes.threads);
+  app.route(
+    "/api/threads",
+    createLastTurnRoutes(
+      database,
+      config.singleUser
+        ? createDevRequireUser(config.singleUserAccess)
+        : createRequireUser(auth as AuthService, roleRepository),
+      latestRunOf,
+    ),
+  );
   app.route("/api/channels", sidebarRoutes.channels);
 
   /*
@@ -8032,6 +8044,7 @@ await startupLifecycle.run(async (startup) => {
       bootAuditStore,
       // 设备模式里每件任务各选各的电脑，没有「员工现在用的那一台」。
       computerMachine !== "device",
+      latestRunOf,
     ),
   );
   app.route("/api/runner", createRunnerRoutes(deviceStore, quota));

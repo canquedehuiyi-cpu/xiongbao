@@ -127,7 +127,7 @@ function withDefaults(stored: StoredPreferences): StoredUserPreferences {
     runEndNotice: _own,
     quietHours: _quiet,
     computer: _computer,
-    computerCard: _card,
+    computerCards: _cards,
     ...general
   } = stored;
   const preferences = { ...DEFAULT_USER_PREFERENCES, ...general };
