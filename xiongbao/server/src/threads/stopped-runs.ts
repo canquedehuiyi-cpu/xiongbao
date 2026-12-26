@@ -126,6 +126,16 @@ function noteEnding(runId: string, ending: Ending): void {
   endings.set(runId, { ending, until: now + KEPT_MS });
 }
 
+/**
+ * 还没开始就被停下、又碰上对话正忙的一轮：没有开工，也不再回去等，所以没经过 {@link watchForStop}。照停下的记，不然
+ * 问起来像是说完了。在停它的那一处的上下文里调，才知道是不是因为它的人不能再用了。
+ */
+export const stoppedBeforeItBegan = (runId: string): void =>
+  noteEnding(runId, {
+    accessLost: accessLost.getStore() === true,
+    asked: false,
+  });
+
 /** 本人停下它的时候，它已经把问题交给了本人，只是还没开口说别的：该做的做了，剩下的等他答。 */
 export const askedThenStopped = (runId: string): boolean => {
   const ending = endings.get(runId)?.ending;

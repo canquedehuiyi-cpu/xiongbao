@@ -13,7 +13,11 @@ import { threadRuns, threads } from "../db/schema";
 import { scrubCommand } from "../telemetry/scrub";
 import { runAsTenant } from "../tenant/context";
 import { markModelFree } from "../threads/model-free";
-import { suppressRunnerCard } from "../threads/unattended-card";
+import { conversationBusy } from "../threads/one-at-a-time";
+import {
+  onlyOnIdleThread,
+  suppressRunnerCard,
+} from "../threads/unattended-card";
 import type { DispatchTarget } from "./channel";
 import type { DeviceQueue, QueuedNotice, QueuedOrigin } from "./queue";
 
@@ -308,26 +312,34 @@ export function createThreadResultPoster(options: {
       const agent = new FixedReply(origin.botId, text);
       agent.threadId = origin.threadId;
       agent.setMessages(history);
-      await suppressRunnerCard(
-        () =>
-          new Promise<void>((resolve, reject) => {
-            runner
-              .run({
-                threadId: origin.threadId,
-                agent,
-                input: {
-                  threadId: origin.threadId,
-                  runId,
-                  messages: history,
-                  tools: [],
-                  context: [],
-                  state: {},
-                  forwardedProps: {},
-                },
-              })
-              .subscribe({ error: reject, complete: resolve });
-          }),
-      );
+      try {
+        await suppressRunnerCard(() =>
+          onlyOnIdleThread(
+            () =>
+              new Promise<void>((resolve, reject) => {
+                runner
+                  .run({
+                    threadId: origin.threadId,
+                    agent,
+                    input: {
+                      threadId: origin.threadId,
+                      runId,
+                      messages: history,
+                      tools: [],
+                      context: [],
+                      state: {},
+                      forwardedProps: {},
+                    },
+                  })
+                  .subscribe({ error: reject, complete: resolve });
+              }),
+          ),
+        );
+      } catch (error) {
+        // A turn came in since the question above: it is not stopped for this either.
+        if (conversationBusy(error)) return "busy";
+        throw error;
+      }
       await options
         .announce?.({ tenantId, origin, text })
         .catch(() => undefined);
