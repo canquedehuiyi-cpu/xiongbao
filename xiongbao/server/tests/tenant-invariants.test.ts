@@ -359,7 +359,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/xiongbao-account/desktop-sign-in.ts": { "asPlatform(": 2 },
   "src/xiongbao-account/sign-in.ts": { "asPlatform(": 5 },
   // 切换到只留熊宝账号登录前，在全部署里找会进不来的人，只取用户 id、邮箱和绑着的账号 id；切换过的记录是部署设置。
-  "src/xiongbao-account/only.ts": { "asPlatform(": 4 },
+  "src/xiongbao-account/only.ts": { "asPlatform(": 6 },
   "src/xiongbao-account/session.ts": { "asPlatform(": 1 },
 };
 
