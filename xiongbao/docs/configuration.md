@@ -811,8 +811,13 @@ SELECT u.id, u.email,
         AND coalesce(d.groups, '{}') @> coalesce(u.groups, '{}'));
 ```
 
-Have the directory push the groups under `missing` again. For one under `left_over`, have it push the
-person again in full, or add them to any group.
+Have the directory push the groups under `missing` again. Look at `left_over` before you clear anything: a
+group an administrator gave the person by hand is listed there too, and is on the audit trail as
+`member.groups_updated`. To clear one the directory deleted, have it push the person again in full.
+
+Every push that covers a person replaces all their groups with the directory's. Note the groups set by hand
+first, for `missing` as well, and set them again afterwards: as an administrator, `PUT` everything the
+person should have to `/api/admin/enterprise/members/<user id>/groups`, as `{"groups": ["…"]}`.
 
 **The address somebody had before** opens no new account, whether that person is still here or not.
 Google or GitHub may go on vouching for an old address as theirs, and an account opened with it would
