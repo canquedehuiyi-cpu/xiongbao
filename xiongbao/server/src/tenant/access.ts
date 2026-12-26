@@ -27,6 +27,7 @@ import {
 } from "../db/schema";
 import { sqlState } from "../identity/audit-failure";
 import { lockedOutByAccount } from "../xiongbao-account/sign-in";
+import { lockAccess } from "./access-lock";
 import { runAsTenant } from "./context";
 import { workingSince } from "./working-since";
 
@@ -122,19 +123,6 @@ const LOCK_WAIT = "10s";
 /** A return, and somebody's event or worker, that took the same rows in another order: tried again. */
 const DEADLOCK = "40P01";
 const TRIES = 3;
-
-/**
- * Held to the end of the transaction by whoever ends a person's waiting work: their return
- * ({@link letBackIn}) and the cut of their linked 熊宝 account. Each goes through the same rows in an order
- * of its own, and would wait for the other.
- */
-export const lockAccess = (
-  transaction: Pick<Transaction, "execute">,
-  userId: string,
-) =>
-  transaction.execute(
-    sql`select pg_advisory_xact_lock(hashtextextended(${`access:${userId}`}, 0))`,
-  );
 
 /**
  * Take away what keeps this person out, and with it what is left from before. `change` is the caller's

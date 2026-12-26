@@ -10,7 +10,7 @@ import {
   type RunAgentResult,
 } from "@ag-ui/client";
 import { eq, inArray } from "drizzle-orm";
-import { EMPTY, type Observable, of } from "rxjs";
+import { EMPTY, Observable, of } from "rxjs";
 import {
   configureBotLifecycle,
   resetBotLifecycleForTests,
@@ -20,6 +20,7 @@ import type { AuditInitiator } from "../../src/audit";
 import type { EndedWait } from "../../src/computer/account-cut";
 import { personSeat } from "../../src/computer/computer-key";
 import { createHeadlessComputerTools } from "../../src/computer/headless-tools";
+import { configureTurnArtifacts } from "../../src/computer/turn-artifacts";
 import {
   createComputerWaitStore,
   createComputerWaitSweep,
@@ -27,7 +28,9 @@ import {
 import { createDatabase } from "../../src/db/client";
 import {
   agents,
+  channels,
   computerWaits,
+  intelligenceChannelMappings,
   revokedAccess,
   routineRuns,
   routines,
@@ -190,6 +193,87 @@ export class SaysAll extends AbstractAgent {
     ) as Observable<BaseEvent>;
   }
 }
+
+/** 带着电脑的员工手上的一样工具：有了它，收尾以前才列这一轮留下的文件。 */
+export const COMPUTER = {
+  definition: { name: "computer", description: "", parameters: {} },
+  execute: async () => "",
+} as never;
+
+/** 说完以后列这一轮留下的文件，停在这里，放开（`release`）才收尾。 */
+export function listingFiles() {
+  const listing = Promise.withResolvers<void>();
+  const listed = Promise.withResolvers<void>();
+  const seat = { key: { kind: "bot", id: "seat" } } as never;
+  configureTurnArtifacts({
+    gateway: {
+      markTurn: async () => undefined as never,
+      turnChanges: async () => {
+        // 说完的那一刻问的「停用过没有」已经问到了库里，再说正在列。
+        await Bun.sleep(50);
+        listing.resolve();
+        await listed.promise;
+        return null as never;
+      },
+    },
+    seatOf: async () => seat,
+  });
+  return {
+    listing: listing.promise,
+    release: () => {
+      listed.resolve();
+    },
+  };
+}
+
+/** 说到一半停在那里，`goOn` 以后才说完，经过员工自己的那些中间件。 */
+export class SaysHalf extends SaysAll {
+  private readonly at = Promise.withResolvers<void>();
+  private readonly go = Promise.withResolvers<void>();
+  half = this.at.promise;
+  goOn = () => this.go.resolve();
+  override run({ threadId, runId }: RunAgentInput): Observable<BaseEvent> {
+    this.ran += 1;
+    const messageId = `reply-${runId}`;
+    const says = (delta: string) => ({
+      type: EventType.TEXT_MESSAGE_CONTENT,
+      messageId,
+      delta,
+    });
+    return new Observable<BaseEvent>((out) => {
+      const say = (...events: object[]) => {
+        for (const event of events) out.next(event as BaseEvent);
+      };
+      say(
+        { type: EventType.RUN_STARTED, threadId, runId },
+        { type: EventType.TEXT_MESSAGE_START, messageId, role: "assistant" },
+        says("订单"),
+      );
+      this.at.resolve();
+      void this.go.promise.then(() => {
+        say(
+          says("都提交了"),
+          { type: EventType.TEXT_MESSAGE_END, messageId },
+          { type: EventType.RUN_FINISHED, threadId, runId },
+        );
+        out.complete();
+      });
+    });
+  }
+}
+
+/** 这个人和员工的对话登记过：接着做的回答写得进去。 */
+export const talks = (w: World) =>
+  runAsTenant(w.id, async () => {
+    await database
+      .insert(channels)
+      .values({ id: `c-${w.id}`, name: "对话", description: "" } as never);
+    await database.insert(intelligenceChannelMappings).values({
+      userId: w.id,
+      channelId: `c-${w.id}`,
+      threadId: `thread-${w.id}`,
+    } as never);
+  });
 
 export const SHOP = "https://shop.example.test";
 /** 一开口就请本人到电脑前来（或请他登录一个网站）的员工。 */

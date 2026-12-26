@@ -73,7 +73,7 @@ import {
   signInGone,
   stoppedInQueue,
 } from "../tenant/sign-in-frame";
-import { workingSince } from "../tenant/working-since";
+import { workingRow, workingSince } from "../tenant/working-since";
 import { runErrorCode } from "../wire-codes";
 import {
   accountCut,
@@ -1411,6 +1411,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       beginTurn(runId, entryCardRef ?? adopted);
       const watch = watchForStop(request.agent, runId, events, {
         ref: entryCardRef ?? cardRef,
+        row: workingRow(tenant),
         lost: () => accessLost(this.database, tenant, since),
       });
       // Running from here, as the store counts it; `finally` covers a `run` that throws instead.
@@ -1467,6 +1468,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           next: (event) => {
             if (transient(event)) return;
             events.push(event);
+            if (event.type === EventType.RUN_FINISHED) watch.finished();
             writer.push(event);
             writer.ensureLiveness();
             if (writer.pending >= FLUSH_EVERY_EVENTS) writer.flushSoon();

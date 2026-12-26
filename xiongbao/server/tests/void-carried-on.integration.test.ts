@@ -13,6 +13,7 @@ import {
   setUp,
   signInsOf,
   submitSignIn,
+  talks,
   tearDown,
   until,
   world,
@@ -133,20 +134,24 @@ for (const [how, kind, bear] of [
   }, 30_000);
 
 /** (b') 登录请求接着做，做到一半停用又恢复，5 秒一次的那一眼还没看。 */
-test("登录后接着做，做到一半时停用又恢复，随后说完：不当成做完", async () => {
-  const w = await world("mail");
-  const signIns = signInsOf(w);
-  const a = await asking(w, { maxMs: 0, signIns });
-  await runAsTenant(w.id, a.start).catch(() => {});
-  const row = await w.signIn();
-  const agent = new Speaks({ agentId: w.bot });
-  const said = agent.half();
-  w.agent.current = agent;
-  const done = submitSignIn(w, signIns, row?.id ?? "").catch(() => {});
-  await said;
-  await w.ban();
-  await w.back();
-  agent.release?.();
-  await done;
-  expect(w.recorded).toEqual([]);
-}, 30_000);
+for (const disabled of [true, false])
+  test(`登录后接着做，做到一半时${disabled ? "停用又恢复" : "没有停用（对照）"}，随后说完：${disabled ? "回答不当成做完写进对话" : "回答写进对话"}`, async () => {
+    const w = await world("mail");
+    await talks(w);
+    const signIns = signInsOf(w);
+    const a = await asking(w, { maxMs: 0, signIns });
+    await runAsTenant(w.id, a.start).catch(() => {});
+    const row = await w.signIn();
+    const agent = new Speaks({ agentId: w.bot });
+    const said = agent.half();
+    w.agent.current = agent;
+    const done = submitSignIn(w, signIns, row?.id ?? "").catch(() => {});
+    await said;
+    if (disabled) {
+      await w.ban();
+      await w.back();
+    }
+    agent.release?.();
+    await done;
+    expect(w.recorded).toHaveLength(disabled ? 0 : 1);
+  }, 30_000);

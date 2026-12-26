@@ -1432,7 +1432,7 @@ export function createDeliveryRouter(deps: {
         };
         schedule();
         try {
-          await runWaitingAsTenant(tenant, item.createdAt, () =>
+          await runWaitingAsTenant(tenant, item, () =>
             withQueuedSignIn(item, tenant, () =>
               deliver(item, tenant, controller.signal, owns),
             ),

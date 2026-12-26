@@ -4,12 +4,7 @@ import { eq } from "drizzle-orm";
 import { checkRunningTurnsForTests } from "../src/agents/lifecycle";
 import { createChannelDispatch } from "../src/channels/dispatch";
 import { configureTurnArtifacts } from "../src/computer/turn-artifacts";
-import {
-  channels,
-  intelligenceChannelMappings,
-  routines,
-  tasks,
-} from "../src/db/schema";
+import { routines, tasks } from "../src/db/schema";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { createRoutineRunner } from "../src/routines/runner";
 import { createRoutineStore } from "../src/routines/store";
@@ -19,12 +14,15 @@ import { VOIDED_REASON } from "../src/tenant/voided";
 import { createWorkQueue } from "../src/work/queue";
 import {
   board,
+  COMPUTER,
   database,
   firing,
+  listingFiles,
   parkedWait,
   SaysAll,
   Speaks,
   setUp,
+  talks,
   tearDown,
   type World,
   world,
@@ -33,34 +31,6 @@ import {
 beforeAll(setUp);
 afterAll(tearDown);
 
-const COMPUTER = {
-  definition: { name: "computer", description: "", parameters: {} },
-  execute: async () => "",
-} as never;
-
-/** 说完以后列这一轮留下的文件，停在这里。 */
-function listingFiles() {
-  const listing = Promise.withResolvers<void>();
-  const listed = Promise.withResolvers<void>();
-  const seat = { key: { kind: "bot", id: "seat" } } as never;
-  configureTurnArtifacts({
-    gateway: {
-      markTurn: async () => undefined as never,
-      turnChanges: async () => {
-        listing.resolve();
-        await listed.promise;
-        return null as never;
-      },
-    },
-    seatOf: async () => seat,
-  });
-  return {
-    listing: listing.promise,
-    release: () => {
-      listed.resolve();
-    },
-  };
-}
 const cardsOf = (w: World) =>
   runAsTenant(w.id, () =>
     database
@@ -137,19 +107,7 @@ test("交还以后接着做的一轮已经说完、正在列文件，管理员�
       cardRef: `rr-${w.id}`,
     });
     const f = await firing(w, { waitId: wait.id });
-    // 这次例行任务所在的对话：接着做的回答会写进去。
-    await runAsTenant(w.id, async () => {
-      await database.insert(channels).values({
-        id: `c-${w.id}`,
-        name: "对话",
-        description: "",
-      } as never);
-      await database.insert(intelligenceChannelMappings).values({
-        userId: w.id,
-        channelId: `c-${w.id}`,
-        threadId: `thread-${w.id}`,
-      } as never);
-    });
+    await talks(w);
     w.handoff.status = "completed";
     const ticked = w.tick();
     await files.listing;

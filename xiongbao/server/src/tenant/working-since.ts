@@ -9,22 +9,40 @@ import { AsyncLocalStorage } from "node:async_hooks";
  * here how long its work has been waiting, and what starts a turn asks whether the person has had access
  * without a break since then (`accessLost`, ./access.ts).
  */
-type Work = { person: string; since: number };
+type Work = { person: string; since: number; row?: string };
+
+/** A queue row a worker has in hand. */
+export type QueueRow = { kind?: unknown; key?: unknown; createdAt?: unknown };
+export const rowName = ({ kind, key }: QueueRow): string => `${kind}/${key}`;
 
 const store = new AsyncLocalStorage<Work>();
 
 /**
- * Run `work`, which has been waiting for this person since `since`. Without a moment, one an outer frame
- * named still holds.
+ * Run `work`, which has been waiting for this person since `since`: a moment, or the row it was taken from.
+ * Without a moment, one an outer frame named still holds.
  */
 export function workingFrom<T>(
   person: string,
   since: unknown,
   work: () => T,
 ): T {
+  const from =
+    typeof since === "object" && since !== null && !(since instanceof Date)
+      ? (since as QueueRow)
+      : undefined;
+  const moment = from ? from.createdAt : since;
   const at =
-    since instanceof Date || typeof since === "number" ? Number(since) : NaN;
-  return Number.isNaN(at) ? work() : store.run({ person, since: at }, work);
+    moment instanceof Date || typeof moment === "number" ? Number(moment) : NaN;
+  const row = from ? rowName(from) : workingRow(person);
+  return Number.isNaN(at)
+    ? work()
+    : store.run({ person, since: at, row }, work);
+}
+
+/** The queue row of this person's that what runs here was taken from ({@link rowName}). */
+export function workingRow(person: string): string | undefined {
+  const work = store.getStore();
+  return work?.person === person ? work.row : undefined;
 }
 
 /** Since when what runs here has been waiting, when it is this person's; undefined where nobody said. */

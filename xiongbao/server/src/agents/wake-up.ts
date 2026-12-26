@@ -622,7 +622,7 @@ export function createWakeUpRunner(options: {
             }
           }
         }
-        await runWaitingAsTenant(tenant, item.createdAt, async () => {
+        await runWaitingAsTenant(tenant, item, async () => {
           try {
             // Before their conversation is looked for, which somebody who is out has none of.
             if (await workVoided(payload.ownerUserId)) {

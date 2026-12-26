@@ -487,7 +487,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
           });
         }
       };
-      await runWaitingAsTenant(tenantId, item.createdAt, () =>
+      await runWaitingAsTenant(tenantId, item, () =>
         withQueuedSignIn(item, tenantId, turn),
       );
       return true;

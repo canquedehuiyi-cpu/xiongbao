@@ -34,6 +34,9 @@ const accessLost = new AsyncLocalStorage<true>();
 export const stoppingForLostAccess = <T>(stop: () => T): T =>
   accessLost.run(true, stop);
 
+/** 说完最后一句的那一刻问的：它的人这一轮里一直能用没有。断过，那些话就不算数；后来才停用的不算。没问到的，空着。 */
+type LastWord = { inTime?: boolean; asked: Promise<void> };
+
 /** 正在跑的一轮。 */
 type Running = {
   events: readonly BaseEvent[];
@@ -41,10 +44,11 @@ type Running = {
   said?: number;
   /** 这一轮的活挂在哪张卡、哪条运行记录上。 */
   ref: string;
-  /** 它的人能不能用断过没有：说完的那一刻问一次，答案留着（`inTime`），后来才停用的不算。 */
+  /** 这一轮的活是从队列的哪一行领来的（`rowName`，tenant/working-since.ts）。 */
+  row?: string;
+  /** 它的人能不能用断过没有。 */
   lost: () => Promise<boolean>;
-  asked?: Promise<void>;
-  inTime?: boolean;
+  last?: LastWord;
   /** 跑在别处（{@link runsElsewhere}）。 */
   elsewhere?: true;
   /** 没说完就被停下了；`accessLost`：因为它的人不能再用了。 */
@@ -76,22 +80,28 @@ export function saidItsLast(runId: string): void {
   const run = running.get(runId);
   if (!run) return;
   run.said = run.events.length;
-  run.inTime = undefined;
-  run.asked = run.lost().then(
-    (lost) => {
-      run.inTime = !lost;
-    },
-    // 问不到的，收尾时再问。
-    () => {},
-  );
+  run.last = askLast(run);
 }
 
-/** 停用以前就说完了，只剩收尾：没有被停下，也没有留下什么等本人。 */
+function askLast(run: Running): LastWord {
+  const last: LastWord = {
+    asked: run.lost().then(
+      (lost) => {
+        last.inTime = !lost;
+      },
+      () => {},
+    ),
+  };
+  return last;
+}
+
+/** 该说的都说完了，也没有留下什么等本人。 */
+const nothingLeft = (run: Running): boolean =>
+  saidWhole(run) && !leftWaiting(run.events);
+
+/** 停用以前就说完了，只剩收尾和记下结果。 */
 const finishedInTime = (run: Running): boolean =>
-  run.inTime === true &&
-  !run.stopped &&
-  saidSince(run) &&
-  !leftWaiting(run.events);
+  run.last?.inTime === true && nothingLeft(run);
 
 /** 这一轮在停用以前就说完了，正在收尾：没有什么要停的，活也不作废。 */
 export function saidInTime(runId: string): boolean {
@@ -99,9 +109,17 @@ export function saidInTime(runId: string): boolean {
   return run !== undefined && finishedInTime(run);
 }
 
-/** 停用以前就说完、正在收尾的那些活（{@link saidInTime}），按各自的卡和运行记录：结果由它们自己记。只有这个进程里跑着的。 */
-export const endingInTime = (): string[] =>
-  [...running.values()].filter(finishedInTime).map(({ ref }) => ref);
+/**
+ * 停用以前就说完、正在收尾的那些活（{@link saidInTime}），按各自的卡和运行记录，和各自领来的那一行：结果由它们自己记，
+ * 那一行也由领了它的那一处收掉。只有这个进程里跑着的。
+ */
+export const endingInTime = (): { refs: string[]; rows: string[] } => {
+  const runs = [...running.values()].filter(finishedInTime);
+  return {
+    refs: runs.map(({ ref }) => ref),
+    rows: runs.flatMap(({ row }) => row ?? []),
+  };
+};
 
 /** 这一轮的员工跑在别处，走网址连的：它问过本人以后停不停，我们管不到。 */
 export function runsElsewhere(runId: string): void {
@@ -126,9 +144,12 @@ export const onlyStopped = (
 type Ending = "whole" | { accessLost: boolean; asked: boolean };
 /** 收尾以后马上就有人来问，留一小时足够。先记的先到期。 */
 const KEPT_MS = 60 * 60_000;
-const endings = new Map<string, { ending: Ending; until: number }>();
+const endings = new Map<
+  string,
+  { ending: Ending; last?: LastWord; until: number }
+>();
 
-function noteEnding(runId: string, ending: Ending): void {
+function noteEnding(runId: string, ending: Ending, last?: LastWord): void {
   const now = Date.now();
   for (const [id, { until }] of endings) {
     if (until > now) break;
@@ -136,8 +157,12 @@ function noteEnding(runId: string, ending: Ending): void {
   }
   // 换到最后去，先记的才先到期。
   endings.delete(runId);
-  endings.set(runId, { ending, until: now + KEPT_MS });
+  endings.set(runId, { ending, last, until: now + KEPT_MS });
 }
+
+/** 收了尾的这一轮，话是停用以前就全说完的：照实记做完，后来停用的不作废它。问过 {@link saidAll} 以后才答得准。 */
+export const endedInTime = (runId: string): boolean =>
+  endings.get(runId)?.last?.inTime === true;
 
 /** 本人停下它的时候，它已经把问题交给了本人，只是还没开口说别的：该做的做了，剩下的等他答。 */
 export const askedThenStopped = (runId: string): boolean => {
@@ -156,7 +181,8 @@ const leftShort = (ending: Ending): boolean =>
 
 /** 等过本人、正接着做的那些轮次，按各自等的那一项记着说完了没有。 */
 const carriedWait = new AsyncLocalStorage<string>();
-const carrying = new Map<string, () => boolean>();
+type CarriedOn = { said: () => boolean; inTime: () => boolean };
+const carrying = new Map<string, CarriedOn>();
 
 /**
  * 本人答了，接着做等着 `waitId` 那一项的一轮。没做成、以后还要再来的，不留下什么；做成了的，{@link carryOnSaid} 一直
@@ -180,11 +206,15 @@ export const carriedOn = (waitId: string): boolean => carrying.delete(waitId);
 
 /** 接着做的那一轮已经说完，只剩收尾和记下结果：这时断开，照它的结果记做完。 */
 export const carryOnSaid = (waitId: string): boolean =>
-  carrying.get(waitId)?.() === true;
+  carrying.get(waitId)?.said() === true;
+
+/** 话还得是停用以前就说完的：这时整个人停用，也照它的结果记做完，不作废。 */
+export const carryOnInTime = (waitId: string): boolean =>
+  carrying.get(waitId)?.inTime() === true;
 
 /** 这样的每一项。 */
-export const carryOnsSaid = (): string[] =>
-  [...carrying.keys()].filter(carryOnSaid);
+export const carryOnsInTime = (): string[] =>
+  [...carrying.keys()].filter(carryOnInTime);
 
 /** 从头到尾说完了：没有人停它，没有出错，也没有又停下来等本人。 */
 function saidWhole({ events, said = -1, stopped }: Running): boolean {
@@ -202,6 +232,8 @@ function saidWhole({ events, said = -1, stopped }: Running): boolean {
 /**
  * 看着这一轮有没有被停下。从这边停它，每一种停法最后都落在 `agent.abortRun` 上，在它动手以前看一眼：还没到头的，就是没说完。
  *
+ * `finished` 在运行器看到收尾（`RUN_FINISHED`）时调用：收尾没有压过的，这时才算说完。
+ *
  * `short` 在这一轮收尾时调用，记下它怎么收的尾，答看板要不要当成没做完。交付已经被接受的不算没说完，活已经交了，停掉的
  * 只是后面的话。`over`：话全说完以后才停用的，也没有留下什么等本人，不作废，照实记做完，不管有没有人来停它、是不是
  * 又恢复了。`release`：这一轮过去了。
@@ -210,8 +242,9 @@ export function watchForStop(
   agent: AbstractAgent,
   runId: string,
   events: readonly BaseEvent[],
-  about: Pick<Running, "ref" | "lost">,
+  about: Pick<Running, "ref" | "row" | "lost">,
 ): {
+  finished: () => void;
   short: () => boolean;
   over: () => Promise<boolean>;
   release: () => void;
@@ -221,7 +254,11 @@ export function watchForStop(
   // 只认接着做的那一轮：它自己又叫起来的（转交、子任务），在它后面才来。
   const waitId = carriedWait.getStore();
   const carried = waitId !== undefined && !carrying.has(waitId);
-  if (carried) carrying.set(waitId, () => saidWhole(run));
+  if (carried)
+    carrying.set(waitId, {
+      said: () => saidWhole(run),
+      inTime: () => finishedInTime(run),
+    });
   const abort = agent.abortRun;
   agent.abortRun = () => {
     const before = run.stopped;
@@ -239,6 +276,9 @@ export function watchForStop(
     }
   };
   return {
+    finished: () => {
+      if (!saidSince(run)) run.last = askLast(run);
+    },
     short: () => {
       const ending: Ending =
         run.stopped && !ownDeliveryAccepted(events)
@@ -247,11 +287,11 @@ export function watchForStop(
               asked: endsOnQuestion(events, run.elsewhere === true),
             }
           : "whole";
-      noteEnding(runId, ending);
+      noteEnding(runId, ending, nothingLeft(run) ? run.last : undefined);
       return leftShort(ending);
     },
     over: async () => {
-      await run.asked;
+      await run.last?.asked;
       return finishedInTime(run);
     },
     release: () => {
@@ -259,7 +299,12 @@ export function watchForStop(
       if (carried && carrying.has(waitId)) {
         // 只留答案，这一轮的事件不跟着留。
         const said = saidWhole(run);
-        carrying.set(waitId, () => said);
+        const left = !nothingLeft(run);
+        const { last } = run;
+        carrying.set(waitId, {
+          said: () => said,
+          inTime: () => !left && last?.inTime === true,
+        });
       }
     },
   };
@@ -268,6 +313,7 @@ export function watchForStop(
 /**
  * 没人看着的一轮收了尾，问它说完了没有。因为它的人不能再用了、没说完就停下的，抛出来，不把说了一半的话当成答案：
  * 整个人停用的，和生命周期检查（`agents/lifecycle.ts`）先停到它时说的一样；只断开熊宝账号的，说是断开了。
+ * 停用以后才说完、还没来得及停它的也一样。
  *
  * 本人自己点了停止的不抛，答 `false`：抛出来，排队的活会过一会儿自己又开始做一遍。由叫它起来的那一处记成没做完，
  * 不把说了一半的话当成答复。别的副本传过来的停止可能没带原因，所以再问一次这个人此刻还能不能用。
@@ -278,8 +324,13 @@ export async function saidAll(run: {
   agentId: string;
 }): Promise<boolean> {
   // 不是这个进程的对话运行器跑的，这里没有。
-  const ending = endings.get(run.runId)?.ending;
-  if (ending === "whole") return true;
+  const { ending, last } = endings.get(run.runId) ?? {};
+  if (ending === "whole") {
+    await last?.asked;
+    if (!last || (last.inTime ?? !(await workVoided(run.ownerUserId))))
+      return true;
+    throw new Error("The headless turn was cancelled.");
+  }
   // 停下以前已经把问题交给了本人：这一轮要说的说完了，剩下的等他答了再做。整个人停用的，那个问题也一起作废了。
   if (ending?.asked && !(await workVoided(run.ownerUserId))) return true;
   if (await endedAtCut(run.ownerUserId, run.runId)) throw new AccountCutError();

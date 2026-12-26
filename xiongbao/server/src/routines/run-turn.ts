@@ -43,7 +43,11 @@ import {
   isTenantFramed,
 } from "../tenant/context";
 import { workingFrom, workingSince } from "../tenant/working-since";
-import { askedThenStopped, saidAll } from "../threads/stopped-runs";
+import {
+  askedThenStopped,
+  endedInTime,
+  saidAll,
+} from "../threads/stopped-runs";
 import {
   apartFromCarriedOnCard,
   asBoardTurn,
@@ -85,6 +89,7 @@ export const serverTurnAnswered: TurnAnswered = async ({
   return {
     attachments: producedAttachments(added),
     ...(whole ? {} : { stopped: true as const }),
+    ...(whole && endedInTime(runId) ? { inTime: true as const } : {}),
   };
 };
 

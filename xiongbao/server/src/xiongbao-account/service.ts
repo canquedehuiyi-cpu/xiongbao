@@ -32,7 +32,8 @@ import {
   suspendTenant,
 } from "../platform/store";
 import { endWikiAtCut } from "../project-wiki/account-cut";
-import { isAccessRevoked, letBackIn, lockAccess } from "../tenant/access";
+import { isAccessRevoked, letBackIn } from "../tenant/access";
+import { lockAccess } from "../tenant/access-lock";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import {
   type AccountClient,

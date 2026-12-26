@@ -515,13 +515,10 @@ export function createResponsibilityEngine(options: {
               // runner's own card is the only mark this run leaves.
               cardOwnedByCaller: carded,
             });
-          const result = await runWaitingAsTenant(
-            context.tenantId,
-            item.createdAt,
-            () =>
-              signIn
-                ? withWorkSignIn(context.ownerUserId, signIn.via, turn)
-                : turn(),
+          const result = await runWaitingAsTenant(context.tenantId, item, () =>
+            signIn
+              ? withWorkSignIn(context.ownerUserId, signIn.via, turn)
+              : turn(),
           );
           if (lostLease) throw lostLease;
           // Its person stopped it half-way: what it had said is not the goal's result, and is not sent.

@@ -276,3 +276,50 @@ test("运行器自己开卡的一轮停在电脑前等本人，停用又恢复�
   await w.back();
   expect(await w.cards()).toEqual([{ status: "failed", why: VOIDED_REASON }]);
 }, 30_000);
+
+/** 停用期间，请求在电脑那头过期了，等人的巡查照常转：那不算试过没做成，等着的那一条留到恢复时和卡一起作废。 */
+for (const expires of [true, false])
+  test(`派活的卡停在电脑前，管理员停用，${expires ? "停用期间请求过期、巡查转了几圈" : "巡查没转到（对照）"}，然后恢复：卡写明作废`, async () => {
+    const w = await world("mail");
+    let help: Awaited<ReturnType<typeof asking>> | undefined;
+    const dispatch = createChannelDispatch({
+      queue,
+      owner: `rv1-${randomUUID()}`,
+      board,
+      channel: async (_actor, id) => ({
+        id,
+        threadId: `thread-${w.id}`,
+        agentIds: [w.bot],
+      }),
+      bot: async (_actor, id) => ({ id, name: "小赵" }),
+      actorFor: async (id) => ({ id, role: "user" }),
+      runTurn: async (input) => {
+        if (!help) throw new Error("员工还没准备好");
+        return help.turn(input);
+      },
+      activity: async () => {},
+    });
+    help = await asking(w, { maxMs: 0 });
+    await runAsTenant(w.id, () =>
+      dispatch.submit({ id: w.id, role: "user" }, `c-${w.id}`, {
+        id: randomUUID(),
+        agentId: w.bot,
+        text: "登录商城，把订单提交了",
+      }),
+    );
+    await asPlatform(async () => {
+      while (await dispatch.sweep()) {}
+    });
+    expect((await w.waits())[0]?.status).toBe("waiting");
+    await w.ban();
+    if (expires) {
+      w.handoff.status = "expired";
+      for (let round = 0; round < 6; round += 1) await w.tick();
+    }
+    await w.back();
+    expect(w.ran()).toBe(0);
+    expect((await w.waits())[0]?.status).toBe("done");
+    expect(await cardsOf(w)).toEqual([
+      { status: "failed", why: VOIDED_REASON },
+    ]);
+  }, 30_000);

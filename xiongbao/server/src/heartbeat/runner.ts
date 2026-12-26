@@ -459,16 +459,19 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
       renew.unref?.();
       try {
         // 停用期间到点的不补做：从它该醒的那一刻起，本人的账号一直没停过才做；下一次照样排上。
-        await runWaitingAsTenant(tenant, new Date(payload.scheduledFor), () =>
-          beat(
-            tenant,
-            payload as HeartbeatPayload,
-            item.key,
-            controller.signal,
-            report,
-            item.attempts,
-            chain,
-          ),
+        await runWaitingAsTenant(
+          tenant,
+          { ...item, createdAt: new Date(payload.scheduledFor) },
+          () =>
+            beat(
+              tenant,
+              payload as HeartbeatPayload,
+              item.key,
+              controller.signal,
+              report,
+              item.attempts,
+              chain,
+            ),
         );
       } catch (error) {
         logged("heartbeat-run-error", {

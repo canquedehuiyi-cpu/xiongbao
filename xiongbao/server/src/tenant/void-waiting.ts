@@ -38,7 +38,6 @@ import {
   notInArray,
   or,
   type SQL,
-  type SQLWrapper,
   sql,
 } from "drizzle-orm";
 import { ATTEMPTS } from "../approvals/lines";
@@ -49,6 +48,7 @@ import {
   voidedReasonSince,
 } from "../approvals/voided-after";
 import { skipMissedTriggers } from "../automations/store";
+import { runIdFor } from "../channels/group-run-id";
 import { cardOf } from "../computer/account-cut";
 import type { Database } from "../db/client";
 import {
@@ -94,8 +94,8 @@ import { nextOccurrence, ScheduleRefusedError } from "../routines/schedule";
 import { holdCards } from "../tasks/account-cut";
 import { TASK_RUNS } from "../tasks/state";
 import {
-  carryOnSaid,
-  carryOnsSaid,
+  carryOnInTime,
+  carryOnsInTime,
   endingInTime,
 } from "../threads/stopped-runs";
 import { flowRunEventWriter } from "../wakerflows/store";
@@ -169,6 +169,12 @@ const ended = {
   updatedAt: now,
 };
 
+/** Rows whose worker ends them itself: its turn had said everything before the ban (`endingInTime`). */
+const notThese = (rows: readonly string[]) =>
+  rows.length === 0
+    ? undefined
+    : notInArray(sql`${workItems.kind} || '/' || ${workItems.key}`, [...rows]);
+
 /** This person's queue rows, whoever's frame they were offered in. */
 const theirs = (userId: string) =>
   or(
@@ -209,28 +215,35 @@ export async function voidWaitingWork(
     .where(eq(responsibilities.tenantId, userId))
     .orderBy(responsibilities.id)
     .for("update");
-  const over = await overBeforeTheBan(tx, userId);
+  const { over, rows } = await overBeforeTheBan(tx, userId);
   // Before the queue rows and the turns they are looked up by.
-  const followed = await voidAfterActions(tx, userId);
-  await voidGoalsAfterActions(tx, userId);
+  const followed = await voidAfterActions(tx, userId, over);
+  await voidGoalsAfterActions(tx, userId, over);
   const parked = await voidDecisions(tx, userId);
   const unstarted = await voidTurns(tx, userId);
   await skipMissedOccurrences(tx, userId);
-  const shared = await voidPipelines(tx, userId);
+  const crews = await voidPipelines(tx, userId);
   await voidMessages(tx, userId);
   const goals = await unstartedGoals(tx, userId);
   const stopped = (await runsThatWaited(tx, userId)).filter(
     (id) => !over.includes(id),
   );
-  const { refs, replies } = await voidQueue(tx, userId);
+  const { refs, replies } = await voidQueue(tx, userId, rows);
   // After the queue: a firing writes its run and then asks whether its item is still its own.
   await voidRuns(tx, userId, over);
-  await voidGroupReplies(tx, userId, replies);
+  const unsaid = await voidGroupReplies(tx, userId, replies, over);
   await giveBackQuota(tx, userId, [...unstarted, ...goals, ...refs]);
   // Then the board, which says of every card what became of the work above.
   for (const [card, reason] of await lastRounds(tx, userId))
     if (!followed.has(card)) followed.set(card, reason);
-  await voidCards(tx, userId, [...stopped, ...parked], followed, over);
+  await voidCards(
+    tx,
+    userId,
+    [...stopped, ...parked],
+    followed,
+    // What is void itself takes the end of its own turn no more, whatever that came to.
+    over.filter((ref) => ![...crews.steps, ...unsaid].includes(ref)),
+  );
   await sayWhatWasDone(tx, userId);
   // Last, when every card says what became of its work.
   for (const said of VOIDED_WORDS)
@@ -241,7 +254,7 @@ export async function voidWaitingWork(
         and(
           eq(tasks.tenantId, userId),
           eq(tasks.lastError, said),
-          inArray(tasks.runRef, shared),
+          inArray(tasks.runRef, crews.shared),
         ),
       );
   await asThePerson(tx, userId, () => voidWikiJobs(tx, userId));
@@ -293,6 +306,7 @@ async function voidDeviceActions(
 async function voidAfterActions(
   tx: Transaction,
   userId: string,
+  over: readonly string[],
 ): Promise<Map<string, string>> {
   const begun = await tx
     .select({
@@ -331,6 +345,10 @@ async function voidAfterActions(
   >[]) {
     const reason = voidedReasonOf(request);
     if (reason === VOIDED_REASON) continue;
+    const { continuation } = request.action;
+    // Gone on from, and all said before the ban.
+    if (over.includes(continuation?.cardRef ?? continuation?.runId ?? ""))
+      continue;
     const card = await voidAfterAction(tx, userId, request, reason);
     if (card && followed.get(card) !== VOIDED_ACTION_REASONS.unsure)
       followed.set(card, reason);
@@ -359,50 +377,46 @@ async function voidAfterActions(
  * one nobody can be sure of is what the person has to look at first.
  */
 async function sayWhatWasDone(tx: Transaction, userId: string): Promise<void> {
-  const mentioned = (ref: SQLWrapper) =>
-    sql`(${ref} = ${workOfAction} or ${ref} = ${approvalRequests.action}->'continuation'->>'runId')`;
+  // The work first, usually a handful, and then its actions: not every action ever done, each looked for in
+  // everybody's runs.
+  const work = [
+    ...(await tx
+      .select({ ref: tasks.runRef })
+      .from(tasks)
+      .where(
+        and(
+          eq(tasks.tenantId, userId),
+          // A followed one may have had an action of an earlier round done long ago (`lastRounds`).
+          eq(tasks.tracked, false),
+          eq(tasks.lastError, VOIDED_REASON),
+        ),
+      )),
+    ...(await tx
+      .select({ ref: routineRuns.id })
+      .from(routineRuns)
+      .where(
+        and(
+          eq(routineRuns.tenantId, userId),
+          eq(routineRuns.error, VOIDED_REASON),
+        ),
+      )),
+    ...(await tx
+      .select({ ref: responsibilityRuns.id })
+      .from(responsibilityRuns)
+      .where(
+        and(
+          eq(responsibilityRuns.tenantId, userId),
+          eq(responsibilityRuns.error, VOIDED_REASON),
+        ),
+      )),
+  ].flatMap(({ ref }) => ref ?? []);
+  if (work.length === 0) return;
   const said = await begunActions(
     tx,
     userId,
     or(
-      exists(
-        tx
-          .select({ one: sql`1` })
-          .from(tasks)
-          .where(
-            and(
-              eq(tasks.tenantId, userId),
-              // A followed one may have had an action of an earlier round done long ago (`lastRounds`).
-              eq(tasks.tracked, false),
-              eq(tasks.lastError, VOIDED_REASON),
-              mentioned(tasks.runRef),
-            ),
-          ),
-      ),
-      exists(
-        tx
-          .select({ one: sql`1` })
-          .from(routineRuns)
-          .where(
-            and(
-              eq(routineRuns.tenantId, userId),
-              eq(routineRuns.error, VOIDED_REASON),
-              mentioned(routineRuns.id),
-            ),
-          ),
-      ),
-      exists(
-        tx
-          .select({ one: sql`1` })
-          .from(responsibilityRuns)
-          .where(
-            and(
-              eq(responsibilityRuns.tenantId, userId),
-              eq(responsibilityRuns.error, VOIDED_REASON),
-              mentioned(responsibilityRuns.id),
-            ),
-          ),
-      ),
+      inArray(workOfAction, work),
+      inArray(sql`${approvalRequests.action}->'continuation'->>'runId'`, work),
     ),
   );
   const { unsure, done } = VOIDED_ACTION_REASONS;
@@ -536,6 +550,7 @@ async function lastRounds(
 async function voidGoalsAfterActions(
   tx: Transaction,
   userId: string,
+  over: readonly string[],
 ): Promise<void> {
   const goingOn = await tx
     .select({
@@ -548,6 +563,7 @@ async function voidGoalsAfterActions(
         eq(responsibilityRuns.tenantId, userId),
         inArray(responsibilityRuns.status, ["queued", "running"]),
         isNotNull(responsibilityRuns.continuation),
+        notInArray(responsibilityRuns.id, [...over]),
       ),
     );
   for (const { id, continuation } of goingOn) {
@@ -685,7 +701,7 @@ async function voidDecisions(
       id: computerWaits.id,
       continuation: computerWaits.continuation,
     });
-  const parked = [...signIns, ...waits].filter(({ id }) => !carryOnSaid(id));
+  const parked = [...signIns, ...waits].filter(({ id }) => !carryOnInTime(id));
   // The list of conversations still says a dispatch waits for them, unless something was said since.
   const waitedFor = [
     ...undecided.map(({ runId }) => runId),
@@ -846,13 +862,14 @@ async function runsThatWaited(
 
 /**
  * The runs and cards of turns here that had said everything before the ban, with only their files to be
- * listed or their result to be written: that is still to come, and is what they came to.
+ * listed or their result to be written: that is still to come, and is what they came to. And the queue rows
+ * they were taken from.
  */
 async function overBeforeTheBan(
   tx: Transaction,
   userId: string,
-): Promise<string[]> {
-  const waits = carryOnsSaid();
+): Promise<{ over: string[]; rows: string[] }> {
+  const waits = carryOnsInTime();
   const carriedOn =
     waits.length === 0
       ? []
@@ -869,7 +886,8 @@ async function overBeforeTheBan(
               ),
             ),
           );
-  return [...endingInTime(), ...carriedOn.map(({ id }) => id)];
+  const { refs, rows } = endingInTime();
+  return { over: [...refs, ...carriedOn.map(({ id }) => id)], rows };
 }
 
 /**
@@ -1062,7 +1080,7 @@ async function skipMissedOccurrences(
 async function voidPipelines(
   tx: Transaction,
   userId: string,
-): Promise<string[]> {
+): Promise<{ steps: string[]; shared: string[] }> {
   const open = await tx
     .select()
     .from(groupTaskRuns)
@@ -1073,7 +1091,7 @@ async function voidPipelines(
       ),
     )
     .for("update");
-  if (open.length === 0) return [];
+  if (open.length === 0) return { steps: [], shared: [] };
   // Of the group's own row (`channelWakerGroupId`, waker-groups/channel-link.ts).
   const crew = sql<string | null>`${channels}."waker_group_id"`;
   const sharedCrews = await tx
@@ -1088,7 +1106,8 @@ async function voidPipelines(
         ),
       ),
     );
-  const refs: string[] = [];
+  const steps: string[] = [];
+  const sharedRefs: string[] = [];
   for (const run of open) {
     const shared = sharedCrews.some(({ id }) => id === run.groupId);
     const before: PipelineStepStateRow[] = Array.isArray(run.steps)
@@ -1100,7 +1119,7 @@ async function voidPipelines(
       userId,
       before[run.cursor]?.approvalId,
     );
-    const steps = before.map((step, at): PipelineStepStateRow => {
+    const after = before.map((step, at): PipelineStepStateRow => {
       if (at !== run.cursor || stepIsSettled(step.state)) return step;
       const { approvalId, question, ...left } = step as PipelineStepStateRow & {
         question?: string;
@@ -1111,13 +1130,14 @@ async function voidPipelines(
         error: shared ? withoutWhoseAccount(reason) : reason,
       };
     });
-    if (shared)
-      refs.push(run.id, ...before.flatMap(({ runRef }) => runRef ?? []));
+    const refs = before.flatMap(({ runRef }) => runRef ?? []);
+    steps.push(...refs);
+    if (shared) sharedRefs.push(run.id, ...refs);
     const [closed] = await tx
       .update(groupTaskRuns)
       .set({
         status: "failed",
-        steps,
+        steps: after,
         advanceOwner: null,
         revision: sql`${groupTaskRuns.revision} + 1`,
         updatedAt: new Date(),
@@ -1134,10 +1154,10 @@ async function voidPipelines(
         revision: closed.revision,
         inputs: {},
         before: { status: run.status, steps: before },
-        after: { status: "failed", cursor: run.cursor, steps },
+        after: { status: "failed", cursor: run.cursor, steps: after },
       });
   }
-  return refs;
+  return { steps, shared: sharedRefs };
 }
 
 /** Messages that came in or are to go out through a chat app, a text message, mail or the phone app. */
@@ -1232,6 +1252,7 @@ type Unanswered = { messageId: string; channelId: string; agentIds: string[] };
 async function voidQueue(
   tx: Transaction,
   userId: string,
+  over: readonly string[],
 ): Promise<{ refs: string[]; replies: Unanswered[] }> {
   const voided = await tx
     .update(workItems)
@@ -1246,6 +1267,7 @@ async function voidQueue(
     .where(
       and(
         waiting(userId, ENDED_KINDS),
+        notThese(over),
         // Begun, and maybe done: its own sweep reads that and says so.
         sql`not (${workItems.kind} = 'approval.resume' and exists (
           select 1 from ${approvalRequests}
@@ -1277,7 +1299,9 @@ async function voidQueue(
       lastError: VOIDED_REASON,
       updatedAt: now,
     })
-    .where(waiting(userId, { "proactive.task": TASK_RUNS }));
+    .where(
+      and(waiting(userId, { "proactive.task": TASK_RUNS }), notThese(over)),
+    );
   // Each beat arranges the next one, so its row stays. One that has been handed out before does only that.
   await tx
     .update(workItems)
@@ -1294,6 +1318,7 @@ async function voidQueue(
         isNull(workItems.finishedAt),
         lte(workItems.runAt, now),
         theirs(userId),
+        notThese(over),
       ),
     );
 
@@ -1419,22 +1444,44 @@ async function recordUnfired(
   }
 }
 
-/** Replies in groups: those begun or waiting, and those of employees whose turn had not come. */
+/**
+ * Replies in groups: those begun or waiting, and those of employees whose turn had not come. Not one that
+ * was `over` before in the person's own conversation; in a group others read it would still have to wait
+ * for their word (`staysAnswered`, channels/group.ts). Answers the cards of those ended.
+ */
 async function voidGroupReplies(
   tx: Transaction,
   userId: string,
   replies: readonly Unanswered[],
-): Promise<void> {
-  const ended = await tx
-    .update(groupMessages)
-    .set({ status: "failed", text: VOIDED_IN_GROUP })
+  over: readonly string[],
+): Promise<string[]> {
+  const open = await tx
+    .select({ id: groupMessages.id, tenantId: groupMessages.tenantId })
+    .from(groupMessages)
     .where(
       and(
         eq(groupMessages.ownerUserId, userId),
         inArray(groupMessages.status, ["queued", "running", "waiting"]),
       ),
     )
-    .returning({ id: groupMessages.id });
+    .orderBy(groupMessages.id)
+    .for("update");
+  const kept = open
+    .filter(
+      ({ id, tenantId }) => tenantId === userId && over.includes(runIdFor(id)),
+    )
+    .map(({ id }) => id);
+  const ended = open.filter(({ id }) => !kept.includes(id));
+  if (ended.length > 0)
+    await tx
+      .update(groupMessages)
+      .set({ status: "failed", text: VOIDED_IN_GROUP })
+      .where(
+        inArray(
+          groupMessages.id,
+          ended.map(({ id }) => id),
+        ),
+      );
   // An external employee's question in a group is a line of its own, finished as a line all along.
   const questions = await tx
     .update(groupMessages)
@@ -1455,7 +1502,14 @@ async function voidGroupReplies(
       .delete(groupMessagePrivate)
       .where(inArray(groupMessagePrivate.messageId, ids));
   for (const reply of replies)
-    await voidGroupTurn(tx, { ...reply, ownerUserId: userId });
+    await voidGroupTurn(tx, {
+      ...reply,
+      ownerUserId: userId,
+      agentIds: reply.agentIds.filter(
+        (agentId) => !kept.includes(`${reply.messageId}:${agentId}`),
+      ),
+    });
+  return ended.map(({ id }) => runIdFor(id));
 }
 
 /**

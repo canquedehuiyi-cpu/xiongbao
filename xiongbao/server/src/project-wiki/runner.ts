@@ -5,6 +5,7 @@ import {
   type ProjectWikiBook,
   type ProjectWikiStatus,
 } from "../../../shared/project-wiki";
+import { workVoided } from "../agents/lifecycle";
 import { sensitivePathsInForce } from "../approvals/policy";
 import type { EmployeeSecuritySettings } from "../approvals/types";
 import type { AuditInitiator } from "../audit";
@@ -13,6 +14,7 @@ import type { DispatchTarget } from "../devices/channel";
 import type { DeviceStore } from "../devices/store";
 import type { Project, ProjectStore } from "../projects/store";
 import { runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import { fileRunnerCardAs } from "../threads/postgres-runner";
 import { markUntrusted } from "../untrusted-content";
 import {
@@ -753,7 +755,10 @@ export function createProjectWikiRunner(
       after.tokens >= limits.tokensPerBook ||
       idle >= IDLE_ROUNDS
     ) {
+      // 停用以后开的轮次一开头就被拒了，看起来是一直没有进展。
+      const off = await workVoided(personId);
       await finish(personId, after, "incomplete", {
+        ...(off ? { note: VOIDED_REASON } : {}),
         book: { state: "incomplete" },
       });
       return "incomplete";
