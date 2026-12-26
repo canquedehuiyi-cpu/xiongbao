@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect } from "bun:test";
+import { afterAll, beforeAll, expect, setSystemTime } from "bun:test";
 import { eq } from "drizzle-orm";
 import { decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createEntra } from "../src/auth/entra";
@@ -41,21 +41,27 @@ const apiToken = (claims: Record<string, unknown>) =>
  * the other system is given one that says whom it is for.
  */
 let real: typeof fetch;
+/** Kept waiting until this is over, when a test sets it. */
+let answers: Promise<void> = Promise.resolve();
+let asked = 0;
 beforeAll(() => {
   real = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = input instanceof Request ? input.url : String(input);
     if (url.includes("/discovery/v2.0/keys"))
       return Response.json({ keys: [jwk] });
-    const asked = new URLSearchParams(
+    const form = new URLSearchParams(
       init?.body instanceof URLSearchParams ? init.body : undefined,
     );
-    if (asked.get("requested_token_use") === "on_behalf_of")
+    if (form.get("requested_token_use") === "on_behalf_of") {
+      asked++;
+      await answers;
       return Response.json({
-        access_token: `for-hr-as-${decodeJwt(asked.get("assertion") ?? "").oid}`,
+        access_token: `for-hr-as-${decodeJwt(form.get("assertion") ?? "").oid}`,
         expires_in: 3_600,
       });
-    const refreshed = asked.get("refresh_token");
+    }
+    const refreshed = form.get("refresh_token");
     if (refreshed)
       return Response.json({
         access_token: await apiToken({ oid: refreshed, tid: TENANT }),
@@ -212,8 +218,9 @@ async function withTwoIds() {
 
 for (const gone of ["deactivated", "deleted"] as const)
   test(`nothing is reached as the id that was ${gone}, by their stored sign-in`, async () => {
-    const { app, userId, old, now, left, reaches } = await withTwoIds();
+    const { app, userId, old, now, left, calls, reaches } = await withTwoIds();
     expect(await reaches(userId)).toBe(as(old));
+    expect(await calls(old)).toBe(userId);
     if (gone === "deleted") await app.directoryDeletes(left.scimId);
     else await app.directorySetsActive(left.scimId, false);
     expect(await reaches(userId)).toBe(as(now));
@@ -232,13 +239,60 @@ test("nor by the token an app sent before, and the other id's is kept when that 
   await app.directorySetsActive(left.scimId, false);
   expect(await refusedAs(userId)).toBe("no-sign-in");
   expect(await calls(now)).toBe(userId);
+  expect(await reaches(userId)).toBe(as(now));
+  const before = asked;
   expect(await calls(old)).toBeNull();
   expect(await reaches(userId)).toBe(as(now));
+  expect(asked).toBe(before);
+  expect(await reaches(userId, "api://crm/.default")).toBe(as(now));
 
   // What was refused is not kept for the day that id is active again.
   await app.directorySetsActive(left.scimId, true);
   await app.directorySetsActive(here.scimId, false);
+  expect(await calls(now)).toBeNull();
   expect(await refusedAs(userId)).toBe("no-sign-in");
+  await app.directorySetsActive(here.scimId, true);
+  expect(await refusedAs(userId)).toBe("no-sign-in");
+});
+
+test("the one whose app has just called is who the system is called as", async () => {
+  const { userId, old, now, calls, reaches } = await withTwoIds();
+  expect(await calls(old)).toBe(userId);
+  expect(await calls(now)).toBe(userId);
+  expect(await reaches(userId)).toBe(as(now));
+  expect(await calls(old)).toBe(userId);
+  expect(await reaches(userId, "api://crm/.default")).toBe(as(old));
+});
+
+test("a call waits for the one under way, also when the token that one was made with is about to lapse", async () => {
+  const { signsIn, calls, reaches } = withTokens();
+  const who = person();
+  const { userId } = await signsIn(who);
+  if (!userId) throw new Error("not signed in");
+  await database
+    .update(accounts)
+    .set({ refreshToken: null })
+    .where(eq(accounts.userId, userId));
+  expect(await calls(who)).toBe(userId);
+  const answer = Promise.withResolvers<void>();
+  answers = answer.promise;
+  const before = asked;
+  try {
+    const first = reaches(userId);
+    while (asked === before) await Bun.sleep(5);
+    setSystemTime(Date.now() + 3_570_000);
+    const second = reaches(userId);
+    await Bun.sleep(200);
+    answer.resolve();
+    expect(await Promise.all([first, second])).toEqual([as(who), as(who)]);
+    // And what came of it is good for the next one, not for another system.
+    expect(await reaches(userId)).toBe(as(who));
+    expect(await reaches(userId, "api://crm/.default")).toBeNull();
+    expect(asked).toBe(before + 1);
+  } finally {
+    answer.resolve();
+    setSystemTime();
+  }
 });
 
 test("somebody the directory made who has not signed in with Microsoft is told so, not that they are out", async () => {
