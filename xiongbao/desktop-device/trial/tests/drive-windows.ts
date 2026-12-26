@@ -374,6 +374,8 @@ async function first() {
       `窗口里没有「${id === "apps" ? "本机应用" : "桌面操作"}」`,
     );
 
+  // Once the list is there, as a person has it: read a moment too late, it wipes out what was just said.
+  await folders(window);
   for (const folder of option("refuse").split("|").filter(Boolean)) {
     const { error } = await add(window, folder);
     check(
