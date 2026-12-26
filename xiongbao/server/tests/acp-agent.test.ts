@@ -647,9 +647,11 @@ describe("DeviceAcpAgent", () => {
         async () => {
           throw new Error("no database");
         },
+        () => new Promise<boolean>(() => {}),
       ]) {
         const { text, card, turnId } = await interruptedRun({
           accessHeldSince,
+          deliverySettleMs: 20,
         });
         expect(text).toBe("电脑关机，这件活中断了。");
         expect(card).toEqual({ turnId, prompt: "把测试跑完" });

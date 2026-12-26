@@ -248,18 +248,26 @@ export function createAccountService(deps: {
   async function settle(account: AccountUser, asked: Date): Promise<string> {
     const link = await linkOf(account.id);
     if (account.disabled) {
-      // 人却没停着的补停一次：以前的版本里，管理员点「恢复」会把这一方停的也放开。
-      if (
-        link &&
-        (!link.disabled || !(await isAccessRevoked(database, link.userId)))
-      )
-        await disable(link.userId);
-      else if (link) await mark(link.userId, { checkedAt: now() });
+      if (link) {
+        // 只记下「又问过一次」。同时有一个早些问的「正常」刚记下、正在放人：那一行已经不是停用，就从头停一遍。
+        const noted =
+          link.disabled &&
+          (await mark(
+            link.userId,
+            { checkedAt: now() },
+            eq(xiongbaoAccountLinks.disabled, true),
+          ));
+        // 人却没停着的也补停一次：以前的版本里，管理员点「恢复」会把这一方停的也放开。
+        if (!noted || !(await isAccessRevoked(database, link.userId)))
+          await disable(link.userId);
+      }
       throw new AccountRefusedError("disabled");
     }
     if (link?.disabled && link.checkedAt > asked)
       throw new AccountRefusedError("disabled");
     const userId = link?.userId ?? (await userFor(account));
+    // 只留了熊宝账号登录时，绑着它的人停用名单里可能没有：记下「正常」就回来了，下面没有名单可解除，先记住。
+    const wasOut = link?.disabled && (await isAccessRevoked(database, userId));
     // 停用前发出去的，在记下「正常」以前作废。只留了熊宝账号登录时，绑着它的人也是整个停着，停用名单里却没有他，
     // 记下「正常」就放回来了。
     if (link?.disabled) await endEarlierAccess(database, userId);
@@ -280,12 +288,10 @@ export function createAccountService(deps: {
       await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
       throw new AccountRefusedError("disabled");
     }
-    // 管理员或者公司目录也停着他的，人还没回来。
-    if (back?.lifted && !back.heldBy)
-      await audit("platform.tenant_restored", userId);
-    // 管理员在本站停用的人，账号正常也不放行。
+    // 管理员或者公司目录也停着他的，人还没回来，账号正常也不放行。
     if (await isAccessRevoked(database, userId))
       throw new AccountRefusedError("disabled");
+    if (wasOut || back?.lifted) await audit("platform.tenant_restored", userId);
     return userId;
   }
 

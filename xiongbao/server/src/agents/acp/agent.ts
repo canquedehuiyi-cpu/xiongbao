@@ -503,6 +503,8 @@ class AcpRun {
       threadId: input.threadId,
     };
     this.target = { tenantId: config.tenantId, deviceId: config.deviceId };
+    // A turn followed after a restart is as old as its row, queued time included. A suspension while it
+    // still waited is blamed then for a cut that came later: that late, it is the likelier reason.
     this.since =
       (config.adopted ? config.claimed?.createdAt.getTime() : undefined) ??
       Date.now();
@@ -821,7 +823,8 @@ class AcpRun {
     // The card's first round is told the rules first (once per card, whatever the session).
     const rules = await config.delivery?.opening(this.deliveryTurn);
     if (rules) content = [{ type: "text", text: rules }, ...content];
-    if (this.phase !== "opening") return;
+    // Ended meanwhile, or its end is being said: a computer that lost the turn is not handed it again.
+    if (this.phase !== "opening" || this.ending) return;
     const sent = relay.send(this.target, {
       type: "acp.prompt",
       agentId: config.agentId,
@@ -1042,7 +1045,12 @@ class AcpRun {
     const { accessHeldSince, ownerUserId } = this.config;
     if (!accessHeldSince) return false;
     try {
-      return !(await accessHeldSince(ownerUserId, this.since));
+      // The run ends without the reason rather than waiting for a database that does not answer.
+      return await within(
+        accessHeldSince(ownerUserId, this.since).then((held) => !held),
+        this.config.deliverySettleMs ?? ACP_DELIVERY_SETTLE_MS,
+        false,
+      );
     } catch {
       return false;
     }

@@ -218,7 +218,11 @@ export async function liftBan(
         .where(theirs)
         .limit(1)
         .for("update");
-      if (!ban) return { lifted: handed !== null, heldBy: null };
+      if (!ban)
+        return {
+          lifted: handed !== null,
+          heldBy: handed ? await lockedOut() : null,
+        };
       const now = banSide(ban.revokedBy);
       if (side !== "here" && now !== side && now !== handed)
         return { lifted: handed !== null, heldBy: now };

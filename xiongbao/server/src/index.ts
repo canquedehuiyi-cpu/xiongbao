@@ -6879,9 +6879,13 @@ await startupLifecycle.run(async (startup) => {
           appUrl: config.appUrl,
           encryptionKey: config.keyEncryptionKey,
           // The people table is the deployment's: read as `platform`, as the request guard does (G01).
-          personIsActive: async (userId) => {
+          personIsActive: async (userId, since) => {
             const person = await asPlatform(() => peopleStore.find(userId));
-            return person !== undefined && !person.revoked;
+            return (
+              person !== undefined &&
+              !person.revoked &&
+              (await accessHeldSince(database, userId, since))
+            );
           },
           credentials: credentialStore,
           identity: identityStore,

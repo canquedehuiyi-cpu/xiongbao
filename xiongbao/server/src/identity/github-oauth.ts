@@ -47,12 +47,12 @@ export async function sealGithubState(
   );
 }
 
-/** The person a state was issued to, or nothing for every way of being unusable. */
+/** The person a state was issued to, and when, or nothing for every way of being unusable. */
 export async function openGithubState(
   sealed: string | undefined,
   encryptionKey: string,
   now = new Date(),
-): Promise<{ userId: string } | null> {
+): Promise<{ userId: string; issuedAt: number } | null> {
   const value = await unseal(sealed, encryptionKey, STATE_LABEL);
   if (!value) return null;
 
@@ -66,10 +66,11 @@ export async function openGithubState(
   const parsed = stateSchema.safeParse(json);
   if (!parsed.success) return null;
 
-  const age = now.getTime() - new Date(parsed.data.issuedAt).getTime();
+  const issuedAt = new Date(parsed.data.issuedAt).getTime();
+  const age = now.getTime() - issuedAt;
   if (age < 0 || age > STATE_TTL_MS) return null;
 
-  return { userId: parsed.data.userId };
+  return { userId: parsed.data.userId, issuedAt };
 }
 
 /** No scope: a GitHub App's permissions come from its installation, not from the request. */

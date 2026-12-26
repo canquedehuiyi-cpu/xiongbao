@@ -69,18 +69,19 @@ const answer = async (id: string) => ({
 });
 /** 问会员档位的那一刻，别处发生的事。答 `true` 是说档位在那以前就答了。 */
 let asked: (() => Promise<boolean>) | undefined;
+const client = {
+  exchange: answer,
+  user: answer,
+  // 和 AIGC 一样，停着的账号问不出档位。
+  entitlement: async (id: string) => {
+    const answered = await asked?.();
+    if (aigc.get(id) && !answered) throw new AccountRefusedError("disabled");
+    return { plan: "free", expiresAt: null };
+  },
+} as unknown as AccountClient;
 const service = createAccountService({
   database,
-  client: {
-    exchange: answer,
-    user: answer,
-    // 和 AIGC 一样，停着的账号问不出档位。
-    entitlement: async (id: string) => {
-      const answered = await asked?.();
-      if (aigc.get(id) && !answered) throw new AccountRefusedError("disabled");
-      return { plan: "free", expiresAt: null };
-    },
-  } as unknown as AccountClient,
+  client,
   plans: new Map([["vip", "pro"]]),
   createUser: async ({ email, name }) => {
     const id = randomUUID();
@@ -608,6 +609,62 @@ for (const [when, answered] of [
     expect((await eventsOf(id)).at(-1)?.type).toBe("platform.tenant_suspended");
   });
 
+test("「正常」刚记下、人还没放，后问的「停用」这时来：不能只当他本来就停着", async () => {
+  const { accountId, id, connects } = await bearPerson();
+  await account(accountId, true);
+  const elsewhere = createDatabase(testDatabaseUrl(), TEST_POOL);
+  const holding = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const held = asPlatform(() =>
+    elsewhere.transaction(async (transaction) => {
+      await transaction
+        .update(xiongbaoAccountLinks)
+        .set({ userName: "熊宝" })
+        .where(eq(xiongbaoAccountLinks.accountId, accountId));
+      holding.resolve();
+      await release.promise;
+    }),
+  );
+  await holding.promise;
+  /** 等到有这么多条在等那一行。 */
+  const queued = async (count: number) => {
+    for (let tries = 0; tries < 200; tries += 1) {
+      await Bun.sleep(10);
+      const rows = await asPlatform(() =>
+        elsewhere.execute(
+          sql`select 1 from pg_stat_activity where wait_event_type = 'Lock' and datname = current_database() and query like 'update "xiongbao_account_links"%'`,
+        ),
+      );
+      if (rows.length >= count) return;
+    }
+    throw new Error("nothing waits");
+  };
+  // 不问档位，这样「正常」在等的就是记下它自己的那一步。
+  const plain = createAccountService({
+    database,
+    client,
+    createUser: () => Promise.reject(new Error("nobody new")),
+  });
+  aigc.set(accountId, false);
+  const normal = plain.check(accountId).catch(() => undefined);
+  await queued(1);
+  aigc.set(accountId, true);
+  const disabled = plain.check(accountId).catch(() => undefined);
+  await queued(2);
+  release.resolve();
+  await Promise.all([held, normal, disabled]);
+  await elsewhere.$client.close();
+  expect(await banned(id)).toBe(true);
+  expect(await connects()).toBe(false);
+  const [link] = await asPlatform(() =>
+    database
+      .select({ disabled: xiongbaoAccountLinks.disabled })
+      .from(xiongbaoAccountLinks)
+      .where(eq(xiongbaoAccountLinks.accountId, accountId)),
+  );
+  expect(link?.disabled).toBe(true);
+});
+
 test("熊宝和目录前后脚启用：人回来，审计写得出是哪一次", async () => {
   const { accountId, id } = await bearPerson();
   await account(accountId, true);
@@ -767,8 +824,8 @@ describe("只留熊宝账号登录", () => {
     expect(await accessHeldSince(database, id, Date.now())).toBe(true);
   });
 
-  test("管理员恢复一位熊宝也停着的老用户：本站这边解除了，人还没回来，审计写明", async () => {
-    const { id, cut } = await boundPerson("only-both");
+  test("管理员恢复一位熊宝也停着的老用户：本站这边解除了，人还没回来，审计写明；熊宝启用了才写回来", async () => {
+    const { id, accountId, cut } = await boundPerson("only-both");
     only(true);
     await cut();
     await access(id, true);
@@ -778,6 +835,9 @@ describe("只留熊宝账号登录", () => {
       type: "person.access_restored",
       stillHeldBy: "account",
     });
+    await account(accountId, false);
+    expect(await banned(id)).toBe(false);
+    expect((await eventsOf(id)).at(-1)?.type).toBe("platform.tenant_restored");
   });
 
   test("还能用原来的登录应急的管理员，不算停着", async () => {
@@ -791,25 +851,35 @@ describe("只留熊宝账号登录", () => {
     const out = await boundPerson("only-off");
     const boss = await boundPerson("only-off-boss");
     const fine = await boundPerson("only-off-fine");
+    // 停着的时候不在应急名单里，这次启动才加进去。
+    const promoted = await boundPerson("only-off-promoted");
     const before = Date.now();
     await Bun.sleep(2);
     await asPlatform(() =>
       database
         .insert(enterpriseSettings)
-        .values({ key: ACCOUNT_ONLY_SETTING, value: {} })
+        .values({
+          key: ACCOUNT_ONLY_SETTING,
+          value: { admins: [`${boss.id}@acme.test`] },
+        })
         .onConflictDoNothing(),
     );
     await out.cut();
     await boss.cut();
+    await promoted.cut();
     const switchedOff = () =>
-      forgetAccountOnly(database, [`${boss.id}@acme.test`]);
+      forgetAccountOnly(database, [
+        `${boss.id}@acme.test`,
+        `${promoted.id}@acme.test`,
+      ]);
     await switchedOff();
     const held = ({ id }: { id: string }) =>
       accessHeldSince(database, id, before);
-    expect(await Promise.all([out, boss, fine].map(held))).toEqual([
+    expect(await Promise.all([out, boss, fine, promoted].map(held))).toEqual([
       false,
       true,
       true,
+      false,
     ]);
     // 每次启动都走这里：没有切换过的，什么都不动。
     await Bun.sleep(2);

@@ -16,6 +16,7 @@ import {
   deliveryChallenges,
   devicePairCodes,
   identityLinkChallenges,
+  pendingAuthorizations,
   pushDevices,
   registeredDevices,
   revokedAccess,
@@ -170,6 +171,19 @@ export async function endHandedOut(
       await transaction
         .delete(identityLinkChallenges)
         .where(eq(identityLinkChallenges.userId, userId));
+      // Nor is an app's consent somebody was in the middle of giving finished by whoever comes back.
+      await transaction
+        .update(pendingAuthorizations)
+        .set({
+          completedAt: sql`date_trunc('milliseconds', now())`,
+          outcome: "withdrawn",
+        })
+        .where(
+          and(
+            eq(pendingAuthorizations.actorId, userId),
+            isNull(pendingAuthorizations.completedAt),
+          ),
+        );
       // A phone signed in back then is signed out, and is sent nothing until its notifications are
       // switched on again there.
       await transaction
