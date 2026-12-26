@@ -17,11 +17,15 @@ export const VOIDED_ACTION_REASONS = {
     "账号停用过，停用前还没做完的活已经作废，不会自己接着做。你允许的那个动作已经开始做，但没有确认做成。请先看看它有没有生效，再决定要不要重新交代。",
 };
 
-/** Whether a card or a run says it is void, whichever way it says it. */
+/** Every way a card or a run says it is void. */
+export const VOIDED_WORDS: readonly string[] = [
+  VOIDED_REASON,
+  VOIDED_ACTION_REASONS.done,
+  VOIDED_ACTION_REASONS.unsure,
+];
+
 export const saysVoided = (reason: string | null | undefined): boolean =>
-  reason === VOIDED_REASON ||
-  reason === VOIDED_ACTION_REASONS.done ||
-  reason === VOIDED_ACTION_REASONS.unsure;
+  typeof reason === "string" && VOIDED_WORDS.includes(reason);
 
 /** Whether an approval ended this way: whatever the person had answered to it, it no longer allows anything. */
 export const isVoided = (request: {

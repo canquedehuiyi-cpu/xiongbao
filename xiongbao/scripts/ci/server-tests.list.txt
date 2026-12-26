@@ -1006,6 +1006,7 @@ tests/voice-sessions.test.ts
 tests/voice-summary-model.test.ts
 tests/void-after-action-more.integration.test.ts
 tests/void-after-action.integration.test.ts
+tests/void-after-earlier-action.integration.test.ts
 tests/void-external-queued.integration.test.ts
 tests/void-goal-after-action.integration.test.ts
 tests/void-midway-after-action.integration.test.ts

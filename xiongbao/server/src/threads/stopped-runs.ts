@@ -9,7 +9,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { type AbstractAgent, type BaseEvent, EventType } from "@ag-ui/client";
 import { runStopReasonOf } from "@xiongbao/shared/run-stop";
 import { isHeadlessWaitingEvent } from "@xiongbao/toolkit/headless-tools";
-import { isBotPaused } from "../agents/lifecycle";
+import { isBotPaused, workVoided } from "../agents/lifecycle";
 import { ownDeliveryAccepted, ownQuestionPut } from "../tasks/delivery-stream";
 import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
 
@@ -151,8 +151,9 @@ export async function saidAll(run: {
 }): Promise<boolean> {
   // 不是这个进程的对话运行器跑的，这里没有。
   const ending = endings.get(run.runId)?.ending;
-  // 停下以前已经把问题交给了本人：这一轮要说的说完了，剩下的等他答了再做。
-  if (ending === "whole" || ending?.asked) return true;
+  if (ending === "whole") return true;
+  // 停下以前已经把问题交给了本人：这一轮要说的说完了，剩下的等他答了再做。整个人停用的，那个问题也一起作废了。
+  if (ending?.asked && !(await workVoided(run.ownerUserId))) return true;
   if (await endedAtCut(run.ownerUserId, run.runId)) throw new AccountCutError();
   if (!ending) return true;
   if (ending.accessLost || (await isBotPaused(run.ownerUserId, run.agentId)))

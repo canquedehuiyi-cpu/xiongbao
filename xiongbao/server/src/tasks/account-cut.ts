@@ -12,7 +12,7 @@ import {
 } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { taskEvents, tasks } from "../db/schema";
-import { VOIDED_REASON } from "../tenant/voided";
+import { VOIDED_WORDS } from "../tenant/voided";
 import { appendTaskEvent } from "./events";
 
 /** 卡上 `run_failed` 那一行的 `reason`：熊宝账号断开时停在这里的，不再自动催。 */
@@ -39,7 +39,7 @@ export const cutOnCardFace = (
  * （{@link heldSinceCut}）。
  *
  * 在这个人自己的帧里、和断开同一笔事务里调。`onlyTask`：只记这一件，断开以后才跟起来的（`Delivery.track`）。整个账号停用时
- * 也这样停在这里，`reason` 是那时的原因（`tenant/void-waiting.ts`）。
+ * 也这样停在这里，`reason` 是那时的原因，`reasons` 里有的卡用它自己的（`tenant/void-waiting.ts`）。
  */
 export async function holdCards(
   transaction: Pick<Database, "update" | "insert">,
@@ -47,7 +47,12 @@ export async function holdCards(
   {
     onlyTask,
     reason = CARD_CUT_REASON,
-  }: { onlyTask?: string; reason?: string } = {},
+    reasons,
+  }: {
+    onlyTask?: string;
+    reason?: string;
+    reasons?: ReadonlyMap<string, string>;
+  } = {},
 ): Promise<void> {
   const held = await transaction
     .update(tasks)
@@ -61,42 +66,54 @@ export async function holdCards(
       ),
     )
     .returning({ id: tasks.id, round: tasks.activeRunRef });
-  for (const { id, round } of held)
+  for (const { id, round } of held) {
+    const own = reasons?.get(id);
+    if (own)
+      await transaction
+        .update(tasks)
+        .set({ lastError: own })
+        .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, id)));
     await appendTaskEvent(transaction, {
       tenantId,
       taskId: id,
       kind: "run_failed",
       actor: "system",
-      detail: { reason: ACCOUNT_CUT, error: reason, round },
+      detail: { reason: ACCOUNT_CUT, error: own ?? reason, round },
     });
+  }
 }
+
+/** 卡上不再说停用作废了，别的原因照旧留着：又有一轮接着做它。 */
+export const withoutVoid = sql`case when ${inArray(tasks.lastError, [...VOIDED_WORDS])} then null else ${tasks.lastError} end`;
 
 /** 卡的这一行是不是说它停在这里、不再自动催。 */
 export const saysHeld = (line: { kind: string; detail: unknown }) =>
   line.kind === "run_failed" &&
   (line.detail as { reason?: unknown } | null)?.reason === ACCOUNT_CUT;
 
-/** 这一轮是整个账号停用时正跑着的，那以后还没人接着做过：它收尾时，卡上还写停用的原因。 */
+/** 这一轮是整个账号停用时正跑着的，那以后还没人接着做过：它收尾时，卡上还写停用时写的那个原因。 */
 export async function voidedRound(
   database: Pick<Database, "select">,
   tenantId: string,
   taskId: string,
   runId: string,
-): Promise<boolean> {
+): Promise<string | null> {
   const [held] = await database
-    .select({ id: taskEvents.id })
+    .select({ why: sql<string>`${taskEvents.detail}->>'error'` })
     .from(taskEvents)
     .where(
       and(
         eq(taskEvents.tenantId, tenantId),
         eq(taskEvents.taskId, taskId),
         eq(taskEvents.kind, "run_failed"),
-        sql`${taskEvents.detail}->>'error' = ${VOIDED_REASON}`,
+        inArray(sql`${taskEvents.detail}->>'error'`, [...VOIDED_WORDS]),
         sql`${taskEvents.detail}->>'round' = ${runId}`,
       ),
     )
     .limit(1);
-  return held !== undefined && heldSinceCut(database, tenantId, taskId);
+  return held && (await heldSinceCut(database, tenantId, taskId))
+    ? held.why
+    : null;
 }
 
 /**

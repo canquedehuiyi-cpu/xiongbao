@@ -7,6 +7,7 @@ import {
   inArray,
   isNotNull,
   isNull,
+  notInArray,
   or,
   type SQL,
   sql,
@@ -23,7 +24,12 @@ import {
   workItems,
 } from "../db/schema";
 import type { TaskStatus } from "../proactive/contracts";
-import { saysVoided, VOIDED_REASON } from "../tenant/voided";
+import {
+  saysVoided,
+  VOIDED_ACTION_REASONS,
+  VOIDED_REASON,
+  VOIDED_WORDS,
+} from "../tenant/voided";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 
 /*
@@ -528,6 +534,7 @@ export async function readTaskStates(
             askedAt: approvalRequests.createdAt,
             endedAt: approvalRequests.completedAt,
             begun: sql<boolean>`false`,
+            why: sql<string>`${VOIDED_REASON}`,
           })
           .from(approvalRequests)
           .where(
@@ -545,7 +552,9 @@ export async function readTaskStates(
             threadId: sql<string>`coalesce(${payload("threadId")}, ${answeredThread})`,
             askedAt: workItems.createdAt,
             endedAt: workItems.finishedAt,
-            begun: sql<boolean>`${workItems.attempts} > 0`,
+            // One that says what became of its action was ended by the sweep that said so, just then.
+            begun: sql<boolean>`${workItems.attempts} > 0 and ${notInArray(workItems.lastError, Object.values(VOIDED_ACTION_REASONS))}`,
+            why: sql<string>`${workItems.lastError}`,
           })
           .from(workItems)
           .where(
@@ -557,7 +566,7 @@ export async function readTaskStates(
                 "approval.resume",
               ]),
               isNotNull(workItems.finishedAt),
-              eq(workItems.lastError, VOIDED_REASON),
+              inArray(workItems.lastError, [...VOIDED_WORDS]),
               or(
                 sql`${payload("actorId")} = ${owner}`,
                 sql`${payload("ownerUserId")} = ${owner}`,
@@ -599,9 +608,9 @@ export async function readTaskStates(
     );
 
   const saidIn = new Map(lastSaid.map((said) => [said.id, said]));
-  /** When what each task waited on was ended with its person's account, the last if more than one. */
-  const voidedAt = new Map<TaskState, Date>();
-  for (const { channelId, threadId, askedAt, endedAt, begun } of voided) {
+  /** When what each task waited on was ended with its person's account, and what it says; the last of several. */
+  const voidedAt = new Map<TaskState, { at: Date; why: string }>();
+  for (const { channelId, threadId, askedAt, endedAt, begun, why } of voided) {
     const channel = channelId ?? channelOfThread.get(threadId);
     const entry = entryOfChannel(channel);
     if (!entry || !endedAt) continue;
@@ -617,7 +626,7 @@ export async function readTaskStates(
     const lastSaidAt = saidIn.get(channel ?? "")?.lastMessageAt;
     if (begun && lastSaidAt && lastSaidAt > askedAt) continue;
     const known = voidedAt.get(entry);
-    if (!known || endedAt > known) voidedAt.set(entry, endedAt);
+    if (!known || endedAt > known.at) voidedAt.set(entry, { at: endedAt, why });
   }
 
   const latestOutcome = new Map<string, (typeof turns)[number]>();
@@ -686,9 +695,13 @@ export async function readTaskStates(
       said.lastMessageAt > failedAt &&
       ![FAILED_LINE, STOPPED_LINE].some((end) => said.sourceId?.endsWith(end));
     const ended = voidedAt.get(entry);
-    if (ended && ended.getTime() > turn.outcomeAt * 1000 && !saidSince(ended)) {
-      entry.failure = plainFailure(VOIDED_REASON);
-      entry.failedAt = ended;
+    if (
+      ended &&
+      ended.at.getTime() > turn.outcomeAt * 1000 &&
+      !saidSince(ended.at)
+    ) {
+      entry.failure = plainFailure(ended.why);
+      entry.failedAt = ended.at;
       // The Bot's last words ask for what cannot be given any more.
       entry.next = null;
       continue;

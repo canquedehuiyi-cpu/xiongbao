@@ -2,8 +2,8 @@
  * What a void piece of work leaves behind, the same whoever finds it: the restore that ends what is still
  * waiting (`./void-waiting.ts`), or a worker that had taken it up while its person was out.
  */
-import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
-import type { ApprovalRecord } from "../approvals/types";
+import { and, desc, eq, gt, inArray, or, sql } from "drizzle-orm";
+import type { ApprovalAction, ApprovalRecord } from "../approvals/types";
 import { firingOfInitiator } from "../automations/initiator";
 import type { Database } from "../db/client";
 import {
@@ -28,6 +28,12 @@ import {
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 const now = sql`now()`;
+
+/** What a card or a run may say until what became of its action is known. */
+const SAID_LESS: readonly string[] = [
+  VOIDED_REASON,
+  VOIDED_ACTION_REASONS.unsure,
+];
 
 /**
  * One line in a group, from an employee whose answer is not coming, to whoever asked. Filed as the group's
@@ -79,21 +85,22 @@ export async function sayTurnsVoid(
 /**
  * What had stopped for the person's decision about an action, and was not gone on with: its run and its
  * card say what became of the action (`VOIDED_ACTION_REASONS`), so that they do not ask for it again. The
- * card of a followed one stays open and says why it is held, as every other (`voidCards`).
+ * card of a followed one stays open, and says it as why it is held; answered, for the restore that holds it
+ * (`voidCards`).
  *
  * Whoever closed them before this was known said less, only that they are void or that it is to be looked
  * at first: this says it instead.
  */
 export async function voidAfterAction(
-  tx: Pick<Database, "update">,
+  tx: Pick<Database, "select" | "update">,
   userId: string,
   approval: Pick<ApprovalRecord, "id" | "action">,
   reason: string,
-): Promise<void> {
+  saidLess: readonly string[] = SAID_LESS,
+): Promise<string | null> {
   const { continuation } = approval.action;
   const cardRef = continuation?.cardRef;
   const firingId = firingOfInitiator(continuation?.initiator);
-  const saidLess = [VOIDED_REASON, VOIDED_ACTION_REASONS.unsure];
   const ended = {
     status: "skipped" as const,
     error: reason,
@@ -116,7 +123,7 @@ export async function voidAfterAction(
             ? and(
                 eq(responsibilityRuns.id, cardRef),
                 eq(responsibilityRuns.status, "skipped"),
-                inArray(responsibilityRuns.error, saidLess),
+                inArray(responsibilityRuns.error, [...saidLess]),
               )
             : undefined,
         ),
@@ -138,7 +145,7 @@ export async function voidAfterAction(
             ? and(
                 eq(routineRuns.id, cardRef),
                 eq(routineRuns.status, "skipped"),
-                inArray(routineRuns.error, saidLess),
+                inArray(routineRuns.error, [...saidLess]),
               )
             : undefined,
         ),
@@ -162,28 +169,77 @@ export async function voidAfterAction(
             eq(automationFirings.status, "waiting"),
             and(
               eq(automationFirings.status, "skipped"),
-              inArray(automationFirings.error, saidLess),
+              inArray(automationFirings.error, [...saidLess]),
             ),
           ),
         ),
       );
-  await closeCardsVoid(
-    tx,
-    userId,
-    [
-      ...(continuation ? [continuation.runId] : []),
-      ...(cardRef ? [cardRef] : []),
-      ...(firingId ? [firingId] : []),
-    ],
-    reason,
-  );
+  const refs = [
+    ...(continuation ? [continuation.runId] : []),
+    ...(cardRef ? [cardRef] : []),
+    ...(firingId ? [firingId] : []),
+  ];
+  await closeCardsVoid(tx, userId, refs, reason, { saidLess });
   await closeCardsVoid(
     tx,
     userId,
     [...goals, ...firings].map(({ id }) => id),
     reason,
-    { waited: true },
+    { waited: true, saidLess },
   );
+  const followed = await followedCardOf(tx, userId, approval.action, refs);
+  if (followed)
+    await tx
+      .update(tasks)
+      .set({ lastError: reason, updatedAt: now })
+      .where(
+        and(
+          eq(tasks.tenantId, userId),
+          eq(tasks.id, followed),
+          inArray(tasks.lastError, [...saidLess]),
+        ),
+      );
+  return followed;
+}
+
+/**
+ * The followed card an action was for: the one its round or its turn names, or else the one its employee
+ * has in hand in that conversation. A round that stopped for a decision is no longer named on its card.
+ */
+async function followedCardOf(
+  database: Pick<Database, "select">,
+  userId: string,
+  { botId, threadId }: Pick<ApprovalAction, "botId" | "threadId">,
+  refs: readonly string[],
+): Promise<string | null> {
+  const named =
+    refs.length === 0
+      ? sql<boolean>`false`
+      : or(
+          inArray(tasks.activeRunRef, [...refs]),
+          inArray(tasks.runRef, [...refs]),
+        );
+  const [card] = await database
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(
+      and(
+        eq(tasks.tenantId, userId),
+        eq(tasks.tracked, true),
+        inArray(tasks.status, ["running", "needs_action"]),
+        or(
+          named,
+          and(eq(tasks.threadRef, threadId), eq(tasks.executorAgentId, botId)),
+        ),
+      ),
+    )
+    .orderBy(
+      desc(sql`coalesce(${named}, false)`),
+      desc(sql`coalesce(${tasks.acceptedAt}, ${tasks.createdAt})`),
+      desc(tasks.createdAt),
+    )
+    .limit(1);
+  return card?.id ?? null;
 }
 
 /**
@@ -195,7 +251,10 @@ export async function closeCardsVoid(
   userId: string,
   refs: readonly string[],
   reason: string,
-  { waited = false } = {},
+  {
+    waited = false,
+    saidLess = SAID_LESS,
+  }: { waited?: boolean; saidLess?: readonly string[] } = {},
 ): Promise<void> {
   if (refs.length === 0) return;
   await tx
@@ -219,10 +278,7 @@ export async function closeCardsVoid(
           ]),
           and(
             eq(tasks.status, "failed"),
-            inArray(tasks.lastError, [
-              VOIDED_REASON,
-              VOIDED_ACTION_REASONS.unsure,
-            ]),
+            inArray(tasks.lastError, [...saidLess]),
           ),
         ),
       ),

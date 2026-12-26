@@ -850,6 +850,7 @@ export function createApprovalResumeTick(deps: {
              * says what became of the action, so that they do not have it done twice. The conversation is
              * told as well, once they are back.
              */
+            let voidedAs: string | undefined;
             const endVoid = async (
               action: ApprovalAction,
               became: ActionBecame,
@@ -858,6 +859,7 @@ export function createApprovalResumeTick(deps: {
                 became === "not_done"
                   ? undefined
                   : VOIDED_ACTION_REASONS[became];
+              voidedAs = voided;
               // Before what waited is closed, which is how its card is found.
               if (voided)
                 await voidAfterAction(
@@ -970,6 +972,8 @@ export function createApprovalResumeTick(deps: {
                 kind: item.kind,
                 key: item.key,
                 owner: approvalOwner,
+                // The person's task reads here that nothing more comes of it (`tasks/state.ts`).
+                ...(voidedAs ? { reason: voidedAs } : {}),
               }))
             )
               throw new Error(

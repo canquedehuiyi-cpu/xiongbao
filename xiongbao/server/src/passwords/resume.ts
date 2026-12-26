@@ -1,6 +1,7 @@
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq, sql } from "drizzle-orm";
+import { workVoided } from "../agents/lifecycle";
 import { arrangedBy } from "../approvals/arranged-by";
 import {
   type ApprovalContinuation,
@@ -114,7 +115,9 @@ export function createWaitResumer(deps: {
           !(
             error instanceof AccountCutError ||
             (await stoppedInQueue(answer.ownerUserId))
-          )
+          ) ||
+          // Their whole account is disabled: what waited is void, and is closed so as they come back.
+          (await workVoided(answer.ownerUserId))
         )
           throw error;
         throw new AccountCutError(STARTED_TURN_CUT_REASONS.not_done);

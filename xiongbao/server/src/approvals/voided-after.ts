@@ -14,9 +14,25 @@ export function voidedReasonOf(
 }
 
 /**
- * The same by the request's id, for work that has gone on from it: the request is over by then, and only
- * the moment its action was begun still says that it was.
+ * The same of work that has gone on from it: the request is over by then, and only the moment its action
+ * was begun still says that it was.
  */
+export const voidedReasonSince = ({
+  consumedAt,
+  ...request
+}: Pick<
+  ApprovalRecord,
+  "action" | "status" | "decision" | "result" | "consumedAt"
+>): string =>
+  voidedReasonOf({
+    ...request,
+    status:
+      request.status === "completed" && consumedAt
+        ? "consumed"
+        : request.status,
+  });
+
+/** And by the request's id. */
 export async function voidedReasonAfter(
   database: Pick<Database, "select">,
   ownerUserId: string,
@@ -39,11 +55,5 @@ export async function voidedReasonAfter(
       ),
     )
     .limit(1);
-  if (!request) return VOIDED_REASON;
-  const { consumedAt, ...left } = request;
-  return voidedReasonOf({
-    ...left,
-    status:
-      left.status === "completed" && consumedAt ? "consumed" : left.status,
-  } as ApprovalRecord);
+  return request ? voidedReasonSince(request as ApprovalRecord) : VOIDED_REASON;
 }

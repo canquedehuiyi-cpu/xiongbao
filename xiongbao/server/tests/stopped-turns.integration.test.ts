@@ -851,7 +851,8 @@ test.each(AGENTS)(
     const turn = await halfWay(who, { agent });
     const key = await askedIn(turn);
     await suspended(turn);
-    await turn.ended;
+    // 说了一半的话不是结果：叫它起来的例行任务、长期目标都不能记成做完。
+    expect(await turn.ended).toStartWith("没做完");
     const over = { status: "failed" as const, on: null };
     expect(await settledAs(who, turn.runId, over)).toEqual(over);
     expect((await cardOf(turn)).lastError).toBe(VOIDED_REASON);

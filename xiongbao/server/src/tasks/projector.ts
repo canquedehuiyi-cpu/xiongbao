@@ -10,6 +10,7 @@ import type { QuotaService } from "../quota/limits";
 import { runAsTenant } from "../tenant/context";
 import { giveBackQuota } from "../tenant/void-records";
 import { VOIDED_ACTION_REASONS, VOIDED_REASON } from "../tenant/voided";
+import { withoutVoid } from "./account-cut";
 import { editedFiles } from "./diff-summary";
 import { staleUnattendedCards } from "./reclaim";
 
@@ -664,7 +665,7 @@ export function createTaskProjector(
                 ? {}
                 : {
                     // Done after all: disabled and let back while the turn was ending, it was void in between.
-                    lastError: sql`nullif(${tasks.lastError}, ${VOIDED_REASON})`,
+                    lastError: withoutVoid,
                   }),
             deliverableRef: input.stopped
               ? null

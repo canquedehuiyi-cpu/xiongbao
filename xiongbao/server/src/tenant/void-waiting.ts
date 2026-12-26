@@ -42,7 +42,11 @@ import {
 } from "drizzle-orm";
 import { ATTEMPTS } from "../approvals/lines";
 import type { ApprovalRecord } from "../approvals/types";
-import { voidedReasonAfter, voidedReasonOf } from "../approvals/voided-after";
+import {
+  voidedReasonAfter,
+  voidedReasonOf,
+  voidedReasonSince,
+} from "../approvals/voided-after";
 import { skipMissedTriggers } from "../automations/store";
 import type { Database } from "../db/client";
 import {
@@ -88,6 +92,7 @@ import { holdCards } from "../tasks/account-cut";
 import { TASK_RUNS } from "../tasks/state";
 import { flowRunEventWriter } from "../wakerflows/store";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
+import { WORK_CUT_REASON } from "../xiongbao-account/sign-in";
 import {
   cardOfTurn,
   closeCardsVoid,
@@ -98,7 +103,11 @@ import {
   voidAfterAction,
   voidGroupTurn,
 } from "./void-records";
-import { VOIDED_IN_GROUP, VOIDED_REASON } from "./voided";
+import {
+  VOIDED_ACTION_REASONS,
+  VOIDED_IN_GROUP,
+  VOIDED_REASON,
+} from "./voided";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
@@ -191,7 +200,7 @@ export async function voidWaitingWork(
     .orderBy(responsibilities.id)
     .for("update");
   // Before the queue rows and the turns they are looked up by.
-  await voidAfterActions(tx, userId);
+  const followed = await voidAfterActions(tx, userId);
   await voidGoalsAfterActions(tx, userId);
   await voidDecisions(tx, userId);
   const unstarted = await voidTurns(tx, userId);
@@ -205,8 +214,9 @@ export async function voidWaitingWork(
   await voidRuns(tx, userId);
   await voidGroupReplies(tx, userId, replies);
   await giveBackQuota(tx, userId, [...unstarted, ...goals, ...refs]);
-  // Last: the board says of every card what became of the work above.
-  await voidCards(tx, userId, stopped);
+  // Then the board, which says of every card what became of the work above.
+  await voidCards(tx, userId, stopped, followed);
+  await sayWhatWasDone(tx, userId);
   await asThePerson(tx, userId, () => voidWikiJobs(tx, userId));
 }
 
@@ -251,12 +261,12 @@ async function voidDeviceActions(
 /**
  * An action they allowed that was begun, and maybe done, with the employee yet to go on from it. What
  * waited on it says which, and its sweep, due now, says so in the conversation (`approvals/resume-sweep.ts`),
- * which it could not while they were out.
+ * which it could not while they were out. Answers what each followed card it was for is to say.
  */
 async function voidAfterActions(
   tx: Transaction,
   userId: string,
-): Promise<void> {
+): Promise<Map<string, string>> {
   const begun = await tx
     .select({
       id: approvalRequests.id,
@@ -287,13 +297,16 @@ async function voidAfterActions(
         ),
       ),
     );
+  const followed = new Map<string, string>();
   for (const request of begun as Pick<
     ApprovalRecord,
     "id" | "action" | "status" | "decision" | "result"
   >[]) {
     const reason = voidedReasonOf(request);
     if (reason === VOIDED_REASON) continue;
-    await voidAfterAction(tx, userId, request, reason);
+    const card = await voidAfterAction(tx, userId, request, reason);
+    if (card && followed.get(card) !== VOIDED_ACTION_REASONS.unsure)
+      followed.set(card, reason);
     await endGroupWaiting(tx, userId, request.id);
   }
   if (begun.length > 0)
@@ -310,6 +323,83 @@ async function voidAfterActions(
           isNull(workItems.finishedAt),
         ),
       );
+  return followed;
+}
+
+/**
+ * Work ended here that had more than one action to its name, or that an account cut had already told of its
+ * action and ended: what was done before it stopped is not to be asked for again either. Of several, the
+ * one nobody can be sure of is what the person has to look at first.
+ */
+async function sayWhatWasDone(tx: Transaction, userId: string): Promise<void> {
+  const snapshot = sql`${approvalRequests.action}->'continuation'`;
+  const names = sql`(${snapshot}->>'cardRef', ${snapshot}->>'runId')`;
+  const begun = await tx
+    .select({
+      id: approvalRequests.id,
+      action: approvalRequests.action,
+      status: approvalRequests.status,
+      decision: approvalRequests.decision,
+      result: approvalRequests.result,
+      consumedAt: approvalRequests.consumedAt,
+    })
+    .from(approvalRequests)
+    .where(
+      and(
+        eq(approvalRequests.ownerUserId, userId),
+        or(
+          isNotNull(approvalRequests.consumedAt),
+          eq(approvalRequests.decision, "handled"),
+        ),
+        or(
+          exists(
+            tx
+              .select({ one: sql`1` })
+              .from(tasks)
+              .where(
+                and(
+                  eq(tasks.tenantId, userId),
+                  eq(tasks.lastError, VOIDED_REASON),
+                  sql`${tasks.runRef} in ${names}`,
+                ),
+              ),
+          ),
+          exists(
+            tx
+              .select({ one: sql`1` })
+              .from(routineRuns)
+              .where(
+                and(
+                  eq(routineRuns.tenantId, userId),
+                  eq(routineRuns.error, VOIDED_REASON),
+                  sql`${routineRuns.id} in ${names}`,
+                ),
+              ),
+          ),
+          exists(
+            tx
+              .select({ one: sql`1` })
+              .from(responsibilityRuns)
+              .where(
+                and(
+                  eq(responsibilityRuns.tenantId, userId),
+                  eq(responsibilityRuns.error, VOIDED_REASON),
+                  sql`${responsibilityRuns.id} in ${names}`,
+                ),
+              ),
+          ),
+        ),
+      ),
+    );
+  const said = (begun as ApprovalRecord[]).map((request) => ({
+    request,
+    reason: voidedReasonSince(request),
+  }));
+  const { unsure, done } = VOIDED_ACTION_REASONS;
+  for (const reason of [unsure, done])
+    for (const one of said)
+      if (one.reason === reason)
+        await voidAfterAction(tx, userId, one.request, reason, [VOIDED_REASON]);
 }
 
 /**
@@ -520,7 +610,7 @@ async function voidTurns(tx: Transaction, userId: string): Promise<string[]> {
  * Runs of goals nobody had started: waiting for their turn, their conversation or their employee's
  * computer, with the card of the first try open. One that is under way says itself whether it had begun.
  * One that waits after a try that failed had, and so had one that goes on from what it stopped for
- * (`responsibilities/engine.ts`).
+ * (`responsibilities/engine.ts`). One that an account cut put aside while it waited had not either.
  */
 async function unstartedGoals(
   tx: Transaction,
@@ -532,7 +622,10 @@ async function unstartedGoals(
     .where(
       and(
         eq(responsibilityRuns.tenantId, userId),
-        eq(responsibilityRuns.status, "queued"),
+        or(
+          eq(responsibilityRuns.status, "queued"),
+          eq(responsibilityRuns.error, WORK_CUT_REASON),
+        ),
         isNull(responsibilityRuns.continuation),
         notExists(
           tx
@@ -1147,13 +1240,14 @@ async function voidGroupReplies(
  * The board. A card nobody follows ends with its run, and `waited` names the runs whose card reads as one
  * to look at although nothing came of them. One that is followed is only the person's to end:
  * it stays with its employee, who is not set to work on it again until the person says so
- * (`tasks/account-cut.ts`). A card posted for whoever is free is taken off offer, to be withdrawn or
+ * (`tasks/account-cut.ts`), and says what became of the action it stopped for, as `followed` has it. A card posted for whoever is free is taken off offer, to be withdrawn or
  * posted again.
  */
 async function voidCards(
   tx: Transaction,
   userId: string,
   waited: readonly string[],
+  followed: ReadonlyMap<string, string>,
 ): Promise<void> {
   const mine = eq(tasks.tenantId, userId);
   const open = and(mine, inArray(tasks.status, ["running", "needs_action"]));
@@ -1192,7 +1286,7 @@ async function voidCards(
         ),
       ),
     );
-  await holdCards(tx, userId, { reason: VOIDED_REASON });
+  await holdCards(tx, userId, { reason: VOIDED_REASON, reasons: followed });
   await tx
     .update(tasks)
     .set({ activeRunRef: null })
