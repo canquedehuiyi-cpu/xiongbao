@@ -407,8 +407,14 @@ await perform(async () => {
   await shot(fresh, "新人的首页");
   await fresh.waitForTimeout(35_000);
   same("什么都没点，空着 35 秒，模型一次都没被问", asked.map(brief), []);
-  // #175 去掉了引导页和首页上的绑定入口，绑定熊宝账号改在「设置 › 熊宝账号」。
-  await fresh.goto(`${SITE}/settings#xiongbao-account`);
+  // #175 去掉了引导页和首页上的绑定入口，绑定熊宝账号改在「我 › 设置 › 熊宝账号」。
+  await fresh.getByRole("button", { name: "我", exact: true }).click();
+  const settingsLink = fresh.locator('a[href="/settings"]:visible').first();
+  await settingsLink.waitFor({ timeout: 20_000 });
+  await settingsLink.click();
+  await fresh.waitForURL((url: URL) => url.pathname === "/settings", {
+    timeout: 20_000,
+  });
   const binding = fresh.locator("#xiongbao-account");
   await binding
     .getByText("绑定熊宝账号", { exact: true })
