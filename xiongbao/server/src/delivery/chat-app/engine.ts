@@ -13,6 +13,7 @@ import {
   type ApprovalVia,
   afterChinese,
   offersStandingRule,
+  refusalForPerson,
 } from "../../approvals/types";
 import { productName, shortName } from "../../brand";
 import type { ChannelStore } from "../../channels/routes";
@@ -922,7 +923,9 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
           return {
             toast: {
               type: "error",
-              content: `审批未能完成，请到${shortName()}网页端查看。`,
+              content:
+                refusalForPerson(error) ??
+                `审批未能完成，请到${shortName()}网页端查看。`,
             },
           };
         }

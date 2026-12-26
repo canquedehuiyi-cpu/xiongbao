@@ -1,4 +1,6 @@
 tests/account-argument.test.ts
+tests/account-closure.integration.test.ts
+tests/account-invitation.integration.test.ts
 tests/account-sign-in.integration.test.ts
 tests/acp-agent.test.ts
 tests/acp-cloud.test.ts
@@ -544,6 +546,7 @@ tests/knowledge-base.integration.test.ts
 tests/knowledge-tools.test.ts
 tests/learning-retrospect.test.ts
 tests/learning-sensitive.test.ts
+tests/legal-published.test.ts
 tests/light-model-routes.test.ts
 tests/light-model-store.integration.test.ts
 tests/light-model.test.ts
@@ -560,6 +563,7 @@ tests/mcp-result.test.ts
 tests/mcp-server-removal-every-person.integration.test.ts
 tests/media-group-computer.test.ts
 tests/media-tools.test.ts
+tests/membership-routes.test.ts
 tests/memory-default-source-tool.test.ts
 tests/memory-defaults.integration.test.ts
 tests/memory-embed.test.ts
@@ -849,6 +853,7 @@ tests/server-row-recorded-values.integration.test.ts
 tests/server-row-shape.integration.test.ts
 tests/server-shims.test.ts
 tests/server-side-tools.integration.test.ts
+tests/server-start-account.integration.test.ts
 tests/settings-instructions-routes.test.ts
 tests/setup-checklist-arcade.test.ts
 tests/setup-checklist-copy.test.ts
@@ -864,6 +869,7 @@ tests/shared-use-store.integration.test.ts
 tests/shared-use-unconfigured.test.ts
 tests/shared-use.test.ts
 tests/shipped-bot-instructions.test.ts
+tests/sign-up-closed.integration.test.ts
 tests/single-user-identity-store.integration.test.ts
 tests/single-user-identity.integration.test.ts
 tests/single-user.test.ts
@@ -894,6 +900,7 @@ tests/staffing-store.integration.test.ts
 tests/stall-guard.test.ts
 tests/starter-tour-routes.test.ts
 tests/step-hints.test.ts
+tests/stop-revoked-manual.integration.test.ts
 tests/stream-keep-alive.test.ts
 tests/stream-sign-out.test.ts
 tests/subagent-budget.test.ts

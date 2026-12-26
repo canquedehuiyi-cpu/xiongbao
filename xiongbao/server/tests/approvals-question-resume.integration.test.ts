@@ -12,10 +12,14 @@ import {
   type PersonQuestion,
   personQuestionSchema,
 } from "../src/approvals/questions";
+import { createApprovalService } from "../src/approvals/service";
+import type { ApprovalStore } from "../src/approvals/types";
 import type { ChannelStore } from "../src/channels/routes";
 import { createDatabase } from "../src/db/client";
 import { users } from "../src/db/schema/core";
 import { workItems } from "../src/db/schema/work";
+import { createLegalConsent } from "../src/legal/consent";
+import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
 import { responsibilityTools } from "../src/responsibilities/tools";
 import type {
   Responsibility,
@@ -128,6 +132,55 @@ test("the question's initiator survives being asked and answered", async () => {
     kind: "responsibility",
     id: responsibility.id,
   });
+});
+
+test("an answer from somebody who has yet to agree to the terms is refused and leaves the question open, to answer once they agree", async () => {
+  const key = randomUUID();
+  keys.push(key);
+  await asOwner(() =>
+    database.insert(workItems).values({
+      kind: "person.question",
+      key,
+      payload: question(),
+    }),
+  );
+  const service = createApprovalService({} as ApprovalStore, questions);
+  const isOpen = async () =>
+    (await asOwner(() => questions.list(owner))).some(({ id }) => id === key);
+  const answers = () =>
+    asOwner(() =>
+      database
+        .select({ payload: workItems.payload })
+        .from(workItems)
+        .where(
+          and(eq(workItems.kind, "person.response"), eq(workItems.key, key)),
+        ),
+    );
+  const legal = createLegalConsent(database, {
+    version: `question-${randomUUID()}`,
+    contentDigest: "digest",
+  });
+  configureConsentGate(legal);
+  try {
+    for (const inConversation of [false, true])
+      await expect(
+        asOwner(() =>
+          service.answerQuestion(owner, key, "Soba.", { inConversation }),
+        ),
+      ).rejects.toMatchObject({
+        name: "ApprovalRefusedError",
+        message: CONSENT_DUE_MESSAGE,
+      });
+    expect(await isOpen()).toBe(true);
+    expect(await answers()).toEqual([]);
+
+    await legal.accept(owner);
+    await asOwner(() => service.answerQuestion(owner, key, "Udon."));
+    expect(await isOpen()).toBe(false);
+    expect(await answers()).toMatchObject([{ payload: { response: "Udon." } }]);
+  } finally {
+    configureConsentGate(undefined);
+  }
 });
 
 test("an answer to a responsibility's question resumes it with its own tools, run and initiator", async () => {

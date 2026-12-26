@@ -124,6 +124,7 @@ const config = {
     baseUrl: APP,
     secret: "x".repeat(40),
     trustedOrigins: [APP],
+    signUp: "open",
     initialAdminEmails: ["boss@acme.test"],
     allowedEmailDomains: ["acme.test"],
   },

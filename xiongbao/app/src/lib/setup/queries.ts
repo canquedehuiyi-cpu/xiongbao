@@ -12,7 +12,7 @@ import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
  * their admin sets it up. The browser draws what it is given and never decides who may see a fix.
  * Nothing on it is a secret's value: a key is reported as there or not there.
  */
-export type SetupRowId = "model" | "computer" | "apps" | "chat";
+export type SetupRowId = "model" | "computer" | "apps" | "chat" | "legal";
 
 export type SetupFix =
   | {

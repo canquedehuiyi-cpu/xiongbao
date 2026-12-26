@@ -1,8 +1,15 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
+import {
+  BotPausedError,
+  checkRunningTurnsForTests,
+  configureBotLifecycle,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
 import { FOLLOW_UP_PREFIX, HEARTBEAT_PREFIX } from "../src/agents/light-model";
 import { AGENT_MODEL_TOKEN_TTL_MS } from "../src/agents/model-proxy/token";
+import { serverTurnAdmission } from "../src/agents/turn-admission";
 import { WAKE_UP_KIND } from "../src/agents/wake-up";
 import type { ActionBecame } from "../src/approvals/action-became";
 import { APPROVAL_ACCESS_REVOKED } from "../src/approvals/lines";
@@ -384,6 +391,35 @@ test("a phone signed in before a suspension is sent nothing until its notificati
 test("the moment of a return outlives everything handed out before it", () => {
   expect(LONGEST_PASS_MS).toBeGreaterThanOrEqual(AGENT_MODEL_TOKEN_TTL_MS);
   expect(LONGEST_PASS_MS).toBeGreaterThanOrEqual(MAX_SESSION_AGE_MS);
+});
+
+test("no turn starts for a banned person, and one already let through is stopped", async () => {
+  // Heartbeats, a Bot's own follow-ups, handoffs: every turn nobody typed passes this guard.
+  await seed();
+  configureBotLifecycle({
+    database,
+    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
+  });
+  const start = () =>
+    runAsTenant(tenant, () =>
+      serverTurnAdmission({
+        ownerUserId: tenant,
+        agentId: `agent-${suite}`,
+        threadId: `thread-${suite}`,
+      }),
+    );
+  try {
+    const running = await start();
+    await ban();
+    await expect(start()).rejects.toBeInstanceOf(BotPausedError);
+    await checkRunningTurnsForTests();
+    expect(running.aborted).toBe(true);
+    await liftBan();
+    expect((await start()).aborted).toBe(false);
+  } finally {
+    await liftBan();
+    resetBotLifecycleForTests();
+  }
 });
 
 test("an empty id is not a ban", async () => {

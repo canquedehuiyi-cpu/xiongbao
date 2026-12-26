@@ -68,6 +68,7 @@ const auth = createAuth(
       trustedOrigins: [],
       initialAdminEmails: [],
       allowedEmailDomains: [],
+      signUp: "open",
     },
     keyEncryptionKey: Buffer.alloc(32, 7).toString("base64"),
   } as unknown as DeploymentConfig,

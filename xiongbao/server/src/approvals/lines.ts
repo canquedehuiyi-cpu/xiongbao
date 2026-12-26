@@ -31,6 +31,8 @@ export const claimInLine = (kind: keyof typeof ATTEMPTS) => ({
   maxAttempts: ATTEMPTS[kind],
   oneAtATimeBy: ["threadId", "computer"],
   inLineWith: ATTEMPTS,
+  // What the person decided is kept, not used up by a refusal, while they have new terms to agree to.
+  keepUntilAgreed: true,
 });
 
 /**

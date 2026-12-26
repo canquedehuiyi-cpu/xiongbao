@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { computerWaits } from "../db/schema/computer-waits";
+import { consentGiven } from "../legal/gate";
 import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
 import type { ComputerSeat } from "./computer-key";
 import type { ComputerGateway } from "./gateway";
@@ -109,6 +110,8 @@ export function createComputerWaitStore(
           .where(
             and(
               sql`${computerWaits.createdAt} <= now() - (${graceMs} * interval '1 millisecond')`,
+              // Looking at a cloud computer starts it, so it waits for its person to agree to the terms.
+              consentGiven(computerWaits.tenantId),
               or(
                 eq(computerWaits.status, "waiting"),
                 and(

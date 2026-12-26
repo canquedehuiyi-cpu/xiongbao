@@ -19,6 +19,11 @@ import {
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import {
+  CONSENT_DUE_MESSAGE,
+  CONSENT_UNREAD_MESSAGE,
+  configureConsentGate,
+} from "../src/legal/gate";
+import {
   databaseTokenCallSink,
   type ModelTokenCallRow,
 } from "../src/models/token-metering";
@@ -315,6 +320,53 @@ describe("the model proxy against the real tables", () => {
     expect((await call({ tenantId: tenantA, agentId: ids.codex })).status).toBe(
       200,
     );
+  });
+
+  test("a hirer who has yet to agree to the terms in force: the pass already out buys no model until they do", async () => {
+    const claims = { tenantId: tenantA, agentId: ids.codex };
+    const before = seen.length;
+    let agreed = false;
+    configureConsentGate({
+      version: `amp-${marker}`,
+      contentDigest: "",
+      due: async (id) => id === tenantA && !agreed,
+    });
+    try {
+      for (const wire of ["responses", "messages"] as const) {
+        const response = await call(claims, wire);
+        expect(response.ok).toBe(false);
+        expect(JSON.stringify(await response.json())).toContain(
+          CONSENT_DUE_MESSAGE,
+        );
+      }
+      expect(seen.length).toBe(before);
+
+      // Not knowing is not a yes, though an allowance that can't be read lets a call through.
+      configureConsentGate({
+        version: `amp-${marker}`,
+        contentDigest: "",
+        due: async () => {
+          throw new Error("the database is away");
+        },
+      });
+      const unread = await call(claims);
+      expect(unread.ok).toBe(false);
+      expect(JSON.stringify(await unread.json())).toContain(
+        CONSENT_UNREAD_MESSAGE,
+      );
+      expect(seen.length).toBe(before);
+
+      configureConsentGate({
+        version: `amp-${marker}`,
+        contentDigest: "",
+        due: async (id) => id === tenantA && !agreed,
+      });
+      agreed = true;
+      expect((await call(claims)).status).toBe(200);
+      expect(seen.length).toBe(before + 1);
+    } finally {
+      configureConsentGate(undefined);
+    }
   });
 
   test("a model whose key was withdrawn is refused with a sentence, not forwarded", async () => {

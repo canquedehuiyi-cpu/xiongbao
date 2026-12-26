@@ -5,6 +5,7 @@ import type { Database } from "../db/client";
 import {
   enterpriseSettings,
   revokedAccess,
+  scimUsers,
   users,
   xiongbaoAccountLinks,
 } from "../db/schema";
@@ -22,9 +23,10 @@ import { isAccountEmail } from "./identity";
  *
  * 切换以后原来的登录全关，没绑好熊宝账号的人就再也进不来，他的定时任务却还会跑，没有人管得了。所以有一个这样的
  * 人就不切换：原来的登录照旧开着，日志里写明卡在哪里。查过一次、真的切换了，就记在 `enterprise_settings`，之后
- * 重启不再问 AIGC：那时有人注销是平常事，不能因此又把原来的登录打开。但每次都看有没有没绑的人：切换着的时候注册
- * 不了，有就是中途退回过旧版或关过这个功能，那期间用邮箱注册的，这时不算切换过，要重新查。关掉这个设置，或者整个
- * 不配熊宝账号，重启就是退回，记录跟着清掉。
+ * 重启不再问 AIGC：那时有人注销是平常事，不能因此又把原来的登录打开。但每次都看有没有没绑的人在切换以后注册过、
+ * 或者用原来的登录进来过：切换着的时候两样都做不到，有就是中途退回过旧版或关过这个功能，这时不算切换过，要重新查。
+ * 别的没绑的人是切换以后管理员恢复的，或者公司目录开通的：他们从没进来过，不能为了他们把所有人原来的登录放开，
+ * 只在日志里点名（`shutOut`）。关掉这个设置，或者整个不配熊宝账号，重启就是退回，记录跟着清掉。
  */
 export const ACCOUNT_ONLY_SETTING = "xiongbao_account_only";
 const AT_ONCE = 10;
@@ -57,6 +59,11 @@ async function affectedPeople({
         userId: users.id,
         email: users.email,
         accountId: xiongbaoAccountLinks.accountId,
+        createdAt: users.createdAt,
+        lastSignedInAt: users.lastSignedInAt,
+        fromDirectory: sql<boolean>`exists (
+          select 1 from ${scimUsers} where ${scimUsers.userId} = ${users.id}
+        )`,
       })
       .from(users)
       .leftJoin(xiongbaoAccountLinks, eq(xiongbaoAccountLinks.userId, users.id))
@@ -74,9 +81,28 @@ async function affectedPeople({
   );
 }
 
-const unlinkedOf = (
-  people: Awaited<ReturnType<typeof affectedPeople>>,
-): AccountOnlyBlocker[] =>
+type Affected = Awaited<ReturnType<typeof affectedPeople>>[number];
+
+/** 切换以后，这个人靠原来的登录来过没有。 */
+const cameInSince = (person: Affected, switchedAt: Date) =>
+  (person.lastSignedInAt !== null && person.lastSignedInAt > switchedAt) ||
+  (person.createdAt > switchedAt && !person.fromDirectory);
+
+/** 上一次切换是什么时候；没有切换过，或者记录看不懂，就没有。 */
+async function switchedSince(database: Database): Promise<Date | undefined> {
+  const [row] = await asPlatform(() =>
+    database
+      .select({ value: enterpriseSettings.value })
+      .from(enterpriseSettings)
+      .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING)),
+  );
+  const at = new Date(
+    String((row?.value as { switchedAt?: unknown } | undefined)?.switchedAt),
+  );
+  return Number.isNaN(at.getTime()) ? undefined : at;
+}
+
+const unlinkedOf = (people: Affected[]): AccountOnlyBlocker[] =>
   people
     .filter(({ accountId }) => !accountId)
     .map(({ userId }) => ({ userId, reason: "unlinked" }));
@@ -186,7 +212,12 @@ export async function forgetAccountOnly(
 export async function settleAccountOnly(
   deps: Deps,
   requested: boolean,
-): Promise<{ only: boolean; blockers: AccountOnlyBlocker[] }> {
+): Promise<{
+  only: boolean;
+  blockers: AccountOnlyBlocker[];
+  /** 切换着，却没绑、也进不来的人。 */
+  shutOut?: string[];
+}> {
   const { database } = deps;
   const admins = [...deps.initialAdminEmails];
   if (!requested) {
@@ -194,13 +225,19 @@ export async function settleAccountOnly(
     return { only: false, blockers: [] };
   }
   // 有没绑的人就一定不切换，不用再等 AIGC 答别的人。
-  const unlinked = unlinkedOf(await affectedPeople(deps));
+  const switchedAt = await switchedSince(database);
+  const affected = await affectedPeople(deps);
+  const unlinked = unlinkedOf(
+    switchedAt
+      ? affected.filter((person) => cameInSince(person, switchedAt))
+      : affected,
+  );
   if (unlinked.length > 0) {
     await forgetAccountOnly(database, deps.initialAdminEmails);
     return { only: false, blockers: unlinked };
   }
   const switched = await readSwitched(database);
-  if (switched) {
+  if (switched && switchedAt) {
     // 停着的时候才加进应急名单的人，这次启动起就进得来了：停用前发出去的先作废。
     const before = switched.admins ?? admins;
     const back = (await boundAndDisabled(database)).filter(
@@ -216,7 +253,12 @@ export async function settleAccountOnly(
           .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING));
       }),
     );
-    return { only: true, blockers: [] };
+    const shutOut = unlinkedOf(affected).map(({ userId }) => userId);
+    return {
+      only: true,
+      blockers: [],
+      ...(shutOut.length > 0 ? { shutOut } : {}),
+    };
   }
   const blockers = await accountOnlyBlockers(deps);
   if (blockers.length > 0) return { only: false, blockers };

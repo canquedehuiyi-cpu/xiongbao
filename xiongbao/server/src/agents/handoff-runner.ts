@@ -32,7 +32,7 @@ import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import { isEndpointRefusal } from "./endpoint";
 import { HANDOFF_KIND } from "./handoff";
 import { ThreadBusyError } from "./handoff-delivery";
-import { BOT_PAUSED_REASON, isBotPaused } from "./lifecycle";
+import { botPauseReason } from "./lifecycle";
 
 /** What a hop carries, as `handoff.ts` wrote it. */
 export type HandoffWork = {
@@ -414,6 +414,7 @@ export function createHandoffRunner(options: {
         owner,
         leaseMs,
         limit,
+        keepUntilAgreed: true,
         /*
          * The same ceiling the notice below is gated on, because two different ceilings is two
          * different ideas of when a hop is over.
@@ -516,9 +517,10 @@ export function createHandoffRunner(options: {
           const deliverHop = async () => {
             // A hop to a Bot its person paused is dropped, not delivered, and recorded as such. See
             // agents/lifecycle.ts.
-            if (await isBotPaused(work.actorId, work.toBotId)) {
+            const paused = await botPauseReason(work.actorId, work.toBotId);
+            if (paused) {
               ours.delete(item.key);
-              await notDelivered(report, work, item, BOT_PAUSED_REASON);
+              await notDelivered(report, work, item, paused);
               return;
             }
             // Queued before the person's 熊宝 account was cut: it starts nothing, now or later.

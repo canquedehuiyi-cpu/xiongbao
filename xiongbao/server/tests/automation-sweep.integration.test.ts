@@ -19,6 +19,8 @@ import {
   minuteKey,
   offerDueAutomations,
 } from "../src/automations/sweep";
+import { createWakerAutomationExecutor } from "../src/automations/waker-executor";
+import type { AgentChannel } from "../src/channels/routes";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
@@ -27,6 +29,8 @@ import {
   automationTriggers,
   workItems,
 } from "../src/db/schema";
+import { createLegalConsent } from "../src/legal/consent";
+import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
 import { nextOccurrence } from "../src/routines/schedule";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
 import { createWorkQueue } from "../src/work/queue";
@@ -434,6 +438,64 @@ describe("dispatching firings (AUT1, AUT4)", () => {
       ),
     ).toEqual({ status: "stopped", reason: "disabled" });
     expect(executed).toHaveLength(1);
+  });
+
+  test("a firing while its owner has yet to agree to the terms is recorded as skipped and is not one of the allowed runs", async () => {
+    const consent = createLegalConsent(database, {
+      version: `sweep-${randomUUID()}`,
+      contentDigest: "test",
+    });
+    const automation = await createFor(tenantA, wakerA, { maxRuns: 1 });
+    const trigger = await addTrigger(tenantA, automation.id, DAILY);
+    let turns = 0;
+    const waker = createWakerAutomationExecutor({
+      store,
+      channels: {
+        forAutomation: async () =>
+          ({ id: "consent", threadId: "consent" }) as AgentChannel,
+        recordActivity: async () => {},
+      },
+      actorFor: async (id) => ({ id, role: "user" }),
+      runTurn: async () => {
+        turns += 1;
+        return { replyText: "巡检完成。" };
+      },
+      isBotPaused: async () => false,
+    });
+    const fireAt = async (due: Date) => {
+      await makeDue(tenantA, trigger.id, due);
+      await offerDueAutomations(options());
+      return await dispatchClaimedAutomations(
+        options({ executors: { waker: (firing) => waker.run(firing) } }),
+      );
+    };
+    const due = recentMinute();
+
+    configureConsentGate(consent);
+    try {
+      await fireAt(new Date(due.getTime() - MINUTE));
+      expect(turns).toBe(0);
+      expect(await firingsOf(tenantA, automation.id)).toMatchObject([
+        { status: "skipped", error: CONSENT_DUE_MESSAGE },
+      ]);
+      expect(await rawAutomation(tenantA, automation.id)).toMatchObject({
+        runCount: 0,
+        enabled: true,
+      });
+
+      await consent.accept(tenantA);
+      await fireAt(due);
+      expect(turns).toBe(1);
+      expect(
+        (await firingsOf(tenantA, automation.id)).map((row) => row.status),
+      ).toContain("succeeded");
+      expect(await rawAutomation(tenantA, automation.id)).toMatchObject({
+        runCount: 1,
+        enabled: false,
+      });
+    } finally {
+      configureConsentGate(undefined);
+    }
   });
 
   test("an end date that passed between the offer and the firing stops it before anything runs", async () => {

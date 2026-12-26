@@ -10,6 +10,7 @@ import {
   localSkillCandidates,
   skills,
 } from "../db/schema";
+import { consentDue } from "../legal/gate";
 import { THREAD_PREFIX } from "../phone-tasks/turn-scope";
 import { QuotaExceeded } from "../quota/limits";
 import { accessLost } from "../tenant/access";
@@ -133,6 +134,8 @@ export function createLocalLearningEngine(deps: LocalLearningEngineDeps) {
     // 访问权限被收回的人（spec J5）：对话不读，记录也不留。恢复后到下一次再学。
     if (await accessLost(database, tenantId, since))
       return { outcome: "skipped", reason: null };
+    // 还没同意协议的人也一样：学习要调模型，同意以后到下一次再学。
+    if (await consentDue(tenantId)) return { outcome: "skipped", reason: null };
     const runId = randomUUID();
     try {
       await database

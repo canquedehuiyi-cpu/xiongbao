@@ -57,6 +57,7 @@ export type HeartbeatSkip =
   | "off_person"
   | "paused"
   | "off_admin"
+  | "consent_due"
   | "quota"
   | "capped"
   | "unreachable"

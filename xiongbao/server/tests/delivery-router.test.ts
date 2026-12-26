@@ -5,8 +5,10 @@ import {
   type DeliveryInbox,
   type DeliveryOutbox,
   DeliveryProviderError,
+  DeliveryRefusedError,
   type PushDevice,
 } from "../src/delivery/types";
+import { CONSENT_DUE_MESSAGE } from "../src/legal/gate";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
 import {
   configureQueuedSignIn,
@@ -379,6 +381,46 @@ test("paired chat turn runs inline, is recorded once, and keeps its own approval
     }),
   ).toEqual({ kind: "unbound" });
   expect(f.calls).toHaveLength(1);
+});
+test("an SMS whose turn is refused is answered with the reason; any other failure sends nothing", async () => {
+  const sweepWith = async (error: Error) => {
+    const f = fixture({ transport: "sms" });
+    f.inbox.source = "sms";
+    const router = createDeliveryRouter({
+      store: routerStore(f.store),
+      queue: f.queue,
+      owner: "w",
+      authoriseScope: async () => true,
+      scopeFor: async () => null,
+      runTurn: async () => {
+        throw error;
+      },
+      providers: {},
+    });
+    await expect(router.sweep("delivery.inbound")).rejects.toBe(error);
+    return f;
+  };
+
+  const refused = await sweepWith(
+    new DeliveryRefusedError(CONSENT_DUE_MESSAGE),
+  );
+  expect(refused.statuses.at(-1)).toMatchObject({
+    state: "failed",
+    error: CONSENT_DUE_MESSAGE,
+  });
+  expect(refused.offered).toEqual([
+    expect.objectContaining({
+      ...scope,
+      transport: "sms",
+      bindingId: "binding",
+      kind: "reply",
+      text: CONSENT_DUE_MESSAGE,
+    }),
+  ]);
+
+  const broken = await sweepWith(new Error("socket hang up"));
+  expect(broken.statuses.at(-1)).toMatchObject({ state: "failed" });
+  expect(broken.offered).toEqual([]);
 });
 test("a suspended governed turn reports its pending approval", async () => {
   const f = fixture();

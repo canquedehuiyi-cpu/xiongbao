@@ -5,7 +5,7 @@ import { scim } from "@better-auth/scim";
 import { sso } from "@better-auth/sso";
 import { LEGACY_NATIVE_APP_SCHEME } from "@xiongbao/shared/legacy-names";
 import { betterAuth } from "better-auth";
-import { APIError } from "better-auth/api";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { genericOAuth, okta } from "better-auth/plugins";
 import { and, eq, sql } from "drizzle-orm";
 import { createEnterpriseStore } from "../admin/settings-store";
@@ -28,12 +28,15 @@ import {
   users,
   verifications,
 } from "../db/schema";
+import type { LegalConsent } from "../legal/consent";
+import { CLOSED_ACCOUNT_MESSAGE, closedBySelf } from "../people/self-closure";
 import { provisionTenant } from "../tenant/provisioning";
 import {
   carryDesktopSignIn,
   desktopSignIn,
 } from "../xiongbao-account/desktop-sign-in";
 import {
+  ACCOUNT_ONLY_CODE,
   ACCOUNT_ONLY_MESSAGE,
   ACCOUNT_RESERVED_MESSAGE,
   isAccountEmail,
@@ -47,8 +50,16 @@ import {
 import { markSession } from "../xiongbao-account/sign-in";
 import { DOMAIN_REFUSAL_MESSAGE, emailDomainAllowed } from "./email-domain";
 import { encryptSsoConfig } from "./encrypt-sso-config";
-import { applyConfiguredAdmin, isConfiguredAdmin, seedRole } from "./roles";
+import { createInvitationStore, type InvitationGrant } from "./invitations";
+import {
+  applyConfiguredAdmin,
+  isConfiguredAdmin,
+  seedRole,
+  setRole,
+} from "./roles";
 import { recordProvisioned, scimOptions } from "./scim";
+import { SIGN_UP_CLOSED_CODE, SIGN_UP_CLOSED_MESSAGE } from "./sign-up-closed";
+import { createSignUpGate, type SignUpArrival } from "./sign-up-gate";
 
 /** Answered when a provider sign-in would join an unverified password account with the same address. */
 export const LINK_REFUSAL_MESSAGE =
@@ -60,6 +71,8 @@ export const LINK_REFUSAL_MESSAGE =
  * the phone. Such a build is installed on somebody's phone and cannot be changed from here, so its
  * sign-in return stays accepted for good rather than until a release (shared/legacy-names.ts).
  */
+/** How long one uninvited 熊宝 account stays quiet in the audit after a row about it. */
+const REFUSAL_AGAIN_MS = 3_600_000;
 const NATIVE_APP_ORIGINS = ["xiongbao://", LEGACY_NATIVE_APP_SCHEME];
 
 export const SSO_REQUIRED_MESSAGE =
@@ -70,7 +83,9 @@ export const SSO_REQUIRED_MESSAGE =
  *
  * Better Auth's `validateUserInfo` is told how the identity arrived (`oauth` for Google, Microsoft
  * and Okta-by-OAuth; `sso-oidc` / `sso-saml` for a registered enterprise provider; `scim` for a
- * directory). While `sso_required` is on, only the last three are admitted.
+ * directory). While `sso_required` is on, only the last three are admitted. Where only 熊宝 accounts
+ * may sign in (`accountOnly`), a company's own provider is one more way in that is closed; a directory
+ * only keeps the list of people and signs nobody in.
  *
  * BREAK-GLASS: an address in INITIAL_ADMIN_EMAILS may still sign in another way, so a broken or
  * misconfigured identity provider cannot lock every administrator out. Each such sign-in is written
@@ -79,18 +94,16 @@ export const SSO_REQUIRED_MESSAGE =
 export async function decideSignInMethod(input: {
   method: string;
   email: string | undefined;
+  accountOnly: boolean;
   ssoRequired: () => Promise<boolean>;
   initialAdminEmails: readonly string[];
 }): Promise<"allow" | "break_glass" | "refuse"> {
-  if (["sso-oidc", "sso-saml", "scim", ACCOUNT_METHOD].includes(input.method))
-    return "allow";
-  let required: boolean;
-  try {
-    required = await input.ssoRequired();
-  } catch {
-    required = true;
+  if (["scim", ACCOUNT_METHOD].includes(input.method)) return "allow";
+  if (!input.accountOnly) {
+    if (["sso-oidc", "sso-saml"].includes(input.method)) return "allow";
+    const required = await input.ssoRequired().catch(() => true);
+    if (!required) return "allow";
   }
-  if (!required) return "allow";
   if (input.email && isConfiguredAdmin(input.email, input.initialAdminEmails)) {
     return "break_glass";
   }
@@ -128,6 +141,21 @@ async function record(
       }),
     );
   }
+}
+
+/** A password sign-up as the request typed it: an address nobody verified, and perhaps a code. */
+function passwordArrival(body: unknown): SignUpArrival {
+  const { email, invitation } = (body ?? {}) as {
+    email?: unknown;
+    invitation?: unknown;
+  };
+  return {
+    method: "email-password",
+    email: typeof email === "string" ? email : undefined,
+    emailVerified: false,
+    invitationCode:
+      typeof invitation === "string" && invitation ? invitation : undefined,
+  };
 }
 
 export async function stampSignIn(
@@ -230,6 +258,12 @@ export function createAuth(
      * as it always has been.
      */
     vouchesForMicrosoftToken?: (token: string) => boolean;
+    /**
+     * The terms and the privacy policy this deployment has published, when it has: a password
+     * sign-up then has to say which version it agrees to, and the agreement is kept. Absent, there is
+     * nothing to agree to.
+     */
+    legal?: LegalConsent;
   } = {},
 ) {
   const authConfig = config.auth;
@@ -255,10 +289,10 @@ export function createAuth(
   };
   const scimPluginOptions = scimOptions(scimDeps);
   const enterpriseStore = createEnterpriseStore(database);
-  /** 只留熊宝账号登录时，别的登录方式和「必须走 SSO」一样挡住，管理员应急登录也一样放行并留痕。 */
+  /** 只留熊宝账号登录时，别的登录方式全挡住，公司的单点登录也是；管理员应急登录照样放行并留痕。 */
   const accountOnly = config.xiongbaoAccount?.only === true;
-  const otherWaysClosed = async () =>
-    accountOnly || (await enterpriseStore.settings()).ssoRequired;
+  const ssoRequired = async () =>
+    (await enterpriseStore.settings()).ssoRequired;
   const closedMessage = accountOnly
     ? ACCOUNT_ONLY_MESSAGE
     : SSO_REQUIRED_MESSAGE;
@@ -299,7 +333,8 @@ export function createAuth(
     const verdict = await decideSignInMethod({
       method: "password",
       email,
-      ssoRequired: otherWaysClosed,
+      accountOnly,
+      ssoRequired,
       initialAdminEmails: authConfig.initialAdminEmails,
     });
     if (verdict === "allow") return;
@@ -405,7 +440,86 @@ export function createAuth(
       ? ["microsoft"]
       : [];
 
+  const invitations = createInvitationStore(database);
+  const signUpGate = createSignUpGate({
+    mode: authConfig.signUp,
+    initialAdminEmails: authConfig.initialAdminEmails,
+    allowedEmailDomains: authConfig.allowedEmailDomains,
+    directoryProviders: [...addressVouchingProviders, "okta"],
+    vouchingProviders: addressVouchingProviders,
+    invitations,
+  });
+  /**
+   * The invitation an account being created came in on, from the check before it exists to the hook
+   * after. Keyed on the endpoint context, which is one object from one to the other.
+   */
+  const arrivingOn = new WeakMap<
+    object,
+    { invitation: InvitationGrant; arrival: SignUpArrival }
+  >();
+
+  /**
+   * When a 熊宝 account nobody invited was last recorded as refused. The phone service asks again on every
+   * call it makes for that account, and one row an hour says as much as a hundred would.
+   */
+  const refusedAccounts = new Map<string, number>();
+  const refusedLately = ({ method, email }: SignUpArrival): boolean => {
+    if (method !== ACCOUNT_METHOD || !email) return false;
+    const last = refusedAccounts.get(email) ?? 0;
+    if (Date.now() - last < REFUSAL_AGAIN_MS) return true;
+    if (refusedAccounts.size >= 10_000) refusedAccounts.clear();
+    refusedAccounts.set(email, Date.now());
+    return false;
+  };
+
+  /** The one refusal for a sign-up nobody let in, said the same whether or not the address has an account. */
+  const recordSignUpRefusal = async (arrival: SignUpArrival) => {
+    if (refusedLately(arrival)) return;
+    await record(auditStore, {
+      eventType: "session.refused",
+      targetType: "person",
+      payload: {
+        // Typed by anybody, before anything has checked it: a row nobody can delete holds no more of it
+        // than an address can be long.
+        email:
+          arrival.email && arrival.email.length <= 254
+            ? arrival.email
+            : undefined,
+        provider: arrival.providerId ?? arrival.method,
+        reason:
+          "public sign-up is closed, and this address was not invited or arrived without its invitation",
+      },
+    });
+  };
+
   return betterAuth({
+    hooks: {
+      /*
+       * A password sign-up is answered before Better Auth looks the address up. Its own answer to a
+       * taken address differs from its answer to a free one, so refused only at creation, a closed
+       * sign-up would still tell anybody which addresses have accounts here.
+       */
+      before: createAuthMiddleware(async (context) => {
+        if (context.path !== "/sign-up/email") return;
+        const arrival = passwordArrival(context.body);
+        if (!(await signUpGate.admit(arrival)).allowed) {
+          await recordSignUpRefusal(arrival);
+          throw new APIError("FORBIDDEN", {
+            code: SIGN_UP_CLOSED_CODE,
+            message: SIGN_UP_CLOSED_MESSAGE,
+          });
+        }
+        const refusal = options.legal?.refusalOf(
+          (context.body as { legalVersion?: unknown } | undefined)
+            ?.legalVersion,
+        );
+        if (refusal)
+          throw new APIError("BAD_REQUEST", {
+            code: "legal_consent_required",
+            message: refusal,
+          });
+      }),
+    },
     user: {
       additionalFields: {
         preferences: {
@@ -424,11 +538,38 @@ export function createAuth(
           input: false,
         },
       },
-      validateUserInfo: async ({ user, source }) => {
+      validateUserInfo: async ({ user, source }, context) => {
+        if (source.action === "create-user") {
+          arrivingOn.delete(context);
+          const arrival: SignUpArrival =
+            source.method === "email-password"
+              ? passwordArrival(context.body)
+              : {
+                  method: source.method,
+                  providerId: source.oauth?.providerId,
+                  email:
+                    typeof user.email === "string" ? user.email : undefined,
+                  emailVerified: user.emailVerified === true,
+                };
+          const admitted = await signUpGate.admit(arrival);
+          if (!admitted.allowed) {
+            await recordSignUpRefusal(arrival);
+            return {
+              error: SIGN_UP_CLOSED_CODE,
+              errorDescription: SIGN_UP_CLOSED_MESSAGE,
+            };
+          }
+          if (admitted.invitation)
+            arrivingOn.set(context, {
+              invitation: admitted.invitation,
+              arrival,
+            });
+        }
         const verdict = await decideSignInMethod({
           method: source.method,
           email: typeof user.email === "string" ? user.email : undefined,
-          ssoRequired: otherWaysClosed,
+          accountOnly,
+          ssoRequired,
           initialAdminEmails: authConfig.initialAdminEmails,
         });
         if (verdict === "allow") return;
@@ -456,7 +597,7 @@ export function createAuth(
           },
         });
         return {
-          error: "sso_required",
+          error: accountOnly ? ACCOUNT_ONLY_CODE : "sso_required",
           errorDescription: closedMessage,
         };
       },
@@ -513,8 +654,9 @@ export function createAuth(
     /*
      * Email and password, on top of whatever providers this deployment has.
      *
-     * This product's own front door (ticket 004): a self-serve tenant arrives with nothing but an address
-     * and a password, and the `user.create` hook below gives them a Free subscription and a 分身 the
+     * This product's own front door (ticket 004): a person arrives with nothing but an address and a
+     * password — and, unless SIGNUP_MODE is `open`, an invitation (`sign-up-gate.ts`, asked in the
+     * hook above) — and the `user.create` hook below gives them a Free subscription and a 分身 the
      * same way an OAuth arrival does. This path came late, which is why everything
      * here assumes a provider vouched for the address first — see the SSO-required refusal inside the
      * create hook, which is what keeps `ssoRequired` a wall rather than a suggestion once this is on.
@@ -665,6 +807,22 @@ export function createAuth(
                 message: `Your access to ${englishName()} has been removed.`,
               });
             }
+            // Last, with nothing left that could refuse: from here the invitation is used.
+            const arriving = context ? arrivingOn.get(context) : undefined;
+            if (
+              context &&
+              arriving &&
+              !(await invitations.claim(arriving.invitation.id))
+            ) {
+              arrivingOn.delete(context);
+              if (!signUpGate.admitsUninvited(arriving.arrival)) {
+                await recordSignUpRefusal(arriving.arrival);
+                throw new APIError("FORBIDDEN", {
+                  code: SIGN_UP_CLOSED_CODE,
+                  message: SIGN_UP_CLOSED_MESSAGE,
+                });
+              }
+            }
             return { data: user };
           },
           after: async (user, context) => {
@@ -683,6 +841,32 @@ export function createAuth(
             );
             // Every arrival path gets its tenant: a Free subscription and its 分身.
             await provisionTenant(database, user, { withStaffing: true });
+            const invitation = context
+              ? arrivingOn.get(context)?.invitation
+              : undefined;
+            if (invitation) {
+              const { role } = invitation;
+              await invitations.accept(invitation.id, user.id);
+              // Only the server's own shell writes an administrator invitation (`grant-admin.ts`).
+              if (role === "admin") await setRole(database, user.id, "admin");
+              await record(
+                auditStore,
+                {
+                  eventType: "person.invitation_accepted",
+                  targetType: "person",
+                  targetId: user.id,
+                  actorUserId: user.id,
+                  payload: {
+                    email: user.email,
+                    invitationId: invitation.id,
+                    role,
+                  },
+                },
+                user.id,
+              );
+            }
+            // Checked before the account existed, by the hook at the top.
+            if (isPasswordPath(context)) await options.legal?.accept(user.id);
             if (context?.path?.startsWith("/scim")) {
               await recordProvisioned(scimDeps, user);
             }
@@ -726,6 +910,8 @@ export function createAuth(
               });
             }
             if (user && (await isRevoked?.(user.email))) {
+              // Whoever closed their own account is told so: nobody removed them.
+              const closed = await closedBySelf(database, user.email);
               await record(
                 auditStore,
                 {
@@ -735,13 +921,17 @@ export function createAuth(
                   actorUserId: session.userId,
                   payload: {
                     email: user.email,
-                    reason: "access removed by an administrator",
+                    reason: closed
+                      ? "the person closed this account"
+                      : "access removed by an administrator",
                   },
                 },
                 session.userId,
               );
               throw new APIError("FORBIDDEN", {
-                message: `Your access to ${englishName()} has been removed.`,
+                message: closed
+                  ? CLOSED_ACCOUNT_MESSAGE
+                  : `Your access to ${englishName()} has been removed.`,
               });
             }
             /*

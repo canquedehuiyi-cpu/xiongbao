@@ -15,6 +15,7 @@ import {
   PageShell,
 } from "@/components/layout/page-shell";
 import { StaggerItem } from "@/components/layout/stagger";
+import { InvitationsSection } from "@/components/people/invitations-section";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -78,6 +79,8 @@ function describe(person: Person): string {
         ? "熊宝账号已停用，在那边启用后才能进来"
         : "公司目录里已停用，在目录里启用后才能进来"
     } · ${providers || "无登录方式"} · ${when}`;
+  if (person.closedBySelf)
+    return `本人已注销 · ${providers || "无登录方式"} · ${when}`;
   if (person.revoked)
     return `已移除访问 · ${providers || "无登录方式"} · ${when}`;
   if (person.configuredAdmin) {
@@ -116,6 +119,7 @@ function PeoplePage() {
       description="所有登录过的人。管理员能打开团队管理，其他人只和员工对话。"
       title="成员"
     >
+      <InvitationsSection />
       <PageSection
         description="列在 INITIAL_ADMIN_EMAILS 里的地址无论这里怎么显示都是管理员，所以不能在这里修改。"
         title="有哪些人"

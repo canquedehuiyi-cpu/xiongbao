@@ -2,6 +2,11 @@ import { and, eq, type SQL } from "drizzle-orm";
 import type { Context, MiddlewareHandler } from "hono";
 import type { Database } from "../db/client";
 import { userRoles } from "../db/schema";
+import {
+  CONSENT_DUE_CODE,
+  CONSENT_DUE_MESSAGE,
+  consentDue,
+} from "../legal/gate";
 import { accessNotRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
 import type { XiongBaoRole } from "./roles";
@@ -71,6 +76,23 @@ export function createRoleRepository(database: Database): RoleRepository {
   };
 }
 
+/**
+ * What somebody who has not agreed to the published terms may still change: agree, or close the
+ * account. Signing out and in is `/api/auth/*`, which this guard is not in front of; the phone app takes
+ * itself off the push list first.
+ */
+const OPEN_BEFORE_CONSENT = new Set([
+  "/api/me/legal-consent",
+  "/api/me/closure",
+]);
+const LEAVING_PUSH = /^\/api\/delivery\/devices\/[^/]+$/;
+const READS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+const mayBeforeConsent = (method: string, path: string) =>
+  READS.has(method) ||
+  OPEN_BEFORE_CONSENT.has(path) ||
+  (method === "DELETE" && LEAVING_PUSH.test(path));
+
 export function createRequireUser(
   auth: AuthService,
   roleRepository: RoleRepository,
@@ -114,6 +136,18 @@ export function createRequireUser(
       image: session.user.image,
       role,
     });
+    /*
+     * Refused here, for every route, rather than by the routes that are known to cost something: a new
+     * one is covered before anybody thinks about it. Reading stays open, so they can see what is theirs.
+     */
+    if (
+      !mayBeforeConsent(context.req.method, context.req.path) &&
+      (await consentDue(session.user.id))
+    )
+      return context.json(
+        { error: CONSENT_DUE_MESSAGE, code: CONSENT_DUE_CODE },
+        403,
+      );
     // The whole request runs inside its tenant: the database client reads this at query time,
     // so no route handler has to remember to scope itself.
     await runAsTenant(session.user.id, () => next());

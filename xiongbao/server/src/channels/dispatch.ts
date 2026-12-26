@@ -431,6 +431,8 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         limit: 1,
         // Handed out once, ever: a second attempt could only be a replay of a turn that may have run.
         maxAttempts: 1,
+        // Asked for once, so new terms published meanwhile hold it: that one try is not theirs to use up.
+        keepUntilAgreed: true,
       });
       if (!item) return false;
       const tenantId = item.tenantId;

@@ -497,6 +497,7 @@ policies apply. See [OpenAI WebRTC](https://developers.openai.com/api/docs/guide
 | `XIONGBAO_PUBLIC_URL`         | Public address of this API. Defaults to `BETTER_AUTH_URL`.                              |
 | `XIONGBAO_APP_URL`            | Where the browser app is served. Defaults to the first `TRUSTED_ORIGINS` entry.          |
 | `SIGNIN_ALLOWED_EMAIL_DOMAINS` | Comma-separated email domains admitted at sign-in. Empty means no opinion. Exact, no wildcards. |
+| `SIGNUP_MODE`                | Who may become a new account: `invite` (the default) or `open`. Any other value is refused at start-up. See below. |
 | `XIONGBAO_ORGANIZATION_AUTH_URL` | A XiongBao Work deployment that verifies employee identity and roles. Decides sign-in ahead of `XIONGBAO_SINGLE_USER`. |
 
 用熊宝账号登录和手机远程派任务的变量见[熊宝账号与手机任务](phone-tasks.md)。
@@ -589,6 +590,36 @@ list combined with a `MICROSOFT_OAUTH_TENANT_ID` that names no directory (`commo
 or `consumers`), because there the address the list is checked against is one the signing-in tenant
 writes for itself. A production deployment that names no domains and leaves the tenant multi-tenant
 is warned rather than refused.
+
+**`SIGNUP_MODE` decides who may become a new account.** It never concerns an account that exists
+already: those sign in the same way in either mode, by password or by provider. Under `invite`, a
+new account is created only for:
+
+- somebody an administrator invited under Settings → Team management → People. An invitation names
+  one address, works once and lasts seven days. A password sign-up has to present its code, and a
+  provider sign-in has to arrive with that address verified;
+- somebody a provider you run names: a registered OIDC or SAML connection, Okta, or Microsoft with
+  `MICROSOFT_OAUTH_TENANT_ID` set to one directory. You decide there who has an account;
+- an address the provider says is verified and that `SIGNIN_ALLOWED_EMAIL_DOMAINS` or
+  `INITIAL_ADMIN_EMAILS` names;
+- a 熊宝 account an administrator invited by its number. The account service names the number at
+  sign-in, so another account holding the same link gets nowhere. A first 熊宝 sign-in without an
+  invitation opens no account, in the browser or from the phone.
+
+An invitation is withdrawn for good when whoever sent it is suspended, removed or no longer an
+administrator. Restoring that person does not bring it back.
+
+Everybody else is refused by the server, whether they came through the page or called
+`/api/auth/sign-up/email` themselves. That address answers the same whether or not the e-mail has an
+account. A provider sign-in is different: somebody whose e-mail already has an account here, opened
+another way, is told to sign in the original way. `open` admits anybody who can reach the sign-in page, and still honours
+`SIGNIN_ALLOWED_EMAIL_DOMAINS`. A server that ran before this variable existed was open; it is closed
+from the first start of a version that has it, unless you set `open`.
+
+A deployment with password sign-in only has nobody to send the first invitation, so its first
+administrator comes from the shell: `bun scripts/grant-admin.ts <email>` in the server prints a link
+that registers that address as an administrator within one day. Where people sign in with a 熊宝
+account, give the account's number instead of an address.
 
 **`XIONGBAO_ORGANIZATION_AUTH_URL` names an authority, not a provider.** It must be an HTTPS XiongBao Work
 origin, or HTTP on loopback, and a bare origin: a username, password, query, fragment or any path
@@ -1397,7 +1428,8 @@ Set `XIONGBAO_ONE_COMPUTER_EACH=false` when using `start.sh` to run everybody's 
 
 ## Tenant package
 
-The tenant package contains five required YAML files, and two optional:
+The tenant package contains five required YAML files, and some optional parts. `legal/` has its own
+page: [法律材料](legal-materials.md).
 
 ```text
 examples/fintech/
@@ -1407,6 +1439,7 @@ examples/fintech/
 ├── model.yaml
 ├── knowledge.yaml
 ├── skills.yaml      (optional)
+├── legal/           (optional: privacy policy, terms, and who operates the service)
 ├── agents/          (optional, one coworker per file)
 └── catalog/         (not loaded: coworkers to copy into agents/)
     └── expense-review.yaml
