@@ -68,7 +68,9 @@ function render(view) {
   }
   const screen = submitting ? "pairing" : screenFor(view, askedToConnect);
   // Not while it is still starting: whatever is in the way of the runner then may yet go.
-  const settled = ["online", "failed", "stopped"].includes(view.state.state);
+  const settled = ["online", "offline", "failed", "stopped"].includes(
+    view.state.state,
+  );
   if (settled && lastView.state?.state !== view.state.state) readsLeft = 3;
   lastView = view;
   $("start").hidden = screen !== "start";

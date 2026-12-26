@@ -511,21 +511,25 @@ export function createAccounts(
     );
   const isNothing = (held: Held) => !held.folders && !held.apps && !held.files;
 
-  /** Which of an account's boxes still holds something that was not chosen again since, in any of them. */
-  const missed = (own: Note[]): Note | undefined =>
-    own.find(
+  /** Without what this account chose anew in another of its boxes: that stays replaced, whatever became of it. */
+  const notReplaced = (own: Note[]): Note[] =>
+    own.filter(
       ({ id }) =>
         !own.some(
           ({ chosen }) =>
             chosen?.folders.includes(id) || chosen?.apps.includes(id),
-        ) && !isNothing(lyingIn(id)),
+        ),
     );
-  /** An account's box. It has more than one if the server did not name it for a while ({@link reunite}). */
+  const missed = (own: Note[]): Note | undefined =>
+    notReplaced(own).find(({ id }) => !isNothing(lyingIn(id)));
+  /**
+   * An account's box. It has more than one if the server did not name it for a while ({@link reunite}):
+   * the latest that holds something, or else the latest. A connection that failed leaves a later time
+   * than it should, so what was replaced is told by the choice and not by the time.
+   */
   const boxOf = (theirs: (note: Note) => boolean): Note | undefined => {
     const own = boxed().filter(theirs);
-    const [latest] = own;
-    if (!latest || !isNothing(lyingIn(latest.id))) return latest;
-    return missed(own) ?? latest;
+    return missed(own) ?? notReplaced(own)[0] ?? own[0];
   };
 
   /** The boxes of {@link Held} for this account. */
@@ -739,10 +743,10 @@ export function createAccounts(
      * Makes this process the one that serves what lies here, until it ends. One that serves already is
      * asked to end, and waited for: what it started works in folders that may be somebody else's next.
      * One from before cannot be asked. Beside it the same account can be served, as ever; where the
-     * computer may be about to change hands (`moving`), it has to be gone as well. True when there was
-     * one to ask.
+     * computer may be about to change hands (`moving`), it has to be gone as well. `ended` hears of one
+     * that was asked and ended, also when this then fails.
      */
-    async takeOver(moving = false): Promise<boolean> {
+    async takeOver(moving = false, ended?: () => void): Promise<void> {
       const letGo = async (waitMs: number, tried: () => boolean) => {
         const until = Date.now() + (deps.letGoMs ?? waitMs);
         while (!tried()) {
@@ -768,8 +772,8 @@ export function createAccounts(
         process.off("exit", nobodyWaits);
         nobodyWaits();
       }
+      if (asked) ended?.();
       if (moving) await letGo(OLDER_LET_GO_MS, () => !olderRuns());
-      return asked;
     },
 
     /** Another runner is waiting for this one to end ({@link takeOver}). */
@@ -833,8 +837,12 @@ export function createAccounts(
       try {
         return opened(reunite(note));
       } catch (error) {
-        // It is connected all the same; the next start brings them back.
-        if (error instanceof FilesInUse && error.whole) return opened(note);
+        // Where everything is as it was, it is connected all the same: the next start brings them back.
+        if (
+          error instanceof AccountsError &&
+          !(error instanceof FilesInUse && !error.whole)
+        )
+          return opened(note);
         throw error;
       }
     },

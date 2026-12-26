@@ -675,8 +675,8 @@ async function change() {
   const warning = await connectAs(window, "u2");
   await keptApart(window, "换了账号", earlier);
   check(
-    warning.includes("另一个账号") && !warning.includes("会一起给"),
-    "改绑前的提醒没有说会把以前的文件夹带给新账号",
+    warning.includes("添加过的文件夹不会给这个账号用"),
+    "改绑前的提醒写明：别的账号添加过的文件夹不会给新账号用",
     warning,
   );
   await window.shot("8-another-account");
