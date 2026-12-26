@@ -224,7 +224,7 @@ function harness(
   let task = "";
   const mint = () =>
     mintDesktopSessionToken(desktopSessionKey(MACHINE, "bot", OWNER), task);
-  let ended: { reason: string; at: number } | undefined;
+  let ended: { reason: string; at: number | null; agoMs?: number } | undefined;
   let writes = 0;
   const keys: { path: string; key: string | undefined }[] = [];
   const timeouts: { path: string; timeoutMs: number | undefined }[] = [];
@@ -312,7 +312,9 @@ function harness(
             ? {
                 ended: {
                   reason: ended.reason,
-                  agoMs: Math.max(0, Date.now() - ended.at),
+                  ...(ended.at === null ? {} : { at: ended.at }),
+                  agoMs:
+                    ended.agoMs ?? Math.max(0, Date.now() - (ended.at ?? 0)),
                 },
               }
             : {}),
@@ -427,11 +429,31 @@ function harness(
     renewSession: () => {
       token = mint();
     },
-    /** The owner stopped the session on the device, or it expired there. */
-    endSession: (reason = "mouse", at = Date.now()) => {
+    /**
+     * The owner stopped the session on the device, or it expired there. `agoMs`: how long ago as the
+     * server gets to hear it; 0 is an answer that took as long to arrive as the session has been over.
+     * `at: null`: the device names no time.
+     */
+    endSession: (
+      reason = "mouse",
+      at: number | null = Date.now(),
+      agoMs?: number,
+    ) => {
       token = undefined;
-      ended = { reason, at };
+      ended = { reason, at, agoMs };
     },
+    /** The stop's own notice, in a heartbeat that reached this server at `heardAt`. */
+    hearStop: (reason: string, at: number | null, heardAt: number) =>
+      gateway.desktopStopped?.(
+        MACHINE,
+        {
+          botId: "bot",
+          actorId: OWNER,
+          reason,
+          ...(at === null ? {} : { at }),
+        },
+        heardAt,
+      ),
   };
 }
 
@@ -1058,11 +1080,11 @@ describe("carried over from the session gate (Task 16)", () => {
     await h.gateway.clickDesktop("bot", ACTOR, { ref: "abc123-1:1" });
     const options = runnerMessageOptions(h.gateway);
     expect(options.onDesktopStopped).toBeFunction();
-    await options.onDesktopStopped?.(MACHINE, {
-      botId: "bot",
-      actorId: OWNER,
-      reason: "hotkey",
-    });
+    await options.onDesktopStopped?.(
+      MACHINE,
+      { botId: "bot", actorId: OWNER, reason: "hotkey" },
+      Date.now(),
+    );
     const stopped = h.payloads().at(-1);
     expect(stopped).toMatchObject({
       action: "computer_desktop_session",
@@ -1662,6 +1684,51 @@ describe("round 1 of review", () => {
           const { h, resume } = await waiting();
           h.endSession(how);
           refusedAsChanged(h, await resume(new Date(Date.now() - 1_000)));
+        }
+      });
+    });
+
+    /*
+     * The answer to "is there a session" can take longer than the owner took from the mouse to the
+     * click (2026-12-26). The device's clock runs an hour ahead here: `at` is compared with nothing
+     * but the notice's own.
+     */
+    test("the answer takes long: the notice of that very stop, here before the approval, is enough", async () => {
+      await runAsTenant(OWNER, async () => {
+        const now = Date.now();
+        const theirs = now + 3_600_000;
+        const { h, resume } = await waiting();
+        h.endSession("mouse", theirs, 0);
+        await h.hearStop("mouse", theirs, now - 500);
+        const answered = await resume(new Date(now - 300));
+        expect(answered.result).toEqual({ content: expect.any(String) });
+        expect(h.writesPosted()).toHaveLength(1);
+      });
+    });
+
+    test("the answer takes long, and no notice says that stop came first: nothing is opened", async () => {
+      await runAsTenant(OWNER, async () => {
+        const now = Date.now();
+        const theirs = now + 3_600_000;
+        /** How the notice named the stop, and when it got here; the time the device reports now. */
+        for (const [name, reason, at, heardAt, reported] of [
+          ["it came after the approval", "mouse", theirs, now - 100, theirs],
+          ["it was an earlier stop's", "mouse", theirs - 1, now - 500, theirs],
+          ["it was stopped another way", "hotkey", theirs, now - 500, theirs],
+          ["it had no time", "mouse", null, now - 500, theirs],
+          ["the device names no time", "mouse", theirs, now - 500, null],
+          ["neither has one", "mouse", null, now - 500, null],
+          ["none came", "", null, 0, theirs],
+        ] as const) {
+          const { h, resume } = await waiting();
+          h.endSession("mouse", reported, 0);
+          if (reason) await h.hearStop(reason, at, heardAt);
+          const answered = await resume(new Date(now - 300));
+          expect([name, h.paths().includes("/desktop/session_start")]).toEqual([
+            name,
+            false,
+          ]);
+          refusedAsChanged(h, answered);
         }
       });
     });
