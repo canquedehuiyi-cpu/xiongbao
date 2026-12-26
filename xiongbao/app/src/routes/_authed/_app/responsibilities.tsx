@@ -617,7 +617,7 @@ function GoalCard({ goal }: { goal: ResponsibilityRecord }) {
                     打开对话
                   </Link>
                 </p>
-                {run.waiting && (
+                {run.status === "waiting" && run.waiting && (
                   <p>等待 {run.waiting.kind}。请在审批或对话里回复。</p>
                 )}
                 {run.error && <p className="text-signal-ink">{run.error}</p>}

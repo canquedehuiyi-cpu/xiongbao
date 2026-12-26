@@ -189,6 +189,8 @@ export type Automation = {
   createdAt: Date;
   /** 凭哪种登录安排的（`xiongbao-account/sign-in.ts`）。 */
   signedInWith?: string | null;
+  /** 熊宝账号断开时替他停下的，等本人复核。 */
+  accountPausedAt?: Date | null;
 };
 
 /** One trigger as the product reads it. The secret hash never leaves the store. */
