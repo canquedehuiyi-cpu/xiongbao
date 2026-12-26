@@ -1001,6 +1001,7 @@ tests/voice-session-routes.test.ts
 tests/voice-session-store.integration.test.ts
 tests/voice-sessions.test.ts
 tests/voice-summary-model.test.ts
+tests/void-after-action.integration.test.ts
 tests/void-unattended.integration.test.ts
 tests/void-waiting.integration.test.ts
 tests/void-while-out.integration.test.ts

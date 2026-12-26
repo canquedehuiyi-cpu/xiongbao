@@ -6,7 +6,7 @@ import { z } from "zod";
 import { headlessTurnRefusal } from "../admin/controls";
 import type { AgentActor } from "../agents/profile-types";
 import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
-import { firingOfInitiator } from "../automations/waker-executor";
+import { firingOfInitiator } from "../automations/firing-initiator";
 import type { GroupConversations } from "../channels/group";
 import type { ChannelStore } from "../channels/routes";
 import type { Database } from "../db/client";
@@ -19,7 +19,7 @@ import {
 import type { DeliveryScope } from "../delivery/types";
 import { APPROVAL_RESUME_GATED_REASON } from "../recovery/abandoned-work";
 import type { ResponsibilityStore } from "../responsibilities/types";
-import { accessLost } from "../tenant/access";
+import { accessLost, isAccessRevoked } from "../tenant/access";
 import {
   assertPersonTenant,
   runAsClaimedTenant,
@@ -27,6 +27,9 @@ import {
   TenantContextError,
 } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
+import { voidAfterAction } from "../tenant/void-records";
+import { VOIDED_ACTION_REASONS } from "../tenant/voided";
+import { workingFrom } from "../tenant/working-since";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import {
@@ -47,6 +50,7 @@ import {
   type ApprovalResumeDependencies,
   type ApprovalService,
 } from "./service";
+import type { ApprovalAction } from "./types";
 
 /** What the person reads on the run that waited on such an action. */
 export const WAITING_ACCESS_REVOKED =
@@ -54,13 +58,23 @@ export const WAITING_ACCESS_REVOKED =
 /** The same in a group, where everybody reads it and whose access was revoked is not theirs to know. */
 export const GROUP_WAITING_ENDED = "这一轮没有接着做。";
 
-/** A conversation that is mid-run is told nothing now: the decision is put back, to say it a little later. */
-class ConversationBusyError extends Error {
-  override readonly name = "ConversationBusyError";
-  constructor() {
-    super("The conversation is mid-run.");
+/** The conversation cannot be told now: the decision is put back, to say it later. */
+class SayLaterError extends Error {
+  override readonly name = "SayLaterError";
+  constructor(
+    reason: string,
+    readonly delayMs: number,
+  ) {
+    super(reason);
   }
 }
+const midRun = () => new SayLaterError("The conversation is mid-run.", 10_000);
+/**
+ * Nothing is written for somebody who is out. The restore makes it due (`tenant/void-waiting.ts`), so
+ * this is only how often it is looked at until then.
+ */
+const personOut = () =>
+  new SayLaterError("The person's access is gone.", 60 * 60_000);
 
 /**
  * What a one-to-one conversation is told when the turn an approval carried on started and then failed.
@@ -731,17 +745,83 @@ export function createApprovalResumeTick(deps: {
                 await deps.automations?.settleWaitingFiring(firing, reason);
               return { inGroup: inGroup === true };
             };
+            /** What became of the action, said where it was asked for, of work that is not gone on with. */
+            const tellStopped = async (
+              action: ApprovalAction,
+              text: string,
+            ): Promise<void> => {
+              const line = { id: `approval-cut-${input.approvalId}`, text };
+              // A line that cannot be said does not keep the decision open.
+              const untold = (error: unknown) =>
+                console.error(
+                  JSON.stringify({
+                    type: "approval-cut-untold",
+                    approvalId: input.approvalId,
+                    error: messageOf(error),
+                  }),
+                );
+              // Not the work it speaks about, which may start nothing any more: this begins now.
+              await workingFrom(action.actorId, Date.now(), async () => {
+                const said = await deps
+                  .say?.({
+                    tenantId: action.actorId,
+                    agentId: action.botId,
+                    threadId: action.threadId,
+                    ...line,
+                  })
+                  .catch(untold);
+                if (said === false) throw midRun();
+                // Decided in WeChat or on the phone: they read there what became of it.
+                const told = async () => {
+                  const source = await channelOf(action.threadId);
+                  if (source)
+                    await deps.notify(
+                      {
+                        ownerUserId: input.ownerUserId,
+                        channelId: source.channelId,
+                        agentId: action.botId,
+                        threadId: action.threadId,
+                      },
+                      { ...line, kind: "reply" },
+                    );
+                };
+                await told().catch(untold);
+              });
+            };
             const resumeDependencies: ApprovalResumeDependencies = {
               // Asked before the action runs: with the person banned since they decided (spec J5), Use Bots
               // off, or the Bot's model off the allowlist, nothing is carried out and the refusal is final
               // rather than retried.
               refusal: async (action, became) => {
                 if (await accessLost(database, action.actorId)) {
-                  await endWaiters(
+                  const voided =
+                    became === "not_done"
+                      ? undefined
+                      : VOIDED_ACTION_REASONS[became];
+                  // Before what waited is closed, which is how its card is found.
+                  if (voided)
+                    await voidAfterAction(
+                      database,
+                      input.ownerUserId,
+                      {
+                        id: input.approvalId,
+                        runId: action.continuation?.runId ?? "",
+                        firingId: firingOfInitiator(
+                          action.continuation?.initiator,
+                        ),
+                      },
+                      voided,
+                    );
+                  const { inGroup } = await endWaiters(
                     action.continuation?.initiator,
-                    WAITING_ACCESS_REVOKED,
+                    voided ?? WAITING_ACCESS_REVOKED,
                     GROUP_WAITING_ENDED,
                   );
+                  if (voided && !inGroup) {
+                    if (await isAccessRevoked(database, action.actorId))
+                      throw personOut();
+                    await tellStopped(action, voided);
+                  }
                   return APPROVAL_ACCESS_REVOKED;
                 }
                 /*
@@ -756,44 +836,7 @@ export function createApprovalResumeTick(deps: {
                     action.continuation?.initiator,
                     reason,
                   );
-                  if (inGroup) return reason;
-                  const line = {
-                    id: `approval-cut-${input.approvalId}`,
-                    text: reason,
-                  };
-                  // A line that cannot be said does not keep the decision open.
-                  const untold = (error: unknown) =>
-                    console.error(
-                      JSON.stringify({
-                        type: "approval-cut-untold",
-                        approvalId: input.approvalId,
-                        error: messageOf(error),
-                      }),
-                    );
-                  const said = await deps
-                    .say?.({
-                      tenantId: action.actorId,
-                      agentId: action.botId,
-                      threadId: action.threadId,
-                      ...line,
-                    })
-                    .catch(untold);
-                  if (said === false) throw new ConversationBusyError();
-                  // Decided in WeChat or on the phone: they read there what became of it.
-                  const told = async () => {
-                    const source = await channelOf(action.threadId);
-                    if (source)
-                      await deps.notify(
-                        {
-                          ownerUserId: input.ownerUserId,
-                          channelId: source.channelId,
-                          agentId: action.botId,
-                          threadId: action.threadId,
-                        },
-                        { ...line, kind: "reply" },
-                      );
-                  };
-                  await told().catch(untold);
+                  if (!inGroup) await tellStopped(action, reason);
                   return reason;
                 }
                 return headlessTurnRefusal({
@@ -867,17 +910,17 @@ export function createApprovalResumeTick(deps: {
               );
           } catch (error) {
             /** Put back to be told what became of it, and nothing else: it holds no computer up. */
-            const sayLater = (busy: ConversationBusyError) =>
+            const sayLater = (later: SayLaterError) =>
               approvalQueue.release({
                 kind: item.kind,
                 key: item.key,
                 owner: approvalOwner,
-                delayMs: 10_000,
-                reason: busy.message,
+                delayMs: later.delayMs,
+                reason: later.message,
                 uncounted: true,
                 payload: { computer: null },
               });
-            if (error instanceof ConversationBusyError) {
+            if (error instanceof SayLaterError) {
               await sayLater(error);
               return;
             }
@@ -894,7 +937,7 @@ export function createApprovalResumeTick(deps: {
                 });
                 return;
               } catch (failure) {
-                if (failure instanceof ConversationBusyError) {
+                if (failure instanceof SayLaterError) {
                   await sayLater(failure);
                   return;
                 }

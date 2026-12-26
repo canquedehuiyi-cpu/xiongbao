@@ -5,10 +5,13 @@
 import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
+  automationFirings,
   channels,
   groupBotThreads,
   groupMessagePrivate,
   groupMessages,
+  responsibilityRuns,
+  routineRuns,
   tasks,
   usageCounters,
 } from "../db/schema";
@@ -64,6 +67,83 @@ export async function sayTurnsVoid(
     const group = groups.find((one) => one.threadId === threadId);
     if (group) await sayInGroup(tx, { id: `${turnId}:voided`, ...group });
   }
+}
+
+/**
+ * What had stopped for the person's decision about an action, and was not gone on with: its run and its
+ * card say what became of the action (`VOIDED_ACTION_REASONS`), so that they do not ask for it again. The
+ * card of a followed one stays open and says why it is held, as every other (`voidCards`).
+ */
+export async function voidAfterAction(
+  tx: Pick<Database, "update">,
+  userId: string,
+  approval: { id: string; runId: string; firingId: string | null },
+  reason: string,
+): Promise<void> {
+  const ended = {
+    status: "skipped" as const,
+    error: reason,
+    waiting: null,
+    finishedAt: now,
+  };
+  const goals = await tx
+    .update(responsibilityRuns)
+    .set({ ...ended, continuation: null })
+    .where(
+      and(
+        eq(responsibilityRuns.tenantId, userId),
+        eq(responsibilityRuns.status, "waiting"),
+        sql`${responsibilityRuns.waiting}->>'approvalId' = ${approval.id}`,
+      ),
+    )
+    .returning({ id: responsibilityRuns.id });
+  const firings = await tx
+    .update(routineRuns)
+    .set(ended)
+    .where(
+      and(
+        eq(routineRuns.tenantId, userId),
+        eq(routineRuns.status, "waiting"),
+        sql`${routineRuns.waiting}->>'approvalId' = ${approval.id}`,
+      ),
+    )
+    .returning({ id: routineRuns.id });
+  if (approval.firingId)
+    await tx
+      .update(automationFirings)
+      .set({
+        status: "skipped",
+        error: reason,
+        waitReason: null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(automationFirings.tenantId, userId),
+          eq(automationFirings.status, "waiting"),
+          sql`${automationFirings.id}::text = ${approval.firingId}`,
+        ),
+      );
+  await tx
+    .update(tasks)
+    .set({
+      status: "failed",
+      lastError: reason,
+      pendingApprovalId: null,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(tasks.tenantId, userId),
+        eq(tasks.tracked, false),
+        inArray(tasks.status, ["running", "needs_action"]),
+        inArray(tasks.runRef, [
+          approval.runId,
+          ...(approval.firingId ? [approval.firingId] : []),
+          ...[...goals, ...firings].map(({ id }) => id),
+        ]),
+      ),
+    );
 }
 
 /** The card of a queued turn, where the run that queued it left none of its own. */

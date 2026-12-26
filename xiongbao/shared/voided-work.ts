@@ -6,6 +6,23 @@
 export const VOIDED_REASON =
   "账号停用过，停用前还没做完的活已经作废，不会自己接着做。还需要的话，请重新交代。";
 
+/**
+ * The same, of work that had stopped for the person's decision, by what became of the action they decided
+ * on (`actionBecame`, server/src/approvals/action-became.ts). Told only to ask for the work again, they
+ * would have it done twice.
+ */
+export const VOIDED_ACTION_REASONS = {
+  done: "账号停用过，停用前还没做完的活已经作废，不会自己接着做。等你决定的那个动作已经做了，不用再做一遍；还需要的话，只交代剩下的。",
+  unsure:
+    "账号停用过，停用前还没做完的活已经作废，不会自己接着做。你允许的那个动作已经开始做，但没有确认做成。请先看看它有没有生效，再决定要不要重新交代。",
+};
+
+/** Whether a card or a run says it is void, whichever way it says it. */
+export const saysVoided = (reason: string | null | undefined): boolean =>
+  reason === VOIDED_REASON ||
+  reason === VOIDED_ACTION_REASONS.done ||
+  reason === VOIDED_ACTION_REASONS.unsure;
+
 /** Whether an approval ended this way: whatever the person had answered to it, it no longer allows anything. */
 export const isVoided = (request: {
   result?: { error?: string } | null;

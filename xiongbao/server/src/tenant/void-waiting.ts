@@ -38,7 +38,9 @@ import {
   type SQL,
   sql,
 } from "drizzle-orm";
+import { actionBecame } from "../approvals/action-became";
 import { ATTEMPTS } from "../approvals/lines";
+import { firingOfInitiator } from "../automations/firing-initiator";
 import { skipMissedTriggers } from "../automations/store";
 import type { Database } from "../db/client";
 import {
@@ -89,9 +91,14 @@ import {
   giveBackQuota,
   sayTurnsVoid,
   uncount,
+  voidAfterAction,
   voidGroupTurn,
 } from "./void-records";
-import { VOIDED_IN_GROUP, VOIDED_REASON } from "./voided";
+import {
+  VOIDED_ACTION_REASONS,
+  VOIDED_IN_GROUP,
+  VOIDED_REASON,
+} from "./voided";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
@@ -184,6 +191,7 @@ export async function voidWaitingWork(
     .orderBy(responsibilities.id)
     .for("update");
   // Before the queue rows and the turns they are looked up by.
+  await voidAfterActions(tx, userId);
   await voidDecisions(tx, userId);
   const unstarted = await voidTurns(tx, userId);
   await skipMissedOccurrences(tx, userId);
@@ -236,6 +244,76 @@ async function voidDeviceActions(
       payload: sql`${workItems.payload} || ${{ voided: true }}::jsonb`,
     })
     .where(unsent);
+}
+
+/**
+ * An action they allowed that was begun, and maybe done, with the employee yet to go on from it. What
+ * waited on it says which, and its sweep, due now, says so in the conversation (`approvals/resume-sweep.ts`),
+ * which it could not while they were out.
+ */
+async function voidAfterActions(
+  tx: Transaction,
+  userId: string,
+): Promise<void> {
+  const begun = await tx
+    .select({
+      id: approvalRequests.id,
+      runId: approvalRequests.runId,
+      action: approvalRequests.action,
+      status: approvalRequests.status,
+      decision: approvalRequests.decision,
+      result: approvalRequests.result,
+    })
+    .from(approvalRequests)
+    .innerJoin(
+      workItems,
+      and(
+        eq(workItems.kind, "approval.resume"),
+        eq(workItems.key, approvalRequests.id),
+        isNull(workItems.finishedAt),
+      ),
+    )
+    .where(
+      and(
+        eq(approvalRequests.ownerUserId, userId),
+        or(
+          eq(approvalRequests.status, "consumed"),
+          // What they did themselves; ended with the other decisions below.
+          and(
+            eq(approvalRequests.status, "approved"),
+            eq(approvalRequests.decision, "handled"),
+          ),
+        ),
+      ),
+    );
+  for (const request of begun) {
+    const became = actionBecame(request as Parameters<typeof actionBecame>[0]);
+    if (became !== "not_done")
+      await voidAfterAction(
+        tx,
+        userId,
+        {
+          id: request.id,
+          runId: request.runId,
+          firingId: firingOfInitiator(request.action.continuation?.initiator),
+        },
+        VOIDED_ACTION_REASONS[became],
+      );
+  }
+  if (begun.length > 0)
+    await tx
+      .update(workItems)
+      .set({ runAt: now })
+      .where(
+        and(
+          eq(workItems.kind, "approval.resume"),
+          inArray(
+            workItems.key,
+            begun.map(({ id }) => id),
+          ),
+          isNull(workItems.finishedAt),
+        ),
+      );
 }
 
 /**

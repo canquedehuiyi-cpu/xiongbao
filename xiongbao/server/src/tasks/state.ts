@@ -23,7 +23,7 @@ import {
   workItems,
 } from "../db/schema";
 import type { TaskStatus } from "../proactive/contracts";
-import { VOIDED_REASON } from "../tenant/voided";
+import { saysVoided, VOIDED_REASON } from "../tenant/voided";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 
 /*
@@ -87,7 +87,7 @@ const NEVER_STARTED = "it never started";
  */
 export function plainFailure(error: string | null | undefined): string {
   if (!error) return CUT_OFF;
-  if (error === NEVER_STARTED || error === VOIDED_REASON) return error;
+  if (error === NEVER_STARTED || saysVoided(error)) return error;
   // The timeout sentence is read where it is written (shared/run-stop), anchored to the whole sentence.
   const stopped = runStopReasonOf(error);
   if (stopped?.reason === "timeout" && stopped.seconds !== undefined) {

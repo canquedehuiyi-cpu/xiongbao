@@ -3,7 +3,7 @@ import { HEARTBEAT_KEY } from "../../../shared/heartbeat";
 import { FOLLOW_UP_PREFIX, HEARTBEAT_PREFIX } from "../agents/light-model";
 import { WAKE_UP_KIND } from "../agents/wake-up";
 import type { AuditInitiator } from "../audit";
-import { firingOfInitiator } from "../automations/waker-executor";
+import { firingOfInitiator } from "../automations/firing-initiator";
 import type { Database } from "../db/client";
 import {
   agents,
