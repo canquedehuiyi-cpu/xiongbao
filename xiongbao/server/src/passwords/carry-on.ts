@@ -18,6 +18,7 @@ import {
   conversationBusy,
   type HoldConversation,
   NEVER_FREE_REASON,
+  NeverBeganError,
   surelyWritten,
   WAIT_AT_MOST_MS,
   waitingFrom,
@@ -45,6 +46,8 @@ export const TOO_LATE_REASON =
   "隔了一天多才轮到，怕你已经另外处理过，就没有接着做。需要的话请重新交代。";
 export const CONVERSATION_GONE_REASON = "这段对话已经删掉了。";
 export const ROUTINE_OFF_REASON = "这个例行任务已经停用或者删掉了。";
+export const AUTOMATION_OFF_REASON = "这个自动任务已经停用或者删掉了。";
+export const CARD_CANCELLED_REASON = "这件活已经取消了。";
 
 /** What the person reads when the server went down with the turn in its hands. */
 export const CUT_OFF_REASON =
@@ -64,6 +67,8 @@ function calledOff(item: WorkItem, now: WaitStanding): string | undefined {
   const answered = (item.payload.standing ?? {}) as WaitStanding;
   if (answered.channelId && !now.channelId) return CONVERSATION_GONE_REASON;
   if (answered.routineId && !now.routineId) return ROUTINE_OFF_REASON;
+  if (answered.automationId && !now.automationId) return AUTOMATION_OFF_REASON;
+  if (answered.cardId && !now.cardId) return CARD_CANCELLED_REASON;
 }
 
 export function createSignInTurns(deps: {
@@ -113,7 +118,9 @@ export function createSignInTurns(deps: {
       await deps.resume(
         request,
         async (turn) => {
-          if (over) throw new Error(over);
+          // One that died with its process may have begun.
+          if (over === CUT_OFF_REASON) throw new Error(over);
+          if (over) throw new NeverBeganError(over);
           try {
             const taken = await deps.hold(turn);
             held = true;
@@ -123,7 +130,7 @@ export function createSignInTurns(deps: {
               over = conversationBusy(error)
                 ? NEVER_FREE_REASON
                 : reasonOf(error);
-              throw new Error(over);
+              throw new NeverBeganError(over);
             }
             if (conversationBusy(error)) throw error;
             // Not even asked: it waits like one that was refused, and a group's row stays open for it.

@@ -37,6 +37,7 @@ import {
   ThreadBusyError,
   whenRunPersisted,
 } from "../src/threads/postgres-runner";
+import { saidAll } from "../src/threads/stopped-runs";
 import { asPersonChat, onlyOnIdleThread } from "../src/threads/unattended-card";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -173,6 +174,10 @@ async function until(holds: () => boolean | Promise<boolean>) {
 /** 员工真的做起来了。 */
 const begun = ({ input }: Turn) => until(() => worked.includes(input.runId));
 const CLOSED = [EventType.RUN_STARTED, EventType.RUN_FINISHED] as string[];
+
+/** 叫它起来的那一处问：这一轮说完了没有。 */
+const whole = (runId: string) =>
+  saidAll({ runId, ownerUserId: alice, agentId: BOT });
 
 const cardsOf = (runRef: string) =>
   as(alice, () =>
@@ -500,12 +505,36 @@ test("排着的活正在准备时被停，本人又马上说了一句：不回�
     door.open();
     // 抛「对话正忙」的话，队列过一会儿会再来一次。
     expect(await (early ?? heard(here, queued))).toEqual(CLOSED);
+    // 也不算说完了：转交的卡不会变成待查收，点了「开始」的活不会过一会儿又做起来。
+    expect(await as(alice, () => whole(runId))).toBe(false);
     await as(alice, () => held.release());
     expect(worked).toEqual([next.input.runId]);
     expect(await as(alice, () => here.isRunning({ threadId }))).toBe(true);
     await as(alice, () => here.stop({ threadId }));
     await answered;
   }
+});
+
+test("整个人停用时停下、又碰上对话正忙的一轮：问它说完没有，答的是停下了", async () => {
+  stay = true;
+  const here = server();
+  const queued = said("例行核对");
+  const { threadId } = queued;
+  const { runId } = queued.input;
+  const held = await as(alice, () =>
+    here.hold({ threadId, runId, agentId: BOT }),
+  );
+  await here.stopTenant(alice);
+  const next = said("我想问别的", threadId);
+  const answered = heard(here, next);
+  await begun(next);
+  expect(await heard(here, queued)).toEqual(CLOSED);
+  expect(await as(alice, () => whole(runId)).catch(String)).toContain(
+    "cancelled",
+  );
+  await as(alice, () => held.release());
+  await as(alice, () => here.stop({ threadId }));
+  await answered;
 });
 
 test("排着的活没有被停，只是本人先说了一句：照旧回到队里等", async () => {

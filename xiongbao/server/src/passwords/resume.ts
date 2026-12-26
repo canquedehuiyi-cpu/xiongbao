@@ -1,17 +1,23 @@
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { arrangedBy } from "../approvals/arranged-by";
 import {
   type ApprovalContinuation,
   parseApprovalContinuation,
 } from "../approvals/types";
+import { firingOfInitiator } from "../automations/initiator";
 import type { Database } from "../db/client";
 import {
+  automationFirings,
+  automations,
   channels,
+  groupBotThreads,
   intelligenceChannelMappings,
   routineRuns,
   routines,
+  taskEvents,
+  tasks,
 } from "../db/schema";
 import { responsibilityRuns } from "../db/schema/responsibilities";
 import type { DeliveryScope } from "../delivery/types";
@@ -22,6 +28,7 @@ import {
   stoppedInQueue,
   withWorkSignIn as withSignInOf,
 } from "../tenant/sign-in-frame";
+import { conversationBusy, NeverBeganError } from "../threads/one-at-a-time";
 import { carriedOn, carryingOn } from "../threads/stopped-runs";
 import {
   AccountCutError,
@@ -128,19 +135,18 @@ export function createWaitResumer(deps: {
           waitKey: answer.id,
         });
       } catch (error) {
-        if (
-          error instanceof HeadlessToolSuspension ||
-          !(
-            error instanceof AccountCutError ||
-            (await stoppedInQueue(answer.ownerUserId))
-          )
-        )
-          throw error;
-        // The runner's own refusal: it was cut before the turn could start.
+        if (error instanceof HeadlessToolSuspension) throw error;
+        // It never had its conversation, or the runner refused it: cut before the turn could start.
         neverStarted =
           !(error instanceof AccountCutError) &&
-          error instanceof Error &&
-          error.message === QUEUED_CUT_REASON;
+          (error instanceof NeverBeganError ||
+            conversationBusy(error) ||
+            (error instanceof Error && error.message === QUEUED_CUT_REASON));
+        if (
+          !(error instanceof AccountCutError) &&
+          !(await stoppedInQueue(answer.ownerUserId))
+        )
+          throw error;
         throw new AccountCutError(
           neverStarted ? QUEUED_CUT_REASON : STARTED_TURN_CUT_REASONS.not_done,
         );
@@ -284,20 +290,20 @@ export function createSignInResumer(
   };
 }
 
-/** The conversation and the routine a turn that waits belongs to, those of them that are there and switched on. */
-export type WaitStanding = { channelId?: string; routineId?: string };
+/** What a turn that waits belongs to, as far as it is there, switched on and not cancelled. */
+export type WaitStanding = {
+  channelId?: string;
+  routineId?: string;
+  automationId?: string;
+  /** The followed card it was a round of. */
+  cardId?: string;
+};
 
 /** Asked as the person answers, and again when the turn may begin: what is missing by then was called off. */
 export const createWaitStanding =
   (database: Database) =>
-  async ({
-    id,
-    ownerUserId,
-    threadId,
-  }: Pick<
-    SignInRequestRecord,
-    "id" | "ownerUserId" | "threadId"
-  >): Promise<WaitStanding> => {
+  async (request: SignInRequestRecord): Promise<WaitStanding> => {
+    const { id, ownerUserId, threadId } = request;
     const [routine] = await database
       .select({ id: routines.id })
       .from(routineRuns)
@@ -313,10 +319,78 @@ export const createWaitStanding =
       channelId:
         threadId === null
           ? undefined
-          : await channelFor(database, ownerUserId, threadId),
+          : ((await channelFor(database, ownerUserId, threadId)) ??
+            (await groupFor(database, threadId))),
       routineId: routine?.id,
+      ...(await workOf(database, request)),
     };
   };
+
+/** The automation whose firing asked for the turn, and the followed card it was a round of. */
+async function workOf(
+  database: Database,
+  { ownerUserId, threadId, continuation }: SignInRequestRecord,
+): Promise<Pick<WaitStanding, "automationId" | "cardId">> {
+  const { initiator, runId, cardRef } = (continuation ??
+    {}) as Partial<ApprovalContinuation>;
+  const firing = firingOfInitiator(
+    initiator?.kind === "handoff" ? initiator.origin : initiator,
+  );
+  const [automation] = firing
+    ? await database
+        .select({ id: automations.id })
+        .from(automationFirings)
+        .innerJoin(
+          automations,
+          eq(automations.id, automationFirings.automationId),
+        )
+        .where(
+          and(
+            sql`${automationFirings.id}::text = ${firing}`,
+            isNull(automations.deletedAt),
+            // One that switched itself off with its last run was not called off.
+            or(
+              eq(automations.enabled, true),
+              gte(automations.runCount, automations.maxRuns),
+            ),
+          ),
+        )
+        .limit(1)
+    : [];
+  const [card] =
+    threadId && runId
+      ? await database
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(
+            and(
+              eq(tasks.tenantId, ownerUserId),
+              eq(tasks.threadRef, threadId),
+              eq(tasks.tracked, true),
+              ne(tasks.status, "cancelled"),
+              or(
+                inArray(tasks.runRef, [runId, cardRef ?? runId]),
+                sql`exists (select 1 from ${taskEvents} where ${taskEvents.taskId} = ${tasks.id} and ${taskEvents.detail}->>'runId' = ${runId})`,
+              ),
+            ),
+          )
+          .limit(1)
+      : [];
+  return { automationId: automation?.id, cardId: card?.id };
+}
+
+/** The group a coworker's thread is its line in, unless it was deleted. */
+async function groupFor(database: Database, threadId: string) {
+  const [group] = await database
+    .select({ channelId: groupBotThreads.channelId })
+    .from(groupBotThreads)
+    .innerJoin(channels, eq(channels.id, groupBotThreads.channelId))
+    .where(
+      and(eq(groupBotThreads.threadId, threadId), isNull(channels.deletedAt)),
+    )
+    .limit(1);
+  return group?.channelId;
+}
 
 /** A deleted conversation is none: nothing can be written there any more. */
 async function channelFor(

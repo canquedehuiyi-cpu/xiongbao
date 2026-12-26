@@ -99,6 +99,11 @@ export function backToWaiting(
 export const NEVER_FREE_REASON =
   "这段对话一直有别的任务在进行，等了两个小时还没轮到，这次没有开始。";
 
+/** A turn that is over without having taken its conversation: nothing of it was done, and nothing will be. */
+export class NeverBeganError extends Error {
+  override readonly name = "NeverBeganError";
+}
+
 /**
  * Whether a turn was refused because its conversation is taken: nothing of it ran, so trying again
  * later repeats nothing. By name, like the platform's own refusal (`isThreadBusy`, toolkit/lease.ts), so
