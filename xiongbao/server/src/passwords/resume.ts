@@ -41,6 +41,7 @@ import {
   stoppedInQueue,
   withWorkSignIn as withSignInOf,
 } from "../tenant/sign-in-frame";
+import { type CalledOff, calledOff } from "../threads/called-off";
 import { conversationBusy, NeverBeganError } from "../threads/one-at-a-time";
 import { carriedOn, carryingOn } from "../threads/stopped-runs";
 import {
@@ -79,6 +80,8 @@ export type WaitAnswer = {
   content: string;
   /** When the person did what it waited for. Absent when they said no or never came. */
   cameBackAt?: string;
+  /** When the wait was over, whichever way. */
+  answeredAt?: string;
   /** The id of the message the result is written under; the same for a retry, so a retry adds nothing. */
   messageId: (snapshot: ApprovalContinuation) => string;
 };
@@ -90,6 +93,7 @@ export function createWaitResumer(deps: {
     runId: string,
     result: string,
     resumed: Resumed | undefined,
+    answeredAt: string | undefined,
   ): Promise<unknown>;
   continueTurn(input: {
     ownerUserId: string;
@@ -145,6 +149,7 @@ export function createWaitResumer(deps: {
         run.id,
         answer.content,
         resumed,
+        answer.answeredAt,
       );
     if (!(await endAnsweredRun(deps.database, run.id))) return;
     await deps.board?.finished({
@@ -365,8 +370,13 @@ export function createSignInResumer(
       botId: request.botId,
       continuation: request.continuation,
       content: JSON.stringify(signInToolResult(request)),
-      ...(request.status === "signed_in" && request.resolvedAt
-        ? { cameBackAt: request.resolvedAt.toISOString() }
+      ...(request.resolvedAt
+        ? {
+            answeredAt: request.resolvedAt.toISOString(),
+            ...(request.status === "signed_in"
+              ? { cameBackAt: request.resolvedAt.toISOString() }
+              : {}),
+          }
         : {}),
       messageId: (snapshot) =>
         `sign-in-result:${request.id}:${snapshot.toolCallId}`,
@@ -393,6 +403,8 @@ export type WaitStanding = {
   cardId?: string;
   /** That card is another coworker's now. */
   handedOver?: boolean;
+  /** Why its person does not want it any more, in a way that leaves all of the above as it was. */
+  takenBack?: CalledOff | undefined;
   /** What the work that asked for the turn was arranged with; nothing for what its person asked for. */
   arrangedWith?: SignedInWith;
 };
@@ -428,6 +440,22 @@ export const createWaitStanding =
       cardId,
       handedOver:
         !cardId && (await cardIsAnothers(database, request, answered.cardId)),
+      // Stopped, or the employee paused, resumed or not. Not by what had arranged it, which is asked above:
+      // switched off and on again, its person wants what they had seen to.
+      takenBack:
+        threadId !== null && request.resolvedAt
+          ? await calledOff(
+              database,
+              ownerUserId,
+              {
+                agentId: request.botId,
+                threadId,
+                runId: turn.cardRef ?? turn.runId,
+              },
+              request.resolvedAt,
+              "answered",
+            )
+          : undefined,
       arrangedWith:
         arranged &&
         ((arranged.signedInWith as SignedInWith | null) ?? "unknown"),

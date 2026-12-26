@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { and, eq, sql } from "drizzle-orm";
+import { createBotLifecycleStore } from "../src/agents/lifecycle";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import { createAutomationStore } from "../src/automations/store";
@@ -24,6 +25,7 @@ import {
   workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
+import { giveUpWaiting } from "../src/devices/queue";
 import { createLegalConsent } from "../src/legal/consent";
 import { configureConsentGate } from "../src/legal/gate";
 import {
@@ -1012,11 +1014,17 @@ test("在跟的一张卡做到一半等登录：等的时候取消、移交了�
       actor: `user:${alice.id}`,
     });
   };
+  /** 同一段对话里另一张不相干的卡。 */
+  const cancelOther = async (_cardId: string, task: Task) =>
+    cancel(
+      await followed({ ...task, stoppedRunId: `run-${randomUUID()}` }, false),
+    );
   for (const [change, reason, laterRound] of [
     [cancel, CARD_CANCELLED_REASON, false],
     [cancel, CARD_CANCELLED_REASON, true],
     [handOver, HANDED_OVER_REASON, false],
     [handOver, HANDED_OVER_REASON, true],
+    [cancelOther, undefined, false],
     [undefined, undefined, false],
   ] as const) {
     said = [];
@@ -1027,12 +1035,58 @@ test("在跟的一张卡做到一半等登录：等的时候取消、移交了�
     const busy = await task.occupy();
     await task.answer();
     await here.sweep();
-    if (change) expect(await change(cardId)).toBeTruthy();
+    if (change) expect(await change(cardId, task)).toBeTruthy();
     await busy.release();
     await here.sweep();
     expect(place.told).toHaveLength(reason ? 0 : 1);
     if (reason) expect(said).toEqual(failedFor(reason));
   }
+});
+
+test("等的时候本人按了停止、暂停过员工：不再做，说清是哪一种；停止在处理登录以前的照做", async () => {
+  const lifecycle = createBotLifecycleStore(database);
+  const stops = (threadId: string) =>
+    asAlice(() =>
+      database.transaction((transaction) =>
+        giveUpWaiting(transaction, alice.id, { threadId }),
+      ),
+    );
+  for (const [takeBack, why] of [
+    [({ threadId }: Task) => stops(threadId), "你就按了停止"],
+    [
+      () =>
+        asAlice(async () => {
+          await lifecycle.pause(alice.id, botId);
+          await lifecycle.resume(alice.id, botId);
+        }),
+      "这位员工就被暂停了",
+    ],
+  ] as const) {
+    said = [];
+    const { task, itsTurn } = await waiting();
+    await takeBack(task);
+    await itsTurn();
+    expect(place.told).toEqual([]);
+    expect(said).toEqual(
+      failedFor(`还没轮到，${why}。还要做的话，再发一条消息说一声就行。`),
+    );
+    expect((await task.routineRun())?.status).toBe("failed");
+    expect(await task.card()).toBe("failed");
+  }
+  // 暂停记在员工名下，这个文件里都是同一位：不留给后面的测试。
+  await asAlice(() =>
+    database.delete(workItems).where(eq(workItems.kind, "work.taken-back")),
+  );
+  said = [];
+  const here = server();
+  const task = await answered(here);
+  await stops(task.threadId);
+  // 登录处理完的时间只记到毫秒。
+  await Bun.sleep(2);
+  await task.answer();
+  await here.sweep();
+  expect(place.told).toHaveLength(1);
+  expect((await task.routineRun())?.status).toBe("succeeded");
 });
 
 test("答的时候例行任务早就停用了：本人照样处理了登录，这一次接着做完", async () => {
@@ -1250,6 +1304,7 @@ test("长期目标等着这次登录：交回给目标自己接着做，交回�
     waiting: { signInRequestId: task.requestId },
     // They said no to it: it goes on as the turn that had waited.
     resumed: { turn: expect.any(String) },
+    answeredAt: expect.any(String),
   });
   expect((await task.item())?.finishedAt).toBeTruthy();
 });

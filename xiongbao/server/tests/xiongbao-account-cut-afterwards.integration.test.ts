@@ -417,6 +417,7 @@ test("本人答了问题，员工接着做、话已经说完，只差列留下�
     const tick = createPersonResponseTick({
       approvalQueue: queue,
       personResponseOwner: `answers-${w.id}`,
+      database,
       authoriseQuestion: async () => {},
       approvalContinuationRunner: turn,
       responsibilityStore: goals,

@@ -581,10 +581,15 @@ export function createResponsibilityStore(
           return null;
         }
         if (run.status !== "queued") return null;
+        const off =
+          goal.status !== "active" && !goal.accountPausedAt && run.continuation
+            ? `The goal is ${goal.status}.`
+            : undefined;
         if (
-          goal.status !== "active" ||
-          !target ||
-          target.threadId !== goal.threadId
+          !off &&
+          (goal.status !== "active" ||
+            !target ||
+            target.threadId !== goal.threadId)
         ) {
           // Paused by the cut while this run waited its turn to be carried on: what became of the action
           // its person allowed is said, as it is for the ones the cut itself ended.
@@ -660,6 +665,7 @@ export function createResponsibilityStore(
           },
           ...(laterEvents.length ? { laterEvents } : {}),
           continuation: run.continuation,
+          ...(off ? { off } : {}),
           repeats,
           trial: goal.trial,
           signedInWith: goal.signedInWith,
@@ -764,7 +770,7 @@ export function createResponsibilityStore(
         return { failures, paused: true };
       });
     },
-    async resumeWaiting(ownerUserId, runId, response, resumed) {
+    async resumeWaiting(ownerUserId, runId, response, resumed, answeredAt) {
       if (JSON.stringify(response)?.length > 32_768)
         throw new ResponsibilityRefusedError(
           "Continuation response exceeds 32 KiB.",
@@ -800,6 +806,7 @@ export function createResponsibilityStore(
               waiting: run.waiting,
               response,
               ...(resumed ? { resumed } : {}),
+              ...(answeredAt && !resumed?.at ? { answeredAt } : {}),
             },
             error: null,
           })

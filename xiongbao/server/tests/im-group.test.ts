@@ -186,9 +186,12 @@ describe("a turn asked in a chat app's group", () => {
         key,
       )?.initiator,
     ).toEqual(handed);
-    expect(
-      personQuestionSchema.shape.initiator.parse(IM_GROUP_INITIATOR),
-    ).toEqual(IM_GROUP_INITIATOR);
+    // Also through a colleague it was handed to: their question's answer comes back to the group.
+    for (const asked of [IM_GROUP_INITIATOR, handed]) {
+      const saved: AuditInitiator | undefined =
+        personQuestionSchema.shape.initiator.parse(asked);
+      expect(saved).toEqual(asked);
+    }
   });
 
   test("a group thread's own conversation is never given memory, whoever runs a turn there", async () => {

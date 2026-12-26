@@ -1,7 +1,11 @@
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { type AuditInitiator, carriedOnBy } from "../audit";
+import type { Database } from "../db/client";
+import { responsibilities, responsibilityRuns } from "../db/schema";
 import type {
   Responsibility,
+  ResponsibilityRun,
   ResponsibilityStore,
 } from "../responsibilities/types";
 import {
@@ -13,6 +17,51 @@ import { ApprovalRefusedError } from "./types";
 
 /** The waiting kind a responsibility run is suspended under while its question is unanswered. */
 export const PERSON_QUESTION_WAITING = "person_question";
+
+/**
+ * Whether a goal's run waits for the answer to this very question: another of its runs may have asked
+ * something as well. One saved without the turn that asked is taken to.
+ */
+const waitsFor = (
+  waiting: ResponsibilityRun["waiting"],
+  question: PersonQuestion,
+) => {
+  if (waiting?.kind !== PERSON_QUESTION_WAITING) return false;
+  const asked = waiting.continuation as { runId?: string } | undefined;
+  return !asked?.runId || asked.runId === question.runId;
+};
+
+/**
+ * The goal's run that waits for this question's answer, or did when it was ended here. In the person's own
+ * frame.
+ */
+export async function askingRun(
+  database: Pick<Database, "select">,
+  question: PersonQuestion,
+) {
+  if (question.initiator?.kind !== "responsibility") return undefined;
+  const runs = await database
+    .select({
+      id: responsibilityRuns.id,
+      status: responsibilityRuns.status,
+      error: responsibilityRuns.error,
+      waiting: responsibilityRuns.waiting,
+      goal: responsibilities.status,
+    })
+    .from(responsibilityRuns)
+    .innerJoin(
+      responsibilities,
+      eq(responsibilities.id, responsibilityRuns.responsibilityId),
+    )
+    .where(
+      and(
+        eq(responsibilities.id, question.initiator.id),
+        sql`${responsibilityRuns.waiting}->>'kind' = ${PERSON_QUESTION_WAITING}`,
+      ),
+    )
+    .orderBy(desc(responsibilityRuns.createdAt));
+  return runs.find(({ waiting }) => waitsFor(waiting, question));
+}
 
 /**
  * A person's answer to a Bot's question, resumed as the same kind of turn that asked it.
@@ -75,22 +124,24 @@ export async function resumePersonQuestion(input: {
       throw new ApprovalRefusedError(
         "That answer does not belong to this goal's conversation.",
       );
-    const [latest] = await input.responsibilities.listRuns(
+    const runs = await input.responsibilities.listRuns(
       ownerUserId,
       responsibility.id,
+    );
+    const [latest] = runs;
+    const asking = runs.find(
+      ({ status, waiting }) =>
+        status === "waiting" && waitsFor(waiting, question),
     );
     /*
      * The run that asked is waiting for exactly this: resume it, with the answer as its question's
      * result. It runs again as the responsibility's current run, so it may record progress and
      * complete, and its reply goes wherever a responsibility's replies go.
      */
-    if (
-      latest?.status === "waiting" &&
-      latest.waiting?.kind === PERSON_QUESTION_WAITING
-    ) {
+    if (asking) {
       await input.responsibilities.resumeWaiting(
         ownerUserId,
-        latest.id,
+        asking.id,
         { content: `The person answered: ${input.response}` },
         answered,
       );

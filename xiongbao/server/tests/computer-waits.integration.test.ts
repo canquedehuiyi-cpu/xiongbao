@@ -969,9 +969,7 @@ test("the server tells a goal's run how it goes on, after a sign-in and after th
     new URL("../src/index.ts", import.meta.url),
   ).text();
   expect(
-    source.match(
-      /resumeResponsibility: \(owner, runId, result, resumed\) =>\s+responsibilityStore\.resumeWaiting\(owner, runId, result, resumed\)/g,
-    ),
+    source.match(/resumeResponsibility: responsibilityStore\.resumeWaiting,/g),
   ).toHaveLength(2);
 });
 

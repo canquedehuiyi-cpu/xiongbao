@@ -20,6 +20,23 @@ import {
   type ApprovalVia,
 } from "./types";
 
+/** What starts a run, apart from another employee handing it on. */
+const CAUSES = [
+  z.object({
+    kind: z.literal("person"),
+    // Asked in a chat app's group: the answer resumes it there, still without private memory.
+    audience: z.literal("im_group").optional(),
+  }),
+  z.object({ kind: z.literal("deployment") }),
+  z.object({ kind: z.literal("routine"), id: z.string().min(1) }),
+  z.object({
+    kind: z.literal("responsibility"),
+    id: z.string().min(1),
+    // A goal on trial stays one wherever its run is written down and read back.
+    trial: z.literal(true).optional(),
+  }),
+  z.object({ kind: z.literal("memory"), id: z.string().min(1) }),
+] as const;
 const questionSchema = z.object({
   actorId: z.string().min(1),
   botId: z.string().min(1),
@@ -48,21 +65,13 @@ const questionSchema = z.object({
    */
   initiator: z
     .discriminatedUnion("kind", [
+      ...CAUSES,
       z.object({
-        kind: z.literal("person"),
-        // Asked in a chat app's group: the answer resumes it there, still without private memory.
-        audience: z.literal("im_group").optional(),
-      }),
-      z.object({ kind: z.literal("deployment") }),
-      z.object({ kind: z.literal("routine"), id: z.string().min(1) }),
-      z.object({
-        kind: z.literal("responsibility"),
+        kind: z.literal("handoff"),
         id: z.string().min(1),
-        // A goal on trial stays one wherever its run is written down and read back.
-        trial: z.literal(true).optional(),
+        // What it was handed on from: switched off, nobody wants the rest of it either.
+        origin: z.discriminatedUnion("kind", CAUSES).optional(),
       }),
-      z.object({ kind: z.literal("memory"), id: z.string().min(1) }),
-      z.object({ kind: z.literal("handoff"), id: z.string().min(1) }),
     ])
     .optional(),
 });
