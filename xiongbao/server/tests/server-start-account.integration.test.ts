@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createEnterpriseStore } from "../src/admin/settings-store";
 import { createDatabase, type Database } from "../src/db/client";
+import { automations, registeredDevices } from "../src/db/schema";
 import { runAsTenant } from "../src/tenant/context";
 import {
   createDisposableTestDatabase,
@@ -18,6 +19,7 @@ import {
   type DisposableTestDatabase,
   TEST_POOL,
 } from "./support/database";
+import { ENDS_WORK } from "./support/ends-work";
 import { FICTIONAL_LEGAL } from "./support/fictional-legal";
 
 const START_TIMEOUT_MS = 60_000;
@@ -246,6 +248,57 @@ test(
         expect((await phone(origin, "createTask", task)).result).toMatchObject({
           error: { code: "consent_required" },
         });
+
+        // 同意以前，停下和关掉已有的活不拦，每个入口都真的到得了它自己的处理；打开照旧要先同意。
+        const ask = (method: string, path: string, body?: unknown) =>
+          fetch(`${origin}${path}`, {
+            method,
+            headers: { cookie, origin, "content-type": "application/json" },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          });
+        for (const [method, path, body] of ENDS_WORK) {
+          // 这里没有配员工电脑，这一个入口不在。
+          if (path.startsWith("/api/computers/")) continue;
+          const answer = await ask(method, path, body);
+          // 处理它的那段代码答的是 JSON（多半是「没有这一件」）；没有这个入口时答的是一句纯文本。
+          expect([method, path, answer.headers.get("content-type")]).toEqual([
+            method,
+            path,
+            "application/json",
+          ]);
+          expect([method, path, answer.status]).not.toEqual([
+            method,
+            path,
+            403,
+          ]);
+        }
+        const { user } = await (await ask("GET", "/api/me")).json();
+        const [automation, device] = await runAsTenant(user.id, () =>
+          Promise.all([
+            database
+              .insert(automations)
+              .values({
+                name: "每天的简报",
+                target: { kind: "waker", agentId: "a-1" },
+              })
+              .returning()
+              .then(([row]) => row),
+            database
+              .insert(registeredDevices)
+              .values({ deviceId: "d-1", name: "电脑", tokenHash: "x" })
+              .returning()
+              .then(([row]) => row),
+          ]),
+        );
+        const enabled = `/api/automations/${automation?.id}/enabled`;
+        expect((await ask("PUT", enabled, { enabled: true })).status).toBe(403);
+        const off = await ask("PUT", enabled, { enabled: false });
+        expect(await off.json()).toMatchObject({
+          automation: { enabled: false },
+        });
+        expect((await ask("DELETE", `/api/devices/${device?.id}`)).status).toBe(
+          200,
+        );
 
         const { consent } = (await phone(origin, "getQuota")).result;
         expect(consent.label).toBe("1.0");

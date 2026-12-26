@@ -7,6 +7,7 @@ import {
   CONSENT_DUE_MESSAGE,
   consentDue,
 } from "../legal/gate";
+import { onlyStopsWork } from "../legal/holding-back";
 import { runAsTenant } from "../tenant/context";
 import type { XiongBaoRole } from "./roles";
 
@@ -122,11 +123,13 @@ export function createRequireUser(
     });
     /*
      * Refused here, for every route, rather than by the routes that are known to cost something: a new
-     * one is covered before anybody thinks about it. Reading stays open, so they can see what is theirs.
+     * one is covered before anybody thinks about it. Reading stays open, so they can see what is theirs,
+     * and so does putting an end to it.
      */
     if (
       !mayBeforeConsent(context.req.method, context.req.path) &&
-      (await consentDue(session.user.id))
+      (await consentDue(session.user.id)) &&
+      !(await onlyStopsWork(context.req.raw, context.req.path))
     )
       return context.json(
         { error: CONSENT_DUE_MESSAGE, code: CONSENT_DUE_CODE },

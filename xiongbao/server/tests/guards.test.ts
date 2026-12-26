@@ -8,6 +8,7 @@ import {
   CONSENT_DUE_MESSAGE,
   configureConsentGate,
 } from "../src/legal/gate";
+import { ADMIN_ENDS_WORK, ENDS_WORK, STILL_WAITS } from "./support/ends-work";
 import { testEnvironment } from "./support/environment";
 
 const config = loadConfig({
@@ -109,6 +110,7 @@ describe("before the terms in force are agreed to", () => {
   /** A route for everything behind the guard, saying which of them a request got through to. */
   function guarded(userId: string) {
     const reached: string[] = [];
+    const bodies: string[] = [];
     const app = new Hono<{ Variables: AppVariables }>();
     app.use(
       "*",
@@ -116,20 +118,30 @@ describe("before the terms in force are agreed to", () => {
         rolesForUser: async () => ["user"],
       }),
     );
-    app.all("*", (context) => {
+    app.all("*", async (context) => {
       reached.push(`${context.req.method} ${context.req.path}`);
+      // The raw request, as some of the routes read it.
+      bodies.push(await context.req.raw.text());
       return context.json({ ok: true });
     });
-    const ask = (method: string, path: string) =>
-      app.request(`http://xiongbao.local${path}`, { method });
-    return { ask, reached };
+    const ask = (method: string, path: string, body?: unknown) =>
+      app.request(`http://xiongbao.local${path}`, {
+        method,
+        ...(body === undefined
+          ? {}
+          : {
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(body),
+            }),
+      });
+    return { ask, reached, bodies };
   }
 
   const CHANGES = [
     ["POST", "/api/channels"],
     ["PATCH", "/api/me/preferences"],
     ["PUT", "/api/routines/r-1"],
-    ["DELETE", "/api/channels/c-1"],
+    ["DELETE", "/api/knowledge/notebooks/n-1"],
     // Only taking a phone off the push list is open, not putting one on it.
     ["POST", "/api/delivery/devices"],
     ["POST", "/api/delivery/devices/d-1"],
@@ -180,6 +192,48 @@ describe("before the terms in force are agreed to", () => {
       const response = await ask(method, path);
       expect([method, path, response.status]).toEqual([method, path, 200]);
     }
+  });
+
+  test("ending work or switching it off gets through, and the route still reads what was sent", async () => {
+    configureConsentGate({
+      version: "guards-ends-work",
+      contentDigest: "",
+      due: async () => true,
+    });
+    const { ask, bodies } = guarded("member");
+    const asked = [...ENDS_WORK, ...ADMIN_ENDS_WORK];
+
+    for (const [method, path, body] of asked)
+      expect([method, path, (await ask(method, path, body)).status]).toEqual([
+        method,
+        path,
+        200,
+      ]);
+    expect(bodies).toEqual(
+      asked.map(([, , body]) =>
+        body === undefined ? "" : JSON.stringify(body),
+      ),
+    );
+  });
+
+  test("the same switch the other way, giving work to somebody else and answering a Bot still wait", async () => {
+    let agreed = false;
+    configureConsentGate({
+      version: "guards-still-waits",
+      contentDigest: "",
+      due: async () => !agreed,
+    });
+    const { ask, reached } = guarded("member");
+
+    for (const [method, path, body] of STILL_WAITS) {
+      const { status } = await ask(method, path, body);
+      expect([method, path, body, status]).toEqual([method, path, body, 403]);
+    }
+    expect(reached).toEqual([]);
+
+    agreed = true;
+    for (const [method, path, body] of STILL_WAITS)
+      expect((await ask(method, path, body)).status).toBe(200);
   });
 
   test("one person's agreement still to come refuses nobody else", async () => {
