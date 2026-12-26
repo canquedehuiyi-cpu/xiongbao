@@ -18,11 +18,9 @@ import { runAsTenant } from "../../src/tenant/context";
  */
 type Body = () => unknown;
 /** What bun's `test` and hooks take: a body whose result, if any, is a promise to wait for. */
-const framed =
-  (body: Body) =>
-  async (): Promise<void> => {
-    await runAsTenant("platform", body);
-  };
+const framed = (body: Body) => async (): Promise<void> => {
+  await runAsTenant("platform", body);
+};
 /**
  * One row's arguments, the way `bun:test`'s `each` hands them over: an array row is spread into the
  * body's parameters, anything else is its one argument.

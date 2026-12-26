@@ -1,6 +1,8 @@
 import { describe, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
+import { createDirectoryClaims } from "../src/auth/directory-claims";
+import { createDirectoryTakeover } from "../src/auth/directory-takeover";
 import { accounts, revokedAccess, ssoProviders, users } from "../src/db/schema";
 import {
   accountsOf,
@@ -391,6 +393,12 @@ describe("somebody the directory has twice, from before its sign-in was named", 
   /** An administrator restores the person at this address on the People page. */
   const restores = (email: string) =>
     database.delete(revokedAccess).where(eq(revokedAccess.email, email));
+  const removes = (email: string) =>
+    database
+      .insert(revokedAccess)
+      .values({ email, revokedBy: "an-administrator" });
+  /** What stopped them was said of the other one the directory has of them. */
+  const withAnother = "scim:directory:with-another";
   const everyWay = ["okta", "microsoft", "acme", "entra", "saml"] as const;
 
   for (const way of everyWay)
@@ -401,7 +409,7 @@ describe("somebody the directory has twice, from before its sign-in was named", 
 
       await app.directorySetsActive(made.scimId, false);
       expect(await sessionsOf(userId)).toEqual([]);
-      expect(await banAt(who.email)).toBe("scim:directory");
+      expect(await banAt(who.email)).toBe(withAnother);
       expect((await arrive(who)).userId).toBeNull();
 
       await app.directorySetsActive(made.scimId, true);
@@ -416,7 +424,7 @@ describe("somebody the directory has twice, from before its sign-in was named", 
       await app.directoryDeletes(made.scimId);
       expect(await sessionsOf(userId)).toEqual([]);
       expect(await sessionsOf(bystander.userId ?? "")).toHaveLength(1);
-      expect(await banAt(who.email)).toBe("scim:directory");
+      expect(await banAt(who.email)).toBe(withAnother);
       expect((await arrive(who)).userId).toBeNull();
 
       // Restoring one of the two leaves them removed: the directory's word was about both.
@@ -444,14 +452,40 @@ describe("somebody the directory has twice, from before its sign-in was named", 
       );
       await restores(`alias-${who.email}`);
       expect(await arrive(who)).toEqual({ userId, error: null });
+
+      // The one nobody uses, removed here later on, is that one and no more.
+      await removes(`alias-${who.email}`);
+      expect(await arrive(who)).toEqual({ userId, error: null });
     });
+
+  test("nor when an administrator had removed the one the directory then deleted", async () => {
+    const who = person("twice");
+    const { arrive, userId } = await hadTwice(
+      "okta",
+      who,
+      async (app, scimId) => {
+        await removes(`alias-${who.email}`);
+        await app.directoryDeletes(scimId);
+      },
+    );
+    expect(await arrive(who)).toEqual({
+      userId: null,
+      error: "directory_person_inactive",
+    });
+    await restores(`alias-${who.email}`);
+    expect(await arrive(who)).toEqual({ userId, error: null });
+  });
 
   test("when it deletes them in a company with more people than are read at a time", async () => {
     const who = person("twice");
     const { app, userId, made } = await hadTwice("entra", who);
-    // Read in the order of their ids, and all of these come before theirs.
+    // Read in the order of their ids: theirs is the first after all of these.
+    await database
+      .update(accounts)
+      .set({ id: "000001" })
+      .where(eq(accounts.userId, userId));
     const colleague = (n: number) => `000000-${String(n).padStart(4, "0")}`;
-    const many = Array.from({ length: 501 }, (_, n) => colleague(n));
+    const many = Array.from({ length: 500 }, (_, n) => colleague(n));
     await database
       .insert(users)
       .values(
@@ -469,12 +503,63 @@ describe("somebody the directory has twice, from before its sign-in was named", 
     );
     try {
       await app.directoryDeletes(made.scimId);
-      expect(await banAt(who.email)).toBe("scim:directory");
+      expect(await banAt(who.email)).toBe(withAnother);
       expect(await sessionsOf(userId)).toEqual([]);
+
+      // Also when somebody who was read already is gone by the time the next ones are.
+      const { adapter } = await app.auth.$context;
+      const { alsoTheirs } = createDirectoryTakeover({
+        connectionId: "directory",
+        signInProvider: "entra",
+        environment: {},
+        claims: createDirectoryClaims(database, "directory"),
+        auditStore: undefined,
+      });
+      let pages = 0;
+      const others = await alsoTheirs(
+        { userId: made.userId, active: false },
+        {
+          ...adapter,
+          findMany: async <T>(
+            query: Parameters<typeof adapter.findMany>[0],
+          ) => {
+            const rows = await adapter.findMany<T>(query);
+            if (rows.length === 500 && pages++ === 0)
+              await database.delete(users).where(eq(users.id, colleague(0)));
+            return rows;
+          },
+        },
+      );
+      expect(pages).toBe(1);
+      expect(others).toEqual([userId]);
     } finally {
-      await database.delete(users).where(inArray(users.id, many));
+      await database.delete(users).where(inArray(users.id, [...many, userId]));
     }
   });
+
+  for (const gone of ["deactivated", "deleted"] as const)
+    test(`also when the company's Entra application was replaced, and opens the directory's one since, ${gone}`, async () => {
+      const who = person("twice");
+      const { app, userId, made } = await hadTwice("entra", who);
+      // Entra names them otherwise in every application, so the new one finds no account of theirs.
+      const since = await app.sso("entra", entra, {
+        ...claimsOf(who),
+        sub: `another-pairwise-${who.id}`,
+        oid: who.id,
+        tid: TENANT,
+      });
+      expect(since).toEqual({ userId: made.userId, error: null });
+      // Whichever of the two is read first.
+      await database
+        .update(accounts)
+        .set({ id: "0" })
+        .where(eq(accounts.userId, made.userId));
+      if (gone === "deleted") await app.directoryDeletes(made.scimId);
+      else await app.directorySetsActive(made.scimId, false);
+      expect(await sessionsOf(userId)).toEqual([]);
+      expect(await banAt(who.email)).toBe(withAnother);
+      await database.delete(accounts).where(eq(accounts.id, "0"));
+    });
 
   /**
    * They came back under a new id, and their one account is opened by both. The directory made a second
@@ -515,7 +600,7 @@ describe("somebody the directory has twice, from before its sign-in was named", 
         // The one they use does stop them, and lets them back in.
         await app.directorySetsActive(here.scimId, false);
         expect(await sessionsOf(userId)).toEqual([]);
-        expect(await banAt(old.email)).toBe("scim:directory");
+        expect(await banAt(old.email)).toBe(withAnother);
         await app.directorySetsActive(here.scimId, true);
         expect(await arrive(now)).toEqual({ userId, error: null });
         expect((await arrive(old)).error).toBe("directory_person_inactive");
@@ -552,6 +637,34 @@ describe("somebody the directory has twice, from before its sign-in was named", 
     expect((await arrive(now)).userId).toBeNull();
     await restores(old.email);
     expect(await arrive(now)).toEqual({ userId, error: null });
+
+    // Restored, it is stopped and let back in by the id they use like any other.
+    await app.directorySetsActive(here.scimId, false);
+    expect((await arrive(now)).userId).toBeNull();
+    await app.directorySetsActive(here.scimId, true);
+    expect(await arrive(now)).toEqual({ userId, error: null });
+  });
+
+  test("both their ids are told apart when the directory changes them at the same moment", async () => {
+    const { app, arrive, userId, old, now, left, here } =
+      await hadThrice("okta");
+    for (let round = 0; round < 10; round++) {
+      expect((await arrive(now)).userId).toBe(userId);
+      await Promise.all([
+        app.directorySetsActive(left.scimId, false),
+        app.directorySetsActive(here.scimId, false),
+      ]);
+      expect(await banAt(old.email)).toBe(withAnother);
+      expect(await sessionsOf(userId)).toEqual([]);
+
+      await app.directorySetsActive(left.scimId, true);
+      await Promise.all([
+        app.directorySetsActive(left.scimId, false),
+        app.directorySetsActive(here.scimId, true),
+      ]);
+      expect(await banAt(old.email)).toBeUndefined();
+      await app.directorySetsActive(left.scimId, true);
+    }
   });
 
   test("whom the directory means is stopped even when that sign-in is set up wrongly", async () => {

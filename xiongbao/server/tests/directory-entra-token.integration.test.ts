@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, expect } from "bun:test";
 import { eq } from "drizzle-orm";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { decodeJwt, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createEntra } from "../src/auth/entra";
 import { EntraTokenRefusedError } from "../src/auth/entra-refusal";
-import { revokedAccess } from "../src/db/schema";
+import { accounts, revokedAccess } from "../src/db/schema";
 import {
   database,
   deployment,
@@ -26,7 +26,20 @@ const APP_ID = "0a0a0a0a-0000-4000-8000-00000000abcd";
 const keys = await generateKeyPair("RS256");
 const jwk = { ...(await exportJWK(keys.publicKey)), kid: "k", use: "sig" };
 
-/** Microsoft's keys, and its token endpoint, which gives whoever asks a token for the other system. */
+/** A token to XiongBao's own API, as one of this company's apps gets for this person. */
+const apiToken = (claims: Record<string, unknown>) =>
+  new SignJWT({ ...claims, scp: "access_as_user", azp: APP_ID })
+    .setProtectedHeader({ alg: "RS256", kid: "k" })
+    .setIssuer(entra.issuer)
+    .setAudience("client")
+    .setIssuedAt()
+    .setExpirationTime("1h")
+    .sign(keys.privateKey);
+
+/**
+ * Microsoft's keys, and its token endpoint: a sign-in can be refreshed, and whoever asks for a token to
+ * the other system is given one that says whom it is for.
+ */
 let real: typeof fetch;
 beforeAll(() => {
   real = globalThis.fetch;
@@ -34,9 +47,27 @@ beforeAll(() => {
     const url = input instanceof Request ? input.url : String(input);
     if (url.includes("/discovery/v2.0/keys"))
       return Response.json({ keys: [jwk] });
-    if (String(init?.body).includes("on_behalf_of"))
-      return Response.json({ access_token: "for-hr", expires_in: 3_600 });
-    return real(input, init);
+    const asked = new URLSearchParams(
+      init?.body instanceof URLSearchParams ? init.body : undefined,
+    );
+    if (asked.get("requested_token_use") === "on_behalf_of")
+      return Response.json({
+        access_token: `for-hr-as-${decodeJwt(asked.get("assertion") ?? "").oid}`,
+        expires_in: 3_600,
+      });
+    const refreshed = asked.get("refresh_token");
+    if (refreshed)
+      return Response.json({
+        access_token: await apiToken({ oid: refreshed, tid: TENANT }),
+        expires_in: 3_600,
+      });
+    const response = await real(input, init);
+    if (!url.endsWith("/oauth2/v2.0/token") || !response.ok) return response;
+    const body = (await response.json()) as { id_token: string };
+    return Response.json({
+      ...body,
+      refresh_token: decodeJwt(body.id_token).oid,
+    });
   }) as typeof fetch;
 });
 afterAll(() => {
@@ -44,6 +75,7 @@ afterAll(() => {
 });
 
 type Who = { id: string; email: string; verified?: boolean };
+const as = (who: Who) => `for-hr-as-${who.id}`;
 const claimsOf = (who: Who) => ({
   sub: `pairwise-${who.id}`,
   oid: who.id,
@@ -90,25 +122,15 @@ function withTokens(signInProvider?: string) {
     signsIn: (who: Who) => app.social("microsoft", entra, claimsOf(who)),
     /** Whom a request with this person's token is taken for. */
     async calls(who: Who) {
-      const token = await new SignJWT({
-        ...claimsOf(who),
-        scp: "access_as_user",
-        azp: APP_ID,
-      })
-        .setProtectedHeader({ alg: "RS256", kid: "k" })
-        .setIssuer(entra.issuer)
-        .setAudience("client")
-        .setIssuedAt()
-        .setExpirationTime("1h")
-        .sign(keys.privateKey);
+      const token = await apiToken(claimsOf(who));
       const session = await tokens.sessionFrom(
         new Headers({ authorization: `Bearer ${token}` }),
       );
       return session?.user.id ?? null;
     },
     /** What XiongBao then takes to another of the company's systems as them, a routine's run included. */
-    reaches: (userId: string) =>
-      tokens.tokenFor(userId, "api://hr/.default").catch(() => null),
+    reaches: (userId: string, scope = "api://hr/.default") =>
+      tokens.tokenFor(userId, scope).catch(() => null),
     /** Why it does not, as whoever set the routine up is told. */
     refusedAs: (userId: string) =>
       tokens.tokenFor(userId, "api://hr/.default").then(
@@ -136,7 +158,7 @@ test("an id the directory deleted before its sign-in is named opens nothing by t
   expect(await calls(who)).toBeNull();
   await database.delete(revokedAccess).where(eq(revokedAccess.email, alias));
   expect(await calls(who)).toBe(userId);
-  expect(await reaches(userId)).toBe("for-hr");
+  expect(await reaches(userId)).toBe(as(who));
 });
 
 test("somebody who came back is let through by the id they have now", async () => {
@@ -162,10 +184,61 @@ test("somebody who came back is let through by the id they have now", async () =
   expect(own.userId).toBe(userId);
   expect(await calls(old)).toBeNull();
   expect(await calls(now)).toBe(userId);
-  expect(await reaches(userId)).toBe("for-hr");
+  expect(await reaches(userId)).toBe(as(now));
   await app.directorySetsActive(own.scimId, false);
   expect(await calls(now)).toBeNull();
   expect(await reaches(userId)).toBeNull();
+});
+
+/** Their one account is opened by two Microsoft ids, and the directory has an entry for each. */
+async function withTwoIds() {
+  const before = withTokens();
+  const now = { ...person("back"), verified: true };
+  const old = { ...now, id: crypto.randomUUID() };
+  const { userId } = await before.signsIn(now);
+  if (!userId) throw new Error("not signed in");
+  // The one they used last, so whatever is newest is this one's.
+  expect((await before.signsIn(old)).userId).toBe(userId);
+  const left = await before.app.directoryCreates({
+    email: `left-${old.email}`,
+    externalId: old.id,
+  });
+  const here = await before.app.directoryCreates({
+    email: `here-${old.email}`,
+    externalId: now.id,
+  });
+  return { userId, old, now, left, here, ...withTokens("microsoft") };
+}
+
+for (const gone of ["deactivated", "deleted"] as const)
+  test(`nothing is reached as the id that was ${gone}, by their stored sign-in`, async () => {
+    const { app, userId, old, now, left, reaches } = await withTwoIds();
+    expect(await reaches(userId)).toBe(as(old));
+    if (gone === "deleted") await app.directoryDeletes(left.scimId);
+    else await app.directorySetsActive(left.scimId, false);
+    expect(await reaches(userId)).toBe(as(now));
+    expect(await reaches(userId, "api://crm/.default")).toBe(as(now));
+  });
+
+test("nor by the token an app sent before, and the other id's is kept when that one comes again", async () => {
+  const { app, userId, old, now, left, here, calls, reaches, refusedAs } =
+    await withTwoIds();
+  await database
+    .update(accounts)
+    .set({ refreshToken: null })
+    .where(eq(accounts.userId, userId));
+  expect(await calls(old)).toBe(userId);
+  expect(await reaches(userId)).toBe(as(old));
+  await app.directorySetsActive(left.scimId, false);
+  expect(await refusedAs(userId)).toBe("no-sign-in");
+  expect(await calls(now)).toBe(userId);
+  expect(await calls(old)).toBeNull();
+  expect(await reaches(userId)).toBe(as(now));
+
+  // What was refused is not kept for the day that id is active again.
+  await app.directorySetsActive(left.scimId, true);
+  await app.directorySetsActive(here.scimId, false);
+  expect(await refusedAs(userId)).toBe("no-sign-in");
 });
 
 test("somebody the directory made who has not signed in with Microsoft is told so, not that they are out", async () => {
@@ -208,16 +281,16 @@ for (const named of [true, false])
     });
     expect(made.userId).not.toBe(userId);
 
-    const { app, calls, signsIn, reaches } = withTokens("microsoft");
+    const { app, calls, signsIn, reaches, refusedAs } = withTokens("microsoft");
     expect(await calls(who)).toBe(userId);
-    expect(await reaches(userId)).toBe("for-hr");
+    expect(await reaches(userId)).toBe(as(who));
     await (named ? app : before.app).directorySetsActive(made.scimId, false);
     if (named) expect(await sessionsOf(userId)).toEqual([]);
     expect((await signsIn(who)).error).toBe("directory_person_inactive");
-    expect(await reaches(userId)).toBeNull();
+    expect(await refusedAs(userId)).toBe("not-admitted");
     expect(await calls(who)).toBeNull();
 
     await app.directorySetsActive(made.scimId, true);
     expect(await calls(who)).toBe(userId);
-    expect(await reaches(userId)).toBe("for-hr");
+    expect(await reaches(userId)).toBe(as(who));
   });

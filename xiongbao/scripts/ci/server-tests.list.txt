@@ -452,6 +452,7 @@ tests/directory-claims-address.integration.test.ts
 tests/directory-claims-at-once.integration.test.ts
 tests/directory-claims.integration.test.ts
 tests/directory-entra-token.integration.test.ts
+tests/directory-eviction.integration.test.ts
 tests/directory-first-sign-in.integration.test.ts
 tests/directory-rename-with-work.integration.test.ts
 tests/directory-sign-in-address.integration.test.ts

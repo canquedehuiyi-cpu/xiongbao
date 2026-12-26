@@ -77,14 +77,40 @@ export let database: Database;
 let disposable: DisposableTestDatabase | undefined;
 let auditStore: AuditStore;
 
+/** A connection of its own to that database, as one of the tests' roles. */
+export const connected = (
+  variable:
+    | "TEST_DATABASE_URL"
+    | "TEST_DATABASE_ADMIN_URL"
+    | "TEST_ROLE_WRITER_DATABASE_URL",
+) => {
+  const url = new URL(process.env[variable] ?? "");
+  url.pathname = `/${disposable?.databaseName}`;
+  return { url: url.href, client: postgres(url.href, { max: 1 }) };
+};
+
+/** Run this while every write to a table waits: what it started goes on once it is over. */
+export async function whileWritesWait(
+  table: string,
+  work: () => Promise<void>,
+): Promise<void> {
+  const { client: owner } = connected("TEST_DATABASE_ADMIN_URL");
+  try {
+    await owner.begin(async (transaction) => {
+      await transaction.unsafe(`LOCK TABLE ${table} IN SHARE MODE`);
+      await work();
+    });
+  } finally {
+    await owner.end({ timeout: 5 });
+  }
+}
+
 /** Run this while the database refuses every write to a table, as its owner has to arrange. */
 export async function whileWritesFail(
   table: string,
   work: () => Promise<void>,
 ): Promise<void> {
-  const url = new URL(process.env.TEST_DATABASE_ADMIN_URL ?? "");
-  url.pathname = `/${disposable?.databaseName}`;
-  const owner = postgres(url.href, { max: 1 });
+  const { client: owner } = connected("TEST_DATABASE_ADMIN_URL");
   try {
     await owner.unsafe(`
       CREATE FUNCTION refuse_write() RETURNS trigger LANGUAGE plpgsql
@@ -94,24 +120,6 @@ export async function whileWritesFail(
     await work();
   } finally {
     await owner.unsafe("DROP FUNCTION IF EXISTS refuse_write() CASCADE");
-    await owner.end({ timeout: 5 });
-  }
-}
-
-/** Nobody can read or write this table until `work` lets go of it: whatever asks waits. */
-export async function whileHeld(
-  table: string,
-  work: () => Promise<void>,
-): Promise<void> {
-  const url = new URL(process.env.TEST_DATABASE_ADMIN_URL ?? "");
-  url.pathname = `/${disposable?.databaseName}`;
-  const owner = postgres(url.href, { max: 1 });
-  try {
-    await owner.begin(async (transaction) => {
-      await transaction.unsafe(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`);
-      await work();
-    });
-  } finally {
     await owner.end({ timeout: 5 });
   }
 }
@@ -506,6 +514,7 @@ export function deployment(
         email: string;
         externalId?: string;
         displayName?: string;
+        title?: string;
         active: boolean;
       },
     ) {
@@ -514,6 +523,7 @@ export function deployment(
         userName: person.email,
         ...(person.externalId ? { externalId: person.externalId } : {}),
         ...(person.displayName ? { displayName: person.displayName } : {}),
+        ...(person.title ? { title: person.title } : {}),
         emails: [{ value: person.email, primary: true, type: "work" }],
         active: person.active,
       });
