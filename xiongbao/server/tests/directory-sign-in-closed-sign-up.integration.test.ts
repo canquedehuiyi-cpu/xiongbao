@@ -54,7 +54,10 @@ describe("with public sign-up closed", () => {
     },
     "a registered SAML provider": async () => {
       await deployment().registersSaml("acme-saml");
-      const invite = deployment({ signUp: "invite", signInProvider: "acme-saml" });
+      const invite = deployment({
+        signUp: "invite",
+        signInProvider: "acme-saml",
+      });
       return {
         invite,
         arrive: (who: ReturnType<typeof person>) =>
@@ -62,7 +65,11 @@ describe("with public sign-up closed", () => {
       };
     },
     "Okta in the environment": async () => {
-      const invite = deployment({ signUp: "invite", okta: true, signInProvider: "okta" });
+      const invite = deployment({
+        signUp: "invite",
+        okta: true,
+        signInProvider: "okta",
+      });
       return {
         invite,
         arrive: (who: ReturnType<typeof person>) =>
@@ -70,7 +77,11 @@ describe("with public sign-up closed", () => {
       };
     },
     "Microsoft in the environment": async () => {
-      const invite = deployment({ signUp: "invite", microsoft: TENANT, signInProvider: "microsoft" });
+      const invite = deployment({
+        signUp: "invite",
+        microsoft: TENANT,
+        signInProvider: "microsoft",
+      });
       return {
         invite,
         arrive: (who: ReturnType<typeof person>) =>
@@ -104,7 +115,11 @@ describe("with public sign-up closed", () => {
     });
 
   test("a stranger from GitHub is still turned away, directory or not", async () => {
-    const invite = deployment({ signUp: "invite", okta: true, signInProvider: "okta" });
+    const invite = deployment({
+      signUp: "invite",
+      okta: true,
+      signInProvider: "okta",
+    });
     const stranger = person("stranger");
     expect(await invite.social("github", github, claimsOf(stranger))).toEqual({
       userId: null,
@@ -114,7 +129,11 @@ describe("with public sign-up closed", () => {
   });
 
   test("GitHub does not get in on the directory's newcomer's address", async () => {
-    const invite = deployment({ signUp: "invite", okta: true, signInProvider: "okta" });
+    const invite = deployment({
+      signUp: "invite",
+      okta: true,
+      signInProvider: "okta",
+    });
     const who = person();
     const { userId } = await invite.directoryCreates({
       email: who.email,
