@@ -8,6 +8,8 @@ import {
   devicePairCodes,
   OFFLINE_AFTER_MS,
   registeredDevices,
+  threadRuns,
+  threads,
   users,
 } from "../src/db/schema";
 import { createDeviceChannel } from "../src/devices/channel";
@@ -16,6 +18,7 @@ import { createPersonDeviceSelector } from "../src/devices/selection";
 import { runnerMessage } from "../src/devices/socket";
 import { createDeviceStore } from "../src/devices/store";
 import { runAsTenant } from "../src/tenant/context";
+import { createLastTurnRoutes } from "../src/threads/last-turn";
 import { createUserPreferencesStore } from "../src/user-preferences";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -519,7 +522,7 @@ async function person(name: string) {
       return claimed?.device.inUse;
     },
     use: async (device: string, by = routes, body?: unknown) =>
-      call<{ error?: string; elsewhere?: true }>(
+      call<{ error?: string; not?: "gone" | "theirs" }>(
         by,
         "POST",
         `/${(await row(device)).id}/use`,
@@ -639,8 +642,20 @@ test("several and none said, one is removed: the one that is left is not used un
   await me.neverSaid();
   await me.remove("desk");
   expect(await me.used()).toContain("还没有选员工用哪一台");
+  // Nor is the one that was removed, once it is paired again: they never said it was the one.
+  expect(await me.pair("desk")).toBeFalse();
+  expect(await me.used()).toContain("还没有选员工用哪一台");
   expect((await me.use("old")).status).toBe(204);
   expect(await me.used()).toBe("old");
+  // All of them gone before it was ever said: the next one connected is the one, as for anybody.
+  const cleared = await person("leftover-cleared");
+  await cleared.pair("desk");
+  await cleared.pair("old");
+  await cleared.neverSaid();
+  await cleared.remove("desk");
+  await cleared.remove("old");
+  expect(await cleared.pair("new")).toBeTrue();
+  expect(await cleared.used()).toBe("new");
   // With a single one nothing was ever open: it goes, and the next one connected is the one.
   const single = await person("leftover-single");
   await single.pair("desk");
@@ -650,45 +665,338 @@ test("several and none said, one is removed: the one that is left is not used un
   expect(await single.used()).toBe("new");
 });
 
-test("one card in several windows goes on by itself once; a press goes on all the same", async () => {
+/** A conversation of theirs, with the runs that have started in it: the last is the newest. */
+async function conversationOf(me: { id: string }, runs = 1) {
+  const threadId = randomUUID();
+  await runAsTenant(me.id, () =>
+    database.insert(threads).values({ id: threadId, agentId: "bot" }),
+  );
+  const spoken = async () => {
+    const id = randomUUID();
+    await runAsTenant(me.id, () =>
+      database.insert(threadRuns).values({ id, threadId, agentId: "bot" }),
+    );
+    return { threadId, runId: id };
+  };
+  let after = await spoken();
+  for (let run = 1; run < runs; run += 1) after = await spoken();
+  return { conversation: `chat-${threadId}`, after, spoken };
+}
+
+type Card = {
+  card: unknown;
+  conversation?: string;
+  byItself?: boolean;
+  after?: unknown;
+  again?: boolean;
+};
+
+test("one card in several windows goes on by itself once, also when they answer at the same moment", async () => {
   const me = await person("windows");
   await me.pair("desk");
   await me.pair("laptop");
-  const going = (card: string, byItself: boolean, device = "desk") =>
-    me.use(device, me.routes, { card, byItself });
   for (let round = 0; round < 5; round += 1) {
+    const { spoken: _, ...chat } = await conversationOf(me);
     const answers = await Promise.all(
       ["desk", "laptop", "desk"].map((device) =>
-        going(`call-${round}`, true, device),
+        me.use(device, me.routes, {
+          card: `call-${round}`,
+          ...chat,
+          byItself: true,
+        }),
       ),
     );
     const first = answers.findIndex((each) => each.status === 204);
     expect(answers.filter((each) => each.status === 204)).toHaveLength(1);
-    expect(answers.filter((each) => each.body?.elsewhere)).toHaveLength(2);
+    expect(answers.filter((each) => each.body?.not === "gone")).toHaveLength(2);
     // The window that came second changed nothing about which computer is used.
     expect(await me.used()).toBe(first === 1 ? "laptop" : "desk");
   }
-  expect((await going("call-4", false, "laptop")).status).toBe(204);
-  expect(await me.used()).toBe("laptop");
-  // Pressed in one window first: the other does not go on by itself after it.
-  expect((await going("call-5", false)).status).toBe(204);
-  expect((await going("call-5", true)).body.elsewhere).toBeTrue();
-  // Somebody else's conversation is another person's: nothing of theirs is touched.
-  const other = await person("windows-other");
-  await other.pair("desk");
-  expect(
-    (await other.use("desk", other.routes, { card: "call-5", byItself: true }))
-      .status,
-  ).toBe(204);
-  // What the page never sends is not taken for a card.
-  for (const card of ["", 7, "x".repeat(201)])
-    expect(
-      (await me.use("desk", me.routes, { card, byItself: true })).status,
-    ).toBe(204);
-  const read = await runAsTenant(me.id, () =>
-    createUserPreferencesStore(database).read(me.id),
+});
+
+test("a card that went on already does not go on again: not after another card, not on a press that does not know", async () => {
+  const me = await person("again");
+  await me.pair("desk");
+  const chat = await conversationOf(me);
+  const other = await conversationOf(me);
+  const say = async (body: Card) => {
+    const answer = await me.use("desk", me.routes, body);
+    return answer.status === 204 ? "yes" : answer.body.not;
+  };
+  const first = { card: "a", conversation: chat.conversation };
+  expect(await say({ ...first, byItself: true, after: chat.after })).toBe(
+    "yes",
   );
-  expect(read).not.toHaveProperty("computerCard");
+  expect(
+    await say({
+      card: "b",
+      conversation: other.conversation,
+      byItself: true,
+      after: other.after,
+    }),
+  ).toBe("yes");
+  // A window that slept through all that.
+  expect(await say({ ...first, byItself: true, after: chat.after })).toBe(
+    "gone",
+  );
+  expect(await say({ ...first, byItself: false })).toBe("gone");
+  // They were told, and say it once more.
+  expect(await say({ ...first, byItself: false, again: true })).toBe("yes");
+  // The page that asked before and never got its word out, by itself: while nothing has run since.
+  const alone = { ...first, byItself: true, after: chat.after, again: true };
+  expect(await say(alone)).toBe("yes");
+  await chat.spoken();
+  expect(await say(alone)).toBe("theirs");
+});
+
+test("a page asks whether the turn it watched is still the last one, before a card of any app speaks", async () => {
+  const me = await person("last-turn");
+  const chat = await conversationOf(me);
+  let taken: string | undefined;
+  const asks = async (
+    { threadId, runId }: { threadId: string; runId: string },
+    as = me.id,
+  ) => {
+    const answer = await call<{ last?: boolean }>(
+      createLastTurnRoutes(database, actor(as), () => taken),
+      "GET",
+      `/${encodeURIComponent(threadId)}/last-turn?runId=${encodeURIComponent(runId)}`,
+    );
+    return answer.status === 200 ? answer.body.last : answer.status;
+  };
+  expect(await asks(chat.after)).toBeTrue();
+  taken = chat.after.runId;
+  expect(await asks(chat.after)).toBeTrue();
+  // Taken in by this server and nothing written of it yet: a word typed in another window just now.
+  taken = randomUUID();
+  expect(await asks(chat.after)).toBeFalse();
+  taken = undefined;
+  const newer = await chat.spoken();
+  expect(await asks(chat.after)).toBeFalse();
+  expect(await asks(newer)).toBeTrue();
+  // Another person learns nothing of it, not even that there is such a conversation.
+  const stranger = await person("last-turn-other");
+  expect(await asks(newer, stranger.id)).toBeFalse();
+  expect(await asks({ ...newer, threadId: randomUUID() })).toBeFalse();
+  for (const runId of ["", "x".repeat(201), "a\u0000b"])
+    expect(await asks({ ...newer, runId })).toBe(400);
+});
+
+test("nobody pressed: only after the turn the page watched end, while nothing has run since", async () => {
+  const me = await person("watched");
+  await me.pair("desk");
+  await me.pair("laptop");
+  const theirs = async (body: Card) => {
+    const answer = await me.use("laptop", me.routes, {
+      byItself: true,
+      ...body,
+    });
+    expect(answer.status).toBe(200);
+    expect(answer.body).toEqual({ not: "theirs" });
+    // Refused is refused: the computer is not changed either.
+    expect(await me.used()).toBe("desk");
+  };
+  const { conversation, after, spoken } = await conversationOf(me, 2);
+  await theirs({ card: "c", conversation });
+  await theirs({ card: "c", conversation, after: { threadId: 7 } });
+  await theirs({
+    card: "c",
+    conversation,
+    after: { ...after, runId: randomUUID() },
+  });
+  // They typed "go on" themselves in another window.
+  const newer = await spoken();
+  await theirs({ card: "c", conversation, after });
+  // No card at all, or one Postgres could not keep, is not leave to go on.
+  await theirs({ card: undefined, after: newer });
+  for (const card of ["", 7, "x".repeat(201), "a\u0000b", "\ud83d"])
+    await theirs({ card, conversation, after: newer });
+  // Another person's conversation says nothing about theirs.
+  const stranger = await conversationOf(await person("watched-other"));
+  await theirs({ card: "c", conversation, after: stranger.after });
+  expect(
+    (
+      await me.use("laptop", me.routes, {
+        card: "c",
+        conversation,
+        byItself: true,
+        after: newer,
+      })
+    ).status,
+  ).toBe(204);
+  expect(await me.used()).toBe("laptop");
+  // A press is their own word, and needs none of it.
+  expect(
+    (
+      await me.use("desk", me.routes, {
+        card: "d",
+        conversation,
+        byItself: false,
+      })
+    ).status,
+  ).toBe(204);
+  expect(await me.used()).toBe("desk");
+});
+
+test("「暂不」 in one window holds in the others, for the whole conversation, until they connect one there", async () => {
+  const me = await person("later");
+  await me.pair("desk");
+  const chat = await conversationOf(me);
+  const elsewhere = await conversationOf(me);
+  const tell = async (body: unknown, by = me.routes) =>
+    (await call(by, "POST", "/cards", { body })).status;
+  const alone = async (card: string, { conversation, after } = chat) => {
+    const answer = await me.use("desk", me.routes, {
+      card,
+      conversation,
+      byItself: true,
+      after,
+    });
+    return answer.status === 204 ? "yes" : answer.body.not;
+  };
+  expect(
+    await tell({ card: "a", conversation: chat.conversation, said: "later" }),
+  ).toBe(204);
+  expect(await alone("a")).toBe("theirs");
+  // The next card of the same conversation, too; another conversation is another matter.
+  expect(await alone("b")).toBe("theirs");
+  expect(await alone("c", elsewhere)).toBe("yes");
+  expect(
+    await tell({ card: "b", conversation: chat.conversation, said: "connect" }),
+  ).toBe(204);
+  expect(await alone("b")).toBe("yes");
+  // The one they said it on stays as they left it.
+  expect(await alone("a")).toBe("theirs");
+  // Somebody else's word is not theirs.
+  expect(
+    await tell(
+      { card: "z", conversation: elsewhere.conversation, said: "later" },
+      theirs,
+    ),
+  ).toBe(204);
+  expect(await alone("z", elsewhere)).toBe("yes");
+  for (const body of [
+    null,
+    {},
+    { card: "a" },
+    { card: "a", said: "gone" },
+    { card: "a\u0000", said: "later" },
+    { card: { a: 1 }, said: "later" },
+  ])
+    expect(await tell(body)).toBe(400);
+});
+
+test("a turn just taken in from another window, with nothing written yet, is not broken off", async () => {
+  const me = await person("entering");
+  await me.pair("desk");
+  const { conversation, after } = await conversationOf(me);
+  let last: string | undefined;
+  const routes = createDeviceRoutes(
+    store,
+    actor(me.id),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    true,
+    (threadId) => (threadId === after.threadId ? last : undefined),
+  );
+  const say = async (card: string, byItself: boolean) => {
+    const answer = await me.use("desk", routes, {
+      card,
+      conversation,
+      byItself,
+      ...(byItself ? { after } : {}),
+    });
+    return answer.status === 204 ? "yes" : answer.body.not;
+  };
+  last = randomUUID();
+  expect(await say("a", true)).toBe("theirs");
+  // A press is theirs to make whatever runs.
+  expect(await say("a", false)).toBe("yes");
+  // The turn the page watched is the last one here, or this server has not run the conversation.
+  last = after.runId;
+  expect(await say("b", true)).toBe("yes");
+  last = undefined;
+  expect(await say("c", true)).toBe("yes");
+});
+
+test("what was said on cards: one word to a card, the newest kept beside the other preferences, and not shown", async () => {
+  const me = await person("kept");
+  await me.pair("desk");
+  await me.pair("laptop");
+  expect((await me.use("laptop")).status).toBe(204);
+  const preferences = createUserPreferencesStore(database);
+  await runAsTenant(me.id, () =>
+    preferences.patch(me.id, { proactive: "off" }),
+  );
+  const cards = async () => {
+    const [row] = await runAsTenant(me.id, () =>
+      database
+        .select({ preferences: users.preferences })
+        .from(users)
+        .where(eq(users.id, me.id)),
+    );
+    const saved = row?.preferences as
+      | { computerCards?: { card: string }[] }
+      | undefined;
+    return saved?.computerCards ?? [];
+  };
+  for (let index = 0; index < 25; index += 1)
+    await store.sayOnCard(me.id, { card: `card-${index}`, said: "connect" });
+  expect((await cards()).map((each) => each.card)).toEqual(
+    Array.from({ length: 20 }, (_, index) => `card-${index + 5}`),
+  );
+  await store.sayOnCard(me.id, { card: "card-10", said: "later" });
+  expect((await cards()).filter((each) => each.card === "card-10")).toEqual([
+    { card: "card-10", said: "later" },
+  ] as never);
+  // Several windows at once lose none of it.
+  await Promise.all(
+    Array.from({ length: 10 }, (_, index) =>
+      store.sayOnCard(me.id, { card: `at-once-${index}`, said: "connect" }),
+    ),
+  );
+  expect(
+    (await cards()).filter((each) => each.card.startsWith("at-once-")),
+  ).toHaveLength(10);
+  expect(await me.used()).toBe("laptop");
+  const read = await runAsTenant(me.id, () => preferences.read(me.id));
+  expect(read).toMatchObject({ proactive: "off" });
+  expect(read).not.toHaveProperty("computerCards");
+});
+
+test("「暂不」 is not forgotten for many other cards since, and is lifted by connecting in the same conversation", async () => {
+  const me = await person("no-kept");
+  await me.pair("desk");
+  const chat = await conversationOf(me);
+  const { conversation } = chat;
+  const alone = async (card: string) => {
+    const answer = await me.use("desk", me.routes, {
+      card,
+      conversation,
+      after: chat.after,
+      byItself: true,
+    });
+    return answer.status === 204 ? "yes" : answer.body.not;
+  };
+  const elsewhere = async () => {
+    for (let index = 0; index < 30; index += 1)
+      await store.sayOnCard(me.id, {
+        card: `other-${index}`,
+        conversation: `chat-${index}`,
+        said: "connect",
+      });
+  };
+  await store.sayOnCard(me.id, { card: "a", conversation, said: "later" });
+  await elsewhere();
+  expect(await alone("a")).toBe("theirs");
+  expect(await alone("b")).toBe("theirs");
+  await store.sayOnCard(me.id, { card: "b", conversation, said: "connect" });
+  await elsewhere();
+  // What they said after the no counts, however long ago; the card they said it on stays as it was left.
+  expect(await alone("b")).toBe("yes");
+  expect(await alone("a")).toBe("theirs");
 });
 
 test("two computers paired at the same moment: one of them is used, and both know which", async () => {

@@ -27,32 +27,80 @@ export function mintPairCodeMutationOptions() {
 
 /** 断网时浏览器自己的话是英文的（「Failed to fetch」），换成人看得懂的；服务器说的照原样。 */
 const reached = (failed: unknown): never => {
-  throw failed instanceof RequestError
-    ? failed
+  if (failed instanceof RequestError) throw failed;
+  // 发出去了，等不到回话：服务器也许已经照办，不能说「什么都没有改」。
+  throw failed instanceof Error && failed.name === "TimeoutError"
+    ? new Error("服务器一直没有回应，不知道换过来没有。请再试一次。")
     : new Error("没有连上服务器，什么都没有改。请看一下网络，再试一次。");
+};
+
+/** A card in a conversation that asks for a computer, as the server keeps it: see {@link sayOnCard}. */
+type OnCard = { card: string; conversation?: string | undefined };
+
+/** What is about to go on with its task, and on whose word. */
+export type GoingOn = OnCard & {
+  /** Nobody pressed: only after the turn this page watched end, and while that is still the newest. */
+  byItself: boolean;
+  after?: { threadId: string; runId: string } | undefined;
+  /** They were told it may have gone on already, or this page itself has said so before: once more. */
+  again?: boolean;
 };
 
 /**
  * From here on employees use this computer of the person's, and no other until they say so again or
  * remove it. Answered before anything is sent on their behalf, so the task goes to the one they meant.
  *
- * `going` names the card in a conversation that is about to go on with its task, and whether anybody
- * pressed for it. False when nobody did and the same card has gone on in another window (a browser and
- * the desktop client share no storage): nothing was changed, and nothing may be said again.
+ * `going` names the card that is about to go on. Then the answer may be that nothing was changed and
+ * nothing may be said: `gone`, the same card went on already, perhaps in another window (a browser and
+ * the desktop client share no storage); `theirs`, nobody pressed and the person has moved on or said no
+ * in one, which this window has not read yet.
  */
 export async function chooseDevice(
   id: string,
-  going?: { card: string; byItself: boolean },
-): Promise<boolean> {
+  going?: GoingOn,
+): Promise<"yes" | "gone" | "theirs"> {
   const answer = await client(`/api/devices/${encodeURIComponent(id)}/use`, {
     method: "POST",
     ...(going ? { body: going } : {}),
+    signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
     fallback: "没能换到这台电脑，请再试一次。",
   }).catch(reached);
-  if (answer.status === 204) return true;
+  if (answer.status === 204) return "yes";
   const said: unknown = await answer.json().catch(() => null);
-  return (said as { elsewhere?: unknown } | null)?.elsewhere !== true;
+  return (said as { not?: unknown } | null)?.not === "gone" ? "gone" : "theirs";
 }
+
+/**
+ * A card says nothing and offers nothing while it waits for one of these, so none is waited for longer: a
+ * request that never comes back would leave every card on the page without a button.
+ */
+const ANSWER_WITHIN_MS = 8_000;
+
+/** One after another, so the last thing said is the last thing kept. */
+let saying: Promise<unknown> = Promise.resolve();
+
+/**
+ * What the person pressed on a card that asks for a computer: not now, or connect one. Kept on the
+ * server as well, for their other windows: a computer that comes online by itself is taken as leave to
+ * go on there, unless they said no here. Tried twice; a window that cannot reach the server says so
+ * about everything else already.
+ */
+export function sayOnCard(said: OnCard & { said: "later" | "connect" }): void {
+  const tell = () =>
+    client("/api/devices/cards", {
+      method: "POST",
+      body: said,
+      signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
+      fallback: "没能记下你的选择。",
+    });
+  saying = saying
+    .then(tell)
+    .catch(tell)
+    .catch(() => undefined);
+}
+
+/** Once everything said on a card has reached the server, or could not. */
+export const saidOnCards = (): Promise<unknown> => saying;
 
 /** The list says which one is used, and the line under the message box names it. */
 const refreshDevices = (queryClient: QueryClient) =>
@@ -63,7 +111,9 @@ const refreshDevices = (queryClient: QueryClient) =>
 
 export function chooseDeviceMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    mutationFn: (id: string) => chooseDevice(id),
+    mutationFn: async (id: string): Promise<void> => {
+      await chooseDevice(id);
+    },
     onSettled: () => refreshDevices(queryClient),
   });
 }

@@ -112,6 +112,12 @@ import {
   type StepLimitTracker,
 } from "@/lib/channels/step-limit";
 import {
+  beginWatchedTurn,
+  turnStopped,
+  useTurnEnd,
+  type WatchedTurn,
+} from "@/lib/channels/turn-end";
+import {
   createTurnStopTracker,
   type TurnStopTracker,
 } from "@/lib/channels/turn-notice";
@@ -1215,6 +1221,9 @@ export function ChannelChat({
   const runErrored = useRef(false);
   const stoppedByPerson = useRef(false);
   const offerNextStepsRef = useRef<() => void>(() => {});
+  const settleTurnRef = useRef<(turn: WatchedTurn) => Promise<void>>(
+    async () => {},
+  );
   const assistantMessagesBeforeRun = useRef<Set<string>>(new Set());
   /** The reply this turn last told the roster about, so a later run of the turn says only what's new. */
   const reportedReply = useRef<string | null>(null);
@@ -1317,6 +1326,8 @@ export function ChannelChat({
   const deliver = async (
     trimmed: string,
     attachments: Attachment[],
+    /** Watched from here, so its end is seen whether or not this screen is still up. */
+    turn: WatchedTurn,
     sent?: Message,
   ) => {
     // Wait briefly for the runtime agent instance before adding the message.
@@ -1438,6 +1449,7 @@ export function ChannelChat({
         started = true;
       },
     });
+    const unwatch = turn.watch(target);
     setRunsInFlight((count) => count + 1);
     try {
       await withVoiceContext(copilotCore, target.agentId, voiceHistory, () =>
@@ -1445,6 +1457,7 @@ export function ChannelChat({
       );
     } finally {
       watching.unsubscribe();
+      unwatch();
       setRunsInFlight((count) => count - 1);
     }
     if (!started && turnFailure.current === null && awaitingReply.current) {
@@ -1515,6 +1528,7 @@ export function ChannelChat({
       throw new Error("这位员工还在忙。等它做完，或者先让它停下。");
     }
 
+    const turn = beginWatchedTurn(channel.threadId);
     turnsRef.current += 1;
     turnsInFlightForStage.current = turnsRef.current;
     setTurnsInFlight(turnsRef.current);
@@ -1523,8 +1537,10 @@ export function ChannelChat({
       // The clock 「后台进行中」 counts from, until the server's own row says when the turn began.
       beginTurn(channel.id);
     }
+    let answered = false;
     try {
-      const reply = await deliver(trimmed, attachments, sent);
+      const reply = await deliver(trimmed, attachments, turn, sent);
+      answered = true;
       /*
        * The person left while this turn was running (holding control of the Bot's browser, say) and the turn went on
        * without this screen. The run-finished subscription that tells the roster what the Bot said went with it, so the
@@ -1541,6 +1557,9 @@ export function ChannelChat({
       }
       return reply;
     } finally {
+      // Before the composer hears it is idle, so no card offers Continue while the turn is looked at.
+      if (turn.over(answered, agentRef.current.messages))
+        void settleTurnRef.current(turn);
       turnsRef.current -= 1;
       turnsInFlightForStage.current = turnsRef.current;
       setTurnsInFlight(turnsRef.current);
@@ -1739,6 +1758,22 @@ export function ChannelChat({
   offerNextStepsRef.current = () => {
     void offerNextSteps();
   };
+  /*
+   * 这一轮正常说完了，再看有没有什么在等他答复，记给对话里的卡片（`lib/channels/turn-end.ts`）：没有，电脑连上以后
+   * 卡片才自动替他说「请继续」。收件箱是轮询的，所以现读一次；读不到就当在等，只给按钮。
+   */
+  settleTurnRef.current = async (turn) => {
+    const inbox = await Promise.race([
+      queryClient
+        .fetchQuery({ ...approvalInboxOptions(), staleTime: 0 })
+        .catch(() => undefined),
+      afterMs(5_000).then(() => undefined),
+    ]);
+    turn.settle(
+      inbox !== undefined &&
+        !waitingOnPerson(inbox, channel.id, channel.threadId),
+    );
+  };
   const answer = useMutation(answerPersonQuestionMutationOptions(queryClient));
   const [answeredId, setAnsweredId] = useState<string | null>(null);
   const answerTo = async (text: string, asked = question) => {
@@ -1832,6 +1867,7 @@ export function ChannelChat({
     // 人按了停止：这一轮哪怕前一趟已经有了结果（用到浏览器的一轮是好几趟），也不出下一步提示。
     nextStepsOwed.current = false;
     stoppedByPerson.current = true;
+    turnStopped(channel.threadId);
     stopEpoch.current++;
     copilotCore.stopAgent({ agent });
   };
@@ -1891,6 +1927,9 @@ export function ChannelChat({
   const [composerEmpty, setComposerEmpty] = useState(true);
   const [typedAfter, setTypedAfter] = useState<string | null>(null);
   const composerFill = useRef<ComposerFill>(null);
+  /* 还有什么在等他，或者服务器正接着他答复过的那一步往下跑：那一轮就不算正常说完。 */
+  const watchedEnd = useTurnEnd(channel.threadId, agent.messages);
+  const turnEnd = approvalWaitingHere || carryingOn ? undefined : watchedEnd;
   const working = agent.isRunning || turnsInFlight > 0 || carryingOn;
   const lastMessageId = agent.messages.at(-1)?.id ?? "";
   if (!working && !composerEmpty && typedAfter !== lastMessageId)
@@ -1920,7 +1959,11 @@ export function ChannelChat({
       agentId={localAgentId}
       threadId={channel.threadId}
     >
-      <ConversationProvider ask={askFromComponent} channelId={channel.id}>
+      <ConversationProvider
+        ask={askFromComponent}
+        channelId={channel.id}
+        turn={turnEnd}
+      >
         <div className="relative isolate flex min-h-0 min-w-0 flex-1 flex-col">
           <VoiceCallWidget
             call={call}

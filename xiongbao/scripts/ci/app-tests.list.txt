@@ -179,7 +179,9 @@ tests/bunfig-preload.test.ts
 tests/business-read-errors.test.tsx
 tests/button-native.test.tsx
 tests/capability-market-tabs.test.tsx
+tests/card-of-turn.test.ts
 tests/carousel-keyboard.test.ts
+tests/carry-on-turn-end.test.tsx
 tests/channel-avatar-portrait.test.tsx
 tests/channel-chat-next-step.test.tsx
 tests/channel-chat.test.ts

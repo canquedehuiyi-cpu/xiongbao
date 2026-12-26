@@ -4,6 +4,7 @@ import { type AuditStore, recordAuditEvent } from "../audit";
 import type { AppVariables } from "../auth/guards";
 import type { QuotaService } from "../quota/limits";
 import { QuotaExceeded } from "../quota/limits";
+import { idIn } from "../threads/last-turn";
 import type { DispatchTarget } from "./channel";
 import { DeviceOfflineError } from "./channel";
 import type { DeviceQueue } from "./queue";
@@ -11,6 +12,22 @@ import { QUEUE_ATTENTION_THRESHOLD } from "./queue";
 import type { DeviceStore } from "./store";
 
 type Ctx = { Variables: AppVariables };
+
+/** The card a page names, and the conversation it is in. */
+function onCard(
+  said: { card?: unknown; conversation?: unknown } | null,
+): { card: string; conversation?: string } | undefined {
+  const card = idIn(said?.card);
+  const conversation = idIn(said?.conversation);
+  return card ? { card, ...(conversation ? { conversation } : {}) } : undefined;
+}
+
+/** The turn a page watched end. */
+function afterRun(said: { threadId?: unknown; runId?: unknown } | undefined) {
+  const threadId = idIn(said?.threadId);
+  const runId = idIn(said?.runId);
+  return threadId && runId ? { threadId, runId } : undefined;
+}
 
 /**
  * The tenant's own machines, as their owner sees and starts them (ticket 016).
@@ -43,6 +60,8 @@ export function createDeviceRoutes(
   audit?: AuditStore,
   /** Whether a person's coworkers all use one machine of theirs; otherwise every task has its own. */
   onePerPerson = false,
+  /** The last turn this server took in for a conversation, one that has not written anything yet included. */
+  lastTurnOf: (threadId: string) => string | undefined = () => undefined,
 ) {
   const routes = new Hono<Ctx>();
 
@@ -84,13 +103,24 @@ export function createDeviceRoutes(
     return context.json({ code: code.code, expiresAt: code.expiresAt }, 201);
   });
 
+  /* What the person pressed on a card that asks for a computer, for their other windows (`sayOnCard`). */
+  routes.post("/cards", requireUser, async (context) => {
+    const said = await context.req.json().catch(() => null);
+    const card = onCard(said);
+    if (!card || (said.said !== "later" && said.said !== "connect"))
+      return context.json({ error: "请求内容不正确。" }, 400);
+    await store.sayOnCard(context.var.actor.id, { ...card, said: said.said });
+    return context.body(null, 204);
+  });
+
   /*
    * The person says which of their machines their coworkers use from here on: the one they connected
    * from the card in a conversation, or picked there or in the settings. Only their own, and only one that is
    * there, so a choice never waits for a machine that may not come back.
    *
-   * A card that is about to go on with its task names itself. `byItself` is nobody's press, so where
-   * another window has gone on for the same card already, nothing is changed and the answer says so.
+   * A card that is about to go on with its task names itself, and whether anybody pressed. Where it may
+   * not go on (see `goesOn`), nothing is changed and the answer says why, so that the page says nothing
+   * for the person either.
    */
   routes.post("/:id/use", requireUser, async (context) => {
     const tenantId = context.var.actor.id;
@@ -104,15 +134,24 @@ export function createDeviceRoutes(
         409,
       );
     const said = await context.req.json().catch(() => null);
-    const card = said?.card;
-    if (
-      typeof card === "string" &&
-      card &&
-      card.length <= 200 &&
-      !(await store.goesOn(tenantId, card)) &&
-      said.byItself === true
-    )
-      return context.json({ elsewhere: true });
+    const card = onCard(said);
+    const byItself = said?.byItself === true;
+    if (card || byItself) {
+      const after = afterRun(said?.after);
+      const last = after && lastTurnOf(after.threadId);
+      // Said from another window a moment ago: going on by itself would break that turn off.
+      const spoken = byItself && last !== undefined && last !== after?.runId;
+      const answer =
+        card && !spoken
+          ? await store.goesOn(tenantId, {
+              ...card,
+              byItself,
+              after,
+              again: said?.again === true,
+            })
+          : "theirs";
+      if (answer !== "yes") return context.json({ not: answer });
+    }
     if (onePerPerson)
       await store.choose({ tenantId, deviceId: device.deviceId });
     return context.body(null, 204);
