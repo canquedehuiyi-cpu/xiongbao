@@ -197,8 +197,8 @@ export function createEntra(options: {
    * Whether the company's directory has stopped the person with this Microsoft id. The deny list `admits`
    * asks is by address, and the directory may know them by another one than their account here has.
    */
-  const stopped = (oid: string): Promise<boolean> =>
-    auth.directoryStopped("microsoft", oid);
+  const stopped = (oid: string, userId: string): Promise<boolean> =>
+    auth.directoryStopped("microsoft", oid, userId);
 
   /** The person a Microsoft account belongs to, looked up by the key Better Auth signs them in by. */
   async function owner(claims: { iss: string; oid: string }) {
@@ -276,7 +276,7 @@ export function createEntra(options: {
         forget(user.id);
         return null;
       }
-      if (await stopped(claims.oid)) {
+      if (await stopped(claims.oid, user.id)) {
         forget(user.id, claims.oid);
         return null;
       }
@@ -550,7 +550,7 @@ export function createEntra(options: {
     const person = await internalAdapter.findUserById(userId);
     const theirs = await microsoftAccountsOf(userId);
     const out = await Promise.all(
-      theirs.map((account) => stopped(account.accountId)),
+      theirs.map((account) => stopped(account.accountId, userId)),
     );
     const usable = theirs.filter((_, at) => !out[at]);
     const allStopped = theirs.length > 0 && usable.length === 0;

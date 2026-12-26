@@ -182,6 +182,8 @@ server {
 - 每次请求都会确认你仍是成员、员工仍在、卡片仍可见（同一授权的结果缓存 1 分钟，同时到达的请求合并成一次查询）：
   不通过则 404 并清掉 cookie。所以被移出对话的人约 1 分钟内失去访问。cookie 用满一半后续期 30 分钟，
   但从第一次打开起最多续到 12 小时，之后要重新点「打开」。
+- 管理员在「目录认不出的人」里答「不是同一个人」，把别人从一个账号请出去以后，那以前打开的网页同样约 1 分钟内打不开，
+  账号主人自己开着的也一样：重新登录，再点「打开」。撤回结论也不会让旧的网页重新能看。
 - 页面地址里的 `/u/<令牌>/` 令牌 30 分钟过期且不续期；过期后在同一个浏览器里刷新页面（带着同一目标的有效 cookie），
   会被自动带到新的令牌地址继续看，别的情况（比如换了浏览器）一律 404，重新点「打开」即可。
 - 每次成功「打开」写一条审计 `content.opened`（员工、目录、对话或卡片、方式），**不含令牌或链接**。
@@ -797,13 +799,13 @@ docker exec -it xiongbao-local sh -c \
 
 外接库用第 4 节 `.env.migration` 里的 owner 串连接。
 
-**第一步：停用 0207 的停用触发器。** 这一步单独做，与第二步的数据回滚无关，换回旧镜像时就做。下面这段先自动核对这张表上除了作废离任管理员邀请的那个（迁移 0019 建的，留着），只有 0207 建的一个触发器，多出别的就报错停下，不会停用任何东西；核对通过才停用：
+**第一步：停用 0207 的停用触发器。** 这一步单独做，与第二步的数据回滚无关，换回旧镜像时就做。下面这段先自动核对：除了作废离任管理员邀请的（迁移 0019 建的）和作废离任管理员核实结论的（迁移 0021 建的）那两个，这张表上只有 0207 建的一个触发器，多出别的就报错停下，不会停用任何东西；核对通过才停用。那两个留着，旧代码运行期间照样有用：
 
 ```sql
 DO $$
 DECLARE
   hand_over text[] := ARRAY(SELECT tgname::text FROM pg_trigger WHERE tgrelid = 'public.revoked_access'::regclass
-    AND NOT tgisinternal AND tgname <> 'xiongbao_invitations_leave_with_inviter');
+    AND NOT tgisinternal AND tgname NOT IN ('xiongbao_invitations_leave_with_inviter', 'xiongbao_directory_answers_leave'));
 BEGIN
   IF cardinality(hand_over) <> 1 THEN
     RAISE EXCEPTION 'public.revoked_access 上要停用的触发器不是恰好一个，先查清楚再停用';
