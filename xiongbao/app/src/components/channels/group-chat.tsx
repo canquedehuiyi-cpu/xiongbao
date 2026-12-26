@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import type { NextStepEnding } from "@xiongbao/shared/next-steps";
+import { connectorName } from "@xiongbao/shared/tool-name";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Streamdown } from "streamdown";
 import { ExternalMark } from "@/components/agents/external/external-marks";
@@ -68,6 +69,7 @@ import {
   toGroupOptions,
   withGroupMembers,
 } from "./composer";
+import { saveReturnPoint, takeReturnPoint } from "./composer/draft";
 import { NextStepChips } from "./composer/next-step-chips";
 import { GroupPlans } from "./pinned-plans";
 import { StepLimitNote } from "./step-limit-note";
@@ -362,6 +364,10 @@ export function GroupChat({ channelId }: { channelId: string }) {
   const atBottom = useRef(true);
   // Once per mount, which is once per channel: the route keys `GroupChat` on its channel id.
   const landed = useRef(false);
+  // Back in a conversation, so settings no longer offers the way back (the composer here has no channel).
+  useEffect(() => {
+    takeReturnPoint();
+  }, []);
   const newest = messages.at(-1);
   const newestIsMine = newest !== undefined && newest.ownerUserId === me?.id;
   const lastKey = `${messages.length}:${newest?.status ?? ""}`;
@@ -419,6 +425,7 @@ export function GroupChat({ channelId }: { channelId: string }) {
               <GroupLine
                 key={message.id}
                 message={message}
+                onLeave={() => saveReturnPoint(channelId)}
                 name={
                   message.agentId
                     ? (names.get(message.agentId) ?? "一位员工")
@@ -699,6 +706,7 @@ export function GroupLine({
   mine,
   delivery,
   meId,
+  onLeave,
 }: {
   message: GroupMessage;
   name: string;
@@ -715,6 +723,8 @@ export function GroupLine({
   delivery?: readonly DeliveryMark[];
   /** 读这一页的人，外部员工的许可状态行要知道他是不是招聘人。 */
   meId?: string;
+  /** 从这一行里的卡片去设置之前调：记下要回到这个群。 */
+  onLeave?: () => void;
 }) {
   const mark = harness ? (
     <ExternalMark className="ml-1.5" external={{ harness }} />
@@ -859,12 +869,13 @@ export function GroupLine({
             <TeamBotConsentCard
               botId={message.consent.botId}
               message={message.text}
+              onLeave={onLeave}
               serverId={message.consent.serverId}
             />
           ) : (
             <p className="text-sm text-muted-foreground">
-              已向同事请求授权，以便使用其本人的
-              {message.consent.serverId} 账号。
+              已向同事请求授权，以便使用其本人的{" "}
+              {connectorName(message.consent.serverId)} 账号。
             </p>
           )
         ) : message.status === "failed" ? (

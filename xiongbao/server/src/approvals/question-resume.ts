@@ -1,5 +1,5 @@
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
-import { PERSON_INITIATOR } from "../audit";
+import { type AuditInitiator, carriedOnBy } from "../audit";
 import type {
   Responsibility,
   ResponsibilityStore,
@@ -28,6 +28,8 @@ export async function resumePersonQuestion(input: {
   ownerUserId: string;
   question: PersonQuestion;
   response: string;
+  /** When they answered, which may be a while ago. Absent for an answer saved by an earlier version. */
+  answeredAt?: string | undefined;
   messageId: string;
   /** The ordinary headless runner: computer tools, the question's own initiator. */
   runTurn: TurnRunner;
@@ -39,6 +41,7 @@ export async function resumePersonQuestion(input: {
   responsibilityTurn?: (goal: {
     responsibility: Responsibility;
     responsibilityRunId: string | undefined;
+    initiator: AuditInitiator;
   }) => TurnRunner;
 }): Promise<{ replyText: string; stopped?: true; responsibilityId?: string }> {
   const { question, ownerUserId } = input;
@@ -50,7 +53,11 @@ export async function resumePersonQuestion(input: {
     input.response,
     input.messageId,
   );
-  const initiator = question.initiator ?? PERSON_INITIATOR;
+  const answered = {
+    said: true as const,
+    ...(input.answeredAt ? { at: input.answeredAt } : {}),
+  };
+  const initiator = carriedOnBy(question.initiator, answered);
   if (
     initiator.kind === "responsibility" &&
     input.responsibilities &&
@@ -81,26 +88,34 @@ export async function resumePersonQuestion(input: {
       latest?.status === "waiting" &&
       latest.waiting?.kind === PERSON_QUESTION_WAITING
     ) {
-      await input.responsibilities.resumeWaiting(ownerUserId, latest.id, {
-        content: `The person answered: ${input.response}`,
-      });
+      await input.responsibilities.resumeWaiting(
+        ownerUserId,
+        latest.id,
+        { content: `The person answered: ${input.response}` },
+        answered,
+      );
       return { replyText: "", responsibilityId: responsibility.id };
     }
+    // Whether the goal is on trial is the goal's now, not what it was when the question was asked.
+    const goals = carriedOnBy(
+      {
+        kind: "responsibility",
+        id: responsibility.id,
+        ...(responsibility.trial ? { trial: true as const } : {}),
+      },
+      answered,
+    );
     const run = input.responsibilityTurn({
       responsibility,
       responsibilityRunId: latest?.id,
+      initiator: goals,
     });
     const outcome = await run({
       ownerUserId,
       routineId: responsibility.id,
       agentId,
       threadId: question.threadId,
-      // Whether the goal is on trial is the goal's now, not what it was when the question was asked.
-      initiator: {
-        kind: "responsibility",
-        id: responsibility.id,
-        ...(responsibility.trial ? { trial: true as const } : {}),
-      },
+      initiator: goals,
       instruction: "",
       userMessage,
     });

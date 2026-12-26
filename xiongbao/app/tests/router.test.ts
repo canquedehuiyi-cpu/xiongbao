@@ -106,10 +106,13 @@ test("deduplicates streamdown so nested v1 does not emit duplicate Shiki chunks"
 });
 
 test("activity.ts reads the chat runtime hook from v2/context rather than the full v2 barrel", () => {
-  const source = readFileSync(
-    new URL("../src/lib/computers/activity.ts", import.meta.url),
-    "utf8",
-  );
-  expect(source).toContain(`from "${LIBRARY_SCOPE}react-core/v2/context"`);
-  expect(source).not.toContain(`from "${LIBRARY_SCOPE}react-core/v2"`);
+  const read = (path: string) =>
+    readFileSync(new URL(`../src/lib/${path}`, import.meta.url), "utf8");
+  // It takes the hook through `chat-core.ts`, so neither of the two may name the barrel.
+  const activity = read("computers/activity.ts");
+  expect(activity).toContain('from "@/lib/copilot/chat-core"');
+  expect(activity).not.toContain(`from "${LIBRARY_SCOPE}react-core/v2"`);
+  const core = read("copilot/chat-core.ts");
+  expect(core).toContain(`from "${LIBRARY_SCOPE}react-core/v2/context"`);
+  expect(core).not.toContain(`from "${LIBRARY_SCOPE}react-core/v2"`);
 });

@@ -24,7 +24,6 @@ import {
 import { createEnterpriseStore, fixSettings } from "./admin/settings-store";
 import {
   createDroppedTurnNotices,
-  DROPPED_TURN,
   takeBackAcpTurns,
 } from "./agents/acp/account-cut";
 import {
@@ -413,7 +412,12 @@ import { wecomEnabled } from "./delivery/wecom/config";
 import { createWeComInbound } from "./delivery/wecom/inbound";
 import { createWeComTransport } from "./delivery/wecom/transport";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
-import { createDeviceQueue, dropWaitingActions } from "./devices/queue";
+import { connectComputerTools } from "./devices/connect-offer-tool";
+import {
+  createDeviceQueue,
+  dropWaitingActions,
+  giveUpWaiting,
+} from "./devices/queue";
 import {
   createQueuedResultNotices,
   createThreadResultPoster,
@@ -785,6 +789,7 @@ import {
 } from "./threads/compaction";
 import { contextBreakdownRecorder } from "./threads/context-usage";
 import { createContinuationRunner } from "./threads/continuation-clock";
+import { createLastTurnRoutes } from "./threads/last-turn";
 import {
   createLocalThreadPlatform,
   createLocalThreadReader,
@@ -792,6 +797,7 @@ import {
 } from "./threads/local-platform";
 import { type HoldConversation, oneAtATime } from "./threads/one-at-a-time";
 import {
+  latestRunOf,
   PostgresAgentRunner,
   whenRunPersisted,
 } from "./threads/postgres-runner";
@@ -807,7 +813,7 @@ import {
 } from "./threads/turn-notice";
 import { lazyWorkspaceOutputSink } from "./tool-output";
 import { createTranslationRoutes } from "./translations/routes";
-import { createTranslationStore, translatePending } from "./translations/store";
+import { createTranslationStore } from "./translations/store";
 import { createTranslator } from "./translations/translator";
 import { createUserInstructionsStore } from "./user-instructions";
 import {
@@ -1006,7 +1012,16 @@ await startupLifecycle.run(async (startup) => {
    * the machine opened. See devices/store.ts and the upgrade branch below.
    */
   const deviceStore = createDeviceStore(database, {
-    onRevoked: (target) => deviceChannel.revoke(target),
+    onRevoked: (target) => {
+      deviceChannel.revoke(target);
+      // What waited for a removed computer was given up: its conversation hears of it now, not never.
+      tellGivenUp([target]);
+    },
+    onGivenUp: (computers) => tellGivenUp(computers),
+    // 设备模式里员工记着上一件活用的那台：他在卡片上改用另一台，接着做的就要去新的那台。
+    onMoved: (agentIds, target) => {
+      for (const agentId of agentIds) deviceSelector.use(agentId, target);
+    },
   });
 
   /*
@@ -1024,6 +1039,13 @@ await startupLifecycle.run(async (startup) => {
   let queuedResults: ReturnType<typeof createQueuedResultNotices> | undefined;
   /** An external employee's turns that never started and were cancelled by a cut, told the same way. */
   let tellDroppedTurns: ReturnType<typeof createDroppedTurnNotices> | undefined;
+  /** What waited for these computers was given up: the conversations it came from are told now. */
+  const tellGivenUp = (computers: DispatchTarget[]) => {
+    for (const target of computers)
+      void queuedResults?.announce(target).catch(() => undefined);
+    for (const tenantId of new Set(computers.map((each) => each.tenantId)))
+      void tellDroppedTurns?.(tenantId).catch(() => undefined);
+  };
   /*
    * A machine that comes back also carries on the project wiki jobs that waited for it (device mode
    * only). Built once the turn runner exists, further down.
@@ -2308,8 +2330,8 @@ await startupLifecycle.run(async (startup) => {
     resume: (request, hold, failed) =>
       createSignInResumer({
         database,
-        resumeResponsibility: (owner, runId, result) =>
-          responsibilityStore.resumeWaiting(owner, runId, result),
+        resumeResponsibility: (owner, runId, result, resumed) =>
+          responsibilityStore.resumeWaiting(owner, runId, result, resumed),
         continueTurn: (input) => continueWaitingTurn("sign-in", input, hold),
         recordReply: recordWaitReply,
         board: taskProjector,
@@ -3579,6 +3601,19 @@ await startupLifecycle.run(async (startup) => {
       composioConfigured: Boolean(composioBroker),
       ...(composioBroker ? { directory: () => composioBroker.listApps() } : {}),
     }),
+    // 连接自己的电脑：员工用的那台没连着时才有（没配对过、关着、换了电脑、几台里还没选过），给主人看一张卡片。只读，什么都不连接。
+    ...(await connectComputerTools({
+      botId,
+      actorId,
+      ownerOf: deviceSelection.ownerOf,
+      // 只看员工用的那一台：它不在、或者几台里还没选过，别的连着也不自己换过去，要问他。
+      devicesOf: async (tenantId) => {
+        const machines = await deviceStore.list(tenantId);
+        return computerMachine === "device"
+          ? machines
+          : machines.filter((each) => each.inUse);
+      },
+    })),
     ...offeredHostAccessTools({
       sharesFolders: Boolean(process.env.XIONGBAO_DESKTOP_HOST_TOKEN),
       broker: hostAccessBroker,
@@ -4066,13 +4101,13 @@ await startupLifecycle.run(async (startup) => {
         failed: true,
         onlyUnsettled: true,
       }),
-    tell: ({ tenantId, agentId, threadId, turnId }) =>
+    tell: ({ tenantId, agentId, threadId, turnId, text }) =>
       sayWhereAsked({
         tenantId,
         agentId,
         threadId,
         id: `acp-dropped-${turnId}`,
-        text: DROPPED_TURN,
+        text,
       }),
   });
 
@@ -4683,8 +4718,8 @@ await startupLifecycle.run(async (startup) => {
     });
     const resumeWait = createWaitResumer({
       database,
-      resumeResponsibility: (owner, runId, result) =>
-        responsibilityStore.resumeWaiting(owner, runId, result),
+      resumeResponsibility: (owner, runId, result, resumed) =>
+        responsibilityStore.resumeWaiting(owner, runId, result, resumed),
       continueTurn: (input) => continueWaitingTurn("computer-wait", input),
       recordReply: recordWaitReply,
       board: taskProjector,
@@ -4693,7 +4728,7 @@ await startupLifecycle.run(async (startup) => {
     const computerWaitSweep = createComputerWaitSweep({
       store: computerWaitStore,
       gateway: computerGateway,
-      resume: (wait, content) =>
+      resume: (wait, content, handedBackAt) =>
         resumeWait({
           key: "waitId",
           id: wait.id,
@@ -4701,6 +4736,7 @@ await startupLifecycle.run(async (startup) => {
           botId: wait.botId,
           continuation: wait.continuation as Record<string, unknown>,
           content,
+          ...(handedBackAt ? { cameBackAt: handedBackAt } : {}),
           messageId: (snapshot) =>
             `computer-wait-result:${wait.id}:${snapshot.toolCallId}`,
         }),
@@ -5034,16 +5070,12 @@ await startupLifecycle.run(async (startup) => {
   const responsibilityAnswerTurn = ({
     responsibility,
     responsibilityRunId,
+    initiator,
   }: {
     responsibility: Responsibility;
     responsibilityRunId: string | undefined;
+    initiator: AuditInitiator;
   }) => {
-    // A goal on trial stays on trial when a person answers its question: read off the goal now.
-    const initiator: AuditInitiator = {
-      kind: "responsibility",
-      id: responsibility.id,
-      ...(responsibility.trial ? { trial: true as const } : {}),
-    };
     const tools = responsibilityTools({
       store: responsibilityStore,
       engine: responsibilityEngine,
@@ -7039,12 +7071,12 @@ await startupLifecycle.run(async (startup) => {
 
   /*
    * 中文 for skills and plugins that arrived in English: their names, summaries, tool descriptions and
-   * instructions as the screens show them (migration 0145). Reads queue what has no translation yet;
-   * this loop asks the deployment's model for a few at a time. Display only: what a model is given
-   * stays the original. A deployment with no model key simply keeps showing the originals.
+   * instructions as the screens show them (migration 0145). Asked of the deployment's model only inside
+   * the request of somebody who pressed 「翻译成中文」 (`translations/routes.ts`); no loop sends anything on
+   * its own. Display only: what a model is given stays the original.
    */
   const textTranslationStore = createTranslationStore(database);
-  const translateToChinese = createTranslator(
+  const askForChinese = createTranslator(
     createModelCompleter({
       model: runtimeModel,
       resolveApiKey: resolveRuntimeModelApiKey,
@@ -7052,27 +7084,8 @@ await startupLifecycle.run(async (startup) => {
       maxTokens: 4096,
     }),
   );
-  startup.acquireSync(
-    () =>
-      repeatAfterEach(async () => {
-        try {
-          const report = await runAsTenant("platform", () =>
-            translatePending(textTranslationStore, translateToChinese),
-          );
-          if (report.translated > 0 || report.failed > 0) {
-            console.info(
-              JSON.stringify({ type: "text-translations", ...report }),
-            );
-          }
-        } catch (error) {
-          console.warn(
-            "[translations] skills and plugins could not be translated:",
-            error instanceof Error ? error.message : error,
-          );
-        }
-      }, 15_000),
-    (resource) => resource.stop(),
-  );
+  const translateToChinese = (texts: string[]) =>
+    runAsTenant("platform", () => askForChinese(texts));
 
   /*
    * Naming conversations, in the API process rather than `worker/`, which the single-image container
@@ -7619,7 +7632,7 @@ await startupLifecycle.run(async (startup) => {
       // AUT3: the WakerFlow target is registered above, so the form may offer it.
       wakerflowAutomations: true,
       lifecycle: {
-        lifecycle: createBotLifecycleStore(database),
+        lifecycle: createBotLifecycleStore(database, tellGivenUp),
         reset: createBotReset({
           database,
           softDeleteChannel: (actor, channelId) =>
@@ -7822,10 +7835,11 @@ await startupLifecycle.run(async (startup) => {
                 const owner = owners.get(agentId);
                 if (!owner) continue;
                 const machines = machinesByOwner.get(owner) ?? [];
+                const used = machines.find((each) => each.inUse);
                 const target =
                   computerMachine === "device"
                     ? deviceSelector.peek(agentId, owner, machines)
-                    : personDevices.among(owner, machines);
+                    : used && { tenantId: owner, deviceId: used.deviceId };
                 if (target) result.set(agentId, target);
               }
               return result;
@@ -7844,6 +7858,24 @@ await startupLifecycle.run(async (startup) => {
       ),
   );
   app.route("/api/threads", sidebarRoutes.threads);
+  app.route(
+    "/api/threads",
+    createLastTurnRoutes(
+      database,
+      config.singleUser
+        ? createDevRequireUser(config.singleUserAccess)
+        : createRequireUser(auth as AuthService, roleRepository),
+      latestRunOf,
+      async (tenantId, stopped) =>
+        tellGivenUp(
+          await runAsTenant(tenantId, () =>
+            database.transaction((transaction) =>
+              giveUpWaiting(transaction, tenantId, stopped),
+            ),
+          ),
+        ),
+    ),
+  );
   app.route("/api/channels", sidebarRoutes.channels);
 
   /*
@@ -7984,6 +8016,9 @@ await startupLifecycle.run(async (startup) => {
           ),
       },
       bootAuditStore,
+      // 设备模式里每件任务各选各的电脑，没有「员工现在用的那一台」。
+      computerMachine !== "device",
+      latestRunOf,
     ),
   );
   app.route("/api/runner", createRunnerRoutes(deviceStore, quota));
@@ -8318,6 +8353,7 @@ await startupLifecycle.run(async (startup) => {
       config.singleUser
         ? createDevRequireUser(config.singleUserAccess)
         : createRequireUser(auth as AuthService, roleRepository),
+      translateToChinese,
     ),
   );
 

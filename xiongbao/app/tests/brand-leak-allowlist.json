@@ -27,7 +27,7 @@
       "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
     },
     {
-      "file": "app/src/lib/computers/activity.ts",
+      "file": "app/src/lib/copilot/chat-core.ts",
       "text": "pbcvybgxvg",
       "category": "dependency",
       "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
@@ -135,7 +135,7 @@
       "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"
     },
     {
-      "file": "app/tests/tool-activity.test.tsx",
+      "file": "app/tests/chat-core-provider.tsx",
       "text": "pbcvybgxvg",
       "category": "dependency",
       "reason": "依赖库对象上的属性名（hook 返回值、转发给运行时的 forwardedProps 命名空间）"

@@ -1248,6 +1248,8 @@ test("长期目标等着这次登录：交回给目标自己接着做，交回�
   expect(run?.status).toBe("queued");
   expect(run?.continuation).toMatchObject({
     waiting: { signInRequestId: task.requestId },
+    // They said no to it: it goes on as the turn that had waited.
+    resumed: { turn: expect.any(String) },
   });
   expect((await task.item())?.finishedAt).toBeTruthy();
 });

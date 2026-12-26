@@ -1,4 +1,6 @@
 import type { RunMode } from "@xiongbao/shared/bot-prompt";
+import { currentApprovalContext } from "@xiongbao/toolkit/continuation";
+import { approvedDecisionUnderway } from "../approvals/service";
 import type { AuditInitiator } from "../audit";
 import { isProactiveInitiator } from "../proactive/initiator";
 
@@ -33,4 +35,21 @@ export function runModeOf(
 /** Whether nobody is watching a run of this mode, so it has to finish on its own. */
 export function isUnattended(mode: RunMode | undefined): boolean {
   return mode !== undefined && mode !== "attended";
+}
+
+/**
+ * Whose doing it is when the tool being called switches off what arranges work. `byItself`: an employee's
+ * own, in a turn nobody is watching, which takes back nothing for the person (`threads/called-off.ts`).
+ * Otherwise it is the person's, and `before` is when they said so where that was not just now: they have
+ * approved it, or answered the turn. What the turn does on that word of theirs is not taken back with it.
+ */
+export type SwitchedOff = { byItself?: boolean; before?: string };
+export function switchedOffBy(): SwitchedOff {
+  const initiator = currentApprovalContext()?.initiator;
+  if (!isUnattended(runModeOf(initiator))) return {};
+  const approved = approvedDecisionUnderway()?.decidedAt.toISOString();
+  if (approved) return { before: approved };
+  if (!initiator?.resumed?.said) return { byItself: true };
+  const { at } = initiator.resumed;
+  return at ? { before: at } : {};
 }

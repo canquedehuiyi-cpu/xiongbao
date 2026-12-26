@@ -1,5 +1,7 @@
 import type { HeadlessWaiting } from "@xiongbao/toolkit/headless-tools";
+import type { Resumed } from "@xiongbao/toolkit/initiator";
 import { z } from "zod";
+import type { SwitchedOff } from "../agents/run-mode";
 
 export const responsibilitySources = [
   "manual",
@@ -160,6 +162,8 @@ export type Responsibility = ResponsibilityInput & {
 export type ResponsibilityContinuation = {
   waiting: HeadlessWaiting;
   response: unknown;
+  /** How it goes on (`goesOn` in audit.ts). Absent on a run answered by an earlier version. */
+  resumed?: Resumed;
 };
 /**
  * Why a goal runs again and again, so that no run of it is the last: it was made `recurring`, an
@@ -363,6 +367,7 @@ export type ResponsibilityStore = {
     ownerUserId: string,
     id: string,
     status: ResponsibilityStatus,
+    options?: SwitchedOff,
   ): Promise<Responsibility>;
   recordProgress(
     ownerUserId: string,
@@ -399,5 +404,6 @@ export type ResponsibilityStore = {
     ownerUserId: string,
     runId: string,
     response: unknown,
+    resumed?: Resumed,
   ): Promise<boolean>;
 };

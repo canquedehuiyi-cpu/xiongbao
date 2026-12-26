@@ -2,7 +2,19 @@
  * What caused a turn, or a row on the audit trail, where `actorUserId` is only whose authority it
  * borrowed. Re-exported from audit.ts, which is where the rest of the server reads it.
  */
-export type AuditInitiator =
+export type AuditInitiator = Cause & {
+  /**
+   * The turn is one that had waited for its person and goes on. Whoever carries on the next says it anew
+   * (`carriedOnBy` in audit.ts), and an initiator read back from storage may be without it.
+   */
+  resumed?: Resumed;
+};
+/**
+ * `at`: when its person came back to it, with words of their own (`said`) or by approving something. Without
+ * it, `turn`: the turn it is still part of, since nobody came back. They said no, or the time ran out.
+ */
+export type Resumed = { at?: string; said?: true; turn?: string };
+type Cause =
   | {
       kind: "person";
       /**

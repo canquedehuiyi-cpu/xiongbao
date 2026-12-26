@@ -1,6 +1,15 @@
-import { and, asc, eq, inArray, notInArray, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  eq,
+  inArray,
+  isNotNull,
+  notExists,
+  notInArray,
+  sql,
+} from "drizzle-orm";
 import type { Database } from "../../db/client";
-import { type AcpTurnStatus, acpTurns } from "../../db/schema";
+import { type AcpTurnStatus, acpTurns, botLifecycle } from "../../db/schema";
 import { runAsTenant } from "../../tenant/context";
 import type { SignedInWith } from "../../tenant/sign-in-frame";
 import { refusedAtCut } from "../../xiongbao-account/sign-in";
@@ -63,16 +72,26 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
   trial?: true;
   signedInWith?: SignedInWith;
   accountCut?: true;
+  /** Cancelled because its computer was removed, and told like a cut ({@link CUT_MARKS}). */
+  computerRemoved?: true;
 } {
   const { prompt } = row;
   if (Array.isArray(prompt)) return { content: prompt };
   if (prompt && typeof prompt === "object") {
-    const { content, runRef, trial, signedInWith, accountCut } = prompt as {
+    const {
+      content,
+      runRef,
+      trial,
+      signedInWith,
+      accountCut,
+      computerRemoved,
+    } = prompt as {
       content?: unknown;
       runRef?: unknown;
       trial?: unknown;
       signedInWith?: unknown;
       accountCut?: unknown;
+      computerRemoved?: unknown;
     };
     return {
       content: Array.isArray(content) ? content : [],
@@ -82,6 +101,7 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
         ? { signedInWith }
         : {}),
       ...(accountCut ? { accountCut: true as const } : {}),
+      ...(computerRemoved ? { computerRemoved: true as const } : {}),
     };
   }
   return { content: [] };
@@ -121,7 +141,10 @@ export type AcpTurnStore = {
     threadId: string,
     agentId: string,
   ): Promise<AcpTurnRow | null>;
-  /** Every `queued` turn for this device, oldest first. */
+  /**
+   * Every `queued` turn for this device, oldest first, but not of an employee its person has paused:
+   * those stay in the queue, and start once the employee is resumed.
+   */
   queuedForDevice(tenantId: string, deviceId: string): Promise<AcpTurnRow[]>;
   /**
    * Moves the tenant's turn to `status` (and `lastSeq` up to `lastSeq`). False when the tenant has
@@ -250,6 +273,18 @@ export function createAcpTurnStore(
               eq(acpTurns.tenantId, tenantId),
               eq(acpTurns.deviceId, deviceId),
               eq(acpTurns.status, "queued"),
+              notExists(
+                database
+                  .select({ agentId: botLifecycle.agentId })
+                  .from(botLifecycle)
+                  .where(
+                    and(
+                      eq(botLifecycle.ownerUserId, tenantId),
+                      eq(botLifecycle.agentId, acpTurns.agentId),
+                      isNotNull(botLifecycle.pausedAt),
+                    ),
+                  ),
+              ),
             ),
           )
           .orderBy(...oldestFirst),

@@ -2,7 +2,12 @@ import { isScreenFrameType } from "../../../shared/device-screen";
 import type { AcpRelay } from "../agents/acp/relay";
 import type { DeviceChannel, DispatchTarget } from "./channel";
 import type { DeviceScreens } from "./screen";
-import { type DeviceOwner, type DeviceStore, reportedApps, reportedRoots } from "./store";
+import {
+  type DeviceOwner,
+  type DeviceStore,
+  reportedApps,
+  reportedRoots,
+} from "./store";
 
 /**
  * The frames a runner sends, and what the server does with them.
@@ -36,6 +41,17 @@ export type RunnerSocketData = {
   opening?: Promise<void>;
 };
 
+/**
+ * What a runner's socket asks of the device store and of the dispatch channel, and nothing more. Named
+ * so that whoever stands in for them (a test) can say all of it and be checked, instead of casting a
+ * part of the whole and hiding what is missing from the type check.
+ */
+export type RunnerStore = Pick<DeviceStore, "heartbeat" | "isCurrent">;
+export type RunnerChannel = Pick<
+  DeviceChannel,
+  "attach" | "detach" | "flush" | "isAttached" | "settle"
+>;
+
 /** Frames held while a socket opens, at most; past that it is closed and the runner tries again. */
 const HELD_LIMIT = 200_000;
 
@@ -54,8 +70,8 @@ export type RunnerSocketLike = {
  */
 export async function runnerOpen(
   ws: RunnerSocketLike,
-  store: DeviceStore,
-  channel: DeviceChannel,
+  store: RunnerStore,
+  channel: RunnerChannel,
   screens?: DeviceScreens,
   acp?: Pick<AcpRelay, "fromRunner">,
 ): Promise<void> {
@@ -95,7 +111,7 @@ export async function runnerOpen(
 /** It closed: release the registration, and fail whatever was waiting on this socket. */
 export function runnerClose(
   ws: RunnerSocketLike,
-  channel: DeviceChannel,
+  channel: RunnerChannel,
 ): void {
   ws.data.held = undefined;
   if (ws.data.connection) channel.detach(ws.data.connection);
@@ -149,8 +165,8 @@ function desktopStoppedOf(value: unknown): DesktopStoppedInfo | undefined {
 
 export async function runnerMessage(
   ws: RunnerSocketLike,
-  store: DeviceStore,
-  channel: DeviceChannel,
+  store: RunnerStore,
+  channel: RunnerChannel,
   raw: string | Buffer | ArrayBuffer | Uint8Array,
   screens?: DeviceScreens,
   options: RunnerMessageOptions = {},

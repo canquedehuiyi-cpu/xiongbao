@@ -134,6 +134,12 @@ describe("before the terms in force are agreed to", () => {
     ["POST", "/api/delivery/devices"],
     ["POST", "/api/delivery/devices/d-1"],
     ["DELETE", "/api/delivery/devices/d-1/more"],
+    // Only what holds work back is open: what starts something is not.
+    ["POST", "/api/devices/d-1/use"],
+    ["POST", "/api/bots/b-1/resume"],
+    ["POST", "/api/tasks/t-1/reassign"],
+    ["POST", "/api/threads/t-1/stopped/again"],
+    ["POST", "/api/threads/t-1"],
   ] as const;
 
   test("a request that changes something is refused with its own code, until they agree", async () => {
@@ -163,7 +169,7 @@ describe("before the terms in force are agreed to", () => {
     );
   });
 
-  test("reading, agreeing, closing the account and leaving the push list stay possible", async () => {
+  test("reading, agreeing, closing the account, leaving the push list and holding work back stay possible", async () => {
     configureConsentGate({
       version: "guards-open",
       contentDigest: "",
@@ -176,6 +182,11 @@ describe("before the terms in force are agreed to", () => {
       ["POST", "/api/me/legal-consent"],
       ["POST", "/api/me/closure"],
       ["DELETE", "/api/delivery/devices/d-1"],
+      // Refused, what they stopped would be done by their computer once they agree.
+      ["POST", "/api/threads/t-1/stopped"],
+      ["POST", "/api/devices/cards"],
+      ["POST", "/api/bots/b-1/pause"],
+      ["POST", "/api/tasks/t-1/cancel"],
     ] as const) {
       const response = await ask(method, path);
       expect([method, path, response.status]).toEqual([method, path, 200]);

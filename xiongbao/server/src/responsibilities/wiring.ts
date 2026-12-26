@@ -7,11 +7,12 @@ import type { AgentProfileStore } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
 import { toolParameters } from "../agents/tool-parameters";
 import { serverTurnAdmission } from "../agents/turn-admission";
+import { PERSON_QUESTION_WAITING } from "../approvals/question-resume";
 import {
   parseApprovalContinuation,
   parseApprovalResult,
 } from "../approvals/types";
-import type { AuditInitiator, AuditStore } from "../audit";
+import { type AuditStore, carriedOnBy } from "../audit";
 import type { ChannelStore } from "../channels/routes";
 import type { ComputerGateway } from "../computer/gateway";
 import { createHeadlessComputerTools } from "../computer/headless-tools";
@@ -118,11 +119,18 @@ export function createServerResponsibilityEngine(deps: {
       runTurn: async (context) => {
         // A goal on trial is marked on its initiator, which every door that holds a run to reading
         // asks (`isReadOnlyInitiator`). Read off the goal as this run began, never from the event.
-        const initiator: AuditInitiator = {
-          kind: "responsibility",
-          id: context.responsibilityId,
-          ...(context.trial ? { trial: true as const } : {}),
-        };
+        const initiator = carriedOnBy(
+          {
+            kind: "responsibility",
+            id: context.responsibilityId,
+            ...(context.trial ? { trial: true as const } : {}),
+          },
+          context.continuation?.resumed ??
+            // Answered under a version that did not say when.
+            (context.continuation?.waiting.kind === PERSON_QUESTION_WAITING
+              ? { said: true }
+              : undefined),
+        );
         const tools = responsibilityTools({
           store: responsibilityStore,
           engine: responsibilityEngine,

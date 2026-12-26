@@ -36,7 +36,8 @@
  * tables are keyed by agent id, and a row a stranger stamped with their own tenant would otherwise
  * hold the key and block the owner's publish.
  */
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { connectorName } from "@xiongbao/shared/tool-name";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { capabilityRefusal } from "../admin/capabilities";
 import { enterpriseControls } from "../admin/controls";
 import {
@@ -270,10 +271,18 @@ export function createTeamBots(options: {
         .returning({ serverId: teamBotConsents.serverId });
       if (spent.length) return;
     }
-    const message = `This Team Bot wants to use your own ${serverId} account. Choose Allow once, Always allow, or Skip, then ask again.`;
+    const [server] = await database
+      .select({ title: mcpServers.title })
+      .from(mcpServers)
+      .where(eq(mcpServers.id, serverId))
+      .limit(1);
+    // The card reads the marker up to its first brace, so a name may not hold one.
+    const title =
+      server?.title.replace(/[{}]/g, "").trim() || connectorName(serverId);
+    const message = `这位共享员工想用你自己的 ${title} 账号做这一步。请在卡片上选「允许一次」「对这位员工一直允许」或「暂不」。`;
     listening.get(`${actorId}\n${botId}`)?.push({ botId, serverId, message });
     throw new PluginRefusedError(
-      `${TEAM_BOT_CONSENT_MARKER}${JSON.stringify({ botId, serverId })} ${message}`,
+      `${TEAM_BOT_CONSENT_MARKER}${JSON.stringify({ botId, serverId, title })} ${message}`,
       null,
     );
   }
@@ -479,22 +488,19 @@ export function createTeamBots(options: {
       };
     },
 
-    /** Record a teammate's answer to a consent card. Skip clears any earlier answer. */
+    /**
+     * Record a teammate's answer to a consent card. An answer only ever adds: "skip", which a page
+     * from before 2026-12-26 still sends, gives nothing and takes nothing back, and "once" leaves a
+     * standing "always" as it is. Both used to undo, unsaid, what the person had allowed on another
+     * card; taking back is {@link revokeConsent}, where the page says what it does.
+     */
     async consent(
       actor: AgentActor,
       botId: string,
       serverId: string,
       decision: TeamBotConsentDecision,
     ) {
-      const scope = and(
-        eq(teamBotConsents.userId, actor.id),
-        eq(teamBotConsents.agentId, botId),
-        eq(teamBotConsents.serverId, serverId),
-      );
-      if (decision === "skip") {
-        await database.delete(teamBotConsents).where(scope);
-        return;
-      }
+      if (decision === "skip") return;
       if (!(await sharedBot(database, botId))) throw new TeamBotNotFoundError();
       if (decision === "allow_all_team_bots") {
         await database
@@ -514,17 +520,115 @@ export function createTeamBots(options: {
             teamBotConsents.serverId,
           ],
           set: { decision: value, updatedAt: new Date() },
+          ...(value === "once"
+            ? { setWhere: ne(teamBotConsents.decision, "always") }
+            : {}),
         });
     },
 
-    /** Settings: forget every consent this person has given any Team Bot. */
-    async clearConsents(actor: AgentActor) {
+    /**
+     * Settings: what this person lets shared Bots use, one line per answer that still stands. An
+     * unspent "once" is listed too: it would let the next call through.
+     */
+    async consents(actor: AgentActor): Promise<{
+      consents: {
+        botId: string;
+        serverId: string;
+        decision: "always" | "once";
+      }[];
+      everyBot: string[];
+    }> {
+      const [consents, defaults] = await Promise.all([
+        database
+          .select({
+            botId: teamBotConsents.agentId,
+            serverId: teamBotConsents.serverId,
+            decision: teamBotConsents.decision,
+          })
+          .from(teamBotConsents)
+          .where(eq(teamBotConsents.userId, actor.id))
+          .orderBy(teamBotConsents.agentId, teamBotConsents.serverId),
+        database
+          .select({ serverId: teamBotConsentDefaults.serverId })
+          .from(teamBotConsentDefaults)
+          .where(eq(teamBotConsentDefaults.userId, actor.id))
+          .orderBy(teamBotConsentDefaults.serverId),
+      ]);
+      return { consents, everyBot: defaults.map((row) => row.serverId) };
+    },
+
+    /**
+     * Settings: take back one answer, for one shared Bot or, with no Bot named, the one given to
+     * every shared Bot. Only this person's own rows, whatever is named.
+     *
+     * One answer and no more: where the other kind stands for the same app, the Bot still reaches the
+     * account through it (`consentOrCard`), and the page says so. {@link revokeAppConsents} takes back
+     * both.
+     */
+    async revokeConsent(
+      actor: AgentActor,
+      input: { serverId: string; botId?: string },
+    ) {
+      if (input.botId === undefined) {
+        await database
+          .delete(teamBotConsentDefaults)
+          .where(
+            and(
+              eq(teamBotConsentDefaults.userId, actor.id),
+              eq(teamBotConsentDefaults.serverId, input.serverId),
+            ),
+          );
+        return;
+      }
       await database
         .delete(teamBotConsents)
-        .where(eq(teamBotConsents.userId, actor.id));
-      await database
-        .delete(teamBotConsentDefaults)
-        .where(eq(teamBotConsentDefaults.userId, actor.id));
+        .where(
+          and(
+            eq(teamBotConsents.userId, actor.id),
+            eq(teamBotConsents.agentId, input.botId),
+            eq(teamBotConsents.serverId, input.serverId),
+          ),
+        );
+    },
+
+    /**
+     * Settings: no shared Bot may use this person's own account on these apps any more. The answer for
+     * every shared Bot, each Bot's own, and a "once" nobody has used yet all go together, or, when any
+     * of it fails, none does: half of it would leave the account open under a page saying otherwise.
+     * Only this person's rows, and only these apps.
+     */
+    async revokeAppConsents(actor: AgentActor, serverIds: readonly string[]) {
+      if (serverIds.length === 0) return;
+      await database.transaction(async (tx) => {
+        await tx
+          .delete(teamBotConsentDefaults)
+          .where(
+            and(
+              eq(teamBotConsentDefaults.userId, actor.id),
+              inArray(teamBotConsentDefaults.serverId, [...serverIds]),
+            ),
+          );
+        await tx
+          .delete(teamBotConsents)
+          .where(
+            and(
+              eq(teamBotConsents.userId, actor.id),
+              inArray(teamBotConsents.serverId, [...serverIds]),
+            ),
+          );
+      });
+    },
+
+    /** Settings: forget every consent this person has given any Team Bot, all of them or none. */
+    async clearConsents(actor: AgentActor) {
+      await database.transaction(async (tx) => {
+        await tx
+          .delete(teamBotConsentDefaults)
+          .where(eq(teamBotConsentDefaults.userId, actor.id));
+        await tx
+          .delete(teamBotConsents)
+          .where(eq(teamBotConsents.userId, actor.id));
+      });
     },
 
     async publish(

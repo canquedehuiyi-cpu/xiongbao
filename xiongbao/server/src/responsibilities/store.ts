@@ -14,6 +14,7 @@ import {
   responsibilityTriggers,
 } from "../db/schema/responsibilities";
 import { workItems } from "../db/schema/work";
+import { switchedOnAgain, writeTakenBack } from "../threads/called-off";
 import {
   afterEdit,
   arrangedNow,
@@ -285,7 +286,7 @@ export function createResponsibilityStore(
         return row;
       });
     },
-    async transition(ownerUserId, id, status) {
+    async transition(ownerUserId, id, status, { byItself, before } = {}) {
       if (!["active", "paused", "completed"].includes(status))
         throw new ResponsibilityRefusedError(
           "Choose active, paused or completed.",
@@ -302,6 +303,14 @@ export function createResponsibilityStore(
           throw new ResponsibilityRefusedError(
             reviewNeeded(REOPEN_NEEDS_REVIEW),
           );
+        // Nor one the server pauses after too many failures (`pauseAfterFailures`): nobody took that back.
+        if (status === "paused" && !byItself)
+          await writeTakenBack(transaction, ownerUserId, `goal:${id}`, {
+            why: "goal",
+            ...(before ? { before } : {}),
+          });
+        if (status === "active")
+          await switchedOnAgain(transaction, ownerUserId, `goal:${id}`);
         const [row] = await transaction
           .update(responsibilities)
           .set({
@@ -755,7 +764,7 @@ export function createResponsibilityStore(
         return { failures, paused: true };
       });
     },
-    async resumeWaiting(ownerUserId, runId, response) {
+    async resumeWaiting(ownerUserId, runId, response, resumed) {
       if (JSON.stringify(response)?.length > 32_768)
         throw new ResponsibilityRefusedError(
           "Continuation response exceeds 32 KiB.",
@@ -787,7 +796,11 @@ export function createResponsibilityStore(
           .update(responsibilityRuns)
           .set({
             status: "queued",
-            continuation: { waiting: run.waiting, response },
+            continuation: {
+              waiting: run.waiting,
+              response,
+              ...(resumed ? { resumed } : {}),
+            },
             error: null,
           })
           .where(eq(responsibilityRuns.id, runId));

@@ -127,6 +127,10 @@ const threadOwners = new Map<string, string>();
 const threadSignIns = new Map<string, SignedInWith>();
 const latestRuns = new Map<string, string>();
 
+/** 本副本上这个对话最近收下的一轮，还没写下任何东西的也算；没跑过的是空的。 */
+export const latestRunOf = (threadId: string): string | undefined =>
+  latestRuns.get(threadId);
+
 /**
  * Per tenant, the one load of that tenant's stored threads into the store (G01-E P18).
  *

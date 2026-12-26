@@ -150,6 +150,7 @@ function grantedForBoardTurn(): GrantedTool[] {
     "forget_personal_memory",
     "request_app_access",
     "show_app_access",
+    "offer_connect_computer",
     "host_list_folders",
     "save_learned_skill",
     "refine_skill",
