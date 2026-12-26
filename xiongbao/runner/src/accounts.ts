@@ -121,8 +121,8 @@ export class FilesInUse extends AccountsError {
 
 /** A runner works in what would have to be moved. */
 export class StillRunning extends AccountsError {
-  constructor() {
-    super(STILL_RUNNING);
+  constructor(message = STILL_RUNNING) {
+    super(message);
   }
 }
 
@@ -391,7 +391,9 @@ export function createAccounts(
   const alone = (change: () => void): void => {
     const held = serving ?? beginServing();
     try {
-      if (!held || olderRuns()) throw new StillRunning();
+      // Only a command comes here beside a runner that serves; whoever connects took over first.
+      if (!held) throw new StillRunning(BUSY_HERE);
+      if (olderRuns()) throw new StillRunning();
       change();
     } finally {
       if (held !== serving) held?.close();

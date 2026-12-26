@@ -662,6 +662,10 @@ test("nothing changes hands while a runner still works here, whatever its versio
   await running.takeOver();
   const next = createAccounts(pc.places, { letGoMs: 300 });
   expect(() => pc.connect("token-jia-2", "jia", next)).toThrow(StillRunning);
+  // The window's look while the runner puts things in place: nobody has to be ended for that.
+  pc.written("unknown");
+  expect(() => next.command(false)).toThrow("请稍等一会儿再试");
+  pc.written("token-yi");
   expect(running.askedToLeave()).toBe(false);
   const taken = next.takeOver();
   await Bun.sleep(150);
