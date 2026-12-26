@@ -18,7 +18,9 @@ import type { Server, ServerWebSocket } from "bun";
 
 export type Seen = { method: string; path: string; agent: string };
 type Frame = Record<string, unknown>;
-type Socket = ServerWebSocket<{ of: string }>;
+/** Whose token it came with, and which connection this is, counted from 1. */
+type Link = { of: string; link: number };
+type Socket = ServerWebSocket<Link>;
 
 const CODE = "TRIAL-CODE";
 const TOKEN = "stand-in-token";
@@ -43,6 +45,7 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
   /** The pairings so far. */
   let minted = 0;
   let losesAnswer = false;
+  let links = 0;
   /** By account, the computer it paired. */
   const paired = new Map<string, string | undefined>();
   let waiting: { of: (frame: Frame) => boolean; tell: () => void } | undefined;
@@ -69,7 +72,7 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
   };
 
   const json = (body: unknown, status = 200) => Response.json(body, { status });
-  const server: Server<{ of: string }> = Bun.serve({
+  const server: Server<Link> = Bun.serve({
     port: options.port ?? 0,
     hostname: options.hostname ?? "127.0.0.1",
     async fetch(request, server) {
@@ -143,7 +146,7 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
           const given = url.searchParams.get("token");
           const [of] = [...tokens].find(([, one]) => one === given) ?? [];
           if (!of) return json({ error: "Unauthorized" }, 401);
-          return server.upgrade(request, { data: { of } })
+          return server.upgrade(request, { data: { of, link: ++links } })
             ? undefined
             : json({ error: "A websocket was expected." }, 400);
         }
@@ -151,7 +154,8 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
         case "GET /__seen":
           return json({
             ...{ seen, frames, connected: runner !== undefined },
-            ...{ as: runner?.data.of, pairings: minted },
+            ...{ as: runner?.data.of, link: runner?.data.link },
+            pairings: minted,
           });
         case "POST /__ask": {
           const { frame, count } = (await request.json()) as {
@@ -179,7 +183,7 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
       },
       message(socket, text) {
         const frame = JSON.parse(String(text)) as Frame;
-        frames.push({ ...frame, of: socket.data.of });
+        frames.push({ ...frame, ...socket.data });
         if (frame.type === "heartbeat")
           socket.send(JSON.stringify({ type: "ack" }));
         if (waiting?.of(frame)) waiting.tell();

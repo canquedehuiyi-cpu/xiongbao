@@ -20,6 +20,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { ACTIONS } from "../guard";
 
 const [scenario = ""] = process.argv.slice(2);
@@ -163,12 +164,22 @@ const deviceWindow = () =>
 const workspace = () =>
   Page.open("the server", (url) => url.startsWith(`${server}/`));
 
-/** `of` and `as` are the account whose pairing it came through. */
+/**
+ * `of` and `as` are the account whose pairing it came through, and `link` which connection it was: every
+ * start of the runner makes another one.
+ */
+type Frame = {
+  type: string;
+  of: string;
+  link: number;
+  roots?: { ref: string }[];
+};
 async function seen() {
   return (await (await fetch(`${server}/__seen`)).json()) as {
     seen: { method: string; path: string }[];
-    frames: { type: string; of: string; roots?: { ref: string }[] }[];
+    frames: Frame[];
     as?: string;
+    link?: number;
     pairings: number;
   };
 }
@@ -480,14 +491,36 @@ async function first() {
 async function again() {
   const window = await deviceWindow();
   await until("online again", () => online(window));
+  const at = Date.now();
+  const look = () =>
+    window.run<string>(
+      'return $("folder-list").textContent.trim() || $("folder-empty").textContent.trim();',
+    );
+  const atOnce = await look();
+  // The window empties the list as the runner comes back, and asks for it anew.
+  const { list } = await folders(window);
+  console.log(
+    `INFO 刚显示「在线」时，窗口的文件夹清单${atOnce ? "已经有了" : "还在读，既没有列出文件夹，也没有说没有"}；${Date.now() - at} 毫秒后看到：${list || "没有文件夹"}`,
+  );
   const page = await workspace();
   const signedIn = await until("the page answers", () =>
     page.run("return (await fetch('/api/me')).status === 200;"),
   );
   check(signedIn, "再次打开：还登录着，自动连上，不用再配对");
   check(
-    (await folders(window)).list.includes(option("work")),
-    "再次打开：添加的文件夹还在",
+    list.includes(option("work")),
+    "再次打开：窗口里，添加的文件夹还在",
+    list,
+  );
+  const refs = await reported("u1");
+  const [root] = refs.now;
+  const read = await act("files.read", { root, path: "试用.txt" });
+  check(
+    refs.now.length === 1 &&
+      isDeepStrictEqual(refs.now, refs.before) &&
+      JSON.stringify(read).includes("改在试用版里"),
+    "再次打开：报给服务的还是原来那个文件夹，编号没变，员工照样读得到里面的文件",
+    [refs, read],
   );
 
   await askToConnect(window, page);
@@ -555,6 +588,23 @@ async function folderOf(account: string) {
     ),
   );
   return beat.roots?.[0]?.ref;
+}
+
+/**
+ * The folders the runner tells the server of now that it is back, and what it told as the same account
+ * the last time it was here.
+ */
+async function reported(account: string) {
+  const told = (beat?: Frame) => beat?.roots?.map(({ ref }) => ref) ?? [];
+  return until(`news as ${account} since it is back`, async () => {
+    const { frames, link = 0 } = await seen();
+    const beats = frames.filter(
+      ({ type, of }) => type === "heartbeat" && of === account,
+    );
+    const now = beats.findLast((beat) => beat.link === link);
+    const before = beats.findLast((beat) => beat.link < link);
+    return now && { now: told(now), before: told(before) };
+  });
 }
 
 /** Whether the window shows this computer as online. While another step is shown its text is an old one. */
@@ -872,9 +922,16 @@ async function back() {
   await keptApart(window, "重开以后", [NOTE]);
   check(
     (await folders(window)).list.includes(theirs()),
-    "重开以后：新账号自己选的文件夹还在",
+    "重开以后：窗口里，新账号自己选的文件夹还在",
   );
   const own = await folderOf("u2");
+  const theirRefs = await reported("u2");
+  check(
+    theirRefs.now.length === 1 &&
+      isDeepStrictEqual(theirRefs.now, theirRefs.before),
+    "重开以后：报给服务的只有新账号自己的文件夹，编号没变",
+    theirRefs,
+  );
 
   await offerTo(window, "u1");
   await window.shot("9-to-u1");
@@ -884,8 +941,16 @@ async function back() {
     shown.list.includes(option("work")) &&
       !shown.list.includes(theirs()) &&
       !shown.held,
-    "换回第一个账号：原来的文件夹不用重新添加，也看不到另一个账号的",
+    "换回第一个账号：窗口里，原来的文件夹不用重新添加，也看不到另一个账号的",
     shown,
+  );
+  const refs = await reported("u1");
+  check(
+    refs.now.length === 1 &&
+      isDeepStrictEqual(refs.now, refs.before) &&
+      refs.now[0] !== own,
+    "换回第一个账号：报给服务的还是原来那个文件夹，编号没变，没有另一个账号的",
+    refs,
   );
   const root = await folderOf("u1");
   const read = JSON.stringify([
