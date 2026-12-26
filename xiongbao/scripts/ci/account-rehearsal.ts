@@ -1139,10 +1139,11 @@ async function rehearse() {
     [false, true],
   );
   await tab?.stayedOut();
-  same("两件手机任务都取消了", errands.map(taskStatus), [
-    "cancelled",
-    "cancelled",
-  ]);
+  same(
+    "两件手机任务都停下了：老用户只是断开，算取消；只有熊宝账号的人是整个账号停用，算没做成",
+    errands.map(taskStatus),
+    ["cancelled", "failed"],
+  );
   const [mine, theirs, weekly] = daily;
   await until(
     "绑定的老用户，用邮箱安排的定时任务跑到一半，照样做完",
