@@ -34,12 +34,14 @@ export type DirectoryClaim = {
     admin: boolean;
     providers: string[];
     /** What their company sign-ins call them, to compare with `directory.externalId`. */
-    companyIds: string[];
+    companySignIns: { providerId: string; id: string }[];
     revokedBy: "directory" | "administrator" | null;
     formerIds: string[];
   };
   /** The directory still has this account under another id, and cannot have it twice. */
   held: { externalId: string | null; active: boolean } | null;
+  /** The directory wants to give them the entry of somebody it stopped, whose account this is. */
+  inherits: boolean;
   decision: {
     answer: DirectoryAnswer;
     by: { id: string; name: string | null };

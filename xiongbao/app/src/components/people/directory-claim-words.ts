@@ -35,3 +35,15 @@ export const moment = (at: string): string =>
 
 export const settledBy = ({ by, at }: Decision): string =>
   `${by.name ?? "管理员"} ${moment(at)} 核实`;
+
+export const sameAddress = ({ account, directory }: DirectoryClaim): boolean =>
+  account.email.toLowerCase() === directory.email.toLowerCase();
+
+/** 答了「不是同一个人」以后，管理员在公司目录里还要做什么。 */
+export function afterDifferent(claim: DirectoryClaim): string {
+  if (claim.inherits)
+    return "请在公司目录里给对方换一个用户名和邮箱，再重新推送";
+  return sameAddress(claim)
+    ? "请在公司目录里给对方换一个邮箱"
+    : "目录下次发来时，会用新邮箱给对方另建账号";
+}

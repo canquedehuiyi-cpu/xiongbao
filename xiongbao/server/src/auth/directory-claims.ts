@@ -17,7 +17,17 @@
  * its own when it takes the account over with the person active, and an administrator's stands.
  */
 import { createHash } from "node:crypto";
-import { and, desc, eq, gte, inArray, notExists, or, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  gte,
+  inArray,
+  ne,
+  notExists,
+  or,
+  sql,
+} from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { commitWithAudit, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
@@ -29,6 +39,7 @@ import {
   revokedAccess,
   scimIdentityTombstones,
   scimUsers,
+  sessions,
   userRoles,
   users,
 } from "../db/schema";
@@ -49,6 +60,8 @@ const ACTING_FOR_MS = 60_000;
 
 /** As many as an administrator is shown at once, those still to be answered first. */
 const SHOWN = 100;
+/** As many as are looked at for that. Which answers still count is not something to ask in SQL. */
+const CONSIDERED = 1_000;
 
 /** Sign-ins that are no company's. What any other calls somebody is worth comparing. */
 const PERSONAL_PROVIDERS = new Set(["credential", "google", "github"]);
@@ -96,7 +109,8 @@ const aboutOf = (
     ...DETAILS.map((detail) => row.details[detail] ?? null),
   ]);
 
-export type DirectoryLapse = "changed" | "expired" | "decider";
+const LAPSES = ["changed", "expired", "decider"] as const;
+export type DirectoryLapse = (typeof LAPSES)[number];
 
 /** Why a decision on file no longer counts, or null while it does. */
 function lapsed(
@@ -105,6 +119,10 @@ function lapsed(
   deciderStands: boolean,
   now: Date,
 ): DirectoryLapse | null {
+  // Written in place of the digest once the directory met an answer that no longer counted: it does
+  // not count again because the directory goes back to what it said before.
+  const before = LAPSES.find((lapse) => lapse === row.decidedAbout);
+  if (before) return before;
   if (row.decidedAbout !== aboutOf(row)) return "changed";
   if (row.decision !== "same" || !row.decidedAt) return null;
   if (!deciderStands) return "decider";
@@ -141,16 +159,22 @@ export type DirectoryClaim = {
     providers: string[];
     /**
      * What their company sign-ins call them, in the directory's own form. Another id than the
-     * directory sent speaks against its being the same person, and that sign-in goes on opening the
-     * account; the same id speaks for it.
+     * directory sent speaks against its being the same person. The same one speaks for it, though not
+     * much: had it come by the directory's own sign-in, nobody would have to be asked. Whichever they
+     * are, they go on opening the account once it is confirmed.
      */
-    companyIds: string[];
+    companySignIns: { providerId: string; id: string }[];
     revokedBy: "directory" | "administrator" | null;
-    /** What the directory called them before it deleted them, for somebody who came back. */
+    /** What the directory called them before it deleted or stopped them, for somebody who came back. */
     formerIds: string[];
   };
-  /** The directory still has this account under another id, and can have it only once. */
+  /**
+   * The directory still has this account under another id, and can have it only once. Not when it is
+   * that very entry that it wants to give the id.
+   */
   held: { externalId: string | null; active: boolean } | null;
+  /** Whether it is that entry of somebody it stopped that the directory wants to give them. */
+  inherits: boolean;
   decision: {
     answer: DirectoryDecision;
     by: { id: string; name: string | null };
@@ -193,6 +217,9 @@ export function createDirectoryClaims(
   connectionId: string,
   now: () => Date = () => new Date(),
 ) {
+  /** The database, or the transaction a caller has open. */
+  type Statements = Pick<Database, "select" | "update">;
+
   const theClaim = (externalId: string) =>
     and(
       eq(directoryClaims.connectionId, connectionId),
@@ -211,6 +238,8 @@ export function createDirectoryClaims(
     person: DirectoryPerson,
     /** Whose account stands at their address, if anybody's. */
     holderId: string | undefined,
+    /** The directory's own entry for that account, when it wants to give that the id (`returns`). */
+    entryId: string | null = null,
   ): Promise<
     { userId: string; by: string } | "unsettled" | "declined" | "unknown"
   > {
@@ -220,6 +249,7 @@ export function createDirectoryClaims(
       displayName: person.displayName,
       active: person.active,
       details: person.details,
+      entryId,
       lastAskedAt: now(),
     };
     // One statement, so that an answer given at this very moment is neither lost nor overwritten.
@@ -244,18 +274,39 @@ export function createDirectoryClaims(
           .where(theClaim(person.externalId))
           .returning();
     if (holderId && row?.notTheirs.includes(holderId)) return "declined";
-    if (row?.decision !== "same" || !row.decidedBy) return "unknown";
-    const [decider] = await database
+    return row ? actOn(row, database) : "unknown";
+  }
+
+  /** Whether the directory may act on what was answered, and if so that it is about to. */
+  async function actOn(
+    /** With what the directory says of the person now. */
+    row: ClaimRow,
+    executor: Statements,
+  ): Promise<{ userId: string; by: string } | "unsettled" | "unknown"> {
+    if (row.decision !== "same" || !row.decidedBy) return "unknown";
+    const [decider] = await executor
       .select({ stands: deciderStands })
       .from(directoryClaims)
       .where(eq(directoryClaims.id, row.id));
-    if (lapsed(row, decider?.stands === true, now())) return "unsettled";
+    const lapse = lapsed(row, decider?.stands === true, now());
+    if (lapse) {
+      await executor
+        .update(directoryClaims)
+        .set({ decidedAbout: lapse })
+        .where(
+          and(
+            eq(directoryClaims.id, row.id),
+            eq(directoryClaims.decidedAt, row.decidedAt as Date),
+          ),
+        );
+      return "unsettled";
+    }
     /*
      * From here the directory takes the account over, in a transaction of its own that has not begun.
      * Said here, in one statement with a last look at the answer, so that an administrator taking it
      * back meanwhile is told that it is too late, and one who already has is heeded.
      */
-    const [acting] = await database
+    const [acting] = await executor
       .update(directoryClaims)
       .set({ actingSince: now() })
       .where(
@@ -271,13 +322,51 @@ export function createDirectoryClaims(
   }
 
   /**
+   * Whether the directory's person may have this account back, whom it had stopped under another id:
+   * an administrator found them to be one person. For inside the directory's own transaction, so
+   * nothing is written that could wait for it: what it asks is put down by `ask`, afterwards.
+   */
+  async function returns(
+    person: DirectoryPerson,
+    userId: string,
+    executor: Statements,
+  ): Promise<{ by: string } | "unsettled" | "unknown"> {
+    const [row] = await executor
+      .select()
+      .from(directoryClaims)
+      .where(theClaim(person.externalId))
+      .limit(1);
+    if (row?.userId !== userId) return "unknown";
+    const answered = await actOn({ ...row, ...person }, executor);
+    return typeof answered === "object" ? { by: answered.by } : answered;
+  }
+
+  /**
+   * That the directory is about to take this account over because the company sign-in on it carries
+   * their id, unless an administrator found that it is somebody else's. An answer given from now on
+   * would come too late.
+   */
+  async function proves(externalId: string, userId: string): Promise<boolean> {
+    const theirs = sql`${userId} = any(${directoryClaims.notTheirs})`;
+    const [row] = await database
+      .update(directoryClaims)
+      .set({
+        actingSince: sql`case when ${theirs} then ${directoryClaims.actingSince} else ${now().toISOString()}::timestamptz end`,
+      })
+      .where(theClaim(externalId))
+      .returning({ notTheirs: directoryClaims.notTheirs });
+    return !row?.notTheirs.includes(userId);
+  }
+
+  /**
    * What administrators have said about the directory's person with this id: whose accounts are not
    * theirs, and which one is, as long as the directory has yet to act on that and still asks.
    */
   async function settled(
     externalId: string,
+    executor: Statements = database,
   ): Promise<{ notTheirs: readonly string[]; theirs: string | undefined }> {
-    const [row] = await database
+    const [row] = await executor
       .select({
         notTheirs: directoryClaims.notTheirs,
         decision: directoryClaims.decision,
@@ -347,6 +436,7 @@ export function createDirectoryClaims(
           string[]
         >`array(select distinct ${accounts.providerId} from ${accounts} where ${accounts.userId} = ${users.id} order by 1)`,
         revokedBy: revokedAccess.revokedBy,
+        stoppedAs: revokedAccess.directoryId,
         formerIds: sql<
           string[]
         >`array(select ${scimIdentityTombstones.externalId} from ${scimIdentityTombstones} where ${scimIdentityTombstones.connectionId} = ${connectionId} and ${scimIdentityTombstones.userId} = ${users.id} order by ${scimIdentityTombstones.deletedAt} desc)`,
@@ -388,17 +478,24 @@ export function createDirectoryClaims(
                   eq(directoryClaims.decision, "different"),
                 ),
               ]),
-          // Once the directory has the id, or had it and deleted it, the question is answered.
-          notExists(
-            database
-              .select({ one: sql`1` })
-              .from(taken)
-              .where(
-                and(
-                  eq(taken.connectionId, directoryClaims.connectionId),
-                  eq(taken.externalId, directoryClaims.externalId),
+          // Once the directory has the id, or had it and deleted it, the question is answered. Not
+          // while the entry it gave the id is still stopped as somebody else.
+          or(
+            notExists(
+              database
+                .select({ one: sql`1` })
+                .from(taken)
+                .where(
+                  and(
+                    eq(taken.connectionId, directoryClaims.connectionId),
+                    eq(taken.externalId, directoryClaims.externalId),
+                  ),
                 ),
-              ),
+            ),
+            and(
+              eq(scimUsers.id, directoryClaims.entryId),
+              ne(revokedAccess.directoryId, directoryClaims.externalId),
+            ),
           ),
           notExists(
             database
@@ -414,11 +511,11 @@ export function createDirectoryClaims(
         ),
       )
       .orderBy(
-        sql`${directoryClaims.decision} is not null`,
+        sql`${directoryClaims.decision} is not distinct from 'different'`,
         desc(directoryClaims.lastAskedAt),
         directoryClaims.id,
       )
-      .limit(SHOWN + 1);
+      .limit(CONSIDERED);
     const signIns = rows.length
       ? await executor
           .select({
@@ -437,14 +534,21 @@ export function createDirectoryClaims(
           )
           .orderBy(accounts.accountId)
       : [];
-    return rows.map(({ claim: row, held, ...rest }): DirectoryClaim => {
-      const companyIds = signIns
+    return rows.map(({ claim: row, held: entry, ...rest }): DirectoryClaim => {
+      const theirEntry = entry !== null && entry.id === row.entryId;
+      const held = theirEntry ? null : entry;
+      const formerId = theirEntry && (rest.stoppedAs ?? entry.externalId);
+      const formerIds = [...(formerId ? [formerId] : []), ...rest.formerIds];
+      const companySignIns = signIns
         .filter(
           (one) =>
             one.userId === row.userId &&
             !PERSONAL_PROVIDERS.has(one.providerId),
         )
-        .map(directoryIdOf);
+        .map((one) => ({
+          providerId: one.providerId,
+          id: directoryIdOf(one),
+        }));
       const shown = {
         directory: {
           externalId: row.externalId,
@@ -463,15 +567,16 @@ export function createDirectoryClaims(
           emailVerified: rest.account.emailVerified,
           admin: rest.admin,
           providers: rest.providers,
-          companyIds: [...new Set(companyIds)],
+          companySignIns,
           revokedBy: !rest.revokedBy
             ? null
             : rest.revokedBy.startsWith(SCIM_REVOKED_BY_PREFIX)
               ? ("directory" as const)
               : ("administrator" as const),
-          formerIds: rest.formerIds,
+          formerIds,
         },
         held: held && { externalId: held.externalId, active: held.active },
+        inherits: theirEntry,
         decision:
           row.decision && row.decidedBy && row.decidedAt && row.basis
             ? {
@@ -494,7 +599,13 @@ export function createDirectoryClaims(
       const { lastSignedInAt: _, ...account } = shown.account;
       return {
         id: row.id,
-        version: digest([shown.directory, account, shown.held, shown.decision]),
+        version: digest([
+          shown.directory,
+          account,
+          shown.held,
+          shown.inherits,
+          shown.decision,
+        ]),
         firstAskedAt: row.firstAskedAt.toISOString(),
         lastAskedAt: row.lastAskedAt.toISOString(),
         ...shown,
@@ -504,7 +615,15 @@ export function createDirectoryClaims(
 
   async function list(): Promise<{ claims: DirectoryClaim[]; more: boolean }> {
     const claims = await read(database);
-    return { claims: claims.slice(0, SHOWN), more: claims.length > SHOWN };
+    const open = ({ decision }: DirectoryClaim) =>
+      !decision || decision.lapsed !== null;
+    return {
+      claims: [
+        ...claims.filter(open),
+        ...claims.filter((claim) => !open(claim)),
+      ].slice(0, SHOWN),
+      more: claims.length > SHOWN,
+    };
   }
 
   /** The claim as the administrator saw it, held still for the rest of the transaction. */
@@ -522,7 +641,7 @@ export function createDirectoryClaims(
     const acting =
       row?.actingSince &&
       now().getTime() - row.actingSince.getTime() < ACTING_FOR_MS;
-    if (claim.decision && acting) return "acting";
+    if (acting) return "acting";
     return claim.version === version ? claim : "stale";
   }
 
@@ -531,6 +650,38 @@ export function createDirectoryClaims(
     sql`array_append(array_remove(${directoryClaims.notTheirs}, ${userId}), ${userId})`;
   const notTheirsWithout = (userId: string) =>
     sql`array_remove(${directoryClaims.notTheirs}, ${userId})`;
+
+  /**
+   * Take the person out of an account that is somebody else's: their company sign-in, which would go on
+   * naming this account whichever one becomes theirs, and with it every session there, since a session
+   * does not say which sign-in began it and goes on for as long as it is used.
+   */
+  async function disconnect(
+    transaction: Pick<Database, "select" | "delete">,
+    { account, directory }: DirectoryClaim,
+  ): Promise<string[]> {
+    const theirs = (
+      await transaction
+        .select()
+        .from(accounts)
+        .where(eq(accounts.userId, account.userId))
+    ).filter(
+      (one) =>
+        !PERSONAL_PROVIDERS.has(one.providerId) &&
+        directoryIdOf(one) === directory.externalId,
+    );
+    if (theirs.length === 0) return [];
+    await transaction.delete(accounts).where(
+      inArray(
+        accounts.id,
+        theirs.map(({ id }) => id),
+      ),
+    );
+    await transaction
+      .delete(sessions)
+      .where(eq(sessions.userId, account.userId));
+    return theirs.map(({ providerId }) => providerId);
+  }
 
   const onTheTrail = (claim: DirectoryClaim, by: string) => ({
     targetType: "person" as const,
@@ -574,13 +725,20 @@ export function createDirectoryClaims(
           actingSince: null,
         })
         .where(eq(directoryClaims.id, claim.id));
+      const disconnected = same ? [] : await disconnect(transaction, claim);
       const event = onTheTrail(claim, given.by);
       await recordAuditEvent(audit, {
         eventType: same
           ? "person.directory_confirmed"
           : "person.directory_declined",
         ...event,
-        payload: { ...event.payload, basis: given.basis, note: given.note },
+        payload: {
+          ...event.payload,
+          basis: given.basis,
+          note: given.note,
+          // Every session of the account ended with these.
+          ...(disconnected.length > 0 ? { disconnected } : {}),
+        },
       });
       return "answered";
     });
@@ -618,7 +776,7 @@ export function createDirectoryClaims(
     });
   }
 
-  return { ask, settled, confirmed, list, answer, reopen };
+  return { ask, returns, proves, settled, confirmed, list, answer, reopen };
 }
 
 export type DirectoryClaims = ReturnType<typeof createDirectoryClaims>;

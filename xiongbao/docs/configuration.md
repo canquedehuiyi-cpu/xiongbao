@@ -790,18 +790,29 @@ several at once, and an address or a name in common is not among the ways to che
   changes (address, name, title, department, employee number), when another account has the address, or
   when whoever gave it is no longer an administrator here. The person is then listed to be answered again.
 - **Not the same person** keeps the directory off that account, and refuses that person's company sign-in
-  to it, one that was joined to it earlier included. That goes on holding for that account when the
-  directory moves the person to another address. Give them another address in the directory.
+  to it. If theirs was joined to it already, it is taken off, and everybody signed in to the account is
+  signed out: its owner signs in again. All of that goes on holding for that account when the directory
+  moves the person to another address. Give them another address in the directory; they get an account of
+  their own.
 
 An answer can be taken back until the directory has acted on it, and has to be before another one is
 given. Somebody nobody has answered for drops off the list when the directory has not sent them for 30
 days, and is back when it does. Somebody the directory sends without a usable `externalId` cannot be listed:
 the audit trail says so, and the mapping has to be corrected first.
 
+The same goes for an entry the directory already has. Okta looks for one with the same user name before it
+adds somebody, and never deletes one, so somebody new can be given the entry, and with it the account, of
+whoever had the address before. When the directory stopped a person under one id and says that somebody
+with another is active in their place, that is answered with 409 and listed for an administrator, unless
+the account's own company sign-in shows the new id. For somebody else, change the user name as well as the
+address there. An entry that was not stopped can be given another id, which is what correcting the
+`externalId` mapping does.
+
 Confirming who somebody is lifts no ban. Somebody an administrator removed stays out until an administrator
 lets them in again. Somebody the directory itself had stopped comes back only when the directory takes the
-account over and says they are active. An account the directory still has under an older id cannot be
-confirmed until that entry is deleted there. Each answer is on the audit trail with the
+account over and says they are active. When the directory
+sends somebody as a new entry and still has the account under an older one, they cannot be confirmed until
+the older entry is deleted there. Each answer is on the audit trail with the
 administrator's name, how they checked and their note, as `person.directory_confirmed`,
 `person.directory_declined` or `person.directory_reopened`, and `person.provisioned` names who confirmed it.
 

@@ -51,6 +51,11 @@ export const directoryClaims = pgTable(
     active: boolean("active").notNull(),
     /** `title`, `department` and `employeeNumber`, where it sends them. */
     details: jsonb("details").notNull().default({}),
+    /**
+     * The directory's own entry for the account (`scim_users`), when what it wants is to give that one
+     * this id. Null for somebody it wants to add.
+     */
+    entryId: text("entry_id"),
     firstAskedAt: timestamp("first_asked_at", { withTimezone: true })
       .notNull()
       .defaultNow(),

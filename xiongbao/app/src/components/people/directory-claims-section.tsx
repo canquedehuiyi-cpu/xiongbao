@@ -20,16 +20,23 @@ import {
 } from "@/lib/directory-claims/queries";
 import { queryClient } from "@/query-client";
 import { DirectoryClaimDialog } from "./directory-claim-dialog";
-import { ANSWERS, LAPSES, moment, settledBy } from "./directory-claim-words";
+import {
+  ANSWERS,
+  afterDifferent,
+  LAPSES,
+  moment,
+  settledBy,
+} from "./directory-claim-words";
 
 /** 这个人现在到哪一步了，下一步该做什么。 */
-function standing({ decision, lastAskedAt }: DirectoryClaim): string {
+function standing(claim: DirectoryClaim): string {
+  const { decision, lastAskedAt } = claim;
   if (!decision) return `等待核实 · 目录 ${moment(lastAskedAt)} 来问过`;
   if (decision.lapsed) return LAPSES[decision.lapsed];
   const next =
     decision.answer === "same"
       ? `等目录接管，${moment(decision.until ?? decision.at)} 前有效`
-      : "请在公司目录里给对方换一个邮箱";
+      : afterDifferent(claim);
   return `${ANSWERS[decision.answer]} · ${settledBy(decision)} · ${next}`;
 }
 

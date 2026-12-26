@@ -14,6 +14,10 @@
  *
  * Being taken over lets nobody back in. An administrator's removal stands, and so that it does, the
  * address it is written under is never changed by this.
+ *
+ * Nor does the directory's own entry for an account say whose it is for good. Okta looks for one with the
+ * same user name before it adds somebody, deletes none, and gives the one it finds the new person's id.
+ * So whoever it stopped under one id comes back under another on the same proof as anybody else.
  */
 import type { SCIMOptions } from "@better-auth/scim";
 import { deriveSAMLIdentityProviderEntityID } from "@better-auth/sso";
@@ -32,6 +36,7 @@ type ResolveUser = NonNullable<
   NonNullable<SCIMOptions["identity"]>["resolveUser"]
 >;
 type Reads = Pick<DBAdapter, "findOne">;
+type Statements = NonNullable<Parameters<DirectoryClaims["settled"]>[1]>;
 
 type Account = {
   userId: string;
@@ -39,6 +44,20 @@ type Account = {
   idToken: string | null;
 };
 type Person = { id: string };
+type ScimUserRow = {
+  id: string;
+  externalId: string | null;
+  primaryEmail: string;
+  userName: string;
+  displayName: string;
+  active: boolean;
+  serializedAttributes: string | null;
+};
+/** As the plugin hands somebody over, and what is kept of them. */
+type Sent = Pick<
+  Parameters<ResolveUser>[0]["resource"],
+  "primaryEmail" | "userName" | "displayName" | "active"
+>;
 type Provider = {
   issuer: string;
   oidcConfig: string | null;
@@ -57,12 +76,25 @@ const LOOK_AGAIN =
 const DECLINED =
   "an administrator found that the account at this address is somebody else's: give this person another address in the directory";
 const HAD_ALREADY = "the directory has this person already, under another id";
+const STOPPED_AS_ANOTHER =
+  "the directory stopped whoever has this account under another id, and now says that the person with this one is active: they stay stopped until an administrator confirms that they are the same person";
+const STOPPED_WITH_ID =
+  "the directory stopped whoever has this account under an id, and now says they are active without sending one that could be checked: map externalId to the person's id there";
+
+/** Answered to the directory, which shows it to whoever runs it. */
+const conflict = (detail: string) =>
+  new APIError("CONFLICT", {
+    schemas: ["urn:ietf:params:scim:api:messages:2.0:Error"],
+    status: "409",
+    detail,
+    scimType: "uniqueness",
+  });
+
+const usable = (externalId: string | null | undefined): string | undefined =>
+  externalId?.trim() && !isAddress(externalId) ? externalId : undefined;
 
 /** What the directory said of somebody it wants created, for whoever has to tell who they are. */
-function personSent(
-  externalId: string,
-  resource: Parameters<ResolveUser>[0]["resource"],
-): DirectoryPerson {
+function personSent(externalId: string, resource: Sent): DirectoryPerson {
   const { enterprise, title } = resource as {
     enterprise?: Record<string, unknown>;
     title?: unknown;
@@ -129,15 +161,36 @@ function takeoverRecorder(auditStore: AuditStore | undefined) {
   };
 }
 
+/** What the directory has on file for an account, as the change it is making leaves that. */
+export type DirectoryEntry = {
+  /** Its id for the person, when that is one. */
+  externalId: string | undefined;
+  /** Refuses the change when an administrator found that the account is not this person's. */
+  isTheirs(statements: Statements): Promise<void>;
+  /**
+   * Refuses the change unless the person it is about is the one it had stopped. The administrator who
+   * said so, when it took one.
+   */
+  comesBack(
+    stoppedAs: string | null,
+    statements: Statements,
+  ): Promise<string | undefined>;
+};
+
 export function createDirectoryTakeover(options: {
+  /** The SCIM connection this deployment has (`SCIM_CONNECTION_ID`). */
+  connectionId: string;
   /** `SCIM_SIGN_IN_PROVIDER`. Without it no sign-in is the directory's, and nobody is taken over. */
   signInProvider: string | undefined;
   /** The company sign-ins set in the environment: Okta's issuer, and Microsoft's one tenant. */
   environment: { okta?: string | undefined; microsoft?: string | undefined };
   /** What administrators have settled about the people no sign-in shows. */
-  claims: Pick<DirectoryClaims, "ask" | "settled">;
+  claims: Pick<DirectoryClaims, "ask" | "proves" | "returns" | "settled">;
   auditStore: AuditStore | undefined;
-}): ResolveUser {
+}): {
+  resolveUser: ResolveUser;
+  entryOf(userId: string, database: Reads): Promise<DirectoryEntry | undefined>;
+} {
   const { signInProvider, environment, claims } = options;
   const record = takeoverRecorder(options.auditStore);
 
@@ -223,20 +276,83 @@ export function createDirectoryTakeover(options: {
     return undefined;
   }
 
-  return async ({ connectionId, resource }, { database }) => {
+  async function entryOf(
+    userId: string,
+    database: Reads,
+  ): Promise<DirectoryEntry | undefined> {
+    const row = await database.findOne<ScimUserRow>({
+      model: "scimUser",
+      where: [
+        { field: "connectionId", value: options.connectionId },
+        { field: "userId", value: userId },
+      ],
+    });
+    if (!row) return undefined;
+    const externalId = usable(row.externalId);
+    const person = () =>
+      personSent(externalId ?? "", {
+        ...(row.serializedAttributes
+          ? JSON.parse(row.serializedAttributes)
+          : {}),
+        primaryEmail: row.primaryEmail,
+        userName: row.userName,
+        displayName: row.displayName,
+        active: row.active,
+      });
+    /*
+     * The question is put down once the directory's transaction is over: it names the person, whose row
+     * that transaction may be holding, and would be undone with it.
+     */
+    const refuse = (reason: string): never => {
+      setTimeout(() => {
+        void (async () => {
+          if (externalId) await claims.ask(person(), userId, row.id);
+          await record(row.primaryEmail, { refused: reason });
+        })().catch((error) =>
+          console.error(
+            JSON.stringify({
+              type: "directory-claim-not-recorded",
+              error: String(error),
+            }),
+          ),
+        );
+      }, 0);
+      throw conflict(
+        "An administrator has to confirm that this User is the person who has the account",
+      );
+    };
+    return {
+      externalId,
+      async isTheirs(statements) {
+        if (!externalId) return;
+        const { notTheirs } = await claims.settled(externalId, statements);
+        if (notTheirs.includes(userId)) refuse(DECLINED);
+      },
+      async comesBack(stoppedAs, statements) {
+        if (!stoppedAs || stoppedAs === externalId) return undefined;
+        if (!externalId) return refuse(STOPPED_WITH_ID);
+        const addresses = [row.primaryEmail, row.userName];
+        if ((await holderOf(externalId, addresses, database)) === userId)
+          return undefined;
+        const answer = await claims.returns(person(), userId, statements);
+        if (typeof answer === "object") return answer.by;
+        return refuse(answer === "unsettled" ? LOOK_AGAIN : STOPPED_AS_ANOTHER);
+      },
+    };
+  }
+
+  const resolveUser: ResolveUser = async (
+    { connectionId, resource },
+    { database },
+  ) => {
     const { primaryEmail, userName } = resource;
-    const externalId =
-      resource.externalId?.trim() && !isAddress(resource.externalId)
-        ? resource.externalId
-        : undefined;
+    const externalId = usable(resource.externalId);
     const signedIn = externalId
       ? await holderOf(externalId, [primaryEmail, userName], database)
       : undefined;
     // Unless an administrator found that this very account is somebody else's.
     const proven =
-      externalId &&
-      signedIn &&
-      !(await claims.settled(externalId)).notTheirs.includes(signedIn)
+      externalId && signedIn && (await claims.proves(externalId, signedIn))
         ? signedIn
         : undefined;
     const holder = await at(primaryEmail, database);
@@ -247,12 +363,7 @@ export function createDirectoryTakeover(options: {
     if (settled === "unsettled" && !holder) {
       // Nobody has the address any more, and they are not somebody new either.
       await record(primaryEmail, { refused: LOOK_AGAIN });
-      throw new APIError("CONFLICT", {
-        schemas: ["urn:ietf:params:scim:api:messages:2.0:Error"],
-        status: "409",
-        detail: "An administrator has to confirm who this User is again",
-        scimType: "uniqueness",
-      });
+      throw conflict("An administrator has to confirm who this User is again");
     }
     const confirmed = typeof settled === "object" ? settled : undefined;
     const userId = proven ?? confirmed?.userId;
@@ -291,4 +402,6 @@ export function createDirectoryTakeover(options: {
       profile: holder?.id === userId ? "manage" : "preserve",
     };
   };
+
+  return { resolveUser, entryOf };
 }

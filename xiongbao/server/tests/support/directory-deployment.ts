@@ -96,6 +96,24 @@ export async function whileWritesFail(
   }
 }
 
+/** Nobody can read or write this table until `work` lets go of it: whatever asks waits. */
+export async function whileHeld(
+  table: string,
+  work: () => Promise<void>,
+): Promise<void> {
+  const url = new URL(process.env.TEST_DATABASE_ADMIN_URL ?? "");
+  url.pathname = `/${disposable?.databaseName}`;
+  const owner = postgres(url.href, { max: 1 });
+  try {
+    await owner.begin(async (transaction) => {
+      await transaction.unsafe(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`);
+      await work();
+    });
+  } finally {
+    await owner.end({ timeout: 5 });
+  }
+}
+
 /**
  * Give the test file a database of its own, and answer its requests to the providers above. Of its own
  * because which sign-in is the directory's depends on every provider this deployment has registered,
@@ -460,19 +478,33 @@ export function deployment(
       });
       expect(response.status).toBeLessThan(300);
     },
-    /** The directory sends somebody again, whole, as Okta does for every change. */
-    async directorySends(
+    /** The directory sends an entry it has again, whole, as Okta does for every change. */
+    async directoryResends(
       scimId: string,
-      person: { email: string; externalId: string; active: boolean },
+      person: {
+        email: string;
+        externalId?: string;
+        displayName?: string;
+        active: boolean;
+      },
     ) {
       const response = await scim("PUT", `/Users/${scimId}`, {
         schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
         userName: person.email,
-        externalId: person.externalId,
+        ...(person.externalId ? { externalId: person.externalId } : {}),
+        ...(person.displayName ? { displayName: person.displayName } : {}),
         emails: [{ value: person.email, primary: true, type: "work" }],
         active: person.active,
       });
-      expect(response.status, await response.text()).toBe(200);
+      return { status: response.status, answer: await response.text() };
+    },
+    /** The same, where nothing stands in its way. */
+    async directorySends(
+      scimId: string,
+      person: { email: string; externalId: string; active: boolean },
+    ) {
+      const { status, answer } = await this.directoryResends(scimId, person);
+      expect(status, answer).toBe(200);
     },
     async directoryDeletes(scimId: string) {
       expect((await scim("DELETE", `/Users/${scimId}`)).status).toBe(204);

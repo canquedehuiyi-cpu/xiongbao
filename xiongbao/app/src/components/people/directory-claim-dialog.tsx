@@ -1,5 +1,5 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -29,20 +29,43 @@ import {
   isOpen,
 } from "@/lib/directory-claims/queries";
 import { queryClient } from "@/query-client";
-import { ANSWERS, BASES, LAPSES, settledBy } from "./directory-claim-words";
+import {
+  ANSWERS,
+  afterDifferent,
+  BASES,
+  LAPSES,
+  sameAddress,
+  settledBy,
+} from "./directory-claim-words";
 
 /** 选了这个结论以后会怎样。 */
 function effect(answer: DirectoryAnswer, claim: DirectoryClaim): string {
-  if (answer === "different")
-    return "目录不能用这个邮箱添加对方，对方也不能用公司登录打开这个账号。请在公司目录里给对方换一个邮箱。";
+  if (answer === "different") {
+    const joined = signInsOf(claim).theirs.length > 0;
+    return [
+      `对方不能用公司登录打开这个账号，目录也不能把它交给对方。${afterDifferent(claim)}。`,
+      joined &&
+        "对方连在这个账号上的公司登录会断开，这个账号在所有设备上都会退出，账号的主人要重新登录。",
+    ]
+      .filter(Boolean)
+      .join("");
+  }
   const follows = sameAddress(claim)
     ? "姓名和分组以目录为准"
     : "分组以目录为准，姓名和邮箱保持不变";
   return `公司目录下次发来这个人时，会接管这个账号：${follows}，对方离职时由目录停用。7 天内有效，目录接管之前可以撤回。`;
 }
 
-const sameAddress = ({ account, directory }: DirectoryClaim): boolean =>
-  account.email.toLowerCase() === directory.email.toLowerCase();
+/** 账号上连着的公司登录：编号和目录发来的一样的，和不一样、目录也没有这样叫过对方的。 */
+function signInsOf({ account, directory }: DirectoryClaim) {
+  const { companySignIns, formerIds } = account;
+  return {
+    theirs: companySignIns.filter(({ id }) => id === directory.externalId),
+    others: companySignIns.filter(
+      ({ id }) => id !== directory.externalId && !formerIds.includes(id),
+    ),
+  };
+}
 
 const PROVIDER_NAMES: Record<string, string> = {
   credential: "邮箱和密码",
@@ -51,6 +74,12 @@ const PROVIDER_NAMES: Record<string, string> = {
   microsoft: "Microsoft",
   okta: "Okta",
 };
+
+const nameOf = (providerId: string) => PROVIDER_NAMES[providerId] ?? providerId;
+const listed = (signIns: DirectoryClaim["account"]["companySignIns"]) =>
+  signIns
+    .map(({ providerId, id }) => `${nameOf(providerId)}：${id}`)
+    .join("、");
 
 const NOTE_MAX = 500;
 const day = (at: string) => new Date(at).toLocaleDateString("zh-CN");
@@ -81,11 +110,7 @@ function accountFacts({ account }: DirectoryClaim): Fact[] {
       "邮箱",
       `${account.email}（${account.emailVerified ? "验证过" : "没有验证过"}）`,
     ],
-    [
-      "登录方式",
-      account.providers.map((id) => PROVIDER_NAMES[id] ?? id).join("、") ||
-        "没有",
-    ],
+    ["登录方式", account.providers.map(nameOf).join("、") || "没有"],
     ["注册", day(account.createdAt)],
     [
       "上次登录",
@@ -100,7 +125,7 @@ function accountFacts({ account }: DirectoryClaim): Fact[] {
           ? "已移除"
           : "正常",
     ],
-    ["公司登录编号", account.companyIds.join("、")],
+    ["公司登录编号", listed(account.companySignIns)],
     ["以前的目录编号", account.formerIds.join("、")],
   ];
 }
@@ -108,17 +133,17 @@ function accountFacts({ account }: DirectoryClaim): Fact[] {
 /** 下结论之前要特别留意的事，按这个人的情况列出来。 */
 function cautions(claim: DirectoryClaim, own: boolean): string[] {
   const { account, directory, held } = claim;
-  const others = account.companyIds.filter(
-    (id) => id !== directory.externalId && !account.formerIds.includes(id),
-  );
+  const { theirs, others } = signInsOf(claim);
   return [
     held &&
       `公司目录里还有这个账号的旧条目${held.externalId ? `（编号 ${held.externalId}）` : ""}。请先在目录里删除旧条目，才能确认是同一个人。`,
+    claim.inherits &&
+      `目录想把原来的条目${account.formerIds[0] ? `（编号 ${account.formerIds[0]}）` : ""}交给这个人。用户名和邮箱可能换了人用，请先问清楚。`,
     own && "这是你自己的账号，最好请另一位管理员来核实。",
     others.length > 0 &&
-      `这个账号连着公司登录的另一个编号（${others.join("、")}）。请问清楚那是不是对方以前的编号：确认以后，那个编号仍然能登录这个账号。`,
-    account.companyIds.includes(directory.externalId) &&
-      "这个账号用过公司登录，编号和目录里的一样，很可能就是同一个人。",
+      `这个账号连着公司登录的另一个编号（${listed(others)}）。请问清楚那是不是对方以前的编号：确认以后，那个编号仍然能登录这个账号。`,
+    theirs.length > 0 &&
+      `这个账号连着的公司登录（${theirs.map(({ providerId }) => nameOf(providerId)).join("、")}）编号和目录里的一样，但还不能证明那就是目录用的公司登录。请照样核对本人：确认以后，它仍然能登录这个账号。`,
     account.name &&
       account.name.trim() !== directory.displayName.trim() &&
       "两边的姓名不一样。",
@@ -180,6 +205,8 @@ export function DirectoryClaimDialog({
   const [basis, setBasis] = useState<DirectoryBasis | null>(null);
   const [note, setNote] = useState("");
   const warned = cautions(claim, user?.id === claim.account.userId);
+  // 一打开先看到两边的资料，而不是停在「是同一个人」上，把资料滚到屏幕外面。
+  const title = useRef<HTMLHeadingElement>(null);
   const settled = !isOpen(claim);
   const ready = !settled && decision && basis && note.trim();
 
@@ -190,7 +217,7 @@ export function DirectoryClaimDialog({
       }}
       open
     >
-      <DialogContent>
+      <DialogContent initialFocus={title}>
         <form
           className="contents"
           onSubmit={(event) => {
@@ -211,7 +238,11 @@ export function DirectoryClaimDialog({
           }}
         >
           <DialogHeader>
-            <DialogTitle className="[overflow-wrap:anywhere]">
+            <DialogTitle
+              className="outline-none [overflow-wrap:anywhere]"
+              ref={title}
+              tabIndex={-1}
+            >
               核实「{claim.directory.displayName}」是不是账号的主人
             </DialogTitle>
             <DialogDescription>

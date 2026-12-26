@@ -14,19 +14,23 @@
  * - Deactivating or deleting the user there ends their sessions (the plugin does that) and, here,
  *   deny-lists the address, retires every connector credential they granted, and stops their Bots'
  *   computers. Reactivating them lifts a deny-list entry SCIM wrote, never one an administrator did.
+ *   Saying that somebody else is active in their place does not: see `directory-takeover.ts`.
  *
  * `SCIM_BEARER_TOKEN_NEXT` is accepted alongside the current token for rotation. Off entirely when
  * `SCIM_BEARER_TOKEN` is unset.
  */
 import type { SCIMOptions } from "@better-auth/scim";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { enterpriseControls } from "../admin/controls";
 import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import { revokedAccess, userRoles, users } from "../db/schema";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
 import type { DirectoryClaims } from "./directory-claims";
-import { createDirectoryTakeover } from "./directory-takeover";
+import {
+  createDirectoryTakeover,
+  type DirectoryEntry,
+} from "./directory-takeover";
 import { roleForEmail } from "./roles";
 
 export const SCIM_REVOKED_BY_PREFIX = "scim:";
@@ -72,6 +76,8 @@ async function personOf(database: Database, userId: string) {
 export async function reconcileDirectoryState(
   deps: ScimDeps,
   state: { userId: string; active: boolean },
+  /** What the directory has on file for them, to tell whether they are whom it stopped. */
+  onFile?: DirectoryEntry,
 ): Promise<void> {
   const person = await personOf(deps.database, state.userId);
   if (!person) return;
@@ -93,6 +99,17 @@ export async function reconcileDirectoryState(
       .values({ email: normalized, revokedBy: by })
       .onConflictDoNothing()
       .returning({ email: revokedAccess.email });
+    // Whom it stopped, also where they were stopped already. The first one it says, until they are back.
+    if (onFile?.externalId)
+      await deps.database
+        .update(revokedAccess)
+        .set({ directoryId: onFile.externalId })
+        .where(
+          and(
+            eq(revokedAccess.email, normalized),
+            isNull(revokedAccess.directoryId),
+          ),
+        );
     setTimeout(() => {
       void runAsTenant(tenant, async () => {
         await enterpriseControls()?.offboard(tenant, by);
@@ -120,11 +137,19 @@ export async function reconcileDirectoryState(
     return;
   }
 
+  await onFile?.isTheirs(deps.database);
   const [entry] = await deps.database
-    .select({ revokedBy: revokedAccess.revokedBy })
+    .select({
+      revokedBy: revokedAccess.revokedBy,
+      directoryId: revokedAccess.directoryId,
+    })
     .from(revokedAccess)
     .where(eq(revokedAccess.email, normalized))
     .limit(1);
+  const confirmedBy = await onFile?.comesBack(
+    entry?.directoryId ?? null,
+    deps.database,
+  );
   // An administrator's removal stands until an administrator lifts it.
   if (entry?.revokedBy.startsWith(SCIM_REVOKED_BY_PREFIX)) {
     await deps.database
@@ -135,7 +160,11 @@ export async function reconcileDirectoryState(
         eventType: "person.reprovisioned",
         targetType: "person",
         targetId: state.userId,
-        payload: { email, via: "SCIM" },
+        payload: {
+          email,
+          via: "SCIM",
+          ...(confirmedBy ? { confirmedBy } : {}),
+        },
       }).catch(() => undefined);
     }
   }
@@ -145,7 +174,7 @@ export async function reconcileDirectoryState(
 export function scimOptions(
   deps: ScimDeps & {
     /** What administrators have settled about the people nothing here recognises. */
-    claims: Pick<DirectoryClaims, "ask" | "settled">;
+    claims: Pick<DirectoryClaims, "ask" | "proves" | "returns" | "settled">;
   },
   env: Record<string, string | undefined> = process.env,
 ): SCIMOptions | undefined {
@@ -153,6 +182,13 @@ export function scimOptions(
   if (!token) return undefined;
   const next = env.SCIM_BEARER_TOKEN_NEXT?.trim();
   const { connectionId, signInProvider } = scimStatus(env);
+  const takeover = createDirectoryTakeover({
+    connectionId,
+    signInProvider,
+    environment: deps.signIns ?? {},
+    claims: deps.claims,
+    auditStore: deps.auditStore,
+  });
 
   return {
     connections: [
@@ -173,14 +209,13 @@ export function scimOptions(
       },
     ],
     identity: {
-      resolveUser: createDirectoryTakeover({
-        signInProvider,
-        environment: deps.signIns ?? {},
-        claims: deps.claims,
-        auditStore: deps.auditStore,
-      }),
-      reconcileUser: async (state) => {
-        await reconcileDirectoryState(deps, state);
+      resolveUser: takeover.resolveUser,
+      reconcileUser: async (state, { database }) => {
+        await reconcileDirectoryState(
+          deps,
+          state,
+          await takeover.entryOf(state.userId, database),
+        );
       },
     },
     /*

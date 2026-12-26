@@ -12,16 +12,20 @@
  *   - `decision`：管理员的结论，`same`（同一个人）或 `different`（不是）；`decided_by`（谁，不设外键，与
  *     `revoked_access.revoked_by` 一样）、`decided_at`、`basis`（怎么核实的）、`note`（核实的经过）要有就都有。
  *   - `decided_about`：结论说的是哪个账号、哪份资料（SHA-256）。之后目录发来的变了，结论就不再算数，要重新核实。
+ *   - `entry_id`：目录要给自己已有的条目（`scim_users.id`）换成这个编号时，是哪个条目；要新添一个人时为空。
  *   - `not_theirs`：管理员说过「不是这个人的」账号。`user_id` 会跟着目录发来的邮箱换，这里不换：只有对同一个账号
  *     撤回，或改答「是同一个人」，才去掉。
  *   - `acting_since`：目录凭「是同一个人」来接管的时刻。接管要几十毫秒，这时撤回会落空，所以一分钟内不能改结论。
+ * - `revoked_access.directory_id`：目录停用一个人时，记下他在目录里的编号。目录以后说「在职」的如果是另一个编号，就不是
+ *   解除停用，要等管理员核实。目录自己停用、现在还有编号的，这里补上；别的留空，照以前的办法处理。
  * - 部署级身份数据，没有租户列。开启并强制行级安全：登录与目录那条路（`platform`）可以记；管理员在自己的帧里、
  *   持有管理员权限（`app.capability`）并且此刻仍是管理员时，可以看、可以改。别人一行都看不见。
  * - 先 REVOKE 再 GRANT：0000 的默认权限会把新表的四种权限都给 `xiongbao_app`。不授予 DELETE：账号删除时随外键一起删。
- * - 已有数据：不动。
+ * - 已有数据：只补上面说的 `directory_id`。
  *
  * 回滚：
  *   DROP TABLE public.directory_claims;
+ *   ALTER TABLE public.revoked_access DROP COLUMN directory_id;
  */
 CREATE TABLE public.directory_claims (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
@@ -33,6 +37,7 @@ CREATE TABLE public.directory_claims (
     display_name text NOT NULL,
     active boolean NOT NULL,
     details jsonb DEFAULT '{}'::jsonb NOT NULL,
+    entry_id text,
     first_asked_at timestamp with time zone DEFAULT now() NOT NULL,
     last_asked_at timestamp with time zone DEFAULT now() NOT NULL,
     decision text,
@@ -73,3 +78,11 @@ CREATE POLICY directory_claims_update ON public.directory_claims FOR UPDATE USIN
 REVOKE ALL ON TABLE public.directory_claims FROM xiongbao_app;
 --> statement-breakpoint
 GRANT SELECT,INSERT,UPDATE ON TABLE public.directory_claims TO xiongbao_app;
+--> statement-breakpoint
+ALTER TABLE public.revoked_access ADD COLUMN directory_id text;
+--> statement-breakpoint
+UPDATE public.revoked_access AS r
+   SET directory_id = s.external_id
+  FROM public.users u
+  JOIN public.scim_users s ON s.user_id = u.id AND NOT s.active
+ WHERE lower(u.email) = r.email AND r.revoked_by LIKE 'scim:%' AND btrim(s.external_id) <> '' AND POSITION(('@'::text) IN (s.external_id)) = 0;

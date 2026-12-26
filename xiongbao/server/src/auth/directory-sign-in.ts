@@ -141,12 +141,14 @@ export function createDirectorySignIn(options: {
     return true;
   }
 
-  /** Whether it is, or could be, for as long as nothing says which one is. */
+  /** Whether it is a company's at all, whose id for somebody may be the directory's. */
+  const isCompanys = (arrival: DirectoryArrival): boolean =>
+    arrival.via === "registered" ||
+    options.companyProviders.includes(arrival.providerId);
+
+  /** Whether it is theirs, or could be, for as long as nothing says which one is. */
   const mayBeTheirs = (arrival: DirectoryArrival): boolean =>
-    signInProvider
-      ? isTheirs(arrival) === true
-      : arrival.via === "registered" ||
-        options.companyProviders.includes(arrival.providerId);
+    signInProvider ? isTheirs(arrival) === true : isCompanys(arrival);
 
   const usableId = (arrival: DirectoryArrival) =>
     arrival.personId?.trim() && !isAddress(arrival.personId)
@@ -229,7 +231,9 @@ export function createDirectorySignIn(options: {
       { connectionId, externalId },
       { database },
     );
-    return link?.userId;
+    if (!link) return undefined;
+    const { notTheirs } = await claims.settled(externalId);
+    return notTheirs.includes(link.userId) ? undefined : link.userId;
   }
 
   const inactive: DirectoryRefusal = {
@@ -247,8 +251,9 @@ export function createDirectorySignIn(options: {
   /**
    * An administrator has looked at the person with this id and at an account here, and found two people:
    * a provider vouching for the address must not join them after all, or the directory would take the
-   * account over on the strength of it. Or found one, and until the directory has acted on that, a
-   * sign-in with another address must not make a second one of them.
+   * account over on the strength of it. That holds for any company's sign-in, since one can be
+   * registered again under another name. Or found one, and until the directory has acted on that, the
+   * directory's sign-in with another address must not make a second one of them.
    */
   async function settledOtherwise(
     arrival: DirectoryArrival,
@@ -265,7 +270,9 @@ export function createDirectorySignIn(options: {
         where: [{ field: "email", value: arrival.email.toLowerCase() }],
       }));
     if (holder && found.notTheirs.includes(holder.id)) return notTheirs;
-    return found.theirs && (!holder || holder.id !== found.theirs)
+    return mayBeTheirs(arrival) &&
+      found.theirs &&
+      (!holder || holder.id !== found.theirs)
       ? {
           code: "directory_person_not_matched",
           message: DIRECTORY_PENDING_MESSAGE,
@@ -287,14 +294,17 @@ export function createDirectorySignIn(options: {
     database: DBTransactionAdapter,
   ): Promise<DirectoryRefusal | undefined> {
     const theirs = isTheirs(arrival);
-    const couldBe = mayBeTheirs(arrival);
-    const known = couldBe ? await standing(arrival, database) : undefined;
+    const known = mayBeTheirs(arrival)
+      ? await standing(arrival, database)
+      : undefined;
     if (known === "inactive" || known === "deleted") return inactive;
     if (
       !known &&
       !(arrival.email && (await managedAt(arrival.email, database)))
     )
-      return couldBe ? settledOtherwise(arrival, database) : undefined;
+      return isCompanys(arrival)
+        ? settledOtherwise(arrival, database)
+        : undefined;
     const why =
       theirs !== true
         ? theirs
@@ -329,7 +339,7 @@ export function createDirectorySignIn(options: {
     if (
       userId &&
       externalId &&
-      mayBeTheirs(arrival) &&
+      isCompanys(arrival) &&
       (await claims.settled(externalId)).notTheirs.includes(userId)
     )
       return notTheirs;

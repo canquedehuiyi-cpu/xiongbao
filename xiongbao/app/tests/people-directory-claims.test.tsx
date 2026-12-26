@@ -73,18 +73,19 @@ const CLAIM: DirectoryClaim = {
     emailVerified: true,
     admin: false,
     providers: ["google"],
-    companyIds: [],
+    companySignIns: [],
     revokedBy: null,
     formerIds: [],
   },
   held: null,
+  inherits: false,
   decision: null,
 };
 
 type Changes = {
   directory?: Partial<DirectoryClaim["directory"]>;
   account?: Partial<DirectoryClaim["account"]>;
-} & Partial<Pick<DirectoryClaim, "version" | "held" | "decision">>;
+} & Partial<Pick<DirectoryClaim, "version" | "held" | "inherits" | "decision">>;
 const claimWith = ({ directory, account, ...rest }: Changes = {}) => ({
   ...CLAIM,
   ...rest,
@@ -116,7 +117,7 @@ async function openPeople(
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const method = init?.method ?? "GET";
       const path = String(input);
-      if (method === "GET" || !path.includes(PATH))
+      if (method === "GET" || !path.startsWith("/api/admin/people"))
         return answered(input, init);
       writes.push({
         method,
@@ -218,11 +219,22 @@ describe("成员页 › 目录认不出的人", () => {
         ],
         [{ account: { name: "周民" } }, /两边的姓名不一样/],
         [
-          { account: { companyIds: ["old-1"] } },
-          /另一个编号（old-1）.*仍然能登录/,
+          {
+            account: { companySignIns: [{ providerId: "okta", id: "old-1" }] },
+          },
+          /另一个编号（Okta：old-1）.*仍然能登录/,
         ],
-        [{ account: { companyIds: ["dir-77"] } }, /很可能就是同一个人/],
+        [
+          {
+            account: { companySignIns: [{ providerId: "acme", id: "dir-77" }] },
+          },
+          /（acme）编号和目录里的一样，但还不能证明.*仍然能登录/,
+        ],
         [{ account: { userId: "user-demo" } }, /这是你自己的账号/],
+        [
+          { inherits: true, account: { formerIds: ["gone-1"] } },
+          /原来的条目（编号 gone-1）交给这个人/,
+        ],
       ];
       for (const [changes, words] of cases) {
         const { user } = await openPeople(() => ({
@@ -246,7 +258,10 @@ describe("成员页 › 目录认不出的人", () => {
       const { user } = await openPeople(() => ({
         claims: [
           claimWith({
-            account: { companyIds: ["old-1"], formerIds: ["old-1"] },
+            account: {
+              companySignIns: [{ providerId: "okta", id: "old-1" }],
+              formerIds: ["old-1"],
+            },
           }),
         ],
       }));
@@ -268,8 +283,49 @@ describe("成员页 › 目录认不出的人", () => {
         /会接管这个账号：分组以目录为准，姓名和邮箱保持不变/,
       );
       await user.click(dialog.getByRole("button", { name: "不是同一个人" }));
+      // 目录里已经换过邮箱了，不用再换。
       expect(dialog.getByRole("status").textContent).toMatch(
-        /也不能用公司登录打开这个账号/,
+        /不能用公司登录打开这个账号.*会用新邮箱给对方另建账号。$/,
+      );
+    },
+    TEST_MS,
+  );
+
+  test(
+    "答「不是同一个人」：说清楚谁会退出、目录里要改什么",
+    async () => {
+      for (const [given, says] of [
+        [{}, /请在公司目录里给对方换一个邮箱。$/],
+        [{ inherits: true }, /换一个用户名和邮箱，再重新推送。$/],
+        [
+          {
+            account: { companySignIns: [{ providerId: "okta", id: "dir-77" }] },
+          },
+          /在所有设备上都会退出/,
+        ],
+      ] as [Parameters<typeof claimWith>[0], RegExp][]) {
+        const { user } = await openPeople(() => ({
+          claims: [claimWith(given)],
+        }));
+        const dialog = await openDialog(user);
+        await user.click(dialog.getByRole("button", { name: "不是同一个人" }));
+        expect(dialog.getByRole("status").textContent).toMatch(says);
+        cleanup();
+        queryClient.clear();
+      }
+    },
+    TEST_MS,
+  );
+
+  test(
+    "一打开停在标题上，不停在「是同一个人」上",
+    async () => {
+      const { user } = await openPeople(() => ({ claims: [claimWith()] }));
+      const dialog = await openDialog(user);
+      await waitFor(() =>
+        expect(document.activeElement).toBe(
+          dialog.getByRole("heading", { name: /核实「周敏」/ }),
+        ),
       );
     },
     TEST_MS,
@@ -343,6 +399,33 @@ describe("成员页 › 目录认不出的人", () => {
       );
       const alert = await screen().findByText("公司目录可能已经接管了。");
       expect(alert.getAttribute("role")).toBe("alert");
+    },
+    TEST_MS,
+  );
+
+  test(
+    "同一页上改了谁的角色，名单跟着重新读：核实的人不是管理员了，结论就不算",
+    async () => {
+      let reads = 0;
+      const { user, writes } = await openPeople(
+        () => {
+          reads += 1;
+          return { claims: [claimWith({ decision: SAME })] };
+        },
+        () => Response.json({ person: {} }),
+      );
+      const before = reads;
+      const toggles = await screen().findAllByRole("switch", {
+        name: /^管理员：/,
+      });
+      const usable = toggles.find(
+        (one) => one.getAttribute("aria-disabled") !== "true",
+      );
+      await user.click(usable as HTMLElement);
+      expect(writes.map(({ path }) => path)).toEqual([
+        expect.stringMatching(/\/role$/),
+      ]);
+      await waitFor(() => expect(reads).toBeGreaterThan(before));
     },
     TEST_MS,
   );
