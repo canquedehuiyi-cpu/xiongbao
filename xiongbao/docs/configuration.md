@@ -816,8 +816,9 @@ trail as `session.refused`.
 
 Old addresses are in the table `former_addresses`, kept by a trigger from migration `0020` on. For a
 change made before that, the migration takes what the audit trail shows: an address somebody signed in
-with, or was created, removed or changed under. A change that left nothing there, or that is older than
-`AUDIT_RETENTION_DAYS`, is not known, and that old address still opens an account.
+with, or was created, removed or changed under, and who had it first when it was more than one person's. A
+change that left nothing there, or that is older than `AUDIT_RETENTION_DAYS`, is not known, and that old
+address still opens an account.
 
 An account opened with an old address before the upgrade goes on working, administrator or not, because it
 may be a newcomer's. After upgrading, look at who has an address that was another person's, as the owner

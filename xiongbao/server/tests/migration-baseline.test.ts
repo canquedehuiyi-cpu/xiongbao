@@ -336,7 +336,9 @@ describe.skipIf(!owner)("against v0.2.16's history", () => {
         await tx`select set_config('app.tenant_id', 'platform', true)`;
         await tx`insert into public.users (id, email, name) values
           ('moved', 'New@Example.test', 'Moved'), ('stayed', 'stayed@example.test', 'Stayed'),
-          ('often', 'often@example.test', 'Often')`;
+          ('often', 'often@example.test', 'Often'), ('lender', 'lent@example.test', 'Lender'),
+          ('borrower', 'borrower@example.test', 'Borrower'), ('taker', 'given@example.test', 'Taker'),
+          ('giver', 'giver@example.test', 'Giver')`;
         const trail = (
           user: string,
           event: string,
@@ -385,6 +387,16 @@ describe.skipIf(!owner)("against v0.2.16's history", () => {
         );
         for (const event of SAYS_THE_ADDRESS)
           await trail("often", event, `${event}@example.test`, "2026-01-01Z");
+        // One lent and given back, one given away for good: who had it first has to be known of both.
+        for (const [user, email, at] of [
+          ["lender", "lent@example.test", "2026-01-01Z"],
+          ["borrower", "lent@example.test", "2026-02-01Z"],
+          ["borrower", "borrower@example.test", "2026-03-01Z"],
+          ["lender", "Lent@example.test", "2026-04-01Z"],
+          ["giver", "given@example.test", "2026-01-01Z"],
+          ["taker", "given@example.test", "2026-02-01Z"],
+        ] as const)
+          await trail(user, "session.signed_in", email, at);
       });
       await applyRelease(client, MIGRATIONS_FOLDER);
       const found = await kept();
@@ -399,7 +411,14 @@ describe.skipIf(!owner)("against v0.2.16's history", () => {
       expect(of("often").map(({ email }) => email)).toEqual(
         SAYS_THE_ADDRESS.map((event) => `${event}@example.test`).sort(),
       );
-      expect(found).toHaveLength(1 + SAYS_THE_ADDRESS.length);
+      const first = async (email: string) => {
+        const holders =
+          await client`select user_id from public.former_addresses where email = ${email} order by had_at`;
+        return holders.map(({ user_id }) => user_id);
+      };
+      expect(await first("lent@example.test")).toEqual(["lender", "borrower"]);
+      expect(await first("given@example.test")).toEqual(["giver", "taker"]);
+      expect(found).toHaveLength(1 + SAYS_THE_ADDRESS.length + 4);
     } finally {
       await finish(database);
     }

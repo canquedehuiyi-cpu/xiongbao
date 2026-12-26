@@ -74,8 +74,14 @@ const directoryChange = new AsyncLocalStorage<{
  * would each wait for a connection that none gives back, and the whole server with them. And whoever
  * leaves hands their shared groups to a member who still has access, which two people leaving together
  * cannot see of each other: the groups would go to somebody just deactivated.
+ *
+ * One that takes longer than `turnMs` goes on, and the next starts beside it: when the database stops
+ * answering on the connection it holds, everybody who signs up and every deactivation would wait for it.
  */
-export function withDirectoryChanges(database: Database): Database {
+export function withDirectoryChanges(
+  database: Database,
+  turnMs = 5_000,
+): Database {
   const open: Database["transaction"] = async (work, config) => {
     const { promise: committed, resolve } = Promise.withResolvers<boolean>();
     try {
@@ -95,8 +101,18 @@ export function withDirectoryChanges(database: Database): Database {
   };
   let last: Promise<unknown> = Promise.resolve();
   const transaction: Database["transaction"] = (work, config) => {
-    const turn = last.then(() => open(work, config));
-    last = turn.catch(() => undefined);
+    const { promise: over, resolve: next } = Promise.withResolvers<void>();
+    const turn = last.then(async () => {
+      // From when it starts, not from when it was asked for: a long line would come through all at once.
+      const limit = setTimeout(next, turnMs);
+      try {
+        return await open(work, config);
+      } finally {
+        clearTimeout(limit);
+        next();
+      }
+    });
+    last = over;
     return turn;
   };
   return new Proxy(database, {
