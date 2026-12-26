@@ -91,6 +91,8 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 
 公布了用户协议和隐私政策的部署（[法律材料](legal-materials.md)），本人同意现在这一版以前派不了任务。在网页上同意过的，手机上不用再同意，反过来也一样。
 
+手机应用要先换上带同意页的新版本，再在它连的环境公布协议：旧版本（包括内测包 `0805524a`）会显示连不上、派不出任务。
+
 `consent` 是 `{ version, termsUrl, privacyUrl }`，两个网址不用登录就能打开。手机端要这样做：
 
 1. `getQuota` 的 `consent` 不是 `null`，或者 `createTask` 答 `consent_required`，就给本人看一页：两份文本的链接、一个默认不勾的「我已阅读并同意」。

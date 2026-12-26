@@ -89,7 +89,7 @@ docker exec <容器名> sh -c 'export DATABASE_URL="$(cat /run/s6/container_envi
 已经注册的人照常登录，不受影响。
 想让任何人都能注册，在 `.env.delivery` 里写 `SIGNUP_MODE=open`；各种登录方式下谁能成为新账号，见[配置参考](configuration.md)。
 
-隐私政策、用户协议和备案号怎样填写、填好以后显示在哪里，见[法律材料](legal-materials.md)。
+隐私政策、用户协议和备案号怎样填写、填好以后显示在哪里，见[法律材料](legal-materials.md)。接着熊宝手机应用的环境，要等手机换上带同意页的新版本再公布。
 
 ```dotenv
 XIONGBAO_SINGLE_USER=false
