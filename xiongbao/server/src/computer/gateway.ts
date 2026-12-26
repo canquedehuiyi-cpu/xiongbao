@@ -949,6 +949,7 @@ export interface ComputerGateway {
   desktopStopped?(
     target: { tenantId: string; deviceId: string },
     info: DesktopStoppedInfo,
+    heardAt: number,
   ): Promise<void>;
   // --- end desktop control ---
 }

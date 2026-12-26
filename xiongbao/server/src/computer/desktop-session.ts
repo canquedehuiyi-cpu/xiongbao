@@ -37,17 +37,22 @@ export type DesktopSessionStatus = {
   /**
    * With no session: how the last one for this Bot and person was stopped (`mouse`, `hotkey`,
    * `button`), that it ran out (`expired`) or lost its connection (`disconnected`), and how long ago
-   * by the device's own clock.
+   * by the device's own clock. `at` is that clock's time of it, as the stop's heartbeat carries it
+   * (`DesktopStopHeard`): only good for telling whether both speak of the same stop.
    */
-  ended?: { reason: string; agoMs: number };
+  ended?: { reason: string; at?: number; agoMs: number };
 };
+
+/** A stop as its heartbeat told it: how, when by the device's clock, and when it got here by ours. */
+export type DesktopStopHeard = { reason: string; at: number; heardAt: number };
 
 /**
  * This replica's memory of the sessions it opened or learned. NOT AUTHORITATIVE: every write asks the
  * device (`desktop.session_status`) and the device's answer replaces what is here, so a token kept
- * here is never used on its own. It serves the heartbeat's stop notice (forget the session at once)
- * and, with the write gate's in-flight openings, lets a second write for the same key reuse the
- * session the first one is opening instead of asking and minting again.
+ * here is never used on its own. It serves the heartbeat's stop notice (forget the session at once,
+ * and remember when the notice came) and, with the write gate's in-flight openings, lets a second
+ * write for the same key reuse the session the first one is opening instead of asking and minting
+ * again.
  */
 export type DesktopSessionCache = {
   /** The token for `key`, or undefined when there is none or it is past idle or total time. */
@@ -57,9 +62,16 @@ export type DesktopSessionCache = {
   /** A write in the session: the idle clock starts again. The total clock does not. */
   touch(key: string): void;
   drop(key: string): void;
+  /**
+   * A heartbeat told of a stop: kept as the latest one for `key`, past `drop`. When it got here is the
+   * latest the owner can have stopped, whatever a later question to the device takes.
+   */
+  stopped(key: string, stop: DesktopStopHeard): void;
+  /** The latest stop heard of, which need not be the device's latest: compare `at`. */
+  lastStop(key: string): DesktopStopHeard | undefined;
 };
 
-/** Sessions remembered per replica; the oldest is dropped beyond this. */
+/** Sessions, and stops, remembered per replica; the oldest is dropped beyond this. */
 export const DESKTOP_SESSIONS_CACHE_LIMIT = 1000;
 
 /** A session token as the device accepts it: `randomBytes(32)` in hex. */
@@ -78,11 +90,21 @@ export function createDesktopSessionCache(
   opts: { now?: () => number } = {},
 ): DesktopSessionCache {
   const now = opts.now ?? Date.now;
-  // A Map iterates in insertion order, so its first key is always the oldest session.
   const sessions = new Map<
     string,
     { token: string; started: number; used: number }
   >();
+  const stops = new Map<string, DesktopStopHeard>();
+  /** Put last; a Map iterates in insertion order, so its first key is always the oldest. */
+  const keep = <T>(map: Map<string, T>, key: string, value: T) => {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > DESKTOP_SESSIONS_CACHE_LIMIT) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  };
   const live = (key: string) => {
     const entry = sessions.get(key);
     if (!entry) return undefined;
@@ -100,13 +122,7 @@ export function createDesktopSessionCache(
     get: (key) => live(key)?.token,
     set(key, token) {
       const at = now();
-      sessions.delete(key);
-      sessions.set(key, { token, started: at, used: at });
-      while (sessions.size > DESKTOP_SESSIONS_CACHE_LIMIT) {
-        const oldest = sessions.keys().next().value;
-        if (oldest === undefined) break;
-        sessions.delete(oldest);
-      }
+      keep(sessions, key, { token, started: at, used: at });
     },
     touch(key) {
       const entry = live(key);
@@ -115,6 +131,8 @@ export function createDesktopSessionCache(
     drop(key) {
       sessions.delete(key);
     },
+    stopped: (key, stop) => keep(stops, key, stop),
+    lastStop: (key) => stops.get(key),
   };
 }
 
