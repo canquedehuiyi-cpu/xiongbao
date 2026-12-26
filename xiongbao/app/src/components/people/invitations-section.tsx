@@ -70,7 +70,7 @@ export function InvitationsSection() {
     <PageSection
       description={
         ssoRequired
-          ? "已经要求单点登录，新成员从公司的身份系统进来，不用邀请链接。请在身份系统里添加对方。"
+          ? "已经要求单点登录，新成员从公司的身份系统进来，不用邀请链接。请在身份系统里添加对方，接了公司目录的也要加进目录。"
           : list.data?.signUp === "open"
             ? "现在任何人都能自己注册（SIGNUP_MODE=open）。你也可以给指定的人发邀请链接。"
             : byAccount

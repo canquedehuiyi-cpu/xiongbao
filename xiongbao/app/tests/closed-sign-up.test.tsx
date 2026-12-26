@@ -410,12 +410,26 @@ describe("登录页", () => {
       "/sign?error=signup_closed&error_description=打这个电话领奖",
       signedOut(),
     );
-    await view.findByText(/再用收到邀请的邮箱登录/);
+    await view.findByText(/让管理员邀请你.*加进公司目录.*那个邮箱登录/);
     expect(view.queryByText(/领奖/)).toBeNull();
     expect(signInRefusal("constructor")).toBe(
       "没能登录。请再试一次，还是不行就联系管理员。",
     );
     expect(signInRefusal(undefined)).toBeNull();
+  });
+
+  test("公司目录停用的、对不上的，和没有别的登录方式的：都说清要找管理员", async () => {
+    const view = open("/sign?error=directory_person_inactive", signedOut());
+    await view.findByText(/公司目录里已停用或已删除.*联系管理员/);
+    cleanup();
+    // 用别的方式来的、管理员已经核实过在等目录更新的，答的也是这一个。
+    expect(signInRefusal("directory_person_not_matched")).toMatch(
+      /公司目录对不上.*用公司的登录方式.*稍后再试.*联系管理员/,
+    );
+    // 目录开通、从没登录过的人，用环境里配的 Okta 或 Microsoft 来时答的是这一个。
+    expect(signInRefusal("account_not_linked")).toMatch(
+      /以前用别的方式登录过的，请还用那种方式；没有的，请联系管理员/,
+    );
   });
 });
 

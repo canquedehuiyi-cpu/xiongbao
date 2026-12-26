@@ -310,7 +310,7 @@ import {
   WAIT_POLL_MS,
   WAIT_SWEEP_MS,
 } from "./computer/waits";
-import { loadConfig } from "./config";
+import { configuredAuthProviders, loadConfig } from "./config";
 import { createContentAccess } from "./content/access";
 import { createContentServer } from "./content/server";
 import {
@@ -853,6 +853,7 @@ import { readAuditEvent, readWhatIfVocabulary } from "./what-if";
 import { leaveHeld, repeatAfterEach, repeatWithWorkers } from "./work/loop";
 import { createWorkQueue, startWorkOfferedListener } from "./work/queue";
 import { createAccountClient } from "./xiongbao-account/client";
+import { ACCOUNT_METHOD } from "./xiongbao-account/identity";
 import { createInviteeLookup } from "./xiongbao-account/invitee";
 import { createAccountLinking } from "./xiongbao-account/link";
 import {
@@ -7681,6 +7682,11 @@ await startupLifecycle.run(async (startup) => {
                 }
               : {}),
             closure: createClosureStore(database, peopleStore, verifyPassword, {
+              allowedEmailDomains: config.auth?.allowedEmailDomains ?? [],
+              providers: [
+                ...configuredAuthProviders(config.auth),
+                ...(config.xiongbaoAccount ? [ACCOUNT_METHOD] : []),
+              ],
               initialAdminEmails: config.auth?.initialAdminEmails ?? [],
               accountOnly: config.xiongbaoAccount?.only === true,
               ssoRequired: async () =>

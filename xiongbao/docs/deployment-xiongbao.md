@@ -539,7 +539,8 @@ docker run -d --name "$r" --restart unless-stopped --env-file .env.delivery \
    `XIONGBAO_PORT=3780 XIONGBAO_CONTENT_HOST_PORT=3781 XIONGBAO_IMAGE=<备份时的 digest 引用>`。
 2. 停掉原来的服务：`docker stop --time 30 xiongbao-local`，Compose 用原来的 project 名执行 `stop`。
    恢复出来的是一份完整的服务，启动后会照常跑定时任务、收发消息，两份同时开着，同一件事会做两遍。
-   停掉以后，从原来的库里取出停用名单。不带过去的话，备份以后才停用、移除或注销的人，恢复以后又能用。Compose 的 `c=` 写原来那个容器。
+   停掉以后，从原来的库里取出停用名单。不带过去的话，备份以后才停用、移除或注销的人，恢复以后又能用。
+   名单上还记着是哪个账号：备份以后改过邮箱的人，恢复出来还是旧邮箱，也要停着。Compose 的 `c=` 写原来那个容器。
 
 <!-- restore-revoked:start -->
 ```bash
@@ -556,7 +557,10 @@ c=xiongbao-local
     postgres() { runuser -u postgres -- $bin/pg_ctl -D $home/data -l /tmp/postgres.log -w "$@" >&2; }
     postgres start -o "-c listen_addresses=127.0.0.1"
     trap "postgres stop -m fast" EXIT
-    $bin/psql -d xiongbao -X -q -v ON_ERROR_STOP=1 -c "COPY revoked_access (email, revoked_at, revoked_by) TO STDOUT"
+    $bin/psql -d xiongbao -X -q -v ON_ERROR_STOP=1 <<"SQL"
+COPY (SELECT email, revoked_at, revoked_by, to_jsonb(r) ->> $$directory_id$$,
+  (SELECT min(u.id) FROM users u WHERE lower(u.email) = r.email) FROM revoked_access r) TO STDOUT;
+SQL
   ' > backup/revoked.tsv.new
   mv backup/revoked.tsv.new backup/revoked.tsv
 )
@@ -568,7 +572,8 @@ c=xiongbao-local
 3. 执行下面这一段：停下新容器，删掉空库、建一个同名的库、装回备份，补上停用名单，放回文件。它会**删掉 `c=` 那个容器的整个数据库**，
    只能对第 1 步新起的容器执行；Compose 的 `c=` 写成 `"$r-app-1"`。最后一行写着「已恢复，还没有启动」，才算恢复完。
    备份里的登录和没用过的邀请都作废：不然备份以后退出的登录、撤回的邀请又能用。所有人要重新登录，邀请要重新发。
-   外接库也要做这几件：停掉服务以后导出 `revoked_access`，装回备份以后、启动服务以前补回去，再清空 `sessions`、撤回没用过的邀请。
+   外接库也要做这几件：停掉服务以后导出 `revoked_access`（整行，包括目录编号 `directory_id`；没有这一列的版本不用管）和每个邮箱现在是哪个账号（`users.id`），
+   装回备份以后、启动服务以前补回去，这些账号在备份里用的邮箱也写进去，再清空 `sessions`、撤回没用过的邀请。
 
 <!-- restore:start -->
 ```bash
@@ -595,10 +600,17 @@ c="$r"
     $bin/createdb --maintenance-db=postgres xiongbao
     $bin/pg_restore --exit-on-error --single-transaction -d xiongbao /tmp/database.dump
     $bin/psql -d xiongbao -X -q -v ON_ERROR_STOP=1 --single-transaction <<"SQL"
-CREATE TEMP TABLE kept (email text, revoked_at timestamptz, revoked_by text);
+CREATE TEMP TABLE kept (email text, revoked_at timestamptz, revoked_by text, directory_id text, account_id text);
 \copy kept from /tmp/revoked.tsv
-INSERT INTO revoked_access (email, revoked_at, revoked_by) SELECT * FROM kept
+INSERT INTO kept (email, revoked_at, revoked_by, directory_id)
+  SELECT DISTINCT ON (lower(u.email)) lower(u.email), k.revoked_at, k.revoked_by, k.directory_id
+  FROM kept k JOIN users u ON u.id = k.account_id
+  WHERE NOT EXISTS (SELECT 1 FROM kept o WHERE o.email = lower(u.email));
+INSERT INTO revoked_access (email, revoked_at, revoked_by) SELECT email, revoked_at, revoked_by FROM kept
   ON CONFLICT (email) DO UPDATE SET revoked_at = excluded.revoked_at, revoked_by = excluded.revoked_by;
+DO $$ BEGIN
+  UPDATE revoked_access r SET directory_id = k.directory_id FROM kept k WHERE k.email = r.email;
+EXCEPTION WHEN undefined_column THEN NULL; END $$;
 DELETE FROM sessions;
 DO $$ BEGIN
   UPDATE signup_invitations SET revoked_at = now() WHERE accepted_at IS NULL AND revoked_at IS NULL;

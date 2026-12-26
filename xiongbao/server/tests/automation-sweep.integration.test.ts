@@ -19,7 +19,10 @@ import {
   minuteKey,
   offerDueAutomations,
 } from "../src/automations/sweep";
-import { createWakerAutomationExecutor } from "../src/automations/waker-executor";
+import {
+  AUTOMATION_ONCE_CONSENT_DUE,
+  createWakerAutomationExecutor,
+} from "../src/automations/waker-executor";
 import type { AgentChannel } from "../src/channels/routes";
 import { createDatabase } from "../src/db/client";
 import {
@@ -438,6 +441,71 @@ describe("dispatching firings (AUT1, AUT4)", () => {
       ),
     ).toEqual({ status: "stopped", reason: "disabled" });
     expect(executed).toHaveLength(1);
+  });
+
+  test("a one-off that came due before its owner agreed to the terms says it did not run and has to be arranged again", async () => {
+    const consent = createLegalConsent(database, {
+      version: `once-${randomUUID()}`,
+      contentDigest: "test",
+    });
+    const automation = await createFor(tenantA, wakerA, { maxRuns: 1 });
+    const daily = await addTrigger(tenantA, automation.id, DAILY);
+    const once = await addTrigger(tenantA, automation.id, {
+      kind: "once",
+      at: new Date(Date.now() + HOUR).toISOString(),
+    });
+    const waker = createWakerAutomationExecutor({
+      store,
+      channels: {
+        forAutomation: async () =>
+          ({ id: "once", threadId: "once" }) as AgentChannel,
+        recordActivity: async () => {},
+      },
+      actorFor: async (id) => ({ id, role: "user" }),
+      runTurn: async () => ({ replyText: "巡检完成。" }),
+      isBotPaused: async () => false,
+    });
+    const fire = async (triggerId: string, due: Date) => {
+      await makeDue(tenantA, triggerId, due);
+      await offerDueAutomations(options());
+      return await dispatchClaimedAutomations(
+        options({ executors: { waker: (firing) => waker.run(firing) } }),
+      );
+    };
+    const due = recentMinute();
+
+    configureConsentGate(consent);
+    try {
+      await fire(once.id, due);
+      await fire(daily.id, due);
+      expect(
+        (await firingsOf(tenantA, automation.id)).map(({ error }) => error),
+      ).toEqual([CONSENT_DUE_MESSAGE, CONSENT_DUE_MESSAGE]);
+      expect(await rawTrigger(tenantA, once.id)).toMatchObject({
+        enabled: false,
+        nextRunAt: null,
+        lastError: AUTOMATION_ONCE_CONSENT_DUE,
+      });
+      // One that comes round again needs nobody to do anything about it.
+      expect(await rawTrigger(tenantA, daily.id)).toMatchObject({
+        enabled: true,
+        lastError: null,
+      });
+
+      await consent.accept(tenantA);
+      const again = await addTrigger(tenantA, automation.id, {
+        kind: "once",
+        at: new Date(Date.now() + HOUR).toISOString(),
+      });
+      await fire(again.id, due);
+      expect(await rawTrigger(tenantA, again.id)).toMatchObject({
+        enabled: false,
+        lastError: null,
+      });
+      expect((await rawAutomation(tenantA, automation.id))?.runCount).toBe(1);
+    } finally {
+      configureConsentGate(undefined);
+    }
   });
 
   test("a firing while its owner has yet to agree to the terms is recorded as skipped and is not one of the allowed runs", async () => {

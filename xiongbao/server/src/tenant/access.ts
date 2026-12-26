@@ -21,6 +21,7 @@ import {
   registeredDevices,
   revokedAccess,
   sessions,
+  signupInvitations,
   teamBotConsents,
   users,
   verifications,
@@ -210,6 +211,18 @@ export async function endHandedOut(
       await transaction
         .delete(identityLinkChallenges)
         .where(eq(identityLinkChallenges.userId, userId));
+      // Nor does an invitation they sent let anybody in once they are back. The deny list withdraws those
+      // itself (migration 0019); one who was out by their 熊宝 account alone is not on it.
+      await transaction
+        .update(signupInvitations)
+        .set({ revokedAt: sql`now()` })
+        .where(
+          and(
+            eq(signupInvitations.invitedBy, userId),
+            isNull(signupInvitations.acceptedAt),
+            isNull(signupInvitations.revokedAt),
+          ),
+        );
       // Nor is an app's consent somebody was in the middle of giving finished by whoever comes back.
       await transaction
         .update(pendingAuthorizations)
