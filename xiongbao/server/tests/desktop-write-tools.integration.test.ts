@@ -274,6 +274,8 @@ async function pairedDevice(
   let beforeAction:
     | ((frame: Record<string, unknown>) => Promise<void>)
     | undefined;
+  /** An action whose answer takes this long on its way back: a slow line or a slow computer. */
+  let slowAnswer: { action: string; ms: number } | undefined;
 
   // The server: socket handlers (a heartbeat's stop goes to the gateway) and the channel.
   const queue = createDeviceQueue(database);
@@ -336,8 +338,8 @@ async function pairedDevice(
       },
       message: (ws, value) => {
         void runnerMessage(ws, deviceStore, channel, value, undefined, {
-          onDesktopStopped: (machine, info) =>
-            gateway.desktopStopped?.(machine, info),
+          onDesktopStopped: (machine, info, heardAt) =>
+            gateway.desktopStopped?.(machine, info, heardAt),
         }).catch(() => ws.close(1008));
       },
       close: (ws) => runnerClose(ws, channel),
@@ -379,8 +381,13 @@ async function pairedDevice(
             if (frame.type === "action" && beforeAction)
               await beforeAction(frame);
             await dispatch("desktop-write-tools/studio", frame, (result) => {
-              if (ws.readyState === WebSocket.OPEN)
-                ws.send(JSON.stringify(result));
+              const answer = () => {
+                if (ws.readyState === WebSocket.OPEN)
+                  ws.send(JSON.stringify(result));
+              };
+              if (slowAnswer && frame.action === slowAnswer.action)
+                setTimeout(answer, slowAnswer.ms);
+              else answer();
             });
           })().catch(() => undefined);
       });
@@ -545,6 +552,9 @@ async function pairedDevice(
     reconnect,
     setBeforeAction(hook: typeof beforeAction) {
       beforeAction = hook;
+    },
+    setSlowAnswer(slow: typeof slowAnswer) {
+      slowAnswer = slow;
     },
     /** The audit rows filed in this tenant for the Bot. */
     auditRows: () =>
@@ -979,22 +989,18 @@ test("a stop on the device makes the next write 用户已停止桌面操作…",
   expect(device.adWrites()).toHaveLength(1);
 }, 40_000);
 
-/*
- * The person answers on the computer being operated: moving the mouse to 「允许」 stops the session
- * before the click lands. The device's own account of the stop, the approval's time from PostgreSQL
- * and the server carrying the approval out are all the real ones here.
- */
-test("the mouse stops the session on its way to 「允许」: approving starts it again; a stop after approving does not", async () => {
+/** The owner's mouse, the card and the resume sweep, for the tests about a stop and an approval. */
+async function stopAndApprove() {
   const device = await pairedDevice();
   const opening = await device.read();
   await device.approvedCall("computer_desktop_click", {
     ref: opening.ref("Single line"),
   });
-  const mouse = async () => {
+  /** The mouse stops the session; the device says so at once, unless that is still on its way. */
+  const mouse = async (heard = true) => {
     device.stdin.push(JSON.stringify({ control: "stop", reason: "mouse" }));
     await poll(() => device.sessions.signal === undefined);
-    // Its heartbeat too: the server knows of the stop before it carries anything out.
-    await device.beat();
+    if (heard) await device.beat();
   };
   const waiting = async () => {
     const { ref } = await device.read();
@@ -1016,6 +1022,16 @@ test("the mouse stops the session on its way to 「允许」: approving starts i
     return (await device.requests()).find((request) => request.id === id)
       ?.result;
   };
+  return { device, mouse, waiting, carryOut };
+}
+
+/*
+ * The person answers on the computer being operated: moving the mouse to 「允许」 stops the session
+ * before the click lands. The device's own account of the stop, the approval's time from PostgreSQL
+ * and the server carrying the approval out are all the real ones here.
+ */
+test("the mouse stops the session on its way to 「允许」: approving starts it again; a stop after approving does not", async () => {
+  const { device, mouse, waiting, carryOut } = await stopAndApprove();
 
   const first = await waiting();
   await mouse();
@@ -1037,6 +1053,45 @@ test("the mouse stops the session on its way to 「允许」: approving starts i
   const late = await device.decide(second.toolCallId, "allow_once");
   await mouse();
   const refused = await carryOut(late.id, second.click);
+  expect(refused?.error).toContain("has changed");
+  expect(device.sent("desktop.session_start")).toHaveLength(2);
+  expect(device.adWrites()).toHaveLength(2);
+}, 40_000);
+
+/*
+ * How long the device's answer is on its way says nothing about when the owner stopped (2026-12-26):
+ * the server heard of the stop before the approval, so the approval is the newer of the two.
+ */
+test("the device's answers take 400 ms: an approval given after the stop still starts it again", async () => {
+  const { device, mouse, waiting, carryOut } = await stopAndApprove();
+  const card = await waiting();
+  await mouse();
+  const yes = await device.decide(card.toolCallId, "allow_once");
+  device.setSlowAnswer({ action: "desktop.session_status", ms: 400 });
+  expect(await carryOut(yes.id, card.click)).toEqual({
+    content: expect.any(String),
+  });
+  expect(device.sent("desktop.session_start")).toHaveLength(2);
+  expect(device.adWrites()).toHaveLength(2);
+}, 40_000);
+
+test("a stop after the approval stops it, whatever the server knows of an earlier stop", async () => {
+  const { device, mouse, waiting, carryOut } = await stopAndApprove();
+  // A stop the server heard of, and an approval that started the session again.
+  const card = await waiting();
+  await mouse();
+  const yes = await device.decide(card.toolCallId, "allow_once");
+  expect(await carryOut(yes.id, card.click)).toEqual({
+    content: expect.any(String),
+  });
+  expect(device.sent("desktop.session_start")).toHaveLength(2);
+
+  // Approved, then stopped again: the last stop the server heard of is still the earlier one.
+  const next = await waiting();
+  const late = await device.decide(next.toolCallId, "allow_once");
+  await mouse(false);
+  device.setSlowAnswer({ action: "desktop.session_status", ms: 400 });
+  const refused = await carryOut(late.id, next.click);
   expect(refused?.error).toContain("has changed");
   expect(device.sent("desktop.session_start")).toHaveLength(2);
   expect(device.adWrites()).toHaveLength(2);
