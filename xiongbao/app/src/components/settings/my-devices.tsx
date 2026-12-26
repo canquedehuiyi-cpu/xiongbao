@@ -19,6 +19,11 @@ import {
   devicesQueryOptions,
   type RegisteredDevice,
 } from "@/lib/devices/queries";
+import {
+  askToConnectThisComputer,
+  pairedHere,
+  useThisComputer,
+} from "@/lib/devices/this-computer";
 import { relativeTime } from "@/lib/relative-time";
 
 /** How a runner is told where to dial, in the form the person can paste. */
@@ -41,7 +46,7 @@ const pairedAtById = (devices: readonly RegisteredDevice[]) =>
  * 都没有时才是主要的一步。连接方式、源码命令、核查记录收在「技术细节」里。结果不明和「只读免审」这两样风险一直
  * 写在外面，不收起来。
  *
- * 在设备端自己的窗口里打开这一页时，这台电脑的连接由设备端来问（`ConnectThisComputer`），不用抄配对码。
+ * 在设备端自己的窗口里打开这一页时，这台电脑的连接由设备端来问（`lib/devices/this-computer.ts`），不用抄配对码。
  */
 export function MyDevices() {
   const queryClient = useQueryClient();
@@ -57,12 +62,18 @@ export function MyDevices() {
    * reloading it, drops it — which is the same lifetime the code has on the server.
    */
   const [pairing, setPairing] = useState<Pairing | null>(null);
+  /** 这个页面开在设备端里时，眼前这台电脑；普通浏览器里没有。 */
+  const here = useThisComputer();
+  const [asked, setAsked] = useState(false);
   const devices = useQuery({
     ...devicesQueryOptions(),
-    // 有人正看着配对码等结果，问得勤一些。
-    ...(pairing ? { refetchInterval: 3_000 } : {}),
+    // 有人正看着配对码、或正在设备端里点连接，问得勤一些。
+    ...(pairing || asked ? { refetchInterval: 3_000 } : {}),
   });
   const list = devices.data ?? [];
+  const own = pairedHere(here, list);
+  /** 眼前这台还没连接：主要的一步是连它，不是抄配对码。列表读到以后才说，免得闪一下。 */
+  const connectHere = here !== null && devices.data !== undefined && !own;
   const joined = pairing
     ? list.find(
         (device) =>
@@ -97,14 +108,34 @@ export function MyDevices() {
       title="我的设备"
     >
       <div className="mt-4 flex flex-col gap-3">
+        {connectHere ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card p-4 text-sm">
+            <div className="min-w-0 flex-1 basis-60">
+              <p className="font-medium">这台电脑还没有连接</p>
+              <p className="mt-0.5 text-muted-foreground">
+                点「连接」后会弹出一个小窗口，写着连接以后员工能做什么，在那里确认就行，不用填配对码。
+              </p>
+            </div>
+            <Button
+              onClick={() => {
+                setAsked(true);
+                askToConnectThisComputer();
+              }}
+              size="sm"
+            >
+              连接这台电脑
+            </Button>
+          </div>
+        ) : null}
         {list.map((device) => (
           <DeviceCard
             device={device}
             employeesRunOn={employeesRunOn}
+            here={device === own}
             key={device.id}
           />
         ))}
-        {none ? (
+        {none && !connectHere ? (
           <p className="text-muted-foreground text-sm">
             {employeesRunOn === "device"
               ? "还没有连接电脑。可以先聊天，要员工动手做事时再连接一台。"
@@ -124,11 +155,11 @@ export function MyDevices() {
               disabled={mint.isPending}
               onClick={startPairing}
               size="sm"
-              variant={none ? "default" : "outline"}
+              variant={none && !connectHere ? "default" : "outline"}
             >
               {mint.isPending
                 ? "正在生成配对码…"
-                : list.length > 0
+                : list.length > 0 || connectHere
                   ? "配对另一台电脑"
                   : "配对一台电脑"}
             </Button>
@@ -149,9 +180,12 @@ export function MyDevices() {
 function DeviceCard({
   device,
   employeesRunOn,
+  here,
 }: {
   device: RegisteredDevice;
   employeesRunOn: "cloud" | "device" | undefined;
+  /** 就是眼前这台：这个页面开在它的设备端里。 */
+  here: boolean;
 }) {
   const queryClient = useQueryClient();
   const remove = useMutation(removeDeviceMutationOptions(queryClient));
@@ -184,6 +218,7 @@ function DeviceCard({
                   ? `不在线，最后在线 ${relativeTime(device.lastSeenAt)}`
                   : "还没有连上过"}
             </span>
+            {here ? <span>· 就是这台电脑</span> : null}
             {platform ? <span>· {platform}</span> : null}
             {device.queued ? <span>· {device.queued} 项等待执行</span> : null}
           </p>

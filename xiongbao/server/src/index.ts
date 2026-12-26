@@ -392,6 +392,7 @@ import { wecomEnabled } from "./delivery/wecom/config";
 import { createWeComInbound } from "./delivery/wecom/inbound";
 import { createWeComTransport } from "./delivery/wecom/transport";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
+import { connectComputerTools } from "./devices/connect-offer-tool";
 import { createDeviceQueue } from "./devices/queue";
 import {
   createQueuedResultNotices,
@@ -3430,6 +3431,13 @@ await startupLifecycle.run(async (startup) => {
       composioConfigured: Boolean(composioBroker),
       ...(composioBroker ? { directory: () => composioBroker.listApps() } : {}),
     }),
+    // 连接自己的电脑：一台都没有时才有，给主人看一张「连接这台电脑」的卡片。只读，什么都不连接。
+    ...(await connectComputerTools({
+      botId,
+      actorId,
+      ownerOf: deviceSelection.ownerOf,
+      devicesOf: deviceSelection.devicesOf,
+    })),
     ...offeredHostAccessTools({
       sharesFolders: Boolean(process.env.XIONGBAO_DESKTOP_HOST_TOKEN),
       broker: hostAccessBroker,

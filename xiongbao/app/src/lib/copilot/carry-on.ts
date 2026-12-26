@@ -82,11 +82,14 @@ export function useCarryOn({
   ready,
   blockedWhenAsked,
   app,
+  message,
 }: {
   place: CardPlace | undefined;
   ready: boolean | null;
   blockedWhenAsked: boolean;
   app: string;
+  /** What is sent instead of {@link carryOnMessage}, for something that is not an app. */
+  message?: string;
 }): { carried: boolean; offer: (() => void) | null } {
   const ask = useConversation()?.ask;
   const sawBlocked = useRef(false);
@@ -102,7 +105,7 @@ export function useCarryOn({
 
   const send = () => {
     if (!ask || !toolCallId || !markCarriedOn(toolCallId)) return;
-    ask(carryOnMessage(app));
+    ask(message ?? carryOnMessage(app));
     rerender((count) => count + 1);
   };
   const sendRef = useRef(send);

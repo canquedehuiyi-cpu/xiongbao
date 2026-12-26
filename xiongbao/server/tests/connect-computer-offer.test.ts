@@ -1,0 +1,60 @@
+import { describe, expect, test } from "bun:test";
+import { OFFER_CONNECT_COMPUTER_TOOL } from "@xiongbao/shared/connect-computer";
+import { connectComputerTools } from "../src/devices/connect-offer-tool";
+
+/**
+ * The card that offers to connect a computer: held only where it could help, and it does nothing but
+ * put the question in front of the person.
+ */
+function tools(over: Partial<Parameters<typeof connectComputerTools>[0]> = {}) {
+  return connectComputerTools({
+    botId: "bot",
+    actorId: "owner",
+    ownerOf: async () => "owner",
+    devicesOf: async () => [],
+    ...over,
+  });
+}
+
+describe("offer_connect_computer", () => {
+  test("is held by the owner's own run while no computer is connected", async () => {
+    expect((await tools()).map((tool) => tool.name)).toEqual([
+      OFFER_CONNECT_COMPUTER_TOOL,
+    ]);
+    // One is connected: its own tools are there instead.
+    expect(await tools({ devicesOf: async () => [{}] })).toEqual([]);
+  });
+
+  test("is never put in front of somebody whose computer the Bot could not use", async () => {
+    let read = 0;
+    const devicesOf = async () => {
+      read += 1;
+      return [];
+    };
+    // A teammate on a shared Bot, a catalogue Bot of nobody's, a run with no person.
+    expect(await tools({ actorId: "teammate", devicesOf })).toEqual([]);
+    expect(await tools({ ownerOf: async () => null, devicesOf })).toEqual([]);
+    expect(await tools({ actorId: "", devicesOf })).toEqual([]);
+    // Nor are the owner's machines read for them.
+    expect(read).toBe(0);
+  });
+
+  test("a read that fails offers nothing and stops no turn", async () => {
+    expect(
+      await tools({
+        devicesOf: async () => {
+          throw new Error("database");
+        },
+      }),
+    ).toEqual([]);
+  });
+
+  test("tells the Bot what is on the card, and that nothing is reachable yet", async () => {
+    let machines: unknown[] = [];
+    const [tool] = await tools({ devicesOf: async () => machines });
+    expect(await tool?.execute({})).toContain("连接之前，不要说自己看得到");
+    // Connected since the turn began.
+    machines = [{}];
+    expect(await tool?.execute({})).toContain("已经连接了电脑");
+  });
+});

@@ -333,6 +333,7 @@ tests/computer-waits.integration.test.ts
 tests/computer-wire-headers.test.ts
 tests/config-github-app.test.ts
 tests/config.test.ts
+tests/connect-computer-offer.test.ts
 tests/connection-siblings.integration.test.ts
 tests/connections-team-account-shape.integration.test.ts
 tests/connector-tokens-never-reach-computer.test.ts

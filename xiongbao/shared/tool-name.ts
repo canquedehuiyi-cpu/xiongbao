@@ -1,4 +1,5 @@
 import { OFFER_CHECK_IN_TOOL } from "./check-in-offer";
+import { OFFER_CONNECT_COMPUTER_TOOL } from "./connect-computer";
 import { SHOW_APP_ACCESS_TOOL } from "./connect-prompt";
 import {
   GIT_BRANCH_TOOL,
@@ -717,6 +718,11 @@ const OWN_TOOLS: Record<string, OwnTool> = {
   [SHOW_APP_ACCESS_TOOL]: {
     running: "正在查看应用权限",
     done: "查看了应用权限",
+    answersTheModel: true,
+  },
+  [OFFER_CONNECT_COMPUTER_TOOL]: {
+    running: "正在准备连接电脑",
+    done: "问了要不要连接电脑",
     answersTheModel: true,
   },
   [SEARCH_TOOLS]: {

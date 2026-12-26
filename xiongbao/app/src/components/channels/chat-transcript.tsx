@@ -16,6 +16,7 @@ import {
 } from "@tabler/icons-react";
 import { useQuery } from "@tanstack/react-query";
 import { outcomeForPerson } from "@xiongbao/shared/approval-outcomes";
+import { OFFER_CONNECT_COMPUTER_TOOL } from "@xiongbao/shared/connect-computer";
 import {
   readConnectPrompt,
   SHOW_APP_ACCESS_TOOL,
@@ -136,6 +137,7 @@ import {
 } from "./chat-messages";
 import { personImOriginLabel, splitChatOrigin } from "./chat-origin";
 import type { QueuedMessage } from "./composer";
+import { ConnectComputerCard } from "./connect-computer-card";
 import { useIntroScrolledAway } from "./conversation-intro";
 import { FollowScroll, RESUME_PX, useFollowIntent } from "./follow-intent";
 import { LateRenderersContext, LateRenderersWatch } from "./late-renderers";
@@ -2032,6 +2034,9 @@ export function ServerToolLine({
   const named = readToolName(name, running);
   const { label } = named;
   const folders = useContext(FolderNamesContext);
+  // 员工要用对方的电脑，而一台都没连接：画成卡片，连上以后自己接着做。
+  if (name === OFFER_CONNECT_COMPUTER_TOOL && result !== undefined)
+    return <ConnectComputerCard place={place} />;
   // 员工替对方申请访问某个应用：画成卡片，申请人可以在上面撤回（迁移 0153）。
   const accessRequest = readAppAccessCard(name, result);
   if (accessRequest) return <AppAccessRequestCard {...accessRequest} />;

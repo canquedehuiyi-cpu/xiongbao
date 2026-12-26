@@ -10,6 +10,25 @@
 
 use tauri::Url;
 
+/// The one thing the page may ask of this app: to bring up the app's own window, where the person can
+/// connect this computer (src/connect.rs). A new-window request for this path on the server's own
+/// origin, which no server answers and this app never loads. It carries nothing: whatever follows the
+/// path is ignored, and only the button in the app's window connects anything.
+pub const CONNECT_PATH: &str = "/__xiongbao-device/connect";
+
+/// The page's side: `window.xiongbaoDevice`, on the server's own origin alone, so the web app knows it
+/// is shown inside this app and which of the listed computers it is on. Said again with an event when
+/// that changes. A version and an id the server already has; no function to call.
+pub fn page_note(server: &Url, version: &str, device_id: Option<&str>) -> String {
+    let quoted = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| "null".into());
+    format!(
+        "if(location.origin==={origin}){{window.xiongbaoDevice=Object.freeze({{version:{version},deviceId:{device}}});window.dispatchEvent(new Event(\"xiongbao-device\"))}}",
+        origin = quoted(&server.origin().ascii_serialization()),
+        version = quoted(version),
+        device = device_id.map_or_else(|| "null".into(), quoted),
+    )
+}
+
 /// The window's label. Never `main`: only `main` may call this app's commands.
 pub const LABEL: &str = "workspace";
 pub const TITLE: &str = "熊宝数字员工";
@@ -86,6 +105,8 @@ pub fn navigation(url: &Url) -> Navigation {
 /// What to do with a page's `window.open` or a `target="_blank"` link.
 #[derive(Debug, PartialEq, Eq)]
 pub enum NewWindow {
+    /// Not a window at all: the page asks for this app's own (see `CONNECT_PATH`).
+    Connect,
     /// A window of this app, sharing the workspace's sign-in: the server's own pages, and the blank
     /// tab the web app claims on a click and only then points at a consent page (see
     /// `app/src/components/plugins/connect-in-new-tab.ts`).
@@ -98,6 +119,9 @@ pub enum NewWindow {
 pub fn new_window(server: &Url, url: &Url) -> NewWindow {
     match url.scheme() {
         "about" if url.path() == "blank" => NewWindow::Allow,
+        "https" | "http" if url.origin() == server.origin() && url.path() == CONNECT_PATH => {
+            NewWindow::Connect
+        }
         "https" | "http" if url.origin() == server.origin() => NewWindow::Allow,
         "https" | "http" | "mailto" => NewWindow::System(url.clone()),
         _ => NewWindow::Deny,
@@ -215,6 +239,36 @@ mod tests {
             new_window(&server, &url("file:///etc/passwd")),
             NewWindow::Deny
         );
+    }
+
+    #[test]
+    fn the_page_can_only_ask_for_the_apps_own_window() {
+        let server = url("https://work.example.com/");
+        for asked in [
+            "https://work.example.com/__xiongbao-device/connect",
+            // Nothing the page adds is read.
+            "https://work.example.com/__xiongbao-device/connect?server=https://evil.example&code=AB12",
+        ] {
+            assert_eq!(new_window(&server, &url(asked)), NewWindow::Connect);
+        }
+        // Another site's page of that name is only a page.
+        let elsewhere = url("https://evil.example/__xiongbao-device/connect");
+        assert_eq!(
+            new_window(&server, &elsewhere),
+            NewWindow::System(elsewhere.clone())
+        );
+    }
+
+    #[test]
+    fn the_page_is_told_a_version_and_an_id_on_the_servers_own_pages_alone() {
+        let server = url("https://work.example.com/app");
+        assert_eq!(
+            page_note(&server, "0.2.29", Some("d-1")),
+            r#"if(location.origin==="https://work.example.com"){window.xiongbaoDevice=Object.freeze({version:"0.2.29",deviceId:"d-1"});window.dispatchEvent(new Event("xiongbao-device"))}"#
+        );
+        assert!(page_note(&server, "0.2.29", None).contains("deviceId:null"));
+        // What cannot be plain text in a script is quoted, never pasted in.
+        assert!(page_note(&server, "1\"});alert(1)", None).contains(r#"version:"1\"});alert(1)""#));
     }
 
     #[test]

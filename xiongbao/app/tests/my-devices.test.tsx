@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MyDevices } from "@/components/settings/my-devices";
 import { deploymentKeys } from "@/lib/deployment/queries";
@@ -441,4 +441,63 @@ test("a rejected review keeps the paused receipt visible and displays the server
   expect(await view.findByRole("alert")).toBeTruthy();
   expect(view.getByText(/Refresh its receipt/)).toBeTruthy();
   expect(view.getByText(/项结果不明，已暂停/)).toBeTruthy();
+});
+
+/** 设备端写在它自己窗口里那一页上的话（`desktop-device/src-tauri/src/workspace.rs` 的 `page_note`）。 */
+function inTheClient(deviceId: string | null) {
+  window.xiongbaoDevice = Object.freeze({ version: "0.2.29", deviceId });
+  window.dispatchEvent(new Event("xiongbao-device"));
+}
+
+test("inside the desktop client, the computer in front of the person is connected with one button and no code", async () => {
+  inTheClient(null);
+  const originalOpen = window.open;
+  const opened: string[] = [];
+  window.open = ((url: string) => {
+    opened.push(url);
+    return null;
+  }) as typeof window.open;
+  try {
+    const { queryClient, view } = draw([]);
+    await userEvent
+      .setup({ document })
+      .click(await view.findByRole("button", { name: "连接这台电脑" }));
+    expect(opened).toEqual(["/__xiongbao-device/connect"]);
+    // Pairing another computer stays, as the smaller step; no code was minted for this one.
+    expect(view.getByRole("button", { name: "配对另一台电脑" })).toBeTruthy();
+    expect(calls.some((call) => call.method === "POST")).toBe(false);
+    // The client says who this computer is once it is paired, and the list has it by then.
+    act(() => {
+      queryClient.setQueryData(deviceKeys.list(), [studio, laptop]);
+      inTheClient("studio-1");
+    });
+    await view.findByText("· 就是这台电脑");
+    expect(view.queryByRole("button", { name: "连接这台电脑" })).toBeNull();
+  } finally {
+    window.open = originalOpen;
+    delete window.xiongbaoDevice;
+  }
+});
+
+test("a computer removed here, or paired to another account, can be connected again", async () => {
+  inTheClient("gone-3");
+  try {
+    const { view } = draw([laptop]);
+    expect(await view.findByText("这台电脑还没有连接")).toBeTruthy();
+  } finally {
+    delete window.xiongbaoDevice;
+  }
+});
+
+test("anything else calling itself the client is not believed", async () => {
+  for (const said of [null, "0.2.29", {}, { version: 3 }]) {
+    window.xiongbaoDevice = said;
+    const { view } = draw([]);
+    expect(
+      await view.findByRole("button", { name: "配对一台电脑" }),
+    ).toBeTruthy();
+    expect(view.queryByRole("button", { name: "连接这台电脑" })).toBeNull();
+    cleanup();
+  }
+  delete window.xiongbaoDevice;
 });

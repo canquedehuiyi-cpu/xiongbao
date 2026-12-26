@@ -1,0 +1,43 @@
+import { OFFER_CONNECT_COMPUTER_TOOL } from "@xiongbao/shared/connect-computer";
+import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
+import { z } from "zod";
+
+/**
+ * The tool a Bot holds while its owner has no computer connected: it shows them a card that offers to.
+ *
+ * A READ, AND ONLY EVER ONE. It connects nothing, mints no code and changes no setting. The card asks
+ * the person, and connecting is theirs to do (the desktop client's own window, or a pairing code).
+ *
+ * THE OWNER'S OWN RUN ONLY, as the tools it leads to are (`createLocalToolsRule`): somebody else using a
+ * shared Bot would be asked to connect a computer that Bot could never use. And only while there is no
+ * machine, so a Bot that has one is never offered it.
+ */
+export async function connectComputerTools(options: {
+  botId: string;
+  actorId: string;
+  ownerOf: (botId: string) => Promise<string | null>;
+  devicesOf: (tenantId: string) => Promise<readonly unknown[]>;
+}): Promise<GrantedTool[]> {
+  const { actorId, botId } = options;
+  const none = async () =>
+    Boolean(actorId) &&
+    (await options.ownerOf(botId)) === actorId &&
+    (await options.devicesOf(actorId)).length === 0;
+  // A read that fails offers nothing: the turn goes on without the card, as it did before there was one.
+  if (!(await none().catch(() => false))) return [];
+  const parameters = z.object({}).strict();
+  return [
+    {
+      name: OFFER_CONNECT_COMPUTER_TOOL,
+      ref: `devices/${OFFER_CONNECT_COMPUTER_TOOL}`,
+      description:
+        "Show the person a card that offers to connect their own computer, which none is yet. Call it when their task needs something only that computer has: a window or program open on it, a folder or file kept on it, an app installed on it. Not for work you can do in your own workspace or on the web, and at most once in a conversation. The card asks them; do not ask in words as well.",
+      parameters,
+      async execute() {
+        if (!(await none()))
+          return "对方已经连接了电脑，不用再展示卡片。请直接用电脑上的工具继续。";
+        return "对方面前有一张卡片，可以连接电脑，也可以先不连。回复只用一句话，说明这件事为什么要用到对方的电脑。连接之前，不要说自己看得到或动得了那台电脑。";
+      },
+    },
+  ];
+}
