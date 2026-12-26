@@ -564,6 +564,9 @@ export function createRoutineRunner(options: {
             runRef: routineRunId,
             // What the firing drew or handed over, for the person who opens 查收结果 (spec A9).
             deliverableRef: deliverableRefOf(produced),
+            // Its owner's account was disabled and is back since it answered: the card says void, and so
+            // does the run.
+            onlyUnsettled: true,
           })
           .catch((boardError) =>
             console.error(

@@ -289,6 +289,7 @@ export function createWakerAutomationExecutor(
         failed?: boolean;
         deliverableRef?: unknown;
         voided?: "begun" | "not begun";
+        onlyUnsettled?: boolean;
       } = {},
     ) {
       if (!carded || !board) return;
@@ -557,7 +558,12 @@ export function createWakerAutomationExecutor(
     await say(replyText);
     await store.finishFiring(firing.id, "succeeded");
     const deliverableRef = deliverableRefOf(produced);
-    await closeCard(deliverableRef ? { deliverableRef } : {});
+    // Its owner's account was disabled and is back since it answered: the card says void, and so does
+    // the firing.
+    await closeCard({
+      onlyUnsettled: true,
+      ...(deliverableRef ? { deliverableRef } : {}),
+    });
   }
 
   /*

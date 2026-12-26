@@ -53,12 +53,13 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /*
  * 目标跑一次，看板上是一张卡，这个月算一次：引擎开过卡，对话运行器就不再另开一张。停下来等本人批准时，
- * 等着的也是这一张。
+ * 等着的也是这一张。没有人先开过卡的一轮（聊天、自己约的跟进），卡是对话运行器开的，停用后同样写明作废。
  * 真的：数据库、看板、审批、续跑、服务器自己接的目标引擎和对话运行器。假的：模型和要批准的那个动作。
  */
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const quota = createQuotaService(database);
 const board = createTaskProjector(database, undefined, quota);
+const runner = new PostgresAgentRunner(database, board, quota);
 const queue = createWorkQueue(database);
 const approvals = createApprovalStore(database, board);
 const service = createApprovalService(approvals, undefined, undefined, {
@@ -151,8 +152,8 @@ afterAll(async () => {
   await database.$client.close();
 });
 
-/** 一个人的一个目标，来了一件事。 */
-async function scene() {
+/** 一个人和他的员工，在一个对话里。 */
+async function person() {
   const id = `${prefix}-${people.length}`;
   people.push(id);
   await asPlatform(() =>
@@ -172,6 +173,36 @@ async function scene() {
       .insert(channelAgents)
       .values({ channelId: `${id}-channel`, agentId: `${id}-bot` });
   });
+  return id;
+}
+
+/** 这个人看板上的卡，和这个月算了几次。 */
+const boardOf = (id: string) =>
+  runAsTenant(id, async () => ({
+    cards: await database
+      .select({
+        source: tasks.source,
+        status: tasks.status,
+        why: tasks.lastError,
+      })
+      .from(tasks)
+      .where(eq(tasks.tenantId, id)),
+    counted: (
+      await database
+        .select({ value: usageCounters.value })
+        .from(usageCounters)
+        .where(
+          and(
+            eq(usageCounters.tenantId, id),
+            eq(usageCounters.metric, "tasks"),
+          ),
+        )
+    ).map(({ value }) => Number(value)),
+  }));
+
+/** 一个人的一个目标，来了一件事。 */
+async function scene() {
+  const id = await person();
   const store = createResponsibilityStore(database, {
     resolveTarget: async (_owner, _agentId, channelId) => ({
       threadId: `${channelId}-thread`,
@@ -197,11 +228,7 @@ async function scene() {
       ɵrenewThreadLock: async () => ({ ttlSeconds: 120 }),
       ɵcleanupThreadLock: async () => undefined,
     } as never,
-    routineAgentRunner: new PostgresAgentRunner(
-      database,
-      board,
-      quota,
-    ) as never,
+    routineAgentRunner: runner as never,
     componentCatalog: {
       names: new Set(),
       toolsForTurn: async () => [
@@ -301,33 +328,13 @@ async function scene() {
     left: async (): Promise<unknown> => {
       // 对话运行器收卡是另起的一步。
       await Bun.sleep(100);
-      return runAsTenant(id, async () => ({
-        run: (
-          await database
-            .select({ status: responsibilityRuns.status })
-            .from(responsibilityRuns)
-            .where(eq(responsibilityRuns.id, runId))
-        )[0]?.status,
-        cards: await database
-          .select({
-            source: tasks.source,
-            status: tasks.status,
-            why: tasks.lastError,
-          })
-          .from(tasks)
-          .where(eq(tasks.tenantId, id)),
-        counted: (
-          await database
-            .select({ value: usageCounters.value })
-            .from(usageCounters)
-            .where(
-              and(
-                eq(usageCounters.tenantId, id),
-                eq(usageCounters.metric, "tasks"),
-              ),
-            )
-        ).map(({ value }) => Number(value)),
-      }));
+      const [run] = await runAsTenant(id, () =>
+        database
+          .select({ status: responsibilityRuns.status })
+          .from(responsibilityRuns)
+          .where(eq(responsibilityRuns.id, runId)),
+      );
+      return { run: run?.status, ...(await boardOf(id)) };
     },
   };
 }
@@ -383,4 +390,58 @@ describe("目标跑一次", () => {
     await restoreTenant(database, id);
     expect(await left()).toEqual(voided);
   }, 30_000);
+});
+
+describe("对话运行器自己开的卡", () => {
+  /** 本人在对话里说一句，员工答一句，答完等卡收好。 */
+  const turn = async (id: string): Promise<unknown> => {
+    const threadId = randomUUID();
+    await runAsTenant(
+      id,
+      () =>
+        new Promise<void>((resolve, reject) => {
+          runner
+            .run({
+              threadId,
+              agent: new Employee({ agentId: `${id}-bot` }) as never,
+              input: {
+                runId: randomUUID(),
+                threadId,
+                state: {},
+                tools: [],
+                context: [],
+                forwardedProps: {},
+                messages: [{ id: randomUUID(), role: "user", content: "看看" }],
+              },
+            })
+            .subscribe({ complete: resolve, error: reject });
+        }),
+    );
+    await Bun.sleep(100);
+    return boardOf(id);
+  };
+  const own = (status: string, why: string | null = null) => ({
+    cards: [{ source: "chat", status, why }],
+    counted: [1],
+  });
+
+  test("答完：等着查收", async () => {
+    expect(await turn(await person())).toEqual(own("awaiting_review"));
+  }, 30_000);
+
+  test.each(["还停着", "马上又恢复"])(
+    "答到一半停用，%s：卡写明作废，不留在待查收",
+    async (then) => {
+      const id = await person();
+      during = async () => {
+        await suspendTenant(database, id, { id: "boss" });
+        if (then === "马上又恢复") await restoreTenant(database, id);
+      };
+      const voided = own("failed", VOIDED_REASON);
+      expect(await turn(id)).toEqual(voided);
+      await restoreTenant(database, id);
+      expect<unknown>(await boardOf(id)).toEqual(voided);
+    },
+    30_000,
+  );
 });

@@ -520,6 +520,31 @@ describe("the gates, in the routine runner's order", () => {
     ]);
   });
 
+  test("its owner's account disabled and back before it answered: the answer does not reopen the void card", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    turnOutcome = async () => {
+      // What the restore leaves (`tenant/void-waiting.ts`).
+      await store.finishFiring(firing.id, "skipped", VOIDED_REASON);
+      await board.finished({
+        tenantId: tenant,
+        runRef: firing.id,
+        failed: true,
+        voided: "begun",
+      });
+      return { replyText: "看过了" };
+    };
+    await fire(firing);
+
+    expect(await firingRow(firing.id)).toMatchObject({
+      status: "skipped",
+      error: VOIDED_REASON,
+    });
+    expect(await cardFor(firing.id)).toMatchObject([
+      { status: "failed", lastError: VOIDED_REASON },
+    ]);
+  });
+
   test("a paused Waker is skipped", async () => {
     const { automation, trigger } = await newAutomation();
     const firing = await begin(automation.id, trigger.id);
