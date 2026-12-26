@@ -57,6 +57,7 @@ import {
   ACTION_CUT_REASONS,
   configureSignIn,
   QUEUED_CUT_REASON,
+  STARTED_TURN_CUT_REASON,
   stopQueuedTurns,
 } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -209,6 +210,10 @@ let act = book;
 /** What happens when the turn that asked is carried on. */
 const goOn = async (): Promise<void> => undefined;
 let carryOn = goOn;
+/** The turn itself, for a test that has the group really run it. */
+let turnGoesOn:
+  | ((turn: { onStarted?: () => void }) => Promise<void>)
+  | undefined;
 /** What an item was put back with. */
 const putBackWith: unknown[] = [];
 
@@ -371,7 +376,15 @@ async function resumeLoopTakes(
     reopen: (approval: { id: string; ownerUserId: string }) =>
       reopenStoppedApproval(database, approval),
     groupConversations: {
-      continueWaiting: async (approvalId: string) => {
+      continueWaiting: async (
+        approvalId: string,
+        run: () => Promise<{ replyText: string }>,
+      ) => {
+        if (turnGoesOn)
+          return run().catch((error: Error) => {
+            closed.push(["group", approvalId, error.message]);
+            throw error;
+          });
         await carryOn();
         continued.push(approvalId);
         continuedWith.push(await currentSignIn(tenant));
@@ -382,6 +395,20 @@ async function resumeLoopTakes(
         return waitsInGroup;
       },
     },
+    approvalContinuationRunner: async (turn: { onStarted?: () => void }) => {
+      await turnGoesOn?.(turn);
+      return { replyText: "" };
+    },
+    channelStore: {
+      recordActivity: async (
+        _actor: unknown,
+        channelId: string,
+        { text }: { text: string },
+      ) => {
+        saidIn.push({ threadId: channelId, text });
+      },
+    },
+    actorFor: async (id: string) => ({ id, role: "user" }),
     say: async ({ threadId, text }: { threadId: string; text: string }) =>
       !midRun && Boolean(saidIn.push({ threadId, text })),
     notify: async (...told: unknown[]) => {
@@ -771,6 +798,61 @@ test("the 熊宝 account is cut on the last try, while the conversation is mid-r
     configureSignIn({});
   }
 });
+
+test.each([
+  ["before", "group"],
+  ["after", "group"],
+  ["after", "chat"],
+] as const)(
+  "the 熊宝 account is cut once the action is done, just %s the %s's turn goes on from it: the person is told the action was done",
+  async (when, where) => {
+    await seed();
+    await liftBan();
+    configureSignIn({ database });
+    try {
+      await setCut(false);
+      const id = await askFirst();
+      const { action } = await approvalOf(id);
+      if (where === "chat")
+        await runAsTenant(tenant, async () => {
+          const channelId = randomUUID();
+          await database
+            .insert(channels)
+            .values({ id: channelId, name: "Ada", description: "" });
+          await database.insert(intelligenceChannelMappings).values({
+            userId: tenant,
+            channelId,
+            threadId: action.threadId,
+          });
+        });
+      await approve(id);
+      [closed, saidIn, sentOn].forEach((each) => {
+        each.length = 0;
+      });
+      turnGoesOn = async (turn) => {
+        if (when === "after") turn.onStarted?.();
+        await setCut(true);
+        throw new Error(QUEUED_CUT_REASON);
+      };
+
+      expect(await resumeLoopTakes(id)).toEqual([
+        when === "after" ? "finish" : "release",
+      ]);
+
+      const said =
+        when === "after" ? STARTED_TURN_CUT_REASON : ACTION_CUT_REASONS.done;
+      expect(carriedOut.filter((each) => each === id)).toHaveLength(1);
+      if (where === "group") expect(closed[0]).toEqual(["group", id, said]);
+      if (where === "chat") {
+        expect(saidIn.map(({ text }) => text)).toEqual([said]);
+        expect(sentOn).toMatchObject([[{}, { text: said }]]);
+      }
+    } finally {
+      turnGoesOn = undefined;
+      configureSignIn({});
+    }
+  },
+);
 
 /** Each kind of arranged work: writes one with this source, and answers what its turns are started by. */
 const arranged: Record<

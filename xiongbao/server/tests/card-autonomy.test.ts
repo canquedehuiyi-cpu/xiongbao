@@ -58,10 +58,11 @@ function fixture(
     markStarted: async (id: string) => {
       log.started.push(id);
     },
-    release: async (id: string, release?: { clearTask?: boolean; paused?: boolean }) => {
-      log.released.push(
-        `${id}${release?.clearTask ? ":clear" : ""}${release?.paused ? ":paused" : ""}`,
-      );
+    release: async (id: string, release?: { clearTask?: boolean }) => {
+      log.released.push(`${id}${release?.clearTask ? ":clear" : ""}`);
+    },
+    putBackAtCut: async (id: string) => async () => {
+      log.released.push(`${id}:cut`);
     },
     cutSinceClaim: async () => options.cut ?? false,
     recoverStale: async () => {
@@ -85,8 +86,9 @@ function fixture(
         log.tracked.push(taskId);
         return { ok: true, threadRef: "thread" };
       },
-      cancelTask: async (_t: string, taskId: string) => {
+      cancelTask: async (_t, taskId, _actor, alongside) => {
         log.cancelled.push(taskId);
+        await alongside?.({} as never);
         return null;
       },
     },
@@ -159,7 +161,7 @@ describe("领到之后", () => {
     const { autonomy, log } = fixture({ cut: true });
     expect(await autonomy.claimAndStart("alice", "bot")).toBe(0);
     expect(log.cancelled).toEqual(["task-1"]);
-    expect(log.released).toEqual(["card-1:clear:paused"]);
+    expect(log.released).toEqual(["card-1:cut"]);
     expect(log.rounds).toEqual([]);
     expect(log.claims).toHaveLength(1);
   });

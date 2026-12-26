@@ -397,6 +397,8 @@ export type Delivery = {
     tenantId: string,
     taskId: string,
     actor: TaskEventActor,
+    /** What is committed with the cancelling, when there was something to cancel. */
+    alongside?: (transaction: Pick<Database, "update">) => Promise<void>,
   ): Promise<{
     threadRef: string | null;
     agentId: string | null;
@@ -1320,7 +1322,7 @@ export function createDelivery(database: Database): Delivery {
           );
       }),
 
-    cancelTask: (tenantId, taskId, actor) =>
+    cancelTask: (tenantId, taskId, actor, alongside) =>
       runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
           const [card] = await transaction
@@ -1351,6 +1353,7 @@ export function createDelivery(database: Database): Delivery {
             actor,
             detail: card.runId ? { runId: card.runId } : {},
           });
+          await alongside?.(transaction);
           return card;
         }),
       ),

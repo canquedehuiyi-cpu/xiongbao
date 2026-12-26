@@ -41,7 +41,7 @@ import {
 import { voidCodes } from "./codes";
 import { accountEmail, asAccountProvisioner, isAccountEmail } from "./identity";
 import { actAs } from "./link";
-import { hasLiveWork } from "./sign-in";
+import { endRunsAtCut, hasLiveWork } from "./sign-in";
 
 /**
  * 熊宝账号和本站用户的对应：第一次来就建好用户和工作区，之后按账号 id 认人。
@@ -207,7 +207,10 @@ export function createAccountService(deps: {
       }),
     );
     // 只有这一次机会做的先做：后面哪一步出错，再来的通知只补暂停。
-    cut?.();
+    if (cut) {
+      endRunsAtCut(userId);
+      cut();
+    }
     try {
       await deps.pauseWork?.(userId);
     } finally {

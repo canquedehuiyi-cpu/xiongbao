@@ -98,8 +98,13 @@ export function createCardAutonomy(deps: {
       runAsTenant(ownerUserId, () => deps.cards.cutSinceClaim(card));
     const putBackIfCut = async () => {
       if (!(await cut())) return false;
-      await deps.delivery.cancelTask(ownerUserId, taskId, "system");
-      await deps.cards.release(card.id, { clearTask: true, paused: true });
+      // 和取消一起提交，服务停在中间也不会剩下一张没人做的「已领」。本人刚取消了的取消不到，卡也就不放回去：听本人的。
+      await deps.delivery.cancelTask(
+        ownerUserId,
+        taskId,
+        "system",
+        await deps.cards.putBackAtCut(card.id),
+      );
       return true;
     };
     if (await putBackIfCut()) return false;

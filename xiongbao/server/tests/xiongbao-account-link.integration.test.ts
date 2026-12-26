@@ -105,7 +105,9 @@ import { createAccountService } from "../src/xiongbao-account/service";
 import { createAccountSessions } from "../src/xiongbao-account/session";
 import {
   configureSignIn,
+  endedAtCut,
   markedAtCut,
+  noteRunEndsWithAccount,
   pauseAccountWork,
 } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -2504,7 +2506,7 @@ test("断开时还没发给电脑的操作作废，还在做的活不再自动�
   expect(await held()).toBe(true);
 });
 
-test("断开前的登录不会复活：账号恢复、注销后改绑新的，旧的登录都进不来，要重新登录", async () => {
+test("断开前的登录不会复活：账号恢复、注销后改绑新的，旧的登录都进不来，要重新登录；那时跑着的一轮也不算又能用", async () => {
   for (const next of ["恢复", "改绑"]) {
     const [id, other] = [newAccount(), newAccount()];
     const user = await ready(id);
@@ -2515,6 +2517,9 @@ test("断开前的登录不会复活：账号恢复、注销后改绑新的，�
     await phone.signIn(user.email);
     for (const open of [user, page, phone])
       expect(await open.whoAmI()).toBe(user.id);
+    const run = randomUUID();
+    noteRunEndsWithAccount(run, user.id);
+    expect(await endedAtCut(user.id, run)).toBe(false);
     if (next === "恢复") {
       aigc.accounts.set(id, { userName: "小王", disabled: true });
       await service.check(id);
@@ -2538,6 +2543,7 @@ test("断开前的登录不会复活：账号恢复、注销后改绑新的，�
     // 三种登录都是断开前的：绑定时那次、熊宝账号进的、邮箱在别处登的。
     for (const old of [user, page, phone])
       expect(await old.whoAmI()).toBeUndefined();
+    expect(await endedAtCut(user.id, run)).toBe(true);
     await phone.signIn(user.email);
     expect(await phone.whoAmI()).toBe(user.id);
   }

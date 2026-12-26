@@ -18,6 +18,7 @@ import {
   mcpServers,
   mcpTools,
   users,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
 import { createPluginStore } from "../src/plugins/store";
@@ -27,6 +28,11 @@ import {
   TEAM_BOT_CONSENT_MARKER,
 } from "../src/team-bots/team-bots";
 import { asPlatform, currentTenant, runAsTenant } from "../src/tenant/context";
+import {
+  configureSignIn,
+  endRunsAtCut,
+  noteRunEndsWithAccount,
+} from "../src/xiongbao-account/sign-in";
 import { seedAdministrator } from "./support/admin-request";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { testEnvironment } from "./support/environment";
@@ -175,6 +181,7 @@ async function callBack(
   botId: string,
   actorId: string,
   via = app,
+  runId = `${suite}-${randomUUID()}`,
 ) {
   const response = await via.request(
     "http://xiongbao.local/api/agent-tools/call",
@@ -187,10 +194,7 @@ async function callBack(
       body: JSON.stringify({
         name: toolName,
         args: {},
-        run: mintRunAssertion(
-          { botId, actorId, runId: `${suite}-${randomUUID()}` },
-          KEY,
-        ),
+        run: mintRunAssertion({ botId, actorId, runId }, KEY),
       }),
     },
   );
@@ -309,6 +313,46 @@ describe("a callback with a Bot's own token", () => {
     expect(await callRows(botId)).toEqual([
       { eventType: "mcp.call_succeeded", tenantId: owner.id },
     ]);
+  });
+
+  test("for the turn the cut of its person's 熊宝 account ended, is refused from then on; their other turns go on", async () => {
+    const { botId, token } = await createBot("private");
+    const [ended, own] = [`${suite}-ended`, `${suite}-own`];
+    const use = async (runId: string) =>
+      (await callBack(token, botId, owner.id, app, runId)).status;
+    const link = (disabled: boolean) =>
+      as(owner, () =>
+        database
+          .insert(xiongbaoAccountLinks)
+          .values({
+            userId: owner.id,
+            accountId: suite,
+            userName: "熊宝",
+            disabled,
+          })
+          .onConflictDoUpdate({
+            target: xiongbaoAccountLinks.userId,
+            set: { disabled },
+          }),
+      );
+    configureSignIn({ database });
+    try {
+      await link(false);
+      noteRunEndsWithAccount(ended, owner.id);
+      expect([await use(ended), await use(own)]).toEqual([200, 200]);
+
+      await link(true);
+      endRunsAtCut(owner.id);
+      vendorFrames.length = 0;
+      expect([await use(ended), await use(own)]).toEqual([401, 200]);
+      expect(vendorFrames).toEqual([owner.id]);
+
+      // Let back in within the credential's ten minutes: the turn is over all the same.
+      await link(false);
+      expect([await use(ended), await use(own)]).toEqual([401, 200]);
+    } finally {
+      configureSignIn({});
+    }
   });
 
   test("for a `team` Bot, a teammate's run succeeds and is recorded in the teammate's tenant", async () => {

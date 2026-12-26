@@ -29,7 +29,12 @@ import {
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
-import { ACTION_CUT_REASONS } from "../xiongbao-account/sign-in";
+import {
+  ACTION_CUT_REASONS,
+  AccountCutError,
+  STARTED_TURN_CUT_REASON,
+} from "../xiongbao-account/sign-in";
+import { actionBecame } from "./action-became";
 import { arrangedWithOwn } from "./arranged-by";
 import { claimInLine, linesOf, putInLine } from "./lines";
 import {
@@ -430,6 +435,23 @@ export function createApprovalResumeTick(deps: {
               let outcome: { replyText: string };
               // A failure once the turn started is not retried (see `continue`); before it, it is.
               let failedAfterStart: unknown;
+              /**
+               * The person's 熊宝 account was cut once the action was carried out: whoever waits on the
+               * turn is told what became of the action, not just that the turn did not get through it.
+               */
+              const saidAtCut = async (error: unknown): Promise<unknown> => {
+                if (
+                  error instanceof HeadlessToolSuspension ||
+                  !(await stoppedInQueue(input.ownerUserId))
+                )
+                  return error;
+                const became = actionBecame({ ...request, result });
+                return new AccountCutError(
+                  became === "done" && turn.started
+                    ? STARTED_TURN_CUT_REASON
+                    : ACTION_CUT_REASONS[became],
+                );
+              };
               try {
                 // A group turn's approval also writes the resumed reply into the shared transcript.
                 outcome = await groupConversations.continueWaiting(
@@ -454,6 +476,8 @@ export function createApprovalResumeTick(deps: {
                       instruction: "",
                       initiator: snapshot.initiator ?? PERSON_INITIATOR,
                       continuation: { snapshot, result, messageId },
+                    }).catch(async (error: unknown) => {
+                      throw await saidAtCut(error);
                     }),
                 );
               } catch (error) {
@@ -557,12 +581,16 @@ export function createApprovalResumeTick(deps: {
                */
               if (failure !== undefined && source) {
                 const failedLine = `${messageId}:failed`;
-                await tell("failed", line(CONTINUATION_FAILED, failedLine));
+                const text =
+                  failedAfterStart instanceof AccountCutError
+                    ? failure
+                    : CONTINUATION_FAILED;
+                await tell("failed", line(text, failedLine));
                 await tell("notify", async () => {
                   if (source)
                     await deps.notify(scope(source.channelId), {
                       id: failedLine,
-                      text: CONTINUATION_FAILED,
+                      text,
                       kind: "reply",
                     });
                 });

@@ -235,7 +235,7 @@ import {
 } from "./web-bot-auth";
 import { createWhatIfRoutes } from "./what-if";
 import type { GovernanceReaders } from "./what-if-check";
-import { withRequestSignIn } from "./xiongbao-account/sign-in";
+import { endedAtCut, withRequestSignIn } from "./xiongbao-account/sign-in";
 
 /**
  * How much of a multipart body is boundary, headers and other fields rather than file.
@@ -2701,6 +2701,12 @@ export function createApp(
       const frame = callbackFrameFor(verdict);
       if (frame === null)
         return context.json({ error: "Not authorised." }, 403);
+      /*
+       * A turn that ended when its person's 熊宝 sign-in was cut, while they still have their own: an
+       * agent on another server may be the last to hear. As good as expired, and answered the same.
+       */
+      if (await endedAtCut(verdict.actorId, verdict.run.runId))
+        return context.json({ error: "Not authorised." }, 401);
       return runAsTenant(frame, async () => {
         try {
           const call = () =>
