@@ -182,6 +182,13 @@ export async function seedWaitingWork(
     result: { content: "本人自己做了" },
   });
   await item("approval.resume", id("handled"));
+  // 刚说自己做了，结果还没写上。
+  await approval("handled-just-now", {
+    status: "approved",
+    decision: "handled",
+    decidedAt: past,
+  });
+  await item("approval.resume", id("handled-just-now"));
   await approval("not-let-through", {
     status: "approved",
     decision: "allow_once",

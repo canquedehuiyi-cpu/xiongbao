@@ -21,6 +21,8 @@
  * more), and what was already sent off, which may have happened (an approved action that had begun is
  * reported as unknown by its own sweep).
  */
+
+import { HANDLED_BY_PERSON } from "@xiongbao/shared/approval-outcomes";
 import {
   and,
   eq,
@@ -198,13 +200,14 @@ export async function voidWaitingWork(
   await voidPipelines(tx, userId);
   await voidMessages(tx, userId);
   const goals = await unstartedGoals(tx, userId);
+  const stopped = await runsThatWaited(tx, userId);
   const { refs, replies } = await voidQueue(tx, userId);
   // After the queue: a firing writes its run and then asks whether its item is still its own.
   await voidRuns(tx, userId);
   await voidGroupReplies(tx, userId, replies);
   await giveBackQuota(tx, userId, [...unstarted, ...goals, ...refs]);
   // Last: the board says of every card what became of the work above.
-  await voidCards(tx, userId);
+  await voidCards(tx, userId, stopped);
   await asThePerson(tx, userId, () => voidWikiJobs(tx, userId));
 }
 
@@ -321,10 +324,13 @@ async function voidAfterActions(
  *
  * `completed` with an error, rather than `denied`: it was not refused, and the app takes a decided request
  * for one that is being carried on. What the person had answered stays on the row. One that was already
- * begun (`consumed`) may have happened: the sweep that finds it says so (`approvals/resume-sweep.ts`).
+ * begun (`consumed`) may have happened: the sweep that finds it says so (`approvals/resume-sweep.ts`). One
+ * the person did themselves was done, and says that.
  */
 async function voidDecisions(tx: Transaction, userId: string): Promise<void> {
-  const reason = { content: VOIDED_REASON, error: VOIDED_REASON };
+  const reason = sql`case when ${approvalRequests.decision} = 'handled'
+    then ${{ content: HANDLED_BY_PERSON }}::jsonb
+    else ${{ content: VOIDED_REASON, error: VOIDED_REASON }}::jsonb end`;
   const unresumed = exists(
     tx
       .select({ one: sql`1` })
@@ -354,7 +360,7 @@ async function voidDecisions(tx: Transaction, userId: string): Promise<void> {
     .update(approvalRequests)
     .set({
       status: "completed",
-      result: sql`coalesce(${approvalRequests.result}, ${reason}::jsonb)`,
+      result: sql`coalesce(${approvalRequests.result}, ${reason})`,
       decidedAt: sql`coalesce(${approvalRequests.decidedAt}, now())`,
       completedAt: now,
     })
@@ -477,8 +483,9 @@ async function voidTurns(tx: Transaction, userId: string): Promise<string[]> {
 
 /**
  * Runs of goals nobody had started: waiting for their turn, their conversation or their employee's
- * computer, with the card of the first try open. One that is under way says itself whether it had begun,
- * and one that waits after a try that failed had (`responsibilities/engine.ts`).
+ * computer, with the card of the first try open. One that is under way says itself whether it had begun.
+ * One that waits after a try that failed had, and so had one that goes on from what it stopped for
+ * (`responsibilities/engine.ts`).
  */
 async function unstartedGoals(
   tx: Transaction,
@@ -491,6 +498,7 @@ async function unstartedGoals(
       and(
         eq(responsibilityRuns.tenantId, userId),
         eq(responsibilityRuns.status, "queued"),
+        isNull(responsibilityRuns.continuation),
         notExists(
           tx
             .select({ one: sql`1` })
@@ -505,6 +513,52 @@ async function unstartedGoals(
         ),
       ),
     );
+  return rows.map(({ id }) => id);
+}
+
+/**
+ * Runs that stopped to wait for something, or were to go on from it. Whoever ran them closed their card
+ * then, as one to look at where it was not for the person to decide.
+ */
+async function runsThatWaited(
+  tx: Transaction,
+  userId: string,
+): Promise<string[]> {
+  const rows = [
+    ...(await tx
+      .select({ id: responsibilityRuns.id })
+      .from(responsibilityRuns)
+      .where(
+        and(
+          eq(responsibilityRuns.tenantId, userId),
+          or(
+            eq(responsibilityRuns.status, "waiting"),
+            and(
+              eq(responsibilityRuns.status, "queued"),
+              isNotNull(responsibilityRuns.continuation),
+            ),
+          ),
+        ),
+      )),
+    ...(await tx
+      .select({ id: routineRuns.id })
+      .from(routineRuns)
+      .where(
+        and(
+          eq(routineRuns.tenantId, userId),
+          eq(routineRuns.status, "waiting"),
+        ),
+      )),
+    ...(await tx
+      .select({ id: automationFirings.id })
+      .from(automationFirings)
+      .where(
+        and(
+          eq(automationFirings.tenantId, userId),
+          eq(automationFirings.status, "waiting"),
+        ),
+      )),
+  ];
   return rows.map(({ id }) => id);
 }
 
@@ -1047,16 +1101,19 @@ async function voidGroupReplies(
 }
 
 /**
- * The board. A card nobody follows ends with its run. One that is followed is only the person's to end:
+ * The board. A card nobody follows ends with its run, and `waited` names the runs whose card reads as one
+ * to look at although nothing came of them. One that is followed is only the person's to end:
  * it stays with its employee, who is not set to work on it again until the person says so
  * (`tasks/account-cut.ts`). A card posted for whoever is free is taken off offer, to be withdrawn or
  * posted again.
  */
-async function voidCards(tx: Transaction, userId: string): Promise<void> {
-  const open = and(
-    eq(tasks.tenantId, userId),
-    inArray(tasks.status, ["running", "needs_action"]),
-  );
+async function voidCards(
+  tx: Transaction,
+  userId: string,
+  waited: readonly string[],
+): Promise<void> {
+  const mine = eq(tasks.tenantId, userId);
+  const open = and(mine, inArray(tasks.status, ["running", "needs_action"]));
   await tx
     .update(tasks)
     .set({
@@ -1065,7 +1122,19 @@ async function voidCards(tx: Transaction, userId: string): Promise<void> {
       pendingApprovalId: null,
       updatedAt: now,
     })
-    .where(and(open, eq(tasks.tracked, false)));
+    .where(
+      and(
+        or(
+          open,
+          and(
+            mine,
+            eq(tasks.status, "awaiting_review"),
+            inArray(tasks.runRef, [...waited]),
+          ),
+        ),
+        eq(tasks.tracked, false),
+      ),
+    );
   // What it was waiting for is gone; then held where it is.
   await tx
     .update(tasks)

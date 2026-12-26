@@ -9,6 +9,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { WakerFlowPlan } from "../../shared/wakerflows";
+import { BotPausedError } from "../src/agents/lifecycle";
 import {
   type AutomationFiring,
   createAutomationStore,
@@ -502,6 +503,21 @@ describe("the gates, in the routine runner's order", () => {
     ]);
     expect(said).toEqual([]);
     expect(await as(() => store.consecutiveFailures(automation.id))).toBe(0);
+  });
+
+  test("a turn refused at the door as the account was disabled leaves the firing void and costs no task", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    let out = false;
+    turnOutcome = async () => {
+      out = true;
+      throw new BotPausedError(VOIDED_REASON);
+    };
+    await fire(firing, { accessRevokedOf: async () => out });
+
+    expect(await cardFor(firing.id)).toMatchObject([
+      { status: "failed", lastError: VOIDED_REASON, quotaUnits: 0 },
+    ]);
   });
 
   test("a paused Waker is skipped", async () => {

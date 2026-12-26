@@ -689,7 +689,11 @@ export function createWakeUpRunner(options: {
                 console.warn("Could not notify about a follow-up.", error),
               );
             } catch (error) {
-              if (error instanceof BotPausedError) {
+              // Whatever it ended with, one whose person was disabled under it is void.
+              if (await workVoided(payload.ownerUserId)) {
+                await done("skipped", VOIDED_REASON);
+                report.skipped.push(item.key);
+              } else if (error instanceof BotPausedError) {
                 await done("skipped", error.message);
                 report.skipped.push(item.key);
               } else if (error instanceof HeadlessToolSuspension) {

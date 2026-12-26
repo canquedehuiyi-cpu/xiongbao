@@ -32,7 +32,7 @@ import type { Message } from "@ag-ui/client";
 import { and, eq } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
-import { BotPausedError, workVoided } from "../agents/lifecycle";
+import { voidedAt, workVoided } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import { PERSON_INITIATOR } from "../audit";
 import type { AppVariables } from "../auth/guards";
@@ -375,13 +375,12 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
       }
       // Whatever it failed with, a turn whose person was disabled under it is void.
       const voided = await workVoided(payload.ownerUserId);
-      const refused = error instanceof BotPausedError && !error.begun;
       if (carded)
         await closeCard(
           tenantId,
           runId,
           true,
-          voided ? (refused ? "not begun" : "begun") : undefined,
+          voided ? voidedAt(error) : undefined,
         );
       // Why is on the card, which is the person's own: this line may be read by others in the conversation.
       await say(

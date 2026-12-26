@@ -224,10 +224,16 @@ export function createResponsibilityEngine(options: {
           }))
         )
           throw new Error("Responsibility work lease expired before dispatch.");
-        /** Put back to wait before: the card of its first try is open. */
-        const cardOpen = WAITED.some((key) => item.payload[key] !== undefined);
+        /*
+         * Asked of all the time this run has been waiting: one from before a ban is not carried out after
+         * it either.
+         */
+        const lostSince = async (ownerUserId: string) =>
+          (await accessRevokedOf?.(ownerUserId, item.createdAt?.getTime())) ??
+          false;
         const context = await store.beginRun(runId, {
           recovered: item.attempts > 1,
+          accessLost: lostSince,
         });
         if (!context) {
           await finish(item.key);
@@ -238,16 +244,20 @@ export function createResponsibilityEngine(options: {
          * Spec J5, and it is asked before anything is spent: an administrator's ban freezes this
          * workspace's work, and an incoming event is the one thing that would otherwise walk straight
          * past it. Skipped rather than failed, with the lease handed back like every other skip here —
-         * lifting a ban should not require repairing a broken integration. Asked of all the time this run
-         * has been waiting: one from before a ban is not carried out after it either.
+         * lifting a ban should not require repairing a broken integration.
          */
-        const accessLost = async () =>
-          accessRevokedOf?.(context.ownerUserId, item.createdAt?.getTime());
+        const accessLost = () => lostSince(context.ownerUserId);
+        /** It goes on from what it stopped for: what came before that was a start, with a card of its own. */
+        const goesOn = context.continuation != null;
+        /** Put back to wait before: the card of its first try is open. */
+        const cardOpen =
+          goesOn || WAITED.some((key) => item.payload[key] !== undefined);
         /**
          * Its person's account was disabled while it waited or ran: void, whatever it came to, and not
          * put back to wait. If they are back already, the run and its queue row were ended with that
          * (`tenant/void-waiting.ts`), and only the card is left to close. `started` is of this try; one
-         * whose earlier try failed had started too, and stays in the month's count.
+         * whose earlier try failed, or stopped to wait for something, had started too, and stays in the
+         * month's count.
          */
         const endVoid = async (carded: boolean, started: boolean) => {
           await store
@@ -262,7 +272,7 @@ export function createResponsibilityEngine(options: {
                 runRef: runId,
                 failed: true,
                 voided:
-                  started || item.payload.failedRetries !== undefined
+                  started || goesOn || item.payload.failedRetries !== undefined
                     ? "begun"
                     : "not begun",
               })
@@ -376,6 +386,8 @@ export function createResponsibilityEngine(options: {
               runRef: runId,
               failed,
               deliverableRef,
+              // The person said no to what it stopped for: that ended the card, and this only tells them.
+              ...(goesOn ? { keepFailed: true } : {}),
             });
           } catch (error) {
             console.error(

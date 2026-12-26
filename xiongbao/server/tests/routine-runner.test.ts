@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
+import { BotPausedError } from "../src/agents/lifecycle";
 import type { AgentActor } from "../src/agents/profile-types";
 import type {
   AgentChannel,
@@ -428,6 +429,24 @@ describe("createRoutineRunner", () => {
         voided: "begun",
       }),
     ]);
+  });
+
+  test("refused at the door as its owner's account was disabled: void, and given back to the month", async () => {
+    let out = false;
+    const { runner, recorded, closes } = harness({
+      accessRevokedOf: async () => out,
+      runTurn: async () => {
+        out = true;
+        throw new BotPausedError(VOIDED_REASON);
+      },
+    });
+
+    await runner.run(RUN_ID);
+
+    expect(recorded.finished).toEqual([
+      { runId: RUN_ID, status: "skipped", error: VOIDED_REASON },
+    ]);
+    expect(closes.map(({ input }) => input.voided)).toEqual(["not begun"]);
   });
 
   test("does nothing at all for a run row that is gone", async () => {
