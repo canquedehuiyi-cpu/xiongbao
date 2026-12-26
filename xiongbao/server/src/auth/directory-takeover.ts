@@ -546,6 +546,7 @@ export function createDirectoryTakeover(options: {
   const matched = defineRequestState<{
     email: string;
     userId: string;
+    /** The administrator who said that it is theirs, when it took one. */
     confirmedBy?: string;
   } | null>(() => null);
 

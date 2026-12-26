@@ -176,13 +176,16 @@ test("what opens a password account is the answer, for that account and that id,
   const who = person("typed");
   const userId = await app.signsUp(who.email);
   const claims = createDirectoryClaims(database, "directory");
+  const { adapter } = await app.auth.$context;
+  const confirmed = (user: string, id: string) =>
+    claims.confirmed(user, id, adapter);
   await app.directoryTries(sent(who));
   await settle(who);
-  expect(await claims.confirmed(userId, who.id)).toBe(false);
+  expect(await confirmed(userId, who.id)).toBe(false);
   await app.directoryCreates(sent(who));
-  expect(await claims.confirmed(userId, who.id)).toBe(true);
-  expect(await claims.confirmed(userId, randomUUID())).toBe(false);
-  expect(await claims.confirmed(admin, who.id)).toBe(false);
+  expect(await confirmed(userId, who.id)).toBe(true);
+  expect(await confirmed(userId, randomUUID())).toBe(false);
+  expect(await confirmed(admin, who.id)).toBe(false);
   // As long as the directory has that account under that id.
   const theirEntry = eq(scimUsers.externalId, who.id);
   for (const other of [{ externalId: randomUUID() }, { userId: admin }]) {
@@ -192,15 +195,15 @@ test("what opens a password account is the answer, for that account and that id,
       .set(other)
       .where(theirEntry)
       .returning({ id: scimUsers.id });
-    expect(await claims.confirmed(userId, who.id)).toBe(false);
+    expect(await confirmed(userId, who.id)).toBe(false);
     await database
       .update(scimUsers)
       .set(undo)
       .where(eq(scimUsers.id, moved?.id ?? ""));
-    expect(await claims.confirmed(userId, who.id)).toBe(true);
+    expect(await confirmed(userId, who.id)).toBe(true);
   }
   // And for no sign-in but the directory's own, whatever id another company gives its people.
-  const { confirmed } = createDirectorySignIn({
+  const signIn = createDirectorySignIn({
     connectionId: "directory",
     signInProvider: "okta",
     companyProviders: ["okta"],
@@ -208,8 +211,12 @@ test("what opens a password account is the answer, for that account and that id,
     onRefused: async () => {},
   });
   const account = { accountId: who.id, userId };
-  expect(await confirmed({ ...account, providerId: "okta" })).toBe(true);
-  expect(await confirmed({ ...account, providerId: "globex" })).toBe(false);
+  expect(
+    await signIn.confirmed({ ...account, providerId: "okta" }, adapter),
+  ).toBe(true);
+  expect(
+    await signIn.confirmed({ ...account, providerId: "globex" }, adapter),
+  ).toBe(false);
   for (const decision of ["different", null] as const) {
     await database
       .update(directoryClaims)
@@ -226,7 +233,7 @@ test("what opens a password account is the answer, for that account and that id,
             },
       )
       .where(eq(directoryClaims.externalId, who.id));
-    expect(await claims.confirmed(userId, who.id)).toBe(false);
+    expect(await confirmed(userId, who.id)).toBe(false);
   }
 });
 

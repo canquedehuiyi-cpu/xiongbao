@@ -523,27 +523,21 @@ export function createDirectoryClaims(
   async function confirmed(
     userId: string,
     externalId: string,
+    adapter: Pick<DBAdapter, "findOne">,
   ): Promise<boolean> {
-    const [row] = await database
-      .select({ id: directoryClaims.id })
-      .from(directoryClaims)
-      .innerJoin(
-        scimUsers,
-        and(
-          eq(scimUsers.connectionId, directoryClaims.connectionId),
-          eq(scimUsers.externalId, directoryClaims.externalId),
-          eq(scimUsers.userId, directoryClaims.userId),
-        ),
-      )
-      .where(
-        and(
-          theClaim(externalId),
-          eq(directoryClaims.userId, userId),
-          eq(directoryClaims.decision, "same"),
-        ),
-      )
-      .limit(1);
-    return row !== undefined;
+    const theirs = [
+      { field: "connectionId", value: connectionId },
+      { field: "externalId", value: externalId },
+      { field: "userId", value: userId },
+    ];
+    const claim = await adapter.findOne<Pick<ClaimRow, "decision">>({
+      model: "directoryClaim",
+      where: theirs,
+    });
+    return (
+      claim?.decision === "same" &&
+      (await adapter.findOne({ model: "scimUser", where: theirs })) !== null
+    );
   }
 
   /** The 熊宝 accounts that open these people's: their own rows, so this is asked as the deployment. */

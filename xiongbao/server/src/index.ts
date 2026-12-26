@@ -186,6 +186,7 @@ import { createIdentityProviderStore } from "./auth/identity-provider-store";
 import { createInvitationStore } from "./auth/invitations";
 import { createOrganizationAuth } from "./auth/organization";
 import { organizationUserStore } from "./auth/organization-store";
+import { openedBeforePutOut } from "./auth/put-out";
 import { createRoleOf } from "./auth/role-of";
 import {
   checkDatabaseCredential,
@@ -7262,9 +7263,10 @@ await startupLifecycle.run(async (startup) => {
             accessHeldSince(database, personId, at),
           artifact: artifactAccessDeps,
           roleOf,
-          ...(accountService
-            ? { signedOutSince: accountService.signedOutSince }
-            : {}),
+          signedOutSince:
+            accountService?.signedOutSince ??
+            ((personId, openedAt, byToken) =>
+              openedBeforePutOut(database, personId, openedAt, byToken)),
         })
       : undefined;
   const contentServer =

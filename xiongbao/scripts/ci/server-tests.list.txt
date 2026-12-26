@@ -464,6 +464,7 @@ tests/directory-entra-token.integration.test.ts
 tests/directory-entry-given-away.integration.test.ts
 tests/directory-eviction.integration.test.ts
 tests/directory-first-sign-in.integration.test.ts
+tests/directory-put-out.integration.test.ts
 tests/directory-rename-with-work.integration.test.ts
 tests/directory-sign-in-address.integration.test.ts
 tests/directory-sign-in-at-once.integration.test.ts
