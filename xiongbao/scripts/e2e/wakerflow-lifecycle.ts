@@ -69,6 +69,8 @@ import {
 // The recovery horizon the restarted server's sweep applies, read from the product so a change to
 // it moves the time shift below with it (期五 raised it to twice the working turn's 25 minutes).
 import { ABANDONED_RUN_MS } from "../../server/src/routines/sweep";
+// The opening line of the background translator's prompt, to tell its requests from a step's.
+import { translationPrompt } from "../../server/src/translations/translator";
 // What the product writes on a step closed by restart recovery: read from the product, so a reworded
 // (or translated) sentence is asserted as it is, not as it once was.
 import {
@@ -212,6 +214,8 @@ const MARK = {
   reviewEdited: "E2E-REVIEW-EDITED",
   publish: "E2E-PUBLISH",
 } as const;
+
+const TRANSLATOR_OPENING = translationPrompt([]).split("\n", 1)[0] as string;
 
 let phase = "setup";
 const calls: Call[] = [];
@@ -383,7 +387,13 @@ const proxy = Bun.serve({
      */
     const modelList =
       request.method === "GET" && /^\/(v1\/)?models$/.test(url.pathname);
-    if (!modelList) calls.push(call);
+    /*
+     * Nor is the background translator's request a step: the home page a newcomer now lands on lists
+     * the `/` skills, which queues the English catalogue for Chinese. Recognised by its own first
+     * line, so any other unscripted request still counts as one.
+     */
+    const translation = text.startsWith(TRANSLATOR_OPENING);
+    if (!modelList && !translation) calls.push(call);
     if (phase === "confirm" && call.kind === "publish")
       confirmPublishTexts.push(text);
     request.signal.addEventListener("abort", () => {
