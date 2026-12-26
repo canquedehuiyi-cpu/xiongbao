@@ -661,6 +661,7 @@ const OURS = [
   "0017_standing_work_signed_in_with",
   "0018_board_cards_signed_in_with",
   "0019_invitations_and_consents",
+  "0021_directory_claims",
 ];
 const migrationFile = (tag: string) =>
   readFileSync(`server/drizzle/${tag}.sql`, "utf8");
