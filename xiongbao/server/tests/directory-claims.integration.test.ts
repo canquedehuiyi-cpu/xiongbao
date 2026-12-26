@@ -763,6 +763,30 @@ describe("whom the directory stopped is not forgotten", () => {
       expect(await arrive(who)).toEqual({ userId, error: null });
     });
 
+  test("and does not keep the directory from stopping somebody else, who has their id by mistake", async () => {
+    const one = await working();
+    const { app, scimId } = one;
+    const other = person("other");
+    const made = await app.directoryCreates(sent(other));
+    const mixedUp = { email: one.old.email, externalId: randomUUID() };
+    await app.directorySends(scimId, { ...mixedUp, active: true });
+    await app.directorySends(made.scimId, {
+      email: other.email,
+      externalId: one.old.id,
+      active: true,
+    });
+    await app.directorySends(scimId, { ...mixedUp, active: false });
+    const next = { ...one.old, id: randomUUID() };
+    expect(
+      (await app.directoryResends(scimId, { ...sent(next), active: true }))
+        .status,
+    ).toBe(409);
+    await asked(next);
+    await app.directorySetsActive(made.scimId, false);
+    expect(await bannedBy(other.email)).toBe("scim:directory");
+    expect(await bannedBy(one.old.email)).toBe("scim:directory");
+  });
+
   /** The same person as another connection has them, which this deployment had before. */
   const alsoGivenUp = async (scimId: string, active: boolean) => {
     const [entry] = await database
@@ -805,7 +829,23 @@ describe("whom the directory stopped is not forgotten", () => {
       email: person("unmapped").email,
     });
     await stopped.app.directorySetsActive(unmapped.scimId, false);
+    const addressed = person("addressed");
+    const under = await stopped.app.directoryCreates({
+      email: addressed.email,
+      externalId: addressed.email,
+    });
+    await stopped.app.directorySetsActive(under.scimId, false);
     const active = await working();
+    // Whom another connection stopped is out only when this one has them stopped too, and since when
+    // the later of the two said so.
+    await alsoGivenUp(active.scimId, false);
+    const twice = await working();
+    await twice.app.directorySetsActive(twice.scimId, false);
+    const before = await alsoGivenUp(twice.scimId, false);
+    await database
+      .update(scimUsers)
+      .set({ updatedAt: new Date(Date.now() - DAY) })
+      .where(eq(scimUsers.id, before));
     await database.delete(directoryStops);
     const migration = await Bun.file(
       new URL("../drizzle/0021_directory_claims.sql", import.meta.url),
@@ -815,7 +855,9 @@ describe("whom the directory stopped is not forgotten", () => {
     );
     expect(await stopsOf(stopped.userId)).toEqual([stopped.old.id]);
     expect(await stopsOf(unmapped.userId)).toEqual([""]);
+    expect(await stopsOf(under.userId)).toEqual([""]);
     expect(await stopsOf(active.userId)).toEqual([]);
+    expect(await stopsOf(twice.userId)).toEqual([twice.old.id]);
   });
 
   test("nor by a start, whatever another connection said of them", async () => {

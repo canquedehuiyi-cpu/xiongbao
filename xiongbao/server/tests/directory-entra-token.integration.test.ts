@@ -27,13 +27,13 @@ const keys = await generateKeyPair("RS256");
 const jwk = { ...(await exportJWK(keys.publicKey)), kid: "k", use: "sig" };
 
 /** A token to XiongBao's own API, as one of this company's apps gets for this person. */
-const apiToken = (claims: Record<string, unknown>) =>
+const apiToken = (claims: Record<string, unknown>, lasts = "1h") =>
   new SignJWT({ ...claims, scp: "access_as_user", azp: APP_ID })
     .setProtectedHeader({ alg: "RS256", kid: "k" })
     .setIssuer(entra.issuer)
     .setAudience("client")
     .setIssuedAt()
-    .setExpirationTime("1h")
+    .setExpirationTime(lasts)
     .sign(keys.privateKey);
 
 /**
@@ -127,8 +127,8 @@ function withTokens(signInProvider?: string) {
     app,
     signsIn: (who: Who) => app.social("microsoft", entra, claimsOf(who)),
     /** Whom a request with this person's token is taken for. */
-    async calls(who: Who) {
-      const token = await apiToken(claimsOf(who));
+    async calls(who: Who, lasts?: string) {
+      const token = await apiToken(claimsOf(who), lasts);
       const session = await tokens.sessionFrom(
         new Headers({ authorization: `Bearer ${token}` }),
       );
@@ -263,6 +263,25 @@ test("the one whose app has just called is who the system is called as", async (
   expect(await calls(old)).toBe(userId);
   expect(await reaches(userId, "api://crm/.default")).toBe(as(old));
 });
+
+for (const over of ["stopped", "lapsed"] as const)
+  test(`the other one's token is still good when that of the last to call is ${over}`, async () => {
+    const { app, userId, old, now, left, calls, reaches } = await withTwoIds();
+    await database
+      .update(accounts)
+      .set({ refreshToken: null })
+      .where(eq(accounts.userId, userId));
+    expect(await calls(now)).toBe(userId);
+    expect(await calls(old, "10m")).toBe(userId);
+    expect(await reaches(userId, "api://crm/.default")).toBe(as(old));
+    try {
+      if (over === "stopped") await app.directorySetsActive(left.scimId, false);
+      else setSystemTime(Date.now() + 15 * 60_000);
+      expect(await reaches(userId)).toBe(as(now));
+    } finally {
+      setSystemTime();
+    }
+  });
 
 test("a call waits for the one under way, also when the token that one was made with is about to lapse", async () => {
   const { signsIn, calls, reaches } = withTokens();

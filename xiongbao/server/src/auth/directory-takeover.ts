@@ -504,10 +504,11 @@ export function createDirectoryTakeover(options: {
       if (!externalId) continue;
       const holders = await holdersOf(externalId, addresses, database);
       for (const holder of new Set(holders.sort())) {
-        if (holder === userId) continue;
+        if (holder === userId || (await rowOf(holder, database))) continue;
         // Their row is kept until this is done, so that a change to another of their ids at this moment
         // waits, and is then judged by what this one has become. Judged side by side, neither sees the other.
-        // Everything that is asked of them below is asked after the wait, for the same reason.
+        // So whatever is asked of them is asked after the wait, an entry of their own once more. Asked only
+        // then, two people whose ids the directory has mixed up would each wait for the other, and one fail.
         await database.update({
           model: "user",
           where: [{ field: "id", value: holder }],

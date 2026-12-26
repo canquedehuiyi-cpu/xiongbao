@@ -446,6 +446,11 @@ describe("somebody the directory has twice, from before its sign-in was named", 
       const { arrive, userId } = await hadTwice(way, who, (app, scimId) =>
         app.directoryDeletes(scimId),
       );
+      // Its own word counts however far ahead the clock is that the database wrote it down by.
+      await database
+        .update(revokedAccess)
+        .set({ revokedAt: new Date(Date.now() + 3_600_000) })
+        .where(eq(revokedAccess.email, `alias-${who.email}`));
       expect(await arrive(who)).toEqual({
         userId: null,
         error: "directory_person_inactive",
@@ -696,6 +701,38 @@ describe("somebody the directory has twice, from before its sign-in was named", 
       expect(own.userId).toBe(userId);
       expect(await banAt(old.email)).toBeTruthy();
       expect((await arrive(now)).userId).toBeNull();
+    }
+  });
+
+  test("two people whose ids the directory has mixed up are both stopped at the same moment", async () => {
+    const app = deployment({ signInProvider: "okta", okta: true });
+    const has = async (who: Who) => {
+      const { userId } = await app.social("okta", okta, claimsOf(who));
+      const made = await app.directoryCreates({
+        email: who.email,
+        externalId: who.id,
+      });
+      expect(made.userId).toBe(userId ?? "");
+      return { ...who, ...made };
+    };
+    const both = [await has(person("one")), await has(person("two"))] as const;
+    const [one, two] = both;
+    // By way of an id nobody has: no two entries may carry the same one.
+    for (const [{ scimId, email }, externalId] of [
+      [one, randomUUID()],
+      [two, one.id],
+      [one, two.id],
+    ] as const)
+      await app.directorySends(scimId, { email, externalId, active: true });
+    for (let round = 0; round < 5; round++) {
+      await Promise.all(
+        both.map((one) => app.directorySetsActive(one.scimId, false)),
+      );
+      for (const one of both) {
+        expect(await banAt(one.email)).toBe("scim:directory");
+        expect(await sessionsOf(one.userId)).toEqual([]);
+      }
+      for (const one of both) await app.directorySetsActive(one.scimId, true);
     }
   });
 
