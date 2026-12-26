@@ -405,13 +405,26 @@ await perform(async () => {
   await fresh.waitForTimeout(2500);
   same("注册完直接到首页", new URL(fresh.url()).pathname, "/");
   await shot(fresh, "新人的首页");
-  same(
-    "首页有绑定熊宝账号的入口",
-    await fresh.getByRole("link", { name: "去绑定" }).count(),
-    1,
-  );
   await fresh.waitForTimeout(35_000);
   same("什么都没点，空着 35 秒，模型一次都没被问", asked.map(brief), []);
+  // #175 去掉了引导页和首页上的绑定入口，绑定熊宝账号改在「设置 › 熊宝账号」。
+  await fresh.goto(`${SITE}/settings#xiongbao-account`);
+  const binding = fresh.locator("#xiongbao-account");
+  await binding
+    .getByText("绑定熊宝账号", { exact: true })
+    .waitFor({ timeout: 20_000 });
+  same(
+    "设置里有绑定熊宝账号的入口",
+    [
+      await binding.getByText("绑定熊宝账号", { exact: true }).count(),
+      await binding.getByRole("button", { name: "绑定" }).count(),
+    ],
+    [1, 1],
+  );
+  await shot(fresh, "新人的绑定入口");
+  same("打开绑定入口，模型一次都没被问", asked.map(brief), []);
+  await fresh.goto(`${SITE}/`);
+  await fresh.waitForTimeout(1500);
   await send(fresh, "帮我写一句问候");
   await fresh.getByText("写好了。").first().waitFor({ timeout: 40_000 });
   same("没有配对任何电脑，第一件事有回答", asked.length > 0, true);

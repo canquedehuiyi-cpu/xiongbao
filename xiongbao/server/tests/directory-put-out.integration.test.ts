@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test";
+import { afterEach, describe, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { HANDOFF_KIND } from "../src/agents/handoff";
@@ -72,6 +72,7 @@ import { beforeEach, test } from "./support/platform-frame";
  */
 useDirectoryDeployments({ max: 8 });
 beforeEach(() => configureSignIn({ database }));
+afterEach(() => configureSignIn({}));
 
 type At = (userId: string) => Promise<unknown>;
 
