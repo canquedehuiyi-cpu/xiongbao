@@ -44,11 +44,30 @@ const ran = ({ id, bot }: World, count: number) =>
       from generate_series(1, ${count}) g`);
   });
 
+/**
+ * 造出来的几万条在用它的那项测试里删，算在它自己的时间里：留给 `tearDown`，机器忙的时候几秒删不完，收尾就超时。
+ * 有的卡指着审批和运行记录，先删卡。
+ */
+const cleared = (...worlds: World[]) =>
+  asPlatform(async () => {
+    for (const { id } of worlds)
+      for (const table of [
+        "tasks",
+        "approval_requests",
+        "routine_runs",
+        "routines",
+      ])
+        await database.execute(
+          sql`delete from ${sql.identifier(table)} where tenant_id = ${id}`,
+        );
+  });
+
 test("以前做完的活很多，别人的例行任务跑过很多次：恢复还是很快", async () => {
   const w = await world("mail");
   await finished(w, 2_000);
   await ran(w, 2_000);
-  await ran(await world("mail"), 50_000);
+  const other = await world("mail");
+  await ran(other, 50_000);
   await asPlatform(() =>
     database.execute(sql`
       insert into tasks (tenant_id, title, status, source, executor_agent_id, run_ref, tracked)
@@ -59,6 +78,7 @@ test("以前做完的活很多，别人的例行任务跑过很多次：恢复�
   await w.back();
   expect(performance.now() - at).toBeLessThan(2_000);
   expect((await w.cards()).map(({ status }) => status)).toContain("failed");
+  await cleared(w, other);
 }, 60_000);
 
 /** 停用期间外面送来的事一件记一行作废，以前作废的也一直留着：件数没有上限，恢复不能因为它们报错。 */
@@ -74,4 +94,5 @@ test("作废的记录攒了很多：照样恢复得回来，做过的动作照�
   await w.ban();
   await w.back();
   expect(await isAccessRevoked(database, w.id)).toBe(false);
+  await cleared(w);
 }, 60_000);

@@ -254,11 +254,11 @@ export function createWaitResumer(deps: {
       outcome = await inAccount();
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) stoppedAgain = error;
+      // Void: what waited is closed as that, and not told as a cut or a failure.
+      else if (await workVoided(answer.ownerUserId)) throw error;
       else if (error instanceof AccountCutError) cut = error.message;
       else {
-        // Void: what waited is closed as that, and not told as a failure.
-        if (!(await workVoided(answer.ownerUserId)))
-          gaveUp = deps.failedUnheard?.(error);
+        gaveUp = deps.failedUnheard?.(error);
         if (!gaveUp) throw error;
       }
     }
