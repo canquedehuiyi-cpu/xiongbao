@@ -19,11 +19,17 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { SCIMOptions } from "@better-auth/scim";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { enterpriseControls } from "../admin/controls";
 import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
-import { revokedAccess, sessions, userRoles, users } from "../db/schema";
+import {
+  revokedAccess,
+  scimSubjects,
+  sessions,
+  userRoles,
+  users,
+} from "../db/schema";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
 import { roleForEmail } from "./roles";
 
@@ -53,6 +59,8 @@ const directoryChange = new AsyncLocalStorage<{
   database: Statements;
   /** Settled when that transaction ends: whether the change stands. */
   committed: Promise<boolean>;
+  /** Whom it is about, and their address before it wrote that (`keepAddress`). */
+  before?: { userId: string; email: string }[];
 }>();
 
 /**
@@ -60,11 +68,11 @@ const directoryChange = new AsyncLocalStorage<{
  * can join the transaction it is called in. The plugin hands its hook an adapter that knows Better
  * Auth's own tables only, and any other connection still sees the person as they were before.
  *
- * One transaction at a time, because a directory changes many people at the same moment. The hooks ask
- * a second connection while the transaction holds one, so a pool's worth of them together would each
- * wait for a connection that none gives back, and the whole server with them. And whoever leaves hands
- * their shared groups to a member who still has access, which two people leaving together cannot see
- * of each other: the groups would go to somebody just deactivated.
+ * One transaction at a time, because a directory changes many people at the same moment. Creating
+ * somebody asks a second connection while the transaction holds one, so a pool's worth of them together
+ * would each wait for a connection that none gives back, and the whole server with them. And whoever
+ * leaves hands their shared groups to a member who still has access, which two people leaving together
+ * cannot see of each other: the groups would go to somebody just deactivated.
  */
 export function withDirectoryChanges(database: Database): Database {
   const open: Database["transaction"] = async (work, config) => {
@@ -94,6 +102,28 @@ export function withDirectoryChanges(database: Database): Database {
     get: (target, property) =>
       property === "transaction" ? transaction : Reflect.get(target, property),
   });
+}
+
+/**
+ * Keep the address of whoever the directory's change is about, just before Better Auth writes their row
+ * (`user.update.before`).
+ *
+ * This early because nothing in the transaction can read the old address afterwards, and asking another
+ * connection then can hang the server: a new address locks the person's row, whatever is being written
+ * for them waits for that with a connection in hand, and those may be all the connections there are.
+ *
+ * Better Auth does not say whom it is about to write. The plugin does: it marks the person as being
+ * changed (`scim_subjects`) first, so theirs is the row there from this very transaction. All that match
+ * are kept: transaction numbers start over after four billion, and an old row may carry this one's.
+ */
+export async function keepAddress(): Promise<void> {
+  const change = directoryChange.getStore();
+  if (!change) return;
+  change.before = await change.database
+    .select({ userId: users.id, email: users.email })
+    .from(scimSubjects)
+    .innerJoin(users, eq(users.id, scimSubjects.userId))
+    .where(sql`${scimSubjects}.xmin = pg_current_xact_id()::xid`);
 }
 
 async function personOf(database: Statements, userId: string) {
@@ -169,13 +199,9 @@ export async function reconcileDirectoryState(
   const normalized = normalize(email);
   const by = `${SCIM_REVOKED_BY_PREFIX}directory`;
 
-  if (change) {
-    // Outside the transaction they are still who they were; somebody it has just created is nobody.
-    const before = await personOf(deps.database, state.userId);
-    const previous = before ? normalize(before.email) : normalized;
-    if (previous !== normalized)
-      await carryRevocation(database, previous, normalized);
-  }
+  const before = change?.before?.find(({ userId }) => userId === person.id);
+  if (before && normalize(before.email) !== normalized)
+    await carryRevocation(database, normalize(before.email), normalized);
 
   if (!state.active) {
     const inserted = await database
@@ -186,16 +212,9 @@ export async function reconcileDirectoryState(
     setTimeout(() => {
       void runAsTenant(tenant, async () => {
         if (change && !(await change.committed)) return;
-        // Again, for a sign-in let through just before the deny-list row could be seen. A session being
-        // written holds on to its user row, so taking that row first waits for those on their way in.
-        await deps.database.transaction(async (transaction) => {
-          await transaction
-            .select({ id: users.id })
-            .from(users)
-            .where(eq(users.id, tenant))
-            .for("update");
-          await transaction.delete(sessions).where(eq(sessions.userId, tenant));
-        });
+        // Again, for a sign-in let through just before the deny-list row could be seen. One that is
+        // written only after this finds that row itself (`session.create.after`).
+        await deps.database.delete(sessions).where(eq(sessions.userId, tenant));
         await enterpriseControls()?.offboard(tenant, by);
         if (deps.auditStore && inserted.length > 0) {
           await recordPersonAuditEvent(deps.auditStore, tenant, {

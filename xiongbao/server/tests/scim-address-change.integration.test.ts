@@ -449,6 +449,50 @@ test("several people deactivated at the same moment do not run the pool dry", as
   for (const { who } of leaving) expect(await who.revoked()).toBe(true);
 });
 
+test("a rename does not wait for the sign-ins that are waiting for it", async () => {
+  // A new address locks the person's row, and every session being written for them waits for it with a
+  // connection in hand. There are more of them here than this pool has connections.
+  for (const name of ["busy-one", "busy-two", "busy-three"]) {
+    const who = await provision(name);
+    const arriving = Array.from({ length: 8 }, async (_, turn) => {
+      await Bun.sleep(turn * 1.5);
+      return who.signIn();
+    });
+
+    await who.patch({ email: address(`${name}-new`) });
+
+    expect(await Promise.all(arriving)).toEqual(Array(8).fill("in"));
+    expect(await who.email()).toBe(address(`${name}-new`));
+  }
+});
+
+test("no sign-in slips past a ban that is moving to a new address", async () => {
+  // Each asks for the address, then whether it is denied, and the change may land between the two.
+  const arriving = (who: Awaited<ReturnType<typeof provision>>) =>
+    Array.from({ length: 10 }, async (_, turn) => {
+      await Bun.sleep(turn * 1.5);
+      return who.signIn();
+    });
+  for (const name of ["slip-one", "slip-two", "slip-three", "slip-four"]) {
+    const leaving = await provision(name);
+    const removed = await provision(`${name}-removed`);
+    await asPlatform(() => people.revoke(removed.userId, admin));
+
+    const late = arriving(leaving);
+    await leaving.patch({ email: address(`${name}-new`), active: false });
+    await Promise.all(late);
+    const refused = arriving(removed);
+    await removed.patch({ email: address(`${name}-removed-new`) });
+
+    expect(await Promise.all(refused)).toEqual(Array(10).fill("refused"));
+    expect(await removed.sessions()).toEqual([]);
+    expect(
+      await eventually(() => trail(leaving.userId, "person.deprovisioned")),
+    ).toHaveLength(1);
+    expect(await leaving.sessions()).toEqual([]);
+  }
+});
+
 test("somebody provisioned as inactive is shut out until the directory activates them", async () => {
   const who = await provision("starts-inactive", false);
   expect(await who.revoked()).toBe(true);

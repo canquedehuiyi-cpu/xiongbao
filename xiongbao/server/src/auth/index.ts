@@ -28,6 +28,7 @@ import {
   users,
   verifications,
 } from "../db/schema";
+import { isAccessRevoked } from "../tenant/access";
 import { provisionTenant } from "../tenant/provisioning";
 import {
   carryDesktopSignIn,
@@ -48,7 +49,12 @@ import { markSession } from "../xiongbao-account/sign-in";
 import { DOMAIN_REFUSAL_MESSAGE, emailDomainAllowed } from "./email-domain";
 import { encryptSsoConfig } from "./encrypt-sso-config";
 import { applyConfiguredAdmin, isConfiguredAdmin, seedRole } from "./roles";
-import { recordProvisioned, scimOptions, withDirectoryChanges } from "./scim";
+import {
+  keepAddress,
+  recordProvisioned,
+  scimOptions,
+  withDirectoryChanges,
+} from "./scim";
 
 /** Answered when a provider sign-in would join an unverified password account with the same address. */
 export const LINK_REFUSAL_MESSAGE =
@@ -691,6 +697,7 @@ export function createAuth(
             }
           },
         },
+        update: { before: () => keepAddress() },
       },
       session: {
         create: {
@@ -760,6 +767,20 @@ export function createAuth(
             return { data: session };
           },
           after: async (session, context) => {
+            /*
+             * Asked again now that the row exists. Access taken away while this sign-in was on its way
+             * ends the sessions there are, and this one may not have been there yet. And by person, not
+             * by address: the company directory can change that in the same moment.
+             */
+            if (await isAccessRevoked(database, session.userId)) {
+              await database
+                .delete(sessions)
+                .where(eq(sessions.id, session.id));
+              throw new APIError("FORBIDDEN", {
+                message: `Your access to ${englishName()} has been removed.`,
+              });
+            }
+
             await stampSignIn(database, session.userId, session.createdAt);
             await markSession(
               database,
