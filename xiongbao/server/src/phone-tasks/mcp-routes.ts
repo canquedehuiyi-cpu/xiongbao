@@ -219,8 +219,15 @@ function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
     "acceptTerms",
     {
       description:
-        "记下本人同意了《用户协议》和《隐私政策》。只在本人看到这两份文本、亲手点了同意之后才调，不能替他同意。version 用 getQuota 或 createTask 答的那一版。",
-      inputSchema: { version: z.string().min(1).max(100) },
+        "记下本人同意了《用户协议》和《隐私政策》。只在本人看到这两份文本、亲手点了同意之后才调，不能替他同意。version 用 getQuota 或 createTask 答的那一版。consentRequestId 是手机服务端日志里这次请求的编号，agreedAt 是它那边记的同意时间，都可以不传，只用来对账；同意从这边收到时算起。",
+      inputSchema: {
+        version: z.string().min(1).max(100),
+        consentRequestId: z
+          .string()
+          .regex(/^[\x21-\x7e]{1,200}$/)
+          .optional(),
+        agreedAt: z.iso.datetime({ offset: true }).optional(),
+      },
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -228,7 +235,7 @@ function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
         openWorldHint: false,
       },
     },
-    async ({ version }) => {
+    async ({ version, consentRequestId, agreedAt }) => {
       if (!deps.legal || !legal)
         return {
           ...answer({
@@ -238,7 +245,10 @@ function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
         };
       if (deps.legal.refusalOf(version))
         return consentRefusal("consent_outdated", legal);
-      await deps.legal.accept(userId, "phone");
+      await deps.legal.accept(userId, "phone", {
+        requestId: consentRequestId,
+        agreedAt: agreedAt === undefined ? undefined : new Date(agreedAt),
+      });
       return answer({ accepted: true, version });
     },
   );

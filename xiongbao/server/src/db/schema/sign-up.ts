@@ -82,6 +82,12 @@ export const legalAcceptances = pgTable(
     acceptedAt: timestamp("accepted_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
+    /**
+     * What 熊宝接话's server says about the tap it reports: its own number for that request, and its own
+     * clock. Only for comparing the two logs. When somebody agreed is `accepted_at`, and never this.
+     */
+    reportedRequestId: text("reported_request_id"),
+    reportedAt: timestamp("reported_at", { withTimezone: true }),
   },
   (table) => [
     primaryKey({
@@ -91,6 +97,10 @@ export const legalAcceptances = pgTable(
     check(
       "legal_acceptances_via_check",
       sql`${table.acceptedVia} IN ('web', 'app', 'phone')`,
+    ),
+    check(
+      "legal_acceptances_reported_check",
+      sql`${table.acceptedVia} = 'phone' OR (${table.reportedRequestId} IS NULL AND ${table.reportedAt} IS NULL)`,
     ),
     check(
       "legal_acceptances_owner",

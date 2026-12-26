@@ -626,6 +626,8 @@ describe("agreeing to the published texts", () => {
         contentDigest: "d".repeat(64),
         acceptedVia: "web",
         acceptedAt: expect.any(Date),
+        reportedRequestId: null,
+        reportedAt: null,
       },
     ]);
   });

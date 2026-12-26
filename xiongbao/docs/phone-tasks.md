@@ -53,7 +53,7 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 | 工具 | 参数 | 答什么 |
 | --- | --- | --- |
 | `getQuota` | 无 | `enabled`（总开关）、`plan`、`today { used, limit, resetsAt }`、`month { used, limit }`、`consent`（还要本人同意的协议，不用就是 `null`，见「[先同意协议](#先同意协议)」） |
-| `acceptTerms` | `version` | `{ accepted: true, version }`。只在本人看过两份文本、亲手点了同意以后调 |
+| `acceptTerms` | `version`，可以加 `consentRequestId`、`agreedAt` | `{ accepted: true, version }`。只在本人看过两份文本、亲手点了同意以后调 |
 | `createTask` | `requestId`（UUID）、`kind`、`request`（最多 2000 字） | 任务，加 `reused` |
 | `getTask` | `taskId` | 任务，加 `request`、`result { format: "markdown", content }`、`sources [{ title, url }]` |
 | `listTasks` | `limit`（1 到 50，默认 20） | `tasks`，新的在前，不含正文 |
@@ -97,6 +97,9 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 
 1. `getQuota` 的 `consent` 不是 `null`，或者 `createTask` 答 `consent_required`，就给本人看一页：两份文本的链接、一个默认不勾的「我已阅读并同意」。
 2. 本人勾选并确认以后，用看到的那个 `version` 调 `acceptTerms`，再派任务。**不能替他同意，也不能预先勾好。** 不同意就不派，其他功能不受影响。
+   能带就带上 `consentRequestId`（手机服务端日志里这次请求的编号，最多 200 个字符，只用英文、数字和符号，不能有空格）和
+   `agreedAt`（它那边记的同意时间，ISO 8601，要写时区，例如 `2026-12-26T11:20:00+08:00`）。两样存进同意记录，只用来和它的日志对账，
+   **证明不了是本人点的**；什么时候同意的，以这边收到为准。不传照样算同意；格式不对会当成参数错误，不记同意。同一版再调一次不改原来的记录。
 3. 答 `consent_outdated` 时，用 `error.consent` 里新的一版重新给他看。
 
 同意以前，查进度、取结果、取消和删除照常能用。

@@ -19,11 +19,25 @@ export type LegalConsent = {
   refusalOf(version: unknown): string | undefined;
   /** Whether this person still has to agree to the version in force. */
   due(userId: string): Promise<boolean>;
-  accept(userId: string, via?: ConsentVia): Promise<void>;
+  /** The first time counts: agreeing to the same version again changes nothing. */
+  accept(
+    userId: string,
+    via?: ConsentVia,
+    reported?: ConsentReport,
+  ): Promise<void>;
 };
 
 /** Where they agreed: the web page, this product's own phone app, or 熊宝接话, whose server reports it. */
 export type ConsentVia = "web" | "app" | "phone";
+
+/**
+ * What 熊宝接话's server says about the tap it reports: its number for that request and its own time.
+ * For comparing the two logs, and proof of nothing: the time that counts is when it was recorded here.
+ */
+export type ConsentReport = {
+  requestId?: string | undefined;
+  agreedAt?: Date | undefined;
+};
 
 export const CONSENT_REQUIRED_MESSAGE =
   "请先阅读并同意《用户协议》和《隐私政策》。";
@@ -59,7 +73,7 @@ export function createLegalConsent(
       );
       return row === undefined;
     },
-    async accept(userId, via = "web") {
+    async accept(userId, via = "web", reported = {}) {
       await runAsTenant(userId, () =>
         database
           .insert(legalAcceptances)
@@ -68,6 +82,8 @@ export function createLegalConsent(
             version: published.version,
             contentDigest: published.contentDigest,
             acceptedVia: via,
+            reportedRequestId: reported.requestId ?? null,
+            reportedAt: reported.agreedAt ?? null,
           })
           .onConflictDoNothing(),
       );
