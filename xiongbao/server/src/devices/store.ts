@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
   type DeviceApp,
@@ -178,9 +178,20 @@ export type DeviceStore = {
       deviceId: string;
       name: string;
       platform: string | null;
+      /**
+       * A device app from before accounts were kept apart: it would hand the folders and apps the
+       * account before shared on that computer to this one. Refused with {@link MixesAccounts} when
+       * the computer has been another account's; the code stays unspent.
+       */
+      mixesAccounts?: boolean;
     },
     quota?: QuotaService,
-  ) => Promise<{ token: string; device: DeviceRecord } | null>;
+  ) => Promise<{
+    token: string;
+    device: DeviceRecord;
+    /** {@link accountName} of whoever the computer belongs to now. */
+    account: string | null;
+  } | null>;
   list: (tenantId: string) => Promise<DeviceRecord[]>;
   /**
    * Whose machine a live code would admit, without spending it.
@@ -311,6 +322,7 @@ export async function authenticateDeviceToken(
         id: registeredDevices.id,
         tenantId: registeredDevices.tenantId,
         deviceId: registeredDevices.deviceId,
+        pairedByUserId: registeredDevices.pairedByUserId,
         tokenHash: registeredDevices.tokenHash,
       })
       .from(registeredDevices),
@@ -322,9 +334,35 @@ export async function authenticateDeviceToken(
         id: hit.id,
         tenantId: hit.tenantId,
         deviceId: hit.deviceId,
+        account: accountName(hit.tenantId, hit.pairedByUserId),
         credentialVersion: hit.tokenHash,
       }
     : null;
+}
+
+/**
+ * What a computer is told about whose it is, so that it can keep one account's folders, apps and
+ * files from the next (`runner/src/accounts.ts`): the same for the same person in the same tenant,
+ * another for anybody else. A hash, because the computer only ever compares it. Null for a computer
+ * paired before it was recorded by whom: it is then told nothing, and shares nothing on a guess.
+ */
+export function accountName(
+  tenantId: string,
+  pairedByUserId: string | null,
+): string | null {
+  return pairedByUserId === null
+    ? null
+    : createHash("sha256")
+        .update(JSON.stringify([tenantId, pairedByUserId]))
+        .digest("base64url");
+}
+
+/** Whether an old device app was refused because the computer was another account's ({@link DeviceStore}). */
+export class MixesAccounts extends Error {
+  constructor() {
+    super("This computer was another account's, and its app would mix them.");
+    this.name = "MixesAccounts";
+  }
 }
 
 /** Who a token belongs to: the row, the machine, and the tenant that owns the scope. */
@@ -332,6 +370,8 @@ export type DeviceOwner = {
   id: string;
   tenantId: string;
   deviceId: string;
+  /** {@link accountName}: what the machine is told about whose it is. */
+  account: string | null;
   /** A fingerprint, never the token; changes when the device is re-paired. */
   credentialVersion: string;
 };
@@ -457,6 +497,22 @@ export function createDeviceStore(
               mintedByUserId: devicePairCodes.mintedByUserId,
             });
           if (!code) return null;
+          if (input.mixesAccounts) {
+            // Every code this computer ever spent is kept, with whose it was.
+            const [another] = await transaction
+              .select({ code: devicePairCodes.code })
+              .from(devicePairCodes)
+              .where(
+                and(
+                  eq(devicePairCodes.deviceId, input.deviceId),
+                  isNotNull(devicePairCodes.usedAt),
+                  sql`(${devicePairCodes.tenantId}, ${devicePairCodes.mintedByUserId}) is distinct from (${code.tenantId}, ${code.mintedByUserId})`,
+                ),
+              )
+              .limit(1);
+            // Rolls the claim back.
+            if (another) throw new MixesAccounts();
+          }
           // A refusal rolls the code claim back too. Re-pairing an existing id consumes no new seat.
           if (quota)
             await transaction.execute(
@@ -469,21 +525,31 @@ export function createDeviceStore(
             .where(eq(users.id, code.tenantId))
             .for("no key update");
           const before = await transaction
-            .select({ deviceId: registeredDevices.deviceId })
+            .select({
+              deviceId: registeredDevices.deviceId,
+              pairedByUserId: registeredDevices.pairedByUserId,
+            })
             .from(registeredDevices)
             .where(eq(registeredDevices.tenantId, code.tenantId));
-          if (!before.some((each) => each.deviceId === input.deviceId)) {
+          const listed = before.find(
+            (each) => each.deviceId === input.deviceId,
+          );
+          if (!listed)
             await quota?.assertCapacityWithin(
               transaction,
               code.tenantId,
               "devices",
             );
-            // Nothing asked of it before it was removed is carried out now that it is back.
+          // Nothing asked of it before it was removed is carried out now that it is back, nor what was
+          // asked of it while it was somebody else's.
+          const samePerson =
+            code.mintedByUserId !== null &&
+            listed?.pairedByUserId === code.mintedByUserId;
+          if (!samePerson)
             await dropWaiting(transaction, {
               tenantId: code.tenantId,
               deviceId: input.deviceId,
             });
-          }
           /*
            * Spent or expired codes are refused the same way and for the same reason: a code that reads
            * `expired` is a hint that the format was right, which is a hint nobody outside needs.
@@ -511,6 +577,9 @@ export function createDeviceStore(
                 // When it was paired: pairing it again is told from one that was there all along.
                 createdAt: new Date(),
                 updatedAt: new Date(),
+                // What somebody else shared there is not offered to this person, not even until the
+                // computer reports for the first time.
+                ...(samePerson ? {} : { roots: [], apps: [] }),
               },
             })
             .returning();
@@ -540,7 +609,14 @@ export function createDeviceStore(
         tenantId: claimed.device.tenantId,
         deviceId: claimed.device.deviceId,
       });
-      return { token: claimed.token, device: record(claimed.device) };
+      return {
+        token: claimed.token,
+        device: record(claimed.device),
+        account: accountName(
+          claimed.device.tenantId,
+          claimed.device.pairedByUserId,
+        ),
+      };
     },
 
     async list(tenantId) {

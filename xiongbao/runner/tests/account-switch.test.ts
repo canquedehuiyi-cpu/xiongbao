@@ -1,0 +1,556 @@
+/**
+ * One computer, one account after another: what the first one shared stays the first one's.
+ *
+ * The runner itself (`src/index.ts`, its own process, its own data directory) against a deployment of
+ * several accounts. What a person added while the computer was connected to their account, and what
+ * their coworkers wrote here, is never reported to, read by or removed for another account, and is
+ * there again, with nothing to confirm, when their account comes back.
+ */
+import { afterAll, afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fakeDeployment, type Result } from "./fixtures/fake-deployment";
+
+const RUNNER = resolve(import.meta.dir, "../src/index.ts");
+const scratch = mkdtempSync(join(tmpdir(), "account-switch-"));
+const cleanups: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+
+type Folder = { ref: string; name: string; path: string; mode?: string };
+type Reply = {
+  ok: boolean;
+  error?: string;
+  roots?: Folder[];
+  apps?: { ref: string; name: string }[];
+  root?: Folder;
+  held?: { folders: number; apps: number; files: boolean };
+};
+
+/** A computer with its own data directory, and two folders of the people who use it. */
+function computer(options?: { names?: boolean }) {
+  const base = mkdtempSync(join(scratch, "pc-"));
+  const data = join(base, "data");
+  const server = fakeDeployment(options);
+  cleanups.push(server.stop);
+  const folder = (name: string, text: string) => {
+    const path = join(base, name);
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, "note.txt"), text);
+    return path;
+  };
+  let running: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+  const spawn = (args: string[]) =>
+    Bun.spawn(["bun", RUNNER, "--data-dir", data, ...args], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  const stop = async () => {
+    const child = running;
+    running = undefined;
+    if (!child) return "";
+    child.kill();
+    await child.exited;
+    return (
+      (await new Response(child.stdout).text()) +
+      (await new Response(child.stderr).text())
+    );
+  };
+  cleanups.push(stop);
+  /** Starts the runner, with a code when it is to be paired, and waits until this person hears it. */
+  const start = async (person: string, code?: string) => {
+    await stop();
+    const heard = server.beats.length;
+    const child = spawn([
+      "--server",
+      server.url,
+      "--name",
+      "pc",
+      "--interval",
+      "5",
+      ...(code ? ["--pair", code] : []),
+    ]);
+    running = child;
+    const until = Date.now() + 15_000;
+    while (!server.beats.slice(heard).some((beat) => beat.person === person)) {
+      if (child.exitCode !== null || Date.now() > until)
+        throw new Error(`${person} never heard the computer: ${await stop()}`);
+      await Bun.sleep(25);
+    }
+  };
+  const command = async (...args: string[]): Promise<Reply> => {
+    const child = spawn(args);
+    await child.exited;
+    return JSON.parse(await new Response(child.stdout).text());
+  };
+  /** What this person's account was told last. */
+  const told = (person: string) => {
+    const beat = server.beats.findLast((one) => one.person === person);
+    return {
+      folders: beat?.roots.map((root) => root.name) ?? [],
+      apps: beat?.apps.map((app) => app.name) ?? [],
+    };
+  };
+  let asked = 0;
+  const ask = (
+    person: string,
+    action: string,
+    payload: unknown,
+    key = `ask-${++asked}`,
+  ): Promise<Result> => server.send(person, key, action, payload);
+  return {
+    data,
+    server,
+    spawn,
+    folder,
+    start,
+    stop,
+    command,
+    told,
+    ask,
+    pair: (person: string) => start(person, server.code(person)),
+    addFolder: async (name: string, path: string, mode = "read") => {
+      const reply = await command(
+        "--add-root",
+        `${name}=${path}`,
+        "--root-mode",
+        mode,
+      );
+      expect(reply.error).toBeUndefined();
+      return reply.root as Folder;
+    },
+    addApp: async (name: string) => {
+      const reply = await command(
+        "--add-app",
+        JSON.stringify({ kind: "http", name, url: "http://127.0.0.1:9/mcp" }),
+      );
+      expect(reply.error).toBeUndefined();
+    },
+    folders: async () =>
+      (await command("--list-roots")).roots?.map((root) => root.name),
+    apps: async () =>
+      (await command("--list-apps")).apps?.map((app) => app.name),
+  };
+}
+
+const NOTHING = { folders: [], apps: [] };
+
+/** 甲's computer: a folder to write in, an app, and a file a coworker of 甲's wrote. */
+async function jias(options?: { names?: boolean }) {
+  const pc = computer(options);
+  await pc.pair("jia");
+  const contracts = pc.folder("contracts", "甲的合同内容");
+  const shared = await pc.addFolder("合同", contracts, "write");
+  await pc.addApp("甲的邮箱");
+  expect(
+    await pc.ask(
+      "jia",
+      "files.write",
+      { path: "work.txt", contents: "甲的工作文件" },
+      "jia-wrote",
+    ),
+  ).toMatchObject({ ok: true });
+  expect(
+    await pc.ask("jia", "files.read", { path: "work.txt" }, "jia-read"),
+  ).toMatchObject({ ok: true });
+  return { ...pc, contracts, shared };
+}
+
+/** Everything below the data directory whose text holds `text`, so nothing of the kind was deleted. */
+function holds(directory: string, text: string): boolean {
+  return readdirSync(directory, { recursive: true, withFileTypes: true }).some(
+    (entry) =>
+      entry.isFile() &&
+      readFileSync(join(entry.parentPath, entry.name), "utf8").includes(text),
+  );
+}
+
+test("another account gets nothing the first one shared: not in the report, the window, by reference, or in the work folder", async () => {
+  const pc = await jias();
+  await pc.start("jia");
+  expect(pc.told("jia")).toEqual({ folders: ["合同"], apps: ["甲的邮箱"] });
+
+  await pc.pair("yi");
+  expect(pc.told("yi")).toEqual(NOTHING);
+  expect(await pc.folders()).toEqual([]);
+  expect(await pc.apps()).toEqual([]);
+
+  const root = pc.shared.ref;
+  const read = await pc.ask("yi", "files.read", { root, path: "note.txt" });
+  expect(read.ok).toBe(false);
+  expect(JSON.stringify(read)).not.toContain("甲的合同内容");
+  for (const [action, payload] of [
+    ["files.list", { root }],
+    ["files.write", { root, path: "yi.txt", contents: "乙", writable: true }],
+    ["exec", { root, command: "echo yi > yi.txt", writable: true }],
+  ] as const)
+    expect((await pc.ask("yi", action, payload)).ok, action).toBe(false);
+  // Not to be taken off by another account either.
+  expect((await pc.command("--remove-root", root)).ok).toBe(false);
+  expect(await pc.ask("yi", "roots.forget", { ref: root })).toMatchObject({
+    output: { removed: false },
+  });
+
+  expect(await pc.ask("yi", "files.list", {})).toMatchObject({
+    ok: true,
+    output: { entries: [] },
+  });
+  expect((await pc.ask("yi", "files.read", { path: "work.txt" })).ok).toBe(
+    false,
+  );
+
+  // Nothing was deleted, and nothing was changed in the folder itself.
+  expect(readdirSync(pc.contracts)).toEqual(["note.txt"]);
+  expect(readFileSync(join(pc.contracts, "note.txt"), "utf8")).toBe(
+    "甲的合同内容",
+  );
+  expect(holds(pc.data, "甲的工作文件")).toBe(true);
+}, 60_000);
+
+test("it stays that way after a restart, and going back needs nothing chosen again", async () => {
+  const pc = await jias();
+  await pc.pair("yi");
+  await pc.start("yi");
+  expect(pc.told("yi")).toEqual(NOTHING);
+  expect((await pc.ask("yi", "files.read", { path: "work.txt" })).ok).toBe(
+    false,
+  );
+  // The same names, chosen by 乙: they do not meet 甲's.
+  const own = await pc.addFolder("合同", pc.folder("yi", "乙的合同内容"));
+  await pc.addApp("甲的邮箱");
+  await pc.ask("yi", "files.write", { path: "work.txt", contents: "乙的" });
+  await pc.start("yi");
+  expect(pc.told("yi")).toEqual({ folders: ["合同"], apps: ["甲的邮箱"] });
+  expect(
+    await pc.ask("yi", "files.read", { root: own.ref, path: "note.txt" }),
+  ).toMatchObject({ output: { text: "乙的合同内容" } });
+
+  await pc.pair("jia");
+  expect(pc.told("jia")).toEqual({ folders: ["合同"], apps: ["甲的邮箱"] });
+  expect((await pc.command("--list-roots")).roots).toEqual([
+    expect.objectContaining({ ref: pc.shared.ref, path: pc.shared.path }),
+  ]);
+  expect(
+    await pc.ask("jia", "files.read", {
+      root: pc.shared.ref,
+      path: "note.txt",
+    }),
+  ).toMatchObject({ output: { text: "甲的合同内容" } });
+  expect(await pc.ask("jia", "files.read", { path: "work.txt" })).toMatchObject(
+    { output: { text: "甲的工作文件" } },
+  );
+  expect(
+    (await pc.ask("jia", "files.read", { root: own.ref, path: "note.txt" })).ok,
+  ).toBe(false);
+
+  await pc.pair("yi");
+  expect((await pc.command("--list-roots")).roots?.[0]?.ref).toBe(own.ref);
+  expect(await pc.ask("yi", "files.read", { path: "work.txt" })).toMatchObject({
+    output: { text: "乙的" },
+  });
+}, 90_000);
+
+test("the same account keeps everything when it connects again, also after it removed the computer", async () => {
+  const pc = await jias();
+  await pc.pair("jia");
+  expect(pc.told("jia")).toEqual({ folders: ["合同"], apps: ["甲的邮箱"] });
+  pc.server.remove("jia");
+  await pc.pair("jia");
+  expect(pc.told("jia")).toEqual({ folders: ["合同"], apps: ["甲的邮箱"] });
+  expect(
+    await pc.ask("jia", "files.read", {
+      root: pc.shared.ref,
+      path: "note.txt",
+    }),
+  ).toMatchObject({ ok: true });
+  expect(await pc.ask("jia", "files.read", { path: "work.txt" })).toMatchObject(
+    { output: { text: "甲的工作文件" } },
+  );
+}, 60_000);
+
+test("a runner that was left running for the first account stops when the computer moves to another", async () => {
+  const pc = await jias();
+  const second = pc.spawn([
+    ...["--server", pc.server.url, "--name", "pc", "--interval", "5"],
+    ...["--pair", pc.server.code("yi")],
+  ]);
+  cleanups.push(async () => {
+    second.kill();
+    await second.exited;
+  });
+  while (!pc.server.online("yi")) await Bun.sleep(25);
+  await pc.addFolder("乙的", pc.folder("yi", "乙的内容"));
+  const heard = pc.server.beats.length;
+  // It may not serve what now lies there, neither when asked nor in its next report.
+  void pc.ask("jia", "files.read", { path: "work.txt" }).catch(() => {});
+  while (pc.server.online("jia")) await Bun.sleep(25);
+  for (const beat of pc.server.beats.slice(heard))
+    if (beat.person === "jia") expect(beat.roots).toEqual([]);
+  expect(await pc.stop()).toContain("connected to another account meanwhile");
+  expect(await pc.folders()).toEqual(["乙的"]);
+}, 60_000);
+
+test("a code that is refused changes nothing", async () => {
+  const pc = await jias();
+  const before = await pc.command("--list-roots");
+  await expect(pc.start("yi", "WRONG123")).rejects.toThrow("该配对码无效");
+  expect(await pc.command("--list-roots")).toEqual(before);
+  await pc.start("jia");
+  expect(pc.told("jia")).toEqual({ folders: ["合同"], apps: ["甲的邮箱"] });
+}, 60_000);
+
+test("what was taken back stays taken back: a removed folder does not return with its account", async () => {
+  const pc = await jias();
+  expect((await pc.command("--remove-root", pc.shared.ref)).ok).toBe(true);
+  const read = () =>
+    pc.ask("jia", "files.read", { root: pc.shared.ref, path: "note.txt" });
+  expect((await read()).ok).toBe(false);
+  await pc.pair("yi");
+  await pc.pair("jia");
+  expect(pc.told("jia")).toEqual({ folders: [], apps: ["甲的邮箱"] });
+  expect((await read()).ok).toBe(false);
+}, 60_000);
+
+test("a removed computer answers nobody until it is connected again", async () => {
+  const pc = await jias();
+  await pc.stop();
+  pc.server.remove("jia");
+  const heard = pc.server.beats.length;
+  await expect(
+    Promise.race([
+      pc.start("jia"),
+      Bun.sleep(2_500).then(() => Promise.reject(new Error("still refused"))),
+    ]),
+  ).rejects.toThrow("still refused");
+  expect(pc.server.beats.length).toBe(heard);
+  await pc.stop();
+}, 60_000);
+
+test("an action one account asked for is neither answered to nor run for another, and not run twice when it returns", async () => {
+  const pc = await jias();
+  const count = join(pc.contracts, "ran.txt");
+  const slow = {
+    root: pc.shared.ref,
+    command: "echo ran >> ran.txt; sleep 30",
+    writable: true,
+  };
+  void pc.server.send("jia", "jia-slow", "exec", slow);
+  while (!existsSync(count)) await Bun.sleep(25);
+  // Cut off while it runs, as switching accounts does.
+  await pc.pair("yi");
+
+  // The very same requests, from the other account: no answer of 甲's, and nothing done.
+  const replay = await pc.ask(
+    "yi",
+    "files.read",
+    { path: "work.txt" },
+    "jia-read",
+  );
+  expect(replay.ok).toBe(false);
+  expect(JSON.stringify(replay)).not.toContain("甲的工作文件");
+  expect((await pc.ask("yi", "exec", slow, "jia-slow")).ok).toBe(false);
+
+  await pc.pair("jia");
+  expect(await pc.ask("jia", "exec", slow, "jia-slow")).toMatchObject({
+    ok: false,
+    outcomeUnknown: true,
+  });
+  expect(readFileSync(count, "utf8")).toBe("ran\n");
+  // What had finished is still answered from the record.
+  expect(
+    await pc.ask("jia", "files.read", { path: "work.txt" }, "jia-read"),
+  ).toMatchObject({ output: { text: "甲的工作文件" } });
+}, 90_000);
+
+// --- a computer that comes from the version before ---
+
+/** The data directory as the version before leaves it: one list for whoever is connected. */
+function left(
+  pc: ReturnType<typeof computer>,
+  options: {
+    person: string;
+    folders: { name: string; path: string; at: Date }[];
+  },
+) {
+  mkdirSync(join(pc.data, "runner-workspace"), { recursive: true });
+  const journal = new Database(
+    join(pc.data, "runner-state.json.actions.sqlite"),
+    { create: true },
+  );
+  journal.exec(
+    "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS actions (scope TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT, PRIMARY KEY(scope, key));",
+  );
+  journal.close();
+  writeFileSync(
+    join(pc.data, "runner-roots.json"),
+    JSON.stringify({
+      roots: options.folders.map(({ name, path, at }, index) => ({
+        ref: `fld_${String(index).padStart(22, "A")}`,
+        name,
+        path,
+        addedAt: at.toISOString(),
+      })),
+    }),
+  );
+  writeFileSync(
+    join(pc.data, "runner-apps.json"),
+    JSON.stringify({
+      apps: [
+        {
+          ref: `app_${"A".repeat(22)}`,
+          name: "以前的邮箱",
+          kind: "http",
+          url: "http://127.0.0.1:9/mcp",
+          enabled: true,
+        },
+      ],
+    }),
+  );
+  writeFileSync(join(pc.data, "runner-workspace", "work.txt"), "以前的文件");
+}
+
+/** Pairs as the version before did: the same file, written over in place. */
+async function pairedBefore(pc: ReturnType<typeof computer>, person: string) {
+  const file = join(pc.data, "runner-state.json");
+  mkdirSync(pc.data, { recursive: true });
+  const answer = await fetch(`${pc.server.url}/api/runner/register`, {
+    method: "POST",
+    body: JSON.stringify({ code: pc.server.code(person), deviceId: "old-pc" }),
+  });
+  const { token } = (await answer.json()) as { token: string };
+  writeFileSync(
+    file,
+    JSON.stringify({ deviceId: "old-pc", token, server: pc.server.url }),
+  );
+}
+
+test("updating the app keeps what a computer that was only ever connected once has shared", async () => {
+  const pc = computer();
+  await pairedBefore(pc, "jia");
+  left(pc, {
+    person: "jia",
+    folders: [
+      { name: "旧合同", path: pc.folder("old", "旧合同内容"), at: new Date() },
+    ],
+  });
+  await pc.start("jia");
+  expect(pc.told("jia")).toEqual({
+    folders: ["旧合同"],
+    apps: ["以前的邮箱"],
+  });
+  expect(await pc.ask("jia", "files.read", { path: "work.txt" })).toMatchObject(
+    { output: { text: "以前的文件" } },
+  );
+  expect((await pc.command("--list-roots")).held).toBeUndefined();
+
+  await pc.pair("yi");
+  expect(pc.told("yi")).toEqual(NOTHING);
+  expect((await pc.ask("yi", "files.read", { path: "work.txt" })).ok).toBe(
+    false,
+  );
+  await pc.pair("jia");
+  expect(pc.told("jia").folders).toEqual(["旧合同"]);
+}, 90_000);
+
+test("updating a computer that was moved between accounts before: only what was added since is given to anybody", async () => {
+  const pc = computer();
+  await pairedBefore(pc, "jia");
+  const started = Date.now();
+  await Bun.sleep(1_300);
+  await pairedBefore(pc, "yi");
+  left(pc, {
+    person: "yi",
+    folders: [
+      {
+        name: "甲留下的",
+        path: pc.folder("jia-old", "甲的旧内容"),
+        at: new Date(started),
+      },
+      {
+        name: "乙加的",
+        path: pc.folder("yi-old", "乙的旧内容"),
+        at: new Date(Date.now() + 1),
+      },
+    ],
+  });
+  // Asked before the runner has run, as the window may.
+  const listed = await pc.command("--list-roots");
+  expect(listed.roots?.map((root) => root.name)).toEqual(["乙加的"]);
+  expect(listed.held).toEqual({ folders: 1, apps: 1, files: true });
+  await pc.start("yi");
+  expect(pc.told("yi")).toEqual({ folders: ["乙加的"], apps: [] });
+  expect((await pc.ask("yi", "files.read", { path: "work.txt" })).ok).toBe(
+    false,
+  );
+  // Nobody is guessed to be the owner: 甲 chooses again too. And nothing was deleted.
+  await pc.pair("jia");
+  expect(pc.told("jia")).toEqual(NOTHING);
+  expect(holds(pc.data, "以前的文件")).toBe(true);
+  expect(holds(pc.data, "甲留下的")).toBe(true);
+  expect(existsSync(join(pc.data, "..", "jia-old", "note.txt"))).toBe(true);
+}, 90_000);
+
+test("going back to the version before, connecting it to another account there, and updating again gives that account nothing", async () => {
+  const pc = await jias();
+  await pc.stop();
+  // The version before knows nothing of accounts: it only writes the new token over the old one.
+  await Bun.sleep(1_300);
+  await pairedBefore(pc, "yi");
+  await pc.start("yi");
+  expect(pc.told("yi")).toEqual(NOTHING);
+  expect(await pc.apps()).toEqual([]);
+  expect((await pc.ask("yi", "files.read", { path: "work.txt" })).ok).toBe(
+    false,
+  );
+}, 60_000);
+
+test("a computer whose token is gone gives what it holds to nobody new", async () => {
+  const pc = await jias();
+  await pc.stop();
+  rmSync(join(pc.data, "runner-state.json"));
+  expect(await pc.folders()).toEqual([]);
+  expect(
+    (await pc.command("--add-root", `乙=${pc.folder("yi", "乙")}`)).ok,
+  ).toBe(false);
+  await pc.pair("yi");
+  expect(pc.told("yi")).toEqual(NOTHING);
+  await pc.pair("jia");
+  expect(pc.told("jia").folders).toEqual(["合同"]);
+}, 60_000);
+
+test("a server that does not say whose computer it is: every pairing starts empty, and the next one after it was updated does not", async () => {
+  const pc = await jias({ names: false });
+  await pc.pair("jia");
+  expect(pc.told("jia")).toEqual(NOTHING);
+  await pc.addFolder("再加一次", pc.contracts);
+  pc.server.learnsNames();
+  // Told on the next connection, without pairing.
+  await pc.start("jia");
+  expect(pc.told("jia").folders).toEqual(["再加一次"]);
+  await pc.pair("yi");
+  expect(pc.told("yi")).toEqual(NOTHING);
+  await pc.pair("jia");
+  expect(pc.told("jia").folders).toEqual(["再加一次"]);
+}, 90_000);
+
+test("a folder added before any account was ever connected goes to the first one, and only to that one", async () => {
+  const pc = computer();
+  await pc.addFolder("先加的", pc.folder("first", "先加的内容"));
+  await pc.pair("jia");
+  expect(pc.told("jia").folders).toEqual(["先加的"]);
+  await pc.pair("yi");
+  expect(pc.told("yi")).toEqual(NOTHING);
+}, 60_000);

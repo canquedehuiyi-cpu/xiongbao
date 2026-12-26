@@ -142,6 +142,17 @@ export function validateHttp(form) {
 
 /** @typedef {(command: string, args?: Record<string, unknown>) => Promise<unknown>} Invoke */
 /** @typedef {{ ref: string, name: string, kind: string, enabled: boolean, command?: string, args?: string[], env?: Record<string, string>, url?: string }} AppRow */
+/** @typedef {{ apps: AppRow[], held?: import("./folders.js").Held | null }} AppListing */
+
+/**
+ * The same for apps as `describeHeldFolders`: from before, and nobody can tell whose they were.
+ *
+ * @param {import("./folders.js").Held | null | undefined} held
+ */
+export const describeHeldApps = (held) =>
+  held?.apps
+    ? `以前在这台电脑上添加过 ${held.apps} 个本机应用，没有记下是哪个账号添加的，所以现在都没有给员工用。要用请重新添加。`
+    : "";
 
 /**
  * Add an app: check the form, then hand it to the shell. Resolves to the apps after the change, or
@@ -149,18 +160,16 @@ export function validateHttp(form) {
  *
  * @param {{ kind: "stdio", name: string, command: string, args: string, env: string, cwd: string } | { kind: "http", name: string, url: string }} form
  * @param {Invoke} invoke
- * @returns {Promise<{ apps: AppRow[] } | { error: string }>}
+ * @returns {Promise<AppListing | { error: string }>}
  */
 export async function addApp(form, invoke) {
   const checked =
     form.kind === "stdio" ? validateStdio(form) : validateHttp(form);
   if (!checked.ok) return { error: checked.error };
   try {
-    return {
-      apps: /** @type {AppRow[]} */ (
-        await invoke("add_app", { definition: checked.value })
-      ),
-    };
+    return /** @type {AppListing} */ (
+      await invoke("add_app", { definition: checked.value })
+    );
   } catch (error) {
     return { error: String(error) };
   }
@@ -172,9 +181,7 @@ export async function addApp(form, invoke) {
  */
 export async function removeApp(target, invoke) {
   try {
-    return {
-      apps: /** @type {AppRow[]} */ (await invoke("remove_app", { target })),
-    };
+    return /** @type {AppListing} */ (await invoke("remove_app", { target }));
   } catch (error) {
     return { error: String(error) };
   }
@@ -187,11 +194,9 @@ export async function removeApp(target, invoke) {
  */
 export async function setAppEnabled(target, enabled, invoke) {
   try {
-    return {
-      apps: /** @type {AppRow[]} */ (
-        await invoke("set_app_enabled", { target, enabled })
-      ),
-    };
+    return /** @type {AppListing} */ (
+      await invoke("set_app_enabled", { target, enabled })
+    );
   } catch (error) {
     return { error: String(error) };
   }

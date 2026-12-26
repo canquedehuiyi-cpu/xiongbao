@@ -8,7 +8,7 @@ import type { DispatchTarget } from "./channel";
 import { DeviceOfflineError } from "./channel";
 import type { DeviceQueue } from "./queue";
 import { QUEUE_ATTENTION_THRESHOLD } from "./queue";
-import type { DeviceStore } from "./store";
+import { type DeviceStore, MixesAccounts } from "./store";
 
 type Ctx = { Variables: AppVariables };
 
@@ -300,6 +300,8 @@ type RegisterBody = {
   deviceId?: unknown;
   name?: unknown;
   platform?: unknown;
+  /** Said by a runner that keeps what one account shared from the next (`runner/src/accounts.ts`). */
+  keepsAccountsApart?: unknown;
 };
 
 /**
@@ -350,10 +352,20 @@ export function createRunnerRoutes(
             typeof body?.platform === "string"
               ? body.platform.trim().slice(0, 60)
               : null,
+          mixesAccounts: body?.keepsAccountsApart !== true,
         },
         quota,
       );
     } catch (thrown) {
+      // Shown in the device app as it stands, like the one below.
+      if (thrown instanceof MixesAccounts)
+        return context.json(
+          {
+            error:
+              "这台电脑以前连接过另一个账号，而这个版本的设备端会把那个账号的文件夹和本机应用一起带过来，所以没有连接。请先更新设备端，再连接一次。",
+          },
+          409,
+        );
       // This sentence is what the desktop client shows, so it is in Chinese and says what to do.
       if (thrown instanceof QuotaExceeded)
         return context.json(
@@ -369,7 +381,15 @@ export function createRunnerRoutes(
       return context.json({ error: "该配对码无效或已过期。" }, 403);
     }
     // The token is returned once and never again: the store keeps only its hash.
-    return context.json({ token: claimed.token, device: claimed.device }, 201);
+    return context.json(
+      {
+        token: claimed.token,
+        device: claimed.device,
+        // Whose computer it is now: another account's folders and files stay out of its reach.
+        ...(claimed.account ? { account: claimed.account } : {}),
+      },
+      201,
+    );
   });
 
   /*

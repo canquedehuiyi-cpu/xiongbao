@@ -1,6 +1,7 @@
 import {
   addApp,
   describeApps,
+  describeHeldApps,
   removeApp,
   setAppEnabled,
   testApp,
@@ -17,6 +18,7 @@ import { describeCandidates, toggleCandidate } from "./discover.js";
 import {
   addFolder,
   describeFolders,
+  describeHeldFolders,
   removeFolder,
   WRITE_WARNING,
 } from "./folders.js";
@@ -79,8 +81,10 @@ function render(view) {
       void refreshConnect(entering || connectDone);
     }
   }
+  // Another account may have been connected since the lists were read.
+  if (screen === "status" && shown !== "status") readShared();
   shown = screen;
-  // The folders are this computer's, offered once it is paired to somebody's 分身.
+  // The folders are the connected account's, offered once this computer is paired to it.
   $("folders").hidden = screen !== "status";
   $("apps").hidden = screen !== "status";
   $("desktop").hidden = screen !== "status";
@@ -410,9 +414,43 @@ $("form").addEventListener("submit", async (event) => {
   await refresh();
 });
 
+/** What nobody can be shown to have added is said above the list it is missing from. */
+function sayHeld(id, text) {
+  $(id).textContent = text;
+  $(id).hidden = !text;
+}
+
+/**
+ * The connected account's folders and apps, read again each time the window comes to show them. What
+ * the lists and forms held goes first: it may be another account's.
+ */
+function readShared() {
+  for (const id of ["folder-list", "app-list", "discover-list"])
+    $(id).replaceChildren();
+  for (const id of [
+    "folder-empty",
+    "folder-error",
+    "app-empty",
+    "app-error",
+    "app-status",
+  ])
+    $(id).textContent = "";
+  sayHeld("folder-held", "");
+  sayHeld("app-held", "");
+  $("folder-form").reset();
+  renderWriteWarning();
+  $("app-form").reset();
+  renderAppKind();
+  lastDiscovered = undefined;
+  void refreshFolders();
+  void refreshApps();
+  void refreshDiscovered();
+}
+
 /** The folder list, drawn from what the runner printed. Text only: a path is never markup. */
-function renderFolders(roots) {
+function renderFolders({ roots, held }) {
   const described = describeFolders(roots);
+  sayHeld("folder-held", describeHeldFolders(held));
   const list = $("folder-list");
   list.replaceChildren(
     ...described.items.map((item) => {
@@ -435,7 +473,7 @@ function renderFolders(roots) {
       remove.addEventListener("click", async () => {
         const result = await removeFolder(item.ref, invoke);
         if ("error" in result) $("folder-error").textContent = result.error;
-        else renderFolders(result.roots);
+        else renderFolders(result);
       });
       row.append(label, remove);
       return row;
@@ -480,7 +518,7 @@ $("folder-form").addEventListener("submit", async (event) => {
   // Back to read only after each add, so the next folder is not made writable by accident.
   $("folder-write").checked = false;
   renderWriteWarning();
-  renderFolders(result.roots);
+  renderFolders(result);
 });
 
 /** The tray's 「添加本地文件夹…」 opens the window here (main.rs `show_folders`). */
@@ -493,8 +531,9 @@ window.showFolders = async () => {
 };
 
 /** The app list, drawn from what the runner printed (env values already masked). Text only. */
-function renderApps(apps) {
+function renderApps({ apps, held }) {
   const described = describeApps(apps);
+  sayHeld("app-held", describeHeldApps(held));
   $("app-list").replaceChildren(
     ...described.items.map((item) => {
       const row = document.createElement("li");
@@ -526,7 +565,7 @@ function renderApps(apps) {
         if ("error" in result) $("app-status").textContent = result.error;
         else if ("apps" in result) {
           $("app-status").textContent = "";
-          renderApps(result.apps);
+          renderApps(result);
         } else $("app-status").textContent = result.message;
       };
       actions.append(
@@ -675,7 +714,7 @@ $("app-form").addEventListener("submit", async (event) => {
   ]) {
     $(id).value = "";
   }
-  renderApps(result.apps);
+  renderApps(result);
 });
 
 $("forget").addEventListener("click", () => {
@@ -727,10 +766,4 @@ $("restart").addEventListener("click", async () => {
 });
 
 await refresh();
-await refreshFolders();
-await refreshApps();
-// --- app discovery (sub-project 3) ---
-// Not awaited: a slow scan must not hold up the status polling below.
-refreshDiscovered();
-// --- end app discovery ---
 setInterval(refresh, 1000);

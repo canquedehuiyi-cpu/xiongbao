@@ -166,6 +166,7 @@ test("a computer paired before can be connected again when the workspace page as
 
 test("changing the server says what is lost, and nothing about a device record there never was", () => {
   expect(forgetWarning(true)).toContain("「设置 › 电脑与设备」里手动移除");
+  expect(forgetWarning(true)).toContain("不会给别的账号用");
   expect(forgetWarning(false)).not.toContain("设备");
 });
 
@@ -201,7 +202,10 @@ test("changing the server asks the shell to forget the pairing and reports a ref
 });
 
 test("a refused code says that the connection there was has stopped too, and offers the way back", () => {
-  const failed = { state: "failed", message: "配对失败：该配对码无效或已过期。" };
+  const failed = {
+    state: "failed",
+    message: "配对失败：该配对码无效或已过期。",
+  };
   expect(stoppedByCode({ paired: true, state: failed }, true)).toBe(true);
   // One that never had a connection lost none; and the button says it on the status page.
   expect(stoppedByCode({ paired: false, state: failed }, true)).toBe(false);

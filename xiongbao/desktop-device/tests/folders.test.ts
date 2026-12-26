@@ -7,6 +7,7 @@ import { expect, test } from "bun:test";
 import {
   addFolder,
   describeFolders,
+  describeHeldFolders,
   isAbsolutePath,
   modeFor,
   modeLabel,
@@ -72,7 +73,7 @@ test("adding hands the checked form to add_root and returns the folders after it
   ];
   const invoke = async (command: string, args?: Record<string, unknown>) => {
     sent.push([command, args]);
-    return roots;
+    return { roots };
   };
   expect(
     await addFolder({ name: " 工作资料", path: "/Users/me/工作资料 " }, invoke),
@@ -130,7 +131,7 @@ test("a folder is read only unless the write box is ticked, and then it is sent 
   const sent: Array<[string, unknown]> = [];
   const invoke = async (command: string, args?: Record<string, unknown>) => {
     sent.push([command, args]);
-    return [];
+    return { roots: [] };
   };
   await addFolder(
     { name: "后端", path: "/Users/me/code/backend", write: true },
@@ -156,7 +157,7 @@ test("removing names the folder by its reference", async () => {
     "fld_AAAAAAAAAAAAAAAAAAAAAA",
     async (command, args) => {
       sent.push([command, args]);
-      return [];
+      return { roots: [] };
     },
   );
   expect(result).toEqual({ roots: [] });
@@ -218,4 +219,17 @@ test("the list says which folders are read only and which are writable", () => {
     { name: "周报", mode: "只读", writable: false },
     { name: "后端", mode: "可写", writable: true },
   ]);
+});
+
+test("folders nobody can be shown to have added are counted, never named, and said to be all there", () => {
+  for (const none of [undefined, null, { folders: 0, apps: 2, files: false }])
+    expect(describeHeldFolders(none)).toBe("");
+  const said = describeHeldFolders({ folders: 3, apps: 1, files: true });
+  expect(said).toContain("添加过 3 个文件夹");
+  expect(said).toContain("重新添加");
+  expect(said).toContain("工作文件");
+  expect(said).toContain("文件都没有删除");
+  expect(
+    describeHeldFolders({ folders: 1, apps: 0, files: false }),
+  ).not.toContain("工作文件");
 });

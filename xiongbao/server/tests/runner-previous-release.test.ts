@@ -12,7 +12,7 @@ import {
   runnerMessage,
   runnerOpen,
 } from "../src/devices/socket";
-import { createDeviceStore } from "../src/devices/store";
+import { accountName, createDeviceStore } from "../src/devices/store";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -59,10 +59,11 @@ const result = (id: string) =>
 
 /**
  * What a v0.2.15 runner reads from the server, by frame type, and the fields it reads from each
- * (its `handleFrame` and `dispatch.ts`). `welcome` it receives and passes over, as it always has.
+ * (its `handleFrame` and `dispatch.ts`). `welcome` it receives and passes over, as it always has, so
+ * whose computer it is (`account`) says nothing to it.
  */
 const READ_BY_V0215: Record<string, readonly string[]> = {
-  welcome: [],
+  welcome: ["account"],
   ack: [],
   error: ["error"],
   action: ["id", "key", "action", "payload"],
@@ -133,6 +134,7 @@ async function connectPreviousRunner(deviceId: string) {
         tenantId: found.tenantId,
         deviceId: found.deviceId,
         id: found.id,
+        account: found.account,
         credentialVersion: found.credentialVersion,
       },
     },
@@ -150,7 +152,9 @@ test("v0.2.15 runner frames are accepted by the v0.2.16 server", async () => {
   const deviceId = `${tenant}-front-desk`;
   const { socket, sent, channel, target } =
     await connectPreviousRunner(deviceId);
-  expect(parsed(sent)).toEqual([{ type: "welcome" }]);
+  expect(parsed(sent)).toEqual([
+    { type: "welcome", account: accountName(tenant, tenant) },
+  ]);
 
   // The beat is acknowledged, and what it reports is kept.
   const stops: unknown[] = [];

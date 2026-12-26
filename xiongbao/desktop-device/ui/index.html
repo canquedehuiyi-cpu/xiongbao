@@ -551,6 +551,8 @@
       <section id="folders" hidden>
         <h2>本地文件夹</h2>
         <p>添加到这里的文件夹，你的分身可以只读查看：能列出和读取其中的文件，不能修改、删除，也不能在里面运行命令。文件夹默认只读；只有在这里勾选「允许员工修改此文件夹中的文件」，并且项目在熊宝里也设为可写时，项目里的员工才能修改它。服务器只知道你起的名称，不知道文件夹在这台电脑上的位置。添加后，在熊宝的分身「信息来源」或项目里选择它。</p>
+        <p class="hint">这里只有这台电脑现在连接的账号添加的文件夹，别的账号用不了。换了账号，要由新账号的人重新选择文件夹。</p>
+        <p id="folder-held" class="hint" data-tone="wait" hidden></p>
         <ul id="folder-list"></ul>
         <p id="folder-empty" class="hint"></p>
         <form id="folder-form">
@@ -572,7 +574,8 @@
 
       <section id="apps" hidden>
         <h2>本机应用（MCP）</h2>
-        <p>这里填的命令和密钥只保存在这台电脑上；服务器只知道名称。</p>
+        <p>这里填的命令和密钥只保存在这台电脑上；服务器只知道名称。应用只给这台电脑现在连接的账号用，换了账号要重新添加。</p>
+        <p id="app-held" class="hint" data-tone="wait" hidden></p>
         <p class="hint" data-tone="wait">添加 MCP 等于把它能访问的内容交给你的员工：请只添加你信任、并且愿意让员工使用的程序。</p>
         <!-- app discovery (sub-project 3) -->
         <h3>发现的应用</h3>

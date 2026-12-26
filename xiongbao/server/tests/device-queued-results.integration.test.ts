@@ -135,7 +135,9 @@ function gatewayFor(
       name: "unused",
       isolation: "per-person",
       locate: async () => {
-        throw new Error("A paired machine is never located through the provider.");
+        throw new Error(
+          "A paired machine is never located through the provider.",
+        );
       },
       status: async (seat) => ({ botId: seat.botId, state: "ready" }),
       list: async () => [],
@@ -353,9 +355,10 @@ test("an outcome the machine never confirmed is reported as unknown, and the dev
   expect(said).toHaveLength(1);
   expect(String(said[0]?.content)).toContain("没有收到确认结果");
   expect(String(said[0]?.content)).toContain("暂停");
-  expect((await queue.receipt(target, (await noticeOf(target))[0]?.key ?? ""))?.state).toBe(
-    "unknown",
-  );
+  expect(
+    (await queue.receipt(target, (await noticeOf(target))[0]?.key ?? ""))
+      ?.state,
+  ).toBe("unknown");
 });
 
 test("a refused action and a non-command action read as what they are", () => {
@@ -389,7 +392,11 @@ test("a refused action and a non-command action read as what they are", () => {
     origin,
     receipt: {
       state: "completed",
-      output: { exitCode: 0, stdout: `${"x".repeat(5000)}\`\`\`end`, stderr: "" },
+      output: {
+        exitCode: 0,
+        stdout: `${"x".repeat(5000)}\`\`\`end`,
+        stderr: "",
+      },
     },
   });
   expect(long).toContain("（已截断）");
@@ -444,7 +451,7 @@ test("a removed computer never carries out what waited for it, and the conversat
   const said = notices(await messagesOf(asked.tenant, asked.threadId));
   expect(said).toHaveLength(1);
   expect(String(said[0]?.content)).toContain("echo kept");
-  expect(String(said[0]?.content)).toContain("电脑就被移除了");
+  expect(String(said[0]?.content)).toContain("电脑就被移除或换了账号");
   expect(String(said[0]?.content)).toContain("没有执行");
 
   // Asked for in the same moment, and so written down after the removal: nothing on this server did
@@ -459,6 +466,60 @@ test("a removed computer never carries out what waited for it, and the conversat
   expect(back.frames.filter((frame) => frame.type === "action")).toEqual([]);
   expect(await queue.pending(target)).toBe(0);
   // Nothing about it is uncertain, so the computer takes new work.
+  expect(await queue.uncertain(target)).toBe(0);
+});
+
+test("a computer that became somebody else's never carries out what the one before asked of it", async () => {
+  const asked = await conversation("handed-on");
+  const target = { tenantId: asked.tenant, deviceId: "shared-laptop" };
+  await runAsTenant(asked.tenant, () =>
+    database.insert(users).values({
+      id: asked.tenant,
+      email: `${asked.tenant}@example.test`,
+      name: "Owner",
+    }),
+  );
+  const { channel, results } = deployment();
+  const announced: Promise<number>[] = [];
+  const store = createDeviceStore(database, {
+    onRevoked: (revoked) => {
+      channel.revoke(revoked);
+      announced.push(results.announce(revoked));
+    },
+  });
+  const pairedBy = async (person: string) => {
+    const { code } = await store.mintPairCode(asked.tenant, person);
+    const paired = await store.redeemPairCode({
+      code,
+      deviceId: target.deviceId,
+      name: "共用电脑",
+      platform: "win32",
+    });
+    if (!paired) throw new Error("The computer was not paired.");
+  };
+
+  await pairedBy("person-a");
+  await runCommand(gatewayFor(channel, target), asked, "echo for-a");
+  expect(await queue.pending(target)).toBe(1);
+
+  await pairedBy("person-b");
+  expect(await queue.pending(target)).toBe(0);
+  await Promise.all(announced);
+  const said = notices(await messagesOf(asked.tenant, asked.threadId));
+  expect(said).toHaveLength(1);
+  expect(String(said[0]?.content)).toContain("没有执行");
+
+  const now = machine(channel, target, { ok: true, output: {} });
+  now.attach();
+  await channel.flush(target);
+  await settle(100);
+  expect(now.frames.filter((frame) => frame.type === "action")).toEqual([]);
+
+  // Nor when the first one is back: it was given up, and said so.
+  await pairedBy("person-a");
+  await channel.flush(target);
+  await settle(100);
+  expect(now.frames.filter((frame) => frame.type === "action")).toEqual([]);
   expect(await queue.uncertain(target)).toBe(0);
 });
 
@@ -485,7 +546,9 @@ test("another tenant never sees the result, and a conversation that is not the a
     const rows = await noticeOf(target);
     return (
       rows.length === 2 &&
-      rows.every((row) => ["posted", "skipped"].includes(String(row.notice?.state)))
+      rows.every((row) =>
+        ["posted", "skipped"].includes(String(row.notice?.state)),
+      )
     );
   });
   const rows = await noticeOf(target);
@@ -493,7 +556,9 @@ test("another tenant never sees the result, and a conversation that is not the a
     "posted",
     "skipped",
   ]);
-  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(1);
+  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(
+    1,
+  );
 
   // The other tenant: its own conversation is untouched, and the owner's reads as nothing at all.
   expect(notices(await messagesOf(other.tenant, other.threadId))).toEqual([]);
@@ -541,6 +606,8 @@ test("a conversation that is mid-run is not interrupted: the result waits and is
       notices(await messagesOf(asked.tenant, asked.threadId)).length === 1,
   );
   await settle(100);
-  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(1);
+  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(
+    1,
+  );
   expect((await noticeOf(target))[0]?.notice?.state).toBe("posted");
 });
