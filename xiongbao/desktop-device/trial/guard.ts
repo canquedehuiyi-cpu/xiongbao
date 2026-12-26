@@ -34,6 +34,9 @@ const LEFT_OUT = "这是试用版，没有这一项";
 export const NO_ACTION = `${LEFT_OUT}：在这台电脑上，员工只能查看和修改试用版工作文件夹、以及用户自己添加的文件夹里的文件，不能运行命令、操作桌面、打开浏览器或使用本机应用。`;
 /** A search in files' text runs `rg` or `grep`, whichever program of that name the computer finds. */
 export const NO_SEARCH = `${LEFT_OUT}：试用版不能搜索文件里的文字。可以按文件名查找，再打开文件看。`;
+/** In the runner's own words for a folder that was taken away, or that is another account's. */
+export const NO_FOLDER =
+  "This machine has no folder by that reference. It may have been removed on the machine.";
 export const NO_APPS = `${LEFT_OUT}：试用版不使用本机应用。`;
 export const NO_AGENT = `${LEFT_OUT}：试用版不在这台电脑上启动外部智能体。`;
 export const NO_SCREEN = `${LEFT_OUT}：试用版不在这台电脑上打开浏览器。`;
@@ -255,9 +258,11 @@ export function rootRefusal(
   protectedFolders: readonly string[] = accountFolders(),
 ): string | null {
   const { root, path } = (payload ?? {}) as { root?: unknown; path?: unknown };
+  // The trial's own workspace.
+  if (root === undefined || root === null) return null;
   const folder = typeof root === "string" ? folderOf(root) : undefined;
-  // The trial's own workspace, or a folder the runner says it does not have.
-  if (folder === undefined) return null;
+  // Not left to the runner: a folder it knows and this does not would go unlooked at.
+  if (folder === undefined) return NO_FOLDER;
   const now = folderToAdd(folder, home, protectedFolders);
   if ("refusal" in now) return now.refusal;
   // The runner would make text of anything else, and look somewhere this did not.
