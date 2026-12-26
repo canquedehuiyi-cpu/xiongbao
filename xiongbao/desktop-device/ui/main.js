@@ -22,6 +22,7 @@ import {
   removeFolder,
   WRITE_WARNING,
 } from "./folders.js";
+import { createLook } from "./look.js";
 import {
   describeState,
   forgetServer,
@@ -42,6 +43,8 @@ import { describeUpdate, updateNow } from "./update.js";
 
 const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
+/** For the folders and apps, which are the connected account's. */
+const shared = createLook(invoke);
 
 let submitting = false;
 /** The workspace page's 「连接这台电脑」 brought this window up (main.rs `show_connect`). */
@@ -425,6 +428,9 @@ function sayHeld(id, text) {
  * the lists and forms held goes first: it may be another account's.
  */
 function readShared() {
+  shared.afresh();
+  // A scan whose answer never arrives holds nothing up.
+  scansInFlight = 0;
   for (const id of ["folder-list", "app-list", "discover-list"])
     $(id).replaceChildren();
   for (const id of [
@@ -471,7 +477,7 @@ function renderFolders({ roots, held }) {
       remove.textContent = "移除";
       remove.setAttribute("aria-label", item.remove);
       remove.addEventListener("click", async () => {
-        const result = await removeFolder(item.ref, invoke);
+        const result = await removeFolder(item.ref, shared.ask);
         if ("error" in result) $("folder-error").textContent = result.error;
         else renderFolders(result);
       });
@@ -484,7 +490,7 @@ function renderFolders({ roots, held }) {
 
 async function refreshFolders() {
   try {
-    renderFolders(await invoke("list_roots"));
+    renderFolders(await shared.ask("list_roots"));
   } catch (error) {
     $("folder-error").textContent = String(error);
   }
@@ -507,7 +513,7 @@ $("folder-form").addEventListener("submit", async (event) => {
       path: $("folder-path").value,
       write: $("folder-write").checked,
     },
-    invoke,
+    shared.ask,
   );
   if ("error" in result) {
     $("folder-error").textContent = result.error;
@@ -571,15 +577,15 @@ function renderApps({ apps, held }) {
       actions.append(
         button("测试连接", `测试 ${item.name}`, async () => {
           $("app-status").textContent = "正在测试，请稍候…";
-          show(await testApp(item.ref, invoke));
+          show(await testApp(item.ref, shared.ask));
         }),
         button(item.toggle, `${item.toggle} ${item.name}`, async () => {
-          show(await setAppEnabled(item.ref, !item.enabled, invoke));
+          show(await setAppEnabled(item.ref, !item.enabled, shared.ask));
         }),
         button(
           "删除",
           item.remove,
-          async () => show(await removeApp(item.ref, invoke)),
+          async () => show(await removeApp(item.ref, shared.ask)),
           true,
         ),
       );
@@ -592,7 +598,7 @@ function renderApps({ apps, held }) {
 
 async function refreshApps() {
   try {
-    renderApps(await invoke("list_apps"));
+    renderApps(await shared.ask("list_apps"));
   } catch (error) {
     $("app-error").textContent = String(error);
   }
@@ -632,7 +638,7 @@ function renderDiscovered(reply) {
         $("discover-status").textContent = box.checked
           ? "正在启用并测试，请稍候…"
           : "";
-        const result = await toggleCandidate(item, box.checked, invoke);
+        const result = await toggleCandidate(item, box.checked, shared.ask);
         $("discover-status").textContent =
           "error" in result ? result.error : result.message;
         // What the runner now says is the truth: redraw both lists from it.
@@ -655,7 +661,7 @@ async function refreshDiscovered(keepStatus) {
   scansInFlight += 1;
   $("discover-refresh").disabled = true;
   try {
-    const reply = await invoke("discover_apps");
+    const reply = await shared.ask("discover_apps");
     // A newer scan has been started since: its answer is the one to show.
     if (mine === scanSeq) {
       lastDiscovered = reply;
@@ -695,7 +701,7 @@ $("app-form").addEventListener("submit", async (event) => {
           cwd: $("app-cwd").value,
         }
       : { kind: "http", name: $("app-name").value, url: $("app-url").value },
-    invoke,
+    shared.ask,
   );
   // The keys are write-only: gone from the field whether or not the add worked.
   $("app-env").value = "";

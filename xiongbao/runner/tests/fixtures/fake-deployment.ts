@@ -18,8 +18,11 @@ export type Result = {
 };
 
 export function fakeDeployment(
-  /** `names: false` is a server from before it said whose computer it is. */
-  options: { names?: boolean } = {},
+  /**
+   * `names: false` is a server from before it said whose computer it is. `accepted` runs when a code
+   * was spent and the computer has not heard so yet.
+   */
+  options: { names?: boolean; accepted?: () => void } = {},
 ) {
   let names = options.names ?? true;
   let minted = 0;
@@ -54,6 +57,7 @@ export function fakeDeployment(
         minted += 1;
         const token = `obot_dev_${person}_${minted}`;
         owners.set(token, person);
+        options.accepted?.();
         return Response.json({ token, ...account(person) }, { status: 201 });
       }
       const token = url.searchParams.get("token") ?? "";

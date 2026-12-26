@@ -523,6 +523,59 @@ test("a computer that became somebody else's never carries out what the one befo
   expect(await queue.uncertain(target)).toBe(0);
 });
 
+test("a computer that was another tenant's for a while does not carry out, when it is back, what waited meanwhile", async () => {
+  const asked = await conversation("back-again");
+  const other = await conversation("in-between");
+  const target = { tenantId: asked.tenant, deviceId: "lent-laptop" };
+  await runAsTenant("platform", () =>
+    database.insert(users).values(
+      [asked.tenant, other.tenant].map((id) => ({
+        id,
+        email: `${id}@example.test`,
+        name: "Owner",
+      })),
+    ),
+  );
+  const { channel, results } = deployment();
+  const announced: Promise<number>[] = [];
+  const store = createDeviceStore(database, {
+    onRevoked: (revoked) => {
+      channel.revoke(revoked);
+      announced.push(results.announce(revoked));
+    },
+  });
+  const pairedBy = async (person: string) => {
+    const { code } = await store.mintPairCode(person, person);
+    const paired = await store.redeemPairCode({
+      code,
+      deviceId: target.deviceId,
+      name: "借出去的电脑",
+      platform: "win32",
+    });
+    if (!paired) throw new Error("The computer was not paired.");
+  };
+
+  await pairedBy(asked.tenant);
+  await runCommand(gatewayFor(channel, target), asked, "echo before");
+  // The same person pairs it again, with nobody in between: what waits goes on waiting.
+  await pairedBy(asked.tenant);
+  expect(await queue.pending(target)).toBe(1);
+
+  await pairedBy(other.tenant);
+  await pairedBy(asked.tenant);
+  expect(await queue.pending(target)).toBe(0);
+  await Promise.all(announced);
+  const said = notices(await messagesOf(asked.tenant, asked.threadId));
+  expect(said).toHaveLength(1);
+  expect(String(said[0]?.content)).toContain("换了账号");
+
+  const now = machine(channel, target, { ok: true, output: {} });
+  now.attach();
+  await channel.flush(target);
+  await settle(100);
+  expect(now.frames.filter((frame) => frame.type === "action")).toEqual([]);
+});
+
 test("another tenant never sees the result, and a conversation that is not the asker's is never written", async () => {
   const asked = await conversation("owner");
   const other = await conversation("other");

@@ -40,7 +40,7 @@ type Reply = {
 };
 
 /** A computer with its own data directory, and two folders of the people who use it. */
-function computer(options?: { names?: boolean }) {
+function computer(options?: Parameters<typeof fakeDeployment>[0]) {
   const base = mkdtempSync(join(scratch, "pc-"));
   const data = join(base, "data");
   const server = fakeDeployment(options);
@@ -148,8 +148,28 @@ function computer(options?: { names?: boolean }) {
 
 const NOTHING = { folders: [], apps: [] };
 
+/** Makes what the connected account has impossible to put away, as an open file does on Windows. */
+function inTheWay(pc: { data: string }) {
+  const { id } = JSON.parse(
+    readFileSync(join(pc.data, "runner-account.json"), "utf8"),
+  );
+  const box = join(pc.data, "runner-accounts", id);
+  rmSync(box, { recursive: true, force: true });
+  writeFileSync(box, "");
+  return () => rmSync(box);
+}
+
+/** Waits for `condition`, and says what never happened when it does not. */
+async function until(what: string, condition: () => unknown, ms = 15_000) {
+  const end = Date.now() + ms;
+  while (!condition()) {
+    if (Date.now() > end) throw new Error(`never: ${what}`);
+    await Bun.sleep(25);
+  }
+}
+
 /** 甲's computer: a folder to write in, an app, and a file a coworker of 甲's wrote. */
-async function jias(options?: { names?: boolean }) {
+async function jias(options?: Parameters<typeof fakeDeployment>[0]) {
   const pc = computer(options);
   await pc.pair("jia");
   const contracts = pc.folder("contracts", "甲的合同内容");
@@ -303,6 +323,84 @@ test("a runner that was left running for the first account stops when the comput
   expect(await pc.folders()).toEqual(["乙的"]);
 }, 60_000);
 
+test("what a command left running does not work on in the next account's folder", async () => {
+  if (process.platform === "win32") return; // The device app's job object ends it there.
+  const pc = await jias();
+  const late = join(pc.data, "runner-workspace", "late.txt");
+  const command =
+    "nohup sh -c 'while :; do echo 甲 >> \"$HOME/late.txt\"; sleep 0.1; done' >/dev/null 2>&1 &";
+  expect(await pc.ask("jia", "exec", { command })).toMatchObject({ ok: true });
+  await until("it runs on its own", () => existsSync(late));
+  await pc.pair("yi");
+  await Bun.sleep(1_000);
+  expect(existsSync(late)).toBe(false);
+  expect(await pc.ask("yi", "files.list", {})).toMatchObject({
+    output: { entries: [] },
+  });
+}, 60_000);
+
+test("a runner left running for an account whose computer was removed ends too, with what it was running", async () => {
+  const pc = await jias();
+  const ran = join(pc.data, "runner-workspace", "late.txt");
+  const answer = pc
+    .ask("jia", "exec", {
+      command: 'while :; do echo 甲 >> "$HOME/late.txt"; sleep 0.1; done',
+    })
+    .then(() => "answered");
+  await until("the command runs", () => existsSync(ran));
+  // Nothing reaches this runner any more: it hears no frame and sends no beat.
+  pc.server.remove("jia");
+  await until("the computer is gone", () => !pc.server.online("jia"));
+  const second = pc.spawn([
+    ...["--server", pc.server.url, "--name", "pc", "--interval", "5"],
+    ...["--pair", pc.server.code("yi")],
+  ]);
+  cleanups.push(async () => {
+    second.kill();
+    await second.exited;
+  });
+  await until("乙 is connected", () => pc.server.online("yi"));
+  await Bun.sleep(3_000);
+  rmSync(ran, { force: true });
+  await Bun.sleep(1_000);
+  expect(existsSync(ran)).toBe(false);
+  expect(await Promise.race([answer, "nobody was told"])).toBe(
+    "nobody was told",
+  );
+  expect(await pc.stop()).toContain("connected to another account meanwhile");
+}, 60_000);
+
+test("files in use: the code is not spent, and the same one works once they are closed", async () => {
+  const pc = await jias();
+  await pc.stop();
+  const closed = inTheWay(pc);
+  const asked = pc.server.registered.length;
+  const code = pc.server.code("yi");
+  await expect(pc.start("yi", code)).rejects.toThrow("所以没有更换");
+  expect(pc.server.registered).toHaveLength(asked);
+  await pc.start("jia");
+  expect(pc.told("jia").folders).toEqual(["合同"]);
+  closed();
+  await pc.start("yi", code);
+  expect(pc.told("yi")).toEqual(NOTHING);
+}, 60_000);
+
+test("files opened between asking and moving: it says the code is spent, and nothing is given or lost", async () => {
+  let open: (() => void) | undefined;
+  const pc = await jias({ accepted: () => open?.() });
+  let closed = () => {};
+  open = () => {
+    closed = inTheWay(pc);
+  };
+  await expect(pc.pair("yi")).rejects.toThrow("新的配对码");
+  open = undefined;
+  await pc.start("jia");
+  expect(pc.told("jia").folders).toEqual(["合同"]);
+  closed();
+  await pc.pair("yi");
+  expect(pc.told("yi")).toEqual(NOTHING);
+}, 60_000);
+
 test("a code that is refused changes nothing", async () => {
   const pc = await jias();
   const before = await pc.command("--list-roots");
@@ -380,10 +478,7 @@ test("an action one account asked for is neither answered to nor run for another
 /** The data directory as the version before leaves it: one list for whoever is connected. */
 function left(
   pc: ReturnType<typeof computer>,
-  options: {
-    person: string;
-    folders: { name: string; path: string; at: Date }[];
-  },
+  folders: { name: string; path: string }[],
 ) {
   mkdirSync(join(pc.data, "runner-workspace"), { recursive: true });
   const journal = new Database(
@@ -397,11 +492,11 @@ function left(
   writeFileSync(
     join(pc.data, "runner-roots.json"),
     JSON.stringify({
-      roots: options.folders.map(({ name, path, at }, index) => ({
+      roots: folders.map(({ name, path }, index) => ({
         ref: `fld_${String(index).padStart(22, "A")}`,
         name,
         path,
-        addedAt: at.toISOString(),
+        addedAt: new Date().toISOString(),
       })),
     }),
   );
@@ -440,12 +535,8 @@ async function pairedBefore(pc: ReturnType<typeof computer>, person: string) {
 test("updating the app keeps what a computer that was only ever connected once has shared", async () => {
   const pc = computer();
   await pairedBefore(pc, "jia");
-  left(pc, {
-    person: "jia",
-    folders: [
-      { name: "旧合同", path: pc.folder("old", "旧合同内容"), at: new Date() },
-    ],
-  });
+  await Bun.sleep(1_100);
+  left(pc, [{ name: "旧合同", path: pc.folder("old", "旧合同内容") }]);
   await pc.start("jia");
   expect(pc.told("jia")).toEqual({
     folders: ["旧合同"],
@@ -465,36 +556,39 @@ test("updating the app keeps what a computer that was only ever connected once h
   expect(pc.told("jia").folders).toEqual(["旧合同"]);
 }, 90_000);
 
-test("updating a computer that was moved between accounts before: only what was added since is given to anybody", async () => {
+test("updating a computer that was moved between accounts before: nobody is given anything, and it says how much there was", async () => {
   const pc = computer();
   await pairedBefore(pc, "jia");
-  const started = Date.now();
   await Bun.sleep(1_300);
   await pairedBefore(pc, "yi");
-  left(pc, {
-    person: "yi",
-    folders: [
-      {
-        name: "甲留下的",
-        path: pc.folder("jia-old", "甲的旧内容"),
-        at: new Date(started),
-      },
-      {
-        name: "乙加的",
-        path: pc.folder("yi-old", "乙的旧内容"),
-        at: new Date(Date.now() + 1),
-      },
-    ],
-  });
+  await Bun.sleep(1_100);
+  left(pc, [
+    { name: "甲留下的", path: pc.folder("jia-old", "甲的旧内容") },
+    { name: "乙加的", path: pc.folder("yi-old", "乙的旧内容") },
+  ]);
+  const held = { folders: 2, apps: 1, files: true };
   // Asked before the runner has run, as the window may.
-  const listed = await pc.command("--list-roots");
-  expect(listed.roots?.map((root) => root.name)).toEqual(["乙加的"]);
-  expect(listed.held).toEqual({ folders: 1, apps: 1, files: true });
+  expect(await pc.command("--list-roots")).toEqual({
+    ok: true,
+    roots: [],
+    held,
+  });
   await pc.start("yi");
-  expect(pc.told("yi")).toEqual({ folders: ["乙加的"], apps: [] });
+  expect(pc.told("yi")).toEqual(NOTHING);
   expect((await pc.ask("yi", "files.read", { path: "work.txt" })).ok).toBe(
     false,
   );
+  // 乙 chooses again, and is reminded of what is still to choose by every answer.
+  const again = await pc.addFolder("乙加的", pc.folder("yi-old", "乙的旧内容"));
+  const apps = { folders: 0, apps: 1, files: false };
+  for (const args of [
+    ["--list-roots"],
+    ["--remove-root", again.ref],
+    ["--list-apps"],
+  ])
+    expect((await pc.command(...args)).held, args[0]).toEqual(apps);
+  await pc.addApp("乙的邮箱");
+  expect((await pc.command("--disable-app", "乙的邮箱")).held).toBeUndefined();
   // Nobody is guessed to be the owner: 甲 chooses again too. And nothing was deleted.
   await pc.pair("jia");
   expect(pc.told("jia")).toEqual(NOTHING);
@@ -502,6 +596,22 @@ test("updating a computer that was moved between accounts before: only what was 
   expect(holds(pc.data, "甲留下的")).toBe(true);
   expect(existsSync(join(pc.data, "..", "jia-old", "note.txt"))).toBe(true);
 }, 90_000);
+
+test("a start that finds files in use goes on by itself once they are closed", async () => {
+  const pc = await jias();
+  const token = join(pc.data, "runner-state.json");
+  const jia = readFileSync(token, "utf8");
+  await pc.pair("yi");
+  await pc.stop();
+  // The computer went off when 乙's things were out and the token was still 甲's.
+  writeFileSync(token, jia);
+  const closed = inTheWay(pc);
+  const started = pc.start("jia");
+  await Bun.sleep(3_000);
+  closed();
+  await started;
+  expect(pc.told("jia").folders).toEqual(["合同"]);
+}, 60_000);
 
 test("going back to the version before, connecting it to another account there, and updating again gives that account nothing", async () => {
   const pc = await jias();
@@ -521,7 +631,12 @@ test("a computer whose token is gone gives what it holds to nobody new", async (
   const pc = await jias();
   await pc.stop();
   rmSync(join(pc.data, "runner-state.json"));
-  expect(await pc.folders()).toEqual([]);
+  // Told, rather than shown an empty list: the token may only be kept elsewhere (`--state`).
+  for (const args of [["--list-roots"], ["--list-apps"]]) {
+    const reply = await pc.command(...args);
+    expect(reply.ok, args[0]).toBe(false);
+    expect(reply.error, args[0]).toContain("--state");
+  }
   expect(
     (await pc.command("--add-root", `乙=${pc.folder("yi", "乙")}`)).ok,
   ).toBe(false);

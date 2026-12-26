@@ -170,7 +170,13 @@ async function pairedMachine(person: string) {
     createRunnerRoutes(devices),
     "POST",
     "/register",
-    { code: minted.body.code, deviceId, name: "笔记本", platform: "darwin" },
+    {
+      code: minted.body.code,
+      deviceId,
+      name: "笔记本",
+      platform: "darwin",
+      keepsAccountsApart: true,
+    },
   );
   const owner = await devices.deviceForToken(claimed.body.token);
   if (!owner) throw new Error("The machine did not pair.");

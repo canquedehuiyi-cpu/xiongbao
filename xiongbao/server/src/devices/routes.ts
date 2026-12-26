@@ -8,7 +8,7 @@ import type { DispatchTarget } from "./channel";
 import { DeviceOfflineError } from "./channel";
 import type { DeviceQueue } from "./queue";
 import { QUEUE_ATTENTION_THRESHOLD } from "./queue";
-import { type DeviceStore, MixesAccounts } from "./store";
+import type { DeviceStore } from "./store";
 
 type Ctx = { Variables: AppVariables };
 
@@ -335,6 +335,20 @@ export function createRunnerRoutes(
       return context.json({ error: "配对码、设备 ID 和名称均为必填项。" }, 400);
     }
     /*
+     * A device app from before accounts were kept apart gives the folders and apps one account shared to
+     * whichever is connected next. Whether this computer ever was another account's cannot be told from
+     * here (it may have been on another server), so none of those is connected any more. One that is
+     * connected already goes on as before. Shown in the device app as it stands; the code is not spent.
+     */
+    if (body?.keepsAccountsApart !== true)
+      return context.json(
+        {
+          error:
+            "这个版本的设备端分不开不同账号的文件夹和本机应用，所以没有连接。请先更新设备端，再连接一次。",
+        },
+        409,
+      );
+    /*
      * Read the ceiling before the code is spent, and say 402 rather than 403.
      *
      * The two refusals are different pieces of advice: "that code is no good" sends a person to look
@@ -352,20 +366,10 @@ export function createRunnerRoutes(
             typeof body?.platform === "string"
               ? body.platform.trim().slice(0, 60)
               : null,
-          mixesAccounts: body?.keepsAccountsApart !== true,
         },
         quota,
       );
     } catch (thrown) {
-      // Shown in the device app as it stands, like the one below.
-      if (thrown instanceof MixesAccounts)
-        return context.json(
-          {
-            error:
-              "这台电脑以前连接过另一个账号，而这个版本的设备端会把那个账号的文件夹和本机应用一起带过来，所以没有连接。请先更新设备端，再连接一次。",
-          },
-          409,
-        );
       // This sentence is what the desktop client shows, so it is in Chinese and says what to do.
       if (thrown instanceof QuotaExceeded)
         return context.json(

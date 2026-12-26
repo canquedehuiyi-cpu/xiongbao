@@ -99,7 +99,7 @@ export function describeHeldFolders(held) {
   }
   if (held?.files) {
     said.push(
-      "以前员工在这台电脑上留下的工作文件也另外收好了，在设备端的数据目录里。",
+      "以前员工在这台电脑上留下的工作文件和浏览器登录状态也另外收好了，在设备端的数据目录里。",
     );
   }
   return said.length ? `${said.join("")}文件都没有删除。` : "";

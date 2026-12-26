@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, desc, eq, gt, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
   type DeviceApp,
@@ -178,12 +178,6 @@ export type DeviceStore = {
       deviceId: string;
       name: string;
       platform: string | null;
-      /**
-       * A device app from before accounts were kept apart: it would hand the folders and apps the
-       * account before shared on that computer to this one. Refused with {@link MixesAccounts} when
-       * the computer has been another account's; the code stays unspent.
-       */
-      mixesAccounts?: boolean;
     },
     quota?: QuotaService,
   ) => Promise<{
@@ -357,14 +351,6 @@ export function accountName(
         .digest("base64url");
 }
 
-/** Whether an old device app was refused because the computer was another account's ({@link DeviceStore}). */
-export class MixesAccounts extends Error {
-  constructor() {
-    super("This computer was another account's, and its app would mix them.");
-    this.name = "MixesAccounts";
-  }
-}
-
 /** Who a token belongs to: the row, the machine, and the tenant that owns the scope. */
 export type DeviceOwner = {
   id: string;
@@ -497,22 +483,6 @@ export function createDeviceStore(
               mintedByUserId: devicePairCodes.mintedByUserId,
             });
           if (!code) return null;
-          if (input.mixesAccounts) {
-            // Every code this computer ever spent is kept, with whose it was.
-            const [another] = await transaction
-              .select({ code: devicePairCodes.code })
-              .from(devicePairCodes)
-              .where(
-                and(
-                  eq(devicePairCodes.deviceId, input.deviceId),
-                  isNotNull(devicePairCodes.usedAt),
-                  sql`(${devicePairCodes.tenantId}, ${devicePairCodes.mintedByUserId}) is distinct from (${code.tenantId}, ${code.mintedByUserId})`,
-                ),
-              )
-              .limit(1);
-            // Rolls the claim back.
-            if (another) throw new MixesAccounts();
-          }
           // A refusal rolls the code claim back too. Re-pairing an existing id consumes no new seat.
           if (quota)
             await transaction.execute(
@@ -528,6 +498,7 @@ export function createDeviceStore(
             .select({
               deviceId: registeredDevices.deviceId,
               pairedByUserId: registeredDevices.pairedByUserId,
+              pairedAt: registeredDevices.createdAt,
             })
             .from(registeredDevices)
             .where(eq(registeredDevices.tenantId, code.tenantId));
@@ -540,12 +511,28 @@ export function createDeviceStore(
               code.tenantId,
               "devices",
             );
-          // Nothing asked of it before it was removed is carried out now that it is back, nor what was
-          // asked of it while it was somebody else's.
           const samePerson =
             code.mintedByUserId !== null &&
             listed?.pairedByUserId === code.mintedByUserId;
-          if (!samePerson)
+          // Every code a computer ever spent is kept, with whose it was. Another tenant does not take
+          // it off this list: it only stopped answering here while it was theirs.
+          const [elsewhere] =
+            listed && samePerson
+              ? await transaction
+                  .select({ usedAt: devicePairCodes.usedAt })
+                  .from(devicePairCodes)
+                  .where(
+                    and(
+                      eq(devicePairCodes.deviceId, input.deviceId),
+                      ne(devicePairCodes.tenantId, code.tenantId),
+                      gt(devicePairCodes.usedAt, listed.pairedAt),
+                    ),
+                  )
+                  .limit(1)
+              : [];
+          // Nothing asked of it before it was removed is carried out now that it is back, nor what was
+          // asked of it while it was somebody else's.
+          if (!samePerson || elsewhere)
             await dropWaiting(transaction, {
               tenantId: code.tenantId,
               deviceId: input.deviceId,

@@ -13,24 +13,19 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, join } from "node:path";
 import { APPS_FILE, createAppRegistry } from "./apps";
 import { type RunnerCredentials, readCredentials } from "./credentials";
 import { claimUnmarked } from "./journal";
-import {
-  createRootRegistry,
-  PROJECTS_DIR,
-  type RegisteredRoot,
-  ROOTS_FILE,
-} from "./roots";
+import { createRootRegistry, PROJECTS_DIR, ROOTS_FILE } from "./roots";
 
 /**
  * Whose computer this is, and that what one account shared here is never the next one's.
  *
  * A computer is connected to one account at a time, and pairing it again moves it to another. What the
  * first one allowed on it (folders, local apps) and what its coworkers left on it (the workspace,
- * project clones, browser sign-ins) stays that account's: another account on the same server, another
- * tenant, or the same person on another server gets none of it.
+ * project clones, browser sign-ins, the external agents' adapters) stays that account's: another
+ * account on the same server, another tenant, or the same person on another server gets none of it.
  *
  * ONE ACCOUNT'S THINGS LIE OPEN AT A TIME. The data directory holds exactly what the connected account
  * has, under the names every version of the runner uses, and `runner-account.json` beside it says
@@ -41,9 +36,10 @@ import {
  * place, still sees only the connected account's things, because only those are where it looks.
  *
  * WHAT NOBODY CAN BE SHOWN TO OWN IS GIVEN TO NOBODY. The versions before kept one list for whoever was
- * connected. A computer that was only ever paired once has one possible owner, and keeps everything
- * ({@link Accounts.settle}). On any other, what was added since the last pairing is the connected
- * account's; the rest is put into a box that no account opens, and the person chooses again what to share.
+ * connected. A computer that provably was only ever paired once has one possible owner, and keeps
+ * everything ({@link Accounts.settle}). On any other, all of it is put into a box that no account opens,
+ * also what was added since the last pairing: the only thing that could tell it apart is the computer's
+ * clock, which anybody can set. The person is told how much it was, and chooses again what to share.
  *
  * WHO THE OWNER IS, THE SERVER SAYS (`account`, when pairing and in its welcome). A server that does
  * not say leaves every pairing on its own: the same account starts empty after pairing again, which is
@@ -54,12 +50,16 @@ import {
 export const ACCOUNT_FILE = "runner-account.json";
 /** The boxes of the accounts that are not connected. */
 export const ACCOUNTS_DIR = "runner-accounts";
+/** Where the external employees' adapters start (acp/manifest.ts): what one leaves there, the next runs. */
+export const ADAPTERS_DIR = "acp-adapters";
 /** A box no account opens. */
 const HELD = "held-";
 /** More than one, so a pairing whose token could not be written down leaves the one before in force. */
 const PAIRINGS_KEPT = 5;
 /** Writing a new file takes no longer; pairing again by hand takes longer. */
 const SAME_MOMENT_MS = 1_000;
+/** What a program that holds a file open answers with, on Windows for the most part. */
+const BUSY = new Set(["EPERM", "EACCES", "EBUSY"]);
 
 type Note = {
   id: string;
@@ -93,12 +93,25 @@ export class AccountsError extends Error {
   }
 }
 
+/** Something here could not be moved, so the switch was taken back. */
+export class FilesInUse extends AccountsError {
+  /** `whole`: everything is where it was. Otherwise the next start puts the rest right. */
+  constructor(readonly whole: boolean) {
+    super(FILES_IN_USE);
+  }
+}
+
 export const NOT_CONNECTED =
   "这台电脑还没有连接到账号。请先连接，再添加文件夹或本机应用。";
 export const MOVED_AWAY =
   "这台电脑刚刚换了账号，这次操作没有进行。请重新打开设备端再试。";
-const IN_USE =
-  "换账号要先把原来账号的文件收起来，但其中有文件正在使用，所以没有更换，原来的连接不变。请关掉打开着这些文件的程序或文件夹窗口，再试一次。";
+/** With a token kept elsewhere (`--state`), a command that does not name it finds none. */
+const NOT_CONNECTED_HERE =
+  "这台电脑现在没有连接到账号。请先连接，再查看或添加文件夹和本机应用。如果连接时用了 --state，这里也要带上同样的 --state。";
+const UNREADABLE =
+  "读不出这台电脑现在属于哪个账号，所以没有打开任何账号的文件夹和本机应用。请重新打开设备端再试。";
+const FILES_IN_USE =
+  "要先把以前的文件收起来，但其中有文件正在使用。请关掉打开着这些文件的程序或文件夹窗口，再试一次。";
 
 const hashOf = (token: string) =>
   createHash("sha256").update(token).digest("hex");
@@ -112,8 +125,19 @@ function serverOf(address: string): string {
   }
 }
 
-const isThere = (path: string) =>
-  lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+/** Nothing is there: the only failure to look that says so. */
+const isMissing = (error: unknown) =>
+  ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+
+function isThere(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    if (isMissing(error)) return false;
+    throw error;
+  }
+}
 
 function isEmptyFolder(path: string): boolean {
   try {
@@ -123,7 +147,11 @@ function isEmptyFolder(path: string): boolean {
   }
 }
 
-function writePrivately(file: string, contents: string): void {
+function writePrivately(
+  file: string,
+  contents: string,
+  move: (from: string, to: string) => void,
+): void {
   mkdirSync(dirname(file), { recursive: true });
   const temporary = `${file}.tmp`;
   writeFileSync(temporary, contents, { mode: 0o600 });
@@ -132,12 +160,26 @@ function writePrivately(file: string, contents: string): void {
   } catch {
     // A filesystem without modes still got a file it created private.
   }
-  renameSync(temporary, file);
+  move(temporary, file);
 }
 
-function readNote(file: string): Note | null {
+/** What `step` gives, waited for while another program holds the file. */
+function patiently<T>(patienceMs: number, step: () => T): T {
+  const until = Date.now() + patienceMs;
+  for (;;) {
+    try {
+      return step();
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (!BUSY.has(code ?? "") || Date.now() >= until) throw error;
+      Bun.sleepSync(200);
+    }
+  }
+}
+
+function parseNote(text: string): Note | null {
   try {
-    const note = JSON.parse(readFileSync(file, "utf8")) as Partial<Note>;
+    const note = JSON.parse(text) as Partial<Note>;
     if (
       typeof note.id === "string" &&
       /^[0-9a-f-]{36}$/.test(note.id) &&
@@ -153,9 +195,19 @@ function readNote(file: string): Note | null {
         ...(note.held ? { held: note.held } : {}),
       };
   } catch {
-    // None, or not one of ours: then nobody is known to own what lies here.
+    // Not one of ours: then nobody is known to own what lies here.
   }
   return null;
+}
+
+/** The larger of the two, so that a switch tried twice counts nothing twice. */
+function bothHeld(one: Held | undefined, other: Held | undefined) {
+  const held: Held = {
+    folders: Math.max(one?.folders ?? 0, other?.folders ?? 0),
+    apps: Math.max(one?.apps ?? 0, other?.apps ?? 0),
+    files: Boolean(one?.files || other?.files),
+  };
+  return held.folders || held.apps || held.files ? { held } : {};
 }
 
 export type Accounts = ReturnType<typeof createAccounts>;
@@ -166,12 +218,18 @@ export function createAccounts(
     stateFile: string;
     journalFile: string;
     workspaceDir: string;
+    /** Where profiles lie unless another place was asked for; there, each account has its own folder. */
     profileRoot: string;
   },
-  /** Tests make a move fail, or end the process in the middle of one. */
-  deps: { rename?: typeof renameSync; patienceMs?: number } = {},
+  /** Tests make a move or a look fail, or end the process in the middle of a switch. */
+  deps: {
+    rename?: typeof renameSync;
+    read?: (file: string) => string;
+    patienceMs?: number;
+  } = {},
 ) {
   const rename = deps.rename ?? renameSync;
+  const read = deps.read ?? ((file: string) => readFileSync(file, "utf8"));
   // Windows refuses to move what a program has open, and a scanner opens a file for a moment.
   const patienceMs =
     deps.patienceMs ?? (process.platform === "win32" ? 10_000 : 0);
@@ -180,20 +238,33 @@ export function createAccounts(
   const rootsFile = join(places.dataDir, ROOTS_FILE);
   const appsFile = join(places.dataDir, APPS_FILE);
   const projects = join(places.dataDir, PROJECTS_DIR);
+  const adapters = join(places.dataDir, ADAPTERS_DIR);
   /** Everything that is one account's: where it lies open, and where in a box. */
-  const belongings = (box: string): [open: string, boxed: string][] => {
-    const inside = relative(places.dataDir, places.profileRoot);
-    // Profiles kept elsewhere stay on their own disk: beside where they lie open.
-    const profiles = inside.startsWith("..")
-      ? `${places.profileRoot}.${box}`
-      : join(boxes, box, "runner-browser-profiles");
-    return [
-      [places.workspaceDir, join(boxes, box, "runner-workspace")],
-      [projects, join(boxes, box, PROJECTS_DIR)],
-      [places.profileRoot, profiles],
-      [rootsFile, join(boxes, box, ROOTS_FILE)],
-      [appsFile, join(boxes, box, APPS_FILE)],
-    ];
+  const belongings = (box: string): [open: string, boxed: string][] => [
+    [places.workspaceDir, join(boxes, box, "runner-workspace")],
+    [projects, join(boxes, box, PROJECTS_DIR)],
+    [places.profileRoot, join(boxes, box, "runner-browser-profiles")],
+    [adapters, join(boxes, box, ADAPTERS_DIR)],
+    [rootsFile, join(boxes, box, ROOTS_FILE)],
+    [appsFile, join(boxes, box, APPS_FILE)],
+  ];
+
+  /**
+   * Whose things a note says these are; null when there is none, or not one of ours. A note that is
+   * there and cannot be read is neither: then nothing is moved and nothing is served.
+   */
+  const readNote = (file: string): Note | null => {
+    let text: string;
+    try {
+      text = patiently(Math.min(patienceMs, 2_000), () => read(file));
+    } catch (error) {
+      if (isMissing(error)) return null;
+      console.error(
+        `runner: could not read whose files these are (${error instanceof Error ? error.message : String(error)})`,
+      );
+      throw new AccountsError(UNREADABLE);
+    }
+    return parseNote(text);
   };
 
   /** One process at a time. Held by an open transaction, so a process that dies lets go of it. */
@@ -224,21 +295,8 @@ export function createAccounts(
     return result;
   };
 
-  const move = (from: string, to: string) => {
-    const until = Date.now() + patienceMs;
-    for (;;) {
-      try {
-        rename(from, to);
-        return;
-      } catch (error) {
-        const busy = ["EPERM", "EACCES", "EBUSY"].includes(
-          (error as NodeJS.ErrnoException).code ?? "",
-        );
-        if (!busy || Date.now() >= until) throw error;
-        Bun.sleepSync(200);
-      }
-    }
-  };
+  const move = (from: string, to: string) =>
+    patiently(patienceMs, () => rename(from, to));
 
   /** All of these moves or none. A process that ends in between is picked up by {@link settle}. */
   const moveAll = (moves: [from: string, to: string][]) => {
@@ -253,16 +311,17 @@ export function createAccounts(
         done.push([from, to]);
       }
     } catch (error) {
-      for (const [from, to] of done.reverse())
-        try {
-          rename(to, from);
-        } catch {
-          // Its note is back in place or never left: the next start brings the rest.
-        }
+      let whole = true;
+      try {
+        for (const [from, to] of done.reverse()) move(to, from);
+      } catch {
+        // Stopped where it is, so the notes still say whose the rest is: the next start brings it.
+        whole = false;
+      }
       console.error(
         `runner: could not move this account's files (${error instanceof Error ? error.message : String(error)})`,
       );
-      throw new AccountsError(IN_USE);
+      throw new FilesInUse(whole);
     }
   };
   /** The note goes last: while it is still here, what is left here is its account's. */
@@ -276,36 +335,40 @@ export function createAccounts(
       .map(([open, boxed]): [string, string] => [boxed, open])
       .reverse();
 
-  const write = (note: Note) =>
-    writePrivately(noteFile, `${JSON.stringify(note, null, 2)}\n`);
-  const fresh = (
-    pairings: string[],
-    server: string | null,
-    account: string | null = null,
-    held?: Held,
-  ): Note => ({
+  const write = (note: Note, file = noteFile) => {
+    try {
+      writePrivately(file, `${JSON.stringify(note, null, 2)}\n`, move);
+    } catch (error) {
+      if (BUSY.has((error as NodeJS.ErrnoException).code ?? ""))
+        throw new FilesInUse(true);
+      throw error;
+    }
+  };
+  const fresh = (pairings: string[], server: string | null): Note => ({
     id: randomUUID(),
     server,
-    account,
+    account: null,
     pairings,
     connectedAt: new Date().toISOString(),
-    ...(held && (held.folders || held.apps || held.files) ? { held } : {}),
   });
   const opened = (note: Note): OpenAccount => ({
     id: note.id,
     ...(note.held ? { held: note.held } : {}),
   });
   const boxed = (): Note[] => {
+    let names: string[];
     try {
-      return readdirSync(boxes).flatMap((box) => {
-        const note = box.startsWith(HELD)
-          ? null
-          : readNote(join(boxes, box, ACCOUNT_FILE));
-        return note?.id === box ? [note] : [];
-      });
-    } catch {
-      return [];
+      names = readdirSync(boxes);
+    } catch (error) {
+      if (isMissing(error)) return [];
+      throw error;
     }
+    return names.flatMap((box) => {
+      const note = box.startsWith(HELD)
+        ? null
+        : readNote(join(boxes, box, ACCOUNT_FILE));
+      return note?.id === box ? [note] : [];
+    });
   };
 
   /** The rest of a move that was cut off. */
@@ -321,46 +384,74 @@ export function createAccounts(
   const nothingHere = () =>
     belongings("").every(([open]) => !isThere(open) || isEmptyFolder(open));
 
-  /** Everything that lies here, into a box no account opens. */
-  const putAside = (kept = 0): Held => {
-    const held = {
-      folders: createRootRegistry(places).list().length - kept,
-      apps: createAppRegistry(places).list().length,
-      files:
-        isThere(places.workspaceDir) && !isEmptyFolder(places.workspaceDir),
-    };
-    moveAll(away(`${HELD}${randomUUID()}`));
-    return held;
+  /** How much lies here that a person would miss. */
+  const lying = (): Held => ({
+    folders: createRootRegistry(places).list().length,
+    apps: createAppRegistry(places).list().length,
+    files: [places.workspaceDir, projects, places.profileRoot].some(
+      (folder) => isThere(folder) && !isEmptyFolder(folder),
+    ),
+  });
+
+  /**
+   * Puts away what lies here, into the box of `here` or, when nobody is known to own it, into one that
+   * no account opens; and brings out what `next` has. Its note is written into its box first, so that a
+   * switch that is cut off is finished as this one, with what the person is to be told in it.
+   */
+  const replace = (here: Note | null, next: Note) => {
+    const box = join(boxes, next.id);
+    const first = !isThere(box);
+    write(next, join(box, ACCOUNT_FILE));
+    try {
+      moveAll([
+        ...away(here?.id ?? `${HELD}${randomUUID()}`),
+        ...back(next.id),
+      ]);
+    } catch (error) {
+      if (first && error instanceof FilesInUse && error.whole)
+        try {
+          // Nobody's yet, and nothing but its note is in it.
+          rmSync(join(box, ACCOUNT_FILE), { force: true });
+          rmdirSync(box);
+        } catch {
+          // Left there, it is an empty box.
+        }
+      throw error;
+    }
   };
 
   /**
    * Whether this file system keeps the time a file was made when it is written over in place, which is
    * how every version pairs a computer again. Tried rather than assumed.
    */
-  const keepsBirthTimes = (): boolean => {
-    const trial = mkdtempSync(join(places.dataDir, ".birth-"));
-    try {
-      const file = join(trial, "file");
-      writeFileSync(file, "1");
-      const first = statSync(file);
-      Bun.sleepSync(50);
-      writeFileSync(file, "2");
-      const second = statSync(file);
-      return (
-        first.birthtimeMs > 0 &&
-        Math.abs(second.birthtimeMs - first.birthtimeMs) < 5 &&
-        second.mtimeMs - second.birthtimeMs >= 25
-      );
-    } catch {
-      return false;
-    } finally {
-      rmSync(trial, { recursive: true, force: true });
-    }
-  };
+  const keepsBirthTimes = (): boolean =>
+    patiently(patienceMs, () => {
+      const trial = mkdtempSync(join(places.dataDir, ".birth-"));
+      try {
+        const file = join(trial, "file");
+        writeFileSync(file, "1");
+        const first = statSync(file);
+        Bun.sleepSync(50);
+        writeFileSync(file, "2");
+        const second = statSync(file);
+        return (
+          first.birthtimeMs > 0 &&
+          Math.abs(second.birthtimeMs - first.birthtimeMs) < 5 &&
+          second.mtimeMs - second.birthtimeMs >= 25
+        );
+      } finally {
+        try {
+          rmSync(trial, { recursive: true, force: true });
+        } catch {
+          // An empty trial left behind says nothing about the file system.
+        }
+      }
+    });
 
   /**
    * Whether this computer was only ever paired once: the token was never written over since its file
-   * was made, and nothing that belongs to an account is older than that.
+   * was made, nothing that belongs to an account is older than that, no other token was ever used here
+   * (`--state`), and none of it was made in the same moment, as in a copy of another computer's files.
    */
   const pairedOnlyOnce = (): boolean => {
     try {
@@ -368,18 +459,37 @@ export function createAccounts(
       const made = state.birthtimeMs;
       if (!made || Math.abs(state.mtimeMs - made) > SAME_MOMENT_MS)
         return false;
+      const born = (file: string) =>
+        statSync(file, { throwIfNoEntry: false })?.birthtimeMs;
       const older = (at: number) => !(at >= made - SAME_MOMENT_MS);
-      const files = [
-        places.journalFile,
-        ...belongings("").map(([open]) => open),
-      ];
+      const later = (at: number | undefined) =>
+        at === undefined || at > made + SAME_MOMENT_MS;
+      const files = belongings("").map(([open]) => open);
       if (
-        files.some((file) => {
-          const found = statSync(file, { throwIfNoEntry: false });
-          return found !== undefined && older(found.birthtimeMs);
+        [places.journalFile, ...files].some((file) => {
+          const at = born(file);
+          return at !== undefined && older(at);
         })
       )
         return false;
+      if (
+        readdirSync(places.dataDir).some(
+          (name) =>
+            name.endsWith(".actions.sqlite") &&
+            join(places.dataDir, name) !== places.journalFile,
+        )
+      )
+        return false;
+      const contents = [
+        appsFile,
+        ...[places.workspaceDir, projects, places.profileRoot].flatMap(
+          (folder) =>
+            isThere(folder)
+              ? readdirSync(folder).map((name) => join(folder, name))
+              : [],
+        ),
+      ];
+      if (!contents.every((file) => later(born(file)))) return false;
       const listed = JSON.parse(
         isThere(rootsFile) ? readFileSync(rootsFile, "utf8") : '{"roots":[]}',
       ) as { roots?: { addedAt?: string }[] };
@@ -393,47 +503,19 @@ export function createAccounts(
     }
   };
 
-  /**
-   * The folders a person added since this computer was paired. The list only ever grew at its end and
-   * the token's file was written at that moment, so it is the run of later dates at the end of it; a
-   * date that goes back, or lies ahead, says the clock was changed, and ends it.
-   */
-  const addedSincePairing = (): RegisteredRoot[] => {
-    let paired: number;
-    try {
-      paired = statSync(places.stateFile).mtimeMs;
-    } catch {
-      return [];
-    }
-    const folders = createRootRegistry(places).list();
-    let next = Date.now() + SAME_MOMENT_MS;
-    let from = folders.length;
-    for (; from > 0; from -= 1) {
-      const at = Date.parse(folders[from - 1]?.addedAt ?? "");
-      if (!(at >= paired && at <= next)) break;
-      next = at;
-    }
-    return folders.slice(from);
-  };
-
   /** What a version without accounts left here, for the one pairing it has. */
   const adopt = (credentials: RunnerCredentials, note: Note | null): Note => {
-    const pairings = [hashOf(credentials.token)];
-    const server = serverOf(credentials.server);
+    const own = fresh(
+      [hashOf(credentials.token)],
+      serverOf(credentials.server),
+    );
     if (!note && pairedOnlyOnce()) {
-      const only = fresh(pairings, server);
-      write(only);
-      claimUnmarked(places.journalFile, only.id);
-      return only;
+      write(own);
+      claimUnmarked(places.journalFile, own.id);
+      return own;
     }
-    const added = addedSincePairing();
-    const next = fresh(pairings, server, null, putAside(added.length));
-    write(next);
-    if (added.length)
-      writePrivately(
-        rootsFile,
-        `${JSON.stringify({ roots: added }, null, 2)}\n`,
-      );
+    const next = { ...own, ...bothHeld(lying(), note?.held) };
+    replace(null, next);
     return next;
   };
 
@@ -455,9 +537,9 @@ export function createAccounts(
       // Cut off between moving the files and writing the token down: the token decides.
       const own = boxed().find((note) => note.pairings.includes(hash));
       if (!own) return opened(adopt(credentials, here));
-      if (!here && !nothingHere()) putAside();
-      moveAll([...(here ? away(here.id) : []), ...back(own.id)]);
-      return opened(own);
+      const next = here ? own : { ...own, ...bothHeld(own.held, lying()) };
+      replace(here, next);
+      return opened(next);
     },
 
     /**
@@ -482,22 +564,39 @@ export function createAccounts(
         : boxed()
             .filter(same)
             .sort((a, b) => (a.connectedAt < b.connectedAt ? 1 : -1))[0];
-      let held: Held | undefined;
-      if (!stays) {
-        if (!here && !nothingHere()) held = putAside();
-        moveAll([...(here ? away(here.id) : []), ...(own ? back(own.id) : [])]);
-      }
+      // Shown to be another account's, it is that one's to miss. Otherwise it may be this one's.
+      const another =
+        here && here.account !== null && paired.account !== undefined;
       const note: Note = {
-        ...(own ?? fresh([], server, null, held)),
+        ...(own ?? fresh([], server)),
         server,
         account: paired.account ?? null,
         connectedAt: new Date().toISOString(),
+        ...bothHeld(own?.held, stays || another ? undefined : lying()),
       };
       note.pairings = [...note.pairings, hashOf(paired.token)].slice(
         -PAIRINGS_KEPT,
       );
-      write(note);
+      if (stays) write(note);
+      else replace(here, note);
       return opened(note);
+    },
+
+    /**
+     * Whether what lies here can be put away: does it, and brings it back. Asked before a pairing code
+     * is spent, because a file in use found after that leaves the computer connected to nobody. Throws
+     * {@link FilesInUse}. Inside {@link exclusive}.
+     */
+    rehearse(): void {
+      const here = readNote(noteFile);
+      if (here?.pairings.length === 0) return;
+      const box = here?.id ?? `${HELD}${randomUUID()}`;
+      const moves = away(box).filter(([open]) => isThere(open));
+      moveAll(moves);
+      moveAll(
+        moves.map(([open, boxed]): [string, string] => [boxed, open]).reverse(),
+      );
+      if (!here && moves.length) rmdirSync(join(boxes, box));
     },
 
     /**
@@ -510,9 +609,10 @@ export function createAccounts(
         return null;
       return exclusive(() => {
         const account = accounts.settle(readCredentials(places.stateFile));
-        if (account || !adds) return account;
-        if (isThere(noteFile) || !nothingHere())
-          throw new AccountsError(NOT_CONNECTED);
+        if (account) return account;
+        if (isThere(noteFile)) throw new AccountsError(NOT_CONNECTED_HERE);
+        if (!adds) return null;
+        if (!nothingHere()) throw new AccountsError(NOT_CONNECTED);
         const note = fresh([], null);
         write(note);
         return opened(note);
@@ -532,30 +632,38 @@ export function createAccounts(
       });
     },
 
-    /** The person chose again, so there is nothing left to remind them of. */
-    choseAgain(id: string, what: "folders" | "apps"): void {
-      exclusive(() => {
+    /** The person chose again, so there is nothing left to remind them of. What is left, if anything. */
+    choseAgain(id: string, what: "folders" | "apps"): Held | undefined {
+      return exclusive(() => {
         const note = readNote(noteFile);
-        if (note?.id !== id || !note.held) return;
+        if (note?.id !== id || !note.held) return undefined;
         const { held: before, ...rest } = note;
         // The working files are spoken of with the folders, so they go together.
         const held =
           what === "folders"
             ? { ...before, folders: 0, files: false }
             : { ...before, apps: 0 };
-        write(
-          held.folders || held.apps || held.files ? { ...rest, held } : rest,
-        );
+        const next: Note = { ...rest, ...bothHeld(held, undefined) };
+        write(next);
+        return next.held;
       });
     },
 
     hold(id: string): AccountHold {
-      const mine = () => readNote(noteFile)?.id === id;
+      const theirs = () => {
+        try {
+          return readNote(noteFile)?.id === id;
+        } catch {
+          // Whose it is cannot be read, so it is not served as this one's.
+          return false;
+        }
+      };
       return {
-        mine,
+        // Looked at again with nobody moving anything: a switch may only be tried ({@link rehearse}).
+        mine: () => theirs() || exclusive(theirs),
         change: (change) =>
           exclusive(() => {
-            if (!mine()) throw new AccountsError(MOVED_AWAY);
+            if (!theirs()) throw new AccountsError(MOVED_AWAY);
             return change();
           }),
       };

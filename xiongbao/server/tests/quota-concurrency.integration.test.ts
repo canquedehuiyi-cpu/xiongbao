@@ -93,7 +93,11 @@ test("eight concurrent creates admit two employees and refuse six without orphan
     context,
     next,
   ) => {
-    context.set("actor", { id: tenant, email: `${tenant}@example.test`, role: "user" });
+    context.set("actor", {
+      id: tenant,
+      email: `${tenant}@example.test`,
+      role: "user",
+    });
     await runAsTenant(tenant, next);
   };
   const routes = createAgentRoutes(
@@ -138,7 +142,11 @@ test("production pool and real HTTP admit two of eight built-in employees withou
     context,
     next,
   ) => {
-    context.set("actor", { id: tenant, email: `${tenant}@example.test`, role: "user" });
+    context.set("actor", {
+      id: tenant,
+      email: `${tenant}@example.test`,
+      role: "user",
+    });
     await runAsTenant(tenant, next);
   };
   const routes = createAgentRoutes(
@@ -195,6 +203,7 @@ test("eight concurrent devices admit one, retain every refused code, and allow r
         deviceId: `probe-${i}`,
         name: `Disposable ${i}`,
         platform: "linux",
+        keepsAccountsApart: true,
       }),
     ),
   );
@@ -220,6 +229,7 @@ test("eight concurrent devices admit one, retain every refused code, and allow r
         code: fresh.code,
         deviceId: `probe-${index}`,
         name: "Re-paired",
+        keepsAccountsApart: true,
       })
     ).status,
   ).toBe(201);

@@ -21,10 +21,12 @@ import { join } from "node:path";
 import {
   ACCOUNT_FILE,
   ACCOUNTS_DIR,
-  AccountsError,
   createAccounts,
+  FilesInUse,
 } from "../src/accounts";
 import { createAppRegistry } from "../src/apps";
+import { createCommandGroups } from "../src/commands";
+import { profilesOf } from "../src/index";
 import { createActionJournal } from "../src/journal";
 import { createRootRegistry } from "../src/roots";
 
@@ -33,7 +35,7 @@ afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 const SERVER = "https://bot.example.com";
 
-function machine(profiles?: string) {
+function machine() {
   const base = mkdtempSync(join(scratch, "pc-"));
   const dataDir = join(base, "data");
   mkdirSync(dataDir);
@@ -42,9 +44,7 @@ function machine(profiles?: string) {
     stateFile: join(dataDir, "runner-state.json"),
     journalFile: join(dataDir, "runner-state.json.actions.sqlite"),
     workspaceDir: join(dataDir, "runner-workspace"),
-    profileRoot: profiles
-      ? join(base, profiles)
-      : join(dataDir, "runner-browser-profiles"),
+    profileRoot: join(dataDir, "runner-browser-profiles"),
   };
   /** The token as the runner writes it down: over the one before, in place. */
   const written = (token: string) =>
@@ -79,6 +79,7 @@ function machine(profiles?: string) {
       join(places.workspaceDir, "file.txt"),
       join(dataDir, "runner-projects", "clone", "file.txt"),
       join(places.profileRoot, "bot", "Cookies"),
+      join(dataDir, "acp-adapters", "bunfig.toml"),
     ]) {
       mkdirSync(join(path, ".."), { recursive: true });
       writeFileSync(path, who);
@@ -99,6 +100,7 @@ function machine(profiles?: string) {
     workspace: read(join(places.workspaceDir, "file.txt")),
     projects: read(join(dataDir, "runner-projects", "clone", "file.txt")),
     profiles: read(join(places.profileRoot, "bot", "Cookies")),
+    adapters: read(join(dataDir, "acp-adapters", "bunfig.toml")),
     folders: createRootRegistry({ dataDir })
       .list()
       .map((root) => root.name)
@@ -124,13 +126,14 @@ const allOf = (who: string) => ({
   workspace: who,
   projects: who,
   profiles: who,
+  adapters: who,
   folders: who,
   apps: who,
 });
 
 /** A computer 甲 used, then 乙; connected to 乙 now. */
-function shared(profiles?: string) {
-  const pc = machine(profiles);
+function shared() {
+  const pc = machine();
   pc.connect("token-jia", "jia");
   pc.fill("甲");
   pc.connect("token-yi", "yi");
@@ -138,16 +141,29 @@ function shared(profiles?: string) {
   return pc;
 }
 
-test("everything of the one is put away and everything of the other comes out, also where profiles are kept elsewhere", () => {
-  for (const profiles of [undefined, "elsewhere"]) {
-    const pc = shared(profiles);
-    expect(pc.open()).toEqual(allOf("乙"));
-    pc.connect("token-jia-2", "jia");
-    expect(pc.open()).toEqual(allOf("甲"));
-    pc.connect("token-yi-2", "yi");
-    expect(pc.open()).toEqual(allOf("乙"));
-    pc.connect("token-bing", "bing");
-    expect(pc.open()).toEqual(allOf(""));
+test("everything of the one is put away and everything of the other comes out", () => {
+  const pc = shared();
+  expect(pc.open()).toEqual(allOf("乙"));
+  pc.connect("token-jia-2", "jia");
+  expect(pc.open()).toEqual(allOf("甲"));
+  pc.connect("token-yi-2", "yi");
+  expect(pc.open()).toEqual(allOf("乙"));
+  const next = pc.connect("token-bing", "bing");
+  expect(pc.open()).toEqual(allOf(""));
+  // Known to be another account's: how much it was is that one's to know.
+  expect(next.held).toBeUndefined();
+});
+
+test("browser profiles kept in another place: each account has its own folder there", () => {
+  const pc = machine();
+  const paths = { ...pc.places, explicitDataDir: true };
+  // The usual place is moved with the rest.
+  expect(profilesOf(paths, pc.places.profileRoot, "a")).toBe(
+    pc.places.profileRoot,
+  );
+  for (const asked of [join(pc.base, "elsewhere"), join(pc.dataDir, "own")]) {
+    expect(profilesOf(paths, asked, "a")).toBe(join(asked, "a"));
+    expect(profilesOf(paths, asked, "b")).toBe(join(asked, "b"));
   }
 });
 
@@ -180,8 +196,7 @@ test("a process that ends at any point of a switch: whoever the token is for get
       cut.exclusive(() =>
         cut.connect({ token: "token-jia-2", server: SERVER, account: "jia" }),
       );
-    } catch (error) {
-      expect(error).toBeInstanceOf(AccountsError);
+    } catch {
       ended = true;
     }
     // The token on disk is still 乙's.
@@ -192,8 +207,8 @@ test("a process that ends at any point of a switch: whoever the token is for get
     expect(pc.open(), `after ${last} moves`).toEqual(allOf("甲"));
     if (!ended) break;
   }
-  // Both sides' five kinds and their two notes.
-  expect(steps).toBe(12);
+  // Both sides' six kinds and their two notes, and the note that is written ahead of it all.
+  expect(steps).toBe(15);
 });
 
 test("a file in use: the switch does not happen, nothing has moved, and it works once the file is free", () => {
@@ -210,6 +225,77 @@ test("a file in use: the switch does not happen, nothing has moved, and it works
   expect(pc.settle("token-yi")).not.toBeNull();
   pc.connect("token-jia-2", "jia");
   expect(pc.open()).toEqual(allOf("甲"));
+});
+
+test("a switch that cannot be done is taken back whole, also when a file is in use on the way back", () => {
+  const pc = shared();
+  const boxes = readdirSync(join(pc.dataDir, ACCOUNTS_DIR));
+  const jia =
+    boxes.find((box) =>
+      existsSync(join(pc.dataDir, ACCOUNTS_DIR, box, ACCOUNT_FILE)),
+    ) ?? "";
+  let failed = false;
+  let refusals = 2;
+  const busy = createAccounts(pc.places, {
+    patienceMs: 1_000,
+    rename: (from, to) => {
+      // 甲's list cannot be brought out; by then 乙's things are away and some of 甲's are here.
+      if (String(from).endsWith(join(jia, "runner-roots.json"))) {
+        failed = true;
+        throw Object.assign(new Error("in use"), { code: "EBUSY" });
+      }
+      // And one of them is looked at by a scanner when it is to go back.
+      if (failed && String(to).endsWith("acp-adapters") && refusals-- > 0)
+        throw Object.assign(new Error("in use"), { code: "EPERM" });
+      renameSync(from, to);
+    },
+  });
+  expect(() => pc.connect("token-jia-2", "jia", busy)).toThrow(FilesInUse);
+  expect(refusals).toBeLessThan(0);
+  // Before anything is put right by a next start.
+  expect(pc.open()).toEqual(allOf("乙"));
+});
+
+test("asked beforehand whether a switch can be done: moves nothing, and says so when it cannot", () => {
+  const pc = shared();
+  pc.accounts.exclusive(() => pc.accounts.rehearse());
+  expect(pc.open()).toEqual(allOf("乙"));
+  expect(pc.settle("token-yi")).not.toBeNull();
+  const busy = createAccounts(pc.places, {
+    rename: (from, to) => {
+      if (String(from).endsWith("runner-workspace"))
+        throw Object.assign(new Error("in use"), { code: "EBUSY" });
+      renameSync(from, to);
+    },
+  });
+  expect(() => busy.exclusive(() => busy.rehearse())).toThrow(FilesInUse);
+  expect(pc.open()).toEqual(allOf("乙"));
+  // Also of a computer nobody is known to own, which leaves no box behind.
+  const old = machine();
+  old.fill("甲");
+  old.accounts.exclusive(() => old.accounts.rehearse());
+  expect(old.open()).toEqual(allOf("甲"));
+  expect(readdirSync(join(old.dataDir, ACCOUNTS_DIR))).toEqual(["lock.sqlite"]);
+});
+
+test("a note that is there and cannot be read: nothing is moved, and nothing is served", () => {
+  const pc = shared();
+  const { id } = pc.settle("token-yi") ?? { id: "" };
+  const blind = createAccounts(pc.places, {
+    patienceMs: 0,
+    read: () => {
+      throw Object.assign(new Error("denied"), { code: "EACCES" });
+    },
+  });
+  expect(() => pc.connect("token-jia-2", "jia", blind)).toThrow("读不出");
+  expect(() =>
+    blind.exclusive(() =>
+      blind.settle({ deviceId: "pc", token: "token-yi", server: SERVER }),
+    ),
+  ).toThrow("读不出");
+  expect(blind.hold(id).mine()).toBe(false);
+  expect(pc.open()).toEqual(allOf("乙"));
+  expect(pc.accounts.hold(id).mine()).toBe(true);
 });
 
 test("a file in use for a moment is waited for", () => {
@@ -275,9 +361,17 @@ test("a note nobody can read makes everything here nobody's, and nothing is dele
   expect(pc.open()).toEqual(allOf("甲"));
 });
 
-test("a computer from the version before: only a token that was never written over proves one owner", async () => {
-  const once = machine();
-  once.written("old");
+/** The version before, paired a while ago: what it holds was made after its token, not with it. */
+async function before(token = "old") {
+  const pc = machine();
+  pc.written(token);
+  await Bun.sleep(1_100);
+  return pc;
+}
+const EVERYTHING = { folders: 1, apps: 1, files: true };
+
+test("a computer from the version before that was only ever paired once keeps everything", async () => {
+  const once = await before();
   once.fill("甲");
   const journal = createActionJournal(once.places.journalFile);
   const action = { action: "exec", payload: { command: "x" } };
@@ -305,63 +399,101 @@ test("a computer from the version before: only a token that was never written ov
     outcomeUnknown: true,
   });
   other.close();
+});
 
-  // Paired again later: written over, so it is younger than its file.
-  const twice = machine();
-  twice.written("old");
+test("any sign that it was paired more than once, or that the files come from elsewhere: everything is put aside", async () => {
+  // Paired again later: written over, so it is younger than its file. Also a folder added since then
+  // is put aside: only the clock says when that was.
+  const twice = await before();
   const { birthtimeMs } = statSync(twice.places.stateFile);
-  utimesSync(
-    twice.places.stateFile,
-    new Date(),
-    new Date(birthtimeMs + 60_000),
-  );
+  const paired = new Date(birthtimeMs + 500_000);
+  utimesSync(twice.places.stateFile, paired, paired);
   twice.fill("甲");
-  expect(twice.settle("old")?.held).toEqual({
-    folders: 1,
-    apps: 1,
-    files: true,
-  });
-  expect(twice.open()).toEqual(allOf(""));
 
   // Something here is older than the token: the token's file is not the first one there was.
   const replaced = machine();
   replaced.fill("甲");
   await Bun.sleep(1_100);
-  replaced.written("new");
-  expect(replaced.settle("new")?.held).toBeDefined();
-  expect(replaced.open()).toEqual(allOf(""));
+  replaced.written("old");
+
+  // Another token was used here, kept under another name (`--state`).
+  const second = await before();
+  second.fill("甲");
+  writeFileSync(join(second.dataDir, "other.json.actions.sqlite"), "");
+
+  // Everything was made in one moment: a copy, which says nothing about when any of it was made.
+  const copied = machine();
+  copied.written("old");
+  copied.fill("甲");
+
+  for (const [name, pc] of Object.entries({
+    twice,
+    replaced,
+    second,
+    copied,
+  })) {
+    expect(pc.settle("old")?.held, name).toEqual(EVERYTHING);
+    expect(pc.open(), name).toEqual(allOf(""));
+  }
 });
 
-test("of an older list, the folders added since the last pairing are kept, unless the clock was changed", () => {
-  const paired = Date.now() - 60 * 60_000;
-  const at = (minutes: number) =>
-    new Date(paired + minutes * 60_000).toISOString();
-  const kept = (dates: string[]) => {
+test("what is told to be put aside counts clones and browser sign-ins too", async () => {
+  for (const kind of ["runner-projects", "runner-browser-profiles"]) {
+    const pc = machine();
+    mkdirSync(join(pc.dataDir, kind, "one"), { recursive: true });
+    await Bun.sleep(1_100);
+    pc.written("old");
+    expect(pc.settle("old")?.held, kind).toEqual({
+      folders: 0,
+      apps: 0,
+      files: true,
+    });
+  }
+}, 10_000);
+
+test("putting aside what an older version left, cut off at any point: nothing comes back, and the person is still told", () => {
+  for (let last = 0; ; last += 1) {
     const pc = machine();
     pc.written("old");
-    utimesSync(pc.places.stateFile, new Date(paired), new Date(paired));
-    writeFileSync(
-      join(pc.dataDir, "runner-roots.json"),
-      JSON.stringify({
-        roots: dates.map((addedAt, index) => ({
-          ref: `fld_${String(index).padStart(22, "A")}`,
-          name: String(index),
-          path: pc.base,
-          addedAt,
-        })),
-      }),
-    );
-    const held = pc.settle("old")?.held;
-    return { open: pc.open().folders, held: held?.folders ?? 0 };
-  };
-  expect(kept([at(-20), at(-10), at(5), at(9)])).toEqual({
-    open: "2,3",
-    held: 2,
-  });
-  expect(kept([at(-20)])).toEqual({ open: "", held: 1 });
-  // Dated ahead of now, or before the one that follows: the clock was set back in between.
-  expect(kept([at(600)])).toEqual({ open: "", held: 1 });
-  expect(kept([at(20), at(5)])).toEqual({ open: "1", held: 1 });
+    pc.fill("甲");
+    let steps = 0;
+    const cut = createAccounts(pc.places, {
+      rename: (from, to) => {
+        if (steps >= last) throw new Error("ended here");
+        steps += 1;
+        renameSync(from, to);
+      },
+    });
+    let ended = false;
+    try {
+      cut.exclusive(() =>
+        cut.settle({ deviceId: "pc", token: "old", server: SERVER }),
+      );
+    } catch {
+      ended = true;
+    }
+    expect(pc.settle("old")?.held, `after ${last} moves`).toEqual(EVERYTHING);
+    expect(pc.open(), `after ${last} moves`).toEqual(allOf(""));
+    if (!ended) break;
+  }
+});
+
+test("put away without anybody knowing whose it was: the next account is told how much, and never what", () => {
+  // Connected through a server that does not say whose computer it is.
+  const pc = machine();
+  pc.connect("token-1", undefined);
+  pc.fill("甲");
+  expect(pc.connect("token-2", "jia").held).toEqual(EVERYTHING);
+  expect(pc.open()).toEqual(allOf(""));
+  // The token of before still opens it: nothing was lost.
+  pc.settle("token-1");
+  expect(pc.open()).toEqual(allOf("甲"));
+
+  // Nor by a server that still does not say.
+  const old = machine();
+  old.connect("token-1", "jia");
+  old.fill("甲");
+  expect(old.connect("token-2", undefined).held).toEqual(EVERYTHING);
 });
 
 test("the reminder of what was put aside goes once the person chose again", () => {
@@ -370,12 +502,29 @@ test("the reminder of what was put aside goes once the person chose again", () =
   utimesSync(pc.places.stateFile, new Date(), new Date(Date.now() + 9_000));
   pc.fill("甲");
   const { id } = pc.settle("old") ?? { id: "" };
-  pc.accounts.choseAgain(id, "folders");
-  expect(pc.settle("old")?.held).toEqual({
-    folders: 0,
-    apps: 1,
-    files: false,
-  });
-  pc.accounts.choseAgain(id, "apps");
+  const left = { folders: 0, apps: 1, files: false };
+  expect(pc.accounts.choseAgain(id, "folders")).toEqual(left);
+  expect(pc.settle("old")?.held).toEqual(left);
+  expect(pc.accounts.choseAgain(id, "apps")).toBeUndefined();
   expect(pc.settle("old")?.held).toBeUndefined();
+});
+
+test("what a command left running is ended with the runner; what is over is let go of", () => {
+  const alive = new Set([-11, -12, -13]);
+  const ended: number[] = [];
+  const commands = createCommandGroups((pid, signal) => {
+    if (!alive.has(pid)) throw Object.assign(new Error(), { code: "ESRCH" });
+    if (pid === -13 && signal === 0)
+      throw Object.assign(new Error(), { code: "EPERM" });
+    if (signal === "SIGKILL") ended.push(pid);
+  }, "linux");
+  for (const pid of [11, 12, 13]) commands.started(pid);
+  alive.delete(-12);
+  commands.prune();
+  // That number is another program's now.
+  alive.add(-12);
+  commands.endAll();
+  expect(ended).toEqual([-11, -13]);
+  commands.endAll();
+  expect(ended).toEqual([-11, -13]);
 });
