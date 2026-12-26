@@ -847,10 +847,12 @@ with 409 and listed for an administrator, unless the account's own company sign-
 With no usable id it is answered with 409 too, and as above cannot be listed. It makes no difference who
 took their access away, whether that was while an older version of xiongbao was running, or whether the
 deny list was restored from a backup. If an older version let such a change through, the person is
-stopped again and listed when this version starts. The directory believes that it is done with them, so
-once they are confirmed it has to be made to send them again (Okta: force a sync; Entra: provision on
-demand). For somebody else, change the user name as well as the address there. The entry of somebody who
-has access can be given another id, which is what correcting the `externalId` mapping does.
+stopped again and listed when this version starts. An administrator can let them back in from the People
+page, but that does not say whose entry it is: the company sign-in stays shut to them until somebody has
+been confirmed. The directory believes that it is done with them, so once they are confirmed it has to be
+made to send them again (Okta: force a sync; Entra: provision on demand). For somebody else, change the
+user name as well as the address there. The entry of somebody who has access can be given another id,
+which is what correcting the `externalId` mapping does.
 
 Confirming who somebody is lifts no ban. Somebody an administrator removed stays out until an
 administrator lets them in again. Somebody the directory itself had stopped comes back only when the

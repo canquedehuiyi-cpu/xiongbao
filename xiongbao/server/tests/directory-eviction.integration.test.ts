@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, like, type SQL, sql } from "drizzle-orm";
 import type { DirectoryClaim } from "../src/auth/directory-claims";
 import { asDeployment } from "../src/auth/directory-eviction";
 import {
@@ -19,6 +19,7 @@ import {
   credentials,
   deliveryBindings,
   deliveryChallenges,
+  devicePairCodes,
   identityLinkChallenges,
   identityLinks,
   mcpServers,
@@ -279,6 +280,146 @@ const ALL_WORKING = {
   outside: 1,
 } as const;
 
+/** Everything that is still to be finished, begun on an account just now. The code that pairs a computer. */
+async function begin(
+  userId: string,
+  made: { connectionId: string; agentId: string; channelId: string },
+) {
+  const id = randomUUID();
+  const expiresAt = new Date(Date.now() + HOUR);
+  const { code } = await createDeviceStore(database).mintPairCode(
+    userId,
+    userId,
+  );
+  await database.insert(verifications).values(
+    ["electron", "something-else"].map((kind) => ({
+      id: `${kind}:${id}`,
+      identifier: `${kind}:${id}`,
+      value: JSON.stringify({ userId, state: "desktop" }),
+      expiresAt,
+    })),
+  );
+  const serverId = `gmail-${id}`;
+  await database.insert(mcpServers).values({
+    id: serverId,
+    tenantId: "team",
+    title: "Gmail",
+    vendor: "Arcade",
+    url: "arcade://gmail",
+    provenance: "arcade",
+    authScheme: "OAUTH2",
+    accountMode: "personal",
+  });
+  await runAsTenant(userId, async () => {
+    await database.insert(chatLinkCodes).values({
+      code: id,
+      connectionId: made.connectionId,
+      userId,
+      expiresAt,
+    });
+    await database.insert(deliveryChallenges).values({
+      id,
+      ownerUserId: userId,
+      channelId: made.channelId,
+      agentId: made.agentId,
+      threadId: id,
+      transport: "telegram",
+      expiresAt,
+    } as never);
+    await database.insert(identityLinkChallenges).values({
+      tokenHash: createHash("sha256").update(id).digest("hex"),
+      provider: "github",
+      userId,
+      expiresAt,
+    });
+    await database
+      .insert(wechatBindAttempts)
+      .values({ id, userId, qrcode: id, expiresAt });
+    await database.insert(pushDevices).values({
+      id,
+      ownerUserId: userId,
+      token: id,
+      projectId: "app",
+      platform: "android",
+    });
+    await database.insert(pendingAuthorizations).values({
+      actorId: userId,
+      userId,
+      serverId,
+      holder: "person",
+      vendorUserId: userId,
+    });
+  });
+  return code;
+}
+
+/** What of all that can still be finished, and what became of the consent. */
+async function begun(userId: string) {
+  const count = async (
+    table:
+      | typeof chatLinkCodes
+      | typeof deliveryChallenges
+      | typeof devicePairCodes
+      | typeof identityLinkChallenges
+      | typeof pushDevices
+      | typeof verifications
+      | typeof wechatBindAttempts,
+    which: SQL | undefined,
+  ) => (await database.select({ one: sql`1` }).from(table).where(which)).length;
+  const verification = (kind: string) =>
+    count(
+      verifications,
+      and(
+        like(verifications.identifier, `${kind}:%`),
+        like(verifications.value, `%${userId}%`),
+      ),
+    );
+  return {
+    desktop: await verification("electron"),
+    otherwise: await verification("something-else"),
+    computer: await count(
+      devicePairCodes,
+      eq(devicePairCodes.tenantId, userId),
+    ),
+    chat: await count(chatLinkCodes, eq(chatLinkCodes.userId, userId)),
+    channel: await count(
+      deliveryChallenges,
+      eq(deliveryChallenges.ownerUserId, userId),
+    ),
+    outside: await count(
+      identityLinkChallenges,
+      eq(identityLinkChallenges.userId, userId),
+    ),
+    wechat: await count(
+      wechatBindAttempts,
+      eq(wechatBindAttempts.userId, userId),
+    ),
+    phones: await count(
+      pushDevices,
+      and(eq(pushDevices.ownerUserId, userId), eq(pushDevices.enabled, true)),
+    ),
+    app: (
+      await database
+        .select({ outcome: pendingAuthorizations.outcome })
+        .from(pendingAuthorizations)
+        .where(eq(pendingAuthorizations.actorId, userId))
+    )[0]?.outcome,
+  };
+}
+
+const ALL_BEGUN = {
+  desktop: 1,
+  otherwise: 1,
+  // The one that `setUp` used stays on file.
+  computer: 2,
+  chat: 1,
+  channel: 1,
+  outside: 1,
+  wechat: 1,
+  phones: 1,
+  app: null,
+};
+
 describe("whoever an administrator found to be somebody else", () => {
   test("keeps none of the ways in that were set up since they came", async () => {
     const { who, userId, joined } = await shared();
@@ -315,117 +456,38 @@ describe("whoever an administrator found to be somebody else", () => {
 
   test("nor a code that was never used", async () => {
     const { who, userId, joined } = await shared();
-    const { connectionId, agentId, channelId } = await setUp(
-      userId,
-      new Date(joined.getTime() - 1),
-    );
-    const devices = createDeviceStore(database);
-    const pairing = await devices.mintPairCode(userId, userId);
-    const expiresAt = new Date(Date.now() + HOUR);
-    const id = randomUUID();
-    const mine = `electron:${id}`;
-    const others = `electron:${randomUUID()}`;
-    await database.insert(verifications).values(
-      [
-        [mine, userId],
-        [others, admin],
-      ].map(([identifier = "", of = ""]) => ({
-        id: identifier,
-        identifier,
-        value: JSON.stringify({ userId: of, state: "desktop" }),
-        expiresAt,
-      })),
-    );
-    const server = `gmail-${id}`;
-    await database.insert(mcpServers).values({
-      id: server,
-      tenantId: "team",
-      title: "Gmail",
-      vendor: "Arcade",
-      url: "arcade://gmail",
-      provenance: "arcade",
-      authScheme: "OAUTH2",
-      accountMode: "personal",
-    });
-    await runAsTenant(userId, async () => {
-      await database
-        .insert(chatLinkCodes)
-        .values({ code: id, connectionId, userId, expiresAt });
-      await database.insert(deliveryChallenges).values({
-        id,
-        ownerUserId: userId,
-        channelId,
-        agentId,
-        threadId: id,
-        transport: "telegram",
-        expiresAt,
-      } as never);
-      await database.insert(identityLinkChallenges).values({
-        tokenHash: createHash("sha256").update(id).digest("hex"),
-        provider: "github",
-        userId,
-        expiresAt,
-      });
-      await database.insert(wechatBindAttempts).values({
-        id,
-        userId,
-        qrcode: id,
-        expiresAt,
-      });
-      await database.insert(pushDevices).values({
-        id,
-        ownerUserId: userId,
-        token: id,
-        projectId: "app",
-        platform: "android",
-      });
-      await database.insert(pendingAuthorizations).values({
-        actorId: userId,
-        userId,
-        serverId: server,
-        holder: "person",
-        vendorUserId: userId,
-      });
-    });
-
+    const before = new Date(joined.getTime() - 1);
+    const code = await begin(userId, await setUp(userId, before));
     await settle(who, "different");
+    expect(await begun(userId)).toEqual({
+      ...ALL_BEGUN,
+      desktop: 0,
+      computer: 1,
+      chat: 0,
+      channel: 0,
+      outside: 0,
+      wechat: 0,
+      phones: 0,
+      app: "withdrawn",
+    });
     expect(
-      await devices.redeemPairCode({
-        code: pairing.code,
+      await createDeviceStore(database).redeemPairCode({
+        code,
         deviceId: randomUUID(),
         name: "他的电脑",
         platform: null,
       }),
     ).toBeNull();
-    const left = await database
-      .select({ identifier: verifications.identifier })
-      .from(verifications)
-      .where(sql`${verifications.identifier} in (${mine}, ${others})`);
-    expect(left).toEqual([{ identifier: others }]);
-    for (const [table, column] of [
-      [chatLinkCodes, chatLinkCodes.userId],
-      [deliveryChallenges, deliveryChallenges.ownerUserId],
-      [identityLinkChallenges, identityLinkChallenges.userId],
-      [wechatBindAttempts, wechatBindAttempts.userId],
-    ] as const)
-      expect(
-        await database
-          .select({ one: sql`1` })
-          .from(table)
-          .where(eq(column, userId)),
-      ).toEqual([]);
-    expect(
-      await database
-        .select({ enabled: pushDevices.enabled })
-        .from(pushDevices)
-        .where(eq(pushDevices.ownerUserId, userId)),
-    ).toEqual([{ enabled: false }]);
-    expect(
-      await database
-        .select({ outcome: pendingAuthorizations.outcome })
-        .from(pendingAuthorizations)
-        .where(eq(pendingAuthorizations.actorId, userId)),
-    ).toEqual([{ outcome: "withdrawn" }]);
+  });
+
+  test("while nobody else loses any of that", async () => {
+    const { who, joined } = await shared();
+    const other = await colleague("user");
+    const theirs = await setUp(other, new Date(joined.getTime() + 1));
+    await begin(other, theirs);
+    await settle(who, "different");
+    expect(await working(other, theirs.token)).toEqual(ALL_WORKING);
+    expect(await begun(other)).toEqual(ALL_BEGUN);
   });
 
   test("nor a sign-in of their own that vouches for the address, wherever the directory has them", async () => {
@@ -646,11 +708,24 @@ describe("whoever an administrator found to be somebody else", () => {
       createdAt: new Date(joined.getTime() + 1),
       updatedAt: new Date(),
     });
+    // Also when a later one is theirs as well: they had been there since the first.
+    await database.insert(accounts).values({
+      id: randomUUID(),
+      accountId: who.id,
+      providerId: "acme",
+      userId,
+      createdAt: new Date(joined.getTime() + 2),
+      updatedAt: new Date(),
+    });
     await settle(who, "different");
     expect((await accountsOf(userId)).map((row) => row.providerId)).toEqual([
       "github",
     ]);
-    expect(await disconnectedFor(userId)).toEqual(["okta", "google"]);
+    expect((await disconnectedFor(userId))?.sort()).toEqual([
+      "acme",
+      "google",
+      "okta",
+    ]);
     // The owner's own way in is the one there was before.
     expect((await app.social("github", github, claimsOf(who))).userId).toBe(
       userId,
@@ -683,13 +758,27 @@ describe("whoever an administrator found to be somebody else", () => {
           .from(users)
           .where(eq(users.id, userId))
       )[0]?.at;
-    const later = new Date(joined.getTime() + HOUR);
     await database
       .update(users)
-      .set({ lastSignedInAt: later })
+      .set({ lastSignedInAt: new Date(joined.getTime() + HOUR) })
       .where(eq(users.id, userId));
     await settle(who, "different");
     expect(await lastSignedIn()).toEqual(joined);
+  });
+
+  test("nor later than they did, when that was before", async () => {
+    const { who, userId, joined } = await shared();
+    const earlier = new Date(joined.getTime() - HOUR);
+    await database
+      .update(users)
+      .set({ lastSignedInAt: earlier })
+      .where(eq(users.id, userId));
+    await settle(who, "different");
+    const [row] = await database
+      .select({ at: users.lastSignedInAt })
+      .from(users)
+      .where(eq(users.id, userId));
+    expect(row?.at).toEqual(earlier);
   });
 
   test("while an account they never came into is left as it is", async () => {

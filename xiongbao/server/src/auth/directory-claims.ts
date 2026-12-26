@@ -664,7 +664,8 @@ export function createDirectoryClaims(
               rows.map(({ claim }) => claim.userId),
             ),
           )
-          .orderBy(accounts.accountId)
+          // Two companies' may carry the same id, and what is shown must not change by itself.
+          .orderBy(accounts.accountId, accounts.id)
       : [];
     const accountsBound = await boundTo(
       transaction,

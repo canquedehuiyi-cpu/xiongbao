@@ -254,6 +254,16 @@ describe("whoever the directory gives the entry of somebody it had stopped", () 
       expect(await bannedBy(who.email)).toBe("scim:directory");
       expect((await resend()).status).toBe(200);
       expect(await bannedBy(who.email)).toBeUndefined();
+      const [row] = await database
+        .select({ payload: auditEvents.payload })
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.eventType, "person.reprovisioned"),
+            eq(auditEvents.targetId, userId),
+          ),
+        );
+      expect(row?.payload).toMatchObject({ confirmedBy: admin });
       expect(await arrive(who)).toEqual({ userId, error: null });
       expect(await desk.find(admin, who)).toBeUndefined();
     });
@@ -378,6 +388,16 @@ describe("whoever the directory gives the entry of somebody it had stopped", () 
     await app.directorySends(scimId, { ...sent(who), active: true });
     expect(await arrive(who)).toEqual({ userId, error: null });
     expect(await desk.find(admin, who)).toBeUndefined();
+  });
+
+  test("nor when that sign-in shows that they have an account of their own", async () => {
+    const { app, arrive, old, scimId } = await replaced();
+    const next = person("next");
+    const own = await arrive(next);
+    const resent = { email: old.email, externalId: next.id, active: true };
+    expect((await app.directoryResends(scimId, resent)).status).toBe(409);
+    expect(await bannedBy(old.email)).toBe("scim:directory");
+    expect(await arrive(next)).toEqual({ userId: own.userId, error: null });
   });
 
   test("and whoever it stopped comes back by themselves under the id they had", async () => {
@@ -1704,7 +1724,12 @@ describe("an answer is about what the administrator saw", () => {
   test("and what lets it lapse runs nothing of whoever changes the roles", async () => {
     const second = await colleague("admin");
     const { client } = connected("TEST_ROLE_WRITER_DATABASE_URL");
+    const { client: owner } = connected("TEST_DATABASE_ADMIN_URL");
     try {
+      // Whatever else is done when a role goes answers for itself.
+      await owner.unsafe(`
+        ALTER TABLE user_roles DISABLE TRIGGER USER;
+        ALTER TABLE user_roles ENABLE TRIGGER xiongbao_directory_answers_leave;`);
       // The function is the owner's, and a type of this name in the session's own schema would come first.
       const ran = await client.begin(async (transaction) => {
         await transaction.unsafe(`
@@ -1718,6 +1743,8 @@ describe("an answer is about what the administrator saw", () => {
       });
       expect(ran).toEqual([]);
     } finally {
+      await owner.unsafe("ALTER TABLE user_roles ENABLE TRIGGER USER");
+      await owner.end({ timeout: 5 });
       await client.end({ timeout: 5 });
     }
   });
