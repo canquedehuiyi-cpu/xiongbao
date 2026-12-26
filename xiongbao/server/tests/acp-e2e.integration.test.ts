@@ -10,11 +10,15 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type BaseEvent, EventType, type RunAgentInput } from "@ag-ui/client";
+import { RunBuiltAgent } from "@xiongbao/toolkit/runtime/agents";
 import { and, eq, inArray, like } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { createAcpClient } from "../../runner/src/acp/client";
 import { type AcpHost, createAcpHost } from "../../runner/src/acp/host";
-import type { FakeAcpScript } from "../../runner/tests/fixtures/fake-acp-agent";
+import type {
+  FakeAcpScript,
+  FakeStep,
+} from "../../runner/tests/fixtures/fake-acp-agent";
 import {
   createDroppedTurnNotices,
   takeBackAcpTurns,
@@ -35,7 +39,7 @@ import {
   createAcpEmployeeLoader,
   createAcpPermissionBridge,
 } from "../src/agents/acp/permissions";
-import { createAcpRelay } from "../src/agents/acp/relay";
+import { type AcpRelay, createAcpRelay } from "../src/agents/acp/relay";
 import { createExternalAgentRoutes } from "../src/agents/acp/routes";
 import { type AcpTurnRow, createAcpTurnStore } from "../src/agents/acp/turns";
 import {
@@ -60,6 +64,7 @@ import {
   intelligenceChannelMappings,
   OFFLINE_AFTER_MS,
   registeredDevices,
+  revokedAccess,
   subscriptions,
   tasks,
   threadRunEvents,
@@ -77,14 +82,17 @@ import {
   runnerMessage,
   runnerOpen,
 } from "../src/devices/socket";
-import { createDeviceStore, type DeviceStore } from "../src/devices/store";
+import { createDeviceStore } from "../src/devices/store";
 import { createQuotaService } from "../src/quota/limits";
 import { CARD_CUT_REASON, holdCards } from "../src/tasks/account-cut";
 import { createTaskProjector } from "../src/tasks/projector";
+import { isAccessRevoked } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
 import { provisionTenant } from "../src/tenant/provisioning";
 import { withWorkSignIn } from "../src/tenant/sign-in-frame";
+import { createChatServerTools } from "../src/threads/chat-server-tools";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import { saidAll } from "../src/threads/stopped-runs";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /*
@@ -189,6 +197,9 @@ afterEach(async () => {
       await database
         .delete(subscriptions)
         .where(eq(subscriptions.tenantId, tenant));
+      await database
+        .delete(revokedAccess)
+        .where(eq(revokedAccess.email, `${tenant}@example.test`));
       await database.delete(users).where(eq(users.id, tenant));
     }
   });
@@ -215,20 +226,21 @@ async function computer(owner: AgentActor) {
   const deviceId = `${prefix}-laptop-${randomUUID()}`;
   const id = randomUUID();
   const workdirRef = `fld_${randomBytes(16).toString("base64url")}`;
+  const credentialVersion = randomUUID();
   await runAsTenant(owner.id, () =>
     database.insert(registeredDevices).values({
       id,
       tenantId: owner.id,
       deviceId,
       name: "何总的 MacBook Pro",
-      tokenHash: randomUUID(),
+      tokenHash: credentialVersion,
       lastSeenAt: new Date(),
       roots: [{ ref: workdirRef, name: "web" }],
       apps: [],
       pairedByUserId: owner.id,
     }),
   );
-  return { id, deviceId, workdirRef };
+  return { id, deviceId, workdirRef, credentialVersion };
 }
 
 /** The routes a signed-in person reaches, framed as production frames them. */
@@ -370,19 +382,28 @@ type DeviceSide = {
  */
 async function deployment(
   hirer: AgentActor,
-  device: { deviceId: string },
+  device: { id: string; deviceId: string; credentialVersion: string },
   options: { script?: FakeAcpScript; computer?: DeviceSide } = {},
 ) {
   const target = { tenantId: hirer.id, deviceId: device.deviceId };
   const announced: { threadId: string; text: string; failed: boolean }[] = [];
-  const channel = createDeviceChannel();
+  const channel = createDeviceChannel({
+    authorize: (where, version) => deviceStore.isRegistered(where, version),
+    leaving: (where) => relay.leave(where),
+  });
   const turns = createAcpTurnStore(database);
   const projector = createTaskProjector(database, undefined, quota);
   const runner = new PostgresAgentRunner(database, projector);
+  // As copilot.ts wires it: a message sent from the page is run with the server's tools around it.
+  const chatTools = createChatServerTools({
+    toolsForTurn: async () => [],
+    holds: () => true,
+  });
+  chatTools.watch(runner);
   let startAcpTurn: AcpTurnStarter | undefined;
   let bridgeLate: AcpPermissionBridge | undefined;
   // As index.ts wires it.
-  const relay = createAcpRelay({
+  const relay: AcpRelay = createAcpRelay({
     channel,
     turns,
     startQueuedTurn: async (row) => {
@@ -393,6 +414,7 @@ async function deployment(
       if (!startAcpTurn) throw new Error("not yet");
       return startAcpTurn.adopt(row);
     },
+    suspended: (tenantId) => isAccessRevoked(database, tenantId),
     permission: (row, frame) => {
       void bridgeLate?.onRequest(acpPermissionRequestOf(row, frame));
     },
@@ -500,25 +522,20 @@ async function deployment(
     options.computer ?? newComputer(options.script ?? SCRIPT);
   const { host, received, spawns } = computerSide;
 
-  /*
-   * One runner connection. The device's credential check is not this test's (device-apps covers
-   * pairing); its heartbeat writes the real `last_seen_at` every replica reads.
-   */
-  const socketStore = {
-    ...deviceStore,
-    isCurrent: async () => true,
-  } as DeviceStore;
+  // One runner connection: its heartbeat writes the real `last_seen_at` every replica reads.
   const down: Frame[] = [];
   let socket: RunnerSocketLike | null = null;
   const socketOptions = { acp: relay };
+  /** Why the server closed the connection, each time it did. */
+  const closed: (string | undefined)[] = [];
   const connect = async () => {
     const ws: RunnerSocketLike = {
       data: {
         runner: {
-          id: "registration",
+          id: device.id,
           tenantId: hirer.id,
           deviceId: device.deviceId,
-          credentialVersion: "v1",
+          credentialVersion: device.credentialVersion,
         },
       },
       send: (value) => {
@@ -529,15 +546,19 @@ async function deployment(
           void host.handle(frame);
         }
       },
-      close: () => undefined,
+      // What is written before it still arrives; then the computer goes on without a server.
+      close: (_code, reason) => {
+        closed.push(reason);
+        if (socket === ws) disconnect();
+      },
     };
-    await runnerOpen(ws, socketStore, channel, undefined, relay);
+    await runnerOpen(ws, deviceStore, channel, undefined, relay);
     socket = ws;
     host.attach((frame) => {
       if (socket !== ws) throw new Error("The runner socket is not open.");
       void runnerMessage(
         ws,
-        socketStore,
+        deviceStore,
         channel,
         JSON.stringify(frame),
         undefined,
@@ -551,7 +572,7 @@ async function deployment(
     host.heartbeatSent();
     await runnerMessage(
       ws,
-      socketStore,
+      deviceStore,
       channel,
       JSON.stringify({ type: "heartbeat" }),
       undefined,
@@ -566,13 +587,24 @@ async function deployment(
   };
 
   /** A person's turn in their 1:1 conversation with the employee, as the runtime runs it. */
-  const say = async (agentId: string, threadId: string, text: string) => {
+  const say = async (
+    agentId: string,
+    threadId: string,
+    text: string,
+    { fromPage = false } = {},
+  ) => {
     const employee = await runAsTenant(hirer.id, () =>
       loadDeviceAcpEmployee(database, agentId),
     );
     if (!employee) throw new Error("no employee");
-    const agent = deviceAcpAgentFor(employee, { tenantId: hirer.id });
-    if (!agent) throw new Error("no external employee runtime");
+    const device = deviceAcpAgentFor(employee, { tenantId: hirer.id });
+    if (!device) throw new Error("no external employee runtime");
+    // As copilot.ts hands it to the runner: built anew for every run.
+    const agent = new RunBuiltAgent(
+      { agentId, description: employee.name },
+      device,
+      async () => device.clone(),
+    );
     const input: RunAgentInput = {
       threadId,
       runId: `${prefix}-run-${randomUUID().slice(0, 8)}`,
@@ -580,8 +612,9 @@ async function deployment(
       tools: [],
       context: [],
       state: {},
-      forwardedProps: {},
+      forwardedProps: fromPage ? { computerTools: "server" } : {},
     };
+    if (fromPage) chatTools.attach({ [agentId]: agent }, hirer);
     agent.threadId = threadId;
     agent.setMessages(input.messages);
     const events: BaseEvent[] = [];
@@ -691,7 +724,8 @@ async function deployment(
     runAsTenant(hirer.id, () => runner.stop({ threadId }));
 
   /** The person's 熊宝 account is cut: what they had running stops. */
-  const stopTenant = () => runner.stopTenant(hirer.id, { keepOwn: true });
+  const stopTenant = ({ keepOwn = true } = {}) =>
+    runner.stopTenant(hirer.id, { keepOwn });
 
   const closeCard = (tenantId: string, runRef: string) =>
     projector.finished({
@@ -724,6 +758,7 @@ async function deployment(
     approvalRows,
     turnRows,
     down,
+    closed,
     received,
     spawns,
   };
@@ -1534,5 +1569,237 @@ describe("an external employee, end to end", () => {
     expect((await d.turnRows(agentId)).map((row) => row.status).sort()).toEqual(
       ["cancelled", "done"],
     );
+  }, 60_000);
+
+  /** A turn of this script at work on the computer, asked for with a 熊宝 sign-in. */
+  const atWork = async (
+    steps: FakeStep[],
+    { fromPage }: { fromPage: boolean },
+  ) => {
+    const hirer = await person();
+    const device = await computer(hirer);
+    const d = await deployment(hirer, device, {
+      script: {
+        ...SCRIPT,
+        turns: [{ steps }, { steps: [{ update: chunk("第二件做完了。") }] }],
+      },
+    });
+    const agentId = await hire(d, device);
+    await d.connect();
+    await d.beat();
+    const threadId = `${prefix}-thread-${randomUUID().slice(0, 8)}`;
+    const run = await withWorkSignIn(hirer.id, "xiongbao", () =>
+      d.say(agentId, threadId, "推送一下", { fromPage }),
+    );
+    await until(() => texts(run.events).includes("在做。"), "the work");
+    return { hirer, device, d, agentId, threadId, run };
+  };
+  /** Says nothing more until it is told to stop: only the cancel itself can end it. */
+  const quiet: FakeStep[] = [
+    { update: chunk("在做。") },
+    { waitForCancel: true },
+  ];
+  /** Goes on to its end unless it is told to stop. */
+  const talkingFor = (sleepMs: number): FakeStep[] => [
+    { update: chunk("在做。") },
+    { sleepMs },
+    { update: chunk("还在做。") },
+    { sleepMs },
+    { update: chunk("已推送，做完了。") },
+  ];
+  const talking = talkingFor(400);
+  /** Still at work when the check of every second (devices/channel.ts) finds the person disabled. */
+  const talkingLong = talkingFor(1_500);
+  type AtWork = Awaited<ReturnType<typeof atWork>>;
+  /** Every way a running turn is stopped, as index.ts carries it out. */
+  const ways = {
+    "its person's Stop": ({ d, threadId }: AtWork) => d.stop(threadId),
+    "the 熊宝 account is cut": async ({ d, hirer }: AtWork) => {
+      await runAsTenant(hirer.id, () =>
+        database.transaction((tx) =>
+          takeBackAcpTurns(tx, hirer.id, { keepOwn: true }),
+        ),
+      );
+      return d.stopTenant();
+    },
+    "the whole account is disabled": async ({ d, hirer }: AtWork) => {
+      await runAsTenant(hirer.id, () =>
+        database.transaction((tx) =>
+          takeBackAcpTurns(tx, hirer.id, { keepOwn: false }),
+        ),
+      );
+      return d.stopTenant({ keepOwn: false });
+    },
+  };
+  /** An administrator disables the person: all it does is write this, and every process finds out by itself. */
+  const disable = ({ hirer }: { hirer: AgentActor }) =>
+    runAsTenant("platform", () =>
+      database.insert(revokedAccess).values({
+        email: `${hirer.id}@example.test`,
+        revokedBy: "an administrator",
+      }),
+    );
+  const enable = ({ hirer }: { hirer: AgentActor }) =>
+    runAsTenant("platform", () =>
+      database
+        .delete(revokedAccess)
+        .where(eq(revokedAccess.email, `${hirer.id}@example.test`)),
+    );
+  /** The computer was told, once, and nothing of the turn went on or was said after it. */
+  const isOver = async (
+    { d, agentId, threadId, run, hirer }: AtWork,
+    row: AcpTurnRow["status"] = "cancelled",
+    /** Once per connection: one that comes back repeats what it had said, and is told again. */
+    told = 1,
+  ) => {
+    await until(() => run.state.done, "the stopped run to end");
+    await until(
+      () => d.received().some((message) => message.method === "session/cancel"),
+      "the agent to be told",
+    );
+    // Past the point where the script would have been done.
+    await Bun.sleep(1_200);
+    expect(d.down.filter((frame) => frame.type === "acp.cancel")).toHaveLength(
+      told,
+    );
+    expect((await d.turnRows(agentId)).map(({ status }) => status)).toEqual([
+      row,
+    ]);
+    const runs = await runAsTenant(hirer.id, () =>
+      database
+        .select({ id: threadRuns.id })
+        .from(threadRuns)
+        .where(eq(threadRuns.threadId, threadId)),
+    );
+    expect(runs).toEqual([{ id: run.runId }]);
+    const said = JSON.stringify(await d.threadEvents(threadId));
+    expect(said).toContain("在做。");
+    expect(said).not.toContain("做完了");
+    expect(d.announced).toEqual([]);
+    expect((await d.card(run.runId))[0]?.status).toBe("failed");
+  };
+
+  for (const [way, stop] of Object.entries(ways))
+    for (const [kind, steps] of Object.entries({ quiet, talking }))
+      for (const fromPage of [true, false])
+        test(`${way} while the employee is at work (${kind}, ${fromPage ? "asked from the page" : "asked elsewhere"}): the computer is told, and nothing of it goes on`, async () => {
+          const turn = await atWork(steps, { fromPage });
+          expect(await stop(turn)).toBeTruthy();
+          await isOver(turn);
+        }, 60_000);
+
+  for (const [kind, steps] of Object.entries({ quiet, talking: talkingLong }))
+    for (const fromPage of [true, false])
+      test(`an administrator disables the person while the employee is at work (${kind}, ${fromPage ? "asked from the page" : "asked elsewhere"}): the computer is told before its connection is closed`, async () => {
+        const turn = await atWork(steps, { fromPage });
+        await disable(turn);
+        await isOver(turn, "interrupted");
+        expect(turn.d.closed).toEqual(["Device access was revoked."]);
+        // Whoever set it to work is told it stopped for its person, not that somebody pressed Stop.
+        await expect(
+          saidAll({
+            runId: turn.run.runId,
+            ownerUserId: turn.hirer.id,
+            agentId: turn.agentId,
+          }),
+        ).rejects.toThrow("The headless turn was cancelled.");
+        // Past the check every running turn makes for itself (postgres-runner.ts `stopIfRevoked`).
+        await Bun.sleep(5_500);
+        await isOver(turn, "interrupted");
+      }, 60_000);
+
+  test("a person disabled while the employee works, and restored: the computer comes back, nothing of it goes on, and the next message is done", async () => {
+    const turn = await atWork(talkingLong, { fromPage: true });
+    const { d, threadId, agentId } = turn;
+    await disable(turn);
+    await isOver(turn, "interrupted");
+    await enable(turn);
+    await d.connect();
+    await d.beat();
+    await d.beat();
+    await isOver(turn, "interrupted", 2);
+    expect(
+      d.received().filter((message) => message.method === "session/cancel"),
+    ).toHaveLength(1);
+    const next = await d.say(agentId, threadId, "再做第二件", {
+      fromPage: true,
+    });
+    await until(() => next.state.done, "the next answer");
+    expect(texts(next.events)).toBe("第二件做完了。");
+  }, 60_000);
+
+  test("a person disabled while the employee waits for permission: the computer is told, and the approval expires", async () => {
+    const turn = await atWork([{ update: chunk("在做。") }, push], {
+      fromPage: true,
+    });
+    const { d } = turn;
+    await until(
+      async () => (await d.approvalRows())[0]?.status === "pending",
+      "the approval",
+    );
+    await disable(turn);
+    await isOver(turn, "interrupted");
+    expect((await d.approvalRows())[0]?.status).toBe("denied");
+  }, 60_000);
+
+  test("the computer is paired again while the employee works: nothing is stopped, and the work is done once it is back", async () => {
+    const turn = await atWork(
+      [
+        { update: chunk("在做。") },
+        { sleepMs: 2_500 },
+        { update: chunk("已推送，做完了。") },
+      ],
+      { fromPage: true },
+    );
+    const { d, device, hirer, run } = turn;
+    device.credentialVersion = randomUUID();
+    await runAsTenant(hirer.id, () =>
+      database
+        .update(registeredDevices)
+        .set({ tokenHash: device.credentialVersion })
+        .where(eq(registeredDevices.id, device.id)),
+    );
+    await until(() => d.closed.length === 1, "the old connection to close");
+    await d.connect();
+    await d.beat();
+    await until(() => run.state.done, "the work to be done");
+    expect(d.down.filter(({ type }) => type === "acp.cancel")).toEqual([]);
+    expect(texts(run.events)).toBe("在做。已推送，做完了。");
+  }, 60_000);
+
+  test("stopped from the page, the conversation goes on with the next message", async () => {
+    const turn = await atWork(quiet, { fromPage: true });
+    const { d, threadId, agentId } = turn;
+    await d.stop(threadId);
+    await isOver(turn);
+    const next = await d.say(agentId, threadId, "再做第二件", {
+      fromPage: true,
+    });
+    await until(() => next.state.done, "the next answer");
+    expect(texts(next.events)).toBe("第二件做完了。");
+  }, 60_000);
+
+  test("stopped while the computer's line had just dropped: told as it is back, and nothing of it goes on", async () => {
+    const turn = await atWork(quiet, { fromPage: true });
+    turn.d.disconnect();
+    await turn.d.stop(turn.threadId);
+    await until(() => turn.run.state.done, "the stopped run to end");
+    await turn.d.connect();
+    await turn.d.beat();
+    await isOver(turn);
+  }, 60_000);
+
+  test("stopped from the page while it waits for permission: its approval expires at once, and the computer is told", async () => {
+    const turn = await atWork([{ update: chunk("在做。") }, push], {
+      fromPage: true,
+    });
+    const { d, threadId } = turn;
+    await until(
+      async () => (await d.approvalRows())[0]?.status === "pending",
+      "the approval",
+    );
+    await d.stop(threadId);
+    await isOver(turn);
+    expect((await d.approvalRows())[0]?.status).toBe("denied");
   }, 60_000);
 });

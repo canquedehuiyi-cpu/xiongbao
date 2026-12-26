@@ -173,6 +173,11 @@ export function createDeviceChannel(options?: {
     target: DispatchTarget,
     credentialVersion?: string,
   ) => Promise<boolean>;
+  /**
+   * Called before a connection is closed because `authorize` says no, while it can still be written
+   * to: the last chance to tell the computer what to stop. Not when `authorize` failed.
+   */
+  leaving?: (target: DispatchTarget) => Promise<void>;
   validationIntervalMs?: number;
   /** Only for tests: {@link STOP_ANSWER_MS}. */
   stopAnswerMs?: number;
@@ -210,6 +215,28 @@ export function createDeviceChannel(options?: {
     entry.reject(error);
   };
 
+  /** Whether this connection may still be used. One that may not is closed. */
+  const stillAllowed = async (
+    target: DispatchTarget,
+    connectionId: string | undefined,
+    credentialVersion: string | undefined,
+  ): Promise<boolean> => {
+    // Undefined: it could not be asked.
+    const allowed = options?.authorize
+      ? await options
+          .authorize(target, credentialVersion)
+          .catch(() => undefined)
+      : true;
+    if (allowed) return true;
+    const live = () =>
+      connectionId !== undefined &&
+      byDevice.get(keyOf(target)) === connectionId;
+    if (allowed === false && live())
+      await options?.leaving?.(target).catch(() => undefined);
+    if (live()) self.revoke(target);
+    return false;
+  };
+
   const sendDirect = async <T>(
     target: DispatchTarget,
     action: string,
@@ -230,14 +257,10 @@ export function createDeviceChannel(options?: {
       const version = connectionId
         ? identities.get(connectionId)?.credentialVersion
         : undefined;
-      const valid = await options.authorize(target, version).catch(() => false);
-      if (!valid) {
-        if (connectionId && byDevice.get(keyOf(target)) === connectionId)
-          self.revoke(target);
+      if (!(await stillAllowed(target, connectionId, version)))
         throw new DeviceActionError(
           "This device registration is no longer valid.",
         );
-      }
       if (socket && byDevice.get(keyOf(target)) !== connectionId)
         throw new DeviceActionError(
           "The device connection changed before dispatch.",
@@ -401,13 +424,8 @@ export function createDeviceChannel(options?: {
 
     async validateConnections() {
       if (!options?.authorize) return;
-      for (const [id, identity] of [...identities]) {
-        const valid = await options
-          .authorize(identity.target, identity.credentialVersion)
-          .catch(() => false);
-        if (!valid && byDevice.get(keyOf(identity.target)) === id)
-          self.revoke(identity.target);
-      }
+      for (const [id, identity] of [...identities])
+        await stillAllowed(identity.target, id, identity.credentialVersion);
     },
 
     isReachable(target) {
@@ -562,19 +580,13 @@ export function createDeviceChannel(options?: {
       const version = connectionId
         ? identities.get(connectionId)?.credentialVersion
         : undefined;
-      return options
-        .authorize(target, version)
-        .catch(() => false)
-        .then((valid) => {
-          if (!valid) {
-            if (connectionId && byDevice.get(keyOf(target)) === connectionId)
-              self.revoke(target);
-            throw new DeviceActionError(
-              "This device registration is no longer valid.",
-            );
-          }
-          return offer();
-        });
+      return stillAllowed(target, connectionId, version).then((allowed) => {
+        if (!allowed)
+          throw new DeviceActionError(
+            "This device registration is no longer valid.",
+          );
+        return offer();
+      });
     },
 
     settle(from, frame, connectionId) {

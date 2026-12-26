@@ -125,8 +125,8 @@ export function createChatServerTools(options: {
   const turnTimeoutMs = options.turnTimeoutMs ?? TURN_LIMITS.workTurnTimeoutMs;
   const maxSegments = options.maxSegments ?? TURN_LIMITS.workToolSegments;
   const initiator = options.initiator ?? PERSON_INITIATOR;
-  /** The stop of each run the server is running tools for, by run id. */
-  const stops = new Map<string, () => void>();
+  /** The stop of each run the server is running tools for, by run id. `abort` stops its agent. */
+  const stops = new Map<string, (abort: () => void) => void>();
 
   const withoutDeclaration = (input: RunAgentInput): RunAgentInput => {
     const { [COMPUTER_TOOLS_PROP]: _declared, ...rest } =
@@ -273,13 +273,27 @@ export function createChatServerTools(options: {
           minutes: Math.max(1, Math.round(turnTimeoutMs / 60_000)),
         });
       };
-      /** A Stop: what runs is torn down, its calls answered, and the runner closes the run as stopped. */
-      const stop = () => {
-        if (ended) return;
-        inner?.unsubscribe();
-        for (const event of seen.closing(CUT_OFF_BY_STOP, CUT_OFF_BEFORE_START))
-          emit(event);
-        end();
+      /**
+       * A Stop: what runs is torn down, its calls answered, and the runner closes the run as stopped. The
+       * agent is stopped while its stream is still held: one let go of first takes the stop for nobody's
+       * (an external employee's turn went on on its computer). What it says to that is not the turn's.
+       */
+      const stop = (abort: () => void) => {
+        if (ended) return abort();
+        ended = true;
+        if (clock) clearTimeout(clock);
+        stops.delete(input.runId);
+        try {
+          abort();
+        } finally {
+          inner?.unsubscribe();
+          for (const event of seen.closing(
+            CUT_OFF_BY_STOP,
+            CUT_OFF_BEFORE_START,
+          ))
+            emit(event);
+          subscriber.complete();
+        }
       };
       stops.set(input.runId, stop);
       clock = setTimeout(() => wrapUp("time"), turnTimeoutMs);
@@ -392,11 +406,9 @@ export function createChatServerTools(options: {
         const abort = agent.abortRun;
         if (typeof abort !== "function") return;
         agent.abortRun = () => {
-          try {
-            stops.get(request.input.runId)?.();
-          } finally {
-            abort.call(agent);
-          }
+          const stop = stops.get(request.input.runId);
+          if (stop) stop(() => abort.call(agent));
+          else abort.call(agent);
         };
       };
       const run = runner.run.bind(runner);

@@ -455,6 +455,8 @@ class AcpRun {
   private turnId: string | null = null;
   private prompt: unknown[] = [];
   private phase: "starting" | "opening" | "running" | "over" = "starting";
+  /** Where the run was when its consumer went away ({@link dispose}): the turn may go on, and a stop still reaches it. */
+  private left: "starting" | "opening" | "running" | null = null;
   private loaded = true;
   private openError: string | null = null;
   private turnError: string | null = null;
@@ -1148,18 +1150,21 @@ class AcpRun {
     });
   }
 
-  /** Stop: the device is told to cancel, and the run ends here now. */
+  /**
+   * Stop: the device is told to cancel, and the run ends here now. Also once the consumer has gone away:
+   * whoever stops a run may let go of its stream first (`threads/chat-server-tools.ts` does).
+   */
   abort() {
-    if (this.phase === "over") return;
+    if (this.aborted || (this.phase === "over" && !this.left)) return;
     this.aborted = true;
+    const at = this.left ?? this.phase;
     const { turnId } = this;
     const cancelHere = (id: string) =>
       void this.config.turns
         .setStatus(this.config.tenantId, id, "cancelled")
         .catch(() => undefined);
-    if (turnId && this.phase === "running") {
-      const sent = this.config.relay.send(this.target, {
-        type: "acp.cancel",
+    if (turnId && at === "running") {
+      const sent = this.config.relay.stopTurn(this.target, {
         agentId: this.config.agentId,
         threadId: this.input.threadId,
         turnId,
@@ -1172,7 +1177,7 @@ class AcpRun {
         });
     }
     // Its prompt never went out: the device has nothing to cancel, the row is ended here.
-    else if (turnId && this.phase === "opening") cancelHere(turnId);
+    else if (turnId && at === "opening") cancelHere(turnId);
     this.handle.reject(new Error("the run was stopped"));
     this.finish([...this.note("这件活已停止。"), this.finished()]);
   }
@@ -1180,6 +1185,7 @@ class AcpRun {
   /** The consumer went away: nothing more is said, the turn itself is left to the device. */
   dispose() {
     if (this.phase === "over") return;
+    this.left = this.phase;
     this.release();
     this.phase = "over";
   }
@@ -1220,10 +1226,8 @@ export class DeviceAcpAgent extends AbstractAgent {
         const run = new AcpRun(this.config, input, subscriber, this.handle);
         this.current = run;
         run.start();
-        return () => {
-          run.dispose();
-          if (this.current === run) this.current = undefined;
-        };
+        // Still `current` afterwards: a stop that comes after this one still has to reach the device.
+        return () => run.dispose();
       }),
     );
   }

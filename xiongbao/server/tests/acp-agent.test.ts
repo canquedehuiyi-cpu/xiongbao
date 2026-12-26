@@ -682,6 +682,85 @@ describe("DeviceAcpAgent", () => {
     expect(t.ticks.size).toBe(0);
   });
 
+  describe("stopped by whoever has let go of its stream first (threads/chat-server-tools.ts)", () => {
+    test("the turn is cancelled on the device, once, and says nothing more", async () => {
+      const t = setup();
+      const agent = t.agent();
+      const run = watch(agent, input("长任务"));
+      await until(() => t.sent("acp.open").length === 1, "acp.open");
+      await t.device({ type: "acp.session", sessionId: "s", loaded: true });
+      await until(() => t.sent("acp.prompt").length === 1, "acp.prompt");
+      const said = run.events.length;
+      run.subscription.unsubscribe();
+      expect(t.sent("acp.cancel")).toEqual([]);
+      agent.abortRun();
+      agent.abortRun();
+      expect(t.sent("acp.cancel")).toHaveLength(1);
+      await until(() => t.turns.rows[0]?.status === "cancelled", "the cancel");
+      expect(run.events).toHaveLength(said);
+    });
+
+    test("before the prompt went out: the turn is over, not left holding its lane", async () => {
+      const t = setup();
+      const agent = t.agent();
+      const run = watch(agent, input("长任务"));
+      await until(() => t.sent("acp.open").length === 1, "acp.open");
+      run.subscription.unsubscribe();
+      agent.abortRun();
+      await until(() => t.turns.rows[0]?.status === "cancelled", "the cancel");
+      expect(t.sent("acp.prompt")).toEqual([]);
+      watch(t.agent(), input("下一件"));
+      await until(() => t.sent("acp.open").length === 2, "the next open");
+    });
+
+    test("while it was being claimed: it does not go back in the queue to start by itself", async () => {
+      const t = setup();
+      let answer!: (model: null) => void;
+      let asked = false;
+      const agent = t.agent({
+        model: () => {
+          asked = true;
+          return new Promise<null>((resolve) => {
+            answer = resolve;
+          });
+        },
+      });
+      const run = watch(agent, input("长任务"));
+      await until(() => asked, "the question");
+      run.subscription.unsubscribe();
+      agent.abortRun();
+      answer(null);
+      await until(() => t.turns.rows[0]?.status === "cancelled", "the cancel");
+      expect(t.sent("acp.open")).toEqual([]);
+    });
+
+    test("let go of and not stopped, the turn is left to the device", async () => {
+      const t = setup();
+      const run = watch(t.agent(), input("长任务"));
+      await until(() => t.sent("acp.open").length === 1, "acp.open");
+      await t.device({ type: "acp.session", sessionId: "s", loaded: true });
+      await until(() => t.sent("acp.prompt").length === 1, "acp.prompt");
+      run.subscription.unsubscribe();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(t.sent("acp.cancel")).toEqual([]);
+      expect(t.turns.rows[0]?.status).toBe("sent");
+    });
+
+    test("a stop after the turn has ended by itself reaches nobody", async () => {
+      const t = setup();
+      const agent = t.agent();
+      const run = watch(agent, input("长任务"));
+      await until(() => t.sent("acp.open").length === 1, "acp.open");
+      await t.device({ type: "acp.session", sessionId: "s", loaded: true });
+      await until(() => t.sent("acp.prompt").length === 1, "acp.prompt");
+      await t.device(end(String(t.sent("acp.prompt")[0]?.turnId)));
+      await until(() => run.state.done, "the run to end");
+      agent.abortRun();
+      expect(t.sent("acp.cancel")).toEqual([]);
+      expect(t.turns.rows[0]?.status).toBe("done");
+    });
+  });
+
   test("a clone keeps its configuration", async () => {
     const t = setup({ reachable: false });
     const cloned = t.agent().clone();

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { DeviceChannel, DispatchTarget } from "../../devices/channel";
+import { stoppingForLostAccess } from "../../threads/stopped-runs";
 import {
   type AcpTurnRow,
   type AcpTurnStore,
@@ -62,7 +63,9 @@ import {
  * STOPPED HERE, STILL RUNNING THERE. A turn the server already ended (`cancelled`, or `interrupted`)
  * that the device still works on (its inventory lists it running or awaiting, or it sends updates or
  * permission requests for it) is cancelled on the device: once per connection, so the device's lane
- * is not held behind a turn nobody waits for.
+ * is not held behind a turn nobody waits for. A run that was told to stop says so at once
+ * (`stopTurn`): from that moment on its turn has nobody following it and is not an orphan either, so
+ * no frame of it starts another run, whatever the computer had already sent.
  *
  * EVERY JOB HAS A DEADLINE (`jobTimeoutMs`). A query that hangs must not hold one device's chain for
  * ever (every later frame and heartbeat of the device waits on it, reconnecting included): past the
@@ -93,6 +96,24 @@ export type AcpRelay = {
   ): () => void;
   /** Writes a frame to the device from this process now; false when it is not connected here. */
   send(target: DispatchTarget, frame: Record<string, unknown>): boolean;
+  /**
+   * The run that carries this turn was told to stop: the device is told now, and the turn is ended
+   * `cancelled` here (its run closes its own card). From this call on nobody goes on with it. False
+   * when the device is not connected here: the row is left alone, and the device is told once it is back.
+   */
+  stopTurn(
+    target: DispatchTarget,
+    turn: { agentId: string; threadId: string; turnId: string },
+  ): boolean;
+  /**
+   * The device is not allowed on any more and its connection is about to be closed (`leaving` in
+   * devices/channel.ts). When its person's access was taken away (`suspended`), every turn on it is
+   * told to stop first: once the connection is gone it goes on by itself, and is not let back in to
+   * hear it. The turns a run here follows end `interrupted`; the row of one nobody follows is left to
+   * whatever settles what the person left unfinished. For any other reason nothing is stopped: a
+   * computer paired again comes back and goes on. Never throws, and never keeps the connection open long.
+   */
+  leave(target: DispatchTarget): Promise<void>;
   /**
    * Called once per heartbeat. Starts, through `startQueuedTurn`, the oldest queued turn of every
    * lane of this device with no turn on the device, and answers how many started. A turn is
@@ -153,6 +174,8 @@ export type AcpRelayDeps = {
    * closes its card; nobody else does otherwise). Never throws into the relay.
    */
   closed?: (turn: AcpClosedTurn, info: { followed: boolean }) => Promise<void>;
+  /** Whether this tenant's person has lost their access altogether (`leave`). Absent: nobody has. */
+  suspended?: (tenantId: string) => Promise<boolean>;
   /** `ACP_RELAY_JOB_TIMEOUT_MS` unless set. */
   jobTimeoutMs?: number;
   log?: (message: string) => void;
@@ -187,6 +210,8 @@ type Turn = {
   replayed: number;
 };
 
+/** How long `leave` may take: access that was taken away is not kept open for it. */
+const LEAVE_MS = 2_000;
 /** Heartbeats after an inventory before a turn it listed as ended, with no end since, is gone. */
 const ENDED_GRACE_BEATS = 2;
 /** Frames of no turn remembered per lane, to drop their replays. */
@@ -314,6 +339,8 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
   const runs = new Map<string, number>();
   /** turnId → a turn found over (see `FINALS_KEPT`). */
   const finals = new Map<string, Turn>();
+  /** Turns whose run was told to stop (`stopTurn`), until they are over in the database. */
+  const stopping = new Set<string>();
   /** `[connection, turnId]` → a cancel already sent there for a turn the server ended. */
   const cancelled = new Map<string, true>();
   /** turnId → the connection its `acp.prompt` last went out on. */
@@ -399,6 +426,7 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
     if (isFinalAcpTurnStatus(turn.status))
       remember(finals, turn.turnId, turn, FINALS_KEPT);
     promptedOn.delete(turn.turnId);
+    stopping.delete(turn.turnId);
     for (const requestId of turn.requests)
       requestTurn.delete(requestKey(turn, requestId));
     endedPending.get(keyOf(turn))?.delete(turn.turnId);
@@ -481,7 +509,8 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
     frame: Frame,
     always = false,
   ): Promise<void> {
-    const carried = followed(turn.turnId);
+    // The run a stop ended closes its own card, as one still following would.
+    const carried = followed(turn.turnId) || stopping.has(turn.turnId);
     if (!(await setStatus(turn, status))) return;
     deliver(turn.turnId, frame);
     forget(turn);
@@ -517,12 +546,17 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
 
   /**
    * Tells the device to stop a turn the server no longer waits for. `force`: whatever was sent
-   * before; otherwise once per connection (a replay of its frames would ask again and again).
+   * before; otherwise once per connection (a replay of its frames would ask again and again). False:
+   * the device is not connected here.
    */
-  function cancelOnDevice(target: DispatchTarget, turn: Turn, force = false) {
+  function cancelOnDevice(
+    target: DispatchTarget,
+    turn: Pick<Turn, "agentId" | "threadId" | "turnId">,
+    force = false,
+  ): boolean {
     const connection = channel.connectionOf(target);
     const key = JSON.stringify([connection, turn.turnId]);
-    if (!force && cancelled.has(key)) return;
+    if (!force && cancelled.has(key)) return true;
     const sent = channel.notify(target, {
       type: "acp.cancel",
       agentId: turn.agentId,
@@ -530,13 +564,34 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       turnId: turn.turnId,
     });
     if (sent) remember(cancelled, key, true, CANCELS_KEPT);
+    return sent;
   }
+
+  const endCancelled = (turn: Turn) =>
+    finish(
+      turn,
+      "cancelled",
+      {
+        type: "acp.turn.end",
+        agentId: turn.agentId,
+        threadId: turn.threadId,
+        turnId: turn.turnId,
+        stopReason: "cancelled",
+      },
+      true,
+    );
 
   /**
    * A run of this process follows this live turn, or it is ended here (false: its frame is not taken
    * in). See NOBODY FOLLOWS IT HERE in the header.
    */
   async function follow(from: DispatchTarget, turn: Turn): Promise<boolean> {
+    // Its run was told to stop and the row does not say so yet: over all the same.
+    if (stopping.has(turn.turnId)) {
+      cancelOnDevice(from, turn);
+      await endCancelled(turn);
+      return false;
+    }
     if (!deps.adoptTurn) return true;
     if (followed(turn.turnId) || starting.has(turn.turnId)) return true;
     // Read again: it may have ended on another server, and the adopted run starts from the stored row.
@@ -887,7 +942,26 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
     return started;
   }
 
-  return {
+  /** The person of this device has lost their access: see `leave`. */
+  async function stopForLostAccess({
+    tenantId,
+    deviceId,
+  }: DispatchTarget): Promise<void> {
+    if (!deps.suspended || !(await guarded(deps.suspended(tenantId)))) return;
+    const target = { tenantId, deviceId };
+    for (const row of await turns.activeForDevice(tenantId, deviceId)) {
+      cancelOnDevice(target, row);
+      // One told to stop already ends by itself.
+      if (!followed(row.turnId) || stopping.has(row.turnId)) continue;
+      const turn = known.get(row.turnId) ?? fromRow(row);
+      // Not waited for: what its run does as it ends is no reason to keep the connection open.
+      void stoppingForLostAccess(() =>
+        jobScope.exit(() => serial(target, () => interrupt(turn), false)),
+      ).catch(() => undefined);
+    }
+  }
+
+  const relay: AcpRelay = {
     fromRunner(from, frame) {
       const type = frame.type;
       if (typeof type !== "string" || !type.startsWith("acp.")) return;
@@ -970,6 +1044,33 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       return true;
     },
 
+    stopTurn(target, turn) {
+      // Over by itself meanwhile: there is nothing to stop.
+      if (finals.has(turn.turnId)) return true;
+      stopping.add(turn.turnId);
+      if (!cancelOnDevice(target, turn, true)) return false;
+      // Failed (the database): the turn's next frame ends it (`follow`).
+      void relay
+        .cancelTurn(target.tenantId, turn.turnId)
+        .catch(() => undefined);
+      return true;
+    },
+
+    async leave(target) {
+      const scope = { expired: false };
+      await withDeadline(
+        jobScope.run(scope, () => stopForLostAccess(target)),
+        LEAVE_MS,
+        () => {
+          scope.expired = true;
+        },
+      ).catch((error: unknown) =>
+        log(
+          `acp: ${target.tenantId}/${target.deviceId} could not be told to stop before it was let go: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      );
+    },
+
     resumeQueued(target) {
       return resume(target, true);
     },
@@ -986,19 +1087,9 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
           if (isFinalAcpTurnStatus(row.status)) return "over";
           const turn = known.get(turnId) ?? fromRow(row);
           // On the device already (or being started there): it is told to stop.
-          if (row.status !== "queued") cancelOnDevice(target, turn, true);
-          await finish(
-            turn,
-            "cancelled",
-            {
-              type: "acp.turn.end",
-              agentId: turn.agentId,
-              threadId: turn.threadId,
-              turnId,
-              stopReason: "cancelled",
-            },
-            true,
-          );
+          if (row.status !== "queued")
+            cancelOnDevice(target, turn, !stopping.has(turnId));
+          await endCancelled(turn);
           return turn.status === "cancelled" ? "cancelled" : "over";
         },
         false,
@@ -1015,4 +1106,5 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       return ok;
     },
   };
+  return relay;
 }

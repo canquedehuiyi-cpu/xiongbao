@@ -1019,6 +1019,7 @@ await startupLifecycle.run(async (startup) => {
   const deviceChannel = createDeviceChannel({
     queue: deviceQueue,
     authorize: (target, version) => deviceStore.isRegistered(target, version),
+    leaving: (target) => acpRelay.leave(target),
     afterFlush: async (target) => {
       await queuedResults?.announce(target).catch(() => undefined);
       await tellDroppedTurns?.(target.tenantId).catch(() => undefined);
@@ -1095,6 +1096,7 @@ await startupLifecycle.run(async (startup) => {
         throw new Error("外部员工的轮次在这台服务器上还不能运行。");
       return startAcpTurn.adopt(row);
     },
+    suspended: (tenantId) => isAccessRevoked(database, tenantId),
     // A permission request no run carries still reaches its hirer.
     permission: (row, frame) => {
       void acpPermissionBridge?.onRequest(acpPermissionRequestOf(row, frame));
