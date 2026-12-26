@@ -592,7 +592,7 @@ export function createResponsibilityEngine(options: {
           if (result.stopped) {
             // Unless it was their account being disabled: then it is void.
             if (await accessLost().catch(() => false)) {
-              await endVoid(carded, true);
+              await endVoid(carded || mayHaveCard, true);
               released = true;
             } else await failed(RUN_ENDED_EARLY, { ran: true });
             continue;
@@ -619,6 +619,8 @@ export function createResponsibilityEngine(options: {
           }
         } catch (error) {
           if (await accessLost().catch(() => false)) {
+            // The card of an earlier try or of its first half is closed too, also when this one never had
+            // the conversation, and so did nothing.
             await endVoid(
               carded || mayHaveCard,
               (!options.hold || conversation !== undefined) &&

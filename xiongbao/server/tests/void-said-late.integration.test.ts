@@ -16,6 +16,7 @@ import {
   firing,
   listingFiles,
   parkedWait,
+  runner,
   SaysHalf,
   setUp,
   talks,
@@ -69,6 +70,32 @@ for (const late of [true, false])
       configureTurnArtifacts(undefined);
     }
   }, 30_000);
+
+test("交还以后接着做到一半被停用停下，正在列文件时恢复：对话里不说成熊宝账号断开", async () => {
+  const { w, agent, f } = await goingOn();
+  const files = listingFiles();
+  try {
+    w.tools.current = [COMPUTER];
+    const ticked = w.tick();
+    await agent.half;
+    await w.ban();
+    await runner.stopTenant(w.id);
+    agent.goOn();
+    await files.listing;
+    await w.back();
+    files.release();
+    await ticked;
+    const { status, card } = await f.read();
+    expect({ status, card, said: w.recorded }).toEqual({
+      status: "skipped",
+      card: "failed",
+      said: [],
+    });
+  } finally {
+    files.release();
+    configureTurnArtifacts(undefined);
+  }
+}, 30_000);
 
 test("交还以后接着做的一轮，停用期间才说完，收尾以后才恢复：运行记录和卡都是作废", async () => {
   const { w, agent, f } = await goingOn();
