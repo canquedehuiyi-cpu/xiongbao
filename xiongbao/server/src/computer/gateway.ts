@@ -76,9 +76,11 @@ import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import type { PinnedProject, ProjectRoot } from "../projects/context";
 import { pinnedProjectFor } from "../projects/pin";
 import { tenantFrame } from "../tenant/context";
-import { withUntrustedNotice } from "../untrusted-content";
 // --- end app discovery ---
+import { arrangementOf } from "../threads/called-off";
+import { withUntrustedNotice } from "../untrusted-content";
 import {
+  askedFrom,
   computerActionIdentity,
   computerActionOrigin,
 } from "./action-identity";
@@ -2108,14 +2110,26 @@ export function createComputerGateway(
      * Where this action's outcome belongs if it has to wait for a machine that is away: the run's
      * own conversation, held by the server, never the model's arguments.
      */
-    const origin = continuation?.threadId
+    const from = askedFrom.getStore();
+    const threadId = from?.threadId ?? continuation?.threadId;
+    const runId = from ? from.runId : continuation?.runId;
+    const initiator = actor.initiator ?? continuation?.initiator;
+    const by = arrangementOf(initiator);
+    // The step approved, or its turn gone on with: the person's last word on it.
+    const { at: cameBackAt, turn } = initiator?.resumed ?? {};
+    const wanted = decidedAt?.toISOString() ?? cameBackAt;
+    const origin = threadId
       ? {
           botId: seat.botId,
           actorId: actor.id,
-          threadId: continuation.threadId,
-          ...(continuation.toolCallId
+          threadId,
+          ...(continuation?.toolCallId
             ? { toolCallId: continuation.toolCallId }
             : {}),
+          ...(runId ? { runId } : {}),
+          ...(by ? { by } : {}),
+          ...(turn ? { turn } : {}),
+          ...(wanted ? { decidedAt: wanted } : {}),
         }
       : undefined;
     let result: T;

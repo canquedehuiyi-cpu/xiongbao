@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq } from "drizzle-orm";
+import { createBotLifecycleStore } from "../src/agents/lifecycle";
 import {
   type ApprovalContinuation,
   parseApprovalContinuation,
@@ -25,16 +26,23 @@ import {
   channels,
   computerWaits,
   intelligenceChannelMappings,
+  responsibilityRuns,
   routineRuns,
   routines,
   users,
+  workItems,
 } from "../src/db/schema";
+import { giveUpWaiting } from "../src/devices/queue";
 import { createLegalConsent } from "../src/legal/consent";
 import { configureConsentGate } from "../src/legal/gate";
-import { createWaitResumer } from "../src/passwords/resume";
+import {
+  createSignInResumer,
+  createWaitResumer,
+} from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createMemoryPasswordStore } from "../src/passwords/store";
 import type { SignInRequestRecord } from "../src/passwords/types";
+import { createResponsibilityStore } from "../src/responsibilities/store";
 import { beginTurn, endTurn } from "../src/tasks/turn-cards";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -85,6 +93,8 @@ type Handoff = {
   source: "model";
   createdAt: string;
   updatedAt: string;
+  finishedAt?: string;
+  leftOpen?: true;
   interruption?: string;
 };
 
@@ -161,14 +171,25 @@ function fakeComputer() {
       if (request) request.status = "taken";
       held = true;
     },
-    handBack: (id: string) => {
+    handBack: (
+      id: string,
+      how: Pick<Handoff, "finishedAt" | "leftOpen"> = {},
+    ) => {
       const request = handoffs.get(id);
-      if (request) request.status = "completed";
+      if (request)
+        Object.assign(
+          request,
+          { status: "completed", finishedAt: HANDED_BACK_AT },
+          how,
+        );
       held = false;
     },
     cancel: (id: string) => {
       const request = handoffs.get(id);
-      if (request) request.status = "cancelled";
+      if (request) {
+        request.status = "cancelled";
+        request.finishedAt = HANDED_BACK_AT;
+      }
     },
     /** The person types the value into the box: the computer keeps it, and clears the request. */
     enter: (value: string) => {
@@ -203,7 +224,9 @@ const snapshotFor = (
     initiator: { kind: "person" },
   });
 
-type Resumed = { wait: string; content: string };
+/** What the computer says of a request the person has dealt with. */
+const HANDED_BACK_AT = "2026-12-26T09:00:00.000Z";
+type Resumed = { wait: string; content: string; handedBackAt?: string };
 
 async function world(label: string, waits: { maxMs: number; pollMs: number }) {
   const tenant = await person(label);
@@ -273,8 +296,12 @@ async function world(label: string, waits: { maxMs: number; pollMs: number }) {
   const sweep = createComputerWaitSweep({
     store,
     gateway: computer.gateway as never,
-    resume: async (wait, content) => {
-      resumed.push({ wait: wait.id, content });
+    resume: async (wait, content, handedBackAt) => {
+      resumed.push({
+        wait: wait.id,
+        content,
+        ...(handedBackAt ? { handedBackAt } : {}),
+      });
     },
     log: () => undefined,
   });
@@ -380,6 +407,8 @@ describe("computer_request_help waits for the person", () => {
     const content = JSON.parse(w.resumed[0]?.content ?? "{}");
     expect(content.ok).toBe(true);
     expect(content.handoffStatus).toBe("completed");
+    // When they did, which the steps after it count from (`threads/called-off.ts`).
+    expect(w.resumed[0]?.handedBackAt).toBe(HANDED_BACK_AT);
     expect((await w.rows())[0]?.status).toBe("done");
     // Asked again: nothing more is carried on.
     await Promise.all(await w.sweep.tick());
@@ -417,6 +446,31 @@ describe("computer_request_help waits for the person", () => {
     }
   });
 
+  test("the wheel went back by itself when their screen closed: carried on, but they did not come back to it", async () => {
+    const w = await world("help-left", { maxMs: 100, pollMs: 10 });
+    await suspension(
+      w.call("computer_request_help", { reason: "Sign in" }, "h7"),
+    );
+    w.computer.handBack("req-h7", { leftOpen: true });
+    await Promise.all(await w.sweep.tick());
+    expect(w.resumed).toHaveLength(1);
+    expect(w.resumed[0]).not.toHaveProperty("handedBackAt");
+  });
+
+  test("a computer whose clock is ahead says they handed it back later: not after now", async () => {
+    const w = await world("help-ahead", { maxMs: 100, pollMs: 10 });
+    await suspension(
+      w.call("computer_request_help", { reason: "Sign in" }, "h8"),
+    );
+    const before = Date.now();
+    const finishedAt = new Date(before + 300_000).toISOString();
+    w.computer.handBack("req-h8", { finishedAt });
+    await Promise.all(await w.sweep.tick());
+    const at = Date.parse(w.resumed[0]?.handedBackAt ?? "");
+    expect(at).toBeGreaterThanOrEqual(before);
+    expect(at).toBeLessThanOrEqual(Date.now());
+  });
+
   test("cancelled after the wait ran out: the turn is carried on with the cancellation", async () => {
     const w = await world("help-late-cancel", { maxMs: 100, pollMs: 10 });
     await suspension(
@@ -429,6 +483,8 @@ describe("computer_request_help waits for the person", () => {
       ok: false,
       handoffStatus: "cancelled",
     });
+    // Nobody asked for the rest.
+    expect(w.resumed[0]).not.toHaveProperty("handedBackAt");
   });
 
   test("Stop ends the wait at once and withdraws a request nobody has taken", async () => {
@@ -904,6 +960,229 @@ describe("the sweep", () => {
   });
 });
 
+describe("the person takes the work back after the wait, while its conversation is in use", () => {
+  for (const kind of ["help", "secret"] as const)
+    for (const [way, why] of [
+      ["stop", "你就按了停止"],
+      ["pause", "这位员工就被暂停了"],
+    ] as const)
+      test(`${kind === "help" ? "the browser given back" : "a value entered"}, then ${way}: the turn does not begin, and they are told once`, async () => {
+        const label = `back-${kind}-${way}`;
+        const w = await world(label, { maxMs: 60, pollMs: 10 });
+        const threadId = `thread-${label}-${suite}`;
+        const channelId = `channel-${label}-${suite}`;
+        const agentId = `bot-${label}-${suite}`;
+        await runAsTenant(w.tenant, async () => {
+          await database.insert(agents).values({
+            id: agentId,
+            name: agentId,
+            type: "built_in",
+            configuration: {},
+          });
+          await database
+            .insert(channels)
+            .values({ id: channelId, name: "对话", description: "" });
+          await database.insert(intelligenceChannelMappings).values({
+            channelId,
+            userId: w.tenant,
+            threadId,
+          } as typeof intelligenceChannelMappings.$inferInsert);
+        });
+        await suspension(
+          kind === "help"
+            ? w.call("computer_request_help", { reason: "Sign in" }, "back")
+            : w.call(
+                "computer_request_secret",
+                { label: "密码", ref: "e1", snapshotId: 1 },
+                "back",
+              ),
+        );
+        let busy = true;
+        let begun = 0;
+        const replies: string[] = [];
+        const closed: unknown[] = [];
+        const resume = createWaitResumer({
+          database,
+          resumeResponsibility: async () => undefined,
+          continueTurn: async () => {
+            if (busy)
+              throw Object.assign(new Error("in use"), {
+                name: "ThreadBusyError",
+              });
+            begun += 1;
+            return {};
+          },
+          recordReply: async ({ text }) => void replies.push(text),
+          board: { finished: async (card) => void closed.push(card) },
+        });
+        const sweep = createComputerWaitSweep({
+          store: w.store,
+          gateway: w.computer.gateway as never,
+          resume: (wait, content, handedBackAt, answeredAt) =>
+            resume({
+              key: "waitId",
+              id: wait.id,
+              ownerUserId: wait.ownerUserId,
+              botId: agentId,
+              continuation: wait.continuation as Record<string, unknown>,
+              content,
+              ...(handedBackAt ? { cameBackAt: handedBackAt } : {}),
+              answeredAt,
+              messageId: () => `back-${wait.id}`,
+            }),
+          log: () => undefined,
+        });
+        const tick = async () => void (await Promise.all(await sweep.tick()));
+        // Stopped before they came back to it is not taken back: they did what it asked.
+        await runAsTenant(w.tenant, () =>
+          database.transaction((transaction) =>
+            giveUpWaiting(transaction, w.tenant, { threadId }),
+          ),
+        );
+        await Bun.sleep(5);
+        if (kind === "help")
+          w.computer.handBack("req-back", {
+            finishedAt: new Date().toISOString(),
+          });
+        else w.computer.enter(PASSWORD);
+        await tick();
+        await tick();
+        expect((await w.rows())[0]).toMatchObject({
+          status: "waiting",
+          attempts: 0,
+        });
+        expect(replies).toEqual([]);
+        await Bun.sleep(5);
+        await runAsTenant(w.tenant, async () => {
+          if (way === "stop")
+            return database.transaction((transaction) =>
+              giveUpWaiting(transaction, w.tenant, { threadId }),
+            );
+          const lifecycle = createBotLifecycleStore(database);
+          await lifecycle.pause(w.tenant, agentId);
+          await lifecycle.resume(w.tenant, agentId);
+        });
+        busy = false;
+        await tick();
+        await tick();
+        expect(begun).toBe(0);
+        expect(replies).toHaveLength(1);
+        expect(replies[0]).toContain(why);
+        expect(closed).toMatchObject([
+          { runRef: `run-${suite}`, stopped: true },
+        ]);
+        expect((await w.rows())[0]?.status).toBe("done");
+      });
+});
+
+test("a goal paused before its person was done at the computer: they are told, and its run does not wait for ever", async () => {
+  const owner = await person("goal-over");
+  const ids = {
+    agentId: `goal-over-bot-${suite}`,
+    channelId: `goal-over-channel-${suite}`,
+    threadId: `goal-over-thread-${suite}`,
+  };
+  const goals = createResponsibilityStore(database, {
+    resolveTarget: async () => ({ threadId: ids.threadId }),
+  });
+  const replies: string[] = [];
+  const closed: unknown[] = [];
+  const resume = createWaitResumer({
+    database,
+    resumeResponsibility: goals.resumeWaiting,
+    continueTurn: async () => ({}),
+    recordReply: async ({ text }) => void replies.push(text),
+    board: { finished: async (card) => void closed.push(card) },
+  });
+  await runAsTenant(owner, async () => {
+    await database.insert(agents).values({
+      id: ids.agentId,
+      name: ids.agentId,
+      type: "built_in",
+      configuration: {},
+    });
+    await database
+      .insert(channels)
+      .values({ id: ids.channelId, name: "对话", description: "" });
+    await database.insert(intelligenceChannelMappings).values({
+      channelId: ids.channelId,
+      userId: owner,
+      threadId: ids.threadId,
+    } as typeof intelligenceChannelMappings.$inferInsert);
+    const goal = await goals.create(owner, {
+      agentId: ids.agentId,
+      channelId: ids.channelId,
+      title: "每周报表",
+      instruction: "把报表发出去",
+      successCriteria: "发出去了",
+      trial: false,
+    });
+    const { runIds: [runId = ""] = [] } = await goals.ingestEvent({
+      ownerUserId: owner,
+      responsibilityId: goal.id,
+      source: "manual",
+      externalId: randomUUID(),
+      type: "requested",
+      payload: {},
+    });
+    // Not to be begun by whoever sweeps this queue next.
+    await database.delete(workItems).where(eq(workItems.key, runId));
+    await database
+      .update(responsibilityRuns)
+      .set({
+        status: "waiting",
+        waiting: { kind: "computer_handoff", waitId: "goal-over" } as never,
+      })
+      .where(eq(responsibilityRuns.id, runId));
+    await goals.transition(owner, goal.id, "paused");
+    const at = new Date().toISOString();
+    await resume({
+      key: "waitId",
+      id: "goal-over",
+      ownerUserId: owner,
+      botId: ids.agentId,
+      continuation: snapshotFor(
+        ids.threadId,
+        "g1",
+        "computer_request_help",
+      ) as unknown as Record<string, unknown>,
+      content: '{"ok":true}',
+      cameBackAt: at,
+      answeredAt: at,
+      messageId: () => "goal-over",
+    });
+    const [run] = await database
+      .select()
+      .from(responsibilityRuns)
+      .where(eq(responsibilityRuns.id, runId));
+    expect(replies).toHaveLength(1);
+    expect(replies[0]).toContain("这个长期目标已经停下或结束了");
+    expect(run).toMatchObject({ status: "skipped", error: replies[0] });
+    expect(closed).toMatchObject([{ runRef: runId, stopped: true }]);
+  });
+});
+
+// `index.ts` cannot be imported without starting the server, so this one line of it is read as source.
+test("the server hands on when the person gave the browser back", async () => {
+  const source = await Bun.file(
+    new URL("../src/index.ts", import.meta.url),
+  ).text();
+  expect(source).toContain(
+    "resume: (wait, content, handedBackAt, answeredAt) =>",
+  );
+  expect(source).toContain("cameBackAt: handedBackAt");
+  expect(source).toContain("          answeredAt,\n");
+});
+
+test("the server tells a goal's run how it goes on, after a sign-in and after the browser", async () => {
+  const source = await Bun.file(
+    new URL("../src/index.ts", import.meta.url),
+  ).text();
+  expect(
+    source.match(/resumeResponsibility: responsibilityStore\.resumeWaiting,/g),
+  ).toHaveLength(2);
+});
+
 describe("the resume of a turn that waited", () => {
   const snapshot = snapshotFor("thread-resume", "r1", "computer_request_help");
 
@@ -952,6 +1231,61 @@ describe("the resume of a turn that waited", () => {
       },
     ]);
   });
+
+  test("it goes on as the turn it was, with when its person came back to it, or still as that turn where they did not", async () => {
+    const initiators: unknown[] = [];
+    const { resume } = resumer({
+      continueTurn: async ({ snapshot: continued }) => {
+        initiators.push(continued.initiator);
+        return { replyText: "carried on" };
+      },
+    });
+    const earlier = {
+      ...snapshot,
+      initiator: { kind: "routine", id: "routine-1", resumed: { turn: "r-0" } },
+    } as unknown as Record<string, unknown>;
+    await runAsTenant(`nobody-${suite}`, async () => {
+      await resume({ ...answer("wait-back"), cameBackAt: HANDED_BACK_AT });
+      await resume(answer("wait-over"));
+      await resume({ ...answer("wait-over-again"), continuation: earlier });
+    });
+    expect(initiators).toEqual([
+      { kind: "person", resumed: { at: HANDED_BACK_AT } },
+      { kind: "person", resumed: { turn: snapshot.runId } },
+      { kind: "routine", id: "routine-1", resumed: { turn: "r-0" } },
+    ]);
+  });
+
+  test.each([
+    ["signed_in", { at: HANDED_BACK_AT }],
+    ["cancelled", { turn: snapshot.runId }],
+    ["expired", { turn: snapshot.runId }],
+  ] as const)(
+    "after 「请登录网站」 ended as %s, it goes on with when its person signed in, and only then",
+    async (status, resumed) => {
+      const initiators: unknown[] = [];
+      await runAsTenant(`nobody-${suite}`, () =>
+        createSignInResumer({
+          database,
+          resumeResponsibility: async () => undefined,
+          continueTurn: async ({ snapshot: continued }) => {
+            initiators.push(continued.initiator);
+            return { replyText: "carried on" };
+          },
+          recordReply: async () => undefined,
+        })({
+          id: randomUUID(),
+          ownerUserId: `nobody-${suite}`,
+          botId: BOT,
+          site: "https://example.com",
+          status,
+          resolvedAt: new Date(HANDED_BACK_AT),
+          continuation: snapshot,
+        } as unknown as SignInRequestRecord),
+      );
+      expect(initiators).toEqual([{ kind: "person", resumed }]);
+    },
+  );
 
   test("a turn that stops again, on another wait, has ended where it should and is not tried again", async () => {
     const { resume } = resumer({

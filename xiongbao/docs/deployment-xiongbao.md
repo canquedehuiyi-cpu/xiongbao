@@ -260,6 +260,9 @@ SELECT rolname, rolsuper, rolbypassrls FROM pg_roles
 
 发布镜像在构建期内置 `examples/xiongbao` 品牌包。SPA 首屏标题与主 JS 品牌在构建期注入，
 只设置运行期 TENANT_PACKAGE_DIR 不会重写 bundle；换品牌包需要按附录从源码构建。
+成员在「电脑与设备」里连接另一台电脑时，要先装设备端。设 `XIONGBAO_DEVICE_DOWNLOAD_URL=https://…`（安装包的下载页或文件），
+那一步就会出现下载入口；不设，页面写的是找管理员要安装包。这个地址不登录也能读到，不要在里面带口令。
+
 推广条默认关闭（只有 `XIONGBAO_SELF_HOST_BANNER=true` 且租户包配了 `support_url` 才显示），这里保留 `=false` 只是显式声明。
 
 模型可在产品模型库接入并绑定到员工；部署默认的 OpenAI 兼容接口配置为：

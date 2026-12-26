@@ -137,6 +137,16 @@ function errorText(error: unknown) {
     .join("");
 }
 
+function untold(runId: string, error: unknown): void {
+  console.error(
+    JSON.stringify({
+      type: "responsibility-notice-failed",
+      runId,
+      reason: errorText(error),
+    }),
+  );
+}
+
 export function createResponsibilityEngine(options: {
   store: Pick<
     ResponsibilityStore,
@@ -167,6 +177,16 @@ export function createResponsibilityEngine(options: {
   accessRevokedOf?: (userId: string) => Promise<boolean>;
   /** 这件活凭哪种登录安排的，是不是因为熊宝账号断开了不能跑（`xiongbao-account/sign-in.ts`）。 */
   signInOf?: SignInOfWork;
+  /**
+   * What to say of a run that was to go on once its person had come back to it, where they have taken the
+   * work back since (`threads/called-off.ts`). The run waits for its conversation like any other, and beginning
+   * then is not what they want any more. Nothing for one that is to go on.
+   */
+  takenBack?: (
+    context: ResponsibilityRunContext,
+  ) => Promise<string | undefined>;
+  /** Says that in its conversation. False: another turn is running there, and it is said later. */
+  say?: (context: ResponsibilityRunContext, text: string) => Promise<unknown>;
   onReply?: (
     context: ResponsibilityRunContext,
     replyText: string,
@@ -267,21 +287,6 @@ export function createResponsibilityEngine(options: {
         }
         // Carried on after a person's answer: its first half opened one.
         if (context.continuation) mayHaveCard = true;
-        // A paused Bot's run is skipped, not failed. See agents/lifecycle.ts.
-        const paused = await botPauseReason(
-          context.ownerUserId,
-          context.agentId,
-        );
-        if (paused) {
-          await store.settleRun(runId, {
-            status: "skipped",
-            error: paused,
-          });
-          await closeEarlier();
-          await finish(item.key);
-          report.skipped.push(runId);
-          continue;
-        }
         /*
          * Spec J5, and it is asked before anything is spent: an administrator's ban freezes this
          * workspace's work, and an incoming event is the one thing that would otherwise walk straight
@@ -307,6 +312,49 @@ export function createResponsibilityEngine(options: {
               WORK_CUT_REASON,
           });
           // Carried on after an answer: its card has been open since the turn that asked.
+          await closeEarlier();
+          await finish(item.key);
+          report.skipped.push(runId);
+          continue;
+        }
+        const takenBack =
+          context.continuation && (await options.takenBack?.(context));
+        if (takenBack) {
+          const tries = Number(item.payload.busyRetries) || 0;
+          const said =
+            tries >= busyRetry.tries ||
+            (await options
+              .say?.(context, takenBack)
+              .catch((error) => untold(runId, error)));
+          if (said === false && (await store.requeueRun(runId))) {
+            await backToWaiting(
+              item.key,
+              tries,
+              "The conversation is mid-run.",
+            );
+            report.busy.push(runId);
+            continue;
+          }
+          await store.settleRun(runId, { status: "skipped", error: takenBack });
+          await closeEarlier();
+          if (onReply)
+            await runAsTenant(context.tenantId, () =>
+              onReply(context, takenBack),
+            ).catch((error) => untold(runId, error));
+          await finish(item.key);
+          report.skipped.push(runId);
+          continue;
+        }
+        // A paused Bot's run is skipped, not failed. See agents/lifecycle.ts. One its person had come back to
+        // is told of above.
+        const paused =
+          context.off ??
+          (await botPauseReason(context.ownerUserId, context.agentId));
+        if (paused) {
+          await store.settleRun(runId, {
+            status: "skipped",
+            error: paused,
+          });
           await closeEarlier();
           await finish(item.key);
           report.skipped.push(runId);
@@ -434,15 +482,7 @@ export function createResponsibilityEngine(options: {
           if (notice && onReply)
             await runAsTenant(context.tenantId, () =>
               onReply(context, notice),
-            ).catch((error) =>
-              console.error(
-                JSON.stringify({
-                  type: "responsibility-notice-failed",
-                  runId,
-                  reason: errorText(error),
-                }),
-              ),
-            );
+            ).catch((error) => untold(runId, error));
         };
         const controller = new AbortController();
         /** Put back on the queue to wait for its conversation, so not finished here. */
@@ -573,22 +613,8 @@ export function createResponsibilityEngine(options: {
               report.skipped.push(runId);
               await closeCard(true);
             } else {
-              released = await queue.release({
-                kind: RESPONSIBILITY_RUN_KIND,
-                key: item.key,
-                owner: input.owner,
-                delayMs: Math.min(
-                  busyRetry.firstMs * 2 ** waits,
-                  busyRetry.maxMs,
-                ),
-                reason: errorText(error),
-                uncounted: true,
-                payload: { busyRetries: waits + 1 },
-              });
-              if (!released)
-                throw new Error(
-                  "Responsibility work lease was lost before the run could wait.",
-                );
+              await backToWaiting(item.key, waits, errorText(error));
+              released = true;
               report.busy.push(runId);
             }
           } else if (
@@ -685,6 +711,22 @@ export function createResponsibilityEngine(options: {
         }
       }
       return report;
+      /** Its conversation is in use: the item waits for it, uncounted, after `waits` tries that did. */
+      async function backToWaiting(key: string, waits: number, reason: string) {
+        const released = await queue.release({
+          kind: RESPONSIBILITY_RUN_KIND,
+          key,
+          owner: input.owner,
+          delayMs: Math.min(busyRetry.firstMs * 2 ** waits, busyRetry.maxMs),
+          reason,
+          uncounted: true,
+          payload: { busyRetries: waits + 1 },
+        });
+        if (!released)
+          throw new Error(
+            "Responsibility work lease was lost before the run could wait.",
+          );
+      }
       async function finish(key: string) {
         const finished = await queue.finish({
           kind: RESPONSIBILITY_RUN_KIND,

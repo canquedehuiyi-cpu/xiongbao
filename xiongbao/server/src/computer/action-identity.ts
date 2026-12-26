@@ -13,3 +13,13 @@ export const computerActionIdentity = new AsyncLocalStorage<string>();
  * writes into an action's arguments reaches it.
  */
 export const computerActionOrigin = new AsyncLocalStorage<QueuedOrigin>();
+
+/**
+ * The conversation, and the turn in it, that a subagent works for. The subagent has a thread of its own
+ * that nobody opens: where the person takes the work back, and where they are told of it, is the one that
+ * sent it out.
+ */
+export const askedFrom = new AsyncLocalStorage<{
+  threadId: string;
+  runId: string | undefined;
+}>();

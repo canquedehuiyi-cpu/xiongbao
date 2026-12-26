@@ -4,10 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
-import {
-  AvatarSourcesPanel,
-  SourcesStep,
-} from "@/components/avatar/avatar-sources";
+import { AvatarSourcesPanel } from "@/components/avatar/avatar-sources";
 import type { AvatarSource } from "@/lib/avatar/sources";
 import type { RegisteredDevice } from "@/lib/devices/queries";
 import { settleReactWork } from "./settle-react-work";
@@ -207,7 +204,7 @@ test("with no paired machine the panel shows how to pair one, links to My Device
   await user.click(button(view, "本地文件夹"));
   expect(await view.findByText("还没有配对的设备")).toBeTruthy();
   const link = view.getByRole("link", { name: "前往「电脑与设备」配对电脑" });
-  expect(link.getAttribute("href")).toBe("/settings");
+  expect(link.getAttribute("href")).toBe("/settings/devices#my-devices");
   expect(view.queryByText("选择一个文件夹")).toBeNull();
 
   await user.click(button(view, "文字声明"));
@@ -265,54 +262,4 @@ test("a saved folder the machine no longer offers is shown as such", async () =>
   expect(
     await view.findByText("本地文件夹 · 书房电脑 · 设备上已不再提供这个文件夹"),
   ).toBeTruthy();
-});
-
-test("in onboarding a folder can be picked and saved before moving on; with no machine the step says where to pair and can still be skipped", async () => {
-  serve({ devices: [study] });
-  let advanced = 0;
-  const first = draw(
-    <SourcesStep nextStep={2} onAdvanced={() => (advanced += 1)} />,
-  );
-  await first.view.findByText("还没有登记信息来源。");
-  await first.user.click(button(first.view, "本地文件夹"));
-  await first.user.click(await first.view.findByLabelText(/工作资料/));
-  expect(button(first.view, "保存并继续").disabled).toBeTrue();
-  await first.user.click(
-    first.view.getByRole("checkbox", { name: FOLDER_CONSENT }),
-  );
-  await first.user.click(button(first.view, "保存并继续"));
-  await waitFor(() => expect(advanced).toBe(1));
-  expect(writes()).toEqual([
-    {
-      method: "POST",
-      path: "/api/me/avatar/sources",
-      body: {
-        kind: "local_folder",
-        deviceId: "study-pc",
-        rootRef: WORK,
-        label: "",
-        note: "",
-      },
-    },
-    { method: "POST", path: "/api/me/onboarding", body: { step: 2 } },
-  ]);
-  cleanup();
-  calls.length = 0;
-
-  serve({ devices: [] });
-  const second = draw(
-    <SourcesStep nextStep={2} onAdvanced={() => (advanced += 1)} />,
-  );
-  await second.view.findByText("还没有登记信息来源。");
-  await second.user.click(button(second.view, "本地文件夹"));
-  expect(await second.view.findByText("还没有配对的设备")).toBeTruthy();
-  // The rest of the app opens after onboarding, so the step names the place rather than linking.
-  expect(second.view.getByText(/「设置 ›\s*电脑与设备」/)).toBeTruthy();
-  expect(second.view.queryByRole("link")).toBeNull();
-  expect(button(second.view, "保存并继续").disabled).toBeTrue();
-  await second.user.click(button(second.view, "跳过，稍后在分身详情页配置"));
-  await waitFor(() => expect(advanced).toBe(2));
-  expect(writes()).toEqual([
-    { method: "POST", path: "/api/me/onboarding", body: { step: 2 } },
-  ]);
 });

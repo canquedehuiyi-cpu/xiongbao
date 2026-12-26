@@ -263,6 +263,7 @@ export function ComposerStatusLine({
         {ownComputer !== undefined ? (
           <Link
             className="underline underline-offset-2 hover:text-foreground"
+            onClick={leave}
             to="/settings/devices"
           >
             {ownComputer ? "管理电脑" : "连接你的电脑"}
