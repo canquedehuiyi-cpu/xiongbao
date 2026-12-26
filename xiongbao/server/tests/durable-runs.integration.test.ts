@@ -376,6 +376,8 @@ test("绑定的老用户只断开熊宝：那一刻刚要开跑的，凭邮箱�
   const who = await linked("linked");
   const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
   let asked = 0;
+  // 进门时先问有没有断开，问到了才看是凭哪种登录来的：看过了，就是断开之前到的。
+  const arrived = new Set<string>();
   const runner = new PostgresAgentRunner(
     database,
     undefined,
@@ -389,18 +391,26 @@ test("绑定的老用户只断开熊宝：那一刻刚要开跑的，凭邮箱�
     },
   );
   const begin = (via: SignedInWith, label: string) =>
-    withWorkSignIn(who.id, via, () => {
-      const threadId = `thread-${label}-${who.id}`;
-      const turn = start(runner, who.id, threadId);
-      turn.push(textTurn(threadId, turn.runId, 2));
-      return turn;
-    });
+    withWorkSignIn(
+      who.id,
+      via,
+      () => {
+        const threadId = `thread-${label}-${who.id}`;
+        const turn = start(runner, who.id, threadId);
+        turn.push(textTurn(threadId, turn.runId, 2));
+        return turn;
+      },
+      async () => {
+        arrived.add(label);
+        return false;
+      },
+    );
   const [mail, bear, unknown] = [
     begin("own", "mail"),
     begin("xiongbao", "bear"),
     begin("unknown", "unknown"),
   ];
-  await until(async () => asked === 3);
+  await until(async () => asked === 3 && arrived.size === 3);
   await who.cut();
   await runner.stopTenant(who.id, { keepOwn: true });
   gates[0]?.resolve();

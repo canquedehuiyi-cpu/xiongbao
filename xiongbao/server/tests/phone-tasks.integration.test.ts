@@ -530,6 +530,26 @@ test("停用时没取消成的手机任务，跑着也会自己发现，取消�
   await restoreTenant(database, userId);
 });
 
+test("停用时对话自己先停下，任务还没轮到取消：也记成取消，不记成没做成", async () => {
+  const id = newAccount();
+  await enter(ticketFor(id));
+  const call = await clientFor(id);
+  const running = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<never>();
+  turn = () => {
+    running.resolve();
+    return stopped.promise;
+  };
+  const { taskId } = await call("createTask", task());
+  await running.promise;
+  const userId = await userOf(id);
+  await suspendTenant(database, userId, { id: "admin" });
+  stopped.reject(new Error("ended early"));
+  await runner.idle();
+  expect((await store.get(userId, taskId))?.status).toBe("cancelled");
+  await restoreTenant(database, userId);
+});
+
 test("账号停用后几分钟内退出登录、停掉任务，重新启用后能再进", async () => {
   const id = newAccount();
   const cookie = cookieOf(await enter(ticketFor(id)));

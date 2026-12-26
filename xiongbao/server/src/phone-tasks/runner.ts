@@ -127,6 +127,11 @@ export function createPhoneTaskRunner(deps: {
       // 租约没了：别的进程会接手，这里什么都不写。
       if (lost.aborted) throw error;
       if (cancelled.signal.aborted) return;
+      // 停用时对话自己先停下的，还没轮到取消：是停用取消的，不是没做成。查不到就照没做成记。
+      if (await deps.isRevoked(ownerUserId).catch(() => false)) {
+        await store.cancel(ownerUserId);
+        return;
+      }
       const errorCode = timeout.aborted
         ? "timeout"
         : error instanceof QuotaExceeded || error instanceof TokenBudgetExceeded
