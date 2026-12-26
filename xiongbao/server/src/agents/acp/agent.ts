@@ -20,7 +20,7 @@ import { CONSENT_DUE_MESSAGE, consentDue } from "../../legal/gate";
 import { dueSaidIn } from "../../tasks/due-time";
 import { runAsTenant } from "../../tenant/context";
 import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
-import { sayTurnsVoid } from "../../tenant/void-records";
+import { dropQueuedTurns, sayTurnsVoid } from "../../tenant/void-records";
 import { markModelFree } from "../../threads/model-free";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
@@ -1544,6 +1544,9 @@ export function createAcpTurnStarter(options: {
         );
         await options.abandoned?.(row, runRef, "void");
         await turns.setStatus(row.tenantId, row.turnId, "cancelled");
+        await runAsTenant("platform", () =>
+          dropQueuedTurns(database, [row.turnId]),
+        );
         return false;
       }
       const employee = await options.employeeFor(row);

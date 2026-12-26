@@ -24,7 +24,6 @@ import {
 import { createEnterpriseStore, fixSettings } from "./admin/settings-store";
 import {
   createDroppedTurnNotices,
-  DROPPED_TURN,
   takeBackAcpTurns,
 } from "./agents/acp/account-cut";
 import {
@@ -1540,6 +1539,9 @@ await startupLifecycle.run(async (startup) => {
             vouchesForMicrosoftToken: (token: string): boolean =>
               entra?.vouches(token) ?? false,
             ...(legalConsent ? { legal: legalConsent } : {}),
+            // Back after a disable, they sign in again: what their conversations still have to hear.
+            signedIn: (userId: string) =>
+              void tellDroppedTurns?.(userId).catch(() => undefined),
           },
         )
       : undefined;
@@ -4083,13 +4085,13 @@ await startupLifecycle.run(async (startup) => {
         failed: true,
         onlyUnsettled: true,
       }),
-    tell: ({ tenantId, agentId, threadId, turnId }) =>
+    tell: ({ tenantId, agentId, threadId, turnId, text }) =>
       sayWhereAsked({
         tenantId,
         agentId,
         threadId,
         id: `acp-dropped-${turnId}`,
-        text: DROPPED_TURN,
+        text,
       }),
   });
 

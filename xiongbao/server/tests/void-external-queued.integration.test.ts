@@ -40,6 +40,7 @@ import {
   GROUP_WAITING_ENDED,
   VOIDED_ACTION_REASONS,
   VOIDED_IN_GROUP,
+  VOIDED_QUEUED,
   VOIDED_REASON,
 } from "../src/tenant/voided";
 import { createWorkQueue } from "../src/work/queue";
@@ -105,13 +106,13 @@ const tell = createDroppedTurnNotices({
   database,
   closeCard: (tenantId, runRef) =>
     board.finished({ tenantId, runRef, failed: true, onlyUnsettled: true }),
-  tell: async ({ tenantId, agentId, threadId, turnId }) => {
+  tell: async ({ tenantId, agentId, threadId, turnId, text }) => {
     const line = {
       tenantId,
       agentId,
       threadId,
       id: `acp-dropped-${turnId}`,
-      text: DROPPED_TURN,
+      text,
     };
     if (await runAsTenant(tenantId, () => groups.sayFixed(line))) return true;
     if (await isAccessRevoked(database, tenantId)) throw new Error("写不进去");
@@ -306,6 +307,88 @@ for (const by of ["管理员", "熊宝账号"] as const)
     });
     expect(dm).toEqual([]);
   }, 60_000);
+
+for (const by of ["管理员", "熊宝账号"] as const)
+  test(`${by}停用整个人又恢复：单聊里排着的第二件，以前说过前面的做完会自动继续，现在说明它作废了、没有做`, async () => {
+    const { id, accountId } = await bear();
+    const agentId = `${id}-bot`;
+    const threadId = `${prefix}-dm-${randomUUID().slice(0, 8)}`;
+    const [first, second] = [randomUUID(), randomUUID()];
+    await runAsTenant(id, async () => {
+      for (const turnId of [first, second]) {
+        await board.opened({
+          tenantId: id,
+          title: "改一下说明",
+          executorAgentId: agentId,
+          source: "chat",
+          runRef: `run-${turnId}`,
+        });
+        await turns.enqueue({
+          tenantId: id,
+          agentId,
+          threadId,
+          deviceId: "laptop",
+          turnId,
+          prompt: { content: [], runRef: `run-${turnId}` },
+        });
+      }
+      await turns.claim(id, first);
+      await turns.setStatus(id, first, "running");
+    });
+    const turn = async (disabled: boolean) => {
+      if (by === "熊宝账号") {
+        aigc.set(accountId, disabled);
+        await service.check(accountId);
+      } else if (disabled) await suspendTenant(database, id, { id: "boss" });
+      else await restoreTenant(database, id);
+    };
+    const said = () => dm.filter((line) => line.startsWith(threadId));
+    await turn(true);
+    await tell(id);
+    expect(said()).toEqual([]);
+    await turn(false);
+    await tell(id);
+    await tell(id);
+    expect(said()).toEqual([`${threadId}: ${VOIDED_QUEUED}`]);
+    const cards = await runAsTenant(id, () =>
+      database
+        .select({
+          run: tasks.runRef,
+          why: tasks.lastError,
+          units: tasks.quotaUnits,
+        })
+        .from(tasks)
+        .where(eq(tasks.tenantId, id)),
+    );
+    // 正做着的那件开过工，次数不退。
+    expect(new Map(cards.map(({ run, ...card }) => [run, card]))).toEqual(
+      new Map([
+        [`run-${first}`, { why: VOIDED_REASON, units: 1 }],
+        [`run-${second}`, { why: VOIDED_REASON, units: 0 }],
+      ]),
+    );
+  }, 60_000);
+
+test("只断开熊宝的老用户：单聊里排着的照旧说熊宝断开了，不说账号停用过", async () => {
+  const id = await mail();
+  const turnId = randomUUID();
+  const threadId = `${prefix}-dm-${randomUUID().slice(0, 8)}`;
+  await runAsTenant(id, async () => {
+    await turns.enqueue({
+      tenantId: id,
+      agentId: `${id}-bot`,
+      threadId,
+      deviceId: "laptop",
+      turnId,
+      prompt: { content: [], signedInWith: "xiongbao" },
+    });
+    await takeBackAcpTurns(database, id, { keepOwn: true });
+  });
+  await tell(id);
+  expect(dm.filter((line) => line.startsWith(threadId))).toEqual([
+    `${threadId}: ${DROPPED_TURN}`,
+  ]);
+}, 60_000);
 
 test("已经交给电脑的一轮：熊宝账号停用整个人时照旧记下要停", async () => {
   const { id, accountId } = await bear();

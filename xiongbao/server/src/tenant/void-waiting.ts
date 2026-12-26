@@ -115,6 +115,7 @@ import {
   cardSays,
   closeCardsVoid,
   dispatchWaitsNoMore,
+  dropQueuedTurns,
   endGroupWaiting,
   followedCardOf,
   giveBackQuota,
@@ -887,6 +888,10 @@ async function voidTurns(tx: Transaction, userId: string): Promise<string[]> {
     allowed.some(({ runId }) => runId === permission(turnId)) ? turnId : [],
   );
   await sayTurnsVoid(tx, [...queued, ...stopped], new Set(acted));
+  await dropQueuedTurns(
+    tx,
+    queued.map(({ turnId }) => turnId),
+  );
   return queued.map(({ turnId, runRef }) => cardOfTurn(turnId, runRef));
 }
 

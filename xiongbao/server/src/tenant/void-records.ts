@@ -9,15 +9,18 @@ import {
   gt,
   inArray,
   isNull,
+  notExists,
   or,
   type SQL,
   type SQLWrapper,
   sql,
 } from "drizzle-orm";
+import { promptDropped } from "../agents/acp/turns";
 import type { ApprovalAction, ApprovalRecord } from "../approvals/types";
 import { firingOfInitiator } from "../automations/initiator";
 import type { Database } from "../db/client";
 import {
+  acpTurns,
   automationFirings,
   channels,
   groupBotThreads,
@@ -146,6 +149,30 @@ export async function sayTurnsVoid(
       });
   }
 }
+
+/**
+ * Those of employees outside that had not begun. Their person's own conversation had been told that they
+ * would start by themselves: marked, it hears that they do not (`createDroppedTurnNotices`,
+ * agents/acp/account-cut.ts). A group has heard it already (`sayTurnsVoid`), in the same frame.
+ */
+export const dropQueuedTurns = (
+  database: Pick<Database, "select" | "update">,
+  turnIds: readonly string[],
+) =>
+  database
+    .update(acpTurns)
+    .set({ prompt: promptDropped })
+    .where(
+      and(
+        among(acpTurns.turnId, turnIds),
+        notExists(
+          database
+            .select({ one: sql`1` })
+            .from(groupBotThreads)
+            .where(eq(groupBotThreads.threadId, acpTurns.threadId)),
+        ),
+      ),
+    );
 
 /**
  * What had stopped for the person's decision about an action, and was not gone on with: its run and its

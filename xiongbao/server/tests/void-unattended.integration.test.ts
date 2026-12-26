@@ -9,6 +9,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq, inArray, lte } from "drizzle-orm";
+import { createDroppedTurnNotices } from "../src/agents/acp/account-cut";
 import { createAcpTurnStarter } from "../src/agents/acp/agent";
 import { type AcpTurnRow, createAcpTurnStore } from "../src/agents/acp/turns";
 import {
@@ -52,7 +53,11 @@ import { createTaskStore } from "../src/tasks/store";
 import { accessLost, isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { cardOfTurn } from "../src/tenant/void-records";
-import { VOIDED_IN_GROUP, VOIDED_REASON } from "../src/tenant/voided";
+import {
+  VOIDED_IN_GROUP,
+  VOIDED_QUEUED,
+  VOIDED_REASON,
+} from "../src/tenant/voided";
 import { ThreadUnavailableError } from "../src/threads/postgres-runner";
 import { runErrorCode } from "../src/wire-codes";
 import { createWorkQueue } from "../src/work/queue";
@@ -221,16 +226,17 @@ describe("外部员工排着的一轮", () => {
       }),
     log: () => {},
   });
-  /** 群里交代的一件，排在外部员工的电脑前。 */
-  async function asked(id: string) {
+  /** 群里交代的一件，排在外部员工的电脑前；`alone` 是单聊里交代的。 */
+  async function asked(id: string, { alone = false } = {}) {
     const turnId = randomUUID();
     await runAsTenant(id, async () => {
-      await database.insert(groupBotThreads).values({
-        ownerUserId: id,
-        channelId: `${id}-channel`,
-        agentId: `${id}-bot`,
-        threadId: `${id}-thread`,
-      });
+      if (!alone)
+        await database.insert(groupBotThreads).values({
+          ownerUserId: id,
+          channelId: `${id}-channel`,
+          agentId: `${id}-bot`,
+          threadId: `${id}-thread`,
+        });
       await board.opened({
         tenantId: id,
         title: "改一下说明",
@@ -306,6 +312,39 @@ describe("外部员工排着的一轮", () => {
     expect(looked).not.toContain(id);
     expect(await left(id, turnId)).toEqual({ turn: "interrupted", ...voided });
   }, 30_000);
+
+  for (const when of ["停用期间轮到它", "领在手里、还没开始，停用又恢复"])
+    test(`单聊里排着的，${when}：恢复以后对话里说明它作废了、没有做，只说一次`, async () => {
+      const id = await person();
+      const turnId = await asked(id, { alone: true });
+      const said: string[] = [];
+      const tell = createDroppedTurnNotices({
+        database,
+        closeCard: async () => {
+          throw new Error("卡已经收了");
+        },
+        tell: async ({ threadId, text }) => {
+          if (await isAccessRevoked(database, id)) throw new Error("写不进去");
+          return said.push(`${threadId}: ${text}`) > 0;
+        },
+      });
+      const claim = async () => (await turns.claim(id, turnId)) as AcpTurnRow;
+      const early = when.startsWith("领在") ? await claim() : undefined;
+      await stop(id);
+      if (!early) await start(await claim());
+      await tell(id);
+      await back(id);
+      if (early) await start(early);
+      expect(said).toEqual([]);
+      await tell(id);
+      await tell(id);
+      expect(said).toEqual([`${id}-thread: ${VOIDED_QUEUED}`]);
+      expect(await left(id, turnId)).toMatchObject({
+        card: voided.card,
+        counted: [0],
+        group: [],
+      });
+    }, 30_000);
 });
 
 describe("长期目标", () => {

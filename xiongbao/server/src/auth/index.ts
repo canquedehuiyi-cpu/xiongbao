@@ -296,6 +296,8 @@ export function createAuth(
      * nothing to agree to.
      */
     legal?: LegalConsent;
+    /** Told once somebody has signed in, whichever way. Not waited for. */
+    signedIn?: (userId: string) => void;
   } = {},
 ) {
   const authConfig = config.auth;
@@ -1133,6 +1135,7 @@ export function createAuth(
               },
               session.userId,
             );
+            options.signedIn?.(session.userId);
           },
         },
       },

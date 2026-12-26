@@ -1,8 +1,9 @@
-import { and, eq, ne, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { Database } from "../../db/client";
 import { acpTurns } from "../../db/schema";
 import { isAccessRevoked } from "../../tenant/access";
 import { runAsTenant } from "../../tenant/context";
+import { VOIDED_QUEUED } from "../../tenant/voided";
 import {
   acpPromptOf,
   CUT_MARKS,
@@ -56,6 +57,8 @@ export type DroppedTurn = {
   agentId: string;
   threadId: string;
   turnId: string;
+  /** 在原来的对话里说的那句话：只断开熊宝的和整个账号停用的不一样。 */
+  text: string;
 };
 
 /** 没说成的隔多久再说、最多再试几次。 */
@@ -86,7 +89,8 @@ export function createDroppedTurnNotices(deps: {
         .where(
           and(
             eq(acpTurns.tenantId, tenantId),
-            eq(acpTurns.status, "cancelled"),
+            // 已经领在手里、还没开始就停用又恢复的，记的是中断。
+            inArray(acpTurns.status, ["cancelled", "interrupted"]),
             sql`${cutMark} = ${from}`,
             ...(turnId ? [eq(acpTurns.turnId, turnId)] : []),
           ),
@@ -107,10 +111,12 @@ export function createDroppedTurnNotices(deps: {
   const tellAll = async (tenantId: string, times: number) => {
     let left = false;
     for (const row of await move(tenantId, untold, told)) {
-      const { runRef } = acpPromptOf(row);
+      const { runRef, voided } = acpPromptOf(row);
       try {
-        if (runRef) await deps.closeCard(tenantId, runRef);
-        if (await deps.tell(row)) continue;
+        // 整个账号停用而作废的，它的卡已经和别的活一起收了，写着原因（`tenant/void-waiting.ts`）。
+        if (runRef && !voided) await deps.closeCard(tenantId, runRef);
+        const text = voided ? VOIDED_QUEUED : DROPPED_TURN;
+        if (await deps.tell({ ...row, text })) continue;
       } catch (error) {
         console.error(
           JSON.stringify({
