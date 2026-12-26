@@ -50,6 +50,15 @@ export function fakeDeployment(
             { error: "该配对码无效或已过期。" },
             { status: 403 },
           );
+        if (
+          names &&
+          body.onlyOpenAccount === true &&
+          body.openAccount !== `id-${person}`
+        )
+          return Response.json(
+            { error: "这个配对码是另一个账号的。", otherAccount: true },
+            { status: 409 },
+          );
         codes.delete(String(body.code));
         // One computer has one token for an account: pairing it again ends the one before.
         for (const [token, of] of owners)

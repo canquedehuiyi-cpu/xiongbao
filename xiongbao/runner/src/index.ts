@@ -12,7 +12,13 @@
  * bought — kept here, on disk, in a file this process creates for itself. There is no password to
  * enter, no login to keep alive, and nothing a screenshot could give away.
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { hostname, platform, tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import {
@@ -517,7 +523,19 @@ export function profilesOf(
 }
 
 /** What a command's answer adds when something was put aside that the person may want to add again. */
-const reminder = (held: Held | undefined) => (held ? { held } : {});
+const reminder = (
+  held: Held | undefined,
+  { places }: { places: { dataDir: string } },
+) =>
+  held
+    ? {
+        held: {
+          ...held,
+          // Files are found again only by who knows where they are. Printed on this machine only.
+          ...(held.files ? { place: join(places.dataDir, ACCOUNTS_DIR) } : {}),
+        },
+      }
+    : {};
 
 /** One change to this machine's read-only folders, asked for on the command line. */
 export type RootCommand =
@@ -668,7 +686,7 @@ export function runRootCommand(
           ok: true,
           root,
           roots: registry.list(),
-          ...reminder(held),
+          ...reminder(held, parsed),
         }),
       );
       return 0;
@@ -682,7 +700,7 @@ export function runRootCommand(
         JSON.stringify({
           ok: true,
           roots: registry.list(),
-          ...reminder(account.held),
+          ...reminder(account.held, parsed),
         }),
       );
       return 0;
@@ -691,7 +709,7 @@ export function runRootCommand(
       JSON.stringify({
         ok: true,
         roots: registry.list(),
-        ...reminder(account.held),
+        ...reminder(account.held, parsed),
       }),
     );
     return 0;
@@ -898,7 +916,7 @@ export async function runAppCommand(
             app,
             tools: tools.map((tool) => tool.name),
             apps: apps(),
-            ...reminder(held),
+            ...reminder(held, parsed),
           }),
         );
         return 0;
@@ -918,7 +936,14 @@ export async function runAppCommand(
     if (command.kind === "add") {
       const app = maskedApp(registry.add(command.input));
       const held = accounts.choseAgain(account.id, "apps");
-      print(JSON.stringify({ ok: true, app, apps: apps(), ...reminder(held) }));
+      print(
+        JSON.stringify({
+          ok: true,
+          app,
+          apps: apps(),
+          ...reminder(held, parsed),
+        }),
+      );
       return 0;
     }
     if (command.kind === "remove") {
@@ -927,14 +952,22 @@ export async function runAppCommand(
         return 2;
       }
       print(
-        JSON.stringify({ ok: true, apps: apps(), ...reminder(account.held) }),
+        JSON.stringify({
+          ok: true,
+          apps: apps(),
+          ...reminder(account.held, parsed),
+        }),
       );
       return 0;
     }
     if (command.kind === "enable" || command.kind === "disable") {
       registry.setEnabled(command.target, command.kind === "enable");
       print(
-        JSON.stringify({ ok: true, apps: apps(), ...reminder(account.held) }),
+        JSON.stringify({
+          ok: true,
+          apps: apps(),
+          ...reminder(account.held, parsed),
+        }),
       );
       return 0;
     }
@@ -965,7 +998,7 @@ export async function runAppCommand(
       JSON.stringify({
         ok: true,
         apps: apps(),
-        ...reminder(account.held),
+        ...reminder(account.held, parsed),
       }),
     );
     return 0;
@@ -1031,6 +1064,12 @@ export function parseArgs(
 async function pair(
   options: Options,
   deviceId: string,
+  lies: {
+    /** Whose things lie open here ({@link Accounts.whose}). */
+    openAccount?: string | null;
+    /** They cannot be put away, so the code is only good if it is that account's: otherwise not spent. */
+    onlyOpenAccount?: true;
+  },
 ): Promise<{ token: string; account?: string }> {
   const response = await fetch(`${options.server}/api/runner/register`, {
     method: "POST",
@@ -1042,13 +1081,16 @@ async function pair(
       platform: platform(),
       // A version that would hand one account's folders to the next does not say this (accounts.ts).
       keepsAccountsApart: true,
+      ...lies,
     }),
   });
   const body = (await response.json().catch(() => null)) as {
     token?: string;
     account?: unknown;
     error?: string;
+    otherAccount?: unknown;
   } | null;
+  if (body?.otherAccount === true) throw new FilesInUse(true);
   if (!response.ok || !body?.token) {
     throw new Error(
       body?.error ??
@@ -1130,9 +1172,11 @@ const TAKEN_OVER =
 const LOOK_EVERY_MS = 2_000;
 /** How long files that are in use when the app starts are waited for, before a person is asked. */
 const IN_USE_WAIT_MS = 60_000;
-/** The code was still good: nothing was sent to the server. */
+const ANOTHER_STARTED =
+  "另一个设备端接着用这台电脑上的文件，所以这一个停下来了。";
+/** The code was still good. Whether this computer is still connected is the shell's to say. */
 const NOT_CHANGED =
-  "换账号要先把原来账号的文件收起来，但其中有文件正在使用，所以没有更换，原来的连接不变。请关掉打开着这些文件的程序或文件夹窗口，再试一次。";
+  "要先把这台电脑上原来的文件收起来，但其中有文件正在使用，所以这次没有连接，文件和账号都没有变。请关掉打开着这些文件的程序或文件夹窗口，再试一次。";
 /** It was not. */
 const CODE_SPENT =
   "服务器已经同意连接，但原来账号的文件正在使用，收不起来，所以这次没有连上。请关掉打开着这些文件的程序或文件夹窗口，再用一个新的配对码连接。";
@@ -1274,20 +1318,36 @@ export async function main(
   const accounts = createAccounts(accountPlaces(paths));
   let token = stored?.token ?? "";
   let account: OpenAccount | null;
+  let journal: ReturnType<typeof createActionJournal> | undefined;
+  // Together with taking the account: from here on another runner sees that this one works here.
+  const openJournal = (open: OpenAccount | null) => {
+    if (open) journal = createActionJournal(paths.journalFile, open.id);
+  };
   if (parsed.pair) {
     let spent = false;
     try {
+      await accounts.takeOver();
       // What lies here is told apart by the pairing it was added under, so that comes first.
-      await accounts.exclusive(async () => {
+      const lies = await accounts.exclusive(async () => {
         accounts.settle(await credentials.load());
-        accounts.rehearse();
+        const openAccount = accounts.whose(parsed.server);
+        try {
+          accounts.rehearse();
+          return { openAccount };
+        } catch (error) {
+          // For the same account nothing has to be moved. Whose the code is, only the server knows.
+          if (!(error instanceof FilesInUse && error.whole && openAccount))
+            throw error;
+          return { openAccount, onlyOpenAccount: true as const };
+        }
       });
-      const paired = await pair(parsed, deviceId);
+      const paired = await pair(parsed, deviceId, lies);
       spent = true;
       token = paired.token;
       account = await accounts.exclusive(async () => {
         const next = accounts.connect({ ...paired, server: parsed.server });
         await credentials.save({ deviceId, token, server: parsed.server });
+        openJournal(next);
         return next;
       });
     } catch (error) {
@@ -1316,9 +1376,12 @@ export async function main(
     const until = Date.now() + IN_USE_WAIT_MS;
     for (;;) {
       try {
+        await accounts.takeOver();
         account = await accounts.exclusive(async () => {
           const now = await credentials.load();
-          return now?.token === token ? accounts.settle(now) : null;
+          const mine = now?.token === token ? accounts.settle(now) : null;
+          openJournal(mine);
+          return mine;
         });
         break;
       } catch (error) {
@@ -1333,7 +1396,7 @@ export async function main(
       }
     }
   }
-  if (!account) {
+  if (!account || !journal) {
     // Another process paired this computer between the two looks at its token.
     console.error(NOT_CONNECTED);
     return 2;
@@ -1425,7 +1488,6 @@ export async function main(
   });
   runningAcp = acpHost;
 
-  const journal = createActionJournal(paths.journalFile, accountId);
   const dispatch = createRunnerDispatcher(journal, executor, beginWork);
   let serving = true;
   const served: ServedAccount = {
@@ -1442,7 +1504,9 @@ export async function main(
   // A computer that was removed on the server answers nothing more, so nothing else would ask.
   setInterval(() => {
     commands.prune();
-    if (serving && !served.mine()) served.over(TAKEN_OVER, 1);
+    if (!serving) return;
+    if (accounts.askedToLeave()) served.over(ANOTHER_STARTED, 2);
+    else if (!served.mine()) served.over(TAKEN_OVER, 1);
   }, LOOK_EVERY_MS);
   const redial = createRedialWait();
   for (;;) {
@@ -1478,7 +1542,8 @@ let stopping = false;
  * a browser that has stopped answering from turning that Ctrl-C into a hung terminal.
  *
  * SIGTERM as well as SIGINT: a laptop stops this with Ctrl-C, and a service manager on Linux sends
- * SIGTERM. Both mean the same thing here — finish, then go.
+ * SIGTERM. Both mean the same thing here — finish, then go. So do a closed terminal (SIGHUP) and
+ * Ctrl-\ (SIGQUIT): unanswered, they would end the runner and leave its commands running.
  */
 async function shutDown(reason: string, code = 0): Promise<void> {
   if (stopping) return;
@@ -1575,12 +1640,30 @@ async function handleFrame(
   }
 }
 
+/** Not SIGHUP where it was turned off before the start (`nohup`): answering it would turn it on again. */
+function stopSignals(): NodeJS.Signals[] {
+  if (process.platform === "win32") return ["SIGINT", "SIGTERM"];
+  const hangupIgnored = () => {
+    if (process.platform !== "linux") return !process.stdout.isTTY;
+    const mask = /^SigIgn:\s*[0-9a-f]*([0-9a-f])$/m.exec(
+      readFileSync("/proc/self/status", "utf8"),
+    )?.[1];
+    return mask !== undefined && (Number.parseInt(mask, 16) & 1) === 1;
+  };
+  return [
+    "SIGINT",
+    "SIGTERM",
+    "SIGQUIT",
+    ...(hangupIgnored() ? [] : ["SIGHUP" as const]),
+  ];
+}
+
 /*
  * Started, not imported. A test reads `parseArgs` without dialling anything, and the compiled binary
  * (`bun build --compile`) reports itself as the main module the same way `bun src/index.ts` does.
  */
 if (import.meta.main) {
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  for (const signal of stopSignals()) {
     process.on(signal, () => {
       void shutDown(signal);
     });

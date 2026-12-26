@@ -23,6 +23,7 @@ import {
   ACCOUNTS_DIR,
   createAccounts,
   FilesInUse,
+  StillRunning,
 } from "../src/accounts";
 import { createAppRegistry } from "../src/apps";
 import { createCommandGroups } from "../src/commands";
@@ -122,6 +123,8 @@ function machine() {
     written,
   };
 }
+/** What {@link machine}'s `fill` leaves, as the person is told of it. */
+const EVERYTHING = { folders: 1, apps: 1, files: true };
 const allOf = (who: string) => ({
   workspace: who,
   projects: who,
@@ -175,6 +178,25 @@ test("the same name of an account on another server is another account", () => {
   expect(pc.open()).toEqual(allOf(""));
   // One server, however its address is written.
   pc.connect("c", "same", pc.accounts, "HTTPS://Bot.Example.com:443/");
+  expect(pc.open()).toEqual(allOf("甲"));
+});
+
+test("a server that moved to another address: its account starts empty, and is told so until it chose again", () => {
+  const pc = machine();
+  pc.connect("a", "jia");
+  pc.fill("甲");
+  const moved = "https://new.example.com";
+  const next = pc.connect("b", "jia", pc.accounts, moved);
+  expect(pc.open()).toEqual(allOf(""));
+  expect(next.held).toEqual(EVERYTHING);
+  // Another account there is told nothing of it.
+  expect(pc.connect("c", "yi", pc.accounts, moved).held).toBeUndefined();
+  const { id } = pc.connect("d", "jia", pc.accounts, moved);
+  pc.accounts.choseAgain(id, "folders");
+  pc.accounts.choseAgain(id, "apps");
+  expect(pc.connect("e", "jia", pc.accounts, moved).held).toBeUndefined();
+  // Back at the address of before, everything is there and nothing is missing.
+  expect(pc.connect("f", "jia").held).toBeUndefined();
   expect(pc.open()).toEqual(allOf("甲"));
 });
 
@@ -275,7 +297,10 @@ test("asked beforehand whether a switch can be done: moves nothing, and says so 
   old.fill("甲");
   old.accounts.exclusive(() => old.accounts.rehearse());
   expect(old.open()).toEqual(allOf("甲"));
-  expect(readdirSync(join(old.dataDir, ACCOUNTS_DIR))).toEqual(["lock.sqlite"]);
+  expect(readdirSync(join(old.dataDir, ACCOUNTS_DIR)).sort()).toEqual([
+    "lock.sqlite",
+    "serving.sqlite",
+  ]);
 });
 
 test("a note that is there and cannot be read: nothing is moved, and nothing is served", () => {
@@ -351,8 +376,11 @@ test("a note nobody can read makes everything here nobody's, and nothing is dele
   const pc = shared();
   writeFileSync(join(pc.dataDir, ACCOUNT_FILE), "{");
   utimesSync(pc.places.stateFile, new Date(), new Date(Date.now() + 5_000));
+  // Before the server says who this is, 甲's box may be this one's as well.
   const next = pc.settle("token-yi");
-  expect(next?.held).toEqual({ folders: 1, apps: 1, files: true });
+  expect(next?.held).toEqual({ folders: 2, apps: 2, files: true });
+  pc.accounts.named(next?.id ?? "", "yi");
+  expect(pc.settle("token-yi")?.held).toEqual(EVERYTHING);
   expect(pc.open()).toEqual(allOf(""));
   const boxes = readdirSync(join(pc.dataDir, ACCOUNTS_DIR));
   expect(boxes.filter((box) => box.startsWith("held-"))).toHaveLength(1);
@@ -368,7 +396,6 @@ async function before(token = "old") {
   await Bun.sleep(1_100);
   return pc;
 }
-const EVERYTHING = { folders: 1, apps: 1, files: true };
 
 test("a computer from the version before that was only ever paired once keeps everything", async () => {
   const once = await before();
@@ -416,10 +443,14 @@ test("any sign that it was paired more than once, or that the files come from el
   await Bun.sleep(1_100);
   replaced.written("old");
 
-  // Another token was used here, kept under another name (`--state`).
+  // Another token was used here, kept under another name (`--state`), also in a folder of its own.
   const second = await before();
   second.fill("甲");
   writeFileSync(join(second.dataDir, "other.json.actions.sqlite"), "");
+  const deeper = await before();
+  deeper.fill("甲");
+  mkdirSync(join(deeper.dataDir, "states"));
+  writeFileSync(join(deeper.dataDir, "states", "yi.json.actions.sqlite"), "");
 
   // Everything was made in one moment: a copy, which says nothing about when any of it was made.
   const copied = machine();
@@ -430,11 +461,38 @@ test("any sign that it was paired more than once, or that the files come from el
     twice,
     replaced,
     second,
+    deeper,
     copied,
   })) {
     expect(pc.settle("old")?.held, name).toEqual(EVERYTHING);
     expect(pc.open(), name).toEqual(allOf(""));
   }
+});
+
+test("what cannot be looked at for a moment does not decide whose it is", async () => {
+  const pc = await before();
+  pc.fill("甲");
+  // The data directory of another runner, which happens to lie in this one.
+  mkdirSync(join(pc.dataDir, "other", "runner-workspace"), { recursive: true });
+  writeFileSync(
+    join(pc.dataDir, "other", "runner-state.json.actions.sqlite"),
+    "",
+  );
+  const blind = createAccounts(pc.places, {
+    read: (file) => {
+      if (file.endsWith("runner-roots.json"))
+        throw Object.assign(new Error("in use"), { code: "EBUSY" });
+      return readFileSync(file, "utf8");
+    },
+  });
+  expect(() =>
+    blind.exclusive(() =>
+      blind.settle({ deviceId: "pc", token: "old", server: SERVER }),
+    ),
+  ).toThrow("读不出");
+  expect(pc.open()).toEqual(allOf("甲"));
+  expect(pc.settle("old")?.held).toBeUndefined();
+  expect(pc.open()).toEqual(allOf("甲"));
 });
 
 test("what is told to be put aside counts clones and browser sign-ins too", async () => {
@@ -478,6 +536,36 @@ test("putting aside what an older version left, cut off at any point: nothing co
   }
 });
 
+test("the version before paired another account, and the update is cut off at any point: neither is given anything", () => {
+  for (let last = 0; ; last += 1) {
+    const pc = machine();
+    pc.connect("token-jia", "jia");
+    // The version before leaves 甲's note as it is.
+    pc.written("token-yi");
+    pc.fill("乙");
+    let steps = 0;
+    const cut = createAccounts(pc.places, {
+      rename: (from, to) => {
+        if (steps >= last) throw new Error("ended here");
+        steps += 1;
+        renameSync(from, to);
+      },
+    });
+    let ended = false;
+    try {
+      cut.exclusive(() =>
+        cut.settle({ deviceId: "pc", token: "token-yi", server: SERVER }),
+      );
+    } catch {
+      ended = true;
+    }
+    expect(pc.settle("token-yi")?.held, `after ${last}`).toEqual(EVERYTHING);
+    pc.connect("token-jia-2", "jia");
+    expect(pc.open(), `after ${last} moves`).toEqual(allOf(""));
+    if (!ended) break;
+  }
+});
+
 test("put away without anybody knowing whose it was: the next account is told how much, and never what", () => {
   // Connected through a server that does not say whose computer it is.
   const pc = machine();
@@ -489,11 +577,120 @@ test("put away without anybody knowing whose it was: the next account is told ho
   pc.settle("token-1");
   expect(pc.open()).toEqual(allOf("甲"));
 
-  // Nor by a server that still does not say.
+  // Nor by a server that still does not say, however often it is connected again.
   const old = machine();
   old.connect("token-1", "jia");
   old.fill("甲");
   expect(old.connect("token-2", undefined).held).toEqual(EVERYTHING);
+  expect(old.connect("token-3", undefined).held).toEqual(EVERYTHING);
+});
+
+test("everybody whose it may have been is told, until each has chosen again", () => {
+  const pc = machine();
+  pc.written("old");
+  pc.fill("甲");
+  expect(pc.settle("old")?.held).toEqual(EVERYTHING);
+  const yi = pc.connect("token-yi", "yi");
+  expect(yi.held).toEqual(EVERYTHING);
+  pc.accounts.choseAgain(yi.id, "folders");
+  pc.accounts.choseAgain(yi.id, "apps");
+  expect(pc.connect("token-yi-2", "yi").held).toBeUndefined();
+  expect(pc.connect("token-jia", "jia").held).toEqual(EVERYTHING);
+});
+
+test("asking beforehand is cut off where nobody is known to own anything: the next account is still told", () => {
+  for (let last = 0; ; last += 1) {
+    const pc = machine();
+    pc.fill("甲");
+    let steps = 0;
+    const cut = createAccounts(pc.places, {
+      rename: (from, to) => {
+        if (steps >= last) throw new Error("ended here");
+        steps += 1;
+        renameSync(from, to);
+      },
+    });
+    let ended = false;
+    try {
+      cut.exclusive(() => cut.rehearse());
+    } catch {
+      ended = true;
+    }
+    const next = pc.connect("token-jia", "jia");
+    expect(next.held, `after ${last} moves`).toEqual(EVERYTHING);
+    expect(pc.open(), `after ${last} moves`).toEqual(allOf(""));
+    if (!ended) break;
+  }
+});
+
+test("a server that did not name the account for a while: once it does, the account has its things again", async () => {
+  const pc = shared();
+  // The server of before is back, and 乙 connects again there; then the new one says who it is.
+  const between = pc.connect("token-yi-2", undefined);
+  expect(pc.open()).toEqual(allOf(""));
+  expect(pc.accounts.named(between.id, "yi")).toBe(true);
+  // Not while a runner serves what lies here: only when one starts.
+  expect(pc.settle("token-yi-2")?.held).toEqual(EVERYTHING);
+  await pc.accounts.takeOver();
+  expect(pc.settle("token-yi-2")?.held).toBeUndefined();
+  expect(pc.open()).toEqual(allOf("乙"));
+});
+
+test("a server that did not name the account for a while: what was chosen again in between is not replaced", async () => {
+  const pc = shared();
+  const between = pc.connect("token-yi-2", undefined);
+  pc.fill("新");
+  pc.accounts.choseAgain(between.id, "folders");
+  pc.accounts.named(between.id, "yi");
+  await pc.accounts.takeOver();
+  pc.settle("token-yi-2");
+  expect(pc.open()).toEqual(allOf("新"));
+  // Nor once all of that was taken back.
+  createRootRegistry({ dataDir: pc.dataDir }).remove("新");
+  createAppRegistry({ dataDir: pc.dataDir }).remove("新");
+  for (const folder of ["runner-workspace", "runner-projects"])
+    rmSync(join(pc.dataDir, folder), { recursive: true });
+  rmSync(pc.places.profileRoot, { recursive: true });
+  pc.settle("token-yi-2");
+  expect(pc.open().folders).toBe("");
+});
+
+test("nothing changes hands while a runner still works here, whatever its version", async () => {
+  const pc = shared();
+  // This version: it is asked to end, and waited for.
+  const running = createAccounts(pc.places);
+  await running.takeOver();
+  const next = createAccounts(pc.places, { letGoMs: 300 });
+  expect(() => pc.connect("token-jia-2", "jia", next)).toThrow(StillRunning);
+  expect(running.askedToLeave()).toBe(false);
+  const taken = next.takeOver();
+  await Bun.sleep(150);
+  expect(running.askedToLeave()).toBe(true);
+  await expect(taken).rejects.toThrow("还有另一个设备端在运行");
+  // Nothing is left behind that would end a runner started later.
+  expect(running.askedToLeave()).toBe(false);
+
+  // A version before: only its journal shows that it runs.
+  const old = shared();
+  const journal = createActionJournal(old.places.journalFile);
+  const after = createAccounts(old.places, { letGoMs: 300 });
+  await expect(after.takeOver()).rejects.toThrow("还有另一个设备端在运行");
+  expect(() => old.connect("token-jia-2", "jia", after)).toThrow(StillRunning);
+  expect(old.open()).toEqual(allOf("乙"));
+  journal.close();
+  await after.takeOver();
+  old.connect("token-jia-2", "jia", after);
+  expect(old.open()).toEqual(allOf("甲"));
+});
+
+test("whose things lie open, as the server is told", () => {
+  const pc = machine();
+  expect(pc.accounts.whose(SERVER)).toBeNull();
+  const first = pc.connect("t", undefined);
+  expect(pc.accounts.whose(SERVER)).toBeUndefined();
+  pc.accounts.named(first.id, "jia");
+  expect(pc.accounts.whose(`${SERVER}/`)).toBe("jia");
+  expect(pc.accounts.whose("https://other.example.com")).toBeNull();
 });
 
 test("the reminder of what was put aside goes once the person chose again", () => {
