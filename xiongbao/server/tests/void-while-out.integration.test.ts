@@ -768,6 +768,47 @@ describe("没人在场的几种：停用时写作废，暂停时还写暂停", (
     ]);
   }, 30_000);
 
+  test("转交，最后一次做到一半停用又马上恢复：写作废，不再叫交办的员工跑一轮去说没做成", async () => {
+    const id = await person();
+    const held = holding(
+      item(id, "bot.message", {
+        fromBotId: "first",
+        toBotId: `${id}-bot`,
+        actorId: id,
+        threadId: "thread",
+        runId: "run",
+        depth: 1,
+        task: "核对发票",
+      }),
+    );
+    const offered: string[] = [];
+    const runner = createHandoffRunner({
+      queue: {
+        ...held.queue,
+        offer: async ({ key }) => {
+          offered.push(key);
+          return "queued";
+        },
+      },
+      owner: prefix,
+      sign: () => "signed",
+      auditStore: { insert: async () => {} },
+      maxAttempts: 1,
+      delivery: {
+        deliver: async () => {
+          await stop(id);
+          await back(id);
+          throw new Error("The headless turn was cancelled.");
+        },
+      },
+    });
+    await asPlatform(() => runner.sweep());
+    expect({ offered, finished: held.finished }).toEqual({
+      offered: [],
+      finished: [VOIDED_REASON],
+    });
+  }, 30_000);
+
   for (const [name, sweep] of Object.entries(outcomes))
     test(name, async () => {
       const id = await person();
