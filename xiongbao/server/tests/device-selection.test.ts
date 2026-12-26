@@ -224,6 +224,22 @@ describe("each task picks its own machine", () => {
     expect(selector.peek("bot-3", TENANT, [])).toBeNull();
   });
 
+  test("work a Bot starts inside its own task is on that task's machine; another Bot's picks its own", async () => {
+    const selector = selectorFor(
+      [
+        { deviceId: "laptop", online: true },
+        { deviceId: "desktop", online: true },
+      ],
+      () => true,
+    );
+    const on = async (botId: string, taskRef: string, startedIn?: string) =>
+      (await selector.forTask(botId, taskRef, startedIn)).deviceId;
+    expect(await on("bot-1", "run")).toBe("laptop");
+    expect(await on("bot-1", "part", "run")).toBe("laptop");
+    expect(await on("bot-1", "part-of-the-part", "part")).toBe("laptop");
+    expect(await on("bot-2", "handed-over", "run")).toBe("desktop");
+  });
+
   test("a tenant with no paired machine is refused, and a Bot with no tenant too", async () => {
     const selector = selectorFor([], () => false);
     await expect(selector.forTask("bot-1", "run-1")).rejects.toThrow(
@@ -232,6 +248,75 @@ describe("each task picks its own machine", () => {
     await expect(selector.forBot("stray")).rejects.toThrow(
       "does not belong to a tenant",
     );
+  });
+});
+
+describe("a call goes where its own task is", () => {
+  const both = () => [
+    { deviceId: "laptop", online: true },
+    { deviceId: "desktop", online: true },
+  ];
+  const world = (devices = both()) => {
+    const selector = selectorFor(devices, () => true);
+    return {
+      devices,
+      selector,
+      call: async (taskRef?: string, allowedOn?: string) =>
+        (await selector.forCall("bot-1", { taskRef, allowedOn })).deviceId,
+    };
+  };
+
+  test("whatever the Bot has started since", async () => {
+    const { selector, call } = world();
+    await selector.forTask("bot-1", "first");
+    await selector.forTask("bot-1", "second");
+    expect(await call("first")).toBe("laptop");
+    expect(await call("second")).toBe("desktop");
+    expect(await call("first")).toBe("laptop");
+    // Outside a call it is still the task started last.
+    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
+    expect(await call()).toBe("desktop");
+  });
+
+  test("a task nothing was picked for takes the Bot's machine, and keeps it", async () => {
+    const { selector, call } = world();
+    await selector.forTask("bot-1", "first");
+    expect(await call("unfiled")).toBe("laptop");
+    await selector.forTask("bot-1", "second");
+    expect(await call("unfiled")).toBe("laptop");
+  });
+
+  test("two calls of one task at the same moment are on one machine", async () => {
+    const { selector, call } = world();
+    await selector.forTask("bot-1", "first");
+    const calls = [call("unfiled"), call("unfiled")];
+    void selector.forTask("bot-1", "second");
+    const [one, other] = await Promise.all(calls);
+    expect(one).toBe(other);
+  });
+
+  test("after a restart a call is where it was allowed, and the rest of its task goes on there", async () => {
+    const { selector, call } = world();
+    expect(await call("first", "desktop")).toBe("desktop");
+    expect((await selector.forTask("bot-1", "first")).deviceId).toBe("desktop");
+    expect(await call("first")).toBe("desktop");
+  });
+
+  test("a machine that is gone, or was never the person's, is not answered because a call was allowed on it", async () => {
+    const { devices, selector, call } = world();
+    await selector.forTask("bot-1", "first");
+    devices.splice(0, 1);
+    expect(await call("first", "laptop")).toBe("desktop");
+    expect(await call("second", "somebody-else's")).toBe("desktop");
+  });
+
+  test("a task that has left the machine a call was allowed on does not go back to it", async () => {
+    const { devices, selector, call } = world();
+    await selector.forTask("bot-1", "first");
+    const [laptop] = devices.splice(0, 1);
+    expect(await call("first")).toBe("desktop");
+    devices.push(laptop as DeviceCandidate);
+    expect(await call("first", "laptop")).toBe("desktop");
   });
 });
 
@@ -439,6 +524,7 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
     }
     const asked: ApprovalCandidate[] = [];
     let current = "laptop";
+    let names = (deviceId: string): string | undefined => `「${deviceId}」`;
     const machineNow = async () => ({ tenantId: TENANT, deviceId: current });
     const gatewayOn = (cloud: boolean) =>
       createComputerGateway({
@@ -448,6 +534,7 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
         deviceApps: async () => [
           { ref: "app-1", name: "Files", trustReadOnly: false },
         ],
+        machineName: async ({ deviceId }) => names(deviceId),
         approvalGate: async (candidate) => {
           asked.push(candidate);
           return undefined;
@@ -494,15 +581,44 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
     expect(onDesktop?.target).toMatchObject({ machine: "desktop" });
     expect(digest(onDesktop)).not.toBe(digest(onLaptop));
     expect(digest(await callOn(true, "laptop"))).toBe(digest(onLaptop));
+    // The card names it, and what it is called is no part of the action: called something else by the
+    // time the person answers, or not to be read then, it is the same computer.
+    expect(onLaptop?.display).toEqual({ computer: "「laptop」" });
+    expect(onDesktop?.display).toEqual({ computer: "「desktop」" });
+    names = () => "「书房」";
+    const renamed = await callOn(true, "laptop");
+    expect(renamed?.display).toEqual({ computer: "「书房」" });
+    names = () => {
+      throw new Error("电脑列表暂时读不到");
+    };
+    const unread = await callOn(true, "laptop");
+    expect(unread?.display).toBeUndefined();
+    for (const each of [renamed, unread])
+      expect(digest(each)).toBe(digest(onLaptop));
+    names = (deviceId) => `「${deviceId}」`;
     // So are the listings, which name neither an app nor a window.
     await gatewayOn(true).listApps("bot-1", { id: TENANT }, {});
     expect(asked.at(-1)?.target).toMatchObject({ machine: "laptop" });
     // Device mode names the computer beside the target, whatever the tool (approval-machine.test.ts).
     const deviceLaptop = await callOn(false, "laptop");
     const deviceDesktop = await callOn(false, "desktop");
-    expect(deviceLaptop).toMatchObject({ machine: "laptop" });
+    expect(deviceLaptop).toMatchObject({
+      machine: "laptop",
+      display: { computer: "「laptop」" },
+    });
     expect(deviceLaptop?.target).toEqual({ app: "Files", tool: "delete" });
     expect(digest(deviceDesktop)).not.toBe(digest(deviceLaptop));
+    // A teammate asking for the same coworker's work is not told what its owner calls the computer.
+    await gatewayOn(false).runCommand(
+      personSeat("teammate", "bot-1"),
+      { id: "teammate" },
+      { command: "ls" },
+    );
+    expect(asked.at(-1)).toMatchObject({
+      actorId: "teammate",
+      machine: "desktop",
+    });
+    expect(asked.at(-1)?.display).toBeUndefined();
   });
 });
 

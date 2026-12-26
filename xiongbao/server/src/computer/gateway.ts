@@ -323,6 +323,14 @@ export type ComputerGatewayOptions = {
     /** The runner's, whatever carries this deployment's own computer. */
     transport: ComputerTransport;
   };
+  /**
+   * What the person calls one of their own machines, for the approval card alone. Absent, or when the
+   * name cannot be read, the card does not say which machine; what is allowed is for that one still.
+   */
+  machineName?: (machine: {
+    tenantId: string;
+    deviceId: string;
+  }) => Promise<string | undefined>;
   /** 一次记快照最多占多久（毫秒）；超出的记为失败。默认 {@link TURN_MARK_FLUSH_MS}，测试里调小。 */
   turnMarkFlushMs?: number;
   /**
@@ -1387,7 +1395,7 @@ export function createComputerGateway(
       { method: "POST" },
       signal,
     );
-    await snapshots.save(seatText(seat), {
+    await snapshots.save(pageOf(seat, base), {
       snapshotId: result.snapshotId,
       url: result.url,
       elements: new Map(
@@ -1397,6 +1405,17 @@ export function createComputerGateway(
     });
     // Element names and values are whatever the page says they are, so they are marked too.
     return withUntrustedNotice(result, "web page", SNAPSHOT_FIELDS);
+  }
+
+  /**
+   * What the page a seat has open is filed under. In device mode each of the person's machines has a
+   * browser of its own, on a page of its own and counting its snapshots from its own one: filed
+   * together, a button on one machine was decided on, and shown to the person, as whatever the other
+   * machine's page had under that number. {@link forget} takes them all.
+   */
+  function pageOf(seat: ComputerSeat, address: string | undefined): string {
+    const machine = address ? parseRunnerAddress(address) : null;
+    return machine ? `${seatText(seat)}/${machine.deviceId}` : seatText(seat);
   }
 
   /**
@@ -1481,7 +1500,10 @@ export function createComputerGateway(
     seat: ComputerSeat,
     input: ClickInput,
   ): Promise<{ url: string; element: SnapshotElement } | undefined> {
-    const stored = await snapshots.load(seatText(seat));
+    const machine = await options.resolveDevice?.(seat.botId).catch(() => null);
+    const stored = await snapshots.load(
+      pageOf(seat, machine ? runnerAddress(machine) : undefined),
+    );
     if (!stored || stored.snapshotId !== input.snapshotId) return undefined;
     const element = stored.elements.get(input.ref);
     const url = element ? followableLink(element, stored.url) : undefined;
@@ -1605,7 +1627,7 @@ export function createComputerGateway(
         : undefined;
     // Loaded from the store, not this process's memory: the snapshot these refs belong to was very
     // likely taken by another replica, and resolving against a local map would find nothing there.
-    const stored = await snapshots.load(seatText(seat));
+    const stored = await snapshots.load(pageOf(seat, onDevice));
     /*
      * LOCATE FIRST, THEN ASK WHICH RUN THAT WAS. The order is the check.
      *
@@ -1878,6 +1900,12 @@ export function createComputerGateway(
         isOwnersMachineTool(toolName)
           ? { machine: subject.device.deviceId }
           : {};
+      // For the card alone, and a computer's name for its own person alone.
+      const computer =
+        target && target !== "unknown" && target.tenantId === actor.id
+          ? await options.machineName?.(target).catch(() => undefined)
+          : undefined;
+      const description = subject.enable?.source ?? app?.description;
       asked = {
         actorId: actor.id,
         botId: seat.botId,
@@ -1910,9 +1938,6 @@ export function createComputerGateway(
                     command: subject.command,
                     pageUrl,
                   }),
-        ...(app?.description
-          ? { display: { description: app.description } }
-          : {}),
         args:
           continuation?.args ??
           // --- desktop control (sub-project 2): a write by its row, typed text by its length ---
@@ -2035,7 +2060,6 @@ export function createComputerGateway(
           ? {
               effect: "write",
               scope: subject.enable.name,
-              display: { description: subject.enable.source },
               target: {
                 ...onMachine,
                 candidate: subject.enable.candidate,
@@ -2048,6 +2072,14 @@ export function createComputerGateway(
         // Device mode: which computer, whatever the tool (`ApprovalCandidate.machine`).
         ...(options.resolveDevice && target && target !== "unknown"
           ? { machine: target.deviceId }
+          : {}),
+        ...(computer || description
+          ? {
+              display: {
+                ...(description ? { description } : {}),
+                ...(computer ? { computer } : {}),
+              },
+            }
           : {}),
         continuation,
         declined: auditRow({
