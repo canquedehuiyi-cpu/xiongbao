@@ -255,15 +255,24 @@ describe("whoever the directory gives the entry of somebody it had stopped", () 
       expect(await bannedBy(who.email)).toBe("scim:directory");
       expect((await resend()).status).toBe(200);
       expect(await bannedBy(who.email)).toBeUndefined();
-      const [row] = await database
-        .select({ payload: auditEvents.payload })
-        .from(auditEvents)
-        .where(
-          and(
-            eq(auditEvents.eventType, "person.reprovisioned"),
-            eq(auditEvents.targetId, userId),
-          ),
-        );
+      // Written after the directory's transaction, so it may come after the directory's answer.
+      const reprovisioned = async () =>
+        (
+          await database
+            .select({ payload: auditEvents.payload })
+            .from(auditEvents)
+            .where(
+              and(
+                eq(auditEvents.eventType, "person.reprovisioned"),
+                eq(auditEvents.targetId, userId),
+              ),
+            )
+        )[0];
+      let row = await reprovisioned();
+      for (let i = 0; i < 100 && !row; i += 1) {
+        await Bun.sleep(20);
+        row = await reprovisioned();
+      }
       expect(row?.payload).toMatchObject({ confirmedBy: admin });
       expect(await arrive(who)).toEqual({ userId, error: null });
       expect(await desk.find(admin, who)).toBeUndefined();

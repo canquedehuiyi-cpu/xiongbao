@@ -503,9 +503,8 @@ export function createDirectoryTakeover(options: {
         entry && [primaryEmail, userName].filter((at) => at !== undefined);
       if (!externalId) continue;
       const holders = await holdersOf(externalId, addresses, database);
-      const { notTheirs } = await claims.settled(externalId, database);
       for (const holder of new Set(holders.sort())) {
-        if (holder === userId || notTheirs.includes(holder)) continue;
+        if (holder === userId) continue;
         // Their row is kept until this is done, so that a change to another of their ids at this moment
         // waits, and is then judged by what this one has become. Judged side by side, neither sees the other.
         // Everything that is asked of them below is asked after the wait, for the same reason.
@@ -515,6 +514,8 @@ export function createDirectoryTakeover(options: {
           update: { updatedAt: new Date() },
         });
         if (await rowOf(holder, database)) continue;
+        const { notTheirs } = await claims.settled(externalId, database);
+        if (notTheirs.includes(holder)) continue;
         const asItWas = active
           ? (await deletedEntriesOf(holder, database)).length > 0 &&
             (await removalOf(holder, database))?.revokedBy !==
