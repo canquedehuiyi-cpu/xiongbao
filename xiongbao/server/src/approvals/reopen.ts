@@ -25,7 +25,7 @@ import {
   workItems,
 } from "../db/schema";
 import { dropWaitingActions } from "../devices/queue";
-import { endCarriedOnGoals } from "../responsibilities/account-cut";
+import { endCarriedOnGoals, lockGoals } from "../responsibilities/account-cut";
 import { holdCards } from "../tasks/account-cut";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
@@ -398,6 +398,7 @@ export async function takeBackUndone(
   tell?: Parameters<typeof takeBackWaits>[2]["tell"],
 ): Promise<() => void> {
   const keepOwn = !(await ownAlsoEnds(ownerUserId, transaction));
+  await lockGoals(transaction, ownerUserId);
   await dropWaitingActions(transaction, ownerUserId, { keepOwn });
   await takeBackAcpTurns(transaction, ownerUserId, { keepOwn });
   await holdCards(transaction, ownerUserId);

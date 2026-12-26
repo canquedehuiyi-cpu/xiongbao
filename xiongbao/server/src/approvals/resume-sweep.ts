@@ -9,7 +9,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { headlessTurnRefusal } from "../admin/controls";
 import type { AgentActor } from "../agents/profile-types";
-import { PERSON_INITIATOR } from "../audit";
+import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import type { GroupConversations } from "../channels/group";
 import type { ChannelStore } from "../channels/routes";
@@ -93,6 +93,13 @@ class PersonOutError extends SayLaterError {
  * not run again, so the person is told to ask for the rest.
  */
 export const CONTINUATION_FAILED = "这一轮没能做完。发一条消息，让它接着做。";
+
+/**
+ * Why a crew step or an automation firing ends when the turn carried on for it stopped to wait for its
+ * person at the computer. Read by a group too, so it speaks of "本人".
+ */
+export const NOBODY_CAME =
+  "员工要本人到电脑前处理一下，没等到，这次先记成没做完。本人处理以后，员工还会自己接着做完；要重试，请先看看它做到哪了，免得做两遍。";
 
 /**
  * How many decisions, and how many answers to a Bot's question (`person-response-sweep.ts`), one
@@ -399,6 +406,18 @@ export function createApprovalResumeTick(deps: {
               if (resumed.status === "running")
                 driveOn(crewTenant, parkedCrew.runId);
             };
+            /** An automation firing that waits on this approval ends: succeeded, or failed for `undone`. */
+            const settleFiring = async (
+              initiator: AuditInitiator | undefined,
+              undone?: string,
+            ): Promise<void> => {
+              const firing = firingOfInitiator(initiator);
+              if (firing)
+                await deps.automations?.settleWaitingFiring(
+                  firing,
+                  ...(undone === undefined ? [] : [undone]),
+                );
+            };
             /** The person's own conversation this thread is, where their channels are told. */
             const channelOf = async (threadId: string) => {
               const [mapped] = await database
@@ -682,6 +701,25 @@ export function createApprovalResumeTick(deps: {
                         sql`${routineRuns.waiting}->>'approvalId' = ${approvalId}`,
                       ),
                     );
+                /*
+                 * Its person at the computer, or a sign-in: that answer settles a goal and a routine run,
+                 * and nothing tells the crew step or the firing (`passwords/resume.ts`). Left waiting, they
+                 * would wait for good, and the steps after would never run. So they end here, and say that
+                 * the Bot carries on by itself once its person has been.
+                 */
+                if (
+                  !next &&
+                  (waiting.waitId ||
+                    waiting.signInRequestId ||
+                    waiting.kind === "computer_handoff")
+                ) {
+                  await tell("crew", () =>
+                    answerCrew(approvalId, { error: NOBODY_CAME }),
+                  );
+                  await tell("firing", () =>
+                    settleFiring(snapshot.initiator, NOBODY_CAME),
+                  );
+                }
                 // M3: a crew step parked on this approval stays parked on it; the pipeline has no
                 // way yet to move its wait to the request the carried-on turn opened.
                 return;
@@ -727,15 +765,9 @@ export function createApprovalResumeTick(deps: {
                * Named by the snapshot's initiator and settled in this owner's frame, so another
                * person's firing id matches nothing.
                */
-              const waitingFiring = firingOfInitiator(snapshot.initiator);
-              const automations = deps.automations;
-              if (waitingFiring && automations)
-                await tell("firing", () =>
-                  automations.settleWaitingFiring(
-                    waitingFiring,
-                    ...(undone === undefined ? [] : [undone]),
-                  ),
-                );
+              await tell("firing", () =>
+                settleFiring(snapshot.initiator, undone),
+              );
               // Thrown on to `continue`, which logs it and finishes the request: not retried.
               if (failedAfterStart !== undefined) throw failedAfterStart;
             };
@@ -790,9 +822,7 @@ export function createApprovalResumeTick(deps: {
                 groupReason,
               );
               await answerCrew(approvalId, { error: reason });
-              const firing = firingOfInitiator(action.continuation?.initiator);
-              if (firing)
-                await deps.automations?.settleWaitingFiring(firing, reason);
+              await settleFiring(action.continuation?.initiator, reason);
               // Also where its line could not be ended: a person who is out has left the groups they
               // shared. A Bot's thread there is read by nobody but the Bot, for its next round.
               return {

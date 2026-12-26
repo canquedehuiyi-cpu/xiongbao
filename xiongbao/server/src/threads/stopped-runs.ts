@@ -10,7 +10,11 @@ import { type AbstractAgent, type BaseEvent, EventType } from "@ag-ui/client";
 import { onlyEndedEarly } from "@xiongbao/shared/run-stop";
 import { isHeadlessWaitingEvent } from "@xiongbao/toolkit/headless-tools";
 import { isBotPaused, workVoided } from "../agents/lifecycle";
-import { ownDeliveryAccepted, ownQuestionPut } from "../tasks/delivery-stream";
+import {
+  endsOnQuestion,
+  ownDeliveryAccepted,
+  ownQuestionPut,
+} from "../tasks/delivery-stream";
 import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
 
 const waits = (event: BaseEvent): boolean =>
@@ -41,6 +45,8 @@ type Running = {
   lost: () => Promise<boolean>;
   asked?: Promise<void>;
   inTime?: boolean;
+  /** 跑在别处（{@link runsElsewhere}）。 */
+  elsewhere?: true;
   /** 没说完就被停下了；`accessLost`：因为它的人不能再用了。 */
   stopped?: { accessLost: boolean };
 };
@@ -97,6 +103,12 @@ export function saidInTime(runId: string): boolean {
 export const endingInTime = (): string[] =>
   [...running.values()].filter(finishedInTime).map(({ ref }) => ref);
 
+/** 这一轮的员工跑在别处，走网址连的：它问过本人以后停不停，我们管不到。 */
+export function runsElsewhere(runId: string): void {
+  const run = running.get(runId);
+  if (run) run.elsewhere = true;
+}
+
 /** 不是从这边停的，它自己那头没说完就停了：外部员工在电脑上被取消，或者电脑关了机。 */
 export function stoppedOnItsOwn(runId: string): void {
   const run = running.get(runId);
@@ -110,7 +122,7 @@ export const onlyStopped = (
 ): boolean =>
   running.get(runId)?.stopped !== undefined && onlyEndedEarly(error ?? {});
 
-/** 一轮怎么收的尾：没说完就被停下的，记着为什么停；没被打断的是 `whole`。`asked`：停下以前已经问了本人，等着他答。 */
+/** 一轮怎么收的尾：没说完就被停下的，记着为什么停；没被打断的是 `whole`。`asked`：停下以前已经问了本人，只等他答。 */
 type Ending = "whole" | { accessLost: boolean; asked: boolean };
 /** 收尾以后马上就有人来问，留一小时足够。先记的先到期。 */
 const KEPT_MS = 60 * 60_000;
@@ -230,7 +242,10 @@ export function watchForStop(
     short: () => {
       const ending: Ending =
         run.stopped && !ownDeliveryAccepted(events)
-          ? { ...run.stopped, asked: ownQuestionPut(events) }
+          ? {
+              ...run.stopped,
+              asked: endsOnQuestion(events, run.elsewhere === true),
+            }
           : "whole";
       noteEnding(runId, ending);
       return leftShort(ending);
