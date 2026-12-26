@@ -273,9 +273,11 @@ export function createApprovalResumeTick(deps: {
                 approvalId: z.string().min(1),
               })
               .parse(item.payload);
+            // Not with the whole account disabled, or having been since: that voids it (`refusal` below).
             if (
               deps.reopen &&
               (await asDecided(() => stoppedInQueue(tenantId))) &&
+              !(await accessLost(database, tenantId)) &&
               (await deps.reopen({
                 id: input.approvalId,
                 ownerUserId: tenantId,

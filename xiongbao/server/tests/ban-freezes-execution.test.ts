@@ -874,6 +874,36 @@ test("denied, then the 熊宝 account is cut before the loop gets to it: no turn
   }
 });
 
+test("cut and disabled as a whole: what they had approved is void, not given back to approve again", async () => {
+  await seed();
+  await liftBan();
+  configureSignIn({ database });
+  try {
+    for (const restored of [false, true]) {
+      const id = await askFirst();
+      await approve(id);
+      // Approved in the moment of the cut, which marked the queued work and did not see the approval.
+      await runAsTenant(tenant, () =>
+        database.transaction((tx) => stopQueuedTurns(tx, tenant)),
+      );
+      await ban();
+      if (restored) await restoreAccess(database, tenant, "here");
+
+      await resumeLoopTakes(id);
+
+      expect(carriedOut).not.toContain(id);
+      expect(continued).not.toContain(id);
+      expect(await approvalOf(id)).toMatchObject({
+        status: "completed",
+        result: { error: restored ? VOIDED_REASON : APPROVAL_ACCESS_REVOKED },
+      });
+      await liftBan();
+    }
+  } finally {
+    configureSignIn({});
+  }
+});
+
 /*
  * Told that the work was not finished and to ask for it again, a person does it again: a mail that was
  * sent is sent twice. So an action that ran is said to have run, and one nothing vouches for is looked at

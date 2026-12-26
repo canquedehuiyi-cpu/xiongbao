@@ -34,7 +34,11 @@ import { withinModelRun } from "../src/models/token-metering";
 import { REFUSAL_MARKER } from "../src/plugins/tools";
 import { createQuotaService } from "../src/quota/limits";
 import { createTurnRunner } from "../src/routines/run-turn";
-import { CARD_CUT_REASON, holdCards } from "../src/tasks/account-cut";
+import {
+  CARD_CUT_REASON,
+  heldSinceCut,
+  holdCards,
+} from "../src/tasks/account-cut";
 import { createBriefings } from "../src/tasks/briefing";
 import {
   CardTurnRefused,
@@ -61,6 +65,7 @@ import { createNudgeRuns } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
 import { createTaskRoutes, type TaskRouteOptions } from "../src/tasks/routes";
 import { runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -2481,4 +2486,34 @@ test("熊宝账号断开时还在做的活：到点只提醒本人，不自己�
     await check(at(base, 9 * HOUR));
     expect(nudges.map((nudge) => nudge.taskId)).toEqual([taskId]);
   }
+});
+
+test("停卡只停指定的那一件，原因默认是熊宝断开；整个账号停用时停全部，写的是作废的原因", async () => {
+  const base = new Date(Date.now() + HOUR);
+  const window = { acceptedAt: at(base, -HOUR), dueAt: base };
+  const { tenantId, taskId: named } = await acceptedCard("hold", window);
+  const { taskId: other } = await acceptedCard("hold-other", {
+    ...window,
+    tenantId,
+  });
+  const why = async () => [
+    (await row(tenantId, named)).lastError,
+    (await row(tenantId, other)).lastError,
+  ];
+  const hold = (options?: Parameters<typeof holdCards>[2]) =>
+    runAsTenant(tenantId, () =>
+      database.transaction((tx) => holdCards(tx, tenantId, options)),
+    );
+
+  await hold({ onlyTask: named });
+  expect(await why()).toEqual([CARD_CUT_REASON, null]);
+  await hold({ reason: VOIDED_REASON });
+  expect(await why()).toEqual([VOIDED_REASON, VOIDED_REASON]);
+  // 两种都不自己催。
+  for (const taskId of [named, other])
+    expect(
+      await runAsTenant(tenantId, () =>
+        heldSinceCut(database, tenantId, taskId),
+      ),
+    ).toBe(true);
 });

@@ -15,14 +15,16 @@ export const ROUND_CUT = "正在做的这一轮停下了，没有做完。";
  * 绑着的熊宝账号断开时，还在员工手上的在跟的活都记一笔。活是凭哪种登录派的没记，看不出就停：卡和内容都不动，
  * 只是检查交付的不再自己开新的一轮催它，到点照样提醒本人（{@link heldSinceCut}）。
  *
- * 在这个人自己的帧里、和断开同一笔事务里调。`only`：只记这一件，断开以后才跟起来的（`Delivery.track`）。整个账号停用时
+ * 在这个人自己的帧里、和断开同一笔事务里调。`onlyTask`：只记这一件，断开以后才跟起来的（`Delivery.track`）。整个账号停用时
  * 也这样停在这里，`reason` 是那时的原因（`tenant/void-waiting.ts`）。
  */
 export async function holdCards(
   transaction: Pick<Database, "update" | "insert">,
   tenantId: string,
-  only?: string,
-  reason = CARD_CUT_REASON,
+  {
+    onlyTask,
+    reason = CARD_CUT_REASON,
+  }: { onlyTask?: string; reason?: string } = {},
 ): Promise<void> {
   const held = await transaction
     .update(tasks)
@@ -32,7 +34,7 @@ export async function holdCards(
         eq(tasks.tenantId, tenantId),
         eq(tasks.tracked, true),
         eq(tasks.status, "running"),
-        only === undefined ? undefined : eq(tasks.id, only),
+        onlyTask === undefined ? undefined : eq(tasks.id, onlyTask),
       ),
     )
     .returning({ id: tasks.id, round: tasks.activeRunRef });

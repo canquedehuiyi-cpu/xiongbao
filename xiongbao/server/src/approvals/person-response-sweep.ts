@@ -99,16 +99,6 @@ export function createPersonResponseTick(deps: {
         owner: personResponseOwner,
         leaseMs,
       });
-      /** The person's 熊宝 account was cut on this answer, now or while its turn ran. */
-      const givenBack = async (tenantId: string): Promise<boolean> => {
-        if (!deps.reopen || !(await stoppedInQueue(tenantId))) return false;
-        await deps.reopen({
-          key: item.key,
-          tenantId,
-          claimedBy: personResponseOwner,
-        });
-        return true;
-      };
       const claimed = await runAsClaimedTenant(
         item,
         item.payload.ownerUserId,
@@ -125,6 +115,20 @@ export function createPersonResponseTick(deps: {
               key: item.key,
               owner: personResponseOwner,
               reason: VOIDED_REASON,
+            });
+            return true;
+          };
+          /**
+           * The person's 熊宝 account was cut on this answer, now or while its turn ran: theirs to answer
+           * again. Not with the whole account disabled, which comes first.
+           */
+          const givenBack = async (): Promise<boolean> => {
+            if (!deps.reopen || !(await stoppedInQueue(tenantId))) return false;
+            if (await voided()) return true;
+            await deps.reopen({
+              key: item.key,
+              tenantId,
+              claimedBy: personResponseOwner,
             });
             return true;
           };
@@ -149,7 +153,7 @@ export function createPersonResponseTick(deps: {
             );
             if (putBack) return;
             if (await voided()) return;
-            if (await givenBack(tenantId)) return;
+            if (await givenBack()) return;
             await authoriseQuestion(payload.question);
             const answerId = questionAnswerId(item.key, payload.question);
             const outcome = await resumePersonQuestion({
@@ -166,7 +170,7 @@ export function createPersonResponseTick(deps: {
               },
             });
             // Stopped by the cut: what it had said is in the conversation, the rest is not gone on with.
-            if (await givenBack(tenantId)) return;
+            if (await givenBack()) return;
             /*
              * Spec I3: the card that asked was moved back to 进行中 when the person answered; the turn
              * the answer started has now replied, so the card goes on to the review lane. A
@@ -225,7 +229,7 @@ export function createPersonResponseTick(deps: {
           } catch (error) {
             if (await voided().catch(() => false)) return;
             // This was its only try, so it goes back now or never.
-            if (await givenBack(tenantId).catch(() => false)) return;
+            if (await givenBack().catch(() => false)) return;
             await approvalQueue.release({
               kind: item.kind,
               key: item.key,

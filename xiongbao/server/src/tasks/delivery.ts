@@ -1244,7 +1244,8 @@ export function createDelivery(database: Database): Delivery {
             actor,
             detail: { via: "track", ...(threadRef ? { threadRef } : {}) },
           });
-          if (held) await holdCards(transaction, tenantId, taskId);
+          if (held)
+            await holdCards(transaction, tenantId, { onlyTask: taskId });
           return { ok: true, threadRef } as const;
         }),
       ),

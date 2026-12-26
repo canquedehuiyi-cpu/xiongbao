@@ -70,11 +70,11 @@ import { createPeopleStore } from "../src/people/store";
 import { createPhoneMcpRoutes } from "../src/phone-tasks/mcp-routes";
 import { createPhoneTaskRunner } from "../src/phone-tasks/runner";
 import { createPhoneTaskStore } from "../src/phone-tasks/store";
-import { suspendTenant } from "../src/platform/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
 import { heldSinceCut } from "../src/tasks/account-cut";
 import type { TaskProjector } from "../src/tasks/projector";
-import { isAccessRevoked } from "../src/tenant/access";
+import { accessLost, isAccessRevoked } from "../src/tenant/access";
 import {
   asPlatform,
   runAsClaimedTenant,
@@ -87,6 +87,7 @@ import {
   withSignInFrame,
   withWorkSignIn,
 } from "../src/tenant/sign-in-frame";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { createUserPreferencesStore } from "../src/user-preferences";
 import { createWorkQueue } from "../src/work/queue";
 import { createAccountClient } from "../src/xiongbao-account/client";
@@ -2187,7 +2188,12 @@ test("断开时已经回答、还没轮到处理的问题退回再答：原来�
 });
 
 test("正在处理一次回答时断开：停下以后退回再答，说了一半的不当作处理完", async () => {
-  for (const ending of ["一句没说", "说了一半", "没断开"]) {
+  for (const ending of [
+    "一句没说",
+    "说了一半",
+    "没断开",
+    "说了一半，整个账号也停用过",
+  ]) {
     const id = newAccount();
     const user = await ready(id);
     await user.confirm();
@@ -2221,6 +2227,10 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
           cuts = false;
           aigc.accounts.set(id, { userName: "小王", disabled: true });
           expect(await service.check(id)).toBe("closed");
+          if (ending === "说了一半，整个账号也停用过") {
+            await suspendTenant(database, user.id, { id: "boss" });
+            await restoreTenant(database, user.id);
+          }
           if (ending === "一句没说") throw new Error("这一轮没有说话");
         }
         return { replyText: "我先看看" };
@@ -2234,6 +2244,7 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
           void finishedCards.push(runRef),
       } as never,
       reopen: (item) => reopenStoppedAnswer(database, item, board),
+      accessLost: (userId) => accessLost(database, userId),
     } as Partial<Parameters<typeof createPersonResponseTick>[0]> as Parameters<
       typeof createPersonResponseTick
     >[0]);
@@ -2246,6 +2257,14 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
       expect(said).toEqual(["我先看看"]);
       expect(open).toEqual([]);
       expect(row?.finishedAt).toBeInstanceOf(Date);
+    } else if (ending === "说了一半，整个账号也停用过") {
+      // 先看整个账号：停用前的作废，不退回来让他再答。
+      expect([said, finishedCards]).toEqual([[], []]);
+      expect(open).toEqual([]);
+      expect(row).toMatchObject({
+        finishedAt: expect.any(Date),
+        lastError: VOIDED_REASON,
+      });
     } else {
       expect([said, finishedCards]).toEqual([[], []]);
       expect(open).toEqual([key]);

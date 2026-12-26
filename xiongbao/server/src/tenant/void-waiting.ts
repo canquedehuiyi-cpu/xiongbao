@@ -1045,7 +1045,7 @@ async function voidCards(tx: Transaction, userId: string): Promise<void> {
         ),
       ),
     );
-  await holdCards(tx, userId, undefined, VOIDED_REASON);
+  await holdCards(tx, userId, { reason: VOIDED_REASON });
   await tx
     .update(tasks)
     .set({ activeRunRef: null })
