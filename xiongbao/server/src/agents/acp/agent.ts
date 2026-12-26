@@ -31,7 +31,6 @@ import {
   leaveGoingOn,
   leaveSoFar,
   soFarOf,
-  workGoesOn,
 } from "../../threads/making-way";
 import { markModelFree } from "../../threads/model-free";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
@@ -521,8 +520,12 @@ class AcpRun {
   private startedWrite: Promise<void> | undefined;
   private dueWrite: Promise<void> | undefined;
   private dueSeen = false;
+  /** Its computer said it is done, which is being written down: its end comes in a moment. */
+  private workDone = false;
   /** The turn ended and the run is settling its hand-in before it finishes. */
   private ending = false;
+  /** A later message took its place, and another run follows the work. */
+  madeWay = false;
   /** A trial run's refused requests, listed at its end (`trialNote`). */
   private readonly trialDenied: string[] = [];
   /**
@@ -853,6 +856,7 @@ class AcpRun {
     this.turnId = turnId;
     this.unsubscribe = relay.subscribe(turnId, (frame) => this.onFrame(frame), {
       run: true,
+      done: () => this.isDone(),
     });
     if (config.adopted) {
       // Already on the device: what it does from here on comes to this run.
@@ -1143,15 +1147,25 @@ class AcpRun {
       this.finish([...this.note("这件活已取消。"), this.finished()]);
       return;
     }
+    this.isDone();
+    this.handIn();
+  }
+
+  /** The employee is done: a stop from here on only cuts the wait for the hand-in. */
+  private isDone() {
+    this.workDone = true;
+    saidItsLast(this.input.runId);
+  }
+
+  /** The hand-in is settled before the run ends: the round is still the card's until then. */
+  private handIn() {
+    if (this.ending) return;
+    this.ending = true;
     const { delivery } = this.config;
     if (!delivery) {
       this.finish([...this.trialNote(), this.finished()]);
       return;
     }
-    // The hand-in is settled before the run ends: the round is still the card's until then.
-    this.ending = true;
-    // The employee is done: a stop from here on only cuts the wait for the hand-in.
-    saidItsLast(this.input.runId);
     for (const event of this.translator.close()) this.out(event);
     for (const event of this.trialNote()) this.emit(event);
     const turn = this.deliveryTurn;
@@ -1230,6 +1244,7 @@ class AcpRun {
    */
   abort() {
     if (this.aborted || (this.phase === "over" && !this.left)) return;
+    if (this.workDone) this.handIn();
     if (isMakingWay()) {
       // Done, and only its hand-in is being settled: that goes on without the run.
       if (this.ending) return this.finish([this.finished()]);
@@ -1244,7 +1259,8 @@ class AcpRun {
    * computer may have done while it was away: a computer just back says so first.
    */
   private timeUp() {
-    if (this.phase === "over" || this.ending) return;
+    if (this.phase === "over") return;
+    if (this.workDone) return this.handIn();
     const working = this.turnId !== null && this.phase === "running";
     const away = working && !this.config.reachable();
     if (working && !away) {
@@ -1259,7 +1275,9 @@ class AcpRun {
     stoppedOnItsOwn(this.input.runId);
     const minutes = Math.max(1, Math.round(this.limitMs / 60_000));
     if (away) {
+      // Its card waits as well: the run that follows the work once the computer is back closes it.
       this.leaveToNext();
+      leaveGoingOn(this.input.runId);
       this.finish([...this.note(timeUpAway(minutes)), this.finished()]);
       return;
     }
@@ -1323,6 +1341,7 @@ class AcpRun {
     const working = (this.left ?? this.phase) === "running" && this.turnId;
     if (working) this.leaveToNext();
     this.handle.reject(new Error("a later message took the run's place"));
+    this.madeWay = true;
     leaveGoingOn(this.input.runId);
     this.finish([this.finished()]);
     if (working) void this.config.relay.followAgain(this.target, working);
@@ -1359,6 +1378,11 @@ export class DeviceAcpAgent extends AbstractAgent {
   /** The device this employee works on is connected to this server now. */
   reachable(): boolean {
     return this.config.reachable();
+  }
+
+  /** A later message took the run's place: what it said is half an answer. */
+  get madeWay(): boolean {
+    return this.current?.madeWay === true;
   }
 
   run(input: RunAgentInput): Observable<BaseEvent> {
@@ -1746,7 +1770,7 @@ export function createAcpTurnStarter(options: {
           // Before its prompt went out the turn is back in the queue: nothing to say yet.
           if (queuedAgain || !prompted) return;
           // Half of an answer: the run that follows the work from here on tells it.
-          if (workGoesOn(runId)) return;
+          if (agent.madeWay) return;
           const text = said.join("").trim();
           if (error) tell(text ? `${text}\n\n${error}` : error, true);
           else if (text) tell(text, false);

@@ -53,6 +53,7 @@ import type { TaskProjector } from "../tasks/projector";
 import { DISPATCH_LEDGER_KIND } from "../tasks/reclaim";
 import { runAsTenant } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
+import { workGoesOn } from "../threads/making-way";
 import {
   backToWaiting,
   conversationBusy,
@@ -407,6 +408,8 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         // A round of the card the person handed over: no page is drawing for it (`asBoardTurn`).
         boardCard: true,
       });
+      // Its work goes on behind it, on a computer: the run that follows that closes the card and says so.
+      if (result.stopped && workGoesOn(runId)) return;
       // Stopped half-way by its person: not finished, and half a reply is not said as one.
       if (result.stopped) throw new Error(RUN_ENDED_EARLY);
       if (carded) await closeCard(tenantId, runId, false);

@@ -93,11 +93,12 @@ export type AcpRelay = {
    * errors, its end, once) and those of no turn of its lane while it is not over (`acp.session`, an
    * open's `acp.error`). A turn the inventory shows gone gets a made-up end (`reconciled: true`).
    * `run: true`: this listener is the run that carries the turn (an orphan is one with none).
+   * `done`: the device said that the turn is done, which is being written down; its end comes after that.
    */
   subscribe(
     turnId: string,
     listener: AcpFrameListener,
-    options?: { run?: boolean },
+    options?: { run?: boolean; done?: () => void },
   ): () => void;
   /** Writes a frame to the device from this process now; false when it is not connected here. */
   send(target: DispatchTarget, frame: Record<string, unknown>): boolean;
@@ -360,6 +361,8 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
     source.connectionId === undefined ? "" : source.connectionId;
   const known = new Map<string, Turn>();
   const listeners = new Map<string, Set<AcpFrameListener>>();
+  /** turnId → who is told as soon as the device says it is done (`subscribe` with `done`). */
+  const whenDone = new Map<string, () => void>();
   /** turnId → how many of its listeners are runs carrying it (`subscribe` with `run: true`). */
   const runs = new Map<string, number>();
   /** turnId → a turn found over (see `FINALS_KEPT`). */
@@ -541,6 +544,8 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
   ): Promise<void> {
     // The run a stop ended closes its own card, as one still following would.
     const carried = followed(turn.turnId) || stopping.has(turn.turnId);
+    // Its run knows at once: one that makes way while this is written hands in what was done.
+    if (status === "done") whenDone.get(turn.turnId)?.();
     if (!(await setStatus(turn, status))) return;
     // Its run may have made way for a later message meanwhile: then nobody closes its card.
     const kept =
@@ -1069,12 +1074,15 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       const fresh = !set.has(listener);
       set.add(listener);
       listeners.set(turnId, set);
+      const told = options?.done;
+      if (told) whenDone.set(turnId, told);
       const isRun = options?.run === true && fresh;
       if (isRun) runs.set(turnId, (runs.get(turnId) ?? 0) + 1);
       let done = false;
       return () => {
         if (done) return;
         done = true;
+        if (told && whenDone.get(turnId) === told) whenDone.delete(turnId);
         set.delete(listener);
         if (set.size === 0 && listeners.get(turnId) === set)
           listeners.delete(turnId);

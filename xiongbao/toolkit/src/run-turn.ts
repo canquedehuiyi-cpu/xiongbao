@@ -815,6 +815,8 @@ export function createTurnRunner(options: {
   components?: ComponentCatalog;
   /** How long one headless turn may take before it is stopped. */
   turnTimeoutMs?: number;
+  /** Whether the run ends itself when its time is up (an external employee's work): then this clock does not. */
+  timedByItself?: (runId: string) => boolean;
   /** How many rounds of headless tool calls it may take (`TURN_LIMITS.toolSegments` when not said). */
   maxToolSegments?: number;
   /**
@@ -877,6 +879,7 @@ export function createTurnRunner(options: {
     scope,
     observeTurn,
     handedIn,
+    timedByItself,
   } = options;
 
   /*
@@ -1266,6 +1269,7 @@ export function createTurnRunner(options: {
       const timeout = new Promise<never>((_resolve, reject) => {
         const stopAfter = (ms: number) => {
           deadline = setTimeout(() => {
+            if (timedByItself?.(runId)) return;
             // Only waiting for a person: that is put on record, and the turn ends by itself.
             if (asking > 0 && !timeUp.signal.aborted) {
               timeUp.abort();
