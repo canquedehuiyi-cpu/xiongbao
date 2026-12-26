@@ -51,12 +51,19 @@ import { markUntrusted } from "../untrusted-content";
 import { automationFlowInputs } from "../wakerflows/plan";
 import type { WakerFlowStore } from "../wakerflows/store";
 import {
+  cutSinceNoted,
+  noteRunEndsWithAccount,
+  ownAlsoEnds,
   type SignInOfWork,
   WORK_CUT_REASON,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
 import { automationFiringInitiator, firingOfInitiator } from "./initiator";
-import type { AutomationFiring, AutomationStore } from "./store";
+import {
+  type AutomationFiring,
+  type AutomationStore,
+  exhausted,
+} from "./store";
 import type { AutomationEvent } from "./sweep";
 import { AutomationRefusedError, type AutomationTargetExecutor } from "./types";
 
@@ -69,11 +76,11 @@ export const AUTOMATION_SKIPPED_ACCESS_REVOKED =
   "这个账号的访问权限已被收回，本次自动任务没有执行。";
 export const AUTOMATION_SKIPPED_BOT_PAUSED =
   "这位员工已暂停，本次自动任务没有执行。";
-export const AUTOMATION_SKIPPED_SWITCHED_OFF =
-  "等待对话空出来的时候，这个自动任务被停用了，本次没有执行。";
 /** Kept on a one-off trigger, which this firing used up: nothing else will say why it never ran. */
 export const AUTOMATION_ONCE_CONSENT_DUE =
   "到点时你还没有同意《用户协议》和《隐私政策》，没有执行。同意以后请重新安排。";
+export const AUTOMATION_SKIPPED_SWITCHED_OFF =
+  "等待对话空出来的时候，这个自动任务被停用了，本次没有执行。";
 export const AUTOMATION_FLOW_UNAVAILABLE =
   "WakerFlow 自动执行尚未开放，本次自动任务没有执行。";
 export const AUTOMATION_FLOW_GONE =
@@ -278,15 +285,19 @@ export function createWakerAutomationExecutor(
       log("automation-firing-gone", firing, new Error("not running any more"));
       return;
     }
-    // Switched off or deleted while it waited. One that switched itself off with its last run is not.
+    // Switched off or deleted while it waited. One that switched itself off, its runs or its time used up,
+    // is not, but it ends like the others once its person's 熊宝 account was cut, even if that is back by now.
     if (waited && store.get) {
       const now = await store.get(automation.id);
-      const spent = now?.maxRuns != null && now.runCount >= now.maxRuns;
-      if (!now?.enabled && !spent) {
+      const spent = now !== null && exhausted(now, new Date()) !== null;
+      const cut =
+        (await deps.signInOf?.(ownerUserId, automation))?.cut ||
+        (await cutSinceNoted(ownerUserId, firing.id, async () => false));
+      if (cut || (!now?.enabled && !spent)) {
         await store.finishFiring(
           firing.id,
           "skipped",
-          AUTOMATION_SKIPPED_SWITCHED_OFF,
+          cut ? WORK_CUT_REASON : AUTOMATION_SKIPPED_SWITCHED_OFF,
         );
         return;
       }
@@ -699,8 +710,21 @@ export function createWakerAutomationExecutor(
             ? JSON.stringify([ownerUserId, "automation", firing.automation.id])
             : JSON.stringify([ownerUserId, "wakerflow", target.flowId]);
         const queued = lanes.has(lane);
+        // From here on a cut of the 熊宝 account ends it, however long it waits (`runAsOwner`).
+        const noted = runAsTenant(ownerUserId, async () => {
+          const signIn = await deps.signInOf?.(ownerUserId, firing.automation);
+          if (
+            signIn &&
+            !signIn.cut &&
+            (signIn.via !== "own" || (await ownAlsoEnds(ownerUserId)))
+          )
+            noteRunEndsWithAccount(firing.id, ownerUserId);
+        }).catch((error: unknown) =>
+          log("automation-sign-in-unread", firing, error),
+        );
         const work = () =>
           runAsTenant(ownerUserId, async () => {
+            await noted;
             let since: number | undefined;
             let carded = false;
             // Each try is taken up anew (`startFiring`), which also keeps its clock fresh.

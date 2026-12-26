@@ -1033,14 +1033,15 @@ async fn restart(app: AppHandle) -> Result<(), String> {
 }
 
 /// The folders this computer offers its owner's 分身, changed by running the sidecar once (see
-/// roots.rs). Not tied to the pairing: a folder can be added before or after it.
-fn folders(app: &AppHandle, command: roots::RootCommand) -> Result<Vec<roots::Root>, String> {
+/// roots.rs). They are those of the account this computer is connected to: the runner keeps every
+/// account's apart. One added before any account was connected is the first one's.
+fn folders(app: &AppHandle, command: roots::RootCommand) -> Result<roots::Listing, String> {
     let program = sidecar::sidecar_path().map_err(|error| error.to_string())?;
     roots::run(&program, &app.state::<Device>().paths.data_dir, &command)
 }
 
 #[tauri::command]
-async fn list_roots(app: AppHandle) -> Result<Vec<roots::Root>, String> {
+async fn list_roots(app: AppHandle) -> Result<roots::Listing, String> {
     folders(&app, roots::RootCommand::List)
 }
 
@@ -1052,13 +1053,13 @@ async fn add_root(
     name: String,
     path: String,
     mode: String,
-) -> Result<Vec<roots::Root>, String> {
+) -> Result<roots::Listing, String> {
     let (name, path, mode) = roots::validate_add(&name, &path, &mode)?;
     folders(&app, roots::RootCommand::Add { name, path, mode })
 }
 
 #[tauri::command]
-async fn remove_root(app: AppHandle, reference: String) -> Result<Vec<roots::Root>, String> {
+async fn remove_root(app: AppHandle, reference: String) -> Result<roots::Listing, String> {
     folders(&app, roots::RootCommand::Remove { reference })
 }
 
@@ -1070,23 +1071,23 @@ fn app_reply(app: &AppHandle, command: apps::AppCommand) -> Result<serde_json::V
 }
 
 #[tauri::command]
-async fn list_apps(app: AppHandle) -> Result<Vec<serde_json::Value>, String> {
-    app_reply(&app, apps::AppCommand::List).map(|reply| apps::apps_of(&reply))
+async fn list_apps(app: AppHandle) -> Result<serde_json::Value, String> {
+    app_reply(&app, apps::AppCommand::List).map(|reply| apps::listing_of(&reply))
 }
 
 #[tauri::command]
 async fn add_app(
     app: AppHandle,
     definition: serde_json::Value,
-) -> Result<Vec<serde_json::Value>, String> {
+) -> Result<serde_json::Value, String> {
     apps::validate_app(&definition)?;
-    app_reply(&app, apps::AppCommand::Add(definition)).map(|reply| apps::apps_of(&reply))
+    app_reply(&app, apps::AppCommand::Add(definition)).map(|reply| apps::listing_of(&reply))
 }
 
 #[tauri::command]
-async fn remove_app(app: AppHandle, target: String) -> Result<Vec<serde_json::Value>, String> {
+async fn remove_app(app: AppHandle, target: String) -> Result<serde_json::Value, String> {
     let target = apps::validate_target(&target)?;
-    app_reply(&app, apps::AppCommand::Remove(target)).map(|reply| apps::apps_of(&reply))
+    app_reply(&app, apps::AppCommand::Remove(target)).map(|reply| apps::listing_of(&reply))
 }
 
 /// Start the app once and list its tools. Returns `{ tools, count }`.
@@ -1101,14 +1102,14 @@ async fn set_app_enabled(
     app: AppHandle,
     target: String,
     enabled: bool,
-) -> Result<Vec<serde_json::Value>, String> {
+) -> Result<serde_json::Value, String> {
     let target = apps::validate_target(&target)?;
     let command = if enabled {
         apps::AppCommand::Enable(target)
     } else {
         apps::AppCommand::Disable(target)
     };
-    app_reply(&app, command).map(|reply| apps::apps_of(&reply))
+    app_reply(&app, command).map(|reply| apps::listing_of(&reply))
 }
 
 // --- app discovery (sub-project 3) ---

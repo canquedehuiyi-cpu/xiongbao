@@ -1,19 +1,22 @@
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
-import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { workVoided } from "../agents/lifecycle";
 import { arrangedBy } from "../approvals/arranged-by";
 import {
   type ApprovalContinuation,
   parseApprovalContinuation,
 } from "../approvals/types";
+import type { AuditInitiator } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
+import { exhausted } from "../automations/store";
 import { cardOf } from "../computer/account-cut";
 import { NOT_COMING_BACK } from "../computer/nobody-came";
 import type { Database } from "../db/client";
 import {
   automationFirings,
   automations,
+  channelAgents,
   channels,
   groupBotThreads,
   intelligenceChannelMappings,
@@ -22,12 +25,19 @@ import {
   taskEvents,
   tasks,
 } from "../db/schema";
-import { responsibilityRuns } from "../db/schema/responsibilities";
+import {
+  responsibilities,
+  responsibilityRuns,
+} from "../db/schema/responsibilities";
 import type { DeliveryScope } from "../delivery/types";
 import { crewRunOf, noteOnParkedStep, runCalledOff } from "../pipeline/parked";
+import { endAnsweredRun } from "../responsibilities/account-cut";
+import { FATIGUE_LIMIT } from "../routines/runner";
+import { createRoutineStore } from "../routines/store";
 import type { TaskProjector } from "../tasks/projector";
 import {
   currentSignIn,
+  type SignedInWith,
   stoppedFromHere,
   stoppedInQueue,
   withWorkSignIn as withSignInOf,
@@ -104,21 +114,69 @@ export function createWaitResumer(deps: {
   failedUnheard?(error: unknown): string | undefined;
   /** The board, whose card of a turn cut before it could go on is closed here: no turn is there to. */
   board?: Pick<TaskProjector, "finished">;
+  /** Closes a group's row that waits on this, for the same turn (`channels/group.ts` `endWaiting`). */
+  endGroupWait?(waitKey: string): Promise<unknown>;
 }) {
+  /** A goal's run that waited is given the answer, and goes on by itself. */
+  const resumeGoal = async (
+    answer: WaitAnswer,
+    run: {
+      id: string;
+      threadId: string;
+      signedInWith: string | null;
+      accountPausedAt: Date | null;
+    },
+  ) => {
+    const { ownerUserId } = answer;
+    /*
+     * 熊宝 was cut after the person answered: the goal is paused and takes no answer, and the cut, which
+     * ends the runs that wait and the ones that are queued, found this one between the two.
+     */
+    const cut =
+      run.accountPausedAt !== null ||
+      (run.signedInWith !== "own" && (await stoppedInQueue(ownerUserId)));
+    if (!cut)
+      return deps.resumeResponsibility(ownerUserId, run.id, answer.content);
+    if (!(await endAnsweredRun(deps.database, run.id))) return;
+    await deps.board?.finished({
+      tenantId: ownerUserId,
+      runRef: run.id,
+      stopped: true,
+      keepFailed: true,
+    });
+    const channelId = await channelFor(
+      deps.database,
+      ownerUserId,
+      run.threadId,
+    );
+    if (channelId)
+      await deps.recordReply({
+        ownerUserId,
+        channelId,
+        botId: answer.botId,
+        text: QUEUED_CUT_REASON,
+        messageId: `goal-run-cut:${run.id}`,
+      });
+  };
   const resume = async (answer: WaitAnswer) => {
     const [waitingRun] = await deps.database
-      .select({ id: responsibilityRuns.id, status: responsibilityRuns.status })
+      .select({
+        id: responsibilityRuns.id,
+        status: responsibilityRuns.status,
+        threadId: responsibilities.threadId,
+        signedInWith: responsibilities.signedInWith,
+        accountPausedAt: responsibilities.accountPausedAt,
+      })
       .from(responsibilityRuns)
+      .innerJoin(
+        responsibilities,
+        eq(responsibilities.id, responsibilityRuns.responsibilityId),
+      )
       .where(sql`${responsibilityRuns.waiting}->>${answer.key} = ${answer.id}`)
       .limit(1);
     if (waitingRun) {
-      // Not waiting any more: it has the answer already, or was called off. The goal's own run goes on.
-      if (waitingRun.status !== "waiting") return;
-      await deps.resumeResponsibility(
-        answer.ownerUserId,
-        waitingRun.id,
-        answer.content,
-      );
+      // Not waiting any more: it has the answer already, or was called off.
+      if (waitingRun.status === "waiting") await resumeGoal(answer, waitingRun);
       return;
     }
     const snapshot = parseApprovalContinuation(answer.continuation);
@@ -256,14 +314,16 @@ export function createWaitResumer(deps: {
         messageId: `${messageId}:${cut ? "cut" : "failed"}`,
       });
     const crewRunId = crewRunOf(snapshot.initiator);
-    if ((cut ?? gaveUp) && crewRunId)
+    if (crewRunId && (cut ?? gaveUp))
       await noteOnParkedStep(deps.database, {
         tenantId: answer.ownerUserId,
         runId: crewRunId,
         runRef: snapshot.cardRef ?? snapshot.runId,
         reason: cut ? FLOW_WAIT_CUT_REASON : NOT_COMING_BACK,
       });
-    if (neverStarted)
+    // The group kept its row for a turn that found its conversation in use and was to come again.
+    if (neverStarted && cut) await deps.endGroupWait?.(answer.id);
+    if (neverStarted || outcome.stopped)
       for (const runRef of [
         ...settled.map(({ id }) => id),
         snapshot.cardRef ?? snapshot.runId,
@@ -329,106 +389,198 @@ export function createSignInResumer(
   };
 }
 
-/** What a turn that waits belongs to, as far as it is there, switched on and not cancelled. */
+/** Whether a routine or an automation is on; if not, whether it switched itself off or its person did. */
+export type Switched = "on" | "ended" | "stopped";
+
+/** What a turn that waits belongs to, as far as it is there. */
 export type WaitStanding = {
   channelId?: string;
-  routineId?: string;
-  automationId?: string;
-  /** The followed card it was a round of. */
+  /** That conversation is a group, which is still there, and the coworker is not in it any more. */
+  outOfGroup?: boolean;
+  routine?: Switched;
+  automation?: Switched;
+  /** The followed card it was a round of, unless it was cancelled. */
   cardId?: string;
+  /** That card is another coworker's now. */
+  handedOver?: boolean;
+  /** What the work that asked for the turn was arranged with; nothing for what its person asked for. */
+  arrangedWith?: SignedInWith;
 };
 
-/** Asked as the person answers, and again when the turn may begin: what is missing by then was called off. */
+/**
+ * Asked as the person answers, and again, with what it was then (`answered`), every time the turn may begin:
+ * the difference is what was called off meanwhile.
+ */
 export const createWaitStanding =
   (database: Database) =>
-  async (request: SignInRequestRecord): Promise<WaitStanding> => {
+  async (
+    request: SignInRequestRecord,
+    answered: WaitStanding = {},
+  ): Promise<WaitStanding> => {
     const { id, ownerUserId, threadId } = request;
-    const [routine] = await database
-      .select({ id: routines.id })
-      .from(routineRuns)
-      .innerJoin(routines, eq(routines.id, routineRuns.routineId))
-      .where(
-        and(
-          sql`${routineRuns.waiting}->>'signInRequestId' = ${id}`,
-          eq(routines.enabled, true),
-        ),
-      )
-      .limit(1);
+    const { initiator, ...turn } = (request.continuation ??
+      {}) as Partial<ApprovalContinuation>;
+    // Handed on by a coworker, it is still a part of the work that asked first.
+    const asked = initiator?.kind === "handoff" ? initiator.origin : initiator;
+    const arranged = await arrangedBy(database, ownerUserId, asked);
+    const channelId =
+      threadId === null
+        ? undefined
+        : ((await channelFor(database, ownerUserId, threadId)) ??
+          (await groupFor(database, threadId)));
+    const cardId = await followedCard(database, request, turn);
     return {
-      channelId:
-        threadId === null
-          ? undefined
-          : ((await channelFor(database, ownerUserId, threadId)) ??
-            (await groupFor(database, threadId))),
-      routineId: routine?.id,
-      ...(await workOf(database, request)),
+      channelId,
+      outOfGroup:
+        !channelId && (await channelIsThere(database, answered.channelId)),
+      routine: await routineOf(database, id, asked),
+      automation: await automationOf(database, asked),
+      cardId,
+      handedOver:
+        !cardId && (await cardIsAnothers(database, request, answered.cardId)),
+      arrangedWith:
+        arranged &&
+        ((arranged.signedInWith as SignedInWith | null) ?? "unknown"),
     };
   };
 
-/** The automation whose firing asked for the turn, and the followed card it was a round of. */
-async function workOf(
+/** The routine whose firing asked for the turn, by its name or by the run that waits on the request. */
+async function routineOf(
   database: Database,
-  { ownerUserId, threadId, continuation }: SignInRequestRecord,
-): Promise<Pick<WaitStanding, "automationId" | "cardId">> {
-  const { initiator, runId, cardRef } = (continuation ??
-    {}) as Partial<ApprovalContinuation>;
-  const firing = firingOfInitiator(
-    initiator?.kind === "handoff" ? initiator.origin : initiator,
+  requestId: string,
+  asked: AuditInitiator | undefined,
+): Promise<Switched | undefined> {
+  const [routine] = await database
+    .select({ id: routines.id, enabled: routines.enabled })
+    .from(routines)
+    .where(
+      asked?.kind === "routine"
+        ? eq(routines.id, asked.id)
+        : sql`exists (select 1 from ${routineRuns} where ${routineRuns.routineId} = ${routines.id} and ${routineRuns.waiting}->>'signInRequestId' = ${requestId})`,
+    )
+    .limit(1);
+  if (!routine) return undefined;
+  if (routine.enabled) return "on";
+  const failures = await createRoutineStore(database).consecutiveFailures(
+    routine.id,
   );
-  const [automation] = firing
-    ? await database
-        .select({ id: automations.id })
-        .from(automationFirings)
-        .innerJoin(
-          automations,
-          eq(automations.id, automationFirings.automationId),
-        )
-        .where(
-          and(
-            sql`${automationFirings.id}::text = ${firing}`,
-            isNull(automations.deletedAt),
-            // One that switched itself off with its last run was not called off.
-            or(
-              eq(automations.enabled, true),
-              gte(automations.runCount, automations.maxRuns),
-            ),
-          ),
-        )
-        .limit(1)
-    : [];
-  const [card] =
-    threadId && runId
-      ? await database
-          .select({ id: tasks.id })
-          .from(tasks)
-          .where(
-            and(
-              eq(tasks.tenantId, ownerUserId),
-              eq(tasks.threadRef, threadId),
-              eq(tasks.tracked, true),
-              ne(tasks.status, "cancelled"),
-              or(
-                inArray(tasks.runRef, [runId, cardRef ?? runId]),
-                sql`exists (select 1 from ${taskEvents} where ${taskEvents.taskId} = ${tasks.id} and ${taskEvents.detail}->>'runId' = ${runId})`,
-              ),
-            ),
-          )
-          .limit(1)
-      : [];
-  return { automationId: automation?.id, cardId: card?.id };
+  return failures >= FATIGUE_LIMIT ? "ended" : "stopped";
 }
 
-/** The group a coworker's thread is its line in, unless it was deleted. */
+/** The automation whose firing asked for the turn. */
+async function automationOf(
+  database: Database,
+  asked: AuditInitiator | undefined,
+): Promise<Switched | undefined> {
+  const firing = firingOfInitiator(asked);
+  if (!firing) return undefined;
+  const [automation] = await database
+    .select({
+      enabled: automations.enabled,
+      maxRuns: automations.maxRuns,
+      runCount: automations.runCount,
+      endDate: automations.endDate,
+      // Its person switching it on again takes this mark away (`setEnabled`).
+      broke: sql<boolean>`exists (select 1 from automation_firings as other where other.automation_id = ${automations.id} and other.status = 'circuit_breaker')`,
+    })
+    .from(automationFirings)
+    .innerJoin(automations, eq(automations.id, automationFirings.automationId))
+    .where(
+      and(
+        sql`${automationFirings.id}::text = ${firing}`,
+        isNull(automations.deletedAt),
+      ),
+    )
+    .limit(1);
+  if (!automation) return undefined;
+  if (automation.enabled) return "on";
+  return automation.broke || exhausted(automation, new Date())
+    ? "ended"
+    : "stopped";
+}
+
+/** The followed card the turn was a round of. */
+async function followedCard(
+  database: Database,
+  { ownerUserId, threadId }: SignInRequestRecord,
+  { runId, cardRef }: Partial<ApprovalContinuation>,
+): Promise<string | undefined> {
+  if (!threadId || !runId) return undefined;
+  const [card] = await database
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(
+      and(
+        eq(tasks.tenantId, ownerUserId),
+        eq(tasks.threadRef, threadId),
+        eq(tasks.tracked, true),
+        ne(tasks.status, "cancelled"),
+        or(
+          inArray(tasks.runRef, [runId, cardRef ?? runId]),
+          sql`exists (select 1 from ${taskEvents} where ${taskEvents.taskId} = ${tasks.id} and ${taskEvents.detail}->>'runId' = ${runId})`,
+        ),
+      ),
+    )
+    .limit(1);
+  return card?.id;
+}
+
+/** Whether that card was not cancelled but given to another coworker. */
+async function cardIsAnothers(
+  database: Database,
+  { ownerUserId, botId }: SignInRequestRecord,
+  cardId: string | undefined,
+): Promise<boolean> {
+  if (!cardId) return false;
+  const [card] = await database
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(
+      and(
+        eq(tasks.tenantId, ownerUserId),
+        eq(tasks.id, cardId),
+        ne(tasks.status, "cancelled"),
+        ne(tasks.executorAgentId, botId),
+      ),
+    )
+    .limit(1);
+  return card !== undefined;
+}
+
+/**
+ * The group a coworker's thread is its line in, unless it was deleted or the coworker taken out of it: a
+ * member's thread outlives that, only the one who did it can delete theirs.
+ */
 async function groupFor(database: Database, threadId: string) {
   const [group] = await database
     .select({ channelId: groupBotThreads.channelId })
     .from(groupBotThreads)
     .innerJoin(channels, eq(channels.id, groupBotThreads.channelId))
+    .innerJoin(
+      channelAgents,
+      and(
+        eq(channelAgents.channelId, groupBotThreads.channelId),
+        eq(channelAgents.agentId, groupBotThreads.agentId),
+      ),
+    )
     .where(
       and(eq(groupBotThreads.threadId, threadId), isNull(channels.deletedAt)),
     )
     .limit(1);
   return group?.channelId;
+}
+
+async function channelIsThere(
+  database: Database,
+  channelId: string | undefined,
+): Promise<boolean> {
+  if (!channelId) return false;
+  const [channel] = await database
+    .select({ id: channels.id })
+    .from(channels)
+    .where(and(eq(channels.id, channelId), isNull(channels.deletedAt)))
+    .limit(1);
+  return channel !== undefined;
 }
 
 /** A deleted conversation is none: nothing can be written there any more. */

@@ -250,6 +250,8 @@ export type RoutineRunContext = {
    * Run now that raced a pause) is closed as skipped instead of run. Paused never runs.
    */
   enabled?: boolean;
+  /** 熊宝账号断开时替本人停的，还没重新打开。 */
+  accountPausedAt?: Date | null;
   /** 凭哪种登录安排的（`xiongbao-account/sign-in.ts`）。 */
   signedInWith?: string | null;
   /**
@@ -1387,6 +1389,7 @@ export function createRoutineStore(database: Database): RoutineStore {
             instruction: routines.instruction,
             // One that waited since before the routine was switched off is not made up for once it is on again.
             enabled: sql<boolean>`(${routines.enabled} and (${routines.enabledAt} is null or ${routineRuns.startedAt} >= ${routines.enabledAt}))`,
+            accountPausedAt: routines.accountPausedAt,
             signedInWith: routines.signedInWith,
             status: routineRuns.status,
             createdAt: routineRuns.startedAt,

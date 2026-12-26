@@ -56,6 +56,7 @@ import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { createTaskProjector } from "../src/tasks/projector";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { NeverBeganError } from "../src/threads/one-at-a-time";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -64,10 +65,13 @@ const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const projector = createTaskProjector(database);
 /** 看板上收过几次卡：接着做的那一轮做完，卡是后来才写的，靠它等。 */
 let closings = 0;
+const seesClosing = new Map<string, () => Promise<void>>();
 const board: typeof projector = {
   ...projector,
   finished: async (input) => {
     await projector.finished(input);
+    // 看板页听说这张卡收了就来看：那时候看到的。
+    await seesClosing.get(input.tenantId)?.();
     closings += 1;
   },
 };
@@ -190,10 +194,13 @@ async function start(
   const [bot, second] = [`${id}-bot`, `${id}-second`];
   const threadId = `thread-${id}`;
   made.push(id);
-  const script: { moves: Move[]; played: number; pause?: Promise<void> } = {
-    moves,
-    played: 0,
-  };
+  const script: {
+    moves: Move[];
+    played: number;
+    pause?: Promise<void>;
+    /** 轮到接着做时为什么不做了（`passwords/carry-on.ts`）。 */
+    over?: string;
+  } = { moves, played: 0 };
   Scripted.of.set(bot, script);
   const own = <T>(work: () => Promise<T>) => runAsTenant(id, work);
   await asPlatform(() =>
@@ -288,8 +295,15 @@ async function start(
     board,
     resumeResponsibility: async () => undefined,
     recordReply: async () => undefined,
-    continueTurn: async ({ ownerUserId, botId, snapshot, result, messageId }) =>
-      runTurn({
+    continueTurn: async ({
+      ownerUserId,
+      botId,
+      snapshot,
+      result,
+      messageId,
+    }) => {
+      if (script.over) throw new NeverBeganError(script.over);
+      return runTurn({
         ownerUserId,
         routineId: "computer-wait",
         agentId: botId,
@@ -297,7 +311,9 @@ async function start(
         instruction: "",
         initiator: snapshot.initiator ?? { kind: "person" },
         continuation: { snapshot, result, messageId },
-      } as Parameters<typeof runTurn>[0]),
+      } as Parameters<typeof runTurn>[0]);
+    },
+    failedUnheard: () => script.over,
   };
   const resume = createWaitResumer(resuming);
   const sweep = createComputerWaitSweep({
@@ -494,12 +510,39 @@ async function start(
     await pipeline.advance({ tenantId: id, runId });
   }
 
-  /** 做一件会让员工接着做一轮的事，等那一轮的卡写好。 */
+  /** 员工那张卡、交了什么；流程停在哪、那一步上写了什么。 */
+  const look = (): Promise<Record<string, unknown>> =>
+    own(async () => {
+      const [card] = await database
+        .select({ status: tasks.status, delivered: tasks.deliverableRef })
+        .from(tasks)
+        .where(eq(tasks.executorAgentId, bot));
+      const [run] = runId
+        ? await database
+            .select({
+              status: groupTaskRuns.status,
+              steps: groupTaskRuns.steps,
+            })
+            .from(groupTaskRuns)
+            .where(eq(groupTaskRuns.id, runId))
+        : [];
+      return {
+        卡: card?.status,
+        交了: card?.delivered != null,
+        ...(run ? { 流程: run.status, 写着: run.steps[0]?.error } : {}),
+      };
+    });
+  let atClosing: Record<string, unknown> = {};
+  seesClosing.set(id, async () => {
+    atClosing = await look();
+  });
+  /** 做一件会让员工接着做一轮的事，等那一轮的卡写好。答卡刚收好时看到的。 */
   const carriesOn = async (happens: () => Promise<unknown>) => {
     const before = closings;
     await happens();
     await until(() => closings > before, "接着做的那一轮收卡");
     await Bun.sleep(50);
+    return atClosing;
   };
   const answers =
     (status: "completed" | "cancelled" | "expired") => async () => {
@@ -526,28 +569,6 @@ async function start(
     automations: store,
     say: async () => true,
   } as unknown as Parameters<typeof createApprovalResumeTick>[0]);
-  /** 员工那张卡、交了什么；流程停在哪、那一步上写了什么。 */
-  const look = (): Promise<Record<string, unknown>> =>
-    own(async () => {
-      const [card] = await database
-        .select({ status: tasks.status, delivered: tasks.deliverableRef })
-        .from(tasks)
-        .where(eq(tasks.executorAgentId, bot));
-      const [run] = runId
-        ? await database
-            .select({
-              status: groupTaskRuns.status,
-              steps: groupTaskRuns.steps,
-            })
-            .from(groupTaskRuns)
-            .where(eq(groupTaskRuns.id, runId))
-        : [];
-      return {
-        卡: card?.status,
-        交了: card?.delivered != null,
-        ...(run ? { 流程: run.status, 写着: run.steps[0]?.error } : {}),
-      };
-    });
   return {
     script,
     computer,
@@ -578,15 +599,6 @@ async function start(
       await asPlatform(tick);
     },
     look,
-    /** 那一步上写了话以后再看：话写在收卡之后，收了卡不等于已经写上。 */
-    noted: async () => {
-      for (let waited = 0; waited < 10_000; waited += 10) {
-        const seen = await look();
-        if (seen.写着 !== undefined) return seen;
-        await Bun.sleep(10);
-      }
-      throw new Error("等不到：那一步上写的话");
-    },
   };
 }
 
@@ -655,8 +667,9 @@ describe("群组流程的一步停着等本人", () => {
       const s = await start("群组流程", ["请他来", "说没做成"], approvalFirst);
       if (approvalFirst) await s.carriesOn(s.approve);
       expect(await s.look()).toEqual(PARKED);
-      await s.carriesOn(s.answers("cancelled"));
-      expect(await s.noted()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
+      const seen = await s.carriesOn(s.answers("cancelled"));
+      expect(seen).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
+      expect(await s.look()).toEqual(seen);
       await s.abort();
       expect(await s.look()).toMatchObject(ABORTED);
     },
@@ -668,14 +681,25 @@ describe("群组流程的一步停着等本人", () => {
     expect(await s.look()).toEqual(PARKED);
     s.computer.held = true;
     await s.carriesOn(s.signsIn);
-    expect(await s.noted()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
+    expect(await s.look()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
+  }, 30_000);
+
+  test("他登录好了，轮到接着做时已经不做了：那一步也写明，卡是没做完", async () => {
+    const s = await start("群组流程", ["请他登录", "交图"]);
+    s.script.over = "这段对话已经删掉了。";
+    await s.carriesOn(s.signsIn);
+    expect(await s.look()).toEqual({
+      ...FAILED,
+      流程: "awaiting_action",
+      写着: NOT_COMING_BACK,
+    });
   }, 30_000);
 
   test("批准以后停在他正占着的电脑前：也写明", async () => {
     const s = await start("群组流程", ["打开网页"], true);
     s.computer.held = true;
     await s.carriesOn(s.approve);
-    expect(await s.noted()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
+    expect(await s.look()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
   }, 30_000);
 
   test("他来了，员工做完了：这一步的卡待查收，流程等他点「我处理完了」", async () => {

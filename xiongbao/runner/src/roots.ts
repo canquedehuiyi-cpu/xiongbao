@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import type { AccountHold } from "./accounts";
 import {
   createWorkspace,
   type Workspace,
@@ -38,6 +39,10 @@ import {
  * with `origin: "git"` and mode `write`, because it is this machine's own copy rather than a folder
  * of the owner's. A clone is not one of the owner's folders: it is not reported on the heartbeat, not
  * listed by `--list-roots`, not counted against the folder limit, and not removed by name.
+ *
+ * ONE ACCOUNT'S AT A TIME. The list is the connected account's. When this computer moves to another
+ * account the file is put away with the rest of that account's things and nothing of it is offered to
+ * the next one (`accounts.ts`); a runner that was still serving the account before finds no folder.
  *
  * NEVER OVER THE RUNNER'S OWN FILES. A root may not be, contain, or sit inside the data directory, the
  * state file or the browser profiles: those hold the device token and the owner's signed-in
@@ -162,11 +167,15 @@ export type RootRegistry = {
 export function createRootRegistry(options: {
   dataDir: string;
   privatePaths?: readonly string[];
+  /** Whose folders these are, for a caller that outlives a change of account. */
+  account?: AccountHold;
 }): RootRegistry {
   const file = join(options.dataDir, ROOTS_FILE);
   const privatePaths = [file, ...(options.privatePaths ?? [])].map(real);
   const projectsDir = join(options.dataDir, PROJECTS_DIR);
   const clonePath = (ref: string) => join(projectsDir, ref);
+  const change = <T>(run: () => T): T =>
+    options.account ? options.account.change(run) : run();
 
   /** Every root, the owner's folders and this runner's clones. */
   const all = (): RegisteredRoot[] => {
@@ -179,6 +188,8 @@ export function createRootRegistry(options: {
     }
     const roots = (parsed as { roots?: unknown })?.roots;
     if (!Array.isArray(roots)) return [];
+    // Asked after reading: what was read is this account's if the place still is.
+    if (options.account && !options.account.mine()) return [];
     return roots
       .filter(
         (root): root is RegisteredRoot =>
@@ -231,109 +242,118 @@ export function createRootRegistry(options: {
     mintCloneRef: () => mintRef(),
 
     registerClone(ref, name) {
-      if (!isRootRef(ref)) throw new RootRegistryError("项目引用不对。");
-      const roots = all();
-      const existing = roots.find((root) => root.ref === ref);
-      if (existing) {
-        if (existing.origin !== "git")
-          throw new RootRegistryError("这个引用已经属于一个本地文件夹。");
-        return existing;
-      }
-      if (roots.filter((root) => root.origin === "git").length >= MAX_CLONES)
-        throw new RootRegistryError(`每台设备最多 ${MAX_CLONES} 个项目副本。`);
-      const shown = [...name.trim()].slice(0, ROOT_NAME_LIMIT).join("") || ref;
-      const root: RegisteredRoot = {
-        ref,
-        name: shown,
-        path: clonePath(ref),
-        addedAt: new Date().toISOString(),
-        mode: "write",
-        origin: "git",
-      };
-      save([...roots, root]);
-      return root;
+      return change(() => {
+        if (!isRootRef(ref)) throw new RootRegistryError("项目引用不对。");
+        const roots = all();
+        const existing = roots.find((root) => root.ref === ref);
+        if (existing) {
+          if (existing.origin !== "git")
+            throw new RootRegistryError("这个引用已经属于一个本地文件夹。");
+          return existing;
+        }
+        if (roots.filter((root) => root.origin === "git").length >= MAX_CLONES)
+          throw new RootRegistryError(
+            `每台设备最多 ${MAX_CLONES} 个项目副本。`,
+          );
+        const shown =
+          [...name.trim()].slice(0, ROOT_NAME_LIMIT).join("") || ref;
+        const root: RegisteredRoot = {
+          ref,
+          name: shown,
+          path: clonePath(ref),
+          addedAt: new Date().toISOString(),
+          mode: "write",
+          origin: "git",
+        };
+        save([...roots, root]);
+        return root;
+      });
     },
 
     add(name, path, mode = "read") {
-      if (mode !== "read" && mode !== "write")
-        throw new RootRegistryError(
-          "文件夹的权限只能是只读（read）或读写（write）。",
+      return change(() => {
+        if (mode !== "read" && mode !== "write")
+          throw new RootRegistryError(
+            "文件夹的权限只能是只读（read）或读写（write）。",
+          );
+        const shown = name.trim();
+        if (!shown) throw new RootRegistryError("请给这个文件夹起个名字。");
+        if ([...shown].length > ROOT_NAME_LIMIT) {
+          throw new RootRegistryError(`名称最多 ${ROOT_NAME_LIMIT} 个字。`);
+        }
+        const asked = path.trim();
+        if (!asked) throw new RootRegistryError("请填写文件夹的路径。");
+        if (!isAbsolute(asked)) {
+          throw new RootRegistryError("请填写文件夹的完整路径（绝对路径）。");
+        }
+        let folder: string;
+        try {
+          folder = realpathSync(asked);
+        } catch {
+          throw new RootRegistryError("找不到这个文件夹。");
+        }
+        if (!statSync(folder).isDirectory()) {
+          throw new RootRegistryError("这是一个文件，不是文件夹。");
+        }
+        if (
+          privatePaths.some((own) => within(folder, own) || within(own, folder))
+        ) {
+          throw new RootRegistryError(
+            "这个文件夹包含或位于设备端自己的数据目录（里面有设备令牌和浏览器登录状态），不能添加。",
+          );
+        }
+        const roots = list();
+        if (within(projectsDir, folder) || within(folder, projectsDir)) {
+          throw new RootRegistryError(
+            "这个文件夹包含或位于设备端自己的数据目录（里面有设备令牌和浏览器登录状态），不能添加。",
+          );
+        }
+        if (roots.length >= MAX_ROOTS) {
+          throw new RootRegistryError(`最多添加 ${MAX_ROOTS} 个本地文件夹。`);
+        }
+        const sameName = roots.find(
+          (root) => root.name.toLowerCase() === shown.toLowerCase(),
         );
-      const shown = name.trim();
-      if (!shown) throw new RootRegistryError("请给这个文件夹起个名字。");
-      if ([...shown].length > ROOT_NAME_LIMIT) {
-        throw new RootRegistryError(`名称最多 ${ROOT_NAME_LIMIT} 个字。`);
-      }
-      const asked = path.trim();
-      if (!asked) throw new RootRegistryError("请填写文件夹的路径。");
-      if (!isAbsolute(asked)) {
-        throw new RootRegistryError("请填写文件夹的完整路径（绝对路径）。");
-      }
-      let folder: string;
-      try {
-        folder = realpathSync(asked);
-      } catch {
-        throw new RootRegistryError("找不到这个文件夹。");
-      }
-      if (!statSync(folder).isDirectory()) {
-        throw new RootRegistryError("这是一个文件，不是文件夹。");
-      }
-      if (
-        privatePaths.some((own) => within(folder, own) || within(own, folder))
-      ) {
-        throw new RootRegistryError(
-          "这个文件夹包含或位于设备端自己的数据目录（里面有设备令牌和浏览器登录状态），不能添加。",
-        );
-      }
-      const roots = list();
-      if (within(projectsDir, folder) || within(folder, projectsDir)) {
-        throw new RootRegistryError(
-          "这个文件夹包含或位于设备端自己的数据目录（里面有设备令牌和浏览器登录状态），不能添加。",
-        );
-      }
-      if (roots.length >= MAX_ROOTS) {
-        throw new RootRegistryError(`最多添加 ${MAX_ROOTS} 个本地文件夹。`);
-      }
-      const sameName = roots.find(
-        (root) => root.name.toLowerCase() === shown.toLowerCase(),
-      );
-      if (sameName) {
-        throw new RootRegistryError(
-          `已经有一个叫「${sameName.name}」的文件夹了。`,
-        );
-      }
-      const samePath = roots.find((root) => root.path === folder);
-      if (samePath) {
-        throw new RootRegistryError(
-          `这个文件夹已经以「${samePath.name}」添加过了。`,
-        );
-      }
-      const root: RegisteredRoot = {
-        ref: mintRef(),
-        name: shown,
-        path: folder,
-        addedAt: new Date().toISOString(),
-        ...(mode === "write" ? { mode } : {}),
-      };
-      save([...all(), root]);
-      return root;
+        if (sameName) {
+          throw new RootRegistryError(
+            `已经有一个叫「${sameName.name}」的文件夹了。`,
+          );
+        }
+        const samePath = roots.find((root) => root.path === folder);
+        if (samePath) {
+          throw new RootRegistryError(
+            `这个文件夹已经以「${samePath.name}」添加过了。`,
+          );
+        }
+        const root: RegisteredRoot = {
+          ref: mintRef(),
+          name: shown,
+          path: folder,
+          addedAt: new Date().toISOString(),
+          ...(mode === "write" ? { mode } : {}),
+        };
+        save([...all(), root]);
+        return root;
+      });
     },
 
     remove(refOrName) {
-      const wanted = refOrName.trim();
-      const roots = all();
-      // A reference names exactly one root; anything else is a name, compared as `add` compares, and
-      // a name only ever names one of the owner's folders, never a clone.
-      const byRef = REF.test(wanted);
-      const kept = roots.filter((root) =>
-        byRef
-          ? root.ref !== wanted
-          : root.origin === "git" ||
-            root.name.toLowerCase() !== wanted.toLowerCase(),
-      );
-      if (kept.length === roots.length) return false;
-      save(kept);
-      return true;
+      return change(() => {
+        const wanted = refOrName.trim();
+        const roots = all();
+        // A reference names exactly one root; anything else is a name, compared as `add` compares, and
+        // a name only ever names one of the owner's folders, never a clone.
+        const byRef = REF.test(wanted);
+        const kept = roots.filter((root) =>
+          byRef
+            ? root.ref !== wanted
+            : root.origin === "git" ||
+              root.name.toLowerCase() !== wanted.toLowerCase(),
+        );
+        if (kept.length === roots.length) return false;
+        save(kept);
+        return true;
+      });
     },
 
     open(ref) {
