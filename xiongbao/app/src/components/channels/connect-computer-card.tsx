@@ -1,7 +1,7 @@
 import { IconDeviceLaptop } from "@tabler/icons-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { RemoveDevice } from "@/components/devices/remove-device";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { productName } from "@/lib/brand";
@@ -80,15 +80,20 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   const conversation = useConversation();
   const here = useThisComputer();
   const [told, setTold] = useState(false);
+  const toldRef = useRef(false);
   const [used, setUsed] = useState<string | null>(null);
   /** 服务器说这张卡已经接着做过了，多半是在他的另一个窗口里。 */
   const [gone, setGone] = useState(false);
   /** 替他说一句，员工就换个办法接着做。只说一次；对话往前走了、或者是群里的卡片，都不说。 */
   const goWithout = () => {
-    if (!place?.latest || told || !conversation) return;
+    if (!place?.latest || toldRef.current || !conversation) return;
+    toldRef.current = true;
     setTold(true);
     conversation.ask(WITHOUT_COMPUTER_MESSAGE, (how) => {
-      if (how === "unsent") setTold(false);
+      if (how === "unsent") {
+        toldRef.current = false;
+        setTold(false);
+      }
     });
   };
   const { askHere, changed, choice, choose, declinedBefore, goesOn, justNow } =

@@ -343,7 +343,11 @@ export function pause(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export type Waited =
-  | { kind: "answered"; result: Record<string, unknown> }
+  | {
+      kind: "answered";
+      result: Record<string, unknown>;
+      handedBackAt?: string;
+    }
   | { kind: "stopped" }
   | { kind: "timeout" };
 
@@ -371,7 +375,13 @@ export async function waitForPerson(options: {
       // An answer that came with the turn's last moment is left to the durable wait: this turn has no
       // time left to go on with it.
       if (!reading.open && !timeUp?.aborted)
-        return { kind: "answered", result: reading.result };
+        return {
+          kind: "answered",
+          result: reading.result,
+          ...(reading.handedBackAt
+            ? { handedBackAt: reading.handedBackAt }
+            : {}),
+        };
     } catch {
       // Asked again below.
     }

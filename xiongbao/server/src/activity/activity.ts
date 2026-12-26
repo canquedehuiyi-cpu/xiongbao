@@ -21,7 +21,7 @@ import {
   type SQL,
   sql,
 } from "drizzle-orm";
-import { HANDOFF_KIND } from "../agents/handoff";
+import { HANDOFF_KIND, handoffRunId } from "../agents/handoff";
 import { BOT_PAUSED_REASON } from "../agents/lifecycle";
 import { readWakeUpPayload, wakeUpsOwnedBy } from "../agents/wake-up";
 import {
@@ -51,6 +51,7 @@ import {
 import { routineRunsGoal } from "../responsibilities/types";
 import { describeCron } from "../routines/schedule";
 import { listedTask } from "../tasks/store";
+import { writeTakenBack } from "../threads/called-off";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 
@@ -588,7 +589,9 @@ export function createActivityStore(database: Database) {
      * Stop a delegated task that has not finished, on this person's behalf.
      *
      * Marked finished with a reason, which the hop runner reads as "no longer mine": a queued hop is
-     * never claimed, and one being delivered has its relay dropped because `finish` answers false.
+     * never claimed, and one being delivered has its relay dropped because `finish` answers false. What
+     * its turns have asked of a computer that is away, or still ask, is taken back with it
+     * (`threads/called-off.ts`).
      * Returns what was stopped, or null when there was nothing of theirs to stop.
      */
     async stopHandoff(
@@ -596,23 +599,37 @@ export function createActivityStore(database: Database) {
       agentId: string,
       key: string,
     ): Promise<{ key: string; toBotId: string | null } | null> {
-      const [row] = await database
-        .update(workItems)
-        .set({
-          finishedAt: sql`now()`,
-          claimedBy: null,
-          leaseUntil: null,
-          lastError: STOPPED_BY_PERSON,
-          updatedAt: sql`now()`,
-        })
-        .where(
-          and(
-            handoffsFor(ownerUserId, agentId),
-            eq(workItems.key, key),
-            isNull(workItems.finishedAt),
-          ),
-        )
-        .returning({ key: workItems.key, payload: workItems.payload });
+      const row = await database.transaction(async (transaction) => {
+        const [stopped] = await transaction
+          .update(workItems)
+          .set({
+            finishedAt: sql`now()`,
+            claimedBy: null,
+            leaseUntil: null,
+            lastError: STOPPED_BY_PERSON,
+            updatedAt: sql`now()`,
+          })
+          .where(
+            and(
+              handoffsFor(ownerUserId, agentId),
+              eq(workItems.key, key),
+              isNull(workItems.finishedAt),
+            ),
+          )
+          .returning({
+            key: workItems.key,
+            payload: workItems.payload,
+            attempts: workItems.attempts,
+          });
+        for (let attempt = 1; attempt <= (stopped?.attempts ?? 0); attempt++)
+          await writeTakenBack(
+            transaction,
+            ownerUserId,
+            `turn:${handoffRunId(key, attempt)}`,
+            { why: "stopped" },
+          );
+        return stopped;
+      });
       if (!row) return null;
       return {
         key: row.key,

@@ -1,5 +1,5 @@
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
-import { client, RequestError } from "@/lib/client";
+import { type ClientOptions, client, RequestError } from "@/lib/client";
 import { sidebarKeys } from "@/lib/threads/sidebar";
 import { deviceKeys } from "./queries";
 
@@ -26,12 +26,19 @@ export function mintPairCodeMutationOptions() {
 }
 
 /** 断网时浏览器自己的话是英文的（「Failed to fetch」），换成人看得懂的；服务器说的照原样。 */
-const reached = (failed: unknown): never => {
-  if (failed instanceof RequestError) throw failed;
-  // 发出去了，等不到回话：服务器也许已经照办，不能说「什么都没有改」。
-  throw failed instanceof Error && failed.name === "TimeoutError"
-    ? new Error("服务器一直没有回应，不知道换过来没有。请再试一次。")
-    : new Error("没有连上服务器，什么都没有改。请看一下网络，再试一次。");
+const reached = async (path: string, options: ClientOptions) => {
+  // 发出去以前就没有网。发出去以后才断的，服务器也许已经照办，不能说「什么都没有改」。
+  const offline = !navigator.onLine;
+  try {
+    return await client(path, options);
+  } catch (failed) {
+    if (failed instanceof RequestError) throw failed;
+    if (offline)
+      throw new Error("没有连上服务器，什么都没有改。请看一下网络，再试一次。");
+    throw failed instanceof Error && failed.name === "TimeoutError"
+      ? new Error("服务器一直没有回应，不知道改过来没有。请再试一次。")
+      : new Error("和服务器的连接断了，不知道改过来没有。请再试一次。");
+  }
 };
 
 /** A card in a conversation that asks for a computer, as the server keeps it: see {@link sayOnCard}. */
@@ -63,12 +70,12 @@ export async function chooseDevice(
   id: string,
   going?: GoingOn,
 ): Promise<"yes" | "gone" | "theirs"> {
-  const answer = await client(`/api/devices/${encodeURIComponent(id)}/use`, {
+  const answer = await reached(`/api/devices/${encodeURIComponent(id)}/use`, {
     method: "POST",
     ...(going ? { body: going } : {}),
     signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
     fallback: "没能换到这台电脑，请再试一次。",
-  }).catch(reached);
+  });
   if (answer.status === 204) return "yes";
   const said: unknown = await answer.json().catch(() => null);
   return (said as { not?: unknown } | null)?.not === "gone" ? "gone" : "theirs";
@@ -115,8 +122,12 @@ const refreshDevices = (queryClient: QueryClient) =>
     queryClient.invalidateQueries({ queryKey: sidebarKeys.all }),
   ]);
 
+/** 断网时马上说没有连上，不攒到有网以后再发：那时本人也许已经点了取消。 */
+const NOT_LATER = { networkMode: "always" } as const;
+
 export function chooseDeviceMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
+    ...NOT_LATER,
     mutationFn: async (id: string): Promise<void> => {
       await chooseDevice(id);
     },
@@ -126,11 +137,12 @@ export function chooseDeviceMutationOptions(queryClient: QueryClient) {
 
 export function removeDeviceMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
+    ...NOT_LATER,
     mutationFn: async (id: string): Promise<void> => {
-      await client(`/api/devices/${encodeURIComponent(id)}`, {
+      await reached(`/api/devices/${encodeURIComponent(id)}`, {
         method: "DELETE",
         fallback: "这台设备没能移除。",
-      }).catch(reached);
+      });
     },
     onSuccess: () => refreshDevices(queryClient),
   });

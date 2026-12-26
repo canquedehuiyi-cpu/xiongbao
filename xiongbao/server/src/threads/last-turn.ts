@@ -76,7 +76,7 @@ export function createLastTurnRoutes(
   /** Give up what still waits for a computer in the conversation the person stopped. */
   giveUp: (
     tenantId: string,
-    stopped: { threadId: string; ago?: number },
+    stopped: { threadId: string; ago?: number; runId?: string },
   ) => Promise<void> = async () => undefined,
 ) {
   const routes = new Hono<{ Variables: AppVariables }>();
@@ -98,16 +98,21 @@ export function createLastTurnRoutes(
   /*
    * The person pressed 「停止」. Said by the page and not read off the run's own stop: a page also stops a
    * run that is to wait for an approval, and what waits beside it is not given up for that. It says how
-   * long ago (`ago`, in milliseconds), so that this, sent again, does not take back what they asked for next.
+   * long ago (`ago`, in milliseconds), and which turn it was on where it ran that itself (`runId`), so that
+   * this, late or sent again, does not take back what they asked for next.
    */
   routes.post("/:threadId/stopped", requireUser, async (context) => {
     const threadId = idIn(context.req.param("threadId"));
     if (!threadId) return context.json({ error: "请求内容不正确。" }, 400);
     const said = await context.req.json().catch(() => null);
     const ago = Math.max(Number(said?.ago) || 0, 0);
-    // Never counted as pressed later than it was: that would take back what they asked for in between.
+    const runId = idIn(said?.runId);
     if (ago <= STOP_HEARD_FOR_MS)
-      await giveUp(context.var.actor.id, { threadId, ago });
+      await giveUp(context.var.actor.id, {
+        threadId,
+        ago,
+        ...(runId ? { runId } : {}),
+      });
     return context.body(null, 204);
   });
   return routes;

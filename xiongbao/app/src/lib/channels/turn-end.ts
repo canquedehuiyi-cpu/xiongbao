@@ -26,6 +26,8 @@ type Kept =
   | { how: "well"; runId: string; last: string };
 
 const kept = new Map<string, Kept>();
+/** 这一页自己发出去、正跑着的那一趟的编号，按对话记。 */
+const running = new Map<string, string>();
 const listeners = new Set<() => void>();
 const changed = () => {
   for (const listener of listeners) listener();
@@ -38,6 +40,7 @@ const listen = (listener: () => void) => {
 };
 rememberForSession(() => {
   kept.clear();
+  running.clear();
   changed();
 });
 
@@ -82,12 +85,16 @@ export function beginWatchedTurn(threadId: string): WatchedTurn {
   let failed = false;
   /** 最后一趟正常说完时它的编号；还没说完、停下来等他、被叫停，都是空的。 */
   let finished: string | null = null;
+  /** 最近发出去的一趟。 */
+  let sent: string | undefined;
   return {
     watch(agent) {
       const subscription = agent.subscribe({
         // 每一趟发出去以前，不等它的开始事件：连接断在第一个事件以前的，也不再是上一趟的收尾。
-        onRunInitialized: () => {
+        onRunInitialized: ({ input }) => {
           finished = null;
+          sent = input.runId;
+          running.set(threadId, sent);
         },
         onRunFinishedEvent: ({ event, input }) => {
           const { outcome } = event as { outcome?: { type?: unknown } | null };
@@ -112,12 +119,14 @@ export function beginWatchedTurn(threadId: string): WatchedTurn {
       });
       return () => subscription.unsubscribe();
     },
-    over: (answered, messages) =>
-      become(
+    over: (answered, messages) => {
+      if (running.get(threadId) === sent) running.delete(threadId);
+      return become(
         answered && !failed && finished !== null
           ? { how: "checking", last: lastOf(messages) }
           : undefined,
-      ),
+      );
+    },
     settle(clear) {
       become(
         clear && !failed && finished !== null && mine.how === "checking"
@@ -138,17 +147,18 @@ export function turnStopped(threadId: string): void {
 
 /**
  * 告诉服务器他按了停止：这段对话里还等着电脑上线的操作作废，不然旧电脑一上线就会执行。停下这一轮本身不管这些，
- * 它们早就交出去了。正好断网、服务器正在重启的，过一会儿再说，网络一恢复就说，说到成为止；说明是多久以前按的：
- * 这期间他又交代的不算在里面。
+ * 它们早就交出去了。正好断网、服务器正在重启的，过一会儿再说，网络一恢复就说，说到成为止；说明是多久以前按的、按的
+ * 是哪一趟：这期间他又交代的不算在里面，哪怕这句话在路上耽搁了，他先排着的下一句已经开始了。
  */
 export async function giveUpWaiting(threadId: string): Promise<void> {
   const pressed = Date.now();
+  const runId = running.get(threadId);
   const ago = () => Date.now() - pressed;
   for (let pause = 1_000; ago() < STOP_SAID_FOR_MS; pause *= 2)
     try {
       await client(`/api/threads/${encodeURIComponent(threadId)}/stopped`, {
         method: "POST",
-        body: { ago: ago() },
+        body: { ago: ago(), ...(runId ? { runId } : {}) },
         signal: AbortSignal.timeout(10_000),
       });
       return;
