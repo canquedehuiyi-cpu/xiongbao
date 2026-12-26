@@ -33,7 +33,10 @@ import { CLOSED_ACCOUNT_MESSAGE } from "../src/people/self-closure";
 import { createPeopleStore } from "../src/people/store";
 import { createPhoneMcpRoutes } from "../src/phone-tasks/mcp-routes";
 import { createPhoneTaskRunner } from "../src/phone-tasks/runner";
-import { createPhoneTaskStore } from "../src/phone-tasks/store";
+import {
+  createPhoneTaskStore,
+  type StoppedShort,
+} from "../src/phone-tasks/store";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { billingPeriod, createQuotaService } from "../src/quota/limits";
 import { isAccessRevoked } from "../src/tenant/access";
@@ -1246,6 +1249,8 @@ test("排着队时协议换了版本：任务不开工、不花钱，写明还�
   expect(turns).toBe(0);
 });
 
+/** 不怪本人、没开工就退次数的两种停下。 */
+const STOPS: StoppedShort[] = ["consent_required", "interrupted"];
 /** 建好一件，不排队，谁也没开工。 */
 const unstarted = async (userId: string) =>
   (await store.create(userId, { ...task(), kind: "research" })).task;
@@ -1276,7 +1281,9 @@ test("协议改版时还没开工的退回当天和当月的次数，几个进�
   configureConsentGate(consent);
   turns = 0;
   await Promise.all(
-    Array.from({ length: 5 }, () => store.endForConsent(userId, waiting.id)),
+    Array.from({ length: 5 }, () =>
+      store.stopShort(userId, waiting.id, "consent_required"),
+    ),
   );
   await runner.kick(userId, waiting.id);
   await runner.kick(userId, done.id);
@@ -1323,7 +1330,7 @@ test("退回的那一次当天真的能再用：次数用完时作废的一件�
   const make = () => tight.create(userId, { ...task(), kind: "research" });
   const { task: first } = await make();
   await expect(make()).rejects.toMatchObject({ code: "daily_limit" });
-  await tight.endForConsent(userId, first.id);
+  await tight.stopShort(userId, first.id, "consent_required");
   expect((await make()).reused).toBe(false);
   await expect(make()).rejects.toMatchObject({ code: "daily_limit" });
 });
@@ -1336,7 +1343,7 @@ test("做到一半被重启打断、协议又改了版的：不再开工，仍�
   turns = 0;
   await runner.kick(userId, taskId);
   await runner.idle();
-  await store.endForConsent(userId, taskId);
+  await store.stopShort(userId, taskId, "consent_required");
   expect(turns).toBe(0);
   expect(await call("getTask", { taskId })).toMatchObject({
     status: "failed",
@@ -1349,88 +1356,97 @@ test("做到一半被重启打断、协议又改了版的：不再开工，仍�
   expect(await used(userId)).toEqual({ today: 1, month: 1 });
 });
 
-test("一边开工、一边按改版收：开了工的一定照算，退了次数的一定没开工", async () => {
-  const { userId } = await phonePerson();
-  const outcomes = await Promise.all(
-    Array.from({ length: 15 }, async (_, index) => {
-      const { id } = await unstarted(userId);
-      const start = () => store.start(userId, id);
-      const end = () => store.endForConsent(userId, id);
-      const [started] =
-        index % 2
-          ? await Promise.all([start(), end()])
-          : (await Promise.all([end(), start()])).reverse();
-      const after = await store.get(userId, id);
-      expect(after?.startedAt !== null).toBe(started !== undefined);
-      expect(after?.errorCode).toBe("consent_required");
-      return started !== undefined;
-    }),
-  );
-  const counted = outcomes.filter(Boolean).length;
-  expect(await used(userId)).toEqual({ today: counted, month: counted });
-});
+test.each(STOPS)(
+  "一边开工、一边收掉：开了工的一定照算，退了次数的一定没开工（%s）",
+  async (code) => {
+    const { userId } = await phonePerson();
+    const outcomes = await Promise.all(
+      Array.from({ length: 15 }, async (_, index) => {
+        const { id } = await unstarted(userId);
+        const start = () => store.start(userId, id);
+        const end = () => store.stopShort(userId, id, code);
+        const [started] =
+          index % 2
+            ? await Promise.all([start(), end()])
+            : (await Promise.all([end(), start()])).reverse();
+        const after = await store.get(userId, id);
+        expect(after?.startedAt !== null).toBe(started !== undefined);
+        expect(after?.errorCode).toBe(code);
+        return started !== undefined;
+      }),
+    );
+    const counted = outcomes.filter(Boolean).length;
+    expect(await used(userId)).toEqual({ today: counted, month: counted });
+  },
+);
 
-test("开工先占住、还没提交时来收：等它提交，照算，不误退", async () => {
-  const { userId } = await phonePerson();
-  const { id } = await unstarted(userId);
-  let ending: Promise<void> = Promise.resolve();
-  await runAsTenant(userId, () =>
-    database.transaction(async (transaction) => {
-      await createPhoneTaskStore({
-        database: transaction as unknown as typeof database,
-        quota: createQuotaService(database),
-        config: { perDay: new Map(), maxActive: 1, retentionDays: 7 },
-      }).start(userId, id);
-      ending = store.endForConsent(userId, id);
-      while (
-        !(
-          await transaction.execute(
-            sql`select 1 from pg_stat_activity where pg_backend_pid() = any(pg_blocking_pids(pid))`,
-          )
-        ).length
-      )
-        await Bun.sleep(5);
-    }),
-  );
-  await ending;
-  expect((await store.get(userId, id))?.startedAt).toBeInstanceOf(Date);
-  expect(await used(userId)).toEqual({ today: 1, month: 1 });
-});
+test.each(STOPS)(
+  "开工先占住、还没提交时来收：等它提交，照算，不误退（%s）",
+  async (code) => {
+    const { userId } = await phonePerson();
+    const { id } = await unstarted(userId);
+    let ending: Promise<void> = Promise.resolve();
+    await runAsTenant(userId, () =>
+      database.transaction(async (transaction) => {
+        await createPhoneTaskStore({
+          database: transaction as unknown as typeof database,
+          quota: createQuotaService(database),
+          config: { perDay: new Map(), maxActive: 1, retentionDays: 7 },
+        }).start(userId, id);
+        ending = store.stopShort(userId, id, code);
+        while (
+          !(
+            await transaction.execute(
+              sql`select 1 from pg_stat_activity where pg_backend_pid() = any(pg_blocking_pids(pid))`,
+            )
+          ).length
+        )
+          await Bun.sleep(5);
+      }),
+    );
+    await ending;
+    expect((await store.get(userId, id))?.startedAt).toBeInstanceOf(Date);
+    expect(await used(userId)).toEqual({ today: 1, month: 1 });
+  },
+);
 
-test("隔天、隔月才收的：退在派任务的那个月，今天和这个月的次数都不变多", async () => {
-  const { userId } = await phonePerson();
-  const { id: old } = await unstarted(userId);
-  await unstarted(userId);
-  const lastMonth = new Date();
-  lastMonth.setUTCDate(0);
-  const period = billingPeriod(lastMonth);
-  await runAsTenant(userId, async () => {
-    await database
-      .update(phoneTasks)
-      .set({ createdAt: lastMonth })
-      .where(eq(phoneTasks.id, old));
-    await database
-      .insert(usageCounters)
-      .values({ tenantId: userId, period, metric: "tasks", value: 7 });
-  });
-  const before = await used(userId);
-  expect(before).toEqual({ today: 1, month: 2 });
-  await store.endForConsent(userId, old);
-  await store.endForConsent(userId, old);
-  expect(await used(userId)).toEqual(before);
-  const [row] = await runAsTenant(userId, () =>
-    database
-      .select({ value: usageCounters.value })
-      .from(usageCounters)
-      .where(
-        and(
-          eq(usageCounters.tenantId, userId),
-          eq(usageCounters.period, period),
+test.each(STOPS)(
+  "隔天、隔月才收的：退在派任务的那个月，今天和这个月的次数都不变多（%s）",
+  async (code) => {
+    const { userId } = await phonePerson();
+    const { id: old } = await unstarted(userId);
+    await unstarted(userId);
+    const lastMonth = new Date();
+    lastMonth.setUTCDate(0);
+    const period = billingPeriod(lastMonth);
+    await runAsTenant(userId, async () => {
+      await database
+        .update(phoneTasks)
+        .set({ createdAt: lastMonth })
+        .where(eq(phoneTasks.id, old));
+      await database
+        .insert(usageCounters)
+        .values({ tenantId: userId, period, metric: "tasks", value: 7 });
+    });
+    const before = await used(userId);
+    expect(before).toEqual({ today: 1, month: 2 });
+    await store.stopShort(userId, old, code);
+    await store.stopShort(userId, old, code);
+    expect(await used(userId)).toEqual(before);
+    const [row] = await runAsTenant(userId, () =>
+      database
+        .select({ value: usageCounters.value })
+        .from(usageCounters)
+        .where(
+          and(
+            eq(usageCounters.tenantId, userId),
+            eq(usageCounters.period, period),
+          ),
         ),
-      ),
-  );
-  expect(row?.value).toBe(6);
-});
+    );
+    expect(row?.value).toBe(6);
+  },
+);
 
 test("既碰上协议改版、又碰上整个账号停用：不管谁先收，没开工的只退一次，开过工的都照算", async () => {
   for (const first of ["consent", "disable", "together"] as const) {
@@ -1440,7 +1456,9 @@ test("既碰上协议改版、又碰上整个账号停用：不管谁先收，�
     await store.start(userId, cut.id);
     const consentEnds = () =>
       Promise.all(
-        [fresh, cut].map(({ id }) => store.endForConsent(userId, id)),
+        [fresh, cut].map(({ id }) =>
+          store.stopShort(userId, id, "consent_required"),
+        ),
       );
     const disable = async () => {
       await suspendTenant(database, userId, { id: "admin" });
@@ -1464,61 +1482,111 @@ test("既碰上协议改版、又碰上整个账号停用：不管谁先收，�
   }
 });
 
-/** 换了协议以后，一次巡查把三件没动静的收掉：还没同意的人没开工和开过工的各一件，已经同意的人没开工的一件。 */
+/** 没人管了多久，由这里定。 */
+const quietFor = (userId: string, id: string, ms: number) =>
+  runAsTenant(userId, () =>
+    database
+      .update(phoneTasks)
+      .set({ updatedAt: new Date(Date.now() - ms) })
+      .where(eq(phoneTasks.id, id)),
+  );
+const LONG = 16 * 60_000;
+const SHORT = 2 * 60_000;
+const switchedOff = createPhoneTaskRunner({
+  ...runnerDeps,
+  config: { ...runnerDeps.config, enabled: false },
+});
+
+/** 换了协议以后巡查一次：还没同意的人、已经重新同意的人，没开工和开过工的各一件。 */
 const sweptAfterNewTerms = async (
   sweeper: typeof runner,
   quietForMs: number,
 ) => {
   const [due, agreed] = [await phonePerson(), await phonePerson()];
   await agreed.call("acceptTerms", tapped());
-  const fresh = await unstarted(due.userId);
-  const cut = await unstarted(due.userId);
-  await store.start(due.userId, cut.id);
-  const other = await unstarted(agreed.userId);
-  const all = [
-    [due.userId, fresh.id],
-    [due.userId, cut.id],
-    [agreed.userId, other.id],
-  ] as const;
-  for (const [userId, id] of all)
-    await runAsTenant(userId, () =>
-      database
-        .update(phoneTasks)
-        .set({ updatedAt: new Date(Date.now() - quietForMs) })
-        .where(eq(phoneTasks.id, id)),
-    );
+  const swept = [];
+  for (const { userId } of [due, agreed]) {
+    const fresh = await unstarted(userId);
+    const cut = await unstarted(userId);
+    await store.start(userId, cut.id);
+    for (const { id } of [fresh, cut]) await quietFor(userId, id, quietForMs);
+    swept.push({ userId, ids: [fresh.id, cut.id] });
+  }
   configureConsentGate(consent);
   turns = 0;
   await sweeper.sweep();
   await sweeper.idle();
   expect(turns).toBe(0);
-  return {
-    codes: await Promise.all(
-      all.map(async ([userId, id]) => (await store.get(userId, id))?.errorCode),
-    ),
-    due: await used(due.userId),
-    agreed: await used(agreed.userId),
-  };
+  const [first, second] = await Promise.all(
+    swept.map(async ({ userId, ids }) => ({
+      codes: await Promise.all(
+        ids.map(async (id) => (await store.get(userId, id))?.errorCode),
+      ),
+      used: await used(userId),
+    })),
+  );
+  return { due: first, agreed: second };
 };
+const both = (code: string, counted: number) => ({
+  codes: [code, code],
+  used: { today: counted, month: counted },
+});
 
-test("换协议停机太久、没人管了的：没开工的退回，开过工的照算；已经同意的仍是服务中断", async () => {
-  expect(await sweptAfterNewTerms(runner, 16 * 60_000)).toEqual({
-    codes: ["consent_required", "consent_required", "interrupted"],
-    due: { today: 1, month: 1 },
-    agreed: { today: 1, month: 1 },
+test("换协议又停机太久的：没开工的都退回，已经重新同意的也退；开过工的照算", async () => {
+  for (const sweeper of [runner, switchedOff])
+    expect(await sweptAfterNewTerms(sweeper, LONG)).toEqual({
+      due: both("consent_required", 1),
+      agreed: both("interrupted", 1),
+    });
+});
+
+test("换协议时总开关关着、没停多久：还没同意的退回没开工的；已经同意的仍是总开关关了，照算", async () => {
+  expect(await sweptAfterNewTerms(switchedOff, SHORT)).toEqual({
+    due: both("consent_required", 1),
+    agreed: both("paused", 2),
   });
 });
 
-test("换协议时总开关关着：没开工的照样退回，开过工的照算；已经同意的仍是总开关关了", async () => {
-  const off = createPhoneTaskRunner({
-    ...runnerDeps,
-    config: { ...runnerDeps.config, enabled: false },
+test("没换协议、停机太久：没开工的退回当天和当月的次数，几遍、几个进程一起收也只退一次；写明算没算", async () => {
+  const { userId, call } = await phonePerson();
+  const sent = task();
+  const { task: fresh } = await store.create(userId, {
+    ...sent,
+    kind: "research",
   });
-  expect(await sweptAfterNewTerms(off, 2 * 60_000)).toEqual({
-    codes: ["consent_required", "consent_required", "paused"],
-    due: { today: 1, month: 1 },
-    agreed: { today: 1, month: 1 },
+  const cut = await unstarted(userId);
+  await store.start(userId, cut.id);
+  for (const { id } of [fresh, cut]) await quietFor(userId, id, LONG);
+  turns = 0;
+  await Promise.all([runner.sweep(), switchedOff.sweep(), runner.sweep()]);
+  await runner.kick(userId, fresh.id);
+  await runner.idle();
+  await runner.sweep();
+  await runner.idle();
+  expect(turns).toBe(0);
+  expect(await used(userId)).toEqual({ today: 1, month: 1 });
+  expect(await call("getTask", { taskId: fresh.id })).toMatchObject({
+    status: "failed",
+    error: {
+      code: "interrupted",
+      counted: false,
+      message: expect.stringContaining("次数已经退回"),
+    },
   });
+  expect(await call("getTask", { taskId: cut.id })).toMatchObject({
+    status: "failed",
+    error: {
+      code: "interrupted",
+      counted: true,
+      message: expect.stringContaining("仍算一次"),
+    },
+  });
+  expect(await call("createTask", sent)).toMatchObject({
+    reused: true,
+    taskId: fresh.id,
+    error: { code: "interrupted", counted: false },
+  });
+  expect(await used(userId)).toEqual({ today: 1, month: 1 });
 });
 
 test("派成了、手机没收到回答，协议又换了版本：同一个 requestId 重试照答原来那件，不开工；同意以后才开工", async () => {

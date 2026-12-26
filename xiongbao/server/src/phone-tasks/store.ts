@@ -62,14 +62,14 @@ export function dayStart(at: Date): Date {
 
 const ACTIVE = ["queued", "running"] as const;
 
-/** 协议改过、要重新同意，没有做完。 */
-export const CONSENT_REQUIRED = "consent_required";
+/** 不怪本人的停下：协议改过要重新同意，服务停太久没人接着做。还没开工的退回次数，见 `stopShort`。 */
+export type StoppedShort = "consent_required" | "interrupted";
 
-/** 占今天次数的：账号停用或要重新同意协议，还没开工就停下的不算，重新派才不会又占一次。 */
+/** 占今天次数的：账号停用、要重新同意协议或服务停太久，还没开工就停下的不算，重新派才不会又占一次。 */
 const countsSince = (from: Date) =>
   and(
     gte(phoneTasks.createdAt, from),
-    sql`(${phoneTasks.errorCode} is distinct from 'account_disabled' and ${phoneTasks.errorCode} is distinct from ${CONSENT_REQUIRED} or ${phoneTasks.startedAt} is not null)`,
+    sql`(coalesce(${phoneTasks.errorCode}, '') not in ('account_disabled', 'consent_required', 'interrupted') or ${phoneTasks.startedAt} is not null)`,
   );
 
 /** 退回一次当月的次数，记在建任务的那个月上。 */
@@ -373,19 +373,23 @@ export function createPhoneTaskStore(deps: {
     },
 
     /**
-     * 要重新同意协议，不做了。从没开过工的没花过模型的钱，退回次数；开过工的照算。
+     * 不做了，不怪本人。从没开过工的没花过模型的钱，退回次数；开过工的照算。
      *
      * 改状态和退次数在同一笔里，只有把它从没结束改成结束的那一次才退：重复收不会多退。和 {@link start} 抢同一行，
      * 它先开了工就照算，这边先收了它就开不了工。
      */
-    async endForConsent(ownerId: string, id: string): Promise<void> {
+    async stopShort(
+      ownerId: string,
+      id: string,
+      errorCode: StoppedShort,
+    ): Promise<void> {
       await runAsTenant(ownerId, () =>
         database.transaction(async (transaction) => {
           const [ended] = await transaction
             .update(phoneTasks)
             .set({
               status: "failed",
-              errorCode: CONSENT_REQUIRED,
+              errorCode,
               finishedAt: now(),
               updatedAt: now(),
             })
