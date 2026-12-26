@@ -1,5 +1,6 @@
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
+import { askedForAToolBefore } from "@xiongbao/toolkit/run-turn";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { workVoided } from "../agents/lifecycle";
 import { arrangedBy } from "../approvals/arranged-by";
@@ -11,7 +12,7 @@ import type { AuditInitiator } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import { exhausted } from "../automations/store";
 import { cardOf } from "../computer/account-cut";
-import { NOT_COMING_BACK } from "../computer/nobody-came";
+import { NOT_COMING_BACK, wentOnNote } from "../computer/nobody-came";
 import type { Database } from "../db/client";
 import {
   automationFirings,
@@ -30,7 +31,12 @@ import {
   responsibilityRuns,
 } from "../db/schema/responsibilities";
 import type { DeliveryScope } from "../delivery/types";
-import { crewRunOf, noteOnParkedStep, runCalledOff } from "../pipeline/parked";
+import {
+  crewRunOf,
+  handledByPerson,
+  noteOnParkedStep,
+  runCalledOff,
+} from "../pipeline/parked";
 import { endAnsweredRun } from "../responsibilities/account-cut";
 import { FATIGUE_LIMIT } from "../routines/runner";
 import { createRoutineStore } from "../routines/store";
@@ -56,6 +62,10 @@ import {
 } from "../xiongbao-account/sign-in";
 import { signInToolResult } from "./service";
 import type { SignInRequestRecord } from "./types";
+
+/** Said of a turn that was carried on, used its tools, and then stopped without a word of how it went. */
+export const STOPPED_HALF_WAY =
+  "员工接着往下做了，但没说做成没有就停了。有的动作可能已经做成，请先看看做到哪了，再决定要不要重新交代。";
 
 /**
  * What a turn that waited on a person's answer at the computer does once it comes (期九·三), whichever
@@ -180,9 +190,22 @@ export function createWaitResumer(deps: {
       return;
     }
     const snapshot = parseApprovalContinuation(answer.continuation);
-    // Its person called the crew's run off while it waited: nothing of it goes on, and its card stays.
+    // Its person called the crew's run off while it waited, or did the step themselves and moved the run
+    // on: nothing of it goes on, and its card stays.
+    const crewRunId = crewRunOf(snapshot.initiator);
+    const runRef = snapshot.cardRef ?? snapshot.runId;
     if (
-      await runCalledOff(deps.database, answer.ownerUserId, snapshot.initiator)
+      (await runCalledOff(
+        deps.database,
+        answer.ownerUserId,
+        snapshot.initiator,
+      )) ||
+      (crewRunId &&
+        (await handledByPerson(deps.database, {
+          tenantId: answer.ownerUserId,
+          runId: crewRunId,
+          runRef,
+        })))
     )
       return;
     const messageId = answer.messageId(snapshot);
@@ -254,14 +277,24 @@ export function createWaitResumer(deps: {
     let cut: string | undefined;
     // Over and not done, with nobody left to hear of it: said in the conversation.
     let gaveUp: string | undefined;
+    let halfWay = false;
     try {
       outcome = await inAccount();
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) stoppedAgain = error;
       else if (error instanceof AccountCutError) cut = error.message;
       else {
-        gaveUp = deps.failedUnheard?.(error);
+        // What it did before it stopped stays done, so it is not carried on again from the same place.
+        halfWay = askedForAToolBefore(error) === true;
+        gaveUp = halfWay ? STOPPED_HALF_WAY : deps.failedUnheard?.(error);
         if (!gaveUp) throw error;
+        console.error(
+          JSON.stringify({
+            type: "wait-turn-gave-up",
+            wait: answer.id,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
       }
     }
     // Cut, given up, or stopped half-way by its person.
@@ -313,24 +346,24 @@ export function createWaitResumer(deps: {
         text: (cut ?? gaveUp) as string,
         messageId: `${messageId}:${cut ? "cut" : "failed"}`,
       });
-    const crewRunId = crewRunOf(snapshot.initiator);
     if (crewRunId && (cut ?? gaveUp))
       await noteOnParkedStep(deps.database, {
         tenantId: answer.ownerUserId,
         runId: crewRunId,
-        runRef: snapshot.cardRef ?? snapshot.runId,
-        reason: cut ? FLOW_WAIT_CUT_REASON : NOT_COMING_BACK,
+        runRef,
+        reason: cut
+          ? FLOW_WAIT_CUT_REASON
+          : halfWay
+            ? wentOnNote("")
+            : NOT_COMING_BACK,
       });
     // The group kept its row for a turn that found its conversation in use and was to come again.
     if (neverStarted && cut) await deps.endGroupWait?.(answer.id);
     if (neverStarted || outcome.stopped)
-      for (const runRef of [
-        ...settled.map(({ id }) => id),
-        snapshot.cardRef ?? snapshot.runId,
-      ])
+      for (const card of [...settled.map(({ id }) => id), runRef])
         await deps.board?.finished({
           tenantId: answer.ownerUserId,
-          runRef,
+          runRef: card,
           stopped: true,
           keepFailed: true,
         });

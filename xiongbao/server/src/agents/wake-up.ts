@@ -706,7 +706,7 @@ export function createWakeUpRunner(options: {
                 { source: "routine", triggerSource: "wake_up" },
                 () =>
                   signIn
-                    ? withWorkSignIn(payload.ownerUserId, signIn.via, turn)
+                    ? withWorkSignIn(payload.ownerUserId, signIn, turn)
                     : turn(),
               );
               // Its person stopped it: what it had said so far is not news to bring them.

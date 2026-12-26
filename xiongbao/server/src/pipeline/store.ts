@@ -1284,7 +1284,7 @@ export function createPipelineStore(options: {
         return store.abort({ ...input, reason: FLOW_CUT_REASON });
       const runAsRun = <T>(work: () => T): T =>
         runAsTenant(input.tenantId, () =>
-          withWorkSignIn(input.tenantId, signIn.via, work),
+          withWorkSignIn(input.tenantId, signIn, work),
         );
       const owner = randomUUID();
       const [claimed] = await runAsTenant(input.tenantId, async () =>
