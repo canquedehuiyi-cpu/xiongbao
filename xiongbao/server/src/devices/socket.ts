@@ -126,7 +126,7 @@ export type RunnerMessageOptions = {
     heardAt: number,
   ) => void | Promise<void>;
   /** The external agents' `acp.*` frames (agents/acp/relay.ts). Absent, they are dropped quietly. */
-  acp?: Pick<AcpRelay, "fromRunner" | "drain" | "resumeQueued" | "leave">;
+  acp?: Pick<AcpRelay, "fromRunner" | "drain" | "resumeQueued">;
 };
 
 /** A heartbeat's `desktopStopped`, kept only when it has the shape the runner sends. */
@@ -216,11 +216,12 @@ export async function runnerMessage(
   const current = await store.isCurrent(ws.data.runner).catch(() => undefined);
   if (!current) {
     const { connection, runner } = ws.data;
-    if (current === false && connection && channel.isAttached(connection))
-      await options.acp?.leave({
-        tenantId: runner.tenantId,
-        deviceId: runner.deviceId,
-      });
+    const { tenantId, deviceId } = runner;
+    await channel.turnAway(
+      { tenantId, deviceId },
+      connection,
+      current === false ? false : undefined,
+    );
     if (connection) channel.detach(connection);
     ws.close?.(1008, "Device access was revoked.");
     return;

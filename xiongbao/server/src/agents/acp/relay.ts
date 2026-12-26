@@ -999,6 +999,32 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
     return started;
   }
 
+  /** `cancelTurn`. `again`: the device is told whatever it was told before on this connection. */
+  async function cancelRow(
+    tenantId: string,
+    turnId: string,
+    again: boolean,
+  ): Promise<AcpCancelOutcome> {
+    const found = await turns.get(tenantId, turnId);
+    if (!found) return "missing";
+    const target = { tenantId, deviceId: found.deviceId };
+    return serial(
+      target,
+      async (): Promise<AcpCancelOutcome> => {
+        const row = await turns.get(tenantId, turnId);
+        if (!row) return "missing";
+        if (isFinalAcpTurnStatus(row.status)) return "over";
+        const turn = known.get(turnId) ?? fromRow(row);
+        // On the device already (or being started there): it is told to stop.
+        if (row.status !== "queued")
+          cancelOnDevice(target, turn, again && !stopping.has(turnId));
+        await endCancelled(turn);
+        return turn.status === "cancelled" ? "cancelled" : "over";
+      },
+      false,
+    );
+  }
+
   const relay: AcpRelay = {
     fromRunner(from, frame) {
       const type = frame.type;
@@ -1115,19 +1141,30 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
         const suspended = (await deps.suspended?.(tenantId)) === true;
         if (!suspended && !(await deps.removed?.(target))) return;
         stop = true;
-        if (!suspended) {
-          // What waits first: a turn that ends lets the next one of its lane start.
-          for (const row of [
-            ...(await store.queuedForDevice(tenantId, deviceId)),
-            ...(await store.activeForDevice(tenantId, deviceId)),
-          ])
-            await relay.cancelTurn(tenantId, row.turnId);
-          return;
-        }
         const active = await store.activeForDevice(tenantId, deviceId);
         // Too late: the connection there is now may be another one.
-        if (Date.now() < until)
+        if (Date.now() < until) {
           for (const row of active) cancelOnDevice(target, row);
+          // The rows may be over already: another server took the device away.
+          for (const turn of known.values())
+            if (
+              turn.tenantId === tenantId &&
+              turn.deviceId === deviceId &&
+              turn.status !== "queued"
+            )
+              cancelOnDevice(target, turn);
+        }
+        if (suspended) return;
+        // Asked again until none is left: a message may come in meanwhile.
+        do {
+          // What waits first: a turn that ends lets the next one of its lane start.
+          const open = [
+            ...(await store.queuedForDevice(tenantId, deviceId)),
+            ...(await store.activeForDevice(tenantId, deviceId)),
+          ];
+          if (open.length === 0) return;
+          for (const row of open) await cancelRow(tenantId, row.turnId, false);
+        } while (Date.now() < until);
       };
       // It is not let back in to hear it later, so one failed read is not the end of it.
       const told = async (): Promise<void> => {
@@ -1152,25 +1189,8 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       return resume(target, true);
     },
 
-    async cancelTurn(tenantId, turnId) {
-      const found = await turns.get(tenantId, turnId);
-      if (!found) return "missing";
-      const target = { tenantId, deviceId: found.deviceId };
-      return serial(
-        target,
-        async (): Promise<AcpCancelOutcome> => {
-          const row = await turns.get(tenantId, turnId);
-          if (!row) return "missing";
-          if (isFinalAcpTurnStatus(row.status)) return "over";
-          const turn = known.get(turnId) ?? fromRow(row);
-          // On the device already (or being started there): it is told to stop.
-          if (row.status !== "queued")
-            cancelOnDevice(target, turn, !stopping.has(turnId));
-          await endCancelled(turn);
-          return turn.status === "cancelled" ? "cancelled" : "over";
-        },
-        false,
-      );
+    cancelTurn(tenantId, turnId) {
+      return cancelRow(tenantId, turnId, true);
     },
 
     async drain(target) {

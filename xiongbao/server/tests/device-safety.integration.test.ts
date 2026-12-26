@@ -700,6 +700,32 @@ test("a command the computer is at is stopped when its owner takes the computer 
   }
 }, 30_000);
 
+test("the command on a computer taken away stops at once, also when nobody can say what else to stop", async () => {
+  const target = { tenantId: "leaving", deviceId: "laptop" };
+  const sent: string[] = [];
+  let answer = (_stop: boolean) => {};
+  const channel = createDeviceChannel({
+    leaving: () =>
+      new Promise<boolean>((resolve) => {
+        answer = resolve;
+      }),
+  });
+  channel.attach(target, {
+    send: (value) => sent.push(JSON.parse(value).type),
+    close: () => sent.push("close"),
+  });
+  const command = channel.dispatch(target, "exec", { command: "sleep 9" }).then(
+    () => "answered",
+    () => "not answered",
+  );
+  const left = channel.letGo(target);
+  expect(sent.at(-1)).toContain("cancel");
+  answer(false);
+  await left;
+  expect(sent.at(-1)).toBe("close");
+  expect(await command).toBe("not answered");
+});
+
 test("a computer that is slow to go does not keep the others in", async () => {
   const closed: string[] = [];
   let letGo = () => {};

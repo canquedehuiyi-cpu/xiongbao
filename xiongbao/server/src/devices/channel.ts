@@ -83,6 +83,15 @@ export type DeviceChannel = {
    * connected, and its connection is closed. Never throws.
    */
   letGo: (target: DispatchTarget) => Promise<void>;
+  /**
+   * Closes a connection that may not be used any more. `allowed` false: what the machine is doing is
+   * stopped first, unless it was only paired again (`leaving`); undefined: it could not be asked. Never throws.
+   */
+  turnAway: (
+    target: DispatchTarget,
+    connectionId: string | undefined,
+    allowed: false | undefined,
+  ) => Promise<void>;
   validateConnections: () => Promise<void>;
   flush: (target: DispatchTarget) => Promise<number>;
   /**
@@ -233,11 +242,10 @@ export function createDeviceChannel(options?: {
       ? options.authorize(target, credentialVersion).catch(() => undefined)
       : true;
 
-  /** Closes a connection that may not be used any more (`allowed`: what {@link authorized} said). */
-  const turnAway = async (
-    target: DispatchTarget,
-    connectionId: string | undefined,
-    allowed: false | undefined,
+  const turnAway: DeviceChannel["turnAway"] = async (
+    target,
+    connectionId,
+    allowed,
   ) => {
     const live = () =>
       connectionId !== undefined &&
@@ -246,17 +254,24 @@ export function createDeviceChannel(options?: {
     if (live()) self.revoke(target);
   };
 
-  /** Stops what the machine is doing, when it may not go on: the external employees' work (`leaving`) and its actions. */
+  /**
+   * Stops what the machine is doing, when it may not go on: its actions and the external employees' work
+   * (`leaving`, which may take a moment). `removed`: it surely may not, so its actions do not wait for that.
+   */
   const stopWork = async (
     target: DispatchTarget,
     connectionId: string | undefined,
+    removed = false,
   ) => {
-    const stop = await options?.leaving?.(target).catch(() => false);
-    const socket = connectionId ? sockets.get(connectionId) : undefined;
-    // Nobody hears how it ended: the connection is closed next.
-    if (stop && socket)
-      for (const entry of pending.values())
+    // Nobody hears how they ended: the connection is closed next.
+    const stopActions = () => {
+      const socket = connectionId ? sockets.get(connectionId) : undefined;
+      for (const entry of socket ? pending.values() : [])
         if (entry.socket === socket) entry.cancel();
+    };
+    if (removed) stopActions();
+    const stop = await options?.leaving?.(target).catch(() => false);
+    if (stop && !removed) stopActions();
   };
 
   /** Whether this connection may still be used. One that may not is closed. */
@@ -458,10 +473,12 @@ export function createDeviceChannel(options?: {
 
     async letGo(target) {
       const connectionId = byDevice.get(keyOf(target));
-      await stopWork(target, connectionId);
+      await stopWork(target, connectionId, true);
       // Not the connection of a computer that was paired again meanwhile.
       if (byDevice.get(keyOf(target)) === connectionId) self.revoke(target);
     },
+
+    turnAway,
 
     async validateConnections() {
       if (!options?.authorize) return;
