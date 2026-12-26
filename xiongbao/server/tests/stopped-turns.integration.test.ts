@@ -479,7 +479,7 @@ test.concurrent.each(WAYS)(
   20_000,
 );
 
-/** 这一轮在看板上的卡，等它收尾。 */
+/** 这一轮在看板上的卡，等它收尾。管理员停用要等运行器每五秒一次的核对才停，所以等得比五秒久。 */
 async function cardOf({ who, runId }: Started, taskId?: string) {
   const ended = async () => {
     const [card] = await runAsTenant(who.id, () =>
@@ -497,7 +497,7 @@ async function cardOf({ who, runId }: Started, taskId?: string) {
       ? card
       : undefined;
   };
-  for (let tries = 0; tries < 100; tries += 1) {
+  for (let tries = 0; tries < 200; tries += 1) {
     const card = await ended();
     if (card) return card;
     await Bun.sleep(50);

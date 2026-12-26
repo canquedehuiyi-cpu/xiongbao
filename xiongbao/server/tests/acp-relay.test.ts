@@ -643,8 +643,8 @@ describe("runner socket and acp frames", () => {
     heartbeat: async () => undefined,
   };
 
-  function socket() {
-    const channel = createDeviceChannel();
+  function socket(options?: Parameters<typeof createDeviceChannel>[0]) {
+    const channel = createDeviceChannel(options);
     const sent: string[] = [];
     const closed: number[] = [];
     const ws = {
@@ -658,6 +658,63 @@ describe("runner socket and acp frames", () => {
     );
     return { channel, sent, closed, ws };
   }
+
+  test.each([
+    [
+      "is not allowed on any more",
+      async (): Promise<boolean> => false,
+      ["leave", "close"],
+    ],
+    [
+      "cannot be asked about",
+      async (): Promise<boolean> => {
+        throw new Error("the database is away");
+      },
+      ["close"],
+    ],
+  ] as const)(
+    "a beat of a computer that %s: closed, and only the first is told what to stop before it",
+    async (_name, isCurrent, order) => {
+      const seen: string[] = [];
+      const { channel, sent, ws } = socket({
+        leaving: async (left) => {
+          // Still open: what it is told goes out.
+          expect(channel.isReachable(left)).toBeTrue();
+          await Bun.sleep(1);
+          seen.push("leave");
+          return true;
+        },
+      });
+      const command = channel
+        .dispatch(target, "exec", { command: "sleep 9" })
+        .then(
+          () => "answered",
+          () => "not answered",
+        );
+      const close = ws.close;
+      ws.close = (code) => {
+        seen.push("close");
+        return close(code);
+      };
+      await runnerMessage(
+        ws,
+        { ...store, isCurrent } as unknown as Parameters<
+          typeof runnerMessage
+        >[1],
+        channel,
+        JSON.stringify({ type: "heartbeat" }),
+      );
+      expect(seen.filter((it, at) => seen.indexOf(it) === at)).toEqual([
+        ...order,
+      ]);
+      // Its command is told to stop too, and only then.
+      expect(sent.filter((frame) => frame.includes("cancel"))).toHaveLength(
+        order.length - 1,
+      );
+      expect(await command).toBe("not answered");
+      expect(channel.isReachable(target)).toBeFalse();
+    },
+  );
 
   test("an unknown acp.* type does not reach the 'Nothing handles' error path", async () => {
     const { channel, sent, ws } = socket();
@@ -883,7 +940,11 @@ describe("runner socket and acp frames", () => {
       JSON.stringify({ type: "acp.update" }),
       undefined,
       {
-        acp: { ...acp, drain: async () => true, resumeQueued: async () => 0 },
+        acp: {
+          ...acp,
+          drain: async () => true,
+          resumeQueued: async () => 0,
+        },
       },
     );
     await opening;
@@ -973,10 +1034,14 @@ describe("acp relay: turns nobody here follows", () => {
       followed: boolean;
       status: string;
     }[] = [];
-    const mode: { adopt: typeof adopt; gate: Promise<void> | null } = {
-      adopt,
-      gate: null,
-    };
+    const mode: {
+      adopt: typeof adopt;
+      gate: Promise<void> | null;
+      /** Whether the person has lost their access; "never": the answer does not come. */
+      suspended: "no" | "yes" | "unknown" | "never";
+      /** Whether its owner took the device away. */
+      removed: boolean;
+    } = { adopt, gate: null, suspended: "no", removed: false };
     const t = setup({
       deps: () => ({
         ...(mode.adopt === "none"
@@ -1006,6 +1071,17 @@ describe("acp relay: turns nobody here follows", () => {
             followed: info.followed,
             status: turn.status,
           });
+        },
+        suspended: async () => {
+          if (mode.suspended === "unknown")
+            throw new Error("the database is away");
+          if (mode.suspended === "never") return new Promise(() => undefined);
+          return mode.suspended === "yes";
+        },
+        removed: async () => {
+          if (mode.suspended === "unknown")
+            throw new Error("the database is away");
+          return mode.removed;
         },
         ...(jobTimeoutMs ? { jobTimeoutMs } : {}),
       }),
@@ -1180,6 +1256,25 @@ describe("acp relay: turns nobody here follows", () => {
     expect(cancels(t.down)).toHaveLength(2);
   });
 
+  test("stopped on another server, or here while the device was away: one that says nothing is told by its inventory", async () => {
+    const t = orphans();
+    await t.running("turn-1");
+    // Taken in here before it was stopped: this process remembers it as live.
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    expect(await t.settle()).toBeTrue();
+    await t.turns.setStatus(target.tenantId, "turn-1", "cancelled");
+    t.state.connection = "conn-2";
+    t.relay.fromRunner(
+      t.from("conn-2"),
+      inventory([{ turnId: "turn-1", state: "running" }]),
+    );
+    expect(
+      await t.relay.drain({ ...target, connectionId: "conn-2" }),
+    ).toBeTrue();
+    expect(cancels(t.down)).toHaveLength(1);
+    expect(t.closed).toEqual([]);
+  });
+
   test("another tenant's or another device's turn listed in an inventory is never cancelled", async () => {
     const t = orphans();
     await t.turns.enqueue({
@@ -1267,6 +1362,231 @@ describe("acp relay: turns nobody here follows", () => {
     expect(run).toHaveLength(1);
   });
 
+  /** `turn-1` with a run following it, which is told to stop and lets go of it, as an `AcpRun` does. */
+  const following = async () => {
+    const t = orphans();
+    await t.running("turn-1");
+    const run: Frame[] = [];
+    const leave = t.relay.subscribe("turn-1", (frame) => run.push(frame), {
+      run: true,
+    });
+    const stop = () => {
+      const told = t.relay.stopTurn(target, {
+        agentId: "agent-1",
+        threadId: "thread-1",
+        turnId: "turn-1",
+      });
+      leave();
+      return told;
+    };
+    return { ...t, run, stop };
+  };
+  const stopped = [
+    {
+      turnId: "turn-1",
+      runRef: "card-turn-1",
+      followed: true,
+      status: "cancelled",
+    },
+  ];
+
+  test.each([
+    ["an update", [update("turn-1", 1)]],
+    ["its end, done", [update("turn-1", 1), end("turn-1")]],
+    ["its end, cancelled", [end("turn-1", { stopReason: "cancelled" })]],
+  ] as const)(
+    "stopTurn: told once, over at once, and %s that comes after it starts no run",
+    async (_name, frames) => {
+      const t = await following();
+      expect(t.stop()).toBeTrue();
+      // Already on their way when it was stopped, and what the computer still sends once it is over here.
+      for (const _round of [1, 2]) {
+        for (const frame of frames) t.relay.fromRunner(t.from(), frame);
+        expect(await t.settle()).toBeTrue();
+        await Bun.sleep(5);
+      }
+      expect(t.statusOf("turn-1")).toBe("cancelled");
+      expect(cancels(t.down)).toEqual([
+        {
+          type: "acp.cancel",
+          agentId: "agent-1",
+          threadId: "thread-1",
+          turnId: "turn-1",
+        },
+      ]);
+      expect(t.adopted).toEqual([]);
+      expect(t.run).toEqual([]);
+      // Its approvals expire; its card is its run's to close.
+      expect(t.closed).toEqual(stopped);
+    },
+  );
+
+  test("stopTurn: a computer whose line dropped is told once it is back, and nobody goes on with the turn", async () => {
+    const t = await following();
+    t.state.reachable = false;
+    expect(t.stop()).toBeFalse();
+    expect(t.statusOf("turn-1")).toBe("running");
+    t.state.reachable = true;
+    t.state.connection = "conn-2";
+    t.relay.fromRunner(
+      t.from(),
+      inventory([{ turnId: "turn-1", state: "running" }]),
+    );
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    expect(await t.settle()).toBeTrue();
+    expect(cancels(t.down)).toHaveLength(1);
+    expect(t.statusOf("turn-1")).toBe("cancelled");
+    expect(t.adopted).toEqual([]);
+    expect(t.closed).toEqual(stopped);
+  });
+
+  test("stopTurn: a database that does not answer then does not bring the turn back", async () => {
+    const t = await following();
+    const get = t.turns.get.bind(t.turns);
+    t.turns.get = async () => {
+      throw new Error("the database is away");
+    };
+    expect(t.stop()).toBeTrue();
+    await Bun.sleep(5);
+    expect(t.statusOf("turn-1")).toBe("running");
+    t.turns.get = get;
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    expect(await t.settle()).toBeTrue();
+    expect(t.statusOf("turn-1")).toBe("cancelled");
+    expect(cancels(t.down)).toHaveLength(1);
+    expect(t.adopted).toEqual([]);
+  });
+
+  test("a turn ended in the database alone (an account that comes back) starts no run when its computer goes on", async () => {
+    const t = await following();
+    // Taken in before, so the relay remembers it as running.
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    await t.settle();
+    t.state.reachable = false;
+    t.stop();
+    await t.turns.setStatus(target.tenantId, "turn-1", "interrupted");
+    t.state.reachable = true;
+    t.state.connection = "conn-2";
+    t.relay.fromRunner(t.from(), update("turn-1", 2));
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    expect(await t.settle()).toBeTrue();
+    expect(t.statusOf("turn-1")).toBe("interrupted");
+    expect(cancels(t.down)).toHaveLength(1);
+    expect(t.adopted).toEqual([]);
+  });
+
+  test("leave: the person was disabled, so every turn on the computer is told to stop, once, and nothing is changed here", async () => {
+    const t = await following();
+    await t.turn("asking", { threadId: "thread-2" }, "awaiting");
+    await t.turn("waiting", { threadId: "thread-3" });
+    await t.turn("over", { threadId: "thread-4" }, "done");
+    await t.turn("elsewhere", { deviceId: "desktop" }, "running");
+    t.mode.suspended = "yes";
+    // The check of every second, and an action on its way there, at the same time.
+    await Promise.all([t.relay.leave(target), t.relay.leave(target)]);
+    // Written by the time it answers: the connection is closed right after.
+    expect(cancels(t.down).map((frame) => frame.turnId)).toEqual([
+      "turn-1",
+      "asking",
+    ]);
+    await t.settle();
+    expect(t.run).toEqual([]);
+    expect(t.closed).toEqual([]);
+    expect(t.turns.rows.map((row) => row.status)).toEqual([
+      "running",
+      "awaiting",
+      "queued",
+      "done",
+      "running",
+    ]);
+  });
+
+  test("leave: the device was taken away, so it is told first, and every turn on it is cancelled, one that comes in meanwhile too", async () => {
+    const t = await following();
+    await t.turn("asking", { threadId: "thread-2" }, "awaiting");
+    await t.turn("waiting");
+    await t.turn("elsewhere", { deviceId: "desktop" }, "running");
+    t.mode.removed = true;
+    const setStatus = t.turns.setStatus.bind(t.turns);
+    let told: unknown[] | undefined;
+    t.turns.setStatus = async (...args) => {
+      if (!told) {
+        told = cancels(t.down).map((frame) => frame.turnId);
+        await t.turn("late", { threadId: "thread-3" }, "running");
+      }
+      return setStatus(...args);
+    };
+    expect(await t.relay.leave(target)).toBeTrue();
+    expect(told).toEqual(["turn-1", "asking"]);
+    expect(cancels(t.down).map((frame) => frame.turnId)).toEqual([
+      "turn-1",
+      "asking",
+      "late",
+    ]);
+    expect(
+      Object.fromEntries(t.turns.rows.map((row) => [row.turnId, row.status])),
+    ).toEqual({
+      "turn-1": "cancelled",
+      asking: "cancelled",
+      waiting: "cancelled",
+      late: "cancelled",
+      elsewhere: "running",
+    });
+    expect(t.started).toEqual([]);
+  });
+
+  test("leave: the device was taken away through another server, which ended its turns: the one it is at here is told all the same", async () => {
+    const t = await following();
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    await t.settle();
+    await t.turns.setStatus(target.tenantId, "turn-1", "cancelled");
+    t.mode.removed = true;
+    expect(await t.relay.leave(target)).toBeTrue();
+    expect(cancels(t.down).map((frame) => frame.turnId)).toEqual(["turn-1"]);
+  });
+
+  test("leave: one failed read is not the end of it, the computer is told all the same", async () => {
+    const t = await following();
+    t.mode.suspended = "unknown";
+    const left = t.relay.leave(target);
+    await Bun.sleep(50);
+    expect(cancels(t.down)).toEqual([]);
+    t.mode.suspended = "yes";
+    await left;
+    expect(cancels(t.down)).toHaveLength(1);
+  });
+
+  test.each([
+    ["the person still has their access (paired again)", "no"],
+    ["nobody can say whether the person was disabled", "unknown"],
+    ["the answer does not come", "never"],
+  ] as const)(
+    "leave: %s, so nothing is stopped and the connection is not kept open",
+    async (_name, suspended) => {
+      const t = await following();
+      t.mode.suspended = suspended;
+      const asked = Date.now();
+      await t.relay.leave(target);
+      expect(Date.now() - asked).toBeLessThan(3_000);
+      // An answer that comes later: another connection may be there by then.
+      t.mode.suspended = "yes";
+      await Bun.sleep(300);
+      expect(cancels(t.down)).toEqual([]);
+      expect(t.run).toEqual([]);
+      expect(t.statusOf("turn-1")).toBe("running");
+    },
+  );
+
+  test("stopTurn: a turn that ended by itself just before stays done, and its computer is told nothing", async () => {
+    const t = await following();
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    await t.settle();
+    expect(t.stop()).toBeTrue();
+    await Bun.sleep(5);
+    expect(t.statusOf("turn-1")).toBe("done");
+    expect(cancels(t.down)).toEqual([]);
+  });
+
   test("a job past its deadline fails the drain and the device's chain goes on", async () => {
     const t = orphans("none", 50);
     await t.running("turn-1");
@@ -1287,8 +1607,8 @@ describe("acp relay: turns nobody here follows", () => {
     // Once the database answers again, the replay is taken in.
     hang = false;
     const one = t.heard("turn-1");
-    t.relay.fromRunner(t.from(), update("turn-1", 1));
-    expect(await t.settle()).toBeTrue();
+    t.relay.fromRunner(t.from("conn-2"), update("turn-1", 1));
+    expect(await t.relay.drain(t.from("conn-2"))).toBeTrue();
     expect(seqs(one)).toEqual([1]);
   });
 
@@ -1315,6 +1635,144 @@ describe("acp relay: turns nobody here follows", () => {
     expect(seqs(t.runFrames)).toEqual([1, 2, 3, 4]);
     await Bun.sleep(5);
     expect(t.turns.rows[0]?.lastSeq).toBe(4);
+  });
+
+  test("a silent turn whose run made way is followed again once the conversation is free, and gets nothing twice", async () => {
+    const t = orphans("throws");
+    await t.running("turn-1");
+    const before: Frame[] = [];
+    const leave = t.relay.subscribe("turn-1", (frame) => before.push(frame), {
+      run: true,
+    });
+    for (const seq of [1, 2])
+      t.relay.fromRunner(t.from(), update("turn-1", seq));
+    expect(await t.settle()).toBeTrue();
+    leave();
+    const again = t.relay.followAgain(target, "turn-1");
+    // The later message still holds the conversation: tried again, and nothing is lost by it.
+    await Bun.sleep(150);
+    expect(t.adopted).toHaveLength(1);
+    expect(await t.settle()).toBeTrue();
+    t.mode.adopt = "run";
+    await again;
+    expect(t.adopted).toHaveLength(2);
+    // The line drops before its next word: what the run before had said is not said again.
+    for (const seq of [1, 2, 3])
+      t.relay.fromRunner(t.from("conn-2"), update("turn-1", seq));
+    expect(
+      await t.relay.drain({ ...target, connectionId: "conn-2" }),
+    ).toBeTrue();
+    expect(seqs(before)).toEqual([1, 2]);
+    expect(seqs(t.runFrames)).toEqual([3]);
+    // Followed already, or over: nothing more is started.
+    await t.relay.followAgain(target, "turn-1");
+    t.relay.fromRunner(t.from("conn-2"), end("turn-1"));
+    await t.relay.followAgain(target, "turn-1");
+    expect(t.adopted).toHaveLength(2);
+  });
+
+  test("a heartbeat finds a silent turn nobody follows; one just handed over, or ending, is left alone", async () => {
+    const t = orphans();
+    await t.running("turn-silent");
+    await t.running("turn-sent", "sent");
+    await t.running("turn-ending");
+    t.relay.fromRunner(
+      t.from(),
+      inventory([{ turnId: "turn-ending", state: "ended" }], {
+        truncated: true,
+      }),
+    );
+    await t.relay.resumeQueued(target);
+    expect(t.adopted.map((row) => row.turnId)).toEqual(["turn-silent"]);
+    // The run that has it now is the only one.
+    await t.relay.resumeQueued(target);
+    expect(t.adopted.map((row) => row.turnId)).toEqual(["turn-silent"]);
+  });
+
+  test("a turn that ends as its run makes way for a later message: whoever closes its card is told", async () => {
+    const t = orphans();
+    await t.running("turn-1");
+    const release = t.relay.subscribe("turn-1", () => undefined, { run: true });
+    const setStatus = t.turns.setStatus.bind(t.turns);
+    t.turns.setStatus = async (...args) => {
+      release();
+      return setStatus(...args);
+    };
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    expect(await t.settle()).toBeTrue();
+    expect(t.closed).toMatchObject([
+      { turnId: "turn-1", followed: false, status: "done" },
+    ]);
+  });
+
+  test("a frame that finds the conversation taken for a moment waits for it, and nothing is lost", async () => {
+    const t = orphans("throws");
+    await t.running("turn-1");
+    setTimeout(() => {
+      t.mode.adopt = "run";
+    }, 60);
+    for (const seq of [1, 2, 3])
+      t.relay.fromRunner(t.from(), update("turn-1", seq));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    expect(t.runFrames.map(({ seq }) => seq)).toEqual([1, 2, 3]);
+  });
+
+  test("after a frame that was not taken in, nothing of that turn is until the device is back and sends it again", async () => {
+    const t = orphans("throws");
+    await t.running("turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    expect(await t.relay.drain(t.from())).toBeFalse();
+    t.mode.adopt = "run";
+    await t.relay.followAgain(target, "turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 2));
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    await t.relay.drain(t.from());
+    expect(t.runFrames).toEqual([]);
+    expect(t.statusOf("turn-1")).toBe("running");
+
+    for (const frame of [
+      update("turn-1", 1),
+      update("turn-1", 2),
+      end("turn-1"),
+    ])
+      t.relay.fromRunner(t.from("conn-2"), frame);
+    expect(await t.relay.drain(t.from("conn-2"))).toBeTrue();
+    expect(t.runFrames.map(({ type, seq }) => seq ?? type)).toEqual([
+      1,
+      2,
+      "acp.turn.end",
+    ]);
+    expect(t.statusOf("turn-1")).toBe("done");
+  });
+
+  test("new terms to agree to hold back what is queued, not the run that follows what the computer is at", async () => {
+    configureConsentGate({
+      version: "acp-relay",
+      contentDigest: "",
+      due: async (id) => id === target.tenantId,
+    });
+    try {
+      const t = orphans();
+      await t.running("turn-silent");
+      await t.turn("turn-2", { threadId: "thread-2" });
+      expect(await t.relay.resumeQueued(target)).toBe(0);
+      expect(t.adopted.map((row) => row.turnId)).toEqual(["turn-silent"]);
+      expect(t.started).toEqual([]);
+    } finally {
+      configureConsentGate(undefined);
+    }
+  });
+
+  test("a heartbeat that cannot follow a turn yet starts what is queued all the same", async () => {
+    const t = orphans("throws");
+    await t.running("turn-1");
+    await t.turn("turn-2", { threadId: "thread-2" });
+    expect(await t.relay.resumeQueued(target)).toBe(1);
+    expect(t.started.map((row) => row.turnId)).toEqual(["turn-2"]);
+    t.mode.adopt = "run";
+    await t.relay.resumeQueued(target);
+    expect(t.adopted.at(-1)?.turnId).toBe("turn-1");
+    expect(t.statusOf("turn-1")).toBe("running");
   });
 
   test("a claim that lands after its job was given up on is put back, and the turn starts later", async () => {
@@ -1363,15 +1821,16 @@ describe("acp relay: turns nobody here follows", () => {
     t.relay.fromRunner(t.from(), update("turn-1", 1));
     t.relay.fromRunner(t.from(), update("turn-1", 2));
     expect(await t.settle()).toBeFalse();
-    expect(seqs(frames)).toEqual([2]);
+    // The second waits too: taken in now, the first would pass for a repeat when it comes again.
+    expect(seqs(frames)).toEqual([]);
     // The stuck write finishes: nothing of the given-up job happens.
     release();
     await Bun.sleep(20);
-    expect(seqs(frames)).toEqual([2]);
-    t.relay.fromRunner(t.from(), update("turn-1", 2));
-    t.relay.fromRunner(t.from(), update("turn-1", 3));
-    expect(await t.settle()).toBeTrue();
-    expect(seqs(frames)).toEqual([2, 3]);
+    expect(seqs(frames)).toEqual([]);
+    for (const seq of [1, 2, 3])
+      t.relay.fromRunner(t.from("conn-2"), update("turn-1", seq));
+    expect(await t.relay.drain(t.from("conn-2"))).toBeTrue();
+    expect(seqs(frames)).toEqual([1, 2, 3]);
   });
 
   test("an adoption past its job's deadline is not started again by the next frame", async () => {

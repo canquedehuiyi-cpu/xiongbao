@@ -229,8 +229,17 @@ export async function runnerMessage(
     }
     return;
   }
-  if (!(await store.isCurrent(ws.data.runner).catch(() => false))) {
-    if (ws.data.connection) channel.detach(ws.data.connection);
+  // Undefined: it could not be asked. Closed as well, but nothing is stopped for it.
+  const current = await store.isCurrent(ws.data.runner).catch(() => undefined);
+  if (!current) {
+    const { connection, runner } = ws.data;
+    const { tenantId, deviceId } = runner;
+    await channel.turnAway(
+      { tenantId, deviceId },
+      connection,
+      current === false ? false : undefined,
+    );
+    if (connection) channel.detach(connection);
     ws.close?.(1008, "Device access was revoked.");
     return;
   }

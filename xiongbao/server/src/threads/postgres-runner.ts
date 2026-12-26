@@ -101,6 +101,7 @@ import {
   ownAlsoEnds,
   QUEUED_CUT_REASON,
 } from "../xiongbao-account/sign-in";
+import { dropSoFar, makeWayFor, soFarOf, workGoesOn } from "./making-way";
 import { isModelFree } from "./model-free";
 import {
   FLUSH_EVERY_EVENTS,
@@ -1070,7 +1071,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
   protected continuationStream(
     request: AgentRunnerRunRequest,
   ): Observable<BaseEvent> {
-    return super.run(asStoreOwner(request, currentTenant()));
+    return makeWayFor(() => super.run(asStoreOwner(request, currentTenant())));
   }
 
   /** Whether a card is filed under `runRef` for `tenant`; a failed read answers yes (no extra charge). */
@@ -1836,6 +1837,14 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        * which is skipped (one end per round; a second `runEnded` would write nothing anyway).
        */
       const rounds = endTurn(runId);
+      /*
+       * A later message took its place and its work goes on (`making-way.ts`): the run that follows the
+       * work ends the round and the card. Asked again below, once whoever stopped it is through: a page's
+       * run is let go of before its agent is told.
+       */
+      if (workGoesOn(runId)) return;
+      const before = soFarOf(tenant, cardRef);
+      dropSoFar(tenant, cardRef);
       const otherRounds = async (done?: string | null) => {
         for (const round of rounds)
           if (round.taskId !== done)
@@ -1848,6 +1857,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
          * through `active_run_ref` -- which `runEnded` then clears.
          */
         void (async () => {
+          await Promise.resolve();
+          if (workGoesOn(runId)) return;
           // A close that fails is logged and the round still ends: `runEnded` must always run.
           try {
             // biome-ignore lint/style/noNonNullAssertion: a followed card is only looked up with a board
@@ -1878,10 +1889,12 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const earlier = new Set(
         request.input.messages.map((message) => message.id),
       );
+      /** With what the work had said and done before a later message came in (`making-way.ts`). */
+      const soFar = [...(before?.events ?? []), ...events];
       const produced = () => {
         // Read inside the stream's `complete`: a throw here would skip the transcript's write below.
         try {
-          return deliverableFromEvents(events, earlier);
+          return deliverableFromEvents(soFar, earlier);
         } catch (error) {
           console.error("task deliverable unreadable", error);
           return undefined;
@@ -1897,9 +1910,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        */
       const waiting = endedWaiting(events);
       const unanswered =
-        !deliverableRef && carried?.undone === true && !personCame(events);
+        !deliverableRef && carried?.undone === true && !personCame(soFar);
       const nothingToShow =
-        unanswered || (!deliverableRef && saidNothing(events, earlier));
+        unanswered || (!deliverableRef && saidNothing(soFar, earlier));
       const atComputer = waiting !== undefined && waitsAtComputer(waiting);
       const crewRunId = carried?.crewRunId;
       // What a crew's step that stays parked says of who comes back to it, or of what was done without them.
@@ -1913,6 +1926,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           : undefined;
       void card
         .then(async () => {
+          if (workGoesOn(runId)) return;
           /*
            * Its person's account was disabled while it ran: void with the rest of what they had asked
            * for, unless it had said all it had to say before that.
@@ -1928,7 +1942,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             waiting !== undefined ||
             (nothingToShow &&
               !(await runAsTenant(tenant, () =>
-                mayHaveActed(this.database, events),
+                mayHaveActed(this.database, soFar),
               ).catch(() => true)));
           // Before the card: whoever hears that it closed finds the step saying so. The card closes either way.
           if (crewRunId && note && !failed && !voided)
@@ -2052,7 +2066,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       // Running from here, as the store counts it; `finally` covers a `run` that throws instead.
       let started: Observable<BaseEvent>;
       try {
-        started = super.run(asStoreOwner(request, tenant));
+        started = makeWayFor(() => super.run(asStoreOwner(request, tenant)));
       } finally {
         entered();
       }

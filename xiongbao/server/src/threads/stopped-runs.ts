@@ -90,6 +90,8 @@ type Running = {
   handedIn?: LastWord;
   /** 跑在别处（{@link runsElsewhere}）。 */
   elsewhere?: true;
+  /** 自己计时（{@link timesItself}）。 */
+  timed?: true;
   /** 没说完就被停下了；`accessLost`：因为它的人不能再用了。 */
   stopped?: { accessLost: boolean };
 };
@@ -185,6 +187,14 @@ export function runsElsewhere(runId: string): void {
   const run = running.get(runId);
   if (run) run.elsewhere = true;
 }
+
+/** 这一轮做多久由它的员工自己计时，到时自己停：外部员工的一件活可能换几轮跟着，时间从交给电脑那一刻算。 */
+export function timesItself(runId: string): void {
+  const run = running.get(runId);
+  if (run) run.timed = true;
+}
+export const isTimedByItself = (runId: string): boolean =>
+  running.get(runId)?.timed === true;
 
 /** 不是从这边停的，它自己那头没说完就停了：外部员工在电脑上被取消，或者电脑关了机。 */
 export function stoppedOnItsOwn(runId: string): void {
