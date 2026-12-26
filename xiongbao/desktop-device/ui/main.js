@@ -22,7 +22,7 @@ import {
   removeFolder,
   WRITE_WARNING,
 } from "./folders.js";
-import { createLook } from "./look.js";
+import { createLook, createSaying } from "./look.js";
 import {
   codeTaken,
   describeState,
@@ -46,6 +46,7 @@ const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
 /** For the folders and apps, which are the connected account's. */
 const shared = createLook(invoke, readLists);
+const saying = createSaying(say);
 /** The lists could not be read. They are read again once the runner settled one way or the other, a few times at most. */
 let unread = false;
 let readsLeft = 0;
@@ -448,14 +449,10 @@ function readShared() {
   scansInFlight = 0;
   for (const id of ["folder-list", "app-list", "discover-list"])
     $(id).replaceChildren();
-  for (const id of [
-    "folder-empty",
-    "folder-error",
-    "app-empty",
-    "app-error",
-    "app-status",
-  ])
+  for (const id of ["folder-empty", "app-empty", "app-status"])
     $(id).textContent = "";
+  for (const id of ["folder-error", "app-error", "discover-status"])
+    saying.forget(id);
   sayHeld("folder-held", "");
   sayHeld("app-held", "");
   $("folder-form").reset();
@@ -479,6 +476,7 @@ function readLists() {
 /** The folder list, drawn from what the runner printed. Text only: a path is never markup. */
 function renderFolders({ roots, held }) {
   const described = describeFolders(roots);
+  saying.say("folder-error", "read", "");
   sayHeld("folder-held", describeHeldFolders(held));
   const list = $("folder-list");
   list.replaceChildren(
@@ -501,8 +499,8 @@ function renderFolders({ roots, held }) {
       remove.setAttribute("aria-label", item.remove);
       remove.addEventListener("click", async () => {
         const result = await removeFolder(item.ref, shared.change);
-        if ("error" in result) $("folder-error").textContent = result.error;
-        else renderFolders(result);
+        saying.say("folder-error", "change", result.error ?? "");
+        if (!("error" in result)) renderFolders(result);
       });
       row.append(label, remove);
       return row;
@@ -513,11 +511,10 @@ function renderFolders({ roots, held }) {
 
 async function refreshFolders() {
   try {
-    renderFolders(await shared.ask("list_roots"));
-    $("folder-error").textContent = "";
+    renderFolders(await shared.read("list_roots"));
   } catch (error) {
     unread = true;
-    $("folder-error").textContent = String(error);
+    saying.say("folder-error", "read", String(error));
   }
 }
 
@@ -531,7 +528,7 @@ $("folder-write").addEventListener("change", renderWriteWarning);
 
 $("folder-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  $("folder-error").textContent = "";
+  saying.say("folder-error", "change", "");
   const result = await addFolder(
     {
       name: $("folder-name").value,
@@ -541,7 +538,7 @@ $("folder-form").addEventListener("submit", async (event) => {
     shared.change,
   );
   if ("error" in result) {
-    $("folder-error").textContent = result.error;
+    saying.say("folder-error", "change", result.error);
     return;
   }
   $("folder-name").value = "";
@@ -564,6 +561,7 @@ window.showFolders = async () => {
 /** The app list, drawn from what the runner printed (env values already masked). Text only. */
 function renderApps({ apps, held }) {
   const described = describeApps(apps);
+  saying.say("app-error", "read", "");
   sayHeld("app-held", describeHeldApps(held));
   $("app-list").replaceChildren(
     ...described.items.map((item) => {
@@ -623,11 +621,10 @@ function renderApps({ apps, held }) {
 
 async function refreshApps() {
   try {
-    renderApps(await shared.ask("list_apps"));
-    $("app-error").textContent = "";
+    renderApps(await shared.read("list_apps"));
   } catch (error) {
     unread = true;
-    $("app-error").textContent = String(error);
+    saying.say("app-error", "read", String(error));
   }
 }
 
@@ -662,14 +659,19 @@ function renderDiscovered(reply) {
       }
       box.addEventListener("change", async () => {
         box.disabled = true;
-        $("discover-status").textContent = box.checked
-          ? "正在启用并测试，请稍候…"
-          : "";
+        saying.say(
+          "discover-status",
+          "change",
+          box.checked ? "正在启用并测试，请稍候…" : "",
+        );
         const result = await toggleCandidate(item, box.checked, shared.change);
-        $("discover-status").textContent =
-          "error" in result ? result.error : result.message;
+        saying.say(
+          "discover-status",
+          "change",
+          "error" in result ? result.error : result.message,
+        );
         // What the runner now says is the truth: redraw both lists from it.
-        await refreshDiscovered("keep-status");
+        await refreshDiscovered();
         await refreshApps();
       });
       row.append(box, text);
@@ -682,28 +684,33 @@ function renderDiscovered(reply) {
 let lastDiscovered;
 let scanSeq = 0;
 let scansInFlight = 0;
-async function refreshDiscovered(keepStatus) {
-  if (!keepStatus) $("discover-status").textContent = "";
+async function refreshDiscovered() {
   const mine = ++scanSeq;
   scansInFlight += 1;
   $("discover-refresh").disabled = true;
   try {
-    const reply = await shared.ask("discover_apps");
+    const reply = await shared.read("discover_apps");
     // A newer scan has been started since: its answer is the one to show.
     if (mine === scanSeq) {
       lastDiscovered = reply;
       renderDiscovered(reply);
+      saying.say("discover-status", "read", "");
     }
   } catch (error) {
-    $("discover-status").textContent = String(error);
-    // Redraw from the last good answer so no switch stays greyed out.
-    if (mine === scanSeq) renderDiscovered(lastDiscovered);
+    if (mine === scanSeq) {
+      saying.say("discover-status", "read", String(error));
+      // Redraw from the last good answer so no switch stays greyed out.
+      renderDiscovered(lastDiscovered);
+    }
   } finally {
     scansInFlight -= 1;
     if (scansInFlight === 0) $("discover-refresh").disabled = false;
   }
 }
-$("discover-refresh").addEventListener("click", () => refreshDiscovered());
+$("discover-refresh").addEventListener("click", () => {
+  saying.forget("discover-status");
+  void refreshDiscovered();
+});
 // --- end app discovery ---
 
 function renderAppKind() {
@@ -715,7 +722,7 @@ $("app-kind").addEventListener("change", renderAppKind);
 
 $("app-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  $("app-error").textContent = "";
+  saying.say("app-error", "change", "");
   const stdio = $("app-kind").value === "stdio";
   const result = await addApp(
     stdio
@@ -733,7 +740,7 @@ $("app-form").addEventListener("submit", async (event) => {
   // The keys are write-only: gone from the field whether or not the add worked.
   $("app-env").value = "";
   if ("error" in result) {
-    $("app-error").textContent = result.error;
+    saying.say("app-error", "change", result.error);
     return;
   }
   $("app-status").textContent = "";
