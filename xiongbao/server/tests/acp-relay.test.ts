@@ -678,9 +678,7 @@ describe("runner socket and acp frames", () => {
       const seen: string[] = [];
       await runnerMessage(
         { ...ws, close: () => seen.push("close") },
-        { ...store, isCurrent } as unknown as Parameters<
-          typeof runnerMessage
-        >[1],
+        { ...store, isCurrent },
         channel,
         JSON.stringify({ type: "heartbeat" }),
         undefined,
