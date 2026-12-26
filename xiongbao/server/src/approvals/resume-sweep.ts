@@ -26,6 +26,7 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { claimInLine, linesOf, putInLine } from "./lines";
@@ -717,6 +718,23 @@ export function createApprovalResumeTick(deps: {
           } catch (error) {
             const reason =
               error instanceof Error ? error.message : String(error);
+            /*
+             * Another turn has the conversation. What was allowed is done and its result saved; only the
+             * turn that carries on from it waits, uncounted. It leaves its computer's line, so that it
+             * holds up nobody else's work there; its turn may then run beside another conversation's.
+             */
+            if (conversationBusy(error)) {
+              await approvalQueue.release({
+                kind: item.kind,
+                key: item.key,
+                owner: approvalOwner,
+                delayMs: ASK_AGAIN_MS,
+                reason,
+                uncounted: true,
+                payload: { computer: null },
+              });
+              return;
+            }
             // The queue will not hand this item out again, so the conversation hears now or never.
             if (abandon && item.attempts >= DEFAULT_MAX_ATTEMPTS) {
               try {

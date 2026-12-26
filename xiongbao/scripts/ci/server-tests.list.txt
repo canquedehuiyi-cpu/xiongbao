@@ -355,6 +355,7 @@ tests/conversation-rename.integration.test.ts
 tests/conversation-sidebar-schema.integration.test.ts
 tests/conversation-sidebar.integration.test.ts
 tests/conversation-title.integration.test.ts
+tests/conversation-turns.integration.test.ts
 tests/copilot-forwarded-headers.test.ts
 tests/copilot-runtime-frames.integration.test.ts
 tests/copilot.test.ts
@@ -606,6 +607,7 @@ tests/next-steps.test.ts
 tests/oauth-refresh-redirect.test.ts
 tests/offboarding-retirement.integration.test.ts
 tests/onboarding-routes.test.ts
+tests/one-at-a-time.test.ts
 tests/openai-compatible-endpoint.test.ts
 tests/org-group-channel-isolation.integration.test.ts
 tests/organization-auth.test.ts

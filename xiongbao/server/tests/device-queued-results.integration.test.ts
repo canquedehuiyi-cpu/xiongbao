@@ -24,7 +24,10 @@ import {
   queuedResultText,
 } from "../src/devices/queued-results";
 import { runAsTenant } from "../src/tenant/context";
-import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import {
+  PostgresAgentRunner,
+  whenRunPersisted,
+} from "../src/threads/postgres-runner";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -477,4 +480,31 @@ test("a conversation that is mid-run is not interrupted: the result waits and is
   await settle(100);
   expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(1);
   expect((await noticeOf(target))[0]?.notice?.state).toBe("posted");
+});
+
+test("a turn that starts just as a result is told is not stopped for it: the result is told after it", async () => {
+  const asked = await conversation("slips-in");
+  const post = createThreadResultPoster({ database, runner });
+  // Held as anything else the server starts holds it: taken after the poster looked, or before.
+  const held = await runAsTenant(asked.tenant, () =>
+    runner.hold({
+      threadId: asked.threadId,
+      runId: `${asked.threadId}-other`,
+      agentId: asked.botId,
+    }),
+  );
+  const input = {
+    tenantId: asked.tenant,
+    origin: { botId: asked.botId, threadId: asked.threadId },
+    text: "之前排队的命令已经执行。",
+    runId: `${asked.threadId}-told`,
+  } as unknown as Parameters<typeof post>[0];
+  expect(await post(input)).toBe("busy");
+  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toEqual([]);
+  await runAsTenant(asked.tenant, () => held.release());
+  expect(await post(input)).toBe("posted");
+  await whenRunPersisted(input.runId);
+  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(
+    1,
+  );
 });

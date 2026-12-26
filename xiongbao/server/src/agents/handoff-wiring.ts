@@ -18,6 +18,7 @@ import {
 } from "../db/schema";
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
+import { type HoldConversation, heldLock } from "../threads/one-at-a-time";
 import { repeatAfterEach } from "../work/loop";
 import {
   createWorkQueue,
@@ -118,6 +119,8 @@ export async function startHandoffDelivery(deps: {
   quota?: QuotaService;
   /** F03：员工有没有模型可调，见 `createHandoffDelivery` 的同名选项。 */
   modelNotConnected?: (agentId: string) => Promise<Error | null>;
+  /** Take the conversation a hop runs in (`threads/one-at-a-time.ts`). */
+  hold?: HoldConversation;
   startup?: Pick<StartupScope, "acquire" | "acquireSync">;
 }): Promise<WorkOfferedListener> {
   const {
@@ -173,7 +176,10 @@ export async function startHandoffDelivery(deps: {
         });
       },
       history: copilotRuntime.history,
-      lock: copilotRuntime.threadLock,
+      // The conversation is held for the hop: an answer going home waits for what runs there.
+      lock: deps.hold
+        ? heldLock(copilotRuntime.threadLock, deps.hold)
+        : copilotRuntime.threadLock,
       /*
        * A scratch thread of the addressed Bot's own, one per hop.
        *

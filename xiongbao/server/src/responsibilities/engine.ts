@@ -50,15 +50,18 @@ export type ResponsibilityDispatchReport = {
  * FOUND LIVE: "Create a goal … then run it now" in one message started the goal's run while the Bot
  * was still answering in that conversation. Intelligence refused the run's lock with 409
  * `THREAD_LOCK_FAILED`, marked retryable, and the run was recorded as failed with the platform's
- * response body as its reason. The defaults wait about nine minutes in all: far longer than a
- * Bot's answer, and short enough that a goal stuck behind something else says so the same day.
+ * response body as its reason. The defaults wait about two hours in all, as everything else that waits
+ * for a conversation does (`WAIT_AT_MOST_MS`, threads/one-at-a-time.ts): several of the longest turns.
  */
 export type BusyRetry = { firstMs: number; maxMs: number; tries: number };
 export const BUSY_RETRY: BusyRetry = {
   firstMs: 5_000,
   maxMs: 60_000,
-  tries: 12,
+  tries: 123,
 };
+
+/** What a waiting item counts its tries under, by why it waits. Any of them: its card is open. */
+const WAITED = ["busyRetries", "offlineRetries", "failedRetries"];
 
 /**
  * How a run that failed for a reason that passes is tried again: after `firstMs`, doubling, never
@@ -205,10 +208,35 @@ export function createResponsibilityEngine(options: {
           }))
         )
           throw new Error("Responsibility work lease expired before dispatch.");
+        /*
+         * Put back to wait before, with the card of its first try open: in the month's count already, and
+         * nobody else's to close when the run is called off meanwhile.
+         */
+        const cardOpen = WAITED.some((key) => item.payload[key] !== undefined);
+        const closeEarlier = async () => {
+          if (!cardOpen || !board) return;
+          await board
+            .finished({
+              tenantId: item.tenantId,
+              runRef: runId,
+              failed: true,
+              onlyUnsettled: true,
+            })
+            .catch((error) =>
+              console.error(
+                JSON.stringify({
+                  type: "responsibility-board-close-failed",
+                  runId,
+                  reason: errorText(error),
+                }),
+              ),
+            );
+        };
         const context = await store.beginRun(runId, {
           recovered: item.attempts > 1,
         });
         if (!context) {
+          await closeEarlier();
           await finish(item.key);
           report.skipped.push(runId);
           continue;
@@ -219,6 +247,7 @@ export function createResponsibilityEngine(options: {
             status: "skipped",
             error: BOT_PAUSED_REASON,
           });
+          await closeEarlier();
           await finish(item.key);
           report.skipped.push(runId);
           continue;
@@ -234,6 +263,7 @@ export function createResponsibilityEngine(options: {
             status: "skipped",
             error: "access to this workspace has been revoked",
           });
+          await closeEarlier();
           await finish(item.key);
           report.skipped.push(runId);
           continue;
@@ -244,6 +274,7 @@ export function createResponsibilityEngine(options: {
             status: "skipped",
             error: WORK_CUT_REASON,
           });
+          await closeEarlier();
           await finish(item.key);
           report.skipped.push(runId);
           continue;
@@ -254,7 +285,8 @@ export function createResponsibilityEngine(options: {
          * not a broken integration; the lease is handed back like every other skip here.
          */
         try {
-          await quota?.assertCapacity(context.ownerUserId, "tasksPerMonth");
+          if (!cardOpen)
+            await quota?.assertCapacity(context.ownerUserId, "tasksPerMonth");
         } catch (error) {
           if (!(error instanceof QuotaExceeded)) throw error;
           await store.settleRun(runId, {
@@ -477,6 +509,7 @@ export function createResponsibilityEngine(options: {
               );
             } else if (!(await store.requeueRun(runId))) {
               report.skipped.push(runId);
+              await closeCard(true);
             } else {
               released = await queue.release({
                 kind: RESPONSIBILITY_RUN_KIND,

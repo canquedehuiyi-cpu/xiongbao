@@ -61,6 +61,11 @@ export function createWaitResumer(deps: {
     text: string;
     messageId: string;
   }): Promise<void>;
+  /**
+   * What to say in the conversation about a turn that could not be carried on, when nobody is left who
+   * would hear of the failure. Absent, or answering nothing, the failure goes to whoever asked.
+   */
+  failedUnheard?(error: unknown): string | undefined;
 }) {
   return async (answer: WaitAnswer) => {
     const [waitingRun] = await deps.database
@@ -85,6 +90,7 @@ export function createWaitResumer(deps: {
     const messageId = answer.messageId(snapshot);
     let outcome: { replyText?: string } = {};
     let stoppedAgain: string | undefined;
+    let gaveUp: string | undefined;
     try {
       outcome = await deps.continueTurn({
         ownerUserId: answer.ownerUserId,
@@ -95,8 +101,11 @@ export function createWaitResumer(deps: {
         waitKey: answer.id,
       });
     } catch (error) {
-      if (!(error instanceof HeadlessToolSuspension)) throw error;
-      stoppedAgain = error.message;
+      if (error instanceof HeadlessToolSuspension) stoppedAgain = error.message;
+      else {
+        gaveUp = deps.failedUnheard?.(error);
+        if (!gaveUp) throw error;
+      }
     }
     const channelId = await channelFor(
       deps.database,
@@ -120,13 +129,21 @@ export function createWaitResumer(deps: {
         text: stoppedAgain,
         messageId: `${messageId}:waiting`,
       });
+    if (channelId && gaveUp)
+      await deps.recordReply({
+        ownerUserId: answer.ownerUserId,
+        channelId,
+        botId: answer.botId,
+        text: gaveUp,
+        messageId: `${messageId}:failed`,
+      });
     // A routine firing that was waiting on this is finished now, as after an approval.
     await deps.database
       .update(routineRuns)
       .set({
-        status: "succeeded",
+        status: gaveUp ? "failed" : "succeeded",
         finishedAt: new Date(),
-        error: null,
+        error: gaveUp ?? null,
         waiting: null,
       })
       .where(

@@ -222,7 +222,7 @@ export function createHandoffDelivery(options: {
   } = options;
 
   return {
-    async deliver({ work, message, shown, assertion }) {
+    async deliver({ work, message, shown, assertion, runId: asRun }) {
       /*
        * Admitted before anything else, as every headless turn is: refused if the person paused the
        * Bot while this hop waited, or if "Use Bots" or the model allowlist refuse it, before the Bot
@@ -404,7 +404,10 @@ export function createHandoffDelivery(options: {
          * gateway will check every streamed event against, so using the local one would be claiming to
          * be a run that does not exist.
          */
-        const requested = { threadId: where.threadId, runId: newRunId() };
+        const requested = {
+          threadId: where.threadId,
+          runId: asRun ?? newRunId(),
+        };
         /*
          * Waited for, a little, when somebody else is running in it. An answer going home usually
          * lands while the Bot that asked is still finishing the sentence that said it had asked,
@@ -852,7 +855,7 @@ const LOCK_RENEW_EVERY_MS = 30_000;
  * next; a conversation busy for longer than this is a person's own run, and the queue's retry is
  * the right wait for that.
  */
-const BUSY_WAIT_MS = 30_000;
+const BUSY_WAIT_MS = 5_000;
 /** The first look again, doubled each time up to the second figure. */
 const BUSY_RETRY_FIRST_MS = 250;
 const BUSY_RETRY_MAX_MS = 2_000;
