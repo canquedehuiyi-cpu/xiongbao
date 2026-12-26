@@ -17,7 +17,7 @@ import { createSignInResumer } from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createPasswordStore } from "../src/passwords/store";
 import { runAsTenant } from "../src/tenant/context";
-import { currentSignIn, withWorkSignIn } from "../src/tenant/sign-in-frame";
+import { withWorkSignIn } from "../src/tenant/sign-in-frame";
 import {
   type HoldConversation,
   oneAtATime,
@@ -54,8 +54,6 @@ let botId = "";
 let place: Workplace;
 let said: string[] = [];
 let refusal: string | undefined;
-/** 接着做的那一轮算哪种登录的。 */
-let signedInWith: string[] = [];
 
 beforeAll(async () => {
   await asAlice(() =>
@@ -79,7 +77,6 @@ beforeEach(() => {
   place = { told: [], said: [], doneAfterMs: 10 };
   said = [];
   refusal = undefined;
-  signedInWith = [];
 });
 
 afterAll(async () => {
@@ -131,7 +128,6 @@ function server(
           faults.resumeResponsibility ?? (async () => undefined),
         continueTurn: async (input) => {
           faults.before?.();
-          signedInWith.push(await currentSignIn(input.ownerUserId));
           return oneAtATime(
             holdIt,
             here.runTurn,
