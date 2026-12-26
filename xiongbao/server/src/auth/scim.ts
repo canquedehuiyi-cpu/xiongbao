@@ -34,6 +34,7 @@ import {
   users,
 } from "../db/schema";
 import { asPlatform, assertPersonTenant, runAsTenant } from "../tenant/context";
+import { SCIM_REVOKED_BY_PREFIX, STOPPED_WITH_ANOTHER } from "./deny-list";
 import type { DirectoryClaims } from "./directory-claims";
 import {
   createDirectoryTakeover,
@@ -42,7 +43,7 @@ import {
 } from "./directory-takeover";
 import { roleForEmail } from "./roles";
 
-export const SCIM_REVOKED_BY_PREFIX = "scim:";
+export { SCIM_REVOKED_BY_PREFIX };
 
 export function scimStatus(env: Record<string, string | undefined>) {
   const configured = Boolean(env.SCIM_BEARER_TOKEN?.trim());
@@ -85,12 +86,20 @@ async function personOf(database: Database, userId: string) {
 export async function reconcileDirectoryState(
   deps: ScimDeps,
   state: { userId: string; active: boolean },
-  /** What the directory has on file for them, to tell whether they are whom it stopped. */
-  onFile?: DirectoryEntry,
-  /** What stops the rest of theirs. */
-  controls: () =>
-    | ReturnType<typeof enterpriseControls>
-    | ReturnType<typeof installedControls> = enterpriseControls,
+  {
+    onFile,
+    controls = enterpriseControls,
+    revokedBy = `${SCIM_REVOKED_BY_PREFIX}directory`,
+  }: {
+    /** What the directory has on file for them, to tell whether they are whom it stopped. */
+    onFile?: DirectoryEntry | undefined;
+    /** What stops the rest of theirs. */
+    controls?: () =>
+      | ReturnType<typeof enterpriseControls>
+      | ReturnType<typeof installedControls>;
+    /** Written down as who stopped them. */
+    revokedBy?: string;
+  } = {},
 ): Promise<void> {
   const person = await personOf(deps.database, state.userId);
   if (!person) return;
@@ -109,7 +118,7 @@ export async function reconcileDirectoryState(
   if (!state.active) {
     const inserted = await deps.database
       .insert(revokedAccess)
-      .values({ email: normalized, revokedBy: by })
+      .values({ email: normalized, revokedBy })
       .onConflictDoNothing()
       .returning({ email: revokedAccess.email });
     setTimeout(() => {
@@ -195,19 +204,18 @@ function catchUp(
             and(eq(scimUsers.connectionId, connectionId), scimUsers.active),
           );
         for (const { userId } of passedOn) {
-          const entry = await takeover.entryOf(userId, adapter);
+          const onFile = await takeover.entryOf(userId, adapter);
           try {
             await reconcileDirectoryState(
               deps,
               { userId, active: true },
-              entry,
+              { onFile },
             );
           } catch {
             await reconcileDirectoryState(
               deps,
               { userId, active: false },
-              undefined,
-              installedControls,
+              { controls: installedControls },
             );
             await database.delete(sessions).where(eq(sessions.userId, userId));
             await database
@@ -275,11 +283,9 @@ export function scimOptions(
     identity: {
       resolveUser: takeover.resolveUser,
       reconcileUser: async (state, { database }) => {
-        await reconcileDirectoryState(
-          deps,
-          state,
-          await takeover.entryOf(state.userId, database),
-        );
+        await reconcileDirectoryState(deps, state, {
+          onFile: await takeover.entryOf(state.userId, database),
+        });
         const { active } = state;
         // Whoever the directory means is stopped, whatever a sign-in set up wrongly does to the rest.
         const others = await takeover
@@ -295,7 +301,11 @@ export function scimOptions(
           });
         for (const userId of others) {
           // Their sign-in with this very id is what found them, so there is nobody to ask.
-          await reconcileDirectoryState(deps, { userId, active });
+          await reconcileDirectoryState(
+            deps,
+            { userId, active },
+            { revokedBy: STOPPED_WITH_ANOTHER },
+          );
           // The plugin ends the sessions of the person it is about, and knows of no other.
           if (!active)
             await database.deleteMany({

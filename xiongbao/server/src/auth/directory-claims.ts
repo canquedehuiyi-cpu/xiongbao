@@ -47,7 +47,9 @@ import {
   users,
   xiongbaoAccountLinks,
 } from "../db/schema";
+import { sqlState } from "../identity/audit-failure";
 import { ACCOUNT_REVOKER } from "../platform/store";
+import { SCIM_REVOKED_BY_PREFIX } from "./deny-list";
 import {
   asDeployment,
   evict,
@@ -56,7 +58,6 @@ import {
   PERSONAL_PROVIDERS,
 } from "./directory-eviction";
 import { directoryIdOf } from "./directory-sign-in";
-import { SCIM_REVOKED_BY_PREFIX } from "./scim";
 
 /** How long a "same" waits for the directory to ask again. Entra asks within the hour, Okta when told to. */
 const SAME_FOR_MS = 7 * 24 * 3_600_000;
@@ -69,6 +70,10 @@ const LISTED_FOR_MS = 30 * 24 * 3_600_000;
 
 /** How long the directory has for taking an account over before the answer can be changed again. */
 const ACTING_FOR_MS = 60_000;
+
+/** How long an administrator's answer waits for a row that something else has hold of. */
+const WAITS_FOR = "3s";
+const LOCK_NOT_AVAILABLE = "55P03";
 
 /** For how long after putting somebody out nobody can sign in: longer than a sign-in or the answer takes. */
 const PUTTING_OUT_MS = 5_000;
@@ -244,7 +249,8 @@ export type DirectoryClaimAnswer = {
  * `gone`: taken over meanwhile, or never there. `stale`: not what the administrator was looking at.
  * `own`: nobody says of their own account that it is somebody else's. `settled`: somebody has answered,
  * and that has to be taken back first. `acting`: the directory is taking the account over at this moment.
- * `unauthorized`: they were removed, or are no administrator any more, while they were asking.
+ * `unauthorized`: they were removed, or are no administrator any more, while they were asking. `busy`:
+ * something else has had hold of what this has to change for longer than it waits.
  */
 export type DirectoryClaimRefusal =
   | "unauthorized"
@@ -254,7 +260,8 @@ export type DirectoryClaimRefusal =
   | "own"
   | "settled"
   | "acting"
-  | "undecided";
+  | "undecided"
+  | "busy";
 
 export function createDirectoryClaims(
   database: Database,
@@ -780,6 +787,9 @@ export function createDirectoryClaims(
     by: string,
   ): Promise<DirectoryClaim | DirectoryClaimRefusal> {
     await transaction.execute(
+      sql`select set_config('lock_timeout', ${WAITS_FOR}, true)`,
+    );
+    await transaction.execute(
       sql`select pg_advisory_xact_lock(hashtextextended(${`directory-answers:${by}`}, 0))`,
     );
     const [administrator] = await transaction
@@ -801,6 +811,21 @@ export function createDirectoryClaims(
     return claim.version === version ? claim : "stale";
   }
 
+  /**
+   * What an administrator does here, in one transaction with its line on the trail.
+   *
+   * It does not wait for ever. The directory's request holds the person's row on one connection and puts
+   * them out on another, which waits for the administrator's answer (0021). Were that answer waiting for
+   * the row, neither would end, and PostgreSQL sees no circle in it.
+   */
+  const settling = <T extends string>(
+    work: Parameters<typeof commitWithAudit<DirectoryClaimRefusal | T>>[1],
+  ): Promise<DirectoryClaimRefusal | T> =>
+    commitWithAudit(database, work).catch((error) => {
+      if (sqlState(error) === LOCK_NOT_AVAILABLE) return "busy";
+      throw error;
+    });
+
   /** The accounts that are not theirs, with this one among them or no longer. */
   const notTheirsWith = (userId: string) =>
     sql`array_append(array_remove(${directoryClaims.notTheirs}, ${userId}), ${userId})`;
@@ -821,11 +846,10 @@ export function createDirectoryClaims(
     },
   });
 
-  /** An administrator's answer, in one transaction with its line on the trail. */
   async function answer(
     given: DirectoryClaimAnswer,
   ): Promise<DirectoryClaimRefusal | "answered"> {
-    return commitWithAudit(database, async (audit, transaction) => {
+    return settling(async (audit, transaction) => {
       const claim = await hold(transaction, given, given.by);
       if (typeof claim === "string") return claim;
       if (claim.decision && !claim.decision.lapsed) return "settled";
@@ -881,7 +905,7 @@ export function createDirectoryClaims(
     seen: { id: string; version: string },
     by: string,
   ): Promise<DirectoryClaimRefusal | "reopened"> {
-    return commitWithAudit(database, async (audit, transaction) => {
+    return settling(async (audit, transaction) => {
       const claim = await hold(transaction, seen, by);
       if (typeof claim === "string") return claim;
       if (!claim.decision) return "undecided";

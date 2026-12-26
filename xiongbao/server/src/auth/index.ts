@@ -473,6 +473,8 @@ export function createAuth(
         }),
       );
     }
+    // Arriving twice at once, the other of the two has just put their account on file.
+    if (await internalAdapter.findAccountByKey(key)) return;
     const refusal = await directory.refusal(arrival, adapter);
     if (!refusal) return;
     await refusals?.remember(refusal);

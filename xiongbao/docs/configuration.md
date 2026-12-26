@@ -783,11 +783,14 @@ addresses. These are left for an administrator:
   they were. Remove them here to end that.
 - If the directory gives that person another `externalId`, or the setting is changed, while they are
   deactivated, reactivating them restores only the directory's own person. Restore the other address here.
+- If a registered sign-in was removed and added again under another name, somebody who has not signed in
+  since is not found by it. Remove them here when they leave.
 - With Microsoft Entra registered by OIDC, a deactivation or reactivation finds the account they use only
   while its address is one the directory has for them. A deletion finds it by the id.
 
 Somebody who came back under a new id and signs in to one account with both is stopped by the directory
-when it has neither id active.
+when it has neither id active. Until then other systems are reached as the id that still is, never as the
+one it stopped.
 
 Where nothing shows that, the directory is answered with `409`, the account is left as it is, and
 `person.provision_refused` is on the audit trail (once a day for an address, because directories keep

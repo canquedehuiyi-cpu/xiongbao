@@ -1690,6 +1690,35 @@ describe("an answer is about what the administrator saw", () => {
       expect(await app.directoryTries(sent(who))).toMatchObject(refused);
     });
 
+  test("nor does it wait for ever for whom the directory has hold of, which waits for it in turn", async () => {
+    const { app } = await ways.okta();
+    const second = await colleague("admin");
+    const who = person("typed");
+    const userId = await app.signsUp(who.email);
+    await app.directoryTries(sent(who));
+    const claim = await claimOf(who);
+    let answer: Awaited<ReturnType<typeof desk.decide>> | undefined;
+    // As a directory's request does: a person's row on one connection, the deny list on another.
+    await database.transaction(async (transaction) => {
+      await transaction
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.id, userId))
+        .for("update");
+      const answering = desk.decide(second, claim, "different");
+      const waits = sql`select 1 from pg_locks where not granted`;
+      while ((await database.execute(waits)).length === 0) await Bun.sleep(5);
+      await ban(`${second}@xiongbao.test`, admin);
+      answer = await answering;
+    });
+    expect(answer).toMatchObject({
+      status: 409,
+      body: { error: expect.stringContaining("稍后再试") },
+    });
+    expect((await claimOf(who)).decision).toBeNull();
+    await settle(who, "different");
+  });
+
   test("which the database is not told of when their new address was on the deny list already", async () => {
     const { app } = await ways.okta();
     const second = await colleague("admin");

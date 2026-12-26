@@ -43,6 +43,10 @@ const REFUSALS: Record<
     error: "公司目录正在接管这个账号，现在不能改结论。请过一分钟再来看。",
   },
   undecided: { status: 409, error: "这个人还没有核实结论，不用撤回。" },
+  busy: {
+    status: 409,
+    error: "这个账号正在被别的操作改动，这次没有改动。请稍后再试。",
+  },
 };
 
 /** A row id. Anything else is not one, and would only make the database complain. */
