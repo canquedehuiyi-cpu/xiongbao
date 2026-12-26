@@ -19,7 +19,11 @@
  * literally in `tests/automation-sweep.integration.test.ts`.
  */
 import { TURN_LIMITS } from "@xiongbao/toolkit/limits";
-import { assertPersonTenant, runAsTenant } from "../tenant/context";
+import {
+  assertPersonTenant,
+  runAsTenant,
+  runWaitingAsTenant,
+} from "../tenant/context";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import type { AutomationFiring, AutomationStore } from "./store";
 import type { AutomationTargetKind } from "./types";
@@ -359,6 +363,8 @@ export async function dispatchClaimedAutomations(
         continue;
       }
 
+      // Due before the person's access was gone is not made up, however late the item was written.
+      const waitingSince = scheduledFor ?? item.createdAt;
       const begun = await runAsTenant(tenant, async () => {
         return await options.store.beginFiring({
           automationId,
@@ -384,7 +390,7 @@ export async function dispatchClaimedAutomations(
       const execute = options.executors[firing.automation.target.kind];
       // Never throws: whatever happens is written on the firing row, in the owner's frame.
       const carryOut = () =>
-        runAsTenant(tenant, async () => {
+        runWaitingAsTenant(tenant, waitingSince, async () => {
           try {
             if (!execute) {
               await options.store.finishFiring(

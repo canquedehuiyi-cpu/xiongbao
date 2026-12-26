@@ -732,6 +732,7 @@ import { returnMembersTeamBots } from "./team-bots/return-members-bots";
 import { createTeamBots } from "./team-bots/team-bots";
 import {
   accessHeldSince,
+  accessLost,
   isAccessRevoked,
   unpairComputers,
 } from "./tenant/access";
@@ -943,7 +944,7 @@ await startupLifecycle.run(async (startup) => {
   await startup.step(() => roleWriterLifecycle.start());
   configureBotLifecycle({
     database,
-    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
+    accessRevokedOf: (userId, since) => accessLost(database, userId, since),
   });
   await startup.step(() => initializeDevActorUser(database, config.singleUser));
   // After the user row: its admin role in `user_roles`, which RLS and the admin capability read.
@@ -4158,7 +4159,8 @@ await startupLifecycle.run(async (startup) => {
     deviceIdOf: deviceIdForBot,
     // Spec J5: a ban freezes the queue. Asked here, at the firing, because nothing else on this path
     // consults `revoked_access` — the session and page layers do, a clock does not.
-    accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    accessRevokedOf: (userId: string, since?: number) =>
+      accessLost(database, userId, since),
     signInOf,
     // F03：没有模型可调的触发在问额度、开卡之前跳过，和对话同一个判断。
     modelNotConnected: (agentId) =>
@@ -4802,7 +4804,8 @@ await startupLifecycle.run(async (startup) => {
     board: taskProjector,
     quota,
     deviceIdOf: deviceIdForBot,
-    accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    accessRevokedOf: (userId: string, since?: number) =>
+      accessLost(database, userId, since),
     signInOf,
     machine: computerMachine,
     appsFor: usesDeviceApps,
@@ -5678,7 +5681,8 @@ await startupLifecycle.run(async (startup) => {
     board: taskProjector,
     quota,
     deviceIdOf: deviceIdForBot,
-    accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    accessRevokedOf: (userId: string, since?: number) =>
+      accessLost(database, userId, since),
     signInOf,
     // AUT3: a WakerFlow target starts one run through the same path as the WakerFlow page's 运行.
     wakerflows: wakerFlowStore,
@@ -5861,6 +5865,7 @@ await startupLifecycle.run(async (startup) => {
   }) => {
     if (await proactiveStore.personOff(ownerUserId))
       return "off_person" as const;
+    if (await accessLost(database, ownerUserId)) return "paused" as const;
     if (await proactiveStore.paused(ownerUserId, agentId))
       return "paused" as const;
     if (!(await proactiveEngine.allowed(ownerUserId)))

@@ -19,7 +19,7 @@ import {
 import type { DeliveryScope } from "../delivery/types";
 import { APPROVAL_RESUME_GATED_REASON } from "../recovery/abandoned-work";
 import type { ResponsibilityStore } from "../responsibilities/types";
-import { isAccessRevoked } from "../tenant/access";
+import { accessLost } from "../tenant/access";
 import {
   assertPersonTenant,
   runAsClaimedTenant,
@@ -637,11 +637,11 @@ export function createApprovalResumeTick(deps: {
                 );
             };
             const resumeDependencies: ApprovalResumeDependencies = {
-              // Asked before the action runs: with the person banned (spec J5), Use Bots off, or the
-              // Bot's model off the allowlist, nothing is carried out and the refusal is final rather
-              // than retried.
+              // Asked before the action runs: with the person banned since they decided (spec J5), Use Bots
+              // off, or the Bot's model off the allowlist, nothing is carried out and the refusal is final
+              // rather than retried.
               refusal: async (action) => {
-                if (await isAccessRevoked(database, action.actorId)) {
+                if (await accessLost(database, action.actorId)) {
                   await endWaiters(action.continuation?.initiator);
                   return APPROVAL_ACCESS_REVOKED;
                 }

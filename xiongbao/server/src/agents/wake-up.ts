@@ -29,6 +29,7 @@ import {
   assertPersonTenant,
   requireTenant,
   runAsTenant,
+  runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
 import { fileRunnerCardAs } from "../threads/postgres-runner";
@@ -352,7 +353,7 @@ export function createWakeUpStore(
       return cancelled.length;
     },
 
-    /** Record how a follow-up ended, on its own row. */
+    /** Record how a follow-up ended, on its own row. One that is over, or void meanwhile, keeps what it says. */
     async settle(id: string, outcome: NonNullable<WakeUpPayload["outcome"]>) {
       await database
         .update(workItems)
@@ -366,7 +367,13 @@ export function createWakeUpStore(
           payload: sql`${payloadObject} || ${{ outcome }}::jsonb`,
           updatedAt: sql`now()`,
         })
-        .where(and(eq(workItems.kind, WAKE_UP_KIND), eq(workItems.key, id)));
+        .where(
+          and(
+            eq(workItems.kind, WAKE_UP_KIND),
+            eq(workItems.key, id),
+            isNull(workItems.finishedAt),
+          ),
+        );
     },
   };
 }
@@ -612,7 +619,7 @@ export function createWakeUpRunner(options: {
             }
           }
         }
-        await runAsTenant(tenant, async () => {
+        await runWaitingAsTenant(tenant, item.createdAt, async () => {
           try {
             const signIn = await options.signInOf?.(
               payload.ownerUserId,

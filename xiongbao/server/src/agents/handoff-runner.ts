@@ -19,6 +19,7 @@ import { cutAtCodeUnits } from "../channels/text";
 import {
   assertPersonTenant,
   runAsTenant,
+  runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
@@ -459,7 +460,7 @@ export function createHandoffRunner(options: {
             report.skipped.push({ key: item.key, reason: "tenant_unresolved" });
             continue;
           }
-          await runAsTenant(tenant, async () => {
+          await runWaitingAsTenant(tenant, item.createdAt, async () => {
             // A hop to a Bot its person paused is dropped, not delivered, and recorded as such. See
             // agents/lifecycle.ts.
             if (await isBotPaused(work.actorId, work.toBotId)) {

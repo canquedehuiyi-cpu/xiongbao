@@ -72,7 +72,7 @@ export function createServerResponsibilityEngine(deps: {
   quota?: QuotaService;
   deviceIdOf?: (agentId: string, taskRef?: string) => Promise<string | null>;
   /** Spec J5: a responsibility woken for a banned workspace stays in place until the ban is lifted. */
-  accessRevokedOf?: (userId: string) => Promise<boolean>;
+  accessRevokedOf?: (userId: string, since?: number) => Promise<boolean>;
   signInOf?: SignInOfWork;
   /** Where the computer tools act, so their descriptions tell the model the truth (G5). */
   machine?: "device" | "workspace";

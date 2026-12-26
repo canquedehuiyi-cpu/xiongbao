@@ -22,7 +22,17 @@ import { createHash } from "node:crypto";
 import type { Message } from "@ag-ui/client";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
-import { and, asc, desc, eq, inArray, isNull, min, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNull,
+  min,
+  not,
+  sql,
+} from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import { isFileVersion } from "../../../shared/file-version";
@@ -85,6 +95,7 @@ import {
   runAsClaimedTenant,
   runAsTenant,
 } from "../tenant/context";
+import { VOIDED_IN_GROUP } from "../tenant/voided";
 import {
   COMPACTION_DONE_EVENT,
   COMPACTION_FAILED_EVENT,
@@ -919,14 +930,23 @@ export function createGroupStore(
        */
       const { shared, held } = splitDetails(details);
       const waiting = status === "waiting";
+      const voided = sql`(${groupMessages.status} = 'failed' and ${groupMessages.text} = ${VOIDED_IN_GROUP})`;
       await database.transaction(async (tx) => {
         const [row] = await tx
           .update(groupMessages)
           .set({ text: waiting ? "" : text, status, details: shared })
-          .where(eq(groupMessages.id, id))
+          .where(and(eq(groupMessages.id, id), not(voided)))
           .returning({ ownerUserId: groupMessages.ownerUserId });
-        // Our own row, written by this turn: gone or refused means the group is no longer ours.
-        if (!row) throw new GroupNotFoundError();
+        if (!row) {
+          // Void meanwhile, and says so (`tenant/void-waiting.ts`): what the turn ended as is nobody's news.
+          const [said] = await tx
+            .select({ id: groupMessages.id })
+            .from(groupMessages)
+            .where(and(eq(groupMessages.id, id), voided));
+          if (said) return;
+          // Our own row, written by this turn: gone or refused means the group is no longer ours.
+          throw new GroupNotFoundError();
+        }
         if (waiting)
           await holdBack(tx, {
             messageId: id,

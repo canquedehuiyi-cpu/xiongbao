@@ -914,7 +914,7 @@ export function createApprovalService(
           "Choose allow once, allow for this conversation, always allow, deny, or done.",
         );
       // A page cannot be opened after a ban, but a chat app still brings the answer here (spec J5).
-      // The request stays as it was, for them to decide when they are let back in.
+      // The request stays as it was, and is void once they are let back in (`tenant/void-waiting.ts`).
       if (await options.accessRevokedOf?.(ownerUserId))
         throw new ApprovalRefusedError(
           "这个账号的访问权限已被收回，不能处理审批。",

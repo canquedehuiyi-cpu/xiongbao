@@ -9,7 +9,7 @@ import {
   deliverableRefOf,
   type TaskProjector,
 } from "../tasks/projector";
-import { runAsTenant } from "../tenant/context";
+import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
 import { isRunErrorCode } from "../wire-codes";
 import type { WorkQueue } from "../work/queue";
 import {
@@ -141,7 +141,7 @@ export function createResponsibilityEngine(options: {
    * Whether an administrator has revoked this workspace's access (spec J5). A ban freezes the queue;
    * an event that arrives for a banned account must not be spent on that account's models.
    */
-  accessRevokedOf?: (userId: string) => Promise<boolean>;
+  accessRevokedOf?: (userId: string, since?: number) => Promise<boolean>;
   /** 这件活凭哪种登录安排的，是不是因为熊宝账号断开了不能跑（`xiongbao-account/sign-in.ts`）。 */
   signInOf?: SignInOfWork;
   onReply?: (
@@ -227,9 +227,15 @@ export function createResponsibilityEngine(options: {
          * Spec J5, and it is asked before anything is spent: an administrator's ban freezes this
          * workspace's work, and an incoming event is the one thing that would otherwise walk straight
          * past it. Skipped rather than failed, with the lease handed back like every other skip here —
-         * lifting a ban should resume the responsibility, not require repairing a broken integration.
+         * lifting a ban should not require repairing a broken integration. Asked of all the time this run
+         * has been waiting: one from before a ban is not carried out after it either.
          */
-        if (await accessRevokedOf?.(context.ownerUserId)) {
+        if (
+          await accessRevokedOf?.(
+            context.ownerUserId,
+            item.createdAt?.getTime(),
+          )
+        ) {
           await store.settleRun(runId, {
             status: "skipped",
             error: "access to this workspace has been revoked",
@@ -420,10 +426,13 @@ export function createResponsibilityEngine(options: {
               // runner's own card is the only mark this run leaves.
               cardOwnedByCaller: carded,
             });
-          const result = await runAsTenant(context.tenantId, () =>
-            signIn
-              ? withWorkSignIn(context.ownerUserId, signIn.via, turn)
-              : turn(),
+          const result = await runWaitingAsTenant(
+            context.tenantId,
+            item.createdAt,
+            () =>
+              signIn
+                ? withWorkSignIn(context.ownerUserId, signIn.via, turn)
+                : turn(),
           );
           if (lostLease) throw lostLease;
           await store.settleRun(runId, {

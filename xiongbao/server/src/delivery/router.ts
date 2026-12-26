@@ -12,6 +12,7 @@ import {
   isTenantFramed,
   requireTenant,
   runAsTenant,
+  runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
 import type { QuietUntil } from "../user-preferences";
@@ -835,7 +836,10 @@ export function createDeliveryRouter(deps: {
     if (!binding) return { kind: "unbound" };
     const tenant = trustedTenant(binding.tenantId, binding.ownerUserId);
     if (!tenant) return { kind: "unbound" };
-    return runAsTenant(tenant, () => converseAs(binding, input));
+    // Its turn may wait for more to be said, and for the turn before it.
+    return runWaitingAsTenant(tenant, Date.now(), () =>
+      converseAs(binding, input),
+    );
   }
   async function converseAs(
     binding: NonNullable<Awaited<ReturnType<RouterStore["findBinding"]>>>,
@@ -1388,7 +1392,7 @@ export function createDeliveryRouter(deps: {
         };
         schedule();
         try {
-          await runAsTenant(tenant, () =>
+          await runWaitingAsTenant(tenant, item.createdAt, () =>
             deliver(item, tenant, controller.signal, owns),
           );
           if (!lost)

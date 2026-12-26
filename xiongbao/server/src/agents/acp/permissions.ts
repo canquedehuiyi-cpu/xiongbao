@@ -30,6 +30,7 @@ import type { Database } from "../../db/client";
 import { agentProfiles, agents, approvalRequests } from "../../db/schema";
 import type { TaskProjector } from "../../tasks/projector";
 import { runAsTenant } from "../../tenant/context";
+import { isVoided } from "../../tenant/voided";
 import { ownerTenantOfBot } from "../bot-owner";
 import type { AcpPermissionRequest } from "./agent";
 import {
@@ -782,7 +783,7 @@ function answerOf(
   request: Pick<ApprovalRecord, "status" | "decision" | "result">,
 ): "allow_once" | "allow_always" | "reject_once" | null {
   if (request.status === "pending") return null;
-  if (request.decision === "deny") return "reject_once";
+  if (request.decision === "deny" || isVoided(request)) return "reject_once";
   if (request.decision === "allow_conversation") return "allow_always";
   if (request.decision) return "allow_once";
   // Closed without a decision: withdrawn because the person's rules or switch now let it through,

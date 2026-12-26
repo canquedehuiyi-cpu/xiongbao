@@ -26,6 +26,8 @@ import {
 } from "../db/schema";
 import { lockedOutByAccount } from "../xiongbao-account/sign-in";
 import { runAsTenant } from "./context";
+import { voidWaitingWork } from "./void-waiting";
+import { workingSince } from "./working-since";
 
 /**
  * Whether this person's whole access has been taken away: they are on the deny-list, or their disabled
@@ -91,8 +93,8 @@ export const accessNotRevoked = (userId: AnyColumn): SQL =>
  * left open in a browser, a code nobody has used yet. Whoever holds one of those has proved nothing
  * since. So the codes and sign-ins there are end with the ban, the moment access was given back is
  * kept, and a pass or a page from before it is refused from then on. The person signs in again, and
- * their employees get new passes with the next turn that starts. Work that was already waiting is not
- * dropped: once its computer is connected again it goes on, on a new pass.
+ * their employees get new passes with the next turn that starts. Work that was queued or waiting for
+ * their decision is void as well (`./void-waiting.ts`): it says so, and they ask for it again.
  *
  * This is the same for every way of taking a whole account away, temporary or for good. What differs
  * between those is what else is lost. A suspension leaves connections and paired computers where they
@@ -131,6 +133,8 @@ export async function endHandedOut(
 ): Promise<void> {
   await runAsTenant("platform", () =>
     database.transaction(async (transaction) => {
+      // First: it takes the locks of queues that workers are at.
+      await voidWaitingWork(transaction, userId);
       // Deleted by the ban too; one written at the same instant, by a sign-in it raced, was not.
       await transaction.delete(sessions).where(eq(sessions.userId, userId));
       // A desktop app's one-time code names the person alone, not the sign-in that made it.
@@ -245,4 +249,18 @@ export async function accessHeldSince(
   if (await isAccessRevoked(database, userId)) return false;
   const returned = await accessReturnedAt(database, userId);
   return returned === undefined || at > returned;
+}
+
+/**
+ * Whether work for this person must stop: their access is gone, or it was since the work began waiting.
+ * What claims work names that moment (`workingFrom`); without one, only whether they are out now.
+ */
+export async function accessLost(
+  database: Database,
+  userId: string,
+  since: number | undefined = workingSince(userId),
+): Promise<boolean> {
+  return since === undefined
+    ? isAccessRevoked(database, userId)
+    : !(await accessHeldSince(database, userId, since));
 }

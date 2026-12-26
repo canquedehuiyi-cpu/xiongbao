@@ -147,7 +147,10 @@ export function createComputerWaitStore(
           leaseUntil: null,
           status: sql`case when ${computerWaits.attempts} + 1 >= ${MAX_RESUME_ATTEMPTS} then 'done' else 'waiting' end`,
         })
-        .where(eq(computerWaits.id, id))
+        // Not one that was closed meanwhile: it would be taken up again.
+        .where(
+          and(eq(computerWaits.id, id), eq(computerWaits.status, "resuming")),
+        )
         .returning({ attempts: computerWaits.attempts });
       return (row?.attempts ?? 0) >= MAX_RESUME_ATTEMPTS;
     },
