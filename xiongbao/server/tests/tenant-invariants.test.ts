@@ -180,8 +180,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     'runAsTenant("platform"': 4,
   },
   // Carrying on after an approval whose person is out: whether it was asked for in a group, by thread id
-  // alone, and ending the group's own waiting line for it, which that person can no longer see.
-  "src/approvals/resume-sweep.ts": { 'runAsTenant("platform"': 2 },
+  // alone, and ending the group's own waiting line for it, which that person can no longer see. The third
+  // ends the same line in a conversation's list (channels carry no tenant), by the run it names.
+  "src/approvals/resume-sweep.ts": { 'runAsTenant("platform"': 3 },
   // M3: the second is prune of everybody's check-in ledger and pings (housekeeping).
   "src/audit-retention.ts": {
     'runAsTenant("platform"': 2,
@@ -270,6 +271,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // 没受到邀请的手机请求时，决定要不要提示他先登录原来的账户再绑定。
   "src/index.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 12 },
   "src/memory/ingestion.ts": { 'runAsTenant("platform"': 2 },
+  // A turn that waited for a sign-in and does not go on after a disable: ends the waiting line of its
+  // conversation's list, by the run it names (channels carry no tenant).
+  "src/passwords/resume.ts": { 'runAsTenant("platform"': 1 },
   // 本人注销前问「还有没有别的管理员进得来」：只读管理员里绑着没停用的熊宝账号的有哪些人，答的只是能不能注销。
   "src/people/closure.ts": { "asPlatform(": 1 },
   // 手机派来的任务：领活的循环在 `platform` 帧领队列，每件都在自己那行的 tenant 里跑（`runAsClaimedTenant`）；

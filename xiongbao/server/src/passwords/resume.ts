@@ -31,6 +31,7 @@ import {
 import type { DeliveryScope } from "../delivery/types";
 import { endAnsweredRun } from "../responsibilities/account-cut";
 import type { TaskProjector } from "../tasks/projector";
+import { runAsTenant } from "../tenant/context";
 import {
   currentSignIn,
   type SignedInWith,
@@ -38,6 +39,7 @@ import {
   stoppedInQueue,
   withWorkSignIn as withSignInOf,
 } from "../tenant/sign-in-frame";
+import { dispatchWaitsNoMore } from "../tenant/void-records";
 import { workingFrom } from "../tenant/working-since";
 import { conversationBusy, NeverBeganError } from "../threads/one-at-a-time";
 import { carriedOn, carryingOn } from "../threads/stopped-runs";
@@ -374,6 +376,12 @@ export function createSignInResumer(
             failed: true,
             voided: "begun",
           });
+        // Nothing of it is left for their return to say this of.
+        const { runId } = (continuation ?? {}) as { runId?: string };
+        if (runId)
+          await runAsTenant("platform", () =>
+            dispatchWaitsNoMore(deps.database, [runId]),
+          );
       }
     });
     carriedOn(id);

@@ -107,7 +107,7 @@ import {
   runAsTenant,
 } from "../tenant/context";
 import { currentSignIn, stoppedInQueue } from "../tenant/sign-in-frame";
-import { voidGroupTurn } from "../tenant/void-records";
+import { actedIn, voidGroupTurn } from "../tenant/void-actions";
 import {
   GROUP_WAITING_ENDED,
   VOIDED_IN_GROUP,
@@ -294,6 +294,8 @@ export type GroupStore = {
    * sender's account was disabled, so the group is out of their sight.
    */
   voidTurn(turn: GroupTurn): Promise<void>;
+  /** Whether an action this person allowed was begun for this answer, or its work handed in. */
+  hasActed(row: { id: string; ownerUserId: string }): Promise<boolean>;
   /** Whether it is a group others can be in, and not the person's own conversation. */
   isShared(channelId: string): Promise<boolean>;
   /**
@@ -1085,6 +1087,13 @@ export function createGroupStore(
       runAsTenant("platform", () =>
         database.transaction((tx) => voidGroupTurn(tx, turn)),
       ),
+    hasActed: async ({ id, ownerUserId }) => {
+      const run = runIdFor(id);
+      const acted = await runAsTenant(ownerUserId, () =>
+        actedIn(database, ownerUserId, [run]),
+      );
+      return acted.has(run);
+    },
     // Read as nobody: the disable has taken its sender out of a shared one.
     isShared: (channelId) =>
       runAsTenant(
@@ -3274,11 +3283,13 @@ export function createGroupConversations(deps: {
           await deps.store.finish(
             row.id,
             // Going on from an action that was allowed, and may be done, or with its work handed in: nobody
-            // is asked to say it again.
+            // is asked to say it again. Nor when it had stopped once more since, for a question or at the
+            // computer, or when nobody can tell.
             row.details.approvalId ||
               [...earlier, ...resumedMarks].some(
                 ({ kind }) => kind === "delivered",
-              )
+              ) ||
+              (await deps.store.hasActed(row).catch(() => true))
               ? GROUP_WAITING_ENDED
               : VOIDED_IN_GROUP,
             "failed",

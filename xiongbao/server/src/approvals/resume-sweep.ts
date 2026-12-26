@@ -38,7 +38,11 @@ import {
   TenantContextError,
 } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
-import { endGroupWaiting, voidAfterAction } from "../tenant/void-records";
+import {
+  dispatchWaitsNoMore,
+  endGroupWaiting,
+  voidAfterAction,
+} from "../tenant/void-records";
 import {
   APPROVAL_ACCESS_REVOKED,
   GROUP_WAITING_ENDED,
@@ -890,7 +894,14 @@ export function createApprovalResumeTick(deps: {
                 voided ?? WAITING_ACCESS_REVOKED,
                 GROUP_WAITING_ENDED,
               );
-              if (!voided) return;
+              if (!voided) {
+                const { runId } = action.continuation ?? {};
+                if (runId)
+                  await runAsTenant("platform", () =>
+                    dispatchWaitsNoMore(database, [runId]),
+                  );
+                return;
+              }
               if (inGroup) {
                 // Out of the group, they see none of its lines, and so could not end theirs above.
                 await runAsTenant("platform", () =>

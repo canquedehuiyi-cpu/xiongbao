@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
+  BotPausedError,
   configureBotLifecycle,
   resetBotLifecycleForTests,
 } from "../src/agents/lifecycle";
@@ -319,75 +321,89 @@ test("放回去等的那一下正赶上恢复：恢复以后马上就说，不�
   expect(work.state).toMatchObject({ sent: 1, spoke: 0 });
 }, 30_000);
 
+/** 两步的流程，第一步停在一个等批准的动作上。 */
+async function flowAsking() {
+  const id = await person();
+  const bot = `${id}-bot`;
+  const calls: string[] = [];
+  let approvalId = "";
+  let step = "";
+  const canUse = async () => true;
+  const pipeline = createPipelineStore({
+    database,
+    board,
+    canUse,
+    events: flowRunEventWriter,
+    executeStep: async (call) => {
+      calls.push(call.instruction.split("\n")[0] as string);
+      if (calls.length > 1) return { status: "done", output: "又发了一次" };
+      const request = await ask(id, call.stepRunRef, {
+        threadId: `group-run-${call.stepRunRef}`,
+        initiator: { kind: "routine", id: `group-run:${call.runId}` },
+      });
+      approvalId = request.id;
+      step = call.stepRunRef;
+      return { status: "awaiting_action", approvalId: request.id };
+    },
+  });
+  const drives: Promise<unknown>[] = [];
+  const flows = createWakerFlowStore({
+    database,
+    pipeline,
+    board,
+    canUse,
+    drive: (run) => {
+      drives.push(pipeline.advance(run));
+    },
+  });
+  const created = await flows.create(id, { idea: "报价" });
+  const flow = await flows.save(id, id, created.id, {
+    revision: 0,
+    plan: {
+      name: "报价",
+      description: "",
+      members: [{ agentId: bot, role: "销售" }],
+      inputs: [{ key: "customer", label: "客户", required: true }],
+      steps: [
+        {
+          id: "send",
+          agentId: bot,
+          instruction: "把报价发给客户",
+          inputKeys: ["customer"],
+          outputKey: "sent",
+        },
+        {
+          id: "log",
+          agentId: bot,
+          instruction: "记到表里",
+          inputKeys: ["sent"],
+          outputKey: "logged",
+        },
+      ],
+    },
+  });
+  const started = await flows.start(id, id, flow.id, {
+    requestId: randomUUID(),
+    revision: flow.revision,
+    inputs: { customer: "甲" },
+  });
+  while (drives.length > 0) await drives.shift();
+  const runId = started.runId as string;
+  expect((await flows.run(id, flow.id, runId)).status).toBe("awaiting_action");
+  return {
+    id,
+    pipeline,
+    calls,
+    approvalId,
+    run: () => flows.run(id, flow.id, runId),
+    /** 第一步那一轮的编号。 */
+    step,
+  };
+}
+
 for (const meets of [false, true])
   test(`流程的一步等批准，动作做了，停用又恢复（停用期间${meets ? "轮到过" : "没轮到"}）：那一步写明动作做了`, async () => {
-    const id = await person();
-    const bot = `${id}-bot`;
-    const calls: string[] = [];
-    let approvalId = "";
-    const canUse = async () => true;
-    const pipeline = createPipelineStore({
-      database,
-      board,
-      canUse,
-      events: flowRunEventWriter,
-      executeStep: async (call) => {
-        calls.push(call.instruction.split("\n")[0] as string);
-        if (calls.length > 1) return { status: "done", output: "又发了一次" };
-        const request = await ask(id, call.stepRunRef, {
-          threadId: `group-run-${call.stepRunRef}`,
-          initiator: { kind: "routine", id: `group-run:${call.runId}` },
-        });
-        approvalId = request.id;
-        return { status: "awaiting_action", approvalId: request.id };
-      },
-    });
-    const drives: Promise<unknown>[] = [];
-    const flows = createWakerFlowStore({
-      database,
-      pipeline,
-      board,
-      canUse,
-      drive: (run) => {
-        drives.push(pipeline.advance(run));
-      },
-    });
-    const created = await flows.create(id, { idea: "报价" });
-    const flow = await flows.save(id, id, created.id, {
-      revision: 0,
-      plan: {
-        name: "报价",
-        description: "",
-        members: [{ agentId: bot, role: "销售" }],
-        inputs: [{ key: "customer", label: "客户", required: true }],
-        steps: [
-          {
-            id: "send",
-            agentId: bot,
-            instruction: "把报价发给客户",
-            inputKeys: ["customer"],
-            outputKey: "sent",
-          },
-          {
-            id: "log",
-            agentId: bot,
-            instruction: "记到表里",
-            inputKeys: ["sent"],
-            outputKey: "logged",
-          },
-        ],
-      },
-    });
-    const started = await flows.start(id, id, flow.id, {
-      requestId: randomUUID(),
-      revision: flow.revision,
-      inputs: { customer: "甲" },
-    });
-    while (drives.length > 0) await drives.shift();
-    const runId = started.runId as string;
-    expect((await flows.run(id, flow.id, runId)).status).toBe(
-      "awaiting_action",
-    );
+    const { id, pipeline, calls, approvalId, run } = await flowAsking();
     await runAsTenant(id, () =>
       store.decide(id, approvalId, "allow_once", "web"),
     );
@@ -399,9 +415,60 @@ for (const meets of [false, true])
     await back(id);
     work.state.busy = false;
     await work.go();
-    const run = await flows.run(id, flow.id, runId);
-    expect(run.status).toBe("failed");
-    expect(run.steps[0]?.error).toBe(VOIDED_ACTION_REASONS.done);
+    const over = await run();
+    expect(over.status).toBe("failed");
+    expect(over.steps[0]?.error).toBe(VOIDED_ACTION_REASONS.done);
+    expect(calls).toEqual(["把报价发给客户"]);
+  }, 30_000);
+
+for (const half of [false, true])
+  test(`流程的一步，动作做了，接着做的一轮又停在第二个动作上${half ? "，没批准，正往下说" : ""}，停用又恢复：那一步还是写明动作做了`, async () => {
+    const { id, pipeline, calls, approvalId, run, step } = await flowAsking();
+    await runAsTenant(id, () =>
+      store.decide(id, approvalId, "allow_once", "web"),
+    );
+    let second = "";
+    const speaking = Promise.withResolvers<void>();
+    const go = Promise.withResolvers<void>();
+    const work = loop(id, {
+      extra: {
+        pipeline,
+        approvalContinuationRunner: async (turn: { onStarted?(): void }) => {
+          turn.onStarted?.();
+          if (second) {
+            speaking.resolve();
+            await go.promise;
+            throw new BotPausedError("停下来了");
+          }
+          const next = await ask(id, randomUUID(), {
+            n: 2,
+            cardRef: step,
+            threadId: `group-run-${step}`,
+          });
+          second = next.id;
+          throw new HeadlessToolSuspension("等批准", {
+            kind: "approval",
+            approvalId: second,
+          });
+        },
+      },
+    });
+    await work.go(1);
+    expect((await run()).status).toBe("awaiting_action");
+    let saying: Promise<unknown> | undefined;
+    if (half) {
+      await runAsTenant(id, () => store.decide(id, second, "deny", "web"));
+      saying = work.go(1);
+      await speaking.promise;
+    }
+    await stop(id);
+    await back(id);
+    go.resolve();
+    await saying;
+    const over = await run();
+    expect(over.status).toBe("failed");
+    expect(over.steps[0]?.error).toBe(VOIDED_ACTION_REASONS.done);
+    expect(work.state.sent).toBe(1);
     expect(calls).toEqual(["把报价发给客户"]);
   }, 30_000);
 

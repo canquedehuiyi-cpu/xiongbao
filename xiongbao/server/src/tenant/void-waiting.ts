@@ -44,11 +44,7 @@ import {
 } from "drizzle-orm";
 import { ATTEMPTS } from "../approvals/lines";
 import type { ApprovalRecord } from "../approvals/types";
-import {
-  voidedReasonAfter,
-  voidedReasonOf,
-  voidedReasonSince,
-} from "../approvals/voided-after";
+import { voidedReasonOf } from "../approvals/voided-after";
 import { skipMissedTriggers } from "../automations/store";
 import { runIdFor } from "../channels/group-run-id";
 import { cardOf } from "../computer/account-cut";
@@ -106,21 +102,28 @@ import { flowRunEventWriter } from "../wakerflows/store";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 import { WORK_CUT_REASON } from "../xiongbao-account/sign-in";
 import {
+  actedIn,
+  begunActions,
+  reasonOfRun,
+  refOfTurn,
+  voidGroupTurn,
+  workOfAction,
+} from "./void-actions";
+import {
   among,
   cardOfTurn,
   cardSays,
   closeCardsVoid,
+  dispatchWaitsNoMore,
   endGroupWaiting,
   followedCardOf,
   giveBackQuota,
-  handedInBy,
   isInSharedGroup,
   onCard,
   sayTurnsVoid,
   sayWhyClosed,
   uncount,
   voidAfterAction,
-  voidGroupTurn,
 } from "./void-records";
 import {
   GROUP_WAITING_ENDED,
@@ -444,78 +447,6 @@ async function sayWhatWasDone(tx: Transaction, userId: string): Promise<void> {
         await voidAfterAction(tx, userId, one.request, reason, [VOIDED_REASON]);
 }
 
-/** What an external employee's turn goes by on the board; one taken off its queue runs under a name of its own. */
-const refOfTurn = sql`coalesce(turn.prompt->>'runRef', 'acp-' || turn.turn_id)`;
-
-/**
- * The work an action was for, by the ref its card and its run go by. An external employee's permission is
- * answered inside its turn and names only that.
- */
-const workOfAction = sql<
-  string | null
->`case when ${approvalRequests.runId} like 'acp:%' then
-  (select ${refOfTurn} from ${acpTurns} turn
-    where turn.tenant_id = ${approvalRequests.ownerUserId} and turn.turn_id = substr(${approvalRequests.runId}, 5))
-  else coalesce(${approvalRequests.action}->'continuation'->>'cardRef', ${approvalRequests.action}->'continuation'->>'runId') end`;
-
-/** The actions of this person that were begun and answer `which`, with what void work says of each. */
-async function begunActions(
-  tx: Transaction,
-  userId: string,
-  which: SQL | undefined,
-): Promise<
-  { request: ApprovalRecord; runId: string; work: string; reason: string }[]
-> {
-  const begun = await tx
-    .select({
-      id: approvalRequests.id,
-      runId: approvalRequests.runId,
-      action: approvalRequests.action,
-      status: approvalRequests.status,
-      decision: approvalRequests.decision,
-      result: approvalRequests.result,
-      consumedAt: approvalRequests.consumedAt,
-      work: workOfAction,
-    })
-    .from(approvalRequests)
-    .where(
-      and(
-        eq(approvalRequests.ownerUserId, userId),
-        or(
-          isNotNull(approvalRequests.consumedAt),
-          eq(approvalRequests.decision, "handled"),
-        ),
-        which,
-      ),
-    );
-  return begun.flatMap(({ work, runId, ...row }) => {
-    const request = row as ApprovalRecord;
-    if (!work) return [];
-    if (!runId.startsWith("acp:"))
-      return [{ request, runId, work, reason: voidedReasonSince(request) }];
-    // The computer was told to go ahead, and nothing it has reported says what came of that.
-    if (!request.decision?.startsWith("allow")) return [];
-    const { action } = request;
-    const continuation = { ...action.continuation, runId: work } as NonNullable<
-      typeof action.continuation
-    >;
-    return [
-      {
-        request: {
-          ...request,
-          action: {
-            ...action,
-            continuation: { ...continuation, cardRef: work },
-          },
-        },
-        runId,
-        work,
-        reason: VOIDED_ACTION_REASONS.unsure,
-      },
-    ];
-  });
-}
-
 /**
  * The work an employee was going on with, or was next to, from what the person has dealt with: a decision,
  * a question, the computer, a site to sign in to. By the ref the work goes by, and read before any of that
@@ -728,9 +659,10 @@ async function voidGoalsAfterActions(
       ),
     );
   for (const { id, continuation } of goingOn) {
-    const reason = await voidedReasonAfter(
+    const reason = await reasonOfRun(
       tx,
       userId,
+      id,
       continuation?.waiting.approvalId,
     );
     if (reason === VOIDED_REASON) continue;
@@ -883,7 +815,6 @@ async function voidDecisions(
   const parked = [...signIns, ...answered, ...waits].filter(
     ({ id }) => !carryOnInTime(id),
   );
-  // The list of conversations still says a dispatch waits for them, unless something was said since.
   const waitedFor = [
     ...undecided.map(({ runId }) => runId),
     ...parked.flatMap(({ continuation }) => {
@@ -891,18 +822,7 @@ async function voidDecisions(
       return runId ? [runId] : [];
     }),
   ];
-  if (waitedFor.length > 0)
-    await tx
-      .update(channels)
-      .set({
-        lastMessage: sql`case when ${channels.tenantId} = ${TEAM_TENANT} then ${VOIDED_IN_GROUP} else ${VOIDED_REASON} end`,
-      })
-      .where(
-        inArray(
-          channels.lastMessageSourceId,
-          waitedFor.map((runId) => `dispatch:${runId}`),
-        ),
-      );
+  if (waitedFor.length > 0) await dispatchWaitsNoMore(tx, waitedFor);
   await tx
     .update(staffingProposals)
     .set({
@@ -1329,10 +1249,12 @@ async function voidPipelines(
       ? run.steps
       : [];
     // The step it stopped at may have had its action done: trying again from there would do it twice.
-    const reason = await voidedReasonAfter(
+    const step = before[run.cursor];
+    const reason = await reasonOfRun(
       tx,
       userId,
-      before[run.cursor]?.approvalId,
+      step?.runRef ?? "",
+      step?.approvalId,
     );
     const after = before.map((step, at): PipelineStepStateRow => {
       if (at !== run.cursor || stepIsSettled(step.state)) return step;
@@ -1701,14 +1623,7 @@ async function voidGroupReplies(
   const runs = ended.map(({ id }) => runIdFor(id));
   // One that handed its work in, or went on from an action and stopped again: said once more, that would
   // be done twice.
-  const acted = new Set(await handedInBy(tx, userId, runs));
-  if (runs.length > 0)
-    for (const { work, reason } of await begunActions(
-      tx,
-      userId,
-      among(workOfAction, runs),
-    ))
-      if (reason !== VOIDED_REASON) acted.add(work);
+  const acted = await actedIn(tx, userId, runs);
   for (const text of [GROUP_WAITING_ENDED, VOIDED_IN_GROUP]) {
     const lines = ended.flatMap(({ id }) =>
       acted.has(runIdFor(id)) === (text === GROUP_WAITING_ENDED) ? id : [],

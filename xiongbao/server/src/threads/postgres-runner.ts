@@ -76,6 +76,7 @@ import {
   signInGone,
   stoppedInQueue,
 } from "../tenant/sign-in-frame";
+import { reasonsOfWork } from "../tenant/void-actions";
 import { VOIDED_GOING_ON, VOIDED_UNSTARTED } from "../tenant/voided";
 import { workingRow, workingSince } from "../tenant/working-since";
 import { runErrorCode } from "../wire-codes";
@@ -1829,6 +1830,18 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const deliverableRef = failed ? undefined : produced();
       // Read now: whether it was only stopped is forgotten once this run is over.
       const end = closed(failed);
+      /*
+       * Going on from the answer to a question is a card of its own, about that answer. What the work it was
+       * asked in had done before that is not to be asked for again from here either.
+       */
+      const doneBefore = async () =>
+        answers
+          ? (
+              await runAsTenant(tenant, () =>
+                reasonsOfWork(this.database, tenant, [answers]),
+              )
+            ).get(answers)
+          : undefined;
       void card
         .then(async () => {
           /*
@@ -1849,9 +1862,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               ? {
                   failed: true,
                   voided: arriving.told ? ("not begun" as const) : "begun",
-                  ...(arriving.told === VOIDED_GOING_ON
-                    ? { voidedReason: VOIDED_GOING_ON }
-                    : {}),
+                  voidedReason:
+                    arriving.told === VOIDED_GOING_ON
+                      ? VOIDED_GOING_ON
+                      : await doneBefore(),
                 }
               : { ...end, deliverableRef }),
             // A card the person's denial ended stays failed (`carryOnRunnerCard`), and so does a failed one

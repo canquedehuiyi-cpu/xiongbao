@@ -313,8 +313,7 @@ export function createResponsibilityEngine(options: {
          */
         const endVoid = async (carded: boolean, started: boolean) => {
           const voidedReason =
-            (goesOn && (await options.voidedReasonOf?.(context))) ||
-            VOIDED_REASON;
+            (await options.voidedReasonOf?.(context)) ?? VOIDED_REASON;
           await store
             .settleRun(runId, { status: "skipped", error: voidedReason })
             .catch((error) => {
@@ -330,7 +329,8 @@ export function createResponsibilityEngine(options: {
                   started || goesOn || item.payload.failedRetries !== undefined
                     ? "begun"
                     : "not begun",
-                ...(goesOn ? { voidedReason } : {}),
+                // Only void is the least that can be said: a card that knows more keeps it.
+                ...(voidedReason === VOIDED_REASON ? {} : { voidedReason }),
               })
               .catch((error) =>
                 console.error(

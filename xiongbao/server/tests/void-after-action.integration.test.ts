@@ -10,6 +10,7 @@ import { createDatabase } from "../src/db/client";
 import {
   agents,
   approvalRequests,
+  channels,
   responsibilities,
   responsibilityEvents,
   responsibilityRuns,
@@ -24,7 +25,7 @@ import type { ResponsibilityStore } from "../src/responsibilities/types";
 import { createTaskProjector } from "../src/tasks/projector";
 import { accessLost } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
-import { VOIDED_ACTION_REASONS } from "../src/tenant/voided";
+import { VOIDED_ACTION_REASONS, VOIDED_REASON } from "../src/tenant/voided";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -208,7 +209,7 @@ async function stopped(from: "chat" | "routine" | "goal" | "by hand" = "chat") {
       await asPlatform(tick);
     }
   };
-  const decide = (word: "allow_once" | "handled") =>
+  const decide = (word: "allow_once" | "handled" | "deny") =>
     runAsTenant(id, () => store.decide(id, request.id, word, "web"));
   const left = () =>
     runAsTenant(id, async () => ({
@@ -282,6 +283,36 @@ for (const from of ["chat", "routine", "goal"] as const)
         approval: ["completed", "发出去了"],
         queue: [{ over: true, due: true }],
       });
+    }, 30_000);
+
+for (const word of ["allow_once", "deny"] as const)
+  for (const meets of [false, true])
+    test(`派给员工的活停在批准上，他${word === "deny" ? "没批准" : "批准了、动作还没做"}，停用又恢复，停用期间${meets ? "轮到过" : "没轮到"}：对话列表不再说在等他`, async () => {
+      const work = await stopped();
+      const mine = () =>
+        runAsTenant(work.id, () =>
+          database
+            .select({ text: channels.lastMessage })
+            .from(channels)
+            .where(eq(channels.id, `${work.id}-channel`)),
+        );
+      const { runId } = work.request.action.continuation as { runId: string };
+      await runAsTenant(work.id, () =>
+        database.insert(channels).values({
+          id: `${work.id}-channel`,
+          name: "对话",
+          description: "",
+          lastMessage: "等你批准发报价",
+          lastMessageSourceId: `dispatch:${runId}`,
+        }),
+      );
+      await work.decide(word);
+      await stop(work.id);
+      if (meets) await work.go();
+      await back(work.id);
+      await work.go();
+      expect(work.state).toMatchObject({ sent: 0, spoke: 0 });
+      expect(await mine()).toEqual([{ text: VOIDED_REASON }]);
     }, 30_000);
 
 test("动作开始做了、不知道做成没有：让本人先看看", async () => {

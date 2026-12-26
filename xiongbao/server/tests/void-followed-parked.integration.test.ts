@@ -126,7 +126,7 @@ class AsksThem extends SaysAll {
 async function carriedOn(
   w: World,
   stops: (typeof STOPS)[number] | typeof ASKS,
-  { lost = false } = {},
+  { lost = false, followed = true } = {},
 ) {
   const { id, bot } = w;
   const threadId = `thread-${id}`;
@@ -157,13 +157,15 @@ async function carriedOn(
     executorAgentId: bot,
     channelRef: threadId,
   })) as string;
-  await delivery.accept(id, card, {
-    runId: first,
-    threadRef: threadId,
-    dueAt: null,
-    actor: `agent:${bot}`,
-  } as never);
-  await delivery.runEnded(id, card, { runId: first, failed: false });
+  if (followed) {
+    await delivery.accept(id, card, {
+      runId: first,
+      threadRef: threadId,
+      dueAt: null,
+      actor: `agent:${bot}`,
+    } as never);
+    await delivery.runEnded(id, card, { runId: first, failed: false });
+  }
   const face = () =>
     own(async () => {
       const [row] = await database
@@ -218,8 +220,9 @@ async function carriedOn(
 
   /** 又一轮挂在这张卡上，要做第 `n` 个动作，停下来等他批准。 */
   const wants = async (n: number) => {
-    const runId = randomUUID();
-    await delivery.attachRun(id, card, runId);
+    // 没人跟的卡就是开它的那一轮自己的。
+    const runId = followed ? randomUUID() : first;
+    if (followed) await delivery.attachRun(id, card, runId);
     const { id: approvalId } = await own(() =>
       store.open(
         approvalAction({
@@ -233,7 +236,7 @@ async function carriedOn(
       ),
     );
     await until(face, (row) => row?.pending === approvalId);
-    await delivery.runEnded(id, card, { runId, failed: false });
+    if (followed) await delivery.runEnded(id, card, { runId, failed: false });
     return runId;
   };
   const round = await wants(1);
@@ -379,7 +382,10 @@ async function carriedOn(
   await answer("allow_once");
   await settle();
   // 头一轮、要动作的那一轮，然后是接着做、又停下来的这一轮。
-  const stopped = (await until(ends, (lines) => lines.length === 3))[2];
+  const stopped = followed
+    ? (await until(ends, (lines) => lines.length === 3))[2]
+    : undefined;
+  if (!followed) await until(face, (row) => row?.status !== "running" && !!row);
   return {
     round,
     stopped,
@@ -456,6 +462,27 @@ test("动作做了，员工接着做，又问他一句话，他答了，还没�
   await w.back();
   expect((await work.face())?.why).toBe(done);
 }, 30_000);
+
+for (const stops of ["请他到电脑前", ASKS] as const)
+  test(`没人跟的卡：动作做了，员工接着做，${stops}，他办完了，员工接着做到一半时停用又恢复：每一张卡都说动作做过了`, async () => {
+    const w = await world();
+    const work = await carriedOn(w, stops, { followed: false });
+    const { finish, over } = await work.goOn();
+    await w.ban();
+    await w.back();
+    await checkRunningTurnsForTests();
+    finish();
+    await over;
+    // 答了那一句以后接着做的，自己另开了一张卡。
+    expect(
+      await until(w.cards, (cards) =>
+        cards.every(({ status }) => status === "failed"),
+      ),
+    ).toEqual(
+      Array(stops === ASKS ? 2 : 1).fill({ status: "failed", why: done }),
+    );
+    expect(work.sent()).toBe(1);
+  }, 30_000);
 
 test.each([...STOPS])(
   "动作做了，员工接着做，%s，他一直没理，后来的一轮又停在另一个没批准的动作上，停用又恢复：卡上只叫他先看看，不说是等他决定的那个动作",

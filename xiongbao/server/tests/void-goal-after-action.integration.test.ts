@@ -12,7 +12,6 @@ import { createApprovalResumeTick } from "../src/approvals/resume-sweep";
 import { createApprovalService } from "../src/approvals/service";
 import { createApprovalStore } from "../src/approvals/store";
 import { approvalAction, currentApprovalContext } from "../src/approvals/types";
-import { voidedReasonAfter } from "../src/approvals/voided-after";
 import type { ChannelStore } from "../src/channels/routes";
 import { createDatabase } from "../src/db/client";
 import {
@@ -34,6 +33,7 @@ import { createDelivery } from "../src/tasks/delivery";
 import { createTaskProjector } from "../src/tasks/projector";
 import { accessLost } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { reasonOfRun } from "../src/tenant/void-actions";
 import { VOIDED_ACTION_REASONS, VOIDED_REASON } from "../src/tenant/voided";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -76,6 +76,9 @@ afterAll(async () => {
   await database.$client.close();
 });
 
+const STOPS = ["又请他批准", "又问他一句", "请他到电脑前"] as const;
+type Stops = (typeof STOPS)[number];
+
 /** `tracked`：员工在头一轮里接下了这次的卡（accept_task），卡从此在跟，那一轮在卡的经过里有自己的编号。 */
 async function scene(
   until: "asked" | "decided" | "resumed" = "resumed",
@@ -107,6 +110,8 @@ async function scene(
     ahead: async () => {},
     turns: 0,
     during: async () => {},
+    /** 接着做的一轮又停在哪里等他。 */
+    stopsAgain: undefined as Stops | undefined,
   };
   const store = createResponsibilityStore(database, {
     resolveTarget: async (_o, _a, channelId) => ({
@@ -127,11 +132,12 @@ async function scene(
     queue,
     board,
     quota: createQuotaService(database),
-    voidedReasonOf: ({ ownerUserId, continuation }) =>
+    voidedReasonOf: ({ ownerUserId, runId, continuation }) =>
       runAsTenant(ownerUserId, () =>
-        voidedReasonAfter(
+        reasonOfRun(
           database,
           ownerUserId,
+          runId,
           continuation?.waiting.approvalId,
         ),
       ),
@@ -160,7 +166,7 @@ async function scene(
             ...action,
             continuation: {
               runId: round,
-              ...(tracked ? { cardRef: runId } : {}),
+              cardRef: runId,
               threadId,
               toolCallId: randomUUID(),
               toolName: "mcp/mail/send",
@@ -185,6 +191,41 @@ async function scene(
           approvalId: request.id,
         });
       }
+      const { stopsAgain } = state;
+      state.stopsAgain = undefined;
+      if (stopsAgain === "又请他批准") {
+        const next = await approvals.open(
+          approvalAction({
+            ...action,
+            args: { x: 2 },
+            continuation: {
+              runId: randomUUID(),
+              cardRef: runId,
+              threadId: `${id}-channel-thread`,
+              toolCallId: randomUUID(),
+              toolName: "mcp/mail/send",
+              args: { x: 2 },
+              messages: [],
+              state: {},
+              context: [],
+              forwardedProps: {},
+            },
+          }),
+        );
+        state.requestId = next.id;
+        throw new HeadlessToolSuspension("等批准", {
+          kind: "approval",
+          approvalId: next.id,
+        });
+      }
+      if (stopsAgain)
+        throw new HeadlessToolSuspension("等他", {
+          kind:
+            stopsAgain === "又问他一句"
+              ? "person_question"
+              : "computer_handoff",
+          questionId: randomUUID(),
+        } as never);
       await state.during();
       await checkRunningTurnsForTests();
       if (signal.aborted) throw new Error("The headless turn was cancelled.");
@@ -304,7 +345,19 @@ async function scene(
     );
   const beforeGo = await left();
   if (until === "resumed") await go();
-  return { id, runId, state, dispatch, left, one, beforeGo, engine };
+  /** 他办完了，或者答了：活放回队里等接着做。第二个动作他没批准，这样做过的还是只有头一个。 */
+  const answer = async (stops: Stops) => {
+    if (stops === "又请他批准") {
+      await runAsTenant(id, () =>
+        approvals.decide(id, state.requestId, "deny", "web"),
+      );
+      await go();
+    } else
+      await runAsTenant(id, () =>
+        store.resumeWaiting(id, runId, { content: "发给老王" }),
+      );
+  };
+  return { id, runId, state, dispatch, left, one, beforeGo, engine, answer };
 }
 
 const { done } = VOIDED_ACTION_REASONS;
@@ -369,6 +422,37 @@ test("动作做了，接着做时对话正忙、放回去等，停用又恢复",
   await back(work.id);
   expect(await work.left()).toEqual(voidedWith(done, 1));
 }, 30_000);
+
+for (const stops of STOPS)
+  for (const tracked of [false, true])
+    test(`动作做了，接着做又停下（${stops}），停用又恢复${tracked ? "，员工接下的卡还在跟" : ""}：还是说动作做了`, async () => {
+      const work = await scene("resumed", { tracked });
+      work.state.stopsAgain = stops;
+      expect(await work.dispatch()).toBe("waiting");
+      await stop(work.id);
+      await back(work.id);
+      expect(await work.left()).toEqual(voidedWith(done, 1, tracked));
+    }, 30_000);
+
+for (const stops of STOPS)
+  for (const when of ["排着队时", "做到一半时"] as const)
+    for (const late of [false, true])
+      test(`动作做了，又停下过（${stops}），他办完了，员工接着做，${when}停用，${late ? "以后才" : "马上"}恢复：卡和运行记录都说动作做了`, async () => {
+        const work = await scene();
+        work.state.stopsAgain = stops;
+        expect(await work.dispatch()).toBe("waiting");
+        await work.answer(stops);
+        const cut = async () => {
+          await stop(work.id);
+          if (!late) await back(work.id);
+        };
+        if (when === "做到一半时") work.state.during = cut;
+        else await cut();
+        const got = await work.dispatch();
+        expect(got).toBe(when === "做到一半时" || late ? "skipped" : "未领到");
+        if (late) await back(work.id);
+        expect(await work.left()).toEqual(voidedWith(done, 1));
+      }, 30_000);
 
 for (const until of ["asked", "decided"] as const)
   test(`动作还没做（${until === "asked" ? "等批准" : "刚批准"}），停用又恢复：照旧请他重新交代`, async () => {

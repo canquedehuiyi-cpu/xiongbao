@@ -19,6 +19,7 @@ import {
   automations,
   automationTriggers,
   channelAgents,
+  channels,
   responsibilities,
   responsibilityRuns,
   routineRuns,
@@ -1464,4 +1465,40 @@ for (const what of ["没轮到", "轮到过", "熊宝账号也停着，轮到过
     expect((await task.item())?.finishedAt).toBeTruthy();
     expect(place.told).toEqual([]);
     expect(said).toEqual([]);
+  });
+
+for (const met of [false, true])
+  test(`派给员工的活停在登录上，他登录好了，整个停用又恢复（停用期间${met ? "轮到过" : "没轮到"}）：对话列表不再说在等他`, async () => {
+    const here = server();
+    const task = await answered(here);
+    const last = () =>
+      asAlice(async () => {
+        const [row] = await database
+          .select({ text: channels.lastMessage })
+          .from(channels)
+          .where(eq(channels.id, task.channel.id));
+        return row?.text;
+      });
+    await asAlice(() =>
+      database
+        .update(channels)
+        .set({
+          lastMessage: "请登录商城，我在等你",
+          lastMessageSourceId: `dispatch:${task.stoppedRunId}`,
+        })
+        .where(eq(channels.id, task.channel.id)),
+    );
+    const busy = await task.occupy();
+    await task.answer();
+    await here.sweep();
+    await suspendTenant(database, alice.id, { id: "operator" });
+    if (met) {
+      await busy.release();
+      await here.sweep();
+    }
+    await restoreTenant(database, alice.id);
+    if (!met) await busy.release();
+    await here.sweep();
+    expect(place.told).toEqual([]);
+    expect(await last()).toBe(VOIDED_REASON);
   });

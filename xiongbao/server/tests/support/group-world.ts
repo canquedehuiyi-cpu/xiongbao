@@ -25,7 +25,14 @@ import { createDelivery } from "../../src/tasks/delivery";
 import { asPlatform, runAsTenant } from "../../src/tenant/context";
 import { withSignInFrame } from "../../src/tenant/sign-in-frame";
 import { createWorkQueue } from "../../src/work/queue";
-import { board, COMPUTER, database, SaysAll, type World } from "./parked-world";
+import {
+  board,
+  COMPUTER,
+  database,
+  SaysAll,
+  snapshotOf,
+  type World,
+} from "./parked-world";
 
 export async function groupWorld(
   w: World,
@@ -89,14 +96,38 @@ export async function groupWorld(
   let asked = "";
   let askedBy = "";
   let sent = 0;
-  /** 批准的动作做了以后，员工接着往下做，又停在这一件上等批准；不给就照常把话说完。 */
-  let asksAgain = false;
+  /** 批准的动作做了以后，员工接着往下做，又停在第二件的批准上，或者请本人到电脑前；不给就照常把话说完。 */
+  let asksAgain: "approval" | "computer" | undefined;
   const askAgain = async (turn: {
     onStarted?(): void;
-    continuation: { snapshot: { runId: string; cardRef?: string } };
+    continuation: {
+      snapshot: { runId: string; cardRef?: string; threadId: string };
+    };
   }) => {
     turn.onStarted?.();
     const { snapshot } = turn.continuation;
+    if (asksAgain === "computer") {
+      const wait = await w.store.open({
+        ownerUserId: id,
+        botId: askedBy,
+        kind: "help",
+        requestId: w.handoff.id,
+        label: "请登录",
+        toolCallId: "call-1",
+        threadId: snapshot.threadId,
+        continuation: {
+          ...snapshotOf(w, {
+            runId: randomUUID(),
+            cardRef: snapshot.cardRef ?? snapshot.runId,
+          }),
+          threadId: snapshot.threadId,
+        },
+      } as never);
+      throw new HeadlessToolSuspension("等他到电脑前", {
+        kind: "computer",
+        waitId: wait?.id,
+      } as never);
+    }
     const { id: approvalId } = await approvals.open(
       approvalAction({
         ...mail(askedBy),
@@ -180,6 +211,20 @@ export async function groupWorld(
       void activity.push({ text, agentId }),
     ...more,
   } as never);
+  // 本人把电脑交还了：群里那一位接着做。
+  w.resumeDeps.continueTurn = ({ waitKey, snapshot, result, messageId }) =>
+    groups.continueWaiting(waitKey, (hooks) =>
+      turn({
+        ...hooks,
+        ownerUserId: id,
+        routineId: "computer-wait",
+        agentId: askedBy,
+        threadId: snapshot.threadId,
+        instruction: "",
+        initiator: { kind: "person" },
+        continuation: { snapshot, result, messageId },
+      } as never),
+    );
   const channel = shared
     ? await own(() => groups.create(id, { agentIds: bots }))
     : await own(() => channelStore.create(actor, bots));
@@ -258,8 +303,8 @@ export async function groupWorld(
     activity,
     asked: () => asked,
     sent: () => sent,
-    askAgainNext: () => {
-      asksAgain = true;
+    askAgainNext: (at: "approval" | "computer" = "approval") => {
+      asksAgain = at;
     },
   };
 }

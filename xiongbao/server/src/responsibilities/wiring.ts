@@ -11,7 +11,6 @@ import {
   parseApprovalContinuation,
   parseApprovalResult,
 } from "../approvals/types";
-import { voidedReasonAfter } from "../approvals/voided-after";
 import type { AuditInitiator, AuditStore } from "../audit";
 import type { ChannelStore } from "../channels/routes";
 import type { ComputerGateway } from "../computer/gateway";
@@ -26,6 +25,7 @@ import {
 } from "../routines/run-turn";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import { reasonOfRun } from "../tenant/void-actions";
 import type { HoldConversation } from "../threads/one-at-a-time";
 import { markUntrusted } from "../untrusted-content";
 import { createWorkQueue } from "../work/queue";
@@ -117,11 +117,12 @@ export function createServerResponsibilityEngine(deps: {
         ? { accessRevokedOf: deps.accessRevokedOf }
         : {}),
       ...(deps.signInOf ? { signInOf: deps.signInOf } : {}),
-      voidedReasonOf: ({ ownerUserId, continuation }) =>
+      voidedReasonOf: ({ ownerUserId, runId, continuation }) =>
         runAsTenant(ownerUserId, () =>
-          voidedReasonAfter(
+          reasonOfRun(
             database,
             ownerUserId,
+            runId,
             continuation?.waiting.approvalId,
           ),
         ),
