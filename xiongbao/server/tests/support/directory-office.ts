@@ -41,7 +41,11 @@ export const aWhileLater = () =>
 
 /** The people screen's requests, by whoever is signed in, over the server's own routes. */
 export function office(
-  options: { configured?: boolean; now?: () => Date } = {},
+  options: {
+    configured?: boolean;
+    now?: () => Date;
+    onUnbound?: Parameters<typeof createDirectoryClaims>[3];
+  } = {},
 ) {
   const args = Array.from({ length: 40 }) as never[];
   args[0] = loadConfig(testEnvironment()) as never;
@@ -67,6 +71,7 @@ export function office(
         database,
         "directory",
         options.now,
+        options.onUnbound,
       ),
     } as never;
   const app = (

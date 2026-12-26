@@ -860,19 +860,23 @@ ways to check.
 - **Not the same person** keeps the directory off that account, and refuses that person's company
   sign-in to it. Two people have had its address then, so no new sign-in joins the account by that
   address any more, GitHub's and Google's included. Those already on it go on working. If theirs was
-  joined to it already, they were in, so it is taken off with whatever was set up on the account from
-  that moment on: other sign-ins (unless the account has no older one: then those stay, and the page
-  says to go through them with the owner), the 熊宝 account, paired computers, chat accounts and other
-  places Bots answer in, and linked outside accounts, which have to be connected again. Invitations sent
-  from the account since then that nobody has used stop working. Codes nobody has used yet are void, phones registered since get no more notifications until those are switched on
-  again, and everybody signed in to the account is signed out (signing in works again a few seconds
-  later). Nobody can tell which of these were the owner's own, so the owner signs in as before and sets
-  theirs up again, except for the other sign-ins; what was there before stays. The trail lists what was
-  disconnected. What was made in the account meanwhile (Bots, routines, app connections, files, people
-  who came in on an invitation) is left for the owner to look through. Without such a sign-in on the account nothing is taken off, a 熊宝
-  account included. That is also so when the account has a company sign-in with another id than the
-  directory sent, which then goes on opening it. The page says so. If that one is theirs, correct the
-  `externalId` mapping, and answer once the directory has sent them again.
+  joined to it already, they were in, so it is taken off with whatever was set up on the account
+  from that moment on: other sign-ins (unless the account has no older one: then those stay, and the
+  page says to go through them with the owner), the 熊宝 account, paired computers, chat accounts and
+  other places Bots answer in, and linked outside accounts, which have to be connected again.
+  Invitations sent from the account since then that nobody has used stop working. What was arranged
+  by a 熊宝 account that is taken off this way stops too, as when that account is disabled: routines
+  and goals are paused and approvals not carried out yet are asked again, for the owner to look at.
+  Codes nobody has used yet are void, phones registered since get no more notifications until those
+  are switched on again, and everybody signed in to the account is signed out (signing in works
+  again a few seconds later). Nobody can tell which of these were the owner's own, so the owner
+  signs in as before and sets theirs up again, except for the other sign-ins; what was there before
+  stays. The trail lists what was disconnected. What was made in the account meanwhile (Bots,
+  routines, app connections, files, people who came in on an invitation) is left for the owner to
+  look through. Without such a sign-in on the account nothing is taken off, a 熊宝 account included.
+  That is also so when the account has a company sign-in with another id than the directory sent,
+  which then goes on opening it. The page says so. If that one is theirs, correct the `externalId`
+  mapping, and answer once the directory has sent them again.
 
   All of that goes on holding for that account when the directory moves the person to another address. Give
   them another address in the directory; they get an account of their own. Nobody can say this of their own

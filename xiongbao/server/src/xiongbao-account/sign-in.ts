@@ -594,6 +594,8 @@ export async function pauseAccountWork(
     abortRun: (input: { tenantId: string; runId: string }) => Promise<unknown>;
   },
   userId: string,
+  /** 对应已经解掉了（`unbound.ts`），照样停。 */
+  { unbound = false }: { unbound?: boolean } = {},
 ): Promise<{
   routines: number;
   automations: number;
@@ -606,7 +608,7 @@ export async function pauseAccountWork(
   const { database } = deps;
   const link = await linkOf(database, userId);
   const email = await emailOf(database, userId);
-  if (!link || !hasOwnSignIn(email))
+  if ((!link && !unbound) || !hasOwnSignIn(email))
     return {
       routines: 0,
       automations: 0,

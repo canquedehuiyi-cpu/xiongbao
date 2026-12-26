@@ -877,6 +877,7 @@ import {
   ACCOUNT_NOTICE_ROUTE,
   createAccountNoticeRoutes,
 } from "./xiongbao-account/status-routes";
+import { createUnboundCut } from "./xiongbao-account/unbound";
 
 const config = loadConfig();
 // Before anything resolves a capability or reads an enterprise setting. See edition.ts.
@@ -5600,6 +5601,32 @@ await startupLifecycle.run(async (startup) => {
         }),
       );
   };
+  /** 熊宝账号这条路断开以后，正在跑的都停下。 */
+  const stopAccountWork = async (userId: string) => {
+    // 登录已经退出，开着的旧页面也断开：它一断就会去问自己是谁，然后回到登录页。
+    await announceSessionEnded(database, userId);
+    await phoneTaskRunner?.cancel(userId);
+    // 人整个停了，正在答的对话都停；只关掉熊宝账号这条路的，凭原来的登录跑着的留下。
+    const whole = await isAccessRevoked(database, userId);
+    const keepOwn = !whole && !(await ownAlsoEnds(userId));
+    await localThreadRunner.stopTenant(userId, { keepOwn });
+    // 停下之前的那一刻又排给电脑的、又停下来等本人的，也收回来。
+    const endWaits = await runAsTenant(userId, () =>
+      database.transaction(async (transaction) => {
+        await dropWaitingActions(transaction, userId, { keepOwn });
+        await takeBackAcpTurns(transaction, userId, { keepOwn });
+        // 只断开熊宝账号的，断开时已经收过一遍；整个人停用的不在这里收。
+        if (whole) return undefined;
+        return takeBackWaits(transaction, userId, {
+          keepOwn,
+          board: taskProjector,
+          tell: tellEndedWait,
+        });
+      }),
+    );
+    endWaits?.();
+    await tellDroppedTurns?.(userId);
+  };
   const accountService =
     config.xiongbaoAccount && accountClient && accountSessions
       ? createAccountService({
@@ -5611,31 +5638,7 @@ await startupLifecycle.run(async (startup) => {
             ? { plans: config.xiongbaoAccount.plans }
             : {}),
           ssoRequired: ssoOnly,
-          onDisabled: async (userId) => {
-            // 登录已经退出，开着的旧页面也断开：它一断就会去问自己是谁，然后回到登录页。
-            await announceSessionEnded(database, userId);
-            await phoneTaskRunner?.cancel(userId);
-            // 人整个停了，正在答的对话都停；只关掉熊宝账号这条路的，凭原来的登录跑着的留下。
-            const whole = await isAccessRevoked(database, userId);
-            const keepOwn = !whole && !(await ownAlsoEnds(userId));
-            await localThreadRunner.stopTenant(userId, { keepOwn });
-            // 停下之前的那一刻又排给电脑的、又停下来等本人的，也收回来。
-            const endWaits = await runAsTenant(userId, () =>
-              database.transaction(async (transaction) => {
-                await dropWaitingActions(transaction, userId, { keepOwn });
-                await takeBackAcpTurns(transaction, userId, { keepOwn });
-                // 只断开熊宝账号的，断开时已经收过一遍；整个人停用的不在这里收。
-                if (whole) return undefined;
-                return takeBackWaits(transaction, userId, {
-                  keepOwn,
-                  board: taskProjector,
-                  tell: tellEndedWait,
-                });
-              }),
-            );
-            endWaits?.();
-            await tellDroppedTurns?.(userId);
-          },
+          onDisabled: stopAccountWork,
           pauseWork,
           takeBackUndone: (transaction, userId) =>
             takeBackUndone(transaction, userId, taskProjector, tellEndedWait),
@@ -7401,6 +7404,18 @@ await startupLifecycle.run(async (startup) => {
             directoryClaims: createDirectoryClaims(
               database,
               scimStatus(process.env).connectionId,
+              undefined,
+              createUnboundCut({
+                takeBackUndone: (transaction, userId) =>
+                  takeBackUndone(
+                    transaction,
+                    userId,
+                    taskProjector,
+                    tellEndedWait,
+                  ),
+                abortRun: accountWork.abortRun,
+                stopRunning: stopAccountWork,
+              }),
             ),
           }
         : {}),

@@ -33,6 +33,7 @@ import {
 import { alias } from "drizzle-orm/pg-core";
 import { commitWithAudit, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
+import { isDeadlock } from "../db/deadlock";
 import {
   accounts,
   type DIRECTORY_BASES,
@@ -269,6 +270,15 @@ export function createDirectoryClaims(
   /** The SCIM connection this deployment has (`SCIM_CONNECTION_ID`). */
   connectionId: string,
   now: () => Date = () => new Date(),
+  /**
+   * Stops what was arranged by the 熊宝 account that has just been taken off somebody's account, as its
+   * being disabled does (`xiongbao-account/unbound.ts`). Part of the answer's transaction, and what it
+   * gives back is for once that has been committed.
+   */
+  onUnbound?: (
+    transaction: Transaction,
+    userId: string,
+  ) => Promise<() => Promise<void>>,
 ) {
   /** The database, or the transaction a caller has open. */
   type Statements = Pick<Database, "select" | "update">;
@@ -823,7 +833,8 @@ export function createDirectoryClaims(
     work: Parameters<typeof commitWithAudit<DirectoryClaimRefusal | T>>[1],
   ): Promise<DirectoryClaimRefusal | T> =>
     commitWithAudit(database, work).catch((error) => {
-      if (sqlState(error) === LOCK_NOT_AVAILABLE) return "busy";
+      if (sqlState(error) === LOCK_NOT_AVAILABLE || isDeadlock(error))
+        return "busy";
       throw error;
     });
 
@@ -850,7 +861,8 @@ export function createDirectoryClaims(
   async function answer(
     given: DirectoryClaimAnswer,
   ): Promise<DirectoryClaimRefusal | "answered"> {
-    return settling(async (audit, transaction) => {
+    let stop: (() => Promise<void>) | undefined;
+    const done = await settling(async (audit, transaction) => {
       const claim = await hold(transaction, given, given.by);
       if (typeof claim === "string") return claim;
       if (claim.decision && !claim.decision.lapsed) return "settled";
@@ -883,6 +895,10 @@ export function createDirectoryClaims(
             claim.account.userId,
             claim.directory.externalId,
           );
+      if (onUnbound && disconnected.includes("xiongbao-account"))
+        stop = await asDeployment(transaction, () =>
+          onUnbound(transaction, claim.account.userId),
+        );
       const event = onTheTrail(claim, given.by);
       await recordAuditEvent(audit, {
         eventType: same
@@ -897,8 +913,10 @@ export function createDirectoryClaims(
           ...(disconnected.length > 0 ? { disconnected } : {}),
         },
       });
-      return "answered";
+      return "answered" as const;
     });
+    if (done === "answered") await stop?.();
+    return done;
   }
 
   /** Take an answer back, before the directory has acted on it. */
