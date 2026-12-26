@@ -1,0 +1,55 @@
+import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
+import { runEndsWithAccount } from "../xiongbao-account/sign-in";
+import { mintRunAssertion, readRunAssertion } from "./callback-token";
+
+/**
+ * What the deployment tells a remote Bot about the run it is starting.
+ *
+ * Signed with the encryption key the server holds, so the runtime module never holds a secret. The Bot
+ * hands this back when it calls a tool, and it is where the Bot id and the person's name come
+ * from: its own token proves which agent is calling, this proves who it is calling for, and
+ * neither is read out of the request body any more.
+ *
+ * Kept outside index.ts for the reason `handoff-signing.ts` is: a test signs as production does.
+ */
+export const createRunSigner =
+  (encryptionKey: string) =>
+  (
+    actorId: string,
+    initiator: AuditInitiator = PERSON_INITIATOR,
+    // How deep in a Bot-to-Bot chain a headless turn already is; see createGroupConversations.
+    depth?: number,
+  ) =>
+  (
+    botId: string,
+    runId: string,
+    threadId?: string,
+    previousAssertion?: unknown,
+  ): string => {
+    // The runner has noted it by now: a run is signed as the Bot is started.
+    const ends = runEndsWithAccount(runId, actorId)
+      ? { endsWithAccount: runId }
+      : {};
+    const previous = readRunAssertion(previousAssertion, encryptionKey);
+    if (previous?.handoff) {
+      if (previous.botId !== botId || previous.actorId !== actorId)
+        throw new Error(
+          "The delegated run identity does not match this Bot and owner.",
+        );
+      // The hop's own statement, except whether the run answering it now ends with the account.
+      const { endsWithAccount: _of, ...hop } = previous;
+      return mintRunAssertion({ ...hop, ...ends }, encryptionKey);
+    }
+    return mintRunAssertion(
+      {
+        botId,
+        actorId,
+        runId,
+        ...(threadId === undefined ? {} : { threadId }),
+        initiator,
+        ...(depth ? { depth } : {}),
+        ...ends,
+      },
+      encryptionKey,
+    );
+  };

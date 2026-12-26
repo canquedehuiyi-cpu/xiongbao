@@ -315,7 +315,7 @@ export function createApprovalRoutes(
         context.var.actor.id,
         context.req.param("id"),
         input.response,
-        { inConversation: input.inConversation ?? false },
+        { inConversation: input.inConversation ?? false, via: "web" },
       ),
     );
   });

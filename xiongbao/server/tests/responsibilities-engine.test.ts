@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import {
   BUSY_RETRY,
@@ -40,9 +41,10 @@ function runContext(): ResponsibilityRunContext {
 function fixture(
   runTurn: (
     input: ResponsibilityRunContext & { signal: AbortSignal },
-  ) => Promise<{ replyText: string }>,
+  ) => Promise<{ replyText: string; stopped?: true }>,
 ) {
   const outcomes: ResponsibilityRunOutcome[] = [];
+  const replied: string[] = [];
   const finished: string[] = [];
   const context = runContext();
   let available = true;
@@ -86,8 +88,9 @@ function fixture(
       },
     },
     runTurn,
+    onReply: async (_run, text) => void replied.push(text),
   });
-  return { engine, outcomes, finished };
+  return { engine, outcomes, finished, replied };
 }
 
 test("validates finite goals and authenticated normalized event shape", () => {
@@ -174,6 +177,23 @@ test("a failed selected-agent turn is recorded and never silently retried", asyn
   expect(outcomes).toEqual([
     { status: "failed", error: "Agent transport unavailable" },
   ]);
+});
+
+test("a turn its person stopped half-way did not reach the goal: its half reply is neither the result nor sent, and it is not retried", async () => {
+  let calls = 0;
+  const { engine, outcomes, replied } = fixture(async () => {
+    calls += 1;
+    return { replyText: "我先看看", stopped: true };
+  });
+  const report = await engine.dispatch({ owner: "replica-1" });
+  await engine.dispatch({ owner: "replica-2" });
+  expect(calls).toBe(1);
+  expect(report).toMatchObject({
+    succeeded: [],
+    failed: [{ runId: "run-1", error: RUN_ENDED_EARLY }],
+  });
+  expect(outcomes).toEqual([{ status: "failed", error: RUN_ENDED_EARLY }]);
+  expect(replied).toEqual([]);
 });
 
 /**

@@ -1,5 +1,7 @@
+import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq, isNull, sql } from "drizzle-orm";
+import { arrangedBy } from "../approvals/arranged-by";
 import {
   type ApprovalContinuation,
   parseApprovalContinuation,
@@ -13,6 +15,22 @@ import {
 } from "../db/schema";
 import { responsibilityRuns } from "../db/schema/responsibilities";
 import type { DeliveryScope } from "../delivery/types";
+import type { TaskProjector } from "../tasks/projector";
+import {
+  currentSignIn,
+  stoppedFromHere,
+  stoppedInQueue,
+  withWorkSignIn as withSignInOf,
+} from "../tenant/sign-in-frame";
+import { carriedOn, carryingOn } from "../threads/stopped-runs";
+import {
+  AccountCutError,
+  QUEUED_CUT_REASON,
+  STARTED_TURN_CUT_REASONS,
+  signInOfWork,
+  untilCut,
+  withWorkSignIn,
+} from "../xiongbao-account/sign-in";
 import { signInToolResult } from "./service";
 import type { SignInRequestRecord } from "./types";
 
@@ -58,7 +76,7 @@ export function createWaitResumer(deps: {
     messageId: string;
     /** What the turn waited on, for a group to find the row that waits. */
     waitKey: string;
-  }): Promise<{ replyText?: string }>;
+  }): Promise<{ replyText?: string; stopped?: true }>;
   recordReply(input: {
     ownerUserId: string;
     channelId: string;
@@ -71,8 +89,10 @@ export function createWaitResumer(deps: {
    * would hear of the failure. Absent, or answering nothing, the failure goes to whoever asked.
    */
   failedUnheard?(error: unknown): string | undefined;
+  /** The board, whose card of a turn cut before it could go on is closed here: no turn is there to. */
+  board?: Pick<TaskProjector, "finished">;
 }) {
-  return async (answer: WaitAnswer) => {
+  const resume = async (answer: WaitAnswer) => {
     const [waitingRun] = await deps.database
       .select({ id: responsibilityRuns.id, status: responsibilityRuns.status })
       .from(responsibilityRuns)
@@ -90,41 +110,102 @@ export function createWaitResumer(deps: {
     }
     const snapshot = parseApprovalContinuation(answer.continuation);
     const messageId = answer.messageId(snapshot);
-    let outcome: { replyText?: string } = {};
-    let stoppedAgain: string | undefined;
+    const waitedOn = sql`${routineRuns.waiting}->>${answer.key} = ${answer.id}`;
+    const arranged = await arrangedBy(
+      deps.database,
+      answer.ownerUserId,
+      snapshot.initiator,
+    );
+    let neverStarted = false;
+    const carryOn = async () => {
+      try {
+        return await deps.continueTurn({
+          ownerUserId: answer.ownerUserId,
+          botId: answer.botId,
+          snapshot,
+          result: { content: answer.content },
+          messageId,
+          waitKey: answer.id,
+        });
+      } catch (error) {
+        if (
+          error instanceof HeadlessToolSuspension ||
+          !(
+            error instanceof AccountCutError ||
+            (await stoppedInQueue(answer.ownerUserId))
+          )
+        )
+          throw error;
+        // The runner's own refusal: it was cut before the turn could start.
+        neverStarted =
+          !(error instanceof AccountCutError) &&
+          error instanceof Error &&
+          error.message === QUEUED_CUT_REASON;
+        throw new AccountCutError(
+          neverStarted ? QUEUED_CUT_REASON : STARTED_TURN_CUT_REASONS.not_done,
+        );
+      }
+    };
+    /*
+     * An arranged turn is carried on as what it was arranged with, so a cut stops the right ones. Any other
+     * one, like the wait it comes from, cannot be shown to be the original sign-in's. The cut may come while
+     * the Bot is still being made ready, and the account may be back a moment later, so what a cut ended is
+     * asked again when the turn starts. One the person answered on the web with their own sign-in is theirs.
+     */
+    const inAccount = async () => {
+      const signIn =
+        arranged &&
+        (await signInOfWork(deps.database, answer.ownerUserId, arranged));
+      const takenBack = stoppedFromHere(answer.ownerUserId);
+      if (signIn?.via === "own")
+        return withWorkSignIn(answer.ownerUserId, "own", carryOn, takenBack);
+      const via = signIn?.via ?? (await currentSignIn(answer.ownerUserId));
+      if (via === "own") return carryOn();
+      const cutSince = await untilCut(
+        deps.database,
+        answer.ownerUserId,
+        snapshot.runId,
+      );
+      const stopped = async () => (await takenBack()) || (await cutSince());
+      return signIn
+        ? withWorkSignIn(answer.ownerUserId, via, carryOn, stopped)
+        : withSignInOf(answer.ownerUserId, via, carryOn, stopped);
+    };
+    let outcome: { replyText?: string; stopped?: true } = {};
+    let stoppedAgain: HeadlessToolSuspension | undefined;
+    // The person's 熊宝 account was cut while the turn was carried on: it is not tried again.
+    let cut: string | undefined;
+    // Over and not done, with nobody left to hear of it: said in the conversation.
     let gaveUp: string | undefined;
     try {
-      outcome = await deps.continueTurn({
-        ownerUserId: answer.ownerUserId,
-        botId: answer.botId,
-        snapshot,
-        result: { content: answer.content },
-        messageId,
-        waitKey: answer.id,
-      });
+      outcome = await inAccount();
     } catch (error) {
-      if (error instanceof HeadlessToolSuspension) stoppedAgain = error.message;
+      if (error instanceof HeadlessToolSuspension) stoppedAgain = error;
+      else if (error instanceof AccountCutError) cut = error.message;
       else {
         gaveUp = deps.failedUnheard?.(error);
         if (!gaveUp) throw error;
       }
     }
-    // A routine firing that was waiting on this is finished now, as after an approval. Before anything is
-    // written into the conversation, which may be gone: the firing would ask for the person for ever.
-    await deps.database
+    // Cut, given up, or stopped half-way by its person.
+    const undone =
+      cut ?? gaveUp ?? (outcome.stopped ? RUN_ENDED_EARLY : undefined);
+    // A routine firing that was waiting on this is finished now, as after an approval, or waits on. Before
+    // anything is written into the conversation, which may be gone: it would ask for the person for ever.
+    const settled = await deps.database
       .update(routineRuns)
-      .set({
-        status: gaveUp ? "failed" : "succeeded",
-        finishedAt: new Date(),
-        error: gaveUp ?? null,
-        waiting: null,
-      })
-      .where(
-        and(
-          eq(routineRuns.status, "waiting"),
-          sql`${routineRuns.waiting}->>${answer.key} = ${answer.id}`,
-        ),
-      );
+      .set(
+        stoppedAgain
+          ? { waiting: stoppedAgain.waiting, error: stoppedAgain.message }
+          : {
+              status: undone ? "failed" : "succeeded",
+              finishedAt: new Date(),
+              error: undone ?? null,
+              waiting: null,
+            },
+      )
+      .where(and(eq(routineRuns.status, "waiting"), waitedOn))
+      .returning({ id: routineRuns.id });
     const channelId = await channelFor(
       deps.database,
       answer.ownerUserId,
@@ -135,7 +216,7 @@ export function createWaitResumer(deps: {
         ownerUserId: answer.ownerUserId,
         channelId,
         botId: answer.botId,
-        text: outcome.replyText,
+        text: replyShown({ ...outcome, replyText: outcome.replyText }),
         messageId,
       });
     // The conversation's last line says what it waits on now.
@@ -144,18 +225,30 @@ export function createWaitResumer(deps: {
         ownerUserId: answer.ownerUserId,
         channelId,
         botId: answer.botId,
-        text: stoppedAgain,
+        text: stoppedAgain.message,
         messageId: `${messageId}:waiting`,
       });
-    if (channelId && gaveUp)
+    if (channelId && (cut ?? gaveUp))
       await deps.recordReply({
         ownerUserId: answer.ownerUserId,
         channelId,
         botId: answer.botId,
-        text: gaveUp,
-        messageId: `${messageId}:failed`,
+        text: (cut ?? gaveUp) as string,
+        messageId: `${messageId}:${cut ? "cut" : "failed"}`,
       });
+    if (neverStarted)
+      for (const runRef of [
+        ...settled.map(({ id }) => id),
+        snapshot.cardRef ?? snapshot.runId,
+      ])
+        await deps.board?.finished({
+          tenantId: answer.ownerUserId,
+          runRef,
+          stopped: true,
+          keepFailed: true,
+        });
   };
+  return (answer: WaitAnswer) => carryingOn(answer.id, () => resume(answer));
 }
 
 /**
@@ -176,6 +269,7 @@ export function createSignInResumer(
   const resume = createWaitResumer(deps);
   return async (request: SignInRequestRecord) => {
     if (!request.continuation) return;
+    // Answered already, so a cut finds nothing of it to take back: how it ended is not asked again.
     await resume({
       key: "signInRequestId",
       id: request.id,
@@ -186,6 +280,7 @@ export function createSignInResumer(
       messageId: (snapshot) =>
         `sign-in-result:${request.id}:${snapshot.toolCallId}`,
     });
+    carriedOn(request.id);
   };
 }
 

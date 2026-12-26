@@ -33,6 +33,7 @@ import { createWaitResumer } from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createMemoryPasswordStore } from "../src/passwords/store";
 import type { SignInRequestRecord } from "../src/passwords/types";
+import { beginTurn, endTurn } from "../src/tasks/turn-cards";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -247,11 +248,23 @@ async function world(label: string, waits: { maxMs: number; pollMs: number }) {
     args: unknown,
     toolCallId: string,
     signal: AbortSignal = new AbortController().signal,
+    /** The turn's own time limit, running out while the tool waits. */
+    timeUp?: AbortSignal,
   ) =>
     runAsTenant(tenant, () =>
       withApprovalContext(
         snapshotFor(`thread-${label}-${suite}`, toolCallId, name),
-        () => tool(name).execute(args, { toolCallId, signal }),
+        () =>
+          tool(name).execute(args, {
+            toolCallId,
+            signal,
+            ...(timeUp
+              ? {
+                  forPerson: <T>(wait: (timeUp: AbortSignal) => Promise<T>) =>
+                    wait(timeUp),
+                }
+              : {}),
+          }),
       ),
     );
   const resumed: Resumed[] = [];
@@ -400,6 +413,28 @@ describe("computer_request_help waits for the person", () => {
     expect(result.stopped).toBe(true);
     expect(w.computer.handoffs.get("req-h5")?.status).toBe("cancelled");
     expect(await w.rows()).toHaveLength(0);
+  });
+
+  test("Stop as the wait is being recorded leaves nothing behind that would carry the turn on", async () => {
+    const w = await world("help-stop-late", { maxMs: 40, pollMs: 10 });
+    const stop = new AbortController();
+    const open = w.store.open.bind(w.store);
+    w.store.open = async (input) => {
+      const row = await open(input);
+      stop.abort();
+      return row;
+    };
+    const result = (await w.call(
+      "computer_request_help",
+      { reason: "Sign in" },
+      "h9",
+      stop.signal,
+    )) as Record<string, unknown>;
+    expect(result.stopped).toBe(true);
+    expect((await w.rows()).map(({ status }) => status)).toEqual(["done"]);
+    w.computer.handBack("req-h9");
+    await Promise.all(await w.sweep.tick());
+    expect(w.resumed).toHaveLength(0);
   });
 
   test("a person who holds the wheel still has the Bot's own actions refused: the tool stops the turn, it does not act", async () => {
@@ -642,11 +677,84 @@ describe("computer_request_sign_in waits for the person", () => {
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(result.stopped).toBe(true);
   });
+
+  test("Stop during the last look does not hang the turn on the request", async () => {
+    const w = await world("signin-stop-late", { maxMs: 0, pollMs: 10 });
+    const stop = new AbortController();
+    const request = w.signInStore.request.bind(w.signInStore);
+    w.signInStore.request = async (owner, id) => {
+      stop.abort();
+      return request(owner, id);
+    };
+    const result = (await w.call(
+      "computer_request_sign_in",
+      args,
+      "g6",
+      stop.signal,
+    )) as Record<string, unknown>;
+    expect(result.stopped).toBe(true);
+    const [open] = await w.signInStore.pendingRequests(w.tenant);
+    expect(open?.continuation ?? null).toBeNull();
+  });
 });
 
 /* ------------------------------------------------------------------------------------------------
  * The sweep and the resume
  * ---------------------------------------------------------------------------------------------- */
+
+/** 流程的一步靠它分清：这一轮自己先到时限的，记没做完；工具先等满的，群组流程停着等他点「我处理完了」。 */
+test.each([
+  {
+    name: "computer_request_help",
+    args: { reason: "Sign in" },
+  },
+  {
+    name: "computer_request_sign_in",
+    args: { site: "https://example.com", reason: "the report" },
+  },
+])(
+  "$name ：是这一轮先到了时限，还是工具先等满，写在等的原因里",
+  async ({ name, args }) => {
+    const w = await world(name, { maxMs: 60, pollMs: 10 });
+    const none = new AbortController().signal;
+    const waited = await suspension(w.call(name, args, "o1", none));
+    expect(waited.waiting.outOfTime).toBeUndefined();
+    const cutShort = await suspension(
+      w.call(name, args, "o2", none, AbortSignal.timeout(20)),
+    );
+    expect(cutShort.waiting.outOfTime).toBe(true);
+  },
+);
+
+/**
+ * 自动任务、例行任务的卡不是按这一轮的编号开的。没记下是哪张，本人处理完接着做的那一轮就另开一张对不上号的待查收，
+ * 还多扣一次任务（审计 F04，等批准的早就记着）。
+ */
+test("请本人到电脑前、去登录：接着做要用的那一段记着原来那张卡", async () => {
+  const w = await world("own-card", { maxMs: 60, pollMs: 10 });
+  const runId = `run-${suite}`;
+  beginTurn(runId, "the-firing");
+  try {
+    await suspension(
+      w.call("computer_request_help", { reason: "Sign in" }, "c1"),
+    );
+    await suspension(
+      w.call(
+        "computer_request_sign_in",
+        { site: "https://example.com", reason: "the report" },
+        "c2",
+      ),
+    );
+  } finally {
+    endTurn(runId);
+  }
+  const [wait] = await w.rows();
+  const [request] = [...w.signInStore.requests.values()].filter(
+    ({ ownerUserId }) => ownerUserId === w.tenant,
+  );
+  for (const { continuation } of [wait, request] as { continuation: unknown }[])
+    expect(parseApprovalContinuation(continuation).cardRef).toBe("the-firing");
+});
 
 describe("the sweep", () => {
   test("two sweeps over one wait carry the turn on once", async () => {

@@ -12,6 +12,7 @@ tests/acp-permissions.test.ts
 tests/acp-relay.test.ts
 tests/acp-translate.test.ts
 tests/acp-turns.integration.test.ts
+tests/action-became.test.ts
 tests/activity-folder-actions.integration.test.ts
 tests/activity-plumbing-rows.integration.test.ts
 tests/activity-report-counts.integration.test.ts
@@ -722,6 +723,7 @@ tests/proactive.test.ts
 tests/production-loader-boundary.test.ts
 tests/profile-routes.test.ts
 tests/project-context.integration.test.ts
+tests/project-wiki-account-cut.integration.test.ts
 tests/project-wiki-context.integration.test.ts
 tests/project-wiki-generate.integration.test.ts
 tests/project-wiki-index.test.ts
@@ -896,7 +898,10 @@ tests/staffing-store.integration.test.ts
 tests/stall-guard.test.ts
 tests/starter-tour-routes.test.ts
 tests/step-hints.test.ts
+tests/stopped-turns-real-agents.integration.test.ts
+tests/stopped-turns.integration.test.ts
 tests/stream-keep-alive.test.ts
+tests/stream-sign-out.test.ts
 tests/subagent-budget.test.ts
 tests/subagent-folding.test.ts
 tests/subagent-model.test.ts
@@ -1049,5 +1054,11 @@ tests/work-queue.integration.test.ts
 tests/workbuddy-judge-workflow.test.ts
 tests/workspace-files-written.test.ts
 tests/wrap-up-wiring.test.ts
+tests/xiongbao-account-cut-afterwards.integration.test.ts
+tests/xiongbao-account-cut-consent.integration.test.ts
+tests/xiongbao-account-cut-others-see.integration.test.ts
+tests/xiongbao-account-cut-turns.integration.test.ts
+tests/xiongbao-account-cut-waits.integration.test.ts
+tests/xiongbao-account-link.integration.test.ts
 tests/xiongbao-package-skill-copy.test.ts
 tests/xiongbao-package.test.ts

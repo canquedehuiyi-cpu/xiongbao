@@ -150,10 +150,12 @@ describe("跟进（wake_up）", () => {
     hold?: HoldConversation,
     /** 还在这个循环手里没有：中间被取消，就放不回去了。 */
     stillMine = true,
+    stopped?: true,
   ) {
     const released: Record<string, unknown>[] = [];
     const runIds: unknown[] = [];
     const settled: { status: string; detail?: string }[] = [];
+    const told: string[] = [];
     let turns = 0;
     const wake = createWakeUpRunner({
       queue: {
@@ -192,16 +194,18 @@ describe("跟进（wake_up）", () => {
         get: async () => null,
         direct: async () =>
           ({ id: "c1", threadId: "t1" }) as unknown as AgentChannel,
-        recordActivity: async () => {},
+        recordActivity: async (_actor, _channel, { text }) =>
+          void told.push(text),
       },
       runTurn: async ({ runId }) => {
         turns += 1;
         runIds.push(runId);
-        return { replyText: "done" };
+        return { replyText: "done", ...(stopped ? { stopped } : {}) };
       },
+      notify: async (_scope, { text }) => void told.push(text),
       quietUntil,
     });
-    return { wake, released, settled, runIds, turns: () => turns };
+    return { wake, released, settled, runIds, told, turns: () => turns };
   }
 
   test("对话里有别的活：放回队列等它做完，不算一次尝试；等满两个小时才算没做成", async () => {
@@ -287,6 +291,13 @@ describe("跟进（wake_up）", () => {
     expect(released).toHaveLength(0);
     expect(turns()).toBe(1);
     expect(report.ran).toEqual(["wake:1"]);
+  });
+
+  test("本人叫停了这一轮：说了一半的话不当成消息去告诉他", async () => {
+    const { wake, told } = runner(awake, {}, undefined, true, true);
+    const report = await runAsTenant("platform", () => wake.sweep());
+    expect(report).toEqual({ ran: [], skipped: ["wake:1"] });
+    expect(told).toEqual([]);
   });
 
   test("不在安静时段照旧，报告里也没有 deferred 这一项", async () => {

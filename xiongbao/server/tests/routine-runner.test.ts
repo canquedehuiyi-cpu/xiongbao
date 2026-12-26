@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import type { AgentActor } from "../src/agents/profile-types";
@@ -327,6 +328,20 @@ describe("createRoutineRunner", () => {
     expect(recorded.finished).toEqual([
       { runId: RUN_ID, status: "failed", error: "the model refused" },
     ]);
+  });
+
+  test("a turn its person stopped half-way is recorded as a failure, and its half reply is not said", async () => {
+    const { runner, recorded } = harness({
+      runTurn: async () => ({ replyText: "先看了第一段", stopped: true }),
+      failures: 2,
+    });
+
+    await runner.run(RUN_ID);
+
+    expect(recorded.finished).toEqual([
+      { runId: RUN_ID, status: "failed", error: RUN_ENDED_EARLY },
+    ]);
+    expect(recorded.activity).toEqual([]);
   });
 
   test("says so once on the first failure after a success", async () => {

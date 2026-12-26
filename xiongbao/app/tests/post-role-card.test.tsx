@@ -16,11 +16,10 @@ import {
 } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { queryClient } from "@/query-client";
-import { settleReactWork } from "./settle-react-work";
-
 import { PostRoleCard, rolesOf } from "@/components/tasks/post-role-card";
+import { queryClient } from "@/query-client";
 import { sourceLabelOf } from "@/routes/_authed/_app/tasks";
+import { settleReactWork } from "./settle-react-work";
 
 /*
  * 看板上的「派给岗位」：岗位取自你自己的员工的头衔，放一张卡、撤一张没人领的；自领卡的子标签读作「员工自领」。
@@ -151,6 +150,25 @@ test("还没人领的卡列在下面，可以撤；被领走的不列", async ()
   fireEvent.click(await view.findByRole("button", { name: "撤掉「等人领」" }));
   await waitFor(() => expect(withdrawn).toEqual(["x1"]));
   expect(view.queryByText(/已被领/)).toBeNull();
+});
+
+test("熊宝账号断开时停下的卡写明已暂停、去哪里恢复；没有这样的卡就不提", async () => {
+  const card = { role: "前端", urgent: false, status: "open" };
+  cards = [{ ...card, id: "x1", title: "等人领", accountPausedAt: null }];
+  serving();
+  const view = await draw(<PostRoleCard />);
+  fireEvent.click(view.getByRole("button", { name: "派给岗位" }));
+  await view.findByText("等人领");
+  expect(view.queryByText(/已暂停/)).toBeNull();
+  cards.push({
+    ...card,
+    id: "x2",
+    title: "停下的",
+    accountPausedAt: "2026-12-25T00:00:00.000Z",
+  });
+  await queryClient.invalidateQueries();
+  await view.findByText("· 前端 · 已暂停");
+  await view.findByText(/已暂停的是熊宝账号停用或注销时停下的/);
 });
 
 test("自领卡的子标签读作「员工自领」，心跳起的读作「心跳」", () => {

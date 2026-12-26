@@ -11,11 +11,7 @@
  * is closed with that said in the conversation.
  */
 import { runAsClaimedTenant, runAsTenant } from "../tenant/context";
-import {
-  currentSignIn,
-  type SignedInWith,
-  withWorkSignIn,
-} from "../tenant/sign-in-frame";
+import { currentSignIn, type SignedInWith } from "../tenant/sign-in-frame";
 import {
   askAgainIn,
   backToWaiting,
@@ -159,9 +155,9 @@ export function createSignInTurns(deps: {
       const claimed = await runAsClaimedTenant(
         item,
         item.payload.ownerUserId,
+        (tenant) => carryOn(item, tenant),
         // What it does counts as done with the sign-in its person answered with.
-        (tenant) =>
-          withWorkSignIn(tenant, viaOf(item), () => carryOn(item, tenant)),
+        async () => viaOf(item),
       );
       const tries = Number(item.payload.tries) || 0;
       if (claimed.ran && claimed.value)

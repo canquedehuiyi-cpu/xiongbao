@@ -1,6 +1,7 @@
 import type { BaseEvent } from "@ag-ui/client";
 import { and, eq } from "drizzle-orm";
 import type { Database } from "../db/client";
+import { loggable } from "../db/query-failure";
 import {
   threadRunEvents,
   threadRunLiveness,
@@ -156,7 +157,11 @@ export class RunEventWriter {
         this.live = true;
         this.headed = true;
       } catch (error) {
-        console.error("thread liveness header failed", threadId, error);
+        console.error(
+          "thread liveness header failed",
+          threadId,
+          loggable(error),
+        );
       }
     });
   }
@@ -260,7 +265,7 @@ export class RunEventWriter {
           throw error;
         }
       } catch (error) {
-        console.error("thread persistence failed", threadId, error);
+        console.error("thread persistence failed", threadId, loggable(error));
       }
     });
   }

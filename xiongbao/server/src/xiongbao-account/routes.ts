@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { type Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { AccountRefusedError, AccountUnreachableError } from "./client";
+import type { createLinkArrival } from "./link-routes";
 import type { AccountService } from "./service";
 
 /**
@@ -14,11 +15,18 @@ import type { AccountService } from "./service";
 export const ACCOUNT_ROUTE = "/api/xiongbao-account";
 const RETURN_COOKIE = "xiongbao_account_return";
 const STATE_COOKIE = "xiongbao_account_state";
-const STATE = /^[a-f0-9]{64}$/;
+/** `state` 前面记着这一趟是什么：`link.` 是去绑定，不是去登录；`again.` 是补走的一趟，免得来回跳个没完。 */
+const TRIP = /^(link\.)?(again\.)?([a-f0-9]{64})$/;
 const TICKET = /^[A-Za-z0-9_-]{16,256}$/;
 
 /** 登录页认得的几种失败，写在地址里。 */
-export type AccountSignInProblem = "expired" | "disabled" | "unavailable";
+export type AccountSignInProblem =
+  | "expired"
+  | "disabled"
+  | "sso"
+  | "unavailable"
+  /** 是去绑定的，回来时原来的账户已经没有登录着。 */
+  | "link";
 
 /** 只留站内的页面路径：别的网站、协议相对地址和接口地址都当没有。 */
 export function pagePath(value: string | undefined): string | undefined {
@@ -36,12 +44,14 @@ export function pagePath(value: string | undefined): string | undefined {
 }
 
 export function createAccountRoutes(deps: {
-  service: Pick<AccountService, "enter">;
+  service: Pick<AccountService, "enter" | "closed">;
   /** 给这个用户开一个会话，答要写进响应的 `Set-Cookie`。 */
   openSession: (userId: string, request: Request) => Promise<string[]>;
   loginUrl: string;
   /** 页面所在的地址。 */
   appUrl: string;
+  /** 从 AIGC 回来的可能是在绑定现有账户，不是登录（`link-routes.ts`）。 */
+  linking?: ReturnType<typeof createLinkArrival>;
 }) {
   const routes = new Hono();
   const cookieOptions = {
@@ -55,13 +65,13 @@ export function createAccountRoutes(deps: {
   const refuse = (context: Context, problem: AccountSignInProblem) =>
     context.redirect(page(`/sign?account=${problem}`), 302);
 
-  /** 带着新的 `state` 去 AIGC 登录。`again` 记下这是补走的一趟，免得来回跳个没完。 */
-  const toLogin = (context: Context, again = false) => {
+  /** 带着新的 `state` 去 AIGC 登录。 */
+  const toLogin = (context: Context, link: boolean, again = false) => {
     const state = randomBytes(32).toString("hex");
     setCookie(
       context,
       STATE_COOKIE,
-      again ? `again.${state}` : state,
+      `${link ? "link." : ""}${again ? "again." : ""}${state}`,
       cookieOptions,
     );
     const url = new URL(deps.loginUrl);
@@ -76,11 +86,16 @@ export function createAccountRoutes(deps: {
     context.header("referrer-policy", "no-referrer");
   });
 
-  routes.get("/start", (context) => {
+  routes.get("/start", async (context) => {
+    const linking =
+      context.req.query("link") === undefined ? undefined : deps.linking;
+    if (!linking) deps.linking?.forget(context);
+    else if (!(await linking.open(context)))
+      return linking.arrive(context, undefined);
     const back = pagePath(context.req.query("redirect"));
     if (back) setCookie(context, RETURN_COOKIE, back, cookieOptions);
     else deleteCookie(context, RETURN_COOKIE, { path: ACCOUNT_ROUTE });
-    return toLogin(context);
+    return toLogin(context, linking !== undefined);
   });
 
   routes.get("/enter", async (context) => {
@@ -88,30 +103,36 @@ export function createAccountRoutes(deps: {
     const asked = pagePath(context.req.query("redirect"));
     const remembered = pagePath(getCookie(context, RETURN_COOKIE));
     const state = context.req.query("state");
-    const kept = getCookie(context, STATE_COOKIE);
-    if (state === undefined && !kept?.startsWith("again.")) {
+    const [, linkTrip, again, kept] =
+      TRIP.exec(getCookie(context, STATE_COOKIE) ?? "") ?? [];
+    if (state === undefined && !again) {
       // 从 AIGC 那边直接点进来的，没有经过 `start`：这张票据不用，自己走一趟，登录的就是这个浏览器里的人。
+      const link = (await deps.linking?.open(context)) ?? false;
+      if (!link) deps.linking?.forget(context);
       if (asked && asked !== "/")
         setCookie(context, RETURN_COOKIE, asked, cookieOptions);
-      return toLogin(context, true);
+      return toLogin(context, link, true);
     }
     deleteCookie(context, STATE_COOKIE, { path: ACCOUNT_ROUTE });
-    if (
-      !state ||
-      !STATE.test(state) ||
-      kept?.replace(/^again\./, "") !== state ||
-      !TICKET.test(ticket)
-    )
-      return refuse(context, "expired");
+    const trusted = kept !== undefined && kept === state && TICKET.test(ticket);
+    // 为绑定走的这一趟只会绑定，绑不成也不登录：不然会悄悄换进一个新的空工作区。
+    if (deps.linking && (linkTrip || (!trusted && deps.linking.held(context))))
+      return deps.linking.arrive(context, trusted ? ticket : undefined);
+    if (!trusted) return refuse(context, "expired");
     try {
       const userId = await deps.service.enter(ticket);
-      for (const cookie of await deps.openSession(userId, context.req.raw))
+      const cookies = await deps.openSession(userId, context.req.raw);
+      if (await deps.service.closed(userId))
+        return refuse(context, "unavailable");
+      for (const cookie of cookies)
         context.header("set-cookie", cookie, { append: true });
     } catch (error) {
       if (error instanceof AccountRefusedError)
         return refuse(
           context,
-          error.reason === "disabled" ? "disabled" : "expired",
+          error.reason === "disabled" || error.reason === "sso"
+            ? error.reason
+            : "expired",
         );
       console.error(
         JSON.stringify({

@@ -959,6 +959,99 @@ describe("where a task stands", () => {
     );
   });
 
+  test("a turn its person stopped half-way is not run again and reads failed, not ready for review; Try again runs it", async () => {
+    const { owner, item } = await seed();
+    let runs = 0;
+    /** What the server's clock is ahead of the database's by, and whether what the turn said can be saved. */
+    let ahead = 0;
+    let unsaved = false;
+    const channels = {
+      signalBusy: channelStore.signalBusy,
+      recordActivity: async (
+        ...[actor, id, activity, source]: Parameters<
+          typeof channelStore.recordActivity
+        >
+      ) => {
+        if (unsaved && activity.text.startsWith("Let me look"))
+          throw new Error("connection reset");
+        await channelStore.recordActivity(
+          actor,
+          id,
+          { ...activity, at: new Date(activity.at.getTime() + ahead) },
+          source,
+        );
+      },
+    };
+    const stopped = createTaskRunner({
+      database,
+      store: taskStore,
+      channels: channelStore,
+      actorFor,
+      queue,
+      owner: `${prefix}-stopped`,
+      scopeFor,
+      runTask: createTaskTurn({
+        channels,
+        actorFor,
+        runTurn: async () => {
+          runs += 1;
+          return { replyText: "Let me look first.", stopped: true };
+        },
+      }),
+      retryMs: 0,
+    });
+    const task = await runAsTenant(owner.id, async () =>
+      stopped.startFromItem({
+        ownerUserId: owner.id,
+        item: await proactive.resolveSuggestion(owner.id, item.id, "started"),
+      }),
+    );
+    await stopped.idle();
+    await stopped.sweep();
+    await stopped.idle();
+    expect(runs).toBe(1);
+    expect(await taskStore.get(owner.id, task.id)).toMatchObject({
+      status: "failed",
+      failure: "the run was stopped",
+    });
+
+    script = (input) => reply(input, "The reply to Sam is drafted.");
+    expect((await call(owner.id, `/${task.id}/again`, "POST")).status).toBe(
+      200,
+    );
+    await tasks.idle();
+    expect(await taskStore.get(owner.id, task.id)).toMatchObject({
+      status: "ready_for_review",
+      failure: null,
+    });
+
+    // Its own last words are not something said after it, whatever the two clocks say; and words that
+    // could not be saved do not have it run again.
+    for (const odd of ["ahead", "unsaved"] as const) {
+      ahead = odd === "ahead" ? 5_000 : 0;
+      unsaved = odd === "unsaved";
+      runs = 0;
+      const next = await seed();
+      const again = await runAsTenant(next.owner.id, async () =>
+        stopped.startFromItem({
+          ownerUserId: next.owner.id,
+          item: await proactive.resolveSuggestion(
+            next.owner.id,
+            next.item.id,
+            "started",
+          ),
+        }),
+      );
+      await stopped.idle();
+      await stopped.sweep();
+      await stopped.idle();
+      expect(runs).toBe(1);
+      expect((await taskStore.get(next.owner.id, again.id)).status).toBe(
+        "failed",
+      );
+    }
+  });
+
   test("marked done reads resolved, and a turn accepted after it reopens it", async () => {
     const { owner, item } = await seed();
     script = providerDown;

@@ -7,6 +7,7 @@ import {
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { subagentThreadId } from "@xiongbao/shared/subagent";
 import type { ReactElement } from "react";
 import { ChatTranscript } from "@/components/channels/chat-transcript";
@@ -376,6 +377,25 @@ test("a subtask that did not finish is said in the person's words, whatever the 
   ).toBeTruthy();
   expect(row.queryByText(/did not finish/)).toBeNull();
   cleanup();
+
+  // One that broke off, in today's words and in those of older records.
+  for (const said of [
+    RUN_ENDED_EARLY,
+    "The Bot stopped before it finished answering. Try again.",
+  ]) {
+    const broke = await draw(
+      withResult(answered, (result) => ({
+        ...result,
+        answer: undefined,
+        error: `The subagent did not finish: ${said}`,
+      })),
+      { settled: true, busy: false },
+    );
+    expect(
+      await (await subtaskRow(broke)).findByText("它在给出答案之前停了下来。"),
+    ).toBeTruthy();
+    cleanup();
+  }
 
   // A reason nobody has words for yet is still shown, rather than quietly left off the page.
   const other = await draw(

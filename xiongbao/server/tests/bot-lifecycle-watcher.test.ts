@@ -115,3 +115,16 @@ test("the watcher re-reads each pause as the tenant its turn was started in", as
   await runAsTenant("grace", () => checkRunningTurnsForTests());
   expect(reads).toEqual(["ada", "grace", "ada", "grace"]);
 });
+
+test("a turn stopped by the watcher is stopped as the tenant it was started in", async () => {
+  const { database, state } = flakyDatabase();
+  configureBotLifecycle({ database });
+  const signal = await runAsTenant("ada", () =>
+    guardBotTurn({ ownerUserId: "ada", agentId: "bot" }),
+  );
+  const heardAs: string[] = [];
+  signal.addEventListener("abort", () => heardAs.push(currentTenant()));
+  state.pausedAt = new Date();
+  await runAsTenant("grace", () => checkRunningTurnsForTests());
+  expect(heardAs).toEqual(["ada"]);
+});

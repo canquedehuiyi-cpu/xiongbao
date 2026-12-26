@@ -13,7 +13,8 @@ import type { AuditInitiator } from "../audit";
  *  - 不开审批卡：没人在旁边答。
  */
 const INITIATOR_PREFIX = "phone-task:";
-const THREAD_PREFIX = "phone-task-";
+/** 手机任务的对话编号都以它开头。 */
+export const THREAD_PREFIX = "phone-task-";
 
 export function phoneTaskInitiator(taskId: string): AuditInitiator {
   return { kind: "routine", id: `${INITIATOR_PREFIX}${taskId}` };

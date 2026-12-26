@@ -20,6 +20,7 @@ import {
   sameToken,
 } from "./agents/callback-token";
 import { computerAccessCheck } from "./agents/computer-access";
+import { HANDOFF_KIND } from "./agents/handoff";
 import { deploymentCanIsolate } from "./agents/isolation";
 import {
   type BotLifecycleServices,
@@ -216,6 +217,7 @@ import type { TaskStore } from "./tasks/store";
 import { createTeamBotRoutes } from "./team-bots/routes";
 import type { TeamBots } from "./team-bots/team-bots";
 import { capabilityFor, currentTenant, runAsTenant } from "./tenant/context";
+import { withQueuedSignIn } from "./tenant/sign-in-frame";
 import type { PackageStatusReader } from "./tenant-package";
 import {
   INSTRUCTIONS_LIMIT,
@@ -233,7 +235,7 @@ import {
 } from "./web-bot-auth";
 import { createWhatIfRoutes } from "./what-if";
 import type { GovernanceReaders } from "./what-if-check";
-import { withRequestSignIn } from "./xiongbao-account/sign-in";
+import { endedAtCut, withRequestSignIn } from "./xiongbao-account/sign-in";
 
 /**
  * How much of a multipart body is boundary, headers and other fields rather than file.
@@ -2699,16 +2701,39 @@ export function createApp(
       const frame = callbackFrameFor(verdict);
       if (frame === null)
         return context.json({ error: "Not authorised." }, 403);
+      // A Bot answering a hop: what it does is that hop's doing, as in its in-process turn.
+      const { handoff, endsWithAccount } = verdict.run;
+      const inHop = <T>(work: () => T): T =>
+        handoff
+          ? withQueuedSignIn(
+              { kind: HANDOFF_KIND, key: handoff.key },
+              verdict.actorId,
+              work,
+            )
+          : work();
+      /*
+       * A turn that ended when its person's 熊宝 sign-in was cut, while they still have their own: an
+       * agent on another server may be the last to hear. As good as expired, and answered the same.
+       * The credential says which run that is. A hop is known by its mark in the queue as well, unless
+       * the person let its Bot go on since: that turn does not end with the account.
+       */
+      if (
+        endsWithAccount &&
+        (await inHop(() => endedAtCut(verdict.actorId, endsWithAccount, true)))
+      )
+        return context.json({ error: "Not authorised." }, 401);
       return runAsTenant(frame, async () => {
         try {
-          const deploymentResult = await deploymentToolCaller?.({
-            name: parsedCall.value.ref,
-            args: parsedCall.value.args,
-            botId: verdict.botId,
-            actorId: verdict.actorId,
-            initiator: verdict.initiator,
-            run: verdict.run,
-          });
+          const deploymentResult = await inHop(() =>
+            deploymentToolCaller?.({
+              name: parsedCall.value.ref,
+              args: parsedCall.value.args,
+              botId: verdict.botId,
+              actorId: verdict.actorId,
+              initiator: verdict.initiator,
+              run: verdict.run,
+            }),
+          );
           if (deploymentResult) return context.json(deploymentResult);
 
           if (!pluginStore) {

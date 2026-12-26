@@ -1,14 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
+import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
+import {
+  HeadlessToolSuspension,
+  type HeadlessWaiting,
+} from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { headlessTurnRefusal } from "../admin/controls";
 import type { AgentActor } from "../agents/profile-types";
 import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
-import { firingOfInitiator } from "../automations/waker-executor";
+import { firingOfInitiator } from "../automations/initiator";
 import type { GroupConversations } from "../channels/group";
 import type { ChannelStore } from "../channels/routes";
+import { NOBODY_CAME, waitsAtComputer } from "../computer/nobody-came";
 import type { Database } from "../db/client";
 import {
   approvalRequests,
@@ -26,9 +31,17 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
 import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
+import {
+  ACTION_CUT_REASONS,
+  AccountCutError,
+  STARTED_TURN_CUT_REASONS,
+} from "../xiongbao-account/sign-in";
+import { actionBecame } from "./action-became";
+import { arrangedWithOwn } from "./arranged-by";
 import { claimInLine, linesOf, putInLine } from "./lines";
 import {
   ApprovalRecoveryBlockedError,
@@ -44,6 +57,14 @@ export const WAITING_ACCESS_REVOKED =
   "这个账号的访问权限已被收回，没有接着做。";
 /** The same in a group, where everybody reads it and whose access was revoked is not theirs to know. */
 export const GROUP_WAITING_ENDED = "这一轮没有接着做。";
+
+/** A conversation that is mid-run is told nothing now: the decision is put back, to say it a little later. */
+class ConversationBusyError extends Error {
+  override readonly name = "ConversationBusyError";
+  constructor() {
+    super("The conversation is mid-run.");
+  }
+}
 
 /**
  * What a one-to-one conversation is told when the turn an approval carried on started and then failed.
@@ -124,6 +145,17 @@ export function createApprovalResumeTick(deps: {
   responsibilityStore: ResponsibilityStore;
   groupConversations: Pick<GroupConversations, "continueWaiting"> &
     Partial<Pick<GroupConversations, "endWaiting">>;
+  /**
+   * Says one line in a Bot's own conversation, for a decision that is not gone on with. False: the
+   * conversation is mid-run, and it is said later.
+   */
+  say?: (input: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    id: string;
+    text: string;
+  }) => Promise<unknown>;
   approvalContinuationRunner: TurnRunner;
   channelStore: ChannelStore;
   actorFor: (ownerUserId: string) => Promise<AgentActor>;
@@ -147,6 +179,11 @@ export function createApprovalResumeTick(deps: {
   }) => Promise<void>;
   /** A crew's pipeline, carried on when one of its steps was waiting on this decision. */
   pipeline?: ResumablePipeline;
+  /**
+   * A decision that was being saved as its person's 熊宝 account was cut goes back to them
+   * (`reopenStoppedApproval`). Answers whether it did: one already carried out does not.
+   */
+  reopen?: (approval: { id: string; ownerUserId: string }) => Promise<boolean>;
   /** An automation firing that stopped for this approval (D06), settled once the turn continued. */
   automations?: {
     /** With `failure`, the carried-on turn started and failed: the firing fails with it. */
@@ -156,7 +193,6 @@ export function createApprovalResumeTick(deps: {
   const {
     approvalQueue,
     approvalService,
-    executeApprovedAction,
     database,
     responsibilityStore,
     groupConversations,
@@ -220,7 +256,18 @@ export function createApprovalResumeTick(deps: {
       const claimed = await runAsClaimedTenant(
         item,
         item.payload.ownerUserId,
-        async () => {
+        async (tenantId) => {
+          /*
+           * The turn that goes on after the decision is the work's that asked, so it goes on where that
+           * work does. The decision itself is not: how its person was signed in was not written down, so
+           * what it allows is carried out as nobody's, and an action still waiting for their computer
+           * when the 熊宝 account is cut is void like any other.
+           */
+          const asDecided = <T>(work: () => T): T =>
+            withQueuedSignIn(item, tenantId, work);
+          const executeApprovedAction: typeof deps.executeApprovedAction = (
+            action,
+          ) => asDecided(() => deps.executeApprovedAction(action));
           // Set once the item is understood, so its last failed try can still tell the Bot.
           let abandon: ((reason: string) => Promise<void>) | undefined;
           try {
@@ -230,6 +277,15 @@ export function createApprovalResumeTick(deps: {
                 approvalId: z.string().min(1),
               })
               .parse(item.payload);
+            if (
+              deps.reopen &&
+              (await asDecided(() => stoppedInQueue(tenantId))) &&
+              (await deps.reopen({
+                id: input.approvalId,
+                ownerUserId: tenantId,
+              }))
+            )
+              return;
             if (item.payload.threadId === undefined) {
               const [asked] = await database
                 .select({ action: approvalRequests.action })
@@ -320,6 +376,32 @@ export function createApprovalResumeTick(deps: {
               if (resumed.status === "running")
                 driveOn(crewTenant, parkedCrew.runId);
             };
+            /** An automation firing that waits on this approval ends: succeeded, or failed for `undone`. */
+            const settleFiring = async (
+              initiator: AuditInitiator | undefined,
+              undone?: string,
+            ): Promise<void> => {
+              const firing = firingOfInitiator(initiator);
+              if (firing)
+                await deps.automations?.settleWaitingFiring(
+                  firing,
+                  ...(undone === undefined ? [] : [undone]),
+                );
+            };
+            /** The person's own conversation this thread is, where their channels are told. */
+            const channelOf = async (threadId: string) => {
+              const [mapped] = await database
+                .select({ channelId: intelligenceChannelMappings.channelId })
+                .from(intelligenceChannelMappings)
+                .where(
+                  and(
+                    eq(intelligenceChannelMappings.userId, input.ownerUserId),
+                    eq(intelligenceChannelMappings.threadId, threadId),
+                  ),
+                )
+                .limit(1);
+              return mapped;
+            };
             /**
              * The decision's answer, carried on into the conversation that asked. `turn.started` is
              * set once the carried-on turn's run is under way, which is where repeating it would
@@ -366,11 +448,36 @@ export function createApprovalResumeTick(deps: {
                * says what it waits on, and the new request carries it on when it is answered.
                */
               let waitingOn:
-                | { message: string; approvalId?: string }
+                | {
+                    message: string;
+                    waiting: HeadlessWaiting;
+                    approvalId?: string;
+                  }
                 | undefined;
-              let outcome: { replyText: string };
+              let outcome: Awaited<
+                ReturnType<GroupConversations["continueWaiting"]>
+              >;
               // A failure once the turn started is not retried (see `continue`); before it, it is.
               let failedAfterStart: unknown;
+              /**
+               * The person's 熊宝 account was cut once the action was carried out: whoever waits on the
+               * turn is told what became of the action, not just that the turn did not get through it.
+               */
+              const saidAtCut = async (error: unknown): Promise<unknown> => {
+                if (
+                  error instanceof HeadlessToolSuspension ||
+                  // Somebody whose only account it is has nothing marked in the queue.
+                  (!(error instanceof AccountCutError) &&
+                    !(await stoppedInQueue(input.ownerUserId)))
+                )
+                  return error;
+                const became = actionBecame({ ...request, result });
+                return new AccountCutError(
+                  (turn.started
+                    ? STARTED_TURN_CUT_REASONS
+                    : ACTION_CUT_REASONS)[became],
+                );
+              };
               try {
                 // A group turn's approval also writes the resumed reply into the shared transcript.
                 outcome = await groupConversations.continueWaiting(
@@ -395,6 +502,8 @@ export function createApprovalResumeTick(deps: {
                       instruction: "",
                       initiator: snapshot.initiator ?? PERSON_INITIATOR,
                       continuation: { snapshot, result, messageId },
+                    }).catch(async (error: unknown) => {
+                      throw await saidAtCut(error);
                     }),
                 );
               } catch (error) {
@@ -405,6 +514,7 @@ export function createApprovalResumeTick(deps: {
                 } else {
                   waitingOn = {
                     message: error.message,
+                    waiting: error.waiting,
                     ...(typeof error.waiting.approvalId === "string"
                       ? { approvalId: error.waiting.approvalId }
                       : {}),
@@ -416,6 +526,9 @@ export function createApprovalResumeTick(deps: {
                 failedAfterStart === undefined
                   ? undefined
                   : messageOf(failedAfterStart);
+              // For what waited on the turn: stopped half-way by its person, it did not finish either.
+              const undone =
+                failure ?? (outcome.stopped ? RUN_ENDED_EARLY : undefined);
               /*
                * ONE STEP FAILING NEVER STOPS THE NEXT. Once the turn started, the decision is not run
                * again (see `continue`), so a routine run, a firing or a crew step left waiting here is
@@ -447,19 +560,7 @@ export function createApprovalResumeTick(deps: {
               };
               let source: { channelId: string } | undefined;
               await tell("conversation", async () => {
-                [source] = await database
-                  .select({ channelId: intelligenceChannelMappings.channelId })
-                  .from(intelligenceChannelMappings)
-                  .where(
-                    and(
-                      eq(intelligenceChannelMappings.userId, input.ownerUserId),
-                      eq(
-                        intelligenceChannelMappings.threadId,
-                        snapshot.threadId,
-                      ),
-                    ),
-                  )
-                  .limit(1);
+                source = await channelOf(snapshot.threadId);
               });
               const scope = (channelId: string) => ({
                 ownerUserId: input.ownerUserId,
@@ -478,20 +579,21 @@ export function createApprovalResumeTick(deps: {
               };
               if (outcome.replyText) {
                 const replyText = outcome.replyText;
+                const shown = replyShown(outcome);
                 await tell("reply", async () => {
                   await deps.transcriptHolds?.({
                     ownerUserId: input.ownerUserId,
                     threadId: snapshot.threadId,
                     replyText,
                   });
-                  await line(replyText, messageId)();
+                  await line(shown, messageId)();
                 });
                 // A decision made in Slack, SMS or the phone gets its result back there too.
                 await tell("notify", async () => {
                   if (source)
                     await deps.notify(scope(source.channelId), {
                       id: messageId,
-                      text: replyText,
+                      text: shown,
                       kind: "reply",
                     });
                 });
@@ -510,30 +612,62 @@ export function createApprovalResumeTick(deps: {
                */
               if (failure !== undefined && source) {
                 const failedLine = `${messageId}:failed`;
-                await tell("failed", line(CONTINUATION_FAILED, failedLine));
+                const cut = failedAfterStart instanceof AccountCutError;
+                const text = cut ? failure : CONTINUATION_FAILED;
+                /*
+                 * What became of the action is said in the conversation itself, as it is when the cut
+                 * comes before the turn: the roster keeps one line, and the next message replaces it.
+                 */
+                let said: unknown;
+                if (cut)
+                  await tell("say", async () => {
+                    said = await deps.say?.({
+                      tenantId: input.ownerUserId,
+                      agentId: request.action.botId,
+                      threadId: snapshot.threadId,
+                      id: failedLine,
+                      text,
+                    });
+                  });
+                if (!said) await tell("failed", line(text, failedLine));
                 await tell("notify", async () => {
                   if (source)
                     await deps.notify(scope(source.channelId), {
                       id: failedLine,
-                      text: CONTINUATION_FAILED,
+                      text,
                       kind: "reply",
                     });
                 });
               }
-              // A routine run waiting on this decision now waits on the request its turn opened.
+              // A routine run waiting on this decision now waits on what its turn stopped for: another
+              // request, or its person at the computer, whose answer looks the run up by that wait.
               if (waitingOn) {
-                if (waitingOn.approvalId)
+                const { approvalId: next, waiting, message } = waitingOn;
+                if (next || waiting.waitId || waiting.signInRequestId)
                   await database
                     .update(routineRuns)
-                    .set({
-                      waiting: sql`jsonb_set(${routineRuns.waiting}, '{approvalId}', to_jsonb(${waitingOn.approvalId}::text))`,
-                    })
+                    .set(
+                      next
+                        ? {
+                            waiting: sql`jsonb_set(${routineRuns.waiting}, '{approvalId}', to_jsonb(${next}::text))`,
+                          }
+                        : { waiting, error: message },
+                    )
                     .where(
                       and(
                         eq(routineRuns.status, "waiting"),
                         sql`${routineRuns.waiting}->>'approvalId' = ${approvalId}`,
                       ),
                     );
+                // Its person at the computer, or a sign-in: the crew step and the firing end here.
+                if (!next && waitsAtComputer(waiting)) {
+                  await tell("crew", () =>
+                    answerCrew(approvalId, { error: NOBODY_CAME }),
+                  );
+                  await tell("firing", () =>
+                    settleFiring(snapshot.initiator, NOBODY_CAME),
+                  );
+                }
                 // M3: a crew step parked on this approval stays parked on it; the pipeline has no
                 // way yet to move its wait to the request the carried-on turn opened.
                 return;
@@ -550,9 +684,9 @@ export function createApprovalResumeTick(deps: {
               await tell("crew", () =>
                 answerCrew(
                   approvalId,
-                  failure === undefined
+                  undone === undefined
                     ? { output: outcome.replyText }
-                    : { error: failure },
+                    : { error: undone },
                 ),
               );
               // The routine run waiting on this decision ends as the turn did: succeeded, or failed.
@@ -560,9 +694,9 @@ export function createApprovalResumeTick(deps: {
                 await database
                   .update(routineRuns)
                   .set({
-                    status: failure === undefined ? "succeeded" : "failed",
+                    status: undone === undefined ? "succeeded" : "failed",
                     finishedAt: new Date(),
-                    error: failure ?? null,
+                    error: undone ?? null,
                     waiting: null,
                   })
                   .where(
@@ -579,15 +713,9 @@ export function createApprovalResumeTick(deps: {
                * Named by the snapshot's initiator and settled in this owner's frame, so another
                * person's firing id matches nothing.
                */
-              const waitingFiring = firingOfInitiator(snapshot.initiator);
-              const automations = deps.automations;
-              if (waitingFiring && automations)
-                await tell("firing", () =>
-                  automations.settleWaitingFiring(
-                    waitingFiring,
-                    ...(failure === undefined ? [] : [failure]),
-                  ),
-                );
+              await tell("firing", () =>
+                settleFiring(snapshot.initiator, undone),
+              );
               // Thrown on to `continue`, which logs it and finishes the request: not retried.
               if (failedAfterStart !== undefined) throw failedAfterStart;
             };
@@ -599,11 +727,13 @@ export function createApprovalResumeTick(deps: {
              */
             const endWaiters = async (
               initiator: AuditInitiator | undefined,
-            ): Promise<void> => {
+              reason: string,
+              groupReason = reason,
+            ): Promise<{ inGroup: boolean }> => {
               const { approvalId } = input;
               const ended = {
                 status: "skipped" as const,
-                error: WAITING_ACCESS_REVOKED,
+                error: reason,
                 waiting: null,
                 finishedAt: new Date(),
               };
@@ -625,26 +755,78 @@ export function createApprovalResumeTick(deps: {
                     sql`${routineRuns.waiting}->>'approvalId' = ${approvalId}`,
                   ),
                 );
-              await groupConversations.endWaiting?.(
+              const inGroup = await groupConversations.endWaiting?.(
                 approvalId,
-                GROUP_WAITING_ENDED,
+                groupReason,
               );
-              await answerCrew(approvalId, { error: WAITING_ACCESS_REVOKED });
-              const firing = firingOfInitiator(initiator);
-              if (firing)
-                await deps.automations?.settleWaitingFiring(
-                  firing,
-                  WAITING_ACCESS_REVOKED,
-                );
+              await answerCrew(approvalId, { error: reason });
+              await settleFiring(initiator, reason);
+              return { inGroup: inGroup === true };
             };
             const resumeDependencies: ApprovalResumeDependencies = {
               // Asked before the action runs: with the person banned (spec J5), Use Bots off, or the
               // Bot's model off the allowlist, nothing is carried out and the refusal is final rather
               // than retried.
-              refusal: async (action) => {
+              refusal: async (action, became) => {
                 if (await isAccessRevoked(database, action.actorId)) {
-                  await endWaiters(action.continuation?.initiator);
+                  await endWaiters(
+                    action.continuation?.initiator,
+                    WAITING_ACCESS_REVOKED,
+                    GROUP_WAITING_ENDED,
+                  );
                   return APPROVAL_ACCESS_REVOKED;
+                }
+                /*
+                 * Decided before the person's 熊宝 account was cut and not gone on with since: denied, done
+                 * by them, or carried out and not yet told. No turn may start to say so, so whatever
+                 * waited on it is closed here and its conversation is told, with what became of the
+                 * action: told only that the work was not finished, they would ask for all of it again.
+                 */
+                if (await stoppedInQueue(action.actorId)) {
+                  const reason = ACTION_CUT_REASONS[became];
+                  const { inGroup } = await endWaiters(
+                    action.continuation?.initiator,
+                    reason,
+                  );
+                  if (inGroup) return reason;
+                  const line = {
+                    id: `approval-cut-${input.approvalId}`,
+                    text: reason,
+                  };
+                  // A line that cannot be said does not keep the decision open.
+                  const untold = (error: unknown) =>
+                    console.error(
+                      JSON.stringify({
+                        type: "approval-cut-untold",
+                        approvalId: input.approvalId,
+                        error: messageOf(error),
+                      }),
+                    );
+                  const said = await deps
+                    .say?.({
+                      tenantId: action.actorId,
+                      agentId: action.botId,
+                      threadId: action.threadId,
+                      ...line,
+                    })
+                    .catch(untold);
+                  if (said === false) throw new ConversationBusyError();
+                  // Decided in WeChat or on the phone: they read there what became of it.
+                  const told = async () => {
+                    const source = await channelOf(action.threadId);
+                    if (source)
+                      await deps.notify(
+                        {
+                          ownerUserId: input.ownerUserId,
+                          channelId: source.channelId,
+                          agentId: action.botId,
+                          threadId: action.threadId,
+                        },
+                        { ...line, kind: "reply" },
+                      );
+                  };
+                  await told().catch(untold);
+                  return reason;
                 }
                 return headlessTurnRefusal({
                   ownerUserId: action.actorId,
@@ -716,6 +898,21 @@ export function createApprovalResumeTick(deps: {
                 "The approval work lease was lost before completion.",
               );
           } catch (error) {
+            /** Put back to be told what became of it, and nothing else: it holds no computer up. */
+            const sayLater = (busy: ConversationBusyError) =>
+              approvalQueue.release({
+                kind: item.kind,
+                key: item.key,
+                owner: approvalOwner,
+                delayMs: 10_000,
+                reason: busy.message,
+                uncounted: true,
+                payload: { computer: null },
+              });
+            if (error instanceof ConversationBusyError) {
+              await sayLater(error);
+              return;
+            }
             const reason =
               error instanceof Error ? error.message : String(error);
             /*
@@ -746,6 +943,10 @@ export function createApprovalResumeTick(deps: {
                 });
                 return;
               } catch (failure) {
+                if (failure instanceof ConversationBusyError) {
+                  await sayLater(failure);
+                  return;
+                }
                 console.error(
                   JSON.stringify({
                     type: "approval-abandon-error",
@@ -768,6 +969,21 @@ export function createApprovalResumeTick(deps: {
             throw error;
           }
         },
+        (tenantId) =>
+          arrangedWithOwn(database, tenantId, item.key).catch(
+            async (error: unknown) => {
+              // Nothing was started, so it is only put back: held, it would keep its lines for the lease.
+              await approvalQueue.release({
+                kind: item.kind,
+                key: item.key,
+                owner: approvalOwner,
+                delayMs: 10_000,
+                reason: messageOf(error),
+                uncounted: true,
+              });
+              throw error;
+            },
+          ),
       );
       if (!claimed.ran) {
         await approvalQueue.finish({
