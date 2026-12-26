@@ -142,7 +142,10 @@ import {
   reportComputerActivity,
   withdrawComputerActivity,
 } from "@/lib/copilot/computer-activity";
-import { ConversationProvider } from "@/lib/copilot/conversation";
+import {
+  ConversationProvider,
+  type SendFailure,
+} from "@/lib/copilot/conversation";
 import { afterMs, joinWithin } from "@/lib/copilot/join-thread";
 import {
   repairUnansweredToolCalls,
@@ -223,8 +226,20 @@ const SEND_WITHOUT_RUNTIME_AFTER_MS = 1500;
 
 /** What a turn that never left the browser says, with the person's words back in the box. */
 const NOT_SENT = "你的消息没有发出去，请重试。";
-/** A turn that failed before the server had begun it: what was said is nowhere but on this screen. */
-class NotSentError extends Error {}
+/**
+ * A turn that failed before anything was heard of it. `unsent`: it certainly never got there, so what was
+ * said is nowhere but on this screen. `unknown`: the line broke first, and the server may be working on it.
+ */
+class NotHeardError extends Error {
+  constructor(
+    message: string,
+    readonly how: SendFailure,
+  ) {
+    super(message);
+  }
+}
+/** Answered by something in front of the server, which gave up on it with the request perhaps passed on. */
+const PASSED_ON = [502, 504];
 
 type ChannelActivitySignature = {
   agentId: string;
@@ -1449,12 +1464,17 @@ export function ChannelChat({
     let started = false;
     /** And past the server's: it began the run, so the message is in the conversation it keeps. */
     let begun = false;
+    let refused = false;
     const watching = target.subscribe({
       onRunInitialized: () => {
         started = true;
       },
       onRunStartedEvent: () => {
         begun = true;
+      },
+      onRunFailed: ({ error }) => {
+        const { status } = error as { status?: unknown };
+        refused = typeof status === "number" && !PASSED_ON.includes(status);
       },
     });
     const unwatch = turn.watch(target);
@@ -1499,7 +1519,11 @@ export function ChannelChat({
      * transcript kept the turn.
      */
     if (turnFailure.current !== null) {
-      throw new (begun ? Error : NotSentError)(turnFailure.current);
+      if (begun) throw new Error(turnFailure.current);
+      throw new NotHeardError(
+        turnFailure.current,
+        started && !refused ? "unknown" : "unsent",
+      );
     }
     return target.messages
       .filter(
@@ -1533,7 +1557,10 @@ export function ChannelChat({
 
     // Voice and typed requests share this turn boundary, including gaps between frontend tools.
     if (turnsRef.current > 0 || agentRef.current.isRunning) {
-      throw new NotSentError("这位员工还在忙。等它做完，或者先让它停下。");
+      throw new NotHeardError(
+        "这位员工还在忙。等它做完，或者先让它停下。",
+        "unsent",
+      );
     }
 
     const turn = beginWatchedTurn(channel.threadId);
@@ -1889,18 +1916,24 @@ export function ChannelChat({
    * end of it is an unhandled rejection — in this repository's test runner, a failure attributed to
    * whichever test happened to be running when it surfaced. The words came from a button inside a
    * rendered card, not from a box somebody is still holding, and the failed turn is already reported by
-   * `runError` under the transcript. Only one that never reached the server is taken back out of it: the
-   * card is told, and is the latest thing here again, with its button.
+   * `runError` under the transcript. Only one that certainly never reached the server is taken back out of
+   * it, and the card is the latest thing here again, with its button.
    */
-  const askFromComponent = useCallback((text: string, unsent?: () => void) => {
-    const words = { id: newId(), role: "user" as const, content: text };
-    void sayRef.current(text, [], words).catch((error) => {
-      if (!(error instanceof NotSentError)) return;
-      const target = agentRef.current;
-      target.setMessages(target.messages.filter(({ id }) => id !== words.id));
-      unsent?.();
-    });
-  }, []);
+  const askFromComponent = useCallback(
+    (text: string, failed?: (how: SendFailure) => void) => {
+      const words = { id: newId(), role: "user" as const, content: text };
+      void sayRef.current(text, [], words).catch((error) => {
+        if (!(error instanceof NotHeardError)) return;
+        const target = agentRef.current;
+        if (error.how === "unsent")
+          target.setMessages(
+            target.messages.filter(({ id }) => id !== words.id),
+          );
+        failed?.(error.how);
+      });
+    },
+    [],
+  );
 
   /**
    * Send the create-channel seed once. No waiting of its own: `say` owns that for every turn, and a

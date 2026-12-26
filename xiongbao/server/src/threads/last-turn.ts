@@ -14,8 +14,8 @@ import { calledOff } from "./called-off";
  */
 export type WatchedTurn = { threadId: string; runId: string };
 
-/** How late a press of 「停止」 may still be told: a page says it twice, and waits ten seconds between. */
-const STOP_SAID_LATE_MS = 60_000;
+/** How late a press of 「停止」 is still heard: a page cut off from here says it again until it gets through. */
+const STOP_HEARD_FOR_MS = 24 * 60 * 60_000;
 
 /** An id a page sent: a short text Postgres can keep, which a NUL or half a surrogate pair is not. */
 export const idIn = (said: unknown): string | undefined =>
@@ -104,11 +104,10 @@ export function createLastTurnRoutes(
     const threadId = idIn(context.req.param("threadId"));
     if (!threadId) return context.json({ error: "请求内容不正确。" }, 400);
     const said = await context.req.json().catch(() => null);
-    const ago = Math.min(
-      Math.max(Number(said?.ago) || 0, 0),
-      STOP_SAID_LATE_MS,
-    );
-    await giveUp(context.var.actor.id, { threadId, ago });
+    const ago = Math.max(Number(said?.ago) || 0, 0);
+    // Never counted as pressed later than it was: that would take back what they asked for in between.
+    if (ago <= STOP_HEARD_FOR_MS)
+      await giveUp(context.var.actor.id, { threadId, ago });
     return context.body(null, 204);
   });
   return routes;

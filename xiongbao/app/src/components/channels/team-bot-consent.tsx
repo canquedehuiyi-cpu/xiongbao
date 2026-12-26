@@ -9,6 +9,7 @@ import {
   actedOnCard,
   type CardPlace,
   leaveToThem,
+  UNSURE_CARRIED_ON,
   useCarryOn,
 } from "@/lib/copilot/carry-on";
 import { useConversation } from "@/lib/copilot/conversation";
@@ -108,7 +109,7 @@ export function TeamBotConsentCard({
     ? standing(consents.data, { botId, serverId }, app)
     : null;
   const allowed = chosen !== null || covered !== null;
-  const { carried, offer, byItself, busy } = useCarryOn({
+  const { carried, unsure, offer, byItself, busy } = useCarryOn({
     place,
     ready: allowed ? true : consents.data ? false : null,
     blockedWhenAsked: true,
@@ -122,7 +123,9 @@ export function TeamBotConsentCard({
     if (place) leaveToThem(place.toolCallId);
     if (!place?.latest || toldWithout.current) return;
     toldWithout.current = true;
-    conversation?.ask(withoutAccountMessage(app));
+    conversation?.ask(withoutAccountMessage(app), (how) => {
+      if (how === "unsent") toldWithout.current = false;
+    });
   };
   const choose = (decision: TeamBotConsentDecision) => {
     if (place) actedOnCard(place.toolCallId);
@@ -171,11 +174,13 @@ export function TeamBotConsentCard({
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-muted-foreground" role="status">
             {chosen ? ANSWERED[chosen] : covered}
-            {carried
-              ? "员工接着做刚才的事。"
-              : offer || byItself || busy
-                ? null
-                : "跟员工说一声，它就接着做。"}
+            {unsure
+              ? UNSURE_CARRIED_ON
+              : carried
+                ? "员工接着做刚才的事。"
+                : offer || byItself || busy
+                  ? null
+                  : "跟员工说一声，它就接着做。"}
           </p>
           {offer ? (
             <Button onClick={() => offer()} size="sm">

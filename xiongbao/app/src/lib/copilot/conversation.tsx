@@ -6,11 +6,14 @@ import type { TurnEnd } from "@/lib/channels/turn-end";
  * Lets transcript-rendered components add a user turn back into the containing conversation.
  */
 
+/** A message that got no answer at all: `unsent` never reached the server, `unknown` may have. */
+export type SendFailure = "unsent" | "unknown";
+
 type Conversation = {
   /** Which conversation this is, where it is one that is kept. */
   id?: string | undefined;
-  /** Submit a user turn from a transcript-rendered component. `unsent`: it never reached the server. */
-  ask: (text: string, unsent?: () => void) => void;
+  /** Submit a user turn from a transcript-rendered component. `failed`: nothing was heard of it. */
+  ask: (text: string, failed?: (how: SendFailure) => void) => void;
   /**
    * Called on the way out to a settings page a card links to in this same tab: that page then offers
    * the way back here, and what was typed and not sent is kept (`saveReturnPoint`).
@@ -28,7 +31,7 @@ export function ConversationProvider({
   turn,
   children,
 }: {
-  ask: (text: string, unsent?: () => void) => void;
+  ask: (text: string, failed?: (how: SendFailure) => void) => void;
   /** The conversation to come back to. Without one, leaving records nothing. */
   channelId?: string;
   turn?: TurnEnd | undefined;

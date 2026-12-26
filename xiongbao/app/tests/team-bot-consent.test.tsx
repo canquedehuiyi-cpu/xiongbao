@@ -16,7 +16,7 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { peekReturnPoint } from "@/components/channels/composer/draft";
 import {
@@ -28,9 +28,11 @@ import {
   type CardPlace,
   carryOnMessage,
   sentByItself,
+  UNSURE_CARRIED_ON,
 } from "@/lib/copilot/carry-on";
 import {
   ConversationProvider,
+  type SendFailure,
   useConversation,
 } from "@/lib/copilot/conversation";
 import { forgetSession } from "@/lib/session-memory";
@@ -103,13 +105,17 @@ const ENDED: TurnEnd = { how: "well", threadId: "t-1", runId: "run-1" };
 
 function draw(place?: CardPlace, turn: TurnEnd | null = ENDED) {
   const asked: string[] = [];
+  let failed: ((how: SendFailure) => void) | undefined;
   const root = createRootRoute({ component: Outlet });
   const home = createRoute({
     getParentRoute: () => root,
     path: "/",
     component: () => (
       <ConversationProvider
-        ask={(text) => asked.push(text)}
+        ask={(text, heard) => {
+          asked.push(text);
+          failed = heard;
+        }}
         channelId="c-1"
         turn={turn ?? undefined}
       >
@@ -143,6 +149,8 @@ function draw(place?: CardPlace, turn: TurnEnd | null = ENDED) {
   return {
     ...view,
     asked,
+    /** 刚才替他说的那一句没有回话。 */
+    failed: (how: SendFailure) => act(() => failed?.(how)),
     router,
     /** 在别处给了或收回了授权以后，这一页重新读到。 */
     reread: (now: TeamBotConsents) => {
@@ -232,6 +240,33 @@ test("暂不 gives nothing, takes nothing back, tells the employee once to go on
       sentByItself(carryOnMessage("Gmail")),
     ]),
   );
+});
+
+test("a word that never reached the server is said again when they press again; one that may have is not", async () => {
+  const view = draw(here());
+  const skip = async () =>
+    view.user.click(
+      await view.findByRole("button", { name: "暂不使用你的 Gmail 账号" }),
+    );
+  await skip();
+  view.failed("unsent");
+  await view.user.click(view.getByRole("button", { name: "重新选择" }));
+  await skip();
+  expect(view.asked).toEqual(Array(2).fill(withoutAccountMessage("Gmail")));
+  view.failed("unknown");
+  await view.user.click(view.getByRole("button", { name: "重新选择" }));
+  await skip();
+  expect(view.asked).toHaveLength(2);
+
+  await view.user.click(view.getByRole("button", { name: "重新选择" }));
+  await view.user.click(view.getByRole("button", { name: "允许一次" }));
+  await waitFor(() => expect(view.asked).toHaveLength(3));
+  view.failed("unknown");
+  expect(view.container.textContent).toContain(
+    `已允许这一次。${UNSURE_CARRIED_ON}`,
+  );
+  expect(view.container.textContent).not.toContain("员工接着做刚才的事");
+  expect(view.queryByRole("button", { name: "继续" })).toBeNull();
 });
 
 test("暂不 on an old card, or in a group, says nothing for the person", async () => {

@@ -5,7 +5,12 @@ import { useState } from "react";
 import { RemoveDevice } from "@/components/devices/remove-device";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { productName } from "@/lib/brand";
-import { type CardPlace, pressOn, useCarryOn } from "@/lib/copilot/carry-on";
+import {
+  type CardPlace,
+  pressOn,
+  UNSURE_CARRIED_ON,
+  useCarryOn,
+} from "@/lib/copilot/carry-on";
 import { useConversation } from "@/lib/copilot/conversation";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import { deviceAbilities } from "@/lib/devices/abilities";
@@ -82,7 +87,9 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   const goWithout = () => {
     if (!place?.latest || told || !conversation) return;
     setTold(true);
-    conversation.ask(WITHOUT_COMPUTER_MESSAGE);
+    conversation.ask(WITHOUT_COMPUTER_MESSAGE, (how) => {
+      if (how === "unsent") setTold(false);
+    });
   };
   const { askHere, changed, choice, choose, declinedBefore, goesOn, justNow } =
     useConnectChoice(place?.toolCallId, conversation?.id, goWithout);
@@ -119,7 +126,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   /** 连着，但不是他要的那台。 */
   const others = ready ? [] : list.filter((device) => device.online);
   const later = choice?.kind === "later";
-  const { carried, offer, byItself, busy, error } = useCarryOn({
+  const { carried, unsure, offer, byItself, busy, error } = useCarryOn({
     place,
     ready: devices.data ? Boolean(ready) || others.length > 0 : null,
     // 有电脑连着时员工手上没有这个工具，所以问的时候一定都没连着。
@@ -204,13 +211,15 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
       </p>
       {done ? (
         <p className="text-muted-foreground" role="status">
-          {carried
-            ? `${usedOne ? `「${usedOne.name}」` : "电脑"}连接好了，员工接着做刚才的事。`
-            : unused && able
-              ? `${deviceCalled(able, list)}连上了，不过员工用的不是它，不会自己换过去。`
-              : gone
-                ? GONE_ON
-                : `「${able?.name}」现在可以用了。`}
+          {unsure
+            ? UNSURE_CARRIED_ON
+            : carried
+              ? `${usedOne ? `「${usedOne.name}」` : "电脑"}连接好了，员工接着做刚才的事。`
+              : unused && able
+                ? `${deviceCalled(able, list)}连上了，不过员工用的不是它，不会自己换过去。`
+                : gone
+                  ? GONE_ON
+                  : `「${able?.name}」现在可以用了。`}
         </p>
       ) : devices.data ? (
         <div className="flex flex-col gap-2 text-muted-foreground">

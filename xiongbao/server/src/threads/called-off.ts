@@ -5,14 +5,11 @@ import type { Database } from "../db/client";
 import {
   agentProfiles,
   automationFirings,
-  automations,
   botLifecycle,
   channels,
   groupBotThreads,
   groupTaskRuns,
   intelligenceChannelMappings,
-  responsibilities,
-  routines,
   taskEvents,
   tasks,
   threadRuns,
@@ -69,27 +66,34 @@ const moment = (at: Moment) =>
 type Handle = Pick<Database, "execute">;
 
 /*
- * Pausing, stopping and 「暂不」 leave nothing that says when they happened: a resumed employee reads like
- * one that was never paused. So each is written down here, one row to an employee or a conversation, and
- * a step asked for before it is known as such however late it turns up. A finished row of the work queue:
- * nobody claims it.
+ * Pausing, stopping, 「暂不」 and switching a routine off leave nothing that says when they happened, nor
+ * who did it: a resumed employee reads like one that was never paused, and a routine the server stopped
+ * after ten failures like one its person did. So each is written down here where a person does it, one row
+ * to a thing, and a step asked for before it is known as such however late it turns up. A finished row of
+ * the work queue: nobody claims it.
  */
 const TAKEN_BACK = "work.taken-back";
-/** What an entry counts for: an employee, a conversation, or what waits in one for a computer. */
-type Scope = `bot:${string}` | `thread:${string}` | `computer:${string}`;
+/** What an entry counts for: an employee, a conversation, what a computer is for in one, or what arranges work. */
+type Scope =
+  | `bot:${string}`
+  | `thread:${string}`
+  | `computer:${string}`
+  | `goal:${string}`
+  | `routine:${string}`
+  | `automation:${string}`;
 const keyOf = (tenantId: string, scope: Scope) => `${tenantId}/${scope}`;
 
-/** Write down that the person took back what they had asked for until `at`. In their own frame. */
+/** Write down that the person took back what they had asked for until `at`, or now. In their own frame. */
 export async function writeTakenBack(
   handle: Handle,
   tenantId: string,
   scope: Scope,
-  { at, why, deviceId }: { at: string; why: CalledOff; deviceId?: string },
+  { at, why, deviceId }: { at?: string; why: CalledOff; deviceId?: string },
 ): Promise<void> {
   const said = JSON.stringify({ why, ...(deviceId ? { deviceId } : {}) });
   await handle.execute(sql`
     insert into ${workItems} (tenant_id, kind, key, finished_at, payload)
-    values (${tenantId}, ${TAKEN_BACK}, ${keyOf(tenantId, scope)}, ${moment(at)}, ${said}::text::jsonb)
+    values (${tenantId}, ${TAKEN_BACK}, ${keyOf(tenantId, scope)}, ${at ? moment(at) : sql`clock_timestamp()`}, ${said}::text::jsonb)
     on conflict (kind, key) do update
       set finished_at = excluded.finished_at, payload = excluded.payload, updated_at = now()
       where ${workItems.finishedAt} < excluded.finished_at`);
@@ -138,53 +142,30 @@ export function arrangementOf(
     : undefined;
 }
 
-/** Whether what had arranged it is off by now, and what that is called. */
-function arrangementOff(
-  by: string | undefined,
-  about: About,
-): [CalledOff, SQL] | undefined {
-  if (!by) return undefined;
+/**
+ * Where it is written down that what had arranged this was switched off or deleted. Not asked about a turn
+ * going on: that is let finish.
+ */
+function arrangementKey(tenantId: string, by: string): SQL | undefined {
   const kind = by.slice(0, by.indexOf(":"));
   const named = by.slice(kind.length + 1);
-  if (kind === "run")
-    // A run inside it may be over already when the outer one is aborted.
-    return [
-      "run",
-      sql`exists (
-        with recursive runs as (
-          select id, parent_run_id, status from ${groupTaskRuns} where id::text = ${named}
-          union select outer_run.id, outer_run.parent_run_id, outer_run.status
-            from ${groupTaskRuns} outer_run join runs on outer_run.id = runs.parent_run_id)
-        select 1 from runs where status = 'aborted')`,
-    ];
-  // The turn going on is let finish, as it was; and what they approved after switching it off, they want.
-  if (about !== "waiting") return undefined;
-  if (kind === "goal")
-    return [
-      "goal",
-      sql`not exists (select 1 from ${responsibilities}
-        where ${responsibilities.id}::text = ${named} and ${responsibilities.status} <> 'paused')`,
-    ];
-  if (kind === "routine")
-    return [
-      "routine",
-      sql`not exists (select 1 from ${routines}
-        where ${routines.id} = ${named} and ${routines.enabled})`,
-    ];
+  if (kind === "goal" || kind === "routine")
+    return sql`${keyOf(tenantId, `${kind}:${named}`)}`;
   if (kind === "firing")
-    return [
-      "automation",
-      // One that switched itself off, with its last run or on its last day, was not called off.
-      sql`exists (select 1 from ${automationFirings}
-        join ${automations} on ${automations.id} = ${automationFirings.automationId}
-        where ${automationFirings.id}::text = ${named}
-          and (${automations.deletedAt} is not null
-            or (not ${automations.enabled}
-              and coalesce(${automations.endDate}, 'infinity') > now()
-              and ${automations.runCount} < coalesce(${automations.maxRuns}, ${automations.runCount} + 1))))`,
-    ];
+    return sql`(select ${keyOf(tenantId, "automation:")}::text || ${automationFirings.automationId}::text
+      from ${automationFirings} where ${automationFirings.id}::text = ${named})`;
   return undefined;
 }
+
+/** Whether the crew's run it was done in was aborted, which is of that run alone. */
+const runAborted = (runId: string) =>
+  // A run inside it may be over already when the outer one is aborted.
+  sql`exists (
+    with recursive runs as (
+      select id, parent_run_id, status from ${groupTaskRuns} where id::text = ${runId}
+      union select outer_run.id, outer_run.parent_run_id, outer_run.status
+        from ${groupTaskRuns} outer_run join runs on outer_run.id = runs.parent_run_id)
+    select 1 from runs where status = 'aborted')`;
 
 /**
  * Whether the person took this work back after `since`, and how.
@@ -208,17 +189,25 @@ export async function calledOff(
   about: About,
   marksSince: Moment = since,
 ): Promise<CalledOff | undefined> {
-  const { agentId, threadId, runId, deviceId } = work;
+  const { agentId, threadId, runId, by, deviceId } = work;
   const cases: SQL[] = [];
   const when = (why: CalledOff, is: SQL) =>
     cases.push(sql`when ${is} then ${why}::text`);
   const scopes: Scope[] = [`bot:${agentId}`, `thread:${threadId}`];
-  if (about === "waiting") scopes.push(`computer:${threadId}`);
+  // What they said on the computer's card a card asks about itself (`goesOn` in `devices/store.ts`).
+  if (about !== "speaking") scopes.push(`computer:${threadId}`);
   const keys = scopes.map((scope) => sql`${keyOf(tenantId, scope)}`);
+  const arranged =
+    by && (about === "waiting" || about === "approved")
+      ? arrangementKey(tenantId, by)
+      : undefined;
+  if (arranged) keys.push(arranged);
+  // Going on with another computer takes back what was for the others: asked once it is known which this is.
+  const elsewhere = sql`payload->>'deviceId' is null
+    or payload->>'deviceId' <> ${deviceId ?? null}::text`;
   const mark = sql`(select payload->>'why' from ${workItems}
     where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and key in (${sql.join(keys, sql`, `)})
-      and finished_at >= ${moment(marksSince)}
-      and payload->>'deviceId' is distinct from ${deviceId ?? ""}
+      and finished_at >= ${moment(marksSince)} and (${elsewhere})
     order by finished_at desc limit 1)`;
   /*
    * Paused now, whenever it was: nothing is left waiting and nobody is spoken for. A step under way counts
@@ -250,8 +239,7 @@ export async function calledOff(
             and ((event.kind = 'cancelled' and task.thread_ref = ${threadId})
               or (event.kind = 'reassigned' and event.detail->>'previousThreadRef' = ${threadId})))`,
   );
-  const arrangement = arrangementOff(work.by, about);
-  if (arrangement) when(...arrangement);
+  if (by?.startsWith("run:")) when("run", runAborted(by.slice(4)));
   if (about === "waiting" || about === "approved")
     when(
       "gone",

@@ -20,6 +20,7 @@ import {
   withApprovalContext,
 } from "../src/approvals/types";
 import { automationFiringInitiator } from "../src/automations/initiator";
+import { createAutomationStore } from "../src/automations/store";
 import { createChannelStore } from "../src/channels/routes";
 import { createThreadIdentity } from "../src/channels/thread-identity";
 import { computerActionIdentity } from "../src/computer/action-identity";
@@ -292,6 +293,12 @@ async function world(name: string) {
     stop: () => stopped(0),
     /** The press said once more, this many milliseconds late. */
     stopAgo: stopped,
+    later: () =>
+      store.sayOnCard(tenant, {
+        card: "card",
+        conversation: made.channelId,
+        said: "later",
+      }),
     pause: () =>
       as(() => createBotLifecycleStore(database).pause(tenant, made.botId)),
     resume: () =>
@@ -338,6 +345,13 @@ const store = createDeviceStore(database, {
   onGivenUp: (computers) => void tell(computers),
 });
 
+const routines = createRoutineStore(database);
+const automated = createAutomationStore(database);
+const goals = createResponsibilityStore(database, {
+  // Whichever conversation it reports to: the steps here name their own.
+  resolveTarget: async () => ({ threadId: randomUUID() }),
+} as Parameters<typeof createResponsibilityStore>[1]);
+
 /** Each way of taking work back, the reason the conversation reads, and what had asked for it. */
 const WAYS: Record<
   string,
@@ -351,12 +365,7 @@ const WAYS: Record<
   "「停止」": { why: "stopped", back: (here) => here.back.stop() },
   "「暂不」 on the card": {
     why: "declined",
-    back: (here) =>
-      store.sayOnCard(here.tenant, {
-        card: "card",
-        conversation: here.channelId,
-        said: "later",
-      }),
+    back: (here) => here.back.later(),
   },
   "going on with another computer": {
     why: "moved",
@@ -388,61 +397,42 @@ const WAYS: Record<
     given: async (here) => ({ id: await here.card() }),
     back: (here, id) => here.back.handOver(id),
   },
-  "the goal paused": {
+  "the goal paused, and resumed": {
     why: "goal",
-    given: async (here) => {
-      const goals = createResponsibilityStore(database, {
-        resolveTarget: async () => ({ threadId: here.threadId }),
-      });
-      const { id } = await here.as(() =>
-        goals.create(here.tenant, {
-          agentId: here.botId,
-          channelId: here.channelId,
-          title: "整理",
-          instruction: "整理下载",
-          successCriteria: "整理好",
-          subscriptions: [],
-        } as unknown as Parameters<typeof goals.create>[1]),
-      );
-      return { id, by: { kind: "responsibility", id } as AuditInitiator };
-    },
+    given: (here) => goal(here),
     back: (here, id) =>
-      here.as(() =>
-        createResponsibilityStore(database, {
-          resolveTarget: async () => ({ threadId: here.threadId }),
-        }).transition(here.tenant, id, "paused"),
-      ),
+      here.as(async () => {
+        await goals.transition(here.tenant, id, "paused");
+        await goals.transition(here.tenant, id, "active");
+      }),
   },
-  "the routine switched off": {
+  "the routine switched off, and on again": {
     why: "routine",
-    given: async (here) => {
-      const routines = createRoutineStore(database);
-      const { id } = await here.as(() =>
-        routines.create({
-          ownerUserId: here.tenant,
-          agentId: here.botId,
-          channelId: here.channelId,
-          instruction: "每天整理",
-          cron: "0 9 * * *",
-        } as Parameters<typeof routines.create>[0]),
-      );
-      return { id, by: { kind: "routine", id } };
-    },
+    given: (here) => routine(here),
     back: (here, id) =>
-      here.as(() =>
-        createRoutineStore(database).setEnabled(here.tenant, id, false),
-      ),
+      here.as(async () => {
+        await routines.setEnabled(here.tenant, id, false);
+        await routines.setEnabled(here.tenant, id, true);
+      }),
   },
-  "the automation switched off": {
+  "the routine deleted": {
+    why: "routine",
+    given: (here) => routine(here),
+    back: (here, id) => here.as(() => routines.remove(here.tenant, id)),
+  },
+  "the automation switched off, and on again": {
     why: "automation",
     given: (here) => firing(here, {}),
     back: (here, id) =>
-      here.as(() =>
-        database
-          .update(automations)
-          .set({ enabled: false })
-          .where(eq(automations.id, id)),
-      ),
+      here.as(async () => {
+        await automated.setEnabled(id, false);
+        await automated.setEnabled(id, true);
+      }),
+  },
+  "the automation deleted": {
+    why: "automation",
+    given: (here) => firing(here, {}),
+    back: (here, id) => here.as(() => automated.softDelete(id)),
   },
   "the crew's run aborted, from the run around it": {
     why: "run",
@@ -503,11 +493,37 @@ const WAYS: Record<
   },
 };
 
-/** One firing of an automation, which `values` says more about. */
+type Arranged = { by: AuditInitiator; id: string };
+/** Work the person arranged to be done by itself: a goal, a routine, and one firing of an automation. */
+async function goal(here: World): Promise<Arranged> {
+  const { id } = await here.as(() =>
+    goals.create(here.tenant, {
+      agentId: here.botId,
+      channelId: here.channelId,
+      title: "整理",
+      instruction: "整理下载",
+      successCriteria: "整理好",
+      subscriptions: [],
+    } as unknown as Parameters<typeof goals.create>[1]),
+  );
+  return { id, by: { kind: "responsibility", id } as AuditInitiator };
+}
+async function routine(here: World): Promise<Arranged> {
+  const { id } = await here.as(() =>
+    routines.create({
+      ownerUserId: here.tenant,
+      agentId: here.botId,
+      channelId: here.channelId,
+      instruction: "每天整理",
+      cron: "0 9 * * *",
+    } as Parameters<typeof routines.create>[0]),
+  );
+  return { id, by: { kind: "routine", id } };
+}
 async function firing(
   here: World,
   values: Partial<typeof automations.$inferInsert>,
-): Promise<{ by: AuditInitiator; id: string }> {
+): Promise<Arranged> {
   return here.as(async () => {
     const target = { kind: "waker", agentId: here.botId };
     const [automation] = await database
@@ -563,7 +579,8 @@ for (const [index, [way, { why, given, back }]] of Object.entries(
 
 test("an automation that ended by itself, with its last run or on its last day, still has that run done", async () => {
   const here = await world("spent");
-  const last = await firing(here, { maxRuns: 1, runCount: 1, enabled: false });
+  // Spent, and then allowed one more run, but not switched on yet.
+  const last = await firing(here, { maxRuns: 2, runCount: 1, enabled: false });
   const over = await firing(here, {
     endDate: new Date(Date.now() - 1000),
     enabled: false,
@@ -575,7 +592,70 @@ test("an automation that ended by itself, with its last run or on its last day, 
   expect(here.ran).toEqual(["echo last-run", "echo last-day"]);
 });
 
-for (const how of ["stop", "pause", "cancel", "handOver"] as const)
+/** What a person does while a turn is going on, and the reason its next step is refused with. */
+const TAKEN = {
+  stop: "stopped",
+  later: "declined",
+  pause: "paused",
+  cancel: "ended",
+  handOver: "ended",
+} as const;
+const IN_FLIGHT = Object.keys(TAKEN) as (keyof typeof TAKEN)[];
+
+/** Ten failures in a row and the server switches it off by itself: nobody took back what an earlier run asked. */
+const FAILING: Record<
+  string,
+  {
+    given: (here: World) => Promise<Arranged>;
+    trips: (here: World, asked: Arranged) => Promise<unknown>;
+  }
+> = {
+  goal: {
+    given: goal,
+    trips: async (_here, { id }) =>
+      expect(await goals.pauseAfterFailures(id, 0)).toMatchObject({
+        paused: true,
+      }),
+  },
+  routine: {
+    given: routine,
+    trips: (here, { id }) =>
+      routines.setEnabled(here.tenant, id, false, { byItself: true }),
+  },
+  automation: {
+    given: (here) => firing(here, {}),
+    trips: async (_here, { id }) => {
+      const [failed] = await database
+        .update(automationFirings)
+        .set({ status: "failed", error: "模型没有回答" })
+        .where(eq(automationFirings.automationId, id))
+        .returning({ id: automationFirings.id });
+      expect(await automated.tripBreaker(id, failed?.id ?? "", 1)).toBe(true);
+    },
+  },
+};
+for (const [what, { given, trips }] of Object.entries(FAILING))
+  test(`a ${what} the server switched off after too many failures: what an earlier run asked for is done`, async () => {
+    const here = await world(`failing-${what}`);
+    const asked = await given(here);
+    await here.asks("echo good-run", { by: asked.by });
+    await here.as(() => trips(here, asked));
+    here.comesOnline();
+    await poll(() => here.ran.length > 0);
+    expect(here.ran).toEqual(["echo good-run"]);
+  });
+
+test("asked for after it was switched off, as a run by hand is or a step approved since: that is done", async () => {
+  const here = await world("since-off");
+  const { by, id } = await routine(here);
+  await here.as(() => routines.setEnabled(here.tenant, id, false));
+  await here.asks("echo since", { by, runId: await here.turn() });
+  here.comesOnline();
+  await poll(() => here.ran.length > 0);
+  expect(here.ran).toEqual(["echo since"]);
+});
+
+for (const how of IN_FLIGHT)
   test(`a step still looked at when the person says ${how} is neither queued nor sent`, async () => {
     const here = await world(`on-its-way-${how}`);
     const runId = await here.turn();
@@ -590,10 +670,7 @@ for (const how of ["stop", "pause", "cancel", "handOver"] as const)
     await reached.promise;
     await here.back[how](taskId);
     if (how === "pause") await here.back.resume();
-    const why = { stop: "stopped", pause: "paused" } as const;
-    expect(await step).toBe(
-      notDone(how === "stop" || how === "pause" ? why[how] : "ended"),
-    );
+    expect(await step).toBe(notDone(TAKEN[how]));
     here.comesOnline();
     // Asked for after that, in the next turn: theirs again.
     here.gate.ms = 0;
@@ -602,7 +679,7 @@ for (const how of ["stop", "pause", "cancel", "handOver"] as const)
     expect(here.ran).toEqual(["echo next"]);
   });
 
-for (const how of ["stop", "pause", "cancel", "handOver"] as const)
+for (const how of IN_FLIGHT)
   test(`a step waiting its turn on a busy computer is not sent once the person says ${how}`, async () => {
     const here = await world(`busy-${how}`);
     const free = Promise.withResolvers<void>();
@@ -620,10 +697,7 @@ for (const how of ["stop", "pause", "cancel", "handOver"] as const)
     if (how === "pause") await here.back.resume();
     free.resolve();
     await first;
-    const why = { stop: "stopped", pause: "paused" } as const;
-    expect(await step).toBe(
-      notDone(how === "stop" || how === "pause" ? why[how] : "ended"),
-    );
+    expect(await step).toBe(notDone(TAKEN[how]));
     expect(here.ran).toEqual(["echo first"]);
   });
 

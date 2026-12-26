@@ -47,6 +47,7 @@ import {
 import { SYSTEM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
 import { nextOccurrence, ScheduleRefusedError } from "../routines/schedule";
 import { currentTenant, runAsTenant } from "../tenant/context";
+import { writeTakenBack } from "../threads/called-off";
 import {
   afterEdit,
   arrangedNow,
@@ -523,6 +524,10 @@ export function createAutomationStore(
     return row;
   }
 
+  /** Switched off or deleted by its person. Not one that switches itself off: nobody took that back. */
+  const takenBack = (tx: Transaction, tenant: string, id: string) =>
+    writeTakenBack(tx, tenant, `automation:${id}`, { why: "automation" });
+
   /** 触发条件是自动任务的一部分：换一种登录来加或打开，整个任务的来源跟着降。 */
   async function noteEdit(
     tx: Transaction,
@@ -993,6 +998,7 @@ export function createAutomationStore(
         }
         if (enabled && current.accountPausedAt)
           await skipMissed(tx, current, now);
+        if (!enabled) await takenBack(tx, tenant, current.id);
         const [updated] = await tx
           .update(automations)
           .set({
@@ -1023,6 +1029,7 @@ export function createAutomationStore(
           if (error instanceof AutomationNotFoundError) return false;
           throw error;
         }
+        await takenBack(tx, tenant, current.id);
         await tx
           .update(automations)
           .set({ deletedAt: new Date(), enabled: false })

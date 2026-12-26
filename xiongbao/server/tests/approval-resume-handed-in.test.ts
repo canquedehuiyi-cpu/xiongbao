@@ -167,6 +167,8 @@ function fakeDatabase(conversation: boolean) {
             : [],
         ),
     }),
+    // Nobody took the work back since they decided (`threads/called-off.ts`).
+    execute: async () => [{ why: null }],
     update: (table: unknown) => ({
       set: (values: Record<string, unknown>) => {
         updates.push({ table, values });

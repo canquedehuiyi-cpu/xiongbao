@@ -24,9 +24,11 @@ import { useConversation } from "./conversation";
  * the person has said nothing since it, has nothing queued, and the Bot is not working (see
  * `ChatTranscript`). A person who moved on is not dragged back to an older task. And it is sent
  * once per card, across re-renders, remounts and other tabs on this browser, by a mark kept in
- * `localStorage` under the tool call the card was drawn for, set before the message is sent and taken off
- * again if it never reached the server: the card would say for ever that the employee is on it, with nothing
- * to press.
+ * `localStorage` under the tool call the card was drawn for, set before the message is sent. It is taken off
+ * again only if the message certainly never reached the server, and then Continue is theirs to press. Where
+ * the line broke before the first answer nobody here knows: the server follows a turn it took in to its end,
+ * so a second Continue could have the work done twice. The card says that it does not know instead
+ * (`unsure`).
  *
  * PRESSED, OR OFFERED. A card goes on by itself in one case only: the person pressed the button on it that
  * makes ready what it asks for, in this page, not long ago ({@link actedOnCard}), and now it is ready. That
@@ -91,6 +93,33 @@ function markCarriedOn(toolCallId: string): boolean {
   }
   return true;
 }
+
+/** The mark of a card whose message may or may not have reached the server. */
+const UNSURE = "unsure";
+const unsureHere = new Set<string>();
+rememberForSession(() => unsureHere.clear());
+
+function isUnsure(toolCallId: string): boolean {
+  if (unsureHere.has(toolCallId)) return true;
+  try {
+    return readCompat(MARK + toolCallId) === UNSURE;
+  } catch {
+    return false;
+  }
+}
+
+function markUnsure(toolCallId: string): void {
+  unsureHere.add(toolCallId);
+  try {
+    writeCompat(MARK + toolCallId, UNSURE);
+  } catch {
+    // Said in this tab, then.
+  }
+}
+
+/** What a card says then, in place of saying that the employee is on it. */
+export const UNSURE_CARRIED_ON =
+  "网络断了一下，不确定刚才那一句有没有送到，员工可能已经接着做了。没有动静的话，再跟他说一次。";
 
 /** What this card said for the person never reached the server: going on is theirs to press again. */
 function notCarriedOn(toolCallId: string): void {
@@ -195,6 +224,8 @@ export function useCarryOn({
   message?: string;
 }): {
   carried: boolean;
+  /** It has carried on, but whether the server heard it is not known ({@link UNSURE_CARRIED_ON}). */
+  unsure: boolean;
   offer: ((picked?: string) => void) | null;
   /** They pressed, and once what it waits for is ready the task goes on: what the card may promise. */
   byItself: boolean;
@@ -219,8 +250,9 @@ export function useCarryOn({
   const [settling, setSettling] = useState(false);
   const send = (words: string) => {
     if (!ask || !toolCallId || !markCarriedOn(toolCallId)) return;
-    ask(words, () => {
-      notCarriedOn(toolCallId);
+    ask(words, (how) => {
+      if (how === "unsent") notCarriedOn(toolCallId);
+      else markUnsure(toolCallId);
       rerender((count) => count + 1);
     });
     rerender((count) => count + 1);
@@ -296,6 +328,7 @@ export function useCarryOn({
 
   return {
     carried,
+    unsure: carried && isUnsure(toolCallId as string),
     offer: offered ? (picked) => void go(picked) : null,
     byItself: Boolean(place?.latest) && present,
     busy: settling || turn === "checking",

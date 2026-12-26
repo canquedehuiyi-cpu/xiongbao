@@ -45,7 +45,10 @@ import {
 import { dropRepeatedAppCards } from "@/components/channels/tool-activity";
 import type { TurnEnd } from "@/lib/channels/turn-end";
 import { type CardPlace, sentByItself } from "@/lib/copilot/carry-on";
-import { ConversationProvider } from "@/lib/copilot/conversation";
+import {
+  ConversationProvider,
+  type SendFailure,
+} from "@/lib/copilot/conversation";
 import { deploymentKeys } from "@/lib/deployment/queries";
 import { deviceKeys, type RegisteredDevice } from "@/lib/devices/queries";
 import { askToConnectThisComputer } from "@/lib/devices/this-computer";
@@ -188,6 +191,7 @@ function draw(
     : ENDED,
 ) {
   const asked: string[] = [];
+  let failed: ((how: SendFailure) => void) | undefined;
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -221,7 +225,10 @@ function draw(
   const page = (ended: TurnEnd | undefined) => (
     <QueryClientProvider client={queryClient}>
       <ConversationProvider
-        ask={(text) => asked.push(text)}
+        ask={(text, heard) => {
+          asked.push(text);
+          failed = heard;
+        }}
         channelId={conversation}
         turn={ended}
       >
@@ -233,6 +240,8 @@ function draw(
   return {
     ...view,
     asked,
+    /** 刚才替他说的那一句没有回话。 */
+    failed: (how: SendFailure) => act(() => failed?.(how)),
     turn: (ended: TurnEnd) => view.rerender(page(ended)),
     user: userEvent.setup({ document }),
     /** 这份读数是不是已经作废、等着再读。 */
@@ -317,6 +326,24 @@ test("暂不 connects nothing, lets the task go on without it, and can be taken 
   await view.user.click(view.getByRole("button", { name: "重新选择" }));
   expect(view.getByRole("link", { name: "去连接电脑" })).toBeTruthy();
   expect(view.asked).toHaveLength(1);
+});
+
+test("暂不 whose word never reached the server is said again when they press again; one that may have is not", async () => {
+  const view = draw(place());
+  for (const [how, times] of [
+    ["unsent", 1],
+    ["unknown", 2],
+    ["unknown", 2],
+  ] as const) {
+    await view.user.click(await view.findByRole("button", { name: "暂不" }));
+    await waitFor(() =>
+      expect(view.asked).toEqual(Array(times).fill(WITHOUT_COMPUTER_MESSAGE)),
+    );
+    view.failed(how);
+    await view.user.click(
+      await view.findByRole("button", { name: "重新选择" }),
+    );
+  }
 });
 
 test("an older card, and one in a group, never speak for the person", async () => {

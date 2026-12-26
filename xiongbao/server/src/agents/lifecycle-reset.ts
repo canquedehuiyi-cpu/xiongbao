@@ -42,6 +42,7 @@ import {
 } from "../db/schema";
 import { lockDefaults, recordOptOut, sourceServerId } from "../memory/defaults";
 import { PROACTIVE_RUN_KIND } from "../proactive/engine";
+import { writeTakenBack } from "../threads/called-off";
 import type { AgentActor } from "./profile-types";
 import { WAKE_UP_KIND } from "./wake-up";
 
@@ -241,6 +242,10 @@ export function createBotReset(options: {
       return database.transaction(async (transaction) => {
         // The lock defaults adoption takes, so no default is adopted between these reads and the deletes.
         await lockDefaults(transaction, ownerUserId, agentId);
+        // Whatever still waits for a computer goes with the rest, in whichever conversation it was asked for.
+        await writeTakenBack(transaction, ownerUserId, `bot:${agentId}`, {
+          why: "gone",
+        });
         const sources = await transaction
           .select({
             id: memorySources.id,

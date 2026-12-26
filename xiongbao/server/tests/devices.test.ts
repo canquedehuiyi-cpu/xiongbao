@@ -1021,10 +1021,22 @@ test("「停止」 names the conversation, and is the person's own", async () =>
     me.id,
     { threadId: after.threadId, ago: 10_000 },
   ]);
+  // However late it gets through it is as old as the page says, never younger. Older than a day: too late.
+  for (const ago of [50 * 60_000, 25 * 60 * 60_000, Number.MAX_VALUE])
+    expect(
+      (
+        await call(routes, "POST", `/${after.threadId}/stopped`, {
+          body: { ago },
+        })
+      ).status,
+    ).toBe(204);
+  expect(given.slice(2)).toEqual([
+    [me.id, { threadId: after.threadId, ago: 50 * 60_000 }],
+  ]);
   expect(
     (await call(routes, "POST", `/${"x".repeat(201)}/stopped`)).status,
   ).toBe(400);
-  expect(given).toHaveLength(2);
+  expect(given).toHaveLength(3);
 });
 
 test("「暂不」 in one window holds in the others, for the whole conversation, until they connect one there", async () => {

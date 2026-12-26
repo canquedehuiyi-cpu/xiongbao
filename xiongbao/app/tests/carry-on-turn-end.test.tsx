@@ -47,10 +47,15 @@ import { approvalInboxOptions } from "@/lib/approvals";
 import type { AgentChannel } from "@/lib/channels/queries";
 import {
   beginWatchedTurn,
+  giveUpWaiting,
   turnStopped,
   useTurnEnd,
 } from "@/lib/channels/turn-end";
-import { carryOnMessage, sentByItself } from "@/lib/copilot/carry-on";
+import {
+  carryOnMessage,
+  sentByItself,
+  UNSURE_CARRIED_ON,
+} from "@/lib/copilot/carry-on";
 import { deploymentKeys } from "@/lib/deployment/queries";
 import { deviceKeys } from "@/lib/devices/queries";
 import { forgetSession } from "@/lib/session-memory";
@@ -103,12 +108,14 @@ let takenBack = false;
 let useHeld: Promise<void> | undefined;
 /** 按了停止，告诉过服务器哪几段对话里等电脑的不用做了。 */
 let gaveUp: { asked: string; ago: number }[] = [];
-/** 说「停止」的头几次没有说成。 */
+/** 说「停止」的头几次没有说成，怎么没说成的。 */
 let stopFails = 0;
+let stopFailsAs: "slow" | "offline" | 502 | 403 = "slow";
 /** 页面替他说的那一句，头几次没有送到服务器。 */
 let sayFails = 0;
-/** 送到了，那一轮开始以后才断。 */
-let sayBreaks = false;
+/** 送出去以后断的：根本没有回话、回话开了头就断、报错却没说开始没有、已经开始了才断。 */
+type Broken = "no answer" | "cut" | "error first" | "begun";
+let sayBreaks: Broken | null = null;
 /** 这一轮跑起来以后，收件箱里有什么。 */
 let waiting: { requests: unknown[]; questions: unknown[] } | "unreadable";
 /** 刷新以后读回来的历史。 */
@@ -219,9 +226,18 @@ beforeAll(() => {
         )
           return answer(run, body);
         if (sayFails-- > 0) return NativeResponse.json({}, { status: 503 });
+        if (sayBreaks === "no answer") throw new TypeError("Failed to fetch");
+        if (sayBreaks === "cut")
+          return new NativeResponse(
+            new ReadableStream({
+              start: (controller) =>
+                controller.error(new TypeError("network error")),
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
         if (sayBreaks)
           return sse([
-            { type: "RUN_STARTED", ...run },
+            ...(sayBreaks === "begun" ? [{ type: "RUN_STARTED", ...run }] : []),
             { type: "RUN_ERROR", message: "连接断了" },
           ]);
         return sse([
@@ -240,6 +256,9 @@ beforeAll(() => {
           ago: (await request.json()).ago,
         });
         if (stopFails-- > 0) {
+          if (stopFailsAs === "offline") throw new TypeError("Failed to fetch");
+          if (stopFailsAs !== "slow")
+            return NativeResponse.json({}, { status: stopFailsAs });
           await new Promise((over) => setTimeout(over, 300));
           return NativeResponse.json({}, { status: 503 });
         }
@@ -322,8 +341,9 @@ beforeEach(() => {
   useHeld = undefined;
   gaveUp = [];
   stopFails = 0;
+  stopFailsAs = "slow";
   sayFails = 0;
-  sayBreaks = false;
+  sayBreaks = null;
   replay = [];
   joined = null;
   stopped = null;
@@ -564,12 +584,34 @@ test("the connection broke after the turn had begun: it reached the server, so i
   const view = render(page());
   await ask(view);
   await pressConnect(view);
-  sayBreaks = true;
+  sayBreaks = "begun";
   await comesOnline();
   await waitFor(() => expect(words()).toHaveLength(2));
   await pause();
   expect(view.queryByRole("button", { name: "继续刚才的事" })).toBeNull();
 }, 20_000);
+
+for (const how of ["no answer", "cut", "error first"] as const)
+  test(`the line broke (${how}) before anything came back: the server may be at it, so the card says it does not know and nothing is said twice`, async () => {
+    answer = plainTurn;
+    const view = render(page());
+    await ask(view);
+    await pressConnect(view);
+    sayBreaks = how;
+    await comesOnline();
+    await waitFor(() => expect(cardOf(view)).toContain(UNSURE_CARRIED_ON));
+    // 说了什么还看得见，不收走，也不说员工已经在做。
+    expect(view.getByText(COMPUTER_BY_ITSELF)).toBeTruthy();
+    expect(cardOf(view)).not.toContain("员工接着做");
+    sayBreaks = null;
+    await comesOnline(false);
+    await comesOnline();
+    view.unmount();
+    const back = render(page());
+    await pause();
+    expect(words()).toHaveLength(2);
+    expect(back.queryByRole("button", { name: "继续刚才的事" })).toBeNull();
+  }, 20_000);
 
 test("a turn of several runs is judged by its last, and the computer may be on before it is over", async () => {
   let finish = () => {};
@@ -675,11 +717,12 @@ test("they pressed Stop: whatever comes online afterwards, the next word is thei
     expect(view.queryByRole("button", { name: "停止员工" })).toBeNull(),
   );
   // 这段对话里还等着电脑上线的，也不用做了：告诉服务器，没说成再说一次。
-  await waitFor(() =>
+  await waitFor(() => {
+    window.dispatchEvent(new Event("online"));
     expect(gaveUp.map(({ asked }) => asked)).toEqual(
       Array(2).fill(`POST /api/threads/${channel.threadId}/stopped`),
-    ),
-  );
+    );
+  });
   // 第二次说的还是刚才按的那一下，不是现在：这期间他又交代的不算在里面。
   expect(gaveUp[1]?.ago).toBeGreaterThanOrEqual((gaveUp[0]?.ago ?? 0) + 250);
   await waitsForThem(view);
@@ -690,6 +733,34 @@ test("they pressed Stop: whatever comes online afterwards, the next word is thei
     { card: `offer-${cards}`, conversation: channel.id, byItself: false },
   ]);
 }, 20_000);
+
+for (const how of ["offline", 502] as const)
+  test(`Stop pressed while the server cannot be reached (${how}): said again until it is heard, the moment the network is back, and as pressed when it was`, async () => {
+    stopFails = 3;
+    stopFailsAs = how;
+    const heard = giveUpWaiting("cut-off");
+    // 没有网，也不急着一口气说完。
+    await pause();
+    expect(gaveUp).toHaveLength(1);
+    window.dispatchEvent(new Event("online"));
+    await waitFor(() => expect(gaveUp).toHaveLength(2));
+    // 没听说网络恢复，过一会儿自己也会再说。
+    await waitFor(() => expect(gaveUp).toHaveLength(3), { timeout: 5000 });
+    window.dispatchEvent(new Event("online"));
+    await heard;
+    expect(gaveUp).toHaveLength(4);
+    expect(gaveUp[3]?.ago).toBeGreaterThanOrEqual((gaveUp[0]?.ago ?? 0) + 2000);
+    window.dispatchEvent(new Event("online"));
+    await pause();
+    expect(gaveUp).toHaveLength(4);
+  }, 20_000);
+
+test("Stop refused by the server (signed out since): not said again", async () => {
+  stopFails = 9;
+  stopFailsAs = 403;
+  await giveUpWaiting("not-mine");
+  expect(gaveUp).toHaveLength(1);
+});
 
 /** 一趟开着的运行：先送出这些，收尾等 `finish`。 */
 function open(run: Run, events: unknown[]) {

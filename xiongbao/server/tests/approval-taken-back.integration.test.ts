@@ -38,6 +38,7 @@ import {
 import { createDeviceQueue, giveUpWaiting } from "../src/devices/queue";
 import { createDelivery } from "../src/tasks/delivery";
 import { runAsTenant } from "../src/tenant/context";
+import { writeTakenBack } from "../src/threads/called-off";
 import type { WorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -77,6 +78,7 @@ const approvals = createServerApprovalService({
   settlement: "database",
   sourceForCoordinationRun: async () => null,
 } as unknown as Parameters<typeof createServerApprovalService>[0]);
+const ROUTINE = { kind: "routine", id: "routine_nightly" } as const;
 const COMMAND = "Remove-Item -Recurse -Force C:\\old-project";
 
 async function world(name: string) {
@@ -165,7 +167,7 @@ async function world(name: string) {
     } as Parameters<typeof createHeadlessComputerTools>[0]);
 
   /** The employee wants to run the command, is asked about it, and the person says yes. */
-  const approved = async () => {
+  const approved = async (asker: AuditInitiator = PERSON_INITIATOR) => {
     const toolCallId = randomUUID();
     const args = { command: COMMAND };
     const context: ApprovalContinuation = {
@@ -194,9 +196,9 @@ async function world(name: string) {
       state: {},
       context: [],
       forwardedProps: {},
-      initiator: PERSON_INITIATOR,
+      initiator: asker,
     };
-    const tool = (await computerTools(tenant, botId, PERSON_INITIATOR)).find(
+    const tool = (await computerTools(tenant, botId, asker)).find(
       ({ definition }) => definition.name === "computer_run_command",
     );
     const id = await as(() =>
@@ -295,6 +297,19 @@ async function world(name: string) {
           giveUpWaiting(transaction, tenant, { threadId }),
         ),
       ),
+    /** 「暂不」 on the card that asked for the computer. */
+    later: () =>
+      as(() =>
+        database.transaction((transaction) =>
+          giveUpWaiting(transaction, tenant, { cardIn: [threadId] }),
+        ),
+      ),
+    switchOff: () =>
+      as(() =>
+        writeTakenBack(database, tenant, `routine:${ROUTINE.id}`, {
+          why: "routine",
+        }),
+      ),
     pause: () =>
       as(async () => {
         const lifecycle = createBotLifecycleStore(database);
@@ -331,11 +346,30 @@ async function world(name: string) {
 
 const WHY = {
   stop: "你就按了停止",
+  later: "你就选了先不连接电脑",
   pause: "这位员工就被暂停了",
   cancel: "这件活就取消或换人接手了",
   handOver: "这件活就取消或换人接手了",
 };
-const WAYS = ["stop", "pause", "cancel", "handOver"] as const;
+const WAYS = ["stop", "later", "pause", "cancel", "handOver"] as const;
+
+test("a routine's step, approved and then the routine switched off: not carried out. Approved afterwards: carried out, also when the computer is away", async () => {
+  const before = await world("routine-before");
+  before.comesOnline();
+  const first = await before.approved(ROUTINE);
+  await settle(5);
+  await before.back.switchOff();
+  await before.turnComes(first);
+  expect(before.ran).toEqual([]);
+
+  const after = await world("routine-after");
+  await after.back.switchOff();
+  await settle(5);
+  await after.turnComes(await after.approved(ROUTINE));
+  after.comesOnline();
+  await settle(200);
+  expect(after.ran).toEqual([COMMAND]);
+});
 
 test("approved and not taken back, it is carried out and the turn goes on", async () => {
   const here = await world("kept");

@@ -14,6 +14,7 @@ import {
   responsibilityTriggers,
 } from "../db/schema/responsibilities";
 import { workItems } from "../db/schema/work";
+import { writeTakenBack } from "../threads/called-off";
 import {
   afterEdit,
   arrangedNow,
@@ -302,6 +303,11 @@ export function createResponsibilityStore(
           throw new ResponsibilityRefusedError(
             reviewNeeded(REOPEN_NEEDS_REVIEW),
           );
+        // Not one the server pauses after too many failures (`pauseAfterFailures`): nobody took that back.
+        if (status === "paused" && existing.status === "active")
+          await writeTakenBack(transaction, ownerUserId, `goal:${id}`, {
+            why: "goal",
+          });
         const [row] = await transaction
           .update(responsibilities)
           .set({
