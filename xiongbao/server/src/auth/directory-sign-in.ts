@@ -18,7 +18,7 @@
 import { acquireActiveSCIMUserLink } from "@better-auth/scim";
 import type { SSOOptions } from "@better-auth/sso";
 import type { DBTransactionAdapter } from "better-auth";
-import { removedAt } from "./deny-list";
+import { removalOf, SCIM_REVOKED_BY_PREFIX } from "./deny-list";
 
 /** Shown when the sign-in is for somebody the directory has deactivated or deleted. */
 export const DIRECTORY_INACTIVE_MESSAGE =
@@ -172,22 +172,20 @@ export function createDirectorySignIn(options: {
     return false;
   }
 
-  /** Whom the directory had under this very id when it deleted them. */
+  /** Whom the directory had under this very id when it deleted them, and when that was. */
   const deletedUnder = async (
     arrival: DirectoryArrival,
     database: DBTransactionAdapter,
-  ): Promise<string | undefined> =>
+  ) =>
     (await standing(arrival, database)) === "deleted"
-      ? (
-          await database.findOne<{ userId: string }>({
-            model: "scimIdentityTombstone",
-            where: [
-              { field: "connectionId", value: connectionId },
-              { field: "externalId", value: arrival.personId ?? "" },
-            ],
-          })
-        )?.userId
-      : undefined;
+      ? await database.findOne<{ userId: string; deletedAt: Date }>({
+          model: "scimIdentityTombstone",
+          where: [
+            { field: "connectionId", value: connectionId },
+            { field: "externalId", value: arrival.personId ?? "" },
+          ],
+        })
+      : null;
 
   /**
    * Whoever was deleted under this id, once an administrator has let them back in: they are the
@@ -198,7 +196,7 @@ export function createDirectorySignIn(options: {
     arrival: DirectoryArrival,
     database: DBTransactionAdapter,
   ): Promise<string | undefined> {
-    const userId = await deletedUnder(arrival, database);
+    const userId = (await deletedUnder(arrival, database))?.userId;
     if (!userId) return undefined;
     const anew = await database.findOne({
       model: "scimUser",
@@ -207,7 +205,7 @@ export function createDirectorySignIn(options: {
         { field: "userId", value: userId },
       ],
     });
-    return anew || (await removedAt(userId, database)) ? undefined : userId;
+    return anew || (await removalOf(userId, database)) ? undefined : userId;
   }
 
   /**
@@ -280,6 +278,7 @@ export function createDirectorySignIn(options: {
    * Somebody deleted there is no longer the directory's to stop, and an administrator may let them back
    * in. Until one does they are out of every account their sign-in opens, whichever of them the
    * directory had: it has nothing more to say about a deleted id, so nothing would put them out later.
+   * Once one has, a removal that comes after is an administrator's, of the account it names and no other.
    */
   async function stopped(
     arrival: DirectoryArrival,
@@ -287,12 +286,16 @@ export function createDirectorySignIn(options: {
   ): Promise<DirectoryRefusal | undefined> {
     if (isTheirs(arrival) !== true) return undefined;
     if ((await standing(arrival, database)) === "inactive") return inactive;
-    const userId = await deletedUnder(arrival, database);
-    const address = userId && (await removedAt(userId, database));
-    return address
+    const deleted = await deletedUnder(arrival, database);
+    const removal = deleted && (await removalOf(deleted.userId, database));
+    const sinceThen =
+      removal &&
+      (removal.revokedBy.startsWith(SCIM_REVOKED_BY_PREFIX) ||
+        removal.revokedAt <= deleted.deletedAt);
+    return sinceThen
       ? {
           ...inactive,
-          reason: `the directory deleted this person, and nobody has restored ${address} since`,
+          reason: `the directory deleted this person, and nobody has restored ${removal.email} since`,
         }
       : undefined;
   }

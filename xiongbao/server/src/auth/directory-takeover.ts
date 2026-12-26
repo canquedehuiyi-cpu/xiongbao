@@ -23,6 +23,7 @@ import {
   recordPersonAuditEvent,
   recordPlatformAuditEvent,
 } from "../audit";
+import { removalOf, STOPPED_WITH_ANOTHER } from "./deny-list";
 import { isAddress, isEntraIssuer } from "./directory-sign-in";
 
 type ResolveUser = NonNullable<
@@ -31,6 +32,7 @@ type ResolveUser = NonNullable<
 type Reads = Pick<DBAdapter, "findOne" | "findMany">;
 
 type Account = {
+  id: string;
   userId: string;
   accountId: string;
   issuer: string | null;
@@ -114,7 +116,7 @@ export function createDirectoryTakeover(options: {
   resolveUser: ResolveUser;
   alsoTheirs(
     state: { userId: string; active: boolean },
-    database: Reads,
+    database: Reads & Pick<DBAdapter, "update">,
   ): Promise<string[]>;
 } {
   const { connectionId, signInProvider, environment } = options;
@@ -186,33 +188,33 @@ export function createDirectoryTakeover(options: {
   /** Accounts the directory's sign-in may have left: whether it did, `theirs` says. */
   const accountsOf = (
     database: Reads,
-    by?: { field: "accountId" | "userId"; value: string },
-    offset = 0,
+    by:
+      | { field: "accountId" | "userId"; value: string }
+      | { field: "id"; operator: "gt"; value: string },
   ) =>
     database.findMany<Account>({
       model: "account",
-      where: [
-        { field: "providerId", value: signInProvider ?? "" },
-        ...(by ? [by] : []),
-      ],
+      where: [{ field: "providerId", value: signInProvider ?? "" }, by],
       sortBy: { field: "id", direction: "asc" },
       limit: PAGE,
-      offset,
     });
 
   /**
-   * The person whose account from the directory's sign-in carries this id. `addresses` are the ones the
-   * directory has for them, or null when it has deleted them and none is left.
+   * Whose accounts from the directory's sign-in carry this id. `addresses` are the ones the directory has
+   * for them, or null when it has deleted them and none is left. It is one person, who can have two here:
+   * a registered Entra whose application was replaced finds nobody's account, and is given another.
    */
-  async function holderOf(
+  async function holdersOf(
     externalId: string,
     addresses: readonly string[] | null,
     database: Reads,
-  ): Promise<string | undefined> {
+  ): Promise<string[]> {
     const sign = await theirs(database);
-    if (!sign) return undefined;
+    if (!sign) return [];
     const among = (accounts: Account[]) =>
-      accounts.find((account) => sign.idIn(account) === externalId)?.userId;
+      accounts
+        .filter((account) => sign.idIn(account) === externalId)
+        .map(({ userId }) => userId);
     if (sign.keptById)
       return among(
         await accountsOf(database, { field: "accountId", value: externalId }),
@@ -222,21 +224,27 @@ export function createDirectoryTakeover(options: {
      * is them. Without one every account is looked at. That is only when somebody is deleted: a full
      * sync of the directory would otherwise read them all once for each person in it.
      */
+    const holders: string[] = [];
     for (const address of addresses ?? []) {
       const person = await at(address, database);
-      const held =
-        person &&
-        among(
-          await accountsOf(database, { field: "userId", value: person.id }),
+      if (person)
+        holders.push(
+          ...among(
+            await accountsOf(database, { field: "userId", value: person.id }),
+          ),
         );
-      if (held) return held;
     }
-    for (let offset = 0; !addresses; offset += PAGE) {
-      const page = await accountsOf(database, undefined, offset);
-      const held = among(page);
-      if (held || page.length < PAGE) return held;
+    let read = addresses ? undefined : "";
+    while (read !== undefined) {
+      const page = await accountsOf(database, {
+        field: "id",
+        operator: "gt",
+        value: read,
+      });
+      holders.push(...among(page));
+      read = page.length < PAGE ? undefined : page.at(-1)?.id;
     }
-    return undefined;
+    return holders;
   }
 
   const entryOf = (userId: string, database: Reads) =>
@@ -290,11 +298,12 @@ export function createDirectoryTakeover(options: {
    *
    * Not an account it has under an id of its own. It speaks for that one by that id. Nor is one stopped
    * by an id somebody no longer uses, while it has them active under another that opens the same
-   * account. And one it had and deleted is not let back in by this: that is for an administrator.
+   * account. And one it had and deleted is not let back in by this: that is for an administrator, and
+   * once they have, it lets in again only whom it stopped since.
    */
   async function alsoTheirs(
     { userId, active }: { userId: string; active: boolean },
-    database: Reads,
+    database: Reads & Pick<DBAdapter, "update">,
   ): Promise<string[]> {
     const entry = await entryOf(userId, database);
     const known = entry ? [entry] : await deletedEntriesOf(userId, database);
@@ -303,14 +312,25 @@ export function createDirectoryTakeover(options: {
       const externalId = usable(listed.externalId);
       const addresses =
         entry && [primaryEmail, userName].filter((at) => at !== undefined);
-      const holder =
-        externalId && (await holderOf(externalId, addresses, database));
-      if (!holder || holder === userId || (await entryOf(holder, database)))
-        continue;
-      const asItWas = active
-        ? (await deletedEntriesOf(holder, database)).length > 0
-        : await activeByAnotherId(holder, database);
-      if (!asItWas) others.add(holder);
+      const holders = externalId
+        ? await holdersOf(externalId, addresses, database)
+        : [];
+      for (const holder of new Set(holders.sort())) {
+        if (holder === userId || (await entryOf(holder, database))) continue;
+        // Their row is kept until this is done, so that a change to another of their ids at this moment
+        // waits, and is then judged by what this one has become. Judged side by side, neither sees the other.
+        await database.update({
+          model: "user",
+          where: [{ field: "id", value: holder }],
+          update: { updatedAt: new Date() },
+        });
+        const asItWas = active
+          ? (await deletedEntriesOf(holder, database)).length > 0 &&
+            (await removalOf(holder, database))?.revokedBy !==
+              STOPPED_WITH_ANOTHER
+          : await activeByAnotherId(holder, database);
+        if (!asItWas) others.add(holder);
+      }
     }
     return [...others];
   }
@@ -318,9 +338,9 @@ export function createDirectoryTakeover(options: {
   const resolveUser: ResolveUser = async ({ resource }, { database }) => {
     const { primaryEmail, userName } = resource;
     const externalId = usable(resource.externalId);
-    const userId =
-      externalId &&
-      (await holderOf(externalId, [primaryEmail, userName], database));
+    const [userId] = externalId
+      ? await holdersOf(externalId, [primaryEmail, userName], database)
+      : [];
     const holder = await at(primaryEmail, database);
     if (!userId) {
       // Refused by the plugin, which says no more than that the address is taken.

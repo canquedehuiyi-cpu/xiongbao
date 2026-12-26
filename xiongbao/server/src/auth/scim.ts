@@ -24,10 +24,11 @@ import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import { revokedAccess, userRoles, users } from "../db/schema";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
+import { SCIM_REVOKED_BY_PREFIX, STOPPED_WITH_ANOTHER } from "./deny-list";
 import { createDirectoryTakeover } from "./directory-takeover";
 import { roleForEmail } from "./roles";
 
-export const SCIM_REVOKED_BY_PREFIX = "scim:";
+export { SCIM_REVOKED_BY_PREFIX };
 
 export function scimStatus(env: Record<string, string | undefined>) {
   const configured = Boolean(env.SCIM_BEARER_TOKEN?.trim());
@@ -70,6 +71,8 @@ async function personOf(database: Database, userId: string) {
 export async function reconcileDirectoryState(
   deps: ScimDeps,
   state: { userId: string; active: boolean },
+  /** Written down as who stopped them. */
+  revokedBy = `${SCIM_REVOKED_BY_PREFIX}directory`,
 ): Promise<void> {
   const person = await personOf(deps.database, state.userId);
   if (!person) return;
@@ -88,7 +91,7 @@ export async function reconcileDirectoryState(
   if (!state.active) {
     const inserted = await deps.database
       .insert(revokedAccess)
-      .values({ email: normalized, revokedBy: by })
+      .values({ email: normalized, revokedBy })
       .onConflictDoNothing()
       .returning({ email: revokedAccess.email });
     setTimeout(() => {
@@ -191,7 +194,11 @@ export function scimOptions(
             return [];
           });
         for (const userId of others) {
-          await reconcileDirectoryState(deps, { userId, active });
+          await reconcileDirectoryState(
+            deps,
+            { userId, active },
+            STOPPED_WITH_ANOTHER,
+          );
           // The plugin ends the sessions of the person it is about, and knows of no other.
           if (!active)
             await database.deleteMany({
