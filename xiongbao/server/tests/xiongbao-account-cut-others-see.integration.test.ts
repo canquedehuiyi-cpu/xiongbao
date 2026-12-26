@@ -18,6 +18,7 @@ import {
 } from "@ag-ui/client";
 import { inArray, sql } from "drizzle-orm";
 import { EMPTY } from "rxjs";
+import { TURN_ARTIFACTS_EVENT } from "../../shared/turn-artifacts";
 import {
   configureBotLifecycle,
   guardBotTurn,
@@ -27,11 +28,16 @@ import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import { takeBackUndone } from "../src/approvals/reopen";
 import { createApprovalStore } from "../src/approvals/store";
+import { createChannelDispatch } from "../src/channels/dispatch";
+import {
+  type ChannelActivityEvent,
+  createChannelEventHub,
+  startChannelActivityListener,
+} from "../src/channels/events";
 import {
   createGroupConversations,
   createGroupStore,
 } from "../src/channels/group";
-import { createChannelDispatch } from "../src/channels/dispatch";
 import { createChannelStore } from "../src/channels/routes";
 import { createThreadIdentity } from "../src/channels/thread-identity";
 import { createDatabase } from "../src/db/client";
@@ -40,16 +46,20 @@ import { createOpenTagTransport } from "../src/delivery/opentag";
 import { createDeliveryRouter } from "../src/delivery/router";
 import { createDeliveryWebhookRoutes } from "../src/delivery/routes";
 import { createDeliveryStore } from "../src/delivery/store";
-import { createPeopleStore } from "../src/people/store";
-import { createTurnRunner } from "../src/routines/run-turn";
 import { createWaitResumer } from "../src/passwords/resume";
+import { createPeopleStore } from "../src/people/store";
+import { createPipelineStore } from "../src/pipeline/store";
+import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
 import { createPrivateShareCheck } from "../src/proactive/private-share";
+import { createTurnRunner } from "../src/routines/run-turn";
 import { createRoutineRunner } from "../src/routines/runner";
 import { createRoutineStore } from "../src/routines/store";
+import { createDelivery } from "../src/tasks/delivery";
 import { createTaskProjector } from "../src/tasks/projector";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import { createWakerGroupLink } from "../src/waker-groups/channel-link";
 import { createWorkQueue } from "../src/work/queue";
 import type { AccountClient } from "../src/xiongbao-account/client";
 import { accountEmail } from "../src/xiongbao-account/identity";
@@ -57,9 +67,9 @@ import { createAccountService } from "../src/xiongbao-account/service";
 import {
   configureSignIn,
   createSignInOfWork,
+  FLOW_CUT_REASON,
   pauseAccountWork,
 } from "../src/xiongbao-account/sign-in";
-import { TURN_ARTIFACTS_EVENT } from "../../shared/turn-artifacts";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
@@ -72,6 +82,10 @@ const identity = createThreadIdentity("test-deployment");
 const channelStore = createChannelStore(database, profiles, identity);
 const people = createPeopleStore(database, []);
 const runner = new PostgresAgentRunner(database);
+/** 断开时中止正在跑的流程，由用到流程的那一条接上。 */
+const hooks: {
+  abortRun: (run: { tenantId: string; runId: string }) => Promise<unknown>;
+} = { abortRun: async () => {} };
 const disabled = new Map<string, boolean>();
 const account = async (id: string) => ({
   id,
@@ -89,7 +103,7 @@ const service = createAccountService({
     throw new Error("这里的人都是先建好的");
   },
   pauseWork: (userId: string) =>
-    pauseAccountWork({ database, abortRun: async () => {} }, userId),
+    pauseAccountWork({ database, abortRun: hooks.abortRun }, userId),
   takeBackUndone: (transaction, userId) =>
     takeBackUndone(transaction, userId, board),
   onDisabled: async (userId: string) => {
@@ -97,14 +111,18 @@ const service = createAccountService({
       await runner.stopTenant(userId);
       return;
     }
-    await pauseAccountWork({ database, abortRun: async () => {} }, userId);
+    await pauseAccountWork({ database, abortRun: hooks.abortRun }, userId);
     await runner.stopTenant(userId, { keepOwn: true });
   },
 });
 
 const made: string[] = [];
 const emails: string[] = [];
-beforeAll(() => {
+/** 同事开着的页面连着的那条长连接：桌面通知就用它收到的话。 */
+const hub = createChannelEventHub();
+let listener: Awaited<ReturnType<typeof startChannelActivityListener>>;
+beforeAll(async () => {
+  listener = await startChannelActivityListener(testDatabaseUrl(), hub);
   configureSignIn({ database });
   configureBotLifecycle({
     database,
@@ -112,6 +130,7 @@ beforeAll(() => {
   });
 });
 afterAll(async () => {
+  await listener.stop();
   resetBotLifecycleForTests();
   configureSignIn({});
   await asPlatform(async () => {
@@ -296,22 +315,33 @@ async function group(
   await runAsTenant(wang.id, () =>
     conversations.addMember(wang.id, channel.id, { email: li.email }),
   );
-  /** 小李看得到的一切：群里的话（整行，带细节）、会话列表的预览。 */
-  const liSees = async () => ({
-    messages: await runAsTenant(li.id, () =>
-      conversations.list(li.id, channel.id),
-    ),
-    raw: await runAsTenant(li.id, () =>
-      database.execute(
-        sql`select * from group_messages where channel_id = ${channel.id}`,
-      ),
-    ),
-    preview: (
+  const live: ChannelActivityEvent[] = [];
+  hub.register(li.id, (text) => live.push(JSON.parse(text)));
+  /** 小李看得到的一切：群里的话（整行，带细节）、会话列表的预览、开着的页面当场收到的。 */
+  const liSees = async () => {
+    const preview = (
       await runAsTenant(li.id, () => channelStore.list(li.actor))
     ).channels
       .filter(({ id }) => id === channel.id)
-      .map(({ lastMessage }) => lastMessage),
-  });
+      .map(({ lastMessage }) => lastMessage);
+    // 实时消息在写入以后才送到：等到和预览是同一句的那一条。
+    if (preview[0])
+      await until(() =>
+        live.some(({ lastMessage }) => lastMessage === preview[0]),
+      );
+    return {
+      messages: await runAsTenant(li.id, () =>
+        conversations.list(li.id, channel.id),
+      ),
+      raw: await runAsTenant(li.id, () =>
+        database.execute(
+          sql`select * from group_messages where channel_id = ${channel.id}`,
+        ),
+      ),
+      preview,
+      live,
+    };
+  };
   return { wang, li, ada, grace, conversations, channel, liSees };
 }
 
@@ -326,6 +356,11 @@ const within = <T>(work: Promise<T>, ms = 15_000) =>
       throw new Error("等太久了");
     }),
   ]);
+
+const until = async (ready: () => boolean) => {
+  for (let n = 0; n < 500 && !ready(); n += 1) await Bun.sleep(10);
+  expect(ready()).toBe(true);
+};
 
 type Person = Awaited<ReturnType<typeof person>>;
 /** 一个绑好的 Slack 身份：`say()` 在公开频道里 @ 一次员工，答回贴在频道里的那句话。 */
@@ -472,8 +507,8 @@ test.each(STOPS)(
     await within(agent.said.promise);
     await wang.stop();
     await within(ran);
-    const { preview } = await liSees();
-    expect(JSON.stringify(preview)).not.toMatch(TELLS);
+    const { preview, live } = await liSees();
+    expect(JSON.stringify([preview, live])).not.toMatch(TELLS);
   },
   30_000,
 );
@@ -745,8 +780,137 @@ test.each(STOPS)(
     await within(agent.said.promise);
     await wang.stop();
     await within(resumed);
-    const { preview } = await liSees();
-    expect(JSON.stringify(preview)).not.toMatch(TELLS);
+    const { preview, live } = await liSees();
+    expect(JSON.stringify([preview, live])).not.toMatch(TELLS);
   },
   30_000,
 );
+
+test("同事招聘的外部员工正在开工，提问的人断开了熊宝：同事的跟进卡上不写是谁的账号", async () => {
+  const { agent, turn } = turnOf();
+  const hired = { by: "", bot: "" };
+  const { wang, li, ada, conversations, channel } = await group(
+    "只断开熊宝",
+    turn,
+    {
+      delivery: createDelivery(database),
+      roster: async (ownerUserId, channelId) => {
+        const found = await channelStore.get(
+          { id: ownerUserId, role: "user" },
+          channelId,
+        );
+        return (found?.agentIds ?? []).map((id) => ({
+          id,
+          name: id === hired.bot ? "小艾" : "小格",
+          ...(id === hired.bot ? { hiredBy: hired.by } : {}),
+        }));
+      },
+    },
+  );
+  Object.assign(hired, { by: li.id, bot: ada });
+  await runAsTenant(wang.id, () =>
+    conversations.send(wang.id, channel.id, {
+      id: `m-${randomUUID()}`,
+      text: "查一下订单",
+      agentId: ada,
+    }),
+  );
+  const [bound] = (await asPlatform(() =>
+    database.execute(
+      sql`select thread_id from group_bot_threads where channel_id = ${channel.id} and agent_id = ${ada}`,
+    ),
+  )) as unknown as { thread_id: string }[];
+  // 小李名下正跟着的一张卡：这位外部员工上一次的活，还没验收。
+  const cardId = await runAsTenant(li.id, () =>
+    board.opened({
+      tenantId: li.id,
+      title: "上一次的活",
+      executorAgentId: ada,
+      source: "chat",
+      channelRef: channel.id,
+      threadRef: bound?.thread_id,
+      runRef: `prev-${randomUUID()}`,
+    } as never),
+  );
+  await runAsTenant(li.id, () =>
+    database.execute(
+      sql`update tasks set tracked = true, accepted_at = now(), thread_ref = ${bound?.thread_id} where id = ${cardId}`,
+    ),
+  );
+  const swept = runAsTenant("platform", () => conversations.sweep());
+  await within(agent.said.promise);
+  await wang.stop();
+  await within(swept);
+  const [card, ...lines] = await runAsTenant(li.id, async () => [
+    ...((await database.execute(
+      sql`select last_error from tasks where id = ${cardId}`,
+    )) as unknown as { last_error: string | null }[]),
+    ...((await database.execute(
+      sql`select kind, detail from task_events where task_id = ${cardId}`,
+    )) as unknown as object[]),
+  ]);
+  expect(card).toEqual({
+    last_error: expect.stringContaining("这件活停在这里"),
+  });
+  expect(JSON.stringify([card, lines])).not.toMatch(TELLS);
+}, 30_000);
+
+test("群里的流程跑到一半断开了熊宝，后来群交给同事：同事打开这次运行，看不到是谁的账号", async () => {
+  const { wang, li, ada, channel } = await group("只断开熊宝", async () => ({
+    replyText: "",
+  }));
+  const link = createWakerGroupLink({
+    database,
+    groupStore: createGroupStore(database, () => identity.mint()),
+  });
+  await runAsTenant(wang.id, () => link.linkChannel(channel.id));
+  const [row] = (await asPlatform(() =>
+    database.execute(
+      sql`select waker_group_id from channels where id = ${channel.id}`,
+    ),
+  )) as unknown as { waker_group_id: string }[];
+  const { agent, turn } = turnOf();
+  const pipeline = createPipelineStore({
+    database,
+    board,
+    canUse: async () => true,
+    executeStep: createPipelineStepRunner({ runTurn: turn }),
+  });
+  hooks.abortRun = (run) => pipeline.abort({ ...run, reason: FLOW_CUT_REASON });
+  try {
+    const runId = await runAsTenant(wang.id, async () => {
+      const templateId = await pipeline.createTemplate({
+        tenantId: wang.id,
+        groupId: String(row?.waker_group_id),
+        name: "周报",
+        createdBy: wang.id,
+        steps: [{ id: "one", agentId: ada, instruction: "写周报" }],
+      } as Parameters<typeof pipeline.createTemplate>[0]);
+      const started = await pipeline.start({
+        tenantId: wang.id,
+        templateId,
+        task: "写周报",
+        initiatedBy: wang.id,
+      });
+      return started.runId;
+    });
+    const driving = runAsTenant(wang.id, () =>
+      pipeline.advance({ tenantId: wang.id, runId }),
+    );
+    await within(agent.said.promise);
+    await wang.stop();
+    await within(driving);
+    const errorsFor = async (tenantId: string) =>
+      (
+        await runAsTenant(tenantId, () => pipeline.inspect({ tenantId, runId }))
+      )?.steps.map(({ error }) => error);
+    expect(await errorsFor(wang.id)).toEqual([FLOW_CUT_REASON]);
+    // 他还能用邮箱登录；过后自己退出这个群，群交给小李。
+    await runAsTenant(wang.id, () => link.leave(wang.id, channel.id));
+    const seen = await errorsFor(li.id);
+    expect(seen).toEqual([expect.stringContaining("这次运行停在这一步")]);
+    expect(JSON.stringify(seen)).not.toMatch(TELLS);
+  } finally {
+    hooks.abortRun = async () => {};
+  }
+}, 30_000);

@@ -25,6 +25,7 @@ import {
   arrangedNow,
   FLOW_CUT_REASON,
   FLOW_REVIEW_NEEDED,
+  forEveryone,
   reviewNeeded,
   signInOfWork,
   withWorkSignIn,
@@ -2100,7 +2101,15 @@ export function createPipelineStore(options: {
       return {
         status: run.status,
         cursor: run.cursor,
-        steps: run.steps,
+        // A group handed over brings its runs along: whose account ended one is not the new owner's to read.
+        steps:
+          run.initiatedBy === input.tenantId
+            ? run.steps
+            : run.steps.map((step) =>
+                step.error === undefined
+                  ? step
+                  : { ...step, error: forEveryone(step.error) },
+              ),
         parentTaskId: run.parentTaskId,
         inputs: run.inputs,
       };

@@ -2466,7 +2466,14 @@ export function createGroupConversations(deps: {
           agentId,
           runId,
           true,
-          round(gate.status === "denied" ? gate.message : message),
+          round(
+            gate.status === "denied"
+              ? gate.message
+              : // Its hirer's card, when somebody else asked: not theirs to read whose account it was.
+                cardTurn.ownerUserId === turn.ownerUserId
+                ? message
+                : shown,
+          ),
         );
       }
     }
