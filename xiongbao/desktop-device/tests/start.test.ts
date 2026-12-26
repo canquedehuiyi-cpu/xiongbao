@@ -90,6 +90,18 @@ test("before connecting, the window names the account, what is allowed, for how 
       prompt: { account: { ...account, name: account.email }, server: "x" },
     }).account,
   ).toBe("w@example.com");
+  // Signed in with the 熊宝 account alone: the address is one the server made up, nobody has seen it.
+  expect(
+    describeConnect({
+      prompt: {
+        account: {
+          ...account,
+          email: "xb-3f2a9c1e4b7d4a10@account.xiongbao.invalid",
+        },
+        server: "x",
+      },
+    }).account,
+  ).toBe("小王");
 });
 
 test("a server whose coworkers work on this computer says so first, and one that does not say gets the wider answer", () => {

@@ -451,6 +451,12 @@ export type DeploymentConfig = {
    */
   selfHostBanner: boolean;
   /**
+   * Where a person gets the desktop app for their own computer (XIONGBAO_DEVICE_DOWNLOAD_URL), as
+   * 电脑与设备 links to it. Unset, the page says to ask an administrator for the installer: this
+   * server does not know where its operator keeps one, and a guessed link would be a broken one.
+   */
+  deviceDownloadUrl?: string;
+  /**
    * Whether a chat in the browser may have its computer tools run by the server, from the first step
    * to the last, so that closing the page does not stop the work. On unless
    * XIONGBAO_CHAT_SERVER_COMPUTER_TOOLS is `off` (期九·六; `off` stays one release as the way back). Even on, only a run that says so itself (a
@@ -976,6 +982,14 @@ function optionalHttpUrl(
   }
 
   return parsed;
+}
+
+/** Present only when set, so a deployment without one has the configuration it always had. */
+function deviceDownloadConfig(
+  environment: Environment,
+): Pick<DeploymentConfig, "deviceDownloadUrl"> {
+  const url = optionalHttpUrl(environment, "XIONGBAO_DEVICE_DOWNLOAD_URL");
+  return url ? { deviceDownloadUrl: url.toString() } : {};
 }
 
 /**
@@ -1985,6 +1999,7 @@ export function loadConfig(
     accessibility: accessibilityEnabled(environment),
     generativeUi: generativeUiEnabled(environment),
     selfHostBanner: selfHostBannerEnabled(environment),
+    ...deviceDownloadConfig(environment),
     chatServerComputerTools: chatServerComputerToolsEnabled(environment),
     content: contentConfig(environment, [
       publicUrl,

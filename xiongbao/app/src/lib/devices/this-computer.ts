@@ -14,6 +14,8 @@ import type { RegisteredDevice } from "./queries";
 export type ThisComputer = { version: string; deviceId: string | null };
 
 const CHANGED = "xiongbao-device";
+/** 他在设备端的「连接这台电脑」窗口里点了「暂不」（`workspace.rs` 的 `declined_note`）。 */
+const DECLINED = "xiongbao-device-declined";
 
 declare global {
   interface Window {
@@ -58,7 +60,29 @@ export function pairedHere(
     : undefined;
 }
 
-/** 请设备端打开它自己的「连接这台电脑」窗口。那里写着连到谁的账号、能做什么，要人在那里按下才连。 */
-export function askToConnectThisComputer() {
+/*
+ * 设备端的那个窗口只有一个，最后是哪里请它打开的，它的「暂不」就答给哪里：换一张卡片去请、从设置页去请，前一处就
+ * 不再等这个答案。答过一次也就没有了，所以连点几下、过后又从托盘打开它点「暂不」，都不会再算到谁头上。
+ */
+let onDeclined: (() => void) | null = null;
+/** 已经在听的窗口。测试里窗口会换，所以按窗口记。 */
+const listening = new WeakSet<Window>();
+
+function declined() {
+  const answer = onDeclined;
+  onDeclined = null;
+  answer?.();
+}
+
+/**
+ * 请设备端打开它自己的「连接这台电脑」窗口。那里写着连到谁的账号、能做什么，要人在那里按下才连。`whenDeclined`：
+ * 他在那里点了「暂不」。旧版设备端不说，这时页面照旧等着，按钮也都还在。
+ */
+export function askToConnectThisComputer(whenDeclined: () => void) {
+  if (!listening.has(window)) {
+    listening.add(window);
+    window.addEventListener(DECLINED, declined);
+  }
+  onDeclined = whenDeclined;
   window.open(DEVICE_CLIENT_CONNECT_PATH, "_blank");
 }

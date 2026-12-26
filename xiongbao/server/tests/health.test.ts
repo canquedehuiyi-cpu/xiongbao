@@ -123,6 +123,8 @@ describe("runtime capabilities", () => {
       edition: "team",
       // Where employees work, so 电脑与设备 can say whether chatting needs a paired computer.
       employeesRunOn: "cloud",
+      // Unset: 电脑与设备 says to ask an administrator for the installer.
+      deviceDownloadUrl: null,
       transcription: false,
       voice: false,
       // Names only. The sign-in screen reads this to know which buttons to draw.
@@ -161,6 +163,7 @@ describe("runtime capabilities", () => {
       "localEvaluation",
       "edition",
       "employeesRunOn",
+      "deviceDownloadUrl",
       "transcription",
       "voice",
       "authProviders",

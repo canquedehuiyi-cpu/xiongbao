@@ -86,6 +86,8 @@ export type QueuedAction = {
 /** A concluded queued action whose outcome is owed to the conversation that asked for it. */
 export type QueuedNotice = {
   key: string;
+  /** Never sent: its computer was removed while it waited ({@link dropWaiting}). */
+  removed?: true;
   action: string;
   payload: unknown;
   origin: QueuedOrigin;
@@ -204,6 +206,41 @@ export type DeviceQueue = {
     outcome: "posted" | "skipped" | null,
   ) => Promise<boolean>;
 };
+
+/**
+ * A removed computer takes what still waits for it along. The approval behind a waiting action was
+ * spent when it was asked for, so the same computer paired again, weeks later, would carry it out the
+ * moment it connects. Called where a computer is removed, so its conversation hears of it, and where
+ * one is paired that is not on the list, for whatever slipped in between.
+ *
+ * What was sent already, and what a live call holds, conclude themselves; what is uncertain stays
+ * uncertain, and still pauses that computer if it is ever paired again.
+ */
+export async function dropWaiting(
+  transaction: Pick<Database, "update" | "execute">,
+  target: DispatchTarget,
+): Promise<void> {
+  await transaction.execute(
+    sql`select pg_advisory_xact_lock(hashtextextended(${runnerQueueKind(target)}, 0))`,
+  );
+  await transaction
+    .update(workItems)
+    .set({
+      finishedAt: sql`now()`,
+      updatedAt: sql`now()`,
+      lastError: FAILED,
+      payload: sql`${workItems.payload} || '{"removed": true}'::jsonb`,
+    })
+    .where(
+      and(
+        eq(workItems.tenantId, target.tenantId),
+        eq(workItems.kind, runnerQueueKind(target)),
+        isNull(workItems.finishedAt),
+        eq(workItems.attempts, 0),
+        isNull(workItems.claimedBy),
+      ),
+    );
+}
 
 /**
  * A committed claim precedes dispatch. Once claimed, an action is never automatically executed by
@@ -748,6 +785,7 @@ export function createDeviceQueue(
         return [
           {
             key: row.key.slice(`${runnerQueueKind(target)}:`.length),
+            ...(body.removed === true ? { removed: true as const } : {}),
             action: String(body.action ?? ""),
             payload: body.payload,
             origin,

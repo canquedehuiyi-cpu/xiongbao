@@ -1,5 +1,13 @@
-import { useCallback, useId, useMemo, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 import { readCompat, writeCompat } from "@/lib/storage-compat";
+import { askToConnectThisComputer } from "./this-computer";
 
 /**
  * 对话里那张「要用到你的电脑」卡片上，这个人选了什么。按卡片（工具调用的 id）记在这个浏览器里，刷新、去设置页
@@ -46,6 +54,26 @@ function parse(raw: string | null): ConnectChoice | null {
   return null;
 }
 
+/** `toolCallId` 是空的（群里的卡片）就只在这一页里找。 */
+const stored = (key: string, toolCallId: string | undefined) =>
+  (toolCallId ? readCompat(KEY + toolCallId) : null) ??
+  chosenHere.get(key) ??
+  null;
+
+function store(
+  key: string,
+  toolCallId: string | undefined,
+  next: ConnectChoice,
+) {
+  const said = JSON.stringify(next);
+  chosenHere.set(key, said);
+  if (toolCallId) writeCompat(KEY + toolCallId, said);
+  window.dispatchEvent(new Event(CHANGED));
+}
+
+/** 画在页面上的卡片，各自在设备端里被「暂不」以后要做的事。 */
+const drawn = new Map<string, () => void>();
+
 function subscribe(changed: () => void) {
   window.addEventListener("storage", changed);
   window.addEventListener(CHANGED, changed);
@@ -55,36 +83,50 @@ function subscribe(changed: () => void) {
   };
 }
 
-export function useConnectChoice(toolCallId: string | undefined): {
+export function useConnectChoice(
+  toolCallId: string | undefined,
+  /** 他在设备端的窗口里点了「暂不」，而且正是为这张卡片。每请一次最多一次，卡片没画着就不叫。 */
+  onDeclined: () => void,
+): {
   choice: ConnectChoice | null;
   /** 是在这一页里选的，不是以前留下的。 */
   justNow: boolean;
   choose: (choice: ConnectChoice) => void;
+  /** 选「连接这台电脑」：记下来，并请设备端打开它的窗口。 */
+  askHere: () => void;
 } {
   // 没有工具调用 id 的卡片（群里的）只记在这一页里。
   const own = useId();
   const key = toolCallId ?? own;
-  const read = useCallback(
-    () =>
-      (toolCallId ? readCompat(KEY + toolCallId) : null) ??
-      chosenHere.get(key) ??
-      null,
-    [key, toolCallId],
-  );
+  const read = useCallback(() => stored(key, toolCallId), [key, toolCallId]);
   const raw = useSyncExternalStore(subscribe, read, () => null);
   const choice = useMemo(() => parse(raw), [raw]);
   const choose = useCallback(
-    (next: ConnectChoice) => {
-      const said = JSON.stringify(next);
-      chosenHere.set(key, said);
-      if (toolCallId) writeCompat(KEY + toolCallId, said);
-      window.dispatchEvent(new Event(CHANGED));
-    },
+    (next: ConnectChoice) => store(key, toolCallId, next),
     [key, toolCallId],
   );
+  const latestOnDeclined = useRef(onDeclined);
+  latestOnDeclined.current = onDeclined;
+  useEffect(() => {
+    const declined = () => latestOnDeclined.current();
+    drawn.set(key, declined);
+    return () => {
+      if (drawn.get(key) === declined) drawn.delete(key);
+    };
+  }, [key]);
+  const askHere = useCallback(() => {
+    store(key, toolCallId, { kind: "here" });
+    askToConnectThisComputer(() => {
+      // 这期间他在卡片上改了主意（点过「暂不」、又重新选），以卡片上的为准。
+      if (parse(stored(key, toolCallId))?.kind !== "here") return;
+      store(key, toolCallId, { kind: "later" });
+      drawn.get(key)?.();
+    });
+  }, [key, toolCallId]);
   return {
     choice,
     justNow: raw !== null && chosenHere.get(key) === raw,
     choose,
+    askHere,
   };
 }

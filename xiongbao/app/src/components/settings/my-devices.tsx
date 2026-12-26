@@ -1,14 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
+import { RemoveDevice } from "@/components/devices/remove-device";
 import { PageSection } from "@/components/layout/page-shell";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { productName } from "@/lib/brand";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
-import { deviceAbilities, platformName } from "@/lib/devices/abilities";
+import { deviceAbilities } from "@/lib/devices/abilities";
+import { deviceFacts } from "@/lib/devices/facts";
 import {
+  chooseDeviceMutationOptions,
   mintPairCodeMutationOptions,
-  removeDeviceMutationOptions,
   reviewDeviceActionMutationOptions,
   setDeviceAppTrustMutationOptions,
 } from "@/lib/devices/mutations";
@@ -125,7 +128,7 @@ export function MyDevices() {
               <Button
                 onClick={() => {
                   setAsked(true);
-                  askToConnectThisComputer();
+                  askToConnectThisComputer(() => setAsked(false));
                 }}
                 size="sm"
               >
@@ -138,8 +141,14 @@ export function MyDevices() {
           <DeviceCard
             device={device}
             employeesRunOn={employeesRunOn}
+            facts={deviceFacts(device, list)}
             here={device === own}
             key={device.id}
+            onReconnect={() => {
+              setAsked(true);
+              askToConnectThisComputer(() => setAsked(false));
+            }}
+            several={list.length > 1}
           />
         ))}
         {none && !connectHere ? (
@@ -159,7 +168,7 @@ export function MyDevices() {
         ) : full ? (
           <p className="text-muted-foreground text-sm">
             你的套餐最多连接 {full}{" "}
-            台电脑，不在线的也算。要连接别的，先移除上面一台不再用的；移除后，那台电脑要重新连接才能再用。
+            台电脑，不在线的也算。要连接别的，先移除上面一台不再用的。
           </p>
         ) : (
           <div className="flex flex-wrap items-center gap-3">
@@ -192,18 +201,27 @@ export function MyDevices() {
 function DeviceCard({
   device,
   employeesRunOn,
+  facts,
   here,
+  onReconnect,
+  several,
 }: {
   device: RegisteredDevice;
   employeesRunOn: "cloud" | "device" | undefined;
+  /** 连没连着，和认出是哪一台用的几样（`lib/devices/facts.ts`）。 */
+  facts: readonly string[];
   /** 就是眼前这台：这个页面开在它的设备端里。 */
   here: boolean;
+  /** 请设备端再连一次眼前这台。 */
+  onReconnect: () => void;
+  /** 不止一台，才用得着说员工用的是哪一台。 */
+  several: boolean;
 }) {
-  const queryClient = useQueryClient();
-  const remove = useMutation(removeDeviceMutationOptions(queryClient));
+  const choose = useMutation(chooseDeviceMutationOptions(useQueryClient()));
+  const [removing, setRemoving] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const { can, missing } = deviceAbilities(device, employeesRunOn);
-  const platform = platformName(device.platform);
+  const [presence, ...others] = facts;
   return (
     <div
       className="grid gap-3 rounded-lg border border-border bg-card p-4 text-sm"
@@ -223,28 +241,49 @@ function DeviceCard({
             <span className="min-w-0 break-words">{device.name}</span>
           </h3>
           <p className="mt-0.5 flex flex-wrap gap-x-1 text-muted-foreground">
-            <span>
-              {device.online
-                ? "已连接"
-                : device.lastSeenAt
-                  ? `不在线，最后在线 ${relativeTime(device.lastSeenAt)}`
-                  : "还没有连上过"}
-            </span>
+            <span>{presence}</span>
             {here ? <span>· 就是这台电脑</span> : null}
-            {platform ? <span>· {platform}</span> : null}
+            {several && device.inUse ? <span>· 员工用的是这台</span> : null}
+            {others.map((fact) => (
+              <span key={fact}>· {fact}</span>
+            ))}
             {device.queued ? <span>· {device.queued} 项等待执行</span> : null}
           </p>
         </div>
-        <Button
-          aria-label={`移除 ${device.name}`}
-          disabled={remove.isPending}
-          onClick={() => remove.mutate(device.id)}
-          size="sm"
-          variant="outline"
-        >
-          移除
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          {device.online && device.inUse === false ? (
+            <Button
+              aria-label={`让员工改用 ${device.name}`}
+              disabled={choose.isPending}
+              onClick={() => choose.mutate(device.id)}
+              size="sm"
+              variant="outline"
+            >
+              改用这台
+            </Button>
+          ) : null}
+          <Button
+            aria-label={`移除 ${device.name}`}
+            onClick={() => setRemoving(true)}
+            size="sm"
+            variant="outline"
+          >
+            移除
+          </Button>
+        </div>
       </div>
+      {choose.error ? (
+        <p className="text-destructive" role="alert">
+          {choose.error.message}
+        </p>
+      ) : null}
+      {removing ? (
+        <RemoveDevice
+          device={device}
+          here={here}
+          onClose={() => setRemoving(false)}
+        />
+      ) : null}
 
       {device.uncertain ? (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2">
@@ -264,10 +303,19 @@ function DeviceCard({
       {/* 只有一个位置：核查完最后一项，「已保存」那句还在眼前，不跟着上面的提示一起消失。 */}
       {reviewing ? <DeviceReviews id={device.id} /> : null}
 
-      {device.online ? null : (
+      {device.online ? null : here ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="min-w-0 flex-1 basis-60">
+            刚打开的话等一下就会自动连上。一直连不上，就重新连接一次，不用填配对码。
+          </p>
+          <Button onClick={onReconnect} size="sm" variant="outline">
+            重新连接这台电脑
+          </Button>
+        </div>
+      ) : (
         <p>
           打开这台电脑上的「{productName()}{" "}
-          设备端」，它会自动连上，不用重新配对。
+          设备端」，通常会自动连上。一直连不上，就在那台电脑上重新连接一次。
         </p>
       )}
       <div>
@@ -293,11 +341,6 @@ function DeviceCard({
 
       {device.apps?.some((app) => typeof app.trustReadOnly === "boolean") ? (
         <DeviceApps device={device} />
-      ) : null}
-      {remove.error ? (
-        <p className="text-destructive" role="alert">
-          {remove.error.message}
-        </p>
       ) : null}
 
       <details className="text-xs">
@@ -371,6 +414,9 @@ function PairingCard({
   onClose: () => void;
   pairing: Pairing;
 }) {
+  const download = useQuery(deploymentCapabilitiesQueryOptions()).data
+    ?.deviceDownloadUrl;
+  const isAdmin = useQuery(currentUserQueryOptions()).data?.role === "admin";
   if (joined)
     return (
       <div
@@ -383,11 +429,44 @@ function PairingCard({
         </Button>
       </div>
     );
+  const device = `${productName()} 设备端`;
   return (
     <div className="grid gap-3 rounded-lg border border-border bg-card p-4 text-sm">
-      <p className="font-medium">
-        在那台电脑上打开「{productName()} 设备端」，在里面填写下面两项。
-      </p>
+      <p className="font-medium">在要连接的那台电脑上做这三步：</p>
+      <ol className="list-decimal space-y-1.5 pl-5">
+        <li>
+          打开「{device}」。还没有安装，就
+          {download ? (
+            <>
+              先
+              <a
+                className="underline underline-offset-4"
+                href={download}
+                rel="noreferrer"
+                target="_blank"
+              >
+                下载安装包
+              </a>
+              ，装好再打开。
+            </>
+          ) : (
+            "找管理员要安装包，装好再打开。"
+          )}
+        </li>
+        <li>
+          点开「用配对码连接」。
+          <span className="text-muted-foreground">
+            旧版没有这一行，直接填就行。那台电脑已经连接过别处的，要先点「更换服务器」，新版收在「高级」里。
+          </span>
+        </li>
+        <li>填上下面两项，点「配对」。</li>
+      </ol>
+      {isAdmin && !download ? (
+        <p className="text-muted-foreground">
+          你是管理员：在服务器上设置 XIONGBAO_DEVICE_DOWNLOAD_URL
+          以后，这里会直接给出下载入口。
+        </p>
+      ) : null}
       {/*
        * The two fields the desktop app asks for, each on its own.
        *

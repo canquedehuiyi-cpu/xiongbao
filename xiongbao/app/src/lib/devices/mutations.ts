@@ -25,6 +25,31 @@ export function mintPairCodeMutationOptions() {
   });
 }
 
+/**
+ * From here on employees use this computer of the person's, and no other until they say so again or
+ * remove it. Answered before anything is sent on their behalf, so the task goes to the one they meant.
+ */
+export async function chooseDevice(id: string): Promise<void> {
+  await client(`/api/devices/${encodeURIComponent(id)}/use`, {
+    method: "POST",
+    fallback: "没能换到这台电脑，请再试一次。",
+  });
+}
+
+/** The list says which one is used, and the line under the message box names it. */
+const refreshDevices = (queryClient: QueryClient) =>
+  Promise.all([
+    queryClient.invalidateQueries({ queryKey: deviceKeys.all }),
+    queryClient.invalidateQueries({ queryKey: sidebarKeys.all }),
+  ]);
+
+export function chooseDeviceMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: chooseDevice,
+    onSettled: () => refreshDevices(queryClient),
+  });
+}
+
 export function removeDeviceMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationFn: async (id: string): Promise<void> => {
@@ -33,12 +58,7 @@ export function removeDeviceMutationOptions(queryClient: QueryClient) {
         fallback: "这台设备没能移除。",
       });
     },
-    // The line under the message box names the computer an employee can use, from the sidebar's reading.
-    onSuccess: () =>
-      Promise.all([
-        queryClient.invalidateQueries({ queryKey: deviceKeys.all }),
-        queryClient.invalidateQueries({ queryKey: sidebarKeys.all }),
-      ]),
+    onSuccess: () => refreshDevices(queryClient),
   });
 }
 

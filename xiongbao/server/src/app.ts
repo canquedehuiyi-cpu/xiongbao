@@ -743,6 +743,8 @@ export function createApp(
        * one at all.
        */
       employeesRunOn: config.tenantRuntime,
+      // Where to get the desktop app, for the step that needs it installed. Null: ask an administrator.
+      deviceDownloadUrl: config.deviceDownloadUrl ?? null,
       transcription: Boolean(config.transcription),
       voice: Boolean(config.voice),
       /*

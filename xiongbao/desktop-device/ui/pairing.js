@@ -20,7 +20,8 @@ export function normalizeServer(input) {
     : `${/^(localhost|127\.0\.0\.1)([:/]|$)/.test(typed) ? "http" : "https"}://${typed}`;
   const match = address.match(/^(https?:\/\/)(.*)$/);
   if (!match) return { error: "服务器地址需要以 https:// 或 http:// 开头。" };
-  const rest = match[2].replace(/\/+$/, "");
+  // 照提示从浏览器抄来的常是登录页、对话或邀请链接：只认它在哪台服务器上，后面的不要。
+  const rest = match[2].split(/[/?#]/)[0];
   if (!rest || /\s/.test(rest)) return { error: "服务器地址不完整。" };
   return { server: match[1] + rest };
 }

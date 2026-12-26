@@ -962,7 +962,11 @@ await startupLifecycle.run(async (startup) => {
    * the machine opened. See devices/store.ts and the upgrade branch below.
    */
   const deviceStore = createDeviceStore(database, {
-    onRevoked: (target) => deviceChannel.revoke(target),
+    onRevoked: (target) => {
+      deviceChannel.revoke(target);
+      // What waited for a removed computer was given up: its conversation hears of it now, not never.
+      void queuedResults?.announce(target).catch(() => undefined);
+    },
   });
 
   /*
@@ -1734,7 +1738,7 @@ await startupLifecycle.run(async (startup) => {
   // Cloud mode: the one machine of a person that all their coworkers see (desktop and local apps).
   const personDevices = createPersonDeviceSelector({
     ...deviceSelection,
-    presentSince: (target) => deviceChannel.presentSince(target),
+    presence: (target) => deviceChannel.presence(target),
   });
   async function deviceForBot(botId: string): Promise<DispatchTarget> {
     return await deviceSelector.forBot(botId);
@@ -3439,7 +3443,14 @@ await startupLifecycle.run(async (startup) => {
       botId,
       actorId,
       ownerOf: deviceSelection.ownerOf,
-      devicesOf: deviceSelection.devicesOf,
+      // 几台里员工用的是哪一台，就只看那一台：他选的那台不在，别的连着也不自己换过去，要问他。
+      devicesOf: async (tenantId) => {
+        const machines = await deviceStore.list(tenantId);
+        if (computerMachine === "device") return machines;
+        const target = personDevices.among(tenantId, machines);
+        return machines.filter((each) => each.deviceId === target?.deviceId);
+      },
+      onAsked: personDevices.askedToConnect,
     })),
     ...offeredHostAccessTools({
       sharesFolders: Boolean(process.env.XIONGBAO_DESKTOP_HOST_TOKEN),
@@ -7638,6 +7649,8 @@ await startupLifecycle.run(async (startup) => {
           ),
       },
       bootAuditStore,
+      // 设备模式里每件任务各选各的电脑，没有「员工现在用的那一台」。
+      computerMachine === "device" ? undefined : personDevices,
     ),
   );
   app.route("/api/runner", createRunnerRoutes(deviceStore, quota));

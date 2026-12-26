@@ -29,6 +29,17 @@ pub fn page_note(server: &Url, version: &str, device_id: Option<&str>) -> String
     )
 }
 
+/// Told to the page when the person pressed 「暂不」 in this app's window: the page asked for that
+/// window and is waiting for an answer. Like the note above it says one thing and carries nothing, on
+/// the server's own origin alone; which conversation asked is the page's to know.
+pub fn declined_note(server: &Url) -> String {
+    format!(
+        "if(location.origin==={origin}){{window.dispatchEvent(new Event(\"xiongbao-device-declined\"))}}",
+        origin = serde_json::to_string(&server.origin().ascii_serialization())
+            .unwrap_or_else(|_| "null".into()),
+    )
+}
+
 /// The window's label. Never `main`: only `main` may call this app's commands.
 pub const LABEL: &str = "workspace";
 pub const TITLE: &str = "熊宝数字员工";
@@ -269,6 +280,14 @@ mod tests {
         assert!(page_note(&server, "0.2.29", None).contains("deviceId:null"));
         // What cannot be plain text in a script is quoted, never pasted in.
         assert!(page_note(&server, "1\"});alert(1)", None).contains(r#"version:"1\"});alert(1)""#));
+    }
+
+    #[test]
+    fn the_page_is_told_that_the_person_said_not_now_and_nothing_else() {
+        assert_eq!(
+            declined_note(&url("https://work.example.com/app")),
+            r#"if(location.origin==="https://work.example.com"){window.dispatchEvent(new Event("xiongbao-device-declined"))}"#
+        );
     }
 
     #[test]

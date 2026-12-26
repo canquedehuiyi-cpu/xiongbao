@@ -1239,6 +1239,23 @@ describe("the self-host banner", () => {
   );
 });
 
+describe("where the desktop app is downloaded", () => {
+  test("is not said when nothing is set", () => {
+    expect(loadConfig(baseEnvironment)).not.toHaveProperty("deviceDownloadUrl");
+  });
+
+  test("is the web address the operator gave, and nothing else is taken for one", () => {
+    const read = (value: string) =>
+      loadConfig({ ...baseEnvironment, XIONGBAO_DEVICE_DOWNLOAD_URL: value })
+        .deviceDownloadUrl;
+    expect(read(" https://files.example.com/device ")).toBe(
+      "https://files.example.com/device",
+    );
+    for (const value of ["files.example.com", "javascript:alert(1)"])
+      expect(() => read(value)).toThrow("XIONGBAO_DEVICE_DOWNLOAD_URL");
+  });
+});
+
 describe("memory sources and background research", () => {
   test("memory sources are on by default; background research is asked for in a conversation", () => {
     expect(loadConfig(baseEnvironment).memoryDefaults).toEqual({

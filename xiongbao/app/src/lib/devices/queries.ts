@@ -43,6 +43,11 @@ export type RegisteredDevice = {
    * an older server.
    */
   pairedByUserId?: string | null;
+  /**
+   * The one employees use now, of the person's several. Absent where each task has its own (device
+   * mode) and from an older server.
+   */
+  inUse?: boolean;
   /** When it was last paired: pairing the same machine again moves it. Absent from an older server. */
   pairedAt?: string;
 };

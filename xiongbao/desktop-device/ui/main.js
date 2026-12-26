@@ -264,8 +264,11 @@ window.addEventListener("focus", () => {
 
 $("connect-yes").addEventListener("click", async () => {
   $("connect-yes").disabled = true;
+  // Pressed and under way: 「暂不」 could no longer keep the promise that nothing is connected.
+  $("connect-later").disabled = true;
   $("connect-error").textContent = "";
   const refusal = await connectComputer(connectAccount, invoke);
+  $("connect-later").disabled = false;
   if (refusal) {
     // The account may be another one by now: show who it is, and keep what was said.
     await refreshConnect();
@@ -275,13 +278,14 @@ $("connect-yes").addEventListener("click", async () => {
   askedToConnect = false;
   await refresh();
 });
-for (const id of ["connect-later", "connect-sign-in"]) {
-  $(id).addEventListener("click", async () => {
-    askedToConnect = false;
-    await invoke("connect_later");
-    await refresh();
-  });
+/** Back to the workspace. 「暂不」 answers whoever asked there; going to sign in does not. */
+async function backToWorkspace(declined) {
+  askedToConnect = false;
+  await invoke("connect_later", { declined });
+  await refresh();
 }
+$("connect-later").addEventListener("click", () => backToWorkspace(true));
+$("connect-sign-in").addEventListener("click", () => backToWorkspace(false));
 
 /** The workspace page asked for this step (main.rs `show_connect`). */
 window.showConnect = () => {

@@ -1,6 +1,8 @@
 import { IconDeviceLaptop } from "@tabler/icons-react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { useState } from "react";
+import { RemoveDevice } from "@/components/devices/remove-device";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { productName } from "@/lib/brand";
 import { type CardPlace, useCarryOn } from "@/lib/copilot/carry-on";
@@ -8,17 +10,15 @@ import { useConversation } from "@/lib/copilot/conversation";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import { deviceAbilities } from "@/lib/devices/abilities";
 import { useConnectChoice } from "@/lib/devices/connect-choice";
-import { removeDeviceMutationOptions } from "@/lib/devices/mutations";
+import { deviceFacts } from "@/lib/devices/facts";
+import { chooseDevice } from "@/lib/devices/mutations";
 import {
+  deviceKeys,
   devicesQueryOptions,
   type RegisteredDevice,
 } from "@/lib/devices/queries";
 import { useFullSeats } from "@/lib/devices/seats";
-import {
-  askToConnectThisComputer,
-  pairedHere,
-  useThisComputer,
-} from "@/lib/devices/this-computer";
+import { pairedHere, useThisComputer } from "@/lib/devices/this-computer";
 
 /** 连上以后替他说的一句，员工就接着做刚才的事。 */
 export const COMPUTER_READY_MESSAGE = "电脑连接好了，请继续刚才的任务。";
@@ -35,25 +35,49 @@ const named = (devices: readonly RegisteredDevice[]) =>
  * 一连上，对话自己接着往下做（`useCarryOn`，和应用卡片同一套），不用再说一遍。
  *
  * 以前连过、现在都不在线的，一样能连别的：旧的那台可能已经不用了，只叫人回去开它，换了电脑的人就卡在这里。
- * 套餐的台数连满了，旧的那台不在线也占着位置，就先在这里请他移除一台，写明移除以后会怎样；移除哪台由他点。
+ * 套餐的台数连满了，旧的那台不在线也占着位置，就先在这里请他移除一台：每台连没连着、哪天配对的都列出来，点了
+ * 「移除」再问一次，写明移除以后会怎样（`RemoveDevice`）。
  *
  * 在设备端的窗口里，按钮请设备端问他要不要连接眼前这台电脑，不用抄配对码。在普通浏览器里没有「这台电脑」可连，
  * 就去「电脑与设备」，那里有另一台电脑上要怎么做。
  *
+ * 他在设备端的窗口里点「暂不」，和在这里点是一样的：这张卡不再等，员工换个办法接着做，也可以重新选。替他说的那一句
+ * 只有还是最新一件事的卡片、在他自己的对话里、当场画着的时候才说，一次。没说成的（他去看别的对话了），回来时由他按
+ * 「不用电脑，请继续」。
+ *
  * 接着做，得是他要的那台连上了（`lib/devices/connect-choice.ts`）。什么都没点、旧电脑自己上线，算：卡片上就是
  * 这么说的。点了连接别的、或者「暂不」以后旧电脑上线，不算：只说它连上了，用不用它由人按。
+ *
+ * 接着做以前先告诉服务器用哪一台（`chooseDevice`），答应了才替他说。只连上不说的话，几台都连着时服务器要靠猜：
+ * 旧电脑抢先上线，事情就会做到旧电脑上，而这里写的是新电脑。告诉不成就不说，写明没成，由他再按一次。
  */
 export function ConnectComputerCard({ place }: { place?: CardPlace }) {
+  const queryClient = useQueryClient();
   const conversation = useConversation();
   const here = useThisComputer();
-  const { choice, choose, justNow } = useConnectChoice(place?.toolCallId);
+  const [told, setTold] = useState(false);
+  const [used, setUsed] = useState<string | null>(null);
+  /** 替他说一句，员工就换个办法接着做。只说一次；对话往前走了、或者是群里的卡片，都不说。 */
+  const goWithout = () => {
+    if (!place?.latest || told || !conversation) return;
+    setTold(true);
+    conversation.ask(WITHOUT_COMPUTER_MESSAGE);
+  };
+  const { choice, choose, justNow, askHere } = useConnectChoice(
+    place?.toolCallId,
+    goWithout,
+  );
   const employeesRunOn = useQuery(deploymentCapabilitiesQueryOptions()).data
     ?.employeesRunOn;
 
   /** 连着的、而且就是他要的那台。 */
   const wanted = (list: readonly RegisteredDevice[]) => {
     const online = list.filter((device) => device.online);
-    if (!choice) return online[0];
+    // 没有选过就跟着服务器：员工现在用的那台。它不在、别的连着，也不自己换过去。
+    if (!choice)
+      return list.some((device) => device.inUse)
+        ? online.find((device) => device.inUse)
+        : online[0];
     if (choice.kind === "here")
       return online.find((device) => device === pairedHere(here, list));
     if (choice.kind === "another")
@@ -79,21 +103,37 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   /** 连着，但不是他要的那台。 */
   const others = ready ? [] : list.filter((device) => device.online);
   const later = choice?.kind === "later";
-  const { carried, offer } = useCarryOn({
+  const { carried, offer, error } = useCarryOn({
     place,
     ready: devices.data ? Boolean(ready) || others.length > 0 : null,
     // 有电脑连着时员工手上没有这个工具，所以问的时候一定都没连着。
     blockedWhenAsked: true,
     waited: Boolean(ready) && choice !== null && justNow,
     hold: !ready,
+    before: async (picked) => {
+      const id = picked ?? ready?.id;
+      if (!id) return;
+      await chooseDevice(id);
+      setUsed(id);
+      void queryClient.invalidateQueries({ queryKey: deviceKeys.all });
+    },
     app: "你的电脑",
     message: COMPUTER_READY_MESSAGE,
   });
-  const done = ready ?? (later || carried ? others[0] : undefined);
+  /** 接着做用的是哪一台：说「连接好了」的时候写它的名字，不写后来又上线的。 */
+  const usedOne = list.find((device) => device.id === used);
+  const able = ready ?? (later ? others[0] : undefined);
+  const done = carried || able !== undefined;
   const own = pairedHere(here, list);
+  /** 该用的那台不在线，别的连着：写明是哪一台不在。 */
+  const awaited = choice
+    ? undefined
+    : list.find((device) => device.inUse && !device.online);
   /** 连满了，再连一台之前要先移除一台。 */
   const full = useFullSeats(own ? 0 : list.length);
-  const remove = useMutation(removeDeviceMutationOptions(useQueryClient()));
+  const [removing, setRemoving] = useState<string | null>(null);
+  /** 设备端的窗口已经请出来了，正等他在那里点。 */
+  const waiting = Boolean(here) && choice?.kind === "here" && justNow;
   const { can } = deviceAbilities({ roots: [], apps: [] }, employeesRunOn);
 
   return (
@@ -109,31 +149,36 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
       {done ? (
         <p className="text-muted-foreground" role="status">
           {carried
-            ? `「${done.name}」连接好了，员工接着做刚才的事。`
-            : `「${done.name}」现在可以用了。`}
+            ? `${usedOne ? `「${usedOne.name}」` : "电脑"}连接好了，员工接着做刚才的事。`
+            : `「${able?.name}」现在可以用了。`}
         </p>
       ) : devices.data ? (
         <div className="flex flex-col gap-2 text-muted-foreground">
           {others.length > 0 ? (
             <p role="status">
-              {named(others)}
-              现在连上了。
-              {choice?.kind === "open"
-                ? "你点过「暂不」"
-                : "它不是你要连接的那台"}
-              ，所以员工没有接着做。
-              {offer ? "要用它，请点「用它继续」。" : ""}
+              {awaited
+                ? `员工用的是「${awaited.name}」，它现在不在线。${named(others)}连着，不会自己换过去。`
+                : `${named(others)}现在连上了。${
+                    choice?.kind === "open"
+                      ? "你点过「暂不」"
+                      : "它不是你要连接的那台"
+                  }，所以员工没有接着做。`}
+              {offer
+                ? `要用${others.length > 1 ? "其中一台" : "它"}，请点下面的按钮。`
+                : ""}
             </p>
           ) : own ? (
             <p>
-              「{own.name}」就是这台电脑，现在没有连上服务器，会自己重连
-              {!choice || choice.kind === "here" ? "，连上后员工接着做" : ""}。
+              「{own.name}
+              」就是这台电脑，现在没有连上服务器。刚打开的话等一下就会连上
+              {!choice || choice.kind === "here" ? "，员工会接着做" : ""}
+              ；一直连不上，就重新连接一次。
             </p>
           ) : list.length > 0 ? (
             <p>
               {named(list)}
               {list.length > 1 ? "都" : ""}不在线。还在用的话，打开它上面的「
-              {productName()} 设备端」就会自动连上
+              {productName()} 设备端」，通常会自动连上
               {choice ? "" : "，员工会接着做"}。
               {full
                 ? null
@@ -146,8 +191,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
             <p>
               你的套餐最多连接 {full}{" "}
               台电脑，不在线的也算。换了电脑，就先移除不再用的，再连接
-              {here ? "这台" : "现在用的这台"}
-              。移除后，那台电脑要重新连接才能再用。
+              {here ? "这台" : "现在用的这台"}。
             </p>
           ) : null}
           {own ? null : (
@@ -168,16 +212,66 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
           )}
         </div>
       ) : null}
+      {full && !done && !later ? (
+        <ul className="grid gap-2">
+          {list.map((device) => (
+            <li className="grid gap-2" key={device.id}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1 basis-48">
+                  <p className="break-words">{device.name}</p>
+                  <p className="text-muted-foreground">
+                    {deviceFacts(device, list).join(" · ")}
+                  </p>
+                </div>
+                <Button
+                  aria-label={`移除 ${device.name}`}
+                  onClick={() => setRemoving(device.id)}
+                  size="sm"
+                  variant="outline"
+                >
+                  移除
+                </Button>
+              </div>
+              {removing === device.id ? (
+                <RemoveDevice
+                  device={device}
+                  here={false}
+                  onClose={() => setRemoving(null)}
+                />
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {waiting && !done ? (
+        <p className="text-muted-foreground" role="status">
+          设备端的窗口已经打开，请在那里点「连接这台电脑」。窗口关掉了，就在这里再点一次。
+        </p>
+      ) : null}
       {offer && !later ? (
-        <div>
-          <Button
-            onClick={offer}
-            size="sm"
-            variant={ready ? "default" : "outline"}
-          >
-            {ready ? "继续刚才的事" : "用它继续"}
-          </Button>
+        <div className="flex flex-wrap gap-2">
+          {ready ? (
+            <Button onClick={() => offer()} size="sm">
+              继续刚才的事
+            </Button>
+          ) : (
+            others.map((device) => (
+              <Button
+                key={device.id}
+                onClick={() => offer(device.id)}
+                size="sm"
+                variant="outline"
+              >
+                {others.length > 1 ? `用「${device.name}」继续` : "用它继续"}
+              </Button>
+            ))
+          )}
         </div>
+      ) : null}
+      {error && !carried ? (
+        <p className="text-destructive" role="alert">
+          {error.message}
+        </p>
       ) : null}
       {devices.data && !done ? (
         later ? (
@@ -185,6 +279,12 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
             <p className="text-muted-foreground" role="status">
               先不连接，什么都没有打开。
             </p>
+            {/* 点「暂不」的时候没能替他说（员工还没说完、他在看别的对话），就留给他按。 */}
+            {place?.latest && conversation && !told ? (
+              <Button onClick={goWithout} size="sm" variant="outline">
+                不用电脑，请继续
+              </Button>
+            ) : null}
             <Button
               onClick={() => choose({ kind: "open" })}
               size="sm"
@@ -195,27 +295,13 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
           </div>
         ) : (
           <div className="flex flex-wrap gap-2">
-            {own ? null : full ? (
-              list.map((device) => (
-                <Button
-                  disabled={remove.isPending}
-                  key={device.id}
-                  onClick={() => remove.mutate(device.id)}
-                  size="sm"
-                  variant="outline"
-                >
-                  移除「{device.name}」
-                </Button>
-              ))
-            ) : here ? (
+            {full ? null : here ? (
               <Button
-                onClick={() => {
-                  choose({ kind: "here" });
-                  askToConnectThisComputer();
-                }}
+                onClick={askHere}
                 size="sm"
+                variant={own ? "outline" : "default"}
               >
-                连接这台电脑
+                {own ? "重新连接这台电脑" : "连接这台电脑"}
               </Button>
             ) : (
               <Link
@@ -238,8 +324,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
             <Button
               onClick={() => {
                 choose({ kind: "later" });
-                // 这张卡还是对话里最新的一件事时，替他说一句，员工就换个办法接着做。
-                if (place?.latest) conversation?.ask(WITHOUT_COMPUTER_MESSAGE);
+                goWithout();
               }}
               size="sm"
               variant="ghost"
@@ -249,9 +334,9 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
           </div>
         )
       ) : null}
-      {devices.error || remove.error ? (
+      {devices.error ? (
         <p className="text-destructive" role="alert">
-          {(devices.error ?? remove.error)?.message}
+          {devices.error.message}
         </p>
       ) : null}
     </section>

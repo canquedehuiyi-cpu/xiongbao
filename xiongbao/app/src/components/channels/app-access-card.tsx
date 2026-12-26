@@ -273,7 +273,7 @@ function LiveAppAccessCard({
         </div>
       ) : offer ? (
         <div className="flex justify-end">
-          <Button onClick={offer} size="sm">
+          <Button onClick={() => offer()} size="sm">
             继续
           </Button>
         </div>

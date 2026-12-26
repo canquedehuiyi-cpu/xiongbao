@@ -82,6 +82,21 @@ test("an address may be typed without its scheme, as the shell completes it (sid
   );
 });
 
+test("what people copy from the browser is a page on the server: only the server counts (sidecar.rs does the same)", () => {
+  for (const typed of [
+    "https://bot.example.com/sign",
+    "bot.example.com/sign?invited=1#invitation=abc",
+    "https://bot.example.com/sign?invited=1#invitation=a/b",
+    "https://bot.example.com?next=/x",
+    "https://bot.example.com#top",
+  ])
+    expect(normalizeServer(typed).server).toBe("https://bot.example.com");
+  expect(normalizeServer("http://10.0.0.5:3000/channel/1").server).toBe(
+    "http://10.0.0.5:3000",
+  );
+  expect(normalizeServer("https:///sign").error).toBe("服务器地址不完整。");
+});
+
 test("submitting checks first and never calls the shell with a bad form", async () => {
   const calls: unknown[] = [];
   const invoke = async (command: string, args?: Record<string, unknown>) => {

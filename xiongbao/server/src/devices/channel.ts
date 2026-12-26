@@ -70,6 +70,8 @@ function settledRead(action: string, error: unknown): unknown {
   );
 }
 
+export type DevicePresence = { since: number; last: number };
+
 export type DeviceChannel = {
   /** A runner's socket opened. Returns the id `detach` is later called with. */
   attach: (
@@ -99,14 +101,15 @@ export type DeviceChannel = {
   connectionOf: (target: DispatchTarget) => string | null;
   /** When the device's live connection to this process opened (ms), null when there is none. */
   connectedAt: (target: DispatchTarget) => number | null;
-  /** The device was heard from on its socket. `attach` counts as well; a heartbeat is told here. */
+  /** The device was heard from on its socket. `attach` counts as well; every frame is told here. */
   heard: (target: DispatchTarget) => void;
   /**
-   * Since when this process has heard from the device without a gap as long as the one that shows it
-   * away (ms), null when it is not hearing from it now. Unlike {@link connectedAt}, a dropped line
-   * that is back within the minute does not start it again.
+   * Whether this process is hearing from the device: when it last did, and since when without a gap
+   * as long as the one that shows it away (ms). Null when it has been silent that long, also while its
+   * socket still looks open. Unlike {@link connectedAt}, a dropped line that is back within the minute
+   * does not start it again.
    */
-  presentSince: (target: DispatchTarget) => number | null;
+  presence: (target: DispatchTarget) => DevicePresence | null;
   /**
    * Write one frame that is not an action — the live screen's start, stop and input — to the device's
    * current socket. Nothing is waited for and nothing is queued: a screen frame for a machine that is
@@ -200,7 +203,7 @@ export function createDeviceChannel(options?: {
   /** `tenant/device` → connectionId, so a machine that reconnects replaces its own entry. */
   const byDevice = new Map<string, string>();
   /** `tenant/device` → when it was last heard from, and since when without a gap. */
-  const presence = new Map<string, { since: number; last: number }>();
+  const presence = new Map<string, DevicePresence>();
   const pending = new Map<string, Pending>();
   const queue = options?.queue;
   const actions = new Map<
@@ -462,10 +465,10 @@ export function createDeviceChannel(options?: {
       presence.set(keyOf(target), { since: at, last: at });
     },
 
-    presentSince(target) {
+    presence(target) {
       const known = presence.get(keyOf(target));
       return known && Date.now() - known.last < OFFLINE_AFTER_MS
-        ? known.since
+        ? { ...known }
         : null;
     },
 

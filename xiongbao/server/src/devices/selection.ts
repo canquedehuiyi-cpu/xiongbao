@@ -1,7 +1,7 @@
 import { ComputerUnavailableError } from "../computer/client";
 import { localAppsAllowed } from "../computer/gateway";
 import type { ComputerProvider } from "../computer/provider";
-import type { DispatchTarget } from "./channel";
+import type { DevicePresence, DispatchTarget } from "./channel";
 
 /**
  * Which of a tenant's machines a piece of work runs on, in device mode (audit defect #12).
@@ -174,6 +174,10 @@ export type PersonDeviceSelector = {
   forBot: (botId: string) => Promise<DispatchTarget>;
   /** What `forBot` would answer for a person whose machines are already read; null with none. */
   among: (tenantId: string, devices: PersonDevice[]) => DispatchTarget | null;
+  /** The person was just asked to connect a computer, because the one they use is not there. */
+  askedToConnect: (tenantId: string) => void;
+  /** The person said which machine: this one, and no other while they have not said otherwise. */
+  use: (target: DispatchTarget) => void;
 };
 
 export type PersonDevice = DeviceCandidate & { pairedAt: Date };
@@ -188,29 +192,43 @@ export type PersonDevice = DeviceCandidate & { pairedAt: Date };
  * one, the one paired last when several are; with none connected, one heard from just now, then the
  * one heard from last, to be named as away.
  *
- * The connected machine last acted on is kept while it is connected or was heard from just now, so
- * neither a short drop, nor another computer waking up, nor pairing one more while it is there moves a
- * task to another desk. One paired since then does once this one has been away: the person was asked for
- * a computer because it was, and connected that one, so this one coming back in between must not take
- * the task. That is all this process remembers: after a restart the same rule picks again from what is
- * stored.
+ * The connected machine last acted on is kept while it is heard from, so neither a short drop, nor
+ * another computer waking up, nor pairing one more while it is there moves a task to another desk. One
+ * paired since then does when this one was away: at the pairing or after it, or when the person was
+ * asked to connect a computer. They were asked because it was away, and connected that one, so this one
+ * coming back, before the pairing is done or after, must not take the task. A socket that still looks
+ * open is no sign of a machine being there: a closed lid leaves one for minutes.
+ *
+ * All of that is a guess at what the person wants. When they said it (`use`: the computer they
+ * connected from the card, or picked in the settings), it is kept while it is away too: work meant for
+ * the new laptop, asleep for a moment, must not turn up on the old desk. They are asked again instead,
+ * and one press moves it. That is all this process remembers: after a restart the same rule picks again
+ * from what is stored.
  */
 export function createPersonDeviceSelector(options: {
   ownerOf: DeviceSelectorOptions["ownerOf"];
   /** The person's registered machines, most recently seen first. */
   devicesOf: (tenantId: string) => Promise<PersonDevice[]>;
   isReachable: DeviceSelectorOptions["isReachable"];
-  /** Since when the machine has been there without a gap (ms), null when it is not there now. */
-  presentSince: (target: DispatchTarget) => number | null;
+  /** Since when the machine has been there without a gap and when it last said so; null when away. */
+  presence: (target: DispatchTarget) => DevicePresence | null;
   now?: () => number;
 }): PersonDeviceSelector {
   const now = options.now ?? Date.now;
-  /** Person to the machine last acted on while it was connected here, and when that was. */
-  const inUse = new Map<string, { deviceId: string; at: number }>();
+  /** Person to the machine last acted on while it was there, and when it last was by then. */
+  const inUse = new Map<
+    string,
+    { deviceId: string; at: number; chosen: boolean }
+  >();
+  /** Person to when they were last asked to connect a computer, with none of theirs there. */
+  const asked = new Map<string, number>();
 
   const among: PersonDeviceSelector["among"] = (tenantId, devices) => {
     const connected = (device: PersonDevice) =>
       options.isReachable({ tenantId, deviceId: device.deviceId });
+    const here = (device: PersonDevice) =>
+      connected(device) &&
+      options.presence({ tenantId, deviceId: device.deviceId }) !== null;
     const pairedLast = (candidates: PersonDevice[]) =>
       candidates.toSorted(
         (a, b) =>
@@ -220,8 +238,9 @@ export function createPersonDeviceSelector(options: {
     const last = inUse.get(tenantId);
     const kept = devices.find((device) => device.deviceId === last?.deviceId);
     const since = last
-      ? options.presentSince({ tenantId, deviceId: last.deviceId })
+      ? (options.presence({ tenantId, deviceId: last.deviceId })?.since ?? null)
       : null;
+    const askedAt = asked.get(tenantId) ?? Number.POSITIVE_INFINITY;
     const replaced =
       last !== undefined &&
       devices.some((device) => {
@@ -229,28 +248,48 @@ export function createPersonDeviceSelector(options: {
         return (
           device.deviceId !== last.deviceId &&
           paired > last.at &&
-          (since === null || since > paired) &&
-          connected(device)
+          (since === null ||
+            since > paired ||
+            (askedAt > last.at && since > askedAt && paired > askedAt)) &&
+          here(device)
         );
       });
     const device =
-      kept && !replaced && (kept.online || connected(kept))
+      kept && !replaced && (last?.chosen || kept.online || since !== null)
         ? kept
-        : (pairedLast(devices.filter(connected)) ??
+        : (pairedLast(devices.filter(here)) ??
+          pairedLast(devices.filter(connected)) ??
           pairedLast(devices.filter((each) => each.online)) ??
           devices[0]);
     return device ? { tenantId, deviceId: device.deviceId } : null;
   };
 
+  const sameAsBefore = ({ tenantId, deviceId }: DispatchTarget) => {
+    const last = inUse.get(tenantId);
+    return last?.deviceId === deviceId ? last : undefined;
+  };
+
   return {
     among,
+    askedToConnect(tenantId) {
+      asked.set(tenantId, now());
+    },
+    use({ tenantId, deviceId }) {
+      inUse.set(tenantId, { deviceId, at: now(), chosen: true });
+    },
     async forBot(botId) {
       const tenantId = await options.ownerOf(botId);
       if (!tenantId) throw new ComputerUnavailableError(noTenant(botId));
       const target = among(tenantId, await options.devicesOf(tenantId));
       if (!target) throw new ComputerUnavailableError(NO_PAIRED_MACHINE);
-      if (options.isReachable(target))
-        inUse.set(tenantId, { deviceId: target.deviceId, at: now() });
+      const there = options.presence(target);
+      // Not the moment of asking: a machine gone since it was last heard from has done nothing now.
+      if (there && options.isReachable(target))
+        inUse.set(tenantId, {
+          deviceId: target.deviceId,
+          at: Math.max(there.last, sameAsBefore(target)?.at ?? 0),
+          chosen: sameAsBefore(target)?.chosen ?? false,
+        });
       return target;
     },
   };

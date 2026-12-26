@@ -157,6 +157,10 @@ export async function runnerMessage(
 ): Promise<void> {
   // Before anything is awaited: what a frame tells had happened by now.
   const heardAt = Date.now();
+  // Also here, so a slow database never makes a device that is talking look away. Checked in memory,
+  // like the live screen below.
+  if (ws.data.connection && channel.isAttached(ws.data.connection))
+    channel.heard(ws.data.runner);
   /*
    * The live screen, before the database is asked anything.
    *
@@ -240,7 +244,6 @@ export async function runnerMessage(
       reportedRoots(frame.roots),
       reportedApps(frame.apps),
     );
-    channel.heard({ tenantId, deviceId });
     // --- desktop control (sub-project 2) ---
     // The owner stopped a desktop session: forget it here and record it. A failure here never costs
     // the beat its ack.

@@ -648,8 +648,9 @@ fn connected_id(app: &AppHandle) -> Option<String> {
     connect::device_id(&device.paths.data_dir)
 }
 
-/// Tell the workspace page which computer it is on, now (see `workspace::page_note`).
-fn tell_page(app: &AppHandle) {
+/// Say something to the workspace page, as `note` writes it for the server's own origin. The window is
+/// only ever hidden, so the page that asked is still there; without one there is nobody to tell.
+fn say_to_page(app: &AppHandle, note: impl FnOnce(&tauri::Url) -> String) {
     let Some(window) = app.get_webview_window(workspace::LABEL) else {
         return;
     };
@@ -659,11 +660,18 @@ fn tell_page(app: &AppHandle) {
     let Ok(start) = workspace::start_url(&server) else {
         return;
     };
-    let _ = window.eval(workspace::page_note(
-        &start,
-        &app.package_info().version.to_string(),
-        connected_id(app).as_deref(),
-    ));
+    let _ = window.eval(note(&start));
+}
+
+/// Tell the workspace page which computer it is on, now (see `workspace::page_note`).
+fn tell_page(app: &AppHandle) {
+    say_to_page(app, |server| {
+        workspace::page_note(
+            server,
+            &app.package_info().version.to_string(),
+            connected_id(app).as_deref(),
+        )
+    });
 }
 
 /// The window, at 「连接这台电脑」: what the page's button brings up. Nothing is connected by it.
@@ -741,9 +749,13 @@ async fn connect_prompt(app: AppHandle) -> Result<connect::Prompt, connect::Refu
     })
 }
 
-/// 「暂不」: back to the conversation, with nothing connected.
+/// Back to the workspace, with nothing connected. `declined` is 「暂不」: the conversation that asked
+/// stops waiting for this computer. Going there to sign in first is not an answer.
 #[tauri::command]
-async fn connect_later(app: AppHandle) {
+async fn connect_later(app: AppHandle, declined: bool) {
+    if declined {
+        say_to_page(&app, workspace::declined_note);
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
