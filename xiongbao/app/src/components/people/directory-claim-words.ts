@@ -22,7 +22,7 @@ type Decision = NonNullable<DirectoryClaim["decision"]>;
 export const LAPSES: Record<NonNullable<Decision["lapsed"]>, string> = {
   changed: "上次核实以后资料变了，请重新核实",
   expired: "上次确认已经超过 7 天，目录还没有接管，请重新核实",
-  decider: "上次核实的人已经不是管理员，请重新核实",
+  decider: "上次核实的人后来不是管理员了，或者被停用过，请重新核实",
 };
 
 export const moment = (at: string): string =>

@@ -17,6 +17,8 @@ import type { DeploymentConfig } from "../config";
 import type { Database } from "../db/client";
 import {
   accounts,
+  directoryClaims,
+  directoryStops,
   revokedAccess,
   scimConnectionBindings,
   scimGroupMembers,
@@ -56,6 +58,7 @@ import { createDirectoryClaims } from "./directory-claims";
 import { directoryRefusals } from "./directory-refusal";
 import {
   createDirectorySignIn,
+  DIRECTORY_AGAIN_MESSAGE,
   type DirectoryArrival,
   type DirectoryRefusal,
 } from "./directory-sign-in";
@@ -345,15 +348,15 @@ export function createAuth(
       microsoft: authConfig.microsoft?.tenantId,
     },
   };
-  const directoryClaims = createDirectoryClaims(
+  const claims = createDirectoryClaims(
     database,
     scimStatus(process.env).connectionId,
   );
-  const scimPluginOptions = scimOptions({
+  const scimPlugins = scimOptions({
     ...scimDeps,
-    claims: directoryClaims,
+    claims,
   });
-  const adapterDatabase = scimPluginOptions
+  const adapterDatabase = scimPlugins
     ? withDirectoryChanges(database)
     : database;
   const enterpriseStore = createEnterpriseStore(database);
@@ -471,14 +474,14 @@ export function createAuth(
     });
 
   /** Whose account a sign-in opens when the directory made one, on a deployment that has one. */
-  const directory = scimPluginOptions
+  const directory = scimPlugins
     ? createDirectorySignIn({
         ...scimStatus(process.env),
         companyProviders: [
           ...(authConfig.okta ? ["okta"] : []),
           ...addressVouchingProviders,
         ],
-        claims: directoryClaims,
+        claims,
         onRefused: recordDirectoryRefusal,
       })
     : undefined;
@@ -530,6 +533,8 @@ export function createAuth(
         }),
       );
     }
+    // Arriving twice at once, the other of the two has just put their account on file.
+    if (await internalAdapter.findAccountByKey(key)) return;
     const refusal = await directory.refusal(arrival, adapter);
     if (!refusal) return;
     await refusals?.remember(refusal);
@@ -576,7 +581,7 @@ export function createAuth(
     /*
      * SCIM 2.0 at /api/auth/scim/v2, only when SCIM_BEARER_TOKEN is set. See scim.ts.
      */
-    ...(scimPluginOptions ? [scim(scimPluginOptions)] : []),
+    ...(scimPlugins ? [scim(scimPlugins.options), scimPlugins.catchUp] : []),
     ...(refusals ? [refusals.plugin, denyListTable] : []),
     ...(config.xiongbaoAccount ? [accountSignInPlugin()] : []),
     electron({ clientID: "xiongbao-desktop", codeExpiresIn: 120 }),
@@ -848,6 +853,12 @@ export function createAuth(
       },
     },
     baseURL: authConfig.baseUrl,
+    /*
+     * Nothing here takes a sign-in off an account or joins one to it on request. Left open, somebody in
+     * an account that is not theirs could take the owner's off, or their own, by which what they set
+     * up there is told from the owner's when they are put out (`directory-eviction.ts`).
+     */
+    disabledPaths: ["/unlink-account", "/link-social"],
     secret: authConfig.secret,
     trustedOrigins: [
       ...authConfig.trustedOrigins,
@@ -874,6 +885,9 @@ export function createAuth(
           scimIdentityTombstones,
           scimSubjects,
           scimUsers,
+          directoryStops,
+          // Read inside its transactions, as is the deny list below.
+          directoryClaims,
           scimProjectionGrants,
           scimGroups,
           scimGroupMembers,
@@ -881,7 +895,7 @@ export function createAuth(
           removals: revokedAccess,
         },
         // The SCIM plugin needs interactive transactions; nothing else here asked for them.
-        transaction: Boolean(scimPluginOptions),
+        transaction: Boolean(scimPlugins),
       }),
       config.keyEncryptionKey,
     ),
@@ -1247,6 +1261,10 @@ export function createAuth(
               });
             }
 
+            if (directory && (await claims.overtaken(session)))
+              throw new APIError("FORBIDDEN", {
+                message: DIRECTORY_AGAIN_MESSAGE,
+              });
             await stampSignIn(database, session.userId, session.createdAt);
             await markSession(
               database,

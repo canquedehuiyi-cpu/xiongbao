@@ -35,8 +35,15 @@ export type DirectoryClaim = {
     providers: string[];
     /** What their company sign-ins call them, to compare with `directory.externalId`. */
     companySignIns: { providerId: string; id: string }[];
-    revokedBy: "directory" | "administrator" | null;
+    /** Whether it has a sign-in from before the company one that carries `directory.externalId`. */
+    olderSignIn: boolean;
+    /** `self`: they closed the account. `xiongbao`: the 熊宝 account they came with was disabled. */
+    revokedBy: "directory" | "administrator" | "self" | "xiongbao" | null;
+    /** The 熊宝 account that opens it too. */
+    xiongbao: { name: string; since: string } | null;
     formerIds: string[];
+    /** The directory stopped them without an id that says who it was. */
+    stoppedUnnamed: boolean;
   };
   /** The directory still has this account under another id, and cannot have it twice. */
   held: { externalId: string | null; active: boolean } | null;

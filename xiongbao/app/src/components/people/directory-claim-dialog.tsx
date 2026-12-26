@@ -38,14 +38,32 @@ import {
   settledBy,
 } from "./directory-claim-words";
 
+/** 对方的公司登录断开以后，这个账号还剩哪些登录方式。 */
+function signInsLeft(claim: DirectoryClaim): string {
+  const { providers, olderSignIn } = claim.account;
+  if (olderSignIn)
+    return "那次登录连上以后才加的其他登录方式也会断开，不能再加回来。";
+  const theirs = signInsOf(claim).theirs.map(({ providerId }) => providerId);
+  const left = providers.filter((one) => !theirs.includes(one));
+  return left.length > 0
+    ? `这个账号没有更早的登录方式，所以其他登录方式（${left.map(nameOf).join("、")}）会留下，请和主人核对是不是自己加的。`
+    : "这个账号没有别的登录方式，断开以后谁也登录不了。";
+}
+
 /** 选了这个结论以后会怎样。 */
 function effect(answer: DirectoryAnswer, claim: DirectoryClaim): string {
   if (answer === "different") {
-    const joined = signInsOf(claim).theirs.length > 0;
+    const { theirs, others } = signInsOf(claim);
+    const joined = theirs.length > 0;
     return [
-      `对方不能用公司登录打开这个账号，目录也不能把它交给对方。${afterDifferent(claim)}。`,
+      `编号和目录里一样的公司登录不能打开这个账号，目录也不能把它交给对方。以后谁都不能凭这个邮箱给账号加新的登录方式，原来有的照用。${afterDifferent(claim)}。`,
+      others.length > 0 &&
+        `这个账号连着的公司登录（${listed(others)}）编号不一样，不会断开，仍然能登录。如果那是对方的，请先在公司目录里改正编号，等目录重新发来再核实。`,
       joined &&
-        "对方连在这个账号上的公司登录会断开，这个账号在所有设备上都会退出，账号的主人要重新登录。",
+        `对方连在这个账号上的公司登录会断开，这个账号在所有设备上都会退出，账号的主人要重新登录。${signInsLeft(claim)}从那以后绑定的熊宝账号、聊天账号和外部账号，配对的电脑，还有手机上的通知，也都会断开，要由主人重新设置。`,
+      !joined &&
+        claim.account.xiongbao &&
+        "没有记录说明对方登录进来过，所以这个账号绑着的熊宝账号不会断开。",
     ]
       .filter(Boolean)
       .join("");
@@ -111,6 +129,11 @@ function accountFacts({ account }: DirectoryClaim): Fact[] {
       `${account.email}（${account.emailVerified ? "验证过" : "没有验证过"}）`,
     ],
     ["登录方式", account.providers.map(nameOf).join("、") || "没有"],
+    [
+      "熊宝账号",
+      account.xiongbao &&
+        `${account.xiongbao.name}（${day(account.xiongbao.since)} 绑定）`,
+    ],
     ["注册", day(account.createdAt)],
     [
       "上次登录",
@@ -121,12 +144,24 @@ function accountFacts({ account }: DirectoryClaim): Fact[] {
       "访问权限",
       account.revokedBy === "directory"
         ? "被公司目录停用"
-        : account.revokedBy
-          ? "已移除"
-          : "正常",
+        : account.revokedBy === "self"
+          ? "本人已注销"
+          : account.revokedBy === "xiongbao"
+            ? "随熊宝账号停用"
+            : account.revokedBy
+              ? "已移除"
+              : "正常",
     ],
     ["公司登录编号", listed(account.companySignIns)],
-    ["以前的目录编号", account.formerIds.join("、")],
+    [
+      "以前的目录编号",
+      [
+        account.stoppedUnnamed && "停用时目录没有给能用的编号",
+        ...account.formerIds,
+      ]
+        .filter(Boolean)
+        .join("、"),
+    ],
   ];
 }
 
@@ -139,11 +174,16 @@ function cautions(claim: DirectoryClaim, own: boolean): string[] {
       `公司目录里还有这个账号的旧条目${held.externalId ? `（编号 ${held.externalId}）` : ""}。请先在目录里删除旧条目，才能确认是同一个人。`,
     claim.inherits &&
       `目录想把原来的条目${account.formerIds[0] ? `（编号 ${account.formerIds[0]}）` : ""}交给这个人。用户名和邮箱可能换了人用，请先问清楚。`,
-    own && "这是你自己的账号，最好请另一位管理员来核实。",
+    account.stoppedUnnamed &&
+      "目录停用这个账号的时候没有给能用的编号，所以从编号看不出以前是谁在用。请问清楚账号的主人是谁。",
+    own &&
+      "这是你自己的账号，最好请另一位管理员来核实。答「不是同一个人」会把你自己请出去，所以你不能选。",
     others.length > 0 &&
       `这个账号连着公司登录的另一个编号（${listed(others)}）。请问清楚那是不是对方以前的编号：确认以后，那个编号仍然能登录这个账号。`,
     theirs.length > 0 &&
       `这个账号连着的公司登录（${theirs.map(({ providerId }) => nameOf(providerId)).join("、")}）编号和目录里的一样，但还不能证明那就是目录用的公司登录。请照样核对本人：确认以后，它仍然能登录这个账号。`,
+    account.xiongbao &&
+      `这个账号绑着熊宝账号「${account.xiongbao.name}」。请问清楚那是谁的：确认以后，它仍然能登录这个账号。`,
     account.name &&
       account.name.trim() !== directory.displayName.trim() &&
       "两边的姓名不一样。",
@@ -159,8 +199,10 @@ function cautions(claim: DirectoryClaim, own: boolean): string[] {
     account.revokedBy === "directory" &&
       directory.active &&
       "这个账号是公司目录停用的。确认以后，目录接管时会重新启用它。",
-    account.revokedBy === "administrator" &&
-      "这个账号的访问权限已经移除。确认是谁不会恢复访问，需要恢复请在成员名单里另外操作。",
+    account.revokedBy === "xiongbao" &&
+      "这个账号的主人用的熊宝账号停用了，所以这里也停着。确认是谁不会恢复访问。",
+    (account.revokedBy === "administrator" || account.revokedBy === "self") &&
+      `${account.revokedBy === "self" ? "这个账号是本人注销的" : "这个账号的访问权限已经移除"}。确认是谁不会恢复访问，需要恢复请在成员名单里另外操作。`,
   ].filter((caution): caution is string => Boolean(caution));
 }
 
@@ -204,7 +246,8 @@ export function DirectoryClaimDialog({
   const decision = chosen?.version === claim.version ? chosen.answer : null;
   const [basis, setBasis] = useState<DirectoryBasis | null>(null);
   const [note, setNote] = useState("");
-  const warned = cautions(claim, user?.id === claim.account.userId);
+  const own = user?.id === claim.account.userId;
+  const warned = cautions(claim, own);
   // 一打开先看到两边的资料，而不是停在「是同一个人」上，把资料滚到屏幕外面。
   const title = useRef<HTMLHeadingElement>(null);
   const settled = !isOpen(claim);
@@ -284,7 +327,7 @@ export function DirectoryClaimDialog({
                   <Button
                     aria-pressed={decision === one}
                     disabled={
-                      settled || (one === "same" && claim.held !== null)
+                      settled || (one === "same" ? claim.held !== null : own)
                     }
                     key={one}
                     onClick={() => {

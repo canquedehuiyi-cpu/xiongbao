@@ -278,12 +278,6 @@ export const revokedAccess = pgTable("revoked_access", {
     .defaultNow(),
   /** Who did it, for the trail. Not a foreign key: an administrator may later be removed too. */
   revokedBy: text("revoked_by").notNull(),
-  /**
-   * Whom the company's directory stopped, by its own id for them (0021). It may give the address to
-   * somebody else, and then their being active says nothing about this one. Null when somebody else
-   * stopped them, or the directory sent no id.
-   */
-  directoryId: text("directory_id"),
 });
 
 export const deploymentPackages = pgTable("deployment_packages", {

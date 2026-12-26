@@ -872,6 +872,7 @@ import { createAccountSessions } from "./xiongbao-account/session";
 import {
   configureSignIn,
   createSignInOfWork,
+  endRunsAtCut,
   FLOW_CUT_REASON,
   markedAtCut,
   ownAlsoEnds,
@@ -5594,6 +5595,25 @@ await startupLifecycle.run(async (startup) => {
   const accountClient = config.xiongbaoAccount
     ? createAccountClient(config.xiongbaoAccount)
     : undefined;
+  /** 熊宝账号这条路断开以后，正在跑的都停下。 */
+  const stopAccountWork = async (userId: string) => {
+    // 登录已经退出，开着的旧页面也断开：它一断就会去问自己是谁，然后回到登录页。
+    await announceSessionEnded(database, userId);
+    await phoneTaskRunner?.cancel(userId);
+    // 人整个停了，正在答的对话都停；只关掉熊宝账号这条路的，凭原来的登录跑着的留下。
+    const keepOwn =
+      !(await isAccessRevoked(database, userId)) &&
+      !(await ownAlsoEnds(userId));
+    await localThreadRunner.stopTenant(userId, { keepOwn });
+    // 停下之前的那一刻又排给电脑的，也收回来。
+    await runAsTenant(userId, () =>
+      database.transaction(async (transaction) => {
+        await dropWaitingActions(transaction, userId, { keepOwn });
+        await takeBackAcpTurns(transaction, userId, { keepOwn });
+      }),
+    );
+    await tellDroppedTurns?.(userId);
+  };
   const accountService =
     config.xiongbaoAccount && accountClient && accountSessions
       ? createAccountService({
@@ -5605,24 +5625,7 @@ await startupLifecycle.run(async (startup) => {
             ? { plans: config.xiongbaoAccount.plans }
             : {}),
           ssoRequired: ssoOnly,
-          onDisabled: async (userId) => {
-            // 登录已经退出，开着的旧页面也断开：它一断就会去问自己是谁，然后回到登录页。
-            await announceSessionEnded(database, userId);
-            await phoneTaskRunner?.cancel(userId);
-            // 人整个停了，正在答的对话都停；只关掉熊宝账号这条路的，凭原来的登录跑着的留下。
-            const keepOwn =
-              !(await isAccessRevoked(database, userId)) &&
-              !(await ownAlsoEnds(userId));
-            await localThreadRunner.stopTenant(userId, { keepOwn });
-            // 停下之前的那一刻又排给电脑的，也收回来。
-            await runAsTenant(userId, () =>
-              database.transaction(async (transaction) => {
-                await dropWaitingActions(transaction, userId, { keepOwn });
-                await takeBackAcpTurns(transaction, userId, { keepOwn });
-              }),
-            );
-            await tellDroppedTurns?.(userId);
-          },
+          onDisabled: stopAccountWork,
           pauseWork,
           takeBackUndone: (transaction, userId) =>
             takeBackUndone(transaction, userId, taskProjector),
@@ -7378,6 +7381,12 @@ await startupLifecycle.run(async (startup) => {
             directoryClaims: createDirectoryClaims(
               database,
               scimStatus(process.env).connectionId,
+              undefined,
+              async (userId) => {
+                endRunsAtCut(userId);
+                await pauseAccountWork(accountWork, userId, { unbound: true });
+                await stopAccountWork(userId);
+              },
             ),
           }
         : {}),
