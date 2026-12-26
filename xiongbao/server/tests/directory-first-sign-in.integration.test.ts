@@ -963,6 +963,10 @@ describe("somebody the directory has stopped", () => {
       .insert(revokedAccess)
       .values({ email: who.email, revokedBy: "an-administrator" });
     expect((await app.sso("acme", acme, claimsOf(who))).userId).toBeNull();
+    // The directory stopping them as well does not make it the directory's to lift.
+    await app.directorySetsActive(made.scimId, false);
+    await app.directorySetsActive(made.scimId, true);
+    expect((await app.sso("acme", acme, claimsOf(who))).userId).toBeNull();
     await expectNobodyJoined(made.userId, who.email);
   });
 });

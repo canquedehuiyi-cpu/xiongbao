@@ -241,6 +241,17 @@ export async function reconcileDirectoryState(
 
   if (!state.active) {
     const inserted = await recordBan(database, normalized, revokedBy);
+    // Out on its own account from now on, so that the other one being active again does not undo it.
+    if (revokedBy !== STOPPED_WITH_ANOTHER)
+      await database
+        .update(revokedAccess)
+        .set({ revokedBy })
+        .where(
+          and(
+            eq(revokedAccess.email, normalized),
+            eq(revokedAccess.revokedBy, STOPPED_WITH_ANOTHER),
+          ),
+        );
     // Not left to the part below, which a restart loses: a reactivation would find them as they were.
     await runAsTenant(tenant, () => unpairComputers(database, tenant));
     setTimeout(() => {

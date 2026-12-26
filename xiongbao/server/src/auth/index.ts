@@ -640,7 +640,7 @@ export function createAuth(
     allowedEmailDomains: authConfig.allowedEmailDomains,
     directoryProviders: [...addressVouchingProviders, "okta"],
     vouchingProviders: addressVouchingProviders,
-    directoryConnected: Boolean(scimPluginOptions),
+    directoryConnected: Boolean(scimPlugins),
     invitations,
   });
   /**
