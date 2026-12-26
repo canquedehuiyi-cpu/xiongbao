@@ -5,7 +5,7 @@
  * 真的：数据库、对话运行器、无人值守的一轮、转交、看板、账号服务。假的：模型，和账号服务问的那一头。开工前后的那个检查
  * （`agents/lifecycle.ts`）没有看着这些轮次，所以停下它们的总是对话运行器自己。
  */
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   AbstractAgent,
@@ -70,6 +70,27 @@ const plainBoard = createTaskProjector(database);
 const questions = createApprovalQuestions(database, async () => {}, plainBoard);
 const board = withQuestionParking(plainBoard, questions);
 const made: { id: string; email: string }[] = [];
+/** 跑着的每一轮隔一会儿要做的那一下（`FLUSH_EVERY_MS`：存一次、问一次人停用没有），`suspendedAndSeen` 用。 */
+const beats = new Map<unknown, () => void>();
+const realInterval = globalThis.setInterval;
+const realClear = globalThis.clearInterval;
+const timers = [
+  spyOn(globalThis, "setInterval").mockImplementation(((
+    beat: () => void,
+    ms?: number,
+  ) => {
+    const timer = realInterval(beat, ms);
+    if (ms === FLUSH_EVERY_MS) beats.set(timer, beat);
+    return timer;
+  }) as typeof setInterval),
+  spyOn(globalThis, "clearInterval").mockImplementation(((timer: never) => {
+    beats.delete(timer);
+    realClear(timer);
+  }) as typeof clearInterval),
+];
+afterAll(() => {
+  for (const timer of timers) timer.mockRestore();
+});
 beforeAll(() => {
   configureSignIn({ database });
   configureBotLifecycle({
@@ -410,6 +431,16 @@ const accountDisabled = async ({ who, runner }: Started) => {
 };
 const suspended = ({ who }: Started) =>
   suspendTenant(database, who.id, { id: "boss" });
+/**
+ * 停用，跟着就是运行器的下一次核对：它每五秒问一次人停用没有，等它自己走到那一刻，要等零到五秒，和 `cardOf` 等的一样
+ * 久，机器一慢就不够。`WAYS` 里的不叫这一下，照旧等它自己走到。
+ */
+const suspendedAndSeen = async (turn: Started) => {
+  const answer = await suspended(turn);
+  if (beats.size === 0) throw new Error("没有一轮在跑着，不会核对");
+  for (const beat of beats.values()) beat();
+  return answer;
+};
 
 const WAYS: [
   string,
@@ -472,7 +503,7 @@ test.concurrent.each(WAYS)(
   20_000,
 );
 
-/** 这一轮在看板上的卡，等它收尾。管理员停用的，要到它下一次报平安（`FLUSH_EVERY_MS`）才知道。 */
+/** 这一轮在看板上的卡，等它收尾。 */
 async function cardOf({ who, runId }: Started, taskId?: string) {
   const ended = async () => {
     const [card] = await runAsTenant(who.id, () =>
@@ -490,8 +521,7 @@ async function cardOf({ who, runId }: Started, taskId?: string) {
       ? card
       : undefined;
   };
-  const until = Date.now() + 2 * FLUSH_EVERY_MS;
-  while (Date.now() < until) {
+  for (let tries = 0; tries < 100; tries += 1) {
     const card = await ended();
     if (card) return card;
     await Bun.sleep(50);
@@ -507,7 +537,7 @@ const HOW = [
       runAsTenant(who.id, () => runner.stop({ threadId })),
   ],
   ["到时", { turnTimeoutMs: 300 }, async () => {}],
-  ["管理员停用", {}, suspended],
+  ["管理员停用", {}, suspendedAndSeen],
   ["说完了", {}, async ({ agent }: Started) => agent.finish()],
 ] as const;
 
@@ -747,7 +777,7 @@ test.each([
     const agent = new HalfSaid({ agentId: who.agentId });
     agent.handedIn = handedIn;
     const turn = await halfWay(who, { agent, taskId });
-    await suspended(turn);
+    await suspendedAndSeen(turn);
     expect((await cardOf(turn, taskId)).lastError).toBe(said);
     expect(await historyOf(who, taskId)).toMatchObject([
       said
@@ -805,7 +835,7 @@ async function settledAs(
 
 const CUT_SHORT: [string, { turnTimeoutMs?: number }, typeof byHand][] = [
   ["本人点了停止", {}, byHand],
-  ["管理员停用", {}, async (turn) => suspended(turn)],
+  ["管理员停用", {}, async (turn) => suspendedAndSeen(turn)],
   ["到时", { turnTimeoutMs: 400 }, async () => true],
 ];
 test.each(
