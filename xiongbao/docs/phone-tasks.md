@@ -15,7 +15,7 @@
 | `XIONGBAO_ACCOUNT_ONLY` | `true` 时关掉公开注册和别的登录方式，`INITIAL_ADMIN_EMAILS` 里的人仍可应急登录，每次都留痕。默认关；打开前先看下面「只留熊宝账号登录」，有人会进不来时不生效。企业私有部署不要开。 |
 | `XIONGBAO_ACCOUNT_PLANS` | 会员档位对应哪个套餐，例如 `vip=pro`。没写到的档位和到期的都按 `free`。不设就不按会员换套餐，管理员手动换的保持不变。 |
 | `PHONE_MCP_KEY` | 熊宝手机服务端用的密钥，至少 32 个字符。设了才有 MCP 入口，要先配好上面的账号。 |
-| `PHONE_TASKS_ENABLED` | 总开关，默认 `true`。设成 `false` 并重启后不收新任务，没做完的一两分钟内收成失败，已有的仍能查、取、取消和删除。写别的值服务起不来。 |
+| `PHONE_TASKS_ENABLED` | 总开关，默认 `true`。设成 `false` 并重启后不收新任务，没做完的一两分钟内收成失败（`paused`，次数照算；同时换了协议、本人还没重新同意的收成 `consent_required`，还没开工的退回次数），已有的仍能查、取、取消和删除。写别的值服务起不来。 |
 | `PHONE_TASKS_PER_DAY` | 每人每天几次，默认 10，北京时间零点重算。可以按套餐分：`free=5,pro=30`。每月次数用套餐自己的任务上限。 |
 | `PHONE_TASKS_MAX_ACTIVE` | 每人同时最多几件，默认 2。 |
 | `PHONE_TASK_TIMEOUT_SECONDS` | 一件最多跑多久，默认 300。 |
@@ -110,7 +110,9 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 403 `invitation_required` 是这个熊宝账号还没受到邀请（见「[登录](#登录)」），这边没有建任何东西。**不要自动重试**，把 `message` 和他的账号编号给本人看：
 新成员把编号发给管理员，受到邀请以后再派；已经有账户的，在网页上用原来的方式登录，再到「设置」里绑定。
 
-`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`paused`（总开关关了）、`account_disabled`（账号停用过，停用前没做完的已经作废）、`consent_required`（协议改过，或者换绑了熊宝账号，要重新确认，这件没有做完；次数照算，同意以后换一个新的 `requestId` 再派）、`failed`。
+`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`paused`（总开关关了）、`account_disabled`（账号停用过，停用前没做完的已经作废）、`consent_required`（协议改过，或者换绑了熊宝账号，要重新确认，这件没有做完；同意以后换一个新的 `requestId` 再派）、`failed`。
+
+只有 `consent_required` 多一个布尔值 `error.counted`，写明这一次算没算：还没开工的是 `false`，当天和当月的次数都已退回，`getQuota` 跟着减；做到一半的是 `true`，仍算一次。任务变成 `failed` 时就定了，之后不再变。退回的记在派任务的那一天和那个月，不会加到今天的额度上。
 
 ### 先同意协议
 
@@ -276,7 +278,7 @@ COMMIT;
 
   以后再升级回来，老用户都要重新绑。绑好之前不要设 `PHONE_MCP_KEY`，也不要开 `XIONGBAO_ACCOUNT_ONLY`：谁先用熊宝账号派了任务或写了内容，那个账号就算在新工作区名下，绑不回原来的了。
 
-重启或意外中断时没做完的手机任务，15 分钟内恢复的话，几分钟后会自己接着做一次，不多算次数。停得更久（包括退回旧版期间），或者接着做时又断了，就收成失败 `interrupted`，次数不退。退回之前先等任务做完，或先设 `PHONE_TASKS_ENABLED=false`。
+重启或意外中断时没做完的手机任务，15 分钟内恢复的话，几分钟后会自己接着做一次，不多算次数。停得更久（包括退回旧版期间），或者接着做时又断了，就收成失败 `interrupted`，次数不退。换了协议、收的时候本人还没重新同意的例外：收成 `consent_required`，还没开工的退回次数，做到一半的照算。退回之前先等任务做完，或先设 `PHONE_TASKS_ENABLED=false`。
 
 ## 测试镜像和程序包
 

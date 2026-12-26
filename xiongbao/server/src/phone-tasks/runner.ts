@@ -196,12 +196,9 @@ export function createPhoneTaskRunner(deps: {
       await store.cancel(ownerUserId);
       return;
     }
-    // 派的时候同意过，排着队时协议换了版本、改了内容，或换绑了熊宝账号：不开工、不花钱，说清楚原因。
+    // 派的时候同意过，排着队时协议换了版本、改了内容，或换绑了熊宝账号：不开工、不花钱，说清楚原因，退回次数。
     if (await consentDue(ownerUserId)) {
-      await store.finish(ownerUserId, taskId, {
-        status: "failed",
-        errorCode: "consent_required",
-      });
+      await store.endForConsent(ownerUserId, taskId);
       return;
     }
     const task = await store.start(ownerUserId, taskId);
@@ -292,16 +289,19 @@ export function createPhoneTaskRunner(deps: {
   /** 没动静的：被打断的接着跑，等太久的收成失败。 */
   async function takeOver(): Promise<void> {
     for (const task of await store.quiet(QUIET_MS)) {
-      // 总开关关着：关之前没做完的收成失败，不再花钱。
-      if (!config.enabled)
+      // 总开关关着：关之前没做完的收成失败，不再花钱。停得太久的也是。
+      const ended = !config.enabled
+        ? "paused"
+        : Date.now() - task.updatedAt.getTime() > LOST_MS
+          ? "interrupted"
+          : undefined;
+      // 这时又换了协议的，按要重新同意收：还没开工的退回次数。
+      if (ended && (await consentDue(task.ownerId)))
+        await store.endForConsent(task.ownerId, task.id);
+      else if (ended)
         await store.finish(task.ownerId, task.id, {
           status: "failed",
-          errorCode: "paused",
-        });
-      else if (Date.now() - task.updatedAt.getTime() > LOST_MS)
-        await store.finish(task.ownerId, task.id, {
-          status: "failed",
-          errorCode: "interrupted",
+          errorCode: ended,
         });
       // 建好任务、还没排队就断了的，这里补排；已经排着的不会重复。
       else await offer(task.ownerId, task.id);
