@@ -6,6 +6,7 @@ import {
 } from "@xiongbao/shared/run-stop";
 import { useEffect, useState } from "react";
 import { productName, shortName } from "@/lib/brand";
+import { askConsentIfRunRefused } from "@/lib/legal/consent-watch";
 import { reportIfQuotaRunError } from "@/lib/quota/guidance";
 
 /**
@@ -48,10 +49,12 @@ export function stoppedReason(reported: unknown): string {
  * The sentence for a turn's `RUN_ERROR`, in either chat surface.
  *
  * A turn refused for quota (story K4) opens the one guidance dialog — what ran out, and how to
- * upgrade or wait — and the chat's own line says the same in a sentence. Every other run error is
+ * upgrade or wait — and the chat's own line says the same in a sentence. One refused because the terms
+ * changed takes the person to the page that asks. Every other run error is
  * passed on in the words of whatever ended the turn, as {@link stoppedReason} does.
  */
 export function runErrorReason(event: unknown): string {
+  askConsentIfRunRefused(event);
   const quota = reportIfQuotaRunError(event);
   if (quota) return `${quota.title}。${quota.sentence}。${quota.hint}`;
   return stoppedReason((event as { message?: unknown } | undefined)?.message);

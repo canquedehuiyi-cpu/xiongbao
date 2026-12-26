@@ -4,9 +4,9 @@ import { eq, inArray } from "drizzle-orm";
 import { createDatabase } from "../src/db/client";
 import { agents, channels, users } from "../src/db/schema/core";
 import {
+  proactiveCheckInRuns,
   proactivePeople,
   proactivePings,
-  proactiveCheckInRuns,
   proactiveSettings,
   proactiveSuggestions,
 } from "../src/db/schema/proactive";

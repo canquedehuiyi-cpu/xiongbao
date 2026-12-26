@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { EventType } from "@ag-ui/client";
 import type { BaseEvent } from "@ag-ui/client";
+import { EventType } from "@ag-ui/client";
 import type { LanguageModel } from "ai";
 import { eq } from "drizzle-orm";
 import { taskPrompt } from "../../scripts/e2e/employee-eval/lib";

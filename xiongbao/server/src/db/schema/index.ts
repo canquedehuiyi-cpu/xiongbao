@@ -65,6 +65,7 @@ export * from "./responsibilities";
 export * from "./roles";
 export * from "./scim";
 export * from "./security-policy-fences";
+export * from "./sign-up";
 export * from "./staffing";
 export * from "./task-briefings";
 export * from "./task-events";

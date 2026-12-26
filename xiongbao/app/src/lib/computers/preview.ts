@@ -1,5 +1,6 @@
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { createContext, useContext, useMemo } from "react";
+import { noticeConsent } from "@/lib/client";
 import { previewKindOf } from "../../../../shared/preview-kind";
 import { normalizedArtifactPath, scopedFileHref } from "./artifact";
 
@@ -304,15 +305,14 @@ export async function openTarget(
   body: OpenBody,
   signal?: AbortSignal,
 ): Promise<OpenResult> {
-  const response = await fetch(
-    `/api/computers/${encodeURIComponent(botId)}/open`,
-    {
+  const response = noticeConsent(
+    await fetch(`/api/computers/${encodeURIComponent(botId)}/open`, {
       method: "POST",
       credentials: "same-origin",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
       signal,
-    },
+    }),
   );
   if (!response.ok) throw new Error(`open failed: ${response.status}`);
   const answer = (await response.json()) as Partial<OpenResult> & {

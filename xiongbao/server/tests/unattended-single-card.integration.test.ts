@@ -530,14 +530,20 @@ test("an entry that owns its card leaves the runner filing nothing, but still wr
 
   expect(await settledCardCount(tenant)).toBe(cardsBefore);
   expect((await usageOf(tenant)).tasks).toBe(usedBefore);
-  // Suppressing the card must not suppress the transcript: the run is still on record.
-  const stored = await runAsTenant(tenant, async () =>
-    database
-      .select({ id: threadRuns.id })
-      .from(threadRuns)
-      .where(eq(threadRuns.id, runId)),
-  );
-  expect(stored.length).toBe(1);
+  // Suppressing the card must not suppress the transcript: the run is still on record. It is written
+  // after the turn has ended, and with no card to settle nothing above waited for that write.
+  const stored = () =>
+    runAsTenant(tenant, async () =>
+      database
+        .select({ id: threadRuns.id })
+        .from(threadRuns)
+        .where(eq(threadRuns.id, runId)),
+    );
+  for (let attempt = 0; attempt < 40; attempt++) {
+    if ((await stored()).length > 0) break;
+    await settle(50);
+  }
+  expect((await stored()).length).toBe(1);
 });
 
 test("an entry that owns no card still gets the runner's, and still pays for it", async () => {

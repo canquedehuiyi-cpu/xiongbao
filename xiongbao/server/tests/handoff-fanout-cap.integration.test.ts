@@ -1,10 +1,10 @@
-import { describe, expect, test as bunTest } from "bun:test";
+import { test as bunTest, describe, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { createAuditStore } from "../src/audit";
-import { HANDOFF_KIND, createHandoffDesk } from "../src/agents/handoff";
+import { createHandoffDesk, HANDOFF_KIND } from "../src/agents/handoff";
 import { HANDED_OVER, handoffTool } from "../src/agents/handoff-tool";
 import { createAgentProfileStore } from "../src/agents/profile-store";
+import { createAuditStore } from "../src/audit";
 import { createCredentialStore } from "../src/credentials";
 import { createDatabase } from "../src/db/client";
 import {

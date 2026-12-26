@@ -23,6 +23,8 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
+import { createLegalConsent } from "../src/legal/consent";
+import { configureConsentGate } from "../src/legal/gate";
 import type { TurnRunner } from "../src/routines/runner";
 import { createTaskProjector } from "../src/tasks/projector";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
@@ -315,6 +317,45 @@ test("the worker runs the named coworker on the channel's thread, in the claimed
   await runAsTenant("platform", () => service.sweep());
   expect(turns.filter((t) => t.runId === runId)).toHaveLength(1);
   expect(turns.length).toBe(before);
+});
+
+test("a dispatch sent before new terms waits for its sender to agree, then runs once", async () => {
+  const id = `terms-${suite}`;
+  const runId = dispatchRunId(alice.id, channel.id, id);
+  seededKeys.push(runId);
+  const sent = await post(alice, channel.id, {
+    id,
+    agentId: helperId,
+    text: "@阿审 再审一遍",
+  });
+  expect(sent.status).toBe(202);
+  const legal = createLegalConsent(database, {
+    version: `dispatch-${suite}`,
+    contentDigest: "digest",
+  });
+  const ran = () => turns.filter((turn) => turn.runId === runId).length;
+  const drain = async () => {
+    for (let round = 0; round < 20; round += 1)
+      if (!(await runAsTenant("platform", () => service.sweep()))) break;
+  };
+  configureConsentGate(legal);
+  try {
+    await drain();
+    expect(ran()).toBe(0);
+    expect((await cardsFor(alice.id, runId))[0]?.status).toBe("running");
+    expect((await itemsFor(alice.id, runId))[0]).toMatchObject({
+      attempts: 0,
+      finishedAt: null,
+    });
+    await legal.accept(alice.id);
+    await drain();
+    expect(ran()).toBe(1);
+    expect((await cardsFor(alice.id, runId))[0]?.status).toBe(
+      "awaiting_review",
+    );
+  } finally {
+    configureConsentGate(undefined);
+  }
 });
 
 test("the restart sweep closes a dispatch card whose turn died, and leaves the rest", async () => {
