@@ -42,6 +42,10 @@ export class BotPausedError extends Error {
   }
 }
 
+/** How far a void turn had come when it ended with this error: one refused at the door had not begun. */
+export const voidedAt = (error: unknown): "begun" | "not begun" =>
+  error instanceof BotPausedError && !error.begun ? "not begun" : "begun";
+
 export type BotNotify = "all" | "needs_input" | "none";
 /**
  * The kinds of update a person routes. `attention` is a ping: what their Bots' check-ins found that

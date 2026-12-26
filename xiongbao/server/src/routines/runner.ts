@@ -24,7 +24,7 @@
 
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
-import { whyNotRun } from "../agents/lifecycle";
+import { voidedAt, whyNotRun } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { ChannelStore } from "../channels/routes";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
@@ -461,7 +461,7 @@ export function createRoutineRunner(options: {
                 tenantId: context.tenantId,
                 runRef: routineRunId,
                 failed: true,
-                voided: "begun",
+                voided: voidedAt(error),
               })
               .catch((boardError) =>
                 console.error(

@@ -732,6 +732,42 @@ describe("没人在场的几种：停用时写作废，暂停时还写暂停", (
       return { why: settled[0]?.error };
     },
   };
+  test("自己约的跟进，做到一半停用：写作废，不写成失败", async () => {
+    const id = await person();
+    const settled: { status: string; detail?: string }[] = [];
+    const runner = createWakeUpRunner({
+      queue: holding(
+        item(id, WAKE_UP_KIND, {
+          ownerUserId: id,
+          agentId: `${id}-bot`,
+          reason: "过会儿再看",
+          dueAt: new Date().toISOString(),
+          scheduledAt: new Date().toISOString(),
+        }),
+      ).queue,
+      owner: prefix,
+      store: {
+        settle: async (_key: string, outcome: (typeof settled)[number]) => {
+          settled.push(outcome);
+        },
+      } as never,
+      actorFor: async () => ({ id, role: "user" }),
+      channels: {
+        get: async () => null,
+        direct: async () => ({ id: "channel", threadId: "thread" }) as never,
+        recordActivity: async () => {},
+      },
+      runTurn: async () => {
+        await stop(id);
+        throw new Error("The headless turn was cancelled.");
+      },
+    });
+    await asPlatform(() => runner.sweep());
+    expect(settled).toMatchObject([
+      { status: "skipped", detail: VOIDED_REASON },
+    ]);
+  }, 30_000);
+
   for (const [name, sweep] of Object.entries(outcomes))
     test(name, async () => {
       const id = await person();

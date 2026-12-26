@@ -818,7 +818,12 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
        * reads as failed when the run broke off after raising. A quiet one leaves none and costs no task.
        */
       if (raisedCount > 0 && (await openCard(tenant, setting, runId)))
-        await closeCard(tenant, runId, status === "error");
+        await closeCard(
+          tenant,
+          runId,
+          status === "error",
+          lastError === VOIDED_REASON,
+        );
     }
   }
 
@@ -853,9 +858,19 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
     }
   }
 
-  async function closeCard(tenant: string, runId: string, failed: boolean) {
+  async function closeCard(
+    tenant: string,
+    runId: string,
+    failed: boolean,
+    voided: boolean,
+  ) {
     try {
-      await deps.board?.finished({ tenantId: tenant, runRef: runId, failed });
+      await deps.board?.finished({
+        tenantId: tenant,
+        runRef: runId,
+        failed,
+        ...(voided ? { voided: "begun" as const } : {}),
+      });
     } catch (error) {
       console.error(
         JSON.stringify({

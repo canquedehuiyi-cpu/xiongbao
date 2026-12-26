@@ -19,7 +19,10 @@
  */
 
 import type { WakerFlowPlan } from "../../../shared/wakerflows";
-import { isBotPaused as defaultIsBotPaused } from "../agents/lifecycle";
+import {
+  isBotPaused as defaultIsBotPaused,
+  voidedAt,
+} from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { AuditInitiator } from "../audit";
 import type { AgentChannel, ChannelStore } from "../channels/routes";
@@ -301,7 +304,7 @@ export function createWakerAutomationExecutor(
       input: {
         failed?: boolean;
         deliverableRef?: unknown;
-        voided?: "begun";
+        voided?: "begun" | "not begun";
       } = {},
     ) {
       if (!carded || !board) return;
@@ -560,7 +563,7 @@ export function createWakerAutomationExecutor(
       // Stopped because its owner's account was disabled: void, and nothing for the breaker to count.
       if (await deps.accessRevokedOf?.(ownerUserId).catch(() => false)) {
         await store.finishFiring(firing.id, "skipped", VOIDED_REASON);
-        await closeCard({ failed: true, voided: "begun" });
+        await closeCard({ failed: true, voided: voidedAt(error) });
         return;
       }
       await fail(reasonOf(error));

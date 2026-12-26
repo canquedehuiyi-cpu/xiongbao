@@ -7,6 +7,7 @@ import {
   test,
 } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq, inArray, lte } from "drizzle-orm";
 import { createAcpTurnStarter } from "../src/agents/acp/agent";
 import { type AcpTurnRow, createAcpTurnStore } from "../src/agents/acp/turns";
@@ -74,7 +75,7 @@ const stop = (id: string) => suspendTenant(database, id, { id: "boss" });
 const back = (id: string) => restoreTenant(database, id);
 
 type Moment = (user: string) => Promise<void>;
-/** 这一轮进门以前，和开始以后、回答以前，要发生的事。 */
+/** 这一轮进门以前，和开始以后、回答以前，要发生的事。一轮里也会领到别的文件留下的，所以带着是谁的。 */
 let ahead: Moment = async () => {};
 let during: Moment = async () => {};
 const ran: string[] = [];
@@ -308,9 +309,11 @@ describe("外部员工排着的一轮", () => {
 
 describe("长期目标", () => {
   const store = createResponsibilityStore(database, {
-    resolveTarget: async (_owner, _agentId, channelId) => ({
-      threadId: `${channelId}-thread`,
-    }),
+    // 停着的人已经不在共用的群里，目标的对话就找不到，和 index.ts 的一样。
+    resolveTarget: async (owner, _agentId, channelId) =>
+      (await isAccessRevoked(database, owner))
+        ? null
+        : { threadId: `${channelId}-thread` },
   });
   let happens: Moment = async () => {};
   const engine = createResponsibilityEngine({
@@ -482,6 +485,68 @@ describe("长期目标", () => {
     ]);
   }, 30_000);
 
+  /** 员工停下来等一件事：等的是什么不要紧，引擎这时把卡收到了待查收。 */
+  const asks: Moment = () =>
+    Promise.reject(
+      new HeadlessToolSuspension("等本人登录网站", {
+        kind: "sign_in",
+        requestId: randomUUID(),
+      }),
+    );
+  const answered = (id: string, runId: string) =>
+    runAsTenant(id, () => store.resumeWaiting(id, runId, { ok: true }));
+
+  test("停下来等本人时停用又恢复：卡也写作废，不留在待查收；开过工的次数不退", async () => {
+    const id = await person();
+    const runId = await asked(id, await goal(id));
+    happens = asks;
+    expect(await sweep(runId)).toBe("waiting");
+    expect((await left(id, runId)).card).toEqual([
+      { status: "awaiting_review", why: null },
+    ]);
+    await stop(id);
+    await back(id);
+    expect(await left(id, runId)).toEqual({ ...voided, counted: [1] });
+  }, 30_000);
+
+  for (const [name, meets] of [
+    ["还没领", null],
+    ["对话忙过一次", busy],
+  ] as const)
+    for (const meanwhile of ["停用又恢复", "停用期间轮到它"] as const)
+      test(`本人答过了、等着接着做，${name}，${meanwhile}：开过工的次数不退，卡写作废`, async () => {
+        const id = await person();
+        const runId = await asked(id, await goal(id));
+        happens = asks;
+        await sweep(runId);
+        expect(await answered(id, runId)).toBe(true);
+        if (meets) {
+          happens = meets;
+          expect(await sweep(runId)).toBe("busy");
+        }
+        await stop(id);
+        if (meanwhile === "停用期间轮到它") {
+          expect(await sweep(runId)).toBe("skipped");
+          expect(await left(id, runId)).toEqual({ ...voided, counted: [1] });
+        }
+        await back(id);
+        expect(await left(id, runId)).toEqual({ ...voided, counted: [1] });
+      }, 30_000);
+
+  test("本人答过了、又领在手里，进门以前停用又恢复：次数不退", async () => {
+    const id = await person();
+    const runId = await asked(id, await goal(id));
+    happens = asks;
+    await sweep(runId);
+    await answered(id, runId);
+    happens = async (user) => {
+      await stop(user);
+      await back(user);
+    };
+    expect(await sweep(runId)).toBe("skipped");
+    expect(await left(id, runId)).toEqual({ ...voided, counted: [1] });
+  }, 30_000);
+
   test("开过工、因为供应商忙在等着再试，停用又恢复：作废，次数不退", async () => {
     const id = await person();
     const runId = await asked(id, await goal(id));
@@ -569,8 +634,8 @@ describe("从巡检结果开的任务", () => {
   test("做到一半停用：说作废，不再试第二次", async () => {
     const id = await person();
     const taskId = await queued(id);
-    during = async () => {
-      await stop(id);
+    during = async (user) => {
+      if (user === id) await stop(id);
     };
     await loop(id);
     await back(id);
@@ -588,6 +653,7 @@ describe("巡检", () => {
   const engine = createProactiveEngine({
     store,
     queue,
+    board,
     owner: `${prefix}-check-in`,
     runTurn: turn,
     resolveScope: scopeFor,
@@ -640,8 +706,8 @@ describe("巡检", () => {
     const id = await person();
     const { id: setting } = await arranged(id);
     await runAsTenant(id, () => engine.runNow(id, setting));
-    during = async () => {
-      await stop(id);
+    during = async (user) => {
+      if (user === id) await stop(id);
     };
     await sweep(id);
     await back(id);
@@ -649,6 +715,40 @@ describe("巡检", () => {
     expect(runs).toHaveLength(1);
     expect(runs[0]).toMatchObject({ outcome: "failed", error: VOIDED_REASON });
     expect(await settingOf(id)).toMatchObject({ lastError: VOIDED_REASON });
+  }, 30_000);
+
+  test("报过一条以后停用：那张卡写明作废，不是没有原因的失败", async () => {
+    const id = await person();
+    const { id: settingId } = await arranged(id);
+    await runAsTenant(id, () => engine.runNow(id, settingId));
+    during = async (user) => {
+      if (user !== id) return;
+      const [run] = await store.runs(settingId);
+      await store.raise(
+        {
+          tenantId: id,
+          ownerUserId: id,
+          agentId: `${id}-bot`,
+          settingId,
+          runId: run?.id as string,
+          title: "小王在等回复",
+          detail: "他昨天问的",
+        } as never,
+        () => null,
+      );
+      await stop(id);
+    };
+    await sweep(id);
+    const cards = () =>
+      runAsTenant(id, () =>
+        database
+          .select({ status: tasks.status, why: tasks.lastError })
+          .from(tasks)
+          .where(eq(tasks.tenantId, id)),
+      );
+    expect(await cards()).toEqual([{ status: "failed", why: VOIDED_REASON }]);
+    await back(id);
+    expect(await cards()).toEqual([{ status: "failed", why: VOIDED_REASON }]);
   }, 30_000);
 
   test("停用期间才到点的：不排队，也不写成作废，恢复以后从下一次算起", async () => {
@@ -716,8 +816,8 @@ describe("心跳", () => {
     for (const when of ["进门以前", "做到一半"]) {
       const id = await person();
       await due(id);
-      const cut = async () => {
-        await stop(id);
+      const cut: Moment = async (user) => {
+        if (user === id) await stop(id);
       };
       if (when === "进门以前") ahead = cut;
       else during = cut;
@@ -733,10 +833,11 @@ describe("心跳", () => {
   test("只是把员工暂停了：还是没事", async () => {
     const id = await person();
     await due(id);
-    ahead = async () => {
-      await runAsTenant(id, () =>
-        createBotLifecycleStore(database).pause(id, `${id}-bot`),
-      );
+    ahead = async (user) => {
+      if (user === id)
+        await runAsTenant(id, () =>
+          createBotLifecycleStore(database).pause(id, `${id}-bot`),
+        );
     };
     await sweep(id);
     expect(await beats(id)).toEqual([{ outcome: "quiet", error: null }]);
