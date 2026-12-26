@@ -121,7 +121,7 @@ export const tearDown = async () => {
       .where(inArray(xiongbaoAccountLinks.userId, made));
     await database.delete(users).where(inArray(users.id, made));
   });
-  await database.$client.end({ timeout: 5 });
+  // Left open: the files that use this world share one process on a CI shard, and this one pool with it.
 };
 
 /** 接着做的员工：说一句话就完。 */
