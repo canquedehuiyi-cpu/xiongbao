@@ -10,6 +10,10 @@ const LOCALE = "zh-CN";
  * The Chinese-text cache (migration 0145). Deployment-wide: it holds no tenant's rows, only
  * sentences keyed by their own hash, and is reached only with texts the caller could already read.
  *
+ * SHARED TEXTS ONLY. What somebody wrote or added for themselves is neither looked up here nor kept
+ * here: a second person whose own text happens to be the same would be shown a translation made for the
+ * first. {@link translateOnly} answers the person who asked and forgets it.
+ *
  * There is no queue. Reading never asks a model and never writes: a text is sent to one only by the
  * request of the person who pressed 「翻译成中文」 on it ({@link translateNow}). Rows an older version
  * queued while somebody merely looked at a page have no `translated`, and nothing picks them up.
@@ -70,9 +74,8 @@ export function createTranslationStore(database: Database): TranslationStore {
 }
 
 /**
- * Chinese for the texts somebody just asked to have translated: what is known already comes from the
- * cache, the rest is asked of the model now, inside their request, and kept. A batch the model fails
- * on is left out of the answer, so the screen can say so and offer it again.
+ * Chinese for the shared texts somebody just asked to have translated: what is known already comes
+ * from the cache, the rest is asked of the model now, inside their request, and kept.
  */
 export async function translateNow(
   store: TranslationStore,
@@ -80,17 +83,30 @@ export async function translateNow(
   texts: readonly string[],
 ): Promise<Record<string, string>> {
   const known = await store.chineseFor(texts);
-  const missing = texts.filter(
-    (text) => needsChinese(text) && known[text] === undefined,
+  const answers = await translateOnly(
+    translate,
+    texts.filter((text) => known[text] === undefined),
   );
-  for (const batch of translationBatches(missing)) {
+  for (const [source, translated] of Object.entries(answers))
+    await store.record(source, translated);
+  return { ...known, ...answers };
+}
+
+/**
+ * Chinese for these texts, asked of the model now and kept nowhere. A batch the model fails on is left
+ * out of the answer, so the screen can say so and offer it again.
+ */
+export async function translateOnly(
+  translate: Translate,
+  texts: readonly string[],
+): Promise<Record<string, string>> {
+  const chinese: Record<string, string> = {};
+  for (const batch of translationBatches(texts.filter(needsChinese))) {
     try {
       const answers = await translate(batch);
       for (const [index, source] of batch.entries()) {
         const answer = answers[index]?.trim();
-        if (!answer) continue;
-        await store.record(source, answer);
-        known[source] = answer;
+        if (answer) chinese[source] = answer;
       }
     } catch (error) {
       // The reason only: the text itself may be somebody's own skill.
@@ -100,5 +116,5 @@ export async function translateNow(
       );
     }
   }
-  return known;
+  return chinese;
 }

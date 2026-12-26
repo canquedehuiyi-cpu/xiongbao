@@ -305,8 +305,13 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
     online,
     pairedAt: new Date(Date.UTC(2026, 11, pairedDay)),
   });
-  function person(devices: () => PersonDevice[], connected: Set<string>) {
+  function person(
+    devices: () => PersonDevice[],
+    connected: Set<string>,
+    now?: () => number,
+  ) {
     return createPersonDeviceSelector({
+      ...(now ? { now } : {}),
       ownerOf: async (botId) => (botId.startsWith("bot-") ? TENANT : null),
       devicesOf: async (tenantId) => (tenantId === TENANT ? devices() : []),
       isReachable: ({ deviceId }) => connected.has(deviceId),
@@ -348,6 +353,46 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
     devices = [machine("desktop", 1), machine("laptop", 9)];
     connected.add("desktop");
     expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
+  });
+
+  test("a computer connected because the old one was away is the one in use, also when the old one is back first", async () => {
+    const day = (date: number) => Date.UTC(2026, 11, date);
+    let time = day(20);
+    let devices = [machine("old", 1)];
+    const connected = new Set(["old"]);
+    const selector = person(
+      () => devices,
+      connected,
+      () => time,
+    );
+    expect((await selector.forBot("bot-1")).deviceId).toBe("old");
+    // Days later the person has a new computer and connects it from the card. Before the coworker
+    // acts, somebody switches the old one on.
+    time = day(26) + 5_000;
+    devices = [machine("old", 1), machine("new", 26)];
+    connected.add("new");
+    expect(selector.among(TENANT, devices)?.deviceId).toBe("new");
+    expect((await selector.forBot("bot-1")).deviceId).toBe("new");
+    // And it stays there, through a short drop of its own as well.
+    connected.delete("new");
+    expect((await selector.forBot("bot-1")).deviceId).toBe("new");
+  });
+
+  test("pairing another computer does not take work off the one being used this minute", async () => {
+    const paired = Date.UTC(2026, 11, 26);
+    let time = paired - 10_000;
+    let devices = [machine("desktop", 1)];
+    const connected = new Set(["desktop"]);
+    const selector = person(
+      () => devices,
+      connected,
+      () => time,
+    );
+    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
+    time = paired + 10_000;
+    devices = [machine("laptop", 26), machine("desktop", 1)];
+    connected.add("laptop");
+    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
   });
 
   test("a connected machine comes before one only heard from; all away names the one heard from last", async () => {

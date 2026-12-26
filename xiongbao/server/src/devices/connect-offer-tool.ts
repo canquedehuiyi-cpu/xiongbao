@@ -3,26 +3,28 @@ import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import { z } from "zod";
 
 /**
- * The tool a Bot holds while its owner has no computer connected: it shows them a card that offers to.
+ * The tool a Bot holds while none of its owner's computers is connected: it shows them a card that
+ * offers to connect one. "None" is never paired, and also every paired one switched off: somebody who
+ * changed computers has an old one that will not come back, and must be able to connect the new one.
  *
  * A READ, AND ONLY EVER ONE. It connects nothing, mints no code and changes no setting. The card asks
  * the person, and connecting is theirs to do (the desktop client's own window, or a pairing code).
  *
  * THE OWNER'S OWN RUN ONLY, as the tools it leads to are (`createLocalToolsRule`): somebody else using a
- * shared Bot would be asked to connect a computer that Bot could never use. And only while there is no
- * machine, so a Bot that has one is never offered it.
+ * shared Bot would be asked to connect a computer that Bot could never use. And only while no machine is
+ * online, so a Bot that can reach one is never offered it.
  */
 export async function connectComputerTools(options: {
   botId: string;
   actorId: string;
   ownerOf: (botId: string) => Promise<string | null>;
-  devicesOf: (tenantId: string) => Promise<readonly unknown[]>;
+  devicesOf: (tenantId: string) => Promise<readonly { online: boolean }[]>;
 }): Promise<GrantedTool[]> {
   const { actorId, botId } = options;
   const none = async () =>
     Boolean(actorId) &&
     (await options.ownerOf(botId)) === actorId &&
-    (await options.devicesOf(actorId)).length === 0;
+    !(await options.devicesOf(actorId)).some((device) => device.online);
   // A read that fails offers nothing: the turn goes on without the card, as it did before there was one.
   if (!(await none().catch(() => false))) return [];
   const parameters = z.object({}).strict();
@@ -31,7 +33,7 @@ export async function connectComputerTools(options: {
       name: OFFER_CONNECT_COMPUTER_TOOL,
       ref: `devices/${OFFER_CONNECT_COMPUTER_TOOL}`,
       description:
-        "Show the person a card that offers to connect their own computer, which none is yet. Call it when their task needs something only that computer has: a window or program open on it, a folder or file kept on it, an app installed on it. Not for work you can do in your own workspace or on the web, and at most once in a conversation. The card asks them; do not ask in words as well.",
+        "Show the person a card that offers to connect their own computer. None is connected now: they never connected one, it is switched off, or they changed computers. Call it when their task needs something only that computer has: a window or program open on it, a folder or file kept on it, an app installed on it. Not for work you can do in your own workspace or on the web, and at most once in a conversation. The card asks them; do not ask in words as well.",
       parameters,
       async execute() {
         if (!(await none()))

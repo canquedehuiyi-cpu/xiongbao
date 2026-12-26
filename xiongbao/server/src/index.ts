@@ -3431,7 +3431,7 @@ await startupLifecycle.run(async (startup) => {
       composioConfigured: Boolean(composioBroker),
       ...(composioBroker ? { directory: () => composioBroker.listApps() } : {}),
     }),
-    // 连接自己的电脑：一台都没有时才有，给主人看一张「连接这台电脑」的卡片。只读，什么都不连接。
+    // 连接自己的电脑：一台都没连着时才有（没配对过、都关着、或换了电脑），给主人看一张「连接这台电脑」的卡片。只读，什么都不连接。
     ...(await connectComputerTools({
       botId,
       actorId,

@@ -20,7 +20,9 @@ import {
  *
  * Deployment-wide, like `platform_model_pool`: no tenant column and no row security. A row is reached
  * only by the server hashing a text the caller is already allowed to read, so a translation can never
- * hand anybody a text they could not see. Written only when somebody asks for a translation. A row with
+ * hand anybody a text they could not see. Only texts the whole deployment reads are kept here; what
+ * somebody wrote or added for themselves is translated for them alone and never stored, and a row an
+ * older version kept for such a text is not read. Written only when somebody asks. A row with
  * no `translated`, and the `attempts` and `last_error` counts, are what an older version's queue left:
  * nothing reads or sends them.
  */

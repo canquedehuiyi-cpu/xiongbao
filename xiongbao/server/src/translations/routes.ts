@@ -3,7 +3,7 @@ import { Hono } from "hono";
 import { type AppVariables, requireAdmin } from "../auth/guards";
 import { CATALOGUE } from "../plugins/catalogue";
 import type { PluginStore } from "../plugins/store";
-import { type TranslationStore, translateNow } from "./store";
+import { type TranslationStore, translateNow, translateOnly } from "./store";
 import { TRANSLATE_MAX_TEXTS } from "./text";
 import type { Translate } from "./translator";
 
@@ -17,6 +17,12 @@ type Ctx = { Variables: AppVariables };
  * are read by the home page's `/` menu and by every conversation, so a read that also asked the model
  * sent a newcomer's first page load, skill instructions included, to it. `POST /translate` is the one
  * that asks, for the texts named in it, and only a press of 「翻译成中文」 sends it.
+ *
+ * WHO A TRANSLATION IS FOR is who can read the original. What the whole deployment reads (the
+ * catalogue, the team's apps, the skills XiongBao ships) is translated once, kept, and shown to all of
+ * them. A person's own skills and apps are theirs: their translation goes to the person who pressed and
+ * nowhere else, is never kept, and is never mixed into one request with shared texts, so what somebody
+ * wrote cannot colour what everybody else is shown.
  */
 export function createTranslationRoutes(
   translations: TranslationStore,
@@ -29,35 +35,44 @@ export function createTranslationRoutes(
   /**
    * What the Plugins and Skills screens read for this person: the catalogue, the added servers and
    * their tools, and the skills they may see. Nothing outside it is ever answered or translated.
+   * `shared` is what everybody here reads, `own` what only some people can; a text in both is shared.
    */
   const readable = async (actor: AppVariables["actor"]) => {
     const [servers, skills] = await Promise.all([
       plugins.listServers(),
       plugins.listSkills({ id: actor.id, isAdmin: actor.role === "admin" }),
     ]);
-    const texts = new Set<string>();
-    for (const entry of CATALOGUE) texts.add(entry.title).add(entry.summary);
+    const shared = new Set<string>();
+    const own = new Set<string>();
+    for (const entry of CATALOGUE) shared.add(entry.title).add(entry.summary);
     for (const server of servers) {
+      const texts = server.mine ? own : shared;
       texts.add(server.title).add(server.summary);
       for (const tool of server.tools) {
         if (tool.description) texts.add(tool.description);
       }
     }
     for (const skill of skills) {
-      texts.add(skill.title).add(skill.summary).add(skill.instructions);
+      // A skill XiongBao ships is stored under its slug; every one somebody saved has an id of its own.
+      const shipped = skill.id === skill.slug && skill.ownerUserId === null;
+      (shipped ? shared : own)
+        .add(skill.title)
+        .add(skill.summary)
+        .add(skill.instructions);
     }
-    return texts;
+    for (const text of shared) own.delete(text);
+    return { shared, own };
   };
 
   /**
    * Served beside `GET /api/plugins` rather than inside it, so the page draws at once and fills in
-   * Chinese when this answers.
+   * Chinese when this answers. Shared texts only: a row an older version kept for somebody's own text
+   * is shown to nobody.
    */
-  routes.get("/plugins", requireUser, async (context) =>
-    context.json({
-      zh: await translations.chineseFor(await readable(context.var.actor)),
-    }),
-  );
+  routes.get("/plugins", requireUser, async (context) => {
+    const { shared } = await readable(context.var.actor);
+    return context.json({ zh: await translations.chineseFor(shared) });
+  });
 
   /**
    * Chinese for texts an administrator is looking at that no table holds: the Composio app
@@ -92,17 +107,29 @@ export function createTranslationRoutes(
       );
     }
     const actor = context.var.actor;
-    const allowed = await readable(actor);
+    const { shared, own } = await readable(actor);
     const live = (text: string) =>
       actor.role === "admin" && text.length <= LOOKUP_MAX_CHARACTERS;
-    if (!texts.every((text) => allowed.has(text) || live(text))) {
+    if (
+      !texts.every((text) => shared.has(text) || own.has(text) || live(text))
+    ) {
       return context.json(
         { error: "要翻译的内容已经变了，请刷新页面再试一次。" },
         403,
       );
     }
     return context.json({
-      zh: await translateNow(translations, translate, texts),
+      zh: {
+        ...(await translateNow(
+          translations,
+          translate,
+          texts.filter((text) => !own.has(text)),
+        )),
+        ...(await translateOnly(
+          translate,
+          texts.filter((text) => own.has(text)),
+        )),
+      },
     });
   });
 

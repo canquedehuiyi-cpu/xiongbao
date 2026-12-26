@@ -75,7 +75,7 @@ export const DEFERRED_TOOLS: Readonly<Record<string, string>> = {
   request_app_access: ACCESS,
   show_app_access: ACCESS,
   offer_connect_computer:
-    "connect person own computer pc laptop desktop window local file folder app pair",
+    "connect person own computer pc laptop desktop window local file folder app pair offline new changed",
   host_list_folders: "folder folders shared host local files",
   git_branch: GIT,
   git_commit: GIT,

@@ -91,7 +91,8 @@ function Ask({
         </p>
       ) : (
         <p className="text-muted-foreground text-xs">
-          会把{what}发给模型翻译。只改显示，原文不变。
+          会把{what}
+          发给模型翻译。只改显示，原文不变。自建内容的译文只给你看，刷新后不保留。
         </p>
       )}
     </div>

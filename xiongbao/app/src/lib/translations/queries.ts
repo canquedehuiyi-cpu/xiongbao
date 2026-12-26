@@ -3,13 +3,15 @@ import {
   QueryClient,
   QueryClientContext,
   queryOptions,
+  skipToken,
   useQuery,
 } from "@tanstack/react-query";
 import {
   needsChinese,
   translationBatches,
 } from "@xiongbao/shared/needs-chinese";
-import { useCallback, useContext } from "react";
+import { useCallback, useContext, useMemo } from "react";
+import { type AuthenticatedUser, authKeys } from "@/lib/auth/queries";
 import { client } from "@/lib/client";
 
 /**
@@ -20,10 +22,17 @@ import { client } from "@/lib/client";
  * Chinese version where one exists and the original where none does yet. This read only looks: the
  * home page and every conversation make it for the `/` menu. A model is asked only when somebody
  * presses 「翻译成中文」 (`components/translations/translate-button.tsx`), about the texts it names.
+ *
+ * What the server keeps is what everybody here reads. The translation of a person's own skill or app
+ * is answered to them once and kept by nobody, so this page holds what they asked for
+ * (`translationKeys.asked`) until it is reloaded: under their account, so somebody who signs in after
+ * them in the same tab is shown none of it.
  */
 export const translationKeys = {
   plugins: ["translations", "plugins"] as const,
   lookup: ["translations", "lookup"] as const,
+  asked: (userId: string | null) =>
+    ["translations", "asked", { userId }] as const,
 };
 
 /** 中文 by original text. */
@@ -45,13 +54,40 @@ export function pluginTranslationsQueryOptions() {
 /** Stands in where text is drawn with no query client (isolated previews, tests): never fetches. */
 const DETACHED = new QueryClient();
 
+const askedKey = (queryClient: QueryClient) =>
+  translationKeys.asked(
+    queryClient.getQueryData<AuthenticatedUser | null>(authKeys.currentUser())
+      ?.id ?? null,
+  );
+
+/** `known`, with what this person had translated since the page was opened. */
+function useWithAsked(
+  known: Translations | undefined,
+): Translations | undefined {
+  const queryClient = useContext(QueryClientContext) ?? DETACHED;
+  // Only ever written, by `requestTranslations`; there is nothing to fetch.
+  const { data: asked } = useQuery<Translations>(
+    { queryKey: askedKey(queryClient), queryFn: skipToken },
+    queryClient,
+  );
+  return useMemo(
+    () => (known && asked ? { ...known, ...asked } : known),
+    [known, asked],
+  );
+}
+
 /** What is translated already, or undefined until that is known. */
 export function usePluginTranslations(): Translations | undefined {
   const queryClient = useContext(QueryClientContext);
-  return useQuery(
-    { ...pluginTranslationsQueryOptions(), enabled: queryClient !== undefined },
-    queryClient ?? DETACHED,
-  ).data;
+  return useWithAsked(
+    useQuery(
+      {
+        ...pluginTranslationsQueryOptions(),
+        enabled: queryClient !== undefined,
+      },
+      queryClient ?? DETACHED,
+    ).data,
+  );
 }
 
 /**
@@ -77,7 +113,7 @@ export function useLookupTranslations(
   const wanted = [...new Set(texts.filter((text) => text.trim()))]
     .slice(0, LOOKUP_MAX_TEXTS)
     .sort();
-  return useQuery({
+  const found = useQuery({
     queryKey: [...translationKeys.lookup, wanted] as const,
     queryFn: () =>
       client<Translations>("/api/translations/lookup", "zh", {
@@ -91,6 +127,7 @@ export function useLookupTranslations(
     placeholderData: keepPreviousData,
     retry: false,
   }).data;
+  return useWithAsked(found);
 }
 
 /** The ones of `texts` that are English and have no Chinese version yet. */
@@ -112,6 +149,9 @@ export async function requestTranslations(
   texts: readonly string[],
   onProgress: (done: number) => void,
 ): Promise<number> {
+  // Whose they are is settled now: an answer that arrives after a sign-out is still theirs alone.
+  const queryKey = askedKey(queryClient);
+  queryClient.setQueryDefaults(queryKey, { gcTime: Number.POSITIVE_INFINITY });
   let done = 0;
   let missed = 0;
   for (const batch of translationBatches(texts)) {
@@ -120,11 +160,10 @@ export async function requestTranslations(
       body: { texts: batch },
       fallback: "没能翻译，请稍后再试。",
     });
-    for (const key of [translationKeys.plugins, translationKeys.lookup]) {
-      queryClient.setQueriesData<Translations>({ queryKey: key }, (current) =>
-        current ? { ...current, ...zh } : current,
-      );
-    }
+    queryClient.setQueryData<Translations>(queryKey, (current) => ({
+      ...current,
+      ...zh,
+    }));
     done += batch.length;
     missed += batch.filter((text) => zh[text] === undefined).length;
     onProgress(done);

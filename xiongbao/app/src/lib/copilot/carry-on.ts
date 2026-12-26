@@ -81,12 +81,21 @@ export function useCarryOn({
   place,
   ready,
   blockedWhenAsked,
+  waited = false,
+  hold = false,
   app,
   message,
 }: {
   place: CardPlace | undefined;
   ready: boolean | null;
   blockedWhenAsked: boolean;
+  /** The person set about making it ready from this card, in this page: as good as having seen it change. */
+  waited?: boolean;
+  /**
+   * What became ready is not what the person chose, or they chose to go without: never carry on for
+   * them. Continue is offered instead, for them to press.
+   */
+  hold?: boolean;
   app: string;
   /** What is sent instead of {@link carryOnMessage}, for something that is not an app. */
   message?: string;
@@ -102,6 +111,7 @@ export function useCarryOn({
   const toolCallId = place?.toolCallId;
   const carried = toolCallId ? hasCarriedOn(toolCallId) : false;
   const can = Boolean(ask && toolCallId && place?.latest && ready === true);
+  const itself = can && !hold;
 
   const send = () => {
     if (!ask || !toolCallId || !markCarriedOn(toolCallId)) return;
@@ -112,12 +122,14 @@ export function useCarryOn({
   sendRef.current = send;
 
   useEffect(() => {
-    if (can && sawBlocked.current) sendRef.current();
-  }, [can]);
+    if (itself && (sawBlocked.current || waited)) sendRef.current();
+  }, [itself, waited]);
 
   return {
     carried,
     offer:
-      can && !carried && !sawBlocked.current && blockedWhenAsked ? send : null,
+      can && !carried && blockedWhenAsked && (hold || !sawBlocked.current)
+        ? send
+        : null,
   };
 }

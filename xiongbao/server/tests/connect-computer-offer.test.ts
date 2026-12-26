@@ -22,7 +22,19 @@ describe("offer_connect_computer", () => {
       OFFER_CONNECT_COMPUTER_TOOL,
     ]);
     // One is connected: its own tools are there instead.
-    expect(await tools({ devicesOf: async () => [{}] })).toEqual([]);
+    expect(await tools({ devicesOf: async () => [{ online: true }] })).toEqual(
+      [],
+    );
+  });
+
+  test("and while every computer they paired is away: the old one may never come back", async () => {
+    const away = async () => [{ online: false }, { online: false }];
+    expect((await tools({ devicesOf: away })).map((tool) => tool.name)).toEqual(
+      [OFFER_CONNECT_COMPUTER_TOOL],
+    );
+    // One of several is there: nothing to offer.
+    const one = async () => [{ online: false }, { online: true }];
+    expect(await tools({ devicesOf: one })).toEqual([]);
   });
 
   test("is never put in front of somebody whose computer the Bot could not use", async () => {
@@ -50,11 +62,11 @@ describe("offer_connect_computer", () => {
   });
 
   test("tells the Bot what is on the card, and that nothing is reachable yet", async () => {
-    let machines: unknown[] = [];
+    let machines: { online: boolean }[] = [{ online: false }];
     const [tool] = await tools({ devicesOf: async () => machines });
     expect(await tool?.execute({})).toContain("连接之前，不要说自己看得到");
     // Connected since the turn began.
-    machines = [{}];
+    machines = [{ online: true }];
     expect(await tool?.execute({})).toContain("已经连接了电脑");
   });
 });

@@ -1,9 +1,16 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { TranslatedInstructions } from "@/components/skills/translated-instructions";
 import { TranslateButton } from "@/components/translations/translate-button";
+import { authKeys } from "@/lib/auth/queries";
 import { agentPluginsQueryOptions } from "@/lib/plugins/queries";
 import { useSkillCommands } from "@/lib/plugins/skill-commands";
 import { translationKeys, useZh } from "@/lib/translations/queries";
@@ -153,7 +160,7 @@ test("nothing is sent to be translated until it is asked for, and then only what
   );
   const button = await view.findByRole("button", { name: "翻译成中文" });
   expect(view.container.textContent).toContain(
-    "会把这一页技能的名字和简介发给模型翻译。只改显示，原文不变。",
+    "会把这一页技能的名字和简介发给模型翻译。只改显示，原文不变。自建内容的译文只给你看，刷新后不保留。",
   );
   // Reading the page read the cache, once, and nothing else.
   expect(server.others).toEqual(["GET /api/translations/plugins"]);
@@ -166,6 +173,45 @@ test("nothing is sent to be translated until it is asked for, and then only what
   await waitFor(() =>
     expect(view.queryByRole("button", { name: "翻译成中文" })).toBeNull(),
   );
+});
+
+test("what was asked for stays on the page through a new read, and is not shown to the next account", async () => {
+  // The server keeps no translation of a person's own text, so its next answer does not have it.
+  const server = translationServer(inChinese);
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { gcTime: 0 } },
+  });
+  const signIn = (id: string) =>
+    queryClient.setQueryData(authKeys.currentUser(), { id });
+  const page = () =>
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TranslatedInstructions text="My own private steps." />
+      </QueryClientProvider>,
+    );
+  queryClient.setQueryDefaults(authKeys.all, {
+    gcTime: Number.POSITIVE_INFINITY,
+  });
+  signIn("ann");
+  const first = page();
+  fireEvent.click(await first.findByRole("button", { name: "翻译成中文" }));
+  await first.findByText("中文：My own private steps.");
+  await act(() =>
+    queryClient.invalidateQueries({ queryKey: translationKeys.plugins }),
+  );
+  expect(first.getByText("中文：My own private steps.")).toBeTruthy();
+  first.unmount();
+  // Another page of the same visit still has it.
+  const later = page();
+  await later.findByText("中文：My own private steps.");
+  later.unmount();
+
+  // Somebody else signs in without a reload, with the very same text of their own.
+  signIn("ben");
+  const theirs = page();
+  await theirs.findByRole("button", { name: "翻译成中文" });
+  expect(theirs.queryByText("中文：My own private steps.")).toBeNull();
+  expect(server.asked).toHaveLength(1);
 });
 
 test("a name alone is no reason to offer a translation", async () => {
