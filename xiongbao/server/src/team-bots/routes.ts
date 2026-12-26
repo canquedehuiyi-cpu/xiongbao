@@ -72,6 +72,20 @@ export function createTeamBotRoutes(
       publishable: await teamBots.publishable(actor),
     });
   });
+  routes.get("/consents", async (context) =>
+    context.json(await teamBots.consents(context.var.actor)),
+  );
+  // One answer; the plain DELETE below forgets them all.
+  routes.post("/consents/revoke", async (context) => {
+    const input = z
+      .strictObject({
+        serverId: z.string().min(1).max(200),
+        botId: z.string().min(1).max(200).optional(),
+      })
+      .parse(await context.req.json());
+    await teamBots.revokeConsent(context.var.actor, input);
+    return context.body(null, 204);
+  });
   routes.delete("/consents", async (context) => {
     await teamBots.clearConsents(context.var.actor);
     return context.body(null, 204);

@@ -316,7 +316,8 @@ export const SCANNED: readonly Scanned[] = [
     file: "_authed/_app/channel/new.tsx",
     // 请求没回来时一个字都不画（连骨架都没有），扫「加载中」是空转：只扫读完与失败两态。
     states: ["loaded", "failed"],
-    minLines: { loaded: 7, failed: 5 },
+    // 读完时选人的列表收着（员工可以不选），只剩「发给」一行和输入框，所以底线比失败态还低。
+    minLines: { loaded: 4, failed: 5 },
   },
   {
     at: "/contacts",

@@ -133,14 +133,55 @@ export function teamBotConsentMutationOptions() {
   });
 }
 
-export function clearTeamBotConsentsMutationOptions() {
+/** What this person lets shared employees use: one line per answer that still stands. */
+export type TeamBotConsents = {
+  consents: { botId: string; serverId: string; decision: "always" | "once" }[];
+  /** Apps every shared employee may use the person's own account on. */
+  everyBot: string[];
+};
+
+export const teamBotConsentKeys = {
+  // Apart from `teamBotKeys.all`: an answer on a card in a conversation changes only this list.
+  all: ["team-bot-consents"] as const,
+};
+
+export function teamBotConsentsQueryOptions() {
+  return queryOptions({
+    queryKey: teamBotConsentKeys.all,
+    queryFn: async (): Promise<TeamBotConsents> => {
+      const response = await client("/api/team-bots/consents", {
+        fallback: "读不到你给共享员工的授权。",
+      });
+      return (await response.json()) as TeamBotConsents;
+    },
+  });
+}
+
+/** Take back one answer; with no `botId`, the one given to every shared employee. */
+export function revokeTeamBotConsentMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: async (input: { serverId: string; botId?: string }) => {
+      await client("/api/team-bots/consents/revoke", {
+        method: "POST",
+        body: input,
+        fallback: "没能撤销，请再试一次。",
+      });
+    },
+    onSettled: () =>
+      queryClient.invalidateQueries({ queryKey: teamBotConsentKeys.all }),
+  });
+}
+
+export function clearTeamBotConsentsMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationFn: async () => {
       await client("/api/team-bots/consents", {
         method: "DELETE",
-        fallback: "你的连接器偏好没能清除。",
+        fallback: "你给共享员工的授权没能清除。",
       });
     },
+    onSettled: () =>
+      queryClient.invalidateQueries({ queryKey: teamBotConsentKeys.all }),
   });
 }
 

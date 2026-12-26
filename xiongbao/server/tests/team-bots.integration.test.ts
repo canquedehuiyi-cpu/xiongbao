@@ -724,6 +724,69 @@ describe("Team Bots in PostgreSQL", () => {
     await as(teammate, () => teamBots.clearConsents(teammate));
     await expect(as_("gmail/send")).rejects.toThrow(PluginRefusedError);
   });
+  test("the consents that still stand are listed to the person who gave them, and each can be taken back alone", async () => {
+    const owner = await person("admin");
+    const teammate = await person();
+    const other = await person();
+    const bot = await privateBot(owner);
+    await publish(owner, bot, { audience: "team", emails: [], groups: [] });
+    for (const who of [teammate, other])
+      connected.set(who.id, new Set(["github", "gmail"]));
+    const listed = async (who: typeof teammate) => {
+      const response = await teamBotRequest(who, "GET", "/consents");
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const revoke = (who: typeof teammate, body: unknown) =>
+      teamBotRequest(who, "POST", "/consents/revoke", body);
+    const call = (who: typeof teammate, ref: string) =>
+      as(who, () => teamBots.credentialActorFor(who.id, bot)(ref));
+
+    expect(await listed(teammate)).toEqual({ consents: [], everyBot: [] });
+    await as(teammate, () =>
+      teamBots.consent(teammate, bot, "gmail", "allow_always"),
+    );
+    await as(teammate, () =>
+      teamBots.consent(teammate, bot, "github", "allow_once"),
+    );
+    await as(other, () =>
+      teamBots.consent(other, bot, "gmail", "allow_always"),
+    );
+    expect(await listed(teammate)).toEqual({
+      consents: [
+        { botId: bot, serverId: "github", decision: "once" },
+        { botId: bot, serverId: "gmail", decision: "always" },
+      ],
+      everyBot: [],
+    });
+
+    // One is taken back; the other answer, and the other person's, still stand.
+    expect(
+      (await revoke(teammate, { serverId: "gmail", botId: bot })).status,
+    ).toBe(204);
+    await expect(call(teammate, "gmail/send")).rejects.toThrow(
+      PluginRefusedError,
+    );
+    expect(await call(other, "gmail/send")).toBe(other.id);
+    expect(await call(teammate, "github/search")).toBe(teammate.id);
+    // The "once" is spent by that call, so it is no longer listed.
+    expect(await listed(teammate)).toEqual({ consents: [], everyBot: [] });
+
+    // The answer for every shared Bot is its own line, and is taken back without naming a Bot.
+    await as(teammate, () =>
+      teamBots.consent(teammate, bot, "gmail", "allow_all_team_bots"),
+    );
+    expect((await listed(teammate)).everyBot).toEqual(["gmail"]);
+    expect((await revoke(teammate, { serverId: "gmail" })).status).toBe(204);
+    expect((await listed(teammate)).everyBot).toEqual([]);
+
+    // Anything else in the body is refused rather than ignored.
+    expect(
+      (await revoke(teammate, { serverId: "gmail", userId: other.id })).status,
+    ).toBe(400);
+    expect(await call(other, "gmail/send")).toBe(other.id);
+  });
+
   test("always allow for all Team Bots, and a Bot nobody described stays hidden", async () => {
     const owner = await person("admin");
     const teammate = await person();

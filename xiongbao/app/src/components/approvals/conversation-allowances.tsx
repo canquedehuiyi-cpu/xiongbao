@@ -27,7 +27,7 @@ const KIND_WORDS: Record<ActionKind, string> = {
  * says the kind: "Sending to other people on chat.example.com". A plain "Click on …" would read as
  * every click.
  */
-function allowedWords(grant: ConversationGrant): string {
+export function allowedWords(grant: ConversationGrant): string {
   if (grant.toolRef.startsWith("computer_") && grant.kind)
     return `在 ${grant.scope} 上${KIND_WORDS[grant.kind]}`;
   const phrase = approvalPhrase(grant);

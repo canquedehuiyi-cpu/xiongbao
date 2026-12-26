@@ -16,13 +16,17 @@ import {
 } from "@tanstack/react-router";
 import { cleanup, render, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { ApprovalSettings } from "@/components/approvals/settings";
+import {
+  AdvancedApprovalSettings,
+  ApprovalSettings,
+} from "@/components/approvals/settings";
 import { TeamApprovalSection } from "@/components/approvals/team-settings";
 import { queryClient as appQueryClient } from "@/query-client";
 import { settleReactWork } from "./settle-react-work";
 
 /**
- * 审批与安全页上「你的设置」「对所有员工生效的规则」（成员自己的审批设置，`ApprovalSettings`）和团队的
+ * 审批与安全页上成员自己的审批设置：「什么时候先问你」（`ApprovalSettings`）、「更多检查」和「对所有员工生效的
+ * 规则」（`AdvancedApprovalSettings`，页面上收在「高级设置」里），还有团队的
  * 「强制危险命令审批」开关。这些原来在 `/approvals` 收件箱里测（approvals-rules.test.tsx），收件箱只剩待办后
  * 搬到这里，对着现在唯一的写入点。
  */
@@ -109,7 +113,14 @@ afterEach(() => {
   global.fetch = originalFetch;
 });
 
-function draw(ui = <ApprovalSettings />) {
+function draw(
+  ui = (
+    <>
+      <ApprovalSettings />
+      <AdvancedApprovalSettings />
+    </>
+  ),
+) {
   const root = createRootRoute({ component: () => ui });
   const router = createRouter({
     routeTree: root,
@@ -139,6 +150,27 @@ test("team rules are shown locked to a member, with the admin's notes beside the
   ).toBe(true);
   expect(view.getByText(/管理员要求开启/)).toBeTruthy();
   expect(view.getByText(/管理员把这一项限定为「每次都问」/)).toBeTruthy();
+});
+
+test("the one choice: asking about what matters is the recommended default, and asking before every change is a click", async () => {
+  const view = draw(<ApprovalSettings />);
+  const important = (await view.findByRole("radio", {
+    name: "只在重要的事上问我",
+  })) as HTMLInputElement;
+  await waitFor(() => expect(important.checked).toBe(true));
+  expect(important.closest("label")?.textContent).toContain("推荐");
+  // What always asks is said whichever is chosen.
+  expect(view.getByText(/删除、发送、分享或发布内容之前/)).toBeTruthy();
+  await userEvent
+    .setup({ document })
+    .click(view.getByRole("radio", { name: "改动前先问我" }));
+  await waitFor(() =>
+    expect(sent).toContainEqual({
+      path: "/api/approvals/preferences",
+      method: "PATCH",
+      body: { enabled: true },
+    }),
+  );
 });
 
 test("a member changes a saved rule in place", async () => {

@@ -517,6 +517,67 @@ export function createTeamBots(options: {
         });
     },
 
+    /**
+     * Settings: what this person lets shared Bots use, one line per answer that still stands. An
+     * unspent "once" is listed too: it would let the next call through.
+     */
+    async consents(actor: AgentActor): Promise<{
+      consents: {
+        botId: string;
+        serverId: string;
+        decision: "always" | "once";
+      }[];
+      everyBot: string[];
+    }> {
+      const [consents, defaults] = await Promise.all([
+        database
+          .select({
+            botId: teamBotConsents.agentId,
+            serverId: teamBotConsents.serverId,
+            decision: teamBotConsents.decision,
+          })
+          .from(teamBotConsents)
+          .where(eq(teamBotConsents.userId, actor.id))
+          .orderBy(teamBotConsents.agentId, teamBotConsents.serverId),
+        database
+          .select({ serverId: teamBotConsentDefaults.serverId })
+          .from(teamBotConsentDefaults)
+          .where(eq(teamBotConsentDefaults.userId, actor.id))
+          .orderBy(teamBotConsentDefaults.serverId),
+      ]);
+      return { consents, everyBot: defaults.map((row) => row.serverId) };
+    },
+
+    /**
+     * Settings: take back one answer, for one shared Bot or, with no Bot named, the one given to
+     * every shared Bot. Only this person's own rows, whatever is named.
+     */
+    async revokeConsent(
+      actor: AgentActor,
+      input: { serverId: string; botId?: string },
+    ) {
+      if (input.botId === undefined) {
+        await database
+          .delete(teamBotConsentDefaults)
+          .where(
+            and(
+              eq(teamBotConsentDefaults.userId, actor.id),
+              eq(teamBotConsentDefaults.serverId, input.serverId),
+            ),
+          );
+        return;
+      }
+      await database
+        .delete(teamBotConsents)
+        .where(
+          and(
+            eq(teamBotConsents.userId, actor.id),
+            eq(teamBotConsents.agentId, input.botId),
+            eq(teamBotConsents.serverId, input.serverId),
+          ),
+        );
+    },
+
     /** Settings: forget every consent this person has given any Team Bot. */
     async clearConsents(actor: AgentActor) {
       await database
