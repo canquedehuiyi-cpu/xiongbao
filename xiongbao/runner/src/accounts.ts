@@ -721,9 +721,17 @@ export function createAccounts(
   const reunite = (here: Note): Note => {
     if (here.account === null || !isNothing(lying(places.dataDir, openPaths)))
       return here;
+    let others: Note[];
+    try {
+      others = boxed();
+    } catch (error) {
+      // One that cannot be read may say that another was replaced. Whose this is, is known all the same.
+      if (error instanceof AccountsError) return here;
+      throw error;
+    }
     const before = missed([
       here,
-      ...boxed().filter(
+      ...others.filter(
         ({ account, server }) =>
           account === here.account && server === here.server,
       ),

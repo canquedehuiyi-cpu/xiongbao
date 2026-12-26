@@ -23,6 +23,7 @@ import { join } from "node:path";
 import {
   ACCOUNT_FILE,
   ACCOUNTS_DIR,
+  AccountsError,
   createAccounts,
   FilesInUse,
   StillRunning,
@@ -822,19 +823,29 @@ test("a connection that is cut off does not make what was replaced the latest", 
   }
 });
 
-test("connecting the same account again does not hang on whether another one's note can be read", () => {
+test("the same account starts and connects again whether or not another one's note can be read", async () => {
   const pc = shared();
   const empty = pc.connect("token-bing", "bing");
-  const other = createAccounts(pc.places, {
+  let inUse = true;
+  const runner = createAccounts(pc.places, {
     patienceMs: 0,
     read: (file) => {
-      if (file.includes(ACCOUNTS_DIR))
+      if (inUse && file.includes(ACCOUNTS_DIR))
         throw Object.assign(new Error("in use"), { code: "EBUSY" });
       return readFileSync(file, "utf8");
     },
   });
-  expect(pc.connect("token-bing-2", "bing", other).id).toBe(empty.id);
-  expect(pc.settle("token-bing-2")?.id).toBe(empty.id);
+  // As the runner does it: first what lies here, by the token it has, and then the new pairing.
+  await runner.takeOver(true);
+  expect(pc.settle("token-bing", runner)?.id).toBe(empty.id);
+  expect(pc.connect("token-bing-2", "bing", runner).id).toBe(empty.id);
+  expect(pc.settle("token-bing-2", runner)?.id).toBe(empty.id);
+  expect(pc.open()).toEqual(allOf(""));
+  // Another one is not connected on a guess, and nothing of anybody's is lost.
+  expect(() => pc.connect("token-yi-2", "yi", runner)).toThrow(AccountsError);
+  inUse = false;
+  pc.connect("token-yi-3", "yi", runner);
+  expect(pc.open()).toEqual(allOf("乙"));
 });
 
 test("a server that did not name the account for a while: what is empty never stands in for what the account has", async () => {
