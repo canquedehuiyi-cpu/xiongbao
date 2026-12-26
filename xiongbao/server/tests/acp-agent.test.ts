@@ -880,19 +880,8 @@ describe("DeviceAcpAgent", () => {
       expect(t.sent("acp.cancel")).toEqual([]);
     });
 
-    test.each([
-      [
-        "a run that follows it again has what is left",
-        10 * 60_000,
-        15 * 60_000,
-      ],
-      [
-        "over by now: a moment for the computer to say it was done",
-        60 * 60_000,
-        10_000,
-      ],
-    ])("%s", async (_name, ago, left) => {
-      const t = setup();
+    /** A turn handed to the computer `ago` ms ago, which a run is about to follow again. */
+    const handedOver = async (t: ReturnType<typeof setup>, ago: number) => {
       await t.turns.enqueue({
         tenantId: t.target.tenantId,
         agentId: "agent-1",
@@ -905,19 +894,98 @@ describe("DeviceAcpAgent", () => {
       if (!row) throw new Error("not claimed");
       const { claimedAt } = acpPromptOf(row);
       expect(Math.abs(Date.now() - Number(claimedAt))).toBeLessThan(5_000);
+      return {
+        ...row,
+        prompt: { content: [], claimedAt: Date.now() - ago },
+      };
+    };
+
+    test("a run that follows it again has what is left", async () => {
+      const t = setup();
+      const claimed = await handedOver(t, 10 * 60_000);
       const timers = spyOn(globalThis, "setTimeout");
       try {
-        const claimed = {
-          ...row,
-          prompt: { content: [], claimedAt: Date.now() - ago },
-        };
         const run = watch(t.agent({ claimed, adopted: true }), input(""));
         const asked = timers.mock.calls.map(([, ms]) => Number(ms));
         run.subscription.unsubscribe();
-        expect(asked.some((ms) => Math.abs(ms - left) < 1_000)).toBe(true);
+        expect(asked.some((ms) => Math.abs(ms - 15 * 60_000) < 1_000)).toBe(
+          true,
+        );
       } finally {
         timers.mockRestore();
       }
+    });
+
+    test("followed again once it is up: stopped at once, not given more", async () => {
+      const t = setup();
+      const claimed = await handedOver(t, 60 * 60_000);
+      const run = watch(t.agent({ claimed, adopted: true }), input(""));
+      await until(() => run.state.done, "the run to end");
+      expect(t.sent("acp.cancel")).toHaveLength(1);
+      expect(limited(run.events)).toBe(1);
+    });
+
+    /** What the computer sends first when it is back, this turn still among its own. */
+    const back = {
+      type: "acp.inventory",
+      turns: [
+        {
+          turnId: "turn-old",
+          agentId: "agent-1",
+          threadId: "thread-1",
+          state: "running",
+        },
+      ],
+    };
+
+    test("up by now, and the computer is just back: it first says what it did, done counts as done", async () => {
+      const t = setup();
+      const claimed = await handedOver(t, 60 * 60_000);
+      await t.device(back);
+      const run = watch(
+        t.agent({ claimed, adopted: true, turnTimeoutMs: 400 }),
+        input(""),
+      );
+      await Bun.sleep(50);
+      expect(run.state.done).toBeFalse();
+      await t.device(chunk(1, "turn-old", "做完了。"));
+      await t.device(end("turn-old"));
+      await until(() => run.state.done, "the run to end");
+      expect(texts(run.events)).toBe("做完了。");
+      expect(limited(run.events)).toBe(0);
+      expect(t.sent("acp.cancel")).toEqual([]);
+    });
+
+    test("up by now, the computer is just back and still at it: stopped after that moment", async () => {
+      const t = setup();
+      const claimed = await handedOver(t, 60 * 60_000);
+      await t.device(back);
+      const run = watch(
+        t.agent({ claimed, adopted: true, turnTimeoutMs: 60 }),
+        input(""),
+      );
+      await until(() => run.state.done, "the run to end");
+      expect(t.sent("acp.cancel")).toHaveLength(1);
+      expect(limited(run.events)).toBe(1);
+    });
+
+    test("its computer is away: not known yet, so nothing is taken back and nobody is asked to go on", async () => {
+      const t = setup();
+      const run = watch(t.agent({ turnTimeoutMs: 80 }), input("长任务"));
+      await until(() => t.sent("acp.open").length === 1, "acp.open");
+      await t.device({ type: "acp.session", sessionId: "s", loaded: true });
+      await until(() => t.sent("acp.prompt").length === 1, "acp.prompt");
+      const turnId = String(t.sent("acp.prompt")[0]?.turnId);
+      await t.device(chunk(1, turnId, "在做。"));
+      t.state.reachable = false;
+      await until(() => run.state.done, "the run to end");
+      expect(texts(run.events)).toBe(
+        "在做。这一轮已经跑满 1 分钟，电脑现在不在线，还不知道做完没有。电脑连回来以后，做完的会补在这里，没做完的会停下。",
+      );
+      expect(limited(run.events)).toBe(0);
+      expect(run.events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+      expect(t.turns.rows[0]?.status).toBe("running");
+      expect(t.sent("acp.cancel")).toEqual([]);
     });
   });
 
