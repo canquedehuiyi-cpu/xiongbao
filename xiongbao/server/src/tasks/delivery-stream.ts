@@ -95,10 +95,23 @@ export const personCame = (events: readonly BaseEvent[]): boolean =>
 export function toolsDone(events: readonly BaseEvent[]): ReadonlySet<string> {
   const done = new Set<string>();
   resultIndexes(events, (tool, result) => {
-    if (!answerFailed(result)) done.add(tool);
+    if (mayHaveWorked(result)) done.add(tool);
     return false;
   });
   return done;
+}
+
+/** 这个工具做成了，或者没等到确认：发出去了，对方有没有照做不知道（`outcomeUnknown`）。 */
+export function mayHaveWorked(result: string): boolean {
+  if (!answerFailed(result)) return true;
+  try {
+    return (
+      (JSON.parse(result) as { outcomeUnknown?: unknown } | null)
+        ?.outcomeUnknown === true
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** 模型的输出或工具调用：说明这一轮在错误之后还继续了。 */

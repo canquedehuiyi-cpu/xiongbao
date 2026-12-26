@@ -70,7 +70,7 @@ const parkedOn = ({ tenantId, runId, runRef }: CrewStep) =>
     sql`${groupTaskRuns.steps} -> ${groupTaskRuns.cursor} ->> 'runRef' = ${runRef}`,
   );
 
-/** 群组流程停着的这一步，本人已经点了「我处理完了」：他后来再交还电脑，也不接着做。在这个人自己的帧里调。 */
+/** 群组流程停着的这一步，本人已经点了「我处理完了」，或者跳过了：他后来再交还电脑，也不接着做。在这个人自己的帧里调。 */
 export async function handledByPerson(
   database: Pick<Database, "select">,
   { tenantId, runId, runRef }: CrewStep,
@@ -83,7 +83,7 @@ export async function handledByPerson(
         eq(groupTaskRuns.tenantId, tenantId),
         sql`${groupTaskRuns.id}::text = ${runId}`,
         isNull(groupTaskRuns.flowId),
-        sql`exists (select 1 from jsonb_array_elements(${groupTaskRuns.steps}) step where step ->> 'runRef' = ${runRef} and step ->> 'state' = 'done')`,
+        sql`exists (select 1 from jsonb_array_elements(${groupTaskRuns.steps}) step where step ->> 'runRef' = ${runRef} and step ->> 'state' in ('done', 'skipped'))`,
       ),
     )
     .limit(1);
