@@ -556,6 +556,11 @@ try {
     Invoke-Driver again
     $now = Get-FormalIds
     Assert-That (-not (Compare-Object $formalIds $now) -and (Get-Seen | Where-Object { $_.at -eq $link.at }).up) '正式版开着时再打开试用版：正式版还是原来那个进程、原来那条连接' $now
+    # Another account gets this computer, the trial is opened again, and the first account comes back.
+    Invoke-Driver change
+    Stop-Trial
+    $null = Start-Trial
+    Invoke-Driver back
     Stop-Trial
     Remove-Item -LiteralPath $folder -Recurse -Force
     Assert-That (-not (Test-Path -LiteralPath $folder)) '删掉试用版的文件夹：一次删干净，没有文件被占用' (Get-ChildItem -LiteralPath $desktop -Recurse)

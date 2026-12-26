@@ -16,6 +16,7 @@ import {
   guardedFetch,
   guardedWebSocket,
   NO_ACTION,
+  NO_FOLDER,
   NO_SEARCH,
   onlyThisComputer,
   refusalOf,
@@ -295,6 +296,20 @@ describe("a folder that can be added", () => {
     }
   });
 
+  test("is refused here when this list does not have it", () => {
+    const none = () => undefined;
+    for (const action of ["files.read", "files.write", "files.list"])
+      for (const root of ["fld_of_another_account", "", 7, ["x"]])
+        expect(
+          rootRefusal(action, { root, path: "a.txt" }, none, home, [roaming]),
+          `${action} ${JSON.stringify(root)}`,
+        ).toBe(NO_FOLDER);
+    // Without one it is the trial's own workspace that is meant.
+    expect(
+      rootRefusal("files.read", { path: "a.txt" }, none, home, [roaming]),
+    ).toBeNull();
+  });
+
   test("is looked at again on every use, and so is what is asked for in it", () => {
     const disk = join(scratch, "Data");
     const deep = join(disk, "软件", "办公");
@@ -353,8 +368,8 @@ describe("a folder that can be added", () => {
       expect(use({ root: "disk", path: "别的" }, action)).toBeNull();
     }
     expect(use({ root: "moved", path: "sub" })).toBeString();
-    // The trial's own workspace, and a folder nobody added: the runner's to answer.
-    for (const payload of [{ path: "a" }, { root: "gone" }, null, undefined])
+    // The trial's own workspace: the runner's to answer.
+    for (const payload of [{ path: "a" }, null, undefined])
       expect(use(payload)).toBeNull();
   });
 
