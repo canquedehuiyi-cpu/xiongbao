@@ -443,9 +443,15 @@ export function createAccountService(deps: {
 
     /**
      * 断开之前打开的员工网页，凭自己的票据能看十二小时，不看登录。有熊宝账号这条路的人，那时的登录一个都不在了，就不再
-     * 给看，账号很快又恢复了也一样；重新登录后再打开的照常。
+     * 给看，账号很快又恢复了也一样；重新登录后再打开的照常。`byToken`：凭公司账号的令牌打开的，本来就没有登录会话，
+     * 断开也不影响那个令牌，只有整个人停用了才不给看。
      */
-    async signedOutSince(userId: string, openedAt: Date): Promise<boolean> {
+    async signedOutSince(
+      userId: string,
+      openedAt: Date,
+      byToken = false,
+    ): Promise<boolean> {
+      if (byToken) return isAccessRevoked(database, userId);
       const [cut] = await asPlatform(() =>
         database
           .select({ userId: xiongbaoAccountLinks.userId })

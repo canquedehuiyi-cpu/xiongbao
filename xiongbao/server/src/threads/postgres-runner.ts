@@ -44,6 +44,7 @@ import {
   threads,
 } from "../db/schema";
 import { SYSTEM_TENANT } from "../db/schema/tenant";
+import type { RunStopSignal } from "../ha/replica-coordinator";
 import { isPhoneTaskThread } from "../phone-tasks/turn-scope";
 import { isProjectWikiThread } from "../project-wiki/turn-scope";
 import type { QuotaService } from "../quota/limits";
@@ -75,6 +76,7 @@ import {
 import { runErrorCode } from "../wire-codes";
 import {
   accountCut,
+  endRunsAtCut,
   noteRunEndsWithAccount,
   ownAlsoEnds,
   QUEUED_CUT_REASON,
@@ -452,10 +454,7 @@ export type TurnObserver = (turn: FinishedTurn) => void | Promise<void>;
  * - `staleMs`：判定 `thread_run_liveness.heartbeat_at` 仍活跃的时间窗（默认 `RUN_STALE_MS`）。
  */
 export type ReplicaRunCoordination = {
-  publishRemoteStop?: (target: {
-    tenantId: string;
-    threadId: string;
-  }) => Promise<boolean>;
+  publishRemoteStop?: (target: RunStopSignal) => Promise<boolean>;
   staleMs?: number;
 };
 
@@ -1263,6 +1262,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             }
           : { firstSentence: firstSentenceOf(replyTextOf(events)) }),
       });
+    /** Stopped, not broken: a question or an approval it left open is still waited on. */
+    const closed = (failed: boolean) =>
+      failed && stopped && !carriedFailure(events)
+        ? { stopped: true }
+        : { failed };
     const finish = (failed: boolean, thrown?: unknown) => {
       /*
        * The cards taken on during this turn (`accept_task`, `tasks/turn-cards.ts`): above all the card
@@ -1289,7 +1293,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             await this.board!.finished({
               tenantId: tenant,
               runRef: runId,
-              failed,
+              ...closed(failed),
             });
           } catch (error) {
             console.error("task projection failed", error);
@@ -1329,7 +1333,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           await this.board!.finished({
             tenantId: tenant,
             runRef: cardRef,
-            failed,
+            ...closed(failed),
             deliverableRef,
             // A card the person's denial ended stays failed (`carryOnRunnerCard`).
             ...(settledStays ? { keepFailed: true } : {}),
@@ -1378,7 +1382,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        * queued external employee's run left open (`adoptRunnerCard`).
        */
       beginTurn(runId, entryCardRef ?? adopted);
-      const stoppedShort = watchForStop(request.agent, runId, events);
+      const watch = watchForStop(request.agent, runId, events);
       // Running from here, as the store counts it; `finally` covers a `run` that throws instead.
       let started: Observable<BaseEvent>;
       try {
@@ -1450,7 +1454,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
              * Nor does it say whether the turn got to say what it had to: one that is stopped is closed as
              * a finished one (`stopped-runs.ts`), and half an answer is not work to review either.
              */
-            stopped = stoppedShort();
+            stopped = watch.short();
             const failed = stopped || carriedFailure(events);
             finish(failed);
             this.turnEnded({
@@ -1483,6 +1487,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           stopHeartbeat();
           if (writer.started) persistOnce();
           endTurn(runId);
+          watch.release();
         }),
       );
     };
@@ -1986,24 +1991,24 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
 
   /**
    * 接收来自其他副本的 `xiongbao_run_stop` 通知并在本副本内中止对应轮次（路线图 T-15）。
-   * 仅作用于本副本已登记且归属 `target.tenantId` 的活跃线程，绝不回环广播。
+   * 仅作用于本副本已登记且归属 `tenantId` 的活跃线程，绝不回环广播。
    */
-  async stopFromRemote(target: {
-    tenantId: string;
-    threadId: string;
-  }): Promise<boolean> {
-    const owner = threadOwners.get(target.threadId);
-    if (owner !== target.tenantId) return false;
-    if (!storeRunning(target.threadId) && !entering(target.threadId))
+  async stopFromRemote({
+    tenantId,
+    threadId,
+    accessLost,
+  }: RunStopSignal): Promise<boolean> {
+    // 断开的那个副本只记得自己那边的：这边该停的也从此算断开了，账号马上又恢复了也一样。
+    if (accessLost) endRunsAtCut(tenantId);
+    if (threadOwners.get(threadId) !== tenantId) return false;
+    if (!storeRunning(threadId) && !entering(threadId)) return false;
+    if (accessLost === "account" && threadSignIns.get(threadId) === "own")
       return false;
-    return Boolean(
-      await runAsTenant(target.tenantId, () =>
-        super.stop({
-          threadId: target.threadId,
-          ...storeScope(target.threadId),
-        }),
-      ),
-    );
+    const stop = () =>
+      runAsTenant(tenantId, () =>
+        super.stop({ threadId, ...storeScope(threadId) }),
+      );
+    return Boolean(await (accessLost ? stoppingForLostAccess(stop) : stop()));
   }
 
   /**
@@ -2015,7 +2020,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    * 答停下了几轮。
    *
    * `keepOwn`：只断开熊宝账号这条登录的路时用，凭原来的登录跑着的（{@link threadSignIns}）留下，看不出来的一样停。
-   * 别的副本上的，这里看不出是凭哪种登录跑的，不代它停：该停的，它那边几秒里自己会停。
+   * 别的副本上的是凭哪种登录跑的，只有它那边知道：把为什么停一起传过去，由它自己看（{@link stopFromRemote}）。
    */
   async stopTenant(
     tenantId: string,
@@ -2030,7 +2035,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         )
           running.add(threadId);
       const staleSecs = Math.max(1, this.livenessStaleMs / 1000);
-      const elsewhere = this.database
+      const rows = await this.database
         .selectDistinct({ threadId: threadRuns.threadId })
         .from(threadRunLiveness)
         .innerJoin(threadRuns, eq(threadRuns.id, threadRunLiveness.runId))
@@ -2044,15 +2049,22 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             ),
           ),
         );
-      if (!keepOwn)
-        for (const { threadId } of await elsewhere) running.add(threadId);
-      const stopped = await Promise.all(
-        [...running]
+      const stopped = await Promise.all([
+        ...[...running]
           .filter((id) => !keepOwn || threadSignIns.get(id) !== "own")
           .map((threadId) =>
             stoppingForLostAccess(() => this.stop({ threadId })),
           ),
-      );
+        ...rows
+          .filter(({ threadId }) => !running.has(threadId))
+          .map(({ threadId }) =>
+            this.remoteStopPublisher?.({
+              tenantId,
+              threadId,
+              accessLost: keepOwn ? "account" : "all",
+            }),
+          ),
+      ]);
       return stopped.filter(Boolean).length;
     });
   }

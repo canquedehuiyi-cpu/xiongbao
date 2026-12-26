@@ -1,6 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { type BaseEvent, EventType } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, asc, eq, inArray, like } from "drizzle-orm";
 import { createAgentProfileStore } from "../src/agents/profile-store";
@@ -136,7 +138,7 @@ async function setup(label: string) {
 /** A group whose Bots do `work` in their turn, and whose last events land `landsAfterMs` after it ends. */
 function conversations(
   who: Awaited<ReturnType<typeof setup>>,
-  work: (input: Parameters<TurnRunner>[0]) => Promise<void>,
+  work: (input: Parameters<TurnRunner>[0]) => Promise<unknown>,
   options: { wait?: boolean } = {},
 ) {
   let landed: Promise<void> = Promise.resolve();
@@ -149,8 +151,9 @@ function conversations(
       { id: who.grace, name: "Grace" },
     ],
     runTurn: async (input) => {
-      await work(input);
-      return { replyText: "好了。" };
+      return (await work(input)) === "stopped"
+        ? { replyText: "先看了", stopped: true }
+        : { replyText: "好了。" };
     },
     caps: { maxDepth: 0, maxPerRun: 2 },
     mayAddress: async () => false,
@@ -281,6 +284,93 @@ describe("群聊：漏交付时自动进等验收，带上这一轮写过的工�
     const [card] = await cardsOf(who.ownerId, who.ada);
     expect(card?.status).toBe("awaiting_review");
     expect(card?.deliverableRef).toBeNull();
+  });
+
+  test("本人在它说到一半时点了停止：写过文件也不进等验收", async () => {
+    const who = await setup("stopped");
+    const group = conversations(who, async (input) => {
+      await storeEvents(
+        who.ownerId,
+        input.threadId ?? "",
+        input.agentId,
+        input.runId ?? "",
+        write("half.md"),
+      );
+      return "stopped";
+    });
+    await runAsTenant(who.ownerId, () =>
+      group.service.send(who.ownerId, who.channel.id, {
+        id: `${prefix}-m-stopped`,
+        text: "@Ada 整理会议纪要",
+      }),
+    );
+    await runAsTenant("platform", () => group.drain());
+    const [card] = await cardsOf(who.ownerId, who.ada);
+    expect(card?.status).toBe("failed");
+    expect(card?.deliverableRef).toBeNull();
+  });
+
+  test("等批准的一轮，批准后接着做，说到一半本人点了停止：也不进等验收", async () => {
+    for (const stopped of [true, false]) {
+      const who = await setup(`carried-${stopped}`);
+      const approvalId = `${prefix}-approval-${stopped}`;
+      const group = conversations(who, async () => {
+        throw new HeadlessToolSuspension("等你批准", {
+          kind: "approval",
+          approvalId,
+        });
+      });
+      await runAsTenant(who.ownerId, () =>
+        group.service.send(who.ownerId, who.channel.id, {
+          id: `${prefix}-m-carried-${stopped}`,
+          text: "@Ada 整理会议纪要",
+        }),
+      );
+      await runAsTenant("platform", () => group.drain());
+      await runAsTenant(who.ownerId, () =>
+        group.service.continueWaiting(approvalId, async () => ({
+          replyText: "批准了，我先看看",
+          ...(stopped ? { stopped: true as const } : {}),
+        })),
+      );
+      const [card] = await cardsOf(who.ownerId, who.ada);
+      expect(card?.status).toBe(stopped ? "failed" : "awaiting_review");
+    }
+  });
+
+  test("在跟的卡，本人在它说到一半时点了停止：这一轮记没做完", async () => {
+    const who = await setup("stopped-tracked");
+    const group = conversations(who, async (input) => {
+      const [card] = await runAsTenant(who.ownerId, () =>
+        database
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(eq(tasks.runRef, input.runId ?? "")),
+      );
+      if (!card) throw new Error("the turn opened no card");
+      await delivery.markTracked(
+        who.ownerId,
+        card.id,
+        `agent:${input.agentId}`,
+      );
+      await runAsTenant(who.ownerId, () =>
+        database
+          .update(tasks)
+          .set({ acceptedAt: new Date(), activeRunRef: input.runId })
+          .where(eq(tasks.id, card.id)),
+      );
+      return "stopped";
+    });
+    await runAsTenant(who.ownerId, () =>
+      group.service.send(who.ownerId, who.channel.id, {
+        id: `${prefix}-m-stopped-tracked`,
+        text: "@Ada 整理会议纪要",
+      }),
+    );
+    await runAsTenant("platform", () => group.drain());
+    const [card] = await cardsOf(who.ownerId, who.ada);
+    expect(card?.status).toBe("running");
+    expect(card?.lastError).toBe(RUN_ENDED_EARLY);
   });
 
   test("在跟的卡（已接下、已交付）：交付物原样不动", async () => {

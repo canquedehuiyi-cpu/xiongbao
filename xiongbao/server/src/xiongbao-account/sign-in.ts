@@ -157,7 +157,7 @@ async function frameOf(headers: Headers): Promise<SignInFrame> {
     if (!answer) return NOBODY;
     const { user, session } = answer;
     // 公司账号的令牌自己就证明了是谁，不经过熊宝账号，断开也删不掉它。
-    if (!session) return { userId: user.id, via: "own" };
+    if (!session) return { userId: user.id, via: "own", byToken: true };
     const [row] = await asPlatform(() =>
       database
         .select({ signedInWith: sessions.signedInWith })
@@ -278,6 +278,8 @@ export function noteRunEndsWithAccount(runId: string, userId: string): void {
     if (until > now) break;
     endingRuns.delete(id);
   }
+  // 同一个 id 又跑一次的，排到最后去，照记的先后到期。
+  endingRuns.delete(runId);
   endingRuns.set(runId, { userId, until: now + ENDING_RUN_KEPT_MS });
 }
 

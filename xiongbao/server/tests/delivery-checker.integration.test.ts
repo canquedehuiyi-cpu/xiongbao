@@ -29,6 +29,7 @@ import {
   threads,
   users,
   workItems,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { withinModelRun } from "../src/models/token-metering";
 import { REFUSAL_MARKER } from "../src/plugins/tools";
@@ -62,6 +63,10 @@ import { createTaskProjector } from "../src/tasks/projector";
 import { createTaskRoutes, type TaskRouteOptions } from "../src/tasks/routes";
 import { runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import {
+  configureSignIn,
+  noteRunEndsWithAccount,
+} from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -2148,6 +2153,7 @@ test("再催 nudges the coworker now, as the person, and is refused while a roun
 });
 
 afterAll(async () => {
+  configureSignIn({});
   // The pause switch read this file's database, which closes below: later suites must not inherit it.
   resetBotLifecycleForTests();
   for (const id of tenants) {
@@ -2423,6 +2429,7 @@ test("a round that did not start leaves the failure hand-over for the next one",
 });
 
 test("熊宝账号断开时还在做的活：到点只提醒本人，不自己催员工接着做；本人动过、或又跑完一轮才照常检查", async () => {
+  configureSignIn({ database });
   const base = new Date(Date.now() + HOUR);
   for (const next of ["本人再催", "又跑完一轮"]) {
     const { tenantId, agentId, threadId, taskId } = await acceptedCard(
@@ -2431,8 +2438,17 @@ test("熊宝账号断开时还在做的活：到点只提醒本人，不自己�
     );
     const round = `run-${randomUUID()}`;
     expect(await delivery.attachRun(tenantId, taskId, round)).toBe(true);
+    noteRunEndsWithAccount(round, tenantId);
     await runAsTenant(tenantId, () =>
-      database.transaction((transaction) => holdCards(transaction, tenantId)),
+      database.transaction(async (transaction) => {
+        await transaction.insert(xiongbaoAccountLinks).values({
+          userId: tenantId,
+          accountId: randomUUID(),
+          userName: "熊宝用户",
+          disabled: true,
+        });
+        await holdCards(transaction, tenantId);
+      }),
     );
     // 断开时正跑着的那一轮随后被停下，它自己的收尾不算接着做。
     await delivery.runEnded(tenantId, taskId, {

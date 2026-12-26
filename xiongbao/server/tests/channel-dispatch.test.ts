@@ -119,7 +119,8 @@ function harness(
             !["running", "needs_action"].includes(card.status)
           )
             continue;
-          card.status = input.failed ? "failed" : "awaiting_review";
+          card.status =
+            input.failed || input.stopped ? "failed" : "awaiting_review";
         }
       },
       async needsAction(input) {
@@ -305,6 +306,20 @@ test("the worker runs the coworker named, on the channel's thread, in the claime
   expect(items.get(runId)?.finished).toBe(true);
   // Handed out once and finished: nothing is left to claim, and nothing is replayed.
   expect(await service.sweep()).toBe(false);
+});
+
+test("a turn its person stopped half-way leaves nothing to review, and what it said is still said", async () => {
+  const { service, cards, said } = harness({
+    runTurn: async () => ({ replyText: "先看了第三条", stopped: true }),
+  });
+  const { taskId } = await submit(service, {
+    id: "m1",
+    agentId: "reviewer",
+    text: "@阿审 帮我审一下这份合同",
+  });
+  await service.sweep();
+  expect(cards.get(taskId)?.status).toBe("failed");
+  expect(said.map(({ text }) => text)).toEqual(["阿审：先看了第三条"]);
 });
 
 test("a turn that stops for an approval parks the card in 需要操作", async () => {

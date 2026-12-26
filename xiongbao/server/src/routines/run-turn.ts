@@ -40,7 +40,7 @@ import {
   isPersonTenant,
   isTenantFramed,
 } from "../tenant/context";
-import { assertSaidAll } from "../threads/stopped-runs";
+import { saidAll } from "../threads/stopped-runs";
 import {
   apartFromCarriedOnCard,
   asBoardTurn,
@@ -78,8 +78,11 @@ export const serverTurnAnswered: TurnAnswered = async ({
   });
   // Stopped because its person's access went, it ends like one that answered, with whatever it had said
   // so far. Every caller hears it did not finish, rather than sending half an answer on.
-  await assertSaidAll({ runId, ownerUserId, agentId });
-  return { attachments: producedAttachments(added) };
+  const whole = await saidAll({ runId, ownerUserId, agentId });
+  return {
+    attachments: producedAttachments(added),
+    ...(whole ? {} : { stopped: true as const }),
+  };
 };
 
 /**
@@ -163,7 +166,7 @@ export function createTurnRunner(
     } catch (error) {
       // Stopped before it said a word: not a turn that looked and had nothing to say.
       if (error instanceof EmptyTurnError)
-        await assertSaidAll({
+        await saidAll({
           runId,
           ownerUserId: input.ownerUserId,
           agentId: input.agentId,

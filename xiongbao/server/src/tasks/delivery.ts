@@ -21,10 +21,11 @@ import {
   threadRunEvents,
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
-import { endedAtCut } from "../xiongbao-account/sign-in";
+import { canReview, endedAtCut } from "../xiongbao-account/sign-in";
 import {
   ACCOUNT_CUT,
   CARD_CUT_REASON,
+  cutOnCardFace,
   heldSinceCut,
   holdCards,
   holdUnseen,
@@ -945,7 +946,10 @@ export function createDelivery(database: Database): Delivery {
       }),
 
     runEnded: async (tenantId, taskId, round) => {
-      const endedByCut = await endedAtCut(tenantId, round.runId);
+      // 只有熊宝账号这一种登录的，整个人都停了，没有原来的登录来看过：不停在这里等，恢复以后照常接着做。
+      const endedByCut =
+        (await endedAtCut(tenantId, round.runId)) &&
+        (await canReview(database, tenantId));
       return runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
           // 断开时停下的：卡上写断开的原因，等本人看过再接着做。赶在停下以前自己说完的，照实记说完了，卡一样等着。
@@ -973,11 +977,8 @@ export function createDelivery(database: Database): Delivery {
           const [card] = await transaction
             .update(tasks)
             .set({
-              lastError:
-                cut && error === null
-                  ? // Handed in, it waits for the person as any other does; not yet, it waits to be looked at.
-                    sql`case when ${tasks.status} = 'awaiting_review' then null else ${CARD_CUT_REASON} end`
-                  : error,
+              // Handed in, or waiting on the person, it waits for them as any other does.
+              lastError: cut ? cutOnCardFace(null) : error,
               // The round is over; a later round of the card writes its own.
               activeRunRef: sql`case when ${tasks.activeRunRef} = ${round.runId} then null else ${tasks.activeRunRef} end`,
               updatedAt: new Date(),

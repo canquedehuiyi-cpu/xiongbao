@@ -399,7 +399,7 @@ export function createRoutineRunner(options: {
       let replyText: string;
       let produced: Pick<
         Awaited<ReturnType<TurnRunner>>,
-        "components" | "attachments"
+        "components" | "attachments" | "stopped"
       > = {};
       try {
         const turn = () =>
@@ -540,6 +540,8 @@ export function createRoutineRunner(options: {
             runRef: routineRunId,
             // What the firing drew or handed over, for the person who opens 查收结果 (spec A9).
             deliverableRef: deliverableRefOf(produced),
+            // Stopped by its person half-way: their own doing, so no failed firing, but nothing to review.
+            stopped: produced.stopped,
           })
           .catch((boardError) =>
             console.error(

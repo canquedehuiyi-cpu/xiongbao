@@ -19,6 +19,9 @@ import {
 } from "../src/db/schema";
 import {
   createPostgresProxyRateLimiter,
+  encodeRunStopPayload,
+  parseRunStopPayload,
+  type RunStopSignal,
   startReplicaCoordinator,
 } from "../src/ha/replica-coordinator";
 import { runAsTenant, TenantContextError } from "../src/tenant/context";
@@ -183,8 +186,8 @@ test("跨副本 isRunning、onlyOnIdleThread 准入与跨租户 RLS 隔离", asy
   expect(rejected).toBeInstanceOf(ThreadBusyError);
 });
 
-test("停下一个人的每一轮：整个停用时，别的副本上的也去停；只断开熊宝账号时不代它停，它是凭哪种登录跑的只有它那边知道", async () => {
-  const asked: { tenantId: string; threadId: string }[] = [];
+test("停下一个人的每一轮：别的副本上的也去停，连同为什么停；只断开熊宝账号时，哪些该留由那边自己看", async () => {
+  const asked: RunStopSignal[] = [];
   const runnerB = new PostgresAgentRunner(
     database,
     undefined,
@@ -197,10 +200,26 @@ test("停下一个人的每一轮：整个停用时，别的副本上的也去�
       },
     },
   );
-  expect(await runnerB.stopTenant(tenantA, { keepOwn: true })).toBe(0);
-  expect(asked).toEqual([]);
+  const there = { tenantId: tenantA, threadId: threadLive };
+  expect(await runnerB.stopTenant(tenantA, { keepOwn: true })).toBe(1);
   expect(await runnerB.stopTenant(tenantA)).toBe(1);
-  expect(asked).toEqual([{ tenantId: tenantA, threadId: threadLive }]);
+  expect(asked).toEqual([
+    { ...there, accessLost: "account" },
+    { ...there, accessLost: "all" },
+  ]);
+  for (const signal of [there, ...asked]) {
+    const wire = encodeRunStopPayload("replica-b", signal);
+    expect(wire && parseRunStopPayload(wire)).toEqual({
+      ...signal,
+      origin: "replica-b",
+    });
+  }
+  // 读不懂的原因当作没写，照样停。
+  expect(
+    parseRunStopPayload(
+      JSON.stringify({ v: 1, origin: "b", ...there, accessLost: "?" }),
+    ),
+  ).toEqual({ ...there, origin: "b" });
 });
 
 test("本进程刚结束的轮次，最后一笔写入还在路上时，isRunning 等它落库再答：落库后线程空闲", async () => {
@@ -338,7 +357,7 @@ test("本进程刚结束的轮次，最后一笔写入还在路上时，isRunnin
 });
 
 test("双副本真实 PostgreSQL LISTEN/NOTIFY：跨副本 stop 转发与模型代理令牌吊销广播", async () => {
-  const stopsReceivedOnA: Array<{ tenantId: string; threadId: string }> = [];
+  const stopsReceivedOnA: RunStopSignal[] = [];
   let resolveStopA!: () => void;
   const stopArrivedOnA = new Promise<void>((resolve) => {
     resolveStopA = resolve;
@@ -399,6 +418,21 @@ test("双副本真实 PostgreSQL LISTEN/NOTIFY：跨副本 stop 转发与模型�
       tenantId: tenantA,
       threadId: threadLive,
     });
+
+    // 断开熊宝账号停下的，连同原因一起到。
+    const cut = {
+      tenantId: tenantA,
+      threadId: threadLive,
+      accessLost: "account" as const,
+    };
+    expect(await runnerB.stopTenant(tenantA, { keepOwn: true })).toBe(1);
+    const deadline = Date.now() + 5_000;
+    while (stopsReceivedOnA.length < 2 && Date.now() < deadline)
+      await Bun.sleep(20);
+    expect(stopsReceivedOnA).toEqual([
+      { tenantId: tenantA, threadId: threadLive },
+      cut,
+    ]);
 
     // 2. 副本 A 吊销外部员工短令牌 -> 经 PG NOTIFY 实时传播到副本 B
     const issued = tokensA.issue({

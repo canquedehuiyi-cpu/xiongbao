@@ -297,7 +297,11 @@ export function createWakerAutomationExecutor(
     }
 
     async function closeCard(
-      input: { failed?: boolean; deliverableRef?: unknown } = {},
+      input: {
+        failed?: boolean;
+        stopped?: boolean;
+        deliverableRef?: unknown;
+      } = {},
     ) {
       if (!carded || !board) return;
       try {
@@ -520,7 +524,7 @@ export function createWakerAutomationExecutor(
     // as the routine runner keeps it.
     let produced: Pick<
       Awaited<ReturnType<TurnRunner>>,
-      "components" | "attachments"
+      "components" | "attachments" | "stopped"
     > = {};
     try {
       const { threadId } = channel;
@@ -559,7 +563,10 @@ export function createWakerAutomationExecutor(
     await say(replyText);
     await store.finishFiring(firing.id, "succeeded");
     const deliverableRef = deliverableRefOf(produced);
-    await closeCard(deliverableRef ? { deliverableRef } : {});
+    await closeCard({
+      ...(deliverableRef ? { deliverableRef } : {}),
+      stopped: produced.stopped,
+    });
   }
 
   /*

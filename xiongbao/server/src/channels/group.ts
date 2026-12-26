@@ -20,6 +20,7 @@
  */
 import { createHash } from "node:crypto";
 import type { Message } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, asc, desc, eq, inArray, isNull, min, sql } from "drizzle-orm";
@@ -1895,7 +1896,8 @@ export function createGroupConversations(deps: {
     turn: Pick<GroupTurn, "ownerUserId" | "channelId">,
     agentId: string,
     runId: string,
-    failed: boolean,
+    /** `stopped`: its person stopped it half-way, so there is nothing to review (`TaskProjector.finished`). */
+    ended: boolean | "stopped",
     /**
      * The card this turn is a round of, and what the round said (its reply, or why it failed). A
      * followed card -- one this turn hung on, or the card it opened and followed while it ran -- keeps
@@ -1909,6 +1911,8 @@ export function createGroupConversations(deps: {
     afterDecision = false,
   ): Promise<void> {
     if (!deps.board) return;
+    const stopped = ended === "stopped";
+    const failed = ended !== false;
     const logged = (error: unknown) =>
       console.error(
         JSON.stringify({
@@ -1942,7 +1946,7 @@ export function createGroupConversations(deps: {
       await deps.board.finished({
         tenantId: turn.ownerUserId,
         runRef: runId,
-        failed,
+        ...(stopped ? { stopped } : { failed }),
         ...(deliverableRef ? { deliverableRef } : {}),
         ...(afterDecision ? { keepFailed: true } : {}),
       });
@@ -1955,7 +1959,7 @@ export function createGroupConversations(deps: {
         runId,
         failed,
         ...(failed
-          ? { error: round.said }
+          ? { error: stopped ? RUN_ENDED_EARLY : round.said }
           : { firstSentence: firstSentenceOf(round.said ?? "") }),
       });
     } catch (error) {
@@ -2323,7 +2327,7 @@ export function createGroupConversations(deps: {
           cardTurn,
           agentId,
           runId,
-          false,
+          result.stopped ? "stopped" : false,
           round(result.replyText),
         );
       saved = true;
@@ -2762,7 +2766,7 @@ export function createGroupConversations(deps: {
         onToolCall?: (call: { name: string; args: unknown }) => void;
         /** 恢复后这一轮的思考：接在等待前记下的后面。 */
         onReasoning?: (reasoning: { text: string; ms?: number }) => void;
-      }) => Promise<{ replyText: string }>,
+      }) => Promise<{ replyText: string; stopped?: true }>,
     ): Promise<{ replyText: string }> {
       const row = await deps.store.waitingFor(approvalId);
       if (!row?.agentId) return run();
@@ -2931,7 +2935,7 @@ export function createGroupConversations(deps: {
           { ownerUserId: row.ownerUserId, channelId: row.channelId },
           agentId,
           runIdFor(row.id),
-          false,
+          outcome.stopped ? "stopped" : false,
           undefined,
           true,
         );

@@ -200,6 +200,7 @@ test("a decision and an answer in one conversation are carried on one after the 
 describe("work that names no line is named and put back the first time it is claimed", () => {
   const ran: { by: string; what: string }[] = [];
   const reopened: string[] = [];
+  const closed: { runRef: string; stopped?: boolean }[] = [];
   let inOneConversation = 0;
   let most = 0;
   const work = async (by: string, what: string) => {
@@ -251,7 +252,14 @@ describe("work that names no line is named and put back the first time it is cla
         approvalContinuationRunner: async ({ ownerUserId, threadId }) => {
           expect(tenantFrame()).toBe(ownerUserId);
           await work(ownerUserId, threadId);
-          return { replyText: "" };
+          return threadId.startsWith("stopped-")
+            ? { replyText: "", stopped: true }
+            : { replyText: "" };
+        },
+        board: {
+          finished: async ({ runRef, stopped }) => {
+            closed.push({ runRef, stopped });
+          },
         },
         responsibilityAnswerTurn: () => {
           throw new Error("no responsibility asked these");
@@ -413,6 +421,27 @@ describe("work that names no line is named and put back the first time it is cla
       );
       expect((await row(answer.key))?.finishedAt).not.toBeNull();
     }
+  });
+
+  test("the card a question was asked on hears whether its person stopped the turn their answer started", async () => {
+    const id = await person("stops");
+    closed.length = 0;
+    for (const threadId of [`stopped-${id}`, `whole-${id}`]) {
+      const { question, ...rest } = answerTo(id, threadId);
+      await item("person.response", id, {
+        ...rest,
+        question: { ...question, runId: threadId },
+        threadId,
+      });
+    }
+    for (let pass = 0; pass < 3; pass++) {
+      await due();
+      await passes(one);
+    }
+    expect(closed.map(({ stopped }) => stopped).sort()).toEqual([
+      true,
+      undefined,
+    ]);
   });
 
   test("an answer its person's 熊宝 account was cut on is given back to them, not carried on", async () => {

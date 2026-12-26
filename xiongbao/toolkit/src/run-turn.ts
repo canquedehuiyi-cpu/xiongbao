@@ -183,6 +183,11 @@ export type TurnRunner = (input: {
   components?: DrawnComponent[];
   /** Attachment ids the Bot's own messages carried in this turn. */
   attachments?: string[];
+  /**
+   * Its person stopped the turn before it was finished: `replyText` is as far as it had got. Not a
+   * failure to try again -- they stopped it -- but not work to review either.
+   */
+  stopped?: true;
 }>;
 
 /** A display component the Bot drew in a turn and the server allowed, with the props it drew. */
@@ -1299,7 +1304,7 @@ export function createTurnRunner(options: {
      * model and handed nothing over, so the host hears of none of them.
      */
     if (!answered) return reply;
-    const { attachments } = await answered({
+    const { attachments, stopped: short } = await answered({
       ownerUserId,
       agentId,
       threadId,
@@ -1309,9 +1314,11 @@ export function createTurnRunner(options: {
       ...(observedModel ? { observedModel } : {}),
       added,
     });
-    return attachments && attachments.length > 0
-      ? { ...reply, attachments }
-      : reply;
+    return {
+      ...reply,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      ...(short ? { stopped: true as const } : {}),
+    };
   };
 
   /*

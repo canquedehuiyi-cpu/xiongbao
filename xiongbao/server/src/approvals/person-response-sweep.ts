@@ -158,6 +158,7 @@ export function createPersonResponseTick(deps: {
                 .finished({
                   tenantId,
                   runRef: questionCardRef(payload.question),
+                  stopped: outcome.stopped,
                   onlyUnsettled: true,
                 })
                 .catch((error) =>

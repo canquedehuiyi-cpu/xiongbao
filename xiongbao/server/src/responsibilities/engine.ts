@@ -31,6 +31,8 @@ export type RunResponsibilityTurn = (
   /** What the turn drew and handed over, for the board's 查收 (spec A9). */
   components?: DeliverableComponent[];
   attachments?: string[];
+  /** Its person stopped it before it was finished; see `TurnRunner`. */
+  stopped?: true;
 }>;
 export type ResponsibilityDispatchReport = {
   succeeded: string[];
@@ -308,7 +310,11 @@ export function createResponsibilityEngine(options: {
             );
           }
         }
-        const closeCard = async (failed: boolean, deliverableRef?: unknown) => {
+        const closeCard = async (
+          failed: boolean,
+          deliverableRef?: unknown,
+          stopped?: boolean,
+        ) => {
           if (!carded || !board) return;
           try {
             await board.finished({
@@ -316,6 +322,7 @@ export function createResponsibilityEngine(options: {
               runRef: runId,
               failed,
               deliverableRef,
+              stopped,
             });
           } catch (error) {
             console.error(
@@ -432,7 +439,7 @@ export function createResponsibilityEngine(options: {
           });
           report.succeeded.push(runId);
           // The reply is a thing to look at, not a done deal: the review lane is where it goes.
-          await closeCard(false, deliverableRefOf(result));
+          await closeCard(false, deliverableRefOf(result), result.stopped);
           if (onReply) {
             try {
               await runAsTenant(context.tenantId, () =>

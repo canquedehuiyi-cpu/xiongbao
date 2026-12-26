@@ -2584,6 +2584,27 @@ test("断开之前打开的员工网页认得出来：没断开、重新登录�
   expect(await service.signedOutSince(other.id, before)).toBe(false);
 });
 
+test("凭公司账号的令牌打开的员工网页：没有登录会话也照常给看，断开也不影响，整个人停用了才不给看", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  await asPlatform(() =>
+    database.delete(sessions).where(eq(sessions.userId, user.id)),
+  );
+  const seen = async (byToken?: boolean) =>
+    !(await service.signedOutSince(user.id, new Date(), byToken));
+  expect([await seen(), await seen(true)]).toEqual([false, true]);
+  aigc.accounts.set(id, { userName: "小王", disabled: true });
+  await service.check(id);
+  expect(await seen(true)).toBe(true);
+
+  const only = newAccount();
+  const person = await service.enter(ticketFor(only));
+  aigc.accounts.set(only, { userName: "小李", disabled: true });
+  await service.check(only);
+  expect(await service.signedOutSince(person, new Date(), true)).toBe(true);
+});
+
 test("升级前登的、没记来源的登录：绑定时记成原来的登录，绑好以后安排的照样算本人的；换绑时不补记", async () => {
   const id = newAccount();
   const user = await ready(id);

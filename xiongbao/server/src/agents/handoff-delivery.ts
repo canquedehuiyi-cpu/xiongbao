@@ -27,7 +27,7 @@ import type { AuditInitiator } from "../audit";
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { markModelFree } from "../threads/model-free";
-import { assertSaidAll } from "../threads/stopped-runs";
+import { saidAll } from "../threads/stopped-runs";
 import { suppressRunnerCard } from "../threads/unattended-card";
 import { RUN_ASSERTION_PROP } from "./callback-token";
 import type { HandoffDelivery, HandoffWork } from "./handoff-runner";
@@ -442,6 +442,8 @@ export function createHandoffDelivery(options: {
          */
         let card: string | undefined;
         let answered = false;
+        /** Stopped by its person half-way (`threads/stopped-runs.ts`): it goes back as far as it got. */
+        let stopped = false;
 
         /*
          * THE CONVERSATION GOES ON THE AGENT, NOT IN THE RUN.
@@ -605,11 +607,11 @@ export function createHandoffDelivery(options: {
           // Stopped because its person's access went, it ends like one that answered, with half of it said.
           // An answer carried home is whole already, whatever was cut since.
           if (!spoken)
-            await assertSaidAll({
+            stopped = !(await saidAll({
               runId,
               ownerUserId: work.actorId,
               agentId: work.toBotId,
-            });
+            }));
           answered = true;
           /*
            * The model the hop ran on, on the row its card reads (story H4) — the gate never saw it.
@@ -659,6 +661,7 @@ export function createHandoffDelivery(options: {
                 tenantId: work.actorId,
                 runRef: runId,
                 failed: !answered,
+                stopped,
               })
               .catch(() => {});
           }

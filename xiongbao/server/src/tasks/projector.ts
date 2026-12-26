@@ -116,6 +116,12 @@ export type TaskProjector = {
     runRef: string;
     deliverableRef?: unknown;
     failed?: boolean;
+    /**
+     * Its run was stopped before it had said what it had to (`threads/stopped-runs.ts`): not finished, so
+     * `failed`, with nothing to review. Unlike a run that broke, what it had left with the person is still
+     * open: a card whose approval is undecided keeps waiting on it, and a question it asked parks the card.
+     */
+    stopped?: boolean;
     pipelineRunId?: string;
     onlyUnsettled?: boolean;
     /** A close after a person's decision: a card their denial ended stays failed. */
@@ -636,8 +642,10 @@ export function createTaskProjector(
           .set({
             status: input.failed
               ? "failed"
-              : sql`case when ${waiting} is not null then 'needs_action'::task_status else 'awaiting_review'::task_status end`,
-            deliverableRef: input.deliverableRef ?? null,
+              : sql`case when ${waiting} is not null then 'needs_action'::task_status else ${input.stopped ? "failed" : "awaiting_review"}::task_status end`,
+            deliverableRef: input.stopped
+              ? null
+              : (input.deliverableRef ?? null),
             pendingApprovalId: waiting ?? null,
             updatedAt: new Date(),
           })

@@ -1,4 +1,5 @@
 import {
+  type AnyColumn,
   and,
   desc,
   eq,
@@ -22,6 +23,13 @@ export const ROUND_CUT = "正在做的这一轮停下了，没有做完。";
 const isCut = sql<boolean>`coalesce(${taskEvents.detail}->>'reason' = ${ACCOUNT_CUT}, false)`;
 
 /**
+ * 卡上写断开的原因，叫本人去催：只写在员工手上的。正等着本人的（许可、回答、验收）照旧等他，那里没有「再催」；断开的事在
+ * 卡的经过里有。
+ */
+export const cutOnCardFace = (otherwise: AnyColumn | null) =>
+  sql`case when ${tasks.status} = 'running' then ${CARD_CUT_REASON} else ${otherwise} end`;
+
+/**
  * 绑着的熊宝账号断开时，还在员工手上的在跟的活都记一笔，停在等本人许可的也算：那一轮停下以后，它又回到员工手上。活是凭
  * 哪种登录派的没记，看不出就停：卡和内容都不动，只是检查交付的不再自己开新的一轮催它，到点照样提醒本人
  * （{@link heldSinceCut}）。
@@ -35,7 +43,7 @@ export async function holdCards(
 ): Promise<void> {
   const held = await transaction
     .update(tasks)
-    .set({ lastError: CARD_CUT_REASON })
+    .set({ lastError: cutOnCardFace(tasks.lastError) })
     .where(
       and(
         eq(tasks.tenantId, tenantId),
@@ -94,7 +102,7 @@ export async function holdUnseen(
 
 /**
  * 断开以后，这件活还没人接着做过。断开时正跑着的那一轮被停下，随后收尾不算（它收尾也记这个 `reason`，从最后一笔算起）；
- * 它没被停下、照常跑完了，是原来的登录安排的，这件活也就是，照常检查交付。本人在卡上做了什么，或者又跑完一轮，也照常检查。
+ * 它没被停下、照常跑完了，或者后来自己出错了，是原来的登录安排的，这件活也就是，照常检查交付。本人在卡上做了什么，或者又跑完一轮，也照常检查。
  * 账号恢复或换绑了也一样，不自己接上。
  */
 export async function heldSinceCut(
@@ -127,7 +135,12 @@ export async function heldSinceCut(
             isNotNull(runId),
             or(
               sql`${runId} is distinct from ${cut.detail.round ?? null}::text`,
-              and(eq(taskEvents.kind, "run_ended"), not(isCut)),
+              // 被别的一轮接替的不算：它自己怎么收的尾没人知道。
+              and(
+                inArray(taskEvents.kind, ["run_ended", "run_failed"]),
+                not(isCut),
+                sql`${taskEvents.detail}->>'reason' is distinct from 'superseded'`,
+              ),
             ),
           ),
         ),

@@ -21,6 +21,7 @@ import { runAsTenant } from "../../tenant/context";
 import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
+import { saidItsLast, stoppedOnItsOwn } from "../../threads/stopped-runs";
 import { clearPersonChat } from "../../threads/unattended-card";
 import { runErrorCode } from "../../wire-codes";
 import type { AcpModelAccess } from "../model-proxy/access";
@@ -1034,6 +1035,9 @@ class AcpRun {
   private end(frame: Record<string, unknown>) {
     // Over before its prompt was written (reconciled away): there is nothing to put back.
     this.handle.resolve();
+    // Ended over there before it was done: nobody here stopped it, and it closes like any other run.
+    if (frame.interrupted === true || frame.stopReason === "cancelled")
+      stoppedOnItsOwn(this.input.runId);
     if (frame.interrupted === true) {
       this.finish([
         ...this.note("电脑关机，这件活中断了。"),
@@ -1067,6 +1071,8 @@ class AcpRun {
     }
     // The hand-in is settled before the run ends: the round is still the card's until then.
     this.ending = true;
+    // The employee is done: a stop from here on only cuts the wait for the hand-in.
+    saidItsLast(this.input.runId);
     for (const event of this.translator.close()) this.out(event);
     for (const event of this.trialNote()) this.emit(event);
     const turn = this.deliveryTurn;

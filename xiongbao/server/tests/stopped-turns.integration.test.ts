@@ -16,21 +16,29 @@ import {
   type RunAgentParameters,
   type RunAgentResult,
 } from "@ag-ui/client";
+import { PUT_TO } from "@xiongbao/shared/handoff-markers";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { and, eq, inArray } from "drizzle-orm";
-import { EMPTY } from "rxjs";
+import { EMPTY, type Observable, of } from "rxjs";
 import { createHandoffDelivery } from "../src/agents/handoff-delivery";
 import {
   configureBotLifecycle,
   resetBotLifecycleForTests,
 } from "../src/agents/lifecycle";
+import {
+  createApprovalQuestions,
+  withQuestionParking,
+} from "../src/approvals/questions";
+import { configureTurnArtifacts } from "../src/computer/turn-artifacts";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
+  approvalRequests,
   revokedAccess,
   taskEvents,
   tasks,
   users,
+  workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createPeopleStore } from "../src/people/store";
@@ -49,7 +57,9 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const store = createPeopleStore(database, []);
-const board = createTaskProjector(database);
+const plainBoard = createTaskProjector(database);
+const questions = createApprovalQuestions(database, async () => {}, plainBoard);
+const board = withQuestionParking(plainBoard, questions);
 const made: { id: string; email: string }[] = [];
 beforeAll(() => {
   configureSignIn({ database });
@@ -108,6 +118,8 @@ class HalfSaid extends AbstractAgent {
   silent = false;
   /** 说之前已经把活交了，也被接受了。 */
   handedIn = false;
+  /** 说之前问了本人一个问题，问题已经送到了。 */
+  asked = false;
   readonly said = Promise.withResolvers<void>();
   /** 收尾已经发出去了。 */
   readonly over = Promise.withResolvers<void>();
@@ -130,18 +142,20 @@ class HalfSaid extends AbstractAgent {
         NonNullable<AgentSubscriber["onEvent"]>
       >[0]);
     emit({ type: EventType.RUN_STARTED, threadId, runId });
-    if (this.handedIn) {
+    if (this.handedIn || this.asked) {
       emit({
         type: EventType.TOOL_CALL_START,
         toolCallId,
-        toolCallName: DELIVER_TASK,
+        toolCallName: this.asked ? "ask_person" : DELIVER_TASK,
       });
       emit({ type: EventType.TOOL_CALL_END, toolCallId });
       emit({
         type: EventType.TOOL_CALL_RESULT,
         messageId: `result-${runId}`,
         toolCallId,
-        content: JSON.stringify({ delivered: true }),
+        content: this.asked
+          ? `${PUT_TO}本人。`
+          : JSON.stringify({ delivered: true }),
       });
     }
     if (!this.silent) {
@@ -171,8 +185,33 @@ class HalfSaid extends AbstractAgent {
   override abortRun(): void {
     this.finish();
   }
-  run() {
+  run(_input: RunAgentInput): Observable<BaseEvent> {
     return EMPTY;
+  }
+}
+
+/** 有电脑的员工，一口气说完：经过员工自己的那些中间件，收尾以前还要列这一轮留下的文件。 */
+class SaysAll extends HalfSaid {
+  override runAgent = AbstractAgent.prototype.runAgent;
+  override abortRun = () => {};
+  override run({ threadId, runId }: RunAgentInput): Observable<BaseEvent> {
+    const messageId = `reply-${runId}`;
+    this.said.resolve();
+    return of(
+      { type: EventType.RUN_STARTED, threadId, runId } as BaseEvent,
+      {
+        type: EventType.TEXT_MESSAGE_START,
+        messageId,
+        role: "assistant",
+      } as BaseEvent,
+      {
+        type: EventType.TEXT_MESSAGE_CONTENT,
+        messageId,
+        delta: "都查完了",
+      } as BaseEvent,
+      { type: EventType.TEXT_MESSAGE_END, messageId } as BaseEvent,
+      { type: EventType.RUN_FINISHED, threadId, runId } as BaseEvent,
+    );
   }
 }
 
@@ -231,6 +270,15 @@ async function halfWay(
     intelligence: lock,
     runner: runner as never,
     buildAgentFor: async () => agent,
+    toolsForTurn: async () =>
+      agent instanceof SaysAll
+        ? [
+            {
+              definition: { name: "computer", description: "", parameters: {} },
+              execute: async () => "",
+            },
+          ]
+        : [],
     ...(turnTimeoutMs ? { turnTimeoutMs } : {}),
   });
   const ended = outcome(
@@ -253,7 +301,7 @@ async function halfWay(
 }
 
 /** 转交给另一个员工的一跳，他说了半句。 */
-async function halfWayHop(who: Person): Promise<Started> {
+async function halfWayHop(who: Person, onBoard = false): Promise<Started> {
   const runner = new PostgresAgentRunner(database);
   const agent = new HalfSaid({ agentId: who.agentId });
   const runId = randomUUID();
@@ -270,6 +318,7 @@ async function halfWayHop(who: Person): Promise<Started> {
       release: async () => {},
     },
     runner: runner as never,
+    ...(onBoard ? { board } : {}),
   });
   const ended = outcome(
     runAsTenant(who.id, () =>
@@ -431,6 +480,14 @@ test.each(HOW)(
   20_000,
 );
 
+test("转交出去的一跳，自己开的看板卡，本人点了停止：没做完", async () => {
+  const hop = await halfWayHop(await person("mail"), true);
+  await byHand(hop);
+  expect((await cardOf(hop)).status).toBe("failed");
+  // 已经说的照样带回去，这一跳不会过一会儿又自己重来。
+  expect(await hop.ended).toBe("做完了：我先看看");
+});
+
 test("看板卡，取消", async () => {
   const cancel = new AbortController();
   const turn = await halfWay(await person("mail"), { signal: cancel.signal });
@@ -493,3 +550,174 @@ test.each([
   },
   20_000,
 );
+
+/** 这一轮停下时，它问本人的那句话还等着回答。 */
+async function askedIn({ who, runId, threadId }: Started): Promise<string> {
+  const key = `question-${runId}`;
+  await runAsTenant(who.id, () =>
+    database.insert(workItems).values({
+      kind: "person.question",
+      key,
+      payload: {
+        actorId: who.id,
+        botId: who.agentId,
+        threadId,
+        runId,
+        question: "合并到哪个分支？",
+        mode: "completed_question",
+      },
+    }),
+  );
+  return key;
+}
+const byHand = ({ who, runner, threadId }: Started) =>
+  runAsTenant(who.id, () => runner.stop({ threadId }));
+const waitingOn = async (who: Person, runId: string) => {
+  const [card] = await runAsTenant(who.id, () =>
+    database
+      .select({ status: tasks.status, on: tasks.pendingApprovalId })
+      .from(tasks)
+      .where(eq(tasks.runRef, runId)),
+  );
+  return card;
+};
+/** 等卡变成这样；等不到就答它现在的样子。 */
+async function settledAs(
+  who: Person,
+  runRef: string,
+  want: { status: string; on: string | null },
+) {
+  let card = await waitingOn(who, runRef);
+  for (let tries = 0; tries < 60; tries += 1) {
+    if (card?.status === want.status && card.on === want.on) break;
+    await Bun.sleep(50);
+    card = await waitingOn(who, runRef);
+  }
+  return card;
+}
+
+test("问了本人以后、话没说完就被停下：卡停在等本人回答，答了照常接着做", async () => {
+  const who = await person("mail");
+  const agent = new HalfSaid({ agentId: who.agentId });
+  agent.asked = true;
+  const turn = await halfWay(who, { agent });
+  const key = await askedIn(turn);
+  await byHand(turn);
+  const parked = { status: "needs_action" as const, on: key };
+  expect(await settledAs(who, turn.runId, parked)).toEqual(parked);
+
+  await runAsTenant(who.id, () => questions.respond(who.id, key, "main"));
+  expect(await waitingOn(who, turn.runId)).toEqual({
+    status: "running",
+    on: null,
+  });
+});
+
+test("还在说话时本人就答了，这一轮让位给下一轮：卡不算失败", async () => {
+  const who = await person("mail");
+  const agent = new HalfSaid({ agentId: who.agentId });
+  agent.asked = true;
+  const turn = await halfWay(who, { agent });
+  const key = await askedIn(turn);
+  await runAsTenant(who.id, () => questions.respond(who.id, key, "main"));
+  await byHand(turn);
+  expect((await cardOf(turn)).status).toBe("awaiting_review");
+});
+
+test("在跟的卡，问了本人以后被停下：停在等本人回答，不会被当成没人做", async () => {
+  const who = await person("mail");
+  const taskId = await followed(who);
+  const agent = new HalfSaid({ agentId: who.agentId });
+  agent.asked = true;
+  const turn = await halfWay(who, { agent, taskId });
+  const key = await askedIn(turn);
+  await byHand(turn);
+  await cardOf(turn, taskId);
+  expect(await waitingOn(who, `first-${who.id}`)).toEqual({
+    status: "needs_action",
+    on: key,
+  });
+});
+
+test.each([
+  ["没有在跟的卡", false],
+  ["在跟的卡", true],
+])(
+  "等本人许可时被停下，%s：还等着许可，许可以后照常接着做",
+  async (_, isFollowed) => {
+    const who = await person("mail");
+    const taskId = isFollowed ? await followed(who) : undefined;
+    const turn = await halfWay(who, taskId ? { taskId } : {});
+    const runRef = taskId ? `first-${who.id}` : turn.runId;
+    const approvalId = randomUUID();
+    await runAsTenant(who.id, async () => {
+      await database.insert(approvalRequests).values({
+        id: approvalId,
+        ownerUserId: who.id,
+        runId: turn.runId,
+        toolCallId: approvalId,
+        actionDigest: approvalId,
+        action: {} as never,
+      });
+      await board.needsAction({
+        tenantId: who.id,
+        runRef: turn.runId,
+        approvalId,
+      });
+    });
+    await byHand(turn);
+    await turn.ended;
+    if (taskId) await cardOf(turn, taskId);
+    // 收尾是不等着写的：等它写过了再看。
+    else await Bun.sleep(500);
+    expect(await waitingOn(who, runRef)).toEqual({
+      status: "needs_action",
+      on: approvalId,
+    });
+    await board.resumed({ tenantId: who.id, approvalId, failed: false });
+    expect(await waitingOn(who, runRef)).toEqual({
+      status: "running",
+      on: null,
+    });
+  },
+);
+
+test.each([
+  [
+    "管理员停用",
+    async (turn: Started) => {
+      await suspended(turn);
+      expect(await turn.runner.stopTenant(turn.who.id)).toBe(1);
+    },
+  ],
+  ["本人点了停止", byHand],
+])("话已经说完，正在列这一轮留下的文件，%s：照实记做完", async (_, stop) => {
+  const listing = Promise.withResolvers<void>();
+  const listed = Promise.withResolvers<void>();
+  const seat = { key: { kind: "bot", id: "seat" } } as never;
+  configureTurnArtifacts({
+    gateway: {
+      markTurn: async () => undefined as never,
+      turnChanges: async () => {
+        listing.resolve();
+        await listed.promise;
+        return null as never;
+      },
+    },
+    seatOf: async () => seat,
+  });
+  try {
+    const who = await person("mail");
+    const turn = await halfWay(who, {
+      agent: new SaysAll({ agentId: who.agentId }),
+    });
+    await listing.promise;
+    await stop(turn);
+    listed.resolve();
+    expect(await turn.ended).toBe("做完了：都查完了");
+    expect((await cardOf(turn)).status).toBe("awaiting_review");
+  } finally {
+    listed.resolve();
+    configureTurnArtifacts(undefined);
+  }
+});
