@@ -23,6 +23,7 @@ import {
   keepInvitation,
   keptInvitation,
 } from "@/lib/auth/invitation";
+import { authKeys } from "@/lib/auth/queries";
 import { signInRefusal } from "@/lib/auth/sign-in-refusal";
 import { tryClient } from "@/lib/client";
 import { queryClient } from "@/query-client";
@@ -162,6 +163,18 @@ function open(
     at: () => router.state.location.href,
   };
 }
+
+/**
+ * 「我是谁」读完了。不等整页读完：这一页还有七八样没写答复的，各自 404 以后隔 1 秒再读一次，
+ * 正好是 `waitFor` 等的上限，机器慢一点就等不到。
+ */
+const signedInRead = () =>
+  waitFor(() => {
+    expect(queryClient.getQueryState(authKeys.currentUser())?.status).toBe(
+      "success",
+    );
+    expect(queryClient.isFetching({ queryKey: authKeys.all })).toBe(0);
+  });
 
 const signedOut = (
   capabilities: object = {},
@@ -601,7 +614,7 @@ describe("协议和隐私政策", () => {
         Response.json(CONSENT_REFUSAL, { status: 403 }),
     });
     await waitFor(() => expect(view.at()).toStartWith("/settings"));
-    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    await signedInRead();
     due = true;
     // 自己看答复、不抛错的那种请求也算，内容照样留给它读。
     const refused = await tryClient("/api/writes/refused", { method: "POST" });
@@ -619,7 +632,7 @@ describe("协议和隐私政策", () => {
         Response.json(CONSENT_REFUSAL, { status: 403 }),
     });
     await waitFor(() => expect(view.at()).toStartWith("/settings"));
-    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    await signedInRead();
     due = true;
     await expect(
       uploadToChannel("c1", "group")(new File(["x"], "a.txt")),
@@ -635,7 +648,7 @@ describe("协议和隐私政策", () => {
         Response.json({ error: "没有权限" }, { status: 403 }),
     });
     await waitFor(() => expect(view.at()).toStartWith("/settings"));
-    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    await signedInRead();
     const asked = () =>
       view.calls.filter((call) => call.at === "GET /api/me").length;
     const before = asked();
