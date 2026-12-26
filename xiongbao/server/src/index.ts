@@ -140,6 +140,7 @@ import {
 import { waitForReplyInTranscript } from "./approvals/reply-in-transcript";
 import {
   createApprovalResumeTick,
+  GROUP_WAITING_ENDED,
   RESUME_WORKERS,
   WAITING_ACCESS_REVOKED,
 } from "./approvals/resume-sweep";
@@ -504,6 +505,7 @@ import {
   modelOf,
 } from "./models/runtime-resolver";
 import { databaseTokenCallSink } from "./models/token-metering";
+import { createSignInTurns } from "./passwords/carry-on";
 import {
   createSignInNotifier,
   createSignInResumer,
@@ -771,7 +773,7 @@ import {
   isTenantFramed,
   runAsTenant,
 } from "./tenant/context";
-import { withWorkSignIn } from "./tenant/sign-in-frame";
+import { stoppedInQueue, withWorkSignIn } from "./tenant/sign-in-frame";
 import {
   createPackageStatusReader,
   deploymentNameOf,
@@ -794,11 +796,7 @@ import {
   createLocalThreadReader,
   type ThreadPlatform,
 } from "./threads/local-platform";
-import {
-  type HoldConversation,
-  oneAtATime,
-  type WaitHere,
-} from "./threads/one-at-a-time";
+import { type HoldConversation, oneAtATime } from "./threads/one-at-a-time";
 import {
   PostgresAgentRunner,
   whenRunPersisted,
@@ -877,6 +875,7 @@ import {
   markedAtCut,
   ownAlsoEnds,
   pauseAccountWork,
+  QUEUED_CUT_REASON,
 } from "./xiongbao-account/sign-in";
 import {
   ACCOUNT_NOTICE_ROUTE,
@@ -2260,14 +2259,12 @@ await startupLifecycle.run(async (startup) => {
       messageId: string;
       waitKey: string;
     },
-    /** How it waits for its conversation when it has no queue to go back to. */
-    wait?: WaitHere,
+    hold: HoldConversation = holdConversation,
   ) =>
     groupConversations.continueWaiting(input.waitKey, (hooks) =>
       oneAtATime(
-        holdConversation,
+        hold,
         continuationRunner,
-        wait,
       )({
         ...(hooks?.onCustom ? { onCustom: hooks.onCustom } : {}),
         ...(hooks?.onToolCall ? { onToolCall: hooks.onToolCall } : {}),
@@ -2306,9 +2303,36 @@ await startupLifecycle.run(async (startup) => {
       { id: messageId },
     );
   };
+  const passwordStore = createPasswordStore(database);
+  const signInTurns = createSignInTurns({
+    queue: createWorkQueue(database),
+    owner: workOwner("sign-in-turn"),
+    request: passwordStore.request,
+    hold: (turn) => holdConversation(turn),
+    refused: async ({ id, ownerUserId }, arranged) => {
+      const reason = (await accessLost(database, ownerUserId))
+        ? WAITING_ACCESS_REVOKED
+        : (await stoppedInQueue(ownerUserId)) ||
+            (await signInOf(ownerUserId, arranged)).cut
+          ? QUEUED_CUT_REASON
+          : undefined;
+      // Everybody in a group reads its row, and why is not theirs to know.
+      if (reason) await groupConversations.endWaiting(id, GROUP_WAITING_ENDED);
+      return reason;
+    },
+    resume: (request, hold, failed) =>
+      createSignInResumer({
+        database,
+        resumeResponsibility: (owner, runId, result) =>
+          responsibilityStore.resumeWaiting(owner, runId, result),
+        continueTurn: (input) => continueWaitingTurn("sign-in", input, hold),
+        recordReply: recordWaitReply,
+        failedUnheard: failed,
+      })(request),
+  });
   const signInService = computerGateway
     ? createSignInService({
-        store: createPasswordStore(database),
+        store: passwordStore,
         gateway: computerGateway,
         // The admin switch, read at call time; installed further down, and absent in scripts.
         passwordManagerEnabled: async (ownerUserId) =>
@@ -2323,45 +2347,7 @@ await startupLifecycle.run(async (startup) => {
           appUrl: config.appUrl,
           notify: (scope, input) => deliveryNotifications(scope, input),
         }),
-        /*
-         * Carried on by the request that answered it. When the turn has to wait for its conversation the
-         * request is answered then, and the turn goes on by itself.
-         */
-        onResolved: (request) =>
-          new Promise<void>((answered, failed) => {
-            let waits = false;
-            createSignInResumer({
-              database,
-              resumeResponsibility: (owner, runId, result) =>
-                responsibilityStore.resumeWaiting(owner, runId, result),
-              continueTurn: (input) =>
-                continueWaitingTurn("sign-in", input, {
-                  onWaiting: () => {
-                    waits = true;
-                    answered();
-                  },
-                  stillWanted: async () => {
-                    if (await isAccessRevoked(database, input.ownerUserId))
-                      throw new Error(WAITING_ACCESS_REVOKED);
-                  },
-                }),
-              recordReply: recordWaitReply,
-              // The request was answered when the turn began to wait: the conversation hears of it instead.
-              failedUnheard: (error) =>
-                waits
-                  ? `你处理完登录以后，这件事没能接着做：${error instanceof Error ? error.message : String(error)}`
-                  : undefined,
-            })(request).then(answered, (error: unknown) => {
-              if (!waits) return failed(error);
-              console.error(
-                JSON.stringify({
-                  type: "sign-in-resume-failed",
-                  request: request.id,
-                  error: error instanceof Error ? error.message : String(error),
-                }),
-              );
-            });
-          }),
+        onResolved: signInTurns.answered,
       })
     : undefined;
 
@@ -4680,12 +4666,40 @@ await startupLifecycle.run(async (startup) => {
     },
     (resource) => resource.stop(),
   );
+  startup.acquireSync(
+    () =>
+      repeatAfterEach(async () => {
+        try {
+          // The turns run on their own; the tick has only started the ones whose conversation is free.
+          await signInTurns.tick();
+        } catch (error) {
+          console.error(
+            JSON.stringify({
+              type: "sign-in-turn-sweep-error",
+              error: error instanceof Error ? error.message : String(error),
+              timestamp: new Date().toISOString(),
+            }),
+          );
+        }
+      }, 2_000),
+    (resource) => resource.stop(),
+  );
+  startup.acquireSync(
+    () =>
+      repeatAfterEach(
+        async () => {
+          await signInTurns.purge().catch(() => 0);
+        },
+        60 * 60 * 1_000,
+      ),
+    (resource) => resource.stop(),
+  );
   /*
    * A turn that asks a person at the computer (take the browser, type a value into a field, sign in)
    * waits for them in the tool, up to ten minutes, on every path that runs the computer on the server
    * (期九·三). One that outlasts that stops as 「需要你」; its wait is on record, and this sweep carries
    * the turn on once the person has handed control back, entered the value, or cancelled. A sign-in's
-   * own request carries its turn on when it is answered (`createSignInResumer`); this is the same
+   * own request carries its turn on when it is answered (`passwords/carry-on.ts`); this is the same
    * continuation for the other two, and for a group's turn it goes through the group.
    */
   if (computerGateway) {

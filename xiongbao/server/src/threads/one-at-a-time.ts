@@ -57,36 +57,42 @@ export function waitingFrom(payload: Record<string, unknown>): number {
   return since > 0 && Date.now() - asked < ASKED_LATELY_MS ? since : Date.now();
 }
 
-/**
- * Put work back on its queue to wait for its conversation. Nothing of it ran, so the hand-out was no
- * attempt. Tried a few times: what is handed out once would be lost to a single dropped connection.
- * False when it is not this caller's any more: called off, or its lease lost.
- */
-export async function backToWaiting(
-  queue: Pick<WorkQueue, "release">,
-  item: { kind: string; key: string; owner: string },
-  waits: { since: number; delayMs?: number; payload?: Record<string, unknown> },
-): Promise<boolean> {
+/** A write to the queue without which the work is lost: tried a few times, for a dropped connection. */
+export async function surelyWritten<T>(write: () => Promise<T>): Promise<T> {
   for (let tries = 0; ; tries += 1) {
     try {
-      return await queue.release({
-        kind: item.kind,
-        key: item.key,
-        owner: item.owner,
-        delayMs: waits.delayMs ?? ASK_AGAIN_MS,
-        reason: "the conversation is in use",
-        uncounted: true,
-        payload: {
-          ...waits.payload,
-          waitingSince: waits.since,
-          askedAt: Date.now(),
-        },
-      });
+      return await write();
     } catch (error) {
       if (tries >= 4) throw error;
       await Bun.sleep(250 * 2 ** tries);
     }
   }
+}
+
+/**
+ * Put work back on its queue to wait for its conversation. Nothing of it ran, so the hand-out was no
+ * attempt. False when it is not this caller's any more: called off, or its lease lost.
+ */
+export function backToWaiting(
+  queue: Pick<WorkQueue, "release">,
+  item: { kind: string; key: string; owner: string },
+  waits: { since: number; delayMs?: number; payload?: Record<string, unknown> },
+): Promise<boolean> {
+  return surelyWritten(() =>
+    queue.release({
+      kind: item.kind,
+      key: item.key,
+      owner: item.owner,
+      delayMs: waits.delayMs ?? ASK_AGAIN_MS,
+      reason: "the conversation is in use",
+      uncounted: true,
+      payload: {
+        ...waits.payload,
+        waitingSince: waits.since,
+        askedAt: Date.now(),
+      },
+    }),
+  );
 }
 
 /** What the person reads on work that was called off because its conversation never came free. */
@@ -165,8 +171,6 @@ export function askAgainIn(tries: number): number {
 export type WaitHere = {
   /** Asked before every try but the first: throws when the work is not to be done any more. */
   stillWanted: () => Promise<void>;
-  /** Told once, when it first has to wait. */
-  onWaiting?: () => void;
   waitMs?: number;
   everyMs?: number;
 };
@@ -209,7 +213,6 @@ export function oneAtATime<
         // Not busy any more to whoever asked: it is over.
         if (Date.now() >= until) throw new Error(NEVER_FREE_REASON);
       }
-      if (tries === 0) wait.onWaiting?.();
       await Bun.sleep(wait.everyMs ?? askAgainIn(tries));
       await wait.stillWanted();
     }

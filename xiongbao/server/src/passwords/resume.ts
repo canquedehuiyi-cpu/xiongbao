@@ -69,16 +69,13 @@ export function createWaitResumer(deps: {
 }) {
   return async (answer: WaitAnswer) => {
     const [waitingRun] = await deps.database
-      .select({ id: responsibilityRuns.id })
+      .select({ id: responsibilityRuns.id, status: responsibilityRuns.status })
       .from(responsibilityRuns)
-      .where(
-        and(
-          eq(responsibilityRuns.status, "waiting"),
-          sql`${responsibilityRuns.waiting}->>${answer.key} = ${answer.id}`,
-        ),
-      )
+      .where(sql`${responsibilityRuns.waiting}->>${answer.key} = ${answer.id}`)
       .limit(1);
     if (waitingRun) {
+      // Not waiting any more: it has the answer already, or was called off. The goal's own run goes on.
+      if (waitingRun.status !== "waiting") return;
       await deps.resumeResponsibility(
         answer.ownerUserId,
         waitingRun.id,
@@ -107,6 +104,22 @@ export function createWaitResumer(deps: {
         if (!gaveUp) throw error;
       }
     }
+    // A routine firing that was waiting on this is finished now, as after an approval. Before anything is
+    // written into the conversation, which may be gone: the firing would ask for the person for ever.
+    await deps.database
+      .update(routineRuns)
+      .set({
+        status: gaveUp ? "failed" : "succeeded",
+        finishedAt: new Date(),
+        error: gaveUp ?? null,
+        waiting: null,
+      })
+      .where(
+        and(
+          eq(routineRuns.status, "waiting"),
+          sql`${routineRuns.waiting}->>${answer.key} = ${answer.id}`,
+        ),
+      );
     const channelId = await channelFor(
       deps.database,
       answer.ownerUserId,
@@ -137,21 +150,6 @@ export function createWaitResumer(deps: {
         text: gaveUp,
         messageId: `${messageId}:failed`,
       });
-    // A routine firing that was waiting on this is finished now, as after an approval.
-    await deps.database
-      .update(routineRuns)
-      .set({
-        status: gaveUp ? "failed" : "succeeded",
-        finishedAt: new Date(),
-        error: gaveUp ?? null,
-        waiting: null,
-      })
-      .where(
-        and(
-          eq(routineRuns.status, "waiting"),
-          sql`${routineRuns.waiting}->>${answer.key} = ${answer.id}`,
-        ),
-      );
   };
 }
 
