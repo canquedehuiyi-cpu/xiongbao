@@ -749,12 +749,6 @@ async function deployment(
   const stopTenant = ({ keepOwn = true } = {}) =>
     runner.stopTenant(hirer.id, { keepOwn });
 
-  /** The person takes the computer away on the settings page (index.ts `deviceStore`). */
-  const remove = () =>
-    createDeviceStore(database, {
-      onRemoved: (where) => channel.letGo(where),
-    }).remove(hirer.id, device.id);
-
   const closeCard = (tenantId: string, runRef: string) =>
     projector.finished({
       tenantId,
@@ -762,6 +756,21 @@ async function deployment(
       failed: true,
       onlyUnsettled: true,
     });
+
+  const tellDropped = createDroppedTurnNotices({
+    database,
+    closeCard,
+    tell: async () => true,
+  });
+  /** The person takes the computer away on the settings page (index.ts `deviceStore`). */
+  const remove = () =>
+    createDeviceStore(database, {
+      onRemoved: async (where) => {
+        const gone = channel.letGo(where);
+        await tellDropped(where.tenantId);
+        await gone;
+      },
+    }).remove(hirer.id, device.id);
 
   return {
     target,

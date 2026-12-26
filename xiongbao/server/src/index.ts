@@ -1028,7 +1028,7 @@ await startupLifecycle.run(async (startup) => {
   const deviceStore = createDeviceStore(database, {
     onRevoked: (target) => {
       deviceChannel.revoke(target);
-      // What waited for a removed computer was given up: its conversation hears of it now, not never.
+      // What waited for it was given up: its conversation hears of it now, not never.
       tellGivenUp([target]);
     },
     onGivenUp: (computers) => tellGivenUp(computers),
@@ -1036,7 +1036,12 @@ await startupLifecycle.run(async (startup) => {
     onMoved: (agentIds, target) => {
       for (const agentId of agentIds) deviceSelector.use(agentId, target);
     },
-    onRemoved: (target) => deviceChannel.letGo(target),
+    onRemoved: async (target) => {
+      const gone = deviceChannel.letGo(target);
+      // As above, and without waiting for what it is doing to end.
+      tellGivenUp([target]);
+      await gone;
+    },
   });
 
   /*

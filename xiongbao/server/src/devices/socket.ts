@@ -234,11 +234,12 @@ export async function runnerMessage(
   if (!current) {
     const { connection, runner } = ws.data;
     const { tenantId, deviceId } = runner;
-    await channel.turnAway(
+    const closed = await channel.turnAway(
       { tenantId, deviceId },
       connection,
       current === false ? false : undefined,
     );
+    if (closed) return;
     if (connection) channel.detach(connection);
     ws.close?.(1008, "Device access was revoked.");
     return;

@@ -401,6 +401,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/xiongbao-account/service.ts": { "actAs(": 2, "asPlatform(": 9 },
   // 管理员按编号邀请熊宝账号前，问这个编号是不是已经是成员：只读对应的用户 id，答的只有「已是成员」或「已停用」。
   "src/xiongbao-account/invitee.ts": { "asPlatform(": 1 },
+  // 目录解掉一个人的熊宝账号（`directory-eviction.ts`）的那一笔里：先以本人停下他安排的事，再以 platform 记下断开的时刻。
+  "src/xiongbao-account/unbound.ts": { "actAs(": 2 },
   // 会话和登录用的一次性码是部署的身份表，没有 tenant；认会话时还没有人的帧。只按会话 id、一次性码或用户 id
   // 查登录方式和有没有绑熊宝账号，不读任何人的内容。轮到一项排队的活时还多查一次：它是不是断开前就排着的，只取这一笔。
   "src/xiongbao-account/desktop-sign-in.ts": { "asPlatform(": 2 },

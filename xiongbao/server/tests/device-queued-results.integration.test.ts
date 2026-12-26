@@ -473,9 +473,11 @@ test("a removed computer never carries out what waited for it, and the conversat
   const { channel, results } = deployment();
   const announced: Promise<number>[] = [];
   const store = createDeviceStore(database, {
-    onRevoked: (revoked) => {
-      channel.revoke(revoked);
-      announced.push(results.announce(revoked));
+    onRevoked: (revoked) => channel.revoke(revoked),
+    onRemoved: async (removed) => {
+      const gone = channel.letGo(removed);
+      announced.push(results.announce(removed));
+      await gone;
     },
   });
   const pair = async () => {

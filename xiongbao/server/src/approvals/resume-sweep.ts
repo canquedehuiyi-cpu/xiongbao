@@ -436,6 +436,7 @@ export function createApprovalResumeTick(deps: {
             ): Promise<void> => {
               const crew = await crewParkedOn(approvalId);
               if (!crew) return;
+              const { tenantId, runId } = crew;
               const waited =
                 "stoppedAt" in said
                   ? stepAtComputer(said.stoppedAt, Boolean(crew.flowId))
@@ -444,7 +445,6 @@ export function createApprovalResumeTick(deps: {
               if (waited && !waited.fails) return;
               const answer =
                 "stoppedAt" in said ? { error: NOBODY_CAME } : said;
-              const { tenantId, runId } = crew;
               const resumed = await runAsTenant(tenantId, () =>
                 crew.pipeline.resume({
                   tenantId,

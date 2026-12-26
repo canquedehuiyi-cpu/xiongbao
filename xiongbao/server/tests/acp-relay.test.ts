@@ -698,9 +698,7 @@ describe("runner socket and acp frames", () => {
       };
       await runnerMessage(
         ws,
-        { ...store, isCurrent } as unknown as Parameters<
-          typeof runnerMessage
-        >[1],
+        { ...store, isCurrent },
         channel,
         JSON.stringify({ type: "heartbeat" }),
       );
