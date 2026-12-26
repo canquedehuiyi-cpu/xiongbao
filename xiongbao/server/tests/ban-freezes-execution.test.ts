@@ -36,7 +36,11 @@ import { createDeliveryStore } from "../src/delivery/store";
 import { createDeviceStore } from "../src/devices/store";
 import { retireOwnedAccounts } from "../src/identity/retire";
 import { createPeopleStore } from "../src/people/store";
-import { restoreTenant, suspendTenant } from "../src/platform/store";
+import {
+  ACCOUNT_REVOKER,
+  restoreTenant,
+  suspendTenant,
+} from "../src/platform/store";
 import {
   isAccessRevoked,
   LONGEST_PASS_MS,
@@ -259,6 +263,34 @@ test("a pairing code from before a suspension pairs nothing during it nor after 
   expect(await pair(code)).toBeNull();
   const fresh = await devices.mintPairCode(tenant, tenant);
   expect(await pair(fresh.code)).not.toBeNull();
+});
+
+test("a 熊宝 account disabled and enabled again is a suspension: the computer comes back, what was handed out before does not", async () => {
+  await seed();
+  const pair = (code: string) =>
+    devices.redeemPairCode({
+      code,
+      deviceId: `later-${suite}`,
+      name: "Somebody's laptop",
+      platform: null,
+    });
+  const account = { id: ACCOUNT_REVOKER };
+  const { code } = await devices.mintPairCode(tenant, tenant);
+  await suspendTenant(database, tenant, account);
+  expect(await devices.deviceForToken(token)).toBeNull();
+  await restoreTenant(database, tenant, ACCOUNT_REVOKER);
+  expect((await devices.deviceForToken(token))?.deviceId).toBe(`dev-${suite}`);
+  expect(await pair(code)).toBeNull();
+
+  // An administrator who suspends them meanwhile keeps them out: the account coming back opens nothing.
+  const kept = await devices.mintPairCode(tenant, tenant);
+  await suspendTenant(database, tenant, account);
+  await suspendTenant(database, tenant, { id: "op", email: "op@acme.test" });
+  await restoreTenant(database, tenant, ACCOUNT_REVOKER);
+  expect(await isAccessRevoked(database, tenant)).toBe(true);
+  expect(await devices.deviceForToken(token)).toBeNull();
+  await restoreTenant(database, tenant);
+  expect(await pair(kept.code)).toBeNull();
 });
 
 test("a chat account's linking code from before a suspension links nothing after it", async () => {
