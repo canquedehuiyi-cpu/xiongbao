@@ -5,7 +5,8 @@
 #   isolation-windows.ps1 -Package TRIAL.zip -Formal SETUP.exe -Evidence FILE [-Shots DIR]
 #
 # The installed app is the published installer, paired with a stand-in server, with a folder, its web view's
-# profile and its start-at-login entry. Windows' own auditing then says of every program the trial starts
+# profile and its start-at-login entry. Both apps run with an ordinary program's rights, not this script's
+# (ordinary.cs says why). Windows' own auditing then says of every program the trial starts
 # which files and registry keys of the installed app it opened, and where it connected to; a program that
 # does open them has to show up first, or an empty list would prove nothing. Next to that, everything the
 # installed app and the account keep is compared before and after.
@@ -302,7 +303,7 @@ function Get-WebViews([string]$Folder) {
 
 function Start-Formal {
     $since = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    Start-Process -FilePath $exe | Out-Null
+    $null = [Ordinary]::Open($exe, @{})
     $link = Wait-Until 90 { Get-Seen | Where-Object { $_.at -gt $since -and $_.up } | Select-Object -Last 1 }
     if (-not $link) { throw 'The installed 0.2.28 did not come online within 90 s.' }
     $link
@@ -313,16 +314,15 @@ function Stop-Formal {
 }
 # With what a computer could have set that would lead it astray, and the port its buttons are pressed through.
 function Start-Trial {
-    $process = Start-Process -FilePath $trial -PassThru -RedirectStandardError (Join-Path $stderr "trial-$($trials.Count).txt") -Environment @{
-        HTTP_PROXY                           = $trap
-        HTTPS_PROXY                          = $trap
-        ALL_PROXY                            = $trap
-        XIONGBAO_RUNNER_DATA_DIR             = Join-Path $data 'runner'
-        XIONGBAO_SERVER_URL                  = $trap
-        WEBVIEW2_USER_DATA_FOLDER            = $local
-        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$cdp"
-    }
-    $null = $process.Handle
+    $process = [Ordinary]::Open($trial, @{
+            HTTP_PROXY                            = $trap
+            HTTPS_PROXY                           = $trap
+            ALL_PROXY                             = $trap
+            XIONGBAO_RUNNER_DATA_DIR              = Join-Path $data 'runner'
+            XIONGBAO_SERVER_URL                   = $trap
+            WEBVIEW2_USER_DATA_FOLDER             = $local
+            WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$cdp"
+        })
     $trials.Add($process.Id)
     $process
 }
@@ -342,8 +342,7 @@ function Stop-Trial {
 }
 function Assert-Opens-Once([string]$File, [string]$Name, [string]$Line) {
     $before = Get-Ids $Name
-    $second = if ($Name -ceq 'xiongbao-trial') { Start-Trial } else { Start-Process -FilePath $File -PassThru }
-    $null = $second.Handle
+    $second = if ($Name -ceq 'xiongbao-trial') { Start-Trial } else { [Ordinary]::Open($File, @{}) }
     $ended = $second.WaitForExit(20000)
     Assert-That ($ended -and -not (Compare-Object $before (Get-Ids $Name))) $Line (Get-Ids $Name)
 }
@@ -353,7 +352,6 @@ function Show-Trial {
     Get-Process -Name 'xiongbao*' -ErrorAction SilentlyContinue | Format-List Id, Name, StartTime, Path, Responding, MainWindowTitle | Out-String | Write-Host
     Get-CimInstance Win32_Process | Where-Object Name -match '^(xiongbao|msedgewebview2)' | ForEach-Object { "$($_.ProcessId) of $($_.ParentProcessId): $($_.CommandLine)" } | Write-Host
     Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object LocalPort -in $cdp, 3775, $trapPort, $formalPort | Format-Table LocalAddress, LocalPort, OwningProcess | Out-String | Write-Host
-    Get-ChildItem -LiteralPath $stderr -File | Where-Object Length | ForEach-Object { $_.Name; Get-Content -LiteralPath $_.FullName -Tail 40 -Encoding utf8 } | Write-Host
     if ($folder -and (Test-Path -LiteralPath $folder)) {
         Get-ChildItem -LiteralPath $folder -Recurse -Depth 3 -Force | Select-Object -First 80 | ForEach-Object { "$($_.Length) $($_.FullName)" } | Write-Host
         $log = Join-Path $folder 'data\logs\runner.log'
@@ -368,8 +366,7 @@ function Show-Trial {
     }
 }
 
-$stderr = Join-Path ([IO.Path]::GetTempPath()) "trial-stderr-$PID"
-New-Item -ItemType Directory -Path $stderr -Force | Out-Null
+Add-Type -Path (Join-Path $PSScriptRoot 'ordinary.cs')
 $started = [Collections.Generic.List[object]]::new()
 $trials = [Collections.Generic.List[int]]::new()
 $running = [Collections.Generic.HashSet[int]]::new()
@@ -459,6 +456,10 @@ try {
     $formalIds = Get-FormalIds
     $trialIds = Get-TrialIds
     if ($formalIds.Count -ne 2 -or $trialIds.Count -ne 2) { throw "Expected one app and one runner of each: $formalIds / $trialIds" }
+    # A web view's helpers (`--type=`) are held to less than that.
+    $views = @(Get-WebViews $folder | Where-Object CommandLine -notmatch ' --type=' | ForEach-Object { [int]$_.ProcessId })
+    $raised = @($formalIds + $trialIds + $views | Where-Object { -not [Ordinary]::Has($_) })
+    Assert-That ($views -and -not $raised) '两个客户端、它们的 runner 和试用版的网页组件都以普通权限运行，和双击打开一样，不是管理员权限' "$views / $raised"
     Assert-That ((Get-Trial).connected -and $link.token -ceq 'formal-token') '两个同时在线：正式版连着它的服务，试用版连着本机试用服务' (Get-Trial)
     Assert-Opens-Once $exe 'xiongbao-device' '再双击一次正式版：打开的还是正式版，不会开出第二个'
     Assert-Opens-Once $trial 'xiongbao-trial' '再双击一次试用版：打开的还是试用版，不会开出第二个'
@@ -560,8 +561,7 @@ try {
     $alone = Join-Path ([IO.Path]::GetTempPath()) 'trial-alone'
     New-Item -ItemType Directory -Path $alone | Out-Null
     Copy-Item -LiteralPath $trial -Destination $alone
-    $process = Start-Process -FilePath (Join-Path $alone 'xiongbao-trial.exe') -PassThru
-    $null = $process.Handle
+    $process = [Ordinary]::Open((Join-Path $alone 'xiongbao-trial.exe'), @{})
     $title = Wait-Until 20 { $process.Refresh(); $process.MainWindowTitle }
     $null = $process.CloseMainWindow()
     if (-not $process.WaitForExit(10000)) { Stop-Process -Id $process.Id -Force }
