@@ -9,10 +9,12 @@ import type { PublishedLegal } from "./materials";
  *
  * Asked twice. A password sign-up names the version it agrees to and is refused without it, before
  * any account exists. Everybody else (an account from before the texts were published, a sign-in through a
- * provider, a new version) is asked by the app at their next visit. That second one stops the screens and not
- * the API: refusing requests would also stop work already under way, because a text changed overnight.
+ * provider, a new version) is asked by the app at their next visit, and until they agree nothing paid
+ * and no task starts for them, whichever way it is asked for (`gate.ts`).
  */
 export type LegalConsent = {
+  /** The version in force. */
+  version: string;
   /** Why this sign-up cannot go on, or undefined when it names the version in force. */
   refusalOf(version: unknown): string | undefined;
   /** Whether this person still has to agree to the version in force. */
@@ -30,6 +32,8 @@ export function createLegalConsent(
   published: Pick<PublishedLegal, "version" | "contentDigest">,
 ): LegalConsent {
   return {
+    version: published.version,
+
     refusalOf(version) {
       if (typeof version !== "string" || !version)
         return CONSENT_REQUIRED_MESSAGE;

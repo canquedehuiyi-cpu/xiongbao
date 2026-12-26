@@ -46,6 +46,7 @@ import {
 import type { ComputerProvider } from "../computer/provider";
 import type { Database } from "../db/client";
 import { agentProfiles, agents, mcpServers } from "../db/schema";
+import { consentDue } from "../legal/gate";
 import { boundModelName } from "../models/runtime-resolver";
 import { alwaysOnHere } from "../plugins/personal-defaults";
 import type { ProactiveAdmin } from "../proactive/contracts";
@@ -1589,11 +1590,14 @@ export const proactiveAdmin: ProactiveAdmin = {
     const controls = installed;
     if (!controls) return DEFAULT_CAPABILITIES.proactive;
     // A person whose access is gone has nobody to check in with. Asked here so that check-ins, pings and
-    // heartbeats all stop before they claim a card, not only when their turn is refused.
+    // heartbeats all stop before they claim a card, not only when their turn is refused. The same while
+    // they have not agreed to the published terms.
     return isAccessRevoked(controls.deps.database, ownerUserId)
       .then(
-        (revoked) =>
-          !revoked && controls.capabilityFor(ownerUserId, "proactive"),
+        async (revoked) =>
+          !revoked &&
+          !(await consentDue(ownerUserId)) &&
+          controls.capabilityFor(ownerUserId, "proactive"),
       )
       .catch((error: unknown) => {
         console.warn(

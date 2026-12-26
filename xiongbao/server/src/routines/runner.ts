@@ -24,7 +24,7 @@
 
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
-import { BOT_PAUSED_REASON, isBotPaused } from "../agents/lifecycle";
+import { botPauseReason } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { ChannelStore } from "../channels/routes";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
@@ -279,8 +279,9 @@ export function createRoutineRunner(options: {
     }
 
     // A paused Bot's firing is skipped, not failed, so a long pause never trips the fatigue rule.
-    if (await isBotPaused(ownerUserId, agentId)) {
-      await routineStore.finishRun(routineRunId, "skipped", BOT_PAUSED_REASON);
+    const paused = await botPauseReason(ownerUserId, agentId);
+    if (paused) {
+      await routineStore.finishRun(routineRunId, "skipped", paused);
       return;
     }
     /*

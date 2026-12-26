@@ -1,7 +1,7 @@
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { isThreadBusy } from "@xiongbao/toolkit/lease";
 import { askedForAToolBefore } from "@xiongbao/toolkit/run-turn";
-import { BOT_PAUSED_REASON, isBotPaused } from "../agents/lifecycle";
+import { botPauseReason } from "../agents/lifecycle";
 import { worthTryingAgain } from "../provider-error";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import {
@@ -206,10 +206,14 @@ export function createResponsibilityEngine(options: {
           continue;
         }
         // A paused Bot's run is skipped, not failed. See agents/lifecycle.ts.
-        if (await isBotPaused(context.ownerUserId, context.agentId)) {
+        const paused = await botPauseReason(
+          context.ownerUserId,
+          context.agentId,
+        );
+        if (paused) {
           await store.settleRun(runId, {
             status: "skipped",
-            error: BOT_PAUSED_REASON,
+            error: paused,
           });
           await finish(item.key);
           report.skipped.push(runId);

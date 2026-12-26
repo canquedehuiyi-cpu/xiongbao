@@ -441,6 +441,11 @@ import {
   markPickedSkillUsed,
 } from "./learning/retrospect";
 import { createLegalConsent } from "./legal/consent";
+import {
+  configureConsentGate,
+  consentDue,
+  LegalConsentRequiredError,
+} from "./legal/gate";
 import { loadLegalMaterials } from "./legal/materials";
 import { createLocalLearningEngine } from "./local-learning/engine";
 import { readMediaConfig } from "./media/config";
@@ -1364,6 +1369,8 @@ await startupLifecycle.run(async (startup) => {
     signsPeopleIn && legal.published
       ? createLegalConsent(database, legal.published)
       : undefined;
+  // Before anything that starts work: every worker and route asks it (legal/gate.ts).
+  configureConsentGate(legalConsent);
   const organizationAuth = config.organizationAuthUrl
     ? createOrganizationAuth({
         authorityUrl: config.organizationAuthUrl,
@@ -3811,16 +3818,22 @@ await startupLifecycle.run(async (startup) => {
      * F03：内置员工这一轮没有模型可调（没绑定带密钥的模型，部署也没有密钥或套餐）时，在开卡、扣本月任务额度
      * 之前就拒绝，说同一句中文。和就绪检查同一个判断。
      */
-    (agentId, run) =>
-      modelNotConnected(
-        database,
-        agentId,
-        deploymentCredential,
-        async () =>
-          typeof (await unboundModelOf(run.ownerUserId, run.threadId, agentId, {
-            strict: true,
-          })) === "object",
-      ),
+    async (agentId, run) =>
+      // 先问同意没同意协议：没同意的什么都不开始，网页、聊天软件、手机和后台派来的都一样。
+      (await consentDue(run.ownerUserId))
+        ? new LegalConsentRequiredError()
+        : modelNotConnected(
+            database,
+            agentId,
+            deploymentCredential,
+            async () =>
+              typeof (await unboundModelOf(
+                run.ownerUserId,
+                run.threadId,
+                agentId,
+                { strict: true },
+              )) === "object",
+          ),
   );
   remoteStopHandler = (signal) => localThreadRunner.stopFromRemote(signal);
   localThreadRunner.setRemoteStopPublisher((target) =>

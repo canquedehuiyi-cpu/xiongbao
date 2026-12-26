@@ -1,5 +1,6 @@
 import type { CredentialSecretReader } from "../../credentials";
 import type { Database } from "../../db/client";
+import { CONSENT_DUE_MESSAGE, consentDue } from "../../legal/gate";
 import {
   boundModelName,
   createAgentUpstreamResolver,
@@ -93,27 +94,26 @@ export function createAgentModelService(options: {
   );
   const quota = options.quota;
   const budget = options.budget;
-  const quotaGate =
-    quota || budget
-      ? async (
-          tenantId: string,
-          claims: { agentId: string; threadId: string },
-        ): Promise<string | null> => {
-          if (quota) {
-            const allowance = await overMonthlyAllowance(quota, tenantId);
-            if (allowance) return allowance;
-          }
-          if (budget) {
-            const decision = await budget.checkCall({
-              tenantId,
-              agentId: claims.agentId,
-              threadId: claims.threadId,
-            });
-            if (decision.action === "block") return decision.refusal.message;
-          }
-          return null;
-        }
-      : undefined;
+  const quotaGate = async (
+    tenantId: string,
+    claims: { agentId: string; threadId: string },
+  ): Promise<string | null> => {
+    // Its pass outlives a restart with new terms, and every call it makes is paid for.
+    if (await consentDue(tenantId)) return CONSENT_DUE_MESSAGE;
+    if (quota) {
+      const allowance = await overMonthlyAllowance(quota, tenantId);
+      if (allowance) return allowance;
+    }
+    if (budget) {
+      const decision = await budget.checkCall({
+        tenantId,
+        agentId: claims.agentId,
+        threadId: claims.threadId,
+      });
+      if (decision.action === "block") return decision.refusal.message;
+    }
+    return null;
+  };
   const proxy = createAgentModelProxy({
     tokens,
     // Asked in the tenant's own frame (the proxy opens it): a deleted employee, one that is not an
@@ -126,7 +126,7 @@ export function createAgentModelService(options: {
       return employee?.ownerUserId === claims.tenantId;
     },
     resolveUpstream: (claims) => resolve(claims.agentId),
-    ...(quotaGate ? { quota: quotaGate } : {}),
+    quota: quotaGate,
     sink: options.sink,
     outbound: options.outbound,
     ...(options.environment ? { env: options.environment } : {}),

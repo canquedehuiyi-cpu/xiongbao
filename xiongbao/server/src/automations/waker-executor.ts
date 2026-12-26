@@ -24,6 +24,7 @@ import type { AgentActor } from "../agents/profile-types";
 import type { AuditInitiator } from "../audit";
 import type { AgentChannel, ChannelStore } from "../channels/routes";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
+import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import type { TurnRunner } from "../routines/runner";
 import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
@@ -449,6 +450,12 @@ export function createWakerAutomationExecutor(
           "skipped",
           AUTOMATION_SKIPPED_ACCESS_REVOKED,
         );
+        return;
+      }
+
+      // Not agreed to the published terms: skipped, and said as that and not as a pause.
+      if (await consentDue(ownerUserId)) {
+        await store.finishFiring(firing.id, "skipped", CONSENT_DUE_MESSAGE);
         return;
       }
 

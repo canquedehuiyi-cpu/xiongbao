@@ -12,6 +12,8 @@
  * itself, and earlier, to say why it skipped; asked again here it also reaches a turn that had passed
  * that question and was not yet running when the access went, which nothing else would stop.
  *
+ * So does a person who has not agreed to the published terms (`legal/gate.ts`); the reason says so.
+ *
  * FAILS CLOSED. When the deployment has wired this module and the question cannot be answered, the
  * answer is "paused": a Bot that might have been stopped must not be started on a guess.
  *
@@ -21,6 +23,7 @@
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { botLifecycle, updateRoutingPreferences } from "../db/schema/lifecycle";
+import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import { currentTenant, runAsTenant } from "../tenant/context";
 
 /** The sentence every skipped dispatch records, so the trail and the run rows say the same thing. */
@@ -28,8 +31,8 @@ export const BOT_PAUSED_REASON = "The Bot is paused, so it did not run.";
 
 export class BotPausedError extends Error {
   override name = "BotPausedError";
-  constructor() {
-    super(BOT_PAUSED_REASON);
+  constructor(reason: string = BOT_PAUSED_REASON) {
+    super(reason);
   }
 }
 
@@ -127,12 +130,15 @@ export function resetBotLifecycleForTests() {
   state.watcher = undefined;
 }
 
-/** Whether this person has paused this Bot or lost their access, or `undefined` when the read failed (and is logged). */
+/**
+ * Why nothing may start: this person paused this Bot, lost their access, or has not agreed to the terms.
+ * `null` when nothing stops it, `undefined` when the read failed (and is logged).
+ */
 async function readPause(
   database: Database,
   ownerUserId: string,
   agentId: string,
-): Promise<boolean | undefined> {
+): Promise<string | null | undefined> {
   try {
     const [row] = await database
       .select({ pausedAt: botLifecycle.pausedAt })
@@ -144,10 +150,9 @@ async function readPause(
         ),
       )
       .limit(1);
-    return (
-      Boolean(row?.pausedAt) ||
-      (await state.accessRevokedOf?.(ownerUserId)) === true
-    );
+    if (row?.pausedAt || (await state.accessRevokedOf?.(ownerUserId)) === true)
+      return BOT_PAUSED_REASON;
+    return (await consentDue(ownerUserId)) ? CONSENT_DUE_MESSAGE : null;
   } catch (error) {
     console.error(
       JSON.stringify({
@@ -161,17 +166,26 @@ async function readPause(
 }
 
 /**
- * Whether this person has paused this Bot.
+ * Why this person's Bot must not start now, as the skipped run records it, or `null` when it may.
  *
- * Fails closed once wired: a read that throws answers `true` and says why in the log.
+ * Fails closed once wired: a read that throws answers "paused" and says why in the log.
  */
+export async function botPauseReason(
+  ownerUserId: string,
+  agentId: string,
+): Promise<string | null> {
+  const database = state.database;
+  if (!database) return null;
+  const reason = await readPause(database, ownerUserId, agentId);
+  return reason === undefined ? BOT_PAUSED_REASON : reason;
+}
+
+/** Whether this person's Bot must not start now. See {@link botPauseReason}. */
 export async function isBotPaused(
   ownerUserId: string,
   agentId: string,
 ): Promise<boolean> {
-  const database = state.database;
-  if (!database) return false;
-  return (await readPause(database, ownerUserId, agentId)) ?? true;
+  return (await botPauseReason(ownerUserId, agentId)) !== null;
 }
 
 /**
@@ -183,8 +197,8 @@ export async function guardBotTurn(input: {
   agentId: string;
   signal?: AbortSignal;
 }): Promise<AbortSignal> {
-  if (await isBotPaused(input.ownerUserId, input.agentId))
-    throw new BotPausedError();
+  const reason = await botPauseReason(input.ownerUserId, input.agentId);
+  if (reason) throw new BotPausedError(reason);
   const controller = new AbortController();
   // Read from the frame the guard itself just read the pause in, never from the input.
   const tenant = currentTenant();
@@ -255,7 +269,7 @@ async function checkRunningTurns() {
      * pause row: the read answered "not paused" and a pause made on another replica never stopped the
      * turn running here.
      */
-    const answers: (boolean | undefined)[] = [];
+    const answers: (string | null | undefined)[] = [];
     for (const tenant of new Set([...turns].map((turn) => turn.tenant)))
       answers.push(
         await runAsTenant(tenant, () =>
@@ -264,7 +278,7 @@ async function checkRunningTurns() {
       );
     const paused = answers.includes(undefined)
       ? undefined
-      : answers.includes(true);
+      : answers.some((answer) => answer !== null);
     if (paused === undefined) {
       const failures = (state.unreadable.get(key) ?? 0) + 1;
       state.unreadable.set(key, failures);

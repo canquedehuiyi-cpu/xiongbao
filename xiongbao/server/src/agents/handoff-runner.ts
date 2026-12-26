@@ -25,7 +25,7 @@ import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { isEndpointRefusal } from "./endpoint";
 import { HANDOFF_KIND } from "./handoff";
 import { ThreadBusyError } from "./handoff-delivery";
-import { BOT_PAUSED_REASON, isBotPaused } from "./lifecycle";
+import { botPauseReason } from "./lifecycle";
 
 /** What a hop carries, as `handoff.ts` wrote it. */
 export type HandoffWork = {
@@ -462,9 +462,10 @@ export function createHandoffRunner(options: {
           await runAsTenant(tenant, async () => {
             // A hop to a Bot its person paused is dropped, not delivered, and recorded as such. See
             // agents/lifecycle.ts.
-            if (await isBotPaused(work.actorId, work.toBotId)) {
+            const paused = await botPauseReason(work.actorId, work.toBotId);
+            if (paused) {
               ours.delete(item.key);
-              await notDelivered(report, work, item, BOT_PAUSED_REASON);
+              await notDelivered(report, work, item, paused);
               return;
             }
 
