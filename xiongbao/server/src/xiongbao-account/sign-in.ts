@@ -175,7 +175,7 @@ export async function linkOf(database: Database, userId: string) {
 
 /**
  * 熊宝这条路对一件事来说断没断。对应还在，看它停没停用；管理员核实时连对应一起解掉的（`unbound.ts`），凭熊宝登录来的都算断开。
- * 说不清的只算解掉以后那一小会儿：那时候已经在路上的，和停用时一样拦下；再往后来的是账户的主人。
+ * 说不清的只算到收完第二遍为止（`goThroughUnbound`）：那时候已经在路上的，和停用时一样拦下；再往后来的是账户的主人。
  */
 const roadCut = async (
   database: Pick<Database, "select">,
@@ -714,7 +714,8 @@ export async function presentToReview(
 }
 
 /**
- * 绑定用户的熊宝账号断开时，把不是凭原来登录安排的活都停下：例行任务、自动任务、长期目标、主动巡检和员工心跳关掉，
+ * 绑定用户的熊宝账号断开时，把不是凭原来登录安排的活都停下（对应已经解掉、又收过第二遍的，说不清的是主人的，只停凭
+ * 熊宝登录安排的，见 {@link roadCut}）：例行任务、自动任务、长期目标、主动巡检和员工心跳关掉，
  * 看板上派给岗位的卡没人再领，正在跑的流程中止，排着队还没开工的作废，免得恢复以后又补上，运行记录里写明没做。配置和历史都留着，停的时间记在
  * `account_paused_at`。重复调用没有副作用：本人用原来的登录恢复的，已经是 `own`。
  *
@@ -726,8 +727,6 @@ export async function pauseAccountWork(
     abortRun: (input: { tenantId: string; runId: string }) => Promise<unknown>;
   },
   userId: string,
-  /** 对应已经解掉了（`unbound.ts`），照样停。 */
-  { unbound = false }: { unbound?: boolean } = {},
 ): Promise<{
   routines: number;
   automations: number;
@@ -739,6 +738,7 @@ export async function pauseAccountWork(
 }> {
   const { database } = deps;
   const link = await linkOf(database, userId);
+  const unbound = link ? undefined : await lastPutOut(database, userId);
   const email = await emailOf(database, userId);
   if ((!link && !unbound) || !hasOwnSignIn(email))
     return {
@@ -750,8 +750,14 @@ export async function pauseAccountWork(
       cards: 0,
       runs: 0,
     };
-  const ownEnds = ownEndsFor(email);
-  const unproven = ownEnds ? () => sql`true` : notOwn;
+  const stops = (arrangedWith: SQL | AnyColumn): SQL =>
+    unbound && !unbound.toGoThrough
+      ? sql`${arrangedWith} = 'xiongbao'`
+      : ownEndsFor(email)
+        ? sql`true`
+        : sql`${arrangedWith} is distinct from 'own'`;
+  const unproven = (table: { signedInWith: AnyColumn }) =>
+    stops(table.signedInWith);
   // 和管理员的恢复互相等住、被数据库掐掉的话马上重来：恢复锁这些行的先后不一样。
   const { runs, ...paused } = await runAsTenant(userId, () =>
     againIfDeadlocked(() =>
@@ -820,9 +826,7 @@ export async function pauseAccountWork(
             and(
               ownedAgent(database, userId),
               sql`(${heartbeat}) ->> 'enabled' = 'true'`,
-              ownEnds
-                ? undefined
-                : sql`(${heartbeat}) ->> 'signedInWith' is distinct from 'own'`,
+              stops(sql`(${heartbeat}) ->> 'signedInWith'`),
             ),
           )
           .returning({ id: agents.id });
@@ -859,9 +863,7 @@ export async function pauseAccountWork(
               isNull(workItems.finishedAt),
               isNull(workItems.claimedBy),
               sql`${workItems.payload} ->> 'ownerUserId' = ${userId}`,
-              ownEnds
-                ? undefined
-                : sql`${workItems.payload} ->> 'signedInWith' is distinct from 'own'`,
+              stops(sql`${workItems.payload} ->> 'signedInWith'`),
             ),
           );
         const dropped = [
@@ -957,8 +959,8 @@ export async function pauseAccountWork(
 }
 
 /**
- * 开工前问的 {@link signInOfWork}。断开时服务刚好中断、没来得及暂停的，这里补上：不然换绑或恢复以后，它们没经
- * 本人复核就又跑起来。
+ * 开工前问的 {@link signInOfWork}。断开时服务刚好中断、没来得及暂停的，和断开撞在同一刻才建好的，这里补上：不然换绑或
+ * 恢复以后，它们没经本人复核就又跑起来。
  */
 export const createSignInOfWork =
   (deps: Parameters<typeof pauseAccountWork>[0]): SignInOfWork =>

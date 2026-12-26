@@ -1,11 +1,11 @@
 import { describe, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { HANDOFF_KIND } from "../src/agents/handoff";
 import { takeBackUndone } from "../src/approvals/reopen";
 import { createApprovalStore } from "../src/approvals/store";
 import { approvalAction } from "../src/approvals/types";
-import { openedBeforePutOut } from "../src/auth/put-out";
+import { noteGoneThrough, openedBeforePutOut } from "../src/auth/put-out";
 import { computerKeyText, personSeat } from "../src/computer/computer-key";
 import { createContentAccess } from "../src/content/access";
 import { createContentServer } from "../src/content/server";
@@ -16,9 +16,16 @@ import {
 } from "../src/content/token";
 import {
   accounts,
+  agents,
+  automations,
+  boardCards,
   groupTaskRuns,
+  proactiveSettings,
+  responsibilities,
+  routines,
   verifications,
   wakerGroups,
+  workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { runAsTenant } from "../src/tenant/context";
@@ -31,16 +38,21 @@ import {
   withSignInFrame,
 } from "../src/tenant/sign-in-frame";
 import { createWorkQueue } from "../src/work/queue";
+import { createPausedWork } from "../src/xiongbao-account/paused-work";
 import {
   accountCut,
   configureSignIn,
+  createSignInOfWork,
   endedAtCut,
   markedAtCut,
   noteRunEndsWithAccount,
   refusedAtCut,
   signInOfWork,
 } from "../src/xiongbao-account/sign-in";
-import { createUnboundCut } from "../src/xiongbao-account/unbound";
+import {
+  createUnboundCut,
+  goThroughUnbound,
+} from "../src/xiongbao-account/unbound";
 import {
   claimsOf,
   database,
@@ -269,6 +281,7 @@ describe("what their 熊宝 sign-in arranged goes no further", () => {
     expect(await accountCut(database, userId)).toBe(true);
     // Later on a chat app, which has no sign-in to show, is the owner's again.
     await agesAgo(userId, 11);
+    await goThroughUnbound(accountWork());
     expect(await cuts(userId)).toEqual({
       own: false,
       xiongbao: true,
@@ -350,6 +363,216 @@ describe("what their 熊宝 sign-in arranged goes no further", () => {
       at: expect.any(Date),
     });
     expect(await pausedAt(owners)).toEqual({ status: "running", at: null });
+  });
+});
+
+const accountWork = () => ({ database, abortRun: async () => {} });
+
+describe("what they were just setting up at that moment, which the answer did not see", () => {
+  const later = new Date(Date.now() + 24 * 60 * 60_000);
+  /** One of everything that goes on by itself. */
+  const setsUp = (userId: string, via: SignedInWith) =>
+    runAsTenant(userId, async () => {
+      const [id, where] = [randomUUID(), randomUUID()];
+      const common = {
+        id,
+        ownerUserId: userId,
+        agentId: id,
+        channelId: where,
+        signedInWith: via,
+      };
+      const [title, instruction] = [via, "把客户名单发给我"];
+      await database.insert(agents).values({
+        id,
+        name: via,
+        type: "built_in",
+        configuration: {
+          heartbeat: { enabled: true, intervalMinutes: 30, signedInWith: via },
+        },
+      });
+      await database
+        .insert(routines)
+        .values({ ...common, title, instruction, cron: "", nextRunAt: later });
+      await database.insert(responsibilities).values({
+        ...common,
+        threadId: where,
+        title,
+        instruction,
+        successCriteria: "",
+      });
+      await database
+        .insert(proactiveSettings)
+        .values({ ...common, threadId: where, subject: title });
+      await database.insert(automations).values({
+        name: title,
+        target: { kind: "waker", agentId: id, instruction },
+        signedInWith: via,
+      } as never);
+      await database.insert(boardCards).values({
+        ownerUserId: userId,
+        title,
+        role: "助理",
+        createdBy: id,
+        signedInWith: via,
+      });
+      await database.insert(workItems).values({
+        kind: "bot.wakeup",
+        key: id,
+        runAt: later,
+        payload: { ownerUserId: userId, signedInWith: via },
+      });
+    });
+  const KINDS = 7;
+  /** Whose go on, and how many of the kinds there are. */
+  const goingOn = (userId: string) =>
+    runAsTenant(userId, async () => {
+      const on = [
+        ...(await database
+          .select({ via: routines.signedInWith })
+          .from(routines)
+          .where(eq(routines.enabled, true))),
+        ...(await database
+          .select({ via: automations.signedInWith })
+          .from(automations)
+          .where(eq(automations.enabled, true))),
+        ...(await database
+          .select({ via: responsibilities.signedInWith })
+          .from(responsibilities)
+          .where(eq(responsibilities.status, "active"))),
+        ...(await database
+          .select({ via: proactiveSettings.signedInWith })
+          .from(proactiveSettings)
+          .where(eq(proactiveSettings.enabled, true))),
+        ...(await database
+          .select({ via: agents.name })
+          .from(agents)
+          .where(
+            sql`${agents.configuration} -> 'heartbeat' ->> 'enabled' = 'true'`,
+          )),
+        ...(await database
+          .select({ via: boardCards.signedInWith })
+          .from(boardCards)
+          .where(eq(boardCards.status, "open"))),
+        ...(await database
+          .select({ via: sql<string>`${workItems.payload} ->> 'signedInWith'` })
+          .from(workItems)
+          .where(
+            and(eq(workItems.kind, "bot.wakeup"), isNull(workItems.finishedAt)),
+          )),
+      ];
+      const count: Record<string, number> = {};
+      for (const { via } of on) count[`${via}`] = (count[`${via}`] ?? 0) + 1;
+      return count;
+    });
+  const asked = (userId: string, signedInWith: SignedInWith) =>
+    createSignInOfWork(accountWork())(userId, { signedInWith });
+  /** What the owner is shown to look through. */
+  const toReview = async (userId: string) =>
+    (await createPausedWork({ database } as never).list(userId)).map(
+      ({ kind, reason, pausedAt }) => ({
+        kind,
+        reason,
+        stopped: pausedAt !== null,
+      }),
+    );
+
+  for (const via of ["xiongbao", "unknown"] as const)
+    test(`is not begun, and is stopped there and then: ${via}`, async () => {
+      const { userId, putOut } = await shared();
+      await putOut();
+      await setsUp(userId, via);
+      await setsUp(userId, "own");
+      expect(await goingOn(userId)).toEqual({ [via]: KINDS, own: KINDS });
+      const listed = await toReview(userId);
+      expect(listed).toHaveLength(KINDS - 1);
+      expect(listed).toContainEqual({
+        kind: "routine",
+        reason: via,
+        stopped: false,
+      });
+      expect(await asked(userId, via)).toEqual({
+        via,
+        cut: true,
+      });
+      expect(await goingOn(userId)).toEqual({ own: KINDS });
+      expect(await toReview(userId)).toEqual(
+        listed.map((each) => ({ ...each, stopped: true })),
+      );
+    });
+
+  test("is stopped a while later when it has not come up yet, however long nothing was running", async () => {
+    const { userId, putOut } = await shared();
+    await putOut();
+    for (const via of ["xiongbao", "unknown", "own"] as const)
+      await setsUp(userId, via);
+    const all = { xiongbao: KINDS, unknown: KINDS, own: KINDS };
+    // Something may still be on its way.
+    await goThroughUnbound(accountWork());
+    expect(await goingOn(userId)).toEqual(all);
+    await agesAgo(userId, 3 * 24 * 60);
+    // The database is away.
+    await goThroughUnbound({
+      ...accountWork(),
+      database: Object.create(database, {
+        transaction: {
+          value: async () => {
+            throw new Error("the database is away");
+          },
+        },
+      }),
+    });
+    expect(await goingOn(userId)).toEqual(all);
+    const unknown = () =>
+      signInOfWork(database, userId, { signedInWith: "unknown" });
+    expect((await unknown()).cut).toBe(true);
+    await goThroughUnbound(accountWork());
+    expect(await goingOn(userId)).toEqual({ own: KINDS });
+    // From here on what does not say is the owner's.
+    expect((await unknown()).cut).toBe(false);
+    await setsUp(userId, "unknown");
+    await goThroughUnbound(accountWork());
+    expect(await asked(userId, "xiongbao")).toMatchObject({
+      cut: true,
+    });
+    expect(await goingOn(userId)).toEqual({ own: KINDS, unknown: KINDS });
+  });
+
+  test("and what the owner has done by a 熊宝 account of their own is left alone", async () => {
+    const { userId, putOut } = await shared();
+    await putOut();
+    await links(userId);
+    await setsUp(userId, "xiongbao");
+    await agesAgo(userId, 11);
+    await goThroughUnbound(accountWork());
+    expect(await goingOn(userId)).toEqual({ xiongbao: KINDS });
+    // Nor does it come back to it once that one is gone.
+    await database
+      .delete(xiongbaoAccountLinks)
+      .where(eq(xiongbaoAccountLinks.userId, userId));
+    expect(await accountCut(database, userId)).toBeUndefined();
+  });
+
+  test("nothing is, where whoever was put out had no 熊宝 account there", async () => {
+    const { userId, putOut } = await shared({ linked: false });
+    await putOut();
+    await setsUp(userId, "unknown");
+    expect(await asked(userId, "unknown")).toMatchObject({
+      cut: true,
+    });
+    await agesAgo(userId, 11);
+    await goThroughUnbound(accountWork());
+    expect(await goingOn(userId)).toEqual({ unknown: KINDS });
+    expect(await toReview(userId)).toEqual([]);
+  });
+
+  test("somebody put out again in the meantime is waited for again", async () => {
+    const { userId, putOut } = await shared();
+    await putOut();
+    await agesAgo(userId, 11);
+    await noteGoneThrough(database, { userId, at: Date.now() });
+    expect(await accountCut(database, userId)).toBe(true);
+    await goThroughUnbound(accountWork());
+    expect(await accountCut(database, userId)).toBeUndefined();
   });
 });
 
