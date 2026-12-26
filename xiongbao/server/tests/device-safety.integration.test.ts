@@ -599,7 +599,9 @@ test("a command the computer is at is stopped when its owner takes the computer 
   const ways = {
     removed: async ({ store, target }: AtWork) => {
       const [device] = await store.list(target.tenantId);
-      expect(await store.remove(target.tenantId, String(device?.id))).toBeTrue();
+      expect(
+        await store.remove(target.tenantId, String(device?.id)),
+      ).toBeTrue();
     },
     disabled: async ({ channel, target }: AtWork) => {
       await runAsTenant("platform", () =>
@@ -724,6 +726,40 @@ test("the command on a computer taken away stops at once, also when nobody can s
   answer(false);
   await left;
   expect(sent.at(-1)).toBe("close");
+  expect(await command).toBe("not answered");
+});
+
+test("a command that is about to be sent as the computer is taken away is stopped too", async () => {
+  const target = { tenantId: "leaving", deviceId: "laptop" };
+  const sent: string[] = [];
+  const asked = Promise.withResolvers<boolean>();
+  const others = Promise.withResolvers<boolean>();
+  const channel = createDeviceChannel({
+    authorize: () => asked.promise,
+    leaving: () => others.promise,
+    validationIntervalMs: 60_000,
+  });
+  channel.attach(
+    target,
+    {
+      send: (value) => sent.push(JSON.parse(value).type),
+      close: () => sent.push("close"),
+    },
+    "v1",
+  );
+  const command = channel.dispatch(target, "exec", { command: "sleep 9" }).then(
+    () => "answered",
+    () => "not answered",
+  );
+  const left = channel.letGo(target);
+  // Asked before the removal, answered after it: it is still sent.
+  asked.resolve(true);
+  await Bun.sleep(5);
+  expect(sent.filter((type) => type !== "action")).toEqual([]);
+  expect(sent).toHaveLength(1);
+  others.resolve(true);
+  await left;
+  expect(sent.slice(1)).toEqual(["cancel", "close"]);
   expect(await command).toBe("not answered");
 });
 

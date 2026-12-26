@@ -272,7 +272,8 @@ export function createDeviceChannel(options?: {
     };
     if (removed) stopActions();
     const stop = await options?.leaving?.(target).catch(() => false);
-    if (stop && !removed) stopActions();
+    // Again for a removed one: an action let through just before may have been sent meanwhile.
+    if (stop || removed) stopActions();
   };
 
   /** Whether this connection may still be used. One that may not is closed. */
