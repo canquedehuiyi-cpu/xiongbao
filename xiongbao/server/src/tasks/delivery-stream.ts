@@ -8,6 +8,7 @@
 import type { BaseEvent } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
 import { askedPerson } from "../agents/ask-end";
+import { answerFailed } from "../learning/tool-outcome";
 import { acceptedDelivery } from "./delivery-end";
 
 type ToolEvent = BaseEvent & {
@@ -76,6 +77,19 @@ export function endsOnQuestion(
             type === EventType.TEXT_MESSAGE_CHUNK)),
     );
 }
+
+const ASKS_PERSON_OVER: ReadonlySet<string> = new Set([
+  "computer_request_help",
+  "computer_request_secret",
+  "computer_request_sign_in",
+]);
+
+/** 这一轮里请本人到电脑前或登录网站，他当场来做了。 */
+export const personCame = (events: readonly BaseEvent[]): boolean =>
+  resultIndexes(
+    events,
+    (tool, result) => ASKS_PERSON_OVER.has(tool) && !answerFailed(result),
+  ).length > 0;
 
 /** 模型的输出或工具调用：说明这一轮在错误之后还继续了。 */
 const CONTENT_EVENTS: ReadonlySet<string> = new Set([

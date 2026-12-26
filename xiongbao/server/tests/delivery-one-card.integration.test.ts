@@ -1507,17 +1507,19 @@ describe("an approval in a plain chat turn", () => {
           threadId: run.threadId,
           runId: run.runId,
         });
-        emit({
-          type: EventType.TEXT_MESSAGE_START,
-          messageId,
-          role: "assistant",
-        });
-        emit({
-          type: EventType.TEXT_MESSAGE_CONTENT,
-          messageId,
-          delta: input.says,
-        });
-        emit({ type: EventType.TEXT_MESSAGE_END, messageId });
+        if (input.says) {
+          emit({
+            type: EventType.TEXT_MESSAGE_START,
+            messageId,
+            role: "assistant",
+          });
+          emit({
+            type: EventType.TEXT_MESSAGE_CONTENT,
+            messageId,
+            delta: input.says,
+          });
+          emit({ type: EventType.TEXT_MESSAGE_END, messageId });
+        }
         if (input.waits)
           emit({
             type: EventType.CUSTOM,
@@ -1529,10 +1531,11 @@ describe("an approval in a plain chat turn", () => {
           threadId: run.threadId,
           runId: run.runId,
         });
-        this.messages = [
-          ...this.messages,
-          { id: messageId, role: "assistant", content: input.says },
-        ] as typeof this.messages;
+        if (input.says)
+          this.messages = [
+            ...this.messages,
+            { id: messageId, role: "assistant", content: input.says },
+          ] as typeof this.messages;
         return { result: undefined, newMessages: [] };
       }
       run() {
@@ -1713,7 +1716,7 @@ describe("an approval in a plain chat turn", () => {
     );
   });
 
-  test("nobody came to the computer in time and the card failed: once they came and the Bot finished, it waits for review; asked to come again, it does not", async () => {
+  test("nobody came to the computer in time and the card failed: once they came and the Bot finished, it waits for review; asked to come again, called off, never come or answered with nothing, it does not", async () => {
     const tenantId = await tenant("came-late");
     const agentId = `agent-${suite}-came-late`;
     const threadId = `thread-${suite}-${randomUUID().slice(0, 8)}`;
@@ -1728,7 +1731,7 @@ describe("an approval in a plain chat turn", () => {
       runRef: cardRef,
     });
     await projector.finished({ tenantId, runRef: cardRef, failed: true });
-    const comes = (says: string, waits: boolean) =>
+    const answered = (content: object, says: string, waits = false) =>
       headless({
         tenantId,
         agentId,
@@ -1765,7 +1768,7 @@ describe("an approval in a plain chat turn", () => {
             context: [],
             forwardedProps: {},
           },
-          result: { content: "handed back" },
+          result: { content: JSON.stringify(content) },
           messageId: `resume-${randomUUID()}`,
         },
       });
@@ -1774,10 +1777,19 @@ describe("an approval in a plain chat turn", () => {
         row.runRef,
         row.status,
       ]);
-    // 来了，员工又请他来一次：还是什么都没做完。
-    await comes("还要您输一下验证码。", true).catch(() => undefined);
+    // 他取消了、一直没来过期了（`computer/waits.ts`）：员工只是说一声没做成。
+    for (const handoffStatus of ["cancelled", "expired"]) {
+      await answered({ ok: false, handoffStatus }, "没有登录上，报价没发。");
+      expect(await status()).toEqual([[cardRef, "failed"]]);
+    }
+    // 来了，员工又请他来一次，或者一句话也没说：还是什么都没做完。
+    await answered({ ok: true }, "还要您输一下验证码。", true).catch(
+      () => undefined,
+    );
     expect(await status()).toEqual([[cardRef, "failed"]]);
-    await comes("报价发好了。", false);
+    await answered({ ok: true }, "").catch(() => undefined);
+    expect(await status()).toEqual([[cardRef, "failed"]]);
+    await answered({ ok: true }, "报价发好了。");
     expect(await status()).toEqual([[cardRef, "awaiting_review"]]);
   });
 

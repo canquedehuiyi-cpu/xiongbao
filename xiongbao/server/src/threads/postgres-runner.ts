@@ -36,6 +36,11 @@ import {
   localRunPlan,
   takeLocalRunTicket,
 } from "../approvals/continuation-target-local";
+import {
+  NOT_COMING_BACK,
+  parkedNote,
+  waitsAtComputer,
+} from "../computer/nobody-came";
 import type { Database } from "../db/client";
 import { loggable } from "../db/query-failure";
 import {
@@ -48,6 +53,7 @@ import {
 import { SYSTEM_TENANT } from "../db/schema/tenant";
 import type { RunStopSignal } from "../ha/replica-coordinator";
 import { isPhoneTaskThread } from "../phone-tasks/turn-scope";
+import { noteOnParkedStep } from "../pipeline/parked";
 import { isProjectWikiThread } from "../project-wiki/turn-scope";
 import type { QuotaService } from "../quota/limits";
 import { HELD_EVENT_COUNT, RUN_STALE_MS } from "../recovery/interrupted-runs";
@@ -58,7 +64,7 @@ import {
   replyTextOf,
   runErrorOf,
 } from "../tasks/delivery";
-import { turnFailedByStream } from "../tasks/delivery-stream";
+import { personCame, turnFailedByStream } from "../tasks/delivery-stream";
 import { withReceiptAsked } from "../tasks/delivery-tools";
 import { deliverableFromEvents, type TaskProjector } from "../tasks/projector";
 import { beginTurn, endTurn } from "../tasks/turn-cards";
@@ -93,14 +99,16 @@ import {
 import {
   endedWaiting,
   onlyStopped,
+  saidNothing,
   stoppedBeforeItBegan,
   stoppingForLostAccess,
   watchForStop,
 } from "./stopped-runs";
 import { watched } from "./thread-viewers";
 import {
-  carriedOnAfterDenial,
+  type CarriedOn,
   carriedOnCardRef,
+  carriedOnHow,
   clearPersonChat,
   entryHungRound,
   onlyOnIdleThreadRequested,
@@ -1053,12 +1061,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     // A queued external employee's card, or else the card of the turn this one carries on.
     const carriedOn = carriedOnCardRef(request.input.runId);
     const adopted = adoptedCard.getStore() ?? carriedOn;
-    // A turn carried on after its person's denial leaves the card that ended as it is (`carryOnRunnerCard`).
-    const settledStays =
-      adoptedCard.getStore() === undefined &&
-      !!carriedOn &&
-      carriedOnAfterDenial();
-    // And every turn that carries another on leaves a group's card that says its work is void.
+    const carriedHow =
+      adoptedCard.getStore() === undefined && carriedOn
+        ? carriedOnHow()
+        : undefined;
+    // Every turn that carries another on leaves a group's card that says its work is void.
     const voidStays = adoptedCard.getStore() === undefined && !!carriedOn;
     /*
      * A thread id another tenant holds here is refused before anything else is asked: the parent's
@@ -1239,7 +1246,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               enter,
               idleOnly,
               personChat,
-              settledStays,
+              carriedHow,
               voidStays,
               cutSince,
               arriving,
@@ -1554,8 +1561,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     idleOnly = false,
     /** The turn arrived as a person's own chat request (`asPersonChat`). */
     personChat = false,
-    /** This turn carries another on: a card its denial ended stays failed (`carryOnRunnerCard`). */
-    settledStays = false,
+    /** This turn carries on one that stopped for its person: how (`carryOnRunnerCard`). */
+    carried: CarriedOn | undefined = undefined,
     /** This turn carries another on: a group's card voided while it ended stays void (`keepVoidedOutside`). */
     voidStays = false,
     /** Whether a cut of the person's 熊宝 account since it was accepted ends it. */
@@ -1750,13 +1757,13 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        * What the turn produced rides on the card (spec A9), read from the stream before it is handed
        * on. A failed turn's half-drawn output is not something to review, so it carries none.
        */
+      const earlier = new Set(
+        request.input.messages.map((message) => message.id),
+      );
       const produced = () => {
         // Read inside the stream's `complete`: a throw here would skip the transcript's write below.
         try {
-          return deliverableFromEvents(
-            events,
-            new Set(request.input.messages.map((message) => message.id)),
-          );
+          return deliverableFromEvents(events, earlier);
         } catch (error) {
           console.error("task deliverable unreadable", error);
           return undefined;
@@ -1765,6 +1772,26 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const deliverableRef = failed ? undefined : produced();
       // Read now: whether it was only stopped is forgotten once this run is over.
       const end = closed(failed);
+      /*
+       * Whether the turn got anywhere. Not when it only stopped for its person again; nor, with nothing to
+       * show, when they did not do what it had stopped for (`carryOnRunnerCard`) nor what it then asked, or
+       * when it said nothing.
+       */
+      const waiting = endedWaiting(events);
+      const unanswered =
+        !deliverableRef && carried?.undone === true && !personCame(events);
+      const undone =
+        waiting !== undefined ||
+        unanswered ||
+        (!deliverableRef && saidNothing(events, earlier));
+      const atComputer = waiting !== undefined && waitsAtComputer(waiting);
+      const crewRunId = carried?.crewRunId;
+      // What a crew's step that stays parked says of who comes back to it.
+      const note = atComputer
+        ? parkedNote(waiting)
+        : unanswered && !waiting
+          ? NOT_COMING_BACK
+          : undefined;
       void card
         .then(async () => {
           /*
@@ -1781,14 +1808,17 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           await this.board!.finished({
             tenantId: tenant,
             runRef: cardRef,
+            // An automation's firing that waits at the computer has failed, as when its turn first stops there.
             ...(voided
               ? { failed: true, voided: "begun" as const }
-              : { ...end, deliverableRef }),
-            // A card the person's denial ended stays failed (`carryOnRunnerCard`), and so does a failed one
-            // whose turn, carried on, only stopped for them again: nothing is done yet. A void one says so.
-            ...(settledStays || (!voided && endedWaiting(events))
-              ? { keepFailed: true }
-              : {}),
+              : {
+                  ...(atComputer && carried?.firing ? { failed: true } : end),
+                  deliverableRef,
+                }),
+            // A card that failed stays failed until something is done. A void one says so, unless its person
+            // had turned down what it stopped for.
+            ...((voided ? unanswered : undone) ? { keepFailed: true } : {}),
+            ...(crewRunId ? { crewStep: { runId: crewRunId, undone } } : {}),
             /*
              * Its person was let back while this turn was ending, and a group's card was voided with the
              * line this turn was to answer on. What the card says about the action that was done is then
@@ -1798,6 +1828,15 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             // A question this run left open parks the card it worked for.
             ...(cardRef !== runId ? { runId } : {}),
           });
+          if (crewRunId && note && !failed && !voided)
+            await runAsTenant(tenant, () =>
+              noteOnParkedStep(this.database, {
+                tenantId: tenant,
+                runId: crewRunId,
+                runRef: cardRef,
+                reason: note,
+              }),
+            );
           /*
            * The card this turn opened is nobody's followed card -- unless `accept_task` took it on
            * during the turn, and then it is among the turn's rounds, written there. A plain turn's

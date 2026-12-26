@@ -328,6 +328,8 @@ export type CallVerdict =
       run: RunAssertion;
       /** The token holder's stamp, when a Bot's own token proved the call; see {@link callbackFrameFor}. */
       botTenant?: string;
+      /** When this deployment signed the run. */
+      signedAt: number;
     }
   | { ok: false; status: 401 | 403; reason: string };
 
@@ -485,6 +487,7 @@ export async function authoriseAgentCall(options: {
     initiator: assertion.initiator,
     run: assertion,
     ...(caller.tenantId !== undefined ? { botTenant: caller.tenantId } : {}),
+    signedAt: mintedAt(run, encryptionKey),
   };
 }
 

@@ -2538,7 +2538,8 @@ test("熊宝账号断开时还在做的活：到点只提醒本人，不自己�
     // Until that round is written down: the checker passes over a card that is being written just then.
     await until(
       () => kinds(tenantId, taskId),
-      (seen) => seen.includes("run_ended"),
+      // 头一个是断开时停下的那一轮自己的收尾。
+      (seen) => seen.filter((kind) => kind === "run_ended").length === 2,
     );
     await check(at(base, 9 * HOUR));
     expect(nudges.map((nudge) => nudge.taskId)).toEqual([taskId]);

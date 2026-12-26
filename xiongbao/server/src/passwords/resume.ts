@@ -9,6 +9,7 @@ import {
 } from "../approvals/types";
 import { firingOfInitiator } from "../automations/initiator";
 import { cardOf } from "../computer/account-cut";
+import { NOT_COMING_BACK } from "../computer/nobody-came";
 import type { Database } from "../db/client";
 import {
   automationFirings,
@@ -23,6 +24,7 @@ import {
 } from "../db/schema";
 import { responsibilityRuns } from "../db/schema/responsibilities";
 import type { DeliveryScope } from "../delivery/types";
+import { crewRunOf, noteOnParkedStep, runCalledOff } from "../pipeline/parked";
 import type { TaskProjector } from "../tasks/projector";
 import {
   currentSignIn,
@@ -35,6 +37,7 @@ import { conversationBusy, NeverBeganError } from "../threads/one-at-a-time";
 import { carriedOn, carryingOn } from "../threads/stopped-runs";
 import {
   AccountCutError,
+  FLOW_WAIT_CUT_REASON,
   QUEUED_CUT_REASON,
   STARTED_TURN_CUT_REASONS,
   signInOfWork,
@@ -119,6 +122,11 @@ export function createWaitResumer(deps: {
       return;
     }
     const snapshot = parseApprovalContinuation(answer.continuation);
+    // Its person called the crew's run off while it waited: nothing of it goes on, and its card stays.
+    if (
+      await runCalledOff(deps.database, answer.ownerUserId, snapshot.initiator)
+    )
+      return;
     const messageId = answer.messageId(snapshot);
     const waitedOn = sql`${routineRuns.waiting}->>${answer.key} = ${answer.id}`;
     const arranged = await arrangedBy(
@@ -246,6 +254,14 @@ export function createWaitResumer(deps: {
         botId: answer.botId,
         text: (cut ?? gaveUp) as string,
         messageId: `${messageId}:${cut ? "cut" : "failed"}`,
+      });
+    const crewRunId = crewRunOf(snapshot.initiator);
+    if ((cut ?? gaveUp) && crewRunId)
+      await noteOnParkedStep(deps.database, {
+        tenantId: answer.ownerUserId,
+        runId: crewRunId,
+        runRef: snapshot.cardRef ?? snapshot.runId,
+        reason: cut ? FLOW_WAIT_CUT_REASON : NOT_COMING_BACK,
       });
     if (neverStarted)
       for (const runRef of [

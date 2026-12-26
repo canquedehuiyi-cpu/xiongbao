@@ -32,10 +32,13 @@ import {
 import { guardBotTurn } from "../agents/lifecycle";
 import { serverTurnAdmission } from "../agents/turn-admission";
 import { createLocalContinuationTarget } from "../approvals/continuation-target-local";
+import { firingOfInitiator } from "../automations/initiator";
 import {
   TURN_ARTIFACTS_DEADLINE_MS,
   withConfiguredTurnArtifacts,
 } from "../computer/turn-artifacts";
+import { answerFailed } from "../learning/tool-outcome";
+import { crewRunOf } from "../pipeline/parked";
 import { producedAttachments } from "../tasks/projector";
 import {
   currentTenant,
@@ -51,6 +54,7 @@ import {
 import {
   apartFromCarriedOnCard,
   asBoardTurn,
+  type CarriedOn,
   carryOnRunnerCard,
   clearPersonChat,
   suppressRunnerCard,
@@ -93,6 +97,17 @@ export const serverTurnAnswered: TurnAnswered = async ({
   };
 };
 
+/** 接着做的是什么：本人答成了没有，挂着的是谁的卡。 */
+const howCarriedOn = ({
+  snapshot: { initiator },
+  result,
+}: NonNullable<Parameters<TurnScope>[0]["continuation"]>): CarriedOn => ({
+  // 拒绝、没批成的，答复里带着原因；请他到电脑前、登录网站，他取消了或者没来的，答的是没做成。
+  undone: result.error !== undefined || answerFailed(result.content),
+  crewRunId: crewRunOf(initiator),
+  firing: firingOfInitiator(initiator) !== null,
+});
+
 /**
  * The one place the marker is set (ticket WP-1.2).
  *
@@ -120,8 +135,7 @@ export const serverTurnScope: TurnScope = (input, run) =>
               input.continuation.snapshot.cardRef ??
                 input.continuation.snapshot.runId,
               run,
-              // 拒绝、没批成的，答复里带着原因；本人处理好了的没有。
-              input.continuation.result.error !== undefined,
+              howCarriedOn(input.continuation),
             )
           : // 从一轮续跑里面起的另一轮（子代理等）是另一件活，不挂到续跑的卡上。
             apartFromCarriedOnCard(run),

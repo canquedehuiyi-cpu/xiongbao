@@ -161,6 +161,7 @@ describe("secret entry remains scoped and ephemeral", () => {
     expect(control.get().secretWanted).toBe("code");
     control.secretSupplied();
     expect(control.pendingSecret()).toBeNull();
+    expect(control.get().secretExpired).toBeUndefined();
   });
   test("expires unanswered secrets and admits a fresh request afterward", () => {
     const { control, advance } = fixture();
@@ -168,7 +169,10 @@ describe("secret entry remains scoped and ephemeral", () => {
     advance(HELP_REQUEST_TTL_MS + 1);
     expect(control.pendingSecret()).toBeNull();
     expect(control.get().secretRef).toBeUndefined();
+    // Not the same as one entered: the server tells the Bot that nobody did.
+    expect(control.get().secretExpired).toBe(true);
     control.requestSecret({ ref: "e2", snapshotId: "junk" });
+    expect(control.get().secretExpired).toBeUndefined();
     expect(control.pendingSecret()).toEqual({
       ref: "e2",
       snapshotId: undefined,

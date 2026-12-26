@@ -2813,7 +2813,9 @@ export function createApp(
        */
       if (
         endsWithAccount &&
-        (await inHop(() => endedAtCut(verdict.actorId, endsWithAccount, true)))
+        (await inHop(() =>
+          endedAtCut(verdict.actorId, endsWithAccount, verdict.signedAt),
+        ))
       )
         return context.json({ error: "Not authorised." }, 401);
       return runAsTenant(frame, async () => {

@@ -1,11 +1,22 @@
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
-import { and, count, eq, inArray, lt, notInArray, or, sql } from "drizzle-orm";
+import {
+  and,
+  count,
+  eq,
+  inArray,
+  lt,
+  not,
+  notInArray,
+  or,
+  sql,
+} from "drizzle-orm";
 import { NOT_SHOWN } from "../../../shared/component-markers";
 import { attachmentIdsIn } from "../channels/attachment-parts";
 import { HEADLESS_COMPONENTS } from "../components/headless";
 import type { Database } from "../db/client";
 import { approvalRequests, groupTaskRuns, tasks } from "../db/schema";
 import { taskArchives } from "../db/schema/task-archives";
+import { stepCalledOff, stepParked } from "../pipeline/parked";
 import type { QuotaService } from "../quota/limits";
 import { runAsTenant } from "../tenant/context";
 import { giveBackQuota } from "../tenant/void-records";
@@ -148,6 +159,12 @@ export type TaskProjector = {
     voided?: "begun" | "not begun";
     /** What the void card says, when that is more than that it is void (`VOIDED_ACTION_REASONS`). */
     voidedReason?: string;
+    /**
+     * The card is a step's of this crew's run (`pipeline/parked.ts`), whose turn was carried on. Called off
+     * by its person, the card stays as that left it. `undone`: the turn got nowhere, so while the run is
+     * parked on the step its card stays as it is too, as when the turn first stopped: the run closes it.
+     */
+    crewStep?: { runId: string; undone: boolean };
     /**
      * The run whose end this is, when the card is keyed by something else (`runRef`): a question it
      * left open parks the card too (`withQuestionParking`).
@@ -659,12 +676,21 @@ export function createTaskProjector(
         const waiting = input.failed
           ? null
           : sql`(select ar.id from approval_requests ar where ar.tenant_id = ${input.tenantId} and ar.id = "tasks"."pending_approval_id" and ar.status = 'pending'${input.stopped ? sql` and coalesce(ar.action->>'toolRef', '') not like 'acp/%'` : sql``})`;
+        const crewStep = input.crewStep && {
+          tenantId: input.tenantId,
+          runId: input.crewStep.runId,
+          runRef: input.runRef,
+        };
+        const parkedStep =
+          crewStep && input.crewStep?.undone && !input.stopped
+            ? sql`when ${stepParked(crewStep)} then ${tasks.status}`
+            : sql``;
         await database
           .update(tasks)
           .set({
             status: input.failed
               ? "failed"
-              : sql`case when ${waiting} is not null then 'needs_action'::task_status else ${input.stopped ? "failed" : "awaiting_review"}::task_status end`,
+              : sql`case when ${waiting} is not null then 'needs_action'::task_status ${parkedStep} else ${input.stopped ? "failed" : "awaiting_review"}::task_status end`,
             ...(input.voided
               ? {
                   // Whoever knows what became of the action it had stopped for may have been here first.
@@ -700,6 +726,7 @@ export function createTaskProjector(
                     sql`not (${tasks.status} = 'failed' and ${tasks.channelRef} is distinct from ${input.keepVoidedOutside} and coalesce(${tasks.lastError}, '') in ${[...VOIDED_WORDS]})`,
                   ]
                 : []),
+              ...(crewStep ? [not(stepCalledOff(crewStep))] : []),
               ...(input.pipelineRunId
                 ? [
                     sql`exists (select 1 from ${groupTaskRuns} where ${groupTaskRuns.id} = ${input.pipelineRunId} and ${groupTaskRuns.tenantId} = ${input.tenantId} and ${groupTaskRuns.status} not in ('aborted', 'failed'))`,

@@ -33,6 +33,7 @@ import {
 } from "../src/team-bots/team-bots";
 import { accessHeldSince } from "../src/tenant/access";
 import { asPlatform, currentTenant, runAsTenant } from "../src/tenant/context";
+import { createAccountService } from "../src/xiongbao-account/service";
 import {
   configureSignIn,
   endRunsAtCut,
@@ -186,7 +187,7 @@ function inProcessAccount(actor: AgentActor, botId: string) {
 }
 
 /** One callback, exactly as an external agent sends it: token header, signed run, no session. */
-async function callBack(
+function callBack(
   token: string,
   botId: string,
   actorId: string,
@@ -194,6 +195,50 @@ async function callBack(
   runId = `${suite}-${randomUUID()}`,
   signed: Partial<RunAssertion> = {},
 ) {
+  return present(
+    token,
+    mintRunAssertion({ botId, actorId, runId, ...signed }, KEY),
+    via,
+  );
+}
+
+type Route = {
+  request: (url: string, init: RequestInit) => Response | Promise<Response>;
+};
+
+/** The same route in a server process of its own, which knows only what the database holds. */
+async function ownProcess(): Promise<Route & { stop: () => void }> {
+  const child = Bun.spawn(
+    [
+      "bun",
+      new URL("./support/agent-call-process.ts", import.meta.url).pathname,
+    ],
+    {
+      env: { ...process.env, AGENT_CALL_KEY: KEY },
+      stdout: "pipe",
+      stderr: "inherit",
+    },
+  );
+  // Left open once the port is read: what the process logs after that has somewhere to go.
+  const out = child.stdout.getReader();
+  const text = new TextDecoder();
+  let said = "";
+  for (;;) {
+    const { done, value } = await out.read();
+    if (done) throw new Error(`the server process ended: ${said}`);
+    said += text.decode(value, { stream: true });
+    const port = /^port (\d+)$/m.exec(said)?.[1];
+    if (port)
+      return {
+        request: (url, init) =>
+          fetch(`http://127.0.0.1:${port}${new URL(url).pathname}`, init),
+        stop: () => child.kill(),
+      };
+  }
+}
+
+/** The same call with a run signed earlier. */
+async function present(token: string, run: string, via: Route = app) {
   const response = await via.request(
     "http://xiongbao.local/api/agent-tools/call",
     {
@@ -205,7 +250,7 @@ async function callBack(
       body: JSON.stringify({
         name: toolName,
         args: {},
-        run: mintRunAssertion({ botId, actorId, runId, ...signed }, KEY),
+        run,
       }),
     },
   );
@@ -384,6 +429,72 @@ describe("a callback with a Bot's own token", () => {
       configureSignIn({});
     }
   });
+
+  test.each(["once the account was back", "during the cut"])(
+    "signed before the cut of its person's 熊宝 account, is still refused when the server restarted %s; one signed since the account is back is not",
+    async (restarted) => {
+      const { botId, token } = await createBot("private");
+      const accountId = randomUUID();
+      let disabled = false;
+      const nobody = async () => {
+        throw new Error("nothing here signs in, pays or makes somebody");
+      };
+      const service = createAccountService({
+        database,
+        client: {
+          user: async () => ({ id: accountId, userName: "熊宝", disabled }),
+          exchange: nobody,
+          entitlement: nobody,
+        },
+        createUser: nobody,
+      });
+      const sign = (endsWithAccount?: string) =>
+        mintRunAssertion(
+          {
+            botId,
+            actorId: owner.id,
+            runId: `${suite}-${randomUUID()}`,
+            ...(endsWithAccount ? { endsWithAccount } : {}),
+          },
+          KEY,
+        );
+      await as(owner, () =>
+        database
+          .insert(xiongbaoAccountLinks)
+          .values({ userId: owner.id, accountId, userName: "熊宝" })
+          .onConflictDoUpdate({
+            target: xiongbaoAccountLinks.userId,
+            set: { accountId, disabled: false },
+          }),
+      );
+      const [ends, asOwn] = [sign(`${suite}-${randomUUID()}`), sign()];
+      let running = await ownProcess();
+      const use = async (run: string) =>
+        (await present(token, run, running)).status;
+      try {
+        expect([await use(ends), await use(asOwn)]).toEqual([200, 200]);
+        disabled = true;
+        expect(await service.check(accountId)).toBe("closed");
+        if (restarted === "during the cut") {
+          running.stop();
+          running = await ownProcess();
+        } else expect(await use(ends)).toBe(401);
+        disabled = false;
+        expect(await service.check(accountId)).toBe("active");
+        if (restarted !== "during the cut") {
+          running.stop();
+          running = await ownProcess();
+        }
+        const since = sign(`${suite}-${randomUUID()}`);
+        expect([await use(ends), await use(asOwn), await use(since)]).toEqual([
+          401, 200, 200,
+        ]);
+      } finally {
+        running.stop();
+      }
+    },
+    60_000,
+  );
 
   test("for a hop, is refused once the hop or the run answering it was cut; a turn the person let go on since is not", async () => {
     const { botId, token } = await createBot("private");
