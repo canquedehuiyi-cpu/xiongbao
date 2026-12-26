@@ -820,13 +820,26 @@ test("手机报来过，本人又在网页上点了同意：两条都留，以�
   expect(await restarted.due(userId)).toBe(false);
 });
 
-test("报来的熊宝账号不是现在绑定的那个：不记，也不答「已同意」", async () => {
+test("核对完账号、记下同意以前换绑了：不记，也不答「已同意」", async () => {
   configureConsentGate(consent);
   const id = newAccount();
   await invite(id);
   const userId = await signedUp(id);
-  await relink(userId, newAccount());
-  const call = await phoneFor(id);
+  // 换绑好了再报来的，进门核对账号那一步就认不出他了；只有这一刻换绑，才轮到记的时候来拦。
+  const call = await phoneFor(
+    id,
+    createPhoneMcpRoutes({
+      ...phoneDeps,
+      legal: {
+        ...consent,
+        ...TEXTS,
+        accept: async (person, by) => {
+          await relink(person, newAccount());
+          return consent.accept(person, by);
+        },
+      },
+    }),
+  );
   expect(await call("acceptTerms", tapped())).toMatchObject({
     refused: true,
     error: { code: "account_mismatch" },
