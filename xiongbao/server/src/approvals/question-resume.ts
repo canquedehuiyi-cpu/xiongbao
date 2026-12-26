@@ -88,9 +88,12 @@ export async function resumePersonQuestion(input: {
       latest?.status === "waiting" &&
       latest.waiting?.kind === PERSON_QUESTION_WAITING
     ) {
-      await input.responsibilities.resumeWaiting(ownerUserId, latest.id, {
-        content: `The person answered: ${input.response}`,
-      });
+      await input.responsibilities.resumeWaiting(
+        ownerUserId,
+        latest.id,
+        { content: `The person answered: ${input.response}` },
+        answered,
+      );
       return { replyText: "", responsibilityId: responsibility.id };
     }
     // Whether the goal is on trial is the goal's now, not what it was when the question was asked.

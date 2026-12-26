@@ -1,10 +1,6 @@
 import "./bot-route-default-agent.fixture";
 
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
-import {
-  CopilotKitContext as ChatRuntimeContext,
-  type CopilotKitContextValue as ChatRuntimeValue,
-} from "@copilotkit/react-core/v2/context";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -25,6 +21,7 @@ import {
 import { type AgentProfile, agentKeys } from "@/lib/agents/queries";
 import { queryClient as appQueryClient } from "@/query-client";
 import { Route as BotRoute } from "@/routes/_authed/_app/bot";
+import { ChatCoreProvider } from "./chat-core-provider";
 import { editRoute } from "./route-sandbox";
 
 let originalRect: typeof HTMLElement.prototype.getBoundingClientRect;
@@ -152,14 +149,12 @@ const routeTree = rootRoute.addChildren([
 
 /** Which agents were told to end their turn. The packaged chat itself is a stand-in here. */
 const stoppedAgents: string[] = [];
-const runtime = {
-  copilotkit: {
-    subscribe: () => ({ unsubscribe: () => undefined }),
-    getAgent: (agentId: string) => ({ agentId }),
-    stopAgent: ({ agent }: { agent: { agentId: string } }) =>
-      stoppedAgents.push(agent.agentId),
-  },
-} as unknown as ChatRuntimeValue;
+const core = {
+  subscribe: () => ({ unsubscribe: () => undefined }),
+  getAgent: (agentId: string) => ({ agentId }),
+  stopAgent: ({ agent }: { agent: { agentId: string } }) =>
+    stoppedAgents.push(agent.agentId),
+};
 
 function renderBot(queryClient: QueryClient, initialEntry = "/bot") {
   const router = createRouter({
@@ -167,11 +162,11 @@ function renderBot(queryClient: QueryClient, initialEntry = "/bot") {
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
   });
   return render(
-    <ChatRuntimeContext.Provider value={runtime}>
+    <ChatCoreProvider core={core}>
       <QueryClientProvider client={queryClient}>
         <RouterProvider router={router} />
       </QueryClientProvider>
-    </ChatRuntimeContext.Provider>,
+    </ChatCoreProvider>,
   );
 }
 

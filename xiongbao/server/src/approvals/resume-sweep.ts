@@ -9,7 +9,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { headlessTurnRefusal } from "../admin/controls";
 import type { AgentActor } from "../agents/profile-types";
-import { type AuditInitiator, carriedOnBy } from "../audit";
+import { type AuditInitiator, carriedOnBy, goesOn } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import type { GroupConversations } from "../channels/group";
 import type { ChannelStore } from "../channels/routes";
@@ -429,6 +429,19 @@ export function createApprovalResumeTick(deps: {
               }: Parameters<ApprovalResumeDependencies["continue"]>[0],
               turn: { started: boolean },
             ): Promise<void> => {
+              const request = await approvalService.store.get(
+                input.ownerUserId,
+                approvalId,
+              );
+              // Said no to, or withdrawn, it goes on without the step: nobody asked for the rest.
+              const resumed = goesOn(
+                snapshot,
+                request.decision &&
+                  request.decision !== "deny" &&
+                  request.decidedAt
+                  ? { at: request.decidedAt.toISOString() }
+                  : undefined,
+              );
               const [waitingRun] = await database
                 .select({ id: responsibilityRuns.id })
                 .from(responsibilityRuns)
@@ -444,13 +457,10 @@ export function createApprovalResumeTick(deps: {
                   input.ownerUserId,
                   waitingRun.id,
                   result,
+                  resumed,
                 );
                 return;
               }
-              const request = await approvalService.store.get(
-                input.ownerUserId,
-                approvalId,
-              );
               /*
                * ASKING AGAIN IS WHERE THE TURN STOPS, NOT A FAILURE. A carried-on turn that reaches
                * another action needing the person opens its own request and stops on it, nothing
@@ -513,15 +523,7 @@ export function createApprovalResumeTick(deps: {
                       agentId: request.action.botId,
                       threadId: snapshot.threadId,
                       instruction: "",
-                      initiator: carriedOnBy(
-                        snapshot.initiator,
-                        // Said no to, or withdrawn, it goes on without the step: nobody asked for the rest.
-                        request.decision &&
-                          request.decision !== "deny" &&
-                          request.decidedAt
-                          ? { at: request.decidedAt.toISOString() }
-                          : undefined,
-                      ),
+                      initiator: carriedOnBy(snapshot.initiator, resumed),
                       continuation: { snapshot, result, messageId },
                     }).catch(async (error: unknown) => {
                       throw await saidAtCut(error);

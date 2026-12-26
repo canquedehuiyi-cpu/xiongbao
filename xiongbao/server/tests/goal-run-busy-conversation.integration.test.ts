@@ -245,15 +245,21 @@ test("a run refused because its conversation is busy waits, then runs once it is
 });
 
 /*
- * What it switches off in that turn is then the person's word, not its own decision (`inTurnOfItsOwn` in
- * agents/run-mode.ts), and takes back what it had waiting.
+ * What it does then counts from there (`threads/called-off.ts`): the run may wait for its conversation, and
+ * they may say 「停止」 meanwhile. What it switches off is their word where they had told it something
+ * (`switchedOffBy` in agents/run-mode.ts).
  */
+const AT = "2026-12-01T08:00:00.000Z";
 test.each([
-  [PERSON_QUESTION_WAITING, { resumed: { said: true } }],
-  ["approval", {}],
-])(
-  "a run that waited on %s goes on knowing whether its person had told it something",
-  async (kind, more) => {
+  [PERSON_QUESTION_WAITING, { said: true, at: AT }, { said: true, at: AT }],
+  // Answered under a version that did not say when.
+  [PERSON_QUESTION_WAITING, undefined, { said: true }],
+  ["approval", { at: AT }, { at: AT }],
+  ["approval", { turn: "the-turn-before" }, { turn: "the-turn-before" }],
+  ["approval", undefined, undefined],
+] as const)(
+  "a run that waited on %s and is answered with %j goes on knowing how its person came back to it",
+  async (kind, given, resumed) => {
     const runId = await runNow();
     await sweep();
     const { responsibilityId } = await runOf(runId);
@@ -281,12 +287,18 @@ test.each([
       })
       .where(eq(responsibilityRuns.id, runId));
     expect(
-      await store.resumeWaiting(ownerId, runId, {
-        content: "The person answered: 把它停掉。",
-      }),
+      await store.resumeWaiting(
+        ownerId,
+        runId,
+        { content: "The person answered: 把它停掉。" },
+        given,
+      ),
     ).toBe(true);
     await sweep();
-    expect(initiators).toEqual([own, { ...own, ...more }]);
+    expect(initiators).toEqual([
+      own,
+      { ...own, ...(resumed ? { resumed } : {}) },
+    ]);
   },
 );
 

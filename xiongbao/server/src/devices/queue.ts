@@ -95,7 +95,9 @@ export type QueuedOrigin = {
   /** The turn that asked, and what had arranged it (`arrangementOf`): what can still be taken back. */
   runId?: string;
   by?: string;
-  /** When the person approved it, where they did. */
+  /** The turn that one is still part of, where nobody came back to it after a wait (`goesOn` in audit.ts). */
+  turn?: string;
+  /** When the person approved it or came back to its turn, where they did. */
   decidedAt?: string;
   /** When it was asked for (`askedAt`), written by the queue. */
   askedAt?: string;
@@ -148,6 +150,7 @@ function originOf(value: unknown): QueuedOrigin | null {
     "toolCallId",
     "runId",
     "by",
+    "turn",
     "decidedAt",
     "askedAt",
   ] as const) {

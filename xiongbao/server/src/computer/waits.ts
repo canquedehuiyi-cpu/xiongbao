@@ -219,7 +219,7 @@ export type WaitGateway = Pick<ComputerGateway, "control" | "snapshot">;
 
 export type Reading =
   | { open: true }
-  /** `handedBackAt`: when the person was done, where they did it and the computer says when. */
+  /** `handedBackAt`: when the person was done, where they said so and the computer says when. */
   | { open: false; result: Record<string, unknown>; handedBackAt?: string };
 
 /**
@@ -235,6 +235,10 @@ export function handedBack(reason: string): string {
     "person, in one short sentence, what you are doing next; if nothing is left to do, tell them it is done."
   );
 }
+
+/** A computer's own clock may be ahead: a moment it gives is never after now. */
+const notAhead = (at: string) =>
+  Date.parse(at) > Date.now() ? new Date().toISOString() : at;
 
 /** Where a takeover request stands: still with the person, or over, and what the Bot is told if so. */
 export async function readHandoff(
@@ -268,7 +272,9 @@ export async function readHandoff(
         ...snapshot,
         requestId: request.id,
       },
-      ...(current.finishedAt ? { handedBackAt: current.finishedAt } : {}),
+      ...(current.finishedAt && !current.leftOpen
+        ? { handedBackAt: notAhead(current.finishedAt) }
+        : {}),
     };
   }
   return {

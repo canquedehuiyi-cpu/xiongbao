@@ -2116,7 +2116,8 @@ export function createComputerGateway(
     const initiator = actor.initiator ?? continuation?.initiator;
     const by = arrangementOf(initiator);
     // The step approved, or its turn gone on with: the person's last word on it.
-    const wanted = decidedAt?.toISOString() ?? initiator?.resumed?.at;
+    const { at: cameBackAt, turn } = initiator?.resumed ?? {};
+    const wanted = decidedAt?.toISOString() ?? cameBackAt;
     const origin = threadId
       ? {
           botId: seat.botId,
@@ -2127,6 +2128,7 @@ export function createComputerGateway(
             : {}),
           ...(runId ? { runId } : {}),
           ...(by ? { by } : {}),
+          ...(turn ? { turn } : {}),
           ...(wanted ? { decidedAt: wanted } : {}),
         }
       : undefined;
