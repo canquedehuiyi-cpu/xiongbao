@@ -1,5 +1,6 @@
 tests/account-argument.test.ts
 tests/account-closure.integration.test.ts
+tests/account-invitation.integration.test.ts
 tests/account-sign-in.integration.test.ts
 tests/acp-agent.test.ts
 tests/acp-cloud.test.ts
@@ -894,6 +895,7 @@ tests/staffing-store.integration.test.ts
 tests/stall-guard.test.ts
 tests/starter-tour-routes.test.ts
 tests/step-hints.test.ts
+tests/stop-revoked-manual.integration.test.ts
 tests/stream-keep-alive.test.ts
 tests/subagent-budget.test.ts
 tests/subagent-folding.test.ts
