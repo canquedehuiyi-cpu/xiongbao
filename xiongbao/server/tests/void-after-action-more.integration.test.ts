@@ -444,7 +444,9 @@ test("流程的第一步发了邮件、做完了，第二步停在没批准的�
   await stop(id);
   await back(id);
   const over = await run();
-  expect(over.steps.map(({ state, error }) => ({ state, error }))).toEqual([
+  expect(
+    over.steps.map(({ state, error }) => ({ state, error })),
+  ).toStrictEqual([
     { state: "done", error: undefined },
     { state: "failed", error: VOIDED_REASON },
   ]);
