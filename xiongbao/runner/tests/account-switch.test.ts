@@ -572,6 +572,129 @@ test("a runner left running for an account whose computer was removed ends too, 
   expect(await pc.stop()).toContain("另一个设备端要用这台电脑上的文件");
 }, 60_000);
 
+/**
+ * Leaves the command that starts it at once, as tmux, a daemon or `setsid` does, and goes on by itself:
+ * a line each 50 ms, by the full path, so it follows nobody when folders are moved. `late.pid` is its
+ * own number. As Bun, and as a program of the system itself, whose environment macOS shows nobody.
+ */
+const DAEMON = join(scratch, "daemon.js");
+writeFileSync(
+  DAEMON,
+  `const fs = require("node:fs"), path = require("node:path");
+const [mode, folder = process.cwd()] = process.argv.slice(2);
+if (mode === "start") {
+  const { spawn } = require("node:child_process");
+  spawn(process.execPath, [__filename, "work", folder], { detached: true, stdio: "ignore" }).unref();
+} else {
+  fs.writeFileSync(path.join(folder, "late.pid"), String(process.pid));
+  setInterval(() => fs.appendFileSync(path.join(folder, "late.txt"), "甲的订单\\n"), 50);
+}`,
+);
+const DAEMONS = {
+  "a program of its own": `"${process.execPath}" "${DAEMON}" start`,
+  "a shell of the system": `perl -MPOSIX -e 'fork and exit; POSIX::setsid(); exec "/bin/sh", "-c", q(echo $$ > "$PWD/late.pid"; while :; do echo 甲的订单 >> "$PWD/late.txt"; sleep 0.05; done)' > /dev/null 2>&1 < /dev/null &`,
+};
+/** One that has ended and was not collected yet still has its number. */
+const isAlive = (pid: number) =>
+  /^[^Z\s]/.test(
+    Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)]).stdout.toString(),
+  );
+
+for (const [kind, command] of Object.entries(DAEMONS))
+  for (const end of ["as it should", "killed"] as const)
+    test(`what left its command behind does not go on into the next account's folder: ${kind}, the runner ended ${end}`, async () => {
+      if (process.platform === "win32") return; // The device app's job object ends what it ran there.
+      const pc = await jias();
+      const workspace = join(pc.data, "runner-workspace");
+      expect(await pc.ask("jia", "exec", { command })).toMatchObject({
+        ok: true,
+      });
+      await until("it goes on", () => existsSync(join(workspace, "late.txt")));
+      const pid = Number(readFileSync(join(workspace, "late.pid"), "utf8"));
+      cleanups.push(() => {
+        if (isAlive(pid)) process.kill(pid, "SIGKILL");
+      });
+      // The same person's own program, in the same folder, is nobody's to end.
+      const theirs = Bun.spawn(["sleep", "60"], {
+        cwd: workspace,
+        stdin: "ignore",
+      });
+      cleanups.push(() => theirs.kill());
+
+      if (end === "killed") await pc.stop("SIGKILL");
+      else {
+        await pc.stop();
+        expect(isAlive(pid)).toBe(false);
+      }
+      await pc.pair("yi");
+      expect(isAlive(pid)).toBe(false);
+      await Bun.sleep(300);
+      expect(await pc.ask("yi", "files.list", {})).toMatchObject({
+        ok: true,
+        output: { entries: [] },
+      });
+      expect(theirs.exitCode).toBeNull();
+      // What it wrote until then is 甲's, and is there again.
+      await pc.pair("jia");
+      expect(await pc.ask("jia", "files.read", { path: "late.txt" })).toEqual(
+        expect.objectContaining({ ok: true }),
+      );
+    }, 60_000);
+
+test("what a coworker left running in a shared folder ends with the account too", async () => {
+  if (process.platform === "win32") return;
+  const pc = await jias();
+  await pc.ask("jia", "exec", {
+    root: pc.shared.ref,
+    writable: true,
+    command: DAEMONS["a program of its own"],
+  });
+  await until("it goes on", () => existsSync(join(pc.contracts, "late.txt")));
+  const pid = Number(readFileSync(join(pc.contracts, "late.pid"), "utf8"));
+  cleanups.push(() => {
+    if (isAlive(pid)) process.kill(pid, "SIGKILL");
+  });
+  await pc.stop("SIGKILL");
+  await pc.pair("yi");
+  expect(isAlive(pid)).toBe(false);
+}, 60_000);
+
+test("a command that was cut off by the end of the runner is not written down as done", async () => {
+  const pc = await jias();
+  const work = { command: `bun "${SLOW}"` };
+  void pc.ask("jia", "exec", work, "job-1");
+  await until("it runs", () =>
+    existsSync(join(pc.data, "runner-workspace", "ran.txt")),
+  );
+  await pc.pair("yi");
+  await pc.pair("jia");
+  expect(await pc.ask("jia", "exec", work, "job-1")).toMatchObject({
+    ok: false,
+    outcomeUnknown: true,
+  });
+}, 60_000);
+
+test("another account's record cannot be read: a third one is refused before its code is spent, and told which file", async () => {
+  const pc = await jias();
+  await pc.pair("yi");
+  const boxes = join(pc.data, "runner-accounts");
+  const [note = ""] = readdirSync(boxes)
+    .map((box) => join(boxes, box, "runner-account.json"))
+    .filter(existsSync);
+  // A folder in its place is there and cannot be read, for whoever asks.
+  renameSync(note, `${note}.kept`);
+  mkdirSync(note);
+  await pc.stop();
+  const code = pc.server.code("bing");
+  await expect(pc.start("bing", code)).rejects.toThrow(note);
+  await pc.start("yi");
+  rmdirSync(note);
+  renameSync(`${note}.kept`, note);
+  // Still good, and good for one account only.
+  await pc.start("bing", code);
+  expect(pc.told("bing")).toEqual(NOTHING);
+}, 60_000);
+
 test("files in use, and the same account connects again: nothing has to be moved, so it does", async () => {
   const pc = await jias();
   await pc.stop();

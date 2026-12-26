@@ -355,6 +355,8 @@ export type ShellOptions = {
    * What the command leaves in the background stays in that group.
    */
   onSpawn?: (pid: number) => void;
+  /** With `oneShot`: laid over the environment each command gets. */
+  env?: Record<string, string>;
 };
 
 /**
@@ -490,6 +492,7 @@ export function createShell(
           started,
           timeoutMs,
           onSpawn: options.onSpawn,
+          env: options.env,
         });
 
       /*
@@ -593,6 +596,7 @@ async function runOnce(input: {
   timeoutMs: number;
   runAs?: { key: string; launcher: string[] };
   onSpawn?: ShellOptions["onSpawn"];
+  env?: ShellOptions["env"];
 }): Promise<ShellResult> {
   const { workspaceDir, sourceEnv, started, timeoutMs, runAs } = input;
   /*
@@ -609,6 +613,7 @@ async function runOnce(input: {
   // The egress filter's address last, so a command cannot be pointed around it.
   const fullEnv = {
     ...environmentForCommand(sourceEnv, workspaceDir),
+    ...input.env,
     ...egressShellEnvironment(),
   };
   // sudo resets its own environment; the helper is given the same map on stdin.

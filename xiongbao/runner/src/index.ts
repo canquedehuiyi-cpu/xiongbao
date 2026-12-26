@@ -31,6 +31,7 @@ import {
   FilesInUse,
   type Held,
   NOT_CONNECTED,
+  NoteUnreadable,
   type OpenAccount,
 } from "./accounts";
 import {
@@ -75,7 +76,9 @@ import {
   createRunnerExecutor,
   type RunnerExecutor,
 } from "./execute";
+import { createGit } from "./git";
 import { createActionJournal } from "./journal";
+import { createLeftovers, type Leftovers } from "./leftovers";
 import { createRedialWait, holdLink, linkTiming } from "./link";
 import { createRootRegistry, type RootMode, type RootRegistry } from "./roots";
 import { createRunnerScreens } from "./screencast";
@@ -1078,6 +1081,9 @@ class NoAnswer extends Error {
   }
 }
 
+/** The code is good, and not that of the only account that could be connected here; it was not spent. */
+class AnotherAccount extends Error {}
+
 async function pair(
   options: Options,
   deviceId: string,
@@ -1113,7 +1119,7 @@ async function pair(
     error?: string;
     otherAccount?: unknown;
   } | null;
-  if (body?.otherAccount === true) throw new FilesInUse(true);
+  if (body?.otherAccount === true) throw new AnotherAccount();
   // Something between here and the server says this much too, whatever became of the code.
   if (response.ok ? !body?.token : response.status >= 500) throw new NoAnswer();
   if (!body?.token) {
@@ -1221,6 +1227,8 @@ const NOT_CHANGED =
 /** It was not. Whoever pressed a button never saw a code: the window speaks of it to whoever typed one. */
 const CODE_SPENT =
   "服务器已经同意连接，但原来账号的文件正在使用，收不起来，所以这次没有连上。请关掉打开着这些文件的程序或文件夹窗口，再连接一次。";
+const othersUnreadable = (file: string) =>
+  `读不出这台电脑上另一个账号留下的记录，分不清哪些文件是谁的，所以这次没有连接，文件和账号都没有变。读不出的是「${file}」。请重新启动电脑，再试一次。`;
 const pairedElsewhere = (server: string) =>
   `runner: this machine is already paired to ${server}. Remove it on that deployment's Devices screen before pointing it somewhere else.`;
 /** Read in the device window as it stands. */
@@ -1370,6 +1378,8 @@ export async function main(
   if (parsed.pair) {
     let before: Before = "untouched";
     let stoppedOne = false;
+    /** Why no other account than the one from before can be connected here. */
+    let inTheWay: FilesInUse | NoteUnreadable | undefined;
     try {
       await accounts.takeOver(true, () => {
         stoppedOne = true;
@@ -1382,9 +1392,13 @@ export async function main(
           accounts.rehearse();
           return { openAccount };
         } catch (error) {
+          const isInTheWay =
+            (error instanceof FilesInUse && error.whole) ||
+            error instanceof NoteUnreadable;
+          if (!isInTheWay) throw error;
+          inTheWay = error;
           // For the same account nothing has to be moved. Whose the code is, only the server knows.
-          if (!(error instanceof FilesInUse && error.whole && openAccount))
-            throw error;
+          if (!openAccount) throw error;
           return { openAccount, onlyOpenAccount: true as const };
         }
       });
@@ -1402,18 +1416,18 @@ export async function main(
         openJournal(next);
         return next;
       });
-    } catch (error) {
+    } catch (thrown) {
+      const error = thrown instanceof AnotherAccount ? inTheWay : thrown;
       if (error instanceof NoAnswer) before = "unsure";
       console.error(notPaired(before));
       if (stoppedOne) console.error(STOPPED_FOR_THIS);
       if (!(error instanceof AccountsError)) throw error;
-      console.error(
-        !(error instanceof FilesInUse)
-          ? error.message
-          : before === "untouched"
-            ? NOT_CHANGED
-            : CODE_SPENT,
-      );
+      let why = error.message;
+      if (error instanceof FilesInUse)
+        why = `${before === "untouched" ? NOT_CHANGED : CODE_SPENT}${error.detail}`;
+      if (error === inTheWay && error instanceof NoteUnreadable)
+        why = othersUnreadable(error.file);
+      console.error(why);
       return 2;
     }
     console.log(`runner: paired as ${deviceId}`);
@@ -1503,11 +1517,12 @@ export async function main(
   desktopControl.onStop(() => desktopBeat.now?.());
   // --- end desktop control ---
   const commands = createCommandGroups();
+  leftovers = createLeftovers(paths);
   const executor = createRunnerExecutor(
     paths.workspaceDir,
     browser,
     roots,
-    undefined,
+    createGit({ env: leftovers.mark }),
     appHost,
     {
       // --- app discovery (sub-project 3) ---
@@ -1528,6 +1543,7 @@ export async function main(
       }),
       // --- end desktop control ---
       commands,
+      mark: leftovers.mark,
     },
   );
   running = executor;
@@ -1544,6 +1560,7 @@ export async function main(
     apps: (ref) => apps.byRef(ref) ?? null,
     adapterDir: acpAdapterDir(parsed.paths.dataDir),
     beginWork,
+    mark: leftovers.mark,
   });
   runningAcp = acpHost;
 
@@ -1555,7 +1572,9 @@ export async function main(
     over: (reason, code) => {
       serving = false;
       // Before anything that takes a while: what they work in may be the next account's already.
+      journal?.cutOff();
       commands.endAll();
+      leftovers?.end();
       if (code === 2) console.error(reason);
       void shutDown(reason, code);
     },
@@ -1591,6 +1610,7 @@ const SHUTDOWN_BUDGET_MS = 8_000;
 
 let running: RunnerExecutor | undefined;
 let runningAcp: AcpHost | undefined;
+let leftovers: Leftovers | undefined;
 let stopping = false;
 
 /**
@@ -1627,6 +1647,8 @@ async function shutDown(reason: string, code = 0): Promise<void> {
   } catch {
     // Best effort. A browser that would not close is not a reason to stay alive.
   }
+  // What left its command behind goes on otherwise. The commands' own groups end with the process.
+  leftovers?.end({ mine: true });
   process.exit(code);
 }
 
