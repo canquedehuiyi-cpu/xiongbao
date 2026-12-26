@@ -42,7 +42,11 @@ import {
   isPersonTenant,
   isTenantFramed,
 } from "../tenant/context";
-import { askedThenStopped, saidAll } from "../threads/stopped-runs";
+import {
+  askedThenStopped,
+  isTimedByItself,
+  saidAll,
+} from "../threads/stopped-runs";
 import {
   apartFromCarriedOnCard,
   asBoardTurn,
@@ -159,6 +163,7 @@ export function createTurnRunner(
     answered: serverTurnAnswered,
     scope: serverTurnScope,
     observeTurn: serverTurnObserved,
+    timedByItself: isTimedByItself,
     // The stopped turn's files are listed after its stop, and that wait may take as long as the lister does.
     observeGraceMs: TURN_ARTIFACTS_DEADLINE_MS,
     ...options,
