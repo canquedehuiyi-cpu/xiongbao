@@ -213,5 +213,8 @@ test("a refused code says that the connection there was has stopped too, and off
   const said = form.slice(0, form.indexOf("</form>"));
   expect(said).toContain('<div id="form-stopped" hidden>');
   expect(said).toContain("这台电脑原来的连接也停了");
-  expect(said).toContain('<button id="form-restart" type="button">');
+  // It submits nothing, and does not look like the main button of the form.
+  expect(said).toContain(
+    '<button id="form-restart" type="button" class="quiet">',
+  );
 });
