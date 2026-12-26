@@ -32,6 +32,11 @@ import { assertPersonTenant, runAsTenant } from "../tenant/context";
 import { markUntrusted } from "../untrusted-content";
 import { automationFlowInputs } from "../wakerflows/plan";
 import type { WakerFlowStore } from "../wakerflows/store";
+import {
+  type SignInOfWork,
+  WORK_CUT_REASON,
+  withWorkSignIn,
+} from "../xiongbao-account/sign-in";
 import type { AutomationFiring, AutomationStore } from "./store";
 import type { AutomationEvent } from "./sweep";
 import { AutomationRefusedError, type AutomationTargetExecutor } from "./types";
@@ -97,6 +102,8 @@ export type WakerAutomationExecutorDeps = {
   board?: AutomationBoard;
   quota?: Pick<QuotaService, "assertCapacity">;
   accessRevokedOf?: (userId: string) => Promise<boolean>;
+  /** 这件活凭哪种登录安排的，是不是因为熊宝账号断开了不能跑（`xiongbao-account/sign-in.ts`）。 */
+  signInOf?: SignInOfWork;
   isBotPaused?: (ownerUserId: string, agentId: string) => Promise<boolean>;
   deviceIdOf?: (agentId: string) => Promise<string | null>;
   /**
@@ -373,6 +380,7 @@ export function createWakerAutomationExecutor(
     ): Promise<void> {
       const flows = deps.wakerflows;
       if (!flows) return;
+      let signIn: Awaited<ReturnType<SignInOfWork>> | undefined;
       try {
         if (await deps.accessRevokedOf?.(ownerUserId)) {
           await store.finishFiring(
@@ -380,6 +388,11 @@ export function createWakerAutomationExecutor(
             "skipped",
             AUTOMATION_SKIPPED_ACCESS_REVOKED,
           );
+          return;
+        }
+        signIn = await deps.signInOf?.(ownerUserId, automation);
+        if (signIn?.cut) {
+          await store.finishFiring(firing.id, "skipped", WORK_CUT_REASON);
           return;
         }
       } catch (error) {
@@ -404,12 +417,15 @@ export function createWakerAutomationExecutor(
           return;
         }
         // The month's ceiling is the run-start path's own (one task per step, plus the run's card).
-        ({ status, error: reason } = await flows.start(
-          ownerUserId,
-          ownerUserId,
-          flowId,
-          { requestId: firing.id, revision: flow.revision, inputs },
-        ));
+        const start = () =>
+          flows.start(ownerUserId, ownerUserId, flowId, {
+            requestId: firing.id,
+            revision: flow.revision,
+            inputs,
+          });
+        ({ status, error: reason } = await (signIn
+          ? withWorkSignIn(ownerUserId, signIn.via, start)
+          : start()));
       } catch (error) {
         if (error instanceof QuotaExceeded) {
           await store.finishFiring(firing.id, "skipped", error.message);
@@ -424,6 +440,8 @@ export function createWakerAutomationExecutor(
       }
       await fail(reason ?? AUTOMATION_FLOW_NOT_STARTED);
     }
+
+    let signIn: Awaited<ReturnType<SignInOfWork>> | undefined;
 
     // 1. The conversation the reply lands in: this automation's own, never the owner's direct one
     // with this Waker, where a scheduled result would land in the middle of work handed over by hand.
@@ -456,6 +474,12 @@ export function createWakerAutomationExecutor(
       // Not agreed to the published terms: skipped, and said as that and not as a pause.
       if (await consentDue(ownerUserId)) {
         await store.finishFiring(firing.id, "skipped", CONSENT_DUE_MESSAGE);
+        return;
+      }
+
+      signIn = await deps.signInOf?.(ownerUserId, automation);
+      if (signIn?.cut) {
+        await store.finishFiring(firing.id, "skipped", WORK_CUT_REASON);
         return;
       }
 
@@ -506,23 +530,28 @@ export function createWakerAutomationExecutor(
       "components" | "attachments"
     > = {};
     try {
-      ({ replyText, ...produced } = await deps.runTurn({
-        ownerUserId,
-        routineId: `automation:${automation.id}`,
-        agentId,
-        threadId: channel.threadId,
-        instruction: automationInstruction(
-          automation.name,
-          event,
-          target.instruction,
-        ),
-        // Names this firing, so the approval it may stop for can settle it (`firingOfInitiator`).
-        initiator: automationFiringInitiator(firing.id),
-        // The card's key, so the model this turn ran on is read back onto the card.
-        runRef,
-        // The card opened above is this firing's record; the runner files none of its own.
-        cardOwnedByCaller: carded,
-      }));
+      const { threadId } = channel;
+      const turn = () =>
+        deps.runTurn({
+          ownerUserId,
+          routineId: `automation:${automation.id}`,
+          agentId,
+          threadId,
+          instruction: automationInstruction(
+            automation.name,
+            event,
+            target.instruction,
+          ),
+          // Names this firing, so the approval it may stop for can settle it (`firingOfInitiator`).
+          initiator: automationFiringInitiator(firing.id),
+          // The card's key, so the model this turn ran on is read back onto the card.
+          runRef,
+          // The card opened above is this firing's record; the runner files none of its own.
+          cardOwnedByCaller: carded,
+        });
+      ({ replyText, ...produced } = await (signIn
+        ? withWorkSignIn(ownerUserId, signIn.via, turn)
+        : turn()));
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) {
         await store.finishFiring(firing.id, "waiting", error.message);

@@ -500,6 +500,8 @@ policies apply. See [OpenAI WebRTC](https://developers.openai.com/api/docs/guide
 | `SIGNUP_MODE`                | Who may become a new account: `invite` (the default) or `open`. Any other value is refused at start-up. See below. |
 | `XIONGBAO_ORGANIZATION_AUTH_URL` | A XiongBao Work deployment that verifies employee identity and roles. Decides sign-in ahead of `XIONGBAO_SINGLE_USER`. |
 
+用熊宝账号登录和手机远程派任务的变量见[熊宝账号与手机任务](phone-tasks.md)。
+
 **Some variables belong to the desktop app, not to you.** A desktop installation runs the
 [personal edition](personal-edition.md#xiongbao-work-desktop), so it writes `XIONGBAO_EDITION=personal`,
 `TENANT_PACKAGE_DIR=../examples/personal` and `COMPUTER_PERSON_ID=personal`, and writes

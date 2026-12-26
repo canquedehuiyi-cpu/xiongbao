@@ -103,6 +103,9 @@ class Scripted extends AbstractAgent {
   run(): Observable<BaseEvent> {
     return this.stream.asObservable();
   }
+  override abortRun(): void {
+    this.stream.complete();
+  }
 }
 
 const textTurn = (threadId: string, runId: string, deltas: number) => {
@@ -208,6 +211,29 @@ function start(runner: PostgresAgentRunner, tenant: string, threadId: string) {
     },
   };
 }
+
+test("停下一个租户的全部轮次：他的两个对话都停，别人的照跑", async () => {
+  const [gone, other] = [await person("gone"), await person("other")];
+  const runner = new PostgresAgentRunner(database);
+  const mine = ["a", "b"].map((name) => {
+    const threadId = `thread-stop-${name}-${suite}`;
+    const turn = start(runner, gone, threadId);
+    turn.push(textTurn(threadId, turn.runId, 2));
+    return turn;
+  });
+  const threadId = `thread-stop-other-${suite}`;
+  const theirs = start(runner, other, threadId);
+  theirs.push(textTurn(threadId, theirs.runId, 2));
+  await until(async () =>
+    [...mine, theirs].every((turn) => turn.seen.length > 0),
+  );
+
+  expect(await runner.stopTenant(gone)).toBe(2);
+  await until(async () => mine.every((turn) => turn.ended));
+  expect(theirs.ended).toBe(false);
+  await theirs.end();
+  expect(await runner.stopTenant(other)).toBe(0);
+});
 
 describe("a turn is written while it runs", () => {
   test("its events are in the database before it ends, and the end adds only the rest", async () => {

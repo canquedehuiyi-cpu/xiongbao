@@ -239,6 +239,7 @@ import {
 } from "./web-bot-auth";
 import { createWhatIfRoutes } from "./what-if";
 import type { GovernanceReaders } from "./what-if-check";
+import { withRequestSignIn } from "./xiongbao-account/sign-in";
 
 /**
  * How much of a multipart body is boundary, headers and other fields rather than file.
@@ -692,6 +693,10 @@ export function createApp(
   // First, in every auth mode: a page from another website changes nothing here and opens no socket.
   // See request-trust.ts for what passes and why.
   app.use("/api/*", createOriginGuard(config));
+  // 这次请求里安排的活记得住是凭哪种登录（xiongbao-account/sign-in.ts）。用到时才查。
+  app.use("/api/*", (context, next) =>
+    withRequestSignIn(context.req.raw.headers, next),
+  );
   mountProviderOAuthProxy(app, modelProviderProxy);
   mountAgentModelProxy(app, coworker?.agentModel);
 
@@ -797,6 +802,10 @@ export function createApp(
        * that is the same condition `index.ts` builds Better Auth under — see `emailPasswordAvailable`.
        */
       emailPassword: emailPasswordAvailable(config),
+      /** 能不能用熊宝账号登录；`only` 是别的方式只留给管理员应急。 */
+      xiongbaoAccount: config.xiongbaoAccount
+        ? { only: config.xiongbaoAccount.only }
+        : null,
       /*
        * Whether anybody may register here, or only somebody who was invited. The screen leaves out its
        * registration half from this; the refusal is the server's (`auth/sign-up-gate.ts`).

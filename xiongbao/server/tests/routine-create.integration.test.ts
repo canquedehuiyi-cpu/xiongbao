@@ -218,7 +218,7 @@ test("the twenty-first enabled routine is a conflict, not a bad request", async 
   // 409 because nothing in what the caller SENT is wrong: the month's allowance of standing
   // instructions is used up, and the screen's answer to that is "switch one off", not "fix your cron".
   expect(status).toBe(409);
-  expect(body.error).toContain(`${MAX_ENABLED_ROUTINES} routines switched on`);
+  expect(body.error).toContain(`最多同时开着 ${MAX_ENABLED_ROUTINES} 个`);
 });
 
 test("another workspace's coworker answers as if it were not there", async () => {

@@ -221,6 +221,7 @@ import {
 } from "./channels/dispatch";
 import {
   announceRunNotice,
+  announceSessionEnded,
   announceTaskUpdate,
   createChannelEventHub,
   notifyChannelActivity,
@@ -495,7 +496,18 @@ import { createProfileStore } from "./people/profile";
 import { createPeopleStore } from "./people/store";
 import { createPersonaRoutes } from "./personas/routes";
 import { createPersonaTemplateStore } from "./personas/store";
+import {
+  createPhoneMcpRoutes,
+  PHONE_MCP_ROUTE,
+} from "./phone-tasks/mcp-routes";
+import {
+  createPhoneTaskRunner,
+  type PhoneTaskRunner,
+} from "./phone-tasks/runner";
+import { createPhoneTaskStore } from "./phone-tasks/store";
+import { phoneTaskToolsNow } from "./phone-tasks/turn-scope";
 import { createActionStepRunner } from "./pipeline/action-step";
+import { createDecisionReview } from "./pipeline/decision-review";
 import { createPipelineRoutes } from "./pipeline/routes";
 import { createPipelineStore } from "./pipeline/store";
 import { createPipelineStepRunner } from "./pipeline/turn-channel";
@@ -632,6 +644,7 @@ import {
   fetchText as fetchSnsText,
   inboundEmailConfigFromEnv,
 } from "./responsibilities/email";
+import { requireOpenGoal } from "./responsibilities/paused-goal";
 import {
   createSlackTriggerIngest,
   slackAccessFrom,
@@ -802,10 +815,31 @@ import {
 import { createWakerFlowStore, flowRunEventWriter } from "./wakerflows/store";
 import { resolveCrawlService } from "./web/crawl4ai";
 import { resolveSearchProvider } from "./web/search";
-import { webTools } from "./web/tools";
+import { WEB_FETCH_REF, WEB_SEARCH_REF, webTools } from "./web/tools";
 import { readAuditEvent, readWhatIfVocabulary } from "./what-if";
 import { leaveHeld, repeatAfterEach, repeatWithWorkers } from "./work/loop";
 import { createWorkQueue, startWorkOfferedListener } from "./work/queue";
+import { createAccountClient } from "./xiongbao-account/client";
+import { forgetAccountOnly, settleAccountOnly } from "./xiongbao-account/only";
+import {
+  createPausedWork,
+  createPausedWorkRoutes,
+  PAUSED_WORK_ROUTE,
+} from "./xiongbao-account/paused-work";
+import { ACCOUNT_ROUTE, createAccountRoutes } from "./xiongbao-account/routes";
+import { createAccountService } from "./xiongbao-account/service";
+import { createAccountSessions } from "./xiongbao-account/session";
+import {
+  configureSignIn,
+  createSignInOfWork,
+  FLOW_CUT_REASON,
+  ownAlsoEnds,
+  pauseAccountWork,
+} from "./xiongbao-account/sign-in";
+import {
+  ACCOUNT_NOTICE_ROUTE,
+  createAccountNoticeRoutes,
+} from "./xiongbao-account/status-routes";
 
 const config = loadConfig();
 // Before anything resolves a capability or reads an enterprise setting. See edition.ts.
@@ -1377,6 +1411,27 @@ await startupLifecycle.run(async (startup) => {
         materializeUser: organizationUserStore(database),
       })
     : undefined;
+  // 先定下来再建登录：原来的登录关不关，要看有没有人会因此进不来。
+  if (config.xiongbaoAccount) {
+    const { only, blockers } = await settleAccountOnly(
+      {
+        database,
+        client: createAccountClient(config.xiongbaoAccount),
+        initialAdminEmails: config.auth?.initialAdminEmails ?? [],
+      },
+      config.xiongbaoAccount.only,
+    );
+    if (config.xiongbaoAccount.only && !only)
+      console.error(
+        JSON.stringify({
+          type: "xiongbao-account-only-refused",
+          note: "XIONGBAO_ACCOUNT_ONLY 没有生效，原来的登录照旧开着：这些人切换以后会进不来。",
+          count: blockers.length,
+          blockers: blockers.slice(0, 20),
+        }),
+      );
+    config.xiongbaoAccount = { ...config.xiongbaoAccount, only };
+  } else await forgetAccountOnly(database);
   const betterAuth =
     !organizationAuth && config.auth
       ? createAuth(
@@ -1439,6 +1494,20 @@ await startupLifecycle.run(async (startup) => {
    * `/info` in the catalogue frame (`system`), where no person's row and no team row is visible, and
    * refuses this actor every other runtime route, because a thread must belong to somebody (G01-E P16f).
    */
+  const accountWork: Parameters<typeof pauseAccountWork>[0] = {
+    database,
+    abortRun: (input) =>
+      pipelineStore.abort({ ...input, reason: FLOW_CUT_REASON }),
+  };
+  const signInOf = createSignInOfWork(accountWork);
+  configureSignIn({
+    database,
+    accountOnly: config.xiongbaoAccount?.only === true,
+    initialAdminEmails: config.auth?.initialAdminEmails ?? [],
+    sessionOf: async (headers) =>
+      (await asPlatform(() => auth?.api.getSession({ headers })))?.session ??
+      null,
+  });
   const { resolveRequestActor, identifyUser, identifyActor } =
     createRequestActor({
       singleUser: config.singleUser,
@@ -1571,7 +1640,13 @@ await startupLifecycle.run(async (startup) => {
    */
   const approvalQuestions = createApprovalQuestions(
     database,
-    authoriseQuestion,
+    async (question) => {
+      await authoriseQuestion(question);
+      if (question.initiator?.kind === "responsibility")
+        await requireOpenGoal(database, question.actorId, {
+          goalId: question.initiator.id,
+        });
+    },
     boardProjector,
   );
   const taskProjector = withQuestionParking(boardProjector, approvalQuestions);
@@ -1613,6 +1688,14 @@ await startupLifecycle.run(async (startup) => {
     settlement: "database",
     // An external employee's permission is answered by its hirer only (agents/acp/permissions.ts).
     externalAgentHirer: createAcpApprovalHirer(database),
+    beforeDecision: async (ownerUserId, approvalId, decision) => {
+      await requireOpenGoal(database, ownerUserId, { approvalId });
+      await createDecisionReview(pipelineStore)(
+        ownerUserId,
+        approvalId,
+        decision,
+      );
+    },
     // Assigned further down, once delivery is wired.
     notify: (scope, input) => deliveryNotifications(scope, input),
   });
@@ -4014,6 +4097,20 @@ await startupLifecycle.run(async (startup) => {
   });
 
   /*
+   * 熊宝手机端派来的任务（`phone-tasks/`）：同一套无人值守的轮次，员工自己的工具一件都不带，只有这类任务的
+   * 工具，由那一轮的调用方放进范围里。
+   */
+  const phoneTaskTurnRunner = createTurnRunner({
+    turnTimeoutMs: turnTimeoutFor("unattended"),
+    maxToolSegments: toolSegmentsFor("unattended"),
+    intelligence: routineIntelligence,
+    runner: routineAgentRunner,
+    buildAgentFor: (input) =>
+      buildAgentFor({ ...input, toolAllowList: new Set<string>() }),
+    toolsForTurn: async () => [...phoneTaskToolsNow()],
+  });
+
+  /*
    * Generating and updating project wiki books (`project-wiki/runner.ts`): rounds of the Bot's own
    * unattended turn, on the project's own machine. Device mode only: a cloud deployment has no projects.
    */
@@ -4089,6 +4186,7 @@ await startupLifecycle.run(async (startup) => {
     // Spec J5: a ban freezes the queue. Asked here, at the firing, because nothing else on this path
     // consults `revoked_access` — the session and page layers do, a clock does not.
     accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    signInOf,
     // F03：没有模型可调的触发在问额度、开卡之前跳过，和对话同一个判断。
     modelNotConnected: (agentId) =>
       modelNotConnected(database, agentId, deploymentCredential),
@@ -4732,6 +4830,7 @@ await startupLifecycle.run(async (startup) => {
     quota,
     deviceIdOf: deviceIdForBot,
     accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    signInOf,
     machine: computerMachine,
     appsFor: usesDeviceApps,
     disabledFor: (actorId, agentId) =>
@@ -5260,6 +5359,103 @@ await startupLifecycle.run(async (startup) => {
   );
 
   /*
+   * 熊宝账号（`xiongbao-account/`）和手机远程派任务（`phone-tasks/`），都只在配置了时才有。巡查一分钟一次：
+   * 重查账号是不是停用了，接上被重启打断的任务，清掉过了保留期的内容。
+   */
+  let phoneTaskRunner: PhoneTaskRunner | undefined;
+  const pauseWork = (userId: string) => pauseAccountWork(accountWork, userId);
+  const accountSessions =
+    config.xiongbaoAccount && betterAuth
+      ? createAccountSessions(betterAuth)
+      : undefined;
+  const accountService =
+    config.xiongbaoAccount && accountSessions
+      ? createAccountService({
+          database,
+          client: createAccountClient(config.xiongbaoAccount),
+          createUser: accountSessions.createUser,
+          auditStore: bootAuditStore,
+          ...(config.xiongbaoAccount.plans
+            ? { plans: config.xiongbaoAccount.plans }
+            : {}),
+          onDisabled: async (userId) => {
+            // 登录已经退出，开着的旧页面也断开：它一断就会去问自己是谁，然后回到登录页。
+            await announceSessionEnded(database, userId);
+            await phoneTaskRunner?.cancel(userId);
+            if (await isAccessRevoked(database, userId)) {
+              // 人整个停了，正在答的对话也停。
+              await localThreadRunner.stopTenant(userId);
+              return;
+            }
+            // 只关掉熊宝账号这条路：凭原来的登录安排的照跑，其余的停。
+            await pauseWork(userId);
+            await localThreadRunner.stopTenant(userId, {
+              keepOwn: !(await ownAlsoEnds(userId)),
+            });
+          },
+        })
+      : undefined;
+  const phoneTaskStore = config.phoneTasks
+    ? createPhoneTaskStore({ database, quota, config: config.phoneTasks })
+    : undefined;
+  if (config.phoneTasks && phoneTaskStore)
+    phoneTaskRunner = createPhoneTaskRunner({
+      store: phoneTaskStore,
+      queue: createWorkQueue(database),
+      owner: workOwner("phone-tasks"),
+      runTurn: phoneTaskTurnRunner,
+      config: config.phoneTasks,
+      isRevoked: (ownerId) => isAccessRevoked(database, ownerId),
+      webTools: async (ownerId, agentId) => {
+        const disabled = await approvalService.disabledTools(ownerId, agentId);
+        return webTools({
+          search: webSearchSetup,
+          crawl: webCrawlSetup,
+          scope: `${ownerId}:phone`,
+        }).filter(
+          (tool) =>
+            [WEB_SEARCH_REF, WEB_FETCH_REF].includes(tool.ref) &&
+            !disabled(tool.ref),
+        );
+      },
+    });
+  if (accountService) {
+    const sweeps = [
+      async () => {
+        const { checked, unreachable } = await accountService.sweep();
+        if (unreachable > 0)
+          console.error(
+            JSON.stringify({
+              type: "xiongbao-account-unreachable",
+              checked,
+              unreachable,
+            }),
+          );
+      },
+      async () => phoneTaskRunner?.sweep(),
+    ];
+    startup.acquireSync(
+      () =>
+        repeatAfterEach(async () => {
+          for (const each of await Promise.allSettled(
+            sweeps.map((sweep) => sweep()),
+          ))
+            if (each.status === "rejected")
+              console.error(
+                JSON.stringify({
+                  type: "xiongbao-account-sweep-error",
+                  error:
+                    each.reason instanceof Error
+                      ? each.reason.message
+                      : String(each.reason),
+                }),
+              );
+        }, 60_000),
+      (resource) => resource.stop(),
+    );
+  }
+
+  /*
    * Check-ins: a Bot reading its owner's apps quietly in the background, restricted to reads by its
    * initiator (see proactive/restriction.ts), through the same headless turn runner and work queue as
    * routines. What one raises is listed in the app at once and reaches the person in a ping, at most
@@ -5270,6 +5466,7 @@ await startupLifecycle.run(async (startup) => {
    */
   const proactiveEngine = createProactiveEngine({
     store: proactiveStore,
+    signInOf,
     quietUntil,
     // A check-in forms memories only where there is memory.
     ...(editionHasMemory(config.edition)
@@ -5509,6 +5706,7 @@ await startupLifecycle.run(async (startup) => {
     quota,
     deviceIdOf: deviceIdForBot,
     accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
+    signInOf,
     // AUT3: a WakerFlow target starts one run through the same path as the WakerFlow page's 运行.
     wakerflows: wakerFlowStore,
   });
@@ -5605,6 +5803,7 @@ await startupLifecycle.run(async (startup) => {
    */
   const wakeUpQueue = createWorkQueue(database);
   const wakeUpRunner = createWakeUpRunner({
+    signInOf,
     quietUntil,
     queue: wakeUpQueue,
     store: wakeUpStore,
@@ -5705,6 +5904,7 @@ await startupLifecycle.run(async (startup) => {
   let cardAutonomy: ReturnType<typeof createCardAutonomy> | undefined;
   if (process.env.XIONGBAO_HEARTBEAT?.trim().toLowerCase() !== "off") {
     const heartbeatRunner = createHeartbeatRunner({
+      signInOf,
       queue: createWorkQueue(database),
       store: heartbeatStore,
       owner: workOwner("heartbeat"),
@@ -7660,6 +7860,59 @@ await startupLifecycle.run(async (startup) => {
       directory: createAutomationHookDirectory(database),
     }),
   );
+
+  // 熊宝账号登录：没有会话，凭 AIGC 给的一次性票据进来。
+  if (config.xiongbaoAccount && accountService && accountSessions)
+    app.route(
+      ACCOUNT_ROUTE,
+      createAccountRoutes({
+        service: accountService,
+        openSession: accountSessions.openSession,
+        loginUrl: config.xiongbaoAccount.loginUrl,
+        appUrl: config.appUrl ?? config.publicUrl ?? "http://localhost:3010",
+      }),
+    );
+  // 熊宝手机服务端的 MCP 入口：没有会话，凭部署的服务密钥，替请求头里写明的熊宝账号来。
+  if (config.phoneTasks && accountService && phoneTaskStore && phoneTaskRunner)
+    app.route(
+      PHONE_MCP_ROUTE,
+      createPhoneMcpRoutes({
+        key: config.phoneTasks.key,
+        enabled: config.phoneTasks.enabled,
+        accounts: accountService,
+        store: phoneTaskStore,
+        runner: phoneTaskRunner,
+      }),
+    );
+  // 熊宝账号断开时停下的任务，本人用原来的登录看过再恢复。
+  if (config.xiongbaoAccount)
+    app.route(
+      PAUSED_WORK_ROUTE,
+      createPausedWorkRoutes({
+        work: createPausedWork({
+          database,
+          routines: routineStore,
+          automations: automationStore,
+          goals: responsibilityStore,
+          checkIns: proactiveStore,
+          heartbeats: heartbeatStore,
+          cards: boardCardStore,
+          pause: pauseWork,
+        }),
+        requireUser: config.singleUser
+          ? createDevRequireUser(config.singleUserAccess)
+          : createRequireUser(auth as AuthService, roleRepository),
+      }),
+    );
+  // AIGC 在账号注销、停用或重新启用后来说一声：没有会话，凭两边共用的服务密钥。
+  if (config.xiongbaoAccount && accountService)
+    app.route(
+      ACCOUNT_NOTICE_ROUTE,
+      createAccountNoticeRoutes({
+        key: config.xiongbaoAccount.serviceKey,
+        service: accountService,
+      }),
+    );
 
   // A person's automations (D06): per-route session guard, tenant from the session frame only.
   app.route(

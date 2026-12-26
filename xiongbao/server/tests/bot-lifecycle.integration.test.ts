@@ -5,6 +5,7 @@ import { createActivityStore } from "../src/activity/activity";
 import { HANDOFF_KIND } from "../src/agents/handoff";
 import {
   BotPausedError,
+  checkRunningTurnsForTests,
   configureBotLifecycle,
   createBotLifecycleStore,
   guardBotTurn,
@@ -45,7 +46,9 @@ import {
 } from "../src/db/schema/responsibilities";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
 import { workItems } from "../src/db/schema/work";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createRoutineRunner } from "../src/routines/runner";
+import { isAccessRevoked } from "../src/tenant/access";
 import { runAsTenant, TenantContextError } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -77,7 +80,10 @@ const as = <T>(person: string, fn: () => T): T => runAsTenant(person, fn);
 const asPlatform = <T>(fn: () => T): T => runAsTenant("platform", fn);
 
 beforeAll(async () => {
-  configureBotLifecycle({ database });
+  configureBotLifecycle({
+    database,
+    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
+  });
   for (const person of [owner, other])
     await as(person, () =>
       database
@@ -290,7 +296,14 @@ afterAll(async () => {
     await database.delete(agents).where(inArray(agents.id, [bot, helper]));
     await database
       .delete(users)
-      .where(inArray(users.id, [owner, other, `${prefix}-chooser`]));
+      .where(
+        inArray(users.id, [
+          owner,
+          other,
+          `${prefix}-chooser`,
+          `${prefix}-gone`,
+        ]),
+      );
   });
 });
 
@@ -324,6 +337,27 @@ describe("pause", () => {
     expect(signal.aborted).toBe(true);
     expect(othersSignal.aborted).toBe(false);
     await as(owner, () => lifecycle.resume(owner, bot));
+  });
+
+  test("losing access stops the turns that had already been let through, and no other person's", async () => {
+    const gone = `${prefix}-gone`;
+    await as(gone, () =>
+      database
+        .insert(users)
+        .values({ id: gone, email: `${gone}@example.test` }),
+    );
+    const start = (person: string) =>
+      as(person, () => guardBotTurn({ ownerUserId: person, agentId: bot }));
+    // Past every question asked before a turn starts, and not yet running anywhere a stop would look.
+    const signal = await start(gone);
+    const othersSignal = await start(other);
+    await suspendTenant(database, gone, { id: "boss" });
+    await checkRunningTurnsForTests();
+    expect(signal.aborted).toBe(true);
+    expect(othersSignal.aborted).toBe(false);
+    await expect(start(gone)).rejects.toBeInstanceOf(BotPausedError);
+    await restoreTenant(database, gone);
+    expect((await start(gone)).aborted).toBe(false);
   });
 
   test("a routine firing for a paused Bot is skipped, never run", async () => {

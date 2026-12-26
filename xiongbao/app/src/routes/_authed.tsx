@@ -4,6 +4,7 @@ import { BotLookProvider } from "../components/agents/bot-look";
 import { QuotaGuidanceDialog } from "../components/quota/quota-guidance-dialog";
 import { currentUserQueryOptions, needsOnboarding } from "../lib/auth/queries";
 import { safeReturnPath } from "../lib/auth/return-to";
+import { SessionWatch } from "../lib/auth/session-watch";
 import { CopilotProvider } from "../lib/copilot/provider";
 import { AppHotkeys } from "../lib/hotkeys/app-hotkeys";
 import { BrowserTimeZoneSync } from "../lib/settings/work-hours";
@@ -61,6 +62,7 @@ export const Route = createFileRoute("/_authed")({
   component: () => (
     <CopilotProvider>
       <AppHotkeys />
+      <SessionWatch />
       {/* The skin saved on the account, drawn over the browser's cached one once it loads. */}
       <SkinAccountSync />
       {/* 第一次登录时把浏览器的时区记成作息时区（服务器存过的不改），交付闭环的推送和清点按它走。 */}

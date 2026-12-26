@@ -61,6 +61,19 @@ const MIN_PASSWORD_LENGTH = 8;
 /** Which half of the password card is showing. */
 type PasswordMode = "sign-in" | "sign-up";
 
+/** 从熊宝账号登录回来却没登上时，地址里带的原因（服务端 `xiongbao-account/routes.ts`）。 */
+const ACCOUNT_PROBLEMS = {
+  expired: "登录已过期，请再点一次「用熊宝账号登录」。",
+  disabled: "这个熊宝账号已停用，请联系管理员。",
+  unavailable: "暂时连不上熊宝账号，请稍后再试。",
+} as const;
+type AccountProblem = keyof typeof ACCOUNT_PROBLEMS;
+
+const accountProblem = (value: unknown): AccountProblem | undefined =>
+  typeof value === "string" && Object.hasOwn(ACCOUNT_PROBLEMS, value)
+    ? (value as AccountProblem)
+    : undefined;
+
 export const Route = createFileRoute("/sign")({
   /*
    * `?flow_id=` is the handle a brokered authorization arrived with, sent here when its session had
@@ -81,11 +94,13 @@ export const Route = createFileRoute("/sign")({
   validateSearch: (
     search: Record<string, unknown>,
   ): {
+    account?: AccountProblem;
     flow_id?: string;
     redirect?: string;
     invited?: string;
     error?: string;
   } => {
+    const problem = accountProblem(search.account);
     // 登录完回去的那一页：只留本站的相对路径（`safeReturnPath`），别的当没有。
     const back = safeReturnPath(
       searchTextEntry("redirect", search.redirect).redirect,
@@ -95,6 +110,7 @@ export const Route = createFileRoute("/sign")({
       ...(back ? { redirect: back } : {}),
       ...searchTextEntry("invited", search.invited),
       ...searchTextEntry("error", search.error),
+      ...(problem ? { account: problem } : {}),
     };
   },
   beforeLoad: async ({ context, search }) => {
@@ -136,6 +152,7 @@ export const Route = createFileRoute("/sign")({
 
 function SignScreen() {
   const {
+    account: problem,
     flow_id: flowId,
     redirect: returnTo,
     invited,
@@ -165,7 +182,9 @@ function SignScreen() {
   // boolean would put "Opening…" on all of them.
   const [opening, setOpening] = useState<AuthProviderId | "sso" | null>(null);
   const [error, setError] = useState<string | null>(
-    signInRefusal(refusedWith, invitation?.email),
+    problem
+      ? ACCOUNT_PROBLEMS[problem]
+      : signInRefusal(refusedWith, invitation?.email),
   );
   const { data: options } = useQuery(authProvidersQueryOptions());
   const { data: legal } = useQuery(legalSummaryQueryOptions());
@@ -447,6 +466,23 @@ function SignScreen() {
     </div>
   );
 
+  /** 只留熊宝账号时，别的方式收进「管理员登录」。 */
+  const accountOnly = options?.xiongbaoAccount?.only === true;
+  // 带着没走完的授权时先回登录页，由它接着送去验证（见上面的 `beforeLoad`）。
+  const accountReturn = verifierPathFor(flowId)
+    ? `/sign?${new URLSearchParams({ flow_id: flowId ?? "" })}`
+    : back;
+  const accountHref = `/api/xiongbao-account/start${
+    accountReturn ? `?${new URLSearchParams({ redirect: accountReturn })}` : ""
+  }`;
+  const orDivider = (
+    <div className="mb-3 flex items-center gap-3">
+      <Separator className="flex-1" />
+      <span className="text-muted-foreground text-xs">或</span>
+      <Separator className="flex-1" />
+    </div>
+  );
+
   type SignClipId = "hero3d" | "cool";
   const [clipId, setClipId] = useState<SignClipId>("hero3d");
   const [videoReady, setVideoReady] = useState(false);
@@ -672,7 +708,19 @@ function SignScreen() {
                 你的组织要求使用单点登录。
               </p>
             ) : null}
-            {providers.length > 0 && !options?.ssoRequired ? (
+            {options?.xiongbaoAccount ? (
+              <Button
+                className="h-11 w-full rounded-[10px] border border-[#ff9b96]/25 bg-[#e5322d] font-semibold text-white tracking-tight shadow-[0_8px_24px_-6px_rgba(229,50,45,0.45)] hover:bg-[#cf2621]"
+                render={<a href={accountHref}>用熊宝账号登录</a>}
+                role="link"
+                size="lg"
+              />
+            ) : null}
+            {options?.xiongbaoAccount && !accountOnly ? (
+              <div className="mt-3">{orDivider}</div>
+            ) : null}
+            {accountOnly ? null : providers.length > 0 &&
+              !options?.ssoRequired ? (
               providerButtons
             ) : options?.sso ||
               options?.ssoRequired ||
@@ -681,27 +729,15 @@ function SignScreen() {
                 这个部署没有配置任何登录方式。
               </p>
             )}
-            {options?.emailPassword && !options?.ssoRequired ? (
+            {options?.emailPassword && !options?.ssoRequired && !accountOnly ? (
               <form className="mt-3" onSubmit={handlePasswordSubmit}>
-                {providers.length > 0 ? (
-                  <div className="mb-3 flex items-center gap-3">
-                    <Separator className="flex-1" />
-                    <span className="text-muted-foreground text-xs">或</span>
-                    <Separator className="flex-1" />
-                  </div>
-                ) : null}
+                {providers.length > 0 ? orDivider : null}
                 {passwordFields}
               </form>
             ) : null}
             {options?.sso ? (
               <form className="mt-3" onSubmit={handleDomainSignIn}>
-                {providers.length > 0 ? (
-                  <div className="mb-3 flex items-center gap-3">
-                    <Separator className="flex-1" />
-                    <span className="text-muted-foreground text-xs">或</span>
-                    <Separator className="flex-1" />
-                  </div>
-                ) : null}
+                {providers.length > 0 ? orDivider : null}
                 <Input
                   aria-label="企业邮箱"
                   autoComplete="email"
@@ -725,7 +761,23 @@ function SignScreen() {
                 </Button>
               </form>
             ) : null}
-            {options?.ssoRequired && providers.length > 0 ? (
+            {accountOnly ? (
+              <details className="mt-4 text-sm">
+                <summary className="cursor-pointer text-center text-muted-foreground">
+                  管理员登录
+                </summary>
+                <div className="mt-3">
+                  {providers.length > 0 ? providerButtons : null}
+                  {options?.emailPassword ? (
+                    <form className="mt-3" onSubmit={handlePasswordSubmit}>
+                      {providers.length > 0 ? orDivider : null}
+                      {passwordFields}
+                    </form>
+                  ) : null}
+                </div>
+              </details>
+            ) : null}
+            {options?.ssoRequired && providers.length > 0 && !accountOnly ? (
               <details className="mt-4 text-sm">
                 <summary className="cursor-pointer text-center text-muted-foreground">
                   管理员登录

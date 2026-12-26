@@ -25,6 +25,7 @@ import {
   workItems,
 } from "../db/schema";
 import { NOBODY_TENANTS } from "../db/schema/tenant";
+import { isAccessRevoked } from "../tenant/access";
 import {
   assertPersonTenant,
   isPersonTenant,
@@ -354,6 +355,10 @@ async function summariseOne(
 
   const excerpt = await openingOf(options.transcript, owner);
   if (!excerpt) return "not yet";
+
+  // 停用了的人的对话不再花模型起名。没有名字的过一阵会再排上，恢复以后就有了。
+  if (await isAccessRevoked(options.database, tenant))
+    return "nothing to name it with";
 
   // Final, unlike the two above: no key or nothing usable does not change a minute later.
   const answer = await options.title(excerpt);

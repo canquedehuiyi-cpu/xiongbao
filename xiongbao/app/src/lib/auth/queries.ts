@@ -67,6 +67,8 @@ export type SignInOptions = {
   emailPassword: boolean;
   /** Whether anybody may register, or only somebody holding an invitation link. */
   openSignUp: boolean;
+  /** 能不能用熊宝账号登录；`only` 时别的方式只留给管理员应急。没有就是 null。 */
+  xiongbaoAccount: { only: boolean } | null;
 };
 
 async function signInOptions(): Promise<SignInOptions> {
@@ -81,6 +83,7 @@ async function signInOptions(): Promise<SignInOptions> {
     ssoRequired?: boolean;
     emailPassword?: boolean;
     openSignUp?: boolean;
+    xiongbaoAccount?: { only: boolean } | null;
   };
 
   return {
@@ -90,6 +93,7 @@ async function signInOptions(): Promise<SignInOptions> {
     // Absent means an older server, which never had the password routes.
     emailPassword: body.emailPassword === true,
     openSignUp: body.openSignUp === true,
+    xiongbaoAccount: body.xiongbaoAccount ?? null,
   };
 }
 
@@ -108,7 +112,7 @@ export function authProvidersQueryOptions() {
   });
 }
 
-async function currentUser(): Promise<AuthenticatedUser | null> {
+export async function currentUser(): Promise<AuthenticatedUser | null> {
   /*
    * `tryClient` rather than `client`: not being signed in is an answer here, not a failure, and it
    * arrives as a 401 that has to be read before anything decides the request went wrong.

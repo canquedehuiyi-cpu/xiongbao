@@ -29,6 +29,7 @@ import {
 import type { LoadPersonalMemory } from "../memory/tools";
 import type { AgentModelResolver } from "../models/runtime-resolver";
 import { NameContextMiddleware } from "../people/name-context";
+import { isPhoneTaskInitiator } from "../phone-tasks/turn-scope";
 import {
   isProactiveInitiator,
   isReadOnlyInitiator,
@@ -192,6 +193,11 @@ export function createActorAgentResolver(
      */
     const askedInGroup = isImGroupInitiator(context?.initiator);
     const inGroup = askedInGroup || context?.imThread === true;
+    /*
+     * 熊宝手机端派来的一轮：要求里可能夹着别人的聊天内容，所以不带主人的记忆、分身信息来源和当前项目
+     * （`phone-tasks/turn-scope.ts`）。工具已经由允许名单收成空的。
+     */
+    const impersonal = inGroup || isPhoneTaskInitiator(context?.initiator);
     const runnable = readOnly ? registered.map(onXiongBaoRunner) : registered;
     const loaded = deps.loadToolsForActor?.(actor.id, context?.initiator);
     const granted =
@@ -221,7 +227,9 @@ export function createActorAgentResolver(
         : granted,
       deps.signRunForActor?.(actor.id, context?.initiator, context?.depth),
       // A check-in has no computer, so it is not told it has one, nor how to search with its browser.
-      computerGuidanceForRun(context?.initiator, deps.computerGuidance),
+      isPhoneTaskInitiator(context?.initiator)
+        ? undefined
+        : computerGuidanceForRun(context?.initiator, deps.computerGuidance),
       deps.loadVendors,
       checkIn ? undefined : deps.selectionForActor?.(actor.id),
       deps.agentFetch,
@@ -233,13 +241,13 @@ export function createActorAgentResolver(
       context?.initiator,
       deps.loadAttachmentForActor?.(actor.id),
       deps.markAttachmentsSentForActor?.(actor.id),
-      inGroup ? undefined : deps.loadPersonalMemoryForActor?.(actor.id),
+      impersonal ? undefined : deps.loadPersonalMemoryForActor?.(actor.id),
       deps.recordToolLimitRefusalForActor?.(actor.id, context?.initiator),
       context?.holdsTools,
       deps.pickedModelForActor?.(actor.id, context?.initiator),
       deps.resolveAgentModel,
-      inGroup ? undefined : deps.loadAvatarSourcesForActor?.(actor.id),
-      inGroup ? undefined : deps.loadCurrentProjectForActor?.(actor.id),
+      impersonal ? undefined : deps.loadAvatarSourcesForActor?.(actor.id),
+      impersonal ? undefined : deps.loadCurrentProjectForActor?.(actor.id),
       deps.recordContextBreakdownForActor?.(actor.id),
       // 子代理在自己的线程里跑一段，它的历史不压缩。
       context?.subagent ? undefined : deps.compactionForActor?.(actor.id),

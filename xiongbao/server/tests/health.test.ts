@@ -114,6 +114,7 @@ describe("runtime capabilities", () => {
       generativeUi: true,
       // AUT3: off unless the WakerFlow automation target was registered (index.ts does).
       wakerflowAutomations: false,
+      xiongbaoAccount: null,
       // Default-off: the banner is opt-in (XIONGBAO_SELF_HOST_BANNER=true) and needs a tenant support URL.
       selfHostBanner: false,
       // Off: this deployment has an identity provider, so it is not somebody's local trial.
@@ -165,6 +166,7 @@ describe("runtime capabilities", () => {
       "ssoConfigured",
       "ssoRequired",
       "emailPassword",
+      "xiongbaoAccount",
       "openSignUp",
       "chatServerComputerTools",
       "memory",

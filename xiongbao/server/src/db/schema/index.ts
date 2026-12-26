@@ -50,6 +50,7 @@ export * from "./memory-embeddings";
 export * from "./model";
 export * from "./outbox-knowledge-heads";
 export * from "./passwords";
+export * from "./phone-tasks";
 export * from "./pipeline";
 export * from "./plans";
 export * from "./plugin-assembly-foundations";

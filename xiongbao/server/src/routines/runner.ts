@@ -30,6 +30,11 @@ import type { ChannelStore } from "../channels/routes";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant, runAsTenant } from "../tenant/context";
+import {
+  type SignInOfWork,
+  WORK_CUT_REASON,
+  withWorkSignIn,
+} from "../xiongbao-account/sign-in";
 import type { RoutineRunContext, RoutineStore } from "./store";
 
 /** The turn engine's types live in the toolkit now; re-exported for the server modules that named them here. */
@@ -96,6 +101,8 @@ export function createRoutineRunner(options: {
    * nothing to ask.
    */
   accessRevokedOf?: (userId: string) => Promise<boolean>;
+  /** 这件活凭哪种登录安排的，是不是因为熊宝账号断开了不能跑（`xiongbao-account/sign-in.ts`）。 */
+  signInOf?: SignInOfWork;
   /** Which of the owner's machines this coworker's actions run on, in device mode. */
   deviceIdOf?: (agentId: string, taskRef?: string) => Promise<string | null>;
   /**
@@ -278,6 +285,12 @@ export function createRoutineRunner(options: {
       return;
     }
 
+    const signIn = await options.signInOf?.(ownerUserId, context);
+    if (signIn?.cut) {
+      await routineStore.finishRun(routineRunId, "skipped", WORK_CUT_REASON);
+      return;
+    }
+
     // A paused Bot's firing is skipped, not failed, so a long pause never trips the fatigue rule.
     const paused = await botPauseReason(ownerUserId, agentId);
     if (paused) {
@@ -390,18 +403,22 @@ export function createRoutineRunner(options: {
         "components" | "attachments"
       > = {};
       try {
-        ({ replyText, ...produced } = await runTurn({
-          ownerUserId,
-          routineId,
-          agentId,
-          threadId,
-          instruction,
-          // The card's key, so the model this turn ran on is read back onto the card.
-          runRef: routineRunId,
-          // The card opened above is this firing's record; the runner files nothing. When that write
-          // failed, the runner's own card is the only mark the month's work leaves.
-          cardOwnedByCaller: carded,
-        }));
+        const turn = () =>
+          runTurn({
+            ownerUserId,
+            routineId,
+            agentId,
+            threadId,
+            instruction,
+            // The card's key, so the model this turn ran on is read back onto the card.
+            runRef: routineRunId,
+            // The card opened above is this firing's record; the runner files nothing. When that write
+            // failed, the runner's own card is the only mark the month's work leaves.
+            cardOwnedByCaller: carded,
+          });
+        ({ replyText, ...produced } = await (signIn
+          ? withWorkSignIn(ownerUserId, signIn.via, turn)
+          : turn()));
       } catch (error) {
         if (error instanceof HeadlessToolSuspension) {
           await routineStore.finishRun(

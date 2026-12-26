@@ -5,6 +5,7 @@ import type { WakerFlowPlan } from "../../shared/wakerflows";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
+  automations,
   flowConfirmations,
   flowRunEvents,
   groupTaskRuns,
@@ -27,6 +28,7 @@ import {
   flowRunEventWriter,
   WakerFlowValidationError,
 } from "../src/wakerflows/store";
+import { withWorkSignIn } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -569,4 +571,45 @@ test("the same parent step driven twice starts only one child", async () => {
   );
   expect(children.map((row) => row.id)).toEqual([childId]);
   expect(f.step((await f.row(runId)).steps, "nest")?.childRunId).toBe(childId);
+});
+
+test("改了流程，跑它的自动任务的来源跟着降；只把它嵌在里面的钉着版本，不受影响", async () => {
+  const f = await fixture();
+  const child = await f.leaf("子流程");
+  const parent = await f.nesting("父流程", child);
+  const saveAs = (via: "own" | "xiongbao", flow: { id: string }) =>
+    withWorkSignIn(f.tenantId, via, async () => {
+      const current = await f.store.inspect(f.tenantId, flow.id);
+      if (!current?.plan) throw new Error("no flow");
+      await f.store.save(f.tenantId, f.tenantId, flow.id, {
+        revision: current.revision,
+        plan: { ...current.plan, description: `${via} 改的` },
+      });
+    });
+  const targets = await runAsTenant(f.tenantId, () =>
+    database
+      .insert(automations)
+      .values(
+        [child, parent].map((flow) => ({
+          tenantId: f.tenantId,
+          name: "每天跑",
+          target: { kind: "wakerflow", flowId: flow.id, inputs: {} },
+          signedInWith: "own",
+        })) as never,
+      )
+      .returning({ id: automations.id }),
+  );
+  const origins = async () =>
+    Promise.all(
+      targets.map(async ({ id }) => {
+        const [found] = await runAsTenant(f.tenantId, () =>
+          database.select().from(automations).where(eq(automations.id, id)),
+        );
+        return found?.signedInWith;
+      }),
+    );
+  await saveAs("own", child);
+  expect(await origins()).toEqual(["own", "own"]);
+  await saveAs("xiongbao", child);
+  expect(await origins()).toEqual(["xiongbao", "own"]);
 });

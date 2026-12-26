@@ -21,6 +21,7 @@
  * date however it was started, and `beginFiring` is where a firing is counted exactly once: the
  * firing's identity (trigger + due minute) is a unique key, so a redelivered work item does nothing.
  */
+
 import { createHash, randomBytes } from "node:crypto";
 import {
   and,
@@ -45,6 +46,14 @@ import {
 import { SYSTEM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
 import { nextOccurrence, ScheduleRefusedError } from "../routines/schedule";
 import { currentTenant, runAsTenant } from "../tenant/context";
+import {
+  afterEdit,
+  arrangedNow,
+  mayReopen,
+  REOPEN_NEEDS_REVIEW,
+  reviewNeeded,
+  type SignedInWith,
+} from "../xiongbao-account/sign-in";
 import {
   type Automation,
   type AutomationCreateInput,
@@ -379,6 +388,7 @@ function toAutomation(row: AutomationRow): Automation {
     endDate: row.endDate,
     runCount: row.runCount,
     createdAt: row.createdAt,
+    signedInWith: row.signedInWith,
   };
 }
 
@@ -505,6 +515,25 @@ export function createAutomationStore(
     return row;
   }
 
+  /** 触发条件是自动任务的一部分：换一种登录来加或打开，整个任务的来源跟着降。 */
+  async function noteEdit(
+    tx: Transaction,
+    automation: AutomationRow,
+    via: SignedInWith,
+  ): Promise<void> {
+    const change = afterEdit(automation, via);
+    if (!change.signedInWith) return;
+    await tx
+      .update(automations)
+      .set(change)
+      .where(
+        and(
+          eq(automations.id, automation.id),
+          eq(automations.tenantId, automation.tenantId),
+        ),
+      );
+  }
+
   async function lockTrigger(
     tx: Transaction,
     automation: AutomationRow,
@@ -568,6 +597,47 @@ export function createAutomationStore(
       await tx
         .update(automationTriggers)
         .set({ nextRunAt: next })
+        .where(
+          and(
+            eq(automationTriggers.id, row.id),
+            eq(automationTriggers.tenantId, automation.tenantId),
+          ),
+        );
+    }
+  }
+
+  /**
+   * 熊宝账号断开期间停过的，重新打开时错过的那几次不补：定时的从现在往后算，一次性的记成错过。
+   * 不这么做，停了不到补跑时限就打开的，下一趟巡查会把错过的那次补上。
+   */
+  async function skipMissed(
+    tx: Transaction,
+    automation: AutomationRow,
+    now: Date,
+  ): Promise<void> {
+    const rows = await tx
+      .select()
+      .from(automationTriggers)
+      .where(
+        and(
+          eq(automationTriggers.automationId, automation.id),
+          eq(automationTriggers.tenantId, automation.tenantId),
+          eq(automationTriggers.enabled, true),
+          lte(automationTriggers.nextRunAt, now),
+        ),
+      )
+      .for("update");
+    for (const row of rows) {
+      const config = automationTriggerConfigSchema.safeParse(row.config);
+      // 读不懂的留给巡查，它会关掉并写明原因。
+      if (!config.success) continue;
+      await tx
+        .update(automationTriggers)
+        .set(
+          config.data.kind === "once"
+            ? { enabled: false, nextRunAt: null, lastError: ONCE_MISSED }
+            : { nextRunAt: firstRun(config.data, now, automation.endDate) },
+        )
         .where(
           and(
             eq(automationTriggers.id, row.id),
@@ -652,6 +722,7 @@ export function createAutomationStore(
           target: { ...parsed.target },
           maxRuns: parsed.maxRuns ?? null,
           endDate,
+          signedInWith: await arrangedNow(tenant),
         })
         .returning();
       if (!row) throw new Error("The automation was not written.");
@@ -828,6 +899,7 @@ export function createAutomationStore(
         throw new AutomationRefusedError(END_DATE_IN_PAST);
       }
       if (parsed.target) await verifyTarget(parsed.target, tenant);
+      const via = await arrangedNow(tenant);
       const row = await database.transaction(async (tx) => {
         const current = await lockAutomation(tx, tenant, id);
         if (
@@ -845,6 +917,7 @@ export function createAutomationStore(
         if (parsed.maxRuns !== undefined) changes.maxRuns = parsed.maxRuns;
         if (parsed.endDate !== undefined) changes.endDate = parsed.endDate;
         if (Object.keys(changes).length === 0) return current;
+        Object.assign(changes, afterEdit(current, via));
         // 到期停止 (AUT4): a cap lowered to exactly the runs already made leaves nothing to run, so the
         // automation switches off now rather than showing as on until its next claim finds it spent.
         const limits = {
@@ -878,6 +951,8 @@ export function createAutomationStore(
 
     async setEnabled(id, enabled, now = new Date()) {
       const tenant = callerTenant();
+      const reopen = await mayReopen(tenant);
+      const via = enabled ? await arrangedNow(tenant) : null;
       const row = await database.transaction(async (tx) => {
         const current = await lockAutomation(tx, tenant, id);
         if (enabled) {
@@ -890,6 +965,8 @@ export function createAutomationStore(
           }
         }
         if (current.enabled === enabled) return current;
+        if (enabled && !reopen(current))
+          throw new AutomationRefusedError(reviewNeeded(REOPEN_NEEDS_REVIEW));
         if (enabled) {
           /*
            * Switched back on: the breaker's marker is retired, so a later pause by hand is not read
@@ -906,9 +983,14 @@ export function createAutomationStore(
               ),
             );
         }
+        if (enabled && current.accountPausedAt)
+          await skipMissed(tx, current, now);
         const [updated] = await tx
           .update(automations)
-          .set({ enabled })
+          .set({
+            enabled,
+            ...(via ? { signedInWith: via, accountPausedAt: null } : {}),
+          })
           .where(
             and(
               eq(automations.id, current.id),
@@ -994,9 +1076,11 @@ export function createAutomationStore(
         "触发条件只能是定期、一次性或事件入口。",
       );
       const secret = config.kind === "webhook" ? newSecret() : null;
+      const via = await arrangedNow(tenant);
       const row = await database.transaction(async (tx) => {
         const automation = await lockAutomation(tx, tenant, automationId);
         const nextRunAt = firstRun(config, now, automation.endDate);
+        await noteEdit(tx, automation, via);
         if ((await activeTriggers(tx, automation)) >= MAX_ACTIVE_TRIGGERS) {
           throw new AutomationRefusedError(TOO_MANY_TRIGGERS);
         }
@@ -1026,10 +1110,12 @@ export function createAutomationStore(
       now = new Date(),
     ) {
       const tenant = callerTenant();
+      const via = enabled ? await arrangedNow(tenant) : null;
       const row = await database.transaction(async (tx) => {
         const automation = await lockAutomation(tx, tenant, automationId);
         const trigger = await lockTrigger(tx, automation, triggerId);
         if (trigger.enabled === enabled) return trigger;
+        if (via) await noteEdit(tx, automation, via);
         /*
          * Switched off by a person, a one-off keeps its stamp. A one-off the scheduler consumed is
          * switched off with NO stamp (`advanceTrigger`), and that difference is how `beginFiring`
@@ -1109,8 +1195,10 @@ export function createAutomationStore(
     async rotateTriggerSecret(automationId, triggerId) {
       const tenant = callerTenant();
       const secret = newSecret();
+      const via = await arrangedNow(tenant);
       await database.transaction(async (tx) => {
         const automation = await lockAutomation(tx, tenant, automationId);
+        await noteEdit(tx, automation, via);
         const trigger = await lockTrigger(tx, automation, triggerId);
         if (toTrigger(trigger).config.kind !== "webhook") {
           throw new AutomationRefusedError("只有事件入口触发条件才有密钥。");

@@ -101,6 +101,41 @@
       "breakpoints": true
     },
     {
+      "idx": 14,
+      "version": "7",
+      "when": 1798118400000,
+      "tag": "0014_phone_tasks",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1798225200000,
+      "tag": "0015_work_signed_in_with",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1798227600000,
+      "tag": "0016_account_paused_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1798229400000,
+      "tag": "0017_standing_work_signed_in_with",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1798231200000,
+      "tag": "0018_board_cards_signed_in_with",
+      "breakpoints": true
+    },
+    {
       "idx": 19,
       "version": "7",
       "when": 1798233294809,

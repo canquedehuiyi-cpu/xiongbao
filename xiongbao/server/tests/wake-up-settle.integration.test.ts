@@ -114,6 +114,7 @@ describe("settling a follow-up", () => {
         "ownerUserId",
         "reason",
         "scheduledAt",
+        "signedInWith",
       ].sort(),
     );
   });

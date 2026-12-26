@@ -26,6 +26,7 @@ import {
 import type { TaskProjector } from "../tasks/projector";
 import { markUntrusted } from "../untrusted-content";
 import { createWorkQueue } from "../work/queue";
+import type { SignInOfWork } from "../xiongbao-account/sign-in";
 import {
   type BusyRetry,
   createResponsibilityEngine,
@@ -72,6 +73,7 @@ export function createServerResponsibilityEngine(deps: {
   deviceIdOf?: (agentId: string, taskRef?: string) => Promise<string | null>;
   /** Spec J5: a responsibility woken for a banned workspace stays in place until the ban is lifted. */
   accessRevokedOf?: (userId: string) => Promise<boolean>;
+  signInOf?: SignInOfWork;
   /** Where the computer tools act, so their descriptions tell the model the truth (G5). */
   machine?: "device" | "workspace";
   /** Whether this run gets the local-app tools (device MCP bridge §4.1). */
@@ -108,6 +110,7 @@ export function createServerResponsibilityEngine(deps: {
       ...(deps.accessRevokedOf
         ? { accessRevokedOf: deps.accessRevokedOf }
         : {}),
+      ...(deps.signInOf ? { signInOf: deps.signInOf } : {}),
       runTurn: async (context) => {
         // A goal on trial is marked on its initiator, which every door that holds a run to reading
         // asks (`isReadOnlyInitiator`). Read off the goal as this run began, never from the event.
