@@ -9,8 +9,10 @@ import {
   connectComputer,
   connectScope,
   describeConnect,
+  describeStanding,
   hostOf,
   LASTS,
+  lasts,
   openServer,
   readPrompt,
   signInStep,
@@ -84,6 +86,7 @@ test("before connecting, the window names the account, what is allowed, for how 
   });
   expect(described.scope.join("")).toContain("每个任务都先请你当场允许");
   expect(LASTS).toContain("一直有效");
+  expect(LASTS).toContain("退出以后重新打开会自动连上");
   expect(LASTS).toContain("「设置 › 电脑与设备」里移除");
   expect(
     describeConnect({
@@ -102,6 +105,129 @@ test("before connecting, the window names the account, what is allowed, for how 
       },
     }).account,
   ).toBe("小王");
+});
+
+const prompt = { account, server: "bot.example.com", employeesRunOn: "cloud" };
+const says = (standing?: string) => {
+  const step = describeConnect({ prompt: { ...prompt, standing } });
+  return { ...step, words: `${step.title}${step.lead}${step.warning}` };
+};
+const MOVES = "会改成连接到上面这个账号";
+
+test("already connected as this account: it says so, and there is nothing left to confirm", () => {
+  const step = says("connected");
+  expect(step.connected).toBe(true);
+  expect(step.title).toBe("这台电脑已经连接");
+  expect(step.warning).toBe("");
+  expect(step.account).toBe("小王（w@example.com）");
+  for (const other of ["new", "away", "removed", "other", "unsure"])
+    expect(says(other).connected, other).toBe(false);
+});
+
+test("connecting that moves this computer to another account says so, also when that is only possible", () => {
+  expect(says("other").warning).toContain("另一个账号");
+  expect(says("other").warning).toContain(MOVES);
+  // Nobody knows, an answer this window has no words for, and none at all: all keep the warning.
+  for (const unsure of ["unsure", "something-new", undefined]) {
+    expect(says(unsure).warning, unsure).toContain("不能确定");
+    expect(says(unsure).warning, unsure).toContain(MOVES);
+  }
+  // The same account, or nobody's yet: nothing moves, so nothing says it does.
+  for (const same of ["new", "connected", "away", "removed"])
+    expect(says(same).words, same).not.toContain("改成");
+  expect(says("away").warning).toContain("还是连到这个账号");
+});
+
+test("an answer that can change by itself is asked for again, a settled one is not", () => {
+  for (const changing of ["away", "unsure", undefined])
+    expect(says(changing).changing, changing).toBe(true);
+  for (const settled of ["new", "connected", "removed", "other"])
+    expect(says(settled).changing, settled).toBe(false);
+  // The server did not answer: nobody is told they are signed out, and it is tried again.
+  const silent = { refusal: { message: "连不上服务器。", signIn: false } };
+  expect(describeConnect(silent)).toMatchObject({
+    account: "暂时读不到",
+    changing: true,
+  });
+  const nobody = { refusal: { message: "请先登录。", signIn: true } };
+  expect(describeConnect(nobody).changing).toBe(false);
+});
+
+test("a service that was given up on does not come back by itself, and nobody is told to wait for it", () => {
+  for (const state of ["failed", "stopped"]) {
+    const step = describeConnect(
+      { prompt: { ...prompt, standing: "away" } },
+      state,
+    );
+    expect(step.warning, state).toContain("不会自己连上");
+    expect(step.warning, state).toContain("还是连到这个账号");
+    expect(step.changing, state).toBe(false);
+  }
+  const waiting = { prompt: { ...prompt, standing: "away" } };
+  expect(describeConnect(waiting, "offline").warning).toContain("自动连上");
+});
+
+test("a computer that does not start this app by itself is not said to connect at start", () => {
+  expect(lasts(false, false)).toContain("开机后自动连接");
+  expect(lasts(true, true)).toContain("开机后自动连接");
+  expect(lasts(true, false)).not.toContain("开机后自动连接");
+  for (const text of [lasts(false, false), lasts(true, false)]) {
+    expect(text).toContain("重新打开会自动连上");
+    expect(text).toContain("移除这台电脑");
+  }
+});
+
+test("while the account is being read, or nobody is signed in, nothing is said about whose computer it is", () => {
+  for (const answer of [{}, { refusal: { message: "x", signIn: true } }])
+    expect(describeConnect(answer)).toMatchObject({
+      connected: false,
+      warning: "",
+    });
+});
+
+test("every way the shell answers has words here", () => {
+  const shell = readFileSync(
+    join(import.meta.dir, "../src-tauri/src/connect.rs"),
+    "utf8",
+  );
+  const list = shell.match(/pub enum Standing \{([\s\S]*?)\n\}/)?.[1] ?? "";
+  const names = [...list.matchAll(/^ {4}([A-Z][a-z]+),$/gm)].map((name) =>
+    (name[1] ?? "").toLowerCase(),
+  );
+  expect(names.sort()).toEqual(
+    ["new", "connected", "away", "removed", "other", "unsure"].sort(),
+  );
+  const unknown = describeStanding("something-new");
+  for (const name of names)
+    if (name !== "unsure")
+      expect(describeStanding(name), name).not.toEqual(unknown);
+});
+
+test("the warning, what went wrong and both buttons are in the part that stays in the window", () => {
+  const decide = page.slice(
+    page.indexOf('<div id="connect-decide">'),
+    page.indexOf('<details id="by-code"'),
+  );
+  for (const id of [
+    "connect-again",
+    "connect-error",
+    "connect-yes",
+    "connect-back",
+    "connect-later",
+  ])
+    expect(decide, id).toContain(`id="${id}"`);
+  expect(page).toMatch(
+    /#connect-decide \{[^}]*position: sticky;[^}]*bottom: 0;/,
+  );
+});
+
+test("the settings say what quitting does not end, and where it ends for good", () => {
+  const status = page.slice(
+    page.indexOf('<section id="status"'),
+    page.indexOf('<section id="folders"'),
+  );
+  expect(status).toContain("重新打开会自动连上");
+  expect(status).toContain("「设置 › 电脑与设备」里移除它");
 });
 
 test("a server whose coworkers work on this computer says so first, and one that does not say gets the wider answer", () => {

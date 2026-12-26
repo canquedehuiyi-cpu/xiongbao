@@ -61,8 +61,21 @@ const WORKS_HERE =
   "在这台电脑上打开网页、运行命令、处理工作文件，危险的命令会先问你。";
 const MAY_WORK_HERE =
   "有的服务器还会让员工在这台电脑上打开网页、运行命令、处理工作文件，危险的命令会先问你。";
-export const LASTS =
-  "一直有效，开机后自动连接。随时可以在网页「设置 › 电脑与设备」里移除这台电脑。";
+/** What quitting does and does not end, and where it ends for good. */
+const ENDS =
+  "退出以后重新打开会自动连上，不用再连接一次。要永久取消，在网页「设置 › 电脑与设备」里移除这台电脑。";
+export const LASTS = `一直有效，开机后自动连接。${ENDS}`;
+/** The same for a computer that is connected already and does not start this app by itself. */
+const LASTS_OPENED = `没有开启开机自动启动，打开设备端以后才会连上。${ENDS}`;
+
+/**
+ * How long it lasts. Connecting turns starting at login on; the tray can turn it off again.
+ *
+ * @param {boolean} connected
+ * @param {boolean | undefined} autostart
+ */
+export const lasts = (connected, autostart) =>
+  connected && autostart === false ? LASTS_OPENED : LASTS;
 
 /** @param {string | null | undefined} employeesRunOn */
 export function connectScope(employeesRunOn) {
@@ -72,14 +85,84 @@ export function connectScope(employeesRunOn) {
   return [WINDOWS, SHARED, MAY_WORK_HERE];
 }
 
+const TITLE = "让员工使用这台电脑";
+const LEAD = "聊天不需要这一步，任务要用到这台电脑时再连接。";
+const CONNECT = "连接这台电脑";
+const RECONNECT = "重新连接这台电脑";
+
+/**
+ * How this computer stands with the account on the screen, as the shell answers it
+ * (`src-tauri/src/connect.rs`, `Standing`). Only `connected` says there is nothing to do. Whatever is
+ * not known for certain, an answer this file has no words for included, warns that the computer moves
+ * to that account. `changing` is an answer that can turn into another one by itself, so the window asks
+ * again while the person looks at it.
+ *
+ * @param {string | undefined} standing
+ * @param {string} [state] the shell's state: a runner that was given up on comes back only when asked
+ */
+export function describeStanding(standing, state) {
+  const step = {
+    connected: false,
+    changing: false,
+    title: TITLE,
+    lead: LEAD,
+    warning: "",
+    action: CONNECT,
+  };
+  switch (standing) {
+    case "new":
+      return step;
+    case "connected":
+      return {
+        ...step,
+        connected: true,
+        title: "这台电脑已经连接",
+        lead: "它就连在下面这个账号上，不用再连接一次。",
+      };
+    case "away": {
+      const given = state === "failed" || state === "stopped";
+      return {
+        ...step,
+        changing: !given,
+        lead: "它已经连在下面这个账号上，只是现在没有连上服务器。",
+        warning: given
+          ? "设备端服务停了，不会自己连上。重新连接一次就好，还是连到这个账号。"
+          : "通常等一下就会自动连上。一直连不上，再重新连接一次，还是连到这个账号。",
+        action: RECONNECT,
+      };
+    }
+    case "removed":
+      return {
+        ...step,
+        lead: "它以前连在下面这个账号上，后来被移除了。要再用，请重新连接。",
+        action: RECONNECT,
+      };
+    case "other":
+      return {
+        ...step,
+        warning:
+          "这台电脑现在连接的是另一个账号。再连接一次，会改成连接到上面这个账号，原来那个账号就不能再用它。",
+      };
+    default:
+      return {
+        ...step,
+        changing: true,
+        warning:
+          "这台电脑以前连接过，现在不能确定连的是不是这个账号。再连接一次，会改成连接到上面这个账号。",
+      };
+  }
+}
+
 /**
  * What the connect step shows for the shell's answer.
  *
- * @param {{ prompt?: { account: { id: string, name: string, email: string }, server: string, employeesRunOn?: string | null }, refusal?: { message: string, signIn: boolean } }} answer
+ * @param {{ prompt?: { account: { id: string, name: string, email: string }, standing?: string, server: string, employeesRunOn?: string | null }, refusal?: { message: string, signIn: boolean } }} answer
+ * @param {string} [state] the shell's state
  */
-export function describeConnect(answer) {
+export function describeConnect(answer, state) {
   if (answer.prompt) {
     const { account, server, employeesRunOn } = answer.prompt;
+    const standing = describeStanding(answer.prompt.standing, state);
     // 只有熊宝账号的人，邮箱是服务器编的占位（server/src/xiongbao-account/identity.ts），本人没见过。
     const who =
       account.email &&
@@ -88,6 +171,7 @@ export function describeConnect(answer) {
         ? `${account.name}（${account.email}）`
         : account.name;
     return {
+      ...standing,
       account: who,
       accountId: account.id,
       server,
@@ -97,13 +181,22 @@ export function describeConnect(answer) {
       error: "",
     };
   }
+  const signIn = answer.refusal?.signIn ?? false;
   return {
-    account: answer.refusal ? "还没有登录" : "正在读取…",
+    // Nothing is known about it yet, so nothing is said about it.
+    ...describeStanding("new"),
+    // The server did not answer: it may the next time.
+    changing: !!answer.refusal && !signIn,
+    account: !answer.refusal
+      ? "正在读取…"
+      : signIn
+        ? "还没有登录"
+        : "暂时读不到",
     accountId: "",
     server: "",
     scope: [],
     ready: false,
-    signIn: answer.refusal?.signIn ?? false,
+    signIn,
     error: answer.refusal?.message ?? "",
   };
 }

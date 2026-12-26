@@ -92,6 +92,31 @@ pub fn fit(
     )
 }
 
+/// Where the device window goes so that all of it is on its screen: its buttons are at its bottom, and
+/// at 150% on a small screen the bottom of a window the system placed is below the taskbar. `area` is
+/// the monitor's work area and `window` the window with its frame, both `(x, y, width, height)` in
+/// physical pixels. None when it is fine where it is: `slack` is what may stick out, because a window
+/// on Windows has an invisible border that does when it is put against an edge.
+pub fn inside(
+    area: (i32, i32, u32, u32),
+    window: (i32, i32, u32, u32),
+    slack: u32,
+) -> Option<(i32, i32, u32, u32)> {
+    // Along one axis: no longer than the area, then moved no further than it takes.
+    let along = |from: i32, length: u32, at: i32, size: u32| {
+        let slack = slack as i32;
+        let (end, reach) = (from + length as i32, at + size as i32);
+        if at >= from - slack && reach <= end + slack {
+            return (at, size);
+        }
+        let size = size.min(length);
+        (at.clamp(from, end - size as i32), size)
+    };
+    let (x, w) = along(area.0, area.2, window.0, window.2);
+    let (y, h) = along(area.1, area.3, window.1, window.3);
+    ((x, y, w, h) != window).then_some((x, y, w, h))
+}
+
 /// What to do with a navigation of the window's own page.
 ///
 /// Any web page may be shown: signing in with an organization's SSO and connecting an app both pass
@@ -188,6 +213,34 @@ mod tests {
         );
         assert!(start_url("file:///etc/passwd").is_err());
         assert!(start_url("not a url").is_err());
+    }
+
+    #[test]
+    fn the_device_window_is_brought_wholly_onto_its_screen() {
+        // 1920x1080 at 150% with a 72 px taskbar: 460x600 logical and its frame, placed by the system.
+        let area = (0, 0, 1920, 1008);
+        assert_eq!(
+            inside(area, (300, 200, 706, 947), 15),
+            Some((300, 61, 706, 947))
+        );
+        // Taller than the screen has room for: shortened too.
+        assert_eq!(
+            inside((0, 0, 1366, 690), (100, 40, 690, 780), 15),
+            Some((100, 0, 690, 690))
+        );
+        // Wholly on it, or only its invisible border over the edge: left where the person put it.
+        assert_eq!(inside(area, (0, 0, 706, 947), 15), None);
+        assert_eq!(inside(area, (-11, 0, 982, 1019), 15), None);
+        // A second screen to the left, whose coordinates are below zero.
+        assert_eq!(
+            inside((-1920, 0, 1920, 1040), (-300, 500, 476, 639), 10),
+            Some((-476, 401, 476, 639))
+        );
+        // Off the screen altogether, as when that second one was unplugged.
+        assert_eq!(
+            inside(area, (-3000, -500, 476, 639), 10),
+            Some((0, 0, 476, 639))
+        );
     }
 
     #[test]
