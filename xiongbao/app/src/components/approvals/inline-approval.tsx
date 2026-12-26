@@ -66,13 +66,14 @@ const CHOICE_WORDS: Record<
   },
   allow_conversation: {
     label: "在这段对话里都允许",
-    description: "员工现在就做，这段对话里再遇到同样的操作不再问你。",
+    description:
+      "员工现在就做，这段对话里再遇到同样的操作不再问你。「审批与安全」里可以撤销。",
     done: "已在这段对话里都允许",
     tone: "positive",
   },
   allow_always: {
     label: "在这里总是允许",
-    description: "员工现在就做，以后在这里不再问你。",
+    description: "员工现在就做，以后在这里不再问你。「审批与安全」里可以撤销。",
     done: "已在这里总是允许",
     tone: "positive",
   },

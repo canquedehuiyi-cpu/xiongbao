@@ -39,9 +39,10 @@ import {
 import { ServerToolLine } from "@/components/channels/chat-transcript";
 import type { AppAccess } from "@/lib/app-access/queries";
 import { ActiveBotProvider, useActiveBot } from "@/lib/copilot/active-bot";
-import { carryOnMessage } from "@/lib/copilot/carry-on";
+import { carryOnMessage, sawAsked } from "@/lib/copilot/carry-on";
 import { ConversationProvider } from "@/lib/copilot/conversation";
 import { REFUSAL_MARKER } from "@/lib/plugins/tool-result";
+import { forgetSession } from "@/lib/session-memory";
 import { writeAppAccessRequestAnswer } from "../../shared/app-access-request";
 import { appAccess } from "./app-access-fixture";
 import { settleReactWork } from "./settle-react-work";
@@ -553,6 +554,7 @@ describe("carrying the task on once the app is ready", () => {
     const state = { live: appAccess({ state: "not_connected" }) };
     servingNow(state);
     const place = { toolCallId: nextId(), latest: true };
+    sawAsked(place.toolCallId);
     const view = inConversation(
       <AppAccessCard place={place} prompt={prompt()} />,
     );
@@ -567,6 +569,36 @@ describe("carrying the task on once the app is ready", () => {
     await settleReactWork();
     expect(view.asked).toHaveLength(1);
     expect(view.queryByRole("button", { name: "继续" })).toBeNull();
+  });
+
+  test("a card read back from before this sign-in waits for the person, unless they acted on it", async () => {
+    const originalOpen = window.open;
+    window.open = (() => null) as typeof window.open;
+    for (const acted of [false, true]) {
+      const state = { live: appAccess({ state: "not_connected" }) };
+      servingNow(state);
+      const place = { toolCallId: nextId(), latest: true };
+      sawAsked(place.toolCallId);
+      // Disabled and restored, or simply signed in again: what was seen before does not count.
+      forgetSession();
+      const view = inConversation(
+        <AppAccessCard place={place} prompt={prompt()} />,
+      );
+      const connect = await view.findByRole("button", { name: "连接 Gmail" });
+      if (acted) fireEvent.click(connect);
+      state.live = appAccess({ state: "ready" });
+      await act(() => view.client.invalidateQueries());
+      if (acted)
+        await waitFor(() =>
+          expect(view.asked).toEqual([carryOnMessage("Gmail")]),
+        );
+      else {
+        expect(await view.findByRole("button", { name: "继续" })).toBeTruthy();
+        expect(view.asked).toEqual([]);
+      }
+      cleanup();
+    }
+    window.open = originalOpen;
   });
 
   test("暂不 gives nothing, lets the task go on without the app, and can be taken back on the same card", async () => {

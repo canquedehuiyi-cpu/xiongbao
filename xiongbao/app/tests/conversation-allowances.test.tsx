@@ -110,7 +110,7 @@ const slackSend = {
   createdAt: "2026-11-09T10:00:00.000Z",
 };
 
-test("a conversation shows what it allows, and Turn off turns it off", async () => {
+test("a conversation shows what it allows, and 撤销 takes it back", async () => {
   grants = [slackSend];
   const view = draw("thread-1");
   const line = await view.findByRole("region", {
@@ -120,7 +120,7 @@ test("a conversation shows what it allows, and Turn off turns it off", async () 
     "「Send message（Slack）」在这段对话里已允许。",
   );
   fireEvent.click(
-    view.getByRole("button", { name: "关闭：Send message（Slack）" }),
+    view.getByRole("button", { name: "撤销：Send message（Slack）" }),
   );
   await waitFor(() => expect(revoked).toEqual(["grant-1"]));
   await waitFor(() =>
@@ -167,12 +167,12 @@ const slackRule = {
 const lineOf = async (view: ReturnType<typeof draw>) =>
   (await view.findByRole("region", { name: "这段对话里已允许" })).textContent;
 
-test("with a saved rule allowing the same thing, the line says turning it off here is not enough and where the rule is", async () => {
+test("with a saved rule allowing the same thing, the line says taking it back here is not enough, which rule it is and where", async () => {
   grants = [slackSend];
   lists = { rules: [slackRule], preferences: { enabled: true } };
   const view = draw("thread-1");
   expect(await lineOf(view)).toContain(
-    "你另有一条规则也允许这样做，只在这里关闭还不够。",
+    "只撤销这一项还不够：「Slack 上的任何操作」（所有员工）也允许同样的事，仍然有效。",
   );
   expect(
     view.getByRole("link", { name: "去「审批与安全」改" }).getAttribute("href"),
@@ -184,7 +184,7 @@ test("with a saved rule allowing the same thing, the line says turning it off he
   lists = { teamRules: [slackRule], preferences: { enabled: true } };
   const team = draw("thread-1");
   expect(await lineOf(team)).toContain(
-    "管理员的团队规则也允许这样做，在这里关闭后仍然有效。",
+    "只撤销这一项还不够：管理员的团队规则「Slack 上的任何操作」（所有员工）也允许同样的事，仍然有效。",
   );
   expect(team.queryByRole("link")).toBeNull();
 });
@@ -200,18 +200,18 @@ test("a rule that asks, is about something else, or is switched off by the admin
     lists = { ...others, preferences: { enabled: true } };
     const view = draw("thread-1");
     expect(await lineOf(view)).toBe(
-      "「Send message（Slack）」在这段对话里已允许。关闭",
+      "「Send message（Slack）」在这段对话里已允许。撤销",
     );
     cleanup();
     queryClient.clear();
   }
 });
 
-test("with 改动前先问我 off, turning the line off does not promise a question", async () => {
+test("with 改动前先问我 off, taking the line back does not promise a question", async () => {
   grants = [slackSend];
   lists = { preferences: { enabled: false } };
   const view = draw("thread-1");
   expect(await lineOf(view)).toContain(
-    "你没有打开「改动前先问我」，关闭后平常的改动仍会直接做。",
+    "你没有打开「改动前先问我」，撤销后平常的改动仍会直接做。",
   );
 });

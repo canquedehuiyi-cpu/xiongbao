@@ -718,9 +718,24 @@ describe("Team Bots in PostgreSQL", () => {
     await consent("allow_always");
     expect(await as_("gmail/send")).toBe(teammate.id);
     expect(await as_("gmail/read")).toBe(teammate.id);
+    // 「暂不」和再点一次「允许一次」都不会悄悄收走在别处给的「一直允许」；收回要在「审批与安全」里明说。
+    for (const later of ["skip", "allow_once"] as const) {
+      await consent(later);
+      expect(await as_("gmail/send")).toBe(teammate.id);
+      expect(await as_("gmail/read")).toBe(teammate.id);
+    }
+    await as(teammate, () =>
+      teamBots.revokeConsent(teammate, { serverId: "gmail", botId: bot }),
+    );
+    await expect(as_("gmail/send")).rejects.toThrow(PluginRefusedError);
+    // 什么都没给过时，「暂不」也什么都不给。
     await consent("skip");
     await expect(as_("gmail/send")).rejects.toThrow(PluginRefusedError);
+    // 给过一次再给一直，就是一直。
+    await consent("allow_once");
     await consent("allow_always");
+    expect(await as_("gmail/send")).toBe(teammate.id);
+    expect(await as_("gmail/send")).toBe(teammate.id);
     await as(teammate, () => teamBots.clearConsents(teammate));
     await expect(as_("gmail/send")).rejects.toThrow(PluginRefusedError);
   });

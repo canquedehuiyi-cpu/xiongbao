@@ -522,6 +522,7 @@ tests/settings-render-once.test.tsx
 tests/settings-setup.test.tsx
 tests/settings-sidebar.test.ts
 tests/settings-single-writer.test.ts
+tests/settings-way-back.test.tsx
 tests/settled-args.test.ts
 tests/setup-checklist-editions.test.tsx
 tests/setup-checklist.test.tsx

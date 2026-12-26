@@ -8,30 +8,51 @@ import {
 } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
 import { cleanup, render, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { peekReturnPoint } from "@/components/channels/composer/draft";
-import { TeamBotConsentCard } from "@/components/channels/team-bot-consent";
-import { type CardPlace, carryOnMessage } from "@/lib/copilot/carry-on";
+import {
+  TeamBotConsentCard,
+  withoutAccountMessage,
+} from "@/components/channels/team-bot-consent";
+import {
+  type CardPlace,
+  carryOnMessage,
+  sawAsked,
+} from "@/lib/copilot/carry-on";
 import {
   ConversationProvider,
   useConversation,
 } from "@/lib/copilot/conversation";
+import { forgetSession } from "@/lib/session-memory";
+import type { TeamBotConsents } from "@/lib/team-bots";
 import { settleReactWork } from "./settle-react-work";
 
 /**
  * 共享员工要用你自己的账号时的那张卡：一句话说清要什么，下面写清范围和在哪里撤销；允许以后对话自己接着往下做，
- * 「暂不」什么都没给出、随时能重新选；给所有共享员工的那一项收在「更多」里。
+ * 「暂不」什么都不给、也不收走在别处给过的，随时能重新选；已经给过的不再问一遍；给所有共享员工的那一项收在
+ * 「更多」里。
  */
 
 const originalFetch = globalThis.fetch;
 const sent: unknown[] = [];
 let refuse = false;
+/** 服务器上现在还有效的授权。 */
+let standing: TeamBotConsents = { consents: [], everyBot: [] };
 
 beforeAll(() => GlobalRegistrator.register({ url: "http://localhost/" }));
 beforeEach(() => {
   sent.length = 0;
   refuse = false;
+  standing = { consents: [], everyBot: [] };
   globalThis.fetch = Object.assign(
     async (input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method === "POST") {
@@ -46,6 +67,8 @@ beforeEach(() => {
         });
         return new Response(null, { status: 204 });
       }
+      if (String(input).endsWith("/api/team-bots/consents"))
+        return Response.json(standing);
       return Response.json({ agent: { id: "bot-1", name: "报销助手" } });
     },
     { preconnect: originalFetch.preconnect },
@@ -53,6 +76,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  forgetSession();
   sessionStorage.clear();
   localStorage.clear();
   globalThis.fetch = originalFetch;
@@ -70,12 +94,11 @@ const here = (latest = true): CardPlace => ({
 
 function draw(place?: CardPlace) {
   const asked: string[] = [];
-  const view = render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+  const root = createRootRoute({ component: Outlet });
+  const home = createRoute({
+    getParentRoute: () => root,
+    path: "/",
+    component: () => (
       <ConversationProvider ask={(text) => asked.push(text)} channelId="c-1">
         <TeamBotConsentCard
           botId="bot-1"
@@ -85,9 +108,36 @@ function draw(place?: CardPlace) {
           title="Gmail"
         />
       </ConversationProvider>
+    ),
+  });
+  const approvals = createRoute({
+    getParentRoute: () => root,
+    path: "/settings/approvals",
+    component: () => <p>审批与安全页</p>,
+  });
+  const router = createRouter({
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+    routeTree: root.addChildren([home, approvals]),
+  });
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider router={router} />
     </QueryClientProvider>,
   );
-  return { ...view, asked, user: userEvent.setup({ document }) };
+  return {
+    ...view,
+    asked,
+    router,
+    /** 在别处给了或收回了授权以后，这一页重新读到。 */
+    reread: (now: TeamBotConsents) => {
+      standing = now;
+      return queryClient.invalidateQueries();
+    },
+    user: userEvent.setup({ document }),
+  };
 }
 
 test("says who wants what, how far it reaches and where it is taken back, not the sentence written for the employee", async () => {
@@ -132,19 +182,116 @@ test("a card the conversation has moved on from, or one in a group, says how to 
   }
 });
 
-test("暂不 leaves the account unused and can be answered again; a failed answer keeps the choices", async () => {
+test("暂不 gives nothing, takes nothing back, tells the employee once to go on without it, and can be answered again", async () => {
   const view = draw(here());
-  await view.user.click(await view.findByRole("button", { name: "暂不" }));
-  await view.findByText("这次没有允许，它没有用到你的账号。");
-  expect(view.asked).toEqual([]);
+  const skip = () =>
+    view.findByRole("button", { name: "暂不使用你的 Gmail 账号" });
+  await view.user.click(await skip());
+  await view.findByText("先不用你的 Gmail 账号，没有给出任何权限。");
+  expect(view.getByRole("region", { name: "暂不授权" })).toBeTruthy();
+  expect(view.asked).toEqual([withoutAccountMessage("Gmail")]);
+  await view.user.click(view.getByRole("button", { name: "重新选择" }));
+  await view.user.click(await skip());
+  expect(view.asked).toHaveLength(1);
+  // 服务器上什么都没改：在别处给过的，不会因为这里点了「暂不」就没了。
+  expect(sent).toEqual([]);
+
   await view.user.click(view.getByRole("button", { name: "重新选择" }));
   refuse = true;
   await view.user.click(view.getByRole("button", { name: "允许一次" }));
   await view.findByRole("alert");
-  expect(view.asked).toEqual([]);
+  expect(view.asked).toHaveLength(1);
   refuse = false;
   await view.user.click(view.getByRole("button", { name: "允许一次" }));
-  await waitFor(() => expect(view.asked).toHaveLength(1));
+  await waitFor(() =>
+    expect(view.asked).toEqual([
+      withoutAccountMessage("Gmail"),
+      carryOnMessage("Gmail"),
+    ]),
+  );
+});
+
+test("暂不 on an old card, or in a group, says nothing for the person", async () => {
+  for (const place of [here(false), undefined]) {
+    const view = draw(place);
+    await view.user.click(await view.findByRole("button", { name: /^暂不/ }));
+    await view.findByText("先不用你的 Gmail 账号，没有给出任何权限。");
+    expect(view.asked).toEqual([]);
+    expect(sent).toEqual([]);
+    cleanup();
+  }
+});
+
+test("what already stands is named and not asked for again; going on is the person's press", async () => {
+  const cases: [TeamBotConsents, string][] = [
+    [
+      {
+        consents: [{ botId: "bot-1", serverId: "gmail", decision: "always" }],
+        everyBot: [],
+      },
+      "你已经允许这位员工一直用你的 Gmail 账号，不用再选。",
+    ],
+    [
+      {
+        consents: [{ botId: "bot-1", serverId: "gmail", decision: "once" }],
+        everyBot: [],
+      },
+      "你已经允许这位员工用一次你的 Gmail 账号，还没用掉，不用再选。",
+    ],
+    [
+      { consents: [], everyBot: ["gmail"] },
+      "你已经允许所有共享员工一直用你的 Gmail 账号，不用再选。",
+    ],
+  ];
+  for (const [given, words] of cases) {
+    standing = given;
+    const view = draw(here());
+    await view.findByText(words);
+    expect(view.getByRole("region", { name: "已经授权" })).toBeTruthy();
+    expect(view.queryByRole("button", { name: /允许|暂不|更多/ })).toBeNull();
+    expect(view.asked).toEqual([]);
+    await view.user.click(view.getByRole("button", { name: "继续" }));
+    expect(view.asked).toEqual([carryOnMessage("Gmail")]);
+    expect(sent).toEqual([]);
+    cleanup();
+  }
+});
+
+test("what was given to another employee or for another app does not cover this one", async () => {
+  standing = {
+    consents: [
+      { botId: "bot-2", serverId: "gmail", decision: "always" },
+      { botId: "bot-1", serverId: "github", decision: "always" },
+    ],
+    everyBot: ["github"],
+  };
+  const view = draw(here());
+  await view.findByRole("button", { name: "允许一次" });
+  expect(view.getByRole("region", { name: "等你授权" })).toBeTruthy();
+});
+
+test("after 暂不, an answer given somewhere else does not send the employee on by itself", async () => {
+  const place = here();
+  sawAsked(place.toolCallId);
+  const view = draw(place);
+  await view.user.click(await view.findByRole("button", { name: /^暂不/ }));
+  expect(view.asked).toEqual([withoutAccountMessage("Gmail")]);
+  await view.reread({ consents: [], everyBot: ["gmail"] });
+  await view.findByText(/你已经允许所有共享员工/);
+  expect(view.asked).toHaveLength(1);
+  await view.user.click(view.getByRole("button", { name: "继续" }));
+  expect(view.asked).toEqual([
+    withoutAccountMessage("Gmail"),
+    carryOnMessage("Gmail"),
+  ]);
+});
+
+test("the way to where it is taken back keeps the way back to this conversation", async () => {
+  const view = draw(here());
+  await view.user.click(await view.findByRole("link", { name: "审批与安全" }));
+  await view.findByText("审批与安全页");
+  expect(view.router.state.location.hash).toBe("granted");
+  expect(peekReturnPoint()).toEqual({ channelId: "c-1" });
 });
 
 test("a card that sends the person to a settings page leaves the way back to this conversation", () => {

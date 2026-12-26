@@ -8,7 +8,7 @@ import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { productName } from "@/lib/brand";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import { deviceAbilities } from "@/lib/devices/abilities";
-import { deviceFacts } from "@/lib/devices/facts";
+import { deviceCalled, deviceFacts, noneChosen } from "@/lib/devices/facts";
 import {
   chooseDeviceMutationOptions,
   mintPairCodeMutationOptions,
@@ -100,6 +100,8 @@ export function MyDevices() {
         }),
     });
 
+  /** 有电脑，还没有选员工用哪一台：服务器不替人选，先说清楚，再给按钮。 */
+  const unsaid = noneChosen(list);
   const error = devices.error ?? mint.error;
   const none = devices.data !== undefined && list.length === 0;
 
@@ -137,6 +139,17 @@ export function MyDevices() {
             )}
           </div>
         ) : null}
+        {unsaid ? (
+          <p
+            className="rounded-lg border border-border bg-card p-4 text-sm"
+            role="status"
+          >
+            还没有选员工用哪一台电脑。选好以前，要用到电脑的事会先停下来问你。
+            {list.some((device) => device.online)
+              ? "请在要用的那台上点「用这台」。"
+              : "打开要用的那台上的设备端，连上后在这里点「用这台」。"}
+          </p>
+        ) : null}
         {list.map((device) => (
           <DeviceCard
             device={device}
@@ -149,6 +162,7 @@ export function MyDevices() {
               askToConnectThisComputer(() => setAsked(false));
             }}
             several={list.length > 1}
+            unsaid={unsaid}
           />
         ))}
         {none && !connectHere ? (
@@ -162,6 +176,7 @@ export function MyDevices() {
         {pairing ? (
           <PairingCard
             joined={joined}
+            list={list}
             onClose={() => setPairing(null)}
             pairing={pairing}
           />
@@ -205,6 +220,7 @@ function DeviceCard({
   here,
   onReconnect,
   several,
+  unsaid,
 }: {
   device: RegisteredDevice;
   employeesRunOn: "cloud" | "device" | undefined;
@@ -216,6 +232,8 @@ function DeviceCard({
   onReconnect: () => void;
   /** 不止一台，才用得着说员工用的是哪一台。 */
   several: boolean;
+  /** 还没有选员工用哪一台：没有「改」可说。 */
+  unsaid: boolean;
 }) {
   const choose = useMutation(chooseDeviceMutationOptions(useQueryClient()));
   const [removing, setRemoving] = useState(false);
@@ -253,13 +271,13 @@ function DeviceCard({
         <div className="flex flex-wrap gap-2">
           {device.online && device.inUse === false ? (
             <Button
-              aria-label={`让员工改用 ${device.name}`}
+              aria-label={`让员工${unsaid ? "" : "改"}用 ${device.name}`}
               disabled={choose.isPending}
               onClick={() => choose.mutate(device.id)}
               size="sm"
-              variant="outline"
+              variant={unsaid ? "default" : "outline"}
             >
-              改用这台
+              {unsaid ? "用这台" : "改用这台"}
             </Button>
           ) : null}
           <Button
@@ -407,28 +425,44 @@ function CopyValue({ label, value }: { label: string; value: string }) {
 /** 配对码那张卡片。那台电脑一连上，它自己说「已连接」，不用人猜成没成。 */
 function PairingCard({
   joined,
+  list,
   onClose,
   pairing,
 }: {
   joined: RegisteredDevice | undefined;
+  list: readonly RegisteredDevice[];
   onClose: () => void;
   pairing: Pairing;
 }) {
   const download = useQuery(deploymentCapabilitiesQueryOptions()).data
     ?.deviceDownloadUrl;
   const isAdmin = useQuery(currentUserQueryOptions()).data?.role === "admin";
-  if (joined)
+  if (joined) {
+    const used = list.find((device) => device.inUse);
     return (
       <div
         className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card p-4 text-sm"
         role="status"
       >
-        <p className="font-medium">「{joined.name}」已经连接，可以用了。</p>
+        <div className="min-w-0 flex-1 basis-60">
+          <p className="font-medium">
+            {deviceCalled(joined, list)}已经连接
+            {joined.inUse === false ? "" : "，可以用了"}。
+          </p>
+          {joined.inUse === false ? (
+            <p className="mt-0.5 text-muted-foreground">
+              {used
+                ? `员工用的还是${deviceCalled(used, list)}，不会自己换。要换成新连接的，在上面点「改用这台」。`
+                : "要让员工用它，在上面点「用这台」。"}
+            </p>
+          ) : null}
+        </div>
         <Button onClick={onClose} size="sm">
           完成
         </Button>
       </div>
     );
+  }
   const device = `${productName()} 设备端`;
   return (
     <div className="grid gap-3 rounded-lg border border-border bg-card p-4 text-sm">

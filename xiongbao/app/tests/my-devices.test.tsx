@@ -54,7 +54,7 @@ function draw(
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
-  queryClient.setQueryData(deviceKeys.list(), devices);
+  queryClient.setQueryData(deviceKeys.list(), [...devices]);
   queryClient.setQueryData(deploymentKeys.capabilities(), { employeesRunOn });
 
   globalThis.fetch = (async (
@@ -474,6 +474,73 @@ test("one computer needs no word about which, and one that is off cannot be swit
   ]);
   await two.view.findByText("Travel laptop");
   expect(two.view.queryByRole("button", { name: /^让员工改用/ })).toBeNull();
+});
+
+test("none said to be the one: the page says so first, and one press says it", async () => {
+  const none = [
+    { ...studio, inUse: false },
+    { ...laptop, inUse: false },
+  ];
+  const { view } = draw(none);
+  await view.findByText(/还没有选员工用哪一台电脑/);
+  expect(view.container.textContent).toContain("会先停下来问你");
+  // The one that is off waits; nothing is said to be 「改」, as there is nothing to change from.
+  expect(view.queryByRole("button", { name: /Travel laptop.*用|改用/ })).toBe(
+    null,
+  );
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  const use = view.getByRole("button", { name: "让员工用 Studio desktop" });
+  // What the server answers from here on.
+  none[0] = { ...studio, inUse: true };
+  await user.click(use);
+  await waitFor(() =>
+    expect(
+      calls.filter((call) => call.method === "POST").map((call) => call.path),
+    ).toEqual(["/api/devices/device-1/use"]),
+  );
+  await waitFor(() =>
+    expect(view.queryByText(/还没有选员工用哪一台电脑/)).toBeNull(),
+  );
+  // An older server, and one where every task picks its own, say nothing about it.
+  cleanup();
+  const silent = draw([studio, laptop]);
+  await silent.view.findByText("Travel laptop");
+  expect(silent.view.queryByText(/还没有选员工用哪一台电脑/)).toBeNull();
+});
+
+test("a second computer paired from here does not take the work: the card says which one is used and how to change it", async () => {
+  const { view, queryClient } = draw([{ ...studio, inUse: true }]);
+  await userEvent
+    .setup({ document: view.baseElement.ownerDocument })
+    .click(await view.findByRole("button", { name: "配对另一台电脑" }));
+  await view.findByText("K7M2QP4R");
+  queryClient.setQueryData(deviceKeys.list(), [
+    { ...studio, inUse: true },
+    { ...laptop, online: true, inUse: false },
+  ]);
+  const said = (await view.findByText(/「Travel laptop」已经连接。/)).closest(
+    '[role="status"]',
+  );
+  expect(said?.textContent).toContain(
+    "员工用的还是「Studio desktop」，不会自己换。要换成新连接的，在上面点「改用这台」。",
+  );
+  expect(said?.textContent).not.toContain("可以用了");
+});
+
+test("removing the one employees use says that no other takes its place by itself", async () => {
+  const { view } = draw([
+    { ...studio, inUse: true },
+    { ...laptop, inUse: false },
+  ]);
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  await user.click(
+    await view.findByRole("button", { name: "移除 Studio desktop" }),
+  );
+  const asking = () => view.getByRole("group", { name: /^移除/ }).textContent;
+  expect(asking()).toContain("移除后不会自己换到别的电脑");
+  await user.click(view.getByRole("button", { name: "取消" }));
+  await user.click(view.getByRole("button", { name: "移除 Travel laptop" }));
+  expect(asking()).not.toContain("员工用的是这台");
 });
 
 test("computers of one name are told apart, and one of its own name needs no number", async () => {

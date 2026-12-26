@@ -8,7 +8,6 @@ import type { DispatchTarget } from "./channel";
 import { DeviceOfflineError } from "./channel";
 import type { DeviceQueue } from "./queue";
 import { QUEUE_ATTENTION_THRESHOLD } from "./queue";
-import type { PersonDeviceSelector } from "./selection";
 import type { DeviceStore } from "./store";
 
 type Ctx = { Variables: AppVariables };
@@ -42,21 +41,17 @@ export function createDeviceRoutes(
   },
   /** Where a change to which local apps' read-only claims count is written down. */
   audit?: AuditStore,
-  /** Which one of a person's machines their coworkers use, where there is one per person. */
-  inUse?: Pick<PersonDeviceSelector, "among" | "use">,
+  /** Whether a person's coworkers all use one machine of theirs; otherwise every task has its own. */
+  onePerPerson = false,
 ) {
   const routes = new Hono<Ctx>();
 
   routes.get("/", requireUser, async (context) => {
     const tenantId = context.var.actor.id;
     const listed = await store.list(tenantId);
-    const target = inUse?.among(tenantId, listed);
-    const devices = inUse
-      ? listed.map((device) => ({
-          ...device,
-          inUse: device.deviceId === target?.deviceId,
-        }))
-      : listed;
+    const devices = onePerPerson
+      ? listed
+      : listed.map(({ inUse: _none, ...device }) => device);
     if (!queue) return context.json({ devices });
     const withBacklog = await Promise.all(
       devices.map(async (device) => {
@@ -91,7 +86,7 @@ export function createDeviceRoutes(
 
   /*
    * The person says which of their machines their coworkers use from here on: the one they connected
-   * from the card in a conversation, or picked in the settings. Only their own, and only one that is
+   * from the card in a conversation, or picked there or in the settings. Only their own, and only one that is
    * there, so a choice never waits for a machine that may not come back.
    */
   routes.post("/:id/use", requireUser, async (context) => {
@@ -105,7 +100,8 @@ export function createDeviceRoutes(
         { error: `「${device.name}」刚刚断开了，等它连上再试。` },
         409,
       );
-    inUse?.use({ tenantId, deviceId: device.deviceId });
+    if (onePerPerson)
+      await store.choose({ tenantId, deviceId: device.deviceId });
     return context.body(null, 204);
   });
 

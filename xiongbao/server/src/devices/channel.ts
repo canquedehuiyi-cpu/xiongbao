@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { changesNothing } from "../../../shared/runner-actions";
 import { computerActionOrigin } from "../computer/action-identity";
-import { OFFLINE_AFTER_MS } from "../db/schema/devices";
 import {
   actionFingerprint,
   DEVICE_PAUSED,
@@ -70,8 +69,6 @@ function settledRead(action: string, error: unknown): unknown {
   );
 }
 
-export type DevicePresence = { since: number; last: number };
-
 export type DeviceChannel = {
   /** A runner's socket opened. Returns the id `detach` is later called with. */
   attach: (
@@ -101,15 +98,6 @@ export type DeviceChannel = {
   connectionOf: (target: DispatchTarget) => string | null;
   /** When the device's live connection to this process opened (ms), null when there is none. */
   connectedAt: (target: DispatchTarget) => number | null;
-  /** The device was heard from on its socket. `attach` counts as well; every frame is told here. */
-  heard: (target: DispatchTarget) => void;
-  /**
-   * Whether this process is hearing from the device: when it last did, and since when without a gap
-   * as long as the one that shows it away (ms). Null when it has been silent that long, also while its
-   * socket still looks open. Unlike {@link connectedAt}, a dropped line that is back within the minute
-   * does not start it again.
-   */
-  presence: (target: DispatchTarget) => DevicePresence | null;
   /**
    * Write one frame that is not an action — the live screen's start, stop and input — to the device's
    * current socket. Nothing is waited for and nothing is queued: a screen frame for a machine that is
@@ -202,8 +190,6 @@ export function createDeviceChannel(options?: {
   let validating: Promise<void> | undefined;
   /** `tenant/device` → connectionId, so a machine that reconnects replaces its own entry. */
   const byDevice = new Map<string, string>();
-  /** `tenant/device` → when it was last heard from, and since when without a gap. */
-  const presence = new Map<string, DevicePresence>();
   const pending = new Map<string, Pending>();
   const queue = options?.queue;
   const actions = new Map<
@@ -341,7 +327,6 @@ export function createDeviceChannel(options?: {
         openedAt: Date.now(),
       });
       byDevice.set(keyOf(target), connectionId);
-      self.heard(target);
       if (options?.authorize && !validationTimer)
         validationTimer = setInterval(() => {
           if (validating) return;
@@ -449,26 +434,6 @@ export function createDeviceChannel(options?: {
       const connectionId = self.connectionOf(target);
       return connectionId
         ? (identities.get(connectionId)?.openedAt ?? null)
-        : null;
-    },
-
-    heard(target) {
-      const at = Date.now();
-      const known = presence.get(keyOf(target));
-      if (known && at - known.last < OFFLINE_AFTER_MS) {
-        known.last = at;
-        return;
-      }
-      // Whoever has been silent that long starts again anyway, so only machines here take up room.
-      for (const [key, { last }] of presence)
-        if (at - last >= OFFLINE_AFTER_MS) presence.delete(key);
-      presence.set(keyOf(target), { since: at, last: at });
-    },
-
-    presence(target) {
-      const known = presence.get(keyOf(target));
-      return known && Date.now() - known.last < OFFLINE_AFTER_MS
-        ? { ...known }
         : null;
     },
 

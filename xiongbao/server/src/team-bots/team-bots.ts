@@ -37,7 +37,7 @@
  * hold the key and block the owner's publish.
  */
 import { connectorName } from "@xiongbao/shared/tool-name";
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { capabilityRefusal } from "../admin/capabilities";
 import { enterpriseControls } from "../admin/controls";
 import {
@@ -488,22 +488,19 @@ export function createTeamBots(options: {
       };
     },
 
-    /** Record a teammate's answer to a consent card. Skip clears any earlier answer. */
+    /**
+     * Record a teammate's answer to a consent card. An answer only ever adds: "skip", which a page
+     * from before 2026-12-26 still sends, gives nothing and takes nothing back, and "once" leaves a
+     * standing "always" as it is. Both used to undo, unsaid, what the person had allowed on another
+     * card; taking back is {@link revokeConsent}, where the page says what it does.
+     */
     async consent(
       actor: AgentActor,
       botId: string,
       serverId: string,
       decision: TeamBotConsentDecision,
     ) {
-      const scope = and(
-        eq(teamBotConsents.userId, actor.id),
-        eq(teamBotConsents.agentId, botId),
-        eq(teamBotConsents.serverId, serverId),
-      );
-      if (decision === "skip") {
-        await database.delete(teamBotConsents).where(scope);
-        return;
-      }
+      if (decision === "skip") return;
       if (!(await sharedBot(database, botId))) throw new TeamBotNotFoundError();
       if (decision === "allow_all_team_bots") {
         await database
@@ -523,6 +520,9 @@ export function createTeamBots(options: {
             teamBotConsents.serverId,
           ],
           set: { decision: value, updatedAt: new Date() },
+          ...(value === "once"
+            ? { setWhere: ne(teamBotConsents.decision, "always") }
+            : {}),
         });
     },
 
