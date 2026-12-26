@@ -61,20 +61,28 @@ const viaOf = ({ payload }: WorkItem) =>
 const reasonOf = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
-const standingOf = ({ payload }: WorkItem) =>
-  (payload.standing ?? {}) as WaitStanding;
+/** What it belonged to as its person answered. An earlier version noted only the ids of what was on. */
+function standingOf({ payload }: WorkItem): WaitStanding {
+  const { routineId, automationId, ...standing } = (payload.standing ??
+    {}) as WaitStanding & { routineId?: string; automationId?: string };
+  return {
+    ...(routineId && { routine: "on" }),
+    ...(automationId && { automation: "on" }),
+    ...standing,
+  };
+}
 
 /**
  * Why the turn is not wanted any more, if its person said so while it waited: what it belongs to was
  * deleted, or switched off. What was off already when they answered does not count, they answered all the
- * same; nor does what switched itself off.
+ * same; nor does an automation that is off because its runs are used up.
  */
 function calledOff(item: WorkItem, now: WaitStanding): string | undefined {
   const answered = standingOf(item);
   if (answered.channelId && !now.channelId)
     return now.outOfGroup ? OUT_OF_GROUP_REASON : CONVERSATION_GONE_REASON;
   const off = (before?: Switched, after?: Switched) =>
-    before && (!after || (before === "on" && after === "stopped"));
+    before && (!after || (before !== "stopped" && after === "stopped"));
   if (off(answered.routine, now.routine)) return ROUTINE_OFF_REASON;
   if (off(answered.automation, now.automation)) return AUTOMATION_OFF_REASON;
   if (answered.cardId && !now.cardId)

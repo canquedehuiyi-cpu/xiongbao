@@ -342,14 +342,12 @@ const cutsHeard = new Map<string, number>();
 export const cutsHeardOf = (userId: string): number =>
   cutsHeard.get(userId) ?? 0;
 
-/** 这个人的熊宝账号刚刚断开，处理它的那个进程一提交就叫它：记着的这些轮次都到此为止，账号很快又恢复了也一样。 */
+/**
+ * 这个人的熊宝账号刚刚断开，处理它的那个进程一提交就叫它：记着的这些轮次都到此为止，账号很快又恢复了也一样。别的进程
+ * 断开的，停止传到这里时叫：断开以后、传到以前才来的也算断开以前的，宁可多停，不能漏停。
+ */
 export function endRunsAtCut(userId: string): void {
   cutsHeard.set(userId, cutsHeardOf(userId) + 1);
-  endNotedRuns(userId);
-}
-
-/** 别的进程那边断开的，晚一步才传到这里：记着的一样到此为止，不拿它分先后。 */
-export function endNotedRuns(userId: string): void {
   for (const run of endingRuns.values())
     if (run.userId === userId) run.cut = true;
 }

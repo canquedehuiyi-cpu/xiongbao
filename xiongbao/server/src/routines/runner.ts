@@ -83,7 +83,7 @@ export const ROUTINE_PAUSED_REASON = "这个例行任务停用了，这次没有
 const MAX_NOTIFIED_REASON = 160;
 
 /** Consecutive failed firings after which a routine stops being fired at all. */
-export const FATIGUE_LIMIT = 10;
+const FATIGUE_LIMIT = 10;
 
 /**
  * What a card closed by the fatigue rule carries in `tasks.deliverable_ref` (spec C3).

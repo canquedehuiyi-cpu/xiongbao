@@ -45,7 +45,6 @@ import {
 import { createSignInService } from "../src/passwords/service";
 import { createPasswordStore } from "../src/passwords/store";
 import { createResponsibilityStore } from "../src/responsibilities/store";
-import { FATIGUE_LIMIT } from "../src/routines/runner";
 import { createRoutineStore } from "../src/routines/store";
 import { createDelivery } from "../src/tasks/delivery";
 import { createTaskProjector } from "../src/tasks/projector";
@@ -154,6 +153,8 @@ function server(
     before?: () => void;
     offer?: () => void;
     say?: () => void;
+    /** 在看板上收卡以前。 */
+    board?: () => void;
     /** 接着做的一轮没轮到员工就结束了，它是这样答的。 */
     ended?: { replyText: string; stopped?: true };
     resumeResponsibility?: (
@@ -218,7 +219,12 @@ function server(
           faults.say?.();
           said.push(text);
         },
-        board,
+        board: {
+          finished: async (...ended) => {
+            faults.board?.();
+            await board.finished(...ended);
+          },
+        },
         endGroupWait: async (id) => rowsEnded.push(id),
         failedUnheard: failed,
       })(request),
@@ -697,6 +703,7 @@ async function automation(values: {
   runCount?: number;
   maxRuns?: number;
   enabled?: boolean;
+  endDate?: Date;
 }) {
   return asAlice(async () => {
     const target = { kind: "waker", agentId: botId, instruction: "提交订单" };
@@ -743,7 +750,7 @@ async function automation(values: {
   });
 }
 
-test("等的时候本人停用或者删掉那个自动任务：不再做；它自己关掉的，照做", async () => {
+test("等的时候本人停用或者删掉那个自动任务：不再做，过了截止日期、连着失败太多次也一样；做完最后一次自己关掉的，照做", async () => {
   const store = createAutomationStore(database);
   type Work = Awaited<ReturnType<typeof automation>>;
   const off = ({ id }: Work) => store.setEnabled(id, false);
@@ -765,14 +772,20 @@ test("等的时候本人停用或者删掉那个自动任务：不再做；它�
   const trip = async ({ id, firingId }: Work) =>
     expect(await store.tripBreaker(id, firingId, 1)).toBe(true);
   const lastRunDone = { runCount: 3, maxRuns: 3, enabled: false };
+  const over = { endDate: new Date(Date.now() - 1_000) };
   for (const [what, values, meanwhile, done] of [
     ["停用", {}, off, false],
     ["删掉", {}, remove, false],
     ["停用又打开", {}, reopened, true],
-    ["过了截止日期", {}, expire, true],
-    ["连着失败太多次", {}, trip, true],
+    ["截止日期过了才停用", over, off, false],
+    ["停用以后才过截止日期", {}, offAnd(expireOnly), false],
+    ["停用以后又失败，凑满了次数", {}, offAnd(trip), false],
+    // 它自己关掉的，和本人关的分不清：不做，在对话里说。
+    ["过了截止日期又触发，自己关掉", {}, expire, false],
+    ["连着失败太多次，自己关掉", {}, trip, false],
     ["做完最后一次", lastRunDone, off, true],
-    ["做完最后一次，又把次数调大", lastRunDone, raise, true],
+    ["做完最后一次，又把次数调大、打开", lastRunDone, reopen, true],
+    ["做完最后一次，又把次数调大、打开、停用", lastRunDone, onAndOff, false],
     ["做完最后一次，又删掉", lastRunDone, remove, false],
     ["答的时候早停用了", { enabled: false }, off, true],
     ["答的时候早停用了，又删掉", { enabled: false }, remove, false],
@@ -794,12 +807,69 @@ test("等的时候本人停用或者删掉那个自动任务：不再做；它�
     await store.setEnabled(id, false);
     await store.setEnabled(id, true);
   }
-  async function raise({ id }: Work) {
+  async function reopen({ id }: Work) {
     await store.update(id, { maxRuns: 5 });
+    await store.setEnabled(id, true);
+  }
+  async function onAndOff(work: Work) {
+    await reopen(work);
+    await off(work);
+  }
+  async function expireOnly({ id }: Work) {
+    await database.update(automations).set(over).where(eq(automations.id, id));
+  }
+  function offAnd(then: (work: Work) => Promise<void>) {
+    return async (work: Work) => {
+      await off(work);
+      await then(work);
+    };
   }
 });
 
-test("等的时候例行任务连着失败太多次自己关掉：照做；转交出去的一跳，来处的例行任务停用了就不做", async () => {
+test("升级以前排上的，等的时候本人停用、删掉了那个任务：照样认得出，不再做", async () => {
+  const automationStore = createAutomationStore(database);
+  const routineStore = createRoutineStore(database);
+  for (const [what, done] of [
+    ["停用例行任务", false],
+    ["停用自动任务", false],
+    ["删掉自动任务", false],
+    ["都开着", true],
+  ] as const) {
+    said = [];
+    place.told = [];
+    const work = await automation({});
+    const { task, itsTurn } = await waiting(
+      what === "停用例行任务"
+        ? ({ routineId }) => ({ kind: "routine", id: routineId })
+        : work.initiator,
+    );
+    await asAlice(async () => {
+      // 那时只记着还开着的是哪一个。
+      await database
+        .update(workItems)
+        .set({
+          payload: sql`${workItems.payload} || ${JSON.stringify({
+            standing: {
+              channelId: task.channel.id,
+              ...(what === "停用例行任务"
+                ? { routineId: task.routineId }
+                : { automationId: work.id }),
+            },
+          })}::text::jsonb`,
+        })
+        .where(eq(workItems.key, task.requestId));
+      if (what === "停用例行任务")
+        await routineStore.setEnabled(alice.id, task.routineId, false);
+      if (what === "停用自动任务")
+        await automationStore.setEnabled(work.id, false);
+      if (what === "删掉自动任务") await automationStore.softDelete(work.id);
+    });
+    await itsTurn();
+    expect([what, place.told.length]).toEqual([what, done ? 1 : 0]);
+  }
+});
+
+test("等的时候例行任务停用了：不做，连着失败了很多次也一样；转交出去的一跳，来处的例行任务停用了也不做", async () => {
   const routineStore = createRoutineStore(database);
   const off = (routineId: string) =>
     asAlice(() => routineStore.setEnabled(alice.id, routineId, false));
@@ -810,7 +880,7 @@ test("等的时候例行任务连着失败太多次自己关掉：照做；转�
   }));
   await asAlice(() =>
     database.insert(routineRuns).values(
-      Array.from({ length: FATIGUE_LIMIT }, () => ({
+      Array.from({ length: 10 }, () => ({
         id: `run_${randomUUID()}`,
         routineId: tired.task.routineId,
         status: "failed" as const,
@@ -819,7 +889,8 @@ test("等的时候例行任务连着失败太多次自己关掉：照做；转�
   );
   await off(tired.task.routineId);
   await tired.itsTurn();
-  expect(place.told).toHaveLength(1);
+  expect(place.told).toEqual([]);
+  expect(said).toEqual(failedFor(ROUTINE_OFF_REASON));
 
   said = [];
   place.told = [];
@@ -1206,10 +1277,52 @@ test("长期目标等着的登录刚处理完，熊宝就断开：收成没做�
     expect(await goalRun()).toMatchObject(
       own
         ? { status: "queued", error: null }
-        : { status: "skipped", error: QUEUED_CUT_REASON, waiting: null },
+        : { status: "skipped", error: QUEUED_CUT_REASON },
     );
     expect(await goalCard()).toBe(own ? "awaiting_review" : "failed");
     expect(said).toEqual(own ? [] : [QUEUED_CUT_REASON]);
+  }
+});
+
+test("长期目标的一轮因断开收到一半，数据库断了一下：再来一次收完，不另开一轮", async () => {
+  for (const broken of ["board", "say"] as const) {
+    said = [];
+    place.told = [];
+    await bearCut(false);
+    let once = true;
+    const breaks = () => {
+      if (!once) return;
+      once = false;
+      throw new Error("Connection closed");
+    };
+    const { task, here, goalRun, goalCard } = await goalWaiting(
+      (goals) =>
+        server({
+          resumeResponsibility: goals.resumeWaiting,
+          [broken]: breaks,
+        }),
+      "xiongbao",
+    );
+    await task.answer("xiongbao");
+    await bearCut(true);
+    await bearCut(false);
+    await here.sweep();
+    expect(once).toBe(false);
+    await asAlice(() =>
+      database
+        .update(workItems)
+        .set({ leaseUntil: sql`now() - interval '1 second'` })
+        .where(eq(workItems.key, task.requestId)),
+    );
+    await here.sweep();
+    expect(await goalRun()).toMatchObject({
+      status: "skipped",
+      error: QUEUED_CUT_REASON,
+    });
+    expect(await goalCard()).toBe("failed");
+    expect(said).toEqual([QUEUED_CUT_REASON]);
+    expect(place.told).toEqual([]);
+    expect((await task.item())?.finishedAt).toBeTruthy();
   }
 });
 

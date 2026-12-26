@@ -28,6 +28,7 @@ import {
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import {
+  NOBODY,
   type SignedInWith,
   withSignInFrame,
   withWorkSignIn,
@@ -712,33 +713,70 @@ async function linked(
 
 test("熊宝断开以后才来的（聊天软件里的一句、这件活停在哪里的说明），碰上正在停断开以前的活：照做", () =>
   linked(async (disabled) => {
-    // 断开传到别的副本时，那边只有停止的通知，分先后靠查到的。
-    for (const elsewhere of [false, true])
-      for (const where of ["entering", "card"] as const) {
+    for (const where of ["entering", "card"] as const) {
+      await disabled(true);
+      endRunsAtCut(alice);
+      const door = gate();
+      const here = server({ [where]: door.pass });
+      worked = [];
+      const turn = said("帮我看看");
+      const ended = through("unknown", here, turn);
+      await door.arrived;
+      await cutAccount(here);
+      door.open();
+      expect(await ended).toContain(EventType.TEXT_MESSAGE_CONTENT);
+      expect(worked).toEqual([turn.input.runId]);
+    }
+  }));
+
+test("断开以前来的一轮还在进来，账号马上又恢复了：停下。网页上的一句，它的登录是断开时删掉的；恢复以后又断开一次的，别的副本处理的也算", () =>
+  linked(async (disabled) => {
+    for (const [why, elsewhere] of [
+      ["it came with a sign-in the cut took", false],
+      ["cut again", false],
+      ["cut again", true],
+    ] as const) {
+      await disabled(false);
+      // 传来的停止按对话的主人找：这段对话已经是这个人的。
+      const known = said("先说一句");
+      await through("own", server(), known);
+      await disabled(true);
+      endRunsAtCut(alice);
+      const door = gate();
+      const here = server({ entering: door.pass });
+      worked = [];
+      const turn = said("帮我看看", known.threadId);
+      const { threadId } = turn;
+      const ended = Promise.allSettled([
+        why === "cut again"
+          ? through("unknown", here, turn)
+          : withSignInFrame(
+              async () => NOBODY,
+              () => heard(here, turn),
+            ),
+      ]);
+      await door.arrived;
+      if (why === "cut again") {
         await disabled(false);
-        // 传来的停止按对话的主人找：这段对话已经是这个人的。
-        const known = said("先说一句");
-        await through("own", server(), known);
         await disabled(true);
         if (!elsewhere) endRunsAtCut(alice);
-        const door = gate();
-        const here = server({ [where]: door.pass });
-        worked = [];
-        const turn = said("帮我看看", known.threadId);
-        const { threadId } = turn;
-        const ended = through("unknown", here, turn);
-        await door.arrived;
-        if (elsewhere)
-          await here.stopFromRemote({
-            tenantId: alice,
-            threadId,
-            accessLost: "account",
-          });
-        else await cutAccount(here);
-        door.open();
-        expect(await ended).toContain(EventType.TEXT_MESSAGE_CONTENT);
-        expect(worked).toEqual([turn.input.runId]);
       }
+      if (elsewhere)
+        await here.stopFromRemote({
+          tenantId: alice,
+          threadId,
+          accessLost: "account",
+        });
+      else await cutAccount(here);
+      await disabled(false);
+      door.open();
+      await ended;
+      expect({ why, elsewhere, worked }).toEqual({
+        why,
+        elsewhere,
+        worked: [],
+      });
+    }
   }));
 
 test("熊宝断开以前来的，断开以后才查到、才开始，也不算后来的：停下", () =>
