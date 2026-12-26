@@ -1252,8 +1252,8 @@ class AcpRun {
   }
 
   /**
-   * A later message in the thread takes the run's place. That is no stop: the turn goes on, whoever
-   * takes in its next frame follows it (relay.ts), and the message waits in its lane. Not for a run
+   * A later message in the thread takes the run's place. That is no stop: the turn goes on, another run
+   * follows it (`followAgain`), and the message waits in its lane. Not for a run
    * whose answer is waited for where it was started (a routine, a goal): that one is told it failed and
    * may ask again, so the turn is stopped.
    */
@@ -1263,8 +1263,10 @@ class AcpRun {
       void this.config.turns
         .unclaim(this.config.tenantId, this.turnId)
         .catch(() => undefined);
+    const working = (this.left ?? this.phase) === "running" && this.turnId;
     this.handle.reject(new Error("a later message took the run's place"));
     this.finish([this.finished()]);
+    if (working) void this.config.relay.followAgain(this.target, working);
   }
 
   /** The consumer went away: nothing more is said, the turn itself is left to the device. */

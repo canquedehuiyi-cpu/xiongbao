@@ -1616,7 +1616,10 @@ describe("an external employee, end to end", () => {
       await d.connect();
       await d.beat();
       await until(
-        async () => (await d.turnRows(agentId))[0]?.status !== "queued",
+        async () =>
+          ["running", "awaiting"].includes(
+            (await d.turnRows(agentId))[0]?.status ?? "",
+          ),
         "the queued work to start",
       );
     } else await until(() => texts(run.events).includes("在做。"), "the work");
@@ -1636,6 +1639,8 @@ describe("an external employee, end to end", () => {
     { update: chunk("已推送，做完了。") },
   ];
   const talking = talkingFor(400);
+  /** How long the work may take, where a test waits for that. */
+  const LIMIT_MS = 3_000;
   /** Still at work when the check of every second (devices/channel.ts) finds the person disabled. */
   const talkingLong = talkingFor(1_500);
   type AtWork = Awaited<ReturnType<typeof atWork>>;
@@ -1819,6 +1824,98 @@ describe("an external employee, end to end", () => {
         );
     }, 60_000);
 
+  const cuts = Object.keys(ways).filter((way) => way !== "its person's Stop");
+  for (const [way, stop] of Object.entries({
+    ...ways,
+    "it has had its time": undefined,
+  }))
+    for (const [how, asked] of Object.entries({
+      "asked from the page": { fromPage: true },
+      "started once its computer was back": { fromPage: true, away: true },
+    }))
+      test(`a second message came in while the employee said nothing, then ${way} (${how}): the first is stopped on the computer`, async () => {
+        const turn = await atWork(quiet, {
+          ...asked,
+          ...(stop ? {} : { turnTimeoutMs: LIMIT_MS }),
+        });
+        const { d, threadId, agentId, hirer, run } = turn;
+        const [first] = await d.turnRows(agentId);
+        const next = await withWorkSignIn(hirer.id, "xiongbao", () =>
+          d.say(agentId, threadId, "再做第二件", { fromPage: true }),
+        );
+        await until(() => next.state.done, "the second message to be queued");
+        // A Stop needs a run to stop: the first is followed again without a word of it. A cut says so on
+        // the turn itself, also in the moment before.
+        const cut = cuts.includes(way);
+        await until(
+          async () => !stop || Boolean(await stop(turn)) || cut,
+          "the first to be followed again",
+          5_000,
+        );
+        await until(
+          () => d.received().some(({ method }) => method === "session/cancel"),
+          "the agent to be told",
+          5_000,
+        );
+        await until(
+          async () => (await d.card(run.runId))[0]?.status === "failed",
+          "its card to close",
+        );
+        const second = cut ? "cancelled" : "done";
+        await until(async () => {
+          await d.beat();
+          return (await d.turnRows(agentId)).some(
+            ({ turnId, status }) =>
+              turnId !== first?.turnId && status === second,
+          );
+        }, "the second to be over");
+        expect(d.down.filter(({ type }) => type === "acp.cancel")).toHaveLength(
+          1,
+        );
+        expect(JSON.stringify(await d.threadEvents(threadId))).toContain(
+          "在做。",
+        );
+        expect(
+          (await d.turnRows(agentId)).find(
+            ({ turnId }) => turnId === first?.turnId,
+          )?.status,
+        ).toBeOneOf(["cancelled", "interrupted"]);
+      }, 60_000);
+
+  test("a second message comes in while the employee says nothing, and the line drops for a moment: the first goes on to its end, and says nothing twice", async () => {
+    const turn = await atWork(
+      [
+        { update: chunk("在做。") },
+        { sleepMs: 2_500 },
+        { update: chunk("第一件做完了。") },
+      ],
+      { fromPage: true },
+    );
+    const { d, threadId, agentId, run } = turn;
+    const next = await d.say(agentId, threadId, "再做第二件", {
+      fromPage: true,
+    });
+    await until(() => next.state.done, "the second message to be queued");
+    await Bun.sleep(600);
+    d.disconnect();
+    await d.connect();
+    await d.beat();
+    let said = "";
+    await until(async () => {
+      await d.beat();
+      said = JSON.stringify(await d.threadEvents(threadId));
+      return said.includes("第二件做完了。");
+    }, "the second to be done");
+    expect(said.split("在做。")).toHaveLength(2);
+    expect(said.split("第一件做完了。")).toHaveLength(2);
+    expect(d.down.filter(({ type }) => type === "acp.cancel")).toEqual([]);
+    for (const { runId } of [run, next])
+      await until(
+        async () => (await d.card(runId))[0]?.status === "awaiting_review",
+        "its card to wait for the review",
+      );
+  }, 60_000);
+
   test("the computer is paired again while the employee works: nothing is stopped, and the work is done once it is back", async () => {
     const turn = await atWork(
       [
@@ -1907,7 +2004,6 @@ describe("an external employee, end to end", () => {
   }, 60_000);
 
   /** It is at work well before `LIMIT_MS`, and would be done well after it. */
-  const LIMIT_MS = 3_000;
   const tooLong = talkingFor(2_500);
   /** Stopped on the computer too, said so in the conversation, and the next message goes on. */
   const hadItsTime = async (

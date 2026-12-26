@@ -55,6 +55,11 @@ import {
  * gone, moved, or the thread is not its own any more) is cancelled on the device (`acp.cancel`) and
  * ended `interrupted`. An adoption that throws takes nothing in (the device sends it all again).
  *
+ * NOR IS A SILENT ONE LEFT WITHOUT A RUN. A Stop, a cut and its time limit reach a turn only through the
+ * run that follows it, and a turn can work for minutes without a frame. One whose run made way for a later
+ * message is followed again as soon as the conversation is free (`followAgain`), and every heartbeat looks
+ * for others.
+ *
  * WHEN NOBODY WAS FOLLOWING A TURN THAT ENDS, `closed` is told (its open approvals expire, the card
  * the turn answers for is closed). `cancelTurn` (the hirer's stop of a queued or running turn, also
  * the way out of anything left stuck) ends a turn `cancelled` here and tells the device.
@@ -106,6 +111,11 @@ export type AcpRelay = {
     turn: { agentId: string; threadId: string; turnId: string },
   ): boolean;
   /**
+   * The run that carried this turn made way for a later message, and the turn goes on: another run
+   * follows it as soon as the conversation is free, without waiting for its next word. Never throws.
+   */
+  followAgain(target: DispatchTarget, turnId: string): Promise<void>;
+  /**
    * The device is not allowed on any more and its connection is about to be closed (`leaving` in
    * devices/channel.ts). When its person's access was taken away (`suspended`), every turn on it is
    * told to stop first: once the connection is gone it goes on by itself, and is not let back in to
@@ -117,7 +127,8 @@ export type AcpRelay = {
   leave(target: DispatchTarget): Promise<void>;
   /**
    * Called once per heartbeat. Starts, through `startQueuedTurn`, the oldest queued turn of every
-   * lane of this device with no turn on the device, and answers how many started. A turn is
+   * lane of this device with no turn on the device, and answers how many started; one at work there
+   * that no run follows is followed again. A turn is
    * claimed (`queued` → `sent`) before `startQueuedTurn` gets it, and put back in the queue when
    * that throws. Also called by the relay itself whenever a turn ends.
    */
@@ -205,7 +216,8 @@ type Turn = {
   dirty: boolean;
   /**
    * Adopted after a restart: the updates up to here were taken in by a run that is gone, and the run
-   * that follows the turn now gets their replay once each (`replayed`: the last one it got).
+   * that follows the turn now gets their replay once each (`replayed`: the last one a run of this
+   * process got; a run that made way has said what it had).
    */
   replayTo?: number;
   replayed: number;
@@ -215,6 +227,8 @@ type Turn = {
 const LEAVE_MS = 2_000;
 /** After a read that failed, `leave` asks again this much later. */
 const LEAVE_RETRY_MS = 200;
+/** When `followAgain` tries; after that the heartbeats do. */
+const FOLLOW_AGAIN_MS = [100, 200, 400, 800, 1_600, 3_200, 6_400];
 /** Heartbeats after an inventory before a turn it listed as ended, with no end since, is gone. */
 const ENDED_GRACE_BEATS = 2;
 /** Frames of no turn remembered per lane, to drop their replays. */
@@ -634,10 +648,7 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
     const started = jobScope
       .exit(() => adopt(row))
       .then((ok) => {
-        if (ok && turn.lastSeq > 0) {
-          turn.replayTo = turn.lastSeq;
-          turn.replayed = 0;
-        }
+        if (ok && turn.lastSeq > 0) turn.replayTo = turn.lastSeq;
         return ok;
       });
     adopting.set(turn.turnId, started);
@@ -647,6 +658,24 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       })
       .catch(() => undefined);
     return started;
+  }
+
+  /** A run follows this turn from now on, or it is over. False: not yet (the conversation is taken). */
+  async function takeUp(from: DispatchTarget, turnId: string) {
+    if (followed(turnId) || starting.has(turnId)) return true;
+    const row = await turns.get(from.tenantId, turnId);
+    if (!row || row.status === "queued" || isFinalAcpTurnStatus(row.status))
+      return true;
+    const turn = known.get(turnId) ?? fromRow(row);
+    known.set(turnId, turn);
+    try {
+      await follow(from, turn);
+      return true;
+    } catch (error) {
+      // Given up on: the job stops here.
+      if (error instanceof RelayJobTimeout) throw error;
+      return false;
+    }
   }
 
   /** An update the gone run had taken in that the adopting run has not had yet. */
@@ -732,6 +761,7 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       turn.lastSeq = seq;
       // Past what the gone run had: the replay for the adopting run is over.
       turn.replayTo = undefined;
+      turn.replayed = seq;
       deliver(turnId, frame);
       saveSeq(turn);
       return;
@@ -883,6 +913,20 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
     if (pending.size === 0) endedPending.delete(keyOf(target));
   }
 
+  /**
+   * A heartbeat: turns at work on the device that no run follows. Not one the device has not answered
+   * for yet (its run may be about to follow it), nor one that is ending (`settleEnded`).
+   */
+  async function takeUpLeft(target: DispatchTarget) {
+    const ending = endedPending.get(keyOf(target));
+    for (const row of await turns.activeForDevice(
+      target.tenantId,
+      target.deviceId,
+    ))
+      if (row.status !== "sent" && !ending?.has(row.turnId))
+        await takeUp(target, row.turnId);
+  }
+
   async function resume(
     target: DispatchTarget,
     beat: boolean,
@@ -898,6 +942,7 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
         async () => {
           if (beat) await settleEnded(source);
           if (!channel.isReachable(source)) return [];
+          if (beat) await takeUpLeft(source);
           const queued = await turns.queuedForDevice(tenantId, deviceId);
           if (queued.length === 0) return [];
           const busy = new Set(
@@ -1043,6 +1088,19 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
         .cancelTurn(target.tenantId, turn.turnId)
         .catch(() => undefined);
       return true;
+    },
+
+    async followAgain(target, turnId) {
+      // The message it made way for only says that it waits: the conversation is free in a moment.
+      for (const wait of FOLLOW_AGAIN_MS) {
+        await Bun.sleep(wait);
+        const done = await serial(
+          target,
+          () => takeUp(target, turnId),
+          false,
+        ).catch(() => false);
+        if (done) return;
+      }
     },
 
     async leave({ tenantId, deviceId }) {

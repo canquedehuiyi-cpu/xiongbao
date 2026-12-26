@@ -1542,6 +1542,70 @@ describe("acp relay: turns nobody here follows", () => {
     expect(t.turns.rows[0]?.lastSeq).toBe(4);
   });
 
+  test("a silent turn whose run made way is followed again once the conversation is free, and gets nothing twice", async () => {
+    const t = orphans("throws");
+    await t.running("turn-1");
+    const before: Frame[] = [];
+    const leave = t.relay.subscribe("turn-1", (frame) => before.push(frame), {
+      run: true,
+    });
+    for (const seq of [1, 2])
+      t.relay.fromRunner(t.from(), update("turn-1", seq));
+    expect(await t.settle()).toBeTrue();
+    leave();
+    const again = t.relay.followAgain(target, "turn-1");
+    // The later message still holds the conversation: tried again, and nothing is lost by it.
+    await Bun.sleep(150);
+    expect(t.adopted).toHaveLength(1);
+    expect(await t.settle()).toBeTrue();
+    t.mode.adopt = "run";
+    await again;
+    expect(t.adopted).toHaveLength(2);
+    // The line drops before its next word: what the run before had said is not said again.
+    for (const seq of [1, 2, 3])
+      t.relay.fromRunner(t.from("conn-2"), update("turn-1", seq));
+    expect(
+      await t.relay.drain({ ...target, connectionId: "conn-2" }),
+    ).toBeTrue();
+    expect(seqs(before)).toEqual([1, 2]);
+    expect(seqs(t.runFrames)).toEqual([3]);
+    // Followed already, or over: nothing more is started.
+    await t.relay.followAgain(target, "turn-1");
+    t.relay.fromRunner(t.from("conn-2"), end("turn-1"));
+    await t.relay.followAgain(target, "turn-1");
+    expect(t.adopted).toHaveLength(2);
+  });
+
+  test("a heartbeat finds a silent turn nobody follows; one just handed over, or ending, is left alone", async () => {
+    const t = orphans();
+    await t.running("turn-silent");
+    await t.running("turn-sent", "sent");
+    await t.running("turn-ending");
+    t.relay.fromRunner(
+      t.from(),
+      inventory([{ turnId: "turn-ending", state: "ended" }], {
+        truncated: true,
+      }),
+    );
+    await t.relay.resumeQueued(target);
+    expect(t.adopted.map((row) => row.turnId)).toEqual(["turn-silent"]);
+    // The run that has it now is the only one.
+    await t.relay.resumeQueued(target);
+    expect(t.adopted.map((row) => row.turnId)).toEqual(["turn-silent"]);
+  });
+
+  test("a heartbeat that cannot follow a turn yet starts what is queued all the same", async () => {
+    const t = orphans("throws");
+    await t.running("turn-1");
+    await t.turn("turn-2", { threadId: "thread-2" });
+    expect(await t.relay.resumeQueued(target)).toBe(1);
+    expect(t.started.map((row) => row.turnId)).toEqual(["turn-2"]);
+    t.mode.adopt = "run";
+    await t.relay.resumeQueued(target);
+    expect(t.adopted.at(-1)?.turnId).toBe("turn-1");
+    expect(t.statusOf("turn-1")).toBe("running");
+  });
+
   test("a claim that lands after its job was given up on is put back, and the turn starts later", async () => {
     const t = orphans("none", 50);
     await t.running("turn-1", "queued");
