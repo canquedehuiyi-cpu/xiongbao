@@ -219,6 +219,34 @@ test("a skip that could not be saved says so once, stays, and can be pressed aga
   await opens(view, "Home");
 });
 
+test("synchronous double-click on 以后再说 sends onboarding completion once and still allows retry after failure", async () => {
+  let posts = 0;
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/api/me/onboarding" && init?.method === "POST") {
+        posts += 1;
+      }
+      return previousFetch(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  completeFail = true;
+  const view = open("/");
+  await view.findByRole("heading", { name: NAME });
+  const skip = view.getByRole("button", { name: "以后再说" });
+  fireEvent.click(skip);
+  fireEvent.click(skip);
+  expect((await view.findByRole("alert")).textContent).toBe("down");
+  expect(posts).toBe(1);
+
+  completeFail = false;
+  fireEvent.click(skip);
+  fireEvent.click(skip);
+  await opens(view, "Home");
+  expect(posts).toBe(2);
+});
+
 test("a completion that fails after saving the name is said once, under the field", async () => {
   completeFail = true;
   const view = open("/");
