@@ -56,6 +56,7 @@ import {
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../src/work/queue";
 import {
   ACTION_CUT_REASONS,
+  AccountCutError,
   configureSignIn,
   QUEUED_CUT_REASON,
   STARTED_TURN_CUT_REASONS,
@@ -861,6 +862,25 @@ test.each([
     }
   },
 );
+
+test("the only account they have is disabled while the turn goes on from a finished action: they are told the action was done", async () => {
+  await seed();
+  await liftBan();
+  const id = await askFirst();
+  await approve(id);
+  closed.length = 0;
+  // Nothing in the queue is marked for them: that the turn ended so is all there is to tell.
+  turnGoesOn = async (turn) => {
+    turn.onStarted?.();
+    throw new AccountCutError();
+  };
+  try {
+    expect(await resumeLoopTakes(id)).toEqual(["finish"]);
+    expect(closed[0]).toEqual(["group", id, STARTED_TURN_CUT_REASONS.done]);
+  } finally {
+    turnGoesOn = undefined;
+  }
+});
 
 /*
  * The answer says little about the turn that went on from it: allowed to share something private, it sends

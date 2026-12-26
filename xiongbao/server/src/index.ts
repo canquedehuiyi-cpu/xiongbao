@@ -64,10 +64,8 @@ import {
 } from "./agents/agent-resolver";
 import { ownerTenantOfBot, ownerTenantsOfBots } from "./agents/bot-owner";
 import {
-  mintRunAssertion,
   type RunAssertion,
   readApprovedRunAssertion,
-  readRunAssertion,
 } from "./agents/callback-token";
 import { canUseComputer, computerAccessCheck } from "./agents/computer-access";
 import { wireCoordination } from "./agents/coordination-wiring";
@@ -105,6 +103,7 @@ import type { AgentActor } from "./agents/profile-types";
 import { promptSlimOn } from "./agents/prompt-slim";
 import { createPurposeModel } from "./agents/purpose-model";
 import { isUnattended, runModeOf } from "./agents/run-mode";
+import { createRunSigner } from "./agents/run-signing";
 import {
   createRuntimeAgentLoader,
   loadDeviceAcpEmployee,
@@ -3590,50 +3589,7 @@ await startupLifecycle.run(async (startup) => {
     (actorId: string) => (ids: readonly string[], threadId: string) =>
       markAttachmentsSent(database, { actorId, threadId }, ids);
 
-  /*
-   * What the deployment tells a remote Bot about the run it is starting.
-   *
-   * Signed here, where the encryption key lives, so the runtime module never holds a secret. The Bot
-   * hands this back when it calls a tool, and it is where the Bot id and the person's name come
-   * from: its own token proves which agent is calling, this proves who it is calling for, and
-   * neither is read out of the request body any more.
-   */
-  const signRunForActor =
-    (
-      actorId: string,
-      initiator: AuditInitiator = PERSON_INITIATOR,
-      // How deep in a Bot-to-Bot chain a headless turn already is; see createGroupConversations.
-      depth?: number,
-    ) =>
-    (
-      botId: string,
-      runId: string,
-      threadId?: string,
-      previousAssertion?: unknown,
-    ) => {
-      const previous = readRunAssertion(
-        previousAssertion,
-        config.keyEncryptionKey,
-      );
-      if (previous?.handoff) {
-        if (previous.botId !== botId || previous.actorId !== actorId)
-          throw new Error(
-            "The delegated run identity does not match this Bot and owner.",
-          );
-        return previousAssertion as string;
-      }
-      return mintRunAssertion(
-        {
-          botId,
-          actorId,
-          runId,
-          threadId,
-          initiator,
-          ...(depth ? { depth } : {}),
-        },
-        config.keyEncryptionKey,
-      );
-    };
+  const signRunForActor = createRunSigner(config.keyEncryptionKey);
 
   /*
    * Which vendors this deployment connects to, held by a Bot or not.

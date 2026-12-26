@@ -529,13 +529,9 @@ describe("the tool-call route a callback token guards", () => {
     return body.text;
   }
 
-  test("a Bot answering a hop hands work on as that hop's doing, and nothing once the hop was cut", async () => {
-    // Cut since: this hop's queue row carries the mark, another's does not. One is cut just after it is let in.
-    let asked = 0;
-    configureQueuedSignIn({
-      stoppedAtCut: async ({ key }) =>
-        key === "cut" || (key === "cut just now" && asked++ > 0),
-    });
+  test("a Bot answering a hop hands work on as that hop's doing", async () => {
+    // Cut since: this hop's queue row carries the mark, another's does not.
+    configureQueuedSignIn({ stoppedAtCut: async ({ key }) => key === "cut" });
     const seen: boolean[] = [];
     const absent = Array.from({ length: 27 }, () => undefined);
     const app = createApp(
@@ -549,7 +545,7 @@ describe("the tool-call route a callback token guards", () => {
       ] as unknown as Parameters<typeof createApp>),
     );
     try {
-      for (const key of ["cut", "cut just now", "kept", undefined]) {
+      for (const key of ["cut", "kept", undefined]) {
         const response = await app.request(
           "http://xiongbao.local/api/agent-tools/call",
           {
@@ -573,11 +569,7 @@ describe("the tool-call route a callback token guards", () => {
             }),
           },
         );
-        expect([response.status, await response.json()]).toMatchObject(
-          key === "cut"
-            ? [401, { error: "Not authorised." }]
-            : [200, { text: "handed on" }],
-        );
+        expect(await response.json()).toMatchObject({ text: "handed on" });
       }
     } finally {
       configureQueuedSignIn({});

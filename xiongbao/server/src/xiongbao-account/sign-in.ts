@@ -276,6 +276,10 @@ export function noteRunEndsWithAccount(runId: string, userId: string): void {
   endingRuns.set(runId, { userId, until: now + ENDING_RUN_KEPT_MS });
 }
 
+/** 这一轮断开就该停，写进交给别处运行的员工的凭证里（`agents/run-signing.ts`）。 */
+export const runEndsWithAccount = (runId: string, userId: string): boolean =>
+  endingRuns.get(runId)?.userId === userId;
+
 /** 这个人的熊宝账号断开了：记着的这些轮次都到此为止，账号很快又恢复了也一样。 */
 export function endRunsAtCut(userId: string): void {
   for (const run of endingRuns.values())
@@ -284,15 +288,17 @@ export function endRunsAtCut(userId: string): void {
 
 /**
  * 一轮结束时问：它是不是断开时停下的。停下的一轮也照常收尾，交出来的可能只有半句，不能当作答完了。查不到的照旧
- * 算答完。
+ * 算答完。`signed`：凭证上写着它断开就该停。在别的进程里跑的、重启以前跑的，这里没记过，照凭证补记。
  */
 export async function endedAtCut(
   userId: string,
   runId: string,
+  signed = false,
 ): Promise<boolean> {
   try {
     if (await stoppedInQueue(userId)) return true;
     const { database } = state;
+    if (signed && !endingRuns.has(runId)) noteRunEndsWithAccount(runId, userId);
     const run = endingRuns.get(runId);
     if (!database || run?.userId !== userId) return false;
     if (!run.cut && (await accountCut(database, userId))) run.cut = true;

@@ -11,7 +11,6 @@
  * 两处会调它：心跳醒来时（`heartbeat/runner.ts` 的 `claimCards`），和一张新卡放进来时（踢一下同岗位开了心跳的员工）。
  * 受安静时段管：安静时段里只领紧急的卡，别的留到心跳在时段结束后醒来再领。
  */
-import type { Database } from "../db/client";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
 import { currentSignIn, withWorkSignIn } from "../tenant/sign-in-frame";
@@ -87,12 +86,16 @@ export function createCardAutonomy(deps: {
       throw error;
     }
     // 领走以后熊宝账号断开了没有。
-    const cut = (transaction?: Pick<Database, "select">) =>
-      runAsTenant(ownerUserId, () => sinceClaim(transaction));
+    const cut = () => runAsTenant(ownerUserId, sinceClaim.cut);
     try {
       await deps.cards.markStarted(card.id, taskId);
       // 断开了还是先跟起来，身上记着断开：服务停在下面放回去之前，也没有人会自己去催它。
-      await deps.delivery.track(ownerUserId, taskId, "system", cut);
+      await deps.delivery.track(
+        ownerUserId,
+        taskId,
+        "system",
+        sinceClaim.holds,
+      );
     } catch (error) {
       // 看板卡开出来了却没跟起来：这张卡放回去，别卡在「已领」。
       await deps.cards
@@ -126,7 +129,7 @@ export function createCardAutonomy(deps: {
         ownerUserId,
         via,
         () => deps.rounds.startNudgeRun(ownerUserId, taskId, cardAsk(card)),
-        () => cut(),
+        cut,
       );
     } catch (error) {
       if (await putBackIfCut()) return false;

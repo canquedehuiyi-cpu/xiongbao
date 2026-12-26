@@ -2702,7 +2702,7 @@ export function createApp(
       if (frame === null)
         return context.json({ error: "Not authorised." }, 403);
       // A Bot answering a hop: what it does is that hop's doing, as in its in-process turn.
-      const { handoff } = verdict.run;
+      const { handoff, endsWithAccount } = verdict.run;
       const inHop = <T>(work: () => T): T =>
         handoff
           ? withQueuedSignIn(
@@ -2714,9 +2714,13 @@ export function createApp(
       /*
        * A turn that ended when its person's 熊宝 sign-in was cut, while they still have their own: an
        * agent on another server may be the last to hear. As good as expired, and answered the same.
-       * A hop's credential names a run nobody noted, so a hop is known by its own mark in the queue.
+       * The credential says which run that is. A hop is known by its mark in the queue as well, unless
+       * the person let its Bot go on since: that turn does not end with the account.
        */
-      if (await inHop(() => endedAtCut(verdict.actorId, verdict.run.runId)))
+      if (
+        endsWithAccount &&
+        (await inHop(() => endedAtCut(verdict.actorId, endsWithAccount, true)))
+      )
         return context.json({ error: "Not authorised." }, 401);
       return runAsTenant(frame, async () => {
         try {

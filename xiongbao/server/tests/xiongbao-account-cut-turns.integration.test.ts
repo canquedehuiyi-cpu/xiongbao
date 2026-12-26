@@ -11,7 +11,12 @@ import {
 } from "@ag-ui/client";
 import { eq, inArray } from "drizzle-orm";
 import { EMPTY } from "rxjs";
+import {
+  mintRunAssertion,
+  readRunAssertion,
+} from "../src/agents/callback-token";
 import { sayWhereHopWasAsked } from "../src/agents/handoff-wiring";
+import { createRunSigner } from "../src/agents/run-signing";
 import { takeBackUndone } from "../src/approvals/reopen";
 import { createGroupStore, GROUP_TURN_KIND } from "../src/channels/group";
 import { createDatabase } from "../src/db/client";
@@ -321,6 +326,47 @@ test("聊天软件里来的一轮、别处运行的员工回来转交的，断�
   before.agent.finish();
   after.agent.finish();
   await Promise.all([before.ended, after.ended]);
+});
+
+test("交给别处运行的员工的凭证上，写着这一轮断开就该停；邮箱问的、断开以后才来的不写", async () => {
+  const who = await person();
+  const key = "x".repeat(44);
+  const signer = createRunSigner(key)(who.id);
+  const hop = { handoff: { key: "hop", owner: "worker" }, depth: 2 };
+  const of = { botId: who.agentId, actorId: who.id };
+  const writes = async (via?: SignedInWith) => {
+    const one = await halfSaid(
+      who,
+      via && ((work) => withWorkSignIn(who.id, via, work)),
+    );
+    const sign = (previous?: string) =>
+      readRunAssertion(
+        signer(who.agentId, one.runId, `thread-${one.runId}`, previous),
+        key,
+      );
+    const signed = sign();
+    // 转交的那一轮：原来的凭证照旧带着，只写上现在跑的是哪一轮、该不该停。以前写的不作数。
+    const old = { ...of, ...hop, runId: "hop-run", threadId: "asked-in" };
+    const handed = sign(
+      mintRunAssertion({ ...old, endsWithAccount: "hop-run" }, key),
+    );
+    one.agent.finish();
+    await one.ended;
+    expect(signed).toMatchObject({
+      ...of,
+      runId: one.runId,
+      threadId: `thread-${one.runId}`,
+    });
+    expect(handed).toMatchObject(old);
+    expect(handed?.endsWithAccount).toBe(signed?.endsWithAccount);
+    if (signed?.endsWithAccount) expect(signed.endsWithAccount).toBe(one.runId);
+    return signed?.endsWithAccount !== undefined;
+  };
+  expect(await writes("xiongbao")).toBe(true);
+  expect(await writes()).toBe(true);
+  expect(await writes("own")).toBe(false);
+  await setCut(who.id);
+  expect(await writes()).toBe(false);
 });
 
 test("网页上刚好撞着断开交代的：登录已经被删掉也认得出；用原来的登录交代的照做", async () => {

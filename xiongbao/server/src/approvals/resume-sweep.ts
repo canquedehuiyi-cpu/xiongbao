@@ -442,7 +442,9 @@ export function createApprovalResumeTick(deps: {
               const saidAtCut = async (error: unknown): Promise<unknown> => {
                 if (
                   error instanceof HeadlessToolSuspension ||
-                  !(await stoppedInQueue(input.ownerUserId))
+                  // Somebody whose only account it is has nothing marked in the queue.
+                  (!(error instanceof AccountCutError) &&
+                    !(await stoppedInQueue(input.ownerUserId)))
                 )
                   return error;
                 const became = actionBecame({ ...request, result });

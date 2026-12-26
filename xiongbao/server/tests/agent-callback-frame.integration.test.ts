@@ -4,6 +4,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   mintCallbackToken,
   mintRunAssertion,
+  type RunAssertion,
 } from "../src/agents/callback-token";
 import { HANDOFF_KIND } from "../src/agents/handoff";
 import { createAgentProfileStore } from "../src/agents/profile-store";
@@ -185,7 +186,7 @@ async function callBack(
   actorId: string,
   via = app,
   runId = `${suite}-${randomUUID()}`,
-  handoff?: { key: string; owner: string },
+  signed: Partial<RunAssertion> = {},
 ) {
   const response = await via.request(
     "http://xiongbao.local/api/agent-tools/call",
@@ -198,10 +199,7 @@ async function callBack(
       body: JSON.stringify({
         name: toolName,
         args: {},
-        run: mintRunAssertion(
-          { botId, actorId, runId, ...(handoff ? { handoff } : {}) },
-          KEY,
-        ),
+        run: mintRunAssertion({ botId, actorId, runId, ...signed }, KEY),
       }),
     },
   );
@@ -324,9 +322,21 @@ describe("a callback with a Bot's own token", () => {
 
   test("for the turn the cut of its person's 熊宝 account ended, is refused from then on; their other turns go on", async () => {
     const { botId, token } = await createBot("private");
-    const [ended, own] = [`${suite}-ended`, `${suite}-own`];
-    const use = async (runId: string) =>
-      (await callBack(token, botId, owner.id, app, runId)).status;
+    // Run here, run elsewhere (by another process, or before this one started), and one that goes on.
+    const [here, asked, silent] = ["here", "asked", "silent"].map(
+      (name) => `${suite}-${name}`,
+    ) as [string, string, string];
+    const use = async (runId?: string) =>
+      (
+        await callBack(
+          token,
+          botId,
+          owner.id,
+          app,
+          runId,
+          runId ? { endsWithAccount: runId } : {},
+        )
+      ).status;
     const link = (disabled: boolean) =>
       as(owner, () =>
         database
@@ -345,31 +355,40 @@ describe("a callback with a Bot's own token", () => {
     configureSignIn({ database });
     try {
       await link(false);
-      noteRunEndsWithAccount(ended, owner.id);
-      expect([await use(ended), await use(own)]).toEqual([200, 200]);
+      noteRunEndsWithAccount(here, owner.id);
+      expect([await use(here), await use(asked), await use()]).toEqual([
+        200, 200, 200,
+      ]);
 
+      // Another process heard of the cut: nobody here was told yet.
       await link(true);
-      endRunsAtCut(owner.id);
       vendorFrames.length = 0;
-      expect([await use(ended), await use(own)]).toEqual([401, 200]);
+      expect([await use(asked), await use(silent), await use()]).toEqual([
+        401, 401, 200,
+      ]);
       expect(vendorFrames).toEqual([owner.id]);
+      endRunsAtCut(owner.id);
 
       // Let back in within the credential's ten minutes: the turn is over all the same.
       await link(false);
-      expect([await use(ended), await use(own)]).toEqual([401, 200]);
+      expect([await use(here), await use(silent), await use()]).toEqual([
+        401, 401, 200,
+      ]);
     } finally {
       configureSignIn({});
     }
   });
 
-  test("for a hop the cut stopped, is refused by the hop's own mark: its credential names no run anybody noted", async () => {
+  test("for a hop, is refused once the hop or the run answering it was cut; a turn the person let go on since is not", async () => {
     const { botId, token } = await createBot("private");
     const [stopped, goesOn] = [`${suite}-stopped`, `${suite}-goes-on`];
-    const use = async (key: string) =>
+    // The credential's own run id is the hop's, which nobody noted: it says which run answers it.
+    const run = `${suite}-answers`;
+    const use = async (key: string, endsWithAccount?: string) =>
       (
         await callBack(token, botId, owner.id, app, undefined, {
-          key,
-          owner: "handoff-worker",
+          handoff: { key, owner: "handoff-worker" },
+          ...(endsWithAccount ? { endsWithAccount } : {}),
         })
       ).status;
     configureSignIn({ database });
@@ -384,7 +403,9 @@ describe("a callback with a Bot's own token", () => {
           })),
         ),
       );
-      expect([await use(stopped), await use(goesOn)]).toEqual([200, 200]);
+      expect([await use(stopped, run), await use(goesOn, run)]).toEqual([
+        200, 200,
+      ]);
       await as(owner, () =>
         database
           .update(workItems)
@@ -392,7 +413,15 @@ describe("a callback with a Bot's own token", () => {
           .where(eq(workItems.key, goesOn)),
       );
       await as(owner, () => stopQueuedTurns(database, owner.id));
-      expect([await use(stopped), await use(goesOn)]).toEqual([401, 200]);
+      // Known by its own mark in the queue, wherever it ran. The other was answered before the cut.
+      expect([await use(stopped, run), await use(goesOn, run)]).toEqual([
+        401, 200,
+      ]);
+      // Its run is told too, and that is all there is for a hop the queue holds no mark of.
+      endRunsAtCut(owner.id);
+      expect(await use(goesOn, run)).toBe(401);
+      // Approved by the person since: the turn still holds the hop, and does not end with the account.
+      expect(await use(stopped)).toBe(200);
     } finally {
       configureSignIn({});
       await as(owner, () =>

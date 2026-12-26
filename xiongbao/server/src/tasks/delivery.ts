@@ -350,7 +350,7 @@ export type Delivery = {
      * 这件活是不是断开以前安排的、断开以后才跟起来：断开没看见它，在这里记上同一笔（`holdCards`）。在事务里第一个问，
      * 先锁对应、再锁卡，和断开同一个先后。
      */
-    cut?: (transaction: Pick<Database, "select">) => Promise<boolean>,
+    holds?: (transaction: Pick<Database, "select">) => Promise<boolean>,
   ): Promise<
     | { ok: true; threadRef: string | null }
     | { ok: false; why: "followed" | "ended" | "no_coworker" }
@@ -1159,10 +1159,10 @@ export function createDelivery(database: Database): Delivery {
         return Boolean(row);
       }),
 
-    track: (tenantId, taskId, actor, cut) =>
+    track: (tenantId, taskId, actor, holds) =>
       runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
-          const held = await cut?.(transaction);
+          const held = await holds?.(transaction);
           const [card] = await transaction
             .select({
               tracked: tasks.tracked,
