@@ -22,7 +22,7 @@ import { eq } from "drizzle-orm";
 import { enterpriseControls } from "../admin/controls";
 import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
-import { revokedAccess, userRoles, users } from "../db/schema";
+import { userRoles, users } from "../db/schema";
 import { unpairComputers } from "../tenant/access";
 import { liftBan, recordBan, SCIM_REVOKED_BY_PREFIX } from "../tenant/bans";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
@@ -113,22 +113,16 @@ export async function reconcileDirectoryState(
     return;
   }
 
-  const [entry] = await deps.database
-    .select({ revokedBy: revokedAccess.revokedBy })
-    .from(revokedAccess)
-    .where(eq(revokedAccess.email, normalized))
-    .limit(1);
-  // An administrator's removal stands until an administrator lifts it.
-  if (entry?.revokedBy.startsWith(SCIM_REVOKED_BY_PREFIX)) {
-    await liftBan(deps.database, state.userId, "directory");
-    if (deps.auditStore) {
-      await recordPersonAuditEvent(deps.auditStore, tenant, {
-        eventType: "person.reprovisioned",
-        targetType: "person",
-        targetId: state.userId,
-        payload: { email, via: "SCIM" },
-      }).catch(() => undefined);
-    }
+  // An administrator's removal stands until an administrator lifts it, and a disabled 熊宝 account's
+  // until that is enabled.
+  const back = await liftBan(deps.database, state.userId, "directory");
+  if (deps.auditStore && back?.lifted && !back.heldBy) {
+    await recordPersonAuditEvent(deps.auditStore, tenant, {
+      eventType: "person.reprovisioned",
+      targetType: "person",
+      targetId: state.userId,
+      payload: { email, via: "SCIM" },
+    }).catch(() => undefined);
   }
 }
 

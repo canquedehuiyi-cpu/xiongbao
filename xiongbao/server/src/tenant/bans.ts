@@ -194,27 +194,33 @@ export async function liftBan(
       return null;
     };
 
+    /** The side this one's ban was written over to, once it was. */
+    let handed: OutsideSide | null = null;
     for (;;) {
+      // Locked, so that this waits for a side that is at the same row in a transaction of its own, and
+      // a side that finds a row which is not its own keeps the next one waiting until it has committed.
       const [ban] = await list
         .select({ revokedBy: revokedAccess.revokedBy })
         .from(revokedAccess)
         .where(theirs)
-        .limit(1);
-      if (!ban) return { lifted: false, heldBy: null };
+        .limit(1)
+        .for("update");
+      if (!ban) return { lifted: handed !== null, heldBy: null };
       const now = banSide(ban.revokedBy);
-      if (side !== "here" && now !== side)
-        return { lifted: false, heldBy: now };
+      if (side !== "here" && now !== side && now !== handed)
+        return { lifted: handed !== null, heldBy: now };
 
       const asRead = and(theirs, eq(revokedAccess.revokedBy, ban.revokedBy));
       const left = await others();
       if (left) {
-        if (left === now) return { lifted: false, heldBy: left };
+        if (left === now) return { lifted: handed !== null, heldBy: left };
         const passed = await list
           .update(revokedAccess)
           .set({ revokedBy: REVOKERS[left], revokedAt: new Date() })
           .where(asRead)
           .returning({ email: revokedAccess.email });
-        if (passed.length > 0) return { lifted: true, heldBy: left };
+        // Asked again: that side may have let them back in since, and left alone a row that was not its.
+        if (passed.length > 0) handed = left;
         continue;
       }
       // Before the ban goes, so that nothing handed out before it works again.

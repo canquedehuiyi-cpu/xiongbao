@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { createApp } from "../src/app";
 import { createAuditStore } from "../src/audit";
@@ -9,7 +9,7 @@ import { createAdminScope } from "../src/auth/admin-scope";
 import { createRequireUser } from "../src/auth/guards";
 import { reconcileDirectoryState } from "../src/auth/scim";
 import { type DeploymentConfig, loadConfig } from "../src/config";
-import { createDatabase } from "../src/db/client";
+import { createDatabase, type Database } from "../src/db/client";
 import {
   auditEvents,
   registeredDevices,
@@ -270,6 +270,40 @@ async function inDirectory(userId: string, active: boolean) {
   await directory(userId, active);
 }
 
+/** 别人的事务正拿着停用记录的时候做一件事：等它卡在同一行上了，那笔事务才提交。 */
+async function meanwhile<T>(
+  other: (transaction: Database) => Promise<unknown>,
+  act: () => Promise<T>,
+  beforeCommit?: () => Promise<unknown>,
+): Promise<T> {
+  const holding = Promise.withResolvers<void>();
+  const waiting = Promise.withResolvers<void>();
+  // 自己的连接：拿着停用记录的占一条，看谁卡住了的占一条。
+  const elsewhere = createDatabase(testDatabaseUrl(), TEST_POOL);
+  const committed = asPlatform(() =>
+    elsewhere.transaction(async (transaction) => {
+      await other(transaction as unknown as Database);
+      holding.resolve();
+      await waiting.promise;
+    }),
+  );
+  await holding.promise;
+  const acting = act();
+  for (let blocked = false, tries = 0; !blocked && tries < 200; tries += 1) {
+    await Bun.sleep(10);
+    const rows = await asPlatform(() =>
+      elsewhere.execute(
+        sql`select 1 from pg_stat_activity where wait_event_type = 'Lock' and datname = current_database() and query like '%revoked_access%'`,
+      ),
+    );
+    blocked = rows.length > 0;
+  }
+  await beforeCommit?.();
+  waiting.resolve();
+  await committed;
+  return acting.finally(() => elsewhere.$client.close());
+}
+
 let release: (() => Promise<void>) | undefined;
 const scimToken = process.env.SCIM_BEARER_TOKEN;
 beforeAll(async () => {
@@ -431,6 +465,94 @@ test("熊宝和目录都停了：先启用哪一边都不放人", async () => {
     await account(accountId, false);
     expect(await banned(id)).toBe(false);
   }
+});
+
+test("管理员恢复的同一刻目录停了他：还停着，算目录的", async () => {
+  const id = await mailPerson("race-off");
+  await inDirectory(id, true);
+  await access(id, true);
+  const person = await meanwhile(
+    async (transaction) => {
+      await transaction
+        .update(scimUsers)
+        .set({ active: false })
+        .where(eq(scimUsers.userId, id));
+      await reconcileDirectoryState(
+        { database: transaction, initialAdminEmails: [] },
+        { userId: id, active: false },
+      );
+    },
+    () => access(id, false),
+  );
+  expect(person).toMatchObject({ revoked: true, heldBy: "directory" });
+});
+
+test("管理员恢复的同一刻目录启用了他：人回来，不留一条没人能解的停用", async () => {
+  const id = await mailPerson("race-on");
+  await inDirectory(id, false);
+  await access(id, true);
+  const person = await meanwhile(
+    async (transaction) => {
+      await transaction
+        .update(scimUsers)
+        .set({ active: true })
+        .where(eq(scimUsers.userId, id));
+      await reconcileDirectoryState(
+        { database: transaction, initialAdminEmails: [] },
+        { userId: id, active: true },
+      );
+    },
+    () => access(id, false),
+  );
+  expect(person).toMatchObject({ revoked: false });
+  expect(await banned(id)).toBe(false);
+});
+
+test("目录启用了、熊宝还停着：审计不写「重新添加」", async () => {
+  const { accountId, id } = await bearPerson();
+  await account(accountId, true);
+  await inDirectory(id, false);
+  const back = async () => {
+    await runAsTenant("platform", () =>
+      reconcileDirectoryState(
+        { database, auditStore, initialAdminEmails: [] },
+        { userId: id, active: true },
+      ),
+    );
+    return (await eventsOf(id)).map(({ type }) => type);
+  };
+  await asPlatform(() =>
+    database
+      .update(scimUsers)
+      .set({ active: true })
+      .where(eq(scimUsers.userId, id)),
+  );
+  expect(await back()).not.toContain("person.reprovisioned");
+  expect(await banned(id)).toBe(true);
+});
+
+test("迟到的「正常」正在放人，又来一个「停用」：最后停着", async () => {
+  const { accountId, id } = await bearPerson();
+  await account(accountId, true);
+  aigc.set(accountId, false);
+  await meanwhile(
+    (transaction) =>
+      transaction
+        .select()
+        .from(revokedAccess)
+        .where(
+          sql`${revokedAccess.email} = (select lower(email) from users where id = ${id})`,
+        )
+        .for("update"),
+    // 先问的答「正常」，卡在放人那一步。
+    () => service.check(accountId).catch(() => undefined),
+    // 后问的答「停用」，这时人还停着。
+    async () => {
+      aigc.set(accountId, true);
+      await service.check(accountId).catch(() => undefined);
+    },
+  );
+  expect(await banned(id)).toBe(true);
 });
 
 test("以前的版本里管理员把熊宝停着的人放开过：下次核对补停", async () => {

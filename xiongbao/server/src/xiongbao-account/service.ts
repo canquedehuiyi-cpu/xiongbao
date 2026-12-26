@@ -274,7 +274,12 @@ export function createAccountService(deps: {
         lte(xiongbaoAccountLinks.checkedAt, asked),
       ),
     );
-    if (!marked) throw new AccountRefusedError("disabled");
+    if (!marked) {
+      // 更晚问的答「停用」。它来的时候人还停着，就没再停一次，可上面那一下刚把人放开：停回去。
+      if (!(await isAccessRevoked(database, userId)))
+        await suspendTenant(database, userId, { id: ACCOUNT_REVOKER });
+      throw new AccountRefusedError("disabled");
+    }
     // 核对和停用撞在一起时，可能标记是好的、人却还停着。账号既然正常，因它而停的都解开。
     await restoreTenant(database, userId, ACCOUNT_REVOKER);
     // 刚才这一下也可能解开了同时进行的停用：已经记下停用的，停回去；还没记下的，那边记完会自己补停。
