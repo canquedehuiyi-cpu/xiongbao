@@ -236,6 +236,11 @@ export const CHANGES: readonly Change[] = [
     find: "没有开启开机自动启动，打开设备端以后才会连上。",
     put: "试用版开着的时候有效，退出就断开。",
   },
+  {
+    file: "ui/start.js",
+    find: "以前在这里添加过的文件夹和本机应用都还留着，会一起给这个账号用。",
+    put: "以前在这里添加过的文件夹都还留着，会一起给这个账号用。",
+  },
 ];
 
 /** Not part of the trial, or put in below in the trial's own form. */

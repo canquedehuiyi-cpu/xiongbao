@@ -189,6 +189,15 @@ describe("the trial", () => {
       expect(connectScope(where).join()).not.toMatch(/窗口|命令|网页/);
   });
 
+  test("names no apps when another account gets this computer: it adds none", async () => {
+    const { describeStanding } = await import(join(out, "ui", "start.js"));
+    for (const standing of ["other", "unsure"]) {
+      const { warning } = describeStanding(standing, { state: "online" });
+      expect(warning).toContain("以前在这里添加过的文件夹都还留着");
+      expect(warning).not.toContain("应用");
+    }
+  });
+
   test("comes with a note Notepad reads, naming the whole commit", () => {
     const text = note("0.0.1", COMMIT);
     expect(text.startsWith("\uFEFF")).toBe(true);
