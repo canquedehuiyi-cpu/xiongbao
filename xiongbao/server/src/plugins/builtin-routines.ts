@@ -1,4 +1,5 @@
 import { currentApprovalContext } from "@xiongbao/toolkit/continuation";
+import { switchedOffBy } from "../agents/run-mode";
 import { cutAtCodeUnits } from "../channels/text";
 import { appsPage } from "../edition";
 import { runTimeZone } from "../person-time-zone";
@@ -653,7 +654,12 @@ export async function callTool(
         return failure("Say what to change about that routine.");
       }
 
-      const routine = await tools.update(ownerUserId, id, patch);
+      const routine = await tools.update(
+        ownerUserId,
+        id,
+        patch,
+        switchedOffBy(),
+      );
       return await describeWritten(
         tools,
         routine,
@@ -670,7 +676,7 @@ export async function callTool(
           "Say which routine to delete, by the id from list_routines.",
         );
       }
-      await tools.remove(ownerUserId, id);
+      await tools.remove(ownerUserId, id, switchedOffBy());
       return asResult("That routine is deleted. It will not run again.");
     }
 

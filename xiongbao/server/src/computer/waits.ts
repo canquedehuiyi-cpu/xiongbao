@@ -67,6 +67,11 @@ export type ComputerWaitStore = {
   held(id: string): Promise<boolean>;
   /** Take the waits that are due, from every tenant, for the sweep. */
   claimDue(input: { limit: number }): Promise<ComputerWaitRecord[]>;
+  /**
+   * Write down since when a taken wait is over (`overSince`, in what it goes on as): a computer says it
+   * of a handover alone, and only until it starts anew. The first time counts, however long the turn waits.
+   */
+  foundOver(wait: ComputerWaitRecord, overSince: string): Promise<void>;
   /** The person has not answered yet: give it back, without counting a try. */
   release(id: string): Promise<void>;
   /** The turn could not be carried on: give it back and count it. True when that was the last try. */
@@ -159,6 +164,15 @@ export function createComputerWaitStore(
           .returning();
       });
     },
+    async foundOver({ id, continuation }, overSince) {
+      await database
+        .update(computerWaits)
+        // Written whole: the column holds a JSON string, which `||` would make a list of.
+        .set({ continuation: { ...(continuation as object), overSince } })
+        .where(
+          and(eq(computerWaits.id, id), eq(computerWaits.status, "resuming")),
+        );
+    },
     async release(id) {
       await database
         .update(computerWaits)
@@ -219,7 +233,8 @@ export type WaitGateway = Pick<ComputerGateway, "control" | "snapshot">;
 
 export type Reading =
   | { open: true }
-  | { open: false; result: Record<string, unknown> };
+  /** `handedBackAt`: when the person was done, where they said so and the computer says when. */
+  | { open: false; result: Record<string, unknown>; handedBackAt?: string };
 
 /**
  * What the Bot is told when the person hands control back after doing what it asked. The same words the
@@ -234,6 +249,10 @@ export function handedBack(reason: string): string {
     "person, in one short sentence, what you are doing next; if nothing is left to do, tell them it is done."
   );
 }
+
+/** A computer's own clock may be ahead: a moment it gives is never after now. */
+const notAhead = (at: string) =>
+  Date.parse(at) > Date.now() ? new Date().toISOString() : at;
 
 /** Where a takeover request stands: still with the person, or over, and what the Bot is told if so. */
 export async function readHandoff(
@@ -267,6 +286,9 @@ export async function readHandoff(
         ...snapshot,
         requestId: request.id,
       },
+      ...(current.finishedAt && !current.leftOpen
+        ? { handedBackAt: notAhead(current.finishedAt) }
+        : {}),
     };
   }
   return {
@@ -371,7 +393,13 @@ export async function waitForPerson(options: {
 export function createComputerWaitSweep(deps: {
   store: ComputerWaitStore;
   gateway: WaitGateway & Pick<ComputerGateway, "seatFor">;
-  resume: (wait: ComputerWaitRecord, content: string) => Promise<void>;
+  resume: (
+    wait: ComputerWaitRecord,
+    content: string,
+    handedBackAt: string | undefined,
+    /** When the wait was over, whichever way: what its person took back since does not go on. */
+    overSince: string,
+  ) => Promise<void>;
   /** How many due waits one tick looks at. */
   batch?: number;
   log?: (line: Record<string, unknown>) => void;
@@ -407,16 +435,26 @@ export function createComputerWaitSweep(deps: {
             await deps.store.release(wait.id);
             return;
           }
+          const { result, handedBackAt } = reading;
+          const known = (wait.continuation as { overSince?: string } | null)
+            ?.overSince;
+          const overSince = known ?? handedBackAt ?? new Date().toISOString();
           try {
             // Reading the computer takes a while, and so does making the Bot ready: the wait may have been
             // ended in the meantime, and its person told that it does not go on. So it is asked again then.
             const ended = async () => !(await deps.store.held(wait.id));
             if (await ended()) return;
-            const { result } = reading;
+            if (!known) await deps.store.foundOver(wait, overSince);
             await withWorkSignIn(
               wait.ownerUserId,
               "unknown",
-              () => deps.resume(wait, JSON.stringify(result)),
+              () =>
+                deps.resume(
+                  wait,
+                  JSON.stringify(result),
+                  handedBackAt,
+                  overSince,
+                ),
               ended,
             );
             await deps.store.finish(wait.id);

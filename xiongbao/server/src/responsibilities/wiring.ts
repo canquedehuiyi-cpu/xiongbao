@@ -3,15 +3,17 @@ import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import type { ComponentCatalog } from "@xiongbao/toolkit/ports";
 import { isExternalEmployee } from "../agents/acp/external";
 import { canUseComputer } from "../agents/computer-access";
+import { BOT_PAUSED_REASON, botPauseReason } from "../agents/lifecycle";
 import type { AgentProfileStore } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
 import { toolParameters } from "../agents/tool-parameters";
 import { serverTurnAdmission } from "../agents/turn-admission";
+import { PERSON_QUESTION_WAITING } from "../approvals/question-resume";
 import {
   parseApprovalContinuation,
   parseApprovalResult,
 } from "../approvals/types";
-import type { AuditInitiator, AuditStore } from "../audit";
+import { type AuditStore, carriedOnBy } from "../audit";
 import type { ChannelStore } from "../channels/routes";
 import type { ComputerGateway } from "../computer/gateway";
 import { createHeadlessComputerTools } from "../computer/headless-tools";
@@ -24,10 +26,13 @@ import {
   type RunnerLike,
 } from "../routines/run-turn";
 import type { TaskProjector } from "../tasks/projector";
+import { runAsTenant } from "../tenant/context";
+import { arrangementOf, calledOff } from "../threads/called-off";
 import type { HoldConversation } from "../threads/one-at-a-time";
 import { markUntrusted } from "../untrusted-content";
 import { createWorkQueue } from "../work/queue";
 import type { SignInOfWork } from "../xiongbao-account/sign-in";
+import { goalTakenBackReason } from "./account-cut";
 import {
   type BusyRetry,
   createResponsibilityEngine,
@@ -77,6 +82,14 @@ export function createServerResponsibilityEngine(deps: {
   /** Spec J5: a responsibility woken for a banned workspace stays in place until the ban is lifted. */
   accessRevokedOf?: (userId: string) => Promise<boolean>;
   signInOf?: SignInOfWork;
+  /** One line of a Bot in its own conversation. False: the conversation is mid-run. */
+  say?: (line: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    id: string;
+    text: string;
+  }) => Promise<unknown>;
   /** Where the computer tools act, so their descriptions tell the model the truth (G5). */
   machine?: "device" | "workspace";
   /** Whether this run gets the local-app tools (device MCP bridge §4.1). */
@@ -115,14 +128,61 @@ export function createServerResponsibilityEngine(deps: {
         ? { accessRevokedOf: deps.accessRevokedOf }
         : {}),
       ...(deps.signInOf ? { signInOf: deps.signInOf } : {}),
+      takenBack: async ({ responsibilityId, continuation, off, ...run }) => {
+        if (!continuation) return undefined;
+        const since = continuation.answeredAt ?? continuation.resumed?.at;
+        return runAsTenant(run.ownerUserId, async () => {
+          const why =
+            // After an approval too: the step it was for is carried out already, and only the turn is left.
+            (since &&
+              (await calledOff(
+                database,
+                run.ownerUserId,
+                {
+                  agentId: run.agentId,
+                  threadId: run.threadId,
+                  runId: run.runId,
+                  by: arrangementOf({
+                    kind: "responsibility",
+                    id: responsibilityId,
+                  }),
+                },
+                since,
+                "answered",
+              ))) ||
+            (off && "over") ||
+            // Paused before they answered: it does not begin, and what was done of it is not left unsaid.
+            ((await botPauseReason(run.ownerUserId, run.agentId)) ===
+              BOT_PAUSED_REASON &&
+              "resting");
+          return why
+            ? goalTakenBackReason(database, continuation, why)
+            : undefined;
+        });
+      },
+      say: async ({ runId, ownerUserId, agentId, threadId }, text) =>
+        deps.say?.({
+          tenantId: ownerUserId,
+          agentId,
+          threadId,
+          id: `goal-run-off:${runId}`,
+          text,
+        }),
       runTurn: async (context) => {
         // A goal on trial is marked on its initiator, which every door that holds a run to reading
         // asks (`isReadOnlyInitiator`). Read off the goal as this run began, never from the event.
-        const initiator: AuditInitiator = {
-          kind: "responsibility",
-          id: context.responsibilityId,
-          ...(context.trial ? { trial: true as const } : {}),
-        };
+        const initiator = carriedOnBy(
+          {
+            kind: "responsibility",
+            id: context.responsibilityId,
+            ...(context.trial ? { trial: true as const } : {}),
+          },
+          context.continuation?.resumed ??
+            // Answered under a version that did not say when.
+            (context.continuation?.waiting.kind === PERSON_QUESTION_WAITING
+              ? { said: true }
+              : undefined),
+        );
         const tools = responsibilityTools({
           store: responsibilityStore,
           engine: responsibilityEngine,

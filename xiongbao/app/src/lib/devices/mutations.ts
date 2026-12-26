@@ -1,5 +1,6 @@
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
-import { client } from "@/lib/client";
+import { client, RequestError } from "@/lib/client";
+import { sidebarKeys } from "@/lib/threads/sidebar";
 import { deviceKeys } from "./queries";
 
 /** A code the person types into the runner's command line. It is good for one machine, once. */
@@ -24,16 +25,114 @@ export function mintPairCodeMutationOptions() {
   });
 }
 
+/** 断网时浏览器自己的话是英文的（「Failed to fetch」），换成人看得懂的；服务器说的照原样。 */
+const reached = (failed: unknown): never => {
+  if (failed instanceof RequestError) throw failed;
+  // 发出去了，等不到回话：服务器也许已经照办，不能说「什么都没有改」。
+  throw failed instanceof Error && failed.name === "TimeoutError"
+    ? new Error("服务器一直没有回应，不知道换过来没有。请再试一次。")
+    : new Error("没有连上服务器，什么都没有改。请看一下网络，再试一次。");
+};
+
+/** A card in a conversation that asks for a computer, as the server keeps it: see {@link sayOnCard}. */
+type OnCard = { card: string; conversation?: string | undefined };
+
+/** What is about to go on with its task, and on whose word. */
+export type GoingOn = OnCard & {
+  /**
+   * Not the press itself but some time after one, now that the computer is there: only if that press is
+   * still the last thing they said on the card, and the turn this page watched end is still the newest.
+   */
+  byItself: boolean;
+  press?: number | undefined;
+  after?: { threadId: string; runId: string } | undefined;
+  /** They were told it may have gone on already, or this page itself has said so before: once more. */
+  again?: boolean;
+};
+
+/**
+ * From here on employees use this computer of the person's, and no other until they say so again or
+ * remove it. Answered before anything is sent on their behalf, so the task goes to the one they meant.
+ *
+ * `going` names the card that is about to go on. Then the answer may be that nothing was changed and
+ * nothing may be said: `gone`, the same card went on already, perhaps in another window (a browser and
+ * the desktop client share no storage); `theirs`, it would go on by itself, and the person has moved on,
+ * said no or chosen otherwise since they pressed, which this window has not read yet.
+ */
+export async function chooseDevice(
+  id: string,
+  going?: GoingOn,
+): Promise<"yes" | "gone" | "theirs"> {
+  const answer = await client(`/api/devices/${encodeURIComponent(id)}/use`, {
+    method: "POST",
+    ...(going ? { body: going } : {}),
+    signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
+    fallback: "没能换到这台电脑，请再试一次。",
+  }).catch(reached);
+  if (answer.status === 204) return "yes";
+  const said: unknown = await answer.json().catch(() => null);
+  return (said as { not?: unknown } | null)?.not === "gone" ? "gone" : "theirs";
+}
+
+/**
+ * A card says nothing and offers nothing while it waits for one of these, so none is waited for longer: a
+ * request that never comes back would leave every card on the page without a button.
+ */
+const ANSWER_WITHIN_MS = 8_000;
+
+/** One after another, so the last thing said is the last thing kept. */
+let saying: Promise<unknown> = Promise.resolve();
+
+/**
+ * What the person pressed on a card that asks for a computer: not now, or connect one. Kept on the
+ * server as well, for their other windows: only the one with the last word on a card may go on by itself
+ * once a computer is there. `press` says which 「connect」 it was. Tried twice; a window that cannot reach
+ * the server says so about everything else already.
+ */
+export function sayOnCard(
+  said: OnCard & ({ said: "later" } | { said: "connect"; press: number }),
+): void {
+  const tell = () =>
+    client("/api/devices/cards", {
+      method: "POST",
+      body: said,
+      signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
+      fallback: "没能记下你的选择。",
+    });
+  saying = saying
+    .then(tell)
+    .catch(tell)
+    .catch(() => undefined);
+}
+
+/** Once everything said on a card has reached the server, or could not. */
+export const saidOnCards = (): Promise<unknown> => saying;
+
+/** The list says which one is used, and the line under the message box names it. */
+const refreshDevices = (queryClient: QueryClient) =>
+  Promise.all([
+    queryClient.invalidateQueries({ queryKey: deviceKeys.all }),
+    queryClient.invalidateQueries({ queryKey: sidebarKeys.all }),
+  ]);
+
+export function chooseDeviceMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
+    mutationFn: async (id: string): Promise<void> => {
+      await chooseDevice(id);
+    },
+    onSettled: () => refreshDevices(queryClient),
+  });
+}
+
 export function removeDeviceMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationFn: async (id: string): Promise<void> => {
       await client(`/api/devices/${encodeURIComponent(id)}`, {
         method: "DELETE",
         fallback: "这台设备没能移除。",
-      });
+      }).catch(reached);
     },
-    onSuccess: () =>
-      queryClient.invalidateQueries({ queryKey: deviceKeys.all }),
+    onSuccess: () => refreshDevices(queryClient),
   });
 }
 

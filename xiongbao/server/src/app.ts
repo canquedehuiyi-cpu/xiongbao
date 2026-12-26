@@ -762,6 +762,14 @@ export function createApp(
       localEvaluation: config.singleUser,
       // Which product this is: the app shows the personal edition's screens instead of Admin.
       edition: config.edition,
+      /*
+       * Where employees work: on this deployment's own computers, or on the machine each person
+       * paired. 电脑与设备 reads it to say what a paired computer is for, and whether chatting needs
+       * one at all.
+       */
+      employeesRunOn: config.tenantRuntime,
+      // Where to get the desktop app, for the step that needs it installed. Null: ask an administrator.
+      deviceDownloadUrl: config.deviceDownloadUrl ?? null,
       transcription: Boolean(config.transcription),
       voice: Boolean(config.voice),
       /*

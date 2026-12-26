@@ -38,8 +38,8 @@ import {
   NewBotCreationStub,
   SidebarToggleStub,
 } from "./channel-new-error-state.fixture";
-import { settleReactWork } from "./settle-react-work";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 const NativeResponse = globalThis.Response;
 
@@ -202,6 +202,12 @@ const testChannelNewRoute = editRoute(ChannelNewRoute, {
   path: "/channel/new",
   getParentRoute: () => appRoute,
 } as TestFileRouteWiring);
+/** Where a message sent to nobody in particular goes: the placeholder home opens too. */
+const startRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/start/$startId",
+  component: () => <p>Starting</p>,
+});
 /** Where the wizard's「选模型并开始对话」goes: a page of its own, so Back returns to the draft. */
 const setupRoute = createRoute({
   getParentRoute: () => appRoute,
@@ -210,7 +216,7 @@ const setupRoute = createRoute({
 });
 const routeTree = rootRoute.addChildren([
   authedRoute.addChildren([
-    appRoute.addChildren([testChannelNewRoute, setupRoute]),
+    appRoute.addChildren([testChannelNewRoute, startRoute, setupRoute]),
   ]),
 ]);
 
@@ -235,8 +241,7 @@ function renderChannelNew(
 /**
  * `hidden: true` BECAUSE THE OPEN PICKER MAKES THE PAGE INERT, not because the composer is missing.
  *
- * `/channel/new` opens the recipient combobox by default whenever no recipient is settled, and Base
- * UI marks everything outside its popup `data-base-ui-inert` while it is open — so the composer is
+ * Once the recipient combobox is opened, Base UI marks everything outside its popup `data-base-ui-inert` while it is open — so the composer is
  * removed from the accessibility tree and the default role query cannot see it at all. That is the
  * real browser behaviour, and it only shows up in a test once `app/tests/preload.ts` has evaluated
  * Base UI against a DOM: without it the isomorphic layout effect is a no-op, the popup never mounts,
@@ -264,10 +269,7 @@ const GENERAL_ASSISTANT = agent({
   name: "General Assistant",
   title: "Everyday work",
 });
-/**
- * A team's Bots: more than one, so a new conversation starts with nobody in To: and asks. With
- * only one there is nobody to choose between, and it starts with that Bot picked.
- */
+/** A team's Bots: more than one, so there is somebody to choose between. */
 const SEVERAL_BOTS = [
   GENERAL_ASSISTANT,
   agent({ id: "research-assistant", name: "Research Assistant" }),
@@ -301,7 +303,7 @@ test("/channel/new keeps a successful empty roster as an empty picker", async ()
   await expectSendHeldForABot(view);
 });
 
-test("/channel/new in the team edition with several Bots leaves the To: field empty", async () => {
+test("/channel/new in the team edition with several Bots leaves the To: field empty, and asks nobody to fill it", async () => {
   const view = renderChannelNew(
     queryClientWithEdition(
       [
@@ -312,10 +314,7 @@ test("/channel/new in the team edition with several Bots leaves the To: field em
     ),
   );
 
-  await expectSendHeldForABot(view);
-  expect(
-    view.queryByRole("button", { hidden: true, name: /^移除 / }),
-  ).toBeNull();
+  await expectReadyToWrite(view);
 });
 
 test("/channel/new keeps a successful visible recipient enabled", async () => {
@@ -384,6 +383,7 @@ test("/channel/new keeps a usable hidden detail when a background refetch fails"
 
 test("New employee is a fixed action outside the auto-highlighted recipient options", async () => {
   const view = renderChannelNew(queryClientWithAgents(SEVERAL_BOTS));
+  fireEvent.keyDown(await view.findByRole("combobox"), { key: "ArrowDown" });
   const create = await view.findByRole("button", {
     name: "新建员工 招一位新员工",
   });
@@ -435,6 +435,7 @@ test("the wizard here goes to the new employee's setup with push, and the draft 
     agent({ id: "created-bot", name: "Created Bot" }),
   );
   const view = renderChannelNew(query);
+  fireEvent.keyDown(await view.findByRole("combobox"), { key: "ArrowDown" });
   fireEvent.click(
     await view.findByRole("button", { name: "新建员工 招一位新员工" }),
   );
@@ -936,8 +937,6 @@ test("+ while composing a new conversation with a Bot picked starts a fresh one"
 
   // The URL names no Bot, so neither does the screen, and the half-written message is gone.
   expect(view.router.state.location.href).toBe("/channel/new");
-  // And the caret is back in To:, where the new conversation starts, not left in the old message.
-  await expectPickerOpenAndFocused(view);
   await waitFor(() =>
     expect(
       view.queryByRole("button", {
@@ -946,16 +945,7 @@ test("+ while composing a new conversation with a Bot picked starts a fresh one"
       }),
     ).toBeNull(),
   );
-  expect(
-    (view.getByRole("combobox", { hidden: true }) as HTMLInputElement)
-      .placeholder,
-  ).toBe("选择一位员工…");
-  const editor = await view.findByRole("textbox", {
-    hidden: true,
-    name: "消息",
-  });
-  expect(editor.textContent).toBe("");
-  await expectSendHeldForABot(view);
+  await expectReadyToWrite(view);
 });
 
 test("picking and removing Bots keeps the conversation being written", async () => {
@@ -989,7 +979,15 @@ test("picking and removing Bots keeps the conversation being written", async () 
   ).toBe("for both of you");
 });
 
-/** The To: picker is open and the caret is in it, ready for a Bot's name: what one + press gives. */
+/** Opens To:, as a person does by pressing it. */
+async function openPicker(view: ReturnType<typeof renderChannelNew>) {
+  await userEvent
+    .setup({ document })
+    .click(await view.findByRole("combobox", { name: "发给" }));
+  await expectPickerOpenAndFocused(view);
+}
+
+/** The To: picker is open and the caret is in it, ready for a Bot's name. */
 async function expectPickerOpenAndFocused(
   view: ReturnType<typeof renderChannelNew>,
 ) {
@@ -1004,41 +1002,30 @@ async function expectPickerOpenAndFocused(
 }
 
 /**
- * Writing before choosing anybody: the picker is put away first, as a person does by pressing
- * Escape or clicking past it, and then the message is typed into the composer.
+ * What + gives: an empty message with the caret in it. To: is empty and closed, and says that
+ * somebody is picked for you, so nothing has to be answered before writing.
  */
-async function typeDraftToNobody(
-  text: string,
-  view: ReturnType<typeof renderChannelNew>,
-) {
-  const user = userEvent.setup({ document });
-  await waitFor(() =>
-    expect(
-      view
-        .getByRole("combobox", { hidden: true })
-        .getAttribute("aria-expanded"),
-    ).toBe("true"),
-  );
-  await user.keyboard("{Escape}");
-  await waitFor(() =>
-    expect(
-      view
-        .getByRole("combobox", { hidden: true })
-        .getAttribute("aria-expanded"),
-    ).toBe("false"),
-  );
-  await typeDraft(text, view);
+async function expectReadyToWrite(view: ReturnType<typeof renderChannelNew>) {
+  const editor = await view.findByRole("textbox", { name: "消息" });
+  await waitFor(() => expect(document.activeElement).toBe(editor));
+  expect(editor.textContent).toBe("");
+  const to = view.getByRole("combobox", { name: "发给" }) as HTMLInputElement;
+  expect(to.getAttribute("aria-expanded")).toBe("false");
+  expect(to.placeholder).toBe("自动交给合适的员工，也可以自己选");
+  expect(
+    view.queryByRole("button", { hidden: true, name: /^移除 / }),
+  ).toBeNull();
 }
 
 /**
- * Nobody is in To:, so nothing can be sent: the composer takes words, and Enter keeps them and asks
- * for a Bot rather than sending them anywhere.
+ * There is no Bot at all, so nothing can be sent: the composer takes words, and Enter keeps them
+ * and asks for a Bot rather than sending them anywhere.
  */
 async function expectSendHeldForABot(
   view: ReturnType<typeof renderChannelNew>,
 ) {
   await expectMessageComposerDisabled(view, false);
-  await typeDraftToNobody("for whoever", view);
+  await typeDraft("for whoever", view);
   await userEvent.setup({ document }).keyboard("{Enter}");
   expect(await view.findByText("先选一位员工。")).toBeTruthy();
   expect(
@@ -1051,45 +1038,41 @@ function plusButton(view: ReturnType<typeof renderChannelNew>) {
   return view.getByLabelText("New conversation");
 }
 
-test("+ pressed twice fast opens the To: picker exactly as one press does", async () => {
+test("+ pressed twice fast is ready to write exactly as one press is", async () => {
   const view = renderChannelNew(queryClientWithAgents(SEVERAL_BOTS));
-  await expectPickerOpenAndFocused(view);
+  await expectReadyToWrite(view);
 
   await userEvent.setup({ document }).dblClick(plusButton(view));
 
-  await expectPickerOpenAndFocused(view);
+  await expectReadyToWrite(view);
 });
 
-test("+ pressed again after the screen has settled opens the To: picker again", async () => {
+test("+ pressed again after the screen has settled is ready to write again", async () => {
   const view = renderChannelNew(queryClientWithAgents(SEVERAL_BOTS));
   const user = userEvent.setup({ document });
-  await expectPickerOpenAndFocused(view);
+  await expectReadyToWrite(view);
   await user.click(plusButton(view));
-  await expectPickerOpenAndFocused(view);
+  await expectReadyToWrite(view);
   await settleReactWork();
 
   await user.click(plusButton(view));
 
-  await expectPickerOpenAndFocused(view);
+  await expectReadyToWrite(view);
   expect(view.router.state.location.pathname).toBe("/channel/new");
 });
 
 test("+ while writing to nobody yet starts a fresh conversation", async () => {
   const view = renderChannelNew(queryClientWithAgents(SEVERAL_BOTS));
-  await typeDraftToNobody("not for anyone yet", view);
+  await typeDraft("not for anyone yet", view);
 
   await userEvent.setup({ document }).click(plusButton(view));
 
-  await expectPickerOpenAndFocused(view);
-  expect(
-    (await view.findByRole("textbox", { hidden: true, name: "消息" }))
-      .textContent,
-  ).toBe("");
+  await expectReadyToWrite(view);
 });
 
-test("Enter with no Bot chosen keeps the message, says so, and opens the To: picker", async () => {
-  const view = renderChannelNew(queryClientWithAgents(SEVERAL_BOTS));
-  await typeDraftToNobody("hello there", view);
+test("with no Bot at all, Enter keeps the message, says so, and opens To:", async () => {
+  const view = renderChannelNew(queryClientWithAgents([]));
+  await typeDraft("hello there", view);
 
   await userEvent.setup({ document }).keyboard("{Enter}");
 
@@ -1097,14 +1080,24 @@ test("Enter with no Bot chosen keeps the message, says so, and opens the To: pic
   expect(hint.getAttribute("role")).toBe("status");
   // Inset to the composer's text, not flush with the column's edge.
   expect(hint.className).toContain("px-3.5");
-  await expectPickerOpenAndFocused(view);
-  const editor = await view.findByRole("textbox", {
-    hidden: true,
-    name: "消息",
+  await waitFor(() => {
+    const input = view.getByRole("combobox", { hidden: true });
+    expect(input.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(input);
   });
-  expect(editor.textContent).toBe("hello there");
+  expect(
+    (await view.findByRole("textbox", { hidden: true, name: "消息" }))
+      .textContent,
+  ).toBe("hello there");
+});
 
-  // Answering the question clears it, and the message is still there to send.
+test("somebody picked in To: while the message is being written keeps it, and the caret comes back to it", async () => {
+  const view = renderChannelNew(queryClientWithAgents(SEVERAL_BOTS));
+  await typeDraft("hello there", view);
+  const input = view.getByRole("combobox", { hidden: true });
+  await userEvent.setup({ document }).click(input);
+  await expectPickerOpenAndFocused(view);
+
   fireEvent.click(
     await view.findByRole("option", {
       hidden: true,
@@ -1115,25 +1108,85 @@ test("Enter with no Bot chosen keeps the message, says so, and opens the To: pic
     hidden: true,
     name: "移除 General Assistant",
   });
-  await waitFor(() => expect(view.queryByText("先选一位员工。")).toBeNull());
+  const editor = await view.findByRole("textbox", {
+    hidden: true,
+    name: "消息",
+  });
   expect(editor.textContent).toBe("hello there");
   await waitFor(() => expect(document.activeElement).toBe(editor));
   await expectMessageComposerDisabled(view, false);
 });
 
+/** Records what is posted and answers routing; the channel itself is never made, so the placeholder stays. */
+function recordPosts(route: (body: unknown) => Response) {
+  const posts: { path: string; body: unknown }[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (
+    input: Parameters<typeof fetch>[0],
+    init?: RequestInit,
+  ) => {
+    const url = new URL(
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url,
+      "http://localhost",
+    );
+    if (init?.method === "POST") {
+      const body = init.body ? JSON.parse(String(init.body)) : null;
+      posts.push({ path: url.pathname, body });
+      if (url.pathname === "/api/route") return route(body);
+      if (url.pathname === "/api/channels") return new Promise(() => {});
+    }
+    return NativeResponse.json({ error: "Not here." }, { status: 404 });
+  }) as typeof fetch;
+  return {
+    posts,
+    restore: () => {
+      globalThis.fetch = originalFetch;
+    },
+  };
+}
+
+test("Enter with nobody in To: sends the message to the Bot it is for, as home does", async () => {
+  const { posts, restore } = recordPosts(() =>
+    NativeResponse.json({ agentId: "research-assistant" }),
+  );
+  try {
+    const view = renderChannelNew(queryClientWithAgents(SEVERAL_BOTS));
+    await typeDraft("compare these two reports", view);
+
+    await userEvent.setup({ document }).keyboard("{Enter}");
+
+    expect(await view.findByText("Starting")).toBeTruthy();
+    expect(view.queryByText("先选一位员工。")).toBeNull();
+    await waitFor(() =>
+      expect(
+        posts.find((post) => post.path === "/api/channels")?.body,
+      ).toMatchObject({ agentIds: ["research-assistant"] }),
+    );
+    expect(posts[0]).toMatchObject({
+      body: { text: "compare these two reports" },
+    });
+  } finally {
+    restore();
+  }
+});
+
 /*
- * + asks who the message is for: To: starts empty with the Bot menu open, in either edition and
- * however many Bots there are. A Bot picked on the person's behalf was one they had to notice and
- * remove. FOUND ON WINDOWS: a message typed with nobody in To: once went nowhere; the open menu
- * says from the start that a Bot is needed, and Enter with nobody picked asks again (above).
+ * + is a place to write: To: starts empty and closed, in either edition and however many Bots there
+ * are, and the message finds its Bot (above). Nobody is put in To: on the person's behalf, which
+ * was one they had to notice and remove. The menu is one press away for somebody in particular.
  */
-test("+ in the personal edition opens To: empty with the Bot menu open, and picks nobody for the person", async () => {
+test("+ in the personal edition is ready to write, and To: still offers every Bot", async () => {
   const errandHelper = agent({ id: "picked-harness", name: "Errand Helper" });
   const view = renderChannelNew(
     queryClientWithEdition([GENERAL_ASSISTANT, errandHelper], "personal"),
   );
 
-  await expectPickerOpenAndFocused(view);
+  await expectReadyToWrite(view);
+  await openPicker(view);
   expect(
     view.getByRole("option", { hidden: true, name: /Errand Helper/ }),
   ).toBeTruthy();
@@ -1143,7 +1196,7 @@ test("+ in the personal edition opens To: empty with the Bot menu open, and pick
   expect(view.router.state.location.href).toBe("/channel/new");
 });
 
-test("+ with only one Bot still opens the menu with it, and the Bot picked there is the one Enter sends to", async () => {
+test("a Bot picked in To: is the one Enter sends to", async () => {
   const created: unknown[] = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (
@@ -1180,10 +1233,7 @@ test("+ with only one Bot still opens the menu with it, and the Bot picked there
     const view = renderChannelNew(
       queryClientWithEdition([GENERAL_ASSISTANT], "team"),
     );
-    await expectPickerOpenAndFocused(view);
-    expect(
-      view.queryByRole("button", { hidden: true, name: /^移除 / }),
-    ).toBeNull();
+    await openPicker(view);
 
     fireEvent.click(
       await view.findByRole("option", {
@@ -1236,7 +1286,7 @@ test("the To: picker leaves out preset originals, summoned or not: a person talk
       }),
     ]),
   );
-  await expectPickerOpenAndFocused(view);
+  await openPicker(view);
   expect(
     view
       .getAllByRole("option", { hidden: true })
@@ -1262,7 +1312,7 @@ test("a link naming a preset original does not make it the recipient", async () 
     ]),
     "/channel/new?agent=preset-doctor",
   );
-  await expectPickerOpenAndFocused(view);
+  await openPicker(view);
   expect(
     view.queryByRole("button", { hidden: true, name: "移除 Preset Doctor" }),
   ).toBeNull();
@@ -1288,7 +1338,7 @@ test("a link naming a preset original whose detail is cached does not make it th
     queryClient,
     "/channel/new?agent=preset-doctor",
   );
-  await expectPickerOpenAndFocused(view);
+  await openPicker(view);
   expect(
     view.queryByRole("button", { hidden: true, name: "移除 Preset Doctor" }),
   ).toBeNull();
@@ -1305,7 +1355,7 @@ test("a link naming a preset original the person hid does not make it the recipi
     queryClient,
     "/channel/new?agent=preset-doctor",
   );
-  await expectPickerOpenAndFocused(view);
+  await openPicker(view);
   expect(
     view.queryByRole("button", { hidden: true, name: "移除 Preset Doctor" }),
   ).toBeNull();

@@ -205,6 +205,37 @@ describe("each task picks its own machine", () => {
     expect((await selector.forTask("bot-1", "run-1")).deviceId).toBe("desktop");
   });
 
+  test("the machine its person picks on a card is the one the task goes on with", async () => {
+    const devices = [
+      { deviceId: "laptop", online: true },
+      { deviceId: "desktop", online: true },
+    ];
+    const selector = selectorFor(devices, () => true);
+    const other = (id: string) => (id === "laptop" ? "desktop" : "laptop");
+
+    // A turn under way, and the next one of the same Bot that names no task.
+    const first = await selector.forTask("bot-1", "run-a");
+    const picked = other(first.deviceId);
+    selector.use("bot-1", { tenantId: TENANT, deviceId: picked });
+    expect((await selector.forTask("bot-1", "run-a")).deviceId).toBe(picked);
+    expect((await selector.forBot("bot-1")).deviceId).toBe(picked);
+
+    // Another Bot's task stays where it is.
+    const second = await selector.forTask("bot-2", "run-b");
+    selector.use("bot-1", { tenantId: TENANT, deviceId: second.deviceId });
+    selector.use("bot-1", {
+      tenantId: TENANT,
+      deviceId: other(second.deviceId),
+    });
+    expect((await selector.forTask("bot-2", "run-b")).deviceId).toBe(
+      second.deviceId,
+    );
+
+    // Asked before any task: the first one goes there too.
+    selector.use("bot-3", { tenantId: TENANT, deviceId: "desktop" });
+    expect((await selector.forBot("bot-3")).deviceId).toBe("desktop");
+  });
+
   test("peek answers what forBot would, and picks nothing", async () => {
     const devices = [
       { deviceId: "laptop", online: true },
@@ -227,7 +258,7 @@ describe("each task picks its own machine", () => {
   test("a tenant with no paired machine is refused, and a Bot with no tenant too", async () => {
     const selector = selectorFor([], () => false);
     await expect(selector.forTask("bot-1", "run-1")).rejects.toThrow(
-      "no paired machine",
+      "还没有连接电脑",
     );
     await expect(selector.forBot("stray")).rejects.toThrow(
       "does not belong to a tenant",
@@ -296,79 +327,42 @@ describe("a machine that is away", () => {
 });
 
 describe("cloud mode: one machine per person, whichever coworker is asked", () => {
-  const machine = (
-    deviceId: string,
-    pairedDay: number,
-    online = true,
-  ): PersonDevice => ({
-    deviceId,
-    online,
-    pairedAt: new Date(Date.UTC(2026, 11, pairedDay)),
-  });
-  function person(devices: () => PersonDevice[], connected: Set<string>) {
+  function person(devices: () => PersonDevice[]) {
     return createPersonDeviceSelector({
       ownerOf: async (botId) => (botId.startsWith("bot-") ? TENANT : null),
       devicesOf: async (tenantId) => (tenantId === TENANT ? devices() : []),
-      isReachable: ({ deviceId }) => connected.has(deviceId),
     });
   }
 
-  test("two connected machines: the one paired last, for every coworker, whatever heartbeat came last", async () => {
-    let devices = [machine("desktop", 1), machine("laptop", 9)];
-    const connected = new Set(["laptop", "desktop"]);
-    const selector = person(() => devices, connected);
-    expect(selector.among(TENANT, devices)?.deviceId).toBe("laptop");
-    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
+  test("the one the person's coworkers use, for every coworker, in whatever order the machines are listed", async () => {
+    let devices = [
+      { deviceId: "desktop", inUse: false },
+      { deviceId: "laptop", inUse: true },
+    ];
+    const selector = person(() => devices);
+    for (const botId of ["bot-1", "bot-2"])
+      expect(await selector.forBot(botId)).toEqual({
+        tenantId: TENANT,
+        deviceId: "laptop",
+      });
     // The store lists the most recently heard from first, so its order changes all the time.
     devices = devices.toReversed();
-    expect((await selector.forBot("bot-2")).deviceId).toBe("laptop");
-    expect(selector.among(TENANT, devices)?.deviceId).toBe("laptop");
-    // Nothing is remembered: a server that just started says the same.
-    expect(
-      (await person(() => devices, connected).forBot("bot-1")).deviceId,
-    ).toBe("laptop");
-  });
-
-  test("the machine in use is kept through a short drop and while another wakes up, then gives way", async () => {
-    let devices = [machine("desktop", 1), machine("laptop", 9, false)];
-    const connected = new Set(["desktop"]);
-    const selector = person(() => devices, connected);
-    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
-    // The laptop, paired later, is opened while a coworker works on the desktop computer.
-    devices = [machine("laptop", 9), machine("desktop", 1)];
-    connected.add("laptop");
-    expect((await selector.forBot("bot-2")).deviceId).toBe("desktop");
-    // The desktop's socket drops for a moment: still the desktop.
-    connected.delete("desktop");
-    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
-    expect(selector.among(TENANT, devices)?.deviceId).toBe("desktop");
-    // Not heard from any more: the laptop, and it stays so once the desktop is back.
-    devices = [machine("laptop", 9), machine("desktop", 1, false)];
-    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
-    devices = [machine("desktop", 1), machine("laptop", 9)];
-    connected.add("desktop");
     expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
   });
 
-  test("a connected machine comes before one only heard from; all away names the one heard from last", async () => {
-    let devices = [machine("laptop", 9), machine("desktop", 1)];
-    const connected = new Set(["desktop"]);
-    const selector = person(() => devices, connected);
-    expect(selector.among(TENANT, devices)?.deviceId).toBe("desktop");
-    connected.clear();
-    // Neither connected: an answer, but not one that is kept once a machine connects.
-    expect((await selector.forBot("bot-1")).deviceId).toBe("laptop");
-    connected.add("desktop");
-    expect((await selector.forBot("bot-1")).deviceId).toBe("desktop");
-    connected.clear();
-    devices = [machine("desktop", 1, false), machine("laptop", 9, false)];
-    expect(selector.among(TENANT, devices)?.deviceId).toBe("desktop");
+  test("several and none of them said: refused with what to do, nothing is picked", async () => {
+    const selector = person(() => [
+      { deviceId: "desktop", inUse: false },
+      { deviceId: "laptop", inUse: false },
+    ]);
+    await expect(selector.forBot("bot-1")).rejects.toThrow(
+      "还没有选员工用哪一台",
+    );
   });
 
   test("no machine, or a Bot of nobody's, is a refusal", async () => {
-    const selector = person(() => [], new Set());
-    expect(selector.among(TENANT, [])).toBeNull();
-    await expect(selector.forBot("bot-1")).rejects.toThrow("no paired machine");
+    const selector = person(() => []);
+    await expect(selector.forBot("bot-1")).rejects.toThrow("还没有连接电脑");
     await expect(selector.forBot("shipped")).rejects.toThrow(
       "does not belong to a tenant",
     );

@@ -35,6 +35,7 @@ import {
 } from "../platform/store";
 import { endWikiAtCut } from "../project-wiki/account-cut";
 import { isAccessRevoked } from "../tenant/access";
+import { actAs } from "../tenant/act-as";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import {
   type AccountClient,
@@ -44,7 +45,6 @@ import {
 } from "./client";
 import { voidCodes } from "./codes";
 import { accountEmail, asAccountProvisioner, isAccountEmail } from "./identity";
-import { actAs } from "./link";
 import { endRunsAtCut, hasLiveWork, ownAlsoEnds } from "./sign-in";
 
 /**

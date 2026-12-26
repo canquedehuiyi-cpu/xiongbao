@@ -1596,17 +1596,15 @@ async function bindUnfinished(person: Person, account: Account) {
     atAigc = account;
     const page = await signedInPage(chrome, person);
     await page.goto(`${SITE}/settings#xiongbao-account`);
-    const wayOut = page.getByRole("button", { name: "跳过引导，去绑定" });
-    await wayOut.waitFor();
-    same("打开设置，被引导页拦下", new URL(page.url()).pathname, "/onboarding");
-    await page.screenshot({ path: join(evidence, "onboarding.png") });
-    await wayOut.click();
-    await page.getByRole("button", { name: "绑定", exact: true }).click();
+    const toBind = page.getByRole("button", { name: "绑定", exact: true });
+    await toBind.waitFor();
     same(
-      "点「跳过引导，去绑定」，到了设置里的绑定",
+      "引导没做完，名字早就有：打开设置不拦，直接到绑定",
       new URL(page.url()).pathname,
       "/settings",
     );
+    await page.screenshot({ path: join(evidence, "to-bind.png") });
+    await toBind.click();
     await page.getByLabel("这个账户现在的密码").fill(password);
     await page.getByRole("button", { name: "去登录熊宝账号" }).click();
     await page.getByRole("button", { name: "确认绑定" }).click();
