@@ -49,6 +49,7 @@ import {
 import { liftBan as restoreAccess } from "../src/tenant/bans";
 import { runAsTenant } from "../src/tenant/context";
 import { VOIDED_REASON } from "../src/tenant/voided";
+import { workingFrom } from "../src/tenant/working-since";
 import type { WorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -651,4 +652,66 @@ test("a banned person's answer in a chat app decides nothing, and the request is
   const again = await askFirst();
   await approve(again);
   expect((await approvalOf(again)).status).toBe("approved");
+});
+
+/*
+ * 「总是允许」是给以后的活的：它不替停用以前的旧活、旧审批放行，只对恢复以后重新交代的有效。
+ */
+test("a standing 'always allow' passes what is asked for after the return, never what is left from before it", async () => {
+  await seed();
+  await liftBan();
+  const asks = () => ({
+    actorId: tenant,
+    botId: `bot-${suite}`,
+    toolRef: "calendar/create_event",
+    effect: "write" as const,
+    scope: "Calendar",
+    args: { title: "Room" },
+  });
+  const gate = () => runAsTenant(tenant, () => approvals.gate(asks()));
+  await runAsTenant(tenant, () =>
+    approvals.setPreferences(tenant, { enabled: true }),
+  );
+  await expect(gate()).rejects.toThrow();
+  // The rule is what lets it through.
+  const alwaysAllow = () =>
+    runAsTenant(tenant, () =>
+      approvals.createRule(tenant, {
+        behaviour: "allow",
+        botId: "*",
+        toolRef: "calendar/create_event",
+        effect: "*",
+        scope: "*",
+      }),
+    );
+  await alwaysAllow();
+  const before = Date.now();
+  await workingFrom(tenant, before, gate);
+
+  const waiting = await askFirst();
+  const allowed = await askFirst();
+  await approve(allowed);
+  await ban();
+  await expect(gate()).rejects.toBeInstanceOf(ApprovalRefusedError);
+  await restoreAccess(database, tenant, "here");
+
+  // Saving the rule again answers what still waits for an answer, and none of these does.
+  await alwaysAllow();
+  // A turn from before that is still going when they are back.
+  await expect(workingFrom(tenant, before, gate)).rejects.toBeInstanceOf(
+    ApprovalRefusedError,
+  );
+  for (const id of [waiting, allowed]) {
+    await expect(approve(id)).rejects.toBeInstanceOf(ApprovalRefusedError);
+    await resumeLoopTakes(id);
+    expect(carriedOut).not.toContain(id);
+    expect(continued).not.toContain(id);
+    expect(await approvalOf(id)).toMatchObject({
+      status: "completed",
+      result: { error: VOIDED_REASON },
+    });
+  }
+
+  await Bun.sleep(2);
+  await workingFrom(tenant, Date.now(), gate);
 });
