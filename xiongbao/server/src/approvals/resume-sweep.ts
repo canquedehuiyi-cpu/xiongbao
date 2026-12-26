@@ -23,6 +23,7 @@ import {
   approvalRequests,
   groupBotThreads,
   intelligenceChannelMappings,
+  responsibilities,
   responsibilityRuns,
   routineRuns,
   workItems,
@@ -30,6 +31,7 @@ import {
 import type { DeliveryScope } from "../delivery/types";
 import { CALLED_OFF_REASONS, runCalledOff } from "../pipeline/parked";
 import { APPROVAL_RESUME_GATED_REASON } from "../recovery/abandoned-work";
+import { endAnsweredRun } from "../responsibilities/account-cut";
 import type { ResponsibilityStore } from "../responsibilities/types";
 import type { TaskProjector } from "../tasks/projector";
 import {
@@ -66,6 +68,7 @@ import {
   type ActionBecame,
   actionBecame,
   takenBackSince,
+  turnTakenBack,
 } from "./action-became";
 import { arrangedWithOwn } from "./arranged-by";
 import { claimInLine, linesOf, putInLine } from "./lines";
@@ -228,7 +231,7 @@ export function createApprovalResumeTick(deps: {
    * (`reopenStoppedApproval`). Answers whether it did: one already carried out does not.
    */
   reopen?: (approval: { id: string; ownerUserId: string }) => Promise<boolean>;
-  /** The board, whose card of work that was called off is closed here: no turn is there to. */
+  /** The board, whose card of work that was called off, or of a goal's run that does not go on, is closed here. */
   board?: Pick<TaskProjector, "finished">;
   /** An automation firing that stopped for this approval (D06), settled once the turn continued. */
   automations?: {
@@ -513,8 +516,15 @@ export function createApprovalResumeTick(deps: {
                   : undefined,
               );
               const [waitingRun] = await database
-                .select({ id: responsibilityRuns.id })
+                .select({
+                  id: responsibilityRuns.id,
+                  goal: responsibilities.status,
+                })
                 .from(responsibilityRuns)
+                .innerJoin(
+                  responsibilities,
+                  eq(responsibilities.id, responsibilityRuns.responsibilityId),
+                )
                 .where(
                   and(
                     eq(responsibilityRuns.status, "waiting"),
@@ -522,6 +532,30 @@ export function createApprovalResumeTick(deps: {
                   ),
                 )
                 .limit(1);
+              if (waitingRun && waitingRun.goal !== "active") {
+                // A goal that is not on takes no answer: its run would wait for it for ever.
+                if (await accessLost(database, input.ownerUserId)) {
+                  await endVoid(
+                    request.action,
+                    actionBecame({ ...request, result }),
+                  );
+                  return;
+                }
+                const reason = turnTakenBack({ ...request, result }, "over");
+                await tellStopped(request.action, reason, "off");
+                await endAnsweredRun(database, waitingRun.id, reason);
+                await deps.board
+                  ?.finished({
+                    tenantId: input.ownerUserId,
+                    runRef: waitingRun.id,
+                    stopped: true,
+                    keepFailed: true,
+                  })
+                  .catch((error) =>
+                    console.error("task projection failed", error),
+                  );
+                return;
+              }
               if (waitingRun) {
                 await responsibilityStore.resumeWaiting(
                   input.ownerUserId,

@@ -27,6 +27,7 @@ import { createDatabase } from "../src/db/client";
 import {
   agents,
   approvalRequests,
+  responsibilityRuns,
   tasks,
   threadRuns,
   threads,
@@ -38,6 +39,7 @@ import {
   type DispatchTarget,
 } from "../src/devices/channel";
 import { createDeviceQueue, giveUpWaiting } from "../src/devices/queue";
+import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createDelivery } from "../src/tasks/delivery";
 import { runAsTenant } from "../src/tenant/context";
 import { writeTakenBack } from "../src/threads/called-off";
@@ -171,7 +173,10 @@ async function world(name: string) {
     } as Parameters<typeof createHeadlessComputerTools>[0]);
 
   /** The employee wants to run the command, is asked about it, and the person says yes. */
-  const approved = async (asker: AuditInitiator = PERSON_INITIATOR) => {
+  const approved = async (
+    asker: AuditInitiator = PERSON_INITIATOR,
+    decision: "allow_once" | "deny" = "allow_once",
+  ) => {
     const toolCallId = randomUUID();
     const args = { command: COMMAND };
     const context: ApprovalContinuation = {
@@ -222,7 +227,7 @@ async function world(name: string) {
     );
     if (!id) throw new Error("no approval");
     decided.push(id);
-    await as(() => approvals.decide(tenant, id, "allow_once", "web"));
+    await as(() => approvals.decide(tenant, id, decision, "web"));
     return id;
   };
   const said: string[] = [];
@@ -242,6 +247,9 @@ async function world(name: string) {
     refusalMarker: "REFUSED",
     personInitiator: PERSON_INITIATOR,
   } as unknown as Parameters<typeof createApprovedActionExecutor>[0]);
+  const goals = createResponsibilityStore(database, {
+    resolveTarget: async () => ({ threadId }),
+  });
   /** Its turn comes in the server's queue. */
   const turnComes = async (approvalId: string) => {
     let left = true;
@@ -269,7 +277,7 @@ async function world(name: string) {
         approvalService: approvals,
         executeApprovedAction: execute,
         database,
-        responsibilityStore: {},
+        responsibilityStore: goals,
         groupConversations: {
           continueWaiting: (_id: string, run: () => Promise<unknown>) => run(),
         },
@@ -335,6 +343,9 @@ async function world(name: string) {
       ).toMatchObject({ ok: true }),
   };
   return {
+    botId,
+    threadId,
+    goals,
     target,
     approved,
     turnComes,
@@ -420,6 +431,77 @@ test("taken back before they approved it: what they approved afterwards is carri
   await here.turnComes(id);
   expect(here.ran).toEqual([COMMAND]);
 });
+
+for (const [how, decision] of [
+  ["paused before they approved", "allow_once"],
+  ["completed since", "allow_once"],
+  ["paused before they said no", "deny"],
+] as const)
+  test(`a goal ${how}: what became of the step is said, and its run does not wait for ever`, async () => {
+    const here = await world(`goal-${how.replaceAll(" ", "-")}`);
+    const { target, goals } = here;
+    const { goalId, runId } = await runAsTenant(target.tenantId, async () => {
+      const goal = await goals.create(target.tenantId, {
+        agentId: here.botId,
+        channelId: here.threadId,
+        title: "每周报表",
+        instruction: "把报表发出去",
+        successCriteria: "发出去了",
+        trial: false,
+      });
+      const { runIds: [run = ""] = [] } = await goals.ingestEvent({
+        ownerUserId: target.tenantId,
+        responsibilityId: goal.id,
+        source: "manual",
+        externalId: randomUUID(),
+        type: "requested",
+        payload: {},
+      });
+      // Not to be begun by whoever sweeps this queue next.
+      await database.delete(workItems).where(eq(workItems.key, run));
+      return { goalId: goal.id, runId: run };
+    });
+    const off = () =>
+      runAsTenant(target.tenantId, () =>
+        goals.transition(
+          target.tenantId,
+          goalId,
+          how === "completed since" ? "completed" : "paused",
+        ),
+      );
+    here.comesOnline();
+    if (how !== "completed since") await off();
+    await settle(5);
+    const id = await here.approved(
+      { kind: "responsibility", id: goalId },
+      decision,
+    );
+    await runAsTenant(target.tenantId, () =>
+      database
+        .update(responsibilityRuns)
+        .set({
+          status: "waiting",
+          waiting: { kind: "approval", approvalId: id } as never,
+        })
+        .where(eq(responsibilityRuns.id, runId)),
+    );
+    if (how === "completed since") await off();
+    await here.turnComes(id);
+    expect(here.ran).toEqual(decision === "deny" ? [] : [COMMAND]);
+    expect(here.continued).toEqual([]);
+    const said =
+      decision === "deny"
+        ? "还没轮到接着做，这个长期目标已经停下或结束了，所以没有接着做。还要做的话，再发一条消息说一声就行。"
+        : "这一步已经执行了，这个长期目标已经停下或结束了，所以没有接着做后面的。";
+    expect(here.said).toEqual([said]);
+    const [run] = await runAsTenant(target.tenantId, () =>
+      database
+        .select()
+        .from(responsibilityRuns)
+        .where(eq(responsibilityRuns.id, runId)),
+    );
+    expect(run).toMatchObject({ status: "skipped", error: said });
+  });
 
 for (const how of WAYS)
   test(`approved, then ${how} before its turn came: not carried out, on a computer that is there or one that comes back`, async () => {

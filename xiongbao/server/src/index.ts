@@ -4758,7 +4758,7 @@ await startupLifecycle.run(async (startup) => {
     const computerWaitSweep = createComputerWaitSweep({
       store: computerWaitStore,
       gateway: computerGateway,
-      resume: (wait, content, handedBackAt) =>
+      resume: (wait, content, handedBackAt, answeredAt) =>
         resumeWait({
           key: "waitId",
           id: wait.id,
@@ -4767,6 +4767,7 @@ await startupLifecycle.run(async (startup) => {
           continuation: wait.continuation as Record<string, unknown>,
           content,
           ...(handedBackAt ? { cameBackAt: handedBackAt } : {}),
+          answeredAt,
           messageId: (snapshot) =>
             `computer-wait-result:${wait.id}:${snapshot.toolCallId}`,
         }),

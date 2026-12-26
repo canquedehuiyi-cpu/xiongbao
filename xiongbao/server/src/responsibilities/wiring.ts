@@ -3,6 +3,7 @@ import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import type { ComponentCatalog } from "@xiongbao/toolkit/ports";
 import { isExternalEmployee } from "../agents/acp/external";
 import { canUseComputer } from "../agents/computer-access";
+import { BOT_PAUSED_REASON, whyNotRun } from "../agents/lifecycle";
 import type { AgentProfileStore } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
 import { toolParameters } from "../agents/tool-parameters";
@@ -138,7 +139,7 @@ export function createServerResponsibilityEngine(deps: {
         ),
       takenBack: async ({ responsibilityId, continuation, off, ...run }) => {
         if (!continuation) return undefined;
-        const since = continuation.resumed?.at ?? continuation.answeredAt;
+        const since = continuation.answeredAt ?? continuation.resumed?.at;
         return runAsTenant(run.ownerUserId, async () => {
           const why =
             // After an approval too: the step it was for is carried out already, and only the turn is left.
@@ -158,7 +159,11 @@ export function createServerResponsibilityEngine(deps: {
                 since,
                 "answered",
               ))) ||
-            (off && "over");
+            (off && "over") ||
+            // Paused before they answered: it does not begin, and what was done of it is not left unsaid.
+            ((await whyNotRun(run.ownerUserId, run.agentId)) ===
+              BOT_PAUSED_REASON &&
+              "resting");
           return why
             ? goalTakenBackReason(database, continuation, why)
             : undefined;

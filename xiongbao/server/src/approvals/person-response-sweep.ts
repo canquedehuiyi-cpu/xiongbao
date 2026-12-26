@@ -39,6 +39,10 @@ const clip = (text: string, limit: number) => {
   return whole.length > limit ? `${whole.slice(0, limit).join("")}…` : text;
 };
 
+/** Nothing of it ran: the answer waits, as for a conversation in use, and it is no failed try. */
+const notYet = (reason: string) =>
+  Object.assign(new Error(reason), { name: "ThreadBusyError" });
+
 /**
  * One pass of the person-response loop: claim a person's answer to a Bot's question, check the
  * question still belongs where it was asked, resume the turn that asked it, and post the reply
@@ -154,21 +158,26 @@ export function createPersonResponseTick(deps: {
       agentId: questionConversationBot(question),
       threadId: question.threadId,
     };
-    // This is the answer's only try: not lost to a dropped connection.
-    const taken = await surelyWritten(() =>
-      calledOff(
-        deps.database,
-        tenantId,
-        {
-          ...scope,
-          runId: questionCardRef(question),
-          by: arrangementOf(question.initiator),
-        },
-        answeredAt,
-        "answered",
-      ),
-    );
-    const waits = await askingRun(deps.database, question);
+    // The answer's only try is not lost to a database that does not answer: nothing began, it is asked later.
+    const [taken, waits] = await surelyWritten(
+      async () =>
+        [
+          await calledOff(
+            deps.database,
+            tenantId,
+            {
+              ...scope,
+              runId: questionCardRef(question),
+              by: arrangementOf(question.initiator),
+            },
+            answeredAt,
+            "answered",
+          ),
+          await askingRun(deps.database, question),
+        ] as const,
+    ).catch((error: unknown) => {
+      throw notYet(error instanceof Error ? error.message : String(error));
+    });
     // A goal that is not on takes no answer, and its run would wait for it for ever. Or ended here already,
     // and not told of yet.
     const over =
@@ -190,10 +199,11 @@ export function createPersonResponseTick(deps: {
     await close({ runRef: questionCardRef(question), onlyUnsettled: true });
     // The half before the question handed its card in, and the work is not done.
     if (goalRun) await close({ runRef: goalRun, keepFailed: true });
-    const line = {
+    // In full where they can read it again: nothing else shows what they wrote.
+    const line = (limit = Number.POSITIVE_INFINITY) => ({
       id: `${answerId}:off`,
-      text: `${reason}\n\n问题：${clip(question.question, 500)}\n\n你的回答：${clip(response, 2000)}`,
-    };
+      text: `${reason}\n\n问题：${clip(question.question, 500)}\n\n你的回答：${clip(response, limit)}`,
+    });
     // A line that cannot be said does not keep the answer open.
     const untold = (error: unknown) =>
       console.error(
@@ -202,13 +212,10 @@ export function createPersonResponseTick(deps: {
           error: error instanceof Error ? error.message : String(error),
         }),
       );
-    if (
-      (await deps.say?.({ tenantId, ...scope, ...line }).catch(untold)) ===
-      false
-    )
-      throw Object.assign(new Error("The conversation is mid-run."), {
-        name: "ThreadBusyError",
-      });
+    const said = await surelyWritten(async () =>
+      deps.say?.({ tenantId, ...scope, ...line() }),
+    ).catch(untold);
+    if (said === false) throw notYet("The conversation is mid-run.");
     // Answered in WeChat or on the phone: they read there what became of it.
     const tellThere = async () => {
       const source = await sourceForCoordinationRun({
@@ -219,7 +226,7 @@ export function createPersonResponseTick(deps: {
       if (source)
         await deps.notify(
           { ownerUserId: tenantId, channelId: source.channelId, ...scope },
-          { ...line, kind: "reply" },
+          { ...line(2000), kind: "reply" },
         );
     };
     await tellThere().catch(untold);

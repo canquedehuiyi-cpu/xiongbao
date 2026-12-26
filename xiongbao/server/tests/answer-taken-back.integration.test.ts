@@ -23,6 +23,7 @@ import {
 import { giveUpWaiting } from "../src/devices/queue";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createDelivery } from "../src/tasks/delivery";
+import { appendTaskEvent } from "../src/tasks/events";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import { writeTakenBack } from "../src/threads/called-off";
@@ -49,8 +50,11 @@ let busy = false;
 let ran: string[] = [];
 let said: { id: string; text: string }[] = [];
 let told: string[] = [];
+/** How often a line cannot be written into the conversation. */
+let unsaid = 0;
 beforeEach(() => {
   busy = false;
+  unsaid = 0;
   ran = [];
   said = [];
   told = [];
@@ -120,8 +124,9 @@ async function world(name: string, asking: Database = database) {
     });
     return {
       key,
+      runId,
       taskId,
-      answer: () => as(() => questions.respond(tenant, key, ANSWER)),
+      answer: (text = ANSWER) => as(() => questions.respond(tenant, key, text)),
       item: async () =>
         (
           await as(() =>
@@ -172,6 +177,7 @@ async function world(name: string, asking: Database = database) {
     board,
     say: async ({ tenantId, agentId, threadId: where, id, text }) => {
       if (busy) return false;
+      if (unsaid-- > 0) throw new Error("Connection closed");
       expect([tenantId, agentId, where]).toEqual([tenant, botId, threadId]);
       said.push({ id, text });
       return true;
@@ -295,6 +301,49 @@ for (const [way, why] of Object.entries(WAYS) as [keyof typeof WAYS, string][])
     if (way !== "handOver") expect(await asked.card()).not.toBe("running");
   });
 
+for (const way of ["cancel", "handOver"] as const)
+  test(`asked in a later round of a followed card, and then ${way}: the turn does not begin either`, async () => {
+    const here = await world(`round-${way.toLowerCase()}`);
+    const asked = await here.asks(ROUTINE);
+    // The card is known by the round that took it on; the one that asked is in its history.
+    await here.as(async () => {
+      const [card] = await database
+        .update(tasks)
+        .set({ tracked: true, runRef: randomUUID() })
+        .where(eq(tasks.id, asked.taskId))
+        .returning({ id: tasks.id });
+      expect(card).toBeDefined();
+      await appendTaskEvent(database, {
+        tenantId: here.tenant,
+        taskId: asked.taskId,
+        kind: "progress",
+        actor: `agent:${here.botId}`,
+        detail: { runId: asked.runId },
+      } as Parameters<typeof appendTaskEvent>[1]);
+    });
+    await asked.answer();
+    await here.back[way](asked.taskId);
+    await here.turnComes();
+    expect(ran).toEqual([]);
+    expect(said).toHaveLength(1);
+    expect(said[0]?.text).toContain(WAYS[way]);
+  });
+
+test("taken back, a long answer is in the conversation in full, also where it could not be written at once", async () => {
+  const here = await world("long");
+  const asked = await here.asks(ROUTINE);
+  const long = "发给财务。".repeat(1_000);
+  await asked.answer(long);
+  await here.back.stop();
+  unsaid = 2;
+  await here.turnComes();
+  expect(said).toHaveLength(1);
+  expect(said[0]?.text).toEndWith(long);
+  // On the phone and in WeChat they see that it was taken back, not all they had written.
+  expect(told).toHaveLength(1);
+  expect(told[0]?.length).toBeLessThan(2_200);
+});
+
 for (const way of ["later", "otherComputer"] as const)
   test(`${way === "later" ? "「暂不」" : "another computer"} chosen after the answer is about the computer: the turn goes on`, async () => {
     const here = await world(way);
@@ -400,7 +449,7 @@ test("a goal's question answered, and then stopped, or the goal paused: its run 
     ["stop", "你就按了停止"],
     ["goalOff", "这个长期目标就暂停或删除了"],
     ["goalOffAndOn", "这个长期目标就暂停或删除了"],
-    ["goalDone", "这个长期目标就停下或结束了"],
+    ["goalDone", "这个长期目标已经停下或结束了"],
   ] as const) {
     said = [];
     const here = await world(`goal-${way.toLowerCase()}`);
@@ -520,3 +569,26 @@ test("whether it was taken back cannot be asked: nothing begins, and it is asked
   expect(ran).toEqual([]);
   expect(said).toHaveLength(1);
 });
+
+test("nor for as long as one look lasts: the answer is not used up, and goes on later", async () => {
+  let down = true;
+  const here = await world(
+    "down",
+    new Proxy(database, {
+      get: (whole, name: keyof Database) =>
+        name === "execute" && down
+          ? () => Promise.reject(new Error("Connection closed"))
+          : whole[name],
+    }),
+  );
+  const asked = await here.asks(ROUTINE);
+  await asked.answer();
+  await here.turnComes();
+  expect(ran).toEqual([]);
+  expect(await asked.item()).toMatchObject({ finishedAt: null, attempts: 0 });
+  expect(await asked.card()).toBe("running");
+  down = false;
+  await here.turnComes();
+  expect(ran).toHaveLength(1);
+  expect((await asked.item())?.finishedAt).toBeInstanceOf(Date);
+}, 15_000);

@@ -169,7 +169,7 @@ function fakeDatabase(conversation: boolean, goalRun?: string) {
           table === intelligenceChannelMappings && conversation
             ? [{ channelId: "channel-1" }]
             : table === responsibilityRuns && goalRun
-              ? [{ id: goalRun }]
+              ? [{ id: goalRun, goal: "active" }]
               : [],
         ),
     }),

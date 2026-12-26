@@ -28,8 +28,10 @@ export const CALLED_OFF = {
   ended: "这件活就取消或换人接手了",
   run: "这次流程就被中止了",
   goal: "这个长期目标就暂停或删除了",
-  /** Whoever ended it, the person or the server: nothing says when. */
-  over: "这个长期目标就停下或结束了",
+  /** Whoever ended it, the person or the server: nothing says when, and it may have been before they answered. */
+  over: "这个长期目标已经停下或结束了",
+  /** Paused before they answered, and still. */
+  resting: "这位员工还暂停着",
   routine: "这个例行任务就停用或删除了",
   automation: "这个自动任务就停用或删除了",
   gone: "这段对话或这位员工就被删除了",
@@ -38,9 +40,16 @@ export const CALLED_OFF = {
 } as const;
 export type CalledOff = keyof typeof CALLED_OFF;
 
-/** What is said of a turn that was to go on once its person had answered, and does not begin. */
+/**
+ * What is said of a turn that was to go on once its person had answered, and does not begin. An aborted run
+ * and a deleted conversation do not say when, either.
+ */
 export const notGoneOn = (why: CalledOff) =>
-  `还没轮到接着做，${CALLED_OFF[why]}，所以没有接着做。还要做的话，再发一条消息说一声就行。`;
+  `还没轮到接着做，${
+    why === "run" || why === "gone"
+      ? CALLED_OFF[why].replace("就", "已经")
+      : CALLED_OFF[why]
+  }，所以没有接着做。还要做的话，再发一条消息说一声就行。`;
 
 /** A piece of work, as whoever is about to carry it on knows it. */
 export type Work = {
@@ -315,7 +324,8 @@ export async function calledOff(
   );
   /*
    * A cancelled task, and one somebody else has now. What waits goes with every task of the conversation:
-   * which of them it was for is not known. A step under way goes with its own only, and so does an answer.
+   * which of them it was for is not known. A step under way goes with its own only, and so does an answer:
+   * the one its turn was a round of, which may be a later round than the one that took it on.
    */
   const run = runId ?? "";
   when(
@@ -324,7 +334,9 @@ export async function calledOff(
       ? sql`exists (select 1 from ${taskEvents} event
           left join ${tasks} task on task.tenant_id = event.tenant_id and task.id = event.task_id
           where event.tenant_id = ${tenantId} and event.created_at >= ${moment(since)}
-            and (task.run_ref = ${run} or event.detail->>'runId' = ${run})
+            and (task.run_ref = ${run} or event.detail->>'runId' = ${run}
+              or exists (select 1 from ${taskEvents} round where round.tenant_id = event.tenant_id
+                and round.task_id = event.task_id and round.detail->>'runId' = ${run}))
             and (event.kind in ('cancelled', 'reassigned')
               or (event.kind = 'run_failed' and event.detail->>'reason' = 'reassigned')))`
       : about === "running"

@@ -52,7 +52,12 @@ import {
   withWorkSignIn as withSignInOf,
 } from "../tenant/sign-in-frame";
 import { workingFrom } from "../tenant/working-since";
-import { type CalledOff, calledOff } from "../threads/called-off";
+import {
+  arrangementOf,
+  type CalledOff,
+  calledOff,
+  notGoneOn,
+} from "../threads/called-off";
 import { conversationBusy, NeverBeganError } from "../threads/one-at-a-time";
 import { carriedOn, carryingOn } from "../threads/stopped-runs";
 import {
@@ -147,6 +152,7 @@ export function createWaitResumer(deps: {
       threadId: string;
       signedInWith: string | null;
       accountPausedAt: Date | null;
+      goal: string;
     },
   ) => {
     const { ownerUserId } = answer;
@@ -161,7 +167,10 @@ export function createWaitResumer(deps: {
       run.status !== "waiting" ||
       run.accountPausedAt !== null ||
       (run.signedInWith !== "own" && (await stoppedInQueue(ownerUserId)));
-    if (!cut)
+    // A goal that is not on takes no answer: its run would wait for it for ever.
+    const over = !cut && run.goal !== "active";
+    const reason = over ? notGoneOn("over") : QUEUED_CUT_REASON;
+    if (!cut && !over)
       return deps.resumeResponsibility(
         ownerUserId,
         run.id,
@@ -169,7 +178,7 @@ export function createWaitResumer(deps: {
         resumed,
         answer.answeredAt,
       );
-    if (!(await endAnsweredRun(deps.database, run.id))) return;
+    if (!(await endAnsweredRun(deps.database, run.id, reason))) return;
     await deps.board?.finished({
       tenantId: ownerUserId,
       runRef: run.id,
@@ -186,8 +195,8 @@ export function createWaitResumer(deps: {
         ownerUserId,
         channelId,
         botId: answer.botId,
-        text: QUEUED_CUT_REASON,
-        messageId: `goal-run-cut:${run.id}`,
+        text: reason,
+        messageId: `goal-run-${over ? "off" : "cut"}:${run.id}`,
       });
   };
   const resume = async (answer: WaitAnswer) => {
@@ -198,6 +207,7 @@ export function createWaitResumer(deps: {
         threadId: responsibilities.threadId,
         signedInWith: responsibilities.signedInWith,
         accountPausedAt: responsibilities.accountPausedAt,
+        goal: responsibilities.status,
       })
       .from(responsibilityRuns)
       .innerJoin(
@@ -311,8 +321,30 @@ export function createWaitResumer(deps: {
     // Over and not done, with nobody left to hear of it: said in the conversation.
     let gaveUp: string | undefined;
     let halfWay = false;
+    // After a takeover or a secret; a sign-in's turn was asked about before it got here (`carry-on.ts`).
+    // Their whole account disabled since comes first: what waited is void then.
+    const takenBack =
+      answer.key === "waitId" &&
+      answer.answeredAt &&
+      !(await workVoided(answer.ownerUserId))
+        ? await calledOff(
+            deps.database,
+            answer.ownerUserId,
+            {
+              agentId: answer.botId,
+              threadId: snapshot.threadId,
+              runId: runRef,
+              by: arrangementOf(snapshot.initiator),
+            },
+            answer.answeredAt,
+            "answered",
+          )
+        : undefined;
     try {
-      outcome = await inAccount();
+      if (takenBack) {
+        neverStarted = true;
+        gaveUp = notGoneOn(takenBack);
+      } else outcome = await inAccount();
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) stoppedAgain = error;
       // Void: what waited is closed as that, and not told as a cut or a failure.
@@ -394,7 +426,8 @@ export function createWaitResumer(deps: {
             : NOT_COMING_BACK,
       });
     // The group kept its row for a turn that found its conversation in use and was to come again.
-    if (neverStarted && cut) await deps.endGroupWait?.(answer.id);
+    if (neverStarted && (cut || takenBack))
+      await deps.endGroupWait?.(answer.id);
     if (neverStarted || outcome.stopped)
       for (const card of [...settled.map(({ id }) => id), runRef])
         await deps.board?.finished({

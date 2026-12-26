@@ -1,9 +1,5 @@
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
-import {
-  type ActionBecame,
-  actionBecame,
-  takenBackSince,
-} from "../approvals/action-became";
+import { actionBecame, turnTakenBack } from "../approvals/action-became";
 import type { ApprovalRecord } from "../approvals/types";
 import type { EndedWait } from "../computer/account-cut";
 import type { Database } from "../db/client";
@@ -23,11 +19,11 @@ import {
 } from "../xiongbao-account/sign-in";
 import type { ResponsibilityContinuation } from "./types";
 
-/** 答完正要接着做的一轮，等的是不是一次批准，批准的动作后来做了没有。 */
-async function stepBecame(
+/** 答完正要接着做的一轮，等的是不是一次批准，是哪一次。 */
+async function stepOf(
   database: Pick<Database, "select">,
   { waiting: { approvalId } }: ResponsibilityContinuation,
-): Promise<ActionBecame | undefined> {
+): Promise<Parameters<typeof actionBecame>[0] | undefined> {
   if (typeof approvalId !== "string") return undefined;
   const [request] = await database
     .select({
@@ -40,12 +36,11 @@ async function stepBecame(
     .from(approvalRequests)
     .where(eq(approvalRequests.id, approvalId));
   return (
-    request &&
-    actionBecame({
+    request && {
       ...(request as Pick<ApprovalRecord, "action" | "decision" | "result">),
       // 交给这一轮接着做的时候，这次批准已经了结；动手做过没有，看它用掉的时间。
       status: request.consumedAt ? "consumed" : "approved",
-    })
+    }
   );
 }
 
@@ -58,8 +53,8 @@ export async function goalCutReason(
   continuation: ResponsibilityContinuation | null,
 ): Promise<string> {
   if (!continuation) return WORK_CUT_REASON;
-  const became = await stepBecame(database, continuation);
-  return became ? ACTION_CUT_REASONS[became] : QUEUED_CUT_REASON;
+  const step = await stepOf(database, continuation);
+  return step ? ACTION_CUT_REASONS[actionBecame(step)] : QUEUED_CUT_REASON;
 }
 
 /** 本人答完以后、还没轮到接着做，自己又收回的一轮长期目标，写什么原因：同样说清楚批准的动作做了没有。 */
@@ -68,8 +63,8 @@ export async function goalTakenBackReason(
   continuation: ResponsibilityContinuation,
   why: CalledOff,
 ): Promise<string> {
-  const became = await stepBecame(database, continuation);
-  return became ? takenBackSince(became, why) : notGoneOn(why);
+  const step = await stepOf(database, continuation);
+  return step ? turnTakenBack(step, why) : notGoneOn(why);
 }
 
 /**
