@@ -332,6 +332,7 @@ test("the desktop session ends when the runner's connection does", async () => {
       acked: () => undefined,
       handle: async () => true,
     } as never,
+    { mine: () => true, named: () => true, over: () => undefined },
   );
   const until = async (check: () => boolean) => {
     for (let i = 0; i < 200 && !check(); i++) await Bun.sleep(10);

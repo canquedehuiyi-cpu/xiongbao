@@ -203,6 +203,7 @@ test("eight concurrent devices admit one, retain every refused code, and allow r
         deviceId: `probe-${i}`,
         name: `Disposable ${i}`,
         platform: "linux",
+        keepsAccountsApart: true,
       }),
     ),
   );
@@ -228,6 +229,7 @@ test("eight concurrent devices admit one, retain every refused code, and allow r
         code: fresh.code,
         deviceId: `probe-${index}`,
         name: "Re-paired",
+        keepsAccountsApart: true,
       })
     ).status,
   ).toBe(201);

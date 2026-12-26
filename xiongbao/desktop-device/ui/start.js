@@ -4,6 +4,8 @@
  * `main.js` wires it to the page.
  */
 
+import { COMES_BACK } from "./pairing.js";
+
 /** @typedef {(command: string, args?: Record<string, unknown>) => Promise<unknown>} Invoke */
 
 /** The host a person reads, for an address the shell has already checked. */
@@ -56,7 +58,7 @@ export async function openServer(server, anyway, invoke) {
 /** What connecting allows, for how long, and where it is taken back. One line each. */
 const WINDOWS =
   "看你打开的窗口。要替你点击或输入时，每个任务都先请你当场允许，你一动鼠标就停。";
-const SHARED = "文件夹和本机应用，只有在这台电脑上添加过的才能用。";
+const SHARED = "文件夹和本机应用，只有在这台电脑上给这个账号添加过的才能用。";
 const WORKS_HERE =
   "在这台电脑上打开网页、运行命令、处理工作文件，危险的命令会先问你。";
 const MAY_WORK_HERE =
@@ -85,13 +87,14 @@ export function connectScope(employeesRunOn) {
   return [WINDOWS, SHARED, MAY_WORK_HERE];
 }
 
-/** What another account gets along with this computer: whoever added it, nothing here is taken off. */
-const COMES_ALONG =
-  "以前在这里添加过的文件夹和本机应用都还留着，会一起给这个账号用。";
+/** What another account does not get along with this computer (`runner/src/accounts.ts`). */
+const STAYS_BEHIND =
+  "别的账号在这里添加过的文件夹和本机应用不会给这个账号用，要用请重新添加。这台电脑上的文件不会删除。";
 const TITLE = "让员工使用这台电脑";
 const LEAD = "聊天不需要这一步，任务要用到这台电脑时再连接。";
 const CONNECT = "连接这台电脑";
 const RECONNECT = "重新连接这台电脑";
+const AGAIN = "再连接一次";
 
 /**
  * How this computer stands with the account on the screen, as the shell answers it
@@ -102,8 +105,11 @@ const RECONNECT = "重新连接这台电脑";
  *
  * @param {string | undefined} standing
  * @param {string} [state] the shell's state: a runner that was given up on comes back only when asked
+ * @param {{ comesBack?: boolean, again?: boolean }} [more] `comesBack`: what the account before added here
+ *   comes back with it; `again`: the last try to connect did not work
  */
-export function describeStanding(standing, state) {
+export function describeStanding(standing, state, more = {}) {
+  const behind = more.comesBack ? STAYS_BEHIND + COMES_BACK : STAYS_BEHIND;
   const step = {
     connected: false,
     changing: false,
@@ -143,37 +149,40 @@ export function describeStanding(standing, state) {
     case "other":
       return {
         ...step,
-        warning: `这台电脑现在连接的是另一个账号。再连接一次，会改成连接到上面这个账号，原来那个账号就不能再用它。${COMES_ALONG}`,
+        warning: `这台电脑现在连接的是另一个账号。再连接一次，会改成连接到上面这个账号，原来那个账号就不能再用它。${behind}`,
       };
     default:
       return {
         ...step,
         changing: true,
-        warning: `这台电脑以前连接过，现在不能确定连的是不是这个账号。再连接一次，会改成连接到上面这个账号。${COMES_ALONG}`,
+        // After a try that did not work, what became of the connection before is said next to it.
+        warning: `${more.again ? "" : "这台电脑以前连接过，现在不能确定连的是不是这个账号。"}再连接一次，会改成连接到上面这个账号。${behind}`,
       };
   }
 }
+
+/** @param {{ name: string, email: string }} account */
+const nameOf = ({ name, email }) =>
+  // 只有熊宝账号的人，邮箱是服务器编的占位（server/src/xiongbao-account/identity.ts），本人没见过。
+  email && email !== name && !email.endsWith("@account.xiongbao.invalid")
+    ? `${name}（${email}）`
+    : name;
 
 /**
  * What the connect step shows for the shell's answer.
  *
  * @param {{ prompt?: { account: { id: string, name: string, email: string }, standing?: string, server: string, employeesRunOn?: string | null }, refusal?: { message: string, signIn: boolean } }} answer
  * @param {string} [state] the shell's state
+ * @param {{ comesBack?: boolean, again?: boolean }} [more] as for `describeStanding`
  */
-export function describeConnect(answer, state) {
+export function describeConnect(answer, state, more = {}) {
   if (answer.prompt) {
     const { account, server, employeesRunOn } = answer.prompt;
-    const standing = describeStanding(answer.prompt.standing, state);
-    // 只有熊宝账号的人，邮箱是服务器编的占位（server/src/xiongbao-account/identity.ts），本人没见过。
-    const who =
-      account.email &&
-      account.email !== account.name &&
-      !account.email.endsWith("@account.xiongbao.invalid")
-        ? `${account.name}（${account.email}）`
-        : account.name;
+    const standing = describeStanding(answer.prompt.standing, state, more);
     return {
       ...standing,
-      account: who,
+      action: more.again ? AGAIN : standing.action,
+      account: nameOf(account),
       accountId: account.id,
       server,
       scope: connectScope(employeesRunOn),
@@ -186,6 +195,7 @@ export function describeConnect(answer, state) {
   return {
     // Nothing is known about it yet, so nothing is said about it.
     ...describeStanding("new"),
+    action: more.again ? AGAIN : CONNECT,
     // The server did not answer: it may the next time.
     changing: !!answer.refusal && !signIn,
     account: !answer.refusal
@@ -231,5 +241,43 @@ export async function connectComputer(account, invoke) {
     return null;
   } catch (error) {
     return readRefusal(error);
+  }
+}
+
+/**
+ * Whose this computer is now, for the page with its folders and apps: what is added there is for that
+ * account's coworkers, and the workspace may be signed in as somebody else. `warning` is empty where it
+ * is the same account, and where nobody is signed in to compare it with.
+ *
+ * @param {{ prompt?: { account: { name: string, email: string }, standing?: string }, refusal?: { signIn: boolean } }} answer
+ *   as `readPrompt` resolves it; empty while it is asked for
+ * @returns {{ account: string, warning: string }}
+ */
+export function describeWhose(answer) {
+  if (!answer.prompt) {
+    let account = "正在查看…";
+    if (answer.refusal)
+      account = answer.refusal.signIn
+        ? "工作台还没有登录，登录后才能看到"
+        : "暂时查不到";
+    return { account, warning: "" };
+  }
+  const { account, standing } = answer.prompt;
+  const who = nameOf(account);
+  switch (standing) {
+    case "connected":
+    case "away":
+    case "removed":
+      return { account: who, warning: "" };
+    case "other":
+      return {
+        account: `另一个账号，不是工作台里登录的 ${who}`,
+        warning: `这台电脑现在连接的是另一个账号，不是工作台里登录的 ${who}。在这里添加的文件夹和本机应用，会给那个账号的员工用。`,
+      };
+    default:
+      return {
+        account: `不能确定是不是工作台里登录的 ${who}`,
+        warning: `现在不能确定这台电脑连接的是不是工作台里登录的 ${who}。在这里添加的文件夹和本机应用，会给它连接的那个账号的员工用。`,
+      };
   }
 }

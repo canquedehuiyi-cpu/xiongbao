@@ -9,7 +9,7 @@ import type { DispatchTarget } from "./channel";
 import { DeviceOfflineError } from "./channel";
 import type { DeviceQueue } from "./queue";
 import { QUEUE_ATTENTION_THRESHOLD } from "./queue";
-import type { DeviceStore } from "./store";
+import { AnotherAccount, type DeviceStore } from "./store";
 
 type Ctx = { Variables: AppVariables };
 
@@ -349,6 +349,11 @@ type RegisterBody = {
   deviceId?: unknown;
   name?: unknown;
   platform?: unknown;
+  /** Said by a runner that keeps what one account shared from the next (`runner/src/accounts.ts`). */
+  keepsAccountsApart?: unknown;
+  /** Whose things lie open there, and that they cannot be put away now (`DeviceStore.redeemPairCode`). */
+  openAccount?: unknown;
+  onlyOpenAccount?: unknown;
 };
 
 /**
@@ -382,6 +387,20 @@ export function createRunnerRoutes(
       return context.json({ error: "配对码、设备 ID 和名称均为必填项。" }, 400);
     }
     /*
+     * A device app from before accounts were kept apart gives the folders and apps one account shared to
+     * whichever is connected next. Whether this computer ever was another account's cannot be told from
+     * here (it may have been on another server), so none of those is connected any more. One that is
+     * connected already goes on as before. Shown in the device app as it stands; the code is not spent.
+     */
+    if (body?.keepsAccountsApart !== true)
+      return context.json(
+        {
+          error:
+            "这个版本的设备端分不开不同账号的文件夹和本机应用，所以没有连接。请先更新设备端，再连接一次。",
+        },
+        409,
+      );
+    /*
      * Read the ceiling before the code is spent, and say 402 rather than 403.
      *
      * The two refusals are different pieces of advice: "that code is no good" sends a person to look
@@ -399,10 +418,24 @@ export function createRunnerRoutes(
             typeof body?.platform === "string"
               ? body.platform.trim().slice(0, 60)
               : null,
+          openAccount:
+            typeof body.openAccount === "string" || body.openAccount === null
+              ? body.openAccount
+              : undefined,
+          onlyOpenAccount: body.onlyOpenAccount === true,
         },
         quota,
       );
     } catch (thrown) {
+      if (thrown instanceof AnotherAccount)
+        return context.json(
+          {
+            error:
+              "这台电脑上原来账号的文件正在使用，收不起来，所以没有连接到另一个账号。",
+            otherAccount: true,
+          },
+          409,
+        );
       // This sentence is what the desktop client shows, so it is in Chinese and says what to do.
       if (thrown instanceof QuotaExceeded)
         return context.json(
@@ -418,7 +451,15 @@ export function createRunnerRoutes(
       return context.json({ error: "该配对码无效或已过期。" }, 403);
     }
     // The token is returned once and never again: the store keeps only its hash.
-    return context.json({ token: claimed.token, device: claimed.device }, 201);
+    return context.json(
+      {
+        token: claimed.token,
+        device: claimed.device,
+        // Whose computer it is now: another account's folders and files stay out of its reach.
+        ...(claimed.account ? { account: claimed.account } : {}),
+      },
+      201,
+    );
   });
 
   /*

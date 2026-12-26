@@ -12,7 +12,7 @@ import {
   runnerMessage,
   runnerOpen,
 } from "../src/devices/socket";
-import { createDeviceStore } from "../src/devices/store";
+import { accountName, createDeviceStore } from "../src/devices/store";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -24,8 +24,11 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
  * tree's runner: a change on either side of the socket that an installed device would not survive
  * fails here.
  *
+ * The one thing it can no longer do is be paired: it would hand the folders one account shared on that
+ * computer to the next (the first test). So a computer here was paired before the server was updated.
+ *
  * No name on this socket differs between the two releases in either direction (the runner's own
- * settings stay on the computer), so the server needs no second spelling and no check of which runner version it talks to. The second test keeps it
+ * settings stay on the computer), so the server needs no second spelling and no check of which runner version it talks to. The last test keeps it
  * that way: a frame the server starts sending that a v0.2.15 runner does not read, or under a name it
  * does not know, fails it.
  */
@@ -59,10 +62,11 @@ const result = (id: string) =>
 
 /**
  * What a v0.2.15 runner reads from the server, by frame type, and the fields it reads from each
- * (its `handleFrame` and `dispatch.ts`). `welcome` it receives and passes over, as it always has.
+ * (its `handleFrame` and `dispatch.ts`). `welcome` it receives and passes over, as it always has, so
+ * whose computer it is (`account`) says nothing to it.
  */
 const READ_BY_V0215: Record<string, readonly string[]> = {
-  welcome: [],
+  welcome: ["account"],
   ack: [],
   error: ["error"],
   action: ["id", "key", "action", "payload"],
@@ -73,11 +77,17 @@ const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const tenant = `prev-runner-${randomUUID().slice(0, 8)}`;
 const store = createDeviceStore(database);
 
+/** When the person's account was made: part of what a computer is told about whose it is. */
+const since = new Date("2026-01-02T03:04:05.678Z");
+
 beforeAll(async () => {
   await runAsTenant(tenant, () =>
-    database
-      .insert(users)
-      .values({ id: tenant, email: `${tenant}@example.test`, name: tenant }),
+    database.insert(users).values({
+      id: tenant,
+      email: `${tenant}@example.test`,
+      name: tenant,
+      createdAt: since,
+    }),
   );
 });
 
@@ -106,24 +116,23 @@ const owner: MiddlewareHandler<{ Variables: AppVariables }> = async (
   await next();
 };
 
-/**
- * A v0.2.15 runner paired and connected: the code minted on the owner's screen, the register call it
- * makes, and the socket `http-server.ts` opens for the token it then presents.
- */
-async function connectPreviousRunner(deviceId: string) {
+const mint = async () => {
   const minted = await createDeviceRoutes(store, owner).request("/pair", {
     method: "POST",
   });
   expect(minted.status).toBe(201);
-  const { code } = (await minted.json()) as { code: string };
-  const registered = await createRunnerRoutes(store).request("/register", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(registerBody(code, deviceId)),
-  });
-  expect(registered.status).toBe(201);
-  const { token } = (await registered.json()) as { token: string };
-  const found = await store.deviceForToken(token);
+  return ((await minted.json()) as { code: string }).code;
+};
+
+/**
+ * A v0.2.15 runner paired before the server was updated, and connected now: the socket
+ * `http-server.ts` opens for the token it presents.
+ */
+async function connectPreviousRunner(deviceId: string) {
+  const paired = await store.redeemPairCode(
+    registerBody(await mint(), deviceId),
+  );
+  const found = await store.deviceForToken(paired?.token ?? "");
   if (!found)
     throw new Error("The token a v0.2.15 runner got does not open a socket.");
   const sent: string[] = [];
@@ -133,6 +142,7 @@ async function connectPreviousRunner(deviceId: string) {
         tenantId: found.tenantId,
         deviceId: found.deviceId,
         id: found.id,
+        account: found.account,
         credentialVersion: found.credentialVersion,
       },
     },
@@ -146,11 +156,36 @@ async function connectPreviousRunner(deviceId: string) {
 const parsed = (frames: string[]) =>
   frames.map((frame) => JSON.parse(frame) as Record<string, unknown>);
 
+test("a v0.2.15 runner is told to update when it is paired, and the code is still good", async () => {
+  const code = await mint();
+  const body = registerBody(code, `${tenant}-new`);
+  const register = (sent: object) =>
+    createRunnerRoutes(store).request("/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(sent),
+    });
+  const refused = await register(body);
+  expect(refused.status).toBe(409);
+  // Its `pair()` shows `error` as it stands.
+  expect(((await refused.json()) as { error: string }).error).toContain(
+    "请先更新设备端",
+  );
+  expect((await store.list(tenant)).map((row) => row.deviceId)).not.toContain(
+    body.deviceId,
+  );
+  expect((await register({ ...body, keepsAccountsApart: true })).status).toBe(
+    201,
+  );
+});
+
 test("v0.2.15 runner frames are accepted by the v0.2.16 server", async () => {
   const deviceId = `${tenant}-front-desk`;
   const { socket, sent, channel, target } =
     await connectPreviousRunner(deviceId);
-  expect(parsed(sent)).toEqual([{ type: "welcome" }]);
+  expect(parsed(sent)).toEqual([
+    { type: "welcome", account: accountName(tenant, tenant, since) },
+  ]);
 
   // The beat is acknowledged, and what it reports is kept.
   const stops: unknown[] = [];
