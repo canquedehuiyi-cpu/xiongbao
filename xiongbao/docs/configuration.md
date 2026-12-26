@@ -791,6 +791,34 @@ deny-lists the address, retires the connector credentials they granted and their
 SCIM wrote, never one an administrator wrote. When the directory changes someone's address, a
 deny-list entry moves to the new address with them, whoever wrote it.
 
+A directory group can have up to 1,000 people directly in it. A larger one is refused with `400`: split it
+in the directory. Up to v0.2.28 the most was 100, and people in several groups could be missing from one of
+them here, or keep one that was deleted. An upgrade does not correct that by itself. Afterwards, look for
+who is out of step with the directory, as the owner of the database:
+
+```sql
+SELECT u.id, u.email,
+       ARRAY(SELECT unnest(d.groups) EXCEPT SELECT unnest(u.groups)) AS missing,
+       ARRAY(SELECT unnest(u.groups) EXCEPT SELECT unnest(d.groups)) AS left_over
+  FROM users u JOIN (
+    SELECT s.user_id, array_remove(array_agg(g.display_name) FILTER (WHERE s.active), NULL) AS groups
+      FROM scim_users s
+      LEFT JOIN scim_group_members m ON m.scim_user_id = s.id
+      LEFT JOIN scim_groups g ON g.id = m.group_id
+     GROUP BY s.user_id
+  ) d ON d.user_id = u.id
+ WHERE NOT (coalesce(u.groups, '{}') @> coalesce(d.groups, '{}')
+        AND coalesce(d.groups, '{}') @> coalesce(u.groups, '{}'));
+```
+
+Have the directory push the groups under `missing` again. Look at `left_over` before you clear anything: a
+group an administrator gave the person by hand is listed there too, and is on the audit trail as
+`member.groups_updated`. To clear one the directory deleted, have it push the person again in full.
+
+Every push that covers a person replaces all their groups with the directory's. Note the groups set by hand
+first, for `missing` as well, and set them again afterwards: as an administrator, `PUT` everything the
+person should have to `/api/admin/enterprise/members/<user id>/groups`, as `{"groups": ["…"]}`.
+
 **The address somebody had before** opens no new account, whether that person is still here or not.
 Google or GitHub may go on vouching for an old address as theirs, and an account opened with it would
 have nothing to do with the one the company has stopped. The sign-in is refused with
