@@ -279,9 +279,12 @@ export async function settleAccountOnly(
     await asPlatform(() =>
       database.transaction(async (transaction) => {
         for (const { userId } of back) await endHandedOut(transaction, userId);
+        // 只写名单：同一刻有人应急登录，挪动的切换时间不能被写回去。
         await transaction
           .update(enterpriseSettings)
-          .set({ value: { ...switched, admins } })
+          .set({
+            value: sql`jsonb_set(${enterpriseSettings.value}, '{admins}', ${JSON.stringify(admins)}::text::jsonb)`,
+          })
           .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING));
       }),
     );

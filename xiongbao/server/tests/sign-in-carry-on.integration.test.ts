@@ -55,6 +55,7 @@ import { createRoutineStore } from "../src/routines/store";
 import { createDelivery } from "../src/tasks/delivery";
 import { createTaskProjector } from "../src/tasks/projector";
 import { accessLost } from "../src/tenant/access";
+import { ACCOUNT_REVOKER } from "../src/tenant/bans";
 import { runAsTenant } from "../src/tenant/context";
 import {
   currentSignIn,
@@ -247,6 +248,7 @@ function server(
   return {
     ...turns,
     hold,
+    stopTenant: here.runner.stopTenant.bind(here.runner),
     /** 到点的都开工，做完再回来。 */
     async sweep() {
       await dueNow();
@@ -1409,6 +1411,35 @@ for (const met of [false, true])
     expect(await task.card()).toBe("failed");
     // 停下来等登录以前做出来的，还在卡上。
     expect(await task.made()).toMatchObject({ id: "上半截做出来的表" });
+  });
+
+for (const when of ["停住以后才恢复", "停下以前已经恢复"])
+  test(`登录处理完接着做到一半，因熊宝账号停用整个人停用，${when}：例行任务和卡都写作废，不说成断开`, async () => {
+    const here = server();
+    place.doneAfterMs = null;
+    const task = await answered(here, ({ routineId }) => ({
+      kind: "routine",
+      id: routineId,
+    }));
+    await task.answer("xiongbao");
+    const going = here.sweep();
+    while (place.told.length === 0) await Bun.sleep(10);
+    await suspendTenant(database, alice.id, { id: ACCOUNT_REVOKER });
+    endRunsAtCut(alice.id);
+    const back = () => restoreTenant(database, alice.id, ACCOUNT_REVOKER);
+    if (when === "停下以前已经恢复") await back();
+    await here.stopTenant(alice.id);
+    await going;
+    if (when === "停住以后才恢复") await back();
+    await here.sweep();
+    expect(place.told.map(({ state }) => state)).toEqual(["aborted"]);
+    expect(await task.routineRun()).toMatchObject({
+      status: "skipped",
+      error: VOIDED_REASON,
+      waiting: null,
+    });
+    expect(await task.card()).toBe("failed");
+    expect(said).toEqual([]);
   });
 
 for (const what of ["没轮到", "轮到过", "熊宝账号也停着，轮到过"])

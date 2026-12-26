@@ -41,7 +41,7 @@ export const cutOnCardFace = (
  * （{@link heldSinceCut}）。
  *
  * 在这个人自己的帧里、和断开同一笔事务里调。`onlyTask`：只记这一件，断开以后才跟起来的（`Delivery.track`）。整个账号停用时
- * 也这样停在这里，`reason` 是那时的原因，`reasons` 里有的卡用它自己的（`tenant/void-waiting.ts`）。协作小组里的卡以后可能
+ * 也这样停在这里，`reason` 是那时的原因，`reasons` 里有的卡用它自己的（`tenant/void-waiting.ts`）。协作群组里的卡以后可能
  * 归同事看，连经过里也不写是谁的账号（{@link onCard}）。
  */
 export async function holdCards(

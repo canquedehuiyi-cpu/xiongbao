@@ -32,23 +32,42 @@ const finished = ({ id, bot }: World, count: number) =>
         'completed', 'allow_once', '{"content":"ok"}'::jsonb, now() - interval '30 days', now() - interval '30 days', now() - interval '30 days', now() - interval '30 days'
       from generate_series(1, ${count}) g`);
   });
-/** 早跑完的例行任务。 */
-const ran = ({ id, bot }: World, count: number) =>
+/** 早跑完的例行任务；`why`：那时作废了，没有跑。 */
+const ran = ({ id, bot }: World, count: number, why?: string) =>
   asPlatform(async () => {
     await database.execute(sql`
       insert into routines (id, tenant_id, owner_user_id, agent_id, channel_id, instruction, cron, next_run_at)
       values (${`${id}-r`}, ${id}, ${id}, ${bot}, 'c', '每天', '0 9 * * *', now() + interval '1 hour')`);
     await database.execute(sql`
-      insert into routine_runs (id, tenant_id, routine_id, status, started_at, finished_at)
-      select ${id} || '-rr-' || g, ${id}, ${`${id}-r`}, 'succeeded', now() - interval '30 days', now() - interval '30 days'
+      insert into routine_runs (id, tenant_id, routine_id, status, error, started_at, finished_at)
+      select ${id} || '-rr-' || g, ${id}, ${`${id}-r`}, ${why ? "skipped" : "succeeded"}, ${why ?? null}, now() - interval '30 days', now() - interval '30 days'
       from generate_series(1, ${count}) g`);
+  });
+
+/**
+ * 造出来的在用它的那项测试里删，算在它自己的时间里：留给 `tearDown`，几秒删不完，收尾就超时，后面的测试也跟着等。
+ * 每删一张卡，数据库都要把指着卡的几张表从头翻一遍，所以卡只造两千张，几万条的用没有别的表指着的运行记录。
+ */
+const cleared = (...worlds: World[]) =>
+  asPlatform(async () => {
+    for (const { id } of worlds)
+      for (const table of [
+        "tasks",
+        "approval_requests",
+        "routine_runs",
+        "routines",
+      ])
+        await database.execute(
+          sql`delete from ${sql.identifier(table)} where tenant_id = ${id}`,
+        );
   });
 
 test("以前做完的活很多，别人的例行任务跑过很多次：恢复还是很快", async () => {
   const w = await world("mail");
   await finished(w, 2_000);
   await ran(w, 2_000);
-  await ran(await world("mail"), 50_000);
+  const other = await world("mail");
+  await ran(other, 50_000);
   await asPlatform(() =>
     database.execute(sql`
       insert into tasks (tenant_id, title, status, source, executor_agent_id, run_ref, tracked)
@@ -59,19 +78,17 @@ test("以前做完的活很多，别人的例行任务跑过很多次：恢复�
   await w.back();
   expect(performance.now() - at).toBeLessThan(2_000);
   expect((await w.cards()).map(({ status }) => status)).toContain("failed");
+  await cleared(w, other);
 }, 60_000);
 
-/** 停用期间外面送来的事一件记一行作废，以前作废的也一直留着：件数没有上限，恢复不能因为它们报错。 */
+/** 停用期间到点的一次记一行作废，以前作废的也一直留着：件数没有上限，恢复不能因为它们报错。 */
 test("作废的记录攒了很多：照样恢复得回来，做过的动作照样说得出来", async () => {
   const w = await world("mail");
   await finished(w, 1);
-  await asPlatform(() =>
-    database.execute(sql`
-      insert into tasks (tenant_id, title, status, source, executor_agent_id, run_ref, tracked, last_error)
-      select ${w.id}, '作废过的', 'failed', 'chat', ${w.bot}, ${w.id} || '-run-' || g, false, ${VOIDED_REASON}
-      from generate_series(2, 70000) g`),
-  );
+  // 一条语句最多带 65535 个参数。
+  await ran(w, 70_000, VOIDED_REASON);
   await w.ban();
   await w.back();
   expect(await isAccessRevoked(database, w.id)).toBe(false);
+  await cleared(w);
 }, 60_000);

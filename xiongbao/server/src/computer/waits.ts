@@ -140,9 +140,9 @@ export function createComputerWaitStore(
           .where(
             and(
               sql`${computerWaits.createdAt} <= now() - (${graceMs} * interval '1 millisecond')`,
+              accessNotRevoked(computerWaits.ownerUserId),
               // Looking at a cloud computer starts it, so it waits for its person to agree to the terms.
               consentGiven(computerWaits.tenantId),
-              accessNotRevoked(computerWaits.ownerUserId),
               or(
                 eq(computerWaits.status, "waiting"),
                 and(
