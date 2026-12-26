@@ -5,7 +5,9 @@ import {
   HttpAgent,
   type RunAgentInput,
 } from "@ag-ui/client";
-import { HeadlessToolsMiddleware } from "../src/headless-tools";
+import { CUT_OFF_BEFORE_START } from "@xiongbao/shared/approval-outcomes";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import { HeadlessToolsMiddleware, stopSignal } from "../src/headless-tools";
 import { TURN_LIMITS, toolSegmentsFor } from "../src/limits";
 
 /*
@@ -196,4 +198,77 @@ test("a tool that stops with its outcome unknown says so in a field, and an ordi
   ).toEqual([
     { ok: false, error: "the computer went away", outcomeUnknown: true },
   ]);
+});
+
+test("a stop that lands while a tool runs is kept: that tool's answer stands, nothing starts after it", async () => {
+  const run: string[] = [];
+  let requests = 0;
+  const agent = new HttpAgent({
+    agentId: "bot",
+    url: "https://agent.example/ag-ui",
+    fetch: async (_url, init) => {
+      const input = JSON.parse(String(init?.body)) as RunAgentInput;
+      const at = { threadId: input.threadId, runId: input.runId };
+      requests += 1;
+      const events = [
+        { type: EventType.RUN_STARTED, ...at },
+        ...["first", "second"].flatMap((name) => [
+          {
+            type: EventType.TOOL_CALL_START,
+            toolCallId: `${name}-${requests}`,
+            toolCallName: name,
+            parentMessageId: `message-${requests}`,
+          },
+          { type: EventType.TOOL_CALL_END, toolCallId: `${name}-${requests}` },
+        ]),
+        { type: EventType.RUN_FINISHED, ...at },
+      ];
+      return new Response(
+        events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const tool = (name: string, then?: () => void) => ({
+    definition: {
+      name,
+      description: name,
+      parameters: { type: "object", properties: {} },
+    },
+    execute: async () => {
+      run.push(name);
+      then?.();
+      return `${name} done`;
+    },
+  });
+  agent.use(
+    new HeadlessToolsMiddleware(
+      [tool("first", () => agent.abortRun()), tool("second")],
+      undefined,
+      { stopped: stopSignal(agent) },
+    ),
+  );
+  agent.threadId = "thread";
+  const events: BaseEvent[] = [];
+  await agent
+    .runAgent(
+      { runId: "run", tools: [] },
+      { onEvent: ({ event }) => void events.push(event) },
+    )
+    .catch(() => undefined);
+
+  expect(run).toEqual(["first"]);
+  expect(requests).toBe(1);
+  expect(
+    events.flatMap((event) =>
+      event.type === EventType.TOOL_CALL_RESULT ? [event.content] : [],
+    ),
+  ).toEqual([
+    "first done",
+    JSON.stringify({ ok: false, error: CUT_OFF_BEFORE_START }),
+  ]);
+  expect(events.at(-1)).toMatchObject({
+    type: EventType.RUN_ERROR,
+    message: RUN_ENDED_EARLY,
+  });
 });

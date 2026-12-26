@@ -1274,12 +1274,11 @@ test("存完对话、还没来得及再删，进程就没了或者没删成：�
   expect(await store.leftovers()).toEqual([]);
 });
 
-test("服务一直不重启：删了一天多才存回来的、清理一直失败拖过一天的，也会清；一件清不掉不挡别的", async () => {
+test("三天前就删了的任务，之后才存回对话：不重启，下一次巡查就清掉；清不掉的记着，不挡别的，好了再清", async () => {
   const id = newAccount();
   await enter(ticketFor(id));
   const userId = await userOf(id);
   const stuck = new Set<string>();
-  let time = Date.now();
   const steady = createPhoneTaskRunner({
     ...runnerDeps,
     store: {
@@ -1289,47 +1288,42 @@ test("服务一直不重启：删了一天多才存回来的、清理一直失�
         await store.clearLeftover(ownerId, taskId);
       },
     },
-    now: () => time,
   });
-  const deleted = async (request: string) => {
-    const made = await store.create(userId, writing(request));
-    await store.cancel(userId, made.task.id);
-    await store.purge(userId, made.task.id);
-    return { id: made.task.id, thread: `phone-task-${made.task.id}-1` };
+  const deletedLongAgo = async (request: string) => {
+    const { task: made } = await store.create(userId, writing(request));
+    await store.cancel(userId, made.id);
+    await store.purge(userId, made.id);
+    await runAsTenant(userId, () =>
+      database
+        .update(phoneTasks)
+        .set({ purgedAt: new Date(Date.now() - 3 * 24 * 60 * MINUTE) })
+        .where(eq(phoneTasks.id, made.id)),
+    );
+    return { id: made.id, thread: `phone-task-${made.id}-1` };
   };
-  const after = async (minutes: number) => {
-    time += minutes * MINUTE;
+  const swept = async () => {
     await steady.sweep();
     return threadsLeft(userId);
   };
-  const [first, second] = [await deleted("一"), await deleted("二")];
-  await after(0);
+  const [first, second] = [
+    await deletedLongAgo("一"),
+    await deletedLongAgo("二"),
+  ];
+  // 巡查已经跑过几次了，对话才存回来。
+  expect(await swept()).toEqual([]);
+  expect(await swept()).toEqual([]);
+  await saveThread(userId, second.thread);
+  expect(await threadsLeft(userId)).toEqual([second.thread]);
+  expect(await swept()).toEqual([]);
 
-  // 过了一天多，两件都又存回来了，其中一件一直清不掉。
-  time += 25 * 60 * MINUTE;
+  // 一件一直清不掉：每次都再试，别的照清，好了以后也不用重启。
   stuck.add(first.id);
   await saveThread(userId, first.thread);
   await saveThread(userId, second.thread);
-  expect(await after(1)).toEqual([first.thread]);
-  // 又拖了一天多，中间每次都没清成。
-  for (let hour = 0; hour < 26; hour += 1)
-    expect(await after(60)).toEqual([first.thread]);
+  for (let time = 0; time < 3; time += 1)
+    expect(await swept()).toEqual([first.thread]);
   stuck.clear();
-  expect(await after(60)).toEqual([]);
-
-  // 刚删的不用等一小时；一小时里才存回来的旧的，最多等一小时。
-  const recent = await deleted("三");
-  await after(0);
-  await runAsTenant(userId, () =>
-    database
-      .update(phoneTasks)
-      .set({ purgedAt: new Date(time) })
-      .where(eq(phoneTasks.id, recent.id)),
-  );
-  await saveThread(userId, recent.thread);
-  await saveThread(userId, second.thread);
-  expect(await after(1)).toEqual([second.thread]);
-  expect(await after(60)).toEqual([]);
+  expect(await swept()).toEqual([]);
 });
 
 test("巡查前面一步出错，删了又存回来的照样清，错误也照样报", async () => {
@@ -1340,14 +1334,14 @@ test("巡查前面一步出错，删了又存回来的照样清，错误也照�
   await store.cancel(userId, gone.id);
   await store.purge(userId, gone.id);
   await saveThread(userId, `phone-task-${gone.id}-1`);
-  const failing = async () => {
-    throw new Error("earlier step");
+  const failing = (step: string) => async () => {
+    throw new Error(step);
   };
   const limping = createPhoneTaskRunner({
     ...runnerDeps,
-    store: { ...store, quiet: failing, purgeExpired: failing },
+    store: { ...store, quiet: failing("one"), purgeExpired: failing("two") },
   });
-  await expect(limping.sweep()).rejects.toThrow("earlier step");
+  await expect(limping.sweep()).rejects.toThrow("one；two");
   expect(await threadsLeft(userId)).toEqual([]);
 });
 

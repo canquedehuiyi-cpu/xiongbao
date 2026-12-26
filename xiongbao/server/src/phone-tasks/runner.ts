@@ -31,8 +31,6 @@ const QUIET_MS = 60_000;
 /** 这么久没动静，就是没人会再管它了。 */
 const LOST_MS = 15 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
-/** 删了又存回来的对话，多久不限时间地看一遍。 */
-const LOOK_BACK_MS = 60 * 60_000;
 /** 一个进程同时跑几件。 */
 const AT_ONCE = 4;
 
@@ -55,14 +53,12 @@ export function createPhoneTaskRunner(deps: {
   windDown?: (threadId: string) => Promise<unknown>;
   config: Pick<PhoneTasksConfig, "enabled" | "timeoutMs" | "webCalls">;
   beatMs?: number;
-  now?: () => number;
 }) {
   const { store, queue, config } = deps;
   /** 这个进程里在跑的，按任务。 */
   const running = new Map<string, AbortController>();
   const kicked = new Set<Promise<unknown>>();
   let drains = 0;
-  let lookedBack = Number.NEGATIVE_INFINITY;
 
   /** 搜索和读网页：合起来数次数，记下出现过的网址（来源只认它们）。 */
   async function toolsFor(task: PhoneTask, seen: Set<string>) {
@@ -103,15 +99,10 @@ export function createPhoneTaskRunner(deps: {
   /** 删过的任务又存回来的对话，再删一次。删不成的记一行，下次巡查再来。 */
   const clearLeftover = (ownerUserId: string, taskId: string) =>
     store.clearLeftover(ownerUserId, taskId).catch(leftoverFailed(taskId));
-  /**
-   * 每分钟看最近一天删的；刚启动时和之后每小时不限时间都看一遍，删了很久才存回来的、一直没删成的都在里面。
-   */
+  /** 每次巡查都看所有删过的：删了很久才存回来的、一直没删成的，也不用等服务重启。 */
   async function clearLeftovers() {
-    const at = deps.now?.() ?? Date.now();
-    const all = at - lookedBack >= LOOK_BACK_MS;
-    const left = await store.leftovers(all ? undefined : new Date(at - DAY_MS));
-    for (const task of left) await clearLeftover(task.ownerId, task.id);
-    if (all) lookedBack = at;
+    for (const task of await store.leftovers())
+      await clearLeftover(task.ownerId, task.id);
   }
 
   async function run(task: PhoneTask, attempt: number, lost: AbortSignal) {
@@ -342,7 +333,11 @@ export function createPhoneTaskRunner(deps: {
         } catch (error) {
           failures.push(error);
         }
-      if (failures.length > 0) throw failures[0];
+      if (failures.length > 0)
+        throw new AggregateError(
+          failures,
+          failures.map(reasonWithoutStatement).join("；"),
+        );
     },
 
     /** 都跑完之后答（测试和退出时用）。 */

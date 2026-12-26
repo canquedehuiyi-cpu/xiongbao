@@ -15,6 +15,7 @@ async function fixture(
   answered = false,
   toolName = "mcp__vendor__write",
   suspend = true,
+  whileRunning?: () => void,
 ) {
   const requests: RunAgentInput[] = [];
   const run = spyOn(HttpAgent.prototype, "run").mockImplementation((input) => {
@@ -89,6 +90,7 @@ async function fixture(
       execute: async () => {
         calls += 1;
         context = currentApprovalContext();
+        whileRunning?.();
         if (!suspend) return "question saved";
         throw new HeadlessToolSuspension("Approve write", {
           kind: "approval",
@@ -169,6 +171,19 @@ for (const answered of [false, true]) {
     }
   });
 }
+
+test("a stop that lands while a remote Bot's tool runs is kept: the endpoint is not called again", async () => {
+  let stop = () => {};
+  const f = await fixture(false, "mcp__vendor__write", false, () => stop());
+  stop = () => f.agent.abortRun();
+  try {
+    await f.agent.runAgent({ runId: "canonical-run" }).catch(() => undefined);
+    expect(f.calls()).toBe(1);
+    expect(f.requests).toHaveLength(1);
+  } finally {
+    f.run.mockRestore();
+  }
+});
 
 test("remote question result continues the same run without executing the call twice", async () => {
   const f = await fixture(false, "ask_person", false);

@@ -1924,12 +1924,19 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    * Takes the caller's own thread out of this process's memory, for whoever has deleted its row: the
    * runtime answers reads and replays from here. Left alone while a turn is on it. As in
    * {@link clearThreads} the ownership entry stays, so nobody else can take the id.
+   *
+   * Again once the caller's first load is through: it may have read the row before it was deleted.
    */
   forget(threadId: string): void {
-    if (!isTenantFramed() || threadOwners.get(threadId) !== currentTenant())
-      return;
-    if (entering(threadId) || storeRunning(threadId)) return;
-    dropFromStore(threadId);
+    if (!isTenantFramed()) return;
+    const tenant = currentTenant();
+    const drop = () => {
+      if (threadOwners.get(threadId) !== tenant) return;
+      if (entering(threadId) || storeRunning(threadId)) return;
+      dropFromStore(threadId);
+    };
+    drop();
+    void tenantLoads.get(tenant)?.then(drop);
   }
 
   /**

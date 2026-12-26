@@ -27,6 +27,8 @@ import { phoneTaskThread, THREAD_PREFIX } from "./turn-scope";
 
 /** 一件任务最多开工几次：第二次只在服务重启打断第一次时用。 */
 export const PHONE_TASK_RUNS = 2;
+/** 任务编号（`randomUUID`）的长度。 */
+const UUID_LENGTH = 36;
 export type PhoneTask = typeof phoneTasks.$inferSelect;
 export type PhoneTaskRefusal =
   | "request_conflict"
@@ -407,32 +409,28 @@ export function createPhoneTaskStore(deps: {
     },
 
     /**
-     * 删过的任务里又留下了对话的，答编号和主人：那一轮在别的进程里，或者还没收尾进程就没了。`since` 之后删的才看，
-     * 不传就都看。跨所有人找，所以只读这两样，删由各自主人的帧来（{@link clearLeftover}）。
+     * 删过的任务里又留下了对话的，不管多久以前删的，答编号和主人：那一轮在别的进程里，或者还没收尾进程就没了。
+     * 跨所有人找，所以只读对话编号、任务编号和主人，删由各自主人的帧来（{@link clearLeftover}）。
      *
-     * 先算出对话编号再按编号去找：写成两张表对着比的话，行级权限让它用不上索引，每件任务都要扫一遍所有对话。
+     * 从现有的手机任务对话找起，没删的几天就到期，所以删过再多也不会越找越慢。编号是十六进制开头，按范围取才用得上
+     * 索引；先取出编号再对任务，不写成两张表对着比：行级权限下那样要扫全表。
      */
-    async leftovers(since?: Date): Promise<{ id: string; ownerId: string }[]> {
-      const left = await asPlatform(async () =>
+    async leftovers(): Promise<{ id: string; ownerId: string }[]> {
+      return asPlatform(async () =>
         database
-          .select({ thread: threads.id, ownerId: threads.tenantId })
-          .from(threads)
+          .select({ id: phoneTasks.id, ownerId: phoneTasks.ownerUserId })
+          .from(phoneTasks)
           .where(
-            sql`${threads.id} = any(array(
-              select ${THREAD_PREFIX}::text || gone.id || '-' || run
-              from ${phoneTasks} gone, generate_series(1, ${PHONE_TASK_RUNS}::int) run
-              where gone.purged_at is not null
-              ${since ? sql`and gone.purged_at >= ${since.toISOString()}::timestamptz` : sql``}
-            ))`,
+            and(
+              isNotNull(phoneTasks.purgedAt),
+              sql`${phoneTasks.id} = any(array(
+                select substr(kept.id, ${THREAD_PREFIX.length + 1}::int, ${UUID_LENGTH}::int)
+                from ${threads} kept
+                where kept.id >= ${`${THREAD_PREFIX}0`} and kept.id < ${`${THREAD_PREFIX}g`}
+              ))`,
+            ),
           ),
       );
-      const tasks = new Map(
-        left.map(({ thread, ownerId }) => [
-          thread.slice(THREAD_PREFIX.length, thread.lastIndexOf("-")),
-          ownerId,
-        ]),
-      );
-      return [...tasks].map(([id, ownerId]) => ({ id, ownerId }));
     },
 
     expiresAt: (task: PhoneTask) =>
