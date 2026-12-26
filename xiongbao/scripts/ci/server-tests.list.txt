@@ -434,12 +434,16 @@ tests/dictation-routes.test.ts
 tests/dingtalk-wecom-channel.test.ts
 tests/directory-cache.test.ts
 tests/directory-claims-account-only.integration.test.ts
+tests/directory-claims-address.integration.test.ts
+tests/directory-claims-at-once.integration.test.ts
 tests/directory-claims.integration.test.ts
 tests/directory-entra-token.integration.test.ts
 tests/directory-entry-given-away.integration.test.ts
 tests/directory-eviction.integration.test.ts
 tests/directory-first-sign-in.integration.test.ts
 tests/directory-put-out.integration.test.ts
+tests/directory-sign-in-address.integration.test.ts
+tests/directory-sign-in-at-once.integration.test.ts
 tests/directory-sign-in-closed-sign-up.integration.test.ts
 tests/directory-takeover.integration.test.ts
 tests/dockerfile-coding-tools.test.ts
@@ -479,6 +483,8 @@ tests/feishu-store.integration.test.ts
 tests/file-evidence.test.ts
 tests/file-format-check.test.ts
 tests/form-check-guidance.test.ts
+tests/former-address-invitation.integration.test.ts
+tests/former-address.integration.test.ts
 tests/generated-media-group.integration.test.ts
 tests/generated-media.integration.test.ts
 tests/git-tools-approval-real.test.ts
@@ -853,6 +859,7 @@ tests/sandboxed-publication.integration.test.ts
 tests/sandboxed-routes.test.ts
 tests/sandboxed-save-fields.test.ts
 tests/schema.test.ts
+tests/scim-address-change.integration.test.ts
 tests/search-conversation-tool.test.ts
 tests/security-headers.test.ts
 tests/self-host-banner.test.ts

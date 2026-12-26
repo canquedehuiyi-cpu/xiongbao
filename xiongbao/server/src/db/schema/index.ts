@@ -34,6 +34,7 @@ export * from "./flow-source-foundations";
 export * from "./flow-source-original-records";
 export * from "./flow-source-run-records";
 export * from "./flow-source-runtime-records";
+export * from "./former-addresses";
 export * from "./generated-media";
 export * from "./group";
 export * from "./group-pipeline-start-receipts";

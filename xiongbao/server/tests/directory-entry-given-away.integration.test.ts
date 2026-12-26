@@ -268,7 +268,8 @@ describe("nor while whoever it was made for is signing in for the first time", (
         arriving = arrive(old);
         await somebodyWaits("accounts");
         giving = app.directoryResends(scimId, { ...sent(who), active: true });
-        await Promise.race([giving, somebodyWaits(undefined, 2)]);
+        // Answered, held up in the database, or in line behind the sign-in in this very process.
+        await Promise.race([giving, somebodyWaits(undefined, 2, 1_000)]);
       });
       expect((await giving)?.status).toBe(409);
       expect(await arriving).toEqual({ userId, error: null });
