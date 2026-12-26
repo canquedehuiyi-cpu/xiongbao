@@ -240,8 +240,8 @@ WHERE finished_at IS NULL AND payload ? 'accountCut'
   AND (lease_until > now()
     OR kind LIKE 'runner.action/%' AND attempts = 0 AND claimed_by IS NOT NULL
     OR kind NOT LIKE 'runner.action/%' AND attempts < CASE
-    WHEN kind IN ('person.response', 'bot.wakeup', 'proactive.run', 'channel.dispatch') THEN 1
-    WHEN kind IN ('responsibility.run', 'group.turn', 'proactive.task', 'phone.task') THEN 2
+    WHEN kind IN ('person.response', 'bot.wakeup', 'proactive.run', 'channel.dispatch', 'routine.turn') THEN 1
+    WHEN kind IN ('responsibility.run', 'group.turn', 'proactive.task', 'phone.task', 'sign-in.turn') THEN 2
     WHEN kind = 'heartbeat.run' THEN 3
     ELSE 5 END);
 COMMIT;
@@ -307,7 +307,7 @@ COMMIT;
 
 平常一行都没有。查到的，不是熊宝账号本人：他那个账号登录时会被拒绝，日志里有 `xiongbao-account-address-taken`，要由管理员处理掉这个用户。
 
-- **退回旧版，数据库不动**：停掉新版以后，先执行[部署手册](deployment-xiongbao.md)「退回上一个版本」里 `stop-revoked` 那段 SQL，再启动旧镜像。不执行的话，停用和注销了的人（包括只用熊宝账号、账号停用了的）的心跳、主动巡检和跟进会重新跑起来，花模型的钱。老用户照常登录。绑定和手机任务留在两张新表里，再升级回来还在。退回期间：
+- **退回旧版，数据库不动**：照[部署手册](deployment-xiongbao.md)「退回上一个版本」做。停掉新版以前，先等正在等对话的活做完；停掉以后，先执行 `stop-revoked` 那段 SQL，再启动旧镜像。不执行的话，停用和注销了的人（包括只用熊宝账号、账号停用了的）的心跳、主动巡检和跟进会重新跑起来，花模型的钱。老用户照常登录。绑定和手机任务留在两张新表里，再升级回来还在。退回期间：
   - 只用熊宝账号进来的人不能再登录，已经登录着的在会话到期前还能用。账号停用不再核对，手机任务到期也不清空，再升级回来才补上。
   - 旧版不认识 `XIONGBAO_ACCOUNT_ONLY`，公开注册和邮箱密码登录会重新打开。不想放开的，退回之前先在反向代理上挡住 `/api/auth/sign-up/email`。
 - **连迁移一起撤**：平常退回不要这样做，绑定、手机任务和任务的来源都会丢。要撤就先备份、停掉服务，先执行上面「账号注销或停用后马上生效」末尾那段清来源的 SQL，再在同一笔事务里清掉手机任务的对话，从 `0021` 到 `0014` 倒着按各个迁移文件开头的 `回滚` 执行，最后删它们在 `drizzle.__drizzle_migrations` 里的那八行。表先删了，那些对话就再也没有程序会清：

@@ -1,6 +1,10 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import {
+  configureBotLifecycle,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import { CHANNEL_DISPATCH_KIND } from "../src/channels/dispatch";
@@ -23,6 +27,8 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
+import { createLegalConsent } from "../src/legal/consent";
+import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
 import {
   interruptStaleRuns,
   RUN_STALE_MS,
@@ -482,6 +488,54 @@ test("等着的时候停用、删除、取消或收回权限：都不再做，�
     "留着的",
     "又占着",
   ]);
+});
+
+test("等着的时候换了新版协议：本人同意以前，例行任务跳过、不扣次数，派的活留着，同意以后做一次", async () => {
+  place.doneAfterMs = null;
+  const here = server("terms");
+  const channel = await newConversation();
+  const { runId: long } = await dueRoutine(channel, "换版本时在做的");
+  const fired = fire(here, long);
+  await started("换版本时在做的");
+  const due = await dueRoutine(channel, "没同意时在等的");
+  const handed = await handOver(here, channel, "没同意时派着的");
+  await fire(here, due.runId);
+  await goRoundOfDispatch(here);
+
+  const consent = createLegalConsent(database, {
+    version: `turns-${suite}`,
+    contentDigest: "test",
+  });
+  configureBotLifecycle({ database });
+  configureConsentGate(consent);
+  try {
+    place.doneAfterMs = 10;
+    toldOf("换版本时在做的")[0]?.finish();
+    await fired;
+    await goRound(here);
+    await goRound(here);
+    expect(await runRowOf(due.runId)).toMatchObject({
+      status: "skipped",
+      error: CONSENT_DUE_MESSAGE,
+    });
+    expect(await cardsOf(due.runId)).toEqual([]);
+    expect((await itemsOf(handed.runId))[0]).toMatchObject({
+      attempts: 0,
+      finishedAt: null,
+    });
+    expect(story()).toHaveLength(1);
+
+    await consent.accept(alice.id);
+    await settle(here, [handed.runId]);
+    expect(place.told.map(({ text }) => text)).toEqual([
+      "换版本时在做的",
+      "没同意时派着的",
+    ]);
+    expect(await cardOf(handed.runId)).toBe("awaiting_review");
+  } finally {
+    configureConsentGate(undefined);
+    resetBotLifecycleForTests();
+  }
 });
 
 test("前一件一直不结束：等够两个小时就不等了，说清楚没开始，也不拖住再后面的", async () => {

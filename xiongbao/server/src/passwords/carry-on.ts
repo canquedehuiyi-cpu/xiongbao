@@ -213,11 +213,11 @@ export function createSignInTurns(deps: {
         kind: SIGN_IN_TURN_KIND,
         owner,
         leaseMs: LEASE_MS,
+        // Terms not agreed to yet: it stays, and goes on once they are.
+        keepUntilAgreed: true,
         oneAtATimeBy: "threadId",
         limit: AT_ONCE,
         maxAttempts: HAND_OUTS,
-        // Not agreed to the terms in force is not the end of it: it goes on once they have.
-        keepUntilAgreed: true,
       });
       return items.map((item) =>
         // Left with its lease, for the next hand-out to close.

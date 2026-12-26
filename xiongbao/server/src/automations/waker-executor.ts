@@ -69,11 +69,11 @@ export const AUTOMATION_SKIPPED_ACCESS_REVOKED =
   "这个账号的访问权限已被收回，本次自动任务没有执行。";
 export const AUTOMATION_SKIPPED_BOT_PAUSED =
   "这位员工已暂停，本次自动任务没有执行。";
-export const AUTOMATION_SKIPPED_SWITCHED_OFF =
-  "等待对话空出来的时候，这个自动任务被停用了，本次没有执行。";
 /** Kept on a one-off trigger, which this firing used up: nothing else will say why it never ran. */
 export const AUTOMATION_ONCE_CONSENT_DUE =
   "到点时你还没有同意《用户协议》和《隐私政策》，没有执行。同意以后请重新安排。";
+export const AUTOMATION_SKIPPED_SWITCHED_OFF =
+  "等待对话空出来的时候，这个自动任务被停用了，本次没有执行。";
 export const AUTOMATION_FLOW_UNAVAILABLE =
   "WakerFlow 自动执行尚未开放，本次自动任务没有执行。";
 export const AUTOMATION_FLOW_GONE =
