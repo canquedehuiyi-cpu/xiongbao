@@ -25,6 +25,7 @@ import {
   forgetServer,
   forgetWarning,
   screenFor,
+  stoppedByCode,
   submitPairing,
 } from "./pairing.js";
 import {
@@ -90,6 +91,7 @@ function render(view) {
   if (view.state.state === "failed" && codeTyped && !submitting) {
     say("form-error", view.state.message);
   }
+  $("form-stopped").hidden = submitting || !stoppedByCode(view, codeTyped);
   drawConnectError();
   const described = describeState(view.state);
   $("state").textContent = described.text;
@@ -699,6 +701,18 @@ $("forget-yes").addEventListener("click", async () => {
     $("server-input").value = "";
     connectAccount = "";
     askedToConnect = false;
+  }
+  await refresh();
+});
+
+/** Back to the pairing from before the code that was refused: it is still on this computer. */
+$("form-restart").addEventListener("click", async () => {
+  codeTyped = false;
+  $("form-error").textContent = "";
+  try {
+    await invoke("restart");
+  } catch (error) {
+    $("form-error").textContent = String(error);
   }
   await refresh();
 });

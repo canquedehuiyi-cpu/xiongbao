@@ -1,5 +1,5 @@
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
-import { client } from "@/lib/client";
+import { client, RequestError } from "@/lib/client";
 import { sidebarKeys } from "@/lib/threads/sidebar";
 import { deviceKeys } from "./queries";
 
@@ -25,15 +25,33 @@ export function mintPairCodeMutationOptions() {
   });
 }
 
+/** 断网时浏览器自己的话是英文的（「Failed to fetch」），换成人看得懂的；服务器说的照原样。 */
+const reached = (failed: unknown): never => {
+  throw failed instanceof RequestError
+    ? failed
+    : new Error("没有连上服务器，什么都没有改。请看一下网络，再试一次。");
+};
+
 /**
  * From here on employees use this computer of the person's, and no other until they say so again or
  * remove it. Answered before anything is sent on their behalf, so the task goes to the one they meant.
+ *
+ * `going` names the card in a conversation that is about to go on with its task, and whether anybody
+ * pressed for it. False when nobody did and the same card has gone on in another window (a browser and
+ * the desktop client share no storage): nothing was changed, and nothing may be said again.
  */
-export async function chooseDevice(id: string): Promise<void> {
-  await client(`/api/devices/${encodeURIComponent(id)}/use`, {
+export async function chooseDevice(
+  id: string,
+  going?: { card: string; byItself: boolean },
+): Promise<boolean> {
+  const answer = await client(`/api/devices/${encodeURIComponent(id)}/use`, {
     method: "POST",
+    ...(going ? { body: going } : {}),
     fallback: "没能换到这台电脑，请再试一次。",
-  });
+  }).catch(reached);
+  if (answer.status === 204) return true;
+  const said: unknown = await answer.json().catch(() => null);
+  return (said as { elsewhere?: unknown } | null)?.elsewhere !== true;
 }
 
 /** The list says which one is used, and the line under the message box names it. */
@@ -45,7 +63,7 @@ const refreshDevices = (queryClient: QueryClient) =>
 
 export function chooseDeviceMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    mutationFn: chooseDevice,
+    mutationFn: (id: string) => chooseDevice(id),
     onSettled: () => refreshDevices(queryClient),
   });
 }
@@ -56,7 +74,7 @@ export function removeDeviceMutationOptions(queryClient: QueryClient) {
       await client(`/api/devices/${encodeURIComponent(id)}`, {
         method: "DELETE",
         fallback: "这台设备没能移除。",
-      });
+      }).catch(reached);
     },
     onSuccess: () => refreshDevices(queryClient),
   });

@@ -132,9 +132,20 @@ test("connecting that moves this computer to another account says so, also when 
     expect(says(unsure).warning, unsure).toContain("不能确定");
     expect(says(unsure).warning, unsure).toContain(MOVES);
   }
+  // What was added on this computer before goes to that account too, whoever added it.
+  for (const moves of ["other", "unsure", undefined])
+    expect(says(moves).warning, moves).toContain(
+      "以前在这里添加过的文件夹和本机应用都还留着，会一起给这个账号用",
+    );
   // The same account, or nobody's yet: nothing moves, so nothing says it does.
-  for (const same of ["new", "connected", "away", "removed"])
+  for (const same of ["new", "connected", "away", "removed"]) {
     expect(says(same).words, same).not.toContain("改成");
+    expect(says(same).words, same).not.toContain("一起给这个账号用");
+  }
+  // And nobody is told that only their own are used.
+  expect(says("other").scope.join("")).toContain(
+    "只有在这台电脑上添加过的才能用",
+  );
   expect(says("away").warning).toContain("还是连到这个账号");
 });
 

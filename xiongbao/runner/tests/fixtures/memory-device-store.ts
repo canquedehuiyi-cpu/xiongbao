@@ -76,6 +76,9 @@ export function memoryDeviceStore() {
         if (device.tenantId === tenantId)
           device.inUse = device.deviceId === deviceId;
     },
+    async goesOn() {
+      return true;
+    },
     async tenantForCode(code) {
       return codes.get(code) ?? null;
     },

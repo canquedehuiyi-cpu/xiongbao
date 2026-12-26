@@ -518,8 +518,13 @@ async function person(name: string) {
       });
       return claimed?.device.inUse;
     },
-    use: async (device: string, by = routes) =>
-      call<{ error?: string }>(by, "POST", `/${(await row(device)).id}/use`),
+    use: async (device: string, by = routes, body?: unknown) =>
+      call<{ error?: string; elsewhere?: true }>(
+        by,
+        "POST",
+        `/${(await row(device)).id}/use`,
+        body === undefined ? {} : { body },
+      ),
     remove: async (device: string) =>
       call(routes, "DELETE", `/${(await row(device)).id}`),
     away: async (device: string) =>
@@ -625,6 +630,65 @@ test("computers from before this was kept: a single one is used, of several none
   expect(await me.used()).toContain("还没有选员工用哪一台");
   await me.use("laptop");
   expect(await me.used()).toBe("laptop");
+});
+
+test("several and none said, one is removed: the one that is left is not used until the person says", async () => {
+  const me = await person("leftover");
+  await me.pair("desk");
+  await me.pair("old");
+  await me.neverSaid();
+  await me.remove("desk");
+  expect(await me.used()).toContain("还没有选员工用哪一台");
+  expect((await me.use("old")).status).toBe(204);
+  expect(await me.used()).toBe("old");
+  // With a single one nothing was ever open: it goes, and the next one connected is the one.
+  const single = await person("leftover-single");
+  await single.pair("desk");
+  await single.neverSaid();
+  await single.remove("desk");
+  expect(await single.pair("new")).toBeTrue();
+  expect(await single.used()).toBe("new");
+});
+
+test("one card in several windows goes on by itself once; a press goes on all the same", async () => {
+  const me = await person("windows");
+  await me.pair("desk");
+  await me.pair("laptop");
+  const going = (card: string, byItself: boolean, device = "desk") =>
+    me.use(device, me.routes, { card, byItself });
+  for (let round = 0; round < 5; round += 1) {
+    const answers = await Promise.all(
+      ["desk", "laptop", "desk"].map((device) =>
+        going(`call-${round}`, true, device),
+      ),
+    );
+    const first = answers.findIndex((each) => each.status === 204);
+    expect(answers.filter((each) => each.status === 204)).toHaveLength(1);
+    expect(answers.filter((each) => each.body?.elsewhere)).toHaveLength(2);
+    // The window that came second changed nothing about which computer is used.
+    expect(await me.used()).toBe(first === 1 ? "laptop" : "desk");
+  }
+  expect((await going("call-4", false, "laptop")).status).toBe(204);
+  expect(await me.used()).toBe("laptop");
+  // Pressed in one window first: the other does not go on by itself after it.
+  expect((await going("call-5", false)).status).toBe(204);
+  expect((await going("call-5", true)).body.elsewhere).toBeTrue();
+  // Somebody else's conversation is another person's: nothing of theirs is touched.
+  const other = await person("windows-other");
+  await other.pair("desk");
+  expect(
+    (await other.use("desk", other.routes, { card: "call-5", byItself: true }))
+      .status,
+  ).toBe(204);
+  // What the page never sends is not taken for a card.
+  for (const card of ["", 7, "x".repeat(201)])
+    expect(
+      (await me.use("desk", me.routes, { card, byItself: true })).status,
+    ).toBe(204);
+  const read = await runAsTenant(me.id, () =>
+    createUserPreferencesStore(database).read(me.id),
+  );
+  expect(read).not.toHaveProperty("computerCard");
 });
 
 test("two computers paired at the same moment: one of them is used, and both know which", async () => {

@@ -623,6 +623,28 @@ describe("carrying the task on once the app is ready", () => {
     expect(view.asked).toHaveLength(1);
   });
 
+  test("after 暂不 an app that becomes ready elsewhere is theirs to go on with, also when their word never went out", async () => {
+    const state = { live: appAccess({ state: "not_connected" }) };
+    servingNow(state);
+    const toolCallId = nextId();
+    sawAsked(toolCallId);
+    const view = inConversation(
+      <AppAccessCard place={{ toolCallId, latest: true }} prompt={prompt()} />,
+    );
+    fireEvent.click(
+      await view.findByRole("button", { name: "暂不使用 Gmail" }),
+    );
+    expect(view.asked).toEqual([goWithoutMessage("Gmail")]);
+    // The card is still the latest thing: what was said for them did not get through.
+    state.live = appAccess({ state: "ready" });
+    await act(() => view.client.invalidateQueries());
+    fireEvent.click(await view.findByRole("button", { name: "继续" }));
+    expect(view.asked).toEqual([
+      goWithoutMessage("Gmail"),
+      carryOnMessage("Gmail"),
+    ]);
+  });
+
   test("a card the conversation has moved on from only says the app is ready", async () => {
     const state = { live: appAccess({ state: "not_connected" }) };
     servingNow(state);

@@ -1,4 +1,7 @@
-import { OFFER_CONNECT_COMPUTER_TOOL } from "@xiongbao/shared/connect-computer";
+import {
+  COMPUTER_ALREADY_CONNECTED,
+  OFFER_CONNECT_COMPUTER_TOOL,
+} from "@xiongbao/shared/connect-computer";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import { z } from "zod";
 
@@ -39,8 +42,7 @@ export async function connectComputerTools(options: {
         "Show the person a card that offers to connect their own computer. The one you would use is not connected now: they never connected one, it is switched off, they changed computers, or they have several and have not said which one you use. Call it when their task needs something only that computer has: a window or program open on it, a folder or file kept on it, an app installed on it. Not for work you can do in your own workspace or on the web, and at most once in a conversation. The card asks them; do not ask in words as well.",
       parameters,
       async execute() {
-        if (!(await none()))
-          return "对方已经连接了电脑，不用再展示卡片。请直接用电脑上的工具继续。";
+        if (!(await none())) return COMPUTER_ALREADY_CONNECTED;
         return "对方面前有一张卡片，可以连接电脑或选用哪一台，也可以先不用。回复只用一句话，说明这件事为什么要用到对方的电脑。连接之前，不要说自己看得到或动得了那台电脑。";
       },
     },
