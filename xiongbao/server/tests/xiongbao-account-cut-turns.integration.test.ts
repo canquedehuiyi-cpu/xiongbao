@@ -29,6 +29,7 @@ import {
   channelAgents,
   channelMemberships,
   channels,
+  groupBotThreads,
   intelligenceChannelMappings,
   tasks,
   threads,
@@ -43,6 +44,7 @@ import { createCardAutonomy } from "../src/tasks/card-autonomy";
 import { createCardTurns } from "../src/tasks/card-turns";
 import { createBoardCards } from "../src/tasks/claim";
 import { createDelivery } from "../src/tasks/delivery";
+import { runDeliveryCheck } from "../src/tasks/delivery-checker";
 import { appendTaskEvent, listTaskEvents } from "../src/tasks/events";
 import { createNudgeRuns } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
@@ -1020,6 +1022,118 @@ test.each(["xiongbao", "own"] as const)(
       via === "own"
         ? { ok: true, ran: true, status: "running" }
         : { ok: false, ran: false, status: "awaiting_review" },
+    );
+  },
+);
+
+/** 群里的卡：那句话发进群里，由群排队去做，所以卡这一头不知道那一轮已经收回了。 */
+test.each([
+  ["认领以后", "xiongbao"],
+  ["发进群里以后", "xiongbao"],
+  ["发进群里以后", "own"],
+] as const)(
+  "按「退回」群里的一张卡，%s熊宝断开（%s）：用熊宝账号按的卡还是待查收，之后不会自己催员工开工",
+  async (when, via) => {
+    const who = await person();
+    const channelId = `channel-${who.id}`;
+    const threadId = randomUUID();
+    await runAsTenant(who.id, async () => {
+      await database
+        .insert(channels)
+        .values({ id: channelId, name: "小组", description: "" });
+      await database
+        .insert(threads)
+        .values({ id: threadId, agentId: who.agentId });
+      await database.insert(groupBotThreads).values({
+        channelId,
+        ownerUserId: who.id,
+        agentId: who.agentId,
+        threadId,
+      });
+    });
+    const taskId = await cardOf(who, "awaiting_review", threadId);
+    let signedIn = true;
+    const { runner, agent, turn } = turnsOf(who, async () => undefined);
+    const cut = async () => {
+      await disconnect(who.id);
+      signedIn = via === "own";
+      await runner.stopTenant(who.id, { keepOwn: true });
+    };
+    const delivery = createDelivery(database);
+    const said: string[] = [];
+    const returned = await withSignInFrame(
+      async () => (signedIn ? { userId: who.id, via } : NOBODY),
+      () =>
+        returnTaskWithReason(
+          {
+            delivery: {
+              ...delivery,
+              claimReturn: async (...args) => {
+                const claim = await delivery.claimReturn(...args);
+                if (when === "认领以后") await cut();
+                return claim;
+              },
+            },
+            turns: createCardTurns({
+              database,
+              runTurn: turn,
+              runner: runner as never,
+              groupSend: async (_owner, _channel, message) => {
+                said.push(message.text);
+                if (when === "发进群里以后") await cut();
+                return { id: message.id } as never;
+              },
+            }),
+          },
+          who.id,
+          taskId,
+          { actor: `user:${who.id}`, reason: "数字不对", fromPage: true },
+        ),
+    );
+    const [card] = await runAsTenant(who.id, () =>
+      database
+        .update(tasks)
+        .set({ acceptedAt: new Date(Date.now() - 3 * 3_600_000) })
+        .where(eq(tasks.id, taskId))
+        .returning({
+          status: tasks.status,
+          returns: tasks.returns,
+          claimed: tasks.returnPendingAt,
+        }),
+    );
+    const nudges: string[] = [];
+    await runDeliveryCheck(
+      {
+        database,
+        workHours: async () => ({
+          start: "00:00",
+          end: "24:00",
+          weekends: true,
+          timeZone: "Asia/Shanghai",
+        }),
+        notify: async () => "sent",
+        nudge: async (_tenant: string, _task: string, text: string) => {
+          nudges.push(text);
+          return "started";
+        },
+        turnRunning: async () => false,
+        agentName: async () => "小助理",
+        onlyTenants: [who.id],
+      } as unknown as Parameters<typeof runDeliveryCheck>[0],
+      new Date(),
+    );
+    agent.finish();
+    expect(said).toEqual(["退回：数字不对"]);
+    expect({ ok: returned.ok, ...card, nudges: nudges.length }).toEqual(
+      via === "own"
+        ? { ok: true, status: "running", returns: 1, claimed: null, nudges: 1 }
+        : {
+            ok: false,
+            status: "awaiting_review",
+            returns: 0,
+            claimed: null,
+            nudges: 0,
+          },
     );
   },
 );

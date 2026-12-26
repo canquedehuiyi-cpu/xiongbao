@@ -386,12 +386,18 @@ export type Delivery = {
    * `returns + 1` and a `returned {reason}` line. `accepted_at`, `due_at` and what was handed in stay.
    * The card's thread and coworker come back so the caller can post the reason there; null when the
    * card is not a followed one awaiting review with both. With `claimedAt`, only while that claim
-   * (`claimReturn`) still holds the card; the claim is cleared either way it succeeds.
+   * (`claimReturn`) still holds the card; the claim is cleared either way it succeeds. Null too with a
+   * `signedInWith` that 熊宝 being cut took away: the reason was said and is not going to be worked on.
    */
   returnTask(
     tenantId: string,
     taskId: string,
-    input: { actor: TaskEventActor; reason: string; claimedAt?: Date },
+    input: {
+      actor: TaskEventActor;
+      reason: string;
+      claimedAt?: Date;
+      signedInWith?: SignedInWith;
+    },
   ): Promise<{ threadRef: string; agentId: string; returns: number } | null>;
   /**
    * Take the card for a 退回 before its reason is said (`return_pending_at`): only a followed card
@@ -1330,6 +1336,11 @@ export function createDelivery(database: Database): Delivery {
     returnTask: (tenantId, taskId, input) =>
       runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
+          if (
+            input.signedInWith &&
+            (await refusedAtCut(transaction, tenantId, input.signedInWith))
+          )
+            return null;
           // The work is the coworker's again; what it was given, when it took it on, stays as it was.
           const [card] = await transaction
             .update(tasks)

@@ -75,7 +75,7 @@ export async function returnTaskWithReason(
   },
 ): Promise<ReturnTaskResult> {
   // As it is pressed (`startThreadTurn`).
-  await currentSignIn(tenantId);
+  const signedInWith = await currentSignIn(tenantId);
   const { delivery, turns } = deps;
   if (!turns) return { ok: false, why: "unavailable" };
   const claim = await delivery.claimReturn(tenantId, taskId);
@@ -122,6 +122,8 @@ export async function returnTaskWithReason(
       actor: input.actor,
       reason: input.reason,
       claimedAt: claim.claimedAt,
+      // Said in a chat app: there is no sign-in to ask about.
+      ...(signedInWith !== "unknown" || input.fromPage ? { signedInWith } : {}),
     });
   } catch (error) {
     // The card could not be written (a database fault): undone as if the reason was never said.
