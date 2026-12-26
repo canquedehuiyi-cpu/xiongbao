@@ -1175,15 +1175,20 @@ const LOOK_EVERY_MS = 2_000;
 const IN_USE_WAIT_MS = 60_000;
 const ANOTHER_STARTED =
   "另一个设备端要用这台电脑上的文件，所以这一个停下来了。";
-/** Before what went wrong with a pairing, where another runner served until it was asked to end. */
+/**
+ * Before what went wrong with a pairing, where another runner served until it was asked to end. A code
+ * that was taken ends the token before when both are the same account's, and only then.
+ */
 const STOPPED_FOR_THIS =
-  "原来在运行的设备端已经停下，好让这一次连接。这次没有连上，要接着用原来的账号，请不带 --pair 重新启动设备端。";
+  "原来在运行的设备端已经停下，好让这一次连接。这次没有连上，要接着用原来的账号，请不带 --pair 重新启动设备端；还是连不上，就用一个新的配对码连接。";
 /** The code was still good. Whether this computer is still connected is the shell's to say. */
 const NOT_CHANGED =
   "要先把这台电脑上原来的文件收起来，但其中有文件正在使用，所以这次没有连接，文件和账号都没有变。请关掉打开着这些文件的程序或文件夹窗口，再试一次。";
 /** It was not. */
 const CODE_SPENT =
   "服务器已经同意连接，但原来账号的文件正在使用，收不起来，所以这次没有连上。请关掉打开着这些文件的程序或文件夹窗口，再用一个新的配对码连接。";
+const pairedElsewhere = (server: string) =>
+  `runner: this machine is already paired to ${server}. Remove it on that deployment's Devices screen before pointing it somewhere else.`;
 /** Read in the device window as it stands. */
 const NOT_THE_OWNER =
   "服务器说这台电脑现在属于另一个账号。为了不把原来账号的文件夹给它，已停止连接。请重新连接这台电脑。";
@@ -1322,6 +1327,7 @@ export async function main(
   const accounts = createAccounts(accountPlaces(paths));
   let token = stored?.token ?? "";
   let account: OpenAccount | null;
+  let elsewhere: string | undefined;
   let journal: ReturnType<typeof createActionJournal> | undefined;
   // Together with taking the account: from here on another runner sees that this one works here.
   const openJournal = (open: OpenAccount | null) => {
@@ -1331,7 +1337,9 @@ export async function main(
     let spent = false;
     let stoppedOne = false;
     try {
-      stoppedOne = await accounts.takeOver(true);
+      await accounts.takeOver(true, () => {
+        stoppedOne = true;
+      });
       // What lies here is told apart by the pairing it was added under, so that comes first.
       const lies = await accounts.exclusive(async () => {
         accounts.settle(await credentials.load());
@@ -1374,9 +1382,7 @@ export async function main(
     );
     return 2;
   } else if (stored && stored.server !== parsed.server) {
-    console.error(
-      `runner: this machine is already paired to ${stored.server}. Remove it on that deployment's Devices screen before pointing it somewhere else.`,
-    );
+    console.error(pairedElsewhere(stored.server));
     return 2;
   } else {
     const until = Date.now() + IN_USE_WAIT_MS;
@@ -1386,7 +1392,10 @@ export async function main(
         account = await accounts.exclusive(async () => {
           // Whoever was waited for may have connected this computer to another account.
           const now = await credentials.load();
-          if (now?.server !== parsed.server) return null;
+          if (now?.server !== parsed.server) {
+            if (now) elsewhere = now.server;
+            return null;
+          }
           ({ token, deviceId } = now);
           const mine = accounts.settle(now);
           openJournal(mine);
@@ -1407,7 +1416,7 @@ export async function main(
   }
   if (!account || !journal) {
     // Between the two looks at its token, this computer was connected to another server, or to none.
-    console.error(NOT_CONNECTED);
+    console.error(elsewhere ? pairedElsewhere(elsewhere) : NOT_CONNECTED);
     return 2;
   }
   const accountId = account.id;

@@ -395,10 +395,8 @@ test("a code that is refused beside a running runner: it says that one was stopp
   expect(pc.told("jia")).toEqual({ folders: ["合同"], apps: ["甲的邮箱"] });
 }, 60_000);
 
-test("a runner of a version from before that still runs: nothing changes hands, and the code is not spent", async () => {
-  const pc = await jias();
-  await pc.stop();
-  // It cannot be asked to end, and would go on reading whatever lies here as 甲's.
+/** A runner of a version from before: it has the journal open, and cannot be asked to end. */
+async function olderRunner(pc: { data: string }) {
   const old = Bun.spawn(
     [
       "bun",
@@ -415,6 +413,14 @@ test("a runner of a version from before that still runs: nothing changes hands, 
   );
   cleanups.push(() => old.kill());
   await old.stdout.getReader().read();
+  return old;
+}
+
+test("a runner of a version from before that still runs: nothing changes hands, and the code is not spent", async () => {
+  const pc = await jias();
+  await pc.stop();
+  // It cannot be asked to end, and would go on reading whatever lies here as 甲's.
+  const old = await olderRunner(pc);
   const asked = pc.server.registered.length;
   const code = pc.server.code("yi");
   await expect(pc.start("yi", code)).rejects.toThrow("还有另一个设备端在运行");
@@ -424,6 +430,68 @@ test("a runner of a version from before that still runs: nothing changes hands, 
   await old.exited;
   await pc.start("yi", code);
   expect(pc.told("yi")).toEqual(NOTHING);
+}, 60_000);
+
+test("a runner that was stopped for a pairing is spoken of whatever then went wrong, with a way on when its token is over", async () => {
+  const args = ["--name", "pc", "--interval", "5"];
+  // One of this version ends, and one of an older version stays.
+  const first = await jias();
+  await olderRunner(first);
+  const refused = first.spawn([
+    ...["--server", first.server.url, ...args],
+    ...["--pair", first.server.code("yi")],
+  ]);
+  await refused.exited;
+  const said = await new Response(refused.stderr).text();
+  expect(said).toContain("原来在运行的设备端已经停下");
+  expect(said).toContain("还有另一个设备端在运行");
+
+  // The code was taken, so the token before is over, and the new one could not be written down.
+  let accepted: (() => unknown) | undefined;
+  const second = await jias({ accepted: () => accepted?.() });
+  accepted = () => {
+    const state = join(second.data, "runner-state.json");
+    rmSync(state);
+    mkdirSync(join(state, "in the way"), { recursive: true });
+  };
+  const lost = second.spawn([
+    ...["--server", second.server.url, ...args],
+    ...["--pair", second.server.code("jia")],
+  ]);
+  expect(await lost.exited).not.toBe(0);
+  expect(await new Response(lost.stderr).text()).toContain(
+    "还是连不上，就用一个新的配对码连接",
+  );
+}, 60_000);
+
+test("a runner that starts while the computer is being connected to another server says which one it is connected to", async () => {
+  const pc = await jias();
+  await pc.stop();
+  const args = ["--name", "pc", "--interval", "5"];
+  let late: ReturnType<typeof pc.spawn> | undefined;
+  const other = fakeDeployment({
+    accepted: () => {
+      late = pc.spawn(["--server", pc.server.url, ...args]);
+      return until("it waits", () =>
+        existsSync(join(pc.data, "runner-accounts", "leave")),
+      );
+    },
+  });
+  cleanups.push(other.stop);
+  const pairing = pc.spawn([
+    ...["--server", other.url, ...args],
+    ...["--pair", other.code("yi")],
+  ]);
+  cleanups.push(async () => {
+    for (const child of [pairing, late]) child?.kill();
+    await Promise.all([pairing.exited, late?.exited]);
+  });
+  await pairing.exited;
+  expect(await late?.exited).toBe(2);
+  expect(await new Response(late?.stderr as ReadableStream).text()).toContain(
+    `already paired to ${other.url}`,
+  );
+  expect(pc.server.online("jia")).toBe(false);
 }, 60_000);
 
 // Ctrl-C, a service manager, a closed terminal and Ctrl-\.
@@ -451,6 +519,7 @@ test("a runner started to outlive its terminal does", async () => {
   if (process.platform === "win32") return;
   const pc = await jias();
   await pc.stop();
+  await until("the one before is gone", () => !pc.server.online("jia"));
   const child = Bun.spawn(
     [
       ...["nohup", "bun", RUNNER, "--data-dir", pc.data],

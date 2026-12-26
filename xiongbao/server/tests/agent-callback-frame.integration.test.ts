@@ -20,6 +20,7 @@ import {
   mcpServers,
   mcpTools,
   users,
+  verifications,
   workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
@@ -430,9 +431,13 @@ describe("a callback with a Bot's own token", () => {
     }
   });
 
-  test.each(["once the account was back", "during the cut"])(
-    "signed before the cut of its person's 熊宝 account, is still refused when the server restarted %s; one signed since the account is back is not",
-    async (restarted) => {
+  test.each([
+    ["once the account was back", "known"],
+    ["during the cut", "known"],
+    ["during the cut", "unknown"],
+  ])(
+    "for a run accepted before the cut of its person's 熊宝 account, is still refused when the server restarted %s (moment of the cut: %s); one signed since the account is back is not",
+    async (restarted, moment) => {
       const { botId, token } = await createBot("private");
       const accountId = randomUUID();
       let disabled = false;
@@ -448,13 +453,14 @@ describe("a callback with a Bot's own token", () => {
         },
         createUser: nobody,
       });
-      const sign = (endsWithAccount?: string) =>
+      const sign = (endsWithAccount?: string, acceptedAt?: number) =>
         mintRunAssertion(
           {
             botId,
             actorId: owner.id,
             runId: `${suite}-${randomUUID()}`,
             ...(endsWithAccount ? { endsWithAccount } : {}),
+            ...(acceptedAt ? { acceptedAt } : {}),
           },
           KEY,
         );
@@ -467,6 +473,7 @@ describe("a callback with a Bot's own token", () => {
             set: { accountId, disabled: false },
           }),
       );
+      const accepted = Date.now();
       const [ends, asOwn] = [sign(`${suite}-${randomUUID()}`), sign()];
       let running = await ownProcess();
       const use = async (run: string) =>
@@ -479,16 +486,28 @@ describe("a callback with a Bot's own token", () => {
           running.stop();
           running = await ownProcess();
         } else expect(await use(ends)).toBe(401);
+        // Its Bot was still getting ready at the cut: signed after it, for a run accepted before it.
+        const late = sign(`${suite}-${randomUUID()}`, accepted);
+        // The cut was made by a version that kept no moment of it.
+        if (moment === "unknown")
+          await asPlatform(() =>
+            database
+              .delete(verifications)
+              .where(eq(verifications.id, `xiongbao-account-cut:${owner.id}`)),
+          );
         disabled = false;
         expect(await service.check(accountId)).toBe("active");
         if (restarted !== "during the cut") {
           running.stop();
           running = await ownProcess();
         }
-        const since = sign(`${suite}-${randomUUID()}`);
-        expect([await use(ends), await use(asOwn), await use(since)]).toEqual([
-          401, 200, 200,
-        ]);
+        const since = sign(`${suite}-${randomUUID()}`, Date.now());
+        expect([
+          await use(ends),
+          await use(late),
+          await use(asOwn),
+          await use(since),
+        ]).toEqual([401, 401, 200, 200]);
       } finally {
         running.stop();
       }

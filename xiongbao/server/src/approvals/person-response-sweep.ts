@@ -5,6 +5,7 @@ import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
 import type { RunAssertion } from "../agents/callback-token";
 import type { AgentActor } from "../agents/profile-types";
+import type { AuditInitiator } from "../audit";
 import type { ChannelStore } from "../channels/routes";
 import type { DeliveryScope } from "../delivery/types";
 import type { ResponsibilityStore } from "../responsibilities/types";
@@ -64,6 +65,11 @@ export function createPersonResponseTick(deps: {
   board?: Pick<TaskProjector, "finished">;
   /** Whether this person's account is disabled now (`accessLost`, tenant/access.ts). */
   accessLost?: (ownerUserId: string) => Promise<boolean>;
+  /** The crew's run that asked was called off by its person since: their answer carries nothing on. */
+  calledOff?: (
+    tenantId: string,
+    initiator: AuditInitiator | undefined,
+  ) => Promise<boolean>;
   /** An answer its person's 熊宝 account was cut on goes back to them (`reopenStoppedAnswer`). */
   reopen?: (item: {
     key: string;
@@ -180,6 +186,15 @@ export function createPersonResponseTick(deps: {
             if (putBack) return;
             if (await voided()) return;
             if (await givenBack()) return;
+            if (await deps.calledOff?.(tenantId, payload.question.initiator)) {
+              await leftUndone(tenantId, item, undefined);
+              await approvalQueue.finish({
+                kind: item.kind,
+                key: item.key,
+                owner: personResponseOwner,
+              });
+              return;
+            }
             await authoriseQuestion(payload.question);
             const answerId = questionAnswerId(item.key, payload.question);
             const outcome = await resumePersonQuestion({

@@ -37,9 +37,9 @@ import {
   takeLocalRunTicket,
 } from "../approvals/continuation-target-local";
 import {
-  NOT_COMING_BACK,
   parkedNote,
   waitsAtComputer,
+  wentOnNote,
 } from "../computer/nobody-came";
 import type { Database } from "../db/client";
 import { loggable } from "../db/query-failure";
@@ -53,10 +53,11 @@ import {
 import { SYSTEM_TENANT } from "../db/schema/tenant";
 import type { RunStopSignal } from "../ha/replica-coordinator";
 import { isPhoneTaskThread } from "../phone-tasks/turn-scope";
-import { noteOnParkedStep } from "../pipeline/parked";
+import { noteOnParkedStep, runAborted } from "../pipeline/parked";
 import { isProjectWikiThread } from "../project-wiki/turn-scope";
 import type { QuotaService } from "../quota/limits";
 import { HELD_EVENT_COUNT, RUN_STALE_MS } from "../recovery/interrupted-runs";
+import { mayHaveActed } from "../tasks/acted";
 import {
   createDelivery,
   type Delivery,
@@ -64,7 +65,11 @@ import {
   replyTextOf,
   runErrorOf,
 } from "../tasks/delivery";
-import { personCame, turnFailedByStream } from "../tasks/delivery-stream";
+import {
+  endsOnQuestion,
+  personCame,
+  turnFailedByStream,
+} from "../tasks/delivery-stream";
 import { withReceiptAsked } from "../tasks/delivery-tools";
 import { deliverableFromEvents, type TaskProjector } from "../tasks/projector";
 import { beginTurn, endTurn } from "../tasks/turn-cards";
@@ -80,11 +85,13 @@ import {
   type SignedInWith,
   signInGone,
   stoppedInQueue,
+  workSince,
 } from "../tenant/sign-in-frame";
 import { workingRow, workingSince } from "../tenant/working-since";
 import { runErrorCode } from "../wire-codes";
 import {
   accountCut,
+  cutSinceNoted,
   cutsHeardOf,
   endNotedRuns,
   noteRunEndsWithAccount,
@@ -1058,6 +1065,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
      * Asked before the sign-in is read: the cut takes the sessions and marks the queued work in one
      * commit, so a turn that finds it cut here also finds what the cut made of its sign-in.
      */
+    // From when its request came in, or its work was taken up: a cut since then ends it, over again or not.
+    const since = workSince();
     const cutOnArrival = accountCut(this.database, tenant).catch(() => false);
     const signIn = cutOnArrival
       .then(() => currentSignIn(tenant))
@@ -1234,14 +1243,23 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             (await accountCut(this.database, tenant)))
         )
           throw new ThreadUnavailableError(QUEUED_CUT_REASON);
-        if (endsWithAccount) noteRunEndsWithAccount(runId, tenant);
+        if (endsWithAccount) noteRunEndsWithAccount(runId, tenant, since);
         const linked = (await cutOnArrival) !== undefined;
-        if (givenUp.has(threadId)) throw new ThreadUnavailableError();
         /** Whether a cut that came since ends this turn too. */
         const cutSince = async () =>
-          (endsWithAccount && (await accountCut(this.database, tenant))) ||
+          (endsWithAccount &&
+            (await cutSinceNoted(
+              tenant,
+              runId,
+              () => accountCut(this.database, tenant),
+              this.database,
+            ))) ||
           // Queued as the cut came, taken here before it was marked, and marked since.
           (linked && (await stoppedInQueue(tenant)));
+        // Cut and let back in before it got here.
+        if (endsWithAccount && (await cutSince()))
+          throw new ThreadUnavailableError(QUEUED_CUT_REASON);
+        if (givenUp.has(threadId)) throw new ThreadUnavailableError();
         return { followed, receiptAsked, cutSince };
       })().then(
         ({ followed, receiptAsked, cutSince }) => {
@@ -1792,23 +1810,24 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const end = closed(failed);
       /*
        * Whether the turn got anywhere. Not when it only stopped for its person again; nor, with nothing to
-       * show, when they did not do what it had stopped for (`carryOnRunnerCard`) nor what it then asked, or
-       * when it said nothing.
+       * show and nothing done that could have changed something (`mayHaveActed`), when they did not do what
+       * it had stopped for (`carryOnRunnerCard`) nor what it then asked, or when it said nothing.
        */
       const waiting = endedWaiting(events);
       const unanswered =
         !deliverableRef && carried?.undone === true && !personCame(events);
-      const undone =
-        waiting !== undefined ||
-        unanswered ||
-        (!deliverableRef && saidNothing(events, earlier));
+      const nothingToShow =
+        unanswered || (!deliverableRef && saidNothing(events, earlier));
       const atComputer = waiting !== undefined && waitsAtComputer(waiting);
       const crewRunId = carried?.crewRunId;
-      // What a crew's step that stays parked says of who comes back to it.
+      // What a crew's step that stays parked says of who comes back to it, or of what was done without them.
       const note = atComputer
         ? parkedNote(waiting)
-        : unanswered && !waiting
-          ? NOT_COMING_BACK
+        : unanswered &&
+            carried?.atComputer &&
+            !waiting &&
+            !endsOnQuestion(events, false)
+          ? wentOnNote(replyTextOf(events))
           : undefined;
       void card
         .then(async () => {
@@ -1822,6 +1841,13 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               console.error("access check of an ended turn failed", error);
               return false;
             }));
+          // Another way may have been found: what was done, however it is told, is its person's to look at.
+          const undone =
+            waiting !== undefined ||
+            (nothingToShow &&
+              !(await runAsTenant(tenant, () =>
+                mayHaveActed(this.database, events),
+              ).catch(() => true)));
           // Before the card: whoever hears that it closed finds the step saying so. The card closes either way.
           if (crewRunId && note && !failed && !voided)
             await runAsTenant(tenant, () =>
@@ -1939,17 +1965,26 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       }
       /*
        * {@link stopTenant} does not see a turn on another replica that has stored nothing yet. So the turn
-       * asks for itself: now that it can be stopped, and with every heartbeat for whatever was missed.
+       * asks for itself: now that it can be stopped, and with every heartbeat for whatever was missed. One
+       * carried on for a crew's step asks the same of its run, which has nobody driving it to notice.
        */
+      const crewRunId = carried?.crewRunId;
       const stopIfRevoked = async () => {
         try {
+          const stop = () =>
+            super.stop({ threadId, runId, ...storeScope(threadId) });
           if (
             (await accessLost(this.database, tenant, since)) ||
             (await cutSince())
           )
-            await stoppingForLostAccess(() =>
-              super.stop({ threadId, runId, ...storeScope(threadId) }),
-            );
+            await stoppingForLostAccess(stop);
+          else if (
+            crewRunId &&
+            (await runAsTenant(tenant, () =>
+              runAborted(this.database, tenant, crewRunId),
+            ))
+          )
+            await stop();
         } catch (error) {
           console.error("access check of a running turn failed", error);
         }

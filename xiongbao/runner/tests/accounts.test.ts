@@ -73,9 +73,9 @@ function machine() {
       written(token);
       return next;
     });
-  const settle = (token: string | null) =>
-    accounts.exclusive(() =>
-      accounts.settle(token === null ? null : credentials(token)),
+  const settle = (token: string | null, using = accounts) =>
+    using.exclusive(() =>
+      using.settle(token === null ? null : credentials(token)),
     );
   /** One thing of each kind, so what is missing later is seen by its kind. */
   const fill = (who: string) => {
@@ -462,25 +462,28 @@ test("a folder here that this person may not look into keeps nobody out", async 
 });
 
 test("any sign that it was paired more than once, or that the files come from elsewhere: everything is put aside", async () => {
+  // Older than the token, see below.
+  const replaced = machine();
+  replaced.fill("甲");
+  const [twice, second, deeper] = await Promise.all([
+    before(),
+    before(),
+    before(),
+  ]);
+
   // Paired again later: written over, so it is younger than its file. Also a folder added since then
   // is put aside: only the clock says when that was.
-  const twice = await before();
   const { birthtimeMs } = statSync(twice.places.stateFile);
   const paired = new Date(birthtimeMs + 500_000);
   utimesSync(twice.places.stateFile, paired, paired);
   twice.fill("甲");
 
   // Something here is older than the token: the token's file is not the first one there was.
-  const replaced = machine();
-  replaced.fill("甲");
-  await Bun.sleep(1_100);
   replaced.written("old");
 
   // Another token was used here, kept under another name (`--state`), also in a folder of its own.
-  const second = await before();
   second.fill("甲");
   writeFileSync(join(second.dataDir, "other.json.actions.sqlite"), "");
-  const deeper = await before();
   deeper.fill("甲");
   mkdirSync(join(deeper.dataDir, "states"));
   writeFileSync(join(deeper.dataDir, "states", "yi.json.actions.sqlite"), "");
@@ -748,6 +751,90 @@ test("a server that did not name the account twice: what was chosen again after 
     }
     expect(pc.open().folders, way).toBe("");
   }
+});
+
+test("a server that did not name the account for a while: what could not be brought back is not the latest for having been tried", async () => {
+  // On the next start, or when it is connected again; and what was chosen instead is kept or taken back.
+  for (const way of ["started", "connected"])
+    for (const kept of [true, false]) {
+      const pc = shared();
+      const between = pc.connect("token-yi-2", undefined);
+      pc.accounts.named(between.id, "yi");
+      let inUse = true;
+      const runner = createAccounts(pc.places, {
+        patienceMs: 0,
+        rename: (from, to) => {
+          if (inUse && String(from).endsWith("runner-roots.json"))
+            throw Object.assign(new Error("in use"), { code: "EBUSY" });
+          renameSync(from, to);
+        },
+      });
+      await runner.takeOver();
+      if (way === "started")
+        expect(() => pc.settle("token-yi-2", runner)).toThrow(FilesInUse);
+      else pc.connect("token-yi-3", "yi", runner);
+      expect(pc.open()).toEqual(allOf(""));
+      inUse = false;
+
+      pc.fill("新");
+      pc.accounts.choseAgain(between.id, "folders");
+      pc.accounts.choseAgain(between.id, "apps");
+      if (!kept) {
+        createRootRegistry({ dataDir: pc.dataDir }).remove("新");
+        createAppRegistry({ dataDir: pc.dataDir }).remove("新");
+      }
+      pc.connect("token-jia-2", "jia", runner);
+      pc.connect("token-yi-4", "yi", runner);
+      expect(pc.open().folders, `${way} ${kept}`).toBe(kept ? "新" : "");
+      expect(pc.open().apps, `${way} ${kept}`).toBe(kept ? "新" : "");
+    }
+});
+
+test("a connection that is cut off does not make what was replaced the latest", () => {
+  for (const kept of [true, false]) {
+    const pc = shared();
+    const between = pc.connect("token-yi-2", undefined);
+    pc.fill("新");
+    pc.accounts.choseAgain(between.id, "folders");
+    // Named this time, so it goes for the box from before; and ends on the way, with no token written.
+    let moves = 0;
+    const gone = createAccounts(pc.places, {
+      rename: (from, to) => {
+        moves += 1;
+        if (moves > 9) throw new Error("ended here");
+        renameSync(from, to);
+      },
+    });
+    expect(() => pc.connect("token-yi-3", "yi", gone)).toThrow();
+    pc.settle("token-yi-2");
+    expect(pc.open()).toEqual(allOf("新"));
+    pc.accounts.named(between.id, "yi");
+    if (!kept) {
+      createRootRegistry({ dataDir: pc.dataDir }).remove("新");
+      createAppRegistry({ dataDir: pc.dataDir }).remove("新");
+      for (const folder of ["runner-workspace", "runner-projects"])
+        rmSync(join(pc.dataDir, folder), { recursive: true });
+      rmSync(pc.places.profileRoot, { recursive: true });
+    }
+    pc.connect("token-jia-2", "jia");
+    pc.connect("token-yi-4", "yi");
+    expect(pc.open().folders, String(kept)).toBe(kept ? "新" : "");
+  }
+});
+
+test("connecting the same account again does not hang on whether another one's note can be read", () => {
+  const pc = shared();
+  const empty = pc.connect("token-bing", "bing");
+  const other = createAccounts(pc.places, {
+    patienceMs: 0,
+    read: (file) => {
+      if (file.includes(ACCOUNTS_DIR))
+        throw Object.assign(new Error("in use"), { code: "EBUSY" });
+      return readFileSync(file, "utf8");
+    },
+  });
+  expect(pc.connect("token-bing-2", "bing", other).id).toBe(empty.id);
+  expect(pc.settle("token-bing-2")?.id).toBe(empty.id);
 });
 
 test("a server that did not name the account for a while: what is empty never stands in for what the account has", async () => {

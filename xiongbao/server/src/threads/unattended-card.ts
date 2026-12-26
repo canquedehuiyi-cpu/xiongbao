@@ -77,6 +77,8 @@ export function suppressedCardRef(): string | undefined {
 export type CarriedOn = {
   /** The person did not do what the turn stopped for: declined, called off, or never came. */
   undone?: boolean;
+  /** What it stopped for was its person at the computer, or signing in to a site: not an approval. */
+  atComputer?: boolean;
   /** The card is a step's of this crew's run, which closes it with the step. */
   crewRunId?: string;
   /** The card is an automation's firing's. */

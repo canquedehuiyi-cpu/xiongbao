@@ -90,7 +90,7 @@ export async function endsWaitAtCut(
   const { runId } = (continuation ?? {}) as { runId?: unknown };
   if (
     typeof runId !== "string" ||
-    !(await cutSinceNoted(ownerUserId, runId, async () => cutNow))
+    !(await cutSinceNoted(ownerUserId, runId, async () => cutNow, transaction))
   )
     return false;
   const work = await arrangedBy(
