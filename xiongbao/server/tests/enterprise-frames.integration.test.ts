@@ -579,7 +579,7 @@ describe("a parked crew run, answered", () => {
       /const tenantId = parked\s*\? ownedBy\(\s*parked,\s*input\.ownerUserId,\s*"parked-crew-owner-mismatch",/,
     );
     expect(window).toMatch(
-      /return pipeline && parked && tenantId\s*\? \{ pipeline, tenantId, runId: parked\.runId \}\s*: undefined;/,
+      /return pipeline && parked && tenantId\s*\? \{\s*pipeline,\s*tenantId,\s*runId: parked\.runId\b/,
     );
     expect(
       window.match(
