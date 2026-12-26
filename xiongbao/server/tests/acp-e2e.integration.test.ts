@@ -2126,7 +2126,11 @@ describe("an external employee, end to end", () => {
     await d.remove();
     await until(() => run.state.done, "the run to end");
     expect(texts(run.events)).toBe("在做。这件活已取消。");
-    expect((await d.approvalRows())[0]?.status).toBe("denied");
+    await until(
+      async () => (await d.approvalRows())[0]?.status === "denied",
+      "the request to be over",
+      5_000,
+    );
     await until(
       () => d.received().some(({ method }) => method === "session/cancel"),
       "the agent to be told",
