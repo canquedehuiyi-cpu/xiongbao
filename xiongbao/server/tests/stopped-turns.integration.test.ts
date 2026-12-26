@@ -57,6 +57,7 @@ import { createTaskTurn } from "../src/tasks/turn";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import { FLUSH_EVERY_MS } from "../src/threads/run-event-writer";
 import { turnForCard } from "../src/threads/unattended-card";
 import { accountEmail } from "../src/xiongbao-account/identity";
 import { createAccountService } from "../src/xiongbao-account/service";
@@ -471,7 +472,7 @@ test.concurrent.each(WAYS)(
   20_000,
 );
 
-/** 这一轮在看板上的卡，等它收尾。 */
+/** 这一轮在看板上的卡，等它收尾。管理员停用的，要到它下一次报平安（`FLUSH_EVERY_MS`）才知道。 */
 async function cardOf({ who, runId }: Started, taskId?: string) {
   const ended = async () => {
     const [card] = await runAsTenant(who.id, () =>
@@ -489,7 +490,8 @@ async function cardOf({ who, runId }: Started, taskId?: string) {
       ? card
       : undefined;
   };
-  for (let tries = 0; tries < 100; tries += 1) {
+  const until = Date.now() + 2 * FLUSH_EVERY_MS;
+  while (Date.now() < until) {
     const card = await ended();
     if (card) return card;
     await Bun.sleep(50);

@@ -28,6 +28,13 @@ const ON_ITS_WAY_MS = 10 * 60_000;
 
 const keyOf = (userId: string) => `put-out:${userId}`;
 
+/**
+ * What such a row is called while the account has to be gone through a second time
+ * (`xiongbao-account/unbound.ts`): the administrator's transaction did not see what somebody let through
+ * just before it was still setting up.
+ */
+const TO_GO_THROUGH = "put-out:to-go-through";
+
 /** In the transaction that puts them out. */
 export async function notePutOut(
   transaction: Pick<Database, "insert">,
@@ -46,14 +53,59 @@ export async function notePutOut(
     });
 }
 
-/** Nothing once it is too long ago to matter to anything. */
+/** In the same transaction, after it. */
+export async function noteToGoThrough(
+  transaction: Pick<Database, "update">,
+  userId: string,
+): Promise<void> {
+  await transaction
+    .update(verifications)
+    .set({ identifier: TO_GO_THROUGH })
+    .where(eq(verifications.id, keyOf(userId)));
+}
+
+/** Whose accounts can be gone through now: what was on its way there has arrived. */
+export async function dueToGoThrough(
+  database: Pick<Database, "select">,
+): Promise<{ userId: string; at: number }[]> {
+  const rows = await asPlatform(() =>
+    database
+      .select({ id: verifications.id, value: verifications.value })
+      .from(verifications)
+      .where(eq(verifications.identifier, TO_GO_THROUGH)),
+  );
+  return rows
+    .map(({ id, value }) => ({
+      userId: id.slice(keyOf("").length),
+      at: Number(value),
+    }))
+    .filter(({ at }) => at + ON_ITS_WAY_MS <= Date.now());
+}
+
+/** Unless somebody has been put out of it again since `at`. */
+export async function noteGoneThrough(
+  database: Pick<Database, "update">,
+  { userId, at }: { userId: string; at: number },
+): Promise<void> {
+  const id = keyOf(userId);
+  await asPlatform(() =>
+    database
+      .update(verifications)
+      .set({ identifier: id })
+      .where(
+        and(eq(verifications.id, id), eq(verifications.value, String(at))),
+      ),
+  );
+}
+
+/** Nothing once it is too long ago to matter to anything. `toGoThrough`: {@link noteToGoThrough}. */
 export async function lastPutOut(
   database: Pick<Database, "select">,
   userId: string,
-): Promise<number | undefined> {
+): Promise<{ at: number; toGoThrough: boolean } | undefined> {
   const [last] = await asPlatform(() =>
     database
-      .select({ at: verifications.value })
+      .select({ at: verifications.value, state: verifications.identifier })
       .from(verifications)
       .where(
         and(
@@ -62,17 +114,24 @@ export async function lastPutOut(
         ),
       ),
   );
-  return last && Number(last.at);
+  return (
+    last && { at: Number(last.at), toGoThrough: last.state === TO_GO_THROUGH }
+  );
 }
 
-/** Whether it is so short ago that what arrives now may have been let through before. */
+/**
+ * Whether it is so short ago that what arrives now may have been let through before, or what arrived then
+ * has not been gone through yet.
+ */
 export async function justPutOut(
   database: Pick<Database, "select">,
   userId: string,
   within = ON_ITS_WAY_MS,
 ): Promise<boolean> {
-  const at = await lastPutOut(database, userId);
-  return at !== undefined && Date.now() < at + within;
+  const last = await lastPutOut(database, userId);
+  return (
+    last !== undefined && (last.toGoThrough || Date.now() < last.at + within)
+  );
 }
 
 /**
@@ -88,9 +147,8 @@ export async function openedBeforePutOut(
   openedAt: Date,
   byToken = false,
 ): Promise<boolean> {
-  const at = await lastPutOut(database, userId);
-  if (at === undefined) return false;
-  if (openedAt.getTime() > at + ON_ITS_WAY_MS) return false;
+  const last = await lastPutOut(database, userId);
+  if (!last || openedAt.getTime() > last.at + ON_ITS_WAY_MS) return false;
   if (byToken) return true;
   const [session] = await asPlatform(() =>
     database

@@ -878,7 +878,7 @@ import {
   ACCOUNT_NOTICE_ROUTE,
   createAccountNoticeRoutes,
 } from "./xiongbao-account/status-routes";
-import { createUnboundCut } from "./xiongbao-account/unbound";
+import { createUnboundCut, goThroughUnbound } from "./xiongbao-account/unbound";
 
 const config = loadConfig();
 // Before anything resolves a capability or reads an enterprise setting. See edition.ts.
@@ -5710,6 +5710,11 @@ await startupLifecycle.run(async (startup) => {
       (resource) => resource.stop(),
     );
   }
+  // 管理员解掉的对应过一会儿再收一遍。现在接没接熊宝账号都看：关掉它以前解掉的也要收完。
+  startup.acquireSync(
+    () => repeatAfterEach(() => goThroughUnbound(accountWork), 60_000),
+    (resource) => resource.stop(),
+  );
 
   /*
    * Check-ins: a Bot reading its owner's apps quietly in the background, restricted to reads by its
@@ -7416,7 +7421,11 @@ await startupLifecycle.run(async (startup) => {
                     tellEndedWait,
                   ),
                 abortRun: accountWork.abortRun,
-                stopRunning: stopAccountWork,
+                stopRunning: async (userId) => {
+                  await stopAccountWork(userId);
+                  // What it still set up before it stopped.
+                  await pauseWork(userId);
+                },
               }),
             ),
           }

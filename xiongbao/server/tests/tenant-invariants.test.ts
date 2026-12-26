@@ -199,8 +199,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/auth/invitations.ts": { "asPlatform(": 1 },
   // Asked about a person whose page is opened or whose work goes on, with no request of theirs behind it: when
   // somebody was put out of that account, and whether it has a session as old as the page. Both only read, and
-  // only that account's own rows.
-  "src/auth/put-out.ts": { "asPlatform(": 2 },
+  // only that account's own rows. The other two are the server's own look, once a minute, at which of those
+  // accounts are still to be gone through a second time, and the note that one has been: no request reaches them.
+  "src/auth/put-out.ts": { "asPlatform(": 4 },
   "src/auth/role-writer-lifecycle.ts": { 'runAsTenant("platform"': 3 },
   // Once at start-up, for a deployment with a company directory: who has the entry of somebody it had
   // stopped, which an older version may have let through. Nobody's request reaches it.
