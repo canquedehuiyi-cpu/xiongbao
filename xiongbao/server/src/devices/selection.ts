@@ -1,7 +1,6 @@
 import { ComputerUnavailableError } from "../computer/client";
 import { localAppsAllowed } from "../computer/gateway";
 import type { ComputerProvider } from "../computer/provider";
-import { OFFLINE_AFTER_MS } from "../db/schema/devices";
 import type { DispatchTarget } from "./channel";
 
 /**
@@ -179,9 +178,6 @@ export type PersonDeviceSelector = {
 
 export type PersonDevice = DeviceCandidate & { pairedAt: Date };
 
-/** As long as a machine takes to be shown away: one acted on more recently than this is in use. */
-const QUIET_MS = OFFLINE_AFTER_MS;
-
 /**
  * Which of a person's machines their coworkers look at and act on in cloud mode, where a paired
  * machine is the person's own desktop and local apps and nothing else.
@@ -193,16 +189,19 @@ const QUIET_MS = OFFLINE_AFTER_MS;
  * one heard from last, to be named as away.
  *
  * The connected machine last acted on is kept while it is connected or was heard from just now, so
- * neither a short drop nor another computer waking up moves a task to another desk. One paired after it
- * had gone quiet does: the person was asked for a computer because this one was away, and connected
- * that one, so this one coming back in between must not take the task. That is all this process
- * remembers: after a restart the same rule picks again from what is stored.
+ * neither a short drop, nor another computer waking up, nor pairing one more while it is there moves a
+ * task to another desk. One paired since then does once this one has been away: the person was asked for
+ * a computer because it was, and connected that one, so this one coming back in between must not take
+ * the task. That is all this process remembers: after a restart the same rule picks again from what is
+ * stored.
  */
 export function createPersonDeviceSelector(options: {
   ownerOf: DeviceSelectorOptions["ownerOf"];
   /** The person's registered machines, most recently seen first. */
   devicesOf: (tenantId: string) => Promise<PersonDevice[]>;
   isReachable: DeviceSelectorOptions["isReachable"];
+  /** Since when the machine has been there without a gap (ms), null when it is not there now. */
+  presentSince: (target: DispatchTarget) => number | null;
   now?: () => number;
 }): PersonDeviceSelector {
   const now = options.now ?? Date.now;
@@ -220,14 +219,20 @@ export function createPersonDeviceSelector(options: {
       )[0];
     const last = inUse.get(tenantId);
     const kept = devices.find((device) => device.deviceId === last?.deviceId);
+    const since = last
+      ? options.presentSince({ tenantId, deviceId: last.deviceId })
+      : null;
     const replaced =
       last !== undefined &&
-      devices.some(
-        (device) =>
+      devices.some((device) => {
+        const paired = device.pairedAt.getTime();
+        return (
           device.deviceId !== last.deviceId &&
-          device.pairedAt.getTime() > last.at + QUIET_MS &&
-          connected(device),
-      );
+          paired > last.at &&
+          (since === null || since > paired) &&
+          connected(device)
+        );
+      });
     const device =
       kept && !replaced && (kept.online || connected(kept))
         ? kept

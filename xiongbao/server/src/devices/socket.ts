@@ -240,6 +240,7 @@ export async function runnerMessage(
       reportedRoots(frame.roots),
       reportedApps(frame.apps),
     );
+    channel.heard({ tenantId, deviceId });
     // --- desktop control (sub-project 2) ---
     // The owner stopped a desktop session: forget it here and record it. A failure here never costs
     // the beat its ack.

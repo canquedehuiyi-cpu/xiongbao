@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { createRunnerTransport } from "../src/computer/runner-transport";
 import type { NavigateResult } from "../src/computer/schema";
 import {
@@ -150,6 +150,40 @@ test("a connection says since when it is there; a new one starts again, and none
   expect(channel.connectedAt(tenant)).toBeGreaterThan(since as number);
   channel.revoke(tenant);
   expect(channel.connectedAt(tenant)).toBeNull();
+});
+
+test("a device is there since it was first heard from without a minute's gap, whatever its connections did", () => {
+  const minute = 60_000;
+  const start = Date.UTC(2026, 11, 26);
+  const other = { tenantId: "t-1", deviceId: "other" };
+  try {
+    setSystemTime(start);
+    const channel = createDeviceChannel();
+    expect(channel.presentSince(tenant)).toBeNull();
+    const first = channel.attach(tenant, fakeSocket([]));
+    setSystemTime(start + 0.9 * minute);
+    channel.heard(tenant);
+    // The line drops and is back within the minute: a new connection, the same presence.
+    channel.detach(first);
+    setSystemTime(start + 1.5 * minute);
+    expect(channel.presentSince(tenant)).toBe(start);
+    channel.attach(tenant, fakeSocket([]));
+    expect(channel.connectedAt(tenant)).toBe(start + 1.5 * minute);
+    expect(channel.presentSince(tenant)).toBe(start);
+    // Silent for a minute it is not there, though nobody has given its socket up yet.
+    setSystemTime(start + 2.5 * minute);
+    expect(channel.isReachable(tenant)).toBeTrue();
+    expect(channel.presentSince(tenant)).toBeNull();
+    // Another one's beat does not bring it back; its own starts again from here.
+    channel.heard(other);
+    expect(channel.presentSince(tenant)).toBeNull();
+    setSystemTime(start + 3 * minute);
+    channel.heard(tenant);
+    expect(channel.presentSince(tenant)).toBe(start + 3 * minute);
+    expect(channel.presentSince(other)).toBe(start + 2.5 * minute);
+  } finally {
+    setSystemTime();
+  }
 });
 
 test("nobody connected is said as an offline device, not as a failed action", async () => {

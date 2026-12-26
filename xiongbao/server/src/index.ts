@@ -1732,7 +1732,10 @@ await startupLifecycle.run(async (startup) => {
   };
   const deviceSelector = createDeviceSelector(deviceSelection);
   // Cloud mode: the one machine of a person that all their coworkers see (desktop and local apps).
-  const personDevices = createPersonDeviceSelector(deviceSelection);
+  const personDevices = createPersonDeviceSelector({
+    ...deviceSelection,
+    presentSince: (target) => deviceChannel.presentSince(target),
+  });
   async function deviceForBot(botId: string): Promise<DispatchTarget> {
     return await deviceSelector.forBot(botId);
   }

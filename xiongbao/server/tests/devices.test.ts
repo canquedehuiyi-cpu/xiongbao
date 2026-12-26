@@ -446,6 +446,8 @@ async function fakeSocket(tenantId: string, deviceId: string) {
 test("a heartbeat over the socket marks the machine alive and is acknowledged", async () => {
   const { device } = await pair(`${suite}-socket`, "Socket machine");
   const { sent, socket } = await fakeSocket(tenant, `${suite}-socket`);
+  const target = { tenantId: tenant, deviceId: `${suite}-socket` };
+  expect(channel.presentSince(target)).toBeNull();
 
   await runnerMessage(
     socket,
@@ -454,6 +456,7 @@ test("a heartbeat over the socket marks the machine alive and is acknowledged", 
     JSON.stringify({ type: "heartbeat" }),
   );
   expect(sent).toEqual([JSON.stringify({ type: "ack" })]);
+  expect(channel.presentSince(target)).not.toBeNull();
 
   await runAsTenant(tenant, () =>
     database
