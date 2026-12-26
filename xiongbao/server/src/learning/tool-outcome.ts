@@ -27,5 +27,7 @@ export function answerFailed(content: string): boolean {
   } catch {
     // Not JSON: judged on its opening words above.
   }
-  return /^(?:失败|出错|无法|没能|没有成功)/.test(text);
+  return /^(?:失败|出错|无法|没能|没有(?:成功|生成|提交)|(?:图片|视频)没有(?:生成出来|取到)|视频生成超时)/.test(
+    text,
+  );
 }

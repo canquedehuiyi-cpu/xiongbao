@@ -127,12 +127,16 @@ type Calls =
   | "打开网页"
   | "看一眼"
   | "更新计划"
+  | "派子代理"
+  | "问本人"
   | "发邮件";
 type Move = Says | Calls | "交图" | "模型断了";
 const CALLS: Record<Calls, [name: string, args: object]> = {
   看一眼: ["computer_snapshot", {}],
   更新计划: ["update_plan", { items: [] }],
   发邮件: ["mail_send", { to: "客户" }],
+  派子代理: ["agent", { task: "把报价发给客户" }],
+  问本人: ["ask_person", { question: SAYS.问一句 }],
   请他来: ["computer_request_help", { reason: "请登录" }],
   请他登录: ["computer_request_sign_in", { site: "https://shop.example.test" }],
   打开网页: ["computer_navigate", { url: "https://shop.example.test" }],
@@ -237,8 +241,8 @@ async function start(
     /** 轮到接着做时为什么不做了（`passwords/carry-on.ts`）。 */
     over?: string;
   } = { moves, played: 0 };
-  /** 真的做了几次：员工自己发的邮件，批准以后替他做的动作。 */
-  const did = { 发邮件: 0, 批准的动作: 0 };
+  /** 真的做了几次：员工自己或子代理发的邮件，问本人的话，批准以后替他做的动作。 */
+  const did = { 发邮件: 0, 问本人: 0, 批准的动作: 0 };
   Scripted.of.set(bot, script);
   const own = <T>(work: () => Promise<T>) => runAsTenant(id, work);
   await asPlatform(() =>
@@ -328,6 +332,29 @@ async function start(
         execute: async () => {
           did.发邮件 += 1;
           return { ok: true };
+        },
+      },
+      {
+        definition: {
+          name: "agent",
+          description: "派一个子代理",
+          parameters: { type: "object", properties: {} },
+        },
+        // 子代理发完邮件，自己的模型也断了：答的是没做成。
+        execute: async () => {
+          did.发邮件 += 1;
+          return { error: "The subagent did not finish: 429" };
+        },
+      },
+      {
+        definition: {
+          name: "ask_person",
+          description: "问本人一句",
+          parameters: { type: "object", properties: {} },
+        },
+        execute: async () => {
+          did.问本人 += 1;
+          return `${PUT_TO}本人`;
         },
       },
       {
@@ -844,12 +871,35 @@ describe("他来了，员工接着做到一半停了", () => {
     30_000,
   );
 
+  test.each([
+    ["派了子代理，它发完邮件自己也断了", "派子代理", "发邮件"],
+    ["问了本人一句", "问本人", "问本人"],
+  ] as const)(
+    "%s，模型又断了：不从头再做一遍，请本人看",
+    async (_, move, what) => {
+      const s = await start("自动任务", [
+        "请他来",
+        move,
+        "模型断了",
+        move,
+        "说发好了",
+      ]);
+      await s.carriesOn(s.answers("completed"));
+      await s.answers("completed")();
+      await Bun.sleep(100);
+      expect([s.did[what], s.script.played]).toEqual([1, 3]);
+      expect(await s.look()).toEqual(FAILED);
+    },
+    30_000,
+  );
+
   test.each(["自动任务", "群组流程"] as const)(
-    "%s，只看过页面模型就断了：什么也没做过，自己再试，做成了",
+    "%s，只看过页面、更新过计划模型就断了：什么也没做过，自己再试，做成了",
     async (kind) => {
       const s = await start(kind, [
         "请他来",
         "看一眼",
+        "更新计划",
         "模型断了",
         "发邮件",
         "说发好了",
@@ -858,7 +908,7 @@ describe("他来了，员工接着做到一半停了", () => {
         await s.answers("completed")();
         await Bun.sleep(100);
       }
-      expect([s.did.发邮件, s.script.played]).toEqual([1, 5]);
+      expect([s.did.发邮件, s.script.played]).toEqual([1, 6]);
       expect(await s.look()).toMatchObject({ 卡: "awaiting_review" });
     },
     30_000,

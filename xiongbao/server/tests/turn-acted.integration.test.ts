@@ -108,6 +108,24 @@ test.each([
     false,
   ],
   [
+    "没配好、没生成出来、应用不认这个账号",
+    [
+      ...called("generate_image", "没有生成：这个部署还没有配置生成图片的服务"),
+      ...called("generate_image", "图片没有生成出来：HTTP 500"),
+      ...called("generate_video", "视频没有生成出来：prompt was blocked"),
+      ...called(
+        app("send"),
+        "The vendor reported an error: The vendor rejected this credential (401).",
+      ),
+    ],
+    false,
+  ],
+  [
+    "应用调到一半断了，做没做说不准",
+    called(app("send"), "That tool could not be called: Request timed out"),
+    true,
+  ],
+  [
     "发出去了，没等到确认",
     called(
       "computer_click",

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { answerFailed } from "../src/learning/tool-outcome";
 import type { OutboundLookup } from "../src/net/outbound-guard";
 import { accessFor, CatalogueAuthUnknownError } from "../src/plugins/access";
 import {
@@ -12,6 +13,7 @@ import {
   withoutSecrets,
 } from "../src/plugins/catalogue";
 import { callTool, listTools, McpServerError } from "../src/plugins/mcp";
+import { failedCall } from "../src/plugins/tools";
 
 /**
  * A deployment credential that is not a bearer token: a key in a query parameter, a key in a vendor
@@ -394,6 +396,29 @@ describe("the MCP transport places the key on the request it sends", () => {
       expect(call.headers.authorization).toBeUndefined();
     }
   });
+
+  test.each([
+    [401, true],
+    [403, true],
+    [500, false],
+  ])(
+    "a call the vendor answers with %i is told as one that was not done: %p",
+    async (status, notDone) => {
+      const { impl } = recorder(() => new Response("no", { status }));
+      const error = await callTool(
+        {
+          url: header.base,
+          token: KEY,
+          placement: header,
+          outbound: { lookup: publicLookup, fetchImpl: impl },
+        },
+        "anything",
+        {},
+      ).catch((thrown: unknown) => thrown);
+      expect(failedCall(error)).toContain(String(status));
+      expect(answerFailed(failedCall(error))).toBe(notDone);
+    },
+  );
 
   test("an address credential is dialled as the rebuilt address, on the pinned host only", async () => {
     const { calls, impl } = recorder(refuse);
