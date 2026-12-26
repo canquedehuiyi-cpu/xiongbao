@@ -244,6 +244,16 @@ test("when nobody can say what is running, it is not taken for nothing", () => {
   ).toBeNull();
 });
 
+test("on Windows nothing is looked for: the device app's job object ended it, and what is in use cannot be moved", () => {
+  const { clear } = createLeftovers(places, {
+    platform: "win32",
+    look: () => {
+      throw new Error("not asked");
+    },
+  });
+  expect(clear(folders)).toBeNull();
+});
+
 test("the mark tells one data directory from another and does not say where it is", () => {
   expect(mark).toMatch(/^[0-9a-f]{32}$/);
   const other = join(scratch, "other");
