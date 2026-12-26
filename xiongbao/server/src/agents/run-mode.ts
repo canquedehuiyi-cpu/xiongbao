@@ -50,6 +50,6 @@ export function switchedOffBy(): SwitchedOff {
   const approved = approvedDecisionUnderway()?.decidedAt.toISOString();
   if (approved) return { before: approved };
   if (!initiator?.resumed?.said) return { byItself: true };
-  const { at } = initiator.resumed;
-  return at ? { before: at } : {};
+  const before = initiator.resumed.saidAt ?? initiator.resumed.at;
+  return before ? { before } : {};
 }

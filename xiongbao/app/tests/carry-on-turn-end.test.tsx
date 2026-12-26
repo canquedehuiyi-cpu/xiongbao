@@ -107,7 +107,7 @@ let takenBack = false;
 /** 「用这一台」先不回话，等到放行。 */
 let useHeld: Promise<void> | undefined;
 /** 按了停止，告诉过服务器哪几段对话里等电脑的不用做了。 */
-let gaveUp: { asked: string; ago: number }[] = [];
+let gaveUp: { asked: string; ago: number; runId?: string }[] = [];
 /** 说「停止」的头几次没有说成，怎么没说成的。 */
 let stopFails = 0;
 let stopFailsAs: "slow" | "offline" | 502 | 403 = "slow";
@@ -273,7 +273,7 @@ beforeAll(() => {
       if (/^\/api\/threads\/[^/]+\/stopped$/.test(pathname)) {
         gaveUp.push({
           asked: `${request.method} ${pathname}`,
-          ago: (await request.json()).ago,
+          ...(await request.json()),
         });
         if (stopFails-- > 0) {
           if (stopFailsAs === "offline") throw new TypeError("Failed to fetch");
@@ -753,6 +753,10 @@ test("they pressed Stop: whatever comes online afterwards, the next word is thei
   });
   // 第二次说的还是刚才按的那一下，不是现在：这期间他又交代的不算在里面。
   expect(gaveUp[1]?.ago).toBeGreaterThanOrEqual((gaveUp[0]?.ago ?? 0) + 250);
+  // 说的是停下来的这一趟：路上耽搁了，下一趟已经开始的，不会把下一趟也停了。
+  expect(gaveUp.map(({ runId }) => runId)).toEqual(
+    Array(2).fill(runs[0]?.runId),
+  );
   await waitsForThem(view);
   // 他自己按了，照说。
   await user.click(view.getByRole("button", { name: "继续刚才的事" }));

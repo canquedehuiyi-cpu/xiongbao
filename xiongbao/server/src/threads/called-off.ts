@@ -1,18 +1,26 @@
 import { type SQL, sql } from "drizzle-orm";
+import { HEARTBEAT_KEY } from "../../../shared/heartbeat";
+import { HEARTBEAT_PREFIX } from "../agents/light-model";
 import type { AuditInitiator } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import type { Database } from "../db/client";
 import {
   agentProfiles,
+  agents,
   automationFirings,
+  automations,
   botLifecycle,
   channels,
   groupBotThreads,
   groupTaskRuns,
+  heartbeatRuns,
   intelligenceChannelMappings,
+  responsibilities,
+  routines,
   taskEvents,
   tasks,
   threadRuns,
+  wakerFlowRequests,
   workItems,
 } from "../db/schema";
 import { GROUP_RUN_PREFIX } from "../pipeline/initiator";
@@ -27,9 +35,13 @@ export const CALLED_OFF = {
   moved: "你就改用了另一台电脑",
   ended: "这件活就取消或换人接手了",
   run: "这次流程就被中止了",
-  goal: "这个长期目标就暂停或删除了",
+  goal: "这个长期目标就暂停或结束了",
   routine: "这个例行任务就停用或删除了",
   automation: "这个自动任务就停用或删除了",
+  heartbeat: "这位员工的心跳就关掉了",
+  /** Queued by a server that did not write down what had arranged it, so which of them wanted it is unknown. */
+  unsaid:
+    "你就停掉了安排好的任务，这一步是升级以前排的，没有记是不是那件任务要的",
   gone: "这段对话或这位员工就被删除了",
   /** By the computer's owner, told to a colleague who was using their employee: not why. */
   withdrawn: "这位员工就停下来了",
@@ -40,10 +52,15 @@ export type CalledOff = keyof typeof CALLED_OFF;
 export type Work = {
   agentId: string;
   threadId: string;
-  /** The turn that asked for it. */
+  /** The turn that asked for it, and the one that is still part of, if any (`goesOn` in audit.ts). */
   runId?: string | undefined;
+  turn?: string | undefined;
   /** What had arranged that turn, where the person did not start it themselves ({@link arrangementOf}). */
   by?: string | undefined;
+  /** An older server queued it, which did not say (`by`). */
+  unsaid?: boolean;
+  /** It does not touch a computer: what they said about computers is not about this. */
+  noComputer?: boolean;
   /**
    * When the person last had it go on, where they did: by approving the step, or by answering what its turn
    * had asked them. Whatever they had switched off before, they want this.
@@ -78,19 +95,25 @@ type Handle = Pick<Database, "execute">;
  * the work queue: nobody claims it.
  */
 const TAKEN_BACK = "work.taken-back";
-/** What an entry counts for: an employee, a conversation, what a computer is for in one, or what arranges work. */
+/** What an entry counts for: an employee, a conversation, a turn, what a computer is for in one, or what arranges work. */
 type Scope =
   | `bot:${string}`
   | `thread:${string}`
+  | `turn:${string}`
   | `computer:${string}`
   | `goal:${string}`
   | `routine:${string}`
-  | `automation:${string}`;
+  | `automation:${string}`
+  | `heartbeat:${string}`;
 const keyOf = (tenantId: string, scope: Scope) => `${tenantId}/${scope}`;
+/** Whose work it arranged, where that is not one employee's. */
+export const ANY_EMPLOYEE = "*";
 
 /**
  * Write down that the person took back what they had asked for until `at`, or now. `before`: until just
- * before then, where what they asked for at that very moment is wanted. In their own frame.
+ * before then, where what they asked for at that very moment is wanted. `agentId`: whose work it arranged.
+ * `runId`: the turn they stopped; what begins after it is not taken back, however late this is written.
+ * In their own frame.
  */
 export async function writeTakenBack(
   handle: Handle,
@@ -101,9 +124,23 @@ export async function writeTakenBack(
     before,
     why,
     deviceId,
-  }: { at?: string; before?: string; why: CalledOff; deviceId?: string },
+    agentId,
+    runId,
+  }: {
+    at?: string;
+    before?: string;
+    why: CalledOff;
+    deviceId?: string;
+    agentId?: string;
+    runId?: string;
+  },
 ): Promise<void> {
-  const said = JSON.stringify({ why, ...(deviceId ? { deviceId } : {}) });
+  const said = JSON.stringify({
+    why,
+    ...(deviceId ? { deviceId } : {}),
+    ...(agentId ? { agentId } : {}),
+    ...(runId ? { runId } : {}),
+  });
   const until = before
     ? sql`${moment(before)} - interval '1 microsecond'`
     : at
@@ -164,7 +201,7 @@ export async function askedAt(
   return (asked as { at: string }).at;
 }
 
-/** What had arranged a turn, in one word: a goal, a routine, an automation's firing, a crew's run. */
+/** What had arranged a turn, in one word: a goal, a routine, an automation's firing, a crew's run, a heartbeat. */
 export function arrangementOf(
   asked: AuditInitiator | null | undefined,
 ): string | undefined {
@@ -175,46 +212,75 @@ export function arrangementOf(
   if (firing) return `firing:${firing}`;
   if (initiator.id.startsWith(GROUP_RUN_PREFIX))
     return `run:${initiator.id.slice(GROUP_RUN_PREFIX.length)}`;
-  // The rest are the server's own rounds (follow-ups, check-ins, a card's reminders): nothing to switch off.
+  if (initiator.id.startsWith(HEARTBEAT_PREFIX))
+    return `heartbeat:${initiator.id.slice(HEARTBEAT_PREFIX.length)}`;
+  // The rest are the server's own rounds (follow-ups, check-ins, a card's reminders): nothing to switch off,
+  // or, like a check-in, nothing that changes anything.
   return initiator.id.startsWith("routine_")
     ? `routine:${initiator.id}`
     : undefined;
 }
 
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/** A crew's run and those it was started from, outermost included. */
+const runsOf = (runId: string) => sql`runs as (
+  select id, parent_run_id, status from ${groupTaskRuns} where id::text = ${runId}
+  union select outer_run.id, outer_run.parent_run_id, outer_run.status
+    from ${groupTaskRuns} outer_run join runs on outer_run.id = runs.parent_run_id)`;
+
 /**
- * Whether what had arranged this was switched off or deleted by the person. Not asked about a turn going
- * on: that is let finish. `off`: also when that was before the turn began and it is off still. A colleague
- * it was handed to begins later, and so does a turn that waited for its conversation or for somebody who
- * never came: nobody asked for it again.
+ * What to look for among the marks when it is to be known whether what had arranged this was switched off
+ * or deleted by the person: the key it goes by, since when it has been at work, and whether it is on now.
+ * `tables`: what the three are read from, looked up once. Not asked about a turn going on: that is let finish.
  */
-function arrangementOff(
+function arrangement(
   tenantId: string,
   by: string,
-  since: SQL,
-  off: boolean,
-): SQL | undefined {
+): { tables?: SQL; key: SQL; began?: SQL; on: SQL } | undefined {
   const kind = by.slice(0, by.indexOf(":"));
   const named = by.slice(kind.length + 1);
-  if (kind === "goal" || kind === "routine")
-    return sql`(mark.key = ${keyOf(tenantId, `${kind}:${named}`)}
-      and (mark.finished_at >= ${since}${off ? sql` or mark.payload->>'again' is null` : sql``}))`;
-  // One firing: what was switched off before it is about earlier ones.
-  if (kind === "firing")
-    return sql`exists (select 1 from ${automationFirings} firing where firing.id::text = ${named}
-      and mark.key = ${keyOf(tenantId, "automation:")}::text || firing.automation_id::text
-      and (mark.finished_at >= ${since}${off ? sql` or (mark.finished_at >= firing.created_at and mark.payload->>'again' is null)` : sql``}))`;
-  return undefined;
+  if (kind === "goal")
+    return {
+      key: sql`${keyOf(tenantId, `goal:${named}`)}::text`,
+      on: sql`exists (select 1 from ${responsibilities} where id = ${named} and status = 'active')`,
+    };
+  if (kind === "routine")
+    return {
+      key: sql`${keyOf(tenantId, `routine:${named}`)}::text`,
+      on: sql`exists (select 1 from ${routines} where id = ${named} and enabled)`,
+    };
+  if (!UUID.test(named)) return undefined;
+  if (kind === "heartbeat")
+    return {
+      tables: sql`beat as (select agent_id from ${heartbeatRuns} where id = ${named}::uuid)`,
+      key: sql`${keyOf(tenantId, "heartbeat:")}::text || (select agent_id from beat)`,
+      on: sql`exists (select 1 from ${agents} where id = (select agent_id from beat)
+        and configuration->${HEARTBEAT_KEY}::text->>'enabled' = 'true')`,
+    };
+  // One firing, or the crew's run an automation had begun: what was switched off before is about earlier ones.
+  const firing =
+    kind === "firing"
+      ? sql`select automation_id, created_at from ${automationFirings} where id = ${named}::uuid`
+      : kind === "run"
+        ? sql`select firing.automation_id, firing.created_at
+            from runs join ${wakerFlowRequests} request on request.tenant_id = ${tenantId} and request.run_id = runs.id
+            join ${automationFirings} firing on firing.id = request.request_id limit 1`
+        : undefined;
+  if (!firing) return undefined;
+  return {
+    tables: sql`${kind === "run" ? sql`${runsOf(named)}, ` : sql``}firing as (${firing})`,
+    key: sql`${keyOf(tenantId, "automation:")}::text || (select automation_id::text from firing)`,
+    began: sql`(select created_at from firing)`,
+    on: sql`exists (select 1 from ${automations}
+      where id = (select automation_id from firing) and enabled and deleted_at is null)`,
+  };
 }
 
 /** Whether the crew's run it was done in was aborted, which is of that run alone. */
 const runAborted = (runId: string) =>
   // A run inside it may be over already when the outer one is aborted.
-  sql`exists (
-    with recursive runs as (
-      select id, parent_run_id, status from ${groupTaskRuns} where id::text = ${runId}
-      union select outer_run.id, outer_run.parent_run_id, outer_run.status
-        from ${groupTaskRuns} outer_run join runs on outer_run.id = runs.parent_run_id)
-    select 1 from runs where status = 'aborted')`;
+  sql`exists (with recursive ${runsOf(runId)} select 1 from runs where status = 'aborted')`;
 
 /**
  * Whether the person took this work back after `since`, and how.
@@ -238,30 +304,47 @@ export async function calledOff(
   about: About,
   marksSince: Moment = since,
 ): Promise<CalledOff | undefined> {
-  const { agentId, threadId, runId, by, decidedAt, deviceId } = work;
+  const { agentId, threadId, runId, turn, by, decidedAt, deviceId } = work;
   const cases: SQL[] = [];
   const when = (why: CalledOff, is: SQL) =>
     cases.push(sql`when ${is} then ${why}::text`);
   const scopes: Scope[] = [`bot:${agentId}`, `thread:${threadId}`];
+  for (const id of [runId, turn]) if (id) scopes.push(`turn:${id}`);
   // What they said on the computer's card a card asks about itself (`goesOn` in `devices/store.ts`).
-  if (about !== "speaking") scopes.push(`computer:${threadId}`);
+  if (about !== "speaking" && !work.noComputer)
+    scopes.push(`computer:${threadId}`);
   const keys = scopes.map((scope) => sql`${keyOf(tenantId, scope)}`);
   const arranged =
     by && (about === "waiting" || about === "approved")
-      ? arrangementOff(
-          tenantId,
-          by,
-          moment(marksSince),
-          about === "waiting" && !decidedAt,
-        )
+      ? arrangement(tenantId, by)
       : undefined;
+  /*
+   * Switched off since; or before the turn began, and off still. A colleague it was handed to begins later,
+   * and so does a turn that waited for its conversation or for somebody who never came: nobody asked for it
+   * again.
+   */
+  const offStill =
+    about === "waiting" && !decidedAt
+      ? sql` or (mark.payload->>'again' is null and not ${arranged?.on ?? sql`true`}
+          ${arranged?.began ? sql`and mark.finished_at >= ${arranged.began}` : sql``})`
+      : sql``;
   // Going on with another computer takes back what was for the others: asked once it is known which this is.
   const elsewhere = sql`mark.payload->>'deviceId' is null
     or mark.payload->>'deviceId' <> ${deviceId ?? null}::text`;
-  const mark = sql`(select mark.payload->>'why' from ${workItems} mark
+  // Asked for as the turn after the stopped one began, which may have been while the stop was on its way.
+  const next = sql`exists (select 1 from ${threadRuns} mine join ${threadRuns} stopped using (thread_id)
+    where mine.id = ${runId ?? ""} and stopped.id = mark.payload->>'runId' and mine.created_at > stopped.created_at
+      and date_trunc('milliseconds', mine.created_at) <= ${moment(marksSince)})`;
+  const mark = sql`(${arranged?.tables ? sql`with recursive ${arranged.tables}` : sql``}
+    select mark.payload->>'why' from ${workItems} mark
     where mark.tenant_id = ${tenantId} and mark.kind = ${TAKEN_BACK} and (
-      (mark.key in (${sql.join(keys, sql`, `)}) and mark.finished_at >= ${moment(marksSince)} and (${elsewhere}))
-      ${arranged ? sql`or ${arranged}` : sql``})
+      (mark.key in (${sql.join(keys, sql`, `)}) and mark.finished_at >= ${moment(marksSince)} and (${elsewhere})
+        and not ${next})
+      ${
+        arranged
+          ? sql`or (mark.key = ${arranged.key} and (mark.finished_at >= ${moment(marksSince)}${offStill}))`
+          : sql``
+      })
     order by mark.finished_at desc limit 1)`;
   /*
    * Paused now, whenever it was: nothing is left waiting and nobody is spoken for. A step under way counts
@@ -294,6 +377,13 @@ export async function calledOff(
               or (event.kind = 'reassigned' and event.detail->>'previousThreadRef' = ${threadId})))`,
   );
   if (by?.startsWith("run:")) when("run", runAborted(by.slice(4)));
+  if (work.unsaid)
+    when(
+      "unsaid",
+      sql`exists (select 1 from ${workItems} mark
+        where mark.tenant_id = ${tenantId} and mark.kind = ${TAKEN_BACK} and mark.finished_at >= ${moment(marksSince)}
+          and mark.payload->>'agentId' in (${agentId}, ${ANY_EMPLOYEE}))`,
+    );
   if (about === "waiting" || about === "approved")
     when(
       "gone",

@@ -1838,10 +1838,28 @@ test("the network is down while a computer is removed: it says so in words they 
     },
     { preconnect: originalFetch.preconnect },
   );
-  await view.user.click(await view.findByRole("button", { name: "确认移除" }));
-  expect((await view.findByRole("alert")).textContent).toBe(
-    "没有连上服务器，什么都没有改。请看一下网络，再试一次。",
-  );
+  let there = true;
+  Object.defineProperty(navigator, "onLine", {
+    configurable: true,
+    get: () => there,
+  });
+  try {
+    for (const [connected, said] of [
+      [false, "没有连上服务器，什么都没有改。请看一下网络，再试一次。"],
+      // 发出去了，回话断在路上：也许已经移除了。
+      [true, "和服务器的连接断了，不知道改过来没有。请再试一次。"],
+    ] as const) {
+      there = connected;
+      await view.user.click(
+        await view.findByRole("button", { name: "确认移除" }),
+      );
+      await waitFor(() =>
+        expect(view.getByRole("alert").textContent).toBe(said),
+      );
+    }
+  } finally {
+    Reflect.deleteProperty(navigator, "onLine");
+  }
   expect(view.getByRole("button", { name: "移除 我的笔记本" })).toBeTruthy();
 });
 

@@ -38,7 +38,7 @@ import type { ComputerSeat } from "./computer-key";
 /** The turn engine's headless-tool types live in the toolkit now; re-exported for this server's callers. */
 export { type HeadlessTool, HeadlessToolSuspension };
 
-import { computerActionIdentity } from "./action-identity";
+import { computerActionIdentity, noteCameBack } from "./action-identity";
 // --- end desktop control ---
 // --- app discovery (sub-project 3) ---
 import { CANDIDATE_REF } from "./app-discovery";
@@ -58,6 +58,7 @@ import {
   type Reading,
   readHandoff,
   readSecret,
+  type Waited,
   waitForPerson,
 } from "./waits";
 
@@ -310,6 +311,15 @@ function headlessComputerTools(options: {
     { forPerson }: HeadlessToolContext,
     wait: (timeUp?: AbortSignal) => Promise<T>,
   ) => (forPerson ? forPerson(wait) : wait());
+  /** Answered on the spot. Its person came back: what the turn does from here on they want (`cameBackTo`). */
+  const answered = ({
+    result,
+    handedBackAt,
+  }: Extract<Waited, { kind: "answered" }>) => {
+    const runId = currentApprovalContext()?.runId;
+    if (runId && handedBackAt) noteCameBack(runId, handedBackAt);
+    return result;
+  };
   /** Said on a wait the turn's own time limit ended, not the wait's (`nobody-came.ts`). */
   const outOfTime = (timeUp?: AbortSignal) =>
     timeUp?.aborted ? { outOfTime: true } : {};
@@ -641,7 +651,7 @@ function headlessComputerTools(options: {
             timeUp,
             read,
           });
-          if (waited.kind === "answered") return waited.result;
+          if (waited.kind === "answered") return answered(waited);
           // Stop detaches nobody who already has the wheel: only a request still waiting is withdrawn.
           const withdraw = async () => {
             const current = await gateway
@@ -711,7 +721,7 @@ function headlessComputerTools(options: {
             timeUp,
             read: () => readSecret(gateway, seat, input.label),
           });
-          if (waited.kind === "answered") return waited.result;
+          if (waited.kind === "answered") return answered(waited);
           if (waited.kind === "stopped")
             return { ok: true, result: "The request was cancelled." };
           return park({
@@ -838,6 +848,9 @@ function headlessComputerTools(options: {
               ? {
                   open: false,
                   result: signInToolResult(current) as Record<string, unknown>,
+                  ...(current.status === "signed_in" && current.resolvedAt
+                    ? { handedBackAt: current.resolvedAt.toISOString() }
+                    : {}),
                 }
               : { open: true };
           };
@@ -849,7 +862,7 @@ function headlessComputerTools(options: {
               timeUp,
               read,
             });
-            if (waited.kind === "answered") return waited.result;
+            if (waited.kind === "answered") return answered(waited);
             const over = {
               ok: false,
               stopped: true,

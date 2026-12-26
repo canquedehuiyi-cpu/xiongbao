@@ -12,8 +12,14 @@ export type AuditInitiator = Cause & {
 /**
  * `at`: when its person came back to it, with words of their own (`said`) or by approving something. Without
  * it, `turn`: the turn it is still part of, since nobody came back. They said no, or the time ran out.
+ * `saidAt`: when they said those words, where they have come back once more since.
  */
-export type Resumed = { at?: string; said?: true; turn?: string };
+export type Resumed = {
+  at?: string;
+  said?: true;
+  saidAt?: string;
+  turn?: string;
+};
 type Cause =
   | {
       kind: "person";

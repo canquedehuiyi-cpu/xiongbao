@@ -23,6 +23,7 @@ import { heartbeatRuns } from "../db/schema/heartbeat";
 import { proactiveCheckInRuns } from "../db/schema/proactive";
 import { lockDefaults } from "../memory/defaults";
 import { runAsTenant } from "../tenant/context";
+import { switchedOnAgain, writeTakenBack } from "../threads/called-off";
 import type { WorkQueue } from "../work/queue";
 import { afterEdit, arrangedNow, mayReopen } from "../xiongbao-account/sign-in";
 import {
@@ -133,14 +134,27 @@ export function createHeartbeatStore(
             ? afterEdit(before, via)
             : {}),
       };
-      const rows = await database
-        .update(agents)
-        .set({
-          configuration: sql`coalesce(${agents.configuration}, '{}'::jsonb) || jsonb_build_object(${HEARTBEAT_KEY}::text, coalesce(${agents.configuration} -> ${HEARTBEAT_KEY}::text, '{}'::jsonb) || ${JSON.stringify(merged)}::text::jsonb)`,
-          updatedAt: sql`now()`,
-        })
-        .where(eq(agents.id, agentId))
-        .returning({ configuration: agents.configuration });
+      const save = (tx: Pick<Database, "update">) =>
+        tx
+          .update(agents)
+          .set({
+            configuration: sql`coalesce(${agents.configuration}, '{}'::jsonb) || jsonb_build_object(${HEARTBEAT_KEY}::text, coalesce(${agents.configuration} -> ${HEARTBEAT_KEY}::text, '{}'::jsonb) || ${JSON.stringify(merged)}::text::jsonb)`,
+            updatedAt: sql`now()`,
+          })
+          .where(eq(agents.id, agentId))
+          .returning({ configuration: agents.configuration });
+      // 关掉以后，心跳里排着等电脑的操作也不做了；以后再打开，也不补做以前的（`threads/called-off.ts`）。
+      const rows = await database.transaction(async (tx) => {
+        const saved = await save(tx);
+        if (saved.length > 0 && patch.enabled === false)
+          await writeTakenBack(tx, ownerUserId, `heartbeat:${agentId}`, {
+            why: "heartbeat",
+            agentId,
+          });
+        if (saved.length > 0 && opened)
+          await switchedOnAgain(tx, ownerUserId, `heartbeat:${agentId}`);
+        return saved;
+      });
       // 这一行不在这个人的帧里可写（别人名下的员工，管理员也只读它）。
       if (rows.length === 0) return { ok: false, why: "not_yours" };
       const after = heartbeatOf(rows[0]?.configuration);

@@ -28,10 +28,12 @@ export function mintPairCodeMutationOptions() {
 /** 断网时浏览器自己的话是英文的（「Failed to fetch」），换成人看得懂的；服务器说的照原样。 */
 const reached = (failed: unknown): never => {
   if (failed instanceof RequestError) throw failed;
-  // 发出去了，等不到回话：服务器也许已经照办，不能说「什么都没有改」。
+  // 本来就没有网，没发出去。发出去了等不到回话的，服务器也许已经照办，不能说「什么都没有改」。
+  if (!navigator.onLine)
+    throw new Error("没有连上服务器，什么都没有改。请看一下网络，再试一次。");
   throw failed instanceof Error && failed.name === "TimeoutError"
-    ? new Error("服务器一直没有回应，不知道换过来没有。请再试一次。")
-    : new Error("没有连上服务器，什么都没有改。请看一下网络，再试一次。");
+    ? new Error("服务器一直没有回应，不知道改过来没有。请再试一次。")
+    : new Error("和服务器的连接断了，不知道改过来没有。请再试一次。");
 };
 
 /** A card in a conversation that asks for a computer, as the server keeps it: see {@link sayOnCard}. */
