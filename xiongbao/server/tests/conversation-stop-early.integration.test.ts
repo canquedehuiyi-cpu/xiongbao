@@ -26,12 +26,18 @@ import {
 } from "../src/db/schema";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
+import {
+  type SignedInWith,
+  withSignInFrame,
+  withWorkSignIn,
+} from "../src/tenant/sign-in-frame";
 import { markModelFree } from "../src/threads/model-free";
 import {
   PostgresAgentRunner,
+  ThreadBusyError,
   whenRunPersisted,
 } from "../src/threads/postgres-runner";
-import { asPersonChat } from "../src/threads/unattended-card";
+import { asPersonChat, onlyOnIdleThread } from "../src/threads/unattended-card";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -465,6 +471,212 @@ test("外部员工已经在电脑上做的活刚接回来时被停：告诉电�
   await adopted;
   await until(() => down.includes("acp.cancel"));
   expect(down).toEqual(["acp.cancel"]);
+});
+
+test("排着的活正在准备时被停，本人又马上说了一句：不回到队里，过后不会自己又做起来", async () => {
+  for (const when of ["准备好以前", "准备好以后"]) {
+    stay = true;
+    worked = [];
+    const door = gate();
+    let turns = 0;
+    const here = server({
+      entering: async () => {
+        turns += 1;
+        if (turns === 1 && when === "准备好以后") await door.pass();
+      },
+    });
+    const queued = said("例行核对");
+    const { threadId } = queued;
+    const { runId } = queued.input;
+    const held = await as(alice, () =>
+      here.hold({ threadId, runId, agentId: BOT }),
+    );
+    const early = when === "准备好以后" ? heard(here, queued) : undefined;
+    if (early) await door.arrived;
+    expect(await as(alice, () => here.stop({ threadId }))).toBe(true);
+    const next = said("先等等，我想问别的", threadId);
+    const answered = heard(here, next);
+    await begun(next);
+    door.open();
+    // 抛「对话正忙」的话，队列过一会儿会再来一次。
+    expect(await (early ?? heard(here, queued))).toEqual(CLOSED);
+    await as(alice, () => held.release());
+    expect(worked).toEqual([next.input.runId]);
+    expect(await as(alice, () => here.isRunning({ threadId }))).toBe(true);
+    await as(alice, () => here.stop({ threadId }));
+    await answered;
+  }
+});
+
+test("排着的活没有被停，只是本人先说了一句：照旧回到队里等", async () => {
+  stay = true;
+  const here = server();
+  const queued = said("例行核对");
+  const { threadId } = queued;
+  const held = await as(alice, () =>
+    here.hold({ threadId, runId: queued.input.runId, agentId: BOT }),
+  );
+  const next = said("我想问别的", threadId);
+  const answered = heard(here, next);
+  await begun(next);
+  expect(await heard(here, queued).catch((error) => error)).toBeInstanceOf(
+    ThreadBusyError,
+  );
+  await as(alice, () => held.release());
+  await as(alice, () => here.stop({ threadId }));
+  await answered;
+});
+
+test("正在开卡时网页断了线：这一轮还停得住，停下以后不把下一句顶掉", async () => {
+  const door = gate();
+  let cards = 0;
+  const here = server({
+    card: async () => {
+      cards += 1;
+      if (cards === 1) await door.pass();
+    },
+  });
+  const turn = said("整理周报");
+  const { threadId } = turn;
+  const page = await as(alice, () => ({
+    it: asPersonChat(() => here.run(turn)).subscribe(),
+  }));
+  await door.arrived;
+  page.it.unsubscribe();
+  expect(await as(alice, () => here.isRunning({ threadId }))).toBe(true);
+  expect(
+    await as(alice, () => here.stop({ threadId, runId: turn.input.runId })),
+  ).toBe(true);
+  stay = true;
+  const next = said("核对账单", threadId);
+  const answered = heard(here, next);
+  await begun(next);
+  door.open();
+  await until(async () => {
+    const [card] = await cardsOf(turn.input.runId);
+    return card !== undefined && card.status !== "running";
+  });
+  expect(worked).toEqual([next.input.runId]);
+  expect(await as(alice, () => here.isRunning({ threadId }))).toBe(true);
+  await as(alice, () => here.stop({ threadId }));
+  await answered;
+});
+
+test("开卡时让给了本人的一轮：让完以后不占着对话", async () => {
+  const door = gate();
+  let cards = 0;
+  const here = server({
+    card: async () => {
+      cards += 1;
+      if (cards === 1) await door.pass();
+    },
+  });
+  const turn = said("替你接着说");
+  const { threadId } = turn;
+  const stoodBack = as(alice, () =>
+    onlyOnIdleThread(
+      () =>
+        new Promise((resolve) => {
+          here.run(turn).subscribe({ error: resolve });
+        }),
+    ),
+  );
+  await door.arrived;
+  stay = true;
+  const next = said("核对账单", threadId);
+  const answered = heard(here, next);
+  await begun(next);
+  door.open();
+  expect(await stoodBack).toBeInstanceOf(ThreadBusyError);
+  await as(alice, () => here.stop({ threadId }));
+  await answered;
+  expect(await as(alice, () => here.isRunning({ threadId }))).toBe(false);
+});
+
+/** 凭哪种登录在做的一轮。 */
+const through = (
+  via: SignedInWith,
+  here: PostgresAgentRunner,
+  turn: Turn,
+): Promise<string[]> => withWorkSignIn(alice, via, () => heard(here, turn));
+const cutAccount = (here: PostgresAgentRunner) =>
+  here.stopTenant(alice, { keepOwn: true });
+
+test("只断开熊宝时，占着对话、还在准备的活：凭邮箱的照做，别的停下，不看上一轮是谁", async () => {
+  for (const before of [undefined, "own", "xiongbao"] as const)
+    for (const via of ["own", "xiongbao", "unknown"] as const) {
+      const here = server();
+      const known = said("先说一句");
+      if (before) await through(before, here, known);
+      worked = [];
+      const turn = said("例行核对", known.threadId);
+      const { threadId } = turn;
+      const { runId } = turn.input;
+      const held = await as(alice, () =>
+        here.hold({ threadId, runId, agentId: BOT }),
+      );
+      await cutAccount(here);
+      const [ended] = await Promise.allSettled([through(via, here, turn)]);
+      await as(alice, () => held.release());
+      expect({ before, via, worked }).toEqual({
+        before,
+        via,
+        worked: via === "own" ? [runId] : [],
+      });
+      if (via === "own" && ended.status === "fulfilled")
+        expect(ended.value).toContain(EventType.TEXT_MESSAGE_CONTENT);
+    }
+});
+
+test("只断开熊宝时，刚发出的一句：凭邮箱的照答，别的停下；整个人停用的都停", async () => {
+  for (const [via, stop, answers] of [
+    ["own", cutAccount, true],
+    ["xiongbao", cutAccount, false],
+    ["unknown", cutAccount, false],
+    ["own", (here: PostgresAgentRunner) => here.stopTenant(alice), false],
+  ] as const) {
+    const door = gate();
+    const here = server({ entering: door.pass });
+    worked = [];
+    const turn = said("整理周报");
+    const ended = Promise.allSettled([through(via, here, turn)]);
+    await door.arrived;
+    await stop(here);
+    door.open();
+    await ended;
+    expect({ via, worked }).toEqual({
+      via,
+      worked: answers ? [turn.input.runId] : [],
+    });
+  }
+});
+
+test("凭哪种登录来的查得慢：查出来以前不开始，断开了的不会趁这时做起来", async () => {
+  for (const via of ["own", "xiongbao"] as const) {
+    const here = server();
+    worked = [];
+    const turn = said("例行核对");
+    const { threadId } = turn;
+    const { runId } = turn.input;
+    const held = await as(alice, () =>
+      here.hold({ threadId, runId, agentId: BOT }),
+    );
+    await cutAccount(here);
+    const ended = Promise.allSettled([
+      withSignInFrame(
+        async () => {
+          await Bun.sleep(150);
+          return { userId: alice, via, unattended: true };
+        },
+        () => heard(here, turn),
+      ),
+    ]);
+    await Bun.sleep(75);
+    expect(worked).toEqual([]);
+    await ended;
+    await as(alice, () => held.release());
+    expect(worked).toEqual(via === "own" ? [runId] : []);
+  }
 });
 
 test("停用整个人时，新对话的第一轮还没有主人，也停得住", async () => {
