@@ -65,7 +65,6 @@ const opening = {
 
 let runs: RunAgentInput[] = [];
 let deletes: string[] = [];
-let uploads: string[] = [];
 let runAnswers: ((input: RunAgentInput) => Promise<Response>)[] = [];
 let meAnswer: () => Response = () =>
   NativeResponse.json({
@@ -173,7 +172,6 @@ beforeAll(() => {
       if (/\/api\/channels\/[^/]+\/attachments$/.test(url.pathname)) {
         const body = init?.body as FormData;
         const file = body.get("file") as File;
-        uploads.push(file.name);
         return NativeResponse.json(
           {
             id: `stored-${file.name}`,
@@ -200,7 +198,6 @@ beforeAll(() => {
 beforeEach(() => {
   runs = [];
   deletes = [];
-  uploads = [];
   runAnswers = [];
   sessionStorage.clear();
   meAnswer = () =>
