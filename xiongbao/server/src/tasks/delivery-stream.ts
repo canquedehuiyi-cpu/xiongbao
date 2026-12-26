@@ -102,7 +102,7 @@ export function toolsDone(events: readonly BaseEvent[]): ReadonlySet<string> {
 }
 
 /** 这个工具做成了，或者没等到确认：发出去了，对方有没有照做不知道（`outcomeUnknown`）。 */
-export function mayHaveWorked(result: string): boolean {
+function mayHaveWorked(result: string): boolean {
   if (!answerFailed(result)) return true;
   try {
     return (

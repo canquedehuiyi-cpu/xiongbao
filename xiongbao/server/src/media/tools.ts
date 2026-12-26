@@ -338,7 +338,7 @@ export function mediaTools(options: MediaToolOptions): GrantedTool[] {
     signal?: AbortSignal,
   ): Promise<string> {
     const setup = options.config.video;
-    if (!setup.ready) return setup.problem;
+    if (!setup.ready) return `视频没有取到：${setup.problem}`;
     const provider = setup.provider;
     const task = videoTaskNumber(submittedAtMs, vendorId);
     const stopWaiting = now() + waitMs;
@@ -391,7 +391,7 @@ export function mediaTools(options: MediaToolOptions): GrantedTool[] {
         if (size && !/^\d{2,5}x\d{2,5}$/.test(size))
           return "没有生成：size 要写成 宽x高，例如 1024x1024。";
         const setup = options.config.image;
-        if (!setup.ready) return setup.problem;
+        if (!setup.ready) return `没有生成：${setup.problem}`;
         const provider = setup.provider;
         try {
           const files = await provider.generate(
@@ -448,7 +448,7 @@ export function mediaTools(options: MediaToolOptions): GrantedTool[] {
         )
           return "没有提交：duration 是秒数，1 到 60 之间。";
         const setup = options.config.video;
-        if (!setup.ready) return setup.problem;
+        if (!setup.ready) return `没有提交：${setup.problem}`;
         const signal = execution?.signal;
         try {
           let start: { image: GeneratedFile; link?: string } | undefined;

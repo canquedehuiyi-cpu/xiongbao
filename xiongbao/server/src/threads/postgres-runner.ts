@@ -277,12 +277,21 @@ function neverBegins(turn: EnteringTurn): boolean {
 /**
  * 熊宝 was cut before this turn began. What a person has just sent from the page is kept nowhere but in the
  * turn, and refusing it would lose their words. So it is closed like one they stopped themselves
- * ({@link neverRuns}): the words stay, with why nothing came of them.
+ * ({@link neverRuns}): the words stay, with why nothing came of them. The page also asks by itself, with
+ * what a tool of its own answered: the rest of work that may have sent a mail already, so that is not told
+ * that nothing was done.
  */
-function endsAtCut(turn: EnteringTurn): void {
+function endsAtCut(
+  turn: EnteringTurn,
+  { threadId, messages }: AgentRunnerRunRequest["input"],
+): void {
   if (turn.stopped) return;
   turn.stopped = turn.cut ?? stoppingForLostAccess;
-  turn.told = NOT_STARTED_CUT_REASON;
+  const last = messages.at(-1);
+  const justSaid =
+    last?.role === "user" &&
+    !storeOf(threadId)?.messagesSnapshot?.some(({ id }) => id === last.id);
+  turn.told = justSaid ? NOT_STARTED_CUT_REASON : QUEUED_CUT_REASON;
 }
 
 /**
@@ -455,6 +464,7 @@ function storeOf(threadId: string) {
             isRunning?: boolean;
             stopRequested?: boolean;
             currentRunId?: string;
+            messagesSnapshot?: readonly { id?: string }[];
           }
         | undefined;
     }
@@ -1264,7 +1274,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         const endHere = () => {
           if (!personChat || !arriving.asksAnew)
             throw new ThreadUnavailableError(QUEUED_CUT_REASON);
-          endsAtCut(arriving);
+          endsAtCut(arriving, request.input);
           return {
             followed: null,
             receiptAsked: false,
@@ -1917,9 +1927,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         storeRunning(threadId);
       /** 熊宝 was cut just now, while its card was opened: ended like one cut a moment before (`run`). */
       const cutNow = !arriving.stopped && neverBegins(arriving);
-      if (cutNow && personChat) endsAtCut(arriving);
-      // It takes the conversation from nobody: one of the person's original sign-in may be going on there.
-      const cutOff = arriving.told ? storeOf(threadId)?.isRunning : cutNow;
+      if (cutNow && personChat) endsAtCut(arriving, request.input);
+      // It takes the conversation from nobody: one of the person's original sign-in may be going on there, or
+      // one the cut stopped may still be writing down what it did.
+      const cutOff = arriving.told ? storeRunning(threadId) : cutNow;
       if (cutOff || overtaken || (idleOnly && (!hung || busyHere()))) {
         if (followed && hung)
           void this.delivery
