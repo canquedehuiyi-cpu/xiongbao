@@ -486,7 +486,7 @@ async function again() {
   );
   check(signedIn, "再次打开：还登录着，自动连上，不用再配对");
   check(
-    (await window.text("folder-list")).includes(option("work")),
+    (await folders(window)).list.includes(option("work")),
     "再次打开：添加的文件夹还在",
   );
 
@@ -633,9 +633,9 @@ async function connectInVain(window: Page, what: string) {
     `${what}：没有连上，这一步还开着，原因和「再连接一次」「恢复原来的连接」「暂不」都整个露在窗口里`,
     [why, left, whole, again, restore],
   );
-  // Whoever pressed a button never saw a code, and has no command line.
+  // Whoever pressed a button never saw a code, and has no command line. A folder is named as it is.
   check(
-    !/配对码|--|runner|token/i.test(why + left),
+    !/配对码|--|runner|token/i.test((why + left).replaceAll(/「[^」]*」/g, "")),
     `${what}：说的都是看得懂的话，不提配对码和命令`,
     [why, left],
   );
