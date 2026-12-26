@@ -12,7 +12,6 @@ import {
 import {
   CONTINUATION_FAILED,
   createApprovalResumeTick,
-  NOBODY_CAME,
 } from "../src/approvals/resume-sweep";
 import { createApprovalService } from "../src/approvals/service";
 import {
@@ -22,6 +21,7 @@ import {
 } from "../src/approvals/types";
 import { automationFiringInitiator } from "../src/automations/initiator";
 import type { ChannelStore } from "../src/channels/routes";
+import { NOBODY_CAME } from "../src/computer/nobody-came";
 import type { Database } from "../src/db/client";
 import { intelligenceChannelMappings, routineRuns } from "../src/db/schema";
 import type { ResponsibilityStore } from "../src/responsibilities/types";

@@ -40,6 +40,7 @@ import {
 } from "../src/automations/waker-executor";
 import type { AgentChannel } from "../src/channels/routes";
 import { HeadlessToolSuspension } from "../src/computer/headless-tools";
+import { NOBODY_CAME } from "../src/computer/nobody-came";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
@@ -330,6 +331,24 @@ describe("a firing that runs (AUT3, C2)", () => {
     expect(await as(() => store.settleWaitingFiring(firing.id))).toBe(false);
     expect(firingOfInitiator({ kind: "routine", id: "routine-1" })).toBeNull();
     expect(firingOfInitiator({ kind: "person" })).toBeNull();
+  });
+
+  test("请本人到电脑前，没等到：这一次记成没做完，不一直写着等待中；请他做什么照样说", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    turnOutcome = async () => {
+      throw new HeadlessToolSuspension("请登录", {
+        kind: "computer_handoff",
+        waitId: "wait-1",
+      });
+    };
+    await fire(firing);
+
+    const row = await firingRow(firing.id);
+    expect([row?.status, row?.error]).toEqual(["failed", NOBODY_CAME]);
+    expect((await cardFor(firing.id))[0]?.status).toBe("failed");
+    expect(said[0]).toBe("请登录");
+    expect(said[1]).toContain(NOBODY_CAME);
   });
 
   test("a waiting firing whose carried-on turn started and failed is settled as failed, with the error", async () => {

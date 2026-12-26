@@ -41,6 +41,7 @@ import { createSignInService } from "../src/passwords/service";
 import { createMemoryPasswordStore } from "../src/passwords/store";
 import type { SignInRequestRecord } from "../src/passwords/types";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { beginTurn, endTurn } from "../src/tasks/turn-cards";
 import { accessLost } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -728,6 +729,36 @@ describe("computer_request_sign_in waits for the person", () => {
 /* ------------------------------------------------------------------------------------------------
  * The sweep and the resume
  * ---------------------------------------------------------------------------------------------- */
+
+/**
+ * 自动任务、例行任务的卡不是按这一轮的编号开的。没记下是哪张，本人处理完接着做的那一轮就另开一张对不上号的待查收，
+ * 还多扣一次任务（审计 F04，等批准的早就记着）。
+ */
+test("请本人到电脑前、去登录：接着做要用的那一段记着原来那张卡", async () => {
+  const w = await world("own-card", { maxMs: 60, pollMs: 10 });
+  const runId = `run-${suite}`;
+  beginTurn(runId, "the-firing");
+  try {
+    await suspension(
+      w.call("computer_request_help", { reason: "Sign in" }, "c1"),
+    );
+    await suspension(
+      w.call(
+        "computer_request_sign_in",
+        { site: "https://example.com", reason: "the report" },
+        "c2",
+      ),
+    );
+  } finally {
+    endTurn(runId);
+  }
+  const [wait] = await w.rows();
+  const [request] = [...w.signInStore.requests.values()].filter(
+    ({ ownerUserId }) => ownerUserId === w.tenant,
+  );
+  for (const { continuation } of [wait, request] as { continuation: unknown }[])
+    expect(parseApprovalContinuation(continuation).cardRef).toBe("the-firing");
+});
 
 describe("the sweep", () => {
   test("two sweeps over one wait carry the turn on once", async () => {
