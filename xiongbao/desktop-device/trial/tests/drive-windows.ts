@@ -119,6 +119,13 @@ class Page {
       `return $(${JSON.stringify(id)}).getClientRects().length > 0;`,
     );
   }
+  /** Whether a person sees the whole of it as the window stands: inside its edges, nothing over it. */
+  whole(id: string) {
+    return this.run<boolean>(`
+      const at = $(${JSON.stringify(id)}).getBoundingClientRect();
+      const over = document.elementFromPoint((at.left + at.right) / 2, (at.top + at.bottom) / 2);
+      return at.height > 0 && at.top >= 0 && at.bottom <= innerHeight && $(${JSON.stringify(id)}).contains(over);`);
+  }
 
   async shot(name: string) {
     const folder = option("shots");
@@ -148,6 +155,13 @@ const deviceWindow = () =>
   );
 const workspace = () =>
   Page.open("the server", (url) => url.startsWith(`${server}/`));
+
+async function seen() {
+  return (await (await fetch(`${server}/__seen`)).json()) as {
+    seen: { method: string; path: string }[];
+    frames: { type: string; roots?: { ref: string }[] }[];
+  };
+}
 
 async function ask(frame: object, count = 1): Promise<object[]> {
   const answer = await fetch(`${server}/__ask`, {
@@ -276,6 +290,11 @@ async function first() {
     "连接前写明员工只能看和改文件",
     scope,
   );
+  check(
+    (await window.whole("connect-yes")) &&
+      (await window.whole("connect-later")),
+    "「连接这台电脑」和「暂不」都整个露在窗口里",
+  );
   await window.shot("2-connect");
   await window.click("connect-yes");
   await until(
@@ -321,9 +340,7 @@ async function first() {
 
   // What a coworker can do here, as the server asks for it.
   const root = await until("the folder is reported", async () => {
-    const { frames } = (await (await fetch(`${server}/__seen`)).json()) as {
-      frames: { type: string; roots?: { ref: string }[] }[];
-    };
+    const { frames } = await seen();
     return frames.findLast(({ type }) => type === "heartbeat")?.roots?.[0]?.ref;
   });
   let id = 0;
@@ -431,6 +448,54 @@ async function again() {
   check(
     (await window.text("folder-list")).includes(option("work")),
     "再次打开：添加的文件夹还在",
+  );
+
+  await page.click("connect");
+  await until(
+    "it says that it is connected",
+    async () => (await window.text("connect-title")) === "这台电脑已经连接",
+  );
+  check(
+    (await window.whole("connect-back")) &&
+      !(await window.visible("connect-yes")) &&
+      !(await window.visible("connect-again")),
+    "同一个账号已经连着，再点连接：写明已经连接，只有「返回工作台」，不提改绑",
+  );
+  await window.shot("5-connected-already");
+  await window.click("connect-back");
+
+  // The warning makes this step its tallest.
+  await fetch(`${server}/__as/u2`, { method: "POST" });
+  await page.click("connect");
+  const warning = await until("the warning", async () =>
+    (await window.visible("connect-again")) ? window.text("connect-again") : "",
+  );
+  check(
+    warning.includes("另一个账号"),
+    "换一个账号登录，再点连接：提醒会改绑",
+    warning,
+  );
+  await window.shot("6-another-account");
+  const whole = await Promise.all(
+    ["connect-again", "connect-yes", "connect-later"].map((id) =>
+      window.whole(id),
+    ),
+  );
+  check(
+    whole.every(Boolean),
+    "提醒出现以后，它和「连接这台电脑」「暂不」都整个露在窗口里",
+    [whole, await window.run("return [innerWidth, innerHeight];")],
+  );
+  await window.click("connect-later");
+  await fetch(`${server}/__as/u1`, { method: "POST" });
+  await Bun.sleep(1000);
+  const pairings = (await seen()).seen.filter(
+    ({ path }) => path === "/api/runner/register",
+  );
+  check(
+    (await window.text("state")) === "在线" && pairings.length === 1,
+    "点「暂不」：没有改绑，还在线，从头到尾只配对过一次",
+    pairings,
   );
 }
 

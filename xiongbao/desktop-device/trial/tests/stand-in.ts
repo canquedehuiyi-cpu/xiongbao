@@ -8,6 +8,7 @@
  *
  * It writes down every request, so a check can say what reached it and what did not. `POST /__ask` sends
  * the connected runner one frame and answers with the runner's frames for it; `GET /__seen` is the list.
+ * `POST /__as/<id>` has another account signed in from then on.
  */
 import type { Server, ServerWebSocket } from "bun";
 
@@ -31,6 +32,8 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
   const seen: Seen[] = [];
   const frames: Frame[] = [];
   let runner: Socket | undefined;
+  let account = ACCOUNT;
+  let paired: { by: string; deviceId?: string } | undefined;
   let waiting: { of: (frame: Frame) => boolean; tell: () => void } | undefined;
 
   /** Sends one frame and waits for the runner's answers: `count` frames that are not heartbeats. */
@@ -80,19 +83,32 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
           });
         case "GET /api/me":
           return signedIn
-            ? json({ user: ACCOUNT })
+            ? json({ user: account })
             : json({ error: "Unauthorized" }, 401);
         case "GET /api/capabilities":
           return json({ employeesRunOn: "device" });
+        case "GET /api/devices":
+          return signedIn
+            ? json({
+                devices:
+                  paired?.by === account.id
+                    ? [{ deviceId: paired.deviceId, online: !!runner }]
+                    : [],
+              })
+            : json({ error: "Unauthorized" }, 401);
         case "POST /api/devices/pair":
           return signedIn
             ? json({ code: CODE })
             : json({ error: "Unauthorized" }, 401);
         case "POST /api/runner/register": {
-          const body = (await request.json()) as { code?: string };
-          return body.code === CODE
-            ? json({ token: TOKEN })
-            : json({ error: "The code is wrong." }, 400);
+          const body = (await request.json()) as {
+            code?: string;
+            deviceId?: string;
+          };
+          if (body.code !== CODE)
+            return json({ error: "The code is wrong." }, 400);
+          paired = { by: account.id, deviceId: body.deviceId };
+          return json({ token: TOKEN });
         }
         case "GET /api/runner/ws":
           if (url.searchParams.get("token") !== TOKEN)
@@ -110,6 +126,13 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
           };
           return json(await ask(frame, count));
         }
+        case "POST /__as/u1":
+        case "POST /__as/u2":
+          account =
+            url.pathname === "/__as/u1"
+              ? ACCOUNT
+              : { id: "u2", name: "另一个人", email: "other@example.com" };
+          return json({});
         default:
           return json({ error: "Not found" }, 404);
       }

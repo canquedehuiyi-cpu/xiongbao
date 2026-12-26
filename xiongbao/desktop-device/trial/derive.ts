@@ -190,9 +190,12 @@ export const CHANGES: readonly Change[] = [
     find: '    <main class="shell">\n',
     put: `    <main class="shell">
       <div id="trial" class="notice">
-        <p><strong>试用版</strong>：只连这台电脑上的试用服务，不碰已经装好的正式版。员工在这里只能看和改文件，不能运行命令、操作桌面或打开网页。</p>
-        <button id="trial-quit" type="button" class="quiet">退出试用版</button>
-        <span class="hint" title="${COMMIT}">提交 ${SHORT_COMMIT}</span>
+        <p>只连这台电脑上的试用服务，不碰已经装好的正式版。员工在这里只能看和改文件，不能运行命令、操作桌面或打开网页。</p>
+        <div>
+          <strong>试用版</strong>
+          <span class="hint" title="${COMMIT}">提交 ${SHORT_COMMIT}</span>
+          <button id="trial-quit" type="button" class="quiet">退出试用版</button>
+        </div>
       </div>
 `,
   },
@@ -226,6 +229,11 @@ export const CHANGES: readonly Change[] = [
   {
     file: "ui/start.js",
     find: "一直有效，开机后自动连接。",
+    put: "试用版开着的时候有效，退出就断开。",
+  },
+  {
+    file: "ui/start.js",
+    find: "没有开启开机自动启动，打开设备端以后才会连上。",
     put: "试用版开着的时候有效，退出就断开。",
   },
 ];
