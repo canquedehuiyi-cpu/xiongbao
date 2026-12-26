@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, like, sql } from "drizzle-orm";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createAuditStore } from "../src/audit";
 import { createAuth } from "../src/auth";
 import {
@@ -70,6 +71,8 @@ let microsoftPerson = { id: "", email: "" };
 const COMPANY = `co-${suite}`;
 const IDP = `https://idp-${suite}.example.com`;
 let companyPerson = { id: "", email: "" };
+/** Its key: like a real one, it signs an ID token for whoever came in, which part of the sign-in may ask for. */
+const companyKeys = await generateKeyPair("RS256");
 const MICROSOFT_TENANT = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
 /** Entra's ID token for `microsoftPerson`. Entra says nothing about the address being verified. */
 const microsoftToken = () =>
@@ -110,7 +113,32 @@ beforeAll(async () => {
     if (url.hostname === "graph.microsoft.com")
       return new Response(null, { status: 404 });
     if (url.origin === IDP && url.pathname === "/token")
-      return Response.json({ access_token: "stub", token_type: "Bearer" });
+      return Response.json({
+        access_token: "stub",
+        token_type: "Bearer",
+        id_token: await new SignJWT({
+          email: companyPerson.email,
+          email_verified: true,
+        })
+          .setProtectedHeader({ alg: "RS256", kid: COMPANY })
+          .setIssuer(IDP)
+          .setAudience("company-client")
+          .setSubject(companyPerson.id)
+          .setIssuedAt()
+          .setExpirationTime("5m")
+          .sign(companyKeys.privateKey),
+      });
+    if (url.origin === IDP && url.pathname === "/jwks")
+      return Response.json({
+        keys: [
+          {
+            ...(await exportJWK(companyKeys.publicKey)),
+            kid: COMPANY,
+            alg: "RS256",
+            use: "sig",
+          },
+        ],
+      });
     if (url.origin === IDP && url.pathname === "/userinfo")
       return Response.json({
         sub: companyPerson.id,
