@@ -33,6 +33,7 @@ import { xiongbaoAccountLinks } from "../db/schema/phone-tasks";
 import { currentTenant } from "../tenant/context";
 import {
   arrangedNow,
+  canReview,
   ownAlsoEnds,
   signInOfWork,
 } from "../xiongbao-account/sign-in";
@@ -282,17 +283,20 @@ export function createBoardCards(
 
     /**
      * 领了却没能开出、或没能跟起来看板卡（比如超了本月额度）：放回去，让别人、或下一次再领。`clearTask` 是连已经记下的
-     * 看板卡一起丢掉（开出来了却没跟起来）；不带时只放回还没记看板卡的。`paused` 是断开了，放回来就停着。
+     * 看板卡一起丢掉（开出来了却没跟起来）；不带时只放回还没记看板卡的。`paused` 是断开了，放回来就停着；
+     * 没有原来的登录来复核的人照旧放回去，他停用时本来就没人领，恢复后接着领。
      */
     async release(
       id: string,
       options: { clearTask?: boolean; paused?: boolean } = {},
     ): Promise<void> {
+      const paused =
+        options.paused && (await canReview(database, currentTenant()));
       await database
         .update(boardCards)
         .set({
           ...putBack,
-          ...(options.paused
+          ...(paused
             ? {
                 status: "paused" as const,
                 accountPausedAt: sql`coalesce(${boardCards.accountPausedAt}, now())`,

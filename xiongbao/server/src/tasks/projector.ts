@@ -60,6 +60,12 @@ export type TaskProjector = {
     triggerSource?: TriggerSource | null;
     channelRef?: string;
     runRef?: string;
+    /**
+     * Whether a card this `runRef` already opened is passed over once it failed or was cancelled, and
+     * a new one opened. A board card put back and claimed again names the same `runRef`, and its old
+     * card can take no more work. One still open is reused either way.
+     */
+    renewEnded?: boolean;
     parentTaskId?: string;
     /** Reserve parent + children before a pipeline can execute its first step. */
     quotaUnits?: number;
@@ -435,6 +441,9 @@ export function createTaskProjector(
                 and(
                   eq(tasks.tenantId, input.tenantId),
                   eq(tasks.runRef, input.runRef),
+                  input.renewEnded
+                    ? notInArray(tasks.status, ["failed", "cancelled"])
+                    : undefined,
                 ),
               )
               .limit(1);
