@@ -53,6 +53,7 @@ import {
 } from "../src/db/schema";
 import type { PipelineStepStateRow } from "../src/db/schema/pipeline";
 import { reapAbandonedPipelineRuns } from "../src/pipeline/reap";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { createDelivery, firstSentenceOf } from "../src/tasks/delivery";
@@ -64,6 +65,7 @@ import {
 import { createTaskRoutes } from "../src/tasks/routes";
 import { roundOnCard } from "../src/tasks/turn-cards";
 import { runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { carryOnRunnerCard } from "../src/threads/unattended-card";
 import { createWorkQueue } from "../src/work/queue";
@@ -752,6 +754,67 @@ describe("one tracked piece of work, one card", () => {
       ),
     ).toHaveLength(1);
     expect((await cardRow(tenantId, cardId))?.activeRunRef).toBeNull();
+  });
+
+  test("a card held since its person's account was disabled stops saying so while a new round runs, and says it again if that round did not start", async () => {
+    const { tenantId, cardId } = await trackedThread("held");
+    const said = async () => (await cardRow(tenantId, cardId))?.lastError;
+    await suspendTenant(database, tenantId, { id: "admin" });
+    await restoreTenant(database, tenantId);
+    expect(await said()).toBe(VOIDED_REASON);
+
+    // Taken back before it started: nobody is working on it, and nothing will start by itself.
+    const refused = `run-${suite}-held-refused`;
+    expect(await delivery.attachRun(tenantId, cardId, refused)).toBe(true);
+    expect(await said()).toBeNull();
+    await delivery.detachRun(tenantId, cardId, refused);
+    expect(await cardRow(tenantId, cardId)).toMatchObject({
+      status: "running",
+      activeRunRef: null,
+      lastError: VOIDED_REASON,
+    });
+
+    const failed = `run-${suite}-held-failed`;
+    expect(await delivery.attachRun(tenantId, cardId, failed)).toBe(true);
+    expect(await said()).toBeNull();
+    await delivery.runEnded(tenantId, cardId, {
+      runId: failed,
+      failed: true,
+      error: "这一轮没做成。",
+    });
+    // An error of a round stands until a later one ends, and taking that one back changes nothing.
+    const later = `run-${suite}-held-later`;
+    expect(await delivery.attachRun(tenantId, cardId, later)).toBe(true);
+    expect(await said()).toBe("这一轮没做成。");
+    await delivery.detachRun(tenantId, cardId, later);
+    expect(await said()).toBe("这一轮没做成。");
+  });
+
+  test("a card held before anybody took it on stops saying so once somebody does", async () => {
+    // An external employee's round is hung on its card by taking it on, never by `attachRun`.
+    const { tenantId, agentId, threadId, cardId } =
+      await trackedThread("held-new");
+    await runAsTenant(tenantId, () =>
+      database
+        .update(tasks)
+        .set({ acceptedAt: null })
+        .where(eq(tasks.id, cardId)),
+    );
+    await suspendTenant(database, tenantId, { id: "admin" });
+    await restoreTenant(database, tenantId);
+    expect((await cardRow(tenantId, cardId))?.lastError).toBe(VOIDED_REASON);
+    const runId = `run-${suite}-held-new`;
+    await delivery.accept(tenantId, cardId, {
+      runId,
+      threadRef: threadId,
+      dueAt: null,
+      actor: `agent:${agentId}`,
+    });
+    expect(await cardRow(tenantId, cardId)).toMatchObject({
+      status: "running",
+      activeRunRef: runId,
+      lastError: null,
+    });
   });
 
   test("ask_person in a round hung on a tracked card parks the card, and the answer brings it back", async () => {
@@ -1444,17 +1507,19 @@ describe("an approval in a plain chat turn", () => {
           threadId: run.threadId,
           runId: run.runId,
         });
-        emit({
-          type: EventType.TEXT_MESSAGE_START,
-          messageId,
-          role: "assistant",
-        });
-        emit({
-          type: EventType.TEXT_MESSAGE_CONTENT,
-          messageId,
-          delta: input.says,
-        });
-        emit({ type: EventType.TEXT_MESSAGE_END, messageId });
+        if (input.says) {
+          emit({
+            type: EventType.TEXT_MESSAGE_START,
+            messageId,
+            role: "assistant",
+          });
+          emit({
+            type: EventType.TEXT_MESSAGE_CONTENT,
+            messageId,
+            delta: input.says,
+          });
+          emit({ type: EventType.TEXT_MESSAGE_END, messageId });
+        }
         if (input.waits)
           emit({
             type: EventType.CUSTOM,
@@ -1466,10 +1531,11 @@ describe("an approval in a plain chat turn", () => {
           threadId: run.threadId,
           runId: run.runId,
         });
-        this.messages = [
-          ...this.messages,
-          { id: messageId, role: "assistant", content: input.says },
-        ] as typeof this.messages;
+        if (input.says)
+          this.messages = [
+            ...this.messages,
+            { id: messageId, role: "assistant", content: input.says },
+          ] as typeof this.messages;
         return { result: undefined, newMessages: [] };
       }
       run() {
@@ -1650,7 +1716,7 @@ describe("an approval in a plain chat turn", () => {
     );
   });
 
-  test("nobody came to the computer in time and the card failed: once they came and the Bot finished, it waits for review; asked to come again, it does not", async () => {
+  test("nobody came to the computer in time and the card failed: once they came and the Bot finished, it waits for review; asked to come again, called off, never come or answered with nothing, it does not", async () => {
     const tenantId = await tenant("came-late");
     const agentId = `agent-${suite}-came-late`;
     const threadId = `thread-${suite}-${randomUUID().slice(0, 8)}`;
@@ -1665,7 +1731,7 @@ describe("an approval in a plain chat turn", () => {
       runRef: cardRef,
     });
     await projector.finished({ tenantId, runRef: cardRef, failed: true });
-    const comes = (says: string, waits: boolean) =>
+    const answered = (content: object, says: string, waits = false) =>
       headless({
         tenantId,
         agentId,
@@ -1702,7 +1768,7 @@ describe("an approval in a plain chat turn", () => {
             context: [],
             forwardedProps: {},
           },
-          result: { content: "handed back" },
+          result: { content: JSON.stringify(content) },
           messageId: `resume-${randomUUID()}`,
         },
       });
@@ -1711,10 +1777,19 @@ describe("an approval in a plain chat turn", () => {
         row.runRef,
         row.status,
       ]);
-    // 来了，员工又请他来一次：还是什么都没做完。
-    await comes("还要您输一下验证码。", true).catch(() => undefined);
+    // 他取消了、一直没来过期了（`computer/waits.ts`）：员工只是说一声没做成。
+    for (const handoffStatus of ["cancelled", "expired"]) {
+      await answered({ ok: false, handoffStatus }, "没有登录上，报价没发。");
+      expect(await status()).toEqual([[cardRef, "failed"]]);
+    }
+    // 来了，员工又请他来一次，或者一句话也没说：还是什么都没做完。
+    await answered({ ok: true }, "还要您输一下验证码。", true).catch(
+      () => undefined,
+    );
     expect(await status()).toEqual([[cardRef, "failed"]]);
-    await comes("报价发好了。", false);
+    await answered({ ok: true }, "").catch(() => undefined);
+    expect(await status()).toEqual([[cardRef, "failed"]]);
+    await answered({ ok: true }, "报价发好了。");
     expect(await status()).toEqual([[cardRef, "awaiting_review"]]);
   });
 

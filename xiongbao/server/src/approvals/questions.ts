@@ -7,6 +7,8 @@ import { workItems } from "../db/schema/work";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
 import { currentSignIn, presentWithOwn } from "../tenant/sign-in-frame";
+import { VOIDED_REASON } from "../tenant/voided";
+import { momentAgo } from "../threads/called-off";
 import {
   DECISION_REVIEW_NEEDED,
   refusedAtCut,
@@ -292,7 +294,11 @@ export function createApprovalQuestions(
           .limit(1);
         if (!row) throw new ApprovalNotFoundError();
         if (row.finishedAt)
-          throw new ApprovalRefusedError("You already answered this question.");
+          throw new ApprovalRefusedError(
+            row.lastError === VOIDED_REASON
+              ? VOIDED_REASON
+              : "You already answered this question.",
+          );
         if (!reviewed && wasReopened(row.payload))
           throw new ApprovalRefusedError(reviewNeeded(DECISION_REVIEW_NEEDED));
         claimedTenant = row.tenantId;
@@ -330,6 +336,8 @@ export function createApprovalQuestions(
               ownerUserId: owner,
               question,
               response: answer,
+              // The turn it starts may have to wait, and what they take back meanwhile counts.
+              answeredAt: await momentAgo(tx, 0),
               // One conversation's answers are carried on one at a time (`person-response-sweep.ts`).
               threadId: question.threadId,
             },

@@ -248,9 +248,11 @@ test(
     const { container } = await renderAt("/settings/approvals", "team-admin");
     expect(sectionIds(container)).toEqual([
       "my-approvals",
+      "granted",
+      "audit",
+      "more-approvals",
       "my-rules",
       "shared-consents",
-      "audit",
       "team-approvals",
       "always-ask",
       "desktop-words",

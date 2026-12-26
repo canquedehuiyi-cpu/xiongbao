@@ -37,6 +37,7 @@ import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { and, eq, inArray } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
+import { voidedAt, workVoided } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import { PERSON_INITIATOR } from "../audit";
 import type { AppVariables } from "../auth/guards";
@@ -51,8 +52,9 @@ import {
 } from "../tasks/auto-delivery";
 import type { TaskProjector } from "../tasks/projector";
 import { DISPATCH_LEDGER_KIND } from "../tasks/reclaim";
-import { runAsTenant } from "../tenant/context";
+import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
+import { VOIDED_IN_GROUP, VOIDED_REASON } from "../tenant/voided";
 import {
   backToWaiting,
   conversationBusy,
@@ -62,6 +64,7 @@ import {
   WAIT_AT_MOST_MS,
   waitingFrom,
 } from "../threads/one-at-a-time";
+import { askedThenStopped, untilRecorded } from "../threads/stopped-runs";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
@@ -126,6 +129,8 @@ export function dispatchStillWanted(
  * lease is over.
  */
 export const CHANNEL_DISPATCH_LEASE_MS = 2 * 60_000;
+/** What `run` answers when another turn has the conversation. */
+const BUSY = "busy";
 
 /** A non-member, an unknown channel and a coworker the caller cannot use all read the same. */
 export class ChannelDispatchNotFoundError extends Error {
@@ -275,6 +280,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
     tenantId: string,
     runId: string,
     failed: boolean,
+    voided?: "begun" | "not begun",
   ) => {
     try {
       const deliverableRef = failed
@@ -285,6 +291,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         runRef: runId,
         failed,
         onlyUnsettled: true,
+        ...(voided ? { voided } : {}),
         ...(deliverableRef ? { deliverableRef } : {}),
       });
     } catch (error) {
@@ -320,17 +327,26 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
     }
   }
 
-  /** Answers "busy" when another turn has the conversation: nothing was done, and it is to be asked again. */
+  /**
+   * Answers "busy" when another turn has the conversation: nothing was done, and it is to be asked again.
+   * Otherwise why the work is over without having been done, where its row in the queue should say so.
+   */
   async function run(
     tenantId: string,
     runId: string,
     payload: z.infer<typeof payloadSchema>,
     waitingSince: number,
     taken: Try,
-  ): Promise<"busy" | undefined> {
+  ): Promise<string | undefined> {
     const actor = await deps.actorFor(payload.ownerUserId);
     const channel = await deps.channel(actor, payload.channelId);
     const bot = channel ? await deps.bot(actor, payload.agentId) : null;
+    // Its person's account was disabled while this waited. Asked after the coworker, whom somebody who is
+    // out has none of, so that being out by then is never taken for a coworker that is gone.
+    if (await workVoided(payload.ownerUserId)) {
+      await closeCard(tenantId, runId, true, "not begun");
+      return VOIDED_REASON;
+    }
     if (!channel || !bot) {
       // Left the conversation, or lost the coworker, while this waited: nothing runs, and the card
       // (if the request opened one) says so instead of staying "in progress".
@@ -410,7 +426,17 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
       // Stopped half-way by its person: not finished, and half a reply is not said as one.
       if (result.stopped) throw new Error(RUN_ENDED_EARLY);
       if (carded) await closeCard(tenantId, runId, false);
-      await say(actor, channel, runId, `${bot.name}：${result.replyText}`);
+      await say(
+        actor,
+        channel,
+        runId,
+        // Empty when it ended by handing its card in, or was stopped with its question already put to them.
+        result.replyText
+          ? `${bot.name}：${result.replyText}`
+          : askedThenStopped(runId)
+            ? `${bot.name} 在等你处理一件事，请到任务看板查看。`
+            : `${bot.name} 已经交付，请到任务看板查收。`,
+      );
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) {
         const approvalId = error.waiting.approvalId;
@@ -443,23 +469,37 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         );
         return;
       }
+      // Whatever it failed with, a turn whose person was disabled under it is void, and waits for nothing.
+      const voided = await workVoided(payload.ownerUserId);
       /*
        * Another turn has the conversation, or the person wrote in it as this was about to start. Or it
        * could not be asked for, by one that waits already: nothing of it ran either.
        */
       const unasked =
         deps.hold && !taken.held && payload.waitingSince !== undefined;
-      if (conversationBusy(error) || unasked)
-        return (await waitedTooLong()) ? undefined : "busy";
-      if (carded) await closeCard(tenantId, runId, true);
+      if (!voided && (conversationBusy(error) || unasked))
+        return (await waitedTooLong()) ? undefined : BUSY;
+      if (carded)
+        await closeCard(
+          tenantId,
+          runId,
+          true,
+          voided
+            ? deps.hold && !taken.held
+              ? "not begun"
+              : voidedAt(error)
+            : undefined,
+        );
+      // Why is on the card, which is the person's own: this line may be read by others in the conversation.
       await say(
         actor,
         channel,
         runId,
-        (await stoppedInQueue(tenantId))
+        !voided && (await stoppedInQueue(tenantId))
           ? `${bot.name}：${QUEUED_CUT_REASON}`
-          : `${bot.name} 没有完成这次任务：${reasonOf(error)}`,
+          : `${bot.name} 没有完成这次任务：${voided ? VOIDED_IN_GROUP : reasonOf(error)}`,
       );
+      if (voided) return VOIDED_REASON;
     } finally {
       await taken.held?.release();
       if (signalled)
@@ -542,6 +582,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
           waits = await backToWaiting(deps.queue, mine, { since });
         };
         const taken: Try = {};
+        let reason: string | undefined;
         try {
           const parsed = payloadSchema.safeParse(item.payload);
           if (!parsed.success) {
@@ -559,7 +600,8 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
               since,
               taken,
             );
-            if (outcome === "busy") await wait();
+            if (outcome === BUSY) await wait();
+            else reason = outcome;
           }
         } catch (error) {
           log("channel-dispatch-error", {
@@ -576,10 +618,15 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
           if (!waits) await closeCard(tenantId, item.key, true);
         } finally {
           letGo();
-          if (!waits) await deps.queue.finish(mine);
+          if (!waits)
+            await deps.queue.finish({ ...mine, ...(reason ? { reason } : {}) });
         }
       };
-      await runAsTenant(tenantId, () => withQueuedSignIn(item, tenantId, turn));
+      await untilRecorded(() =>
+        runWaitingAsTenant(tenantId, item, () =>
+          withQueuedSignIn(item, tenantId, turn),
+        ),
+      );
       return true;
     },
   };

@@ -435,7 +435,7 @@ function DeviceAgents({
     return (
       <Notice>
         <p className="m-0">
-          这台电脑还没认主人，在桌面端重新登录一次即可认领，之后就能在上面招外部员工。
+          这台电脑还没认主人，在那台电脑的桌面端重新连接一次即可认领，之后就能在上面招外部员工。重新连接以后，以前添加的文件夹和本机应用要重新添加。
         </p>
         {onlyDevice ? <PairLink /> : null}
       </Notice>

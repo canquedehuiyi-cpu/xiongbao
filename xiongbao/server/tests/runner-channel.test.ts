@@ -221,18 +221,13 @@ test("a browser action carries the employee the gateway named, not the one the c
   channel.attach(tenant, fakeSocket(sent));
   const transport = createRunnerTransport(channel);
 
-  const clicked = transport.post(
-    "runner:t-1/studio-1",
-    "bot-1",
-    "/click",
-    {
-      ref: "deadbeef:e7",
-      snapshotId: 4,
-      // A forged pair, in the shape a caller could write it.
-      tenantId: "t-VICTIM",
-      botId: "someone-elses-bot",
-    },
-  );
+  const clicked = transport.post("runner:t-1/studio-1", "bot-1", "/click", {
+    ref: "deadbeef:e7",
+    snapshotId: 4,
+    // A forged pair, in the shape a caller could write it.
+    tenantId: "t-VICTIM",
+    botId: "someone-elses-bot",
+  });
   const frame = JSON.parse(sent[0] ?? "{}") as {
     payload: Record<string, unknown>;
   };

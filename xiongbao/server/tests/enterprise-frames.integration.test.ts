@@ -572,15 +572,30 @@ describe("a parked crew run, answered", () => {
     );
     const lookup = source.indexOf("pipeline?.runHoldingApproval(");
     expect(lookup).toBeGreaterThan(-1);
-    const window = source.slice(lookup, lookup + 2500);
+    const window = source.slice(lookup, lookup + 3000);
+    // One lookup, whose tenant is the checked one; whatever is done to the run uses what it answers.
+    expect(source.match(/runHoldingApproval\(\{/g)?.length).toBe(1);
     expect(window).toMatch(
-      /ownedBy\(\s*parkedCrew,\s*input\.ownerUserId,\s*"parked-crew-owner-mismatch",/,
+      /const tenantId = parked\s*\? ownedBy\(\s*parked,\s*input\.ownerUserId,\s*"parked-crew-owner-mismatch",/,
     );
     expect(window).toMatch(
-      /runAsTenant\(crewTenant, \(\) =>\s*pipeline\.resume\(\{\s*tenantId: crewTenant,/,
+      /return pipeline && parked && tenantId\s*\? \{\s*pipeline,\s*tenantId,\s*runId: parked\.runId\b/,
     );
+    expect(
+      window.match(
+        /if \(!crew\) return;\s*const \{ tenantId, runId \} = crew;/g,
+      )?.length,
+    ).toBe(2);
+    expect(window).toMatch(
+      /runAsTenant\(tenantId, \(\) =>\s*crew\.pipeline\.resume\(\{\s*tenantId,/,
+    );
+    // Its step made to wait on the next request, when its turn stopped on one.
+    expect(window).toMatch(
+      /runAsTenant\(tenantId, \(\) =>\s*crew\.pipeline\.waitOnNext\(\{ tenantId, runId,/,
+    );
+    expect(source.match(/pipeline\.waitOnNext\(/g)?.length).toBe(1);
     // The rest of its plan, driven once the decision is finished, runs in that frame too.
-    expect(window).toContain("driveOn(crewTenant, parkedCrew.runId)");
+    expect(window).toContain("driveOn(tenantId, runId)");
     expect(source).toMatch(
       /const driveOn = \(tenantId: string, runId: string\) => \{\s*planGoesOn = \(\) =>\s*runAsTenant\(tenantId, async \(\) =>\s*pipeline\?\.advance\(\{ tenantId, runId \}\)/,
     );

@@ -129,9 +129,9 @@ export type EnterpriseDeps = {
   ) => Promise<string | { name: string } | undefined>;
   /** Offboarding: ends sessions and deny-lists, and retires what a person granted. */
   people?: {
-    revoke: (userId: string, by: string) => Promise<void>;
+    revoke: (userId: string, by: string) => Promise<unknown>;
     retireOwned: (userId: string, by: string) => Promise<void>;
-    restore: (userId: string) => Promise<void>;
+    restore: (userId: string) => Promise<unknown>;
   };
   initialAdminEmails?: readonly string[];
   /** Only 熊宝 accounts may sign in (`XIONGBAO_ACCOUNT_ONLY`), so SSO cannot be required as well. */
@@ -185,6 +185,15 @@ let initializing: Promise<EnterpriseControls> | undefined;
 /** The running controls, or undefined in a test or a script that never installed them. */
 export function enterpriseControls(): EnterpriseControls | undefined {
   return installed;
+}
+
+const awaited: ((controls: EnterpriseControls) => void)[] = [];
+
+/** The controls once they are installed, for what is found while the server is still starting. */
+export function installedControls(): Promise<EnterpriseControls> {
+  return installed
+    ? Promise.resolve(installed)
+    : new Promise((resolve) => awaited.push(resolve));
 }
 
 function refusal(matched: string, reason: string): PolicyDecision {
@@ -993,6 +1002,7 @@ async function initializeEnterpriseControls(
       stop,
     };
     installed = controls;
+    for (const tell of awaited.splice(0)) tell(controls);
     return controls;
   } catch {
     try {
@@ -1196,8 +1206,12 @@ export function auditRoutineStore<T extends RoutineLike>(
   const update = store.update.bind(store) as (
     ...args: unknown[]
   ) => Promise<unknown>;
-  const remove = store.remove.bind(store);
-  const setEnabled = store.setEnabled.bind(store);
+  const remove = store.remove.bind(store) as (
+    ...args: unknown[]
+  ) => Promise<unknown>;
+  const setEnabled = store.setEnabled.bind(store) as (
+    ...args: unknown[]
+  ) => Promise<unknown>;
   const write = (input: Parameters<typeof recordAuditEvent>[1]) =>
     recordAuditEvent(auditStore, input).catch(() => undefined);
 
@@ -1234,8 +1248,12 @@ export function auditRoutineStore<T extends RoutineLike>(
     });
     return result;
   }) as T["update"];
-  store.remove = (async (ownerUserId: string, id: string) => {
-    await remove(ownerUserId, id);
+  store.remove = (async (
+    ownerUserId: string,
+    id: string,
+    ...options: unknown[]
+  ) => {
+    await remove(ownerUserId, id, ...options);
     await write({
       eventType: "routine.deleted",
       targetType: "routine",
@@ -1248,8 +1266,10 @@ export function auditRoutineStore<T extends RoutineLike>(
     ownerUserId: string,
     id: string,
     enabled: boolean,
+    ...options: unknown[]
   ) => {
-    await setEnabled(ownerUserId, id, enabled);
+    // Handed on whole, as in `remove`: who switches it off decides what becomes of the work it had asked for.
+    await setEnabled(ownerUserId, id, enabled, ...options);
     await write({
       eventType: "routine.enabled_changed",
       targetType: "routine",

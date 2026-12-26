@@ -14,6 +14,7 @@ import {
   wakerGroups,
   workItems,
 } from "../src/db/schema";
+import { noteOnParkedStep } from "../src/pipeline/parked";
 import type { StepResult } from "../src/pipeline/store";
 import {
   createPipelineStore,
@@ -231,9 +232,9 @@ test("three steps run in order and become three cards under one parent", async (
   for (const row of rows.slice(1)) {
     expect(row.parentTaskId).toBe(started.parentTaskId);
     expect(row.status).toBe("awaiting_review");
-    expect(
-      STEPS.map((step): string | null => step.agentId),
-    ).toContain(row.executorAgentId);
+    expect(STEPS.map((step): string | null => step.agentId)).toContain(
+      row.executorAgentId,
+    );
   }
 
   /*
@@ -1009,7 +1010,9 @@ test("a denied approval stops the run and takes the ask off the board", async ()
   expect(parked.status).toBe("awaiting_action");
   const stepRunRef = parked.steps[1]?.runRef;
 
-  await runAsTenant(tenant, () => approvals.decide(tenant, asked, "deny", "web"));
+  await runAsTenant(tenant, () =>
+    approvals.decide(tenant, asked, "deny", "web"),
+  );
 
   /*
    * The refusal reaches the run through the same door an approval does: the replayed turn's own
@@ -1103,6 +1106,113 @@ test("driving a parked run re-runs nothing, and the answer can find the run it b
   expect(
     await pipeline.runHoldingApproval({ approvalId: "ap-quiet" }),
   ).toBeNull();
+});
+
+test("a step nobody comes back to says why while it is parked, and no longer once the person moves on", async () => {
+  const note = "员工不会自己回来做这一步。";
+  const pipeline = build(async ({ agentId }) =>
+    agentId === STEPS[1]!.agentId
+      ? ({ status: "awaiting_action", note } as const)
+      : ({ status: "done", output: `ok:${agentId}` } as const),
+  );
+  const templateId = await pipeline.createTemplate({
+    tenantId: tenant,
+    groupId,
+    name: "停在网页验证上的流水线",
+    steps: STEPS,
+  });
+  const parked = async () => {
+    const { runId } = await pipeline.start({
+      tenantId: tenant,
+      templateId,
+      task: "停在网页验证上",
+      initiatedBy: tenant,
+    });
+    const { steps } = await pipeline.advance({ tenantId: tenant, runId });
+    expect([steps[1]?.state, steps[1]?.error]).toEqual([
+      "awaiting_action",
+      note,
+    ]);
+    return { tenantId: tenant, runId };
+  };
+  for (const [moved, state] of [
+    [await pipeline.resume({ ...(await parked()), output: "好了" }), "done"],
+    [await pipeline.skip(await parked()), "skipped"],
+    [await pipeline.abort(await parked()), "aborted"],
+  ] as const) {
+    const step = moved.steps[1];
+    expect([step?.state, step?.error ?? "没有原因"]).toEqual([
+      state,
+      "没有原因",
+    ]);
+  }
+  // Said later, it reaches only the step it is about, while the run is still parked there.
+  const run = await parked();
+  const say = async (reason: string, at: number) =>
+    runAsTenant(tenant, async () => {
+      const runRef = (await pipeline.inspect(run))?.steps[at]?.runRef as string;
+      await noteOnParkedStep(database, { ...run, runRef, reason });
+    });
+  await say("晚了", 0);
+  await say("熊宝账号断开了。", 1);
+  expect((await pipeline.inspect(run))?.steps[1]?.error).toBe(
+    "熊宝账号断开了。",
+  );
+  await pipeline.resume({ ...run, output: "好了" });
+  await say("晚了", 1);
+  expect(JSON.stringify(await pipeline.inspect(run))).not.toContain("晚了");
+});
+
+/**
+ * The answered turn stopped on another request before the step was over: the step waits on that one, and
+ * is found by it. A decision told twice, or told after the person stopped the run, moves nothing and
+ * brings nothing back.
+ */
+test("a parked step whose turn asks again waits on the new request, for as long as it is parked", async () => {
+  const pipeline = build(async ({ agentId }) =>
+    agentId === STEPS[1]!.agentId
+      ? ({ status: "awaiting_action", approvalId: "ap-first" } as const)
+      : ({ status: "done", output: `ok:${agentId}` } as const),
+  );
+  const templateId = await pipeline.createTemplate({
+    tenantId: tenant,
+    groupId,
+    name: "一步要问两次的流水线",
+    steps: STEPS,
+  });
+  const { runId } = await pipeline.start({
+    tenantId: tenant,
+    templateId,
+    task: "停在审批上，批了又问",
+    initiatedBy: tenant,
+  });
+  const run = { tenantId: tenant, runId };
+  await pipeline.advance(run);
+  const [, step] = (await pipeline.inspect(run))?.steps ?? [];
+  const threadId = `group-run-${step?.runRef}`;
+  const waitOn = (approvalId: string, thread = threadId) =>
+    pipeline.waitOnNext({ ...run, threadId: thread, approvalId });
+
+  // Another conversation's request is not this step's to wait on.
+  expect(await waitOn("ap-other", "group-run-other")).toBe(false);
+  expect(await waitOn("ap-second")).toBe(true);
+  expect(
+    await pipeline.runHoldingApproval({ approvalId: "ap-first" }),
+  ).toBeNull();
+  expect(
+    await pipeline.runHoldingApproval({ approvalId: "ap-second" }),
+  ).toEqual(run);
+  const waiting = await pipeline.inspect(run);
+  expect(waiting).toMatchObject({ status: "awaiting_action", cursor: 1 });
+
+  // Told once more, nothing is written; told by two at the same time, one writes it.
+  expect(await waitOn("ap-second")).toBe(false);
+  const both = await Promise.all([waitOn("ap-third"), waitOn("ap-third")]);
+  expect(both.sort()).toEqual([false, true]);
+
+  await pipeline.abort(run);
+  expect(await waitOn("ap-fourth")).toBe(false);
+  expect(await pipeline.inspect(run)).toMatchObject({ status: "aborted" });
 });
 
 /**

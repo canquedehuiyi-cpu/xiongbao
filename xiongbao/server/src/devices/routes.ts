@@ -4,13 +4,34 @@ import { type AuditStore, recordAuditEvent } from "../audit";
 import type { AppVariables } from "../auth/guards";
 import type { QuotaService } from "../quota/limits";
 import { QuotaExceeded } from "../quota/limits";
+import { idIn } from "../threads/last-turn";
 import type { DispatchTarget } from "./channel";
 import { DeviceOfflineError } from "./channel";
 import type { DeviceQueue } from "./queue";
 import { QUEUE_ATTENTION_THRESHOLD } from "./queue";
-import type { DeviceStore } from "./store";
+import { AnotherAccount, type DeviceStore } from "./store";
 
 type Ctx = { Variables: AppVariables };
+
+/** The card a page names, and the conversation it is in. */
+function onCard(
+  said: { card?: unknown; conversation?: unknown } | null,
+): { card: string; conversation?: string } | undefined {
+  const card = idIn(said?.card);
+  const conversation = idIn(said?.conversation);
+  return card ? { card, ...(conversation ? { conversation } : {}) } : undefined;
+}
+
+/** Which press on that card it was, as the page counts them. */
+const pressOf = (said: { press?: unknown } | null): number | undefined =>
+  typeof said?.press === "number" ? said.press : undefined;
+
+/** The turn a page watched end. */
+function afterRun(said: { threadId?: unknown; runId?: unknown } | undefined) {
+  const threadId = idIn(said?.threadId);
+  const runId = idIn(said?.runId);
+  return threadId && runId ? { threadId, runId } : undefined;
+}
 
 /**
  * The tenant's own machines, as their owner sees and starts them (ticket 016).
@@ -41,13 +62,20 @@ export function createDeviceRoutes(
   },
   /** Where a change to which local apps' read-only claims count is written down. */
   audit?: AuditStore,
+  /** Whether a person's coworkers all use one machine of theirs; otherwise every task has its own. */
+  onePerPerson = false,
+  /** The last turn this server took in for a conversation, one that has not written anything yet included. */
+  lastTurnOf: (threadId: string) => string | undefined = () => undefined,
 ) {
   const routes = new Hono<Ctx>();
 
   routes.get("/", requireUser, async (context) => {
-    const devices = await store.list(context.var.actor.id);
-    if (!queue) return context.json({ devices });
     const tenantId = context.var.actor.id;
+    const listed = await store.list(tenantId);
+    const devices = onePerPerson
+      ? listed
+      : listed.map(({ inUse: _none, ...device }) => device);
+    if (!queue) return context.json({ devices });
     const withBacklog = await Promise.all(
       devices.map(async (device) => {
         const queued = await queue.pending({
@@ -77,6 +105,66 @@ export function createDeviceRoutes(
       context.var.actor.id,
     );
     return context.json({ code: code.code, expiresAt: code.expiresAt }, 201);
+  });
+
+  /* What the person pressed on a card that asks for a computer, for their other windows (`sayOnCard`). */
+  routes.post("/cards", requireUser, async (context) => {
+    const said = await context.req.json().catch(() => null);
+    const card = onCard(said);
+    if (!card || (said.said !== "later" && said.said !== "connect"))
+      return context.json({ error: "请求内容不正确。" }, 400);
+    await store.sayOnCard(context.var.actor.id, {
+      ...card,
+      said: said.said,
+      press: pressOf(said),
+    });
+    return context.body(null, 204);
+  });
+
+  /*
+   * The person says which of their machines their coworkers use from here on: the one they connected
+   * from the card in a conversation, or picked there or in the settings. Only their own, and only one that is
+   * there, so a choice never waits for a machine that may not come back.
+   *
+   * A card that is about to go on with its task names itself, and whether this is the press itself or it
+   * goes on by itself some time after one. Where it may not (see `goesOn`), nothing is changed and the
+   * answer says why, so that the page says nothing for the person either.
+   */
+  routes.post("/:id/use", requireUser, async (context) => {
+    const tenantId = context.var.actor.id;
+    const device = (await store.list(tenantId)).find(
+      (row) => row.id === context.req.param("id"),
+    );
+    if (!device) return context.json({ error: "找不到该设备。" }, 404);
+    if (!device.online)
+      return context.json(
+        { error: `「${device.name}」刚刚断开了，等它连上再试。` },
+        409,
+      );
+    const said = await context.req.json().catch(() => null);
+    const card = onCard(said);
+    const byItself = said?.byItself === true;
+    if (card || byItself) {
+      const after = afterRun(said?.after);
+      const last = after && lastTurnOf(after.threadId);
+      // Said from another window a moment ago: going on by itself would break that turn off.
+      const spoken = byItself && last !== undefined && last !== after?.runId;
+      const answer =
+        card && !spoken
+          ? await store.goesOn(tenantId, {
+              ...card,
+              deviceId: device.deviceId,
+              choose: onePerPerson,
+              byItself,
+              press: pressOf(said),
+              after,
+              again: said?.again === true,
+            })
+          : "theirs";
+      if (answer !== "yes") return context.json({ not: answer });
+    } else if (onePerPerson)
+      await store.choose({ tenantId, deviceId: device.deviceId });
+    return context.body(null, 204);
   });
 
   routes.get("/:id/actions", requireUser, async (context) => {
@@ -261,6 +349,11 @@ type RegisterBody = {
   deviceId?: unknown;
   name?: unknown;
   platform?: unknown;
+  /** Said by a runner that keeps what one account shared from the next (`runner/src/accounts.ts`). */
+  keepsAccountsApart?: unknown;
+  /** Whose things lie open there, and that they cannot be put away now (`DeviceStore.redeemPairCode`). */
+  openAccount?: unknown;
+  onlyOpenAccount?: unknown;
 };
 
 /**
@@ -294,6 +387,20 @@ export function createRunnerRoutes(
       return context.json({ error: "配对码、设备 ID 和名称均为必填项。" }, 400);
     }
     /*
+     * A device app from before accounts were kept apart gives the folders and apps one account shared to
+     * whichever is connected next. Whether this computer ever was another account's cannot be told from
+     * here (it may have been on another server), so none of those is connected any more. One that is
+     * connected already goes on as before. Shown in the device app as it stands; the code is not spent.
+     */
+    if (body?.keepsAccountsApart !== true)
+      return context.json(
+        {
+          error:
+            "这个版本的设备端分不开不同账号的文件夹和本机应用，所以没有连接。请先更新设备端，再连接一次。",
+        },
+        409,
+      );
+    /*
      * Read the ceiling before the code is spent, and say 402 rather than 403.
      *
      * The two refusals are different pieces of advice: "that code is no good" sends a person to look
@@ -311,19 +418,48 @@ export function createRunnerRoutes(
             typeof body?.platform === "string"
               ? body.platform.trim().slice(0, 60)
               : null,
+          openAccount:
+            typeof body.openAccount === "string" || body.openAccount === null
+              ? body.openAccount
+              : undefined,
+          onlyOpenAccount: body.onlyOpenAccount === true,
         },
         quota,
       );
     } catch (thrown) {
+      if (thrown instanceof AnotherAccount)
+        return context.json(
+          {
+            error:
+              "这台电脑上原来账号的文件正在使用，收不起来，所以没有连接到另一个账号。",
+            otherAccount: true,
+          },
+          409,
+        );
+      // This sentence is what the desktop client shows, so it is in Chinese and says what to do.
       if (thrown instanceof QuotaExceeded)
-        return context.json(thrown.body, 402);
+        return context.json(
+          {
+            ...thrown.body,
+            error: `你的套餐最多连接 ${thrown.limit} 台电脑，已经连了 ${thrown.used} 台，不在线的也算。请先在网页「设置 › 电脑与设备」里移除不再用的，再连接这一台。`,
+          },
+          402,
+        );
       throw thrown;
     }
     if (!claimed) {
       return context.json({ error: "该配对码无效或已过期。" }, 403);
     }
     // The token is returned once and never again: the store keeps only its hash.
-    return context.json({ token: claimed.token, device: claimed.device }, 201);
+    return context.json(
+      {
+        token: claimed.token,
+        device: claimed.device,
+        // Whose computer it is now: another account's folders and files stay out of its reach.
+        ...(claimed.account ? { account: claimed.account } : {}),
+      },
+      201,
+    );
   });
 
   /*

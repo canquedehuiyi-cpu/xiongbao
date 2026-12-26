@@ -266,6 +266,8 @@ export type QuotaService = {
     transaction: QuotaTransaction,
     tenantId: string,
     units?: number,
+    /** When the work was created; a later give-back must land in the same period. Defaults to now. */
+    at?: Date,
   ) => Promise<void>;
 };
 
@@ -385,12 +387,13 @@ export function createQuotaService(database: Database): QuotaService {
     transaction: QuotaTransaction,
     tenantId: string,
     units = 1,
+    at = new Date(),
   ) {
     await transaction
       .insert(usageCounters)
       .values({
         tenantId,
-        period: billingPeriod(),
+        period: billingPeriod(at),
         metric: "tasks",
         value: units,
       })

@@ -9,10 +9,23 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { ConnectAppCard } from "@/components/channels/connect-app-card";
-import { carryOnMessage } from "@/lib/copilot/carry-on";
-import { ConversationProvider } from "@/lib/copilot/conversation";
+import {
+  carryOnMessage,
+  sentByItself,
+  UNSURE_CARRIED_ON,
+} from "@/lib/copilot/carry-on";
+import {
+  ConversationProvider,
+  type SendFailure,
+} from "@/lib/copilot/conversation";
 import { settleReactWork } from "./settle-react-work";
 
 /**
@@ -68,6 +81,8 @@ function mounted(
     popupsAllowed?: boolean;
     /** Drawn inside a conversation, as the latest thing in it: what the card sends is kept here. */
     asked?: string[];
+    /** Handed what tells the card that its message got no answer. */
+    sent?: (failed: (how: SendFailure) => void) => void;
   } = {},
 ) {
   const {
@@ -111,6 +126,7 @@ function mounted(
         status,
         headers: { "content-type": "application/json" },
       });
+    if (url.includes("/last-turn")) return json({ last: true });
     if (url.includes("/api/plugins/connections"))
       return json({
         connections: recorded
@@ -143,14 +159,20 @@ function mounted(
       const drawn = (
         <ConnectAppCard
           message="You have not connected your Notion account. Connect it and ask again."
-          place={{ toolCallId, latest: true }}
+          place={{ toolCallId, latest: true, settled: true }}
           serverId="srv_notion"
           title="Notion"
         />
       );
       const { asked } = options;
       return asked ? (
-        <ConversationProvider ask={(text) => asked.push(text)}>
+        <ConversationProvider
+          ask={(text, failed) => {
+            asked.push(text);
+            if (failed) options.sent?.(failed);
+          }}
+          turn={{ how: "well", threadId: "t-1", runId: "run-1" }}
+        >
           {drawn}
         </ConversationProvider>
       ) : (
@@ -247,7 +269,9 @@ test("says where to type a key for an app that has no page to visit", async () =
   const link = await waitFor(() =>
     card.view.getByRole("link", { name: /Notion 的页面/ }),
   );
-  expect(link.getAttribute("href")).toBe("/settings/connections/apps/srv_notion");
+  expect(link.getAttribute("href")).toBe(
+    "/settings/connections/apps/srv_notion",
+  );
   // The blank tab claimed on the click is let go rather than left sitting on about:blank.
   expect(card.tabsClosed()).toBe(1);
 });
@@ -276,9 +300,16 @@ test("says so once the account is actually listed, rather than once they return"
   expect(card.view.queryByRole("button", { name: /^连接$/ })).toBeNull();
 });
 
-test("once connected in front of the person, the conversation carries on by itself, once", async () => {
+test("once connected from the card, the conversation carries on by itself, once", async () => {
   const asked: string[] = [];
-  const card = mounted({ finishes: true, asked });
+  let lineBroke = (_how: SendFailure) => {};
+  const card = mounted({
+    finishes: true,
+    asked,
+    sent: (failed) => {
+      lineBroke = failed;
+    },
+  });
   await waitFor(() => card.view.getByRole("button", { name: /^连接$/ }));
 
   press(card);
@@ -287,10 +318,17 @@ test("once connected in front of the person, the conversation carries on by itse
    * The person finishes in the other tab and closes it; the card asks for the connections again
    * once it sees the tab closed, and the account is listed from then on.
    */
-  await waitFor(() => expect(asked).toEqual([carryOnMessage("Notion")]), {
-    timeout: 4000,
-  });
+  await waitFor(
+    () => expect(asked).toEqual([sentByItself(carryOnMessage("Notion"))]),
+    { timeout: 4000 },
+  );
   expect(card.view.getByText("Notion 已连接。")).toBeTruthy();
   await settleReactWork();
   expect(asked).toHaveLength(1);
+  // It may have been heard: said, rather than offered to be said again.
+  act(() => lineBroke("unknown"));
+  expect(
+    card.view.getByText(`Notion 已连接。${UNSURE_CARRIED_ON}`),
+  ).toBeTruthy();
+  expect(card.view.queryByRole("button", { name: "继续" })).toBeNull();
 }, 10_000);

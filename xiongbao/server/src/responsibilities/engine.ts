@@ -3,7 +3,7 @@ import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { isThreadBusy } from "@xiongbao/toolkit/lease";
 import { askedForAToolBefore } from "@xiongbao/toolkit/run-turn";
-import { botPauseReason } from "../agents/lifecycle";
+import { voidedAt, whyNotRun } from "../agents/lifecycle";
 import { worthTryingAgain } from "../provider-error";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import {
@@ -11,12 +11,14 @@ import {
   deliverableRefOf,
   type TaskProjector,
 } from "../tasks/projector";
-import { runAsTenant } from "../tenant/context";
+import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import {
   type ConversationHold,
   type HoldConversation,
   NEVER_FREE_REASON,
 } from "../threads/one-at-a-time";
+import { recording } from "../threads/stopped-runs";
 import { isRunErrorCode } from "../wire-codes";
 import type { WorkQueue } from "../work/queue";
 import {
@@ -24,7 +26,11 @@ import {
   WORK_CUT_REASON,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
-import type { ResponsibilityRunContext, ResponsibilityStore } from "./types";
+import {
+  ResponsibilityRefusedError,
+  type ResponsibilityRunContext,
+  type ResponsibilityStore,
+} from "./types";
 
 export const RESPONSIBILITY_RUN_KIND = "responsibility.run";
 export type RunResponsibilityTurn = (
@@ -122,6 +128,15 @@ export const PAUSED_AFTER_FAILURES =
 /** How the failure of a run whose conversation stayed busy begins, so it is not counted as one that ran. */
 export const NEVER_STARTED = "This goal's conversation was busy";
 
+/** An external employee's computer was away, or still busy: nothing was sent to it. */
+const computerWasAway = (error: unknown) =>
+  error instanceof Error &&
+  isRunErrorCode((error as Error & { code?: unknown }).code, "ACP_NOT_STARTED");
+
+/** Whether a turn that ended with this error had not begun. */
+const neverStarted = (error: unknown) =>
+  computerWasAway(error) || voidedAt(error) === "not begun";
+
 /** The longest a run waits in all, in whole minutes, for the sentence that says it gave up. */
 function waitedFor({ firstMs, maxMs, tries }: BusyRetry): string {
   let total = 0;
@@ -164,13 +179,18 @@ export function createResponsibilityEngine(options: {
    * Whether an administrator has revoked this workspace's access (spec J5). A ban freezes the queue;
    * an event that arrives for a banned account must not be spent on that account's models.
    */
-  accessRevokedOf?: (userId: string) => Promise<boolean>;
+  accessRevokedOf?: (userId: string, since?: number) => Promise<boolean>;
   /** 这件活凭哪种登录安排的，是不是因为熊宝账号断开了不能跑（`xiongbao-account/sign-in.ts`）。 */
   signInOf?: SignInOfWork;
   onReply?: (
     context: ResponsibilityRunContext,
     replyText: string,
   ) => Promise<void>;
+  /**
+   * What a run says that went on from what it had stopped for, and is void: whether the action it had
+   * stopped for was done (`approvals/voided-after.ts`).
+   */
+  voidedReasonOf?: (context: ResponsibilityRunContext) => Promise<string>;
   busyRetry?: BusyRetry;
   failedRetry?: BusyRetry;
   /** Whether a failed turn is tried again later. Defaults to {@link passedBeforeAnyTool}. */
@@ -256,8 +276,16 @@ export function createResponsibilityEngine(options: {
               ),
             );
         };
+        /*
+         * Asked of all the time this run has been waiting: one from before a ban is not carried out after
+         * it either.
+         */
+        const lostSince = async (ownerUserId: string) =>
+          (await accessRevokedOf?.(ownerUserId, item.createdAt?.getTime())) ??
+          false;
         const context = await store.beginRun(runId, {
           recovered: item.attempts > 1,
+          accessLost: lostSince,
         });
         if (!context) {
           await closeEarlier();
@@ -267,31 +295,70 @@ export function createResponsibilityEngine(options: {
         }
         // Carried on after a person's answer: its first half opened one.
         if (context.continuation) mayHaveCard = true;
-        // A paused Bot's run is skipped, not failed. See agents/lifecycle.ts.
-        const paused = await botPauseReason(
-          context.ownerUserId,
-          context.agentId,
-        );
-        if (paused) {
-          await store.settleRun(runId, {
-            status: "skipped",
-            error: paused,
-          });
-          await closeEarlier();
-          await finish(item.key);
-          report.skipped.push(runId);
-          continue;
-        }
         /*
          * Spec J5, and it is asked before anything is spent: an administrator's ban freezes this
          * workspace's work, and an incoming event is the one thing that would otherwise walk straight
          * past it. Skipped rather than failed, with the lease handed back like every other skip here —
-         * lifting a ban should resume the responsibility, not require repairing a broken integration.
+         * lifting a ban should not require repairing a broken integration.
          */
-        if (await accessRevokedOf?.(context.ownerUserId)) {
+        const accessLost = () => lostSince(context.ownerUserId);
+        /** It goes on from what it stopped for: what came before that was a start, with a card of its own. */
+        const goesOn = context.continuation != null;
+        /**
+         * Its person's account was disabled while it waited or ran: void, whatever it came to, and not
+         * put back to wait. If they are back already, the run and its queue row were ended with that
+         * (`tenant/void-waiting.ts`), and only the card is left to close. `started` is of this try; one
+         * whose earlier try failed, or stopped to wait for something, had started too, and stays in the
+         * month's count.
+         */
+        const endVoid = async (carded: boolean, started: boolean) => {
+          const voidedReason =
+            (goesOn && (await options.voidedReasonOf?.(context))) ||
+            VOIDED_REASON;
+          await store
+            .settleRun(runId, { status: "skipped", error: voidedReason })
+            .catch((error) => {
+              if (!(error instanceof ResponsibilityRefusedError)) throw error;
+            });
+          if (carded && board)
+            await board
+              .finished({
+                tenantId: context.ownerUserId,
+                runRef: runId,
+                failed: true,
+                voided:
+                  started || goesOn || item.payload.failedRetries !== undefined
+                    ? "begun"
+                    : "not begun",
+                ...(goesOn ? { voidedReason } : {}),
+              })
+              .catch((error) =>
+                console.error(
+                  JSON.stringify({
+                    type: "responsibility-board-close-failed",
+                    runId,
+                    reason: errorText(error),
+                  }),
+                ),
+              );
+          await queue.finish({
+            kind: RESPONSIBILITY_RUN_KIND,
+            key: item.key,
+            owner: input.owner,
+            reason: voidedReason,
+          });
+          report.skipped.push(runId);
+        };
+        if (await accessLost()) {
+          await endVoid(mayHaveCard, false);
+          continue;
+        }
+        // A paused Bot's run is skipped, not failed. See agents/lifecycle.ts.
+        const refused = await whyNotRun(context.ownerUserId, context.agentId);
+        if (refused) {
           await store.settleRun(runId, {
             status: "skipped",
-            error: "access to this workspace has been revoked",
+            error: refused,
           });
           await closeEarlier();
           await finish(item.key);
@@ -385,6 +452,8 @@ export function createResponsibilityEngine(options: {
               runRef: runId,
               failed,
               deliverableRef,
+              // The person said no to what it stopped for: that ended the card, and this only tells them.
+              ...(goesOn ? { keepFailed: true } : {}),
             });
           } catch (error) {
             console.error(
@@ -445,7 +514,8 @@ export function createResponsibilityEngine(options: {
             );
         };
         const controller = new AbortController();
-        /** Put back on the queue to wait for its conversation, so not finished here. */
+        const { during, recorded } = recording();
+        /** Put back on the queue to wait for its conversation, or ended as void: not finished here. */
         let released = false;
         /** The conversation, once it is this run's. */
         let conversation: ConversationHold | undefined;
@@ -510,15 +580,21 @@ export function createResponsibilityEngine(options: {
               // runner's own card is the only mark this run leaves.
               cardOwnedByCaller: carded,
             });
-          const result = await runAsTenant(context.tenantId, () =>
-            signIn
-              ? withWorkSignIn(context.ownerUserId, signIn.via, turn)
-              : turn(),
+          const result = await during(() =>
+            runWaitingAsTenant(context.tenantId, item, () =>
+              signIn
+                ? withWorkSignIn(context.ownerUserId, signIn, turn)
+                : turn(),
+            ),
           );
           if (lostLease) throw lostLease;
           // Its person stopped it half-way: what it had said is not the goal's result, and is not sent.
           if (result.stopped) {
-            await failed(RUN_ENDED_EARLY, { ran: true });
+            // Unless it was their account being disabled: then it is void.
+            if (await accessLost().catch(() => false)) {
+              await endVoid(carded || mayHaveCard, true);
+              released = true;
+            } else await failed(RUN_ENDED_EARLY, { ran: true });
             continue;
           }
           await store.settleRun(runId, {
@@ -528,7 +604,8 @@ export function createResponsibilityEngine(options: {
           report.succeeded.push(runId);
           // The reply is a thing to look at, not a done deal: the review lane is where it goes.
           await closeCard(false, deliverableRefOf(result));
-          if (onReply) {
+          // Empty when it ended by handing its card in: that is on the card, not a line to say.
+          if (onReply && result.replyText) {
             try {
               await runAsTenant(context.tenantId, () =>
                 onReply(context, result.replyText),
@@ -541,7 +618,16 @@ export function createResponsibilityEngine(options: {
             }
           }
         } catch (error) {
-          if (error instanceof HeadlessToolSuspension) {
+          if (await accessLost().catch(() => false)) {
+            // The card of an earlier try or of its first half is closed too, also when this one never had
+            // the conversation, and so did nothing.
+            await endVoid(
+              carded || mayHaveCard,
+              (!options.hold || conversation !== undefined) &&
+                !neverStarted(error),
+            );
+            released = true;
+          } else if (error instanceof HeadlessToolSuspension) {
             await store.settleRun(runId, {
               status: "waiting",
               waiting: error.waiting,
@@ -591,14 +677,7 @@ export function createResponsibilityEngine(options: {
                 );
               report.busy.push(runId);
             }
-          } else if (
-            !lostLease &&
-            error instanceof Error &&
-            isRunErrorCode(
-              (error as Error & { code?: unknown }).code,
-              "ACP_NOT_STARTED",
-            )
-          ) {
+          } else if (!lostLease && computerWasAway(error)) {
             /*
              * AN EXTERNAL EMPLOYEE'S COMPUTER WAS AWAY, OR STILL BUSY IN THIS CONVERSATION. Nothing
              * started there and nothing was sent: the run goes back to queued and waits as a failed
@@ -680,8 +759,12 @@ export function createResponsibilityEngine(options: {
           stopped = true;
           if (timer) clearTimeout(timer);
           await renewing;
-          await conversation?.release();
-          if (!released) await finish(item.key);
+          try {
+            await conversation?.release();
+            if (!released) await finish(item.key);
+          } finally {
+            recorded();
+          }
         }
       }
       return report;

@@ -9,7 +9,11 @@ import {
   ScreenRefusedError,
   TAKE_CONTROL_FIRST,
 } from "../src/devices/screen";
-import { runnerMessage, runnerOpen } from "../src/devices/socket";
+import {
+  type RunnerStore,
+  runnerMessage,
+  runnerOpen,
+} from "../src/devices/socket";
 
 /**
  * The relay between a runner's screen and the people watching it (F2 stage 2, R-a).
@@ -222,14 +226,18 @@ test("the runner socket relays screen frames only while it is the device's live 
   const v = viewer();
   screens.subscribe(v.socket, watchA);
   // The database is never asked for a screen frame; a store that would throw proves it.
-  const store = {
-    isCurrent: async () => {
-      throw new Error("asked the database for a frame");
-    },
-  } as never;
+  const asked = async () => {
+    throw new Error("asked the database for a frame");
+  };
+  const store: RunnerStore = { isCurrent: asked, heartbeat: asked };
   const ws = {
     data: {
-      runner: { ...deviceA, id: "row-1", credentialVersion: "v1" },
+      runner: {
+        ...deviceA,
+        id: "row-1",
+        account: null,
+        credentialVersion: "v1",
+      },
       connection,
     },
     send: () => undefined,
@@ -246,17 +254,24 @@ test("a runner opening asks for the screens still being watched", async () => {
   const v = viewer();
   const channel = createDeviceChannel();
   const reopened = runnerSocket();
-  const store = {
+  const store: RunnerStore = {
     isCurrent: async () => true,
     heartbeat: async () => undefined,
-  } as never;
+  };
   const fresh = createDeviceScreens({
     notify: (target, frame) => channel.notify(target, frame),
   });
   fresh.subscribe(v.socket, watchA);
   await runnerOpen(
     {
-      data: { runner: { ...deviceA, id: "row-1", credentialVersion: "v1" } },
+      data: {
+        runner: {
+          ...deviceA,
+          id: "row-1",
+          account: null,
+          credentialVersion: "v1",
+        },
+      },
       send: reopened.socket.send,
     },
     store,

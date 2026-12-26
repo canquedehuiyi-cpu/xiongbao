@@ -7,11 +7,13 @@ import type { AgentProfileStore } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
 import { toolParameters } from "../agents/tool-parameters";
 import { serverTurnAdmission } from "../agents/turn-admission";
+import { PERSON_QUESTION_WAITING } from "../approvals/question-resume";
 import {
   parseApprovalContinuation,
   parseApprovalResult,
 } from "../approvals/types";
-import type { AuditInitiator, AuditStore } from "../audit";
+import { voidedReasonAfter } from "../approvals/voided-after";
+import { type AuditStore, carriedOnBy } from "../audit";
 import type { ChannelStore } from "../channels/routes";
 import type { ComputerGateway } from "../computer/gateway";
 import { createHeadlessComputerTools } from "../computer/headless-tools";
@@ -24,6 +26,7 @@ import {
   type RunnerLike,
 } from "../routines/run-turn";
 import type { TaskProjector } from "../tasks/projector";
+import { runAsTenant } from "../tenant/context";
 import type { HoldConversation } from "../threads/one-at-a-time";
 import { markUntrusted } from "../untrusted-content";
 import { createWorkQueue } from "../work/queue";
@@ -75,7 +78,7 @@ export function createServerResponsibilityEngine(deps: {
   quota?: QuotaService;
   deviceIdOf?: (agentId: string, taskRef?: string) => Promise<string | null>;
   /** Spec J5: a responsibility woken for a banned workspace stays in place until the ban is lifted. */
-  accessRevokedOf?: (userId: string) => Promise<boolean>;
+  accessRevokedOf?: (userId: string, since?: number) => Promise<boolean>;
   signInOf?: SignInOfWork;
   /** Where the computer tools act, so their descriptions tell the model the truth (G5). */
   machine?: "device" | "workspace";
@@ -115,14 +118,29 @@ export function createServerResponsibilityEngine(deps: {
         ? { accessRevokedOf: deps.accessRevokedOf }
         : {}),
       ...(deps.signInOf ? { signInOf: deps.signInOf } : {}),
+      voidedReasonOf: ({ ownerUserId, continuation }) =>
+        runAsTenant(ownerUserId, () =>
+          voidedReasonAfter(
+            database,
+            ownerUserId,
+            continuation?.waiting.approvalId,
+          ),
+        ),
       runTurn: async (context) => {
         // A goal on trial is marked on its initiator, which every door that holds a run to reading
         // asks (`isReadOnlyInitiator`). Read off the goal as this run began, never from the event.
-        const initiator: AuditInitiator = {
-          kind: "responsibility",
-          id: context.responsibilityId,
-          ...(context.trial ? { trial: true as const } : {}),
-        };
+        const initiator = carriedOnBy(
+          {
+            kind: "responsibility",
+            id: context.responsibilityId,
+            ...(context.trial ? { trial: true as const } : {}),
+          },
+          context.continuation?.resumed ??
+            // Answered under a version that did not say when.
+            (context.continuation?.waiting.kind === PERSON_QUESTION_WAITING
+              ? { said: true }
+              : undefined),
+        );
         const tools = responsibilityTools({
           store: responsibilityStore,
           engine: responsibilityEngine,
@@ -214,6 +232,9 @@ export function createServerResponsibilityEngine(deps: {
           agentId: context.agentId,
           threadId: context.threadId,
           runId: context.turnRunId,
+          // The engine's card is this run's record: the runner files and counts none of its own.
+          runRef: context.runId,
+          cardOwnedByCaller: context.cardOwnedByCaller,
           initiator,
           signal: context.signal,
           /*

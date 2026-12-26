@@ -1,5 +1,7 @@
 import type { HeadlessWaiting } from "@xiongbao/toolkit/headless-tools";
+import type { Resumed } from "@xiongbao/toolkit/initiator";
 import { z } from "zod";
+import type { SwitchedOff } from "../agents/run-mode";
 
 export const responsibilitySources = [
   "manual",
@@ -160,6 +162,8 @@ export type Responsibility = ResponsibilityInput & {
 export type ResponsibilityContinuation = {
   waiting: HeadlessWaiting;
   response: unknown;
+  /** How it goes on (`goesOn` in audit.ts). Absent on a run answered by an earlier version. */
+  resumed?: Resumed;
 };
 /**
  * Why a goal runs again and again, so that no run of it is the last: it was made `recurring`, an
@@ -363,6 +367,7 @@ export type ResponsibilityStore = {
     ownerUserId: string,
     id: string,
     status: ResponsibilityStatus,
+    options?: SwitchedOff,
   ): Promise<Responsibility>;
   recordProgress(
     ownerUserId: string,
@@ -374,9 +379,16 @@ export type ResponsibilityStore = {
   repeats(ownerUserId: string, id: string): Promise<GoalRepeats | null>;
   listRuns(ownerUserId: string, id: string): Promise<ResponsibilityRun[]>;
   ingestEvent(input: unknown): Promise<ResponsibilityEventResult>;
+  /**
+   * `accessLost`: whether its owner's account was disabled. Such a run is begun without looking for its
+   * conversation, which somebody who is out may have none of, and it is the caller's to end.
+   */
   beginRun(
     runId: string,
-    options?: { recovered: boolean },
+    options?: {
+      recovered: boolean;
+      accessLost?: (ownerUserId: string) => Promise<boolean>;
+    },
   ): Promise<ResponsibilityRunContext | null>;
   settleRun(runId: string, outcome: ResponsibilityRunOutcome): Promise<void>;
   /** 断开熊宝账号以后没往下做的一轮，写什么原因（`account-cut.ts`）。 */
@@ -399,5 +411,6 @@ export type ResponsibilityStore = {
     ownerUserId: string,
     runId: string,
     response: unknown,
+    resumed?: Resumed,
   ): Promise<boolean>;
 };

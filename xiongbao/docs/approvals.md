@@ -24,13 +24,37 @@ A task started from a check-in asks before every change, whatever the above says
 | **Always allow here** | The Bot does it now, and the same action anywhere from now on. It is saved as one of your rules in Settings → Approvals, where you can remove it. |
 | **Deny** | The Bot doesn't do it, and is told you said no. |
 
+Some actions ask every time whatever has been allowed: a dangerous command, a file that holds keys, a
+window whose title mentions passwords or payments, a local app's tool that may change something, turning
+on a local app, and a command on your
+computer when an admin caps those. Their card offers **Allow once** and **Deny** alone, because a
+standing answer would never be used.
+
 Every action run under one of these answers is still on the audit trail. A conversation answer's
 row says **Allowed for this conversation**.
+
+Settings → Approvals opens with what you have allowed so far: who may do what, until when, and a button
+that takes it back. What each shared Bot may do with your own accounts is in the same list.
+
+Taking one back takes back that one. The same thing is often allowed twice, by a rule and in a
+conversation, or for one shared Bot and for every shared Bot, and the other one still holds. The line
+says which, and an app that shared Bots were given more than one answer for has **Take back all** under
+them, which takes back every answer you gave for it, an unused Allow once included, or none if it fails.
+With **Always ask before making changes** off, an ordinary change was never asked about, so taking a
+rule back doesn't make it ask.
 
 An allow reaches a kind of action only when it was given on that kind's card. "Always allow here" on
 an ordinary click on a site does not let the Bot press that site's Send or Place your order button,
 and a rule you type in Settings, or a team rule, doesn't open a kind either. A rule that asks or hands
 off always applies.
+
+**On your own computers, Allow once is for one computer.** With more than one paired, a Bot's next step
+can go to another of them: another task of it started, the server restarted, or you removed the first
+one. What you allowed on one is then not done on the other: the Bot is told that it changed, and asks
+again. A request opened by a version that didn't note the computer is asked again too. **Allow for this
+conversation** and **Always allow here** are for all your computers, and so is **Deny**: until you write
+again, the Bot doesn't try the same action on another one. Operating the desktop, and a sensitive step
+in it, only ever offer Allow once and Deny.
 
 ## What asks
 

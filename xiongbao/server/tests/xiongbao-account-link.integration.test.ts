@@ -75,7 +75,7 @@ import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
 import { heldSinceCut } from "../src/tasks/account-cut";
 import type { TaskProjector } from "../src/tasks/projector";
-import { isAccessRevoked } from "../src/tenant/access";
+import { accessLost, isAccessRevoked } from "../src/tenant/access";
 import {
   asPlatform,
   runAsClaimedTenant,
@@ -88,6 +88,7 @@ import {
   withSignInFrame,
   withWorkSignIn,
 } from "../src/tenant/sign-in-frame";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { createUserPreferencesStore } from "../src/user-preferences";
 import { createWorkQueue } from "../src/work/queue";
 import { createAccountClient } from "../src/xiongbao-account/client";
@@ -2224,7 +2225,12 @@ test("断开时已经回答、还没轮到处理的问题退回再答：原来�
 });
 
 test("正在处理一次回答时断开：停下以后退回再答，说了一半的不当作处理完", async () => {
-  for (const ending of ["一句没说", "说了一半", "没断开"]) {
+  for (const ending of [
+    "一句没说",
+    "说了一半",
+    "没断开",
+    "说了一半，整个账号也停用过",
+  ]) {
     const id = newAccount();
     const user = await ready(id);
     await user.confirm();
@@ -2258,6 +2264,10 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
           cuts = false;
           aigc.accounts.set(id, { userName: "小王", disabled: true });
           expect(await service.check(id)).toBe("closed");
+          if (ending === "说了一半，整个账号也停用过") {
+            await suspendTenant(database, user.id, { id: "boss" });
+            await restoreTenant(database, user.id);
+          }
           if (ending === "一句没说") throw new Error("这一轮没有说话");
           return { replyText: "我先看看", stopped: true };
         }
@@ -2272,6 +2282,7 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
           void finishedCards.push(runRef),
       } as never,
       reopen: (item) => reopenStoppedAnswer(database, item, board),
+      accessLost: (userId) => accessLost(database, userId),
     } as Partial<Parameters<typeof createPersonResponseTick>[0]> as Parameters<
       typeof createPersonResponseTick
     >[0]);
@@ -2284,6 +2295,14 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
       expect(said).toEqual(["我先看看"]);
       expect(open).toEqual([]);
       expect(row?.finishedAt).toBeInstanceOf(Date);
+    } else if (ending === "说了一半，整个账号也停用过") {
+      // 先看整个账号：停用前的作废，不退回来让他再答。
+      expect([said, finishedCards]).toEqual([[], []]);
+      expect(open).toEqual([]);
+      expect(row).toMatchObject({
+        finishedAt: expect.any(Date),
+        lastError: VOIDED_REASON,
+      });
     } else {
       expect([said, finishedCards]).toEqual([[], []]);
       expect(open).toEqual([key]);
@@ -2440,7 +2459,12 @@ test.each([
       await tasks.idle();
       // 手机任务停了，也只停一次。
       expect(turns).toEqual({ ran: 0, stopped: moment === "asked" ? 0 : 1 });
-      expect((await store.get(user.id, task.id))?.status).toBe("cancelled");
+      // 绑定的只是断开，算取消；只有熊宝账号的整个人停用，算作废，写明原因。
+      expect(await store.get(user.id, task.id)).toMatchObject(
+        bound
+          ? { status: "cancelled", errorCode: null }
+          : { status: "failed", errorCode: "account_disabled" },
+      );
 
       // 绑定的：定时任务和他自己的对话照跑，已经开始的不断，新的开得了。只有熊宝账号的：都停，也开不了新的。
       await checkRunningTurnsForTests();
@@ -2467,7 +2491,9 @@ test.each([
       expect(await service.check(id)).toBe("active");
       await tasks.sweep();
       await tasks.idle();
-      expect((await store.get(user.id, task.id))?.status).toBe("cancelled");
+      expect((await store.get(user.id, task.id))?.status).toBe(
+        bound ? "cancelled" : "failed",
+      );
       expect(await user.whoAmI()).toBe(bound ? user.id : undefined);
     } finally {
       stopped.resolve();
@@ -2557,10 +2583,20 @@ test("断开前的登录不会复活：账号恢复、注销后改绑新的，�
       expect(await open.whoAmI()).toBe(user.id);
     const run = randomUUID();
     noteRunEndsWithAccount(run, user.id);
+    const accepted = Date.now();
     expect(await endedAtCut(user.id, run)).toBe(false);
+    await Bun.sleep(5);
+    // 断开它的是旧版本：没有记下时刻。
+    const unnoted = () =>
+      asPlatform(() =>
+        database
+          .delete(verifications)
+          .where(eq(verifications.id, `xiongbao-account-cut:${user.id}`)),
+      );
     if (next === "恢复") {
       aigc.accounts.set(id, { userName: "小王", disabled: true });
       await service.check(id);
+      await unnoted();
       aigc.accounts.set(id, { userName: "小王", disabled: false });
       expect(await service.check(id)).toBe("active");
     } else {
@@ -2572,6 +2608,7 @@ test("断开前的登录不会复活：账号恢复、注销后改绑新的，�
         expired: true,
       });
       await service.check(id);
+      await unnoted();
       await back.signIn(user.email);
       expect((await back.start()).status).toBe(200);
       expect(await back.enter(ticketFor(other))).toBe(CONFIRM_PAGE);
@@ -2582,6 +2619,8 @@ test("断开前的登录不会复活：账号恢复、注销后改绑新的，�
     for (const old of [user, page, phone])
       expect(await old.whoAmI()).toBeUndefined();
     expect(await endedAtCut(user.id, run)).toBe(true);
+    // 别的进程不认得这一轮，只能照凭证上收下的时刻问。
+    expect(await endedAtCut(user.id, randomUUID(), accepted)).toBe(true);
     await phone.signIn(user.email);
     expect(await phone.whoAmI()).toBe(user.id);
   }

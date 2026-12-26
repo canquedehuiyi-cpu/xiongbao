@@ -6,6 +6,7 @@ import { expect, test } from "bun:test";
 import {
   addApp,
   describeApps,
+  describeHeldApps,
   MASK,
   maskEnv,
   parseArgsLines,
@@ -114,7 +115,9 @@ test("adding hands the shell the app and returns the list or the sentence", asyn
     { kind: "http", name: "Excel", url: "http://127.0.0.1:9/mcp" },
     async (command, args) => {
       seen.push([command, args]);
-      return [{ ref: "app_x", name: "Excel", kind: "http", enabled: true }];
+      return {
+        apps: [{ ref: "app_x", name: "Excel", kind: "http", enabled: true }],
+      };
     },
   );
   expect(seen).toEqual([
@@ -152,7 +155,9 @@ test("remove, enable and test go to their commands", async () => {
   const seen: unknown[] = [];
   const invoke = async (command: string, args?: Record<string, unknown>) => {
     seen.push([command, args]);
-    return command === "test_app" ? { count: 2, tools: ["a", "b"] } : [];
+    return command === "test_app"
+      ? { count: 2, tools: ["a", "b"] }
+      : { apps: [] };
   };
   await removeApp("app_x", invoke);
   await setAppEnabled("app_x", false, invoke);
@@ -207,4 +212,12 @@ test("the list shows kind, state and masked env, never a value", () => {
     status: "已停用",
     toggle: "启用",
   });
+});
+
+test("apps nobody can be shown to have added are counted, never named", () => {
+  expect(describeHeldApps(undefined)).toBe("");
+  expect(describeHeldApps({ folders: 3, apps: 0, files: true })).toBe("");
+  const said = describeHeldApps({ folders: 0, apps: 2, files: false });
+  expect(said).toContain("添加过 2 个本机应用");
+  expect(said).toContain("重新添加");
 });

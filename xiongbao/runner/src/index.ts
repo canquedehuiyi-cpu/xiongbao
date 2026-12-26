@@ -12,9 +12,28 @@
  * bought — kept here, on disk, in a file this process creates for itself. There is no password to
  * enter, no login to keep alive, and nothing a screenshot could give away.
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { dlopen } from "bun:ffi";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { hostname, platform, tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
+import {
+  ACCOUNT_FILE,
+  ACCOUNTS_DIR,
+  ADAPTERS_DIR,
+  AccountsError,
+  createAccounts,
+  FilesInUse,
+  type Held,
+  NOT_CONNECTED,
+  NoteUnreadable,
+  type OpenAccount,
+} from "./accounts";
 import {
   APP_REF,
   type AppEntry,
@@ -25,6 +44,7 @@ import { type AcpHost, createAcpHost } from "./acp/host";
 import { createAppHost } from "./app-host";
 import { createRunnerBrowser, type RunnerBrowser } from "./browser";
 import { createBusyReport } from "./busy";
+import { createCommandGroups } from "./commands";
 import {
   type CredentialStore,
   createFileCredentialStore,
@@ -56,7 +76,9 @@ import {
   createRunnerExecutor,
   type RunnerExecutor,
 } from "./execute";
+import { createGit } from "./git";
 import { createActionJournal } from "./journal";
+import { createLeftovers } from "./leftovers";
 import { createRedialWait, holdLink, linkTiming } from "./link";
 import { createRootRegistry, type RootMode, type RootRegistry } from "./roots";
 import { createRunnerScreens } from "./screencast";
@@ -76,6 +98,8 @@ export const DATA_DIR_ENV = "XIONGBAO_RUNNER_DATA_DIR";
  *   <dataDir>/runner-state.json.actions.sqlite  the action journal, beside whichever state file is used
  *   <dataDir>/runner-workspace/                 what the file and shell tools reach
  *   <dataDir>/runner-browser-profiles/          browser profiles, beside the workspace, never inside
+ *   <dataDir>/runner-account.json               whose workspace, profiles, folders and apps these are
+ *   <dataDir>/runner-accounts/                  those of the accounts that are not connected (accounts.ts)
  */
 export type RunnerPaths = {
   dataDir: string;
@@ -93,6 +117,7 @@ export type Options = {
   paths: RunnerPaths;
   intervalMs: number;
   browser: {
+    /** Of every account. One account's is `profilesOf`. */
     profileRoot: string;
     headless: boolean;
     allowPrivateHosts: boolean;
@@ -123,7 +148,7 @@ const DESKTOP_ENGINES: ReadonlySet<string> = new Set<DesktopEngine>([
 
 /** Where the external employees' adapters start (acp/manifest.ts): a folder of the runner's own. */
 export function acpAdapterDir(dataDir: string): string {
-  return join(dataDir, "acp-adapters");
+  return join(dataDir, ADAPTERS_DIR);
 }
 
 /** Where agent-desktop's state lives inside the data directory. */
@@ -307,7 +332,8 @@ function usage(): string {
     "by default it uses the Chrome installed here, in a window you can see and can close.",
     "  --browser-executable PATH  a Chrome or Chromium binary already on this machine",
     "  --browser-channel NAME     chrome | msedge | chromium, to use an installed one by name",
-    "  --browser-profile PATH     where browser profiles live (default: beside the workspace)",
+    "  --browser-profile PATH     where browser profiles live (default: beside the workspace); each",
+    "                             account this machine is connected to has a folder of its own there",
     "  --browser-headless BOOL    run without a window (default: false; for tests, not for work)",
     "  --browser-private-hosts BOOL  let it open addresses on your own network (default: false)",
     "",
@@ -337,6 +363,8 @@ function usage(): string {
     "  --remove-root REF|NAME     stop offering a folder",
     "  --list-roots               print the folders offered, as JSON",
     "The server is told each folder's name and an opaque reference, never its path.",
+    "They belong to the account this machine is connected to. Paired to another account, it offers none",
+    "of them there; back with the first one, they are all there again.",
     "",
     "The runner makes no inbound connections: it dials out, and the server never reaches this machine.",
   ].join("\n");
@@ -462,6 +490,8 @@ function runnerPrivatePaths(paths: RunnerPaths, profileRoot: string): string[] {
     paths.journalFile,
     paths.workspaceDir,
     profileRoot,
+    join(paths.dataDir, ACCOUNT_FILE),
+    join(paths.dataDir, ACCOUNTS_DIR),
     // --- desktop control (sub-project 2) ---
     // Control names and the values of fields agent-desktop read.
     desktopStateDir(paths.dataDir),
@@ -471,6 +501,45 @@ function runnerPrivatePaths(paths: RunnerPaths, profileRoot: string): string[] {
     ...(paths.explicitDataDir ? [paths.dataDir] : []),
   ];
 }
+
+/** Where this machine's accounts are kept apart, for a run and for a command alike. */
+type AccountPlaces = Parameters<typeof createAccounts>[0];
+
+function accountPlaces(paths: RunnerPaths): AccountPlaces {
+  const { dataDir, stateFile, journalFile, workspaceDir } = paths;
+  const profileRoot = browserProfileRootFor(workspaceDir);
+  return { dataDir, stateFile, journalFile, workspaceDir, profileRoot };
+}
+
+/**
+ * Where one account's browser profiles are. In the usual place they are moved with the rest of what is
+ * the account's. Where another place was asked for (`--browser-profile`), which a command typed without
+ * that flag knows nothing of and which may be on another disk, each account has its own folder there.
+ */
+export function profilesOf(
+  paths: RunnerPaths,
+  profileRoot: string,
+  accountId: string,
+): string {
+  return profileRoot === browserProfileRootFor(paths.workspaceDir)
+    ? profileRoot
+    : join(profileRoot, accountId);
+}
+
+/** What a command's answer adds when something was put aside that the person may want to add again. */
+const reminder = (
+  held: Held | undefined,
+  { places }: { places: { dataDir: string } },
+) =>
+  held
+    ? {
+        held: {
+          ...held,
+          // Files are found again only by who knows where they are. Printed on this machine only.
+          ...(held.files ? { place: join(places.dataDir, ACCOUNTS_DIR) } : {}),
+        },
+      }
+    : {};
 
 /** One change to this machine's read-only folders, asked for on the command line. */
 export type RootCommand =
@@ -499,12 +568,19 @@ const MIXED_FLAGS =
 /** The flags that are a root command rather than a run, and the one of them that takes no value. */
 const ROOT_FLAGS = new Set(["add-root", "remove-root", "list-roots"]);
 
+export type ParsedRootCommand = {
+  command: RootCommand;
+  dataDir: string;
+  privatePaths: string[];
+  places: AccountPlaces;
+};
+
 /**
  * A root command and where its registry lives, null when the arguments are a normal run, or the
  * sentence that says what was wrong.
  *
- * No `--server`: registering a folder is a fact about this machine, and is done before, after or
- * without a pairing. The data directory is worked out exactly as a run works it out, so the command
+ * No `--server`: the folders are those of the account this machine is connected to, and with none yet
+ * they are the first one's (`accounts.ts`). The data directory is worked out exactly as a run works it out, so the command
  * and the runner read the same file; the state file and the browser profiles are named too, because
  * no folder may be registered over them.
  */
@@ -512,10 +588,7 @@ export function parseRootCommand(
   argv: string[],
   env: Record<string, string | undefined> = process.env,
   cwd: string = process.cwd(),
-):
-  | { command: RootCommand; dataDir: string; privatePaths: string[] }
-  | string
-  | null {
+): ParsedRootCommand | string | null {
   if (!argv.some((entry) => ROOT_FLAGS.has(entry.replace(/^--/, "")))) {
     return null;
   }
@@ -544,13 +617,7 @@ export function parseRootCommand(
     return "--root-mode must be read or write.";
   const paths = runnerPaths(args, env, cwd);
   if (typeof paths === "string") return paths;
-  const profile = args.get("browser-profile")?.trim();
-  const privatePaths = runnerPrivatePaths(
-    paths,
-    profile
-      ? resolve(paths.dataDir, profile)
-      : browserProfileRootFor(paths.workspaceDir),
-  );
+  const profileRoot = profileRootOf(args, paths);
   let command: RootCommand;
   if (args.has("add-root")) {
     const value = args.get("add-root") ?? "";
@@ -570,7 +637,20 @@ export function parseRootCommand(
   } else {
     command = { kind: "list" };
   }
-  return { command, dataDir: paths.dataDir, privatePaths };
+  return {
+    command,
+    dataDir: paths.dataDir,
+    privatePaths: runnerPrivatePaths(paths, profileRoot),
+    places: accountPlaces(paths),
+  };
+}
+
+/** Where this command line keeps browser profiles, as a run with the same flags does. */
+function profileRootOf(args: Map<string, string>, paths: RunnerPaths): string {
+  const profile = args.get("browser-profile")?.trim();
+  return profile
+    ? resolve(paths.dataDir, profile)
+    : browserProfileRootFor(paths.workspaceDir);
 }
 
 /**
@@ -580,18 +660,39 @@ export function parseRootCommand(
  * What the server is sent is `reported()`, which has no path.
  */
 export function runRootCommand(
-  parsed: { command: RootCommand; dataDir: string; privatePaths: string[] },
+  parsed: ParsedRootCommand,
   print: (line: string) => void = (line) => console.log(line),
 ): number {
-  const registry = createRootRegistry({
-    dataDir: parsed.dataDir,
-    privatePaths: parsed.privatePaths,
-  });
   try {
     const { command } = parsed;
+    const accounts = createAccounts(parsed.places);
+    const account = accounts.command(command.kind === "add");
+    if (!account) {
+      print(
+        JSON.stringify(
+          command.kind === "list"
+            ? { ok: true, roots: [] }
+            : { ok: false, error: NOT_CONNECTED },
+        ),
+      );
+      return command.kind === "list" ? 0 : 2;
+    }
+    const registry = createRootRegistry({
+      dataDir: parsed.dataDir,
+      privatePaths: parsed.privatePaths,
+      account: accounts.hold(account.id),
+    });
     if (command.kind === "add") {
       const root = registry.add(command.name, command.path, command.mode);
-      print(JSON.stringify({ ok: true, root, roots: registry.list() }));
+      const held = accounts.choseAgain(account.id, "folders");
+      print(
+        JSON.stringify({
+          ok: true,
+          root,
+          roots: registry.list(),
+          ...reminder(held, parsed),
+        }),
+      );
       return 0;
     }
     if (command.kind === "remove") {
@@ -599,10 +700,22 @@ export function runRootCommand(
         print(JSON.stringify({ ok: false, error: "没有找到这个文件夹。" }));
         return 2;
       }
-      print(JSON.stringify({ ok: true, roots: registry.list() }));
+      print(
+        JSON.stringify({
+          ok: true,
+          roots: registry.list(),
+          ...reminder(account.held, parsed),
+        }),
+      );
       return 0;
     }
-    print(JSON.stringify({ ok: true, roots: registry.list() }));
+    print(
+      JSON.stringify({
+        ok: true,
+        roots: registry.list(),
+        ...reminder(account.held, parsed),
+      }),
+    );
     return 0;
   } catch (error) {
     print(
@@ -630,6 +743,12 @@ export type AppCommand =
   /** `--enable-candidate <ref>`: register (or switch back on) what discovery offered, and test it. */
   | { kind: "enable-candidate"; candidate: string };
 
+export type ParsedAppCommand = {
+  command: AppCommand;
+  dataDir: string;
+  places: AccountPlaces;
+};
+
 /**
  * An app command and where its registry lives, null when the arguments are not one, or the sentence
  * that says what was wrong. Like a root command it needs no `--server`, and it never mixes with a
@@ -639,7 +758,7 @@ export function parseAppCommand(
   argv: string[],
   env: Record<string, string | undefined> = process.env,
   cwd: string = process.cwd(),
-): { command: AppCommand; dataDir: string } | string | null {
+): ParsedAppCommand | string | null {
   if (!argv.some((entry) => APP_FLAGS.has(entry.replace(/^--/, "")))) {
     return null;
   }
@@ -692,7 +811,11 @@ export function parseAppCommand(
       target: value,
     };
   }
-  return { command, dataDir: paths.dataDir };
+  return {
+    command,
+    dataDir: paths.dataDir,
+    places: accountPlaces(paths),
+  };
 }
 
 /** The app `--add-app` was given, as JSON text, or the sentence that says what was wrong. */
@@ -726,17 +849,35 @@ function maskedApp(app: AppEntry): AppEntry {
 
 /** Carry out an app command and print one JSON line, as `runRootCommand` does. */
 export async function runAppCommand(
-  parsed: { command: AppCommand; dataDir: string },
+  parsed: ParsedAppCommand,
   print: (line: string) => void = (line) => console.log(line),
   /** Where `--add-app -` reads the app from. Tests hand in their own. */
   stdin: () => Promise<string> = readStdin,
   /** What `--discover-apps` and `--enable-candidate` read instead of this machine. Tests hand in their own. */
   discoverDeps?: Partial<DiscoverDeps>,
 ): Promise<number> {
-  const registry = createAppRegistry({ dataDir: parsed.dataDir });
-  const apps = () => registry.list().map(maskedApp);
   try {
     let { command } = parsed;
+    const accounts = createAccounts(parsed.places);
+    const account = accounts.command(
+      ["add", "add-stdin", "enable-candidate"].includes(command.kind),
+    );
+    if (!account) {
+      const listing = command.kind === "list";
+      print(
+        JSON.stringify(
+          listing
+            ? { ok: true, apps: [] }
+            : { ok: false, error: NOT_CONNECTED },
+        ),
+      );
+      return listing ? 0 : 2;
+    }
+    const registry = createAppRegistry({
+      dataDir: parsed.dataDir,
+      account: accounts.hold(account.id),
+    });
+    const apps = () => registry.list().map(maskedApp);
     // --- app discovery (sub-project 3) ---
     if (command.kind === "discover") {
       const outcome = await createDiscoverActions({
@@ -772,12 +913,14 @@ export async function runAppCommand(
           app: { ref: string; name: string };
           tools: { name: string }[];
         };
+        const held = accounts.choseAgain(account.id, "apps");
         print(
           JSON.stringify({
             ok: true,
             app,
             tools: tools.map((tool) => tool.name),
             apps: apps(),
+            ...reminder(held, parsed),
           }),
         );
         return 0;
@@ -796,7 +939,15 @@ export async function runAppCommand(
     }
     if (command.kind === "add") {
       const app = maskedApp(registry.add(command.input));
-      print(JSON.stringify({ ok: true, app, apps: apps() }));
+      const held = accounts.choseAgain(account.id, "apps");
+      print(
+        JSON.stringify({
+          ok: true,
+          app,
+          apps: apps(),
+          ...reminder(held, parsed),
+        }),
+      );
       return 0;
     }
     if (command.kind === "remove") {
@@ -804,12 +955,24 @@ export async function runAppCommand(
         print(JSON.stringify({ ok: false, error: "没有找到这个应用。" }));
         return 2;
       }
-      print(JSON.stringify({ ok: true, apps: apps() }));
+      print(
+        JSON.stringify({
+          ok: true,
+          apps: apps(),
+          ...reminder(account.held, parsed),
+        }),
+      );
       return 0;
     }
     if (command.kind === "enable" || command.kind === "disable") {
       registry.setEnabled(command.target, command.kind === "enable");
-      print(JSON.stringify({ ok: true, apps: apps() }));
+      print(
+        JSON.stringify({
+          ok: true,
+          apps: apps(),
+          ...reminder(account.held, parsed),
+        }),
+      );
       return 0;
     }
     if (command.kind === "test") {
@@ -835,7 +998,13 @@ export async function runAppCommand(
         await host.closeAll();
       }
     }
-    print(JSON.stringify({ ok: true, apps: apps() }));
+    print(
+      JSON.stringify({
+        ok: true,
+        apps: apps(),
+        ...reminder(account.held, parsed),
+      }),
+    );
     return 0;
   } catch (error) {
     print(
@@ -895,7 +1064,36 @@ export function parseArgs(
   };
 }
 
-async function pair(options: Options, deviceId: string): Promise<string> {
+/** Spends the pairing code. `account` is whose computer this now is, when the server says so. */
+const PAIRING_WAIT_MS = 30_000;
+/** What `fetch` calls a server that was not there to take anything, by one version of Bun or another. */
+const NEVER_REACHED = new Set([
+  "ECONNREFUSED",
+  "ConnectionRefused",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "FailedToOpenSocket",
+]);
+/** The server may have taken the code all the same. */
+class NoAnswer extends Error {
+  constructor() {
+    super("服务器没有答复，不知道有没有连上。请检查网络，再连接一次。");
+  }
+}
+
+/** The code is good, and not that of the only account that could be connected here; it was not spent. */
+class AnotherAccount extends Error {}
+
+async function pair(
+  options: Options,
+  deviceId: string,
+  lies: {
+    /** Whose things lie open here ({@link Accounts.whose}). */
+    openAccount?: string | null;
+    /** They cannot be put away, so the code is only good if it is that account's: otherwise not spent. */
+    onlyOpenAccount?: true;
+  },
+): Promise<{ token: string; account?: string }> {
   const response = await fetch(`${options.server}/api/runner/register`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -904,19 +1102,38 @@ async function pair(options: Options, deviceId: string): Promise<string> {
       deviceId,
       name: options.name,
       platform: platform(),
+      // A version that would hand one account's folders to the next does not say this (accounts.ts).
+      keepsAccountsApart: true,
+      ...lies,
     }),
+    signal: AbortSignal.timeout(PAIRING_WAIT_MS),
+  }).catch((error: NodeJS.ErrnoException) => {
+    console.error(`runner: could not ask the server (${error.message})`);
+    throw NEVER_REACHED.has(error.code ?? "")
+      ? new Error("连不上服务器。请检查网络，再试一次。")
+      : new NoAnswer();
   });
   const body = (await response.json().catch(() => null)) as {
     token?: string;
+    account?: unknown;
     error?: string;
+    otherAccount?: unknown;
   } | null;
-  if (!response.ok || !body?.token) {
+  if (body?.otherAccount === true) throw new AnotherAccount();
+  // Something between here and the server says this much too, whatever became of the code.
+  if (response.ok ? !body?.token : response.status >= 500) throw new NoAnswer();
+  if (!body?.token) {
     throw new Error(
       body?.error ??
-        `The deployment refused the pairing (HTTP ${response.status}).`,
+        `服务器没有同意连接（HTTP ${response.status}）。请稍后再试一次。`,
     );
   }
-  return body.token;
+  return {
+    token: body.token,
+    ...(typeof body.account === "string" && body.account
+      ? { account: body.account }
+      : {}),
+  };
 }
 
 /**
@@ -971,6 +1188,53 @@ export type DesktopBeat = {
   now?: () => void;
 };
 
+/** Whose things the runner is serving, asked before every beat and every frame. */
+export type ServedAccount = {
+  mine: () => boolean;
+  /** The server says whose computer this is: false when it is not the one served. */
+  named: (account: string) => boolean;
+  /** Serving is over: the computer is somebody else's now. */
+  over: (reason: string, code: number) => void;
+};
+
+const TAKEN_OVER =
+  "this computer was connected to another account meanwhile; stopping";
+/** How often a running runner looks whose computer it is, beside every beat and every frame. */
+const LOOK_EVERY_MS = 2_000;
+/** How long files that are in use when the app starts are waited for, before a person is asked. */
+const IN_USE_WAIT_MS = 60_000;
+const ANOTHER_STARTED =
+  "另一个设备端要用这台电脑上的文件，所以这一个停下来了。";
+/**
+ * What a pairing that failed left of the one this computer had, whose runner was ended for it. The
+ * window says from this whether there is anything to go back to (`desktop-device/src-tauri/src/supervise.rs`
+ * reads the line), and the code is used up in every case but the first.
+ *
+ * - `untouched`: the server took nothing.
+ * - `kept`: the code was another account's, so the token from before is still good.
+ * - `ended`: it was the same account's, and a computer has one token for an account.
+ * - `unsure`: the server did not answer, or does not say whose the code was.
+ */
+type Before = "untouched" | "kept" | "ended" | "unsure";
+const notPaired = (before: Before) =>
+  `runner: not paired, the one before: ${before}`;
+/** Before what went wrong with a pairing, where another runner served until it was asked to end. */
+const STOPPED_FOR_THIS =
+  "原来在运行的设备端已经停下，好让这一次连接。这次没有连上，要接着用原来的账号，请重新启动设备端；还是连不上，就再连接一次。";
+/** The code was still good. Whether this computer is still connected is the shell's to say. */
+const notChanged = ({ what, advice }: FilesInUse) =>
+  `要先把这台电脑上原来的文件收起来，但${what}，所以这次没有连接，文件和账号都没有变。${advice}`;
+/** It was not. Whoever pressed a button never saw a code: the window speaks of it to whoever typed one. */
+const codeSpent = ({ what, advice }: FilesInUse) =>
+  `服务器已经同意连接，但要先把这台电脑上原来的文件收起来，而${what}，所以这次没有连上。${advice.replaceAll("再试一次", "再连接一次")}`;
+const othersUnreadable = (file: string) =>
+  `读不出这台电脑上另一个账号留下的记录，分不清哪些文件是谁的，所以这次没有连接，文件和账号都没有变。读不出的是「${file}」。请重新启动电脑，再试一次。`;
+const pairedElsewhere = (server: string) =>
+  `runner: this machine is already paired to ${server}. Remove it on that deployment's Devices screen before pointing it somewhere else.`;
+/** Read in the device window as it stands. */
+const NOT_THE_OWNER =
+  "服务器说这台电脑现在属于另一个账号。为了不把原来账号的文件夹给它，已停止连接。请重新连接这台电脑。";
+
 /** One connection's life (link.ts), resolved when it is over with how long it was open. */
 export function connect(
   options: Pick<Options, "server" | "intervalMs">,
@@ -982,6 +1246,7 @@ export function connect(
   apps: ReturnType<typeof createAppRegistry>,
   desktop: DesktopBeat,
   acp: AcpHost,
+  account: ServedAccount,
 ): Promise<number> {
   const url = `${options.server.replace(/^http/, "ws")}/api/runner/ws?token=${encodeURIComponent(token)}`;
   /*
@@ -1010,6 +1275,7 @@ export function connect(
       });
     },
     beat(socket) {
+      if (!account.mine()) return account.over(TAKEN_OVER, 1);
       sendHeartbeat(
         (frame) => socket.send(frame),
         roots,
@@ -1021,6 +1287,7 @@ export function connect(
     },
     frame(socket, text) {
       if (!screens) return;
+      if (!account.mine()) return account.over(TAKEN_OVER, 1);
       void handleFrame(
         socket,
         text,
@@ -1028,6 +1295,7 @@ export function connect(
         `${options.server}/${deviceId}`,
         screens,
         acp,
+        account,
       );
     },
     ended(wasOpen) {
@@ -1096,12 +1364,72 @@ export async function main(
   }
   const credentials = credentialsAt(paths.stateFile);
   const stored = await credentials.load();
-  const deviceId = deviceIdFor(stored);
+  let deviceId = deviceIdFor(stored);
 
+  const accounts = createAccounts(accountPlaces(paths));
   let token = stored?.token ?? "";
+  let account: OpenAccount | null;
+  let elsewhere: string | undefined;
+  let journal: ReturnType<typeof createActionJournal> | undefined;
+  // Together with taking the account: from here on another runner sees that this one works here.
+  const openJournal = (open: OpenAccount | null) => {
+    if (open) journal = createActionJournal(paths.journalFile, open.id);
+  };
   if (parsed.pair) {
-    token = await pair(parsed, deviceId);
-    await credentials.save({ deviceId, token, server: parsed.server });
+    let before: Before = "untouched";
+    let stoppedOne = false;
+    /** Why no other account than the one from before can be connected here. */
+    let inTheWay: FilesInUse | NoteUnreadable | undefined;
+    try {
+      await accounts.takeOver(true, () => {
+        stoppedOne = true;
+      });
+      // What lies here is told apart by the pairing it was added under, so that comes first.
+      const lies = await accounts.exclusive(async () => {
+        accounts.settle(await credentials.load());
+        const openAccount = accounts.whose(parsed.server);
+        try {
+          accounts.rehearse();
+          return { openAccount };
+        } catch (error) {
+          const isInTheWay =
+            (error instanceof FilesInUse && error.whole) ||
+            error instanceof NoteUnreadable;
+          if (!isInTheWay) throw error;
+          inTheWay = error;
+          // For the same account nothing has to be moved. Whose the code is, only the server knows.
+          if (!openAccount) throw error;
+          return { openAccount, onlyOpenAccount: true as const };
+        }
+      });
+      const paired = await pair(parsed, deviceId, lies);
+      before =
+        paired.account === undefined || lies.openAccount === undefined
+          ? "unsure"
+          : paired.account === lies.openAccount
+            ? "ended"
+            : "kept";
+      token = paired.token;
+      account = await accounts.exclusive(async () => {
+        const next = accounts.connect({ ...paired, server: parsed.server });
+        await credentials.save({ deviceId, token, server: parsed.server });
+        openJournal(next);
+        return next;
+      });
+    } catch (thrown) {
+      const error = thrown instanceof AnotherAccount ? inTheWay : thrown;
+      if (error instanceof NoAnswer) before = "unsure";
+      console.error(notPaired(before));
+      if (stoppedOne) console.error(STOPPED_FOR_THIS);
+      if (!(error instanceof AccountsError)) throw error;
+      let why = error.message;
+      if (error instanceof FilesInUse)
+        why = before === "untouched" ? notChanged(error) : codeSpent(error);
+      if (error === inTheWay && error instanceof NoteUnreadable)
+        why = othersUnreadable(error.file);
+      console.error(why);
+      return 2;
+    }
     console.log(`runner: paired as ${deviceId}`);
   } else if (!token) {
     console.error(
@@ -1109,11 +1437,45 @@ export async function main(
     );
     return 2;
   } else if (stored && stored.server !== parsed.server) {
-    console.error(
-      `runner: this machine is already paired to ${stored.server}. Remove it on that deployment's Devices screen before pointing it somewhere else.`,
-    );
+    console.error(pairedElsewhere(stored.server));
+    return 2;
+  } else {
+    const until = Date.now() + IN_USE_WAIT_MS;
+    for (;;) {
+      try {
+        await accounts.takeOver();
+        account = await accounts.exclusive(async () => {
+          // Whoever was waited for may have connected this computer to another account.
+          const now = await credentials.load();
+          if (now?.server !== parsed.server) {
+            if (now) elsewhere = now.server;
+            return null;
+          }
+          ({ token, deviceId } = now);
+          const mine = accounts.settle(now);
+          openJournal(mine);
+          return mine;
+        });
+        break;
+      } catch (error) {
+        if (!(error instanceof AccountsError)) throw error;
+        // A backup or a scanner at start-up lets go by itself.
+        if (Date.now() < until) {
+          await Bun.sleep(LOOK_EVERY_MS);
+          continue;
+        }
+        console.error(error.message);
+        return 2;
+      }
+    }
+  }
+  if (!account || !journal) {
+    // Between the two looks at its token, this computer was connected to another server, or to none.
+    console.error(elsewhere ? pairedElsewhere(elsewhere) : NOT_CONNECTED);
     return 2;
   }
+  const accountId = account.id;
+  const hold = accounts.hold(accountId);
 
   // Made now rather than by the first command: listing the files of a machine that was just paired
   // is an empty folder, not an error about a folder that does not exist yet.
@@ -1128,14 +1490,18 @@ export async function main(
    * directory for the default path and then be told to use another one, leaving a coworker's cookies
    * in a folder nothing was looking at.
    */
-  const browser = createRunnerBrowser(parsed.browser);
+  const browser = createRunnerBrowser({
+    ...parsed.browser,
+    profileRoot: profilesOf(paths, parsed.browser.profileRoot, accountId),
+  });
   // The owner's read-only folders. Never over the runner's own files: see roots.ts.
   const roots = createRootRegistry({
     dataDir: paths.dataDir,
     privatePaths: runnerPrivatePaths(paths, parsed.browser.profileRoot),
+    account: hold,
   });
   // The owner's local MCP apps: registered with --add-app, started only when a call needs one.
-  const apps = createAppRegistry({ dataDir: paths.dataDir });
+  const apps = createAppRegistry({ dataDir: paths.dataDir, account: hold });
   // One host for the executor and for discovery, so an app is never started twice.
   const appHost = createAppHost(apps);
   // --- desktop control (sub-project 2) ---
@@ -1150,11 +1516,13 @@ export async function main(
   // After the sessions' own listener: the stop is recorded by the time this beat carries it.
   desktopControl.onStop(() => desktopBeat.now?.());
   // --- end desktop control ---
+  const commands = createCommandGroups();
+  const { mark } = createLeftovers(paths);
   const executor = createRunnerExecutor(
     paths.workspaceDir,
     browser,
     roots,
-    undefined,
+    createGit({ env: mark }),
     appHost,
     {
       // --- app discovery (sub-project 3) ---
@@ -1174,9 +1542,13 @@ export async function main(
         sessions: desktopSessions,
       }),
       // --- end desktop control ---
+      commands,
+      mark,
     },
   );
   running = executor;
+  // Also when the runner ends in a way nobody planned: the last thing it does.
+  process.on("exit", commands.endAll);
   /*
    * The external employees' adapters (acp/host.ts). One host for the whole run: it outlives each
    * connection, so a turn keeps going while the network is away. Working folders are the shared
@@ -1188,11 +1560,31 @@ export async function main(
     apps: (ref) => apps.byRef(ref) ?? null,
     adapterDir: acpAdapterDir(parsed.paths.dataDir),
     beginWork,
+    mark,
   });
   runningAcp = acpHost;
 
-  const journal = createActionJournal(paths.journalFile);
   const dispatch = createRunnerDispatcher(journal, executor, beginWork);
+  let serving = true;
+  const served: ServedAccount = {
+    mine: () => serving && hold.mine(),
+    named: (name) => accounts.named(accountId, name),
+    over: (reason, code) => {
+      serving = false;
+      // Before anything that takes a while: what they work in may be the next account's already.
+      journal?.cutOff();
+      commands.endAll();
+      if (code === 2) console.error(reason);
+      void shutDown(reason, code);
+    },
+  };
+  // A computer that was removed on the server answers nothing more, so nothing else would ask.
+  setInterval(() => {
+    commands.prune();
+    if (!serving) return;
+    if (accounts.askedToLeave()) served.over(ANOTHER_STARTED, 2);
+    else if (!served.mine()) served.over(TAKEN_OVER, 1);
+  }, LOOK_EVERY_MS);
   const redial = createRedialWait();
   for (;;) {
     const upMs = await connect(
@@ -1205,6 +1597,7 @@ export async function main(
       apps,
       desktopBeat,
       acpHost,
+      served,
     );
     const wait = redial.after(upMs);
     await new Promise((resolve) => setTimeout(resolve, wait));
@@ -1226,9 +1619,10 @@ let stopping = false;
  * a browser that has stopped answering from turning that Ctrl-C into a hung terminal.
  *
  * SIGTERM as well as SIGINT: a laptop stops this with Ctrl-C, and a service manager on Linux sends
- * SIGTERM. Both mean the same thing here — finish, then go.
+ * SIGTERM. Both mean the same thing here — finish, then go. So do a closed terminal (SIGHUP) and
+ * Ctrl-\ (SIGQUIT): unanswered, they would end the runner and leave its commands running.
  */
-async function shutDown(reason: string): Promise<void> {
+async function shutDown(reason: string, code = 0): Promise<void> {
   if (stopping) return;
   stopping = true;
   console.log(
@@ -1251,7 +1645,7 @@ async function shutDown(reason: string): Promise<void> {
   } catch {
     // Best effort. A browser that would not close is not a reason to stay alive.
   }
-  process.exit(0);
+  process.exit(code);
 }
 
 /**
@@ -1267,6 +1661,7 @@ async function handleFrame(
   scope: string,
   screens: ReturnType<typeof createRunnerScreens>,
   acp: AcpHost,
+  account: ServedAccount,
 ): Promise<void> {
   let frame: {
     type?: unknown;
@@ -1274,6 +1669,7 @@ async function handleFrame(
     key?: unknown;
     action?: unknown;
     payload?: unknown;
+    account?: unknown;
   };
   try {
     frame = JSON.parse(text);
@@ -1283,6 +1679,17 @@ async function handleFrame(
   if (!frame || typeof frame !== "object" || Array.isArray(frame)) return;
   if (frame?.type === "error") {
     console.log(`runner: the deployment said ${JSON.stringify(frame)}`);
+    return;
+  }
+  // Whose computer this is. A server from before accounts were told apart says nothing.
+  if (frame.type === "welcome") {
+    if (typeof frame.account !== "string") return;
+    try {
+      if (!account.named(frame.account)) account.over(NOT_THE_OWNER, 2);
+    } catch (error) {
+      // Not known is not served. Started again, it looks again.
+      account.over(error instanceof Error ? error.message : String(error), 1);
+    }
     return;
   }
   // A heartbeat's answer: what the external agents sent before that beat has arrived.
@@ -1297,9 +1704,11 @@ async function handleFrame(
   if (await acp.handle(frame as Record<string, unknown>).catch(() => true))
     return;
   try {
-    await dispatch(scope, frame as Record<string, unknown>, (result) =>
-      socket.send(JSON.stringify(result)),
-    );
+    await dispatch(scope, frame as Record<string, unknown>, (result) => {
+      // Moved while it worked: what it found may be the other account's, so it is told to nobody.
+      if (!account.mine()) return account.over(TAKEN_OVER, 1);
+      socket.send(JSON.stringify(result));
+    });
   } catch {
     // The socket died mid-action. The server's own deadline settles the request.
     console.log(
@@ -1308,12 +1717,47 @@ async function handleFrame(
   }
 }
 
+/** Whether a closed terminal does not matter: SIGHUP was turned off before the start, as `nohup` does. */
+function hangupIgnored(): boolean {
+  if (process.platform === "linux") {
+    // A hexadecimal mask, the first signal, SIGHUP, last.
+    const mask = /^SigIgn:\s*[0-9a-f]*([0-9a-f])$/m.exec(
+      readFileSync("/proc/self/status", "utf8"),
+    )?.[1];
+    return mask !== undefined && (Number.parseInt(mask, 16) & 1) === 1;
+  }
+  try {
+    const system = dlopen("/usr/lib/libSystem.B.dylib", {
+      sigaction: { args: ["i32", "ptr", "ptr"], returns: "i32" },
+    });
+    // What is in force comes back in a `struct sigaction`: the handler first, and SIG_IGN is 1.
+    const inForce = new BigUint64Array(4);
+    const answer = system.symbols.sigaction(1, null, inForce);
+    system.close();
+    return answer === 0 && inForce[0] === 1n;
+  } catch {
+    // Not known is not ignored: then nothing this one started outlives it.
+    return false;
+  }
+}
+
+/** Not SIGHUP where it is ignored: answering it would turn it on again. */
+function stopSignals(): NodeJS.Signals[] {
+  if (process.platform === "win32") return ["SIGINT", "SIGTERM"];
+  return [
+    "SIGINT",
+    "SIGTERM",
+    "SIGQUIT",
+    ...(hangupIgnored() ? [] : ["SIGHUP" as const]),
+  ];
+}
+
 /*
  * Started, not imported. A test reads `parseArgs` without dialling anything, and the compiled binary
  * (`bun build --compile`) reports itself as the main module the same way `bun src/index.ts` does.
  */
 if (import.meta.main) {
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  for (const signal of stopSignals()) {
     process.on(signal, () => {
       void shutDown(signal);
     });

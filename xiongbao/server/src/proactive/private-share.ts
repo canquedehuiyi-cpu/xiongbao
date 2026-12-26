@@ -28,6 +28,7 @@ import {
   currentApprovalContext,
 } from "../approvals/types";
 import { cutAtCodeUnits } from "../channels/text";
+import { isVoided, VOIDED_REASON } from "../tenant/voided";
 
 export const PRIVATE_SHARE_TOOL_REF = "xiongbao/share_private_information";
 /**
@@ -56,6 +57,8 @@ export type PrivateShareInput = {
   audience: ShareAudience;
   /** The text about to be sent. Only a digest and a redacted preview reach the approval. */
   content: string;
+  /** What the text only names, such as the versions of files: in the digest, and not in the preview. */
+  versions?: readonly string[];
   /**
    * Where the content came from. `shared_conversation` with `sharedWithUserIds` naming the same
    * audience is the only origin that skips the check.
@@ -169,7 +172,7 @@ export function createPrivateShareCheck(deps: {
         reason: "The task asks before this send, with what it sends.",
       };
     const contentDigest = createHash("sha256")
-      .update(input.content)
+      .update([input.content, ...(input.versions ?? [])].join("\n"))
       .digest("hex");
     const candidate = {
       actorId: input.ownerUserId,
@@ -196,6 +199,7 @@ export function createPrivateShareCheck(deps: {
         (record.decision === "allow_once" ||
           record.decision === "allow_conversation" ||
           record.decision === "allow_always") &&
+        !isVoided(record) &&
         record.decidedAt &&
         now().getTime() - record.decidedAt.getTime() < ONCE_WINDOW_MS,
     );
@@ -207,6 +211,7 @@ export function createPrivateShareCheck(deps: {
         status: "denied",
         message: "You declined sharing this with them. It was not sent.",
       };
+    if (isVoided(request)) return { status: "denied", message: VOIDED_REASON };
     if (request.status !== "pending")
       return { status: "allowed", reason: "You allowed this share." };
     const message = `Waiting for permission to share private information with ${input.audience.label ?? scope}. Nothing was sent.`;

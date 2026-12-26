@@ -1,6 +1,8 @@
 import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
+import { workingSince } from "../tenant/working-since";
+import { acceptedSince } from "../threads/stopped-runs";
 import { runEndsWithAccount } from "../xiongbao-account/sign-in";
-import { mintRunAssertion, readRunAssertion } from "./callback-token";
+import { mintedAt, mintRunAssertion, readRunAssertion } from "./callback-token";
 
 /**
  * What the deployment tells a remote Bot about the run it is starting.
@@ -27,24 +29,37 @@ export const createRunSigner =
     previousAssertion?: unknown,
   ): string => {
     // The runner has noted it by now: a run is signed as the Bot is started.
-    const ends = runEndsWithAccount(runId, actorId)
-      ? { endsWithAccount: runId }
-      : {};
+    const since = runEndsWithAccount(runId, actorId);
+    const ends =
+      since === undefined ? {} : { endsWithAccount: runId, acceptedAt: since };
     const previous = readRunAssertion(previousAssertion, encryptionKey);
     if (previous?.handoff) {
       if (previous.botId !== botId || previous.actorId !== actorId)
         throw new Error(
           "The delegated run identity does not match this Bot and owner.",
         );
-      // The hop's own statement, except whether the run answering it now ends with the account.
+      // The hop's own statement, except whether the run answering it now ends with the account. As old as
+      // it was, too: signed again after its person's account was disabled and given back, it would be
+      // taken for one from after that (`accessHeldSince`).
       const { endsWithAccount: _of, ...hop } = previous;
-      return mintRunAssertion({ ...hop, ...ends }, encryptionKey);
+      const minted = mintedAt(previousAssertion, encryptionKey);
+      const acceptedAt = Math.min(
+        hop.acceptedAt ?? minted,
+        since ?? Number.POSITIVE_INFINITY,
+      );
+      return mintRunAssertion(
+        { ...hop, ...ends, acceptedAt },
+        encryptionKey,
+        minted,
+      );
     }
+    const acceptedAt = acceptedSince(runId) ?? workingSince(actorId);
     return mintRunAssertion(
       {
         botId,
         actorId,
         runId,
+        ...(acceptedAt === undefined ? {} : { acceptedAt }),
         ...(threadId === undefined ? {} : { threadId }),
         initiator,
         ...(depth ? { depth } : {}),

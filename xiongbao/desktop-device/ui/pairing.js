@@ -7,13 +7,21 @@
  */
 
 /**
+ * An address as a person types it: without a scheme it is https, or plain http for this very computer.
+ *
  * @param {string} input
  * @returns {{ server: string, error?: undefined } | { error: string, server?: undefined }}
  */
 export function normalizeServer(input) {
-  const match = input.trim().match(/^(https?:\/\/)(.*)$/);
+  const typed = input.trim();
+  if (!typed) return { error: "请输入服务器地址。" };
+  const address = typed.includes("://")
+    ? typed
+    : `${/^(localhost|127\.0\.0\.1)([:/]|$)/.test(typed) ? "http" : "https"}://${typed}`;
+  const match = address.match(/^(https?:\/\/)(.*)$/);
   if (!match) return { error: "服务器地址需要以 https:// 或 http:// 开头。" };
-  const rest = match[2].replace(/\/+$/, "");
+  // 照提示从浏览器抄来的常是登录页、对话或邀请链接：只认它在哪台服务器上，后面的不要。
+  const rest = match[2].split(/[/?#]/)[0];
   if (!rest || /\s/.test(rest)) return { error: "服务器地址不完整。" };
   return { server: match[1] + rest };
 }
@@ -42,7 +50,7 @@ export function validatePairing(form) {
 /**
  * What the window shows for the state `status` returns.
  *
- * @param {{ state: string, attempt?: number, inSeconds?: number, message?: string }} state
+ * @param {{ state: string, attempt?: number, inSeconds?: number, message?: string, before?: string }} state
  * @returns {{ text: string, tone: "ok" | "wait" | "bad" | "idle" }}
  */
 export function describeState(state) {
@@ -61,7 +69,11 @@ export function describeState(state) {
         tone: "wait",
       };
     case "failed":
-      return { text: `出错：${state.message}`, tone: "bad" };
+      return {
+        // What did not work was connecting, and the reason begins with that.
+        text: state.before ? (state.message ?? "") : `出错：${state.message}`,
+        tone: "bad",
+      };
     case "stopped":
       return { text: "已停止", tone: "idle" };
     default:
@@ -70,13 +82,73 @@ export function describeState(state) {
 }
 
 /**
- * Which part of the window to show: the form until a pairing has worked, the status after.
+ * Which part of the window to show: signing in until a server is known, then connecting this computer
+ * (which chatting does not need), and the status once it is paired. `asked` when the workspace page's
+ * 「连接这台电脑」 brought the window up: a computer paired before can be connected again then.
  *
- * @param {{ paired: boolean, state: { state: string } }} view
+ * @param {{ paired: boolean, server?: string | null, state: { state: string } }} view
+ * @param {boolean} [asked]
  */
-export function screenFor(view) {
+export function screenFor(view, asked = false) {
+  if (view.state.state === "pairing") return "pairing";
+  if (asked && view.server) return "connect";
   if (view.paired) return "status";
-  return view.state.state === "pairing" ? "pairing" : "form";
+  return view.server ? "connect" : "start";
+}
+
+/**
+ * Whether the last try to connect worked: this computer is on its account from here on, connected yet or
+ * not, and what goes wrong later is no longer about the try. The run that tries is in none of these; the
+ * shell comes to them once the runner paired.
+ *
+ * @param {{ state: { state: string, before?: string } }} view
+ */
+export const triedWell = (view) =>
+  ["online", "offline", "starting", "restarting"].includes(view.state.state) ||
+  (view.state.state === "failed" && !view.state.before);
+
+/** By what a try that did not work left of the connection from before (`Before` in `supervise.rs`). */
+const STILL_GOOD =
+  "为了这次连接，这台电脑原来的连接先停了，这次没连上不影响它。不再试的话，可以点「恢复原来的连接」接着用。";
+const EARLIER = {
+  untouched: STILL_GOOD,
+  kept: STILL_GOOD,
+  ended: "这台电脑原来的连接已经失效，恢复不了，只能再连接一次。",
+  unsure:
+    "为了这次连接，这台电脑原来的连接先停了，现在说不准它还能不能用。可以再连接一次，也可以点「恢复原来的连接」试试。",
+};
+
+/**
+ * What going back to the account from before brings back (`runner/src/accounts.ts`). Said only where the
+ * shell knows it to be so: a server from before accounts had a name starts every connection empty.
+ */
+export const COMES_BACK =
+  "以后在同一个服务器地址连回原来的账号，它的文件夹、本机应用、工作文件和浏览器登录都会恢复，不用重新添加。";
+
+/**
+ * What a try to connect that did not work means for the connection this computer had. Trying stops the
+ * runner first, and nothing starts it again by itself. Null unless the try itself is what went wrong:
+ * one that worked has moved this computer to its account, with nothing from before to go back to.
+ *
+ * `restore` says that there is something to go back to, or may be.
+ *
+ * @param {{ paired: boolean, state: { state: string, before?: string } }} view
+ * @param {boolean} codeTyped a code was typed at the form; whoever pressed the button never saw one
+ * @returns {{ text: string, restore: boolean } | null}
+ */
+export function describeFailedTry(view, codeTyped) {
+  const before = view.state.state === "failed" ? view.state.before : undefined;
+  if (!before) return null;
+  let code = "";
+  if (codeTyped && before !== "untouched")
+    code =
+      before === "unsure"
+        ? "刚才的配对码可能已经用掉了，再连接请换一个新的。"
+        : "刚才的配对码已经用掉了，再连接要换一个新的。";
+  return {
+    text: (view.paired ? (EARLIER[before] ?? EARLIER.unsure) : "") + code,
+    restore: view.paired && before !== "ended",
+  };
 }
 
 /**
@@ -97,9 +169,17 @@ export async function submitPairing(form, invoke) {
   }
 }
 
-/** What the 「更换服务器」 confirmation says before anything is changed. */
-export const FORGET_WARNING =
-  "更换后，这台电脑会断开原来的服务器，回到配对页面。共享的文件夹和本地应用会保留。原服务器上的这台设备记录需要在那边的「我的设备」页面手动删除。";
+/**
+ * What the 「更换服务器」 confirmation says before anything is changed.
+ *
+ * @param {boolean} paired whether this computer is connected, or only signed in to chat
+ * @param {boolean} [comesBack] what the account added here comes back with it
+ */
+export function forgetWarning(paired, comesBack = false) {
+  return paired
+    ? `更换后，这台电脑会断开原来的服务器，回到登录这一步。在这里添加过的文件夹和本机应用不会给别的账号用，换一个服务器地址也要重新添加，文件不会删除。${comesBack ? COMES_BACK : ""}原服务器上的这台设备记录，需要在那边网页的「设置 › 电脑与设备」里手动移除。`
+    : "更换后会回到登录这一步。你在原来服务器上的对话都还在那边。";
+}
 
 /**
  * Unpair from the current server so the form can pair to another. Resolves to an error message,

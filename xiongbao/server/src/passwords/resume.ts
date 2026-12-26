@@ -1,14 +1,22 @@
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { workVoided } from "../agents/lifecycle";
 import { arrangedBy } from "../approvals/arranged-by";
 import {
   type ApprovalContinuation,
   parseApprovalContinuation,
 } from "../approvals/types";
-import type { AuditInitiator } from "../audit";
+import {
+  type AuditInitiator,
+  carriedOnBy,
+  goesOn,
+  type Resumed,
+} from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import { exhausted } from "../automations/store";
+import { cardOf } from "../computer/account-cut";
+import { NOT_COMING_BACK, wentOnNote } from "../computer/nobody-came";
 import type { Database } from "../db/client";
 import {
   automationFirings,
@@ -27,7 +35,14 @@ import {
   responsibilityRuns,
 } from "../db/schema/responsibilities";
 import type { DeliveryScope } from "../delivery/types";
+import {
+  crewRunOf,
+  handledByPerson,
+  noteOnParkedStep,
+  runCalledOff,
+} from "../pipeline/parked";
 import { endAnsweredRun } from "../responsibilities/account-cut";
+import { mayHaveActedBefore } from "../tasks/acted";
 import type { TaskProjector } from "../tasks/projector";
 import {
   currentSignIn,
@@ -36,10 +51,12 @@ import {
   stoppedInQueue,
   withWorkSignIn as withSignInOf,
 } from "../tenant/sign-in-frame";
+import { workingFrom } from "../tenant/working-since";
 import { conversationBusy, NeverBeganError } from "../threads/one-at-a-time";
 import { carriedOn, carryingOn } from "../threads/stopped-runs";
 import {
   AccountCutError,
+  FLOW_WAIT_CUT_REASON,
   QUEUED_CUT_REASON,
   STARTED_TURN_CUT_REASONS,
   signInOfWork,
@@ -48,6 +65,10 @@ import {
 } from "../xiongbao-account/sign-in";
 import { signInToolResult } from "./service";
 import type { SignInRequestRecord } from "./types";
+
+/** Said of a turn that was carried on, did something, and then stopped without a word of how it went. */
+export const STOPPED_HALF_WAY =
+  "员工接着往下做了，但没说做成没有就停了。有的动作可能已经做成，请先看看做到哪了，再决定要不要重新交代。";
 
 /**
  * What a turn that waited on a person's answer at the computer does once it comes (期九·三), whichever
@@ -72,6 +93,8 @@ export type WaitAnswer = {
   continuation: Record<string, unknown>;
   /** The tool's result. Built from the outcome and never from a credential. */
   content: string;
+  /** When the person did what it waited for. Absent when they said no or never came. */
+  cameBackAt?: string;
   /** The id of the message the result is written under; the same for a retry, so a retry adds nothing. */
   messageId: (snapshot: ApprovalContinuation) => string;
 };
@@ -82,6 +105,7 @@ export function createWaitResumer(deps: {
     ownerUserId: string,
     runId: string,
     result: string,
+    resumed: Resumed | undefined,
   ): Promise<unknown>;
   continueTurn(input: {
     ownerUserId: string;
@@ -112,6 +136,7 @@ export function createWaitResumer(deps: {
   /** A goal's run that waited is given the answer, and goes on by itself. */
   const resumeGoal = async (
     answer: WaitAnswer,
+    resumed: Resumed | undefined,
     run: {
       id: string;
       status: string;
@@ -121,6 +146,8 @@ export function createWaitResumer(deps: {
     },
   ) => {
     const { ownerUserId } = answer;
+    // Their whole account is disabled: the goal's run is closed as void as they come back.
+    if (await workVoided(ownerUserId)) return;
     /*
      * 熊宝 was cut after the person answered: the goal is paused and takes no answer, and the cut, which
      * ends the runs that wait and the ones that are queued, found this one between the two. Not waiting any
@@ -131,7 +158,12 @@ export function createWaitResumer(deps: {
       run.accountPausedAt !== null ||
       (run.signedInWith !== "own" && (await stoppedInQueue(ownerUserId)));
     if (!cut)
-      return deps.resumeResponsibility(ownerUserId, run.id, answer.content);
+      return deps.resumeResponsibility(
+        ownerUserId,
+        run.id,
+        answer.content,
+        resumed,
+      );
     if (!(await endAnsweredRun(deps.database, run.id))) return;
     await deps.board?.finished({
       tenantId: ownerUserId,
@@ -169,11 +201,37 @@ export function createWaitResumer(deps: {
       )
       .where(sql`${responsibilityRuns.waiting}->>${answer.key} = ${answer.id}`)
       .limit(1);
+    const saved = parseApprovalContinuation(answer.continuation);
+    const resumed = goesOn(
+      saved,
+      answer.cameBackAt ? { at: answer.cameBackAt } : undefined,
+    );
     if (waitingRun) {
-      await resumeGoal(answer, waitingRun);
+      await resumeGoal(answer, resumed, waitingRun);
       return;
     }
-    const snapshot = parseApprovalContinuation(answer.continuation);
+    const snapshot = {
+      ...saved,
+      initiator: carriedOnBy(saved.initiator, resumed),
+    };
+    // Its person called the crew's run off while it waited, or did the step themselves or skipped it and
+    // moved the run on: nothing of it goes on, and its card stays.
+    const crewRunId = crewRunOf(snapshot.initiator);
+    const runRef = snapshot.cardRef ?? snapshot.runId;
+    if (
+      (await runCalledOff(
+        deps.database,
+        answer.ownerUserId,
+        snapshot.initiator,
+      )) ||
+      (crewRunId &&
+        (await handledByPerson(deps.database, {
+          tenantId: answer.ownerUserId,
+          runId: crewRunId,
+          runRef,
+        })))
+    )
+      return;
     const messageId = answer.messageId(snapshot);
     const waitedOn = sql`${routineRuns.waiting}->>${answer.key} = ${answer.id}`;
     const arranged = await arrangedBy(
@@ -194,6 +252,8 @@ export function createWaitResumer(deps: {
         });
       } catch (error) {
         if (error instanceof HeadlessToolSuspension) throw error;
+        // Their whole account is disabled: what waited is void, and is closed so as they come back.
+        if (await workVoided(answer.ownerUserId)) throw error;
         // It never had its conversation, or the runner refused it: cut before the turn could start.
         neverStarted =
           !(error instanceof AccountCutError) &&
@@ -201,8 +261,12 @@ export function createWaitResumer(deps: {
             conversationBusy(error) ||
             (error instanceof Error && error.message === QUEUED_CUT_REASON));
         if (
-          !(error instanceof AccountCutError) &&
-          !(await stoppedInQueue(answer.ownerUserId))
+          !(
+            error instanceof AccountCutError ||
+            (await stoppedInQueue(answer.ownerUserId))
+          ) ||
+          // Their whole account is disabled: what waited is void, and is closed so as they come back.
+          (await workVoided(answer.ownerUserId))
         )
           throw error;
         throw new AccountCutError(
@@ -241,14 +305,27 @@ export function createWaitResumer(deps: {
     let cut: string | undefined;
     // Over and not done, with nobody left to hear of it: said in the conversation.
     let gaveUp: string | undefined;
+    let halfWay = false;
     try {
       outcome = await inAccount();
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) stoppedAgain = error;
+      // Void: what waited is closed as that, and not told as a cut or a failure.
+      else if (await workVoided(answer.ownerUserId)) throw error;
       else if (error instanceof AccountCutError) cut = error.message;
       else {
-        gaveUp = deps.failedUnheard?.(error);
+        // What it did before it stopped stays done, so it is not carried on again from the same place. One
+        // that only looked is: a model that was busy for a moment must not cost its person the work.
+        halfWay = await mayHaveActedBefore(deps.database, error);
+        gaveUp = halfWay ? STOPPED_HALF_WAY : deps.failedUnheard?.(error);
         if (!gaveUp) throw error;
+        console.error(
+          JSON.stringify({
+            type: "wait-turn-gave-up",
+            wait: answer.id,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
       }
     }
     // Cut, given up, or stopped half-way by its person.
@@ -300,16 +377,24 @@ export function createWaitResumer(deps: {
         text: (cut ?? gaveUp) as string,
         messageId: `${messageId}:${cut ? "cut" : "failed"}`,
       });
+    if (crewRunId && (cut ?? gaveUp))
+      await noteOnParkedStep(deps.database, {
+        tenantId: answer.ownerUserId,
+        runId: crewRunId,
+        runRef,
+        reason: cut
+          ? FLOW_WAIT_CUT_REASON
+          : halfWay
+            ? wentOnNote("")
+            : NOT_COMING_BACK,
+      });
     // The group kept its row for a turn that found its conversation in use and was to come again.
     if (neverStarted && cut) await deps.endGroupWait?.(answer.id);
     if (neverStarted || outcome.stopped)
-      for (const runRef of [
-        ...settled.map(({ id }) => id),
-        snapshot.cardRef ?? snapshot.runId,
-      ])
+      for (const card of [...settled.map(({ id }) => id), runRef])
         await deps.board?.finished({
           tenantId: answer.ownerUserId,
-          runRef,
+          runRef: card,
           stopped: true,
           keepFailed: true,
         });
@@ -328,6 +413,10 @@ export function createWaitResumer(deps: {
  * itself, and hangs the turn on the request only when it stops waiting.
  *
  * The tool result is `signInToolResult`, which is built from the row and carries no credential.
+ *
+ * The turn has been waiting since the answer: its person's whole account disabled after that, back
+ * already or not, makes it void. Its card says so from then on; what else waited on it is closed as they
+ * come back (tenant/void-waiting.ts). It is over with that, and nobody's to try again.
  */
 export function createSignInResumer(
   deps: Parameters<typeof createWaitResumer>[0],
@@ -335,18 +424,37 @@ export function createSignInResumer(
   const resume = createWaitResumer(deps);
   return async (request: SignInRequestRecord) => {
     if (!request.continuation) return;
-    // Answered already, so a cut finds nothing of it to take back: how it ended is not asked again.
-    await resume({
-      key: "signInRequestId",
-      id: request.id,
-      ownerUserId: request.ownerUserId,
-      botId: request.botId,
-      continuation: request.continuation,
-      content: JSON.stringify(signInToolResult(request)),
-      messageId: (snapshot) =>
-        `sign-in-result:${request.id}:${snapshot.toolCallId}`,
+    const { id, ownerUserId, botId, continuation, resolvedAt, status } =
+      request;
+    await workingFrom(ownerUserId, resolvedAt, async () => {
+      try {
+        // Answered already, so a cut finds nothing of it to take back: how it ended is not asked again.
+        await resume({
+          key: "signInRequestId",
+          id,
+          ownerUserId,
+          botId,
+          continuation,
+          content: JSON.stringify(signInToolResult(request)),
+          ...(status === "signed_in" && resolvedAt
+            ? { cameBackAt: resolvedAt.toISOString() }
+            : {}),
+          messageId: (snapshot) =>
+            `sign-in-result:${id}:${snapshot.toolCallId}`,
+        });
+      } catch (error) {
+        if (!(await workVoided(ownerUserId))) throw error;
+        const card = cardOf(continuation);
+        if (card)
+          await deps.board?.finished({
+            tenantId: ownerUserId,
+            runRef: card,
+            failed: true,
+            voided: "begun",
+          });
+      }
     });
-    carriedOn(request.id);
+    carriedOn(id);
   };
 }
 

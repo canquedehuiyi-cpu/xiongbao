@@ -16,6 +16,7 @@
     "@ag-ui/core": "1.0.5",
     "@ag-ui/mastra": "2.0.2",
     "@arcadeai/arcadejs": "2.4.1",
+    "@better-auth/core": "1.7.1",
     "@better-auth/drizzle-adapter": "^1.7.1",
     "@better-auth/electron": "1.7.1",
     "@better-auth/expo": "1.7.1",

@@ -73,10 +73,21 @@ export function suppressedCardRef(): string | undefined {
   return store.getStore()?.cardRef;
 }
 
+/** What a turn that is carried on goes on with, and whose card it hangs on. */
+export type CarriedOn = {
+  /** The person did not do what the turn stopped for: declined, called off, or never came. */
+  undone?: boolean;
+  /** What it stopped for was its person at the computer, or signing in to a site: not an approval. */
+  atComputer?: boolean;
+  /** The card is a step's of this crew's run, which closes it with the step. */
+  crewRunId?: string;
+  /** The card is an automation's firing's. */
+  firing?: boolean;
+};
+
 const carriedOnCard = new AsyncLocalStorage<{
   runRef: string;
-  /** The person declined what the turn stopped for ({@link carriedOnAfterDenial}). */
-  denied: boolean;
+  how: CarriedOn;
   /** The run that took it: the carried-on turn itself, the first run accepted in the frame. */
   takenBy?: string;
 }>();
@@ -86,11 +97,11 @@ const carriedOnCard = new AsyncLocalStorage<{
  * -- on the card the turn it carries on already has, under that turn's run id (`runRef`, the
  * snapshot's). The carried-on turn has a run id of its own, and without this it filed a second card
  * and was charged a second task for the same piece of work (审计 F04). Like `adoptRunnerCard`: no
- * second card, no second charge. Unlike it, a card the person's denial (`denied`) ended stays ended
- * (`resumed` in `tasks/projector.ts`): the turn that only says it did not do the thing does not bring
- * it back to 待查收. One that failed for another reason does come back once the work is done: nobody
- * came to the computer in time, or carrying it on broke the first time. Set by `serverTurnScope`
- * (`routines/run-turn.ts`) for a continuation whose caller owns no card; read at `run()`.
+ * second card, no second charge. Unlike it, a card that failed stays failed when the person did not do
+ * what the turn stopped for (`how.undone`) and the turn only says so: that does not bring it back to
+ * 待查收. When they did it after all, or the turn has something to show, the card comes back, as it does
+ * when carrying it on broke the first time. Set by `serverTurnScope` (`routines/run-turn.ts`) for a
+ * continuation whose caller owns no card; read at `run()`.
  *
  * ONLY THE CARRIED-ON TURN ITSELF. A turn it starts from inside (a subagent, a hop) runs in the same
  * async frame, and is other work with a card of its own: the first run accepted here takes the card,
@@ -99,9 +110,9 @@ const carriedOnCard = new AsyncLocalStorage<{
 export function carryOnRunnerCard<T>(
   runRef: string,
   body: () => T,
-  denied = false,
+  how: CarriedOn = {},
 ): T {
-  return carriedOnCard.run({ runRef, denied }, () => personChat.exit(body));
+  return carriedOnCard.run({ runRef, how }, () => personChat.exit(body));
 }
 
 /**
@@ -115,13 +126,32 @@ export function carriedOnCardRef(runId: string): string | undefined {
   return carried.takenBy === runId ? carried.runRef : undefined;
 }
 
-/** Whether the turn carried on here follows its person's denial; read where {@link carriedOnCardRef} is. */
-export const carriedOnAfterDenial = (): boolean =>
-  carriedOnCard.getStore()?.denied === true;
+/** How the turn carried on here goes on; read where {@link carriedOnCardRef} is. */
+export const carriedOnHow = (): CarriedOn | undefined =>
+  carriedOnCard.getStore()?.how;
 
 /** Run `body` outside any carried-on turn's frame: a turn it starts is its own work. */
 export function apartFromCarriedOnCard<T>(body: () => T): T {
   return carriedOnCard.exit(body);
+}
+
+const answered = new AsyncLocalStorage<{ workRef: string; takenBy?: string }>();
+
+/**
+ * Run `body` -- the turn a person's answer to a question starts -- as going on with the work that asked
+ * (`questionCardRef`). It files its card as it did; what it says is whose work it is, on the line it leaves
+ * on a followed card. The first run accepted here and no other, as with {@link carryOnRunnerCard}.
+ */
+export function answerFor<T>(workRef: string, body: () => T): T {
+  return answered.run({ workRef }, () => personChat.exit(body));
+}
+
+/** The work the run `runId`, now being accepted, goes on with after its person's answer ({@link answerFor}). */
+export function answeredWork(runId: string): string | undefined {
+  const asked = answered.getStore();
+  if (!asked) return undefined;
+  asked.takenBy ??= runId;
+  return asked.takenBy === runId ? asked.workRef : undefined;
 }
 
 const hung = new AsyncLocalStorage<true>();

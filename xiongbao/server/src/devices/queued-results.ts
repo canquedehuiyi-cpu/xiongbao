@@ -12,6 +12,8 @@ import type { Database } from "../db/client";
 import { threadRuns, threads } from "../db/schema";
 import { scrubCommand } from "../telemetry/scrub";
 import { runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
+import { CALLED_OFF } from "../threads/called-off";
 import { markModelFree } from "../threads/model-free";
 import { conversationBusy } from "../threads/one-at-a-time";
 import {
@@ -92,11 +94,16 @@ export function queuedResultText(notice: QueuedNotice): string {
     : path
       ? `之前排队的操作（${notice.action}，\`${path}\`）`
       : `之前排队的操作（${notice.action}）`;
+  if (notice.voided) return `${what}没有执行：${VOIDED_REASON}`;
   if (notice.accountCut)
     return `${what}还没发给电脑，熊宝账号就停用或注销了，已经作废，没有执行。需要的话可以让我重新发起。`;
+  if (notice.calledOff)
+    return `${what}还没发给电脑，${CALLED_OFF[notice.calledOff]}，已经作废，没有执行。需要的话可以让我重新发起。`;
   // A read changes nothing, so a lost answer is a failure too, and never pauses the device.
   if (notice.receipt.state === "failed" && changesNothing(notice.action))
     return `${what}没有拿到结果。这是只读操作，设备上没有改动；需要的话可以让我重新读取。`;
+  if (notice.removed)
+    return `${what}还没发给那台电脑，电脑就被移除、换了账号或换了服务器地址，已经作废，没有执行。需要的话可以让我重新发起。`;
   if (notice.receipt.state === "failed")
     return `${what}被设备拒绝，没有执行。需要的话可以让我重新发起。`;
   if (notice.receipt.state !== "completed")
@@ -157,7 +164,8 @@ export function createQueuedResultNotices(options: {
       let outcome: "posted" | "busy" | "gone";
       try {
         outcome = await post({
-          tenantId: target.tenantId,
+          // Where it was asked, which is a colleague's own conversation when they used this employee.
+          tenantId: notice.origin.actorId,
           origin: notice.origin,
           runId: queuedResultRunId(target, notice.key),
           text: queuedResultText(notice),

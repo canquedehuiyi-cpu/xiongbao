@@ -1,5 +1,5 @@
 import { currentApprovalContext } from "@xiongbao/toolkit/continuation";
-import type { AuditInitiator } from "@xiongbao/toolkit/initiator";
+import type { AuditInitiator, Resumed } from "@xiongbao/toolkit/initiator";
 import {
   and,
   desc,
@@ -788,8 +788,23 @@ export const auditEventTypes = [
    * sign-in that bypasses the rule.
    */
   "session.break_glass",
-  /* SCIM 2.0: a directory creating, suspending and restoring somebody. */
+  /*
+   * SCIM 2.0: a directory creating, suspending and restoring somebody. `provision_refused` is one it
+   * could not take over: their address has an account here that nothing shows to be theirs, so the
+   * directory will not be able to stop that account when they leave.
+   */
   "person.provisioned",
+  "person.provision_refused",
+  /*
+   * What an administrator found out about somebody the directory could not take over
+   * (`auth/directory-claims.ts`): the account at the address is theirs, or it is somebody else's, or the
+   * answer was taken back. Target the person whose account it is; payload `externalId`, `directory` and
+   * `account` as they were compared, and for an answer `basis` (how it was checked) and `note`. `own`
+   * when the administrator settled their own.
+   */
+  "person.directory_confirmed",
+  "person.directory_declined",
+  "person.directory_reopened",
   "person.deprovisioned",
   "person.reprovisioned",
   /* An administrator ending a member's computers, and the sweep that ends unused ones. */
@@ -943,12 +958,36 @@ export const auditEventTypes = [
 
 export type AuditEventType = (typeof auditEventTypes)[number];
 
-export type { AuditInitiator };
+export type { AuditInitiator, Resumed };
 
 export const PERSON_INITIATOR: AuditInitiator = { kind: "person" };
 
 /** The deployment acting as itself: at start-up, or refusing a caller it could not identify. */
 export const DEPLOYMENT_INITIATOR: AuditInitiator = { kind: "deployment" };
+
+/**
+ * How a turn goes on after a wait. Its person came back to it (`cameBack`): from then on they want what it
+ * does. Nobody did: it is still the turn it was, and what they have taken back since that one began stays
+ * taken back.
+ */
+export function goesOn(
+  waited: { initiator?: AuditInitiator | undefined; runId?: string },
+  cameBack: { at?: string; said?: true } | undefined,
+): Resumed | undefined {
+  if (cameBack) return cameBack;
+  return (
+    waited.initiator?.resumed ??
+    (waited.runId ? { turn: waited.runId } : undefined)
+  );
+}
+
+/** The initiator of a turn that is carried on: the one it had, and how it goes on ({@link goesOn}). */
+export function carriedOnBy(
+  source: AuditInitiator | undefined,
+  resumed: Resumed | undefined,
+): AuditInitiator {
+  return { ...(source ?? PERSON_INITIATOR), ...(resumed ? { resumed } : {}) };
+}
 
 /**
  * The initiator a hop from `fromBotId` runs under.

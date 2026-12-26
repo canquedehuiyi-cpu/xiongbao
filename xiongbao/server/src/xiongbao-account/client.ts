@@ -15,7 +15,7 @@ export type Entitlement = { plan: string; expiresAt: Date | null };
 export class AccountRefusedError extends Error {
   override name = "AccountRefusedError";
   constructor(
-    readonly reason: "ticket" | "disabled" | "missing" | "closed" | "sso",
+    readonly reason: "ticket" | "disabled" | "missing" | "sso" | "closed",
   ) {
     super(`account refused: ${reason}`);
   }

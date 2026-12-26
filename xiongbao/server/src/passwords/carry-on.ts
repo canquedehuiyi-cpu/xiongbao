@@ -46,7 +46,7 @@ export const TOO_LATE_REASON =
   "隔了一天多才轮到，怕你已经另外处理过，就没有接着做。需要的话请重新交代。";
 export const CONVERSATION_GONE_REASON = "这段对话已经删掉了。";
 export const ROUTINE_OFF_REASON = "这个例行任务已经停用或者删掉了。";
-export const AUTOMATION_OFF_REASON = "这个自动任务已经停用或者删掉了。";
+export const AUTOMATION_OFF_REASON = "这个自动任务已经停用、到期或者删掉了。";
 export const CARD_CANCELLED_REASON = "这件活已经取消了。";
 export const OUT_OF_GROUP_REASON = "这位员工已经不在这个群里了。";
 export const HANDED_OVER_REASON = "这件活已经移交给别的员工了。";

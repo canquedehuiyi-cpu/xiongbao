@@ -23,7 +23,11 @@ import { automationFiringInitiator } from "../src/automations/initiator";
 import type { ChannelStore } from "../src/channels/routes";
 import { NOBODY_CAME } from "../src/computer/nobody-came";
 import type { Database } from "../src/db/client";
-import { intelligenceChannelMappings, routineRuns } from "../src/db/schema";
+import {
+  intelligenceChannelMappings,
+  responsibilityRuns,
+  routineRuns,
+} from "../src/db/schema";
 import type { ResponsibilityStore } from "../src/responsibilities/types";
 import { acceptedDelivery } from "../src/tasks/delivery-end";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../src/work/queue";
@@ -147,7 +151,7 @@ function approvalQueue() {
  * The database as the loop reads it: no goal run waits on this, and the thread is a one-to-one
  * conversation's (`channel-1`) only when `conversation` says so. Every update is kept, by table.
  */
-function fakeDatabase(conversation: boolean) {
+function fakeDatabase(conversation: boolean, goalRun?: string) {
   const updates: { table: unknown; values: Record<string, unknown> }[] = [];
   const query = (rows: unknown[]): unknown => {
     const chain: unknown = new Proxy(() => undefined, {
@@ -164,9 +168,13 @@ function fakeDatabase(conversation: boolean) {
         query(
           table === intelligenceChannelMappings && conversation
             ? [{ channelId: "channel-1" }]
-            : [],
+            : table === responsibilityRuns && goalRun
+              ? [{ id: goalRun }]
+              : [],
         ),
     }),
+    // Nobody took the work back since they decided (`threads/called-off.ts`).
+    execute: async () => [{ why: null }],
     update: (table: unknown) => ({
       set: (values: Record<string, unknown>) => {
         updates.push({ table, values });
@@ -213,8 +221,10 @@ function continuation(input: {
   handedIn?: (toolName: string, result: string) => boolean;
 }) {
   const ran: unknown[] = [];
+  const initiators: unknown[] = [];
   const runner: TurnRunner = async (turn) => {
     ran.push(turn.continuation);
+    initiators.push(turn.initiator);
     turn.onStarted?.();
     const outcome = settle({
       stopped: false,
@@ -228,7 +238,7 @@ function continuation(input: {
     if (outcome.kind !== "completed") throw new Error(outcome.kind);
     return { replyText: outcome.replyText };
   };
-  return { runner, ran };
+  return { runner, ran, initiators };
 }
 
 function resumeLoop(
@@ -242,13 +252,19 @@ function resumeLoop(
     crewWorks?: Promise<void>;
     /** The approval is an action step's, which the pipeline carries out itself. */
     action?: boolean;
+    /** The run waiting on it is a WakerFlow's, which can be retried from the step that failed. */
+    flow?: boolean;
+    /** The goal's run that waits on the approval. */
+    goalRun?: string;
   } = {},
 ) {
   const { row, store } = approvalRow();
   const { queue, calls } = approvalQueue();
   const { database, routineUpdates } = fakeDatabase(
     options.conversation ?? false,
+    options.goalRun,
   );
+  const goals: unknown[][] = [];
   const lines: { text: string; id: string | undefined }[] = [];
   const notified: { id: string; text: string }[] = [];
   const crew: unknown[] = [];
@@ -265,7 +281,9 @@ function resumeLoop(
       throw new Error("the approved action already ran");
     },
     database,
-    responsibilityStore: {} as ResponsibilityStore,
+    responsibilityStore: {
+      resumeWaiting: async (...answer: unknown[]) => goals.push(answer) > 0,
+    } as unknown as ResponsibilityStore,
     groupConversations: { continueWaiting: (_approvalId, run) => run() },
     approvalContinuationRunner: runner,
     channelStore: {
@@ -290,10 +308,17 @@ function resumeLoop(
         crew.push(input);
         return true;
       },
-      runHoldingApproval: async () => ({ runId: "crew-run", tenantId: OWNER }),
+      runHoldingApproval: async () => ({
+        runId: "crew-run",
+        tenantId: OWNER,
+        ...(options.flow ? { flowId: "flow-1" } : {}),
+      }),
       resume: async (input) => {
         crew.push(input);
         return { status: "running" };
+      },
+      waitOnNext: async (input) => {
+        crew.push(input);
       },
       advance: async (run) => {
         droveOn.push({ run, finished: calls.finish });
@@ -312,6 +337,7 @@ function resumeLoop(
     for (let i = 0; i <= DEFAULT_MAX_ATTEMPTS; i++) await tick();
   };
   return {
+    goals,
     row,
     calls,
     tick,
@@ -358,6 +384,34 @@ test("续跑以被接受的交付结束、没说话：只跑一次，队列项�
     { tenantId: OWNER, runId: "crew-run", output: "", drive: false },
   ]);
 });
+
+test.each([
+  ["批准", "allow_once", { at: new Date(0).toISOString() }],
+  // 说了不行的，没有谁要它接着做后面的：还算原来那一轮。
+  ["不批准", "deny", { turn: "original-run" }],
+] as const)(
+  "本人%s以后接着做的那一轮，记着本人是什么时候要它接着做的",
+  async (_what, decision, resumed) => {
+    const { runner, initiators } = continuation({
+      messages: handedIn,
+      handedIn: acceptedDelivery,
+    });
+    const loop = resumeLoop(runner);
+    loop.row.decision = decision;
+    await loop.runOut();
+    expect(initiators).toEqual([
+      { ...automationFiringInitiator(FIRING_ID), resumed },
+    ]);
+
+    // 长期目标的那一次交回给目标自己接着做，也带着这一句。
+    const goal = resumeLoop(runner, { goalRun: "goal-run" });
+    goal.row.decision = decision;
+    await goal.runOut();
+    expect(goal.goals).toEqual([
+      [OWNER, "goal-run", expect.anything(), resumed],
+    ]);
+  },
+);
 
 test("被挡回的交付不算交付；续跑已经开始，空轮也不再从同一处重跑", async () => {
   const bounced: Message[] = [
@@ -415,22 +469,49 @@ test.each([
   { what: "等本人到电脑前", kind: "computer_handoff", waitId: "wait-1" },
   { what: "等本人登录网站", kind: "handoff", signInRequestId: "sign-in-1" },
 ])(
-  "批准以后接着做，又停下来$what ：例行任务那一次改成等这个；协作流程的这一步和自动任务的那一次没人会来告诉，记没做完",
+  "批准以后接着做，又停下来$what ：例行任务那一次改成等这个；自动任务的那一次和 WakerFlow 的这一步没人会来告诉，记没做完；群组流程的这一步停着，等他点「我处理完了」",
   async ({ what: _what, ...waiting }) => {
-    const loop = resumeLoop(async (turn) => {
-      turn.onStarted?.();
-      throw new HeadlessToolSuspension("请你登录一下", waiting);
-    });
-    await loop.tick();
-    // 他的回答才找得到它。
-    expect(loop.routineUpdates()).toEqual([{ waiting, error: "请你登录一下" }]);
-    expect(loop.crew).toEqual([
+    const stops = async (at: Record<string, unknown>, flow: boolean) => {
+      const loop = resumeLoop(
+        async (turn) => {
+          turn.onStarted?.();
+          throw new HeadlessToolSuspension("请你登录一下", {
+            ...waiting,
+            ...at,
+          });
+        },
+        { flow },
+      );
+      await loop.tick();
+      expect(loop.firings).toEqual([[FIRING_ID, NOBODY_CAME]]);
+      expect(loop.calls).toEqual({ finish: 1, release: 0 });
+      return loop;
+    };
+    const failed = [
       { tenantId: OWNER, runId: "crew-run", error: NOBODY_CAME, drive: false },
-    ]);
-    expect(loop.firings).toEqual([[FIRING_ID, NOBODY_CAME]]);
-    expect(loop.calls).toEqual({ finish: 1, release: 0 });
+    ];
+    const crew = await stops({}, false);
+    // 他的回答才找得到它。
+    expect(crew.routineUpdates()).toEqual([{ waiting, error: "请你登录一下" }]);
+    // 不用整条重开，把前面的步骤又做一遍。
+    expect(crew.crew).toEqual([]);
+    // 这一轮自己先到了时限的，一直都是记没做完。
+    expect((await stops({ outOfTime: true }, false)).crew).toEqual(failed);
+    expect((await stops({}, true)).crew).toEqual(failed);
   },
 );
+
+test("批准以后接着做，停在网页的验证上：群组流程的这一步也停着，不往下做", async () => {
+  const loop = resumeLoop(async (turn) => {
+    turn.onStarted?.();
+    throw new HeadlessToolSuspension("这一页要验证", {
+      kind: "computer_handoff",
+    });
+  });
+  await loop.tick();
+  expect(loop.crew).toEqual([]);
+  expect(loop.calls).toEqual({ finish: 1, release: 0 });
+});
 
 test("团队的后续步骤在这次决定收尾之后才接着做，做多久都不占着它的队列项", async () => {
   const { runner } = continuation({

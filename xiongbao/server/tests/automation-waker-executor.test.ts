@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { eq } from "drizzle-orm";
 import type { WakerFlowPlan } from "../../shared/wakerflows";
+import { BotPausedError } from "../src/agents/lifecycle";
 import {
   automationFiringInitiator,
   firingOfInitiator,
@@ -53,6 +54,7 @@ import { QuotaExceeded } from "../src/quota/limits";
 import type { TurnRunner } from "../src/routines/runner";
 import { createTaskProjector } from "../src/tasks/projector";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import type { WakerFlowStore } from "../src/wakerflows/store";
 import {
   endRunsAtCut,
@@ -541,6 +543,90 @@ describe("the gates, in the routine runner's order", () => {
     // The conversation is resolved first, as the routine runner reads its channel first.
     // The automation's own conversation, never the person's direct one with the Waker.
     expect(calls).toEqual([`automation:${tenant}:${automation.id}:${waker}`]);
+  });
+
+  test("an account disabled under the turn leaves the firing void, and the breaker counts nothing", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    let out = false;
+    turnOutcome = async () => {
+      out = true;
+      throw new Error("The headless turn was cancelled.");
+    };
+    await fire(firing, { accessRevokedOf: async () => out });
+
+    expect(await firingRow(firing.id)).toMatchObject({
+      status: "skipped",
+      error: VOIDED_REASON,
+    });
+    expect(await cardFor(firing.id)).toMatchObject([
+      { status: "failed", lastError: VOIDED_REASON },
+    ]);
+    expect(said).toEqual([]);
+    expect(await as(() => store.consecutiveFailures(automation.id))).toBe(0);
+  });
+
+  test("请本人到电脑前的时候账号停用了：这一次作废，不写成没等到他", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    let out = false;
+    turnOutcome = async () => {
+      out = true;
+      throw new HeadlessToolSuspension("请登录", {
+        kind: "computer_handoff",
+        waitId: "wait-1",
+      });
+    };
+    await fire(firing, { accessRevokedOf: async () => out });
+
+    expect(await firingRow(firing.id)).toMatchObject({
+      status: "skipped",
+      error: VOIDED_REASON,
+    });
+    expect(await cardFor(firing.id)).toMatchObject([
+      { status: "failed", lastError: VOIDED_REASON },
+    ]);
+    expect(said).toEqual([]);
+  });
+
+  test("a turn refused at the door as the account was disabled leaves the firing void and costs no task", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    let out = false;
+    turnOutcome = async () => {
+      out = true;
+      throw new BotPausedError(VOIDED_REASON);
+    };
+    await fire(firing, { accessRevokedOf: async () => out });
+
+    expect(await cardFor(firing.id)).toMatchObject([
+      { status: "failed", lastError: VOIDED_REASON, quotaUnits: 0 },
+    ]);
+  });
+
+  test("its owner's account disabled and back before it answered: the answer does not reopen the void card", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    turnOutcome = async () => {
+      // What the restore leaves (`tenant/void-waiting.ts`).
+      await store.finishFiring(firing.id, "skipped", VOIDED_REASON);
+      await board.finished({
+        tenantId: tenant,
+        runRef: firing.id,
+        failed: true,
+        voided: "begun",
+      });
+      return { replyText: "看过了" };
+    };
+    await fire(firing);
+
+    expect(await firingRow(firing.id)).toMatchObject({
+      status: "skipped",
+      error: VOIDED_REASON,
+    });
+    expect(await cardFor(firing.id)).toMatchObject([
+      { status: "failed", lastError: VOIDED_REASON },
+    ]);
   });
 
   test("a paused Waker is skipped", async () => {
@@ -1452,9 +1538,13 @@ describe("the automation's conversation is in use", () => {
       ["maxRuns", "own", "cut and back", undefined],
       ["not paused", "xiongbao", "cut", QUEUED_CUT_REASON],
       ["not paused", "xiongbao", "cut and back", QUEUED_CUT_REASON],
-      ["", "xiongbao", "cut", WORK_CUT_REASON],
+      ["paused", "xiongbao", "cut", WORK_CUT_REASON],
       // 断开发生在另一个服务进程里，这里没有记号，只查得到账号断开了。
-      ["", "xiongbao", "cut elsewhere", WORK_CUT_REASON],
+      ["paused", "xiongbao", "cut elsewhere", WORK_CUT_REASON],
+      // 查账号的时候正好断开，自动任务也是这时才停下的。
+      ["paused meanwhile", "xiongbao", "cut elsewhere", WORK_CUT_REASON],
+      // 本人自己先停的，不用复核就能打开。
+      ["", "xiongbao", "cut and back", AUTOMATION_SKIPPED_SWITCHED_OFF],
       ["", "xiongbao", undefined, AUTOMATION_SKIPPED_SWITCHED_OFF],
     ] as const) {
       turns = [];
@@ -1471,6 +1561,13 @@ describe("the automation's conversation is in use", () => {
       const shared = executor({
         signInOf: async () => {
           asked += 1;
+          if (cut && ended === "paused meanwhile")
+            await as(() =>
+              database
+                .update(automations)
+                .set({ enabled: false, accountPausedAt: new Date() })
+                .where(eq(automations.id, automation.id)),
+            );
           return { via, cut };
         },
       });
@@ -1480,8 +1577,9 @@ describe("the automation's conversation is in use", () => {
         database
           .update(automations)
           .set({
-            enabled: ended === "not paused",
+            enabled: ended === "not paused" || ended === "paused meanwhile",
             ...(ended === "maxRuns" ? { maxRuns: 2 } : {}),
+            ...(ended === "paused" ? { accountPausedAt: new Date() } : {}),
           })
           .where(eq(automations.id, automation.id)),
       );

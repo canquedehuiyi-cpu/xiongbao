@@ -1,13 +1,21 @@
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
-import { and, count, eq, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, count, eq, lt, not, notInArray, or, sql } from "drizzle-orm";
 import { NOT_SHOWN } from "../../../shared/component-markers";
 import { attachmentIdsIn } from "../channels/attachment-parts";
 import { HEADLESS_COMPONENTS } from "../components/headless";
 import type { Database } from "../db/client";
 import { approvalRequests, groupTaskRuns, tasks } from "../db/schema";
 import { taskArchives } from "../db/schema/task-archives";
+import { stepCalledOff, stepParked } from "../pipeline/parked";
 import type { QuotaService } from "../quota/limits";
 import { runAsTenant } from "../tenant/context";
+import { cardSays, giveBackQuota, onCard } from "../tenant/void-records";
+import {
+  VOIDED_ACTION_REASONS,
+  VOIDED_REASON,
+  VOIDED_WORDS,
+} from "../tenant/voided";
+import { withoutVoid } from "./account-cut";
 import { editedFiles } from "./diff-summary";
 import { staleUnattendedCards } from "./reclaim";
 
@@ -129,6 +137,24 @@ export type TaskProjector = {
      * turn only stopped for them again, or never ran. It stays as it is, filed away if they filed it.
      */
     keepFailed?: boolean;
+    /**
+     * A card that says its work is void (`VOIDED_WORDS`) stays as it is, unless it is this conversation's
+     * own (its `channel_ref`): there the turn's answer itself is what the person reads.
+     */
+    keepVoidedOutside?: string;
+    /**
+     * Not failed but void: its person's account was disabled while it waited or ran, and the card says
+     * so (`VOIDED_REASON`). One nobody had begun is given back to the month's count.
+     */
+    voided?: "begun" | "not begun";
+    /** What the void card says, when that is more than that it is void (`VOIDED_ACTION_REASONS`). */
+    voidedReason?: string;
+    /**
+     * The card is a step's of this crew's run (`pipeline/parked.ts`), whose turn was carried on. Called off
+     * by its person, the card stays as that left it. `undone`: the turn got nowhere, so while the run is
+     * parked on the step its card stays as it is too, as when the turn first stopped: the run closes it.
+     */
+    crewStep?: { runId: string; undone: boolean };
     /**
      * The run whose end this is, when the card is keyed by something else (`runRef`): a question it
      * left open parks the card too (`withQuestionParking`).
@@ -640,18 +666,43 @@ export function createTaskProjector(
         const waiting = input.failed
           ? null
           : sql`(select ar.id from approval_requests ar where ar.tenant_id = ${input.tenantId} and ar.id = "tasks"."pending_approval_id" and ar.status = 'pending'${input.stopped ? sql` and coalesce(ar.action->>'toolRef', '') not like 'acp/%'` : sql``})`;
+        const crewStep = input.crewStep && {
+          tenantId: input.tenantId,
+          runId: input.crewStep.runId,
+          runRef: input.runRef,
+        };
+        const parkedStep =
+          crewStep && input.crewStep?.undone && !input.stopped
+            ? sql`when ${stepParked(crewStep)} then ${tasks.status}`
+            : sql``;
         await database
           .update(tasks)
           .set({
             status: input.failed
               ? "failed"
-              : sql`case when ${waiting} is not null then 'needs_action'::task_status else ${input.stopped ? "failed" : "awaiting_review"}::task_status end`,
+              : sql`case when ${waiting} is not null then 'needs_action'::task_status ${parkedStep} else ${input.stopped ? "failed" : "awaiting_review"}::task_status end`,
+            ...(input.voided
+              ? {
+                  // Whoever knows what became of the action it had stopped for may have been here first.
+                  lastError: input.voidedReason
+                    ? onCard(input.voidedReason)
+                    : sql`case when ${cardSays(Object.values(VOIDED_ACTION_REASONS))}
+                      then ${tasks.lastError} else ${onCard(VOIDED_REASON)} end`,
+                }
+              : input.failed || input.stopped
+                ? {}
+                : {
+                    // Done after all: disabled and let back while the turn was ending, it was void in between.
+                    lastError: withoutVoid,
+                  }),
             deliverableRef: input.stopped
               ? // What an earlier turn made for it is still there to be had.
                 input.keepFailed
                 ? sql`${tasks.deliverableRef}`
                 : null
-              : (input.deliverableRef ?? null),
+              : input.voided
+                ? sql`${tasks.deliverableRef}`
+                : (input.deliverableRef ?? null),
             pendingApprovalId: waiting ?? null,
             updatedAt: new Date(),
           })
@@ -665,12 +716,23 @@ export function createTaskProjector(
                 ? [sql`${tasks.status} in ('running', 'needs_action')`]
                 : []),
               ...(input.keepFailed ? [sql`${tasks.status} <> 'failed'`] : []),
+              ...(input.keepVoidedOutside
+                ? [
+                    sql`not (${tasks.status} = 'failed' and ${tasks.channelRef} is distinct from ${input.keepVoidedOutside} and coalesce(${tasks.lastError}, '') in ${[...VOIDED_WORDS]})`,
+                  ]
+                : []),
+              ...(crewStep ? [not(stepCalledOff(crewStep))] : []),
               ...(input.pipelineRunId
                 ? [
                     sql`exists (select 1 from ${groupTaskRuns} where ${groupTaskRuns.id} = ${input.pipelineRunId} and ${groupTaskRuns.tenantId} = ${input.tenantId} and ${groupTaskRuns.status} not in ('aborted', 'failed'))`,
                   ]
                 : []),
             ),
+          );
+        // After the close, which leaves the count of a card that was already over as it is.
+        if (input.voided === "not begun")
+          await database.transaction((tx) =>
+            giveBackQuota(tx, input.tenantId, [input.runRef]),
           );
         announce(input.tenantId);
       });

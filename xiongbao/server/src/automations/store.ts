@@ -47,6 +47,7 @@ import {
 import { SYSTEM_TENANT, TEAM_TENANT } from "../db/schema/tenant";
 import { nextOccurrence, ScheduleRefusedError } from "../routines/schedule";
 import { currentTenant, runAsTenant } from "../tenant/context";
+import { switchedOnAgain, writeTakenBack } from "../threads/called-off";
 import {
   afterEdit,
   arrangedNow,
@@ -403,6 +404,7 @@ function toAutomation(row: AutomationRow): Automation {
     runCount: row.runCount,
     createdAt: row.createdAt,
     signedInWith: row.signedInWith,
+    accountPausedAt: row.accountPausedAt,
   };
 }
 
@@ -468,6 +470,58 @@ function newSecret(): { secret: string; hash: string } {
   return { secret, hash: hashTriggerSecret(secret) };
 }
 
+/**
+ * 停过一阵的，重新打开时错过的那几次不补：定时的从现在往后算，一次性的记成错过。不这么做，停了不到补跑时限
+ * 就打开的，下一趟巡查会把错过的那次补上。熊宝账号断开后重新打开、整个账号停用后恢复（`tenant/void-waiting.ts`）
+ * 都用它。
+ */
+export async function skipMissedTriggers(
+  tx: Transaction,
+  automation: AutomationRow,
+  now: Date,
+): Promise<void> {
+  const rows = await tx
+    .select()
+    .from(automationTriggers)
+    .where(
+      and(
+        eq(automationTriggers.automationId, automation.id),
+        eq(automationTriggers.tenantId, automation.tenantId),
+        eq(automationTriggers.enabled, true),
+        lte(automationTriggers.nextRunAt, now),
+      ),
+    )
+    .for("update");
+  for (const row of rows) {
+    const config = automationTriggerConfigSchema.safeParse(row.config);
+    // 读不懂的留给巡查，它会关掉并写明原因。
+    if (!config.success) continue;
+    let changes: Partial<TriggerRow>;
+    try {
+      changes =
+        config.data.kind === "once"
+          ? { enabled: false, nextRunAt: null, lastError: ONCE_MISSED }
+          : { nextRunAt: firstRun(config.data, now, automation.endDate) };
+    } catch (error) {
+      if (!(error instanceof AutomationRefusedError)) throw error;
+      changes = {
+        enabled: false,
+        nextRunAt: null,
+        lastError: SCHEDULE_REFUSED,
+      };
+    }
+    await tx
+      .update(automationTriggers)
+      .set(changes)
+      .where(
+        and(
+          eq(automationTriggers.id, row.id),
+          eq(automationTriggers.tenantId, automation.tenantId),
+        ),
+      );
+  }
+}
+
 export function createAutomationStore(
   database: Database,
   options: { executors?: AutomationTargetRegistry } = {},
@@ -528,6 +582,10 @@ export function createAutomationStore(
     if (!row) throw new AutomationNotFoundError();
     return row;
   }
+
+  /** Switched off or deleted by its person. Not one that switches itself off: nobody took that back. */
+  const takenBack = (tx: Transaction, tenant: string, id: string) =>
+    writeTakenBack(tx, tenant, `automation:${id}`, { why: "automation" });
 
   /** 触发条件是自动任务的一部分：换一种登录来加或打开，整个任务的来源跟着降。 */
   async function noteEdit(
@@ -611,47 +669,6 @@ export function createAutomationStore(
       await tx
         .update(automationTriggers)
         .set({ nextRunAt: next })
-        .where(
-          and(
-            eq(automationTriggers.id, row.id),
-            eq(automationTriggers.tenantId, automation.tenantId),
-          ),
-        );
-    }
-  }
-
-  /**
-   * 熊宝账号断开期间停过的，重新打开时错过的那几次不补：定时的从现在往后算，一次性的记成错过。
-   * 不这么做，停了不到补跑时限就打开的，下一趟巡查会把错过的那次补上。
-   */
-  async function skipMissed(
-    tx: Transaction,
-    automation: AutomationRow,
-    now: Date,
-  ): Promise<void> {
-    const rows = await tx
-      .select()
-      .from(automationTriggers)
-      .where(
-        and(
-          eq(automationTriggers.automationId, automation.id),
-          eq(automationTriggers.tenantId, automation.tenantId),
-          eq(automationTriggers.enabled, true),
-          lte(automationTriggers.nextRunAt, now),
-        ),
-      )
-      .for("update");
-    for (const row of rows) {
-      const config = automationTriggerConfigSchema.safeParse(row.config);
-      // 读不懂的留给巡查，它会关掉并写明原因。
-      if (!config.success) continue;
-      await tx
-        .update(automationTriggers)
-        .set(
-          config.data.kind === "once"
-            ? { enabled: false, nextRunAt: null, lastError: ONCE_MISSED }
-            : { nextRunAt: firstRun(config.data, now, automation.endDate) },
-        )
         .where(
           and(
             eq(automationTriggers.id, row.id),
@@ -978,6 +995,8 @@ export function createAutomationStore(
             throw new AutomationRefusedError(END_DATE_PASSED);
           }
         }
+        // Also when it had switched itself off by then: now they say so.
+        if (!enabled) await takenBack(tx, tenant, current.id);
         if (current.enabled === enabled) return current;
         if (enabled && !reopen(current))
           throw new AutomationRefusedError(reviewNeeded(REOPEN_NEEDS_REVIEW));
@@ -998,7 +1017,9 @@ export function createAutomationStore(
             );
         }
         if (enabled && current.accountPausedAt)
-          await skipMissed(tx, current, now);
+          await skipMissedTriggers(tx, current, now);
+        if (enabled)
+          await switchedOnAgain(tx, tenant, `automation:${current.id}`);
         const [updated] = await tx
           .update(automations)
           .set({
@@ -1029,6 +1050,7 @@ export function createAutomationStore(
           if (error instanceof AutomationNotFoundError) return false;
           throw error;
         }
+        await takenBack(tx, tenant, current.id);
         await tx
           .update(automations)
           .set({ deletedAt: new Date(), enabled: false })

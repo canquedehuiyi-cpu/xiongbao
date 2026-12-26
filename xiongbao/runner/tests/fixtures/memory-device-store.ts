@@ -30,6 +30,7 @@ export function memoryDeviceStore() {
     id: device.id,
     tenantId: device.tenantId,
     deviceId: device.deviceId,
+    account: `${device.tenantId}/${device.pairedByUserId}`,
     credentialVersion: device.tokenHash,
   });
 
@@ -54,6 +55,10 @@ export function memoryDeviceStore() {
         lastSeenAt: null,
         pairedAt: new Date(),
         online: false,
+        // The first computer is the one employees use; a further one does not take its place.
+        inUse:
+          devices.get(`${tenantId}/${input.deviceId}`)?.inUse ??
+          ![...devices.values()].some((other) => other.tenantId === tenantId),
         pairedByUserId: minters.get(input.code) ?? null,
         // The read-only folders the machine offers (F1 stage 2); a fresh pairing offers none.
         roots: [],
@@ -62,10 +67,24 @@ export function memoryDeviceStore() {
         tokenHash: hash(token),
       };
       devices.set(`${tenantId}/${input.deviceId}`, device);
-      return { token, device };
+      return {
+        token,
+        device,
+        account: `${tenantId}/${device.pairedByUserId}`,
+      };
     },
     async list(tenantId) {
       return [...devices.values()].filter((d) => d.tenantId === tenantId);
+    },
+    async choose({ tenantId, deviceId }) {
+      for (const device of devices.values())
+        if (device.tenantId === tenantId)
+          device.inUse = device.deviceId === deviceId;
+    },
+    async sayOnCard() {},
+    async goesOn(tenantId, { deviceId, choose }) {
+      if (choose) await this.choose({ tenantId, deviceId });
+      return "yes";
     },
     async tenantForCode(code) {
       return codes.get(code) ?? null;

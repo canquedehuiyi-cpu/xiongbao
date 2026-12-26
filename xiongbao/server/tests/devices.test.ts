@@ -1,20 +1,33 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
+import { createBotLifecycleStore } from "../src/agents/lifecycle";
 import type { AppVariables } from "../src/auth/guards";
 import { createDatabase } from "../src/db/client";
 import {
+  agents,
   devicePairCodes,
   OFFLINE_AFTER_MS,
   registeredDevices,
+  tasks,
+  threadRuns,
+  threads,
   users,
 } from "../src/db/schema";
 import { createDeviceChannel } from "../src/devices/channel";
 import { createDeviceRoutes, createRunnerRoutes } from "../src/devices/routes";
-import { runnerMessage } from "../src/devices/socket";
-import { createDeviceStore } from "../src/devices/store";
+import { createPersonDeviceSelector } from "../src/devices/selection";
+import {
+  type RunnerSocketLike,
+  runnerMessage,
+  runnerOpen,
+} from "../src/devices/socket";
+import { accountName, createDeviceStore } from "../src/devices/store";
+import { createDelivery } from "../src/tasks/delivery";
 import { runAsTenant } from "../src/tenant/context";
+import { createLastTurnRoutes } from "../src/threads/last-turn";
+import { createUserPreferencesStore } from "../src/user-preferences";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -28,11 +41,13 @@ const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const suite = randomUUID().slice(0, 8);
 const tenant = `dev-${suite}`;
 const other = `dev-other-${suite}`;
+/** One more, for a computer that goes from one tenant to another. */
+const next = `dev-next-${suite}`;
 const store = createDeviceStore(database);
 /** The socket handler takes the dispatch channel; these frames only need one that is empty. */
 const channel = createDeviceChannel();
 beforeAll(async () => {
-  for (const id of [tenant, other])
+  for (const id of [tenant, other, next])
     await runAsTenant(id, () =>
       database
         .insert(users)
@@ -99,7 +114,15 @@ async function pair(deviceId: string, name = "Studio desktop") {
     runner,
     "POST",
     "/register",
-    { body: { code: minted.body.code, deviceId, name, platform: "win32" } },
+    {
+      body: {
+        code: minted.body.code,
+        deviceId,
+        name,
+        platform: "win32",
+        keepsAccountsApart: true,
+      },
+    },
   );
   expect(claimed.status).toBe(201);
   if (!claimed.body.token) throw new Error("The pairing returned no token.");
@@ -135,15 +158,26 @@ test("a spent, an unknown and an expired code are refused identically", async ()
       code: minted.body.code,
       deviceId: `${suite}-twice`,
       name: "Twice",
+      keepsAccountsApart: true,
     },
   });
   expect(first.status).toBe(201);
 
   const spent = await call<{ error?: string }>(runner, "POST", "/register", {
-    body: { code: minted.body.code, deviceId: `${suite}-twice`, name: "Twice" },
+    body: {
+      code: minted.body.code,
+      deviceId: `${suite}-twice`,
+      name: "Twice",
+      keepsAccountsApart: true,
+    },
   });
   const unknown = await call<{ error?: string }>(runner, "POST", "/register", {
-    body: { code: "ZZZZZZZZ", deviceId: `${suite}-ghost`, name: "Ghost" },
+    body: {
+      code: "ZZZZZZZZ",
+      deviceId: `${suite}-ghost`,
+      name: "Ghost",
+      keepsAccountsApart: true,
+    },
   });
 
   // Expired, minted directly because the live window is ten minutes and a test should not wait out.
@@ -156,7 +190,12 @@ test("a spent, an unknown and an expired code are refused identically", async ()
     }),
   );
   const stale = await call<{ error?: string }>(runner, "POST", "/register", {
-    body: { code: expired, deviceId: `${suite}-late`, name: "Late" },
+    body: {
+      code: expired,
+      deviceId: `${suite}-late`,
+      name: "Late",
+      keepsAccountsApart: true,
+    },
   });
 
   expect(spent.status).toBe(403);
@@ -258,6 +297,207 @@ test("re-pairing by another person moves the owner", async () => {
   const rows = listed.filter((row) => row.deviceId === deviceId);
   expect(rows.length).toBe(1);
   expect(rows[0]?.pairedByUserId).toBe("person-b");
+});
+
+test("what somebody else shared on a computer is not on it for the next person, not even before it reports", async () => {
+  const deviceId = `${suite}-handed-on`;
+  const pairedBy = async (person: string) => {
+    const { code } = await store.mintPairCode(tenant, person);
+    const paired = await store.redeemPairCode({
+      code,
+      deviceId,
+      name: "Shared box",
+      platform: null,
+    });
+    if (!paired) throw new Error("The computer was not paired.");
+    return paired;
+  };
+  const row = async () =>
+    (await store.list(tenant)).find((each) => each.deviceId === deviceId);
+  await pairedBy("person-a");
+  await store.heartbeat(
+    tenant,
+    deviceId,
+    [{ ref: "fld_AAAAAAAAAAAAAAAAAAAAAA", name: "A 的账本" }],
+    [{ ref: "app_AAAAAAAAAAAAAAAAAAAAAA", name: "A 的数据库" }],
+  );
+  expect((await row())?.roots).toHaveLength(1);
+
+  // Its own person pairs it again: nothing goes missing.
+  await pairedBy("person-a");
+  expect((await row())?.roots).toHaveLength(1);
+  expect((await row())?.apps).toHaveLength(1);
+
+  await pairedBy("person-b");
+  expect((await row())?.roots).toEqual([]);
+  expect((await row())?.apps).toEqual([]);
+});
+
+/** One pairing over the wire, by `person` of `tenantId`. `saying` is what the device app adds of itself. */
+async function register(
+  input: { tenantId: string; person: string; deviceId: string },
+  saying: Record<string, unknown> = { keepsAccountsApart: true },
+  spending?: string,
+) {
+  const code =
+    spending ?? (await store.mintPairCode(input.tenantId, input.person)).code;
+  const answer = await call<{
+    token?: string;
+    account?: string;
+    error?: string;
+    otherAccount?: boolean;
+  }>(runner, "POST", "/register", {
+    body: {
+      code,
+      deviceId: input.deviceId,
+      name: "Front desk",
+      platform: "win32",
+      ...saying,
+    },
+  });
+  return { code, ...answer };
+}
+
+test("a computer is told whose it is: the same for the same person, another for anybody else", async () => {
+  const deviceId = `${suite}-whose`;
+  const of = async (tenantId: string, person: string) => {
+    const paired = await register({ tenantId, person, deviceId });
+    expect(paired.status).toBe(201);
+    const owner = await store.deviceForToken(paired.body.token ?? "");
+    if (!owner) throw new Error("The token opens no socket.");
+    // The socket says the same, for a computer that was paired before the server said it at all.
+    const sent: string[] = [];
+    const socket: RunnerSocketLike = {
+      data: { runner: owner },
+      send: (value) => sent.push(value),
+    };
+    await runnerOpen(socket, store, createDeviceChannel());
+    expect(JSON.parse(sent[0] ?? "null")).toEqual({
+      type: "welcome",
+      account: paired.body.account,
+    });
+    return paired.body.account;
+  };
+  const a = await of(tenant, "person-a");
+  expect(a).toMatch(/^[\w-]{43}$/);
+  expect(await of(tenant, "person-b")).not.toBe(a);
+  expect(await of(next, "person-a")).not.toBe(a);
+  expect(await of(tenant, "person-a")).toBe(a);
+  // It names nobody.
+  expect(a).not.toContain("person-a");
+  // Two ids that read the same when put together are still two people.
+  expect(accountName("ab", "c", null)).not.toBe(accountName("a", "bc", null));
+});
+
+test("without a sign-in everybody has one id: another server at the same address is still another account", async () => {
+  const deviceId = `${suite}-single`;
+  const person = `${suite}-local`;
+  const made = async (createdAt: Date) => {
+    await runAsTenant("platform", async () => {
+      await database.delete(users).where(eq(users.id, person));
+      await database.insert(users).values({
+        id: person,
+        email: `${person}@example.test`,
+        name: "Local",
+        createdAt,
+      });
+    });
+    const paired = await register({ tenantId: tenant, person, deviceId });
+    expect(paired.status).toBe(201);
+    const { account, token = "" } = paired.body;
+    // Told the same when it is paired and whenever it connects.
+    expect((await store.deviceForToken(token))?.account).toBe(account ?? "");
+    return account;
+  };
+  const one = new Date("2026-03-01T08:00:00.123Z");
+  const first = await made(one);
+  expect(await made(new Date("2026-04-02T09:30:00.456Z"))).not.toBe(first);
+  // The first one's database, restored: the same account.
+  expect(await made(one)).toBe(first);
+  await runAsTenant("platform", () =>
+    database.delete(users).where(eq(users.id, person)),
+  );
+});
+
+test("a computer paired by nobody known is told nothing, so it shares nothing on a guess", async () => {
+  const deviceId = `${suite}-nobody`;
+  const { token } = await pair(deviceId);
+  await runAsTenant(tenant, () =>
+    database
+      .update(registeredDevices)
+      .set({ pairedByUserId: null })
+      .where(eq(registeredDevices.deviceId, deviceId)),
+  );
+  const owner = await store.deviceForToken(token);
+  if (!owner) throw new Error("The token opens no socket.");
+  expect(owner.account).toBeNull();
+  const sent: string[] = [];
+  await runnerOpen(
+    {
+      data: { runner: owner },
+      send: (value) => sent.push(value),
+    },
+    store,
+    createDeviceChannel(),
+  );
+  expect(JSON.parse(sent[0] ?? "null")).toEqual({ type: "welcome" });
+});
+
+test("a device app that would hand one account's folders to the next is told to update, whoever pairs it", async () => {
+  const first = {
+    tenantId: tenant,
+    person: "person-a",
+    deviceId: `${suite}-old-app`,
+  };
+  // From here it cannot be told whether the computer was ever another account's.
+  for (const saying of [{}, { keepsAccountsApart: "yes" }]) {
+    const refused = await register(first, saying);
+    expect(refused.status).toBe(409);
+    expect(refused.body.token).toBeUndefined();
+    expect(refused.body.error).toContain("请先更新设备端");
+    expect(
+      (await store.list(tenant)).some((row) => row.deviceId === first.deviceId),
+    ).toBeFalse();
+    // The code was not spent on the refusal: the updated app connects with the same one.
+    const updated = await register(first, undefined, refused.code);
+    expect(updated.status).toBe(201);
+    // One that is refused takes nothing from the one that is connected.
+    expect((await register(first, saying)).status).toBe(409);
+    expect(await store.deviceForToken(updated.body.token ?? "")).toMatchObject({
+      account: accountName(tenant, "person-a", null),
+    });
+    await runAsTenant(tenant, () =>
+      database
+        .delete(registeredDevices)
+        .where(eq(registeredDevices.deviceId, first.deviceId)),
+    );
+  }
+});
+
+test("a computer whose files are in use is connected again to their account, and to no other", async () => {
+  const deviceId = `${suite}-in-use`;
+  const mine = { tenantId: tenant, person: "person-a", deviceId };
+  const first = await register(mine);
+  const stuck = {
+    keepsAccountsApart: true,
+    openAccount: first.body.account,
+    onlyOpenAccount: true,
+  };
+  for (const other of [
+    { ...mine, person: "person-b" },
+    { ...mine, tenantId: next },
+  ]) {
+    const refused = await register(other, stuck);
+    expect(refused.status).toBe(409);
+    expect(refused.body.otherAccount).toBe(true);
+    expect(refused.body.token).toBeUndefined();
+    // Nothing changed for the account it is connected to, and the code is still good.
+    expect(await store.deviceForToken(first.body.token ?? "")).toMatchObject({
+      account: first.body.account,
+    });
+    expect(await store.tenantForCode(refused.code)).toBe(other.tenantId);
+  }
+  expect((await register(mine, stuck)).status).toBe(201);
 });
 
 test("re-pairing the same machine replaces its token rather than adding a device", async () => {
@@ -435,6 +675,7 @@ async function fakeSocket(tenantId: string, deviceId: string) {
           tenantId,
           deviceId,
           id: device.id,
+          account: null,
           credentialVersion: device.tokenHash,
         },
       },
@@ -470,6 +711,794 @@ test("a heartbeat over the socket marks the machine alive and is acknowledged", 
   expect(
     (await store.list(tenant)).find((row) => row.id === device.id)?.online,
   ).toBeTrue();
+});
+
+/** Somebody of their own with their computers, on a server where a person's coworkers share one. */
+async function person(name: string) {
+  const id = `dev-${name}-${suite}`;
+  await runAsTenant(id, () =>
+    database
+      .insert(users)
+      .values({ id, email: `${id}@example.test`, name: id }),
+  );
+  const routes = createDeviceRoutes(
+    store,
+    actor(id),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    true,
+  );
+  const list = async () =>
+    (
+      await call<{ devices: (DeviceRow & { inUse: boolean })[] }>(
+        routes,
+        "GET",
+        "/",
+      )
+    ).body.devices;
+  const row = async (device: string) => {
+    const found = (await list()).find((each) => each.name === device);
+    if (!found) throw new Error(`${device} is not on the list.`);
+    return found;
+  };
+  return {
+    id,
+    routes,
+    row,
+    pair: async (device: string) => {
+      const { code } = await store.mintPairCode(id, id);
+      const claimed = await store.redeemPairCode({
+        code,
+        deviceId: `${suite}-${name}-${device}`,
+        name: device,
+        platform: "win32",
+      });
+      return claimed?.device.inUse;
+    },
+    use: async (device: string, by = routes, body?: unknown) =>
+      call<{ error?: string; not?: "gone" | "theirs" }>(
+        by,
+        "POST",
+        `/${(await row(device)).id}/use`,
+        body === undefined ? {} : { body },
+      ),
+    remove: async (device: string) =>
+      call(routes, "DELETE", `/${(await row(device)).id}`),
+    away: async (device: string) =>
+      runAsTenant(id, () =>
+        database
+          .update(registeredDevices)
+          .set({ lastSeenAt: new Date(Date.now() - OFFLINE_AFTER_MS - 1_000) })
+          .where(eq(registeredDevices.deviceId, `${suite}-${name}-${device}`)),
+      ),
+    /** As a row written before the choice was kept. */
+    neverSaid: () =>
+      runAsTenant(id, () =>
+        database
+          .update(users)
+          .set({ preferences: sql`${users.preferences} - 'computer'` })
+          .where(eq(users.id, id)),
+      ),
+    /** The one that is used, or what a coworker is told. The page and the coworker never disagree. */
+    used: async () => {
+      const shown = (await list())
+        .filter((device) => device.inUse)
+        .map((device) => device.deviceId);
+      // A server that has just started: nothing but the database is asked.
+      const restarted = createDeviceStore(database);
+      const target = await createPersonDeviceSelector({
+        ownerOf: async () => id,
+        devicesOf: (tenantId) => restarted.list(tenantId),
+      })
+        .forBot("bot")
+        .catch((error: Error) => error.message);
+      if (typeof target === "string") {
+        expect(shown).toEqual([]);
+        return target;
+      }
+      expect(shown).toEqual([target.deviceId]);
+      return target.deviceId.replace(`${suite}-${name}-`, "");
+    },
+  };
+}
+
+test("the computer employees use is the one the person said, also away, also after a restart, and no other by itself", async () => {
+  const me = await person("chooser");
+  expect(await me.used()).toContain("还没有连接电脑");
+  expect(await me.pair("desk")).toBeTrue();
+  expect(await me.used()).toBe("desk");
+  // One more is there. It does not take the work, not even while the first one is off.
+  expect(await me.pair("laptop")).toBeFalse();
+  expect(await me.used()).toBe("desk");
+  await me.away("desk");
+  expect(await me.used()).toBe("desk");
+  expect((await me.use("laptop")).status).toBe(204);
+  expect(await me.used()).toBe("laptop");
+  // Paired again, for a lost credential say: that is no change of mind.
+  expect(await me.pair("desk")).toBeFalse();
+  expect(await me.used()).toBe("laptop");
+  // One that has gone since the page was drawn is refused by name, and nothing changes.
+  await me.away("desk");
+  const gone = await me.use("desk");
+  expect(gone.status).toBe(409);
+  expect(gone.body.error).toContain("「desk」刚刚断开了");
+  expect(await me.used()).toBe("laptop");
+});
+
+test("only the person says it: somebody else's session does not, nor learns that the computer exists", async () => {
+  const me = await person("mine");
+  await me.pair("desk");
+  await me.pair("laptop");
+  expect((await me.use("laptop", theirs)).status).toBe(404);
+  expect(await me.used()).toBe("desk");
+});
+
+test("removing the one in use leaves none: the work does not turn up on what is left", async () => {
+  const me = await person("remover");
+  await me.pair("desk");
+  await me.pair("laptop");
+  await me.remove("desk");
+  expect(await me.used()).toContain("还没有选员工用哪一台");
+  // Not on another new one either, until it is said.
+  expect(await me.pair("tablet")).toBeFalse();
+  expect(await me.used()).toContain("还没有选员工用哪一台");
+  expect((await me.use("tablet")).status).toBe(204);
+  expect(await me.used()).toBe("tablet");
+  // With nothing left there is nothing to mix up: the next one connected is the one.
+  for (const device of ["laptop", "tablet"]) await me.remove(device);
+  expect(await me.used()).toContain("还没有连接电脑");
+  expect(await me.pair("new")).toBeTrue();
+  expect(await me.used()).toBe("new");
+});
+
+test("computers from before this was kept: a single one is used, of several none is until the person says", async () => {
+  const me = await person("before");
+  await me.pair("desk");
+  await me.neverSaid();
+  expect(await me.used()).toBe("desk");
+  // From here on it is written down, so pairing one more moves nothing.
+  await me.pair("laptop");
+  expect(await me.used()).toBe("desk");
+  await me.neverSaid();
+  expect(await me.used()).toContain("还没有选员工用哪一台");
+  // Pairing one of them again, or a third, does not say it.
+  expect(await me.pair("desk")).toBeFalse();
+  expect(await me.pair("tablet")).toBeFalse();
+  expect(await me.used()).toContain("还没有选员工用哪一台");
+  await me.use("laptop");
+  expect(await me.used()).toBe("laptop");
+});
+
+test("several and none said, one is removed: the one that is left is not used until the person says", async () => {
+  const me = await person("leftover");
+  await me.pair("desk");
+  await me.pair("old");
+  await me.neverSaid();
+  await me.remove("desk");
+  expect(await me.used()).toContain("还没有选员工用哪一台");
+  // Nor is the one that was removed, once it is paired again: they never said it was the one.
+  expect(await me.pair("desk")).toBeFalse();
+  expect(await me.used()).toContain("还没有选员工用哪一台");
+  expect((await me.use("old")).status).toBe(204);
+  expect(await me.used()).toBe("old");
+  // All of them gone before it was ever said: the next one connected is the one, as for anybody.
+  const cleared = await person("leftover-cleared");
+  await cleared.pair("desk");
+  await cleared.pair("old");
+  await cleared.neverSaid();
+  await cleared.remove("desk");
+  await cleared.remove("old");
+  expect(await cleared.pair("new")).toBeTrue();
+  expect(await cleared.used()).toBe("new");
+  // With a single one nothing was ever open: it goes, and the next one connected is the one.
+  const single = await person("leftover-single");
+  await single.pair("desk");
+  await single.neverSaid();
+  await single.remove("desk");
+  expect(await single.pair("new")).toBeTrue();
+  expect(await single.used()).toBe("new");
+});
+
+/** A conversation of theirs, with the runs that have started in it: the last is the newest. */
+async function conversationOf(me: { id: string }, runs = 1, agentId = "bot") {
+  const threadId = randomUUID();
+  await runAsTenant(me.id, () =>
+    database.insert(threads).values({ id: threadId, agentId }),
+  );
+  const spoken = async () => {
+    const id = randomUUID();
+    await runAsTenant(me.id, () =>
+      database.insert(threadRuns).values({ id, threadId, agentId }),
+    );
+    return { threadId, runId: id };
+  };
+  let after = await spoken();
+  for (let run = 1; run < runs; run += 1) after = await spoken();
+  return { conversation: `chat-${threadId}`, after, spoken };
+}
+
+/** They pressed 「连接」 on this card; nothing goes on by itself without that. */
+const pressed = (me: { id: string }, card: string, conversation?: string) =>
+  store.sayOnCard(me.id, { card, conversation, said: "connect" });
+
+type Card = {
+  card: unknown;
+  conversation?: string;
+  byItself?: boolean;
+  press?: number;
+  after?: unknown;
+  again?: boolean;
+};
+
+test("one card in several windows goes on by itself once, also when they answer at the same moment", async () => {
+  const me = await person("windows");
+  await me.pair("desk");
+  await me.pair("laptop");
+  for (let round = 0; round < 5; round += 1) {
+    const { spoken: _, ...chat } = await conversationOf(me);
+    await pressed(me, `call-${round}`, chat.conversation);
+    const answers = await Promise.all(
+      ["desk", "laptop", "desk"].map((device) =>
+        me.use(device, me.routes, {
+          card: `call-${round}`,
+          ...chat,
+          byItself: true,
+        }),
+      ),
+    );
+    const first = answers.findIndex((each) => each.status === 204);
+    expect(answers.filter((each) => each.status === 204)).toHaveLength(1);
+    expect(answers.filter((each) => each.body?.not === "gone")).toHaveLength(2);
+    // The window that came second changed nothing about which computer is used.
+    expect(await me.used()).toBe(first === 1 ? "laptop" : "desk");
+  }
+});
+
+test("a card that went on already does not go on again: not after another card, not on a press that does not know", async () => {
+  const me = await person("again");
+  await me.pair("desk");
+  const chat = await conversationOf(me);
+  const other = await conversationOf(me);
+  const say = async (body: Card) => {
+    const answer = await me.use("desk", me.routes, body);
+    return answer.status === 204 ? "yes" : answer.body.not;
+  };
+  const first = { card: "a", conversation: chat.conversation };
+  await pressed(me, "a", chat.conversation);
+  await pressed(me, "b", other.conversation);
+  expect(await say({ ...first, byItself: true, after: chat.after })).toBe(
+    "yes",
+  );
+  expect(
+    await say({
+      card: "b",
+      conversation: other.conversation,
+      byItself: true,
+      after: other.after,
+    }),
+  ).toBe("yes");
+  // A window that slept through all that.
+  expect(await say({ ...first, byItself: true, after: chat.after })).toBe(
+    "gone",
+  );
+  expect(await say({ ...first, byItself: false })).toBe("gone");
+  // They were told, and say it once more.
+  expect(await say({ ...first, byItself: false, again: true })).toBe("yes");
+  // What they pressed was used up with it: by itself it says nothing a second time, whatever the page says.
+  const alone = { ...first, byItself: true, after: chat.after, again: true };
+  expect(await say(alone)).toBe("theirs");
+});
+
+test("a page asks whether the turn it watched is still the last one, before a card of any app speaks", async () => {
+  const me = await person("last-turn");
+  const chat = await conversationOf(me);
+  let taken: string | undefined;
+  const asks = async (
+    { threadId, runId }: { threadId: string; runId: string },
+    as = me.id,
+  ) => {
+    const answer = await call<{ last?: boolean }>(
+      createLastTurnRoutes(database, actor(as), () => taken),
+      "GET",
+      `/${encodeURIComponent(threadId)}/last-turn?runId=${encodeURIComponent(runId)}`,
+    );
+    return answer.status === 200 ? answer.body.last : answer.status;
+  };
+  expect(await asks(chat.after)).toBeTrue();
+  taken = chat.after.runId;
+  expect(await asks(chat.after)).toBeTrue();
+  // Taken in by this server and nothing written of it yet: a word typed in another window just now.
+  taken = randomUUID();
+  expect(await asks(chat.after)).toBeFalse();
+  taken = undefined;
+  const newer = await chat.spoken();
+  expect(await asks(chat.after)).toBeFalse();
+  expect(await asks(newer)).toBeTrue();
+  // Another person learns nothing of it, not even that there is such a conversation.
+  const stranger = await person("last-turn-other");
+  expect(await asks(newer, stranger.id)).toBeFalse();
+  expect(await asks({ ...newer, threadId: randomUUID() })).toBeFalse();
+  for (const runId of ["", "x".repeat(201), "a\u0000b"])
+    expect(await asks({ ...newer, runId })).toBe(400);
+});
+
+test("by itself: only after a press on this card, and the turn it was asked in still the last one", async () => {
+  const me = await person("watched");
+  await me.pair("desk");
+  await me.pair("laptop");
+  const theirs = async (body: Card) => {
+    const answer = await me.use("laptop", me.routes, {
+      byItself: true,
+      ...body,
+    });
+    expect(answer.status).toBe(200);
+    expect(answer.body).toEqual({ not: "theirs" });
+    // Refused is refused: the computer is not changed either.
+    expect(await me.used()).toBe("desk");
+  };
+  const { conversation, after, spoken } = await conversationOf(me, 2);
+  // Nobody pressed on this card: an old computer that comes online is not leave to go on.
+  await theirs({ card: "c", conversation, after });
+  await pressed(me, "d", conversation);
+  await theirs({ card: "c", conversation, after });
+  await pressed(me, "c", conversation);
+  await theirs({ card: "c", conversation });
+  await theirs({ card: "c", conversation, after: { threadId: 7 } });
+  await theirs({
+    card: "c",
+    conversation,
+    after: { ...after, runId: randomUUID() },
+  });
+  // They typed "go on" themselves in another window.
+  const newer = await spoken();
+  await theirs({ card: "c", conversation, after });
+  // No card at all, or one Postgres could not keep, is not leave to go on.
+  await theirs({ card: undefined, after: newer });
+  for (const card of ["", 7, "x".repeat(201), "a\u0000b", "\ud83d"])
+    await theirs({ card, conversation, after: newer });
+  // Another person's conversation says nothing about theirs.
+  const stranger = await conversationOf(await person("watched-other"));
+  await theirs({ card: "c", conversation, after: stranger.after });
+  expect(
+    (
+      await me.use("laptop", me.routes, {
+        card: "c",
+        conversation,
+        byItself: true,
+        after: newer,
+      })
+    ).status,
+  ).toBe(204);
+  expect(await me.used()).toBe("laptop");
+  // A press is their own word, and needs none of it.
+  expect(
+    (
+      await me.use("desk", me.routes, {
+        card: "d",
+        conversation,
+        byItself: false,
+      })
+    ).status,
+  ).toBe(204);
+  expect(await me.used()).toBe("desk");
+});
+
+test("after a press: not once the employee is paused, the task cancelled or handed over, in either answer", async () => {
+  const me = await person("called-off");
+  await me.pair("desk");
+  const bot = `called-off-${suite}`;
+  await runAsTenant(me.id, () =>
+    database
+      .insert(agents)
+      .values({ id: bot, name: "员工", type: "built_in", configuration: {} }),
+  );
+  const delivery = createDelivery(database);
+  const lifecycle = createBotLifecycleStore(database);
+  const by = `user:${me.id}` as const;
+  const cardIn = async (threadId: string) => {
+    const [row] = await runAsTenant(me.id, () =>
+      database
+        .insert(tasks)
+        .values({
+          tenantId: me.id,
+          title: "整理桌面上的发票",
+          source: "chat",
+          executorAgentId: bot,
+          tracked: true,
+          threadRef: threadId,
+        })
+        .returning({ id: tasks.id }),
+    );
+    if (!row) throw new Error("no card");
+    return row.id;
+  };
+  let cards = 0;
+  /** What a card about to go on is told, first by the conversation and then by the computer. */
+  const alone = async (chat: Awaited<ReturnType<typeof conversationOf>>) => {
+    const { body } = await call<{ last: boolean }>(
+      createLastTurnRoutes(database, actor(me.id)),
+      "GET",
+      `/${chat.after.threadId}/last-turn?runId=${chat.after.runId}`,
+    );
+    const card = `called-off-${cards++}`;
+    await pressed(me, card, chat.conversation);
+    const used = await me.use("desk", me.routes, {
+      card,
+      conversation: chat.conversation,
+      byItself: true,
+      after: chat.after,
+    });
+    expect(used.status === 204).toBe(body.last);
+    return body.last;
+  };
+  const taken = {
+    cancelled: async (threadId: string) =>
+      void (await delivery.cancelTask(me.id, await cardIn(threadId), by)),
+    reassigned: async (threadId: string) =>
+      void (await delivery.reassign(me.id, await cardIn(threadId), {
+        agentId: `${bot}-new`,
+        threadRef: randomUUID(),
+        actor: by,
+      })),
+  };
+  for (const takeBack of [taken.cancelled, taken.reassigned]) {
+    const chat = await conversationOf(me, 1, bot);
+    const beside = await conversationOf(me, 1, bot);
+    expect(await alone(chat)).toBeTrue();
+    await takeBack(chat.after.threadId);
+    expect(await alone(chat)).toBeFalse();
+    // Another conversation of the same employee is another matter.
+    expect(await alone(beside)).toBeTrue();
+    // They went on in it themselves since: that is what counts now.
+    await Bun.sleep(5);
+    expect(await alone({ ...chat, after: await chat.spoken() })).toBeTrue();
+  }
+  const chat = await conversationOf(me, 1, bot);
+  const other = await conversationOf(me);
+  await pressed(me, "before-pause", chat.conversation);
+  await runAsTenant(me.id, () => lifecycle.pause(me.id, bot));
+  expect(await alone(chat)).toBeFalse();
+  expect(await alone(other)).toBeTrue();
+  // Paused before that turn, too: what they type is answered, but nothing begins without them.
+  expect(await alone(await conversationOf(me, 1, bot))).toBeFalse();
+  // A press of their own is theirs to make.
+  expect(
+    (
+      await me.use("desk", me.routes, {
+        card: "called-off-press",
+        conversation: chat.conversation,
+        byItself: false,
+      })
+    ).status,
+  ).toBe(204);
+  await runAsTenant(me.id, () => lifecycle.resume(me.id, bot));
+  // Resumed, what was asked for or pressed before the pause stays with them. A new press is a new word.
+  const resumed = (card: string) =>
+    me.use("desk", me.routes, {
+      card,
+      conversation: chat.conversation,
+      byItself: true,
+      after: chat.after,
+    });
+  expect(await resumed("before-pause")).toMatchObject({
+    status: 200,
+    body: { not: "theirs" },
+  });
+  await pressed(me, "after-resume", chat.conversation);
+  expect((await resumed("after-resume")).status).toBe(204);
+  // The conversation is not told of the press, and answers from when the turn began.
+  const { body } = await call<{ last: boolean }>(
+    createLastTurnRoutes(database, actor(me.id)),
+    "GET",
+    `/${chat.after.threadId}/last-turn?runId=${chat.after.runId}`,
+  );
+  expect(body.last).toBeFalse();
+});
+
+test("after a press: another computer picked since is not changed back", async () => {
+  const me = await person("picked-since");
+  await me.pair("desk");
+  await me.pair("laptop");
+  const { conversation, after } = await conversationOf(me);
+  const alone = async (device: string, card: string) => {
+    const answer = await me.use(device, me.routes, {
+      card,
+      conversation,
+      byItself: true,
+      after,
+    });
+    return answer.status === 204 ? "yes" : answer.body.not;
+  };
+  await pressed(me, "a", conversation);
+  expect((await me.use("laptop")).status).toBe(204);
+  expect(await alone("desk", "a")).toBe("theirs");
+  expect(await me.used()).toBe("laptop");
+  expect(await alone("laptop", "a")).toBe("yes");
+  // The same by a press on another card; and a press on this one after it is the newer word.
+  await pressed(me, "b", conversation);
+  await pressed(me, "c", conversation);
+  expect((await me.use("desk", me.routes, { card: "d" })).status).toBe(204);
+  expect(await alone("laptop", "b")).toBe("theirs");
+  expect(await me.used()).toBe("desk");
+  await pressed(me, "c", conversation);
+  expect(await alone("laptop", "c")).toBe("yes");
+  expect(await me.used()).toBe("laptop");
+});
+
+test("「停止」 names the conversation, and is the person's own", async () => {
+  const me = await person("stopped");
+  const given: unknown[][] = [];
+  const routes = createLastTurnRoutes(
+    database,
+    actor(me.id),
+    undefined,
+    async (...of) => void given.push(of),
+  );
+  const { after } = await conversationOf(me);
+  expect(
+    (await call(routes, "POST", `/${after.threadId}/stopped`)).status,
+  ).toBe(204);
+  expect(given).toEqual([[me.id, { threadId: after.threadId, ago: 0 }]]);
+  // Sent once more it says how long ago, so that it takes back nothing asked for since.
+  expect(
+    (
+      await call(routes, "POST", `/${after.threadId}/stopped`, {
+        body: { ago: 10_000 },
+      })
+    ).status,
+  ).toBe(204);
+  expect(given.at(-1)).toEqual([
+    me.id,
+    { threadId: after.threadId, ago: 10_000 },
+  ]);
+  // However late it gets through it is as old as the page says, never younger. Older than a day: too late.
+  for (const ago of [50 * 60_000, 25 * 60 * 60_000, Number.MAX_VALUE])
+    expect(
+      (
+        await call(routes, "POST", `/${after.threadId}/stopped`, {
+          body: { ago },
+        })
+      ).status,
+    ).toBe(204);
+  expect(given.slice(2)).toEqual([
+    [me.id, { threadId: after.threadId, ago: 50 * 60_000 }],
+  ]);
+  expect(
+    (await call(routes, "POST", `/${"x".repeat(201)}/stopped`)).status,
+  ).toBe(400);
+  expect(given).toHaveLength(3);
+});
+
+test("「暂不」 in one window holds in the others, for the whole conversation, until they connect one there", async () => {
+  const me = await person("later");
+  await me.pair("desk");
+  const chat = await conversationOf(me);
+  const elsewhere = await conversationOf(me);
+  await pressed(me, "a", chat.conversation);
+  await pressed(me, "c", elsewhere.conversation);
+  await pressed(me, "z", elsewhere.conversation);
+  const tell = async (body: unknown, by = me.routes) =>
+    (await call(by, "POST", "/cards", { body })).status;
+  const alone = async (card: string, { conversation, after } = chat) => {
+    const answer = await me.use("desk", me.routes, {
+      card,
+      conversation,
+      byItself: true,
+      after,
+    });
+    return answer.status === 204 ? "yes" : answer.body.not;
+  };
+  expect(
+    await tell({ card: "a", conversation: chat.conversation, said: "later" }),
+  ).toBe(204);
+  expect(await alone("a")).toBe("theirs");
+  // The next card of the same conversation, too; another conversation is another matter.
+  expect(await alone("b")).toBe("theirs");
+  expect(await alone("c", elsewhere)).toBe("yes");
+  expect(
+    await tell({ card: "b", conversation: chat.conversation, said: "connect" }),
+  ).toBe(204);
+  expect(await alone("b")).toBe("yes");
+  // The one they said it on stays as they left it.
+  expect(await alone("a")).toBe("theirs");
+  // Somebody else's word is not theirs.
+  expect(
+    await tell(
+      { card: "z", conversation: elsewhere.conversation, said: "later" },
+      theirs,
+    ),
+  ).toBe(204);
+  expect(await alone("z", elsewhere)).toBe("yes");
+  for (const body of [
+    null,
+    {},
+    { card: "a" },
+    { card: "a", said: "gone" },
+    { card: "a\u0000", said: "later" },
+    { card: { a: 1 }, said: "later" },
+  ])
+    expect(await tell(body)).toBe(400);
+});
+
+test("「连接」 pressed in one window and again in another: only the one pressed last goes on by itself", async () => {
+  const me = await person("two-presses");
+  await me.pair("desk");
+  const { conversation, after } = await conversationOf(me);
+  const going = { card: "a", conversation, byItself: true, after };
+  const tell = async (press: unknown) => {
+    const body = { card: "a", conversation, said: "connect", press };
+    expect((await call(me.routes, "POST", "/cards", { body })).status).toBe(
+      204,
+    );
+  };
+  const alone = async (press?: number) =>
+    (await me.use("desk", me.routes, { ...going, press })).body?.not;
+  await tell(1);
+  // Going to connect another one there: the old computer waking up here is not what they wait for.
+  await tell(2);
+  expect(await alone(1)).toBe("theirs");
+  expect(await alone()).toBe("theirs");
+  expect(await alone(2)).toBeUndefined();
+  expect(await alone(2)).toBe("gone");
+});
+
+test("a turn just taken in from another window, with nothing written yet, is not broken off", async () => {
+  const me = await person("entering");
+  await me.pair("desk");
+  const { conversation, after } = await conversationOf(me);
+  for (const card of ["a", "b", "c"]) await pressed(me, card, conversation);
+  let last: string | undefined;
+  const routes = createDeviceRoutes(
+    store,
+    actor(me.id),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    true,
+    (threadId) => (threadId === after.threadId ? last : undefined),
+  );
+  const say = async (card: string, byItself: boolean) => {
+    const answer = await me.use("desk", routes, {
+      card,
+      conversation,
+      byItself,
+      ...(byItself ? { after } : {}),
+    });
+    return answer.status === 204 ? "yes" : answer.body.not;
+  };
+  last = randomUUID();
+  expect(await say("a", true)).toBe("theirs");
+  // A press is theirs to make whatever runs.
+  expect(await say("a", false)).toBe("yes");
+  // The turn the page watched is the last one here, or this server has not run the conversation.
+  last = after.runId;
+  expect(await say("b", true)).toBe("yes");
+  last = undefined;
+  expect(await say("c", true)).toBe("yes");
+});
+
+test("what was said on cards: one word to a card, the newest kept beside the other preferences, and not shown", async () => {
+  const me = await person("kept");
+  await me.pair("desk");
+  await me.pair("laptop");
+  expect((await me.use("laptop")).status).toBe(204);
+  const preferences = createUserPreferencesStore(database);
+  await runAsTenant(me.id, () =>
+    preferences.patch(me.id, { proactive: "off" }),
+  );
+  const cards = async () => {
+    const [row] = await runAsTenant(me.id, () =>
+      database
+        .select({ preferences: users.preferences })
+        .from(users)
+        .where(eq(users.id, me.id)),
+    );
+    const saved = row?.preferences as
+      | { computerCards?: { card: string }[] }
+      | undefined;
+    return saved?.computerCards ?? [];
+  };
+  for (let index = 0; index < 25; index += 1)
+    await store.sayOnCard(me.id, { card: `card-${index}`, said: "connect" });
+  expect((await cards()).map((each) => each.card)).toEqual(
+    Array.from({ length: 20 }, (_, index) => `card-${index + 5}`),
+  );
+  await store.sayOnCard(me.id, { card: "card-10", said: "later" });
+  expect((await cards()).filter((each) => each.card === "card-10")).toEqual([
+    { card: "card-10", said: "later", at: expect.any(String) },
+  ] as never);
+  // Several windows at once lose none of it.
+  await Promise.all(
+    Array.from({ length: 10 }, (_, index) =>
+      store.sayOnCard(me.id, { card: `at-once-${index}`, said: "connect" }),
+    ),
+  );
+  expect(
+    (await cards()).filter((each) => each.card.startsWith("at-once-")),
+  ).toHaveLength(10);
+  expect(await me.used()).toBe("laptop");
+  const read = await runAsTenant(me.id, () => preferences.read(me.id));
+  expect(read).toMatchObject({ proactive: "off" });
+  expect(read).not.toHaveProperty("computerCards");
+});
+
+test("「暂不」 is not forgotten for many other cards since, and is lifted by connecting in the same conversation", async () => {
+  const me = await person("no-kept");
+  await me.pair("desk");
+  const chat = await conversationOf(me);
+  const { conversation } = chat;
+  const alone = async (card: string) => {
+    const answer = await me.use("desk", me.routes, {
+      card,
+      conversation,
+      after: chat.after,
+      byItself: true,
+    });
+    return answer.status === 204 ? "yes" : answer.body.not;
+  };
+  const elsewhere = async () => {
+    for (let index = 0; index < 30; index += 1)
+      await store.sayOnCard(me.id, {
+        card: `other-${index}`,
+        conversation: `chat-${index}`,
+        said: "connect",
+      });
+  };
+  await store.sayOnCard(me.id, { card: "a", conversation, said: "later" });
+  await elsewhere();
+  expect(await alone("a")).toBe("theirs");
+  expect(await alone("b")).toBe("theirs");
+  await store.sayOnCard(me.id, { card: "b", conversation, said: "connect" });
+  await elsewhere();
+  // A press that many others came after is not kept, and takes a second one; the no does not come back.
+  expect(await alone("b")).toBe("theirs");
+  await store.sayOnCard(me.id, { card: "b", conversation, said: "connect" });
+  expect(await alone("b")).toBe("yes");
+  // The card they said the no on stays as it was left.
+  expect(await alone("a")).toBe("theirs");
+});
+
+test("two computers paired at the same moment: one of them is used, and both know which", async () => {
+  for (let round = 0; round < 5; round += 1) {
+    const me = await person(`twins-${round}`);
+    const said = await Promise.all([me.pair("desk"), me.pair("laptop")]);
+    expect(said.filter(Boolean)).toHaveLength(1);
+    expect(await me.used()).toBe(said[0] ? "desk" : "laptop");
+  }
+});
+
+test("the choice lives beside the preferences: neither overwrites the other, and settings do not answer it", async () => {
+  const me = await person("settings");
+  await me.pair("desk");
+  await me.pair("laptop");
+  const preferences = createUserPreferencesStore(database);
+  const save = (patch: Parameters<typeof preferences.patch>[1]) =>
+    runAsTenant(me.id, () => preferences.patch(me.id, patch));
+  await Promise.all([
+    me.use("laptop"),
+    save({ skin: "xiongbao" }),
+    save({ workHours: { start: "08:00" } }),
+  ]);
+  expect(await me.used()).toBe("laptop");
+  const read = await runAsTenant(me.id, () => preferences.read(me.id));
+  expect(read).toMatchObject({
+    skin: "xiongbao",
+    workHours: { start: "08:00" },
+  });
+  expect(read).not.toHaveProperty("computer");
+});
+
+test("where every task picks its own computer, the list names none", async () => {
+  const { body } = await call<{ devices: Record<string, unknown>[] }>(
+    mine,
+    "GET",
+    "/",
+  );
+  expect(body.devices.length).toBeGreaterThan(0);
+  expect(body.devices.some((device) => "inUse" in device)).toBeFalse();
 });
 
 test("an unknown frame is answered by name and rubbish is refused", async () => {

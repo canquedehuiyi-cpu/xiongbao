@@ -20,7 +20,11 @@
  */
 import { TURN_LIMITS } from "@xiongbao/toolkit/limits";
 import { consentDue } from "../legal/gate";
-import { assertPersonTenant, runAsTenant } from "../tenant/context";
+import {
+  assertPersonTenant,
+  runAsTenant,
+  runWaitingAsTenant,
+} from "../tenant/context";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import type { AutomationFiring, AutomationStore } from "./store";
 import type { AutomationTargetKind } from "./types";
@@ -360,6 +364,8 @@ export async function dispatchClaimedAutomations(
         continue;
       }
 
+      // Due before the person's access was gone is not made up, however late the item was written.
+      const waitingSince = scheduledFor ?? item.createdAt;
       // The executor skips it for somebody who has yet to agree to the terms. Recorded, so they can see
       // why, but not one of the runs the automation may have.
       const uncounted = await consentDue(tenant);
@@ -389,7 +395,7 @@ export async function dispatchClaimedAutomations(
       const execute = options.executors[firing.automation.target.kind];
       // Never throws: whatever happens is written on the firing row, in the owner's frame.
       const carryOut = () =>
-        runAsTenant(tenant, async () => {
+        runWaitingAsTenant(tenant, waitingSince, async () => {
           try {
             if (!execute) {
               await options.store.finishFiring(

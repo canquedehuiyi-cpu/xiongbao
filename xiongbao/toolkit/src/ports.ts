@@ -20,6 +20,8 @@ export type TurnAdmission = (input: {
   agentId: string;
   /** The conversation whose saved model the host should judge. Absent uses the default. */
   threadId?: string;
+  /** The turn's own run, where whoever starts it names one. */
+  runId?: string;
   signal?: AbortSignal;
 }) => Promise<AbortSignal>;
 
@@ -82,7 +84,8 @@ export type ModelObserver = (event: BaseEvent) => string | undefined;
  * Called once, after the lock is released, and only for a turn that answered. The server writes the
  * usage row that names the turn's model (so a board card started off a timer still names one) and
  * reads back the files the Bot handed over. Whatever it returns as `attachments` rides on the reply, and
- * so does `stopped`: its person stopped the turn before it had said everything.
+ * so do `stopped`: its person stopped the turn before it had said everything, and `inTime`: its person had
+ * access until it had.
  */
 export type TurnAnswered = (input: {
   ownerUserId: string;
@@ -98,7 +101,7 @@ export type TurnAnswered = (input: {
   observedModel?: string;
   /** The messages this turn added. */
   added: Message[];
-}) => Promise<{ attachments?: string[]; stopped?: true }>;
+}) => Promise<{ attachments?: string[]; stopped?: true; inTime?: true }>;
 
 /**
  * Runs a whole turn inside whatever per-turn context the host keeps — on the server, whether the turn's
@@ -107,16 +110,22 @@ export type TurnAnswered = (input: {
 export type TurnScope = <T>(
   /**
    * `runRef`: the key the caller's own card is filed under, when it is not the run id. `continuation`:
-   * the turn carries on one that stopped for a person, whose run id the snapshot names; the result says
-   * why when what it stopped for was not done (they declined it).
+   * the turn carries on one that stopped for a person, whose run id the snapshot names, with what started
+   * it; the result says so when what it stopped for was not done (`error`, when they declined it).
    */
   input: {
     cardOwnedByCaller?: boolean;
     runRef?: string;
     boardCard?: boolean;
     continuation?: {
-      snapshot: { runId: string; cardRef?: string };
-      result: { error?: string };
+      snapshot: {
+        runId: string;
+        /** The tool the turn stopped at. */
+        toolName: string;
+        cardRef?: string;
+        initiator?: AuditInitiator;
+      };
+      result: { content: string; error?: string };
     };
   },
   run: () => Promise<T>,

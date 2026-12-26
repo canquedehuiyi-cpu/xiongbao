@@ -3,12 +3,17 @@ import { randomUUID } from "node:crypto";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq } from "drizzle-orm";
 import {
+  configureBotLifecycle,
+  guardBotTurn,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
+import {
   type ApprovalContinuation,
   parseApprovalContinuation,
   withApprovalContext,
 } from "../src/approvals/types";
 import { PERSON_INITIATOR } from "../src/audit";
-import { personSeat } from "../src/computer/computer-key";
+import { type ComputerSeat, personSeat } from "../src/computer/computer-key";
 import {
   type ComputerGateway,
   HumanHasControlError,
@@ -31,11 +36,16 @@ import {
 } from "../src/db/schema";
 import { createLegalConsent } from "../src/legal/consent";
 import { configureConsentGate } from "../src/legal/gate";
-import { createWaitResumer } from "../src/passwords/resume";
+import {
+  createSignInResumer,
+  createWaitResumer,
+} from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createMemoryPasswordStore } from "../src/passwords/store";
 import type { SignInRequestRecord } from "../src/passwords/types";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { beginTurn, endTurn } from "../src/tasks/turn-cards";
+import { accessLost } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -85,12 +95,15 @@ type Handoff = {
   source: "model";
   createdAt: string;
   updatedAt: string;
+  finishedAt?: string;
+  leftOpen?: true;
   interruption?: string;
 };
 
 function fakeComputer() {
   const handoffs = new Map<string, Handoff>();
   let secret: string | undefined;
+  let secretExpired: true | undefined;
   let typed: string | undefined;
   let held = false;
   const snapshots: number[] = [];
@@ -103,6 +116,7 @@ function fakeComputer() {
     resumeSnapshotRequired: false,
     recoveryRequired: false,
     ...(secret ? { secretWanted: secret } : {}),
+    ...(secretExpired ? { secretExpired } : {}),
   });
   const gateway = {
     async seatFor(botId: string, personId: string) {
@@ -161,19 +175,35 @@ function fakeComputer() {
       if (request) request.status = "taken";
       held = true;
     },
-    handBack: (id: string) => {
+    handBack: (
+      id: string,
+      how: Pick<Handoff, "finishedAt" | "leftOpen"> = {},
+    ) => {
       const request = handoffs.get(id);
-      if (request) request.status = "completed";
+      if (request)
+        Object.assign(
+          request,
+          { status: "completed", finishedAt: HANDED_BACK_AT },
+          how,
+        );
       held = false;
     },
     cancel: (id: string) => {
       const request = handoffs.get(id);
-      if (request) request.status = "cancelled";
+      if (request) {
+        request.status = "cancelled";
+        request.finishedAt = HANDED_BACK_AT;
+      }
     },
     /** The person types the value into the box: the computer keeps it, and clears the request. */
     enter: (value: string) => {
       typed = value;
       secret = undefined;
+    },
+    /** Nobody types it: the computer lets the request go, and says so. */
+    expireSecret: () => {
+      secret = undefined;
+      secretExpired = true;
     },
     get typed() {
       return typed;
@@ -203,7 +233,9 @@ const snapshotFor = (
     initiator: { kind: "person" },
   });
 
-type Resumed = { wait: string; content: string };
+/** What the computer says of a request the person has dealt with. */
+const HANDED_BACK_AT = "2026-12-26T09:00:00.000Z";
+type Resumed = { wait: string; content: string; handedBackAt?: string };
 
 async function world(label: string, waits: { maxMs: number; pollMs: number }) {
   const tenant = await person(label);
@@ -273,8 +305,12 @@ async function world(label: string, waits: { maxMs: number; pollMs: number }) {
   const sweep = createComputerWaitSweep({
     store,
     gateway: computer.gateway as never,
-    resume: async (wait, content) => {
-      resumed.push({ wait: wait.id, content });
+    resume: async (wait, content, handedBackAt) => {
+      resumed.push({
+        wait: wait.id,
+        content,
+        ...(handedBackAt ? { handedBackAt } : {}),
+      });
     },
     log: () => undefined,
   });
@@ -380,6 +416,8 @@ describe("computer_request_help waits for the person", () => {
     const content = JSON.parse(w.resumed[0]?.content ?? "{}");
     expect(content.ok).toBe(true);
     expect(content.handoffStatus).toBe("completed");
+    // When they did, which the steps after it count from (`threads/called-off.ts`).
+    expect(w.resumed[0]?.handedBackAt).toBe(HANDED_BACK_AT);
     expect((await w.rows())[0]?.status).toBe("done");
     // Asked again: nothing more is carried on.
     await Promise.all(await w.sweep.tick());
@@ -417,6 +455,31 @@ describe("computer_request_help waits for the person", () => {
     }
   });
 
+  test("the wheel went back by itself when their screen closed: carried on, but they did not come back to it", async () => {
+    const w = await world("help-left", { maxMs: 100, pollMs: 10 });
+    await suspension(
+      w.call("computer_request_help", { reason: "Sign in" }, "h7"),
+    );
+    w.computer.handBack("req-h7", { leftOpen: true });
+    await Promise.all(await w.sweep.tick());
+    expect(w.resumed).toHaveLength(1);
+    expect(w.resumed[0]).not.toHaveProperty("handedBackAt");
+  });
+
+  test("a computer whose clock is ahead says they handed it back later: not after now", async () => {
+    const w = await world("help-ahead", { maxMs: 100, pollMs: 10 });
+    await suspension(
+      w.call("computer_request_help", { reason: "Sign in" }, "h8"),
+    );
+    const before = Date.now();
+    const finishedAt = new Date(before + 300_000).toISOString();
+    w.computer.handBack("req-h8", { finishedAt });
+    await Promise.all(await w.sweep.tick());
+    const at = Date.parse(w.resumed[0]?.handedBackAt ?? "");
+    expect(at).toBeGreaterThanOrEqual(before);
+    expect(at).toBeLessThanOrEqual(Date.now());
+  });
+
   test("cancelled after the wait ran out: the turn is carried on with the cancellation", async () => {
     const w = await world("help-late-cancel", { maxMs: 100, pollMs: 10 });
     await suspension(
@@ -429,6 +492,8 @@ describe("computer_request_help waits for the person", () => {
       ok: false,
       handoffStatus: "cancelled",
     });
+    // Nobody asked for the rest.
+    expect(w.resumed[0]).not.toHaveProperty("handedBackAt");
   });
 
   test("Stop ends the wait at once and withdraws a request nobody has taken", async () => {
@@ -559,6 +624,17 @@ describe("computer_request_secret waits for the person", () => {
     expect(JSON.parse(content).ok).toBe(true);
     expect(content).not.toContain(PASSWORD);
     expect((await w.rows())[0]?.status).toBe("done");
+  });
+
+  test("nobody ever enters it: the turn is carried on as not done, not as entered", async () => {
+    const w = await world("secret-gone", { maxMs: 120, pollMs: 10 });
+    await suspension(w.call("computer_request_secret", args, "s5"));
+    w.computer.expireSecret();
+    await Promise.all(await w.sweep.tick());
+    expect(JSON.parse(w.resumed[0]?.content ?? "{}")).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("nothing was entered"),
+    });
   });
 
   test("entered in the moment between the wait ending and being recorded: the call answers itself, nothing is carried on twice", async () => {
@@ -883,6 +959,56 @@ describe("the sweep", () => {
     expect(row?.attempts).toBe(0);
   });
 
+  test("a wait in hand while its person is let back in is not carried on: it is from before the disable", async () => {
+    configureBotLifecycle({
+      database,
+      accessRevokedOf: (userId, since) => accessLost(database, userId, since),
+    });
+    try {
+      const w = await world("sweep-restored", { maxMs: 100, pollMs: 10 });
+      await suspension(
+        w.call("computer_request_help", { reason: "Sign in" }, "w5"),
+      );
+      w.computer.handBack("req-w5");
+      const started: string[] = [];
+      let out = true;
+      const sweep = createComputerWaitSweep({
+        store: w.store,
+        gateway: {
+          ...w.computer.gateway,
+          control: async (seat: ComputerSeat, requestId?: string) => {
+            // One already in hand: nobody takes it up while its person is out.
+            if (out) {
+              await suspendTenant(database, w.tenant, { id: "admin" });
+              await restoreTenant(database, w.tenant);
+            }
+            out = false;
+            return w.computer.gateway.control(seat, requestId);
+          },
+        } as never,
+        // As every headless turn does before it starts (routines/run-turn.ts).
+        resume: async (wait) => {
+          await guardBotTurn({ ownerUserId: w.tenant, agentId: BOT });
+          started.push(wait.id);
+        },
+        log: () => undefined,
+      });
+      await Promise.all(await sweep.tick());
+      expect(started).toEqual([]);
+      expect((await w.rows())[0]?.status).toBe("done");
+
+      // What the person asks for after that is carried on as ever.
+      await suspension(
+        w.call("computer_request_help", { reason: "Again" }, "w6"),
+      );
+      w.computer.handBack("req-w6");
+      await Promise.all(await sweep.tick());
+      expect(started).toHaveLength(1);
+    } finally {
+      resetBotLifecycleForTests();
+    }
+  });
+
   test("a wait is only found in the frame of its own tenant", async () => {
     const mine = await world("sweep-frame-a", { maxMs: 100, pollMs: 10 });
     const other = await world("sweep-frame-b", { maxMs: 100, pollMs: 10 });
@@ -902,6 +1028,26 @@ describe("the sweep", () => {
     );
     expect(seen).toHaveLength(0);
   });
+});
+
+// `index.ts` cannot be imported without starting the server, so this one line of it is read as source.
+test("the server hands on when the person gave the browser back", async () => {
+  const source = await Bun.file(
+    new URL("../src/index.ts", import.meta.url),
+  ).text();
+  expect(source).toContain("resume: (wait, content, handedBackAt) =>");
+  expect(source).toContain("cameBackAt: handedBackAt");
+});
+
+test("the server tells a goal's run how it goes on, after a sign-in and after the browser", async () => {
+  const source = await Bun.file(
+    new URL("../src/index.ts", import.meta.url),
+  ).text();
+  expect(
+    source.match(
+      /resumeResponsibility: \(owner, runId, result, resumed\) =>\s+responsibilityStore\.resumeWaiting\(owner, runId, result, resumed\)/g,
+    ),
+  ).toHaveLength(2);
 });
 
 describe("the resume of a turn that waited", () => {
@@ -952,6 +1098,61 @@ describe("the resume of a turn that waited", () => {
       },
     ]);
   });
+
+  test("it goes on as the turn it was, with when its person came back to it, or still as that turn where they did not", async () => {
+    const initiators: unknown[] = [];
+    const { resume } = resumer({
+      continueTurn: async ({ snapshot: continued }) => {
+        initiators.push(continued.initiator);
+        return { replyText: "carried on" };
+      },
+    });
+    const earlier = {
+      ...snapshot,
+      initiator: { kind: "routine", id: "routine-1", resumed: { turn: "r-0" } },
+    } as unknown as Record<string, unknown>;
+    await runAsTenant(`nobody-${suite}`, async () => {
+      await resume({ ...answer("wait-back"), cameBackAt: HANDED_BACK_AT });
+      await resume(answer("wait-over"));
+      await resume({ ...answer("wait-over-again"), continuation: earlier });
+    });
+    expect(initiators).toEqual([
+      { kind: "person", resumed: { at: HANDED_BACK_AT } },
+      { kind: "person", resumed: { turn: snapshot.runId } },
+      { kind: "routine", id: "routine-1", resumed: { turn: "r-0" } },
+    ]);
+  });
+
+  test.each([
+    ["signed_in", { at: HANDED_BACK_AT }],
+    ["cancelled", { turn: snapshot.runId }],
+    ["expired", { turn: snapshot.runId }],
+  ] as const)(
+    "after 「请登录网站」 ended as %s, it goes on with when its person signed in, and only then",
+    async (status, resumed) => {
+      const initiators: unknown[] = [];
+      await runAsTenant(`nobody-${suite}`, () =>
+        createSignInResumer({
+          database,
+          resumeResponsibility: async () => undefined,
+          continueTurn: async ({ snapshot: continued }) => {
+            initiators.push(continued.initiator);
+            return { replyText: "carried on" };
+          },
+          recordReply: async () => undefined,
+        })({
+          id: randomUUID(),
+          ownerUserId: `nobody-${suite}`,
+          botId: BOT,
+          site: "https://example.com",
+          status,
+          resolvedAt: new Date(HANDED_BACK_AT),
+          continuation: snapshot,
+        } as unknown as SignInRequestRecord),
+      );
+      expect(initiators).toEqual([{ kind: "person", resumed }]);
+    },
+  );
 
   test("a turn that stops again, on another wait, has ended where it should and is not tried again", async () => {
     const { resume } = resumer({

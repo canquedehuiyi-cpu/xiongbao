@@ -13,6 +13,7 @@ import {
   TabEmpty,
   Tag,
 } from "@/components/resources/resource-kit";
+import { TranslateButton } from "@/components/translations/translate-button";
 import { buttonVariants } from "@/components/ui/button";
 import { marketQueryOptions } from "@/lib/market/queries";
 import { useZh } from "@/lib/translations/queries";
@@ -284,6 +285,12 @@ export function MarketScreen({
                 />
               ) : (
                 <>
+                  <TranslateButton
+                    also={paged.map((item) => item.title)}
+                    className="mb-[9px]"
+                    texts={paged.map((item) => item.summary)}
+                    what={`这一页${words.noun}的名字和简介`}
+                  />
                   <ul
                     aria-label={`${words.noun}列表`}
                     className="grid grid-cols-1 gap-[9px] @min-[400px]:grid-cols-2 @min-[600px]:grid-cols-3"

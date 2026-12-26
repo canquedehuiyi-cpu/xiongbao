@@ -193,6 +193,8 @@ export type TurnRunner = (input: {
    * is not a failure to try again -- they stopped it.
    */
   stopped?: true;
+  /** Its person's access was asked about as it said its last word, and was there: gone since, it is done. */
+  inTime?: true;
 }>;
 
 /** A display component the Bot drew in a turn and the server allowed, with the props it drew. */
@@ -726,21 +728,53 @@ export function settle(evidence: TurnEvidence): TurnOutcome {
  * turn completed, with an empty reply.
  */
 /**
- * Whether a turn that failed had asked for a tool first, keyed by the error it failed with.
+ * The tools a turn that failed had asked for first, keyed by the error it failed with.
  *
  * A failure before any tool was asked for did nothing anywhere, so its work can be done again from
- * the start; after one, doing it again may do that thing twice. Read with {@link askedForAToolBefore}.
+ * the start; after one, doing it again may do that thing twice. Read with {@link askedForAToolBefore}
+ * and {@link toolsAskedBefore}.
  */
-const toolsBeforeFailure = new WeakMap<object, boolean>();
+const toolsBeforeFailure = new WeakMap<object, readonly AskedTool[]>();
+
+/** A tool a turn asked for, and what it answered: no `result` for one that never did. */
+export type AskedTool = { name: string; result?: string };
+
+/** Which tools the turn that failed with `error` had asked for: none for an error no turn recorded. */
+export function toolsAskedBefore(error: unknown): readonly AskedTool[] {
+  return typeof error === "object" && error !== null
+    ? (toolsBeforeFailure.get(error) ?? [])
+    : [];
+}
+
+/** The tools asked for in these messages, in order. A result whose call is not among them has no name. */
+function toolsAskedIn(messages: readonly Message[]): AskedTool[] {
+  const asked = new Map<string, AskedTool>();
+  for (const message of messages) {
+    if (message.role === "assistant")
+      for (const call of message.toolCalls ?? [])
+        asked.set(call.id, { name: call.function.name });
+    if (message.role === "tool")
+      asked.set(message.toolCallId, {
+        name: asked.get(message.toolCallId)?.name ?? "",
+        result:
+          typeof message.content === "string"
+            ? message.content
+            : JSON.stringify(message.content),
+      });
+  }
+  return [...asked.values()];
+}
 
 /**
  * Whether the turn that failed with `error` had asked for a tool before it did: `undefined` for an
  * error no turn recorded, which a caller treats as "it may have".
  */
 export function askedForAToolBefore(error: unknown): boolean | undefined {
-  return typeof error === "object" && error !== null
-    ? toolsBeforeFailure.get(error)
-    : undefined;
+  const tools =
+    typeof error === "object" && error !== null
+      ? toolsBeforeFailure.get(error)
+      : undefined;
+  return tools && tools.length > 0;
 }
 
 export class EmptyTurnError extends Error {
@@ -843,8 +877,9 @@ export function createTurnRunner(options: {
   /**
    * Whether a tool result is the turn's hand-in (for the server, an accepted `deliver_task`). A turn
    * that made one and then said nothing completed with an empty reply: it answered by handing in,
-   * and the agent may well have been stopped right after on purpose. Absent, a turn that said
-   * nothing is always {@link EmptyTurnError}.
+   * and the agent may well have been stopped right after on purpose. Nor is one called off after it
+   * reported as cancelled: it answered, with what it had said by then. Absent, a turn that said nothing
+   * is always {@link EmptyTurnError}.
    */
   handedIn?: (toolName: string, result: string) => boolean;
   /**
@@ -907,7 +942,13 @@ export function createTurnRunner(options: {
     const { runRef, tenantId } = hostTurn;
     if (signal?.aborted) throw new Error("The headless turn was cancelled.");
     // A paused Bot or a refused capability throws here; a pause mid-turn aborts the returned signal.
-    signal = await admission({ ownerUserId, agentId, threadId, signal });
+    signal = await admission({
+      ownerUserId,
+      agentId,
+      threadId,
+      ...(suppliedRunId ? { runId: suppliedRunId } : {}),
+      signal,
+    });
     if (continuation && continuation.snapshot.threadId !== threadId)
       throw new Error(
         "The interrupted conversation does not match this thread.",
@@ -1154,6 +1195,9 @@ export function createTurnRunner(options: {
      */
     let stopPromise: Promise<boolean | undefined> | undefined;
     let cancelTurn: (() => void) | undefined;
+    const calledOffError = new Error("The headless turn was cancelled.");
+    /** The run has closed its stream, however it ended. */
+    let closed: Promise<unknown> | undefined;
 
     /** Stop this exact run, both ends: the agent's own abort and the runner's stop flag. */
     const stopTurn = () => {
@@ -1191,7 +1235,7 @@ export function createTurnRunner(options: {
       const cancelled = new Promise<never>((_resolve, reject) => {
         cancelTurn = () => {
           stopTurn();
-          reject(new Error("The headless turn was cancelled."));
+          reject(calledOffError);
         };
         signal?.addEventListener("abort", cancelTurn, { once: true });
         if (signal?.aborted) cancelTurn();
@@ -1294,9 +1338,32 @@ export function createTurnRunner(options: {
         stopAfter(turnTimeoutMs);
       });
 
+      closed = completed.catch(() => undefined);
       await Promise.race([completed, timeout, cancelled]);
     } catch (error) {
       failed = { error };
+      /*
+       * Called off with its hand-in accepted: what it was asked for is done, and only a closing word is
+       * missing. Reported as cancelled, it would be done a second time. The host says in `answered` whether
+       * that stands, once the run has closed.
+       */
+      if (
+        error === calledOffError &&
+        handedInDuring(agent.messages, handedIn)
+      ) {
+        let late: ReturnType<typeof setTimeout> | undefined;
+        failed = await Promise.race([
+          closed?.then(() => undefined),
+          new Promise<{ error: unknown }>((resolve) => {
+            late = setTimeout(
+              () => resolve({ error }),
+              // What it left on the computer is listed after the stop, as in `giveUp`.
+              abortGraceMs + (observeTurn ? observeGraceMs : 0),
+            );
+          }),
+        ]);
+        clearTimeout(late);
+      }
     } finally {
       /*
        * THE SINGLE MOST IMPORTANT LINES IN THIS FILE, on every exit path — success, a thrown run, the
@@ -1331,27 +1398,29 @@ export function createTurnRunner(options: {
       componentNames: components?.names ?? new Set(),
       ...(handedIn ? { handedIn, conversation: [...agent.messages] } : {}),
     });
-    if (
-      outcome.kind === "failed" &&
-      typeof outcome.error === "object" &&
-      outcome.error !== null
-    )
-      toolsBeforeFailure.set(
-        outcome.error,
-        added.some(
-          (message) =>
-            message.role === "tool" ||
-            (message.role === "assistant" &&
-              (message.toolCalls?.length ?? 0) > 0),
-        ),
-      );
-    const reply = await conclude(outcome, stopPromise, turnTimeoutMs);
+    const asked = toolsAskedIn(added);
+    const reply = await conclude(outcome, stopPromise, turnTimeoutMs).catch(
+      (error: unknown) => {
+        // One that ended without a word or ran out of time is only recorded for having asked.
+        if (
+          typeof error === "object" &&
+          error !== null &&
+          (asked.length > 0 || outcome.kind === "failed")
+        )
+          toolsBeforeFailure.set(error, asked);
+        throw error;
+      },
+    );
     /*
      * Only here, once the turn has answered: a refused, failed or waiting turn did not finish on any
      * model and handed nothing over, so the host hears of none of them.
      */
     if (!answered) return reply;
-    const { attachments, stopped: short } = await answered({
+    const {
+      attachments,
+      stopped: short,
+      inTime,
+    } = await answered({
       ownerUserId,
       agentId,
       threadId,
@@ -1365,6 +1434,7 @@ export function createTurnRunner(options: {
       ...reply,
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
       ...(short ? { stopped: true as const } : {}),
+      ...(inTime ? { inTime } : {}),
     };
   };
 

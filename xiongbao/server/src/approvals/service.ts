@@ -93,6 +93,9 @@ export {
 /** Why a change in a check-in task waits for the person, on its card where they decide it. */
 export const TASK_ASKS =
   "Tasks started from a check-in ask before every change.";
+/** What a step is refused with when the person's account is disabled, or was since the step's work began. */
+export const ACCESS_WAS_GONE =
+  "账号停用了，或者在这件活开始以后停用过，这一步没有执行。还需要的话，请重新交代。";
 
 /** Snapshot ids and element refs change on every page read; the action they point at does not. */
 const VOLATILE = new Set(["snapshotId", "ref", "toolCallId", "signal"]);
@@ -288,11 +291,13 @@ export type ApprovalResumeDependencies = {
    * Asked before anything else, so a refused action is never carried out, and final: the Bot cannot
    * answer the result either, so the request ends with the refusal saved and no continuation.
    * Asked again once the action has run, so it is told what became of the action: whoever reads the
-   * refusal must not be sent to do a second time what was done.
+   * refusal must not be sent to do a second time what was done. `decidedAt` is when the person decided:
+   * what they took back since then is refused as well.
    */
   refusal?(
     action: ApprovalAction,
     became: ActionBecame,
+    decidedAt: Date | null,
   ): Promise<string | null>;
   /** Resolve the target again and recheck current policy/grants; never trust approval as authority. */
   validate(action: ApprovalAction): Promise<ApprovalAction>;
@@ -370,7 +375,10 @@ export function createApprovalService(
       approvalId: string,
       decision: ApprovalDecision,
     ) => Promise<void>;
-    /** Whether this person's access was taken away (`tenant/access.ts`): then they decide nothing. */
+    /**
+     * Whether this person's access is gone, or was since the work running here began (`accessLost`,
+     * tenant/access.ts): then they decide nothing, and no rule of theirs lets that work do anything.
+     */
     accessRevokedOf?: (userId: string) => Promise<boolean>;
   } = {},
 ) {
@@ -415,6 +423,7 @@ export function createApprovalService(
       ? await dependencies.refusal(
           request.action,
           actionBecame({ ...request, result }),
+          request.decidedAt,
         )
       : null;
     const continuation = request.action.continuation;
@@ -678,6 +687,10 @@ export function createApprovalService(
         )
           return;
       }
+      // Before any rule: 「总是允许」 is for what they ask for from now on, not for a turn left over
+      // from before their account was disabled.
+      if (await options.accessRevokedOf?.(candidate.actorId))
+        throw new ApprovalRefusedError(ACCESS_WAS_GONE);
       /*
        * The person's own earlier answer in this conversation comes first, before any policy that
        * might now allow the action: a declined action and its equivalents are not tried again until
@@ -870,6 +883,7 @@ export function createApprovalService(
     async wouldAllow(candidate: ApprovalCandidate): Promise<boolean> {
       if (validationProbe.getStore() || executionAuthority.getStore())
         return false;
+      if (await options.accessRevokedOf?.(candidate.actorId)) return false;
       const policy = store.policy;
       const continuation = candidate.continuation ?? currentApprovalContext();
       const inTask =
@@ -925,7 +939,7 @@ export function createApprovalService(
           "Choose allow once, allow for this conversation, always allow, deny, or done.",
         );
       // A page cannot be opened after a ban, but a chat app still brings the answer here (spec J5).
-      // The request stays as it was, for them to decide when they are let back in.
+      // The request stays as it was, and is void once they are let back in (`tenant/void-waiting.ts`).
       if (await options.accessRevokedOf?.(ownerUserId))
         throw new ApprovalRefusedError(
           "这个账号的访问权限已被收回，不能处理审批。",
@@ -974,9 +988,12 @@ export function createApprovalService(
      * the gate settles it, with nothing opened (the permission bridge of external employees asks
      * through its own approvals). Undefined where there is no policy store.
      */
-    policyOutcome: (
+    policyOutcome: async (
       candidate: ApprovalCandidate,
-    ): Promise<ApprovalPolicyOutcome | undefined> => evaluate(candidate),
+    ): Promise<ApprovalPolicyOutcome | undefined> =>
+      (await options.accessRevokedOf?.(candidate.actorId))
+        ? { behaviour: "deny", source: "safety", reason: ACCESS_WAS_GONE }
+        : evaluate(candidate),
     revoke: (ownerUserId: string, id: string) => store.revoke(ownerUserId, id),
     /** Turn off one "Allow for this conversation": the next such call in it asks again. */
     async revokeConversationGrant(ownerUserId: string, id: string) {
@@ -1417,7 +1434,11 @@ export function createApprovalService(
       let result = request.result;
       const refused =
         (!result || databaseSettled) && dependencies.refusal
-          ? await dependencies.refusal(request.action, actionBecame(request))
+          ? await dependencies.refusal(
+              request.action,
+              actionBecame(request),
+              request.decidedAt,
+            )
           : null;
       if (refused && databaseSettled) {
         /*

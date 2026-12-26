@@ -260,6 +260,10 @@ SELECT rolname, rolsuper, rolbypassrls FROM pg_roles
 
 发布镜像在构建期内置 `examples/xiongbao` 品牌包。SPA 首屏标题与主 JS 品牌在构建期注入，
 只设置运行期 TENANT_PACKAGE_DIR 不会重写 bundle；换品牌包需要按附录从源码构建。
+成员在「电脑与设备」里连接另一台电脑时，要先装设备端。设 `XIONGBAO_DEVICE_DOWNLOAD_URL=https://…`（安装包的下载页或文件），
+那一步就会出现下载入口；不设，页面写的是找管理员要安装包。这个地址不登录也能读到，不要在里面带口令。
+从 v0.2.28 或更早的版本升级服务器以前，先把这个地址换成新的安装包：升级以后，`device-v0.2.28-rc.1` 和更早的设备端已经连着的照旧能用，但不能再新连接或重新连接电脑。
+
 推广条默认关闭（只有 `XIONGBAO_SELF_HOST_BANNER=true` 且租户包配了 `support_url` 才显示），这里保留 `=false` 只是显式声明。
 
 模型可在产品模型库接入并绑定到员工；部署默认的 OpenAI 兼容接口配置为：
@@ -694,6 +698,9 @@ Compose 把 `.env.delivery` 中的 `XIONGBAO_IMAGE` 改为同样的 digest 引�
   **不要撤销迁移**：撤销会连同数据删掉新表和新列；源码里的 `scripts/rollback-after-baseline.ts` 更是撤掉 v0.2.17 以来的全部迁移，只用于回到 v0.2.16。
 - **其余的**：按上面「恢复」用升级前的备份恢复，再用上一个版本的镜像启动。备份之后产生的数据会丢。
 
+从把一台电脑上的各账号分开的版本退回更早的服务器时，已经连着的电脑照旧能用。更早的服务器不说电脑是谁的，所以退回期间不要重新连接电脑：
+每重新连接一次，文件夹、本机应用、工作文件和浏览器登录都从空的开始，原来的只是收起来，没有删除。升级时先更新设备端，再更新服务器。
+
 退回 v0.2.28 或更早的版本，停用、移除和注销了的人，他们员工的心跳、主动巡检、自己安排的跟进和「从对话中学习」会重新跑起来，会花模型的钱：旧版只在登录时看停用名单。
 停掉新版以后、启动旧版以前，执行下面这一段。恢复了账号的人，心跳、巡检和从对话中学习要自己重新打开。旧版也没有「先同意协议」这一步，没同意的人的任务照常跑。
 
@@ -797,13 +804,13 @@ docker exec -it xiongbao-local sh -c \
 
 外接库用第 4 节 `.env.migration` 里的 owner 串连接。
 
-**第一步：停用 0207 的停用触发器。** 这一步单独做，与第二步的数据回滚无关，换回旧镜像时就做。下面这段先自动核对这张表上除了作废离任管理员邀请的那个（迁移 0019 建的，留着），只有 0207 建的一个触发器，多出别的就报错停下，不会停用任何东西；核对通过才停用：
+**第一步：停用 0207 的停用触发器。** 这一步单独做，与第二步的数据回滚无关，换回旧镜像时就做。下面这段先自动核对：除了作废离任管理员邀请的（迁移 0019 建的）和作废离任管理员核实结论的（迁移 0021 建的）那两个，这张表上只有 0207 建的一个触发器，多出别的就报错停下，不会停用任何东西；核对通过才停用。那两个留着，旧代码运行期间照样有用：
 
 ```sql
 DO $$
 DECLARE
   hand_over text[] := ARRAY(SELECT tgname::text FROM pg_trigger WHERE tgrelid = 'public.revoked_access'::regclass
-    AND NOT tgisinternal AND tgname <> 'xiongbao_invitations_leave_with_inviter');
+    AND NOT tgisinternal AND tgname NOT IN ('xiongbao_invitations_leave_with_inviter', 'xiongbao_directory_answers_leave'));
 BEGIN
   IF cardinality(hand_over) <> 1 THEN
     RAISE EXCEPTION 'public.revoked_access 上要停用的触发器不是恰好一个，先查清楚再停用';

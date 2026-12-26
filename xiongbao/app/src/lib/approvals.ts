@@ -5,6 +5,7 @@ import {
 } from "@tanstack/react-query";
 import { offersStandingRule as offersStandingRuleFor } from "@xiongbao/shared/standing-rule";
 import { TURN_TIME_LIMIT_MINUTES } from "@xiongbao/shared/turn-notices";
+import { isVoided } from "@xiongbao/shared/voided-work";
 import { botLifecycleKeys } from "@/lib/bot-lifecycle/queries";
 import { client } from "@/lib/client";
 import {
@@ -117,6 +118,8 @@ export type ApprovalInboxData = {
     decision?: ApprovalDecision | null;
     /** 本人在哪里决定的（网页 / 微信 / Slack / Teams）；还在等、规则放行、旧数据为 null。 */
     decidedVia?: ApprovalVia | null;
+    /** 办完以后的结果；还没办的为 null。作废的认 `isVoided`（`shared/voided-work.ts`）。 */
+    result?: { error?: string } | null;
     action: {
       botId: string;
       toolRef: string;
@@ -224,9 +227,13 @@ export function systemApprovalHolding(
  * 返回 null，各处保持原来的文案，不为它们硬加「在 网页」。渠道的中文名在 shared/approval-via.ts。
  */
 export function decidedElsewhereWords(
-  request: Pick<ApprovalRequestData, "status" | "decision" | "decidedVia">,
+  request: Pick<
+    ApprovalRequestData,
+    "status" | "decision" | "decidedVia" | "result"
+  >,
   who: string,
 ): string | null {
+  if (isVoided(request)) return null;
   const via = request.decidedVia;
   if (!via || via === "web" || request.status === "pending") return null;
   const verb =

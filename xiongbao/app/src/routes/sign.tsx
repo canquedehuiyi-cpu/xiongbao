@@ -787,6 +787,7 @@ function SignScreen() {
             !invitation &&
             options.emailPassword &&
             !options.ssoRequired &&
+            !invitation &&
             !accountOnly ? (
               <p className="mt-2 text-center text-muted-foreground text-xs">
                 以前用邮箱注册过？先用邮箱登录，再到「设置」里绑定。

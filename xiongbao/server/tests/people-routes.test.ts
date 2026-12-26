@@ -51,12 +51,14 @@ function appWith(
     },
     revoke: async (userId, by) => {
       calls.push(`revoke:${userId}:${by}`);
+      return true;
     },
     retireOwned: async (userId, by) => {
       calls.push(`retireOwned:${userId}:${by}`);
     },
     restore: async (userId) => {
       calls.push(`restore:${userId}`);
+      return { lifted: true, heldBy: null };
     },
     isRevoked: async () => false,
   };

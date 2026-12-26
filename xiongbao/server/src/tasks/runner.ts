@@ -2,12 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
+import { workVoided } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { ChannelStore } from "../channels/routes";
 import type { Database } from "../db/client";
 import { proactiveSuggestions } from "../db/schema";
 import type { TaskService } from "../proactive/contracts";
 import { runAsClaimedTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
+import { untilRecorded } from "../threads/stopped-runs";
 import type { WorkQueue } from "../work/queue";
 import { PROACTIVE_TASK_KIND, STOPPED_BY_PERSON, TASK_RUNS } from "./state";
 import { itemAsk, TaskRefusedError, type TaskStore, whyOf } from "./store";
@@ -285,7 +288,9 @@ export function createTaskRunner(deps: {
    * runs in the tenant stamped on the row, which the payload's owner may only confirm; a row stamped
    * as nobody's, or naming somebody else, is ended and never run.
    */
-  async function drainTask(): Promise<boolean> {
+  const drainTask = (): Promise<boolean> => untilRecorded(drainOne);
+
+  async function drainOne(): Promise<boolean> {
     const owner = `${deps.owner}:${randomUUID()}`;
     const [item] = await deps.queue.claim({
       kind: PROACTIVE_TASK_KIND,
@@ -312,14 +317,37 @@ export function createTaskRunner(deps: {
       const claimed = await runAsClaimedTenant(
         item,
         item.payload.ownerUserId,
-        (tenantId) =>
-          runTurn(
-            item.payload,
-            controller.signal,
-            item.attempts,
-            item.key,
-            tenantId,
-          ),
+        async (tenantId): Promise<{ stopped?: true }> => {
+          /*
+           * Its person's account was disabled while this waited, or under it. Asked before the task is
+           * looked for: somebody who is out has no conversation, and it would read as gone. Left as the
+           * restore leaves one (`tenant/void-waiting.ts`): out of tries, for the person to ask again.
+           */
+          const isVoid = async () =>
+            (await workVoided(tenantId)) &&
+            deps.queue.release({
+              ...held,
+              delayMs: 0,
+              reason: VOIDED_REASON,
+              spent: TASK_RUNS,
+            });
+          const nothing: { stopped?: true } = {};
+          if (await isVoid()) return nothing;
+          try {
+            const outcome = await runTurn(
+              item.payload,
+              controller.signal,
+              item.attempts,
+              item.key,
+              tenantId,
+            );
+            // Cut off by the disable, it was not the person who stopped it.
+            return outcome.stopped && (await isVoid()) ? nothing : outcome;
+          } catch (error) {
+            if (!(await isVoid())) throw error;
+            return nothing;
+          }
+        },
       );
       await deps.queue.finish({
         ...held,

@@ -1,17 +1,22 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
   type DeviceApp,
   type DeviceRoot,
   devicePairCodes,
+  intelligenceChannelMappings,
   OFFLINE_AFTER_MS,
   registeredDevices,
+  threads,
   users,
 } from "../db/schema";
 import type { QuotaService } from "../quota/limits";
-import { isAccessRevoked } from "../tenant/access";
+import { accessNotRevoked, isAccessRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
+import { stillStands, type WatchedTurn } from "../threads/last-turn";
+import type { DispatchTarget } from "./channel";
+import { dropWaiting, giveUpWaiting } from "./queue";
 
 /**
  * Devices and the pairing that admits one (ticket 016).
@@ -36,8 +41,10 @@ export type DeviceRecord = {
   platform: string | null;
   lastSeenAt: Date | null;
   online: boolean;
-  /** When this machine was last paired: what orders a person's machines (`devices/selection.ts`). */
+  /** When this machine was last paired: how the page tells the one paired just now. */
   pairedAt: Date;
+  /** The one the person's coworkers use where there is one per person ({@link computerInUse}). */
+  inUse: boolean;
   /** Who minted the pair code that admitted this machine; null for a machine paired before this was recorded. */
   pairedByUserId: string | null;
   /** The read-only folders the machine offers (story F1, stage 2): a reference and a name, no path. */
@@ -175,9 +182,21 @@ export type DeviceStore = {
       deviceId: string;
       name: string;
       platform: string | null;
+      /**
+       * Whose things lie open on the computer, as {@link accountName} names it: null when they are
+       * nobody's or an account's on another server, undefined when it did not say.
+       */
+      openAccount?: string | null | undefined;
+      /** Those things are in use there and cannot be put away: {@link AnotherAccount} for anybody else. */
+      onlyOpenAccount?: boolean;
     },
     quota?: QuotaService,
-  ) => Promise<{ token: string; device: DeviceRecord } | null>;
+  ) => Promise<{
+    token: string;
+    device: DeviceRecord;
+    /** {@link accountName} of whoever the computer belongs to now. */
+    account: string | null;
+  } | null>;
   list: (tenantId: string) => Promise<DeviceRecord[]>;
   /**
    * Whose machine a live code would admit, without spending it.
@@ -222,8 +241,184 @@ export type DeviceStore = {
     ref: string,
     trusted: boolean,
   ) => Promise<AppTrustResult>;
+  /** The person says which of their machines their coworkers use, from here on and on every server. */
+  choose: (target: { tenantId: string; deviceId: string }) => Promise<void>;
+  /**
+   * What the person pressed on a card in a conversation that asks for a computer: not now, or connect
+   * one. Kept here for their other windows, since a browser and the desktop client share nothing: where
+   * they said no, or chose another computer, in one of them, no other goes on by itself. `press` tells
+   * one 「connect」 from the next.
+   */
+  sayOnCard: (
+    tenantId: string,
+    said: OnCard & { said: "later" | "connect"; press?: number | undefined },
+  ) => Promise<void>;
+  /**
+   * A card goes on with its task on this computer, which is the one their coworkers use from then on
+   * (`choose`, where a person has one for all). `yes`, or why not: it has already, in another window
+   * perhaps (`gone`); or it would go on by itself, a while after they pressed 「连接」 on it, and that is
+   * no longer what they last said (`theirs`): nothing was pressed on it, they said not now, they pressed
+   * 「连接」 again elsewhere (`press` is another one), they picked another computer meanwhile, or the turn
+   * it was asked in (`after`) is not where things stand any more.
+   */
+  goesOn: (
+    tenantId: string,
+    going: OnCard & {
+      deviceId: string;
+      choose: boolean;
+      byItself: boolean;
+      press?: number | undefined;
+      after?: WatchedTurn | undefined;
+      again?: boolean;
+    },
+  ) => Promise<"yes" | "gone" | "theirs">;
   remove: (tenantId: string, id: string) => Promise<boolean>;
 };
+
+/**
+ * Which of a person's machines their coworkers use: the one they said, whether it is there or not.
+ *
+ * Somebody with a single machine never has to say it. In every other case nothing is assumed, and the
+ * answer is none until they say: several and none of them said (paired before this was kept), or the
+ * one they said is no longer theirs. Its work does not go to another by itself.
+ */
+export function computerInUse<Machine extends { deviceId: string }>(
+  machines: readonly Machine[],
+  chosen: string | null | undefined,
+): Machine | undefined {
+  if (chosen) return machines.find((each) => each.deviceId === chosen);
+  return machines.length === 1 ? machines[0] : undefined;
+}
+
+/** The code is not the account's whose things are in use on the computer. It is not spent. */
+export class AnotherAccount extends Error {}
+
+/** What the person said, read from the row that keeps their preferences. */
+const CHOSEN = sql<string | null>`${users.preferences} ->> 'computer'`;
+/** Kept where they have to say which one first. No runner's id: those are random and longer. */
+const NONE_SAID = "none";
+/** Merged in Postgres, so a preference saved at the same moment is not lost. */
+const choosing = (deviceId: string) => ({
+  preferences: sql`${users.preferences} || ${{ computer: deviceId }}::jsonb`,
+  updatedAt: new Date(),
+});
+
+/** The preferences row's note of what was said on cards that ask for a computer, the oldest first. */
+const CARDS = sql<unknown>`${users.preferences} -> 'computerCards'`;
+/** Enough for the conversations a person has open at once; an older card is nobody's to go on with. */
+const CARDS_KEPT = 20;
+/** A no is kept longer: its conversation may be opened again after many others. */
+const NOES_KEPT = 100;
+
+type OnCard = { card: string; conversation?: string | undefined };
+type Kept = OnCard & {
+  said: "later" | "connect" | "gone";
+  press?: number | undefined;
+  /** When it was said, as Postgres writes it. */
+  at?: string;
+  /** The computer they picked after they pressed 「连接」 here, on another card or in the settings. */
+  picked?: string;
+};
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
+const keptCards = (stored: unknown): Kept[] =>
+  Array.isArray(stored)
+    ? stored.filter(
+        (each): each is Kept =>
+          typeof each?.card === "string" && typeof each.said === "string",
+      )
+    : [];
+
+/**
+ * Reads the cards under the person's row, held so two windows answering at once are told apart, and puts
+ * down what `next` makes of them: one entry to a card, the newest last. Only the last one of a conversation
+ * says which it was in: that is its last word, whichever card it was said on.
+ */
+async function onCards(
+  transaction: Transaction,
+  tenantId: string,
+  next: (
+    cards: Kept[],
+    now: string,
+  ) => Kept | undefined | Promise<Kept | undefined>,
+): Promise<void> {
+  const [person] = await transaction
+    .select({ cards: CARDS, now: sql<string>`clock_timestamp()::text` })
+    .from(users)
+    .where(eq(users.id, tenantId))
+    .for("no key update");
+  if (!person) return;
+  const cards = keptCards(person.cards);
+  const said = await next(cards, person.now);
+  if (!said) return;
+  const all = [
+    ...cards
+      .filter((each) => each.card !== said.card)
+      .map((each) =>
+        said.conversation && each.conversation === said.conversation
+          ? { ...each, conversation: undefined }
+          : each,
+      ),
+    said,
+  ];
+  const computerCards = all
+    .filter(
+      (each, index) =>
+        index >= all.length - CARDS_KEPT || each.said === "later",
+    )
+    .slice(-NOES_KEPT);
+  await transaction
+    .update(users)
+    .set({
+      preferences: sql`${users.preferences} || ${{ computerCards }}::jsonb`,
+    })
+    .where(eq(users.id, tenantId));
+}
+
+/** The threads behind one of the person's own conversations, and who answers there. */
+const threadsIn = (
+  transaction: Transaction,
+  tenantId: string,
+  conversation: string | undefined,
+) =>
+  conversation === undefined
+    ? []
+    : transaction
+        .select({ id: threads.id, agentId: threads.agentId })
+        .from(intelligenceChannelMappings)
+        .innerJoin(
+          threads,
+          eq(threads.id, intelligenceChannelMappings.threadId),
+        )
+        .where(
+          and(
+            eq(intelligenceChannelMappings.userId, tenantId),
+            eq(intelligenceChannelMappings.channelId, conversation),
+          ),
+        );
+
+/** Their coworkers use this computer from here on, and every card that still waits for one knows it. */
+async function pick(
+  transaction: Transaction,
+  tenantId: string,
+  deviceId: string,
+): Promise<void> {
+  const [person] = await transaction
+    .select({ cards: CARDS })
+    .from(users)
+    .where(eq(users.id, tenantId))
+    .for("no key update");
+  const computerCards = keptCards(person?.cards).map((each) =>
+    each.said === "connect" ? { ...each, picked: deviceId } : each,
+  );
+  await transaction
+    .update(users)
+    .set({
+      preferences: sql`${users.preferences} || ${{ computer: deviceId, computerCards }}::jsonb`,
+      updatedAt: new Date(),
+    })
+    .where(eq(users.id, tenantId));
+}
 
 function mintCode(): string {
   const bytes = randomBytes(CODE_LENGTH);
@@ -276,9 +471,12 @@ export async function authenticateDeviceToken(
         id: registeredDevices.id,
         tenantId: registeredDevices.tenantId,
         deviceId: registeredDevices.deviceId,
+        pairedByUserId: registeredDevices.pairedByUserId,
         tokenHash: registeredDevices.tokenHash,
+        personSince: users.createdAt,
       })
-      .from(registeredDevices),
+      .from(registeredDevices)
+      .leftJoin(users, eq(users.id, registeredDevices.pairedByUserId)),
   );
   const wanted = hashDeviceToken(token);
   const hit = rows.find((row) => sameHash(row.tokenHash, wanted));
@@ -287,9 +485,38 @@ export async function authenticateDeviceToken(
         id: hit.id,
         tenantId: hit.tenantId,
         deviceId: hit.deviceId,
+        account: accountName(hit.tenantId, hit.pairedByUserId, hit.personSince),
         credentialVersion: hit.tokenHash,
       }
     : null;
+}
+
+/**
+ * What a computer is told about whose it is, so that it can keep one account's folders, apps and
+ * files from the next (`runner/src/accounts.ts`): the same for the same person in the same tenant,
+ * another for anybody else. A hash, because the computer only ever compares it. Null for a computer
+ * paired before it was recorded by whom: it is then told nothing, and shares nothing on a guess.
+ *
+ * With when the person's account was made, because without a sign-in everybody has the same id: a
+ * second such server at the address of the first would be taken for the same person. It never changes,
+ * also not when the database is restored somewhere else.
+ */
+export function accountName(
+  tenantId: string,
+  pairedByUserId: string | null,
+  personSince: Date | null,
+): string | null {
+  return pairedByUserId === null
+    ? null
+    : createHash("sha256")
+        .update(
+          JSON.stringify([
+            tenantId,
+            pairedByUserId,
+            personSince?.toISOString() ?? null,
+          ]),
+        )
+        .digest("base64url");
 }
 
 /** Who a token belongs to: the row, the machine, and the tenant that owns the scope. */
@@ -297,11 +524,14 @@ export type DeviceOwner = {
   id: string;
   tenantId: string;
   deviceId: string;
+  /** {@link accountName}: what the machine is told about whose it is. */
+  account: string | null;
   /** A fingerprint, never the token; changes when the device is re-paired. */
   credentialVersion: string;
 };
 
 const record = (row: {
+  inUse: boolean;
   id: string;
   deviceId: string;
   name: string;
@@ -319,6 +549,7 @@ const record = (row: {
   platform: row.platform,
   lastSeenAt: row.lastSeenAt,
   pairedAt: row.createdAt,
+  inUse: row.inUse,
   pairedByUserId: row.pairedByUserId ?? null,
   roots: reportedRoots(row.roots) ?? [],
   apps: withTrust(
@@ -339,7 +570,17 @@ const withTrust = (
 export function createDeviceStore(
   database: Database,
   options?: {
+    /** Paired again: its old connection is closed, and what it is doing goes on. */
     onRevoked?: (target: { tenantId: string; deviceId: string }) => void;
+    /** Taken away by its owner: what it is doing is stopped, then its connection is closed. */
+    onRemoved?: (target: {
+      tenantId: string;
+      deviceId: string;
+    }) => Promise<void>;
+    /** What waited for these computers was given up with a press on a card: its conversation is to be told. */
+    onGivenUp?: (computers: DispatchTarget[]) => void;
+    /** The person goes on with this computer, in a conversation with these employees. */
+    onMoved?: (agentIds: string[], target: DispatchTarget) => void;
   },
 ): DeviceStore {
   const revoke = (target: { tenantId: string; deviceId: string }) =>
@@ -413,6 +654,8 @@ export function createDeviceStore(
                 eq(devicePairCodes.code, input.code.trim().toUpperCase()),
                 isNull(devicePairCodes.usedAt),
                 gt(devicePairCodes.expiresAt, new Date()),
+                // A computer let in during a ban would come alive the moment it is lifted.
+                accessNotRevoked(devicePairCodes.tenantId),
               ),
             )
             .returning({
@@ -420,28 +663,77 @@ export function createDeviceStore(
               mintedByUserId: devicePairCodes.mintedByUserId,
             });
           if (!code) return null;
+          const [minter] = code.mintedByUserId
+            ? await transaction
+                .select({ since: users.createdAt })
+                .from(users)
+                .where(eq(users.id, code.mintedByUserId))
+            : [];
+          const account = accountName(
+            code.tenantId,
+            code.mintedByUserId,
+            minter?.since ?? null,
+          );
+          if (input.onlyOpenAccount && input.openAccount !== account)
+            throw new AnotherAccount();
           // A refusal rolls the code claim back too. Re-pairing an existing id consumes no new seat.
-          if (quota) {
+          if (quota)
             await transaction.execute(
               sql`select pg_advisory_xact_lock(hashtextextended(${`quota:${code.tenantId}`}, 0))`,
             );
-            const [existing] = await transaction
-              .select({ id: registeredDevices.id })
-              .from(registeredDevices)
-              .where(
-                and(
-                  eq(registeredDevices.tenantId, code.tenantId),
-                  eq(registeredDevices.deviceId, input.deviceId),
-                ),
-              )
-              .limit(1);
-            if (!existing)
-              await quota.assertCapacityWithin(
-                transaction,
-                code.tenantId,
-                "devices",
-              );
-          }
+          // The person's row is held first, so of two machines paired at once one sees the other.
+          const [person] = await transaction
+            .select({ chosen: CHOSEN })
+            .from(users)
+            .where(eq(users.id, code.tenantId))
+            .for("no key update");
+          const before = await transaction
+            .select({
+              deviceId: registeredDevices.deviceId,
+              pairedByUserId: registeredDevices.pairedByUserId,
+              pairedAt: registeredDevices.createdAt,
+            })
+            .from(registeredDevices)
+            .where(eq(registeredDevices.tenantId, code.tenantId));
+          const listed = before.find(
+            (each) => each.deviceId === input.deviceId,
+          );
+          if (!listed)
+            await quota?.assertCapacityWithin(
+              transaction,
+              code.tenantId,
+              "devices",
+            );
+          const samePerson =
+            code.mintedByUserId !== null &&
+            listed?.pairedByUserId === code.mintedByUserId;
+          // Every code a computer ever spent is kept, with whose it was. Another tenant does not take
+          // it off this list: it only stopped answering here while it was theirs.
+          const [elsewhere] =
+            listed && samePerson
+              ? await transaction
+                  .select({ usedAt: devicePairCodes.usedAt })
+                  .from(devicePairCodes)
+                  .where(
+                    and(
+                      eq(devicePairCodes.deviceId, input.deviceId),
+                      ne(devicePairCodes.tenantId, code.tenantId),
+                      gt(devicePairCodes.usedAt, listed.pairedAt),
+                    ),
+                  )
+                  .limit(1)
+              : [];
+          // Nothing asked of it before it was removed is carried out now that it is back, nor what was
+          // asked of it while it was somebody else's, which on another server only the computer knows.
+          if (
+            !samePerson ||
+            elsewhere ||
+            (input.openAccount !== undefined && input.openAccount !== account)
+          )
+            await dropWaiting(transaction, {
+              tenantId: code.tenantId,
+              deviceId: input.deviceId,
+            });
           /*
            * Spent or expired codes are refused the same way and for the same reason: a code that reads
            * `expired` is a hint that the format was right, which is a hint nobody outside needs.
@@ -466,13 +758,35 @@ export function createDeviceStore(
                 pairedByUserId: code.mintedByUserId,
                 tokenHash: hashDeviceToken(token),
                 lastSeenAt: new Date(),
-                // When it was paired: pairing a machine again is how its owner says "this one".
+                // When it was paired: pairing it again is told from one that was there all along.
                 createdAt: new Date(),
                 updatedAt: new Date(),
+                // What somebody else shared there is not offered to this person, not even until the
+                // computer reports for the first time.
+                ...(samePerson ? {} : { roots: [], apps: [] }),
               },
             })
             .returning();
-          return { token, device };
+          /*
+           * The first one is the one that is used, and a second does not take its place: from here on it
+           * is written down which. Somebody who changed computers says so (`choose`).
+           */
+          const inUse =
+            computerInUse(before, person?.chosen)?.deviceId ??
+            (before.length === 0 ? input.deviceId : null);
+          if (inUse && inUse !== person?.chosen)
+            await transaction
+              .update(users)
+              .set(choosing(inUse))
+              .where(eq(users.id, code.tenantId));
+          return {
+            token,
+            account,
+            device: {
+              ...device,
+              inUse: (inUse ?? person?.chosen) === input.deviceId,
+            },
+          };
         }),
       );
       if (!claimed) return null;
@@ -480,18 +794,101 @@ export function createDeviceStore(
         tenantId: claimed.device.tenantId,
         deviceId: claimed.device.deviceId,
       });
-      return { token: claimed.token, device: record(claimed.device) };
+      return {
+        token: claimed.token,
+        device: record(claimed.device),
+        account: claimed.account,
+      };
     },
 
     async list(tenantId) {
       const rows = await runAsTenant(tenantId, () =>
         database
-          .select()
+          .select({ device: registeredDevices, chosen: CHOSEN })
           .from(registeredDevices)
+          .leftJoin(users, eq(users.id, registeredDevices.tenantId))
           .where(eq(registeredDevices.tenantId, tenantId))
           .orderBy(desc(registeredDevices.lastSeenAt)),
       );
-      return rows.map(record);
+      const machines = rows.map((row) => row.device);
+      const used = computerInUse(machines, rows[0]?.chosen);
+      return machines.map((each) => record({ ...each, inUse: each === used }));
+    },
+
+    async choose({ tenantId, deviceId }) {
+      await runAsTenant(tenantId, () =>
+        database.transaction((transaction) =>
+          pick(transaction, tenantId, deviceId),
+        ),
+      );
+    },
+
+    async sayOnCard(tenantId, { card, conversation, said, press }) {
+      const givenUp = await runAsTenant(tenantId, () =>
+        database.transaction(async (transaction) => {
+          await onCards(transaction, tenantId, (_, at) => ({
+            card,
+            conversation,
+            said,
+            press,
+            at,
+          }));
+          // Not now: nor what was queued here for a computer that comes back by itself.
+          if (said !== "later") return [];
+          const asked = await threadsIn(transaction, tenantId, conversation);
+          return giveUpWaiting(transaction, tenantId, {
+            cardIn: asked.map((thread) => thread.id),
+          });
+        }),
+      );
+      if (givenUp.length > 0) options?.onGivenUp?.(givenUp);
+    },
+
+    async goesOn(tenantId, going) {
+      const { card, conversation, deviceId, byItself, press, after, again } =
+        going;
+      const { answer, givenUp, agentIds } = await runAsTenant(tenantId, () =>
+        database.transaction(async (transaction) => {
+          let answer: "yes" | "gone" | "theirs" = "yes";
+          await onCards(transaction, tenantId, async (cards) => {
+            const before = cards.find((each) => each.card === card);
+            const last = conversation
+              ? cards.find((each) => each.conversation === conversation)
+              : undefined;
+            if (before?.said === "gone" && !again) answer = "gone";
+            else if (
+              byItself &&
+              (before?.said !== "connect" ||
+                before.press !== press ||
+                (before.picked ?? deviceId) !== deviceId ||
+                last?.said === "later" ||
+                !after ||
+                !(await stillStands(transaction, tenantId, after, before.at)))
+            )
+              answer = "theirs";
+            return answer === "yes"
+              ? { card, conversation, said: "gone" }
+              : undefined;
+          });
+          if (answer !== "yes") return { answer, givenUp: [], agentIds: [] };
+          if (going.choose) await pick(transaction, tenantId, deviceId);
+          // It is done on this one now: not on the one it waited for as well, when that comes back.
+          const asked = await threadsIn(transaction, tenantId, conversation);
+          const givenUp = await giveUpWaiting(transaction, tenantId, {
+            cardIn: asked.map((thread) => thread.id),
+            deviceId,
+          });
+          return {
+            answer,
+            givenUp,
+            agentIds: asked.map((thread) => thread.agentId),
+          };
+        }),
+      );
+      if (givenUp.length > 0) options?.onGivenUp?.(givenUp);
+      if (agentIds.length > 0)
+        options?.onMoved?.(agentIds, { tenantId, deviceId });
+      return answer;
     },
 
     async tenantForCode(code) {
@@ -648,21 +1045,47 @@ export function createDeviceStore(
     },
 
     async remove(tenantId, id) {
-      const [removed] = await runAsTenant(tenantId, () =>
-        database
-          .delete(registeredDevices)
-          .where(
-            and(
-              eq(registeredDevices.tenantId, tenantId),
-              eq(registeredDevices.id, id),
-            ),
-          )
-          .returning({
-            id: registeredDevices.id,
-            deviceId: registeredDevices.deviceId,
-          }),
+      const removed = await runAsTenant(tenantId, () =>
+        database.transaction(async (transaction) => {
+          // The person's row first, as pairing does.
+          const [person] = await transaction
+            .select({ chosen: CHOSEN })
+            .from(users)
+            .where(eq(users.id, tenantId))
+            .for("no key update");
+          const before = await transaction
+            .select({ deviceId: registeredDevices.deviceId })
+            .from(registeredDevices)
+            .where(eq(registeredDevices.tenantId, tenantId));
+          const [device] = await transaction
+            .delete(registeredDevices)
+            .where(
+              and(
+                eq(registeredDevices.tenantId, tenantId),
+                eq(registeredDevices.id, id),
+              ),
+            )
+            .returning({ deviceId: registeredDevices.deviceId });
+          if (!device) return undefined;
+          await dropWaiting(transaction, {
+            tenantId,
+            deviceId: device.deviceId,
+          });
+          /*
+           * Several and none of them said: the last one left would be used without a word, as a single
+           * machine is, though nobody ever said it. A name no machine has is written down instead, so that
+           * the work stops and asks until they say (`computerInUse`), this one too if it comes back.
+           */
+          if (person && !person.chosen && before.length > 1)
+            await transaction
+              .update(users)
+              .set(choosing(NONE_SAID))
+              .where(eq(users.id, tenantId));
+          return device;
+        }),
       );
-      if (removed) revoke({ tenantId, deviceId: removed.deviceId });
+      if (removed)
+        await options?.onRemoved?.({ tenantId, deviceId: removed.deviceId });
       return Boolean(removed);
     },
   };

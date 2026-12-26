@@ -2,6 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { Message } from "@ag-ui/client";
 import { and, eq } from "drizzle-orm";
+import { createBotLifecycleStore } from "../src/agents/lifecycle";
 import {
   type ApprovalContinuation,
   withApprovalContext,
@@ -11,7 +12,14 @@ import { personSeat } from "../src/computer/computer-key";
 import { createComputerGateway } from "../src/computer/gateway";
 import { createRunnerTransport } from "../src/computer/runner-transport";
 import { createDatabase } from "../src/db/client";
-import { threadRuns, threads, workItems } from "../src/db/schema";
+import {
+  agents,
+  tasks,
+  threadRuns,
+  threads,
+  users,
+  workItems,
+} from "../src/db/schema";
 import {
   createDeviceChannel,
   type DispatchTarget,
@@ -19,6 +27,8 @@ import {
 import {
   createDeviceQueue,
   dropWaitingActions,
+  giveUpWaiting,
+  notDone,
   runnerQueueKind,
 } from "../src/devices/queue";
 import {
@@ -27,7 +37,9 @@ import {
   queuedResultRunId,
   queuedResultText,
 } from "../src/devices/queued-results";
+import { createDeviceStore } from "../src/devices/store";
 import { configureConsentGate } from "../src/legal/gate";
+import { createDelivery } from "../src/tasks/delivery";
 import { runAsTenant } from "../src/tenant/context";
 import { withWorkSignIn } from "../src/tenant/sign-in-frame";
 import {
@@ -448,6 +460,191 @@ test("a refused action and a non-command action read as what they are", () => {
   expect(long.split("```")).toHaveLength(3);
 });
 
+test("a removed computer never carries out what waited for it, and the conversation is told so at once", async () => {
+  const asked = await conversation("removed");
+  const target = { tenantId: asked.tenant, deviceId: "laptop" };
+  await runAsTenant(asked.tenant, () =>
+    database.insert(users).values({
+      id: asked.tenant,
+      email: `${asked.tenant}@example.test`,
+      name: "Owner",
+    }),
+  );
+  const { channel, results } = deployment();
+  const announced: Promise<number>[] = [];
+  const store = createDeviceStore(database, {
+    onRevoked: (revoked) => channel.revoke(revoked),
+    onRemoved: async (removed) => {
+      const gone = channel.letGo(removed);
+      announced.push(results.announce(removed));
+      await gone;
+    },
+  });
+  const pair = async () => {
+    const { code } = await store.mintPairCode(asked.tenant, asked.tenant);
+    const paired = await store.redeemPairCode({
+      code,
+      deviceId: target.deviceId,
+      name: "旧电脑",
+      platform: "win32",
+    });
+    if (!paired) throw new Error("The computer was not paired.");
+    return paired.device.id;
+  };
+  const gateway = gatewayFor(channel, target);
+
+  // Paired again without being removed: it is the same computer, and what waits for it still counts.
+  await pair();
+  await runCommand(gateway, asked, "echo kept");
+  const id = await pair();
+  expect(await queue.pending(target)).toBe(1);
+
+  // Somebody else's press removes nothing and gives up nothing.
+  expect(await store.remove("somebody-else", id)).toBe(false);
+  expect(await queue.pending(target)).toBe(1);
+
+  expect(await store.remove(asked.tenant, id)).toBe(true);
+  expect(await queue.pending(target)).toBe(0);
+  await Promise.all(announced);
+  const said = notices(await messagesOf(asked.tenant, asked.threadId));
+  expect(said).toHaveLength(1);
+  expect(String(said[0]?.content)).toContain("echo kept");
+  expect(String(said[0]?.content)).toContain(
+    "电脑就被移除、换了账号或换了服务器地址",
+  );
+  expect(String(said[0]?.content)).toContain("没有执行");
+
+  // Asked for in the same moment, and so written down after the removal: nothing on this server did
+  // that before, but an older one left such rows behind.
+  await runCommand(gateway, asked, "echo late");
+  expect(await queue.pending(target)).toBe(1);
+  await pair();
+  const back = machine(channel, target, { ok: true, output: {} });
+  back.attach();
+  await channel.flush(target);
+  await settle(100);
+  expect(back.frames.filter((frame) => frame.type === "action")).toEqual([]);
+  expect(await queue.pending(target)).toBe(0);
+  // Nothing about it is uncertain, so the computer takes new work.
+  expect(await queue.uncertain(target)).toBe(0);
+});
+
+test("a computer that became somebody else's never carries out what the one before asked of it", async () => {
+  const asked = await conversation("handed-on");
+  const target = { tenantId: asked.tenant, deviceId: "shared-laptop" };
+  await runAsTenant(asked.tenant, () =>
+    database.insert(users).values({
+      id: asked.tenant,
+      email: `${asked.tenant}@example.test`,
+      name: "Owner",
+    }),
+  );
+  const { channel, results } = deployment();
+  const announced: Promise<number>[] = [];
+  const store = createDeviceStore(database, {
+    onRevoked: (revoked) => {
+      channel.revoke(revoked);
+      announced.push(results.announce(revoked));
+    },
+  });
+  const pairedBy = async (person: string) => {
+    const { code } = await store.mintPairCode(asked.tenant, person);
+    const paired = await store.redeemPairCode({
+      code,
+      deviceId: target.deviceId,
+      name: "共用电脑",
+      platform: "win32",
+    });
+    if (!paired) throw new Error("The computer was not paired.");
+  };
+
+  await pairedBy("person-a");
+  await runCommand(gatewayFor(channel, target), asked, "echo for-a");
+  expect(await queue.pending(target)).toBe(1);
+
+  await pairedBy("person-b");
+  expect(await queue.pending(target)).toBe(0);
+  await Promise.all(announced);
+  const said = notices(await messagesOf(asked.tenant, asked.threadId));
+  expect(said).toHaveLength(1);
+  expect(String(said[0]?.content)).toContain("没有执行");
+
+  const now = machine(channel, target, { ok: true, output: {} });
+  now.attach();
+  await channel.flush(target);
+  await settle(100);
+  expect(now.frames.filter((frame) => frame.type === "action")).toEqual([]);
+
+  // Nor when the first one is back: it was given up, and said so.
+  await pairedBy("person-a");
+  await channel.flush(target);
+  await settle(100);
+  expect(now.frames.filter((frame) => frame.type === "action")).toEqual([]);
+  expect(await queue.uncertain(target)).toBe(0);
+});
+
+test("a computer that was another tenant's for a while does not carry out, when it is back, what waited meanwhile", async () => {
+  const asked = await conversation("back-again");
+  const other = await conversation("in-between");
+  const target = { tenantId: asked.tenant, deviceId: "lent-laptop" };
+  await runAsTenant("platform", () =>
+    database.insert(users).values(
+      [asked.tenant, other.tenant].map((id) => ({
+        id,
+        email: `${id}@example.test`,
+        name: "Owner",
+      })),
+    ),
+  );
+  const { channel, results } = deployment();
+  const announced: Promise<number>[] = [];
+  const store = createDeviceStore(database, {
+    onRevoked: (revoked) => {
+      channel.revoke(revoked);
+      announced.push(results.announce(revoked));
+    },
+  });
+  const pairedBy = async (person: string, openAccount?: string | null) => {
+    const { code } = await store.mintPairCode(person, person);
+    const paired = await store.redeemPairCode({
+      code,
+      deviceId: target.deviceId,
+      name: "借出去的电脑",
+      platform: "win32",
+      openAccount,
+    });
+    if (!paired) throw new Error("The computer was not paired.");
+    return paired.account;
+  };
+
+  const account = await pairedBy(asked.tenant);
+  await runCommand(gatewayFor(channel, target), asked, "echo before");
+  // The same person pairs it again, with nobody in between: what waits goes on waiting.
+  await pairedBy(asked.tenant);
+  await pairedBy(asked.tenant, account);
+  expect(await queue.pending(target)).toBe(1);
+
+  await pairedBy(other.tenant);
+  await pairedBy(asked.tenant);
+  expect(await queue.pending(target)).toBe(0);
+  await Promise.all(announced);
+  const said = notices(await messagesOf(asked.tenant, asked.threadId));
+  expect(said).toHaveLength(1);
+  expect(String(said[0]?.content)).toContain("换了账号");
+
+  // Lent to somebody on another server, which only the computer itself can say.
+  await runCommand(gatewayFor(channel, target), asked, "echo again");
+  expect(await queue.pending(target)).toBe(1);
+  await pairedBy(asked.tenant, null);
+  expect(await queue.pending(target)).toBe(0);
+
+  const now = machine(channel, target, { ok: true, output: {} });
+  now.attach();
+  await channel.flush(target);
+  await settle(100);
+  expect(now.frames.filter((frame) => frame.type === "action")).toEqual([]);
+});
+
 test("another tenant never sees the result, and a conversation that is not the asker's is never written", async () => {
   const asked = await conversation("owner");
   const other = await conversation("other");
@@ -535,33 +732,6 @@ test("a conversation that is mid-run is not interrupted: the result waits and is
     1,
   );
   expect((await noticeOf(target))[0]?.notice?.state).toBe("posted");
-});
-
-test("a turn that starts just as a result is told is not stopped for it: the result is told after it", async () => {
-  const asked = await conversation("slips-in");
-  const post = createThreadResultPoster({ database, runner });
-  // Held as anything else the server starts holds it: taken after the poster looked, or before.
-  const held = await runAsTenant(asked.tenant, () =>
-    runner.hold({
-      threadId: asked.threadId,
-      runId: `${asked.threadId}-other`,
-      agentId: asked.botId,
-    }),
-  );
-  const input = {
-    tenantId: asked.tenant,
-    origin: { botId: asked.botId, threadId: asked.threadId },
-    text: "之前排队的命令已经执行。",
-    runId: `${asked.threadId}-told`,
-  } as unknown as Parameters<typeof post>[0];
-  expect(await post(input)).toBe("busy");
-  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toEqual([]);
-  await runAsTenant(asked.tenant, () => held.release());
-  expect(await post(input)).toBe("posted");
-  await whenRunPersisted(input.runId);
-  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(
-    1,
-  );
 });
 
 test("熊宝账号断开时还等着电脑上线的命令作废：一连上也不执行，对话里说明；凭原来的登录要做的照做", async () => {
@@ -654,6 +824,248 @@ test("断开和电脑刚连上撞在一起：要么作废，要么照常执行�
     const [said] = notices(await messagesOf(tenant, threadId));
     expect(mine.frames.filter(({ type }) => type === "action")).toHaveLength(
       String(said?.content).includes("已经作废") ? 0 : 1,
+    );
+  }
+});
+
+test("a turn that starts just as a result is told is not stopped for it: the result is told after it", async () => {
+  const asked = await conversation("slips-in");
+  const post = createThreadResultPoster({ database, runner });
+  // Held as anything else the server starts holds it: taken after the poster looked, or before.
+  const held = await runAsTenant(asked.tenant, () =>
+    runner.hold({
+      threadId: asked.threadId,
+      runId: `${asked.threadId}-other`,
+      agentId: asked.botId,
+    }),
+  );
+  const input = {
+    tenantId: asked.tenant,
+    origin: { botId: asked.botId, threadId: asked.threadId },
+    text: "之前排队的命令已经执行。",
+    runId: `${asked.threadId}-told`,
+  } as unknown as Parameters<typeof post>[0];
+  expect(await post(input)).toBe("busy");
+  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toEqual([]);
+  await runAsTenant(asked.tenant, () => held.release());
+  expect(await post(input)).toBe("posted");
+  await whenRunPersisted(input.runId);
+  expect(notices(await messagesOf(asked.tenant, asked.threadId))).toHaveLength(
+    1,
+  );
+});
+
+/** The account and the employee behind a conversation, for what refers to them. */
+async function onRecord({ tenant, botId }: { tenant: string; botId: string }) {
+  await runAsTenant(tenant, async () => {
+    await database.insert(users).values({
+      id: tenant,
+      email: `${tenant}@example.test`,
+      name: "Owner",
+    });
+    await database
+      .insert(agents)
+      .values({ id: botId, name: "员工", type: "built_in", configuration: {} });
+  });
+}
+
+/** The commands this computer was sent, in order. */
+const commandsSent = (frames: Record<string, unknown>[]) =>
+  frames
+    .filter(({ type }) => type === "action")
+    .map(({ payload }) => (payload as { command?: string }).command);
+const DONE = { ok: true, output: { exitCode: 0, stdout: "做了" } };
+const saidIn = async (tenant: string, threadId: string) =>
+  notices(await messagesOf(tenant, threadId)).map(({ content }) =>
+    String(content),
+  );
+const voided = (command: string, why: string) =>
+  `之前排队的命令 \`${command}\`还没发给电脑，${why}，已经作废，没有执行。需要的话可以让我重新发起。`;
+
+test("暂停员工：等电脑的命令当场作废并说明，恢复以后电脑上线也不执行；别的员工、别人的照做", async () => {
+  const asked = await conversation("paused");
+  await onRecord(asked);
+  const colleague = {
+    tenant: asked.tenant,
+    botId: `${asked.botId}-2`,
+    threadId: `${asked.threadId}-2`,
+  };
+  await runAsTenant(asked.tenant, () =>
+    database.insert(threads).values({
+      id: colleague.threadId,
+      tenantId: asked.tenant,
+      agentId: colleague.botId,
+      messagesSnapshot: [],
+    }),
+  );
+  const stranger = await conversation("paused-other");
+  const target = { tenantId: asked.tenant, deviceId: "laptop" };
+  const theirs = { tenantId: stranger.tenant, deviceId: "laptop" };
+  const { channel, results } = deployment();
+  const gateway = gatewayFor(channel, target);
+  const told: Promise<number>[] = [];
+  const lifecycle = createBotLifecycleStore(database, (computers) => {
+    for (const computer of computers) told.push(results.announce(computer));
+  });
+  await runCommand(gateway, asked, "echo mine");
+  await runCommand(gateway, colleague, "echo colleague");
+  await runCommand(gatewayFor(channel, theirs), stranger, "echo stranger");
+
+  const as = <T>(run: () => Promise<T>) => runAsTenant(asked.tenant, run);
+  await as(() => lifecycle.pause(asked.tenant, asked.botId));
+  await Promise.all(told);
+  expect(await saidIn(asked.tenant, asked.threadId)).toEqual([
+    voided("echo mine", "这位员工就被暂停了"),
+  ]);
+  // What it asks for while it is paused is not left waiting, and it says why.
+  await expect(runCommand(gateway, asked, "echo while-paused")).rejects.toThrow(
+    notDone("paused"),
+  );
+  expect(await queue.pending(target)).toBe(1);
+
+  await as(() => lifecycle.resume(asked.tenant, asked.botId));
+  await runCommand(gateway, asked, "echo after-resume");
+  const laptop = machine(channel, target, DONE);
+  const other = machine(channel, theirs, DONE);
+  laptop.attach();
+  other.attach();
+  await poll(async () => (await queue.pending(target)) === 0);
+  await poll(async () => (await queue.pending(theirs)) === 0);
+  expect(commandsSent(laptop.frames)).toEqual([
+    "echo colleague",
+    "echo after-resume",
+  ]);
+  expect(commandsSent(other.frames)).toEqual(["echo stranger"]);
+  expect(await queue.uncertain(target)).toBe(0);
+});
+
+test("取消任务、换人接手：电脑上线时不执行之前排队的，对话里说明；后来重新交代的照做", async () => {
+  const delivery = createDelivery(database);
+  for (const how of ["cancelled", "reassigned"] as const) {
+    const asked = await conversation(how);
+    const target = { tenantId: asked.tenant, deviceId: "laptop" };
+    const { channel } = deployment();
+    const gateway = gatewayFor(channel, target);
+    await onRecord(asked);
+    const card = () =>
+      runAsTenant(asked.tenant, async () => {
+        const [row] = await database
+          .insert(tasks)
+          .values({
+            tenantId: asked.tenant,
+            title: "跑一下测试",
+            source: "chat",
+            executorAgentId: asked.botId,
+            tracked: true,
+            threadRef: asked.threadId,
+            channelRef: asked.threadId,
+          })
+          .returning({ id: tasks.id });
+        if (!row) throw new Error("no card");
+        return row.id;
+      });
+    const actor = `user:${asked.tenant}` as const;
+    // Taken back before anything was asked for: the person went on in the same conversation since.
+    await delivery.cancelTask(asked.tenant, await card(), actor);
+    // A moment later, as it always is: within the same millisecond, the taking back counts as the later.
+    await settle(5);
+    await runCommand(gateway, asked, "echo asked-before");
+    const task = await card();
+    if (how === "cancelled")
+      expect(
+        await delivery.cancelTask(asked.tenant, task, actor),
+      ).not.toBeNull();
+    else
+      expect(
+        await delivery.reassign(asked.tenant, task, {
+          agentId: `${asked.botId}-new`,
+          threadRef: `${asked.threadId}-new`,
+          actor,
+        }),
+      ).toMatchObject({ ok: true });
+    await settle(5);
+    await runCommand(gateway, asked, "echo asked-after");
+
+    const laptop = machine(channel, target, DONE);
+    laptop.attach();
+    await poll(
+      async () => (await saidIn(asked.tenant, asked.threadId)).length === 2,
+    );
+    expect(commandsSent(laptop.frames)).toEqual(["echo asked-after"]);
+    expect(await saidIn(asked.tenant, asked.threadId)).toContain(
+      voided("echo asked-before", "这件活就取消或换人接手了"),
+    );
+    // Connecting again does not make up for it.
+    laptop.attach();
+    await channel.flush(target);
+    expect(commandsSent(laptop.frames)).toEqual(["echo asked-after"]);
+  }
+});
+
+test("按了停止：这段对话里等电脑的作废，别的对话的照做", async () => {
+  const asked = await conversation("stopped");
+  const elsewhere = { ...asked, threadId: `${asked.threadId}-2` };
+  await runAsTenant(asked.tenant, () =>
+    database.insert(threads).values({
+      id: elsewhere.threadId,
+      tenantId: asked.tenant,
+      agentId: asked.botId,
+      messagesSnapshot: [],
+    }),
+  );
+  const target = { tenantId: asked.tenant, deviceId: "laptop" };
+  const { channel, results } = deployment();
+  const gateway = gatewayFor(channel, target);
+  await runCommand(gateway, asked, "echo here");
+  await runCommand(gateway, elsewhere, "echo elsewhere");
+  const stop = (tenantId: string) =>
+    runAsTenant(tenantId, () =>
+      database.transaction((transaction) =>
+        giveUpWaiting(transaction, tenantId, { threadId: asked.threadId }),
+      ),
+    );
+  // Somebody else's stop is about their own conversations only.
+  expect(await stop((await conversation("stopped-other")).tenant)).toEqual([]);
+  expect(await stop(asked.tenant)).toEqual([target]);
+  await results.announce(target);
+  expect(await saidIn(asked.tenant, asked.threadId)).toEqual([
+    voided("echo here", "你就按了停止"),
+  ]);
+  expect(await stop(asked.tenant)).toEqual([]);
+  const laptop = machine(channel, target, DONE);
+  laptop.attach();
+  await poll(async () => (await queue.pending(target)) === 0);
+  expect(commandsSent(laptop.frames)).toEqual(["echo elsewhere"]);
+});
+
+test("暂停和电脑刚连上撞在一起：要么作废，要么照常执行一次，不会作废了还执行", async () => {
+  for (let round = 0; round < 6; round += 1) {
+    const asked = await conversation(`pause-race-${round}`);
+    await onRecord(asked);
+    const target = { tenantId: asked.tenant, deviceId: "laptop" };
+    const { channel, results } = deployment();
+    await runCommand(gatewayFor(channel, target), asked, "echo once");
+    const laptop = machine(channel, target, DONE);
+    const pause = () =>
+      runAsTenant(asked.tenant, () =>
+        createBotLifecycleStore(database, (computers) => {
+          for (const computer of computers) void results.announce(computer);
+        }).pause(asked.tenant, asked.botId),
+      );
+    if (round % 2) {
+      laptop.attach();
+      await pause();
+    } else {
+      const pausing = pause();
+      laptop.attach();
+      await pausing;
+    }
+    await poll(
+      async () => (await saidIn(asked.tenant, asked.threadId)).length === 1,
+    );
+    const [said] = await saidIn(asked.tenant, asked.threadId);
+    expect(commandsSent(laptop.frames)).toHaveLength(
+      said?.includes("已经作废") ? 0 : 1,
     );
   }
 });

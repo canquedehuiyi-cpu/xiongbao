@@ -27,6 +27,7 @@ import userEvent from "@testing-library/user-event";
 import { DesktopWordsSection } from "@/components/approvals/team-settings";
 import { queryClient as appQueryClient } from "@/query-client";
 import {
+  ENTERPRISE,
   OfflineWebSocket,
   renderAt,
   SERVER_CAPABILITIES,
@@ -363,7 +364,29 @@ describe("团队管理", () => {
       if (!section) throw new Error("没有 #people 一节");
       const row = within(section).getByRole("link", { name: /成员/ });
       expect(row.getAttribute("href")).toBe("/settings/team/people");
-      expect(row.textContent).toContain("5 位成员");
+      expect(row.textContent).toContain("6 位成员");
+    },
+    TEST_MS,
+  );
+
+  test(
+    "登录：开了 SCIM 却没写目录的人用哪个公司登录，就提醒；写了就不提醒",
+    async () => {
+      for (const signInProvider of [undefined, "okta"]) {
+        const { container } = await renderAt("/settings/team", "team-admin", {
+          reads: {
+            "/api/admin/enterprise": {
+              ...ENTERPRISE,
+              scim: { ...ENTERPRISE.scim, configured: true, signInProvider },
+            },
+          },
+        });
+        const text = container.querySelector("section#sign-in")?.textContent;
+        expect(text).toContain("已开启");
+        expect(text?.includes("SCIM_SIGN_IN_PROVIDER")).toBe(!signInProvider);
+        cleanup();
+        appQueryClient.clear();
+      }
     },
     TEST_MS,
   );
@@ -463,11 +486,42 @@ describe("团队管理", () => {
       for (const row of tenants) {
         expect(row.textContent).toMatch(/位员工/);
         expect(row.textContent).toMatch(/个定时任务/);
-        expect(row.textContent).toMatch(/正常|已暂停/);
+        expect(row.textContent).toMatch(/正常|已暂停|已停用/);
         expect(
           within(row).getByRole("button", { name: /^(暂停|恢复)$/ }),
         ).toBeTruthy();
       }
+    },
+    TEST_MS,
+  );
+
+  test(
+    "熊宝账号或公司目录停着的人：写明是谁停的，这里不给恢复，仍能移除或暂停",
+    async () => {
+      const buttons = (view: HTMLElement, name: string) => {
+        const row = within(view).getByText(name).closest("[data-slot=item]");
+        return {
+          text: row?.textContent ?? "",
+          names: within(row as HTMLElement)
+            .getAllByRole("button")
+            .map((button) => button.textContent?.trim()),
+        };
+      };
+      const people = (await renderAt("/settings/team/people", "team-admin"))
+        .container;
+      const held = buttons(people, "熊宝用户");
+      expect(held.text).toContain("熊宝账号已停用");
+      expect(held.names).toContain("移除");
+      expect(held.names).not.toContain("恢复");
+      expect(buttons(people, "赵磊").names).toContain("恢复");
+      cleanup();
+      appQueryClient.clear();
+
+      const platform = (await renderAt("/settings/team/platform", "team-admin"))
+        .container;
+      const left = buttons(platform, "已离职的同事");
+      expect(left.text).toContain("公司目录已停用");
+      expect(left.names).toEqual(["暂停"]);
     },
     TEST_MS,
   );

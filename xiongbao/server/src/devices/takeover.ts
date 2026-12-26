@@ -324,6 +324,7 @@ export function createDeviceTakeovers(
         const request = current(entry);
         if (!request) return;
         finish(entry, request, "completed");
+        request.leftOpen = true;
         options.onReleasedOnDisconnect?.({
           target,
           botId,

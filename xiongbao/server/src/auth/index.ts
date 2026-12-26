@@ -4,10 +4,11 @@ import { expo } from "@better-auth/expo";
 import { scim } from "@better-auth/scim";
 import { sso } from "@better-auth/sso";
 import { LEGACY_NATIVE_APP_SCHEME } from "@xiongbao/shared/legacy-names";
-import { betterAuth } from "better-auth";
+import { betterAuth, type DBAdapter } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { genericOAuth, okta } from "better-auth/plugins";
 import { and, eq, sql } from "drizzle-orm";
+import { decodeJwt } from "jose";
 import { createEnterpriseStore } from "../admin/settings-store";
 import type { AuditEventInput, AuditStore } from "../audit";
 import { recordPersonAuditEvent, recordPlatformAuditEvent } from "../audit";
@@ -16,6 +17,9 @@ import type { DeploymentConfig } from "../config";
 import type { Database } from "../db/client";
 import {
   accounts,
+  directoryClaims,
+  directoryStops,
+  revokedAccess,
   scimConnectionBindings,
   scimGroupMembers,
   scimGroups,
@@ -55,6 +59,15 @@ import {
   accountSignInPlugin,
 } from "../xiongbao-account/session";
 import { markSession } from "../xiongbao-account/sign-in";
+import { denyListTable } from "./deny-list";
+import { createDirectoryClaims } from "./directory-claims";
+import { directoryRefusals } from "./directory-refusal";
+import {
+  createDirectorySignIn,
+  DIRECTORY_AGAIN_MESSAGE,
+  type DirectoryArrival,
+  type DirectoryRefusal,
+} from "./directory-sign-in";
 import {
   DOMAIN_REFUSAL_CODE,
   DOMAIN_REFUSAL_MESSAGE,
@@ -77,6 +90,7 @@ import {
   keepAddress,
   recordProvisioned,
   scimOptions,
+  scimStatus,
   withDirectoryChanges,
 } from "./scim";
 import { signInPage } from "./sign-in-page";
@@ -256,6 +270,28 @@ export function mapEntraProfile(profile: Record<string, unknown>) {
   return { email };
 }
 
+type AccountKey = { issuer: string; accountId: string };
+
+/** What `joinDirectoryPerson` needs of Better Auth's context. */
+type Storage = {
+  adapter: DBAdapter;
+  internalAdapter: {
+    findAccountByKey(key: AccountKey): Promise<unknown>;
+    createAccount(
+      account: AccountKey & { providerId: string; userId: string },
+    ): Promise<unknown>;
+  };
+};
+
+/** What Okta or Microsoft calls whoever signed in, in the form a directory sends it. */
+function personIdOf(
+  providerId: string | undefined,
+  profile: Record<string, unknown> | undefined,
+): string | undefined {
+  const id = providerId === "microsoft" ? profile?.oid : profile?.sub;
+  return typeof id === "string" ? id : undefined;
+}
+
 export function createAuth(
   config: DeploymentConfig,
   database: Database,
@@ -318,9 +354,20 @@ export function createAuth(
     database,
     initialAdminEmails: authConfig.initialAdminEmails,
     ...(auditStore ? { auditStore } : {}),
+    signIns: {
+      okta: authConfig.okta?.issuer,
+      microsoft: authConfig.microsoft?.tenantId,
+    },
   };
-  const scimPluginOptions = scimOptions(scimDeps);
-  const adapterDatabase = scimPluginOptions
+  const claims = createDirectoryClaims(
+    database,
+    scimStatus(process.env).connectionId,
+  );
+  const scimPlugins = scimOptions({
+    ...scimDeps,
+    claims,
+  });
+  const adapterDatabase = scimPlugins
     ? withDirectoryChanges(database)
     : database;
   const enterpriseStore = createEnterpriseStore(database);
@@ -402,6 +449,138 @@ export function createAuth(
   };
 
   /*
+   * Providers whose address the configured administrator list may trust without a verified flag.
+   *
+   * Entra omits `email_verified` by default, so on an Entra-only deployment the list would otherwise
+   * promote nobody and leave nobody able to promote anyone. A single-tenant directory is the
+   * deployment's own, so its address is its administrator's word; `common`, `organizations` and
+   * `consumers` admit any tenant, whose administrator can write any address, so they are not.
+   * Providers registered through the SSO plugin are trusted in `applyConfiguredAdmin` itself.
+   */
+  const microsoftTenant = authConfig.microsoft?.tenantId.trim().toLowerCase();
+  const addressVouchingProviders: string[] =
+    microsoftTenant &&
+    !["common", "organizations", "consumers"].includes(microsoftTenant)
+      ? ["microsoft"]
+      : [];
+
+  /**
+   * Better Auth's own storage, once it exists: `joinDirectoryPerson` writes through the same hooks
+   * every other account is written through.
+   */
+  let storage: () => Promise<Storage>;
+
+  const recordDirectoryRefusal = (
+    arrival: DirectoryArrival,
+    refusal: DirectoryRefusal,
+  ) =>
+    record(auditStore, {
+      eventType: "session.refused",
+      targetType: "person",
+      payload: {
+        email: arrival.email,
+        provider: arrival.providerId,
+        reason: refusal.reason,
+      },
+    });
+
+  /** Whose account a sign-in opens when the directory made one, on a deployment that has one. */
+  const directory = scimPlugins
+    ? createDirectorySignIn({
+        ...scimStatus(process.env),
+        companyProviders: [
+          ...(authConfig.okta ? ["okta"] : []),
+          ...addressVouchingProviders,
+        ],
+        claims,
+        onRefused: recordDirectoryRefusal,
+      })
+    : undefined;
+  const refusals = directory && directoryRefusals();
+
+  /**
+   * The same for the company sign-ins set in the environment, Okta and Microsoft.
+   *
+   * Better Auth's social sign-in has no `resolveUser`: it signs in whoever the account on file belongs
+   * to. So the account is put on file first, from the profile the provider has just proven, and
+   * nothing else about the sign-in changes. Without a match nothing is written, and the sign-in is
+   * refused by the rules for an address that is taken, or in `validateUserInfo` below.
+   *
+   * A match that fails is no match. It is not the end either: `refusal` finds the person by the same
+   * id, so nobody new is made of them, and if that cannot be asked the sign-in goes no further.
+   */
+  const joinDirectoryPerson = async (
+    providerId: string,
+    issuer: unknown,
+    accountId: unknown,
+    email: unknown,
+  ): Promise<void> => {
+    if (!directory) return;
+    if (typeof issuer !== "string" || typeof accountId !== "string") return;
+    const arrival: DirectoryArrival = {
+      via: "oauth",
+      providerId,
+      personId: accountId,
+      email: typeof email === "string" ? email : undefined,
+    };
+    const { adapter, internalAdapter } = await storage();
+    const key = { issuer, accountId };
+    if (await internalAdapter.findAccountByKey(key)) return;
+    try {
+      const userId = await adapter.transaction((database) =>
+        directory.personOf(arrival, database),
+      );
+      if (userId) {
+        await internalAdapter.createAccount({ ...key, providerId, userId });
+        return;
+      }
+    } catch (error) {
+      // Said here because the refusal itself will not say why.
+      console.error(
+        JSON.stringify({
+          type: "directory-sign-in-join-failed",
+          provider: providerId,
+          error: String(error),
+        }),
+      );
+    }
+    // Arriving twice at once, the other of the two has just put their account on file.
+    if (await internalAdapter.findAccountByKey(key)) return;
+    const refusal = await directory.refusal(arrival, adapter);
+    if (!refusal) return;
+    await refusals?.remember(refusal);
+    await recordDirectoryRefusal(arrival, refusal);
+  };
+
+  /**
+   * Okta, whose person is the one its signed ID token names.
+   *
+   * Better Auth checks that token, and then, when it carries no address, takes the whole profile from
+   * the userinfo endpoint, by the access token, without checking that the two are about one person. The
+   * access token can be the caller's to choose (`/sign-in/social` with an `idToken`), so somebody else's
+   * from any application in the same Okta would open that person's account. OpenID Connect Core 5.3.2
+   * has the subjects compared, and the answer thrown away when they differ.
+   */
+  const oktaPerson = (provider: ReturnType<typeof okta>) => ({
+    ...provider,
+    accountSubject: async ({
+      tokens,
+      profile,
+    }: {
+      tokens: { idToken?: string | undefined };
+      profile: Record<string, unknown>;
+    }) => {
+      const { sub, email } = profile;
+      if (typeof sub !== "string" || !sub)
+        throw new Error("Okta did not say who signed in");
+      if (tokens.idToken && decodeJwt(tokens.idToken).sub !== sub)
+        throw new Error("Okta's ID token and userinfo are about two people");
+      await joinDirectoryPerson("okta", provider.accountIssuer, sub, email);
+      return sub;
+    },
+  });
+
+  /*
    * The native app signs in through its custom scheme, and the Expo plugin appends the session cookie
    * to that redirect. Any Android app can register the same scheme, so the scheme is trusted only on
    * a deployment that runs the native app (EXPO_PROJECT_ID, as for push). Elsewhere a sign-in can
@@ -413,18 +592,23 @@ export function createAuth(
     /*
      * SCIM 2.0 at /api/auth/scim/v2, only when SCIM_BEARER_TOKEN is set. See scim.ts.
      */
-    ...(scimPluginOptions ? [scim(scimPluginOptions)] : []),
+    ...(scimPlugins
+      ? [scim(scimPlugins.options), scimPlugins.catchUp, scimPlugins.recorder]
+      : []),
+    ...(refusals ? [refusals.plugin, denyListTable] : []),
     ...(config.xiongbaoAccount ? [accountSignInPlugin()] : []),
     electron({ clientID: "xiongbao-desktop", codeExpiresIn: 120 }),
     ...(authConfig.okta
       ? [
           genericOAuth({
             config: [
-              okta({
-                clientId: authConfig.okta.clientId,
-                clientSecret: authConfig.okta.clientSecret,
-                issuer: authConfig.okta.issuer,
-              }),
+              oktaPerson(
+                okta({
+                  clientId: authConfig.okta.clientId,
+                  clientSecret: authConfig.okta.clientSecret,
+                  issuer: authConfig.okta.issuer,
+                }),
+              ),
             ],
           }),
         ]
@@ -447,6 +631,8 @@ export function createAuth(
      * provider an administrator registered even when SAML reports no verified flag.
      */
     sso({
+      // Asked only with a directory: it needs the native transactions that SCIM switches on below.
+      ...(directory ? { resolveUser: directory.resolveUser } : {}),
       provisionUser: async ({ user }) => {
         await seedRole(
           database,
@@ -459,22 +645,6 @@ export function createAuth(
     }),
   ];
 
-  /*
-   * Providers whose address the configured administrator list may trust without a verified flag.
-   *
-   * Entra omits `email_verified` by default, so on an Entra-only deployment the list would otherwise
-   * promote nobody and leave nobody able to promote anyone. A single-tenant directory is the
-   * deployment's own, so its address is its administrator's word; `common`, `organizations` and
-   * `consumers` admit any tenant, whose administrator can write any address, so they are not.
-   * Providers registered through the SSO plugin are trusted in `applyConfiguredAdmin` itself.
-   */
-  const microsoftTenant = authConfig.microsoft?.tenantId.trim().toLowerCase();
-  const addressVouchingProviders: string[] =
-    microsoftTenant &&
-    !["common", "organizations", "consumers"].includes(microsoftTenant)
-      ? ["microsoft"]
-      : [];
-
   const invitations = createInvitationStore(database);
   const signUpGate = createSignUpGate({
     mode: authConfig.signUp,
@@ -482,7 +652,7 @@ export function createAuth(
     allowedEmailDomains: authConfig.allowedEmailDomains,
     directoryProviders: [...addressVouchingProviders, "okta"],
     vouchingProviders: addressVouchingProviders,
-    directoryConnected: Boolean(scimPluginOptions),
+    directoryConnected: Boolean(scimPlugins),
     invitations,
   });
   /**
@@ -534,7 +704,7 @@ export function createAuth(
     });
   };
 
-  return betterAuth({
+  const auth = betterAuth({
     hooks: {
       /*
        * A password sign-up is answered before Better Auth looks the address up. Its own answer to a
@@ -610,6 +780,35 @@ export function createAuth(
           });
           return FORMER_LINK_REFUSAL;
         }
+        /*
+         * An outside sign-in about to join an account by its address, or to make one. Google and
+         * GitHub verify an address, and that is not enough to be somebody the directory manages. One
+         * that has an account already is only asked whether the directory has stopped them.
+         */
+        if (directory && source.method === "oauth") {
+          const { providerId, profile } = source.oauth ?? {};
+          const arrival: DirectoryArrival = {
+            via: "oauth",
+            providerId: providerId ?? "",
+            personId: personIdOf(providerId, profile),
+            email: typeof user.email === "string" ? user.email : undefined,
+          };
+          const known = source.action === "sign-in";
+          const { adapter } = await storage();
+          const refusal = known
+            ? await directory.stopped(
+                arrival,
+                adapter,
+                typeof user.id === "string" ? user.id : undefined,
+              )
+            : await directory.refusal(arrival, adapter);
+          if (refusal) {
+            // The company's own were recorded when the account was looked for, before this.
+            if (known || (providerId !== "okta" && providerId !== "microsoft"))
+              await recordDirectoryRefusal(arrival, refusal);
+            return { error: refusal.code, errorDescription: refusal.message };
+          }
+        }
         const verdict = await decideSignInMethod({
           method: source.method,
           email: typeof user.email === "string" ? user.email : undefined,
@@ -675,6 +874,12 @@ export function createAuth(
       },
     },
     baseURL: authConfig.baseUrl,
+    /*
+     * Nothing here takes a sign-in off an account or joins one to it on request. Left open, somebody in
+     * an account that is not theirs could take the owner's off, or their own, by which what they set
+     * up there is told from the owner's when they are put out (`directory-eviction.ts`).
+     */
+    disabledPaths: ["/unlink-account", "/link-social"],
     onAPIError: { errorURL: signInPage(config, authConfig.baseUrl) },
     secret: authConfig.secret,
     trustedOrigins: [
@@ -702,12 +907,17 @@ export function createAuth(
           scimIdentityTombstones,
           scimSubjects,
           scimUsers,
+          directoryStops,
+          // Read inside its transactions, as is the deny list below.
+          directoryClaims,
           scimProjectionGrants,
           scimGroups,
           scimGroupMembers,
+          // Read inside its transactions (`deny-list.ts`).
+          removals: revokedAccess,
         },
         // The SCIM plugin needs interactive transactions; nothing else here asked for them.
-        transaction: Boolean(scimPluginOptions),
+        transaction: Boolean(scimPlugins),
       }),
       config.keyEncryptionKey,
     ),
@@ -748,7 +958,16 @@ export function createAuth(
               clientId: authConfig.microsoft.clientId,
               clientSecret: authConfig.microsoft.clientSecret,
               tenantId: authConfig.microsoft.tenantId,
-              mapProfileToUser: mapEntraProfile,
+              mapProfileToUser: async (profile: Record<string, unknown>) => {
+                const mapped = mapEntraProfile(profile);
+                await joinDirectoryPerson(
+                  "microsoft",
+                  profile.iss,
+                  profile.oid,
+                  mapped.email,
+                );
+                return mapped;
+              },
               verifyIdToken: async (token: string) =>
                 options.vouchesForMicrosoftToken?.(token) ?? false,
             },
@@ -783,7 +1002,8 @@ export function createAuth(
            * a password by whoever typed the address first; linking would hand the real person's
            * provider sign-in the squatter's account and leave the squatter's password working. A
            * row whose address nobody verified and which holds a password is therefore not joined:
-           * the person signs in with the password they set, or an administrator removes the row.
+           * the person signs in with the password they set, or an administrator removes the row, or
+           * confirms whose it is when the company's directory asks (`directory-claims.ts`).
            */
           before: async (account) => {
             if (account.providerId === "credential") return;
@@ -807,6 +1027,8 @@ export function createAuth(
               )
               .limit(1);
             if (!password) return;
+            // Unless an administrator has made sure of who that is, and this is the sign-in they meant.
+            if (await directory?.confirmed(account)) return;
             await record(auditStore, {
               eventType: "session.refused",
               targetType: "person",
@@ -1067,6 +1289,11 @@ export function createAuth(
               });
             }
 
+            if (directory && (await claims.overtaken(session)))
+              throw new APIError("FORBIDDEN", {
+                message: DIRECTORY_AGAIN_MESSAGE,
+              });
+
             const by = isAccountSignIn()
               ? "xiongbao"
               : await desktopSignIn(database, context);
@@ -1136,6 +1363,29 @@ export function createAuth(
           },
         },
       },
+    },
+  });
+
+  // Typed by what is needed of it: the context's own type repeats every option above.
+  storage = async () => (await auth.$context) as unknown as Storage;
+  return Object.assign(auth, {
+    /**
+     * Whether the company's directory has stopped the person a provider set in the environment calls
+     * `personId`, or this account is not theirs. For whoever takes that provider's word outside a sign-in here (`entra.ts`).
+     */
+    async directoryStopped(
+      providerId: string,
+      personId: string,
+      userId: string,
+    ): Promise<boolean> {
+      if (!directory) return false;
+      const { adapter } = await storage();
+      const refusal = await directory.stopped(
+        { via: "oauth", providerId, personId, email: undefined },
+        adapter,
+        userId,
+      );
+      return refusal !== undefined;
     },
   });
 }

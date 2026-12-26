@@ -6,7 +6,6 @@ import { HANDOFF_KIND } from "../src/agents/handoff";
 import {
   BOT_PAUSED_REASON,
   BotPausedError,
-  botPauseReason,
   checkRunningTurnsForTests,
   configureBotLifecycle,
   createBotLifecycleStore,
@@ -14,6 +13,7 @@ import {
   isBotPaused,
   resetBotLifecycleForTests,
   resolveUpdateRoute,
+  whyNotRun,
 } from "../src/agents/lifecycle";
 import { createBotReset } from "../src/agents/lifecycle-reset";
 import {
@@ -384,7 +384,7 @@ describe("pause", () => {
 
       // Paused as well, it is still paused once they agree, so that is the reason given.
       await as(owner, () => lifecycle.pause(owner, bot));
-      expect(await as(owner, () => botPauseReason(owner, bot))).toBe(
+      expect(await as(owner, () => whyNotRun(owner, bot))).toBe(
         BOT_PAUSED_REASON,
       );
       await as(owner, () => lifecycle.resume(owner, bot));

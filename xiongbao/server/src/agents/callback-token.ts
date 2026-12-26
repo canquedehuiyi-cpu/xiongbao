@@ -145,6 +145,13 @@ export type RunAssertion = {
    * them, and the Bot's call may be answered by another, or by this one after a restart.
    */
   endsWithAccount?: string;
+  /**
+   * When the work this run does was accepted, or began to wait. A Bot can take seconds to get ready before
+   * its assertion is signed: its person's account disabled and given back in between ended the run all the
+   * same, and judged by when it was signed the assertion would work again. One signed before this existed
+   * is judged by that.
+   */
+  acceptedAt?: number;
 };
 
 type SignedRun = RunAssertion & { exp: number };
@@ -236,10 +243,22 @@ export function readRunAssertion(
       ...(typeof payload.endsWithAccount === "string" && payload.endsWithAccount
         ? { endsWithAccount: payload.endsWithAccount }
         : {}),
+      ...(typeof payload.acceptedAt === "number"
+        ? { acceptedAt: payload.acceptedAt }
+        : {}),
     };
   } catch {
     return null;
   }
+}
+
+/** When an assertion was minted. For one `readRunAssertion` has just read. */
+export function mintedAt(signed: unknown, encryptionKey: string): number {
+  const value = verify(String(signed), encryptionKey, RUN_LABEL) ?? "";
+  const { exp } = JSON.parse(
+    Buffer.from(value, "base64url").toString("utf8"),
+  ) as SignedRun;
+  return exp - RUN_TTL_MS;
 }
 
 /**
@@ -319,6 +338,8 @@ export type CallVerdict =
       run: RunAssertion;
       /** The token holder's stamp, when a Bot's own token proved the call; see {@link callbackFrameFor}. */
       botTenant?: string;
+      /** When this deployment signed the run. */
+      signedAt: number;
     }
   | { ok: false; status: 401 | 403; reason: string };
 
@@ -408,6 +429,11 @@ export async function authoriseAgentCall(options: {
   legacyToken?: string;
   /** Which agent holds a token hash, if any, and its profile's stamp. */
   lookup: (hash: string) => Promise<CallbackTokenHolder | null>;
+  /**
+   * Whether a person has had access without a break since then. When somebody's access is taken away
+   * their runs end with it, and an agent on another server may be the last to hear.
+   */
+  accessHeldSince?: (personId: string, at: number) => Promise<boolean>;
   now?: number;
 }): Promise<CallVerdict> {
   const { presented, run, encryptionKey, legacyToken, lookup, now } = options;
@@ -445,6 +471,25 @@ export async function authoriseAgentCall(options: {
     };
   }
 
+  // As good as expired, and answered the same. Not known is not held: nothing runs on a guess.
+  let held: boolean | undefined;
+  try {
+    held = await options.accessHeldSince?.(
+      assertion.actorId,
+      assertion.acceptedAt ?? mintedAt(run, encryptionKey),
+    );
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        type: "agent-call-access-unread",
+        error: error instanceof Error ? error.name : "UnknownError",
+      }),
+    );
+    held = false;
+  }
+  if (held === false)
+    return { ok: false, status: 401, reason: "Not authorised." };
+
   return {
     ok: true,
     botId: assertion.botId,
@@ -452,6 +497,7 @@ export async function authoriseAgentCall(options: {
     initiator: assertion.initiator,
     run: assertion,
     ...(caller.tenantId !== undefined ? { botTenant: caller.tenantId } : {}),
+    signedAt: mintedAt(run, encryptionKey),
   };
 }
 

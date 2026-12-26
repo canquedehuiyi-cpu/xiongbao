@@ -5,8 +5,8 @@ import { AccountCutError } from "../xiongbao-account/sign-in";
 import {
   NO_PROJECT,
   NOT_A_WRITER,
-  type ProjectWikiRunner,
   ProjectWikiRefusal,
+  type ProjectWikiRunner,
 } from "./runner";
 import type { writersFor } from "./writers";
 

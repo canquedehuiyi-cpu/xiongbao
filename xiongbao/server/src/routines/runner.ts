@@ -29,12 +29,13 @@
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
-import { botPauseReason } from "../agents/lifecycle";
+import { voidedAt, whyNotRun } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { ChannelStore } from "../channels/routes";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant, runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import {
   conversationBusy,
   type HoldConversation,
@@ -42,9 +43,11 @@ import {
   type Try,
   WAIT_AT_MOST_MS,
 } from "../threads/one-at-a-time";
+import { untilRecorded } from "../threads/stopped-runs";
 import {
   type SignInOfWork,
   WORK_CUT_REASON,
+  type WorkSignIn,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
 import type { RoutineRunContext, RoutineStore } from "./store";
@@ -323,6 +326,20 @@ export function createRoutineRunner(options: {
      * the routines page can show it as broken, and the person can point it somewhere else.
      */
     const channel = await channelStore.get(owner, channelId);
+
+    /*
+     * Spec J5: an administrator's ban freezes this workspace's work, and a clock is the one thing that
+     * would otherwise ignore it. Like the ceiling and a paused Bot, the firing is `skipped` rather than
+     * `failed` — the routine is fine and the integration is not broken; the person is barred. This firing
+     * is not made up once they are back; the routine goes on with its next.
+     *
+     * Asked before a missing channel is: a shared group is out of the sight of somebody who is out, and
+     * would read as gone.
+     */
+    if (await accessRevokedOf?.(ownerUserId)) {
+      await routineStore.finishRun(routineRunId, "skipped", VOIDED_REASON);
+      return;
+    }
     if (!channel) {
       await routineStore.finishRun(
         routineRunId,
@@ -332,31 +349,21 @@ export function createRoutineRunner(options: {
       return;
     }
 
-    /*
-     * Spec J5, asked first: an administrator's ban freezes this workspace's work, and a clock is the
-     * one thing that would otherwise ignore it. Like the ceiling and a paused Bot, the firing is
-     * `skipped` rather than `failed` — the routine is fine and the integration is not broken; the
-     * person is barred, and the next ban lift should resume the same routine rather than a repaired one.
-     */
-    if (await accessRevokedOf?.(ownerUserId)) {
-      await routineStore.finishRun(
-        routineRunId,
-        "skipped",
-        "access to this workspace has been revoked",
-      );
-      return;
-    }
-
     const signIn = await options.signInOf?.(ownerUserId, context);
+    /** One that stood in line for its conversation was accepted when it first got there. */
+    const accepted = ({ via, since = waitingSince }: WorkSignIn) => ({
+      via,
+      since: Math.min(since, waitingSince),
+    });
     if (signIn?.cut) {
       await routineStore.finishRun(routineRunId, "skipped", WORK_CUT_REASON);
       return;
     }
 
     // A paused Bot's firing is skipped, not failed, so a long pause never trips the fatigue rule.
-    const paused = await botPauseReason(ownerUserId, agentId);
-    if (paused) {
-      await routineStore.finishRun(routineRunId, "skipped", paused);
+    const refused = await whyNotRun(ownerUserId, agentId);
+    if (refused) {
+      await routineStore.finishRun(routineRunId, "skipped", refused);
       return;
     }
     /*
@@ -518,12 +525,14 @@ export function createRoutineRunner(options: {
             cardOwnedByCaller: carded,
           });
         ({ replyText, ...produced } = await (signIn
-          ? withWorkSignIn(ownerUserId, signIn.via, turn)
+          ? withWorkSignIn(ownerUserId, accepted(signIn), turn)
           : turn()));
         // Stopped half-way by its person: what it had said is not this firing's result.
         if (produced.stopped) throw new Error(RUN_ENDED_EARLY);
       } catch (error) {
-        if (error instanceof HeadlessToolSuspension) {
+        // Its owner's account was disabled while it ran, back already or not.
+        const voided = await accessRevokedOf?.(ownerUserId).catch(() => false);
+        if (error instanceof HeadlessToolSuspension && !voided) {
           await routineStore.finishRun(
             routineRunId,
             "waiting",
@@ -555,6 +564,29 @@ export function createRoutineRunner(options: {
           await say(error.message);
           return;
         }
+        // Void, whatever it had stopped for, and nothing for the fatigue rule.
+        if (voided) {
+          await routineStore.finishRun(routineRunId, "skipped", VOIDED_REASON);
+          if (carded && board)
+            await board
+              .finished({
+                tenantId: context.tenantId,
+                runRef: routineRunId,
+                failed: true,
+                voided: voidedAt(error),
+              })
+              .catch((boardError) =>
+                console.error(
+                  JSON.stringify({
+                    type: "routine-board-close-failed",
+                    routineId,
+                    routineRunId,
+                    reason: reasonOf(boardError),
+                  }),
+                ),
+              );
+          return;
+        }
         // The person wrote in the conversation as this was about to start: theirs goes first.
         if (conversationBusy(error)) return inUse();
         const reason = reasonOf(error);
@@ -576,7 +608,9 @@ export function createRoutineRunner(options: {
           failures = await routineStore.consecutiveFailures(routineId);
           if (failures >= FATIGUE_LIMIT) {
             // A dead integration should not burn model spend for ever.
-            await routineStore.setEnabled(ownerUserId, routineId, false);
+            await routineStore.setEnabled(ownerUserId, routineId, false, {
+              byItself: true,
+            });
             switchedOff = true;
           }
         } catch (fatigueError) {
@@ -637,7 +671,8 @@ export function createRoutineRunner(options: {
        * order can lose the run row — this one is the browser's order: what was said lands in the
        * channel, and then the firing is closed.
        */
-      await say(replyText);
+      // Empty when it ended by handing its card in: that is on the card, not a line to say.
+      if (replyText) await say(replyText);
       await routineStore.finishRun(routineRunId, "succeeded");
       if (carded && board) {
         await board
@@ -646,6 +681,9 @@ export function createRoutineRunner(options: {
             runRef: routineRunId,
             // What the firing drew or handed over, for the person who opens 查收结果 (spec A9).
             deliverableRef: deliverableRefOf(produced),
+            // Its owner's account was disabled and is back since it answered: the card says void, and so
+            // does the run.
+            onlyUnsettled: true,
           })
           .catch((boardError) =>
             console.error(
@@ -661,7 +699,10 @@ export function createRoutineRunner(options: {
     }
   }
 
-  /** The card of a firing that will not start after all, opened before it was sent back to wait. */
+  /**
+   * The card of a firing that will not start after all, opened before it was sent back to wait. Void, when
+   * its owner's account was disabled meanwhile: it says so then, and is not counted.
+   */
   async function closeUnstarted(
     firing: Pick<WaitingFiring, "routineRunId" | "tenantId">,
   ): Promise<void> {
@@ -671,6 +712,9 @@ export function createRoutineRunner(options: {
         runRef: firing.routineRunId,
         failed: true,
         onlyUnsettled: true,
+        ...((await accessRevokedOf?.(firing.tenantId).catch(() => false))
+          ? { voided: "not begun" as const }
+          : {}),
       }),
     );
   }
@@ -706,7 +750,7 @@ export function createRoutineRunner(options: {
        * alternative is a firing that vanishes without a line anywhere.
        */
       try {
-        const waits = await runOnce(routineRunId);
+        const waits = await untilRecorded(() => runOnce(routineRunId));
         if (waits && (await options.conversation?.keep(waits)) === false) {
           await runAsTenant(waits.tenantId, () =>
             routineStore.finishRun(

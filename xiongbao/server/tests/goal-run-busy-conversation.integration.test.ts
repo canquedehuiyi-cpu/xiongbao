@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { AbstractAgent, type RunAgentInput } from "@ag-ui/client";
 import { and, eq, inArray } from "drizzle-orm";
 import { EMPTY } from "rxjs";
+import { PERSON_QUESTION_WAITING } from "../src/approvals/question-resume";
 import { createDatabase } from "../src/db/client";
 import { agents, users } from "../src/db/schema/core";
 import { responsibilityRuns } from "../src/db/schema/responsibilities";
@@ -89,6 +90,8 @@ let busyFor = 0;
 let retryable = true;
 const acquired: string[] = [];
 const replies: string[] = [];
+/** Whose doing each turn was, as the tools it calls are told. */
+const initiators: unknown[] = [];
 
 const intelligence = {
   getOrCreateThread: async () => ({}),
@@ -127,7 +130,10 @@ const engine = createServerResponsibilityEngine({
     stop: async () => true,
   } as never,
   componentCatalog: { names: new Set(), toolsForTurn: async () => [] },
-  buildAgentFor: async () => new Agent({ agentId: botId }),
+  buildAgentFor: async ({ initiator }) => {
+    initiators.push(initiator);
+    return new Agent({ agentId: botId });
+  },
   actorFor: async (id) => ({ id, role: "user" }),
   computerGateway: undefined,
   agentProfileStore: {} as never,
@@ -198,6 +204,7 @@ beforeEach(() => {
   retryable = true;
   acquired.length = 0;
   replies.length = 0;
+  initiators.length = 0;
 });
 
 afterAll(async () => {
@@ -236,6 +243,64 @@ test("a run refused because its conversation is busy waits, then runs once it is
   expect(acquired).toHaveLength(1);
   expect(replies).toEqual(["Checked the releases."]);
 });
+
+/*
+ * What it does then counts from there (`threads/called-off.ts`): the run may wait for its conversation, and
+ * they may say 「停止」 meanwhile. What it switches off is their word where they had told it something
+ * (`switchedOffBy` in agents/run-mode.ts).
+ */
+const AT = "2026-12-01T08:00:00.000Z";
+test.each([
+  [PERSON_QUESTION_WAITING, { said: true, at: AT }, { said: true, at: AT }],
+  // Answered under a version that did not say when.
+  [PERSON_QUESTION_WAITING, undefined, { said: true }],
+  ["approval", { at: AT }, { at: AT }],
+  ["approval", { turn: "the-turn-before" }, { turn: "the-turn-before" }],
+  ["approval", undefined, undefined],
+] as const)(
+  "a run that waited on %s and is answered with %j goes on knowing how its person came back to it",
+  async (kind, given, resumed) => {
+    const runId = await runNow();
+    await sweep();
+    const { responsibilityId } = await runOf(runId);
+    const own = { kind: "responsibility", id: responsibilityId };
+    const toolCallId = `call-${runId}`;
+    await database
+      .update(responsibilityRuns)
+      .set({
+        status: "waiting",
+        waiting: {
+          kind,
+          continuation: {
+            runId,
+            threadId: `${prefix}-thread`,
+            toolCallId,
+            toolName: "a_tool",
+            args: {},
+            messages: [{ id: "u", role: "user", content: "do it" }],
+            state: {},
+            context: [],
+            forwardedProps: {},
+            initiator: own,
+          },
+        },
+      })
+      .where(eq(responsibilityRuns.id, runId));
+    expect(
+      await store.resumeWaiting(
+        ownerId,
+        runId,
+        { content: "The person answered: 把它停掉。" },
+        given,
+      ),
+    ).toBe(true);
+    await sweep();
+    expect(initiators).toEqual([
+      own,
+      { ...own, ...(resumed ? { resumed } : {}) },
+    ]);
+  },
+);
 
 test("a conversation that stays busy past the waits fails the run in words a person reads", async () => {
   busyFor = Number.POSITIVE_INFINITY;

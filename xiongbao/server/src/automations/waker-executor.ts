@@ -25,7 +25,10 @@
 
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { WakerFlowPlan } from "../../../shared/wakerflows";
-import { isBotPaused as defaultIsBotPaused } from "../agents/lifecycle";
+import {
+  isBotPaused as defaultIsBotPaused,
+  voidedAt,
+} from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { AgentChannel, ChannelStore } from "../channels/routes";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
@@ -35,6 +38,7 @@ import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import type { TurnRunner } from "../routines/runner";
 import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import {
   askAgainIn,
   conversationBusy,
@@ -43,6 +47,7 @@ import {
   type Try,
   WAIT_AT_MOST_MS,
 } from "../threads/one-at-a-time";
+import { untilRecorded } from "../threads/stopped-runs";
 import { markUntrusted } from "../untrusted-content";
 import { automationFlowInputs } from "../wakerflows/plan";
 import type { WakerFlowStore } from "../wakerflows/store";
@@ -55,7 +60,7 @@ import {
   WORK_CUT_REASON,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
-import { automationFiringInitiator } from "./initiator";
+import { automationFiringInitiator, firingOfInitiator } from "./initiator";
 import {
   type AutomationFiring,
   type AutomationStore,
@@ -63,6 +68,8 @@ import {
 } from "./store";
 import type { AutomationEvent } from "./sweep";
 import { AutomationRefusedError, type AutomationTargetExecutor } from "./types";
+
+export { automationFiringInitiator, firingOfInitiator };
 
 /** Consecutive failed firings after which an automation stops being fired (C3). */
 export const AUTOMATION_BREAKER_LIMIT = 10;
@@ -75,7 +82,7 @@ export const AUTOMATION_SKIPPED_BOT_PAUSED =
 export const AUTOMATION_ONCE_CONSENT_DUE =
   "到点时你还没有同意《用户协议》和《隐私政策》，没有执行。同意以后请重新安排。";
 export const AUTOMATION_SKIPPED_SWITCHED_OFF =
-  "等待对话空出来的时候，这个自动任务被停用了，本次没有执行。";
+  "等待对话空出来的时候，这个自动任务已经停用或者到期了，本次没有执行。";
 export const AUTOMATION_FLOW_UNAVAILABLE =
   "WakerFlow 自动执行尚未开放，本次自动任务没有执行。";
 export const AUTOMATION_FLOW_GONE =
@@ -137,7 +144,7 @@ export type WakerAutomationExecutorDeps = {
   hold?: HoldConversation;
   board?: AutomationBoard;
   quota?: Pick<QuotaService, "assertCapacity">;
-  accessRevokedOf?: (userId: string) => Promise<boolean>;
+  accessRevokedOf?: (userId: string, since?: number) => Promise<boolean>;
   /** 这件活凭哪种登录安排的，是不是因为熊宝账号断开了不能跑（`xiongbao-account/sign-in.ts`）。 */
   signInOf?: SignInOfWork;
   isBotPaused?: (ownerUserId: string, agentId: string) => Promise<boolean>;
@@ -283,21 +290,24 @@ export function createWakerAutomationExecutor(
     // Switched off or deleted while it waited. One that switched itself off with its last run is not, but it
     // ends like the others once its person's 熊宝 account was cut, even if that is back by now.
     if (waited && store.get) {
-      const now = await store.get(automation.id);
-      const spent = now !== null && exhausted(now, new Date()) === "max_runs";
+      // Before the automation is read: a cut pauses it in the same moment, and that is what is said.
       const cut =
         (await deps.signInOf?.(ownerUserId, automation))?.cut ||
         (await cutSinceNoted(ownerUserId, firing.id, async () => false));
-      if (cut || (!now?.enabled && !spent)) {
+      const now = await store.get(automation.id);
+      const spent = now !== null && exhausted(now, new Date()) === "max_runs";
+      const off = !now?.enabled && !spent;
+      if (cut || off) {
         await store.finishFiring(
           firing.id,
           "skipped",
-          // Not every one the cut ends is paused by it: one is used up, or its person has no other sign-in.
-          !cut
-            ? AUTOMATION_SKIPPED_SWITCHED_OFF
-            : now?.enabled || spent
-              ? QUEUED_CUT_REASON
-              : WORK_CUT_REASON,
+          // Not every one the cut ends is paused by it: one is used up, its person has no other sign-in, or
+          // had paused it before.
+          !off
+            ? QUEUED_CUT_REASON
+            : now?.accountPausedAt
+              ? WORK_CUT_REASON
+              : AUTOMATION_SKIPPED_SWITCHED_OFF,
         );
         return;
       }
@@ -341,7 +351,12 @@ export function createWakerAutomationExecutor(
     }
 
     async function closeCard(
-      input: { failed?: boolean; deliverableRef?: unknown } = {},
+      input: {
+        failed?: boolean;
+        deliverableRef?: unknown;
+        voided?: "begun" | "not begun";
+        onlyUnsettled?: boolean;
+      } = {},
     ) {
       if (!carded || !board) return;
       try {
@@ -477,7 +492,7 @@ export function createWakerAutomationExecutor(
             inputs,
           });
         ({ status, error: reason } = await (signIn
-          ? withWorkSignIn(ownerUserId, signIn.via, start)
+          ? withWorkSignIn(ownerUserId, signIn, start)
           : start()));
       } catch (error) {
         if (error instanceof QuotaExceeded) {
@@ -624,12 +639,16 @@ export function createWakerAutomationExecutor(
           cardOwnedByCaller: carded,
         });
       ({ replyText, ...produced } = await (signIn
-        ? withWorkSignIn(ownerUserId, signIn.via, turn)
+        ? withWorkSignIn(ownerUserId, signIn, turn)
         : turn()));
       // Stopped half-way by its person: what it had said is not this firing's result.
       if (produced.stopped) throw new Error(RUN_ENDED_EARLY);
     } catch (error) {
-      if (error instanceof HeadlessToolSuspension) {
+      // Its owner's account was disabled while it ran, back already or not.
+      const voided = await deps
+        .accessRevokedOf?.(ownerUserId)
+        .catch(() => false);
+      if (error instanceof HeadlessToolSuspension && !voided) {
         if (waitsAtComputer(error.waiting)) {
           /*
            * Not done, but nothing is broken: its person may come later and the Bot then finishes, day after
@@ -646,16 +665,28 @@ export function createWakerAutomationExecutor(
         await say(error.message);
         return;
       }
+      // Void, whatever it had stopped for, and nothing for the breaker to count.
+      if (voided) {
+        await store.finishFiring(firing.id, "skipped", VOIDED_REASON);
+        await closeCard({ failed: true, voided: voidedAt(error) });
+        return;
+      }
       // The person wrote in the conversation as this was about to start: theirs goes first.
       if (conversationBusy(error)) return inUse();
       await fail(reasonOf(error));
       return;
     }
 
-    await say(replyText);
+    // Empty when it ended by handing its card in: that is on the card, not a line to say.
+    if (replyText) await say(replyText);
     await store.finishFiring(firing.id, "succeeded");
     const deliverableRef = deliverableRefOf(produced);
-    await closeCard(deliverableRef ? { deliverableRef } : {});
+    // Its owner's account was disabled and is back since it answered: the card says void, and so does
+    // the firing.
+    await closeCard({
+      onlyUnsettled: true,
+      ...(deliverableRef ? { deliverableRef } : {}),
+    });
   }
 
   /*
@@ -719,20 +750,31 @@ export function createWakerAutomationExecutor(
                     runRef: firing.id,
                     failed: true,
                     onlyUnsettled: true,
+                    // Void, when its owner's account was disabled while it waited: it says so, and is not counted.
+                    ...((await deps
+                      .accessRevokedOf?.(ownerUserId, since)
+                      .catch(() => false))
+                      ? { voided: "not begun" as const }
+                      : {}),
                   })
                   .catch((error: unknown) =>
                     log("automation-board-close-failed", firing, error),
                   );
               };
               try {
-                outcome = await runAsOwner(
-                  firing,
-                  ownerUserId,
-                  event,
-                  since,
-                  queued || since !== undefined,
-                  taken,
-                );
+                const fire = () =>
+                  runAsOwner(
+                    firing,
+                    ownerUserId,
+                    event,
+                    since,
+                    queued || since !== undefined,
+                    taken,
+                  );
+                // A WakerFlow only starts here: its steps go on past this, and each records its own end.
+                outcome = await (target.kind === "waker"
+                  ? untilRecorded(fire)
+                  : fire());
               } finally {
                 await taken.held?.release();
                 // Also when it could not be read whether it is still wanted: nobody else closes that card.
