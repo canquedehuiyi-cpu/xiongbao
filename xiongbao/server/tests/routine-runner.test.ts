@@ -916,6 +916,7 @@ describe("the circuit breaker on the card", () => {
     expect(closes[0]?.input).toEqual({
       tenantId: CONTEXT.tenantId,
       runRef: RUN_ID,
+      onlyUnsettled: true,
     });
   });
 });
