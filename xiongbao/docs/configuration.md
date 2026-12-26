@@ -765,6 +765,7 @@ A directory such as Okta or Entra ID can create, update and remove people throug
 | `SCIM_BEARER_TOKEN`      | The token the directory sends as a bearer token. Setting it switches SCIM on.                              |
 | `SCIM_BEARER_TOKEN_NEXT` | Optional second token accepted beside the first, so the directory can move to a new one before the old one is removed. |
 | `SCIM_CONNECTION_ID`     | The name of the directory connection. Defaults to `directory`.                                             |
+| `SCIM_SIGN_IN_PROVIDER`  | Which company sign-in the directory's people use: `okta`, `microsoft`, or the id a SAML or OIDC provider was registered under. Needed for anybody the directory creates to sign in. |
 
 A person the directory creates gets the `user` role, or `admin` when their address is in
 `INITIAL_ADMIN_EMAILS`, and still signs in through the company's identity provider: SCIM creates no
@@ -780,6 +781,46 @@ their own: nobody is let in while one of them still has that person out. Restori
 XiongBao Work therefore does nothing while the directory has them deactivated, and the member list says
 so. An administrator can let them in again once the directory reactivates or deletes them, or SCIM is
 off.
+
+**The directory and the sign-in have to call a person by the same id.** The first time somebody the
+directory created signs in, they are matched by the `externalId` the directory sent, never by their
+address: an address can pass to somebody else, and any provider can claim one. So `externalId` has to
+be the id the sign-in carries, and an id with an `@` in it is not accepted as one. The id is taken only
+from the sign-in `SCIM_SIGN_IN_PROVIDER` names, because another company's provider can put any value in
+it. That is never guessed, even with a single company sign-in: unset, everybody the directory creates is
+refused.
+
+| Company sign-in                                  | `externalId` has to equal                                                                 |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| Okta, or another OIDC provider                   | The ID token's `sub`. Okta uses its own user id for both.                                 |
+| Microsoft Entra, by OIDC                         | The person's object id. In the provisioning mappings, map `objectId` to `externalId`; the mapping Entra starts with sends the mail nickname. |
+| SAML                                             | The `NameID`. In Entra, set the unique user identifier to `user.objectid` as well.        |
+
+Change these before the directory sends its first people, or have it send them again afterwards. The same
+id stops somebody the directory deactivates, whichever address they arrive with. Google,
+GitHub and Microsoft open to every tenant (`common`, `organizations`, `consumers`) are nobody's
+directory, and do not let its people in.
+
+**People who were here before the directory.** When the directory sends somebody who has an account
+already, it takes that account over instead of making a second one, on the same proof: they have signed in
+through the sign-in `SCIM_SIGN_IN_PROVIDER` names, and it carried the `externalId` the directory sends. From
+then on deactivating them there stops them here, and their XiongBao Work groups are the directory's: groups
+an administrator had set by hand are replaced. Their address stays the one they have, and somebody an
+administrator removed stays out. Whoever left and comes back under the same id gets their account back the
+same way.
+
+Where nothing shows that, the directory is answered with `409`, the account is left as it is, and
+`person.provision_refused` is on the audit trail (once a day for an address, because directories keep
+asking). The directory cannot stop such an account when its person leaves: an administrator has to remove
+them. It is what happens to somebody who has only a password, or signs in with GitHub or Google, or comes
+back under a new id. Sharing an address is not proof. Somebody who signs in once through the company
+sign-in, and has it added to their account, is taken over the next time the directory asks.
+
+A sign-in that uses an address the directory manages without proving to be that person is refused with
+`directory_person_not_matched`, and one for somebody deactivated or deleted there with
+`directory_person_inactive`. With Okta or Microsoft set in the environment the first can also read
+`account_not_linked`. Each is on the audit trail as `session.refused`, with what did not match. With
+SCIM on, a registered OIDC provider also has to return an ID token.
 
 ## One Bot handing work to another
 

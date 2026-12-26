@@ -45,6 +45,8 @@ export const REFUSED_EVENT_TYPES = [
   "credential.rotation_refused",
   /** A revoked person still holding a bookmark, or an address outside the deployment. */
   "session.refused",
+  /** Somebody the company's directory could not take over, whose leaving it cannot act on either. */
+  "person.provision_refused",
   /** A Bot asked for a computer of its own by somebody without "Isolated Bots", or that has no owner. */
   "bot.isolation_refused",
   /** A run that would have sent more tools than its model accepts, never sent to it. */
@@ -120,8 +122,8 @@ export const COMPUTER_ACTION_EVENT_TYPES = [
  */
 export {
   CALLS_RECORDED_AS_CHANGES,
-  XIONGBAO_WORKING_EVENT_TYPES,
   oneRowPerAction,
+  XIONGBAO_WORKING_EVENT_TYPES,
 } from "@xiongbao/shared/activity-rows";
 
 export type AuditOutcome = "refused" | "did-not-happen" | "allowed";

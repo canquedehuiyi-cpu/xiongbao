@@ -184,6 +184,7 @@ export const AUDIT_EVENT_WORDS: Readonly<Record<string, string>> = {
   "model_pricing.updated": "更新模型参考单价",
   "person.admin_by_configuration": "设为管理员",
   "person.provisioned": "添加成员",
+  "person.provision_refused": "添加成员",
   "person.deprovisioned": "移除成员",
   "person.reprovisioned": "重新添加成员",
   "audit.exported": "导出事件",
