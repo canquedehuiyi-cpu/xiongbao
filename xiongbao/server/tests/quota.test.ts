@@ -218,6 +218,7 @@ test("the second machine is refused, and the pairing code survives it", async ()
         code: first,
         deviceId: `${suite}-m1`,
         name: "Studio",
+        keepsAccountsApart: true,
       })
     ).status,
   ).toBe(201);
@@ -227,7 +228,12 @@ test("the second machine is refused, and the pairing code survives it", async ()
     runnerRoutes,
     "POST",
     "/register",
-    { code: second, deviceId: `${suite}-m2`, name: "Laptop" },
+    {
+      code: second,
+      deviceId: `${suite}-m2`,
+      name: "Laptop",
+      keepsAccountsApart: true,
+    },
   );
   expect(over.status).toBe(402);
   expect(over.body).toMatchObject({ metric: "devices", used: 1, limit: 1 });
@@ -246,7 +252,12 @@ test("the second machine is refused, and the pairing code survives it", async ()
     runnerRoutes,
     "POST",
     "/register",
-    { code: second, deviceId: `${suite}-m2`, name: "Laptop" },
+    {
+      code: second,
+      deviceId: `${suite}-m2`,
+      name: "Laptop",
+      keepsAccountsApart: true,
+    },
   );
   expect(after.status).toBe(201);
   expect((await quota.usageFor(tenant)).devices).toBe(2);

@@ -167,6 +167,7 @@ test("a computer paired before can be connected again when the workspace page as
 
 test("changing the server says what is lost, and nothing about a device record there never was", () => {
   expect(forgetWarning(true)).toContain("「设置 › 电脑与设备」里手动移除");
+  expect(forgetWarning(true)).toContain("不会给别的账号用");
   expect(forgetWarning(false)).not.toContain("设备");
 });
 

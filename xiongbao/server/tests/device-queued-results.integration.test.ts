@@ -496,7 +496,9 @@ test("a removed computer never carries out what waited for it, and the conversat
   const said = notices(await messagesOf(asked.tenant, asked.threadId));
   expect(said).toHaveLength(1);
   expect(String(said[0]?.content)).toContain("echo kept");
-  expect(String(said[0]?.content)).toContain("电脑就被移除了");
+  expect(String(said[0]?.content)).toContain(
+    "电脑就被移除、换了账号或换了服务器地址",
+  );
   expect(String(said[0]?.content)).toContain("没有执行");
 
   // Asked for in the same moment, and so written down after the removal: nothing on this server did
@@ -512,6 +514,122 @@ test("a removed computer never carries out what waited for it, and the conversat
   expect(await queue.pending(target)).toBe(0);
   // Nothing about it is uncertain, so the computer takes new work.
   expect(await queue.uncertain(target)).toBe(0);
+});
+
+test("a computer that became somebody else's never carries out what the one before asked of it", async () => {
+  const asked = await conversation("handed-on");
+  const target = { tenantId: asked.tenant, deviceId: "shared-laptop" };
+  await runAsTenant(asked.tenant, () =>
+    database.insert(users).values({
+      id: asked.tenant,
+      email: `${asked.tenant}@example.test`,
+      name: "Owner",
+    }),
+  );
+  const { channel, results } = deployment();
+  const announced: Promise<number>[] = [];
+  const store = createDeviceStore(database, {
+    onRevoked: (revoked) => {
+      channel.revoke(revoked);
+      announced.push(results.announce(revoked));
+    },
+  });
+  const pairedBy = async (person: string) => {
+    const { code } = await store.mintPairCode(asked.tenant, person);
+    const paired = await store.redeemPairCode({
+      code,
+      deviceId: target.deviceId,
+      name: "共用电脑",
+      platform: "win32",
+    });
+    if (!paired) throw new Error("The computer was not paired.");
+  };
+
+  await pairedBy("person-a");
+  await runCommand(gatewayFor(channel, target), asked, "echo for-a");
+  expect(await queue.pending(target)).toBe(1);
+
+  await pairedBy("person-b");
+  expect(await queue.pending(target)).toBe(0);
+  await Promise.all(announced);
+  const said = notices(await messagesOf(asked.tenant, asked.threadId));
+  expect(said).toHaveLength(1);
+  expect(String(said[0]?.content)).toContain("没有执行");
+
+  const now = machine(channel, target, { ok: true, output: {} });
+  now.attach();
+  await channel.flush(target);
+  await settle(100);
+  expect(now.frames.filter((frame) => frame.type === "action")).toEqual([]);
+
+  // Nor when the first one is back: it was given up, and said so.
+  await pairedBy("person-a");
+  await channel.flush(target);
+  await settle(100);
+  expect(now.frames.filter((frame) => frame.type === "action")).toEqual([]);
+  expect(await queue.uncertain(target)).toBe(0);
+});
+
+test("a computer that was another tenant's for a while does not carry out, when it is back, what waited meanwhile", async () => {
+  const asked = await conversation("back-again");
+  const other = await conversation("in-between");
+  const target = { tenantId: asked.tenant, deviceId: "lent-laptop" };
+  await runAsTenant("platform", () =>
+    database.insert(users).values(
+      [asked.tenant, other.tenant].map((id) => ({
+        id,
+        email: `${id}@example.test`,
+        name: "Owner",
+      })),
+    ),
+  );
+  const { channel, results } = deployment();
+  const announced: Promise<number>[] = [];
+  const store = createDeviceStore(database, {
+    onRevoked: (revoked) => {
+      channel.revoke(revoked);
+      announced.push(results.announce(revoked));
+    },
+  });
+  const pairedBy = async (person: string, openAccount?: string | null) => {
+    const { code } = await store.mintPairCode(person, person);
+    const paired = await store.redeemPairCode({
+      code,
+      deviceId: target.deviceId,
+      name: "借出去的电脑",
+      platform: "win32",
+      openAccount,
+    });
+    if (!paired) throw new Error("The computer was not paired.");
+    return paired.account;
+  };
+
+  const account = await pairedBy(asked.tenant);
+  await runCommand(gatewayFor(channel, target), asked, "echo before");
+  // The same person pairs it again, with nobody in between: what waits goes on waiting.
+  await pairedBy(asked.tenant);
+  await pairedBy(asked.tenant, account);
+  expect(await queue.pending(target)).toBe(1);
+
+  await pairedBy(other.tenant);
+  await pairedBy(asked.tenant);
+  expect(await queue.pending(target)).toBe(0);
+  await Promise.all(announced);
+  const said = notices(await messagesOf(asked.tenant, asked.threadId));
+  expect(said).toHaveLength(1);
+  expect(String(said[0]?.content)).toContain("换了账号");
+
+  // Lent to somebody on another server, which only the computer itself can say.
+  await runCommand(gatewayFor(channel, target), asked, "echo again");
+  expect(await queue.pending(target)).toBe(1);
+  await pairedBy(asked.tenant, null);
+  expect(await queue.pending(target)).toBe(0);
+
+  const now = machine(channel, target, { ok: true, output: {} });
+  now.attach();
+  await channel.flush(target);
+  await settle(100);
+  expect(now.frames.filter((frame) => frame.type === "action")).toEqual([]);
 });
 
 test("another tenant never sees the result, and a conversation that is not the asker's is never written", async () => {

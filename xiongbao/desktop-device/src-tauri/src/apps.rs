@@ -123,6 +123,12 @@ pub fn apps_of(reply: &Value) -> Vec<Value> {
     reply["apps"].as_array().cloned().unwrap_or_default()
 }
 
+/// The apps of the account this computer is connected to, and how many are no longer among them
+/// (`roots::Held`).
+pub fn listing_of(reply: &Value) -> Value {
+    serde_json::json!({ "apps": apps_of(reply), "held": reply["held"] })
+}
+
 // --- app discovery (sub-project 3) ---
 /// The `candidates` list of a discovery reply (empty when it has none).
 pub fn candidates_of(reply: &Value) -> Vec<Value> {

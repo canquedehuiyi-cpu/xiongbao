@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
   type DeviceApp,
@@ -179,9 +179,21 @@ export type DeviceStore = {
       deviceId: string;
       name: string;
       platform: string | null;
+      /**
+       * Whose things lie open on the computer, as {@link accountName} names it: null when they are
+       * nobody's or an account's on another server, undefined when it did not say.
+       */
+      openAccount?: string | null | undefined;
+      /** Those things are in use there and cannot be put away: {@link AnotherAccount} for anybody else. */
+      onlyOpenAccount?: boolean;
     },
     quota?: QuotaService,
-  ) => Promise<{ token: string; device: DeviceRecord } | null>;
+  ) => Promise<{
+    token: string;
+    device: DeviceRecord;
+    /** {@link accountName} of whoever the computer belongs to now. */
+    account: string | null;
+  } | null>;
   list: (tenantId: string) => Promise<DeviceRecord[]>;
   /**
    * Whose machine a live code would admit, without spending it.
@@ -268,6 +280,9 @@ export function computerInUse<Machine extends { deviceId: string }>(
   if (chosen) return machines.find((each) => each.deviceId === chosen);
   return machines.length === 1 ? machines[0] : undefined;
 }
+
+/** The code is not the account's whose things are in use on the computer. It is not spent. */
+export class AnotherAccount extends Error {}
 
 /** What the person said, read from the row that keeps their preferences. */
 const CHOSEN = sql<string | null>`${users.preferences} ->> 'computer'`;
@@ -392,6 +407,7 @@ export async function authenticateDeviceToken(
         id: registeredDevices.id,
         tenantId: registeredDevices.tenantId,
         deviceId: registeredDevices.deviceId,
+        pairedByUserId: registeredDevices.pairedByUserId,
         tokenHash: registeredDevices.tokenHash,
       })
       .from(registeredDevices),
@@ -403,9 +419,27 @@ export async function authenticateDeviceToken(
         id: hit.id,
         tenantId: hit.tenantId,
         deviceId: hit.deviceId,
+        account: accountName(hit.tenantId, hit.pairedByUserId),
         credentialVersion: hit.tokenHash,
       }
     : null;
+}
+
+/**
+ * What a computer is told about whose it is, so that it can keep one account's folders, apps and
+ * files from the next (`runner/src/accounts.ts`): the same for the same person in the same tenant,
+ * another for anybody else. A hash, because the computer only ever compares it. Null for a computer
+ * paired before it was recorded by whom: it is then told nothing, and shares nothing on a guess.
+ */
+export function accountName(
+  tenantId: string,
+  pairedByUserId: string | null,
+): string | null {
+  return pairedByUserId === null
+    ? null
+    : createHash("sha256")
+        .update(JSON.stringify([tenantId, pairedByUserId]))
+        .digest("base64url");
 }
 
 /** Who a token belongs to: the row, the machine, and the tenant that owns the scope. */
@@ -413,6 +447,8 @@ export type DeviceOwner = {
   id: string;
   tenantId: string;
   deviceId: string;
+  /** {@link accountName}: what the machine is told about whose it is. */
+  account: string | null;
   /** A fingerprint, never the token; changes when the device is re-paired. */
   credentialVersion: string;
 };
@@ -540,6 +576,9 @@ export function createDeviceStore(
               mintedByUserId: devicePairCodes.mintedByUserId,
             });
           if (!code) return null;
+          const account = accountName(code.tenantId, code.mintedByUserId);
+          if (input.onlyOpenAccount && input.openAccount !== account)
+            throw new AnotherAccount();
           // A refusal rolls the code claim back too. Re-pairing an existing id consumes no new seat.
           if (quota)
             await transaction.execute(
@@ -552,21 +591,52 @@ export function createDeviceStore(
             .where(eq(users.id, code.tenantId))
             .for("no key update");
           const before = await transaction
-            .select({ deviceId: registeredDevices.deviceId })
+            .select({
+              deviceId: registeredDevices.deviceId,
+              pairedByUserId: registeredDevices.pairedByUserId,
+              pairedAt: registeredDevices.createdAt,
+            })
             .from(registeredDevices)
             .where(eq(registeredDevices.tenantId, code.tenantId));
-          if (!before.some((each) => each.deviceId === input.deviceId)) {
+          const listed = before.find(
+            (each) => each.deviceId === input.deviceId,
+          );
+          if (!listed)
             await quota?.assertCapacityWithin(
               transaction,
               code.tenantId,
               "devices",
             );
-            // Nothing asked of it before it was removed is carried out now that it is back.
+          const samePerson =
+            code.mintedByUserId !== null &&
+            listed?.pairedByUserId === code.mintedByUserId;
+          // Every code a computer ever spent is kept, with whose it was. Another tenant does not take
+          // it off this list: it only stopped answering here while it was theirs.
+          const [elsewhere] =
+            listed && samePerson
+              ? await transaction
+                  .select({ usedAt: devicePairCodes.usedAt })
+                  .from(devicePairCodes)
+                  .where(
+                    and(
+                      eq(devicePairCodes.deviceId, input.deviceId),
+                      ne(devicePairCodes.tenantId, code.tenantId),
+                      gt(devicePairCodes.usedAt, listed.pairedAt),
+                    ),
+                  )
+                  .limit(1)
+              : [];
+          // Nothing asked of it before it was removed is carried out now that it is back, nor what was
+          // asked of it while it was somebody else's, which on another server only the computer knows.
+          if (
+            !samePerson ||
+            elsewhere ||
+            (input.openAccount !== undefined && input.openAccount !== account)
+          )
             await dropWaiting(transaction, {
               tenantId: code.tenantId,
               deviceId: input.deviceId,
             });
-          }
           /*
            * Spent or expired codes are refused the same way and for the same reason: a code that reads
            * `expired` is a hint that the format was right, which is a hint nobody outside needs.
@@ -594,6 +664,9 @@ export function createDeviceStore(
                 // When it was paired: pairing it again is told from one that was there all along.
                 createdAt: new Date(),
                 updatedAt: new Date(),
+                // What somebody else shared there is not offered to this person, not even until the
+                // computer reports for the first time.
+                ...(samePerson ? {} : { roots: [], apps: [] }),
               },
             })
             .returning();
@@ -623,7 +696,14 @@ export function createDeviceStore(
         tenantId: claimed.device.tenantId,
         deviceId: claimed.device.deviceId,
       });
-      return { token: claimed.token, device: record(claimed.device) };
+      return {
+        token: claimed.token,
+        device: record(claimed.device),
+        account: accountName(
+          claimed.device.tenantId,
+          claimed.device.pairedByUserId,
+        ),
+      };
     },
 
     async list(tenantId) {

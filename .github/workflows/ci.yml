@@ -1187,6 +1187,14 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: bun test ./runner/tests/agent-desktop-cli.test.ts ./runner/tests/ad-read.test.ts ./runner/tests/ad-write.test.ts
+      # That one account's folders never become the next one's rests on how a system moves a file that
+      # is open, locks one, and ends a process: the runner itself, as people have it.
+      - name: Two accounts on one computer (runner)
+        if: ${{ !cancelled() && runner.os != 'Linux' }}
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: bun test ./runner/tests/accounts.test.ts ./runner/tests/account-switch.test.ts
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:

@@ -247,14 +247,17 @@ test("compiled with --data-dir: a new device pairs as a UUID, lists its files, a
   expect(readdirSync(launch)).toEqual([]);
   expect(readdirSync(home)).toEqual([]);
   expect(readdirSync(tmp)).toEqual([]);
-  // And inside it, only what the runner names: the credentials, the journal beside them, the workspace.
+  // And inside it, only what the runner names: the credentials, the journal beside them, the workspace,
+  // and whose it is (accounts.ts).
   const written = readdirSync(dataDir).sort();
   expect(written).toContain("runner-state.json");
   expect(written).toContain("runner-state.json.actions.sqlite");
   expect(written).toContain("runner-workspace");
   for (const entry of written) {
     expect(
-      entry === "runner-workspace" || entry.startsWith("runner-state.json"),
+      ["runner-workspace", "runner-account.json", "runner-accounts"].includes(
+        entry,
+      ) || entry.startsWith("runner-state.json"),
       entry,
     ).toBeTrue();
   }

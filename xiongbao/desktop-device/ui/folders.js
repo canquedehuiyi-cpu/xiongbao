@@ -76,22 +76,49 @@ export function validateFolder(form) {
 }
 
 /**
+ * What the shell answers: the folders of the account this computer is connected to, and how much the
+ * runner put aside that may be this account's and cannot be shown to (`runner/src/accounts.ts`), with
+ * where the files among it are.
+ *
+ * @typedef {{ folders: number, apps: number, files: boolean, place?: string | null }} Held
+ * @typedef {{ roots: Array<{ ref: string, name: string, path: string, mode?: string }>, held?: Held | null }} Listing
+ */
+
+/**
+ * What is said about folders and working files that may be this account's, when nobody can tell: from
+ * before accounts were kept apart, or from the same account at another address of the server. How many,
+ * never which: that would already be telling. Gone once a folder is added again.
+ *
+ * @param {Held | null | undefined} held
+ */
+export function describeHeldFolders(held) {
+  const said = [];
+  if (held?.folders) {
+    said.push(
+      `以前在这台电脑上添加过 ${held.folders} 个文件夹，分不清是不是这个账号在这台服务器上添加的，所以现在没有给员工用。要用请在下面重新添加。`,
+    );
+  }
+  if (held?.files) {
+    said.push(
+      `以前员工在这台电脑上留下的工作文件和浏览器登录状态也另外收好了，在${held.place ? `「${held.place}」` : "设备端的数据目录"}里。`,
+    );
+  }
+  return said.length ? `${said.join("")}文件都没有删除。` : "";
+}
+
+/**
  * Add a folder: check it, then hand it to the shell. Resolves to the folders after the change, or
  * to the sentence to show under the form.
  *
  * @param {{ name: string, path: string, write?: boolean }} form
  * @param {(command: string, args?: Record<string, unknown>) => Promise<unknown>} invoke
- * @returns {Promise<{ roots: Array<{ ref: string, name: string, path: string, mode?: string }> } | { error: string }>}
+ * @returns {Promise<Listing | { error: string }>}
  */
 export async function addFolder(form, invoke) {
   const checked = validateFolder(form);
   if (!checked.ok) return { error: checked.error };
   try {
-    const roots =
-      /** @type {Array<{ ref: string, name: string, path: string, mode?: string }>} */ (
-        await invoke("add_root", checked.value)
-      );
-    return { roots };
+    return /** @type {Listing} */ (await invoke("add_root", checked.value));
   } catch (error) {
     return { error: String(error) };
   }
@@ -105,11 +132,7 @@ export async function addFolder(form, invoke) {
  */
 export async function removeFolder(reference, invoke) {
   try {
-    const roots =
-      /** @type {Array<{ ref: string, name: string, path: string, mode?: string }>} */ (
-        await invoke("remove_root", { reference })
-      );
-    return { roots };
+    return /** @type {Listing} */ (await invoke("remove_root", { reference }));
   } catch (error) {
     return { error: String(error) };
   }

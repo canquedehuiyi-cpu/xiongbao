@@ -71,6 +71,25 @@ pub struct Root {
     pub mode: RootMode,
 }
 
+/// What the runner put aside because nobody can be shown to have added it (`runner/src/accounts.ts`):
+/// how much, never what, since a name would already be telling. `place` is where the files among it are.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub folders: u32,
+    pub apps: u32,
+    pub files: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+}
+
+/// The folders of the account this computer is connected to, and what is no longer among them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Listing {
+    pub roots: Vec<Root>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
+}
+
 /// What the window asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RootCommand {
@@ -138,19 +157,24 @@ struct Reply {
     #[serde(default)]
     roots: Option<Vec<Root>>,
     #[serde(default)]
+    held: Option<Held>,
+    #[serde(default)]
     error: Option<String>,
 }
 
 /// The runner's reply: the folders after the command, or the sentence it refused with. The last
 /// line that is JSON is the reply; anything else it printed is ignored.
-pub fn parse_reply(stdout: &str) -> Result<Vec<Root>, String> {
+pub fn parse_reply(stdout: &str) -> Result<Listing, String> {
     let reply = stdout
         .lines()
         .rev()
         .find_map(|line| serde_json::from_str::<Reply>(line.trim()).ok())
         .ok_or_else(|| "设备端服务没有给出回应，请重新启动设备端后再试。".to_string())?;
     if reply.ok {
-        Ok(reply.roots.unwrap_or_default())
+        Ok(Listing {
+            roots: reply.roots.unwrap_or_default(),
+            held: reply.held,
+        })
     } else {
         Err(reply
             .error
@@ -159,7 +183,7 @@ pub fn parse_reply(stdout: &str) -> Result<Vec<Root>, String> {
 }
 
 /// Run the sidecar once for `command` and read its reply.
-pub fn run(program: &Path, data_dir: &Path, command: &RootCommand) -> Result<Vec<Root>, String> {
+pub fn run(program: &Path, data_dir: &Path, command: &RootCommand) -> Result<Listing, String> {
     std::fs::create_dir_all(data_dir).map_err(|error| error.to_string())?;
     let mut process = Command::new(program);
     process
@@ -294,8 +318,9 @@ mod tests {
             "something else\n{\"ok\":true,\"roots\":[{\"ref\":\"fld_AAAAAAAAAAAAAAAAAAAAAA\",\"name\":\"周报\",\"path\":\"/home/me/周报\",\"addedAt\":\"2026-11-04T00:00:00.000Z\"}]}\n",
         )
         .unwrap();
+        assert_eq!(listed.held, None);
         assert_eq!(
-            listed,
+            listed.roots,
             vec![Root {
                 reference: "fld_AAAAAAAAAAAAAAAAAAAAAA".into(),
                 name: "周报".into(),
@@ -308,8 +333,21 @@ mod tests {
             "{\"ok\":true,\"roots\":[{\"ref\":\"fld_BBBBBBBBBBBBBBBBBBBBBB\",\"name\":\"后端\",\"path\":\"/home/me/code\",\"addedAt\":\"2026-11-04T00:00:00.000Z\",\"mode\":\"write\"}]}",
         )
         .unwrap();
-        assert_eq!(written[0].mode, RootMode::Write);
-        assert_eq!(parse_reply("{\"ok\":true,\"roots\":[]}").unwrap(), vec![]);
+        assert_eq!(written.roots[0].mode, RootMode::Write);
+        let put_aside = parse_reply(
+            "{\"ok\":true,\"roots\":[],\"held\":{\"folders\":2,\"apps\":1,\"files\":true,\"place\":\"/data/runner-accounts\"}}",
+        )
+        .unwrap();
+        assert_eq!(put_aside.roots, vec![]);
+        assert_eq!(
+            put_aside.held,
+            Some(Held {
+                folders: 2,
+                apps: 1,
+                files: true,
+                place: Some("/data/runner-accounts".into()),
+            })
+        );
         assert_eq!(
             parse_reply("{\"ok\":false,\"error\":\"找不到这个文件夹。\"}").unwrap_err(),
             "找不到这个文件夹。"
