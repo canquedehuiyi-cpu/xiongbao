@@ -408,6 +408,7 @@ function toAutomation(row: AutomationRow): Automation {
     runCount: row.runCount,
     createdAt: row.createdAt,
     signedInWith: row.signedInWith,
+    accountPausedAt: row.accountPausedAt,
   };
 }
 
@@ -471,6 +472,58 @@ function firstRun(
 function newSecret(): { secret: string; hash: string } {
   const secret = randomBytes(32).toString("base64url");
   return { secret, hash: hashTriggerSecret(secret) };
+}
+
+/**
+ * 停过一阵的，重新打开时错过的那几次不补：定时的从现在往后算，一次性的记成错过。不这么做，停了不到补跑时限
+ * 就打开的，下一趟巡查会把错过的那次补上。熊宝账号断开后重新打开、整个账号停用后恢复（`tenant/void-waiting.ts`）
+ * 都用它。
+ */
+export async function skipMissedTriggers(
+  tx: Transaction,
+  automation: AutomationRow,
+  now: Date,
+): Promise<void> {
+  const rows = await tx
+    .select()
+    .from(automationTriggers)
+    .where(
+      and(
+        eq(automationTriggers.automationId, automation.id),
+        eq(automationTriggers.tenantId, automation.tenantId),
+        eq(automationTriggers.enabled, true),
+        lte(automationTriggers.nextRunAt, now),
+      ),
+    )
+    .for("update");
+  for (const row of rows) {
+    const config = automationTriggerConfigSchema.safeParse(row.config);
+    // 读不懂的留给巡查，它会关掉并写明原因。
+    if (!config.success) continue;
+    let changes: Partial<TriggerRow>;
+    try {
+      changes =
+        config.data.kind === "once"
+          ? { enabled: false, nextRunAt: null, lastError: ONCE_MISSED }
+          : { nextRunAt: firstRun(config.data, now, automation.endDate) };
+    } catch (error) {
+      if (!(error instanceof AutomationRefusedError)) throw error;
+      changes = {
+        enabled: false,
+        nextRunAt: null,
+        lastError: SCHEDULE_REFUSED,
+      };
+    }
+    await tx
+      .update(automationTriggers)
+      .set(changes)
+      .where(
+        and(
+          eq(automationTriggers.id, row.id),
+          eq(automationTriggers.tenantId, automation.tenantId),
+        ),
+      );
+  }
 }
 
 export function createAutomationStore(
@@ -629,47 +682,6 @@ export function createAutomationStore(
       await tx
         .update(automationTriggers)
         .set({ nextRunAt: next })
-        .where(
-          and(
-            eq(automationTriggers.id, row.id),
-            eq(automationTriggers.tenantId, automation.tenantId),
-          ),
-        );
-    }
-  }
-
-  /**
-   * 熊宝账号断开期间停过的，重新打开时错过的那几次不补：定时的从现在往后算，一次性的记成错过。
-   * 不这么做，停了不到补跑时限就打开的，下一趟巡查会把错过的那次补上。
-   */
-  async function skipMissed(
-    tx: Transaction,
-    automation: AutomationRow,
-    now: Date,
-  ): Promise<void> {
-    const rows = await tx
-      .select()
-      .from(automationTriggers)
-      .where(
-        and(
-          eq(automationTriggers.automationId, automation.id),
-          eq(automationTriggers.tenantId, automation.tenantId),
-          eq(automationTriggers.enabled, true),
-          lte(automationTriggers.nextRunAt, now),
-        ),
-      )
-      .for("update");
-    for (const row of rows) {
-      const config = automationTriggerConfigSchema.safeParse(row.config);
-      // 读不懂的留给巡查，它会关掉并写明原因。
-      if (!config.success) continue;
-      await tx
-        .update(automationTriggers)
-        .set(
-          config.data.kind === "once"
-            ? { enabled: false, nextRunAt: null, lastError: ONCE_MISSED }
-            : { nextRunAt: firstRun(config.data, now, automation.endDate) },
-        )
         .where(
           and(
             eq(automationTriggers.id, row.id),
@@ -1018,7 +1030,7 @@ export function createAutomationStore(
             );
         }
         if (enabled && current.accountPausedAt)
-          await skipMissed(tx, current, now);
+          await skipMissedTriggers(tx, current, now);
         if (enabled)
           await switchedOnAgain(tx, tenant, `automation:${current.id}`);
         const [updated] = await tx

@@ -123,6 +123,8 @@ export type QueuedNotice = {
   payload: unknown;
   origin: QueuedOrigin;
   receipt: ActionReceipt;
+  /** Never sent: the person's account was disabled while it waited (`tenant/void-waiting.ts`). */
+  voided?: true;
   /** 还没发给电脑，熊宝账号就断开了，作废的（{@link dropWaitingActions}）。 */
   accountCut?: boolean;
   /** Never sent: the person took the work back while it waited ({@link giveUpWaiting}, `drain`). */
@@ -1122,6 +1124,7 @@ export function createDeviceQueue(
             payload: body.payload,
             origin,
             receipt: receiptOf(row),
+            ...(body.voided === true ? { voided: true as const } : {}),
             ...(body.droppedAtCut === true ? { accountCut: true } : {}),
             ...(typeof body.calledOff === "string"
               ? { calledOff: body.calledOff as CalledOff }

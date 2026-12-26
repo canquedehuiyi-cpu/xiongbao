@@ -116,6 +116,10 @@ function fixture(
     setInbox: async (_id: string, state: string, error?: string | null) => {
       statuses.push({ state, error });
     },
+    moveInbox: async (_read: unknown, state: string, error?: string | null) => {
+      statuses.push({ state, error });
+      return true;
+    },
     offerOutbox: async (input: unknown) => {
       offered.push(input);
       return outbound;
@@ -132,6 +136,9 @@ function fixture(
       providerId?: string,
     ) => {
       statuses.push({ state, error, providerId });
+    },
+    refuseOutbox: async (_id: string, error: string) => {
+      statuses.push({ state: "failed", error });
     },
     offerReceipt: async () => {},
     removeDevice: async () => {},

@@ -3,6 +3,10 @@ import { randomUUID } from "node:crypto";
 import { asc, eq, inArray, sql } from "drizzle-orm";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
+import { createApprovalResumeTick } from "../src/approvals/resume-sweep";
+import { createApprovalService } from "../src/approvals/service";
+import { createApprovalStore } from "../src/approvals/store";
+import { approvalAction, currentApprovalContext } from "../src/approvals/types";
 import { reconcileDirectoryState } from "../src/auth/scim";
 import {
   createGroupConversations,
@@ -29,12 +33,25 @@ import {
   users,
   wakerGroupMembers,
   wakerGroups,
+  workItems,
 } from "../src/db/schema";
 import { createPeopleStore } from "../src/people/store";
+import { createPipelineStore } from "../src/pipeline/store";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
-import type { TaskProjector } from "../src/tasks/projector";
+import { createResponsibilityStore } from "../src/responsibilities/store";
+import { createDelivery } from "../src/tasks/delivery";
+import {
+  createTaskProjector,
+  type TaskProjector,
+} from "../src/tasks/projector";
 import { createTaskRoutes } from "../src/tasks/routes";
-import { runAsTenant } from "../src/tenant/context";
+import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { withSignInFrame } from "../src/tenant/sign-in-frame";
+import {
+  VOIDED_ACTION_REASONS,
+  VOIDED_REASON,
+  withoutWhoseAccount,
+} from "../src/tenant/voided";
 import {
   createWakerGroupLink,
   runtimeOrder,
@@ -2287,3 +2304,341 @@ describe("the creator's own external employee when the creator leaves", () => {
     expect((await linked(channelId)).length).toBe(2);
   });
 });
+
+/** 接手的人在看板上，和打开那一次流程时，看到的每一句。 */
+async function toldTo(who: AgentActor, groupId: string, runId: string) {
+  const response = await board.request(
+    new Request(`http://xiongbao.test/?group=${groupId}`, {
+      headers: { "x-actor": who.id },
+    }),
+  );
+  const { tasks: cards } = (await response.json()) as {
+    tasks: { title: string; lastError?: string | null }[];
+  };
+  const run = await runAsTenant(who.id, () =>
+    createPipelineStore({
+      database,
+      canUse: async () => true,
+    } as never).inspect({ tenantId: who.id, runId }),
+  );
+  return [
+    ...cards.map(({ title, lastError }) => `${title}：${lastError}`),
+    ...((run?.steps ?? []) as { instruction: string; error?: string }[]).map(
+      ({ instruction, error }) => `流程「${instruction}」：${error}`,
+    ),
+  ];
+}
+
+/** 员工在这一步里用 accept_task 接下它自己的卡，和 tasks/delivery-tools.ts 一样：这张卡从此在跟。 */
+async function takeOn(owner: AgentActor, runRef: string, agentId: string) {
+  const [card] = await runAsTenant(owner.id, () =>
+    database
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.runRef, runRef)),
+  );
+  if (!card) throw new Error("这一步没有卡");
+  await createDelivery(database).accept(owner.id, card.id, {
+    eventId: randomUUID(),
+    runId: runRef,
+    threadRef: `group-run-${runRef}`,
+    dueAt: null,
+    actor: `agent:${agentId}`,
+  });
+  return card.id;
+}
+
+/** 流程这些卡的经过里写下的停在哪、为什么，不管卡现在归谁。 */
+async function heldIn(runId: string) {
+  const rows = (await runAsTenant("platform", () =>
+    database.execute(sql`
+      select event.detail->>'error' as why
+      from group_task_runs run, jsonb_array_elements(run.steps) step
+      join task_events event on event.task_id::text = step->>'taskId'
+      where run.id = ${runId} and event.kind = 'run_failed'
+      order by event.created_at`),
+  )) as unknown as { why: string }[];
+  return rows.map(({ why }) => why);
+}
+
+const saysAccount = (line: string) => /账号|停用/.test(line);
+
+test.each([
+  ["停在等创建者批准的一步", true, ""],
+  ["正做着一步", false, ""],
+  ["停在等创建者批准的一步，那张卡员工接下了", true, "停用以前"],
+  ["正做着一步，那张卡员工接下了，停用以后就停下", false, "恢复以前"],
+  ["正做着一步，那张卡员工接下了，恢复以后才停下", false, "恢复以后"],
+] as const)(
+  "共用的群里，创建者的流程%s时他被停用又恢复，同事打开群接手了群组：流程和看板卡上看不出谁的账号停用过",
+  async (_, waiting, ended) => {
+    const alice = await person("alice");
+    const bob = await person("bob");
+    const { channelId, groupId, bots } = await linkedGroup(alice, [bob]);
+    // 流程开了一次，和 pipeline/store.ts 写下的一样：一张总卡，第 1 步的卡，停在（或正做着）第 1 步。
+    const runId = await runAsTenant(alice.id, async () => {
+      const [template] = await database
+        .insert(groupTaskTemplates)
+        .values({ groupId, name: `流程-${randomUUID()}`, steps: [] })
+        .returning({ id: groupTaskTemplates.id });
+      const id = randomUUID();
+      const [parent] = await database
+        .insert(tasks)
+        .values({
+          title: "周报",
+          source: "group_run",
+          status: waiting ? "needs_action" : "running",
+          runRef: id,
+        })
+        .returning({ id: tasks.id });
+      const [step] = await database
+        .insert(tasks)
+        .values({
+          title: "第 1 步",
+          source: "group_run",
+          status: waiting ? "needs_action" : "running",
+          runRef: `step-${id}`,
+          parentTaskId: parent?.id,
+        })
+        .returning({ id: tasks.id });
+      createdTasks.push(parent?.id ?? "", step?.id ?? "");
+      await database.insert(groupTaskRuns).values({
+        id,
+        templateId: template?.id,
+        groupId,
+        parentTaskId: parent?.id,
+        status: waiting ? "awaiting_action" : "running",
+        cursor: 0,
+        steps: [
+          {
+            id: "s1",
+            agentId: bots[0] ?? "",
+            instruction: "发周报",
+            state: waiting ? "awaiting_action" : "running",
+            runRef: `step-${id}`,
+            taskId: step?.id,
+          },
+        ],
+      } as never);
+      return id;
+    });
+
+    const step = `step-${runId}`;
+    const card = ended && (await takeOn(alice, step, bots[0] ?? ""));
+    /** 员工做这一步的那一轮收尾：说完了停在那里等，或者被停用停下。 */
+    const over = async (when: typeof ended) => {
+      if (card && when === ended)
+        await createDelivery(database).runEnded(alice.id, card, {
+          runId: step,
+          failed: !waiting,
+          error: "The headless turn was cancelled.",
+        });
+    };
+    await over("停用以前");
+    await deactivate.operator(alice);
+    await over("恢复以前");
+    await restoreTenant(database, alice.id);
+    await over("恢复以后");
+    const mine = await toldTo(alice, groupId, runId);
+    expect(mine).toHaveLength(3);
+    expect(mine.filter(saysAccount)).toEqual([]);
+    // 小李点开群的设置：`GET /api/waker-groups/for-channel/…`，这一步把群组交给他。
+    await runAsTenant(bob.id, () =>
+      crewActions().forChannel(bob.id, channelId),
+    );
+    expect((await crewRow(groupId))?.tenantId).toBe(bob.id);
+
+    const seen = await toldTo(bob, groupId, runId);
+    expect(seen).toHaveLength(3);
+    expect(seen.filter(saysAccount)).toEqual([]);
+    // 在跟的卡，停在这里在经过里也记了一笔。
+    const held = await heldIn(runId);
+    expect(held.length > 0).toBe(ended !== "");
+    expect(held.filter(saysAccount)).toEqual([]);
+  },
+  30_000,
+);
+
+/** 停用期间，等着的那一步由巡查收尾，不等恢复：那时写下的也会跟着群组交给同事。 */
+test.each(
+  [
+    "刚批准，还没做",
+    "正做着",
+    "做了，员工还没接着说",
+    "做了，员工正接着说",
+  ].flatMap((moment) => [
+    [moment, false, false] as const,
+    [moment, true, false] as const,
+    [moment, true, true] as const,
+  ]),
+)(
+  "共用的群里，创建者批准的一步%s时他被停用（恢复了：%p；员工接下了那张卡：%p），同事接手了群组：卡上说清那个动作做了没有，看不出谁的账号停用过",
+  async (moment, restored, taken) => {
+    const alice = await person("alice");
+    const bob = await person("bob");
+    const { channelId, groupId, bots } = await linkedGroup(alice, [bob]);
+    const { id } = alice;
+    const own = <T>(work: () => Promise<T>) => runAsTenant(id, work);
+    const projector = createTaskProjector(database);
+    const store = createApprovalStore(database, projector);
+    const approvals = createApprovalService(store, undefined, undefined, {
+      settlement: "database",
+    });
+    const mail = {
+      actorId: id,
+      botId: bots[0] as string,
+      toolRef: "mcp/mail/send",
+      effect: "write",
+      scope: "project",
+      args: {},
+      target: {},
+    } as const;
+    let approvalId = "";
+    const pipeline = createPipelineStore({
+      database,
+      board: projector,
+      canUse: async () => true,
+      executeStep: async (call: { runId: string; stepRunRef: string }) => {
+        const request = await own(() =>
+          store.open(
+            approvalAction({
+              ...mail,
+              continuation: {
+                runId: call.stepRunRef,
+                threadId: `group-run-${call.stepRunRef}`,
+                toolCallId: "call-1",
+                toolName: mail.toolRef,
+                args: {},
+                messages: [],
+                state: {},
+                context: [],
+                forwardedProps: {},
+                initiator: { kind: "routine", id: `group-run:${call.runId}` },
+              },
+            } as never),
+          ),
+        );
+        approvalId = request.id;
+        if (taken)
+          await createDelivery(database).runEnded(
+            id,
+            await takeOn(alice, call.stepRunRef, mail.botId),
+            { runId: call.stepRunRef, failed: false },
+          );
+        return { status: "awaiting_action", approvalId };
+      },
+    } as never);
+    const { runId } = await own(async () => {
+      const templateId = await pipeline.createTemplate({
+        tenantId: id,
+        groupId,
+        name: `订单-${randomUUID()}`,
+        steps: [
+          { id: "one", agentId: bots[0], instruction: "发报价" },
+          { id: "two", agentId: bots[1], instruction: "记到表里" },
+        ],
+      } as never);
+      return pipeline.start({
+        tenantId: id,
+        templateId,
+        task: "报价",
+        initiatedBy: id,
+      });
+    });
+    await own(() => pipeline.advance({ tenantId: id, runId }));
+
+    const goingOn = Promise.withResolvers<void>();
+    const stop = Promise.withResolvers<void>();
+    const queue = createWorkQueue(database);
+    const tick = createApprovalResumeTick({
+      approvalQueue: queue,
+      approvalOwner: `heir-${id}`,
+      approvalService: approvals,
+      executeApprovedAction: async () => {
+        await approvals.gate({
+          ...mail,
+          continuation: currentApprovalContext(),
+        } as never);
+        if (moment === "正做着") {
+          goingOn.resolve();
+          await stop.promise;
+        }
+        return "发出去了";
+      },
+      database,
+      pipeline,
+      responsibilityStore: createResponsibilityStore(database, {
+        resolveTarget: async () => ({ threadId: "t" }),
+      }),
+      groupConversations: {
+        continueWaiting: (_id: string, run: () => Promise<unknown>) => run(),
+      },
+      approvalContinuationRunner: async (turn: { onStarted?(): void }) => {
+        if (moment !== "做了，员工正接着说")
+          // 对话正忙着：动作照做，过一会儿才接着说。
+          throw Object.assign(new Error("in use"), { name: "ThreadBusyError" });
+        turn.onStarted?.();
+        goingOn.resolve();
+        await stop.promise;
+        throw new Error("The headless turn was cancelled.");
+      },
+      channelStore: { recordActivity: async () => {} },
+      actorFor: async () => ({ id }),
+      notify: async () => undefined,
+      say: async () => true,
+    } as never);
+    const sweep = async () => {
+      await own(() =>
+        database
+          .update(workItems)
+          .set({ runAt: new Date(0) })
+          .where(eq(workItems.tenantId, id)),
+      );
+      await asPlatform(tick);
+    };
+    await withSignInFrame(
+      async () => ({ userId: id, via: "own" as const }),
+      () => own(() => store.decide(id, approvalId, "allow_once", "web")),
+    );
+    const swept = moment === "刚批准，还没做" ? undefined : sweep();
+    if (moment === "做了，员工正接着说" || moment === "正做着")
+      await goingOn.promise;
+    else await swept;
+    const stepCard = async (who: AgentActor) =>
+      (await toldTo(who, groupId, runId)).filter((line) =>
+        line.startsWith("发报价："),
+      );
+    /** 恢复的时候动作还没做完，卡上先说没确认做成。 */
+    const early = moment === "正做着" && restored;
+    await deactivate.operator(alice);
+    if (early) await restoreTenant(database, id);
+    const meanwhile = early ? await stepCard(alice) : [];
+    stop.resolve();
+    await swept;
+    await sweep();
+    if (restored && !early) await restoreTenant(database, id);
+    const onCard = (reason: string) => [
+      `发报价：${withoutWhoseAccount(reason)}`,
+    ];
+    const told = onCard(
+      moment === "刚批准，还没做" ? VOIDED_REASON : VOIDED_ACTION_REASONS.done,
+    );
+    expect(meanwhile).toEqual(
+      early ? onCard(VOIDED_ACTION_REASONS.unsure) : [],
+    );
+    expect(await stepCard(alice)).toEqual(told);
+    await runAsTenant(bob.id, () =>
+      crewActions().forChannel(bob.id, channelId),
+    );
+    expect((await crewRow(groupId))?.tenantId).toBe(bob.id);
+
+    const seen = await toldTo(bob, groupId, runId);
+    expect(seen).toHaveLength(4);
+    expect(seen.filter(saysAccount)).toEqual([]);
+    expect(await stepCard(bob)).toEqual(told);
+    const held = await heldIn(runId);
+    expect(held.length > 0).toBe(taken);
+    expect(held.filter(saysAccount)).toEqual([]);
+  },
+  30_000,
+);

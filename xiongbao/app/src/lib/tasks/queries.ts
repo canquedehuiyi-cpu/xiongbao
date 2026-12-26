@@ -96,5 +96,5 @@ export const TASK_STATUS_LABEL: Record<TaskStatus, string> = {
 
 /** What a failed task says after its status: "Couldn't finish: <reason>." */
 export function couldNotFinish(failure: string | null): string {
-  return failure ? `没能完成：${failure}。` : "没能完成。";
+  return failure ? `没能完成：${failure.replace(/。$/, "")}。` : "没能完成。";
 }

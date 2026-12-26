@@ -3,7 +3,7 @@
  * 安排的例行任务照旧等着他。真的：数据库、熊宝账号服务、断开时的收回、等人的那张表和它的巡查、接着做的那条路、对话
  * 运行器。假的：电脑和模型。
  */
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   AbstractAgent,
@@ -67,11 +67,13 @@ import { createPasswordStore } from "../src/passwords/store";
 import { GROUP_RUN_PREFIX } from "../src/pipeline/initiator";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { createTaskProjector } from "../src/tasks/projector";
-import { isAccessRevoked } from "../src/tenant/access";
+import { accessLost } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { withSignInFrame } from "../src/tenant/sign-in-frame";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import type { AccountClient } from "../src/xiongbao-account/client";
+import { accountEmail } from "../src/xiongbao-account/identity";
 import { createAccountService } from "../src/xiongbao-account/service";
 import {
   AccountCutError,
@@ -117,7 +119,7 @@ beforeAll(() => {
   configureSignIn({ database });
   configureBotLifecycle({
     database,
-    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
+    accessRevokedOf: (userId, since) => accessLost(database, userId, since),
   });
 });
 afterAll(async () => {
@@ -192,13 +194,17 @@ class Speaks extends AbstractAgent {
   }
 }
 
-async function world() {
+/** `only`：只有熊宝账号这一种登录的人，断开就是整个人停用。 */
+async function world(only = false) {
   const id = `xbw-${randomUUID()}`;
   const bot = `${id}-bot`;
   const accountId = randomUUID();
   made.push(id);
   await asPlatform(() =>
-    database.insert(users).values({ id, email: `${id}@example.test` }),
+    database.insert(users).values({
+      id,
+      email: only ? accountEmail(accountId) : `${id}@example.test`,
+    }),
   );
   await runAsTenant(id, async () => {
     await database.insert(xiongbaoAccountLinks).values({
@@ -568,6 +574,27 @@ test("熊宝安排的例行任务停在这里时断开：那一次记没做完�
   expect(w.agent.ran).toBe(0);
 }, 30_000);
 
+test("只有熊宝账号的人，例行任务停在这里时账号停用，停着的时候交还了电脑：那一次作废，恢复以后不接着跑", async () => {
+  const w = await world(true);
+  const read = await firing(
+    w,
+    { kind: "computer_handoff", waitId: w.waitId },
+    "xiongbao",
+  );
+  w.handoff.status = "completed";
+  await w.cut(true);
+  await w.tick();
+  await w.cut(false);
+  await w.tick();
+  expect(await read()).toEqual({
+    status: "skipped",
+    error: VOIDED_REASON,
+    card: "failed",
+  });
+  expect(await w.row()).toBe("done");
+  expect(w.agent.ran).toBe(0);
+}, 30_000);
+
 test("凭原来的登录安排的例行任务停在这里时断开：照旧等着他，交还以后接着跑完", async () => {
   const w = await world();
   const read = await firing(
@@ -795,23 +822,49 @@ class AsksForHelp extends AbstractAgent {
   }
 }
 
+/** 测试里一轮的时限。别处没有这个毫秒数的计时器，`limitOnceAsked` 凭它认。 */
+const TURN_LIMIT_MS = 199;
+
 /**
- * 正在工具里等本人到电脑前来的一轮。`looked`：每看一次电脑叫一下，`parked` 是这时等人的那一行写下了没有。`opens`：
- * 打开的网页要本人来过一道验证，`looked` 在打开的时候叫。`signIns`：改成请他登录一个网站。答这一轮和它写下的等人的行。
+ * 这一轮的时限到了，也等员工确实开口请人（`asked`）以后才算到：机器慢的时候，还没开口就到时，测的就不是等人了。
+ * 答这一轮有没有定过时限，没定过就等于没拦住。
+ */
+function limitOnceAsked(asked: Promise<void>) {
+  const real = globalThis.setTimeout;
+  let limited = false;
+  const spy = spyOn(globalThis, "setTimeout").mockImplementation(((
+    ...args: Parameters<typeof setTimeout>
+  ) => {
+    const [reached, ms] = args;
+    if (ms !== TURN_LIMIT_MS) return real(...args);
+    limited = true;
+    spy.mockRestore();
+    return real(() => void asked.then(() => reached()), ms);
+  }) as typeof setTimeout);
+  return () => {
+    spy.mockRestore();
+    return limited;
+  };
+}
+
+/**
+ * 正在工具里等本人到电脑前来的一轮。`timesOut`：等着他的时候，这一轮到了时限。`looked`：每看一次电脑叫一下，`parked`
+ * 是这时等人的那一行写下了没有。`opens`：打开的网页要本人来过一道验证，`looked` 在打开的时候叫。`signIns`：改成请他
+ * 登录一个网站。答这一轮和它写下的等人的行。
  */
 async function askingForHelp(
   w: Awaited<ReturnType<typeof world>>,
   {
     maxMs,
     looked,
-    turnTimeoutMs,
+    timesOut,
     opens,
     signIns,
     initiator,
   }: {
     maxMs: number;
     looked?: (parked: boolean) => unknown;
-    turnTimeoutMs?: number;
+    timesOut?: boolean;
     opens?: string;
     signIns?: ReturnType<typeof createSignInService>;
     initiator?: AuditInitiator;
@@ -835,8 +888,8 @@ async function askingForHelp(
   const threadId = `thread-help-${w.id}`;
   const turn = createTurnRunner({
     ...w.ports,
-    ...(turnTimeoutMs
-      ? { workLimits: { turnTimeoutMs, maxToolSegments: 30 } }
+    ...(timesOut
+      ? { workLimits: { turnTimeoutMs: TURN_LIMIT_MS, maxToolSegments: 30 } }
       : {}),
     buildAgentFor: async () => agent,
     toolsForTurn: async () =>
@@ -864,9 +917,20 @@ async function askingForHelp(
         seat: personSeat(w.id, w.bot),
         actor: { id: w.id, userId: w.id, initiator: { kind: "person" } },
         waits: { store, maxMs, pollMs: 10 },
-        ...(signIns ? { signIn: signIns } : {}),
+        ...(signIns
+          ? {
+              signIn: {
+                ...signIns,
+                record: (...args: Parameters<typeof signIns.record>) => {
+                  waiting.resolve();
+                  return signIns.record(...args);
+                },
+              },
+            }
+          : {}),
       }),
   });
+  const limited = timesOut ? limitOnceAsked(waiting.promise) : undefined;
   const ended = runAsTenant(w.id, () =>
     turn({
       ownerUserId: w.id,
@@ -877,7 +941,8 @@ async function askingForHelp(
       ...(initiator ? { initiator } : {}),
     }),
   ).catch((error: unknown) => error);
-  if (!signIns) await waiting.promise;
+  await Promise.race([waiting.promise, ended]);
+  if (limited) expect(limited()).toBe(true);
   return {
     agent,
     threadId,
@@ -929,7 +994,7 @@ test("工具里还等着本人，这一轮先到了时限：马上写下在等�
   const w = await worldWithoutWait();
   const asking = await askingForHelp(w, {
     maxMs: 60_000,
-    turnTimeoutMs: 200,
+    timesOut: true,
   });
   // 停在等人，不是超时没做完。
   expect(await asking.ended).toBeInstanceOf(HeadlessToolSuspension);
@@ -948,7 +1013,7 @@ test("等本人时这一轮先到了时限、随后断开：到此为止，只�
     if (by === "routine") await firing(w, null, "xiongbao");
     const asking = await askingForHelp(w, {
       maxMs: 60_000,
-      turnTimeoutMs: 200,
+      timesOut: true,
       ...(by === "routine"
         ? { initiator: { kind: "routine", id: `r-${w.id}` } }
         : {}),
@@ -972,7 +1037,7 @@ test("凭原来的登录安排的例行任务，等本人时先到了时限再�
   await firing(w, null, "own");
   const asking = await askingForHelp(w, {
     maxMs: 60_000,
-    turnTimeoutMs: 200,
+    timesOut: true,
     initiator: { kind: "routine", id: `r-${w.id}` },
   });
   await asking.ended;
@@ -1034,7 +1099,7 @@ test("等本人登录网站时先到了时限：登录好了接着做；随后�
     const signIns = signInsOf(w);
     const asking = await askingForHelp(w, {
       maxMs: 60_000,
-      turnTimeoutMs: 200,
+      timesOut: true,
       signIns,
     });
     expect(await asking.ended).toBeInstanceOf(HeadlessToolSuspension);

@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import type { AgentChannel } from "../src/channels/routes";
-import { createCardAutonomy } from "../src/tasks/card-autonomy";
-import { createBoardCardRoutes } from "../src/tasks/board-cards-routes";
-import { cardAsk, cardAutoclaimOn } from "../src/tasks/claim";
-import type { BoardCard, BoardCardsStore } from "../src/tasks/claim";
 import { Hono } from "hono";
+import type { AgentChannel } from "../src/channels/routes";
+import { createBoardCardRoutes } from "../src/tasks/board-cards-routes";
+import { createCardAutonomy } from "../src/tasks/card-autonomy";
+import type { BoardCard, BoardCardsStore } from "../src/tasks/claim";
+import { cardAsk, cardAutoclaimOn } from "../src/tasks/claim";
 import { runAsTenant } from "../src/tenant/context";
 
 /** 领到卡之后：开卡、跟着走、起一轮；起不来也不失败；开不出卡就放回去；安静时段和开关。 */
@@ -201,13 +201,17 @@ describe("新卡放进来时踢一下", () => {
 
   test("安静时段里普通卡不踢，留给心跳在时段结束后醒来领", async () => {
     const quiet = fixture({ quiet: true });
-    expect(await quiet.autonomy.kick("alice", { role: "前端", urgent: false })).toBe(0);
+    expect(
+      await quiet.autonomy.kick("alice", { role: "前端", urgent: false }),
+    ).toBe(0);
     expect(quiet.log.claims).toEqual([]);
   });
 
   test("安静时段里紧急卡才踢，而且领的时候只领紧急的，不把前面的普通卡一起带走", async () => {
     const urgent = fixture({ quiet: true });
-    expect(await urgent.autonomy.kick("alice", { role: "前端", urgent: true })).toBeGreaterThan(0);
+    expect(
+      await urgent.autonomy.kick("alice", { role: "前端", urgent: true }),
+    ).toBeGreaterThan(0);
     expect(urgent.log.claims.length).toBeGreaterThan(0);
     for (const claim of urgent.log.claims) expect(claim.onlyUrgent).toBe(true);
   });
@@ -215,12 +219,15 @@ describe("新卡放进来时踢一下", () => {
   test("不在安静时段：不带 onlyUrgent，紧急不紧急都按优先级领", async () => {
     const awake = fixture();
     await awake.autonomy.kick("alice", { role: "前端", urgent: true });
-    for (const claim of awake.log.claims) expect(claim.onlyUrgent).toBeUndefined();
+    for (const claim of awake.log.claims)
+      expect(claim.onlyUrgent).toBeUndefined();
   });
 
   test("本人关了主动检查、管理员关了、员工被暂停：新卡也不踢", async () => {
     const refused = fixture({ gate: "off_person" });
-    expect(await refused.autonomy.kick("alice", { role: "前端", urgent: false })).toBe(0);
+    expect(
+      await refused.autonomy.kick("alice", { role: "前端", urgent: false }),
+    ).toBe(0);
     expect(refused.log.claims).toEqual([]);
   });
 });

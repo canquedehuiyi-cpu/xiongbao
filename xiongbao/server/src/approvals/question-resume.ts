@@ -8,8 +8,10 @@ import type {
   ResponsibilityRun,
   ResponsibilityStore,
 } from "../responsibilities/types";
+import { answerFor } from "../threads/unattended-card";
 import {
   type PersonQuestion,
+  questionCardRef,
   questionConversationBot,
   questionResponseMessage,
 } from "./questions";
@@ -107,6 +109,9 @@ export async function resumePersonQuestion(input: {
     ...(input.answeredAt ? { at: input.answeredAt } : {}),
   };
   const initiator = carriedOnBy(question.initiator, answered);
+  // What was done before the question is known by the work that asked it.
+  const goingOn = <T>(turn: () => T) =>
+    answerFor(questionCardRef(question), turn);
   if (
     initiator.kind === "responsibility" &&
     input.responsibilities &&
@@ -161,24 +166,28 @@ export async function resumePersonQuestion(input: {
       responsibilityRunId: latest?.id,
       initiator: goals,
     });
-    const outcome = await run({
-      ownerUserId,
-      routineId: responsibility.id,
-      agentId,
-      threadId: question.threadId,
-      initiator: goals,
-      instruction: "",
-      userMessage,
-    });
+    const outcome = await goingOn(() =>
+      run({
+        ownerUserId,
+        routineId: responsibility.id,
+        agentId,
+        threadId: question.threadId,
+        initiator: goals,
+        instruction: "",
+        userMessage,
+      }),
+    );
     return { ...outcome, responsibilityId: responsibility.id };
   }
-  return input.runTurn({
-    ownerUserId,
-    routineId: "person-response",
-    agentId,
-    threadId: question.threadId,
-    initiator,
-    instruction: "",
-    userMessage,
-  });
+  return goingOn(() =>
+    input.runTurn({
+      ownerUserId,
+      routineId: "person-response",
+      agentId,
+      threadId: question.threadId,
+      initiator,
+      instruction: "",
+      userMessage,
+    }),
+  );
 }

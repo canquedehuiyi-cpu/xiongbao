@@ -11,8 +11,9 @@
  * - Group membership there becomes `users.groups` here, which is what per-group capability switches
  *   and per-group network policies read (and what `channels.allowed_groups` was always waiting for).
  * - Deactivating or deleting the user there ends their sessions (the plugin does that) and, here,
- *   deny-lists the address, retires every connector credential they granted, and stops their Bots'
- *   computers. Reactivating them lifts a deny-list entry SCIM wrote, never one an administrator did.
+ *   deny-lists the address, unpairs their own computers, retires every connector credential they
+ *   granted, and stops their Bots' computers. Reactivating them lifts a deny-list entry SCIM wrote,
+ *   never one an administrator did.
  * - Changing the address there changes it here, and a deny-list entry goes along, whoever wrote it.
  *
  * `SCIM_BEARER_TOKEN_NEXT` is accepted alongside the current token for rotation. Off entirely when
@@ -31,11 +32,13 @@ import {
   userRoles,
   users,
 } from "../db/schema";
+import { unpairComputers } from "../tenant/access";
+import { lockAccess } from "../tenant/access-lock";
+import { type BanSide, banSide, liftBan, recordBan } from "../tenant/bans";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
 import { SCIM_REVOKED_BY_PREFIX, STOPPED_WITH_ANOTHER } from "./deny-list";
 import { createDirectoryTakeover } from "./directory-takeover";
 import { roleForEmail } from "./roles";
-import { withdrawInvitationsOf } from "./withdraw-invitations";
 
 export { SCIM_REVOKED_BY_PREFIX };
 
@@ -60,7 +63,10 @@ export type ScimDeps = {
   signIns?: { okta?: string | undefined; microsoft?: string | undefined };
 };
 
-type Statements = Pick<Database, "select" | "insert" | "update" | "delete">;
+type Statements = Pick<
+  Database,
+  "select" | "insert" | "update" | "delete" | "execute"
+>;
 
 /** The transaction Better Auth is writing a directory's change in. */
 const directoryChange = new AsyncLocalStorage<{
@@ -148,6 +154,10 @@ export async function keepAddress(): Promise<void> {
     .from(scimSubjects)
     .innerJoin(users, eq(users.id, scimSubjects.userId))
     .where(sql`${scimSubjects}.xmin = pg_current_xact_id()::xid`);
+  // Before their row is held, as whoever lets them back in takes the two: a ban written or lifted further
+  // on needs it, and the two would wait for each other.
+  for (const { userId } of change.before)
+    await lockAccess(change.database, userId);
 }
 
 async function personOf(database: Statements, userId: string) {
@@ -161,8 +171,10 @@ async function personOf(database: Statements, userId: string) {
 
 const normalize = (email: string) => email.trim().toLowerCase();
 
-const byDirectory = (entry: { revokedBy: string }) =>
-  entry.revokedBy.startsWith(SCIM_REVOKED_BY_PREFIX);
+/** Whose ban is written down when several sides have somebody out, the first of these (`tenant/bans.ts`). */
+const SIDES: readonly BanSide[] = ["here", "directory", "account"];
+const rank = (entry: { revokedBy: string }) =>
+  SIDES.indexOf(banSide(entry.revokedBy));
 
 /**
  * Take somebody's deny-list entry along to the address they have from now on. Moved, not copied: the
@@ -173,17 +185,23 @@ async function carryRevocation(
   database: Statements,
   from: string,
   to: string,
+  active: boolean,
 ): Promise<void> {
   const entries = await database
     .select()
     .from(revokedAccess)
     .where(inArray(revokedAccess.email, [from, to]));
   const theirs = entries.find((entry) => entry.email === from);
-  if (!theirs) return;
   const already = entries.find((entry) => entry.email === to);
-  // One entry per address, and an administrator's is the one that must not be lost.
-  const keepsAlready =
-    already !== undefined && (!byDirectory(already) || byDirectory(theirs));
+  if (!theirs) {
+    // Left by whoever had the address before. Lifted as theirs (`liftBan`), it would end the work and the
+    // sign-ins of somebody who was never out.
+    if (active && already && banSide(already.revokedBy) === "directory")
+      await database.delete(revokedAccess).where(eq(revokedAccess.email, to));
+    return;
+  }
+  // One entry per address, and the one of the side that goes first must not be lost.
+  const keepsAlready = already !== undefined && rank(already) <= rank(theirs);
   if (already)
     await database
       .delete(revokedAccess)
@@ -227,14 +245,15 @@ export async function reconcileDirectoryState(
 
   const before = change?.before?.find(({ userId }) => userId === person.id);
   if (before && normalize(before.email) !== normalized)
-    await carryRevocation(database, normalize(before.email), normalized);
+    await carryRevocation(
+      database,
+      normalize(before.email),
+      normalized,
+      state.active,
+    );
 
   if (!state.active) {
-    const inserted = await database
-      .insert(revokedAccess)
-      .values({ email: normalized, revokedBy })
-      .onConflictDoNothing()
-      .returning({ email: revokedAccess.email });
+    const inserted = await recordBan(database, normalized, revokedBy);
     // Out on its own account from now on, so that the other one being active again does not undo it.
     if (revokedBy !== STOPPED_WITH_ANOTHER)
       await database
@@ -246,6 +265,8 @@ export async function reconcileDirectoryState(
             eq(revokedAccess.revokedBy, STOPPED_WITH_ANOTHER),
           ),
         );
+    // Not left to the part below, which a restart loses: a reactivation would find them as they were.
+    await runAsTenant(tenant, () => unpairComputers(database, tenant));
     setTimeout(() => {
       void runAsTenant(tenant, async () => {
         if (change && !(await change.committed)) return;
@@ -253,7 +274,7 @@ export async function reconcileDirectoryState(
         // written only after this finds that row itself (`session.create.after`).
         await deps.database.delete(sessions).where(eq(sessions.userId, tenant));
         await enterpriseControls()?.offboard(tenant, by);
-        if (deps.auditStore && inserted.length > 0) {
+        if (deps.auditStore && inserted) {
           await recordPersonAuditEvent(deps.auditStore, tenant, {
             eventType: "person.deprovisioned",
             targetType: "person",
@@ -277,33 +298,21 @@ export async function reconcileDirectoryState(
     return;
   }
 
-  const [entry] = await database
-    .select({ revokedBy: revokedAccess.revokedBy })
-    .from(revokedAccess)
-    .where(eq(revokedAccess.email, normalized))
-    .limit(1);
-  // An administrator's removal stands until an administrator lifts it.
-  if (entry && byDirectory(entry)) {
-    // Together: in the directory's own transaction, or in one of their own.
-    const lift = async (tx: Pick<Database, "delete" | "update">) => {
-      await tx.delete(revokedAccess).where(eq(revokedAccess.email, normalized));
-      // One they were sending as the directory stopped them.
-      await withdrawInvitationsOf(tx, person.id);
-    };
-    await (change ? lift(change.database) : deps.database.transaction(lift));
-    const { auditStore } = deps;
-    if (auditStore) {
-      const record = () =>
-        recordPersonAuditEvent(auditStore, tenant, {
-          eventType: "person.reprovisioned",
-          targetType: "person",
-          targetId: state.userId,
-          payload: { email, via: "SCIM" },
-        }).catch(() => undefined);
-      if (!change) await record();
-      else
-        void change.committed.then((stands) => (stands ? record() : undefined));
-    }
+  // An administrator's removal stands until an administrator lifts it, and a disabled 熊宝 account's
+  // until that is enabled. All of it in the plugin's transaction: no second connection (`keepAddress`).
+  const back = await liftBan(database as Database, state.userId, "directory");
+  const { auditStore } = deps;
+  if (auditStore && back?.lifted && !back.heldBy) {
+    const record = () =>
+      recordPersonAuditEvent(auditStore, tenant, {
+        eventType: "person.reprovisioned",
+        targetType: "person",
+        targetId: state.userId,
+        payload: { email, via: "SCIM" },
+      }).catch(() => undefined);
+    if (!change) await record();
+    else
+      void change.committed.then((stands) => (stands ? record() : undefined));
   }
 }
 
@@ -348,7 +357,10 @@ export function scimOptions(
         const { active } = state;
         // Whoever the directory means is stopped, whatever a sign-in set up wrongly does to the rest.
         const others = await takeover
-          .alsoTheirs(state, database)
+          .alsoTheirs(state, database, async (userId) => {
+            const change = directoryChange.getStore();
+            if (change) await lockAccess(change.database, userId);
+          })
           .catch((error): string[] => {
             console.error(
               JSON.stringify({

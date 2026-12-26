@@ -11,6 +11,10 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, within } from "@testing-library/react";
 import { TURN_TIME_LIMIT_MINUTES } from "@xiongbao/shared/turn-notices";
+import {
+  VOIDED_ACTION_REASONS,
+  VOIDED_REASON,
+} from "@xiongbao/shared/voided-work";
 import type { ReactNode } from "react";
 import { InlineApproval } from "@/components/approvals/inline-approval";
 import { ChatTranscript } from "@/components/channels/chat-transcript";
@@ -325,6 +329,83 @@ describe("本轮结束，任务受阻", () => {
     expect(within(receipt).queryByText("已接下")).toBeNull();
     // 这句只在卡头说一次。
     expect(within(receipt).getAllByText("本轮结束，任务受阻")).toHaveLength(1);
+  });
+
+  test("账号停用时停下的不说受阻：卡头写「已停下」，下面写明原因和怎么办", async () => {
+    const cut = flow("run_failed", "2026-11-30T02:20:00.000Z", {
+      reason: "account_cut",
+      error: VOIDED_REASON,
+      round: RUN,
+    });
+    // 停用前那一轮的失败交接还在流水里：最后成功的一步是那一轮的，不算在这里。
+    const events = [...failedRound(), cut];
+    expect(blockedRound(events)).toEqual({ lastStep: null, voided: true });
+    // 停用以前就说完了、停用时还在收尾的一轮记成说完了，卡一样停着，不能又显示「已接下」。
+    expect(
+      blockedRound([
+        ...events,
+        flow("progress", "2026-11-30T02:20:01.000Z", { runId: RUN }),
+        flow("run_ended", "2026-11-30T02:20:01.000Z", {
+          runId: RUN,
+          reason: "account_cut",
+        }),
+      ]),
+    ).toEqual({ lastStep: null, voided: true });
+    expect(
+      blockedRound([
+        ...events,
+        flow("run_ended", "2026-11-30T02:21:00.000Z", { runId: "run-9" }),
+      ]),
+    ).toBeNull();
+    serve({ card: card({ lastError: VOIDED_REASON }), events });
+    const view = withQueries(
+      <DeliveryChatCard agentName="小周" event={accepted} />,
+    );
+    const receipt = await view.findByRole("group", { name: "接活回执" });
+    const head = await within(receipt).findByText("已停下");
+    expect(head.className).toContain("text-(--wb-amber-fg)");
+    expect(within(receipt).getByText(VOIDED_REASON)).toBeDefined();
+    expect(receipt.textContent).not.toContain("任务受阻");
+    expect(receipt.textContent).not.toContain("最后成功的一步");
+    cleanup();
+
+    // 重新交代以后又动了：照旧是「已接下」。
+    serve({
+      card: card(),
+      events: [...events, flow("nudged", "2026-11-30T02:30:00.000Z")],
+    });
+    const again = withQueries(
+      <DeliveryChatCard agentName="小周" event={accepted} />,
+    );
+    const later = await again.findByRole("group", { name: "接活回执" });
+    await loaded(later, false);
+    expect(within(later).getByText("已接下")).toBeDefined();
+    expect(later.textContent).not.toContain(VOIDED_REASON);
+  });
+
+  test("停下的原因照卡上写的念：动作已经做了的、只断开熊宝账号的，都不叫人整件重新交代", async () => {
+    for (const why of [
+      VOIDED_ACTION_REASONS.done,
+      "熊宝账号停用或注销了，先不催员工接着做。",
+    ]) {
+      serve({
+        card: card({ lastError: why }),
+        events: [
+          flow("run_failed", "2026-11-30T02:20:00.000Z", {
+            reason: "account_cut",
+            error: why,
+          }),
+        ],
+      });
+      const view = withQueries(
+        <DeliveryChatCard agentName="小周" event={accepted} />,
+      );
+      const receipt = await view.findByRole("group", { name: "接活回执" });
+      await within(receipt).findByText("已停下");
+      expect(within(receipt).getByText(why)).toBeDefined();
+      expect(receipt.textContent).not.toContain(VOIDED_REASON);
+      cleanup();
+    }
   });
 
   test("新一轮在跑时不画受阻，跑完仍受阻时再画出来", async () => {

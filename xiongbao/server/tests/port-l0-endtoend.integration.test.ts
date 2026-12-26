@@ -91,6 +91,9 @@ const pluginStore = createPluginStore({
   credentials: createCredentialStore(database),
   encryptionKey: ENCRYPTION_KEY,
   policy: () => ({ mode: "enforce", deny: [], allow: ["true"] }),
+  // The connector's name is looked up before every request (net/outbound-guard.ts). Not by the machine's
+  // resolver: one that did not answer kept this file's connector test until its time limit.
+  outboundLookup: async () => [{ address: "93.184.216.34", family: 4 }],
 });
 
 /** The deployment's own grant check, read per hop: `index.ts` builds exactly this. */

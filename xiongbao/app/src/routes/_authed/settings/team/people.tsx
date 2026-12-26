@@ -75,6 +75,12 @@ function describe(person: Person): string {
 
   if (person.closedBySelf)
     return `本人已注销 · ${providers || "无登录方式"} · ${when}`;
+  if (person.heldBy)
+    return `${
+      person.heldBy === "account"
+        ? "熊宝账号已停用，在那边启用后才能进来"
+        : "公司目录里已停用，在目录里启用后才能进来"
+    } · ${providers || "无登录方式"} · ${when}`;
   if (person.revoked)
     return `已移除访问 · ${providers || "无登录方式"} · ${when}`;
   if (person.configuredAdmin) {
@@ -160,6 +166,8 @@ function PeoplePage() {
             {rows.map((person, index) => {
               const isSelf = person.id === currentUser.data?.id;
               const busy = setRole.isPending || setAccess.isPending;
+              // 熊宝账号或公司目录停着的，这里恢复不了；能做的是移除，那边启用了也不放他进来。
+              const restorable = person.revoked && !person.heldBy;
 
               return (
                 <StaggerItem index={index} key={person.id}>
@@ -200,13 +208,13 @@ function PeoplePage() {
                         onClick={() =>
                           setAccess.mutate({
                             userId: person.id,
-                            revoked: !person.revoked,
+                            revoked: !restorable,
                           })
                         }
                         size="sm"
-                        variant={person.revoked ? "outline" : "destructive"}
+                        variant={restorable ? "outline" : "destructive"}
                       >
-                        {person.revoked ? "恢复" : "移除"}
+                        {restorable ? "恢复" : "移除"}
                       </Button>
                       {/*
                        * The switch's name, said on screen too; its accessible name stays per person.

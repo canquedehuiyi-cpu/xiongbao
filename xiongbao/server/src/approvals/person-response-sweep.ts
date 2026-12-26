@@ -13,6 +13,7 @@ import type { ResponsibilityStore } from "../responsibilities/types";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant } from "../tenant/context";
 import { stoppedInQueue } from "../tenant/sign-in-frame";
+import { VOIDED_REASON } from "../tenant/voided";
 import { arrangementOf, calledOff, notGoneOn } from "../threads/called-off";
 import {
   ASK_AGAIN_MS,
@@ -89,6 +90,8 @@ export function createPersonResponseTick(deps: {
     id: string;
     text: string;
   }) => Promise<unknown>;
+  /** Whether this person's account is disabled now (`accessLost`, tenant/access.ts). */
+  accessLost?: (ownerUserId: string) => Promise<boolean>;
   /** An answer its person's 熊宝 account was cut on goes back to them (`reopenStoppedAnswer`). */
   reopen?: (item: {
     key: string;
@@ -243,20 +246,39 @@ export function createPersonResponseTick(deps: {
         owner: personResponseOwner,
         leaseMs,
       });
-      /** The person's 熊宝 account was cut on this answer, now or while its turn ran. */
-      const givenBack = async (tenantId: string): Promise<boolean> => {
-        if (!deps.reopen || !(await stoppedInQueue(tenantId))) return false;
-        await deps.reopen({
-          key: item.key,
-          tenantId,
-          claimedBy: personResponseOwner,
-        });
-        return true;
-      };
       const claimed = await runAsClaimedTenant(
         item,
         item.payload.ownerUserId,
         async (tenantId) => {
+          /**
+           * The person's account is disabled, or was while the answer's turn ran: the answer is ended with
+           * that reason. Put back, it would only use up its one try, and once they are back nothing would
+           * say why it was never given (`readTaskStates`, tasks/state.ts).
+           */
+          const voided = async (): Promise<boolean> => {
+            if (!(await deps.accessLost?.(tenantId))) return false;
+            await approvalQueue.finish({
+              kind: item.kind,
+              key: item.key,
+              owner: personResponseOwner,
+              reason: VOIDED_REASON,
+            });
+            return true;
+          };
+          /**
+           * The person's 熊宝 account was cut on this answer, now or while its turn ran: theirs to answer
+           * again. Not with the whole account disabled, which comes first.
+           */
+          const givenBack = async (): Promise<boolean> => {
+            if (!deps.reopen || !(await stoppedInQueue(tenantId))) return false;
+            if (await voided()) return true;
+            await deps.reopen({
+              key: item.key,
+              tenantId,
+              claimedBy: personResponseOwner,
+            });
+            return true;
+          };
           try {
             const payload = z
               .object({
@@ -278,7 +300,8 @@ export function createPersonResponseTick(deps: {
               { threadId: payload.question.threadId },
             );
             if (putBack) return;
-            if (await givenBack(tenantId)) return;
+            if (await voided()) return;
+            if (await givenBack()) return;
             const finish = async () => {
               if (
                 !(await approvalQueue.finish({
@@ -314,7 +337,7 @@ export function createPersonResponseTick(deps: {
              * turn that had said everything before the cut is not asked about: the answer was carried out,
              * and giving it back would have the person answer it a second time.
              */
-            if (outcome.stopped && (await givenBack(tenantId))) return;
+            if (outcome.stopped && (await givenBack())) return;
             /*
              * Spec I3: the card that asked was moved back to 进行中 when the person answered; the turn
              * the answer started has now replied, so the card goes on to the review lane. A
@@ -363,8 +386,9 @@ export function createPersonResponseTick(deps: {
               );
             await finish();
           } catch (error) {
+            if (await voided().catch(() => false)) return;
             // This was its only try, so it goes back now or never.
-            if (await givenBack(tenantId).catch(() => false)) return;
+            if (await givenBack().catch(() => false)) return;
             // Another turn has the conversation: nothing ran, so its one try is given back.
             const busy = conversationBusy(error);
             if (!busy) await leftUndone(tenantId, item, error);

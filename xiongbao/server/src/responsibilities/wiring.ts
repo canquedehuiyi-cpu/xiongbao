@@ -27,6 +27,7 @@ import {
 } from "../routines/run-turn";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import { reasonOfRun } from "../tenant/void-actions";
 import { arrangementOf, calledOff } from "../threads/called-off";
 import type { HoldConversation } from "../threads/one-at-a-time";
 import { markUntrusted } from "../untrusted-content";
@@ -80,7 +81,7 @@ export function createServerResponsibilityEngine(deps: {
   quota?: QuotaService;
   deviceIdOf?: (agentId: string, taskRef?: string) => Promise<string | null>;
   /** Spec J5: a responsibility woken for a banned workspace stays in place until the ban is lifted. */
-  accessRevokedOf?: (userId: string) => Promise<boolean>;
+  accessRevokedOf?: (userId: string, since?: number) => Promise<boolean>;
   signInOf?: SignInOfWork;
   /** One line of a Bot in its own conversation. False: the conversation is mid-run. */
   say?: (line: {
@@ -152,7 +153,7 @@ export function createServerResponsibilityEngine(deps: {
               ))) ||
             (off && "over") ||
             // Paused before they answered: it does not begin, and what was done of it is not left unsaid.
-            ((await botPauseReason(run.ownerUserId, run.agentId)) ===
+            ((await whyNotRun(run.ownerUserId, run.agentId)) ===
               BOT_PAUSED_REASON &&
               "resting");
           return why
@@ -168,6 +169,15 @@ export function createServerResponsibilityEngine(deps: {
           id: `goal-run-off:${runId}`,
           text,
         }),
+      voidedReasonOf: ({ ownerUserId, runId, continuation }) =>
+        runAsTenant(ownerUserId, () =>
+          reasonOfRun(
+            database,
+            ownerUserId,
+            runId,
+            continuation?.waiting.approvalId,
+          ),
+        ),
       runTurn: async (context) => {
         // A goal on trial is marked on its initiator, which every door that holds a run to reading
         // asks (`isReadOnlyInitiator`). Read off the goal as this run began, never from the event.
@@ -274,6 +284,9 @@ export function createServerResponsibilityEngine(deps: {
           agentId: context.agentId,
           threadId: context.threadId,
           runId: context.turnRunId,
+          // The engine's card is this run's record: the runner files and counts none of its own.
+          runRef: context.runId,
+          cardOwnedByCaller: context.cardOwnedByCaller,
           initiator,
           signal: context.signal,
           /*

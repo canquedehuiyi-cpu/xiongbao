@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
+import { BotPausedError } from "../src/agents/lifecycle";
 import type { AgentActor } from "../src/agents/profile-types";
 import type {
   AgentChannel,
@@ -24,6 +25,7 @@ import type {
   RoutineStore,
 } from "../src/routines/store";
 import type { TaskProjector } from "../src/tasks/projector";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { WAIT_AT_MOST_MS } from "../src/threads/one-at-a-time";
 
 /**
@@ -134,6 +136,8 @@ function harness(options: {
   /** How the runner reads the owner's real role (交付前审计 F12); the channel is read as this actor. */
   actorFor?: (userId: string) => Promise<AgentActor>;
   expectedActor?: AgentActor;
+  /** Whether the owner's account is disabled, or was since this firing was due. */
+  accessRevokedOf?: (userId: string) => Promise<boolean>;
   conversation?: Parameters<typeof createRoutineRunner>[0]["conversation"];
 }) {
   const closes: Close[] = [];
@@ -271,6 +275,9 @@ function harness(options: {
         },
       } as unknown as Parameters<typeof createRoutineRunner>[0]["quota"],
       ...(options.actorFor ? { actorFor: options.actorFor } : {}),
+      ...(options.accessRevokedOf
+        ? { accessRevokedOf: options.accessRevokedOf }
+        : {}),
       ...(options.conversation ? { conversation: options.conversation } : {}),
     }),
   };
@@ -404,6 +411,66 @@ describe("createRoutineRunner", () => {
     expect(recorded.finished).toEqual([
       { runId: RUN_ID, status: "skipped", error: "the channel is gone" },
     ]);
+  });
+
+  /** Somebody who is out cannot see a shared group either: the reason is the account, not the channel. */
+  test("the owner's account is disabled: the firing is void, though the channel cannot be found", async () => {
+    const { runner, recorded } = harness({
+      channel: null,
+      accessRevokedOf: async () => true,
+    });
+
+    await runner.run(RUN_ID);
+
+    expect(recorded.finished).toEqual([
+      { runId: RUN_ID, status: "skipped", error: VOIDED_REASON },
+    ]);
+    expect(recorded.turns).toEqual([]);
+  });
+
+  test("the owner's account is disabled under the turn: void, not a failure, and nothing for the fatigue rule", async () => {
+    let out = false;
+    const { runner, recorded, closes } = harness({
+      failures: 10,
+      accessRevokedOf: async () => out,
+      runTurn: async () => {
+        out = true;
+        throw new Error("The headless turn was cancelled.");
+      },
+    });
+
+    await runner.run(RUN_ID);
+
+    expect(recorded.finished).toEqual([
+      { runId: RUN_ID, status: "skipped", error: VOIDED_REASON },
+    ]);
+    expect(recorded.enabled).toEqual([]);
+    expect(recorded.activity).toEqual([]);
+    expect(closes.map(({ input }) => input)).toEqual([
+      expect.objectContaining({
+        runRef: RUN_ID,
+        failed: true,
+        voided: "begun",
+      }),
+    ]);
+  });
+
+  test("refused at the door as its owner's account was disabled: void, and given back to the month", async () => {
+    let out = false;
+    const { runner, recorded, closes } = harness({
+      accessRevokedOf: async () => out,
+      runTurn: async () => {
+        out = true;
+        throw new BotPausedError(VOIDED_REASON);
+      },
+    });
+
+    await runner.run(RUN_ID);
+
+    expect(recorded.finished).toEqual([
+      { runId: RUN_ID, status: "skipped", error: VOIDED_REASON },
+    ]);
+    expect(closes.map(({ input }) => input.voided)).toEqual(["not begun"]);
   });
 
   test("does nothing at all for a run row that is gone", async () => {
@@ -873,6 +940,7 @@ describe("the circuit breaker on the card", () => {
     expect(closes[0]?.input).toEqual({
       tenantId: CONTEXT.tenantId,
       runRef: RUN_ID,
+      onlyUnsettled: true,
     });
   });
 });

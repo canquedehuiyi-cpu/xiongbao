@@ -3,6 +3,7 @@ import { bodyLimit } from "hono/body-limit";
 import { ExternalEmployeeWorkRefusedError } from "../agents/acp/external";
 import type { AppVariables } from "../auth/guards";
 import { plainFailure } from "../tasks/state";
+import { VOIDED_REASON } from "../tenant/voided";
 import type { ProactiveEngine } from "./engine";
 import {
   type ProactiveRunRow,
@@ -40,6 +41,7 @@ function failedBecause(error: string | null) {
   const apps = unreachedApps(error);
   if (apps)
     return `Couldn't reach ${listed(apps)}. The next check-in will try again.`;
+  if (error === VOIDED_REASON) return error;
   return `Couldn't finish: ${plainFailure(error === STOPPED_BEFORE_FINISHING ? null : error)}.`;
 }
 

@@ -14,7 +14,7 @@ import type { ModelTokenCallSink } from "../../models/token-metering";
 import type { OutboundPolicy } from "../../net/outbound-guard";
 import type { QuotaService } from "../../quota/limits";
 import type { TokenBudgetService } from "../../quota/token-budget";
-import { isAccessRevoked } from "../../tenant/access";
+import { accessReturnedAt, isAccessRevoked } from "../../tenant/access";
 import { runAsTenant } from "../../tenant/context";
 import { loadDeviceAcpEmployee } from "../runtime-agents";
 import {
@@ -134,6 +134,10 @@ export function createAgentModelService(options: {
       const employee = await loadDeviceAcpEmployee(database, claims.agentId);
       return employee?.ownerUserId === claims.tenantId;
     },
+    passOutdated: async (claims) => {
+      const returned = await accessReturnedAt(database, claims.tenantId);
+      return returned !== undefined && !(claims.issuedAt > returned);
+    },
     resolveUpstream: (claims) => resolve(claims.agentId),
     quota: quotaGate,
     sink: options.sink,
@@ -161,6 +165,7 @@ export function createAgentModelService(options: {
       const fallback = await options.deployment?.().catch(() => undefined);
       return fallback?.modelName ?? null;
     },
+    voidBefore: (tenantId) => accessReturnedAt(database, tenantId),
   });
   return { tokens, proxy, access };
 }
