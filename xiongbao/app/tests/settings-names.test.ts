@@ -112,29 +112,9 @@ const KEPT: readonly Kept[] = [
     reason: "绑定熊宝账号前确认本人的输入框，说的是账号密码",
   },
   {
-    file: "app/src/routes/sign.tsx",
-    text: "你收到了邀请。填上名字、设一个密码，就能用这个邮箱注册。",
-    reason: "登录页用邀请链接注册时的提示，同上",
-  },
-  {
-    file: "app/src/components/legal/close-account-dialog.tsx",
-    text: "登录密码",
-    reason: "注销账号时确认本人用的账号密码，同上",
-  },
-  {
     file: "app/src/components/passwords/sign-in-form.tsx",
     text: "密码",
     reason: "帮员工登录网站的表单里的密码输入框，说的是那个网站的密码",
-  },
-  {
-    file: "app/src/components/people/directory-claim-dialog.tsx",
-    text: "邮箱和密码",
-    reason: "核实目录认不出的人时，写这个账号怎么登录，说的是账号密码",
-  },
-  {
-    file: "app/src/components/people/directory-claim-dialog.tsx",
-    text: "这个账号是用密码注册的，邮箱没有验证过，谁都可能填这个邮箱。请问清楚是不是对方本人注册的：确认以后，原来的密码仍然能登录。",
-    reason: "提醒管理员：确认以后，原来的账号密码仍然能登录，同上",
   },
   {
     file: "app/src/components/browser/browser-bar.tsx",

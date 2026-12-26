@@ -15,33 +15,19 @@
  * finished as failed with `deliverableRef.kind = 'circuit_breaker'`, so it reads 已结束-失败 and sits
  * in 需要关注 until a person files it away; the conversation is told once, in Chinese.
  *
- * ONE AT A TIME IN ITS CONVERSATION (`threads/one-at-a-time.ts`). When something else the server started
- * runs there, the firing waits, before its card is opened, and is asked every gate again each time it
- * tries. It waits in this process, as a firing behind another of its lane does: a restart ends the wait,
- * and the firing with it (`reapAbandonedFirings`).
- *
  * THE TENANT comes from the claimed automation row (D12: tenant = owner), never from a default.
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { WakerFlowPlan } from "../../../shared/wakerflows";
 import { isBotPaused as defaultIsBotPaused } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
-import type { AuditInitiator } from "../audit";
 import type { AgentChannel, ChannelStore } from "../channels/routes";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
-import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import type { TurnRunner } from "../routines/runner";
 import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
-import {
-  askAgainIn,
-  conversationBusy,
-  type HoldConversation,
-  NEVER_FREE_REASON,
-  type Try,
-  WAIT_AT_MOST_MS,
-} from "../threads/one-at-a-time";
 import { markUntrusted } from "../untrusted-content";
 import { automationFlowInputs } from "../wakerflows/plan";
 import type { WakerFlowStore } from "../wakerflows/store";
@@ -50,6 +36,7 @@ import {
   WORK_CUT_REASON,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
+import { automationFiringInitiator } from "./initiator";
 import type { AutomationFiring, AutomationStore } from "./store";
 import type { AutomationEvent } from "./sweep";
 import { AutomationRefusedError, type AutomationTargetExecutor } from "./types";
@@ -61,11 +48,6 @@ export const AUTOMATION_SKIPPED_ACCESS_REVOKED =
   "这个账号的访问权限已被收回，本次自动任务没有执行。";
 export const AUTOMATION_SKIPPED_BOT_PAUSED =
   "这位员工已暂停，本次自动任务没有执行。";
-export const AUTOMATION_SKIPPED_SWITCHED_OFF =
-  "等待对话空出来的时候，这个自动任务被停用了，本次没有执行。";
-/** Kept on a one-off trigger, which this firing used up: nothing else will say why it never ran. */
-export const AUTOMATION_ONCE_CONSENT_DUE =
-  "到点时你还没有同意《用户协议》和《隐私政策》，没有执行。同意以后请重新安排。";
 export const AUTOMATION_FLOW_UNAVAILABLE =
   "WakerFlow 自动执行尚未开放，本次自动任务没有执行。";
 export const AUTOMATION_FLOW_GONE =
@@ -105,7 +87,6 @@ export type AutomationBoard = {
     runRef: string;
     deliverableRef?: unknown;
     failed?: boolean;
-    onlyUnsettled?: boolean;
   }): Promise<void>;
 };
 
@@ -113,18 +94,11 @@ export type WakerAutomationExecutorDeps = {
   store: Pick<
     AutomationStore,
     "finishFiring" | "consecutiveFailures" | "tripBreaker" | "startFiring"
-  > &
-    // Asked again after a wait: whether the automation is still switched on.
-    Partial<Pick<AutomationStore, "get">>;
+  >;
   channels: Pick<ChannelStore, "forAutomation" | "recordActivity">;
   /** Who the owner is as an actor: their grants and connections resolve to them. */
   actorFor: (ownerUserId: string) => Promise<AgentActor>;
   runTurn: TurnRunner;
-  /**
-   * Take the conversation for the firing's turn, or refuse (`threads/one-at-a-time.ts`). Refused, the
-   * firing waits here, as one behind another in its lane does. Absent, nothing is asked.
-   */
-  hold?: HoldConversation;
   board?: AutomationBoard;
   quota?: Pick<QuotaService, "assertCapacity">;
   accessRevokedOf?: (userId: string) => Promise<boolean>;
@@ -224,27 +198,6 @@ export function automationInstruction(
   )}`;
 }
 
-const FIRING_INITIATOR_PREFIX = "automation-firing:";
-
-/**
- * Who a firing's turn acts as, for the audit trail and for an approval it stops for: a `routine`
- * initiator naming this firing. The approval snapshot keeps it, so the approval-resume path finds the
- * one firing it settles without a column of its own.
- */
-export function automationFiringInitiator(firingId: string): AuditInitiator {
-  return { kind: "routine", id: `${FIRING_INITIATOR_PREFIX}${firingId}` };
-}
-
-/** The firing an initiator names, or null when it is not an automation firing's. */
-export function firingOfInitiator(
-  initiator: AuditInitiator | null | undefined,
-): string | null {
-  if (initiator?.kind !== "routine") return null;
-  if (!initiator.id.startsWith(FIRING_INITIATOR_PREFIX)) return null;
-  const id = initiator.id.slice(FIRING_INITIATOR_PREFIX.length);
-  return id === "" ? null : id;
-}
-
 export function breakerMessage(name: string): string {
   return `自动任务「${name}」已连续失败 ${AUTOMATION_BREAKER_LIMIT} 次，已自动停用。请排查原因后重新启用。`;
 }
@@ -270,12 +223,7 @@ export function createWakerAutomationExecutor(
     firing: AutomationFiring,
     ownerUserId: string,
     event: AutomationEvent | undefined,
-    /** Since when it waits for its conversation, on every try but the first. */
-    waitingSince: number | undefined,
-    /** It did not start as it fired: another of its lane, or its conversation, was before it. */
-    waited: boolean,
-    taken: Try,
-  ): Promise<"busy" | undefined> {
+  ): Promise<void> {
     const { automation } = firing;
     const { target } = automation;
     if (target.kind === "wakerflow" && !deps.wakerflows) {
@@ -290,19 +238,6 @@ export function createWakerAutomationExecutor(
     if (!(await store.startFiring(firing.id))) {
       log("automation-firing-gone", firing, new Error("not running any more"));
       return;
-    }
-    // Switched off or deleted while it waited. One that switched itself off with its last run is not.
-    if (waited && store.get) {
-      const now = await store.get(automation.id);
-      const spent = now?.maxRuns != null && now.runCount >= now.maxRuns;
-      if (!now?.enabled && !spent) {
-        await store.finishFiring(
-          firing.id,
-          "skipped",
-          AUTOMATION_SKIPPED_SWITCHED_OFF,
-        );
-        return;
-      }
     }
     // A WakerFlow has no one Waker and no one conversation: its card names nobody, and nothing is said.
     const agentId = target.kind === "waker" ? target.agentId : null;
@@ -339,7 +274,6 @@ export function createWakerAutomationExecutor(
         deviceId: agentId ? ((await deps.deviceIdOf?.(agentId)) ?? null) : null,
       });
       carded = true;
-      taken.card = "now";
     }
 
     async function closeCard(
@@ -402,15 +336,6 @@ export function createWakerAutomationExecutor(
       }
     }
 
-    /** The owner has yet to agree to the published terms: closed as that, and `true`. */
-    async function skippedForConsent(): Promise<boolean> {
-      if (!(await consentDue(ownerUserId))) return false;
-      await store.finishFiring(firing.id, "skipped", CONSENT_DUE_MESSAGE, {
-        onceError: AUTOMATION_ONCE_CONSENT_DUE,
-      });
-      return true;
-    }
-
     if (target.kind === "wakerflow") {
       await runFlow(target.flowId, target.inputs ?? {});
       return;
@@ -444,7 +369,6 @@ export function createWakerAutomationExecutor(
           );
           return;
         }
-        if (await skippedForConsent()) return;
         signIn = await deps.signInOf?.(ownerUserId, automation);
         if (signIn?.cut) {
           await store.finishFiring(firing.id, "skipped", WORK_CUT_REASON);
@@ -526,9 +450,6 @@ export function createWakerAutomationExecutor(
         return;
       }
 
-      // Not agreed to the published terms: skipped, and said as that and not as a pause.
-      if (await skippedForConsent()) return;
-
       signIn = await deps.signInOf?.(ownerUserId, automation);
       if (signIn?.cut) {
         await store.finishFiring(firing.id, "skipped", WORK_CUT_REASON);
@@ -546,36 +467,13 @@ export function createWakerAutomationExecutor(
       }
 
       // 4. The month's ceiling, asked before the model is dialled.
-      // One whose card is open is in the month's count already.
-      if (!taken.card)
-        await deps.quota?.assertCapacity(ownerUserId, "tasksPerMonth");
+      await deps.quota?.assertCapacity(ownerUserId, "tasksPerMonth");
     } catch (error) {
       if (error instanceof QuotaExceeded) {
         await store.finishFiring(firing.id, "skipped", error.message);
         await say(error.message);
         return;
       }
-      await fail(reasonOf(error));
-      return;
-    }
-
-    /** The conversation is in use: the firing waits, unless it has waited longer than anything should. */
-    const inUse = async (): Promise<"busy" | undefined> => {
-      if (Date.now() - (waitingSince ?? Date.now()) < WAIT_AT_MOST_MS)
-        return "busy";
-      await store.finishFiring(firing.id, "skipped", NEVER_FREE_REASON);
-      await closeCard({ failed: true });
-      await say(NEVER_FREE_REASON);
-    };
-    const turnRunId = crypto.randomUUID();
-    try {
-      taken.held = await deps.hold?.({
-        threadId: channel.threadId,
-        runId: turnRunId,
-        agentId,
-      });
-    } catch (error) {
-      if (conversationBusy(error)) return inUse();
       await fail(reasonOf(error));
       return;
     }
@@ -602,7 +500,7 @@ export function createWakerAutomationExecutor(
     // as the routine runner keeps it.
     let produced: Pick<
       Awaited<ReturnType<TurnRunner>>,
-      "components" | "attachments"
+      "components" | "attachments" | "stopped"
     > = {};
     try {
       const { threadId } = channel;
@@ -612,7 +510,6 @@ export function createWakerAutomationExecutor(
           routineId: `automation:${automation.id}`,
           agentId,
           threadId,
-          runId: turnRunId,
           instruction: automationInstruction(
             automation.name,
             event,
@@ -628,6 +525,8 @@ export function createWakerAutomationExecutor(
       ({ replyText, ...produced } = await (signIn
         ? withWorkSignIn(ownerUserId, signIn.via, turn)
         : turn()));
+      // Stopped half-way by its person: what it had said is not this firing's result.
+      if (produced.stopped) throw new Error(RUN_ENDED_EARLY);
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) {
         await store.finishFiring(firing.id, "waiting", error.message);
@@ -635,8 +534,6 @@ export function createWakerAutomationExecutor(
         await say(error.message);
         return;
       }
-      // The person wrote in the conversation as this was about to start: theirs goes first.
-      if (conversationBusy(error)) return inUse();
       await fail(reasonOf(error));
       return;
     }
@@ -678,52 +575,16 @@ export function createWakerAutomationExecutor(
           target.kind === "waker"
             ? JSON.stringify([ownerUserId, "automation", firing.automation.id])
             : JSON.stringify([ownerUserId, "wakerflow", target.flowId]);
-        const queued = lanes.has(lane);
         const work = () =>
           runAsTenant(ownerUserId, async () => {
-            let since: number | undefined;
-            let carded = false;
-            // Each try is taken up anew (`startFiring`), which also keeps its clock fresh.
-            for (let tries = 0; ; tries += 1) {
-              const taken: Try = carded ? { card: "before" } : {};
-              let outcome: "busy" | undefined;
-              try {
-                outcome = await runAsOwner(
-                  firing,
-                  ownerUserId,
-                  event,
-                  since,
-                  queued || since !== undefined,
-                  taken,
-                );
-              } finally {
-                await taken.held?.release();
-              }
-              if (outcome !== "busy") {
-                if (taken.card === "before")
-                  await board
-                    ?.finished({
-                      tenantId: ownerUserId,
-                      runRef: firing.id,
-                      failed: true,
-                      onlyUnsettled: true,
-                    })
-                    .catch((error: unknown) =>
-                      log("automation-board-close-failed", firing, error),
-                    );
-                return;
-              }
-              carded = taken.card !== undefined;
-              since ??= Date.now();
-              await Bun.sleep(askAgainIn(tries));
-            }
+            await runAsOwner(firing, ownerUserId, event);
           });
         /*
          * Already counted and recorded `running` by `beginFiring`, a firing queued behind earlier
          * turns could otherwise pass the reaper's cutoff before its turn comes and be closed as
          * abandoned with its run already spent. While it waits, it keeps its clock fresh.
          */
-        const heartbeat = queued
+        const heartbeat = lanes.has(lane)
           ? setInterval(() => {
               void runAsTenant(ownerUserId, () =>
                 store.startFiring(firing.id),

@@ -2,7 +2,6 @@ import { IconCheck, IconLoader2, IconShieldCheck } from "@tabler/icons-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { offersStandingRule } from "@xiongbao/shared/standing-rule";
 import { approvalPhrase } from "@xiongbao/shared/tool-name";
-import { isVoided, VOIDED_REASON } from "@xiongbao/shared/voided-work";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { type ReactNode, useState } from "react";
 import {
@@ -67,20 +66,19 @@ const CHOICE_WORDS: Record<
   },
   allow_conversation: {
     label: "在这段对话里都允许",
-    description:
-      "员工现在就做，这段对话里再遇到同样的操作不再问你。「审批与安全」里可以撤销。",
+    description: "员工现在就做，这段对话里再遇到同样的操作不再问你。",
     done: "已在这段对话里都允许",
     tone: "positive",
   },
   allow_always: {
     label: "在这里总是允许",
-    description: "员工现在就做，以后在这里不再问你。「审批与安全」里可以撤销。",
+    description: "员工现在就做，以后在这里不再问你。",
     done: "已在这里总是允许",
     tone: "positive",
   },
   deny: {
     label: "拒绝",
-    description: "员工不做这一步，会知道你拒绝了。想让它再试，跟它说一声就行。",
+    description: "员工不去做，并知道你拒绝了。",
     done: "已拒绝",
     tone: "negative",
   },
@@ -256,9 +254,7 @@ export function InlineApproval({
           {/*
            * 被拒的不画：工具行本身已经写着没做成（「你拒绝了这一步」），再来一行「已拒绝」是重复。
            */}
-          {request && isVoided(request) ? (
-            <VoidedApproval title={title} />
-          ) : request?.decision && request.decision !== "deny" ? (
+          {request?.decision && request.decision !== "deny" ? (
             <ApprovalOutcome
               decision={request.decision}
               /*
@@ -276,21 +272,6 @@ export function InlineApproval({
         </>
       )}
     </>
-  );
-}
-
-/** 账号停用时还没办的审批：不管之前怎么答的，都没有做，也不会再做。 */
-function VoidedApproval({ title }: { title: string }) {
-  return (
-    <div
-      className="flex min-w-0 max-w-full flex-col gap-0.5 self-start rounded-[10px] border border-border bg-card px-[10px] py-[5px] text-muted-foreground text-sm"
-      data-approval-outcome="voided"
-    >
-      <span className="min-w-0 truncate">
-        {title ? `已作废：${title}` : "已作废"}
-      </span>
-      <span>{VOIDED_REASON}</span>
-    </div>
   );
 }
 

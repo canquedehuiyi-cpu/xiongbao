@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { changesNothing } from "../../../shared/runner-actions";
 import { computerActionOrigin } from "../computer/action-identity";
-import { consentDue } from "../legal/gate";
 import { arrangedNow } from "../xiongbao-account/sign-in";
 import {
   actionFingerprint,
@@ -347,8 +346,6 @@ export function createDeviceChannel(options?: {
     async flush(target) {
       const connectionId = byDevice.get(keyOf(target));
       if (!queue || !connectionId) return 0;
-      // What waited for the machine waits for its person's agreement too: the next heartbeat asks again.
-      if (await consentDue(target.tenantId)) return 0;
       try {
         return await queue.drain(target, connectionId, (item) =>
           sendDirect(

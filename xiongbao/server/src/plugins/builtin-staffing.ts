@@ -45,7 +45,6 @@ import type {
   ResultItem,
 } from "../staffing/types";
 import { capabilityFor } from "../tenant/context";
-import { VOIDED_REASON } from "../tenant/voided";
 import type { AppDirectory } from "./app-access-store";
 import { MAX_RESULT_CHARS, type McpCallResult, type McpTool } from "./mcp";
 import { ownerAppsAllowed } from "./owner-grants";
@@ -1259,8 +1258,7 @@ const STATUS_WORDS: Record<Proposal["status"], string> = {
   applying: "用户已经确认，正在执行。",
   applied: "已执行完。",
   partially_applied: "部分完成：有的项失败了，用户可以在卡片上重试失败的项。",
-  // 不说是谁作废的、之前做没做过：账号停用也会作废，部分完成的也能作废。
-  discarded: "这份提议已经作废。",
+  discarded: "用户已经作废了这份提议，什么都没有建。",
   expired: "已过期（7 天没有确认），什么都没有建；需要的话重新起草。",
 };
 
@@ -1299,16 +1297,12 @@ async function proposalStatus(
   const proposal = await proposals.get(id);
   if (!proposal) return notFound;
   if (lapsed) await audit(run, "staffing.proposal_expired", proposal);
-  // 账号停用时作废的，原因记在结果末尾（`tenant/void-waiting.ts`）：它不是没做成的一步。
-  const result = proposal.result ?? [];
-  const steps = result.filter(({ message }) => message !== VOIDED_REASON);
-  const why = steps.length < result.length ? VOIDED_REASON : "";
   const lines = [
-    `${KIND_WORDS[proposal.kind]}提议（proposalId: ${proposal.id}）：${STATUS_WORDS[proposal.status]}${why}`,
+    `${KIND_WORDS[proposal.kind]}提议（proposalId: ${proposal.id}）：${STATUS_WORDS[proposal.status]}`,
   ];
-  if (steps.length > 0) {
+  if (proposal.result && proposal.result.length > 0) {
     lines.push("逐项结果：");
-    for (const item of steps)
+    for (const item of proposal.result)
       lines.push(
         `- ${item.step}${item.target ? `（${item.target}）` : ""}：${OUTCOME_WORDS[item.outcome]}${item.message ? `。${item.message}` : ""}`,
       );

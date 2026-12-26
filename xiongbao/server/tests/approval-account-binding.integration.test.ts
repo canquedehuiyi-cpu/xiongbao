@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { and, eq, getTableColumns, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
+import { getTableColumns } from "drizzle-orm";
 import * as extraColumns from "../src/approvals/extra-columns";
 import { conversationGrant, strictestRule } from "../src/approvals/policy";
 import { recordedActions } from "../src/approvals/rule-backtest";
@@ -178,9 +179,7 @@ test("Allow for this conversation is saved for the account the card named", asyn
     ),
   );
   keys.push(request.id);
-  await asOwner(() =>
-    store.decide(owner, request.id, "allow_conversation", "web"),
-  );
+  await asOwner(() => store.decide(owner, request.id, "allow_conversation", "web"));
 
   const [grant] = await asOwner(() =>
     database

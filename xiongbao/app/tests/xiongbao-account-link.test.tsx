@@ -316,7 +316,7 @@ test("派给岗位的卡也列出来；原来的登录安排的，写明为什�
   const list = within(await view.findByRole("region", { name: "暂停的任务" }));
   list.getByText("派给岗位的卡 · 看不出是用哪种方式登录安排或改的");
   list.getByText(
-    "长期职责 · 用原来的方式登录安排的，当时整个账号都登录不了，所以一起暂停",
+    "长期职责 · 用原来的方式登录安排的，当时只能用熊宝账号登录，所以一起暂停",
   );
   answer = () => Response.json({ nextRunAt: null });
   await person().click(list.getByRole("button", { name: "恢复「整理发票」" }));

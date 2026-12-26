@@ -7,9 +7,9 @@ import type { Message } from "@ag-ui/client";
 import { and, eq } from "drizzle-orm";
 import { createAppHost } from "../../runner/src/app-host";
 import { createAppRegistry } from "../../runner/src/apps";
-import { createDiscoverActions } from "../../runner/src/discover-actions";
 import { createRunnerDispatcher } from "../../runner/src/dispatch";
 import { createRunnerExecutor } from "../../runner/src/execute";
+import { createDiscoverActions } from "../../runner/src/discover-actions";
 import { createActionJournal } from "../../runner/src/journal";
 import {
   APP_TOOL_MAY_CHANGE,
@@ -17,6 +17,7 @@ import {
   HOST_COMMANDS_NEVER,
   TOOL_DISABLED,
 } from "../src/approvals/policy";
+import type { AuditEventInput } from "../src/audit";
 import {
   type ApprovalResumeDependencies,
   createApprovalService,
@@ -28,7 +29,6 @@ import {
   parseApprovalContinuation,
   withApprovalContext,
 } from "../src/approvals/types";
-import type { AuditEventInput } from "../src/audit";
 import { personSeat } from "../src/computer/computer-key";
 import {
   ActionRefusedError,
@@ -225,10 +225,7 @@ async function pairedDevice(
     discoverActions && options.enable === false
       ? async (action, body, signal) =>
           action === "apps.enable"
-            ? {
-                ok: false,
-                error: `Nothing on this machine handles "${action}".`,
-              }
+            ? { ok: false, error: `Nothing on this machine handles "${action}".` }
             : discoverActions(action, body, signal)
       : discoverActions;
   const execute = createRunnerExecutor(
@@ -296,16 +293,10 @@ async function pairedDevice(
         if (frame.type === "ack") acked();
         if (frame.type === "action") frames.push(frame);
         // A test can answer the tool list itself: a shape of its own, or nothing at all.
-        if (
-          frame.type === "action" &&
-          frame.action === "apps.tools" &&
-          listing
-        ) {
+        if (frame.type === "action" && frame.action === "apps.tools" && listing) {
           const answer = listing(frame);
           if (answer !== undefined && ws.readyState === WebSocket.OPEN)
-            ws.send(
-              JSON.stringify({ type: "result", id: frame.id, ...answer }),
-            );
+            ws.send(JSON.stringify({ type: "result", id: frame.id, ...answer }));
           return;
         }
         if (frame.type === "action" || frame.type === "cancel")
@@ -316,13 +307,7 @@ async function pairedDevice(
       });
       ws.addEventListener("error", () => reject(new Error("Socket failed")));
     });
-    ws.send(
-      JSON.stringify({
-        type: "heartbeat",
-        roots: [],
-        apps: registry.reported(),
-      }),
-    );
+    ws.send(JSON.stringify({ type: "heartbeat", roots: [], apps: registry.reported() }));
     await ack;
   }
   async function disconnect() {
@@ -369,9 +354,7 @@ async function pairedDevice(
       name: "device",
       isolation: "per-person",
       locate: async () => {
-        throw new Error(
-          "A paired machine is never located through the provider.",
-        );
+        throw new Error("A paired machine is never located through the provider.");
       },
       status: async (seat) => ({ botId: seat.botId, state: "absent" }),
       list: async () => [],
@@ -409,11 +392,7 @@ async function pairedDevice(
     apps: true,
   });
   /** One tool call, from inside the Bot's run in its thread, as the headless middleware makes it. */
-  function call(
-    name: string,
-    args: Record<string, unknown>,
-    toolCallId: string = randomUUID(),
-  ) {
+  function call(name: string, args: Record<string, unknown>, toolCallId: string = randomUUID()) {
     const tool = tools.find((candidate) => candidate.definition.name === name);
     if (!tool) throw new Error(`No tool ${name}.`);
     const continuation: ApprovalContinuation = {
@@ -516,26 +495,22 @@ async function pairedDevice(
     /** Answer `apps.tools` frames from the test (undefined: no answer); unset: the real runner. */
     answerListing: (
       answer:
-        | ((
-            frame: Record<string, unknown>,
-          ) => Record<string, unknown> | undefined)
+        | ((frame: Record<string, unknown>) => Record<string, unknown> | undefined)
         | undefined,
     ) => {
       listing = answer;
     },
     /** The device-queue rows written for one action on this machine. */
     queuedRows: (action: string) =>
-      runAsTenant(
-        tenant,
-        async () =>
-          (
-            await database
-              .select({ payload: workItems.payload })
-              .from(workItems)
-              .where(eq(workItems.tenantId, tenant))
-          ).filter(
-            (row) => (row.payload as Record<string, unknown>).action === action,
-          ).length,
+      runAsTenant(tenant, async () =>
+        (
+          await database
+            .select({ payload: workItems.payload })
+            .from(workItems)
+            .where(eq(workItems.tenantId, tenant))
+        ).filter(
+          (row) => (row.payload as Record<string, unknown>).action === action,
+        ).length,
       ),
   };
 }
@@ -578,12 +553,7 @@ test("computer_apps lists enabled, available and installed groups, and the resul
   const device = await pairedDevice();
   const listed = (await device.call("computer_apps", {})) as {
     apps: { name: string }[];
-    available?: {
-      candidate: string;
-      name: string;
-      source: string;
-      status: string;
-    }[];
+    available?: { candidate: string; name: string; source: string; status: string }[];
     installed?: string[];
     hints?: { available: string; installed: string };
     discoveryError?: string;
@@ -601,20 +571,11 @@ test("computer_apps lists enabled, available and installed groups, and the resul
   });
   expect(listed.available?.[0]?.candidate).toMatch(/^cand_/);
   // Notes is already an enabled app: it is not "installed without an app".
-  expect([...(listed.installed ?? [])].sort()).toEqual(
-    ["Photoshop", "微信"].sort(),
-  );
+  expect([...(listed.installed ?? [])].sort()).toEqual(["Photoshop", "微信"].sort());
   expect(listed.hints?.available).toContain("computer_app_enable");
   expect(listed.hints?.installed).toContain("桌面操控");
   const text = JSON.stringify(listed);
-  for (const secret of [
-    "sk-figma-secret-value",
-    "secret-project",
-    "figma-mcp.exe",
-    "AppData",
-    "FIGMA_TOKEN",
-    ...FIXTURE_LEAKS,
-  ])
+  for (const secret of ["sk-figma-secret-value", "secret-project", "figma-mcp.exe", "AppData", "FIGMA_TOKEN", ...FIXTURE_LEAKS])
     expect(text).not.toContain(secret);
   expect(device.sent("apps.discover")).toHaveLength(1);
 }, 20_000);
@@ -684,7 +645,7 @@ test("an untrusted app's read-only tool asks first and says where to trust it; t
     source: "app_tool",
     reason: APP_TOOL_UNTRUSTED_READ_ONLY,
   });
-  expect(request?.action.policy?.reason).toContain("设置 › 电脑与设备");
+  expect(request?.action.policy?.reason).toContain("设置 › 我的设备");
 
   // Trusted: the same read-only tool runs without a card.
   expect(await device.trustApp("Notes")).toMatchObject({
@@ -762,21 +723,14 @@ test("computer_app_call write_note waits for approval, runs once after approve, 
     args: JSON.stringify(args.args),
   });
   await runAsTenant(device.tenant, () =>
-    device.service.decide(
-      device.tenant,
-      request?.id as string,
-      "allow_once",
-      "web",
-    ),
+    device.service.decide(device.tenant, request?.id as string, "allow_once", "web"),
   );
   await expect(
     device.call("computer_app_call", args, "approve-me"),
   ).resolves.toMatchObject({ isError: false });
   expect(device.sent("apps.call")).toHaveLength(1);
   // The approval is spent: the same call again is not a second run.
-  await device
-    .call("computer_app_call", args, "approve-me")
-    .catch(() => undefined);
+  await device.call("computer_app_call", args, "approve-me").catch(() => undefined);
   expect(device.sent("apps.call")).toHaveLength(1);
 
   // A destructive tool asks too, and once rejected never runs.
@@ -791,27 +745,19 @@ test("computer_app_call write_note waits for approval, runs once after approve, 
   await runAsTenant(device.tenant, () =>
     device.service.decide(device.tenant, rejected?.id as string, "deny", "web"),
   );
-  await expect(
-    device.call("computer_app_call", wipe, "reject-me"),
-  ).rejects.toThrow();
+  await expect(device.call("computer_app_call", wipe, "reject-me")).rejects.toThrow();
   await expect(device.call("computer_app_call", wipe)).rejects.toThrow();
   expect(device.sent("apps.call")).toHaveLength(1);
 
   // Long arguments: the card shows at most 2 KB of them; the request itself keeps them whole.
-  const long = {
-    app: "Notes",
-    tool: "write_note",
-    args: { note: "长".repeat(5000) },
-  };
+  const long = { app: "Notes", tool: "write_note", args: { note: "长".repeat(5000) } };
   await expect(
     device.call("computer_app_call", long, "long-args"),
   ).rejects.toBeInstanceOf(HeadlessToolSuspension);
   const card = (await inbox()).requests.find(
     (candidate) => candidate.action.toolCallId === "long-args",
   );
-  const shown = String(
-    (card?.action.args as { args?: string } | undefined)?.args,
-  );
+  const shown = String((card?.action.args as { args?: string } | undefined)?.args);
   expect(new TextEncoder().encode(shown).length).toBeLessThanOrEqual(2048);
   expect(shown.endsWith("…")).toBeTrue();
   const stored = (await device.requests()).find(
@@ -963,11 +909,7 @@ test("the approval card masks secrets in an app call's arguments before cutting 
   const args = {
     app: "Notes",
     tool: "write_note",
-    args: {
-      note: "x",
-      token: "tok-SECRET-123",
-      nested: { password: "pw-SECRET-456" },
-    },
+    args: { note: "x", token: "tok-SECRET-123", nested: { password: "pw-SECRET-456" } },
   };
   await expect(
     device.call("computer_app_call", args, "secret-args"),
@@ -978,9 +920,9 @@ test("the approval card masks secrets in an app call's arguments before cutting 
   const shown = JSON.stringify(card?.action);
   expect(shown).not.toContain("tok-SECRET-123");
   expect(shown).not.toContain("pw-SECRET-456");
-  expect(
-    String((card?.action.args as { args?: string } | undefined)?.args),
-  ).toContain("[private value]");
+  expect(String((card?.action.args as { args?: string } | undefined)?.args)).toContain(
+    "[private value]",
+  );
 }, 20_000);
 
 test("a queued or malformed tool list is no list: the call asks, and nothing is cached", async () => {
@@ -993,21 +935,13 @@ test("a queued or malformed tool list is no list: the call asks, and nothing is 
     device.answerListing(() => answer);
     // Not refused as an unknown tool: the list could not be read, so the call waits for approval.
     await expect(
-      device.call("computer_app_call", {
-        app: "Notes",
-        tool: "echo",
-        args: { text: "a" },
-      }),
+      device.call("computer_app_call", { app: "Notes", tool: "echo", args: { text: "a" } }),
     ).rejects.toBeInstanceOf(HeadlessToolSuspension);
     expect(device.sent("apps.call")).toHaveLength(0);
     // Nothing was cached from it: with the real list back, a read-only tool runs without asking.
     device.answerListing(undefined);
     await expect(
-      device.call("computer_app_call", {
-        app: "Notes",
-        tool: "echo",
-        args: { text: "b" },
-      }),
+      device.call("computer_app_call", { app: "Notes", tool: "echo", args: { text: "b" } }),
     ).resolves.toMatchObject({ isError: false });
     expect(device.sent("apps.tools")).toHaveLength(2);
     expect(device.sent("apps.call")).toHaveLength(1);
@@ -1017,11 +951,7 @@ test("a queued or malformed tool list is no list: the call asks, and nothing is 
 test("with the team's cap at never, or the tool disabled, the app is never started for its list", async () => {
   const capped = await pairedDevice({ hostCommandsCap: "never" });
   await expect(
-    capped.call("computer_app_call", {
-      app: "Notes",
-      tool: "echo",
-      args: { text: "x" },
-    }),
+    capped.call("computer_app_call", { app: "Notes", tool: "echo", args: { text: "x" } }),
   ).rejects.toThrow("set to never run");
   expect(capped.sent("apps.tools")).toHaveLength(0);
   expect(capped.sent("apps.call")).toHaveLength(0);
@@ -1050,11 +980,7 @@ test("with the team's cap at never, or the tool disabled, the app is never start
     }),
   );
   await expect(
-    disabled.call("computer_app_call", {
-      app: "Notes",
-      tool: "echo",
-      args: { text: "x" },
-    }),
+    disabled.call("computer_app_call", { app: "Notes", tool: "echo", args: { text: "x" } }),
   ).rejects.toThrow(TOOL_DISABLED);
   expect(disabled.sent("apps.tools")).toHaveLength(0);
   expect(disabled.sent("apps.call")).toHaveLength(0);
@@ -1064,11 +990,7 @@ test("while a person has taken over the machine, the app is never started for it
   const device = await pairedDevice();
   device.takeovers.request(device.target, device.botId, "我来操作一下");
   await expect(
-    device.call("computer_app_call", {
-      app: "Notes",
-      tool: "echo",
-      args: { text: "x" },
-    }),
+    device.call("computer_app_call", { app: "Notes", tool: "echo", args: { text: "x" } }),
   ).rejects.toBeInstanceOf(HeadlessToolSuspension);
   expect(device.sent("apps.tools")).toHaveLength(0);
   expect(device.sent("apps.call")).toHaveLength(0);
@@ -1106,11 +1028,7 @@ test("a paused device is not asked for a tool list: the call is told it is pause
   const device = await pairedDevice();
   await pauseWithLostReply(device, "lost-reply");
   await expect(
-    device.call("computer_app_call", {
-      app: "Notes",
-      tool: "echo",
-      args: { text: "x" },
-    }),
+    device.call("computer_app_call", { app: "Notes", tool: "echo", args: { text: "x" } }),
   ).rejects.toThrow(DEVICE_PAUSED);
   expect(device.sent("apps.tools")).toHaveLength(0);
   expect(device.sent("apps.call")).toHaveLength(0);
@@ -1128,9 +1046,7 @@ test("a paused device still lists the enabled apps, with a discoveryError", asyn
   };
   expect(listed.apps.map((app) => app.name)).toEqual(["Notes"]);
   expect(listed.apps[0]?.error).toContain("已暂停");
-  expect(listed.discoveryError).toStartWith(
-    "这次没能查看主人电脑上的其他应用：",
-  );
+  expect(listed.discoveryError).toStartWith("这次没能查看主人电脑上的其他应用：");
   expect(listed.discoveryError).toContain("已暂停");
   expect(listed.available).toBeUndefined();
   expect(listed.hints).toBeUndefined();
@@ -1148,11 +1064,7 @@ test("a socket drop while listing tools asks instead and never pauses the device
     return undefined;
   });
   const pending = device
-    .call("computer_app_call", {
-      app: "Notes",
-      tool: "echo",
-      args: { text: "x" },
-    })
+    .call("computer_app_call", { app: "Notes", tool: "echo", args: { text: "x" } })
     .catch((error: unknown) => error);
   await asked;
   await device.disconnect();
@@ -1194,11 +1106,7 @@ test("approved while the device was away with no tool list, the call runs once i
     ["away-write", "write_note", { note: "买牛奶" }],
   ] as const)
     await expect(
-      device.call(
-        "computer_app_call",
-        { app: "Notes", tool, args },
-        toolCallId,
-      ),
+      device.call("computer_app_call", { app: "Notes", tool, args }, toolCallId),
     ).rejects.toBeInstanceOf(HeadlessToolSuspension);
   const echo = await approve(device, "away-echo");
   const write = await approve(device, "away-write");
@@ -1246,16 +1154,13 @@ test("approved after the tool list expired and the device went away, the call is
   await device.connect();
   await poll(() => device.sent("apps.call").length === 1);
   expect(
-    (device.sent("apps.call")[0]?.payload as { args?: unknown } | undefined)
-      ?.args,
+    (device.sent("apps.call")[0]?.payload as { args?: unknown } | undefined)?.args,
   ).toEqual({ note: "过期" });
 }, 30_000);
 
 test("with the team's cap at never, listing local apps is refused before any app is started", async () => {
   const capped = await pairedDevice({ hostCommandsCap: "never" });
-  await expect(capped.call("computer_apps", {})).rejects.toThrow(
-    "set to never run",
-  );
+  await expect(capped.call("computer_apps", {})).rejects.toThrow("set to never run");
   await expect(capped.call("computer_apps", { app: "Notes" })).rejects.toThrow(
     "set to never run",
   );
@@ -1266,42 +1171,15 @@ test("with the team's cap at never, listing local apps is refused before any app
 test("only the Bot's owner may use the owner's local apps", async () => {
   const device = await pairedDevice();
   // The tools are offered only to a run whose actor is the owner, and only with a machine to use.
-  expect(
-    localAppsAllowed({
-      ownersMachine: true,
-      owner: device.tenant,
-      actorId: device.tenant,
-    }),
-  ).toBeTrue();
-  expect(
-    localAppsAllowed({
-      ownersMachine: true,
-      owner: device.tenant,
-      actorId: "teammate",
-    }),
-  ).toBeFalse();
-  expect(
-    localAppsAllowed({
-      ownersMachine: true,
-      owner: null,
-      actorId: device.tenant,
-    }),
-  ).toBeFalse();
-  expect(
-    localAppsAllowed({
-      ownersMachine: false,
-      owner: device.tenant,
-      actorId: device.tenant,
-    }),
-  ).toBeFalse();
+  expect(localAppsAllowed({ ownersMachine: true, owner: device.tenant, actorId: device.tenant })).toBeTrue();
+  expect(localAppsAllowed({ ownersMachine: true, owner: device.tenant, actorId: "teammate" })).toBeFalse();
+  expect(localAppsAllowed({ ownersMachine: true, owner: null, actorId: device.tenant })).toBeFalse();
+  expect(localAppsAllowed({ ownersMachine: false, owner: device.tenant, actorId: device.tenant })).toBeFalse();
   // And the gateway refuses anyone else, before anything reaches the machine.
-  const teammate = {
-    id: `${device.tenant}-teammate`,
-    userId: `${device.tenant}-teammate`,
-  };
-  await expect(
-    device.gateway.listApps(device.botId, teammate, {}),
-  ).rejects.toThrow("只有员工的主人本人");
+  const teammate = { id: `${device.tenant}-teammate`, userId: `${device.tenant}-teammate` };
+  await expect(device.gateway.listApps(device.botId, teammate, {})).rejects.toThrow(
+    "只有员工的主人本人",
+  );
   await expect(
     device.gateway.callApp(device.botId, teammate, {
       app: "Notes",
@@ -1316,9 +1194,7 @@ test("only the Bot's owner may use the owner's local apps", async () => {
 }, 20_000);
 
 test("a call's backstop outlasts a fresh connection: start, list and call", () => {
-  expect(APP_CALL_BACKSTOP_MS).toBeGreaterThanOrEqual(
-    20_000 + 20_000 + 120_000 + 5_000,
-  );
+  expect(APP_CALL_BACKSTOP_MS).toBeGreaterThanOrEqual(20_000 + 20_000 + 120_000 + 5_000);
 });
 
 // --- app discovery (sub-project 3): computer_app_enable ---
@@ -1328,9 +1204,7 @@ async function listedFixture(device: Awaited<ReturnType<typeof pairedDevice>>) {
   const listed = (await device.call("computer_apps", {})) as {
     available?: { candidate: string; name: string; source: string }[];
   };
-  const fixture = listed.available?.find(
-    (candidate) => candidate.name === "fixture",
-  );
+  const fixture = listed.available?.find((candidate) => candidate.name === "fixture");
   if (!fixture) throw new Error("The fixture candidate was not listed.");
   return fixture;
 }
@@ -1366,13 +1240,11 @@ test("computer_app_enable asks with 允许员工使用本机应用「fixture」�
   const told = await device.resume(id);
   expect(told).toHaveLength(1);
   expect(told[0]?.error).toBeUndefined();
-  expect(told[0]?.content).toContain(
-    "现在可以用 computer_app_call 调用「fixture」的工具了。",
-  );
+  expect(told[0]?.content).toContain("现在可以用 computer_app_call 调用「fixture」的工具了。");
   expect(device.sent("apps.enable")).toHaveLength(1);
-  expect(Object.keys(device.sent("apps.enable")[0]?.payload as object)).toEqual(
-    ["candidate"],
-  );
+  expect(Object.keys(device.sent("apps.enable")[0]?.payload as object)).toEqual([
+    "candidate",
+  ]);
   // Written on the device, and on the server's record of it without waiting for a heartbeat.
   expect(device.registry.list().map((app) => app.name)).toEqual([
     "Notes",
@@ -1402,9 +1274,7 @@ test("computer_app_enable asks with 允许员工使用本机应用「fixture」�
   // Already enabled now: said so, nothing asked or sent.
   await expect(
     device.call("computer_app_enable", { candidate: fixture.candidate }),
-  ).rejects.toThrow(
-    "「fixture」已经启用了，可以直接用 computer_app_call 调用。",
-  );
+  ).rejects.toThrow("「fixture」已经启用了，可以直接用 computer_app_call 调用。");
   expect(device.sent("apps.enable")).toHaveLength(1);
 }, 30_000);
 
@@ -1412,11 +1282,7 @@ test("an app the owner switched off on the device after it was enabled is asked 
   const device = await pairedDevice();
   const fixture = await listedFixture(device);
   await expect(
-    device.call(
-      "computer_app_enable",
-      { candidate: fixture.candidate },
-      "enable-me",
-    ),
+    device.call("computer_app_enable", { candidate: fixture.candidate }, "enable-me"),
   ).rejects.toBeInstanceOf(HeadlessToolSuspension);
   const id = await approve(device, "enable-me");
   const told = await device.resume(id);
@@ -1425,11 +1291,7 @@ test("an app the owner switched off on the device after it was enabled is asked 
   // The owner switches it off in the device window; the gateway's cached listing still says enabled.
   device.registry.setEnabled("fixture", false);
   const again = await device
-    .call(
-      "computer_app_enable",
-      { candidate: fixture.candidate },
-      "enable-again",
-    )
+    .call("computer_app_enable", { candidate: fixture.candidate }, "enable-again")
     .catch((error: unknown) => error);
   expect(again).toBeInstanceOf(HeadlessToolSuspension);
 }, 30_000);
@@ -1438,28 +1300,18 @@ test("rejected: nothing is written on the device", async () => {
   const device = await pairedDevice();
   const fixture = await listedFixture(device);
   await expect(
-    device.call(
-      "computer_app_enable",
-      { candidate: fixture.candidate },
-      "deny-me",
-    ),
+    device.call("computer_app_enable", { candidate: fixture.candidate }, "deny-me"),
   ).rejects.toBeInstanceOf(HeadlessToolSuspension);
   const request = await requestFor(device, "deny-me");
   await runAsTenant(device.tenant, () =>
     device.service.decide(device.tenant, request.id, "deny", "web"),
   );
   await expect(
-    device.call(
-      "computer_app_enable",
-      { candidate: fixture.candidate },
-      "deny-me",
-    ),
+    device.call("computer_app_enable", { candidate: fixture.candidate }, "deny-me"),
   ).rejects.toThrow();
   expect(device.sent("apps.enable")).toHaveLength(0);
   expect(device.registry.list().map((app) => app.name)).toEqual(["Notes"]);
-  expect((await device.recordedApps()).map((app) => app.name)).toEqual([
-    "Notes",
-  ]);
+  expect((await device.recordedApps()).map((app) => app.name)).toEqual(["Notes"]);
 }, 20_000);
 
 test("offline device: 设备不在线, no approval card, nothing queued", async () => {
@@ -1478,20 +1330,12 @@ test("approved, then the device went away before it ran: 设备不在线, nothin
   const device = await pairedDevice();
   const fixture = await listedFixture(device);
   await expect(
-    device.call(
-      "computer_app_enable",
-      { candidate: fixture.candidate },
-      "away",
-    ),
+    device.call("computer_app_enable", { candidate: fixture.candidate }, "away"),
   ).rejects.toBeInstanceOf(HeadlessToolSuspension);
   await approve(device, "away");
   await device.disconnect();
   await expect(
-    device.call(
-      "computer_app_enable",
-      { candidate: fixture.candidate },
-      "away",
-    ),
+    device.call("computer_app_enable", { candidate: fixture.candidate }, "away"),
   ).rejects.toThrow("设备不在线");
   expect(await device.queuedRows("apps.enable")).toBe(0);
   expect(await device.queue.uncertain(device.target)).toBe(0);
@@ -1499,11 +1343,7 @@ test("approved, then the device went away before it ran: 设备不在线, nothin
   // Back again, the person's approval still holds and the app is enabled once.
   await device.connect();
   await expect(
-    device.call(
-      "computer_app_enable",
-      { candidate: fixture.candidate },
-      "away",
-    ),
+    device.call("computer_app_enable", { candidate: fixture.candidate }, "away"),
   ).resolves.toMatchObject({ enabled: { name: "fixture" } });
   expect(device.sent("apps.enable")).toHaveLength(1);
 }, 30_000);
@@ -1616,10 +1456,7 @@ test("a deny rule on the app's name refuses a listed candidate before anything i
 
 test("a teammate cannot enable the owner's apps", async () => {
   const device = await pairedDevice();
-  const teammate = {
-    id: `${device.tenant}-teammate`,
-    userId: `${device.tenant}-teammate`,
-  };
+  const teammate = { id: `${device.tenant}-teammate`, userId: `${device.tenant}-teammate` };
   await expect(
     device.gateway.enableApp(device.botId, teammate, {
       candidate: UNKNOWN_CANDIDATE,
@@ -1634,17 +1471,12 @@ test("the enable's audit rows carry the app name and source and no command, path
   const device = await pairedDevice();
   const fixture = await listedFixture(device);
   await expect(
-    device.call(
-      "computer_app_enable",
-      { candidate: fixture.candidate },
-      "audited",
-    ),
+    device.call("computer_app_enable", { candidate: fixture.candidate }, "audited"),
   ).rejects.toBeInstanceOf(HeadlessToolSuspension);
   await device.resume(await approve(device, "audited"));
   expect(device.sent("apps.enable")).toHaveLength(1);
   const rows = device.audits.filter(
-    (row) =>
-      (row.payload as { action?: string }).action === "computer_app_enable",
+    (row) => (row.payload as { action?: string }).action === "computer_app_enable",
   );
   // Asked through the approval gate (its row is among the decisions below), then carried out on the
   // approval: the attempt is recorded once, when it runs, never before the person was asked (M3).
@@ -1654,9 +1486,7 @@ test("the enable's audit rows carry the app name and source and no command, path
       name: "fixture",
       source: "Claude Desktop 的配置",
     });
-  expect(rows.map((row) => row.eventType)).not.toContain(
-    "computer.action_failed",
-  );
+  expect(rows.map((row) => row.eventType)).not.toContain("computer.action_failed");
   // Nor does anything the approval wrote: the request, its card or the decision log.
   const decisions = await runAsTenant(device.tenant, () =>
     database
@@ -1686,18 +1516,14 @@ test("a deployment rule about intent does not refuse an enable: it still reaches
   });
   const fixture = await listedFixture(device);
   await expect(
-    device.call(
-      "computer_app_enable",
-      { candidate: fixture.candidate },
-      "intent",
-    ),
+    device.call("computer_app_enable", { candidate: fixture.candidate }, "intent"),
   ).rejects.toBeInstanceOf(HeadlessToolSuspension);
   expect((await requestFor(device, "intent")).action.policy?.source).toBe(
     "app_enable",
   );
-  expect(device.audits.map((row) => row.eventType)).not.toContain(
-    "computer.action_refused",
-  );
+  expect(
+    device.audits.map((row) => row.eventType),
+  ).not.toContain("computer.action_refused");
 }, 20_000);
 
 test("approved, then the device went away while it was being sent: 设备不在线, nothing queued, the device is not paused", async () => {
@@ -1705,20 +1531,12 @@ test("approved, then the device went away while it was being sent: 设备不在�
   const device = await pairedDevice({ deviceReachable: () => true });
   const fixture = await listedFixture(device);
   await expect(
-    device.call(
-      "computer_app_enable",
-      { candidate: fixture.candidate },
-      "sent-away",
-    ),
+    device.call("computer_app_enable", { candidate: fixture.candidate }, "sent-away"),
   ).rejects.toBeInstanceOf(HeadlessToolSuspension);
   await approve(device, "sent-away");
   await device.disconnect();
   await expect(
-    device.call(
-      "computer_app_enable",
-      { candidate: fixture.candidate },
-      "sent-away",
-    ),
+    device.call("computer_app_enable", { candidate: fixture.candidate }, "sent-away"),
   ).rejects.toThrow("设备不在线，无法启用本机应用。请等主人的电脑连上后再试。");
   expect(await device.queuedRows("apps.enable")).toBe(0);
   expect(await device.queue.uncertain(device.target)).toBe(0);

@@ -6,8 +6,6 @@
 //   bun scripts/ci/release-rollback-data.mjs list <email>      # this person's group names, sorted, joined by a comma
 //
 // The password comes from REHEARSAL_PASSWORD.
-import { agreedTerms } from "./sign-up-terms.mjs";
-
 const origin = "http://127.0.0.1:3772";
 const [verb, email, name] = process.argv.slice(2);
 const password = process.env.REHEARSAL_PASSWORD;
@@ -43,21 +41,12 @@ if (verb === "sign-up") {
     name: "Rehearsal",
     email,
     password,
-    ...(await agreedTerms(origin)),
   });
 } else {
   const cookie = await enter("/api/auth/sign-in/email", { email, password });
-  if (verb === "add") {
-    // Somebody whose account is older than the published texts agrees first, as the page has them do: until
-    // then the server takes no change from them.
-    const { legalVersion } = await agreedTerms(origin);
-    if (legalVersion)
-      await call("/api/me/legal-consent", {
-        cookie,
-        body: { version: legalVersion },
-      });
+  if (verb === "add")
     await call("/api/waker-groups", { cookie, body: { name } });
-  } else if (verb === "list") {
+  else if (verb === "list") {
     const { value } = await call("/api/waker-groups", { cookie });
     console.log(
       value.groups

@@ -37,7 +37,6 @@ function build(
   const linked: unknown[][] = [];
   const audits: AuditEventInput[] = [];
   let activeChecks = 0;
-  const activeSince: [string, number][] = [];
 
   const fetchImpl = (async (url: string | URL | Request) => {
     fetchCalls.push(String(url));
@@ -60,9 +59,8 @@ function build(
     publicUrl: "https://o.test",
     appUrl: "https://app.test/",
     encryptionKey: key,
-    personIsActive: async (userId, since) => {
+    personIsActive: async () => {
       activeChecks += 1;
-      activeSince.push([userId, since]);
       if (options.activeError) throw options.activeError;
       return options.active ?? true;
     },
@@ -113,7 +111,6 @@ function build(
     linked,
     audits,
     activeChecks: () => activeChecks,
-    activeSince: () => activeSince,
   };
 }
 
@@ -284,14 +281,6 @@ describe("GitHub sign-in callback", () => {
     ).toBe(FAILED);
     expect(harness.fetchCalls).toHaveLength(0);
     expect(harness.activeChecks()).toBe(0);
-  });
-
-  test("asks whether the person has had access since the link was started", async () => {
-    const harness = build();
-    expect(
-      await call(harness, `code=the-code&state=${await validState()}`),
-    ).toBe(OK);
-    expect(harness.activeSince()).toEqual([["person", now.getTime()]]);
   });
 
   test("an inactive person fails without a fetch", async () => {

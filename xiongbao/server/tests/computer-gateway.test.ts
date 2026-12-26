@@ -26,8 +26,6 @@ import {
   createInMemorySnapshotStore,
   type SnapshotStore,
 } from "../src/computer/snapshot-store";
-import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
-import { runAsTenant } from "../src/tenant/context";
 
 /**
  * What the gateway must guarantee, tested as properties rather than as call sequences.
@@ -1557,49 +1555,6 @@ describe("resolving a computer's address", () => {
     });
 
     await expect(gateway.locate(botSeat("bot-1"))).resolves.toContain("http");
-  });
-
-  test("a hosted computer is neither created nor woken before its person agrees to the terms in force", async () => {
-    let agreed = false;
-    configureConsentGate({
-      version: "computer-gateway",
-      contentDigest: "",
-      due: async (id) => id === "person-1" && !agreed,
-    });
-    try {
-      const { provider, fetchImpl, addressedAs, requests } = fakeComputer();
-      const { store } = fakeAudit();
-      const seat = personSeat("person-1", "bot-1");
-      const gatewayOver = (paired: boolean) =>
-        createComputerGateway({
-          provider,
-          fetchImpl,
-          auditStore: store,
-          policy: () => PERMISSIVE,
-          resolveDevice: async () =>
-            paired ? { tenantId: "person-1", deviceId: "laptop" } : null,
-        });
-      const hosted = gatewayOver(false);
-      // Opened to watch, and read from: neither is a request the guard refuses.
-      const watch = () => runAsTenant("person-1", () => hosted.locate(seat));
-      const read = () => runAsTenant("person-1", () => hosted.snapshot(seat));
-
-      await expect(watch()).rejects.toThrow(CONSENT_DUE_MESSAGE);
-      await expect(read()).rejects.toThrow(CONSENT_DUE_MESSAGE);
-      expect(addressedAs).toEqual([]);
-      expect(requests).toEqual([]);
-      // Their own machine costs nothing to reach.
-      await expect(
-        runAsTenant("person-1", () => gatewayOver(true).locate(seat)),
-      ).resolves.toContain("laptop");
-
-      agreed = true;
-      await expect(watch()).resolves.toContain("http");
-      await read();
-      expect(addressedAs).toEqual(["bot-1", "bot-1"]);
-    } finally {
-      configureConsentGate(undefined);
-    }
   });
 });
 

@@ -25,13 +25,12 @@ import {
   users,
   xiongbaoAccountLinks,
 } from "../db/schema";
-import { closedBySelf } from "../people/self-closure";
 import {
   ACCOUNT_REVOKER,
   restoreTenant,
   suspendTenant,
 } from "../platform/store";
-import { isAccessRevoked, letBackIn } from "../tenant/access";
+import { isAccessRevoked } from "../tenant/access";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import {
   type AccountClient,
@@ -142,10 +141,9 @@ export function createAccountService(deps: {
     userId: string,
     set: Partial<typeof xiongbaoAccountLinks.$inferInsert>,
     onlyIf?: SQL,
-    on: Pick<Database, "update"> = database,
   ): Promise<boolean> {
     const rows = await runAsTenant(userId, () =>
-      on
+      database
         .update(xiongbaoAccountLinks)
         .set(set)
         .where(and(eq(xiongbaoAccountLinks.userId, userId), onlyIf))
@@ -242,21 +240,6 @@ export function createAccountService(deps: {
       throw new AccountRefusedError("sso");
   }
 
-  /**
-   * 正在给哪些账号建用户。手机一打开就同时问好几件事，第一次进来的人会一下来几个请求，而邀请只认领得到一次：
-   * 晚的那个等先来的建好，不能当成没受邀。
-   */
-  const creating = new Map<string, Promise<string>>();
-  function createOnce(account: AccountUser, email: string): Promise<string> {
-    const under = creating.get(account.id);
-    if (under) return under;
-    const made = asAccountProvisioner(() =>
-      asPlatform(() => deps.createUser({ email, name: account.userName })),
-    ).finally(() => creating.delete(account.id));
-    creating.set(account.id, made);
-    return made;
-  }
-
   async function linkFor(account: AccountUser): Promise<Link> {
     const email = accountEmail(account.id);
     /**
@@ -285,7 +268,9 @@ export function createAccountService(deps: {
     let userId = await existing();
     if (!userId) {
       try {
-        userId = await createOnce(account, email);
+        userId = await asAccountProvisioner(() =>
+          asPlatform(() => deps.createUser({ email, name: account.userName })),
+        );
       } catch (error) {
         // 两个请求同时第一次进来：另一个先建好了，就用它的。
         userId = await existing();
@@ -385,21 +370,10 @@ export function createAccountService(deps: {
   async function settle(account: AccountUser, asked: Date): Promise<Link> {
     const known = await linkOf(account.id);
     if (account.disabled) {
-      if (known) {
-        // 只记下「又问过一次」。同时有一个早些问的「正常」刚记下、正在放人：那一行已经不是停用，就从头停一遍。
-        const noted =
-          known.disabled &&
-          (await mark(
-            known.userId,
-            { checkedAt: now() },
-            eq(xiongbaoAccountLinks.disabled, true),
-          ));
-        // 人却没停着的也补停一次：以前的版本里，管理员点「恢复」会把这一方停的也放开。绑在原有账户上的从不停人。
-        const out =
-          noted &&
-          (known.bound || (await isAccessRevoked(database, known.userId)));
-        if (!out) await disable(known);
-        else if (known.bound) await deps.pauseWork?.(known.userId);
+      if (known && !known.disabled) await disable(known);
+      else if (known) {
+        if (known.bound) await deps.pauseWork?.(known.userId);
+        await mark(known.userId, { checkedAt: now() });
       }
       throw new AccountRefusedError("disabled");
     }
@@ -407,28 +381,23 @@ export function createAccountService(deps: {
       throw new AccountRefusedError("disabled");
     const link = known ?? (await linkFor(account));
     const { userId, bound } = link;
-    // 只留了熊宝账号登录时，绑着它的人停用名单里可能没有：记下「正常」就回来了，下面没有名单可解除，先记住。
-    const wasOut = link.disabled && (await isAccessRevoked(database, userId));
+    if (link.disabled && !bound) {
+      await restoreTenant(database, userId, ACCOUNT_REVOKER);
+      await audit("platform.tenant_restored", userId);
+    }
     if (link.disabled && bound) await deps.pauseWork?.(userId);
-    // 要问账号服务的先问完，下面记下「正常」和作废停用前的是一步，中间不隔着别的。
     if (!bound) await syncPlan(userId, account.id);
-    const normal = (on: Pick<Database, "update">) =>
-      mark(
-        userId,
-        { disabled: false, userName: account.userName, checkedAt: now() },
-        or(
-          eq(xiongbaoAccountLinks.disabled, false),
-          lte(xiongbaoAccountLinks.checkedAt, asked),
-        ),
-        on,
-      );
-    // 只留了熊宝账号登录时，绑着它的人也是整个停着，停用名单里却没有他，记下「正常」就放回来了。
-    const marked = link.disabled
-      ? await letBackIn(database, userId, normal)
-      : await normal(database);
+    const marked = await mark(
+      userId,
+      { disabled: false, userName: account.userName, checkedAt: now() },
+      or(
+        eq(xiongbaoAccountLinks.disabled, false),
+        lte(xiongbaoAccountLinks.checkedAt, asked),
+      ),
+    );
     if (!marked) throw new AccountRefusedError("disabled");
-    // 记下「正常」以后才放人：更晚问的答「停用」时上面就拒绝了，人一直停着。中途断了，下次核对再放。
-    const back = await restoreTenant(database, userId, ACCOUNT_REVOKER);
+    // 核对和停用撞在一起时，可能标记是好的、人却还停着。账号既然正常，因它而停的都解开。
+    await restoreTenant(database, userId, ACCOUNT_REVOKER);
     // 刚才这一下也可能解开了同时进行的停用：已经记下停用的，停回去；还没记下的，那边记完会自己补停。
     // 绑在原有账户上的从不停人，只拒绝这一次。
     const latest = await linkOf(account.id);
@@ -436,24 +405,10 @@ export function createAccountService(deps: {
       if (!latest.bound) await halt(latest.userId);
       throw new AccountRefusedError("disabled");
     }
-    // 管理员或者公司目录也停着他、或者本人注销了的，人还没回来，账号正常也不放行。
-    await assertNotStopped(userId);
-    if (wasOut || back?.lifted) await audit("platform.tenant_restored", userId);
+    // 管理员在本站停用的人，账号正常也不放行。
+    if (await isAccessRevoked(database, userId))
+      throw new AccountRefusedError("disabled");
     return link;
-  }
-
-  /** 在本站停着的人进不来。本人注销的单独说：他的熊宝账号是好的，说成账号停用会让他去找错人。 */
-  async function assertNotStopped(userId: string): Promise<void> {
-    if (!(await isAccessRevoked(database, userId))) return;
-    const closed = await asPlatform(async () => {
-      const [user] = await database
-        .select({ email: users.email })
-        .from(users)
-        .where(eq(users.id, userId))
-        .limit(1);
-      return user !== undefined && (await closedBySelf(database, user.email));
-    });
-    throw new AccountRefusedError(closed ? "closed" : "disabled");
   }
 
   /** 重查一个已经有对应用户的账号。账号没了按停用处理。 */
@@ -488,9 +443,15 @@ export function createAccountService(deps: {
 
     /**
      * 断开之前打开的员工网页，凭自己的票据能看十二小时，不看登录。有熊宝账号这条路的人，那时的登录一个都不在了，就不再
-     * 给看，账号很快又恢复了也一样；重新登录后再打开的照常。
+     * 给看，账号很快又恢复了也一样；重新登录后再打开的照常。`byToken`：凭公司账号的令牌打开的，本来就没有登录会话，
+     * 断开也不影响那个令牌，只有整个人停用了才不给看。
      */
-    async signedOutSince(userId: string, openedAt: Date): Promise<boolean> {
+    async signedOutSince(
+      userId: string,
+      openedAt: Date,
+      byToken = false,
+    ): Promise<boolean> {
+      if (byToken) return isAccessRevoked(database, userId);
       const [cut] = await asPlatform(() =>
         database
           .select({ userId: xiongbaoAccountLinks.userId })
@@ -524,15 +485,16 @@ export function createAccountService(deps: {
         link !== undefined &&
         link.checkedAt.getTime() > now().getTime() - RECHECK_MS;
       if (fresh && !link.disabled) {
-        await assertNotStopped(link.userId);
+        if (await isAccessRevoked(database, link.userId))
+          throw new AccountRefusedError("disabled");
         return { userId: link.userId, verified: true };
       }
       try {
         return { userId: (await recheck(accountId)).userId, verified: true };
       } catch (error) {
         if (!(error instanceof AccountUnreachableError) || !link) throw error;
-        if (link.disabled) throw new AccountRefusedError("disabled");
-        await assertNotStopped(link.userId);
+        if (link.disabled || (await isAccessRevoked(database, link.userId)))
+          throw new AccountRefusedError("disabled");
         return { userId: link.userId, verified: false };
       }
     },
@@ -589,6 +551,8 @@ export function createAccountService(deps: {
           .limit(SWEEP_BATCH),
       );
       let unreachable = 0;
+      // 一个人没核对成，不耽误别人：都问完了再抛出来。
+      let failed: PromiseRejectedResult | undefined;
       for (let from = 0; from < due.length; from += SWEEP_AT_ONCE) {
         const settled = await Promise.allSettled(
           due
@@ -598,13 +562,13 @@ export function createAccountService(deps: {
         for (const each of settled) {
           if (each.status === "fulfilled") continue;
           if (each.reason instanceof AccountRefusedError) continue;
-          unreachable += 1;
-          if (!(each.reason instanceof AccountUnreachableError))
-            throw each.reason;
+          if (each.reason instanceof AccountUnreachableError) unreachable += 1;
+          else failed ??= each;
         }
         // 一整批都问不到，就是账号服务不在，别把剩下的也撞一遍。
         if (unreachable >= SWEEP_AT_ONCE) break;
       }
+      if (failed) throw failed.reason;
       return { checked: due.length, unreachable };
     },
 

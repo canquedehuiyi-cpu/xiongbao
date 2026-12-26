@@ -75,33 +75,6 @@ describe("signInWith", () => {
     expect(asked).toBe(resume);
   });
 
-  /** A sign-in the server refuses has to come back to a screen that says why, in words. */
-  test("sends a refusal back to the sign-in screen", async () => {
-    let asked = "";
-
-    await signInWith(
-      "google",
-      async (input) => {
-        asked = input.errorCallbackURL;
-        return {};
-      },
-      "http://localhost:3010/settings?x=1",
-    );
-
-    expect(asked).toBe("http://localhost:3010/sign");
-
-    await signInWith(
-      "google",
-      async (input) => {
-        asked = input.errorCallbackURL;
-        return {};
-      },
-      "http://localhost:3010/tasks/1",
-      "http://localhost:3010/sign?redirect=%2Ftasks%2F1",
-    );
-    expect(asked).toBe("http://localhost:3010/sign?redirect=%2Ftasks%2F1");
-  });
-
   test("throws what the client said when it refuses", async () => {
     const refuse = async () => ({
       error: { message: "That provider is not configured." },

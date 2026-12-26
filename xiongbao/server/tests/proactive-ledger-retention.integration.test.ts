@@ -5,8 +5,8 @@ import { startRetentionSweeps } from "../src/audit-retention";
 import { createDatabase } from "../src/db/client";
 import { agents, users } from "../src/db/schema/core";
 import {
-  proactiveCheckInRuns,
   proactivePings,
+  proactiveCheckInRuns,
   proactiveSettings,
   proactiveSuggestions,
 } from "../src/db/schema/proactive";

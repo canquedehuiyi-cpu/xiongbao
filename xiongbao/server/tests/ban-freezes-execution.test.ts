@@ -1,20 +1,12 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import {
-  BotPausedError,
-  checkRunningTurnsForTests,
-  configureBotLifecycle,
-  resetBotLifecycleForTests,
-} from "../src/agents/lifecycle";
 import { FOLLOW_UP_PREFIX, HEARTBEAT_PREFIX } from "../src/agents/light-model";
-import { AGENT_MODEL_TOKEN_TTL_MS } from "../src/agents/model-proxy/token";
-import { serverTurnAdmission } from "../src/agents/turn-admission";
 import { WAKE_UP_KIND } from "../src/agents/wake-up";
 import type { ActionBecame } from "../src/approvals/action-became";
-import { APPROVAL_ACCESS_REVOKED } from "../src/approvals/lines";
 import { reopenStoppedApproval, takeBackUndone } from "../src/approvals/reopen";
 import {
+  APPROVAL_ACCESS_REVOKED,
   createApprovalResumeTick,
   GROUP_WAITING_ENDED,
   WAITING_ACCESS_REVOKED,
@@ -31,9 +23,7 @@ import {
 } from "../src/approvals/types";
 import { createServerApprovalService } from "../src/approvals/wiring";
 import { type AuditInitiator, PERSON_INITIATOR } from "../src/audit";
-import { reconcileDirectoryState } from "../src/auth/scim";
-import { automationFiringInitiator } from "../src/automations/waker-executor";
-import { MAX_SESSION_AGE_MS } from "../src/content/token";
+import { automationFiringInitiator } from "../src/automations/initiator";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
@@ -54,30 +44,15 @@ import {
   workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
-import { createDeliveryStore } from "../src/delivery/store";
 import { createDeviceStore } from "../src/devices/store";
-import { retireOwnedAccounts } from "../src/identity/retire";
-import { createPeopleStore } from "../src/people/store";
-import {
-  ACCOUNT_REVOKER,
-  restoreTenant,
-  suspendTenant,
-} from "../src/platform/store";
 import { PRIVATE_SHARE_EFFECT } from "../src/proactive/private-share";
-import {
-  isAccessRevoked,
-  LONGEST_PASS_MS,
-  unpairComputers,
-} from "../src/tenant/access";
-import { liftBan as restoreAccess } from "../src/tenant/bans";
+import { isAccessRevoked } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
 import {
   currentSignIn,
   type SignedInWith,
   withSignInFrame,
 } from "../src/tenant/sign-in-frame";
-import { VOIDED_REASON } from "../src/tenant/voided";
-import { workingFrom } from "../src/tenant/working-since";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../src/work/queue";
 import {
   ACTION_CUT_REASONS,
@@ -197,229 +172,6 @@ test("a banned workspace's device token stops being accepted, so its queue canno
   });
   const restored = await devices.deviceForToken(token);
   expect(restored?.deviceId).toBe(`dev-${suite}`);
-});
-
-/** Back to the token the cases below hold. */
-const pairedAgain = () =>
-  runAsTenant(tenant, () =>
-    database
-      .update(registeredDevices)
-      .set({ tokenHash: createHash("sha256").update(token).digest("hex") })
-      .where(eq(registeredDevices.tenantId, tenant)),
-  );
-
-/*
- * Which of the two it was decides what the return brings back. A suspension is a pause: the computer
- * reconnects by itself. A removal is for good: whoever is let back in pairs the computer again, and
- * finds it as it was.
- */
-test("a suspended person's computer comes back with them, a removed person's has to be paired again", async () => {
-  await seed();
-  const people = createPeopleStore(database, [], async (userId) => {
-    const { retired } = await retireOwnedAccounts({
-      plugins: async () => ({ retired: 0 }),
-      identities: async () => 0,
-      devices: () =>
-        runAsTenant(userId, () => unpairComputers(database, userId)),
-    });
-    return { retired };
-  });
-  const operator = { id: `operator-${suite}`, email: "operator@acme.test" };
-  const listed = async () => (await devices.list(tenant)).map((row) => row.id);
-  const before = await listed();
-
-  await suspendTenant(database, tenant, operator);
-  expect(await devices.deviceForToken(token)).toBeNull();
-  await restoreTenant(database, tenant);
-  expect((await devices.deviceForToken(token))?.deviceId).toBe(`dev-${suite}`);
-
-  await runAsTenant("platform", () => people.revoke(tenant, operator.id));
-  await people.retireOwned(tenant, operator.id);
-  await runAsTenant("platform", () => people.restore(tenant));
-  expect(await isAccessRevoked(database, tenant)).toBe(false);
-  expect(await devices.deviceForToken(token)).toBeNull();
-  expect(await listed()).toEqual(before);
-
-  const { code } = await devices.mintPairCode(tenant, tenant);
-  const paired = await devices.redeemPairCode({
-    code,
-    deviceId: `dev-${suite}`,
-    name: "Studio desktop",
-    platform: null,
-  });
-  expect(paired?.device.id).toBe(before[0]);
-  expect((await devices.deviceForToken(paired?.token ?? ""))?.deviceId).toBe(
-    `dev-${suite}`,
-  );
-  await pairedAgain();
-});
-
-test("a computer of somebody the directory deactivated stays unpaired, even if nothing after the ban ran", async () => {
-  await seed();
-  const [row] = await runAsTenant(tenant, () =>
-    database
-      .select({
-        deviceId: registeredDevices.deviceId,
-        name: registeredDevices.name,
-      })
-      .from(registeredDevices)
-      .where(eq(registeredDevices.tenantId, tenant)),
-  );
-  // No enterprise controls here, as after a restart between the two: the ban is all there is.
-  const directory = (active: boolean) =>
-    runAsTenant("platform", () =>
-      reconcileDirectoryState(
-        { database, initialAdminEmails: [] },
-        { userId: tenant, active },
-      ),
-    );
-  await directory(false);
-  expect(await isAccessRevoked(database, tenant)).toBe(true);
-  await directory(true);
-  expect(await isAccessRevoked(database, tenant)).toBe(false);
-  expect(await devices.deviceForToken(token)).toBeNull();
-  // Still listed as it was, for the pairing that brings it back.
-  expect(await devices.list(tenant)).toMatchObject([row ?? {}]);
-  await pairedAgain();
-});
-
-test("a pairing code from before a suspension pairs nothing during it nor after it", async () => {
-  await seed();
-  const pair = (code: string) =>
-    devices.redeemPairCode({
-      code,
-      deviceId: `other-${suite}`,
-      name: "Somebody's laptop",
-      platform: null,
-    });
-  const { code } = await devices.mintPairCode(tenant, tenant);
-  const tried = await devices.mintPairCode(tenant, tenant);
-  await suspendTenant(database, tenant, { id: "op", email: "op@acme.test" });
-  // Typed while the account is off: a computer let in then would come alive with the restore.
-  expect(await pair(tried.code)).toBeNull();
-  await restoreTenant(database, tenant);
-  expect(await pair(tried.code)).toBeNull();
-  expect(await pair(code)).toBeNull();
-  const fresh = await devices.mintPairCode(tenant, tenant);
-  expect(await pair(fresh.code)).not.toBeNull();
-});
-
-test("a 熊宝 account disabled and enabled again is a suspension: the computer comes back, what was handed out before does not", async () => {
-  await seed();
-  const pair = (code: string) =>
-    devices.redeemPairCode({
-      code,
-      deviceId: `later-${suite}`,
-      name: "Somebody's laptop",
-      platform: null,
-    });
-  const account = { id: ACCOUNT_REVOKER };
-  const { code } = await devices.mintPairCode(tenant, tenant);
-  await suspendTenant(database, tenant, account);
-  expect(await devices.deviceForToken(token)).toBeNull();
-  await restoreTenant(database, tenant, ACCOUNT_REVOKER);
-  expect((await devices.deviceForToken(token))?.deviceId).toBe(`dev-${suite}`);
-  expect(await pair(code)).toBeNull();
-
-  // An administrator who suspends them meanwhile keeps them out: the account coming back opens nothing.
-  const kept = await devices.mintPairCode(tenant, tenant);
-  await suspendTenant(database, tenant, account);
-  await suspendTenant(database, tenant, { id: "op", email: "op@acme.test" });
-  await restoreTenant(database, tenant, ACCOUNT_REVOKER);
-  expect(await isAccessRevoked(database, tenant)).toBe(true);
-  expect(await devices.deviceForToken(token)).toBeNull();
-  await restoreTenant(database, tenant);
-  expect(await pair(kept.code)).toBeNull();
-});
-
-test("a chat account's linking code from before a suspension links nothing after it", async () => {
-  await seed();
-  const deliveries = createDeliveryStore(database);
-  const [agentId, channelId] = [`bot-${suite}`, `chat-${suite}`];
-  await runAsTenant(tenant, async () => {
-    await database.insert(agents).values({
-      id: agentId,
-      name: "Linked",
-      type: "built_in",
-      configuration: {},
-    });
-    await database
-      .insert(channels)
-      .values({ id: channelId, name: "Linked", description: "" });
-  });
-  const code = () =>
-    runAsTenant(tenant, () =>
-      deliveries.challenge(
-        { ownerUserId: tenant, channelId, agentId, threadId: `th-${suite}` },
-        "slack",
-        null,
-      ),
-    );
-  const consume = (id: string) =>
-    runAsTenant(tenant, () => deliveries.consumeChallenge(id, tenant));
-  const before = await code();
-  await suspendTenant(database, tenant, { id: "op", email: "op@acme.test" });
-  await restoreTenant(database, tenant);
-  expect(await consume(before)).toBe(false);
-  expect(await consume(await code())).toBe(true);
-});
-
-test("a phone signed in before a suspension is sent nothing until its notifications are switched on again", async () => {
-  await seed();
-  const deliveries = createDeliveryStore(database);
-  const register = () =>
-    runAsTenant(tenant, () =>
-      deliveries.registerDevice({
-        id: `phone-${suite}`,
-        ownerUserId: tenant,
-        token: `ExponentPushToken[${suite}]`,
-        projectId: suite,
-        platform: "ios",
-      }),
-    );
-  const phones = async () =>
-    (await runAsTenant(tenant, () => deliveries.devices(tenant))).length;
-  await register();
-  expect(await phones()).toBe(1);
-  await suspendTenant(database, tenant, { id: "op", email: "op@acme.test" });
-  await restoreTenant(database, tenant);
-  expect(await phones()).toBe(0);
-  await register();
-  expect(await phones()).toBe(1);
-});
-
-test("the moment of a return outlives everything handed out before it", () => {
-  expect(LONGEST_PASS_MS).toBeGreaterThanOrEqual(AGENT_MODEL_TOKEN_TTL_MS);
-  expect(LONGEST_PASS_MS).toBeGreaterThanOrEqual(MAX_SESSION_AGE_MS);
-});
-
-test("no turn starts for a banned person, and one already let through is stopped", async () => {
-  // Heartbeats, a Bot's own follow-ups, handoffs: every turn nobody typed passes this guard.
-  await seed();
-  configureBotLifecycle({
-    database,
-    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
-  });
-  const start = () =>
-    runAsTenant(tenant, () =>
-      serverTurnAdmission({
-        ownerUserId: tenant,
-        agentId: `agent-${suite}`,
-        threadId: `thread-${suite}`,
-      }),
-    );
-  try {
-    const running = await start();
-    await ban();
-    await expect(start()).rejects.toBeInstanceOf(BotPausedError);
-    await checkRunningTurnsForTests();
-    expect(running.aborted).toBe(true);
-    await liftBan();
-    expect((await start()).aborted).toBe(false);
-  } finally {
-    await liftBan();
-    resetBotLifecycleForTests();
-  }
 });
 
 test("an empty id is not a ban", async () => {
@@ -758,7 +510,7 @@ test("what waited on an action the ban stopped is closed with the reason, not le
   await liftBan();
 });
 
-test("a banned person's answer in a chat app decides nothing, and the request is void once they are back", async () => {
+test("a banned person's answer in a chat app decides nothing, and the request still waits for them", async () => {
   await seed();
   await liftBan();
   const id = await askFirst();
@@ -774,80 +526,9 @@ test("a banned person's answer in a chat app decides nothing, and the request is
     decision: null,
   });
 
-  // Let back in the way the people page and the operator's do, not by taking the row away.
-  await restoreAccess(database, tenant, "here");
-  expect(await approvalOf(id)).toMatchObject({
-    status: "completed",
-    decision: null,
-    result: { error: VOIDED_REASON },
-  });
-  await expect(approve(id)).rejects.toBeInstanceOf(ApprovalRefusedError);
-  // Asked for again, it is theirs to answer again.
-  const again = await askFirst();
-  await approve(again);
-  expect((await approvalOf(again)).status).toBe("approved");
-});
-
-/*
- * 「总是允许」是给以后的活的：它不替停用以前的旧活、旧审批放行，只对恢复以后重新交代的有效。
- */
-test("a standing 'always allow' passes what is asked for after the return, never what is left from before it", async () => {
-  await seed();
   await liftBan();
-  const asks = () => ({
-    actorId: tenant,
-    botId: `bot-${suite}`,
-    toolRef: "calendar/create_event",
-    effect: "write" as const,
-    scope: "Calendar",
-    args: { title: "Room" },
-  });
-  const gate = () => runAsTenant(tenant, () => approvals.gate(asks()));
-  await runAsTenant(tenant, () =>
-    approvals.setPreferences(tenant, { enabled: true }),
-  );
-  await expect(gate()).rejects.toThrow();
-  // The rule is what lets it through.
-  const alwaysAllow = () =>
-    runAsTenant(tenant, () =>
-      approvals.createRule(tenant, {
-        behaviour: "allow",
-        botId: "*",
-        toolRef: "calendar/create_event",
-        effect: "*",
-        scope: "*",
-      }),
-    );
-  await alwaysAllow();
-  const before = Date.now();
-  await workingFrom(tenant, before, gate);
-
-  const waiting = await askFirst();
-  const allowed = await askFirst();
-  await approve(allowed);
-  await ban();
-  await expect(gate()).rejects.toBeInstanceOf(ApprovalRefusedError);
-  await restoreAccess(database, tenant, "here");
-
-  // Saving the rule again answers what still waits for an answer, and none of these does.
-  await alwaysAllow();
-  // A turn from before that is still going when they are back.
-  await expect(workingFrom(tenant, before, gate)).rejects.toBeInstanceOf(
-    ApprovalRefusedError,
-  );
-  for (const id of [waiting, allowed]) {
-    await expect(approve(id)).rejects.toBeInstanceOf(ApprovalRefusedError);
-    await resumeLoopTakes(id);
-    expect(carriedOut).not.toContain(id);
-    expect(continued).not.toContain(id);
-    expect(await approvalOf(id)).toMatchObject({
-      status: "completed",
-      result: { error: VOIDED_REASON },
-    });
-  }
-
-  await Bun.sleep(2);
-  await workingFrom(tenant, Date.now(), gate);
+  await approve(id);
+  expect((await approvalOf(id)).status).toBe("approved");
 });
 
 /** The person's 熊宝 account, linked to their original one, is cut; or it is restored. */
@@ -906,36 +587,6 @@ test("denied, then the 熊宝 account is cut before the loop gets to it: no turn
     }
   } finally {
     waitsInGroup = false;
-    configureSignIn({});
-  }
-});
-
-test("cut and disabled as a whole: what they had approved is void, not given back to approve again", async () => {
-  await seed();
-  await liftBan();
-  configureSignIn({ database });
-  try {
-    for (const restored of [false, true]) {
-      const id = await askFirst();
-      await approve(id);
-      // Approved in the moment of the cut, which marked the queued work and did not see the approval.
-      await runAsTenant(tenant, () =>
-        database.transaction((tx) => stopQueuedTurns(tx, tenant)),
-      );
-      await ban();
-      if (restored) await restoreAccess(database, tenant, "here");
-
-      await resumeLoopTakes(id);
-
-      expect(carriedOut).not.toContain(id);
-      expect(continued).not.toContain(id);
-      expect(await approvalOf(id)).toMatchObject({
-        status: "completed",
-        result: { error: restored ? VOIDED_REASON : APPROVAL_ACCESS_REVOKED },
-      });
-      await liftBan();
-    }
-  } finally {
     configureSignIn({});
   }
 });

@@ -26,8 +26,8 @@ import {
 } from "@/lib/autonomous/queries";
 import { routineKeys } from "@/lib/routines/queries";
 import { Route as AutonomousRoute } from "@/routes/_authed/_app/autonomous";
-import { editRoute } from "./route-sandbox";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 /**
  * Ticket 020 acceptance at the screen that answers "what has it been doing" (spec C1).

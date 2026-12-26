@@ -1,11 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import type { MiddlewareHandler } from "hono";
-import {
-  type ApprovalRecord,
-  ApprovalRefusedError,
-  approvalAction,
-} from "../src/approvals/types";
+import { type ApprovalRecord, approvalAction } from "../src/approvals/types";
 import type { AppVariables } from "../src/auth/guards";
 import type { ChatConnection, ChatIdentity } from "../src/db/schema/chat-apps";
 import {
@@ -49,7 +45,6 @@ import {
 } from "../src/delivery/feishu/ws";
 import { deliveryMessageId } from "../src/delivery/message-id";
 import { wechatPromptRef } from "../src/delivery/types";
-import { CONSENT_DUE_MESSAGE } from "../src/legal/gate";
 import {
   createStaleAdminGate,
   FEISHU_ADMIN_PATHS,
@@ -757,7 +752,6 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
       decision: string;
       via: string | undefined;
     }[] = [];
-    let decideRefuses: string | null = null;
 
     const approvalsById = new Map<string, ApprovalRecord>();
     const openApproval = (id: string, baseline: boolean): ApprovalRecord => {
@@ -967,7 +961,6 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
         },
         decide: async (owner, id, decision, via) => {
           observedTenants.push(currentTenant());
-          if (decideRefuses) throw new ApprovalRefusedError(decideRefuses);
           decidedCalls.push({ owner, id, decision, via });
           const rec = approvalsById.get(id);
           if (rec) {
@@ -1067,30 +1060,6 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
       },
     });
     expect(bobReplay.toast?.type).toBe("error");
-    expect(decidedCalls).toHaveLength(0);
-
-    // 4b. 审批服务不让（还没同意协议等）：中文原因照说，英文的换成兜底；卡片不更新，按钮留着，下一步照样能批
-    const refusedToast = async (reason: string) => {
-      decideRefuses = reason;
-      const refused = await inbound.handleCardAction({
-        header: { event_type: "card.action.trigger" },
-        event: {
-          operator: { open_id: "ou_alice" },
-          action: { value: { xb_action: allowToken } },
-        },
-      });
-      decideRefuses = null;
-      expect(refused.card).toBeUndefined();
-      return refused.toast;
-    };
-    expect(await refusedToast(CONSENT_DUE_MESSAGE)).toEqual({
-      type: "error",
-      content: CONSENT_DUE_MESSAGE,
-    });
-    expect(await refusedToast("Approvals are unavailable.")).toEqual({
-      type: "error",
-      content: "审批未能完成，请到熊宝网页端查看。",
-    });
     expect(decidedCalls).toHaveLength(0);
 
     // 5. Alice 本人点击「批准一次」→ 经 approvals.decide(..., "feishu") 记录并更新为无按钮已批准卡

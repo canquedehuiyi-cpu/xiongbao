@@ -68,7 +68,6 @@ import {
   type Page,
   type Route,
 } from "playwright-core";
-import { agreeOnPage } from "../ci/sign-up-terms.mjs";
 
 // ---------------------------------------------------------------------------------------------
 // Configuration
@@ -345,8 +344,6 @@ const serverEnv: Record<string, string> = {
   BETTER_AUTH_URL: ORIGIN,
   XIONGBAO_PUBLIC_URL: ORIGIN,
   INITIAL_ADMIN_EMAILS: SIGN_UP_EMAIL,
-  // People register here without being invited.
-  SIGNUP_MODE: "open",
   INTELLIGENCE_MODE: "local",
   TENANT_PACKAGE_DIR: "../examples/xiongbao",
   APP_DIST_DIR,
@@ -443,7 +440,6 @@ async function signUp(p: Page, name: string, email: string): Promise<string> {
   await p.getByPlaceholder("你的名字").fill(name);
   await p.getByPlaceholder("you@example.com").fill(email);
   await p.getByPlaceholder("密码").fill(`pw-${randomUUID()}`);
-  await agreeOnPage(p);
   await p.getByRole("button", { name: "创建我的账户" }).click();
   await p.waitForURL((url) => !url.pathname.startsWith("/sign"), {
     timeout: 30_000,

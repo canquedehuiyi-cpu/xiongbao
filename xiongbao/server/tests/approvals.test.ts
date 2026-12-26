@@ -18,13 +18,11 @@ import {
   type ApprovalStore,
   approvalAction,
   type RuleBehaviour,
-  refusalForPerson,
   withApprovalContext,
 } from "../src/approvals/types";
 import { botSeat } from "../src/computer/computer-key";
 import { createComputerGateway } from "../src/computer/gateway";
 import { createHostAccessBroker } from "../src/host-access/broker";
-import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
 import { CatalogueEntryUnknownError } from "../src/plugins/store";
 import { runAsTenant } from "../src/tenant/context";
 import { createApprovalFixtureService } from "./helpers/approval-producer-model";
@@ -436,56 +434,6 @@ test("personal approval forwards the exact side effect once and continues its or
       result: { content: "clicked" },
     });
   }));
-
-test("somebody who has yet to agree to the terms decides nothing: they read why, and the request stays theirs to decide", () =>
-  asOwner(async () => {
-    const store = storeFixture();
-    const service = createApprovalFixtureService(store);
-    await expect(service.gate(candidate)).rejects.toMatchObject({
-      name: "HeadlessToolSuspension",
-    });
-    const [asked] = await store.list("owner");
-    if (!asked) throw new Error("missing request");
-    const told: string[] = [];
-    service.onDecided((request) => told.push(request.id));
-    let agreed = false;
-    configureConsentGate({
-      version: "approvals",
-      contentDigest: "",
-      due: async () => !agreed,
-    });
-    try {
-      for (const decision of ["allow_once", "allow_always", "deny"] as const) {
-        const refused = await service
-          .decide("owner", asked.id, decision, "wechat")
-          .then(() => undefined, refusalForPerson);
-        expect(refused).toBe(CONSENT_DUE_MESSAGE);
-      }
-      expect(await store.get("owner", asked.id)).toEqual(asked);
-      expect(await store.rules("owner")).toEqual([]);
-      expect(told).toEqual([]);
-
-      agreed = true;
-      await service.decide("owner", asked.id, "allow_once", "wechat");
-      expect((await store.get("owner", asked.id)).status).toBe("approved");
-      expect(told).toEqual([asked.id]);
-    } finally {
-      configureConsentGate(undefined);
-    }
-  }));
-
-test("only a refusal written for the person is shown to them", () => {
-  expect(
-    refusalForPerson(new ApprovalRefusedError("这个请求已经处理过了。")),
-  ).toBe("这个请求已经处理过了。");
-  // A note for the log, and a failure that is no refusal.
-  expect(
-    refusalForPerson(
-      new ApprovalRefusedError("Questions are unavailable in this deployment."),
-    ),
-  ).toBeUndefined();
-  expect(refusalForPerson(new Error("数据库连不上"))).toBeUndefined();
-});
 
 test("current authority and a changed resolved target defeat an earlier approval", () =>
   asOwner(async () => {

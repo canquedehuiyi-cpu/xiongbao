@@ -11,13 +11,12 @@
  * 两处会调它：心跳醒来时（`heartbeat/runner.ts` 的 `claimCards`），和一张新卡放进来时（踢一下同岗位开了心跳的员工）。
  * 受安静时段管：安静时段里只领紧急的卡，别的留到心跳在时段结束后醒来再领。
  */
-
-import type { AgentActor } from "../agents/profile-types";
-import type { AgentChannel } from "../channels/routes";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
 import { currentSignIn, withWorkSignIn } from "../tenant/sign-in-frame";
 import type { QuietUntil } from "../user-preferences";
+import type { Delivery } from "./delivery";
+import { NotNudgeable, type NudgeRuns } from "./nudge-run";
 import {
   type BoardCard,
   type BoardCardsStore,
@@ -25,8 +24,8 @@ import {
   cardAutoclaimOn,
   maxParallelCards,
 } from "./claim";
-import type { Delivery } from "./delivery";
-import { NotNudgeable, type NudgeRuns } from "./nudge-run";
+import type { AgentChannel } from "../channels/routes";
+import type { AgentActor } from "../agents/profile-types";
 
 const logged = (type: string, detail: Record<string, unknown> = {}) =>
   console.warn(

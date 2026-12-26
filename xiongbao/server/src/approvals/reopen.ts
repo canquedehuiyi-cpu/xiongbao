@@ -14,12 +14,14 @@ import {
 import { takeBackAcpTurns } from "../agents/acp/account-cut";
 import { FINAL_ACP_TURN_STATUSES } from "../agents/acp/turns";
 import { createAuditStore, recordAuditEvent } from "../audit";
+import { takeBackWaits } from "../computer/account-cut";
 import type { Database } from "../db/client";
 import {
   acpTurns,
   approvalConversationGrants,
   approvalRequests,
   approvalRules,
+  teamBotConsents,
   workItems,
 } from "../db/schema";
 import { dropWaitingActions } from "../devices/queue";
@@ -385,21 +387,37 @@ export async function reopenStoppedAnswer(
 
 /**
  * 绑着的熊宝账号断开时，这个人已经定了、还没做的都收回来：批准和回答退回去等他本人再定，还排着队的不再开新的
- * 一轮，等着电脑上线的操作作废，在跟的活不再自动催。都在断开的那一笔事务里，答提交以后要做的事。
+ * 一轮，等着电脑上线的操作作废，停在电脑前等他的到此为止，在跟的活不再自动催，对共享员工点过、还没用掉的「允许
+ * 一次」重新问。都在断开的那一笔事务里，答提交以后要做的事。`tell`：停在电脑前等他的那一轮，在原来的对话里说一声。
  */
 export async function takeBackUndone(
   transaction: Transaction,
   ownerUserId: string,
   board?: TaskProjector,
+  tell?: Parameters<typeof takeBackWaits>[2]["tell"],
 ): Promise<() => void> {
   const keepOwn = !(await ownAlsoEnds(ownerUserId, transaction));
   await dropWaitingActions(transaction, ownerUserId, { keepOwn });
   await takeBackAcpTurns(transaction, ownerUserId, { keepOwn });
   await holdCards(transaction, ownerUserId);
+  const waits = await takeBackWaits(transaction, ownerUserId, {
+    keepOwn,
+    board,
+    tell,
+  });
   const approvals = await reopenUnrunApprovals(transaction, ownerUserId, board);
   const answers = await reopenUnrunAnswers(transaction, ownerUserId, board);
   await stopQueuedTurns(transaction, ownerUserId);
+  await transaction
+    .delete(teamBotConsents)
+    .where(
+      and(
+        eq(teamBotConsents.userId, ownerUserId),
+        eq(teamBotConsents.decision, "once"),
+      ),
+    );
   return () => {
+    waits();
     approvals();
     answers();
   };

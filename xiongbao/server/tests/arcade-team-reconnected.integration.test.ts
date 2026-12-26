@@ -1,5 +1,7 @@
 // X5：团队账号经 Arcade 重连时的 `reconnected` 审计标记。
 import { describe, expect } from "bun:test";
+// 本产品的数据库客户端要求租户帧：每个测试与钩子在 platform 帧里跑（X5）。
+import { afterAll, beforeAll, test } from "./support/platform-frame";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import { createAuditStore } from "../src/audit";
@@ -12,8 +14,6 @@ import { createPluginStore } from "../src/plugins/store";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { removePeople, seedPeople } from "./support/people";
-// 本产品的数据库客户端要求租户帧：每个测试与钩子在 platform 帧里跑（X5）。
-import { afterAll, beforeAll, test } from "./support/platform-frame";
 
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const suite = randomUUID().slice(0, 8);

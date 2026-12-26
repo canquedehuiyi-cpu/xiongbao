@@ -67,10 +67,7 @@ describe("GitHub authorize URL and redirect URI", () => {
 describe("GitHub state", () => {
   test("round-trips to the user", async () => {
     const sealed = await sealGithubState("u1", key, now);
-    expect(await openGithubState(sealed, key, now)).toEqual({
-      userId: "u1",
-      issuedAt: now.getTime(),
-    });
+    expect(await openGithubState(sealed, key, now)).toEqual({ userId: "u1" });
   });
 
   test("expires after ten minutes", async () => {

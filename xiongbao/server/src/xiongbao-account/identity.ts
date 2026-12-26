@@ -9,12 +9,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
  */
 const ACCOUNT_EMAIL_DOMAIN = "account.xiongbao.invalid";
 
-/** Better Auth 那边的登录方式名：`decideSignInMethod` 和 `sign-up-gate.ts` 认得它。 */
-export const ACCOUNT_METHOD = "xiongbao-account";
-
 export const ACCOUNT_RESERVED_MESSAGE = "这个邮箱不能用来注册。";
-/** 只留熊宝账号登录时，别的登录方式答的代码；登录页按它说话（`app/src/lib/auth/sign-in-refusal.ts`）。 */
-export const ACCOUNT_ONLY_CODE = "account_only";
 export const ACCOUNT_ONLY_MESSAGE = "请用熊宝账号登录。";
 
 export function accountEmail(accountId: string): string {
@@ -25,13 +20,6 @@ export function isAccountEmail(email: string | null | undefined): boolean {
   return (
     email?.trim().toLowerCase().endsWith(`@${ACCOUNT_EMAIL_DOMAIN}`) === true
   );
-}
-
-/** 专用地址里的账号 id；别的地址没有。 */
-export function accountIdOf(email: string): string | undefined {
-  return isAccountEmail(email)
-    ? email.trim().toLowerCase().split("@")[0]?.replace(/^xb-/, "")
-    : undefined;
 }
 
 const provisioning = new AsyncLocalStorage<true>();

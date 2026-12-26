@@ -1347,7 +1347,6 @@ type CapabilitiesBody = DeploymentCapabilities & {
   ssoConfigured: boolean;
   ssoRequired: boolean;
   emailPassword: boolean;
-  openSignUp: boolean;
 };
 
 const CAPABILITIES: CapabilitiesBody = {
@@ -1364,7 +1363,6 @@ const CAPABILITIES: CapabilitiesBody = {
   ssoConfigured: false,
   ssoRequired: false,
   emailPassword: true,
-  openSignUp: false,
 };
 
 /**

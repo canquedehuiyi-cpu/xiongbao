@@ -5,7 +5,7 @@ import { client, tryClient } from "@/lib/client";
  * Where this person is in first-run onboarding.
  *
  * On the user rather than its own query, so the `_authed` gate learns it from the request it
- * already makes. A null `completedAt` sends somebody whose name is unknown to /onboarding.
+ * already makes. A null `completedAt` is what sends the app to /onboarding.
  */
 export type OnboardingStatus = {
   step: number;
@@ -21,8 +21,6 @@ export type AuthenticatedUser = {
   role: "admin" | "user";
   /** Null means this deployment does not track onboarding, which reads as nothing to finish. */
   onboarding: OnboardingStatus | null;
-  /** The published terms and privacy policy are waiting for this person's agreement. */
-  legalConsentDue?: boolean;
   /**
    * The XiongBao release the server runs, such as "v0.3.1", drawn small under this person's name.
    * Not the person's: /api/me carries it beside them, and it rides here so the request the
@@ -31,29 +29,9 @@ export type AuthenticatedUser = {
   xiongbaoVersion?: string | null;
 };
 
-/** Whether the account has a name a person gave, rather than none or the address standing in for one. */
-export function hasOwnName(user: AuthenticatedUser): boolean {
-  return (
-    user.needsName !== true &&
-    Boolean(user.name?.trim()) &&
-    user.name !== user.email
-  );
-}
-
-/**
- * Whether the gate holds: this person has not been through it, and there is something only they can
- * answer.
- *
- * The one thing it asks is a name. Everything it used to show first (permissions, a model, where the
- * 分身 finds its material) has a safe default or waits for the task that needs it, so somebody whose
- * sign-up or company sign-in already gave a name goes straight to the conversation.
- */
+/** Whether the gate holds: there is an onboarding to do and this person has not finished it. */
 export function needsOnboarding(user: AuthenticatedUser): boolean {
-  return (
-    user.onboarding !== null &&
-    user.onboarding.completedAt === null &&
-    !hasOwnName(user)
-  );
+  return user.onboarding !== null && user.onboarding.completedAt === null;
 }
 
 export const authKeys = {
@@ -85,8 +63,6 @@ export type SignInOptions = {
    * at all, `/api/auth/sign-up/email` is not there to be posted to.
    */
   emailPassword: boolean;
-  /** Whether anybody may register, or only somebody holding an invitation link. */
-  openSignUp: boolean;
   /** 能不能用熊宝账号登录；`only` 时别的方式只留给管理员应急。没有就是 null。 */
   xiongbaoAccount: { only: boolean } | null;
 };
@@ -102,7 +78,6 @@ async function signInOptions(): Promise<SignInOptions> {
     ssoConfigured?: boolean;
     ssoRequired?: boolean;
     emailPassword?: boolean;
-    openSignUp?: boolean;
     xiongbaoAccount?: { only: boolean } | null;
   };
 
@@ -112,7 +87,6 @@ async function signInOptions(): Promise<SignInOptions> {
     ssoRequired: body.ssoRequired === true,
     // Absent means an older server, which never had the password routes.
     emailPassword: body.emailPassword === true,
-    openSignUp: body.openSignUp === true,
     xiongbaoAccount: body.xiongbaoAccount ?? null,
   };
 }

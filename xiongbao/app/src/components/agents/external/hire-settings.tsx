@@ -280,7 +280,7 @@ export function HireSettings({
           {!device
             ? "找不到这台电脑。"
             : device.pairedByUserId == null
-              ? "这台电脑还没认主人，在那台电脑的桌面端重新连接一次即可认领。"
+              ? "这台电脑还没认主人，在桌面端重新登录一次即可认领。"
               : "只能在你自己配对的电脑上招。"}
         </p>
       </div>

@@ -3,12 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { eq, inArray, sql } from "drizzle-orm";
 import { createCredentialStore } from "../src/credentials";
 import { createDatabase } from "../src/db/client";
-import {
-  identityLinkChallenges,
-  identityLinks,
-  users as people,
-  verifications,
-} from "../src/db/schema";
+import { identityLinkChallenges, identityLinks } from "../src/db/schema";
 import { createIdentityStore, identityUserLock } from "../src/identity/store";
 import {
   type Identity,
@@ -17,7 +12,6 @@ import {
   IdentityLinkError,
   type IdentityProvider,
 } from "../src/identity/types";
-import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 // Fixtures read and write rows directly, so the harness runs as `platform`; see the helper.
 import { afterAll, test } from "./support/platform-frame";
@@ -135,34 +129,6 @@ test("a code is consumed once", async () => {
     IdentityLinkError,
   );
   expect(await store.linkedUser(other)).toBeNull();
-});
-
-test("a code from before a suspension links nothing during it nor after it", async () => {
-  const owner = user();
-  await database
-    .insert(people)
-    .values({ id: owner, email: `${owner}@acme.test`, name: "Dana" });
-  try {
-    const { code } = await store.issueChallenge(owner, "slack");
-    await suspendTenant(database, owner, { id: "op", email: "op@acme.test" });
-    await expect(store.redeemChallenge(code, slack())).rejects.toThrow(
-      IdentityLinkError,
-    );
-    await restoreTenant(database, owner);
-    await expect(store.redeemChallenge(code, slack())).rejects.toThrow(
-      IdentityLinkError,
-    );
-    const fresh = await store.issueChallenge(owner, "slack");
-    expect((await store.redeemChallenge(fresh.code, slack())).userId).toBe(
-      owner,
-    );
-  } finally {
-    await restoreTenant(database, owner);
-    await database.delete(people).where(eq(people.id, owner));
-    await database
-      .delete(verifications)
-      .where(eq(verifications.id, `access-returned:${owner}`));
-  }
 });
 
 test("a code from another provider is refused without consuming it", async () => {

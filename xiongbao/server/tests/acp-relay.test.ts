@@ -2,14 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { type AcpRelayDeps, createAcpRelay } from "../src/agents/acp/relay";
 import type { AcpTurnRow } from "../src/agents/acp/turns";
 import { createDeviceChannel } from "../src/devices/channel";
-import {
-  type RunnerStore,
-  runnerClose,
-  runnerMessage,
-  runnerOpen,
-} from "../src/devices/socket";
-import type { DeviceOwner } from "../src/devices/store";
-import { configureConsentGate } from "../src/legal/gate";
+import { runnerClose, runnerMessage, runnerOpen } from "../src/devices/socket";
+import type { DeviceOwner, DeviceStore } from "../src/devices/store";
 import { createMemoryAcpTurnStore } from "./support/acp-turns-memory";
 
 /*
@@ -480,38 +474,6 @@ describe("acp relay", () => {
     expect(started).toEqual([]);
   });
 
-  test("queued turns wait for their hirer to agree to the terms in force; a heartbeat still settles what ended", async () => {
-    let agreed = false;
-    configureConsentGate({
-      version: "acp-relay",
-      contentDigest: "",
-      due: async (id) => id === target.tenantId && !agreed,
-    });
-    try {
-      const { relay, turn, statusOf, started, from, settle } = setup();
-      await turn("turn-ended", { threadId: "thread-2" }, "running");
-      await turn("turn-1");
-      relay.fromRunner(
-        from(),
-        inventory([
-          { turnId: "turn-ended", threadId: "thread-2", state: "ended" },
-        ]),
-      );
-      expect(await settle()).toBeTrue();
-      for (let beat = 0; beat < 3; beat += 1)
-        expect(await relay.resumeQueued(target)).toBe(0);
-      expect(started).toEqual([]);
-      expect(statusOf("turn-1")).toBe("queued");
-      expect(statusOf("turn-ended")).toBe("interrupted");
-
-      agreed = true;
-      expect(await relay.resumeQueued(target)).toBe(1);
-      expect(started.map((row) => row.turnId)).toEqual(["turn-1"]);
-    } finally {
-      configureConsentGate(undefined);
-    }
-  });
-
   test("an update whose status write failed is taken in when it is replayed", async () => {
     const { relay, turn, heard, from, settle, turns, statusOf } = setup();
     await turn("turn-1", {}, "sent");
@@ -637,10 +599,10 @@ describe("runner socket and acp frames", () => {
     id: "dev-1",
     credentialVersion: "v1",
   };
-  const store: RunnerStore = {
+  const store = {
     isCurrent: async () => true,
     heartbeat: async () => undefined,
-  };
+  } as unknown as DeviceStore;
 
   function socket() {
     const channel = createDeviceChannel();
@@ -731,13 +693,13 @@ describe("runner socket and acp frames", () => {
   test("acp frames that arrive while the socket is still opening are taken in, in order, once it is registered", async () => {
     const channel = createDeviceChannel();
     let admit = (_value: boolean) => {};
-    const slowStore: RunnerStore = {
+    const slowStore = {
       isCurrent: () =>
         new Promise<boolean>((resolve) => {
           admit = resolve;
         }),
       heartbeat: async () => undefined,
-    };
+    } as unknown as DeviceStore;
     const ws = {
       data: { runner: owner } as {
         runner: typeof owner;
@@ -796,7 +758,7 @@ describe("runner socket and acp frames", () => {
     const channel = createDeviceChannel();
     let admit = (_value: boolean) => {};
     let calls = 0;
-    const store: RunnerStore = {
+    const store = {
       // The open's check is slow; the beat's own check is not.
       isCurrent: () =>
         ++calls === 1
@@ -805,7 +767,7 @@ describe("runner socket and acp frames", () => {
             })
           : Promise.resolve(true),
       heartbeat: async () => undefined,
-    };
+    } as unknown as DeviceStore;
     const sent: string[] = [];
     const ws = {
       data: { runner: owner } as {
@@ -860,10 +822,10 @@ describe("runner socket and acp frames", () => {
 
   test("acp frames held by a socket that is refused are dropped", async () => {
     const channel = createDeviceChannel();
-    const refusing: RunnerStore = {
+    const refusing = {
       isCurrent: async () => false,
       heartbeat: async () => undefined,
-    };
+    } as unknown as DeviceStore;
     const closed: number[] = [];
     const ws = {
       data: { runner: owner } as { runner: typeof owner; connection?: string },

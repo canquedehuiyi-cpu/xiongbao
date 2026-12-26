@@ -191,15 +191,17 @@ describe("component data functions against PostgreSQL", () => {
         },
         { eventType: "bot.declined", payload: {} },
       ];
-      await reportsDatabase.insert(auditEvents).values([
-        ...fixtures.map((fixture, index) =>
-          event({
-            ...fixture,
-            createdAt: new Date(now - (index + 1) * 1000),
-          }),
-        ),
-        event({ eventType: "component.rendered", createdAt: new Date(now) }),
-      ]);
+      await reportsDatabase
+        .insert(auditEvents)
+        .values([
+          ...fixtures.map((fixture, index) =>
+            event({
+              ...fixture,
+              createdAt: new Date(now - (index + 1) * 1000),
+            }),
+          ),
+          event({ eventType: "component.rendered", createdAt: new Date(now) }),
+        ]);
 
       expect(await reports.callFunction("recentRefusals", {})).toEqual({
         rows: [

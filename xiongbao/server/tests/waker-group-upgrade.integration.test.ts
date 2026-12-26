@@ -2284,8 +2284,6 @@ const MANUAL = await Bun.file(
 const RUNBOOK_START = "<!-- group-upgrade-rollback:start -->";
 const RUNBOOK_END = "<!-- group-upgrade-rollback:end -->";
 const HAND_OVER_TRIGGER = "xiongbao_team_revoked_leaves";
-const ANSWERS_TRIGGER = "xiongbao_directory_answers_leave";
-const INVITATIONS_TRIGGER = "xiongbao_invitations_leave_with_inviter";
 
 /** The runbook's SQL between its two markers, as the operator pastes it. */
 function runbookSql() {
@@ -2637,7 +2635,7 @@ describe("rollback runbook", () => {
 
   test("the runbook disables the hand-over trigger in its own step", async () => {
     const disabling = MANUAL.match(
-      /^DO \$\$\n(?:(?!\$\$)[\s\S])*?DISABLE TRIGGER %I(?:(?!\$\$)[\s\S])*?\n\$\$;$/gm,
+      /^DO \$\$\n(?:(?!\$\$)[\s\S])*?DISABLE TRIGGER USER(?:(?!\$\$)[\s\S])*?\n\$\$;$/gm,
     );
     expect(disabling).toHaveLength(1);
     const statement = (disabling?.[0] ?? "").replace(/;$/, "");
@@ -2651,7 +2649,7 @@ describe("rollback runbook", () => {
     const made = await linkedGroup(alice, [bob]);
 
     const seen = await ownerRolledBack([], async (tx) => {
-      // The manual disables the one trigger beside those that void a leaving admin's invitations and answers.
+      // The manual disables every user trigger on the table: the hand-over one must be all of them.
       const triggers = [
         ...(await tx`select tgname from pg_trigger
                       where tgrelid = 'public.revoked_access'::regclass and not tgisinternal`),
@@ -2660,9 +2658,6 @@ describe("rollback runbook", () => {
       const [state] = await tx`select tgenabled from pg_trigger
                                  where tgrelid = 'public.revoked_access'::regclass
                                    and tgname = ${HAND_OVER_TRIGGER}`;
-      const [other] = await tx`select tgenabled from pg_trigger
-                                 where tgrelid = 'public.revoked_access'::regclass
-                                   and tgname = ${INVITATIONS_TRIGGER}`;
       await tx`insert into revoked_access (email, revoked_by)
                values (${`${alice}@example.test`.toLowerCase()}, 'runbook-test')`;
       const [chat] =
@@ -2674,18 +2669,12 @@ describe("rollback runbook", () => {
       return {
         triggers,
         enabled: state?.tgenabled,
-        kept: other?.tgenabled,
         creator: chat?.created_by,
         members,
       };
     });
 
-    expect(seen.triggers.toSorted()).toEqual([
-      ANSWERS_TRIGGER,
-      INVITATIONS_TRIGGER,
-      HAND_OVER_TRIGGER,
-    ]);
-    expect(seen.kept).toBe("O");
+    expect(seen.triggers).toEqual([HAND_OVER_TRIGGER]);
     expect(seen.enabled).toBe("D");
     // Deactivated with the trigger off: she stays in her group, and it stays hers.
     expect(seen.creator).toBe(alice);
@@ -2703,7 +2692,7 @@ describe("rollback runbook", () => {
   test("the runbook's disabling step refuses to run when the table has another trigger", async () => {
     const statement = (
       MANUAL.match(
-        /^DO \$\$\n(?:(?!\$\$)[\s\S])*?DISABLE TRIGGER %I(?:(?!\$\$)[\s\S])*?\n\$\$;$/gm,
+        /^DO \$\$\n(?:(?!\$\$)[\s\S])*?DISABLE TRIGGER USER(?:(?!\$\$)[\s\S])*?\n\$\$;$/gm,
       )?.[0] ?? ""
     ).replace(/;$/, "");
     const seen = await ownerRolledBack([], async (tx) => {

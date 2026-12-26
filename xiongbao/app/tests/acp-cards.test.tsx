@@ -51,8 +51,8 @@ import { placeDeliveryEvent } from "@/lib/tasks/delivery-chat";
 import { queryClient } from "@/query-client";
 import { Route as ApprovalsRoute } from "@/routes/_authed/_app/approvals";
 import { speakerOf } from "@/skins/xiongbao/message-list";
-import { editRoute } from "./route-sandbox";
 import { settleReactWork } from "./settle-react-work";
+import { editRoute } from "./route-sandbox";
 
 type Sent = { url: string; method: string; body: unknown };
 const sent: Sent[] = [];
@@ -631,28 +631,6 @@ describe("中断卡", () => {
     expect((done as HTMLButtonElement).disabled).toBe(true);
     await user.click(done);
     expect(resent).toHaveLength(1);
-  });
-
-  test("a turn cut by a suspended account does not ask for the computer to be turned on", async () => {
-    const tracker = createAcpCardTracker();
-    feed(tracker, "run-1", [
-      {
-        name: "acp.interrupted",
-        value: { turnId: "turn-1", prompt: "修 401", reason: "suspended" },
-        upto: 3,
-      },
-    ]);
-    const view = drawTranscript({
-      cards: tracker.cards(),
-      onResend: async () => undefined,
-    });
-    const card = within(
-      await view.findByRole("region", { name: "这件活中断了" }),
-    );
-    expect(
-      card.getByText("账号恢复以后不会自己接着做，可以重新派。"),
-    ).toBeTruthy();
-    expect(card.queryByText(/电脑/)).toBeNull();
   });
 
   test("a resend that could not go out says why and can be tried again", async () => {

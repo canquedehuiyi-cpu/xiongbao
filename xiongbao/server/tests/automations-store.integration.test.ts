@@ -622,37 +622,6 @@ describe("AUT4: maximum runs, end date, and stopping when spent", () => {
     expect((await rawAutomation(tenantA, created.id))?.runCount).toBe(1);
   });
 
-  test("an uncounted firing is recorded and leaves the last allowed run for the next one", async () => {
-    const created = await createFor(tenantA, wakerA, { maxRuns: 1 });
-    const { trigger } = await as(tenantA, () =>
-      store.addTrigger(created.id, schedule),
-    );
-    const begin = (externalId: string, uncounted?: boolean) =>
-      as(tenantA, () =>
-        store.beginFiring({
-          automationId: created.id,
-          triggerId: trigger.id,
-          externalId,
-          fingerprint: externalId,
-          uncounted,
-        }),
-      );
-
-    expect((await begin("due:1", true)).status).toBe("started");
-    expect(await rawAutomation(tenantA, created.id)).toMatchObject({
-      runCount: 0,
-      enabled: true,
-    });
-    // On record all the same: the same moment does not come round again as a counted one.
-    expect(await begin("due:1")).toEqual({ status: "duplicate" });
-
-    expect((await begin("due:2")).status).toBe("started");
-    expect(await rawAutomation(tenantA, created.id)).toMatchObject({
-      runCount: 1,
-      enabled: false,
-    });
-  });
-
   test("past its end date it stops, and enabling it needs a later end date", async () => {
     const endDate = new Date(Date.now() + HOUR);
     const created = await createFor(tenantA, wakerA, {

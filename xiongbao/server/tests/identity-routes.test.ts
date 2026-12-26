@@ -289,7 +289,7 @@ test("POST /github/connect returns the GitHub authorization URL for the asker", 
   );
   expect(
     await openGithubState(url.searchParams.get("state") ?? "", githubKey),
-  ).toEqual({ userId: "person", issuedAt: expect.any(Number) });
+  ).toEqual({ userId: "person" });
 });
 
 test("POST /github/connect is 404 unless GitHub is configured", async () => {

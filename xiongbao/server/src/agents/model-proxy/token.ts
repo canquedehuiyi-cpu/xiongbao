@@ -17,7 +17,6 @@ import { sign, verify } from "../../auth/signed-value";
  * WHEN IT STOPS WORKING. At its expiry (12 hours), or at once when the proxy finds the employee gone
  * (deleted, no longer an external employee, or not that tenant's) or its person banned: the proxy asks
  * on every request, so either takes the pass away without anybody having to remember to revoke it.
- * A pass issued before a ban stays dead once the ban is lifted (`endHandedOut`, tenant/access.ts).
  * `revoke` additionally cuts passes issued before a moment for one employee, in this process.
  *
  * ONE PASS PER PROCESS, NOT PER THREAD. An employee's agent is one process on the computer, shared by
@@ -43,13 +42,7 @@ export type AgentModelClaims = {
 };
 
 export type AgentModelTokens = {
-  issue(claims: {
-    tenantId: string;
-    agentId: string;
-    threadId: string;
-    /** Passes issued up to this moment are void, so this one is later, whatever this clock says. */
-    after?: number | undefined;
-  }): {
+  issue(claims: { tenantId: string; agentId: string; threadId: string }): {
     token: string;
     expiresAt: number;
   };
@@ -99,8 +92,8 @@ export function createAgentModelTokens(options: {
   };
 
   return {
-    issue({ tenantId, agentId, threadId, after }) {
-      const issuedAt = Math.max(now(), after === undefined ? 0 : after + 1);
+    issue({ tenantId, agentId, threadId }) {
+      const issuedAt = now();
       const expiresAt = issuedAt + ttlMs;
       const payload = Buffer.from(
         JSON.stringify({

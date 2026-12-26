@@ -15,8 +15,6 @@ import {
   PageShell,
 } from "@/components/layout/page-shell";
 import { StaggerItem } from "@/components/layout/stagger";
-import { DirectoryClaimsSection } from "@/components/people/directory-claims-section";
-import { InvitationsSection } from "@/components/people/invitations-section";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -74,14 +72,6 @@ function describe(person: Person): string {
     ? `上次登录 ${new Date(person.lastSignedInAt).toLocaleDateString("zh-CN")}`
     : "从未登录";
 
-  if (person.heldBy)
-    return `${
-      person.heldBy === "account"
-        ? "熊宝账号已停用，在那边启用后才能进来"
-        : "公司目录里已停用，在目录里启用后才能进来"
-    } · ${providers || "无登录方式"} · ${when}`;
-  if (person.closedBySelf)
-    return `本人已注销 · ${providers || "无登录方式"} · ${when}`;
   if (person.revoked)
     return `已移除访问 · ${providers || "无登录方式"} · ${when}`;
   if (person.configuredAdmin) {
@@ -120,10 +110,8 @@ function PeoplePage() {
       description="所有登录过的人。管理员能打开团队管理，其他人只和员工对话。"
       title="成员"
     >
-      <DirectoryClaimsSection />
-      <InvitationsSection />
       <PageSection
-        description="列在 INITIAL_ADMIN_EMAILS 里的地址无论这里怎么显示都是管理员，所以不能在这里修改。地址以前是别人的，不算在内。"
+        description="列在 INITIAL_ADMIN_EMAILS 里的地址无论这里怎么显示都是管理员，所以不能在这里修改。"
         title="有哪些人"
       >
         {failure ? (
@@ -168,8 +156,6 @@ function PeoplePage() {
             {rows.map((person, index) => {
               const isSelf = person.id === currentUser.data?.id;
               const busy = setRole.isPending || setAccess.isPending;
-              // 熊宝账号或公司目录停着的，这里恢复不了；能做的是移除，那边启用了也不放他进来。
-              const restorable = person.revoked && !person.heldBy;
 
               return (
                 <StaggerItem index={index} key={person.id}>
@@ -210,13 +196,13 @@ function PeoplePage() {
                         onClick={() =>
                           setAccess.mutate({
                             userId: person.id,
-                            revoked: !restorable,
+                            revoked: !person.revoked,
                           })
                         }
                         size="sm"
-                        variant={restorable ? "outline" : "destructive"}
+                        variant={person.revoked ? "outline" : "destructive"}
                       >
-                        {restorable ? "恢复" : "移除"}
+                        {person.revoked ? "恢复" : "移除"}
                       </Button>
                       {/*
                        * The switch's name, said on screen too; its accessible name stays per person.

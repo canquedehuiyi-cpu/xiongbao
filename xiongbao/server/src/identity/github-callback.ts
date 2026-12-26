@@ -3,7 +3,6 @@ import { Hono } from "hono";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import type { AppVariables } from "../auth/guards";
 import { type CredentialStore, encryptSecret } from "../credentials";
-import { assertPersonTenant, runAsTenant } from "../tenant/context";
 import { logLinkAuditFailure } from "./audit-failure";
 import {
   exchangeGithubCode,
@@ -14,6 +13,7 @@ import {
 } from "./github-oauth";
 import { GITHUB_DOTCOM_REALM } from "./providers";
 import type { IdentityStore } from "./store";
+import { assertPersonTenant, runAsTenant } from "../tenant/context";
 import { IdentityConflictError } from "./types";
 
 export type GithubCallbackDeps = {
@@ -22,8 +22,7 @@ export type GithubCallbackDeps = {
   publicUrl: string;
   appUrl: string | undefined;
   encryptionKey: string;
-  /** Whether the person has access, and has had it without a break since the link was started. */
-  personIsActive(userId: string, since: number): Promise<boolean>;
+  personIsActive(userId: string): Promise<boolean>;
   credentials: Pick<CredentialStore, "create" | "revoke">;
   identity: Pick<IdentityStore, "linkVerified">;
   auditStore?: AuditStore;
@@ -98,7 +97,7 @@ export function githubCallbackRoutes(
       }
 
       stage = "person";
-      if (!(await deps.personIsActive(state.userId, state.issuedAt))) {
+      if (!(await deps.personIsActive(state.userId))) {
         logRefused("inactive-person");
         return failed();
       }

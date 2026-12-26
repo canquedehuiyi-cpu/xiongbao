@@ -70,11 +70,11 @@ import { createPeopleStore } from "../src/people/store";
 import { createPhoneMcpRoutes } from "../src/phone-tasks/mcp-routes";
 import { createPhoneTaskRunner } from "../src/phone-tasks/runner";
 import { createPhoneTaskStore } from "../src/phone-tasks/store";
-import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
 import { heldSinceCut } from "../src/tasks/account-cut";
 import type { TaskProjector } from "../src/tasks/projector";
-import { accessLost, isAccessRevoked } from "../src/tenant/access";
+import { isAccessRevoked } from "../src/tenant/access";
 import {
   asPlatform,
   runAsClaimedTenant,
@@ -87,7 +87,6 @@ import {
   withSignInFrame,
   withWorkSignIn,
 } from "../src/tenant/sign-in-frame";
-import { VOIDED_REASON } from "../src/tenant/voided";
 import { createUserPreferencesStore } from "../src/user-preferences";
 import { createWorkQueue } from "../src/work/queue";
 import { createAccountClient } from "../src/xiongbao-account/client";
@@ -199,7 +198,6 @@ const config = {
     trustedOrigins: [APP],
     initialAdminEmails: ["boss@acme.test"],
     allowedEmailDomains: ["acme.test"],
-    signUp: "open",
   },
   xiongbaoAccount: { only: false },
   keyEncryptionKey: Buffer.alloc(32, 7).toString("base64"),
@@ -520,8 +518,7 @@ const belongingsOf = (userId: string) =>
 let releaseRoleWriter: (() => Promise<void>) | undefined;
 const signInDeps: Parameters<typeof configureSignIn>[0] = {
   database,
-  sessionOf: async (headers) =>
-    (await asPlatform(() => auth.api.getSession({ headers })))?.session ?? null,
+  signedIn: (headers) => asPlatform(() => auth.api.getSession({ headers })),
 };
 beforeAll(async () => {
   releaseRoleWriter = await bindTestRoleWriter(database);
@@ -2189,12 +2186,7 @@ test("断开时已经回答、还没轮到处理的问题退回再答：原来�
 });
 
 test("正在处理一次回答时断开：停下以后退回再答，说了一半的不当作处理完", async () => {
-  for (const ending of [
-    "一句没说",
-    "说了一半",
-    "没断开",
-    "说了一半，整个账号也停用过",
-  ]) {
+  for (const ending of ["一句没说", "说了一半", "没断开"]) {
     const id = newAccount();
     const user = await ready(id);
     await user.confirm();
@@ -2228,10 +2220,6 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
           cuts = false;
           aigc.accounts.set(id, { userName: "小王", disabled: true });
           expect(await service.check(id)).toBe("closed");
-          if (ending === "说了一半，整个账号也停用过") {
-            await suspendTenant(database, user.id, { id: "boss" });
-            await restoreTenant(database, user.id);
-          }
           if (ending === "一句没说") throw new Error("这一轮没有说话");
         }
         return { replyText: "我先看看" };
@@ -2245,7 +2233,6 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
           void finishedCards.push(runRef),
       } as never,
       reopen: (item) => reopenStoppedAnswer(database, item, board),
-      accessLost: (userId) => accessLost(database, userId),
     } as Partial<Parameters<typeof createPersonResponseTick>[0]> as Parameters<
       typeof createPersonResponseTick
     >[0]);
@@ -2258,14 +2245,6 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
       expect(said).toEqual(["我先看看"]);
       expect(open).toEqual([]);
       expect(row?.finishedAt).toBeInstanceOf(Date);
-    } else if (ending === "说了一半，整个账号也停用过") {
-      // 先看整个账号：停用前的作废，不退回来让他再答。
-      expect([said, finishedCards]).toEqual([[], []]);
-      expect(open).toEqual([]);
-      expect(row).toMatchObject({
-        finishedAt: expect.any(Date),
-        lastError: VOIDED_REASON,
-      });
     } else {
       expect([said, finishedCards]).toEqual([[], []]);
       expect(open).toEqual([key]);
@@ -2422,12 +2401,7 @@ test.each([
       await tasks.idle();
       // 手机任务停了，也只停一次。
       expect(turns).toEqual({ ran: 0, stopped: moment === "asked" ? 0 : 1 });
-      // 绑定的只是断开，算取消；只有熊宝账号的整个人停用，算作废，写明原因。
-      expect(await store.get(user.id, task.id)).toMatchObject(
-        bound
-          ? { status: "cancelled", errorCode: null }
-          : { status: "failed", errorCode: "account_disabled" },
-      );
+      expect((await store.get(user.id, task.id))?.status).toBe("cancelled");
 
       // 绑定的：定时任务和他自己的对话照跑，已经开始的不断，新的开得了。只有熊宝账号的：都停，也开不了新的。
       await checkRunningTurnsForTests();
@@ -2454,9 +2428,7 @@ test.each([
       expect(await service.check(id)).toBe("active");
       await tasks.sweep();
       await tasks.idle();
-      expect((await store.get(user.id, task.id))?.status).toBe(
-        bound ? "cancelled" : "failed",
-      );
+      expect((await store.get(user.id, task.id))?.status).toBe("cancelled");
       expect(await user.whoAmI()).toBe(bound ? user.id : undefined);
     } finally {
       stopped.resolve();
@@ -2610,6 +2582,27 @@ test("断开之前打开的员工网页认得出来：没断开、重新登录�
   expect(await service.signedOutSince(user.id, new Date())).toBe(false);
   const other = await oldUser();
   expect(await service.signedOutSince(other.id, before)).toBe(false);
+});
+
+test("凭公司账号的令牌打开的员工网页：没有登录会话也照常给看，断开也不影响，整个人停用了才不给看", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  await asPlatform(() =>
+    database.delete(sessions).where(eq(sessions.userId, user.id)),
+  );
+  const seen = async (byToken?: boolean) =>
+    !(await service.signedOutSince(user.id, new Date(), byToken));
+  expect([await seen(), await seen(true)]).toEqual([false, true]);
+  aigc.accounts.set(id, { userName: "小王", disabled: true });
+  await service.check(id);
+  expect(await seen(true)).toBe(true);
+
+  const only = newAccount();
+  const person = await service.enter(ticketFor(only));
+  aigc.accounts.set(only, { userName: "小李", disabled: true });
+  await service.check(only);
+  expect(await service.signedOutSince(person, new Date(), true)).toBe(true);
 });
 
 test("升级前登的、没记来源的登录：绑定时记成原来的登录，绑好以后安排的照样算本人的；换绑时不补记", async () => {
@@ -2929,6 +2922,37 @@ test(
   },
   SLOW_MS,
 );
+
+test("巡查时一个人没断开成，排在后面的人照常断开，最后仍报出来", async () => {
+  // 比一批多一个：没断开成的在头一批，另一个停用的排到下一批。
+  const ids = Array.from({ length: 11 }, () => newAccount());
+  const people: string[] = [];
+  for (const [at, id] of ids.entries()) {
+    people.push((await service.resolve(id)).userId);
+    await asPlatform(() =>
+      database
+        .update(xiongbaoAccountLinks)
+        .set({ checkedAt: new Date(at) })
+        .where(eq(xiongbaoAccountLinks.accountId, id)),
+    );
+  }
+  const [stuck, last] = [people[0], people.at(-1)];
+  for (const id of [ids[0], ids.at(-1)]) {
+    const account = aigc.accounts.get(id ?? "");
+    if (!account) throw new Error("no account");
+    account.disabled = true;
+  }
+  const sweeping = createAccountService({
+    ...serviceDeps,
+    onDisabled: async (userId) => {
+      if (userId === stuck) throw new Error("数据库忙");
+      await serviceDeps.onDisabled?.(userId);
+    },
+  });
+  await expect(sweeping.sweep()).rejects.toThrow("数据库忙");
+  expect(cancelled).toContain(last ?? "");
+  expect(cancelled).not.toContain(stuck ?? "");
+});
 
 test("专用地址早被别人注册过：本人不会登进他的账户，仍能绑到自己原来的账户", async () => {
   const id = newAccount();

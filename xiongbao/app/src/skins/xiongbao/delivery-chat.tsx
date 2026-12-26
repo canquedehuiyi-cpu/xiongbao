@@ -1,5 +1,4 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
 import { type ReactNode, useContext, useState } from "react";
 import { AppOpenButton } from "@/components/channels/app-open-button";
 import type { TranscriptNote } from "@/components/channels/chat-transcript";
@@ -258,11 +257,9 @@ function AcceptedCard({
   return (
     <CardFrame
       ariaLabel="接活回执"
-      blocked={blocked !== null && !blocked.voided}
+      blocked={blocked !== null}
       // 受阻时卡头就说受阻，用延期申请那种提醒色，不再是绿色的「已接下」。
-      label={
-        blocked?.voided ? "已停下" : blocked ? "本轮结束，任务受阻" : "已接下"
-      }
+      label={blocked ? "本轮结束，任务受阻" : "已接下"}
       tone={blocked ? "amber" : "green"}
     >
       <span className="[overflow-wrap:anywhere]">
@@ -285,7 +282,6 @@ function AcceptedCard({
       {card && mine && card.status === "done" ? (
         <ResultLine>这件活已经验收了</ResultLine>
       ) : null}
-      {blocked?.voided ? <ResultLine>{VOIDED_REASON}</ResultLine> : null}
       {blocked?.lastStep ? (
         <ResultLine>{`最后成功的一步：${blocked.lastStep}`}</ResultLine>
       ) : null}

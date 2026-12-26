@@ -85,15 +85,6 @@ jobs:
           fi
           bun scripts/ci/release-tag.mjs "$REF_NAME" --check-ancestry \
             --notes-file "$RUNNER_TEMP/release-notes.md"
-      # A version without -rc is the one sold. Its image carries the privacy policy, the terms and who is
-      # behind them, so nothing is built while one is missing or still a placeholder. A dry run too: it
-      # answers whether this tag could be released. docs/legal-materials.md says what each one is.
-      - id: legal
-        name: Real legal materials, unless this is an -rc
-        working-directory: xiongbao
-        env:
-          TAG: ${{ steps.tag.outputs.tag }}
-        run: bun scripts/ci/legal-materials.mjs "$TAG"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-notes

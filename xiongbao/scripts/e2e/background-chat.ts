@@ -60,7 +60,6 @@ import {
   RUN_STALE_MS,
   TURN_INTERRUPTED_EVENT,
 } from "../../server/src/recovery/interrupted-runs";
-import { agreedTerms } from "../ci/sign-up-terms.mjs";
 import {
   CONNECT_PATH,
   callsOf,
@@ -318,8 +317,6 @@ const serverEnv: Record<string, string> = {
   BETTER_AUTH_URL: ORIGIN,
   XIONGBAO_PUBLIC_URL: ORIGIN,
   INITIAL_ADMIN_EMAILS: ADMIN_EMAIL,
-  // People register here without being invited.
-  SIGNUP_MODE: "open",
   INTELLIGENCE_MODE: "local",
   TENANT_PACKAGE_DIR: "../examples/xiongbao",
   // The switch under test.
@@ -492,7 +489,6 @@ try {
     name: "G8 测试员",
     email: ADMIN_EMAIL,
     password: `pw-${randomUUID()}`,
-    ...(await agreedTerms(ORIGIN)),
   });
   equal(signUp.status, 200, "sign-up answers 200");
   cookie = signUp.headers

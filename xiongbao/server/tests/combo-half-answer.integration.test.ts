@@ -28,9 +28,9 @@ import {
 import { createDatabase } from "../src/db/client";
 import { agents, revokedAccess, users } from "../src/db/schema";
 import { createPeopleStore } from "../src/people/store";
-import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { suspendTenant } from "../src/platform/store";
 import { createTurnRunner } from "../src/routines/run-turn";
-import { accessLost } from "../src/tenant/access";
+import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -42,7 +42,7 @@ const address = (id: string) => `${id}@half.test`;
 beforeAll(() =>
   configureBotLifecycle({
     database,
-    accessRevokedOf: (userId, since) => accessLost(database, userId, since),
+    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
   }),
 );
 afterAll(async () => {
@@ -158,13 +158,6 @@ const AT_ONCE = 6;
 test.each([
   ["运营后台停用", (id: string) => suspendTenant(database, id, { id: "boss" })],
   ["成员页移除", (id: string) => asPlatform(() => people.revoke(id, "boss"))],
-  [
-    "停用马上又恢复",
-    async (id: string) => {
-      await suspendTenant(database, id, { id: "boss" });
-      await restoreTenant(database, id);
-    },
-  ],
 ] as const)(
   "%s时正说到一半：停得下来，写成没做完",
   async (_, stop) => {

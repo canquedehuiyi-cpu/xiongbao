@@ -12,7 +12,6 @@ import {
   xiongbaoAccountLinks,
 } from "../db/schema";
 import { ACCOUNT_REVOKER } from "../platform/store";
-import { letBackIn } from "../tenant/access";
 import { asPlatform } from "../tenant/context";
 import {
   type AccountClient,
@@ -511,23 +510,14 @@ async function release(
     .where(eq(xiongbaoAccountLinks.userId, userId));
   // 账号以前停用过、这边还没来得及恢复的：刚换到票据，说明它好着，别把旧的停用留在这里。
   if (holder.revokedBy)
-    // 停用前发出去的、排着的一起作废（`letBackIn`）。
-    await letBackIn(
-      transaction as unknown as Database,
-      userId,
-      async (within) => {
-        const lifted = await within
-          .delete(revokedAccess)
-          .where(
-            and(
-              eq(revokedAccess.email, holder.email.toLowerCase()),
-              eq(revokedAccess.revokedBy, ACCOUNT_REVOKER),
-            ),
-          )
-          .returning({ email: revokedAccess.email });
-        return lifted.length > 0;
-      },
-    );
+    await transaction
+      .delete(revokedAccess)
+      .where(
+        and(
+          eq(revokedAccess.email, holder.email.toLowerCase()),
+          eq(revokedAccess.revokedBy, ACCOUNT_REVOKER),
+        ),
+      );
   await transaction.delete(sessions).where(eq(sessions.userId, userId));
   await voidCodes(transaction, userId);
   return undefined;

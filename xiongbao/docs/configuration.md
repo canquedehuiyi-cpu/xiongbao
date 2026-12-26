@@ -149,7 +149,6 @@ and still open wherever they are pasted. They keep working until you finish the 
 | `WORKER_SHARED_SECRET` | unset; `start.sh` uses a fixed local default; the Helm chart generates one | The secret the routines worker presents to fire a due routine. Without it the server refuses every handoff, whether or not a worker exists to send one. |
 | `XIONGBAO_GENERATIVE_UI` | unset (capability on)               | Set `false` or `0` to stop Bots from answering with generated interfaces. |
 | `XIONGBAO_SELF_HOST_BANNER` | unset (banner off)              | Set `true` to show the support bar. It also needs the tenant `support_url` in brand.yaml, and each person can close it for themselves. |
-| `XIONGBAO_DEVICE_DOWNLOAD_URL` | unset | Where people download the desktop app, an `http(s)` page or file. Set, Settings › 电脑与设备 links to it in the step that needs the app installed; unset, that step says to ask an administrator for the installer. `/api/capabilities` serves it without a sign-in, so do not put a secret in the address. Any other value refuses to start. |
 | `XIONGBAO_ACCESSIBILITY_DISABLED` | unset | `true` or `1` stops naming XiongBao Work on the analytics the runtime already sends. |
 | `COMPOSIO_API_KEY`   | provisioned during desktop sign-in or local setup when no broker is configured | One project key for the whole deployment. Desktop sign-in saves a provisioned key in native protected storage and supplies it on Start/restart. A key in `.env` or the environment always wins and is never moved. `start.sh` / `bun run setup:composio` uses the existing CLI login; supplied keys are preserved. Direct server/container launches still need the prepared key. See [Composio](plugins/composio.md). |
 | `COMPOSIO_<SLUG>_CLIENT_ID`, `COMPOSIO_<SLUG>_CLIENT_SECRET` | unset | This deployment's own OAuth client for one Composio app that connects with a server-to-server grant (`S2S_OAUTH2`), such as `COMPOSIO_SHOPIFY_CLIENT_ID`. Both or neither. Set, the app can be enabled and connected as one shared account; unset, it stays hidden. Read only when the app is enabled; see [rotating the client](#rotating-a-composio-apps-own-client). See [Composio](plugins/composio.md#the-56-that-are-not-offered). |
@@ -498,7 +497,6 @@ policies apply. See [OpenAI WebRTC](https://developers.openai.com/api/docs/guide
 | `XIONGBAO_PUBLIC_URL`         | Public address of this API. Defaults to `BETTER_AUTH_URL`.                              |
 | `XIONGBAO_APP_URL`            | Where the browser app is served. Defaults to the first `TRUSTED_ORIGINS` entry.          |
 | `SIGNIN_ALLOWED_EMAIL_DOMAINS` | Comma-separated email domains admitted at sign-in. Empty means no opinion. Exact, no wildcards. |
-| `SIGNUP_MODE`                | Who may become a new account: `invite` (the default) or `open`. Any other value is refused at start-up. See below. |
 | `XIONGBAO_ORGANIZATION_AUTH_URL` | A XiongBao Work deployment that verifies employee identity and roles. Decides sign-in ahead of `XIONGBAO_SINGLE_USER`. |
 
 用熊宝账号登录和手机远程派任务的变量见[熊宝账号与手机任务](phone-tasks.md)。
@@ -592,43 +590,6 @@ or `consumers`), because there the address the list is checked against is one th
 writes for itself. A production deployment that names no domains and leaves the tenant multi-tenant
 is warned rather than refused.
 
-**`SIGNUP_MODE` decides who may become a new account.** It never concerns an account that exists
-already: those sign in the same way in either mode, by password or by provider. Under `invite`, a
-new account is created only for:
-
-- somebody an administrator invited under Settings → Team management → People. An invitation names
-  one address, works once and lasts seven days. A password sign-up has to present its code, and a
-  provider sign-in has to arrive with that address verified;
-- somebody a provider you run names: a registered OIDC or SAML connection, Okta, or Microsoft with
-  `MICROSOFT_OAUTH_TENANT_ID` set to one directory. You decide there who has an account. Not where a
-  directory is connected over SCIM; see below;
-- an address the provider says is verified and that `SIGNIN_ALLOWED_EMAIL_DOMAINS` or
-  `INITIAL_ADMIN_EMAILS` names, with the same exception for the domains;
-- a 熊宝 account an administrator invited by its number. The account service names the number at
-  sign-in, so another account holding the same link gets nowhere. A first 熊宝 sign-in without an
-  invitation opens no account, in the browser or from the phone.
-
-Where a directory is connected (`SCIM_BEARER_TOKEN` is set), it is the list of who belongs here, and
-it creates their accounts itself. Somebody it does not have needs an invitation, even when they arrive
-through the company's own sign-in or from an allowed domain. `INITIAL_ADMIN_EMAILS` still lets the first
-administrator in, on an address the provider vouches for. Connecting a directory changes nothing for
-people who already have an account.
-
-An invitation is withdrawn for good when whoever sent it is suspended, removed or no longer an
-administrator. Restoring that person does not bring it back.
-
-Everybody else is refused by the server, whether they came through the page or called
-`/api/auth/sign-up/email` themselves. That address answers the same whether or not the e-mail has an
-account. A provider sign-in is different: somebody whose e-mail already has an account here, opened
-another way, is told to sign in the original way. `open` admits anybody who can reach the sign-in page, and still honours
-`SIGNIN_ALLOWED_EMAIL_DOMAINS`. A server that ran before this variable existed was open; it is closed
-from the first start of a version that has it, unless you set `open`.
-
-A deployment with password sign-in only has nobody to send the first invitation, so its first
-administrator comes from the shell: `bun scripts/grant-admin.ts <email>` in the server prints a link
-that registers that address as an administrator within one day. Where people sign in with a 熊宝
-account, give the account's number instead of an address.
-
 **`XIONGBAO_ORGANIZATION_AUTH_URL` names an authority, not a provider.** It must be an HTTPS XiongBao Work
 origin, or HTTP on loopback, and a bare origin: a username, password, query, fragment or any path
 other than `/` is refused at start-up. Naming one settles sign-in by itself, ahead of
@@ -641,10 +602,7 @@ refused at start-up rather than at somebody's first attempt to sign in.
 
 `INITIAL_ADMIN_EMAILS` is required because nothing else grants the administrator role at first: an
 address it names becomes an administrator at every sign-in and cannot be demoted from the People
-screen, which is what guarantees a way back in. Everybody else's role is decided there instead. An
-address that passed from one person to another counts only for the first of them (see SCIM
-provisioning): when that person has left, name another address, or run
-`bun scripts/grant-admin.ts <email>` in the server.
+screen, which is what guarantees a way back in. Everybody else's role is decided there instead.
 
 SAML and OpenID Connect providers are not configured here. They are registered while the deployment
 runs, under Admin → Identity providers, and routed by email domain.
@@ -776,12 +734,6 @@ A directory such as Okta or Entra ID can create, update and remove people throug
 | `SCIM_BEARER_TOKEN`      | The token the directory sends as a bearer token. Setting it switches SCIM on.                              |
 | `SCIM_BEARER_TOKEN_NEXT` | Optional second token accepted beside the first, so the directory can move to a new one before the old one is removed. |
 | `SCIM_CONNECTION_ID`     | The name of the directory connection. Defaults to `directory`.                                             |
-| `SCIM_SIGN_IN_PROVIDER`  | Which company sign-in the directory's people use: `okta`, `microsoft`, or the id a SAML or OIDC provider was registered under. Needed for anybody the directory creates to sign in. |
-
-Under `SIGNUP_MODE=invite`, connecting a directory also closes the company sign-in to people the
-directory does not have, unless an administrator invited them. While single sign-on is required there
-are no invitations, so the directory is the only way in. Give it everybody who should get in before you
-set the token.
 
 A person the directory creates gets the `user` role, or `admin` when their address is in
 `INITIAL_ADMIN_EMAILS`, and still signs in through the company's identity provider: SCIM creates no
@@ -789,182 +741,7 @@ password. Their directory groups become their XiongBao Work groups, which per-gr
 and network policies read. Deactivating or deleting someone in the directory ends their sessions,
 deny-lists the address, retires the connector credentials they granted and their linked accounts
 (see Linked accounts), and stops their Bots' computers. Reactivating them lifts a deny-list entry
-SCIM wrote, never one an administrator wrote. When the directory changes someone's address, a
-deny-list entry moves to the new address with them, whoever wrote it.
-
-An administrator, the directory and a person's 熊宝 account each take access away and give it back on
-their own: nobody is let in while one of them still has that person out. Restoring somebody in
-XiongBao Work therefore does nothing while the directory has them deactivated, and the member list says
-so. An administrator can let them in again once the directory reactivates or deletes them, or SCIM is
-off.
-
-**The directory and the sign-in have to call a person by the same id.** The first time somebody the
-directory created signs in, they are matched by the `externalId` the directory sent, never by their
-address: an address can pass to somebody else, and any provider can claim one. So `externalId` has to
-be the id the sign-in carries, and an id with an `@` in it is not accepted as one. The id is taken only
-from the sign-in `SCIM_SIGN_IN_PROVIDER` names, because another company's provider can put any value in
-it. That is never guessed, even with a single company sign-in: unset, everybody the directory creates is
-refused.
-
-| Company sign-in                                  | `externalId` has to equal                                                                 |
-| ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| Okta, or another OIDC provider                   | The ID token's `sub`. Okta uses its own user id for both.                                 |
-| Microsoft Entra, by OIDC                         | The person's object id. In the provisioning mappings, map `objectId` to `externalId`; the mapping Entra starts with sends the mail nickname. |
-| SAML                                             | The `NameID`. In Entra, set the unique user identifier to `user.objectid` as well.        |
-
-Change these before the directory sends its first people, or have it send them again afterwards. The same
-id stops somebody the directory deactivates, whichever address they arrive with, and with a Microsoft token
-from another app too. Google,
-GitHub and Microsoft open to every tenant (`common`, `organizations`, `consumers`) are nobody's
-directory, and do not let its people in.
-
-**People who were here before the directory.** When the directory sends somebody who has an account
-already, it takes that account over instead of making a second one, on the same proof: they have signed in
-through the sign-in `SCIM_SIGN_IN_PROVIDER` names, and it carried the `externalId` the directory sends. From
-then on deactivating them there stops them here, and their XiongBao Work groups are the directory's: groups
-an administrator had set by hand are replaced. Their address stays the one they have, and somebody an
-administrator removed stays out. Whoever left and comes back under the same id gets their account back the
-same way. Somebody deleted there whom an administrator restores here signs in again with the id the
-directory had for them, also if they never had before.
-
-Set `SCIM_SIGN_IN_PROVIDER` before the directory is connected. Until it is set the directory recognises
-nobody, and makes a second person of whoever has an account here under another address. Once it is set, what
-the directory next says of that person holds for both: deactivating or deleting them ends the sessions of
-the account they use and deny-lists its address too. After a deletion an administrator has to restore both
-addresses. These are left for an administrator:
-
-- Somebody deactivated or deleted there before the setting cannot sign in again, but stays signed in where
-  they were. Remove them here to end that.
-- If the directory gives that person another `externalId`, or the setting is changed, while they are
-  deactivated, reactivating them restores only the directory's own person. Restore the other address here.
-- If a registered sign-in was removed and added again under another name, somebody who has not signed in
-  since is not found by it. Remove them here when they leave.
-- With Microsoft Entra registered by OIDC, a deactivation or reactivation finds the account they use only
-  while its address is one the directory has for them. A deletion finds it by the id.
-
-Somebody who came back under a new id and signs in to one account with both is stopped by the directory
-when it has neither id active. Until then other systems are reached as the id that still is, never as the
-one it stopped.
-
-Where nothing shows that, the directory is answered with `409`, the account is left as it is, and
-`person.provision_refused` is on the audit trail (once a day for an address, because directories keep
-asking). The directory cannot stop such an account when its person leaves: an administrator has to remove
-them. It is what happens to somebody who has only a password, or signs in with GitHub or Google, or comes
-back under a new id. Sharing an address is not proof. Somebody who signs in once through the company
-sign-in, and has it added to their account, is taken over the next time the directory asks.
-
-**Confirming somebody by hand.** Those people are listed on the People page, under "目录认不出的人", for
-administrators only. An administrator opens them one at a time, compares what the directory sent with the
-account that has the address and what opens it, a 熊宝 account included, and says whether it is the same
-person, how they checked (in person, against the HR record, or through a contact they already had) and what
-they found. There is no way to confirm several at once, and an address or a name in common is not among the
-ways to check.
-
-- **The same person** takes nothing over by itself. The directory takes the account over the next time
-  it sends that person, under that id and no other. Entra tries again by itself; in Okta somebody has to
-  retry the person. The answer stops counting after 7 days, when what the directory says about the
-  person changes (address, name, title, department, employee number), when another account has the
-  address, or when whoever gave it stops being an administrator here: they lose the role or their
-  access, or, where only 熊宝 accounts can sign in, theirs is disabled. That holds for an answer they are
-  giving at that very moment too. It does not count again when that is undone. The person is then listed
-  to be answered again.
-- **Not the same person** keeps the directory off that account, and refuses that person's company
-  sign-in to it. Two people have had its address then, so no new sign-in joins the account by that
-  address any more, GitHub's and Google's included. Those already on it go on working. If theirs was
-  joined to it already, they were in, so it is taken off with whatever was set up on the account from
-  that moment on: other sign-ins (unless the account has no older one: then those stay, and the page
-  says to go through them with the owner), the 熊宝 account, paired computers, chat accounts and other
-  places Bots answer in, and linked outside accounts, which have to be connected again. Codes nobody has
-  used yet are void, phones registered since get no more notifications until those are switched on
-  again, and everybody signed in to the account is signed out (signing in works again a few seconds
-  later). Nobody can tell which of these were the owner's own, so the owner signs in as before and sets
-  theirs up again, except for the other sign-ins; what was there before stays. The trail lists what was
-  disconnected. What was made in the account meanwhile (Bots, routines, app connections, files) is left
-  for the owner to look through. Without such a sign-in on the account nothing is taken off, a 熊宝
-  account included. That is also so when the account has a company sign-in with another id than the
-  directory sent, which then goes on opening it. The page says so. If that one is theirs, correct the
-  `externalId` mapping, and answer once the directory has sent them again.
-
-  All of that goes on holding for that account when the directory moves the person to another address. Give
-  them another address in the directory; they get an account of their own. Nobody can say this of their own
-  account: another administrator has to. Where only 熊宝 accounts can sign in, an owner who lost theirs this
-  way has no way in to bind it again: [phone-tasks.md](phone-tasks.md) says under "只留熊宝账号登录" how to
-  go back to the usual sign-ins for that.
-
-An answer can be taken back until the directory has acted on it, and has to be before another one is
-given. Somebody nobody has answered for drops off the list when the directory has not sent them for 30
-days, and is back when it does. Somebody the directory sends without a usable `externalId` cannot be listed:
-the audit trail says so, and the mapping has to be corrected first.
-
-The same goes for an entry the directory already has. Okta looks for one with the same user name before
-it adds somebody, and never deletes one, so somebody new can be given the entry, and with it the
-account, of whoever had the address before. So a person who is out keeps the id they had there when they
-left. When the directory says that somebody with another id is active in their place, that is answered
-with 409 and listed for an administrator, unless the account's own company sign-in shows the new id.
-With no usable id it is answered with 409 too, and as above cannot be listed. It makes no difference who
-took their access away, whether that was while an older version of xiongbao was running, or whether the
-deny list was restored from a backup. If an older version let such a change through, the person is
-stopped again and listed when this version starts. An administrator can let them back in from the People
-page, but that does not say whose entry it is: the company sign-in stays shut to them until somebody has
-been confirmed. The directory believes that it is done with them, so once they are confirmed it has to be
-made to send them again (Okta: force a sync; Entra: provision on demand). For somebody else, change the
-user name as well as the address there. The entry of somebody who has access can be given another id,
-which is what correcting the `externalId` mapping does.
-
-Confirming who somebody is lifts no ban. Somebody an administrator removed stays out until an
-administrator lets them in again. Somebody the directory itself had stopped comes back only when the
-directory takes the account over and says they are active. When the directory sends somebody as a new
-entry and still has the account under an older one, they cannot be confirmed until the older entry is
-deleted there. Each answer is on the audit trail with the administrator's name, how they checked and
-their note, as `person.directory_confirmed`, `person.directory_declined` or `person.directory_reopened`,
-and `person.provisioned` names who confirmed it.
-
-A company sign-in that uses an address the directory manages without proving to be that person is refused
-with `directory_person_not_matched`, and one for somebody deactivated or deleted there with
-`directory_person_inactive`. Each is on the audit trail as `session.refused`, with what did not match. With
-GitHub or Google the first usually reads `account_not_linked`, and is not on the trail. With SCIM on, a
-registered OIDC provider also has to return an ID token.
-
-**The address somebody had before** opens no new account, whether that person is still here or not.
-Google or GitHub may go on vouching for an old address as theirs, and an account opened with it would
-have nothing to do with the one the company has stopped. The sign-in is refused with
-`address_not_accepted`, which says to ask an admin and not whose the address was, and is on the audit
-trail as `session.refused`.
-
-- The company can give the address to somebody new. The directory creates them, and they get an account of
-  their own with nothing of the other person's. Until it has, their sign-in is refused, the company's own
-  included.
-- A sign-in that is not the company's own (Okta, Microsoft with a single tenant, or a registered provider)
-  is not joined to an account whose address was another person's, and is refused with `account_not_linked`.
-- An address in `INITIAL_ADMIN_EMAILS` makes nobody an administrator but the first person to have it, and
-  only while they have it. Somebody given it later starts as a `user`: make them an administrator on the
-  People page, or with `scripts/grant-admin.ts` when there is nobody left to do it. The way past required
-  single sign-on still goes by the address alone, so take it off the list as well.
-- Somebody who gets their own old address back has everything they had. Only when it was another
-  person's in between is a new Google or GitHub sign-in not joined to their account.
-- To open an address again without the directory, delete its rows as the owner of the database:
-  `DELETE FROM former_addresses WHERE email = 'ana@example.com';`, in lower case. Make sure first that
-  nobody else can still sign in anywhere with that address.
-
-Old addresses are in the table `former_addresses`, kept by a trigger from migration `0020` on. For a
-change made before that, the migration takes what the audit trail shows: an address somebody signed in
-with, or was created, removed or changed under. A change that left nothing there, or that is older than
-`AUDIT_RETENTION_DAYS`, is not known, and that old address still opens an account.
-
-An account opened with an old address before the upgrade goes on working, administrator or not, because it
-may be a newcomer's. After upgrading, look at who has an address that was another person's, as the owner
-of the database, and remove whoever should not be there on the People page:
-
-```sql
-SELECT u.id, u.email, u.created_at, EXISTS (
-    SELECT 1 FROM user_roles r WHERE r.user_id = u.id AND r.role = 'admin') AS admin
-  FROM users u JOIN former_addresses f ON f.email = lower(btrim(u.email)) AND f.user_id <> u.id;
-```
-
-An old address is kept as long as the account it belonged to, also when that account is removed or closed
-by its own person, and goes when the row in `users` is deleted. Count it when somebody asks for their data
-to be erased. Overwriting the address in `users` instead records the overwritten one here: delete that
-row too.
+SCIM wrote, never one an administrator wrote.
 
 ## One Bot handing work to another
 
@@ -1614,8 +1391,7 @@ Set `XIONGBAO_ONE_COMPUTER_EACH=false` when using `start.sh` to run everybody's 
 
 ## Tenant package
 
-The tenant package contains five required YAML files, and some optional parts. `legal/` has its own
-page: [法律材料](legal-materials.md).
+The tenant package contains five required YAML files, and two optional:
 
 ```text
 examples/fintech/
@@ -1625,7 +1401,6 @@ examples/fintech/
 ├── model.yaml
 ├── knowledge.yaml
 ├── skills.yaml      (optional)
-├── legal/           (optional: privacy policy, terms, and who operates the service)
 ├── agents/          (optional, one coworker per file)
 └── catalog/         (not loaded: coworkers to copy into agents/)
     └── expense-review.yaml

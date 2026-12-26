@@ -36,21 +36,15 @@ type Rowish = Record<string, unknown>;
 
 type AdapterMethod = (data: never) => Promise<unknown>;
 
-/** Runs work with the adapter to use inside the transaction, which is not the one it was asked of. */
-type Transaction = (
-  work: (inside: AdapterLike) => Promise<unknown>,
-) => Promise<unknown>;
-
 type AdapterLike = {
   create: AdapterMethod;
   update: AdapterMethod;
   updateMany?: AdapterMethod;
   findOne: AdapterMethod;
   findMany: AdapterMethod;
-  transaction?: (work: never) => Promise<unknown>;
 };
 
-/** These methods, seen as this file needs to see them rather than as Better Auth declares them. */
+/** The four methods, seen as this file needs to see them rather than as Better Auth declares them. */
 type RowishAdapter = Record<
   "create" | "update" | "updateMany" | "findOne" | "findMany",
   ((data: Rowish) => Promise<unknown>) | undefined
@@ -120,13 +114,9 @@ function isSsoModel(data: Rowish): boolean {
  * once with its own resolved options. Wrapping the factory means the wrapper is in place for every
  * adapter Better Auth ever builds, including the one a plugin asks for.
  *
- * The returned adapter is the same adapter with these methods replaced, and anything else Better Auth
- * or a plugin reaches for is passed straight through, so this cannot quietly disable a capability by
- * not knowing about it.
- *
- * `transaction` is one of them because it hands its work another adapter. The SSO plugin reads the
- * provider again in there before it signs anybody in, and refuses when it is not the one it started
- * with: unwrapped, it read ciphertext, and nobody could sign in through a registered provider.
+ * The returned adapter is the same adapter with four methods replaced. Anything Better Auth or a
+ * plugin reaches for that is not one of those four is passed straight through, including
+ * `transaction`, so this cannot quietly disable a capability by not knowing about it.
  */
 export function encryptSsoConfig<Options, Adapter extends AdapterLike>(
   createAdapter: (options: Options) => Adapter,
@@ -189,13 +179,6 @@ function wrapAdapter<T extends AdapterLike>(
         update: await encryptFields(encryptionKey, data.update as Rowish),
       });
     };
-  }
-
-  if (adapter.transaction) {
-    const open = adapter.transaction.bind(adapter) as Transaction;
-    const transaction: Transaction = (work) =>
-      open((inside) => work(wrapAdapter(inside, encryptionKey)));
-    Object.assign(wrapped, { transaction });
   }
 
   return wrapped as unknown as T;

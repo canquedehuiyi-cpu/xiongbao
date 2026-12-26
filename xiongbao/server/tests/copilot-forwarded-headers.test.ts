@@ -13,11 +13,6 @@ import { mountCopilotRuntime, registeredAgentFromRow } from "../src/copilot";
 import { encryptSecret } from "../src/credentials";
 import { createDatabase } from "../src/db/client";
 import { threadRuns, threads } from "../src/db/schema";
-import {
-  CONSENT_DUE_CODE,
-  CONSENT_DUE_MESSAGE,
-  configureConsentGate,
-} from "../src/legal/gate";
 import { runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -327,51 +322,6 @@ test("a suggestion sends a harness its own key and none of the request's headers
     await own.text();
     expect(seen.filter((request) => request.bot === "own")).toEqual([]);
   } finally {
-    if (managedAgentToken === undefined) delete process.env.MANAGED_AGENT_TOKEN;
-    else process.env.MANAGED_AGENT_TOKEN = managedAgentToken;
-  }
-});
-
-test("a suggestion runs no model for somebody who has not agreed to the terms in force", async () => {
-  const managedAgentToken = process.env.MANAGED_AGENT_TOKEN;
-  process.env.MANAGED_AGENT_TOKEN = "deployment-token";
-  let agreed = false;
-  configureConsentGate({
-    version: "suggest",
-    contentDigest: "",
-    due: async () => !agreed,
-  });
-  try {
-    const harness = await remoteBot("consenting", "x-api-key", "its-own-key");
-    harness.headers = {
-      ...harness.headers,
-      "x-xiongbao-agent-token": "deployment-token",
-    };
-    const runtime = mount([harness]);
-    const suggest = (runId: string) =>
-      runtime.handler.fetch(inbound("/agent/consenting/suggest", runId));
-    const asked = () => seen.filter((request) => request.bot === "consenting");
-
-    // The runtime drops empty segments, so this is a suggestion to it as well.
-    const slashed = await runtime.handler.fetch(
-      inbound("/agent/consenting/suggest/", "suggest-slash"),
-    );
-    expect(slashed.status).toBe(403);
-    const refused = await suggest("suggest-before");
-    expect(refused.status).toBe(403);
-    expect(await refused.json()).toEqual({
-      error: CONSENT_DUE_MESSAGE,
-      code: CONSENT_DUE_CODE,
-    });
-    expect(asked()).toEqual([]);
-
-    agreed = true;
-    const answered = await suggest("suggest-after");
-    expect(answered.status).toBe(200);
-    expect(await answered.text()).toContain("RUN_FINISHED");
-    expect(asked()).toHaveLength(1);
-  } finally {
-    configureConsentGate(undefined);
     if (managedAgentToken === undefined) delete process.env.MANAGED_AGENT_TOKEN;
     else process.env.MANAGED_AGENT_TOKEN = managedAgentToken;
   }

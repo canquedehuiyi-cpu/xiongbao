@@ -27,7 +27,7 @@ export type RegisteredDevice = {
    * reference and the name the owner gave it on the machine. Never a path. Empty, or absent from an
    * older server, when it offers none.
    */
-  roots?: { ref: string; name: string; mode?: "read" | "write" }[];
+  roots?: { ref: string; name: string }[];
   /**
    * The local MCP apps the machine offers (the device MCP bridge): an opaque reference and the name the
    * owner gave each on the machine. Never a command, url or key. Absent from an older server.
@@ -43,13 +43,6 @@ export type RegisteredDevice = {
    * an older server.
    */
   pairedByUserId?: string | null;
-  /**
-   * The one employees use, whether it is on or not. False on every one while the person has not said
-   * which. Absent where each task has its own (device mode) and from an older server.
-   */
-  inUse?: boolean;
-  /** When it was last paired: pairing the same machine again moves it. Absent from an older server. */
-  pairedAt?: string;
 };
 
 export const deviceKeys = {

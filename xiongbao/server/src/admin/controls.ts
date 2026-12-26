@@ -46,13 +46,11 @@ import {
 import type { ComputerProvider } from "../computer/provider";
 import type { Database } from "../db/client";
 import { agentProfiles, agents, mcpServers } from "../db/schema";
-import { consentDue } from "../legal/gate";
 import { boundModelName } from "../models/runtime-resolver";
 import { alwaysOnHere } from "../plugins/personal-defaults";
 import type { ProactiveAdmin } from "../proactive/contracts";
 import { createOtelEventExporter, type EventExporter } from "../telemetry/otel";
 import { scrubCommand } from "../telemetry/scrub";
-import { isAccessRevoked } from "../tenant/access";
 import { isPersonTenant, runAsTenant } from "../tenant/context";
 import type { WebBotAuth } from "../web-bot-auth";
 import { lastUsedByComputer, runningComputers } from "../work/culler";
@@ -129,13 +127,11 @@ export type EnterpriseDeps = {
   ) => Promise<string | { name: string } | undefined>;
   /** Offboarding: ends sessions and deny-lists, and retires what a person granted. */
   people?: {
-    revoke: (userId: string, by: string) => Promise<unknown>;
+    revoke: (userId: string, by: string) => Promise<void>;
     retireOwned: (userId: string, by: string) => Promise<void>;
-    restore: (userId: string) => Promise<unknown>;
+    restore: (userId: string) => Promise<void>;
   };
   initialAdminEmails?: readonly string[];
-  /** Only 熊宝 accounts may sign in (`XIONGBAO_ACCOUNT_ONLY`), so SSO cannot be required as well. */
-  accountOnly?: boolean;
   env?: Record<string, string | undefined>;
   /** Optional typed clock seam; production keeps the native interval implementation. */
   clock?: {
@@ -185,15 +181,6 @@ let initializing: Promise<EnterpriseControls> | undefined;
 /** The running controls, or undefined in a test or a script that never installed them. */
 export function enterpriseControls(): EnterpriseControls | undefined {
   return installed;
-}
-
-const awaited: ((controls: EnterpriseControls) => void)[] = [];
-
-/** The controls once they are installed, for what is found while the server is still starting. */
-export function installedControls(): Promise<EnterpriseControls> {
-  return installed
-    ? Promise.resolve(installed)
-    : new Promise((resolve) => awaited.push(resolve));
 }
 
 function refusal(matched: string, reason: string): PolicyDecision {
@@ -1002,7 +989,6 @@ async function initializeEnterpriseControls(
       stop,
     };
     installed = controls;
-    for (const tell of awaited.splice(0)) tell(controls);
     return controls;
   } catch {
     try {
@@ -1601,16 +1587,8 @@ export const proactiveAdmin: ProactiveAdmin = {
   async proactiveAllowed(ownerUserId) {
     const controls = installed;
     if (!controls) return DEFAULT_CAPABILITIES.proactive;
-    // A person whose access is gone has nobody to check in with. Asked here so that check-ins, pings and
-    // heartbeats all stop before they claim a card, not only when their turn is refused. The same while
-    // they have not agreed to the published terms.
-    return isAccessRevoked(controls.deps.database, ownerUserId)
-      .then(
-        async (revoked) =>
-          !revoked &&
-          !(await consentDue(ownerUserId)) &&
-          controls.capabilityFor(ownerUserId, "proactive"),
-      )
+    return controls
+      .capabilityFor(ownerUserId, "proactive")
       .catch((error: unknown) => {
         console.warn(
           JSON.stringify({

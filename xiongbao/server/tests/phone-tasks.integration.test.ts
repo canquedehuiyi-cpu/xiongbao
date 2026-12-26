@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
-import { and, eq, like, sql } from "drizzle-orm";
+import { and, eq, like } from "drizzle-orm";
 import { z } from "zod";
 import { createAuditStore } from "../src/audit";
 import { createAuth } from "../src/auth";
@@ -124,7 +124,6 @@ const config = {
     baseUrl: APP,
     secret: "x".repeat(40),
     trustedOrigins: [APP],
-    signUp: "open",
     initialAdminEmails: ["boss@acme.test"],
     allowedEmailDomains: ["acme.test"],
   },
@@ -249,21 +248,6 @@ const task = (request = "查一下明天北京的天气", kind = "research") => 
   kind,
   request,
 });
-/** 整个人停用时没做完的任务，记成这样。 */
-const VOIDED = { status: "failed", errorCode: "account_disabled" };
-/** 建好一件，不排队，谁也没开工。 */
-const unstarted = async (userId: string) =>
-  (
-    await store.create(userId, {
-      requestId: randomUUID(),
-      kind: "research",
-      request: "还没开工的",
-    })
-  ).task.id;
-const used = async (userId: string) => {
-  const { today, month } = await store.usage(userId);
-  return { today: today.used, month: month.used };
-};
 const linkOf = async (accountId: string) =>
   asPlatform(async () => {
     const [link] = await database
@@ -541,10 +525,7 @@ test("停用时没取消成的手机任务，跑着也会自己发现，取消�
   const userId = await userOf(id);
   await suspendTenant(database, userId, { id: "admin" });
   await Promise.race([aborted.promise, Bun.sleep(2_000)]);
-  expect(await store.get(userId, taskId)).toMatchObject({
-    status: "failed",
-    errorCode: "account_disabled",
-  });
+  expect((await store.get(userId, taskId))?.status).toBe("cancelled");
   await runner.idle();
   await restoreTenant(database, userId);
 });
@@ -571,10 +552,7 @@ test.each([
     await suspendTenant(database, userId, { id: "admin" });
     stopped.resolve();
     await runner.idle();
-    expect(await store.get(userId, taskId)).toMatchObject({
-      status: "failed",
-      errorCode: "account_disabled",
-    });
+    expect((await store.get(userId, taskId))?.status).toBe("cancelled");
     await restoreTenant(database, userId);
   },
 );
@@ -602,7 +580,7 @@ test("账号停用后几分钟内退出登录、停掉任务，重新启用后�
   expect(await whoIs(cookie)).toBeNull();
   await runner.idle();
   expect(aborted).toBe(true);
-  expect(await store.get(await userOf(id), taskId)).toMatchObject(VOIDED);
+  expect((await store.get(await userOf(id), taskId))?.status).toBe("cancelled");
   expect((await enter(ticketFor(id))).headers.get("location")).toBe(
     `${APP}/sign?account=disabled`,
   );
@@ -654,7 +632,7 @@ test("账号注销：收到通知马上退出登录、停掉任务，内容留�
   expect(await answer.json()).toEqual({ status: "closed" });
   expect(await whoIs(cookie)).toBeNull();
   await runner.idle();
-  expect(await store.get(userId, open)).toMatchObject(VOIDED);
+  expect((await store.get(userId, open))?.status).toBe("cancelled");
   expect((await enter(ticketFor(id))).headers.get("location")).toBe(
     `${APP}/sign?account=disabled`,
   );
@@ -735,7 +713,7 @@ test("停用时有任务在跑、有任务排着、有定时任务，几个通�
   expect(aborted).toBe(1);
   expect(turns.length).toBe(before + 1);
   for (const taskId of [open, waiting.id])
-    expect(await store.get(userId, taskId)).toMatchObject(VOIDED);
+    expect((await store.get(userId, taskId))?.status).toBe("cancelled");
   expect(await scheduled()).toBe(false);
 
   expect(await (await notify(id)).json()).toEqual({ status: "closed" });
@@ -747,164 +725,6 @@ test("停用时有任务在跑、有任务排着、有定时任务，几个通�
     expect(await (await notify(id)).json()).toEqual({ status: "active" });
   expect(await isAccessRevoked(database, userId)).toBe(false);
   expect(await scheduled()).toBe(false);
-});
-
-test("停用时还没开工的手机任务不算次数，写明原因，恢复后当天就能重新派；开了工的照算，只退一次", async () => {
-  const id = newAccount();
-  await enter(ticketFor(id));
-  const userId = await userOf(id);
-  const call = await clientFor(id);
-  await call("createTask", task());
-  await runner.idle();
-  turn = ({ signal }) =>
-    new Promise((_, reject) =>
-      signal?.addEventListener("abort", () => reject(new Error("aborted"))),
-    );
-  const before = turns.length;
-  const { taskId: open } = await call("createTask", task());
-  while (turns.length === before) await Bun.sleep(5);
-  const waiting = await unstarted(userId);
-  expect(await used(userId)).toEqual({ today: 3, month: 3 });
-
-  Object.assign(aigc.accounts.get(id) ?? {}, { disabled: true });
-  await Promise.all([notify(id), notify(id)]);
-  await runner.idle();
-  expect(await used(userId)).toEqual({ today: 2, month: 2 });
-  Object.assign(aigc.accounts.get(id) ?? {}, { disabled: false });
-  expect(await (await notify(id)).json()).toEqual({ status: "active" });
-  expect(await used(userId)).toEqual({ today: 2, month: 2 });
-  for (const taskId of [open, waiting])
-    expect((await call("getTask", { taskId })).error).toEqual({
-      code: "account_disabled",
-      message: "账号停用过，这件任务已经作废。需要的话，请重新派一次。",
-    });
-
-  // 一天三次：重新派的这件正好补上作废的那件，再多就没有了。
-  turn = async () => ({ replyText: "好了" });
-  expect((await call("createTask", task())).taskId).toBeString();
-  await runner.idle();
-  expect((await call("createTask", task())).error.code).toBe("daily_limit");
-});
-
-test("停用期间才领到的手机任务：不开工，不算次数，写明原因，恢复时不再退一次", async () => {
-  const id = newAccount();
-  await enter(ticketFor(id));
-  const userId = await userOf(id);
-  const kept = await unstarted(userId);
-  await runner.kick(userId, kept);
-  await runner.idle();
-  const waiting = await unstarted(userId);
-  expect(await used(userId)).toEqual({ today: 2, month: 2 });
-  turns.length = 0;
-
-  await suspendTenant(database, userId, { id: "admin" });
-  await runner.kick(userId, waiting);
-  await runner.idle();
-  await restoreTenant(database, userId);
-  expect(turns).toHaveLength(0);
-  expect(await store.get(userId, waiting)).toMatchObject(VOIDED);
-  expect((await store.get(userId, kept))?.status).toBe("succeeded");
-  expect(await used(userId)).toEqual({ today: 1, month: 1 });
-});
-
-test("停用收任务的那一刻正好又派来一件：照样按作废收，次数退回，不当成取消", async () => {
-  const id = newAccount();
-  await enter(ticketFor(id));
-  const userId = await userOf(id);
-  await unstarted(userId);
-  await suspendTenant(database, userId, { id: "admin" });
-  let cancelling: Promise<unknown> = Promise.resolve();
-  const late = await runAsTenant(userId, () =>
-    database.transaction(async (transaction) => {
-      const inside = transaction as unknown as typeof database;
-      const { task: made } = await createPhoneTaskStore({
-        database: inside,
-        quota: createQuotaService(inside),
-        config: limits,
-        now,
-      }).create(userId, {
-        requestId: randomUUID(),
-        kind: "research",
-        request: "停用时正在派的",
-      });
-      // 收任务的退先前那件的次数，正等着这一件记完次数。
-      cancelling = runner.cancel(userId);
-      while (
-        !(
-          await transaction.execute(
-            sql`select 1 from pg_stat_activity where pg_backend_pid() = any(pg_blocking_pids(pid))`,
-          )
-        ).length
-      )
-        await Bun.sleep(5);
-      return made.id;
-    }),
-  );
-  await cancelling;
-  await restoreTenant(database, userId);
-  expect(await store.get(userId, late)).toMatchObject(VOIDED);
-  expect(await used(userId)).toEqual({ today: 0, month: 0 });
-});
-
-test("管理员停用时对话自己先停下的，记成停用停下的，不是没做成", async () => {
-  const id = newAccount();
-  await enter(ticketFor(id));
-  const userId = await userOf(id);
-  const running = await unstarted(userId);
-  turn = async () => {
-    await suspendTenant(database, userId, { id: "admin" });
-    throw new Error("The Bot is paused.");
-  };
-  await runner.kick(userId, running);
-  await runner.idle();
-  turn = async () => ({ replyText: "好了" });
-  await restoreTenant(database, userId);
-  expect(await store.get(userId, running)).toMatchObject(VOIDED);
-  // 开过工的照算。
-  expect(await used(userId)).toEqual({ today: 1, month: 1 });
-});
-
-test("恢复时才作废的手机任务，当天的次数也不占", async () => {
-  const id = newAccount();
-  await enter(ticketFor(id));
-  const userId = await userOf(id);
-  await unstarted(userId);
-  await suspendTenant(database, userId, { id: "admin" });
-  await restoreTenant(database, userId);
-  expect(await used(userId)).toEqual({ today: 0, month: 0 });
-});
-
-test("只断开了熊宝登录、人还在的老用户：手机任务照常算取消，次数不退", async () => {
-  const userId = randomUUID();
-  await asPlatform(() =>
-    database
-      .insert(users)
-      .values({ id: userId, email: `${userId}@acme.test`, name: "老用户" }),
-  );
-  try {
-    await runAsTenant(userId, () =>
-      database.insert(xiongbaoAccountLinks).values({
-        userId,
-        accountId: randomUUID(),
-        userName: "老用户",
-      }),
-    );
-    const waiting = await unstarted(userId);
-    await runAsTenant(userId, () =>
-      database
-        .update(xiongbaoAccountLinks)
-        .set({ disabled: true })
-        .where(eq(xiongbaoAccountLinks.userId, userId)),
-    );
-    await runner.cancel(userId);
-    expect(await store.get(userId, waiting)).toMatchObject({
-      status: "cancelled",
-      errorCode: null,
-    });
-    expect(await used(userId)).toEqual({ today: 1, month: 1 });
-  } finally {
-    await asPlatform(() => database.delete(users).where(eq(users.id, userId)));
-  }
 });
 
 test("没登录、但手上还有定时任务的人，停用的通知丢了也几分钟内停", async () => {
@@ -1260,6 +1080,17 @@ test("失败说得出原因", async () => {
   expect(failed.error).toEqual({
     code: "failed",
     message: "没有做成，请稍后再试。",
+  });
+});
+
+test("说到一半就停下的一轮，不把写了一半的内容当成结果交给手机", async () => {
+  const call = await clientFor(newAccount());
+  turn = async () => ({ replyText: "先列个提纲", stopped: true });
+  const { taskId } = await call("createTask", task());
+  await runner.idle();
+  expect(await call("getTask", { taskId })).toMatchObject({
+    status: "failed",
+    error: { code: "no_answer" },
   });
 });
 

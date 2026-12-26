@@ -72,10 +72,8 @@ import {
   DEVICE_HUMAN_HAS_CONTROL,
   type DeviceTakeovers,
 } from "../devices/takeover";
-import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import type { PinnedProject, ProjectRoot } from "../projects/context";
 import { pinnedProjectFor } from "../projects/pin";
-import { tenantFrame } from "../tenant/context";
 import { withUntrustedNotice } from "../untrusted-content";
 // --- end app discovery ---
 import {
@@ -1105,13 +1103,6 @@ export function createComputerGateway(
      */
     const device = await options.resolveDevice?.(seat.botId);
     if (device) return runnerAddress(device);
-    /*
-     * Locating a hosted computer creates it, or wakes one that was put away, and that is paid for. Asked
-     * here because a screen opened to watch, a file read and a preview all get to a computer without a
-     * request the consent guard would refuse (`legal/gate.ts`).
-     */
-    if (await consentDue(tenantFrame() ?? ""))
-      throw new ComputerUnavailableError(CONSENT_DUE_MESSAGE);
     const address = await locateOnComputer(seat);
     await flushTurnMarks(seat, address);
     return address;
@@ -1567,8 +1558,6 @@ export function createComputerGateway(
       // --- end app discovery ---
     },
     /**
-     * `address`: where this action goes. Given whenever the machine or the run was settled above, and
-     * then the only place it may be sent to; absent, the action locates its computer itself.
      * `approved`: the person was asked about this very action and agreed (a desktop write's session).
      * `deviceReasons`: what the approved request's own card named of the device's reasons (round 4).
      * `decidedAt`: when they agreed, where the request says so.
@@ -1581,28 +1570,6 @@ export function createComputerGateway(
     ) => Promise<T>,
   ): Promise<T> {
     const { ref, filePath, snapshotId } = subject;
-    /*
-     * WHICH OF THE TENANT'S MACHINES THIS IS CARRIED OUT ON, ASKED ONCE: for the approval, the rows and
-     * the send. Asked again after the approval, the picker can name another one (another task started,
-     * the first machine was removed), and what the person allowed on one computer would run on the
-     * other. A resolver that fails is not "this deployment's container": in device mode the action can
-     * only go to a machine, so the gate is told it is one (SEC1 D5, fail closed), and the attempt
-     * fails with the resolver's own reason rather than going to a machine found since.
-     */
-    let unresolved: { failure: unknown } | undefined;
-    const target =
-      subject.device ??
-      (options.resolveDevice
-        ? await options.resolveDevice(seat.botId).catch((failure: unknown) => {
-            unresolved = { failure };
-            return "unknown" as const;
-          })
-        : null);
-    /** Device mode: the address every send of this action uses. */
-    const onDevice =
-      options.resolveDevice && target && target !== "unknown"
-        ? runnerAddress(target)
-        : undefined;
     // Loaded from the store, not this process's memory: the snapshot these refs belong to was very
     // likely taken by another replica, and resolving against a local map would find nothing there.
     const stored = await snapshots.load(seatText(seat));
@@ -1623,9 +1590,8 @@ export function createComputerGateway(
      * the policy has even seen it. The address that comes back is the one the attempt then uses, so
      * on the supervisor this costs no extra call for the actions that do need it.
      */
-    const located =
-      ref && !onDevice && !unresolved ? await locateForAction(seat) : undefined;
-    const address = onDevice ?? located?.address;
+    const located = ref ? await locateForAction(seat) : undefined;
+    const address = located?.address;
     const { session } = ref ? await sessionOf(seat) : { session: undefined };
     const element = resolve(stored, ref, snapshotId, session);
     // For a navigation the relevant page is the one being opened, not the one already loaded. Using
@@ -1709,6 +1675,18 @@ export function createComputerGateway(
     };
 
     const decision = evaluateComputerPolicy(options.policy(), context);
+    /*
+     * Which of the tenant's machines this is carried out on, asked once for both the row below and
+     * the approval gate. A resolver that fails is not "this deployment's container": in device mode
+     * the action can only go to a machine, so the gate is told it is one (SEC1 D5, fail closed).
+     */
+    const target =
+      subject.device ??
+      (options.resolveDevice
+        ? await options
+            .resolveDevice(seat.botId)
+            .catch(() => "unknown" as const)
+        : null);
     /** What every row about this action carries: its subject, and the policy's decision on it. */
     const subjectOf = {
       toolName,
@@ -1725,7 +1703,7 @@ export function createComputerGateway(
        * Which of the tenant's machines this was carried out on, when that is a machine and not one of
        * this deployment's containers (ticket 017).
        *
-       * The machine the dispatch uses, read leniently: a row that named a device the
+       * Asked of the same resolver the dispatch uses and read leniently: a row that named a device the
        * person could not see would be worse than one that omits it, and the refusal for an unreachable
        * machine is already in the outcome of the action itself.
        */
@@ -1870,7 +1848,7 @@ export function createComputerGateway(
        * it can be another one by the time a card is answered. Which one is then part of the action: an
        * approval given for one computer is not carried out on another. A standing answer (this
        * conversation, always) is about the tool and its app on the person's computers, as in device
-       * mode, where the computer is named beside the target (`machine` below), whatever the tool.
+       * mode, whose targets stay as they always were.
        */
       const onMachine =
         !options.resolveDevice &&
@@ -2045,10 +2023,6 @@ export function createComputerGateway(
             }
           : {}),
         // --- end app discovery ---
-        // Device mode: which computer, whatever the tool (`ApprovalCandidate.machine`).
-        ...(options.resolveDevice && target && target !== "unknown"
-          ? { machine: target.deviceId }
-          : {}),
         continuation,
         declined: auditRow({
           ...subjectOf,
@@ -2140,7 +2114,6 @@ export function createComputerGateway(
     const started = now();
     // --- end desktop control ---
     try {
-      if (unresolved) throw unresolved.failure;
       result = origin
         ? await computerActionOrigin.run(origin, () =>
             run(address, approved, deviceReasons, decidedAt),
@@ -3251,9 +3224,9 @@ export function createComputerGateway(
         seat,
         actor,
         { targetUrl: url, ...(signal ? { signal } : {}) },
-        async (address) =>
+        async () =>
           transport.navigate(
-            ...route(seat, address ?? (await locate(seat))),
+            ...route(seat, await locate(seat)),
             url,
             toolCallId ?? computerActionIdentity.getStore(),
             signal ? { signal } : undefined,
@@ -3404,15 +3377,7 @@ export function createComputerGateway(
         seat,
         actor,
         { ...(signal ? { signal } : {}) },
-        (address) =>
-          post<ActionResult>(
-            seat,
-            "/scroll",
-            input,
-            signal,
-            undefined,
-            address,
-          ),
+        () => post<ActionResult>(seat, "/scroll", input, signal),
       );
     },
 
@@ -3463,15 +3428,7 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path, ...(signal ? { signal } : {}) },
-        (address) =>
-          post<ReadFileResult>(
-            seat,
-            "/files/read",
-            input,
-            signal,
-            undefined,
-            address,
-          ),
+        () => post<ReadFileResult>(seat, "/files/read", input, signal),
       ).then((result) =>
         // A workspace file is whatever the Bot downloaded or was sent, so it is outside content.
         withUntrustedNotice(result, "workspace file", ["text"]),
@@ -3496,9 +3453,9 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path, ...(signal ? { signal } : {}) },
-        async (address) => {
+        async () => {
           const download = await transport.download(
-            ...route(seat, address ?? (await locate(seat))),
+            ...route(seat, await locate(seat)),
             `/files/download?path=${encodeURIComponent(input.path)}`,
             signal,
             DOWNLOAD_BACKSTOP_MS,
@@ -3619,8 +3576,8 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path, ...(signal ? { signal } : {}) },
-        async (decided) => {
-          const address = decided ?? (await locate(seat));
+        async () => {
+          const address = await locate(seat);
           const converted = await post<{
             path?: unknown;
             unavailable?: unknown;
@@ -3691,15 +3648,7 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path ?? ".", ...(signal ? { signal } : {}) },
-        (address) =>
-          post<ListFilesResult>(
-            seat,
-            "/files/list",
-            input,
-            signal,
-            undefined,
-            address,
-          ),
+        () => post<ListFilesResult>(seat, "/files/list", input, signal),
       );
     },
 
@@ -3955,14 +3904,13 @@ export function createComputerGateway(
         seat,
         actor,
         { command: input.command, ...(caller ? { signal: caller } : {}) },
-        (address) =>
+        () =>
           post<RunCommandResult>(
             seat,
             "/exec",
             input,
             caller,
             COMMAND_BACKSTOP_MS,
-            address,
           ),
       ).then((result) =>
         // What a command prints can be anything it fetched, so the output is marked.
@@ -3994,14 +3942,12 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path, ...(signal ? { signal } : {}) },
-        async (address) => {
+        async () => {
           const saved = await post<WriteFileResult>(
             seat,
             "/files/write",
             input,
             signal,
-            undefined,
-            address,
           );
           // 整份写入：写下的就是这段文字，它的摘要就是这一版（见 `WriteFileResult.sha256`）。
           return input.append === true
@@ -4046,15 +3992,7 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path, ...(signal ? { signal } : {}) },
-        (address) =>
-          post<EditFileResult>(
-            seat,
-            "/files/edit",
-            input,
-            signal,
-            undefined,
-            address,
-          ),
+        () => post<EditFileResult>(seat, "/files/edit", input, signal),
       );
     },
 
@@ -4086,15 +4024,7 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path ?? ".", ...(signal ? { signal } : {}) },
-        (address) =>
-          post<GrepResult>(
-            seat,
-            "/files/grep",
-            input,
-            signal,
-            undefined,
-            address,
-          ),
+        () => post<GrepResult>(seat, "/files/grep", input, signal),
       ).then((result) => markedSearch(result, "workspace file"));
     },
 
@@ -4123,15 +4053,7 @@ export function createComputerGateway(
         seat,
         actor,
         { filePath: input.path ?? ".", ...(signal ? { signal } : {}) },
-        (address) =>
-          post<GlobResult>(
-            seat,
-            "/files/glob",
-            input,
-            signal,
-            undefined,
-            address,
-          ),
+        () => post<GlobResult>(seat, "/files/glob", input, signal),
       );
     },
 

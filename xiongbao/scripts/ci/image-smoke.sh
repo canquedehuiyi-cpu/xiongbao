@@ -125,7 +125,7 @@ if [ "$healthy" = true ]; then
     -e EMBEDDED_POSTGRES=on -e EMBEDDED_COMPUTER=off -e DO_NOT_TRACK=1 \
     -e XIONGBAO_SINGLE_USER=false -e XIONGBAO_PUBLIC_URL=http://127.0.0.1:3772 \
     -e BETTER_AUTH_URL=http://127.0.0.1:3772 -e BETTER_AUTH_SECRET="$auth_secret" \
-    -e INITIAL_ADMIN_EMAILS=delivery-admin@example.test -e SIGNUP_MODE=open \
+    -e INITIAL_ADMIN_EMAILS=delivery-admin@example.test \
     -e KEY_ENCRYPTION_KEY="$key" "$image" >/dev/null
   if wait_health "$auth"; then
     check docker exec "$auth" sh -c 'sha256sum -c /var/lib/postgresql/.trackb-owner-hash >/dev/null && test "$(stat -c %a /var/lib/postgresql/pgpassword-app)" = 600'

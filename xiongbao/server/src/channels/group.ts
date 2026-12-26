@@ -20,22 +20,10 @@
  */
 import { createHash } from "node:crypto";
 import type { Message } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
-import {
-  and,
-  asc,
-  desc,
-  eq,
-  gt,
-  inArray,
-  isNull,
-  lte,
-  min,
-  not,
-  or,
-  sql,
-} from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, min, sql } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import { isFileVersion } from "../../../shared/file-version";
@@ -84,11 +72,6 @@ import {
 } from "../db/schema/group";
 import { TEAM_TENANT } from "../db/schema/tenant";
 import { workItems } from "../db/schema/work";
-import {
-  CONSENT_UNREAD_MESSAGE,
-  consentDue,
-  consentGiven,
-} from "../legal/gate";
 import { leadingSkillCommand } from "../plugins/picked-skill";
 import type { CheckPrivateShare } from "../proactive/private-share";
 import {
@@ -99,21 +82,22 @@ import { type Delivery, firstSentenceOf } from "../tasks/delivery";
 import { DELIVERY_EVENTS } from "../tasks/delivery-events";
 import type { TaskProjector } from "../tasks/projector";
 import {
-  asPlatform,
   currentTenant,
   runAsClaimedTenant,
   runAsTenant,
 } from "../tenant/context";
 import { currentSignIn, stoppedInQueue } from "../tenant/sign-in-frame";
-import { VOIDED_IN_GROUP } from "../tenant/voided";
 import {
   COMPACTION_DONE_EVENT,
   COMPACTION_FAILED_EVENT,
 } from "../threads/compaction";
-import { conversationBusy } from "../threads/one-at-a-time";
 import { roundHungByEntry } from "../threads/unattended-card";
 import type { WorkQueue } from "../work/queue";
-import { markIfCut, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
+import {
+  forEveryone,
+  markIfCut,
+  QUEUED_CUT_REASON,
+} from "../xiongbao-account/sign-in";
 import type { ChannelActivityEvent } from "./events";
 import {
   GROUP_PERSON_SPEAKER,
@@ -204,13 +188,6 @@ const PERSON_MESSAGE_ID = /^[^:>]+$/;
 const PERSON_MESSAGE_ID_REFUSED = "A message id cannot contain ':' or '>'.";
 
 /** Not a member, not a group, or gone. One answer for all three, so membership cannot be probed. */
-/** What a Bot's place says once its turn was cut off by a restart: what it did is unknown. */
-const TURN_CUT_OFF =
-  "This Bot's earlier turn stopped before its outcome was saved. It was not repeated.";
-/** An external employee works in its hirer's name, so it waits for the hirer's agreement and not the asker's. */
-const HIRER_CONSENT_DUE =
-  "雇用这位员工的人还没有同意《用户协议》和《隐私政策》，等对方同意以后再请它做。";
-
 export class GroupNotFoundError extends Error {
   constructor() {
     super("That group conversation was not found.");
@@ -249,12 +226,6 @@ export type GroupStore = {
     agentId: string,
     threadId: string | null,
   ): Promise<"run" | "done" | "unknown" | "taken">;
-  /**
-   * Close the places of Bots whose turn was cut off, where the message waits for its sender to agree to
-   * new terms. Claiming it again is what closes them otherwise, and until the sender agrees everybody
-   * else in the group would see those Bots as answering. The Bots that had not begun still answer then.
-   */
-  endCutOff(): Promise<void>;
   /**
    * The outcome of this turn's own Bot row. The shared row gets the status and the details every
    * member may read; a `waiting` row's text and other details are held for its sender alone
@@ -958,60 +929,6 @@ export function createGroupStore(
         return "taken";
       return row.status === "running" ? "unknown" : "done";
     },
-    async endCutOff() {
-      const agreed = consentGiven(workItems.tenantId);
-      if (!agreed) return;
-      await asPlatform(() =>
-        database.transaction(async (tx) => {
-          const held = await tx
-            .select({
-              key: workItems.key,
-              tenantId: workItems.tenantId,
-              payload: workItems.payload,
-            })
-            .from(workItems)
-            .where(
-              and(
-                eq(workItems.kind, GROUP_TURN_KIND),
-                isNull(workItems.finishedAt),
-                gt(workItems.attempts, 0),
-                or(
-                  isNull(workItems.leaseUntil),
-                  lte(workItems.leaseUntil, sql`now()`),
-                ),
-                sql`not ${agreed}`,
-              ),
-            )
-            // One being claimed right now, for a sender who has just agreed, is that worker's.
-            .for("update", { skipLocked: true });
-          for (const { key, tenantId, payload } of held) {
-            const turn = turnSchema.safeParse(payload);
-            if (!turn.success) continue;
-            const ended = await tx
-              .update(groupMessages)
-              .set({ text: TURN_CUT_OFF, status: "failed", details: {} })
-              .where(
-                and(
-                  inArray(
-                    groupMessages.id,
-                    turn.data.agentIds.map((agentId) => `${key}:${agentId}`),
-                  ),
-                  eq(groupMessages.ownerUserId, tenantId),
-                  eq(groupMessages.status, "running"),
-                ),
-              )
-              .returning({ id: groupMessages.id });
-            if (ended.length > 0)
-              await tx.delete(groupMessagePrivate).where(
-                inArray(
-                  groupMessagePrivate.messageId,
-                  ended.map(({ id }) => id),
-                ),
-              );
-          }
-        }),
-      );
-    },
     async finish(id, text, status, details = {}) {
       /*
        * The shared row gets the status and what every member may read. A reply that waits keeps
@@ -1020,23 +937,14 @@ export function createGroupStore(
        */
       const { shared, held } = splitDetails(details);
       const waiting = status === "waiting";
-      const voided = sql`(${groupMessages.status} = 'failed' and ${groupMessages.text} = ${VOIDED_IN_GROUP})`;
       await database.transaction(async (tx) => {
         const [row] = await tx
           .update(groupMessages)
           .set({ text: waiting ? "" : text, status, details: shared })
-          .where(and(eq(groupMessages.id, id), not(voided)))
+          .where(eq(groupMessages.id, id))
           .returning({ ownerUserId: groupMessages.ownerUserId });
-        if (!row) {
-          // Void meanwhile, and says so (`tenant/void-waiting.ts`): what the turn ended as is nobody's news.
-          const [said] = await tx
-            .select({ id: groupMessages.id })
-            .from(groupMessages)
-            .where(and(eq(groupMessages.id, id), voided));
-          if (said) return;
-          // Our own row, written by this turn: gone or refused means the group is no longer ours.
-          throw new GroupNotFoundError();
-        }
+        // Our own row, written by this turn: gone or refused means the group is no longer ours.
+        if (!row) throw new GroupNotFoundError();
         if (waiting)
           await holdBack(tx, {
             messageId: id,
@@ -2091,7 +1999,11 @@ export function createGroupConversations(deps: {
       return reason;
     }
     if (started === "unknown") {
-      await deps.store.finish(id, TURN_CUT_OFF, "failed");
+      await deps.store.finish(
+        id,
+        "This Bot's earlier turn stopped before its outcome was saved. It was not repeated.",
+        "failed",
+      );
       return;
     }
     if (!bots || !bot || !threadId) {
@@ -2104,20 +2016,8 @@ export function createGroupConversations(deps: {
     }
     // Before a card is touched: a round written on a followed card would count as the work going on.
     if (await stoppedInQueue(turn.ownerUserId)) {
-      await deps.store.finish(id, QUEUED_CUT_REASON, "failed");
+      await deps.store.finish(id, forEveryone(QUEUED_CUT_REASON), "failed");
       return;
-    }
-    // Before the card, which is its hirer's and counts against their month: nothing opens for somebody
-    // who has not agreed. Whoever asked may well have, so they are told whom it waits for.
-    if (bot.hiredBy) {
-      const refusal = await consentDue(bot.hiredBy).then(
-        (due) => (due ? HIRER_CONSENT_DUE : undefined),
-        () => CONSENT_UNREAD_MESSAGE,
-      );
-      if (refusal) {
-        await deps.store.finish(id, refusal, "failed");
-        return;
-      }
     }
     const names = new Map(
       bots.map((candidate) => [candidate.id, candidate.name]),
@@ -2355,6 +2255,8 @@ export function createGroupConversations(deps: {
         }),
       );
       await writing;
+      // Its person stopped it half-way: a failure on its row and card, and no Bot it named is started.
+      if (result.stopped) throw new Error(RUN_ENDED_EARLY);
       /*
        * A detached turn (an external employee's, `createAcpGroupTurn`) answers only this server's own
        * notice that it started: nothing of anyone's to hold back. Its real answer is gated when it is
@@ -2513,6 +2415,7 @@ export function createGroupConversations(deps: {
           ? QUEUED_CUT_REASON
           : (error instanceof Error ? error.message : String(error)) ||
             "这一轮没能完成。";
+        const shown = forEveryone(message);
         const failedDetails = {
           ...withMarks(ownMarks()),
           ...withPlan(ownPlan()),
@@ -2535,7 +2438,7 @@ export function createGroupConversations(deps: {
                 threadId,
                 rowId: id,
                 runId,
-                text: message,
+                text: shown,
                 hasFiles: true,
               }).catch(() => ({ status: "denied", message }) as const);
         if (gate.status === "pending") {
@@ -2551,7 +2454,7 @@ export function createGroupConversations(deps: {
         }
         await deps.store.finish(
           id,
-          gate.status === "denied" ? gate.message : message,
+          gate.status === "denied" ? gate.message : shown,
           "failed",
           {
             ...failedDetails,
@@ -2867,8 +2770,8 @@ export function createGroupConversations(deps: {
         onToolCall?: (call: { name: string; args: unknown }) => void;
         /** 恢复后这一轮的思考：接在等待前记下的后面。 */
         onReasoning?: (reasoning: { text: string; ms?: number }) => void;
-      }) => Promise<{ replyText: string }>,
-    ): Promise<{ replyText: string }> {
+      }) => Promise<{ replyText: string; stopped?: true }>,
+    ): Promise<{ replyText: string; stopped?: true }> {
       const row = await deps.store.waitingFor(approvalId);
       if (!row?.agentId) return run();
       const agentId = row.agentId;
@@ -2979,6 +2882,22 @@ export function createGroupConversations(deps: {
             : earlierThought,
         ),
       });
+      const endUnfinished = async (reason: string) => {
+        await deps.store.finish(
+          row.id,
+          forEveryone(reason),
+          "failed",
+          allMarks(),
+        );
+        await closeCard(
+          { ownerUserId: row.ownerUserId, channelId: row.channelId },
+          agentId,
+          runIdFor(row.id),
+          true,
+        );
+        // 行变成失败了：开着的群页面同样要重读，才看得到这一轮没做完。
+        await announceTranscript(row.channelId).catch(() => undefined);
+      };
       try {
         const outcome = await run({
           onToolCall: ({ name, args }) => {
@@ -2993,6 +2912,12 @@ export function createGroupConversations(deps: {
             if (mark) resumedMarks.push(mark);
           },
         });
+        // Stopped half-way by its person, as in `runBot`. Not thrown: whoever carries turns on would
+        // take it for one to try again.
+        if (outcome.stopped) {
+          await endUnfinished(RUN_ENDED_EARLY);
+          return { replyText: "", stopped: true };
+        }
         /*
          * The resumed reply is a reply like any other: with other people in the group, it waits on
          * the owner's permission before they read it, exactly as `runBot` holds one. Its words come
@@ -3076,8 +3001,6 @@ export function createGroupConversations(deps: {
           );
         return outcome;
       } catch (error) {
-        // Another turn has the Bot's conversation: nothing ran, and the row waits for the next try.
-        if (conversationBusy(error)) throw error;
         if (error instanceof HeadlessToolSuspension)
           await deps.store.finish(row.id, "", "waiting", {
             ...error.waiting,
@@ -3086,22 +3009,10 @@ export function createGroupConversations(deps: {
             ...allMarks(),
           });
         // Suspended again: the new ask parked the card, and it stays there until that is answered.
-        else {
-          await deps.store.finish(
-            row.id,
+        else
+          await endUnfinished(
             error instanceof Error ? error.message : String(error),
-            "failed",
-            allMarks(),
           );
-          await closeCard(
-            { ownerUserId: row.ownerUserId, channelId: row.channelId },
-            agentId,
-            runIdFor(row.id),
-            true,
-          );
-          // 行变成失败了：开着的群页面同样要重读，才看得到这一轮没做完。
-          await announceTranscript(row.channelId).catch(() => undefined);
-        }
         throw error;
       }
     },
@@ -3114,7 +3025,7 @@ export function createGroupConversations(deps: {
       const row = await deps.store.waitingFor(approvalId);
       if (!row?.agentId) return false;
       const { details } = row;
-      await deps.store.finish(row.id, reason, "failed", {
+      await deps.store.finish(row.id, forEveryone(reason), "failed", {
         ...withMarks(marksOf(details)),
         ...(details.privateShare
           ? {}
@@ -3171,6 +3082,7 @@ export function createGroupConversations(deps: {
       return runAsTenant(thread.ownerUserId, () =>
         announceHandoff({
           ...line,
+          text: forEveryone(line.text),
           actorId: thread.ownerUserId,
           via: "device_acp",
           fixed: id,
@@ -3400,13 +3312,8 @@ export function createGroupConversations(deps: {
         maxAttempts: 2,
         // A group answers one message after another; different groups may be answered at once.
         oneAtATimeBy: "channelId",
-        // Sent before the terms changed, and asked for once.
-        keepUntilAgreed: true,
       });
-      if (!item) {
-        await deps.store.endCutOff();
-        return false;
-      }
+      if (!item) return false;
       const turn = turnSchema.parse(item.payload);
       /*
        * THE TURN OWNER'S TENANT, which is the item's stamp rather than anything on this connection.

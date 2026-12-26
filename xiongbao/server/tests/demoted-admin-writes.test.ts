@@ -47,7 +47,6 @@ function person(id: string, role: "admin" | "user"): Person {
     providers: ["google"],
     lastSignedInAt: null,
     revoked: false,
-    closedBySelf: false,
     configuredAdmin: false,
   };
 }
@@ -81,14 +80,12 @@ function build() {
     },
     revoke: async (userId) => {
       touched.push(`revoke:${userId}`);
-      return true;
     },
     retireOwned: async (userId) => {
       touched.push(`retireOwned:${userId}`);
     },
     restore: async (userId) => {
       touched.push(`restore:${userId}`);
-      return { lifted: true, heldBy: null };
     },
     isRevoked: async () => false,
   };

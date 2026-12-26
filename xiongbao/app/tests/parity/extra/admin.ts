@@ -6,7 +6,6 @@ import type {
   ComputerFleet,
 } from "../../../src/lib/computers/queries";
 import type { CredentialStatus } from "../../../src/lib/credentials/queries";
-import type { DirectoryClaim } from "../../../src/lib/directory-claims/queries";
 import type {
   ActionRecord,
   EnterpriseOverview,
@@ -134,17 +133,6 @@ const TENANTS = [
     suspended: true,
     createdAt: "2026-10-21T09:12:00.000Z",
   },
-  {
-    id: "tenant-left",
-    email: "left@retail.example.com",
-    name: "已离职的同事",
-    plan: "团队版",
-    wakers: 1,
-    activeRoutines: 0,
-    suspended: true,
-    heldBy: "directory",
-    createdAt: "2026-06-02T03:00:00.000Z",
-  },
 ];
 
 const TENANT_USAGE = [
@@ -180,88 +168,6 @@ const TENANT_USAGE = [
 /* Admin console                                                                                    */
 /* ---------------------------------------------------------------------------------------------- */
 
-/** 目录认不出的人：一个等着核实（密码注册、邮箱没验证过），一个已经确认、等目录接管。 */
-const DIRECTORY_CLAIMS: DirectoryClaim[] = [
-  {
-    id: "claim-zhou",
-    version: "f3b1",
-    firstAskedAt: "2026-11-05T02:10:00.000Z",
-    lastAskedAt: "2026-11-07T01:10:00.000Z",
-    directory: {
-      externalId: "8d0c6a52-0f8e-4f0a-9a57-2f7d9f1f6c11",
-      email: "zhou.min@example.com",
-      userName: "zhou.min@example.com",
-      displayName: "周敏",
-      active: true,
-      details: {
-        title: "采购主管",
-        department: "采购部",
-        employeeNumber: "1042",
-      },
-    },
-    account: {
-      userId: "u-zhou",
-      email: "zhou.min@example.com",
-      name: "周敏",
-      createdAt: "2026-06-02T03:00:00.000Z",
-      lastSignedInAt: "2026-11-06T08:30:00.000Z",
-      emailVerified: false,
-      admin: false,
-      providers: ["credential"],
-      companySignIns: [],
-      olderSignIn: false,
-      revokedBy: null,
-      xiongbao: { name: "敏敏", since: "2026-11-03T02:00:00.000Z" },
-      formerIds: [],
-      stoppedUnnamed: false,
-    },
-    held: null,
-    inherits: false,
-    decision: null,
-  },
-  {
-    id: "claim-sun",
-    version: "a90c",
-    firstAskedAt: "2026-11-04T02:10:00.000Z",
-    lastAskedAt: "2026-11-06T09:00:00.000Z",
-    directory: {
-      externalId: "5b1f7d3e-6c55-4c8e-8a34-c0f3f0a4e2b7",
-      email: "sun.hao@example.com",
-      userName: "sun.hao@example.com",
-      displayName: "孙浩",
-      active: true,
-      details: { department: "仓储部", employeeNumber: "0877" },
-    },
-    account: {
-      userId: "u-sun",
-      email: "sun.hao@example.com",
-      name: "孙浩",
-      createdAt: "2026-03-12T03:00:00.000Z",
-      lastSignedInAt: "2026-08-20T08:30:00.000Z",
-      emailVerified: true,
-      admin: false,
-      providers: ["google"],
-      companySignIns: [],
-      olderSignIn: false,
-      revokedBy: "directory",
-      xiongbao: null,
-      formerIds: ["c7d2e0aa-19f4-4b43-9f7b-5a1c2f6b9d02"],
-      stoppedUnnamed: false,
-    },
-    held: null,
-    inherits: false,
-    decision: {
-      answer: "same",
-      by: { id: "u-wang", name: "王强" },
-      at: "2026-11-06T09:20:00.000Z",
-      basis: "hr_record",
-      note: "人事确认十月离职、十一月重新入职，工号没变。",
-      until: "2026-11-13T09:20:00.000Z",
-      lapsed: null,
-    },
-  },
-];
-
 const PEOPLE: Person[] = [
   {
     id: "user-demo",
@@ -272,7 +178,6 @@ const PEOPLE: Person[] = [
     providers: ["google"],
     lastSignedInAt: "2026-11-07T01:40:00.000Z",
     revoked: false,
-    closedBySelf: false,
     configuredAdmin: true,
   },
   {
@@ -284,7 +189,6 @@ const PEOPLE: Person[] = [
     providers: ["okta"],
     lastSignedInAt: "2026-11-06T09:15:00.000Z",
     revoked: false,
-    closedBySelf: false,
     configuredAdmin: false,
   },
   {
@@ -296,7 +200,6 @@ const PEOPLE: Person[] = [
     providers: ["okta", "google"],
     lastSignedInAt: "2026-11-05T12:02:00.000Z",
     revoked: false,
-    closedBySelf: false,
     configuredAdmin: false,
   },
   {
@@ -308,7 +211,6 @@ const PEOPLE: Person[] = [
     providers: ["entra"],
     lastSignedInAt: null,
     revoked: false,
-    closedBySelf: false,
     configuredAdmin: false,
   },
   {
@@ -320,20 +222,6 @@ const PEOPLE: Person[] = [
     providers: ["google"],
     lastSignedInAt: "2026-09-30T03:20:00.000Z",
     revoked: true,
-    closedBySelf: false,
-    configuredAdmin: false,
-  },
-  {
-    id: "user-xiongbao",
-    email: "xb-0f3c@account.xiongbao.invalid",
-    name: "熊宝用户",
-    image: null,
-    role: "user",
-    providers: [],
-    lastSignedInAt: "2026-10-12T05:00:00.000Z",
-    revoked: true,
-    closedBySelf: false,
-    heldBy: "account",
     configuredAdmin: false,
   },
 ];
@@ -895,11 +783,6 @@ export const EXTRA: FixtureRoute[] = [
       );
       return ok({ people, nextCursor: null } satisfies PeoplePage);
     },
-  ],
-  [
-    "GET",
-    /^\/api\/admin\/people\/directory-claims$/,
-    (c) => ok({ claims: list(c, DIRECTORY_CLAIMS), more: false }),
   ],
   [
     "GET",

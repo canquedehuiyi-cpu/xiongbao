@@ -11,34 +11,31 @@ import {
 } from "@copilotkit/runtime/v2";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { EMPTY, of } from "rxjs";
-import type { ContinuationIdentity } from "../src/approvals/continuation-protocol";
-import { createContinuationStore } from "../src/approvals/continuation-store";
+import { createDatabase, type Database } from "../src/db/client";
+import { createDisposableTestDatabase, DISPOSABLE_DROP_TIMEOUT_MS } from "./support/database";
 import {
-  type LocalTerminal,
+  approvalContinuations,
+  approvalContinuationSteps,
+  approvalRequests,
+} from "../src/db/schema/approvals";
+import { users } from "../src/db/schema/core";
+import { threadRunEvents, threadRuns, threads } from "../src/db/schema/threads";
+import { approvalAction } from "../src/approvals/types";
+import { createContinuationStore } from "../src/approvals/continuation-store";
+import type { ContinuationIdentity } from "../src/approvals/continuation-protocol";
+import {
   localInputDigest,
   localRunId,
   localRunPlan,
+  type LocalTerminal,
 } from "../src/approvals/continuation-target-local";
 import {
   createLocalTargetStore,
   type LocalReleaseAuthority,
 } from "../src/approvals/continuation-target-store";
-import { approvalAction } from "../src/approvals/types";
-import { createDatabase, type Database } from "../src/db/client";
-import {
-  approvalContinuationSteps,
-  approvalContinuations,
-  approvalRequests,
-} from "../src/db/schema/approvals";
-import { users } from "../src/db/schema/core";
-import { threadRunEvents, threadRuns, threads } from "../src/db/schema/threads";
 import { createLocalContinuationTurnTarget } from "../src/routines/run-turn";
-import { runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
-import {
-  createDisposableTestDatabase,
-  DISPOSABLE_DROP_TIMEOUT_MS,
-} from "./support/database";
+import { runAsTenant } from "../src/tenant/context";
 
 // REAL PG only. No default URL, DDL, auto-migration, service, model or provider.
 // Root supplies canonical schema/RLS and a non-owner, non-BYPASS fixture role.
@@ -62,9 +59,7 @@ const dbB = createDatabase(raw, { max: 1 });
  * lease it. The target store under test still runs as the app role on dbA/dbB.
  */
 if (!disposable.bypassUrl)
-  throw new Error(
-    "BLOCKED_NOT_DISPOSABLE: TEST_DATABASE_BYPASS_URL is required",
-  );
+  throw new Error("BLOCKED_NOT_DISPOSABLE: TEST_DATABASE_BYPASS_URL is required");
 const dbLedger = createDatabase(disposable.bypassUrl, { max: 1 });
 const owner = `target-owner-${crypto.randomUUID()}`;
 const tenant = owner;

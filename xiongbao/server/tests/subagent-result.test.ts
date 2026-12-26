@@ -14,7 +14,12 @@ import { OUTPUT_INLINE_BYTES, type OutputSink } from "../src/tool-output";
  */
 
 /** 一个真的内置员工当子代理跑：模型是 aimock，回 `reply` 就结束。 */
-async function fixture(options: { reply: string; sink?: OutputSink }) {
+async function fixture(options: {
+  reply: string;
+  sink?: OutputSink;
+  /** 没说完就被本人停下了。 */
+  stopped?: true;
+}) {
   const llm = new LLMock({ host: "127.0.0.1", port: 0 });
   llm.on({ predicate: () => true }, () => ({ content: options.reply }));
   const originalBase = process.env.OPENAI_BASE_URL;
@@ -51,6 +56,7 @@ async function fixture(options: { reply: string; sink?: OutputSink }) {
         ɵcleanupThreadLock: async () => undefined,
       },
       runner,
+      answered: async () => ({ attachments: [], stopped: options.stopped }),
     },
     buildAgentFor: async ({ ownerUserId, agentId, initiator }) =>
       resolver.resolveAgentForActor(
@@ -128,6 +134,14 @@ describe("子代理答复的长度上限", () => {
     );
     expect(result.steps).toBe(0);
     expect(f.sinkFor).toEqual(["bot"]);
+  });
+
+  test("说到一半被本人停下：不当成答复交回去，说没做完", async () => {
+    await using f = await fixture({ reply: "我先看看", stopped: true });
+    const result = readSubagentResult(await f.ask());
+    if (!result || !("error" in result))
+      throw new Error(`taken for an answer: ${JSON.stringify(result)}`);
+    expect(result.error).toContain("did not finish");
   });
 
   test("没超过阈值：原样给，不存盘，结果里没有 savedTo", async () => {

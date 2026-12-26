@@ -1,14 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { createDeliveryRouter } from "../src/delivery/router";
 import {
   type DeliveryBinding,
   type DeliveryInbox,
   type DeliveryOutbox,
   DeliveryProviderError,
-  DeliveryRefusedError,
   type PushDevice,
 } from "../src/delivery/types";
-import { CONSENT_DUE_MESSAGE } from "../src/legal/gate";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
 import {
   configureQueuedSignIn,
@@ -48,6 +47,7 @@ const binding: DeliveryBinding & { tenantId: string } = {
 function fixture(
   override: Partial<DeliveryBinding> = {},
   turnHook?: (router: ReturnType<typeof createDeliveryRouter>) => Promise<void>,
+  turn: { replyText: string; stopped?: true } = { replyText: "Reply" },
 ) {
   const ownedBinding = { ...binding, ...override };
   const inbox: DeliveryInbox & { tenantId: string } = {
@@ -114,10 +114,6 @@ function fixture(
     setInbox: async (_id: string, state: string, error?: string | null) => {
       statuses.push({ state, error });
     },
-    moveInbox: async (_read: unknown, state: string, error?: string | null) => {
-      statuses.push({ state, error });
-      return true;
-    },
     offerOutbox: async (input: unknown) => {
       offered.push(input);
       return outbound;
@@ -134,9 +130,6 @@ function fixture(
       providerId?: string,
     ) => {
       statuses.push({ state, error, providerId });
-    },
-    refuseOutbox: async (_id: string, error: string) => {
-      statuses.push({ state: "failed", error });
     },
     offerReceipt: async () => {},
     removeDevice: async () => {},
@@ -181,7 +174,7 @@ function fixture(
     runTurn: async (input) => {
       calls.push(input);
       await turnHook?.(router);
-      return { replyText: "Reply" };
+      return turn;
     },
     say: async (line) => said.push(line),
     providers: {
@@ -248,6 +241,28 @@ test("queue invokes selected Bot and original conversation, emits durable async 
     kind: "reply",
   });
   expect(f.statuses.at(-1)).toMatchObject({ state: "sent" });
+});
+test("half a reply of a turn its person stopped says so in the chat app, queued or not", async () => {
+  for (const [replyText, sent] of [
+    ["我先看看", `${RUN_ENDED_EARLY}\n\n我先看看`],
+    [RUN_ENDED_EARLY, RUN_ENDED_EARLY],
+  ] as const) {
+    const turn = { replyText, stopped: true } as const;
+    const queued = fixture({}, undefined, turn);
+    await queued.router.sweep("delivery.inbound");
+    expect(queued.offered[0]).toMatchObject({ text: sent, kind: "reply" });
+    const paired = fixture({}, undefined, turn);
+    expect(
+      await paired.router.converse({
+        transport: "slack",
+        realm: "T",
+        identity: "U",
+        externalId: "m1",
+        text: "Hi",
+        signal: new AbortController().signal,
+      }),
+    ).toMatchObject({ kind: "replied", replyText: sent });
+  }
 });
 test("a turn knows where its message was written, so its surface can be told", async () => {
   const queued = fixture();
@@ -381,46 +396,6 @@ test("paired chat turn runs inline, is recorded once, and keeps its own approval
     }),
   ).toEqual({ kind: "unbound" });
   expect(f.calls).toHaveLength(1);
-});
-test("an SMS whose turn is refused is answered with the reason; any other failure sends nothing", async () => {
-  const sweepWith = async (error: Error) => {
-    const f = fixture({ transport: "sms" });
-    f.inbox.source = "sms";
-    const router = createDeliveryRouter({
-      store: routerStore(f.store),
-      queue: f.queue,
-      owner: "w",
-      authoriseScope: async () => true,
-      scopeFor: async () => null,
-      runTurn: async () => {
-        throw error;
-      },
-      providers: {},
-    });
-    await expect(router.sweep("delivery.inbound")).rejects.toBe(error);
-    return f;
-  };
-
-  const refused = await sweepWith(
-    new DeliveryRefusedError(CONSENT_DUE_MESSAGE),
-  );
-  expect(refused.statuses.at(-1)).toMatchObject({
-    state: "failed",
-    error: CONSENT_DUE_MESSAGE,
-  });
-  expect(refused.offered).toEqual([
-    expect.objectContaining({
-      ...scope,
-      transport: "sms",
-      bindingId: "binding",
-      kind: "reply",
-      text: CONSENT_DUE_MESSAGE,
-    }),
-  ]);
-
-  const broken = await sweepWith(new Error("socket hang up"));
-  expect(broken.statuses.at(-1)).toMatchObject({ state: "failed" });
-  expect(broken.offered).toEqual([]);
 });
 test("a suspended governed turn reports its pending approval", async () => {
   const f = fixture();

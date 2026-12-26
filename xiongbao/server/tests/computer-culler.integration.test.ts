@@ -103,6 +103,7 @@ const used = (botId: string, when: Date) =>
     database.insert(auditEvents).values(ran(botId, when)),
   );
 
+
 /*
  * This suite's own rows and nobody else's.
  *
@@ -362,15 +363,15 @@ describe("suspending computers nobody is using", () => {
     // The person's own turns, written in their frame.
     await runAsTenant(botOf("ada"), () =>
       database.insert(auditEvents).values([
-        {
-          ...ran(botOf("ada-quiet"), minutesAgo(90)),
-          payload: { bot: botOf("ada-quiet"), computer: person, action: "x" },
-        },
-        {
-          ...ran(botOf("ada-busy"), minutesAgo(1)),
-          payload: { bot: botOf("ada-busy"), computer: person, action: "x" },
-        },
-      ]),
+      {
+        ...ran(botOf("ada-quiet"), minutesAgo(90)),
+        payload: { bot: botOf("ada-quiet"), computer: person, action: "x" },
+      },
+      {
+        ...ran(botOf("ada-busy"), minutesAgo(1)),
+        payload: { bot: botOf("ada-busy"), computer: person, action: "x" },
+      },
+    ]),
     );
     const { provider, stopped } = providerWith([
       {
@@ -397,11 +398,11 @@ describe("suspending computers nobody is using", () => {
     const person = `person:${personId}`;
     await runAsTenant(personId, () =>
       database.insert(auditEvents).values(
-        ["one", "two"].map((name) => ({
-          ...ran(botOf(`bo-${name}`), minutesAgo(60)),
-          payload: { bot: botOf(`bo-${name}`), computer: person, action: "x" },
-        })),
-      ),
+      ["one", "two"].map((name) => ({
+        ...ran(botOf(`bo-${name}`), minutesAgo(60)),
+        payload: { bot: botOf(`bo-${name}`), computer: person, action: "x" },
+      })),
+    ),
     );
     const { provider, stopped } = providerWith([
       // The shared computer lists a person's seats, so this one computer appears twice.

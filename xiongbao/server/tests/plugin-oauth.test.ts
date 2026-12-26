@@ -45,8 +45,6 @@ describe("the state that travels through the vendor", () => {
       // Absent on the way in, and a definite answer on the way out: a state written before this
       // field existed still reads as the destination every flow used to have.
       returnTo: "settings",
-      // When it was sealed, for whoever has to know what happened to the person since.
-      sealedAt: NOW,
     });
   });
 

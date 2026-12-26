@@ -2601,8 +2601,6 @@ describe("waiting, launching and the clipboard (Task 25)", () => {
     });
     expect(h.cards[0]?.outcome).toEqual({
       behaviour: "ask",
-      // Every read of such a window asks again, so its card offers this once alone.
-      closed: true,
       source: "desktop_window",
       reason: desktopWindowReason(BANK.title, "银行"),
     });

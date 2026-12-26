@@ -315,19 +315,6 @@ export function createEnterpriseAdminRoutes(
         400,
       );
     }
-    // Each of the two closes the other's way in, so with both on nobody could sign in.
-    if (
-      key === "ssoRequired" &&
-      parsed.data === true &&
-      controls.deps.accountOnly
-    )
-      return context.json(
-        {
-          error:
-            "这里只留了熊宝账号登录，公司的单点登录是关着的，不能再要求必须用它。要改用单点登录，请先把 XIONGBAO_ACCOUNT_ONLY 设回 false 并重启。",
-        },
-        409,
-      );
     // Requiring SSO with nothing to sign in through leaves only the break-glass addresses able to.
     if (
       key === "ssoRequired" &&

@@ -3,8 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 import { useConnectInNewTab } from "@/components/plugins/connect-in-new-tab";
 import { Button } from "@/components/ui/button";
-import { type CardPlace, sawAsked, useCarryOn } from "@/lib/copilot/carry-on";
-import { useConversation } from "@/lib/copilot/conversation";
+import { type CardPlace, useCarryOn } from "@/lib/copilot/carry-on";
 import {
   connectionsQueryOptions,
   personalConnections,
@@ -51,7 +50,6 @@ export function ConnectAppCard({
     pending,
     error,
   } = useConnectInNewTab();
-  const leave = useConversation()?.leave;
   const connections = useQuery({
     ...connectionsQueryOptions(),
     // Only while a consent is open in the other tab; otherwise this is an ordinary cached read.
@@ -85,10 +83,7 @@ export function ConnectAppCard({
     was.current = connected;
   }, [connected, stopWaiting]);
 
-  const open = () => {
-    if (place) sawAsked(place.toolCallId);
-    openTab(serverId);
-  };
+  const open = () => openTab(serverId);
 
   return (
     <div
@@ -107,7 +102,7 @@ export function ConnectAppCard({
               : `${title} 已连接。再问一次，员工就能用它了。`}
           </p>
           {offer ? (
-            <Button onClick={() => offer()} size="sm">
+            <Button onClick={offer} size="sm">
               继续
             </Button>
           ) : null}
@@ -117,7 +112,6 @@ export function ConnectAppCard({
           {title} 需要你提供密钥。请在{" "}
           <Link
             className="underline underline-offset-2"
-            onClick={leave}
             params={{ key: serverId }}
             to="/settings/connections/apps/$key"
           >

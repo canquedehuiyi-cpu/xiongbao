@@ -40,9 +40,7 @@ import { createUsageTap, type UsageTap } from "./usage";
  *
  * WHO MAY ASK. Only a holder of a pass this server signed (`./token.ts`): it names the tenant, the
  * employee and the thread. Every request also asks whether that employee is still one of that
- * tenant's external employees, so a deleted employee's pass stops working at once, and whether the
- * person's access was taken away since the pass was issued, so a restored account does not bring its
- * old passes back.
+ * tenant's external employees, so a deleted employee's pass stops working at once.
  *
  * WHAT IT DOES TO A REQUEST. A provider that speaks the client's wire format natively (DeepSeek
  * speaks both, OpenAI speaks Responses, Anthropic speaks Messages) gets the body untouched except
@@ -72,11 +70,6 @@ export type AgentModelProxyDeps = {
   tokens: AgentModelTokens;
   /** Whether this employee is still an external employee of this tenant. Asked in the tenant's frame. */
   employeeActive: (claims: AgentModelClaims) => Promise<boolean>;
-  /**
-   * Whether the pass was issued before its person's access was taken away and given back since: it is
-   * void then, for good, while a newer pass of the same employee works. Asked in the tenant's frame.
-   */
-  passOutdated?: (claims: AgentModelClaims) => Promise<boolean>;
   /** The employee's own model with the real key, null when it has none. Asked in the tenant's frame. */
   resolveUpstream: (claims: AgentModelClaims) => Promise<AgentUpstream | null>;
   /** A sentence when the tenant may not spend more, else null. */
@@ -237,12 +230,10 @@ export function createAgentModelProxy(
         }),
       };
     let active = false;
-    let outdated = false;
     try {
-      [active, outdated] = await runAsTenant(claims.tenantId, async () => [
-        await deps.employeeActive(claims),
-        (await deps.passOutdated?.(claims)) ?? false,
-      ]);
+      active = await runAsTenant(claims.tenantId, () =>
+        deps.employeeActive(claims),
+      );
     } catch {
       return {
         refused: failure(wire, {
@@ -258,14 +249,6 @@ export function createAgentModelProxy(
           status: 403,
           kind: "permission_error",
           message: "这位员工已经不在了，或不属于这个空间，模型不再可用。",
-        }),
-      };
-    if (outdated)
-      return {
-        refused: failure(wire, {
-          status: 401,
-          kind: "authentication_error",
-          message: `这张通行证是账号停用之前发的，已经作废。请回到${productName()}再发一条消息，会换新的；还是这句提示的话，等十分钟或重启电脑上的${productName()}再试。`,
         }),
       };
     const wait = await throttle(claims);

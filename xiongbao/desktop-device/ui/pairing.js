@@ -7,21 +7,13 @@
  */
 
 /**
- * An address as a person types it: without a scheme it is https, or plain http for this very computer.
- *
  * @param {string} input
  * @returns {{ server: string, error?: undefined } | { error: string, server?: undefined }}
  */
 export function normalizeServer(input) {
-  const typed = input.trim();
-  if (!typed) return { error: "请输入服务器地址。" };
-  const address = typed.includes("://")
-    ? typed
-    : `${/^(localhost|127\.0\.0\.1)([:/]|$)/.test(typed) ? "http" : "https"}://${typed}`;
-  const match = address.match(/^(https?:\/\/)(.*)$/);
+  const match = input.trim().match(/^(https?:\/\/)(.*)$/);
   if (!match) return { error: "服务器地址需要以 https:// 或 http:// 开头。" };
-  // 照提示从浏览器抄来的常是登录页、对话或邀请链接：只认它在哪台服务器上，后面的不要。
-  const rest = match[2].split(/[/?#]/)[0];
+  const rest = match[2].replace(/\/+$/, "");
   if (!rest || /\s/.test(rest)) return { error: "服务器地址不完整。" };
   return { server: match[1] + rest };
 }
@@ -78,18 +70,13 @@ export function describeState(state) {
 }
 
 /**
- * Which part of the window to show: signing in until a server is known, then connecting this computer
- * (which chatting does not need), and the status once it is paired. `asked` when the workspace page's
- * 「连接这台电脑」 brought the window up: a computer paired before can be connected again then.
+ * Which part of the window to show: the form until a pairing has worked, the status after.
  *
- * @param {{ paired: boolean, server?: string | null, state: { state: string } }} view
- * @param {boolean} [asked]
+ * @param {{ paired: boolean, state: { state: string } }} view
  */
-export function screenFor(view, asked = false) {
-  if (view.state.state === "pairing") return "pairing";
-  if (asked && view.server) return "connect";
+export function screenFor(view) {
   if (view.paired) return "status";
-  return view.server ? "connect" : "start";
+  return view.state.state === "pairing" ? "pairing" : "form";
 }
 
 /**
@@ -110,16 +97,9 @@ export async function submitPairing(form, invoke) {
   }
 }
 
-/**
- * What the 「更换服务器」 confirmation says before anything is changed.
- *
- * @param {boolean} paired whether this computer is connected, or only signed in to chat
- */
-export function forgetWarning(paired) {
-  return paired
-    ? "更换后，这台电脑会断开原来的服务器，回到登录这一步。共享的文件夹和本地应用会保留。原服务器上的这台设备记录，需要在那边网页的「设置 › 电脑与设备」里手动移除。"
-    : "更换后会回到登录这一步。你在原来服务器上的对话都还在那边。";
-}
+/** What the 「更换服务器」 confirmation says before anything is changed. */
+export const FORGET_WARNING =
+  "更换后，这台电脑会断开原来的服务器，回到配对页面。共享的文件夹和本地应用会保留。原服务器上的这台设备记录需要在那边的「我的设备」页面手动删除。";
 
 /**
  * Unpair from the current server so the form can pair to another. Resolves to an error message,

@@ -152,12 +152,7 @@ describe("a Team Bot reaching a server marked as reached as the signed-in person
       teamBots.consent(teammate, bot, HR, "allow_always"),
     );
     expect(await ask(`${HR}/salary`)).toBe(teammate.id);
-    // 「暂不」不收走给过的；收回要在「审批与安全」里撤销，撤销以后下一次就要重新问。
     await as(teammate, () => teamBots.consent(teammate, bot, HR, "skip"));
-    expect(await ask(`${HR}/salary`)).toBe(teammate.id);
-    await as(teammate, () =>
-      teamBots.revokeConsent(teammate, { serverId: HR, botId: bot }),
-    );
     await expect(ask(`${HR}/salary`)).rejects.toThrow(PluginRefusedError);
   });
 

@@ -242,15 +242,6 @@ export function readRunAssertion(
   }
 }
 
-/** When an assertion was minted. For one `readRunAssertion` has just read. */
-export function mintedAt(signed: unknown, encryptionKey: string): number {
-  const value = verify(String(signed), encryptionKey, RUN_LABEL) ?? "";
-  const { exp } = JSON.parse(
-    Buffer.from(value, "base64url").toString("utf8"),
-  ) as SignedRun;
-  return exp - RUN_TTL_MS;
-}
-
 /**
  * The initiator a signed payload carries, narrowed back to the union.
  *
@@ -417,11 +408,6 @@ export async function authoriseAgentCall(options: {
   legacyToken?: string;
   /** Which agent holds a token hash, if any, and its profile's stamp. */
   lookup: (hash: string) => Promise<CallbackTokenHolder | null>;
-  /**
-   * Whether a person has had access without a break since then. When somebody's access is taken away
-   * their runs end with it, and an agent on another server may be the last to hear.
-   */
-  accessHeldSince?: (personId: string, at: number) => Promise<boolean>;
   now?: number;
 }): Promise<CallVerdict> {
   const { presented, run, encryptionKey, legacyToken, lookup, now } = options;
@@ -458,25 +444,6 @@ export async function authoriseAgentCall(options: {
       reason: "That token is not for this Bot.",
     };
   }
-
-  // As good as expired, and answered the same. Not known is not held: nothing runs on a guess.
-  let held: boolean | undefined;
-  try {
-    held = await options.accessHeldSince?.(
-      assertion.actorId,
-      mintedAt(run, encryptionKey),
-    );
-  } catch (error) {
-    console.error(
-      JSON.stringify({
-        type: "agent-call-access-unread",
-        error: error instanceof Error ? error.name : "UnknownError",
-      }),
-    );
-    held = false;
-  }
-  if (held === false)
-    return { ok: false, status: 401, reason: "Not authorised." };
 
   return {
     ok: true,

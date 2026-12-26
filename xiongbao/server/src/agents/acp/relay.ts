@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { DeviceChannel, DispatchTarget } from "../../devices/channel";
-import { consentDue } from "../../legal/gate";
 import {
   type AcpTurnRow,
   type AcpTurnStore,
@@ -827,8 +826,6 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
   ): Promise<number> {
     const { tenantId, deviceId } = target;
     const source = { tenantId, deviceId };
-    // Queued turns wait until their hirer agrees to the terms in force; every start would be refused.
-    const waitsForConsent = await consentDue(tenantId);
     /** Claimed by the job so far: put back if it fails or is given up on. */
     const picked: AcpTurnRow[] = [];
     let claimed: AcpTurnRow[];
@@ -837,7 +834,7 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
         source,
         async () => {
           if (beat) await settleEnded(source);
-          if (waitsForConsent || !channel.isReachable(source)) return [];
+          if (!channel.isReachable(source)) return [];
           const queued = await turns.queuedForDevice(tenantId, deviceId);
           if (queued.length === 0) return [];
           const busy = new Set(

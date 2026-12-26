@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { eq, like } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import postgres from "postgres";
 import { reservePort } from "../../tests/support/reserved-port";
 import { runsIsolated } from "../src/agents/isolation";
@@ -22,10 +22,8 @@ import {
   OPEN_TOKEN_TTL_MS,
 } from "../src/content/token";
 import { createDatabase } from "../src/db/client";
-import { userRoles, verifications } from "../src/db/schema/core";
+import { userRoles } from "../src/db/schema/core";
 import { startHttpServer } from "../src/http-server";
-import { restoreTenant, suspendTenant } from "../src/platform/store";
-import { accessHeldSince } from "../src/tenant/access";
 import { asPlatform, runAsTenant, tenantFrame } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { removePeople, seedPerson } from "./support/people";
@@ -64,7 +62,6 @@ const access = createContentAccess({
   seatFor: async (botId, person) => personSeat(person, botId),
   // A request that names no conversation never asks the artifact rules.
   artifact: {} as never,
-  accessHeldSince: (person, at) => accessHeldSince(database, person, at),
   roleOf: createRoleOf({
     singleUser: false,
     roles: createRoleRepository(database),
@@ -129,12 +126,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   front.stop(true);
-  await runAsTenant("platform", async () => {
-    await removePeople(database, [personId]);
-    await database
-      .delete(verifications)
-      .where(like(verifications.id, `%${personId}`));
-  });
+  await runAsTenant("platform", () => removePeople(database, [personId]));
   await writer.$client.close();
   await database.$client.end();
 });
@@ -203,40 +195,6 @@ describe("the content port with real sign-in", () => {
         writer.insert(userRoles).values({ userId: personId, role: "user" }),
       );
     }
-  });
-
-  /*
-   * A page an employee made is opened on a cookie of its own, which no sign-out reaches: it is asked
-   * about again within the minute, and that is where a suspension has to end it, for good.
-   */
-  test("a page opened before a suspension closes, and stays closed once the person is let back in", async () => {
-    const target = { kind: "app", port: 4002, path: "" } as const;
-    const look = async (cookie: string) =>
-      (await fetch(`${origin}/`, { headers: { cookie } })).status;
-    const born = Date.now();
-    const old = cookieOf(await open(grant({ target, born })));
-    const link = issueOpenToken(grant({ target, born }), KEY);
-    expect(await look(old)).toBe(200);
-
-    await suspendTenant(database, personId, { id: "op", email: "op@x.test" });
-    try {
-      // An answer is remembered for a minute.
-      clock.now += 61_000;
-      expect(await look(old)).toBe(404);
-    } finally {
-      await restoreTenant(database, personId);
-    }
-    // A page opened after the return works at once, whatever was just answered about the old one.
-    await Bun.sleep(2);
-    const fresh = cookieOf(await open(grant({ target, born: Date.now() })));
-    expect(await look(fresh)).toBe(200);
-    clock.now += 61_000;
-    expect(await look(old)).toBe(404);
-    expect(await look(fresh)).toBe(200);
-    const late = await fetch(`${origin}/__open/${link}`, {
-      redirect: "manual",
-    });
-    expect(late.status).toBe(404);
   });
 
   test("a grant that names nobody who can be acted as is refused, not thrown", async () => {

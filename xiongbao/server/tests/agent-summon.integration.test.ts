@@ -2,11 +2,11 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
-import type { Persona } from "../../shared/persona";
 import {
   type AgentProfileStore,
   createAgentProfileStore,
 } from "../src/agents/profile-store";
+import type { Persona } from "../../shared/persona";
 import type { AgentActor } from "../src/agents/profile-types";
 import { createAgentRoutes } from "../src/agents/routes";
 import { type SummonDeps, summonAgent } from "../src/agents/summon";

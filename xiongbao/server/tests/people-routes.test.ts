@@ -27,7 +27,6 @@ function person(overrides: Partial<Person> = {}): Person {
     providers: ["google"],
     lastSignedInAt: null,
     revoked: false,
-    closedBySelf: false,
     configuredAdmin: false,
     ...overrides,
   };
@@ -51,14 +50,12 @@ function appWith(
     },
     revoke: async (userId, by) => {
       calls.push(`revoke:${userId}:${by}`);
-      return true;
     },
     retireOwned: async (userId, by) => {
       calls.push(`retireOwned:${userId}:${by}`);
     },
     restore: async (userId) => {
       calls.push(`restore:${userId}`);
-      return { lifted: true, heldBy: null };
     },
     isRevoked: async () => false,
   };

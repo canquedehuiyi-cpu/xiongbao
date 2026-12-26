@@ -6,7 +6,6 @@ import {
   attachmentUrl,
   MAX_IMAGE_BYTES,
 } from "@/lib/channels/attachments";
-import { noticeConsent } from "@/lib/client";
 import { newId } from "@/lib/new-id";
 
 /**
@@ -64,13 +63,11 @@ export function uploadToChannel(
      */
     formData.append("uploadGroup", uploadGroup);
 
-    const response = noticeConsent(
-      await fetch(`/api/channels/${channelId}/attachments`, {
-        method: "POST",
-        credentials: "include",
-        body: formData,
-      }),
-    );
+    const response = await fetch(`/api/channels/${channelId}/attachments`, {
+      method: "POST",
+      credentials: "include",
+      body: formData,
+    });
 
     /*
      * READ ONCE, FOR EITHER OUTCOME, AND NEVER TRUSTED.

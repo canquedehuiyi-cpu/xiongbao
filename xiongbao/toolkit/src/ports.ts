@@ -81,7 +81,8 @@ export type ModelObserver = (event: BaseEvent) => string | undefined;
  *
  * Called once, after the lock is released, and only for a turn that answered. The server writes the
  * usage row that names the turn's model (so a board card started off a timer still names one) and
- * reads back the files the Bot handed over. Whatever it returns as `attachments` rides on the reply.
+ * reads back the files the Bot handed over. Whatever it returns as `attachments` rides on the reply, and
+ * so does `stopped`: its person stopped the turn before it had said everything.
  */
 export type TurnAnswered = (input: {
   ownerUserId: string;
@@ -97,7 +98,7 @@ export type TurnAnswered = (input: {
   observedModel?: string;
   /** The messages this turn added. */
   added: Message[];
-}) => Promise<{ attachments?: string[] }>;
+}) => Promise<{ attachments?: string[]; stopped?: true }>;
 
 /**
  * Runs a whole turn inside whatever per-turn context the host keeps — on the server, whether the turn's

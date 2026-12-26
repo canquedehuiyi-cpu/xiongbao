@@ -45,7 +45,6 @@ import {
   workItems,
 } from "../db/schema";
 import { RUN_STALE_MS } from "../recovery/interrupted-runs";
-import { ROUTINE_TURN_KIND } from "../routines/waiting";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 
 /** Something a conversation is waiting on. */
@@ -260,20 +259,6 @@ export async function workIn(
     .where(
       and(
         isNull(routineRuns.status),
-        // One that still waits for its conversation (`routines/waiting.ts`) is not working in it.
-        notExists(
-          database
-            .select({ key: workItems.key })
-            .from(workItems)
-            .where(
-              and(
-                eq(workItems.kind, ROUTINE_TURN_KIND),
-                eq(workItems.key, routineRuns.id),
-                isNull(workItems.finishedAt),
-                eq(workItems.attempts, 0),
-              ),
-            ),
-        ),
         inArray(
           routines.channelId,
           channels.map((channel) => channel.id),

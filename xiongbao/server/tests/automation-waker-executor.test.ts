@@ -1,6 +1,5 @@
 import {
   afterAll,
-  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -8,8 +7,13 @@ import {
   test,
 } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { eq } from "drizzle-orm";
 import type { WakerFlowPlan } from "../../shared/wakerflows";
+import {
+  automationFiringInitiator,
+  firingOfInitiator,
+} from "../src/automations/initiator";
 import {
   type AutomationFiring,
   createAutomationStore,
@@ -22,15 +26,11 @@ import {
   AUTOMATION_FLOW_INPUTS_CHANGED,
   AUTOMATION_FLOW_NOT_READY,
   AUTOMATION_FLOW_UNAVAILABLE,
-  AUTOMATION_ONCE_CONSENT_DUE,
   AUTOMATION_SKIPPED_ACCESS_REVOKED,
   AUTOMATION_SKIPPED_BOT_PAUSED,
-  AUTOMATION_SKIPPED_SWITCHED_OFF,
-  automationFiringInitiator,
   automationInstruction,
   breakerMessage,
   createWakerAutomationExecutor,
-  firingOfInitiator,
   type WakerAutomationExecutorDeps,
   wakerflowAutomationTarget,
 } from "../src/automations/waker-executor";
@@ -41,10 +41,8 @@ import {
   agents,
   automationFirings,
   automations,
-  automationTriggers,
   tasks,
 } from "../src/db/schema";
-import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
 import { QuotaExceeded } from "../src/quota/limits";
 import type { TurnRunner } from "../src/routines/runner";
 import { createTaskProjector } from "../src/tasks/projector";
@@ -141,23 +139,6 @@ beforeEach(() => {
   calls = [];
   turnOutcome = async () => ({ replyText: "今天的巡检已完成。" });
 });
-
-/** The terms are published and the owner has not agreed to them, until `agree`. */
-function consentDueUntilAgreed() {
-  let agreed = false;
-  configureConsentGate({
-    version: `aut-exec-${suite}`,
-    contentDigest: "",
-    due: async (id) => id === tenant && !agreed,
-  });
-  return {
-    agree: () => {
-      agreed = true;
-    },
-  };
-}
-
-afterEach(() => configureConsentGate(undefined));
 
 async function newAutomation() {
   const automation = await as(() =>
@@ -286,6 +267,19 @@ describe("a firing that runs (AUT3, C2)", () => {
     const cards = await cardFor(firing.id);
     expect(cards).toHaveLength(1);
     expect(cards[0]?.title).toBe(automation.name);
+  });
+
+  test("a turn its person stopped half-way is a failed firing, and its half reply is not said", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    turnOutcome = async () => ({ replyText: "先看了", stopped: true });
+    await fire(firing);
+    expect((await cardFor(firing.id))[0]?.status).toBe("failed");
+    expect(await firingRow(firing.id)).toMatchObject({
+      status: "failed",
+      error: RUN_ENDED_EARLY,
+    });
+    expect(said.join()).not.toContain("先看了");
   });
 
   test("a turn waiting on a person is recorded as waiting and goes to review", async () => {
@@ -514,28 +508,6 @@ describe("the gates, in the routine runner's order", () => {
     expect(row?.error).toBe(AUTOMATION_SKIPPED_BOT_PAUSED);
     expect(turns).toHaveLength(0);
     expect(await cardFor(firing.id)).toHaveLength(0);
-  });
-
-  test("an owner who has yet to agree to the terms is skipped with that sentence, not as a pause, until they agree", async () => {
-    const { automation, trigger } = await newAutomation();
-    const { agree } = consentDueUntilAgreed();
-    const early = await begin(automation.id, trigger.id);
-    // The pause switch answers yes for them too (`agents/lifecycle.ts`).
-    await fire(early, { isBotPaused: async () => true });
-
-    expect(await firingRow(early.id)).toMatchObject({
-      status: "skipped",
-      error: CONSENT_DUE_MESSAGE,
-    });
-    expect(turns).toHaveLength(0);
-    expect(await cardFor(early.id)).toHaveLength(0);
-    expect(await as(() => store.consecutiveFailures(automation.id))).toBe(0);
-
-    agree();
-    const next = await begin(automation.id, trigger.id);
-    await fire(next);
-    expect((await firingRow(next.id))?.status).toBe("succeeded");
-    expect(turns).toHaveLength(1);
   });
 
   test("a full month is skipped and said, before any card is filed", async () => {
@@ -964,49 +936,6 @@ describe("a WakerFlow target (AUT3)", () => {
     expect(await as(() => store.consecutiveFailures(automation.id))).toBe(0);
   });
 
-  test("an owner who has yet to agree to the terms starts no run, and it is skipped, not counted, until they agree", async () => {
-    const { automation, trigger } = await newFlowAutomation();
-    const { agree } = consentDueUntilAgreed();
-    const early = await begin(automation.id, trigger.id);
-    await fireFlow(early);
-    expect(await firingRow(early.id)).toMatchObject({
-      status: "skipped",
-      error: CONSENT_DUE_MESSAGE,
-    });
-    expect(starts).toHaveLength(0);
-    expect(await as(() => store.consecutiveFailures(automation.id))).toBe(0);
-    const once = (
-      await as(() =>
-        store.addTrigger(automation.id, {
-          kind: "once",
-          at: new Date(Date.now() + 3_600_000).toISOString(),
-        }),
-      )
-    ).trigger;
-    const at = once.nextRunAt ?? new Date(0);
-    const only = await begin(automation.id, once.id);
-    await as(() => store.advanceTrigger(once.id, at));
-    await fireFlow(only);
-    expect(
-      await as(() =>
-        database
-          .select()
-          .from(automationTriggers)
-          .where(eq(automationTriggers.id, once.id)),
-      ),
-    ).toMatchObject([
-      { enabled: false, lastError: AUTOMATION_ONCE_CONSENT_DUE },
-    ]);
-
-    agree();
-    const next = await begin(automation.id, trigger.id);
-    await fireFlow(next);
-    expect((await firingRow(next.id))?.status).toBe("succeeded");
-    expect(starts.map((start) => start.input)).toMatchObject([
-      { requestId: next.id },
-    ]);
-  });
-
   test("ten failures in a row trip the breaker, with a breaker card naming the automation", async () => {
     const { automation, trigger } = await newFlowAutomation();
     startOutcome = async () => ({ status: "failed", error: "流程启动失败" });
@@ -1182,144 +1111,4 @@ describe("a WakerFlow target (AUT3)", () => {
 
 afterAll(async () => {
   await database.$client.close();
-});
-
-describe("the automation's conversation is in use", () => {
-  const taken = () =>
-    Object.assign(new Error("in use"), { name: "ThreadBusyError" });
-  /** A conversation that is taken until `free` is called; each refusal is counted. */
-  function conversation() {
-    let busy = true;
-    const seen = { refused: 0, held: 0, released: 0 };
-    return {
-      seen,
-      free: () => {
-        busy = false;
-      },
-      hold: async () => {
-        if (busy) {
-          seen.refused += 1;
-          throw taken();
-        }
-        seen.held += 1;
-        return {
-          release: async () => {
-            seen.released += 1;
-          },
-        };
-      },
-    };
-  }
-
-  test("the firing waits with no card and no turn, then runs once", async () => {
-    const { automation, trigger } = await newAutomation();
-    const firing = await begin(automation.id, trigger.id);
-    const { hold, free, seen } = conversation();
-    const running = fire(firing, { hold });
-    await until(() => seen.refused === 1, "the first refusal");
-    await Bun.sleep(50);
-    expect(await cardFor(firing.id)).toEqual([]);
-    expect(turns).toEqual([]);
-    expect((await firingRow(firing.id))?.status).toBe("running");
-    free();
-    await running;
-    expect(turns).toHaveLength(1);
-    expect(seen).toEqual({ refused: 1, held: 1, released: 1 });
-    expect((await firingRow(firing.id))?.status).toBe("succeeded");
-    expect((await cardFor(firing.id)).map((card) => card.status)).toEqual([
-      "awaiting_review",
-    ]);
-  }, 10_000);
-
-  test("switched off while it waits, it does not run, and says why on its record", async () => {
-    const { automation, trigger } = await newAutomation();
-    const firing = await begin(automation.id, trigger.id);
-    const { hold, free, seen } = conversation();
-    const running = fire(firing, { hold });
-    await until(() => seen.refused === 1, "the first refusal");
-    await as(() =>
-      database
-        .update(automations)
-        .set({ enabled: false })
-        .where(eq(automations.id, automation.id)),
-    );
-    free();
-    await running;
-    expect(turns).toEqual([]);
-    expect(seen.held).toBe(0);
-    expect(await firingRow(firing.id)).toMatchObject({
-      status: "skipped",
-      error: AUTOMATION_SKIPPED_SWITCHED_OFF,
-    });
-    expect(await cardFor(firing.id)).toEqual([]);
-  }, 10_000);
-
-  test("switched off while it is behind another firing of its own, it does not run either", async () => {
-    const { automation, trigger } = await newAutomation();
-    const first = await begin(automation.id, trigger.id);
-    const second = await begin(automation.id, trigger.id);
-    let release: () => void = () => {};
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    turnOutcome = async () => {
-      await gate;
-      return { replyText: "好了" };
-    };
-    const shared = executor();
-    const both = [as(() => shared.run(first)), as(() => shared.run(second))];
-    await until(() => turns.length === 1, "the first turn");
-    await as(() =>
-      database
-        .update(automations)
-        .set({ enabled: false })
-        .where(eq(automations.id, automation.id)),
-    );
-    release();
-    await Promise.all(both);
-    expect(turns).toHaveLength(1);
-    expect((await firingRow(first.id))?.status).toBe("succeeded");
-    expect(await firingRow(second.id)).toMatchObject({
-      status: "skipped",
-      error: AUTOMATION_SKIPPED_SWITCHED_OFF,
-    });
-  });
-
-  test("a person writes as it starts: its one card stays, the month is asked once, and a pause closes the card", async () => {
-    let asked = 0;
-    const deps = {
-      hold: async () => ({ release: async () => undefined }),
-      quota: {
-        assertCapacity: async () => {
-          asked += 1;
-        },
-      } as unknown as WakerAutomationExecutorDeps["quota"],
-    };
-    let refusals = 1;
-    turnOutcome = async () => {
-      if (refusals-- > 0) throw taken();
-      return { replyText: "今天的巡检已完成。" };
-    };
-    const first = await newAutomation();
-    const goesOn = await begin(first.automation.id, first.trigger.id);
-    refusals = 1;
-    const second = await newAutomation();
-    const paused = await begin(second.automation.id, second.trigger.id);
-    await fire(goesOn, deps);
-    expect(asked).toBe(1);
-    expect((await cardFor(goesOn.id)).map((card) => card.status)).toEqual([
-      "awaiting_review",
-    ]);
-
-    refusals = 1;
-    let tries = 0;
-    await fire(paused, { ...deps, isBotPaused: async () => ++tries > 1 });
-    expect(await firingRow(paused.id)).toMatchObject({
-      status: "skipped",
-      error: AUTOMATION_SKIPPED_BOT_PAUSED,
-    });
-    expect((await cardFor(paused.id)).map((card) => card.status)).toEqual([
-      "failed",
-    ]);
-  }, 15_000);
 });

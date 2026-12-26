@@ -29,7 +29,6 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
-import { VOIDED_REASON } from "../tenant/voided";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { RoutineRefusedError, type RoutineStore } from "./store";
 
@@ -87,11 +86,6 @@ export type RoutineSweepOptions = {
   queue: WorkQueue;
   /** POST /internal/routines/run. Throws on anything that is not a 202. */
   dispatch: (routineRunId: string) => Promise<void>;
-  /**
-   * Whether the owner's access is gone, or was since this occurrence was due (`accessLost`,
-   * tenant/access.ts). What came due before a ban was lifted is not made up after it.
-   */
-  accessLost?: (ownerUserId: string, since?: number) => Promise<boolean>;
   /** Who this process is, for the lease. A name, so a stuck claim traces back to a pod. */
   owner: string;
   /** Lease for a claimed firing; phase two is what applies it. Default 60_000. */
@@ -551,32 +545,6 @@ export async function dispatchClaimedRoutines(
         ? ({ ran: false, reason: untrusted } as const)
         : await runAsClaimedTenant(item, routine.ownerUserId, async () => {
             const { runId } = await options.routineStore.insertRun(routineId);
-            /*
-             * Asked once more, with the run row there to see: what waited is void once a banned person is
-             * let back in (`tenant/void-waiting.ts`), and either that closes this row, or it closed the
-             * item before the row was written and one of these answers so.
-             */
-            const kept = await options.queue.renew({
-              kind: ROUTINE_FIRE_KIND,
-              key: item.key,
-              owner: options.owner,
-              leaseMs,
-            });
-            const due = scheduledFor?.getTime();
-            if (
-              !kept ||
-              (await options.accessLost?.(
-                routine.ownerUserId,
-                due && !Number.isNaN(due) ? due : item.createdAt?.getTime(),
-              ))
-            ) {
-              await options.routineStore.finishRun(
-                runId,
-                "skipped",
-                VOIDED_REASON,
-              );
-              return null;
-            }
             await options.dispatch(runId);
             return runId;
           });
@@ -595,13 +563,6 @@ export async function dispatchClaimedRoutines(
         continue;
       }
       const runId = firing.value;
-      if (runId === null) {
-        report.skipped.push({
-          routineId,
-          reason: "the item was taken back before it was dispatched",
-        });
-        continue;
-      }
 
       if (
         !(await options.queue.finish({

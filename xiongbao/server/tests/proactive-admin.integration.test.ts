@@ -39,7 +39,6 @@ import {
   proactivePings,
   proactiveSettings,
   proactiveSuggestions,
-  revokedAccess,
   users,
   workItems,
 } from "../src/db/schema";
@@ -59,7 +58,7 @@ import type {
   ProactiveSetting,
   SuggestionStatus,
 } from "../src/proactive/types";
-import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { runAsTenant } from "../src/tenant/context";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import {
@@ -839,19 +838,6 @@ describe("the numbers", () => {
       ).status,
     ).toBe(403);
     expect(await proactiveAdmin.proactiveDailyRuns(inboxBot)).toBe(24);
-    expect(await proactiveAdmin.proactiveAllowed(member.id)).toBe(true);
-    // Nor for somebody whose access is gone, whose heartbeats and check-ins ask this before anything else.
-    await asPlatform(() =>
-      database
-        .insert(revokedAccess)
-        .values({ email: member.email.toLowerCase(), revokedBy: "somebody" }),
-    );
-    expect(await proactiveAdmin.proactiveAllowed(member.id)).toBe(false);
-    await asPlatform(() =>
-      database
-        .delete(revokedAccess)
-        .where(eq(revokedAccess.email, member.email.toLowerCase())),
-    );
     expect(await proactiveAdmin.proactiveAllowed(member.id)).toBe(true);
     // Only the two windows the page offers.
     const refused = await asAdmin.request("/api/admin/proactive?days=14");

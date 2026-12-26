@@ -1,41 +1,10 @@
-import { randomUUID } from "node:crypto";
-import {
-  type AnyColumn,
-  and,
-  eq,
-  isNotNull,
-  isNull,
-  like,
-  or,
-  type SQL,
-  sql,
-} from "drizzle-orm";
+import { type AnyColumn, eq, type SQL, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
-import {
-  chatLinkCodes,
-  deliveryChallenges,
-  devicePairCodes,
-  identityLinkChallenges,
-  pendingAuthorizations,
-  pushDevices,
-  registeredDevices,
-  revokedAccess,
-  sessions,
-  signupInvitations,
-  teamBotConsents,
-  users,
-  verifications,
-} from "../db/schema";
-import { sqlState } from "../identity/audit-failure";
-import { lockedOutByAccount } from "../xiongbao-account/sign-in";
+import { revokedAccess, users } from "../db/schema";
 import { runAsTenant } from "./context";
-import { workingSince } from "./working-since";
-
-type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 /**
- * Whether this person's whole access has been taken away: they are on the deny-list, or their disabled
- * 熊宝 account was the only way in this deployment leaves them (`lockedOutByAccount`).
+ * Whether an administrator has taken this person's access away.
  *
  * Spec J5 says a ban does more than sign them out: it freezes the workspace's task queue and its
  * runner connections. The ban itself already existed — `revoked_access`, written by the platform
@@ -52,24 +21,19 @@ type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
  * machine holding a token, or a clock, and neither arrives inside a session.
  */
 export async function isAccessRevoked(
-  database: Pick<Database, "select">,
+  database: Database,
   userId: string,
 ): Promise<boolean> {
   if (!userId) return false;
   const rows = await runAsTenant("platform", () =>
     database
-      .select({ id: users.id })
+      .select({ email: revokedAccess.email })
       .from(users)
-      .leftJoin(
+      .innerJoin(
         revokedAccess,
         eq(revokedAccess.email, sql`lower(${users.email})`),
       )
-      .where(
-        and(
-          eq(users.id, userId),
-          or(isNotNull(revokedAccess.email), lockedOutByAccount()),
-        ),
-      )
+      .where(eq(users.id, userId))
       .limit(1),
   );
   return rows.length > 0;
@@ -84,244 +48,6 @@ export async function isAccessRevoked(
 export const accessNotRevoked = (userId: AnyColumn): SQL =>
   sql`not exists (
     select 1 from ${users}
-    left join ${revokedAccess} on ${revokedAccess.email} = lower(${users.email})
+    inner join ${revokedAccess} on ${revokedAccess.email} = lower(${users.email})
     where ${users.id} = ${userId}
-      and (${revokedAccess.email} is not null or ${lockedOutByAccount()})
   )`;
-
-/*
- * GIVING ACCESS BACK OPENS THE DOOR, AND NOTHING ELSE.
- *
- * A ban is a row, and lifting it deletes the row, so on its own everything handed out before the ban
- * would work again: the pass an external employee's agent still holds, the page of an employee's work
- * left open in a browser, a code nobody has used yet. Whoever holds one of those has proved nothing
- * since. So the codes and sign-ins there are end with the ban, the moment access was given back is
- * kept, and a pass or a page from before it is refused from then on. The person signs in again, and
- * their employees get new passes with the next turn that starts. Work that was queued or waiting for
- * their decision is void as well (`./void-waiting.ts`): it says so, and they ask for it again.
- *
- * This is the same for every way of taking a whole account away, temporary or for good. What differs
- * between those is what else is lost. A suspension leaves connections and paired computers where they
- * were, and switches the person's routines off for them to switch on again (`suspendTenant`). A removal
- * and a directory's deactivation retire the apps and outside accounts the person had connected, and
- * their computers have to be paired again (`retireOwnedAccounts`, identity/retire.ts); a chat account
- * they had bound to dispatch from stays bound, and is refused only while they are out.
- */
-
-/**
- * How long the moment of a return is kept: as long as the two things compared with it can last, a model
- * pass and a chain of page renewals, both twelve hours.
- */
-export const LONGEST_PASS_MS = 12 * 60 * 60 * 1000;
-
-/** The row the moment is kept in, one per person: a value with an expiry, which this table is for. */
-const returnedKey = (userId: string) => `access-returned:${userId}`;
-
-/** How long a return waits for a row somebody else holds. It fails then, and the person stays out. */
-const LOCK_WAIT = "10s";
-
-/** A return, and somebody's event or worker, that took the same rows in another order: tried again. */
-const DEADLOCK = "40P01";
-const TRIES = 3;
-
-/**
- * Take away what keeps this person out, and with it what is left from before. `change` is the caller's
- * part, answering whether there was anything to take away. Both happen or neither does, so a failure
- * leaves them out rather than half let in, and nothing they do once they are back is taken for old.
- *
- * Whoever lifts a ban goes through here, one at a time for one person: a second return waits for the
- * first, and then finds them in and leaves alone what they have started since. Nothing is ended for
- * somebody who was not out, or whom another ban still keeps out.
- */
-export async function letBackIn(
-  database: Database,
-  userId: string,
-  change: (transaction: Transaction) => Promise<boolean>,
-): Promise<boolean> {
-  for (let attempt = 1; ; attempt += 1)
-    try {
-      return await runAsTenant("platform", () =>
-        database.transaction(async (transaction) => {
-          await transaction.execute(
-            sql`select set_config('lock_timeout', ${LOCK_WAIT}, true)`,
-          );
-          await transaction.execute(
-            sql`select pg_advisory_xact_lock(hashtextextended(${`access:${userId}`}, 0))`,
-          );
-          const out = await isAccessRevoked(transaction, userId);
-          if (!(await change(transaction))) return false;
-          if (out && !(await isAccessRevoked(transaction, userId)))
-            await endHandedOut(transaction, userId);
-          return true;
-        }),
-      );
-    } catch (error) {
-      if (attempt === TRIES || sqlState(error) !== DEADLOCK) throw error;
-    }
-}
-
-/** What {@link letBackIn} ends, for a caller who lets many in with one change of its own. */
-export async function endHandedOut(
-  database: Database | Transaction,
-  userId: string,
-): Promise<void> {
-  // Loaded here: it reaches the queue and most of what works from it, and those ask this file.
-  const { voidWaitingWork } = await import("./void-waiting");
-  await runAsTenant("platform", () =>
-    database.transaction(async (transaction) => {
-      // First: it takes the locks of queues that workers are at.
-      await voidWaitingWork(transaction, userId);
-      // Deleted by the ban too; one written at the same instant, by a sign-in it raced, was not.
-      await transaction.delete(sessions).where(eq(sessions.userId, userId));
-      // A desktop app's one-time code names the person alone, not the sign-in that made it.
-      await transaction
-        .delete(verifications)
-        .where(
-          and(
-            like(verifications.identifier, "electron:%"),
-            sql`position(${`"userId":${JSON.stringify(userId)}`} in ${verifications.value}) > 0`,
-          ),
-        );
-      // Nor do the codes that pair a computer or bind a chat account: whoever sends one is the other end
-      // of it from then on.
-      await transaction
-        .delete(devicePairCodes)
-        .where(
-          and(
-            eq(devicePairCodes.tenantId, userId),
-            isNull(devicePairCodes.usedAt),
-          ),
-        );
-      await transaction
-        .delete(chatLinkCodes)
-        .where(
-          and(
-            eq(chatLinkCodes.userId, userId),
-            isNull(chatLinkCodes.consumedAt),
-          ),
-        );
-      await transaction
-        .delete(deliveryChallenges)
-        .where(
-          and(
-            eq(deliveryChallenges.ownerUserId, userId),
-            isNull(deliveryChallenges.consumedAt),
-          ),
-        );
-      await transaction
-        .delete(identityLinkChallenges)
-        .where(eq(identityLinkChallenges.userId, userId));
-      // Nor does an invitation they sent let anybody in once they are back. The deny list withdraws those
-      // itself (migration 0019); one who was out by their 熊宝 account alone is not on it.
-      await transaction
-        .update(signupInvitations)
-        .set({ revokedAt: sql`now()` })
-        .where(
-          and(
-            eq(signupInvitations.invitedBy, userId),
-            isNull(signupInvitations.acceptedAt),
-            isNull(signupInvitations.revokedAt),
-          ),
-        );
-      // Nor is an app's consent somebody was in the middle of giving finished by whoever comes back.
-      await transaction
-        .update(pendingAuthorizations)
-        .set({
-          completedAt: sql`date_trunc('milliseconds', now())`,
-          outcome: "withdrawn",
-        })
-        .where(
-          and(
-            eq(pendingAuthorizations.actorId, userId),
-            isNull(pendingAuthorizations.completedAt),
-          ),
-        );
-      // An 「允许一次」 for a shared employee that was not used up; the standing ones stay.
-      await transaction
-        .delete(teamBotConsents)
-        .where(
-          and(
-            eq(teamBotConsents.userId, userId),
-            eq(teamBotConsents.decision, "once"),
-          ),
-        );
-      // A phone signed in back then is signed out, and is sent nothing until its notifications are
-      // switched on again there.
-      await transaction
-        .update(pushDevices)
-        .set({ enabled: false })
-        .where(eq(pushDevices.ownerUserId, userId));
-      // The database's clock, as the rows it is compared with have it.
-      const [moment] = (await transaction.execute(
-        sql`select floor(extract(epoch from clock_timestamp()) * 1000)::float8 as "at"`,
-      )) as unknown as { at: number }[];
-      const at = Number(moment?.at);
-      const kept = {
-        value: String(at),
-        expiresAt: new Date(at + LONGEST_PASS_MS),
-      };
-      const key = returnedKey(userId);
-      await transaction
-        .insert(verifications)
-        .values({ id: key, identifier: key, ...kept })
-        .onConflictDoUpdate({ target: verifications.id, set: kept });
-    }),
-  );
-}
-
-/**
- * Unpair every computer of somebody removed for good: none of the tokens handed out opens anything
- * again, also not once they are let back in, and an open connection is closed by the check it is asked
- * within the second (`validateConnections`, devices/channel.ts). The computers stay listed, with their
- * folders and the employees tied to them, and pairing one again carries on where it was.
- */
-export async function unpairComputers(
-  database: Pick<Database, "update">,
-  userId: string,
-): Promise<void> {
-  await database
-    .update(registeredDevices)
-    // Not the hash of any token.
-    .set({ tokenHash: `unpaired:${randomUUID()}`, updatedAt: new Date() })
-    .where(eq(registeredDevices.tenantId, userId));
-}
-
-/** When this person was last let back in, or undefined when nothing handed out can predate it. */
-export async function accessReturnedAt(
-  database: Database,
-  userId: string,
-): Promise<number | undefined> {
-  const [row] = await runAsTenant("platform", () =>
-    database
-      .select({ value: verifications.value })
-      .from(verifications)
-      .where(eq(verifications.id, returnedKey(userId)))
-      .limit(1),
-  );
-  return row ? Number(row.value) : undefined;
-}
-
-/** Whether this person has had access without a break since `at`: not banned now, nor in between. */
-export async function accessHeldSince(
-  database: Database,
-  userId: string,
-  at: number,
-): Promise<boolean> {
-  if (await isAccessRevoked(database, userId)) return false;
-  const returned = await accessReturnedAt(database, userId);
-  return returned === undefined || at > returned;
-}
-
-/**
- * Whether work for this person must stop: their access is gone, or it was since the work began waiting.
- * What claims work names that moment (`workingFrom`); without one, only whether they are out now.
- */
-export async function accessLost(
-  database: Database,
-  userId: string,
-  since: number | undefined = workingSince(userId),
-): Promise<boolean> {
-  return since === undefined
-    ? isAccessRevoked(database, userId)
-    : !(await accessHeldSince(database, userId, since));
-}

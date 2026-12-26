@@ -10,8 +10,7 @@ import { nextNoteOrder } from "./note-order";
  * - `acp.diff`：一个工具调用改了哪些文件，`{toolCallId, files: {path, added, removed}[], status?}`，同一个调用
  *   往前走时会再报一次；`status` 是带着它的那次更新里调用的状态。先报了改动、后来才结束的调用，结束时
  *   （`completed`、`failed`）再补一条 `{toolCallId, files: [], status}`；
- * - `acp.interrupted`：电脑关机、这一轮中断了，`{turnId, prompt}`，`prompt` 是这一轮派的原话；是账号停用过才断的，
- *   另带 `reason: "suspended"`。
+ * - `acp.interrupted`：电脑关机、这一轮中断了，`{turnId, prompt}`，`prompt` 是这一轮派的原话。
  *
  * 这里听代理的事件流（实时的一轮，和进入对话时 `connect` 重放的历史都走这条），按轮次记下这三样，每样记在
  * 它第一次出现时对话里最后那条消息后面（`anchor`），对话里就画在那一行下面。同一轮再来的计划换掉旧的，
@@ -42,8 +41,6 @@ export type AcpCard =
       kind: "interrupted";
       turnId: string | null;
       prompt: string;
-      /** 账号停用过才断的，不是电脑关机。 */
-      suspended: boolean;
       /**
        * 这一轮之后对话里又开始过别的轮次（重新派过，或者又说了别的）：只有最后一轮的中断卡能「重新派」，
        * 重放历史时也一样，免得几天前的活被再派一遍。
@@ -245,7 +242,6 @@ export function createAcpCardTracker(): AcpCardTracker {
         anchor,
         turnId: typeof body?.turnId === "string" ? body.turnId : null,
         prompt,
-        suspended: body?.reason === "suspended",
         superseded: false,
       });
     }

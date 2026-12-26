@@ -1,31 +1,14 @@
-import { Database as Sqlite } from "bun:sqlite";
 import { afterAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { createRunnerExecutor } from "../../runner/src/execute";
 import { createActionJournal } from "../../runner/src/journal";
 import { createRootRegistry } from "../../runner/src/roots";
-import { DECLINED_BY_PERSON } from "../../shared/approval-outcomes";
-import { TOOL_DISABLED } from "../src/approvals/policy";
-import { createApprovalService } from "../src/approvals/service";
-import { createApprovalStore } from "../src/approvals/store";
-import {
-  type ApprovalContinuation,
-  ApprovalRefusedError,
-  approvalAction,
-  withApprovalContext,
-} from "../src/approvals/types";
-import { computerActionIdentity } from "../src/computer/action-identity";
-import { personSeat } from "../src/computer/computer-key";
-import { createComputerGateway } from "../src/computer/gateway";
-import { HeadlessToolSuspension } from "../src/computer/headless-tools";
-import { createRunnerTransport } from "../src/computer/runner-transport";
 import { createDatabase } from "../src/db/client";
 import {
-  approvalRequests,
   devicePairCodes,
   registeredDevices,
   revokedAccess,
@@ -42,6 +25,21 @@ import {
   runnerOpen,
 } from "../src/devices/socket";
 import { createDeviceStore } from "../src/devices/store";
+import { TOOL_DISABLED } from "../src/approvals/policy";
+import { createApprovalService } from "../src/approvals/service";
+import { createApprovalStore } from "../src/approvals/store";
+import {
+  type ApprovalContinuation,
+  ApprovalRefusedError,
+  withApprovalContext,
+} from "../src/approvals/types";
+import { personSeat } from "../src/computer/computer-key";
+import { createComputerGateway } from "../src/computer/gateway";
+import { HeadlessToolSuspension } from "../src/computer/headless-tools";
+import { createRunnerTransport } from "../src/computer/runner-transport";
+import { computerActionIdentity } from "../src/computer/action-identity";
+import { Database as Sqlite } from "bun:sqlite";
+import { mkdir, stat } from "node:fs/promises";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -234,11 +232,13 @@ test("unknown online outcomes block fresh identities across replicas until the o
   expect(await readFile(join(root, "proof.txt"), "utf8")).toBe("one\n");
 
   await runAsTenant(target.tenantId, () =>
-    database.insert(users).values({
-      id: target.tenantId,
-      email: `${target.tenantId}@example.test`,
-      name: "Owner",
-    }),
+    database
+      .insert(users)
+      .values({
+        id: target.tenantId,
+        email: `${target.tenantId}@example.test`,
+        name: "Owner",
+      }),
   );
   const store = createDeviceStore(database);
   const code = await store.mintPairCode(target.tenantId, target.tenantId);
@@ -253,11 +253,7 @@ test("unknown online outcomes block fresh identities across replicas until the o
     createDeviceRoutes(
       store,
       async (context, next) => {
-        context.set("actor", {
-          id: actorId,
-          email: `${actorId}@example.test`,
-          role: "user",
-        });
+        context.set("actor", { id: actorId, email: `${actorId}@example.test`, role: "user" });
         await next();
       },
       replica,
@@ -560,8 +556,6 @@ async function governedRunner(
     hostCommandsCap?: "allow" | "ask" | "never";
     /** Story RES2: the coworker works in a writable project folder on the machine. */
     project?: boolean;
-    /** A second machine of the same person, which `move` sends the coworker's next calls to. */
-    second?: boolean;
   } = {},
 ) {
   const { root, target } = await fixture();
@@ -604,37 +598,15 @@ async function governedRunner(
       frames += 1;
       void journal
         .execute("sec1/device", frame.key ?? frame.id, frame, execute)
-        .then((outcome) =>
-          channel.settle(target, { id: frame.id, ...outcome }),
-        );
+        .then((outcome) => channel.settle(target, { id: frame.id, ...outcome }));
     },
   });
-  const secondTarget = { tenantId: target.tenantId, deviceId: "laptop" };
-  let current = target;
-  let secondFrames = 0;
-  const secondRoot = join(root, "second");
-  await mkdir(secondRoot, { recursive: true });
-  const executeOnSecond = createRunnerExecutor(secondRoot);
-  const secondConnection = options.second
-    ? channel.attach(secondTarget, {
-        send(raw) {
-          const frame = JSON.parse(raw);
-          if (frame.type !== "action") return;
-          secondFrames += 1;
-          void executeOnSecond(frame).then((outcome) =>
-            channel.settle(secondTarget, { id: frame.id, ...outcome }),
-          );
-        },
-      })
-    : undefined;
   const gateway = createComputerGateway({
     provider: {
       name: "unused",
       isolation: "per-person",
       locate: async () => {
-        throw new Error(
-          "A paired machine is never located through the provider.",
-        );
+        throw new Error("A paired machine is never located through the provider.");
       },
       status: async (seat) => ({ botId: seat.botId, state: "ready" }),
       list: async () => [],
@@ -642,7 +614,7 @@ async function governedRunner(
       reset: async () => ({ cleared: false }),
     },
     transport: createRunnerTransport(channel),
-    resolveDevice: async () => current,
+    resolveDevice: async () => target,
     ...(projectRoot
       ? {
           projects: {
@@ -663,11 +635,10 @@ async function governedRunner(
     command: string,
     toolName = "computer_run_command",
     args: Record<string, unknown> = { command },
-    call = command,
   ): ApprovalContinuation => ({
     runId: `${botId}-run`,
     threadId: `${botId}-thread`,
-    toolCallId: `${botId}-call-${call}`,
+    toolCallId: `${botId}-call-${command}`,
     toolName,
     args,
     messages: [],
@@ -676,10 +647,10 @@ async function governedRunner(
     forwardedProps: {},
     initiator: { kind: "routine", id: `${botId}-routine` },
   });
-  const run = (command: string, call = command) =>
+  const run = (command: string) =>
     runAsTenant(target.tenantId, () =>
-      withApprovalContext(context(command, undefined, undefined, call), () =>
-        computerActionIdentity.run(`${botId}-call-${call}`, () =>
+      withApprovalContext(context(command), () =>
+        computerActionIdentity.run(`${botId}-call-${command}`, () =>
           gateway.runCommand(
             personSeat(target.tenantId, botId),
             { id: target.tenantId, userId: target.tenantId },
@@ -723,16 +694,9 @@ async function governedRunner(
     projectFolder,
     frames: () => frames,
     journalRows,
-    /** The coworker's next calls go to the person's other machine, or back to the first one. */
-    move: (to: "first" | "second") => {
-      current = to === "second" ? secondTarget : target;
-    },
-    secondRoot,
-    secondFrames: () => secondFrames,
     close: () => {
       journal.close();
       channel.detach(connection);
-      if (secondConnection) channel.detach(secondConnection);
     },
   };
 }
@@ -750,9 +714,7 @@ test("SEC1: a runner command the employee disabled is refused at the gate; the r
       }),
     );
     await mkdir(join(runner.root, "keep"));
-    const refused = await runner
-      .run("rm -rf keep")
-      .catch((error: unknown) => error);
+    const refused = await runner.run("rm -rf keep").catch((error: unknown) => error);
     expect(refused).toBeInstanceOf(ApprovalRefusedError);
     expect((refused as Error).message).toBe(TOOL_DISABLED);
     // A harmless command is refused just the same: the tool itself is off.
@@ -776,9 +738,7 @@ test("SEC1: a dangerous runner command waits for approval with no frame sent, th
   try {
     await mkdir(join(runner.root, "scratch"));
     await Bun.write(join(runner.root, "scratch", "data.txt"), "x");
-    const held = await runner
-      .run("rm -rf scratch")
-      .catch((error: unknown) => error);
+    const held = await runner.run("rm -rf scratch").catch((error: unknown) => error);
     expect(held).toBeInstanceOf(HeadlessToolSuspension);
     expect(runner.frames()).toBe(0);
     expect(runner.journalRows()).toBe(0);
@@ -831,9 +791,7 @@ test("SEC1: with the team's host-command cap at never, a runner command is refus
 test("SEC1: with the cap at ask, a harmless runner command waits for approval and sends nothing (D5)", async () => {
   const runner = await governedRunner({ hostCommandsCap: "ask" });
   try {
-    await expect(runner.run("ls")).rejects.toBeInstanceOf(
-      HeadlessToolSuspension,
-    );
+    await expect(runner.run("ls")).rejects.toBeInstanceOf(HeadlessToolSuspension);
     expect(runner.frames()).toBe(0);
     const [request] = await runAsTenant(runner.target.tenantId, () =>
       runner.store.list(runner.target.tenantId),
@@ -849,9 +807,7 @@ test("RES2: a dangerous command in the coworker's project folder waits for appro
   try {
     await mkdir(join(runner.projectFolder, "build"));
     await mkdir(join(runner.root, "build"));
-    const held = await runner
-      .run("rm -rf build")
-      .catch((error: unknown) => error);
+    const held = await runner.run("rm -rf build").catch((error: unknown) => error);
     expect(held).toBeInstanceOf(HeadlessToolSuspension);
     expect(runner.frames()).toBe(0);
     expect(runner.journalRows()).toBe(0);
@@ -897,149 +853,9 @@ test("RES2: writing a file that may hold secrets in the project folder asks firs
     await expect(stat(join(runner.projectFolder, ".env"))).rejects.toThrow();
     // An ordinary file in the project is written there without asking.
     await expect(runner.write("README.md", "# 项目\n")).resolves.toBeTruthy();
-    expect(
-      await readFile(join(runner.projectFolder, "README.md"), "utf8"),
-    ).toBe("# 项目\n");
-  } finally {
-    runner.close();
-  }
-});
-
-/*
- * AN APPROVAL IS FOR ONE COMPUTER (2026-12-26). The coworker's next call can go to another of the
- * person's machines (another task, a restart, a removed machine): what they allowed on the first one
- * is asked about again there, and never carried out unasked.
- */
-test("a command allowed on one machine is not run on another one, and still runs once on its own", async () => {
-  const runner = await governedRunner({ second: true });
-  const owner = runner.target.tenantId;
-  const requests = () => runAsTenant(owner, () => runner.store.list(owner));
-  const allow = (id: string | undefined) =>
-    runAsTenant(owner, () =>
-      runner.service.decide(owner, id as string, "allow_once", "web"),
+    expect(await readFile(join(runner.projectFolder, "README.md"), "utf8")).toBe(
+      "# 项目\n",
     );
-  try {
-    for (const root of [runner.root, runner.secondRoot])
-      await mkdir(join(root, "scratch"));
-    await expect(runner.run("rm -rf scratch")).rejects.toBeInstanceOf(
-      HeadlessToolSuspension,
-    );
-    const [asked] = await requests();
-    expect(asked?.action.machine).toBe(runner.target.deviceId);
-    await allow(asked?.id);
-
-    runner.move("second");
-    await expect(runner.run("rm -rf scratch")).rejects.toThrow("has changed");
-    expect([runner.frames(), runner.secondFrames()]).toEqual([0, 0]);
-    expect(
-      (await stat(join(runner.secondRoot, "scratch"))).isDirectory(),
-    ).toBeTrue();
-
-    // The first answer still stands for the machine it was given for, once.
-    runner.move("first");
-    await expect(runner.run("rm -rf scratch")).resolves.toMatchObject({
-      exitCode: 0,
-    });
-    expect([runner.frames(), runner.secondFrames()]).toEqual([1, 0]);
-    await expect(stat(join(runner.root, "scratch"))).rejects.toThrow();
-
-    // Tried again on the other machine, it is a question of its own, about that machine.
-    runner.move("second");
-    await expect(runner.run("rm -rf scratch", "again")).rejects.toBeInstanceOf(
-      HeadlessToolSuspension,
-    );
-    const second = (await requests()).find((each) => each.id !== asked?.id);
-    expect(second).toMatchObject({
-      status: "pending",
-      action: { machine: "laptop" },
-    });
-    expect(second?.action.actionDigest).not.toBe(asked?.action.actionDigest);
-    expect(runner.secondFrames()).toBe(0);
-    expect(
-      (await stat(join(runner.secondRoot, "scratch"))).isDirectory(),
-    ).toBeTrue();
-  } finally {
-    runner.close();
-  }
-});
-
-test("a request kept before computers were named is asked about again after the upgrade, on whichever machine", async () => {
-  const runner = await governedRunner({ second: true });
-  const owner = runner.target.tenantId;
-  try {
-    await mkdir(join(runner.root, "scratch"));
-    await expect(runner.run("rm -rf scratch")).rejects.toBeInstanceOf(
-      HeadlessToolSuspension,
-    );
-    const [asked] = await runAsTenant(owner, () => runner.store.list(owner));
-    if (!asked) throw new Error("Nothing was asked.");
-    // The row as the version before wrote it: the same action and its digest, with no computer.
-    const { machine: _machine, ...before } = asked.action;
-    const { actionDigest } = approvalAction(before);
-    await runAsTenant(owner, () =>
-      database
-        .update(approvalRequests)
-        .set({ action: { ...before, actionDigest }, actionDigest })
-        .where(eq(approvalRequests.id, asked.id)),
-    );
-    await runAsTenant(owner, () =>
-      runner.service.decide(owner, asked.id, "allow_once", "web"),
-    );
-    await expect(runner.run("rm -rf scratch")).rejects.toThrow("has changed");
-    expect([runner.frames(), runner.secondFrames()]).toEqual([0, 0]);
-    expect((await stat(join(runner.root, "scratch"))).isDirectory()).toBeTrue();
-    await expect(runner.run("rm -rf scratch", "again")).rejects.toBeInstanceOf(
-      HeadlessToolSuspension,
-    );
-  } finally {
-    runner.close();
-  }
-});
-
-/*
- * What a standing answer and a "no" cover is not about the computer, as before: "Always allow here"
- * and "Allow for this conversation" are for this coworker, tool and place on all of the person's
- * machines, and a declined action stays declined on the other one until they have spoken again.
- */
-test("a standing answer, and a no, hold on the person's other machine too", async () => {
-  for (const decision of ["allow_always", "allow_conversation"] as const) {
-    const runner = await governedRunner({ second: true });
-    const owner = runner.target.tenantId;
-    try {
-      await runAsTenant(owner, () => runner.store.setEnabled(owner, true));
-      await expect(runner.run("pwd")).rejects.toBeInstanceOf(
-        HeadlessToolSuspension,
-      );
-      const [asked] = await runAsTenant(owner, () => runner.store.list(owner));
-      await runAsTenant(owner, () =>
-        runner.service.decide(owner, asked?.id as string, decision, "web"),
-      );
-      runner.move("second");
-      await expect(runner.run("ls", "later")).resolves.toMatchObject({
-        exitCode: 0,
-      });
-      expect([runner.frames(), runner.secondFrames()]).toEqual([0, 1]);
-    } finally {
-      runner.close();
-    }
-  }
-  const runner = await governedRunner({ second: true });
-  const owner = runner.target.tenantId;
-  try {
-    await expect(runner.run("rm -rf scratch")).rejects.toBeInstanceOf(
-      HeadlessToolSuspension,
-    );
-    const [asked] = await runAsTenant(owner, () => runner.store.list(owner));
-    await runAsTenant(owner, () =>
-      runner.service.decide(owner, asked?.id as string, "deny", "web"),
-    );
-    runner.move("second");
-    const refused = await runner
-      .run("rm -rf scratch", "again")
-      .catch((error: unknown) => error);
-    expect(refused).toBeInstanceOf(ApprovalRefusedError);
-    expect((refused as Error).message).toBe(DECLINED_BY_PERSON);
-    expect([runner.frames(), runner.secondFrames()]).toEqual([0, 0]);
   } finally {
     runner.close();
   }

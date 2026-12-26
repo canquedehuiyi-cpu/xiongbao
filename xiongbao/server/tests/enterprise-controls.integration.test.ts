@@ -920,18 +920,6 @@ describe("SSO required", () => {
         { value: true },
       );
       expect(refused.status).toBe(409);
-      // Nor where only 熊宝 accounts sign in: each would close the other's way in.
-      controls.deps.accountOnly = true;
-      const both = await put(
-        asAdmin,
-        "/api/admin/enterprise/settings/ssoRequired",
-        { value: true },
-      );
-      controls.deps.accountOnly = false;
-      expect(both.status).toBe(409);
-      expect(((await both.json()) as { error: string }).error).toContain(
-        "XIONGBAO_ACCOUNT_ONLY",
-      );
       expect(
         await asPlatform(() =>
           database
@@ -1212,7 +1200,6 @@ describe("SCIM 2.0 through Better Auth", () => {
           trustedOrigins: [],
           initialAdminEmails: [],
           allowedEmailDomains: [],
-          signUp: "open",
           google: { clientId: "id", clientSecret: "secret" },
         },
         keyEncryptionKey: Buffer.alloc(32, 7).toString("base64"),

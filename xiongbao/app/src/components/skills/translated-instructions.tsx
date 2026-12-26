@@ -1,25 +1,15 @@
-import { TranslateButton } from "@/components/translations/translate-button";
 import { useZh } from "@/lib/translations/queries";
 
 /**
  * A skill's instructions in Chinese, for reading, when they were written in English and a translation
  * exists. Folded, under the field, because the field above keeps the original: that is what the
  * skill gives a model and what an edit changes, and a translation saved over it would quietly change
- * how the skill behaves. With none yet, it is offered: a skill's text goes to a model for this only
- * when its reader asks.
+ * how the skill behaves.
  */
-export function TranslatedInstructions({
-  text,
-  also,
-}: {
-  text: string;
-  /** Translated along with it: the name and the one line drawn above. */
-  also?: readonly string[];
-}) {
+export function TranslatedInstructions({ text }: { text: string }) {
   const zh = useZh();
   const translated = zh(text);
-  if (translated === text)
-    return <TranslateButton also={also} texts={[text]} what="这个技能的说明" />;
+  if (!text.trim() || translated === text) return null;
   return (
     <details
       className="rounded-md border border-border bg-muted/40 px-3 py-2 text-sm"

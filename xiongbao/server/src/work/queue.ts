@@ -29,13 +29,10 @@
  * work itself runs in it — which is the difference between posting a coworker's reply and filing it
  * under the platform, where nobody is looking.
  */
-import { and, eq, gte, inArray, isNull, like, lt, or, sql } from "drizzle-orm";
+import { and, eq, gte, isNull, like, lt, or, sql } from "drizzle-orm";
 import postgres from "postgres";
 import type { Database } from "../db/client";
 import { workItems } from "../db/schema";
-import { NOBODY_TENANTS } from "../db/schema/tenant";
-import { consentGiven } from "../legal/gate";
-import { accessNotRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
 
 /**
@@ -103,11 +100,6 @@ export type WorkItem = {
    */
   tenantId: string;
   payload: Record<string, unknown>;
-  /**
-   * When it was offered. What the person asked for before their access was taken away is void once they
-   * are back, and a worker that holds the item by then can tell only from this (`tenant/working-since.ts`).
-   */
-  createdAt?: Date;
   /**
    * How many times this has been handed out, including now.
    *
@@ -177,12 +169,6 @@ export type WorkQueue = {
      * used its tries up is over, and holds nobody back). Every kind of a line names the others.
      */
     inLineWith?: Readonly<Record<string, number>>;
-    /**
-     * Leave the items of people who have yet to agree to the terms in force where they are
-     * (`legal/gate.ts`): for work that was asked for once and would be lost if it were refused. No try is
-     * spent, such an item holds nobody else's line, and the first claim after they agree takes it.
-     */
-    keepUntilAgreed?: boolean;
   }) => Promise<WorkItem[]>;
   /** Keep a claim alive while the work runs. False means it was already taken away. */
   renew: (input: {
@@ -345,14 +331,7 @@ export function createWorkQueue(database: Database): WorkQueue {
       maxAttempts = DEFAULT_MAX_ATTEMPTS,
       oneAtATimeBy,
       inLineWith = {},
-      keepUntilAgreed = false,
     }) {
-      const given = keepUntilAgreed ? consentGiven(workItems.tenantId) : null;
-      const agreed = given
-        ? // Handed out for somebody whose access was removed as well: nothing runs for them (each loop asks
-          // first), and what waits on a decision of theirs has to be told so and closed.
-          sql`(${inArray(workItems.tenantId, [...NOBODY_TENANTS])} or ${given} or not ${accessNotRevoked(workItems.tenantId)})`
-        : null;
       const lineFields = [oneAtATimeBy ?? []].flat();
       const caps = Object.entries({ ...inLineWith, [kind]: maxAttempts }).sort(
         ([a], [b]) => (a < b ? -1 : 1),
@@ -435,7 +414,6 @@ export function createWorkQueue(database: Database): WorkQueue {
                       caps.map(([name]) => sql`${name}`),
                       sql`, `,
                     )})
-                    ${agreed ? sql`and ("lease_until" > now() or ${agreed})` : sql``}
                 ) as "unfinished"
               ) as "lines"
               where "free"
@@ -449,7 +427,6 @@ export function createWorkQueue(database: Database): WorkQueue {
             and "attempts" < ${maxAttempts}
             and "run_at" <= now()
             and ("lease_until" is null or "lease_until" <= now())
-            ${agreed ? sql`and ${agreed}` : sql``}
             ${inLine}
           order by "run_at" asc
           limit ${limit}
@@ -485,7 +462,6 @@ export function createWorkQueue(database: Database): WorkQueue {
                 key: workItems.key,
                 tenantId: workItems.tenantId,
                 payload: workItems.payload,
-                createdAt: workItems.createdAt,
                 attempts: workItems.attempts,
               });
             if (updated) {
@@ -494,7 +470,6 @@ export function createWorkQueue(database: Database): WorkQueue {
                 key: updated.key,
                 tenantId: updated.tenantId,
                 payload: (updated.payload ?? {}) as Record<string, unknown>,
-                createdAt: updated.createdAt,
                 attempts: updated.attempts,
               });
             }

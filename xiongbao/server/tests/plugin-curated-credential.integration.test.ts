@@ -11,8 +11,8 @@ import {
   createPluginStore,
 } from "../src/plugins/store";
 import { createAdminRequest, seedAdministrator } from "./support/admin-request";
-import { credentialDouble } from "./support/credential-double";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
+import { credentialDouble } from "./support/credential-double";
 
 /**
  * Which credential a curated server is allowed to be pointed at.

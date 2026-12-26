@@ -39,7 +39,8 @@ export function PausedWorkNotice() {
   return (
     <div className="pb-[14px]" role="status">
       <WorkNote>
-        账号停用或注销后，有 {data.items.length} 件任务暂停了，不会自己恢复。
+        熊宝账号停用或注销后，有 {data.items.length}{" "}
+        件任务暂停了，不会自己恢复。
         <Link
           className="underline underline-offset-4"
           hash="xiongbao-account"

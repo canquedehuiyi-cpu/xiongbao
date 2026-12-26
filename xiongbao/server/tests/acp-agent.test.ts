@@ -39,11 +39,6 @@ import {
 import { createDatabase } from "../src/db/client";
 import { tasks, threadRunEvents, threadRuns, threads } from "../src/db/schema";
 import {
-  configureConsentGate,
-  consentDue,
-  LegalConsentRequiredError,
-} from "../src/legal/gate";
-import {
   createTaskProjector,
   deliverableFromEvents,
 } from "../src/tasks/projector";
@@ -561,109 +556,6 @@ describe("DeviceAcpAgent", () => {
     expect(t.turns.rows[0]?.status).toBe("interrupted");
   });
 
-  /*
-   * Suspended and back: the computer stops the turn whose pass went void, or no longer knows it. The
-   * machine was on all along, and "电脑关机" would send the person looking at the wrong thing.
-   */
-  describe("a turn cut because its person's account was suspended says so", () => {
-    const interruptedRun = async (
-      extra: Partial<DeviceAcpAgentConfig>,
-      adopted = false,
-    ) => {
-      const t = setup();
-      let run: ReturnType<typeof watch>;
-      let turnId: string;
-      if (adopted) {
-        await t.turns.enqueue({
-          ...t.target,
-          agentId: "agent-1",
-          threadId: "thread-1",
-          turnId: "turn-old",
-          prompt: { content: [{ type: "text", text: "把测试跑完" }] },
-        });
-        const claimed = await t.turns.claim("tenant-a", "turn-old");
-        if (!claimed) throw new Error("not claimed");
-        run = watch(
-          t.agent({ ...extra, claimed, adopted: true }),
-          input("把测试跑完"),
-        );
-        turnId = "turn-old";
-      } else {
-        run = watch(t.agent(extra), input("把测试跑完"));
-        await until(() => t.sent("acp.open").length === 1, "acp.open");
-        await t.device({ type: "acp.session", sessionId: "s", loaded: true });
-        await until(() => t.sent("acp.prompt").length === 1, "acp.prompt");
-        turnId = String(t.sent("acp.prompt")[0]?.turnId);
-      }
-      await t.device(
-        end(turnId, { stopReason: "interrupted", interrupted: true }),
-      );
-      await until(() => run.state.done, "the run to end");
-      expect(run.events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
-      const card = run.events.find(
-        (event) =>
-          event.type === EventType.CUSTOM && event.name === "acp.interrupted",
-      );
-      return { text: texts(run.events), card: card?.value, turnId };
-    };
-    const SAID = "账号停用过，这件活中断了。";
-
-    test("asked for the hirer, since the run began", async () => {
-      const asked: [string, number][] = [];
-      const before = Date.now();
-      const { text, card, turnId } = await interruptedRun({
-        accessHeldSince: async (person, at) => {
-          asked.push([person, at]);
-          return false;
-        },
-      });
-      expect(text).toBe(SAID);
-      expect(card).toEqual({
-        turnId,
-        prompt: "把测试跑完",
-        reason: "suspended",
-      });
-      expect(asked).toHaveLength(1);
-      expect(asked[0]?.[0]).toBe("user-1");
-      expect(asked[0]?.[1]).toBeGreaterThanOrEqual(before);
-      expect(asked[0]?.[1]).toBeLessThanOrEqual(Date.now());
-    });
-
-    test("a turn followed after a restart is as old as the turn", async () => {
-      let at = 0;
-      const { text } = await interruptedRun(
-        {
-          accessHeldSince: async (_person, since) => {
-            at = since;
-            return false;
-          },
-        },
-        true,
-      );
-      expect(text).toBe(SAID);
-      // The test store's clock, which is not this machine's.
-      expect(at).toBeGreaterThan(0);
-      expect(at).toBeLessThan(Date.now() - 60_000);
-    });
-
-    test("access never lost, or an answer that does not come: the computer", async () => {
-      for (const accessHeldSince of [
-        async () => true,
-        async () => {
-          throw new Error("no database");
-        },
-        () => new Promise<boolean>(() => {}),
-      ]) {
-        const { text, card, turnId } = await interruptedRun({
-          accessHeldSince,
-          deliverySettleMs: 20,
-        });
-        expect(text).toBe("电脑关机，这件活中断了。");
-        expect(card).toEqual({ turnId, prompt: "把测试跑完" });
-      }
-    });
-  });
-
   test("one cancel backstop interrupting several turns of the employee ends each run", async () => {
     const t = setup();
     const runs = ["thread-1", "thread-2"].map((threadId) =>
@@ -1058,81 +950,6 @@ describe("startQueuedTurn", () => {
           message.content.includes("依赖已升级"),
       ),
     ).toBe(true);
-  });
-
-  test("a turn already on the computer is followed to its end while its hirer has yet to agree; a queued one is not started", async () => {
-    configureConsentGate({
-      version: `acp-agent-${suite}`,
-      contentDigest: "",
-      due: async (id) => id === dbTenant,
-    });
-    try {
-      const t = setup({ tenantId: dbTenant });
-      const announced: { text: string; failed: boolean }[] = [];
-      const starter = createAcpTurnStarter({
-        database,
-        turns: t.turns,
-        // Asked before every turn, as index.ts wires it.
-        runner: new PostgresAgentRunner(
-          database,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          async (_agentId, run) =>
-            (await consentDue(run.ownerUserId))
-              ? new LegalConsentRequiredError()
-              : null,
-        ),
-        employeeFor: async () => ({
-          id: "agent-1",
-          name: "小码",
-          ownerUserId: dbTenant,
-          deviceId: "laptop",
-          harness: "codex",
-          workdirRef: "fld_work",
-          persona: "",
-        }),
-        agentFor: (_employee, row, adopted) =>
-          t.agent({ claimed: row, ...(adopted ? { adopted: true } : {}) }),
-        announce: async ({ text, failed }) => {
-          announced.push({ text, failed });
-        },
-      });
-      const stored = async (
-        name: string,
-        status: AcpTurnRow["status"],
-      ): Promise<AcpTurnRow> => {
-        const turnId = `turn-${name}-${suite}`;
-        await t.turns.enqueue({
-          tenantId: dbTenant,
-          agentId: "agent-1",
-          threadId: `thread-${suite}-${name}`,
-          deviceId: "laptop",
-          turnId,
-          prompt: [{ type: "text", text: "修一下登录页" }],
-        });
-        await t.turns.setStatus(dbTenant, turnId, status);
-        return (await t.turns.get(dbTenant, turnId)) as AcpTurnRow;
-      };
-
-      await expect(
-        starter(await stored("terms-queued", "sent")),
-      ).rejects.toBeInstanceOf(LegalConsentRequiredError);
-
-      const row = await stored("terms-running", "running");
-      expect(await starter.adopt(row)).toBe(true);
-      const { threadId, turnId } = row;
-      await t.device({ threadId, ...chunk(1, turnId, "登录页修好了。") });
-      await t.device({ threadId, ...end(turnId) });
-      await until(() => announced.length > 0, "the answer to be announced");
-      expect(announced).toEqual([{ text: "登录页修好了。", failed: false }]);
-      expect((await t.turns.get(dbTenant, turnId))?.status).toBe("done");
-      // It was only listened to: nothing new was asked of the computer.
-      expect(t.sent("acp.prompt")).toEqual([]);
-    } finally {
-      configureConsentGate(undefined);
-    }
   });
 
   test("a queued turn whose thread is mid-run goes back to the queue", async () => {

@@ -47,17 +47,6 @@ describe("the <paired_computer> section", () => {
     expect(prompt).toContain("an earlier reply that you could not may be out");
   });
 
-  test("with none of the person's computers connected it is told to put the card in front of them", () => {
-    const tools = ["computer_desktop_windows", "offer_connect_computer"];
-    const said = pairedComputerGuidance(tools) ?? "";
-    expect(said).toContain("call offer_connect_computer once instead");
-    expect(said).toContain("which may be a new one");
-    // Held only while none is connected, so a run that can reach one is not told this.
-    expect(pairedComputerGuidance(tools.slice(0, 1))).not.toContain(
-      "offer_connect_computer",
-    );
-  });
-
   test("a run without them is not told about a computer it cannot reach", () => {
     expect(pairedComputerGuidance(["computer_screenshot"])).toBeUndefined();
     expect(promptFor(["computer_screenshot"])).not.toContain(

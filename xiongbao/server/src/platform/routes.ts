@@ -118,13 +118,13 @@ export function createPlatformRoutes(
       const id = context.req.param("id");
       const done = await restoreTenant(database, id);
       if (!done) return context.json({ error: "No such tenant." }, 404);
-      if (audit && done.lifted) {
+      if (audit) {
         await recordAuditEvent(audit, {
           eventType: "platform.tenant_restored",
           targetType: "person",
           targetId: id,
           actorUserId: context.var.actor.id,
-          payload: done.heldBy ? { stillHeldBy: done.heldBy } : {},
+          payload: {},
         });
       }
       return context.json({ ok: true });

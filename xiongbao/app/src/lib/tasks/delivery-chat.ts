@@ -482,18 +482,16 @@ export function lastSucceededStep(text: string): string | null {
 
 /**
  * 这件活是不是停在一轮失败上：是就给出最后成功的一步（读不出为 null），不是为 null。流水按时间正序。
- * `voided`：不是失败，是账号停用时停下的，不会自己接着做。
  * 卡此刻在不在员工手上（`running`）由调用方看：等你处理、已交、已结束的卡不说「受阻」。
  */
 export function blockedRound(
   history: readonly Pick<TaskEvent, "kind" | "detail">[],
-): { lastStep: string | null; voided?: true } | null {
+): { lastStep: string | null } | null {
   const at = history.findLastIndex((line) => !NOT_A_SEQUEL.has(line.kind));
   const ended = history[at];
   if (ended?.kind !== "run_failed") return null;
   const reason = ended.detail?.reason;
   if (reason === "reassigned" || reason === "superseded") return null;
-  if (reason === "account_cut") return { lastStep: null, voided: true };
   /*
    * 交接和 `run_failed` 在同一个事务里写，时刻相同，同一时刻的先后服务器按 id（随机）排，所以交接可能排在
    * 前面：按 `runId` 在整条流水里找。老数据没有 `runId` 时只认它后面的那一行。

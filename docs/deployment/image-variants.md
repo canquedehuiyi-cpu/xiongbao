@@ -119,18 +119,14 @@ chmod 600 .env.standard
 - `XIONGBAO_SINGLE_USER=true`（无登录，所有人都是管理员）**不能**和公网可达的 `XIONGBAO_PUBLIC_URL` / `TRUSTED_ORIGINS` 同时出现，
   会被拒绝启动；只在本机试用时才用它，并去掉上面的公网地址与 `BETTER_AUTH_*`。
 - 只用邮箱密码登录时，名单里的地址注册后不会自动成为管理员（密码注册的地址没人验证过，见
-  [部署手册第 3 节](../../xiongbao/docs/deployment-xiongbao.md)）。启动后在容器里执行一次
+  [部署手册第 3 节](../../xiongbao/docs/deployment-xiongbao.md)）。先用该地址注册，再在容器里执行一次
   （镜像在 `/app/server/scripts/grant-admin.ts` 留了一行转发，实际代码打包在 `server/dist/grant-admin.js`）：
 
   ```bash
   docker exec xiongbao sh -c 'export DATABASE_URL="$(cat /run/s6/container_environment/DATABASE_URL)" ROLE_WRITER_DATABASE_URL="$(cat /run/s6/container_environment/ROLE_WRITER_DATABASE_URL)"; cd /app/server && bun scripts/grant-admin.ts admin@example.com'
   ```
 
-  这个邮箱还没有账号时，输出一行 `{"type":"admin-invited",...,"link":"…"}`：打开 `link` 注册，注册好就是管理员。
-  链接 1 天内有效，只能用一次，谁拿到谁就能成为管理员，只发给本人；丢了就再执行一次，旧链接随之作废。
-  已经有账号时输出 `{"type":"admin-granted",...}`，那个账号直接成为管理员。两种情况都写一条审计记录。
-- 公开注册默认关闭（`SIGNUP_MODE=invite`）：其他人由管理员在「团队管理 › 成员」里邀请，见
-  [配置参考](../../xiongbao/docs/configuration.md)。
+  输出一行 `{"type":"admin-granted",...}` 即成功，并写一条审计记录；还没注册时会提示先注册。
 
 ### 2.4 启动并等健康检查
 

@@ -11,6 +11,8 @@
  * PostgreSQL runner directly and have no counterpart elsewhere.
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import type { TurnAnswered, TurnScope } from "@xiongbao/toolkit/ports";
 import {
@@ -27,11 +29,7 @@ import {
   modelNamedIn,
   recordHeadlessModelUsage,
 } from "../admin/controls";
-import {
-  guardBotTurn,
-  personStopped,
-  TURN_CANCELLED,
-} from "../agents/lifecycle";
+import { guardBotTurn } from "../agents/lifecycle";
 import { serverTurnAdmission } from "../agents/turn-admission";
 import { createLocalContinuationTarget } from "../approvals/continuation-target-local";
 import {
@@ -44,7 +42,7 @@ import {
   isPersonTenant,
   isTenantFramed,
 } from "../tenant/context";
-import { workingFrom, workingSince } from "../tenant/working-since";
+import { saidAll } from "../threads/stopped-runs";
 import {
   apartFromCarriedOnCard,
   asBoardTurn,
@@ -52,7 +50,6 @@ import {
   clearPersonChat,
   suppressRunnerCard,
 } from "../threads/unattended-card";
-import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
 
 export type { DrawnComponent, IntelligenceLike, RunnerLike, TurnRunner };
 export { frameFiring };
@@ -81,12 +78,13 @@ export const serverTurnAnswered: TurnAnswered = async ({
     runId: runRef ?? runId,
     ...(observedModel ? { observedModel } : {}),
   });
-  // Stopped by the cut of its person's 熊宝 account, it ends like one that answered, with whatever it
-  // had said so far. Every caller hears it did not finish, rather than sending half an answer on.
-  if (await endedAtCut(ownerUserId, runId)) throw new AccountCutError();
-  // The same for a person whose whole account was disabled meanwhile, whichever check saw it first.
-  if (await personStopped(ownerUserId)) throw new Error(TURN_CANCELLED);
-  return { attachments: producedAttachments(added) };
+  // Stopped because its person's access went, it ends like one that answered, with whatever it had said
+  // so far. Every caller hears it did not finish, rather than sending half an answer on.
+  const whole = await saidAll({ runId, ownerUserId, agentId });
+  return {
+    attachments: producedAttachments(added),
+    ...(whole ? {} : { stopped: true as const }),
+  };
 };
 
 /**
@@ -163,29 +161,44 @@ export function createTurnRunner(
     observeGraceMs: TURN_ARTIFACTS_DEADLINE_MS,
     ...options,
   });
-  const turn: TurnRunner = async (input) => {
+  return async (input) => {
     const runId = input.runId ?? crypto.randomUUID();
     try {
       return await run({ ...input, runId });
     } catch (error) {
-      // Stopped by the cut before it said a word: not a turn that looked and had nothing to say.
-      if (error instanceof EmptyTurnError) {
-        if (await endedAtCut(input.ownerUserId, runId))
-          throw new AccountCutError();
-        if (await personStopped(input.ownerUserId))
-          throw new Error(TURN_CANCELLED);
-      }
+      // Stopped before it said a word: not a turn that looked and had nothing to say, and not one to
+      // try again either, when its person stopped it.
+      if (
+        error instanceof EmptyTurnError &&
+        !(await saidAll({
+          runId,
+          ownerUserId: input.ownerUserId,
+          agentId: input.agentId,
+        }))
+      )
+        return { replyText: RUN_ENDED_EARLY, stopped: true };
+      /*
+       * Stopped just as it parked at the computer for its person. Cut, that wait is over already
+       * (`computer/account-cut.ts`): recorded as waiting, it would wait for good. So would a page that asks
+       * for them and is on no record to carry on from, once they stopped the turn themselves.
+       */
+      if (
+        error instanceof HeadlessToolSuspension &&
+        (error.waiting.kind === "computer_handoff" ||
+          error.waiting.waitId ||
+          error.waiting.signInRequestId) &&
+        !(await saidAll({
+          runId,
+          ownerUserId: input.ownerUserId,
+          agentId: input.agentId,
+        })) &&
+        !error.waiting.waitId &&
+        !error.waiting.signInRequestId
+      )
+        return { replyText: RUN_ENDED_EARLY, stopped: true };
       throw error;
     }
   };
-  // Without a moment its caller named, from now: a disable already lifted again when the turn has
-  // stopped still stopped it.
-  return (input) =>
-    workingFrom(
-      input.ownerUserId,
-      workingSince(input.ownerUserId) ?? Date.now(),
-      () => turn(input),
-    );
 }
 
 /**

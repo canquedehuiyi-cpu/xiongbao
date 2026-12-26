@@ -6,7 +6,6 @@ import {
   inArray,
   isNull,
   ne,
-  notInArray,
   or,
   type SQL,
   sql,
@@ -46,7 +45,7 @@ import {
   withWorkSignIn as withSignInOf,
 } from "../tenant/sign-in-frame";
 import type { WorkQueue } from "../work/queue";
-import { accountEmail, isAccountEmail } from "./identity";
+import { isAccountEmail } from "./identity";
 
 /**
  * 一件活是凭哪种登录安排的（0015）。
@@ -74,9 +73,11 @@ export type SignInOfWork = (
 
 const state: {
   database?: Database;
-  sessionOf?: (
-    headers: Headers,
-  ) => Promise<{ id: string; userId: string } | null>;
+  /** 这个请求是谁。没带登录那一行的，是凭公司账号的令牌来的（`auth/entra.ts`）。 */
+  signedIn?: (headers: Headers) => Promise<{
+    user: { id: string };
+    session?: { id: string } | null;
+  } | null>;
   /** 只留了熊宝账号一种登录（`only.ts`）。 */
   accountOnly?: boolean;
   /** 那时仍可用原来的登录应急进来的管理员。 */
@@ -86,7 +87,7 @@ const state: {
 /** 启动时接上一次。没接的（测试里）一律答 `unknown`。 */
 export function configureSignIn(options: typeof state) {
   state.database = options.database;
-  state.sessionOf = options.sessionOf;
+  state.signedIn = options.signedIn;
   state.accountOnly = options.accountOnly;
   state.initialAdminEmails = options.initialAdminEmails;
   const { database } = options;
@@ -128,25 +129,6 @@ export async function ownAlsoEnds(
   return email === undefined || ownEndsFor(email);
 }
 
-/**
- * {@link ownAlsoEnds} 的人此刻是不是断开着：两头都进不来，就是整个人停着。用在查 `users` 的语句里，问的是那一行的人。
- * 只有熊宝账号的人不在内，他记在停用名单里（`tenant/bans.ts`）。
- */
-export const lockedOutByAccount = (): SQL => {
-  if (state.accountOnly !== true) return sql`false`;
-  const address = sql`lower(${users.email})`;
-  const admins = (state.initialAdminEmails ?? []).map((email) =>
-    email.trim().toLowerCase(),
-  );
-  return sql`(
-    ${address} not like ${accountEmail("%")} and ${notInArray(address, admins)}
-    and exists (
-      select 1 from ${xiongbaoAccountLinks}
-      where ${xiongbaoAccountLinks.userId} = ${users.id} and ${xiongbaoAccountLinks.disabled}
-    )
-  )`;
-};
-
 const known = (value: string | null | undefined): SignedInWith | null =>
   value === "own" || value === "xiongbao" || value === "unknown" ? value : null;
 
@@ -168,11 +150,14 @@ const readSession = (
 ): SignedInWith => known(signedInWith) ?? (linked ? "unknown" : "own");
 
 async function frameOf(headers: Headers): Promise<SignInFrame> {
-  const { database, sessionOf } = state;
-  if (!database || !sessionOf) return NOBODY;
+  const { database, signedIn } = state;
+  if (!database || !signedIn) return NOBODY;
   try {
-    const session = await sessionOf(headers);
-    if (!session) return NOBODY;
+    const answer = await signedIn(headers);
+    if (!answer) return NOBODY;
+    const { user, session } = answer;
+    // 公司账号的令牌自己就证明了是谁，不经过熊宝账号，断开也删不掉它。
+    if (!session) return { userId: user.id, via: "own", byToken: true };
     const [row] = await asPlatform(() =>
       database
         .select({ signedInWith: sessions.signedInWith })
@@ -181,9 +166,9 @@ async function frameOf(headers: Headers): Promise<SignInFrame> {
         .limit(1),
     );
     if (!row) return NOBODY;
-    const link = await linkOf(database, session.userId);
+    const link = await linkOf(database, user.id);
     return {
-      userId: session.userId,
+      userId: user.id,
       via: readSession(row.signedInWith, link !== undefined),
     };
   } catch (error) {
@@ -293,6 +278,8 @@ export function noteRunEndsWithAccount(runId: string, userId: string): void {
     if (until > now) break;
     endingRuns.delete(id);
   }
+  // 同一个 id 又跑一次的，排到最后去，照记的先后到期。
+  endingRuns.delete(runId);
   endingRuns.set(runId, { userId, until: now + ENDING_RUN_KEPT_MS });
 }
 
@@ -465,6 +452,13 @@ export const STARTED_TURN_CUT_REASONS = {
     "熊宝账号停用或注销了，这件活停在这里，也不会自己接着做。你允许的那个动作已经开始做，但没有确认做成；员工接着往下做的，也可能已经做成了一些。需要的话请先看看做到哪了，只交代剩下的。",
 };
 
+/**
+ * 写给大家看的（群里、会话列表的预览）去掉「谁的账号停用了」那半句：同事不该从这里知道。停在哪、已经做了什么、
+ * 接下来怎么办照留；完整的原因在本人的卡片和他自己的对话里。
+ */
+export const forEveryone = (reason: string): string =>
+  reason.replace(/熊宝账号[就已]?停用或注销了?，/g, "");
+
 /** 一轮是断开时停下的，没有答完。 */
 export class AccountCutError extends Error {
   override readonly name = "AccountCutError";
@@ -539,8 +533,6 @@ export async function pauseAccountWork(
     abortRun: (input: { tenantId: string; runId: string }) => Promise<unknown>;
   },
   userId: string,
-  /** 对应已经解掉了（管理员核实那是别人绑的），照样停。 */
-  { unbound = false }: { unbound?: boolean } = {},
 ): Promise<{
   routines: number;
   automations: number;
@@ -553,7 +545,7 @@ export async function pauseAccountWork(
   const { database } = deps;
   const link = await linkOf(database, userId);
   const email = await emailOf(database, userId);
-  if ((!link && !unbound) || !hasOwnSignIn(email))
+  if (!link || !hasOwnSignIn(email))
     return {
       routines: 0,
       automations: 0,

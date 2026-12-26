@@ -74,8 +74,6 @@ export const DEFERRED_TOOLS: Readonly<Record<string, string>> = {
   forget_personal_memory: MEMORY,
   request_app_access: ACCESS,
   show_app_access: ACCESS,
-  offer_connect_computer:
-    "connect person own computer pc laptop desktop window local file folder app pair offline new changed",
   host_list_folders: "folder folders shared host local files",
   git_branch: GIT,
   git_commit: GIT,
@@ -159,8 +157,7 @@ export const DEFERRED_CATEGORIES: readonly (readonly [
     ],
   ],
   ["app access", ["request_app_access", "host_list_folders"]],
-  // Cards the person answers: apart from the line above, because a subagent holds neither.
-  ["app/PC card", ["show_app_access", "offer_connect_computer"]],
+  ["access card", ["show_app_access"]],
   [
     "git",
     ["git_branch", "git_commit", "git_diff_summary", "open_pull_request"],

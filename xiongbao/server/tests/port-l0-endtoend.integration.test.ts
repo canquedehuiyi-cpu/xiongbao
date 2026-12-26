@@ -1,11 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { MCPMock } from "@copilotkit/aimock/mcp";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { MCPMock } from "@copilotkit/aimock/mcp";
+import { createAgentProfileStore } from "../src/agents/profile-store";
 import { createHandoffDesk, HANDOFF_KIND } from "../src/agents/handoff";
 import { createHandoffRunner } from "../src/agents/handoff-runner";
-import { createAgentProfileStore } from "../src/agents/profile-store";
 import { createAuditStore } from "../src/audit";
 import { createCredentialStore } from "../src/credentials";
 import { createDatabase } from "../src/db/client";
@@ -21,10 +21,11 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
-import { pickedSkillGuidance } from "../src/plugins/picked-skill";
 import { createPluginStore } from "../src/plugins/store";
 import { grantedSkills } from "../src/plugins/tools";
+import { pickedSkillGuidance } from "../src/plugins/picked-skill";
 import { runAsTenant } from "../src/tenant/context";
+import { createWorkQueue } from "../src/work/queue";
 import {
   type LoadedTenantPackage,
   loadTenantPackage,
@@ -35,7 +36,6 @@ import {
   teamChannels,
   teamLeadPrompts,
 } from "../src/tenant-package-capabilities";
-import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -91,9 +91,6 @@ const pluginStore = createPluginStore({
   credentials: createCredentialStore(database),
   encryptionKey: ENCRYPTION_KEY,
   policy: () => ({ mode: "enforce", deny: [], allow: ["true"] }),
-  // The connector's name is looked up before every request (net/outbound-guard.ts). Not by the machine's
-  // resolver: one that did not answer kept this file's connector test until its time limit.
-  outboundLookup: async () => [{ address: "93.184.216.34", family: 4 }],
 });
 
 /** The deployment's own grant check, read per hop: `index.ts` builds exactly this. */

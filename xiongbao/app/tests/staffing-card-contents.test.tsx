@@ -18,7 +18,6 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
 import type { ReactNode } from "react";
 import { ServerToolLine } from "@/components/channels/chat-transcript";
 import { ConversationProvider } from "@/lib/copilot/conversation";
@@ -327,50 +326,4 @@ test("a partly failed proposal can be discarded and still shows what was done", 
       proposalCalls().map((call) => `${call.method} ${call.path}`),
     ).toEqual(["GET /api/proposals/p1", "POST /api/proposals/p1/discard"]),
   );
-});
-
-/** 账号停用时作废的提议，服务端在结果末尾记着原因（`server/src/tenant/void-waiting.ts`）。 */
-const VOIDED_ITEM = {
-  step: "作废",
-  outcome: "failed",
-  message: VOIDED_REASON,
-};
-
-test("a proposal voided while it waited says why, not that a step failed, and leaves nothing to press", async () => {
-  serving("employee", EMPLOYEE_DRAFT, {
-    status: "discarded",
-    result: [VOIDED_ITEM],
-  });
-  const view = routed(line("employee", "招聘「小红」"));
-
-  expect(await view.findByText(VOIDED_REASON)).toBeTruthy();
-  expect(view.getByText("已作废")).toBeTruthy();
-  expect(view.queryByText("失败")).toBeNull();
-  expect(view.queryByText(/什么都没有执行|做成的几步保留/)).toBeNull();
-  expect(view.queryAllByRole("button", { name: /作废|重试|确认/ })).toEqual([]);
-});
-
-test("a proposal voided partway shows what was done, what failed, and why it stopped", async () => {
-  serving("employee", EMPLOYEE_DRAFT, {
-    status: "discarded",
-    result: [
-      { step: "create", target: "a1", outcome: "done" },
-      {
-        step: "skill",
-        target: "copywriting",
-        outcome: "failed",
-        message: "找不到这个技能。",
-      },
-      VOIDED_ITEM,
-    ],
-  });
-  const view = routed(line("employee", "招聘「小红」"));
-
-  expect(await view.findByText(VOIDED_REASON)).toBeTruthy();
-  expect(view.getByText("建员工")).toBeTruthy();
-  expect(view.getByText("找不到这个技能。")).toBeTruthy();
-  expect(view.getAllByText("失败")).toHaveLength(1);
-  expect(view.getByRole("link", { name: "打开员工" })).toBeTruthy();
-  expect(view.queryByText(/做成的几步保留/)).toBeNull();
-  expect(view.queryAllByRole("button", { name: /作废|重试|确认/ })).toEqual([]);
 });

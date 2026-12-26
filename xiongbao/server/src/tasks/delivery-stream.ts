@@ -7,6 +7,7 @@
  */
 import type { BaseEvent } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
+import { askedPerson } from "../agents/ask-end";
 import { acceptedDelivery } from "./delivery-end";
 
 type ToolEvent = BaseEvent & {
@@ -15,8 +16,11 @@ type ToolEvent = BaseEvent & {
   content?: unknown;
 };
 
-/** 第一个被接受的 `deliver_task` 答复在事件里的下标；没有是 -1。 */
-export function acceptedDeliveryIndex(events: readonly BaseEvent[]): number {
+/** 第一个这样的工具答复在事件里的下标；没有是 -1。 */
+function resultIndex(
+  events: readonly BaseEvent[],
+  wanted: (toolName: string, result: string) => boolean,
+): number {
   const names = new Map<string, string>();
   for (let index = 0; index < events.length; index++) {
     const event = events[index] as ToolEvent;
@@ -30,16 +34,25 @@ export function acceptedDeliveryIndex(events: readonly BaseEvent[]): number {
     if (
       event.type === EventType.TOOL_CALL_RESULT &&
       typeof event.content === "string" &&
-      acceptedDelivery(names.get(event.toolCallId) ?? "", event.content)
+      wanted(names.get(event.toolCallId) ?? "", event.content)
     )
       return index;
   }
   return -1;
 }
 
+/** 第一个被接受的 `deliver_task` 答复在事件里的下标；没有是 -1。 */
+export const acceptedDeliveryIndex = (events: readonly BaseEvent[]): number =>
+  resultIndex(events, acceptedDelivery);
+
 /** 这一轮自己的事件里有没有一次被接受的 `deliver_task`。 */
 export function ownDeliveryAccepted(events: readonly BaseEvent[]): boolean {
   return acceptedDeliveryIndex(events) >= 0;
+}
+
+/** 这一轮有没有把一个问题送到人那里（`ask_person`）。 */
+export function ownQuestionPut(events: readonly BaseEvent[]): boolean {
+  return resultIndex(events, askedPerson) >= 0;
 }
 
 /** 模型的输出或工具调用：说明这一轮在错误之后还继续了。 */

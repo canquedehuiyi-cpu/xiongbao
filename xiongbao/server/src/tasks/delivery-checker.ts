@@ -7,8 +7,6 @@ import {
 import type { Database } from "../db/client";
 import { taskEvents, tasks } from "../db/schema";
 import type { NoticeRunner } from "../devices/queued-results";
-import { consentGiven } from "../legal/gate";
-import { accessNotRevoked } from "../tenant/access";
 import {
   asPlatform,
   assertPersonTenant,
@@ -584,10 +582,6 @@ async function cardsAfter(
         and(
           eq(tasks.tracked, true),
           eq(tasks.status, "running"),
-          // Nobody is reminded of anything while they are out.
-          accessNotRevoked(tasks.tenantId),
-          // Nobody is reminded about work that waits for them to agree to the terms.
-          consentGiven(tasks.tenantId),
           ...(deps.onlyTenants
             ? [inArray(tasks.tenantId, [...deps.onlyTenants])]
             : []),
@@ -689,7 +683,7 @@ async function checkCard(
       await waitingSinceOf(transaction, tenantId, card),
     );
     const due = dueOn(card, schedule, now, { inHours, today, startBriefing });
-    // Its person's account was disabled or disconnected under it: they are still reminded, but no round starts by itself.
+    // Its person's account was disconnected under it: they are still reminded, but no round starts by itself.
     if (queued || (await heldSinceCut(transaction, tenantId, taskId)))
       due.nudge = false;
     if (!due.nudge && !due.overdue && !due.notify) return null;

@@ -19,7 +19,6 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, type LinkProps } from "@tanstack/react-router";
 import { runStopReasonOf, runStopText } from "@xiongbao/shared/run-stop";
 import { approvalPhrase } from "@xiongbao/shared/tool-name";
-import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
 import { useReducedMotion } from "motion/react";
 import { type ReactNode, useEffect, useId, useState } from "react";
 import coolIdleVideo from "@/assets/brand/bao-xiaoxiong/videos/cool-idle.mp4";
@@ -313,8 +312,6 @@ function taskLink(task: TodayTask, card: boolean): LinkProps {
 function runningWords(task: Pick<TodayTask, "title" | "lastError">): string {
   const error = task.lastError?.trim();
   if (!error) return `正在做「${task.title}」`;
-  if (error === VOIDED_REASON)
-    return `手上的「${task.title}」停下了：账号停用过，不会自己接着做`;
   const stop = runStopReasonOf(error);
   return stop
     ? `手上的「${task.title}」上一轮被停下了：${runStopText(stop)}`
@@ -864,7 +861,6 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
      * 一轮失败时卡仍是 `running`（服务器只记 `lastError`），这时不写「正在做」：会话里同一件活写的是受阻。也不写
      * 「受阻」：人开了新一轮以后，`lastError` 要到那一轮结束才清掉，「上一轮出错了」在两种情况下都是真话。
      * 上一轮是被停下的（提前结束、步数到顶、超时）就写「上一轮被停下了：<原因>」，和卡片流水、卡头同一个说法。
-     * 账号停用留下的那一句不等新一轮结束：新一轮一开就清掉（服务器 `attachRun`）。
      * 数字照样计入。
      */
     running: running?.map((task) => ({

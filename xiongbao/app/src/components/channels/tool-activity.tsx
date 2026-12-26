@@ -9,7 +9,6 @@ import {
   IconWorld,
 } from "@tabler/icons-react";
 import { outcomeForPerson } from "@xiongbao/shared/approval-outcomes";
-import { OFFER_CONNECT_COMPUTER_TOOL } from "@xiongbao/shared/connect-computer";
 import {
   readConnectPrompt,
   SHOW_APP_ACCESS_TOOL,
@@ -194,8 +193,7 @@ function foldable(item: ToolItem, isDrawn: (name: string) => boolean): boolean {
    * registry cannot say so. Never folded — not even while its answer is still on the way, or the
    * card would land inside a group and then jump out of it.
    */
-  if (name === SHOW_APP_ACCESS_TOOL || name === OFFER_CONNECT_COMPUTER_TOOL)
-    return false;
+  if (name === SHOW_APP_ACCESS_TOOL) return false;
   // 招聘与组群的起草也画成一张等人确认的卡片，同样不折进「用了几个工具」，答复还没回来时也不折。
   if (isStaffingProposalTool(name)) return false;
   return !asksThePerson(item.result);
@@ -250,9 +248,6 @@ function asksThePerson(result: string | undefined): boolean {
 /** The app a tool item draws a card for, or null when it draws none. */
 function cardApp(item: ToolItem): string | null {
   if (item.result === undefined) return null;
-  // The one card for the person's computer, whatever the answer says.
-  if (item.toolCall.function.name === OFFER_CONNECT_COMPUTER_TOOL)
-    return OFFER_CONNECT_COMPUTER_TOOL;
   const answer = asText(item.result);
   const prompt = answer.startsWith(REFUSAL_MARKER)
     ? readConnectPrompt(answer.slice(REFUSAL_MARKER.length).trim())
@@ -279,10 +274,8 @@ export function dropRepeatedAppCards(
     if (item.kind !== "tool") return true;
     const app = cardApp(item);
     if (app === null) return true;
-    const { name } = item.toolCall.function;
     const repeat =
-      drawn.has(app) &&
-      (name === SHOW_APP_ACCESS_TOOL || name === OFFER_CONNECT_COMPUTER_TOOL);
+      drawn.has(app) && item.toolCall.function.name === SHOW_APP_ACCESS_TOOL;
     drawn.add(app);
     return !repeat;
   });

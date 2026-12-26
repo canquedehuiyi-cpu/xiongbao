@@ -2,7 +2,6 @@ import { randomBytes } from "node:crypto";
 import { type Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { AccountRefusedError, AccountUnreachableError } from "./client";
-import { AccountUninvitedError } from "./invitee";
 import type { createLinkArrival } from "./link-routes";
 import type { AccountService } from "./service";
 
@@ -20,15 +19,10 @@ const STATE_COOKIE = "xiongbao_account_state";
 const TRIP = /^(link\.)?(again\.)?([a-f0-9]{64})$/;
 const TICKET = /^[A-Za-z0-9_-]{16,256}$/;
 
-/** 没受到邀请的那个账号的编号，只有登录页读得到。 */
-const UNINVITED_COOKIE = "xiongbao_account_uninvited";
-
 /** 登录页认得的几种失败，写在地址里。 */
 export type AccountSignInProblem =
   | "expired"
   | "disabled"
-  /** 本人在本站注销了账号。 */
-  | "closed"
   | "sso"
   | "unavailable"
   /** 是去绑定的，回来时原来的账户已经没有登录着。 */
@@ -68,10 +62,8 @@ export function createAccountRoutes(deps: {
     maxAge: 600,
   } as const;
   const page = (path: string) => new URL(path, `${deps.appUrl}/`).toString();
-  const refuse = (
-    context: Context,
-    problem: AccountSignInProblem | "uninvited",
-  ) => context.redirect(page(`/sign?account=${problem}`), 302);
+  const refuse = (context: Context, problem: AccountSignInProblem) =>
+    context.redirect(page(`/sign?account=${problem}`), 302);
 
   /** 带着新的 `state` 去 AIGC 登录。 */
   const toLogin = (context: Context, link: boolean, again = false) => {
@@ -135,22 +127,10 @@ export function createAccountRoutes(deps: {
       for (const cookie of cookies)
         context.header("set-cookie", cookie, { append: true });
     } catch (error) {
-      if (error instanceof AccountUninvitedError) {
-        // 编号给登录页显示，好让本人发给管理员。放在 cookie 里、不放在地址里：不然别人可以发一个带着自己编号的
-        // 链接来，骗人把它当成自己的交给管理员。
-        setCookie(context, UNINVITED_COOKIE, error.accountId, {
-          ...cookieOptions,
-          path: "/sign",
-          httpOnly: false,
-        });
-        return refuse(context, "uninvited");
-      }
       if (error instanceof AccountRefusedError)
         return refuse(
           context,
-          error.reason === "disabled" ||
-            error.reason === "closed" ||
-            error.reason === "sso"
+          error.reason === "disabled" || error.reason === "sso"
             ? error.reason
             : "expired",
         );

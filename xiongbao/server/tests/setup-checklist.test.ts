@@ -12,7 +12,6 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { TEST_ONLY } from "@xiongbao/shared/legal-materials";
 import { reservePort } from "../../tests/support/reserved-port";
 import { createApp } from "../src/app";
 import { withPolicyPushOnWake } from "../src/computer/policy-network";
@@ -132,40 +131,6 @@ describe("setup rows", () => {
       kind: "env",
       names: ["OPENTAG_SHARED_SECRET", "OPENTAG_URL"],
     });
-  });
-
-  test("a team deployment tells its admin which legal materials are missing, and a member only that the admin sets them up", () => {
-    const missing = { ...READY, legal: ["版本号（version）：还没有填写"] };
-    const admin = row(
-      setupRows(missing, { productName: PRODUCT, audience: "admin" }),
-      "legal",
-    );
-    expect(admin).toMatchObject({ ready: false, required: false, fix: null });
-    expect(admin.detail).toContain("版本号（version）：还没有填写");
-    const member = row(
-      setupRows(missing, { productName: PRODUCT, audience: "member" }),
-      "legal",
-    );
-    expect(member.detail).not.toContain("version");
-    // A test set is published, and still not what a service for the public can stand on.
-    const trying = row(
-      setupRows(
-        { ...READY, legal: [TEST_ONLY] },
-        { productName: PRODUCT, audience: "admin" },
-      ),
-      "legal",
-    );
-    expect(trying.ready).toBe(false);
-    expect(trying.detail).toStartWith("已经公布，但这一份写着只供测试");
-    expect(
-      row(
-        setupRows(
-          { ...READY, legal: [] },
-          { productName: PRODUCT, audience: "admin" },
-        ),
-        "legal",
-      ).ready,
-    ).toBe(true);
   });
 
   test("an Anthropic deployment names Anthropic's key", () => {

@@ -102,38 +102,6 @@ const SCAN_SKILL_PAGE = JSON.stringify({
   composioConfigured: false,
 });
 
-/** 已公布的协议和隐私政策，全是编的。`SCAN_CONSENT_DUE` 是一个还没同意这一版的人。 */
-const SCAN_LEGAL = JSON.stringify({
-  published: true,
-  version: "测试版本",
-  revision: "测试版本-abc",
-  effectiveDate: "2026-12-25",
-  operator: {
-    name: "测试用运营主体",
-    address: "测试用地址",
-    contactEmail: null,
-    contactPhone: "测试用电话",
-  },
-  icpNumber: "测试用备案号",
-  policeNumber: null,
-});
-const SCAN_LEGAL_TEXT = JSON.stringify({
-  version: "测试版本",
-  effectiveDate: "2026-12-25",
-  text: "测试用正文。",
-});
-const SCAN_CONSENT_DUE = JSON.stringify({
-  user: {
-    id: "usr-scan",
-    email: "scan@example.com",
-    name: "审计夹具",
-    role: "user",
-    onboarding: null,
-    legalConsentDue: true,
-  },
-  version: null,
-});
-
 /**
  * 团队管理「读完了」那一遍的 `/api/admin/enterprise`：12 个能力开关，标题和描述照服务器原样的英文
  * （`server/src/admin/capabilities.ts`）。页面按能力 id 画中文名（§5.8），扫描就能钉住英文名没露出来。
@@ -348,8 +316,7 @@ export const SCANNED: readonly Scanned[] = [
     file: "_authed/_app/channel/new.tsx",
     // 请求没回来时一个字都不画（连骨架都没有），扫「加载中」是空转：只扫读完与失败两态。
     states: ["loaded", "failed"],
-    // 读完时选人的列表收着（员工可以不选），只剩「发给」一行和输入框，所以底线比失败态还低。
-    minLines: { loaded: 4, failed: 5 },
+    minLines: { loaded: 7, failed: 5 },
   },
   {
     at: "/contacts",
@@ -364,8 +331,7 @@ export const SCANNED: readonly Scanned[] = [
   {
     at: "/settings/devices",
     file: "_authed/settings/devices.tsx",
-    // 三态实测（2026-12-26 页面精简后重量）：加载中 7 行、读完了 8 行、请求失败 8 行。
-    minLines: { pending: 7, loaded: 8, failed: 8 },
+    minLines: { pending: 7, loaded: 8, failed: 9 },
   },
   // 员工与模型：以团队版管理员量，团队的模型一节也画出来。三态实测：加载中 22 行、读完了 41 行、
   // 请求失败 33 行。
@@ -638,25 +604,6 @@ export const SCANNED: readonly Scanned[] = [
     answers: { "/api/plugins": SCAN_SKILL_PAGE },
     // 2026-11-29 实测 2 / 33 / 3：读完了画的是详情页本身（员工、正文表单、管理）。
     minLines: { pending: 2, loaded: 33, failed: 3 },
-  },
-  // 隐私政策和用户协议（同一个文件）：不用登录就能看。读完了那一遍给一份编的正文，扫到的是标题和版本那一行。
-  {
-    at: "/legal/$document",
-    file: "legal.$document.tsx",
-    params: { document: "privacy" },
-    answers: {
-      "/api/legal": SCAN_LEGAL,
-      "/api/legal/privacy": SCAN_LEGAL_TEXT,
-    },
-    minLines: { pending: 1, loaded: 3, failed: 2 },
-  },
-  // 新版协议的确认页：只有还没同意的人进得来，其余状态守卫都会送走，所以只扫读完了那一遍。
-  {
-    at: "/legal-consent",
-    file: "_authed/legal-consent.tsx",
-    answers: { "/api/me": SCAN_CONSENT_DUE, "/api/legal": SCAN_LEGAL },
-    states: ["loaded"],
-    minLines: 14,
   },
   // 私密登录表单：链接发到 Slack / 短信 / 手机上，落到的就是这一页。
   {

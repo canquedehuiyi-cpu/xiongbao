@@ -268,7 +268,8 @@ export const CATALOGUE: readonly CatalogueEntry[] = Object.freeze([
     ownerAssembly: true,
     title: "Parallel Search",
     vendor: "Parallel",
-    summary: "公开网页搜索与来源摘录。免登录，适合少量使用。",
+    summary:
+      "Public-web search and source extraction. Free anonymous access for light use.",
     host: "https://search.parallel.ai",
     path: "/mcp",
     auth: { kind: "none" },
@@ -279,7 +280,8 @@ export const CATALOGUE: readonly CatalogueEntry[] = Object.freeze([
     key: "parallel-authenticated",
     title: "Parallel Search (API key)",
     vendor: "Parallel",
-    summary: "公开网页搜索与来源摘录，使用管理员配置的 Parallel API Key。",
+    summary:
+      "Public-web search and extraction using this deployment's Parallel API key.",
     host: "https://search.parallel.ai",
     path: "/mcp",
     auth: { kind: "deployment-bearer" },
@@ -782,7 +784,7 @@ export const CATALOGUE: readonly CatalogueEntry[] = Object.freeze([
     key: "google-drive",
     title: "Google Drive",
     vendor: "Google",
-    summary: "提问的人自己 Google Drive 里的文件。",
+    summary: "Files in the Drive of whoever is asking.",
     /*
      * Google publishes one MCP server per Workspace product, each on its own host: Gmail, Docs,
      * Sheets, Slides, Calendar, Chat and People have their own. Drive is here because it is the one
@@ -929,7 +931,7 @@ export const CATALOGUE: readonly CatalogueEntry[] = Object.freeze([
     key: "notion",
     title: "Notion",
     vendor: "Notion",
-    summary: "提问的人自己 Notion 里的页面和数据库。",
+    summary: "Pages and databases of whoever is asking.",
     /*
      * The hosted MCP server Notion runs, on the default MCP transport — the first entry to use
      * it. Drive's REST adapter is a workaround for a preview-gated vendor; Notion's server is
@@ -1684,7 +1686,8 @@ export const CATALOGUE: readonly CatalogueEntry[] = Object.freeze([
     get vendor() {
       return companyName();
     },
-    summary: "员工按计划执行的固定任务，以安排它的人的身份运行。",
+    summary:
+      "Standing instructions a Bot runs on a schedule, as whoever scheduled them.",
     /*
      * First-party and in-process: no host to dial, no credential to hold. In the catalogue anyway,
      * because the catalogue is where a deployment decides WHICH Bots may do WHAT — and scheduling

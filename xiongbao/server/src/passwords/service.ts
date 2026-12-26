@@ -3,7 +3,6 @@ import { type AuditStore, recordAuditEvent } from "../audit";
 import type { ActionActor, ComputerGateway } from "../computer/gateway";
 import type { SignInCodeResult, SignInFillResult } from "../computer/schema";
 import { decryptSecret, encryptSecret } from "../credentials";
-import { consentDue } from "../legal/gate";
 import {
   originOf,
   type PasswordStore,
@@ -182,9 +181,6 @@ export function createSignInService(deps: SignInServiceDependencies) {
       return (await store.request(owner, id)) ?? request;
     }
     if (OPEN.includes(request.status) && request.expiresAt <= new Date()) {
-      // Closing it carries on the turn that waited, once. With new terms to agree to that turn would be
-      // refused and lost, so it stays as it is until the first look after they agree.
-      if (request.continuation && (await consentDue(owner))) return request;
       const expired = await store.transition(owner, id, OPEN, {
         status: "expired",
         outcome:

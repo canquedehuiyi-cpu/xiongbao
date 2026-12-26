@@ -3,8 +3,13 @@ import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import type { AgentActor } from "../agents/profile-types";
 import { PERSON_INITIATOR } from "../audit";
 import type { ChannelStore } from "../channels/routes";
-import { type HoldConversation, oneAtATime } from "../threads/one-at-a-time";
-import { ASK_LINE, FAILED_LINE, plainFailure, replyTail } from "./state";
+import {
+  ASK_LINE,
+  FAILED_LINE,
+  plainFailure,
+  replyTail,
+  STOPPED_LINE,
+} from "./state";
 
 /** A task's conversation, as its turn runs in it. */
 export type TaskScope = {
@@ -36,10 +41,11 @@ export type TaskTurnInput = {
   tenantId?: string;
 };
 
+/** `stopped`: its person stopped it half-way. Not thrown, or the queue would do the work over again. */
 export type TaskTurn = (
   scope: TaskScope,
   input: TaskTurnInput,
-) => Promise<void>;
+) => Promise<{ stopped?: true }>;
 
 /**
  * A task's turn: the person's ask as their message in the task's conversation, a person-started turn
@@ -63,6 +69,9 @@ export type TaskTurn = (
  * it is recorded as the Bot's line and the turn is done, not thrown as an error the queue would log
  * and retry.
  *
+ * STOPPED BY ITS PERSON is neither done nor to be retried. What it had said is recorded, and the
+ * caller ends the turn as one that couldn't finish (`STOPPED_BY_PERSON` in state.ts).
+ *
  * FAILING ON ITS LAST RUN IS SAID. A turn that throws is thrown on, for the queue to hold and retry.
  * On its last run (`final`) the Bot's line says it couldn't finish and why, in plain words, so the
  * conversation does not end on the person's ask with nothing after it.
@@ -72,18 +81,7 @@ export function createTaskTurn(deps: {
   actorFor: (ownerUserId: string) => Promise<AgentActor>;
   /** The approval continuation runner, so a write the Bot tries is held for the person. */
   runTurn: TurnRunner;
-  /**
-   * Take the conversation for the turn (`threads/one-at-a-time.ts`). A task's first run has a new
-   * conversation to itself; one tried again waits, here under its lease, for what runs there meanwhile.
-   */
-  hold?: HoldConversation;
 }): TaskTurn {
-  const runTurn = deps.hold
-    ? // Its lease lost or its server stopping ends the wait (`signal`); a pause or a ban, the turn itself.
-      oneAtATime(deps.hold, deps.runTurn, {
-        stillWanted: async () => undefined,
-      })
-    : deps.runTurn;
   return async (scope, input) => {
     const actor = await deps.actorFor(scope.ownerUserId);
     const record = (text: string, agentId: string | null, id: string) =>
@@ -96,7 +94,7 @@ export function createTaskTurn(deps: {
     await record(input.text, null, `${input.askId}${ASK_LINE}`);
     await deps.channels.signalBusy(scope.threadId, true).catch(() => {});
     try {
-      const result = await runTurn({
+      const result = await deps.runTurn({
         ...scope,
         ...(input.tenantId ? { tenantId: input.tenantId } : {}),
         routineId: input.runId,
@@ -111,12 +109,16 @@ export function createTaskTurn(deps: {
        * first 200 characters, which for a long reply would be its opening, not where it leaves
        * things.
        */
-      if (result.replyText)
-        await record(
+      if (result.replyText) {
+        const saved = record(
           replyTail(result.replyText) ?? result.replyText,
           scope.agentId,
-          `${input.runId}:reply`,
+          `${input.runId}${result.stopped ? STOPPED_LINE : ":reply"}`,
         );
+        // A line that cannot be saved does not have a stopped turn run again.
+        await (result.stopped ? saved.catch(() => {}) : saved);
+      }
+      return result.stopped ? { stopped: true } : {};
     } catch (error) {
       if (!(error instanceof HeadlessToolSuspension)) {
         if (input.final)
@@ -128,6 +130,7 @@ export function createTaskTurn(deps: {
         throw error;
       }
       await record(error.message, scope.agentId, `${input.runId}:waiting`);
+      return {};
     } finally {
       await deps.channels.signalBusy(scope.threadId, false).catch(() => {});
     }

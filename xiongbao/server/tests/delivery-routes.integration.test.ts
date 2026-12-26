@@ -43,7 +43,6 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
-import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
 import { createQuotaService } from "../src/quota/limits";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { createCardTurns } from "../src/tasks/card-turns";
@@ -679,44 +678,6 @@ test("a return the coworker cannot hear is refused and leaves the card as it was
     expect(response.body.error).toBe("这位员工已暂停，恢复后再试。");
     await unchanged(tenantId, taskId);
     expect(said.seen).toEqual([]);
-  }
-});
-
-test("a return whose person has yet to agree to the terms in force says so, and goes through once they have", async () => {
-  const { tenantId, agentId, taskId } = await acceptedCard("return-terms", {
-    status: "awaiting_review",
-  });
-  let agreed = false;
-  configureConsentGate({
-    version: `dr-${suite}`,
-    contentDigest: "",
-    due: async (id) => id === tenantId && !agreed,
-  });
-  try {
-    const said = new Recorder(agentId);
-    const call = routesFor(tenantId, { turns: cardTurns(said) });
-    const refused = await call("POST", `${taskId}/return`, {
-      reason: "补 C 家",
-    });
-    expect(refused.status).toBe(409);
-    expect(refused.body.error).toBe(CONSENT_DUE_MESSAGE);
-    expect(await row(tenantId, taskId)).toMatchObject({
-      status: "awaiting_review",
-      returns: 0,
-      returnPendingAt: null,
-    });
-    expect(said.seen).toEqual([]);
-
-    agreed = true;
-    const returned = await call("POST", `${taskId}/return`, {
-      reason: "补 C 家",
-    });
-    expect(returned.status).toBe(200);
-    await roundEnded(tenantId, taskId, returned.body.runId as string);
-    expect(said.seen).toHaveLength(1);
-    expect(await row(tenantId, taskId)).toMatchObject({ returns: 1 });
-  } finally {
-    configureConsentGate(undefined);
   }
 });
 

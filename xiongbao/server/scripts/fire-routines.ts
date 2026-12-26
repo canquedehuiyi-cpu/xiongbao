@@ -29,7 +29,6 @@ import {
   ROUTINE_FIRE_KIND,
 } from "../src/routines/sweep";
 import { createTaskProjector } from "../src/tasks/projector";
-import { accessLost } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
 import { recoverInterruptedFlowRuns } from "../src/wakerflows/recovery";
 import { createWorkQueue } from "../src/work/queue";
@@ -126,14 +125,7 @@ const asPlatform = <T>(phase: () => Promise<T>) =>
   runAsTenant("platform", phase);
 
 try {
-  const options = {
-    routineStore,
-    queue,
-    dispatch,
-    owner,
-    accessLost: (userId: string, since?: number) =>
-      accessLost(database, userId, since),
-  };
+  const options = { routineStore, queue, dispatch, owner };
   /*
    * Both halves in one pass, offering first: the items this offer puts on the queue are claimable by
    * the consume below, so a routine due right now fires in this sweep rather than in the next one.

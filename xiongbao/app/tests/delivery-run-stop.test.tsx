@@ -6,9 +6,7 @@ import {
   routineTimeoutMessage,
   SEGMENT_LIMIT_MESSAGE,
 } from "@xiongbao/shared/run-stop";
-import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
 import { type EventLine, eventLine } from "@/lib/tasks/delivery";
-import { couldNotFinish } from "@/lib/tasks/queries";
 import { EventLineText } from "@/routes/_authed/_app/tasks.$taskId";
 import { LastError } from "@/skins/xiongbao/delivery-actions";
 import { settleReactWork } from "./settle-react-work";
@@ -89,16 +87,6 @@ test("真出错的照旧是 warn 的「这一轮出错了」，原文折叠在�
     warn: "这一轮出错了",
     rest: "：模型连接中断了",
   });
-});
-
-test("账号停用时停下的不是出错：历史里和卡片顶部都只说那一句，不写出错", () => {
-  expect(lineOf({ reason: "account_cut", error: VOIDED_REASON })).toEqual({
-    text: VOIDED_REASON,
-  });
-  const top = render(<LastError raw={VOIDED_REASON} />);
-  expect(top.container.textContent).toBe(VOIDED_REASON);
-  expect(top.container.querySelector("details")).toBeNull();
-  expect(couldNotFinish(VOIDED_REASON)).toBe(`没能完成：${VOIDED_REASON}`);
 });
 
 test("被接替、换人不受影响", () => {

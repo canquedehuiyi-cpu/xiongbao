@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, like, or } from "drizzle-orm";
+import { and, eq, inArray, like, or, } from "drizzle-orm";
 import { createAuditStore } from "../src/audit";
 import { createCredentialStore } from "../src/credentials";
 import { createDatabase } from "../src/db/client";
@@ -13,8 +13,6 @@ import {
 } from "../src/db/schema/proactive";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
 import { workItems } from "../src/db/schema/work";
-import { createLegalConsent } from "../src/legal/consent";
-import { configureConsentGate } from "../src/legal/gate";
 import { createMemoryIngestion } from "../src/memory/ingestion";
 import { createMemoryStore } from "../src/memory/store";
 import { MemoryRefusedError } from "../src/memory/types";
@@ -182,9 +180,9 @@ test("settings are owner scoped, one per thing a Bot watches, and bounded in fre
       lastStatus: "idle",
     });
     // The same thing again is the same check-in, not a second one.
-    expect(
-      (await proactive.create(owner, settingInput, `${prefix}-t2`)).id,
-    ).toBe(setting.id);
+    expect((await proactive.create(owner, settingInput, `${prefix}-t2`)).id).toBe(
+      setting.id,
+    );
     await expect(
       proactive.create(
         owner,
@@ -208,8 +206,7 @@ test("settings are owner scoped, one per thing a Bot watches, and bounded in fre
         (error: unknown) => error,
       );
     expect(
-      (refusal as { cause?: { constraint?: string } } | null)?.cause
-        ?.constraint,
+      (refusal as { cause?: { constraint?: string } } | null)?.cause?.constraint,
     ).toBe("proactive_settings_interval_check");
     expect((await proactive.list(other)).length).toBe(0);
     await expect(proactive.get(other, setting.id)).rejects.toBeInstanceOf(
@@ -239,16 +236,14 @@ test("a due setting is claimed once and its next run moves forward by its interv
       asDeployment(() => proactive.claimDue(10)),
       asDeployment(() => proactive.claimDue(10)),
     ]);
-    const claimed = [...first, ...second].filter(
-      (row) => row.id === setting.id,
-    );
+    const claimed = [...first, ...second].filter((row) => row.id === setting.id);
     expect(claimed).toHaveLength(1);
     const next = claimed[0]?.nextRunAt.getTime() ?? 0;
     expect(next - Date.now()).toBeGreaterThan(55 * 60_000);
     expect(
       (await asDeployment(() => proactive.claimDue(10))).some(
-        (row) => row.id === setting.id,
-      ),
+          (row) => row.id === setting.id,
+        ),
     ).toBe(false);
     await proactive.recordRun(setting.id, "running");
     await proactive.recordRun(setting.id, "error", "x".repeat(900));
@@ -264,42 +259,10 @@ test("a due setting is claimed once and its next run moves forward by its interv
       .where(eq(proactiveSettings.id, setting.id));
     expect(
       (await asDeployment(() => proactive.claimDue(10))).some(
-        (row) => row.id === setting.id,
-      ),
+          (row) => row.id === setting.id,
+        ),
     ).toBe(false);
     await proactive.update(owner, setting.id, { enabled: true });
-  }));
-
-test("a due setting waits, still due, for its person to agree to the terms, and is claimed once they have", () =>
-  asOwner(async () => {
-    const [setting] = await proactive.list(owner);
-    if (!setting) throw new Error("setting missing");
-    const due = new Date(Date.now() - 1000);
-    await database
-      .update(proactiveSettings)
-      .set({ nextRunAt: due })
-      .where(eq(proactiveSettings.id, setting.id));
-    const claimed = async () =>
-      (await asDeployment(() => proactive.claimDue(10))).some(
-        (row) => row.id === setting.id,
-      );
-    const consent = createLegalConsent(database, {
-      version: `proactive-${randomUUID()}`,
-      contentDigest: "test",
-    });
-
-    configureConsentGate(consent);
-    try {
-      // Somebody else's agreement is not theirs.
-      await consent.accept(other);
-      expect(await claimed()).toBe(false);
-      expect((await proactive.get(owner, setting.id)).nextRunAt).toEqual(due);
-
-      await consent.accept(owner);
-      expect(await claimed()).toBe(true);
-    } finally {
-      configureConsentGate(undefined);
-    }
   }));
 
 /** The test database's owner, on the same database the suite uses (`TEST_DATABASE_ADMIN_URL`). */
@@ -504,9 +467,7 @@ test("open items stay open across check-ins until the person starts or hides one
     const open = (await proactive.suggestions(owner)).filter(
       (row) => row.settingId === setting.id,
     );
-    expect(open.map((row) => row.id).sort()).toEqual(
-      [kept.id, fresh.id].sort(),
-    );
+    expect(open.map((row) => row.id).sort()).toEqual([kept.id, fresh.id].sort());
     /*
      * What the next check-in refuses against: the person's own decisions, on every one of their Bots,
      * each naming its Bot ("Second" is the first Bot's, still open). Started is this Bot's alone.

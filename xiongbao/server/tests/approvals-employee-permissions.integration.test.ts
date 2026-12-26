@@ -80,12 +80,14 @@ const asAdmin = client(admin, "admin");
 beforeAll(async () => {
   releaseRoleWriter = await bindTestRoleWriter(database);
   await asPlatform(async () => {
-    await database.insert(users).values(
-      [owner, member, admin].map((id) => ({
-        id,
-        email: `${id}@example.test`,
-      })),
-    );
+    await database
+      .insert(users)
+      .values(
+        [owner, member, admin].map((id) => ({
+          id,
+          email: `${id}@example.test`,
+        })),
+      );
     [priorTeam] = await database
       .select()
       .from(approvalTeamSettings)

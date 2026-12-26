@@ -3,8 +3,8 @@ import { seal, unseal } from "../auth/signed-value";
 import { englishName } from "../brand";
 import {
   createGuardedFetch,
-  type OutboundPolicy,
   OutboundRefusedError,
+  type OutboundPolicy,
 } from "../net/outbound-guard";
 import type { CatalogueAuth } from "./catalogue";
 
@@ -88,9 +88,6 @@ export type ConnectState = {
  * can move it without the key, and this deployment checks it on the way out.
  */
 type SealedState = ConnectState & { exp: number };
-
-/** A state read back, with when it was sealed: what the person could do then may have ended since. */
-export type ReadConnectState = ConnectState & { sealedAt: number };
 
 /**
  * Where the vendor sends somebody back to.
@@ -208,7 +205,7 @@ export async function readConnectState(
   sealed: string,
   encryptionKey: string,
   now: number = Date.now(),
-): Promise<ReadConnectState | null> {
+): Promise<ConnectState | null> {
   const value = await unseal(sealed, encryptionKey, CONNECT_LABEL);
   if (!value) return null;
 
@@ -234,7 +231,6 @@ export async function readConnectState(
       verifier: payload.verifier,
       // Only the one name is recognised; anything else becomes the default rather than being carried.
       returnTo: payload.returnTo === "admin" ? "admin" : "settings",
-      sealedAt: payload.exp - STATE_TTL_MS,
     };
   } catch {
     return null;

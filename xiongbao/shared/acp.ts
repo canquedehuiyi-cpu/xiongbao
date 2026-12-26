@@ -174,12 +174,6 @@ export type AcpOpenModel = {
   wire: AcpModelWire;
   /** When `token` stops working, milliseconds since the epoch. */
   expiresAt?: number;
-  /**
-   * Passes that expire at or before this moment stopped working already (the person's access was taken
-   * away and given back), so an agent holding one has to be started again with `token`, which expires
-   * later. Milliseconds since the epoch; repeated on every open for as long as an old pass could last.
-   */
-  voidExpiringBy?: number;
 };
 
 /** Server → device: one turn. A `turnId` already seen is acknowledged again, never run twice. */

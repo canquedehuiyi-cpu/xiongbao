@@ -161,18 +161,16 @@ export function AcpDiffCard({ files }: { files: readonly AcpDiffFile[] }) {
 }
 
 /**
- * 中断卡（规格第 3 节）：电脑关机，或者账号停用过（`suspended`），这一轮没做完；「重新派」把原话作为新的一轮再发
- * 一次。「电脑关机，这件活中断了。」这样的原因服务器已经在对话里说过（`agent.ts` 的 note），卡上不再重复，只给一句
- * 补充和按钮。没有原话、或没有地方发时卡片什么都不画，那句话就够了。
+ * 中断卡（规格第 3 节）：电脑关机，这一轮没做完；「重新派」把原话作为新的一轮再发一次。「电脑关机，这件活中断了。」
+ * 服务器已经在对话里说过（`agent.ts` 的 note），卡上不再重复，只给一句补充和按钮。没有原话、或没有地方发时
+ * 卡片什么都不画，那句话就够了。
  */
 export function AcpInterruptedCard({
   prompt,
-  suspended,
   resent,
   onResend,
 }: {
   prompt: string;
-  suspended?: boolean;
   /** 这张卡已经重新派过了。 */
   resent?: boolean;
   /** 不给时（没有可发的地方）不画这张卡。 */
@@ -194,9 +192,7 @@ export function AcpInterruptedCard({
       data-acp-card="interrupted"
     >
       <span className="text-[color:var(--wb-fg2,var(--muted-foreground))]">
-        {suspended
-          ? "账号恢复以后不会自己接着做，可以重新派。"
-          : "电脑开机后可以重新派。"}
+        电脑开机后可以重新派。
       </span>
       {canResend ? (
         <div className="flex flex-wrap items-center gap-2.5">
@@ -271,7 +267,6 @@ export function AcpCardView({
       onResend={onResend ? () => onResend(card) : undefined}
       prompt={card.prompt}
       resent={resent}
-      suspended={card.suspended}
     />
   );
 }

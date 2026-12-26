@@ -1,6 +1,5 @@
 // HTTP-only acceptance against the disposable B container. No chat/provider calls.
 import { randomUUID } from "node:crypto";
-import { agreedTerms } from "./sign-up-terms.mjs";
 
 const origin = process.argv[2];
 if (origin !== "http://127.0.0.1:3772") {
@@ -33,7 +32,6 @@ async function register(label) {
     name: `Delivery ${label}`,
     email: `delivery-${label}-${randomUUID()}@example.test`,
     password: randomUUID(),
-    ...(await agreedTerms(origin)),
   });
   const cookie = response.headers
     .getSetCookie()

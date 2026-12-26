@@ -8,19 +8,13 @@ import {
   responsibilityRuns,
 } from "../src/db/schema/responsibilities";
 import { workItems } from "../src/db/schema/work";
-import { createLegalConsent } from "../src/legal/consent";
-import { configureConsentGate } from "../src/legal/gate";
-import {
-  createResponsibilityEngine,
-  NEVER_STARTED,
-} from "../src/responsibilities/engine";
+import { NEVER_STARTED } from "../src/responsibilities/engine";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import {
   ResponsibilityNotFoundError,
   ResponsibilityRefusedError,
 } from "../src/responsibilities/types";
 import { runAsTenant } from "../src/tenant/context";
-import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
@@ -509,46 +503,3 @@ test("a goal whose runs fail ten times since it last changed is paused, and a re
     });
     expect((await store.get(ownerId, value.id)).status).toBe("active");
   }));
-
-test("an event that comes before its person agrees to the terms keeps its run queued, and it runs once they agree", async () => {
-  // Queued by the cases above, and not what this one dispatches.
-  await asDeployment(() =>
-    database.delete(workItems).where(inArray(workItems.key, keys)),
-  );
-  const legal = createLegalConsent(database, {
-    version: `goals-${randomUUID()}`,
-    contentDigest: "digest",
-  });
-  const ran: string[] = [];
-  const engine = createResponsibilityEngine({
-    store,
-    queue: createWorkQueue(database),
-    runTurn: async ({ runId }) => {
-      ran.push(runId);
-      return { replyText: "The graph is ready." };
-    },
-  });
-  const dispatch = () =>
-    asDeployment(() => engine.dispatch({ owner: `${prefix}-replica` }));
-  const [value, runId] = await asOwner(async () => {
-    const created = await goal();
-    return [created, (await event(created.id)).runIds[0]] as const;
-  });
-  if (!runId) throw new Error("Expected a queued run.");
-  const status = async () =>
-    (await asOwner(() => store.listRuns(ownerId, value.id)))[0]?.status;
-
-  configureConsentGate(legal);
-  try {
-    expect(await dispatch()).toMatchObject({ succeeded: [], skipped: [] });
-    expect(ran).toEqual([]);
-    expect(await status()).toBe("queued");
-
-    await legal.accept(ownerId);
-    expect(await dispatch()).toMatchObject({ succeeded: [runId], skipped: [] });
-    expect(ran).toEqual([runId]);
-    expect(await status()).toBe("succeeded");
-  } finally {
-    configureConsentGate(undefined);
-  }
-});

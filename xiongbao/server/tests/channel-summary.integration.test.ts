@@ -30,8 +30,6 @@ import {
   workItems,
 } from "../src/db/schema";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
-import { createLegalConsent } from "../src/legal/consent";
-import { configureConsentGate } from "../src/legal/gate";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
 import { createWorkQueue } from "../src/work/queue";
@@ -62,7 +60,6 @@ const createdChannelIds: string[] = [];
 const asPlatform = <T>(fn: () => T): T => runAsTenant("platform", fn);
 
 afterEach(async () => {
-  configureConsentGate(undefined);
   await asPlatform(clearCreated);
 });
 
@@ -141,16 +138,6 @@ function transcriptOf(question: string, answer?: string): ThreadTranscript {
       ],
     }),
   };
-}
-
-/** A version of the terms nobody has agreed to yet; in force until the test's `afterEach`. */
-function publishTerms() {
-  const consent = createLegalConsent(database, {
-    version: `summary-${randomUUID()}`,
-    contentDigest: "test",
-  });
-  configureConsentGate(consent);
-  return consent;
 }
 
 function titler(answer: string | null): ChannelTitler {
@@ -297,23 +284,6 @@ describe("offering conversations to be named", () => {
     expect(rows[0]?.tenantId).toBe(owner.id);
   });
 
-  test("does not offer the conversation of somebody who has yet to agree to the terms, and offers it once they have", async () => {
-    const owner = await createUser();
-    const agreed = await createUser();
-    const channel = await createUsedChannel(owner);
-    const agreedChannel = await createUsedChannel(agreed);
-    const consent = publishTerms();
-    await consent.accept(agreed.id);
-
-    const { offered } = await offerAll();
-    expect(offered).toContain(agreedChannel.id);
-    expect(offered).not.toContain(channel.id);
-    expect(await workFor(channel.id)).toBeUndefined();
-
-    await consent.accept(owner.id);
-    expect((await offerAll()).offered).toContain(channel.id);
-  });
-
   /*
    * A pass offers at most `limit` conversations, twenty by default, and a conversation it could not
    * name keeps no summary, so it stays in the set the pass reads. Offering it again while its settled
@@ -437,34 +407,6 @@ describe("naming a claimed conversation", () => {
     await restoreTenant(database, owner.id);
     expect(asked).toBe(0);
     expect(report.written).not.toContain(channel.id);
-  });
-
-  test("还没同意协议的人已经排上的对话不花模型起名，同意以后再排上就有名字", async () => {
-    const owner = await createUser();
-    const channel = await createUsedChannel(owner);
-    await offer(channel.id);
-    const consent = publishTerms();
-    let asked = 0;
-    const naming = options({
-      title: async () => {
-        asked += 1;
-        return "Travel receipt rules";
-      },
-    });
-
-    await summariseClaimedChannels(naming);
-    expect(asked).toBe(0);
-    expect((await summaryOf(channel.id))?.summary).toBeNull();
-
-    await consent.accept(owner.id);
-    // What `forgetSettledSummaries` does once the finished row is an hour old.
-    await asPlatform(() =>
-      database.delete(workItems).where(eq(workItems.key, channel.id)),
-    );
-    await offerAll();
-    await summariseClaimedChannels(naming);
-    expect(asked).toBe(1);
-    expect((await summaryOf(channel.id))?.summary).toBe("Travel receipt rules");
   });
 
   test("titles a routine-opened channel from the instruction, not the firing frame", async () => {

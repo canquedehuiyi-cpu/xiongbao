@@ -145,6 +145,4 @@ export type StoredPreferences = Partial<UserPreferences> & {
   runEndNotice?: Partial<RunEndNoticePreferences>;
   /** 安静时段；缺的键用默认，整段没存过的人看部署的 `XIONGBAO_QUIET_HOURS`。 */
   quietHours?: Partial<QuietHours>;
-  /** Which of their computers employees use (the runner's own id): kept by `devices/store.ts`. */
-  computer?: string;
 };

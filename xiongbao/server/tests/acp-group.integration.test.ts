@@ -46,8 +46,6 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
-import { createLegalConsent } from "../src/legal/consent";
-import { configureConsentGate } from "../src/legal/gate";
 import {
   type CheckPrivateShare,
   createPrivateShareCheck,
@@ -635,71 +633,6 @@ describe("an external employee in a group", () => {
     expect(await tasksUsed(owner.id)).toBe(hirerBefore + 1);
     expect(await tasksUsed(teammate.id)).toBe(teammateBefore);
   });
-  test("while its hirer has yet to agree to the terms in force, whoever asks is told so and nothing is queued", async () => {
-    const owner = await person();
-    const teammate = await person();
-    const { external, writer, turns, down, conversations, sweepAll, list } =
-      await harness(owner);
-    const channel = await runAsTenant(owner.id, () =>
-      conversations.create(owner.id, { agentIds: [external, writer] }),
-    );
-    createdChannels.push(channel.id);
-    await runAsTenant(owner.id, () =>
-      conversations.addMember(owner.id, channel.id, {
-        email: `${teammate.id}@example.test`,
-      }),
-    );
-    const legal = createLegalConsent(database, {
-      version: `${prefix}-terms`,
-      contentDigest: "digest",
-    });
-    configureConsentGate(legal);
-    cleanups.push(() => configureConsentGate(undefined));
-    await legal.accept(teammate.id);
-    const usedBefore = (await quota.usageFor(owner.id)).tasks;
-    const cards = () =>
-      asPlatform(() =>
-        database
-          .select({ id: tasks.id })
-          .from(tasks)
-          .where(eq(tasks.executorAgentId, external)),
-      );
-    const ask = async (id: string) => {
-      await runAsTenant(teammate.id, () =>
-        conversations.send(teammate.id, channel.id, {
-          id: `${prefix}-${id}`,
-          text: "@小码 帮我看下构建为什么失败",
-        }),
-      );
-      await sweepAll();
-      return (await list(channel.id, teammate)).messages.filter(
-        (message) => message.agentId === external,
-      );
-    };
-
-    expect(await ask("terms-1")).toEqual([
-      expect.objectContaining({
-        status: "failed",
-        text: "雇用这位员工的人还没有同意《用户协议》和《隐私政策》，等对方同意以后再请它做。",
-      }),
-    ]);
-    expect(turns.rows).toEqual([]);
-    expect(down).toEqual([]);
-    // No card, and none of the hirer's month used up.
-    expect(await cards()).toEqual([]);
-    expect((await quota.usageFor(owner.id)).tasks).toBe(usedBefore);
-
-    await legal.accept(owner.id);
-    expect((await ask("terms-2")).at(-1)?.text).toBe(
-      "小码开始干这件活了，做完会在群里回复。",
-    );
-    expect(turns.rows.map((row) => row.tenantId)).toEqual([owner.id]);
-    await until(
-      () => down.some((frame) => frame.type === "acp.open"),
-      "acp.open",
-    );
-  });
-
   test("asked by another member, its answer waits for its hirer's permission, never the asker's", async () => {
     const owner = await person();
     const teammate = await person();

@@ -143,14 +143,8 @@ import { withVendorDeadline } from "./vendor-deadline";
  * False for somebody who was removed while they were away at the vendor's consent screen, and false
  * for a user id that names nobody at all. Both are the same refusal: there is no live person for
  * this grant to belong to.
- *
- * And false for somebody who lost their access after `since`, when the flow started, and has it again:
- * nothing begun before then goes on by itself, whoever finishes it (`tenant/access.ts`).
  */
-export type ConnectingPersonCheck = (
-  userId: string,
-  since: number,
-) => Promise<boolean>;
+export type ConnectingPersonCheck = (userId: string) => Promise<boolean>;
 
 /**
  * What the Plugins page is told about how an entry is reached: the question it has to ask an
@@ -3801,9 +3795,7 @@ export function createPluginRoutes(
        * The same anonymous failure as an unreadable state. Whether an address is deny-listed is not a
        * fact this endpoint owes an unauthenticated caller.
        */
-      if (
-        !(await asPerson(() => connect.personHasAccess(userId, state.sealedAt)))
-      ) {
+      if (!(await asPerson(() => connect.personHasAccess(userId)))) {
         return context.redirect(failed);
       }
 

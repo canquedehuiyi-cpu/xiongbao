@@ -37,8 +37,8 @@ import {
 } from "../src/projects/routes";
 import {
   createProjectStore,
-  type Project,
   parseProjectInput,
+  type Project,
   type SyncChange,
 } from "../src/projects/store";
 import { runAsTenant } from "../src/tenant/context";

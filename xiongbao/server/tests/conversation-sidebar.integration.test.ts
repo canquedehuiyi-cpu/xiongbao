@@ -45,7 +45,6 @@ import { appendTaskEvent, type TaskEventKind } from "../src/tasks/events";
 import { createTaskProjector } from "../src/tasks/projector";
 import { createTaskRoutes } from "../src/tasks/routes";
 import { runAsTenant } from "../src/tenant/context";
-import { VOIDED_REASON } from "../src/tenant/voided";
 import {
   createConversationSidebar,
   type SidebarDeps,
@@ -1235,23 +1234,6 @@ describe("conversation sidebar", () => {
         .where(inArray(tasks.id, [taskId])),
     );
     expect(kept?.overdueAt).toBeInstanceOf(Date);
-
-    // Held when the account was disabled, until the person has it gone on with.
-    const during = async (activeRunRef: string | null) => {
-      await runAsTenant(viewer, () =>
-        database
-          .update(tasks)
-          .set({ activeRunRef })
-          .where(inArray(tasks.id, [taskId])),
-      );
-      return (await routesFor(viewer).thread(threadId)).body.goal?.lastCheck;
-    };
-    await line("run_failed", { reason: "account_cut", error: VOIDED_REASON });
-    expect(await during(null)).toBe(VOIDED_REASON);
-    expect(await during("run-asked-again")).toBe("进行中");
-    await line("run_failed", { error: "模型没有回应。" });
-    expect(await during("run-asked-again")).toContain("模型没有回应");
-    await during(null);
 
     // Handed in: the stage moves, and so does the line.
     await runAsTenant(viewer, () =>

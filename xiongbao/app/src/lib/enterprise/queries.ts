@@ -108,8 +108,6 @@ export type EnterpriseOverview = {
   scim: {
     configured: boolean;
     connectionId: string;
-    /** `SCIM_SIGN_IN_PROVIDER`。没写时，目录新建的人都登录不了。 */
-    signInProvider?: string;
     baseUrl: string | null;
     rotating: boolean;
   };

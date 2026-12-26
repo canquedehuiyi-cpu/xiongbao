@@ -43,11 +43,7 @@ jobs, in order:
 
 - `tag-check`: the tag is `vX.Y.Z` or `vX.Y.Z-rc.N`, it names the commit being built, `package.json`
   is at `X.Y.Z`, `CHANGELOG.md` has a non-empty `## X.Y.Z` section (it becomes the release notes),
-  the migrations in `server/drizzle` skip no number (a database that ran a later one refuses the
-  skipped one afterwards), and the commit is on `origin/main` (`scripts/ci/release-tag.mjs`). A tag without `-rc.N` also needs
-  the real privacy policy, terms and operator in `examples/xiongbao/legal/`
-  (`scripts/ci/legal-materials.mjs`, [法律材料](legal-materials.md)): without them nothing is built. A
-  candidate only prints what is missing. The device workflow has the same step for `device-v*` tags
+  and the commit is on `origin/main` (`scripts/ci/release-tag.mjs`)
 - `checks`: the whole of `ci.yml` on the tagged commit, less its own image build. Nothing is built
   unless it passes
 - `image`: one `linux/amd64` image is built from `xiongbao/` and pushed to
@@ -273,18 +269,6 @@ Key Vault Crypto User）；再加一条联合凭据，签发者是 `https://toke
 3. 先发一个签过名的 `-rc.1`，在真机上确认能从未签名的版本自动更新过来，再用更高的版本号发正式版。
 
 头几周 SmartScreen 仍可能提示，发布说明里会写让用户核对发布者名字再继续。
-
-#### 让设备端自己认识服务器
-
-代码里不写任何服务器地址。不设时，新装的设备端第一次打开会问一次服务器地址，之后记住。
-想让人装好直接点「登录」，构建时多给一份配置：
-
-```bash
-tauri build … --config '{"plugins":{"xiongbao-device-server":{"url":"https://bot.example.com"}}}'
-```
-
-地址会写进安装包，拿到安装包的人都能看到。它只用在还没有登录过、也没有配对过的电脑上：已经在用的设备端升级后仍连原来的服务器。
-发布流水线目前不带这一项。
 
 #### 撤回一个有问题的设备端版本
 

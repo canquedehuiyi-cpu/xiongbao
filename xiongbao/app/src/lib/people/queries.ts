@@ -1,10 +1,11 @@
-import { infiniteQueryOptions, queryOptions } from "@tanstack/react-query";
+import { infiniteQueryOptions } from "@tanstack/react-query";
 import { client } from "@/lib/client";
 
 /**
  * Somebody who has signed in to this deployment.
  *
- * Somebody invited who has not registered yet is not here: they are an `Invitation`, below.
+ * People are here because they signed in, not because they were invited: the identity provider
+ * decides who exists, and this screen decides what they may do once they are here.
  */
 export type Person = {
   id: string;
@@ -17,13 +18,6 @@ export type Person = {
   lastSignedInAt: string | null;
   /** Whether an administrator has removed them. They keep their row and their history. */
   revoked: boolean;
-  /** Whether they closed the account themselves, which also reads as `revoked`. */
-  closedBySelf: boolean;
-  /**
-   * Who has them out when it is not this deployment: their 熊宝 account is disabled, or the company
-   * directory has them deactivated. They come back once that side lets them, not from here.
-   */
-  heldBy?: "account" | "directory";
   /**
    * Whether the deployment's configuration fixes their role.
    *
@@ -36,47 +30,7 @@ export type Person = {
 export const peopleKeys = {
   all: ["people"] as const,
   list: (search = "") => ["people", "list", { search }] as const,
-  invitations: () => ["people", "invitations"] as const,
 };
-
-/** An invitation nobody has used yet. Never its link: that is answered once, to whoever made it. */
-export type Invitation = {
-  id: string;
-  email: string;
-  /** Set when it is for a 熊宝 account: its number, and the name it had when invited. */
-  account?: { id: string; name: string };
-  role: "admin" | "user";
-  createdAt: string;
-  expiresAt: string;
-  /** Who sent it, or null when it was made in the server's own shell. */
-  invitedBy: string | null;
-};
-
-export type InvitationList =
-  | { available: false }
-  | {
-      available: true;
-      /** `open` when anybody may register here without an invitation. */
-      signUp: "invite" | "open";
-      /** Whether everybody must arrive through the company's identity system, where a link admits nobody. */
-      ssoRequired?: boolean;
-      /** Whether a 熊宝 account can be invited by its number, and whether nothing else can sign in. */
-      byAccount?: boolean;
-      accountOnly?: boolean;
-      invitations: Invitation[];
-    };
-
-export function invitationListQueryOptions() {
-  return queryOptions({
-    queryKey: peopleKeys.invitations(),
-    queryFn: async (): Promise<InvitationList> =>
-      (
-        await client("/api/admin/people/invitations", {
-          fallback: "读不到邀请。",
-        })
-      ).json() as Promise<InvitationList>,
-  });
-}
 
 /** One page of people, and where the next one starts. */
 export type PeoplePage = {

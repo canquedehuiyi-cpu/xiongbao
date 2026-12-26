@@ -109,20 +109,6 @@ export function TeamComputersSection() {
   );
 }
 
-/**
- * 所有人的员工共用一台电脑时的风险提示。团队的几节收起来了，这一句要留在外面：管理员不展开也得知道，一位员工
- * 运行的命令读得到别人的文件。怎么分开，写在里面的「团队的电脑」。
- */
-export function SharedComputerNotice() {
-  const fleet = useQuery(computerFleetQueryOptions());
-  if (fleet.data?.isolation !== "shared") return null;
-  return (
-    <p className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm">
-      所有人的员工都在一台电脑上运行，一位员工运行的命令能读到别人的文件。展开可以看怎么分开。
-    </p>
-  );
-}
-
 /** 一节里的小标题：团队的电脑一节有两块，各自一个名字，不另开一节（一节一种受众，§5.1）。 */
 function SubHeading({
   children,

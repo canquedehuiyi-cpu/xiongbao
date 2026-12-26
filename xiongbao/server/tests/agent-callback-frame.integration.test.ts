@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
@@ -24,14 +24,12 @@ import {
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { TEAM_TENANT } from "../src/db/schema/tenant";
-import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createPluginStore } from "../src/plugins/store";
 import { REFUSAL_MARKER } from "../src/plugins/tools";
 import {
   createTeamBots,
   TEAM_BOT_CONSENT_MARKER,
 } from "../src/team-bots/team-bots";
-import { accessHeldSince } from "../src/tenant/access";
 import { asPlatform, currentTenant, runAsTenant } from "../src/tenant/context";
 import {
   configureSignIn,
@@ -101,11 +99,7 @@ const KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 const LEGACY_TOKEN = `legacy-${randomUUID()}`;
 
 /** The real route, with the real stores in the positions `createApp` takes them. */
-function appWith(
-  environment: Record<string, string>,
-  held = (personId: string, at: number) =>
-    accessHeldSince(database, personId, at),
-) {
+function appWith(environment: Record<string, string>) {
   return createApp(
     loadConfig(testEnvironment({ KEY_ENCRYPTION_KEY: KEY, ...environment })),
     undefined,
@@ -140,7 +134,7 @@ function appWith(
     undefined,
     undefined,
     undefined,
-    { teamBots, accessHeldSince: held },
+    { teamBots },
   );
 }
 const app = appWith({});
@@ -664,102 +658,5 @@ describe("a `team` Bot's callback reaches the account its in-process turn would 
       false,
     ]);
     expect(vendorAccounts).toEqual([owner.id, teammate.id]);
-  });
-});
-
-describe("a callback for somebody whose account was suspended", () => {
-  /** One run's assertion, sent as often as asked: the agent's server keeps it for the whole run. */
-  async function startRun(botId: string, actorId: string) {
-    const run = mintRunAssertion(
-      { botId, actorId, runId: `${suite}-${randomUUID()}` },
-      KEY,
-    );
-    return async (token: string, via = app) => {
-      const response = await via.request(
-        "http://xiongbao.local/api/agent-tools/call",
-        {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-xiongbao-agent-token": token,
-          },
-          body: JSON.stringify({ name: toolName, args: {}, run }),
-        },
-      );
-      return response.status;
-    };
-  }
-
-  test("is refused during the suspension and after it, and the next run's is not", async () => {
-    const { botId, token } = await createBot("private");
-    const call = await startRun(botId, owner.id);
-    expect(await call(token)).toBe(200);
-    vendorFrames.length = 0;
-
-    await suspendTenant(database, owner.id, { id: "operator" });
-    try {
-      expect(await call(token)).toBe(401);
-      expect(await call(LEGACY_TOKEN, legacyApp)).toBe(401);
-    } finally {
-      await restoreTenant(database, owner.id);
-    }
-    expect(await call(token)).toBe(401);
-    expect(await call(LEGACY_TOKEN, legacyApp)).toBe(401);
-    expect(vendorFrames).toEqual([]);
-
-    await Bun.sleep(2);
-    expect(await (await startRun(botId, owner.id))(token)).toBe(200);
-  });
-
-  test("is refused by a server that never saw the run: another process, or this one after a restart", async () => {
-    const { botId, token } = await createBot("private");
-    const call = await startRun(botId, owner.id);
-    // Nothing in memory and a connection of its own: all it has is the database and the signing key.
-    const elsewhere = createDatabase(testDatabaseUrl(), TEST_POOL);
-    const fresh = () =>
-      appWith({ AGENT_TOOL_TOKEN: LEGACY_TOKEN }, (personId, at) =>
-        accessHeldSince(elsewhere, personId, at),
-      );
-    try {
-      expect(await call(token, fresh())).toBe(200);
-      vendorFrames.length = 0;
-      await suspendTenant(database, owner.id, { id: "operator" });
-      try {
-        for (const credential of [token, LEGACY_TOKEN])
-          expect(await call(credential, fresh())).toBe(401);
-      } finally {
-        await restoreTenant(database, owner.id);
-      }
-      for (const credential of [token, LEGACY_TOKEN])
-        expect(await call(credential, fresh())).toBe(401);
-      expect(vendorFrames).toEqual([]);
-    } finally {
-      await elsewhere.$client.close();
-    }
-  });
-
-  test("is refused when the deny-list cannot be read", async () => {
-    const { botId, token } = await createBot("private");
-    const logged = spyOn(console, "error").mockImplementation(() => {});
-    vendorFrames.length = 0;
-    try {
-      const unread = appWith({}, () => Promise.reject(new Error("secret dsn")));
-      expect(await (await startRun(botId, owner.id))(token, unread)).toBe(401);
-      expect(logged.mock.calls.flat().join("\n")).not.toContain("secret dsn");
-      expect(logged).toHaveBeenCalled();
-    } finally {
-      logged.mockRestore();
-    }
-    expect(vendorFrames).toEqual([]);
-  });
-
-  test("is refused for a teammate on a team Bot too", async () => {
-    const { botId, token } = await createTeamBot();
-    const call = await startRun(botId, teammate.id);
-    expect(await call(token)).toBe(200);
-    await suspendTenant(database, teammate.id, { id: "operator" });
-    const during = await call(token);
-    await restoreTenant(database, teammate.id);
-    expect(during).toBe(401);
   });
 });

@@ -1,17 +1,13 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
-import { createApprovalService } from "../src/approvals/service";
-import { createApprovalStore } from "../src/approvals/store";
-import { approvalAction } from "../src/approvals/types";
 import { createDatabase } from "../src/db/client";
 import { approvalRequests } from "../src/db/schema/approvals";
 import { users } from "../src/db/schema/core";
+import { createApprovalStore } from "../src/approvals/store";
+import { createApprovalService } from "../src/approvals/service";
+import { approvalAction } from "../src/approvals/types";
 import { runAsTenant } from "../src/tenant/context";
-import {
-  createDisposableTestDatabase,
-  DISPOSABLE_DROP_TIMEOUT_MS,
-} from "./support/database";
-
+import { createDisposableTestDatabase, DISPOSABLE_DROP_TIMEOUT_MS } from "./support/database";
 // Explicit opt-in disposable PG only. Never import this file in CPU runs.
 const disposable = await createDisposableTestDatabase();
 const raw = disposable.url;

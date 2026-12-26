@@ -121,10 +121,6 @@ describe("runtime capabilities", () => {
       localEvaluation: false,
       // Which product this is. The app trims its screens for the personal edition.
       edition: "team",
-      // Where employees work, so 电脑与设备 can say whether chatting needs a paired computer.
-      employeesRunOn: "cloud",
-      // Unset: 电脑与设备 says to ask an administrator for the installer.
-      deviceDownloadUrl: null,
       transcription: false,
       voice: false,
       // Names only. The sign-in screen reads this to know which buttons to draw.
@@ -135,8 +131,6 @@ describe("runtime capabilities", () => {
       ssoRequired: false,
       // Whether the password form has an endpoint behind it. On whenever Better Auth is built here.
       emailPassword: true,
-      // Closed unless SIGNUP_MODE says otherwise: the form then registers nobody without an invitation.
-      openSignUp: false,
       // 期九·六: on unless the operator switched server-run computer tools off for a person's chat.
       chatServerComputerTools: true,
       // Both editions have memory (the personal one unless XIONGBAO_PERSONAL_MEMORY=off).
@@ -164,8 +158,6 @@ describe("runtime capabilities", () => {
       "selfHostBanner",
       "localEvaluation",
       "edition",
-      "employeesRunOn",
-      "deviceDownloadUrl",
       "transcription",
       "voice",
       "authProviders",
@@ -173,7 +165,6 @@ describe("runtime capabilities", () => {
       "ssoRequired",
       "emailPassword",
       "xiongbaoAccount",
-      "openSignUp",
       "chatServerComputerTools",
       "memory",
     ]);

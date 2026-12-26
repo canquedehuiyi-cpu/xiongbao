@@ -16,6 +16,7 @@
  * 在安静时段里这一次不做，下一次排到时段结束；受每天次数上限管：和巡检合起来数，超了这一次不做。
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { EmptyTurnError, type TurnRunner } from "@xiongbao/toolkit/run-turn";
 import {
@@ -29,7 +30,7 @@ import type { AgentChannel } from "../channels/routes";
 import type { TaskProjector } from "../tasks/projector";
 import {
   assertPersonTenant,
-  runWaitingAsTenant,
+  runAsTenant,
   TenantContextError,
 } from "../tenant/context";
 import type { QuietUntil } from "../user-preferences";
@@ -57,7 +58,6 @@ export type HeartbeatSkip =
   | "off_person"
   | "paused"
   | "off_admin"
-  | "consent_due"
   | "quota"
   | "capped"
   | "unreachable"
@@ -351,9 +351,12 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
               // 看板上的卡由这里决定开不开：没事的这一次不开。
               cardOwnedByCaller: true,
             });
-          ({ replyText: reply } = await (signIn
+          const said = await (signIn
             ? withWorkSignIn(payload.ownerUserId, signIn.via, turn)
-            : turn()));
+            : turn());
+          // 本人叫停的：说了一半的话不当成有事去告诉他。
+          if (said.stopped) throw new Error(RUN_ENDED_EARLY);
+          reply = said.replyText;
         } catch (cause) {
           if (!(cause instanceof EmptyTurnError)) throw cause;
           // 什么也没说就收工，和只回 HEARTBEAT_OK 一样是没事。
@@ -447,8 +450,7 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
       }, leaseMs / 3);
       renew.unref?.();
       try {
-        // 停用期间到点的不补做：从它该醒的那一刻起，本人的账号一直没停过才做；下一次照样排上。
-        await runWaitingAsTenant(tenant, new Date(payload.scheduledFor), () =>
+        await runAsTenant(tenant, () =>
           beat(
             tenant,
             payload as HeartbeatPayload,

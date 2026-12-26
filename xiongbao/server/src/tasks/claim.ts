@@ -28,8 +28,8 @@ import type { Database } from "../db/client";
 import { type BoardCardStatus, boardCards } from "../db/schema/board-cards";
 import { agents } from "../db/schema/core";
 import { agentProfiles } from "../db/schema/coworker";
-import { xiongbaoAccountLinks } from "../db/schema/phone-tasks";
 import { tasks } from "../db/schema/tasks";
+import { xiongbaoAccountLinks } from "../db/schema/phone-tasks";
 import { currentTenant } from "../tenant/context";
 import {
   arrangedNow,
@@ -312,8 +312,8 @@ export function createBoardCards(
     },
 
     /**
-     * 领走以后断开了：放回来就停着，等本人复核。没有原来的登录来复核的人照旧放回去，他停用时本来就没人领，恢复时
-     * 还等人领的一起停下（`tenant/void-waiting.ts`）。答的那一步要和取消看板任务在同一笔事务里做。
+     * 领走以后断开了：放回来就停着，等本人复核。没有原来的登录来复核的人照旧放回去，他停用时本来就没人领，恢复后
+     * 接着领。答的那一步要和取消看板任务在同一笔事务里做。
      */
     async putBackAtCut(
       id: string,

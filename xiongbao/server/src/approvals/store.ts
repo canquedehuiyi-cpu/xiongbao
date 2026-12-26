@@ -349,7 +349,7 @@ export function createApprovalStore(
           throw new ApprovalRefusedError(
             ONCE_ONLY_REFUSALS[request.action.policy?.source ?? ""] ??
               (request.action.policy?.closed
-                ? "这类操作每次都要你确认，只能「允许一次」或拒绝。"
+                ? "管理员把这类操作设成了每次都要你确认，只能「允许一次」或拒绝。"
                 : "Tasks started from a check-in ask before every change. Allow this once, or deny it."),
           );
         // The kind the card was for, so the answer reaches later actions of that kind and no other.

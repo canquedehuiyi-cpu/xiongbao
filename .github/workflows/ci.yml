@@ -54,7 +54,7 @@ jobs:
       - run: bun run typecheck
       # app-shards and server-shards are here because app-test/server-test trust their manifests: a
       # stale list would drop test files from every run, and neither suite would notice.
-      - run: bun test test-report.test.mjs release-tag.test.mjs release-refs.test.mjs manual-blocks.test.mjs device-release-workflow.test.mjs mirror-release-workflow.test.mjs mirror-web-services-workflow.test.mjs release-workflow.test.mjs legal-materials.test.mjs app-shards.test.mjs server-shards.test.mjs
+      - run: bun test test-report.test.mjs release-tag.test.mjs release-refs.test.mjs manual-blocks.test.mjs device-release-workflow.test.mjs mirror-release-workflow.test.mjs mirror-web-services-workflow.test.mjs release-workflow.test.mjs app-shards.test.mjs server-shards.test.mjs
         working-directory: xiongbao/scripts/ci
       # 默认包里不能有不可再分发的第三方条目（交付前审计 T-17）：新加进去的会在这里挡住。
       - run: bun scripts/compliance/redistribution-audit.ts --strict
@@ -138,18 +138,6 @@ jobs:
         # After checkout: the workflow's default working-directory (xiongbao) exists only then.
         # Run psql inside the service container: the runner image need not ship a client.
         run: docker exec ${{ job.services.postgres.id }} psql -U xiongbao -d postgres -v ON_ERROR_STOP=1 -c 'select version()'
-      - name: Do not wait for this machine's disk
-        # These databases live as long as the job, so nothing in them has to survive a power cut. A commit
-        # that waits for the disk waits behind the dependencies just installed: on a runner whose disk was
-        # slow, commits took up to 15 s, and the tests that commit most ran into their 5 s limit (PR 169,
-        # shard 2: the same shard on the same slow disk, without waiting for it, had none over 150 ms).
-        # A statement over a second, or one that waited that long for a lock, is written down, and
-        # printed below when a test fails.
-        run: |
-          docker exec ${{ job.services.postgres.id }} psql -U xiongbao -d postgres -v ON_ERROR_STOP=1 \
-            -c 'ALTER SYSTEM SET fsync = off' -c 'ALTER SYSTEM SET synchronous_commit = off' -c 'ALTER SYSTEM SET full_page_writes = off' \
-            -c 'ALTER SYSTEM SET log_min_duration_statement = 1000' -c 'ALTER SYSTEM SET log_lock_waits = on' \
-            -c 'select pg_reload_conf()'
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
@@ -229,10 +217,6 @@ jobs:
       - name: Print head test diagnostics (credentials masked)
         if: failure()
         run: bash scripts/ci/print-diagnostics.sh "$RUNNER_TEMP/head.log"
-      - name: Print what the database was slow at or waited for
-        if: failure()
-        run: |
-          docker logs ${{ job.services.postgres.id }} 2>&1 | grep -aE 'duration: |still waiting for|acquired .*Lock' | cut -c1-240 | tail -80 || true
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:

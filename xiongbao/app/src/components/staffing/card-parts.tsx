@@ -1,5 +1,4 @@
 import { Link } from "@tanstack/react-router";
-import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
 import { type ReactNode, useCallback, useRef, useState } from "react";
 import { Badge, GalleryFrame, type Tone } from "@/components/gallery/frame";
 import { Button } from "@/components/ui/button";
@@ -175,30 +174,13 @@ export function DecisionButtons({
   );
 }
 
-/**
- * 做过的几步，和是不是账号停用时作废的：那样作废的，服务端把原因记在结果末尾，它不是没做成的一步。
- */
-export function stepsOf({ result }: Proposal) {
-  const all = result ?? [];
-  const steps = all.filter((item) => item.message !== VOIDED_REASON);
-  return { steps, voided: steps.length < all.length };
-}
-
 /** 作废、过期的卡片：只说结论，不再有可按的东西。 */
-export function ClosedNote({
-  status,
-  voided,
-}: {
-  status: ProposalStatus;
-  voided: boolean;
-}) {
+export function ClosedNote({ status }: { status: ProposalStatus }) {
   return (
     <p className="text-muted-foreground text-sm">
-      {voided
-        ? VOIDED_REASON
-        : status === "expired"
-          ? "这份提议 7 天没有确认，已经过期，什么都没有执行。"
-          : "这份提议已作废，什么都没有执行。"}
+      {status === "expired"
+        ? "这份提议 7 天没有确认，已经过期，什么都没有执行。"
+        : "这份提议已作废，什么都没有执行。"}
     </p>
   );
 }

@@ -581,11 +581,6 @@ and in whatever holds the release, which is not where `KEY_ENCRYPTION_KEY` belon
 - name: SIGNIN_ALLOWED_EMAIL_DOMAINS
   value: {{ .Values.config.allowedEmailDomains | quote }}
 {{- end }}
-{{- /* Guarded: absent on a release upgraded with --reuse-values, which leaves the server's default. */}}
-{{- with .Values.config.signUpMode }}
-- name: SIGNUP_MODE
-  value: {{ . | quote }}
-{{- end }}
 {{- if .Values.config.singleUser }}
 - name: XIONGBAO_SINGLE_USER
   value: "true"
@@ -830,10 +825,6 @@ and in whatever holds the release, which is not where `KEY_ENCRYPTION_KEY` belon
       optional: true
 {{- with $scim.connectionId }}
 - name: SCIM_CONNECTION_ID
-  value: {{ . | quote }}
-{{- end }}
-{{- with $scim.signInProvider }}
-- name: SCIM_SIGN_IN_PROVIDER
   value: {{ . | quote }}
 {{- end }}
 {{- end }}

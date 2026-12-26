@@ -133,17 +133,6 @@ jobs:
             echo "channel=$channel"
           } >> "$GITHUB_OUTPUT"
           echo "Device release $REF_NAME: version $base, rc=$rc"
-      # As in release.yml: the version sold is not built while the privacy policy, the terms or who is behind
-      # them is missing. No dependencies are installed for it.
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.4
-      - id: legal
-        name: Real legal materials, unless this is an -rc
-        working-directory: xiongbao
-        env:
-          TAG: ${{ steps.tag.outputs.tag }}
-        run: bun scripts/ci/legal-materials.mjs "$TAG"
       # The app only knows itself as X.Y.Z and takes nothing but a higher one (update.rs), so devices
       # on X.Y.Z-rc.N would never get X.Y.Z: they would say 已是最新 and stay on the (unsigned) candidate.
       - id: same-version

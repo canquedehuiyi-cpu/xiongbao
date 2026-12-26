@@ -6,6 +6,8 @@ export type SignedInWith = "own" | "xiongbao" | "unknown";
 export type SignInFrame = {
   userId: string;
   via: SignedInWith;
+  /** 凭公司账号的令牌来的，没有登录会话：断开时没有会话可删，它照样能用。 */
+  byToken?: true;
   /** 本人不在场：是一件自己跑起来的活在做，来源算它的，但不能替本人复核。 */
   unattended?: true;
   /** 熊宝账号断开时已经收回的：以后都不再开新的一轮，账号恢复或换绑了也一样。 */

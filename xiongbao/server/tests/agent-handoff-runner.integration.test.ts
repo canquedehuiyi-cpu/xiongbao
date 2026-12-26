@@ -8,8 +8,6 @@ import {
 import type { AuditStore } from "../src/audit";
 import { createDatabase } from "../src/db/client";
 import { workItems } from "../src/db/schema";
-import { createLegalConsent } from "../src/legal/consent";
-import { configureConsentGate } from "../src/legal/gate";
 import { runAsTenant } from "../src/tenant/context";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -181,52 +179,4 @@ describe("a batch of hops and a lease that can run out", () => {
       "the lease went elsewhere",
     );
   });
-});
-
-test("a hop of somebody who has yet to agree to the terms waits for them, neither dropped nor tried, while another person's goes", async () => {
-  const legal = createLegalConsent(database, {
-    version: `handoff-${randomUUID()}`,
-    contentDigest: "digest",
-  });
-  const waiting = `waiting-${randomUUID()}`;
-  const agreed = `agreed-${randomUUID()}`;
-  await legal.accept(agreed);
-  const run = randomUUID();
-  for (const [n, actorId] of [waiting, agreed].entries())
-    await runAsTenant(actorId, () =>
-      queue.offer({
-        kind,
-        key: `${run}:${n}`,
-        payload: { ...hop(run, n), actorId },
-        runAt: new Date(Date.now() - 1_000 * (2 - n)),
-      }),
-    );
-  const audited: string[] = [];
-  const runner = createHandoffRunner({
-    queue,
-    owner: "replica-a",
-    sign: () => "signed",
-    auditStore: {
-      insert: async (event) => {
-        audited.push(event.eventType);
-      },
-    },
-    leaseMs: 30_000,
-    limit: 1,
-    delivery: { deliver: async () => ({ answer: null }) },
-  });
-  configureConsentGate(legal);
-  try {
-    expect(await runner.sweep()).toEqual({ delivered: ["bot-1"], skipped: [] });
-    expect(await runner.sweep()).toEqual({ delivered: [], skipped: [] });
-    await legal.accept(waiting);
-    expect(await runner.sweep()).toEqual({ delivered: ["bot-0"], skipped: [] });
-  } finally {
-    configureConsentGate(undefined);
-  }
-  // Nothing failed and nothing was tried twice.
-  expect(audited).toEqual([
-    "agent.handoff_delivered",
-    "agent.handoff_delivered",
-  ]);
 });

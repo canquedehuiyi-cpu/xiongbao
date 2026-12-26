@@ -381,19 +381,7 @@ describe("deployment configuration", () => {
       // Nothing set, so no opinion and everybody is admitted: the shape a deployment that has not
       // heard of SIGNIN_ALLOWED_EMAIL_DOMAINS has, which is every deployment running today.
       allowedEmailDomains: [],
-      // Nothing set, so closed: a deployment that has not heard of SIGNUP_MODE admits no stranger.
-      signUp: "invite",
     });
-  });
-
-  test("opens sign-up only when asked for by name, and refuses a word it does not know", () => {
-    const mode = (SIGNUP_MODE: string) =>
-      loadConfig({ ...baseEnvironment, SIGNUP_MODE }).auth?.signUp;
-    expect(mode("open")).toBe("open");
-    expect(mode("invite")).toBe("invite");
-    expect(mode(" ")).toBe("invite");
-    expect(() => mode("closed")).toThrow("SIGNUP_MODE");
-    expect(() => mode("true")).toThrow("SIGNUP_MODE");
   });
 
   test("names domains the way somebody writes them", () => {
@@ -1249,23 +1237,6 @@ describe("the self-host banner", () => {
       ).toBe(false);
     },
   );
-});
-
-describe("where the desktop app is downloaded", () => {
-  test("is not said when nothing is set", () => {
-    expect(loadConfig(baseEnvironment)).not.toHaveProperty("deviceDownloadUrl");
-  });
-
-  test("is the web address the operator gave, and nothing else is taken for one", () => {
-    const read = (value: string) =>
-      loadConfig({ ...baseEnvironment, XIONGBAO_DEVICE_DOWNLOAD_URL: value })
-        .deviceDownloadUrl;
-    expect(read(" https://files.example.com/device ")).toBe(
-      "https://files.example.com/device",
-    );
-    for (const value of ["files.example.com", "javascript:alert(1)"])
-      expect(() => read(value)).toThrow("XIONGBAO_DEVICE_DOWNLOAD_URL");
-  });
 });
 
 describe("memory sources and background research", () => {

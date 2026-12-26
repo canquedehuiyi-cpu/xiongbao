@@ -1,6 +1,5 @@
-# 只给组合验证分支用，不合并：#163、#169、#170、#171 合在一起，各走一遍升级、退回、再升级和从备份恢复。
-# combo-rehearsal.ts 管绑定用户的任务，closed-rehearsal.ts 管邀请、管理员、停用后恢复、旧凭据和同意页，
-# queued-rehearsal.ts 管停用前排着队的活。旧镜像是上一个正式发布版，按发布时记下的校验值从 GHCR 下载；新镜像由本分支
+# 只给组合验证分支用，不合并。这一版只有主线加 #163，看它单独先合时的状态。
+# 旧镜像是上一个正式发布版，按发布时记下的校验值从 GHCR 下载；新镜像由本分支
 # 现做。不推送、不发布。
 name: 组合演练（只验证）
 
@@ -10,9 +9,6 @@ on:
       - .github/workflows/combo-rehearsal.yml
       - xiongbao/scripts/ci/combo-lib.ts
       - xiongbao/scripts/ci/combo-rehearsal.ts
-      - xiongbao/scripts/ci/closed-rehearsal.ts
-      - xiongbao/scripts/ci/queued-rehearsal.ts
-      - xiongbao/scripts/ci/newcomer-rehearsal.ts
 
 permissions:
   contents: read
@@ -35,12 +31,6 @@ jobs:
         include:
           - script: combo
             name: 绑定的任务：升级、退回、断开、复核、恢复
-          - script: closed
-            name: 邀请、管理员、停用后恢复、旧凭据：升级、退回、恢复
-          - script: queued
-            name: 停用前排着队的：作废、不补做、不重复扣费
-          - script: newcomer
-            name: 新手：受邀注册、直接聊、没同意不花钱、换电脑、同时点
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:

@@ -9,7 +9,7 @@ import { proactiveSuggestions } from "../db/schema";
 import type { TaskService } from "../proactive/contracts";
 import { runAsClaimedTenant } from "../tenant/context";
 import type { WorkQueue } from "../work/queue";
-import { PROACTIVE_TASK_KIND, TASK_RUNS } from "./state";
+import { PROACTIVE_TASK_KIND, STOPPED_BY_PERSON, TASK_RUNS } from "./state";
 import { itemAsk, TaskRefusedError, type TaskStore, whyOf } from "./store";
 import type { TaskScope, TaskTurn } from "./turn";
 
@@ -191,7 +191,7 @@ export function createTaskRunner(deps: {
 
   /**
    * Runs one queued task's turn in its own conversation, as the person's message. Its last run is
-   * `final`: if it fails, the Bot says so there.
+   * `final`: if it fails, the Bot says so there. Answers whether its person stopped it half-way.
    */
   async function runTurn(
     payload: Record<string, unknown>,
@@ -199,7 +199,7 @@ export function createTaskRunner(deps: {
     attempt: number,
     workKey: string,
     tenantId: string,
-  ) {
+  ): Promise<{ stopped?: true }> {
     const work = turnSchema.parse(payload);
     /*
      * A turn from before retries failed once and was left, as final then. Run again now, it would
@@ -234,7 +234,7 @@ export function createTaskRunner(deps: {
         `task:${task.id}`,
         itemAsk(item),
       );
-      return;
+      return {};
     }
     const task = await deps.store.locate(work.ownerUserId, work.taskId);
     const scope = task
@@ -244,7 +244,7 @@ export function createTaskRunner(deps: {
       throw new TaskRefusedError(
         "This Bot or its conversation is no longer available to you.",
       );
-    await deps.runTask(scope, {
+    return deps.runTask(scope, {
       runId: taskExecutionId({
         taskId: task.id,
         workKey,
@@ -293,8 +293,6 @@ export function createTaskRunner(deps: {
       leaseMs: TASK_LEASE_MS,
       limit: 1,
       maxAttempts: TASK_RUNS,
-      // Started before the terms changed, and asked for once.
-      keepUntilAgreed: true,
     });
     if (!item) return false;
     const held = { kind: PROACTIVE_TASK_KIND, key: item.key, owner };
@@ -321,7 +319,12 @@ export function createTaskRunner(deps: {
             tenantId,
           ),
       );
-      await deps.queue.finish(held);
+      await deps.queue.finish({
+        ...held,
+        ...(claimed.ran && claimed.value.stopped
+          ? { reason: STOPPED_BY_PERSON }
+          : {}),
+      });
       if (!claimed.ran)
         console.error(
           JSON.stringify({

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { Hono } from "hono";
 import type { AgentActor } from "../src/agents/profile-types";
 import type { AppVariables } from "../src/auth/guards";
@@ -20,10 +21,6 @@ import type { TurnRunner } from "../src/routines/runner";
 import { DISPATCH_LEDGER_KIND } from "../src/tasks/reclaim";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
 import { configureQueuedSignIn } from "../src/tenant/sign-in-frame";
-import {
-  NEVER_FREE_REASON,
-  WAIT_AT_MOST_MS,
-} from "../src/threads/one-at-a-time";
 import type { WorkItem } from "../src/work/queue";
 
 /**
@@ -60,8 +57,6 @@ function harness(
     runTurn?: TurnRunner;
     quotaFull?: boolean;
     noModel?: boolean;
-    hold?: ChannelDispatchDeps["hold"];
-    stillWanted?: ChannelDispatchDeps["stillWanted"];
   } = {},
 ) {
   const checked: string[] = [];
@@ -103,14 +98,6 @@ function harness(
         item.finished = true;
         return true;
       },
-      async release({ key, uncounted, payload }) {
-        const item = items.get(key);
-        if (!item || item.finished) return false;
-        if (uncounted) item.attempts -= 1;
-        item.payload = { ...item.payload, ...payload };
-        return true;
-      },
-      renew: async () => true,
     },
     board: {
       async opened(input) {
@@ -133,7 +120,8 @@ function harness(
             !["running", "needs_action"].includes(card.status)
           )
             continue;
-          card.status = input.failed ? "failed" : "awaiting_review";
+          card.status =
+            input.failed || input.stopped ? "failed" : "awaiting_review";
         }
       },
       async needsAction(input) {
@@ -163,8 +151,6 @@ function harness(
     busy: async (threadId, value) => {
       busy.push([threadId, value]);
     },
-    ...(options.hold ? { hold: options.hold } : {}),
-    ...(options.stillWanted ? { stillWanted: options.stillWanted } : {}),
     modelNotConnected: async (agentId) => {
       checked.push(agentId);
       return options.noModel ? new ModelNotConnectedError() : null;
@@ -323,6 +309,22 @@ test("the worker runs the coworker named, on the channel's thread, in the claime
   expect(await service.sweep()).toBe(false);
 });
 
+test("a turn its person stopped half-way is said not to be finished, and its half reply is not passed on", async () => {
+  const { service, cards, said } = harness({
+    runTurn: async () => ({ replyText: "先看了第三条", stopped: true }),
+  });
+  const { taskId } = await submit(service, {
+    id: "m1",
+    agentId: "reviewer",
+    text: "@阿审 帮我审一下这份合同",
+  });
+  await service.sweep();
+  expect(cards.get(taskId)?.status).toBe("failed");
+  expect(said.map(({ text }) => text)).toEqual([
+    `阿审 没有完成这次任务：${RUN_ENDED_EARLY}`,
+  ]);
+});
+
 test("a turn that stops for an approval parks the card in 需要操作", async () => {
   const { service, cards, said } = harness({
     runTurn: async () => {
@@ -402,7 +404,8 @@ test("queued before the 熊宝 account was cut: no turn, a failed card, and the 
         throw new Error("This conversation is not available.");
       },
     });
-    const told = ["阿审：熊宝账号停用或注销了"];
+    // 会话列表的预览，一起用这个对话的人都读得到：不写是谁的账号停用了。
+    const told = ["阿审：这件活停在这里"];
     const waiting = await submit(service, {
       id: "m1",
       agentId: "reviewer",
@@ -566,185 +569,4 @@ test("the route answers 202, 404, 400 as the story needs", async () => {
       })
     ).status,
   ).toBe(400);
-});
-
-/** What the runner throws when another turn has the conversation. */
-const taken = () =>
-  Object.assign(new Error("Thread already running"), {
-    name: "ThreadBusyError",
-  });
-
-test("a dispatch whose conversation is in use waits: nothing is run, said, closed or counted", async () => {
-  let free = false;
-  let released = 0;
-  const held: string[] = [];
-  const { service, items, cards, said, busy, turns } = harness({
-    hold: async ({ threadId, runId }) => {
-      if (!free) throw taken();
-      held.push(`${threadId} ${runId}`);
-      return {
-        release: async () => {
-          released += 1;
-        },
-      };
-    },
-  });
-  const { runId } = await submit(service, {
-    id: "m1",
-    agentId: "reviewer",
-    text: "@阿审 看一下",
-  });
-
-  expect(await service.sweep()).toBe(true);
-  const since = items.get(runId)?.payload.waitingSince;
-  expect(since).toBeNumber();
-  expect(await service.sweep()).toBe(true);
-  expect(items.get(runId)).toMatchObject({ attempts: 0, finished: false });
-  // Since the first time it was refused, not since the last.
-  expect(items.get(runId)?.payload.waitingSince).toBe(since);
-  expect(cards.get("task-1")?.status).toBe("running");
-  expect({ turns, said, busy }).toEqual({ turns: [], said: [], busy: [] });
-
-  free = true;
-  expect(await service.sweep()).toBe(true);
-  expect(turns).toHaveLength(1);
-  expect(held).toEqual([`${CHANNEL.threadId} ${runId}`]);
-  expect(released).toBe(1);
-  expect(items.get(runId)?.finished).toBe(true);
-  expect(cards.get("task-1")?.status).toBe("awaiting_review");
-  expect(busy).toEqual([
-    [CHANNEL.threadId, true],
-    [CHANNEL.threadId, false],
-  ]);
-});
-
-test("a person who writes as the dispatch is about to start goes first, and it waits like any other", async () => {
-  let refusals = 1;
-  let released = 0;
-  const { service, items, cards, said, turns } = harness({
-    hold: async () => ({
-      release: async () => {
-        released += 1;
-      },
-    }),
-    runTurn: async () => {
-      if (refusals-- > 0) throw taken();
-      return { replyText: "看完了" };
-    },
-  });
-  const { runId } = await submit(service, {
-    id: "m1",
-    agentId: "reviewer",
-    text: "@阿审 看一下",
-  });
-
-  await service.sweep();
-  expect(items.get(runId)).toMatchObject({ attempts: 0, finished: false });
-  expect(said).toEqual([]);
-  expect(released).toBe(1);
-  await service.sweep();
-  expect(turns).toHaveLength(2);
-  expect(released).toBe(2);
-  expect(cards.get("task-1")?.status).toBe("awaiting_review");
-});
-
-test("one that already waits loses nothing to a dropped connection; one that has begun is never done twice", async () => {
-  let down: "asking" | "holding" | undefined;
-  const lost = () => {
-    throw new Error("connection lost");
-  };
-  let free = false;
-  const { service, items, cards, turns } = harness({
-    hold: async () => {
-      if (down === "holding") lost();
-      if (!free) throw taken();
-      return { release: async () => undefined };
-    },
-    stillWanted: async () => {
-      if (down === "asking") lost();
-      return true;
-    },
-    runTurn: async () => lost(),
-  });
-  const { runId } = await submit(service, {
-    id: "m1",
-    agentId: "reviewer",
-    text: "@阿审 看一下",
-  });
-  await service.sweep();
-  for (down of ["asking", "holding"] as const) {
-    await service.sweep();
-    expect(items.get(runId)).toMatchObject({ attempts: 0, finished: false });
-    expect(cards.get("task-1")?.status).toBe("running");
-  }
-  expect(turns).toEqual([]);
-
-  down = undefined;
-  free = true;
-  await service.sweep();
-  expect(turns).toHaveLength(1);
-  expect(items.get(runId)?.finished).toBe(true);
-  expect(cards.get("task-1")?.status).toBe("failed");
-});
-
-test("a dispatch called off while it waited is let go without a word", async () => {
-  let wanted = true;
-  const { service, items, cards, said, turns } = harness({
-    hold: async () => {
-      throw taken();
-    },
-    stillWanted: async (tenantId, runId) =>
-      wanted ||
-      tenantId !== OWNER.id ||
-      runId !== dispatchRunId(OWNER.id, CHANNEL.id, "m1"),
-  });
-  const { runId } = await submit(service, {
-    id: "m1",
-    agentId: "reviewer",
-    text: "@阿审 看一下",
-  });
-  await service.sweep();
-  expect(items.get(runId)?.finished).toBe(false);
-
-  wanted = false;
-  const card = cards.get("task-1");
-  if (card) card.status = "cancelled";
-  await service.sweep();
-  expect(items.get(runId)?.finished).toBe(true);
-  expect(card?.status).toBe("cancelled");
-  expect({ turns, said }).toEqual({ turns: [], said: [] });
-});
-
-test("a dispatch whose conversation never comes free is closed after two hours, and the person is told", async () => {
-  const { service, items, cards, said, turns } = harness({
-    hold: async () => {
-      throw taken();
-    },
-  });
-  const { runId } = await submit(service, {
-    id: "m1",
-    agentId: "reviewer",
-    text: "@阿审 看一下",
-  });
-  await service.sweep();
-  const item = items.get(runId);
-  if (!item) throw new Error("nothing queued");
-  item.payload = {
-    ...item.payload,
-    waitingSince: Date.now() - WAIT_AT_MOST_MS + 60_000,
-  };
-  await service.sweep();
-  expect(item.finished).toBe(false);
-
-  item.payload = {
-    ...item.payload,
-    waitingSince: Date.now() - WAIT_AT_MOST_MS,
-  };
-  await service.sweep();
-  expect(item.finished).toBe(true);
-  expect(turns).toEqual([]);
-  expect(cards.get("task-1")?.status).toBe("failed");
-  expect(said.map(({ text }) => text)).toEqual([
-    `阿审 没有开始这次任务：${NEVER_FREE_REASON}`,
-  ]);
 });

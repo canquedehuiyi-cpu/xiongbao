@@ -50,7 +50,6 @@ import {
 } from "../src/db/schema";
 import type { PipelineStepStateRow } from "../src/db/schema/pipeline";
 import { reapAbandonedPipelineRuns } from "../src/pipeline/reap";
-import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { createDelivery, firstSentenceOf } from "../src/tasks/delivery";
@@ -62,7 +61,6 @@ import {
 import { createTaskRoutes } from "../src/tasks/routes";
 import { roundOnCard } from "../src/tasks/turn-cards";
 import { runAsTenant } from "../src/tenant/context";
-import { VOIDED_REASON } from "../src/tenant/voided";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { carryOnRunnerCard } from "../src/threads/unattended-card";
 import { createWorkQueue } from "../src/work/queue";
@@ -751,67 +749,6 @@ describe("one tracked piece of work, one card", () => {
       ),
     ).toHaveLength(1);
     expect((await cardRow(tenantId, cardId))?.activeRunRef).toBeNull();
-  });
-
-  test("a card held since its person's account was disabled stops saying so while a new round runs, and says it again if that round did not start", async () => {
-    const { tenantId, cardId } = await trackedThread("held");
-    const said = async () => (await cardRow(tenantId, cardId))?.lastError;
-    await suspendTenant(database, tenantId, { id: "admin" });
-    await restoreTenant(database, tenantId);
-    expect(await said()).toBe(VOIDED_REASON);
-
-    // Taken back before it started: nobody is working on it, and nothing will start by itself.
-    const refused = `run-${suite}-held-refused`;
-    expect(await delivery.attachRun(tenantId, cardId, refused)).toBe(true);
-    expect(await said()).toBeNull();
-    await delivery.detachRun(tenantId, cardId, refused);
-    expect(await cardRow(tenantId, cardId)).toMatchObject({
-      status: "running",
-      activeRunRef: null,
-      lastError: VOIDED_REASON,
-    });
-
-    const failed = `run-${suite}-held-failed`;
-    expect(await delivery.attachRun(tenantId, cardId, failed)).toBe(true);
-    expect(await said()).toBeNull();
-    await delivery.runEnded(tenantId, cardId, {
-      runId: failed,
-      failed: true,
-      error: "这一轮没做成。",
-    });
-    // An error of a round stands until a later one ends, and taking that one back changes nothing.
-    const later = `run-${suite}-held-later`;
-    expect(await delivery.attachRun(tenantId, cardId, later)).toBe(true);
-    expect(await said()).toBe("这一轮没做成。");
-    await delivery.detachRun(tenantId, cardId, later);
-    expect(await said()).toBe("这一轮没做成。");
-  });
-
-  test("a card held before anybody took it on stops saying so once somebody does", async () => {
-    // An external employee's round is hung on its card by taking it on, never by `attachRun`.
-    const { tenantId, agentId, threadId, cardId } =
-      await trackedThread("held-new");
-    await runAsTenant(tenantId, () =>
-      database
-        .update(tasks)
-        .set({ acceptedAt: null })
-        .where(eq(tasks.id, cardId)),
-    );
-    await suspendTenant(database, tenantId, { id: "admin" });
-    await restoreTenant(database, tenantId);
-    expect((await cardRow(tenantId, cardId))?.lastError).toBe(VOIDED_REASON);
-    const runId = `run-${suite}-held-new`;
-    await delivery.accept(tenantId, cardId, {
-      runId,
-      threadRef: threadId,
-      dueAt: null,
-      actor: `agent:${agentId}`,
-    });
-    expect(await cardRow(tenantId, cardId)).toMatchObject({
-      status: "running",
-      activeRunRef: runId,
-      lastError: null,
-    });
   });
 
   test("ask_person in a round hung on a tracked card parks the card, and the answer brings it back", async () => {

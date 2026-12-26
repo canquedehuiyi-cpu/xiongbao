@@ -10,7 +10,6 @@ import {
   subscriptions,
   usageCounters,
 } from "../db/schema";
-import { LegalConsentRequiredError } from "../legal/gate";
 import { ModelNotConnectedError } from "../models/model-not-connected";
 import { runAsTenant } from "../tenant/context";
 import { avatarAgentId } from "../tenant/provisioning";
@@ -198,11 +197,7 @@ export function quotaRefusalAsRunError(
     catchError((error: unknown) => {
       if (error instanceof QuotaExceeded) return of(quotaRunError(error));
       // F03：开卡前就因为没有模型可调而拒绝的一轮，同样要在对话里说出来，而不是一条静悄悄关掉的流。
-      // 还没同意协议的一轮也是在开卡前拒绝的，同样要在对话里说出来。
-      if (
-        error instanceof ModelNotConnectedError ||
-        error instanceof LegalConsentRequiredError
-      )
+      if (error instanceof ModelNotConnectedError)
         return of({
           type: EventType.RUN_ERROR,
           message: error.message,

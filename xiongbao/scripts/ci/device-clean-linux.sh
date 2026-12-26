@@ -158,8 +158,6 @@ phase_server() {
     # Sign-in refuses to start without a named administrator (audit defect #3). Nobody signs in as
     # this address: the person under test is an ordinary sign-up, as a customer would be.
     export INITIAL_ADMIN_EMAILS=device-clean-admin@example.test
-    # The person under test registers without being invited, which a server allows only when told to.
-    export SIGNUP_MODE=open
     export NODE_ENV=test TENANT_PACKAGE_DIR=../examples/xiongbao INTELLIGENCE_MODE=local
     export DO_NOT_TRACK=1
     nohup bun src/index.ts > "$LOG_DIR/server.log" 2>&1 &
@@ -287,12 +285,10 @@ phase_lifecycle() {
   sudo apt-get install -y xvfb dbus-daemon dbus-session-bus-common
 
   # 1. A person and a pairing code.
-  local email terms status code runner device app child round
+  local email status code runner device app child round
   email="device-clean-$(date +%s)-$$@example.test"
-  # The published terms and privacy policy, where there are any: a sign-up names the revision it agrees to.
-  terms=$(curl -fsS --max-time 15 "$ORIGIN/api/legal" | jq -c 'if .published then {legalVersion: .revision} else {} end')
   status=$(api POST /api/auth/sign-up/email \
-    "$(jq -cn --arg email "$email" --arg password "pw-$(openssl rand -hex 16)" --argjson terms "$terms" '{name: "设备端全新机器检查", email: $email, password: $password} + $terms')")
+    "$(jq -cn --arg email "$email" --arg password "pw-$(openssl rand -hex 16)" '{name: "设备端全新机器检查", email: $email, password: $password}')")
   [ "$status" = 200 ] || fail "sign-up answered $status"
   [ "$(api GET /api/me)" = 200 ] || fail "the session cookie does not authenticate /api/me"
   pass "注册新用户并登录（POST /api/auth/sign-up/email，GET /api/me 200）"

@@ -1,4 +1,4 @@
-import { desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
   revokedAccess,
@@ -7,14 +7,6 @@ import {
   subscriptions,
   users,
 } from "../db/schema";
-import {
-  banPerson,
-  banSide,
-  heldOutside,
-  type Lifted,
-  liftBan,
-  type OutsideSide,
-} from "../tenant/bans";
 import { runAsTenant } from "../tenant/context";
 
 /**
@@ -32,12 +24,16 @@ export type TenantRow = {
   wakers: number;
   activeRoutines: number;
   suspended: boolean;
-  /** Who has them out when it is not this deployment, so restoring them here would do nothing. */
-  heldBy?: OutsideSide;
   createdAt: Date;
 };
 
-export { ACCOUNT_REVOKER } from "../tenant/bans";
+/**
+ * `revoked_access.revoked_by` 里的记号：这个人是因为熊宝账号停用而停的，不是管理员停的。账号重新启用时只
+ * 解除带这个记号的停用（`xiongbao-account/service.ts`）。
+ */
+export const ACCOUNT_REVOKER = "xiongbao-account";
+
+const normalize = (email: string) => email.toLowerCase();
 
 export async function listTenants(database: Database): Promise<TenantRow[]> {
   return runAsTenant("platform", async () => {
@@ -63,15 +59,7 @@ export async function listTenants(database: Database): Promise<TenantRow[]> {
         eq(revokedAccess.email, sql`lower(${users.email})`),
       )
       .orderBy(desc(users.createdAt));
-    const held = await heldOutside(
-      database,
-      rows.filter((row) => row.suspended).map((row) => row.id),
-    );
-    return rows.map((row) => ({
-      ...row,
-      plan: row.plan ?? "free",
-      ...(held.has(row.id) ? { heldBy: held.get(row.id) } : {}),
-    }));
+    return rows.map((row) => ({ ...row, plan: row.plan ?? "free" }));
   });
 }
 
@@ -81,13 +69,22 @@ export async function suspendTenant(
   operator: { id: string; email?: string },
 ): Promise<boolean> {
   return runAsTenant("platform", async () => {
-    const found = await database.transaction(async (transaction) => {
-      if ((await banPerson(transaction, userId, operator.id)) === null)
-        return false;
-      await transaction.delete(sessions).where(eq(sessions.userId, userId));
-      return true;
-    });
-    if (!found) return false;
+    const [user] = await database
+      .select({ email: users.email })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    if (!user) return false;
+    await database
+      .insert(revokedAccess)
+      .values({ email: normalize(user.email), revokedBy: operator.id })
+      // 管理员停用一个已因账号停用而停的人：改记成管理员停的，账号再启用也不会放他进来。
+      .onConflictDoUpdate({
+        target: revokedAccess.email,
+        set: { revokedBy: operator.id },
+        setWhere: eq(revokedAccess.revokedBy, ACCOUNT_REVOKER),
+      });
+    await database.delete(sessions).where(eq(sessions.userId, userId));
     // Frozen here, not merely blocked at sign-in: a suspended tenant's
     // schedule must not keep spending model credit while nobody is watching.
     await database
@@ -98,15 +95,31 @@ export async function suspendTenant(
   });
 }
 
-/** Lift the ban of one side; whoever else has them out still does. Null when there is no such tenant. */
-export function restoreTenant(
+export async function restoreTenant(
   database: Database,
   userId: string,
-  /** 解除谁停的：{@link ACCOUNT_REVOKER} 是熊宝账号，不传就是管理员。 */
+  /** 只解除这一方停的；不传就不管是谁停的。 */
   revokedBy?: string,
-): Promise<Lifted | null> {
-  const side = revokedBy === undefined ? "here" : banSide(revokedBy);
-  return liftBan(database, userId, side);
+): Promise<boolean> {
+  return runAsTenant("platform", async () => {
+    const [user] = await database
+      .select({ email: users.email })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    if (!user) return false;
+    await database
+      .delete(revokedAccess)
+      .where(
+        and(
+          eq(revokedAccess.email, normalize(user.email)),
+          revokedBy === undefined
+            ? undefined
+            : eq(revokedAccess.revokedBy, revokedBy),
+        ),
+      );
+    return true;
+  });
 }
 
 export const TENANT_PAGE_MAX = 100;
