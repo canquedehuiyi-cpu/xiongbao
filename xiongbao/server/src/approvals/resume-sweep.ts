@@ -38,6 +38,7 @@ import {
   TenantContextError,
 } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
+import { reasonWithOthers } from "../tenant/void-actions";
 import {
   dispatchWaitsNoMore,
   endGroupWaiting,
@@ -880,12 +881,20 @@ export function createApprovalResumeTick(deps: {
                   ? undefined
                   : VOIDED_ACTION_REASONS[became];
               voidedAs = voided;
+              const approval = { id: input.approvalId, action };
               // Before what waited is closed, which is how its card is found, and as void rather than failed.
               await voidAfterAction(
                 database,
                 input.ownerUserId,
-                { id: input.approvalId, action },
-                voided ?? VOIDED_REASON,
+                approval,
+                voided
+                  ? await reasonWithOthers(
+                      database,
+                      input.ownerUserId,
+                      approval,
+                      voided,
+                    )
+                  : VOIDED_REASON,
                 // Another action of the same work may have been done: what says so is not taken back.
                 voided ? undefined : [VOIDED_REASON],
               );

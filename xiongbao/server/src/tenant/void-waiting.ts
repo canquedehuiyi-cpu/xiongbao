@@ -88,7 +88,6 @@ import {
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
 import { PHONE_TASK_RUNS } from "../phone-tasks/store";
-import { PRIVATE_SHARE_EFFECT } from "../proactive/private-share";
 import { nextOccurrence, ScheduleRefusedError } from "../routines/schedule";
 import { holdCards } from "../tasks/account-cut";
 import { TASK_RUNS } from "../tasks/state";
@@ -101,10 +100,14 @@ import {
 import { flowRunEventWriter } from "../wakerflows/store";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 import { WORK_CUT_REASON } from "../xiongbao-account/sign-in";
+import { actedNearCard, actedNearCardUntil } from "./acted-nearby";
 import {
-  actedIn,
+  actedInReplies,
   begunActions,
+  firstOf,
   reasonOfRun,
+  reasonsOfWork,
+  reasonWithOthers,
   refOfTurn,
   voidGroupTurn,
   workOfAction,
@@ -362,9 +365,14 @@ async function voidAfterActions(
     ApprovalRecord,
     "id" | "action" | "status" | "decision" | "result"
   >[]) {
-    const reason = voidedReasonOf(request);
-    if (reason === VOIDED_REASON) continue;
+    if (voidedReasonOf(request) === VOIDED_REASON) continue;
     const { continuation } = request.action;
+    const reason = await reasonWithOthers(
+      tx,
+      userId,
+      request,
+      voidedReasonOf(request),
+    );
     // Gone on from, and all said before the ban: only the card it is followed on is held, and says it.
     const said = over.includes(
       continuation?.cardRef ?? continuation?.runId ?? "",
@@ -399,6 +407,9 @@ async function voidAfterActions(
  * one nobody can be sure of is what the person has to look at first.
  */
 async function sayWhatWasDone(tx: Transaction, userId: string): Promise<void> {
+  const { unsure, done, maybe } = VOIDED_ACTION_REASONS;
+  // Whoever closed one while its person was out may have known no more.
+  const less = [VOIDED_REASON, maybe];
   // The work first, usually a handful, and then its actions: not every action ever done, each looked for in
   // everybody's runs.
   const work = [
@@ -410,17 +421,14 @@ async function sayWhatWasDone(tx: Transaction, userId: string): Promise<void> {
           eq(tasks.tenantId, userId),
           // A followed one may have had an action of an earlier round done long ago (`lastRounds`).
           eq(tasks.tracked, false),
-          cardSays([VOIDED_REASON]),
+          cardSays(less),
         ),
       )),
     ...(await tx
       .select({ ref: routineRuns.id })
       .from(routineRuns)
       .where(
-        and(
-          eq(routineRuns.tenantId, userId),
-          eq(routineRuns.error, VOIDED_REASON),
-        ),
+        and(eq(routineRuns.tenantId, userId), inArray(routineRuns.error, less)),
       )),
     ...(await tx
       .select({ ref: responsibilityRuns.id })
@@ -428,7 +436,7 @@ async function sayWhatWasDone(tx: Transaction, userId: string): Promise<void> {
       .where(
         and(
           eq(responsibilityRuns.tenantId, userId),
-          eq(responsibilityRuns.error, VOIDED_REASON),
+          inArray(responsibilityRuns.error, less),
         ),
       )),
   ].flatMap(({ ref }) => ref ?? []);
@@ -441,11 +449,39 @@ async function sayWhatWasDone(tx: Transaction, userId: string): Promise<void> {
       among(sql`${approvalRequests.action}->'continuation'->>'runId'`, work),
     ),
   );
-  const { unsure, done } = VOIDED_ACTION_REASONS;
   for (const reason of [unsure, done])
     for (const one of said)
       if (one.reason === reason)
-        await voidAfterAction(tx, userId, one.request, reason, [VOIDED_REASON]);
+        await voidAfterAction(tx, userId, one.request, reason, less);
+  // What was begun and says no more than that yet; what was not has been given back (`giveBackQuota`), but
+  // for a crew's steps, which are counted with the crew. However long they were out: whoever closed it then
+  // could not look. By what was done up to then, as it may be an old one.
+  const near = await tx
+    .update(tasks)
+    .set({ lastError: onCard(maybe) })
+    .where(
+      and(
+        eq(tasks.tenantId, userId),
+        eq(tasks.tracked, false),
+        cardSays([VOIDED_REASON]),
+        or(gt(tasks.quotaUnits, 0), eq(tasks.source, "group_run")),
+        actedNearCardUntil(sql`"tasks"."updated_at" + interval '1 minute'`),
+      ),
+    )
+    .returning({ ref: tasks.runRef });
+  const runs = near.flatMap(({ ref }) => ref ?? []);
+  if (runs.length === 0) return;
+  for (const table of [routineRuns, responsibilityRuns])
+    await tx
+      .update(table)
+      .set({ error: maybe })
+      .where(
+        and(
+          eq(table.tenantId, userId),
+          eq(table.error, VOIDED_REASON),
+          among(table.id, runs),
+        ),
+      );
 }
 
 /**
@@ -595,7 +631,6 @@ async function afterOtherActions(
   tx: Transaction,
   userId: string,
 ): Promise<string[]> {
-  const thread = sql`${approvalRequests.action}->>'threadId'`;
   const cards = await tx
     .select({ id: tasks.id })
     .from(tasks)
@@ -604,33 +639,7 @@ async function afterOtherActions(
         eq(tasks.tenantId, userId),
         eq(tasks.tracked, true),
         inArray(tasks.status, ["running", "needs_action"]),
-        exists(
-          tx
-            .select({ one: sql`1` })
-            .from(approvalRequests)
-            .where(
-              and(
-                eq(approvalRequests.ownerUserId, userId),
-                // The turn a card is taken on in may have begun, and acted, before the card was there.
-                // By when the action was done or answered: it may have been asked for days before.
-                gt(
-                  sql`coalesce(${approvalRequests.consumedAt}, ${approvalRequests.decidedAt}, ${approvalRequests.createdAt})`,
-                  sql`${tasks.createdAt} - interval '1 day'`,
-                ),
-                or(
-                  isNotNull(approvalRequests.consumedAt),
-                  eq(approvalRequests.decision, "handled"),
-                ),
-                // Leave to show something does nothing by itself (`actionBecame`).
-                sql`${approvalRequests.action}->>'effect' is distinct from ${PRIVATE_SHARE_EFFECT}`,
-                or(
-                  sql`${thread} = ${tasks.threadRef}`,
-                  sql`${thread} in (select moved.detail->>'previousThreadRef' from task_events moved
-                    where moved.tenant_id = ${userId} and moved.task_id = ${tasks.id} and moved.kind = 'reassigned')`,
-                ),
-              ),
-            ),
-        ),
+        actedNearCard,
       ),
     );
   return cards.map(({ id }) => id);
@@ -1261,6 +1270,12 @@ async function voidPipelines(
       step?.runRef ?? "",
       step?.approvalId,
     );
+    const refs = before.flatMap(({ runRef }) => runRef ?? []);
+    // Its card is of all the steps: one that was over by then may have had its action done as well.
+    const whole = firstOf([
+      reason,
+      ...(await reasonsOfWork(tx, userId, refs)).values(),
+    ]);
     const after = before.map((step, at): PipelineStepStateRow => {
       if (at !== run.cursor || stepIsSettled(step.state)) return step;
       const { approvalId, question, ...left } = step as PipelineStepStateRow & {
@@ -1272,7 +1287,7 @@ async function voidPipelines(
         error: shared ? withoutWhoseAccount(reason) : reason,
       };
     });
-    steps.push(...before.flatMap(({ runRef }) => runRef ?? []));
+    steps.push(...refs);
     const [closed] = await tx
       .update(groupTaskRuns)
       .set({
@@ -1284,8 +1299,8 @@ async function voidPipelines(
       })
       .where(eq(groupTaskRuns.id, run.id))
       .returning({ revision: groupTaskRuns.revision });
-    if (reason !== VOIDED_REASON)
-      await closeCardsVoid(tx, userId, [run.id], reason);
+    if (whole !== VOIDED_REASON)
+      await closeCardsVoid(tx, userId, [run.id], whole);
     if (run.flowId && closed)
       await flowRunEventWriter(tx, {
         tenantId: userId,
@@ -1625,13 +1640,16 @@ async function voidGroupReplies(
     .orderBy(groupMessages.id)
     .for("update");
   const ended = open.filter(({ id }) => !isOver(id));
-  const runs = ended.map(({ id }) => runIdFor(id));
   // One that handed its work in, or went on from an action and stopped again: said once more, that would
   // be done twice.
-  const acted = await actedIn(tx, userId, runs);
+  const acted = await actedInReplies(
+    tx,
+    userId,
+    ended.map(({ id }) => id),
+  );
   for (const text of [GROUP_WAITING_ENDED, VOIDED_IN_GROUP]) {
     const lines = ended.flatMap(({ id }) =>
-      acted.has(runIdFor(id)) === (text === GROUP_WAITING_ENDED) ? id : [],
+      acted.has(id) === (text === GROUP_WAITING_ENDED) ? id : [],
     );
     if (lines.length > 0)
       await tx

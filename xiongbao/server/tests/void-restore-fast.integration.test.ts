@@ -56,6 +56,7 @@ const cleared = (...worlds: World[]) =>
         "approval_requests",
         "routine_runs",
         "routines",
+        "work_items",
       ])
         await database.execute(
           sql`delete from ${sql.identifier(table)} where tenant_id = ${id}`,
@@ -73,6 +74,29 @@ test("以前做完的活很多，别人的例行任务跑过很多次：恢复�
       insert into tasks (tenant_id, title, status, source, executor_agent_id, run_ref, tracked)
       values (${w.id}, '没做完的', 'running', 'chat', ${w.bot}, ${`${w.id}-open`}, false)`),
   );
+  await w.ban();
+  const at = performance.now();
+  await w.back();
+  expect(performance.now() - at).toBeLessThan(2_000);
+  expect((await w.cards()).map(({ status }) => status)).toContain("failed");
+  await cleared(w, other);
+}, 60_000);
+
+/** 每张开着的卡只问一遍「这段对话里做过什么」：和做过的动作、别人的提问乘在一起，就是几十秒。 */
+test("同一段对话里做过的动作很多，别人的提问也很多，开着十张卡：恢复还是很快", async () => {
+  const w = await world("mail");
+  await finished(w, 2_000);
+  const other = await world("mail");
+  await asPlatform(async () => {
+    await database.execute(sql`
+      insert into tasks (tenant_id, title, status, source, executor_agent_id, run_ref, channel_ref, tracked)
+      select ${w.id}, '没做完的', 'running', 'chat', ${w.bot}, ${w.id} || '-open-' || g, 't', g % 2 = 0
+      from generate_series(1, 10) g`);
+    await database.execute(sql`
+      insert into work_items (tenant_id, kind, key, payload, finished_at)
+      select ${other.id}, 'person.question', ${other.id} || '-q-' || g, jsonb_build_object('threadId', 't'), now()
+      from generate_series(1, 5000) g`);
+  });
   await w.ban();
   const at = performance.now();
   await w.back();

@@ -30,7 +30,11 @@ import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createTaskProjector } from "../src/tasks/projector";
 import { accessLost } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
-import { VOIDED_ACTION_REASONS } from "../src/tenant/voided";
+import {
+  VOIDED_ACTION_REASONS,
+  VOIDED_REASON,
+  withoutWhoseAccount,
+} from "../src/tenant/voided";
 import {
   createWakerFlowStore,
   flowRunEventWriter,
@@ -322,7 +326,7 @@ test("放回去等的那一下正赶上恢复：恢复以后马上就说，不�
 }, 30_000);
 
 /** 两步的流程，第一步停在一个等批准的动作上。 */
-async function flowAsking() {
+async function flowAsking({ secondToo = false } = {}) {
   const id = await person();
   const bot = `${id}-bot`;
   const calls: string[] = [];
@@ -336,13 +340,15 @@ async function flowAsking() {
     events: flowRunEventWriter,
     executeStep: async (call) => {
       calls.push(call.instruction.split("\n")[0] as string);
-      if (calls.length > 1) return { status: "done", output: "又发了一次" };
+      if (calls.length > (secondToo ? 2 : 1))
+        return { status: "done", output: "又发了一次" };
       const request = await ask(id, call.stepRunRef, {
+        n: calls.length,
         threadId: `group-run-${call.stepRunRef}`,
         initiator: { kind: "routine", id: `group-run:${call.runId}` },
       });
-      approvalId = request.id;
-      step = call.stepRunRef;
+      approvalId ||= request.id;
+      step ||= call.stepRunRef;
       return { status: "awaiting_action", approvalId: request.id };
     },
   });
@@ -395,6 +401,7 @@ async function flowAsking() {
     pipeline,
     calls,
     approvalId,
+    runId,
     run: () => flows.run(id, flow.id, runId),
     /** 第一步那一轮的编号。 */
     step,
@@ -420,6 +427,33 @@ for (const meets of [false, true])
     expect(over.steps[0]?.error).toBe(VOIDED_ACTION_REASONS.done);
     expect(calls).toEqual(["把报价发给客户"]);
   }, 30_000);
+
+test("流程的第一步发了邮件、做完了，第二步停在没批准的动作上，停用又恢复：整件活的卡写明前面有动作做过了，第二步只说作废", async () => {
+  const { id, pipeline, calls, approvalId, run, runId } = await flowAsking({
+    secondToo: true,
+  });
+  await runAsTenant(id, () =>
+    store.decide(id, approvalId, "allow_once", "web"),
+  );
+  const work = loop(id, { extra: { pipeline } });
+  work.state.busy = false;
+  await work.go(1);
+  while (calls.length < 2 || (await run()).status !== "awaiting_action")
+    await Bun.sleep(20);
+  expect(work.state.sent).toBe(1);
+  await stop(id);
+  await back(id);
+  const over = await run();
+  expect(over.steps.map(({ state, error }) => ({ state, error }))).toEqual([
+    { state: "done", error: undefined },
+    { state: "failed", error: VOIDED_REASON },
+  ]);
+  const whole = (await cards(id)).find(({ ref }) => ref === runId);
+  expect(whole).toMatchObject({
+    status: "failed",
+    why: withoutWhoseAccount(VOIDED_ACTION_REASONS.done),
+  });
+}, 30_000);
 
 for (const half of [false, true])
   test(`流程的一步，动作做了，接着做的一轮又停在第二个动作上${half ? "，没批准，正往下说" : ""}，停用又恢复：那一步还是写明动作做了`, async () => {

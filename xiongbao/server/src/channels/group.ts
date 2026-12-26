@@ -107,7 +107,7 @@ import {
   runAsTenant,
 } from "../tenant/context";
 import { currentSignIn, stoppedInQueue } from "../tenant/sign-in-frame";
-import { actedIn, voidGroupTurn } from "../tenant/void-actions";
+import { actedInReplies, voidGroupTurn } from "../tenant/void-actions";
 import {
   GROUP_WAITING_ENDED,
   VOIDED_IN_GROUP,
@@ -1088,11 +1088,10 @@ export function createGroupStore(
         database.transaction((tx) => voidGroupTurn(tx, turn)),
       ),
     hasActed: async ({ id, ownerUserId }) => {
-      const run = runIdFor(id);
       const acted = await runAsTenant(ownerUserId, () =>
-        actedIn(database, ownerUserId, [run]),
+        actedInReplies(database, ownerUserId, [id]),
       );
-      return acted.has(run);
+      return acted.has(id);
     },
     // Read as nobody: the disable has taken its sender out of a shared one.
     isShared: (channelId) =>

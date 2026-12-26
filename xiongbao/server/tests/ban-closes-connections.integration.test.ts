@@ -25,6 +25,7 @@ import { startHttpServer } from "../src/http-server";
 import { createClosureStore } from "../src/people/closure";
 import { createPeopleStore } from "../src/people/store";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { isAccessRevoked } from "../src/tenant/access";
 import { banPerson } from "../src/tenant/bans";
 import { asPlatform } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -73,7 +74,10 @@ beforeAll(async () => {
       },
     },
   });
-  const hub = createChannelEventHub();
+  // 和 index.ts 一样问停用没有；这里的登录不是自己发的，只问这一样。
+  const hub = createChannelEventHub(
+    async (_signIn, userId) => !(await isAccessRevoked(database, userId)),
+  );
   listener = await startChannelActivityListener(testDatabaseUrl(), hub);
   const app = new Hono();
   app.route(
@@ -252,6 +256,26 @@ for (const [how, ban] of Object.entries(WAYS))
     ).toBe(before);
     expect(await other.works()).toBe(true);
   }, 20_000);
+
+test("停用着的人，单位给的登录还有效，页面再来连消息：门口就拒绝，不是连上了再断；恢复以后连得上", async () => {
+  const { id, codes } = await person();
+  await suspendTenant(database, id, boss);
+  await until(() => codes().every(Boolean), 2_000, "三条都断开");
+  /** 再来连一次：连上过没有。 */
+  const again = () =>
+    new Promise<boolean>((resolve) => {
+      const socket = new WebSocket(
+        `ws://127.0.0.1:${port}/api/channels/events`,
+        { headers: { "x-test-user": id } } as never,
+      );
+      opened.push(socket);
+      socket.onopen = () => resolve(true);
+      socket.onclose = () => resolve(false);
+    });
+  expect(await again()).toBe(false);
+  await restoreTenant(database, id);
+  expect(await again()).toBe(true);
+}, 20_000);
 
 test("停用的那个事务退回了：什么都不断", async () => {
   const one = await person();

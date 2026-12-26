@@ -22,7 +22,8 @@ export const withoutWhoseAccount = (said: string): string =>
  * would have it done twice.
  */
 export const VOIDED_ACTION_REASONS = {
-  done: "账号停用过，停用前还没做完的活已经作废，不会自己接着做。等你决定的那个动作已经做了，不用再做一遍；还需要的话，只交代剩下的。",
+  /** True whichever of them it was: another may still be waiting for their decision. */
+  done: "账号停用过，停用前还没做完的活已经作废，不会自己接着做。你批准过的动作有的已经做了，不要再做一遍；还需要的话，请先看看做到哪里，只交代剩下的。",
   unsure:
     "账号停用过，停用前还没做完的活已经作废，不会自己接着做。你允许的那个动作已经开始做，但没有确认做成。请先看看它有没有生效，再决定要不要重新交代。",
   /** Something was done before, and which of it was for this work nobody can tell. */

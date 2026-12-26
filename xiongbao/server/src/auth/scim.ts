@@ -32,6 +32,7 @@ import {
   users,
 } from "../db/schema";
 import { unpairComputers } from "../tenant/access";
+import { lockAccess } from "../tenant/access-lock";
 import {
   type BanSide,
   banSide,
@@ -152,6 +153,10 @@ export async function keepAddress(): Promise<void> {
     .from(scimSubjects)
     .innerJoin(users, eq(users.id, scimSubjects.userId))
     .where(sql`${scimSubjects}.xmin = pg_current_xact_id()::xid`);
+  // Before their row is held, as whoever lets them back in takes the two: a ban written or lifted further
+  // on needs it, and the two would wait for each other.
+  for (const { userId } of change.before)
+    await lockAccess(change.database, userId);
 }
 
 async function personOf(database: Statements, userId: string) {
@@ -179,14 +184,21 @@ async function carryRevocation(
   database: Statements,
   from: string,
   to: string,
+  active: boolean,
 ): Promise<void> {
   const entries = await database
     .select()
     .from(revokedAccess)
     .where(inArray(revokedAccess.email, [from, to]));
   const theirs = entries.find((entry) => entry.email === from);
-  if (!theirs) return;
   const already = entries.find((entry) => entry.email === to);
+  if (!theirs) {
+    // Left by whoever had the address before. Lifted as theirs (`liftBan`), it would end the work and the
+    // sign-ins of somebody who was never out.
+    if (active && already && banSide(already.revokedBy) === "directory")
+      await database.delete(revokedAccess).where(eq(revokedAccess.email, to));
+    return;
+  }
   // One entry per address, and the one of the side that goes first must not be lost.
   const keepsAlready = already !== undefined && rank(already) <= rank(theirs);
   if (already)
@@ -230,7 +242,12 @@ export async function reconcileDirectoryState(
 
   const before = change?.before?.find(({ userId }) => userId === person.id);
   if (before && normalize(before.email) !== normalized)
-    await carryRevocation(database, normalize(before.email), normalized);
+    await carryRevocation(
+      database,
+      normalize(before.email),
+      normalized,
+      state.active,
+    );
 
   if (!state.active) {
     const inserted = await recordBan(database, normalized, by);

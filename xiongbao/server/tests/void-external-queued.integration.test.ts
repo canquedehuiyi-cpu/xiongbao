@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, like } from "drizzle-orm";
+import { and, eq, inArray, like, sql } from "drizzle-orm";
 import {
   createDroppedTurnNotices,
   DROPPED_TURN,
@@ -18,6 +18,7 @@ import { createDatabase } from "../src/db/client";
 import {
   acpTurns,
   agents,
+  approvalRequests,
   channelAgents,
   channelMemberships,
   channels,
@@ -41,6 +42,7 @@ import {
   VOIDED_ACTION_REASONS,
   VOIDED_IN_GROUP,
   VOIDED_QUEUED,
+  VOIDED_QUEUED_ACTED,
   VOIDED_REASON,
 } from "../src/tenant/voided";
 import { createWorkQueue } from "../src/work/queue";
@@ -435,6 +437,86 @@ async function allows(
   await approvals.decide(id, approvalId, "allow_once", "web");
   if (sent) await approvals.answerSent?.(id, approvalId);
 }
+
+/**
+ * 还在跟的卡：第一轮里允许的动作已经交给电脑，没有交成果；电脑离线，催办的那一轮排着队。「这件活」指的就是整件活：说
+ * 「什么都没有做，请重新交代」，做过的就做了两次。`ago`：第一轮是几天以前的。
+ */
+for (const sent of [true, false])
+  for (const place of ["单聊", "群"] as const)
+    for (const ago of sent ? [0, 3] : [0])
+      test(`外部员工${ago ? `${ago} 天前` : ""}接下的卡，前一轮允许的动作${sent ? "已经" : "还没"}交给电脑，催办的一轮在${place}里排着队，停用又恢复：${sent ? "叫他先看看，不请人再说一遍" : "什么都没做，请人重新交代"}`, async () => {
+        const colleague = await mail();
+        const { id } = await bear();
+        const at = await asked(id, colleague);
+        const { channelId, turnId: first } = at;
+        const threadId =
+          place === "群"
+            ? at.threadId
+            : `${prefix}-dm-${randomUUID().slice(0, 8)}`;
+        await runAsTenant(id, async () => {
+          const [card] = await database
+            .select({ id: tasks.id })
+            .from(tasks)
+            .where(eq(tasks.runRef, `run-${first}`));
+          const cardId = card?.id as string;
+          const runId = `acp-${first}-${randomUUID().slice(0, 8)}`;
+          await turns.setStatus(id, first, "running");
+          await delivery.accept(id, cardId, {
+            runId,
+            threadRef: threadId,
+            dueAt: null,
+            actor: `agent:${id}-bot`,
+          });
+          await allows(id, { turnId: first, threadId, sent });
+          await delivery.runEnded(id, cardId, {
+            runId,
+            workRef: `run-${first}`,
+            failed: false,
+          });
+          await turns.setStatus(id, first, "done");
+          if (ago) {
+            const then = sql`now() - ${`${ago} days`}::interval`;
+            await database
+              .update(tasks)
+              .set({ createdAt: then })
+              .where(eq(tasks.id, cardId));
+            await database
+              .update(approvalRequests)
+              .set({ consumedAt: then })
+              .where(eq(approvalRequests.ownerUserId, id));
+          }
+          const second = randomUUID();
+          await turns.enqueue({
+            tenantId: id,
+            agentId: `${id}-bot`,
+            threadId,
+            deviceId: "laptop",
+            turnId: second,
+            prompt: { content: [], runRef: `run-${second}` },
+          });
+          await delivery.attachRun(id, cardId, `run-${second}`);
+        });
+        await suspendTenant(database, id, { id: "boss" });
+        await restoreTenant(database, id);
+        await tell(id);
+        const { card, group } = await left(id, channelId, colleague);
+        expect({
+          why: card.map(({ why }) => why === VOIDED_REASON),
+          group: group.map(({ text }) => text),
+          said: dm.filter((line) => line.startsWith(threadId)),
+        }).toEqual({
+          why: [!sent],
+          group:
+            place === "群"
+              ? [sent ? GROUP_WAITING_ENDED : VOIDED_IN_GROUP]
+              : [],
+          said:
+            place === "群"
+              ? []
+              : [`${threadId}: ${sent ? VOIDED_QUEUED_ACTED : VOIDED_QUEUED}`],
+        });
+      }, 60_000);
 
 /**
  * 同事只读得到群里那一行：动作可能已经做了，还叫他「重新说一遍」，照着说就做了两次。`tracked`：员工接下了这张卡，从队列里

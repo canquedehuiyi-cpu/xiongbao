@@ -13,7 +13,6 @@ import {
   type ResponsibilityRunContext,
   type ResponsibilityRunOutcome,
 } from "../src/responsibilities/types";
-import { VOIDED_REASON } from "../src/tenant/voided";
 import {
   type HoldConversation,
   NEVER_FREE_REASON,
@@ -435,8 +434,8 @@ test("a goal called off while it waited does not leave its card in progress", as
       tenantId: "person-1",
       runRef: "run-1",
       failed: true,
+      // Why it is void, the card says by itself, and what it had done if it knows: nothing better here.
       voided: "begun",
-      voidedReason: VOIDED_REASON,
     },
   ]);
 });

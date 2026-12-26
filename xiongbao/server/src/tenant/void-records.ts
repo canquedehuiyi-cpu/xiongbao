@@ -34,6 +34,7 @@ import {
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
 import { forEveryone } from "../xiongbao-account/sign-in";
+import { actedNearTurn } from "./acted-nearby";
 import { runAsTenant } from "./context";
 import {
   GROUP_WAITING_ENDED,
@@ -122,7 +123,7 @@ export const isInSharedGroup = (threadId: SQLWrapper | string): SQL<boolean> =>
 /**
  * External employees' turns that are over. One asked for in a group had been promised there, maybe to a
  * colleague who can see nothing else of it. `acted`: those that may have done something they were allowed
- * to, which nobody is asked to have done again.
+ * to, which nobody is asked to have done again; nor what was done there before one that had not begun.
  */
 export async function sayTurnsVoid(
   tx: Transaction,
@@ -130,6 +131,18 @@ export async function sayTurnsVoid(
   acted: ReadonlySet<string> = new Set(),
 ): Promise<void> {
   if (turns.length === 0) return;
+  const after = await tx
+    .select({ turnId: acpTurns.turnId })
+    .from(acpTurns)
+    .where(
+      and(
+        among(
+          acpTurns.turnId,
+          turns.map(({ turnId }) => turnId),
+        ),
+        actedNearTurn,
+      ),
+    );
   const groups = await tx
     .select()
     .from(groupBotThreads)
@@ -145,7 +158,9 @@ export async function sayTurnsVoid(
       await sayInGroup(tx, {
         id: `${turnId}:voided`,
         ...group,
-        ...(acted.has(turnId) ? { text: GROUP_WAITING_ENDED } : {}),
+        ...(acted.has(turnId) || after.some((one) => one.turnId === turnId)
+          ? { text: GROUP_WAITING_ENDED }
+          : {}),
       });
   }
 }
@@ -161,7 +176,7 @@ export const dropQueuedTurns = (
 ) =>
   database
     .update(acpTurns)
-    .set({ prompt: promptDropped })
+    .set({ prompt: promptDropped(actedNearTurn) })
     .where(
       and(
         among(acpTurns.turnId, turnIds),

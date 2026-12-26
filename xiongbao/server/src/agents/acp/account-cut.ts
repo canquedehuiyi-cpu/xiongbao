@@ -3,7 +3,7 @@ import type { Database } from "../../db/client";
 import { acpTurns } from "../../db/schema";
 import { isAccessRevoked } from "../../tenant/access";
 import { runAsTenant } from "../../tenant/context";
-import { VOIDED_QUEUED } from "../../tenant/voided";
+import { VOIDED_QUEUED, VOIDED_QUEUED_ACTED } from "../../tenant/voided";
 import {
   acpPromptOf,
   CUT_MARKS,
@@ -115,7 +115,11 @@ export function createDroppedTurnNotices(deps: {
       try {
         // 整个账号停用而作废的，它的卡已经和别的活一起收了，写着原因（`tenant/void-waiting.ts`）。
         if (runRef && !voided) await deps.closeCard(tenantId, runRef);
-        const text = voided ? VOIDED_QUEUED : DROPPED_TURN;
+        const text = !voided
+          ? DROPPED_TURN
+          : voided === "acted"
+            ? VOIDED_QUEUED_ACTED
+            : VOIDED_QUEUED;
         if (await deps.tell({ ...row, text })) continue;
       } catch (error) {
         console.error(

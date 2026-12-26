@@ -2,7 +2,16 @@
  * What the actions a person had decided on came to, asked by the work they were for: work that is void is
  * never to be asked for whole again when some of it was done, whatever it stopped for after that.
  */
-import { and, eq, inArray, isNotNull, or, type SQL, sql } from "drizzle-orm";
+import {
+  and,
+  eq,
+  inArray,
+  isNotNull,
+  ne,
+  or,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 import type { ApprovalRecord } from "../approvals/types";
 import {
   voidedReasonAfter,
@@ -15,12 +24,16 @@ import {
   approvalRequests,
   groupMessagePrivate,
   groupMessages,
+  tasks,
+  workItems,
 } from "../db/schema";
+import { actedInThreads, actedNearCard } from "./acted-nearby";
 import { among, handedInBy, sayInGroup } from "./void-records";
 import {
   GROUP_WAITING_ENDED,
   VOIDED_ACTION_REASONS,
   VOIDED_IN_GROUP,
+  VOIDED_REASON,
 } from "./voided";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -98,7 +111,15 @@ export async function begunActions(
 }
 
 /** Of several, the one nobody can be sure of is what the person has to look at first. */
-const FIRST = [VOIDED_ACTION_REASONS.unsure, VOIDED_ACTION_REASONS.done];
+const FIRST: readonly string[] = [
+  VOIDED_ACTION_REASONS.unsure,
+  VOIDED_ACTION_REASONS.done,
+  VOIDED_ACTION_REASONS.maybe,
+];
+
+/** What work says of several actions that each say one of these. */
+export const firstOf = (reasons: readonly string[]): string =>
+  FIRST.find((reason) => reasons.includes(reason)) ?? VOIDED_REASON;
 
 /**
  * What each of these pieces of work says of what was done of it, by the ref it goes by. Not one of which
@@ -119,29 +140,101 @@ export async function reasonsOfWork(
   return said;
 }
 
+/** What the work of this action says, when the action itself says `reason`: it may have had others. */
+export async function reasonWithOthers(
+  database: Pick<Database, "select">,
+  userId: string,
+  { id, action }: Pick<ApprovalRecord, "id" | "action">,
+  reason: string,
+): Promise<string> {
+  const work = action.continuation?.cardRef ?? action.continuation?.runId;
+  if (!work) return reason;
+  const others = await begunActions(
+    database,
+    userId,
+    and(sql`${workOfAction} = ${work}`, ne(approvalRequests.id, id)),
+  );
+  return firstOf([reason, ...others.map((other) => other.reason)]);
+}
+
 /**
  * What a run that is going on says when it is void: whatever it stopped for last (`approvalId`), an action
  * of it before that was done all the same.
  */
-export const reasonOfRun = async (
+export async function reasonOfRun(
   database: Pick<Database, "select">,
   userId: string,
   runId: string,
   approvalId: unknown,
-): Promise<string> =>
-  (await reasonsOfWork(database, userId, [runId])).get(runId) ??
-  voidedReasonAfter(database, userId, approvalId);
+): Promise<string> {
+  const known =
+    (await reasonsOfWork(database, userId, [runId])).get(runId) ??
+    (await voidedReasonAfter(database, userId, approvalId));
+  if (known !== VOIDED_REASON) return known;
+  const [near] = await database
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(
+      and(eq(tasks.tenantId, userId), eq(tasks.runRef, runId), actedNearCard),
+    )
+    .limit(1);
+  return near ? VOIDED_ACTION_REASONS.maybe : known;
+}
 
-/** Which of these runs had an action of theirs begun, or their work handed in: said again, it is done twice. */
-export async function actedIn(
+/**
+ * The messages employees answer in a group, by the ids of their lines: those with an action begun for them,
+ * or their work handed in. Said again, that is done twice. The answer to a question an employee had asked is
+ * a message of its own (`questionAnswerId`): what was done before it asked counts too, and when nobody can
+ * say what that was. So is what one employee asks of another in its answer, which the person had asked for
+ * with the message it answered.
+ */
+export async function actedInReplies(
   database: Pick<Database, "select" | "selectDistinct">,
   userId: string,
-  runs: readonly string[],
+  lines: readonly string[],
 ): Promise<Set<string>> {
-  return new Set([
+  /** A line, the one whose words it answers (`<that line>><employee>:<employee>`), and so on. */
+  const askedBy = (line: string): string[] => {
+    const at = line.lastIndexOf(">");
+    return at < 0 ? [line] : [line, ...askedBy(line.slice(0, at))];
+  };
+  const runs = [...new Set(lines.flatMap(askedBy))].map(runIdFor);
+  const acted = new Set([
     ...(await handedInBy(database, userId, runs)),
     ...(await reasonsOfWork(database, userId, runs)).keys(),
   ]);
+  const questionOf = (line: string) =>
+    /^person-response:([^:]+):/.exec(line)?.[1];
+  const keys = lines.flatMap((line) => questionOf(line) ?? []);
+  const asked =
+    keys.length === 0
+      ? []
+      : await database
+          .select({
+            key: workItems.key,
+            acted: actedInThreads(
+              userId,
+              sql`"work_items"."payload"->>'threadId'`,
+              sql`"work_items"."created_at" - interval '1 day'`,
+            ),
+          })
+          .from(workItems)
+          .where(
+            and(
+              eq(workItems.kind, "person.question"),
+              among(workItems.key, keys),
+            ),
+          );
+  return new Set(
+    lines.filter((line) => {
+      const key = questionOf(line);
+      return (
+        askedBy(line).some((one) => acted.has(runIdFor(one))) ||
+        (key !== undefined &&
+          asked.find((question) => question.key === key)?.acted !== false)
+      );
+    }),
+  );
 }
 
 /**
@@ -158,6 +251,7 @@ export async function voidGroupTurn(
   },
 ): Promise<void> {
   const ids = turn.agentIds.map((agentId) => `${turn.messageId}:${agentId}`);
+  const acted = await actedInReplies(tx, turn.ownerUserId, ids);
   const begun = (
     await tx
       .select({ id: groupMessages.id })
@@ -172,13 +266,12 @@ export async function voidGroupTurn(
       .for("update")
   ).map(({ id }) => id);
   if (begun.length > 0) {
-    const acted = await actedIn(tx, turn.ownerUserId, begun.map(runIdFor));
     for (const id of begun)
       await tx
         .update(groupMessages)
         .set({
           status: "failed",
-          text: acted.has(runIdFor(id)) ? GROUP_WAITING_ENDED : VOIDED_IN_GROUP,
+          text: acted.has(id) ? GROUP_WAITING_ENDED : VOIDED_IN_GROUP,
         })
         .where(eq(groupMessages.id, id));
     // The part of the answer only its sender could read.
@@ -186,11 +279,14 @@ export async function voidGroupTurn(
       .delete(groupMessagePrivate)
       .where(inArray(groupMessagePrivate.messageId, begun));
   }
-  for (const agentId of turn.agentIds)
+  for (const agentId of turn.agentIds) {
+    const id = `${turn.messageId}:${agentId}`;
     await sayInGroup(tx, {
-      id: `${turn.messageId}:${agentId}`,
+      id,
       channelId: turn.channelId,
       ownerUserId: turn.ownerUserId,
       agentId,
+      ...(acted.has(id) ? { text: GROUP_WAITING_ENDED } : {}),
     });
+  }
 }
