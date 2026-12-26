@@ -444,47 +444,6 @@ export function createApprovalResumeTick(deps: {
                 .limit(1);
               return mapped;
             };
-            /** Tells the person, where they decided, that it is not gone on with. */
-            const sayOff = async (
-              action: ApprovalAction,
-              how: "off" | "cut",
-              text: string,
-            ): Promise<void> => {
-              const line = { id: `approval-${how}-${input.approvalId}`, text };
-              // A line that cannot be said does not keep the decision open.
-              const untold = (error: unknown) =>
-                console.error(
-                  JSON.stringify({
-                    type: "approval-cut-untold",
-                    approvalId: input.approvalId,
-                    error: messageOf(error),
-                  }),
-                );
-              const said = await deps
-                .say?.({
-                  tenantId: action.actorId,
-                  agentId: action.botId,
-                  threadId: action.threadId,
-                  ...line,
-                })
-                .catch(untold);
-              if (said === false) throw new ConversationBusyError();
-              // Decided in WeChat or on the phone: they read there what became of it.
-              const told = async () => {
-                const source = await channelOf(action.threadId);
-                if (source)
-                  await deps.notify(
-                    {
-                      ownerUserId: input.ownerUserId,
-                      channelId: source.channelId,
-                      agentId: action.botId,
-                      threadId: action.threadId,
-                    },
-                    { ...line, kind: "reply" },
-                  );
-              };
-              await told().catch(untold);
-            };
             /**
              * The decision's answer, carried on into the conversation that asked. `turn.started` is
              * set once the carried-on turn's run is under way, which is where repeating it would

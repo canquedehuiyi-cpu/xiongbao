@@ -3,7 +3,7 @@ import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import type { ComponentCatalog } from "@xiongbao/toolkit/ports";
 import { isExternalEmployee } from "../agents/acp/external";
 import { canUseComputer } from "../agents/computer-access";
-import { BOT_PAUSED_REASON, botPauseReason } from "../agents/lifecycle";
+import { BOT_PAUSED_REASON, whyNotRun } from "../agents/lifecycle";
 import type { AgentProfileStore } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
 import { toolParameters } from "../agents/tool-parameters";

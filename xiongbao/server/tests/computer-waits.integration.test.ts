@@ -2,9 +2,9 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq } from "drizzle-orm";
-import { createBotLifecycleStore } from "../src/agents/lifecycle";
 import {
   configureBotLifecycle,
+  createBotLifecycleStore,
   guardBotTurn,
   resetBotLifecycleForTests,
 } from "../src/agents/lifecycle";

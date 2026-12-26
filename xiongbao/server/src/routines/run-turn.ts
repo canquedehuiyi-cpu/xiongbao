@@ -47,6 +47,7 @@ import { workingFrom, workingSince } from "../tenant/working-since";
 import {
   askedThenStopped,
   endedInTime,
+  isTimedByItself,
   saidAll,
 } from "../threads/stopped-runs";
 import {
@@ -169,6 +170,7 @@ export function createTurnRunner(
     answered: serverTurnAnswered,
     scope: serverTurnScope,
     observeTurn: serverTurnObserved,
+    timedByItself: isTimedByItself,
     // The stopped turn's files are listed after its stop, and that wait may take as long as the lister does.
     observeGraceMs: TURN_ARTIFACTS_DEADLINE_MS,
     ...options,

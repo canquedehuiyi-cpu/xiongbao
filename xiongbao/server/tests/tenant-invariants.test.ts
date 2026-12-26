@@ -395,7 +395,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // `actAs` 只在那笔事务里换帧：问让出账号的空工作区用没用过，和给绑定的人留痕，都在各自的帧里。
   "src/xiongbao-account/link.ts": { "actAs(": 3, "asPlatform(": 7 },
   "src/xiongbao-account/link-routes.ts": { "asPlatform(": 2 },
-  "src/xiongbao-account/service.ts": { "actAs(": 2, "asPlatform(": 10 },
+  "src/xiongbao-account/service.ts": { "actAs(": 2, "asPlatform(": 9 },
   // 会话和登录用的一次性码是部署的身份表，没有 tenant；认会话时还没有人的帧。只按会话 id、一次性码或用户 id
   // 查登录方式和有没有绑熊宝账号，不读任何人的内容。轮到一项排队的活时还多查一次：它是不是断开前就排着的，只取这一笔。
   "src/xiongbao-account/desktop-sign-in.ts": { "asPlatform(": 2 },

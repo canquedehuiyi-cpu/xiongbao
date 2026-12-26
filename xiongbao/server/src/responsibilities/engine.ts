@@ -3,7 +3,7 @@ import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { isThreadBusy } from "@xiongbao/toolkit/lease";
 import { askedForAToolBefore } from "@xiongbao/toolkit/run-turn";
-import { voidedAt, whyNotRun } from "../agents/lifecycle";
+import { BOT_PAUSED_REASON, voidedAt, whyNotRun } from "../agents/lifecycle";
 import { worthTryingAgain } from "../provider-error";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import {
@@ -374,8 +374,17 @@ export function createResponsibilityEngine(options: {
           continue;
         }
         // A paused Bot's run is skipped, not failed. See agents/lifecycle.ts.
+        // Whole-account voiding goes first; for a continuation whose Bot is paused, let `signIn.cut`
+        // and `takenBack` run first so the person is told what became of the approved/answered step.
         const refused = await whyNotRun(context.ownerUserId, context.agentId);
-        if (refused) {
+        if (refused === VOIDED_REASON) {
+          await endVoid(mayHaveCard, false);
+          continue;
+        }
+        if (
+          refused &&
+          (!context.continuation || refused !== BOT_PAUSED_REASON)
+        ) {
           await store.settleRun(runId, {
             status: "skipped",
             error: refused,
@@ -431,7 +440,7 @@ export function createResponsibilityEngine(options: {
         // is told of above.
         const paused =
           context.off ??
-          (await botPauseReason(context.ownerUserId, context.agentId));
+          (await whyNotRun(context.ownerUserId, context.agentId));
         if (paused) {
           await store.settleRun(runId, {
             status: "skipped",

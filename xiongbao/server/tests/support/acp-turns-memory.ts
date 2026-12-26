@@ -2,6 +2,7 @@ import {
   ACTIVE_ACP_TURN_STATUSES,
   type AcpTurnRow,
   type AcpTurnStore,
+  acpPromptOf,
   isFinalAcpTurnStatus,
 } from "../../src/agents/acp/turns";
 import type { AcpTurnStatus } from "../../src/db/schema";
@@ -111,6 +112,7 @@ export function createMemoryAcpTurnStore(): AcpTurnStore & {
       const row = byTurn(tenantId, turnId);
       if (row?.status !== "queued") return null;
       row.status = "sent";
+      row.prompt = { ...acpPromptOf(row), claimedAt: Date.now() };
       return copy(row);
     },
     async unclaim(tenantId, turnId) {

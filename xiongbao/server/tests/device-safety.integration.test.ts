@@ -545,6 +545,81 @@ test("real runner sockets stop after removal, credential rotation, ban, or owner
   }
 });
 
+test("a computer not allowed on any more is told what to stop before its connection closes, whoever finds out; one nobody can ask about is only closed", async () => {
+  const target = { tenantId: "leaving", deviceId: "laptop" };
+  type Channel = ReturnType<typeof createDeviceChannel>;
+  const finders: Record<string, (channel: Channel) => Promise<unknown>> = {
+    "the check of every second": (channel) => channel.validateConnections(),
+    "an action on its way there": (channel) =>
+      channel.dispatch(target, "files.read", {}).catch(() => undefined),
+    "a read that waits for nothing": (channel) =>
+      channel
+        .dispatch(target, "files.read", {}, 1000, undefined, undefined, {
+          durable: false,
+        })
+        .catch(() => undefined),
+  };
+  for (const [finder, find] of Object.entries(finders))
+    for (const [answer, seenThen] of [
+      ["no", ["leaving", "close"]],
+      ["nobody knows", ["close"]],
+      ["no, and telling it fails", ["leaving", "close"]],
+    ] as const) {
+      const seen: string[] = [];
+      const channel = createDeviceChannel({
+        authorize: async () => {
+          if (answer === "nobody knows") throw new Error("database away");
+          return false;
+        },
+        leaving: async (left) => {
+          expect(channel.isReachable(left)).toBeTrue();
+          seen.push("leaving");
+          if (answer !== "no") throw new Error("database away");
+        },
+        validationIntervalMs: 60_000,
+      });
+      channel.attach(
+        target,
+        { send: () => seen.push("sent"), close: () => seen.push("close") },
+        "v1",
+      );
+      await find(channel);
+      expect({ finder, answer, seen }).toEqual({
+        finder,
+        answer,
+        seen: [...seenThen],
+      });
+      expect(channel.isReachable(target)).toBeFalse();
+    }
+});
+
+test("a computer that is slow to go does not keep the others in", async () => {
+  const closed: string[] = [];
+  let letGo = () => {};
+  const channel = createDeviceChannel({
+    authorize: async () => false,
+    leaving: ({ deviceId }) =>
+      deviceId === "slow"
+        ? new Promise<void>((resolve) => {
+            letGo = resolve;
+          })
+        : Promise.resolve(),
+    validationIntervalMs: 60_000,
+  });
+  for (const deviceId of ["slow", "quick"])
+    channel.attach(
+      { tenantId: "leaving", deviceId },
+      { send: () => undefined, close: () => closed.push(deviceId) },
+      "v1",
+    );
+  const checked = channel.validateConnections();
+  await Bun.sleep(5);
+  expect(closed).toEqual(["quick"]);
+  letGo();
+  await checked;
+  expect(closed).toEqual(["quick", "slow"]);
+});
+
 /*
  * SEC1 (docs/specs/2026-11-02-sec1-employee-tool-permissions.md §6.3): the employee's settings drive
  * the gate in front of a paired machine. The real gateway, the real runner transport and device
