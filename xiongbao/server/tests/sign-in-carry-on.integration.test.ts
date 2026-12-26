@@ -15,14 +15,21 @@ import {
   workItems,
 } from "../src/db/schema";
 import {
+  CONVERSATION_GONE_REASON,
   CUT_OFF_REASON,
   createSignInTurns,
+  ROUTINE_OFF_REASON,
   SIGN_IN_TURN_KIND,
+  TOO_LATE_REASON,
 } from "../src/passwords/carry-on";
-import { createSignInResumer } from "../src/passwords/resume";
+import {
+  createSignInResumer,
+  createWaitStanding,
+} from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createPasswordStore } from "../src/passwords/store";
 import { createResponsibilityStore } from "../src/responsibilities/store";
+import { createRoutineStore } from "../src/routines/store";
 import { runAsTenant } from "../src/tenant/context";
 import { currentSignIn, withWorkSignIn } from "../src/tenant/sign-in-frame";
 import {
@@ -132,6 +139,7 @@ function server(
     owner: `carry-on-${randomUUID()}`,
     request: store.request,
     hold: faults.hold?.(hold) ?? hold,
+    standing: createWaitStanding(database),
     refused: async () => refusal,
     resume: (request, holdIt, failed) =>
       createSignInResumer({
@@ -175,6 +183,8 @@ function server(
     },
   };
 }
+
+type Task = Awaited<ReturnType<typeof answered>>;
 
 const dueNow = () =>
   asAlice(() =>
@@ -255,6 +265,7 @@ async function answered(here: ReturnType<typeof server>) {
   });
   return {
     channel,
+    routineId,
     requestId: request.id,
     /** 本人点了取消，员工照样接着说下去。 */
     answer: () =>
@@ -400,6 +411,75 @@ test("等的时候停用了、等够两个小时：都不再做，在对话里�
     expect((await task.routineRun())?.status).toBe("failed");
     expect((await task.item())?.finishedAt).toBeTruthy();
   }
+});
+
+test("等的时候本人删掉对话、删掉或停用那个例行任务：不再做，说明为什么", async () => {
+  const routineStore = createRoutineStore(database);
+  for (const [callOff, reason] of [
+    [
+      ({ channel }: Task) => channelStore.softDelete(alice, channel.id),
+      CONVERSATION_GONE_REASON,
+    ],
+    [
+      ({ routineId }: Task) => routineStore.remove(alice.id, routineId),
+      ROUTINE_OFF_REASON,
+    ],
+    [
+      ({ routineId }: Task) =>
+        routineStore.setEnabled(alice.id, routineId, false),
+      ROUTINE_OFF_REASON,
+    ],
+  ] as const) {
+    said = [];
+    const here = server();
+    const task = await answered(here);
+    const busy = await task.occupy();
+    await task.answer();
+    await here.sweep();
+    await asAlice(async () => {
+      await callOff(task);
+    });
+    await busy.release();
+    await here.sweep();
+    expect(place.told).toEqual([]);
+    const told = `你处理完登录以后，这件事没能接着做：${reason}`;
+    // 对话删了，就没有地方说了。
+    expect(said).toEqual(reason === CONVERSATION_GONE_REASON ? [] : [told]);
+    const run = await task.routineRun();
+    if (run) expect(run).toMatchObject({ status: "failed", error: told });
+    expect((await task.item())?.finishedAt).toBeTruthy();
+  }
+});
+
+test("答的时候例行任务早就停用了：本人照样处理了登录，这一次接着做完", async () => {
+  const here = server();
+  const task = await answered(here);
+  await asAlice(() =>
+    createRoutineStore(database).setEnabled(alice.id, task.routineId, false),
+  );
+  await task.answer();
+  await here.sweep();
+  expect(place.told).toHaveLength(1);
+  expect((await task.routineRun())?.status).toBe("succeeded");
+});
+
+test("隔了一天多才轮到（服务停过，或者退回过旧版）：不突然补做，在对话里说", async () => {
+  const here = server();
+  const task = await answered(here);
+  await task.answer();
+  await asAlice(() =>
+    database
+      .update(signInRequests)
+      .set({ resolvedAt: sql`now() - interval '25 hours'` })
+      .where(eq(signInRequests.id, task.requestId)),
+  );
+  await here.sweep();
+  expect(place.told).toEqual([]);
+  expect(said).toEqual([
+    `你处理完登录以后，这件事没能接着做：${TOO_LATE_REASON}`,
+  ]);
+  expect((await task.routineRun())?.status).toBe("failed");
+  expect((await task.item())?.finishedAt).toBeTruthy();
 });
 
 test("对话已经删了，话写不进去：例行任务照样收好，不会一直等本人", async () => {

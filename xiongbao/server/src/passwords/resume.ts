@@ -1,13 +1,18 @@
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { arrangedBy } from "../approvals/arranged-by";
 import {
   type ApprovalContinuation,
   parseApprovalContinuation,
 } from "../approvals/types";
 import type { Database } from "../db/client";
-import { intelligenceChannelMappings, routineRuns } from "../db/schema";
+import {
+  channels,
+  intelligenceChannelMappings,
+  routineRuns,
+  routines,
+} from "../db/schema";
 import { responsibilityRuns } from "../db/schema/responsibilities";
 import type { DeliveryScope } from "../delivery/types";
 import type { TaskProjector } from "../tasks/projector";
@@ -279,6 +284,41 @@ export function createSignInResumer(
   };
 }
 
+/** The conversation and the routine a turn that waits belongs to, those of them that are there and switched on. */
+export type WaitStanding = { channelId?: string; routineId?: string };
+
+/** Asked as the person answers, and again when the turn may begin: what is missing by then was called off. */
+export const createWaitStanding =
+  (database: Database) =>
+  async ({
+    id,
+    ownerUserId,
+    threadId,
+  }: Pick<
+    SignInRequestRecord,
+    "id" | "ownerUserId" | "threadId"
+  >): Promise<WaitStanding> => {
+    const [routine] = await database
+      .select({ id: routines.id })
+      .from(routineRuns)
+      .innerJoin(routines, eq(routines.id, routineRuns.routineId))
+      .where(
+        and(
+          sql`${routineRuns.waiting}->>'signInRequestId' = ${id}`,
+          eq(routines.enabled, true),
+        ),
+      )
+      .limit(1);
+    return {
+      channelId:
+        threadId === null
+          ? undefined
+          : await channelFor(database, ownerUserId, threadId),
+      routineId: routine?.id,
+    };
+  };
+
+/** A deleted conversation is none: nothing can be written there any more. */
 async function channelFor(
   database: Database,
   ownerUserId: string,
@@ -287,10 +327,12 @@ async function channelFor(
   const [source] = await database
     .select({ channelId: intelligenceChannelMappings.channelId })
     .from(intelligenceChannelMappings)
+    .innerJoin(channels, eq(channels.id, intelligenceChannelMappings.channelId))
     .where(
       and(
         eq(intelligenceChannelMappings.userId, ownerUserId),
         eq(intelligenceChannelMappings.threadId, threadId),
+        isNull(channels.deletedAt),
       ),
     )
     .limit(1);

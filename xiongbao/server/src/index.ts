@@ -515,6 +515,7 @@ import {
   createSignInNotifier,
   createSignInResumer,
   createWaitResumer,
+  createWaitStanding,
 } from "./passwords/resume";
 import { createSignInService } from "./passwords/service";
 import { createPasswordStore } from "./passwords/store";
@@ -2315,6 +2316,7 @@ await startupLifecycle.run(async (startup) => {
     owner: workOwner("sign-in-turn"),
     request: passwordStore.request,
     hold: (turn) => holdConversation(turn),
+    standing: createWaitStanding(database),
     refused: async ({ id, ownerUserId }, arranged) => {
       const reason = (await accessLost(database, ownerUserId))
         ? WAITING_ACCESS_REVOKED

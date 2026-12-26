@@ -13,7 +13,10 @@ import {
   createSignInTurns,
   SIGN_IN_TURN_KIND,
 } from "../src/passwords/carry-on";
-import { createSignInResumer } from "../src/passwords/resume";
+import {
+  createSignInResumer,
+  createWaitStanding,
+} from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createPasswordStore } from "../src/passwords/store";
 import { runAsTenant } from "../src/tenant/context";
@@ -120,6 +123,7 @@ function server(
     owner: `combo-consent-${randomUUID()}`,
     request: store.request,
     hold: faults.hold?.(hold) ?? hold,
+    standing: createWaitStanding(database),
     refused: async () => refusal,
     resume: (request, holdIt, failed) =>
       createSignInResumer({

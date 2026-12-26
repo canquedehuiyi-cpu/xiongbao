@@ -24,6 +24,7 @@ import {
 } from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkItem, WorkQueue } from "../work/queue";
+import type { WaitStanding } from "./resume";
 import type { SignInRequestRecord } from "./types";
 
 /** The work-queue kind of a turn to be carried on after a sign-in. Its key is the request's id. */
@@ -37,6 +38,14 @@ const HAND_OUTS = 2;
 /** Finished rows are only history; the conversation is the record a person reads. */
 const KEEP_MS = 24 * 60 * 60_000;
 
+/** Answered longer ago than this, the person has long seen to it otherwise: a server that was down, or put back. */
+const TOO_LATE_MS = 24 * 60 * 60_000;
+
+export const TOO_LATE_REASON =
+  "隔了一天多才轮到，怕你已经另外处理过，就没有接着做。需要的话请重新交代。";
+export const CONVERSATION_GONE_REASON = "这段对话已经删掉了。";
+export const ROUTINE_OFF_REASON = "这个例行任务已经停用或者删掉了。";
+
 /** What the person reads when the server went down with the turn in its hands. */
 export const CUT_OFF_REASON =
   "服务中断了，不知道做到了哪一步。请先看看结果，再决定要不要重做。";
@@ -46,6 +55,16 @@ const viaOf = ({ payload }: WorkItem) =>
 
 const reasonOf = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
+
+/**
+ * Why the turn is not wanted any more, if its person said so while it waited. What was off already when they
+ * answered does not count: they answered all the same.
+ */
+function calledOff(item: WorkItem, now: WaitStanding): string | undefined {
+  const answered = (item.payload.standing ?? {}) as WaitStanding;
+  if (answered.channelId && !now.channelId) return CONVERSATION_GONE_REASON;
+  if (answered.routineId && !now.routineId) return ROUTINE_OFF_REASON;
+}
 
 export function createSignInTurns(deps: {
   queue: Pick<WorkQueue, "offer" | "claim" | "renew" | "release" | "finish"> &
@@ -57,6 +76,8 @@ export function createSignInTurns(deps: {
     id: string,
   ) => Promise<SignInRequestRecord | null>;
   hold: HoldConversation;
+  /** What the turn belongs to, as it is now (`createWaitStanding`). */
+  standing: (request: SignInRequestRecord) => Promise<WaitStanding>;
   /** Why it is not to be done any more (its person was banned or cut off meanwhile), if so. */
   refused: (
     request: SignInRequestRecord,
@@ -86,6 +107,9 @@ export function createSignInTurns(deps: {
       const request = await deps.request(ownerUserId, item.key);
       if (!request) return false;
       over ??= await deps.refused(request, { signedInWith: viaOf(item) });
+      over ??= calledOff(item, await deps.standing(request));
+      if (Date.now() - (request.resolvedAt?.getTime() ?? since) > TOO_LATE_MS)
+        over ??= TOO_LATE_REASON;
       await deps.resume(
         request,
         async (turn) => {
@@ -157,13 +181,14 @@ export function createSignInTurns(deps: {
       const signedInWith = await currentSignIn(ownerUserId);
       await runAsTenant(ownerUserId, () =>
         // The answer is given and cannot be given again.
-        surelyWritten(() =>
+        surelyWritten(async () =>
           queue.offer({
             kind: SIGN_IN_TURN_KIND,
             key: request.id,
             payload: {
               ownerUserId,
               signedInWith,
+              standing: await deps.standing(request),
               // No conversation, no line to stand in.
               threadId: request.threadId ?? request.id,
             },
