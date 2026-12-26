@@ -55,6 +55,11 @@
     "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
   },
   {
+    "file": "server/src/legal/consent.ts",
+    "text": "熊宝手机端",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
     "file": "app/src/components/legal/consent-records.tsx",
     "text": "熊宝手机端",
     "reason": "external-name: 熊宝接话手机应用的名字，不是本产品的名字"
