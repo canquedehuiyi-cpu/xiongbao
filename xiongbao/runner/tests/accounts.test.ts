@@ -6,6 +6,7 @@
 import { afterAll, expect, setSystemTime, test } from "bun:test";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -20,20 +21,26 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as accounts from "../src/accounts";
 import {
   ACCOUNT_FILE,
   ACCOUNTS_DIR,
   AccountsError,
-  createAccounts,
   FilesInUse,
+  NoteUnreadable,
   StillRunning,
 } from "../src/accounts";
 import { createAppRegistry } from "../src/apps";
 import { createCommandGroups } from "../src/commands";
 import { profilesOf } from "../src/index";
 import { createActionJournal } from "../src/journal";
+import type { StillHere } from "../src/leftovers";
 import { createRootRegistry } from "../src/roots";
 import { removeScratch } from "./fixtures/scratch";
+
+/** Nothing runs in these folders. What does is looked for in `account-switch.test.ts`. */
+const createAccounts: typeof accounts.createAccounts = (places, deps) =>
+  accounts.createAccounts(places, { clearLeftovers: () => null, ...deps });
 
 const scratch = mkdtempSync(join(tmpdir(), "accounts-"));
 afterAll(() => removeScratch(scratch));
@@ -462,6 +469,16 @@ test("a folder here that this person may not look into keeps nobody out", async 
   }
 });
 
+test("a token kept in another folder: nobody can tell how many were used here, so everything is put aside", async () => {
+  const pc = await before();
+  pc.fill("甲");
+  const stateFile = join(pc.base, "state.json");
+  renameSync(pc.places.stateFile, stateFile);
+  const accounts = createAccounts({ ...pc.places, stateFile });
+  expect(pc.settle("old", accounts)?.held).toEqual(EVERYTHING);
+  expect(pc.open()).toEqual(allOf(""));
+});
+
 test("any sign that it was paired more than once, or that the files come from elsewhere: everything is put aside", async () => {
   // Older than the token, see below.
   const replaced = machine();
@@ -601,6 +618,36 @@ test("the version before paired another account, and the update is cut off at an
     pc.connect("token-jia-2", "jia");
     expect(pc.open(), `after ${last} moves`).toEqual(allOf(""));
     if (!ended) break;
+  }
+});
+
+test("the same with the power gone at any point: what 乙 added under the version before never becomes 甲's", () => {
+  for (let last = 0; ; last += 1) {
+    const pc = machine();
+    pc.connect("token-jia", "jia");
+    pc.written("token-yi");
+    pc.fill("乙");
+    // What is on the disk at that moment: nothing is tidied up after it, as it is after a move that fails.
+    const then = join(pc.base, "then");
+    let steps = 0;
+    const cut = createAccounts(pc.places, {
+      rename: (from, to) => {
+        if (steps === last) cpSync(pc.dataDir, then, { recursive: true });
+        steps += 1;
+        renameSync(from, to);
+      },
+    });
+    pc.settle("token-yi", cut);
+    if (!existsSync(then)) break;
+    rmSync(pc.dataDir, { recursive: true });
+    renameSync(then, pc.dataDir);
+    expect(pc.settle("token-yi")?.held, `after ${last}`).toEqual(EVERYTHING);
+    expect(pc.open(), `after ${last}`).toEqual(allOf(""));
+    // Neither by 甲's own token, nor when 甲 is connected again.
+    pc.settle("token-jia");
+    expect(pc.open(), `after ${last}`).toEqual(allOf(""));
+    pc.connect("token-jia-2", "jia");
+    expect(pc.open(), `after ${last}`).toEqual(allOf(""));
   }
 });
 
@@ -877,6 +924,86 @@ test("the same account starts and connects again whether or not another one's no
   expect(pc.open()).toEqual(allOf("乙"));
 });
 
+test("whose code it is could not be found out: that is said before the code is spent", () => {
+  const pc = shared();
+  const runner = createAccounts(pc.places, {
+    patienceMs: 0,
+    read: (file) => {
+      if (file.includes(ACCOUNTS_DIR))
+        throw Object.assign(new Error("in use"), { code: "EBUSY" });
+      return readFileSync(file, "utf8");
+    },
+  });
+  let refused: unknown;
+  try {
+    runner.exclusive(() => runner.rehearse());
+  } catch (error) {
+    refused = error;
+  }
+  expect(refused).toBeInstanceOf(NoteUnreadable);
+  expect((refused as NoteUnreadable).file).toContain(ACCOUNTS_DIR);
+  expect(pc.open()).toEqual(allOf("乙"));
+});
+
+test("a box whose note is spoilt is nobody's: its account starts empty, and is told how much lies there", () => {
+  const pc = shared();
+  const boxes = join(pc.dataDir, ACCOUNTS_DIR);
+  const [note = ""] = readdirSync(boxes)
+    .map((box) => join(boxes, box, ACCOUNT_FILE))
+    .filter(existsSync);
+  writeFileSync(note, "");
+  expect(pc.connect("token-jia-2", "jia").held).toEqual(EVERYTHING);
+  expect(pc.open()).toEqual(allOf(""));
+});
+
+test("nothing is moved while a program goes on in it, or while nobody can tell", () => {
+  const pc = shared();
+  const seen: [string[], ReturnType<typeof pc.open>][] = [];
+  let still: StillHere | null = null;
+  const runner = createAccounts(pc.places, {
+    clearLeftovers: (folders) => {
+      seen.push([folders, pc.open()]);
+      return still;
+    },
+  });
+  pc.connect("token-jia-2", "jia", runner);
+  // Asked before the first move, and about whatever one account has.
+  expect(seen.map(([, open]) => open)).toEqual([allOf("乙")]);
+  expect(seen[0]?.[0]).toEqual(
+    expect.arrayContaining([
+      pc.places.workspaceDir,
+      join(pc.dataDir, "runner-projects"),
+      join(pc.dataDir, ACCOUNTS_DIR),
+    ]),
+  );
+  expect(pc.open()).toEqual(allOf("甲"));
+
+  for (const [why, said] of [
+    ["will not end", "没停下来的是：tmux（进程号 7）"],
+    ["works here", "正在运行的是：tmux（进程号 7）"],
+    ["cannot tell", "查不出原来账号的程序是不是都停了"],
+  ] as const) {
+    still = { why, programs: ["tmux（进程号 7）"] };
+    let refused: unknown;
+    try {
+      // Asked before the code is spent.
+      runner.exclusive(() => runner.rehearse());
+    } catch (error) {
+      refused = error;
+    }
+    expect(refused, why).toBeInstanceOf(FilesInUse);
+    expect((refused as FilesInUse).whole, why).toBe(true);
+    expect((refused as FilesInUse).message, why).toContain(said);
+    expect(() => pc.connect("token-yi-2", "yi", runner), why).toThrow(
+      FilesInUse,
+    );
+    expect(pc.open(), why).toEqual(allOf("甲"));
+  }
+  // The same account goes on: nothing has to be moved for it.
+  pc.connect("token-jia-3", "jia", runner);
+  expect(pc.open()).toEqual(allOf("甲"));
+});
+
 test("a server that did not name the account for a while: what is empty never stands in for what the account has", async () => {
   // The order in which a folder lists the boxes is not ours to choose.
   for (let round = 0; round < 12; round++) {
@@ -916,6 +1043,17 @@ test("nothing changes hands while a runner still works here, whatever its versio
   // Nothing is left behind that would end a runner started later.
   expect(running.askedToLeave()).toBe(false);
 
+  // One that waited and was killed asks for nothing any more.
+  const leave = join(pc.dataDir, ACCOUNTS_DIR, "leave");
+  const gone = Bun.spawn([process.execPath, "--version"]);
+  await gone.exited;
+  writeFileSync(leave, String(gone.pid));
+  expect(running.askedToLeave()).toBe(false);
+  expect(existsSync(leave)).toBe(false);
+  writeFileSync(leave, String(process.pid));
+  expect(running.askedToLeave()).toBe(true);
+  rmSync(leave);
+
   // A version before: only its journal shows that it runs.
   const old = shared();
   const journal = createActionJournal(old.places.journalFile);
@@ -954,6 +1092,37 @@ test("the reminder of what was put aside goes once the person chose again", () =
   expect(pc.settle("old")?.held).toEqual(left);
   expect(pc.accounts.choseAgain(id, "apps")).toBeUndefined();
   expect(pc.settle("old")?.held).toBeUndefined();
+});
+
+test("an action the runner's end cut off is not written down as done, however it answers", async () => {
+  const pc = machine();
+  const journal = createActionJournal(pc.places.journalFile);
+  const action = { action: "exec", payload: { command: "make" } };
+  let over: (outcome: { ok: true; output: unknown }) => void = () => {};
+  const running = journal.execute(
+    "s",
+    "k",
+    action,
+    () => new Promise((done) => (over = done)),
+  );
+  await journal.execute("s", "before", action, async () => ({
+    ok: true,
+    output: "all of it",
+  }));
+  journal.cutOff();
+  over({ ok: true, output: { exitCode: -1 } });
+  const unknown = { ok: false, outcomeUnknown: true };
+  expect(await running).toMatchObject(unknown);
+  journal.close();
+  const later = createActionJournal(pc.places.journalFile);
+  const never = async () => {
+    throw new Error("run again");
+  };
+  expect(await later.execute("s", "k", action, never)).toMatchObject(unknown);
+  expect(await later.execute("s", "before", action, never)).toMatchObject({
+    ok: true,
+  });
+  later.close();
 });
 
 test("what a command left running is ended with the runner; what is over is let go of", () => {

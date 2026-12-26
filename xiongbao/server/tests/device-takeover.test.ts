@@ -141,11 +141,13 @@ test("while a person holds the wheel, every Bot action is refused with a row and
   const attempts: [string, () => Promise<unknown>][] = [
     [
       "computer_navigate",
-      () => h.gateway.navigate(seat("bot-1"), ACTOR, "https://example.test/next"),
+      () =>
+        h.gateway.navigate(seat("bot-1"), ACTOR, "https://example.test/next"),
     ],
     [
       "computer_run_command",
-      () => h.gateway.runCommand(seat("bot-1"), ACTOR, { command: "rm -rf ./out" }),
+      () =>
+        h.gateway.runCommand(seat("bot-1"), ACTOR, { command: "rm -rf ./out" }),
     ],
     [
       "computer_write_file",
@@ -159,7 +161,10 @@ test("while a person holds the wheel, every Bot action is refused with a row and
       "computer_scroll",
       () => h.gateway.scroll(seat("bot-1"), ACTOR, { deltaY: 400 }),
     ],
-    ["computer_key", () => h.gateway.key(seat("bot-1"), ACTOR, { key: "Enter" })],
+    [
+      "computer_key",
+      () => h.gateway.key(seat("bot-1"), ACTOR, { key: "Enter" }),
+    ],
   ];
   for (const [, attempt] of attempts) {
     const error = await attempt().catch((caught) => caught);
@@ -197,14 +202,18 @@ test("while a person holds the wheel, every Bot action is refused with a row and
 test("handing back lets the Bot act again, and the trail records both ends", async () => {
   const h = harness();
   const requestId = await take(h);
-  const released = await h.gateway.releaseControl(seat("bot-1"), ACTOR, requestId);
+  const released = await h.gateway.releaseControl(
+    seat("bot-1"),
+    ACTOR,
+    requestId,
+  );
   expect(released.holder).toBe("bot");
   // The surface is told this is the tenant's own machine, and which one.
   expect(released.device).toEqual({ deviceId: "laptop-1" });
   expect(released.request).toBeUndefined();
-  expect((await h.gateway.control(seat("bot-1"), requestId)).request?.status).toBe(
-    "completed",
-  );
+  expect(
+    (await h.gateway.control(seat("bot-1"), requestId)).request?.status,
+  ).toBe("completed");
 
   await h.gateway.runCommand(seat("bot-1"), ACTOR, { command: "pwd" });
   expect(h.actions().map((frame) => frame.action)).toEqual(["exec"]);
@@ -334,9 +343,9 @@ test("closing the holder's last screen hands the wheel back after the grace, and
   await Bun.sleep(60);
   expect(h.takeovers.holder(laptop, "bot-1")).toBeNull();
   expect(h.released).toEqual([requestId]);
-  expect((await h.gateway.control(seat("bot-1"), requestId)).request?.status).toBe(
-    "completed",
-  );
+  expect(
+    (await h.gateway.control(seat("bot-1"), requestId)).request,
+  ).toMatchObject({ status: "completed", leftOpen: true });
   await h.gateway.runCommand(seat("bot-1"), ACTOR, { command: "pwd" });
   expect(h.actions()).toHaveLength(1);
 });

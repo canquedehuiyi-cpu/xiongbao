@@ -151,7 +151,7 @@ export function validateHttp(form) {
  */
 export const describeHeldApps = (held) =>
   held?.apps
-    ? `以前在这台电脑上添加过 ${held.apps} 个本机应用，分不清是不是这个账号在这台服务器上添加的，所以现在没有给员工用。要用请重新添加。`
+    ? `以前在这台电脑上添加过 ${held.apps} 个本机应用，分不清是不是这个账号在这台服务器上添加的，所以现在没有给员工用。要用请重新添加；添加一个以后，这句提醒就不再出现，请一次加全。`
     : "";
 
 /**

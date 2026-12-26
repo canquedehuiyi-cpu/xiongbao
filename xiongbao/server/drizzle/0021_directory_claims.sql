@@ -21,7 +21,9 @@
  *     恢复了，也要重新核实。
  * - `directory_stops`：公司目录停着谁，停的时候他在目录里是哪个编号（目录没给能用的编号就是空串），一人一行。目录以后说
  *   「在职」的是另一个编号，就不是解除停用，要等管理员核实。
- *   - `stopped_at`：什么时候停的。停了以后条目才换上的编号不是他的，核实页面不把它当成他以前的编号。
+ *   - `stopped_at`：什么时候停的。停了以后条目才换上的编号不是他的，核实页面不把它当成他以前的编号。空着的是没停过、目录就
+ *     给他的条目换了编号，也要等核实：新编号的主人凭公司登录就能进这个账号。账号从来没人登录过就不记，换编号只是在改正对应关系。
+ *     这种行平时留不下来：换编号的请求被拒绝，会连同这一行一起撤销；留下来的，是退回 0.2.28 期间换的。
  *   - 由触发器 `xiongbao_directory_stops` 跟着 `scim_users` 记：停用、删除时记下头一次的编号，同一个编号重新在职时
  *     去掉。写在库里，退回 0.2.28 期间目录停的人也记得下来。
  *   - 目录里还在职、这边却停着的人（管理员停的，或者从备份恢复后补回停用名单的），目录给他换编号时，记下原来的编号。
@@ -130,23 +132,26 @@ CREATE TRIGGER xiongbao_directory_answers_leave AFTER UPDATE OF disabled ON publ
 CREATE TABLE public.directory_stops (
     user_id text NOT NULL,
     external_id text NOT NULL,
-    stopped_at timestamp with time zone DEFAULT now() NOT NULL,
+    stopped_at timestamp with time zone DEFAULT now(),
     CONSTRAINT directory_stops_pkey PRIMARY KEY (user_id),
     CONSTRAINT directory_stops_user_id_users_id_fk FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE
 );
 --> statement-breakpoint
 REVOKE ALL ON TABLE public.directory_stops FROM xiongbao_app;
 --> statement-breakpoint
-GRANT SELECT,INSERT,DELETE ON TABLE public.directory_stops TO xiongbao_app;
+GRANT SELECT,INSERT,DELETE,UPDATE ON TABLE public.directory_stops TO xiongbao_app;
 --> statement-breakpoint
 CREATE FUNCTION public.xiongbao_directory_stops() RETURNS trigger
     LANGUAGE plpgsql
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    SET "app.tenant_id" TO 'platform'
     AS $$
 DECLARE
+  person text := coalesce(NEW.user_id, OLD.user_id);
   was text;
   is_now text;
-  stopped text;
+  theirs text;
+  since timestamptz := now();
 BEGIN
   -- 邮箱会换人，不算编号。
   IF TG_OP <> 'INSERT' THEN
@@ -157,21 +162,30 @@ BEGIN
   END IF;
   -- 停用和换编号可以是同一次请求：停的是原来那个人，不是新换上的。
   IF TG_OP = 'DELETE' OR (TG_OP = 'UPDATE' AND NOT NEW.active) THEN
-    stopped := was;
+    theirs := was;
   ELSIF TG_OP = 'INSERT' AND NOT NEW.active THEN
-    stopped := is_now;
-  -- 换编号和换邮箱也可以是同一次请求：这时 users 已经是新邮箱，停用名单上还是旧的。
-  ELSIF TG_OP = 'UPDATE' AND was <> is_now AND EXISTS (
-      SELECT 1 FROM public.users u JOIN public.revoked_access r ON r.email IN (lower(u.email), lower(OLD.primary_email)) WHERE u.id = OLD.user_id) THEN
-    stopped := was;
+    theirs := is_now;
+  ELSIF TG_OP = 'UPDATE' AND was <> is_now THEN
+    -- 换编号和换邮箱也可以是同一次请求：这时 users 已经是新邮箱，停用名单上还是旧的。
+    IF EXISTS (SELECT 1 FROM public.users u JOIN public.revoked_access r ON r.email IN (lower(u.email), lower(OLD.primary_email)) WHERE u.id = person) THEN
+      theirs := was;
+    -- 没停着，账号有人用过：记下原来是谁的，时间留空。没人用过的，换编号只是在改正对应关系。
+    ELSIF is_now <> '' AND (
+        EXISTS (SELECT 1 FROM public.users u WHERE u.id = person AND u.last_signed_in_at IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM public.accounts a WHERE a.user_id = person)
+        OR EXISTS (SELECT 1 FROM public.xiongbao_account_links l WHERE l.user_id = person)) THEN
+      theirs := was;
+      since := NULL;
+    END IF;
   END IF;
-  -- 头一次停的时候是谁，就一直是谁，直到他回来。账号整个删掉的不用再记，换过连接、另一条还在职的也不算停。
-  IF stopped IS NOT NULL THEN
-    INSERT INTO public.directory_stops (user_id, external_id)
-    SELECT u.id, stopped FROM public.users u
-     WHERE u.id = coalesce(NEW.user_id, OLD.user_id)
-       AND NOT EXISTS (SELECT 1 FROM public.scim_users a WHERE a.user_id = u.id AND a.active AND a.id <> coalesce(NEW.id, OLD.id))
-    ON CONFLICT DO NOTHING;
+  -- 头一次记的是谁，就一直是谁，直到他回来。账号整个删掉的不用再记；换过连接、另一条还在职的也不算停，除非这一条换了编号。
+  IF theirs IS NOT NULL THEN
+    INSERT INTO public.directory_stops AS s (user_id, external_id, stopped_at)
+    SELECT u.id, theirs, since FROM public.users u
+     WHERE u.id = person
+       AND ((TG_OP = 'UPDATE' AND was <> is_now)
+         OR NOT EXISTS (SELECT 1 FROM public.scim_users a WHERE a.user_id = u.id AND a.active AND a.id <> coalesce(NEW.id, OLD.id)))
+    ON CONFLICT (user_id) DO UPDATE SET stopped_at = EXCLUDED.stopped_at WHERE s.stopped_at IS NULL;
   END IF;
   IF TG_OP <> 'DELETE' AND NEW.active THEN
     DELETE FROM public.directory_stops WHERE user_id = NEW.user_id AND external_id = is_now;

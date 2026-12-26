@@ -889,19 +889,23 @@ ways to check.
 - **Not the same person** keeps the directory off that account, and refuses that person's company
   sign-in to it. Two people have had its address then, so no new sign-in joins the account by that
   address any more, GitHub's and Google's included. Those already on it go on working. If theirs was
-  joined to it already, they were in, so it is taken off with whatever was set up on the account from
-  that moment on: other sign-ins (unless the account has no older one: then those stay, and the page
-  says to go through them with the owner), the 熊宝 account, paired computers, chat accounts and other
-  places Bots answer in, and linked outside accounts, which have to be connected again. Invitations sent
-  from the account since then that nobody has used stop working. Codes nobody has used yet are void, phones registered since get no more notifications until those are switched on
-  again, and everybody signed in to the account is signed out (signing in works again a few seconds
-  later). Nobody can tell which of these were the owner's own, so the owner signs in as before and sets
-  theirs up again, except for the other sign-ins; what was there before stays. The trail lists what was
-  disconnected. What was made in the account meanwhile (Bots, routines, app connections, files, people
-  who came in on an invitation) is left for the owner to look through. Without such a sign-in on the account nothing is taken off, a 熊宝
-  account included. That is also so when the account has a company sign-in with another id than the
-  directory sent, which then goes on opening it. The page says so. If that one is theirs, correct the
-  `externalId` mapping, and answer once the directory has sent them again.
+  joined to it already, they were in, so it is taken off with whatever was set up on the account
+  from that moment on: other sign-ins (unless the account has no older one: then those stay, and the
+  page says to go through them with the owner), the 熊宝 account, paired computers, chat accounts and
+  other places Bots answer in, and linked outside accounts, which have to be connected again.
+  Invitations sent from the account since then that nobody has used stop working. What was arranged
+  by a 熊宝 account that is taken off this way stops too, as when that account is disabled: routines
+  and goals are paused and approvals not carried out yet are asked again, for the owner to look at.
+  Codes nobody has used yet are void, phones registered since get no more notifications until those
+  are switched on again, and everybody signed in to the account is signed out (signing in works
+  again a few seconds later). Nobody can tell which of these were the owner's own, so the owner
+  signs in as before and sets theirs up again, except for the other sign-ins; what was there before
+  stays. The trail lists what was disconnected. What was made in the account meanwhile (Bots,
+  routines, app connections, files, people who came in on an invitation) is left for the owner to
+  look through. Without such a sign-in on the account nothing is taken off, a 熊宝 account included.
+  That is also so when the account has a company sign-in with another id than the directory sent,
+  which then goes on opening it. The page says so. If that one is theirs, correct the `externalId`
+  mapping, and answer once the directory has sent them again.
 
   All of that goes on holding for that account when the directory moves the person to another address. Give
   them another address in the directory; they get an account of their own. Nobody can say this of their own
@@ -926,8 +930,23 @@ stopped again and listed when this version starts. An administrator can let them
 page, but that does not say whose entry it is: the company sign-in stays shut to them until somebody has
 been confirmed. The directory believes that it is done with them, so once they are confirmed it has to be
 made to send them again (Okta: force a sync; Entra: provision on demand). For somebody else, change the
-user name as well as the address there. The entry of somebody who has access can be given another id,
-which is what correcting the `externalId` mapping does.
+user name as well as the address there.
+
+It also makes no difference whether the directory stopped them first, or had them active again in
+between. Whoever the new id is could sign in to the account through the company, so once anybody has
+signed in to it, the entry gets another id only when the account's own company sign-in shows that id or
+an administrator confirms that it is the same person. Until then the directory is answered with 409 and
+nothing else in that request is done, unless it deactivates them, which always goes through; whoever
+uses the account goes on using it. That includes somebody who has left and whom the directory had
+active again before it gave their entry away: the account is open to them until the directory
+deactivates them again or an administrator removes them. The page says so.
+
+Correcting the `externalId` mapping needs nobody for people who have never signed in, and none for
+those whose company sign-in carries the corrected id: set `SCIM_SIGN_IN_PROVIDER` first. Everybody else
+is confirmed one by one. That is also so when the company moves to another identity provider and its
+directory takes over the entries of the old one. If an older version let such a change through, the new
+id opens nothing here and is listed when this version starts, and nobody is stopped. Once they are
+confirmed, make the directory send them again, or restart the server.
 
 Confirming who somebody is lifts no ban. Somebody an administrator removed stays out until an
 administrator lets them in again. Somebody the directory itself had stopped comes back only when the

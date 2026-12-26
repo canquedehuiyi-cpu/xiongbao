@@ -58,6 +58,7 @@ const DOORS = [
   "asAdminPlatform",
   "adminActAsOwner",
   "withCapability",
+  "actAs",
 ] as const;
 const DOOR_NAMES = new Set<string>(DOORS);
 
@@ -243,6 +244,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // 跨租户认领到期的已绑定账号（加租约），`renewLease` 只续自己持有的租约。处理每条消息都在
   // `runAsTenant(account.tenantId, …)` 里，不在 `platform` 帧写别的表。
   "src/delivery/wechat/store.ts": { 'runAsTenant("platform"': 3 },
+  // 同事用着电脑主人的员工时，排着的操作归主人，交代它的话归同事。轮到它以前要问两个人各自有没有收回，所以在占着这台电脑的
+  // 同一笔事务里换到同事的帧问一次，再换回来。只问出有没有收回；主人为什么停下员工，不告诉同事。
+  "src/devices/queue.ts": { "actAs(": 2 },
   "src/devices/store.ts": { 'runAsTenant("platform"': 4 },
   // The third is the background translator (migration 0145): it reads and writes only
   // `text_translations`, a deployment-wide cache with no tenant column and no row security, and
@@ -353,6 +357,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/tenant/access.ts": { 'runAsTenant("platform"': 4 },
   // Whose ban it is, and whether another side still has the person out: read and written for them.
   "src/tenant/bans.ts": { 'runAsTenant("platform"': 2 },
+  // `actAs` itself: one transaction's statements, moved into the frame its caller names.
+  "src/tenant/act-as.ts": { "set_config('app.tenant_id', ${tenant}": 1 },
   // `asPlatform` itself.
   "src/tenant/context.ts": { 'runAsTenant("platform"': 1 },
   // Letting somebody back in ends what they had waiting, in the `platform` transaction that lifts the ban.
@@ -389,15 +395,14 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // 熊宝账号：来的人还没有会话，凭一次性票据或部署的服务密钥，所以按账号 id 找对应用户、建用户、开会话和
   // 巡查该核对谁都在 `platform` 帧；换套餐、留痕和更新对应关系在这个人自己的帧里。
   // 绑定现有账户：没走完的绑定、登录和停用名单是部署的表，谁占着一个账号要跨人看，所以整笔在 `platform` 帧。
-  // `set_config` 只在那笔事务里换帧：问让出账号的空工作区用没用过，和给绑定的人留痕，都在各自的帧里。
-  "src/xiongbao-account/link.ts": {
-    "asPlatform(": 7,
-    "set_config('app.tenant_id', ${tenant}": 1,
-  },
+  // `actAs` 只在那笔事务里换帧：问让出账号的空工作区用没用过，和给绑定的人留痕，都在各自的帧里。
+  "src/xiongbao-account/link.ts": { "actAs(": 3, "asPlatform(": 7 },
   "src/xiongbao-account/link-routes.ts": { "asPlatform(": 2 },
-  "src/xiongbao-account/service.ts": { "asPlatform(": 9 },
+  "src/xiongbao-account/service.ts": { "actAs(": 2, "asPlatform(": 9 },
   // 管理员按编号邀请熊宝账号前，问这个编号是不是已经是成员：只读对应的用户 id，答的只有「已是成员」或「已停用」。
   "src/xiongbao-account/invitee.ts": { "asPlatform(": 1 },
+  // 目录解掉一个人的熊宝账号（`directory-eviction.ts`）的那一笔里：先以本人停下他安排的事，再以 platform 记下断开的时刻。
+  "src/xiongbao-account/unbound.ts": { "actAs(": 2 },
   // 会话和登录用的一次性码是部署的身份表，没有 tenant；认会话时还没有人的帧。只按会话 id、一次性码或用户 id
   // 查登录方式和有没有绑熊宝账号，不读任何人的内容。轮到一项排队的活时还多查一次：它是不是断开前就排着的，只取这一笔。
   "src/xiongbao-account/desktop-sign-in.ts": { "asPlatform(": 2 },

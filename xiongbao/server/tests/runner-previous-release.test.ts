@@ -77,11 +77,17 @@ const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const tenant = `prev-runner-${randomUUID().slice(0, 8)}`;
 const store = createDeviceStore(database);
 
+/** When the person's account was made: part of what a computer is told about whose it is. */
+const since = new Date("2026-01-02T03:04:05.678Z");
+
 beforeAll(async () => {
   await runAsTenant(tenant, () =>
-    database
-      .insert(users)
-      .values({ id: tenant, email: `${tenant}@example.test`, name: tenant }),
+    database.insert(users).values({
+      id: tenant,
+      email: `${tenant}@example.test`,
+      name: tenant,
+      createdAt: since,
+    }),
   );
 });
 
@@ -178,7 +184,7 @@ test("v0.2.15 runner frames are accepted by the v0.2.16 server", async () => {
   const { socket, sent, channel, target } =
     await connectPreviousRunner(deviceId);
   expect(parsed(sent)).toEqual([
-    { type: "welcome", account: accountName(tenant, tenant) },
+    { type: "welcome", account: accountName(tenant, tenant, since) },
   ]);
 
   // The beat is acknowledged, and what it reports is kept.

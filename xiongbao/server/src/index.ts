@@ -24,7 +24,6 @@ import {
 import { createEnterpriseStore, fixSettings } from "./admin/settings-store";
 import {
   createDroppedTurnNotices,
-  DROPPED_TURN,
   takeBackAcpTurns,
 } from "./agents/acp/account-cut";
 import {
@@ -419,7 +418,11 @@ import { createWeComInbound } from "./delivery/wecom/inbound";
 import { createWeComTransport } from "./delivery/wecom/transport";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
 import { connectComputerTools } from "./devices/connect-offer-tool";
-import { createDeviceQueue, dropWaitingActions } from "./devices/queue";
+import {
+  createDeviceQueue,
+  dropWaitingActions,
+  giveUpWaiting,
+} from "./devices/queue";
 import {
   createQueuedResultNotices,
   createThreadResultPoster,
@@ -881,7 +884,6 @@ import { createAccountSessions } from "./xiongbao-account/session";
 import {
   configureSignIn,
   createSignInOfWork,
-  endRunsAtCut,
   FLOW_CUT_REASON,
   markedAtCut,
   ownAlsoEnds,
@@ -892,6 +894,7 @@ import {
   ACCOUNT_NOTICE_ROUTE,
   createAccountNoticeRoutes,
 } from "./xiongbao-account/status-routes";
+import { createUnboundCut } from "./xiongbao-account/unbound";
 
 const config = loadConfig();
 // Before anything resolves a capability or reads an enterprise setting. See edition.ts.
@@ -1025,8 +1028,19 @@ await startupLifecycle.run(async (startup) => {
   const deviceStore = createDeviceStore(database, {
     onRevoked: (target) => {
       deviceChannel.revoke(target);
-      // What waited for a removed computer was given up: its conversation hears of it now, not never.
-      void queuedResults?.announce(target).catch(() => undefined);
+      // What waited for it was given up: its conversation hears of it now, not never.
+      tellGivenUp([target]);
+    },
+    onGivenUp: (computers) => tellGivenUp(computers),
+    // 设备模式里员工记着上一件活用的那台：他在卡片上改用另一台，接着做的就要去新的那台。
+    onMoved: (agentIds, target) => {
+      for (const agentId of agentIds) deviceSelector.use(agentId, target);
+    },
+    onRemoved: async (target) => {
+      const gone = deviceChannel.letGo(target);
+      // As above, and without waiting for what it is doing to end.
+      tellGivenUp([target]);
+      await gone;
     },
   });
 
@@ -1045,6 +1059,13 @@ await startupLifecycle.run(async (startup) => {
   let queuedResults: ReturnType<typeof createQueuedResultNotices> | undefined;
   /** An external employee's turns that never started and were cancelled by a cut, told the same way. */
   let tellDroppedTurns: ReturnType<typeof createDroppedTurnNotices> | undefined;
+  /** What waited for these computers was given up: the conversations it came from are told now. */
+  const tellGivenUp = (computers: DispatchTarget[]) => {
+    for (const target of computers)
+      void queuedResults?.announce(target).catch(() => undefined);
+    for (const tenantId of new Set(computers.map((each) => each.tenantId)))
+      void tellDroppedTurns?.(tenantId).catch(() => undefined);
+  };
   /*
    * A machine that comes back also carries on the project wiki jobs that waited for it (device mode
    * only). Built once the turn runner exists, further down.
@@ -1053,6 +1074,7 @@ await startupLifecycle.run(async (startup) => {
   const deviceChannel = createDeviceChannel({
     queue: deviceQueue,
     authorize: (target, version) => deviceStore.isRegistered(target, version),
+    leaving: (target) => acpRelay.leave(target),
     afterFlush: async (target) => {
       await queuedResults?.announce(target).catch(() => undefined);
       await tellDroppedTurns?.(target.tenantId).catch(() => undefined);
@@ -1129,13 +1151,15 @@ await startupLifecycle.run(async (startup) => {
         throw new Error("外部员工的轮次在这台服务器上还不能运行。");
       return startAcpTurn.adopt(row);
     },
+    suspended: (tenantId) => isAccessRevoked(database, tenantId),
+    removed: async (target) => !(await deviceStore.isRegistered(target)),
     // A permission request no run carries still reaches its hirer.
     permission: (row, frame) => {
       void acpPermissionBridge?.onRequest(acpPermissionRequestOf(row, frame));
     },
     /*
      * A turn ended here: its open approvals expire, and, when no run followed it, the card it answers
-     * for is closed (failed: it did not finish its work).
+     * for is closed (failed, unless it was done in the moment a later message took its run's place).
      */
     closed: async (turn, { followed }) => {
       await acpPermissionBridge?.expireTurn(turn);
@@ -1143,7 +1167,7 @@ await startupLifecycle.run(async (startup) => {
         await taskProjector.finished({
           tenantId: turn.tenantId,
           runRef: turn.runRef,
-          failed: true,
+          failed: turn.status !== "done",
           onlyUnsettled: true,
         });
     },
@@ -2334,8 +2358,8 @@ await startupLifecycle.run(async (startup) => {
     resume: (request, hold, failed) =>
       createSignInResumer({
         database,
-        resumeResponsibility: (owner, runId, result) =>
-          responsibilityStore.resumeWaiting(owner, runId, result),
+        resumeResponsibility: (owner, runId, result, resumed) =>
+          responsibilityStore.resumeWaiting(owner, runId, result, resumed),
         continueTurn: (input) => continueWaitingTurn("sign-in", input, hold),
         recordReply: recordWaitReply,
         board: taskProjector,
@@ -4105,13 +4129,13 @@ await startupLifecycle.run(async (startup) => {
         failed: true,
         onlyUnsettled: true,
       }),
-    tell: ({ tenantId, agentId, threadId, turnId }) =>
+    tell: ({ tenantId, agentId, threadId, turnId, text }) =>
       sayWhereAsked({
         tenantId,
         agentId,
         threadId,
         id: `acp-dropped-${turnId}`,
-        text: DROPPED_TURN,
+        text,
       }),
   });
 
@@ -4725,8 +4749,8 @@ await startupLifecycle.run(async (startup) => {
     });
     const resumeWait = createWaitResumer({
       database,
-      resumeResponsibility: (owner, runId, result) =>
-        responsibilityStore.resumeWaiting(owner, runId, result),
+      resumeResponsibility: (owner, runId, result, resumed) =>
+        responsibilityStore.resumeWaiting(owner, runId, result, resumed),
       continueTurn: (input) => continueWaitingTurn("computer-wait", input),
       recordReply: recordWaitReply,
       board: taskProjector,
@@ -4735,7 +4759,7 @@ await startupLifecycle.run(async (startup) => {
     const computerWaitSweep = createComputerWaitSweep({
       store: computerWaitStore,
       gateway: computerGateway,
-      resume: (wait, content) =>
+      resume: (wait, content, handedBackAt) =>
         resumeWait({
           key: "waitId",
           id: wait.id,
@@ -4743,6 +4767,7 @@ await startupLifecycle.run(async (startup) => {
           botId: wait.botId,
           continuation: wait.continuation as Record<string, unknown>,
           content,
+          ...(handedBackAt ? { cameBackAt: handedBackAt } : {}),
           messageId: (snapshot) =>
             `computer-wait-result:${wait.id}:${snapshot.toolCallId}`,
         }),
@@ -5077,16 +5102,12 @@ await startupLifecycle.run(async (startup) => {
   const responsibilityAnswerTurn = ({
     responsibility,
     responsibilityRunId,
+    initiator,
   }: {
     responsibility: Responsibility;
     responsibilityRunId: string | undefined;
+    initiator: AuditInitiator;
   }) => {
-    // A goal on trial stays on trial when a person answers its question: read off the goal now.
-    const initiator: AuditInitiator = {
-      kind: "responsibility",
-      id: responsibility.id,
-      ...(responsibility.trial ? { trial: true as const } : {}),
-    };
     const tools = responsibilityTools({
       store: responsibilityStore,
       engine: responsibilityEngine,
@@ -7440,11 +7461,17 @@ await startupLifecycle.run(async (startup) => {
               database,
               scimStatus(process.env).connectionId,
               undefined,
-              async (userId) => {
-                endRunsAtCut(userId);
-                await pauseAccountWork(accountWork, userId, { unbound: true });
-                await stopAccountWork(userId);
-              },
+              createUnboundCut({
+                takeBackUndone: (transaction, userId) =>
+                  takeBackUndone(
+                    transaction,
+                    userId,
+                    taskProjector,
+                    tellEndedWait,
+                  ),
+                abortRun: accountWork.abortRun,
+                stopRunning: stopAccountWork,
+              }),
             ),
           }
         : {}),
@@ -7677,7 +7704,7 @@ await startupLifecycle.run(async (startup) => {
       accessHeldSince: (personId, at) =>
         accessHeldSince(database, personId, at),
       lifecycle: {
-        lifecycle: createBotLifecycleStore(database),
+        lifecycle: createBotLifecycleStore(database, tellGivenUp),
         reset: createBotReset({
           database,
           softDeleteChannel: (actor, channelId) =>
@@ -7911,6 +7938,14 @@ await startupLifecycle.run(async (startup) => {
         ? createDevRequireUser(config.singleUserAccess)
         : createRequireUser(auth as AuthService, roleRepository),
       latestRunOf,
+      async (tenantId, stopped) =>
+        tellGivenUp(
+          await runAsTenant(tenantId, () =>
+            database.transaction((transaction) =>
+              giveUpWaiting(transaction, tenantId, stopped),
+            ),
+          ),
+        ),
     ),
   );
   app.route("/api/channels", sidebarRoutes.channels);

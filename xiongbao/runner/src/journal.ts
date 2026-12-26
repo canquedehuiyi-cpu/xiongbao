@@ -161,6 +161,7 @@ export function createActionJournal(
     "UPDATE actions SET state=?,outcome=? WHERE scope=? AND key=? AND state='running'",
   );
   const running = new Map<string, Promise<ActionOutcome>>();
+  let cutOff = false;
   const unknown = (): ActionOutcome => ({
     ok: false,
     error:
@@ -199,6 +200,7 @@ export function createActionJournal(
       const result = (async () => {
         try {
           const outcome = await execute(action);
+          if (cutOff) throw new Error("Ended with the runner.");
           finish.run(
             "completed",
             JSON.stringify(journaled(action.action, outcome)),
@@ -215,6 +217,13 @@ export function createActionJournal(
       })();
       running.set(identity, result);
       return result;
+    },
+    /**
+     * This runner ends what it is still doing. An action that is over after this was cut off in the
+     * middle, however it answers: nobody can say how far it got.
+     */
+    cutOff() {
+      cutOff = true;
     },
     close: () => database.close(),
   };

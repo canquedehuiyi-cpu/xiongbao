@@ -97,6 +97,7 @@ tests/approval-resume-handed-in.test.ts
 tests/approval-rule-backtest.test.ts
 tests/approval-rule-translate.test.ts
 tests/approval-rules-save.integration.test.ts
+tests/approval-taken-back.integration.test.ts
 tests/approvals-account.integration.test.ts
 tests/approvals-ask-once.test.ts
 tests/approvals-confirm-receipt.test.ts
@@ -454,10 +455,12 @@ tests/dictation-provider.test.ts
 tests/dictation-routes.test.ts
 tests/dingtalk-wecom-channel.test.ts
 tests/directory-cache.test.ts
+tests/directory-claims-account-only.integration.test.ts
 tests/directory-claims-address.integration.test.ts
 tests/directory-claims-at-once.integration.test.ts
 tests/directory-claims.integration.test.ts
 tests/directory-entra-token.integration.test.ts
+tests/directory-entry-given-away.integration.test.ts
 tests/directory-eviction.integration.test.ts
 tests/directory-first-sign-in.integration.test.ts
 tests/directory-rename-with-work.integration.test.ts
@@ -698,6 +701,7 @@ tests/physical-gate.test.ts
 tests/picked-harness-auth.test.ts
 tests/picked-skill-tenancy.integration.test.ts
 tests/picked-skill.test.ts
+tests/pipeline-asked-again.integration.test.ts
 tests/pipeline-control.integration.test.ts
 tests/pipeline-decision.test.ts
 tests/pipeline-routes.test.ts
@@ -1125,6 +1129,7 @@ tests/who-can-check.test.ts
 tests/who-can.integration.test.ts
 tests/work-loop.test.ts
 tests/work-queue.integration.test.ts
+tests/work-taken-back.integration.test.ts
 tests/workbuddy-judge-workflow.test.ts
 tests/workspace-files-written.test.ts
 tests/wrap-up-wiring.test.ts

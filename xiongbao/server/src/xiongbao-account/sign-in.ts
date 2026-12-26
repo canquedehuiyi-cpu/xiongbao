@@ -553,6 +553,9 @@ export async function refusedAtCut(
 
 export const SIGN_IN_AGAIN =
   "熊宝账号已停用或注销，请退出后用原来的登录再来决定。";
+/** 同上，要给一件活换人的时候。 */
+export const REASSIGN_SIGN_IN_AGAIN =
+  "熊宝账号已停用或注销，请退出后用原来的登录再来换人。";
 
 /** 绑着的熊宝账号现在是不是断开的；没绑过的答 undefined。 */
 export const accountCut = async (
@@ -701,7 +704,7 @@ export async function pauseAccountWork(
     abortRun: (input: { tenantId: string; runId: string }) => Promise<unknown>;
   },
   userId: string,
-  /** 对应已经解掉了（管理员核实那是别人绑的），照样停。 */
+  /** 对应已经解掉了（`unbound.ts`），照样停。 */
   { unbound = false }: { unbound?: boolean } = {},
 ): Promise<{
   routines: number;

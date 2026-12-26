@@ -24,7 +24,12 @@ import { runAsTenant } from "../tenant/context";
 import { cardSays } from "../tenant/void-records";
 import { VOIDED_REASON } from "../tenant/voided";
 import { workOf } from "../threads/stopped-runs";
-import { canReview, endedAtCut } from "../xiongbao-account/sign-in";
+import {
+  canReview,
+  endedAtCut,
+  refusedAtCut,
+  type SignedInWith,
+} from "../xiongbao-account/sign-in";
 import {
   ACCOUNT_CUT,
   CARD_CUT_REASON,
@@ -510,7 +515,13 @@ export type Delivery = {
   reassign(
     tenantId: string,
     taskId: string,
-    input: { agentId: string; threadRef: string; actor: TaskEventActor },
+    input: {
+      agentId: string;
+      threadRef: string;
+      actor: TaskEventActor;
+      /** The person's sign-in, read before: one the cut takes along hands nothing over any more. */
+      signedInWith?: SignedInWith;
+    },
   ): Promise<
     | {
         ok: true;
@@ -529,7 +540,12 @@ export type Delivery = {
       }
     | {
         ok: false;
-        why: "not_open" | "handed_in" | "waiting_on_you" | "same_coworker";
+        why:
+          | "not_open"
+          | "handed_in"
+          | "waiting_on_you"
+          | "same_coworker"
+          | "account_cut";
       }
   >;
   /**
@@ -1614,6 +1630,11 @@ export function createDelivery(database: Database): Delivery {
     reassign: (tenantId, taskId, input) =>
       runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
+          if (
+            input.signedInWith &&
+            (await refusedAtCut(transaction, tenantId, input.signedInWith))
+          )
+            return { ok: false, why: "account_cut" } as const;
           const [card] = await transaction
             .select({
               agentId: tasks.executorAgentId,

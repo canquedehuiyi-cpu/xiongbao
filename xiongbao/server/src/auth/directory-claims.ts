@@ -33,6 +33,7 @@ import {
 import { alias } from "drizzle-orm/pg-core";
 import { commitWithAudit, recordAuditEvent } from "../audit";
 import type { Database } from "../db/client";
+import { isDeadlock } from "../db/deadlock";
 import {
   accounts,
   type DIRECTORY_BASES,
@@ -221,7 +222,7 @@ export type DirectoryClaim = {
    * that very entry that it wants to give the id.
    */
   held: { externalId: string | null; active: boolean } | null;
-  /** Whether it is that entry of somebody it stopped that the directory wants to give them. */
+  /** Whether it is the entry it has for this account that the directory wants to give them. */
   inherits: boolean;
   decision: {
     answer: DirectoryDecision;
@@ -270,10 +271,14 @@ export function createDirectoryClaims(
   connectionId: string,
   now: () => Date = () => new Date(),
   /**
-   * Stops what was arranged by the 熊宝 account that was taken off somebody's account, as its being
-   * disabled does (`xiongbao-account/`): the owner looks at each and starts it again.
+   * Stops what was arranged by the 熊宝 account that has just been taken off somebody's account, as its
+   * being disabled does (`xiongbao-account/unbound.ts`). Part of the answer's transaction, and what it
+   * gives back is for once that has been committed.
    */
-  onUnbound?: (userId: string) => Promise<unknown>,
+  onUnbound?: (
+    transaction: Transaction,
+    userId: string,
+  ) => Promise<() => Promise<void>>,
 ) {
   /** The database, or the transaction a caller has open. */
   type Statements = Pick<Database, "select" | "update">;
@@ -577,11 +582,14 @@ export function createDirectoryClaims(
           string[]
         >`array(select distinct ${accounts.providerId} from ${accounts} where ${accounts.userId} = ${users.id} order by 1)`,
         revokedBy: revokedAccess.revokedBy,
-        stoppedAs: directoryStops.externalId,
+        former: {
+          externalId: directoryStops.externalId,
+          stoppedAt: directoryStops.stoppedAt,
+        },
         // Without those their entry was only given once they were out.
         formerIds: sql<
           string[]
-        >`array(select ${scimIdentityTombstones.externalId} from ${scimIdentityTombstones} where ${scimIdentityTombstones.connectionId} = ${connectionId} and ${scimIdentityTombstones.userId} = ${users.id} and (${directoryStops.id} is null or ${scimIdentityTombstones.externalId} = ${directoryStops.externalId} or ${scimIdentityTombstones.deletedAt} < ${directoryStops.stoppedAt}) order by ${scimIdentityTombstones.deletedAt} desc)`,
+        >`array(select ${scimIdentityTombstones.externalId} from ${scimIdentityTombstones} where ${scimIdentityTombstones.connectionId} = ${connectionId} and ${scimIdentityTombstones.userId} = ${users.id} and (${directoryStops.stoppedAt} is null or ${scimIdentityTombstones.externalId} = ${directoryStops.externalId} or ${scimIdentityTombstones.deletedAt} < ${directoryStops.stoppedAt}) order by ${scimIdentityTombstones.deletedAt} desc)`,
         held: {
           id: scimUsers.id,
           externalId: scimUsers.externalId,
@@ -622,7 +630,7 @@ export function createDirectoryClaims(
                 ),
               ]),
           // Once the directory has the id, or has deleted it since it asked, the question is answered.
-          // Not while the entry it gave the id is still stopped as somebody else.
+          // Not while the entry it gave the id is still somebody else's.
           or(
             notExists(
               database
@@ -688,10 +696,11 @@ export function createDirectoryClaims(
       const bound = accountsBound.get(row.userId);
       const theirEntry = entry !== null && entry.id === row.entryId;
       const held = theirEntry ? null : entry;
-      const stoppedAs =
-        rest.stoppedAs ?? (theirEntry ? entry.externalId : null);
+      const before = rest.former
+        ? rest.former.externalId
+        : theirEntry && entry.externalId;
       const formerIds = [
-        ...new Set([...(stoppedAs ? [stoppedAs] : []), ...rest.formerIds]),
+        ...new Set([...(before ? [before] : []), ...rest.formerIds]),
       ];
       const own = signIns.filter(({ userId }) => userId === row.userId);
       const theirs = own.filter((one) => isTheirs(one, row.externalId));
@@ -728,7 +737,8 @@ export function createDirectoryClaims(
             ? { name: bound.name, since: bound.since.toISOString() }
             : null,
           formerIds,
-          stoppedUnnamed: rest.stoppedAs === "",
+          stoppedUnnamed:
+            rest.former?.externalId === "" && rest.former.stoppedAt !== null,
         },
         held: held && { externalId: held.externalId, active: held.active },
         inherits: theirEntry,
@@ -828,7 +838,8 @@ export function createDirectoryClaims(
     work: Parameters<typeof commitWithAudit<DirectoryClaimRefusal | T>>[1],
   ): Promise<DirectoryClaimRefusal | T> =>
     commitWithAudit(database, work).catch((error) => {
-      if (sqlState(error) === LOCK_NOT_AVAILABLE) return "busy";
+      if (sqlState(error) === LOCK_NOT_AVAILABLE || isDeadlock(error))
+        return "busy";
       throw error;
     });
 
@@ -855,7 +866,7 @@ export function createDirectoryClaims(
   async function answer(
     given: DirectoryClaimAnswer,
   ): Promise<DirectoryClaimRefusal | "answered"> {
-    let unbound: string | undefined;
+    let stop: (() => Promise<void>) | undefined;
     const done = await settling(async (audit, transaction) => {
       const claim = await hold(transaction, given, given.by);
       if (typeof claim === "string") return claim;
@@ -889,8 +900,10 @@ export function createDirectoryClaims(
             claim.account.userId,
             claim.directory.externalId,
           );
-      if (disconnected.includes("xiongbao-account"))
-        unbound = claim.account.userId;
+      if (onUnbound && disconnected.includes("xiongbao-account"))
+        stop = await asDeployment(transaction, () =>
+          onUnbound(transaction, claim.account.userId),
+        );
       const event = onTheTrail(claim, given.by);
       await recordAuditEvent(audit, {
         eventType: same
@@ -907,7 +920,7 @@ export function createDirectoryClaims(
       });
       return "answered" as const;
     });
-    if (unbound) await onUnbound?.(unbound);
+    if (done === "answered") await stop?.();
     return done;
   }
 

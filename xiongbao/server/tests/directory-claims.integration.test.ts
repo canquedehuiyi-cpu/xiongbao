@@ -29,6 +29,7 @@ import {
   deployment,
   eventsAt,
   github,
+  givenByOlder,
   globex,
   okta,
   person,
@@ -45,6 +46,7 @@ import {
   CHECKED,
   colleague,
   office,
+  renumbers,
 } from "./support/directory-office";
 import { ways } from "./support/directory-ways";
 import { beforeEach, test } from "./support/platform-frame";
@@ -443,10 +445,7 @@ describe("whoever the directory gives the entry of somebody it had stopped", () 
       const who = person("remapped");
       const { userId } = await arrive(who);
       const { scimId } = await app.directoryCreates(sent(who));
-      await app.directorySends(scimId, {
-        ...sent({ ...who, id: randomUUID() }),
-        active: true,
-      });
+      await renumbers(app, scimId, sent({ ...who, id: randomUUID() }));
       await app.directorySetsActive(scimId, false);
       await app.directorySends(scimId, { ...sent(who), active: true });
       expect(await arrive(who)).toEqual({ userId, error: null });
@@ -469,7 +468,7 @@ describe("whoever the directory gives the entry of somebody it had stopped", () 
     expect(await arrive(old)).toEqual({ userId, error: null });
   });
 
-  test("an entry it has not stopped may be given another id, unless an administrator found two people", async () => {
+  test("an entry whose account nobody has used may be given another id, unless an administrator found two people", async () => {
     const { app } = await ways.okta();
     const who = person("remapped");
     const { scimId, userId } = await app.directoryCreates(sent(who));
@@ -769,7 +768,7 @@ describe("whom the directory stopped is not forgotten", () => {
     const other = person("other");
     const made = await app.directoryCreates(sent(other));
     const mixedUp = { email: one.old.email, externalId: randomUUID() };
-    await app.directorySends(scimId, { ...mixedUp, active: true });
+    await renumbers(app, scimId, mixedUp);
     await app.directorySends(made.scimId, {
       email: other.email,
       externalId: one.old.id,
@@ -881,8 +880,8 @@ describe("whom the directory stopped is not forgotten", () => {
       await database
         .delete(revokedAccess)
         .where(eq(revokedAccess.email, s.old.email));
+      await givenByOlder(s.scimId, s.who.id);
       await database.delete(directoryStops);
-      expect((await s.passedOn()).status).toBe(200);
       // Nothing keeps them out there either: it knows the account by their sign-in.
       expect((await s.arrive(s.old)).userId).toBe(s.userId);
       await database

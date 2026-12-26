@@ -22,6 +22,7 @@ import {
   useDirectoryDeployments,
   usersAt,
 } from "./support/directory-deployment";
+import { renumbers } from "./support/directory-office";
 import { ways } from "./support/directory-ways";
 import { test } from "./support/platform-frame";
 
@@ -317,10 +318,9 @@ describe("somebody who left and came back", () => {
       externalId: who.id,
     });
     expect(made.userId).toBe(userId ?? "");
-    await app.directorySends(made.scimId, {
+    await renumbers(app, made.scimId, {
       email: who.email,
       externalId: randomUUID(),
-      active: true,
     });
     const elsewhere = `alias-${who.email}`;
     const again = await app.directoryTries({
@@ -723,7 +723,7 @@ describe("somebody the directory has twice, from before its sign-in was named", 
       [two, one.id],
       [one, two.id],
     ] as const)
-      await app.directorySends(scimId, { email, externalId, active: true });
+      await renumbers(app, scimId, { email, externalId });
     for (let round = 0; round < 5; round++) {
       await Promise.all(
         both.map((one) => app.directorySetsActive(one.scimId, false)),
@@ -779,10 +779,9 @@ describe("somebody the directory has twice, from before its sign-in was named", 
       externalId: moved.id,
     });
     expect(entry.userId).toBe(own.userId ?? "");
-    await app.directorySends(entry.scimId, {
+    await renumbers(app, entry.scimId, {
       email: moved.email,
       externalId: randomUUID(),
-      active: true,
     });
     for (const [externalId, userId] of [
       [id, theirs.userId],

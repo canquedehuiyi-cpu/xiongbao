@@ -171,6 +171,7 @@ export function createPersonResponseTick(deps: {
                 // The saved question, initiator included, so the answer resumes the turn that asked.
                 question: personQuestionSchema,
                 response: z.string().min(1).max(6000),
+                answeredAt: z.string().optional(),
               })
               .parse(item.payload);
             if (payload.ownerUserId !== payload.question.actorId)
@@ -201,6 +202,7 @@ export function createPersonResponseTick(deps: {
               ownerUserId: payload.ownerUserId,
               question: payload.question,
               response: payload.response,
+              answeredAt: payload.answeredAt,
               messageId: answerId,
               runTurn: (turn) =>
                 approvalContinuationRunner({ ...turn, tenantId }),

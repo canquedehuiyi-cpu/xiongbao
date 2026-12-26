@@ -8,6 +8,7 @@ import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
 import { currentSignIn, presentWithOwn } from "../tenant/sign-in-frame";
 import { VOIDED_REASON } from "../tenant/voided";
+import { momentAgo } from "../threads/called-off";
 import {
   DECISION_REVIEW_NEEDED,
   refusedAtCut,
@@ -335,6 +336,8 @@ export function createApprovalQuestions(
               ownerUserId: owner,
               question,
               response: answer,
+              // The turn it starts may have to wait, and what they take back meanwhile counts.
+              answeredAt: await momentAgo(tx, 0),
               // One conversation's answers are carried on one at a time (`person-response-sweep.ts`).
               threadId: question.threadId,
             },

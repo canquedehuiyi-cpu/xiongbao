@@ -298,7 +298,7 @@ COMMIT;
 
 ## 升级和退回
 
-从 0.2.28 升级多八条迁移：`0014_phone_tasks` 加两张新表，`0015_work_signed_in_with`、`0016_account_paused_at`、`0017_standing_work_signed_in_with` 和 `0018_board_cards_signed_in_with` 给原来的表加空列，`0019_invitations_and_consents` 加两张新表，`0020_former_addresses` 加一张新表和 `users` 上的一个触发器，从操作记录补上以前换过的邮箱，`0021_directory_claims` 加两张新表和两个触发器，记下目录认不出的人和目录停的是谁，公司目录现在停用着的人当场补上。原来的行不动。上面的变量都不设时，没有熊宝登录和手机任务，登录和原来一样；同一版里别的改动见 `CHANGELOG.md`。
+从 0.2.28 升级多八条迁移：`0014_phone_tasks` 加两张新表，`0015_work_signed_in_with`、`0016_account_paused_at`、`0017_standing_work_signed_in_with` 和 `0018_board_cards_signed_in_with` 给原来的表加空列，`0019_invitations_and_consents` 加两张新表，`0020_former_addresses` 加一张新表和 `users` 上的一个触发器，从操作记录补上以前换过的邮箱，`0021_directory_claims` 加两张新表和四个触发器，记下目录认不出的人和目录停的是谁，公司目录现在停用着的人当场补上。原来的行不动。上面的变量都不设时，没有熊宝登录和手机任务，登录和原来一样；同一版里别的改动见 `CHANGELOG.md`。
 
 先升级、确认稳定，再打开这几个变量。打开之前查一下有没有人抢先注册过熊宝账号的专用地址，0.2.28 及更早的版本不拦：
 

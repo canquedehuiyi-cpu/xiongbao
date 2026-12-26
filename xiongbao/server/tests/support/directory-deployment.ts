@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import postgres from "postgres";
 import {
@@ -598,6 +598,21 @@ export const eventsAt = async (email: string, eventType: AuditEventType) =>
         ),
       )
   ).map((row) => (row.payload as { reason?: string }).reason ?? "");
+
+/** The directory gives an entry another id, and has it active, where a version before 0021 answers it. */
+export const givenByOlder = (scimId: string, externalId: string) =>
+  database
+    .update(scimUsers)
+    .set({
+      externalId,
+      externalIdKey: createHash("sha256")
+        .update(
+          JSON.stringify(["scim-user-external-id", "directory", externalId]),
+        )
+        .digest("base64url"),
+      active: true,
+    })
+    .where(eq(scimUsers.id, scimId));
 
 export const refusalsAt = (email: string) => eventsAt(email, "session.refused");
 

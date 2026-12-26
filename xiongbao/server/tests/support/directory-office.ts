@@ -11,7 +11,7 @@ import { createRoleRepository } from "../../src/auth/guards";
 import { setRole } from "../../src/auth/roles";
 import { loadConfig } from "../../src/config";
 import { directoryClaims, users } from "../../src/db/schema";
-import { database } from "./directory-deployment";
+import { database, type deployment } from "./directory-deployment";
 import { testEnvironment } from "./environment";
 
 /** The administrators who look at the people the directory sends and nothing here recognises. */
@@ -41,7 +41,11 @@ export const aWhileLater = () =>
 
 /** The people screen's requests, by whoever is signed in, over the server's own routes. */
 export function office(
-  options: { configured?: boolean; now?: () => Date } = {},
+  options: {
+    configured?: boolean;
+    now?: () => Date;
+    onUnbound?: Parameters<typeof createDirectoryClaims>[3];
+  } = {},
 ) {
   const args = Array.from({ length: 40 }) as never[];
   args[0] = loadConfig(testEnvironment()) as never;
@@ -67,6 +71,7 @@ export function office(
         database,
         "directory",
         options.now,
+        options.onUnbound,
       ),
     } as never;
   const app = (
@@ -94,12 +99,22 @@ export function office(
       },
     };
   };
+  const find = async (actor: string, who: { id: string }) => {
+    const { status, body } = await request(actor, "GET");
+    expect(status, body.error).toBe(200);
+    return body.claims.find((claim) => claim.directory.externalId === who.id);
+  };
   return {
     request,
-    async find(actor: string, who: { id: string }) {
-      const { status, body } = await request(actor, "GET");
-      expect(status, body.error).toBe(200);
-      return body.claims.find((claim) => claim.directory.externalId === who.id);
+    find,
+    /** The same, where the directory was refused only a moment ago: the question is put down after that. */
+    async asked(actor: string, who: { id: string }) {
+      for (let i = 0; i < 100; i += 1) {
+        const claim = await find(actor, who);
+        if (claim) return claim;
+        await Bun.sleep(20);
+      }
+      throw new Error("never asked about");
     },
     decide: (
       actor: string,
@@ -119,4 +134,18 @@ export function office(
         `/${claim.id}/decision?version=${encodeURIComponent(claim.version)}`,
       ),
   };
+}
+
+/** The directory gives somebody's entry another id, once an administrator has confirmed that it is them. */
+export async function renumbers(
+  app: ReturnType<typeof deployment>,
+  scimId: string,
+  person: { email: string; externalId: string },
+) {
+  const sent = { ...person, active: true };
+  expect((await app.directoryResends(scimId, sent)).status).toBe(409);
+  const [admin, desk] = [await colleague("admin"), office()];
+  const claim = await desk.asked(admin, { id: person.externalId });
+  expect((await desk.decide(admin, claim, "same")).status).toBe(200);
+  await app.directorySends(scimId, sent);
 }

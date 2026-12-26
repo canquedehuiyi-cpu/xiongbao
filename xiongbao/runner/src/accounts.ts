@@ -17,6 +17,7 @@ import { dirname, join } from "node:path";
 import { APPS_FILE, createAppRegistry } from "./apps";
 import { type RunnerCredentials, readCredentials } from "./credentials";
 import { claimUnmarked } from "./journal";
+import { createLeftovers, type StillHere } from "./leftovers";
 import { createRootRegistry, PROJECTS_DIR, ROOTS_FILE } from "./roots";
 
 /**
@@ -45,6 +46,9 @@ import { createRootRegistry, PROJECTS_DIR, ROOTS_FILE } from "./roots";
  * NOTHING CHANGES HANDS WHILE SOMEBODY STILL WORKS HERE. The runner that serves holds a lock for as long
  * as it runs. Another one that starts asks it to end, and waits until it has, before anything is moved
  * ({@link Accounts.takeOver}); a runner of a version that knows nothing of this is noticed by its journal.
+ * What an account's coworkers started and left running, also under a runner that was killed, is ended
+ * before the move (`leftovers.ts`). What will not end, any other program that works in these folders,
+ * and not being able to tell keep the computer where it is.
  *
  * WHO THE OWNER IS, THE SERVER SAYS (`account`, when pairing and in its welcome). A server that does
  * not say leaves every pairing on its own: the same account starts empty after pairing again, which is
@@ -113,9 +117,51 @@ export class AccountsError extends Error {
 
 /** Something here could not be moved, so the switch was taken back. */
 export class FilesInUse extends AccountsError {
-  /** `whole`: everything is where it was. Otherwise the next start puts the rest right. */
-  constructor(readonly whole: boolean) {
-    super(FILES_IN_USE);
+  /**
+   * `whole`: everything is where it was. Otherwise the next start puts the rest right. `what` is in the
+   * way, as a clause, and the `advice` to a person, as sentences.
+   */
+  constructor(
+    readonly whole: boolean,
+    readonly what = "其中有文件正在使用",
+    readonly advice = "请关掉打开着这些文件的程序或文件夹窗口，再试一次。",
+  ) {
+    super(`要先把以前的文件收起来，但${what}。${advice}`);
+  }
+
+  /** `path` could not be moved. */
+  static at(whole: boolean, path: string): FilesInUse {
+    const { what, advice } = new FilesInUse(whole);
+    return new FilesInUse(whole, what, `${advice}挪不动的是「${path}」。`);
+  }
+
+  /** Nothing was moved, because of what still runs here. */
+  static by({ why, programs }: StillHere): FilesInUse {
+    const which = programs.join("、");
+    if (why === "will not end")
+      return new FilesInUse(
+        true,
+        "原来账号的员工启动的程序停不下来",
+        `没停下来的是：${which}。请关掉它，或者重新启动电脑，再试一次。`,
+      );
+    if (why === "works here")
+      return new FilesInUse(
+        true,
+        "还有程序在这些文件夹里运行",
+        `正在运行的是：${which}。请先关掉它，再试一次。`,
+      );
+    return new FilesInUse(
+      true,
+      "查不出原来账号的程序是不是都停了",
+      "请过一会儿再试；还是这样，就重新启动电脑，再试一次。",
+    );
+  }
+}
+
+/** What another account put away here says of itself cannot be read, so nothing can be told apart. */
+export class NoteUnreadable extends AccountsError {
+  constructor(readonly file: string) {
+    super(UNREADABLE);
   }
 }
 
@@ -138,8 +184,6 @@ const STILL_RUNNING =
 const BUSY_HERE = "设备端正在整理这台电脑上的文件，请稍等一会儿再试。";
 const UNREADABLE =
   "读不出这台电脑现在属于哪个账号，所以没有打开任何账号的文件夹和本机应用。请重新打开设备端再试。";
-const FILES_IN_USE =
-  "要先把以前的文件收起来，但其中有文件正在使用。请关掉打开着这些文件的程序或文件夹窗口，再试一次。";
 
 const hashOf = (token: string) =>
   createHash("sha256").update(token).digest("hex");
@@ -251,9 +295,12 @@ export function createAccounts(
     read?: (file: string) => string;
     patienceMs?: number;
     letGoMs?: number;
+    /** Ends what an account left running here, and says what still works in these folders. */
+    clearLeftovers?: (folders: string[]) => StillHere | null;
   } = {},
 ) {
   const rename = deps.rename ?? renameSync;
+  const clearLeftovers = deps.clearLeftovers ?? createLeftovers(places).clear;
   const read = deps.read ?? ((file: string) => readFileSync(file, "utf8"));
   // Windows refuses to move what a program has open, and a scanner opens a file for a moment.
   const patienceMs =
@@ -291,7 +338,7 @@ export function createAccounts(
       console.error(
         `runner: could not read whose files these are (${error instanceof Error ? error.message : String(error)})`,
       );
-      throw new AccountsError(UNREADABLE);
+      throw new NoteUnreadable(file);
     }
     return parseNote(text);
   };
@@ -399,6 +446,8 @@ export function createAccounts(
       // Only a command comes here beside a runner that serves; whoever connects took over first.
       if (!held) throw new StillRunning(BUSY_HERE);
       if (olderRuns()) throw new StillRunning();
+      const still = clearLeftovers([...openPaths, boxes]);
+      if (still) throw FilesInUse.by(still);
       change();
     } finally {
       if (held !== serving) held?.close();
@@ -411,9 +460,11 @@ export function createAccounts(
   /** All of these moves or none. A process that ends in between is picked up by {@link settle}. */
   const moveAll = (moves: [from: string, to: string][]) => {
     const done: [string, string][] = [];
+    let at = "";
     try {
       for (const [from, to] of moves) {
         if (!isThere(from)) continue;
+        at = from;
         // Never over something: what is in the way is left beside it.
         if (isThere(to)) move(to, `${to}.${randomUUID().slice(0, 8)}`);
         mkdirSync(dirname(to), { recursive: true, mode: 0o700 });
@@ -431,7 +482,7 @@ export function createAccounts(
       console.error(
         `runner: could not move this account's files (${error instanceof Error ? error.message : String(error)})`,
       );
-      throw new FilesInUse(whole);
+      throw FilesInUse.at(whole, at);
     }
   };
   /** The note goes last: while it is still here, what is left here is its account's. */
@@ -540,10 +591,11 @@ export function createAccounts(
       try {
         const note = readNote(join(boxes, box, ACCOUNT_FILE));
         return (
-          note?.id === box &&
-          (note.account === null ||
-            own.account === null ||
-            note.account === own.account)
+          // Not one of ours any more, so nobody is known to own what lies there.
+          note?.id !== box ||
+          note.account === null ||
+          own.account === null ||
+          note.account === own.account
         );
       } catch {
         // Counted once it can be read.
@@ -590,14 +642,13 @@ export function createAccounts(
     alone(() => {
       const box = join(boxes, next.id);
       const first = !isThere(box);
-      write(next, join(box, ACCOUNT_FILE));
       const aside = away(here?.id ?? `${HELD}${randomUUID()}`);
+      // A note that says whose this is, and is not believed, goes before anything says otherwise: cut
+      // off after that, the next start would take what lies here for that account's.
+      if (!here) moveAll(aside.splice(-1));
+      write(next, join(box, ACCOUNT_FILE));
       try {
-        moveAll([
-          // A note that says whose this is, and is not believed, is the first to go.
-          ...(here ? aside : aside.reverse()),
-          ...back(next.id),
-        ]);
+        moveAll([...aside, ...back(next.id)]);
       } catch (error) {
         if (first && error instanceof FilesInUse && error.whole)
           try {
@@ -646,6 +697,8 @@ export function createAccounts(
    */
   const pairedOnlyOnce = (): boolean => {
     try {
+      // A token kept elsewhere (`--state`) says nothing of the others that were used here.
+      if (dirname(places.stateFile) !== places.dataDir) return false;
       const state = statSync(places.stateFile);
       const made = state.birthtimeMs;
       if (!made || Math.abs(state.mtimeMs - made) > SAME_MOMENT_MS)
@@ -790,7 +843,7 @@ export function createAccounts(
           serving ??= beginServing();
           // Written again each time: whoever was served first takes it away.
           if (!serving) {
-            writeFileSync(leave, "", { mode: 0o600 });
+            writeFileSync(leave, String(process.pid), { mode: 0o600 });
             asked = true;
           }
           return serving !== undefined;
@@ -803,8 +856,24 @@ export function createAccounts(
       if (moving) await letGo(OLDER_LET_GO_MS, () => !olderRuns());
     },
 
-    /** Another runner is waiting for this one to end ({@link takeOver}). */
-    askedToLeave: () => isThere(leave),
+    /** Another runner is waiting for this one to end ({@link takeOver}). One that was killed is not. */
+    askedToLeave(): boolean {
+      let waits: number;
+      try {
+        waits = Number(readFileSync(leave, "utf8"));
+      } catch (error) {
+        return !isMissing(error);
+      }
+      if (!waits) return true;
+      try {
+        process.kill(waits, 0);
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") return true;
+      }
+      rmSync(leave, { force: true });
+      return false;
+    },
 
     /** Runs with no other process reading a token, moving or changing anything. Not to be nested. */
     exclusive,
@@ -883,6 +952,8 @@ export function createAccounts(
     rehearse(): void {
       const here = readNote(noteFile);
       if (here?.pairings.length === 0) return;
+      // Whose code it is, is found among these.
+      boxed();
       const box = here?.id ?? `${HELD}${randomUUID()}`;
       const moves = away(box).filter(([open]) => isThere(open));
       alone(() => {

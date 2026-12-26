@@ -308,6 +308,7 @@ tests/design-tokens.test.ts
 tests/detail-panel-preview-routes.test.tsx
 tests/detail-panel-preview.test.tsx
 tests/detail-panel.test.tsx
+tests/device-connect-step.test.ts
 tests/device-live-screen.test.tsx
 tests/device-presence.test.ts
 tests/devices-settings.test.tsx
@@ -621,6 +622,7 @@ tests/test-printing.test.tsx
 tests/theme-preference.test.ts
 tests/thinking-block.test.tsx
 tests/thinking-replay.test.tsx
+tests/this-computer.test.ts
 tests/thread-messages.test.ts
 tests/token-budget-section.test.tsx
 tests/tool-activity.test.tsx

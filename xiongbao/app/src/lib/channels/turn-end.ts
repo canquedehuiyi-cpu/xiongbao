@@ -2,12 +2,12 @@ import type { AbstractAgent } from "@ag-ui/client";
 import { STEP_LIMIT_EVENT } from "@xiongbao/shared/step-limit";
 import { TURN_LIMIT_EVENT } from "@xiongbao/shared/turn-notices";
 import { useCallback, useSyncExternalStore } from "react";
-import { client } from "@/lib/client";
+import { client, RequestError } from "@/lib/client";
 import { rememberForSession } from "@/lib/session-memory";
 
 /**
- * 一段对话最近的一轮是不是正常说完的，只为一件事：电脑连上、应用能用以后，卡片能不能自动替他说「请继续」
- * （`lib/copilot/carry-on.ts`）。
+ * 一段对话最近的一轮是不是正常说完的，只为一件事：他在卡片上点了连接、电脑连上或者应用能用以后，卡片能不能自动
+ * 替他说「请继续」（`lib/copilot/carry-on.ts`）。
  *
  * 只认一种：在这一页里从头跑到尾、正常说完的。他按了停止、出了错、步数或时间用完、停下来等他答复，都不算；
  * 没看见怎么收尾的（刷新过、别的窗口跑的、服务器替他接着跑的、离开又回来以后才答了那张卡的）也不算，不去猜。
@@ -137,7 +137,45 @@ export function turnStopped(threadId: string): void {
 }
 
 /**
- * 服务器收下的最后一轮还是它：没有哪个窗口又说了话，也没有别的事在这段对话里跑起来。问不到就当不是，由他按「继续」。
+ * 告诉服务器他按了停止：这段对话里还等着电脑上线的操作作废，不然旧电脑一上线就会执行。停下这一轮本身不管这些，
+ * 它们早就交出去了。正好断网、服务器正在重启的，过一会儿再说，网络一恢复就说，说到成为止；说明是多久以前按的：
+ * 这期间他又交代的不算在里面。
+ */
+export async function giveUpWaiting(threadId: string): Promise<void> {
+  const pressed = Date.now();
+  const ago = () => Date.now() - pressed;
+  for (let pause = 1_000; ago() < STOP_SAID_FOR_MS; pause *= 2)
+    try {
+      await client(`/api/threads/${encodeURIComponent(threadId)}/stopped`, {
+        method: "POST",
+        body: { ago: ago() },
+        signal: AbortSignal.timeout(10_000),
+      });
+      return;
+    } catch (error) {
+      // 服务器听到了，不收（比如已经退出登录）：再说也一样。
+      if (error instanceof RequestError && error.status < 500) return;
+      await onlineAgainOr(Math.min(pause, 30_000));
+    }
+}
+/** 一直说不成，说到什么时候为止。 */
+const STOP_SAID_FOR_MS = 60 * 60_000;
+
+/** 等这么久，或者等到网络恢复。 */
+const onlineAgainOr = (ms: number) =>
+  new Promise<void>((go) => {
+    const over = () => {
+      clearTimeout(timer);
+      window.removeEventListener("online", over);
+      go();
+    };
+    const timer = setTimeout(over, ms);
+    window.addEventListener("online", over);
+  });
+
+/**
+ * 服务器收下的最后一轮还是它，他也没有收回这件事：没有哪个窗口又说了话，没有别的事在这段对话里跑起来，员工没有
+ * 暂停，活没有取消或者换人。问不到就当不是，由他按「继续」。
  */
 export async function isLastTurn(turn: TurnEnd | undefined): Promise<boolean> {
   if (turn?.how !== "well") return false;

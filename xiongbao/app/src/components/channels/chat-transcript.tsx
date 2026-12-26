@@ -89,7 +89,7 @@ import { ConversationWorkingContext } from "@/lib/channels/conversation-working"
 import { readResponsibilityTurn } from "@/lib/channels/responsibility-turn";
 import { readFiring } from "@/lib/channels/routine-firing";
 import { type RunStage, stageWords } from "@/lib/channels/run-stage";
-import { type CardPlace, sawAsked } from "@/lib/copilot/carry-on";
+import type { CardPlace } from "@/lib/copilot/carry-on";
 import { foreignCodingCall } from "@/lib/copilot/coding-calls";
 import { ToolPlaceContext } from "@/lib/copilot/tool-place";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
@@ -1988,10 +1988,6 @@ const ToolRow = memo(function ToolRow({
   observed,
 }: ToolRowProps) {
   const [only] = steps;
-  // Asked while the person is here: only such a card may carry the task on by itself (`useCarryOn`).
-  useEffect(() => {
-    if (inFlight) for (const step of steps) sawAsked(step.toolCall.id);
-  }, [inFlight, steps]);
   return (
     <TurnInFlightContext.Provider value={inFlight}>
       <Arriving>
@@ -2273,8 +2269,8 @@ export function latestFrom(
 }
 
 /**
- * The one call of the turn that is in flight or has just ended whose card the task may be carried on from
- * without a press (`CardPlace`), if there is one.
+ * The one call of the turn that is in flight or has just ended whose card may carry the task on by itself
+ * once what the person pressed there has worked (`useCarryOn`), if there is one.
  *
  * ONE SHAPE OF TURN, AND NO OTHER: the Bot asked the person for one thing on a card, and that is all it did
  * ({@link onlyAsked}). A turn with any other step in it may hold a no, a stop, something that failed or that

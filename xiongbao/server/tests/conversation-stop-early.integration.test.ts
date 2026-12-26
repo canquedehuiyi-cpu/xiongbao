@@ -437,6 +437,10 @@ async function external(status: "sent" | "running") {
       down.push(frame.type);
       return true;
     },
+    stopTurn: () => {
+      down.push("acp.cancel");
+      return true;
+    },
     subscribe: () => () => undefined,
   } as unknown as AcpRelay;
   // 接回来的活不是新要的，开始前要过的那道门不一定过；认领看板卡这一步都要走。

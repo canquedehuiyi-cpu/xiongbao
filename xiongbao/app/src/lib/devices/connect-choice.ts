@@ -16,8 +16,8 @@ import { askToConnectThisComputer } from "./this-computer";
  * 对话里那张「要用到你的电脑」卡片上，这个人选了什么。按卡片（工具调用的 id）记在这个浏览器里，刷新、去设置页
  * 再回来、开着另一个标签页，都是同一个答案。
  *
- * 记它只为一件事：员工接着做，得是因为他选的那台连上了。选了「连接这台电脑」又取消，或者点了「暂不」，这时
- * 旧电脑正好上线，不能替他接着做。
+ * 记它只为一件事：员工接着做，得是因为他点了连接、而且他选的那台连上了。没有点过、选了「连接这台电脑」又取消、
+ * 或者点了「暂不」，这时旧电脑正好上线，都不能替他接着做。
  */
 export type ConnectChoice =
   /** 连接眼前这台：只有这台连上才算。 */
@@ -118,8 +118,7 @@ function store(
     // 又点了连接，这张卡就重新等着它；「重新选择」还没有选，不算。
     else if (next.kind !== "open") {
       setDeclined(conversationId, null);
-      actedOnCard(toolCallId);
-      sayOnCard({ ...card, said: "connect" });
+      sayOnCard({ ...card, said: "connect", press: actedOnCard(toolCallId) });
     }
   }
   window.dispatchEvent(new Event(CHANGED));
@@ -163,6 +162,12 @@ export function useConnectChoice(
   const read = useCallback(() => stored(key, toolCallId), [key, toolCallId]);
   const raw = useSyncExternalStore(subscribe, read, () => null);
   const choice = useMemo(() => parse(raw), [raw]);
+  // 单独听：刷新以后又点了同一个，记着的那句话没有变，变的只是「刚刚点的」。
+  const readJustNow = useCallback(() => {
+    const said = read();
+    return said !== null && chosenHere.get(key) === said;
+  }, [key, read]);
+  const justNow = useSyncExternalStore(subscribe, readJustNow, () => false);
   const readDeclined = useCallback(
     () => declinedIn(conversationId),
     [conversationId],
@@ -197,7 +202,7 @@ export function useConnectChoice(
   }, [key, toolCallId, conversationId]);
   return {
     choice,
-    justNow: raw !== null && chosenHere.get(key) === raw,
+    justNow,
     declinedBefore: declined !== null && declined !== toolCallId,
     goesOn,
     changed,

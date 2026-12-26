@@ -495,8 +495,10 @@
         <div id="connect-decide">
           <p id="connect-again" class="notice" role="status" hidden></p>
           <div id="connect-error" class="error" role="alert"></div>
+          <p id="connect-stopped" class="hint" role="status" hidden></p>
           <div id="connect-buttons">
             <button id="connect-yes" type="button">连接这台电脑</button>
+            <button id="connect-restore" type="button" class="quiet" hidden>恢复原来的连接</button>
             <button id="connect-sign-in" type="button" hidden>去工作台登录</button>
             <button id="connect-back" type="button" hidden>返回工作台</button>
             <button id="connect-later" type="button" class="quiet">暂不</button>
@@ -518,7 +520,7 @@
           <button type="submit">配对</button>
           <div id="form-error" class="error" role="alert"></div>
           <div id="form-stopped" hidden>
-            <p class="hint">这台电脑原来的连接也停了。不再试配对码的话，点下面的按钮，照原来的连回去。</p>
+            <p id="form-stopped-text" class="hint"></p>
             <button id="form-restart" type="button" class="quiet">恢复原来的连接</button>
           </div>
         </form>
@@ -534,6 +536,8 @@
         <dl>
           <dt>状态</dt>
           <dd id="state"></dd>
+          <dt>连接的账号</dt>
+          <dd id="whose"></dd>
           <dt>服务器</dt>
           <dd id="server"></dd>
           <dt>设备名称</dt>
@@ -543,6 +547,9 @@
           <dt>设备端版本</dt>
           <dd><span id="version"></span> <button id="update-action" type="button" hidden></button></dd>
         </dl>
+        <p id="status-stopped" class="hint" hidden></p>
+        <div id="status-error" class="error" role="alert"></div>
+        <button id="status-again" type="button" hidden>再连接一次</button>
         <button id="restart" type="button" hidden>重新启动设备端服务</button>
         <p class="hint">关闭此窗口后，设备端会继续在托盘中运行。要停止，请在托盘菜单中选择「退出」，重新打开会自动连上，不用再连接一次。</p>
         <p class="hint">不想再让员工用这台电脑，点「打开工作台」，在「设置 › 电脑与设备」里移除它。移除以后要再用，得重新连接。</p>
@@ -555,6 +562,7 @@
         <p id="folder-held" class="hint" data-tone="wait" hidden></p>
         <ul id="folder-list"></ul>
         <p id="folder-empty" class="hint"></p>
+        <p id="folder-whose" class="notice" role="status" hidden></p>
         <form id="folder-form">
           <label for="folder-name">名称</label>
           <input id="folder-name" maxlength="60" placeholder="例如：工作资料" autocomplete="off" />
@@ -576,6 +584,7 @@
         <h2>本机应用（MCP）</h2>
         <p>这里填的命令和密钥只保存在这台电脑上；服务器只知道名称。应用只给这台电脑现在连接的账号用，换了账号要重新添加。</p>
         <p id="app-held" class="hint" data-tone="wait" hidden></p>
+        <p id="app-whose" class="notice" hidden></p>
         <p class="hint" data-tone="wait">添加 MCP 等于把它能访问的内容交给你的员工：请只添加你信任、并且愿意让员工使用的程序。</p>
         <!-- app discovery (sub-project 3) -->
         <h3>发现的应用</h3>

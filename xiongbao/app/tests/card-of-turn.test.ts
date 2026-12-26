@@ -8,6 +8,7 @@ import {
   connectAppRefusal,
   SHOW_APP_ACCESS_TOOL,
 } from "@xiongbao/shared/connect-prompt";
+import { SUBAGENT_TOOL } from "@xiongbao/shared/subagent";
 import { SEARCH_TOOLS } from "@xiongbao/shared/tool-search";
 import { cardOfTurn } from "../src/components/channels/chat-transcript";
 import { TEAM_BOT_CONSENT_MARKER } from "../src/lib/team-bots";
@@ -128,6 +129,20 @@ test.each<[string, Step[]]>([
     [
       [OFFER_CONNECT_COMPUTER_TOOL, CARD],
       ["deliver_task", '{"delivered":true,"taskId":"k"}'],
+    ],
+  ],
+  [
+    "a subagent did part of it",
+    [
+      [SUBAGENT_TOOL, "Written into the report."],
+      [OFFER_CONNECT_COMPUTER_TOOL, CARD],
+    ],
+  ],
+  [
+    "their account asked for, then the same app to be connected: two different things",
+    [
+      [GMAIL, consent("composio-gmail")],
+      [SHOW_APP_ACCESS_TOOL, access("composio-gmail")],
     ],
   ],
   [
