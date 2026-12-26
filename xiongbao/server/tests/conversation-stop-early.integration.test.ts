@@ -688,6 +688,47 @@ test("只断开熊宝时，刚发出的一句：凭邮箱的照答，别的停�
   }
 });
 
+test("网页上刚发的一句，还没开始就断开了熊宝：说的话留着，写明没有交给员工，下一句照常；凭邮箱的照答", async () => {
+  for (const when of ["entering", "card"] as const)
+    for (const via of ["xiongbao", "unknown", "own"] as const) {
+      const answers = via === "own";
+      const door = gate();
+      const here = server({ [when]: door.pass });
+      worked = [];
+      const turn = said("整理周报");
+      const { runId } = turn.input;
+      const ended = through(via, here, turn);
+      await door.arrived;
+      await cutAccount(here);
+      door.open();
+      expect((await ended).at(-1)).toBe(EventType.RUN_FINISHED);
+      expect({
+        when,
+        via,
+        worked,
+        kept: (await kept(turn)).map(({ role, content }) => [role, content]),
+      }).toEqual({
+        when,
+        via,
+        worked: answers ? [runId] : [],
+        kept: [
+          ["user", "整理周报"],
+          ["assistant", answers ? "好的" : NOT_STARTED_CUT_REASON],
+        ],
+      });
+      if (answers) continue;
+      // 不当作答完，开了的卡也收好。
+      await until(async () =>
+        (await cardsOf(runId)).every(({ status }) => status !== "running"),
+      );
+      const next = said("那就先核对账单", turn.threadId);
+      expect(await through(via, here, next)).toContain(
+        EventType.TEXT_MESSAGE_CONTENT,
+      );
+      expect(worked).toEqual([next.input.runId]);
+    }
+});
+
 /** 绑着熊宝账号时做一件事。`disabled`：这条登录断开没有。 */
 async function linked(
   body: (disabled: (now: boolean) => Promise<unknown>) => Promise<void>,
@@ -823,47 +864,6 @@ test("熊宝断开以前来的，断开以后才查到、才开始，也不算�
       expect({ held, worked }).toEqual({ held, worked: [] });
     }
   }));
-
-test("网页上刚发的一句，还没开始就断开了熊宝：说的话留着，写明没有交给员工，下一句照常；凭邮箱的照答", async () => {
-  for (const when of ["entering", "card"] as const)
-    for (const via of ["xiongbao", "unknown", "own"] as const) {
-      const answers = via === "own";
-      const door = gate();
-      const here = server({ [when]: door.pass });
-      worked = [];
-      const turn = said("整理周报");
-      const { runId } = turn.input;
-      const ended = through(via, here, turn);
-      await door.arrived;
-      await cutAccount(here);
-      door.open();
-      expect((await ended).at(-1)).toBe(EventType.RUN_FINISHED);
-      expect({
-        when,
-        via,
-        worked,
-        kept: (await kept(turn)).map(({ role, content }) => [role, content]),
-      }).toEqual({
-        when,
-        via,
-        worked: answers ? [runId] : [],
-        kept: [
-          ["user", "整理周报"],
-          ["assistant", answers ? "好的" : NOT_STARTED_CUT_REASON],
-        ],
-      });
-      if (answers) continue;
-      // 不当作答完，开了的卡也收好。
-      await until(async () =>
-        (await cardsOf(runId)).every(({ status }) => status !== "running"),
-      );
-      const next = said("那就先核对账单", turn.threadId);
-      expect(await through(via, here, next)).toContain(
-        EventType.TEXT_MESSAGE_CONTENT,
-      );
-      expect(worked).toEqual([next.input.runId]);
-    }
-});
 
 test("凭哪种登录来的查得慢：查出来以前不开始，断开了的不会趁这时做起来", async () => {
   for (const via of ["own", "xiongbao"] as const) {

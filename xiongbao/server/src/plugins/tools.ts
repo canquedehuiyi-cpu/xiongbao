@@ -10,6 +10,7 @@ import { HeadlessToolSuspension } from "../computer/headless-tools";
 import { markUntrusted } from "../untrusted-content";
 // M5: app-access（应用卡片）留给 X 系列。
 import { withAccountArgument } from "./account-argument";
+import { McpServerError } from "./mcp";
 import { appCallsOfRun, sameArguments } from "./run-calls";
 import type { SelectableSkill } from "./selection";
 import {
@@ -410,6 +411,9 @@ export function failedCall(error: unknown): string {
    * instead, where the refresh route now answers with the sentence in full.
    */
   if (isDeploymentFault(error)) return "That tool could not be called.";
+  // The vendor's own no: nothing was done, where a call that broke may have landed (`answerFailed`).
+  if (error instanceof McpServerError && error.refused)
+    return `The vendor reported an error: ${error.message}`;
   // A vendor that failed is not a refusal, and the difference matters to the person reading the
   // answer: one means "not allowed", the other means "it broke".
   return error instanceof Error

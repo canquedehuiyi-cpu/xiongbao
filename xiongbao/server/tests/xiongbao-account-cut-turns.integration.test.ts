@@ -5,6 +5,7 @@ import {
   type AgentSubscriber,
   type BaseEvent,
   EventType,
+  type Message,
   type RunAgentInput,
   type RunAgentParameters,
   type RunAgentResult,
@@ -346,11 +347,11 @@ async function sentFromPage(
   via: SignedInWith,
   meanwhile: () => Promise<void>,
   threadId = `thread-${randomUUID()}`,
+  messages: Message[] = [
+    { id: randomUUID(), role: "user", content: "查一下订单" },
+  ],
 ) {
   const agent = new HalfSaid({ agentId: who.agentId });
-  const messages = [
-    { id: randomUUID(), role: "user" as const, content: "查一下订单" },
-  ];
   agent.setMessages(messages);
   agent.finish();
   const runId = randomUUID();
@@ -388,13 +389,17 @@ async function sentFromPage(
     (error: Error) => error.message,
   );
   await whenRunPersisted(runId);
-  const [row] = await runAsTenant(who.id, () =>
+  return { ran: agent.ran, refused, said: await saidIn(who.id, threadId) };
+}
+
+/** 这段对话里留下的话。 */
+async function saidIn(userId: string, threadId: string) {
+  const [row] = await runAsTenant(userId, () =>
     database.select().from(threads).where(eq(threads.id, threadId)),
   );
-  const said = ((row?.messagesSnapshot ?? []) as { content: string }[]).map(
+  return ((row?.messagesSnapshot ?? []) as { content: string }[]).map(
     ({ content }) => content,
   );
-  return { ran: agent.ran, refused, said };
 }
 
 test.each([
@@ -416,6 +421,67 @@ test.each([
     });
   },
 );
+
+test("员工发过邮件、画了张图，页面带着结果自己再叫它一次，还没开始就断开：不说什么都没有做", async () => {
+  const who = await person();
+  const called = (id: string, name: string, content: string): Message[] => [
+    {
+      id: randomUUID(),
+      role: "assistant",
+      content: "",
+      toolCalls: [
+        { id, type: "function", function: { name, arguments: "{}" } },
+      ],
+    },
+    { id: randomUUID(), role: "tool", toolCallId: id, content },
+  ];
+  const threadId = `thread-${randomUUID()}`;
+  const messages: Message[] = [
+    { id: randomUUID(), role: "user", content: "把报价发给客户，再画张图" },
+    ...called("a", "mail_send", "发好了"),
+    ...called("b", "showBarChart", "画好了"),
+  ];
+  const { said, ...rest } = await sentFromPage(
+    who,
+    "xiongbao",
+    () => cutAndBack(who.id),
+    threadId,
+    messages,
+  );
+  expect(rest).toEqual({ ran: false, refused: null });
+  expect(said.slice(-2)).toEqual(["画好了", QUEUED_CUT_REASON]);
+  // 已经在对话里的一句，页面又交来一次：也说不准做过没有。
+  const again = await sentFromPage(
+    who,
+    "xiongbao",
+    () => cutAndBack(who.id),
+    threadId,
+    messages.slice(0, 1),
+  );
+  expect(again.said).not.toContain(NOT_STARTED_CUT_REASON);
+});
+
+test("同一段对话里另一轮断开时被停下、还在收尾，又发来的一句还没开始：那一轮说过的话留着", async () => {
+  const who = await person();
+  const first = await halfSaid(who, (work) => work());
+  const stopping = Promise.withResolvers<void>();
+  first.agent.abortRun = () => stopping.resolve();
+  const second = await sentFromPage(
+    who,
+    "xiongbao",
+    async () => {
+      await cutAndBack(who.id);
+      await first.runner.stopTenant(who.id, { keepOwn: true });
+      await stopping.promise;
+    },
+    `thread-${first.runId}`,
+  );
+  expect([second.ran, second.refused]).toEqual([false, QUEUED_CUT_REASON]);
+  first.agent.finish();
+  await first.ended;
+  await whenRunPersisted(first.runId);
+  expect(await saidIn(who.id, `thread-${first.runId}`)).toContain("我先看看");
+});
 
 test("同一段对话里凭邮箱登录交代的正在做，又凭熊宝发了一句，还没开始就断开：正在做的不被它顶掉", async () => {
   const who = await person();

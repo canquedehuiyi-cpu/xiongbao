@@ -240,6 +240,8 @@ export class McpServerError extends Error {
      * keeps only some statuses. See `./transient`.
      */
     readonly transient = false,
+    /** The vendor turned the request down (401, 403), so what was asked for was not done. */
+    readonly refused = false,
   ) {
     super(message);
     this.name = "McpServerError";
@@ -540,6 +542,7 @@ async function withClient<T>(
     throw new McpServerError(
       withoutSecrets(vendorFailure(error, dial.secrets), dial.secrets),
       transientFailure(error),
+      [401, 403].includes((error as { code?: number } | null)?.code ?? 0),
     );
   } finally {
     await client.close().catch(() => {
