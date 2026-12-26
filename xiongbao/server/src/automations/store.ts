@@ -223,6 +223,8 @@ export type AutomationStore = {
     externalId: string;
     fingerprint: string;
     now?: Date;
+    /** Recorded without being one of the runs the automation may have (`maxRuns`). */
+    uncounted?: boolean;
   }): Promise<AutomationFiringBegin>;
   /** Close a running firing. Finish-once: false when it was not running any more. */
   finishFiring(
@@ -1483,7 +1485,7 @@ export function createAutomationStore(
             .returning({ id: automationFirings.id });
           // The unique (tenant, trigger, external id) said this moment already fired: count nothing.
           if (!firing) return { status: "duplicate" };
-          const runCount = automation.runCount + 1;
+          const runCount = automation.runCount + (input.uncounted ? 0 : 1);
           const spent =
             automation.maxRuns !== null && runCount >= automation.maxRuns;
           const [updated] = await tx

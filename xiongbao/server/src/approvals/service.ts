@@ -986,6 +986,9 @@ export function createApprovalService(
         throw new ApprovalRefusedError(
           "Questions are unavailable in this deployment.",
         );
+      // Left open, so the answer can be given once they have agreed.
+      if (await consentDue(ownerUserId))
+        throw new ApprovalRefusedError(CONSENT_DUE_MESSAGE);
       return questions.respond(ownerUserId, id, response, options);
     },
     async dismissQuestion(ownerUserId: string, id: string) {

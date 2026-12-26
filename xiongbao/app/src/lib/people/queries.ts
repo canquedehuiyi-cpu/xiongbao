@@ -38,6 +38,8 @@ export const peopleKeys = {
 export type Invitation = {
   id: string;
   email: string;
+  /** Set when it is for a 熊宝 account: its number, and the name it had when invited. */
+  account?: { id: string; name: string };
   role: "admin" | "user";
   createdAt: string;
   expiresAt: string;
@@ -51,6 +53,9 @@ export type InvitationList =
       signUp: "invite" | "open";
       /** Whether everybody must arrive through the company's identity system, where a link admits nobody. */
       ssoRequired?: boolean;
+      /** Whether a 熊宝 account can be invited by its number, and whether nothing else can sign in. */
+      byAccount?: boolean;
+      accountOnly?: boolean;
       invitations: Invitation[];
     };
 

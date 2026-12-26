@@ -390,6 +390,10 @@ export function createWakerAutomationExecutor(
           );
           return;
         }
+        if (await consentDue(ownerUserId)) {
+          await store.finishFiring(firing.id, "skipped", CONSENT_DUE_MESSAGE);
+          return;
+        }
         signIn = await deps.signInOf?.(ownerUserId, automation);
         if (signIn?.cut) {
           await store.finishFiring(firing.id, "skipped", WORK_CUT_REASON);

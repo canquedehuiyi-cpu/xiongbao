@@ -10,9 +10,21 @@
  * after the account exists, which leaves a sign-up that failed half-way free to try again.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, exists, gt, isNull, or, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
-import { revokedAccess, signupInvitations, users } from "../db/schema";
+import {
+  revokedAccess,
+  signupInvitations,
+  userRoles,
+  users,
+} from "../db/schema";
+import { accountIdOf } from "../xiongbao-account/identity";
+
+/**
+ * AN INVITATION FOR A 熊宝 ACCOUNT names it by its number, kept as the dedicated address that number
+ * stands for (`xiongbao-account/identity.ts`). Nobody can receive mail there or register it by hand; the
+ * account service saying who has arrived is what proves it, so its link needs no code.
+ */
 
 /** Who invited, for an invitation made in the server's own shell rather than by a person. */
 export const SHELL_INVITER = "server-shell";
@@ -29,6 +41,8 @@ export type InvitationRole = "user" | "admin";
 export type OpenInvitation = {
   id: string;
   email: string;
+  /** The 熊宝 account it is for, by number and by the name it had when invited; absent for an address. */
+  account?: { id: string; name: string };
   role: InvitationRole;
   createdAt: string;
   expiresAt: string;
@@ -47,6 +61,8 @@ export type InvitationStore = {
    */
   create(input: {
     email: string;
+    /** What the account service calls a 熊宝 account, for whoever reads the list. */
+    name?: string;
     role: InvitationRole;
     invitedBy: string;
     days?: number;
@@ -95,29 +111,68 @@ export function createInvitationStore(database: Database): InvitationStore {
     isNull(signupInvitations.acceptedAt),
     isNull(signupInvitations.revokedAt),
   );
-  const working = and(open, gt(signupInvitations.expiresAt, sql`now()`));
+  /**
+   * Somebody removed, suspended or no longer an administrator lets nobody in any more, by an invitation
+   * they sent earlier either: it could be for an address of their own.
+   */
+  const inviterStands = or(
+    eq(signupInvitations.invitedBy, SHELL_INVITER),
+    exists(
+      database
+        .select({ id: users.id })
+        .from(users)
+        .innerJoin(
+          userRoles,
+          and(eq(userRoles.userId, users.id), eq(userRoles.role, "admin")),
+        )
+        .leftJoin(
+          revokedAccess,
+          eq(revokedAccess.email, sql`lower(${users.email})`),
+        )
+        .where(
+          and(
+            eq(users.id, signupInvitations.invitedBy),
+            isNull(revokedAccess.email),
+          ),
+        ),
+    ),
+  );
+  const working = and(
+    open,
+    gt(signupInvitations.expiresAt, sql`now()`),
+    inviterStands,
+  );
 
   const columns = {
     id: signupInvitations.id,
     email: signupInvitations.email,
+    name: signupInvitations.inviteeName,
     role: signupInvitations.role,
     createdAt: signupInvitations.createdAt,
     expiresAt: signupInvitations.expiresAt,
   };
-  const shown = (row: {
+  const shown = ({
+    name,
+    ...row
+  }: {
     id: string;
     email: string;
+    name: string | null;
     role: InvitationRole;
     createdAt: Date;
     expiresAt: Date;
-  }): OpenInvitation => ({
-    ...row,
-    createdAt: row.createdAt.toISOString(),
-    expiresAt: row.expiresAt.toISOString(),
-  });
+  }): OpenInvitation => {
+    const accountId = accountIdOf(row.email);
+    return {
+      ...row,
+      ...(accountId ? { account: { id: accountId, name: name ?? "" } } : {}),
+      createdAt: row.createdAt.toISOString(),
+      expiresAt: row.expiresAt.toISOString(),
+    };
+  };
 
   return {
-    async create({ email, role, invitedBy, days = INVITATION_DAYS }) {
+    async create({ email, name, role, invitedBy, days = INVITATION_DAYS }) {
       const address = normalizeAddress(email);
       const code = randomBytes(32).toString("base64url");
       return database.transaction(async (tx) => {
@@ -146,6 +201,7 @@ export function createInvitationStore(database: Database): InvitationStore {
           .insert(signupInvitations)
           .values({
             email: address,
+            inviteeName: name ?? null,
             role,
             tokenHash: invitationDigest(code),
             invitedBy,

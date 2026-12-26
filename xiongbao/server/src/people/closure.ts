@@ -19,6 +19,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import type { AppVariables } from "../auth/guards";
+import { isConfiguredAdmin } from "../auth/roles";
 import type { Database } from "../db/client";
 import {
   accounts,
@@ -27,7 +28,9 @@ import {
   sessions,
   userRoles,
   users,
+  xiongbaoAccountLinks,
 } from "../db/schema";
+import { asPlatform } from "../tenant/context";
 import { SELF_CLOSURE } from "./self-closure";
 import type { PeopleStore } from "./store";
 
@@ -57,6 +60,11 @@ export function createClosureStore(
   database: Database,
   people: Pick<PeopleStore, "find" | "retireOwned">,
   verify: (input: { hash: string; password: string }) => Promise<boolean>,
+  /**
+   * Set where only 熊宝 accounts may sign in: the addresses let in another way all the same, which are the
+   * administrators the configuration names.
+   */
+  accountOnly?: { except: readonly string[] },
 ): ClosureStore {
   const passwordHash = async (userId: string) => {
     const [row] = await database
@@ -72,16 +80,19 @@ export function createClosureStore(
   /**
    * An administrator can only go while another one who can still sign in stays. One with no way to sign
    * in is not one: `dev-local-user`, which a deployment that began on one machine still has, is an
-   * administrator with no password and no provider.
+   * administrator with no password and no provider. A 熊宝 account that is not disabled (`linked`) is a way
+   * in, and where it is the only one, a password is not.
    */
   const isLastAdmin = async (
     reader: Pick<Database, "select">,
     userId: string,
+    linked: ReadonlySet<string>,
   ): Promise<boolean> => {
     const admins = await reader
       .select({
         id: users.id,
-        signsIn: sql<boolean>`exists (select 1 from ${accounts} where ${accounts.userId} = ${users.id})`,
+        email: users.email,
+        ownWay: sql<boolean>`exists (select 1 from ${accounts} where ${accounts.userId} = ${users.id})`,
       })
       .from(users)
       .innerJoin(
@@ -93,11 +104,35 @@ export function createClosureStore(
         eq(revokedAccess.email, sql`lower(${users.email})`),
       )
       .where(isNull(revokedAccess.email));
+    const signsIn = (admin: (typeof admins)[number]) =>
+      linked.has(admin.id) ||
+      (admin.ownWay &&
+        (!accountOnly || isConfiguredAdmin(admin.email, accountOnly.except)));
     return (
       admins.some((admin) => admin.id === userId) &&
-      !admins.some((admin) => admin.id !== userId && admin.signsIn)
+      !admins.some((admin) => admin.id !== userId && signsIn(admin))
     );
   };
+
+  /** Administrators a 熊宝 account signs in. Links are their person's own rows, so this asks as nobody. */
+  const linkedAdmins = async (): Promise<ReadonlySet<string>> =>
+    new Set(
+      (
+        await asPlatform(() =>
+          database
+            .select({ id: xiongbaoAccountLinks.userId })
+            .from(xiongbaoAccountLinks)
+            .innerJoin(
+              userRoles,
+              and(
+                eq(userRoles.userId, xiongbaoAccountLinks.userId),
+                eq(userRoles.role, "admin"),
+              ),
+            )
+            .where(eq(xiongbaoAccountLinks.disabled, false)),
+        )
+      ).map(({ id }) => id),
+    );
 
   /** Fixed while the server runs, so it is asked before the transaction and not again inside it. */
   const isConfigured = async (userId: string): Promise<boolean> =>
@@ -108,7 +143,7 @@ export function createClosureStore(
       return {
         refusal: (await isConfigured(userId))
           ? "configured_admin"
-          : (await isLastAdmin(database, userId))
+          : (await isLastAdmin(database, userId, await linkedAdmins()))
             ? "last_admin"
             : null,
         needsPassword: (await passwordHash(userId)) !== undefined,
@@ -122,12 +157,13 @@ export function createClosureStore(
 
     async close(userId) {
       if (await isConfigured(userId)) return "configured_admin";
+      const linked = await linkedAdmins();
       return database.transaction(async (tx) => {
         // One at a time, so the last two administrators cannot both leave at once.
         await tx.execute(
           sql`select pg_advisory_xact_lock(hashtextextended('xiongbao.account-closure', 0))`,
         );
-        if (await isLastAdmin(tx, userId)) return "last_admin";
+        if (await isLastAdmin(tx, userId, linked)) return "last_admin";
         const [user] = await tx
           .select({ email: users.email })
           .from(users)

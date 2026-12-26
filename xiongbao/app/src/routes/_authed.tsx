@@ -1,4 +1,9 @@
-import { createFileRoute, Outlet, redirect } from "@tanstack/react-router";
+import {
+  createFileRoute,
+  Outlet,
+  redirect,
+  useLocation,
+} from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { BotLookProvider } from "../components/agents/bot-look";
 import { QuotaGuidanceDialog } from "../components/quota/quota-guidance-dialog";
@@ -7,6 +12,7 @@ import { safeReturnPath } from "../lib/auth/return-to";
 import { SessionWatch } from "../lib/auth/session-watch";
 import { CopilotProvider } from "../lib/copilot/provider";
 import { AppHotkeys } from "../lib/hotkeys/app-hotkeys";
+import { ConsentWatch } from "../lib/legal/consent-watch";
 import { BrowserTimeZoneSync } from "../lib/settings/work-hours";
 import { rememberShareImport, takeShareImport } from "../lib/wakerflows";
 import { SkinAccountSync } from "../skins/account-sync";
@@ -29,8 +35,8 @@ export const Route = createFileRoute("/_authed")({
     }
     /*
      * The published terms and privacy policy come before everything else in the app, onboarding
-     * included. The server says whether they are due; it keeps answering its API either way, so work
-     * already under way is not stopped by a text that changed.
+     * included. The server says whether they are due, and until they are agreed to it starts nothing for
+     * this person and refuses whatever they change; what is theirs can still be read.
      */
     if (user.legalConsentDue) {
       if (location.pathname === "/legal-consent") return;
@@ -59,10 +65,31 @@ export const Route = createFileRoute("/_authed")({
   },
   // Mounted INSIDE the authed boundary, not at the root: the runtime endpoint requires a session, so
   // a provider above the sign-in gate would open a run for a visitor who has not signed in yet.
-  component: () => (
+  component: AuthedLayout,
+});
+
+function AuthedLayout() {
+  /*
+   * The consent page stands alone. What the rest of the app mounts writes on its own as soon as it is
+   * there (this browser's time zone, the components it can draw), and those writes would be refused and
+   * not tried again. By address and not by what is due, so agreeing does not take the page away while it
+   * is still leaving.
+   */
+  const askingConsent = useLocation({
+    select: (location) => location.pathname === "/legal-consent",
+  });
+  if (askingConsent)
+    return (
+      <>
+        <SessionWatch />
+        <Outlet />
+      </>
+    );
+  return (
     <CopilotProvider>
       <AppHotkeys />
       <SessionWatch />
+      <ConsentWatch />
       {/* The skin saved on the account, drawn over the browser's cached one once it loads. */}
       <SkinAccountSync />
       {/* 第一次登录时把浏览器的时区记成作息时区（服务器存过的不改），交付闭环的推送和清点按它走。 */}
@@ -80,8 +107,8 @@ export const Route = createFileRoute("/_authed")({
        */}
       <QuotaGuidanceDialog />
     </CopilotProvider>
-  ),
-});
+  );
+}
 
 /** Bots are drawn the way the active skin asks for, on every authed page. */
 function SkinBotLook({ children }: { children: ReactNode }) {

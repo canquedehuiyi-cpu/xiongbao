@@ -64,10 +64,18 @@ type PasswordMode = "sign-in" | "sign-up";
 /** 从熊宝账号登录回来却没登上时，地址里带的原因（服务端 `xiongbao-account/routes.ts`）。 */
 const ACCOUNT_PROBLEMS = {
   expired: "登录已过期，请再点一次「用熊宝账号登录」。",
-  disabled: "这个熊宝账号已停用，请联系管理员。",
+  disabled: "这个账号已停用或注销，请联系管理员。",
   unavailable: "暂时连不上熊宝账号，请稍后再试。",
+  uninvited: "这个熊宝账号还没有受到邀请，不能直接登录。",
 } as const;
 type AccountProblem = keyof typeof ACCOUNT_PROBLEMS;
+
+/**
+ * 没受到邀请的那个账号的编号，由服务端放在只给这一页的短期 cookie 里（`xiongbao-account/routes.ts`）。不看
+ * 地址：别人可以发一个写着自己编号的链接来，骗人当成自己的交给管理员。
+ */
+const uninvitedAccount = () =>
+  /(?:^|;\s*)xiongbao_account_uninvited=([\w-]+)/.exec(document.cookie)?.[1];
 
 const accountProblem = (value: unknown): AccountProblem | undefined =>
   typeof value === "string" && Object.hasOwn(ACCOUNT_PROBLEMS, value)
@@ -150,6 +158,53 @@ export const Route = createFileRoute("/sign")({
   component: SignScreen,
 });
 
+/** 没受到邀请的熊宝账号怎么进来：新成员把编号发给管理员；已经有账户的不用邀请，登录以后自己绑定。 */
+function UninvitedHelp({
+  id,
+  canBind,
+}: {
+  id: string | undefined;
+  canBind: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="mt-3 flex flex-col gap-2 text-[13px] text-muted-foreground">
+      {canBind ? (
+        <p>已经有账户的，先用原来的方式登录，再到「设置」里绑定熊宝账号。</p>
+      ) : null}
+      <p>
+        {id
+          ? "新成员请把这个账号编号发给管理员，受到邀请以后再登录一次。"
+          : "新成员请联系管理员，受到邀请以后再登录一次。"}
+      </p>
+      {id ? (
+        <div className="flex gap-2">
+          <Input
+            aria-label="你的熊宝账号编号"
+            className="min-w-0 flex-1 text-[13px]"
+            onFocus={(event) => event.target.select()}
+            readOnly
+            value={id}
+          />
+          <Button
+            onClick={() =>
+              // 不让复制的浏览器里，点一下编号就全选了，可以手动复制。
+              void navigator.clipboard
+                .writeText(id)
+                .then(() => setCopied(true))
+                .catch(() => undefined)
+            }
+            type="button"
+            variant="outline"
+          >
+            {copied ? "已复制" : "复制编号"}
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function SignScreen() {
   const {
     account: problem,
@@ -185,6 +240,9 @@ function SignScreen() {
     problem
       ? ACCOUNT_PROBLEMS[problem]
       : signInRefusal(refusedWith, invitation?.email),
+  );
+  const [accountId] = useState(() =>
+    problem === "uninvited" ? uninvitedAccount() : undefined,
   );
   const { data: options } = useQuery(authProvidersQueryOptions());
   const { data: legal } = useQuery(legalSummaryQueryOptions());
@@ -708,7 +766,8 @@ function SignScreen() {
                 你的组织要求使用单点登录。
               </p>
             ) : null}
-            {options?.xiongbaoAccount ? (
+            {/* 邮箱邀请要用链接里的邮箱注册；在这里点熊宝账号只会被告知没受到邀请。 */}
+            {options?.xiongbaoAccount && !invitation ? (
               <Button
                 className="h-11 w-full rounded-[10px] border border-[#ff9b96]/25 bg-[#e5322d] font-semibold text-white tracking-tight shadow-[0_8px_24px_-6px_rgba(229,50,45,0.45)] hover:bg-[#cf2621]"
                 render={<a href={accountHref}>用熊宝账号登录</a>}
@@ -716,7 +775,7 @@ function SignScreen() {
                 size="lg"
               />
             ) : null}
-            {options?.xiongbaoAccount && !accountOnly ? (
+            {options?.xiongbaoAccount && !invitation && !accountOnly ? (
               <div className="mt-3">{orDivider}</div>
             ) : null}
             {accountOnly ? null : providers.length > 0 &&
@@ -792,6 +851,9 @@ function SignScreen() {
               >
                 {error}
               </p>
+            ) : null}
+            {problem === "uninvited" ? (
+              <UninvitedHelp canBind={!accountOnly} id={accountId} />
             ) : null}
           </motion.div>
           <LegalFooter />

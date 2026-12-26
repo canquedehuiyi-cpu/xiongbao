@@ -24,6 +24,8 @@ export const signupInvitations = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     /** Trimmed and lower-cased, as `revoked_access.email` is. */
     email: text("email").notNull(),
+    /** A 熊宝 account's name when it was invited, for the administrator's list. Null for an address. */
+    inviteeName: text("invitee_name"),
     /** `admin` only from the server's shell (`scripts/grant-admin.ts`); the screen invites `user`. */
     role: text("role").$type<"user" | "admin">().notNull().default("user"),
     /** SHA-256 of the code in the link. The code itself is shown once and stored nowhere. */
@@ -72,6 +74,11 @@ export const legalAcceptances = pgTable(
     tenantId: tenantId(),
     version: text("version").notNull(),
     contentDigest: text("content_digest").notNull(),
+    /** Where they agreed: on this deployment's own page, or in the 熊宝 phone app, which reports it. */
+    acceptedVia: text("accepted_via")
+      .$type<"web" | "phone">()
+      .notNull()
+      .default("web"),
     acceptedAt: timestamp("accepted_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -81,6 +88,10 @@ export const legalAcceptances = pgTable(
       name: "legal_acceptances_pkey",
       columns: [table.tenantId, table.version],
     }),
+    check(
+      "legal_acceptances_via_check",
+      sql`${table.acceptedVia} IN ('web', 'phone')`,
+    ),
     check(
       "legal_acceptances_owner",
       sql`${table.tenantId} NOT IN ('system', 'platform', 'team')`,

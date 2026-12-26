@@ -2,7 +2,8 @@
  * 关闭公开注册与协议留痕（0019；0014 到 0018 留给熊宝账号那一组改动）：两张表。
  *
  * - `signup_invitations`：管理员发出的注册邀请，一行一份。
- *   - `email`：发给谁，去空格、小写（`signup_invitations_email_normal`）；`role`：注册后是普通成员还是
+ *   - `email`：发给谁，去空格、小写（`signup_invitations_email_normal`）；发给熊宝账号的，是它编号对应的专用
+ *     地址，`invitee_name` 记着邀请时账号的名字；`role`：注册后是普通成员还是
  *     管理员（`signup_invitations_role_check`），管理员邀请只由服务器命令行发出。
  *   - `token_hash`：链接里随机码的 SHA-256，不存原文；`expires_at`：过期时间。
  *   - `invited_by`：谁发的（人的编号，或 `server-shell`），与 `revoked_access.revoked_by` 一样不设外键。
@@ -13,6 +14,7 @@
  *     和管理员接口读写。不授予 DELETE：邀请只标记，不删除。
  * - `legal_acceptances`：谁在什么时候同意了哪一版用户协议和隐私政策。
  *   - 主键 `(tenant_id, version)`；`content_digest`：当时两份文本的 SHA-256，证明同意的是哪份内容。
+ *   - `accepted_via`：在网页上同意的，还是在熊宝手机端同意、由它的服务端报来的（`legal_acceptances_via_check`）。
  *   - 开启并强制行级安全，四条策略都只认本人与 `platform`；不授予 UPDATE、DELETE，写下就不改。
  * - 已有数据：不动。已有的人不需要邀请，照常登录。
  * - 先 REVOKE 再 GRANT：0000 的默认权限会把新表的四种权限都给 `xiongbao_app`。
@@ -24,6 +26,7 @@
 CREATE TABLE public.signup_invitations (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
     email text NOT NULL,
+    invitee_name text,
     role text DEFAULT 'user'::text NOT NULL,
     token_hash text NOT NULL,
     invited_by text NOT NULL,
@@ -49,8 +52,10 @@ CREATE TABLE public.legal_acceptances (
     tenant_id text DEFAULT current_setting('app.tenant_id'::text, true) NOT NULL,
     version text NOT NULL,
     content_digest text NOT NULL,
+    accepted_via text DEFAULT 'web'::text NOT NULL,
     accepted_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT legal_acceptances_pkey PRIMARY KEY (tenant_id, version),
+    CONSTRAINT legal_acceptances_via_check CHECK ((accepted_via = ANY (ARRAY['web'::text, 'phone'::text]))),
     CONSTRAINT legal_acceptances_owner CHECK ((tenant_id <> ALL (ARRAY['system'::text, 'platform'::text, 'team'::text])))
 );
 --> statement-breakpoint

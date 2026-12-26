@@ -59,6 +59,9 @@ function quotaDetails(value: unknown): QuotaErrorDetails | undefined {
   });
 }
 
+/** The server's code for it, on a refused request and on a turn's `RUN_ERROR` alike. */
+export const CONSENT_DUE = "legal_consent_required";
+
 /**
  * A refusal from the server: its own sentence, and the status it came with.
  *
@@ -70,11 +73,14 @@ function quotaDetails(value: unknown): QuotaErrorDetails | undefined {
 export class RequestError extends Error {
   readonly status: number;
   readonly quota: QuotaErrorDetails | undefined;
+  /** Refused because this person has not agreed to the terms in force (`lib/legal/consent-watch.tsx`). */
+  readonly consentDue: boolean;
 
   constructor(message: string, status: number, details: unknown = undefined) {
     super(message);
     this.status = status;
     this.quota = quotaDetails(details);
+    this.consentDue = errorRecord(details)?.code === CONSENT_DUE;
   }
 }
 

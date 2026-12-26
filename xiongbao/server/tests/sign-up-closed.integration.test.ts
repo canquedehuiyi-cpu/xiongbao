@@ -9,10 +9,8 @@ import {
   invitationLink,
   SHELL_INVITER,
 } from "../src/auth/invitations";
-import {
-  createSignUpGate,
-  SIGN_UP_CLOSED_MESSAGE,
-} from "../src/auth/sign-up-gate";
+import { SIGN_UP_CLOSED_MESSAGE } from "../src/auth/sign-up-closed";
+import { createSignUpGate } from "../src/auth/sign-up-gate";
 import type { DeploymentConfig, SignUpMode } from "../src/config";
 import { createDatabase } from "../src/db/client";
 import {
@@ -598,6 +596,7 @@ describe("agreeing to the published texts", () => {
         tenantId: id,
         version: `v-${suite}`,
         contentDigest: "d".repeat(64),
+        acceptedVia: "web",
         acceptedAt: expect.any(Date),
       },
     ]);

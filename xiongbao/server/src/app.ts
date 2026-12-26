@@ -239,6 +239,7 @@ import {
 } from "./web-bot-auth";
 import { createWhatIfRoutes } from "./what-if";
 import type { GovernanceReaders } from "./what-if-check";
+import type { InviteeLookup } from "./xiongbao-account/invitee";
 import { withRequestSignIn } from "./xiongbao-account/sign-in";
 
 /**
@@ -684,6 +685,8 @@ export function createApp(
     legal?: PublishedLegal | null;
     consent?: LegalConsent;
     invitations?: InvitationStore;
+    /** Inviting a 熊宝 account by its number, where people sign in with one. */
+    invitee?: InviteeLookup;
     closure?: ClosureStore;
   } = {},
 ) {
@@ -1494,6 +1497,8 @@ export function createApp(
       requireAdminUser,
       denied: (context) => requireAdmin(context) ?? staleAdminRefusal(context),
       invitations: membership.invitations,
+      invitee: membership.invitee,
+      accountOnly: config.xiongbaoAccount?.only === true,
       signUp: config.auth?.signUp ?? "invite",
       allowedEmailDomains: config.auth?.allowedEmailDomains ?? [],
       ssoRequired,

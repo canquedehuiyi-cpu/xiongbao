@@ -23,6 +23,7 @@ import {
   afterChinese,
   approvalArgsPreview,
   offersStandingRule,
+  refusalForPerson,
   wantsTo,
 } from "../approvals/types";
 import { englishName, shortName } from "../brand";
@@ -299,7 +300,7 @@ export async function handleOpenTagRun(
         message:
           error instanceof DeliveryRefusedError
             ? error.message
-            : turnFailureMessage(),
+            : (refusalForPerson(error) ?? turnFailureMessage()),
       });
     }
   });

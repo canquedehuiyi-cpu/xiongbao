@@ -360,6 +360,7 @@ export function createHandoffRunner(options: {
         owner,
         leaseMs,
         limit,
+        keepUntilAgreed: true,
         /*
          * The same ceiling the notice below is gated on, because two different ceilings is two
          * different ideas of when a hop is over.

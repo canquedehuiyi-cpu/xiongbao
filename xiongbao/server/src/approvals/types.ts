@@ -713,6 +713,13 @@ export class ApprovalRefusedError extends Error {
     this.name = "ApprovalRefusedError";
   }
 }
+/** Why an approval or an answer was refused, where the reason is written for the person (some are English notes for a log). */
+export const refusalForPerson = (error: unknown): string | undefined =>
+  error instanceof ApprovalRefusedError &&
+  /[\u4e00-\u9fff]/u.test(error.message)
+    ? error.message
+    : undefined;
+
 /**
  * The policy wants to ask, and the call arrived with no conversation to ask in.
  *

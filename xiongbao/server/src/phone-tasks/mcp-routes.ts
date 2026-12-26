@@ -4,11 +4,17 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { type Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
+import type { LegalConsent } from "../legal/consent";
+import { consentDue } from "../legal/gate";
 import {
   ACCOUNT_ID,
   AccountRefusedError,
   AccountUnreachableError,
 } from "../xiongbao-account/client";
+import {
+  AccountUninvitedError,
+  UNINVITED_MESSAGE,
+} from "../xiongbao-account/invitee";
 import type {
   AccountService,
   LinkedAccount,
@@ -49,7 +55,12 @@ const ERRORS = {
   account_unavailable: UNAVAILABLE,
 } as const;
 
+const CONSENT_REQUIRED = "请先阅读并同意《用户协议》和《隐私政策》，再派任务。";
+const CONSENT_OUTDATED = "协议刚刚更新过，请重新阅读新的版本再同意。";
+const NO_CONSENT_NEEDED = "现在没有要同意的协议。";
+
 const FAILURES: Record<string, string> = {
+  consent_required: "还没有同意《用户协议》和《隐私政策》，任务没有开始。",
   timeout: "时间到了还没做完，请把要求说得更具体再试。",
   budget: "可用的模型额度用完了。",
   no_answer: "没有写出内容，请换个说法再试。",
@@ -69,7 +80,26 @@ const refusal = (code: keyof typeof ERRORS) => ({
   isError: true,
 });
 
+/** 还要同意的协议；`consent` 带着版本和两份文本的地址，手机端照着给本人看。 */
+const consentRefusal = (
+  code: "consent_required" | "consent_outdated",
+  consent: PhoneConsent,
+) => ({
+  ...answer({
+    error: {
+      code,
+      message:
+        code === "consent_required" ? CONSENT_REQUIRED : CONSENT_OUTDATED,
+      consent,
+    },
+  }),
+  isError: true,
+});
+
 const READ = { readOnlyHint: true, openWorldHint: false } as const;
+
+/** 公布着的协议：哪一版、在哪里看。 */
+type PhoneConsent = { version: string; termsUrl: string; privacyUrl: string };
 
 export type PhoneMcpDeps = {
   key: string;
@@ -78,11 +108,21 @@ export type PhoneMcpDeps = {
   accounts: Pick<AccountService, "resolve">;
   store: PhoneTaskStore;
   runner: Pick<PhoneTaskRunner, "kick" | "cancel">;
+  /** 没公布协议就没有：不用同意。 */
+  legal?: PhoneConsent & Pick<LegalConsent, "refusalOf" | "accept">;
 };
 
 function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
   const { store, runner } = deps;
   const { userId } = account;
+  const legal = deps.legal && {
+    version: deps.legal.version,
+    termsUrl: deps.legal.termsUrl,
+    privacyUrl: deps.legal.privacyUrl,
+  };
+  /** 他还要同意的那一版；同意过了、或者没公布就没有。 */
+  const consentNeeded = async () =>
+    legal && (await consentDue(userId)) ? legal : null;
   const server = new McpServer({ name: "xiongbao-phone", version: "1.0.0" });
 
   const shown = (task: PhoneTask) => ({
@@ -116,7 +156,8 @@ function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
   server.registerTool(
     "getQuota",
     {
-      description: "查这个账号今天和这个月还能派几次任务。",
+      description:
+        "查这个账号今天和这个月还能派几次任务。consent 不是 null 时，要先给本人看协议、由本人同意，才能派任务。",
       inputSchema: {},
       annotations: READ,
     },
@@ -127,6 +168,7 @@ function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
         plan: usage.plan,
         today: { ...usage.today, resetsAt: usage.today.resetsAt.toISOString() },
         month: usage.month,
+        consent: await consentNeeded(),
       });
     },
   );
@@ -152,6 +194,8 @@ function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
       if (!deps.enabled) return refusal("paused");
       // 核对不了账号是不是停用了，就先不花钱。
       if (!account.verified) return refusal("account_unavailable");
+      const consent = await consentNeeded();
+      if (consent) return consentRefusal("consent_required", consent);
       let created: Awaited<ReturnType<PhoneTaskStore["create"]>>;
       try {
         created = await store.create(userId, input);
@@ -163,6 +207,34 @@ function phoneServer(deps: PhoneMcpDeps, account: LinkedAccount): McpServer {
       if (task.purgedAt) return refusal("not_found");
       if (task.status === "queued") await runner.kick(userId, task.id);
       return answer({ ...shown(task), reused });
+    },
+  );
+
+  server.registerTool(
+    "acceptTerms",
+    {
+      description:
+        "记下本人同意了《用户协议》和《隐私政策》。只在本人看到这两份文本、亲手点了同意之后才调，不能替他同意。version 用 getQuota 或 createTask 答的那一版。",
+      inputSchema: { version: z.string().min(1).max(100) },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ version }) => {
+      if (!deps.legal || !legal)
+        return {
+          ...answer({
+            error: { code: "consent_not_needed", message: NO_CONSENT_NEEDED },
+          }),
+          isError: true,
+        };
+      if (deps.legal.refusalOf(version))
+        return consentRefusal("consent_outdated", legal);
+      await deps.legal.accept(userId, "phone");
+      return answer({ accepted: true, version });
     },
   );
 
@@ -274,6 +346,8 @@ export function createPhoneMcpRoutes(deps: PhoneMcpDeps) {
     try {
       account = await deps.accounts.resolve(accountId);
     } catch (error) {
+      if (error instanceof AccountUninvitedError)
+        return refuse(context, 403, "invitation_required", UNINVITED_MESSAGE);
       if (error instanceof AccountRefusedError)
         return error.reason === "missing"
           ? refuse(context, 404, "account_missing", MISSING)

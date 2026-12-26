@@ -44,16 +44,19 @@ export function setPersonAccessMutationOptions(queryClient: QueryClient) {
   });
 }
 
-/** Invite one address. The link comes back this once and is kept nowhere. */
+/**
+ * Invite one address, or one 熊宝 account by its number. An address's link comes back this once and is
+ * kept nowhere; an account's is only the sign-in page.
+ */
 export function invitePersonMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationFn: async (
-      email: string,
+      whom: { email: string } | { accountId: string },
     ): Promise<{ invitation: Invitation; link: string }> =>
       (
         await client("/api/admin/people/invitations", {
           method: "POST",
-          body: { email },
+          body: whom,
           fallback: "没能生成邀请链接。",
         })
       ).json() as Promise<{ invitation: Invitation; link: string }>,

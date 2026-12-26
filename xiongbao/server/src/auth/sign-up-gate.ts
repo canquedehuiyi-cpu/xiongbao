@@ -6,7 +6,7 @@
  * that a later version adds is refused until somebody decides about it here.
  *
  * With `SIGNUP_MODE=invite`, the default, a new account needs one of:
- *  - an invitation (`invitations.ts`);
+ *  - an invitation (`invitations.ts`), for an address or for a 熊宝 account by its number;
  *  - a directory whoever runs this deployment connected: SCIM, a registered SAML or OIDC provider,
  *    Okta, or Microsoft limited to one directory. Who is in it is their decision already;
  *  - an address the provider verified that INITIAL_ADMIN_EMAILS names, or whose domain
@@ -14,15 +14,13 @@
  *    types an address, and a list checked against typed text admits anybody who can read it.
  */
 import type { SignUpMode } from "../config";
+import { ACCOUNT_METHOD } from "../xiongbao-account/identity";
 import { emailDomainAllowed } from "./email-domain";
 import type { InvitationGrant, InvitationStore } from "./invitations";
 import { isConfiguredAdmin } from "./roles";
 
-export const SIGN_UP_CLOSED_MESSAGE =
-  "这里不开放自行注册。请向管理员要一个邀请链接，用链接里的邮箱注册；已经有账号就直接登录。";
-
 export type SignUpArrival = {
-  /** Better Auth's `source.method`: `email-password`, `oauth`, `sso-oidc`, `sso-saml`, `scim`… */
+  /** Better Auth's `source.method`: `email-password`, `oauth`, `sso-oidc`, `sso-saml`, `scim`, or ours, `xiongbao-account`. */
   method: string;
   /** The OAuth provider, when `method` is `oauth`. */
   providerId?: string | undefined;
@@ -57,6 +55,10 @@ export function createSignUpGate(options: {
    * invitation; asking still matters, because an administrator's invitation carries the role.
    *
    * A password sign-up on an invited address without the code proves nothing.
+   *
+   * A 熊宝 account arrives on the address made from its number, which only this server gives out after
+   * the account service has said who it is (`xiongbao-account/identity.ts`). An invitation for that number
+   * is therefore for that person and nobody else, however the link travelled.
    */
   async function invitationOf(
     arrival: SignUpArrival,
@@ -66,6 +68,7 @@ export function createSignUpGate(options: {
       return options.invitations.forCode(arrival.email, arrival.invitationCode);
     const vouched =
       DIRECTORY_METHODS.has(arrival.method) ||
+      arrival.method === ACCOUNT_METHOD ||
       (arrival.method === "oauth" &&
         (arrival.emailVerified ||
           (arrival.providerId !== undefined &&

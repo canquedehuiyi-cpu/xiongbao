@@ -62,13 +62,20 @@ export function createRoleRepository(database: Database): RoleRepository {
 
 /**
  * What somebody who has not agreed to the published terms may still change: agree, or close the
- * account. Signing out and in is `/api/auth/*`, which this guard is not in front of.
+ * account. Signing out and in is `/api/auth/*`, which this guard is not in front of; the phone app first
+ * takes itself off the push list, and does not sign out when that is refused.
  */
 const OPEN_BEFORE_CONSENT = new Set([
   "/api/me/legal-consent",
   "/api/me/closure",
 ]);
+const LEAVING_PUSH = /^\/api\/delivery\/devices\/[^/]+$/;
 const READS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+const mayBeforeConsent = (method: string, path: string) =>
+  READS.has(method) ||
+  OPEN_BEFORE_CONSENT.has(path) ||
+  (method === "DELETE" && LEAVING_PUSH.test(path));
 
 export function createRequireUser(
   auth: AuthService,
@@ -118,8 +125,7 @@ export function createRequireUser(
      * one is covered before anybody thinks about it. Reading stays open, so they can see what is theirs.
      */
     if (
-      !READS.has(context.req.method) &&
-      !OPEN_BEFORE_CONSENT.has(context.req.path) &&
+      !mayBeforeConsent(context.req.method, context.req.path) &&
       (await consentDue(session.user.id))
     )
       return context.json(

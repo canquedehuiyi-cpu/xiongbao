@@ -2,6 +2,8 @@ import type { Context, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import type { SignUpMode } from "../config";
+import { accountEmail, isAccountEmail } from "../xiongbao-account/identity";
+import type { InviteeLookup } from "../xiongbao-account/invitee";
 import { emailDomainAllowed } from "./email-domain";
 import type { AppVariables } from "./guards";
 import {
@@ -33,6 +35,10 @@ export function createInvitationRoutes(options: {
     context: Context<{ Variables: AppVariables }>,
   ) => Response | undefined;
   invitations: InvitationStore | undefined;
+  /** Inviting a 熊宝 account by its number, where people can sign in with one. */
+  invitee?: InviteeLookup | undefined;
+  /** Only 熊宝 accounts may sign in here, so an invited address would have no way in. */
+  accountOnly: boolean;
   signUp: SignUpMode;
   allowedEmailDomains: readonly string[];
   /** Whether everybody has to sign in through the company's identity provider, asked each time. */
@@ -41,7 +47,7 @@ export function createInvitationRoutes(options: {
   appUrl: string;
   auditStore?: AuditStore | undefined;
 }) {
-  const { invitations, auditStore } = options;
+  const { invitations, invitee, auditStore } = options;
   const routes = new Hono<{ Variables: AppVariables }>();
   const unavailable = {
     error: "这里的账号由你的组织统一管理，不能在这里邀请。",
@@ -69,6 +75,8 @@ export function createInvitationRoutes(options: {
     return context.json({
       available: true,
       signUp: options.signUp,
+      byAccount: invitee !== undefined,
+      accountOnly: options.accountOnly,
       ssoRequired: options.ssoRequired(),
       invitations: await invitations.listOpen(),
     });
@@ -89,9 +97,36 @@ export function createInvitationRoutes(options: {
       );
     const body = (await context.req.json().catch(() => null)) as {
       email?: unknown;
+      accountId?: unknown;
     } | null;
+    if (invitee && typeof body?.accountId === "string") {
+      const found = await invitee(body.accountId);
+      if (!found.ok)
+        return context.json({ error: found.message }, found.status);
+      const made = await invitations.create({
+        email: accountEmail(found.accountId),
+        name: found.name,
+        role: "user",
+        invitedBy: context.var.actor.id,
+      });
+      if (!made.ok) return context.json({ error: REFUSALS[made.reason] }, 409);
+      await record(context, "person.invited", made.invitation);
+      return context.json(
+        {
+          invitation: made.invitation,
+          // No code in it: who may use the invitation is settled by the account, not by holding a link.
+          link: new URL("/sign", options.appUrl).toString(),
+        },
+        201,
+      );
+    }
+    if (options.accountOnly)
+      return context.json(
+        { error: "这里只能用熊宝账号登录，请填对方的熊宝账号编号。" },
+        400,
+      );
     const email = typeof body?.email === "string" ? body.email.trim() : "";
-    if (email.length > 254 || !EMAIL.test(email))
+    if (email.length > 254 || !EMAIL.test(email) || isAccountEmail(email))
       return context.json({ error: "请输入对方的邮箱地址。" }, 400);
     if (!emailDomainAllowed(email, options.allowedEmailDomains))
       return context.json(

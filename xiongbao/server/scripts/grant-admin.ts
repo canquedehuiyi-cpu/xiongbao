@@ -15,12 +15,20 @@
  * The link is good for a day and one account, and whoever holds it becomes an administrator, so it goes to
  * that person and nowhere else. Run the script again for a new one; the old one stops working.
  *
+ * Where people sign in with a 熊宝 account, its number does as well as an address, and is the only thing
+ * that does where nothing else may sign in (`XIONGBAO_ACCOUNT_ONLY`):
+ *
+ *   bun scripts/grant-admin.ts 0b0f1c1e-7f0a-4a43-9b57-8d8a4a3f6c11
+ *
+ * Somebody the number already signs in is promoted. Otherwise that account, and no other, comes in as an
+ * administrator within the day; the sign-in page shows people their own number when they try.
+ *
  * Needs DATABASE_URL (the application role) and ROLE_WRITER_DATABASE_URL (the only role allowed to
  * write identity roles), exactly as the server does; for a link, the address the app is served at too
  * (XIONGBAO_PUBLIC_URL or BETTER_AUTH_URL, which a deployment has set already). Writes an audit row saying who was promoted and
  * that the deployment, not a person in the product, did it.
  */
-import { eq, sql } from "drizzle-orm";
+import { eq, or, sql } from "drizzle-orm";
 import {
   createAuditStore,
   recordAuditEvent,
@@ -34,22 +42,26 @@ import {
 } from "../src/auth/invitations";
 import {
   initializeRoleWriter,
+  isConfiguredAdmin,
   setRole,
   stopRoleWriter,
 } from "../src/auth/roles";
 import { appUrlFrom } from "../src/config";
 import { createDatabase } from "../src/db/client";
-import { users } from "../src/db/schema";
+import { users, xiongbaoAccountLinks } from "../src/db/schema";
 import { runAsTenant } from "../src/tenant/context";
+import { ACCOUNT_ID } from "../src/xiongbao-account/client";
+import { accountEmail } from "../src/xiongbao-account/identity";
 
-const given = process.argv[2]?.trim().toLowerCase();
-if (!given?.includes("@")) {
+const given = process.argv[2]?.trim().toLowerCase() ?? "";
+const accountId = ACCOUNT_ID.test(given) ? given : undefined;
+if (!accountId && !given.includes("@")) {
   console.error(
-    "Usage: bun scripts/grant-admin.ts <the administrator's email address>",
+    "Usage: bun scripts/grant-admin.ts <the administrator's email address, or their 熊宝 account number>",
   );
   process.exit(2);
 }
-const email: string = given;
+const email = accountId ? accountEmail(accountId) : given;
 const applicationUrl = process.env.DATABASE_URL;
 const writerUrl = process.env.ROLE_WRITER_DATABASE_URL;
 if (!applicationUrl || !writerUrl) {
@@ -74,7 +86,13 @@ async function grantAdmin(): Promise<number> {
   const [user] = await application
     .select({ id: users.id, email: users.email })
     .from(users)
-    .where(eq(sql`lower(${users.email})`, email))
+    .leftJoin(xiongbaoAccountLinks, eq(xiongbaoAccountLinks.userId, users.id))
+    .where(
+      or(
+        eq(sql`lower(${users.email})`, email),
+        accountId ? eq(xiongbaoAccountLinks.accountId, accountId) : undefined,
+      ),
+    )
     .limit(1);
   if (!user) return inviteAdmin();
   await initializeRoleWriter(application, writer);
@@ -103,6 +121,25 @@ async function inviteAdmin(): Promise<number> {
   if (!appUrl) {
     console.error(
       `No account has the address ${email}, and the link to register with needs the address the app is served at. Set XIONGBAO_PUBLIC_URL or BETTER_AUTH_URL.`,
+    );
+    return 2;
+  }
+  if (accountId && !process.env.XIONGBAO_ACCOUNT_URL?.trim()) {
+    console.error(
+      "Nobody signs in with a 熊宝 account here (XIONGBAO_ACCOUNT_URL is not set). Give an email address instead.",
+    );
+    return 2;
+  }
+  const accountOnly = ["true", "1"].includes(
+    process.env.XIONGBAO_ACCOUNT_ONLY?.trim().toLowerCase() ?? "",
+  );
+  const named = isConfiguredAdmin(
+    email,
+    (process.env.INITIAL_ADMIN_EMAILS ?? "").split(","),
+  );
+  if (accountOnly && !accountId && !named) {
+    console.error(
+      `Only 熊宝 accounts may sign in here (XIONGBAO_ACCOUNT_ONLY), so ${email} could not register with a link. Run this with their 熊宝 account number, or add the address to INITIAL_ADMIN_EMAILS first.`,
     );
     return 2;
   }
@@ -138,7 +175,9 @@ async function inviteAdmin(): Promise<number> {
       type: "admin-invited",
       email,
       expiresAt: made.invitation.expiresAt,
-      link: invitationLink(appUrl, made.invitation, made.code),
+      link: accountId
+        ? new URL("/sign", appUrl).toString()
+        : invitationLink(appUrl, made.invitation, made.code),
     }),
   );
   return 0;

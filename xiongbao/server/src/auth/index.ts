@@ -57,11 +57,8 @@ import {
   setRole,
 } from "./roles";
 import { recordProvisioned, scimOptions } from "./scim";
-import {
-  createSignUpGate,
-  SIGN_UP_CLOSED_MESSAGE,
-  type SignUpArrival,
-} from "./sign-up-gate";
+import { SIGN_UP_CLOSED_CODE, SIGN_UP_CLOSED_MESSAGE } from "./sign-up-closed";
+import { createSignUpGate, type SignUpArrival } from "./sign-up-gate";
 
 /** Answered when a provider sign-in would join an unverified password account with the same address. */
 export const LINK_REFUSAL_MESSAGE =
@@ -73,6 +70,8 @@ export const LINK_REFUSAL_MESSAGE =
  * the phone. Such a build is installed on somebody's phone and cannot be changed from here, so its
  * sign-in return stays accepted for good rather than until a release (shared/legacy-names.ts).
  */
+/** How long one uninvited 熊宝 account stays quiet in the audit after a row about it. */
+const REFUSAL_AGAIN_MS = 3_600_000;
 const NATIVE_APP_ORIGINS = ["xiongbao://", LEGACY_NATIVE_APP_SCHEME];
 
 export const SSO_REQUIRED_MESSAGE =
@@ -454,9 +453,24 @@ export function createAuth(
    */
   const arrivingOn = new WeakMap<object, InvitationGrant>();
 
+  /**
+   * When a 熊宝 account nobody invited was last recorded as refused. The phone service asks again on every
+   * call it makes for that account, and one row an hour says as much as a hundred would.
+   */
+  const refusedAccounts = new Map<string, number>();
+  const refusedLately = ({ method, email }: SignUpArrival): boolean => {
+    if (method !== ACCOUNT_METHOD || !email) return false;
+    const last = refusedAccounts.get(email) ?? 0;
+    if (Date.now() - last < REFUSAL_AGAIN_MS) return true;
+    if (refusedAccounts.size >= 10_000) refusedAccounts.clear();
+    refusedAccounts.set(email, Date.now());
+    return false;
+  };
+
   /** The one refusal for a sign-up nobody let in, said the same whether or not the address has an account. */
-  const recordSignUpRefusal = (arrival: SignUpArrival) =>
-    record(auditStore, {
+  const recordSignUpRefusal = async (arrival: SignUpArrival) => {
+    if (refusedLately(arrival)) return;
+    await record(auditStore, {
       eventType: "session.refused",
       targetType: "person",
       payload: {
@@ -471,6 +485,7 @@ export function createAuth(
           "public sign-up is closed, and this address was not invited or arrived without its invitation",
       },
     });
+  };
 
   return betterAuth({
     hooks: {
@@ -485,7 +500,7 @@ export function createAuth(
         if (!(await signUpGate.admit(arrival)).allowed) {
           await recordSignUpRefusal(arrival);
           throw new APIError("FORBIDDEN", {
-            code: "signup_closed",
+            code: SIGN_UP_CLOSED_CODE,
             message: SIGN_UP_CLOSED_MESSAGE,
           });
         }
@@ -535,7 +550,7 @@ export function createAuth(
           if (!admitted.allowed) {
             await recordSignUpRefusal(arrival);
             return {
-              error: "signup_closed",
+              error: SIGN_UP_CLOSED_CODE,
               errorDescription: SIGN_UP_CLOSED_MESSAGE,
             };
           }

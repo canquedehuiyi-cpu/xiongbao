@@ -1,6 +1,7 @@
 import type { MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import { type AppVariables, requireAdmin } from "../auth/guards";
+import { consentDue } from "../legal/gate";
 import { CATALOGUE } from "../plugins/catalogue";
 import type { PluginStore } from "../plugins/store";
 import type { TranslationStore } from "./store";
@@ -42,7 +43,12 @@ export function createTranslationRoutes(
     for (const skill of skills) {
       texts.push(skill.title, skill.summary, skill.instructions);
     }
-    return context.json({ zh: await translations.chineseFor(texts) });
+    return context.json({
+      // Nothing new is sent to the model for somebody who has yet to agree to the terms.
+      zh: await translations.chineseFor(texts, {
+        queueMissing: !(await consentDue(actor.id)),
+      }),
+    });
   });
 
   /**

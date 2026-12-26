@@ -443,6 +443,7 @@ import {
 } from "./learning/retrospect";
 import { createLegalConsent } from "./legal/consent";
 import {
+  CONSENT_DUE_MESSAGE,
   configureConsentGate,
   consentDue,
   LegalConsentRequiredError,
@@ -820,6 +821,7 @@ import { readAuditEvent, readWhatIfVocabulary } from "./what-if";
 import { leaveHeld, repeatAfterEach, repeatWithWorkers } from "./work/loop";
 import { createWorkQueue, startWorkOfferedListener } from "./work/queue";
 import { createAccountClient } from "./xiongbao-account/client";
+import { createInviteeLookup } from "./xiongbao-account/invitee";
 import { forgetAccountOnly, settleAccountOnly } from "./xiongbao-account/only";
 import {
   createPausedWork,
@@ -5247,6 +5249,9 @@ await startupLifecycle.run(async (startup) => {
         throw new Error(
           "The delivery owner no longer has access to this conversation.",
         );
+      // Before the message is written down as part of the conversation: it has to be sent again.
+      if (await consentDue(input.ownerUserId))
+        throw new DeliveryRefusedError(CONSENT_DUE_MESSAGE);
       const actor = await actorFor(input.ownerUserId);
       await channelStore.recordActivity(
         actor,
@@ -5368,11 +5373,14 @@ await startupLifecycle.run(async (startup) => {
     config.xiongbaoAccount && betterAuth
       ? createAccountSessions(betterAuth)
       : undefined;
+  const accountClient = config.xiongbaoAccount
+    ? createAccountClient(config.xiongbaoAccount)
+    : undefined;
   const accountService =
-    config.xiongbaoAccount && accountSessions
+    config.xiongbaoAccount && accountClient && accountSessions
       ? createAccountService({
           database,
-          client: createAccountClient(config.xiongbaoAccount),
+          client: accountClient,
           createUser: accountSessions.createUser,
           auditStore: bootAuditStore,
           ...(config.xiongbaoAccount.plans
@@ -7413,7 +7421,22 @@ await startupLifecycle.run(async (startup) => {
       ...(betterAuth
         ? {
             invitations: createInvitationStore(database),
-            closure: createClosureStore(database, peopleStore, verifyPassword),
+            ...(accountClient
+              ? {
+                  invitee: createInviteeLookup({
+                    database,
+                    client: accountClient,
+                  }),
+                }
+              : {}),
+            closure: createClosureStore(
+              database,
+              peopleStore,
+              verifyPassword,
+              config.xiongbaoAccount?.only
+                ? { except: config.auth?.initialAdminEmails ?? [] }
+                : undefined,
+            ),
           }
         : {}),
     },
@@ -7862,6 +7885,8 @@ await startupLifecycle.run(async (startup) => {
   );
 
   // 熊宝账号登录：没有会话，凭 AIGC 给的一次性票据进来。
+  const publicAppUrl =
+    config.appUrl ?? config.publicUrl ?? "http://localhost:3010";
   if (config.xiongbaoAccount && accountService && accountSessions)
     app.route(
       ACCOUNT_ROUTE,
@@ -7869,7 +7894,7 @@ await startupLifecycle.run(async (startup) => {
         service: accountService,
         openSession: accountSessions.openSession,
         loginUrl: config.xiongbaoAccount.loginUrl,
-        appUrl: config.appUrl ?? config.publicUrl ?? "http://localhost:3010",
+        appUrl: publicAppUrl,
       }),
     );
   // 熊宝手机服务端的 MCP 入口：没有会话，凭部署的服务密钥，替请求头里写明的熊宝账号来。
@@ -7882,6 +7907,15 @@ await startupLifecycle.run(async (startup) => {
         accounts: accountService,
         store: phoneTaskStore,
         runner: phoneTaskRunner,
+        ...(legalConsent
+          ? {
+              legal: {
+                ...legalConsent,
+                termsUrl: new URL("/legal/terms", publicAppUrl).toString(),
+                privacyUrl: new URL("/legal/privacy", publicAppUrl).toString(),
+              },
+            }
+          : {}),
       }),
     );
   // 熊宝账号断开时停下的任务，本人用原来的登录看过再恢复。

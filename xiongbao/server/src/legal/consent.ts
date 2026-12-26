@@ -19,7 +19,7 @@ export type LegalConsent = {
   refusalOf(version: unknown): string | undefined;
   /** Whether this person still has to agree to the version in force. */
   due(userId: string): Promise<boolean>;
-  accept(userId: string): Promise<void>;
+  accept(userId: string, via?: "web" | "phone"): Promise<void>;
 };
 
 export const CONSENT_REQUIRED_MESSAGE =
@@ -56,7 +56,7 @@ export function createLegalConsent(
       );
       return row === undefined;
     },
-    async accept(userId) {
+    async accept(userId, via = "web") {
       await runAsTenant(userId, () =>
         database
           .insert(legalAcceptances)
@@ -64,6 +64,7 @@ export function createLegalConsent(
             tenantId: userId,
             version: published.version,
             contentDigest: published.contentDigest,
+            acceptedVia: via,
           })
           .onConflictDoNothing(),
       );
