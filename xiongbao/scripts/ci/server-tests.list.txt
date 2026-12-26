@@ -265,6 +265,7 @@ tests/chat-turn-notice.integration.test.ts
 tests/check-in-offer.test.ts
 tests/codex-parity-prompt.test.ts
 tests/coding-tools.test.ts
+tests/combo-half-answer.integration.test.ts
 tests/combo-seams.integration.test.ts
 tests/command-timeout.test.ts
 tests/comments-say-the-reason.test.ts
@@ -895,6 +896,7 @@ tests/staffing-store.integration.test.ts
 tests/stall-guard.test.ts
 tests/starter-tour-routes.test.ts
 tests/step-hints.test.ts
+tests/stopped-turns.integration.test.ts
 tests/stream-keep-alive.test.ts
 tests/stream-sign-out.test.ts
 tests/subagent-budget.test.ts
@@ -1002,7 +1004,11 @@ tests/voice-session-routes.test.ts
 tests/voice-session-store.integration.test.ts
 tests/voice-sessions.test.ts
 tests/voice-summary-model.test.ts
+tests/void-after-action-more.integration.test.ts
 tests/void-after-action.integration.test.ts
+tests/void-external-queued.integration.test.ts
+tests/void-goal-after-action.integration.test.ts
+tests/void-midway-after-action.integration.test.ts
 tests/void-unattended.integration.test.ts
 tests/void-waiting.integration.test.ts
 tests/void-while-out.integration.test.ts
@@ -1053,7 +1059,9 @@ tests/work-queue.integration.test.ts
 tests/workbuddy-judge-workflow.test.ts
 tests/workspace-files-written.test.ts
 tests/wrap-up-wiring.test.ts
+tests/xiongbao-account-cut-consent.integration.test.ts
 tests/xiongbao-account-cut-turns.integration.test.ts
+tests/xiongbao-account-cut-waits.integration.test.ts
 tests/xiongbao-account-link.integration.test.ts
 tests/xiongbao-package-skill-copy.test.ts
 tests/xiongbao-package.test.ts

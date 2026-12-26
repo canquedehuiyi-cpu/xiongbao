@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
+import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
+import {
+  HeadlessToolSuspension,
+  type HeadlessWaiting,
+} from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { headlessTurnRefusal } from "../admin/controls";
 import type { AgentActor } from "../agents/profile-types";
 import { PERSON_INITIATOR } from "../audit";
-import { firingOfInitiator } from "../automations/firing-initiator";
+import { firingOfInitiator } from "../automations/initiator";
 import type { GroupConversations } from "../channels/group";
 import type { ChannelStore } from "../channels/routes";
 import type { Database } from "../db/client";
@@ -455,9 +459,15 @@ export function createApprovalResumeTick(deps: {
                * says what it waits on, and the new request carries it on when it is answered.
                */
               let waitingOn:
-                | { message: string; approvalId?: string }
+                | {
+                    message: string;
+                    waiting: HeadlessWaiting;
+                    approvalId?: string;
+                  }
                 | undefined;
-              let outcome: { replyText: string };
+              let outcome: Awaited<
+                ReturnType<GroupConversations["continueWaiting"]>
+              >;
               // A failure once the turn started is not retried (see `continue`); before it, it is.
               let failedAfterStart: unknown;
               /**
@@ -515,6 +525,7 @@ export function createApprovalResumeTick(deps: {
                 } else {
                   waitingOn = {
                     message: error.message,
+                    waiting: error.waiting,
                     ...(typeof error.waiting.approvalId === "string"
                       ? { approvalId: error.waiting.approvalId }
                       : {}),
@@ -524,19 +535,23 @@ export function createApprovalResumeTick(deps: {
               }
               // Stopped as its person's account was disabled, it did not fail: it is void.
               if (
-                failedAfterStart !== undefined &&
+                (failedAfterStart !== undefined || outcome.stopped) &&
                 (await accessLost(database, input.ownerUserId))
               ) {
                 await endVoid(
                   request.action,
                   actionBecame({ ...request, result }),
                 );
-                throw failedAfterStart;
+                if (failedAfterStart !== undefined) throw failedAfterStart;
+                return;
               }
               const failure =
                 failedAfterStart === undefined
                   ? undefined
                   : messageOf(failedAfterStart);
+              // For what waited on the turn: stopped half-way by its person, it did not finish either.
+              const undone =
+                failure ?? (outcome.stopped ? RUN_ENDED_EARLY : undefined);
               /*
                * ONE STEP FAILING NEVER STOPS THE NEXT. Once the turn started, the decision is not run
                * again (see `continue`), so a routine run, a firing or a crew step left waiting here is
@@ -587,20 +602,21 @@ export function createApprovalResumeTick(deps: {
               };
               if (outcome.replyText) {
                 const replyText = outcome.replyText;
+                const shown = replyShown(outcome);
                 await tell("reply", async () => {
                   await deps.transcriptHolds?.({
                     ownerUserId: input.ownerUserId,
                     threadId: snapshot.threadId,
                     replyText,
                   });
-                  await line(replyText, messageId)();
+                  await line(shown, messageId)();
                 });
                 // A decision made in Slack, SMS or the phone gets its result back there too.
                 await tell("notify", async () => {
                   if (source)
                     await deps.notify(scope(source.channelId), {
                       id: messageId,
-                      text: replyText,
+                      text: shown,
                       kind: "reply",
                     });
                 });
@@ -646,14 +662,20 @@ export function createApprovalResumeTick(deps: {
                     });
                 });
               }
-              // A routine run waiting on this decision now waits on the request its turn opened.
+              // A routine run waiting on this decision now waits on what its turn stopped for: another
+              // request, or its person at the computer, whose answer looks the run up by that wait.
               if (waitingOn) {
-                if (waitingOn.approvalId)
+                const { approvalId: next, waiting, message } = waitingOn;
+                if (next || waiting.waitId || waiting.signInRequestId)
                   await database
                     .update(routineRuns)
-                    .set({
-                      waiting: sql`jsonb_set(${routineRuns.waiting}, '{approvalId}', to_jsonb(${waitingOn.approvalId}::text))`,
-                    })
+                    .set(
+                      next
+                        ? {
+                            waiting: sql`jsonb_set(${routineRuns.waiting}, '{approvalId}', to_jsonb(${next}::text))`,
+                          }
+                        : { waiting, error: message },
+                    )
                     .where(
                       and(
                         eq(routineRuns.status, "waiting"),
@@ -676,9 +698,9 @@ export function createApprovalResumeTick(deps: {
               await tell("crew", () =>
                 answerCrew(
                   approvalId,
-                  failure === undefined
+                  undone === undefined
                     ? { output: outcome.replyText }
-                    : { error: failure },
+                    : { error: undone },
                 ),
               );
               // The routine run waiting on this decision ends as the turn did: succeeded, or failed.
@@ -686,9 +708,9 @@ export function createApprovalResumeTick(deps: {
                 await database
                   .update(routineRuns)
                   .set({
-                    status: failure === undefined ? "succeeded" : "failed",
+                    status: undone === undefined ? "succeeded" : "failed",
                     finishedAt: new Date(),
-                    error: failure ?? null,
+                    error: undone ?? null,
                     waiting: null,
                   })
                   .where(
@@ -711,7 +733,7 @@ export function createApprovalResumeTick(deps: {
                 await tell("firing", () =>
                   automations.settleWaitingFiring(
                     waitingFiring,
-                    ...(failure === undefined ? [] : [failure]),
+                    ...(undone === undefined ? [] : [undone]),
                   ),
                 );
               // Thrown on to `continue`, which logs it and finishes the request: not retried.

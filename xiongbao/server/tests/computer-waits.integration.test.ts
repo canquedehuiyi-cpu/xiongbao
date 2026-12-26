@@ -401,6 +401,28 @@ describe("computer_request_help waits for the person", () => {
     expect(await w.rows()).toHaveLength(0);
   });
 
+  test("Stop as the wait is being recorded leaves nothing behind that would carry the turn on", async () => {
+    const w = await world("help-stop-late", { maxMs: 40, pollMs: 10 });
+    const stop = new AbortController();
+    const open = w.store.open.bind(w.store);
+    w.store.open = async (input) => {
+      const row = await open(input);
+      stop.abort();
+      return row;
+    };
+    const result = (await w.call(
+      "computer_request_help",
+      { reason: "Sign in" },
+      "h9",
+      stop.signal,
+    )) as Record<string, unknown>;
+    expect(result.stopped).toBe(true);
+    expect((await w.rows()).map(({ status }) => status)).toEqual(["done"]);
+    w.computer.handBack("req-h9");
+    await Promise.all(await w.sweep.tick());
+    expect(w.resumed).toHaveLength(0);
+  });
+
   test("a person who holds the wheel still has the Bot's own actions refused: the tool stops the turn, it does not act", async () => {
     const w = await world("help-held", { maxMs: 100, pollMs: 10 });
     w.computer.take("req-none");
@@ -640,6 +662,25 @@ describe("computer_request_sign_in waits for the person", () => {
     )) as Record<string, unknown>;
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(result.stopped).toBe(true);
+  });
+
+  test("Stop during the last look does not hang the turn on the request", async () => {
+    const w = await world("signin-stop-late", { maxMs: 0, pollMs: 10 });
+    const stop = new AbortController();
+    const request = w.signInStore.request.bind(w.signInStore);
+    w.signInStore.request = async (owner, id) => {
+      stop.abort();
+      return request(owner, id);
+    };
+    const result = (await w.call(
+      "computer_request_sign_in",
+      args,
+      "g6",
+      stop.signal,
+    )) as Record<string, unknown>;
+    expect(result.stopped).toBe(true);
+    const [open] = await w.signInStore.pendingRequests(w.tenant);
+    expect(open?.continuation ?? null).toBeNull();
   });
 });
 

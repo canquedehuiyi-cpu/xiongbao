@@ -257,6 +257,15 @@ export async function guardBotTurn(input: {
     : controller.signal;
 }
 
+/**
+ * In the frame it was started in: one that lands from the watcher's, or from another person's, is not
+ * theirs to stop, and the turn is then filed as broken off, whatever it had already asked.
+ */
+const stopTurn = (turn: RunningTurn, why?: string) =>
+  runAsTenant(turn.tenant, () =>
+    turn.controller.abort(new BotPausedError(why, true)),
+  );
+
 /** Stop every turn this replica is running for this person and Bot. Returns how many. */
 function stopRunningTurns(key: string): number {
   const turns = state.running.get(key);
@@ -264,7 +273,7 @@ function stopRunningTurns(key: string): number {
   let stopped = 0;
   for (const turn of turns) {
     if (Date.now() - turn.startedAt <= TURN_RETENTION_MS) stopped += 1;
-    turn.controller.abort(new BotPausedError(undefined, true));
+    stopTurn(turn);
   }
   state.running.delete(key);
   state.unreadable.delete(key);
@@ -319,7 +328,7 @@ async function checkRunningTurns() {
       );
       if (why === undefined) unread = true;
       else if (why) {
-        turn.controller.abort(new BotPausedError(why, true));
+        stopTurn(turn, why);
         turns.delete(turn);
       }
     }

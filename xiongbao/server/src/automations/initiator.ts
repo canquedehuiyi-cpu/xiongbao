@@ -1,4 +1,8 @@
-import type { AuditInitiator } from "../audit";
+/**
+ * The initiator an automation firing's turn carries. In a module of its own, importing nothing but a
+ * type, so what settles approvals and waits can ask it without depending on the executor.
+ */
+import type { AuditInitiator } from "@xiongbao/toolkit/initiator";
 
 const FIRING_INITIATOR_PREFIX = "automation-firing:";
 

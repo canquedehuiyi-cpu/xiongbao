@@ -1,0 +1,157 @@
+/**
+ * 没说完就被停下的轮次。
+ *
+ * 停下的一轮多半照常收尾（`RUN_FINISHED`，不带错误；带着工具的员工带一句「没说完」），从流里判断不了：定时任务、长期目标、转交会把说了一半的话当成答案
+ * 交回去，看板会当成做完了等人查收。停的人又不止一个：本人点停止、管理员停用、熊宝账号断开、到时、员工被暂停，谁先停到
+ * 不一定。所以由对话运行器在它停下的那一刻记，收尾的各处来问这里，不靠事后去猜。
+ */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { type AbstractAgent, type BaseEvent, EventType } from "@ag-ui/client";
+import { runStopReasonOf } from "@xiongbao/shared/run-stop";
+import { isHeadlessWaitingEvent } from "@xiongbao/toolkit/headless-tools";
+import { isBotPaused } from "../agents/lifecycle";
+import { ownDeliveryAccepted, ownQuestionPut } from "../tasks/delivery-stream";
+import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
+
+const waits = (event: BaseEvent): boolean =>
+  event.type === EventType.CUSTOM &&
+  isHeadlessWaitingEvent((event as { name?: unknown }).name);
+const ends = (event: BaseEvent): boolean =>
+  event.type === EventType.RUN_FINISHED ||
+  event.type === EventType.RUN_ERROR ||
+  waits(event);
+
+/** 这一轮停下来等本人：等他批准，或者把问题交给了他。 */
+export const leftWaiting = (events: readonly BaseEvent[]): boolean =>
+  ownQuestionPut(events) || events.some(waits);
+
+/** 停它是因为它的人不能再用了（停用、断开），不是有人叫它停。 */
+const accessLost = new AsyncLocalStorage<true>();
+export const stoppingForLostAccess = <T>(stop: () => T): T =>
+  accessLost.run(true, stop);
+
+/** 正在跑的一轮。 */
+type Running = {
+  events: readonly BaseEvent[];
+  /** 员工已经说完了，收尾还压着没发（{@link saidItsLast}）：说完时有几个事件。 */
+  said?: number;
+  /** 没说完就被停下了；`accessLost`：因为它的人不能再用了。 */
+  stopped?: { accessLost: boolean };
+};
+const running = new Map<string, Running>();
+
+/** 这一轮已经到头了：说完了、收了尾，或者停下来等人，之后没有再开始。再停它，什么也没打断。 */
+function reachedEnd({ events, said = -1 }: Running): boolean {
+  const started = events.findLastIndex(
+    (event) => event.type === EventType.RUN_STARTED,
+  );
+  return events.findLastIndex(ends) > started || said > started;
+}
+
+/**
+ * 员工说完了，只是收尾还压着：在列这一轮留下的文件（`computer/turn-artifacts.ts`），或者在交活（外部员工，
+ * `agents/acp/agent.ts`）。运行器还没看到收尾，这时再停它，什么也没打断。
+ */
+export function saidItsLast(runId: string): void {
+  const run = running.get(runId);
+  if (run) run.said = run.events.length;
+}
+
+/** 不是从这边停的，它自己那头没说完就停了：外部员工在电脑上被取消，或者电脑关了机。 */
+export function stoppedOnItsOwn(runId: string): void {
+  const run = running.get(runId);
+  if (run && !reachedEnd(run)) run.stopped ??= { accessLost: false };
+}
+
+/** 流里的这句错误只是这一轮被停下时带出来的（带着工具的员工停下时，流这样收尾），不是它真出了错。 */
+export const onlyStopped = (runId: string, error: string): boolean =>
+  running.get(runId)?.stopped !== undefined &&
+  runStopReasonOf(error)?.reason === "ended_early";
+
+/** 一轮怎么收的尾：没说完就被停下的，记着为什么停；没被打断的是 `whole`。`asked`：停下以前已经问了本人，等着他答。 */
+type Ending = "whole" | { accessLost: boolean; asked: boolean };
+/** 收尾以后马上就有人来问，留一小时足够。先记的先到期。 */
+const KEPT_MS = 60 * 60_000;
+const endings = new Map<string, { ending: Ending; until: number }>();
+
+function noteEnding(runId: string, ending: Ending): void {
+  const now = Date.now();
+  for (const [id, { until }] of endings) {
+    if (until > now) break;
+    endings.delete(id);
+  }
+  // 换到最后去，先记的才先到期。
+  endings.delete(runId);
+  endings.set(runId, { ending, until: now + KEPT_MS });
+}
+
+/** 看板要当成没做完的：没说完就停下的，除非它已经把问题交给了本人，卡接着等他答。 */
+const leftShort = (ending: Ending): boolean =>
+  ending !== "whole" && !ending.asked;
+
+/**
+ * 看着这一轮有没有被停下。从这边停它，每一种停法最后都落在 `agent.abortRun` 上，在它动手以前看一眼：还没到头的，就是没说完。
+ *
+ * `short` 在这一轮收尾时调用，记下它怎么收的尾，答看板要不要当成没做完。交付已经被接受的不算没说完，活已经交了，停掉的
+ * 只是后面的话。`release`：这一轮过去了。
+ */
+export function watchForStop(
+  agent: AbstractAgent,
+  runId: string,
+  events: readonly BaseEvent[],
+): { short: () => boolean; release: () => void } {
+  const run: Running = { events };
+  running.set(runId, run);
+  const abort = agent.abortRun;
+  agent.abortRun = () => {
+    const before = run.stopped;
+    // 先记再停：有的员工在 `abortRun` 里就把尾收完了。
+    if (before || !reachedEnd(run))
+      run.stopped = {
+        accessLost: before?.accessLost || accessLost.getStore() === true,
+      };
+    try {
+      abort.call(agent);
+    } catch (error) {
+      // 没停成，这一轮接着跑。
+      run.stopped = before;
+      throw error;
+    }
+  };
+  return {
+    short: () => {
+      const ending: Ending =
+        run.stopped && !ownDeliveryAccepted(events)
+          ? { ...run.stopped, asked: ownQuestionPut(events) }
+          : "whole";
+      noteEnding(runId, ending);
+      return leftShort(ending);
+    },
+    release: () => {
+      if (running.get(runId) === run) running.delete(runId);
+    },
+  };
+}
+
+/**
+ * 没人看着的一轮收了尾，问它说完了没有。因为它的人不能再用了、没说完就停下的，抛出来，不把说了一半的话当成答案：
+ * 整个人停用的，和生命周期检查（`agents/lifecycle.ts`）先停到它时说的一样；只断开熊宝账号的，说是断开了。
+ *
+ * 本人自己点了停止的不抛，答 `false`：抛出来，排队的活会过一会儿自己又开始做一遍。由叫它起来的那一处记成没做完，
+ * 不把说了一半的话当成答复。别的副本传过来的停止可能没带原因，所以再问一次这个人此刻还能不能用。
+ */
+export async function saidAll(run: {
+  runId: string;
+  ownerUserId: string;
+  agentId: string;
+}): Promise<boolean> {
+  // 不是这个进程的对话运行器跑的，这里没有。
+  const ending = endings.get(run.runId)?.ending;
+  // 停下以前已经把问题交给了本人：这一轮要说的说完了，剩下的等他答了再做。
+  if (ending === "whole" || ending?.asked) return true;
+  if (await endedAtCut(run.ownerUserId, run.runId)) throw new AccountCutError();
+  if (!ending) return true;
+  if (ending.accessLost || (await isBotPaused(run.ownerUserId, run.agentId)))
+    throw new Error("The headless turn was cancelled.");
+  return false;
+}

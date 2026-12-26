@@ -215,12 +215,12 @@ describe("what a run produced, read from its stream", () => {
         workspaceFiles: ["reports/对比.xlsx"],
       }),
     ).toBe(true);
-    expect(
-      isDeliverableRef({ kind: "deliverable", workspaceFiles: "x" }),
-    ).toBe(false);
-    expect(
-      isDeliverableRef({ kind: "deliverable", workspaceFiles: [1] }),
-    ).toBe(false);
+    expect(isDeliverableRef({ kind: "deliverable", workspaceFiles: "x" })).toBe(
+      false,
+    );
+    expect(isDeliverableRef({ kind: "deliverable", workspaceFiles: [1] })).toBe(
+      false,
+    );
   });
 });
 
@@ -451,7 +451,19 @@ describe("an unattended firing's card", () => {
     expect(card.deliverableRef).toBeUndefined();
   });
 
-  test("a responsibility run files what it drew with its card", async () => {
+  test("a routine firing its person stopped half-way closes its card as failed", async () => {
+    const finished = await fireRoutine(async () => ({
+      replyText: "先看了",
+      stopped: true,
+    }));
+    expect(finished).toEqual([
+      expect.objectContaining({ runRef: "routine_run_1", failed: true }),
+    ]);
+  });
+
+  const fireGoal = async (
+    runTurn: Parameters<typeof createResponsibilityEngine>[0]["runTurn"],
+  ) => {
     const finished: Finished[] = [];
     const context: ResponsibilityRunContext = {
       runId: "run-1",
@@ -507,12 +519,23 @@ describe("an unattended firing's card", () => {
         },
       },
       board: recordingBoard(finished),
-      runTurn: async () => ({
-        replyText: "季度图已画好。",
-        components: [{ name: "showLineChart", args: { title: "季度" } }],
-      }),
+      runTurn,
     });
     await engine.dispatch({ owner: "replica-1" });
+    return finished;
+  };
+
+  test("a goal's run its person stopped half-way closes its card as failed", async () => {
+    expect(
+      await fireGoal(async () => ({ replyText: "先看了", stopped: true })),
+    ).toEqual([{ tenantId: "person-1", runRef: "run-1", failed: true }]);
+  });
+
+  test("a responsibility run files what it drew with its card", async () => {
+    const finished = await fireGoal(async () => ({
+      replyText: "季度图已画好。",
+      components: [{ name: "showLineChart", args: { title: "季度" } }],
+    }));
     expect(finished).toEqual([
       {
         tenantId: "person-1",

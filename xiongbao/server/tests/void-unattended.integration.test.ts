@@ -570,6 +570,7 @@ describe("从巡检结果开的任务", () => {
     scopeFor,
     runTask: async (scope) => {
       await turn(scope);
+      return {};
     },
     retryMs: 0,
   });

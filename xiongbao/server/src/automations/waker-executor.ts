@@ -18,6 +18,7 @@
  * THE TENANT comes from the claimed automation row (D12: tenant = owner), never from a default.
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { WakerFlowPlan } from "../../../shared/wakerflows";
 import {
   isBotPaused as defaultIsBotPaused,
@@ -39,10 +40,7 @@ import {
   WORK_CUT_REASON,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
-import {
-  automationFiringInitiator,
-  firingOfInitiator,
-} from "./firing-initiator";
+import { automationFiringInitiator, firingOfInitiator } from "./initiator";
 import type { AutomationFiring, AutomationStore } from "./store";
 import type { AutomationEvent } from "./sweep";
 import { AutomationRefusedError, type AutomationTargetExecutor } from "./types";
@@ -513,7 +511,7 @@ export function createWakerAutomationExecutor(
     // as the routine runner keeps it.
     let produced: Pick<
       Awaited<ReturnType<TurnRunner>>,
-      "components" | "attachments"
+      "components" | "attachments" | "stopped"
     > = {};
     try {
       const { threadId } = channel;
@@ -538,6 +536,8 @@ export function createWakerAutomationExecutor(
       ({ replyText, ...produced } = await (signIn
         ? withWorkSignIn(ownerUserId, signIn.via, turn)
         : turn()));
+      // Stopped half-way by its person: what it had said is not this firing's result.
+      if (produced.stopped) throw new Error(RUN_ENDED_EARLY);
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) {
         await store.finishFiring(firing.id, "waiting", error.message);

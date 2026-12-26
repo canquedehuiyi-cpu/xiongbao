@@ -176,6 +176,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     "asAdminPlatform(": 4,
     'runAsTenant("platform"': 4,
   },
+  // Carrying on after an approval whose person is out: whether it was asked for in a group, by thread id
+  // alone, and ending the group's own waiting line for it, which that person can no longer see.
+  "src/approvals/resume-sweep.ts": { 'runAsTenant("platform"': 2 },
   // M3: the second is prune of everybody's check-in ledger and pings (housekeeping).
   "src/audit-retention.ts": {
     'runAsTenant("platform"': 2,

@@ -4,7 +4,7 @@
  */
 import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
 import type { ApprovalRecord } from "../approvals/types";
-import { firingOfInitiator } from "../automations/firing-initiator";
+import { firingOfInitiator } from "../automations/initiator";
 import type { Database } from "../db/client";
 import {
   automationFirings,

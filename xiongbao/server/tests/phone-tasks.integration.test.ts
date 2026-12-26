@@ -1262,6 +1262,17 @@ test("失败说得出原因", async () => {
   });
 });
 
+test("说到一半就停下的一轮，不把写了一半的内容当成结果交给手机", async () => {
+  const call = await clientFor(newAccount());
+  turn = async () => ({ replyText: "先列个提纲", stopped: true });
+  const { taskId } = await call("createTask", task());
+  await runner.idle();
+  expect(await call("getTask", { taskId })).toMatchObject({
+    status: "failed",
+    error: { code: "no_answer" },
+  });
+});
+
 test("删除和到期都清空内容和对话，同一编号不会再开工", async () => {
   const id = newAccount();
   const call = await clientFor(id);

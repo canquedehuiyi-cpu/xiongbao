@@ -1,9 +1,12 @@
 import { and, eq, sql } from "drizzle-orm";
 import { HEARTBEAT_KEY } from "../../../shared/heartbeat";
-import { FOLLOW_UP_PREFIX, HEARTBEAT_PREFIX } from "../agents/light-model";
-import { WAKE_UP_KIND } from "../agents/wake-up";
+import {
+  FOLLOW_UP_PREFIX,
+  HEARTBEAT_PREFIX,
+  WAKE_UP_KIND,
+} from "../agents/light-model";
 import type { AuditInitiator } from "../audit";
-import { firingOfInitiator } from "../automations/firing-initiator";
+import { firingOfInitiator } from "../automations/initiator";
 import type { Database } from "../db/client";
 import {
   agents,
@@ -16,6 +19,11 @@ import {
   routines,
   workItems,
 } from "../db/schema";
+import { GROUP_RUN_PREFIX } from "../pipeline/initiator";
+import type { Arranged } from "../xiongbao-account/sign-in";
+
+const own = (found: Arranged | undefined) =>
+  found?.signedInWith === "own" ? "own" : undefined;
 
 /**
  * 要这次批准的那件活（例行任务、自动任务、长期目标、流程、员工的心跳和跟进）是不是凭原来的登录安排的。是的话，批准后
@@ -26,23 +34,19 @@ export async function arrangedWithOwn(
   ownerUserId: string,
   approvalId: string,
 ): Promise<"own" | undefined> {
-  const own = (found: { signedInWith: string | null }[]) =>
-    found[0]?.signedInWith === "own" ? "own" : undefined;
   // 流程里哪一步停在这次批准上，记在流程的运行里，不在批准上。
-  const flow = own(
-    await database
-      .select({ signedInWith: groupTaskRuns.signedInWith })
-      .from(groupTaskRuns)
-      .where(
-        and(
-          eq(groupTaskRuns.tenantId, ownerUserId),
-          eq(groupTaskRuns.status, "awaiting_action"),
-          sql`exists (select 1 from jsonb_array_elements(${groupTaskRuns.steps}) as step where step->>'approvalId' = ${approvalId})`,
-        ),
-      )
-      .limit(1),
-  );
-  if (flow) return flow;
+  const [flow] = await database
+    .select({ signedInWith: groupTaskRuns.signedInWith })
+    .from(groupTaskRuns)
+    .where(
+      and(
+        eq(groupTaskRuns.tenantId, ownerUserId),
+        eq(groupTaskRuns.status, "awaiting_action"),
+        sql`exists (select 1 from jsonb_array_elements(${groupTaskRuns.steps}) as step where step->>'approvalId' = ${approvalId})`,
+      ),
+    )
+    .limit(1);
+  if (own(flow)) return "own";
   const [request] = await database
     .select({
       initiator: sql<AuditInitiator | null>`${approvalRequests.action}->'continuation'->'initiator'`,
@@ -55,10 +59,22 @@ export async function arrangedWithOwn(
       ),
     )
     .limit(1);
-  const asked = request?.initiator;
+  return own(await arrangedBy(database, ownerUserId, request?.initiator));
+}
+
+/**
+ * 叫起一轮的那件活，记着是凭哪种登录安排的；本人自己说的话、认不出的，没有。停下来的一轮把谁叫起它的记在续跑里，等的
+ * 是批准还是等他到电脑前都一样。在这个人自己的帧里调。
+ */
+export async function arrangedBy(
+  database: Pick<Database, "select">,
+  ownerUserId: string,
+  asked: AuditInitiator | null | undefined,
+): Promise<Arranged | undefined> {
+  const first = (found: Arranged[]) => found[0];
   const initiator = asked?.kind === "handoff" ? asked.origin : asked;
   if (initiator?.kind === "responsibility")
-    return own(
+    return first(
       await database
         .select({ signedInWith: responsibilities.signedInWith })
         .from(responsibilities)
@@ -74,7 +90,7 @@ export async function arrangedWithOwn(
   const { id } = initiator;
   const firing = firingOfInitiator(initiator);
   if (firing)
-    return own(
+    return first(
       await database
         .select({ signedInWith: automations.signedInWith })
         .from(automationFirings)
@@ -85,8 +101,21 @@ export async function arrangedWithOwn(
         .where(sql`${automationFirings.id}::text = ${firing}`)
         .limit(1),
     );
+  if (id.startsWith(GROUP_RUN_PREFIX))
+    return first(
+      await database
+        .select({ signedInWith: groupTaskRuns.signedInWith })
+        .from(groupTaskRuns)
+        .where(
+          and(
+            sql`${groupTaskRuns.id}::text = ${id.slice(GROUP_RUN_PREFIX.length)}`,
+            eq(groupTaskRuns.tenantId, ownerUserId),
+          ),
+        )
+        .limit(1),
+    );
   if (id.startsWith(HEARTBEAT_PREFIX))
-    return own(
+    return first(
       await database
         .select({
           signedInWith: sql<
@@ -104,7 +133,7 @@ export async function arrangedWithOwn(
         .limit(1),
     );
   if (id.startsWith(FOLLOW_UP_PREFIX))
-    return own(
+    return first(
       await database
         .select({
           signedInWith: sql<
@@ -121,7 +150,7 @@ export async function arrangedWithOwn(
         )
         .limit(1),
     );
-  return own(
+  return first(
     await database
       .select({ signedInWith: routines.signedInWith })
       .from(routines)

@@ -27,7 +27,6 @@ import {
   withQueuedSignIn,
   withWorkSignIn,
 } from "../tenant/sign-in-frame";
-import { VOIDED_REASON } from "../tenant/voided";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import { isEndpointRefusal } from "./endpoint";

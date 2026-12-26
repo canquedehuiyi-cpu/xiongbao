@@ -54,6 +54,8 @@ export type ComputerWaitStore = {
   }): Promise<ComputerWaitRecord>;
   /** Take one wait for the caller alone. False when somebody else has it or it is finished. */
   claim(id: string): Promise<boolean>;
+  /** Whether one taken is still being carried on: the cut of its person's 熊宝 account ends it at once. */
+  held(id: string): Promise<boolean>;
   /** Take the waits that are due, from every tenant, for the sweep. */
   claimDue(input: { limit: number }): Promise<ComputerWaitRecord[]>;
   /** The person has not answered yet: give it back, without counting a try. */
@@ -98,6 +100,16 @@ export function createComputerWaitStore(
           and(eq(computerWaits.id, id), eq(computerWaits.status, "waiting")),
         )
         .returning({ id: computerWaits.id });
+      return rows.length > 0;
+    },
+    async held(id) {
+      const rows = await database
+        .select({ id: computerWaits.id })
+        .from(computerWaits)
+        .where(
+          and(eq(computerWaits.id, id), eq(computerWaits.status, "resuming")),
+        )
+        .limit(1);
       return rows.length > 0;
     },
     async claimDue({ limit }) {
@@ -147,7 +159,7 @@ export function createComputerWaitStore(
           leaseUntil: null,
           status: sql`case when ${computerWaits.attempts} + 1 >= ${MAX_RESUME_ATTEMPTS} then 'done' else 'waiting' end`,
         })
-        // Not one that was closed meanwhile: it would be taken up again.
+        // Not one ended meanwhile (its person's 熊宝 account was cut): that is not opened again.
         .where(
           and(eq(computerWaits.id, id), eq(computerWaits.status, "resuming")),
         )
@@ -375,6 +387,9 @@ export function createComputerWaitSweep(deps: {
             return;
           }
           try {
+            // Reading the computer takes a while, and the wait may have been ended in the meantime: its
+            // person has been told that it does not go on.
+            if (!(await deps.store.held(wait.id))) return;
             await deps.resume(wait, JSON.stringify(reading.result));
             await deps.store.finish(wait.id);
           } catch (error) {
