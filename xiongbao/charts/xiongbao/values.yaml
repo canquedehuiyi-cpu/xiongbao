@@ -293,6 +293,10 @@ config:
     enabled: false
     # The name of the directory connection. Empty means the server's default, `directory`.
     connectionId: ""
+    # Which company sign-in the directory's people use: `okta`, `microsoft`, or the id a SAML or OIDC
+    # provider was registered under. Without it nobody the directory creates can sign in for the first
+    # time.
+    signInProvider: ""
 
   # Inbound email triggers: an SES receipt rule delivering through SNS to
   # `<publicUrl>/api/events/email/sns`. Both are needed; with either missing the route is not mounted.

@@ -5,8 +5,9 @@
  * the bearer token in `SCIM_BEARER_TOKEN`. From then on:
  *
  * - Creating a user there creates the XiongBao user, with the `user` role (or `admin` for an address
- *   in INITIAL_ADMIN_EMAILS). They still sign in through the company's SSO; SCIM never creates a
- *   password or any other way in.
+ *   in INITIAL_ADMIN_EMAILS). They still sign in through the company's SSO, which is matched to them
+ *   in `directory-sign-in.ts`; SCIM never creates a password or any other way in. Somebody who has an
+ *   account here already is taken over, when their company sign-in proves it (`directory-takeover.ts`).
  * - Group membership there becomes `users.groups` here, which is what per-group capability switches
  *   and per-group network policies read (and what `channels.allowed_groups` was always waiting for).
  * - Deactivating or deleting the user there ends their sessions (the plugin does that) and, here,
@@ -19,7 +20,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { SCIMOptions } from "@better-auth/scim";
-import { eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { enterpriseControls } from "../admin/controls";
 import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
@@ -31,10 +32,12 @@ import {
   users,
 } from "../db/schema";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
+import { SCIM_REVOKED_BY_PREFIX, STOPPED_WITH_ANOTHER } from "./deny-list";
+import { createDirectoryTakeover } from "./directory-takeover";
 import { roleForEmail } from "./roles";
 import { withdrawInvitationsOf } from "./withdraw-invitations";
 
-export const SCIM_REVOKED_BY_PREFIX = "scim:";
+export { SCIM_REVOKED_BY_PREFIX };
 
 export function scimStatus(env: Record<string, string | undefined>) {
   const configured = Boolean(env.SCIM_BEARER_TOKEN?.trim());
@@ -42,6 +45,8 @@ export function scimStatus(env: Record<string, string | undefined>) {
   return {
     configured,
     connectionId: env.SCIM_CONNECTION_ID?.trim() || "directory",
+    /** Which company sign-in the directory's people use, when there are several. */
+    signInProvider: env.SCIM_SIGN_IN_PROVIDER?.trim() || undefined,
     baseUrl: base ? `${base}/api/auth/scim/v2` : null,
     rotating: Boolean(env.SCIM_BEARER_TOKEN_NEXT?.trim()),
   };
@@ -51,6 +56,8 @@ export type ScimDeps = {
   database: Database;
   auditStore?: AuditStore;
   initialAdminEmails: readonly string[];
+  /** The company sign-ins set in the environment (`directory-takeover.ts`). */
+  signIns?: { okta?: string | undefined; microsoft?: string | undefined };
 };
 
 type Statements = Pick<Database, "select" | "insert" | "update" | "delete">;
@@ -199,6 +206,8 @@ async function carryRevocation(
 export async function reconcileDirectoryState(
   deps: ScimDeps,
   state: { userId: string; active: boolean },
+  /** Written down as who stopped them. */
+  revokedBy = `${SCIM_REVOKED_BY_PREFIX}directory`,
 ): Promise<void> {
   const change = directoryChange.getStore();
   const database = change?.database ?? deps.database;
@@ -223,9 +232,20 @@ export async function reconcileDirectoryState(
   if (!state.active) {
     const inserted = await database
       .insert(revokedAccess)
-      .values({ email: normalized, revokedBy: by })
+      .values({ email: normalized, revokedBy })
       .onConflictDoNothing()
       .returning({ email: revokedAccess.email });
+    // Out on its own account from now on, so that the other one being active again does not undo it.
+    if (revokedBy !== STOPPED_WITH_ANOTHER)
+      await database
+        .update(revokedAccess)
+        .set({ revokedBy })
+        .where(
+          and(
+            eq(revokedAccess.email, normalized),
+            eq(revokedAccess.revokedBy, STOPPED_WITH_ANOTHER),
+          ),
+        );
     setTimeout(() => {
       void runAsTenant(tenant, async () => {
         if (change && !(await change.committed)) return;
@@ -287,17 +307,23 @@ export async function reconcileDirectoryState(
   }
 }
 
-/** The plugin's options, or undefined when SCIM is not configured. */
+/** The plugin's options, and what goes with it, or undefined when SCIM is not configured. */
 export function scimOptions(
   deps: ScimDeps,
   env: Record<string, string | undefined> = process.env,
-): SCIMOptions | undefined {
+) {
   const token = env.SCIM_BEARER_TOKEN?.trim();
   if (!token) return undefined;
   const next = env.SCIM_BEARER_TOKEN_NEXT?.trim();
-  const connectionId = env.SCIM_CONNECTION_ID?.trim() || "directory";
+  const { connectionId, signInProvider } = scimStatus(env);
+  const takeover = createDirectoryTakeover({
+    connectionId,
+    signInProvider,
+    environment: deps.signIns ?? {},
+    auditStore: deps.auditStore,
+  });
 
-  return {
+  const options: SCIMOptions = {
     connections: [
       {
         id: connectionId,
@@ -316,8 +342,35 @@ export function scimOptions(
       },
     ],
     identity: {
-      reconcileUser: async (state) => {
+      resolveUser: takeover.resolveUser,
+      reconcileUser: async (state, { database }) => {
         await reconcileDirectoryState(deps, state);
+        const { active } = state;
+        // Whoever the directory means is stopped, whatever a sign-in set up wrongly does to the rest.
+        const others = await takeover
+          .alsoTheirs(state, database)
+          .catch((error): string[] => {
+            console.error(
+              JSON.stringify({
+                type: "scim-second-account-not-looked-up",
+                error: String(error),
+              }),
+            );
+            return [];
+          });
+        for (const userId of others) {
+          await reconcileDirectoryState(
+            deps,
+            { userId, active },
+            STOPPED_WITH_ANOTHER,
+          );
+          // The plugin ends the sessions of the person it is about, and knows of no other.
+          if (!active)
+            await database.deleteMany({
+              model: "session",
+              where: [{ field: "userId", value: userId }],
+            });
+        }
       },
     },
     /*
@@ -344,6 +397,7 @@ export function scimOptions(
     },
     compatibility: { microsoftEntra: { acceptLegacyGroupSchema: true } },
   };
+  return { options, recorder: takeover.recorder };
 }
 
 /**
