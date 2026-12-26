@@ -19,6 +19,7 @@ import type {
   FakeAcpScript,
   FakeStep,
 } from "../../runner/tests/fixtures/fake-acp-agent";
+import { TURN_LIMIT_EVENT } from "../../shared/turn-notices";
 import {
   createDroppedTurnNotices,
   takeBackAcpTurns,
@@ -383,9 +384,14 @@ type DeviceSide = {
 async function deployment(
   hirer: AgentActor,
   device: { id: string; deviceId: string; credentialVersion: string },
-  options: { script?: FakeAcpScript; computer?: DeviceSide } = {},
+  options: {
+    script?: FakeAcpScript;
+    computer?: DeviceSide;
+    turnTimeoutMs?: number;
+  } = {},
 ) {
   const target = { tenantId: hirer.id, deviceId: device.deviceId };
+  const { turnTimeoutMs } = options;
   const announced: { threadId: string; text: string; failed: boolean }[] = [];
   const channel = createDeviceChannel({
     authorize: (where, version) => deviceStore.isRegistered(where, version),
@@ -399,6 +405,7 @@ async function deployment(
   const chatTools = createChatServerTools({
     toolsForTurn: async () => [],
     holds: () => true,
+    turnTimeoutMs,
     turnEnded: ({ end }) => {
       notices.push(end);
     },
@@ -451,6 +458,7 @@ async function deployment(
     sessions: createAcpSessionHints(),
     context: createAcpContextLoader(database),
     onlineElsewhere,
+    turnTimeoutMs,
   });
   const approvals = createApprovalService(
     createApprovalStore(database, projector),
@@ -1579,7 +1587,11 @@ describe("an external employee, end to end", () => {
   /** A turn of this script at work on the computer, asked for with a 熊宝 sign-in. */
   const atWork = async (
     steps: FakeStep[],
-    { fromPage, away = false }: { fromPage: boolean; away?: boolean },
+    {
+      fromPage,
+      away = false,
+      turnTimeoutMs,
+    }: { fromPage: boolean; away?: boolean; turnTimeoutMs?: number },
   ) => {
     const hirer = await person();
     const device = await computer(hirer);
@@ -1588,6 +1600,7 @@ describe("an external employee, end to end", () => {
         ...SCRIPT,
         turns: [{ steps }, { steps: [{ update: chunk("第二件做完了。") }] }],
       },
+      turnTimeoutMs,
     });
     const agentId = await hire(d, device);
     await d.connect();
@@ -1891,5 +1904,99 @@ describe("an external employee, end to end", () => {
     await d.stop(threadId);
     await isOver(turn);
     expect((await d.approvalRows())[0]?.status).toBe("denied");
+  }, 60_000);
+
+  /** It is at work well before `LIMIT_MS`, and would be done well after it. */
+  const LIMIT_MS = 3_000;
+  const tooLong = talkingFor(2_500);
+  /** Stopped on the computer too, said so in the conversation, and the next message goes on. */
+  const hadItsTime = async (
+    d: AtWork["d"],
+    {
+      agentId,
+      threadId,
+      runId,
+    }: { agentId: string; threadId: string; runId: string },
+  ) => {
+    await until(
+      () => d.received().some(({ method }) => method === "session/cancel"),
+      "the agent to be told",
+    );
+    await until(
+      async () => (await d.card(runId))[0]?.status === "failed",
+      "its card to close",
+    );
+    // Past the point where the script would have been done.
+    await Bun.sleep(3_000);
+    expect((await d.turnRows(agentId)).map(({ status }) => status)).toEqual([
+      "cancelled",
+    ]);
+    const said = JSON.stringify(await d.threadEvents(threadId));
+    expect(said).toContain("我先停在这里");
+    expect(said).toContain(TURN_LIMIT_EVENT);
+    expect(said).not.toContain("做完了");
+    const next = await d.say(agentId, threadId, "继续");
+    await until(() => next.state.done, "the next answer");
+    expect(texts(next.events)).toBe("第二件做完了。");
+  };
+
+  const timeUp = { kind: "limit", reason: "time" };
+  for (const [how, steps, asked, notices, approvals] of [
+    ["asked from the page", tooLong, { fromPage: true }, [timeUp], []],
+    ["asked elsewhere", tooLong, { fromPage: false }, [], []],
+    ["started late", tooLong, { fromPage: true, away: true }, [], []],
+    [
+      "waiting for permission",
+      [{ update: chunk("在做。") }, push],
+      { fromPage: true },
+      [timeUp],
+      ["denied"],
+    ],
+  ] as const)
+    test(`the work has had its time (${how}): it is stopped on the computer too, and the next message goes on`, async () => {
+      const { d, run, ...where } = await atWork([...steps], {
+        ...asked,
+        turnTimeoutMs: LIMIT_MS,
+      });
+      await hadItsTime(d, { ...where, runId: run.runId });
+      expect((await d.approvalRows()).map(({ status }) => status)).toEqual([
+        ...approvals,
+      ]);
+      // The next message, done in its time, may have one of its own.
+      expect(d.notices.slice(0, notices.length)).toMatchObject([...notices]);
+      expect(d.notices.filter(({ kind }) => kind === "limit")).toHaveLength(
+        notices.length,
+      );
+    }, 60_000);
+
+  test("the server restarts while the work goes on: whoever follows it again stops it when it has had its time", async () => {
+    const hirer = await person();
+    const device = await computer(hirer);
+    const before = await deployment(hirer, device, {
+      script: {
+        ...SCRIPT,
+        turns: [
+          { steps: tooLong },
+          { steps: [{ update: chunk("第二件做完了。") }] },
+        ],
+      },
+    });
+    const agentId = await hire(before, device);
+    await before.connect();
+    await before.beat();
+    const threadId = `${prefix}-thread-${randomUUID().slice(0, 8)}`;
+    const first = await before.sayDirect(agentId, threadId, "推送一下");
+    await until(() => texts(first.events).includes("在做。"), "the work");
+    before.disconnect();
+    first.subscription.unsubscribe();
+    before.bridge.dispose();
+    const after = await deployment(hirer, device, {
+      computer: before.computer,
+      turnTimeoutMs: LIMIT_MS,
+    });
+    await after.connect();
+    await after.beat();
+    await hadItsTime(after, { agentId, threadId, runId: first.runId });
+    expect(after.announced[0]?.text).toContain("我先停在这里");
   }, 60_000);
 });

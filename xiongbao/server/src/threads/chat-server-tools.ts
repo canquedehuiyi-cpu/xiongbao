@@ -21,6 +21,7 @@ import {
   SEGMENTS_NOTICE,
   SERVER_COMPUTER_TOOLS,
   TURN_LIMIT_EVENT,
+  type TurnLimitPayload,
   type TurnLimitReason,
   timeUpNotice,
 } from "../../../shared/turn-notices";
@@ -33,7 +34,7 @@ import {
 import type { ComputerToolsForTurn } from "../computer/turn-tools";
 import { runAsTenant } from "../tenant/context";
 import { openTracker } from "./open-tracker";
-import { stoppedOnItsOwn } from "./stopped-runs";
+import { isTimedByItself, stoppedOnItsOwn } from "./stopped-runs";
 import type { TurnEnd } from "./turn-notice";
 
 /**
@@ -149,6 +150,7 @@ export function createChatServerTools(options: {
       // What a notice about this turn says: its last answer, and whether it failed or stopped for somebody.
       const said = { id: "", text: "", last: "" };
       let failed = false;
+      let limit: Why | undefined;
       let waiting: { kind?: string } | undefined;
       const emit = (event: BaseEvent) => {
         seen.see(event);
@@ -175,6 +177,10 @@ export function createChatServerTools(options: {
           case EventType.RUN_ERROR:
             failed = true;
             break;
+          case EventType.CUSTOM:
+            if (e.name === TURN_LIMIT_EVENT)
+              limit = (e.value as TurnLimitPayload).reason;
+            break;
           case EventType.RUN_FINISHED: {
             // A turn that stops for a person ends as an interrupt, naming what it waits on.
             const outcome = e.outcome as
@@ -195,8 +201,14 @@ export function createChatServerTools(options: {
           }
         }
       };
+      const ranOut = (reason: Why): TurnEnd => ({
+        kind: "limit",
+        reason,
+        minutes: Math.max(1, Math.round(turnTimeoutMs / 60_000)),
+      });
       /** How the turn ended on its own, as far as telling a person goes. */
       const outcome = (): TurnEnd => {
+        if (limit) return ranOut(limit);
         if (waiting)
           return {
             kind: "needs-you",
@@ -267,11 +279,7 @@ export function createChatServerTools(options: {
           { type: EventType.RUN_FINISHED, ...run },
         ])
           emit(event as BaseEvent);
-        end({
-          kind: "limit",
-          reason: why,
-          minutes: Math.max(1, Math.round(turnTimeoutMs / 60_000)),
-        });
+        end(ranOut(why));
       };
       /**
        * A Stop: what runs is torn down, its calls answered, and the runner closes the run as stopped. The
@@ -296,7 +304,9 @@ export function createChatServerTools(options: {
         }
       };
       stops.set(input.runId, stop);
-      clock = setTimeout(() => wrapUp("time"), turnTimeoutMs);
+      clock = setTimeout(() => {
+        if (!isTimedByItself(input.runId)) wrapUp("time");
+      }, turnTimeoutMs);
       clock.unref?.();
 
       void runAsTenant(actor.id, () =>

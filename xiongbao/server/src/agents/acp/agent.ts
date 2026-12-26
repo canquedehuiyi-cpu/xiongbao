@@ -6,6 +6,7 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
+import { TURN_LIMITS } from "@xiongbao/toolkit/limits";
 import { eq } from "drizzle-orm";
 import { Observable, type Subscriber } from "rxjs";
 import type {
@@ -13,6 +14,11 @@ import type {
   AcpOpenModel,
   AcpRuntime,
 } from "../../../../shared/acp";
+import {
+  TURN_LIMIT_EVENT,
+  type TurnLimitPayload,
+  timeUpNotice,
+} from "../../../../shared/turn-notices";
 import type { Database } from "../../db/client";
 import { threads } from "../../db/schema";
 import type { DeviceChannel } from "../../devices/channel";
@@ -22,7 +28,11 @@ import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
 import { isMakingWay } from "../../threads/making-way";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
-import { saidItsLast, stoppedOnItsOwn } from "../../threads/stopped-runs";
+import {
+  saidItsLast,
+  stoppedOnItsOwn,
+  timesItself,
+} from "../../threads/stopped-runs";
 import {
   clearPersonChat,
   onlyOnIdleThread,
@@ -79,9 +89,13 @@ export { acpPromptOf };
  * turn starts a fresh one.
  *
  * WAITING. An ACP turn can run for long stretches without a word (a long command, a permission
- * request waiting hours for the owner), so the run says `CUSTOM acp.waiting` every 8 seconds
+ * request waiting for the owner), so the run says `CUSTOM acp.waiting` every 8 seconds
  * while it is open: anything that watches a stream for silence sees it alive. A permission request
  * is handed to `onPermission` (the permission bridge, Task 7) with the run it belongs to.
+ *
+ * ITS TIME. One piece of work gets 25 minutes from the moment it is handed to the computer, whoever asked
+ * for it and however many runs follow it; what it waits for (a permission answer) counts. Then it is
+ * stopped as a Stop does, and the conversation says so with 「继续」 (`CUSTOM turn-limit`).
  *
  * STOP. `abortRun` sends the device `acp.cancel` and ends the run here at once.
  */
@@ -101,6 +115,9 @@ export const BUN_IDLE_TIMEOUT_MS = 10_000;
  * hangs (a pool with no connection left) must not leave the thread busy for good.
  */
 export const ACP_DELIVERY_SETTLE_MS = 15_000;
+
+/** How long a computer that is back gets to replay what it kept, a turn that ended meanwhile above all. */
+const ACP_REPLAY_MS = 10_000;
 
 /** Said when the hand-in was not settled within {@link ACP_DELIVERY_SETTLE_MS}. */
 export const ACP_DELIVERY_LATE_NOTE =
@@ -147,9 +164,8 @@ export function routeExternalTurns<
 
 /**
  * An external employee's turn in a group, ASYNCHRONOUS. A group answers its Bots one after another
- * on one sweep, and an external employee's turn can take hours (a permission answer the owner has
- * not given yet), so the group never waits for it: the turn is queued in the employee's own group
- * thread (its lane), the group is told at once that it started (`detached: true`: the group leaves
+ * on one sweep, and an external employee's turn can wait hours for its computer, so the group never
+ * waits for it: the turn is queued in the employee's own group thread (its lane), the group is told at once that it started (`detached: true`: the group leaves
  * the turn's card open), and the relay starts it (`resumeQueued` now, else the next heartbeat).
  * `createAcpTurnStarter` runs it in that thread, finishes the card, and its answer reaches the group
  * through `announce` (the group's own share check). The prompt is the group's framed message: who
@@ -374,6 +390,8 @@ export type DeviceAcpAgentConfig = {
    */
   adopted?: boolean;
   waitingMs?: number;
+  /** How long one piece of work may take, from the moment it is handed over ({@link TURN_LIMITS.workTurnTimeoutMs}). */
+  turnTimeoutMs?: number;
   /**
    * Whether the computer is connected to another server of this deployment (`reachable` asks only
    * this process). Absent: it is not.
@@ -457,6 +475,7 @@ class AcpRun {
   private turnId: string | null = null;
   private prompt: unknown[] = [];
   private phase: "starting" | "opening" | "running" | "over" = "starting";
+  private clock: ReturnType<typeof setTimeout> | undefined;
   /** Where the run was when its consumer went away ({@link dispose}): the turn may go on, and a stop still reaches it. */
   private left: "starting" | "opening" | "running" | null = null;
   private loaded = true;
@@ -563,6 +582,7 @@ class AcpRun {
   }
 
   private release() {
+    clearTimeout(this.clock);
     this.stopWaiting?.();
     this.stopWaiting = null;
     this.unsubscribe?.();
@@ -625,12 +645,33 @@ class AcpRun {
     this.emit(event);
   }
 
+  /** How long the work may take ({@link DeviceAcpAgentConfig.turnTimeoutMs}). */
+  private get limitMs() {
+    return this.config.turnTimeoutMs ?? TURN_LIMITS.workTurnTimeoutMs;
+  }
+
+  /** A turn followed again goes on with the time it had: at least the moment its computer needs to say it is done. */
+  private timeLeft() {
+    const { adopted, claimed } = this.config;
+    const since =
+      adopted && claimed ? acpPromptOf(claimed).claimedAt : undefined;
+    return since === undefined
+      ? this.limitMs
+      : Math.max(
+          since + this.limitMs - Date.now(),
+          Math.min(this.limitMs, ACP_REPLAY_MS),
+        );
+  }
+
   start() {
     this.emit({
       type: EventType.RUN_STARTED,
       threadId: this.input.threadId,
       runId: this.input.runId,
     } as BaseEvent);
+    timesItself(this.input.runId);
+    this.clock = setTimeout(() => this.timeUp(), this.timeLeft());
+    this.clock.unref?.();
     const waitingMs = this.config.waitingMs ?? ACP_WAITING_MS;
     this.stopWaiting = (this.config.every ?? defaultEvery)(waitingMs, () => {
       this.emit({
@@ -1162,6 +1203,31 @@ class AcpRun {
       this.makeWay();
       return;
     }
+    this.cutShort(this.note("这件活已停止。"));
+  }
+
+  /**
+   * It has had its time (Feng, 2026-12-26): stopped as {@link abort} stops it, on the computer too, whatever
+   * it waits for. Not while its hand-in is settled: it is done, and that wait has its own end.
+   */
+  private timeUp() {
+    if (this.phase === "over" || this.ending) return;
+    // It ends like one that answered; whoever records the work is not to take it for done.
+    stoppedOnItsOwn(this.input.runId);
+    this.cutShort([
+      ...this.note(
+        timeUpNotice(Math.max(1, Math.round(this.limitMs / 60_000))),
+      ),
+      {
+        type: EventType.CUSTOM,
+        name: TURN_LIMIT_EVENT,
+        value: { reason: "time" } satisfies TurnLimitPayload,
+      } as BaseEvent,
+    ]);
+  }
+
+  /** Tells the computer to stop, and ends the run here with `last`. */
+  private cutShort(last: BaseEvent[]) {
     this.aborted = true;
     const at = this.left ?? this.phase;
     const { turnId } = this;
@@ -1182,7 +1248,7 @@ class AcpRun {
     // Its prompt never went out: the device has nothing to cancel, the row is ended here.
     else if (turnId && at === "opening") cancelHere(turnId);
     this.handle.reject(new Error("the run was stopped"));
-    this.finish([...this.note("这件活已停止。"), this.finished()]);
+    this.finish([...last, this.finished()]);
   }
 
   /**
@@ -1303,6 +1369,8 @@ export type DeviceAcpRuntime = {
    * on the owner's own settings.
    */
   model?: AcpModelAccess;
+  /** See {@link DeviceAcpAgentConfig.turnTimeoutMs}. Injected for a test. */
+  turnTimeoutMs?: number;
   /**
    * The link to cloud employees' computers (cloud-link.ts). Absent: a cloud employee's turns have no
    * road, and its computer is not reachable.
@@ -1401,6 +1469,7 @@ export function deviceAcpAgentFor(
     ...(options.claimed ? { claimed: options.claimed } : {}),
     ...(options.claimed && options.adopted ? { adopted: true } : {}),
     ...(options.unattended ? { unattended: options.unattended } : {}),
+    turnTimeoutMs: runtime.turnTimeoutMs,
   });
 }
 
