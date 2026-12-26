@@ -251,12 +251,45 @@ describe("WorkbenchFrame", () => {
     expect(pressed(view)).toEqual(["通讯录"]);
   });
 
-  test("点过别的入口后离开再后退回来，入口回到地址所属的那个", async () => {
-    // 「消息」是唯一只切列表栏、不换地址的入口（工作台、通讯录、我都直接落到自己的页面）。
+  test("从设置这类页面点「消息」，列表栏和主区一起回到刚才那段对话", async () => {
+    // Feng 2026-12-26 实测：点了消息，右边还停在设置，看着像没点上。
+    const { view, user, router } = renderFrame("/channel/c1?m=5");
+    await view.findByText("对话页内容");
+    await user.click(rail(view).getByRole("button", { name: "我" }));
+    await view.findByText("我页面内容");
+
+    await user.click(rail(view).getByRole("button", { name: "消息" }));
+
+    await view.findByText("对话页内容");
+    expect(router.state.location.href).toBe("/channel/c1?m=5");
+    expect(pressed(view)).toEqual(["消息"]);
+  });
+
+  test("还没进过对话时点「消息」，落到首页的输入框", async () => {
     const { view, user, router } = renderFrame("/me");
     await view.findByText("我页面内容");
     await user.click(rail(view).getByRole("button", { name: "消息" }));
+    await view.findByText("首页内容");
+    expect(router.state.location.pathname).toBe("/");
+  });
+
+  test("人已经在对话里时点「消息」，主区不动", async () => {
+    const { view, user, router } = renderFrame("/channel/c1");
+    await view.findByText("对话页内容");
+    await user.click(rail(view).getByRole("button", { name: "消息" }));
+    expect(router.state.location.pathname).toBe("/channel/c1");
+    expect(router.history.length).toBe(1);
+  });
+
+  test("点过别的入口后离开再后退回来，入口回到地址所属的那个", async () => {
+    const { view, user, router } = renderFrame("/me");
+    await view.findByText("我页面内容");
+    await user.click(rail(view).getByRole("button", { name: "消息" }));
+    await view.findByText("首页内容");
     expect(pressed(view)).toEqual(["消息"]);
+    router.history.back();
+    await view.findByText("我页面内容");
+    expect(pressed(view)).toEqual(["我"]);
     await router.navigate({ to: "/bots" as never });
     await view.findByText("人才市场页内容");
     router.history.back();
@@ -273,10 +306,11 @@ describe("WorkbenchFrame", () => {
     expect(pressed(view)).toEqual(["工作台"]);
   });
 
-  test("已在 /workbench 时先看别的入口，再点「工作台」，列表栏回到工作台", async () => {
+  test("从工作台点「消息」再点「工作台」，列表栏回到工作台", async () => {
     const { view, user } = renderFrame("/workbench");
     await view.findByText("工作台首页内容");
     await user.click(rail(view).getByRole("button", { name: "消息" }));
+    await view.findByText("首页内容");
     expect(pressed(view)).toEqual(["消息"]);
     await user.click(rail(view).getByRole("button", { name: "工作台" }));
     expect(pressed(view)).toEqual(["工作台"]);

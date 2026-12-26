@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 import { useConnectInNewTab } from "@/components/plugins/connect-in-new-tab";
 import { Button } from "@/components/ui/button";
 import { type CardPlace, useCarryOn } from "@/lib/copilot/carry-on";
+import { useConversation } from "@/lib/copilot/conversation";
 import {
   connectionsQueryOptions,
   personalConnections,
@@ -50,6 +51,7 @@ export function ConnectAppCard({
     pending,
     error,
   } = useConnectInNewTab();
+  const leave = useConversation()?.leave;
   const connections = useQuery({
     ...connectionsQueryOptions(),
     // Only while a consent is open in the other tab; otherwise this is an ordinary cached read.
@@ -112,6 +114,7 @@ export function ConnectAppCard({
           {title} 需要你提供密钥。请在{" "}
           <Link
             className="underline underline-offset-2"
+            onClick={leave}
             params={{ key: serverId }}
             to="/settings/connections/apps/$key"
           >

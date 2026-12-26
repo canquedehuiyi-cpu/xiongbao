@@ -1,5 +1,6 @@
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
 import { client } from "@/lib/client";
+import { sidebarKeys } from "@/lib/threads/sidebar";
 import { deviceKeys } from "./queries";
 
 /** A code the person types into the runner's command line. It is good for one machine, once. */
@@ -32,8 +33,12 @@ export function removeDeviceMutationOptions(queryClient: QueryClient) {
         fallback: "这台设备没能移除。",
       });
     },
+    // The line under the message box names the computer an employee can use, from the sidebar's reading.
     onSuccess: () =>
-      queryClient.invalidateQueries({ queryKey: deviceKeys.all }),
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: deviceKeys.all }),
+        queryClient.invalidateQueries({ queryKey: sidebarKeys.all }),
+      ]),
   });
 }
 

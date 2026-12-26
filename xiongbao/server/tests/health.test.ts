@@ -121,6 +121,8 @@ describe("runtime capabilities", () => {
       localEvaluation: false,
       // Which product this is. The app trims its screens for the personal edition.
       edition: "team",
+      // Where employees work, so 电脑与设备 can say whether chatting needs a paired computer.
+      employeesRunOn: "cloud",
       transcription: false,
       voice: false,
       // Names only. The sign-in screen reads this to know which buttons to draw.
@@ -160,6 +162,7 @@ describe("runtime capabilities", () => {
       "selfHostBanner",
       "localEvaluation",
       "edition",
+      "employeesRunOn",
       "transcription",
       "voice",
       "authProviders",
