@@ -641,7 +641,10 @@ refused at start-up rather than at somebody's first attempt to sign in.
 
 `INITIAL_ADMIN_EMAILS` is required because nothing else grants the administrator role at first: an
 address it names becomes an administrator at every sign-in and cannot be demoted from the People
-screen, which is what guarantees a way back in. Everybody else's role is decided there instead.
+screen, which is what guarantees a way back in. Everybody else's role is decided there instead. An
+address that passed from one person to another counts only for the first of them (see SCIM
+provisioning): when that person has left, name another address, or run
+`bun scripts/grant-admin.ts <email>` in the server.
 
 SAML and OpenID Connect providers are not configured here. They are registered while the deployment
 runs, under Admin → Identity providers, and routed by email domain.
@@ -772,7 +775,8 @@ A directory such as Okta or Entra ID can create, update and remove people throug
 | ------------------------ | ----------------------------------------------------------------------------------------------------------- |
 | `SCIM_BEARER_TOKEN`      | The token the directory sends as a bearer token. Setting it switches SCIM on.                              |
 | `SCIM_BEARER_TOKEN_NEXT` | Optional second token accepted beside the first, so the directory can move to a new one before the old one is removed. |
-| `SCIM_CONNECTION_ID`     | The name of the directory connection. Defaults to `directory`.                                             |
+| `SCIM_CONNECTION_ID`     | The name of the directory connection. Defaults to `directory`. Do not change it once a directory is connected; see below. |
+| `SCIM_SIGN_IN_PROVIDER`  | Which company sign-in the directory's people use: `okta`, `microsoft`, or the id a SAML or OIDC provider was registered under. Needed for anybody the directory creates to sign in. |
 
 Under `SIGNUP_MODE=invite`, connecting a directory also closes the company sign-in to people the
 directory does not have, unless an administrator invited them. While single sign-on is required there
@@ -785,7 +789,132 @@ password. Their directory groups become their XiongBao Work groups, which per-gr
 and network policies read. Deactivating or deleting someone in the directory ends their sessions,
 deny-lists the address, retires the connector credentials they granted and their linked accounts
 (see Linked accounts), and stops their Bots' computers. Reactivating them lifts a deny-list entry
-SCIM wrote, never one an administrator wrote.
+SCIM wrote, never one an administrator wrote. When the directory changes someone's address, a
+deny-list entry moves to the new address with them, whoever wrote it.
+
+**The address somebody had before** opens no new account, whether that person is still here or not.
+Google or GitHub may go on vouching for an old address as theirs, and an account opened with it would
+have nothing to do with the one the company has stopped. The sign-in is refused with
+`address_not_accepted`, which says to ask an admin and not whose the address was, and is on the audit
+trail as `session.refused`.
+
+- The company can give the address to somebody new. The directory creates them, and they get an account of
+  their own with nothing of the other person's. Until it has, their sign-in is refused, the company's own
+  included.
+- Without a directory, an administrator sends them an invitation, and they open its link and sign up with a
+  password. The link is what counts: a Google or GitHub sign-in at that address is refused even while an
+  invitation for it is open, because the other person may still have it there.
+- A sign-in that is not the company's own (Okta, Microsoft with a single tenant, or a registered provider)
+  is not joined to an account whose address was another person's, and is refused with `account_not_linked`.
+- An address in `INITIAL_ADMIN_EMAILS` makes nobody an administrator but the first person to have it, and
+  only while they have it. Somebody given it later starts as a `user`: make them an administrator on the
+  People page, or with `scripts/grant-admin.ts` when there is nobody left to do it. The way past required
+  single sign-on still goes by the address alone, so take it off the list as well.
+- Somebody who gets their own old address back has everything they had. Only when it was another
+  person's in between is a new Google or GitHub sign-in not joined to their account.
+- To open an address again without the directory, delete its rows as the owner of the database:
+  `DELETE FROM former_addresses WHERE email = 'ana@example.com';`, in lower case. Make sure first that
+  nobody else can still sign in anywhere with that address.
+
+Old addresses are in the table `former_addresses`, kept by a trigger from migration `0020` on. For a
+change made before that, the migration takes what the audit trail shows: an address somebody signed in
+with, or was created, removed or changed under, and who had it first when it was more than one person's. A
+change that left nothing there, or that is older than `AUDIT_RETENTION_DAYS`, is not known, and that old
+address still opens an account.
+
+An account opened with an old address before the upgrade goes on working, administrator or not, because it
+may be a newcomer's. After upgrading, look at who has an address that was another person's, as the owner
+of the database, and remove whoever should not be there on the People page:
+
+```sql
+SELECT u.id, u.email, u.created_at, EXISTS (
+    SELECT 1 FROM user_roles r WHERE r.user_id = u.id AND r.role = 'admin') AS admin
+  FROM users u JOIN former_addresses f ON f.email = lower(btrim(u.email)) AND f.user_id <> u.id;
+```
+
+An old address is kept as long as the account it belonged to, also when that account is removed or closed
+by its own person, and goes when the row in `users` is deleted. Count it when somebody asks for their data
+to be erased. Overwriting the address in `users` instead records the overwritten one here: delete that
+row too.
+
+**Before you connect a directory:**
+
+- Have a second administrator, best one the directory does not manage. The directory can deactivate the
+  only administrator, and nothing here prevents that or warns of it. To get back in, reactivate them there,
+  or put a colleague's address in `INITIAL_ADMIN_EMAILS` and restart: that colleague is an administrator
+  from their next sign-in.
+- Set up that company's sign-in only once. If the same Okta is in the environment and registered on the
+  admin screen too, the directory goes by the one `SCIM_SIGN_IN_PROVIDER` names. Somebody who last signed
+  in through the other one, and whose address here is not the directory's, is not recognised, and stays
+  signed in when the directory deactivates them.
+- Settle on `SCIM_CONNECTION_ID`. Under another name the directory counts as another one, and the people of
+  the first still count as active: it is told that somebody was deactivated while they stay signed in. If the
+  name was changed already, remove people here as well when they leave.
+- Settle on the provider's issuer. If it changes, for example because Okta moves to your own domain, people
+  who signed in before are refused although their id is the same.
+
+**The directory and the sign-in have to call a person by the same id.** The first time somebody the
+directory created signs in, they are matched by the `externalId` the directory sent, never by their
+address: an address can pass to somebody else, and any provider can claim one. So `externalId` has to
+be the id the sign-in carries, and an id with an `@` in it is not accepted as one. The id is taken only
+from the sign-in `SCIM_SIGN_IN_PROVIDER` names, because another company's provider can put any value in
+it. That is never guessed, even with a single company sign-in: unset, everybody the directory creates is
+refused.
+
+| Company sign-in                                  | `externalId` has to equal                                                                 |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| Okta, or another OIDC provider                   | The ID token's `sub`. Okta uses its own user id for both.                                 |
+| Microsoft Entra, by OIDC                         | The person's object id. In the provisioning mappings, map `objectId` to `externalId`; the mapping Entra starts with sends the mail nickname. |
+| SAML                                             | The `NameID`. In Entra, set the unique user identifier to `user.objectid` as well.        |
+
+Change these before the directory sends its first people, or have it send them again afterwards. The same
+id stops somebody the directory deactivates, whichever address they arrive with, and with a Microsoft token
+from another app too. Google,
+GitHub and Microsoft open to every tenant (`common`, `organizations`, `consumers`) are nobody's
+directory, and do not let its people in.
+
+**People who were here before the directory.** When the directory sends somebody who has an account
+already, it takes that account over instead of making a second one, on the same proof: they have signed in
+through the sign-in `SCIM_SIGN_IN_PROVIDER` names, and it carried the `externalId` the directory sends. From
+then on deactivating them there stops them here, and their XiongBao Work groups are the directory's: groups
+an administrator had set by hand are replaced. Their address stays the one they have, and somebody an
+administrator removed stays out. Whoever left and comes back under the same id gets their account back the
+same way. Somebody deleted there whom an administrator restores here signs in again with the id the
+directory had for them, also if they never had before.
+
+Set `SCIM_SIGN_IN_PROVIDER` before the directory is connected. Until it is set the directory recognises
+nobody, and makes a second person of whoever has an account here under another address. Once it is set, what
+the directory next says of that person holds for both: deactivating or deleting them ends the sessions of
+the account they use and deny-lists its address too. After a deletion an administrator has to restore both
+addresses. These are left for an administrator:
+
+- Somebody deactivated or deleted there before the setting cannot sign in again, but stays signed in where
+  they were. Remove them here to end that.
+- If the directory gives that person another `externalId`, or the setting is changed, while they are
+  deactivated, reactivating them restores only the directory's own person. Restore the other address here.
+- If the directory gives that person another `externalId` before it deactivates them, or in the same request,
+  the account they use stays open. Remove them here when they leave.
+- If a registered sign-in was removed and added again under another name, somebody who has not signed in
+  since is not found by it. Remove them here when they leave.
+- With Microsoft Entra registered by OIDC, a deactivation or reactivation finds the account they use only
+  while its address is one the directory has for them. A deletion finds it by the id.
+
+Somebody who came back under a new id and signs in to one account with both is stopped by the directory
+when it has neither id active. Until then other systems are reached as the id that still is, never as the
+one it stopped.
+
+Where nothing shows that, the directory is answered with `409`, the account is left as it is, and
+`person.provision_refused` is on the audit trail (once a day for an address, because directories keep
+asking). The directory cannot stop such an account when its person leaves: an administrator has to remove
+them. It is what happens to somebody who has only a password, or signs in with GitHub or Google, or comes
+back under a new id. Sharing an address is not proof. Somebody who signs in once through the company
+sign-in, and has it added to their account, is taken over the next time the directory asks.
+
+A company sign-in that uses an address the directory manages without proving to be that person is refused
+with `directory_person_not_matched`, and one for somebody deactivated or deleted there with
+`directory_person_inactive`. Each is on the audit trail as `session.refused`, with what did not match. With
+GitHub or Google the first usually reads `account_not_linked`, and is not on the trail. With SCIM on, a
+registered OIDC provider also has to return an ID token.
 
 ## One Bot handing work to another
 

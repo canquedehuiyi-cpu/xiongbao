@@ -821,6 +821,10 @@ export function createApprovalResumeTick(deps: {
                             agentId: action.botId,
                             threadId: action.threadId,
                             runId: action.continuation?.runId,
+                            turn: action.continuation?.initiator?.resumed?.turn,
+                            noComputer: !/^(?:computer_|acp\/)/.test(
+                              action.toolRef,
+                            ),
                             by: arrangementOf(action.continuation?.initiator),
                           },
                           decidedAt,

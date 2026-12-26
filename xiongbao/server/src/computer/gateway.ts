@@ -81,6 +81,7 @@ import { arrangementOf } from "../threads/called-off";
 import { withUntrustedNotice } from "../untrusted-content";
 import {
   askedFrom,
+  cameBackTo,
   computerActionIdentity,
   computerActionOrigin,
 } from "./action-identity";
@@ -2118,6 +2119,7 @@ export function createComputerGateway(
     // The step approved, or its turn gone on with: the person's last word on it.
     const { at: cameBackAt, turn } = initiator?.resumed ?? {};
     const wanted = decidedAt?.toISOString() ?? cameBackAt;
+    const here = cameBackTo(runId, turn);
     const origin = threadId
       ? {
           botId: seat.botId,
@@ -2130,6 +2132,7 @@ export function createComputerGateway(
           ...(by ? { by } : {}),
           ...(turn ? { turn } : {}),
           ...(wanted ? { decidedAt: wanted } : {}),
+          ...(here ? { cameBackAt: here } : {}),
         }
       : undefined;
     let result: T;

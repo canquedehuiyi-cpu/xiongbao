@@ -788,8 +788,13 @@ export const auditEventTypes = [
    * sign-in that bypasses the rule.
    */
   "session.break_glass",
-  /* SCIM 2.0: a directory creating, suspending and restoring somebody. */
+  /*
+   * SCIM 2.0: a directory creating, suspending and restoring somebody. `provision_refused` is one it
+   * could not take over: their address has an account here that nothing shows to be theirs, so the
+   * directory will not be able to stop that account when they leave.
+   */
   "person.provisioned",
+  "person.provision_refused",
   "person.deprovisioned",
   "person.reprovisioned",
   /* An administrator ending a member's computers, and the sweep that ends unused ones. */
@@ -959,11 +964,14 @@ export function goesOn(
   waited: { initiator?: AuditInitiator | undefined; runId?: string },
   cameBack: { at?: string; said?: true } | undefined,
 ): Resumed | undefined {
+  const before = waited.initiator?.resumed;
+  // What they had told it by then they have told it still (`switchedOffBy` in agents/run-mode.ts).
+  if (cameBack && !cameBack.said && before?.said) {
+    const saidAt = before.saidAt ?? before.at;
+    return { ...cameBack, said: true, ...(saidAt ? { saidAt } : {}) };
+  }
   if (cameBack) return cameBack;
-  return (
-    waited.initiator?.resumed ??
-    (waited.runId ? { turn: waited.runId } : undefined)
-  );
+  return before ?? (waited.runId ? { turn: waited.runId } : undefined);
 }
 
 /** The initiator of a turn that is carried on: the one it had, and how it goes on ({@link goesOn}). */
