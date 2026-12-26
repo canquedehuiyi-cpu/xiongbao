@@ -1,6 +1,8 @@
 import type { Message } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
 import type { TurnRunner } from "../routines/runner";
+import { GROUP_RUN_PREFIX } from "./initiator";
 import type { PipelineStepRunner } from "./store";
 
 /**
@@ -52,11 +54,11 @@ export function createPipelineStepRunner(options: {
 
   return async (input) => {
     try {
-      const { replyText } = await options.runTurn({
+      const { replyText, stopped } = await options.runTurn({
         ownerUserId: input.tenantId,
         // What the audit trail names as having started the turn: this run, so a step traces back to the
         // crew run it belongs to rather than to a schedule nobody created.
-        routineId: `group-run:${input.runId}`,
+        routineId: `${GROUP_RUN_PREFIX}${input.runId}`,
         agentId: input.agentId,
         threadId: threadIdFor(input),
         instruction: input.instruction,
@@ -93,6 +95,8 @@ export function createPipelineStepRunner(options: {
          */
         cardOwnedByCaller: true,
       });
+      // Stopped half-way: what it had said is not the step's result, and the next step is not to build on it.
+      if (stopped) return { status: "failed", error: RUN_ENDED_EARLY };
       /*
        * An empty answer is a failure, not a step that produced nothing.
        *

@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Message } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import {
   EmptyTurnError,
   settle,
@@ -17,7 +19,7 @@ import {
   type ApprovalStore,
   approvalAction,
 } from "../src/approvals/types";
-import { automationFiringInitiator } from "../src/automations/waker-executor";
+import { automationFiringInitiator } from "../src/automations/initiator";
 import type { ChannelStore } from "../src/channels/routes";
 import type { Database } from "../src/db/client";
 import { intelligenceChannelMappings, routineRuns } from "../src/db/schema";
@@ -379,6 +381,43 @@ test("被挡回的交付不算交付；续跑已经开始，空轮也不再从�
   expect(loop.row.status).toBe("completed");
   expect(loggedTypes()).toContain("approval-continuation-ended");
   expect(loggedTypes()).not.toContain("approval-resume-error");
+});
+
+test("续跑到一半被本人停下：协作流程的这一步、例行任务的那一次、自动任务的那一次都算没做成，后面的不拿说了一半的话接着做", async () => {
+  const loop = resumeLoop(
+    async (turn) => {
+      turn.onStarted?.();
+      return { replyText: "我先看看", stopped: true };
+    },
+    { conversation: true },
+  );
+  await loop.tick();
+  expect(loop.crew).toEqual([
+    {
+      tenantId: OWNER,
+      runId: "crew-run",
+      error: RUN_ENDED_EARLY,
+      drive: false,
+    },
+  ]);
+  expect(loop.routineUpdates()).toEqual([
+    expect.objectContaining({ status: "failed", error: RUN_ENDED_EARLY }),
+  ]);
+  expect(loop.firings).toEqual([[FIRING_ID, RUN_ENDED_EARLY]]);
+  // 会话列表的那一行和聊天软件里，都写明没说完。
+  const shown = `${RUN_ENDED_EARLY}\n\n我先看看`;
+  expect(loop.lines.map(({ text }) => text)).toEqual([shown]);
+  expect(loop.notified.map(({ text }) => text)).toEqual([shown]);
+});
+
+test("批准以后接着做，又停下来等本人到电脑前：例行任务那一次改成等这个，他的回答才找得到它", async () => {
+  const waiting = { kind: "computer_handoff", waitId: "wait-1" };
+  const loop = resumeLoop(async (turn) => {
+    turn.onStarted?.();
+    throw new HeadlessToolSuspension("请你登录一下", waiting);
+  });
+  await loop.tick();
+  expect(loop.routineUpdates()).toEqual([{ waiting, error: "请你登录一下" }]);
 });
 
 test("团队的后续步骤在这次决定收尾之后才接着做，做多久都不占着它的队列项", async () => {

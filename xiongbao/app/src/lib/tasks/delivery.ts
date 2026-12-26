@@ -705,6 +705,8 @@ export function eventLine(
         return { text: "换人接手，原来那一轮停下了" };
       if (detail.reason === "superseded")
         return { text: "这一轮被后来的一轮接替了" };
+      // 不是这一轮自己出错：账号停用，或者熊宝账号断开时停在这里（`server/src/tasks/account-cut.ts`）。
+      if (detail.reason === "account_cut") return { text: text("error") ?? "" };
       {
         const raw = text("error");
         // 被停下（提前结束、步数到顶、超时）不是出错：照常的颜色，说停下和原因。原文不只是停下那一句时

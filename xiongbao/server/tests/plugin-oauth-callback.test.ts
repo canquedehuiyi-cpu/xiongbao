@@ -55,7 +55,7 @@ type Recorded = {
 function app(input: {
   recorded: Recorded[];
   /** Whether the person named by the state still has access. Present by default. */
-  personHasAccess?: (userId: string) => Promise<boolean>;
+  personHasAccess?: (userId: string, since: number) => Promise<boolean>;
   /** What the vault does with the grant. Records it by default; a test may refuse instead. */
   recordConnection?: (connection: Recorded) => Promise<void>;
   /**
@@ -262,17 +262,20 @@ describe("a consent that outlived the person's access", () => {
    */
   test("writes nothing, and does not even ask the vendor", async () => {
     const recorded: Recorded[] = [];
-    const asked: string[] = [];
+    const asked: [string, number][] = [];
     const hono = app({
       recorded,
-      personHasAccess: async (userId) => {
-        asked.push(userId);
+      personHasAccess: async (userId, since) => {
+        asked.push([userId, since]);
         return false;
       },
     });
+    // Asked since when it started: they may have been taken out and let back in on the way.
+    const startedAt = Date.now() - 60_000;
     const state = await sealConnectState(
       { userId: "removed-user", serverId: "notion", verifier: "v-1" },
       KEY,
+      startedAt,
     );
 
     const requests = await withWillingVendor(async (requests) => {
@@ -282,7 +285,7 @@ describe("a consent that outlived the person's access", () => {
     });
 
     expect(recorded).toEqual([]);
-    expect(asked).toEqual(["removed-user"]);
+    expect(asked).toEqual([["removed-user", startedAt]]);
     // Refused before the code was redeemed, so the deployment never even holds the token it would
     // have had to throw away.
     expect(requests).toEqual([]);

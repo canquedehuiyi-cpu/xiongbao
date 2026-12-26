@@ -5,6 +5,7 @@ import type { MiddlewareHandler } from "hono";
 import type { AppVariables } from "../src/auth/guards";
 import { createDatabase } from "../src/db/client";
 import { textTranslations } from "../src/db/schema";
+import { configureConsentGate } from "../src/legal/gate";
 import { CATALOGUE } from "../src/plugins/catalogue";
 import type { PluginStore } from "../src/plugins/store";
 import { runAsTenant } from "../src/tenant/context";
@@ -157,6 +158,65 @@ test("the plugins read translates exactly the texts the caller can see", async (
   expect(Object.keys(zh).every((key) => !key.includes("cannot handle"))).toBe(
     true,
   );
+});
+
+test("a reader who has yet to agree to the terms sees the Chinese there is and queues nothing new", async () => {
+  const known = text("Creates a calendar event");
+  const fresh = text("Deletes a calendar event");
+  await store.chineseFor([known]);
+  await inPlatform(() => framed.record(sourceHash(known), "新建日历事件"));
+  const reader = `${suite}-undecided`;
+  const routes = createTranslationRoutes(
+    framed,
+    {
+      listServers: async () => [
+        {
+          title: "日历",
+          summary: "",
+          tools: [{ description: known }, { description: fresh }],
+        },
+      ],
+      listSkills: async () => [],
+    } as unknown as Pick<PluginStore, "listServers" | "listSkills">,
+    async (context, next) => {
+      context.set("actor", {
+        id: reader,
+        email: "undecided@example.test",
+        role: "user",
+      });
+      await runAsTenant(reader, () => next());
+    },
+  );
+  const read = async () => {
+    const response = await routes.request("http://xiongbao.test/plugins");
+    return ((await response.json()) as { zh: Record<string, string> }).zh;
+  };
+  const queued = async () =>
+    (
+      await inPlatform(async () =>
+        database
+          .select({ hash: textTranslations.sourceHash })
+          .from(textTranslations)
+          .where(inArray(textTranslations.sourceHash, [sourceHash(fresh)])),
+      )
+    ).length;
+
+  let agreed = false;
+  configureConsentGate({
+    version: `translations-${suite}`,
+    contentDigest: "",
+    due: async (id) => id === reader && !agreed,
+  });
+  try {
+    expect((await read())[known]).toBe("新建日历事件");
+    expect(await queued()).toBe(0);
+
+    agreed = true;
+    await read();
+    expect(await queued()).toBe(1);
+  } finally {
+    configureConsentGate(undefined);
+  }
 });
 
 test("an administrator can look up live texts no table holds; nobody else can, and only a few at a time", async () => {

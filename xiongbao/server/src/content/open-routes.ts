@@ -6,6 +6,7 @@ import type { ComputerSeat } from "../computer/computer-key";
 import { computerKeyText } from "../computer/computer-key";
 import type { ComputerGateway } from "../computer/gateway";
 import type { DeploymentConfig } from "../config";
+import { signInFrame } from "../tenant/sign-in-frame";
 import type { ContentAccess } from "./access";
 import { contentCookies } from "./server";
 import { resolveServedPath } from "./static";
@@ -194,6 +195,7 @@ export function createOpenRoutes(deps: OpenRoutesDeps) {
       }
 
       const issuedAt = now();
+      const signedIn = await signInFrame();
       const grant: ContentGrant = {
         person: actor.id,
         bot: botId,
@@ -206,6 +208,9 @@ export function createOpenRoutes(deps: OpenRoutesDeps) {
         target,
         exp: issuedAt + OPEN_TOKEN_TTL_MS,
         born: issuedAt,
+        ...(signedIn.userId === actor.id && signedIn.byToken
+          ? { byToken: true }
+          : {}),
       };
       const token = issueOpenToken(grant, deps.key);
 

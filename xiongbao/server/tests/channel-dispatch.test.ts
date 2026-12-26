@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { Hono } from "hono";
 import type { AgentActor } from "../src/agents/profile-types";
 import type { AppVariables } from "../src/auth/guards";
@@ -19,6 +20,7 @@ import { QuotaExceeded } from "../src/quota/limits";
 import type { TurnRunner } from "../src/routines/runner";
 import { DISPATCH_LEDGER_KIND } from "../src/tasks/reclaim";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
+import { configureQueuedSignIn } from "../src/tenant/sign-in-frame";
 import type { WorkItem } from "../src/work/queue";
 
 /**
@@ -118,7 +120,8 @@ function harness(
             !["running", "needs_action"].includes(card.status)
           )
             continue;
-          card.status = input.failed ? "failed" : "awaiting_review";
+          card.status =
+            input.failed || input.stopped ? "failed" : "awaiting_review";
         }
       },
       async needsAction(input) {
@@ -306,6 +309,22 @@ test("the worker runs the coworker named, on the channel's thread, in the claime
   expect(await service.sweep()).toBe(false);
 });
 
+test("a turn its person stopped half-way is said not to be finished, and its half reply is not passed on", async () => {
+  const { service, cards, said } = harness({
+    runTurn: async () => ({ replyText: "先看了第三条", stopped: true }),
+  });
+  const { taskId } = await submit(service, {
+    id: "m1",
+    agentId: "reviewer",
+    text: "@阿审 帮我审一下这份合同",
+  });
+  await service.sweep();
+  expect(cards.get(taskId)?.status).toBe("failed");
+  expect(said.map(({ text }) => text)).toEqual([
+    `阿审 没有完成这次任务：${RUN_ENDED_EARLY}`,
+  ]);
+});
+
 test("a turn that stops for an approval parks the card in 需要操作", async () => {
   const { service, cards, said } = harness({
     runTurn: async () => {
@@ -373,6 +392,46 @@ test("a failed turn closes the card as failed and says so in the channel", async
     "阿审 没有完成这次任务：模型不可用",
   ]);
   expect(items.get(runId)?.finished).toBe(true);
+});
+
+test("queued before the 熊宝 account was cut: no turn, a failed card, and the channel is told; a cut while it runs says the same", async () => {
+  let cut = true;
+  configureQueuedSignIn({ stoppedAtCut: async () => cut });
+  try {
+    const { service, cards, said, turns } = harness({
+      runTurn: async () => {
+        cut = true;
+        throw new Error("This conversation is not available.");
+      },
+    });
+    // 会话列表的预览，一起用这个对话的人都读得到：不写是谁的账号停用了。
+    const told = ["阿审：这件活停在这里"];
+    const waiting = await submit(service, {
+      id: "m1",
+      agentId: "reviewer",
+      text: "@阿审 看看",
+    });
+    await service.sweep();
+    expect(turns).toHaveLength(0);
+    expect(cards.get(waiting.taskId)?.status).toBe("failed");
+    expect(said.map((line) => line.text.split("，")[0])).toEqual(told);
+
+    cut = false;
+    const underWay = await submit(service, {
+      id: "m2",
+      agentId: "reviewer",
+      text: "@阿审 再看看",
+    });
+    await service.sweep();
+    expect(turns).toHaveLength(1);
+    expect(cards.get(underWay.taskId)?.status).toBe("failed");
+    expect(said.map((line) => line.text.split("，")[0])).toEqual([
+      ...told,
+      ...told,
+    ]);
+  } finally {
+    configureQueuedSignIn({});
+  }
 });
 
 test("an item whose payload names somebody other than its own tenant is not run", async () => {

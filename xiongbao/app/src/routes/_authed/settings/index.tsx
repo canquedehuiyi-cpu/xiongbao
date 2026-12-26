@@ -10,11 +10,16 @@ import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import React from "react";
 import { PageRows, PageShell } from "@/components/layout/page-shell";
+import { CloseAccountRow, LegalRows } from "@/components/legal/legal-rows";
 import { MessageListPreference } from "@/components/settings/message-list-preference";
 import { NextStepPreference } from "@/components/settings/next-step-preference";
 import { NameRow } from "@/components/settings/profile";
 import { SettingsSection } from "@/components/settings/settings-section";
 import { StandingInstructionsRow } from "@/components/settings/standing-instructions";
+import {
+  linkProblem,
+  XiongbaoAccountSection,
+} from "@/components/settings/xiongbao-account";
 import { useTheme } from "@/components/theme-provider";
 import {
   Item,
@@ -36,11 +41,16 @@ import { APP_VERSION } from "./about";
 
 export const Route = createFileRoute("/_authed/settings/")({
   component: RouteComponent,
+  validateSearch: (search: Record<string, unknown>) => {
+    const link = linkProblem(search.link);
+    return link ? { link } : {};
+  },
 });
 
 function RouteComponent() {
   const { dark, setDark } = useTheme();
   const audience = useSettingsAudience();
+  const { link } = Route.useSearch();
   useAnchorScroll(audience.ready);
 
   /*
@@ -68,6 +78,7 @@ function RouteComponent() {
           <StandingInstructionsRow />
         </PageRows>
       </SettingsSection>
+      <XiongbaoAccountSection problem={link} />
       <SettingsSection id="appearance" title="外观">
         <PageRows>
           <Item size="sm">
@@ -161,6 +172,7 @@ function RouteComponent() {
               <IconChevronRight className="size-4 text-muted-foreground" />
             </ItemActions>
           </Item>
+          <LegalRows />
           {/* 团队版管理员的部署设置入口在团队管理（§5.3.1、§5.3.7），这里只给个人版和本机评估的成员。 */}
           {audience.maySetUp &&
           !(audience.edition === "team" && audience.isAdmin) ? (
@@ -169,6 +181,7 @@ function RouteComponent() {
               <SetupRow />
             </>
           ) : null}
+          <CloseAccountRow />
         </PageRows>
       </SettingsSection>
     </PageShell>

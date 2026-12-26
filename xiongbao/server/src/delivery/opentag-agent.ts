@@ -20,9 +20,11 @@ import { acpCardOf } from "../agents/acp/permissions";
 import {
   type ApprovalDecision,
   type ApprovalPolicyOutcome,
+  ApprovalRefusedError,
   afterChinese,
   approvalArgsPreview,
   offersStandingRule,
+  refusalForPerson,
   wantsTo,
 } from "../approvals/types";
 import { englishName, shortName } from "../brand";
@@ -35,6 +37,7 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { isVoided, VOIDED_REASON } from "../tenant/voided";
 import {
   agUiStream,
   approvalFields,
@@ -71,6 +74,7 @@ export type PairedApprovals = {
       id: string,
     ): Promise<{
       status: string;
+      result?: { error?: string } | null;
       action: {
         botId: string;
         toolRef: string;
@@ -101,7 +105,13 @@ export type PairedApprovals = {
     response: string,
   ): Promise<unknown>;
   inbox(ownerUserId: string): Promise<{
-    questions: { id: string; threadId: string; question: string }[];
+    questions: {
+      id: string;
+      threadId: string;
+      question: string;
+      /** Given back at a cut, to be reviewed on the web. */
+      reopened?: true;
+    }[];
   }>;
 };
 
@@ -299,7 +309,7 @@ export async function handleOpenTagRun(
         message:
           error instanceof DeliveryRefusedError
             ? error.message
-            : turnFailureMessage(),
+            : (refusalForPerson(error) ?? turnFailureMessage()),
       });
     }
   });
@@ -485,7 +495,11 @@ export async function answerOpenQuestion(
 ) {
   if (!deps.approvals) return null;
   const { questions } = await deps.approvals.inbox(binding.ownerUserId);
-  const open = questions.find((q) => q.threadId === binding.threadId);
+  // One given back when the person's 熊宝 account was cut is theirs to review on the web
+  // (`approvals/reopen.ts`): it cannot be answered here, and does not hold up what they say next.
+  const open = questions.find(
+    (q) => q.threadId === binding.threadId && !q.reopened,
+  );
   if (!open) return null;
   await deps.approvals.answerQuestion(binding.ownerUserId, open.id, text);
   return open;
@@ -710,7 +724,9 @@ async function decideAsBinding(
     };
   if (record.status !== "pending")
     return {
-      text: `这个审批已经决定过了。可以在${shortName()}里查看结果。`,
+      text: isVoided(record)
+        ? VOIDED_REASON
+        : `这个审批已经决定过了。可以在${shortName()}里查看结果。`,
     };
   // An older card may still offer "Always allow" on a check-in task's approval: that is once.
   // 删除类底线问的动作没有「总是允许」：旧卡片上按的 always 只当作这一次。
@@ -720,12 +736,18 @@ async function decideAsBinding(
     : resume.always && offersStandingAnswer(record.action)
       ? standingAnswer(record.action)
       : "allow_once";
-  await deps.approvals.decide(
-    binding.ownerUserId,
-    resume.approvalId,
-    decision,
-    via,
-  );
+  try {
+    await deps.approvals.decide(
+      binding.ownerUserId,
+      resume.approvalId,
+      decision,
+      via,
+    );
+  } catch (error) {
+    // Given back at a cut, answered elsewhere meanwhile, or gone: its own words say which.
+    if (error instanceof ApprovalRefusedError) return { text: error.message };
+    throw error;
+  }
   const bot = await deps.store.botIdentity(record.action.botId);
   const name = bot?.name ?? YOUR_BOT;
   return {

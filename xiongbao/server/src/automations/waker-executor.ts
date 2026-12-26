@@ -18,16 +18,21 @@
  * THE TENANT comes from the claimed automation row (D12: tenant = owner), never from a default.
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { WakerFlowPlan } from "../../../shared/wakerflows";
-import { isBotPaused as defaultIsBotPaused } from "../agents/lifecycle";
+import {
+  isBotPaused as defaultIsBotPaused,
+  voidedAt,
+} from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
-import type { AuditInitiator } from "../audit";
 import type { AgentChannel, ChannelStore } from "../channels/routes";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
+import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import type { TurnRunner } from "../routines/runner";
 import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import { markUntrusted } from "../untrusted-content";
 import { automationFlowInputs } from "../wakerflows/plan";
 import type { WakerFlowStore } from "../wakerflows/store";
@@ -36,6 +41,7 @@ import {
   WORK_CUT_REASON,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
+import { automationFiringInitiator } from "./initiator";
 import type { AutomationFiring, AutomationStore } from "./store";
 import type { AutomationEvent } from "./sweep";
 import { AutomationRefusedError, type AutomationTargetExecutor } from "./types";
@@ -47,6 +53,9 @@ export const AUTOMATION_SKIPPED_ACCESS_REVOKED =
   "这个账号的访问权限已被收回，本次自动任务没有执行。";
 export const AUTOMATION_SKIPPED_BOT_PAUSED =
   "这位员工已暂停，本次自动任务没有执行。";
+/** Kept on a one-off trigger, which this firing used up: nothing else will say why it never ran. */
+export const AUTOMATION_ONCE_CONSENT_DUE =
+  "到点时你还没有同意《用户协议》和《隐私政策》，没有执行。同意以后请重新安排。";
 export const AUTOMATION_FLOW_UNAVAILABLE =
   "WakerFlow 自动执行尚未开放，本次自动任务没有执行。";
 export const AUTOMATION_FLOW_GONE =
@@ -197,27 +206,6 @@ export function automationInstruction(
   )}`;
 }
 
-const FIRING_INITIATOR_PREFIX = "automation-firing:";
-
-/**
- * Who a firing's turn acts as, for the audit trail and for an approval it stops for: a `routine`
- * initiator naming this firing. The approval snapshot keeps it, so the approval-resume path finds the
- * one firing it settles without a column of its own.
- */
-export function automationFiringInitiator(firingId: string): AuditInitiator {
-  return { kind: "routine", id: `${FIRING_INITIATOR_PREFIX}${firingId}` };
-}
-
-/** The firing an initiator names, or null when it is not an automation firing's. */
-export function firingOfInitiator(
-  initiator: AuditInitiator | null | undefined,
-): string | null {
-  if (initiator?.kind !== "routine") return null;
-  if (!initiator.id.startsWith(FIRING_INITIATOR_PREFIX)) return null;
-  const id = initiator.id.slice(FIRING_INITIATOR_PREFIX.length);
-  return id === "" ? null : id;
-}
-
 export function breakerMessage(name: string): string {
   return `自动任务「${name}」已连续失败 ${AUTOMATION_BREAKER_LIMIT} 次，已自动停用。请排查原因后重新启用。`;
 }
@@ -297,7 +285,12 @@ export function createWakerAutomationExecutor(
     }
 
     async function closeCard(
-      input: { failed?: boolean; deliverableRef?: unknown } = {},
+      input: {
+        failed?: boolean;
+        deliverableRef?: unknown;
+        voided?: "begun" | "not begun";
+        onlyUnsettled?: boolean;
+      } = {},
     ) {
       if (!carded || !board) return;
       try {
@@ -356,6 +349,15 @@ export function createWakerAutomationExecutor(
       }
     }
 
+    /** The owner has yet to agree to the published terms: closed as that, and `true`. */
+    async function skippedForConsent(): Promise<boolean> {
+      if (!(await consentDue(ownerUserId))) return false;
+      await store.finishFiring(firing.id, "skipped", CONSENT_DUE_MESSAGE, {
+        onceError: AUTOMATION_ONCE_CONSENT_DUE,
+      });
+      return true;
+    }
+
     if (target.kind === "wakerflow") {
       await runFlow(target.flowId, target.inputs ?? {});
       return;
@@ -389,6 +391,7 @@ export function createWakerAutomationExecutor(
           );
           return;
         }
+        if (await skippedForConsent()) return;
         signIn = await deps.signInOf?.(ownerUserId, automation);
         if (signIn?.cut) {
           await store.finishFiring(firing.id, "skipped", WORK_CUT_REASON);
@@ -470,6 +473,9 @@ export function createWakerAutomationExecutor(
         return;
       }
 
+      // Not agreed to the published terms: skipped, and said as that and not as a pause.
+      if (await skippedForConsent()) return;
+
       signIn = await deps.signInOf?.(ownerUserId, automation);
       if (signIn?.cut) {
         await store.finishFiring(firing.id, "skipped", WORK_CUT_REASON);
@@ -520,7 +526,7 @@ export function createWakerAutomationExecutor(
     // as the routine runner keeps it.
     let produced: Pick<
       Awaited<ReturnType<TurnRunner>>,
-      "components" | "attachments"
+      "components" | "attachments" | "stopped"
     > = {};
     try {
       const { threadId } = channel;
@@ -545,11 +551,19 @@ export function createWakerAutomationExecutor(
       ({ replyText, ...produced } = await (signIn
         ? withWorkSignIn(ownerUserId, signIn.via, turn)
         : turn()));
+      // Stopped half-way by its person: what it had said is not this firing's result.
+      if (produced.stopped) throw new Error(RUN_ENDED_EARLY);
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) {
         await store.finishFiring(firing.id, "waiting", error.message);
         await closeCard();
         await say(error.message);
+        return;
+      }
+      // Stopped because its owner's account was disabled: void, and nothing for the breaker to count.
+      if (await deps.accessRevokedOf?.(ownerUserId).catch(() => false)) {
+        await store.finishFiring(firing.id, "skipped", VOIDED_REASON);
+        await closeCard({ failed: true, voided: voidedAt(error) });
         return;
       }
       await fail(reasonOf(error));
@@ -559,7 +573,12 @@ export function createWakerAutomationExecutor(
     await say(replyText);
     await store.finishFiring(firing.id, "succeeded");
     const deliverableRef = deliverableRefOf(produced);
-    await closeCard(deliverableRef ? { deliverableRef } : {});
+    // Its owner's account was disabled and is back since it answered: the card says void, and so does
+    // the firing.
+    await closeCard({
+      onlyUnsettled: true,
+      ...(deliverableRef ? { deliverableRef } : {}),
+    });
   }
 
   /*

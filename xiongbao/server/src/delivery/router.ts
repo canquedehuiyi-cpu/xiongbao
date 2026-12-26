@@ -1,3 +1,4 @@
+import { replyShown } from "@xiongbao/shared/run-stop";
 import type { DrawnComponent } from "@xiongbao/toolkit/run-turn";
 import {
   resolveUpdateRoute,
@@ -12,10 +13,14 @@ import {
   isTenantFramed,
   requireTenant,
   runAsTenant,
+  runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
+import { VOIDED_REASON } from "../tenant/voided";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkItem, WorkQueue } from "../work/queue";
+import { endedAtCut, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import {
   isPersonImTransport,
   PERSON_IM_TRANSPORTS,
@@ -104,12 +109,14 @@ type RouterStore = Pick<
   | "latestInbox"
   | "inbox"
   | "setInbox"
+  | "moveInbox"
   | "closeWaitingInbox"
   | "offerOutbox"
   | "outbox"
   | "outboxByKey"
   | "startOutbox"
   | "setOutbox"
+  | "refuseOutbox"
   | "offerReceipt"
   | "recordInbox"
   | "setSmsOptOut"
@@ -125,6 +132,8 @@ export function createDeliveryRouter(deps: {
   queue: Pick<WorkQueue, "claim" | "renew" | "finish" | "release">;
   owner: string;
   authoriseScope(scope: DeliveryScope): Promise<boolean>;
+  /** 这个人的账号现在是不是停着（`accessLost`，tenant/access.ts）：停着的，不收不发的原因写成作废。 */
+  accessLost?: (ownerUserId: string) => Promise<boolean>;
   /**
    * 安静时段（期 3·3.2）：这个人现在要是在安静时段，答它结束的时刻，否则 null。主动发出的通知（巡检的「有事找你」、
    * 开工收工清点、逾期提醒、人不在时的「这一轮结束了」）在这段时间里照常写进发件箱，但推迟到那个时刻才发，不丢。
@@ -163,7 +172,17 @@ export function createDeliveryRouter(deps: {
     replyText: string;
     components?: DrawnComponent[];
     waiting?: boolean;
+    /** Its person stopped it before it was finished; see `TurnRunner`. */
+    stopped?: true;
   }>;
+  /** Says one line in a Bot's own conversation, no model asked. */
+  say?(input: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    id: string;
+    text: string;
+  }): Promise<unknown>;
   providers: {
     /** Slack and Teams both reach people through the OpenTag pairing's proactive delivery. */
     slack?: TextTransport;
@@ -263,6 +282,11 @@ export function createDeliveryRouter(deps: {
     }
     return null;
   }
+  /** Why a message of theirs was refused: their account is disabled, or it is this conversation they lost. */
+  const refusedBecause = async ({ ownerUserId }: DeliveryScope) =>
+    (await deps.accessLost?.(ownerUserId))
+      ? VOIDED_REASON
+      : "Conversation access has been revoked.";
   /**
    * The moment a held notification may go out: the end of the person's quiet hours, or undefined when
    * they may be told now (no quiet time, urgent, or nobody to ask). A failed read lets it through.
@@ -835,7 +859,10 @@ export function createDeliveryRouter(deps: {
     if (!binding) return { kind: "unbound" };
     const tenant = trustedTenant(binding.tenantId, binding.ownerUserId);
     if (!tenant) return { kind: "unbound" };
-    return runAsTenant(tenant, () => converseAs(binding, input));
+    // Its turn may wait for more to be said, and for the turn before it.
+    return runWaitingAsTenant(tenant, Date.now(), () =>
+      converseAs(binding, input),
+    );
   }
   async function converseAs(
     binding: NonNullable<Awaited<ReturnType<RouterStore["findBinding"]>>>,
@@ -933,7 +960,7 @@ export function createDeliveryRouter(deps: {
         kind: extras.approvals.length || result.waiting ? "waiting" : "replied",
         binding,
         inboxId: row.id,
-        replyText: result.replyText,
+        replyText: replyShown(result),
         ...(result.components?.length ? { components: result.components } : {}),
         extras,
       };
@@ -971,7 +998,9 @@ export function createDeliveryRouter(deps: {
       const message =
         error instanceof DeliveryRefusedError
           ? error.message
-          : "The agent turn failed. Inspect the conversation before retrying.";
+          : (await endedAtCut(binding.ownerUserId, row.id))
+            ? QUEUED_CUT_REASON
+            : "The agent turn failed. Inspect the conversation before retrying.";
       await settle("failed", message);
       await deps.audit?.({
         ...scope,
@@ -1011,19 +1040,36 @@ export function createDeliveryRouter(deps: {
       )
         return;
       if (row.state === "running") {
-        await deps.store.setInbox(
-          row.id,
+        await deps.store.moveInbox(
+          row,
           "unknown",
           "Previous agent turn stopped after execution began; inspect conversation before retrying.",
         );
         return;
       }
+      // Queued before the person's 熊宝 account was cut, or being answered as it was: it is not gone
+      // on with, and they are told so where they wrote.
+      const cut = async (): Promise<boolean> => {
+        if (!(await stoppedInQueue(tenant))) return false;
+        await deps.store.setInbox(row.id, "failed", QUEUED_CUT_REASON);
+        const line = { id: `inbound-cut-${row.id}`, text: QUEUED_CUT_REASON };
+        const untold = (error: unknown) =>
+          console.error(
+            JSON.stringify({
+              type: "delivery-cut-untold",
+              id: row.id,
+              error: error instanceof Error ? error.message : String(error),
+            }),
+          );
+        const { agentId, threadId } = row;
+        await deps
+          .say?.({ tenantId: tenant, agentId, threadId, ...line })
+          .catch(untold);
+        await notify(row, { ...line, kind: "reply" }).catch(untold);
+        return true;
+      };
       if (!(await deps.authoriseScope(row))) {
-        await deps.store.setInbox(
-          row.id,
-          "failed",
-          "Conversation access has been revoked.",
-        );
+        await deps.store.moveInbox(row, "failed", await refusedBecause(row));
         return;
       }
       if (row.bindingId) {
@@ -1035,15 +1081,16 @@ export function createDeliveryRouter(deps: {
           binding.agentId !== row.agentId ||
           binding.threadId !== row.threadId
         ) {
-          await deps.store.setInbox(
-            row.id,
+          await deps.store.moveInbox(
+            row,
             "failed",
             "The source connection changed or was disconnected.",
           );
           return;
         }
       }
-      await deps.store.setInbox(row.id, "running");
+      if (await cut()) return;
+      if (!(await deps.store.moveInbox(row, "running"))) return;
       try {
         const result = await deps.runTurn({
           ownerUserId: row.ownerUserId,
@@ -1060,7 +1107,7 @@ export function createDeliveryRouter(deps: {
         if (result.replyText)
           await notify(row, {
             id: row.id,
-            text: result.replyText,
+            text: replyShown(result),
             kind: "reply",
           });
         await deps.store.setInbox(row.id, "sent");
@@ -1073,6 +1120,7 @@ export function createDeliveryRouter(deps: {
         });
       } catch (error) {
         if (!(await owns())) return;
+        if (await cut().catch(() => false)) return;
         await deps.store.setInbox(
           row.id,
           "failed",
@@ -1080,6 +1128,10 @@ export function createDeliveryRouter(deps: {
             ? error.message
             : "The agent turn failed. Inspect the conversation before retrying.",
         );
+        // A reason meant for the person is sent back the way their message came: an SMS has no reply to
+        // carry it.
+        if (error instanceof DeliveryRefusedError)
+          await notify(row, { id: row.id, text: error.message, kind: "reply" });
         throw error;
       }
       return;
@@ -1127,11 +1179,7 @@ export function createDeliveryRouter(deps: {
     }
     if (current.state !== "queued") return;
     if (!(await deps.authoriseScope(current))) {
-      await deps.store.setOutbox(
-        current.id,
-        "failed",
-        "Conversation access has been revoked.",
-      );
+      await deps.store.refuseOutbox(current.id, await refusedBecause(current));
       return;
     }
     const row = await deps.store.startOutbox(current.id);
@@ -1388,8 +1436,10 @@ export function createDeliveryRouter(deps: {
         };
         schedule();
         try {
-          await runAsTenant(tenant, () =>
-            deliver(item, tenant, controller.signal, owns),
+          await runWaitingAsTenant(tenant, item.createdAt, () =>
+            withQueuedSignIn(item, tenant, () =>
+              deliver(item, tenant, controller.signal, owns),
+            ),
           );
           if (!lost)
             await deps.queue.finish({ kind, key: item.key, owner: deps.owner });

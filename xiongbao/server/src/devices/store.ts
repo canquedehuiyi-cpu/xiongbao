@@ -10,7 +10,7 @@ import {
   users,
 } from "../db/schema";
 import type { QuotaService } from "../quota/limits";
-import { isAccessRevoked } from "../tenant/access";
+import { accessNotRevoked, isAccessRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
 
 /**
@@ -413,6 +413,8 @@ export function createDeviceStore(
                 eq(devicePairCodes.code, input.code.trim().toUpperCase()),
                 isNull(devicePairCodes.usedAt),
                 gt(devicePairCodes.expiresAt, new Date()),
+                // A computer let in during a ban would come alive the moment it is lifted.
+                accessNotRevoked(devicePairCodes.tenantId),
               ),
             )
             .returning({

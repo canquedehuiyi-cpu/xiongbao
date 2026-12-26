@@ -27,6 +27,15 @@ test("an answer is drawn under the id the server stores it as", () => {
   );
 });
 
+test("a question given back takes its next answer under the id it names", () => {
+  const message = answerMessage(
+    { ...question, answerId: "person-response:q1:again" },
+    "Nov 6",
+  );
+  expect(message.id).toBe("person-response:q1:again");
+  expect(shownAnswer(message).content).toBe("Nov 6");
+});
+
 test("an answer shows only what the person wrote", () => {
   const shown = shownAnswer(answerMessage(question, "Nov 5\n\nand ship it"));
   expect(shown.content).toBe("Nov 5\n\nand ship it");

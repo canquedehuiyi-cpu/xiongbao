@@ -12,6 +12,7 @@ import {
 } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { memorySources, personalMemories } from "../db/schema/memory";
+import { consentGiven } from "../legal/gate";
 import { accessNotRevoked } from "../tenant/access";
 import { lockDefaults, recordOptOut, sourceServerId } from "./defaults";
 import {
@@ -439,7 +440,10 @@ export function createMemoryStore(database: Database) {
         });
       });
     },
-    /** A banned person's are left out (spec J5), as they stand: due again once the ban is lifted. */
+    /**
+     * A banned person's are left out (spec J5), as they stand: due again once the ban is lifted. So are
+     * those of somebody who has not agreed to the terms (`legal/gate.ts`), until they do.
+     */
     async dueSources(limit = 5) {
       return database
         .select()
@@ -449,6 +453,7 @@ export function createMemoryStore(database: Database) {
             eq(memorySources.enabled, true),
             lte(memorySources.nextSyncAt, new Date()),
             accessNotRevoked(memorySources.ownerUserId),
+            consentGiven(memorySources.ownerUserId),
           ),
         )
         .limit(Math.min(limit, 10));
@@ -469,6 +474,7 @@ export function createMemoryStore(database: Database) {
             eq(memorySources.enabled, true),
             // Asked again: the sources listed before this one may have taken minutes to answer.
             accessNotRevoked(memorySources.ownerUserId),
+            consentGiven(memorySources.ownerUserId),
             or(
               sql`${memorySources.syncStatus} <> 'running'`,
               lte(memorySources.nextSyncAt, now),

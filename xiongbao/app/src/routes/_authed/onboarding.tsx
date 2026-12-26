@@ -13,6 +13,7 @@ import {
   HANDED_TO_YOU,
 } from "@/components/approvals/ask-first-copy";
 import { SourcesStep } from "@/components/avatar/avatar-sources";
+import { AccountLinkGuide } from "@/components/onboarding/account-link-guide";
 import { AskFirstSwitch } from "@/components/onboarding/ask-first-switch";
 import { IntroReel } from "@/components/onboarding/demos/intro-reel";
 import { ModelLibraryGuide } from "@/components/onboarding/model-library-guide";
@@ -58,6 +59,19 @@ function stepForNumber(step: number | undefined): StepId | null {
   const found = Object.entries(STEP_NUMBER).find(([, at]) => at === step);
   return found ? (found[0] as StepId) : null;
 }
+
+/**
+ * Where onboarding lets somebody out. Everything but the app itself is a screen a guide on a step
+ * points at, which the person can only reach once onboarding is finished.
+ */
+const WAYS_OUT = {
+  "/": undefined,
+  // 设置 › 员工与模型, at the model library.
+  "/settings/models": "model-library",
+  // 设置 › 账户与外观, at the 熊宝账号 section.
+  "/settings": "xiongbao-account",
+} as const;
+type WayOut = keyof typeof WAYS_OUT;
 
 /**
  * The step somebody was last on. Kept in the history entry Continue pushed (`onboardingFrom`), so
@@ -237,7 +251,8 @@ function RouteComponent() {
    */
   const cameFrom = (location.state as OnboardingEntry).onboardingFrom;
   const move = (to: string, way: "forward" | "back") => {
-    if (!isStepId(to)) return;
+    // On the way out there is no other step to go to: a finished person's onboarding opens the app.
+    if (!isStepId(to) || leavingBy.current) return;
     if (way === "back" && cameFrom === to) {
       router.history.back();
       return;
@@ -255,20 +270,31 @@ function RouteComponent() {
   /*
    * THE WAY OUT IS THE LAST STEP'S BUTTON. On the name step, Get started saves the name first. Then
    * completion is saved, the orb or the button plays its finish, the page fades, and the app opens.
-   * A completion that fails is said on the step, and the button can be pressed again.
+   * A guide on a step can lead out too, to the screen it points at. A completion that fails is said
+   * once, above the buttons of the step it was pressed on, and any way out can be pressed again.
    */
   const reduced = useReducedMotion() === true;
   const [finished, setFinished] = React.useState(false);
   const [leaving, setLeaving] = React.useState(false);
+  const [wayOut, setWayOut] = React.useState<{ to: WayOut; from: StepId }>();
+  const destination = wayOut?.to ?? "/";
   /*
-   * Where the fade lands. The model guide's way out goes to the model library on 设置 › 员工与模型
-   * (`/settings/models#model-library`), which the person can only reach once onboarding is finished.
+   * ONE WAY OUT AT A TIME, and the first one taken stays taken: a name or a step still being saved
+   * finishes by asking for the app, which must not turn round somebody already on their way to
+   * settings. A ref, because that save asks from the render it started in.
    */
-  const [destination, setDestination] = React.useState<
-    "/" | "/settings/models"
-  >("/");
-  const finish = async () => {
-    await complete.mutateAsync(undefined);
+  const leavingBy = React.useRef(false);
+  const finish = async (to: WayOut = "/") => {
+    if (leavingBy.current) return;
+    leavingBy.current = true;
+    setWayOut({ to, from: current });
+    try {
+      await complete.mutateAsync(undefined);
+    } catch {
+      // `complete.error` holds it, and the step says it.
+      leavingBy.current = false;
+      return;
+    }
     setFinished(true);
     await new Promise((resolve) =>
       setTimeout(resolve, reduced ? 150 : FINISH_MS),
@@ -279,16 +305,13 @@ function RouteComponent() {
     if (!leaving) return;
     // Navigation must also complete in a background tab, where animation frames may pause.
     const timer = setTimeout(
-      () =>
-        destination === "/settings/models"
-          ? navigate({ to: "/settings/models", hash: "model-library" })
-          : navigate({ to: "/" }),
+      () => navigate({ to: destination, hash: WAYS_OUT[destination] }),
       reduced ? 0 : 300,
     );
     return () => clearTimeout(timer);
   }, [leaving, navigate, reduced, destination]);
 
-  const name = useNameStep({ finish, finished });
+  const name = useNameStep({ finish: () => finish(), finished });
   /*
    * The checklist says whether there is a Bot computer, and the intro shows one only where there
    * is. Until it answers, the usual case: a computer that is there.
@@ -298,14 +321,15 @@ function RouteComponent() {
     checklist?.rows.find((row) => row.id === "computer")?.status ===
     "needs_setup";
 
-  const finishFailed = complete.error ? (
-    <p
-      className="text-sm text-center text-destructive lg:text-left"
-      role="alert"
-    >
-      {complete.error.message || "没能完成设置，请重试。"}
-    </p>
-  ) : undefined;
+  const finishFailed =
+    complete.error && wayOut?.from === current ? (
+      <p
+        className="text-sm text-center text-destructive lg:text-left"
+        role="alert"
+      >
+        {complete.error.message || "没能完成设置，请重试。"}
+      </p>
+    ) : undefined;
 
   const after = (id: StepId): StepId | undefined => ids[ids.indexOf(id) + 1];
   const sourcesNext = after("sources");
@@ -316,8 +340,7 @@ function RouteComponent() {
         connecting={complete.isPending && destination === "/settings/models"}
         onConnect={() => {
           // Finishing comes first: every screen behind it sends somebody unfinished straight back.
-          setDestination("/settings/models");
-          void finish().catch(() => setDestination("/"));
+          void finish("/settings/models");
         }}
       />,
     ),
@@ -325,7 +348,7 @@ function RouteComponent() {
       sourcesNext ? STEP_NUMBER[sourcesNext] : STEP_NUMBER.sources,
       () => {
         if (sourcesNext) move(sourcesNext, "forward");
-        else void finish().catch(() => undefined);
+        else void finish();
       },
     ),
     name,
@@ -337,13 +360,9 @@ function RouteComponent() {
   const lastId = ids[ids.length - 1];
   const steps: OnboardingStep[] = ids.map((id) => {
     const step = byId[id];
-    // The sources step finishes from its own buttons; a completion that fails there is said too.
-    if (id === "sources")
-      return id === lastId
-        ? { ...step, notice: step.notice ?? finishFailed }
-        : step;
-    if (id !== lastId || id === "name") return step;
-    const out = () => void finish().catch(() => undefined);
+    // The sources and name steps finish from their own buttons.
+    if (id !== lastId || id === "sources" || id === "name") return step;
+    const out = () => void finish();
     return {
       ...step,
       primaryLabel: finished ? "都好了" : (step.primaryLabel ?? "开始使用"),
@@ -355,7 +374,6 @@ function RouteComponent() {
       secondary: step.secondary
         ? { label: step.secondary.label, onClick: out }
         : undefined,
-      notice: step.notice ?? finishFailed,
     };
   });
 
@@ -371,6 +389,18 @@ function RouteComponent() {
       transition={{ duration: reduced ? 0 : 0.3, ease: "easeOut" }}
     >
       <OnboardingWizard
+        notice={
+          <>
+            {finishFailed}
+            <AccountLinkGuide
+              busy={complete.isPending || finished}
+              leaving={
+                destination === "/settings" && (complete.isPending || finished)
+              }
+              onLink={() => void finish("/settings")}
+            />
+          </>
+        }
         onMove={(to, way) => move(to, way)}
         stepId={current}
         steps={steps}

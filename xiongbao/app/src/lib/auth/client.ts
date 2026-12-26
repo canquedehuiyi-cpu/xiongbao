@@ -35,14 +35,18 @@ export async function signInWith(
   start: (input: {
     provider: string;
     callbackURL: string;
+    errorCallbackURL: string;
   }) => Promise<SocialResult> = (input) =>
     authClient.signIn.social(input as never) as Promise<SocialResult>,
   // Where the browser returns to. Defaults to the origin, which is what every caller without
   // somewhere particular to resume has always got. Same origin as the app, so Better Auth's
   // trusted-origin check treats it as it treated the bare origin.
   callbackURL: string = window.location.origin,
+  // A refusal comes back to the sign-in screen, which says it in words (`sign-in-refusal.ts`).
+  // Without this it lands on Better Auth's own error page.
+  errorCallbackURL: string = new URL("/sign", callbackURL).toString(),
 ) {
-  const result = await start({ provider, callbackURL });
+  const result = await start({ provider, callbackURL, errorCallbackURL });
 
   if (result.error) {
     // Naming the provider matters more with three buttons than it did with one: "Could not start
@@ -114,6 +118,16 @@ export async function signInWithEmail(
   }
 }
 
+export type SignUpInput = {
+  name: string;
+  email: string;
+  password: string;
+  /** The code from the invitation link, where registering needs one. */
+  invitation?: string;
+  /** The version of the terms and the privacy policy this person has just agreed to. */
+  legalVersion?: string;
+};
+
 /**
  * Create the account, and sign into it in the same breath.
  *
@@ -123,12 +137,8 @@ export async function signInWithEmail(
  * signing in are the same card rather than two forms: both end with a session.
  */
 export async function signUpWithEmail(
-  input: { name: string; email: string; password: string },
-  start: (input: {
-    name: string;
-    email: string;
-    password: string;
-  }) => Promise<EmailResult> = (body) =>
+  input: SignUpInput,
+  start: (input: SignUpInput) => Promise<EmailResult> = (body) =>
     authClient.signUp.email(body) as Promise<EmailResult>,
 ): Promise<void> {
   const result = await start(input);

@@ -1,10 +1,12 @@
 import { afterAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
+import { ATTEMPTS } from "../src/approvals/lines";
 import { createDatabase } from "../src/db/client";
 import {
   acpTurns,
   agents,
+  approvalRequests,
   responsibilities,
   responsibilityEvents,
   responsibilityRuns,
@@ -15,6 +17,7 @@ import {
   threadRuns,
   threads,
   users,
+  workItems,
 } from "../src/db/schema";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
@@ -343,6 +346,9 @@ test("a chat card whose turn is over is closed; one whose turn is running or wai
     fresh: randomUUID(),
     unwrittenToday: randomUUID(),
     unwrittenForDays: randomUUID(),
+    decided: randomUUID(),
+    answered: randomUUID(),
+    gaveUp: randomUUID(),
   };
   const stale = 60 * 60_000;
   const threadOf = (key: string) => `${suite}-thread-${key}`;
@@ -430,8 +436,47 @@ test("a chat card whose turn is over is closed; one whose turn is running or wai
   // ...but no turn runs for days without writing one.
   await chatCard("unwrittenForDays", { ageMs: 3 * 24 * 60 * 60_000 });
 
+  // The turn asked something and ended there. Its person has decided or answered, and the turn that
+  // carries on is still to come, however long it waits for their computer or their agreement.
+  const continuation = (key: keyof typeof chat) => ({
+    runId: `${runOf(key)}-asked`,
+    cardRef: runOf(key),
+  });
+  const decision = async (key: "decided" | "gaveUp", attempts: number) => {
+    await chatCard(key, { ageMs: 3 * 24 * 60 * 60_000, turn: "finished" });
+    const id = `${suite}-approval-${key}`;
+    await runAsTenant(tenant, async () => {
+      await database.insert(approvalRequests).values({
+        id,
+        ownerUserId: tenant,
+        runId: runOf(key),
+        toolCallId: "call",
+        actionDigest: "digest",
+        action: { continuation: continuation(key) } as never,
+        status: "approved",
+      });
+      await database
+        .insert(workItems)
+        .values({ kind: "approval.resume", key: id, attempts });
+    });
+  };
+  await decision("decided", 0);
+  await decision("gaveUp", ATTEMPTS["approval.resume"]);
+  await chatCard("answered", { ageMs: stale, turn: "finished" });
+  await runAsTenant(tenant, () =>
+    database.insert(workItems).values({
+      kind: "person.response",
+      key: `${suite}-answer`,
+      payload: { question: continuation("answered") },
+    }),
+  );
+
   await projector.reclaimAbandoned({ olderThanMs: 10 * 60_000 });
 
+  expect(await statusOf(chat.decided)).toBe("running");
+  expect(await statusOf(chat.answered)).toBe("running");
+  // It is not coming any more.
+  expect(await statusOf(chat.gaveUp)).toBe("failed");
   expect(await statusOf(chat.over)).toBe("failed");
   expect(await statusOf(chat.interrupted)).toBe("failed");
   expect(await statusOf(chat.legacy)).toBe("failed");

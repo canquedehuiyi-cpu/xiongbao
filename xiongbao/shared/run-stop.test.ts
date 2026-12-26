@@ -14,6 +14,10 @@ import {
  */
 test("认出三种停下", () => {
   expect(runStopReasonOf(RUN_ENDED_EARLY)).toEqual({ reason: "ended_early" });
+  // 以前存下的记录是这一句。
+  const before = "The Bot stopped before it finished answering. Try again.";
+  expect(runStopReasonOf(before)).toEqual({ reason: "ended_early" });
+  expect(isBareRunStop(before)).toBe(true);
   expect(runStopReasonOf(SEGMENT_LIMIT_MESSAGE)).toEqual({
     reason: "segment_limit",
   });
@@ -26,6 +30,11 @@ test("认出三种停下", () => {
     ),
   ).toEqual({ reason: "timeout", seconds: 90 });
   expect(runStopReasonOf("ECONNRESET")).toBeNull();
+});
+
+test("提前结束不叫人重做：前面的动作可能已经做了", () => {
+  expect(RUN_ENDED_EARLY).toContain("请先核对");
+  expect(RUN_ENDED_EARLY).not.toMatch(/再试|重试|Try again/);
 });
 
 test("外面包了一层前缀也认得出", () => {

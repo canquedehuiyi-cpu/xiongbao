@@ -16,22 +16,24 @@
  * 在安静时段里这一次不做，下一次排到时段结束；受每天次数上限管：和巡检合起来数，超了这一次不做。
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { EmptyTurnError, type TurnRunner } from "@xiongbao/toolkit/run-turn";
 import {
   type HeartbeatSettings,
   isHeartbeatQuiet,
 } from "../../../shared/heartbeat";
-import { BotPausedError } from "../agents/lifecycle";
+import { BotPausedError, workVoided } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { AuditInitiator } from "../audit";
 import type { AgentChannel } from "../channels/routes";
 import type { TaskProjector } from "../tasks/projector";
 import {
   assertPersonTenant,
-  runAsTenant,
+  runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkQueue } from "../work/queue";
 import { type SignInOfWork, withWorkSignIn } from "../xiongbao-account/sign-in";
@@ -57,6 +59,7 @@ export type HeartbeatSkip =
   | "off_person"
   | "paused"
   | "off_admin"
+  | "consent_due"
   | "quota"
   | "capped"
   | "unreachable"
@@ -350,9 +353,12 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
               // 看板上的卡由这里决定开不开：没事的这一次不开。
               cardOwnedByCaller: true,
             });
-          ({ replyText: reply } = await (signIn
+          const said = await (signIn
             ? withWorkSignIn(payload.ownerUserId, signIn.via, turn)
-            : turn()));
+            : turn());
+          // 本人叫停的：说了一半的话不当成有事去告诉他。
+          if (said.stopped) throw new Error(RUN_ENDED_EARLY);
+          reply = said.replyText;
         } catch (cause) {
           if (!(cause instanceof EmptyTurnError)) throw cause;
           // 什么也没说就收工，和只回 HEARTBEAT_OK 一样是没事。
@@ -366,7 +372,9 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
       if (claimed > 0) outcome = "acted";
     } catch (cause) {
       outcome = "failed";
-      if (cause instanceof BotPausedError) {
+      // 本人的账号停用了，这一次被打断：不是暂停，更不是「没事」。
+      const voided = await workVoided(payload.ownerUserId);
+      if (cause instanceof BotPausedError && !voided) {
         error = cause.message;
         // 被暂停的员工醒来没做事，不算一次失败的心跳。
         report.skipped.push({ key, reason: "paused" });
@@ -376,14 +384,13 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
         });
         return;
       }
-      error =
-        cause instanceof HeadlessToolSuspension
+      error = voided
+        ? VOIDED_REASON
+        : cause instanceof Error
           ? cause.message
-          : cause instanceof Error
-            ? cause.message
-            : String(cause);
+          : String(cause);
       // 停下来等人批准的，不算失败：它已经把等的话留在对话里了。
-      if (cause instanceof HeadlessToolSuspension) outcome = "acted";
+      if (cause instanceof HeadlessToolSuspension && !voided) outcome = "acted";
     }
     await deps.store.finishRun(runId, {
       outcome,
@@ -446,7 +453,8 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
       }, leaseMs / 3);
       renew.unref?.();
       try {
-        await runAsTenant(tenant, () =>
+        // 停用期间到点的不补做：从它该醒的那一刻起，本人的账号一直没停过才做；下一次照样排上。
+        await runWaitingAsTenant(tenant, new Date(payload.scheduledFor), () =>
           beat(
             tenant,
             payload as HeartbeatPayload,

@@ -1,7 +1,8 @@
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { computerWaits } from "../db/schema/computer-waits";
-import { runAsTenant } from "../tenant/context";
+import { consentGiven } from "../legal/gate";
+import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
 import type { ComputerSeat } from "./computer-key";
 import type { ComputerGateway } from "./gateway";
 
@@ -54,6 +55,8 @@ export type ComputerWaitStore = {
   }): Promise<ComputerWaitRecord>;
   /** Take one wait for the caller alone. False when somebody else has it or it is finished. */
   claim(id: string): Promise<boolean>;
+  /** Whether one taken is still being carried on: the cut of its person's 熊宝 account ends it at once. */
+  held(id: string): Promise<boolean>;
   /** Take the waits that are due, from every tenant, for the sweep. */
   claimDue(input: { limit: number }): Promise<ComputerWaitRecord[]>;
   /** The person has not answered yet: give it back, without counting a try. */
@@ -100,6 +103,16 @@ export function createComputerWaitStore(
         .returning({ id: computerWaits.id });
       return rows.length > 0;
     },
+    async held(id) {
+      const rows = await database
+        .select({ id: computerWaits.id })
+        .from(computerWaits)
+        .where(
+          and(eq(computerWaits.id, id), eq(computerWaits.status, "resuming")),
+        )
+        .limit(1);
+      return rows.length > 0;
+    },
     async claimDue({ limit }) {
       // The platform's frame reads and updates every tenant's rows; each is carried on in its own.
       return runAsTenant("platform", () => {
@@ -109,6 +122,8 @@ export function createComputerWaitStore(
           .where(
             and(
               sql`${computerWaits.createdAt} <= now() - (${graceMs} * interval '1 millisecond')`,
+              // Looking at a cloud computer starts it, so it waits for its person to agree to the terms.
+              consentGiven(computerWaits.tenantId),
               or(
                 eq(computerWaits.status, "waiting"),
                 and(
@@ -147,7 +162,10 @@ export function createComputerWaitStore(
           leaseUntil: null,
           status: sql`case when ${computerWaits.attempts} + 1 >= ${MAX_RESUME_ATTEMPTS} then 'done' else 'waiting' end`,
         })
-        .where(eq(computerWaits.id, id))
+        // Not one ended meanwhile (its person's 熊宝 account was cut): that is not opened again.
+        .where(
+          and(eq(computerWaits.id, id), eq(computerWaits.status, "resuming")),
+        )
         .returning({ attempts: computerWaits.attempts });
       return (row?.attempts ?? 0) >= MAX_RESUME_ATTEMPTS;
     },
@@ -346,7 +364,9 @@ export function createComputerWaitSweep(deps: {
       const due = await deps.store.claimDue({ limit: deps.batch ?? 10 });
       const started: Promise<void>[] = [];
       for (const wait of due) {
-        const one = runAsTenant(wait.tenantId, async () => {
+        const { tenantId, createdAt } = wait;
+        // The computer is read over the network: the person may be out and back in meanwhile.
+        const one = runWaitingAsTenant(tenantId, createdAt, async () => {
           let reading: Reading;
           try {
             const seat = await deps.gateway.seatFor(
@@ -370,6 +390,9 @@ export function createComputerWaitSweep(deps: {
             return;
           }
           try {
+            // Reading the computer takes a while, and the wait may have been ended in the meantime: its
+            // person has been told that it does not go on.
+            if (!(await deps.store.held(wait.id))) return;
             await deps.resume(wait, JSON.stringify(reading.result));
             await deps.store.finish(wait.id);
           } catch (error) {

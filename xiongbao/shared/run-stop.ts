@@ -5,7 +5,7 @@
  * （`app/src/lib/tasks/delivery.ts`）、失败交接的「停在哪」（`server/src/tasks/failure-handoff.ts`）和
  * 复盘日志的错误类别（`server/src/learning/retrospect.ts`）。
  *
- * 两句英文常量是 headless 运行（`toolkit/src/headless-tools.ts`）抛出的错误原文，也定义在这里：toolkit 依赖
+ * 两句常量是 headless 运行（`toolkit/src/headless-tools.ts`）抛出的错误原文，也定义在这里：toolkit 依赖
  * shared，shared 不依赖 toolkit，浏览器也能从这里读到它们。
  */
 
@@ -14,10 +14,28 @@
  *
  * It used to read "Remote agent ended without a terminal event.", in red under the message: seen on
  * XiongBao Desktop when the LangGraph harness died on a provider's refusal it did not catch. The
- * harness now ends every run with an error of its own, so this is for a Bot that still does not.
+ * harness now ends every run with an error of its own, so this is for a Bot that still does not, and for
+ * a turn stopped from outside, as when the account behind it is disconnected. It does not say "try
+ * again": the turn may have come after an action that was already carried out.
  */
 export const RUN_ENDED_EARLY =
+  "员工还没说完就停下了。前面的动作可能已经做了，请先核对，再决定要不要继续。";
+/** 以前的说法，存着的记录里还有，旧版的模型服务也还会发，照样认。 */
+const RUN_ENDED_EARLY_BEFORE =
   "The Bot stopped before it finished answering. Try again.";
+const endedEarly = [RUN_ENDED_EARLY, RUN_ENDED_EARLY_BEFORE];
+
+/**
+ * 一轮的回复送到别处（聊天软件、会话列表、叫它做事的员工）时怎么写：没说完就停下的，先写明没说完，再是说到的地方。
+ * 写在前面，太长截断时也还在。
+ */
+export const replyShown = (reply: {
+  replyText: string;
+  stopped?: boolean;
+}): string =>
+  reply.stopped && reply.replyText !== RUN_ENDED_EARLY
+    ? `${RUN_ENDED_EARLY}\n\n${reply.replyText}`
+    : reply.replyText;
 
 /** What the run's error says when a turn used up its rounds of tool calls. A host may recognise it. */
 export const SEGMENT_LIMIT_MESSAGE =
@@ -49,7 +67,8 @@ const BARE_TIMEOUT = /^The routine's turn was stopped after \d+s\.$/;
 export function runStopReasonOf(
   error: string,
 ): { reason: RunStopReason; seconds?: number } | null {
-  if (error.includes(RUN_ENDED_EARLY)) return { reason: "ended_early" };
+  if (endedEarly.some((said) => error.includes(said)))
+    return { reason: "ended_early" };
   if (error.includes(SEGMENT_LIMIT_MESSAGE)) return { reason: "segment_limit" };
   const timeout = TIMEOUT.exec(error);
   if (timeout) return { reason: "timeout", seconds: Number(timeout[1]) };
@@ -78,7 +97,7 @@ export function runStopText(stop: {
 export function isBareRunStop(error: string): boolean {
   const text = error.trim();
   return (
-    text === RUN_ENDED_EARLY ||
+    endedEarly.includes(text) ||
     text === SEGMENT_LIMIT_MESSAGE ||
     BARE_TIMEOUT.test(text)
   );
