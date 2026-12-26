@@ -360,6 +360,16 @@ export type ApprovalCandidate = {
    * 对话里都允许」绑定的是它，所以不会漂到另一个账号上。没给时用 `account`（见 {@link accountBindingOf}）。
    */
   accountBinding?: string;
+  /**
+   * The paired computer the call goes to (`registered_devices.device_id`), in device mode, where the
+   * next call of the same coworker can go to another of the person's computers. Part of the action,
+   * so an approval for one computer is not carried out on another; an approval kept before computers
+   * were named has none, and is asked about again rather than guessed at.
+   *
+   * Beside the target, not in it: what a "no" covers (`equivalenceOf`), which rules and floors apply
+   * and which standing answer covers a call are not about the computer.
+   */
+  machine?: string;
 };
 
 /** 一个动作的账号按什么绑定：稳定绑定，没有时是它的名字；不点名账号时为 undefined。 */
@@ -921,6 +931,7 @@ export function approvalAction(candidate: ApprovalCandidate): ApprovalAction {
         target: candidate.target,
         // 只在有账号时才加，所以账号出现之前打开的请求摘要不变。
         ...(candidate.account ? { account: candidate.account } : {}),
+        ...(candidate.machine ? { machine: candidate.machine } : {}),
       }),
     )
     .digest("hex");

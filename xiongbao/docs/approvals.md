@@ -32,6 +32,14 @@ an ordinary click on a site does not let the Bot press that site's Send or Place
 and a rule you type in Settings, or a team rule, doesn't open a kind either. A rule that asks or hands
 off always applies.
 
+**On your own computers, Allow once is for one computer.** With more than one paired, a Bot's next step
+can go to another of them: another task of it started, the server restarted, or you removed the first
+one. What you allowed on one is then not done on the other: the Bot is told that it changed, and asks
+again. A request opened by a version that didn't note the computer is asked again too. **Allow for this
+conversation** and **Always allow here** are for all your computers, and so is **Deny**: until you write
+again, the Bot doesn't try the same action on another one. Operating the desktop, and a sensitive step
+in it, only ever offer Allow once and Deny.
+
 ## What asks
 
 | What the Bot is about to do | How it is recognised |
