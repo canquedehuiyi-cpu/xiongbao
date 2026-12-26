@@ -88,7 +88,13 @@ const register = async (code: string, name: string) => {
   const response = await fetch(`${SITE}/api/runner/register`, {
     method: "POST",
     headers: { origin: SITE, "content-type": "application/json" },
-    body: JSON.stringify({ code, deviceId: `pc-${randomUUID()}`, name }),
+    // #181 起，没说自己会把各账号分开放的设备端一律不让配对；旧服务端不看这一项。
+    body: JSON.stringify({
+      code,
+      deviceId: `pc-${randomUUID()}`,
+      name,
+      keepsAccountsApart: true,
+    }),
   });
   return { status: response.status, json: await response.json() };
 };

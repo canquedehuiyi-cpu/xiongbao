@@ -233,6 +233,8 @@ const pair = async (code: string) => {
     code,
     deviceId: `pc-${randomUUID()}`,
     name: "演练电脑",
+    // #181 起，没说自己会把各账号分开放的设备端一律不让配对；旧服务端不看这一项。
+    keepsAccountsApart: true,
   });
   return answer.status === 201 ? (answer.json.token as string) : undefined;
 };
