@@ -523,6 +523,14 @@ export const auditEventTypes = [
   "person.role_changed",
   "person.access_revoked",
   "person.access_restored",
+  /*
+   * How somebody new came to have an account while public sign-up is closed, and somebody closing their
+   * own. The invitation rows carry the address, never the link's code.
+   */
+  "person.invited",
+  "person.invitation_revoked",
+  "person.invitation_accepted",
+  "person.closed_account",
   "platform.tenant_suspended",
   "platform.tenant_restored",
   /*

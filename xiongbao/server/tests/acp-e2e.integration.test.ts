@@ -435,7 +435,7 @@ async function deployment(
         await projector.finished({
           tenantId: turn.tenantId,
           runRef: turn.runRef,
-          failed: true,
+          failed: turn.status !== "done",
           onlyUnsettled: true,
         });
     },
@@ -603,7 +603,7 @@ async function deployment(
     agentId: string,
     threadId: string,
     text: string,
-    { fromPage = false } = {},
+    { fromPage = false, takesMs = 0 } = {},
   ) => {
     const employee = await runAsTenant(hirer.id, () =>
       loadDeviceAcpEmployee(database, agentId),
@@ -615,7 +615,10 @@ async function deployment(
     const agent = new RunBuiltAgent(
       { agentId, description: employee.name },
       device,
-      async () => device.clone(),
+      async () => {
+        await Bun.sleep(takesMs);
+        return device.clone();
+      },
     );
     const input: RunAgentInput = {
       threadId,
@@ -1802,6 +1805,11 @@ describe("an external employee, end to end", () => {
       await until(() => next.state.done, "the second message to be queued");
       await Bun.sleep(300);
       const [approval] = await d.approvalRows();
+      // The board says so too: it goes on, and waits for its person.
+      expect((await d.card(run.runId))[0]).toMatchObject({
+        status: "needs_action",
+        pendingApprovalId: approval?.id,
+      });
       const decided = await d.call(
         "POST",
         `/approvals/${approval?.id}/decision`,
@@ -1824,6 +1832,72 @@ describe("an external employee, end to end", () => {
           async () => (await d.card(runId))[0]?.status === "awaiting_review",
           "its card to wait for the review",
         );
+    }, 60_000);
+
+  test("messages that come in while the employee talks: not a word is lost or said twice, and its connection stays", async () => {
+    const words = Array.from({ length: 120 }, (_, at) => `<${at}>`);
+    const { d, threadId, agentId, run } = await atWork(
+      [
+        { update: chunk("在做。") },
+        ...words.flatMap((word) => [{ update: chunk(word) }, { sleepMs: 5 }]),
+      ],
+      { fromPage: true },
+    );
+    for (const text of ["再做第二件", "再做第三件"]) {
+      await Bun.sleep(150);
+      await d.say(agentId, threadId, text, { fromPage: true, takesMs: 60 });
+    }
+    await until(async () => {
+      await d.beat();
+      const rows = await d.turnRows(agentId);
+      return rows.length === 3 && rows.every(({ status }) => status === "done");
+    }, "all three to be done");
+    let said = "";
+    await until(async () => {
+      said = JSON.stringify(await d.threadEvents(threadId));
+      return said.includes(words.at(-1) as string);
+    }, "its last word");
+    expect(
+      words.map((word) => [word, said.split(word).length - 1] as const),
+    ).toEqual(words.map((word) => [word, 1] as const));
+    expect(d.closed).toEqual([]);
+    expect((await d.card(run.runId))[0]?.status).toBe("awaiting_review");
+  }, 60_000);
+
+  for (const [how, asked] of Object.entries({
+    "asked from the page": { fromPage: true },
+    "started once its computer was back": { fromPage: true, away: true },
+  }))
+    test(`what the employee changed before a second message came in is on its card (${how})`, async () => {
+      const { d, threadId, agentId, run } = await atWork(
+        [
+          { update: chunk("在做。") },
+          { update: edit("edit-1", "src/login.ts", "a\n", "b\nc\n") },
+          { sleepMs: 1_500 },
+          { update: edit("edit-2", "package.json", "x\n", "z\n") },
+          { update: chunk("第一件做完了。") },
+        ],
+        asked,
+      );
+      await Bun.sleep(300);
+      await d.say(agentId, threadId, "再做第二件", { fromPage: true });
+      expect((await d.card(run.runId))[0]?.status).toBe("running");
+      await until(async () => {
+        await d.beat();
+        return (await d.card(run.runId))[0]?.status === "awaiting_review";
+      }, "its card to wait for the review");
+      expect((await d.card(run.runId))[0]?.deliverableRef).toMatchObject({
+        components: [
+          {
+            args: {
+              files: [
+                { path: "src/login.ts", added: 2, removed: 1 },
+                { path: "package.json", added: 1, removed: 1 },
+              ],
+            },
+          },
+        ],
+      });
     }, 60_000);
 
   const cuts = Object.keys(ways).filter((way) => way !== "its person's Stop");

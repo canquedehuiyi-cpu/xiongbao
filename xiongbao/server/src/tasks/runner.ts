@@ -293,6 +293,8 @@ export function createTaskRunner(deps: {
       leaseMs: TASK_LEASE_MS,
       limit: 1,
       maxAttempts: TASK_RUNS,
+      // Started before the terms changed, and asked for once.
+      keepUntilAgreed: true,
     });
     if (!item) return false;
     const held = { kind: PROACTIVE_TASK_KIND, key: item.key, owner };

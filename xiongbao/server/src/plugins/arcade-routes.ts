@@ -98,13 +98,21 @@ export async function settledStatus(
   return answer;
 }
 
-/** 没有会话的浏览器去登录，登录后前端把它送回验证地址（`app/src/lib/auth/resume.ts`）。 */
+/**
+ * 没有会话的浏览器去登录，登录后前端把它送回验证地址（`app/src/lib/auth/resume.ts`）。公司登录被拒时也可能先
+ * 被送到验证地址，带着 `error`：一起带过去，登录页才说得出原因（`app/src/lib/auth/sign-in-refusal.ts`）。
+ */
 export function signInUrlFor(
   appUrl: string | undefined,
   flowId: string,
+  error?: string,
 ): string {
   const base = `${appUrl?.replace(/\/+$/, "") ?? ""}/sign`;
-  return flowId ? `${base}?flow_id=${encodeURIComponent(flowId)}` : base;
+  const query = new URLSearchParams({
+    ...(flowId ? { flow_id: flowId } : {}),
+    ...(error ? { error } : {}),
+  }).toString();
+  return query ? `${base}?${query}` : base;
 }
 
 /** 厂商与本部署写给运维的句子不给普通成员看（不点名提供商）。 */
@@ -512,7 +520,10 @@ export function mountArcadeRoutes(
     });
     if (answered) return answered;
     if (refusal instanceof Response && refusal.status === 401) {
-      return context.redirect(signInUrlFor(appUrl, flowId), 303);
+      return context.redirect(
+        signInUrlFor(appUrl, flowId, context.req.query("error")),
+        303,
+      );
     }
     return context.json(
       {

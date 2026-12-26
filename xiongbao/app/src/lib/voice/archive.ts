@@ -6,7 +6,7 @@ import type {
   VoiceSessionRecord,
 } from "@xiongbao/shared/voice-session";
 import { channelKeys } from "@/lib/channels/queries";
-import { client } from "@/lib/client";
+import { client, noticeConsent } from "@/lib/client";
 import { queryClient } from "@/query-client";
 import { closingOf } from "./cut";
 import {
@@ -95,17 +95,19 @@ export function saveVoiceSession(
   void (async () => {
     try {
       const payload = JSON.stringify(input);
-      const response = await fetch("/api/voice/sessions", {
-        method: "POST",
-        credentials: "include",
-        signal: AbortSignal.timeout(30_000),
-        keepalive: new TextEncoder().encode(payload).byteLength < 60_000,
-        headers: {
-          "content-type": "application/json",
-          "x-xiongbao-voice": "1",
-        },
-        body: payload,
-      });
+      const response = noticeConsent(
+        await fetch("/api/voice/sessions", {
+          method: "POST",
+          credentials: "include",
+          signal: AbortSignal.timeout(30_000),
+          keepalive: new TextEncoder().encode(payload).byteLength < 60_000,
+          headers: {
+            "content-type": "application/json",
+            "x-xiongbao-voice": "1",
+          },
+          body: payload,
+        }),
+      );
       // A proxy's error page is not JSON, and its parser message is no sentence for a person.
       // Without a session there is nothing saved to show, whatever the status, as `client` holds.
       const body: { session?: VoiceSessionRecord; error?: string } =

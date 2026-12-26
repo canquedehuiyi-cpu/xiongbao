@@ -4,6 +4,7 @@ import type { AcpTurnRow } from "../src/agents/acp/turns";
 import { createDeviceChannel } from "../src/devices/channel";
 import { runnerClose, runnerMessage, runnerOpen } from "../src/devices/socket";
 import type { DeviceOwner, DeviceStore } from "../src/devices/store";
+import { configureConsentGate } from "../src/legal/gate";
 import { createMemoryAcpTurnStore } from "./support/acp-turns-memory";
 
 /*
@@ -472,6 +473,38 @@ describe("acp relay", () => {
     state.reachable = false;
     expect(await relay.resumeQueued(target)).toBe(0);
     expect(started).toEqual([]);
+  });
+
+  test("queued turns wait for their hirer to agree to the terms in force; a heartbeat still settles what ended", async () => {
+    let agreed = false;
+    configureConsentGate({
+      version: "acp-relay",
+      contentDigest: "",
+      due: async (id) => id === target.tenantId && !agreed,
+    });
+    try {
+      const { relay, turn, statusOf, started, from, settle } = setup();
+      await turn("turn-ended", { threadId: "thread-2" }, "running");
+      await turn("turn-1");
+      relay.fromRunner(
+        from(),
+        inventory([
+          { turnId: "turn-ended", threadId: "thread-2", state: "ended" },
+        ]),
+      );
+      expect(await settle()).toBeTrue();
+      for (let beat = 0; beat < 3; beat += 1)
+        expect(await relay.resumeQueued(target)).toBe(0);
+      expect(started).toEqual([]);
+      expect(statusOf("turn-1")).toBe("queued");
+      expect(statusOf("turn-ended")).toBe("interrupted");
+
+      agreed = true;
+      expect(await relay.resumeQueued(target)).toBe(1);
+      expect(started.map((row) => row.turnId)).toEqual(["turn-1"]);
+    } finally {
+      configureConsentGate(undefined);
+    }
   });
 
   test("an update whose status write failed is taken in when it is replayed", async () => {
@@ -1512,8 +1545,8 @@ describe("acp relay: turns nobody here follows", () => {
     // Once the database answers again, the replay is taken in.
     hang = false;
     const one = t.heard("turn-1");
-    t.relay.fromRunner(t.from(), update("turn-1", 1));
-    expect(await t.settle()).toBeTrue();
+    t.relay.fromRunner(t.from("conn-2"), update("turn-1", 1));
+    expect(await t.relay.drain(t.from("conn-2"))).toBeTrue();
     expect(seqs(one)).toEqual([1]);
   });
 
@@ -1594,6 +1627,80 @@ describe("acp relay: turns nobody here follows", () => {
     expect(t.adopted.map((row) => row.turnId)).toEqual(["turn-silent"]);
   });
 
+  test("a turn that ends as its run makes way for a later message: whoever closes its card is told", async () => {
+    const t = orphans();
+    await t.running("turn-1");
+    const release = t.relay.subscribe("turn-1", () => undefined, { run: true });
+    const setStatus = t.turns.setStatus.bind(t.turns);
+    t.turns.setStatus = async (...args) => {
+      release();
+      return setStatus(...args);
+    };
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    expect(await t.settle()).toBeTrue();
+    expect(t.closed).toMatchObject([
+      { turnId: "turn-1", followed: false, status: "done" },
+    ]);
+  });
+
+  test("a frame that finds the conversation taken for a moment waits for it, and nothing is lost", async () => {
+    const t = orphans("throws");
+    await t.running("turn-1");
+    setTimeout(() => {
+      t.mode.adopt = "run";
+    }, 60);
+    for (const seq of [1, 2, 3])
+      t.relay.fromRunner(t.from(), update("turn-1", seq));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    expect(t.runFrames.map(({ seq }) => seq)).toEqual([1, 2, 3]);
+  });
+
+  test("after a frame that was not taken in, nothing of that turn is until the device is back and sends it again", async () => {
+    const t = orphans("throws");
+    await t.running("turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    expect(await t.relay.drain(t.from())).toBeFalse();
+    t.mode.adopt = "run";
+    await t.relay.followAgain(target, "turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 2));
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    await t.relay.drain(t.from());
+    expect(t.runFrames).toEqual([]);
+    expect(t.statusOf("turn-1")).toBe("running");
+
+    for (const frame of [
+      update("turn-1", 1),
+      update("turn-1", 2),
+      end("turn-1"),
+    ])
+      t.relay.fromRunner(t.from("conn-2"), frame);
+    expect(await t.relay.drain(t.from("conn-2"))).toBeTrue();
+    expect(t.runFrames.map(({ type, seq }) => seq ?? type)).toEqual([
+      1,
+      2,
+      "acp.turn.end",
+    ]);
+    expect(t.statusOf("turn-1")).toBe("done");
+  });
+
+  test("new terms to agree to hold back what is queued, not the run that follows what the computer is at", async () => {
+    configureConsentGate({
+      version: "acp-relay",
+      contentDigest: "",
+      due: async (id) => id === target.tenantId,
+    });
+    try {
+      const t = orphans();
+      await t.running("turn-silent");
+      await t.turn("turn-2", { threadId: "thread-2" });
+      expect(await t.relay.resumeQueued(target)).toBe(0);
+      expect(t.adopted.map((row) => row.turnId)).toEqual(["turn-silent"]);
+      expect(t.started).toEqual([]);
+    } finally {
+      configureConsentGate(undefined);
+    }
+  });
+
   test("a heartbeat that cannot follow a turn yet starts what is queued all the same", async () => {
     const t = orphans("throws");
     await t.running("turn-1");
@@ -1652,15 +1759,16 @@ describe("acp relay: turns nobody here follows", () => {
     t.relay.fromRunner(t.from(), update("turn-1", 1));
     t.relay.fromRunner(t.from(), update("turn-1", 2));
     expect(await t.settle()).toBeFalse();
-    expect(seqs(frames)).toEqual([2]);
+    // The second waits too: taken in now, the first would pass for a repeat when it comes again.
+    expect(seqs(frames)).toEqual([]);
     // The stuck write finishes: nothing of the given-up job happens.
     release();
     await Bun.sleep(20);
-    expect(seqs(frames)).toEqual([2]);
-    t.relay.fromRunner(t.from(), update("turn-1", 2));
-    t.relay.fromRunner(t.from(), update("turn-1", 3));
-    expect(await t.settle()).toBeTrue();
-    expect(seqs(frames)).toEqual([2, 3]);
+    expect(seqs(frames)).toEqual([]);
+    for (const seq of [1, 2, 3])
+      t.relay.fromRunner(t.from("conn-2"), update("turn-1", seq));
+    expect(await t.relay.drain(t.from("conn-2"))).toBeTrue();
+    expect(seqs(frames)).toEqual([1, 2, 3]);
   });
 
   test("an adoption past its job's deadline is not started again by the next frame", async () => {

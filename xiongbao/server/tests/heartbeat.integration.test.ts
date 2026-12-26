@@ -8,11 +8,11 @@ import {
   proactiveCheckInRuns,
   proactiveSettings,
 } from "../src/db/schema/proactive";
-import { createProactiveStore } from "../src/proactive/store";
 import { workItems } from "../src/db/schema/work";
-import { createHeartbeatStore } from "../src/heartbeat/store";
-import { HEARTBEAT_KIND } from "../src/heartbeat/schedule";
 import { createHeartbeatRunner } from "../src/heartbeat/runner";
+import { HEARTBEAT_KIND } from "../src/heartbeat/schedule";
+import { createHeartbeatStore } from "../src/heartbeat/store";
+import { createProactiveStore } from "../src/proactive/store";
 import { runAsTenant } from "../src/tenant/context";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -256,32 +256,83 @@ test("心跳和巡检双向共用上限：心跳用满后巡检开不了，巡�
   const proactive = createProactiveStore(db);
   const other = `${prefix}-bot2`;
   const setting = await asOwner(async () => {
-    await db.insert(agents).values({ id: other, name: other, type: "built_in", configuration: {} });
-    await db.insert(channels).values({ id: channel, name: "hb2", description: "" });
-    return proactive.create(owner, { agentId: other, channelId: channel, subject: "邮件" }, randomUUID());
+    await db
+      .insert(agents)
+      .values({ id: other, name: other, type: "built_in", configuration: {} });
+    await db
+      .insert(channels)
+      .values({ id: channel, name: "hb2", description: "" });
+    return proactive.create(
+      owner,
+      { agentId: other, channelId: channel, subject: "邮件" },
+      randomUUID(),
+    );
   });
   const base = { ownerUserId: owner, agentId: other, scheduledFor: new Date() };
   // 只认领卡的醒来（没有线程）不占名额。
-  await asOwner(() => store.beginRun({ ...base, id: randomUUID(), threadId: null, dailyLimit: null }));
+  await asOwner(() =>
+    store.beginRun({
+      ...base,
+      id: randomUUID(),
+      threadId: null,
+      dailyLimit: null,
+    }),
+  );
   expect(await asOwner(() => store.runsToday(owner, other))).toBe(0);
   // 心跳用掉 1 个名额，上限 1：巡检再开一次被挡。
-  expect(await asOwner(() => store.beginRun({ ...base, id: randomUUID(), threadId: "t", dailyLimit: 1 }))).toBe(true);
   expect(
     await asOwner(() =>
-      proactive.beginRun({ id: randomUUID(), setting, trigger: "schedule", threadId: "p", dailyLimit: 1 }),
+      store.beginRun({
+        ...base,
+        id: randomUUID(),
+        threadId: "t",
+        dailyLimit: 1,
+      }),
+    ),
+  ).toBe(true);
+  expect(
+    await asOwner(() =>
+      proactive.beginRun({
+        id: randomUUID(),
+        setting,
+        trigger: "schedule",
+        threadId: "p",
+        dailyLimit: 1,
+      }),
     ),
   ).toBe("capped");
   // 反过来：清掉心跳的账，巡检先开一次，心跳再开被挡。
-  await asOwner(() => db.delete(heartbeatRuns).where(eq(heartbeatRuns.agentId, other)));
+  await asOwner(() =>
+    db.delete(heartbeatRuns).where(eq(heartbeatRuns.agentId, other)),
+  );
   expect(
     await asOwner(() =>
-      proactive.beginRun({ id: randomUUID(), setting, trigger: "schedule", threadId: "p2", dailyLimit: 1 }),
+      proactive.beginRun({
+        id: randomUUID(),
+        setting,
+        trigger: "schedule",
+        threadId: "p2",
+        dailyLimit: 1,
+      }),
     ),
   ).toBe(true);
-  expect(await asOwner(() => store.beginRun({ ...base, id: randomUUID(), threadId: "t2", dailyLimit: 1 }))).toBe("capped");
+  expect(
+    await asOwner(() =>
+      store.beginRun({
+        ...base,
+        id: randomUUID(),
+        threadId: "t2",
+        dailyLimit: 1,
+      }),
+    ),
+  ).toBe("capped");
   await asOwner(async () => {
-    await db.delete(proactiveCheckInRuns).where(eq(proactiveCheckInRuns.settingId, setting.id));
-    await db.delete(proactiveSettings).where(eq(proactiveSettings.id, setting.id));
+    await db
+      .delete(proactiveCheckInRuns)
+      .where(eq(proactiveCheckInRuns.settingId, setting.id));
+    await db
+      .delete(proactiveSettings)
+      .where(eq(proactiveSettings.id, setting.id));
     await db.delete(channels).where(eq(channels.id, channel));
     await db.delete(agents).where(eq(agents.id, other));
   });
@@ -289,7 +340,13 @@ test("心跳和巡检双向共用上限：心跳用满后巡检开不了，巡�
 
 test("领它的进程领了就没了：租约到期后同一条被再领，补排下一次、不重做", async () => {
   clock = new Date("2026-11-20T11:07:00Z");
-  await asOwner(() => store.apply(owner, bot, { enabled: true, intervalMinutes: 15, checklist: "看卡" }));
+  await asOwner(() =>
+    store.apply(owner, bot, {
+      enabled: true,
+      intervalMinutes: 15,
+      checklist: "看卡",
+    }),
+  );
   const chain = (await asOwner(() => store.read(bot)))?.heartbeat?.chain ?? "";
   const key = `${bot}:${chain}:2026-11-20T11:15Z`;
   await asPlatform(() =>
@@ -299,7 +356,13 @@ test("领它的进程领了就没了：租约到期后同一条被再领，补�
       .where(and(eq(workItems.kind, HEARTBEAT_KIND), eq(workItems.key, key))),
   );
   // 第一个进程领走（租约只有 1 毫秒），然后就没了。
-  const crashed = await queue.claim({ kind: HEARTBEAT_KIND, owner: "dead", leaseMs: 1, limit: 50, maxAttempts: 3 });
+  const crashed = await queue.claim({
+    kind: HEARTBEAT_KIND,
+    owner: "dead",
+    leaseMs: 1,
+    limit: 50,
+    maxAttempts: 3,
+  });
   expect(crashed.map((item) => item.key)).toContain(key);
   await new Promise((resolve) => setTimeout(resolve, 20));
   let turns = 0;
@@ -324,7 +387,11 @@ test("领它的进程领了就没了：租约到期后同一条被再领，补�
   });
   const before = (await items()).length;
   const report = await asPlatform(() => runner.sweep());
-  expect(report.skipped.some((entry) => entry.key === key && entry.reason === "recovered")).toBe(true);
+  expect(
+    report.skipped.some(
+      (entry) => entry.key === key && entry.reason === "recovered",
+    ),
+  ).toBe(true);
   expect(turns).toBe(0);
   expect((await items()).length).toBeGreaterThan(before - 1);
 });

@@ -183,6 +183,11 @@ import { SYSTEM_TENANT } from "./db/schema/tenant";
 import { desktopTelemetryProperties } from "./desktop-telemetry";
 import { currentEdition } from "./edition";
 import {
+  CONSENT_DUE_CODE,
+  CONSENT_DUE_MESSAGE,
+  consentDue,
+} from "./legal/gate";
+import {
   type LoadPersonalMemory,
   PersonalMemoryMiddleware,
 } from "./memory/tools";
@@ -4694,6 +4699,17 @@ export function mountCopilotRuntime(
         return context.json({ error: "Sign in to use the chat." }, 401);
       return runAsRuntimeActor(actor, () => runtimeRoutes.fetch(request));
     }
+    // A suggestion calls the model without going through the runner, which refuses every other turn.
+    if (
+      request.method === "POST" &&
+      // The last segment, as the runtime matches it: `…/suggest/` is a suggestion too.
+      context.req.path.split("/").filter(Boolean).at(-1) === "suggest" &&
+      (await consentDue(actor.id))
+    )
+      return context.json(
+        { error: CONSENT_DUE_MESSAGE, code: CONSENT_DUE_CODE },
+        403,
+      );
     /*
      * A person's threads are back in memory before the runtime reads any (G01-E P18). The thread
      * endpoints and connect replay answer synchronously out of the in-memory store, which a restart
