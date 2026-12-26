@@ -175,6 +175,20 @@ describe("the trial", () => {
     expect(page).not.toContain("bot.example.com");
   });
 
+  test("does not say that it connects when the computer starts", async () => {
+    const { connectScope, lasts } = await import(join(out, "ui", "start.js"));
+    for (const said of [
+      lasts(false, false),
+      lasts(true, false),
+      lasts(true, true),
+    ]) {
+      expect(said).toStartWith("试用版开着的时候有效，退出就断开。");
+      expect(said).not.toContain("开机");
+    }
+    for (const where of ["cloud", "device", undefined])
+      expect(connectScope(where).join()).not.toMatch(/窗口|命令|网页/);
+  });
+
   test("comes with a note Notepad reads, naming the whole commit", () => {
     const text = note("0.0.1", COMMIT);
     expect(text.startsWith("\uFEFF")).toBe(true);

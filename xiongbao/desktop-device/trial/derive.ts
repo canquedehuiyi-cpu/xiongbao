@@ -229,7 +229,12 @@ export const CHANGES: readonly Change[] = [
   {
     file: "ui/start.js",
     find: "一直有效，开机后自动连接。",
-    put: "试用版开着的时候有效，退出就断开，再打开会自动连上。",
+    put: "试用版开着的时候有效，退出就断开。",
+  },
+  {
+    file: "ui/start.js",
+    find: "没有开启开机自动启动，打开设备端以后才会连上。",
+    put: "试用版开着的时候有效，退出就断开。",
   },
 ];
 
