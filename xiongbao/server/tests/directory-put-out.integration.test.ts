@@ -304,8 +304,9 @@ describe("what their 熊宝 sign-in arranged goes no further", () => {
 
   test("a turn whose server was started again since has ended too, for as long as it may come back", async () => {
     const { userId, putOut } = await shared();
-    // What an outside employee brings back says that the turn ends with the account, and no more.
-    const comesBack = () => endedAtCut(userId, randomUUID(), true);
+    // What an outside employee brings back says that the turn ends with the account, and when it was taken on.
+    const takenOn = Date.now();
+    const comesBack = () => endedAtCut(userId, randomUUID(), takenOn);
     expect(await comesBack()).toBe(false);
     await putOut();
     await agesAgo(userId, 11 * 60);
