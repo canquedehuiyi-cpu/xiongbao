@@ -381,7 +381,19 @@ describe("deployment configuration", () => {
       // Nothing set, so no opinion and everybody is admitted: the shape a deployment that has not
       // heard of SIGNIN_ALLOWED_EMAIL_DOMAINS has, which is every deployment running today.
       allowedEmailDomains: [],
+      // Nothing set, so closed: a deployment that has not heard of SIGNUP_MODE admits no stranger.
+      signUp: "invite",
     });
+  });
+
+  test("opens sign-up only when asked for by name, and refuses a word it does not know", () => {
+    const mode = (SIGNUP_MODE: string) =>
+      loadConfig({ ...baseEnvironment, SIGNUP_MODE }).auth?.signUp;
+    expect(mode("open")).toBe("open");
+    expect(mode("invite")).toBe("invite");
+    expect(mode(" ")).toBe("invite");
+    expect(() => mode("closed")).toThrow("SIGNUP_MODE");
+    expect(() => mode("true")).toThrow("SIGNUP_MODE");
   });
 
   test("names domains the way somebody writes them", () => {

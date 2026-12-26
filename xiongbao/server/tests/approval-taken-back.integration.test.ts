@@ -365,7 +365,11 @@ test("a routine's step, approved and then the routine switched off: not carried 
   const after = await world("routine-after");
   await after.back.switchOff();
   await settle(5);
-  await after.turnComes(await after.approved(ROUTINE));
+  // Asked in a turn that had gone on from an answer they gave before they switched it off.
+  const answered = { at: new Date(Date.now() - 1000).toISOString() };
+  await after.turnComes(
+    await after.approved({ ...ROUTINE, resumed: answered }),
+  );
   after.comesOnline();
   await settle(200);
   expect(after.ran).toEqual([COMMAND]);

@@ -9,7 +9,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { headlessTurnRefusal } from "../admin/controls";
 import type { AgentActor } from "../agents/profile-types";
-import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
+import { type AuditInitiator, carriedOnBy } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import type { GroupConversations } from "../channels/group";
 import type { ChannelStore } from "../channels/routes";
@@ -513,7 +513,15 @@ export function createApprovalResumeTick(deps: {
                       agentId: request.action.botId,
                       threadId: snapshot.threadId,
                       instruction: "",
-                      initiator: snapshot.initiator ?? PERSON_INITIATOR,
+                      initiator: carriedOnBy(
+                        snapshot.initiator,
+                        // Said no to, or withdrawn, it goes on without the step: nobody asked for the rest.
+                        request.decision &&
+                          request.decision !== "deny" &&
+                          request.decidedAt
+                          ? { at: request.decidedAt.toISOString() }
+                          : undefined,
+                      ),
                       continuation: { snapshot, result, messageId },
                     }).catch(async (error: unknown) => {
                       throw await saidAtCut(error);

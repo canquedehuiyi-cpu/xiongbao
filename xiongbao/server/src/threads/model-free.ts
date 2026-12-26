@@ -2,7 +2,8 @@
  * A run that calls no model: it replays events the server already decided (a device result, a
  * server notice, an answer a Bot already gave). The thread runner's "is there a model to call"
  * preflight (F03) is for turns that will call one; it does not apply to these, so a missing model
- * credential never holds back a result or a notice that needs none.
+ * credential never holds back a result or a notice that needs none. The same goes for the run that
+ * follows an external employee's turn already under way on its computer.
  */
 const MODEL_FREE = Symbol.for("xiongbao.thread-run.model-free");
 

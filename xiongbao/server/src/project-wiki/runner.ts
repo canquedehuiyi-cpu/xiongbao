@@ -11,6 +11,7 @@ import type { AuditInitiator } from "../audit";
 import { withUnqueuedReads } from "../computer/runner-transport";
 import type { DispatchTarget } from "../devices/channel";
 import type { DeviceStore } from "../devices/store";
+import { consentDue } from "../legal/gate";
 import type { Project, ProjectStore } from "../projects/store";
 import { runAsTenant } from "../tenant/context";
 import { fileRunnerCardAs } from "../threads/postgres-runner";
@@ -38,7 +39,7 @@ import {
   PROJECT_WIKI_THREAD_PREFIX,
   projectWikiInitiator,
 } from "./turn-scope";
-import { type UpdatePlan, planUpdate } from "./update-plan";
+import { planUpdate, type UpdatePlan } from "./update-plan";
 import {
   fitPlan,
   PLAN_TOOL,
@@ -927,6 +928,8 @@ export function createProjectWikiRunner(
     kick,
 
     async resume(target) {
+      // Left waiting for the next reconnect: started now, its turns are refused and the job gives up.
+      if (await consentDue(target.tenantId)) return;
       const device = (await deps.devices.list(target.tenantId)).find(
         (each) => each.deviceId === target.deviceId,
       );

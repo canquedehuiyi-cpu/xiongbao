@@ -16,6 +16,7 @@ import {
   recordAuditEvent,
 } from "../audit";
 import { cutAtCodeUnits } from "../channels/text";
+import { CONSENT_DUE_MESSAGE } from "../legal/gate";
 import {
   assertPersonTenant,
   runAsTenant,
@@ -31,7 +32,7 @@ import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import { isEndpointRefusal } from "./endpoint";
 import { HANDOFF_KIND } from "./handoff";
-import { BOT_PAUSED_REASON, isBotPaused } from "./lifecycle";
+import { botPauseReason } from "./lifecycle";
 
 /** What a hop carries, as `handoff.ts` wrote it. */
 export type HandoffWork = {
@@ -415,6 +416,7 @@ export function createHandoffRunner(options: {
         owner,
         leaseMs,
         limit,
+        keepUntilAgreed: true,
         /*
          * The same ceiling the notice below is gated on, because two different ceilings is two
          * different ideas of when a hop is over.
@@ -517,9 +519,24 @@ export function createHandoffRunner(options: {
           const deliverHop = async () => {
             // A hop to a Bot its person paused is dropped, not delivered, and recorded as such. See
             // agents/lifecycle.ts.
-            if (await isBotPaused(work.actorId, work.toBotId)) {
+            const paused = await botPauseReason(work.actorId, work.toBotId);
+            // New terms to agree to since it was claimed: it stays, and goes on once they are.
+            if (paused === CONSENT_DUE_MESSAGE) {
               ours.delete(item.key);
-              await notDelivered(report, work, item, BOT_PAUSED_REASON);
+              await queue.release({
+                kind: HANDOFF_KIND,
+                key: item.key,
+                owner,
+                delayMs: 0,
+                reason: paused,
+                uncounted: true,
+              });
+              report.skipped.push({ key: item.key, reason: paused });
+              return;
+            }
+            if (paused) {
+              ours.delete(item.key);
+              await notDelivered(report, work, item, paused);
               return;
             }
             // Queued before the person's 熊宝 account was cut: it starts nothing, now or later.

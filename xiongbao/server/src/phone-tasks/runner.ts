@@ -3,6 +3,7 @@ import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
 import { reasonWithoutStatement } from "../db/query-failure";
+import { consentDue } from "../legal/gate";
 import type { GrantedTool } from "../plugins/tools";
 import { QuotaExceeded, TokenBudgetExceeded } from "../quota/limits";
 import { asPlatform, runAsClaimedTenant, runAsTenant } from "../tenant/context";
@@ -193,6 +194,14 @@ export function createPhoneTaskRunner(deps: {
     const { ownerUserId, taskId } = payloadSchema.parse(payload);
     if (await deps.isRevoked(ownerUserId)) {
       await store.cancel(ownerUserId);
+      return;
+    }
+    // 派的时候同意过，排着队时协议换了版本、改了内容，或换绑了熊宝账号：不开工、不花钱，说清楚原因。
+    if (await consentDue(ownerUserId)) {
+      await store.finish(ownerUserId, taskId, {
+        status: "failed",
+        errorCode: "consent_required",
+      });
       return;
     }
     const task = await store.start(ownerUserId, taskId);

@@ -6,7 +6,7 @@ import {
   type ApprovalContinuation,
   parseApprovalContinuation,
 } from "../approvals/types";
-import type { AuditInitiator } from "../audit";
+import { type AuditInitiator, carriedOnBy } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import { exhausted } from "../automations/store";
 import type { Database } from "../db/client";
@@ -72,6 +72,8 @@ export type WaitAnswer = {
   continuation: Record<string, unknown>;
   /** The tool's result. Built from the outcome and never from a credential. */
   content: string;
+  /** When the person did what it waited for. Absent when they said no or never came. */
+  cameBackAt?: string;
   /** The id of the message the result is written under; the same for a retry, so a retry adds nothing. */
   messageId: (snapshot: ApprovalContinuation) => string;
 };
@@ -173,7 +175,14 @@ export function createWaitResumer(deps: {
       await resumeGoal(answer, waitingRun);
       return;
     }
-    const snapshot = parseApprovalContinuation(answer.continuation);
+    const saved = parseApprovalContinuation(answer.continuation);
+    const snapshot = {
+      ...saved,
+      initiator: carriedOnBy(
+        saved.initiator,
+        answer.cameBackAt ? { at: answer.cameBackAt } : undefined,
+      ),
+    };
     const messageId = answer.messageId(snapshot);
     const waitedOn = sql`${routineRuns.waiting}->>${answer.key} = ${answer.id}`;
     const arranged = await arrangedBy(
@@ -343,6 +352,9 @@ export function createSignInResumer(
       botId: request.botId,
       continuation: request.continuation,
       content: JSON.stringify(signInToolResult(request)),
+      ...(request.status === "signed_in" && request.resolvedAt
+        ? { cameBackAt: request.resolvedAt.toISOString() }
+        : {}),
       messageId: (snapshot) =>
         `sign-in-result:${request.id}:${snapshot.toolCallId}`,
     });

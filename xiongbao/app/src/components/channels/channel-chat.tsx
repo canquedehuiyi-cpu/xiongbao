@@ -127,6 +127,7 @@ import {
   turnFinishedAway,
 } from "@/lib/channels/turns-finished-away";
 import { useTurnArtifactEvents } from "@/lib/channels/use-turn-artifact-events";
+import { CONSENT_DUE } from "@/lib/client";
 import { useConversationActivity } from "@/lib/computers/activity";
 import {
   createStreamActivity,
@@ -245,6 +246,7 @@ const NOT_BEGUN: unknown[] = [
   QUOTA_RUN_ERROR_CODE,
   "token_budget_exceeded",
   "model_not_connected",
+  CONSENT_DUE,
 ];
 
 type ChannelActivitySignature = {

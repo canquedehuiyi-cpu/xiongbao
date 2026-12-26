@@ -2,8 +2,6 @@
 // `composio_connections`（provider = arcade），团队账号在应用行的 `shared_*` 列（X1），一个人只能完成到
 // 自己的 vendor id 下（「再连一个 Arcade 账号」不在 X5）。
 import { describe, expect } from "bun:test";
-// 本产品的数据库客户端要求租户帧：每个测试与钩子在 platform 帧里跑（X5）。
-import { afterAll, beforeAll, test } from "./support/platform-frame";
 import { randomUUID } from "node:crypto";
 import { and, eq, like } from "drizzle-orm";
 import { createAuditStore } from "../src/audit";
@@ -21,6 +19,8 @@ import { createPluginStore } from "../src/plugins/store";
 import { runAsTenant } from "../src/tenant/context";
 import { testDatabaseUrl } from "./support/database";
 import { removePeople, seedPeople } from "./support/people";
+// 本产品的数据库客户端要求租户帧：每个测试与钩子在 platform 帧里跑（X5）。
+import { afterAll, beforeAll, test } from "./support/platform-frame";
 
 /*
  * FOUR CONNECTIONS RATHER THAN THE SHARED `TEST_POOL` OF TWO, because the race below drives two

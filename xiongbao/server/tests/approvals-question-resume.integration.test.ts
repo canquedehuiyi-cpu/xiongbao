@@ -12,10 +12,14 @@ import {
   type PersonQuestion,
   personQuestionSchema,
 } from "../src/approvals/questions";
+import { createApprovalService } from "../src/approvals/service";
+import type { ApprovalStore } from "../src/approvals/types";
 import type { ChannelStore } from "../src/channels/routes";
 import { createDatabase } from "../src/db/client";
 import { users } from "../src/db/schema/core";
 import { workItems } from "../src/db/schema/work";
+import { createLegalConsent } from "../src/legal/consent";
+import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
 import { responsibilityTools } from "../src/responsibilities/tools";
 import type {
   Responsibility,
@@ -98,6 +102,8 @@ const question = (over: Partial<PersonQuestion> = {}): PersonQuestion => ({
   ...over,
 });
 
+const ANSWERED_AT = "2026-12-26T09:00:00.000Z";
+
 test("the question's initiator survives being asked and answered", async () => {
   const key = randomUUID();
   keys.push(key);
@@ -113,6 +119,7 @@ test("the question's initiator survives being asked and answered", async () => {
       (entry) => entry.id === key,
     ),
   ).toBeTrue();
+  const before = Date.now();
   await asOwner(() => questions.respond(owner, key, "Ramen, please."));
   const [response] = await asOwner(() =>
     database
@@ -123,11 +130,64 @@ test("the question's initiator survives being asked and answered", async () => {
       ),
   );
   if (!response) throw new Error("the answer was not queued");
-  const saved = (response.payload as { question: unknown }).question;
-  expect(personQuestionSchema.parse(saved).initiator).toEqual({
+  const saved = response.payload as { question: unknown; answeredAt: string };
+  expect(personQuestionSchema.parse(saved.question).initiator).toEqual({
     kind: "responsibility",
     id: responsibility.id,
   });
+  // When they answered, for the turn that may have to wait its turn (`threads/called-off.ts`).
+  const answeredAt = Date.parse(saved.answeredAt);
+  expect(answeredAt).toBeGreaterThan(before - 1000);
+  expect(answeredAt).toBeLessThan(Date.now() + 1000);
+});
+
+test("an answer from somebody who has yet to agree to the terms is refused and leaves the question open, to answer once they agree", async () => {
+  const key = randomUUID();
+  keys.push(key);
+  await asOwner(() =>
+    database.insert(workItems).values({
+      kind: "person.question",
+      key,
+      payload: question(),
+    }),
+  );
+  const service = createApprovalService({} as ApprovalStore, questions);
+  const isOpen = async () =>
+    (await asOwner(() => questions.list(owner))).some(({ id }) => id === key);
+  const answers = () =>
+    asOwner(() =>
+      database
+        .select({ payload: workItems.payload })
+        .from(workItems)
+        .where(
+          and(eq(workItems.kind, "person.response"), eq(workItems.key, key)),
+        ),
+    );
+  const legal = createLegalConsent(database, {
+    version: `question-${randomUUID()}`,
+    contentDigest: "digest",
+  });
+  configureConsentGate(legal);
+  try {
+    for (const inConversation of [false, true])
+      await expect(
+        asOwner(() =>
+          service.answerQuestion(owner, key, "Soba.", { inConversation }),
+        ),
+      ).rejects.toMatchObject({
+        name: "ApprovalRefusedError",
+        message: CONSENT_DUE_MESSAGE,
+      });
+    expect(await isOpen()).toBe(true);
+    expect(await answers()).toEqual([]);
+
+    await legal.accept(owner);
+    await asOwner(() => service.answerQuestion(owner, key, "Udon."));
+    expect(await isOpen()).toBe(false);
+    expect(await answers()).toMatchObject([{ payload: { response: "Udon." } }]);
+  } finally {
+    configureConsentGate(undefined);
+  }
 });
 
 test("an answer to a responsibility's question resumes it with its own tools, run and initiator", async () => {
@@ -150,15 +210,22 @@ test("an answer to a responsibility's question resumes it with its own tools, ru
     throw new Error("the ordinary runner must not be used");
   };
   let turn: Parameters<TurnRunner>[0] | undefined;
+  let toldTools: unknown;
   const outcome = await resumePersonQuestion({
     ownerUserId: owner,
     question: question(),
     response: "Ramen, please.",
+    answeredAt: ANSWERED_AT,
     messageId: "person-response:1",
     runTurn: plain,
     responsibilities: store,
     // The same construction the process uses: the responsibility's tools bound to its latest run.
-    responsibilityTurn: ({ responsibility: goal, responsibilityRunId }) => {
+    responsibilityTurn: ({
+      responsibility: goal,
+      responsibilityRunId,
+      initiator,
+    }) => {
+      toldTools = initiator;
       const tools = responsibilityTools({
         store,
         engine: { ingest: async () => ({}) as never },
@@ -186,12 +253,19 @@ test("an answer to a responsibility's question resumes it with its own tools, ru
     replyText: "Ramen it is. Recorded.",
     responsibilityId: responsibility.id,
   });
+  const initiator = {
+    kind: "responsibility",
+    id: responsibility.id,
+    resumed: { at: ANSWERED_AT, said: true },
+  };
+  // The tools the turn acts with are told the same: a step on the computer counts from the answer.
+  expect(toldTools).toEqual(initiator);
   expect(turn).toMatchObject({
     ownerUserId: owner,
     routineId: responsibility.id,
     agentId: "general-assistant",
     threadId: responsibility.threadId,
-    initiator: { kind: "responsibility", id: responsibility.id },
+    initiator,
     userMessage: {
       id: "person-response:1",
       role: "user",
@@ -300,7 +374,7 @@ test("an answer cannot be pointed at another person's responsibility or another 
   ).rejects.toThrow("does not belong to this goal");
 });
 
-test("other questions keep the initiator they were asked under", async () => {
+test("other questions keep the initiator they were asked under, with when its person answered", async () => {
   const seen: unknown[] = [];
   const runTurn: TurnRunner = async (input) => {
     seen.push(input.initiator);
@@ -309,17 +383,26 @@ test("other questions keep the initiator they were asked under", async () => {
   for (const initiator of [
     undefined,
     { kind: "routine" as const, id: "routine-1" },
+    // Asked by a turn that had itself gone on from an earlier answer: this is the later one.
+    {
+      kind: "routine" as const,
+      id: "routine-1",
+      resumed: { at: "2026-01-01T00:00:00Z", said: true as const },
+    },
   ])
     await resumePersonQuestion({
       ownerUserId: owner,
       question: question({ initiator }),
       response: "yes",
+      answeredAt: ANSWERED_AT,
       messageId: "m",
       runTurn,
     });
+  const resumed = { at: ANSWERED_AT, said: true };
   expect(seen).toEqual([
-    { kind: "person" },
-    { kind: "routine", id: "routine-1" },
+    { kind: "person", resumed },
+    { kind: "routine", id: "routine-1", resumed },
+    { kind: "routine", id: "routine-1", resumed },
   ]);
 });
 
@@ -347,12 +430,14 @@ test("one conversation's long turn holds up no other answer, and its own next an
   const entered = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
   const ran: string[] = [];
+  const answeredAt: unknown[] = [];
   const worker = createPersonResponseTick({
     approvalQueue: createWorkQueue(database),
     personResponseOwner: prefix,
     authoriseQuestion: async () => undefined,
-    approvalContinuationRunner: async ({ threadId }) => {
+    approvalContinuationRunner: async ({ threadId, initiator }) => {
       if (threadId.startsWith(prefix)) ran.push(threadId);
+      answeredAt.push(initiator?.resumed?.at);
       if (threadId === slowThread && ran.length === 1) {
         entered.resolve();
         await gate.promise;
@@ -388,4 +473,5 @@ test("one conversation's long turn holds up no other answer, and its own next an
   }
   await passes(3);
   expect(ran).toEqual([slowThread, `${prefix}-quick`, slowThread]);
+  expect(answeredAt).not.toContain(undefined);
 });

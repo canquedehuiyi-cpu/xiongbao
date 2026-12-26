@@ -215,8 +215,10 @@ function continuation(input: {
   handedIn?: (toolName: string, result: string) => boolean;
 }) {
   const ran: unknown[] = [];
+  const initiators: unknown[] = [];
   const runner: TurnRunner = async (turn) => {
     ran.push(turn.continuation);
+    initiators.push(turn.initiator);
     turn.onStarted?.();
     const outcome = settle({
       stopped: false,
@@ -230,7 +232,7 @@ function continuation(input: {
     if (outcome.kind !== "completed") throw new Error(outcome.kind);
     return { replyText: outcome.replyText };
   };
-  return { runner, ran };
+  return { runner, ran, initiators };
 }
 
 function resumeLoop(
@@ -360,6 +362,29 @@ test("续跑以被接受的交付结束、没说话：只跑一次，队列项�
     { tenantId: OWNER, runId: "crew-run", output: "", drive: false },
   ]);
 });
+
+test.each([
+  ["批准", "allow_once", { at: new Date(0).toISOString() }],
+  // 说了不行的，没有谁要它接着做后面的。
+  ["不批准", "deny", undefined],
+] as const)(
+  "本人%s以后接着做的那一轮，记着本人是什么时候要它接着做的",
+  async (_what, decision, resumed) => {
+    const { runner, initiators } = continuation({
+      messages: handedIn,
+      handedIn: acceptedDelivery,
+    });
+    const loop = resumeLoop(runner);
+    loop.row.decision = decision;
+    await loop.runOut();
+    expect(initiators).toEqual([
+      {
+        ...automationFiringInitiator(FIRING_ID),
+        ...(resumed ? { resumed } : {}),
+      },
+    ]);
+  },
+);
 
 test("被挡回的交付不算交付；续跑已经开始，空轮也不再从同一处重跑", async () => {
   const bounced: Message[] = [

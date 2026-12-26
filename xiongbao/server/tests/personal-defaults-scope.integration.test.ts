@@ -28,9 +28,9 @@ import {
 } from "../src/db/schema/plugins";
 import { setEdition } from "../src/edition";
 import {
+  EVERY_BOT_REFUSAL,
   ensurePersonalAskBeforeChanges,
   ensurePersonalSkills,
-  EVERY_BOT_REFUSAL,
   type PersonalDefaultsDeps,
   personalDefaultsDeps,
   skillsGivenSetting,

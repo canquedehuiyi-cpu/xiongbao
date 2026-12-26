@@ -10,7 +10,8 @@ import {
 } from "react-native";
 import { api, type Conversation } from "../src/api";
 import { authClient, serverUrl, signIn, signInEnterprise } from "../src/auth";
-import { registerPush, unregisterPush } from "../src/notifications";
+import { registerPush } from "../src/notifications";
+import { signOut } from "../src/sign-out";
 import { useLoad } from "../src/use-load";
 export default function Home() {
   const { data: session, isPending } = authClient.useSession();
@@ -200,14 +201,7 @@ export default function Home() {
             disabled={busy}
             title="Sign out"
             onPress={() => {
-              void act(async () => {
-                await unregisterPush();
-                const result = await authClient.signOut();
-                if (result.error)
-                  throw new Error(
-                    result.error.message ?? "Could not sign out.",
-                  );
-              });
+              void act(signOut);
             }}
           />
         </>

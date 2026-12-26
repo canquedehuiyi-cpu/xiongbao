@@ -20,7 +20,10 @@ import { users } from "../src/db/schema/core";
 import { deliveryOutbox } from "../src/db/schema/delivery";
 import { workItems } from "../src/db/schema/work";
 import { runAsTenant } from "../src/tenant/context";
-import { createDisposableTestDatabase, DISPOSABLE_DROP_TIMEOUT_MS } from "./support/database";
+import {
+  createDisposableTestDatabase,
+  DISPOSABLE_DROP_TIMEOUT_MS,
+} from "./support/database";
 
 // No DATABASE_URL fallback, DDL, automatic migrations, or provider invocation.
 // Root must provision an EMPTY disposable database with canonical schema/RLS.

@@ -24,6 +24,8 @@ import {
   workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
+import { createLegalConsent } from "../src/legal/consent";
+import { configureConsentGate } from "../src/legal/gate";
 import {
   AUTOMATION_OFF_REASON,
   CARD_CANCELLED_REASON,
@@ -1043,6 +1045,38 @@ test("答的时候例行任务早就停用了：本人照样处理了登录，�
   await here.sweep();
   expect(place.told).toHaveLength(1);
   expect((await task.routineRun())?.status).toBe("succeeded");
+});
+
+test("等的时候换了新版协议：本人同意以前留着，不算试过，也不说没做成；同意以后接着做，做一次", async () => {
+  const here = server();
+  const task = await answered(here);
+  const busy = await task.occupy();
+  await task.answer();
+  await here.sweep();
+  const consent = createLegalConsent(database, {
+    version: `carry-on-${suite}`,
+    contentDigest: "test",
+  });
+  configureConsentGate(consent);
+  try {
+    await busy.release();
+    // 换版本要重启，接着做的是另一台。
+    const after = server();
+    await after.sweep();
+    await after.sweep();
+    expect([place.told, said]).toEqual([[], []]);
+    expect(await task.item()).toMatchObject({ attempts: 0, finishedAt: null });
+    expect((await task.routineRun())?.status).toBe("waiting");
+
+    await consent.accept(alice.id);
+    await Promise.all([after.sweep(), here.sweep()]);
+    await after.sweep();
+    expect(place.told.map(({ state }) => state)).toEqual(["done"]);
+    expect((await task.routineRun())?.status).toBe("succeeded");
+    expect(said).toHaveLength(1);
+  } finally {
+    configureConsentGate(undefined);
+  }
 });
 
 test("隔了一天多才轮到（服务停过，或者退回过旧版）：不突然补做，在对话里说", async () => {

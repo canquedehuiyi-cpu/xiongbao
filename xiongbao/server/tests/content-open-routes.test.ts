@@ -19,6 +19,7 @@ import {
   readSessionToken,
   renewedWithinCap,
 } from "../src/content/token";
+import { configureConsentGate } from "../src/legal/gate";
 import { createOriginGuard } from "../src/request-trust";
 import { type SignInFrame, withSignInFrame } from "../src/tenant/sign-in-frame";
 
@@ -706,6 +707,25 @@ describe("stillAllowed", () => {
         grant({ target: { kind: "app", port: 4000, path: "" } }),
       ),
     ).toBe(false);
+  });
+
+  test("a link made earlier stops holding while the person has new terms to agree to", async () => {
+    let agreed = false;
+    configureConsentGate({
+      version: "content-open",
+      contentDigest: "",
+      due: async (id) => id === "m2" && !agreed,
+    });
+    try {
+      expect(await realAccess().stillAllowed(grant())).toBe(false);
+      expect(
+        await realAccess().stillAllowed(grant({ person: "owner-1" })),
+      ).toBe(true);
+      agreed = true;
+      expect(await realAccess().stillAllowed(grant())).toBe(true);
+    } finally {
+      configureConsentGate(undefined);
+    }
   });
 
   test("whether the person was signed out since is asked with when, and how, the page was opened", async () => {

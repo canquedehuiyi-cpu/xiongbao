@@ -1,12 +1,26 @@
+import { Database as Sqlite } from "bun:sqlite";
 import { afterAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { createRunnerExecutor } from "../../runner/src/execute";
 import { createActionJournal } from "../../runner/src/journal";
 import { createRootRegistry } from "../../runner/src/roots";
+import { TOOL_DISABLED } from "../src/approvals/policy";
+import { createApprovalService } from "../src/approvals/service";
+import { createApprovalStore } from "../src/approvals/store";
+import {
+  type ApprovalContinuation,
+  ApprovalRefusedError,
+  withApprovalContext,
+} from "../src/approvals/types";
+import { computerActionIdentity } from "../src/computer/action-identity";
+import { personSeat } from "../src/computer/computer-key";
+import { createComputerGateway } from "../src/computer/gateway";
+import { HeadlessToolSuspension } from "../src/computer/headless-tools";
+import { createRunnerTransport } from "../src/computer/runner-transport";
 import { createDatabase } from "../src/db/client";
 import {
   devicePairCodes,
@@ -25,21 +39,6 @@ import {
   runnerOpen,
 } from "../src/devices/socket";
 import { createDeviceStore } from "../src/devices/store";
-import { TOOL_DISABLED } from "../src/approvals/policy";
-import { createApprovalService } from "../src/approvals/service";
-import { createApprovalStore } from "../src/approvals/store";
-import {
-  type ApprovalContinuation,
-  ApprovalRefusedError,
-  withApprovalContext,
-} from "../src/approvals/types";
-import { personSeat } from "../src/computer/computer-key";
-import { createComputerGateway } from "../src/computer/gateway";
-import { HeadlessToolSuspension } from "../src/computer/headless-tools";
-import { createRunnerTransport } from "../src/computer/runner-transport";
-import { computerActionIdentity } from "../src/computer/action-identity";
-import { Database as Sqlite } from "bun:sqlite";
-import { mkdir, stat } from "node:fs/promises";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -232,13 +231,11 @@ test("unknown online outcomes block fresh identities across replicas until the o
   expect(await readFile(join(root, "proof.txt"), "utf8")).toBe("one\n");
 
   await runAsTenant(target.tenantId, () =>
-    database
-      .insert(users)
-      .values({
-        id: target.tenantId,
-        email: `${target.tenantId}@example.test`,
-        name: "Owner",
-      }),
+    database.insert(users).values({
+      id: target.tenantId,
+      email: `${target.tenantId}@example.test`,
+      name: "Owner",
+    }),
   );
   const store = createDeviceStore(database);
   const code = await store.mintPairCode(target.tenantId, target.tenantId);
@@ -253,7 +250,11 @@ test("unknown online outcomes block fresh identities across replicas until the o
     createDeviceRoutes(
       store,
       async (context, next) => {
-        context.set("actor", { id: actorId, email: `${actorId}@example.test`, role: "user" });
+        context.set("actor", {
+          id: actorId,
+          email: `${actorId}@example.test`,
+          role: "user",
+        });
         await next();
       },
       replica,
@@ -598,7 +599,9 @@ async function governedRunner(
       frames += 1;
       void journal
         .execute("sec1/device", frame.key ?? frame.id, frame, execute)
-        .then((outcome) => channel.settle(target, { id: frame.id, ...outcome }));
+        .then((outcome) =>
+          channel.settle(target, { id: frame.id, ...outcome }),
+        );
     },
   });
   const gateway = createComputerGateway({
@@ -606,7 +609,9 @@ async function governedRunner(
       name: "unused",
       isolation: "per-person",
       locate: async () => {
-        throw new Error("A paired machine is never located through the provider.");
+        throw new Error(
+          "A paired machine is never located through the provider.",
+        );
       },
       status: async (seat) => ({ botId: seat.botId, state: "ready" }),
       list: async () => [],
@@ -714,7 +719,9 @@ test("SEC1: a runner command the employee disabled is refused at the gate; the r
       }),
     );
     await mkdir(join(runner.root, "keep"));
-    const refused = await runner.run("rm -rf keep").catch((error: unknown) => error);
+    const refused = await runner
+      .run("rm -rf keep")
+      .catch((error: unknown) => error);
     expect(refused).toBeInstanceOf(ApprovalRefusedError);
     expect((refused as Error).message).toBe(TOOL_DISABLED);
     // A harmless command is refused just the same: the tool itself is off.
@@ -738,7 +745,9 @@ test("SEC1: a dangerous runner command waits for approval with no frame sent, th
   try {
     await mkdir(join(runner.root, "scratch"));
     await Bun.write(join(runner.root, "scratch", "data.txt"), "x");
-    const held = await runner.run("rm -rf scratch").catch((error: unknown) => error);
+    const held = await runner
+      .run("rm -rf scratch")
+      .catch((error: unknown) => error);
     expect(held).toBeInstanceOf(HeadlessToolSuspension);
     expect(runner.frames()).toBe(0);
     expect(runner.journalRows()).toBe(0);
@@ -791,7 +800,9 @@ test("SEC1: with the team's host-command cap at never, a runner command is refus
 test("SEC1: with the cap at ask, a harmless runner command waits for approval and sends nothing (D5)", async () => {
   const runner = await governedRunner({ hostCommandsCap: "ask" });
   try {
-    await expect(runner.run("ls")).rejects.toBeInstanceOf(HeadlessToolSuspension);
+    await expect(runner.run("ls")).rejects.toBeInstanceOf(
+      HeadlessToolSuspension,
+    );
     expect(runner.frames()).toBe(0);
     const [request] = await runAsTenant(runner.target.tenantId, () =>
       runner.store.list(runner.target.tenantId),
@@ -807,7 +818,9 @@ test("RES2: a dangerous command in the coworker's project folder waits for appro
   try {
     await mkdir(join(runner.projectFolder, "build"));
     await mkdir(join(runner.root, "build"));
-    const held = await runner.run("rm -rf build").catch((error: unknown) => error);
+    const held = await runner
+      .run("rm -rf build")
+      .catch((error: unknown) => error);
     expect(held).toBeInstanceOf(HeadlessToolSuspension);
     expect(runner.frames()).toBe(0);
     expect(runner.journalRows()).toBe(0);
@@ -853,9 +866,9 @@ test("RES2: writing a file that may hold secrets in the project folder asks firs
     await expect(stat(join(runner.projectFolder, ".env"))).rejects.toThrow();
     // An ordinary file in the project is written there without asking.
     await expect(runner.write("README.md", "# 项目\n")).resolves.toBeTruthy();
-    expect(await readFile(join(runner.projectFolder, "README.md"), "utf8")).toBe(
-      "# 项目\n",
-    );
+    expect(
+      await readFile(join(runner.projectFolder, "README.md"), "utf8"),
+    ).toBe("# 项目\n");
   } finally {
     runner.close();
   }
