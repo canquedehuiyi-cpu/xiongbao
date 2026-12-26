@@ -14,6 +14,7 @@ import {
 import { SELF_CLOSURE } from "../people/self-closure";
 import { ACCOUNT_REVOKER } from "../platform/store";
 import { letBackIn } from "../tenant/access";
+import { actAs } from "../tenant/act-as";
 import { asPlatform } from "../tenant/context";
 import {
   type AccountClient,
@@ -403,10 +404,6 @@ export function createAccountLinking(deps: {
 }
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
-
-/** 接下来这笔事务里的语句换到谁的帧里跑。事务一结束就失效。 */
-export const actAs = (transaction: Transaction, tenant: string) =>
-  transaction.execute(sql`select set_config('app.tenant_id', ${tenant}, true)`);
 
 /**
  * 把账号对应到这个人。每个人、每个账号都只能有一条对应，由表上的主键和唯一约束把关；抢输了就重看一遍

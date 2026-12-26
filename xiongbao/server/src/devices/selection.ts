@@ -38,6 +38,8 @@ export type DeviceSelector = {
   forTask: (botId: string, taskRef: string) => Promise<DispatchTarget>;
   /** The machine for an action of this Bot: the one its latest task picked, else its own default. */
   forBot: (botId: string) => Promise<DispatchTarget>;
+  /** Its person said to go on with this one: what the Bot was doing on another moves there. */
+  use: (botId: string, target: DispatchTarget) => void;
   /**
    * The machine {@link forBot} would answer now, for a Bot owned by `tenantId` with these registered
    * machines, WITHOUT picking: nothing is remembered and no machine's load changes. For readers (the
@@ -152,6 +154,13 @@ export function createDeviceSelector(
       }
       latestTask.delete(botId);
       return (await pick(botId, `bot:${botId}`)).target;
+    },
+    use(botId, target) {
+      const own = `${target.tenantId}/bot:${botId}`;
+      for (const key of new Set([own, latestTask.get(botId) ?? own])) {
+        pins.delete(key);
+        pins.set(key, { ...target, at: now() });
+      }
     },
     peek(botId, tenantId, devices) {
       const registered = (pin: Pin | undefined): pin is Pin =>

@@ -24,7 +24,6 @@ import {
 import { createEnterpriseStore, fixSettings } from "./admin/settings-store";
 import {
   createDroppedTurnNotices,
-  DROPPED_TURN,
   takeBackAcpTurns,
 } from "./agents/acp/account-cut";
 import {
@@ -419,7 +418,11 @@ import { createWeComInbound } from "./delivery/wecom/inbound";
 import { createWeComTransport } from "./delivery/wecom/transport";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
 import { connectComputerTools } from "./devices/connect-offer-tool";
-import { createDeviceQueue, dropWaitingActions } from "./devices/queue";
+import {
+  createDeviceQueue,
+  dropWaitingActions,
+  giveUpWaiting,
+} from "./devices/queue";
 import {
   createQueuedResultNotices,
   createThreadResultPoster,
@@ -1027,7 +1030,12 @@ await startupLifecycle.run(async (startup) => {
     onRevoked: (target) => {
       deviceChannel.revoke(target);
       // What waited for a removed computer was given up: its conversation hears of it now, not never.
-      void queuedResults?.announce(target).catch(() => undefined);
+      tellGivenUp([target]);
+    },
+    onGivenUp: (computers) => tellGivenUp(computers),
+    // 设备模式里员工记着上一件活用的那台：他在卡片上改用另一台，接着做的就要去新的那台。
+    onMoved: (agentIds, target) => {
+      for (const agentId of agentIds) deviceSelector.use(agentId, target);
     },
     onRemoved: (target) => deviceChannel.letGo(target),
   });
@@ -1047,6 +1055,13 @@ await startupLifecycle.run(async (startup) => {
   let queuedResults: ReturnType<typeof createQueuedResultNotices> | undefined;
   /** An external employee's turns that never started and were cancelled by a cut, told the same way. */
   let tellDroppedTurns: ReturnType<typeof createDroppedTurnNotices> | undefined;
+  /** What waited for these computers was given up: the conversations it came from are told now. */
+  const tellGivenUp = (computers: DispatchTarget[]) => {
+    for (const target of computers)
+      void queuedResults?.announce(target).catch(() => undefined);
+    for (const tenantId of new Set(computers.map((each) => each.tenantId)))
+      void tellDroppedTurns?.(tenantId).catch(() => undefined);
+  };
   /*
    * A machine that comes back also carries on the project wiki jobs that waited for it (device mode
    * only). Built once the turn runner exists, further down.
@@ -2339,8 +2354,8 @@ await startupLifecycle.run(async (startup) => {
     resume: (request, hold, failed) =>
       createSignInResumer({
         database,
-        resumeResponsibility: (owner, runId, result) =>
-          responsibilityStore.resumeWaiting(owner, runId, result),
+        resumeResponsibility: (owner, runId, result, resumed) =>
+          responsibilityStore.resumeWaiting(owner, runId, result, resumed),
         continueTurn: (input) => continueWaitingTurn("sign-in", input, hold),
         recordReply: recordWaitReply,
         board: taskProjector,
@@ -4110,13 +4125,13 @@ await startupLifecycle.run(async (startup) => {
         failed: true,
         onlyUnsettled: true,
       }),
-    tell: ({ tenantId, agentId, threadId, turnId }) =>
+    tell: ({ tenantId, agentId, threadId, turnId, text }) =>
       sayWhereAsked({
         tenantId,
         agentId,
         threadId,
         id: `acp-dropped-${turnId}`,
-        text: DROPPED_TURN,
+        text,
       }),
   });
 
@@ -4730,8 +4745,8 @@ await startupLifecycle.run(async (startup) => {
     });
     const resumeWait = createWaitResumer({
       database,
-      resumeResponsibility: (owner, runId, result) =>
-        responsibilityStore.resumeWaiting(owner, runId, result),
+      resumeResponsibility: (owner, runId, result, resumed) =>
+        responsibilityStore.resumeWaiting(owner, runId, result, resumed),
       continueTurn: (input) => continueWaitingTurn("computer-wait", input),
       recordReply: recordWaitReply,
       board: taskProjector,
@@ -4740,7 +4755,7 @@ await startupLifecycle.run(async (startup) => {
     const computerWaitSweep = createComputerWaitSweep({
       store: computerWaitStore,
       gateway: computerGateway,
-      resume: (wait, content) =>
+      resume: (wait, content, handedBackAt) =>
         resumeWait({
           key: "waitId",
           id: wait.id,
@@ -4748,6 +4763,7 @@ await startupLifecycle.run(async (startup) => {
           botId: wait.botId,
           continuation: wait.continuation as Record<string, unknown>,
           content,
+          ...(handedBackAt ? { cameBackAt: handedBackAt } : {}),
           messageId: (snapshot) =>
             `computer-wait-result:${wait.id}:${snapshot.toolCallId}`,
         }),
@@ -5082,16 +5098,12 @@ await startupLifecycle.run(async (startup) => {
   const responsibilityAnswerTurn = ({
     responsibility,
     responsibilityRunId,
+    initiator,
   }: {
     responsibility: Responsibility;
     responsibilityRunId: string | undefined;
+    initiator: AuditInitiator;
   }) => {
-    // A goal on trial stays on trial when a person answers its question: read off the goal now.
-    const initiator: AuditInitiator = {
-      kind: "responsibility",
-      id: responsibility.id,
-      ...(responsibility.trial ? { trial: true as const } : {}),
-    };
     const tools = responsibilityTools({
       store: responsibilityStore,
       engine: responsibilityEngine,
@@ -7688,7 +7700,7 @@ await startupLifecycle.run(async (startup) => {
       accessHeldSince: (personId, at) =>
         accessHeldSince(database, personId, at),
       lifecycle: {
-        lifecycle: createBotLifecycleStore(database),
+        lifecycle: createBotLifecycleStore(database, tellGivenUp),
         reset: createBotReset({
           database,
           softDeleteChannel: (actor, channelId) =>
@@ -7922,6 +7934,14 @@ await startupLifecycle.run(async (startup) => {
         ? createDevRequireUser(config.singleUserAccess)
         : createRequireUser(auth as AuthService, roleRepository),
       latestRunOf,
+      async (tenantId, stopped) =>
+        tellGivenUp(
+          await runAsTenant(tenantId, () =>
+            database.transaction((transaction) =>
+              giveUpWaiting(transaction, tenantId, stopped),
+            ),
+          ),
+        ),
     ),
   );
   app.route("/api/channels", sidebarRoutes.channels);

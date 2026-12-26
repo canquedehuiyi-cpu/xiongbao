@@ -574,13 +574,18 @@ export function createDeviceChannel(options?: {
           return sendDirect<T>(target, action, payload, timeoutMs, key, caller);
         })();
       }
+      const origin = computerActionOrigin.getStore();
       const offer = (): Promise<T> => {
         if (!self.isReachable(target)) {
           if (!queue)
             return Promise.reject(new DeviceOfflineError(target.deviceId));
           return (async () => {
-            const origin = computerActionOrigin.getStore();
             const signedInWith = await arrangedNow(target.tenantId);
+            // Stopped since it was asked for: it is not left waiting for the computer.
+            if (caller?.aborted)
+              throw new DeviceActionError(
+                "The device action was stopped before dispatch.",
+              );
             await queue.enqueue(target, {
               key,
               action,
@@ -620,7 +625,7 @@ export function createDeviceChannel(options?: {
           ? queue
               .executeOnce<T>(
                 target,
-                { key, action, payload },
+                { key, action, payload, ...(origin ? { origin } : {}) },
                 () =>
                   sendDirect<T>(
                     target,

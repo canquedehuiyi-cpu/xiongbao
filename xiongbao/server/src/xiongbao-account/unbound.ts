@@ -1,6 +1,6 @@
 import type { Database } from "../db/client";
 import { endWikiAtCut } from "../project-wiki/account-cut";
-import { actAs } from "./link";
+import { actAs } from "../tenant/act-as";
 import { endRunsAtCut, noteCutAt, pauseAccountWork } from "./sign-in";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];

@@ -608,7 +608,9 @@ export function createRoutineRunner(options: {
           failures = await routineStore.consecutiveFailures(routineId);
           if (failures >= FATIGUE_LIMIT) {
             // A dead integration should not burn model spend for ever.
-            await routineStore.setEnabled(ownerUserId, routineId, false);
+            await routineStore.setEnabled(ownerUserId, routineId, false, {
+              byItself: true,
+            });
             switchedOff = true;
           }
         } catch (fatigueError) {

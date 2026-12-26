@@ -4,9 +4,11 @@ import { useState } from "react";
 mock.module("@copilotkit/react-core/v2", () => ({
   CopilotChat: ({
     agentId,
+    onStop,
     threadId,
   }: {
     agentId: string;
+    onStop?: () => void;
     threadId?: string;
   }) => (
     <div
@@ -15,6 +17,9 @@ mock.module("@copilotkit/react-core/v2", () => ({
       data-testid="copilot-chat"
     >
       <textarea aria-label="Chat draft" />
+      <button onClick={onStop} type="button">
+        停止员工
+      </button>
     </div>
   ),
 }));

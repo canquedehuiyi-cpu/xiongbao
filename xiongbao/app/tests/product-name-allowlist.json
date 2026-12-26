@@ -60,11 +60,6 @@
     "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
   },
   {
-    "file": "app/src/components/onboarding/account-link-guide.tsx",
-    "text": "熊宝账号",
-    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
-  },
-  {
     "file": "app/src/lib/xiongbao-account/queries.ts",
     "text": "熊宝账号",
     "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"

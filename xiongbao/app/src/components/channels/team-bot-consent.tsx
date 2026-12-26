@@ -9,6 +9,7 @@ import {
   actedOnCard,
   type CardPlace,
   leaveToThem,
+  UNSURE_CARRIED_ON,
   useCarryOn,
 } from "@/lib/copilot/carry-on";
 import { useConversation } from "@/lib/copilot/conversation";
@@ -108,24 +109,23 @@ export function TeamBotConsentCard({
     ? standing(consents.data, { botId, serverId }, app)
     : null;
   const allowed = chosen !== null || covered !== null;
-  const { carried, offer } = useCarryOn({
+  const { carried, unsure, offer, byItself, busy } = useCarryOn({
     place,
     ready: allowed ? true : consents.data ? false : null,
     blockedWhenAsked: true,
-    waited: chosen !== null,
-    // They said no here: something allowed elsewhere since is for them to go on with, not for the card.
-    hold: declined,
     app,
   });
   /** Said to the employee once for this card, whatever is pressed on it afterwards. */
   const toldWithout = useRef(false);
   const decline = () => {
     setDeclined(true);
-    // Kept beside the card's own state, which is gone when the conversation is opened again.
+    // They said no here: what is allowed elsewhere since is for them to go on with, not for the card.
     if (place) leaveToThem(place.toolCallId);
     if (!place?.latest || toldWithout.current) return;
     toldWithout.current = true;
-    conversation?.ask(withoutAccountMessage(app));
+    conversation?.ask(withoutAccountMessage(app), (how) => {
+      if (how === "unsent") toldWithout.current = false;
+    });
   };
   const choose = (decision: TeamBotConsentDecision) => {
     if (place) actedOnCard(place.toolCallId);
@@ -174,11 +174,13 @@ export function TeamBotConsentCard({
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-muted-foreground" role="status">
             {chosen ? ANSWERED[chosen] : covered}
-            {carried
-              ? "员工接着做刚才的事。"
-              : offer
-                ? null
-                : "跟员工说一声，它就接着做。"}
+            {unsure
+              ? UNSURE_CARRIED_ON
+              : carried
+                ? "员工接着做刚才的事。"
+                : offer || byItself || busy
+                  ? null
+                  : "跟员工说一声，它就接着做。"}
           </p>
           {offer ? (
             <Button onClick={() => offer()} size="sm">

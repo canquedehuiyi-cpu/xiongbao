@@ -7,7 +7,12 @@ import {
   type ApprovalContinuation,
   parseApprovalContinuation,
 } from "../approvals/types";
-import type { AuditInitiator } from "../audit";
+import {
+  type AuditInitiator,
+  carriedOnBy,
+  goesOn,
+  type Resumed,
+} from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import { exhausted } from "../automations/store";
 import { cardOf } from "../computer/account-cut";
@@ -88,6 +93,8 @@ export type WaitAnswer = {
   continuation: Record<string, unknown>;
   /** The tool's result. Built from the outcome and never from a credential. */
   content: string;
+  /** When the person did what it waited for. Absent when they said no or never came. */
+  cameBackAt?: string;
   /** The id of the message the result is written under; the same for a retry, so a retry adds nothing. */
   messageId: (snapshot: ApprovalContinuation) => string;
 };
@@ -98,6 +105,7 @@ export function createWaitResumer(deps: {
     ownerUserId: string,
     runId: string,
     result: string,
+    resumed: Resumed | undefined,
   ): Promise<unknown>;
   continueTurn(input: {
     ownerUserId: string;
@@ -128,6 +136,7 @@ export function createWaitResumer(deps: {
   /** A goal's run that waited is given the answer, and goes on by itself. */
   const resumeGoal = async (
     answer: WaitAnswer,
+    resumed: Resumed | undefined,
     run: {
       id: string;
       status: string;
@@ -149,7 +158,12 @@ export function createWaitResumer(deps: {
       run.accountPausedAt !== null ||
       (run.signedInWith !== "own" && (await stoppedInQueue(ownerUserId)));
     if (!cut)
-      return deps.resumeResponsibility(ownerUserId, run.id, answer.content);
+      return deps.resumeResponsibility(
+        ownerUserId,
+        run.id,
+        answer.content,
+        resumed,
+      );
     if (!(await endAnsweredRun(deps.database, run.id))) return;
     await deps.board?.finished({
       tenantId: ownerUserId,
@@ -187,11 +201,19 @@ export function createWaitResumer(deps: {
       )
       .where(sql`${responsibilityRuns.waiting}->>${answer.key} = ${answer.id}`)
       .limit(1);
+    const saved = parseApprovalContinuation(answer.continuation);
+    const resumed = goesOn(
+      saved,
+      answer.cameBackAt ? { at: answer.cameBackAt } : undefined,
+    );
     if (waitingRun) {
-      await resumeGoal(answer, waitingRun);
+      await resumeGoal(answer, resumed, waitingRun);
       return;
     }
-    const snapshot = parseApprovalContinuation(answer.continuation);
+    const snapshot = {
+      ...saved,
+      initiator: carriedOnBy(saved.initiator, resumed),
+    };
     // Its person called the crew's run off while it waited, or did the step themselves or skipped it and
     // moved the run on: nothing of it goes on, and its card stays.
     const crewRunId = crewRunOf(snapshot.initiator);
@@ -402,7 +424,8 @@ export function createSignInResumer(
   const resume = createWaitResumer(deps);
   return async (request: SignInRequestRecord) => {
     if (!request.continuation) return;
-    const { id, ownerUserId, botId, continuation, resolvedAt } = request;
+    const { id, ownerUserId, botId, continuation, resolvedAt, status } =
+      request;
     await workingFrom(ownerUserId, resolvedAt, async () => {
       try {
         // Answered already, so a cut finds nothing of it to take back: how it ended is not asked again.
@@ -413,6 +436,9 @@ export function createSignInResumer(
           botId,
           continuation,
           content: JSON.stringify(signInToolResult(request)),
+          ...(status === "signed_in" && resolvedAt
+            ? { cameBackAt: resolvedAt.toISOString() }
+            : {}),
           messageId: (snapshot) =>
             `sign-in-result:${id}:${snapshot.toolCallId}`,
         });
