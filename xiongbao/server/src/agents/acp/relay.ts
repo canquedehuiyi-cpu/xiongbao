@@ -112,6 +112,11 @@ export type AcpRelay = {
     turn: { agentId: string; threadId: string; turnId: string },
   ): boolean;
   /**
+   * When this device last connected here (its inventory, `Date.now()`): from then on it sends again
+   * everything it kept, a turn that ended while it was away above all.
+   */
+  backAt(target: DispatchTarget): number | undefined;
+  /**
    * The run that carried this turn made way for a later message, and the turn goes on: another run
    * follows it as soon as the conversation is free, without waiting for its next word. Never throws.
    */
@@ -373,6 +378,8 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
   const starting = new Set<string>();
   /** turnId → the connection a frame of it was last not taken in on: nothing after it is, there. */
   const missedOn = new Map<string, string>();
+  /** device → when its last inventory came. */
+  const back = new Map<string, number>();
   /** device → turnId → heartbeats left before a turn listed `ended` with no end is gone. */
   const endedPending = new Map<string, Map<string, number>>();
   /** lane → frames of no turn taken in since the lane's last `acp.open`. */
@@ -1061,8 +1068,10 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       if (typeof type !== "string" || !type.startsWith("acp.")) return;
       let job: () => Promise<void>;
       const turnId = text(frame.turnId);
-      if (type === "acp.inventory") job = () => onInventory(from, frame);
-      else if (
+      if (type === "acp.inventory") {
+        back.set(keyOf(from), Date.now());
+        job = () => onInventory(from, frame);
+      } else if (
         TURN_FRAMES.has(type) ||
         (type === "acp.error" && frame.turnId !== undefined)
       )
@@ -1158,6 +1167,8 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
         .catch(() => undefined);
       return true;
     },
+
+    backAt: (target) => back.get(keyOf(target)),
 
     async followAgain(target, turnId) {
       // The message it made way for only says that it waits: the conversation is free in a moment.

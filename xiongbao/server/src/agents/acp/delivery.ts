@@ -414,7 +414,7 @@ export function createAcpDelivery(options: {
           items,
           checks,
           criteria: card.criteria,
-          externalRun: turn.runId,
+          externalRun: { runId: turn.runId, files },
         });
         if (!verdict.ok) {
           const bouncedLine = randomUUID();
