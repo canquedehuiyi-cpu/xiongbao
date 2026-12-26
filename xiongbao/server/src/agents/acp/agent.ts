@@ -18,8 +18,10 @@ import { threads } from "../../db/schema";
 import type { DeviceChannel } from "../../devices/channel";
 import { dueSaidIn } from "../../tasks/due-time";
 import { runAsTenant } from "../../tenant/context";
+import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
+import { saidItsLast, stoppedOnItsOwn } from "../../threads/stopped-runs";
 import { clearPersonChat } from "../../threads/unattended-card";
 import { runErrorCode } from "../../wire-codes";
 import type { AcpModelAccess } from "../model-proxy/access";
@@ -191,6 +193,7 @@ export function createAcpGroupTurn(options: {
       prompt: {
         content: [{ type: "text", text }],
         ...(input.runId ? { runRef: input.runId } : {}),
+        signedInWith: await currentSignIn(tenantId),
       },
     });
     /*
@@ -667,6 +670,7 @@ class AcpRun {
           content: this.prompt,
           runRef: input.runId,
           ...(config.unattended?.trial ? { trial: true } : {}),
+          signedInWith: await currentSignIn(config.tenantId),
         },
       };
       /*
@@ -1031,6 +1035,9 @@ class AcpRun {
   private end(frame: Record<string, unknown>) {
     // Over before its prompt was written (reconciled away): there is nothing to put back.
     this.handle.resolve();
+    // Ended over there before it was done: nobody here stopped it, and it closes like any other run.
+    if (frame.interrupted === true || frame.stopReason === "cancelled")
+      stoppedOnItsOwn(this.input.runId);
     if (frame.interrupted === true) {
       this.finish([
         ...this.note("电脑关机，这件活中断了。"),
@@ -1064,6 +1071,8 @@ class AcpRun {
     }
     // The hand-in is settled before the run ends: the round is still the card's until then.
     this.ending = true;
+    // The employee is done: a stop from here on only cuts the wait for the hand-in.
+    saidItsLast(this.input.runId);
     for (const event of this.translator.close()) this.out(event);
     for (const event of this.trialNote()) this.emit(event);
     const turn = this.deliveryTurn;
@@ -1446,10 +1455,23 @@ export function createAcpTurnStarter(options: {
         claimed: row,
         adopted,
       }));
+  /** Whatever wakes the queue, the turn is the sign-in's that asked for it, and a cut since stops it. */
+  const inItsSignIn = <T>(row: AcpTurnRow, work: () => Promise<T>) =>
+    withWorkSignIn(
+      row.tenantId,
+      acpPromptOf(row).signedInWith ?? "unknown",
+      () => runAsTenant(row.tenantId, work),
+      async () => {
+        const stored = await turns.get(row.tenantId, row.turnId);
+        return stored !== null && acpPromptOf(stored).accountCut === true;
+      },
+    );
   /** False: the turn has nowhere to go on (not started, nothing changed). */
   const post = (row: AcpTurnRow, adopted: boolean): Promise<boolean> =>
-    runAsTenant(row.tenantId, async () => {
-      const { runRef } = acpPromptOf(row);
+    inItsSignIn(row, async () => {
+      const { runRef, accountCut } = acpPromptOf(row);
+      // Cut while the computer had it and no run followed it: not gone on with.
+      if (adopted && accountCut) return false;
       const employee = await options.employeeFor(row);
       const [thread] = await database
         .select({ agentId: threads.agentId, tenantId: threads.tenantId })

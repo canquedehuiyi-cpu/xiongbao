@@ -19,6 +19,7 @@ import {
   readWorkHours,
   type WorkHours,
 } from "../user-preferences";
+import { heldSinceCut } from "./account-cut";
 import { TurnNotStarted } from "./card-turns";
 import { createDelivery, type Delivery } from "./delivery";
 import { EXTERNAL_DELIVERY_GUIDE } from "./delivery-tools";
@@ -682,7 +683,9 @@ async function checkCard(
       await waitingSinceOf(transaction, tenantId, card),
     );
     const due = dueOn(card, schedule, now, { inHours, today, startBriefing });
-    if (queued) due.nudge = false;
+    // Its person's account was disconnected under it: they are still reminded, but no round starts by itself.
+    if (queued || (await heldSinceCut(transaction, tenantId, taskId)))
+      due.nudge = false;
     if (!due.nudge && !due.overdue && !due.notify) return null;
     const notice = noticeOf(card, schedule, now, name, queued);
     await transaction

@@ -40,7 +40,7 @@ export async function resumePersonQuestion(input: {
     responsibility: Responsibility;
     responsibilityRunId: string | undefined;
   }) => TurnRunner;
-}): Promise<{ replyText: string; responsibilityId?: string }> {
+}): Promise<{ replyText: string; stopped?: true; responsibilityId?: string }> {
   const { question, ownerUserId } = input;
   if (question.actorId !== ownerUserId)
     throw new ApprovalRefusedError("The saved question owner does not match.");

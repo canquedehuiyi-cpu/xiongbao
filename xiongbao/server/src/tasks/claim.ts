@@ -248,16 +248,22 @@ export function createBoardCards(
     },
 
     /**
-     * 这张卡领走以后，熊宝账号是不是断开了，它又该停。看板卡跟起来以后问：断开先锁对应再收在跟的活，这里等得到正在
-     * 提交的断开，所以要么这里看见，要么那边收得到。
+     * 这张卡领走以后，熊宝账号是不是断开了，它又该停。看板卡跟起来以后问（`cut`）：断开先锁对应再收在跟的活，这里
+     * 等得到正在提交的断开，所以要么这里看见，要么那边收得到。
+     *
+     * `holds`：跟起来的那笔事务里问，要不要一跟起来就记着断开。没有原来的登录来复核的人不记，恢复后照常接着做。
      */
     async cutSinceClaim({
       id,
       signedInWith,
-    }: Pick<BoardCard, "id" | "signedInWith">): Promise<boolean> {
+    }: Pick<BoardCard, "id" | "signedInWith">): Promise<{
+      cut: () => Promise<boolean>;
+      holds: (transaction: Pick<Database, "select">) => Promise<boolean>;
+    }> {
       const owner = currentTenant();
       const ends = signedInWith !== "own" || (await ownAlsoEnds(owner));
-      return database.transaction(async (transaction) => {
+      const reviewed = await canReview(database, owner);
+      const ask = async (transaction: Pick<Database, "select">) => {
         const [link] = await transaction
           .select({ disabled: xiongbaoAccountLinks.disabled })
           .from(xiongbaoAccountLinks)
@@ -270,7 +276,11 @@ export function createBoardCards(
           .from(boardCards)
           .where(eq(boardCards.id, id));
         return Boolean(card?.pausedAt);
-      });
+      };
+      return {
+        cut: () => database.transaction(ask),
+        holds: async (transaction) => reviewed && ask(transaction),
+      };
     },
 
     /** 领到之后开出的看板卡记在这张卡上。 */
@@ -283,26 +293,15 @@ export function createBoardCards(
 
     /**
      * 领了却没能开出、或没能跟起来看板卡（比如超了本月额度）：放回去，让别人、或下一次再领。`clearTask` 是连已经记下的
-     * 看板卡一起丢掉（开出来了却没跟起来）；不带时只放回还没记看板卡的。`paused` 是断开了，放回来就停着；
-     * 没有原来的登录来复核的人照旧放回去，他停用时本来就没人领，恢复后接着领。
+     * 看板卡一起丢掉（开出来了却没跟起来）；不带时只放回还没记看板卡的。
      */
     async release(
       id: string,
-      options: { clearTask?: boolean; paused?: boolean } = {},
+      options: { clearTask?: boolean } = {},
     ): Promise<void> {
-      const paused =
-        options.paused && (await canReview(database, currentTenant()));
       await database
         .update(boardCards)
-        .set({
-          ...putBack,
-          ...(paused
-            ? {
-                status: "paused" as const,
-                accountPausedAt: sql`coalesce(${boardCards.accountPausedAt}, now())`,
-              }
-            : {}),
-        })
+        .set(putBack)
         .where(
           and(
             eq(boardCards.id, id),
@@ -310,6 +309,30 @@ export function createBoardCards(
             ...(options.clearTask ? [] : [isNull(boardCards.taskId)]),
           ),
         );
+    },
+
+    /**
+     * 领走以后断开了：放回来就停着，等本人复核。没有原来的登录来复核的人照旧放回去，他停用时本来就没人领，恢复后
+     * 接着领。答的那一步要和取消看板任务在同一笔事务里做。
+     */
+    async putBackAtCut(
+      id: string,
+    ): Promise<(transaction: Pick<Database, "update">) => Promise<void>> {
+      const paused = await canReview(database, currentTenant());
+      return async (transaction) => {
+        await transaction
+          .update(boardCards)
+          .set({
+            ...putBack,
+            ...(paused
+              ? {
+                  status: "paused" as const,
+                  accountPausedAt: sql`coalesce(${boardCards.accountPausedAt}, now())`,
+                }
+              : {}),
+          })
+          .where(and(eq(boardCards.id, id), eq(boardCards.status, "claimed")));
+      };
     },
 
     /**

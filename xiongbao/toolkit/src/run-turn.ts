@@ -58,16 +58,21 @@ import { EventType } from "@ag-ui/client";
 import { NOT_RUN_WHILE_WAITING } from "@xiongbao/shared/approval-outcomes";
 import { NOT_SHOWN } from "@xiongbao/shared/component-markers";
 import { frameFiring } from "@xiongbao/shared/routine-firing";
-import { routineTimeoutMessage } from "@xiongbao/shared/run-stop";
+import {
+  onlyEndedEarly,
+  routineTimeoutMessage,
+} from "@xiongbao/shared/run-stop";
 import { waitingIn } from "@xiongbao/shared/waiting";
 import type { Observable } from "rxjs";
 import type { ApprovalContinuation } from "./continuation";
 import {
+  type ForPerson,
   type HeadlessTool,
   HeadlessToolSuspension,
   HeadlessToolsMiddleware,
   type HeadlessWaiting,
   isHeadlessWaitingEvent,
+  stopSignal,
 } from "./headless-tools";
 import { sanitizeSeededHistory } from "./history-sanitize";
 import type { AuditInitiator } from "./initiator";
@@ -182,6 +187,12 @@ export type TurnRunner = (input: {
   components?: DrawnComponent[];
   /** Attachment ids the Bot's own messages carried in this turn. */
   attachments?: string[];
+  /**
+   * Its person stopped the turn before it was finished: `replyText` is as far as it had got. Whoever
+   * asked for the turn records it as not finished and passes no half answer on; not thrown, because it
+   * is not a failure to try again -- they stopped it.
+   */
+  stopped?: true;
 }>;
 
 /** A display component the Bot drew in a turn and the server allowed, with the props it drew. */
@@ -994,6 +1005,33 @@ export function createTurnRunner(options: {
     agent.threadId = threadId;
     agent.setMessages(messages);
     if (continuation) agent.setState(continuation.snapshot.state);
+    const stoppedAgent = stopSignal(agent);
+    /** Whether the deadline stopped this turn. See `settle`. */
+    let stopped = false;
+    /*
+     * Stopped by somebody, or because this turn may not go on: what a tool waiting for a person hears. Not
+     * the turn's own deadline: it hears of that through `forPerson`, puts the wait on record and ends the
+     * turn there, and the turn is carried on when they answer.
+     */
+    const calledOff = new AbortController();
+    stoppedAgent.addEventListener(
+      "abort",
+      () => {
+        if (!stopped) calledOff.abort();
+      },
+      { once: true },
+    );
+    const timeUp = new AbortController();
+    /** How many calls are only waiting for a person right now. */
+    let asking = 0;
+    const forPerson: ForPerson = async (wait) => {
+      asking += 1;
+      try {
+        return await wait(timeUp.signal);
+      } finally {
+        asking -= 1;
+      }
+    };
     const computerTools =
       (await toolsForTurn?.({
         ownerUserId,
@@ -1026,6 +1064,9 @@ export function createTurnRunner(options: {
       agent.use(
         new HeadlessToolsMiddleware(headlessTools, initiator, {
           maxSegments: maxToolSegments,
+          stopped: stoppedAgent,
+          calledOff: calledOff.signal,
+          forPerson,
         }),
       );
     }
@@ -1101,8 +1142,6 @@ export function createTurnRunner(options: {
     let waiting: HeadlessToolSuspension | undefined;
     /** The first model the stream named — what a remote Bot, which chooses its own, is recorded as. */
     let observedModel: string | undefined;
-    /** Whether the deadline stopped this turn. See `settle`. */
-    let stopped = false;
     /** Set when the run's promise rejected, so it can be reported after the lock is released. */
     let failed: { error: unknown } | undefined;
     /**
@@ -1206,6 +1245,10 @@ export function createTurnRunner(options: {
                 "message" in event && typeof event.message === "string"
                   ? event.message
                   : "The routine's turn failed.";
+              // Stopped from this end, a Bot that holds tools ends this way. Not a failure to try again:
+              // the host says in `answered` that it did not finish.
+              if (answered && stoppedAgent.aborted && onlyEndedEarly(event))
+                return;
               terminal = new Error(message);
               terminal.name = "RoutineTurnRunError";
               // The sender's code, so a reader can tell whose refusal this was (`wire-codes.ts`).
@@ -1221,22 +1264,34 @@ export function createTurnRunner(options: {
       });
 
       const timeout = new Promise<never>((_resolve, reject) => {
-        deadline = setTimeout(() => {
-          stopped = true;
-          stopTurn();
-        }, turnTimeoutMs);
-        deadline.unref?.();
-        backstop = setTimeout(
-          () => {
-            reject(
-              new Error(
-                `The routine's turn did not finish within ${Math.round(turnTimeoutMs / 1000)}s and could not be stopped.`,
-              ),
-            );
-          },
-          turnTimeoutMs + abortGraceMs + (observeTurn ? observeGraceMs : 0),
-        );
-        backstop.unref?.();
+        const stopAfter = (ms: number) => {
+          deadline = setTimeout(() => {
+            // Only waiting for a person: that is put on record, and the turn ends by itself.
+            if (asking > 0 && !timeUp.signal.aborted) {
+              timeUp.abort();
+              stopAfter(abortGraceMs);
+              return;
+            }
+            stopped = true;
+            stopTurn();
+            giveUp();
+          }, ms);
+          deadline.unref?.();
+        };
+        const giveUp = () => {
+          backstop = setTimeout(
+            () => {
+              reject(
+                new Error(
+                  `The routine's turn did not finish within ${Math.round(turnTimeoutMs / 1000)}s and could not be stopped.`,
+                ),
+              );
+            },
+            abortGraceMs + (observeTurn ? observeGraceMs : 0),
+          );
+          backstop.unref?.();
+        };
+        stopAfter(turnTimeoutMs);
       });
 
       await Promise.race([completed, timeout, cancelled]);
@@ -1296,7 +1351,7 @@ export function createTurnRunner(options: {
      * model and handed nothing over, so the host hears of none of them.
      */
     if (!answered) return reply;
-    const { attachments } = await answered({
+    const { attachments, stopped: short } = await answered({
       ownerUserId,
       agentId,
       threadId,
@@ -1306,9 +1361,11 @@ export function createTurnRunner(options: {
       ...(observedModel ? { observedModel } : {}),
       added,
     });
-    return attachments && attachments.length > 0
-      ? { ...reply, attachments }
-      : reply;
+    return {
+      ...reply,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      ...(short ? { stopped: true as const } : {}),
+    };
   };
 
   /*

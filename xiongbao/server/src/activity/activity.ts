@@ -22,6 +22,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { HANDOFF_KIND } from "../agents/handoff";
+import { BOT_PAUSED_REASON } from "../agents/lifecycle";
 import { readWakeUpPayload, wakeUpsOwnedBy } from "../agents/wake-up";
 import {
   DECISION_KIND,
@@ -51,6 +52,7 @@ import { routineRunsGoal } from "../responsibilities/types";
 import { describeCron } from "../routines/schedule";
 import { listedTask } from "../tasks/store";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
+import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 
 export type ActivityKind =
   | "routine"
@@ -103,6 +105,14 @@ export type BotAttention = {
 };
 
 const COMPLETED_LIMIT = 25;
+
+const STOPPED_BY_PERSON = "Stopped by the person";
+/** A hop that is over without the asked Bot having run: what `last_error` says for each. */
+const NOT_DELIVERED = new Set<string | null>([
+  STOPPED_BY_PERSON,
+  BOT_PAUSED_REASON,
+  QUEUED_CUT_REASON,
+]);
 
 /**
  * Raised in the conversation or thread of one of the person's tasks that their task list shows.
@@ -411,7 +421,7 @@ export function createActivityStore(database: Database) {
           title: clip(work.task, 120) ?? "Delegated task",
           detail: asked ? `Delegated to ${other}` : `Asked by ${other}`,
           status: hop.finishedAt
-            ? hop.lastError === "Stopped by the person"
+            ? NOT_DELIVERED.has(hop.lastError)
               ? "stopped"
               : "delivered"
             : gaveUp
@@ -592,7 +602,7 @@ export function createActivityStore(database: Database) {
           finishedAt: sql`now()`,
           claimedBy: null,
           leaseUntil: null,
-          lastError: "Stopped by the person",
+          lastError: STOPPED_BY_PERSON,
           updatedAt: sql`now()`,
         })
         .where(

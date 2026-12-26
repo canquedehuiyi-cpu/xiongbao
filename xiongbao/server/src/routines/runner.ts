@@ -22,6 +22,7 @@
  * within a firing never sees the routine that fails cleanly, once, every single night.
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { BOT_PAUSED_REASON, isBotPaused } from "../agents/lifecycle";
@@ -399,7 +400,7 @@ export function createRoutineRunner(options: {
       let replyText: string;
       let produced: Pick<
         Awaited<ReturnType<TurnRunner>>,
-        "components" | "attachments"
+        "components" | "attachments" | "stopped"
       > = {};
       try {
         const turn = () =>
@@ -418,6 +419,8 @@ export function createRoutineRunner(options: {
         ({ replyText, ...produced } = await (signIn
           ? withWorkSignIn(ownerUserId, signIn.via, turn)
           : turn()));
+        // Stopped half-way by its person: what it had said is not this firing's result.
+        if (produced.stopped) throw new Error(RUN_ENDED_EARLY);
       } catch (error) {
         if (error instanceof HeadlessToolSuspension) {
           await routineStore.finishRun(

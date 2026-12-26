@@ -605,6 +605,8 @@ describe("G01: whose check-in a sweep is running", () => {
     queued?: Queued[];
     board?: Pick<TaskProjector, "opened" | "finished">;
     turnFails?: boolean;
+    /** The person stopped the turn half-way. */
+    turnStopped?: true;
     /** How many suggestions the run raised. */
     raised?: number;
     /** The month's task ceiling is reached. */
@@ -715,7 +717,10 @@ describe("G01: whose check-in a sweep is running", () => {
         seen.cardOwnedByCaller.push(turn.cardOwnedByCaller);
         seen.order.push(`turn:${turn.runId}`);
         if (input.turnFails) throw new Error("model unavailable");
-        return { replyText: "Nothing needed you." };
+        return {
+          replyText: "Nothing needed you.",
+          ...(input.turnStopped ? { stopped: true } : {}),
+        };
       },
       resolveScope: async (ownerUserId, channelId, agentId) => ({
         ownerUserId,
@@ -901,30 +906,36 @@ describe("G01: whose check-in a sweep is running", () => {
     ]);
   });
 
-  test("C2: the card names the check-in's focus, and a run that failed after raising closes its card as failed", async () => {
-    let order: string[] = [];
-    const recorded = recordingBoard(() => order);
-    const { engine, queued, seen } = harness({
-      settings: [{ ...stamp("alice", "alice", "a"), focus: "客户续约" }],
-      board: recorded.board,
-      turnFails: true,
-      raised: 1,
-    });
-    order = seen.order;
+  test.each([
+    ["failed", { turnFails: true }],
+    ["was stopped by its person", { turnStopped: true as const }],
+  ])(
+    "C2: the card names the check-in's focus, and a run that %s after raising closes its card as failed",
+    async (_, how) => {
+      let order: string[] = [];
+      const recorded = recordingBoard(() => order);
+      const { engine, queued, seen } = harness({
+        settings: [{ ...stamp("alice", "alice", "a"), focus: "客户续约" }],
+        board: recorded.board,
+        ...how,
+        raised: 1,
+      });
+      order = seen.order;
 
-    await engine.sweep();
+      await engine.sweep();
 
-    const runId = String(queued[0]?.payload.runId);
-    expect(recorded.opened.map((card) => card.title)).toEqual([
-      "主动调研：客户续约",
-    ]);
-    expect(seen.runs.filter((row) => row.id === "a").at(-1)?.status).toBe(
-      "error",
-    );
-    expect(recorded.finished).toEqual([
-      { tenantId: "alice", runRef: runId, failed: true, as: "alice" },
-    ]);
-  });
+      const runId = String(queued[0]?.payload.runId);
+      expect(recorded.opened.map((card) => card.title)).toEqual([
+        "主动调研：客户续约",
+      ]);
+      expect(seen.runs.filter((row) => row.id === "a").at(-1)?.status).toBe(
+        "error",
+      );
+      expect(recorded.finished).toEqual([
+        { tenantId: "alice", runRef: runId, failed: true, as: "alice" },
+      ]);
+    },
+  );
 
   test("C2: a board that cannot be written does not stop the check-in", async () => {
     let order: string[] = [];

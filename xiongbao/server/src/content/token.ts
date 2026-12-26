@@ -35,6 +35,8 @@ export type ContentGrant = {
    * existed, which is then read as born one lifetime before it expires.
    */
   born?: number;
+  /** Opened with a company token, not a signed-in session: there is no session to ask after later. */
+  byToken?: true;
 };
 
 /** When this grant was first issued. */
@@ -122,6 +124,7 @@ function read(
       target,
       exp: raw.exp,
       ...(raw.born !== undefined ? { born: raw.born as number } : {}),
+      ...(raw.byToken === true ? { byToken: true } : {}),
     };
   } catch {
     return null;

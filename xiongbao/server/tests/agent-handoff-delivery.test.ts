@@ -7,6 +7,11 @@ import type { HandoffWork } from "../src/agents/handoff-runner";
 import { serverTurnAdmission } from "../src/agents/turn-admission";
 import { ModelNotConnectedError } from "../src/models/model-not-connected";
 import { runAsTenant } from "../src/tenant/context";
+import {
+  configureQueuedSignIn,
+  withQueuedSignIn,
+} from "../src/tenant/sign-in-frame";
+import { AccountCutError } from "../src/xiongbao-account/sign-in";
 
 /**
  * Turning a hop into a turn.
@@ -1294,5 +1299,55 @@ describe("F03 审查后修复：没有模型可调的转交", () => {
 
     expect(checked).toEqual([]);
     expect(requests).toHaveLength(1);
+  });
+});
+
+describe("a hop whose person's 熊宝 account was cut while it was being answered", () => {
+  const given = async (work: HandoffWork) => {
+    configureQueuedSignIn({ stoppedAtCut: async () => true });
+    const finished: unknown[] = [];
+    try {
+      const { delivery: deliver } = delivery(FINISHED, stubAgent(), true, {
+        extra: {
+          board: {
+            opened: async () => ({ taskId: "t" }),
+            finished: async (card: { failed?: boolean }) => {
+              finished.push(card.failed);
+            },
+          } as never,
+        },
+      });
+      const outcome = await runAsTenant(WORK.actorId, () =>
+        withQueuedSignIn(
+          { kind: "bot.message", key: "hop" },
+          WORK.actorId,
+          () =>
+            deliver.deliver({
+              work,
+              message: "m",
+              shown: "s",
+              assertion: "signed",
+            }),
+        ),
+      ).catch((error: unknown) => error);
+      return { outcome, finished };
+    } finally {
+      configureQueuedSignIn({});
+    }
+  };
+
+  test("half an answer is not one: the hop fails", async () => {
+    const { outcome, finished } = await given(WORK);
+    expect(outcome).toBeInstanceOf(AccountCutError);
+    expect(finished).toEqual([true]);
+  });
+
+  test("an answer already whole is still carried home", async () => {
+    const { outcome } = await given({
+      ...WORK,
+      answerIn: "thread-1",
+      answer: "窗口是凌晨两点",
+    });
+    expect(outcome).not.toBeInstanceOf(Error);
   });
 });
