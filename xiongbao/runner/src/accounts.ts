@@ -276,6 +276,7 @@ export function createAccounts(
     [rootsFile, join(boxes, box, ROOTS_FILE)],
     [appsFile, join(boxes, box, APPS_FILE)],
   ];
+  const openPaths = belongings("").map(([open]) => open);
 
   /**
    * Whose things a note says these are; null when there is none, or not one of ours. A note that is
@@ -353,7 +354,7 @@ export function createAccounts(
         return [];
       }
     };
-    const own = new Set([boxes, ...belongings("").map(([open]) => open)]);
+    const own = new Set([boxes, ...openPaths]);
     const folders = readdirSync(places.dataDir, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => join(places.dataDir, entry.name))
@@ -534,7 +535,6 @@ export function createAccounts(
     if (left.length) moveAll(left);
   };
 
-  const openPaths = belongings("").map(([open]) => open);
   const nothingHere = () =>
     openPaths.every((open) => !isThere(open) || isEmptyFolder(open));
 
@@ -613,9 +613,8 @@ export function createAccounts(
       const older = (at: number) => !(at >= made - SAME_MOMENT_MS);
       const later = (at: number | undefined) =>
         at === undefined || at > made + SAME_MOMENT_MS;
-      const files = belongings("").map(([open]) => open);
       if (
-        [places.journalFile, ...files].some((file) => {
+        [places.journalFile, ...openPaths].some((file) => {
           const at = born(file);
           return at !== undefined && older(at);
         })
@@ -700,8 +699,10 @@ export function createAccounts(
     /**
      * Makes this process the one that serves what lies here, until it ends. One that serves already is
      * asked to end, and waited for: what it started works in folders that may be somebody else's next.
+     * One from before cannot be asked. Beside it the same account can be served, as ever; where the
+     * computer may be about to change hands (`moving`), it has to be gone as well.
      */
-    async takeOver(): Promise<void> {
+    async takeOver(moving = false): Promise<void> {
       const letGo = async (waitMs: number, tried: () => boolean) => {
         const until = Date.now() + (deps.letGoMs ?? waitMs);
         while (!tried()) {
@@ -719,7 +720,7 @@ export function createAccounts(
       } finally {
         rmSync(leave, { force: true });
       }
-      await letGo(OLDER_LET_GO_MS, () => !olderRuns());
+      if (moving) await letGo(OLDER_LET_GO_MS, () => !olderRuns());
     },
 
     /** Another runner is waiting for this one to end ({@link takeOver}). */
@@ -885,7 +886,14 @@ export function createAccounts(
       };
       return {
         // Looked at again with nobody moving anything: a switch may only be tried ({@link rehearse}).
-        mine: () => theirs() || exclusive(theirs),
+        mine: () => {
+          if (theirs()) return true;
+          try {
+            return exclusive(theirs);
+          } catch {
+            return false;
+          }
+        },
         change: (change) =>
           exclusive(() => {
             if (!theirs()) throw new AccountsError(MOVED_AWAY);

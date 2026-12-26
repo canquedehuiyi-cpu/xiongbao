@@ -674,11 +674,15 @@ test("nothing changes hands while a runner still works here, whatever its versio
   const old = shared();
   const journal = createActionJournal(old.places.journalFile);
   const after = createAccounts(old.places, { letGoMs: 300 });
-  await expect(after.takeOver()).rejects.toThrow("还有另一个设备端在运行");
+  const yi = { deviceId: "pc", token: "token-yi", server: SERVER };
+  await expect(after.takeOver(true)).rejects.toThrow("还有另一个设备端在运行");
+  // The same account is served beside it, as ever.
+  await after.takeOver();
+  expect(after.exclusive(() => after.settle(yi))?.held).toBeUndefined();
   expect(() => old.connect("token-jia-2", "jia", after)).toThrow(StillRunning);
   expect(old.open()).toEqual(allOf("乙"));
   journal.close();
-  await after.takeOver();
+  await after.takeOver(true);
   old.connect("token-jia-2", "jia", after);
   expect(old.open()).toEqual(allOf("甲"));
 });

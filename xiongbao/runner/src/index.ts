@@ -1326,7 +1326,7 @@ export async function main(
   if (parsed.pair) {
     let spent = false;
     try {
-      await accounts.takeOver();
+      await accounts.takeOver(true);
       // What lies here is told apart by the pairing it was added under, so that comes first.
       const lies = await accounts.exclusive(async () => {
         accounts.settle(await credentials.load());
