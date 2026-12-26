@@ -846,6 +846,7 @@ import {
   configureSignIn,
   createSignInOfWork,
   FLOW_CUT_REASON,
+  forEveryone,
   markedAtCut,
   ownAlsoEnds,
   pauseAccountWork,
@@ -3908,7 +3909,7 @@ await startupLifecycle.run(async (startup) => {
       const actor = await actorFor(origin.actorId).catch(() => null);
       if (!actor) return;
       await channelStore.recordActivity(actor, mapped.channelId, {
-        text,
+        text: forEveryone(text),
         agentId: origin.botId,
         at: new Date(),
       });

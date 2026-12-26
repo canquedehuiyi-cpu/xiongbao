@@ -452,6 +452,13 @@ export const STARTED_TURN_CUT_REASONS = {
     "熊宝账号停用或注销了，这件活停在这里，也不会自己接着做。你允许的那个动作已经开始做，但没有确认做成；员工接着往下做的，也可能已经做成了一些。需要的话请先看看做到哪了，只交代剩下的。",
 };
 
+/**
+ * 写给大家看的（群里、会话列表的预览）去掉「谁的账号停用了」那半句：同事不该从这里知道。停在哪、已经做了什么、
+ * 接下来怎么办照留；完整的原因在本人的卡片和他自己的对话里。
+ */
+export const forEveryone = (reason: string): string =>
+  reason.replace(/熊宝账号[就已]?停用或注销了?，/g, "");
+
 /** 一轮是断开时停下的，没有答完。 */
 export class AccountCutError extends Error {
   override readonly name = "AccountCutError";

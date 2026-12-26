@@ -93,7 +93,11 @@ import {
 } from "../threads/compaction";
 import { roundHungByEntry } from "../threads/unattended-card";
 import type { WorkQueue } from "../work/queue";
-import { markIfCut, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
+import {
+  forEveryone,
+  markIfCut,
+  QUEUED_CUT_REASON,
+} from "../xiongbao-account/sign-in";
 import type { ChannelActivityEvent } from "./events";
 import {
   GROUP_PERSON_SPEAKER,
@@ -2012,7 +2016,7 @@ export function createGroupConversations(deps: {
     }
     // Before a card is touched: a round written on a followed card would count as the work going on.
     if (await stoppedInQueue(turn.ownerUserId)) {
-      await deps.store.finish(id, QUEUED_CUT_REASON, "failed");
+      await deps.store.finish(id, forEveryone(QUEUED_CUT_REASON), "failed");
       return;
     }
     const names = new Map(
@@ -2411,6 +2415,7 @@ export function createGroupConversations(deps: {
           ? QUEUED_CUT_REASON
           : (error instanceof Error ? error.message : String(error)) ||
             "这一轮没能完成。";
+        const shown = forEveryone(message);
         const failedDetails = {
           ...withMarks(ownMarks()),
           ...withPlan(ownPlan()),
@@ -2433,7 +2438,7 @@ export function createGroupConversations(deps: {
                 threadId,
                 rowId: id,
                 runId,
-                text: message,
+                text: shown,
                 hasFiles: true,
               }).catch(() => ({ status: "denied", message }) as const);
         if (gate.status === "pending") {
@@ -2449,7 +2454,7 @@ export function createGroupConversations(deps: {
         }
         await deps.store.finish(
           id,
-          gate.status === "denied" ? gate.message : message,
+          gate.status === "denied" ? gate.message : shown,
           "failed",
           {
             ...failedDetails,
@@ -2878,7 +2883,12 @@ export function createGroupConversations(deps: {
         ),
       });
       const endUnfinished = async (reason: string) => {
-        await deps.store.finish(row.id, reason, "failed", allMarks());
+        await deps.store.finish(
+          row.id,
+          forEveryone(reason),
+          "failed",
+          allMarks(),
+        );
         await closeCard(
           { ownerUserId: row.ownerUserId, channelId: row.channelId },
           agentId,
@@ -3015,7 +3025,7 @@ export function createGroupConversations(deps: {
       const row = await deps.store.waitingFor(approvalId);
       if (!row?.agentId) return false;
       const { details } = row;
-      await deps.store.finish(row.id, reason, "failed", {
+      await deps.store.finish(row.id, forEveryone(reason), "failed", {
         ...withMarks(marksOf(details)),
         ...(details.privateShare
           ? {}
@@ -3072,6 +3082,7 @@ export function createGroupConversations(deps: {
       return runAsTenant(thread.ownerUserId, () =>
         announceHandoff({
           ...line,
+          text: forEveryone(line.text),
           actorId: thread.ownerUserId,
           via: "device_acp",
           fixed: id,
