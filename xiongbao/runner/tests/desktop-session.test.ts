@@ -430,7 +430,13 @@ describe("desktop sessions (runner)", () => {
     now = 9_500;
     expect(sessions.ended("bot-1", "u-1")).toEqual({
       reason: "mouse",
+      at: 7_000,
       agoMs: 2_500,
+    });
+    // The heartbeat names the same moment: the server knows both are about this stop.
+    expect(sessions.takeStopped()).toMatchObject({
+      reason: "mouse",
+      at: 7_000,
     });
     // Nobody else's: another coworker or person hears nothing.
     expect(sessions.ended("bot-2", "u-1")).toBeUndefined();
@@ -442,6 +448,7 @@ describe("desktop sessions (runner)", () => {
     now = 9_500 + 16 * 60_000;
     expect(sessions.ended("bot-1", "u-1")).toEqual({
       reason: "expired",
+      at: 9_500 + 15 * 60_000,
       agoMs: 60_000,
     });
 
@@ -477,6 +484,7 @@ describe("desktop sessions (runner)", () => {
     now = 8_000;
     expect(sessions.ended("bot-1", "u-1")).toEqual({
       reason: "disconnected",
+      at: 6_000,
       agoMs: 2_000,
     });
 
@@ -486,6 +494,7 @@ describe("desktop sessions (runner)", () => {
     sessions.linkLost();
     expect(sessions.ended("bot-1", "u-1")).toEqual({
       reason: "expired",
+      at: 8_000 + 15 * 60_000,
       agoMs: 60_000,
     });
 
@@ -525,7 +534,11 @@ describe("desktop sessions (runner)", () => {
     expect(await act("desktop.session_status")).toEqual({
       writable: true,
       platform: "windows",
-      ended: { reason: "mouse", agoMs: expect.any(Number) },
+      ended: {
+        reason: "mouse",
+        at: expect.any(Number),
+        agoMs: expect.any(Number),
+      },
     });
   });
 
