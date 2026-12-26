@@ -1736,6 +1736,8 @@ describe("the runner's read of one firing", () => {
         instruction: "Post the standup summary.",
         // 凭哪种登录安排的，到点时要看（xiongbao-account/sign-in.ts）。
         signedInWith: "unknown",
+        // 熊宝账号断开时替本人停的才有。
+        accountPausedAt: null,
         // Still open: a run with an outcome is never run again.
         status: null,
         // Since when it has been waiting to run.

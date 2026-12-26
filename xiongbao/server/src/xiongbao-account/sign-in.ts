@@ -314,8 +314,21 @@ export function noteRunEndsWithAccount(runId: string, userId: string): void {
 export const runEndsWithAccount = (runId: string, userId: string): boolean =>
   endingRuns.get(runId)?.userId === userId;
 
-/** 这个人的熊宝账号断开了：记着的这些轮次都到此为止，账号很快又恢复了也一样。 */
+/** 这个进程听说过这个人断开几次。 */
+const cutsHeard = new Map<string, number>();
+
+/** 一件事开始时记下它，之后变了就是开始以后才断开的：去库里查一趟的工夫里断开，光看查到的分不清先后。 */
+export const cutsHeardOf = (userId: string): number =>
+  cutsHeard.get(userId) ?? 0;
+
+/** 这个人的熊宝账号刚刚断开，处理它的那个进程一提交就叫它：记着的这些轮次都到此为止，账号很快又恢复了也一样。 */
 export function endRunsAtCut(userId: string): void {
+  cutsHeard.set(userId, cutsHeardOf(userId) + 1);
+  endNotedRuns(userId);
+}
+
+/** 别的进程那边断开的，晚一步才传到这里：记着的一样到此为止，不拿它分先后。 */
+export function endNotedRuns(userId: string): void {
   for (const run of endingRuns.values())
     if (run.userId === userId) run.cut = true;
 }

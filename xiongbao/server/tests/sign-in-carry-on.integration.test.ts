@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { and, eq, sql } from "drizzle-orm";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
@@ -12,6 +13,8 @@ import {
   automationFirings,
   automations,
   automationTriggers,
+  channelAgents,
+  responsibilities,
   responsibilityRuns,
   routineRuns,
   routines,
@@ -29,6 +32,8 @@ import {
   CONVERSATION_GONE_REASON,
   CUT_OFF_REASON,
   createSignInTurns,
+  HANDED_OVER_REASON,
+  OUT_OF_GROUP_REASON,
   ROUTINE_OFF_REASON,
   SIGN_IN_TURN_KIND,
   TOO_LATE_REASON,
@@ -40,12 +45,14 @@ import {
 import { createSignInService } from "../src/passwords/service";
 import { createPasswordStore } from "../src/passwords/store";
 import { createResponsibilityStore } from "../src/responsibilities/store";
+import { FATIGUE_LIMIT } from "../src/routines/runner";
 import { createRoutineStore } from "../src/routines/store";
 import { createDelivery } from "../src/tasks/delivery";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import {
   currentSignIn,
+  type SignedInWith,
   stoppedInQueue,
   withWorkSignIn,
 } from "../src/tenant/sign-in-frame";
@@ -100,6 +107,8 @@ let said: string[] = [];
 let refusal: string | undefined;
 /** 接着做的那一轮算哪种登录的。 */
 let signedInWith: string[] = [];
+/** 群里等着的那一行，替哪次登录收掉的。 */
+let rowsEnded: string[] = [];
 
 beforeAll(async () => {
   configureSignIn({ database });
@@ -125,6 +134,7 @@ beforeEach(() => {
   said = [];
   refusal = undefined;
   signedInWith = [];
+  rowsEnded = [];
 });
 
 afterAll(async () => {
@@ -144,6 +154,8 @@ function server(
     before?: () => void;
     offer?: () => void;
     say?: () => void;
+    /** 接着做的一轮没轮到员工就结束了，它是这样答的。 */
+    ended?: { replyText: string; stopped?: true };
     resumeResponsibility?: (
       ownerUserId: string,
       runId: string,
@@ -184,6 +196,7 @@ function server(
         continueTurn: async (input) => {
           faults.before?.();
           signedInWith.push(await currentSignIn(input.ownerUserId));
+          if (faults.ended) return faults.ended;
           return oneAtATime(
             holdIt,
             here.runTurn,
@@ -206,6 +219,7 @@ function server(
           said.push(text);
         },
         board,
+        endGroupWait: async (id) => rowsEnded.push(id),
         failedUnheard: failed,
       })(request),
   });
@@ -222,6 +236,13 @@ function server(
 
 type Task = Awaited<ReturnType<typeof answered>>;
 
+const cardOf = async (runRef: string) =>
+  (
+    await asAlice(() =>
+      database.select().from(tasks).where(eq(tasks.runRef, runRef)),
+    )
+  )[0];
+
 const dueNow = () =>
   asAlice(() =>
     database
@@ -234,7 +255,11 @@ const dueNow = () =>
 async function answered(
   here: ReturnType<typeof server>,
   /** 停下的那一轮是谁叫起来的；不说就是本人。 */
-  initiator?: (work: { routineId: string }) => { kind: string; id: string },
+  initiator?: (work: { routineId: string }) => {
+    kind: string;
+    id: string;
+    origin?: { kind: string; id: string };
+  },
   threadOf?: (channel: { id: string; threadId: string }) => Promise<string>,
 ) {
   const channel = await asAlice(() => channelStore.create(alice, [botId]));
@@ -318,7 +343,11 @@ async function answered(
       title: "每天提交订单",
       source: "routine",
     });
-    await board.finished({ tenantId: alice.id, runRef: runId });
+    await board.finished({
+      tenantId: alice.id,
+      runRef: runId,
+      deliverableRef: { kind: "deliverable", id: "上半截做出来的表" },
+    });
   });
   return {
     channel,
@@ -326,19 +355,12 @@ async function answered(
     routineId,
     stoppedRunId,
     requestId: request.id,
-    card: async () =>
-      (
-        await asAlice(() =>
-          database
-            .select({ status: tasks.status })
-            .from(tasks)
-            .where(eq(tasks.runRef, runId)),
-        )
-      )[0]?.status,
-    /** 本人点了取消，员工照样接着说下去。 */
-    answer: () =>
+    card: async () => (await cardOf(runId))?.status,
+    made: async () => (await cardOf(runId))?.deliverableRef,
+    /** 本人点了取消，员工照样接着说下去。`via`：处理的时候是凭哪种登录进来的。 */
+    answer: (via: SignedInWith = "own") =>
       asAlice(() =>
-        withWorkSignIn(alice.id, "own", () =>
+        withWorkSignIn(alice.id, via, () =>
           service.cancel(alice.id, request.id, actor),
         ),
       ),
@@ -518,6 +540,8 @@ test("等的时候本人删掉对话、删掉或停用那个例行任务：不�
     const run = await task.routineRun();
     if (run) expect(run).toMatchObject({ status: "failed", error: told });
     expect(await task.card()).toBe("failed");
+    // 停下来等登录以前做出来的，还在卡上。
+    expect(await task.made()).toMatchObject({ id: "上半截做出来的表" });
     expect((await task.item())?.finishedAt).toBeTruthy();
   }
 });
@@ -548,8 +572,8 @@ const failedFor = (reason: string) => [
   `你处理完登录以后，这件事没能接着做：${reason}`,
 ];
 
-/** 熊宝账号断开或者恢复，和生产里的先后一样。 */
-async function bearCut(disabled: boolean) {
+/** 熊宝账号断开或者恢复，和生产里的先后一样。`interrupted`：断开记下了，服务就停了，活还没来得及暂停。 */
+async function bearCut(disabled: boolean, interrupted = false) {
   await asAlice(() =>
     database.transaction(async (transaction) => {
       await transaction
@@ -569,8 +593,43 @@ async function bearCut(disabled: boolean) {
   );
   if (!disabled) return;
   endRunsAtCut(alice.id);
+  if (interrupted) return;
   await pauseAccountWork({ database, abortRun }, alice.id);
 }
+
+test("等着时熊宝断开，看例行任务是凭哪种登录安排的，不看登录是凭哪种进来处理的：邮箱安排的照做", async () => {
+  for (const arranged of ["own", "xiongbao", null] as const)
+    for (const what of ["没断开", "断开了", "断开又恢复"]) {
+      place.told = [];
+      await bearCut(false);
+      const here = server();
+      const task = await answered(here, ({ routineId }) => ({
+        kind: "routine",
+        id: routineId,
+      }));
+      await asAlice(() =>
+        database
+          .update(routines)
+          .set({ signedInWith: arranged })
+          .where(eq(routines.id, task.routineId)),
+      );
+      const busy = await task.occupy();
+      await task.answer(arranged === "own" ? "xiongbao" : "own");
+      await here.sweep();
+      if (what !== "没断开") await bearCut(true);
+      if (what === "断开又恢复") await bearCut(false);
+      await busy.release();
+      await here.sweep();
+      await bearCut(false);
+      const goesOn = arranged === "own" || what === "没断开";
+      expect(place.told).toHaveLength(goesOn ? 1 : 0);
+      expect((await task.routineRun())?.status).toBe(
+        goesOn ? "succeeded" : "failed",
+      );
+      // 它再安排的活也跟着它。
+      if (goesOn) expect(signedInWith.at(-1)).toBe(arranged ?? "unknown");
+    }
+});
 
 test("看不出凭哪种登录安排的例行任务，等着时熊宝断开：没开工就说没开工，卡不留在「待查收」", async () => {
   for (const [restored, stillBusy] of [
@@ -586,7 +645,11 @@ test("看不出凭哪种登录安排的例行任务，等着时熊宝断开：�
     }));
     await bearCut(true);
     if (restored) await bearCut(false);
-    if (stillBusy) await sweep();
+    if (stillBusy) {
+      await sweep();
+      // 不用等到对话空出来。
+      expect((await task.item())?.finishedAt).toBeTruthy();
+    }
     await itsTurn();
     await bearCut(false);
     expect(place.told).toEqual([]);
@@ -625,10 +688,16 @@ test("正要去占对话时熊宝断开，对话又正忙：一样说没开工�
   });
   expect(await task.card()).toBe("failed");
   expect((await task.item())?.finishedAt).toBeTruthy();
+  // 群里等着的那一行是留给下一次再来的，不来了就收掉。
+  expect(rowsEnded).toEqual([task.requestId]);
 });
 
 /** 一个自动任务和它的一次触发，停在登录上。 */
-async function automation(values: { runCount?: number; maxRuns?: number }) {
+async function automation(values: {
+  runCount?: number;
+  maxRuns?: number;
+  enabled?: boolean;
+}) {
   return asAlice(async () => {
     const target = { kind: "waker", agentId: botId, instruction: "提交订单" };
     const [row] = await database
@@ -664,6 +733,8 @@ async function automation(values: { runCount?: number; maxRuns?: number }) {
       .returning();
     return {
       id: automationId,
+      triggerId: trigger?.id as string,
+      firingId: firing?.id as string,
       initiator: () => ({
         kind: "routine",
         id: `automation-firing:${firing?.id}`,
@@ -672,48 +743,159 @@ async function automation(values: { runCount?: number; maxRuns?: number }) {
   });
 }
 
-test("等的时候本人停用或者删掉那个自动任务：不再做；做完最后一次自己关掉的，照做", async () => {
+test("等的时候本人停用或者删掉那个自动任务：不再做；它自己关掉的，照做", async () => {
   const store = createAutomationStore(database);
-  for (const [values, callOff, off] of [
-    [{}, (id: string) => store.setEnabled(id, false), true],
-    [{}, (id: string) => store.softDelete(id), true],
-    [
-      { runCount: 3, maxRuns: 3 },
-      (id: string) => store.setEnabled(id, false),
-      false,
-    ],
+  type Work = Awaited<ReturnType<typeof automation>>;
+  const off = ({ id }: Work) => store.setEnabled(id, false);
+  const remove = ({ id }: Work) => store.softDelete(id);
+  /** 过了截止日期又触发一次，它发现到期，自己关掉。 */
+  const expire = async ({ id, triggerId }: Work) => {
+    await database
+      .update(automations)
+      .set({ endDate: new Date(Date.now() - 1_000) })
+      .where(eq(automations.id, id));
+    const fired = await store.beginFiring({
+      automationId: id,
+      triggerId,
+      externalId: randomUUID(),
+      fingerprint: "after",
+    } as Parameters<typeof store.beginFiring>[0]);
+    expect(fired).toEqual({ status: "stopped", reason: "end_date" });
+  };
+  const trip = async ({ id, firingId }: Work) =>
+    expect(await store.tripBreaker(id, firingId, 1)).toBe(true);
+  const lastRunDone = { runCount: 3, maxRuns: 3, enabled: false };
+  for (const [what, values, meanwhile, done] of [
+    ["停用", {}, off, false],
+    ["删掉", {}, remove, false],
+    ["停用又打开", {}, reopened, true],
+    ["过了截止日期", {}, expire, true],
+    ["连着失败太多次", {}, trip, true],
+    ["做完最后一次", lastRunDone, off, true],
+    ["做完最后一次，又把次数调大", lastRunDone, raise, true],
+    ["做完最后一次，又删掉", lastRunDone, remove, false],
+    ["答的时候早停用了", { enabled: false }, off, true],
+    ["答的时候早停用了，又删掉", { enabled: false }, remove, false],
   ] as const) {
     said = [];
     place.told = [];
     const work = await automation(values);
     const { itsTurn } = await waiting(work.initiator);
     await asAlice(async () => {
-      await callOff(work.id);
+      await meanwhile(work);
     });
     await itsTurn();
-    expect(place.told).toHaveLength(off ? 0 : 1);
-    if (off) expect(said).toEqual(failedFor(AUTOMATION_OFF_REASON));
+    expect([what, place.told.length]).toEqual([what, done ? 1 : 0]);
+    expect(said.length).toBe(1);
+    if (!done) expect(said).toEqual(failedFor(AUTOMATION_OFF_REASON));
+  }
+
+  async function reopened({ id }: Work) {
+    await store.setEnabled(id, false);
+    await store.setEnabled(id, true);
+  }
+  async function raise({ id }: Work) {
+    await store.update(id, { maxRuns: 5 });
   }
 });
 
-test("群里问的登录，等的时候删了群：不再做；群还在的照做", async () => {
+test("等的时候例行任务连着失败太多次自己关掉：照做；转交出去的一跳，来处的例行任务停用了就不做", async () => {
+  const routineStore = createRoutineStore(database);
+  const off = (routineId: string) =>
+    asAlice(() => routineStore.setEnabled(alice.id, routineId, false));
+
+  const tired = await waiting(({ routineId }) => ({
+    kind: "routine",
+    id: routineId,
+  }));
+  await asAlice(() =>
+    database.insert(routineRuns).values(
+      Array.from({ length: FATIGUE_LIMIT }, () => ({
+        id: `run_${randomUUID()}`,
+        routineId: tired.task.routineId,
+        status: "failed" as const,
+      })),
+    ),
+  );
+  await off(tired.task.routineId);
+  await tired.itsTurn();
+  expect(place.told).toHaveLength(1);
+
+  said = [];
+  place.told = [];
+  const { routineId: asked } = await answered(server());
+  const hop = await waiting(() => ({
+    kind: "handoff",
+    id: "hop-1",
+    origin: { kind: "routine", id: asked },
+  }));
+  await off(asked);
+  await hop.itsTurn();
+  expect(place.told).toEqual([]);
+  expect(said).toEqual(failedFor(ROUTINE_OFF_REASON));
+});
+
+test("群里问的登录，等的时候删了群、把员工移出去：不再做，说清是哪一种；群还在的照做", async () => {
   const groups = createGroupStore(database, randomUUID);
-  for (const deleted of [true, false]) {
-    said = [];
+  const spare = await asAlice(() =>
+    Promise.all(
+      ["大熊", "老熊"].map((name) =>
+        profiles.create(alice, {
+          name,
+          title: "测试员工",
+          roleDescription: "Mock only.",
+          visibility: "private",
+        }),
+      ),
+    ),
+  );
+  for (const [change, reason] of [
+    [
+      (id: string) => channelStore.softDelete(alice, id),
+      CONVERSATION_GONE_REASON,
+    ],
+    [
+      (id: string) => groups.removeBots(alice.id, id, [botId]),
+      OUT_OF_GROUP_REASON,
+    ],
+    // 别的成员问的：移走员工的人删不到他名下的那条线程。
+    [
+      (id: string) =>
+        database
+          .delete(channelAgents)
+          .where(
+            and(
+              eq(channelAgents.channelId, id),
+              eq(channelAgents.agentId, botId),
+            ),
+          ),
+      OUT_OF_GROUP_REASON,
+    ],
+    [async () => undefined, undefined],
+  ] as const) {
+    place.told = [];
     const { task, itsTurn } = await waiting(undefined, (channel) =>
-      asAlice(() => groups.thread(alice.id, channel.id, botId)),
+      asAlice(async () => {
+        await database
+          .insert(channelAgents)
+          .values(
+            spare.map(({ id }) => ({ channelId: channel.id, agentId: id })),
+          );
+        return groups.thread(alice.id, channel.id, botId);
+      }),
     );
     expect(task.threadId).not.toBe(task.channel.threadId);
-    if (deleted)
-      await asAlice(async () => {
-        await channelStore.softDelete(alice, task.channel.id);
-      });
+    await asAlice(async () => {
+      await change(task.channel.id);
+    });
     await itsTurn();
-    expect(place.told).toHaveLength(deleted ? 0 : 1);
+    expect(place.told).toHaveLength(reason ? 0 : 1);
+    if (reason)
+      expect((await task.routineRun())?.error).toBe(failedFor(reason)[0]);
   }
 });
 
-test("在跟的一张卡做到一半等登录：等的时候取消了，不再做；没取消的照做", async () => {
+test("在跟的一张卡做到一半等登录：等的时候取消、移交了，不再做，说清是哪一种；都没有的照做", async () => {
   const delivery = createDelivery(database);
   /** 停下的那一轮是这张卡的第一轮，或者后来接着做的一轮。 */
   const followed = async (task: Task, later: boolean) => {
@@ -739,27 +921,46 @@ test("在跟的一张卡做到一半等登录：等的时候取消了，不再�
     }
     return id;
   };
-  for (const [cancelled, laterRound] of [
-    [true, false],
-    [true, true],
-    [false, false],
-  ]) {
+  const cancel = (cardId: string) =>
+    delivery.cancelTask(alice.id, cardId, `user:${alice.id}`);
+  const handOver = async (cardId: string) => {
+    const other = await asAlice(() =>
+      profiles.create(alice, {
+        name: "大熊",
+        title: "测试员工",
+        roleDescription: "Mock only.",
+        visibility: "private",
+      }),
+    );
+    const { threadId } = await asAlice(() =>
+      channelStore.create(alice, [other.id]),
+    );
+    return delivery.reassign(alice.id, cardId, {
+      agentId: other.id,
+      threadRef: threadId,
+      actor: `user:${alice.id}`,
+    });
+  };
+  for (const [change, reason, laterRound] of [
+    [cancel, CARD_CANCELLED_REASON, false],
+    [cancel, CARD_CANCELLED_REASON, true],
+    [handOver, HANDED_OVER_REASON, false],
+    [handOver, HANDED_OVER_REASON, true],
+    [undefined, undefined, false],
+  ] as const) {
     said = [];
     place.told = [];
     const here = server();
     const task = await answered(here);
-    const cardId = await followed(task, Boolean(laterRound));
+    const cardId = await followed(task, laterRound);
     const busy = await task.occupy();
     await task.answer();
     await here.sweep();
-    if (cancelled)
-      expect(
-        await delivery.cancelTask(alice.id, cardId, `user:${alice.id}`),
-      ).toBeTruthy();
+    if (change) expect(await change(cardId)).toBeTruthy();
     await busy.release();
     await here.sweep();
-    expect(place.told).toHaveLength(cancelled ? 0 : 1);
-    if (cancelled) expect(said).toEqual(failedFor(CARD_CANCELLED_REASON));
+    expect(place.told).toHaveLength(reason ? 0 : 1);
+    if (reason) expect(said).toEqual(failedFor(reason));
   }
 });
 
@@ -868,49 +1069,103 @@ test("开工前后数据库断了一下：什么都没做，过一会儿再来�
   expect((await task.routineRun())?.status).toBe("succeeded");
 });
 
-test("长期目标等着这次登录：交回给目标自己接着做，交回时断了一下也不另开一轮", async () => {
-  let dropped = false;
+/** 一个长期目标，在自己的对话里做到一半，它的一轮等着这次登录。 */
+async function goalWaiting(
+  here: (
+    goals: ReturnType<typeof createResponsibilityStore>,
+  ) => ReturnType<typeof server>,
+  arranged: SignedInWith = "own",
+) {
+  let goalId = "";
+  let goalThread = "";
   const goals = createResponsibilityStore(database, {
-    resolveTarget: async () => ({ threadId: `goal-${suite}` }),
+    resolveTarget: async () => ({ threadId: goalThread }),
   });
-  const here = server({
-    resumeResponsibility: async (...answer) => {
-      await goals.resumeWaiting(...answer);
-      if (dropped) return;
-      dropped = true;
-      throw new Error("Connection closed");
+  const turns = here(goals);
+  const task = await answered(
+    turns,
+    () => ({ kind: "responsibility", id: goalId }),
+    async ({ id: channelId, threadId }) => {
+      goalThread = threadId;
+      const goal = await asAlice(() =>
+        goals.create(alice.id, {
+          agentId: botId,
+          channelId,
+          title: "盯着订单",
+          instruction: "看一眼",
+          successCriteria: "看过",
+          trial: false,
+        }),
+      );
+      goalId = goal.id;
+      return threadId;
     },
-  });
-  const task = await answered(here);
-  const goal = await asAlice(() =>
-    goals.create(alice.id, {
-      agentId: botId,
-      channelId: task.channel.id,
-      title: "盯着订单",
-      instruction: "看一眼",
-      successCriteria: "看过",
-      trial: false,
-    }),
   );
   const { runIds } = await asAlice(() =>
     goals.ingestEvent({
       ownerUserId: alice.id,
-      responsibilityId: goal.id,
+      responsibilityId: goalId,
       source: "manual",
       externalId: randomUUID(),
       type: "requested",
       payload: {},
     }),
   );
-  const ofRun = eq(responsibilityRuns.id, runIds[0] as string);
-  await asAlice(() =>
-    database
+  const runId = runIds[0] as string;
+  const ofRun = eq(responsibilityRuns.id, runId);
+  await asAlice(async () => {
+    await database
+      .update(responsibilities)
+      .set({ signedInWith: arranged })
+      .where(eq(responsibilities.id, goalId));
+    await database
       .update(responsibilityRuns)
       .set({
         status: "waiting",
         waiting: { signInRequestId: task.requestId } as never,
       })
-      .where(ofRun),
+      .where(ofRun);
+    await board.opened({
+      tenantId: alice.id,
+      runRef: runId,
+      executorAgentId: botId,
+      channelRef: task.channel.id,
+      title: "看一眼",
+      source: "responsibility",
+    });
+    await board.finished({ tenantId: alice.id, runRef: runId });
+  });
+  return {
+    task,
+    here: turns,
+    goalCard: async () => (await cardOf(runId))?.status,
+    pause: () =>
+      asAlice(() =>
+        database
+          .update(responsibilities)
+          .set({ status: "paused", accountPausedAt: new Date() })
+          .where(eq(responsibilities.id, goalId)),
+      ),
+    goalRun: async () =>
+      (
+        await asAlice(() =>
+          database.select().from(responsibilityRuns).where(ofRun),
+        )
+      )[0],
+  };
+}
+
+test("长期目标等着这次登录：交回给目标自己接着做，交回时断了一下也不另开一轮", async () => {
+  let dropped = false;
+  const { task, here, goalRun } = await goalWaiting((goals) =>
+    server({
+      resumeResponsibility: async (...answer) => {
+        await goals.resumeWaiting(...answer);
+        if (dropped) return;
+        dropped = true;
+        throw new Error("Connection closed");
+      },
+    }),
   );
   await task.answer();
   await here.sweep();
@@ -918,14 +1173,56 @@ test("长期目标等着这次登录：交回给目标自己接着做，交回�
   expect(dropped).toBe(true);
   expect(place.told).toEqual([]);
   expect(said).toEqual([]);
-  const [run] = await asAlice(() =>
-    database.select().from(responsibilityRuns).where(ofRun),
-  );
+  const run = await goalRun();
   expect(run?.status).toBe("queued");
   expect(run?.continuation).toMatchObject({
     waiting: { signInRequestId: task.requestId },
   });
   expect((await task.item())?.finishedAt).toBeTruthy();
+});
+
+test("长期目标等着的登录刚处理完，熊宝就断开：收成没做完、说明原因，不一直等本人；邮箱安排的照常交回", async () => {
+  for (const [arranged, what] of [
+    ["xiongbao", "断开了"],
+    ["xiongbao", "断开又恢复"],
+    ["xiongbao", "断开时服务中断，没来得及暂停"],
+    ["own", "断开了"],
+    ["own", "只留熊宝登录的地方，邮箱安排的也停"],
+  ] as const) {
+    said = [];
+    await bearCut(false);
+    const { task, here, goalRun, goalCard, pause } = await goalWaiting(
+      (goals) => server({ resumeResponsibility: goals.resumeWaiting }),
+      arranged,
+    );
+    await task.answer("xiongbao");
+    await bearCut(true, what.includes("中断"));
+    if (what.includes("只留")) await pause();
+    if (what.includes("恢复")) await bearCut(false);
+    await here.sweep();
+    await bearCut(false);
+    expect((await task.item())?.finishedAt).toBeTruthy();
+    const own = arranged === "own" && !what.includes("只留");
+    expect(await goalRun()).toMatchObject(
+      own
+        ? { status: "queued", error: null }
+        : { status: "skipped", error: QUEUED_CUT_REASON, waiting: null },
+    );
+    expect(await goalCard()).toBe(own ? "awaiting_review" : "failed");
+    expect(said).toEqual(own ? [] : [QUEUED_CUT_REASON]);
+  }
+});
+
+test("接着做的一轮还没轮到员工就被本人停下：卡不留在「待查收」", async () => {
+  const here = server({ ended: { replyText: RUN_ENDED_EARLY, stopped: true } });
+  const task = await answered(here);
+  await task.answer();
+  await here.sweep();
+  expect(await task.routineRun()).toMatchObject({
+    status: "failed",
+    error: RUN_ENDED_EARLY,
+  });
+  expect(await task.card()).toBe("failed");
 });
 
 test("没有停下的一轮等着这次登录：什么也不排", async () => {

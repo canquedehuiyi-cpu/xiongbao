@@ -56,6 +56,7 @@ import { createTaskProjector } from "../src/tasks/projector";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
 import { VOIDED_REASON } from "../src/tenant/voided";
 import type { WakerFlowStore } from "../src/wakerflows/store";
+import { endRunsAtCut, WORK_CUT_REASON } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -1440,6 +1441,66 @@ describe("the automation's conversation is in use", () => {
       status: "skipped",
       error: AUTOMATION_SKIPPED_SWITCHED_OFF,
     });
+  });
+
+  test("它自己关掉了，排着的最后一次照做；等着时熊宝账号断开过就不做，很快又恢复了也一样，凭邮箱安排的照做", async () => {
+    for (const [ended, via, during, reason] of [
+      ["maxRuns", "xiongbao", undefined, undefined],
+      ["endDate", "xiongbao", undefined, undefined],
+      ["maxRuns", "xiongbao", "cut", WORK_CUT_REASON],
+      ["maxRuns", "xiongbao", "cut and back", WORK_CUT_REASON],
+      ["maxRuns", "own", "cut and back", undefined],
+      ["", "xiongbao", "cut", WORK_CUT_REASON],
+      // 断开发生在另一个服务进程里，这里没有记号，只查得到账号断开了。
+      ["", "xiongbao", "cut elsewhere", WORK_CUT_REASON],
+      ["", "xiongbao", undefined, AUTOMATION_SKIPPED_SWITCHED_OFF],
+    ] as const) {
+      turns = [];
+      const { automation, trigger } = await newAutomation();
+      const first = await begin(automation.id, trigger.id);
+      const last = await begin(automation.id, trigger.id);
+      const gate = Promise.withResolvers<void>();
+      turnOutcome = async () => {
+        await gate.promise;
+        return { replyText: "好了" };
+      };
+      let cut = false;
+      let asked = 0;
+      const shared = executor({
+        signInOf: async () => {
+          asked += 1;
+          return { via, cut };
+        },
+      });
+      const both = [as(() => shared.run(first)), as(() => shared.run(last))];
+      await until(() => turns.length === 1 && asked >= 3, "the first turn");
+      await as(() =>
+        database
+          .update(automations)
+          .set({
+            enabled: false,
+            ...(ended === "maxRuns" ? { maxRuns: 2 } : {}),
+            ...(ended === "endDate"
+              ? { endDate: new Date(Date.now() - 1_000) }
+              : {}),
+          })
+          .where(eq(automations.id, automation.id)),
+      );
+      if (during && during !== "cut elsewhere") endRunsAtCut(tenant);
+      cut = during === "cut" || during === "cut elsewhere";
+      gate.resolve();
+      await Promise.all(both);
+      expect([ended, via, during, turns.length]).toEqual([
+        ended,
+        via,
+        during,
+        reason ? 1 : 2,
+      ]);
+      expect(await firingRow(last.id)).toMatchObject({
+        status: reason ? "skipped" : "succeeded",
+        error: reason ?? null,
+      });
+    }
   });
 
   test("a person writes as it starts: its one card stays, the month is asked once, and a pause closes the card", async () => {

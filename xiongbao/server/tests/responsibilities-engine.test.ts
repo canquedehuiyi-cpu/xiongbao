@@ -419,6 +419,24 @@ test("a goal called off while it waited does not leave its card in progress", as
     ]);
     expect(again.finished).toEqual(["run-1"]);
   }
+
+  // The first half handed its card in; carried on after the answer, the work was not done.
+  const carried = cardFixture(
+    async () => {
+      throw new Error("must not run");
+    },
+    { calledOff: "banned", answered: true },
+  );
+  await carried.engine.dispatch({ owner: "replica-1" });
+  expect(carried.cards).toEqual([
+    {
+      kind: "finished",
+      tenantId: "person-1",
+      runRef: "run-1",
+      stopped: true,
+      keepFailed: true,
+    },
+  ]);
 });
 
 describe("a goal takes its conversation before it opens its card", () => {
