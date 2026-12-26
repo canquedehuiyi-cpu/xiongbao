@@ -440,6 +440,7 @@ test("one conversation's long turn holds up no other answer, and its own next an
   const worker = createPersonResponseTick({
     approvalQueue: createWorkQueue(database),
     personResponseOwner: prefix,
+    database,
     authoriseQuestion: async () => undefined,
     approvalContinuationRunner: async ({ threadId, initiator }) => {
       if (threadId.startsWith(prefix)) ran.push(threadId);

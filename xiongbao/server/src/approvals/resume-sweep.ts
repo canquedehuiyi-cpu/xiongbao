@@ -32,12 +32,7 @@ import {
   TenantContextError,
 } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
-import {
-  arrangementOf,
-  CALLED_OFF,
-  type CalledOff,
-  calledOff,
-} from "../threads/called-off";
+import { arrangementOf, calledOff } from "../threads/called-off";
 import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
@@ -46,7 +41,7 @@ import {
   AccountCutError,
   STARTED_TURN_CUT_REASONS,
 } from "../xiongbao-account/sign-in";
-import { type ActionBecame, actionBecame } from "./action-became";
+import { actionBecame, takenBackSince } from "./action-became";
 import { arrangedWithOwn } from "./arranged-by";
 import { claimInLine, linesOf, putInLine } from "./lines";
 import {
@@ -61,13 +56,6 @@ export const APPROVAL_ACCESS_REVOKED =
 /** What the person reads on the run that waited on such an action. */
 export const WAITING_ACCESS_REVOKED =
   "这个账号的访问权限已被收回，没有接着做。";
-/** The same on one they took back after they had decided, with what had become of the action by then. */
-const takenBackSince = (became: ActionBecame, why: CalledOff) =>
-  ({
-    not_done: `还没轮到这一步，${CALLED_OFF[why]}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`,
-    done: `这一步已经执行了，之后${CALLED_OFF[why]}，所以没有接着做后面的。`,
-    unsure: `这一步已经开始执行，但没有确认结果，请先核对。之后${CALLED_OFF[why]}，所以没有接着做后面的。`,
-  })[became];
 /** The same in a group, where everybody reads it and whose access was revoked is not theirs to know. */
 export const GROUP_WAITING_ENDED = "这一轮没有接着做。";
 
@@ -458,6 +446,7 @@ export function createApprovalResumeTick(deps: {
                   waitingRun.id,
                   result,
                   resumed,
+                  request.decidedAt?.toISOString(),
                 );
                 return;
               }

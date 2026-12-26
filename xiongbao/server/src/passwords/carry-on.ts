@@ -12,6 +12,7 @@
  */
 import { runAsClaimedTenant, runAsTenant } from "../tenant/context";
 import { currentSignIn, type SignedInWith } from "../tenant/sign-in-frame";
+import { CALLED_OFF } from "../threads/called-off";
 import {
   askAgainIn,
   backToWaiting,
@@ -73,9 +74,9 @@ function standingOf({ payload }: WorkItem): WaitStanding {
 }
 
 /**
- * Why the turn is not wanted any more, if its person said so while it waited: what it belongs to was
- * deleted, or switched off. What was off already when they answered does not count, they answered all the
- * same; nor does an automation that is off because its runs are used up.
+ * Why the turn is not wanted any more, if its person said so while it waited: they pressed 「停止」 or paused
+ * the employee, or what it belongs to was deleted, or switched off. What was off already when they answered
+ * does not count, they answered all the same; nor does an automation that is off because its runs are used up.
  */
 function calledOff(item: WorkItem, now: WaitStanding): string | undefined {
   const answered = standingOf(item);
@@ -87,6 +88,8 @@ function calledOff(item: WorkItem, now: WaitStanding): string | undefined {
   if (off(answered.automation, now.automation)) return AUTOMATION_OFF_REASON;
   if (answered.cardId && !now.cardId)
     return now.handedOver ? HANDED_OVER_REASON : CARD_CANCELLED_REASON;
+  if (now.takenBack)
+    return `还没轮到，${CALLED_OFF[now.takenBack]}。还要做的话，再发一条消息说一声就行。`;
 }
 
 export function createSignInTurns(deps: {

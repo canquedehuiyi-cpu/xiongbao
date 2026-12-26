@@ -37,7 +37,15 @@ import {
   resolveRuntimeAgents,
 } from "../src/copilot";
 import { createDatabase } from "../src/db/client";
-import { tasks, threadRunEvents, threadRuns, threads } from "../src/db/schema";
+import {
+  channels,
+  intelligenceChannelMappings,
+  tasks,
+  threadRunEvents,
+  threadRuns,
+  threads,
+  users,
+} from "../src/db/schema";
 import {
   configureConsentGate,
   consentDue,
@@ -1029,6 +1037,87 @@ describe("startQueuedTurn", () => {
       expect(t.sent("acp.prompt")).toEqual([]);
     } finally {
       configureConsentGate(undefined);
+    }
+  });
+
+  test("a conversation deleted while its turn waited for the computer: the turn is not started, and its card is closed. One still there is", async () => {
+    await runAsTenant(dbTenant, () =>
+      database
+        .insert(users)
+        .values({
+          id: dbTenant,
+          name: "本人",
+          email: `${dbTenant}@example.test`,
+        })
+        .onConflictDoNothing(),
+    );
+    for (const gone of [true, false]) {
+      const t = setup({ tenantId: dbTenant });
+      const threadId = `thread-${suite}-gone-${gone}`;
+      const abandoned: (string | undefined)[] = [];
+      const starter = createAcpTurnStarter({
+        database,
+        turns: t.turns,
+        runner: new PostgresAgentRunner(database),
+        employeeFor: async () => ({
+          id: "agent-1",
+          name: "小码",
+          ownerUserId: dbTenant,
+          deviceId: "laptop",
+          harness: "codex",
+          workdirRef: "fld_work",
+          persona: "",
+        }),
+        agentFor: (_employee, row) => t.agent({ claimed: row }),
+        abandoned: async (_row, runRef) => {
+          abandoned.push(runRef);
+        },
+      });
+      await runAsTenant(dbTenant, async () => {
+        await database.insert(channels).values({
+          id: threadId,
+          name: "对话",
+          description: "",
+          deletedAt: gone ? new Date() : null,
+        });
+        await database
+          .insert(intelligenceChannelMappings)
+          .values({ userId: dbTenant, channelId: threadId, threadId });
+      });
+      const turnId = `turn-gone-${gone}-${suite}`;
+      await t.turns.enqueue({
+        tenantId: dbTenant,
+        agentId: "agent-1",
+        threadId,
+        deviceId: "laptop",
+        turnId,
+        prompt: {
+          content: [{ type: "text", text: "修一下登录页" }],
+          runRef: "its-card",
+        } as never,
+      });
+      await t.turns.setStatus(dbTenant, turnId, "sent");
+      const started = starter(
+        (await t.turns.get(dbTenant, turnId)) as AcpTurnRow,
+      );
+      if (gone) {
+        await started;
+        expect(t.sent("acp.open")).toEqual([]);
+        expect(abandoned).toEqual(["its-card"]);
+        expect((await t.turns.get(dbTenant, turnId))?.status).toBe("cancelled");
+        continue;
+      }
+      await until(() => t.sent("acp.open").length === 1, "acp.open");
+      await t.device({
+        threadId,
+        type: "acp.session",
+        sessionId: "s-gone",
+        loaded: false,
+      });
+      await started;
+      expect(t.sent("acp.prompt")).toHaveLength(1);
+      expect(abandoned).toEqual([]);
+      await t.device({ threadId, ...end(turnId) });
     }
   });
 
