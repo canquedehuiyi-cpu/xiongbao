@@ -20,7 +20,14 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { act, cleanup, render, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   ALREADY_WAITING,
@@ -344,6 +351,16 @@ test("暂不 whose word never reached the server is said again when they press a
       await view.findByRole("button", { name: "重新选择" }),
     );
   }
+});
+
+test("synchronous double-click on 暂不 sends WITHOUT_COMPUTER_MESSAGE only once", async () => {
+  const view = draw(place());
+  const button = await view.findByRole("button", { name: "暂不" });
+  await act(async () => {
+    fireEvent.click(button);
+    fireEvent.click(button);
+  });
+  expect(view.asked).toEqual([WITHOUT_COMPUTER_MESSAGE]);
 });
 
 test("an older card, and one in a group, never speak for the person", async () => {
