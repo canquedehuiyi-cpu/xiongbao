@@ -30,6 +30,10 @@ export const automations = pgTable(
       .defaultNow(),
     /** 0005: this automation's own conversation; null until its first Waker firing makes one. */
     channelId: text("channel_id"),
+    /** 凭哪种登录安排的（0015，`xiongbao-account/sign-in.ts`）；空着的看不出。 */
+    signedInWith: text("signed_in_with"),
+    /** 熊宝账号断开时替本人停的（0016）；重新打开就清空。 */
+    accountPausedAt: timestamp("account_paused_at", { withTimezone: true }),
   },
   (table) => [
     index("automations_tenant_idx").on(table.tenantId.asc().nullsLast()),

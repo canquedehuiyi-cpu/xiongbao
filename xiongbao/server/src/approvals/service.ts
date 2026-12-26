@@ -352,6 +352,16 @@ export function createApprovalService(
       approvalId: string,
       deciderId: string,
     ) => Promise<string | null | undefined>;
+    /**
+     * Asked before a decision is saved, in the decider's own request; throwing an
+     * ApprovalRefusedError leaves the request pending. It runs before the save because the resume
+     * sweep may carry the decision out the moment it is saved.
+     */
+    beforeDecision?: (
+      ownerUserId: string,
+      approvalId: string,
+      decision: ApprovalDecision,
+    ) => Promise<void>;
     /** Whether this person's access was taken away (`tenant/access.ts`): then they decide nothing. */
     accessRevokedOf?: (userId: string) => Promise<boolean>;
   } = {},
@@ -922,6 +932,7 @@ export function createApprovalService(
             "外部员工的许可只能「批准这一次」「这次对话里都允许」或「拒绝」。",
           );
       }
+      await options.beforeDecision?.(ownerUserId, id, decision);
       const decided = await store.decide(ownerUserId, id, decision, via);
       for (const listener of [...decisionListeners]) {
         try {

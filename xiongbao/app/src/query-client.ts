@@ -1,4 +1,5 @@
 import { MutationCache, QueryCache, QueryClient } from "@tanstack/react-query";
+import { checkSessionIfRefused } from "@/lib/auth/session-watch";
 import { RequestError } from "@/lib/client";
 import { reportIfQuotaError } from "@/lib/quota/guidance";
 
@@ -24,11 +25,13 @@ export const queryClient = new QueryClient({
    */
   queryCache: new QueryCache({
     onError: (error) => {
+      checkSessionIfRefused(error);
       reportIfQuotaError(error);
     },
   }),
   mutationCache: new MutationCache({
     onError: (error) => {
+      checkSessionIfRefused(error);
       reportIfQuotaError(error);
     },
   }),

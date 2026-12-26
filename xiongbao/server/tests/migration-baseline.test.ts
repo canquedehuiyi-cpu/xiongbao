@@ -286,6 +286,32 @@ describe.skipIf(!owner)("against v0.2.16's history", () => {
     }
   }, 600_000);
 
+  test("a board card paused by the account cut stays unclaimable when 0018 is undone, and is paused again after the upgrade", async () => {
+    const database = await newDatabase("paused_card");
+    const { client } = database;
+    const card = () =>
+      client.begin(async (tx) => {
+        await tx`select set_config('app.tenant_id', 'platform', true)`;
+        const [row] =
+          await tx`select status, claimed_at > now() as parked from public.board_cards`;
+        return row;
+      });
+    try {
+      await applyRelease(client, MIGRATIONS_FOLDER);
+      await client.begin(async (tx) => {
+        await tx`select set_config('app.tenant_id', 'platform', true)`;
+        await tx`insert into public.users (id, email, name) values ('card-person', 'card@example.test', 'Card')`;
+        await tx`insert into public.board_cards (owner_user_id, title, role, status, account_paused_at, created_by) values ('card-person', 'Paused', 'Editor', 'paused', now(), 'card-person')`;
+      });
+      await undoAfterBaseline(client);
+      expect(await card()).toMatchObject({ status: "claimed", parked: true });
+      await applyRelease(client, MIGRATIONS_FOLDER);
+      expect(await card()).toMatchObject({ status: "paused", parked: null });
+    } finally {
+      await finish(database);
+    }
+  });
+
   test("undoing the migrations after the baseline takes their ledger rows too, so a restart runs them again", async () => {
     // Somebody runs the undo and starts v0.2.17 again instead of going back to v0.2.16: with the rows
     // left, the migrator would take the undone migrations as applied and serve without their columns.

@@ -42,6 +42,7 @@ import {
   threads,
 } from "../db/schema";
 import { SYSTEM_TENANT } from "../db/schema/tenant";
+import { isPhoneTaskThread } from "../phone-tasks/turn-scope";
 import { isProjectWikiThread } from "../project-wiki/turn-scope";
 import type { QuotaService } from "../quota/limits";
 import { RUN_STALE_MS } from "../recovery/interrupted-runs";
@@ -62,6 +63,7 @@ import {
   isTenantFramed,
   runAsTenant,
 } from "../tenant/context";
+import { currentSignIn, type SignedInWith } from "../tenant/sign-in-frame";
 import { runErrorCode } from "../wire-codes";
 import { isModelFree } from "./model-free";
 import {
@@ -94,6 +96,9 @@ import {
  * over one store need one ownership table.
  */
 const threadOwners = new Map<string, string>();
+/** 本副本上每个对话最近一轮是凭哪种登录跑的（`xiongbao-account/sign-in.ts`）。还没问出来的不在里面。 */
+const threadSignIns = new Map<string, SignedInWith>();
+const latestRuns = new Map<string, string>();
 
 /**
  * Per tenant, the one load of that tenant's stored threads into the store (G01-E P18).
@@ -540,6 +545,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     if (!person) return;
     // A project wiki round reads a project's code for its handbook: nothing in it is about the person.
     if (isProjectWikiThread(turn.threadId)) return;
+    // 手机派来的一轮同样：要求里可能夹着别人的聊天内容，不从里面学东西。
+    if (isPhoneTaskThread(turn.threadId)) return;
     for (const observer of this.turnObservers) {
       try {
         void Promise.resolve(
@@ -811,6 +818,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     const forCard = targetedCard();
     // Read in the same breath and for the same reason: unset for every turn a person sends.
     const lane = runnerLane.getStore();
+    const signIn = currentSignIn(tenant).catch(() => "unknown" as const);
     // Whether the turn arrived as a person's own chat request, read here for the same reason (期 2).
     const personChat = personChatRequested();
     // A server-started turn (a nudge, a hand-over, a 退回) that stands back rather than supersede.
@@ -858,6 +866,12 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         subscriber.error(new ThreadBusyError());
         return;
       }
+      threadSignIns.delete(threadId);
+      latestRuns.set(threadId, runId);
+      void signIn.then((via) => {
+        if (latestRuns.get(threadId) === runId)
+          threadSignIns.set(threadId, via);
+      });
       const runs = enteringRuns.get(threadId) ?? new Set<string>();
       runs.add(runId);
       enteringRuns.set(threadId, runs);
@@ -1834,6 +1848,53 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       ),
     );
   }
+
+  /**
+   * 停下一个租户正在跑的每一轮：聊天、看板和定时任务都经过这里。熊宝账号停用时用，对话留着，只是不再往下跑。
+   *
+   * 本副本的看内存（还没写下存活行的也算），别的副本的看 `thread_run_liveness`，再各走一遍 {@link stop}。
+   * 答停下了几轮。
+   *
+   * `keepOwn`：只断开熊宝账号这条登录的路时用，凭原来的登录跑着的（{@link threadSignIns}）留下；
+   * 看不出来的，包括在别的副本上跑的，一样停。
+   */
+  async stopTenant(
+    tenantId: string,
+    { keepOwn = false }: { keepOwn?: boolean } = {},
+  ): Promise<number> {
+    return runAsTenant(tenantId, async () => {
+      const running = new Set<string>();
+      for (const [threadId, owner] of threadOwners)
+        if (
+          owner === tenantId &&
+          (storeRunning(threadId) || entering(threadId))
+        )
+          running.add(threadId);
+      const staleSecs = Math.max(1, this.livenessStaleMs / 1000);
+      const rows = await this.database
+        .selectDistinct({ threadId: threadRuns.threadId })
+        .from(threadRunLiveness)
+        .innerJoin(threadRuns, eq(threadRuns.id, threadRunLiveness.runId))
+        .where(
+          and(
+            eq(threadRunLiveness.tenantId, tenantId),
+            eq(threadRunLiveness.status, "running"),
+            gt(
+              threadRunLiveness.heartbeatAt,
+              sql`now() - make_interval(secs => ${staleSecs})`,
+            ),
+          ),
+        );
+      for (const { threadId } of rows) running.add(threadId);
+      const stopped = await Promise.all(
+        [...running]
+          .filter((id) => !keepOwn || threadSignIns.get(id) !== "own")
+          .map((threadId) => this.stop({ threadId })),
+      );
+      return stopped.filter(Boolean).length;
+    });
+  }
+
   /**
    * `/threads/clear`: the caller's own conversations out of the in-memory store, and nobody else's.
    *

@@ -44,6 +44,7 @@ import {
 } from "../tenant/context";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkQueue } from "../work/queue";
+import { type SignInOfWork, withWorkSignIn } from "../xiongbao-account/sign-in";
 import type {
   AttentionDelivery,
   AttentionPing,
@@ -166,6 +167,8 @@ export type ProactiveEngineDeps = {
   quietUntil?: QuietUntil;
   /** Delivery of a ping to the person's push devices, Slack and Teams (`delivery/*`). */
   attention: AttentionDelivery;
+  /** Which sign-in turned this check-in on, and whether that account is cut off (`xiongbao-account/sign-in.ts`). */
+  signInOf?: SignInOfWork;
   /** The admin's switch and daily cap (`admin/*`). Without it, on for everyone and 24 a day. */
   admin?: ProactiveAdmin;
   /** Opens a task for an item the person started (`tasks/*`). Without it, Start is refused. */
@@ -645,6 +648,9 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
     // A `system` row is still visible from a person's frame; it is not theirs to run.
     if (settingTenant(setting) !== tenant)
       throw new TenantContextError("setting/tenant mismatch");
+    // Asking switches a cut-off one off, as if it had been off when its time came.
+    const signIn = await deps.signInOf?.(setting.ownerUserId, setting);
+    if (signIn?.cut) return;
     // A check-in on its schedule waits for the end of the person's quiet time; Run now is theirs.
     if (trigger === "schedule" && deps.quietUntil) {
       const until = await deps
@@ -712,31 +718,35 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
       );
       let thrown: unknown = null;
       try {
-        await deps.runTurn({
-          ownerUserId: setting.ownerUserId,
-          // The setting's own tenant: the sweep that claimed this run has none (see `TurnRunner`).
-          tenantId: tenant,
-          routineId: `proactive:${setting.id}`,
-          agentId: setting.agentId,
-          // A fresh thread: an hourly check-in must not carry every earlier one, and their mail.
-          threadId,
-          instruction,
-          /*
-           * Its own message, as it is: a check-in is not a routine, and the runner puts a routine's
-           * frame ("one of your routines is firing right now, on its schedule") around any instruction
-           * that arrives without one. The instruction opens by saying what started it.
-           */
-          userMessage: {
-            id: `check-in:${runId}`,
-            role: "user",
-            content: instruction,
-          },
-          initiator: proactiveInitiator(runId),
-          runId,
-          signal,
-          // Any card is this run's own, filed below; the runner files none.
-          cardOwnedByCaller: deps.board !== undefined,
-        });
+        const start = () =>
+          deps.runTurn({
+            ownerUserId: setting.ownerUserId,
+            // The setting's own tenant: the sweep that claimed this run has none (see `TurnRunner`).
+            tenantId: tenant,
+            routineId: `proactive:${setting.id}`,
+            agentId: setting.agentId,
+            // A fresh thread: an hourly check-in must not carry every earlier one, and their mail.
+            threadId,
+            instruction,
+            /*
+             * Its own message, as it is: a check-in is not a routine, and the runner puts a routine's
+             * frame ("one of your routines is firing right now, on its schedule") around any instruction
+             * that arrives without one. The instruction opens by saying what started it.
+             */
+            userMessage: {
+              id: `check-in:${runId}`,
+              role: "user",
+              content: instruction,
+            },
+            initiator: proactiveInitiator(runId),
+            runId,
+            signal,
+            // Any card is this run's own, filed below; the runner files none.
+            cardOwnedByCaller: deps.board !== undefined,
+          });
+        await (signIn
+          ? withWorkSignIn(setting.ownerUserId, signIn.via, start)
+          : start());
       } catch (error) {
         thrown = error;
       } finally {

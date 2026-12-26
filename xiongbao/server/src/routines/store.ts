@@ -56,6 +56,13 @@ import {
   routines,
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
+import {
+  afterEdit,
+  arrangedNow,
+  mayReopen,
+  REOPEN_NEEDS_REVIEW,
+  reviewNeeded,
+} from "../xiongbao-account/sign-in";
 import { describeCron, nextOccurrence, ScheduleRefusedError } from "./schedule";
 
 const SWEEP_ID = "routines";
@@ -115,7 +122,7 @@ const NO_CHANNEL_AT_ALL =
 const INSTRUCTION_EMPTY = "A routine needs an instruction to carry out.";
 const INSTRUCTION_TOO_LONG = `An instruction can be at most ${MAX_INSTRUCTION_CODE_POINTS} characters.`;
 const TITLE_TOO_LONG = `A routine's title can be at most ${MAX_TITLE_CODE_POINTS} characters.`;
-const TOO_MANY_ENABLED = `You already have ${MAX_ENABLED_ROUTINES} routines switched on. Switch one off before adding another.`;
+const TOO_MANY_ENABLED = `最多同时开着 ${MAX_ENABLED_ROUTINES} 个例行任务。请先关掉一个，再来打开或新建。`;
 
 /** How many conversations a refusal reads out before it gives up and says "and others". */
 const MAX_NAMED_CHANNELS = 5;
@@ -231,6 +238,8 @@ export type RoutineRunContext = {
    * Run now that raced a pause) is closed as skipped instead of run. Paused never runs.
    */
   enabled?: boolean;
+  /** 凭哪种登录安排的（`xiongbao-account/sign-in.ts`）。 */
+  signedInWith?: string | null;
   /**
    * The run row's own outcome, null while it is open. A run that already has one has been run (or
    * closed without running) and is never run again: the id is all the internal endpoint takes, so
@@ -825,6 +834,11 @@ export function createRoutineStore(database: Database): RoutineStore {
     id: string,
     patch: RoutinePatch,
   ): Promise<Routine> {
+    const { enabled: _enabled, title: _title, ...content } = patch;
+    const edited = Object.values(content).some((value) => value !== undefined);
+    const via =
+      edited || patch.enabled === true ? await arrangedNow(ownerUserId) : null;
+    const reopen = await mayReopen(ownerUserId);
     const [row] = await withEnabledCapLock(ownerUserId, async (transaction) => {
       // A waiting update must derive its transition and schedule from the row that now holds the lock.
       const existing = await loadOwned(ownerUserId, id, transaction);
@@ -858,6 +872,10 @@ export function createRoutineStore(database: Database): RoutineStore {
       if (patch.enabled !== undefined) values.enabled = patch.enabled;
 
       const enabling = patch.enabled === true && !existing.enabled;
+      if (enabling && !reopen(existing))
+        throw new RoutineRefusedError(reviewNeeded(REOPEN_NEEDS_REVIEW));
+      if (via && enabling) values.signedInWith = via;
+      else if (via && edited) Object.assign(values, afterEdit(existing, via));
 
       const cron = patch.cron ?? existing.cron;
       const timezone = patch.timezone ?? existing.timezone;
@@ -888,7 +906,7 @@ export function createRoutineStore(database: Database): RoutineStore {
           ...values,
           // Switching back on starts a new streak; see `consecutiveFailures`. The database's clock,
           // like the runs it is compared with, so no skew between hosts moves a run across the line.
-          ...(enabling ? { enabledAt: sql`now()` } : {}),
+          ...(enabling ? { enabledAt: sql`now()`, accountPausedAt: null } : {}),
         })
         .where(and(eq(routines.id, id), eq(routines.ownerUserId, ownerUserId)))
         .returning();
@@ -943,6 +961,7 @@ export function createRoutineStore(database: Database): RoutineStore {
         threadId: input.threadId,
       });
       const nextRunAt = nextRunFor(input.cron, timezone, new Date());
+      const signedInWith = await arrangedNow(input.ownerUserId);
 
       // Counted and inserted under the owner's cap lock, so two creates racing at 19 cannot both
       // count 19 and hand the person 21: the second waits, counts 20, and gets the refusal.
@@ -968,6 +987,7 @@ export function createRoutineStore(database: Database): RoutineStore {
               cron: input.cron,
               timezone,
               nextRunAt,
+              signedInWith,
             })
             .returning();
         },
@@ -1301,6 +1321,7 @@ export function createRoutineStore(database: Database): RoutineStore {
             channelId: routines.channelId,
             instruction: routines.instruction,
             enabled: routines.enabled,
+            signedInWith: routines.signedInWith,
             status: routineRuns.status,
           })
           .from(routineRuns)

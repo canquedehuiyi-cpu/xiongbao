@@ -29,8 +29,15 @@ export type HeartbeatSettings = {
   checklist: string;
 };
 
-/** 存在配置里的样子：多一个 `chain`，是这条心跳队列的编号，服务器自己用，不对外。 */
-export type StoredHeartbeat = HeartbeatSettings & { chain?: string };
+/**
+ * 存在配置里的样子，多出来的服务器自己用，不对外：`chain` 是这条心跳队列的编号；`signedInWith` 是凭哪种登录打开的，
+ * `accountPausedAt` 是熊宝账号断开时替本人停的时间（`server/src/xiongbao-account/sign-in.ts`）。
+ */
+export type StoredHeartbeat = HeartbeatSettings & {
+  chain?: string;
+  signedInWith?: string;
+  accountPausedAt?: string;
+};
 
 /** 一次设置里可以只写其中几项。 */
 export type HeartbeatPatch = Partial<HeartbeatSettings>;
@@ -62,6 +69,12 @@ export function heartbeatOf(
         : "",
     ...(typeof value.chain === "string" && value.chain
       ? { chain: value.chain }
+      : {}),
+    ...(typeof value.signedInWith === "string"
+      ? { signedInWith: value.signedInWith }
+      : {}),
+    ...(typeof value.accountPausedAt === "string"
+      ? { accountPausedAt: value.accountPausedAt }
       : {}),
   };
 }

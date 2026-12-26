@@ -13,9 +13,10 @@
  */
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import { currentSignIn, withWorkSignIn } from "../tenant/sign-in-frame";
 import type { QuietUntil } from "../user-preferences";
 import type { Delivery } from "./delivery";
-import type { NudgeRuns } from "./nudge-run";
+import { NotNudgeable, type NudgeRuns } from "./nudge-run";
 import {
   type BoardCard,
   type BoardCardsStore,
@@ -34,7 +35,7 @@ const logged = (type: string, detail: Record<string, unknown> = {}) =>
 export function createCardAutonomy(deps: {
   cards: BoardCardsStore;
   board: Pick<TaskProjector, "opened">;
-  delivery: Pick<Delivery, "track">;
+  delivery: Pick<Delivery, "track" | "cancelTask">;
   rounds: Pick<NudgeRuns, "startNudgeRun">;
   actorFor: (ownerUserId: string) => Promise<AgentActor>;
   channels: {
@@ -58,10 +59,10 @@ export function createCardAutonomy(deps: {
   const enabled = deps.enabled ?? (() => cardAutoclaimOn());
   const maxParallel = deps.maxParallel ?? (() => maxParallelCards());
 
-  /** 一张领到的卡：开卡、跟着走、起一轮。开不出卡就放回去。 */
-  async function start(ownerUserId: string, card: BoardCard): Promise<void> {
+  /** 一张领到的卡：开卡、跟着走、起一轮。开不出卡就放回去。答有没有开工。 */
+  async function start(ownerUserId: string, card: BoardCard): Promise<boolean> {
     const agentId = card.claimedBy;
-    if (!agentId) return;
+    if (!agentId) return false;
     let taskId: string;
     try {
       const actor = await deps.actorFor(ownerUserId);
@@ -74,6 +75,8 @@ export function createCardAutonomy(deps: {
         triggerSource: "board_claim",
         channelRef: channel.id,
         runRef: `board-card:${card.id}`,
+        // 放回来又被领走的卡：上次那张看板卡取消了或失败了，就另开一张，不然没法开工。
+        renewEnded: true,
       });
     } catch (error) {
       // 没有开出看板卡（比如本月额度用完）：什么都没发生过，放回去。
@@ -85,17 +88,37 @@ export function createCardAutonomy(deps: {
       await deps.delivery.track(ownerUserId, taskId, "system");
     } catch (error) {
       // 看板卡开出来了却没跟起来：这张卡放回去，别卡在「已领」。
-      await deps.cards.release(card.id, { clearTask: true }).catch(() => undefined);
+      await deps.cards
+        .release(card.id, { clearTask: true })
+        .catch(() => undefined);
       throw error;
     }
+    // 领走以后熊宝账号断开了：不开工，也不留一张会一直催的看板卡，卡放回去停着，等本人复核。
+    if (await deps.cards.cutSinceClaim(card)) {
+      await deps.delivery.cancelTask(ownerUserId, taskId, "system");
+      await deps.cards.release(card.id, { clearTask: true, paused: true });
+      return false;
+    }
     try {
-      await deps.rounds.startNudgeRun(ownerUserId, taskId, cardAsk(card));
+      // 卡是谁放的、员工是谁叫醒的，两样都是原来的登录，这一轮才算它的。
+      const via =
+        card.signedInWith === "own"
+          ? await currentSignIn(ownerUserId)
+          : card.signedInWith === "xiongbao"
+            ? "xiongbao"
+            : "unknown";
+      await withWorkSignIn(ownerUserId, via, () =>
+        deps.rounds.startNudgeRun(ownerUserId, taskId, cardAsk(card)),
+      );
     } catch (error) {
       logged("board-card-round-not-started", {
         cardId: card.id,
         reason: error instanceof Error ? error.name : "UnknownError",
       });
+      // 看板卡刚被本人取消：不算开工，也不放回去重领，那是人的决定。
+      if (error instanceof NotNudgeable) return false;
     }
+    return true;
   }
 
   return {
@@ -122,7 +145,7 @@ export function createCardAutonomy(deps: {
           const card = await deps.cards.claimNextCard(agentId, options);
           if (!card) break;
           try {
-            await start(ownerUserId, card);
+            if (!(await start(ownerUserId, card))) break;
             started += 1;
           } catch (error) {
             logged("board-card-start-failed", {

@@ -29,6 +29,7 @@
  * Memory sources are never adopted in an edition without memory (`editionHasMemory`), whatever the
  * switch says; background research still is.
  */
+
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
@@ -36,6 +37,7 @@ import { type DefaultFeature, defaultOptOuts } from "../db/schema/defaults";
 import { memorySources } from "../db/schema/memory";
 import { proactiveSettings } from "../db/schema/proactive";
 import { type Edition, editionHasMemory } from "../edition";
+import { arrangedNow } from "../xiongbao-account/sign-in";
 import type { MemoryIngestion } from "./ingestion";
 
 /**
@@ -261,6 +263,7 @@ export function createMemoryDefaults(options: {
     if (!options.research) return false;
     if (!(await options.canDeliver(ownerUserId, channelId, agentId)))
       return false;
+    const via = await arrangedNow(ownerUserId);
     const adopted = await options.database.transaction(async (transaction) => {
       if (!(await tryLockDefaults(transaction, ownerUserId, agentId)))
         return false;
@@ -299,6 +302,7 @@ export function createMemoryDefaults(options: {
           threadId: options.mintThreadId(),
           intervalMinutes: DEFAULT_RESEARCH_INTERVAL_MINUTES,
           enabled: true,
+          signedInWith: via,
           nextRunAt: new Date(
             now() + DEFAULT_RESEARCH_INTERVAL_MINUTES * 60_000,
           ),

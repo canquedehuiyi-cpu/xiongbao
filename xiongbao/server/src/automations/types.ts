@@ -187,6 +187,8 @@ export type Automation = {
   endDate: Date | null;
   runCount: number;
   createdAt: Date;
+  /** 凭哪种登录安排的（`xiongbao-account/sign-in.ts`）。 */
+  signedInWith?: string | null;
 };
 
 /** One trigger as the product reads it. The secret hash never leaves the store. */
