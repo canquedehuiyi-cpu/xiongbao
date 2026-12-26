@@ -305,7 +305,16 @@ test("放回去等的那一下正赶上恢复：恢复以后马上就说，不�
   between = true;
   await work.go(1);
   work.state.busy = false;
-  await asPlatform(work.tick);
+  // 队列是共用的，别的测试留下的活可能排在前面，所以先看它是不是马上就到点，再把它排到最前面。
+  expect(
+    await runAsTenant(id, () =>
+      database
+        .select({ due: sql<boolean>`${workItems.runAt} <= now()` })
+        .from(workItems)
+        .where(eq(workItems.key, request.id)),
+    ),
+  ).toEqual([{ due: true }]);
+  await work.go(1);
   expect(work.told).toEqual([VOIDED_ACTION_REASONS.done]);
   expect(work.state).toMatchObject({ sent: 1, spoke: 0 });
 }, 30_000);

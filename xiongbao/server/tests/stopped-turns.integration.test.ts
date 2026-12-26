@@ -81,6 +81,13 @@ afterAll(async () => {
   configureSignIn({});
   resetBotLifecycleForTests();
   await asPlatform(async () => {
+    // 没领走的活留在共用的队列里，别的测试领活时会先领到它们。
+    await database.delete(workItems).where(
+      inArray(
+        workItems.tenantId,
+        made.map(({ id }) => id),
+      ),
+    );
     await database.delete(revokedAccess).where(
       inArray(
         revokedAccess.email,
@@ -941,6 +948,14 @@ test.each([
       expect(await turn.runner.stopTenant(turn.who.id)).toBe(1);
     },
   ],
+  [
+    "管理员停用，马上又恢复",
+    async (turn: Started) => {
+      await suspended(turn);
+      await turn.runner.stopTenant(turn.who.id);
+      await restoreTenant(database, turn.who.id);
+    },
+  ],
   ["本人点了停止", byHand],
 ])("话已经说完，正在列这一轮留下的文件，%s：照实记做完", async (_, stop) => {
   const listing = Promise.withResolvers<void>();
@@ -966,7 +981,12 @@ test.each([
     await stop(turn);
     listed.resolve();
     expect(await turn.ended).toBe("做完了：都查完了");
-    expect((await cardOf(turn)).status).toBe("awaiting_review");
+    // 恢复那一刻先把它记成作废，这一轮收好尾再改过来，所以要等它。
+    await settledAs(who, turn.runId, { status: "awaiting_review", on: null });
+    expect(await cardOf(turn)).toMatchObject({
+      status: "awaiting_review",
+      lastError: null,
+    });
   } finally {
     listed.resolve();
     configureTurnArtifacts(undefined);

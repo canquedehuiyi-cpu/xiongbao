@@ -660,7 +660,12 @@ export function createTaskProjector(
                     sql`case when ${inArray(tasks.lastError, Object.values(VOIDED_ACTION_REASONS))}
                       then ${tasks.lastError} else ${VOIDED_REASON} end`,
                 }
-              : {}),
+              : input.failed || input.stopped
+                ? {}
+                : {
+                    // Done after all: disabled and let back while the turn was ending, it was void in between.
+                    lastError: sql`nullif(${tasks.lastError}, ${VOIDED_REASON})`,
+                  }),
             deliverableRef: input.stopped
               ? null
               : (input.deliverableRef ?? null),

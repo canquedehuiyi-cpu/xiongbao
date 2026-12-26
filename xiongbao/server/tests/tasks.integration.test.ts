@@ -1707,7 +1707,18 @@ describe("a task left waiting when its person's account was disabled", () => {
         },
       }),
     );
-    return and(eq(workItems.kind, "person.response"), eq(workItems.key, key));
+    const row = and(
+      eq(workItems.kind, "person.response"),
+      eq(workItems.key, key),
+    );
+    // The queue is shared: before whatever another test file left due in it.
+    await asOwner(asked.owner, () =>
+      database
+        .update(workItems)
+        .set({ runAt: new Date(0) })
+        .where(row),
+    );
+    return row;
   };
 
   /** The loop that gives answers to the Bot, as index.ts builds it. `run`: what the answer's turn does. */

@@ -89,7 +89,6 @@ import {
   RunEventWriter,
 } from "./run-event-writer";
 import {
-  leftWaiting,
   onlyStopped,
   stoppingForLostAccess,
   watchForStop,
@@ -1245,6 +1244,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       : undefined;
     /** Stopped before it got to its end (`stopped-runs.ts`); known once its stream is over. */
     let stopped = false;
+    /** It had said all it had to say before anybody stopped it. */
+    let answered = false;
     /*
      * A round of a followed card ends here, for the card this turn hangs on or for the card it opened
      * and followed while it ran (`accept_task`): its status stays, and the card records the round and
@@ -1338,15 +1339,15 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const deliverableRef = failed ? undefined : produced();
       // Read now: whether it was only stopped is forgotten once this run is over.
       const end = closed(failed);
-      const answered = !failed && !leftWaiting(events);
+      const done = answered && !failed;
       void card
         .then(async () => {
           /*
-           * Cut off as its person's account was disabled, or waiting for an answer of theirs: void with
-           * the rest of what they had asked for. One that had said all it had to say is done.
+           * Its person's account was disabled while it ran: void with the rest of what they had asked
+           * for, unless it had said all it had to say by the time it was stopped.
            */
           const voided =
-            !answered &&
+            !done &&
             (await accessLost(this.database, tenant, since).catch((error) => {
               console.error("access check of an ended turn failed", error);
               return false;
@@ -1478,6 +1479,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
              * a finished one (`stopped-runs.ts`), and half an answer is not work to review either.
              */
             stopped = watch.short();
+            answered = watch.over();
             const failed = stopped || broke();
             finish(failed);
             this.turnEnded({

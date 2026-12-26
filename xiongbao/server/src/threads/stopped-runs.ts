@@ -22,7 +22,7 @@ const ends = (event: BaseEvent): boolean =>
   waits(event);
 
 /** 这一轮停下来等本人：等他批准，或者把问题交给了他。 */
-export const leftWaiting = (events: readonly BaseEvent[]): boolean =>
+const leftWaiting = (events: readonly BaseEvent[]): boolean =>
   ownQuestionPut(events) || events.some(waits);
 
 /** 停它是因为它的人不能再用了（停用、断开），不是有人叫它停。 */
@@ -93,14 +93,16 @@ const leftShort = (ending: Ending): boolean =>
  * 看着这一轮有没有被停下。从这边停它，每一种停法最后都落在 `agent.abortRun` 上，在它动手以前看一眼：还没到头的，就是没说完。
  *
  * `short` 在这一轮收尾时调用，记下它怎么收的尾，答看板要不要当成没做完。交付已经被接受的不算没说完，活已经交了，停掉的
- * 只是后面的话。`release`：这一轮过去了。
+ * 只是后面的话。`over`：话全说完了才来停它的，也没有留下什么等本人，这时停用的不作废，照实记做完。`release`：这一轮
+ * 过去了。
  */
 export function watchForStop(
   agent: AbstractAgent,
   runId: string,
   events: readonly BaseEvent[],
-): { short: () => boolean; release: () => void } {
+): { short: () => boolean; over: () => boolean; release: () => void } {
   const run: Running = { events };
+  let stoppedAfter = false;
   running.set(runId, run);
   const abort = agent.abortRun;
   agent.abortRun = () => {
@@ -110,6 +112,7 @@ export function watchForStop(
       run.stopped = {
         accessLost: before?.accessLost || accessLost.getStore() === true,
       };
+    else stoppedAfter = true;
     try {
       abort.call(agent);
     } catch (error) {
@@ -127,6 +130,7 @@ export function watchForStop(
       noteEnding(runId, ending);
       return leftShort(ending);
     },
+    over: () => stoppedAfter && !run.stopped && !leftWaiting(events),
     release: () => {
       if (running.get(runId) === run) running.delete(runId);
     },
