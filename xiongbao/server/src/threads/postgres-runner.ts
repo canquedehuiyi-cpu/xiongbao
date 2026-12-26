@@ -538,6 +538,7 @@ function neverRuns(
   agent: AbstractAgent,
   input: AgentRunnerRunRequest["input"],
   told?: string,
+  beforeFinish?: () => Promise<void>,
 ): void {
   const runAgent = agent.runAgent;
   agent.runAgent = async (_, subscriber) => {
@@ -558,6 +559,7 @@ function neverRuns(
         { id: messageId, role: "assistant", content: told },
       ]);
     }
+    await beforeFinish?.();
     return { result: undefined, newMessages: [] };
   };
 }
@@ -1971,10 +1973,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         endsWhenGivenUp(request.agent, held.givenUp);
       }
       const asStopped = stopperOf(arriving);
-      if (neverBegins(arriving)) {
-        neverRuns(request.agent, request.input, arriving.told);
-        void this.keepItsFiles(tenant, request.input);
-      }
+      if (neverBegins(arriving))
+        neverRuns(request.agent, request.input, arriving.told, () =>
+          this.keepItsFiles(tenant, request.input),
+        );
       const watch = watchForStop(request.agent, runId, events);
       // Running from here, as the store counts it; `finally` covers a `run` that throws instead.
       let started: Observable<BaseEvent>;

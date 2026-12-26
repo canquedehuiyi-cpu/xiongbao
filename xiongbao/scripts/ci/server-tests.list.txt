@@ -926,6 +926,7 @@ tests/subscriptions-unique.integration.test.ts
 tests/support/database.test.ts
 tests/support/load-order.test.ts
 tests/support/source-scan.test.ts
+tests/taken-routes.test.ts
 tests/task-card-reclaim.test.ts
 tests/task-card-run-error.test.ts
 tests/task-deliverable.test.ts
