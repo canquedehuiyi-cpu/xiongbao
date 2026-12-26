@@ -31,7 +31,11 @@ import {
 } from "../tenant/context";
 import { VOIDED_REASON } from "../tenant/voided";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
-import { RoutineRefusedError, type RoutineStore } from "./store";
+import {
+  FiringTakenBackError,
+  RoutineRefusedError,
+  type RoutineStore,
+} from "./store";
 
 export const ROUTINE_FIRE_KIND = "routine.fire";
 
@@ -550,31 +554,38 @@ export async function dispatchClaimedRoutines(
       const firing = untrusted
         ? ({ ran: false, reason: untrusted } as const)
         : await runAsClaimedTenant(item, routine.ownerUserId, async () => {
-            const { runId } = await options.routineStore.insertRun(routineId);
-            /*
-             * Asked once more, with the run row there to see: what waited is void once a banned person is
-             * let back in (`tenant/void-waiting.ts`), and either that closes this row, or it closed the
-             * item before the row was written and one of these answers so.
-             */
-            const kept = await options.queue.renew({
+            const mine = {
               kind: ROUTINE_FIRE_KIND,
               key: item.key,
               owner: options.owner,
-              leaseMs,
-            });
+            };
+            // Taken back already: whoever took it has said so in the history, or will.
+            const opened = await options.routineStore
+              .insertRun(routineId, mine)
+              .catch((error: unknown) => {
+                if (error instanceof FiringTakenBackError) return null;
+                throw error;
+              });
+            if (!opened) return null;
+            const { runId } = opened;
+            /*
+             * Asked with the run row there to see: what waited is void once a banned person is let back
+             * in (`tenant/void-waiting.ts`), and either that closes this row, or this does. Out still,
+             * the item is over too: handed out again, it would write another line each time.
+             */
             const due = scheduledFor?.getTime();
             if (
-              !kept ||
-              (await options.accessLost?.(
+              await options.accessLost?.(
                 routine.ownerUserId,
                 due && !Number.isNaN(due) ? due : item.createdAt?.getTime(),
-              ))
+              )
             ) {
               await options.routineStore.finishRun(
                 runId,
                 "skipped",
                 VOIDED_REASON,
               );
+              await options.queue.finish({ ...mine, reason: VOIDED_REASON });
               return null;
             }
             await options.dispatch(runId);
@@ -598,7 +609,7 @@ export async function dispatchClaimedRoutines(
       if (runId === null) {
         report.skipped.push({
           routineId,
-          reason: "the item was taken back before it was dispatched",
+          reason: "taken back before it was dispatched, or its owner is out",
         });
         continue;
       }

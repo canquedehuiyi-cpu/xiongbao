@@ -425,7 +425,12 @@ export async function seedWaitingWork(
     routineId: id("routine"),
     scheduledFor: past.toISOString(),
   });
-  await row(routineRuns, { id: id("routine-run"), routineId: id("routine") });
+  // The occurrence before that one, still going.
+  await row(routineRuns, {
+    id: id("routine-run"),
+    routineId: id("routine"),
+    startedAt: past,
+  });
   const automationId = await row(automations, {
     name: "盯着上新",
     target: { kind: "waker", agentId, instruction: "看一眼" },

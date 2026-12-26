@@ -748,6 +748,7 @@ async function voidQueue(
       kind: workItems.kind,
       key: workItems.key,
       attempts: workItems.attempts,
+      createdAt: workItems.createdAt,
       payload: workItems.payload,
     });
 
@@ -838,23 +839,32 @@ type VoidedItem = {
   kind: string;
   key: string;
   attempts: number;
+  createdAt: Date;
   payload: Record<string, unknown>;
 };
 
-/** A firing nobody had taken has no line in its history yet: one that says it was not done. */
+/**
+ * A firing that has no line in its history yet gets one that says it was not done. One that was taken may
+ * have its line: a routine's is a run opened since it was queued, which cannot appear while this has the
+ * queue row (`insertRun`, routines/store.ts), and an automation's has the same identity as this one.
+ */
 async function recordUnfired(
   tx: Transaction,
   userId: string,
   items: readonly VoidedItem[],
 ): Promise<void> {
-  for (const { kind, key, attempts, payload } of items) {
-    if (attempts > 0) continue;
+  for (const { kind, key, attempts, createdAt, payload } of items) {
     if (kind === "routine.fire") {
       await tx.execute(sql`
         insert into ${routineRuns} (id, tenant_id, routine_id, finished_at, status, error)
         select ${`routine_run_${crypto.randomUUID()}`}, ${userId}, ${routines.id}, now(), 'skipped', ${VOIDED_REASON}
         from ${routines}
         where ${routines.id} = ${String(payload.routineId)} and ${routines.ownerUserId} = ${userId}
+          and (${attempts} = 0 or not exists (
+            select 1 from ${routineRuns}
+            where ${routineRuns.routineId} = ${routines.id} and ${routineRuns.source} = 'schedule'
+              and ${routineRuns.startedAt} >= ${createdAt.toISOString()}::timestamptz
+          ))
       `);
     } else if (kind === "automation.fire") {
       const trigger = and(
@@ -869,13 +879,15 @@ async function recordUnfired(
         typeof payload.externalId === "string"
           ? payload.externalId
           : (scheduled ?? `item:${key}`);
-      await tx.execute(sql`
+      const made = (await tx.execute(sql`
         insert into ${automationFirings} (tenant_id, automation_id, trigger_id, external_id, fingerprint, target, status, error)
         select ${userId}, ${automations.id}, ${automationTriggers.id}, ${externalId}, ${key}, ${automations.target}, 'skipped', ${VOIDED_REASON}
         from ${automationTriggers} join ${automations} on ${automations.id} = ${automationTriggers.automationId}
         where ${trigger}
         on conflict do nothing
-      `);
+        returning id
+      `)) as unknown as unknown[];
+      if (made.length === 0) continue;
       // A one-off was used up when its firing was queued: it says why nothing came of it.
       await tx
         .update(automationTriggers)

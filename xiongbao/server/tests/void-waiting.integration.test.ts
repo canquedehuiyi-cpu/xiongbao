@@ -902,6 +902,171 @@ describe("恢复的那一刻，有人正领着活", () => {
     expect(await start(again[0] as WorkItem)).toMatchObject({ ran: true });
   });
 
+  test("领到手、还没开记录的一刻恢复了：两种到点的活都不做，历史里各有一条写着作废", async () => {
+    const { person, automationId } = await seed("claimed-gap");
+    const real = createWorkQueue(database);
+    await ban(person);
+    const before = await readWork(database, person);
+    // 领活和确认还是自己的之间，正好恢复：两边都领到手才恢复，恢复好了才去确认。
+    const claimed = [
+      Promise.withResolvers<void>(),
+      Promise.withResolvers<void>(),
+    ];
+    const restored = Promise.all(claimed.map(({ promise }) => promise)).then(
+      () => restore(person),
+    );
+    const handedOut = (which: number) => ({
+      ...real,
+      claim: async (input: Parameters<typeof real.claim>[0]) => {
+        const items = await real.claim(input);
+        expect(mine(items, person).length).toBeGreaterThan(0);
+        claimed[which]?.resolve();
+        return items;
+      },
+      renew: async (input: Parameters<typeof real.renew>[0]) => {
+        await restored;
+        return real.renew(input);
+      },
+    });
+    const started: string[] = [];
+    await asPlatform(() =>
+      Promise.all([
+        dispatchClaimedRoutines({
+          queue: handedOut(0),
+          owner,
+          limit: 100,
+          dispatch: async (runId) => void started.push(runId),
+          accessLost: (userId, since) => accessLost(database, userId, since),
+          routineStore: createRoutineStore(database),
+        }),
+        dispatchClaimedAutomations({
+          queue: handedOut(1),
+          owner,
+          limit: 100,
+          store: createAutomationStore(database),
+          executors: { waker: async () => void started.push(automationId) },
+        } as unknown as Parameters<typeof dispatchClaimedAutomations>[0]),
+      ]),
+    );
+    expect(started).toEqual([]);
+    const after = await readWork(database, person);
+    const fresh = (table: "routineRuns" | "automationFirings") =>
+      after[table].filter(
+        (row) => !before[table].some((old) => old.id === row.id),
+      );
+    // 排着的是一次例行任务、两次自动任务（一次到点的，一次只做一回的）。
+    const wrote = {
+      例行任务: fresh("routineRuns").map(({ status, error }) => [
+        status,
+        error,
+      ]),
+      自动任务: fresh("automationFirings").map(({ status, error }) => [
+        status,
+        error,
+      ]),
+    };
+    expect(wrote).toEqual({
+      例行任务: [["skipped", VOIDED_REASON]],
+      自动任务: [
+        ["skipped", VOIDED_REASON],
+        ["skipped", VOIDED_REASON],
+      ],
+    });
+  });
+
+  test("派发失败又放回去的例行任务，恢复时把开着的那条写成作废，不另添一条", async () => {
+    const { person, id } = await seed("released");
+    const before = await readWork(database, person);
+    const queue = createWorkQueue(database);
+    await asPlatform(() =>
+      dispatchClaimedRoutines({
+        queue,
+        owner,
+        limit: 100,
+        dispatch: async () => {
+          throw new Error("服务器没接住");
+        },
+        accessLost: (userId, since) => accessLost(database, userId, since),
+        routineStore: createRoutineStore(database),
+      }),
+    );
+    await ban(person);
+    await restore(person);
+    const { routineRuns } = await readWork(database, person);
+    expect(
+      routineRuns
+        .filter((row) => !before.routineRuns.some((old) => old.id === row.id))
+        .map(({ routineId, status, error }) => [routineId, status, error]),
+    ).toEqual([[id("routine"), "skipped", VOIDED_REASON]]);
+  });
+
+  test("例行任务：确认还是自己的以后、写记录以前恢复了，历史里只有一条", async () => {
+    const { person } = await seed("one-line");
+    const before = await readWork(database, person);
+    const store = createRoutineStore(database);
+    await ban(person);
+    await asPlatform(() =>
+      dispatchClaimedRoutines({
+        queue: createWorkQueue(database),
+        owner,
+        limit: 100,
+        dispatch: async () => {
+          throw new Error("不该派出去");
+        },
+        accessLost: (userId, since) => accessLost(database, userId, since),
+        routineStore: {
+          ...store,
+          insertRun: async (...input: Parameters<typeof store.insertRun>) => {
+            await restore(person);
+            return store.insertRun(...input);
+          },
+        },
+      }),
+    );
+    const { routineRuns } = await readWork(database, person);
+    expect(
+      routineRuns
+        .filter((row) => !before.routineRuns.some((old) => old.id === row.id))
+        .map(({ status, error }) => [status, error]),
+    ).toEqual([["skipped", VOIDED_REASON]]);
+  });
+
+  test("例行任务：停用期间被领走的，记一条就结束，不会过一分钟再记一条", async () => {
+    const { person, id } = await seed("out-twice");
+    const before = await readWork(database, person);
+    await ban(person);
+    const pass = () =>
+      asPlatform(() =>
+        dispatchClaimedRoutines({
+          queue: createWorkQueue(database),
+          owner,
+          limit: 100,
+          leaseMs: 1,
+          dispatch: async () => {
+            throw new Error("不该派出去");
+          },
+          accessLost: (userId, since) => accessLost(database, userId, since),
+          routineStore: createRoutineStore(database),
+        }),
+      );
+    await pass();
+    await Bun.sleep(20);
+    await pass();
+    await restore(person);
+    const { routineRuns, queue } = await readWork(database, person);
+    expect(
+      routineRuns
+        .filter((row) => !before.routineRuns.some((old) => old.id === row.id))
+        .map(({ status, error }) => [status, error]),
+    ).toEqual([["skipped", VOIDED_REASON]]);
+    expect(one(queue, { kind: "routine.fire", key: id("fire") })).toMatchObject(
+      {
+        finishedAt: expect.any(Date),
+        lastError: VOIDED_REASON,
+      },
+    );
+  });
+
   test("四个进程一边抢、一边停用又恢复：旧的活没有一件在恢复以后开工", async () => {
     configureBotLifecycle({
       database,
@@ -1016,8 +1181,9 @@ describe("恢复的那一刻，有人正领着活", () => {
         store: {
           ...store,
           beginFiring: async (input) => {
+            const begun = await store.beginFiring(input);
             if (input.automationId === automationId) await restore(person);
-            return store.beginFiring(input);
+            return begun;
           },
         },
         executors: {
