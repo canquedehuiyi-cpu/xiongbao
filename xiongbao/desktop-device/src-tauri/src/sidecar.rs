@@ -37,6 +37,11 @@ pub struct Settings {
     /// The name shown on the My Devices screen. None: the runner uses the machine's hostname.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Whose computer this is on the server: the id of the account that was on the screen when
+    /// 「连接这台电脑」 was pressed, which is the account the pairing code was made for. None when this
+    /// app cannot know: a code somebody typed, or a pairing made before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl Settings {
@@ -130,6 +135,7 @@ pub fn validate_pairing(
         Settings {
             server,
             name: (!name.is_empty()).then(|| name.to_string()),
+            account: None,
         },
         code.to_string(),
     ))
@@ -460,6 +466,7 @@ mod tests {
         Settings {
             server: "https://bot.example.com".into(),
             name: Some("前台电脑".into()),
+            account: None,
         }
     }
 
