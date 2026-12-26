@@ -18,8 +18,12 @@ import {
 import { createDeviceChannel } from "../src/devices/channel";
 import { createDeviceRoutes, createRunnerRoutes } from "../src/devices/routes";
 import { createPersonDeviceSelector } from "../src/devices/selection";
-import { runnerMessage } from "../src/devices/socket";
-import { createDeviceStore } from "../src/devices/store";
+import {
+  type RunnerSocketLike,
+  runnerMessage,
+  runnerOpen,
+} from "../src/devices/socket";
+import { accountName, createDeviceStore } from "../src/devices/store";
 import { createDelivery } from "../src/tasks/delivery";
 import { runAsTenant } from "../src/tenant/context";
 import { createLastTurnRoutes } from "../src/threads/last-turn";
@@ -37,11 +41,13 @@ const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const suite = randomUUID().slice(0, 8);
 const tenant = `dev-${suite}`;
 const other = `dev-other-${suite}`;
+/** One more, for a computer that goes from one tenant to another. */
+const next = `dev-next-${suite}`;
 const store = createDeviceStore(database);
 /** The socket handler takes the dispatch channel; these frames only need one that is empty. */
 const channel = createDeviceChannel();
 beforeAll(async () => {
-  for (const id of [tenant, other])
+  for (const id of [tenant, other, next])
     await runAsTenant(id, () =>
       database
         .insert(users)
@@ -108,7 +114,15 @@ async function pair(deviceId: string, name = "Studio desktop") {
     runner,
     "POST",
     "/register",
-    { body: { code: minted.body.code, deviceId, name, platform: "win32" } },
+    {
+      body: {
+        code: minted.body.code,
+        deviceId,
+        name,
+        platform: "win32",
+        keepsAccountsApart: true,
+      },
+    },
   );
   expect(claimed.status).toBe(201);
   if (!claimed.body.token) throw new Error("The pairing returned no token.");
@@ -144,15 +158,26 @@ test("a spent, an unknown and an expired code are refused identically", async ()
       code: minted.body.code,
       deviceId: `${suite}-twice`,
       name: "Twice",
+      keepsAccountsApart: true,
     },
   });
   expect(first.status).toBe(201);
 
   const spent = await call<{ error?: string }>(runner, "POST", "/register", {
-    body: { code: minted.body.code, deviceId: `${suite}-twice`, name: "Twice" },
+    body: {
+      code: minted.body.code,
+      deviceId: `${suite}-twice`,
+      name: "Twice",
+      keepsAccountsApart: true,
+    },
   });
   const unknown = await call<{ error?: string }>(runner, "POST", "/register", {
-    body: { code: "ZZZZZZZZ", deviceId: `${suite}-ghost`, name: "Ghost" },
+    body: {
+      code: "ZZZZZZZZ",
+      deviceId: `${suite}-ghost`,
+      name: "Ghost",
+      keepsAccountsApart: true,
+    },
   });
 
   // Expired, minted directly because the live window is ten minutes and a test should not wait out.
@@ -165,7 +190,12 @@ test("a spent, an unknown and an expired code are refused identically", async ()
     }),
   );
   const stale = await call<{ error?: string }>(runner, "POST", "/register", {
-    body: { code: expired, deviceId: `${suite}-late`, name: "Late" },
+    body: {
+      code: expired,
+      deviceId: `${suite}-late`,
+      name: "Late",
+      keepsAccountsApart: true,
+    },
   });
 
   expect(spent.status).toBe(403);
@@ -267,6 +297,207 @@ test("re-pairing by another person moves the owner", async () => {
   const rows = listed.filter((row) => row.deviceId === deviceId);
   expect(rows.length).toBe(1);
   expect(rows[0]?.pairedByUserId).toBe("person-b");
+});
+
+test("what somebody else shared on a computer is not on it for the next person, not even before it reports", async () => {
+  const deviceId = `${suite}-handed-on`;
+  const pairedBy = async (person: string) => {
+    const { code } = await store.mintPairCode(tenant, person);
+    const paired = await store.redeemPairCode({
+      code,
+      deviceId,
+      name: "Shared box",
+      platform: null,
+    });
+    if (!paired) throw new Error("The computer was not paired.");
+    return paired;
+  };
+  const row = async () =>
+    (await store.list(tenant)).find((each) => each.deviceId === deviceId);
+  await pairedBy("person-a");
+  await store.heartbeat(
+    tenant,
+    deviceId,
+    [{ ref: "fld_AAAAAAAAAAAAAAAAAAAAAA", name: "A 的账本" }],
+    [{ ref: "app_AAAAAAAAAAAAAAAAAAAAAA", name: "A 的数据库" }],
+  );
+  expect((await row())?.roots).toHaveLength(1);
+
+  // Its own person pairs it again: nothing goes missing.
+  await pairedBy("person-a");
+  expect((await row())?.roots).toHaveLength(1);
+  expect((await row())?.apps).toHaveLength(1);
+
+  await pairedBy("person-b");
+  expect((await row())?.roots).toEqual([]);
+  expect((await row())?.apps).toEqual([]);
+});
+
+/** One pairing over the wire, by `person` of `tenantId`. `saying` is what the device app adds of itself. */
+async function register(
+  input: { tenantId: string; person: string; deviceId: string },
+  saying: Record<string, unknown> = { keepsAccountsApart: true },
+  spending?: string,
+) {
+  const code =
+    spending ?? (await store.mintPairCode(input.tenantId, input.person)).code;
+  const answer = await call<{
+    token?: string;
+    account?: string;
+    error?: string;
+    otherAccount?: boolean;
+  }>(runner, "POST", "/register", {
+    body: {
+      code,
+      deviceId: input.deviceId,
+      name: "Front desk",
+      platform: "win32",
+      ...saying,
+    },
+  });
+  return { code, ...answer };
+}
+
+test("a computer is told whose it is: the same for the same person, another for anybody else", async () => {
+  const deviceId = `${suite}-whose`;
+  const of = async (tenantId: string, person: string) => {
+    const paired = await register({ tenantId, person, deviceId });
+    expect(paired.status).toBe(201);
+    const owner = await store.deviceForToken(paired.body.token ?? "");
+    if (!owner) throw new Error("The token opens no socket.");
+    // The socket says the same, for a computer that was paired before the server said it at all.
+    const sent: string[] = [];
+    const socket: RunnerSocketLike = {
+      data: { runner: owner },
+      send: (value) => sent.push(value),
+    };
+    await runnerOpen(socket, store, createDeviceChannel());
+    expect(JSON.parse(sent[0] ?? "null")).toEqual({
+      type: "welcome",
+      account: paired.body.account,
+    });
+    return paired.body.account;
+  };
+  const a = await of(tenant, "person-a");
+  expect(a).toMatch(/^[\w-]{43}$/);
+  expect(await of(tenant, "person-b")).not.toBe(a);
+  expect(await of(next, "person-a")).not.toBe(a);
+  expect(await of(tenant, "person-a")).toBe(a);
+  // It names nobody.
+  expect(a).not.toContain("person-a");
+  // Two ids that read the same when put together are still two people.
+  expect(accountName("ab", "c", null)).not.toBe(accountName("a", "bc", null));
+});
+
+test("without a sign-in everybody has one id: another server at the same address is still another account", async () => {
+  const deviceId = `${suite}-single`;
+  const person = `${suite}-local`;
+  const made = async (createdAt: Date) => {
+    await runAsTenant("platform", async () => {
+      await database.delete(users).where(eq(users.id, person));
+      await database.insert(users).values({
+        id: person,
+        email: `${person}@example.test`,
+        name: "Local",
+        createdAt,
+      });
+    });
+    const paired = await register({ tenantId: tenant, person, deviceId });
+    expect(paired.status).toBe(201);
+    const { account, token = "" } = paired.body;
+    // Told the same when it is paired and whenever it connects.
+    expect((await store.deviceForToken(token))?.account).toBe(account ?? "");
+    return account;
+  };
+  const one = new Date("2026-03-01T08:00:00.123Z");
+  const first = await made(one);
+  expect(await made(new Date("2026-04-02T09:30:00.456Z"))).not.toBe(first);
+  // The first one's database, restored: the same account.
+  expect(await made(one)).toBe(first);
+  await runAsTenant("platform", () =>
+    database.delete(users).where(eq(users.id, person)),
+  );
+});
+
+test("a computer paired by nobody known is told nothing, so it shares nothing on a guess", async () => {
+  const deviceId = `${suite}-nobody`;
+  const { token } = await pair(deviceId);
+  await runAsTenant(tenant, () =>
+    database
+      .update(registeredDevices)
+      .set({ pairedByUserId: null })
+      .where(eq(registeredDevices.deviceId, deviceId)),
+  );
+  const owner = await store.deviceForToken(token);
+  if (!owner) throw new Error("The token opens no socket.");
+  expect(owner.account).toBeNull();
+  const sent: string[] = [];
+  await runnerOpen(
+    {
+      data: { runner: owner },
+      send: (value) => sent.push(value),
+    },
+    store,
+    createDeviceChannel(),
+  );
+  expect(JSON.parse(sent[0] ?? "null")).toEqual({ type: "welcome" });
+});
+
+test("a device app that would hand one account's folders to the next is told to update, whoever pairs it", async () => {
+  const first = {
+    tenantId: tenant,
+    person: "person-a",
+    deviceId: `${suite}-old-app`,
+  };
+  // From here it cannot be told whether the computer was ever another account's.
+  for (const saying of [{}, { keepsAccountsApart: "yes" }]) {
+    const refused = await register(first, saying);
+    expect(refused.status).toBe(409);
+    expect(refused.body.token).toBeUndefined();
+    expect(refused.body.error).toContain("请先更新设备端");
+    expect(
+      (await store.list(tenant)).some((row) => row.deviceId === first.deviceId),
+    ).toBeFalse();
+    // The code was not spent on the refusal: the updated app connects with the same one.
+    const updated = await register(first, undefined, refused.code);
+    expect(updated.status).toBe(201);
+    // One that is refused takes nothing from the one that is connected.
+    expect((await register(first, saying)).status).toBe(409);
+    expect(await store.deviceForToken(updated.body.token ?? "")).toMatchObject({
+      account: accountName(tenant, "person-a", null),
+    });
+    await runAsTenant(tenant, () =>
+      database
+        .delete(registeredDevices)
+        .where(eq(registeredDevices.deviceId, first.deviceId)),
+    );
+  }
+});
+
+test("a computer whose files are in use is connected again to their account, and to no other", async () => {
+  const deviceId = `${suite}-in-use`;
+  const mine = { tenantId: tenant, person: "person-a", deviceId };
+  const first = await register(mine);
+  const stuck = {
+    keepsAccountsApart: true,
+    openAccount: first.body.account,
+    onlyOpenAccount: true,
+  };
+  for (const other of [
+    { ...mine, person: "person-b" },
+    { ...mine, tenantId: next },
+  ]) {
+    const refused = await register(other, stuck);
+    expect(refused.status).toBe(409);
+    expect(refused.body.otherAccount).toBe(true);
+    expect(refused.body.token).toBeUndefined();
+    // Nothing changed for the account it is connected to, and the code is still good.
+    expect(await store.deviceForToken(first.body.token ?? "")).toMatchObject({
+      account: first.body.account,
+    });
+    expect(await store.tenantForCode(refused.code)).toBe(other.tenantId);
+  }
+  expect((await register(mine, stuck)).status).toBe(201);
 });
 
 test("re-pairing the same machine replaces its token rather than adding a device", async () => {
@@ -444,6 +675,7 @@ async function fakeSocket(tenantId: string, deviceId: string) {
           tenantId,
           deviceId,
           id: device.id,
+          account: null,
           credentialVersion: device.tokenHash,
         },
       },

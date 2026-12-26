@@ -55,7 +55,7 @@ export async function toggleCandidate(item, on, invoke) {
     } else {
       await invoke("set_app_enabled", { target: item.app, enabled: on });
     }
-    return { message: on ? "已启用，员工可以使用" : "已停用" };
+    return { message: on ? "已启用，员工可以使用。" : "已停用。" };
   } catch (error) {
     return { error: String(error) };
   }

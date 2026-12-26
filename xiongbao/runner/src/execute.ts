@@ -21,6 +21,7 @@ import {
   createRunnerBrowser,
   type RunnerBrowser,
 } from "./browser";
+import type { CommandGroups } from "./commands";
 import { createDesktopActions, type DesktopActions } from "./desktop/actions";
 // --- app discovery (sub-project 3) ---
 import {
@@ -342,7 +343,14 @@ export function createRunnerExecutor(
   // --- end app discovery ---
   // --- desktop control (sub-project 2) ---
   /** The same object carries the desktop actions; absent means the executor builds its own. */
-  extras?: { discovery?: DiscoverActions; desktop?: DesktopActions },
+  extras?: {
+    discovery?: DiscoverActions;
+    desktop?: DesktopActions;
+    /** Told every command that is started, so that none outlives the runner. */
+    commands?: Pick<CommandGroups, "started">;
+    /** What is found by it afterwards ({@link Leftovers}): goes into every command's environment. */
+    mark?: Record<string, string>;
+  },
   // --- end desktop control ---
 ): RunnerExecutor {
   // --- desktop control (sub-project 2) ---
@@ -354,7 +362,12 @@ export function createRunnerExecutor(
    * A shell of its own for each command (`oneShot`), not agent-computer's live shell: this runs on a
    * person's own machine, where a Mac's bash is too old for the live shell and nobody watches it.
    */
-  const shell = createShell(workspaceDir, process.env, { oneShot: true });
+  const shellOptions = {
+    oneShot: true,
+    onSpawn: extras?.commands?.started,
+    env: extras?.mark,
+  };
+  const shell = createShell(workspaceDir, process.env, shellOptions);
   /*
    * Built here, used only when a browser action arrives.
    *
@@ -443,9 +456,11 @@ export function createRunnerExecutor(
             }
             // The command runs in the project's folder. The file tools stay confined to it whatever
             // the command does; the command itself is the gateway's to allow (SEC1 and the gate).
-            const output = await createShell(folder.path, process.env, {
-              oneShot: true,
-            }).run({
+            const output = await createShell(
+              folder.path,
+              process.env,
+              shellOptions,
+            ).run({
               command,
               signal,
               ...(typeof body.timeoutMs === "number"
