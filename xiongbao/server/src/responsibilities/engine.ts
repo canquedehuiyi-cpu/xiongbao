@@ -1,3 +1,4 @@
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { isThreadBusy } from "@xiongbao/toolkit/lease";
 import { askedForAToolBefore } from "@xiongbao/toolkit/run-turn";
@@ -31,6 +32,8 @@ export type RunResponsibilityTurn = (
   /** What the turn drew and handed over, for the board's 查收 (spec A9). */
   components?: DeliverableComponent[];
   attachments?: string[];
+  /** Its person stopped it before it was finished; see `TurnRunner`. */
+  stopped?: true;
 }>;
 export type ResponsibilityDispatchReport = {
   succeeded: string[];
@@ -125,7 +128,7 @@ export function createResponsibilityEngine(options: {
     ResponsibilityStore,
     "ingestEvent" | "beginRun" | "settleRun" | "requeueRun"
   > &
-    Partial<Pick<ResponsibilityStore, "pauseAfterFailures">>;
+    Partial<Pick<ResponsibilityStore, "pauseAfterFailures" | "cutReason">>;
   queue: Pick<WorkQueue, "claim" | "renew" | "finish" | "release">;
   runTurn: RunResponsibilityTurn;
   /**
@@ -242,8 +245,19 @@ export function createResponsibilityEngine(options: {
         if (signIn?.cut) {
           await store.settleRun(runId, {
             status: "skipped",
-            error: WORK_CUT_REASON,
+            error:
+              (await store.cutReason?.(context.continuation)) ??
+              WORK_CUT_REASON,
           });
+          // Carried on after an answer: its card has been open since the turn that asked.
+          if (context.continuation)
+            await board
+              ?.finished({
+                tenantId: context.ownerUserId,
+                runRef: runId,
+                stopped: true,
+              })
+              .catch((error) => console.error("task projection failed", error));
           await finish(item.key);
           report.skipped.push(runId);
           continue;
@@ -426,6 +440,11 @@ export function createResponsibilityEngine(options: {
               : turn(),
           );
           if (lostLease) throw lostLease;
+          // Its person stopped it half-way: what it had said is not the goal's result, and is not sent.
+          if (result.stopped) {
+            await failed(RUN_ENDED_EARLY, { ran: true });
+            continue;
+          }
           await store.settleRun(runId, {
             status: "succeeded",
             replyText: result.replyText,

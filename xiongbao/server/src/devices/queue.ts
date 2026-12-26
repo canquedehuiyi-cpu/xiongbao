@@ -20,11 +20,16 @@ import {
 import type { Database } from "../db/client";
 import { workItems } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
+import type { SignedInWith } from "../tenant/sign-in-frame";
+import { refusedAtCut } from "../xiongbao-account/sign-in";
 import type { DispatchTarget } from "./channel";
 
 export function runnerQueueKind(target: DispatchTarget): string {
   return `runner.action/${target.tenantId}/${target.deviceId}`;
 }
+/** One change at a time to one device's queue, until the transaction ends. */
+const deviceLock = (kind: string) =>
+  sql`select pg_advisory_xact_lock(hashtextextended(${kind}, 0))`;
 export const QUEUE_ATTENTION_THRESHOLD = 20;
 /** How long a sent action counts as under way without a word from the process that sent it. */
 const LEASE_MS = 120_000;
@@ -80,6 +85,8 @@ export type QueuedAction = {
   action: string;
   payload: unknown;
   origin?: QueuedOrigin;
+  /** 凭哪种登录要做的（`xiongbao-account/sign-in.ts`）；没写的算看不出。 */
+  signedInWith?: SignedInWith;
   /** How long its caller would wait for the answer, kept for when the backlog sends it later. */
   timeoutMs?: number;
 };
@@ -92,6 +99,8 @@ export type QueuedNotice = {
   payload: unknown;
   origin: QueuedOrigin;
   receipt: ActionReceipt;
+  /** 还没发给电脑，熊宝账号就断开了，作废的（{@link dropWaitingActions}）。 */
+  accountCut?: boolean;
 };
 const NOTICE_LEASE_MS = 120_000;
 const NOTICE_BATCH = 25;
@@ -121,6 +130,9 @@ export const DEVICE_BUSY =
 /** An action stopped while it waited behind another: withdrawn, never sent. */
 export const DEVICE_STOPPED =
   "还没轮到这一步就停下了，所以没有执行，之后也不会自动执行。需要的话请重新发起。";
+/** An action for an offline device, asked for by a sign-in that is gone by now: never queued. */
+export const ACTION_CUT =
+  "熊宝账号已停用或注销，这一步没有执行，之后也不会自动执行。需要的话请用原来的登录重新发起。";
 /** What a paused device answers every new action with until its owner has checked and resumed it. */
 export const DEVICE_PAUSED =
   "这台设备已暂停：有一项操作可能已经执行，但没有收到结果。请设备的主人先在「设置 › 电脑与设备」里核查并恢复，再让员工继续操作这台设备。";
@@ -208,6 +220,47 @@ export type DeviceQueue = {
 };
 
 /**
+ * 熊宝账号断开或停用时，还等着电脑上线的操作作废：批准早就记成执行过了，不拦的话，电脑一连上就会执行。`keepOwn`：
+ * 凭原来的登录要做的照做，看不出的不做；对话里会写没有执行，要做就重新发起。已经发给电脑的不动，正有人等着结果的
+ * 由它自己收尾。
+ *
+ * 在这个人自己的帧里、在一笔事务里调，而且要在改队列里别的行之前：发之前先拿每台电脑的锁，才不会和刚连上、正在
+ * 领活的撞上。
+ */
+export async function dropWaitingActions(
+  transaction: Pick<Database, "selectDistinct" | "update" | "execute">,
+  userId: string,
+  { keepOwn }: { keepOwn: boolean },
+): Promise<void> {
+  const waiting = and(
+    eq(workItems.tenantId, userId),
+    sql`starts_with(${workItems.kind}, ${`runner.action/${userId}/`})`,
+    isNull(workItems.finishedAt),
+    eq(workItems.attempts, 0),
+    isNull(workItems.claimedBy),
+    ...(keepOwn
+      ? [sql`${workItems.payload}->>'signedInWith' is distinct from 'own'`]
+      : []),
+  );
+  const devices = await transaction
+    .selectDistinct({ kind: workItems.kind })
+    .from(workItems)
+    .where(waiting)
+    .orderBy(workItems.kind);
+  for (const { kind } of devices) await transaction.execute(deviceLock(kind));
+  if (devices.length === 0) return;
+  await transaction
+    .update(workItems)
+    .set({
+      finishedAt: sql`now()`,
+      updatedAt: sql`now()`,
+      lastError: FAILED,
+      payload: sql`${workItems.payload} || '{"droppedAtCut": true}'::jsonb`,
+    })
+    .where(waiting);
+}
+
+/**
  * A removed computer takes what still waits for it along. The approval behind a waiting action was
  * spent when it was asked for, so the same computer paired again, weeks later, would carry it out the
  * moment it connects. Called where a computer is removed, so its conversation hears of it, and where
@@ -220,9 +273,7 @@ export async function dropWaiting(
   transaction: Pick<Database, "update" | "execute">,
   target: DispatchTarget,
 ): Promise<void> {
-  await transaction.execute(
-    sql`select pg_advisory_xact_lock(hashtextextended(${runnerQueueKind(target)}, 0))`,
-  );
+  await transaction.execute(deviceLock(runnerQueueKind(target)));
   await transaction
     .update(workItems)
     .set({
@@ -282,12 +333,12 @@ export function createDeviceQueue(
   const withDevice = <T>(
     target: DispatchTarget,
     body: (tx: Transaction) => Promise<T>,
+    first?: (tx: Transaction) => Promise<void>,
   ) =>
     runAsTenant(target.tenantId, () =>
       database.transaction(async (tx) => {
-        await tx.execute(
-          sql`select pg_advisory_xact_lock(hashtextextended(${runnerQueueKind(target)}, 0))`,
-        );
+        await first?.(tx);
+        await tx.execute(deviceLock(runnerQueueKind(target)));
         await tx
           .update(workItems)
           .set({
@@ -450,49 +501,66 @@ export function createDeviceQueue(
   const self: DeviceQueue = {
     async enqueue(target, item, heldFor) {
       const fingerprint = actionFingerprint(item.action, item.payload);
-      return withDevice(target, async (tx) => {
-        const [row] = await tx
-          .select()
-          .from(workItems)
-          .where(match(target, item.key))
-          .limit(1);
-        if (row) {
-          const body = row.payload as Record<string, unknown>;
-          if (
-            (body.fingerprint ??
-              actionFingerprint(String(body.action ?? ""), body.payload)) !==
-            fingerprint
-          )
-            throw new DeviceDeliveryError(
-              "This action id already belongs to a different request.",
-              false,
-            );
-          return "already";
-        }
-        await assertUnpaused(tx, target);
-        const origin = originOf(item.origin);
-        await tx.insert(workItems).values({
-          tenantId: target.tenantId,
-          kind: runnerQueueKind(target),
-          key: keyOf(target, item.key),
-          payload: {
+      const { signedInWith } = item;
+      /*
+       * 凭熊宝登录要做的，先等得到正在提交的断开，再拿电脑的锁：断开时也是这个顺序。断开以后排进来的，就没有谁再来
+       * 作废它了。
+       */
+      const refused =
+        signedInWith === "xiongbao"
+          ? async (tx: Transaction) => {
+              if (await refusedAtCut(tx, target.tenantId, signedInWith))
+                throw new DeviceDeliveryError(ACTION_CUT, false);
+            }
+          : undefined;
+      return withDevice(
+        target,
+        async (tx) => {
+          const [row] = await tx
+            .select()
+            .from(workItems)
+            .where(match(target, item.key))
+            .limit(1);
+          if (row) {
+            const body = row.payload as Record<string, unknown>;
+            if (
+              (body.fingerprint ??
+                actionFingerprint(String(body.action ?? ""), body.payload)) !==
+              fingerprint
+            )
+              throw new DeviceDeliveryError(
+                "This action id already belongs to a different request.",
+                false,
+              );
+            return "already";
+          }
+          await assertUnpaused(tx, target);
+          const origin = originOf(item.origin);
+          await tx.insert(workItems).values({
             tenantId: target.tenantId,
-            deviceId: target.deviceId,
-            action: item.action,
-            payload: item.payload ?? null,
-            fingerprint,
-            ...(origin ? { origin } : {}),
-            ...(item.timeoutMs ? { timeoutMs: item.timeoutMs } : {}),
-          },
-          ...(heldFor
-            ? {
-                claimedBy: heldFor.owner,
-                leaseUntil: sql`now() + make_interval(secs => ${heldFor.untilMs / 1000})`,
-              }
-            : {}),
-        });
-        return "queued";
-      });
+            kind: runnerQueueKind(target),
+            key: keyOf(target, item.key),
+            payload: {
+              tenantId: target.tenantId,
+              deviceId: target.deviceId,
+              action: item.action,
+              payload: item.payload ?? null,
+              fingerprint,
+              ...(origin ? { origin } : {}),
+              ...(item.signedInWith ? { signedInWith: item.signedInWith } : {}),
+              ...(item.timeoutMs ? { timeoutMs: item.timeoutMs } : {}),
+            },
+            ...(heldFor
+              ? {
+                  claimedBy: heldFor.owner,
+                  leaseUntil: sql`now() + make_interval(secs => ${heldFor.untilMs / 1000})`,
+                }
+              : {}),
+          });
+          return "queued";
+        },
+        refused,
+      );
     },
     async receipt(target, key) {
       await withDevice(target, async () => undefined);
@@ -790,6 +858,7 @@ export function createDeviceQueue(
             payload: body.payload,
             origin,
             receipt: receiptOf(row),
+            ...(body.droppedAtCut === true ? { accountCut: true } : {}),
           },
         ];
       });

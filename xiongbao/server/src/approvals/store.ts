@@ -22,6 +22,13 @@ import { workItems } from "../db/schema/work";
 import { currentEdition } from "../edition";
 import type { TaskProjector } from "../tasks/projector";
 import { currentTenant, runAsTenant } from "../tenant/context";
+import { currentSignIn, presentWithOwn } from "../tenant/sign-in-frame";
+import {
+  DECISION_REVIEW_NEEDED,
+  refusedAtCut,
+  reviewNeeded,
+  SIGN_IN_AGAIN,
+} from "../xiongbao-account/sign-in";
 import {
   requestColumns,
   ruleAccount,
@@ -35,6 +42,7 @@ import {
   teamSettingsColumns,
 } from "./extra-columns";
 import { linesOf } from "./lines";
+import { wasReopened } from "./reopen";
 import {
   type ApprovalAction,
   ApprovalNotFoundError,
@@ -306,7 +314,11 @@ export function createApprovalStore(
       });
     },
     async decide(owner, id, decision, via) {
+      const signedIn = via === "web" ? await currentSignIn(owner) : "own";
+      const reviewed = await presentWithOwn(owner);
       return database.transaction(async (tx) => {
+        if (await refusedAtCut(tx, owner, signedIn))
+          throw new ApprovalRefusedError(reviewNeeded(SIGN_IN_AGAIN));
         const [request] = await tx
           .select()
           .from(approvalRequests)
@@ -316,6 +328,8 @@ export function createApprovalStore(
         if (!request) throw new ApprovalNotFoundError();
         if (request.status !== "pending")
           throw new ApprovalRefusedError("This request was already decided.");
+        if (decision !== "deny" && wasReopened(request) && !reviewed)
+          throw new ApprovalRefusedError(reviewNeeded(DECISION_REVIEW_NEEDED));
         const handOff = request.action.policy?.behaviour === "hand_off";
         if (handOff && decision !== "handled" && decision !== "deny")
           throw new ApprovalRefusedError(
@@ -495,11 +509,30 @@ export function createApprovalStore(
         return rows.length === 1;
       });
     },
+    async answerSent(owner, id) {
+      await database
+        .update(approvalRequests)
+        .set({ consumedAt: sql`now()` })
+        .where(
+          and(
+            owned(owner, id),
+            eq(approvalRequests.status, "approved"),
+            isNull(approvalRequests.consumedAt),
+          ),
+        );
+    },
     async saveResult(owner, id, result) {
       const rows = await database
         .update(approvalRequests)
         .set({ result })
-        .where(and(owned(owner, id), isNull(approvalRequests.result)))
+        .where(
+          and(
+            owned(owner, id),
+            isNull(approvalRequests.result),
+            // 断开时退回重批的（`reopen.ts`）：断开前领走它的那一次不能替本人结掉。
+            sql`not (${approvalRequests.status} = 'pending' and ${approvalRequests.decidedAt} is not null)`,
+          ),
+        )
         .returning({ id: approvalRequests.id });
       if (!rows.length) await get(owner, id);
       return rows.length > 0;

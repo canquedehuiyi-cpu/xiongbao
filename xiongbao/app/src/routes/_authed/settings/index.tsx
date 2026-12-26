@@ -15,6 +15,10 @@ import { NextStepPreference } from "@/components/settings/next-step-preference";
 import { NameRow } from "@/components/settings/profile";
 import { SettingsSection } from "@/components/settings/settings-section";
 import { StandingInstructionsRow } from "@/components/settings/standing-instructions";
+import {
+  linkProblem,
+  XiongbaoAccountSection,
+} from "@/components/settings/xiongbao-account";
 import { useTheme } from "@/components/theme-provider";
 import {
   Item,
@@ -36,11 +40,16 @@ import { APP_VERSION } from "./about";
 
 export const Route = createFileRoute("/_authed/settings/")({
   component: RouteComponent,
+  validateSearch: (search: Record<string, unknown>) => {
+    const link = linkProblem(search.link);
+    return link ? { link } : {};
+  },
 });
 
 function RouteComponent() {
   const { dark, setDark } = useTheme();
   const audience = useSettingsAudience();
+  const { link } = Route.useSearch();
   useAnchorScroll(audience.ready);
 
   /*
@@ -68,6 +77,7 @@ function RouteComponent() {
           <StandingInstructionsRow />
         </PageRows>
       </SettingsSection>
+      <XiongbaoAccountSection problem={link} />
       <SettingsSection id="appearance" title="外观">
         <PageRows>
           <Item size="sm">

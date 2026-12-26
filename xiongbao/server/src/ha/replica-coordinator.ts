@@ -26,6 +26,18 @@ const MAX_NOTIFY_BYTES = 7_500;
 export type RunStopSignal = {
   tenantId: string;
   threadId: string;
+  /**
+   * 停它是因为它的人不能再用了，不是有人叫它停：`all` 整个人停用，`account` 只断开了熊宝账号这种登录，凭原来的登录跑着的
+   * 由持有它的副本自己留下（`PostgresAgentRunner.stopFromRemote`）。旧版本的副本不认得这一项，照样停。
+   */
+  accessLost?: AccessLost;
+};
+
+const ACCESS_LOST = ["all", "account"] as const;
+export type AccessLost = (typeof ACCESS_LOST)[number];
+const accessLostOf = (value: unknown): Pick<RunStopSignal, "accessLost"> => {
+  const known = ACCESS_LOST.find((reason) => reason === value);
+  return known ? { accessLost: known } : {};
 };
 
 export type ProxyRevokeSignal = {
@@ -34,11 +46,9 @@ export type ProxyRevokeSignal = {
   cutoffMs: number;
 };
 
-type WireRunStop = {
+type WireRunStop = RunStopSignal & {
   v: 1;
   origin: string;
-  tenantId: string;
-  threadId: string;
 };
 
 type WireProxyRevoke = {
@@ -61,6 +71,7 @@ export function encodeRunStopPayload(
     origin,
     tenantId,
     threadId,
+    ...accessLostOf(target.accessLost),
   } satisfies WireRunStop);
   return Buffer.byteLength(payload, "utf8") <= MAX_NOTIFY_BYTES
     ? payload
@@ -77,7 +88,10 @@ export function parseRunStopPayload(
     return null;
   }
   if (typeof parsed !== "object" || parsed === null) return null;
-  const { v, origin, tenantId, threadId } = parsed as Record<string, unknown>;
+  const { v, origin, tenantId, threadId, accessLost } = parsed as Record<
+    string,
+    unknown
+  >;
   if (
     v !== 1 ||
     typeof origin !== "string" ||
@@ -89,7 +103,12 @@ export function parseRunStopPayload(
   ) {
     return null;
   }
-  return { origin, tenantId: tenantId.trim(), threadId: threadId.trim() };
+  return {
+    origin,
+    tenantId: tenantId.trim(),
+    threadId: threadId.trim(),
+    ...accessLostOf(accessLost),
+  };
 }
 
 export function encodeProxyRevokePayload(
@@ -186,12 +205,8 @@ export async function startReplicaCoordinator(
     const parsed = parseRunStopPayload(raw);
     if (!parsed || parsed.origin === replicaId) return;
     if (!handlers.onRemoteStop) return;
-    void Promise.resolve(
-      handlers.onRemoteStop({
-        tenantId: parsed.tenantId,
-        threadId: parsed.threadId,
-      }),
-    ).catch((error) => {
+    const { origin: _origin, ...signal } = parsed;
+    void Promise.resolve(handlers.onRemoteStop(signal)).catch((error) => {
       console.error(
         JSON.stringify({
           type: "replica-remote-stop-failed",

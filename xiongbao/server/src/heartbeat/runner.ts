@@ -16,6 +16,7 @@
  * 在安静时段里这一次不做，下一次排到时段结束；受每天次数上限管：和巡检合起来数，超了这一次不做。
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { EmptyTurnError, type TurnRunner } from "@xiongbao/toolkit/run-turn";
 import {
@@ -257,9 +258,15 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
       chain.settled = true;
       return skipped("dropped");
     }
-    // 断开了还开着的，问的时候就关掉了：这一串到此为止，恢复时从新的一串排起。
+    /*
+     * 断开了还开着的，问的时候就关掉了：这一串到此为止，恢复时从新的一串排起。问过以后仍开着的，是整个人停着的
+     * （只有熊宝账号一种登录，没有什么要他复核）：这一次不做，下一次照样排着，不然账号恢复以后再也不醒。
+     */
     const signIn = await deps.signInOf?.(payload.ownerUserId, settings);
     if (signIn?.cut) {
+      const left = await settingsOf(payload.agentId);
+      if (left?.enabled && left.chain === payload.chain)
+        await scheduleNext(payload, left, null);
       chain.settled = true;
       return skipped("dropped");
     }
@@ -350,9 +357,12 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
               // 看板上的卡由这里决定开不开：没事的这一次不开。
               cardOwnedByCaller: true,
             });
-          ({ replyText: reply } = await (signIn
+          const said = await (signIn
             ? withWorkSignIn(payload.ownerUserId, signIn.via, turn)
-            : turn()));
+            : turn());
+          // 本人叫停的：说了一半的话不当成有事去告诉他。
+          if (said.stopped) throw new Error(RUN_ENDED_EARLY);
+          reply = said.replyText;
         } catch (cause) {
           if (!(cause instanceof EmptyTurnError)) throw cause;
           // 什么也没说就收工，和只回 HEARTBEAT_OK 一样是没事。
