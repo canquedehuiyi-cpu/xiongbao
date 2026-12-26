@@ -1152,6 +1152,34 @@ test("暂不 there while the conversation is closed is kept for it, and nothing 
   expect(back.asked).toEqual([WITHOUT_COMPUTER_MESSAGE]);
 });
 
+test("the page reloaded, or the client opened again, while the window was asked for: pressing again waits again, and 暂不 there is heard", async () => {
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: null };
+  for (const latest of [true, false]) {
+    const at = place(latest);
+    const view = draw(at);
+    await view.user.click(
+      await view.findByRole("button", { name: "连接这台电脑" }),
+    );
+    expect(view.waiting()).toBe(true);
+    cleanup();
+    // 浏览器里记着他点过「连接」，页面自己是新的。
+    forgetSession();
+    const back = draw(at);
+    const connect = await back.findByRole("button", { name: "连接这台电脑" });
+    // 最新的那张卡一直问着电脑连上没有；翻回去看的，点了才问。
+    expect(back.waiting()).toBe(latest);
+    expect(back.container.textContent).not.toContain("设备端的窗口已经打开");
+    await back.user.click(connect);
+    await back.findByText(/设备端的窗口已经打开，请在那里确认/);
+    expect(back.waiting()).toBe(true);
+    await declined();
+    await back.findByText("先不连接，什么都没有打开。");
+    expect(back.waiting()).toBe(false);
+    cleanup();
+  }
+  expect(opened).toHaveLength(4);
+});
+
 test("the card's own 暂不 stands: the window's answer afterwards adds nothing", async () => {
   window.xiongbaoDevice = { version: "0.2.29", deviceId: null };
   const view = draw(place());

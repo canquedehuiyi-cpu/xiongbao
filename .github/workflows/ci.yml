@@ -1178,12 +1178,7 @@ jobs:
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: bun test ./runner/tests/accounts.test.ts ./runner/tests/account-switch.test.ts
-      # What still runs in an account's folders is looked for on macOS and Linux only (leftovers.ts), and
-      # Linux has it with the rest of the runner's tests.
-      - name: What still runs in an account's folders (macOS)
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
-        run: bun test ./runner/tests/leftovers.test.ts
+        run: bun test ./runner/tests/accounts.test.ts ./runner/tests/account-switch.test.ts ./runner/tests/leftovers.test.ts
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:

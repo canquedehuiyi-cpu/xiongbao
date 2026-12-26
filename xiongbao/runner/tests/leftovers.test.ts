@@ -107,6 +107,68 @@ test("one that does not end when it is asked is killed; what will not end at all
   });
 });
 
+test("on a computer too busy to look in time: nothing is said before what was done has been looked at", () => {
+  /** Every look but the first comes long after the time is up. */
+  const slowly = (running: () => RunningProgram[], kill = () => {}) => {
+    let looks = 0;
+    const leftovers = createLeftovers(places, {
+      platform: "linux",
+      self: SELF,
+      askedMs: 10,
+      clearMs: 30,
+      look: () => {
+        if (++looks > 1) Bun.sleepSync(60);
+        return [me, ...running()];
+      },
+      kill: (_pid, signal) => {
+        if (signal === "SIGKILL") kill();
+      },
+    });
+    return { still: leftovers.clear(folders), looks };
+  };
+  // Killed by the look that came late, and gone by now.
+  let isThere = true;
+  const deaf = slowly(
+    () => (isThere ? [program(10, 1, marked)] : []),
+    () => {
+      isThere = false;
+    },
+  );
+  expect(deaf.still).toBeNull();
+  // Over between two looks, though the first of them was late.
+  let seen = 0;
+  const ending = slowly(() =>
+    ++seen < 3 ? [program(10, 9, { cwd: () => workspaceDir })] : [],
+  );
+  expect(ending.still).toBeNull();
+  // It does come to an end with one that stays, and with one that is always started again.
+  expect(slowly(() => [program(10, 1, marked)]).still?.why).toBe(
+    "will not end",
+  );
+  let pid = 1_000;
+  const again = slowly(() => [program(++pid, 1, marked)]);
+  expect(again.still?.why).toBe("will not end");
+  expect(again.looks).toBeLessThan(6);
+});
+
+test("a first look that takes long does not count: whatever it finds is asked before it is killed", () => {
+  const signals: string[] = [];
+  let looks = 0;
+  const leftovers = createLeftovers(places, {
+    platform: "linux",
+    self: SELF,
+    askedMs: 20,
+    clearMs: 40,
+    look: () => {
+      if (++looks === 1) Bun.sleepSync(80);
+      return signals.length ? [me] : [me, program(10, 1, marked)];
+    },
+    kill: (_pid, signal) => signals.push(signal),
+  });
+  expect(leftovers.clear(folders)).toBeNull();
+  expect(signals).toEqual(["SIGTERM"]);
+});
+
 test("what works in these folders and may be the person's own is named, not ended", () => {
   const tmux = program(9, 1, { name: "tmux: server", cwd: () => homedir() });
   const cases: Record<string, Partial<RunningProgram>> = {

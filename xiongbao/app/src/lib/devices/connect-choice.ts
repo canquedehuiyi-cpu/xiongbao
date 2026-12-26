@@ -162,6 +162,12 @@ export function useConnectChoice(
   const read = useCallback(() => stored(key, toolCallId), [key, toolCallId]);
   const raw = useSyncExternalStore(subscribe, read, () => null);
   const choice = useMemo(() => parse(raw), [raw]);
+  // 单独听：刷新以后又点了同一个，记着的那句话没有变，变的只是「刚刚点的」。
+  const readJustNow = useCallback(() => {
+    const said = read();
+    return said !== null && chosenHere.get(key) === said;
+  }, [key, read]);
+  const justNow = useSyncExternalStore(subscribe, readJustNow, () => false);
   const readDeclined = useCallback(
     () => declinedIn(conversationId),
     [conversationId],
@@ -196,7 +202,7 @@ export function useConnectChoice(
   }, [key, toolCallId, conversationId]);
   return {
     choice,
-    justNow: raw !== null && chosenHere.get(key) === raw,
+    justNow,
     declinedBefore: declined !== null && declined !== toolCallId,
     goesOn,
     changed,
