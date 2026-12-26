@@ -81,6 +81,7 @@ type Handoff = {
 function fakeComputer() {
   const handoffs = new Map<string, Handoff>();
   let secret: string | undefined;
+  let secretExpired: true | undefined;
   let typed: string | undefined;
   let held = false;
   const snapshots: number[] = [];
@@ -93,6 +94,7 @@ function fakeComputer() {
     resumeSnapshotRequired: false,
     recoveryRequired: false,
     ...(secret ? { secretWanted: secret } : {}),
+    ...(secretExpired ? { secretExpired } : {}),
   });
   const gateway = {
     async seatFor(botId: string, personId: string) {
@@ -164,6 +166,11 @@ function fakeComputer() {
     enter: (value: string) => {
       typed = value;
       secret = undefined;
+    },
+    /** Nobody types it: the computer lets the request go, and says so. */
+    expireSecret: () => {
+      secret = undefined;
+      secretExpired = true;
     },
     get typed() {
       return typed;
@@ -518,6 +525,17 @@ describe("computer_request_secret waits for the person", () => {
     expect(JSON.parse(content).ok).toBe(true);
     expect(content).not.toContain(PASSWORD);
     expect((await w.rows())[0]?.status).toBe("done");
+  });
+
+  test("nobody ever enters it: the turn is carried on as not done, not as entered", async () => {
+    const w = await world("secret-gone", { maxMs: 120, pollMs: 10 });
+    await suspension(w.call("computer_request_secret", args, "s5"));
+    w.computer.expireSecret();
+    await Promise.all(await w.sweep.tick());
+    expect(JSON.parse(w.resumed[0]?.content ?? "{}")).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("nothing was entered"),
+    });
   });
 
   test("entered in the moment between the wait ending and being recorded: the call answers itself, nothing is carried on twice", async () => {

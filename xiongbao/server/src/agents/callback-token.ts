@@ -242,6 +242,15 @@ export function readRunAssertion(
   }
 }
 
+/** When an assertion was minted. For one `readRunAssertion` has just read. */
+export function mintedAt(signed: unknown, encryptionKey: string): number {
+  const value = verify(String(signed), encryptionKey, RUN_LABEL) ?? "";
+  const { exp } = JSON.parse(
+    Buffer.from(value, "base64url").toString("utf8"),
+  ) as SignedRun;
+  return exp - RUN_TTL_MS;
+}
+
 /**
  * The initiator a signed payload carries, narrowed back to the union.
  *
@@ -319,6 +328,8 @@ export type CallVerdict =
       run: RunAssertion;
       /** The token holder's stamp, when a Bot's own token proved the call; see {@link callbackFrameFor}. */
       botTenant?: string;
+      /** When this deployment signed the run. */
+      signedAt: number;
     }
   | { ok: false; status: 401 | 403; reason: string };
 
@@ -452,6 +463,7 @@ export async function authoriseAgentCall(options: {
     initiator: assertion.initiator,
     run: assertion,
     ...(caller.tenantId !== undefined ? { botTenant: caller.tenantId } : {}),
+    signedAt: mintedAt(run, encryptionKey),
   };
 }
 

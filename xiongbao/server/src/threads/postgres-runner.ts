@@ -34,6 +34,11 @@ import {
   localRunPlan,
   takeLocalRunTicket,
 } from "../approvals/continuation-target-local";
+import {
+  NOT_COMING_BACK,
+  parkedNote,
+  waitsAtComputer,
+} from "../computer/nobody-came";
 import type { Database } from "../db/client";
 import { loggable } from "../db/query-failure";
 import {
@@ -46,6 +51,7 @@ import {
 import { SYSTEM_TENANT } from "../db/schema/tenant";
 import type { RunStopSignal } from "../ha/replica-coordinator";
 import { isPhoneTaskThread } from "../phone-tasks/turn-scope";
+import { noteOnParkedStep } from "../pipeline/parked";
 import { isProjectWikiThread } from "../project-wiki/turn-scope";
 import type { QuotaService } from "../quota/limits";
 import { RUN_STALE_MS } from "../recovery/interrupted-runs";
@@ -56,7 +62,7 @@ import {
   replyTextOf,
   runErrorOf,
 } from "../tasks/delivery";
-import { turnFailedByStream } from "../tasks/delivery-stream";
+import { personCame, turnFailedByStream } from "../tasks/delivery-stream";
 import { withReceiptAsked } from "../tasks/delivery-tools";
 import { deliverableFromEvents, type TaskProjector } from "../tasks/projector";
 import { beginTurn, endTurn } from "../tasks/turn-cards";
@@ -96,8 +102,9 @@ import {
 } from "./stopped-runs";
 import { watched } from "./thread-viewers";
 import {
+  type CarriedOn,
   carriedOnCardRef,
-  carriedOnUndone,
+  carriedOnHow,
   clearPersonChat,
   entryHungRound,
   onlyOnIdleThreadRequested,
@@ -885,9 +892,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     // A queued external employee's card, or else the card of the turn this one carries on.
     const carriedOn = carriedOnCardRef(request.input.runId);
     const adopted = adoptedCard.getStore() ?? carriedOn;
-    // A turn carried on without what it stopped for leaves the card that ended as it is (`carryOnRunnerCard`).
-    const settledStays =
-      adoptedCard.getStore() === undefined && !!carriedOn && carriedOnUndone();
+    const carriedHow =
+      adoptedCard.getStore() === undefined && carriedOn
+        ? carriedOnHow()
+        : undefined;
     /*
      * A thread id another tenant holds here is refused before anything else is asked: the parent's
      * `run` would supersede that tenant's live turn, append this run to their history, and the
@@ -1053,7 +1061,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               enter,
               idleOnly,
               personChat,
-              settledStays,
+              carriedHow,
               cutSince,
             ).subscribe(subscriber);
           } catch (thrown) {
@@ -1140,8 +1148,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     idleOnly = false,
     /** The turn arrived as a person's own chat request (`asPersonChat`). */
     personChat = false,
-    /** This turn carries another on without what that stopped for: a failed card stays failed (`carryOnRunnerCard`). */
-    settledStays = false,
+    /** This turn carries on one that stopped for its person: how (`carryOnRunnerCard`). */
+    carried: CarriedOn | undefined = undefined,
     /** Whether a cut of the person's 熊宝 account since it was accepted ends it. */
     cutSince: () => Promise<boolean | undefined> = async () => false,
   ): Observable<BaseEvent> {
@@ -1342,25 +1350,50 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const deliverableRef = failed ? undefined : produced();
       // Read now: whether it was only stopped is forgotten once this run is over.
       const end = closed(failed);
+      /*
+       * Whether the turn got anywhere. Not when it only stopped for its person again; nor, with nothing to
+       * show, when they did not do what it had stopped for (`carryOnRunnerCard`) nor what it then asked, or
+       * when it said nothing.
+       */
+      const waiting = endedWaiting(events);
+      const unanswered =
+        !deliverableRef && carried?.undone === true && !personCame(events);
+      const undone =
+        waiting !== undefined ||
+        unanswered ||
+        (!deliverableRef && saidNothing(events, earlier));
+      const atComputer = waiting !== undefined && waitsAtComputer(waiting);
+      const crewRunId = carried?.crewRunId;
+      // What a crew's step that stays parked says of who comes back to it.
+      const note = atComputer
+        ? parkedNote(waiting)
+        : unanswered && !waiting
+          ? NOT_COMING_BACK
+          : undefined;
       void card
         .then(async () => {
           // biome-ignore lint/style/noNonNullAssertion: a board is set before any run is accepted here
           await this.board!.finished({
             tenantId: tenant,
             runRef: cardRef,
-            ...end,
+            // An automation's firing that waits at the computer has failed, as when its turn first stops there.
+            ...(atComputer && carried?.firing ? { failed: true } : end),
             deliverableRef,
-            // A card that failed stays failed when its person did not do what it stopped for
-            // (`carryOnRunnerCard`), and when the turn, carried on, only stopped for them again or had
-            // nothing to say and nothing to show: nothing is done yet.
-            ...(settledStays ||
-            endedWaiting(events) ||
-            (!deliverableRef && saidNothing(events, earlier))
-              ? { keepFailed: true }
-              : {}),
+            // A card that failed stays failed until something is done.
+            ...(undone ? { keepFailed: true } : {}),
+            ...(crewRunId ? { crewStep: { runId: crewRunId, undone } } : {}),
             // A question this run left open parks the card it worked for.
             ...(cardRef !== runId ? { runId } : {}),
           });
+          if (crewRunId && note && !failed)
+            await runAsTenant(tenant, () =>
+              noteOnParkedStep(this.database, {
+                tenantId: tenant,
+                runId: crewRunId,
+                runRef: cardRef,
+                reason: note,
+              }),
+            );
           /*
            * The card this turn opened is nobody's followed card -- unless `accept_task` took it on
            * during the turn, and then it is among the turn's rounds, written there. A plain turn's

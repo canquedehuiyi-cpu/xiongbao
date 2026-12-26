@@ -206,7 +206,7 @@ COMMIT;
 ```sql
 BEGIN;
 SELECT set_config('app.tenant_id', 'platform', true);
-UPDATE work_items SET finished_at = now(), claimed_by = NULL, lease_until = NULL
+UPDATE work_items SET finished_at = now(), claimed_by = NULL, lease_until = NULL, last_error = 'failed'
 WHERE finished_at IS NULL AND payload ? 'accountCut'
   AND kind LIKE 'runner.action/%' AND attempts = 0 AND claimed_by IS NOT NULL
   AND (lease_until IS NULL OR lease_until <= now());

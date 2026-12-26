@@ -280,8 +280,9 @@ export async function readHandoff(
 
 /**
  * Whether the masked box for one value is still open. The computer holds one at a time and clears it
- * when the value is typed in, when the person takes the wheel, and when it expires, and says nothing
- * of which; `late` is a turn that was carried on after the wait it had made, and says so.
+ * when the value is typed in, when the person takes the wheel, and when it expires. It says which only
+ * for the last (`secretExpired`), and a computer from before that not even then; `late` is a turn that was
+ * carried on after the wait it had made, and says so.
  */
 export async function readSecret(
   gateway: WaitGateway,
@@ -291,6 +292,14 @@ export async function readSecret(
 ): Promise<Reading> {
   const state = await gateway.control(seat);
   if (state.secretWanted !== undefined) return { open: true };
+  if (state.secretExpired)
+    return {
+      open: false,
+      result: {
+        ok: false,
+        reason: `The request for ${label} ran out of time and nothing was entered. Nothing has been marked complete.`,
+      },
+    };
   return {
     open: false,
     result: {

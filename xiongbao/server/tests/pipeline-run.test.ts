@@ -14,6 +14,7 @@ import {
   wakerGroups,
   workItems,
 } from "../src/db/schema";
+import { noteOnParkedStep } from "../src/pipeline/parked";
 import type { StepResult } from "../src/pipeline/store";
 import {
   createPipelineStore,
@@ -1145,18 +1146,20 @@ test("a step nobody comes back to says why while it is parked, and no longer onc
       "没有原因",
     ]);
   }
-  // Said later, it reaches only a step still parked.
+  // Said later, it reaches only the step it is about, while the run is still parked there.
   const run = await parked();
-  await runAsTenant(tenant, () =>
-    pipeline.noteParked({ ...run, reason: "熊宝账号断开了。" }),
-  );
+  const say = async (reason: string, at: number) =>
+    runAsTenant(tenant, async () => {
+      const runRef = (await pipeline.inspect(run))?.steps[at]?.runRef as string;
+      await noteOnParkedStep(database, { ...run, runRef, reason });
+    });
+  await say("晚了", 0);
+  await say("熊宝账号断开了。", 1);
   expect((await pipeline.inspect(run))?.steps[1]?.error).toBe(
     "熊宝账号断开了。",
   );
   await pipeline.resume({ ...run, output: "好了" });
-  await runAsTenant(tenant, () =>
-    pipeline.noteParked({ ...run, reason: "晚了" }),
-  );
+  await say("晚了", 1);
   expect(JSON.stringify(await pipeline.inspect(run))).not.toContain("晚了");
 });
 

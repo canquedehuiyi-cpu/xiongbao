@@ -73,10 +73,19 @@ export function suppressedCardRef(): string | undefined {
   return store.getStore()?.cardRef;
 }
 
+/** What a turn that is carried on goes on with, and whose card it hangs on. */
+export type CarriedOn = {
+  /** The person did not do what the turn stopped for: declined, called off, or never came. */
+  undone?: boolean;
+  /** The card is a step's of this crew's run, which closes it with the step. */
+  crewRunId?: string;
+  /** The card is an automation's firing's. */
+  firing?: boolean;
+};
+
 const carriedOnCard = new AsyncLocalStorage<{
   runRef: string;
-  /** The person did not do what the turn stopped for ({@link carriedOnUndone}). */
-  notDone: boolean;
+  how: CarriedOn;
   /** The run that took it: the carried-on turn itself, the first run accepted in the frame. */
   takenBy?: string;
 }>();
@@ -87,10 +96,10 @@ const carriedOnCard = new AsyncLocalStorage<{
  * snapshot's). The carried-on turn has a run id of its own, and without this it filed a second card
  * and was charged a second task for the same piece of work (审计 F04). Like `adoptRunnerCard`: no
  * second card, no second charge. Unlike it, a card that failed stays failed when the person did not do
- * what the turn stopped for (`notDone`: declined, called off, or never came): the turn that only says
- * it did not do the thing does not bring it back to 待查收. When they did it after all, the card comes
- * back once the work is done, and when carrying it on broke the first time. Set by `serverTurnScope`
- * (`routines/run-turn.ts`) for a continuation whose caller owns no card; read at `run()`.
+ * what the turn stopped for (`how.undone`) and the turn only says so: that does not bring it back to
+ * 待查收. When they did it after all, or the turn has something to show, the card comes back, as it does
+ * when carrying it on broke the first time. Set by `serverTurnScope` (`routines/run-turn.ts`) for a
+ * continuation whose caller owns no card; read at `run()`.
  *
  * ONLY THE CARRIED-ON TURN ITSELF. A turn it starts from inside (a subagent, a hop) runs in the same
  * async frame, and is other work with a card of its own: the first run accepted here takes the card,
@@ -99,9 +108,9 @@ const carriedOnCard = new AsyncLocalStorage<{
 export function carryOnRunnerCard<T>(
   runRef: string,
   body: () => T,
-  notDone = false,
+  how: CarriedOn = {},
 ): T {
-  return carriedOnCard.run({ runRef, notDone }, () => personChat.exit(body));
+  return carriedOnCard.run({ runRef, how }, () => personChat.exit(body));
 }
 
 /**
@@ -115,9 +124,9 @@ export function carriedOnCardRef(runId: string): string | undefined {
   return carried.takenBy === runId ? carried.runRef : undefined;
 }
 
-/** Whether the turn carried on here goes on without what it stopped for; read where {@link carriedOnCardRef} is. */
-export const carriedOnUndone = (): boolean =>
-  carriedOnCard.getStore()?.notDone === true;
+/** How the turn carried on here goes on; read where {@link carriedOnCardRef} is. */
+export const carriedOnHow = (): CarriedOn | undefined =>
+  carriedOnCard.getStore()?.how;
 
 /** Run `body` outside any carried-on turn's frame: a turn it starts is its own work. */
 export function apartFromCarriedOnCard<T>(body: () => T): T {

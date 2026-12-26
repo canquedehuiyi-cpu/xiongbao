@@ -35,6 +35,12 @@ export function waitsAtComputer(waiting: Record<string, unknown>): boolean {
   );
 }
 
+/** What a crew's step parked at the computer says of itself: nothing while a wait is on record. */
+export const parkedNote = (
+  waiting: Record<string, unknown>,
+): string | undefined =>
+  waiting.waitId || waiting.signInRequestId ? undefined : NOT_COMING_BACK;
+
 /**
  * What a crew's step does when its turn stopped for its person at the computer; undefined for any other
  * stop. A WakerFlow's step fails, and is retried from there. A crew's run has no retry: its page has
@@ -47,7 +53,6 @@ export function stepAtComputer(
 ): { fails: true } | { fails: false; note?: string } | undefined {
   if (!waitsAtComputer(waiting)) return undefined;
   if (inFlow || waiting.outOfTime) return { fails: true };
-  return waiting.waitId || waiting.signInRequestId
-    ? { fails: false }
-    : { fails: false, note: NOT_COMING_BACK };
+  const note = parkedNote(waiting);
+  return note ? { fails: false, note } : { fails: false };
 }

@@ -111,11 +111,6 @@ export type ResumablePipeline = {
   }): Promise<
     { runId: string; tenantId: string; flowId?: string } | null | undefined
   >;
-  noteParked(input: {
-    tenantId: string;
-    runId: string;
-    reason: string;
-  }): Promise<void>;
   resume(input: {
     tenantId: string;
     runId: string;
@@ -384,18 +379,8 @@ export function createApprovalResumeTick(deps: {
                 "stoppedAt" in said
                   ? stepAtComputer(said.stoppedAt, Boolean(parkedCrew.flowId))
                   : undefined;
-              if (waited && !waited.fails) {
-                const { note } = waited;
-                if (note)
-                  await runAsTenant(crewTenant, () =>
-                    pipeline.noteParked({
-                      tenantId: crewTenant,
-                      runId: parkedCrew.runId,
-                      reason: note,
-                    }),
-                  );
-                return;
-              }
+              // The runner leaves its card open and says beside it whether the Bot comes back to it.
+              if (waited && !waited.fails) return;
               const answer =
                 "stoppedAt" in said ? { error: NOBODY_CAME } : said;
               const resumed = await runAsTenant(crewTenant, () =>

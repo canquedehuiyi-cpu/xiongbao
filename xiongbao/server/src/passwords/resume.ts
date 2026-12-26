@@ -10,7 +10,7 @@ import type { Database } from "../db/client";
 import { intelligenceChannelMappings, routineRuns } from "../db/schema";
 import { responsibilityRuns } from "../db/schema/responsibilities";
 import type { DeliveryScope } from "../delivery/types";
-import { runCalledOff } from "../pipeline/parked";
+import { crewRunOf, noteOnParkedStep, runCalledOff } from "../pipeline/parked";
 import type { TaskProjector } from "../tasks/projector";
 import {
   currentSignIn,
@@ -21,6 +21,7 @@ import {
 import { carriedOn, carryingOn } from "../threads/stopped-runs";
 import {
   AccountCutError,
+  FLOW_WAIT_CUT_REASON,
   QUEUED_CUT_REASON,
   STARTED_TURN_CUT_REASONS,
   signInOfWork,
@@ -210,6 +211,14 @@ export function createWaitResumer(deps: {
         botId: answer.botId,
         text: cut,
         messageId: `${messageId}:cut`,
+      });
+    const crewRunId = crewRunOf(snapshot.initiator);
+    if (cut && crewRunId)
+      await noteOnParkedStep(deps.database, {
+        tenantId: answer.ownerUserId,
+        runId: crewRunId,
+        runRef: snapshot.cardRef ?? snapshot.runId,
+        reason: FLOW_WAIT_CUT_REASON,
       });
     // Cut, or stopped half-way by its person.
     const undone = cut ?? (outcome.stopped ? RUN_ENDED_EARLY : undefined);

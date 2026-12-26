@@ -32,7 +32,6 @@ import {
 } from "../xiongbao-account/sign-in";
 import type { ActionStepRunner } from "./action-step";
 import { decide, routeAfter, stepBudget } from "./decision";
-import { noteOnParkedStep } from "./parked";
 import { reapAbandonedPipelineRuns } from "./reap";
 
 /**
@@ -2362,15 +2361,6 @@ export function createPipelineStore(options: {
             ...(row.flowId ? { flowId: row.flowId } : {}),
           }
         : null;
-    },
-
-    /** Say beside a step that stays parked why nobody comes back to it. In its owner's frame. */
-    async noteParked(input: {
-      tenantId: string;
-      runId: string;
-      reason: string;
-    }): Promise<void> {
-      await noteOnParkedStep(database, input);
     },
 
     /**

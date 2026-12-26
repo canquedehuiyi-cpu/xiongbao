@@ -1373,6 +1373,8 @@ async function parkedCrew(
     agentId: w.bot,
     instruction: id,
     state,
+    // 等本人的就是这一步的那一轮。
+    ...(state === "pending" ? {} : { runRef: `run-${w.id}` }),
   });
   const runId = await runAsTenant(w.id, async () => {
     const [group] = await database
@@ -1420,6 +1422,23 @@ test.each([
   },
   30_000,
 );
+
+test("本人已经点了「我处理完了」，流程停在下一步上，这时断开：不写到下一步上", async () => {
+  const w = await world();
+  const crew = await parkedCrew(w, "xiongbao");
+  const steps = (await crew.row())?.steps.map((step) => ({
+    ...step,
+    state: step.state === "pending" ? "awaiting_action" : "done",
+  })) as (typeof groupTaskRuns.$inferSelect)["steps"];
+  await runAsTenant(w.id, () =>
+    database
+      .update(groupTaskRuns)
+      .set({ cursor: 1, steps })
+      .where(eq(groupTaskRuns.id, crew.runId)),
+  );
+  await w.cut(true);
+  expect((await crew.row())?.steps).toEqual(steps);
+}, 30_000);
 
 test("群组流程停在这里，本人已经中止了：他后来再交还电脑、取消，员工都不接着做，也不再来一次", async () => {
   for (const status of ["completed", "cancelled"]) {

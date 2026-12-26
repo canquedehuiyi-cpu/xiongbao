@@ -26,6 +26,7 @@ import {
   sessions,
   tasks,
   users,
+  verifications,
   workItems,
   xiongbaoAccountLinks,
 } from "../db/schema";
@@ -296,6 +297,40 @@ export function endRunsAtCut(userId: string): void {
     if (run.userId === userId) run.cut = true;
 }
 
+/** 最近一次断开的时刻，每人一行，存在 Better Auth 放临时口令的表里。 */
+const cutAtKey = (userId: string) => `xiongbao-account-cut:${userId}`;
+
+/** 断开那笔事务的最后一句：记下时刻。{@link endingRuns} 只在内存里，账号恢复以后才启动的进程靠它。 */
+export async function noteCutAt(
+  transaction: Pick<Database, "insert">,
+  userId: string,
+): Promise<void> {
+  const id = cutAtKey(userId);
+  const kept = {
+    value: sql`floor(extract(epoch from clock_timestamp()) * 1000)::text`,
+    expiresAt: new Date(Date.now() + ENDING_RUN_KEPT_MS),
+  };
+  await transaction
+    .insert(verifications)
+    .values({ id, identifier: id, ...kept })
+    .onConflictDoUpdate({ target: verifications.id, set: kept });
+}
+
+/** 这个时刻以后断开过没有，后来又恢复了的也算。 */
+async function cutSince(
+  database: Database,
+  userId: string,
+  at: number,
+): Promise<boolean> {
+  const [last] = await runAsTenant(userId, () =>
+    database
+      .select({ at: verifications.value })
+      .from(verifications)
+      .where(eq(verifications.id, cutAtKey(userId))),
+  );
+  return last !== undefined && Number(last.at) >= at;
+}
+
 /** 记着的这一轮断开过没有。断开过一次就一直算，账号很快又恢复了也一样；没记着的不算。 */
 export async function cutSinceNoted(
   userId: string,
@@ -325,20 +360,29 @@ export async function untilCut(
 
 /**
  * 一轮结束时问：它是不是断开时停下的。停下的一轮也照常收尾，交出来的可能只有半句，不能当作答完了。查不到的照旧
- * 算答完。`signed`：凭证上写着它断开就该停。在别的进程里跑的、重启以前跑的，这里没记过，照凭证补记。
+ * 算答完。`signedAt`：凭证上写着它断开就该停，是这个时刻签的。在别的进程里跑的、重启以前跑的，这里没记过，照凭证
+ * 补记。
  */
 export async function endedAtCut(
   userId: string,
   runId: string,
-  signed = false,
+  signedAt?: number,
 ): Promise<boolean> {
   try {
     if (await stoppedInQueue(userId)) return true;
     const { database } = state;
-    if (signed && !endingRuns.has(runId)) noteRunEndsWithAccount(runId, userId);
+    if (signedAt !== undefined && !endingRuns.has(runId))
+      noteRunEndsWithAccount(runId, userId);
     return (
       database !== undefined &&
-      (await cutSinceNoted(userId, runId, () => accountCut(database, userId)))
+      (await cutSinceNoted(
+        userId,
+        runId,
+        async () =>
+          (await accountCut(database, userId)) ||
+          (signedAt !== undefined &&
+            (await cutSince(database, userId, signedAt))),
+      ))
     );
   } catch (error) {
     console.error(

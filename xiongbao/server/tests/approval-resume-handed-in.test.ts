@@ -21,7 +21,7 @@ import {
 } from "../src/approvals/types";
 import { automationFiringInitiator } from "../src/automations/initiator";
 import type { ChannelStore } from "../src/channels/routes";
-import { NOBODY_CAME, NOT_COMING_BACK } from "../src/computer/nobody-came";
+import { NOBODY_CAME } from "../src/computer/nobody-came";
 import type { Database } from "../src/db/client";
 import { intelligenceChannelMappings, routineRuns } from "../src/db/schema";
 import type { ResponsibilityStore } from "../src/responsibilities/types";
@@ -297,9 +297,6 @@ function resumeLoop(
         tenantId: OWNER,
         ...(options.flow ? { flowId: "flow-1" } : {}),
       }),
-      noteParked: async (input) => {
-        crew.push(input);
-      },
       resume: async (input) => {
         crew.push(input);
         return { status: "running" };
@@ -456,7 +453,7 @@ test.each([
   },
 );
 
-test("批准以后接着做，停在网页的验证上：没有记下以后要接着做，群组流程的这一步停着，写明员工不会自己回来做", async () => {
+test("批准以后接着做，停在网页的验证上：群组流程的这一步也停着，不往下做", async () => {
   const loop = resumeLoop(async (turn) => {
     turn.onStarted?.();
     throw new HeadlessToolSuspension("这一页要验证", {
@@ -464,9 +461,8 @@ test("批准以后接着做，停在网页的验证上：没有记下以后要�
     });
   });
   await loop.tick();
-  expect(loop.crew).toEqual([
-    { tenantId: OWNER, runId: "crew-run", reason: NOT_COMING_BACK },
-  ]);
+  expect(loop.crew).toEqual([]);
+  expect(loop.calls).toEqual({ finish: 1, release: 0 });
 });
 
 test("团队的后续步骤在这次决定收尾之后才接着做，做多久都不占着它的队列项", async () => {

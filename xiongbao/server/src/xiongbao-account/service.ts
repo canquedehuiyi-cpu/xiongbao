@@ -43,7 +43,7 @@ import {
 import { voidCodes } from "./codes";
 import { accountEmail, asAccountProvisioner, isAccountEmail } from "./identity";
 import { actAs } from "./link";
-import { endRunsAtCut, hasLiveWork } from "./sign-in";
+import { endRunsAtCut, hasLiveWork, noteCutAt } from "./sign-in";
 
 /**
  * 熊宝账号和本站用户的对应：第一次来就建好用户和工作区，之后按账号 id 认人。
@@ -209,6 +209,7 @@ export function createAccountService(deps: {
           await endWikiAtCut(transaction, userId);
           const after = await deps.takeBackUndone?.(transaction, userId);
           await actAs(transaction, "platform");
+          await noteCutAt(transaction, userId);
           return after ?? (() => {});
         }),
       ),
