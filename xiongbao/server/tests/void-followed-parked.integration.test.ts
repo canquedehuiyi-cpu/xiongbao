@@ -352,6 +352,7 @@ async function carriedOn(
       createPersonResponseTick({
         approvalQueue: queue,
         personResponseOwner: `parked-${id}`,
+        database,
         authoriseQuestion: async () => {},
         approvalContinuationRunner: runTurn,
         responsibilityStore: {} as never,
