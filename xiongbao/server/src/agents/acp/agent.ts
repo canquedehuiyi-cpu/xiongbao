@@ -22,7 +22,10 @@ import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
 import { saidItsLast, stoppedOnItsOwn } from "../../threads/stopped-runs";
-import { clearPersonChat } from "../../threads/unattended-card";
+import {
+  clearPersonChat,
+  onlyOnIdleThread,
+} from "../../threads/unattended-card";
 import { runErrorCode } from "../../wire-codes";
 import { isBotPaused } from "../lifecycle";
 import type { AcpModelAccess } from "../model-proxy/access";
@@ -1562,9 +1565,9 @@ export function createAcpTurnStarter(options: {
             forwardedProps: {},
           },
         });
-      (runRef
-        ? adoptRunnerCard(runRef, start)
-        : clearPersonChat(start)
+      // Refused, not started over a turn that came in since the question above: it is tried again.
+      onlyOnIdleThread(() =>
+        runRef ? adoptRunnerCard(runRef, start) : clearPersonChat(start),
       ).subscribe({
         next: (event) => {
           const { delta, message, name } = event as {

@@ -772,6 +772,18 @@ describe("group conversations in PostgreSQL", () => {
         "waiting",
       ]);
 
+      // The Bot's conversation is in use: the row waits on, and the answer is carried on at the next try.
+      await expect(
+        conversations.continueWaiting(`${prefix}-approval`, async () => {
+          throw Object.assign(new Error("in use"), { name: "ThreadBusyError" });
+        }),
+      ).rejects.toMatchObject({ name: "ThreadBusyError" });
+      ({ messages } = await conversations.list(owner.id, channel.id));
+      expect(messages.at(-1)).toMatchObject({
+        agentId: grace,
+        status: "waiting",
+      });
+
       await conversations.continueWaiting(`${prefix}-approval`, async () => ({
         replyText: "Approved and done.",
       }));

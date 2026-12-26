@@ -621,6 +621,21 @@ Compose 把 `.env.delivery` 中的 `XIONGBAO_IMAGE` 改为同样的 digest 引�
 接了熊宝账号的部署，从有任务来源（迁移 0015）的版本退回没有的版本，之后**再升级之前**要先清空任务来源，
 语句和核对办法见 [phone-tasks.md](phone-tasks.md) 里 `clear-origins` 那一段。不做的话，退回期间用熊宝账号改过的任务还会算成邮箱安排的。
 
+从同一段对话里的任务一件接一件做的版本退回 v0.2.28 或更早的版本，旧版不认识两种正在等对话的活：到点的例行任务，和处理完登录、要接着做的一轮。
+停服务之前查一次，等到 0 再停（在内嵌库里怎么执行 SQL，见 6.2）：
+
+```sql
+BEGIN;
+SELECT set_config('app.tenant_id', 'platform', true);
+SELECT count(*) FROM work_items
+WHERE finished_at IS NULL AND kind IN ('routine.turn', 'sign-in.turn')
+  AND (lease_until > now() OR attempts < CASE kind WHEN 'routine.turn' THEN 1 ELSE 2 END);
+COMMIT;
+```
+
+不等就停的话，前一种这一次记成没做；后一种停在那里，旧版不做也不提示，要告诉本人重新交代。一天以内再升级回来会接着做，
+隔了一天多的不补做，在对话里写明。长期目标除外：隔多久都把登录的结果交回给目标，由目标自己接着做，不想要就先停掉目标。
+
 从 v0.2.25 到 v0.2.28 退回 v0.2.24：v0.2.24 能照常启动，但不认识长期职责的「试运行」，还在试运行的职责会真的去发消息、改东西。
 退回之前先把它们暂停，或者恢复备份。
 

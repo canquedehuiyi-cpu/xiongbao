@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { isThreadBusy } from "@xiongbao/toolkit/lease";
@@ -11,6 +12,11 @@ import {
   type TaskProjector,
 } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import {
+  type ConversationHold,
+  type HoldConversation,
+  NEVER_FREE_REASON,
+} from "../threads/one-at-a-time";
 import { isRunErrorCode } from "../wire-codes";
 import type { WorkQueue } from "../work/queue";
 import {
@@ -26,6 +32,8 @@ export type RunResponsibilityTurn = (
     signal: AbortSignal;
     /** See `TurnRunner`'s `cardOwnedByCaller` — the engine files the run's card itself. */
     cardOwnedByCaller?: boolean;
+    /** The run id its turn is to have: the conversation is held for that turn and no other. */
+    turnRunId: string;
   },
 ) => Promise<{
   replyText: string;
@@ -53,15 +61,21 @@ export type ResponsibilityDispatchReport = {
  * FOUND LIVE: "Create a goal … then run it now" in one message started the goal's run while the Bot
  * was still answering in that conversation. Intelligence refused the run's lock with 409
  * `THREAD_LOCK_FAILED`, marked retryable, and the run was recorded as failed with the platform's
- * response body as its reason. The defaults wait about nine minutes in all: far longer than a
- * Bot's answer, and short enough that a goal stuck behind something else says so the same day.
+ * response body as its reason. The defaults wait about two hours in all, as everything else that waits
+ * for a conversation does (`WAIT_AT_MOST_MS`, threads/one-at-a-time.ts): several of the longest turns.
  */
 export type BusyRetry = { firstMs: number; maxMs: number; tries: number };
 export const BUSY_RETRY: BusyRetry = {
   firstMs: 5_000,
   maxMs: 60_000,
-  tries: 12,
+  tries: 123,
 };
+
+/**
+ * What a waiting item counts its tries under, by why it waits. Any of them: its card may be open. One that
+ * only waited for its conversation has none, unless a person wrote just as its turn began.
+ */
+const WAITED = ["busyRetries", "offlineRetries", "failedRetries"];
 
 /**
  * How a run that failed for a reason that passes is tried again: after `firstMs`, doubling, never
@@ -131,6 +145,12 @@ export function createResponsibilityEngine(options: {
     Partial<Pick<ResponsibilityStore, "pauseAfterFailures" | "cutReason">>;
   queue: Pick<WorkQueue, "claim" | "renew" | "finish" | "release">;
   runTurn: RunResponsibilityTurn;
+  /**
+   * Take the conversation the run works in (`threads/one-at-a-time.ts`), before its card is opened and
+   * charged. Refused, the run waits (`BUSY_RETRY`) and has cost nothing. Absent, only the turn can say
+   * that its conversation is in use.
+   */
+  hold?: HoldConversation;
   /**
    * The task board (ticket 020, spec C2): an event that woke a coworker is work somebody should see
    * started, not a row in a table nobody opens.
@@ -208,20 +228,49 @@ export function createResponsibilityEngine(options: {
           }))
         )
           throw new Error("Responsibility work lease expired before dispatch.");
+        /*
+         * Put back to wait before, perhaps with the card of an earlier try open: in the month's count
+         * already then, and nobody else's to close when the run is called off meanwhile. Closing one that
+         * is not there does nothing, and a new one asks for the month's count itself.
+         */
+        let mayHaveCard = WAITED.some((key) => item.payload[key] !== undefined);
+        const closeEarlier = async () => {
+          if (!mayHaveCard || !board) return;
+          await board
+            .finished({
+              tenantId: item.tenantId,
+              runRef: runId,
+              failed: true,
+              onlyUnsettled: true,
+            })
+            .catch((error) =>
+              console.error(
+                JSON.stringify({
+                  type: "responsibility-board-close-failed",
+                  runId,
+                  reason: errorText(error),
+                }),
+              ),
+            );
+        };
         const context = await store.beginRun(runId, {
           recovered: item.attempts > 1,
         });
         if (!context) {
+          await closeEarlier();
           await finish(item.key);
           report.skipped.push(runId);
           continue;
         }
+        // Carried on after a person's answer: its first half opened one.
+        if (context.continuation) mayHaveCard = true;
         // A paused Bot's run is skipped, not failed. See agents/lifecycle.ts.
         if (await isBotPaused(context.ownerUserId, context.agentId)) {
           await store.settleRun(runId, {
             status: "skipped",
             error: BOT_PAUSED_REASON,
           });
+          await closeEarlier();
           await finish(item.key);
           report.skipped.push(runId);
           continue;
@@ -237,6 +286,7 @@ export function createResponsibilityEngine(options: {
             status: "skipped",
             error: "access to this workspace has been revoked",
           });
+          await closeEarlier();
           await finish(item.key);
           report.skipped.push(runId);
           continue;
@@ -250,14 +300,7 @@ export function createResponsibilityEngine(options: {
               WORK_CUT_REASON,
           });
           // Carried on after an answer: its card has been open since the turn that asked.
-          if (context.continuation)
-            await board
-              ?.finished({
-                tenantId: context.ownerUserId,
-                runRef: runId,
-                stopped: true,
-              })
-              .catch((error) => console.error("task projection failed", error));
+          await closeEarlier();
           await finish(item.key);
           report.skipped.push(runId);
           continue;
@@ -268,7 +311,8 @@ export function createResponsibilityEngine(options: {
          * not a broken integration; the lease is handed back like every other skip here.
          */
         try {
-          await quota?.assertCapacity(context.ownerUserId, "tasksPerMonth");
+          if (!mayHaveCard)
+            await quota?.assertCapacity(context.ownerUserId, "tasksPerMonth");
         } catch (error) {
           if (!(error instanceof QuotaExceeded)) throw error;
           await store.settleRun(runId, {
@@ -280,13 +324,16 @@ export function createResponsibilityEngine(options: {
           continue;
         }
 
-        /*
+        /** This try has written the run's card, or found it written. */
+        let carded = false;
+        /**
          * One card per firing, keyed by the run id this board call returns nothing for on purpose:
          * `finished` below finds it by the same ref. A board that cannot be written is logged and the
-         * job goes ahead, because the person subscribed to the outcome, not to the card.
+         * job goes ahead, because the person subscribed to the outcome, not to the card -- unless the
+         * card is what the month is counted by: then the run is settled here, and false is no turn.
          */
-        let carded = false;
-        if (board) {
+        const openCard = async (): Promise<boolean> => {
+          if (!board) return true;
           try {
             await board.opened({
               tenantId: context.ownerUserId,
@@ -308,10 +355,10 @@ export function createResponsibilityEngine(options: {
                 status: error instanceof QuotaExceeded ? "skipped" : "failed",
                 error: errorText(error),
               });
-              await finish(item.key);
               if (error instanceof QuotaExceeded) report.skipped.push(runId);
               else report.failed.push({ runId, error: errorText(error) });
-              continue;
+              await closeCard(true);
+              return false;
             }
             console.error(
               JSON.stringify({
@@ -321,9 +368,10 @@ export function createResponsibilityEngine(options: {
               }),
             );
           }
-        }
+          return true;
+        };
         const closeCard = async (failed: boolean, deliverableRef?: unknown) => {
-          if (!carded || !board) return;
+          if (!board || !(carded || mayHaveCard)) return;
           try {
             await board.finished({
               tenantId: context.ownerUserId,
@@ -346,7 +394,8 @@ export function createResponsibilityEngine(options: {
          * count includes it: a goal failing `FAILURE_LIMIT` times in a row is paused, and says so
          * once, in its channel. Nothing in the rule may keep the card from closing. A run that never
          * started (its conversation stayed busy) spent nothing, so it is not what the rule is for:
-         * it neither asks nor is counted (`pauseAfterFailures`).
+         * it neither asks nor is counted (`pauseAfterFailures`). As a rule it has no card to show for it
+         * either, so the channel is told.
          */
         const failed = async (reason: string, { ran }: { ran: boolean }) => {
           await store.settleRun(runId, { status: "failed", error: reason });
@@ -372,13 +421,16 @@ export function createResponsibilityEngine(options: {
               );
             }
           await closeCard(true);
-          if (paused && onReply)
+          const notice = ran
+            ? paused && PAUSED_AFTER_FAILURES
+            : NEVER_FREE_REASON;
+          if (notice && onReply)
             await runAsTenant(context.tenantId, () =>
-              onReply(context, PAUSED_AFTER_FAILURES),
+              onReply(context, notice),
             ).catch((error) =>
               console.error(
                 JSON.stringify({
-                  type: "responsibility-fatigue-notice-failed",
+                  type: "responsibility-notice-failed",
                   runId,
                   reason: errorText(error),
                 }),
@@ -388,6 +440,10 @@ export function createResponsibilityEngine(options: {
         const controller = new AbortController();
         /** Put back on the queue to wait for its conversation, so not finished here. */
         let released = false;
+        /** The conversation, once it is this run's. */
+        let conversation: ConversationHold | undefined;
+        /** How often it was found in use so far. */
+        const waits = Number(item.payload.busyRetries) || 0;
         let stopped = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         let renewing: Promise<void> | undefined;
@@ -418,6 +474,18 @@ export function createResponsibilityEngine(options: {
         };
         scheduleRenewal();
         try {
+          // The turn's run id, minted here because the conversation is held for that turn and no other.
+          const turnRunId = randomUUID();
+          conversation = await runAsTenant(context.tenantId, async () =>
+            options.hold?.({
+              threadId: context.threadId,
+              runId: turnRunId,
+              agentId: context.agentId,
+            }),
+          );
+          if (lostLease) throw lostLease;
+          // Not before: a run that only waits is charged nothing, and has nothing to give back.
+          if (!(await openCard())) continue;
           /*
            * THE SUBSCRIBER'S TENANT FOR THE TURN ITSELF. The claim, the lease and this run's own row
            * are the platform's business and stay the platform's; what the turn writes is not. A
@@ -430,6 +498,7 @@ export function createResponsibilityEngine(options: {
             runTurn({
               ...context,
               signal: controller.signal,
+              turnRunId,
               // The card opened for this firing above is the run's record; when that write failed the
               // runner's own card is the only mark this run leaves.
               cardOwnedByCaller: carded,
@@ -478,36 +547,36 @@ export function createResponsibilityEngine(options: {
              * would create a card only a signature nobody made can move.
              */
             await closeCard(false);
-          } else if (isThreadBusy(error) && !lostLease) {
+          } else if (
+            !lostLease &&
+            (isThreadBusy(error) || (options.hold && !conversation))
+          ) {
             /*
-             * ANOTHER RUN HAS THE CONVERSATION, SO NOTHING RAN. The lock is taken before anything
-             * is streamed, and the platform said to try again: the run goes back to queued and the
-             * item back on the queue, uncounted, to be tried after a wait that doubles. Only once
-             * the waits are spent is it a failure, in words a person reads.
+             * ANOTHER RUN HAS THE CONVERSATION, SO NOTHING RAN. It is asked for before anything is
+             * streamed: the run goes back to queued and the item back on the queue, uncounted, to be
+             * tried after a wait that doubles. Only once the waits are spent is it a failure, in words
+             * a person reads. The same when it could not be asked for: a dropped connection.
              */
-            const waited = Number(
-              (item.payload as { busyRetries?: unknown }).busyRetries ?? 0,
-            );
-            const tries = Number.isFinite(waited) ? waited : 0;
-            if (tries >= busyRetry.tries) {
+            if (waits >= busyRetry.tries) {
               await failed(
                 `${NEVER_STARTED} for about ${waitedFor(busyRetry)}, so the run never started and nothing was done. Run the goal again when the conversation is free.`,
                 { ran: false },
               );
             } else if (!(await store.requeueRun(runId))) {
               report.skipped.push(runId);
+              await closeCard(true);
             } else {
               released = await queue.release({
                 kind: RESPONSIBILITY_RUN_KIND,
                 key: item.key,
                 owner: input.owner,
                 delayMs: Math.min(
-                  busyRetry.firstMs * 2 ** tries,
+                  busyRetry.firstMs * 2 ** waits,
                   busyRetry.maxMs,
                 ),
                 reason: errorText(error),
                 uncounted: true,
-                payload: { busyRetries: tries + 1 },
+                payload: { busyRetries: waits + 1 },
               });
               if (!released)
                 throw new Error(
@@ -604,6 +673,7 @@ export function createResponsibilityEngine(options: {
           stopped = true;
           if (timer) clearTimeout(timer);
           await renewing;
+          await conversation?.release();
           if (!released) await finish(item.key);
         }
       }
