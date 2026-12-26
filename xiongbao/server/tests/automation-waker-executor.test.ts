@@ -1366,9 +1366,11 @@ describe("the automation's conversation is in use", () => {
       ["maxRuns", "own", "cut and back", undefined],
       ["not paused", "xiongbao", "cut", QUEUED_CUT_REASON],
       ["not paused", "xiongbao", "cut and back", QUEUED_CUT_REASON],
-      ["", "xiongbao", "cut", WORK_CUT_REASON],
+      ["paused", "xiongbao", "cut", WORK_CUT_REASON],
       // 断开发生在另一个服务进程里，这里没有记号，只查得到账号断开了。
-      ["", "xiongbao", "cut elsewhere", WORK_CUT_REASON],
+      ["paused", "xiongbao", "cut elsewhere", WORK_CUT_REASON],
+      // 本人自己先停的，不用复核就能打开。
+      ["", "xiongbao", "cut and back", AUTOMATION_SKIPPED_SWITCHED_OFF],
       ["", "xiongbao", undefined, AUTOMATION_SKIPPED_SWITCHED_OFF],
     ] as const) {
       turns = [];
@@ -1396,6 +1398,7 @@ describe("the automation's conversation is in use", () => {
           .set({
             enabled: ended === "not paused",
             ...(ended === "maxRuns" ? { maxRuns: 2 } : {}),
+            ...(ended === "paused" ? { accountPausedAt: new Date() } : {}),
           })
           .where(eq(automations.id, automation.id)),
       );

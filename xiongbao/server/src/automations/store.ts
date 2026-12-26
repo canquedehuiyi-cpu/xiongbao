@@ -397,6 +397,7 @@ function toAutomation(row: AutomationRow): Automation {
     runCount: row.runCount,
     createdAt: row.createdAt,
     signedInWith: row.signedInWith,
+    accountPausedAt: row.accountPausedAt,
   };
 }
 

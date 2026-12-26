@@ -531,6 +531,65 @@ async function disconnect(userId: string) {
   await pauseAccountWork({ database, abortRun: async () => undefined }, userId);
 }
 
+/** 本人在网页上点「再催」，正准备员工时熊宝账号断开：登录会话跟着没了，这时去查已经认不出他。`starts`：这一轮在叫停之前还是之后开工。 */
+async function nudgedAtCut(via: SignedInWith, starts: "之前" | "之后") {
+  const who = await person();
+  let signedIn = true;
+  const { runner, agent, turn } = turnsOf(who, async () => {
+    await disconnect(who.id);
+    signedIn = via === "own";
+    if (starts === "之后") await runner.stopTenant(who.id, { keepOwn: true });
+  });
+  const taskId = await runAsTenant(who.id, async () => {
+    const [card] = await database
+      .insert(tasks)
+      .values({
+        title: "整理报价",
+        source: "chat",
+        status: "running",
+        tracked: true,
+        threadRef: randomUUID(),
+        executorAgentId: who.agentId,
+        acceptedAt: new Date(),
+        runRef: randomUUID(),
+      })
+      .returning({ id: tasks.id });
+    if (!card) throw new Error("没有看板卡");
+    return card.id;
+  });
+  const rounds = createNudgeRuns({
+    database,
+    runTurn: turn,
+    runner: runner as never,
+  } as unknown as Parameters<typeof createNudgeRuns>[0]);
+  const nudged = await withSignInFrame(
+    async () => (signedIn ? { userId: who.id, via } : NOBODY),
+    () =>
+      rounds.nudgeNow(who.id, taskId, {
+        actor: `user:${who.id}`,
+        now: new Date(),
+        timeZone: "UTC",
+      }),
+  );
+  if (starts === "之前") await runner.stopTenant(who.id, { keepOwn: true });
+  agent.finish();
+  return { nudged: nudged.ok, ran: agent.ran };
+}
+
+test.each(["之前", "之后"] as const)(
+  "点了「再催」，准备员工时熊宝断开，这一轮在叫停%s才开工：不做；用原来的登录点的照做",
+  async (starts) => {
+    expect(await nudgedAtCut("xiongbao", starts)).toEqual({
+      nudged: false,
+      ran: false,
+    });
+    expect(await nudgedAtCut("own", starts)).toEqual({
+      nudged: true,
+      ran: true,
+    });
+  },
+);
+
 test("原来的登录安排的活，有一次没查到断没断开：还是原来的登录安排的，断开以后照做", async () => {
   const who = await person();
   let failing = 1;

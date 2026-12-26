@@ -2,6 +2,7 @@ import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { tasks } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
+import { currentSignIn } from "../tenant/sign-in-frame";
 import {
   type CardTurns,
   type CardTurnsDeps,
@@ -189,6 +190,8 @@ export function createNudgeRuns(deps: NudgeRunsDeps): NudgeRuns {
     startNudgeRun,
 
     async nudgeNow(tenantId, taskId, input) {
+      // As it is pressed (`startThreadTurn`).
+      await currentSignIn(tenantId);
       /*
        * Claimed first, as the checker claims (`last_nudged_at`, under the row's lock): a nudge from
        * either in the last minute holds the card, so the person's 再催 and the checker's nudge cannot
@@ -282,6 +285,7 @@ export function createNudgeRuns(deps: NudgeRunsDeps): NudgeRuns {
     },
 
     async reassignTask(tenantId, taskId, agentId, actor) {
+      await currentSignIn(tenantId);
       /*
        * What the card itself refuses is asked first, before the new coworker's conversation is looked
        * up -- which opens one when there is none. `reassign` asks again under the row's lock.

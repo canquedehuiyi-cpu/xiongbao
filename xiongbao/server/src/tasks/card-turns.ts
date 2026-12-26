@@ -13,6 +13,7 @@ import { groupBotThreads } from "../db/schema";
 import type { NoticeRunner } from "../devices/queued-results";
 import type { TurnRunner } from "../routines/run-turn";
 import { runAsTenant } from "../tenant/context";
+import { currentSignIn } from "../tenant/sign-in-frame";
 import { markModelFree } from "../threads/model-free";
 import { emitRunEvent } from "../threads/run-side-events";
 import {
@@ -234,6 +235,8 @@ export async function startThreadTurn(
   text: string,
   origin: ThreadTurnOrigin,
 ): Promise<string> {
+  // Read while its session is still there: a cut that comes before the turn starts takes the session along.
+  await currentSignIn(tenantId);
   // A turn already in flight on the thread would be superseded by this one: refused, not replaced.
   const busy = await runAsTenant(tenantId, async () => {
     await deps.runner.hydrate();

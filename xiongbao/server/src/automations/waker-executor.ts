@@ -71,7 +71,7 @@ export const AUTOMATION_SKIPPED_ACCESS_REVOKED =
 export const AUTOMATION_SKIPPED_BOT_PAUSED =
   "这位员工已暂停，本次自动任务没有执行。";
 export const AUTOMATION_SKIPPED_SWITCHED_OFF =
-  "等待对话空出来的时候，这个自动任务被停用了，本次没有执行。";
+  "等待对话空出来的时候，这个自动任务已经停用或者到期了，本次没有执行。";
 export const AUTOMATION_FLOW_UNAVAILABLE =
   "WakerFlow 自动执行尚未开放，本次自动任务没有执行。";
 export const AUTOMATION_FLOW_GONE =
@@ -284,16 +284,18 @@ export function createWakerAutomationExecutor(
       const cut =
         (await deps.signInOf?.(ownerUserId, automation))?.cut ||
         (await cutSinceNoted(ownerUserId, firing.id, async () => false));
-      if (cut || (!now?.enabled && !spent)) {
+      const off = !now?.enabled && !spent;
+      if (cut || off) {
         await store.finishFiring(
           firing.id,
           "skipped",
-          // Not every one the cut ends is paused by it: one is used up, or its person has no other sign-in.
-          !cut
-            ? AUTOMATION_SKIPPED_SWITCHED_OFF
-            : now?.enabled || spent
-              ? QUEUED_CUT_REASON
-              : WORK_CUT_REASON,
+          // Not every one the cut ends is paused by it: one is used up, its person has no other sign-in, or
+          // had paused it before.
+          !off
+            ? QUEUED_CUT_REASON
+            : now?.accountPausedAt
+              ? WORK_CUT_REASON
+              : AUTOMATION_SKIPPED_SWITCHED_OFF,
         );
         return;
       }
