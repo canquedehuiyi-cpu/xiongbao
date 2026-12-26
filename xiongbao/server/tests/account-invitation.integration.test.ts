@@ -189,7 +189,7 @@ const store = createPhoneTaskStore({
   },
 });
 let turns = 0;
-const runner = createPhoneTaskRunner({
+const runnerDeps: Parameters<typeof createPhoneTaskRunner>[0] = {
   store,
   queue: createWorkQueue(database),
   owner: `test-${suite}`,
@@ -201,7 +201,8 @@ const runner = createPhoneTaskRunner({
   isRevoked: (id) => isAccessRevoked(database, id),
   config: { enabled: true, timeoutMs: 5_000, webCalls: 2 },
   beatMs: 20,
-});
+};
+const runner = createPhoneTaskRunner(runnerDeps);
 const VERSION = `v-${suite}`;
 const consent = createLegalConsent(database, {
   version: VERSION,
@@ -1023,6 +1024,8 @@ test("排着队时协议换了版本：任务不开工、不花钱，写明还�
       message: expect.stringContaining("次数已经退回"),
     },
   });
+  const { today, month } = await call("getQuota");
+  expect([today.used, month.used]).toEqual([0, 0]);
   expect(turns).toBe(0);
 });
 
@@ -1244,34 +1247,61 @@ test("既碰上协议改版、又碰上整个账号停用：不管谁先收，�
   }
 });
 
-test("换协议停机太久、没人管了的：没开工的退回，开过工的照算；已经同意的仍是服务中断", async () => {
+/** 换了协议以后，一次巡查把三件没动静的收掉：还没同意的人没开工和开过工的各一件，已经同意的人没开工的一件。 */
+const sweptAfterNewTerms = async (
+  sweeper: typeof runner,
+  quietForMs: number,
+) => {
   const [due, agreed] = [await phonePerson(), await phonePerson()];
   await agreed.call("acceptTerms", tapped());
   const fresh = await unstarted(due.userId);
   const cut = await unstarted(due.userId);
   await store.start(due.userId, cut.id);
   const other = await unstarted(agreed.userId);
-  for (const [userId, id] of [
+  const all = [
     [due.userId, fresh.id],
     [due.userId, cut.id],
     [agreed.userId, other.id],
-  ] as const)
+  ] as const;
+  for (const [userId, id] of all)
     await runAsTenant(userId, () =>
       database
         .update(phoneTasks)
-        .set({ updatedAt: new Date(Date.now() - 16 * 60_000) })
+        .set({ updatedAt: new Date(Date.now() - quietForMs) })
         .where(eq(phoneTasks.id, id)),
     );
   configureConsentGate(consent);
-  await runner.sweep();
-  await runner.idle();
-  const codeOf = async (userId: string, id: string) =>
-    (await store.get(userId, id))?.errorCode;
-  expect(await codeOf(due.userId, fresh.id)).toBe("consent_required");
-  expect(await codeOf(due.userId, cut.id)).toBe("consent_required");
-  expect(await codeOf(agreed.userId, other.id)).toBe("interrupted");
-  expect(await used(due.userId)).toEqual({ today: 1, month: 1 });
-  expect(await used(agreed.userId)).toEqual({ today: 1, month: 1 });
+  turns = 0;
+  await sweeper.sweep();
+  await sweeper.idle();
+  expect(turns).toBe(0);
+  return {
+    codes: await Promise.all(
+      all.map(async ([userId, id]) => (await store.get(userId, id))?.errorCode),
+    ),
+    due: await used(due.userId),
+    agreed: await used(agreed.userId),
+  };
+};
+
+test("换协议停机太久、没人管了的：没开工的退回，开过工的照算；已经同意的仍是服务中断", async () => {
+  expect(await sweptAfterNewTerms(runner, 16 * 60_000)).toEqual({
+    codes: ["consent_required", "consent_required", "interrupted"],
+    due: { today: 1, month: 1 },
+    agreed: { today: 1, month: 1 },
+  });
+});
+
+test("换协议时总开关关着：没开工的照样退回，开过工的照算；已经同意的仍是总开关关了", async () => {
+  const off = createPhoneTaskRunner({
+    ...runnerDeps,
+    config: { ...runnerDeps.config, enabled: false },
+  });
+  expect(await sweptAfterNewTerms(off, 2 * 60_000)).toEqual({
+    codes: ["consent_required", "consent_required", "paused"],
+    due: { today: 1, month: 1 },
+    agreed: { today: 1, month: 1 },
+  });
 });
 
 test("派成了、手机没收到回答，协议又换了版本：同一个 requestId 重试照答原来那件，不开工；同意以后才开工", async () => {
