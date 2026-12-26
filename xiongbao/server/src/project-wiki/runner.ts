@@ -513,6 +513,14 @@ export function createProjectWikiRunner(
     /** Set once the round's turn has ended; a wiki tool call that comes later is refused. */
     let closed = false;
     const open = () => !closed && !controller.signal.aborted;
+    /** 熊宝账号断开收走了这个任务，或它并进了别的：这一轮不开工，开着的不再写页。 */
+    const over = async () => {
+      const job = await deps.jobs.get(personId, found.id);
+      if (job?.status === "running") return false;
+      folded = true;
+      controller.abort();
+      return true;
+    };
 
     const initiator = projectWikiInitiator(found.id);
     const raw = await deps.readTools(personId, found.agentId, initiator);
@@ -587,7 +595,7 @@ export function createProjectWikiRunner(
         await save(plan.pages);
       },
       writePage: async (input) =>
-        open()
+        open() && !(await over())
           ? deps.wiki.writePage(personId, {
               ...input,
               notebookId: found.notebookId,
@@ -657,6 +665,8 @@ export function createProjectWikiRunner(
                 ignored = gitignoreMatcher(
                   await gitignoreText(raw, found.id, controller.signal),
                 );
+                // 备料要几秒，断开可能正好落在这中间：那时还没有这一轮，没有什么可停的。
+                if (await over()) return;
                 return deps.runTurn({
                   ownerUserId: personId,
                   tenantId: personId,

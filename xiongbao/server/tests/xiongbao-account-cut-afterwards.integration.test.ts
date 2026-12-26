@@ -6,14 +6,17 @@
  */
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   AbstractAgent,
   type BaseEvent,
   EventType,
   type RunAgentInput,
 } from "@ag-ui/client";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { type Observable, of } from "rxjs";
+import { ATTEMPTS } from "../src/approvals/lines";
 import { createPersonResponseTick } from "../src/approvals/person-response-sweep";
 import { reopenStoppedAnswer } from "../src/approvals/reopen";
 import { createAutomationStore } from "../src/automations/store";
@@ -22,24 +25,33 @@ import {
   offerDueAutomations,
 } from "../src/automations/sweep";
 import { configureTurnArtifacts } from "../src/computer/turn-artifacts";
+import { createDatabase } from "../src/db/client";
 import {
   automationFirings,
   automations,
   automationTriggers,
+  computerWaits,
   heartbeatRuns,
   responsibilities,
+  responsibilityEvents,
+  responsibilityRuns,
   routineRuns,
   routines,
   workItems,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createHeartbeatRunner } from "../src/heartbeat/runner";
 import { HEARTBEAT_KIND, heartbeatKey } from "../src/heartbeat/schedule";
 import { createHeartbeatStore } from "../src/heartbeat/store";
 import { createResponsibilityEngine } from "../src/responsibilities/engine";
+import { PHONE_TASK_KIND } from "../src/phone-tasks/runner";
+import { PHONE_TASK_RUNS } from "../src/phone-tasks/store";
 import { createTurnRunner } from "../src/routines/run-turn";
+import { PROACTIVE_TASK_KIND, TASK_RUNS } from "../src/tasks/state";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import { DEFAULT_MAX_ATTEMPTS } from "../src/work/queue";
 import {
   ACTION_CUT_REASONS,
   createSignInOfWork,
@@ -56,9 +68,16 @@ import {
   setUp,
   tearDown,
 } from "./support/account-cut-world";
+import { testDatabaseUrl } from "./support/database";
+import { untilBlockedBy } from "./support/locks";
 
+/** 另一个服务进程的连接：真的两笔事务同时开着。 */
+const elsewhere = createDatabase(testDatabaseUrl(), { max: 1 });
 beforeAll(() => setUp());
-afterAll(tearDown);
+afterAll(async () => {
+  await elsewhere.$client.end({ timeout: 5 });
+  await tearDown();
+});
 
 const signInOf = createSignInOfWork({ database, abortRun: async () => {} });
 
@@ -523,3 +542,167 @@ test("只有熊宝账号的人，账号停用时心跳到了点：这一次不�
   );
   expect(runs).toEqual([{ outcome: "quiet" }]);
 }, 30_000);
+
+/** 熊宝安排的长期目标，这一次停在电脑前等他；别处的一笔事务正占着这个目标，断开等着它。 */
+async function cutBehindGoal(
+  whileHeld: (
+    other: Parameters<Parameters<typeof elsewhere.transaction>[0]>[0],
+    runId: string,
+    w: Awaited<ReturnType<typeof person>>,
+  ) => Promise<unknown>,
+) {
+  const w = await person({ bound: true });
+  const [runId, waitId] = [randomUUID(), randomUUID()];
+  await runAsTenant(w.id, async () => {
+    await database.insert(responsibilities).values({
+      id: runId,
+      ownerUserId: w.id,
+      agentId: w.bot,
+      channelId: w.channel,
+      threadId: w.thread,
+      title: "报价",
+      instruction: "发报价",
+      successCriteria: "发了",
+      signedInWith: "xiongbao",
+    });
+    await database.insert(responsibilityEvents).values({
+      id: runId,
+      ownerUserId: w.id,
+      source: "manual",
+      externalId: runId,
+      type: "manual",
+      payload: {},
+    });
+    await database.insert(responsibilityRuns).values({
+      id: runId,
+      responsibilityId: runId,
+      eventId: runId,
+      status: "waiting",
+      waiting: { kind: "handoff", waitId } as never,
+    });
+    await database.insert(computerWaits).values({
+      id: waitId,
+      ownerUserId: w.id,
+      botId: w.bot,
+      kind: "help",
+      label: "登录一下",
+      toolCallId: randomUUID(),
+      threadId: w.thread,
+      continuation: {
+        runId: randomUUID(),
+        initiator: { kind: "responsibility", id: runId },
+      },
+    });
+  });
+  const cut = await runAsTenant(w.id, () =>
+    elsewhere.transaction(async (other) => {
+      await other
+        .select({ id: responsibilities.id })
+        .from(responsibilities)
+        .where(eq(responsibilities.id, runId))
+        .for("update");
+      const cutting = w.cut();
+      await untilBlockedBy(other);
+      await whileHeld(other, runId, w);
+      return { cutting };
+    }),
+  );
+  await cut.cutting;
+  const [link] = await asPlatform(() =>
+    database
+      .select({ disabled: xiongbaoAccountLinks.disabled })
+      .from(xiongbaoAccountLinks)
+      .where(eq(xiongbaoAccountLinks.userId, w.id)),
+  );
+  expect(link).toEqual({ disabled: true });
+  const [run] = await runAsTenant(w.id, () =>
+    database
+      .select({ status: responsibilityRuns.status })
+      .from(responsibilityRuns)
+      .where(eq(responsibilityRuns.id, runId)),
+  );
+  expect(run?.status).not.toBe("waiting");
+}
+
+test("断开等着长期目标的锁时，还没占住它的任何一次运行：和正接着做的不会互相等住", async () => {
+  await cutBehindGoal(async (other, runId) => {
+    const free = await other
+      .select({ id: responsibilityRuns.id })
+      .from(responsibilityRuns)
+      .where(eq(responsibilityRuns.id, runId))
+      .for("update", { skipLocked: true });
+    expect(free).toEqual([{ id: runId }]);
+  });
+}, 30_000);
+
+test("断开还是和别的事务互相等住、被数据库掐掉了：马上重来一次，照样断开", async () => {
+  await cutBehindGoal((other, _runId, w) =>
+    // 断开先占住了绑定那一行。先等的那一笔先查出互相等住，掐的就是断开。
+    other
+      .select({ id: xiongbaoAccountLinks.userId })
+      .from(xiongbaoAccountLinks)
+      .where(eq(xiongbaoAccountLinks.userId, w.id))
+      .for("update"),
+  );
+}, 30_000);
+
+test("退回旧版前要等到 0 的那句查询：过几秒再来的也算，没人会再领的不算", async () => {
+  const doc = readFileSync(
+    join(import.meta.dir, "../../docs/phone-tasks.md"),
+    "utf8",
+  );
+  const count = doc.match(
+    /SELECT count\(\*\) FROM work_items\nWHERE finished_at[\s\S]*?(?=;)/,
+  )?.[0];
+  if (!count) throw new Error("文档里没有这句了");
+  const w = await person({ bound: true });
+  const left = async () => {
+    const [row] = await asPlatform(() =>
+      database.execute(sql`${sql.raw(count)} AND tenant_id = ${w.id}`),
+    );
+    return Number((row as { count: unknown }).count);
+  };
+  // 记号就是断开时写的那个。
+  await runAsTenant(w.id, () =>
+    queue.offer({ kind: "bot.message", key: w.id, payload: {} }),
+  );
+  expect(await left()).toBe(0);
+  await w.cut();
+  expect(await left()).toBe(1);
+  /** 只剩这一条，断开时排着的，十秒后再来。 */
+  const queued = (kind: string, attempts: number, held = false) =>
+    runAsTenant(w.id, async () => {
+      await database.delete(workItems).where(eq(workItems.tenantId, w.id));
+      await queue.offer({ kind, key: w.id, payload: { accountCut: true } });
+      await database
+        .update(workItems)
+        .set({
+          attempts,
+          runAt: sql`now() + interval '10 seconds'`,
+          ...(held ? { leaseUntil: sql`now() + interval '1 minute'` } : {}),
+        })
+        .where(eq(workItems.tenantId, w.id));
+      return left();
+    });
+  const tries = {
+    ...ATTEMPTS,
+    "bot.wakeup": 1,
+    "proactive.run": 1,
+    "channel.dispatch": 1,
+    "responsibility.run": 2,
+    "group.turn": 2,
+    [PROACTIVE_TASK_KIND]: TASK_RUNS,
+    [PHONE_TASK_KIND]: PHONE_TASK_RUNS,
+    "heartbeat.run": 3,
+    "bot.message": DEFAULT_MAX_ATTEMPTS,
+    "routine.fire": DEFAULT_MAX_ATTEMPTS,
+  };
+  for (const [kind, limit] of Object.entries(tries))
+    expect({
+      kind,
+      还会领: await queued(kind, limit - 1),
+      用完了: await queued(kind, limit),
+      正做着: await queued(kind, limit, true),
+    }).toEqual({ kind, 还会领: 1, 用完了: 0, 正做着: 1 });
+  expect(await queued("person.decision", 0)).toBe(0);
+}, 60_000);

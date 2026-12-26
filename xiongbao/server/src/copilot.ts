@@ -263,6 +263,7 @@ import {
 import type { RecordContextBreakdown } from "./threads/context-usage";
 import type { PostgresAgentRunner } from "./threads/postgres-runner";
 import { withoutServerOnlyEvents } from "./threads/run-side-events";
+import { runsElsewhere } from "./threads/stopped-runs";
 import { keepStreamAlive } from "./threads/stream-keep-alive";
 import { endOnSignOut } from "./threads/stream-sign-out";
 import { asPersonChat, boardTurnNow } from "./threads/unattended-card";
@@ -3761,6 +3762,7 @@ function remoteAgentWithStandingRole(
         return defer(() => from(answerOwnRuns())).pipe(
           switchMap((own) => own.run(input)),
         );
+      runsElsewhere(input.runId);
       const stream = defer(() =>
         from(
           holds(input)

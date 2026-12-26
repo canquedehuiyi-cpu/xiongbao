@@ -1544,7 +1544,7 @@ export function createChannelStore(
               ...(activity.agentId !== null
                 ? {
                     firstLine: firstPlainLine(
-                      activity.text,
+                      shown(activity.text),
                       MAX_ACTIVITY_GRAPHEMES,
                     ),
                   }
