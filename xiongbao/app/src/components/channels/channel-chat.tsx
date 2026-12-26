@@ -223,6 +223,8 @@ const SEND_WITHOUT_RUNTIME_AFTER_MS = 1500;
 
 /** What a turn that never left the browser says, with the person's words back in the box. */
 const NOT_SENT = "你的消息没有发出去，请重试。";
+/** A turn that failed before the server had begun it: what was said is nowhere but on this screen. */
+class NotSentError extends Error {}
 
 type ChannelActivitySignature = {
   agentId: string;
@@ -1445,9 +1447,14 @@ export function ChannelChat({
      * as sent: the box emptied, and the words were gone on the next reload.
      */
     let started = false;
+    /** And past the server's: it began the run, so the message is in the conversation it keeps. */
+    let begun = false;
     const watching = target.subscribe({
       onRunInitialized: () => {
         started = true;
+      },
+      onRunStartedEvent: () => {
+        begun = true;
       },
     });
     const unwatch = turn.watch(target);
@@ -1492,7 +1499,7 @@ export function ChannelChat({
      * transcript kept the turn.
      */
     if (turnFailure.current !== null) {
-      throw new Error(turnFailure.current);
+      throw new (begun ? Error : NotSentError)(turnFailure.current);
     }
     return target.messages
       .filter(
@@ -1526,7 +1533,7 @@ export function ChannelChat({
 
     // Voice and typed requests share this turn boundary, including gaps between frontend tools.
     if (turnsRef.current > 0 || agentRef.current.isRunning) {
-      throw new Error("这位员工还在忙。等它做完，或者先让它停下。");
+      throw new NotSentError("这位员工还在忙。等它做完，或者先让它停下。");
     }
 
     const turn = beginWatchedTurn(channel.threadId);
@@ -1880,12 +1887,19 @@ export function ChannelChat({
    * The rejection is swallowed HERE rather than left to the void, and that is not a style choice:
    * `say` throws on a failed turn now (see `turnFailure`), and a voided promise with nothing on the
    * end of it is an unhandled rejection — in this repository's test runner, a failure attributed to
-   * whichever test happened to be running when it surfaced. There is nothing to restore for this
-   * caller either way: the words came from a button inside a rendered card, not from a box somebody
-   * is still holding, and the failed turn is already reported by `runError` under the transcript.
+   * whichever test happened to be running when it surfaced. The words came from a button inside a
+   * rendered card, not from a box somebody is still holding, and the failed turn is already reported by
+   * `runError` under the transcript. Only one that never reached the server is taken back out of it: the
+   * card is told, and is the latest thing here again, with its button.
    */
-  const askFromComponent = useCallback((text: string) => {
-    void sayRef.current(text).catch(() => undefined);
+  const askFromComponent = useCallback((text: string, unsent?: () => void) => {
+    const words = { id: newId(), role: "user" as const, content: text };
+    void sayRef.current(text, [], words).catch((error) => {
+      if (!(error instanceof NotSentError)) return;
+      const target = agentRef.current;
+      target.setMessages(target.messages.filter(({ id }) => id !== words.id));
+      unsent?.();
+    });
   }, []);
 
   /**

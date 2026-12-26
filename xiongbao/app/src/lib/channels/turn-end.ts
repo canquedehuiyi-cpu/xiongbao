@@ -138,12 +138,14 @@ export function turnStopped(threadId: string): void {
 
 /**
  * 告诉服务器他按了停止：这段对话里还等着电脑上线的操作作废，不然旧电脑一上线就会执行。停下这一轮本身不管这些，
- * 它们早就交出去了。没说成再说一次。
+ * 它们早就交出去了。没说成再说一次，说明是多久以前按的：这期间他又交代的不算在里面。
  */
 export function giveUpWaiting(threadId: string): void {
+  const pressed = Date.now();
   const say = () =>
     client(`/api/threads/${encodeURIComponent(threadId)}/stopped`, {
       method: "POST",
+      body: { ago: Date.now() - pressed },
       signal: AbortSignal.timeout(10_000),
     });
   void say()

@@ -27,8 +27,8 @@ import {
 import {
   createDeviceQueue,
   dropWaitingActions,
-  EMPLOYEE_PAUSED,
   giveUpWaiting,
+  notDone,
   runnerQueueKind,
 } from "../src/devices/queue";
 import {
@@ -762,7 +762,7 @@ test("暂停员工：等电脑的命令当场作废并说明，恢复以后电�
   ]);
   // What it asks for while it is paused is not left waiting, and it says why.
   await expect(runCommand(gateway, asked, "echo while-paused")).rejects.toThrow(
-    EMPLOYEE_PAUSED,
+    notDone("paused"),
   );
   expect(await queue.pending(target)).toBe(1);
 

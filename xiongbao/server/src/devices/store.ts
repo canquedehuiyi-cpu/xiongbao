@@ -5,15 +5,18 @@ import {
   type DeviceApp,
   type DeviceRoot,
   devicePairCodes,
+  intelligenceChannelMappings,
   OFFLINE_AFTER_MS,
   registeredDevices,
+  threads,
   users,
 } from "../db/schema";
 import type { QuotaService } from "../quota/limits";
 import { isAccessRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
 import { stillStands, type WatchedTurn } from "../threads/last-turn";
-import { dropWaiting } from "./queue";
+import type { DispatchTarget } from "./channel";
+import { dropWaiting, giveUpWaiting } from "./queue";
 
 /**
  * Devices and the pairing that admits one (ticket 016).
@@ -296,6 +299,8 @@ type OnCard = { card: string; conversation?: string | undefined };
 type Kept = OnCard & {
   said: "later" | "connect" | "gone";
   press?: number | undefined;
+  /** When it was said, as Postgres writes it. */
+  at?: string;
   /** The computer they picked after they pressed 「连接」 here, on another card or in the settings. */
   picked?: string;
 };
@@ -317,16 +322,19 @@ const keptCards = (stored: unknown): Kept[] =>
 async function onCards(
   transaction: Transaction,
   tenantId: string,
-  next: (cards: Kept[]) => Kept | undefined | Promise<Kept | undefined>,
+  next: (
+    cards: Kept[],
+    now: string,
+  ) => Kept | undefined | Promise<Kept | undefined>,
 ): Promise<void> {
   const [person] = await transaction
-    .select({ cards: CARDS })
+    .select({ cards: CARDS, now: sql<string>`clock_timestamp()::text` })
     .from(users)
     .where(eq(users.id, tenantId))
     .for("no key update");
   if (!person) return;
   const cards = keptCards(person.cards);
-  const said = await next(cards);
+  const said = await next(cards, person.now);
   if (!said) return;
   const all = [
     ...cards
@@ -351,6 +359,28 @@ async function onCards(
     })
     .where(eq(users.id, tenantId));
 }
+
+/** The threads behind one of the person's own conversations, and who answers there. */
+const threadsIn = (
+  transaction: Transaction,
+  tenantId: string,
+  conversation: string | undefined,
+) =>
+  conversation === undefined
+    ? []
+    : transaction
+        .select({ id: threads.id, agentId: threads.agentId })
+        .from(intelligenceChannelMappings)
+        .innerJoin(
+          threads,
+          eq(threads.id, intelligenceChannelMappings.threadId),
+        )
+        .where(
+          and(
+            eq(intelligenceChannelMappings.userId, tenantId),
+            eq(intelligenceChannelMappings.channelId, conversation),
+          ),
+        );
 
 /** Their coworkers use this computer from here on, and every card that still waits for one knows it. */
 async function pick(
@@ -492,6 +522,10 @@ export function createDeviceStore(
   database: Database,
   options?: {
     onRevoked?: (target: { tenantId: string; deviceId: string }) => void;
+    /** What waited for these computers was given up with a press on a card: its conversation is to be told. */
+    onGivenUp?: (computers: DispatchTarget[]) => void;
+    /** The person goes on with this computer, in a conversation with these employees. */
+    onMoved?: (agentIds: string[], target: DispatchTarget) => void;
   },
 ): DeviceStore {
   const revoke = (target: { tenantId: string; deviceId: string }) =>
@@ -681,22 +715,30 @@ export function createDeviceStore(
     },
 
     async sayOnCard(tenantId, { card, conversation, said, press }) {
-      await runAsTenant(tenantId, () =>
-        database.transaction((transaction) =>
-          onCards(transaction, tenantId, () => ({
+      const givenUp = await runAsTenant(tenantId, () =>
+        database.transaction(async (transaction) => {
+          await onCards(transaction, tenantId, (_, at) => ({
             card,
             conversation,
             said,
             press,
-          })),
-        ),
+            at,
+          }));
+          // Not now: nor what was queued here for a computer that comes back by itself.
+          if (said !== "later") return [];
+          const asked = await threadsIn(transaction, tenantId, conversation);
+          return giveUpWaiting(transaction, tenantId, {
+            cardIn: asked.map((thread) => thread.id),
+          });
+        }),
       );
+      if (givenUp.length > 0) options?.onGivenUp?.(givenUp);
     },
 
     async goesOn(tenantId, going) {
       const { card, conversation, deviceId, byItself, press, after, again } =
         going;
-      return runAsTenant(tenantId, () =>
+      const { answer, givenUp, agentIds } = await runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
           let answer: "yes" | "gone" | "theirs" = "yes";
           await onCards(transaction, tenantId, async (cards) => {
@@ -712,18 +754,32 @@ export function createDeviceStore(
                 (before.picked ?? deviceId) !== deviceId ||
                 last?.said === "later" ||
                 !after ||
-                !(await stillStands(transaction, tenantId, after)))
+                !(await stillStands(transaction, tenantId, after, before.at)))
             )
               answer = "theirs";
             return answer === "yes"
               ? { card, conversation, said: "gone" }
               : undefined;
           });
-          if (answer === "yes" && going.choose)
-            await pick(transaction, tenantId, deviceId);
-          return answer;
+          if (answer !== "yes") return { answer, givenUp: [], agentIds: [] };
+          if (going.choose) await pick(transaction, tenantId, deviceId);
+          // It is done on this one now: not on the one it waited for as well, when that comes back.
+          const asked = await threadsIn(transaction, tenantId, conversation);
+          const givenUp = await giveUpWaiting(transaction, tenantId, {
+            cardIn: asked.map((thread) => thread.id),
+            deviceId,
+          });
+          return {
+            answer,
+            givenUp,
+            agentIds: asked.map((thread) => thread.agentId),
+          };
         }),
       );
+      if (givenUp.length > 0) options?.onGivenUp?.(givenUp);
+      if (agentIds.length > 0)
+        options?.onMoved?.(agentIds, { tenantId, deviceId });
+      return answer;
     },
 
     async tenantForCode(code) {

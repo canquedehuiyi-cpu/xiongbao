@@ -32,6 +32,12 @@ import {
   TenantContextError,
 } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
+import {
+  arrangementOf,
+  CALLED_OFF,
+  type CalledOff,
+  calledOff,
+} from "../threads/called-off";
 import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
@@ -40,7 +46,7 @@ import {
   AccountCutError,
   STARTED_TURN_CUT_REASONS,
 } from "../xiongbao-account/sign-in";
-import { actionBecame } from "./action-became";
+import { type ActionBecame, actionBecame } from "./action-became";
 import { arrangedWithOwn } from "./arranged-by";
 import { claimInLine, linesOf, putInLine } from "./lines";
 import {
@@ -55,6 +61,13 @@ export const APPROVAL_ACCESS_REVOKED =
 /** What the person reads on the run that waited on such an action. */
 export const WAITING_ACCESS_REVOKED =
   "这个账号的访问权限已被收回，没有接着做。";
+/** The same on one they took back after they had decided, with what had become of the action by then. */
+const takenBackSince = (became: ActionBecame, why: CalledOff) =>
+  ({
+    not_done: `还没轮到这一步，${CALLED_OFF[why]}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`,
+    done: `这一步已经执行了，之后${CALLED_OFF[why]}，所以没有接着做后面的。`,
+    unsure: `这一步已经开始执行，但没有确认结果，请先核对。之后${CALLED_OFF[why]}，所以没有接着做后面的。`,
+  })[became];
 /** The same in a group, where everybody reads it and whose access was revoked is not theirs to know. */
 export const GROUP_WAITING_ENDED = "这一轮没有接着做。";
 
@@ -767,7 +780,7 @@ export function createApprovalResumeTick(deps: {
               // Asked before the action runs: with the person banned (spec J5), Use Bots off, or the
               // Bot's model off the allowlist, nothing is carried out and the refusal is final rather
               // than retried.
-              refusal: async (action, became) => {
+              refusal: async (action, became, decidedAt) => {
                 if (await isAccessRevoked(database, action.actorId)) {
                   await endWaiters(
                     action.continuation?.initiator,
@@ -782,15 +795,40 @@ export function createApprovalResumeTick(deps: {
                  * waited on it is closed here and its conversation is told, with what became of the
                  * action: told only that the work was not finished, they would ask for all of it again.
                  */
-                if (await stoppedInQueue(action.actorId)) {
-                  const reason = ACTION_CUT_REASONS[became];
+                const cut = await stoppedInQueue(action.actorId);
+                /*
+                 * Taken back since they decided, in a way no turn hears of: the employee paused, the task
+                 * cancelled or given to another, the crew's run aborted. The same: nothing more is done.
+                 */
+                const off =
+                  cut || !decidedAt
+                    ? undefined
+                    : await runAsTenant(action.actorId, () =>
+                        calledOff(
+                          database,
+                          action.actorId,
+                          {
+                            agentId: action.botId,
+                            threadId: action.threadId,
+                            runId: action.continuation?.runId,
+                            by: arrangementOf(action.continuation?.initiator),
+                          },
+                          decidedAt,
+                          "approved",
+                        ),
+                      );
+                if (cut || off) {
+                  const reason = off
+                    ? takenBackSince(became, off)
+                    : ACTION_CUT_REASONS[became];
                   const { inGroup } = await endWaiters(
                     action.continuation?.initiator,
                     reason,
+                    off && GROUP_WAITING_ENDED,
                   );
                   if (inGroup) return reason;
                   const line = {
-                    id: `approval-cut-${input.approvalId}`,
+                    id: `approval-${off ? "off" : "cut"}-${input.approvalId}`,
                     text: reason,
                   };
                   // A line that cannot be said does not keep the decision open.

@@ -14,6 +14,9 @@ import { calledOff } from "./called-off";
  */
 export type WatchedTurn = { threadId: string; runId: string };
 
+/** How late a press of 「停止」 may still be told: a page says it twice, and waits ten seconds between. */
+const STOP_SAID_LATE_MS = 60_000;
+
 /** An id a page sent: a short text Postgres can keep, which a NUL or half a surrogate pair is not. */
 export const idIn = (said: unknown): string | undefined =>
   typeof said === "string" &&
@@ -26,12 +29,15 @@ export const idIn = (said: unknown): string | undefined =>
 
 /**
  * Whether nothing of this person's has run in the conversation since that run, in any window, and what it
- * was about is still theirs to go on with ({@link calledOff}).
+ * was about is still theirs to go on with ({@link calledOff}). `pressedAt` is when they pressed on the
+ * card that asks, where that is known: an employee they paused after the turn and resumed before the press
+ * is one they want to go on, one they paused after it is not, resumed or not.
  */
 export async function stillStands(
-  database: Pick<Database, "select">,
+  database: Pick<Database, "select" | "execute">,
   tenantId: string,
   { threadId, runId }: WatchedTurn,
+  pressedAt?: string,
 ): Promise<boolean> {
   const [newest] = await database
     .select({
@@ -52,6 +58,8 @@ export async function stillStands(
       tenantId,
       { agentId: newest.agentId, threadId },
       newest.startedAt,
+      "speaking",
+      pressedAt,
     ))
   );
 }
@@ -66,8 +74,10 @@ export function createLastTurnRoutes(
   /** The last turn this server took in for a conversation, one that has not written anything yet included. */
   lastTurnOf: (threadId: string) => string | undefined = () => undefined,
   /** Give up what still waits for a computer in the conversation the person stopped. */
-  giveUp: (tenantId: string, threadId: string) => Promise<void> = async () =>
-    undefined,
+  giveUp: (
+    tenantId: string,
+    stopped: { threadId: string; ago?: number },
+  ) => Promise<void> = async () => undefined,
 ) {
   const routes = new Hono<{ Variables: AppVariables }>();
   routes.get("/:threadId/last-turn", requireUser, async (context) => {
@@ -87,12 +97,18 @@ export function createLastTurnRoutes(
   });
   /*
    * The person pressed 「停止」. Said by the page and not read off the run's own stop: a page also stops a
-   * run that is to wait for an approval, and what waits beside it is not given up for that.
+   * run that is to wait for an approval, and what waits beside it is not given up for that. It says how
+   * long ago (`ago`, in milliseconds), so that this, sent again, does not take back what they asked for next.
    */
   routes.post("/:threadId/stopped", requireUser, async (context) => {
     const threadId = idIn(context.req.param("threadId"));
     if (!threadId) return context.json({ error: "请求内容不正确。" }, 400);
-    await giveUp(context.var.actor.id, threadId);
+    const said = await context.req.json().catch(() => null);
+    const ago = Math.min(
+      Math.max(Number(said?.ago) || 0, 0),
+      STOP_SAID_LATE_MS,
+    );
+    await giveUp(context.var.actor.id, { threadId, ago });
     return context.body(null, 204);
   });
   return routes;

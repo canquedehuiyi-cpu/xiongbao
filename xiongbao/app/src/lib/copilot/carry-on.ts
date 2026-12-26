@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { isLastTurn } from "@/lib/channels/turn-end";
 import { rememberForSession } from "@/lib/session-memory";
-import { readCompat, writeCompat } from "@/lib/storage-compat";
+import { readCompat, removeCompat, writeCompat } from "@/lib/storage-compat";
 import { useConversation } from "./conversation";
 
 /**
@@ -24,7 +24,9 @@ import { useConversation } from "./conversation";
  * the person has said nothing since it, has nothing queued, and the Bot is not working (see
  * `ChatTranscript`). A person who moved on is not dragged back to an older task. And it is sent
  * once per card, across re-renders, remounts and other tabs on this browser, by a mark kept in
- * `localStorage` under the tool call the card was drawn for, set before the message is sent.
+ * `localStorage` under the tool call the card was drawn for, set before the message is sent and taken off
+ * again if it never reached the server: the card would say for ever that the employee is on it, with nothing
+ * to press.
  *
  * PRESSED, OR OFFERED. A card goes on by itself in one case only: the person pressed the button on it that
  * makes ready what it asks for, in this page, not long ago ({@link actedOnCard}), and now it is ready. That
@@ -88,6 +90,17 @@ function markCarriedOn(toolCallId: string): boolean {
     // The in-memory mark still holds for this tab.
   }
   return true;
+}
+
+/** What this card said for the person never reached the server: going on is theirs to press again. */
+function notCarriedOn(toolCallId: string): void {
+  carriedHere.delete(toolCallId);
+  try {
+    removeCompat(MARK + toolCallId);
+  } catch {
+    // Refused as the mark itself was: there is none kept there.
+  }
+  leaveToThem(toolCallId);
 }
 
 /**
@@ -206,7 +219,10 @@ export function useCarryOn({
   const [settling, setSettling] = useState(false);
   const send = (words: string) => {
     if (!ask || !toolCallId || !markCarriedOn(toolCallId)) return;
-    ask(words);
+    ask(words, () => {
+      notCarriedOn(toolCallId);
+      rerender((count) => count + 1);
+    });
     rerender((count) => count + 1);
   };
   const underway = useRef(false);

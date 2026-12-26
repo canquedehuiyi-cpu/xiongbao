@@ -1004,6 +1004,11 @@ await startupLifecycle.run(async (startup) => {
       // What waited for a removed computer was given up: its conversation hears of it now, not never.
       tellGivenUp([target]);
     },
+    onGivenUp: (computers) => tellGivenUp(computers),
+    // 设备模式里员工记着上一件活用的那台：他在卡片上改用另一台，接着做的就要去新的那台。
+    onMoved: (agentIds, target) => {
+      for (const agentId of agentIds) deviceSelector.use(agentId, target);
+    },
   });
 
   /*
@@ -7751,11 +7756,11 @@ await startupLifecycle.run(async (startup) => {
         ? createDevRequireUser(config.singleUserAccess)
         : createRequireUser(auth as AuthService, roleRepository),
       latestRunOf,
-      async (tenantId, threadId) =>
+      async (tenantId, stopped) =>
         tellGivenUp(
           await runAsTenant(tenantId, () =>
             database.transaction((transaction) =>
-              giveUpWaiting(transaction, tenantId, { threadId }),
+              giveUpWaiting(transaction, tenantId, stopped),
             ),
           ),
         ),

@@ -14,16 +14,26 @@ import {
   inArray,
   isNotNull,
   isNull,
+  ne,
   notInArray,
   type SQL,
   sql,
 } from "drizzle-orm";
+import { dropAcpTurnsOf } from "../agents/acp/account-cut";
 import type { Database } from "../db/client";
 import { workItems } from "../db/schema";
-import { dropAcpTurnsOf } from "../agents/acp/account-cut";
+import { actAs } from "../tenant/act-as";
 import { runAsTenant } from "../tenant/context";
 import type { SignedInWith } from "../tenant/sign-in-frame";
-import { type CalledOff, calledOff } from "../threads/called-off";
+import {
+  type About,
+  askedAt,
+  CALLED_OFF,
+  type CalledOff,
+  calledOff,
+  momentAgo,
+  writeTakenBack,
+} from "../threads/called-off";
 import { refusedAtCut } from "../xiongbao-account/sign-in";
 import type { DispatchTarget } from "./channel";
 
@@ -82,6 +92,13 @@ export type QueuedOrigin = {
   actorId: string;
   threadId: string;
   toolCallId?: string;
+  /** The turn that asked, and what had arranged it (`arrangementOf`): what can still be taken back. */
+  runId?: string;
+  by?: string;
+  /** When the person approved it, where they did. */
+  decidedAt?: string;
+  /** When it was asked for (`askedAt`), written by the queue. */
+  askedAt?: string;
 };
 export type QueuedAction = {
   key: string;
@@ -105,10 +122,8 @@ export type QueuedNotice = {
   /** 还没发给电脑，熊宝账号就断开了，作废的（{@link dropWaitingActions}）。 */
   accountCut?: boolean;
   /** Never sent: the person took the work back while it waited ({@link giveUpWaiting}, `drain`). */
-  calledOff?: TakenBack;
+  calledOff?: CalledOff;
 };
-/** How the person took back what waited: a stop in the conversation, or {@link CalledOff}. */
-type TakenBack = CalledOff | "stopped";
 const NOTICE_LEASE_MS = 120_000;
 const NOTICE_BATCH = 25;
 const ORIGIN_FIELD_MAX = 512;
@@ -128,8 +143,18 @@ function originOf(value: unknown): QueuedOrigin | null {
   const actorId = field("actorId");
   const threadId = field("threadId");
   if (!botId || !actorId || !threadId) return null;
-  const toolCallId = field("toolCallId");
-  return { botId, actorId, threadId, ...(toolCallId ? { toolCallId } : {}) };
+  const origin: QueuedOrigin = { botId, actorId, threadId };
+  for (const name of [
+    "toolCallId",
+    "runId",
+    "by",
+    "decidedAt",
+    "askedAt",
+  ] as const) {
+    const value = field(name);
+    if (value) origin[name] = value;
+  }
+  return origin;
 }
 /** An action that waited behind another until its caller's time ran out: withdrawn, never sent. */
 export const DEVICE_BUSY =
@@ -140,9 +165,9 @@ export const DEVICE_STOPPED =
 /** An action for an offline device, asked for by a sign-in that is gone by now: never queued. */
 export const ACTION_CUT =
   "熊宝账号已停用或注销，这一步没有执行，之后也不会自动执行。需要的话请用原来的登录重新发起。";
-/** An action for an offline device, of an employee its person has paused: never queued. */
-export const EMPLOYEE_PAUSED =
-  "这位员工已暂停，电脑又不在线，所以这一步没有执行，也没有排队，之后不会自动执行。请先恢复这位员工，再重新发起。";
+/** An action the person took back before it reached a device: neither sent nor queued. */
+export const notDone = (why: CalledOff) =>
+  `还没轮到这一步，${CALLED_OFF[why]}，所以没有执行，也没有排队，之后不会自动执行。需要的话请重新发起。`;
 /** What a paused device answers every new action with until its owner has checked and resumed it. */
 export const DEVICE_PAUSED =
   "这台设备已暂停：有一项操作可能已经执行，但没有收到结果。请设备的主人先在「设置 › 电脑与设备」里核查并恢复，再让员工继续操作这台设备。";
@@ -237,6 +262,8 @@ const WAITING = and(
 );
 
 type Handle = Pick<Database, "selectDistinct" | "update" | "execute">;
+/** When a waiting action was asked for; one queued by an older server says only when it was queued. */
+const ROW_ASKED_AT = sql`coalesce((${workItems.payload}->'origin'->>'askedAt')::timestamptz, ${workItems.createdAt})`;
 
 /**
  * 这个人还等着电脑上线的操作里，`which` 说的那些作废，记上是为什么。答有哪几台电脑。
@@ -248,7 +275,7 @@ async function giveUp(
   transaction: Handle,
   tenantId: string,
   which: SQL | undefined,
-  why: Record<string, unknown>,
+  why: SQL,
 ): Promise<DispatchTarget[]> {
   const prefix = runnerQueueKind({ tenantId, deviceId: "" });
   const waiting = and(
@@ -264,7 +291,19 @@ async function giveUp(
     .orderBy(workItems.kind);
   for (const { kind } of devices) await transaction.execute(deviceLock(kind));
   if (devices.length === 0) return [];
-  await transaction.update(workItems).set(givenUp(why)).where(waiting);
+  // Only where the lock is held: what has been queued for another computer since may just be going out.
+  await transaction
+    .update(workItems)
+    .set(givenUp(why))
+    .where(
+      and(
+        waiting,
+        inArray(
+          workItems.kind,
+          devices.map(({ kind }) => kind),
+        ),
+      ),
+    );
   return devices.map(({ kind }) => ({
     tenantId,
     deviceId: kind.slice(prefix.length),
@@ -272,12 +311,19 @@ async function giveUp(
 }
 
 /** Concluded without having been sent, and why. */
-const givenUp = (why: Record<string, unknown>) => ({
+const givenUp = (why: SQL) => ({
   finishedAt: sql`now()`,
   updatedAt: sql`now()`,
   lastError: FAILED,
-  payload: sql`${workItems.payload} || ${why}::jsonb`,
+  payload: sql`${workItems.payload} || ${why}`,
 });
+/**
+ * The person's own reason; a colleague who had asked an employee of theirs reads that it stopped, not why.
+ */
+const calledOffFor = (tenantId: string, why: CalledOff) =>
+  sql`jsonb_build_object('calledOff', case
+    when ${workItems.payload}->'origin'->>'actorId' = ${tenantId} then ${why}::text
+    else ${"withdrawn" satisfies CalledOff}::text end)`;
 
 /**
  * 熊宝账号断开或停用时，还等着电脑上线的操作作废：批准早就记成执行过了，不拦的话，电脑一连上就会执行。`keepOwn`：
@@ -295,35 +341,70 @@ export async function dropWaitingActions(
     keepOwn
       ? sql`${workItems.payload}->>'signedInWith' is distinct from 'own'`
       : undefined,
-    { droppedAtCut: true },
+    sql`'{"droppedAtCut": true}'::jsonb`,
   );
 }
 
 /**
- * The person paused an employee, or pressed 「停止」 in a conversation: what waits there for a computer
- * that is away is given up, so that it neither runs when that computer comes online, nor when the
- * employee is resumed. A cancelled task and a hand-over are seen when it would be sent (`drain`).
+ * The person took back what they had asked for: they paused an employee, pressed 「停止」 in a
+ * conversation, or said on its card not to connect a computer, or to go on with another one
+ * (`deviceId`). What waits there for a computer that is away is given up, so that it neither runs when
+ * that computer comes online, nor when the employee is resumed. It is written down as well
+ * (`writeTakenBack`), for a step that was asked for before and is still on its way to the queue.
+ *
+ * What they take back elsewhere (a cancelled task, a hand-over, a goal, a routine, a crew's run, the
+ * conversation itself) is seen when it would be sent (`drain`).
  *
  * Answers the computers it waited for, whose conversations are to be told ({@link QueuedNotice}).
  */
-export function giveUpWaiting(
+export async function giveUpWaiting(
   transaction: Handle,
   tenantId: string,
-  of: { botId: string } | { threadId: string },
+  of:
+    | { botId: string }
+    | { threadId: string; ago?: number }
+    | { cardIn: readonly string[]; deviceId?: string | undefined },
 ): Promise<DispatchTarget[]> {
-  return "botId" in of
-    ? giveUp(
-        transaction,
-        tenantId,
-        sql`${workItems.payload}->'origin'->>'botId' = ${of.botId}`,
-        { calledOff: "paused" satisfies TakenBack },
-      )
-    : giveUp(
-        transaction,
-        tenantId,
-        sql`${workItems.payload}->'origin'->>'threadId' = ${of.threadId}`,
-        { calledOff: "stopped" satisfies TakenBack },
-      );
+  const bot = "botId" in of;
+  const card = "cardIn" in of;
+  const deviceId = card ? of.deviceId : undefined;
+  const why: CalledOff = bot
+    ? "paused"
+    : card
+      ? deviceId
+        ? "moved"
+        : "declined"
+      : "stopped";
+  const at = await momentAgo(transaction, bot || card ? 0 : (of.ago ?? 0));
+  const threadIds = bot ? [] : card ? of.cardIn : [of.threadId];
+  for (const scope of bot
+    ? ([`bot:${of.botId}`] as const)
+    : threadIds.map((id) =>
+        card ? (`computer:${id}` as const) : (`thread:${id}` as const),
+      ))
+    await writeTakenBack(transaction, tenantId, scope, {
+      at,
+      why,
+      ...(deviceId ? { deviceId } : {}),
+    });
+  if (!bot && threadIds.length === 0) return [];
+  return giveUp(
+    transaction,
+    tenantId,
+    and(
+      bot
+        ? sql`${workItems.payload}->'origin'->>'botId' = ${of.botId}`
+        : inArray(
+            sql`${workItems.payload}->'origin'->>'threadId'`,
+            threadIds as string[],
+          ),
+      sql`${ROW_ASKED_AT} <= ${at}::text::timestamptz`,
+      deviceId
+        ? ne(workItems.kind, runnerQueueKind({ tenantId, deviceId }))
+        : undefined,
+    ),
+    calledOffFor(tenantId, why),
+  );
 }
 
 /**
@@ -343,7 +424,7 @@ export async function dropWaiting(
   await transaction.execute(deviceLock(runnerQueueKind(target)));
   await transaction
     .update(workItems)
-    .set(givenUp({ removed: true }))
+    .set(givenUp(sql`'{"removed": true}'::jsonb`))
     .where(
       and(
         eq(workItems.tenantId, target.tenantId),
@@ -479,13 +560,46 @@ export function createDeviceQueue(
         .returning({ key: workItems.key });
       return !!row;
     });
-  /** Whether what was asked for from here has been taken back since ({@link calledOff}). */
-  const takenBack = (
+  /** The origin with when it was asked for, read before the device is held: it is another frame's to say. */
+  const stamped = async (
+    value: QueuedOrigin | undefined,
+  ): Promise<QueuedOrigin | undefined> => {
+    const origin = originOf(value);
+    if (!origin) return undefined;
+    const at = await runAsTenant(origin.actorId, () =>
+      askedAt(database, origin),
+    );
+    return { ...origin, askedAt: at };
+  };
+  /**
+   * Whether what was asked for from here has been taken back since ({@link calledOff}): by the person it
+   * was done for, who may be a colleague using an employee of the computer's owner, or by that owner.
+   * Asked while the device is held, in the frame of each in turn on this one connection.
+   */
+  const takenBack = async (
     tx: Transaction,
-    tenantId: string,
-    { botId: agentId, threadId }: QueuedOrigin,
-    since: Date,
-  ) => calledOff(tx, tenantId, { agentId, threadId }, since);
+    { tenantId, deviceId }: DispatchTarget,
+    origin: QueuedOrigin,
+    since: string | Date,
+    about: About,
+  ): Promise<CalledOff | undefined> => {
+    const { botId: agentId, actorId, threadId, runId, by } = origin;
+    const work = { agentId, threadId, runId, by, deviceId };
+    if (actorId === tenantId)
+      return calledOff(tx, tenantId, work, since, about);
+    await actAs(tx, actorId);
+    const theirs = await calledOff(tx, actorId, work, since, about);
+    await actAs(tx, tenantId);
+    if (theirs) return theirs;
+    const owners = await calledOff(
+      tx,
+      tenantId,
+      { agentId, threadId },
+      since,
+      about,
+    );
+    return owners && "withdrawn";
+  };
   const assertUnpaused = async (tx: Transaction, target: DispatchTarget) => {
     const [unknown] = await tx
       .select({ key: workItems.key })
@@ -569,6 +683,7 @@ export function createDeviceQueue(
   const self: DeviceQueue = {
     async enqueue(target, item, heldFor) {
       const fingerprint = actionFingerprint(item.action, item.payload);
+      const origin = await stamped(item.origin);
       const { signedInWith } = item;
       /*
        * 凭熊宝登录要做的，先等得到正在提交的断开，再拿电脑的锁：断开时也是这个顺序。断开以后排进来的，就没有谁再来
@@ -603,14 +718,10 @@ export function createDeviceQueue(
             return "already";
           }
           await assertUnpaused(tx, target);
-          const origin = originOf(item.origin);
-          if (
-            origin &&
-            !heldFor &&
-            (await takenBack(tx, target.tenantId, origin, new Date())) ===
-              "paused"
-          )
-            throw new DeviceDeliveryError(EMPLOYEE_PAUSED, false);
+          const off =
+            origin?.askedAt &&
+            (await takenBack(tx, target, origin, origin.askedAt, "waiting"));
+          if (off) throw new DeviceDeliveryError(notDone(off), false);
           await tx.insert(workItems).values({
             tenantId: target.tenantId,
             kind: runnerQueueKind(target),
@@ -721,6 +832,9 @@ export function createDeviceQueue(
     ) {
       const owner = randomUUID();
       const deadline = Date.now() + timeoutMs;
+      // Not kept with the row: its caller hears how it went, and the conversation is told nothing more.
+      const { origin: asked, ...held } = item;
+      const origin = await stamped(asked);
       /*
        * Held for this call while it waits to claim it. A connect starts a drain of the backlog
        * (`attach` → `flush` → `drain`), and without the hold that drain could take the action between
@@ -728,7 +842,7 @@ export function createDeviceQueue(
        * unknown" — pausing the device over, say, a missing file. Held past this call's own deadline, so
        * that while it lives it is the one that says how its wait ended.
        */
-      await self.enqueue(target, item, { owner, untilMs: timeoutMs + leaseMs });
+      await self.enqueue(target, held, { owner, untilMs: timeoutMs + leaseMs });
       // The caller hears an error, so the action must not be carried out once the device is free.
       const withdrawn = async (error: unknown): Promise<never> => {
         await withdraw(target, item.key, owner).catch(() => undefined);
@@ -756,6 +870,10 @@ export function createDeviceQueue(
             )
             .limit(1);
           if (active) return false;
+          const off =
+            origin?.askedAt &&
+            (await takenBack(tx, target, origin, origin.askedAt, "running"));
+          if (off) throw new DeviceDeliveryError(notDone(off), false);
           const [row] = await tx
             .update(workItems)
             .set({
@@ -859,11 +977,17 @@ export function createDeviceQueue(
           );
           const off =
             origin &&
-            (await takenBack(tx, target.tenantId, origin, next.createdAt));
+            (await takenBack(
+              tx,
+              target,
+              origin,
+              origin.askedAt ?? next.createdAt,
+              "waiting",
+            ));
           if (off) {
             await tx
               .update(workItems)
-              .set(givenUp({ calledOff: off }))
+              .set(givenUp(sql`jsonb_build_object('calledOff', ${off}::text)`))
               .where(and(deviceMatch(target), eq(workItems.key, next.key)));
             return "taken back";
           }
@@ -949,7 +1073,7 @@ export function createDeviceQueue(
             receipt: receiptOf(row),
             ...(body.droppedAtCut === true ? { accountCut: true } : {}),
             ...(typeof body.calledOff === "string"
-              ? { calledOff: body.calledOff as TakenBack }
+              ? { calledOff: body.calledOff as CalledOff }
               : {}),
           },
         ];

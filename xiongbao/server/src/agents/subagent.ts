@@ -52,6 +52,7 @@ import { z } from "zod";
 import { modelPickRef } from "../../../shared/model-pick";
 import { currentApprovalContext } from "../approvals/types";
 import type { AuditInitiator } from "../audit";
+import { askedFrom } from "../computer/action-identity";
 import { REFUSAL_MARKER } from "../plugins/tools";
 import {
   FAILURE_HANDOFF_CHARS,
@@ -621,22 +622,29 @@ export function createSubagents(options: {
               : undefined;
           const runSignal = roundAbort?.signal ?? parentSignal;
           try {
-            const { replyText, stopped } = await runTurn({
-              ownerUserId: parent.actorId,
-              routineId: SUBAGENT_TOOL,
-              agentId: parent.botId,
-              threadId,
-              runId,
-              instruction: parsed.data.task,
-              userMessage: {
-                id: crypto.randomUUID(),
-                role: "user",
-                content: framed(parsed.data.task, parsed.data.answer, budget),
-              },
-              initiator: parent.initiator,
-              depth: (parent.depth ?? 0) + 1,
-              ...(runSignal ? { signal: runSignal } : {}),
-            });
+            // Sent out by another subagent, it still works for the conversation at the top.
+            const work = askedFrom.getStore() ?? {
+              threadId: parent.threadId,
+              runId: parent.runId,
+            };
+            const { replyText, stopped } = await askedFrom.run(work, () =>
+              runTurn({
+                ownerUserId: parent.actorId,
+                routineId: SUBAGENT_TOOL,
+                agentId: parent.botId,
+                threadId,
+                runId,
+                instruction: parsed.data.task,
+                userMessage: {
+                  id: crypto.randomUUID(),
+                  role: "user",
+                  content: framed(parsed.data.task, parsed.data.answer, budget),
+                },
+                initiator: parent.initiator,
+                depth: (parent.depth ?? 0) + 1,
+                ...(runSignal ? { signal: runSignal } : {}),
+              }),
+            );
             // Half a sentence is not an answer to go on from.
             if (stopped) throw new Error(RUN_ENDED_EARLY);
             /*

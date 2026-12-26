@@ -102,9 +102,13 @@ let takenBack = false;
 /** 「用这一台」先不回话，等到放行。 */
 let useHeld: Promise<void> | undefined;
 /** 按了停止，告诉过服务器哪几段对话里等电脑的不用做了。 */
-let gaveUp: string[] = [];
+let gaveUp: { asked: string; ago: number }[] = [];
 /** 说「停止」的头几次没有说成。 */
 let stopFails = 0;
+/** 页面替他说的那一句，头几次没有送到服务器。 */
+let sayFails = 0;
+/** 送到了，那一轮开始以后才断。 */
+let sayBreaks = false;
 /** 这一轮跑起来以后，收件箱里有什么。 */
 let waiting: { requests: unknown[]; questions: unknown[] } | "unreadable";
 /** 刷新以后读回来的历史。 */
@@ -214,6 +218,12 @@ beforeAll(() => {
           )
         )
           return answer(run, body);
+        if (sayFails-- > 0) return NativeResponse.json({}, { status: 503 });
+        if (sayBreaks)
+          return sse([
+            { type: "RUN_STARTED", ...run },
+            { type: "RUN_ERROR", message: "连接断了" },
+          ]);
         return sse([
           { type: "RUN_STARTED", ...run },
           ...said(`again-${runs.length}`, "我接着做了。"),
@@ -225,8 +235,14 @@ beforeAll(() => {
         return NativeResponse.json({ stopped: true });
       }
       if (/^\/api\/threads\/[^/]+\/stopped$/.test(pathname)) {
-        gaveUp.push(`${request.method} ${pathname}`);
-        if (stopFails-- > 0) return NativeResponse.json({}, { status: 503 });
+        gaveUp.push({
+          asked: `${request.method} ${pathname}`,
+          ago: (await request.json()).ago,
+        });
+        if (stopFails-- > 0) {
+          await new Promise((over) => setTimeout(over, 300));
+          return NativeResponse.json({}, { status: 503 });
+        }
         return new NativeResponse(null, { status: 204 });
       }
       if (pathname === `/api/threads/${channel.threadId}/last-turn`)
@@ -306,6 +322,8 @@ beforeEach(() => {
   useHeld = undefined;
   gaveUp = [];
   stopFails = 0;
+  sayFails = 0;
+  sayBreaks = false;
   replay = [];
   joined = null;
   stopped = null;
@@ -508,6 +526,51 @@ test("connected from the card after a turn that ended as turns do: the task goes
   expect(words()).toHaveLength(2);
 }, 20_000);
 
+test("the sentence never reached the server: the card does not say the employee is on it, and theirs to press again", async () => {
+  answer = (run) => {
+    replay = [
+      { type: "RUN_STARTED", ...run },
+      ...offers(),
+      { type: "RUN_FINISHED", ...run },
+    ];
+    return sse(replay);
+  };
+  sayFails = 1;
+  const view = render(page());
+  await ask(view);
+  await pressConnect(view);
+  await comesOnline();
+  await waitFor(() => expect(words()).toHaveLength(2));
+  await view.findByRole("button", { name: "继续刚才的事" });
+  expect(cardOf(view)).not.toContain("员工接着做");
+  // 没送到的那一句不留在对话里，看起来像说过了一样。
+  expect(view.queryByText(COMPUTER_BY_ITSELF)).toBeNull();
+  // 睡一下再醒，走开再回来，都不再自己说。
+  await comesOnline(false);
+  await comesOnline();
+  view.rerender(page(false));
+  view.rerender(page());
+  const go = await view.findByRole("button", { name: "继续刚才的事" });
+  await pause();
+  expect(words()).toHaveLength(2);
+  await userEvent.setup({ document }).click(go);
+  await waitFor(() => expect(words()).toHaveLength(3));
+  expect(words().at(-1)).toBe(COMPUTER_READY_MESSAGE);
+  await waitFor(() => expect(cardOf(view)).toContain("员工接着做"));
+}, 20_000);
+
+test("the connection broke after the turn had begun: it reached the server, so it is not said again", async () => {
+  answer = plainTurn;
+  const view = render(page());
+  await ask(view);
+  await pressConnect(view);
+  sayBreaks = true;
+  await comesOnline();
+  await waitFor(() => expect(words()).toHaveLength(2));
+  await pause();
+  expect(view.queryByRole("button", { name: "继续刚才的事" })).toBeNull();
+}, 20_000);
+
 test("a turn of several runs is judged by its last, and the computer may be on before it is over", async () => {
   let finish = () => {};
   answer = (run) => {
@@ -613,10 +676,12 @@ test("they pressed Stop: whatever comes online afterwards, the next word is thei
   );
   // 这段对话里还等着电脑上线的，也不用做了：告诉服务器，没说成再说一次。
   await waitFor(() =>
-    expect(gaveUp).toEqual(
+    expect(gaveUp.map(({ asked }) => asked)).toEqual(
       Array(2).fill(`POST /api/threads/${channel.threadId}/stopped`),
     ),
   );
+  // 第二次说的还是刚才按的那一下，不是现在：这期间他又交代的不算在里面。
+  expect(gaveUp[1]?.ago).toBeGreaterThanOrEqual((gaveUp[0]?.ago ?? 0) + 250);
   await waitsForThem(view);
   // 他自己按了，照说。
   await user.click(view.getByRole("button", { name: "继续刚才的事" }));

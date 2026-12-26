@@ -925,6 +925,7 @@ test("after a press: not once the employee is paused, the task cancelled or hand
   }
   const chat = await conversationOf(me, 1, bot);
   const other = await conversationOf(me);
+  await pressed(me, "before-pause", chat.conversation);
   await runAsTenant(me.id, () => lifecycle.pause(me.id, bot));
   expect(await alone(chat)).toBeFalse();
   expect(await alone(other)).toBeTrue();
@@ -941,7 +942,27 @@ test("after a press: not once the employee is paused, the task cancelled or hand
     ).status,
   ).toBe(204);
   await runAsTenant(me.id, () => lifecycle.resume(me.id, bot));
-  expect(await alone(chat)).toBeTrue();
+  // Resumed, what was asked for or pressed before the pause stays with them. A new press is a new word.
+  const resumed = (card: string) =>
+    me.use("desk", me.routes, {
+      card,
+      conversation: chat.conversation,
+      byItself: true,
+      after: chat.after,
+    });
+  expect(await resumed("before-pause")).toMatchObject({
+    status: 200,
+    body: { not: "theirs" },
+  });
+  await pressed(me, "after-resume", chat.conversation);
+  expect((await resumed("after-resume")).status).toBe(204);
+  // The conversation is not told of the press, and answers from when the turn began.
+  const { body } = await call<{ last: boolean }>(
+    createLastTurnRoutes(database, actor(me.id)),
+    "GET",
+    `/${chat.after.threadId}/last-turn?runId=${chat.after.runId}`,
+  );
+  expect(body.last).toBeFalse();
 });
 
 test("after a press: another computer picked since is not changed back", async () => {
@@ -976,7 +997,7 @@ test("after a press: another computer picked since is not changed back", async (
 
 test("「停止」 names the conversation, and is the person's own", async () => {
   const me = await person("stopped");
-  const given: string[][] = [];
+  const given: unknown[][] = [];
   const routes = createLastTurnRoutes(
     database,
     actor(me.id),
@@ -987,11 +1008,23 @@ test("「停止」 names the conversation, and is the person's own", async () =>
   expect(
     (await call(routes, "POST", `/${after.threadId}/stopped`)).status,
   ).toBe(204);
-  expect(given).toEqual([[me.id, after.threadId]]);
+  expect(given).toEqual([[me.id, { threadId: after.threadId, ago: 0 }]]);
+  // Sent once more it says how long ago, so that it takes back nothing asked for since.
+  expect(
+    (
+      await call(routes, "POST", `/${after.threadId}/stopped`, {
+        body: { ago: 10_000 },
+      })
+    ).status,
+  ).toBe(204);
+  expect(given.at(-1)).toEqual([
+    me.id,
+    { threadId: after.threadId, ago: 10_000 },
+  ]);
   expect(
     (await call(routes, "POST", `/${"x".repeat(201)}/stopped`)).status,
   ).toBe(400);
-  expect(given).toHaveLength(1);
+  expect(given).toHaveLength(2);
 });
 
 test("「暂不」 in one window holds in the others, for the whole conversation, until they connect one there", async () => {
@@ -1131,7 +1164,7 @@ test("what was said on cards: one word to a card, the newest kept beside the oth
   );
   await store.sayOnCard(me.id, { card: "card-10", said: "later" });
   expect((await cards()).filter((each) => each.card === "card-10")).toEqual([
-    { card: "card-10", said: "later" },
+    { card: "card-10", said: "later", at: expect.any(String) },
   ] as never);
   // Several windows at once lose none of it.
   await Promise.all(
