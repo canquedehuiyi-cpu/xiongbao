@@ -1,6 +1,7 @@
 import {
   IconApps,
   IconDeviceDesktop,
+  IconFileText,
   IconMessages,
   IconSparkles,
 } from "@tabler/icons-react";
@@ -35,6 +36,7 @@ const ICONS: Record<SetupRowId, typeof IconSparkles> = {
   computer: IconDeviceDesktop,
   apps: IconApps,
   chat: IconMessages,
+  legal: IconFileText,
 };
 
 const PRODUCT = appConfig.brand.productName;

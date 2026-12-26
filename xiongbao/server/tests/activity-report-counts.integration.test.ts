@@ -2,8 +2,8 @@ import { describe, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   CALLS_RECORDED_AS_CHANGES,
-  XIONGBAO_WORKING_EVENT_TYPES,
   oneRowPerAction,
+  XIONGBAO_WORKING_EVENT_TYPES,
 } from "@xiongbao/shared/activity-rows";
 import { sql } from "drizzle-orm";
 import {

@@ -36,6 +36,7 @@ import {
 } from "drizzle-orm";
 import { z } from "zod";
 import { ExternalEmployeeWorkRefusedError } from "../agents/acp/external";
+import { NOBODY_CAME } from "../computer/nobody-came";
 import type { Database } from "../db/client";
 import {
   agents,
@@ -223,12 +224,18 @@ export type AutomationStore = {
     externalId: string;
     fingerprint: string;
     now?: Date;
+    /** Recorded without being one of the runs the automation may have (`maxRuns`). */
+    uncounted?: boolean;
   }): Promise<AutomationFiringBegin>;
   /** Close a running firing. Finish-once: false when it was not running any more. */
   finishFiring(
     firingId: string,
     status: AutomationFiringOutcome,
     error?: string | null,
+    options?: {
+      /** Said on the trigger too when it is a one-off this firing used up. */
+      onceError?: string;
+    },
   ): Promise<boolean>;
   /**
    * Failed firings in a row, newest first, up to `window`. Skipped and in-flight firings neither
@@ -293,6 +300,13 @@ const FINISHED_FIRING_STATUSES = [
   "circuit_breaker",
   "circuit_breaker_resumed",
 ] as const;
+
+/**
+ * Whether a finished firing is one more of a streak of failures. One that ended because nobody came to the
+ * computer is not, and ends the streak, as one still waiting for its person does.
+ */
+const countsAsFailure = (row: { status: string; error: string | null }) =>
+  row.status === "failed" && row.error !== NOBODY_CAME;
 
 /** A firing's error is a sentence for a person, not a stack: kept to a length a row can show. */
 const MAX_FIRING_ERROR = 2000;
@@ -1483,7 +1497,7 @@ export function createAutomationStore(
             .returning({ id: automationFirings.id });
           // The unique (tenant, trigger, external id) said this moment already fired: count nothing.
           if (!firing) return { status: "duplicate" };
-          const runCount = automation.runCount + 1;
+          const runCount = automation.runCount + (input.uncounted ? 0 : 1);
           const spent =
             automation.maxRuns !== null && runCount >= automation.maxRuns;
           const [updated] = await tx
@@ -1511,10 +1525,10 @@ export function createAutomationStore(
       );
     },
 
-    async finishFiring(firingId, status, error = null) {
+    async finishFiring(firingId, status, error = null, { onceError } = {}) {
       const tenant = callerTenant();
       if (!isUuid(firingId)) return false;
-      const rows = await database
+      const [finished] = await database
         .update(automationFirings)
         .set({
           status,
@@ -1531,15 +1545,34 @@ export function createAutomationStore(
             eq(automationFirings.status, "running"),
           ),
         )
-        .returning({ id: automationFirings.id });
-      return rows.length > 0;
+        .returning({ triggerId: automationFirings.triggerId });
+      if (finished && onceError !== undefined) {
+        // Consumed as `advanceTrigger` left it: one a person has arranged anew since keeps its own state.
+        await database
+          .update(automationTriggers)
+          .set({ lastError: onceError })
+          .where(
+            and(
+              eq(automationTriggers.id, finished.triggerId),
+              eq(automationTriggers.tenantId, tenant),
+              eq(automationTriggers.enabled, false),
+              isNull(automationTriggers.nextRunAt),
+              isNull(automationTriggers.lastError),
+              sql`${automationTriggers.config} ->> 'kind' = 'once'`,
+            ),
+          );
+      }
+      return finished !== undefined;
     },
 
     async consecutiveFailures(automationId, window = 50) {
       const tenant = callerTenant();
       if (!isUuid(automationId)) return 0;
       const rows = await database
-        .select({ status: automationFirings.status })
+        .select({
+          status: automationFirings.status,
+          error: automationFirings.error,
+        })
         .from(automationFirings)
         .where(
           and(
@@ -1552,7 +1585,7 @@ export function createAutomationStore(
         .limit(window);
       let failures = 0;
       for (const row of rows) {
-        if (row.status !== "failed") break;
+        if (!countsAsFailure(row)) break;
         failures += 1;
       }
       return failures;
@@ -1565,7 +1598,10 @@ export function createAutomationStore(
         // streak the first one's `circuit_breaker` mark has already ended.
         const automation = await lockAutomation(tx, tenant, automationId);
         const rows = await tx
-          .select({ status: automationFirings.status })
+          .select({
+            status: automationFirings.status,
+            error: automationFirings.error,
+          })
           .from(automationFirings)
           .where(
             and(
@@ -1581,7 +1617,7 @@ export function createAutomationStore(
           .limit(limit);
         let failures = 0;
         for (const row of rows) {
-          if (row.status !== "failed") break;
+          if (!countsAsFailure(row)) break;
           failures += 1;
         }
         if (failures < limit) return false;

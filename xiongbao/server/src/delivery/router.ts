@@ -1,3 +1,4 @@
+import { replyShown } from "@xiongbao/shared/run-stop";
 import type { DrawnComponent } from "@xiongbao/toolkit/run-turn";
 import {
   resolveUpdateRoute,
@@ -14,8 +15,10 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkItem, WorkQueue } from "../work/queue";
+import { endedAtCut, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import {
   isPersonImTransport,
   PERSON_IM_TRANSPORTS,
@@ -163,7 +166,17 @@ export function createDeliveryRouter(deps: {
     replyText: string;
     components?: DrawnComponent[];
     waiting?: boolean;
+    /** Its person stopped it before it was finished; see `TurnRunner`. */
+    stopped?: true;
   }>;
+  /** Says one line in a Bot's own conversation, no model asked. */
+  say?(input: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    id: string;
+    text: string;
+  }): Promise<unknown>;
   providers: {
     /** Slack and Teams both reach people through the OpenTag pairing's proactive delivery. */
     slack?: TextTransport;
@@ -933,7 +946,7 @@ export function createDeliveryRouter(deps: {
         kind: extras.approvals.length || result.waiting ? "waiting" : "replied",
         binding,
         inboxId: row.id,
-        replyText: result.replyText,
+        replyText: replyShown(result),
         ...(result.components?.length ? { components: result.components } : {}),
         extras,
       };
@@ -971,7 +984,9 @@ export function createDeliveryRouter(deps: {
       const message =
         error instanceof DeliveryRefusedError
           ? error.message
-          : "The agent turn failed. Inspect the conversation before retrying.";
+          : (await endedAtCut(binding.ownerUserId, row.id))
+            ? QUEUED_CUT_REASON
+            : "The agent turn failed. Inspect the conversation before retrying.";
       await settle("failed", message);
       await deps.audit?.({
         ...scope,
@@ -1018,6 +1033,27 @@ export function createDeliveryRouter(deps: {
         );
         return;
       }
+      // Queued before the person's 熊宝 account was cut, or being answered as it was: it is not gone
+      // on with, and they are told so where they wrote.
+      const cut = async (): Promise<boolean> => {
+        if (!(await stoppedInQueue(tenant))) return false;
+        await deps.store.setInbox(row.id, "failed", QUEUED_CUT_REASON);
+        const line = { id: `inbound-cut-${row.id}`, text: QUEUED_CUT_REASON };
+        const untold = (error: unknown) =>
+          console.error(
+            JSON.stringify({
+              type: "delivery-cut-untold",
+              id: row.id,
+              error: error instanceof Error ? error.message : String(error),
+            }),
+          );
+        const { agentId, threadId } = row;
+        await deps
+          .say?.({ tenantId: tenant, agentId, threadId, ...line })
+          .catch(untold);
+        await notify(row, { ...line, kind: "reply" }).catch(untold);
+        return true;
+      };
       if (!(await deps.authoriseScope(row))) {
         await deps.store.setInbox(
           row.id,
@@ -1043,6 +1079,7 @@ export function createDeliveryRouter(deps: {
           return;
         }
       }
+      if (await cut()) return;
       await deps.store.setInbox(row.id, "running");
       try {
         const result = await deps.runTurn({
@@ -1060,7 +1097,7 @@ export function createDeliveryRouter(deps: {
         if (result.replyText)
           await notify(row, {
             id: row.id,
-            text: result.replyText,
+            text: replyShown(result),
             kind: "reply",
           });
         await deps.store.setInbox(row.id, "sent");
@@ -1073,6 +1110,7 @@ export function createDeliveryRouter(deps: {
         });
       } catch (error) {
         if (!(await owns())) return;
+        if (await cut().catch(() => false)) return;
         await deps.store.setInbox(
           row.id,
           "failed",
@@ -1080,6 +1118,10 @@ export function createDeliveryRouter(deps: {
             ? error.message
             : "The agent turn failed. Inspect the conversation before retrying.",
         );
+        // A reason meant for the person is sent back the way their message came: an SMS has no reply to
+        // carry it.
+        if (error instanceof DeliveryRefusedError)
+          await notify(row, { id: row.id, text: error.message, kind: "reply" });
         throw error;
       }
       return;
@@ -1389,7 +1431,9 @@ export function createDeliveryRouter(deps: {
         schedule();
         try {
           await runAsTenant(tenant, () =>
-            deliver(item, tenant, controller.signal, owns),
+            withQueuedSignIn(item, tenant, () =>
+              deliver(item, tenant, controller.signal, owns),
+            ),
           );
           if (!lost)
             await deps.queue.finish({ kind, key: item.key, owner: deps.owner });

@@ -43,8 +43,8 @@ import { Route as CapabilitiesConnectors } from "@/routes/_authed/_app/capabilit
 import { Route as CapabilitiesKnowledge } from "@/routes/_authed/_app/capabilities.knowledge";
 import { Route as CapabilitiesMemory } from "@/routes/_authed/_app/capabilities.memory";
 import { Route as CapabilitiesMine } from "@/routes/_authed/_app/capabilities.mine";
-import { Route as CapabilitiesProjects } from "@/routes/_authed/_app/capabilities.projects";
 import { Route as CapabilitiesPlugins } from "@/routes/_authed/_app/capabilities.plugins";
+import { Route as CapabilitiesProjects } from "@/routes/_authed/_app/capabilities.projects";
 import { Route as CapabilitiesRoles } from "@/routes/_authed/_app/capabilities.roles";
 import { Route as CapabilitiesSkills } from "@/routes/_authed/_app/capabilities.skills";
 import { Route as CapabilitiesWakerflows } from "@/routes/_authed/_app/capabilities.wakerflows";
@@ -62,6 +62,7 @@ import { Route as WakerflowImport } from "@/routes/_authed/_app/wakerflows.impor
 import { Route as WakerflowsIndex } from "@/routes/_authed/_app/wakerflows.index";
 import { Route as WakerflowsNew } from "@/routes/_authed/_app/wakerflows.new";
 import { Route as Workbench } from "@/routes/_authed/_app/workbench";
+import { Route as LegalConsent } from "@/routes/_authed/legal-consent";
 import { Route as SettingsBoundaries } from "@/routes/_authed/settings/approvals/boundaries";
 import { Route as SettingsBoundaryDetail } from "@/routes/_authed/settings/approvals/boundaries_.$index";
 import { Route as SettingsBoundariesNew } from "@/routes/_authed/settings/approvals/boundaries_.new";
@@ -73,10 +74,10 @@ import { Route as SettingsAppBots } from "@/routes/_authed/settings/connections/
 import { Route as SettingsAppTools } from "@/routes/_authed/settings/connections/apps/$key_.tools.$tool";
 import { Route as SettingsAppsBrowseComposio } from "@/routes/_authed/settings/connections/apps/browse.composio";
 import { Route as SettingsConnectionsApps } from "@/routes/_authed/settings/connections/apps/index";
+import { Route as SettingsAppsNew } from "@/routes/_authed/settings/connections/apps/new";
 import { Route as SettingsConnections } from "@/routes/_authed/settings/connections/index";
 import { Route as SettingsKeys } from "@/routes/_authed/settings/connections/keys/index";
 import { Route as SettingsKeysNew } from "@/routes/_authed/settings/connections/keys/new";
-import { Route as SettingsAppsNew } from "@/routes/_authed/settings/connections/apps/new";
 import { Route as SettingsLogins } from "@/routes/_authed/settings/connections/logins";
 import { Route as SettingsSkillDetail } from "@/routes/_authed/settings/connections/skills/$slug";
 import { Route as SettingsSkills } from "@/routes/_authed/settings/connections/skills/index";
@@ -94,15 +95,16 @@ import { Route as SettingsTeamPeople } from "@/routes/_authed/settings/team/peop
 import { Route as SettingsTeamPermissionsDescribe } from "@/routes/_authed/settings/team/permissions.describe";
 import { Route as SettingsTeamPlatform } from "@/routes/_authed/settings/team/platform";
 import { Route as SignInDetail } from "@/routes/_authed/sign-in/$requestId";
+import { Route as LegalText } from "@/routes/legal.$document";
 import {
   type RouteReport,
   report,
   scanRoute,
 } from "../../scripts/acceptance/i18n-scan";
 import { addressOf, SCANNED } from "./i18n-route-table";
+import { editRoute } from "./route-sandbox";
 import { settleReactWork } from "./settle-react-work";
 import { seedTeamAdmin } from "./team-admin-client";
-import { editRoute } from "./route-sandbox";
 
 /**
  * DoD-7：主路径路由的 DOM 扫描，纯英文文字行 = 0。
@@ -226,6 +228,8 @@ const ROUTES = new Map<string, unknown>([
   ["/settings/connections/skills/$slug", SettingsSkillDetail],
   ["/settings/models/components/$name", ModelsComponentDetail],
   ["/sign-in/$requestId", SignInDetail],
+  ["/legal-consent", LegalConsent],
+  ["/legal/$document", LegalText],
 ]);
 
 /* 扫表说扫哪些，这里就必须挂着哪些：挂少了下面画不出来，挂多了会扫一台不存在的页面。 */

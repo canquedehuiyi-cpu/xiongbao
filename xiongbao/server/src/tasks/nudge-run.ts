@@ -16,6 +16,7 @@ import {
   waitingSinceOf,
 } from "./delivery-checker";
 import type { TaskEventActor } from "./events";
+import { NUDGE_RUN_PREFIX } from "./initiator";
 
 export { handoverText };
 
@@ -171,9 +172,9 @@ export function createNudgeRuns(deps: NudgeRunsDeps): NudgeRuns {
         { threadId: card.threadRef, agentId: card.agentId },
         text,
         {
-          source: `task-nudge:${taskId}`,
+          source: `${NUDGE_RUN_PREFIX}${taskId}`,
           taskId,
-          initiator: { kind: "routine", id: `task-nudge:${taskId}` },
+          initiator: { kind: "routine", id: `${NUDGE_RUN_PREFIX}${taskId}` },
           messagePrefix: "task-nudge",
         },
       );

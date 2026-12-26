@@ -1,4 +1,25 @@
 import { authClient, serverUrl } from "./auth";
+import { CONSENT_REFUSED_MESSAGE, isConsentRefusal } from "./consent";
+
+/** The server said no: the sentence to show, and the status for a screen that answers one differently. */
+export class RequestError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+let consentRefused: (() => void) | undefined;
+/** Runs `listener` when a request is refused because the published terms changed. Returns how to stop. */
+export function onConsentRefused(listener: () => void) {
+  consentRefused = listener;
+  return () => {
+    if (consentRefused === listener) consentRefused = undefined;
+  };
+}
+
 export async function api<T>(
   path: string,
   input?: { method?: string; body?: unknown; signal?: AbortSignal },
@@ -28,17 +49,34 @@ export async function api<T>(
     if (!response.ok) throw new Error(`Request failed (${response.status}).`);
     throw new Error(`Unreadable response (${response.status}).`);
   }
-  if (!response.ok)
-    throw new Error(
+  if (!response.ok) {
+    if (isConsentRefusal(body)) {
+      consentRefused?.();
+      throw new RequestError(CONSENT_REFUSED_MESSAGE, response.status);
+    }
+    throw new RequestError(
       body &&
         typeof body === "object" &&
         "error" in body &&
         typeof body.error === "string"
         ? body.error
         : `Request failed (${response.status}).`,
+      response.status,
     );
+  }
   return body as T;
 }
+/** `GET /api/legal`: who publishes the terms and the privacy policy, and the version in force. */
+export type LegalSummary =
+  | { published: false }
+  | {
+      published: true;
+      version: string;
+      /** Sent back as it came when the person agrees: it changes with the texts, even under one version. */
+      revision: string;
+      effectiveDate: string;
+      operator: { name: string };
+    };
 export type Conversation = {
   id: string;
   name: string;

@@ -18,6 +18,7 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import { answeredBy, answerMessageId } from "@xiongbao/shared/handoff-markers";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { keepLease } from "@xiongbao/toolkit/lease";
 import type { ThreadLock, TurnAdmission } from "@xiongbao/toolkit/ports";
 import { THREAD_LOCK_TTL_SECONDS } from "@xiongbao/toolkit/runtime/thread-lock";
@@ -27,6 +28,7 @@ import type { AuditInitiator } from "../audit";
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { markModelFree } from "../threads/model-free";
+import { onlyStopped, saidAll } from "../threads/stopped-runs";
 import { suppressRunnerCard } from "../threads/unattended-card";
 import { RUN_ASSERTION_PROP } from "./callback-token";
 import type { HandoffDelivery, HandoffWork } from "./handoff-runner";
@@ -222,7 +224,7 @@ export function createHandoffDelivery(options: {
   } = options;
 
   return {
-    async deliver({ work, message, shown, assertion }) {
+    async deliver({ work, message, shown, assertion, runId: asRun }) {
       /*
        * Admitted before anything else, as every headless turn is: refused if the person paused the
        * Bot while this hop waited, or if "Use Bots" or the model allowlist refuse it, before the Bot
@@ -404,7 +406,10 @@ export function createHandoffDelivery(options: {
          * gateway will check every streamed event against, so using the local one would be claiming to
          * be a run that does not exist.
          */
-        const requested = { threadId: where.threadId, runId: newRunId() };
+        const requested = {
+          threadId: where.threadId,
+          runId: asRun ?? newRunId(),
+        };
         /*
          * Waited for, a little, when somebody else is running in it. An answer going home usually
          * lands while the Bot that asked is still finishing the sentence that said it had asked,
@@ -441,6 +446,8 @@ export function createHandoffDelivery(options: {
          */
         let card: string | undefined;
         let answered = false;
+        /** Stopped by its person half-way (`threads/stopped-runs.ts`): it goes back as far as it got. */
+        let stopped = false;
 
         /*
          * THE CONVERSATION GOES ON THE AGENT, NOT IN THE RUN.
@@ -599,8 +606,19 @@ export function createHandoffDelivery(options: {
                     ? "and never reached its model"
                     : `after ${seen.count} events, the last ${seen.last}`
                 }`,
+              (error) => onlyStopped(runId, error),
             ),
           );
+          // Stopped because its person's access went, it ends like one that answered, with half of it said.
+          // An answer carried home is whole already, whatever was cut since.
+          if (!spoken)
+            stopped = !(await saidAll({
+              runId,
+              ownerUserId: work.actorId,
+              agentId: work.toBotId,
+            }));
+          // What it had said is carried back, marked as half of an answer.
+          if (stopped && said.length > 0) said.unshift(RUN_ENDED_EARLY);
           answered = true;
           /*
            * The model the hop ran on, on the row its card reads (story H4) — the gate never saw it.
@@ -650,6 +668,7 @@ export function createHandoffDelivery(options: {
                 tenantId: work.actorId,
                 runRef: runId,
                 failed: !answered,
+                stopped,
               })
               .catch(() => {});
           }
@@ -852,7 +871,7 @@ const LOCK_RENEW_EVERY_MS = 30_000;
  * next; a conversation busy for longer than this is a person's own run, and the queue's retry is
  * the right wait for that.
  */
-const BUSY_WAIT_MS = 30_000;
+const BUSY_WAIT_MS = 5_000;
 /** The first look again, doubled each time up to the second figure. */
 const BUSY_RETRY_FIRST_MS = 250;
 const BUSY_RETRY_MAX_MS = 2_000;
@@ -920,6 +939,8 @@ function settled(
   stop: () => Promise<unknown> | undefined,
   /** Written when the deadline passes, so it can say how far the run had got by then. */
   timedOut: () => string,
+  /** Whether the run's error only says that it was stopped, which is not a failure to try again. */
+  wasStopped: (error: BaseEvent) => boolean,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     let failure: Error | undefined;
@@ -966,10 +987,10 @@ function settled(
     subscription = events.subscribe({
       next: (event) => {
         if (event.type === EventType.RUN_ERROR) {
-          failure = new Error(
+          const message =
             (event as { message?: string }).message ??
-              "the run ended in an error",
-          );
+            "the run ended in an error";
+          if (!wasStopped(event)) failure = new Error(message);
         }
       },
       // A run that ends because it was stopped is the pause's outcome, not an answer.

@@ -3,7 +3,10 @@ import type { MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import type { AppVariables } from "../src/auth/guards";
 import { createRoutineRoutes } from "../src/routines/routes";
-import { createRoutineRunner } from "../src/routines/runner";
+import {
+  createRoutineRunner,
+  ROUTINE_PAUSED_REASON,
+} from "../src/routines/runner";
 import { RoutineRefusedError, type RoutineStore } from "../src/routines/store";
 import { isTenantFramed, requireTenant } from "../src/tenant/context";
 
@@ -152,7 +155,7 @@ test("the runner fails closed: a paused routine's run is skipped without a turn"
   await runner.run("routine_run_1");
   expect(turns).toBe(0);
   expect(finished).toEqual([
-    ["routine_run_1", "skipped", "the routine is paused"],
+    ["routine_run_1", "skipped", ROUTINE_PAUSED_REASON],
   ]);
 });
 

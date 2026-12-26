@@ -16,8 +16,12 @@ import {
   issueSessionToken,
   OPEN_TOKEN_TTL_MS,
   readOpenToken,
+  readSessionToken,
+  renewedWithinCap,
 } from "../src/content/token";
+import { configureConsentGate } from "../src/legal/gate";
 import { createOriginGuard } from "../src/request-trust";
+import { type SignInFrame, withSignInFrame } from "../src/tenant/sign-in-frame";
 
 const KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 const T0 = 1_800_000_000_000;
@@ -59,6 +63,7 @@ function build(
     stat?: (seat: unknown, input: { path: string }) => Promise<Stat>;
     allow?: boolean;
     audit?: boolean;
+    frame?: SignInFrame;
   } = {},
 ) {
   const audits: AuditEventInput[] = [];
@@ -112,6 +117,9 @@ function build(
         }),
   });
   const app = new Hono<{ Variables: AppVariables }>();
+  const { frame } = over;
+  if (frame)
+    app.use((_, next) => withSignInFrame(() => Promise.resolve(frame), next));
   app.route("/api/computers", routes);
   return { app, audits, authorized, statted };
 }
@@ -275,6 +283,27 @@ describe("POST /api/computers/:botId/open", () => {
         born: T0,
       });
     });
+
+    test.each([
+      ["with a company token", { userId: "p1", byToken: true }, true],
+      ["with a session", { userId: "p1" }, undefined],
+      ["someone else's token", { userId: "p2", byToken: true }, undefined],
+    ] as const)(
+      "opened %s: the link says so, for as long as it is renewed",
+      async (_, who, byToken) => {
+        const { app } = build({ frame: { ...who, via: "own" } });
+        const { url } = (await (await open(app, dirBody())).json()) as {
+          url: string;
+        };
+        const opened = readOpenToken(url.split("/__open/")[1], KEY, T0);
+        const renewed = opened && renewedWithinCap(opened, T0 + 60_000);
+        const read =
+          renewed &&
+          readSessionToken(issueSessionToken(renewed, KEY), KEY, T0 + 60_000);
+        expect(read?.person).toBe("p1");
+        expect(read?.byToken).toBe(byToken);
+      },
+    );
 
     test("an https request gives an https link, and a forwarded protocol header is not believed", async () => {
       const { app } = build();
@@ -454,6 +483,9 @@ function realAccess(
     live?: boolean;
     role?: "user" | "admin" | null;
     canUse?: boolean;
+    signedOutSince?: Parameters<
+      typeof createContentAccess
+    >[0]["signedOutSince"];
   } = {},
 ) {
   const artifact: ArtifactAccessDeps = {
@@ -487,6 +519,7 @@ function realAccess(
     seatFor: async (botId, personId) => personSeat(personId, botId),
     artifact,
     roleOf: async () => (setup.role === undefined ? "user" : setup.role),
+    ...(setup.signedOutSince ? { signedOutSince: setup.signedOutSince } : {}),
   });
 }
 const member = { id: "m2", role: "user" } as const;
@@ -674,6 +707,44 @@ describe("stillAllowed", () => {
         grant({ target: { kind: "app", port: 4000, path: "" } }),
       ),
     ).toBe(false);
+  });
+
+  test("a link made earlier stops holding while the person has new terms to agree to", async () => {
+    let agreed = false;
+    configureConsentGate({
+      version: "content-open",
+      contentDigest: "",
+      due: async (id) => id === "m2" && !agreed,
+    });
+    try {
+      expect(await realAccess().stillAllowed(grant())).toBe(false);
+      expect(
+        await realAccess().stillAllowed(grant({ person: "owner-1" })),
+      ).toBe(true);
+      agreed = true;
+      expect(await realAccess().stillAllowed(grant())).toBe(true);
+    } finally {
+      configureConsentGate(undefined);
+    }
+  });
+
+  test("whether the person was signed out since is asked with when, and how, the page was opened", async () => {
+    const asked: unknown[] = [];
+    const access = realAccess({
+      signedOutSince: async (...question) => {
+        asked.push(question);
+        return !question[2];
+      },
+    });
+    const born = T0 - 60_000;
+    expect(await access.stillAllowed(grant({ born }))).toBe(false);
+    expect(await access.stillAllowed(grant({ born, byToken: true }))).toBe(
+      true,
+    );
+    expect(asked).toEqual([
+      ["m2", new Date(born), undefined],
+      ["m2", new Date(born), true],
+    ]);
   });
 
   test("a card grant fails once the card no longer lists the folder", async () => {

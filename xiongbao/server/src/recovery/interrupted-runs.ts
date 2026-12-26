@@ -37,6 +37,7 @@ import {
   TURN_INTERRUPTED_EVENT,
 } from "../../../shared/turn-notices";
 import type { Database } from "../db/client";
+import { loggable } from "../db/query-failure";
 import {
   threadRunEvents,
   threadRunLiveness,
@@ -49,6 +50,11 @@ import { FLUSH_EVERY_MS } from "../threads/run-event-writer";
 
 /** A `running` turn whose heartbeat is older than this has no process behind it: six missed beats. */
 export const RUN_STALE_MS = FLUSH_EVERY_MS * 6;
+/**
+ * What `thread_runs.event_count` says of a turn that only holds its conversation (`PostgresAgentRunner.hold`)
+ * and has not begun. Its first event puts the real count there.
+ */
+export const HELD_EVENT_COUNT = -1;
 /** How often a replica looks. A restarted conversation hears within `RUN_STALE_MS` plus this. */
 export const INTERRUPT_SWEEP_MS = 15_000;
 
@@ -249,6 +255,17 @@ export async function interruptStaleRuns(deps: InterruptDeps): Promise<number> {
             .returning({ id: threadRunLiveness.runId });
           // Another replica closed it first, or its process came back and wrote again.
           if (!claimed) return false;
+          // It never began, so nothing was interrupted: whatever held it is done again from its queue.
+          const [unbegun] = await transaction
+            .delete(threadRuns)
+            .where(
+              and(
+                eq(threadRuns.id, run.id),
+                eq(threadRuns.eventCount, HELD_EVENT_COUNT),
+              ),
+            )
+            .returning({ id: threadRuns.id });
+          if (unbegun) return false;
           const rows = await transaction
             .select({ seq: threadRunEvents.seq, event: threadRunEvents.event })
             .from(threadRunEvents)
@@ -302,14 +319,18 @@ export async function interruptStaleRuns(deps: InterruptDeps): Promise<number> {
         threadId: run.threadId,
       };
       await Promise.resolve(deps.closeCard?.(ref)).catch((error) =>
-        console.error("interrupted turn's card not closed", run.id, error),
+        console.error(
+          "interrupted turn's card not closed",
+          run.id,
+          loggable(error),
+        ),
       );
       await Promise.resolve(deps.closed?.(ref)).catch((error) =>
-        console.error("interrupted turn not adopted", run.id, error),
+        console.error("interrupted turn not adopted", run.id, loggable(error)),
       );
     } catch (error) {
       // One turn that cannot be closed must not keep the others from it; the next pass tries again.
-      console.error("interrupted turn not closed", run.id, error);
+      console.error("interrupted turn not closed", run.id, loggable(error));
     }
   }
   return closed;

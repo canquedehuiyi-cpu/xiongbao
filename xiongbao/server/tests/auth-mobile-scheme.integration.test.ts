@@ -18,6 +18,7 @@ const config = {
     trustedOrigins: [],
     initialAdminEmails: [],
     allowedEmailDomains: [],
+    signUp: "open",
     google: { clientId: "id", clientSecret: "secret" },
   },
   keyEncryptionKey: Buffer.alloc(32, 7).toString("base64"),

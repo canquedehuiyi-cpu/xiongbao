@@ -17,6 +17,10 @@
  * roster preview names the coworker. Per-message attribution needs a speaker field in the stored
  * messages and is left for a later change; see the package notes.
  *
+ * ONE AT A TIME IN A CONVERSATION. Whatever the server is doing there already, a dispatch waits for it
+ * (`hold`): its card stays open, its item goes back on the queue uncounted, and everything asked before a
+ * turn starts is asked again at the next try. Only a turn that never started is ever put back.
+ *
  * NOTHING IS REPLAYED. The queue hands an item out at most once (`maxAttempts: 1`): a turn may already
  * have spent money or called a tool when its process died, so a crashed dispatch is closed by the
  * restart sweep (`tasks/reclaim.ts`, which recognises a dispatch card by this queue's ledger row)
@@ -29,7 +33,8 @@
  */
 import { createHash } from "node:crypto";
 import type { Message } from "@ag-ui/client";
-import { and, eq } from "drizzle-orm";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import { and, eq, inArray } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import type { AgentActor } from "../agents/profile-types";
@@ -37,7 +42,7 @@ import { PERSON_INITIATOR } from "../audit";
 import type { AppVariables } from "../auth/guards";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
 import type { Database } from "../db/client";
-import { workItems } from "../db/schema";
+import { tasks, workItems } from "../db/schema";
 import { QuotaExceeded } from "../quota/limits";
 import type { TurnRunner } from "../routines/runner";
 import {
@@ -47,7 +52,19 @@ import {
 import type { TaskProjector } from "../tasks/projector";
 import { DISPATCH_LEDGER_KIND } from "../tasks/reclaim";
 import { runAsTenant } from "../tenant/context";
+import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
+import {
+  backToWaiting,
+  conversationBusy,
+  type HoldConversation,
+  NEVER_FREE_REASON,
+  type Try,
+  WAIT_AT_MOST_MS,
+  waitingFrom,
+} from "../threads/one-at-a-time";
+import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
+import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 
 /** The work-queue kind of a dispatched turn. `tasks/reclaim.ts` reads it as the dispatch ledger. */
 export const CHANNEL_DISPATCH_KIND = DISPATCH_LEDGER_KIND;
@@ -79,8 +96,36 @@ export function channelDispatched(
     });
 }
 
-/** Long enough for a whole turn and its grace (`run-turn.ts`: five minutes plus five seconds). */
-export const CHANNEL_DISPATCH_LEASE_MS = 15 * 60_000;
+/**
+ * Whether a dispatch that waited is still to be done: the person may have ended its card meanwhile.
+ * One whose card was never filed has nothing that says otherwise. Asked in the person's frame.
+ */
+export function dispatchStillWanted(
+  database: Pick<Database, "select">,
+): (tenantId: string, runId: string) => Promise<boolean> {
+  return (tenantId, runId) =>
+    runAsTenant(tenantId, async () => {
+      const [ended] = await database
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(
+          and(
+            eq(tasks.tenantId, tenantId),
+            eq(tasks.runRef, runId),
+            inArray(tasks.status, ["done", "failed", "cancelled"]),
+          ),
+        )
+        .limit(1);
+      return ended === undefined;
+    });
+}
+
+/**
+ * Renewed while the turn runs (`holdWhileWorking`), so a turn may last as long as it does. Short, because
+ * the conversation's next dispatch waits behind this one, and behind one whose process died until the
+ * lease is over.
+ */
+export const CHANNEL_DISPATCH_LEASE_MS = 2 * 60_000;
 
 /** A non-member, an unknown channel and a coworker the caller cannot use all read the same. */
 export class ChannelDispatchNotFoundError extends Error {
@@ -135,10 +180,13 @@ const payloadSchema = z.object({
   agentId: z.string().min(1),
   text: z.string().min(1),
   messageId: z.string().min(1),
+  /** Since when this dispatch, first in its line, has found the conversation in use (`waitingFrom`). */
+  waitingSince: z.number().optional(),
+  askedAt: z.number().optional(),
 });
 
 export type ChannelDispatchDeps = {
-  queue: Pick<WorkQueue, "offer" | "claim" | "finish">;
+  queue: Pick<WorkQueue, "offer" | "claim" | "finish" | "release" | "renew">;
   /** This replica's name on the queue. */
   owner: string;
   board: Pick<TaskProjector, "opened" | "finished" | "needsAction">;
@@ -152,6 +200,13 @@ export type ChannelDispatchDeps = {
   /** The person, as the turn runs them. The role is read rather than assumed. */
   actorFor(ownerUserId: string): Promise<AgentActor>;
   runTurn: TurnRunner;
+  /**
+   * Take the conversation for the turn, or refuse (`threads/one-at-a-time.ts`): a dispatch never stops
+   * what the server is already doing in the conversation, it waits for it. Absent, nothing is asked.
+   */
+  hold?: HoldConversation;
+  /** Whether the dispatch is still to be done ({@link dispatchStillWanted}). Absent, it is. */
+  stillWanted?(tenantId: string, runId: string): Promise<boolean>;
   /**
    * Say in the channel what came of it, as the channel's own coworker (the only one a 1:1 channel
    * admits on its roster line). This is what moves the roster and makes an open transcript re-read
@@ -265,11 +320,14 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
     }
   }
 
+  /** Answers "busy" when another turn has the conversation: nothing was done, and it is to be asked again. */
   async function run(
     tenantId: string,
     runId: string,
     payload: z.infer<typeof payloadSchema>,
-  ) {
+    waitingSince: number,
+    taken: Try,
+  ): Promise<"busy" | undefined> {
     const actor = await deps.actorFor(payload.ownerUserId);
     const channel = await deps.channel(actor, payload.channelId);
     const bot = channel ? await deps.bot(actor, payload.agentId) : null;
@@ -277,6 +335,11 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
       // Left the conversation, or lost the coworker, while this waited: nothing runs, and the card
       // (if the request opened one) says so instead of staying "in progress".
       await closeCard(tenantId, runId, true);
+      return;
+    }
+    if (await stoppedInQueue(tenantId)) {
+      await closeCard(tenantId, runId, true);
+      await say(actor, channel, runId, `${bot.name}：${QUEUED_CUT_REASON}`);
       return;
     }
     let carded = false;
@@ -300,8 +363,31 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
       });
     }
 
-    await deps.busy?.(channel.threadId, true).catch(() => undefined);
+    // Called off while it waited: its card already says so.
+    if ((await deps.stillWanted?.(tenantId, runId)) === false) return;
+
+    /** Called off: the conversation was in use for longer than anything should be. */
+    const waitedTooLong = async () => {
+      if (Date.now() - waitingSince < WAIT_AT_MOST_MS) return false;
+      if (carded) await closeCard(tenantId, runId, true);
+      await say(
+        actor,
+        channel,
+        runId,
+        `${bot.name} 没有开始这次任务：${NEVER_FREE_REASON}`,
+      );
+      return true;
+    };
+    // Not signalled while it waits: the dot is the turn's that runs there now.
+    let signalled = false;
     try {
+      taken.held = await deps.hold?.({
+        threadId: channel.threadId,
+        runId,
+        agentId: bot.id,
+      });
+      signalled = true;
+      await deps.busy?.(channel.threadId, true).catch(() => undefined);
       const userMessage: Message = {
         id: `dispatch-user:${runId}`,
         role: "user",
@@ -321,6 +407,8 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         // A round of the card the person handed over: no page is drawing for it (`asBoardTurn`).
         boardCard: true,
       });
+      // Stopped half-way by its person: not finished, and half a reply is not said as one.
+      if (result.stopped) throw new Error(RUN_ENDED_EARLY);
       if (carded) await closeCard(tenantId, runId, false);
       await say(actor, channel, runId, `${bot.name}：${result.replyText}`);
     } catch (error) {
@@ -355,15 +443,27 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         );
         return;
       }
+      /*
+       * Another turn has the conversation, or the person wrote in it as this was about to start. Or it
+       * could not be asked for, by one that waits already: nothing of it ran either.
+       */
+      const unasked =
+        deps.hold && !taken.held && payload.waitingSince !== undefined;
+      if (conversationBusy(error) || unasked)
+        return (await waitedTooLong()) ? undefined : "busy";
       if (carded) await closeCard(tenantId, runId, true);
       await say(
         actor,
         channel,
         runId,
-        `${bot.name} 没有完成这次任务：${reasonOf(error)}`,
+        (await stoppedInQueue(tenantId))
+          ? `${bot.name}：${QUEUED_CUT_REASON}`
+          : `${bot.name} 没有完成这次任务：${reasonOf(error)}`,
       );
     } finally {
-      await deps.busy?.(channel.threadId, false).catch(() => undefined);
+      await taken.held?.release();
+      if (signalled)
+        await deps.busy?.(channel.threadId, false).catch(() => undefined);
     }
   }
 
@@ -419,13 +519,29 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         kind: CHANNEL_DISPATCH_KIND,
         owner: deps.owner,
         leaseMs: CHANNEL_DISPATCH_LEASE_MS,
+        // One conversation's dispatches in the order they were given.
+        oneAtATimeBy: "channelId",
         limit: 1,
         // Handed out once, ever: a second attempt could only be a replay of a turn that may have run.
         maxAttempts: 1,
+        // Asked for once, so new terms published meanwhile hold it: that one try is not theirs to use up.
+        keepUntilAgreed: true,
       });
       if (!item) return false;
       const tenantId = item.tenantId;
-      await runAsTenant(tenantId, async () => {
+      const mine = { kind: item.kind, key: item.key, owner: deps.owner };
+      const letGo = holdWhileWorking(deps.queue, {
+        ...mine,
+        leaseMs: CHANNEL_DISPATCH_LEASE_MS,
+      });
+      const turn = async () => {
+        /** Put back to wait for its conversation, not done with. */
+        let waits = false;
+        const since = waitingFrom(item.payload);
+        const wait = async () => {
+          waits = await backToWaiting(deps.queue, mine, { since });
+        };
+        const taken: Try = {};
         try {
           const parsed = payloadSchema.safeParse(item.payload);
           if (!parsed.success) {
@@ -436,22 +552,34 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
             log("channel-dispatch-tenant-mismatch", { runId: item.key });
             await closeCard(tenantId, item.key, true);
           } else {
-            await run(tenantId, item.key, parsed.data);
+            const outcome = await run(
+              tenantId,
+              item.key,
+              parsed.data,
+              since,
+              taken,
+            );
+            if (outcome === "busy") await wait();
           }
         } catch (error) {
           log("channel-dispatch-error", {
             runId: item.key,
             reason: reasonOf(error),
           });
-          await closeCard(tenantId, item.key, true);
+          // One that waited and still has not begun loses nothing to a dropped connection.
+          if (
+            item.payload.waitingSince !== undefined &&
+            !taken.held &&
+            Date.now() - since < WAIT_AT_MOST_MS
+          )
+            await wait().catch(() => undefined);
+          if (!waits) await closeCard(tenantId, item.key, true);
         } finally {
-          await deps.queue.finish({
-            kind: item.kind,
-            key: item.key,
-            owner: deps.owner,
-          });
+          letGo();
+          if (!waits) await deps.queue.finish(mine);
         }
-      });
+      };
+      await runAsTenant(tenantId, () => withQueuedSignIn(item, tenantId, turn));
       return true;
     },
   };
