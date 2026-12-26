@@ -119,7 +119,7 @@ function markUnsure(toolCallId: string): void {
 
 /** What a card says then, in place of saying that the employee is on it. */
 export const UNSURE_CARRIED_ON =
-  "网络断了一下，不确定刚才那一句有没有送到，员工可能已经接着做了。没有动静的话，再跟他说一次。";
+  "不确定刚才那一句有没有送到，员工可能已经接着做了。没有动静的话，再跟他说一次。";
 
 /** What this card said for the person never reached the server: going on is theirs to press again. */
 function notCarriedOn(toolCallId: string): void {

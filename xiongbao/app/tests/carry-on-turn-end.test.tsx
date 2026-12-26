@@ -114,9 +114,10 @@ let stopFailsAs: "slow" | "offline" | 502 | 403 = "slow";
 /** 页面替他说的那一句，头几次没有送到服务器。 */
 let sayFails = 0;
 /** 服务器怎么不收的：直接拒绝，或者没有开始那一轮就报错（额度用完、没有模型）。 */
-let sayFailsAs: 503 | "run error" = 503;
-/** 送出去以后断的：根本没有回话、回话开了头就断、已经开始了才断。 */
-type Broken = "no answer" | "cut" | "begun";
+type NotTaken = 503 | "quota_exceeded" | "model_not_connected";
+let sayFailsAs: NotTaken = 503;
+/** 送出去以后断的：没有回话、回话开了头就断、员工收下了一直没有出声（服务器等不下去）、开始了才断。 */
+type Broken = "no answer" | "cut" | "stalled" | "begun";
 let sayBreaks: Broken | null = null;
 /** 这一轮跑起来以后，收件箱里有什么。 */
 let waiting: { requests: unknown[]; questions: unknown[] } | "unreadable";
@@ -230,7 +231,9 @@ beforeAll(() => {
         if (sayFails-- > 0)
           return sayFailsAs === 503
             ? NativeResponse.json({}, { status: 503 })
-            : sse([{ type: "RUN_ERROR", message: "这个月的任务用完了" }]);
+            : sse([
+                { type: "RUN_ERROR", message: "没有开始", code: sayFailsAs },
+              ]);
         if (sayBreaks === "no answer") throw new TypeError("Failed to fetch");
         if (sayBreaks === "cut")
           return new NativeResponse(
@@ -240,6 +243,14 @@ beforeAll(() => {
             }),
             { headers: { "content-type": "text/event-stream" } },
           );
+        if (sayBreaks === "stalled")
+          return sse([
+            {
+              type: "RUN_ERROR",
+              message: "这位员工没有回应",
+              code: "AGENT_STREAM_STALLED",
+            },
+          ]);
         if (sayBreaks)
           return sse([
             { type: "RUN_STARTED", ...run },
@@ -552,7 +563,7 @@ test("connected from the card after a turn that ended as turns do: the task goes
   expect(words()).toHaveLength(2);
 }, 20_000);
 
-for (const how of [503, "run error"] as const)
+for (const how of [503, "quota_exceeded", "model_not_connected"] as const)
   test(`the server did not take the sentence (${how}): the card does not say the employee is on it, and theirs to press again`, async () => {
     answer = (run) => {
       replay = [
@@ -599,7 +610,7 @@ test("the connection broke after the turn had begun: it reached the server, so i
   expect(view.queryByRole("button", { name: "继续刚才的事" })).toBeNull();
 }, 20_000);
 
-for (const how of ["no answer", "cut"] as const)
+for (const how of ["no answer", "cut", "stalled"] as const)
   test(`the line broke (${how}) before anything came back: the server may be at it, so the card says it does not know and nothing is said twice`, async () => {
     answer = plainTurn;
     const view = render(page());

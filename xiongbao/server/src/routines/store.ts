@@ -276,6 +276,9 @@ export type RoutinePatch = Partial<{
   enabled: boolean;
 }>;
 
+/** The server switched it off after too many failures, or an employee did on its own: nobody took anything back. */
+type ByItself = { byItself?: boolean };
+
 export type RoutineStore = {
   create(input: RoutineInput): Promise<Routine>;
   /**
@@ -293,8 +296,9 @@ export type RoutineStore = {
     ownerUserId: string,
     id: string,
     patch: RoutinePatch,
+    options?: ByItself,
   ): Promise<Routine>;
-  remove(ownerUserId: string, id: string): Promise<void>;
+  remove(ownerUserId: string, id: string, options?: ByItself): Promise<void>;
   /**
    * Record that this routine runs this goal, when it records none yet: its firing ran the goal with
    * `run_goal`. False when it is not this owner's and Bot's routine, or already records a goal.
@@ -305,12 +309,11 @@ export type RoutineStore = {
     routineId: string,
     goalId: string,
   ): Promise<boolean>;
-  /** `byItself`: the server switches it off after too many failures, which takes nothing back. */
   setEnabled(
     ownerUserId: string,
     id: string,
     enabled: boolean,
-    options?: { byItself: true },
+    options?: ByItself,
   ): Promise<void>;
   /**
    * Run now (the page's Test): opens a run row for the owner's own enabled routine. Refused for a
@@ -857,7 +860,7 @@ export function createRoutineStore(database: Database): RoutineStore {
     ownerUserId: string,
     id: string,
     patch: RoutinePatch,
-    { byItself = false } = {},
+    { byItself = false }: ByItself = {},
   ): Promise<Routine> {
     const { enabled: _enabled, title: _title, ...content } = patch;
     const edited = Object.values(content).some((value) => value !== undefined);
@@ -949,7 +952,7 @@ export function createRoutineStore(database: Database): RoutineStore {
   }
 
   return {
-    update: (ownerUserId, id, patch) => update(ownerUserId, id, patch),
+    update,
 
     conversationFor: (ownerUserId, agentId, wanted) =>
       resolveChannel(ownerUserId, agentId, wanted),
@@ -1129,7 +1132,7 @@ export function createRoutineStore(database: Database): RoutineStore {
       );
     },
 
-    async remove(ownerUserId, id) {
+    async remove(ownerUserId, id, { byItself = false } = {}) {
       // Hard, unlike a channel: nothing reads a routine that was deleted, and its runs cascade.
       await database.transaction(async (transaction) => {
         const deleted = await transaction
@@ -1139,9 +1142,10 @@ export function createRoutineStore(database: Database): RoutineStore {
           )
           .returning({ id: routines.id });
         if (deleted.length === 0) throw new RoutineNotFoundError();
-        await writeTakenBack(transaction, ownerUserId, `routine:${id}`, {
-          why: "routine",
-        });
+        if (!byItself)
+          await writeTakenBack(transaction, ownerUserId, `routine:${id}`, {
+            why: "routine",
+          });
       });
     },
 

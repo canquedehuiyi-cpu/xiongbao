@@ -165,7 +165,7 @@ import {
 import { useEveryModel } from "@/lib/models/choices";
 import { useConversationModel } from "@/lib/models/run-model";
 import { useSkillCommands } from "@/lib/plugins/skill-commands";
-import { reportIfQuotaError } from "@/lib/quota/guidance";
+import { QUOTA_RUN_ERROR_CODE, reportIfQuotaError } from "@/lib/quota/guidance";
 import { publishedSandboxedQueryOptions } from "@/lib/sandboxed/queries";
 import { useUserPreferences } from "@/lib/settings/message-list";
 import { useDeliveryChatEvents } from "@/lib/tasks/use-delivery-chat-events";
@@ -240,6 +240,12 @@ class NotHeardError extends Error {
 }
 /** Answered by something in front of the server, which gave up on it with the request perhaps passed on. */
 const PASSED_ON = [502, 504, 520, 522, 524];
+/** What the server says of a turn it never began. Any other error may come from an employee who took it on. */
+const NOT_BEGUN: unknown[] = [
+  QUOTA_RUN_ERROR_CODE,
+  "token_budget_exceeded",
+  "model_not_connected",
+];
 
 type ChannelActivitySignature = {
   agentId: string;
@@ -1472,9 +1478,8 @@ export function ChannelChat({
       onRunStartedEvent: () => {
         begun = true;
       },
-      // Said by the server before it began the turn: a month's tasks used up, no model, another turn running.
-      onRunErrorEvent: () => {
-        refused = true;
+      onRunErrorEvent: ({ event }) => {
+        refused = NOT_BEGUN.includes(event.code);
       },
       onRunFailed: ({ error }) => {
         const { status } = error as { status?: unknown };

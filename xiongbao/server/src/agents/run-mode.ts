@@ -1,4 +1,5 @@
 import type { RunMode } from "@xiongbao/shared/bot-prompt";
+import { currentApprovalContext } from "@xiongbao/toolkit/continuation";
 import type { AuditInitiator } from "../audit";
 import { isProactiveInitiator } from "../proactive/initiator";
 
@@ -34,3 +35,11 @@ export function runModeOf(
 export function isUnattended(mode: RunMode | undefined): boolean {
   return mode !== undefined && mode !== "attended";
 }
+
+/**
+ * Whether the tool being called is an employee's own doing: its turn is one nobody is watching. What it
+ * switches off then is its own decision, not the person taking back what they had asked for
+ * (`threads/called-off.ts`).
+ */
+export const inTurnOfItsOwn = () =>
+  isUnattended(runModeOf(currentApprovalContext()?.initiator));

@@ -141,11 +141,24 @@ export async function askedAt(
   return (asked as { at: string }).at;
 }
 
-/** What had arranged a turn, in one word: a goal, a routine, an automation's firing, a crew's run. */
+/** Before the word of what had arranged a colleague's turn: the work was handed to them. */
+const HANDED = "handed/";
+
+/**
+ * What had arranged a turn, in one word: a goal, a routine, an automation's firing, a crew's run. With
+ * {@link HANDED} before it where a colleague does it.
+ */
 export function arrangementOf(
   asked: AuditInitiator | null | undefined,
 ): string | undefined {
-  const initiator = asked?.kind === "handoff" ? asked.origin : asked;
+  if (asked?.kind !== "handoff") return arrangedBy(asked);
+  const first = arrangedBy(asked.origin);
+  return first && HANDED + first;
+}
+
+function arrangedBy(
+  initiator: AuditInitiator | null | undefined,
+): string | undefined {
   if (initiator?.kind === "responsibility") return `goal:${initiator.id}`;
   if (initiator?.kind !== "routine") return undefined;
   const firing = firingOfInitiator(initiator);
@@ -160,8 +173,9 @@ export function arrangementOf(
 
 /**
  * Whether what had arranged this was switched off or deleted by the person. Not asked about a turn going
- * on: that is let finish. `off`: also when that was before the turn began and it is off still. A colleague
- * it was handed to begins later, and nobody asked for it again.
+ * on: that is let finish. `off`: also when that was before the turn began and it is off still, which goes
+ * for a colleague it was handed to: they begin later, and nobody asked for it again. A turn of its own that
+ * begins after it was switched off is one the person started, by answering what it had asked them.
  */
 function arrangementOff(
   tenantId: string,
@@ -214,7 +228,9 @@ export async function calledOff(
   about: About,
   marksSince: Moment = since,
 ): Promise<CalledOff | undefined> {
-  const { agentId, threadId, runId, by, decidedAt, deviceId } = work;
+  const { agentId, threadId, runId, decidedAt, deviceId } = work;
+  const handed = work.by?.startsWith(HANDED) ?? false;
+  const by = handed ? work.by?.slice(HANDED.length) : work.by;
   const cases: SQL[] = [];
   const when = (why: CalledOff, is: SQL) =>
     cases.push(sql`when ${is} then ${why}::text`);
@@ -228,7 +244,7 @@ export async function calledOff(
           tenantId,
           by,
           moment(marksSince),
-          about === "waiting" && !decidedAt,
+          about === "waiting" && handed && !decidedAt,
         )
       : undefined;
   // Going on with another computer takes back what was for the others: asked once it is known which this is.

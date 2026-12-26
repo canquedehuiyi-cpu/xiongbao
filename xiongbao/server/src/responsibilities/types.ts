@@ -363,6 +363,8 @@ export type ResponsibilityStore = {
     ownerUserId: string,
     id: string,
     status: ResponsibilityStatus,
+    /** `byItself`: an employee at work on its own pauses it, which takes nothing back for the person. */
+    options?: { byItself?: boolean },
   ): Promise<Responsibility>;
   recordProgress(
     ownerUserId: string,

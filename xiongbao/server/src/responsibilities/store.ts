@@ -286,7 +286,7 @@ export function createResponsibilityStore(
         return row;
       });
     },
-    async transition(ownerUserId, id, status) {
+    async transition(ownerUserId, id, status, { byItself = false } = {}) {
       if (!["active", "paused", "completed"].includes(status))
         throw new ResponsibilityRefusedError(
           "Choose active, paused or completed.",
@@ -303,8 +303,8 @@ export function createResponsibilityStore(
           throw new ResponsibilityRefusedError(
             reviewNeeded(REOPEN_NEEDS_REVIEW),
           );
-        // Not one the server pauses after too many failures (`pauseAfterFailures`): nobody took that back.
-        if (status === "paused")
+        // Nor one the server pauses after too many failures (`pauseAfterFailures`): nobody took that back.
+        if (status === "paused" && !byItself)
           await writeTakenBack(transaction, ownerUserId, `goal:${id}`, {
             why: "goal",
           });

@@ -58,7 +58,9 @@ import {
 } from "../src/devices/queued-results";
 import { createDeviceStore } from "../src/devices/store";
 import { GROUP_RUN_PREFIX } from "../src/pipeline/initiator";
+import { callTool, useRoutineTools } from "../src/plugins/builtin-routines";
 import { createResponsibilityStore } from "../src/responsibilities/store";
+import { responsibilityTools } from "../src/responsibilities/tools";
 import { createRoutineStore } from "../src/routines/store";
 import { createDelivery } from "../src/tasks/delivery";
 import { runAsTenant } from "../src/tenant/context";
@@ -682,6 +684,109 @@ const outcome = (step: Promise<unknown>) =>
     () => "queued",
     (error: Error) => error.message,
   );
+/** A turn an arrangement starts, and what a tool does that is called in it. */
+const inTurnOf = <T>(initiator: AuditInitiator, run: () => Promise<T>) =>
+  withApprovalContext(
+    { initiator, messages: [] } as unknown as ApprovalContinuation,
+    run,
+  );
+/** What an employee can switch off with its own tools. */
+const TOOLS: Record<
+  string,
+  { given: (here: World) => Promise<Arranged>; off: OffByTool }
+> = {
+  "pause_goal, in the goal's own run": {
+    given: goal,
+    off: (here, id) =>
+      goalTool(here, { responsibilityRunId: randomUUID() }).execute({ id }),
+  },
+  "pause_goal, in a turn": {
+    given: goal,
+    off: (here, id) => goalTool(here).execute({ id }),
+  },
+  update_routine: {
+    given: routine,
+    off: (here, id) =>
+      routineTool(here, "update_routine", { id, enabled: false }),
+  },
+  delete_routine: {
+    given: routine,
+    off: (here, id) => routineTool(here, "delete_routine", { id }),
+  },
+};
+type OffByTool = (here: World, id: string) => Promise<unknown>;
+function goalTool(here: World, run: { responsibilityRunId?: string } = {}) {
+  const tool = responsibilityTools({
+    store: goals,
+    engine: {} as never,
+    ownerUserId: here.tenant,
+    agentId: here.botId,
+    channelId: "",
+    ...run,
+  }).find(({ name }) => name === "pause_goal");
+  if (!tool) throw new Error("no such tool");
+  return tool;
+}
+async function routineTool(here: World, name: string, args: object) {
+  useRoutineTools(routines);
+  const said = await callTool(
+    { actorId: here.tenant, botId: here.botId },
+    name,
+    { ...args },
+  ).finally(() => useRoutineTools(null));
+  expect(said).not.toMatchObject({ isError: true });
+  return said;
+}
+for (const [what, { given, off }] of Object.entries(TOOLS)) {
+  test(`${what}: an employee that switches it off on its own takes nothing back`, async () => {
+    const here = await world(`own-${Object.keys(TOOLS).indexOf(what)}`);
+    const { id, by } = await given(here);
+    await here.asks("echo own", { by });
+    // Its own run calls the tool directly: that run is all there is to tell it by.
+    await here.as(() =>
+      what.endsWith("own run")
+        ? off(here, id)
+        : inTurnOf(by, () => off(here, id)),
+    );
+    await settle(5);
+    const { botId, threadId } = here.beside;
+    await here.asks("echo handed-off", {
+      in: here.beside,
+      by: handoffInitiator(here.botId, by),
+      runId: await here.turn(threadId, botId),
+    });
+    here.comesOnline();
+    await poll(() => here.ran.length > 1);
+    expect(here.ran.toSorted()).toEqual(["echo handed-off", "echo own"]);
+  });
+
+  if (!what.endsWith("own run"))
+    test(`${what}: done because its person says so in the conversation, it takes back what waited`, async () => {
+      const here = await world(`told-${Object.keys(TOOLS).indexOf(what)}`);
+      const { id, by } = await given(here);
+      await here.asks("echo own", { by });
+      await here.as(() =>
+        inTurnOf({ kind: "person", id: here.tenant }, () => off(here, id)),
+      );
+      here.comesOnline();
+      await poll(async () => (await queue.pending(here.target)) === 0);
+      expect(here.ran).toEqual([]);
+    });
+}
+
+for (const [what, { given, turns }] of Object.entries(SWITCHED))
+  test(`a ${what} switched off, and its person answers what its last turn had asked them: what that turn goes on to do is done`, async () => {
+    const here = await world(`answered-${what}`);
+    const { id, by } = await given(here);
+    await here.as(() => turns(here, id, false));
+    await settle(5);
+    // The turn an answer starts has the initiator of the one that asked (`approvals/questions.ts`).
+    await here.asks("echo answered", { by, runId: await here.turn() });
+    here.comesOnline();
+    await poll(() => here.ran.length > 0);
+    expect(here.ran).toEqual(["echo answered"]);
+  });
+
 for (const [what, { why, given, turns }] of Object.entries(SWITCHED)) {
   test(`a ${what} switched off, and a colleague it had handed work to begins only then: not left waiting. Switched on again: done`, async () => {
     const here = await world(`handed-${what}`);
@@ -736,7 +841,7 @@ for (const [what, { why, given, turns }] of Object.entries(SWITCHED)) {
   });
 }
 
-test("an automation run by hand after it was switched off: that is done", async () => {
+test("an automation run by hand after it was switched off: that is done, also what a colleague does for it", async () => {
   const here = await world("by-hand");
   const { id, by } = await firing(here, {});
   await here.as(() => automated.setEnabled(id, false));
@@ -744,9 +849,15 @@ test("an automation run by hand after it was switched off: that is done", async 
   const byHand = await here.as(() => fire(id, here));
   expect(byHand).not.toEqual(by);
   await here.asks("echo by-hand", { by: byHand, runId: await here.turn() });
+  const { botId, threadId } = here.beside;
+  await here.asks("echo handed-off", {
+    in: here.beside,
+    by: handoffInitiator(here.botId, byHand),
+    runId: await here.turn(threadId, botId),
+  });
   here.comesOnline();
-  await poll(() => here.ran.length > 0);
-  expect(here.ran).toEqual(["echo by-hand"]);
+  await poll(() => here.ran.length > 1);
+  expect(here.ran.toSorted()).toEqual(["echo by-hand", "echo handed-off"]);
 });
 
 for (const [what, given] of Object.entries({ goal, routine }))
