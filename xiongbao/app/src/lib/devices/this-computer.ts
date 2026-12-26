@@ -65,8 +65,6 @@ export function pairedHere(
  * 不再等这个答案。答过一次也就没有了，所以连点几下、过后又从托盘打开它点「暂不」，都不会再算到谁头上。
  */
 let onDeclined: (() => void) | null = null;
-/** 已经在听的窗口。测试里窗口会换，所以按窗口记。 */
-const listening = new WeakSet<Window>();
 
 function declined() {
   const answer = onDeclined;
@@ -79,10 +77,8 @@ function declined() {
  * 他在那里点了「暂不」。旧版设备端不说，这时页面照旧等着，按钮也都还在。
  */
 export function askToConnectThisComputer(whenDeclined: () => void) {
-  if (!listening.has(window)) {
-    listening.add(window);
-    window.addEventListener(DECLINED, declined);
-  }
+  // 每次请都挂一遍，不记着挂过没有：同一个函数在同一个窗口上只算一次，窗口换了也就跟着换。
+  window.addEventListener(DECLINED, declined);
   onDeclined = whenDeclined;
   window.open(DEVICE_CLIENT_CONNECT_PATH, "_blank");
 }
