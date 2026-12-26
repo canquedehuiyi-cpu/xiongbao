@@ -69,8 +69,8 @@ const SWEEP_EVERY_MS = 60_000;
 type Held = {
   token: string;
   expiresAt: number;
-  /** The Microsoft id it is about, where the key does not say. */
-  oid?: string;
+  /** Of the tokens apps sent, which came later: the higher. */
+  nth?: number;
 };
 
 /**
@@ -144,17 +144,18 @@ export function createEntra(options: {
     new URL(`${AUTHORITY}/${tenant}/discovery/v2.0/keys`),
   );
 
-  /** The last token an app sent of each person, kept so their run's calls can be exchanged on it. */
-  const inbound = heldTokens();
-  /**
-   * Tokens Entra issued, by person, Microsoft id and scope, until shortly before they expire. By id,
-   * because one person can have two: somebody who left and came back opens their one account here with
-   * both. The directory stops an id, and no token of that one is used then.
+  /*
+   * By person and Microsoft id, because one person can have two: somebody who left and came back opens
+   * their one account here with both. The directory stops an id, and no token of that one is used then.
    */
+  /** The last token an app sent of each, kept so their run's calls can be exchanged on it. */
+  const inbound = heldTokens();
+  let arrived = 0;
+  /** Tokens Entra issued, by scope as well, until shortly before they expire. */
   const issued = heldTokens();
   /** One request to Entra at a time for each of those, so a burst of calls shares one token. */
   const pending = new Map<string, Promise<string>>();
-  const keyOf = (userId: string, oid: string, scope: string) =>
+  const keyOf = (userId: string, oid: string, scope = "") =>
     `${userId}\n${oid}\n${scope}`;
   /** Tokens verified here and being signed in with right now; see `vouchesForMicrosoftToken`. */
   const vouched = new Set<string>();
@@ -320,10 +321,10 @@ export function createEntra(options: {
       if (!user) return null;
     }
 
-    inbound.set(user.id, {
+    inbound.set(keyOf(user.id, claims.oid), {
       token,
       expiresAt: claims.exp * 1_000,
-      oid: claims.oid,
+      nth: ++arrived,
     });
     return {
       user: {
@@ -449,9 +450,9 @@ export function createEntra(options: {
     }
   }
 
-  /** The token this person's app sent, unless it is about to lapse. */
-  function sentBy(userId: string): Held | undefined {
-    const sent = inbound.get(userId);
+  /** The last token an app sent of this person with this Microsoft id, unless it is about to lapse. */
+  function sentOf(userId: string, oid: string): Held | undefined {
+    const sent = inbound.get(keyOf(userId, oid));
     return sent && sent.expiresAt - ASSERTION_MARGIN_MS > Date.now()
       ? sent
       : undefined;
@@ -467,8 +468,8 @@ export function createEntra(options: {
    * it. Entra rotates the refresh token as it goes, and the new one is stored back.
    */
   async function assertionFor(userId: string, oid: string): Promise<string> {
-    const sent = sentBy(userId);
-    if (sent?.oid === oid) return sent.token;
+    const sent = sentOf(userId, oid);
+    if (sent) return sent.token;
 
     return await reused(keyOf(userId, oid, microsoft.apiScope), async () => {
       const ctx = await context();
@@ -501,20 +502,23 @@ export function createEntra(options: {
   }
 
   /**
-   * Which of these Microsoft ids of theirs to call the system as: the one their app has just sent a token
-   * of, then one the system's token is here for or on its way, then the one they last signed in with.
+   * Which of these Microsoft ids of theirs to call the system as: the one an app last sent a token of that
+   * is still good, then one the system's token is here for or on its way, then the one they last signed in
+   * with.
    */
   function idToCallAs(
     userId: string,
     scope: string,
     accounts: Awaited<ReturnType<typeof microsoftAccountsOf>>,
   ): string | undefined {
-    const sent = sentBy(userId)?.oid;
+    const sent = ({ accountId }: { accountId: string }) =>
+      sentOf(userId, accountId)?.nth ?? 0;
     const latest = accounts.toSorted(
-      (a, b) => +new Date(b.updatedAt) - +new Date(a.updatedAt),
+      (a, b) =>
+        sent(b) - sent(a) || +new Date(b.updatedAt) - +new Date(a.updatedAt),
     );
     const one =
-      latest.find(({ accountId }) => accountId === sent) ??
+      latest.find(sent) ??
       latest.find(({ accountId }) => {
         const key = keyOf(userId, accountId, scope);
         return pending.has(key) || issuedStill(key);
@@ -525,10 +529,10 @@ export function createEntra(options: {
 
   /** Every token held for this person, or for one Microsoft id of theirs: sent by an app, or issued. */
   function forget(userId: string, oid?: string): void {
-    if (!oid || inbound.get(userId)?.oid === oid) inbound.delete(userId);
-    const theirs = oid ? keyOf(userId, oid, "") : `${userId}\n`;
-    for (const key of issued.keys())
-      if (key.startsWith(theirs)) issued.delete(key);
+    const theirs = oid ? keyOf(userId, oid) : `${userId}\n`;
+    for (const held of [inbound, issued])
+      for (const key of held.keys())
+        if (key.startsWith(theirs)) held.delete(key);
   }
 
   async function tokenFor(userId: string, scope: string): Promise<string> {
