@@ -53,7 +53,9 @@ const NOT_SHOWN =
 const NO_ID =
   "an account here has this address, and the directory sent no id for its person that could be checked: map externalId to the person's id there";
 const LOOK_AGAIN =
-  "an administrator confirmed which account is this person's, and since then the directory changed what it says of them, or a week went by: they have to be confirmed again";
+  "an administrator confirmed which account is this person's, and that no longer counts: the directory has changed what it says of them, a week has gone by, or whoever confirmed it is no administrator now. They have to be confirmed again";
+const DECLINED =
+  "an administrator found that the account at this address is somebody else's: give this person another address in the directory";
 const HAD_ALREADY = "the directory has this person already, under another id";
 
 /** What the directory said of somebody it wants created, for whoever has to tell who they are. */
@@ -133,7 +135,7 @@ export function createDirectoryTakeover(options: {
   /** The company sign-ins set in the environment: Okta's issuer, and Microsoft's one tenant. */
   environment: { okta?: string | undefined; microsoft?: string | undefined };
   /** What administrators have settled about the people no sign-in shows. */
-  claims: Pick<DirectoryClaims, "ask">;
+  claims: Pick<DirectoryClaims, "ask" | "settled">;
   auditStore: AuditStore | undefined;
 }): ResolveUser {
   const { signInProvider, environment, claims } = options;
@@ -227,9 +229,16 @@ export function createDirectoryTakeover(options: {
       resource.externalId?.trim() && !isAddress(resource.externalId)
         ? resource.externalId
         : undefined;
-    const proven = externalId
+    const signedIn = externalId
       ? await holderOf(externalId, [primaryEmail, userName], database)
       : undefined;
+    // Unless an administrator found that this very account is somebody else's.
+    const proven =
+      externalId &&
+      signedIn &&
+      !(await claims.settled(externalId)).notTheirs.includes(signedIn)
+        ? signedIn
+        : undefined;
     const holder = await at(primaryEmail, database);
     const settled =
       externalId && !proven
@@ -255,7 +264,9 @@ export function createDirectoryTakeover(options: {
             ? NO_ID
             : settled === "unsettled"
               ? LOOK_AGAIN
-              : NOT_SHOWN,
+              : settled === "declined"
+                ? DECLINED
+                : NOT_SHOWN,
         });
       return { action: "create" };
     }

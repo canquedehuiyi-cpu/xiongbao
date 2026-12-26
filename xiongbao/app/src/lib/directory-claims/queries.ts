@@ -1,10 +1,7 @@
-import {
-  mutationOptions,
-  type QueryClient,
-  queryOptions,
-} from "@tanstack/react-query";
+import { queryOptions } from "@tanstack/react-query";
 import { client } from "@/lib/client";
-import { peopleKeys } from "./queries";
+
+export const directoryClaimKeys = { all: ["directory-claims"] as const };
 
 export type DirectoryAnswer = "same" | "different";
 export type DirectoryBasis = "in_person" | "hr_record" | "known_contact";
@@ -36,6 +33,8 @@ export type DirectoryClaim = {
     emailVerified: boolean;
     admin: boolean;
     providers: string[];
+    /** What their company sign-ins call them, to compare with `directory.externalId`. */
+    companyIds: string[];
     revokedBy: "directory" | "administrator" | null;
     formerIds: string[];
   };
@@ -48,7 +47,7 @@ export type DirectoryClaim = {
     basis: DirectoryBasis;
     note: string;
     until: string | null;
-    lapsed: "changed" | "expired" | null;
+    lapsed: "changed" | "expired" | "decider" | null;
   } | null;
 };
 
@@ -56,50 +55,12 @@ export type DirectoryClaim = {
 export const isOpen = (claim: DirectoryClaim): boolean =>
   !claim.decision || claim.decision.lapsed !== null;
 
-const PATH = "/api/admin/people/directory-claims";
-
 export function directoryClaimsQueryOptions() {
   return queryOptions({
-    queryKey: [...peopleKeys.all, "directory-claims"] as const,
+    queryKey: directoryClaimKeys.all,
     queryFn: (): Promise<{ claims: DirectoryClaim[]; more: boolean }> =>
-      client(PATH, { fallback: "读不到目录认不出的人。" }).then((response) =>
-        response.json(),
-      ),
-  });
-}
-
-/** Refused or not, the list is read again: a refusal means it was not up to date. */
-const readAgain = (queryClient: QueryClient) =>
-  queryClient.invalidateQueries({ queryKey: peopleKeys.all });
-
-export function answerDirectoryClaimMutationOptions(queryClient: QueryClient) {
-  return mutationOptions({
-    mutationFn: ({
-      id,
-      ...body
-    }: {
-      id: string;
-      version: string;
-      decision: DirectoryAnswer;
-      basis: DirectoryBasis;
-      note: string;
-    }) =>
-      client(`${PATH}/${id}/decision`, {
-        method: "PUT",
-        body,
-        fallback: "没能保存核实结论。",
-      }),
-    onSettled: () => readAgain(queryClient),
-  });
-}
-
-export function reopenDirectoryClaimMutationOptions(queryClient: QueryClient) {
-  return mutationOptions({
-    mutationFn: (id: string) =>
-      client(`${PATH}/${id}/decision`, {
-        method: "DELETE",
-        fallback: "没能撤回核实结论。",
-      }),
-    onSettled: () => readAgain(queryClient),
+      client("/api/admin/people/directory-claims", {
+        fallback: "读不到目录认不出的人。",
+      }).then((response) => response.json()),
   });
 }

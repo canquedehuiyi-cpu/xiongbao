@@ -594,10 +594,14 @@ export function createAuth(
             email: typeof user.email === "string" ? user.email : undefined,
           };
           const known = source.action === "sign-in";
-          const refusal = await (known ? directory.stopped : directory.refusal)(
-            arrival,
-            (await storage()).adapter,
-          );
+          const { adapter } = await storage();
+          const refusal = known
+            ? await directory.stopped(
+                arrival,
+                adapter,
+                typeof user.id === "string" ? user.id : undefined,
+              )
+            : await directory.refusal(arrival, adapter);
           if (refusal) {
             // The company's own were recorded when the account was looked for, before this.
             if (known || (providerId !== "okta" && providerId !== "microsoft"))

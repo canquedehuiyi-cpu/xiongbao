@@ -64,6 +64,16 @@ export const directoryClaims = pgTable(
     decidedAbout: text("decided_about"),
     basis: text("basis", { enum: DIRECTORY_BASES }),
     note: text("note"),
+    /**
+     * The accounts an administrator said are not this person's. `userId` follows the address the
+     * directory sends; this does not, so a "different" goes on holding for the account it was about.
+     */
+    notTheirs: text("not_theirs")
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    /** When the directory last set out to take the account over on the strength of a "same". */
+    actingSince: timestamp("acting_since", { withTimezone: true }),
   },
   (table) => [
     unique("directory_claims_person_unique").on(

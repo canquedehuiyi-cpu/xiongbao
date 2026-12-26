@@ -1,6 +1,9 @@
 /*
  * 目录认不出的人（0021；0019、0020 留给另外两组改动）：一张新表。
  *
+ * 次序：0019、0020 要先于这一条发布，或者和它一起发布。它们的时间戳比这一条早，先跑过这一条的数据库会拒绝再跑它们；
+ * 真要让这一条先走，就把它们的编号和时间戳改到这一条后面。
+ *
  * - `directory_claims`：公司目录（SCIM）要添加、但邮箱上已经有账号，又没有登录记录能证明是同一个人的，一人一行，
  *   等管理员逐个核实。
  *   - `(connection_id, external_id)` 唯一：认的是目录里的编号，从不按邮箱认人；编号里有 `@` 的不算编号。
@@ -9,6 +12,9 @@
  *   - `decision`：管理员的结论，`same`（同一个人）或 `different`（不是）；`decided_by`（谁，不设外键，与
  *     `revoked_access.revoked_by` 一样）、`decided_at`、`basis`（怎么核实的）、`note`（核实的经过）要有就都有。
  *   - `decided_about`：结论说的是哪个账号、哪份资料（SHA-256）。之后目录发来的变了，结论就不再算数，要重新核实。
+ *   - `not_theirs`：管理员说过「不是这个人的」账号。`user_id` 会跟着目录发来的邮箱换，这里不换：只有对同一个账号
+ *     撤回，或改答「是同一个人」，才去掉。
+ *   - `acting_since`：目录凭「是同一个人」来接管的时刻。接管要几十毫秒，这时撤回会落空，所以一分钟内不能改结论。
  * - 部署级身份数据，没有租户列。开启并强制行级安全：登录与目录那条路（`platform`）可以记；管理员在自己的帧里、
  *   持有管理员权限（`app.capability`）并且此刻仍是管理员时，可以看、可以改。别人一行都看不见。
  * - 先 REVOKE 再 GRANT：0000 的默认权限会把新表的四种权限都给 `xiongbao_app`。不授予 DELETE：账号删除时随外键一起删。
@@ -35,6 +41,8 @@ CREATE TABLE public.directory_claims (
     decided_about text,
     basis text,
     note text,
+    not_theirs text[] DEFAULT '{}'::text[] NOT NULL,
+    acting_since timestamp with time zone,
     CONSTRAINT directory_claims_pkey PRIMARY KEY (id),
     CONSTRAINT directory_claims_person_unique UNIQUE (connection_id, external_id),
     CONSTRAINT directory_claims_external_id_check CHECK (((btrim(external_id) <> ''::text) AND (POSITION(('@'::text) IN (external_id)) = 0))),

@@ -21,8 +21,10 @@ import {
   accountsOf,
   claimsOf,
   database,
+  deployment,
   eventsAt,
   github,
+  okta,
   person,
   refusalsAt,
   sessionsOf,
@@ -130,6 +132,12 @@ function office(options: { configured?: boolean; now?: () => Date } = {}) {
         decision,
         ...rest,
       }),
+    takeBack: (actor: string, claim: Pick<DirectoryClaim, "id" | "version">) =>
+      request(
+        actor,
+        "DELETE",
+        `/${claim.id}/decision?version=${encodeURIComponent(claim.version)}`,
+      ),
   };
 }
 
@@ -164,6 +172,11 @@ async function settle(
     await claimOf(who),
     decision,
   );
+  expect(status, body.error).toBe(200);
+}
+
+async function takeBack(who: Pick<Who, "id">) {
+  const { status, body } = await desk.takeBack(admin, await claimOf(who));
   expect(status, body.error).toBe(200);
 }
 
@@ -237,6 +250,38 @@ describe("somebody who only had a password", () => {
   });
 });
 
+test("what opens a password account is the answer, for that account and that id, once the directory acted on it", async () => {
+  const { app } = await ways.okta();
+  const who = person("typed");
+  const userId = await app.signsUp(who.email);
+  const claims = createDirectoryClaims(database, "directory");
+  await app.directoryTries(sent(who));
+  await settle(who);
+  expect(await claims.confirmed(userId, who.id)).toBe(false);
+  await app.directoryCreates(sent(who));
+  expect(await claims.confirmed(userId, who.id)).toBe(true);
+  expect(await claims.confirmed(userId, randomUUID())).toBe(false);
+  expect(await claims.confirmed(admin, who.id)).toBe(false);
+  for (const decision of ["different", null] as const) {
+    await database
+      .update(directoryClaims)
+      .set(
+        decision
+          ? { decision }
+          : {
+              decision,
+              decidedBy: null,
+              decidedAt: null,
+              decidedAbout: null,
+              basis: null,
+              note: null,
+            },
+      )
+      .where(eq(directoryClaims.externalId, who.id));
+    expect(await claims.confirmed(userId, who.id)).toBe(false);
+  }
+});
+
 describe("somebody who left and came back under a new id", () => {
   const cameBack = async () => {
     const { app, arrive } = await ways.okta();
@@ -272,6 +317,19 @@ describe("somebody who left and came back under a new id", () => {
     expect(await refusalsAt(who.email)).toContain(
       "the directory deleted this id, and has them under another",
     );
+  });
+
+  test("is not asked about again when they leave once more", async () => {
+    const { app, arrive, who, userId } = await cameBack();
+    await settle(who);
+    const { scimId } = await app.directoryCreates(sent(who));
+    await app.directoryDeletes(scimId);
+    expect(await desk.find(admin, who)).toBeUndefined();
+    expect(await bannedBy(who.email)).toBe("scim:directory");
+    expect((await arrive(who)).userId).toBeNull();
+    // The directory knows this id by itself: nobody has to answer for it a second time.
+    expect((await app.directoryCreates(sent(who))).userId).toBe(userId);
+    expect(await arrive(who)).toEqual({ userId, error: null });
   });
 
   test("cannot be confirmed while the directory still has them under the old one", async () => {
@@ -342,7 +400,7 @@ describe("somebody who is not the one with the account", () => {
       error: "directory_person_not_matched",
     });
     expect(await refusalsAt(who.email)).toEqual([
-      "an administrator found that the account at this address is somebody else's",
+      "an administrator found that this account is somebody else's",
     ]);
     expect(await app.directoryTries(sent(who))).toMatchObject(refused);
     expect((await accountsOf(userId ?? "")).map((r) => r.providerId)).toEqual([
@@ -365,13 +423,87 @@ describe("somebody who is not the one with the account", () => {
     const userId = await app.signsUp(who.email);
     await app.directoryTries(sent(who));
     await settle(who, "different");
-    const { id } = await claimOf(who);
-    expect(
-      (await desk.request(admin, "DELETE", `/${id}/decision`)).status,
-    ).toBe(200);
+    await app.directoryTries(sent(who));
+    const refusals = await eventsAt(who.email, "person.provision_refused");
+    expect(refusals).toHaveLength(2);
+    expect(refusals.join()).toContain("until an administrator confirms");
+    expect(refusals.join()).toContain("is somebody else's: give this person");
+    await takeBack(who);
     expect((await claimOf(who)).decision).toBeNull();
     await settle(who);
     expect((await app.directoryCreates(sent(who))).userId).toBe(userId);
+  });
+
+  test("and stays not the one when the directory moves them to an address somebody else has", async () => {
+    const { app, arrive } = await ways.okta();
+    const who = person("namesake");
+    const other = person("bystander");
+    const first = await app.social("github", github, claimsOf(who));
+    const second = await app.social("github", github, claimsOf(other));
+    await app.directoryTries(sent(who));
+    await settle(who, "different");
+    const moved = { email: other.email, externalId: who.id };
+    expect(await app.directoryTries(moved)).toMatchObject(refused);
+    expect(await claimOf(who)).toMatchObject({
+      account: { userId: second.userId },
+      decision: { answer: "different", lapsed: "changed" },
+    });
+
+    // The sign-in may still say the old address, whatever the directory says now.
+    expect((await arrive(who)).error).toBe("directory_person_not_matched");
+    expect(
+      (await accountsOf(first.userId ?? "")).map((row) => row.providerId),
+    ).toEqual(["github"]);
+    // Nobody has compared them with the other one: that is as it would be without any answer.
+    expect(await arrive({ ...who, email: other.email })).toEqual({
+      userId: second.userId,
+      error: null,
+    });
+  });
+
+  test("nor after the next answer, about somebody else", async () => {
+    const { app, arrive } = await ways.okta();
+    const who = person("namesake");
+    const other = person("bystander");
+    await app.social("github", github, claimsOf(who));
+    await app.social("github", github, claimsOf(other));
+    await app.directoryTries(sent(who));
+    await settle(who, "different");
+    await app.directoryTries({ email: other.email, externalId: who.id });
+    await settle(who, "different");
+    for (const email of [who.email, other.email])
+      expect((await arrive({ ...who, email })).error).toBe(
+        "directory_person_not_matched",
+      );
+  });
+
+  test("does not open it with a company sign-in either while none is named as the directory's", async () => {
+    const app = deployment({ okta: true });
+    const who = person("namesake");
+    await app.social("github", github, claimsOf(who));
+    await app.directoryTries(sent(who));
+    await settle(who, "different");
+    expect((await app.social("okta", okta, claimsOf(who))).error).toBe(
+      "directory_person_not_matched",
+    );
+  });
+
+  test("and loses the company sign-in that was joined to it before, which proves nothing any more", async () => {
+    const unnamed = deployment({ okta: true });
+    const who = person("namesake");
+    const { userId } = await unnamed.social("okta", okta, claimsOf(who));
+    await unnamed.directoryTries(sent(who));
+    expect((await claimOf(who)).account.companyIds).toEqual([who.id]);
+    await settle(who, "different");
+    expect((await unnamed.social("okta", okta, claimsOf(who))).error).toBe(
+      "directory_person_not_matched",
+    );
+    const { app, arrive } = await ways.okta();
+    expect((await arrive(who)).error).toBe("directory_person_not_matched");
+    expect(await app.directoryTries(sent(who))).toMatchObject(refused);
+    await takeBack(who);
+    expect((await app.directoryCreates(sent(who))).userId).toBe(userId ?? "");
+    expect((await arrive(who)).userId).toBe(userId);
   });
 });
 
@@ -415,12 +547,30 @@ describe("an answer is about what the administrator saw", () => {
         emailVerified: false,
         admin: true,
         providers: ["credential"],
+        companyIds: [],
         revokedBy: null,
         formerIds: [],
       },
       held: null,
       decision: null,
     });
+  });
+
+  test("somebody else's company sign-in on the account is there to be seen", async () => {
+    for (const open of [ways.okta, ways.entra]) {
+      const { app, arrive } = await open();
+      const before = person("before");
+      const { userId } = await arrive(before);
+      const next = { ...before, id: randomUUID() };
+      expect(await app.directoryTries(sent(next))).toMatchObject(refused);
+      const claim = await claimOf(next);
+      expect(claim.account).toMatchObject({ userId, companyIds: [before.id] });
+      await settle(next, "different");
+      const [row] = await trailOf(next, "person.directory_declined");
+      expect(row?.payload).toMatchObject({
+        account: { companyIds: [before.id] },
+      });
+    }
   });
 
   test("so it is refused when either side has changed since", async () => {
@@ -492,6 +642,27 @@ describe("an answer is about what the administrator saw", () => {
     expect((await app.withPassword(who.email)).userId).toBeNull();
   });
 
+  for (const way of ["okta", "acme"] as const)
+    test(`nor when they arrive there themselves before the directory has acted, ${way}`, async () => {
+      const { app, arrive } = await ways[way]();
+      const who = person("typed");
+      const userId = await app.signsUp(who.email);
+      await app.directoryTries(sent(who));
+      await settle(who);
+      const elsewhere = { ...who, email: `moved-${who.email}` };
+      expect((await arrive(elsewhere)).error).toBe(
+        "directory_person_not_matched",
+      );
+      await app.directoryTries(sent(elsewhere));
+      expect((await arrive(elsewhere)).error).toBe(
+        "directory_person_not_matched",
+      );
+      expect(await usersAt(elsewhere.email)).toEqual([]);
+      await settle(who);
+      expect((await app.directoryCreates(sent(elsewhere))).userId).toBe(userId);
+      expect(await arrive(elsewhere)).toEqual({ userId, error: null });
+    });
+
   test("somebody new at a free address is made even if they were asked about before", async () => {
     const { app } = await ways.okta();
     const who = person("typed");
@@ -544,16 +715,98 @@ describe("an answer is about what the administrator saw", () => {
     const who = person("typed");
     await app.signsUp(who.email);
     await app.directoryTries(sent(who));
-    const { id } = await claimOf(who);
-    const takeBack = () => desk.request(admin, "DELETE", `/${id}/decision`);
-    expect((await takeBack()).status).toBe(409);
+    expect((await desk.takeBack(admin, await claimOf(who))).status).toBe(409);
     await settle(who);
-    expect((await takeBack()).status).toBe(200);
+    await takeBack(who);
     expect(await app.directoryTries(sent(who))).toMatchObject(refused);
     await settle(who);
+    const claim = await claimOf(who);
     await app.directoryCreates(sent(who));
-    expect((await takeBack()).status).toBe(404);
+    expect((await desk.takeBack(admin, claim)).status).toBe(404);
     expect(await trailOf(who, "person.directory_reopened")).toHaveLength(1);
+  });
+
+  test("but not while it is acting on it: an answer taken back then would not be", async () => {
+    const { app } = await ways.okta();
+    const who = person("typed");
+    const userId = await app.signsUp(who.email);
+    await app.directoryTries(sent(who));
+    await settle(who);
+    const claim = await claimOf(who);
+    // What the directory's request asks before it begins to write.
+    const claims = createDirectoryClaims(database, "directory");
+    const asks = () => claims.ask(claim.directory, userId);
+    expect(await asks()).toEqual({ userId, by: admin });
+    for (const answer of [
+      await desk.takeBack(admin, claim),
+      await desk.decide(admin, claim, "different"),
+    ])
+      expect(answer).toMatchObject({
+        status: 409,
+        body: { error: expect.stringContaining("正在接管") },
+      });
+    // Nothing came of it. A minute later it can be.
+    const later = office({ now: () => new Date(Date.now() + 61_000) });
+    expect((await later.takeBack(admin, claim)).status).toBe(200);
+    expect(await asks()).toBe("unknown");
+  });
+
+  test("and not by somebody who has not seen it", async () => {
+    const { app } = await ways.okta();
+    const second = await colleague("admin");
+    const who = person("typed");
+    await app.signsUp(who.email);
+    await app.directoryTries(sent(who));
+    await settle(who);
+    const seen = await claimOf(who);
+    // Nor changed without being taken back first.
+    expect(await desk.decide(second, seen, "different")).toMatchObject({
+      status: 409,
+      body: { error: expect.stringContaining("先撤回") },
+    });
+    await takeBack(who);
+    await settle(who, "different");
+    expect((await desk.takeBack(second, seen)).status).toBe(409);
+    expect(
+      (await desk.request(second, "DELETE", `/${seen.id}/decision`)).status,
+    ).toBe(409);
+    expect((await claimOf(who)).decision?.answer).toBe("different");
+  });
+
+  test("and is worth what the administrator who gave it is", async () => {
+    const { app } = await ways.okta();
+    for (const [what, loses] of Object.entries({
+      "their role": (id: string) => setRole(database, id, "user"),
+      "their access": (id: string) => ban(`${id}@xiongbao.test`, admin),
+    })) {
+      const second = await colleague("admin");
+      const who = person("typed");
+      const userId = await app.signsUp(who.email);
+      await app.directoryTries(sent(who));
+      const claim = await claimOf(who);
+      expect((await desk.decide(second, claim, "same")).status).toBe(200);
+      await loses(second);
+      expect(await app.directoryTries(sent(who)), what).toMatchObject(refused);
+      expect((await claimOf(who)).decision?.lapsed, what).toBe("decider");
+      await settle(who);
+      expect((await app.directoryCreates(sent(who))).userId, what).toBe(userId);
+    }
+  });
+
+  test("and nobody is asked about for ever", async () => {
+    const { app } = await ways.okta();
+    const forgotten = person("forgotten");
+    const declined = person("declined");
+    const inAMonth = office({ now: () => new Date(Date.now() + 31 * DAY) });
+    for (const who of [forgotten, declined]) {
+      await app.signsUp(who.email);
+      await app.directoryTries(sent(who));
+    }
+    await settle(declined, "different");
+    expect(await inAMonth.find(admin, forgotten)).toBeUndefined();
+    // There as long as it holds, to be taken back.
+    expect((await inAMonth.find(admin, declined))?.decision?.lapsed).toBeNull();
+    expect(await desk.find(admin, forgotten)).toBeDefined();
   });
 
   test("two administrators at once do not both answer", async () => {
@@ -607,10 +860,9 @@ describe("who may answer", () => {
     const member = await colleague("user");
     for (const actor of [`${member} user`, `${member} admin`, ""]) {
       const expected = actor ? 403 : 401;
-      const path = `/${claim.id}/decision`;
       expect((await desk.request(actor, "GET")).status).toBe(expected);
       expect((await desk.decide(actor, claim, "same")).status).toBe(expected);
-      expect((await desk.request(actor, "DELETE", path)).status).toBe(expected);
+      expect((await desk.takeBack(actor, claim)).status).toBe(expected);
     }
     expect((await claimOf(who)).decision).toBeNull();
   });
@@ -690,6 +942,7 @@ describe("the trail", () => {
     const userId = await app.signsUp(who.email);
     await app.directoryTries({ ...sent(who), title: "会计" });
     await settle(who, "different");
+    await takeBack(who);
     await settle(who);
     await app.directoryCreates({ ...sent(who), title: "会计" });
 
@@ -768,6 +1021,9 @@ describe("another directory connection", () => {
       details: {},
     };
     expect(await other.ask(theirs, undefined)).toBe("unknown");
-    expect(await other.notTheirs(who.id)).toBeUndefined();
+    expect(await other.settled(who.id)).toEqual({
+      notTheirs: [],
+      theirs: undefined,
+    });
   });
 });

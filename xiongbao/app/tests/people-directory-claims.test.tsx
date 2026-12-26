@@ -8,9 +8,9 @@ import {
   test,
 } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { cleanup, waitFor, within } from "@testing-library/react";
+import { act, cleanup, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { DirectoryClaim } from "@/lib/people/directory-claims";
+import type { DirectoryClaim } from "@/lib/directory-claims/queries";
 import { queryClient } from "@/query-client";
 import {
   ENTERPRISE,
@@ -73,6 +73,7 @@ const CLAIM: DirectoryClaim = {
     emailVerified: true,
     admin: false,
     providers: ["google"],
+    companyIds: [],
     revokedBy: null,
     formerIds: [],
   },
@@ -216,6 +217,12 @@ describe("成员页 › 目录认不出的人", () => {
           /不会变/,
         ],
         [{ account: { name: "周民" } }, /两边的姓名不一样/],
+        [
+          { account: { companyIds: ["old-1"] } },
+          /另一个编号（old-1）.*仍然能登录/,
+        ],
+        [{ account: { companyIds: ["dir-77"] } }, /很可能就是同一个人/],
+        [{ account: { userId: "user-demo" } }, /这是你自己的账号/],
       ];
       for (const [changes, words] of cases) {
         const { user } = await openPeople(() => ({
@@ -229,6 +236,130 @@ describe("成员页 › 目录认不出的人", () => {
         queryClient.clear();
         globalThis.fetch = originalFetch;
       }
+    },
+    TEST_MS,
+  );
+
+  test(
+    "没有要留意的就不列；目录删掉的旧编号不再提醒",
+    async () => {
+      const { user } = await openPeople(() => ({
+        claims: [
+          claimWith({
+            account: { companyIds: ["old-1"], formerIds: ["old-1"] },
+          }),
+        ],
+      }));
+      const dialog = await openDialog(user);
+      expect(dialog.queryAllByRole("listitem")).toEqual([]);
+    },
+    TEST_MS,
+  );
+
+  test(
+    "选了结论，说清楚接下来会怎样",
+    async () => {
+      const { user } = await openPeople(() => ({
+        claims: [claimWith({ directory: { email: "z@example.com" } })],
+      }));
+      const dialog = await openDialog(user);
+      await user.click(dialog.getByRole("button", { name: "是同一个人" }));
+      expect(dialog.getByRole("status").textContent).toMatch(
+        /会接管这个账号：分组以目录为准，姓名和邮箱保持不变/,
+      );
+      await user.click(dialog.getByRole("button", { name: "不是同一个人" }));
+      expect(dialog.getByRole("status").textContent).toMatch(
+        /也不能用公司登录打开这个账号/,
+      );
+    },
+    TEST_MS,
+  );
+
+  test(
+    "对话框开着时资料变了，选好的结论作废，看过新的才能再选",
+    async () => {
+      let claims = [claimWith()];
+      const { user } = await openPeople(() => ({ claims }));
+      const dialog = await openDialog(user);
+      await user.click(dialog.getByRole("combobox", { name: "怎么核实的" }));
+      await user.click(
+        await screen().findByRole("option", { name: "当面核对过本人" }),
+      );
+      await user.type(dialog.getByLabelText("核实经过"), "看过工牌");
+      await user.click(dialog.getByRole("button", { name: "是同一个人" }));
+      expect(dialog.getByRole("status").textContent).toMatch(
+        /姓名和分组以目录为准/,
+      );
+      expect(save(dialog).disabled).toBe(false);
+      claims = [
+        claimWith({ version: "v2", directory: { displayName: "周敏敏" } }),
+      ];
+      await act(() => queryClient.invalidateQueries());
+      await dialog.findByText("资料刚刚变了，请看过新的资料再选。");
+      dialog.getByText("周敏敏");
+      expect(save(dialog).disabled).toBe(true);
+    },
+    TEST_MS,
+  );
+
+  test(
+    "同事抢先下了结论：看得到是谁、怎么核实的，不能再盖过去",
+    async () => {
+      let claims = [claimWith()];
+      const { user } = await openPeople(() => ({ claims }));
+      const dialog = await openDialog(user);
+      expect(dialog.queryByRole("region", { name: "上次的结论" })).toBeNull();
+      claims = [
+        claimWith({
+          version: "v2",
+          decision: { ...SAME, answer: "different", until: null },
+        }),
+      ];
+      await act(() => queryClient.invalidateQueries());
+      const last = await dialog.findByRole("region", { name: "上次的结论" });
+      expect(last.textContent).toMatch(
+        /王强.*不是同一个人（当面核对过本人）。在前台看过工牌.*现在有效/,
+      );
+      for (const name of ["是同一个人", "不是同一个人"])
+        expect(
+          dialog.getByRole<HTMLButtonElement>("button", { name }).disabled,
+        ).toBe(true);
+    },
+    TEST_MS,
+  );
+
+  test(
+    "撤回被拒绝，名单又空了，也要看到为什么",
+    async () => {
+      let claims = [claimWith({ decision: SAME })];
+      const { user } = await openPeople(
+        () => ({ claims }),
+        () =>
+          Response.json({ error: "公司目录可能已经接管了。" }, { status: 404 }),
+      );
+      claims = [];
+      await user.click(
+        await screen().findByRole("button", { name: "撤回对 周敏 的结论" }),
+      );
+      const alert = await screen().findByText("公司目录可能已经接管了。");
+      expect(alert.getAttribute("role")).toBe("alert");
+    },
+    TEST_MS,
+  );
+
+  test(
+    "名单读不到就说读不到",
+    async () => {
+      const { container } = await renderAt(
+        "/settings/team/people",
+        "team-admin",
+        {
+          reads: {
+            [PATH]: () => Response.json({ error: "读不了。" }, { status: 500 }),
+          },
+        },
+      );
+      expect(container.textContent).toContain("读不了。");
     },
     TEST_MS,
   );
@@ -304,7 +435,11 @@ describe("成员页 › 目录认不出的人", () => {
       );
       await screen().findByRole("button", { name: "核实 周敏" });
       expect(writes).toEqual([
-        { method: "DELETE", path: `${PATH}/c1/decision`, body: null },
+        {
+          method: "DELETE",
+          path: `${PATH}/c1/decision?version=v1`,
+          body: null,
+        },
       ]);
       cleanup();
       queryClient.clear();
@@ -312,6 +447,7 @@ describe("成员页 › 目录认不出的人", () => {
       for (const [lapsed, words] of [
         ["changed", /资料变了，请重新核实/],
         ["expired", /已经超过 7 天/],
+        ["decider", /已经不是管理员/],
       ] as const) {
         await openPeople(() => ({
           claims: [claimWith({ decision: { ...SAME, lapsed } })],

@@ -13,12 +13,12 @@ import {
 } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
-import { setEnterpriseSettingMutationOptions } from "@/lib/enterprise/mutations";
-import { enterpriseOverviewQueryOptions } from "@/lib/enterprise/queries";
 import {
   directoryClaimsQueryOptions,
   isOpen,
-} from "@/lib/people/directory-claims";
+} from "@/lib/directory-claims/queries";
+import { setEnterpriseSettingMutationOptions } from "@/lib/enterprise/mutations";
+import { enterpriseOverviewQueryOptions } from "@/lib/enterprise/queries";
 
 /**
  * 团队管理 › 登录（spec §5.3.7 `#sign-in`，O02–O04）：强制 SSO（开关）、SCIM 自动开通（只读），描述写

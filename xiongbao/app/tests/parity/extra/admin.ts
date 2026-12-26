@@ -6,6 +6,7 @@ import type {
   ComputerFleet,
 } from "../../../src/lib/computers/queries";
 import type { CredentialStatus } from "../../../src/lib/credentials/queries";
+import type { DirectoryClaim } from "../../../src/lib/directory-claims/queries";
 import type {
   ActionRecord,
   EnterpriseOverview,
@@ -14,7 +15,6 @@ import type {
 } from "../../../src/lib/enterprise/queries";
 import type { IdentityProvider } from "../../../src/lib/identity-providers/queries";
 import type { SavedLogin } from "../../../src/lib/passwords/queries";
-import type { DirectoryClaim } from "../../../src/lib/people/directory-claims";
 import type { PeoplePage, Person } from "../../../src/lib/people/queries";
 import type { ComposioApp } from "../../../src/lib/plugins/queries";
 import type { Quota, Tier, TokenUsage } from "../../../src/lib/quota/queries";
@@ -197,6 +197,7 @@ const DIRECTORY_CLAIMS: DirectoryClaim[] = [
       emailVerified: false,
       admin: false,
       providers: ["credential"],
+      companyIds: [],
       revokedBy: null,
       formerIds: [],
     },
@@ -225,6 +226,7 @@ const DIRECTORY_CLAIMS: DirectoryClaim[] = [
       emailVerified: true,
       admin: false,
       providers: ["google"],
+      companyIds: [],
       revokedBy: "directory",
       formerIds: ["c7d2e0aa-19f4-4b43-9f7b-5a1c2f6b9d02"],
     },

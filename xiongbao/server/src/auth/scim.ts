@@ -145,7 +145,7 @@ export async function reconcileDirectoryState(
 export function scimOptions(
   deps: ScimDeps & {
     /** What administrators have settled about the people nothing here recognises. */
-    claims: Pick<DirectoryClaims, "ask">;
+    claims: Pick<DirectoryClaims, "ask" | "settled">;
   },
   env: Record<string, string | undefined> = process.env,
 ): SCIMOptions | undefined {

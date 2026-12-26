@@ -21,33 +21,28 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
+import { answerDirectoryClaimMutationOptions } from "@/lib/directory-claims/mutations";
 import {
-  answerDirectoryClaimMutationOptions,
   type DirectoryAnswer,
   type DirectoryBasis,
   type DirectoryClaim,
-} from "@/lib/people/directory-claims";
+  isOpen,
+} from "@/lib/directory-claims/queries";
 import { queryClient } from "@/query-client";
+import { ANSWERS, BASES, LAPSES, settledBy } from "./directory-claim-words";
 
-/** 怎么核实的。邮箱相同、名字相同都不在里面：那些已经写在两边的资料里了。 */
-const BASES: Record<DirectoryBasis, string> = {
-  in_person: "当面核对过本人",
-  hr_record: "核对过人事记录",
-  known_contact: "用以前留存的联系方式问过本人",
-};
+/** 选了这个结论以后会怎样。 */
+function effect(answer: DirectoryAnswer, claim: DirectoryClaim): string {
+  if (answer === "different")
+    return "目录不能用这个邮箱添加对方，对方也不能用公司登录打开这个账号。请在公司目录里给对方换一个邮箱。";
+  const follows = sameAddress(claim)
+    ? "姓名和分组以目录为准"
+    : "分组以目录为准，姓名和邮箱保持不变";
+  return `公司目录下次发来这个人时，会接管这个账号：${follows}，对方离职时由目录停用。7 天内有效，目录接管之前可以撤回。`;
+}
 
-const ANSWERS: Record<DirectoryAnswer, { name: string; effect: string }> = {
-  same: {
-    name: "是同一个人",
-    effect:
-      "公司目录下次发来这个人时，会接管这个账号：姓名和分组以目录为准，对方离职时由目录停用。7 天内有效，目录接管之前可以撤回。",
-  },
-  different: {
-    name: "不是同一个人",
-    effect:
-      "目录不能用这个邮箱添加对方，对方也不能用公司登录打开这个账号。请在公司目录里给对方换一个邮箱。",
-  },
-};
+const sameAddress = ({ account, directory }: DirectoryClaim): boolean =>
+  account.email.toLowerCase() === directory.email.toLowerCase();
 
 const PROVIDER_NAMES: Record<string, string> = {
   credential: "邮箱和密码",
@@ -105,6 +100,7 @@ function accountFacts({ account }: DirectoryClaim): Fact[] {
           ? "已移除"
           : "正常",
     ],
+    ["公司登录编号", account.companyIds.join("、")],
     ["以前的目录编号", account.formerIds.join("、")],
   ];
 }
@@ -112,15 +108,22 @@ function accountFacts({ account }: DirectoryClaim): Fact[] {
 /** 下结论之前要特别留意的事，按这个人的情况列出来。 */
 function cautions(claim: DirectoryClaim, own: boolean): string[] {
   const { account, directory, held } = claim;
+  const others = account.companyIds.filter(
+    (id) => id !== directory.externalId && !account.formerIds.includes(id),
+  );
   return [
     held &&
       `公司目录里还有这个账号的旧条目${held.externalId ? `（编号 ${held.externalId}）` : ""}。请先在目录里删除旧条目，才能确认是同一个人。`,
     own && "这是你自己的账号，最好请另一位管理员来核实。",
+    others.length > 0 &&
+      `这个账号连着公司登录的另一个编号（${others.join("、")}）。请问清楚那是不是对方以前的编号：确认以后，那个编号仍然能登录这个账号。`,
+    account.companyIds.includes(directory.externalId) &&
+      "这个账号用过公司登录，编号和目录里的一样，很可能就是同一个人。",
     account.name &&
       account.name.trim() !== directory.displayName.trim() &&
       "两边的姓名不一样。",
-    account.email.toLowerCase() !== directory.email.toLowerCase() &&
-      "目录里的邮箱已经和这个账号的不一样。确认以后，这个账号的邮箱不会变。",
+    !sameAddress(claim) &&
+      "目录里的邮箱和这个账号的不一样。确认以后，这个账号的姓名和邮箱都不会变。",
     account.providers.includes("credential") &&
       !account.emailVerified &&
       "这个账号是用密码注册的，邮箱没有验证过，谁都可能填这个邮箱。请问清楚是不是对方本人注册的：确认以后，原来的密码仍然能登录。",
@@ -168,11 +171,17 @@ export function DirectoryClaimDialog({
   const noteId = useId();
   const { data: user } = useQuery(currentUserQueryOptions());
   const answer = useMutation(answerDirectoryClaimMutationOptions(queryClient));
-  const [decision, setDecision] = useState<DirectoryAnswer | null>(null);
+  // 结论只对选它时屏幕上的那一版资料算数：目录又来问过、同事下过结论，都要看过新的再选。
+  const [chosen, setChosen] = useState<{
+    answer: DirectoryAnswer;
+    version: string;
+  } | null>(null);
+  const decision = chosen?.version === claim.version ? chosen.answer : null;
   const [basis, setBasis] = useState<DirectoryBasis | null>(null);
   const [note, setNote] = useState("");
   const warned = cautions(claim, user?.id === claim.account.userId);
-  const ready = decision && basis && note.trim();
+  const settled = !isOpen(claim);
+  const ready = !settled && decision && basis && note.trim();
 
   return (
     <Dialog
@@ -190,21 +199,19 @@ export function DirectoryClaimDialog({
             answer.mutate(
               {
                 id: claim.id,
-                version: claim.version,
-                decision,
-                basis,
-                note: note.trim(),
+                input: {
+                  version: claim.version,
+                  decision,
+                  basis,
+                  note: note.trim(),
+                },
               },
-              {
-                onSuccess: onClose,
-                // 多半是资料刚变：看过新的，再选一次。
-                onError: () => setDecision(null),
-              },
+              { onSuccess: onClose },
             );
           }}
         >
           <DialogHeader>
-            <DialogTitle>
+            <DialogTitle className="[overflow-wrap:anywhere]">
               核实「{claim.directory.displayName}」是不是账号的主人
             </DialogTitle>
             <DialogDescription>
@@ -216,6 +223,22 @@ export function DirectoryClaimDialog({
               <Facts facts={directoryFacts(claim)} title="公司目录里的人" />
               <Facts facts={accountFacts(claim)} title="这里的账号" />
             </div>
+            {claim.decision ? (
+              <section
+                aria-label="上次的结论"
+                className="text-muted-foreground text-sm [overflow-wrap:anywhere]"
+              >
+                <p>
+                  {settledBy(claim.decision)}：{ANSWERS[claim.decision.answer]}
+                  （{BASES[claim.decision.basis]}）。{claim.decision.note}
+                </p>
+                <p className="mt-1">
+                  {claim.decision.lapsed
+                    ? `${LAPSES[claim.decision.lapsed]}。`
+                    : "这个结论现在有效。要改，请先关掉这里，再撤回结论。"}
+                </p>
+              </section>
+            ) : null}
             {warned.length > 0 ? (
               <ul className="list-disc space-y-1 pl-5 text-destructive text-sm">
                 {warned.map((caution) => (
@@ -229,20 +252,29 @@ export function DirectoryClaimDialog({
                 {(Object.keys(ANSWERS) as DirectoryAnswer[]).map((one) => (
                   <Button
                     aria-pressed={decision === one}
-                    disabled={one === "same" && claim.held !== null}
+                    disabled={
+                      settled || (one === "same" && claim.held !== null)
+                    }
                     key={one}
-                    onClick={() => setDecision(one)}
+                    onClick={() => {
+                      answer.reset();
+                      setChosen({ answer: one, version: claim.version });
+                    }}
                     size="sm"
                     type="button"
                     variant={decision === one ? "default" : "outline"}
                   >
-                    {ANSWERS[one].name}
+                    {ANSWERS[one]}
                   </Button>
                 ))}
               </div>
               {decision ? (
                 <p className="text-muted-foreground text-sm" role="status">
-                  {ANSWERS[decision].effect}
+                  {effect(decision, claim)}
+                </p>
+              ) : chosen && !answer.error ? (
+                <p className="text-destructive text-sm" role="alert">
+                  资料刚刚变了，请看过新的资料再选。
                 </p>
               ) : null}
             </fieldset>

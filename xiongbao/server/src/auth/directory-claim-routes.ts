@@ -18,12 +18,20 @@ const REFUSALS: Record<
   },
   stale: {
     status: 409,
-    error: "目录或账号的资料刚刚变了，这次没有保存。请看过新的资料再核实。",
+    error: "资料或者核实结论刚刚变了，这次没有改动。请看过新的再决定。",
   },
   held: {
     status: 409,
     error:
       "公司目录里还有这个账号的旧条目，目录不能重复接管。请先在公司目录里删除旧条目，再来确认。",
+  },
+  settled: {
+    status: 409,
+    error: "已经有管理员核实过这个人。要改结论，请先撤回原来的结论。",
+  },
+  acting: {
+    status: 409,
+    error: "公司目录正在接管这个账号，现在不能改结论。请过一分钟再来看。",
   },
   undecided: { status: 409, error: "这个人还没有核实结论，不用撤回。" },
 };
@@ -118,7 +126,10 @@ export function createDirectoryClaimRoutes(options: {
     if (!claims) return context.json(unavailable, 409);
     const id = context.req.param("id");
     if (!UUID.test(id)) return refuse(context, "gone");
-    const reopened = await claims.reopen(id, context.var.actor.id);
+    // Which answer they mean to take back, so that nobody undoes one they have not seen.
+    const version = context.req.query("version");
+    if (!version) return refuse(context, "stale");
+    const reopened = await claims.reopen({ id, version }, context.var.actor.id);
     return reopened === "reopened"
       ? context.json({ ok: true })
       : refuse(context, reopened);

@@ -786,10 +786,17 @@ several at once, and an address or a name in common is not among the ways to che
 
 - **The same person** takes nothing over by itself. The directory takes the account over the next time it
   sends that person, under that id and no other. Entra tries again by itself; in Okta somebody has to retry
-  the person. The answer holds for 7 days, and stops counting as soon as the account or what the directory
-  says about the person changes. Until the directory has acted on it, it can be taken back.
+  the person. The answer stops counting after 7 days, when what the directory says about the person
+  changes (address, name, title, department, employee number), when another account has the address, or
+  when whoever gave it is no longer an administrator here. The person is then listed to be answered again.
 - **Not the same person** keeps the directory off that account, and refuses that person's company sign-in
-  to it. Give them another address in the directory.
+  to it, one that was joined to it earlier included. That goes on holding for that account when the
+  directory moves the person to another address. Give them another address in the directory.
+
+An answer can be taken back until the directory has acted on it, and has to be before another one is
+given. Somebody nobody has answered for drops off the list when the directory has not sent them for 30
+days, and is back when it does. Somebody the directory sends without a usable `externalId` cannot be listed:
+the audit trail says so, and the mapping has to be corrected first.
 
 Confirming who somebody is lifts no ban. Somebody an administrator removed stays out until an administrator
 lets them in again. Somebody the directory itself had stopped comes back only when the directory takes the

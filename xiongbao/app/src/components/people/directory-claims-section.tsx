@@ -12,33 +12,25 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
+import { reopenDirectoryClaimMutationOptions } from "@/lib/directory-claims/mutations";
 import {
   type DirectoryClaim,
   directoryClaimsQueryOptions,
   isOpen,
-  reopenDirectoryClaimMutationOptions,
-} from "@/lib/people/directory-claims";
+} from "@/lib/directory-claims/queries";
 import { queryClient } from "@/query-client";
 import { DirectoryClaimDialog } from "./directory-claim-dialog";
-
-const moment = (at: string) =>
-  new Date(at).toLocaleString("zh-CN", {
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+import { ANSWERS, LAPSES, moment, settledBy } from "./directory-claim-words";
 
 /** 这个人现在到哪一步了，下一步该做什么。 */
 function standing({ decision, lastAskedAt }: DirectoryClaim): string {
   if (!decision) return `等待核实 · 目录 ${moment(lastAskedAt)} 来问过`;
-  if (decision.lapsed === "changed") return "上次核实以后资料变了，请重新核实";
-  if (decision.lapsed === "expired")
-    return "上次确认已经超过 7 天，目录还没有接管，请重新核实";
-  const by = `${decision.by.name ?? "管理员"} ${moment(decision.at)} 核实`;
-  return decision.answer === "same"
-    ? `是同一个人 · ${by} · 等目录接管，${moment(decision.until ?? decision.at)} 前有效`
-    : `不是同一个人 · ${by} · 请在公司目录里给对方换一个邮箱`;
+  if (decision.lapsed) return LAPSES[decision.lapsed];
+  const next =
+    decision.answer === "same"
+      ? `等目录接管，${moment(decision.until ?? decision.at)} 前有效`
+      : "请在公司目录里给对方换一个邮箱";
+  return `${ANSWERS[decision.answer]} · ${settledBy(decision)} · ${next}`;
 }
 
 /**
@@ -50,8 +42,9 @@ export function DirectoryClaimsSection() {
   const reopen = useMutation(reopenDirectoryClaimMutationOptions(queryClient));
   const [opened, setOpened] = useState<DirectoryClaim | null>(null);
   const claims = list.data?.claims ?? [];
-  if (claims.length === 0 && !opened && !list.error) return null;
+  // 撤回被拒绝，多半是目录已经接管、名单也空了：这句话还是要让人看到。
   const failure = reopen.error ?? list.error;
+  if (claims.length === 0 && !opened && !failure) return null;
   const awaited = claims.some(
     (claim) => !isOpen(claim) && claim.decision?.answer === "same",
   );
@@ -107,7 +100,7 @@ export function DirectoryClaimsSection() {
                     <Button
                       aria-label={`撤回对 ${claim.directory.displayName} 的结论`}
                       disabled={reopen.isPending}
-                      onClick={() => reopen.mutate(claim.id)}
+                      onClick={() => reopen.mutate(claim)}
                       size="sm"
                       variant="outline"
                     >
@@ -128,7 +121,7 @@ export function DirectoryClaimsSection() {
       ) : null}
       {opened ? (
         <DirectoryClaimDialog
-          // 目录又来问过、资料变了，就换成新的，不让人对着旧资料下结论。
+          // 目录又来问过、资料变了，就换成新的。对着旧资料选的结论不算，见对话框。
           claim={claims.find((claim) => claim.id === opened.id) ?? opened}
           key={opened.id}
           onClose={() => setOpened(null)}
