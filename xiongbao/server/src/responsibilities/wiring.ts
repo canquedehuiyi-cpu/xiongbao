@@ -24,6 +24,7 @@ import {
   type RunnerLike,
 } from "../routines/run-turn";
 import type { TaskProjector } from "../tasks/projector";
+import { type HoldConversation, oneAtATime } from "../threads/one-at-a-time";
 import { markUntrusted } from "../untrusted-content";
 import { createWorkQueue } from "../work/queue";
 import type { SignInOfWork } from "../xiongbao-account/sign-in";
@@ -67,6 +68,8 @@ export function createServerResponsibilityEngine(deps: {
   ) => Promise<void>;
   /** How long a run waits for a busy conversation. `BUSY_RETRY` unless a test says otherwise. */
   busyRetry?: BusyRetry;
+  /** Take the conversation a run works in (`threads/one-at-a-time.ts`). Refused, the run waits. */
+  hold?: HoldConversation;
   /** An event that woke a coworker is board work too (ticket 020): same projector, same ceiling. */
   board?: Pick<TaskProjector, "opened" | "finished">;
   quota?: QuotaService;
@@ -137,7 +140,7 @@ export function createServerResponsibilityEngine(deps: {
           context.ownerUserId,
           context.agentId,
         ).catch(() => false);
-        const runner = createTurnRunner({
+        const turnRunner = createTurnRunner({
           // A responsibility's patrol is a light turn and keeps the light clock (期五).
           turnTimeoutMs: external
             ? turnTimeoutFor("unattended")
@@ -197,6 +200,9 @@ export function createServerResponsibilityEngine(deps: {
             ];
           },
         });
+        const runner = deps.hold
+          ? oneAtATime(deps.hold, turnRunner)
+          : turnRunner;
         const saved = context.continuation;
         const snapshot = saved
           ? parseApprovalContinuation(saved.waiting.continuation)

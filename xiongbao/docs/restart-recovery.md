@@ -58,6 +58,14 @@ So a restarted conversation hears within about 45 seconds of the server being ba
 is not history until it is closed: loading a tenant's threads skips it, and the sweep hands the closed
 turn to a process that already holds the conversation.
 
+**One turn at a time.** What the server starts by itself (a dispatch, a routine, an automation, a goal,
+a follow-up, a relayed hop, an answer carried on) takes its conversation first, across every replica, and
+waits when another turn has it (`threads/one-at-a-time.ts`): on its queue where it has one, so a restart
+loses none of it. Two start in the server's memory and wait there, so a restart ends that wait: an
+automation, whose firing is then closed as not done, and a turn carried on after a sign-in. A process that
+dies holding a conversation frees it when its heartbeat is 30 seconds old. A person's own message does
+not wait: it goes ahead of whatever runs, as before.
+
 **Several replicas.** A turn's live stream (the events a page that is watching receives) is held in the
 memory of the process running it. Another replica can read what has been written, but not follow the
 turn live, and it cannot take a request that belongs to a turn running elsewhere. A deployment with

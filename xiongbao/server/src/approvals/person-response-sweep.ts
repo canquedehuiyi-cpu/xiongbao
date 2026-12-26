@@ -10,6 +10,7 @@ import type { TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant } from "../tenant/context";
 import { stoppedInQueue } from "../tenant/sign-in-frame";
 import { VOIDED_REASON } from "../tenant/voided";
+import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
 import { claimInLine, putInLine } from "./lines";
@@ -230,13 +231,17 @@ export function createPersonResponseTick(deps: {
             if (await voided().catch(() => false)) return;
             // This was its only try, so it goes back now or never.
             if (await givenBack().catch(() => false)) return;
+            // Another turn has the conversation: nothing ran, so its one try is given back.
+            const busy = conversationBusy(error);
             await approvalQueue.release({
               kind: item.kind,
               key: item.key,
               owner: personResponseOwner,
-              delayMs: 0,
+              delayMs: busy ? ASK_AGAIN_MS : 0,
               reason: error instanceof Error ? error.message : String(error),
+              ...(busy ? { uncounted: true } : {}),
             });
+            if (busy) return;
             throw error;
           }
         },

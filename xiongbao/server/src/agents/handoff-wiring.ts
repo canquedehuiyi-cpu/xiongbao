@@ -20,6 +20,7 @@ import {
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import { type HoldConversation, heldLock } from "../threads/one-at-a-time";
 import { repeatAfterEach } from "../work/loop";
 import {
   createWorkQueue,
@@ -152,6 +153,8 @@ export async function startHandoffDelivery(deps: {
   modelNotConnected?: (agentId: string) => Promise<Error | null>;
   /** Says a line where the hop was asked. False: that conversation is mid-run. */
   say?: (line: Line) => Promise<boolean>;
+  /** Take the conversation a hop runs in (`threads/one-at-a-time.ts`). */
+  hold?: HoldConversation;
   startup?: Pick<StartupScope, "acquire" | "acquireSync">;
 }): Promise<WorkOfferedListener> {
   const {
@@ -209,7 +212,10 @@ export async function startHandoffDelivery(deps: {
         });
       },
       history: copilotRuntime.history,
-      lock: copilotRuntime.threadLock,
+      // The conversation is held for the hop: an answer going home waits for what runs there.
+      lock: deps.hold
+        ? heldLock(copilotRuntime.threadLock, deps.hold)
+        : copilotRuntime.threadLock,
       /*
        * A scratch thread of the addressed Bot's own, one per hop.
        *

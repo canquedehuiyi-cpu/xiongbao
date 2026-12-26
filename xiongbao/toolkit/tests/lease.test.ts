@@ -52,6 +52,15 @@ describe("isThreadBusy", () => {
     expect(isThreadBusy(refused("THREAD_LOCK_FAILED", true))).toBe(true);
   });
 
+  test("the server's own runner refusing the turn is the same thing", () => {
+    const own = Object.assign(new Error("A turn is already running."), {
+      name: "ThreadBusyError",
+    });
+    expect(isThreadBusy(own)).toBe(true);
+    // Not a lost lock: nothing was held yet.
+    expect(isLockConflict(own)).toBe(false);
+  });
+
   test("anything else is not: not retryable, a lost renewal, another status", () => {
     expect(isThreadBusy(refused("THREAD_LOCK_FAILED", false))).toBe(false);
     expect(isThreadBusy(refused("THREAD_LOCK_RENEWAL_FAILED", true))).toBe(

@@ -183,7 +183,13 @@ function cardFixture(
   runTurn: (
     input: ResponsibilityRunContext & { signal: AbortSignal },
   ) => Promise<{ replyText: string }>,
-  options: { overQuota?: boolean; trial?: boolean } = {},
+  options: {
+    overQuota?: boolean;
+    trial?: boolean;
+    /** What its queue row says of earlier tries: it was put back to wait, its card open. */
+    waited?: Record<string, unknown>;
+    calledOff?: "gone" | "banned";
+  } = {},
 ) {
   const cards: { kind: string; [key: string]: unknown }[] = [];
   const outcomes: ResponsibilityRunOutcome[] = [];
@@ -196,7 +202,7 @@ function cardFixture(
     kind: "responsibility.run",
     key: "run-1",
     tenantId: "person-1",
-    payload: { runId: "run-1" },
+    payload: { runId: "run-1", ...options.waited },
     attempts: 1,
   };
   const board: Board = {
@@ -208,13 +214,14 @@ function cardFixture(
       cards.push({ kind: "finished", ...input });
     },
   };
+  let asked = 0;
   const engine = createResponsibilityEngine({
     store: {
       async ingestEvent() {
         return { eventId: "event-1", duplicate: false, runIds: ["run-1"] };
       },
       async beginRun() {
-        return context;
+        return options.calledOff === "gone" ? null : context;
       },
       async settleRun(_id, outcome) {
         outcomes.push(outcome);
@@ -242,6 +249,7 @@ function cardFixture(
     board,
     quota: {
       async assertCapacity() {
+        asked += 1;
         if (options.overQuota) {
           const { QuotaExceeded } = await import("../src/quota/limits");
           throw new QuotaExceeded("tasksPerMonth", 50, 50, "Free");
@@ -249,8 +257,9 @@ function cardFixture(
       },
     } as unknown as import("../src/quota/limits").QuotaService,
     deviceIdOf: async () => "laptop-1",
+    accessRevokedOf: async () => options.calledOff === "banned",
   });
-  return { engine, cards, outcomes, finished };
+  return { engine, cards, outcomes, finished, asked: () => asked };
 }
 
 test("an event that woke a coworker opens one card and closes it on the same run", async () => {
@@ -317,6 +326,46 @@ test("a goal waiting on a person reviews, and is not filed against an approval i
   // not held against a row nobody created.
   expect(cards[1]).toMatchObject({ kind: "finished" });
   expect(cards[1]).not.toMatchObject({ failed: true });
+});
+
+test("a goal that waited is in the month's count already: its own card does not refuse it", async () => {
+  for (const waited of [
+    { busyRetries: 3 },
+    { offlineRetries: 1 },
+    { failedRetries: 1 },
+  ]) {
+    const { engine, outcomes, asked } = cardFixture(
+      async () => ({ replyText: "Done." }),
+      { overQuota: true, waited },
+    );
+    await engine.dispatch({ owner: "replica-1" });
+    expect(asked()).toBe(0);
+    expect(outcomes.map(({ status }) => status)).toEqual(["succeeded"]);
+  }
+});
+
+test("a goal called off while it waited does not leave its card in progress", async () => {
+  for (const calledOff of ["gone", "banned"] as const) {
+    const turns = async () => {
+      throw new Error("must not run");
+    };
+    const first = cardFixture(turns, { calledOff });
+    await first.engine.dispatch({ owner: "replica-1" });
+    expect(first.cards).toEqual([]);
+
+    const again = cardFixture(turns, { calledOff, waited: { busyRetries: 1 } });
+    await again.engine.dispatch({ owner: "replica-1" });
+    expect(again.cards).toEqual([
+      {
+        kind: "finished",
+        tenantId: "person-1",
+        runRef: "run-1",
+        failed: true,
+        onlyUnsettled: true,
+      },
+    ]);
+    expect(again.finished).toEqual(["run-1"]);
+  }
 });
 
 test("over the month's ceiling the goal is skipped without a card and without a turn", async () => {

@@ -20,6 +20,10 @@
  * Conflating them is how a broken routine either spams a channel — a per-attempt notification
  * posting three times for one bad night — or retries for ever, because a rule counting attempts
  * within a firing never sees the routine that fails cleanly, once, every single night.
+ *
+ * A FIRING DOES NOT STOP WHAT THE SERVER IS ALREADY DOING IN ITS CONVERSATION. It takes the conversation
+ * first (`threads/one-at-a-time.ts`), before its card is opened and the month's task is charged; when it
+ * is in use the run row stays open and the firing waits its turn (`waiting.ts`).
  */
 
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
@@ -31,6 +35,13 @@ import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant, runAsTenant } from "../tenant/context";
 import {
+  conversationBusy,
+  type HoldConversation,
+  NEVER_FREE_REASON,
+  type Try,
+  WAIT_AT_MOST_MS,
+} from "../threads/one-at-a-time";
+import {
   type SignInOfWork,
   WORK_CUT_REASON,
   withWorkSignIn,
@@ -40,6 +51,21 @@ import type { RoutineRunContext, RoutineStore } from "./store";
 /** The turn engine's types live in the toolkit now; re-exported for the server modules that named them here. */
 export type { DrawnComponent, TurnRunner } from "@xiongbao/toolkit/run-turn";
 export type RoutineRunner = { run(routineRunId: string): Promise<void> };
+
+/** A firing whose conversation was in use: nothing of it was done, and its run row is still open. */
+export type WaitingFiring = {
+  routineRunId: string;
+  routineId: string;
+  tenantId: string;
+  threadId: string;
+  source?: RoutineRunContext["source"];
+  /** Its card is open already: the person wrote in the conversation as it was about to start. */
+  carded: boolean;
+};
+
+/** Why a scheduled firing was not kept waiting: the one before it has not started yet either. */
+export const STILL_WAITING_REASON =
+  "上一次还在等这段对话空出来，这次不再重复排队。";
 
 /**
  * How much of a failure's reason the channel notification carries.
@@ -115,7 +141,25 @@ export function createRoutineRunner(options: {
    * routine was made counts. Without it, or when it cannot be read, the owner is a plain user.
    */
   actorFor?: (userId: string) => Promise<AgentActor>;
-}): RoutineRunner {
+  /**
+   * Take the conversation for the firing, or refuse, and where a refused one waits (`waiting.ts`; false
+   * when it is not to wait). Absent, a firing starts whatever else runs there.
+   */
+  conversation?: {
+    hold: HoldConversation;
+    keep(firing: WaitingFiring): Promise<boolean>;
+  };
+}): RoutineRunner & {
+  /**
+   * Try a firing that waited again. Answers whether it has a card when it is to be asked once more: its
+   * conversation is still in use, or something broke before it had it. `waitingSince` is when it first
+   * found it so, as the clock of its line has it.
+   */
+  attempt(
+    firing: Pick<WaitingFiring, "routineRunId" | "tenantId" | "carded">,
+    waitingSince: number,
+  ): Promise<Pick<WaitingFiring, "carded"> | undefined>;
+} {
   const {
     routineStore,
     channelStore,
@@ -126,7 +170,12 @@ export function createRoutineRunner(options: {
     accessRevokedOf,
   } = options;
 
-  async function runOnce(routineRunId: string): Promise<void> {
+  /** Answers the firing when its conversation is in use: nothing was done, and nothing is recorded. */
+  async function runOnce(
+    routineRunId: string,
+    waitingSince = Date.now(),
+    taken: Try = {},
+  ): Promise<WaitingFiring | undefined> {
     const context = await routineStore.runContext(routineRunId);
     /*
      * A deleted routine's queued run is nobody's problem. The routine is gone, its runs cascaded
@@ -167,10 +216,18 @@ export function createRoutineRunner(options: {
      * routine's stamp does not admit. The sweep refuses such a routine before it is ever offered;
      * this is the same guard on the worker and Run-now entries, which arrive with an id alone.
      */
-    const ran = await runAsClaimedTenant(context, context.ownerUserId, () =>
-      runAsOwner(routineRunId, context),
+    const ran = await runAsClaimedTenant(
+      context,
+      context.ownerUserId,
+      async () => {
+        try {
+          return await runAsOwner(routineRunId, context, waitingSince, taken);
+        } finally {
+          await taken.held?.release();
+        }
+      },
     );
-    if (ran.ran) return;
+    if (ran.ran) return ran.value;
     console.warn(
       JSON.stringify({
         type: "routine-run-untrusted-tenant",
@@ -191,7 +248,9 @@ export function createRoutineRunner(options: {
   async function runAsOwner(
     routineRunId: string,
     context: RoutineRunContext,
-  ): Promise<void> {
+    waitingSince: number,
+    taken: Try,
+  ): Promise<WaitingFiring | undefined> {
     /*
      * PAUSED NEVER RUNS, checked here at the moment of running rather than only when the firing was
      * offered: a person who switched the routine off after the dispatch, or a Run now that raced a
@@ -330,13 +389,50 @@ export function createRoutineRunner(options: {
      * month switch a good routine off under the fatigue rule.
      */
     try {
-      await quota?.assertCapacity(ownerUserId, "tasksPerMonth");
+      // One whose card is open is in the month's count already.
+      if (!taken.card)
+        await quota?.assertCapacity(ownerUserId, "tasksPerMonth");
     } catch (error) {
       if (error instanceof QuotaExceeded) {
         await routineStore.finishRun(routineRunId, "skipped", error.message);
         await say(error.message);
         return;
       }
+      throw error;
+    }
+
+    /** The conversation is in use. The firing waits, unless it has waited longer than anything should. */
+    const inUse = async (): Promise<WaitingFiring | undefined> => {
+      if (Date.now() - waitingSince < WAIT_AT_MOST_MS)
+        return {
+          routineRunId,
+          routineId,
+          tenantId: context.tenantId,
+          threadId: channel.threadId,
+          source: context.source,
+          carded: taken.card !== undefined,
+        };
+      await routineStore.finishRun(routineRunId, "skipped", NEVER_FREE_REASON);
+      // Opened only if it got as far as starting once; a card that is not there matches nothing.
+      await board
+        ?.finished({
+          tenantId: context.tenantId,
+          runRef: routineRunId,
+          failed: true,
+        })
+        .catch(() => undefined);
+      await say(NEVER_FREE_REASON);
+    };
+    // The turn's run id, minted here because the conversation is held for that turn and no other.
+    const turnRunId = crypto.randomUUID();
+    try {
+      taken.held = await options.conversation?.hold({
+        threadId: channel.threadId,
+        runId: turnRunId,
+        agentId,
+      });
+    } catch (error) {
+      if (conversationBusy(error)) return inUse();
       throw error;
     }
 
@@ -363,6 +459,7 @@ export function createRoutineRunner(options: {
           deviceId: (await deviceIdOf?.(agentId, routineRunId)) ?? null,
         });
         carded = true;
+        taken.card = "now";
       } catch (error) {
         if (quota) {
           await routineStore.finishRun(
@@ -391,12 +488,12 @@ export function createRoutineRunner(options: {
      */
     await channelStore.signalBusy(channel.threadId, true).catch(() => {});
     try {
-      await fire(channel.threadId);
+      return await fire(channel.threadId);
     } finally {
       await channelStore.signalBusy(channel.threadId, false).catch(() => {});
     }
 
-    async function fire(threadId: string): Promise<void> {
+    async function fire(threadId: string): Promise<WaitingFiring | undefined> {
       let replyText: string;
       let produced: Pick<
         Awaited<ReturnType<TurnRunner>>,
@@ -410,6 +507,7 @@ export function createRoutineRunner(options: {
             agentId,
             threadId,
             instruction,
+            runId: turnRunId,
             // The card's key, so the model this turn ran on is read back onto the card.
             runRef: routineRunId,
             // The card opened above is this firing's record; the runner files nothing. When that write
@@ -452,6 +550,8 @@ export function createRoutineRunner(options: {
           await say(error.message);
           return;
         }
+        // The person wrote in the conversation as this was about to start: theirs goes first.
+        if (conversationBusy(error)) return inUse();
         const reason = reasonOf(error);
         await routineStore.finishRun(routineRunId, "failed", reason);
 
@@ -556,7 +656,42 @@ export function createRoutineRunner(options: {
     }
   }
 
+  /** The card of a firing that will not start after all, opened before it was sent back to wait. */
+  async function closeUnstarted(
+    firing: Pick<WaitingFiring, "routineRunId" | "tenantId">,
+  ): Promise<void> {
+    await runAsTenant(firing.tenantId, async () =>
+      board?.finished({
+        tenantId: firing.tenantId,
+        runRef: firing.routineRunId,
+        failed: true,
+        onlyUnsettled: true,
+      }),
+    );
+  }
+
   return {
+    async attempt(firing, waitingSince) {
+      const taken: Try = firing.carded ? { card: "before" } : {};
+      let waits: WaitingFiring | undefined;
+      try {
+        waits = await runOnce(firing.routineRunId, waitingSince, taken);
+      } catch (error) {
+        // Nothing of it ran yet, and it is handed out once: a dropped connection is not its end.
+        if (taken.held || Date.now() - waitingSince >= WAIT_AT_MOST_MS)
+          throw error;
+        console.error(
+          JSON.stringify({
+            type: "routine-waiting-try-failed",
+            routineRunId: firing.routineRunId,
+            reason: reasonOf(error),
+          }),
+        );
+        return { carded: firing.carded };
+      }
+      if (!waits && taken.card === "before") await closeUnstarted(firing);
+      return waits;
+    },
     async run(routineRunId) {
       /*
        * `run` never throws. Every outcome a routine can have — a gone channel, a refused model, a
@@ -566,7 +701,17 @@ export function createRoutineRunner(options: {
        * alternative is a firing that vanishes without a line anywhere.
        */
       try {
-        await runOnce(routineRunId);
+        const waits = await runOnce(routineRunId);
+        if (waits && (await options.conversation?.keep(waits)) === false) {
+          await runAsTenant(waits.tenantId, () =>
+            routineStore.finishRun(
+              routineRunId,
+              "skipped",
+              STILL_WAITING_REASON,
+            ),
+          );
+          if (waits.carded) await closeUnstarted(waits);
+        }
       } catch (error) {
         console.error(
           JSON.stringify({

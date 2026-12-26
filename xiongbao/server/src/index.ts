@@ -141,6 +141,7 @@ import { waitForReplyInTranscript } from "./approvals/reply-in-transcript";
 import {
   createApprovalResumeTick,
   RESUME_WORKERS,
+  WAITING_ACCESS_REVOKED,
 } from "./approvals/resume-sweep";
 import { loadRuleVocabulary } from "./approvals/rule-vocabulary";
 import { outsideRecheck, withoutAsking } from "./approvals/service";
@@ -234,6 +235,7 @@ import {
   channelDispatched,
   createChannelDispatch,
   createChannelDispatchRoutes,
+  dispatchStillWanted,
 } from "./channels/dispatch";
 import {
   announceRunNotice,
@@ -688,6 +690,7 @@ import {
 } from "./routines/run-turn";
 import { createRoutineRunner } from "./routines/runner";
 import { createRoutineStore } from "./routines/store";
+import { createWaitingFirings } from "./routines/waiting";
 import { createIntentRouter } from "./routing/classify";
 import {
   createModelCompleter,
@@ -790,6 +793,11 @@ import {
   createLocalThreadReader,
   type ThreadPlatform,
 } from "./threads/local-platform";
+import {
+  type HoldConversation,
+  oneAtATime,
+  type WaitHere,
+} from "./threads/one-at-a-time";
 import {
   PostgresAgentRunner,
   whenRunPersisted,
@@ -2243,9 +2251,15 @@ await startupLifecycle.run(async (startup) => {
       messageId: string;
       waitKey: string;
     },
+    /** How it waits for its conversation when it has no queue to go back to. */
+    wait?: WaitHere,
   ) =>
     groupConversations.continueWaiting(input.waitKey, (hooks) =>
-      continuationRunner({
+      oneAtATime(
+        holdConversation,
+        continuationRunner,
+        wait,
+      )({
         ...(hooks?.onCustom ? { onCustom: hooks.onCustom } : {}),
         ...(hooks?.onToolCall ? { onToolCall: hooks.onToolCall } : {}),
         ...(hooks?.onReasoning ? { onReasoning: hooks.onReasoning } : {}),
@@ -2300,14 +2314,45 @@ await startupLifecycle.run(async (startup) => {
           appUrl: config.appUrl,
           notify: (scope, input) => deliveryNotifications(scope, input),
         }),
+        /*
+         * Carried on by the request that answered it. When the turn has to wait for its conversation the
+         * request is answered then, and the turn goes on by itself.
+         */
         onResolved: (request) =>
-          createSignInResumer({
-            database,
-            resumeResponsibility: (owner, runId, result) =>
-              responsibilityStore.resumeWaiting(owner, runId, result),
-            continueTurn: (input) => continueWaitingTurn("sign-in", input),
-            recordReply: recordWaitReply,
-          })(request),
+          new Promise<void>((answered, failed) => {
+            let waits = false;
+            createSignInResumer({
+              database,
+              resumeResponsibility: (owner, runId, result) =>
+                responsibilityStore.resumeWaiting(owner, runId, result),
+              continueTurn: (input) =>
+                continueWaitingTurn("sign-in", input, {
+                  onWaiting: () => {
+                    waits = true;
+                    answered();
+                  },
+                  stillWanted: async () => {
+                    if (await isAccessRevoked(database, input.ownerUserId))
+                      throw new Error(WAITING_ACCESS_REVOKED);
+                  },
+                }),
+              recordReply: recordWaitReply,
+              // The request was answered when the turn began to wait: the conversation hears of it instead.
+              failedUnheard: (error) =>
+                waits
+                  ? `你处理完登录以后，这件事没能接着做：${error instanceof Error ? error.message : String(error)}`
+                  : undefined,
+            })(request).then(answered, (error: unknown) => {
+              if (!waits) return failed(error);
+              console.error(
+                JSON.stringify({
+                  type: "sign-in-resume-failed",
+                  request: request.id,
+                  error: error instanceof Error ? error.message : String(error),
+                }),
+              );
+            });
+          }),
       })
     : undefined;
 
@@ -3963,6 +4008,12 @@ await startupLifecycle.run(async (startup) => {
               )) === "object",
           ),
   );
+  /*
+   * What the server starts by itself takes its conversation first and waits when it is in use
+   * (`threads/one-at-a-time.ts`). A person's own message does not go through here.
+   */
+  const holdConversation: HoldConversation = (turn) =>
+    localThreadRunner.hold(turn);
   remoteStopHandler = (signal) => localThreadRunner.stopFromRemote(signal);
   localThreadRunner.setRemoteStopPublisher((target) =>
     replicaCoordinator
@@ -4264,7 +4315,14 @@ await startupLifecycle.run(async (startup) => {
       : undefined,
   );
 
+  const waitingFirings = createWaitingFirings({
+    database,
+    queue: createWorkQueue(database),
+    owner: workOwner("routine-turn"),
+    attempt: (firing, since) => routineRunner.attempt(firing, since),
+  });
   const routineRunner = createRoutineRunner({
+    conversation: { hold: holdConversation, keep: waitingFirings.keep },
     routineStore,
     channelStore,
     // An unattended firing is board work (ticket 020): the same projector a person's turn writes
@@ -4285,6 +4343,34 @@ await startupLifecycle.run(async (startup) => {
     actorFor,
     runTurn: unattendedTurnRunner,
   });
+  startup.acquireSync(
+    () =>
+      repeatAfterEach(async () => {
+        try {
+          // The turns run on their own; the tick has only started the ones whose conversation is free.
+          await waitingFirings.tick();
+        } catch (error) {
+          console.error(
+            JSON.stringify({
+              type: "routine-waiting-sweep-error",
+              error: error instanceof Error ? error.message : String(error),
+              timestamp: new Date().toISOString(),
+            }),
+          );
+        }
+      }, 2_000),
+    (resource) => resource.stop(),
+  );
+  startup.acquireSync(
+    () =>
+      repeatAfterEach(
+        async () => {
+          await waitingFirings.purge().catch(() => 0);
+        },
+        60 * 60 * 1_000,
+      ),
+    (resource) => resource.stop(),
+  );
 
   /*
    * 重活分流（`agents/heavy-task.ts`，期 4）：大型编码任务的建议要用到的事实，每一轮按员工查一次：这位员工设置里的
@@ -4920,6 +5006,7 @@ await startupLifecycle.run(async (startup) => {
     notify: (scope, input) => deliveryNotifications(scope, input),
     board: taskProjector,
     quota,
+    hold: holdConversation,
     deviceIdOf: deviceIdForBot,
     accessRevokedOf: (userId: string, since?: number) =>
       accessLost(database, userId, since),
@@ -5113,6 +5200,14 @@ await startupLifecycle.run(async (startup) => {
     light: approvalContinuationRunner,
     serverComputerTools: config.chatServerComputerTools,
   });
+  /**
+   * The same, for a decision or an answer that carries a turn on by itself: it waits for its
+   * conversation. Not for a chat app's message, which is a person's own and goes ahead.
+   */
+  const waitingContinuationRunner = oneAtATime(
+    holdConversation,
+    continuationRunner,
+  );
   /** A board task's turn: the same runner, on the working turn's clock (期五). */
   const boardTaskTurnRunner = createTurnRunner({
     ...approvalContinuationOptions,
@@ -5145,7 +5240,7 @@ await startupLifecycle.run(async (startup) => {
           say: sayAsBot,
           reopen: (approval) =>
             reopenStoppedApproval(database, approval, taskProjector),
-          approvalContinuationRunner: continuationRunner,
+          approvalContinuationRunner: waitingContinuationRunner,
           channelStore,
           actorFor,
           // Assigned further down, once delivery is wired.
@@ -5440,6 +5535,7 @@ await startupLifecycle.run(async (startup) => {
       channels: channelStore,
       actorFor,
       runTurn: boardTaskTurnRunner,
+      hold: holdConversation,
     }),
   });
   // The backstop for a task's turn a crash or a restart left behind; Start runs one at once.
@@ -5823,6 +5919,7 @@ await startupLifecycle.run(async (startup) => {
     channels: channelStore,
     actorFor,
     runTurn: unattendedTurnRunner,
+    hold: holdConversation,
     board: taskProjector,
     quota,
     deviceIdOf: deviceIdForBot,
@@ -5932,6 +6029,7 @@ await startupLifecycle.run(async (startup) => {
     owner: workOwner("wake-up"),
     actorFor,
     channels: channelStore,
+    hold: holdConversation,
     runTurn: createTurnRunner({
       // A follow-up a Bot scheduled for itself runs unattended, on the working turn's clock (期五).
       turnTimeoutMs: turnTimeoutFor("unattended"),
@@ -6749,6 +6847,8 @@ await startupLifecycle.run(async (startup) => {
     },
     actorFor,
     runTurn: unattendedTurnRunner,
+    hold: holdConversation,
+    stillWanted: dispatchStillWanted(database),
     activity: async ({ actor, channelId, pinnedAgentId, text, sourceId }) =>
       channelStore.recordActivity(
         actor,
@@ -6796,9 +6896,10 @@ await startupLifecycle.run(async (startup) => {
           approvalQueue,
           personResponseOwner,
           authoriseQuestion,
-          approvalContinuationRunner: continuationRunner,
+          approvalContinuationRunner: waitingContinuationRunner,
           responsibilityStore,
-          responsibilityAnswerTurn,
+          responsibilityAnswerTurn: (goal) =>
+            oneAtATime(holdConversation, responsibilityAnswerTurn(goal)),
           sourceForCoordinationRun,
           channelStore,
           actorFor,
@@ -6854,6 +6955,7 @@ await startupLifecycle.run(async (startup) => {
       modelNotConnected: (agentId) =>
         modelNotConnected(database, agentId, deploymentCredential),
       say: sayWhereAsked,
+      hold: holdConversation,
       startup,
     });
   }
