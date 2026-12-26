@@ -3,12 +3,15 @@
  * when it does not, which screen each state shows, and what is handed to the shell's `pair` command.
  */
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   describeState,
   forgetServer,
   forgetWarning,
   normalizeServer,
   screenFor,
+  stoppedByCode,
   submitPairing,
   validatePairing,
 } from "../ui/pairing.js";
@@ -195,4 +198,20 @@ test("changing the server asks the shell to forget the pairing and reports a ref
       throw "无法清除原来的配对记录：拒绝访问";
     }),
   ).toBe("无法清除原来的配对记录：拒绝访问");
+});
+
+test("a refused code says that the connection there was has stopped too, and offers the way back", () => {
+  const failed = { state: "failed", message: "配对失败：该配对码无效或已过期。" };
+  expect(stoppedByCode({ paired: true, state: failed }, true)).toBe(true);
+  // One that never had a connection lost none; and the button says it on the status page.
+  expect(stoppedByCode({ paired: false, state: failed }, true)).toBe(false);
+  expect(stoppedByCode({ paired: true, state: failed }, false)).toBe(false);
+  for (const state of ["online", "pairing", "starting", "offline"])
+    expect(stoppedByCode({ paired: true, state: { state } }, true)).toBe(false);
+  const page = readFileSync(join(import.meta.dir, "../ui/index.html"), "utf8");
+  const form = page.slice(page.indexOf('<form id="form">'));
+  const said = form.slice(0, form.indexOf("</form>"));
+  expect(said).toContain('<div id="form-stopped" hidden>');
+  expect(said).toContain("这台电脑原来的连接也停了");
+  expect(said).toContain('<button id="form-restart" type="button">');
 });

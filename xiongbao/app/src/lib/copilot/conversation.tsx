@@ -6,6 +6,8 @@ import { saveReturnPoint } from "@/components/channels/composer/draft";
  */
 
 type Conversation = {
+  /** Which conversation this is, where it is one that is kept. */
+  id?: string | undefined;
   /** Submit a user turn from a transcript-rendered component. */
   ask: (text: string) => void;
   /**
@@ -30,6 +32,7 @@ export function ConversationProvider({
   // Keep context identity stable across unrelated composer renders.
   const value = useMemo(
     () => ({
+      id: channelId,
       ask,
       leave: () => {
         if (channelId) saveReturnPoint(channelId);

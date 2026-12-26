@@ -36,6 +36,10 @@ import { useConversation } from "./conversation";
  * not the person asking again. So this page must have been there when the Bot asked
  * ({@link sawAsked}), or the person must have pressed something on the card in it. Kept in memory and
  * dropped with the sign-in, so a reload, another tab and the next sign-in all get the button.
+ *
+ * ONCE LEFT TO THEM, IT STAYS WITH THEM. A computer goes to sleep and wakes, a network drops and comes
+ * back: what is ready turns not ready and ready again. Where Continue was drawn and nobody pressed it,
+ * that is not the change the person was waiting for ({@link leaveToThem}).
  */
 
 /** Where an app card sits in its conversation, as the transcript knows it. */
@@ -44,6 +48,11 @@ export type CardPlace = {
   toolCallId: string;
   /** Nothing said or queued since the card, and the Bot is not working. */
   latest: boolean;
+  /**
+   * The Bot went on after this call, in the same turn, and got something done. It may have finished the
+   * task without what the card asks for, so a card that knows it never asks for more by itself.
+   */
+  workedAfter?: boolean;
 };
 
 const MARK = "xiongbao:carried-on:";
@@ -74,11 +83,25 @@ function markCarriedOn(toolCallId: string): boolean {
 
 /** Tool calls this page was there for, and cards acted on in it, since the person signed in. */
 const ofThisVisit = new Set<string>();
-rememberForSession(() => ofThisVisit.clear());
+/** Cards that left it to the person since then, and were not acted on after. */
+const leftToThem = new Set<string>();
+rememberForSession(() => {
+  ofThisVisit.clear();
+  leftToThem.clear();
+});
 
 /** The Bot is making this call now, in front of the person, or they pressed something on its card. */
 export function sawAsked(toolCallId: string): void {
   ofThisVisit.add(toolCallId);
+  leftToThem.delete(toolCallId);
+}
+
+/**
+ * This card offered to go on and was not pressed, or the person said no on it: whatever becomes ready
+ * afterwards, going on is theirs to say, until they press something on it again ({@link sawAsked}).
+ */
+export function leaveToThem(toolCallId: string): void {
+  leftToThem.add(toolCallId);
 }
 
 /** What is sent as the person when the task carries on. Short, and true whoever made it ready. */
@@ -101,6 +124,7 @@ export function useCarryOn({
   blockedWhenAsked,
   waited = false,
   hold = false,
+  askFirst = false,
   before,
   app,
   message,
@@ -116,11 +140,20 @@ export function useCarryOn({
    */
   hold?: boolean;
   /**
-   * What has to be settled before the message goes out. If it fails nothing is sent, `error` says why
-   * and Continue is offered. It is given what `offer` was pressed with, nothing when the card carries
-   * on by itself.
+   * This card never carries on by itself, and does not say it will: the task may be done already, or
+   * they said no to the same thing earlier in this conversation.
    */
-  before?: (picked?: string) => Promise<void>;
+  askFirst?: boolean;
+  /**
+   * What has to be settled before the message goes out. If it fails nothing is sent, `error` says why
+   * and Continue is offered; answering `false` sends nothing either, because the person changed their
+   * mind while it was being settled, or the same card has gone on in another window. It is given what
+   * `offer` was pressed with, and whether nobody pressed and the card carries on by itself.
+   */
+  before?: (
+    picked: string | undefined,
+    byItself: boolean,
+  ) => Promise<false | undefined>;
   app: string;
   /** What is sent instead of {@link carryOnMessage}, for something that is not an app. */
   message?: string;
@@ -159,14 +192,16 @@ export function useCarryOn({
       may.current = false;
     };
   }, [can]);
-  const go = async (picked?: string) => {
+  const go = async (picked?: string, alone = false) => {
     if (!before) return send();
     if (!can || settling.current || carried) return;
     settling.current = true;
     setError(null);
     try {
-      await before(picked);
-      if (may.current) sendRef.current();
+      if ((await before(picked, alone)) === false) {
+        leaveToThem(toolCallId as string);
+        rerender((count) => count + 1);
+      } else if (may.current) sendRef.current();
     } catch (failed) {
       setError(failed as Error);
     } finally {
@@ -179,19 +214,27 @@ export function useCarryOn({
   goRef.current = go;
 
   const present =
-    waited || (toolCallId !== undefined && ofThisVisit.has(toolCallId));
-  const seen = waited || (present && sawBlocked.current);
+    !askFirst &&
+    toolCallId !== undefined &&
+    !leftToThem.has(toolCallId) &&
+    (waited || ofThisVisit.has(toolCallId));
+  const seen = present && (waited || sawBlocked.current);
   useEffect(() => {
-    if (itself && (waited || (present && sawBlocked.current)))
-      void goRef.current();
+    if (itself && present && (waited || sawBlocked.current))
+      void goRef.current(undefined, true);
   }, [itself, present, waited]);
+
+  const offered =
+    can && !carried && blockedWhenAsked && (hold || error !== null || !seen);
+  /** What is offered is to go on with what they wait for, not to take something else instead. */
+  const left = offered && (!hold || error !== null);
+  useEffect(() => {
+    if (left && toolCallId) leaveToThem(toolCallId);
+  }, [left, toolCallId]);
 
   return {
     carried,
-    offer:
-      can && !carried && blockedWhenAsked && (hold || error !== null || !seen)
-        ? (picked) => void go(picked)
-        : null,
+    offer: offered ? (picked) => void go(picked) : null,
     byItself: Boolean(place?.latest) && present,
     error,
   };

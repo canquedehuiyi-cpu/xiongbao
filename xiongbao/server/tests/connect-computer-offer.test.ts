@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { OFFER_CONNECT_COMPUTER_TOOL } from "@xiongbao/shared/connect-computer";
+import {
+  COMPUTER_ALREADY_CONNECTED,
+  OFFER_CONNECT_COMPUTER_TOOL,
+} from "@xiongbao/shared/connect-computer";
 import { connectComputerTools } from "../src/devices/connect-offer-tool";
 
 /**
@@ -73,8 +76,8 @@ describe("offer_connect_computer", () => {
     let machines: { online: boolean }[] = [{ online: false }];
     const [tool] = await tools({ devicesOf: async () => machines });
     expect(await tool?.execute({})).toContain("连接之前，不要说自己看得到");
-    // Connected since the turn began.
+    // Connected since the turn began. The page draws no card for these very words.
     machines = [{ online: true }];
-    expect(await tool?.execute({})).toContain("已经连接了电脑");
+    expect(await tool?.execute({})).toBe(COMPUTER_ALREADY_CONNECTED);
   });
 });

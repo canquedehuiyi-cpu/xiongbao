@@ -88,6 +88,9 @@ export function createDeviceRoutes(
    * The person says which of their machines their coworkers use from here on: the one they connected
    * from the card in a conversation, or picked there or in the settings. Only their own, and only one that is
    * there, so a choice never waits for a machine that may not come back.
+   *
+   * A card that is about to go on with its task names itself. `byItself` is nobody's press, so where
+   * another window has gone on for the same card already, nothing is changed and the answer says so.
    */
   routes.post("/:id/use", requireUser, async (context) => {
     const tenantId = context.var.actor.id;
@@ -100,6 +103,16 @@ export function createDeviceRoutes(
         { error: `「${device.name}」刚刚断开了，等它连上再试。` },
         409,
       );
+    const said = await context.req.json().catch(() => null);
+    const card = said?.card;
+    if (
+      typeof card === "string" &&
+      card &&
+      card.length <= 200 &&
+      !(await store.goesOn(tenantId, card)) &&
+      said.byItself === true
+    )
+      return context.json({ elsewhere: true });
     if (onePerPerson)
       await store.choose({ tenantId, deviceId: device.deviceId });
     return context.body(null, 204);

@@ -93,6 +93,16 @@ export function screenFor(view, asked = false) {
 }
 
 /**
+ * Whether a refused code also stopped the connection this computer had. Trying a code stops the runner
+ * first, and a refusal does not start it again; the pairing from before is still there to go back to.
+ *
+ * @param {{ paired: boolean, state: { state: string } }} view
+ * @param {boolean} codeTyped the last pairing was started from the code form
+ */
+export const stoppedByCode = (view, codeTyped) =>
+  codeTyped && view.paired && view.state.state === "failed";
+
+/**
  * Submit the form: check it, then hand it to the shell. Resolves to the message to show under the
  * form, or null when the pairing run has started.
  *

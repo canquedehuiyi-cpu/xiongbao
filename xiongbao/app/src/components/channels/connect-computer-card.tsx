@@ -52,6 +52,9 @@ const named = (
  * 接着做，得是他要的那台连上了（`lib/devices/connect-choice.ts`）。员工当着他的面问的，什么都没点、旧电脑自己上线，
  * 算：卡片上就是这么说的。翻回来看到的旧卡片（刷新过、重新登录过、账号停用又恢复）不算，连上以后只给「继续刚才的事」。点了连接别的、或者「暂不」以后旧电脑上线，不算：只说它连上了，用不用它由人按。
  *
+ * 还有几样也只给按钮：员工问完又在同一轮里接着干了活（事情可能已经做完）；他在这段对话里别的卡片上说过「暂不」；
+ * 按钮已经给过、他没有按，电脑又断开再连上。
+ *
  * 接着做以前先告诉服务器用哪一台（`chooseDevice`），答应了才替他说。员工用哪一台是记着的，服务器从不自己换：只连上
  * 不说，事情还是会去找原来那台。告诉不成就不说，写明没成，由他再按一次。几台里还没选过的，也在这里请他点一台。
  */
@@ -67,10 +70,8 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
     setTold(true);
     conversation.ask(WITHOUT_COMPUTER_MESSAGE);
   };
-  const { choice, choose, justNow, askHere } = useConnectChoice(
-    place?.toolCallId,
-    goWithout,
-  );
+  const { askHere, changed, choice, choose, declinedBefore, goesOn, justNow } =
+    useConnectChoice(place?.toolCallId, conversation?.id, goWithout);
   const employeesRunOn = useQuery(deploymentCapabilitiesQueryOptions()).data
     ?.employeesRunOn;
 
@@ -111,12 +112,20 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
     blockedWhenAsked: true,
     waited: Boolean(ready) && choice !== null && justNow,
     hold: !ready,
-    before: async (picked) => {
+    // 员工问过以后又接着干了活，事情可能已经做完；或者他在这段对话里说过「暂不」。都只给按钮。
+    askFirst: declinedBefore || place?.workedAfter === true,
+    before: async (picked, alone) => {
       const id = picked ?? ready?.id;
-      if (!id) return;
-      await chooseDevice(id);
+      if (!id || changed()) return false;
+      const going = place && { card: place.toolCallId, byItself: alone };
+      // 设备端和浏览器同时开着这段对话：另一个窗口已经替他说过了，这里就不再说。
+      if (!(await chooseDevice(id, going))) return false;
       setUsed(id);
       void queryClient.invalidateQueries({ queryKey: deviceKeys.all });
+      // 等服务器答应的这一会儿，他在别的标签页点了「暂不」：不替他说。
+      if (changed()) return false;
+      goesOn();
+      return undefined;
     },
     app: "你的电脑",
     message: COMPUTER_READY_MESSAGE,
@@ -277,6 +286,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
           ) : (
             others.map((device) => (
               <Button
+                className="h-auto min-h-7 max-w-full shrink whitespace-normal py-1 text-left [overflow-wrap:anywhere]"
                 key={device.id}
                 onClick={() => offer(device.id)}
                 size="sm"
