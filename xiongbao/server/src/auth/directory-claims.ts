@@ -48,6 +48,7 @@ import {
   xiongbaoAccountLinks,
 } from "../db/schema";
 import { sqlState } from "../identity/audit-failure";
+import { SELF_CLOSURE } from "../people/self-closure";
 import { ACCOUNT_REVOKER } from "../platform/store";
 import { SCIM_REVOKED_BY_PREFIX } from "./deny-list";
 import {
@@ -128,7 +129,7 @@ const aboutOf = (
 
 /** Who has somebody out, by what the deny list has down for them. */
 const REVOKERS = {
-  "self-closure": "self",
+  [SELF_CLOSURE]: "self",
   [ACCOUNT_REVOKER]: "xiongbao",
 } as const;
 const revokerOf = (revokedBy: string) =>

@@ -892,13 +892,13 @@ ways to check.
   joined to it already, they were in, so it is taken off with whatever was set up on the account from
   that moment on: other sign-ins (unless the account has no older one: then those stay, and the page
   says to go through them with the owner), the 熊宝 account, paired computers, chat accounts and other
-  places Bots answer in, and linked outside accounts, which have to be connected again. Codes nobody has
-  used yet are void, phones registered since get no more notifications until those are switched on
+  places Bots answer in, and linked outside accounts, which have to be connected again. Invitations sent
+  from the account since then that nobody has used stop working. Codes nobody has used yet are void, phones registered since get no more notifications until those are switched on
   again, and everybody signed in to the account is signed out (signing in works again a few seconds
   later). Nobody can tell which of these were the owner's own, so the owner signs in as before and sets
   theirs up again, except for the other sign-ins; what was there before stays. The trail lists what was
-  disconnected. What was made in the account meanwhile (Bots, routines, app connections, files) is left
-  for the owner to look through. Without such a sign-in on the account nothing is taken off, a 熊宝
+  disconnected. What was made in the account meanwhile (Bots, routines, app connections, files, people
+  who came in on an invitation) is left for the owner to look through. Without such a sign-in on the account nothing is taken off, a 熊宝
   account included. That is also so when the account has a company sign-in with another id than the
   directory sent, which then goes on opening it. The page says so. If that one is theirs, correct the
   `externalId` mapping, and answer once the directory has sent them again.

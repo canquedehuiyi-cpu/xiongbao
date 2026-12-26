@@ -22,6 +22,7 @@ import {
   pushDevices,
   registeredDevices,
   sessions,
+  signupInvitations,
   users,
   wechatAccounts,
   wechatBindAttempts,
@@ -243,6 +244,19 @@ export async function evict(
           gte(pushDevices.createdAt, since),
         ),
       );
+    // Whoever comes in by one gets an account of their own, and it may have been sent to themselves.
+    const invited = await transaction
+      .update(signupInvitations)
+      .set({ revokedAt: sql`now()` })
+      .where(
+        and(
+          eq(signupInvitations.invitedBy, userId),
+          gte(signupInvitations.createdAt, since),
+          isNull(signupInvitations.acceptedAt),
+          isNull(signupInvitations.revokedAt),
+        ),
+      )
+      .returning({ id: signupInvitations.id });
     // A page is asked who it is only when it connects, and one of theirs may be open. Sent as this commits.
     await announceSessionEnded(transaction, userId);
     return [
@@ -251,6 +265,7 @@ export async function evict(
       ...(computers.length > 0 ? ["computers"] : []),
       ...(chats.length > 0 ? ["chat accounts"] : []),
       ...(outside.length > 0 ? ["linked accounts"] : []),
+      ...(invited.length > 0 ? ["invitations"] : []),
     ];
   });
 }

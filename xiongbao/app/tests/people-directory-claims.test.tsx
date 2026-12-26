@@ -402,6 +402,15 @@ describe("成员页 › 目录认不出的人", () => {
         [
           {
             account: {
+              admin: true,
+              companySignIns: [{ providerId: "okta", id: "dir-77" }],
+            },
+          },
+          /要由主人重新设置。从那以后用这个账号发出、还没用掉的邀请也会作废。$/,
+        ],
+        [
+          {
+            account: {
               companySignIns: [{ providerId: "okta", id: "dir-77" }],
               providers: ["github", "okta"],
             },
