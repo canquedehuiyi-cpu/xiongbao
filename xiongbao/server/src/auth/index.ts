@@ -333,7 +333,7 @@ export function createAuth(
       microsoft: authConfig.microsoft?.tenantId,
     },
   };
-  const scimPluginOptions = scimOptions(scimDeps);
+  const scimPlugins = scimOptions(scimDeps);
   const enterpriseStore = createEnterpriseStore(database);
   /** 只留熊宝账号登录时，别的登录方式全挡住，公司的单点登录也是；管理员应急登录照样放行并留痕。 */
   const accountOnly = config.xiongbaoAccount?.only === true;
@@ -449,7 +449,7 @@ export function createAuth(
     });
 
   /** Whose account a sign-in opens when the directory made one, on a deployment that has one. */
-  const directory = scimPluginOptions
+  const directory = scimPlugins
     ? createDirectorySignIn({
         ...scimStatus(process.env),
         companyProviders: [
@@ -555,7 +555,7 @@ export function createAuth(
     /*
      * SCIM 2.0 at /api/auth/scim/v2, only when SCIM_BEARER_TOKEN is set. See scim.ts.
      */
-    ...(scimPluginOptions ? [scim(scimPluginOptions)] : []),
+    ...(scimPlugins ? [scim(scimPlugins.options), scimPlugins.recorder] : []),
     ...(refusals ? [refusals.plugin, denyListTable] : []),
     ...(config.xiongbaoAccount ? [accountSignInPlugin()] : []),
     electron({ clientID: "xiongbao-desktop", codeExpiresIn: 120 }),
@@ -613,7 +613,7 @@ export function createAuth(
     allowedEmailDomains: authConfig.allowedEmailDomains,
     directoryProviders: [...addressVouchingProviders, "okta"],
     vouchingProviders: addressVouchingProviders,
-    directoryConnected: Boolean(scimPluginOptions),
+    directoryConnected: Boolean(scimPlugins),
     invitations,
   });
   /**
@@ -836,7 +836,7 @@ export function createAuth(
           removals: revokedAccess,
         },
         // The SCIM plugin needs interactive transactions; nothing else here asked for them.
-        transaction: Boolean(scimPluginOptions),
+        transaction: Boolean(scimPlugins),
       }),
       config.keyEncryptionKey,
     ),

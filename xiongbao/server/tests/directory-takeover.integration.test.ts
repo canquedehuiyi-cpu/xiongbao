@@ -157,6 +157,50 @@ describe("somebody who was here before the directory", () => {
     ).toBeNull();
   });
 
+  test("is on the trail as taken over only once the directory has them, and else as refused", async () => {
+    const who = person("moved");
+    const trail = async () => ({
+      taken: (await eventsAt(who.email, "person.provisioned")).length,
+      refused: await eventsAt(who.email, "person.provision_refused"),
+    });
+    const connected = (connectionId: string) =>
+      deployment({ okta: true, signInProvider: "okta", connectionId });
+    const first = connected("first");
+    await first.social("okta", okta, claimsOf(who));
+    await first.directoryCreates({ email: who.email, externalId: who.id });
+    expect(await trail()).toEqual({ taken: 1, refused: [] });
+    // Another connection cannot have them as well, however often it asks.
+    const second = connected("second");
+    for (let round = 0; round < 3; round++)
+      expect(
+        (
+          await second.directoryTries({
+            email: who.email,
+            externalId: who.id,
+          })
+        ).status,
+      ).toBe(409);
+    const { taken, refused } = await trail();
+    expect(taken).toBe(1);
+    expect(refused).toEqual([
+      expect.stringContaining("Another SCIM source already manages this User"),
+    ]);
+  });
+
+  test("is on the trail once when the directory sends them several times at once", async () => {
+    const { app, arrive } = await ways.okta();
+    const who = person("hurried");
+    await arrive(who);
+    const answers = await Promise.all(
+      Array.from({ length: 3 }, () =>
+        app.directoryTries({ email: who.email, externalId: who.id }),
+      ),
+    );
+    expect(answers.map(({ status }) => status).sort()).toEqual([201, 409, 409]);
+    expect(await eventsAt(who.email, "person.provisioned")).toHaveLength(1);
+    expect(await eventsAt(who.email, "person.provision_refused")).toEqual([]);
+  });
+
   test("is not taken over with another id, or none, or an address for one", async () => {
     const { app, arrive } = await ways.acme();
     const who = person("regular");

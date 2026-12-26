@@ -14,9 +14,11 @@
  * Being taken over lets nobody back in. An administrator's removal stands, and so that it does, the
  * address it is written under is never changed by this.
  */
+import { defineRequestState } from "@better-auth/core/context";
 import type { SCIMOptions } from "@better-auth/scim";
 import { deriveSAMLIdentityProviderEntityID } from "@better-auth/sso";
-import type { DBAdapter } from "better-auth";
+import type { BetterAuthPlugin, DBAdapter } from "better-auth";
+import { createAuthMiddleware, isAPIError } from "better-auth/api";
 import { decodeJwt } from "jose";
 import {
   type AuditStore,
@@ -60,6 +62,8 @@ const REFUSED_AGAIN_MS = 24 * 3_600_000;
 const NOT_SHOWN =
   "an account here has this address, and none of its sign-ins shows it is the directory's person: the directory cannot take it over, or stop it when they leave";
 const HAD_ALREADY = "the directory has this person already, under another id";
+const NOT_GIVEN =
+  "their company sign-in shows that they are the directory's person, and it was refused their account all the same: it cannot stop them when they leave";
 
 /** An id that can be checked against a sign-in. */
 const usable = (externalId: string | null | undefined): string | undefined =>
@@ -114,6 +118,8 @@ export function createDirectoryTakeover(options: {
   auditStore: AuditStore | undefined;
 }): {
   resolveUser: ResolveUser;
+  /** Writes down whom it was given, once that is certain. */
+  recorder: BetterAuthPlugin;
   alsoTheirs(
     state: { userId: string; active: boolean },
     database: Reads & Pick<DBAdapter, "update">,
@@ -338,6 +344,11 @@ export function createDirectoryTakeover(options: {
     return [...others];
   }
 
+  /** Whose account this request of the directory's is about to be given. */
+  const matched = defineRequestState<{ email: string; userId: string } | null>(
+    () => null,
+  );
+
   const resolveUser: ResolveUser = async ({ resource }, { database }) => {
     const { primaryEmail, userName } = resource;
     const externalId = usable(resource.externalId);
@@ -351,8 +362,9 @@ export function createDirectoryTakeover(options: {
       return { action: "create" };
     }
     // Somebody the directory has already, under another id. The plugin refuses to have them twice.
-    const had = await entryOf(userId, database);
-    await record(primaryEmail, had ? { refused: HAD_ALREADY } : { userId });
+    if (await entryOf(userId, database))
+      await record(primaryEmail, { refused: HAD_ALREADY });
+    else await matched.set({ email: primaryEmail, userId });
     return {
       action: "link",
       userId,
@@ -361,5 +373,32 @@ export function createDirectoryTakeover(options: {
     };
   };
 
-  return { resolveUser, alsoTheirs };
+  /**
+   * Puts whom `resolveUser` matched on the trail, once the directory has been answered. Not before: it can
+   * still be refused them, and a trail that says they were taken over would say that it can stop them.
+   */
+  const recorder = {
+    id: "directory-takeover",
+    hooks: {
+      after: [
+        {
+          matcher: ({ path }) => path === "/scim/v2/Users",
+          handler: createAuthMiddleware(async (context) => {
+            const found = await matched.get();
+            if (!found) return;
+            const { email, userId } = found;
+            const { returned, adapter } = context.context;
+            if (!isAPIError(returned)) await record(email, { userId });
+            // It has them all the same when it asked several times at once: one of those was not refused.
+            else if (!(await entryOf(userId, adapter)))
+              await record(email, {
+                refused: `${NOT_GIVEN} (${returned.body?.detail ?? returned.message})`,
+              });
+          }),
+        },
+      ],
+    },
+  } satisfies BetterAuthPlugin;
+
+  return { resolveUser, alsoTheirs, recorder };
 }

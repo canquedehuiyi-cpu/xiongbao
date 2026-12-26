@@ -156,11 +156,11 @@ export async function reconcileDirectoryState(
   }
 }
 
-/** The plugin's options, or undefined when SCIM is not configured. */
+/** The plugin's options, and what goes with it, or undefined when SCIM is not configured. */
 export function scimOptions(
   deps: ScimDeps,
   env: Record<string, string | undefined> = process.env,
-): SCIMOptions | undefined {
+) {
   const token = env.SCIM_BEARER_TOKEN?.trim();
   if (!token) return undefined;
   const next = env.SCIM_BEARER_TOKEN_NEXT?.trim();
@@ -172,7 +172,7 @@ export function scimOptions(
     auditStore: deps.auditStore,
   });
 
-  return {
+  const options: SCIMOptions = {
     connections: [
       {
         id: connectionId,
@@ -246,6 +246,7 @@ export function scimOptions(
     },
     compatibility: { microsoftEntra: { acceptLegacyGroupSchema: true } },
   };
+  return { options, recorder: takeover.recorder };
 }
 
 /**
