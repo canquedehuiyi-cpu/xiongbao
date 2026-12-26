@@ -369,6 +369,9 @@ describe("acp turn store", () => {
     // `toEqual` cannot tell it is the same domain the claim returns.
     const expected: (AcpTurnRow["status"] | undefined)[] = ["sent", undefined];
     expect([one?.status, two?.status].sort()).toEqual(expected.sort());
+    // When it was handed over: its time runs from there, whichever run follows it.
+    const { claimedAt } = acpPromptOf((one ?? two) as AcpTurnRow);
+    expect(Math.abs(Date.now() - Number(claimedAt))).toBeLessThan(5_000);
     await store.unclaim(owner, id);
     expect((await store.get(owner, id))?.status).toBe("queued");
     await setStatus(owner, id, "running");
