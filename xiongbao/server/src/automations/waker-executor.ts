@@ -18,12 +18,13 @@
  * THE TENANT comes from the claimed automation row (D12: tenant = owner), never from a default.
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { WakerFlowPlan } from "../../../shared/wakerflows";
 import { isBotPaused as defaultIsBotPaused } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
-import type { AuditInitiator } from "../audit";
 import type { AgentChannel, ChannelStore } from "../channels/routes";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
+import { NOBODY_CAME, waitsAtComputer } from "../computer/nobody-came";
 import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import type { TurnRunner } from "../routines/runner";
@@ -37,6 +38,7 @@ import {
   WORK_CUT_REASON,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
+import { automationFiringInitiator } from "./initiator";
 import type { AutomationFiring, AutomationStore } from "./store";
 import type { AutomationEvent } from "./sweep";
 import { AutomationRefusedError, type AutomationTargetExecutor } from "./types";
@@ -199,27 +201,6 @@ export function automationInstruction(
     JSON.stringify(event.payload, null, 2),
     `automation ${event.source} payload`,
   )}`;
-}
-
-const FIRING_INITIATOR_PREFIX = "automation-firing:";
-
-/**
- * Who a firing's turn acts as, for the audit trail and for an approval it stops for: a `routine`
- * initiator naming this firing. The approval snapshot keeps it, so the approval-resume path finds the
- * one firing it settles without a column of its own.
- */
-export function automationFiringInitiator(firingId: string): AuditInitiator {
-  return { kind: "routine", id: `${FIRING_INITIATOR_PREFIX}${firingId}` };
-}
-
-/** The firing an initiator names, or null when it is not an automation firing's. */
-export function firingOfInitiator(
-  initiator: AuditInitiator | null | undefined,
-): string | null {
-  if (initiator?.kind !== "routine") return null;
-  if (!initiator.id.startsWith(FIRING_INITIATOR_PREFIX)) return null;
-  const id = initiator.id.slice(FIRING_INITIATOR_PREFIX.length);
-  return id === "" ? null : id;
 }
 
 export function breakerMessage(name: string): string {
@@ -537,7 +518,7 @@ export function createWakerAutomationExecutor(
     // as the routine runner keeps it.
     let produced: Pick<
       Awaited<ReturnType<TurnRunner>>,
-      "components" | "attachments"
+      "components" | "attachments" | "stopped"
     > = {};
     try {
       const { threadId } = channel;
@@ -562,8 +543,21 @@ export function createWakerAutomationExecutor(
       ({ replyText, ...produced } = await (signIn
         ? withWorkSignIn(ownerUserId, signIn.via, turn)
         : turn()));
+      // Stopped half-way by its person: what it had said is not this firing's result.
+      if (produced.stopped) throw new Error(RUN_ENDED_EARLY);
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) {
+        if (waitsAtComputer(error.waiting)) {
+          /*
+           * Not done, but nothing is broken: its person may come later and the Bot then finishes, day after
+           * day. So it is no step towards the breaker (`countsAsFailure` in `store.ts`). What the Bot asked
+           * for is still open on their screen, and is what is said.
+           */
+          await store.finishFiring(firing.id, "failed", NOBODY_CAME);
+          await closeCard({ failed: true });
+          await say(error.message);
+          return;
+        }
         await store.finishFiring(firing.id, "waiting", error.message);
         await closeCard();
         await say(error.message);

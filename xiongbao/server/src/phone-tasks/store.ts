@@ -6,6 +6,7 @@ import {
   eq,
   gte,
   inArray,
+  isNotNull,
   isNull,
   lt,
   or,
@@ -17,20 +18,24 @@ import {
   type PhoneTaskSource,
   phoneTasks,
   threads,
+  xiongbaoAccountLinks,
 } from "../db/schema";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import type { PhoneTasksConfig } from "../xiongbao-account/config";
-import { phoneTaskThread } from "./turn-scope";
+import { phoneTaskThread, THREAD_PREFIX } from "./turn-scope";
 
 /** 一件任务最多开工几次：第二次只在服务重启打断第一次时用。 */
 export const PHONE_TASK_RUNS = 2;
+/** 任务编号（`randomUUID`）的长度。 */
+const UUID_LENGTH = 36;
 export type PhoneTask = typeof phoneTasks.$inferSelect;
 export type PhoneTaskRefusal =
   | "request_conflict"
   | "too_many_active"
   | "daily_limit"
-  | "monthly_limit";
+  | "monthly_limit"
+  | "account_unavailable";
 
 export class PhoneTaskRefusedError extends Error {
   override name = "PhoneTaskRefusedError";
@@ -57,6 +62,8 @@ export function createPhoneTaskStore(deps: {
   quota: QuotaService;
   config: Pick<PhoneTasksConfig, "perDay" | "maxActive" | "retentionDays">;
   now?: () => Date;
+  /** 对话删掉以后，把它从本进程的内存里也拿掉：网页那边是从内存里答的。 */
+  forget?: (threadId: string) => void;
 }) {
   const { database, quota, config } = deps;
   const now = () => deps.now?.() ?? new Date();
@@ -93,10 +100,35 @@ export function createPhoneTaskStore(deps: {
     });
   }
 
-  /** 清空内容和对话，留一行空壳。只清已经结束的。 */
+  /** 它跑过的几轮对话。 */
+  const threadsOf = (id: string) =>
+    Array.from({ length: PHONE_TASK_RUNS }, (_, index) =>
+      phoneTaskThread(id, index + 1),
+    );
+  const forget = (id: string) => {
+    for (const thread of threadsOf(id)) deps.forget?.(thread);
+  };
+
+  /**
+   * 删掉的时候那一轮还没停稳，停稳时会把对话整段再存一遍；存完了再来删一次。没删过的任务不动。
+   */
+  async function clearLeftover(ownerId: string, id: string): Promise<void> {
+    await runAsTenant(ownerId, async () => {
+      const [gone] = await database
+        .select({ id: phoneTasks.id })
+        .from(phoneTasks)
+        .where(and(mine(ownerId, id), isNotNull(phoneTasks.purgedAt)))
+        .limit(1);
+      if (!gone) return;
+      await database.delete(threads).where(inArray(threads.id, threadsOf(id)));
+      forget(id);
+    });
+  }
+
+  /** 清空内容和对话，留一行空壳。只清已经结束的；还没停稳的那一轮由 {@link clearLeftover} 收尾。 */
   async function purge(ownerId: string, id: string): Promise<void> {
-    await runAsTenant(ownerId, () =>
-      database.transaction(async (transaction) => {
+    await runAsTenant(ownerId, async () => {
+      const cleared = await database.transaction(async (transaction) => {
         const [gone] = await transaction
           .update(phoneTasks)
           .set({
@@ -114,22 +146,20 @@ export function createPhoneTaskStore(deps: {
             ),
           )
           .returning({ id: phoneTasks.id });
-        if (!gone) return;
-        await transaction.delete(threads).where(
-          inArray(
-            threads.id,
-            Array.from({ length: PHONE_TASK_RUNS }, (_, index) =>
-              phoneTaskThread(id, index + 1),
-            ),
-          ),
-        );
-      }),
-    );
+        if (!gone) return false;
+        await transaction
+          .delete(threads)
+          .where(inArray(threads.id, threadsOf(id)));
+        return true;
+      });
+      if (cleared) forget(id);
+    });
   }
 
   return {
     get,
     purge,
+    clearLeftover,
 
     async list(ownerId: string, limit: number): Promise<PhoneTask[]> {
       return runAsTenant(ownerId, async () =>
@@ -169,6 +199,15 @@ export function createPhoneTaskStore(deps: {
       try {
         return await runAsTenant(ownerId, () =>
           database.transaction(async (transaction) => {
+            // 同一刻账号绑到了别的账户上（`xiongbao-account/link.ts`），或者停用了：别留下没人管的任务。前一种
+            // 重试会到新的那边。
+            const [link] = await transaction
+              .select({ disabled: xiongbaoAccountLinks.disabled })
+              .from(xiongbaoAccountLinks)
+              .where(eq(xiongbaoAccountLinks.userId, ownerId))
+              .for("share");
+            if (link?.disabled !== false)
+              throw new PhoneTaskRefusedError("account_unavailable");
             await quota.assertCapacityWithin(
               transaction,
               ownerId,
@@ -364,8 +403,39 @@ export function createPhoneTaskStore(deps: {
           )
           .limit(200),
       );
-      for (const task of due) await purge(task.ownerId, task.id);
+      // 一件清不掉的不挡别的，都试过再说。
+      const failures: unknown[] = [];
+      for (const task of due)
+        await purge(task.ownerId, task.id).catch((error: unknown) =>
+          failures.push(error),
+        );
+      if (failures.length > 0) throw failures[0];
       return due.length;
+    },
+
+    /**
+     * 删过的任务里又留下了对话的，不管多久以前删的，答编号和主人：那一轮在别的进程里，或者还没收尾进程就没了。
+     * 跨所有人找，所以只读对话编号、任务编号和主人，删由各自主人的帧来（{@link clearLeftover}）。
+     *
+     * 从现有的手机任务对话找起，没删的几天就到期，所以删过再多也不会越找越慢。编号是十六进制开头，按范围取才用得上
+     * 索引；先取出编号再对任务，不写成两张表对着比：行级权限下那样要扫全表。
+     */
+    async leftovers(): Promise<{ id: string; ownerId: string }[]> {
+      return asPlatform(async () =>
+        database
+          .select({ id: phoneTasks.id, ownerId: phoneTasks.ownerUserId })
+          .from(phoneTasks)
+          .where(
+            and(
+              isNotNull(phoneTasks.purgedAt),
+              sql`${phoneTasks.id} = any(array(
+                select substr(kept.id, ${THREAD_PREFIX.length + 1}::int, ${UUID_LENGTH}::int)
+                from ${threads} kept
+                where kept.id >= ${`${THREAD_PREFIX}0`} and kept.id < ${`${THREAD_PREFIX}g`}
+              ))`,
+            ),
+          ),
+      );
     },
 
     expiresAt: (task: PhoneTask) =>

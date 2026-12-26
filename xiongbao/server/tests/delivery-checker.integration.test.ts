@@ -29,6 +29,7 @@ import {
   threads,
   users,
   workItems,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createLegalConsent } from "../src/legal/consent";
 import { configureConsentGate } from "../src/legal/gate";
@@ -36,6 +37,7 @@ import { withinModelRun } from "../src/models/token-metering";
 import { REFUSAL_MARKER } from "../src/plugins/tools";
 import { createQuotaService } from "../src/quota/limits";
 import { createTurnRunner } from "../src/routines/run-turn";
+import { CARD_CUT_REASON, holdCards } from "../src/tasks/account-cut";
 import { createBriefings } from "../src/tasks/briefing";
 import {
   CardTurnRefused,
@@ -63,6 +65,10 @@ import { createTaskProjector } from "../src/tasks/projector";
 import { createTaskRoutes, type TaskRouteOptions } from "../src/tasks/routes";
 import { runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import {
+  configureSignIn,
+  noteRunEndsWithAccount,
+} from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -2187,6 +2193,7 @@ test("再催 nudges the coworker now, as the person, and is refused while a roun
 });
 
 afterAll(async () => {
+  configureSignIn({});
   // The pause switch read this file's database, which closes below: later suites must not inherit it.
   resetBotLifecycleForTests();
   for (const id of tenants) {
@@ -2459,4 +2466,75 @@ test("a round that did not start leaves the failure hand-over for the next one",
     (event) => event.kind === "failure_handoff_carried",
   );
   expect(marks).toHaveLength(1);
+});
+
+test("熊宝账号断开时还在做的活：到点只提醒本人，不自己催员工接着做；本人动过、或又跑完一轮才照常检查", async () => {
+  configureSignIn({ database });
+  const base = new Date(Date.now() + HOUR);
+  for (const next of ["本人再催", "又跑完一轮"]) {
+    const { tenantId, agentId, threadId, taskId } = await acceptedCard(
+      next === "本人再催" ? "cut-nudge" : "cut-round",
+      { acceptedAt: at(base, -HOUR), dueAt: base },
+    );
+    const round = `run-${randomUUID()}`;
+    expect(await delivery.attachRun(tenantId, taskId, round)).toBe(true);
+    noteRunEndsWithAccount(round, tenantId);
+    await runAsTenant(tenantId, () =>
+      database.transaction(async (transaction) => {
+        await transaction.insert(xiongbaoAccountLinks).values({
+          userId: tenantId,
+          accountId: randomUUID(),
+          userName: "熊宝用户",
+          disabled: true,
+        });
+        await holdCards(transaction, tenantId);
+      }),
+    );
+    // 断开时正跑着的那一轮随后被停下，它自己的收尾不算接着做。
+    await delivery.runEnded(tenantId, taskId, {
+      runId: round,
+      failed: true,
+      error: "停下了",
+    });
+    const cut = (await history(tenantId, taskId)).find(
+      ({ detail }) => detail.reason === "account_cut",
+    );
+    expect(
+      cut && taskEventSentence(cut, { now: new Date(), timeZone: "UTC" }),
+    ).toBe(CARD_CUT_REASON);
+    const { check, nudges, notices } = checker([tenantId]);
+    await check(at(base, 6 * MINUTE));
+    await check(at(base, 40 * MINUTE));
+    await check(at(base, 5 * HOUR));
+    expect(nudges).toEqual([]);
+    expect(notices.length).toBeGreaterThan(0);
+    // 卡还在员工手上，没有取消，也没有算完。
+    expect((await row(tenantId, taskId)).status).toBe("running");
+
+    if (next === "本人再催") {
+      const now = at(base, 6 * HOUR);
+      const nudged = await createNudgeRuns({
+        database,
+        runner: runner() as never,
+        runTurn: unattendedTurn((id) => new Recorder(id)),
+      }).nudgeNow(tenantId, taskId, {
+        actor: `user:${tenantId}`,
+        now,
+        timeZone: "UTC",
+      });
+      expect(nudged).toMatchObject({ ok: true });
+    } else
+      await personTurn({
+        tenantId,
+        agent: new Recorder(agentId),
+        threadId,
+        runId: `run-${randomUUID()}`,
+      });
+    await until(
+      () => kinds(tenantId, taskId),
+      (seen) => seen.includes("run_ended") || seen.includes("nudged"),
+    );
+    await check(at(base, 9 * HOUR));
+    expect(nudges.map((nudge) => nudge.taskId)).toEqual([taskId]);
+  }
 });

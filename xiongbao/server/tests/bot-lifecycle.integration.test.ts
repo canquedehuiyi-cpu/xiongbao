@@ -54,6 +54,7 @@ import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createRoutineRunner } from "../src/routines/runner";
 import { isAccessRevoked } from "../src/tenant/access";
 import { runAsTenant, TenantContextError } from "../src/tenant/context";
+import { QUEUED_CUT_REASON } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -585,6 +586,38 @@ describe("Activity and attention", () => {
       )?.title,
     ).toBe("Keep the build green");
   });
+
+  ownerTest(
+    "a hop taken back unread reads as stopped, not as delivered",
+    async () => {
+      const over = {
+        "hop-done": null,
+        "hop-cut": QUEUED_CUT_REASON,
+        "hop-paused": BOT_PAUSED_REASON,
+      };
+      for (const [key, lastError] of Object.entries(over))
+        await database.insert(workItems).values({
+          kind: HANDOFF_KIND,
+          key: `${prefix}-${key}`,
+          finishedAt: new Date(),
+          lastError,
+          payload: {
+            fromBotId: bot,
+            toBotId: helper,
+            actorId: owner,
+            threadId: `${prefix}-thread-${owner}`,
+            task: key,
+          },
+        });
+      const { completed } = await activity.forBot(owner, bot);
+      expect(
+        Object.keys(over).map(
+          (key) =>
+            completed.find((item) => item.id === `${prefix}-${key}`)?.status,
+        ),
+      ).toEqual(["delivered", "stopped", "stopped"]);
+    },
+  );
 
   ownerTest("sections hold the owner's work and nobody else's", async () => {
     for (const result of [

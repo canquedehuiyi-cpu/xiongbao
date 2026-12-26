@@ -116,9 +116,18 @@ export type TaskProjector = {
     runRef: string;
     deliverableRef?: unknown;
     failed?: boolean;
+    /**
+     * Its run was stopped before it had said what it had to (`threads/stopped-runs.ts`): not finished, so
+     * `failed`, with nothing to review. Unlike a run that broke, what it had left with the person is still
+     * open: a card whose approval is undecided keeps waiting on it, and a question it asked parks the card.
+     */
+    stopped?: boolean;
     pipelineRunId?: string;
     onlyUnsettled?: boolean;
-    /** A close after a person's decision: a card their denial ended stays failed. */
+    /**
+     * This close has nothing to add to a card that failed already: the person's denial ended it, or the
+     * turn only stopped for them again, or never ran. It stays as it is, filed away if they filed it.
+     */
     keepFailed?: boolean;
     /**
      * The run whose end this is, when the card is keyed by something else (`runRef`): a question it
@@ -626,18 +635,20 @@ export function createTaskProjector(
          * 一轮停在审批上就结束了（审批续跑另起一轮接着做）：卡挂着的审批（`needsAction` 停上去的）还没人
          * 决定，卡就还在等人（需要操作），不是「待查收」。不然决定之后 `resumed` 按审批 id 找不到这张卡：
          * 允许了也不回到进行中，拒绝了也不结束（审计 F04）。已经决定或撤回的审批不算。没做完的一轮照旧
-         * 记失败。
+         * 记失败。外部员工要的许可跟着它那一轮走：那一轮被停下，许可就作废了，没有人能再批，卡也不再等。
          */
         const waiting = input.failed
           ? null
-          : sql`(select ar.id from approval_requests ar where ar.tenant_id = ${input.tenantId} and ar.id = "tasks"."pending_approval_id" and ar.status = 'pending')`;
+          : sql`(select ar.id from approval_requests ar where ar.tenant_id = ${input.tenantId} and ar.id = "tasks"."pending_approval_id" and ar.status = 'pending'${input.stopped ? sql` and coalesce(ar.action->>'toolRef', '') not like 'acp/%'` : sql``})`;
         await database
           .update(tasks)
           .set({
             status: input.failed
               ? "failed"
-              : sql`case when ${waiting} is not null then 'needs_action'::task_status else 'awaiting_review'::task_status end`,
-            deliverableRef: input.deliverableRef ?? null,
+              : sql`case when ${waiting} is not null then 'needs_action'::task_status else ${input.stopped ? "failed" : "awaiting_review"}::task_status end`,
+            deliverableRef: input.stopped
+              ? null
+              : (input.deliverableRef ?? null),
             pendingApprovalId: waiting ?? null,
             updatedAt: new Date(),
           })

@@ -9,7 +9,7 @@ import {
 import { type ComputerSeat, computerKeyText } from "../computer/computer-key";
 import { consentDue } from "../legal/gate";
 import { isPersonTenant, runAsTenant } from "../tenant/context";
-import type { ContentGrant } from "./token";
+import { bornOf, type ContentGrant } from "./token";
 
 /**
  * Who may open which folder of an employee's workspace as a web page, asked the same way every time:
@@ -44,6 +44,12 @@ export function createContentAccess(deps: {
   artifact: ArtifactAccessDeps;
   /** The person's role, or null when they are gone. Roles are read fresh, never taken from a grant. */
   roleOf(personId: string): Promise<AgentActor["role"] | null>;
+  /** 这个人在那以后被断开过登录、那时的登录一个都不在了：那时打开的网页不再给看。 */
+  signedOutSince?(
+    personId: string,
+    openedAt: Date,
+    byToken?: boolean,
+  ): Promise<boolean>;
 }): ContentAccess {
   const authorize: ContentAccess["authorize"] = async (actor, input) => {
     if (input.scope) {
@@ -80,6 +86,14 @@ export function createContentAccess(deps: {
   async function stillAllowedAsPerson(grant: ContentGrant): Promise<boolean> {
     const role = await deps.roleOf(grant.person);
     if (role === null) return false;
+    if (
+      await deps.signedOutSince?.(
+        grant.person,
+        new Date(bornOf(grant)),
+        grant.byToken,
+      )
+    )
+      return false;
     // A link outlives the restart that publishes new terms, and opening one can start a cloud computer.
     if (await consentDue(grant.person)) return false;
     const scope: ArtifactScope | null =

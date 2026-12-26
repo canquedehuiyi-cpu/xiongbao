@@ -6,6 +6,7 @@ import {
   HttpAgent,
   type RunAgentInput,
 } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolsMiddleware } from "@xiongbao/toolkit/headless-tools";
 import { Observable } from "rxjs";
 import { serverTurnAdmission } from "../src/agents/turn-admission";
@@ -700,7 +701,7 @@ test("a Bot whose stream stops after it starts is told in words, not as a missin
   );
   expect(events.at(-1)).toMatchObject({
     type: EventType.RUN_ERROR,
-    message: "The Bot stopped before it finished answering. Try again.",
+    message: RUN_ENDED_EARLY,
   });
 });
 

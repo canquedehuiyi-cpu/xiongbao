@@ -15,6 +15,7 @@
  * Bot are bound when the tools are built.
  */
 import { randomUUID } from "node:crypto";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
@@ -45,9 +46,10 @@ import {
   isExternalEmployee,
 } from "./acp/external";
 import { BotPausedError } from "./lifecycle";
+import { WAKE_UP_KIND } from "./light-model";
 import type { AgentActor } from "./profile-types";
 
-export const WAKE_UP_KIND = "bot.wakeup";
+export { WAKE_UP_KIND };
 export const WAKE_UP_MIN_DELAY_MS = 60_000;
 export const WAKE_UP_MAX_DELAY_MS = 7 * 24 * 60 * 60_000;
 /** Follow-ups one Bot may have waiting for one person at once. */
@@ -476,7 +478,7 @@ export type WakeUpTurn = (input: {
   threadId: string;
   instruction: string;
   initiator: AuditInitiator;
-}) => Promise<{ replyText: string }>;
+}) => Promise<{ replyText: string; stopped?: true }>;
 
 /**
  * Run the follow-ups that are due, one claim at a time.
@@ -649,13 +651,15 @@ export function createWakeUpRunner(options: {
                   instruction: wakeUpInstruction(payload),
                   initiator,
                 });
-              const { replyText } = await fileRunnerCardAs(
+              const { replyText, stopped } = await fileRunnerCardAs(
                 { source: "routine", triggerSource: "wake_up" },
                 () =>
                   signIn
                     ? withWorkSignIn(payload.ownerUserId, signIn.via, turn)
                     : turn(),
               );
+              // Its person stopped it: what it had said so far is not news to bring them.
+              if (stopped) throw new Error(RUN_ENDED_EARLY);
               await channels.recordActivity(
                 actor,
                 channel.id,

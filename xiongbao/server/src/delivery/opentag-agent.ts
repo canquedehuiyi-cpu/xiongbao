@@ -20,6 +20,7 @@ import { acpCardOf } from "../agents/acp/permissions";
 import {
   type ApprovalDecision,
   type ApprovalPolicyOutcome,
+  ApprovalRefusedError,
   afterChinese,
   approvalArgsPreview,
   offersStandingRule,
@@ -36,6 +37,7 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { forEveryone } from "../xiongbao-account/sign-in";
 import {
   agUiStream,
   approvalFields,
@@ -102,7 +104,13 @@ export type PairedApprovals = {
     response: string,
   ): Promise<unknown>;
   inbox(ownerUserId: string): Promise<{
-    questions: { id: string; threadId: string; question: string }[];
+    questions: {
+      id: string;
+      threadId: string;
+      question: string;
+      /** Given back at a cut, to be reviewed on the web. */
+      reopened?: true;
+    }[];
   }>;
 };
 
@@ -405,7 +413,10 @@ async function answerAsBinding(
   // Slack、Teams 不做连发合并（每条都在等自己的回答）；`merged` 只为类型完整，答法同重复消息。
   if (result.kind === "duplicate" || result.kind === "merged")
     return { text: "这条消息已经转给你的员工了。" };
-  if (result.kind === "failed") return { text: `${result.message}` };
+  if (result.kind === "failed")
+    return {
+      text: sender.private ? result.message : forEveryone(result.message),
+    };
 
   if (!sender.private) return answerPrivately(deps, result);
 
@@ -486,7 +497,11 @@ export async function answerOpenQuestion(
 ) {
   if (!deps.approvals) return null;
   const { questions } = await deps.approvals.inbox(binding.ownerUserId);
-  const open = questions.find((q) => q.threadId === binding.threadId);
+  // One given back when the person's 熊宝 account was cut is theirs to review on the web
+  // (`approvals/reopen.ts`): it cannot be answered here, and does not hold up what they say next.
+  const open = questions.find(
+    (q) => q.threadId === binding.threadId && !q.reopened,
+  );
   if (!open) return null;
   await deps.approvals.answerQuestion(binding.ownerUserId, open.id, text);
   return open;
@@ -721,12 +736,18 @@ async function decideAsBinding(
     : resume.always && offersStandingAnswer(record.action)
       ? standingAnswer(record.action)
       : "allow_once";
-  await deps.approvals.decide(
-    binding.ownerUserId,
-    resume.approvalId,
-    decision,
-    via,
-  );
+  try {
+    await deps.approvals.decide(
+      binding.ownerUserId,
+      resume.approvalId,
+      decision,
+      via,
+    );
+  } catch (error) {
+    // Given back at a cut, answered elsewhere meanwhile, or gone: its own words say which.
+    if (error instanceof ApprovalRefusedError) return { text: error.message };
+    throw error;
+  }
   const bot = await deps.store.botIdentity(record.action.botId);
   const name = bot?.name ?? YOUR_BOT;
   return {

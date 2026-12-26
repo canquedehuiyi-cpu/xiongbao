@@ -27,7 +27,8 @@ import {
   type RegisteredAgent,
 } from "../src/copilot";
 import { createDatabase } from "../src/db/client";
-import { threadRunEvents, threadRuns, threads } from "../src/db/schema";
+import { tasks, threadRunEvents, threadRuns, threads } from "../src/db/schema";
+import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import { createChatServerTools } from "../src/threads/chat-server-tools";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
@@ -154,7 +155,10 @@ function mount(
     async () => person,
     async () => ({ id: person.id, role: "user" }),
     {
-      localRunner: new PostgresAgentRunner(database),
+      localRunner: new PostgresAgentRunner(
+        database,
+        createTaskProjector(database),
+      ),
       ...(chatServerTools ? { chatServerTools } : {}),
       ...(streamKeepAliveMs === undefined ? {} : { streamKeepAliveMs }),
     },
@@ -210,6 +214,21 @@ function runRequest(declare: boolean) {
       body: JSON.stringify(body),
     }),
   };
+}
+
+/** How the board has the turn's card, once it is closed. */
+async function cardOf(runId: string) {
+  for (let tries = 0; tries < 100; tries += 1) {
+    const [card] = await runAsTenant(person.id, () =>
+      database
+        .select({ status: tasks.status })
+        .from(tasks)
+        .where(eq(tasks.runRef, runId)),
+    );
+    if (card && card.status !== "running") return card.status;
+    await Bun.sleep(50);
+  }
+  return "running";
 }
 
 const parse = (text: string) =>
@@ -401,8 +420,10 @@ afterAll(async () => {
     const deadline = Date.now() + 15_000;
     while (started.length > 0 && !(await stored()) && Date.now() < deadline)
       await Bun.sleep(25);
-    if (started.length > 0)
+    if (started.length > 0) {
       await database.delete(threads).where(inArray(threads.id, started));
+      await database.delete(tasks).where(inArray(tasks.threadRef, started));
+    }
   });
   await database.$client.end();
 });
@@ -508,7 +529,7 @@ describe("a chat that hands its computer tools to the server", () => {
           reject(new Error("The computer action was stopped.")),
         );
       });
-    const { threadId, request } = runRequest(true);
+    const { threadId, runId, request } = runRequest(true);
     const response = await shortClock.handler.fetch(request);
     const events = parse(await response.text());
     expect(ran).toHaveLength(1);
@@ -522,15 +543,15 @@ describe("a chat that hands its computer tools to the server", () => {
     // It was on its way to the computer: what it did there is not known, and is not said to be.
     expect(answered[0]?.content).toContain(CUT_OFF_BY_TIME);
     expect(messages.at(-1)?.content).toContain("继续");
+    // It ran out of time half-way: not work that is done and waits to be looked at.
+    expect(await cardOf(runId)).toBe("failed");
   });
 
   test("ends at the rounds cap the same way, keeping what was done", async () => {
     script = () => runCommand("echo again");
-    const { threadId, events } = await (async () => {
-      const { threadId, request } = runRequest(true);
-      const response = await fewRounds.handler.fetch(request);
-      return { threadId, events: parse(await response.text()) };
-    })();
+    const { threadId, runId, request } = runRequest(true);
+    const response = await fewRounds.handler.fetch(request);
+    const events = parse(await response.text());
     expect(ran).toHaveLength(2);
     expect(events.find((event) => event.name === "turn-limit")?.value).toEqual({
       reason: "segments",
@@ -546,6 +567,13 @@ describe("a chat that hands its computer tools to the server", () => {
       .filter((message) => message.role === "tool")
       .map((message) => message.toolCallId);
     expect(answered.sort()).toEqual(asked.sort());
+    expect(await cardOf(runId)).toBe("failed");
+  });
+
+  test("a turn that answered leaves its card to be looked at", async () => {
+    const { runId, request } = runRequest(true);
+    await (await serving.handler.fetch(request)).text();
+    expect(await cardOf(runId)).toBe("awaiting_review");
   });
 
   test("spends the chat's step budget once over the whole turn, and ends on the step it is made to answer on", async () => {

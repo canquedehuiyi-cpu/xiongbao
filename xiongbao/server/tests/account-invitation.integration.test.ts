@@ -5,7 +5,11 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { and, eq } from "drizzle-orm";
 import { createAuditStore } from "../src/audit";
 import { createAuth } from "../src/auth";
-import { createInvitationStore, SHELL_INVITER } from "../src/auth/invitations";
+import {
+  createInvitationStore,
+  SHELL_INVITER,
+  withdrawInvitationsOf,
+} from "../src/auth/invitations";
 import { setRole } from "../src/auth/roles";
 import type { DeploymentConfig, SignUpMode } from "../src/config";
 import { createDatabase } from "../src/db/client";
@@ -482,13 +486,18 @@ test("只留熊宝账号登录时，管理员的熊宝账号停用、整个人�
 
     link.disabled = true;
     expect(await invited.service.check(bossAccount)).toBe("closed");
-    expect(await isAccessRevoked(database, boss)).toBe(true);
+    expect(await invited.service.closed(boss)).toBe(true);
     expect(await listed()).toBe(false);
     expect((await invited.enter(newcomer)).at).toBe("/sign?account=uninvited");
+    // 断开那一刻正在写的，停着的时候一样不能用。
+    await invite(newcomer, boss);
+    expect(await listed()).toBe(false);
+    expect((await invited.enter(newcomer)).at).toBe("/sign?account=uninvited");
+    await asPlatform(() => withdrawInvitationsOf(database, boss));
 
     link.disabled = false;
     expect(await invited.service.check(bossAccount)).toBe("active");
-    expect(await isAccessRevoked(database, boss)).toBe(false);
+    expect(await invited.service.closed(boss)).toBe(false);
     expect(await listed()).toBe(false);
     expect((await invited.enter(newcomer)).at).toBe("/sign?account=uninvited");
     expect(await personOf(newcomer)).toBeUndefined();
@@ -496,6 +505,14 @@ test("只留熊宝账号登录时，管理员的熊宝账号停用、整个人�
     // 回来以后重新发的，照常能用。
     await invite(newcomer, boss);
     expect((await invited.enter(newcomer)).at).toBe("/");
+
+    // 原来的登录还开着时，他只是断开熊宝账号，人没有停：发出的邀请不动。
+    configureSignIn({ database, accountOnly: false, initialAdminEmails: [] });
+    const other = newAccount();
+    await invite(other, boss);
+    link.disabled = true;
+    expect(await invited.service.check(bossAccount)).toBe("closed");
+    expect((await invited.enter(other)).at).toBe("/");
   } finally {
     configureSignIn({});
     await asPlatform(async () => {

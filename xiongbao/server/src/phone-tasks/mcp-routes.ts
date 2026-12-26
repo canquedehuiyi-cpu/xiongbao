@@ -43,6 +43,7 @@ export const REQUEST_CHARS = 2000;
 const KEY_REFUSED = "服务密钥无效。";
 const NO_ACCOUNT = `缺少有效的 ${ACCOUNT_HEADER}。`;
 const DISABLED = "这个熊宝账号不可用。";
+const SSO_REQUIRED = "你的组织要求使用单点登录，不能用这个熊宝账号派手机任务。";
 const MISSING = "没有这个熊宝账号。";
 const UNAVAILABLE = "暂时核对不了熊宝账号，请稍后再试。";
 
@@ -414,15 +415,18 @@ export function createPhoneMcpRoutes(deps: PhoneMcpDeps) {
     } catch (error) {
       if (error instanceof AccountUninvitedError)
         return refuse(context, 403, "invitation_required", UNINVITED_MESSAGE);
-      if (error instanceof AccountRefusedError)
-        return error.reason === "missing"
-          ? refuse(context, 404, "account_missing", MISSING)
-          : refuse(
-              context,
-              403,
-              "account_disabled",
-              error.reason === "closed" ? CLOSED_ACCOUNT_MESSAGE : DISABLED,
-            );
+      if (error instanceof AccountRefusedError) {
+        if (error.reason === "missing")
+          return refuse(context, 404, "account_missing", MISSING);
+        if (error.reason === "sso")
+          return refuse(context, 403, "sso_required", SSO_REQUIRED);
+        return refuse(
+          context,
+          403,
+          "account_disabled",
+          error.reason === "closed" ? CLOSED_ACCOUNT_MESSAGE : DISABLED,
+        );
+      }
       if (error instanceof AccountUnreachableError)
         return refuse(context, 503, "account_unavailable", UNAVAILABLE);
       throw error;

@@ -11,6 +11,7 @@ import {
   skills,
 } from "../db/schema";
 import { consentDue } from "../legal/gate";
+import { THREAD_PREFIX } from "../phone-tasks/turn-scope";
 import { QuotaExceeded } from "../quota/limits";
 import { isAccessRevoked } from "../tenant/access";
 import { asPlatform, isPersonTenant, runAsTenant } from "../tenant/context";
@@ -87,7 +88,8 @@ export function createLocalLearningEngine(deps: LocalLearningEngineDeps) {
     const rows = await database.execute<{ tenant_id: string }>(sql`
       WITH active AS (
         SELECT r.tenant_id
-        FROM (SELECT DISTINCT tenant_id FROM thread_runs WHERE created_at > ${since}) r
+        FROM (SELECT DISTINCT tenant_id FROM thread_runs
+              WHERE created_at > ${since} AND thread_id NOT LIKE ${`${THREAD_PREFIX}%`}) r
         -- 只认还在的人：设置行随这个人删除（外键），删掉的人留下的运行不该再建行。
         JOIN users u ON u.id = r.tenant_id
         LEFT JOIN local_learning_state s ON s.tenant_id = r.tenant_id

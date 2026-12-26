@@ -67,6 +67,8 @@ const ACCOUNT_PROBLEMS = {
   expired: "登录已过期，请再点一次「用熊宝账号登录」。",
   disabled: "这个账号已停用，请联系管理员。",
   closed: "这个账号已由本人注销。要恢复请联系管理员。",
+  sso: "你的组织要求使用单点登录，不能用熊宝账号登录。",
+  link: "没有绑定：原来的账户已经退出登录。请先用原来的方式登录，再到「设置」里绑定。",
   unavailable: "暂时连不上熊宝账号，请稍后再试。",
   uninvited: "这个熊宝账号还没有受到邀请，不能直接登录。",
 } as const;
@@ -776,6 +778,15 @@ function SignScreen() {
                 role="link"
                 size="lg"
               />
+            ) : null}
+            {options?.xiongbaoAccount &&
+            !invitation &&
+            options.emailPassword &&
+            !options.ssoRequired &&
+            !accountOnly ? (
+              <p className="mt-2 text-center text-muted-foreground text-xs">
+                以前用邮箱注册过？先用邮箱登录，再到「设置」里绑定。
+              </p>
             ) : null}
             {options?.xiongbaoAccount && !invitation && !accountOnly ? (
               <div className="mt-3">{orDivider}</div>

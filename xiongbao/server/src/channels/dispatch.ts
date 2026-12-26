@@ -29,6 +29,7 @@
  */
 import { createHash } from "node:crypto";
 import type { Message } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { and, eq } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
@@ -47,7 +48,9 @@ import {
 import type { TaskProjector } from "../tasks/projector";
 import { DISPATCH_LEDGER_KIND } from "../tasks/reclaim";
 import { runAsTenant } from "../tenant/context";
+import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
 import type { WorkQueue } from "../work/queue";
+import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 
 /** The work-queue kind of a dispatched turn. `tasks/reclaim.ts` reads it as the dispatch ledger. */
 export const CHANNEL_DISPATCH_KIND = DISPATCH_LEDGER_KIND;
@@ -279,6 +282,11 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
       await closeCard(tenantId, runId, true);
       return;
     }
+    if (await stoppedInQueue(tenantId)) {
+      await closeCard(tenantId, runId, true);
+      await say(actor, channel, runId, `${bot.name}：${QUEUED_CUT_REASON}`);
+      return;
+    }
     let carded = false;
     try {
       await openCard({
@@ -321,6 +329,8 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         // A round of the card the person handed over: no page is drawing for it (`asBoardTurn`).
         boardCard: true,
       });
+      // Stopped half-way by its person: not finished, and half a reply is not said as one.
+      if (result.stopped) throw new Error(RUN_ENDED_EARLY);
       if (carded) await closeCard(tenantId, runId, false);
       await say(actor, channel, runId, `${bot.name}：${result.replyText}`);
     } catch (error) {
@@ -360,7 +370,9 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
         actor,
         channel,
         runId,
-        `${bot.name} 没有完成这次任务：${reasonOf(error)}`,
+        (await stoppedInQueue(tenantId))
+          ? `${bot.name}：${QUEUED_CUT_REASON}`
+          : `${bot.name} 没有完成这次任务：${reasonOf(error)}`,
       );
     } finally {
       await deps.busy?.(channel.threadId, false).catch(() => undefined);
@@ -427,7 +439,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
       });
       if (!item) return false;
       const tenantId = item.tenantId;
-      await runAsTenant(tenantId, async () => {
+      const turn = async () => {
         try {
           const parsed = payloadSchema.safeParse(item.payload);
           if (!parsed.success) {
@@ -453,7 +465,8 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
             owner: deps.owner,
           });
         }
-      });
+      };
+      await runAsTenant(tenantId, () => withQueuedSignIn(item, tenantId, turn));
       return true;
     },
   };

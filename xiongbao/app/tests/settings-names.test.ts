@@ -117,6 +117,11 @@ const KEPT: readonly Kept[] = [
     reason: "注销账号时确认本人用的账号密码，同上",
   },
   {
+    file: "app/src/components/settings/xiongbao-account.tsx",
+    text: "这个账户现在的密码",
+    reason: "绑定熊宝账号前确认本人的输入框，说的是账号密码",
+  },
+  {
     file: "app/src/components/passwords/sign-in-form.tsx",
     text: "密码",
     reason: "帮员工登录网站的表单里的密码输入框，说的是那个网站的密码",

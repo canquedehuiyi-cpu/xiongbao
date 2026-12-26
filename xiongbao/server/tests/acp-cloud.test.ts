@@ -118,6 +118,7 @@ function world(
     locate?: (seat: string) => Promise<string>;
     idleMs?: number;
     retryMs?: readonly number[];
+    beat?: (tenantId: string) => void;
   } = {},
 ): World {
   const work = join(scratch, `w-${Math.random().toString(36).slice(2)}`);
@@ -198,6 +199,7 @@ function world(
     fetchImpl,
     ...(options.idleMs ? { idleMs: options.idleMs } : {}),
     retryMs: options.retryMs ?? [5, 5, 5],
+    ...(options.beat ? { beat: options.beat } : {}),
     log: () => undefined,
   });
   closers.push(() => link.close());
@@ -830,6 +832,14 @@ describe("the stream's life", () => {
     // A device id that is not a cloud one is none of the link's business.
     w.link.ensure({ tenantId: TENANT, deviceId: "laptop" });
     expect(w.link.links()).toBe(1);
+  });
+
+  test("every beat names whose computer it was, as a paired one's heartbeat does", async () => {
+    const beats: string[] = [];
+    const w = world({ beat: (tenantId) => beats.push(tenantId) });
+    w.link.ensure({ tenantId: TENANT, deviceId: CLOUD });
+    await until(() => beats.length >= 2);
+    expect(new Set(beats)).toEqual(new Set([TENANT]));
   });
 
   test("closing the link ends its streams and refuses new frames", async () => {

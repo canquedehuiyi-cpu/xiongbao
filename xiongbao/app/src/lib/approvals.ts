@@ -172,6 +172,8 @@ export type ApprovalInboxData = {
     why?: string;
     /** The separate decisions inside the question, each answered on its own. */
     parts?: { header: string; question: string; options?: string[] }[];
+    /** The id its answer is stored under, when it was answered before and given back. */
+    answerId?: string;
     createdAt: string;
   }[];
 };

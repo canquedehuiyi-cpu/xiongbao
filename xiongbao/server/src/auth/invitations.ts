@@ -22,6 +22,7 @@ import {
 import { accessNotRevoked } from "../tenant/access";
 import { asPlatform } from "../tenant/context";
 import { accountIdOf } from "../xiongbao-account/identity";
+import { lockedOutByAccount } from "../xiongbao-account/sign-in";
 
 /**
  * AN INVITATION FOR A 熊宝 ACCOUNT names it by its number, kept as the dedicated address that number
@@ -111,6 +112,23 @@ export function invitationLink(
   return link.toString();
 }
 
+/** Nobody comes in any more by what this person sent, whether or not they come back themselves. */
+export async function withdrawInvitationsOf(
+  database: Pick<Database, "update">,
+  userId: string,
+): Promise<void> {
+  await database
+    .update(signupInvitations)
+    .set({ revokedAt: sql`now()` })
+    .where(
+      and(
+        eq(signupInvitations.invitedBy, userId),
+        isNull(signupInvitations.acceptedAt),
+        isNull(signupInvitations.revokedAt),
+      ),
+    );
+}
+
 export function createInvitationStore(database: Database): InvitationStore {
   const open = and(
     isNull(signupInvitations.acceptedAt),
@@ -120,9 +138,10 @@ export function createInvitationStore(database: Database): InvitationStore {
    * Somebody removed, suspended or no longer an administrator lets nobody in any more, by an invitation
    * they sent earlier either: it could be for an address of their own. The database withdraws those as
    * they leave (`xiongbao_invitations_leave_with_inviter`, migration 0019), so that coming back does not
-   * bring them back. Asked here as well, for one written while its sender was leaving, and by the rule
-   * everything else stops by, so that nobody who is out by it still lets people in. Written out for each
-   * question: what that rule goes by is settled after this store is made.
+   * bring them back. One who is out by their 熊宝 account alone is not on the deny list, and theirs are
+   * withdrawn with the cut (`withdrawInvitationsOf`). Asked here as well, for one written while its sender
+   * was leaving. Written out for each question: whether a 熊宝 account is the only way in is settled after
+   * this store is made.
    */
   const inviterStands = () =>
     or(
@@ -132,6 +151,7 @@ export function createInvitationStore(database: Database): InvitationStore {
       join ${userRoles} on ${userRoles.userId} = ${users.id} and ${userRoles.role} = 'admin'
       where ${users.id} = ${signupInvitations.invitedBy}
         and ${accessNotRevoked(signupInvitations.invitedBy)}
+        and not ${lockedOutByAccount()}
     )`,
     );
   const working = () =>

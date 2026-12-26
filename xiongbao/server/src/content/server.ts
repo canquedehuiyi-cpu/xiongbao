@@ -7,6 +7,7 @@ import {
 } from "./forward";
 import { SECURITY_HEADERS, serveStatic } from "./static";
 import {
+  bornOf,
   type ContentGrant,
   hostCodeOf,
   issuePathToken,
@@ -228,6 +229,8 @@ const grantKey = (grant: ContentGrant): string =>
     grant.run ?? null,
     grant.task ?? null,
     grant.target,
+    // 断开登录以后，之前打开的和重新登录后打开的，答案不一样。
+    bornOf(grant),
   ]);
 
 export function createContentServer(deps: ContentServerDeps): {
