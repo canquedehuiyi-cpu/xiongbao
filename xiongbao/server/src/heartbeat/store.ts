@@ -23,7 +23,7 @@ import { heartbeatRuns } from "../db/schema/heartbeat";
 import { proactiveCheckInRuns } from "../db/schema/proactive";
 import { lockDefaults } from "../memory/defaults";
 import { runAsTenant } from "../tenant/context";
-import { writeTakenBack } from "../threads/called-off";
+import { switchedOnAgain, writeTakenBack } from "../threads/called-off";
 import type { WorkQueue } from "../work/queue";
 import { afterEdit, arrangedNow, mayReopen } from "../xiongbao-account/sign-in";
 import {
@@ -151,6 +151,9 @@ export function createHeartbeatStore(
             why: "heartbeat",
             agentId,
           });
+        // 以后熊宝账号断开也会关掉它，那不是本人收回的。
+        if (saved.length > 0 && opened)
+          await switchedOnAgain(tx, ownerUserId, `heartbeat:${agentId}`);
         return saved;
       });
       // 这一行不在这个人的帧里可写（别人名下的员工，管理员也只读它）。

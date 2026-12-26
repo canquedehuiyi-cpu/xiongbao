@@ -1870,6 +1870,54 @@ test("the network is down while a computer is removed: it says so in words they 
   expect(view.getByRole("button", { name: "移除 我的笔记本" })).toBeTruthy();
 });
 
+test("a removal confirmed with no network and then cancelled is not sent once the network is back", async () => {
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: null };
+  seats = 1;
+  devices = away;
+  const view = draw(place());
+  await view.user.click(
+    await view.findByRole("button", { name: "移除 我的笔记本" }),
+  );
+  let there = true;
+  let removals = 0;
+  const online = globalThis.fetch;
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "DELETE") {
+        removals += there ? 1 : 0;
+        if (!there) throw new TypeError("Failed to fetch");
+      }
+      return online(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  Object.defineProperty(navigator, "onLine", {
+    configurable: true,
+    get: () => there,
+  });
+  const network = (on: boolean) =>
+    act(async () => {
+      there = on;
+      window.dispatchEvent(new Event(on ? "online" : "offline"));
+    });
+  try {
+    await network(false);
+    await view.user.click(view.getByRole("button", { name: "确认移除" }));
+    await waitFor(() =>
+      expect(view.getByRole("alert").textContent).toBe(
+        "没有连上服务器，什么都没有改。请看一下网络，再试一次。",
+      ),
+    );
+    await view.user.click(view.getByRole("button", { name: "取消" }));
+  } finally {
+    await network(true);
+    Reflect.deleteProperty(navigator, "onLine");
+  }
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(removals).toBe(0);
+  expect(view.getByRole("button", { name: "移除 我的笔记本" })).toBeTruthy();
+});
+
 test("asked twice in one turn, it is drawn once", () => {
   const item = (id: string) => ({
     kind: "tool" as const,

@@ -229,9 +229,9 @@ export function arrangementOf(
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-/** A crew's run and those it was started from, outermost included. */
-const runsOf = (runId: string) => sql`runs as (
-  select id, parent_run_id, status from ${groupTaskRuns} where id = ${runId}::uuid
+/** A crew's run, or those `which` says, and those they were started from, outermost included. */
+const runsOf = (which: SQL) => sql`runs as (
+  select id, parent_run_id, status from ${groupTaskRuns} where ${which}
   union select outer_run.id, outer_run.parent_run_id, outer_run.status
     from ${groupTaskRuns} outer_run join runs on outer_run.id = runs.parent_run_id)`;
 
@@ -265,20 +265,26 @@ function arrangement(
         and configuration->${HEARTBEAT_KEY}::text->>'enabled' = 'true')`,
     };
   // One firing, or the crew's run an automation had begun: what was switched off before is about earlier
-  // ones, or, where the run has asked its person since and they answered, not about the rest of it.
+  // ones, or, where the run or one inside it has asked its person since and they answered, not about the rest.
   const firing =
     kind === "firing"
       ? sql`select automation_id, created_at from ${automationFirings} where id = ${named}::uuid`
       : kind === "run"
         ? sql`select firing.automation_id, greatest(firing.created_at, (select max(asked.updated_at)
               from ${flowConfirmations} asked where asked.tenant_id = ${tenantId}
-                and asked.run_id in (select id from runs) and asked.status <> 'pending')) as created_at
+                and asked.run_id in (select id from tree) and asked.status <> 'pending')) as created_at
             from runs join ${wakerFlowRequests} request on request.tenant_id = ${tenantId} and request.run_id = runs.id
             join ${automationFirings} firing on firing.id = request.request_id limit 1`
         : undefined;
   if (!firing) return undefined;
   return {
-    tables: sql`${kind === "run" ? sql`${runsOf(named)}, ` : sql``}firing as (${firing})`,
+    tables: sql`${
+      kind === "run"
+        ? sql`${runsOf(sql`id = ${named}::uuid`)}, tree as (select id from runs union
+            select inner_run.id from ${groupTaskRuns} inner_run join tree
+              on inner_run.tenant_id = ${tenantId} and inner_run.parent_run_id = tree.id), `
+        : sql``
+    }firing as (${firing})`,
     key: sql`${keyOf(tenantId, "automation:")}::text || (select automation_id::text from firing)`,
     began: sql`(select created_at from firing)`,
     on: sql`exists (select 1 from ${automations}
@@ -287,9 +293,9 @@ function arrangement(
 }
 
 /** Whether the crew's run it was done in was aborted, which is of that run alone. */
-const runAborted = (runId: string) =>
+const runAborted = (which: SQL) =>
   // A run inside it may be over already when the outer one is aborted.
-  sql`exists (with recursive ${runsOf(runId)} select 1 from runs where status = 'aborted')`;
+  sql`exists (with recursive ${runsOf(which)} select 1 from runs where status = 'aborted')`;
 
 /**
  * Whether the person took this work back after `since`, and how.
@@ -402,14 +408,13 @@ export async function calledOff(
               or (event.kind = 'reassigned' and event.detail->>'previousThreadRef' = ${threadId})))`,
   );
   if (by?.startsWith("run:") && UUID.test(by.slice(4)))
-    when("run", runAborted(by.slice(4)));
-  // An older server's step of a crew's run: its conversation is that step's own.
+    when("run", runAborted(sql`id = ${by.slice(4)}::uuid`));
+  // An older server's step of a crew's run: its conversation is that step's own (`pipeline/turn-channel.ts`).
   if (work.unsaid && threadId.startsWith("group-run-"))
     when(
       "run",
-      sql`exists (select 1 from ${groupTaskRuns} run, jsonb_array_elements(run.steps) step
-        where run.tenant_id = ${tenantId} and run.status = 'aborted' and run.updated_at >= ${moment(marksSince)}
-          and step->>'runRef' = ${threadId.slice("group-run-".length)})`,
+      runAborted(sql`tenant_id = ${tenantId} and steps @> jsonb_build_array(
+        jsonb_build_object('runRef', ${threadId.slice("group-run-".length)}::text))`),
     );
   if (work.unsaid)
     when(

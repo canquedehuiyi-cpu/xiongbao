@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, setSystemTime, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   AbstractAgent,
@@ -34,7 +34,10 @@ import {
 import { createAutomationStore } from "../src/automations/store";
 import { createChannelStore } from "../src/channels/routes";
 import { createThreadIdentity } from "../src/channels/thread-identity";
-import { computerActionIdentity } from "../src/computer/action-identity";
+import {
+  askedFrom,
+  computerActionIdentity,
+} from "../src/computer/action-identity";
 import { personSeat } from "../src/computer/computer-key";
 import { createComputerGateway } from "../src/computer/gateway";
 import { createHeadlessComputerTools } from "../src/computer/headless-tools";
@@ -408,7 +411,7 @@ const pipeline = createPipelineStore({
 } as Parameters<typeof createPipelineStore>[0]);
 /** What a step of somebody's flow does, where it is driven. */
 const stepOf = new Map<string, (input: FlowStep) => Promise<void>>();
-type FlowStep = { agentId: string; stepRunRef: string };
+type FlowStep = { agentId: string; stepRunRef: string; runId: string };
 const flows = createWakerFlowStore({
   database,
   pipeline,
@@ -627,47 +630,50 @@ async function firing(
     return { id, by: await fire(id, here) };
   });
 }
+/** A flow: it works, asks its person whether to go on, and works again. */
+async function saved(
+  here: World,
+  steps: object[] = [
+    {
+      id: "one",
+      agentId: here.botId,
+      instruction: "整理下载文件夹",
+      inputKeys: [],
+      outputKey: "done",
+    },
+    {
+      id: "ask",
+      kind: "confirm",
+      question: "要继续吗？",
+      inputKeys: ["done"],
+      outputKey: "said",
+    },
+    worker(here, "said"),
+  ],
+) {
+  const made = await flows.create(here.tenant, { idea: "整理" });
+  return flows.save(here.tenant, here.tenant, made.id, {
+    revision: made.revision,
+    plan: {
+      name: "整理下载",
+      description: "整理",
+      members: [{ agentId: here.botId, role: "整理" }],
+      inputs: [],
+      steps,
+    } as unknown as Parameters<typeof flows.save>[3]["plan"],
+  });
+}
+const worker = (here: World, after: string) => ({
+  id: "last",
+  agentId: here.botId,
+  instruction: "发布",
+  inputKeys: [after],
+  outputKey: "published",
+});
 /** A firing of an automation that runs a flow: what asks for the step is a run of the crew. */
-async function flowing(here: World) {
+async function flowing(here: World, steps?: object[]) {
   return here.as(async () => {
-    const made = await flows.create(here.tenant, { idea: "整理" });
-    const { id: flowId, revision } = await flows.save(
-      here.tenant,
-      here.tenant,
-      made.id,
-      {
-        revision: made.revision,
-        plan: {
-          name: "整理下载",
-          description: "整理",
-          members: [{ agentId: here.botId, role: "整理" }],
-          inputs: [],
-          steps: [
-            {
-              id: "one",
-              agentId: here.botId,
-              instruction: "整理下载文件夹",
-              inputKeys: [],
-              outputKey: "done",
-            },
-            {
-              id: "ask",
-              kind: "confirm",
-              question: "要继续吗？",
-              inputKeys: ["done"],
-              outputKey: "said",
-            },
-            {
-              id: "two",
-              agentId: here.botId,
-              instruction: "发布",
-              inputKeys: ["said"],
-              outputKey: "published",
-            },
-          ],
-        },
-      },
-    );
+    const { id: flowId, revision } = await saved(here, steps);
     const { id, by: fired } = await firing(here, {
       target: { kind: "wakerflow", flowId },
     });
@@ -677,13 +683,13 @@ async function flowing(here: World) {
       inputs: {},
     });
     if (!runId) throw new Error("the flow did not start");
-    const by: AuditInitiator = {
-      kind: "routine",
-      id: `${GROUP_RUN_PREFIX}${runId}`,
-    };
-    return { id, by, flowId, runId };
+    return { id, by: crew(runId), flowId, runId };
   });
 }
+const crew = (runId: string): AuditInitiator => ({
+  kind: "routine",
+  id: `${GROUP_RUN_PREFIX}${runId}`,
+});
 /** The heartbeat of the employee, switched on, and one round of it that has begun. */
 async function heartbeat(here: World): Promise<Arranged> {
   await beats(here, true);
@@ -773,7 +779,7 @@ const TAKEN = {
 } as const;
 const IN_FLIGHT = Object.keys(TAKEN) as (keyof typeof TAKEN)[];
 
-/** Ten failures in a row and the server switches it off by itself: nobody took back what an earlier run asked. */
+/** Ten failures in a row, or 熊宝 cut, and the server switches it off by itself: nobody took back what an earlier run asked. */
 const FAILING: Record<
   string,
   {
@@ -804,9 +810,20 @@ const FAILING: Record<
       expect(await automated.tripBreaker(id, failed?.id ?? "", 1)).toBe(true);
     },
   },
+  heartbeat: {
+    given: heartbeat,
+    // As `pauseAccountWork` does.
+    trips: (_here, { id }) =>
+      database
+        .update(agents)
+        .set({
+          configuration: sql`jsonb_set(configuration, '{heartbeat,enabled}', 'false')`,
+        })
+        .where(eq(agents.id, id)),
+  },
 };
 for (const [what, { given, trips }] of Object.entries(FAILING))
-  test(`a ${what} the server switched off after too many failures: what an earlier run asked for is done`, async () => {
+  test(`a ${what} the server switched off by itself: what an earlier run asked for is done`, async () => {
     const here = await world(`failing-${what}`);
     const asked = await given(here);
     await here.asks("echo good-run", { by: asked.by });
@@ -1269,7 +1286,7 @@ for (const [what, { why, given, turns, asBefore }] of Object.entries(
     expect(await here.told()).toEqual([voided("echo older", "unsaid")]);
   });
 
-  // The server switches off neither of these by itself for a reason of its own.
+  // Switched off as any other automation is.
   if (!FAILING[what]) continue;
 
   test(`a ${what} the server had switched off already, and then its person does: what waited is called off`, async () => {
@@ -1676,6 +1693,34 @@ test("a turn its person came back to on the spot after a pause goes on as anothe
   await here.back.resume();
   await again.handBack();
   expect(await again.runs("echo again")).toBe("queued");
+  // And it goes on once more without them.
+  const third = carriedOnBy(
+    waited.initiator,
+    goesOn({ initiator: by, runId: next }, undefined),
+  );
+  expect(
+    await outcome(
+      here.asks("echo third", { by: third, runId: await here.turn() }),
+    ),
+  ).toBe("queued");
+});
+
+test("a subagent waited for the person on the spot, who paused and resumed the employee and hands back then: it goes on, and so does the turn that sent it out", async () => {
+  const here = await world("spot-subagent");
+  const runId = await here.turn();
+  await askedFrom.run({ threadId: here.threadId, runId }, async () => {
+    const spot = await onTheSpot(here, {
+      runId: randomUUID(),
+      in: { botId: here.botId, threadId: randomUUID() },
+    });
+    await here.back.pause();
+    await here.back.resume();
+    await spot.handBack();
+    expect(await spot.runs("echo subagent")).toBe("queued");
+  });
+  expect(await outcome(here.asks("echo sent-it-out", { runId }))).toBe(
+    "queued",
+  );
 });
 
 for (const way of ["stop", "later", "pause"] as const)
@@ -1709,14 +1754,10 @@ for (const [what, { why, given, turns }] of Object.entries(SWITCHED))
     expect(await spot.runs("echo later")).toBe(notDone(why));
   });
 
-/** The steps of a flow, driven, each running a command on the computer in a conversation of its own. */
-function drives(
-  here: World,
-  { by, runId }: Awaited<ReturnType<typeof flowing>>,
-  called = "step",
-) {
+/** The steps of the person's flows, driven: each runs a command on the computer, in a conversation of its own. */
+function drives(here: World) {
   const said: string[] = [];
-  stepOf.set(here.tenant, async ({ agentId, stepRunRef }) => {
+  stepOf.set(here.tenant, async ({ agentId, stepRunRef, runId }) => {
     const threadId = `group-run-${stepRunRef}`;
     await here.as(() =>
       database
@@ -1726,18 +1767,57 @@ function drives(
     );
     said.push(
       await outcome(
-        here.asks(`echo ${called}-${said.length + 1}`, {
+        here.asks(`echo step-${said.length + 1}`, {
           in: { botId: agentId, threadId },
-          by,
+          by: crew(runId),
           runId: await here.turn(threadId, agentId),
         }),
       ),
     );
   });
+  const settles = async (
+    how: "answered" | "skipped",
+    flowId: string,
+    runId: string,
+  ) => {
+    const [asked] = await flows.confirmations(here.tenant, flowId, runId);
+    const of = [here.tenant, flowId, runId, asked?.id ?? ""] as const;
+    const requestId = randomUUID();
+    if (how === "answered")
+      await flows.answer(...of, { requestId, answer: "继续" });
+    else await flows.skipConfirmation(...of, { requestId });
+  };
   return {
     said,
-    on: () => pipeline.advance({ tenantId: here.tenant, runId }),
+    settles,
+    on: (runId: string) => pipeline.advance({ tenantId: here.tenant, runId }),
   };
+}
+/** A flow that runs another one inside, and what of it has begun. */
+async function nested(here: World) {
+  const inner = await here.as(() => saved(here));
+  const outer = await flowing(here, [
+    {
+      id: "nest",
+      kind: "flow",
+      targetFlowId: inner.id,
+      targetRevision: inner.revision,
+      inputMap: {},
+      outputKey: "nested",
+    },
+    worker(here, "nested"),
+  ]);
+  const driven = drives(here);
+  await driven.on(outer.runId);
+  const [run] = await here.as(() =>
+    database
+      .select({ id: groupTaskRuns.id })
+      .from(groupTaskRuns)
+      .where(eq(groupTaskRuns.parentRunId, outer.runId)),
+  );
+  if (!run) throw new Error("the flow inside did not start");
+  await driven.on(run.id);
+  return { ...driven, outer, flowId: inner.id, runId: run.id };
 }
 
 for (const settled of ["answered", "skipped"] as const)
@@ -1745,30 +1825,20 @@ for (const settled of ["answered", "skipped"] as const)
     test(`a flow asks its person whether to go on, and its automation is switched off ${first ? "before" : "after"} it is ${settled}: the rest of that run is ${first ? "" : "not "}done`, async () => {
       const here = await world(`flow-${settled}-${first}`);
       const flow = await flowing(here);
-      const { said, on } = drives(here, flow);
-      await on();
+      const { said, on, settles } = drives(here);
+      await on(flow.runId);
       const off = () => here.as(() => automated.setEnabled(flow.id, false));
       if (first) await off();
       await settle(5);
-      const [asked] = await flows.confirmations(
-        here.tenant,
-        flow.flowId,
-        flow.runId,
+      // The server's own clock says otherwise.
+      setSystemTime(new Date(Date.now() + (first ? -3000 : 3000)));
+      await settles(settled, flow.flowId, flow.runId).finally(() =>
+        setSystemTime(),
       );
-      const of = [
-        here.tenant,
-        flow.flowId,
-        flow.runId,
-        asked?.id ?? "",
-      ] as const;
-      const requestId = randomUUID();
-      if (settled === "answered")
-        await flows.answer(...of, { requestId, answer: "继续" });
-      else await flows.skipConfirmation(...of, { requestId });
       await settle(5);
       if (!first) await off();
       await settle(5);
-      await on();
+      await on(flow.runId);
       expect(said).toEqual([
         "queued",
         first ? "queued" : notDone("automation"),
@@ -1778,16 +1848,50 @@ for (const settled of ["answered", "skipped"] as const)
       expect(here.ran).toEqual(first ? ["echo step-2"] : []);
     });
 
-test("a step of a flow an older server queued, and the flow aborted since: not done. Of another flow: done", async () => {
-  const here = await world("older-flow");
-  const [kept, aborted] = [await flowing(here), await flowing(here)];
-  await drives(here, kept).on();
-  await drives(here, aborted, "of-aborted").on();
+test("a flow inside another asks its person, who answers after the automation was switched off: the rest of both is done", async () => {
+  const here = await world("flow-nested");
+  const { said, on, settles, outer, flowId, runId } = await nested(here);
+  await here.as(() => automated.setEnabled(outer.id, false));
+  await settle(5);
+  await settles("answered", flowId, runId);
+  await settle(5);
+  await on(runId);
+  await on(outer.runId);
+  expect(said).toEqual(["queued", "queued", "queued"]);
+});
+
+for (const late of [false, true])
+  test(`a step of a flow an older server queued ${late ? "just after" : "before"} the flow was aborted: not done. Of another flow: done`, async () => {
+    const here = await world(`older-flow-${late}`);
+    const [kept, aborted] = [await flowing(here), await flowing(here)];
+    const { on } = drives(here);
+    await on(kept.runId);
+    await on(aborted.runId);
+    await asOlder(here);
+    await pipeline.abort({ tenantId: here.tenant, runId: aborted.runId });
+    if (late)
+      await here.as(() =>
+        database
+          .update(workItems)
+          .set({ createdAt: sql`clock_timestamp()` })
+          .where(like(workItems.kind, "runner.action/%")),
+      );
+    here.comesOnline();
+    await poll(async () => (await queue.pending(here.target)) === 0);
+    expect(here.ran).toEqual(["echo step-1"]);
+  });
+
+test("a step an older server queued for a flow that is over, and the flow around it aborted since: not done", async () => {
+  const here = await world("older-nested");
+  const { said, on, settles, outer, flowId, runId } = await nested(here);
+  await settles("answered", flowId, runId);
+  await on(runId);
+  expect(said).toEqual(["queued", "queued"]);
   await asOlder(here);
-  await pipeline.abort({ tenantId: here.tenant, runId: aborted.runId });
+  await pipeline.abort({ tenantId: here.tenant, runId: outer.runId });
   here.comesOnline();
   await poll(async () => (await queue.pending(here.target)) === 0);
-  expect(here.ran).toEqual(["echo step-1"]);
+  expect(here.ran).toEqual([]);
 });
 
 test("「停止」 that gets here only once the next turn has begun takes back the turn it was pressed on, and nothing of that one", async () => {

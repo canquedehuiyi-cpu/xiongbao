@@ -122,8 +122,12 @@ const refreshDevices = (queryClient: QueryClient) =>
     queryClient.invalidateQueries({ queryKey: sidebarKeys.all }),
   ]);
 
+/** 断网时马上说没有连上，不攒到有网以后再发：那时本人也许已经点了取消。 */
+const NOT_LATER = { networkMode: "always" } as const;
+
 export function chooseDeviceMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
+    ...NOT_LATER,
     mutationFn: async (id: string): Promise<void> => {
       await chooseDevice(id);
     },
@@ -133,6 +137,7 @@ export function chooseDeviceMutationOptions(queryClient: QueryClient) {
 
 export function removeDeviceMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
+    ...NOT_LATER,
     mutationFn: async (id: string): Promise<void> => {
       await reached(`/api/devices/${encodeURIComponent(id)}`, {
         method: "DELETE",

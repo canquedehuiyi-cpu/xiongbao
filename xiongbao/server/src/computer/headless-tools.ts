@@ -38,7 +38,11 @@ import type { ComputerSeat } from "./computer-key";
 /** The turn engine's headless-tool types live in the toolkit now; re-exported for this server's callers. */
 export { type HeadlessTool, HeadlessToolSuspension };
 
-import { computerActionIdentity, noteCameBack } from "./action-identity";
+import {
+  askedFrom,
+  computerActionIdentity,
+  noteCameBack,
+} from "./action-identity";
 // --- end desktop control ---
 // --- app discovery (sub-project 3) ---
 import { CANDIDATE_REF } from "./app-discovery";
@@ -316,8 +320,15 @@ function headlessComputerTools(options: {
     result,
     handedBackAt,
   }: Extract<Waited, { kind: "answered" }>) => {
-    const runId = currentApprovalContext()?.runId;
-    if (runId && handedBackAt) noteCameBack(runId, handedBackAt);
+    if (!handedBackAt) return result;
+    const turn = currentApprovalContext();
+    // Also to the turn this one is still part of, and to the one that sent this subagent out.
+    for (const runId of [
+      turn?.runId,
+      (actor.initiator ?? turn?.initiator)?.resumed?.turn,
+      askedFrom.getStore()?.runId,
+    ])
+      if (runId) noteCameBack(runId, handedBackAt);
     return result;
   };
   /** Said on a wait the turn's own time limit ended, not the wait's (`nobody-came.ts`). */
