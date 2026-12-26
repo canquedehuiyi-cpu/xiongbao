@@ -227,8 +227,9 @@ test("a follow-up that comes due before its person agrees to the terms keeps its
   try {
     expect((await sweep()).ran).toEqual([]);
     expect(turns).toEqual([]);
-    expect(await listed(id)).toMatchObject({ state: "scheduled" });
-    expect((await listed(id))?.outcome).toBeUndefined();
+    const waiting = await listed(id);
+    expect(waiting).toMatchObject({ state: "scheduled" });
+    expect(waiting).not.toHaveProperty("outcome");
 
     await legal.accept(owner);
     expect((await sweep()).ran).toEqual([id]);
