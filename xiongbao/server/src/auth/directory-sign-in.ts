@@ -18,6 +18,7 @@
 import { acquireActiveSCIMUserLink } from "@better-auth/scim";
 import type { SSOOptions } from "@better-auth/sso";
 import type { DBTransactionAdapter } from "better-auth";
+import { removedAt } from "./deny-list";
 
 /** Shown when the sign-in is for somebody the directory has deactivated or deleted. */
 export const DIRECTORY_INACTIVE_MESSAGE =
@@ -171,10 +172,48 @@ export function createDirectorySignIn(options: {
     return false;
   }
 
+  /** Whom the directory had under this very id when it deleted them. */
+  const deletedUnder = async (
+    arrival: DirectoryArrival,
+    database: DBTransactionAdapter,
+  ): Promise<string | undefined> =>
+    (await standing(arrival, database)) === "deleted"
+      ? (
+          await database.findOne<{ userId: string }>({
+            model: "scimIdentityTombstone",
+            where: [
+              { field: "connectionId", value: connectionId },
+              { field: "externalId", value: arrival.personId ?? "" },
+            ],
+          })
+        )?.userId
+      : undefined;
+
   /**
-   * The person the directory made whom this sign-in is, or undefined. Only somebody active there: the
+   * Whoever was deleted under this id, once an administrator has let them back in: they are the
+   * administrator's to stop from then on, and have no other way in to come back by. Not somebody the
+   * directory has under another id. That one is theirs now, and this one is given up.
+   */
+  async function letBackIn(
+    arrival: DirectoryArrival,
+    database: DBTransactionAdapter,
+  ): Promise<string | undefined> {
+    const userId = await deletedUnder(arrival, database);
+    if (!userId) return undefined;
+    const anew = await database.findOne({
+      model: "scimUser",
+      where: [
+        { field: "connectionId", value: connectionId },
+        { field: "userId", value: userId },
+      ],
+    });
+    return anew || (await removedAt(userId, database)) ? undefined : userId;
+  }
+
+  /**
+   * The person the directory made whom this sign-in is, or undefined. Somebody active there: the
    * plugin's own lookup, by the exact connection and id, which a change to the same person at that
-   * moment makes fail rather than miss.
+   * moment makes fail rather than miss. Or somebody it deleted who may be here all the same.
    */
   async function personOf(
     arrival: DirectoryArrival,
@@ -186,7 +225,7 @@ export function createDirectorySignIn(options: {
       { connectionId, externalId },
       { database },
     );
-    return link?.userId;
+    return link?.userId ?? letBackIn(arrival, database);
   }
 
   const inactive: DirectoryRefusal = {
@@ -234,18 +273,27 @@ export function createDirectorySignIn(options: {
   }
 
   /**
-   * Why somebody with an account on file may not use it: the directory has them deactivated. By their
-   * id, because the deny list is by address, and the directory can change that, or know them here
-   * under another one than they first signed in with. Somebody deleted there is on the deny list and
-   * no longer the directory's to stop: an administrator may let them back in.
+   * Why somebody with an account on file may not use it: the directory has stopped them. By their id,
+   * because the deny list is by address, and the directory can change that, or know them here under
+   * another one than they first signed in with.
+   *
+   * Somebody deleted there is no longer the directory's to stop, and an administrator may let them back
+   * in. Until one does they are out of every account their sign-in opens, whichever of them the
+   * directory had: it has nothing more to say about a deleted id, so nothing would put them out later.
    */
   async function stopped(
     arrival: DirectoryArrival,
     database: DBTransactionAdapter,
   ): Promise<DirectoryRefusal | undefined> {
-    return isTheirs(arrival) === true &&
-      (await standing(arrival, database)) === "inactive"
-      ? inactive
+    if (isTheirs(arrival) !== true) return undefined;
+    if ((await standing(arrival, database)) === "inactive") return inactive;
+    const userId = await deletedUnder(arrival, database);
+    const address = userId && (await removedAt(userId, database));
+    return address
+      ? {
+          ...inactive,
+          reason: `the directory deleted this person, and nobody has restored ${address} since`,
+        }
       : undefined;
   }
 

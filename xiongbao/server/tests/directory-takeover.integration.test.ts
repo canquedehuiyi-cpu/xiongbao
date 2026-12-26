@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { accounts, revokedAccess, ssoProviders, users } from "../src/db/schema";
 import {
   accountsOf,
@@ -14,11 +14,13 @@ import {
   globex,
   okta,
   person,
+  refusalsAt,
   sessionsOf,
   TENANT,
   useDirectoryDeployments,
   usersAt,
 } from "./support/directory-deployment";
+import { ways } from "./support/directory-ways";
 import { test } from "./support/platform-frame";
 
 /*
@@ -30,70 +32,6 @@ useDirectoryDeployments();
 
 type Who = { email: string; id: string };
 type App = ReturnType<typeof deployment>;
-
-/** Each company sign-in: a deployment whose directory uses it, and somebody signing in there. */
-const ways = {
-  okta: async () => {
-    const app = deployment({ okta: true, signInProvider: "okta" });
-    return {
-      app,
-      arrive: (who: Who) => app.social("okta", okta, claimsOf(who)),
-    };
-  },
-  microsoft: async () => {
-    const app = deployment({
-      microsoft: TENANT,
-      signInProvider: "microsoft",
-    });
-    return {
-      app,
-      arrive: (who: Who) =>
-        app.social("microsoft", entra, {
-          sub: `pairwise-${who.id}`,
-          oid: who.id,
-          tid: TENANT,
-          email: who.email,
-          name: "Regular",
-        }),
-    };
-  },
-  acme: async () => {
-    const app = deployment({ signInProvider: "acme" });
-    await app.registers(acme, "acme");
-    return { app, arrive: (who: Who) => app.sso("acme", acme, claimsOf(who)) };
-  },
-  entra: async () => {
-    const app = deployment({ signInProvider: "entra" });
-    await app.registers(entra, "entra");
-    return {
-      app,
-      arrive: (who: Who) =>
-        app.sso("entra", entra, {
-          ...claimsOf(who),
-          sub: `pairwise-${who.id}`,
-          oid: who.id,
-          tid: TENANT,
-        }),
-    };
-  },
-  saml: async () => {
-    const app = deployment({ signInProvider: "acme-saml" });
-    await app.registersSaml("acme-saml");
-    return {
-      app,
-      arrive: (who: Who) =>
-        app.samlSignIn("acme-saml", { nameId: who.id, email: who.email }),
-    };
-  },
-} satisfies Record<
-  string,
-  () => Promise<{
-    app: App;
-    arrive: (
-      who: Who,
-    ) => Promise<{ userId: string | null; error: string | null }>;
-  }>
->;
 
 const signUp = async (app: App, email: string) => {
   const response = await app.auth.handler(
@@ -263,6 +201,20 @@ describe("another company's people", () => {
     expect(made.userId).not.toBe(userId ?? "");
   });
 
+  test("do not stand in for this company's own when both use the same id", async () => {
+    const { app, arrive } = await ways.acme();
+    await app.registers(globex, "globex");
+    const theirs = person("theirs");
+    await app.sso("globex", globex, claimsOf(theirs));
+    const ours = { ...person("ours"), id: theirs.id };
+    const { userId } = await arrive(ours);
+    const made = await app.directoryCreates({
+      email: ours.email,
+      externalId: ours.id,
+    });
+    expect(made.userId).toBe(userId ?? "");
+  });
+
   test("stay theirs when the name of their sign-in is given to this company's", async () => {
     const before = deployment({ signInProvider: "company" });
     await before.registers(globex, "company");
@@ -289,6 +241,17 @@ describe("another company's people", () => {
         .where(eq(accounts.userId, userId ?? ""));
       await expectNotTakenOver(app, who, userId ?? "");
     }
+  });
+
+  test("stay theirs when their sign-in says it is this company's", async () => {
+    const { app, arrive } = await ways.acme();
+    const who = person("theirs");
+    const { userId } = await arrive(who);
+    await database
+      .update(accounts)
+      .set({ providerId: "globex" })
+      .where(eq(accounts.userId, userId ?? ""));
+    await expectNotTakenOver(app, who, userId ?? "");
   });
 
   test("and nobody is taken over while no sign-in is named as the directory's", async () => {
@@ -405,5 +368,271 @@ describe("somebody who left and came back", () => {
       .from(users)
       .where(eq(users.id, made.userId));
     expect(row?.email).toBe(who.email);
+  });
+});
+
+/*
+ * The directory was connected before SCIM_SIGN_IN_PROVIDER was set. It recognised nobody then, and made a
+ * second person of whoever had an account at another address.
+ */
+describe("somebody the directory has twice, from before its sign-in was named", () => {
+  /**
+   * Their own account, which their sign-in opens, and the directory's person with the same id. `sooner` is
+   * what the directory says of them before its sign-in is named.
+   */
+  async function hadTwice(
+    way: keyof typeof ways,
+    who: Who,
+    sooner?: (app: App, scimId: string) => Promise<unknown>,
+  ) {
+    const early = await ways[way](false);
+    const own = await early.arrive(who);
+    expect(own.error).toBeNull();
+    const made = await early.app.directoryCreates({
+      email: `alias-${who.email}`,
+      userName: who.email,
+      externalId: who.id,
+    });
+    expect(made.userId).not.toBe(own.userId ?? "");
+    await sooner?.(early.app, made.scimId);
+    await database.delete(ssoProviders);
+    return { userId: own.userId ?? "", made, ...(await ways[way]()) };
+  }
+  const banAt = async (email: string) =>
+    (
+      await database
+        .select({ by: revokedAccess.revokedBy })
+        .from(revokedAccess)
+        .where(eq(revokedAccess.email, email))
+    )[0]?.by;
+
+  /** An administrator restores the person at this address on the People page. */
+  const restores = (email: string) =>
+    database.delete(revokedAccess).where(eq(revokedAccess.email, email));
+  const everyWay = ["okta", "microsoft", "acme", "entra", "saml"] as const;
+
+  for (const way of everyWay)
+    test(`is put out of their own account too when they leave, and gets back in, ${way}`, async () => {
+      const who = person("twice");
+      const { app, arrive, userId, made } = await hadTwice(way, who);
+      expect(await sessionsOf(userId)).toHaveLength(1);
+
+      await app.directorySetsActive(made.scimId, false);
+      expect(await sessionsOf(userId)).toEqual([]);
+      expect(await banAt(who.email)).toBe("scim:directory");
+      expect((await arrive(who)).userId).toBeNull();
+
+      await app.directorySetsActive(made.scimId, true);
+      expect(await arrive(who)).toEqual({ userId, error: null });
+    });
+
+  for (const way of everyWay)
+    test(`and when the directory deletes them without a word before, until both are restored, ${way}`, async () => {
+      const who = person("twice");
+      const { app, arrive, userId, made } = await hadTwice(way, who);
+      const bystander = await arrive(person("bystander"));
+      await app.directoryDeletes(made.scimId);
+      expect(await sessionsOf(userId)).toEqual([]);
+      expect(await sessionsOf(bystander.userId ?? "")).toHaveLength(1);
+      expect(await banAt(who.email)).toBe("scim:directory");
+      expect((await arrive(who)).userId).toBeNull();
+
+      // Restoring one of the two leaves them removed: the directory's word was about both.
+      await restores(who.email);
+      expect(await arrive(who)).toEqual({
+        userId: null,
+        error: "directory_person_inactive",
+      });
+      await restores(`alias-${who.email}`);
+      expect(await arrive(who)).toEqual({ userId, error: null });
+    });
+
+  for (const way of everyWay)
+    test(`does not get in when it deleted them before its sign-in was named, until they are restored, ${way}`, async () => {
+      const who = person("twice");
+      const { arrive, userId } = await hadTwice(way, who, (app, scimId) =>
+        app.directoryDeletes(scimId),
+      );
+      expect(await arrive(who)).toEqual({
+        userId: null,
+        error: "directory_person_inactive",
+      });
+      expect(JSON.stringify(await refusalsAt(who.email))).toContain(
+        `alias-${who.email}`,
+      );
+      await restores(`alias-${who.email}`);
+      expect(await arrive(who)).toEqual({ userId, error: null });
+    });
+
+  test("when it deletes them in a company with more people than are read at a time", async () => {
+    const who = person("twice");
+    const { app, userId, made } = await hadTwice("entra", who);
+    // Read in the order of their ids, and all of these come before theirs.
+    const colleague = (n: number) => `000000-${String(n).padStart(4, "0")}`;
+    const many = Array.from({ length: 501 }, (_, n) => colleague(n));
+    await database
+      .insert(users)
+      .values(
+        many.map((id) => ({ id, name: "Colleague", email: `${id}@acme.test` })),
+      );
+    await database.insert(accounts).values(
+      many.map((id, n) => ({
+        id,
+        userId: id,
+        accountId: id,
+        providerId: "entra",
+        issuer: entra.issuer,
+        idToken: n === 0 ? "not a token" : null,
+      })),
+    );
+    try {
+      await app.directoryDeletes(made.scimId);
+      expect(await banAt(who.email)).toBe("scim:directory");
+      expect(await sessionsOf(userId)).toEqual([]);
+    } finally {
+      await database.delete(users).where(inArray(users.id, many));
+    }
+  });
+
+  /**
+   * They came back under a new id, and their one account is opened by both. The directory made a second
+   * person of them for either id. `old` and `now` are who signs in, `left` and `here` its entries.
+   */
+  async function hadThrice(way: "okta" | "microsoft") {
+    const old = { ...person("back"), verified: true };
+    const now = { ...old, id: randomUUID() };
+    const early = await ways[way](false);
+    const { userId } = await early.arrive(old);
+    expect(await early.arrive(now)).toEqual({ userId, error: null });
+    const entry = (name: string, externalId: string) =>
+      early.app.directoryCreates({ email: `${name}-${old.email}`, externalId });
+    const left = await entry("left", old.id);
+    const here = await entry("here", now.id);
+    return {
+      userId: userId ?? "",
+      old,
+      now,
+      left,
+      here,
+      ...(await ways[way]()),
+    };
+  }
+
+  for (const way of ["okta", "microsoft"] as const)
+    for (const gone of ["deactivated", "deleted"] as const)
+      test(`an id they no longer use stops only itself when it is ${gone}, ${way}`, async () => {
+        const { app, arrive, userId, old, now, left, here } =
+          await hadThrice(way);
+        if (gone === "deleted") await app.directoryDeletes(left.scimId);
+        else await app.directorySetsActive(left.scimId, false);
+        expect(await sessionsOf(userId)).toHaveLength(2);
+        expect(await banAt(old.email)).toBeUndefined();
+        expect((await arrive(old)).error).toBe("directory_person_inactive");
+        expect(await arrive(now)).toEqual({ userId, error: null });
+
+        // The one they use does stop them, and lets them back in.
+        await app.directorySetsActive(here.scimId, false);
+        expect(await sessionsOf(userId)).toEqual([]);
+        expect(await banAt(old.email)).toBe("scim:directory");
+        await app.directorySetsActive(here.scimId, true);
+        expect(await arrive(now)).toEqual({ userId, error: null });
+        expect((await arrive(old)).error).toBe("directory_person_inactive");
+      });
+
+  test("an account the directory deleted is not let back in by another entry of theirs", async () => {
+    const { app, arrive, userId, old, now, left, here } =
+      await hadThrice("okta");
+    // Their own account becomes the directory's under a third id, and is deleted under that one.
+    await app.directoryDeletes(left.scimId);
+    const third = { ...old, id: randomUUID() };
+    await database.insert(accounts).values({
+      id: randomUUID(),
+      userId,
+      accountId: third.id,
+      providerId: "okta",
+      issuer: okta.issuer,
+    });
+    const own = await app.directoryCreates({
+      email: old.email,
+      externalId: third.id,
+    });
+    expect(own.userId).toBe(userId);
+    await app.directoryDeletes(own.scimId);
+    expect(await banAt(old.email)).toBe("scim:directory");
+
+    await app.directorySends(here.scimId, {
+      email: `renamed-${old.email}`,
+      externalId: now.id,
+      active: true,
+    });
+    expect(await banAt(old.email)).toBe("scim:directory");
+    expect((await arrive(third)).userId).toBeNull();
+    expect((await arrive(now)).userId).toBeNull();
+    await restores(old.email);
+    expect(await arrive(now)).toEqual({ userId, error: null });
+  });
+
+  test("whom the directory means is stopped even when that sign-in is set up wrongly", async () => {
+    const { app } = await ways.saml();
+    const who = person("leaving");
+    const made = await app.directoryCreates({
+      email: who.email,
+      externalId: who.id,
+    });
+    await database.update(ssoProviders).set({ samlConfig: "{" });
+    await app.directorySetsActive(made.scimId, false);
+    expect(await banAt(who.email)).toBe("scim:directory");
+  });
+
+  test("an administrator's removal of their own account is not lifted with it", async () => {
+    const who = person("twice");
+    const { app, arrive, made } = await hadTwice("okta", who);
+    await database
+      .insert(revokedAccess)
+      .values({ email: who.email, revokedBy: "an-administrator" });
+    await app.directorySetsActive(made.scimId, false);
+    await app.directorySetsActive(made.scimId, true);
+    expect(await banAt(who.email)).toBe("an-administrator");
+    expect((await arrive(who)).userId).toBeNull();
+  });
+
+  test("nobody else is: not another company's person with that id, nor whom an address names, nor whom the directory has under another", async () => {
+    const { app, arrive } = await ways.acme();
+    await app.registers(globex, "globex");
+    const id = randomUUID();
+    const theirs = await app.sso(
+      "globex",
+      globex,
+      claimsOf({ email: person("theirs").email, id }),
+    );
+    const byAddress = person("by-address");
+    const named = await arrive({ ...byAddress, id: byAddress.email });
+    // Signs in with one id, and the directory has moved them to another since.
+    const moved = person("moved");
+    const own = await arrive(moved);
+    const entry = await app.directoryCreates({
+      email: moved.email,
+      externalId: moved.id,
+    });
+    expect(entry.userId).toBe(own.userId ?? "");
+    await app.directorySends(entry.scimId, {
+      email: moved.email,
+      externalId: randomUUID(),
+      active: true,
+    });
+    for (const [externalId, userId] of [
+      [id, theirs.userId],
+      [byAddress.email, named.userId],
+      [moved.id, own.userId],
+    ] as const) {
+      const unnamed = deployment();
+      const made = await unnamed.directoryCreates({
+        email: person("ours").email,
+        externalId,
+      });
+      await app.directorySetsActive(made.scimId, false);
+      expect(await sessionsOf(userId ?? "")).toHaveLength(1);
+    }
+    expect(await banAt(moved.email)).toBeUndefined();
   });
 });

@@ -1,6 +1,11 @@
 import { describe, expect } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { revokedAccess, ssoProviders } from "../src/db/schema";
+import { eq } from "drizzle-orm";
+import {
+  DIRECTORY_INACTIVE_MESSAGE,
+  DIRECTORY_UNMATCHED_MESSAGE,
+} from "../src/auth/directory-sign-in";
+import { revokedAccess, ssoProviders, users } from "../src/db/schema";
 import {
   accountsOf,
   acme,
@@ -16,6 +21,7 @@ import {
   okta,
   person,
   refusalsAt,
+  SIGN_IN_PAGE,
   sessionsOf,
   TENANT,
   useDirectoryDeployments,
@@ -201,7 +207,10 @@ describe("somebody the directory created", () => {
       email_verified: true,
       name: "Newcomer",
     });
-    expect(arrived).toEqual({ userId: null, error: "account_not_linked" });
+    expect(arrived).toEqual({
+      userId: null,
+      error: "directory_person_not_matched",
+    });
     await expectNobodyJoined(made.userId, who.email);
   });
 });
@@ -514,7 +523,94 @@ describe("which sign-in is the directory's", () => {
   });
 });
 
+/*
+ * With the company's sign-in set in the environment. Better Auth turns away anybody whose address has an
+ * account that is not theirs before it asks anything here, and its reason sends them to a sign-in they
+ * never had.
+ */
+describe("why a first sign-in was refused", () => {
+  const microsoftClaims = (who: { email: string; id: string }) => ({
+    sub: `pairwise-${who.id}`,
+    oid: who.id,
+    tid: TENANT,
+    email: who.email,
+    name: "Newcomer",
+  });
+
+  for (const via of ["okta", "microsoft"] as const)
+    test(`is the directory's own, ${via}`, async () => {
+      const app = deployment({
+        ...(via === "okta" ? { okta: true } : { microsoft: TENANT }),
+        signInProvider: via,
+      });
+      const arrive = (who: { email: string; id: string }) =>
+        via === "okta"
+          ? app.social("okta", okta, claimsOf(who))
+          : app.social("microsoft", entra, microsoftClaims(who));
+      const who = person();
+      const made = await app.directoryCreates({
+        email: who.email,
+        externalId: who.id,
+      });
+      expect((await arrive({ ...who, id: randomUUID() })).userId).toBeNull();
+      expect(app.told()).toEqual({
+        page: SIGN_IN_PAGE,
+        code: "directory_person_not_matched",
+        message: DIRECTORY_UNMATCHED_MESSAGE,
+      });
+      for (const stop of ["directorySetsActive", "directoryDeletes"] as const) {
+        await app[stop](made.scimId, false);
+        expect((await arrive(who)).userId).toBeNull();
+        expect(app.told()).toEqual({
+          page: SIGN_IN_PAGE,
+          code: "directory_person_inactive",
+          message: DIRECTORY_INACTIVE_MESSAGE,
+        });
+      }
+      await expectNobodyJoined(made.userId, who.email);
+    });
+
+  test("reaches an app that brings its own tokens", async () => {
+    const app = deployment({ okta: true, signInProvider: "okta" });
+    const who = person();
+    await app.directoryCreates({
+      email: who.email,
+      externalId: who.id,
+      active: false,
+    });
+    const arrived = await app.withTokens("okta", {
+      token: await okta.idToken(claimsOf(who), "client"),
+      accessToken: okta.accessToken(claimsOf(who)),
+    });
+    expect(arrived).toEqual({ userId: null, error: "http 401" });
+    expect(app.told()).toEqual({
+      page: "",
+      code: "directory_person_inactive",
+      message: DIRECTORY_INACTIVE_MESSAGE,
+    });
+  });
+
+  test("stays Better Auth's where the directory has no say", async () => {
+    const app = deployment({ okta: true, signInProvider: "okta" });
+    const typed = person("typed");
+    await app.auth.api.signUpEmail({
+      body: {
+        name: "Typed",
+        email: typed.email,
+        password: "a-passphrase-long-enough",
+      },
+    });
+    expect((await app.social("okta", okta, claimsOf(typed))).error).toBe(
+      "account_not_linked",
+    );
+  });
+});
+
 describe("somebody the directory has stopped", () => {
+  /** An administrator restores them on the People page. */
+  const letBackIn = (email: string) =>
+    database.delete(revokedAccess).where(eq(revokedAccess.email, email));
+
   test("is refused while inactive, by any address, and gets in once active", async () => {
     const app = deployment({ signInProvider: "acme" });
     await app.registers(acme, "acme");
@@ -579,6 +675,138 @@ describe("somebody the directory has stopped", () => {
     await app.directorySetsActive(made.scimId, false);
     expect((await app.sso("acme", acme, claimsOf(who))).userId).toBeNull();
     expect(await sessionsOf(made.userId)).toEqual([]);
+  });
+
+  test("gets in for the first time once an administrator has let them back in", async () => {
+    for (const via of ways) {
+      const { app, arrive } = await open(via);
+      const who = person();
+      const made = await app.directoryCreates({
+        email: who.email,
+        externalId: who.id,
+      });
+      await app.directoryDeletes(made.scimId);
+      expect(await arrive(claimsOf(who))).toEqual(refused);
+      await letBackIn(who.email);
+      // Still by the id alone, from the directory's own sign-in.
+      expect(
+        (await arrive({ ...claimsOf(who), sub: randomUUID() })).error,
+      ).toBe("directory_person_not_matched");
+      expect(
+        (await app.social("github", github, claimsOf(who))).userId,
+      ).toBeNull();
+      await expectNobodyJoined(made.userId, who.email);
+      expect(await arrive(claimsOf(who))).toEqual({
+        userId: made.userId,
+        error: null,
+      });
+      await database.delete(ssoProviders);
+    }
+  });
+
+  test("is refused after being deleted there, however their address is spelled here", async () => {
+    // Better Auth writes addresses in lower case, and rows from before it may not be.
+    const { app, arrive } = await open("okta");
+    const who = person();
+    const made = await app.directoryCreates({
+      email: who.email,
+      externalId: who.id,
+    });
+    await app.directoryDeletes(made.scimId);
+    await database
+      .update(users)
+      .set({ email: who.email.toUpperCase() })
+      .where(eq(users.id, made.userId));
+    expect(await arrive(claimsOf(who))).toEqual(refused);
+    expect(await accountsOf(made.userId)).toEqual([]);
+  });
+
+  test("does not hang the server when somebody deleted arrives many times at once", async () => {
+    // More than there are connections: none may ask for a second one while it holds the first.
+    const { app, arrive } = await open("okta");
+    const who = person();
+    const made = await app.directoryCreates({
+      email: who.email,
+      externalId: who.id,
+    });
+    await app.directoryDeletes(made.scimId);
+    const arrivals = await Promise.race([
+      Promise.all(Array.from({ length: 12 }, () => arrive(claimsOf(who)))),
+      Bun.sleep(8_000).then(() => "hung"),
+    ]);
+    expect(arrivals).toEqual(Array(12).fill(refused));
+  });
+
+  test("is told that the directory has stopped them, also once deleted after signing in", async () => {
+    for (const via of ways) {
+      const { app, arrive } = await open(via);
+      const who = person();
+      const made = await app.directoryCreates({
+        email: who.email,
+        externalId: who.id,
+      });
+      expect((await arrive(claimsOf(who))).userId).toBe(made.userId);
+      await app.directoryDeletes(made.scimId);
+      expect(await arrive(claimsOf(who))).toEqual(refused);
+      expect((await refusalsAt(who.email)).at(-1)).toContain(
+        "the directory deleted this person",
+      );
+      await letBackIn(who.email);
+      expect((await arrive(claimsOf(who))).userId).toBe(made.userId);
+      await database.delete(ssoProviders);
+    }
+  });
+
+  test("does not get in by an id the directory deleted when it has them under another", async () => {
+    const { app, arrive } = await open("okta");
+    const who = person();
+    const made = await app.directoryCreates({
+      email: who.email,
+      externalId: who.id,
+    });
+    // They have been under a second id, signed in with it, and are deleted under the first.
+    const second = { email: who.email, id: randomUUID() };
+    const under = (id: string) =>
+      app.directorySends(made.scimId, {
+        email: who.email,
+        externalId: id,
+        active: true,
+      });
+    await under(second.id);
+    expect((await arrive(claimsOf(second))).userId).toBe(made.userId);
+    await under(who.id);
+    await app.directoryDeletes(made.scimId);
+    const again = await app.directoryCreates({
+      email: who.email,
+      externalId: second.id,
+    });
+    expect(again.userId).toBe(made.userId);
+    expect(await arrive(claimsOf(who))).toEqual(refused);
+    expect(await accountsOf(made.userId)).toHaveLength(1);
+    expect((await arrive(claimsOf(second))).userId).toBe(made.userId);
+  });
+
+  test("does not get in by an id the directory deleted and has given to somebody else", async () => {
+    const { app, arrive } = await open("okta");
+    const who = person();
+    const made = await app.directoryCreates({
+      email: who.email,
+      externalId: who.id,
+    });
+    await app.directoryDeletes(made.scimId);
+    await letBackIn(who.email);
+    const other = person("other");
+    const entry = await app.directoryCreates({
+      email: other.email,
+      externalId: other.id,
+    });
+    await app.directorySends(entry.scimId, {
+      email: other.email,
+      externalId: who.id,
+      active: true,
+    });
+    expect((await arrive(claimsOf(who))).userId).not.toBe(made.userId);
+    await expectNobodyJoined(made.userId, who.email);
   });
 
   const ways = ["acme", "okta"] as const;

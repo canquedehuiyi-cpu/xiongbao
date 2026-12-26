@@ -148,6 +148,12 @@ export function scimOptions(
   if (!token) return undefined;
   const next = env.SCIM_BEARER_TOKEN_NEXT?.trim();
   const { connectionId, signInProvider } = scimStatus(env);
+  const takeover = createDirectoryTakeover({
+    connectionId,
+    signInProvider,
+    environment: deps.signIns ?? {},
+    auditStore: deps.auditStore,
+  });
 
   return {
     connections: [
@@ -168,13 +174,31 @@ export function scimOptions(
       },
     ],
     identity: {
-      resolveUser: createDirectoryTakeover({
-        signInProvider,
-        environment: deps.signIns ?? {},
-        auditStore: deps.auditStore,
-      }),
-      reconcileUser: async (state) => {
+      resolveUser: takeover.resolveUser,
+      reconcileUser: async (state, { database }) => {
         await reconcileDirectoryState(deps, state);
+        const { active } = state;
+        // Whoever the directory means is stopped, whatever a sign-in set up wrongly does to the rest.
+        const others = await takeover
+          .alsoTheirs(state, database)
+          .catch((error): string[] => {
+            console.error(
+              JSON.stringify({
+                type: "scim-second-account-not-looked-up",
+                error: String(error),
+              }),
+            );
+            return [];
+          });
+        for (const userId of others) {
+          await reconcileDirectoryState(deps, { userId, active });
+          // The plugin ends the sessions of the person it is about, and knows of no other.
+          if (!active)
+            await database.deleteMany({
+              model: "session",
+              where: [{ field: "userId", value: userId }],
+            });
+        }
       },
     },
     /*

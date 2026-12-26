@@ -43,6 +43,8 @@ import { bindTestRoleWriter } from "./role-writer";
 export const BASE = "http://127.0.0.1:3000";
 export const TENANT = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
 export const OTHER_TENANT = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+/** Where the app has a refused social sign-in sent back to. */
+export const SIGN_IN_PAGE = `${BASE}/sign?next=%2Fchat`;
 const SCIM_ENV = [
   "SCIM_BEARER_TOKEN",
   "SCIM_BEARER_TOKEN_NEXT",
@@ -227,12 +229,26 @@ export function deployment(
       }),
     );
 
+  /** What the last sign-in that was refused was told, and where the browser was sent with it. */
+  let told: { page: string; code: string | null; message: string | null };
+
   /** Who the browser is signed in as after this answer, or the refusal it was sent back with. */
   async function outcome(response: Response) {
     const location = response.headers.get("location");
-    const error = location
-      ? new URL(location, BASE).searchParams.get("error")
-      : null;
+    const back = location ? new URL(location, BASE) : null;
+    const error = back?.searchParams.get("error") ?? null;
+    if (back && error) {
+      const message = back.searchParams.get("error_description");
+      back.searchParams.delete("error");
+      back.searchParams.delete("error_description");
+      told = { page: back.href, code: error, message };
+    } else if (response.status >= 400) {
+      const { code = null, message = null } = await response
+        .clone()
+        .json()
+        .catch(() => ({}));
+      told = { page: "", code, message };
+    }
     const cookie = cookiesOf(response);
     const session = cookie
       ? await auth.api.getSession({ headers: new Headers({ cookie }) })
@@ -281,6 +297,7 @@ export function deployment(
 
   return {
     auth,
+    told: () => told,
     /** An administrator adds a company's OIDC sign-in, in the running product. */
     async registers(idp: CompanyIdp, providerId: string) {
       const admin = await post("/sign-up/email", {
@@ -368,7 +385,11 @@ export function deployment(
       signed?: Claims,
     ) {
       return through(
-        await post("/sign-in/social", { provider, callbackURL: `${BASE}/` }),
+        await post("/sign-in/social", {
+          provider,
+          callbackURL: `${BASE}/`,
+          errorCallbackURL: SIGN_IN_PAGE,
+        }),
         `/callback/${provider}`,
         idp,
         claims,

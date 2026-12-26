@@ -178,6 +178,13 @@ export function createEntra(options: {
     return !(await options.isRevoked?.(email));
   }
 
+  /**
+   * Whether the company's directory has stopped the person with this Microsoft id. The deny list `admits`
+   * asks is by address, and the directory may know them by another one than their account here has.
+   */
+  const stopped = (oid: string): Promise<boolean> =>
+    auth.directoryStopped("microsoft", oid);
+
   /** The person a Microsoft account belongs to, looked up by the key Better Auth signs them in by. */
   async function owner(claims: { iss: string; oid: string }) {
     const found = await (await context()).internalAdapter.findAccountOwnerByKey(
@@ -245,7 +252,7 @@ export function createEntra(options: {
 
     let user = await owner(claims);
     if (user) {
-      if (!(await admits(user.email))) {
+      if (!(await admits(user.email)) || (await stopped(claims.oid))) {
         forget(user.id);
         return null;
       }
@@ -470,8 +477,17 @@ export function createEntra(options: {
      * for as long as Entra still honoured it. Removal in XiongBao has to mean XiongBao stops acting as
      * them, whatever Entra thinks of the person.
      */
-    const person = await (await context()).internalAdapter.findUserById(userId);
-    if (!person || !(await admits(person.email))) {
+    const { internalAdapter } = await context();
+    const person = await internalAdapter.findUserById(userId);
+    const theirs = (await internalAdapter.findAccounts(userId)).filter(
+      (account) => account.providerId === "microsoft",
+    );
+    const out = await Promise.all(
+      theirs.map((account) => stopped(account.accountId)),
+    );
+    // Somebody who came back has two of them here, and only the old one is stopped.
+    const stoppedToo = out.length > 0 && !out.includes(false);
+    if (!person || !(await admits(person.email)) || stoppedToo) {
       forget(userId);
       throw new EntraTokenRefusedError(
         "not-admitted",
