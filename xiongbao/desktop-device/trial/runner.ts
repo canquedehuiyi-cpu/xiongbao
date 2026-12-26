@@ -31,8 +31,9 @@ if (import.meta.main) {
   const roots = createRootRegistry({ dataDir: join(home, "data", "runner") });
   const folderOf = (ref: string) =>
     roots.list().find((root) => root.ref === ref)?.path;
-  globalThis.WebSocket = guardedWebSocket(globalThis.WebSocket, (payload) =>
-    rootRefusal(payload, folderOf, home),
+  globalThis.WebSocket = guardedWebSocket(
+    globalThis.WebSocket,
+    (action, payload) => rootRefusal(action, payload, folderOf, home),
   );
   process.exit(await main(args));
 }

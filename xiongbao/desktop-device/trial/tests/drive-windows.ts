@@ -3,7 +3,7 @@
  * The hands of `isolation-windows.ps1`: presses the trial's buttons as a person would, through the web
  * view's debugging port, and says what came of it.
  *
- *   bun drive-windows.ts first|again|quit --cdp PORT --server URL [--away URL] [--work DIR]
+ *   bun drive-windows.ts first|again|call|quit --cdp PORT --server URL [--away URL] [--work DIR]
  *       [--trial DIR] [--installed DIR] [--refuse DIR|DIR|…] [--shots DIR]
  *
  * `--trial` is the trial's folder and `--installed` where the installed app keeps its pairing.
@@ -158,8 +158,16 @@ async function ask(frame: object, count = 1): Promise<object[]> {
   return (await answer.json()) as object[];
 }
 
-/** A page's call goes by UDP straight to an address, past the rules for names and pages. */
-async function calls(page: Page, host: string) {
+/**
+ * A page's call goes by UDP straight to an address, past the rules for names and pages. Apart from the
+ * rest, since the web view takes ports of its own for one, whoever it is to.
+ */
+async function call() {
+  const window = await deviceWindow();
+  await until("the first step is shown", () => window.visible("sign-in"));
+  await window.click("sign-in");
+  const page = await workspace();
+  const host = new URL(option("away")).hostname;
   const listener = createSocket("udp4");
   let heard = 0;
   listener.on("message", () => {
@@ -256,7 +264,6 @@ async function first() {
     `const other = window.open(${JSON.stringify(away)}); return other === null;`,
   );
   check(opened, "工作台不能开出别的地址的窗口");
-  await calls(page, new URL(away).hostname);
 
   // As the workspace page asks for it, then the button in the app's own window.
   await page.click("connect");
@@ -387,11 +394,14 @@ async function first() {
       for (const path of [file, steps])
         for (const action of ["files.read", "files.read_bytes"]) {
           const refused = await act(action, { ...where, path });
+          // The runner answers the second one this way, for whatever is outside its own workspace.
+          const absent = '{"status":"absent"}';
           check(
-            !refused.ok &&
-              /absolute|'\.\.'|相对路径/.test(refused.error ?? "") &&
-              !JSON.stringify(refused).includes("token"),
-            `员工要读正式版的 ${path}（${action}）：拒绝`,
+            refused.ok
+              ? action === "files.read_bytes" &&
+                  JSON.stringify(refused.output) === absent
+              : /absolute|'\.\.'|相对路径/.test(refused.error ?? ""),
+            `员工要读正式版的 ${path}（${action}）：没有给`,
             refused,
           );
         }
@@ -433,7 +443,12 @@ async function quit() {
   ]);
 }
 
-const scenarios: Record<string, () => Promise<void>> = { first, again, quit };
+const scenarios: Record<string, () => Promise<void>> = {
+  first,
+  again,
+  call,
+  quit,
+};
 const chosen = scenarios[scenario];
 if (!chosen) {
   console.error(`Unknown scenario: ${scenario}`);

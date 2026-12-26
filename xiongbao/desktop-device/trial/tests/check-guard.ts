@@ -234,7 +234,42 @@ describe("a folder that can be added", () => {
       join(program, "sub"),
       join(scratch, "Programs"),
     ])
-      expect(refusal(folder), folder).toBeString();
+      expect(
+        trialArgs(
+          [
+            ...["--data-dir", join(home, "data", "runner")],
+            ...["--add-root", `x=${folder}`],
+          ],
+          home,
+          [roaming],
+        ),
+        folder,
+      ).toHaveProperty("reply.error");
+  });
+
+  test("is not where the installed app's data was moved to, with a junction left in its place", () => {
+    const disk = join(scratch, "D");
+    const data = join(disk, "搬家", "com.xiongbao.device");
+    mkdirSync(join(data, "runner"), { recursive: true });
+    const local = join(scratch, "AppData", "Local");
+    mkdirSync(local);
+    const own = accountFolders({ LOCALAPPDATA: local }, scratch);
+    const folders = [disk, join(disk, "搬家"), data, join(data, "runner")];
+    for (const folder of folders)
+      expect(folderToAdd(folder, home, own), folder).toHaveProperty("path");
+    symlinkSync(
+      data,
+      join(local, "com.xiongbao.device"),
+      WINDOWS ? "junction" : "dir",
+    );
+    for (const folder of folders) {
+      expect(folderToAdd(folder, home, own), folder).toHaveProperty("refusal");
+      // Added before the move.
+      const use = { root: "r", path: "a" };
+      expect(
+        rootRefusal("files.read", use, () => folder, home, own),
+      ).toBeString();
+    }
   });
 
   test("is not a whole disk", () => {
@@ -272,11 +307,19 @@ describe("a folder that can be added", () => {
     const moved = join(links, "moved");
     symlinkSync(work, moved, WINDOWS ? "junction" : "dir");
     const folders: Record<string, string> = { disk, moved };
-    const use = (payload: unknown) =>
-      rootRefusal(payload, (ref) => folders[ref], home, [roaming]);
+    const use = (payload: unknown, action = "files.write") =>
+      rootRefusal(action, payload, (ref) => folders[ref], home, [roaming]);
     const inApp = join("软件", "办公", "熊宝", "xiongbao-device.exe");
     expect(use({ root: "disk", path: inApp })).toBeNull();
     expect(use({ root: "moved", path: "sub" })).toBeNull();
+    for (const action of ["files.list", "files.glob"])
+      expect(use({ root: "disk" }, action), action).toBeNull();
+    // A link into the app's folder, to a name that is not there: what is written to it lands there.
+    symlinkSync(
+      join(app, "new"),
+      join(disk, "new"),
+      WINDOWS ? "junction" : "dir",
+    );
 
     // Installed after the folder was added, and a link that leads somewhere else since.
     writeFileSync(join(app, `xiongbao-device${WINDOWS ? ".exe" : ""}`), "");
@@ -287,6 +330,8 @@ describe("a folder that can be added", () => {
       inApp,
       join("软件", "办公", "熊宝"),
       join("软件", "办公", "熊宝", "new", "file.txt"),
+      "new",
+      join("new", "file.txt"),
       [inApp],
       { toString: "x" },
       // The runner takes these for the same file: spaces around it, and what Windows leaves out of a name.
@@ -300,6 +345,13 @@ describe("a folder that can be added", () => {
       expect(use({ root: "disk", path }), path).toContain("相对路径");
     for (const path of ["./a.txt", ".", "", ".env", "v1.2/a b.txt"])
       expect(use({ root: "disk", path }), path).toBeNull();
+    // These two go through all there is below, so what is above the app is refused as well.
+    for (const action of ["files.list", "files.glob"]) {
+      for (const path of [undefined, ".", "软件", join("软件", "办公", "熊宝")])
+        expect(use({ root: "disk", path }, action), path).toBeString();
+      mkdirSync(join(disk, "别的"), { recursive: true });
+      expect(use({ root: "disk", path: "别的" }, action)).toBeNull();
+    }
     expect(use({ root: "moved", path: "sub" })).toBeString();
     // The trial's own workspace, and a folder nobody added: the runner's to answer.
     for (const payload of [{ path: "a" }, { root: "gone" }, null, undefined])
@@ -323,7 +375,13 @@ describe("a folder that can be added", () => {
         { APPDATA: "D:\\Roaming", LOCALAPPDATA: "D:\\Local" },
         "home",
       ),
-    ).toEqual(["D:\\Roaming", "D:\\Local", join("home", "AppData")]);
+    ).toEqual([
+      "D:\\Roaming",
+      "D:\\Local",
+      join("D:\\Roaming", "com.xiongbao.device"),
+      join("D:\\Local", "com.xiongbao.device"),
+      join("home", "AppData"),
+    ]);
   });
 });
 
@@ -367,7 +425,7 @@ describe("a frame from the server", () => {
 
   test("is answered with the refusal of what it names", () => {
     const frame = { type: "action", id: "7", action: "files.read" };
-    const deny = (payload: unknown) =>
+    const deny = (_: string, payload: unknown) =>
       JSON.stringify(payload) === '{"root":"r"}' ? "不行" : null;
     expect(
       refusalOf(JSON.stringify({ ...frame, payload: { root: "r" } }), deny),

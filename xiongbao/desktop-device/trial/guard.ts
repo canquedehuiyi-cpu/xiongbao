@@ -12,7 +12,13 @@
  * EACH LIST HERE NAMES WHAT IS LET THROUGH. An action, a frame or a flag the runner learns later is
  * refused until somebody adds it.
  */
-import { readdirSync, realpathSync, statSync } from "node:fs";
+import {
+  type Dirent,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import {
   basename,
@@ -132,6 +138,9 @@ export function trialArgs(
     const at = added.indexOf("=") + 1;
     const folder = folderToAdd(added.slice(at), home, protectedFolders);
     if ("refusal" in folder) return refusedReply(folder.refusal);
+    // One too big to look through is added all the same: it is looked at again on every use.
+    if (holdsInstalledApp(folder.path) === true)
+      return refusedReply(INSTALLED_BELOW);
     // The folder that was looked at, not a name for it that could be read another way next time.
     passed.set("add-root", `${added.slice(0, at)}${folder.path}`);
   }
@@ -149,6 +158,8 @@ function refusedReply(error: string): Refused {
 /**
  * Where Windows keeps this account's application data, the installed device app's included: its token,
  * its settings, its web view's sign-ins and, unless the person chose another folder, the app itself.
+ * The installed app's two folders are named besides: one that was moved to another disk, with a junction
+ * left in its place, is no longer below AppData.
  */
 export function accountFolders(
   env: Record<string, string | undefined> = process.env,
@@ -157,11 +168,14 @@ export function accountFolders(
   return [
     env.APPDATA,
     env.LOCALAPPDATA,
+    env.APPDATA && join(env.APPDATA, INSTALLED_DATA),
+    env.LOCALAPPDATA && join(env.LOCALAPPDATA, INSTALLED_DATA),
     env.USERPROFILE && join(env.USERPROFILE, "AppData"),
     join(user, "AppData"),
   ].filter((folder): folder is string => Boolean(folder));
 }
 
+const INSTALLED_DATA = "com.xiongbao.device";
 const INSTALLED_APP = `xiongbao-device${process.platform === "win32" ? ".exe" : ""}`;
 
 const IN_APPDATA =
@@ -169,6 +183,10 @@ const IN_APPDATA =
 
 const INSTALLED_HERE =
   "这里装着正式版设备端，试用版不能使用。请另选一个文件夹。";
+const INSTALLED_BELOW =
+  "这个文件夹里面装着正式版设备端，试用版不能整个使用。请选里面别的文件夹。";
+const TOO_MANY =
+  "这个文件夹里的子文件夹太多，试用版没法确认里面没有正式版。请指定里面的一层文件夹。";
 
 /** The folder `asked` names, as it is on disk, or why the trial may not use it. */
 export function folderToAdd(
@@ -211,8 +229,7 @@ export function folderToAdd(
     };
   if (protectedFolders.some((own) => overlaps(real, realOf(own))))
     return { refusal: IN_APPDATA };
-  if (inInstalledApp(real) || holdsInstalledApp(real))
-    return { refusal: INSTALLED_HERE };
+  if (inInstalledApp(real)) return { refusal: INSTALLED_HERE };
   return { path: real };
 }
 
@@ -227,9 +244,11 @@ function isReadTwoWays(path: string): boolean {
  * Why a file action may not have what it names in an added folder, or null.
  *
  * A folder that could be added then may not be one now: a link was pointed elsewhere, a drive letter
- * given to another place, or the app installed in it, at any depth. So both are looked at on each use.
+ * given to another place, or the app installed in it, at any depth. So both are looked at on each use,
+ * and for the two actions that go through all there is below, that too.
  */
 export function rootRefusal(
+  action: string,
   payload: unknown,
   folderOf: (ref: string) => string | undefined,
   home: string,
@@ -251,7 +270,12 @@ export function rootRefusal(
     return "只能用这个文件夹里的相对路径，不能带「..」。";
   if (isReadTwoWays(wanted))
     return "文件和文件夹的名字不能以句点或空格结尾，也不能带冒号。";
-  return inInstalledApp(realOf(join(now.path, wanted))) ? INSTALLED_HERE : null;
+  const place = realOf(join(now.path, wanted));
+  if (inInstalledApp(place)) return INSTALLED_HERE;
+  if (action !== "files.list" && action !== "files.glob") return null;
+  const below = holdsInstalledApp(place);
+  if (below === "unknown") return TOO_MANY;
+  return below ? INSTALLED_BELOW : null;
 }
 
 function isInstalledApp(folder: string): boolean {
@@ -271,27 +295,46 @@ function inInstalledApp(path: string): boolean {
   }
 }
 
-/** Whether the installed app is right below `folder`. Further down, `rootRefusal` finds it. */
-function holdsInstalledApp(folder: string): boolean {
-  try {
-    return readdirSync(folder, { withFileTypes: true }).some(
-      (entry) =>
-        entry.isDirectory() && isInstalledApp(join(folder, entry.name)),
-    );
-  } catch {
-    return false;
+/** How many folders are looked into before giving up. The runner itself goes through 50,000 entries. */
+const FOLDERS = 50_000;
+
+/** Whether the installed app is anywhere below `folder`, the near ones first and links not followed. */
+function holdsInstalledApp(folder: string): boolean | "unknown" {
+  const left = [folder];
+  for (let at = 0; at < left.length; at += 1) {
+    if (at === FOLDERS) return "unknown";
+    const place = left[at] ?? "";
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(place, { withFileTypes: true });
+    } catch {
+      // Not this account's to look into, and so not the runner's either.
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) left.push(join(place, entry.name));
+      else if (entry.name.toLowerCase() === INSTALLED_APP) return true;
+    }
   }
+  return false;
 }
 
 /** The path on disk behind links, junctions, substituted drives and short names. */
-function realOf(path: string): string {
+function realOf(path: string, links = 32): string {
   try {
     return realpathSync.native(path);
   } catch {
-    // Not there yet: as its nearest folder that is.
-    const parent = dirname(path);
-    return parent === path ? path : join(realOf(parent), basename(path));
+    // Not there yet, or a link to what is not: a file written to one of those is made where it leads.
   }
+  if (links > 0) {
+    try {
+      return realOf(resolve(dirname(path), readlinkSync(path)), links - 1);
+    } catch {
+      // No link, then: as its nearest folder that is there.
+    }
+  }
+  const parent = dirname(path);
+  return parent === path ? path : join(realOf(parent, links), basename(path));
 }
 
 function overlaps(one: string, other: string): boolean {
@@ -315,6 +358,8 @@ export const ACTIONS: ReadonlySet<string> = new Set([
   // Takes a folder away again; it never adds one.
   "roots.forget",
 ]);
+/** Why an action that is let through may not have what it names, or null. */
+type Deny = (action: string, payload: unknown) => string | null;
 /** Answers and news that ask for nothing. */
 const NEWS = new Set(["welcome", "ack", "error", "cancel"]);
 
@@ -325,7 +370,7 @@ const NEWS = new Set(["welcome", "ack", "error", "cancel"]);
  */
 export function refusalOf(
   text: string,
-  deny: (payload: unknown) => string | null = () => null,
+  deny: Deny = () => null,
 ): object[] | null {
   let frame: Record<string, unknown>;
   try {
@@ -341,7 +386,7 @@ export function refusalOf(
     const { action, payload } = frame;
     const error =
       typeof action === "string" && ACTIONS.has(action)
-        ? deny(payload)
+        ? deny(action, payload)
         : action === "files.grep"
           ? NO_SEARCH
           : NO_ACTION;
@@ -398,7 +443,7 @@ export function guardedFetch(base: typeof fetch): typeof fetch {
 /** `WebSocket`, to this computer only, whose listener is handed no frame `refusalOf` answers. */
 export function guardedWebSocket(
   Base: typeof WebSocket,
-  deny?: (payload: unknown) => string | null,
+  deny?: Deny,
 ): typeof WebSocket {
   return class extends Base {
     constructor(url: string | URL, protocols?: string | string[]) {

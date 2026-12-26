@@ -140,8 +140,8 @@ function Start-Audit {
     & wevtutil.exe sl Security /ms:1073741824
     if ($LASTEXITCODE -ne 0 -or (Get-WinEvent -ListLog Security).MaximumSizeInBytes -lt 1GB) { throw 'The security log could not be made larger.' }
     # Names are looked up by a service, so the connections do not say whose they are; this log does.
-    & wevtutil.exe sl $lookups /e:true /q:true
-    if ($LASTEXITCODE -ne 0) { throw 'The log of name lookups could not be turned on.' }
+    & wevtutil.exe sl $lookups /e:true /ms:268435456 /q:true
+    if ($LASTEXITCODE -ne 0 -or (Get-WinEvent -ListLog $lookups).MaximumSizeInBytes -lt 256MB) { throw 'The log of name lookups could not be turned on.' }
     # File system, registry, handles, processes started and ended, connections. By number: names are translated.
     foreach ($kind in '921D', '921E', '9223', '922B', '922C', '9226') {
         & auditpol.exe /set "/subcategory:{0CCE$kind-69AE-11D9-BED3-505054503030}" /success:enable /failure:enable | Out-Null
@@ -156,7 +156,8 @@ function Start-Audit {
     foreach ($path in $keys) {
         $acl = Get-Acl -LiteralPath $path -Audit
         $acl.AddAuditRule([Security.AccessControl.RegistryAuditRule]::new($everyone, 'FullControl', 'ContainerInherit', 'None', 'Success, Failure'))
-        Set-Acl -LiteralPath $path -AclObject $acl
+        # Not `-LiteralPath`: with it, Set-Acl looks for a registry key under the name of its drive twice.
+        Set-Acl -Path $path -AclObject $acl
     }
 }
 function Set-FolderAudit([string]$Folder, [Security.AccessControl.FileSystemRights]$Rights) {
@@ -185,11 +186,11 @@ function Read-Audit([int[]]$Ids, [datetime]$From) {
     } finally { $reader.Dispose() }
 }
 
-# What these programs, started from here, and everything they started did: the installed app's files and keys it
+# What `Program`, started from here as `Roots`, and everything it started did: the installed app's files and keys it
 # opened, the connections it made, the names it looked up, the programs, and what it wrote elsewhere in AppData.
 # `Running` are processes seen running as theirs, which have to be among them.
 $formalObjects = 'com\.xiongbao\.device(\\|$)|熊宝数字员工 设备端(\\|\.lnk|$)|\\CurrentVersion\\Run(\\|$)'
-function Get-Deeds([int[]]$Roots, [datetime]$From, [int[]]$Running = @()) {
+function Get-Deeds([string]$Program, [int[]]$Roots, [datetime]$From, [int[]]$Running = @()) {
     Start-Sleep -Seconds 2
     # A process number is used again once its process has ended, so each is one only between two moments.
     $alive = @{}
@@ -201,7 +202,7 @@ function Get-Deeds([int[]]$Roots, [datetime]$From, [int[]]$Running = @()) {
             continue
         }
         $new = [long]"$($event.NewProcessId)"
-        if (-not ($new -in $Roots -and $event.ProcessId -eq $PID) -and -not $alive[$event.ProcessId]) { continue }
+        if (-not ($new -in $Roots -and $event.ProcessId -eq $PID -and (Split-Path -Leaf $event.NewProcessName) -eq $Program) -and -not $alive[$event.ProcessId]) { continue }
         $life = @{ Process = $new; From = $event.At.AddMilliseconds(-50); To = [datetime]::MaxValue }
         $alive[$new] = $life
         $lives.Add($life)
@@ -239,13 +240,14 @@ function Get-Deeds([int[]]$Roots, [datetime]$From, [int[]]$Running = @()) {
     }
     [pscustomobject]@{ Programs = $programs; Objects = @($objects | Sort-Object); Written = @($written | Sort-Object); Connections = @($connections | Sort-Object); Listening = @($open | Sort-Object); Names = @($names | Sort-Object); Seen = $seen }
 }
-# Who else opened the installed app's files in that time, and shares, which Windows itself opens for a program.
-function Get-Others([datetime]$From, [datetime]$To) {
-    $To = $To.ToUniversalTime()
-    Read-Audit 4663, 5156 $From | Where-Object { $_.At -le $To -and $_.ProcessId -ne $PID } | ForEach-Object {
-        if ($_.Id -eq 5156) { if ("$($_.DestPort)" -eq '445') { "$($_.ProcessId) $(Split-Path -Leaf "$($_.Application)") $($_.DestAddress):445" } }
-        elseif ("$($_.ObjectName)" -match $formalObjects) { "$($_.ProcessId) $(Split-Path -Leaf "$($_.ProcessName)")" }
-    } | Group-Object | ForEach-Object { "$($_.Count) 次 $($_.Name)" }
+# Who else opened the installed app's files since then. What a program has through a share, Windows itself
+# (process 4, which has no name) opens for it, and connects to port 445 for it.
+function Get-Others([datetime]$From) {
+    Read-Audit 4663, 5156 $From | Where-Object { $_.ProcessId -ne $PID } | ForEach-Object {
+        $by = $_.ProcessId -eq 4 ? 'Windows' : "$($_.ProcessId) $(("$($_.Application ?? $_.ProcessName)" -split '\\')[-1])"
+        if ($_.Id -eq 5156) { if ("$($_.DestPort)" -eq '445') { "$by 共享 $($_.DestAddress)" } }
+        elseif ("$($_.ObjectName)" -match $formalObjects) { $_.ProcessId -eq 4 ? "$by $($_.ObjectName)" : $by }
+    } | Group-Object | ForEach-Object { "$($_.Name)（$($_.Count) 次）" }
 }
 # The control: a program that does what the trial must not has to be found out, or finding nothing says nothing.
 function Assert-Recorded([string]$When) {
@@ -262,7 +264,7 @@ function Assert-Recorded([string]$When) {
         CONTROL_PRODUCT = $product
         CONTROL_MAKER   = (Get-MakerKey).Name
     }
-    $found = Get-Deeds $control.Id $from
+    $found = Get-Deeds 'cmd.exe' $control.Id $from
     $all = $found.Objects + $found.Connections + $found.Names
     $missed = @(
         'cmd\.exe 4663 0x1 .*\\device\.json$', 'cmd\.exe 4663 0x1 .*\\EBWebView\\Default\\', 'cmd\.exe 4663 0x1 .*\\uninstall\.exe$'
@@ -414,14 +416,15 @@ try {
     Assert-That (-not (Get-Ids 'xiongbao-device') -and -not (Get-Ids 'xiongbao-runner')) '试用版没有把正式版叫起来' (Get-Process -Name 'xiongbao*')
     Assert-That ((Get-WebViews (Join-Path $folder 'data\webview')).Count -gt 0 -and -not (Get-WebViews 'com.xiongbao.device')) '试用版的网页数据在它自己的文件夹里' (Get-WebViews 'xiongbao' | ForEach-Object CommandLine)
     Stop-Trial
-    $others = Get-Others $from (Get-Date)
+    $others = @(Get-Others $from)
     Assert-Same $files (Get-Files $installed, $data, $local) '甲轮之后，正式版的程序、配对、登录、网页数据逐个文件一致，连修改时间都没变'
     Assert-Same $account (Get-Account) '甲轮之后，开机启动、卸载信息、凭据、链接协议、快捷方式、计划任务都没变'
     $after = Export-Account
     $touched = @($after.Keys | Where-Object { -not $registry.ContainsKey($_) -or $registry[$_] -cne $after[$_] } | Sort-Object)
     Say "INFO 甲轮期间，这个账户的注册表里变过的项（$($touched.Count) 个，Windows 自己写的也算）："
     $touched | Select-Object -First 80 | ForEach-Object { Say "       $($registry.ContainsKey($_) ? '改' : '新') $_" }
-    Say "INFO 甲轮期间，别的程序碰过正式版的文件或开过共享的（试用版自己的另算）："
+    Assert-That (-not ($others -match '^Windows |共享')) '甲轮期间，没有谁经过共享文件夹（\\localhost\C$ 这样的路径）碰到正式版的文件' $others
+    Say "INFO 甲轮期间，别的程序碰过正式版文件的（试用版自己的在后面的审计里）：$($others.Count) 个"
     $others | ForEach-Object { Say "       $_" }
 
     # --- Round B: both open ---
@@ -473,10 +476,11 @@ try {
 
     # --- what Windows recorded of the trial, both rounds ---
     Assert-Recorded '结束时'
+    $first = @(Get-WinEvent -FilterHashtable @{ LogName = $lookups; Id = 3006; StartTime = $audited; EndTime = $from } -ErrorAction SilentlyContinue | Where-Object { $_.Properties[0].Value -eq 'trial-control.invalid' })
     $gaps = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 1101, 1102, 1104, 4612; StartTime = $audited } -ErrorAction SilentlyContinue)
     $oldest = (Get-WinEvent -LogName Security -Oldest -MaxEvents 1).TimeCreated
-    Assert-That (-not $gaps -and $oldest -lt $audited) '审计记录从头到尾都在，没有丢过' ($gaps + $oldest)
-    $deeds = Get-Deeds $trials $from $running
+    Assert-That ($first -and -not $gaps -and $oldest -lt $audited) '审计和域名查询的记录从头到尾都在，没有丢过' ($gaps + $oldest + $first.Count)
+    $deeds = Get-Deeds 'xiongbao-trial.exe' $trials $from $running
     Say "INFO 审计：甲乙两轮里试用版打开 $($trials.Count) 次，一共启动了 $($deeds.Programs.Count) 个进程，这段时间 Windows 记下 $($deeds.Seen) 条文件和注册表访问"
     $deeds.Programs | Group-Object { Split-Path -Leaf $_.Path } | ForEach-Object { Say "       $($_.Count) 个 $($_.Name)" }
     Test-That (-not $deeds.Objects) '审计：试用版的所有进程没有打开过正式版的任何文件、文件夹、注册表项和开机启动项' $deeds.Objects
@@ -491,13 +495,16 @@ try {
     Test-That (-not $silent) '审计：客户端、runner、网页组件连试用服务，都被记下来了' ($silent + '---' + $deeds.Connections)
     Test-That (-not ($deeds.Connections -notmatch $loopback)) "审计：试用版只连过本机回环地址（$($deeds.Connections.Count) 个不同的地址和端口）" ($deeds.Connections -notmatch $loopback)
     Test-That (-not ($deeds.Names -ne 'localhost')) '审计：除了 localhost，试用版没有查过别的域名' $deeds.Names
-    $port = @($deeds.Listening -match " 127\.0\.0\.1:$cdp`$")
-    $more = @($deeds.Listening | Where-Object { $_ -notin $port -and $_ -notmatch $loopback })
+    $port = @($deeds.Listening -match "^msedgewebview2\.exe 127\.0\.0\.1:$cdp`$")
+    $more = @($deeds.Listening | Where-Object { $_ -notin $port })
     Test-That ($port -and -not $more) '审计：除了验证用的调试端口，试用版没有开端口，UDP 也没有' $deeds.Listening
     $reached = @((Invoke-RestMethod -NoProxy -Uri "$trap/__seen" -TimeoutSec 5).seen | Where-Object path -ne '/control')
     Say "INFO 外部地址那一头收到的请求（系统代理指着它，别的程序的也在里面；试用版的看上面的审计）：$($reached.Count) 个"
     $reached | Select-Object -First 20 | ForEach-Object { Say "       $($_.method) $($_.path) $($_.agent)" }
-    Test-That (-not ($deeds.Written -match 'xiongbao|熊宝')) '审计：试用版没有在 AppData 里留下自己的文件' ($deeds.Written -match 'xiongbao|熊宝')
+    $named = @($deeds.Written | Where-Object { $_ -replace '^\S+ ' -match 'xiongbao|熊宝' })
+    Test-That (-not $named) '审计：试用版没有在 AppData 里留下自己的文件' $named
+    $shares = @((Get-Others $from) -match '共享')
+    Test-That (-not $shares) '审计：两轮里都没有谁连过共享文件夹' $shares
     Say "INFO 审计：试用版在 AppData 里写过的地方（$($deeds.Written.Count) 个）："
     $deeds.Written | Select-Object -First 60 | ForEach-Object { Say "       $_$(if (-not (Test-Path -LiteralPath ($_ -replace '^\S+ '))) { '（已经不在了）' })" }
 
@@ -511,9 +518,20 @@ try {
     $said = "$(Get-Content -LiteralPath $answer, "$answer.err" -Raw -Encoding utf8)"
     Assert-That ($asked.ExitCode -ne 0 -and $said.Contains('试用版不能添加')) '添加一个指向正式版数据的链接：拒绝' "$($asked.ExitCode) $said"
     # SYNCHRONIZE, READ_CONTROL and FILE_READ_ATTRIBUTES: finding out where it leads, and nothing in it.
-    $more = @((Get-Deeds $asked.Id $from).Objects | Where-Object { $_ -match ' 0x([0-9a-f]+) ' -and ([Convert]::ToInt64($Matches[1], 16) -band -bnot 0x120080) })
+    $more = @((Get-Deeds 'xiongbao-trial-runner.exe' $asked.Id $from).Objects | Where-Object { $_ -match ' 0x([0-9a-f]+) ' -and ([Convert]::ToInt64($Matches[1], 16) -band -bnot 0x120080) })
     Assert-That (-not $more) '审计：查这个链接指向哪里时，没有读里面的内容' $more
     [IO.Directory]::Delete($link)
+
+    # A page's call. The web view then takes ports and finds out this computer's own address, so it is looked
+    # at apart from the rounds above.
+    $from = Get-Date
+    $last = Start-Trial
+    Invoke-Driver call
+    Stop-Trial
+    $deeds = Get-Deeds 'xiongbao-trial.exe' $last.Id $from
+    Test-That (-not ($deeds.Connections -match " $([regex]::Escape($address)):") -and -not $deeds.Objects) '审计：网页用实时通话时也没有连本机的局域网地址，没有碰正式版' ($deeds.Connections + $deeds.Objects)
+    Say 'INFO 审计：网页用实时通话时，网页组件开的端口和问过路的地址（只问走哪块网卡，不发数据）：'
+    @($deeds.Listening) + @($deeds.Connections -notmatch $loopback) | ForEach-Object { Say "       $_" }
 
     # Opened from inside the zip, Explorer unpacks that one file somewhere of its own.
     $alone = Join-Path ([IO.Path]::GetTempPath()) 'trial-alone'
@@ -530,7 +548,9 @@ try {
     $own = @(Get-ChildItem -LiteralPath $env:APPDATA, $env:LOCALAPPDATA, ([IO.Path]::GetTempPath()) -Force | Where-Object Name -match 'xiongbao[.-]trial')
     Test-That (-not $own) '删掉文件夹之后，AppData 和临时文件夹里没有试用版的文件夹' ($own | ForEach-Object FullName)
     $left = @((Export-Account).GetEnumerator() | Where-Object { "$($_.Key)$($_.Value)" -match 'xiongbao-trial|com\.xiongbao\.trial|kvbatonb-gevny|pbz\.kvbatonb\.gevny' } | ForEach-Object Key)
-    Say "INFO 删掉之后，这个账户的注册表里还提到试用版的项（$($left.Count) 个，都是 Windows 自己的使用记录）："
+    $foreign = @($left | Where-Object { $_ -notmatch '\\Software\\(Microsoft|Classes\\Local Settings)\\' })
+    Test-That (-not $foreign) '删掉之后，注册表里除了 Windows 自己的使用记录，没有提到试用版的地方' $foreign
+    Say "INFO Windows 自己的使用记录里还提到试用版的项（$($left.Count) 个）："
     $left | ForEach-Object { Say "       $_" }
     if ($failed) { throw "$($failed.Count) 项没有通过，见上面的 FAIL。" }
     Say 'RESULT: PASS'

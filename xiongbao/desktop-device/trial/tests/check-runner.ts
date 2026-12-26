@@ -190,6 +190,12 @@ test("it pairs, serves files, and refuses everything that could reach outside", 
     ] as const)
       expect(await act(action, payload), action).toMatchObject({ ok: false });
     expect(readFileSync(app, "utf8")).toBe("正式版");
+    for (const payload of [{ root }, { root, path: "软件" }])
+      for (const action of ["files.list", "files.glob"])
+        expect(
+          await act(action, { ...payload, pattern: "**/*" }),
+          action,
+        ).toMatchObject({ ok: false });
 
     // Not the installed app's files, by any path a coworker could give.
     for (const path of [
@@ -201,6 +207,11 @@ test("it pairs, serves files, and refuses everything that could reach outside", 
         const refused = await act("files.read", { ...where, path });
         expect(refused.ok, path).toBe(false);
         expect(JSON.stringify(refused)).not.toContain(server.token);
+        // For this one the runner says "absent" of whatever is outside its own workspace.
+        const bytes = await act("files.read_bytes", { ...where, path });
+        expect(bytes.output ?? { status: "absent" }, path).toEqual({
+          status: "absent",
+        });
       }
     }
 
