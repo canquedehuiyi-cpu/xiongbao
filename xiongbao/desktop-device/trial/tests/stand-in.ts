@@ -9,7 +9,8 @@
  * It writes down every request, so a check can say what reached it and what did not. `POST /__ask` sends
  * the connected runner one frame and answers with the runner's frames for it; `GET /__seen` is the list.
  * `POST /__as/<id>` has another account signed in from then on. Each account's pairing has a token of its
- * own and stays when another account pairs the same computer, as on the real server.
+ * own and stays when another account pairs the same computer, and the runner is told whose computer it
+ * is, as on the real server.
  */
 import type { Server, ServerWebSocket } from "bun";
 
@@ -115,13 +116,16 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
           const body = (await request.json()) as {
             code?: string;
             deviceId?: string;
+            keepsAccountsApart?: boolean;
           };
+          if (body.keepsAccountsApart !== true)
+            return json({ error: "It would mix two accounts' files." }, 409);
           if (body.code !== CODE)
             return json({ error: "The code is wrong." }, 400);
           paired.set(account.id, body.deviceId);
           const [token] =
             Object.entries(TOKENS).find(([, of]) => of === account.id) ?? [];
-          return json({ token });
+          return json({ token, account: account.id });
         }
         case "GET /api/runner/ws": {
           const of = TOKENS[url.searchParams.get("token") ?? ""];
@@ -154,7 +158,8 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
     websocket: {
       open(socket) {
         runner = socket;
-        socket.send(JSON.stringify({ type: "welcome" }));
+        const account = socket.data.of;
+        socket.send(JSON.stringify({ type: "welcome", account }));
       },
       message(socket, text) {
         const frame = JSON.parse(String(text)) as Frame;
