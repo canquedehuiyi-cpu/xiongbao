@@ -123,7 +123,7 @@ function PeoplePage() {
       <DirectoryClaimsSection />
       <InvitationsSection />
       <PageSection
-        description="列在 INITIAL_ADMIN_EMAILS 里的地址无论这里怎么显示都是管理员，所以不能在这里修改。"
+        description="列在 INITIAL_ADMIN_EMAILS 里的地址无论这里怎么显示都是管理员，所以不能在这里修改。地址以前是别人的，不算在内。"
         title="有哪些人"
       >
         {failure ? (

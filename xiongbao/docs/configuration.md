@@ -633,7 +633,10 @@ refused at start-up rather than at somebody's first attempt to sign in.
 
 `INITIAL_ADMIN_EMAILS` is required because nothing else grants the administrator role at first: an
 address it names becomes an administrator at every sign-in and cannot be demoted from the People
-screen, which is what guarantees a way back in. Everybody else's role is decided there instead.
+screen, which is what guarantees a way back in. Everybody else's role is decided there instead. An
+address that passed from one person to another counts only for the first of them (see SCIM
+provisioning): when that person has left, name another address, or run
+`bun scripts/grant-admin.ts <email>` in the server.
 
 SAML and OpenID Connect providers are not configured here. They are registered while the deployment
 runs, under Admin → Identity providers, and routed by email domain.
@@ -859,6 +862,47 @@ A sign-in that uses an address the directory manages without proving to be that 
 `directory_person_inactive`. With Okta or Microsoft set in the environment the first can also read
 `account_not_linked`. Each is on the audit trail as `session.refused`, with what did not match. With
 SCIM on, a registered OIDC provider also has to return an ID token.
+
+**The address somebody had before** opens no new account, whether that person is still here or not.
+Google or GitHub may go on vouching for an old address as theirs, and an account opened with it would
+have nothing to do with the one the company has stopped. The sign-in is refused with
+`address_not_accepted`, which says to ask an admin and not whose the address was, and is on the audit
+trail as `session.refused`.
+
+- The company can give the address to somebody new. The directory creates them, and they get an account of
+  their own with nothing of the other person's. Until it has, their sign-in is refused, the company's own
+  included.
+- A sign-in that is not the company's own (Okta, Microsoft with a single tenant, or a registered provider)
+  is not joined to an account whose address was another person's, and is refused with `account_not_linked`.
+- An address in `INITIAL_ADMIN_EMAILS` makes nobody an administrator but the first person to have it, and
+  only while they have it. Somebody given it later starts as a `user`: make them an administrator on the
+  People page, or with `scripts/grant-admin.ts` when there is nobody left to do it. The way past required
+  single sign-on still goes by the address alone, so take it off the list as well.
+- Somebody who gets their own old address back has everything they had. Only when it was another
+  person's in between is a new Google or GitHub sign-in not joined to their account.
+- To open an address again without the directory, delete its rows as the owner of the database:
+  `DELETE FROM former_addresses WHERE email = 'ana@example.com';`, in lower case. Make sure first that
+  nobody else can still sign in anywhere with that address.
+
+Old addresses are in the table `former_addresses`, kept by a trigger from migration `0020` on. For a
+change made before that, the migration takes what the audit trail shows: an address somebody signed in
+with, or was created, removed or changed under. A change that left nothing there, or that is older than
+`AUDIT_RETENTION_DAYS`, is not known, and that old address still opens an account.
+
+An account opened with an old address before the upgrade goes on working, administrator or not, because it
+may be a newcomer's. After upgrading, look at who has an address that was another person's, as the owner
+of the database, and remove whoever should not be there on the People page:
+
+```sql
+SELECT u.id, u.email, u.created_at, EXISTS (
+    SELECT 1 FROM user_roles r WHERE r.user_id = u.id AND r.role = 'admin') AS admin
+  FROM users u JOIN former_addresses f ON f.email = lower(btrim(u.email)) AND f.user_id <> u.id;
+```
+
+An old address is kept as long as the account it belonged to, also when that account is removed or closed
+by its own person, and goes when the row in `users` is deleted. Count it when somebody asks for their data
+to be erased. Overwriting the address in `users` instead records the overwritten one here: delete that
+row too.
 
 ## One Bot handing work to another
 

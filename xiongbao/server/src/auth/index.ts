@@ -58,6 +58,11 @@ import {
 } from "./directory-sign-in";
 import { DOMAIN_REFUSAL_MESSAGE, emailDomainAllowed } from "./email-domain";
 import { encryptSsoConfig } from "./encrypt-sso-config";
+import {
+  ADDRESS_REFUSAL_CODE,
+  ADDRESS_REFUSAL_MESSAGE,
+  wasSomebodyElses,
+} from "./former-addresses";
 import { createInvitationStore, type InvitationGrant } from "./invitations";
 import {
   applyConfiguredAdmin,
@@ -78,6 +83,16 @@ import { createSignUpGate, type SignUpArrival } from "./sign-up-gate";
 /** Answered when a provider sign-in would join an unverified password account with the same address. */
 export const LINK_REFUSAL_MESSAGE =
   "该邮箱已有一个未验证的密码账号，不能直接用第三方登录接管。请用密码登录，或联系管理员处理。";
+
+/**
+ * Answered when an outside sign-in would join the account of whoever has the address now, and it was
+ * somebody else's before. The code is Better Auth's own for an address that is taken.
+ */
+const FORMER_LINK_REFUSAL = {
+  error: "account_not_linked",
+  errorDescription:
+    "This sign-in isn't connected to the account with this email address. Sign in the way you usually do, or ask an admin.",
+};
 
 /** What a person sees when SSO is required and they tried another way in. */
 /**
@@ -705,6 +720,35 @@ export function createAuth(
       },
       validateUserInfo: async ({ user, source }, context) => {
         /*
+         * Better Auth joins an outside sign-in to whoever has its address now. When that address was
+         * another person's here, Google or GitHub may still know it as theirs, so only the company's
+         * own sign-ins are joined. Asked about the address the provider gave: the account's own can be
+         * another by the time the account row is written.
+         */
+        if (
+          source.action === "link-account" &&
+          source.oauth &&
+          !["okta", ...addressVouchingProviders].includes(
+            source.oauth.providerId,
+          ) &&
+          typeof user.email === "string" &&
+          typeof user.id === "string" &&
+          (await wasSomebodyElses(database, user.email, user.id))
+        ) {
+          await record(auditStore, {
+            eventType: "session.refused",
+            targetType: "person",
+            targetId: user.id,
+            payload: {
+              email: user.email,
+              provider: source.oauth.providerId,
+              reason:
+                "this address was somebody else's here before; the provider was not linked to the account that has it now",
+            },
+          });
+          return FORMER_LINK_REFUSAL;
+        }
+        /*
          * An outside sign-in about to join an account by its address, or to make one. Google and
          * GitHub verify an address, and that is not enough to be somebody the directory manages. One
          * that has an account already is only asked whether the directory has stopped them.
@@ -1013,15 +1057,41 @@ export function createAuth(
                 message: `Your access to ${englishName()} has been removed.`,
               });
             }
-            // Last, with nothing left that could refuse: from here the invitation is used.
+            /*
+             * The deny list has the address a person has now, and this may be one they had before. It
+             * is the company directory that gives an address to somebody new, so it may, and so may an
+             * administrator who sends them an invitation: whoever opened its link was given it. That a
+             * provider verified the address says nothing, the person before may still have it there.
+             * Whether that person is still here makes no difference: a second account of theirs would
+             * outlive the first being stopped.
+             */
             const arriving = context ? arrivingOn.get(context) : undefined;
+            const former =
+              !context?.path?.startsWith("/scim") &&
+              (await wasSomebodyElses(database, user.email));
+            if (former && !arriving?.arrival.invitationCode) {
+              await record(auditStore, {
+                eventType: "session.refused",
+                targetType: "person",
+                payload: {
+                  email: user.email,
+                  reason:
+                    "this address was somebody else's here before; only the company directory or the link of an invitation can give it to somebody new",
+                },
+              });
+              throw new APIError("FORBIDDEN", {
+                code: ADDRESS_REFUSAL_CODE,
+                message: ADDRESS_REFUSAL_MESSAGE,
+              });
+            }
+            // Last, with nothing left that could refuse: from here the invitation is used.
             if (
               context &&
               arriving &&
               !(await invitations.claim(arriving.invitation.id))
             ) {
               arrivingOn.delete(context);
-              if (!signUpGate.admitsUninvited(arriving.arrival)) {
+              if (former || !signUpGate.admitsUninvited(arriving.arrival)) {
                 await recordSignUpRefusal(arriving.arrival);
                 throw new APIError("FORBIDDEN", {
                   code: SIGN_UP_CLOSED_CODE,

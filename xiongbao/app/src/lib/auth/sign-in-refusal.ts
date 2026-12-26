@@ -11,6 +11,8 @@ const REFUSALS: Record<string, string> = {
   account_only: "这里只能用熊宝账号登录。",
   account_not_linked:
     "这个邮箱已经有账号了，但不是用这种方式登录的。请用原来的方式登录。",
+  address_not_accepted:
+    "这个邮箱不能这样开账号。有邀请链接的，打开链接用邮箱注册；没有的请联系管理员。",
   access_denied: "你取消了授权，没有登录。",
 };
 

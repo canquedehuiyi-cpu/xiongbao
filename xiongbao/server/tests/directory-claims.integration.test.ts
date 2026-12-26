@@ -1034,7 +1034,12 @@ describe("an answer is about what the administrator saw", () => {
       .update(users)
       .set({ email: `moved-${who.email}` })
       .where(eq(users.id, userId));
-    const next = await app.signsUp(who.email);
+    // An address somebody had before opens no new account (former-addresses.ts), but may be given to one.
+    const next = await app.signsUp(`next-${who.email}`);
+    await database
+      .update(users)
+      .set({ email: who.email })
+      .where(eq(users.id, next));
     expect(await app.directoryTries(sent(who))).toMatchObject(refused);
     expect(await claimOf(who)).toMatchObject({
       account: { userId: next },

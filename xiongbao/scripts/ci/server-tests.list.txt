@@ -276,6 +276,8 @@ tests/combo-leftovers.integration.test.ts
 tests/combo-phone-leftovers.integration.test.ts
 tests/combo-seams.integration.test.ts
 tests/combo-void.integration.test.ts
+tests/combo-waiting-cut.integration.test.ts
+tests/combo-waiting-void.integration.test.ts
 tests/combo-who-stopped.integration.test.ts
 tests/command-timeout.test.ts
 tests/comments-say-the-reason.test.ts
@@ -491,6 +493,8 @@ tests/feishu-store.integration.test.ts
 tests/file-evidence.test.ts
 tests/file-format-check.test.ts
 tests/form-check-guidance.test.ts
+tests/former-address-invitation.integration.test.ts
+tests/former-address.integration.test.ts
 tests/generated-media-group.integration.test.ts
 tests/generated-media.integration.test.ts
 tests/git-tools-approval-real.test.ts

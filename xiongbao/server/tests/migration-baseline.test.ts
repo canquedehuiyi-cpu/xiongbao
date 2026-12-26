@@ -312,6 +312,99 @@ describe.skipIf(!owner)("against v0.2.16's history", () => {
     }
   });
 
+  /** The events that carry the address the person had at that moment. */
+  const SAYS_THE_ADDRESS = [
+    "session.signed_in",
+    "person.provisioned",
+    "person.deprovisioned",
+    "person.reprovisioned",
+    "person.access_revoked",
+    "person.access_restored",
+    "person.role_changed",
+    "person.admin_by_configuration",
+  ];
+
+  test("0020 finds the addresses people had before it in the audit trail, and guesses none", async () => {
+    const database = await newDatabase("former_addresses");
+    const { client } = database;
+    const kept = () =>
+      client`select email, user_id, had_at::text from public.former_addresses order by email, user_id`;
+    try {
+      await applyRelease(client, MIGRATIONS_FOLDER);
+      await undoAfterBaseline(client);
+      await client.begin(async (tx) => {
+        await tx`select set_config('app.tenant_id', 'platform', true)`;
+        await tx`insert into public.users (id, email, name) values
+          ('moved', 'New@Example.test', 'Moved'), ('stayed', 'stayed@example.test', 'Stayed'),
+          ('often', 'often@example.test', 'Often')`;
+        const trail = (
+          user: string,
+          event: string,
+          email: string | null,
+          at: string,
+        ) =>
+          tx`insert into public.audit_events (tenant_id, event_type, target_type, target_id, payload, created_at)
+            values (${user}, ${event}, 'person', ${user}, ${JSON.stringify(email === null ? {} : { email })}::text::jsonb, ${at})`;
+        await trail(
+          "moved",
+          "person.provisioned",
+          "Old@Example.test",
+          "2026-01-01Z",
+        );
+        await trail(
+          "moved",
+          "session.signed_in",
+          "old@example.test ",
+          "2026-02-01Z",
+        );
+        await trail(
+          "moved",
+          "session.signed_in",
+          "new@example.test",
+          "2026-03-01Z",
+        );
+        await trail("moved", "session.signed_in", null, "2026-03-02Z");
+        // Refused is not in: an address somebody only tried is nobody's here.
+        await trail(
+          "moved",
+          "session.refused",
+          "tried@example.test",
+          "2026-03-03Z",
+        );
+        await trail(
+          "stayed",
+          "session.signed_in",
+          "STAYED@example.test",
+          "2026-03-01Z",
+        );
+        await trail(
+          "gone",
+          "session.signed_in",
+          "gone@example.test",
+          "2026-03-01Z",
+        );
+        for (const event of SAYS_THE_ADDRESS)
+          await trail("often", event, `${event}@example.test`, "2026-01-01Z");
+      });
+      await applyRelease(client, MIGRATIONS_FOLDER);
+      const found = await kept();
+      const of = (user: string) =>
+        found.filter(({ user_id }) => user_id === user);
+      expect(
+        of("moved").map(({ email, had_at }) => [
+          email,
+          new Date(had_at).toISOString(),
+        ]),
+      ).toEqual([["old@example.test", "2026-01-01T00:00:00.000Z"]]);
+      expect(of("often").map(({ email }) => email)).toEqual(
+        SAYS_THE_ADDRESS.map((event) => `${event}@example.test`).sort(),
+      );
+      expect(found).toHaveLength(1 + SAYS_THE_ADDRESS.length);
+    } finally {
+      await finish(database);
+    }
+  });
+
   test("undoing the migrations after the baseline takes their ledger rows too, so a restart runs them again", async () => {
     // Somebody runs the undo and starts v0.2.17 again instead of going back to v0.2.16: with the rows
     // left, the migrator would take the undone migrations as applied and serve without their columns.
