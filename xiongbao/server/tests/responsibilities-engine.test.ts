@@ -411,7 +411,10 @@ test("a goal called off while it waited does not leave its card in progress", as
         tenantId: "person-1",
         runRef: "run-1",
         failed: true,
-        onlyUnsettled: true,
+        // Its person's account was disabled: void, and nothing of it ran, so its count goes back.
+        ...(calledOff === "banned"
+          ? { voided: "not begun" }
+          : { onlyUnsettled: true }),
       },
     ]);
     expect(again.finished).toEqual(["run-1"]);

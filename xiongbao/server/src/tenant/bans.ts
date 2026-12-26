@@ -10,9 +10,10 @@
  * somebody out is read where each of them keeps it (`xiongbao_account_links.disabled`,
  * `scim_users.active`), and a ban lifted while one of them does becomes that side's.
  */
-import { and, eq, inArray, like, or, type SQL, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, like, or, type SQL, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
+  auditEvents,
   revokedAccess,
   scimConnectionBindings,
   scimUsers,
@@ -21,7 +22,7 @@ import {
 } from "../db/schema";
 import { accountEmail } from "../xiongbao-account/identity";
 import { lockedOutByAccount } from "../xiongbao-account/sign-in";
-import { letBackIn } from "./access";
+import { letBackIn, unpairComputers } from "./access";
 import { runAsTenant } from "./context";
 
 /**
@@ -145,7 +146,8 @@ export async function recordBan(
     .values({ email: normalize(email), revokedBy })
     .onConflictDoUpdate({
       target: revokedAccess.email,
-      set: { revokedBy, revokedAt: new Date() },
+      // `revoked_at` stays: they have been out since then, whoever has them out now (`wasRemoval`).
+      set: { revokedBy },
       setWhere: givesWay,
     })
     .returning({ email: revokedAccess.email });
@@ -168,6 +170,64 @@ export async function banPerson(
     .where(eq(users.id, userId))
     .for("share");
   return person ? recordBan(transaction, person.email, revokedBy) : null;
+}
+
+/** What the trail has when somebody was removed for good, and when they were only stopped for a while. */
+const GONE = or(
+  inArray(auditEvents.eventType, [
+    "person.access_revoked",
+    "person.deprovisioned",
+  ]),
+  // The directory deactivated somebody who was suspended already: 0.2.28 wrote down no more than this.
+  and(
+    eq(auditEvents.eventType, "computer.terminated"),
+    sql`starts_with(${auditEvents.payload}->>'by', ${SCIM_REVOKED_BY_PREFIX})`,
+  ),
+);
+const PAUSED = and(
+  eq(auditEvents.eventType, "platform.tenant_suspended"),
+  // Of a 熊宝 account that was disabled, whoever's ban stood then.
+  sql`${auditEvents.payload}->>'reason' is distinct from 'xiongbao_account'`,
+);
+
+/**
+ * Whether a ban was, or may have been, for good, so that no computer paired before it connects again.
+ *
+ * Whoever removes somebody unpairs their computers there and then (`unpairComputers`). 0.2.28 and older did
+ * not, and a deployment can have such a ban from before its upgrade, or from while it was rolled back. The
+ * row does not tell a removal from a suspension, what the trail has since it was written does; where that
+ * does not say, because it is not kept that long, it counts as a removal. Pairing a computer again puts
+ * everything back, and a computer that connects by itself for somebody who had been removed cannot be
+ * taken back.
+ */
+async function wasRemoval(
+  database: Database,
+  userId: string,
+  ban: { email: string; revokedBy: string },
+): Promise<boolean> {
+  const side = banSide(ban.revokedBy);
+  // A deactivation in the directory is always for good, and a disabled 熊宝 account never is.
+  if (side !== "here") return side === "directory";
+  const [told] = await database
+    .select({
+      gone: sql<boolean>`coalesce(bool_or(${GONE}), false)`,
+      paused: sql<boolean>`coalesce(bool_or(${PAUSED}), false)`,
+    })
+    .from(auditEvents)
+    .where(
+      and(
+        eq(auditEvents.targetType, "person"),
+        eq(auditEvents.targetId, userId),
+        gte(
+          auditEvents.createdAt,
+          database
+            .select({ since: revokedAccess.revokedAt })
+            .from(revokedAccess)
+            .where(eq(revokedAccess.email, ban.email)),
+        ),
+      ),
+    );
+  return !told || told.gone || !told.paused;
 }
 
 export type Lifted = {
@@ -236,7 +296,10 @@ export async function liftBan(
       // Locked, so that this waits for a side that is at the same row in a transaction of its own, and
       // a side that finds a row which is not its own keeps the next one waiting until it has committed.
       const [ban] = await database
-        .select({ revokedBy: revokedAccess.revokedBy })
+        .select({
+          email: revokedAccess.email,
+          revokedBy: revokedAccess.revokedBy,
+        })
         .from(revokedAccess)
         .where(theirs)
         .limit(1)
@@ -255,11 +318,14 @@ export async function liftBan(
 
       const asRead = and(theirs, eq(revokedAccess.revokedBy, ban.revokedBy));
       const left = await others();
+      if (left === now) return { lifted: handed !== null, heldBy: left };
+      // Before this ban is gone, or another side's: nothing tells afterwards what it was.
+      if (await wasRemoval(database, userId, ban))
+        await unpairComputers(database, userId);
       if (left) {
-        if (left === now) return { lifted: handed !== null, heldBy: left };
         const passed = await database
           .update(revokedAccess)
-          .set({ revokedBy: REVOKERS[left], revokedAt: new Date() })
+          .set({ revokedBy: REVOKERS[left] })
           .where(asRead)
           .returning({ email: revokedAccess.email });
         // Asked again: that side may have let them back in since, and left alone a row that was not its.

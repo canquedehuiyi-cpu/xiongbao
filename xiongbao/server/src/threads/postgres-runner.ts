@@ -1425,6 +1425,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     // fallback is honest about a caller that ran an anonymous agent rather than inventing one.
     const agentId = request.agent.agentId ?? "unknown";
     const startedAt = Date.now();
+    /** Whose access was gone at any moment since: the turn is void. */
+    const since = workingSince(tenant) ?? startedAt;
     const events: BaseEvent[] = [];
     /*
      * The turn's events go to the database while it runs (期九·二), a batch every `FLUSH_EVERY_EVENTS`
@@ -1601,12 +1603,20 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const end = closed(failed);
       void card
         .then(async () => {
+          // Stopped as its person's account was disabled, it ends like one that answered.
+          const voided = await accessLost(this.database, tenant, since).catch(
+            (error) => {
+              console.error("access check of an ended turn failed", error);
+              return false;
+            },
+          );
           // biome-ignore lint/style/noNonNullAssertion: a board is set before any run is accepted here
           await this.board!.finished({
             tenantId: tenant,
             runRef: cardRef,
-            ...end,
-            deliverableRef,
+            ...(voided
+              ? { failed: true, voided: "begun" as const }
+              : { ...end, deliverableRef }),
             // A card the person's denial ended stays failed (`carryOnRunnerCard`).
             ...(settledStays ? { keepFailed: true } : {}),
             // A question this run left open parks the card it worked for.

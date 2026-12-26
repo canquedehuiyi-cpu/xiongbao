@@ -27,6 +27,7 @@ import { botTasks } from "../db/schema/tasks";
 import { workItems } from "../db/schema/work";
 import { consentGiven } from "../legal/gate";
 import { lockDefaults, recordOptOut } from "../memory/defaults";
+import { accessNotRevoked } from "../tenant/access";
 import {
   afterEdit,
   arrangedNow,
@@ -188,6 +189,8 @@ function violates(error: unknown, constraint: string): boolean {
 const claimable = () =>
   and(
     eq(proactiveSettings.enabled, true),
+    // Out, they miss it: the next one is counted from the day they are back (`tenant/void-waiting.ts`).
+    accessNotRevoked(proactiveSettings.ownerUserId),
     // Due again the moment they agree to the terms, instead of recording a refusal every interval.
     consentGiven(proactiveSettings.ownerUserId),
     sql`not exists (select 1 from ${users} where ${users.id} = ${proactiveSettings.ownerUserId} and ${users.preferences}->>'proactive' = 'off')`,

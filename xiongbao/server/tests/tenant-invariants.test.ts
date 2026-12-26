@@ -155,6 +155,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // member's frame cannot see another member's private employee; only {id, hirer, name} of a
   // device_acp row named by id leaves, and everything done with it runs in the hirer's own frame.
   // Same shape as bot-owner.ts's `ownerTenantsOfBots`; a SECURITY DEFINER lookup is the follow-up.
+  // A queued turn whose hirer was out: told in the group it was asked for in, which everyone there reads.
+  "src/agents/acp/agent.ts": { 'runAsTenant("platform"': 1 },
   "src/agents/acp/external.ts": { "asPlatform(": 1 },
   "src/agents/bot-owner.ts": { "asPlatform(": 2 },
   "src/agents/handoff-runner.ts": { 'runAsTenant("platform"': 1 },
@@ -199,7 +201,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/auth/invitations.ts": { "asPlatform(": 1 },
   "src/auth/role-writer-lifecycle.ts": { 'runAsTenant("platform"': 3 },
   // 等本人同意新协议的那条群聊消息里，断在半路的员工的位置：认不出是谁的，所以一次看全部，只收尾这几行。
-  "src/channels/group.ts": { "asPlatform(": 1 },
+  // A group turn whose owner was out is ended for everyone in the group; the lines name that owner.
+  "src/channels/group.ts": { 'runAsTenant("platform"': 2, "asPlatform(": 1 },
   // Once at start-up, for a deployment with a company directory: who has the entry of somebody it had
   // stopped, which an older version may have let through. Nobody's request reaches it.
   "src/auth/scim.ts": { "asPlatform(": 1 },

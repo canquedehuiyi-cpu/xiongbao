@@ -21,6 +21,8 @@
  * more), and what was already sent off, which may have happened (an approved action that had begun is
  * reported as unknown by its own sweep).
  */
+
+import { HANDLED_BY_PERSON } from "@xiongbao/shared/approval-outcomes";
 import {
   and,
   eq,
@@ -32,6 +34,7 @@ import {
   lt,
   lte,
   ne,
+  notExists,
   notInArray,
   or,
   type SQL,
@@ -51,7 +54,6 @@ import {
   computerWaits,
   deliveryInbox,
   deliveryOutbox,
-  groupBotThreads,
   groupMessagePrivate,
   groupMessages,
   groupTaskRuns,
@@ -73,7 +75,6 @@ import {
   staffingProposals,
   stepIsSettled,
   tasks,
-  usageCounters,
   wechatBindAttempts,
   wechatPrompts,
   workItems,
@@ -85,6 +86,13 @@ import { holdCards } from "../tasks/account-cut";
 import { TASK_RUNS } from "../tasks/state";
 import { flowRunEventWriter } from "../wakerflows/store";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
+import {
+  cardOfTurn,
+  giveBackQuota,
+  sayTurnsVoid,
+  uncount,
+  voidGroupTurn,
+} from "./void-records";
 import { VOIDED_IN_GROUP, VOIDED_REASON } from "./voided";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
@@ -185,13 +193,15 @@ export async function voidWaitingWork(
   await skipMissedOccurrences(tx, userId);
   await voidPipelines(tx, userId);
   await voidMessages(tx, userId);
+  const goals = await unstartedGoals(tx, userId);
+  const stopped = await runsThatWaited(tx, userId);
   const { refs, replies } = await voidQueue(tx, userId);
   // After the queue: a firing writes its run and then asks whether its item is still its own.
   await voidRuns(tx, userId);
   await voidGroupReplies(tx, userId, replies);
-  await giveBackQuota(tx, userId, [...unstarted, ...refs]);
+  await giveBackQuota(tx, userId, [...unstarted, ...goals, ...refs]);
   // Last: the board says of every card what became of the work above.
-  await voidCards(tx, userId);
+  await voidCards(tx, userId, stopped);
   await asThePerson(tx, userId, () => voidWikiJobs(tx, userId));
 }
 
@@ -238,10 +248,13 @@ async function voidDeviceActions(
  *
  * `completed` with an error, rather than `denied`: it was not refused, and the app takes a decided request
  * for one that is being carried on. What the person had answered stays on the row. One that was already
- * begun (`consumed`) may have happened: the sweep that finds it says so (`approvals/resume-sweep.ts`).
+ * begun (`consumed`) may have happened: the sweep that finds it says so (`approvals/resume-sweep.ts`). One
+ * the person did themselves was done, and says that.
  */
 async function voidDecisions(tx: Transaction, userId: string): Promise<void> {
-  const reason = { content: VOIDED_REASON, error: VOIDED_REASON };
+  const reason = sql`case when ${approvalRequests.decision} = 'handled'
+    then ${{ content: HANDLED_BY_PERSON }}::jsonb
+    else ${{ content: VOIDED_REASON, error: VOIDED_REASON }}::jsonb end`;
   const unresumed = exists(
     tx
       .select({ one: sql`1` })
@@ -271,7 +284,7 @@ async function voidDecisions(tx: Transaction, userId: string): Promise<void> {
     .update(approvalRequests)
     .set({
       status: "completed",
-      result: sql`coalesce(${approvalRequests.result}, ${reason}::jsonb)`,
+      result: sql`coalesce(${approvalRequests.result}, ${reason})`,
       decidedAt: sql`coalesce(${approvalRequests.decidedAt}, now())`,
       completedAt: now,
     })
@@ -282,8 +295,14 @@ async function voidDecisions(tx: Transaction, userId: string): Promise<void> {
           eq(approvalRequests.status, "pending"),
           and(
             eq(approvalRequests.status, "approved"),
-            isNull(approvalRequests.result),
-            or(sql`${approvalRequests.runId} not like 'acp:%'`, turnOpen),
+            or(
+              and(
+                isNull(approvalRequests.result),
+                or(sql`${approvalRequests.runId} not like 'acp:%'`, turnOpen),
+              ),
+              // Done by the person, or refused at the last check: only the employee was to go on from it.
+              unresumed,
+            ),
           ),
           and(eq(approvalRequests.status, "denied"), unresumed),
         ),
@@ -363,8 +382,6 @@ const turnNotOver = notInArray(acpTurns.status, [
 /**
  * External employees' turns: queued for a computer, or on one and not reported over. Answers which cards
  * belong to turns no computer had been sent.
- *
- * One asked for in a group had been promised there, maybe to a colleague who can see nothing else of it.
  */
 async function voidTurns(tx: Transaction, userId: string): Promise<string[]> {
   const mine = eq(acpTurns.tenantId, userId);
@@ -384,47 +401,90 @@ async function voidTurns(tx: Transaction, userId: string): Promise<string[]> {
     .set({ status: "interrupted", updatedAt: now })
     .where(and(mine, turnNotOver))
     .returning({ turnId: acpTurns.turnId, threadId: acpTurns.threadId });
-  const ended = [...queued, ...stopped];
-  const groups = ended.length
-    ? await tx
-        .select()
-        .from(groupBotThreads)
-        .where(
-          inArray(
-            groupBotThreads.threadId,
-            ended.map(({ threadId }) => threadId),
-          ),
-        )
-    : [];
-  for (const { turnId, threadId } of ended) {
-    const group = groups.find((one) => one.threadId === threadId);
-    if (group) await sayInGroup(tx, { id: `${turnId}:voided`, ...group });
-  }
-  return queued.map(({ turnId, runRef }) => runRef ?? `acp-${turnId}`);
+  await sayTurnsVoid(tx, [...queued, ...stopped]);
+  return queued.map(({ turnId, runRef }) => cardOfTurn(turnId, runRef));
 }
 
 /**
- * One line in a group, from an employee whose answer is not coming, to whoever asked. Filed as the group's
- * other lines are (`stampFor`, channels/group.ts).
+ * Runs of goals nobody had started: waiting for their turn, their conversation or their employee's
+ * computer, with the card of the first try open. One that is under way says itself whether it had begun.
+ * One that waits after a try that failed had, and so had one that goes on from what it stopped for
+ * (`responsibilities/engine.ts`).
  */
-const sayInGroup = (
+async function unstartedGoals(
   tx: Transaction,
-  line: {
-    id: string;
-    channelId: string;
-    ownerUserId: string;
-    agentId: string;
-    threadId?: string;
-  },
-) =>
-  tx.execute(sql`
-    insert into ${groupMessages} (id, tenant_id, channel_id, owner_user_id, agent_id, thread_id, text, status)
-    select ${line.id}, case when ${channels.tenantId} = ${TEAM_TENANT} then ${TEAM_TENANT} else ${line.ownerUserId} end,
-      ${channels.id}, ${line.ownerUserId}, ${line.agentId}, ${line.threadId ?? null}, ${VOIDED_IN_GROUP}, 'failed'
-    from ${channels}
-    where ${channels.id} = ${line.channelId}
-    on conflict do nothing
-  `);
+  userId: string,
+): Promise<string[]> {
+  const rows = await tx
+    .select({ id: responsibilityRuns.id })
+    .from(responsibilityRuns)
+    .where(
+      and(
+        eq(responsibilityRuns.tenantId, userId),
+        eq(responsibilityRuns.status, "queued"),
+        isNull(responsibilityRuns.continuation),
+        notExists(
+          tx
+            .select({ one: sql`1` })
+            .from(workItems)
+            .where(
+              and(
+                eq(workItems.kind, "responsibility.run"),
+                sql`${workItems.key} = ${responsibilityRuns.id}`,
+                sql`${workItems.payload} ? 'failedRetries'`,
+              ),
+            ),
+        ),
+      ),
+    );
+  return rows.map(({ id }) => id);
+}
+
+/**
+ * Runs that stopped to wait for something, or were to go on from it. Whoever ran them closed their card
+ * then, as one to look at where it was not for the person to decide.
+ */
+async function runsThatWaited(
+  tx: Transaction,
+  userId: string,
+): Promise<string[]> {
+  const rows = [
+    ...(await tx
+      .select({ id: responsibilityRuns.id })
+      .from(responsibilityRuns)
+      .where(
+        and(
+          eq(responsibilityRuns.tenantId, userId),
+          or(
+            eq(responsibilityRuns.status, "waiting"),
+            and(
+              eq(responsibilityRuns.status, "queued"),
+              isNotNull(responsibilityRuns.continuation),
+            ),
+          ),
+        ),
+      )),
+    ...(await tx
+      .select({ id: routineRuns.id })
+      .from(routineRuns)
+      .where(
+        and(
+          eq(routineRuns.tenantId, userId),
+          eq(routineRuns.status, "waiting"),
+        ),
+      )),
+    ...(await tx
+      .select({ id: automationFirings.id })
+      .from(automationFirings)
+      .where(
+        and(
+          eq(automationFirings.tenantId, userId),
+          eq(automationFirings.status, "waiting"),
+        ),
+      )),
+  ];
+  return rows.map(({ id }) => id);
+}
 
 /** Runs of goals, routines, automations, heartbeats and check-ins that are queued, under way or waiting. */
 async function voidRuns(tx: Transaction, userId: string): Promise<void> {
@@ -768,6 +828,7 @@ async function voidQueue(
       kind: workItems.kind,
       key: workItems.key,
       attempts: workItems.attempts,
+      createdAt: workItems.createdAt,
       payload: workItems.payload,
     });
 
@@ -858,23 +919,32 @@ type VoidedItem = {
   kind: string;
   key: string;
   attempts: number;
+  createdAt: Date;
   payload: Record<string, unknown>;
 };
 
-/** A firing nobody had taken has no line in its history yet: one that says it was not done. */
+/**
+ * A firing that has no line in its history yet gets one that says it was not done. One that was taken may
+ * have its line: a routine's is a run opened since it was queued, which cannot appear while this has the
+ * queue row (`insertRun`, routines/store.ts), and an automation's has the same identity as this one.
+ */
 async function recordUnfired(
   tx: Transaction,
   userId: string,
   items: readonly VoidedItem[],
 ): Promise<void> {
-  for (const { kind, key, attempts, payload } of items) {
-    if (attempts > 0) continue;
+  for (const { kind, key, attempts, createdAt, payload } of items) {
     if (kind === "routine.fire") {
       await tx.execute(sql`
         insert into ${routineRuns} (id, tenant_id, routine_id, finished_at, status, error)
         select ${`routine_run_${crypto.randomUUID()}`}, ${userId}, ${routines.id}, now(), 'skipped', ${VOIDED_REASON}
         from ${routines}
         where ${routines.id} = ${String(payload.routineId)} and ${routines.ownerUserId} = ${userId}
+          and (${attempts} = 0 or not exists (
+            select 1 from ${routineRuns}
+            where ${routineRuns.routineId} = ${routines.id} and ${routineRuns.source} = 'schedule'
+              and ${routineRuns.startedAt} >= ${createdAt.toISOString()}::timestamptz
+          ))
       `);
     } else if (kind === "automation.fire") {
       const trigger = and(
@@ -889,13 +959,15 @@ async function recordUnfired(
         typeof payload.externalId === "string"
           ? payload.externalId
           : (scheduled ?? `item:${key}`);
-      await tx.execute(sql`
+      const made = (await tx.execute(sql`
         insert into ${automationFirings} (tenant_id, automation_id, trigger_id, external_id, fingerprint, target, status, error)
         select ${userId}, ${automations.id}, ${automationTriggers.id}, ${externalId}, ${key}, ${automations.target}, 'skipped', ${VOIDED_REASON}
         from ${automationTriggers} join ${automations} on ${automations.id} = ${automationTriggers.automationId}
         where ${trigger}
         on conflict do nothing
-      `);
+        returning id
+      `)) as unknown as unknown[];
+      if (made.length === 0) continue;
       // A one-off was used up when its firing was queued: it says why nothing came of it.
       await tx
         .update(automationTriggers)
@@ -948,82 +1020,24 @@ async function voidGroupReplies(
     await tx
       .delete(groupMessagePrivate)
       .where(inArray(groupMessagePrivate.messageId, ids));
-  for (const { messageId, channelId, agentIds } of replies)
-    for (const agentId of agentIds)
-      await sayInGroup(tx, {
-        id: `${messageId}:${agentId}`,
-        channelId,
-        ownerUserId: userId,
-        agentId,
-      });
+  for (const reply of replies)
+    await voidGroupTurn(tx, { ...reply, ownerUserId: userId });
 }
 
 /**
- * Work nobody had started is not counted against the month: asked for again it is counted then, and once.
- * What had started stays counted, as anything that is stopped half way does. So does a card that is
- * followed: it stays open, and going on with it counts nothing more.
- */
-async function giveBackQuota(
-  tx: Transaction,
-  userId: string,
-  refs: readonly string[],
-): Promise<void> {
-  if (refs.length === 0) return;
-  const cards = await tx
-    .select({
-      id: tasks.id,
-      units: tasks.quotaUnits,
-      createdAt: tasks.createdAt,
-    })
-    .from(tasks)
-    .where(
-      and(
-        eq(tasks.tenantId, userId),
-        inArray(tasks.runRef, [...refs]),
-        gt(tasks.quotaUnits, 0),
-        eq(tasks.tracked, false),
-        inArray(tasks.status, ["running", "needs_action"]),
-      ),
-    )
-    .for("update");
-  for (const { id, units, createdAt } of cards) {
-    await tx.update(tasks).set({ quotaUnits: 0 }).where(eq(tasks.id, id));
-    await uncount(tx, userId, createdAt, units);
-  }
-}
-
-/** Take `units` back off the month they were counted in. */
-const uncount = (
-  tx: Transaction,
-  userId: string,
-  countedAt: Date,
-  units: number,
-) =>
-  tx
-    .update(usageCounters)
-    .set({
-      value: sql`greatest(${usageCounters.value} - ${units}, 0)`,
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(usageCounters.tenantId, userId),
-        eq(usageCounters.metric, "tasks"),
-        eq(usageCounters.period, countedAt.toISOString().slice(0, 7)),
-      ),
-    );
-
-/**
- * The board. A card nobody follows ends with its run. One that is followed is only the person's to end:
+ * The board. A card nobody follows ends with its run, and `waited` names the runs whose card reads as one
+ * to look at although nothing came of them. One that is followed is only the person's to end:
  * it stays with its employee, who is not set to work on it again until the person says so
  * (`tasks/account-cut.ts`). A card posted for whoever is free is taken off offer, to be withdrawn or
  * posted again.
  */
-async function voidCards(tx: Transaction, userId: string): Promise<void> {
-  const open = and(
-    eq(tasks.tenantId, userId),
-    inArray(tasks.status, ["running", "needs_action"]),
-  );
+async function voidCards(
+  tx: Transaction,
+  userId: string,
+  waited: readonly string[],
+): Promise<void> {
+  const mine = eq(tasks.tenantId, userId);
+  const open = and(mine, inArray(tasks.status, ["running", "needs_action"]));
   await tx
     .update(tasks)
     .set({
@@ -1032,7 +1046,19 @@ async function voidCards(tx: Transaction, userId: string): Promise<void> {
       pendingApprovalId: null,
       updatedAt: now,
     })
-    .where(and(open, eq(tasks.tracked, false)));
+    .where(
+      and(
+        or(
+          open,
+          and(
+            mine,
+            eq(tasks.status, "awaiting_review"),
+            inArray(tasks.runRef, [...waited]),
+          ),
+        ),
+        eq(tasks.tracked, false),
+      ),
+    );
   // What it was waiting for is gone; then held where it is.
   await tx
     .update(tasks)

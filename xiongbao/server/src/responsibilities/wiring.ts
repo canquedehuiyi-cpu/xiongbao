@@ -214,6 +214,9 @@ export function createServerResponsibilityEngine(deps: {
           agentId: context.agentId,
           threadId: context.threadId,
           runId: context.turnRunId,
+          // The engine's card is this run's record: the runner files and counts none of its own.
+          runRef: context.runId,
+          cardOwnedByCaller: context.cardOwnedByCaller,
           initiator,
           signal: context.signal,
           /*

@@ -8,6 +8,8 @@ import { approvalRequests, groupTaskRuns, tasks } from "../db/schema";
 import { taskArchives } from "../db/schema/task-archives";
 import type { QuotaService } from "../quota/limits";
 import { runAsTenant } from "../tenant/context";
+import { giveBackQuota } from "../tenant/void-records";
+import { VOIDED_REASON } from "../tenant/voided";
 import { editedFiles } from "./diff-summary";
 import { staleUnattendedCards } from "./reclaim";
 
@@ -126,6 +128,11 @@ export type TaskProjector = {
     onlyUnsettled?: boolean;
     /** A close after a person's decision: a card their denial ended stays failed. */
     keepFailed?: boolean;
+    /**
+     * Not failed but void: its person's account was disabled while it waited or ran, and the card says
+     * so (`VOIDED_REASON`). One nobody had begun is given back to the month's count.
+     */
+    voided?: "begun" | "not begun";
     /**
      * The run whose end this is, when the card is keyed by something else (`runRef`): a question it
      * left open parks the card too (`withQuestionParking`).
@@ -643,6 +650,7 @@ export function createTaskProjector(
             status: input.failed
               ? "failed"
               : sql`case when ${waiting} is not null then 'needs_action'::task_status else ${input.stopped ? "failed" : "awaiting_review"}::task_status end`,
+            ...(input.voided ? { lastError: VOIDED_REASON } : {}),
             deliverableRef: input.stopped
               ? null
               : (input.deliverableRef ?? null),
@@ -665,6 +673,11 @@ export function createTaskProjector(
                   ]
                 : []),
             ),
+          );
+        // After the close, which leaves the count of a card that was already over as it is.
+        if (input.voided === "not begun")
+          await database.transaction((tx) =>
+            giveBackQuota(tx, input.tenantId, [input.runRef]),
           );
         announce(input.tenantId);
       });

@@ -38,6 +38,7 @@ import { createDatabase } from "../src/db/client";
 import {
   agents,
   approvalRequests,
+  auditEvents,
   channels,
   groupTaskRuns,
   heartbeatRuns,
@@ -208,6 +209,22 @@ const pairedAgain = () =>
       .where(eq(registeredDevices.tenantId, tenant)),
   );
 
+/** What the platform console and the People screen write down beside what they do. */
+const told = (eventType: string, payload: Record<string, unknown> = {}) =>
+  runAsTenant("platform", () =>
+    database.insert(auditEvents).values({
+      eventType,
+      targetType: "person",
+      targetId: tenant,
+      payload,
+    }),
+  );
+
+const suspend = async () => {
+  await suspendTenant(database, tenant, { id: `operator-${suite}` });
+  await told("platform.tenant_suspended");
+};
+
 /*
  * Which of the two it was decides what the return brings back. A suspension is a pause: the computer
  * reconnects by itself. A removal is for good: whoever is let back in pairs the computer again, and
@@ -228,9 +245,10 @@ test("a suspended person's computer comes back with them, a removed person's has
   const listed = async () => (await devices.list(tenant)).map((row) => row.id);
   const before = await listed();
 
-  await suspendTenant(database, tenant, operator);
+  await suspend();
   expect(await devices.deviceForToken(token)).toBeNull();
   await restoreTenant(database, tenant);
+  await told("platform.tenant_restored");
   expect((await devices.deviceForToken(token))?.deviceId).toBe(`dev-${suite}`);
 
   await runAsTenant("platform", () => people.revoke(tenant, operator.id));
@@ -251,6 +269,108 @@ test("a suspended person's computer comes back with them, a removed person's has
   expect((await devices.deviceForToken(paired?.token ?? ""))?.deviceId).toBe(
     `dev-${suite}`,
   );
+  await pairedAgain();
+});
+
+/*
+ * 0.2.28 left the computers of somebody it removed paired, and its ban says who took their access away and
+ * not whether for good. Whoever is let back in by this version is asked about the same: what the trail has
+ * since they were last in, and where that does not say, as removed.
+ */
+const SUSPENDED = ["platform.tenant_suspended"] as const;
+const REMOVED = ["person.access_revoked"] as const;
+type Told = readonly [event: string, payload?: Record<string, unknown>];
+const upgrades: [string, string, Told[], Told[], boolean][] = [
+  ["removed them", "admin", [], [REMOVED], false],
+  ["took their access away, and the trail is gone", "admin", [], [], false],
+  [
+    "suspended them and removed them after",
+    "admin",
+    [],
+    [SUSPENDED, REMOVED],
+    false,
+  ],
+  [
+    "removed them and suspended them after",
+    "admin",
+    [],
+    [REMOVED, SUSPENDED],
+    false,
+  ],
+  ["had the directory deactivate them", "scim:directory", [], [], false],
+  [
+    "suspended them, and the directory deactivated them after",
+    "admin",
+    [],
+    [SUSPENDED, ["computer.terminated", { by: "scim:directory" }]],
+    false,
+  ],
+  [
+    "took their access away, the trail is gone, and their 熊宝 account was disabled after",
+    "admin",
+    [],
+    [["platform.tenant_suspended", { reason: "xiongbao_account" }]],
+    false,
+  ],
+  ["suspended them", "admin", [], [SUSPENDED], true],
+  [
+    "suspended them and stopped their computers",
+    "admin",
+    [],
+    [SUSPENDED, ["computer.terminated", { by: "admin@acme.test" }]],
+    true,
+  ],
+  [
+    "suspended them, long after a removal that is over",
+    "admin",
+    [REMOVED, ["person.access_restored"]],
+    [SUSPENDED],
+    true,
+  ],
+  [
+    // The directory took it back at once: what it did was still being carried out, and written down last.
+    "suspended them, after a deactivation written down when it was over",
+    "admin",
+    [["person.reprovisioned"], ["person.deprovisioned"]],
+    [SUSPENDED],
+    true,
+  ],
+];
+for (const [how, by, earlier, since, paired] of upgrades)
+  test(`0.2.28 ${how}: let back in here, their computer ${paired ? "comes back" : "has to be paired again"}`, async () => {
+    await seed();
+    for (const event of earlier) await told(...event);
+    await runAsTenant("platform", () =>
+      database
+        .insert(revokedAccess)
+        .values({ email: email.toLowerCase(), revokedBy: by }),
+    );
+    for (const event of since) await told(...event);
+    expect(await devices.deviceForToken(token)).toBeNull();
+    const back = await runAsTenant("platform", () =>
+      restoreAccess(database, tenant, by === "admin" ? "here" : "directory"),
+    );
+    expect(back).toEqual({ lifted: true, heldBy: null });
+    await told("person.access_restored");
+    expect((await devices.deviceForToken(token)) !== null).toBe(paired);
+    // Still listed, for the pairing that brings it back.
+    expect(await devices.list(tenant)).toHaveLength(1);
+    if (!paired) await pairedAgain();
+  });
+
+test("0.2.28 had the directory deactivate them, and this version suspended them: the computer stays unpaired", async () => {
+  await seed();
+  await runAsTenant("platform", () =>
+    database
+      .insert(revokedAccess)
+      .values({ email: email.toLowerCase(), revokedBy: "scim:directory" }),
+  );
+  await told("person.deprovisioned");
+  // Written over the directory's, which is then back before the administrator is.
+  await suspend();
+  await restoreTenant(database, tenant);
+  expect(await isAccessRevoked(database, tenant)).toBe(false);
+  expect(await devices.deviceForToken(token)).toBeNull();
   await pairedAgain();
 });
 
@@ -294,7 +414,7 @@ test("a pairing code from before a suspension pairs nothing during it nor after 
     });
   const { code } = await devices.mintPairCode(tenant, tenant);
   const tried = await devices.mintPairCode(tenant, tenant);
-  await suspendTenant(database, tenant, { id: "op", email: "op@acme.test" });
+  await suspend();
   // Typed while the account is off: a computer let in then would come alive with the restore.
   expect(await pair(tried.code)).toBeNull();
   await restoreTenant(database, tenant);
@@ -324,7 +444,7 @@ test("a 熊宝 account disabled and enabled again is a suspension: the computer 
   // An administrator who suspends them meanwhile keeps them out: the account coming back opens nothing.
   const kept = await devices.mintPairCode(tenant, tenant);
   await suspendTenant(database, tenant, account);
-  await suspendTenant(database, tenant, { id: "op", email: "op@acme.test" });
+  await suspend();
   await restoreTenant(database, tenant, ACCOUNT_REVOKER);
   expect(await isAccessRevoked(database, tenant)).toBe(true);
   expect(await devices.deviceForToken(token)).toBeNull();
@@ -358,7 +478,7 @@ test("a chat account's linking code from before a suspension links nothing after
   const consume = (id: string) =>
     runAsTenant(tenant, () => deliveries.consumeChallenge(id, tenant));
   const before = await code();
-  await suspendTenant(database, tenant, { id: "op", email: "op@acme.test" });
+  await suspend();
   await restoreTenant(database, tenant);
   expect(await consume(before)).toBe(false);
   expect(await consume(await code())).toBe(true);
@@ -381,7 +501,7 @@ test("a phone signed in before a suspension is sent nothing until its notificati
     (await runAsTenant(tenant, () => deliveries.devices(tenant))).length;
   await register();
   expect(await phones()).toBe(1);
-  await suspendTenant(database, tenant, { id: "op", email: "op@acme.test" });
+  await suspend();
   await restoreTenant(database, tenant);
   expect(await phones()).toBe(0);
   await register();

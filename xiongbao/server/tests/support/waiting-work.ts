@@ -174,6 +174,28 @@ export async function seedWaitingWork(
     decidedAt: past,
   });
   await item("approval.resume", id("refused"));
+  // 本人自己做了的、最后复核没放行的：结果已经有了，只差员工接着说。
+  await approval("handled", {
+    status: "approved",
+    decision: "handled",
+    decidedAt: past,
+    result: { content: "本人自己做了" },
+  });
+  await item("approval.resume", id("handled"));
+  // 刚说自己做了，结果还没写上。
+  await approval("handled-just-now", {
+    status: "approved",
+    decision: "handled",
+    decidedAt: past,
+  });
+  await item("approval.resume", id("handled-just-now"));
+  await approval("not-let-through", {
+    status: "approved",
+    decision: "allow_once",
+    decidedAt: past,
+    result: { content: "没有放行", error: "没有放行" },
+  });
+  await item("approval.resume", id("not-let-through"));
   // 已经动手做了的：做没做成不知道，不归作废。
   await approval("begun", {
     status: "consumed",
@@ -425,7 +447,12 @@ export async function seedWaitingWork(
     routineId: id("routine"),
     scheduledFor: past.toISOString(),
   });
-  await row(routineRuns, { id: id("routine-run"), routineId: id("routine") });
+  // The occurrence before that one, still going.
+  await row(routineRuns, {
+    id: id("routine-run"),
+    routineId: id("routine"),
+    startedAt: past,
+  });
   const automationId = await row(automations, {
     name: "盯着上新",
     target: { kind: "waker", agentId, instruction: "看一眼" },

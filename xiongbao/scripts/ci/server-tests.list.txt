@@ -280,6 +280,7 @@ tests/combo-sign-in-consent.integration.test.ts
 tests/combo-void.integration.test.ts
 tests/combo-waiting-cut.integration.test.ts
 tests/combo-waiting-void.integration.test.ts
+tests/combo-waits.integration.test.ts
 tests/combo-who-stopped.integration.test.ts
 tests/command-timeout.test.ts
 tests/comments-say-the-reason.test.ts
@@ -509,6 +510,7 @@ tests/goal-conversation.integration.test.ts
 tests/goal-event-fold.test.ts
 tests/goal-run-busy-conversation.integration.test.ts
 tests/goal-run-cost.integration.test.ts
+tests/goal-run-one-card.integration.test.ts
 tests/goal-run-recurring.integration.test.ts
 tests/goal-run-restart.test.ts
 tests/goal-run-retry.test.ts
@@ -1043,7 +1045,9 @@ tests/voice-session-routes.test.ts
 tests/voice-session-store.integration.test.ts
 tests/voice-sessions.test.ts
 tests/voice-summary-model.test.ts
+tests/void-unattended.integration.test.ts
 tests/void-waiting.integration.test.ts
+tests/void-while-out.integration.test.ts
 tests/wake-up-settle.integration.test.ts
 tests/waker-group-channel-link-migration.integration.test.ts
 tests/waker-group-channel-link.integration.test.ts

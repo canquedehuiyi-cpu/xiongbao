@@ -100,6 +100,16 @@ export function createAccountService(deps: {
 }) {
   const { database, client } = deps;
   const now = () => deps.now?.() ?? new Date();
+  let last = 0;
+  /**
+   * 「什么时候问的、什么时候记下的」用的钟：每次都比上次晚，同一毫秒里的两次也排得出先后。两个进程的还可能
+   * 落在同一毫秒，那时以停用为准（见 {@link settle}），下次核对再放。机器的钟被往回拨了就跟着它走。
+   */
+  const tick = () => {
+    const at = now().getTime();
+    last = at <= last && last - at < 1_000 ? last + 1 : at;
+    return new Date(last);
+  };
 
   const linkOf = (accountId: string) =>
     asPlatform(async () => {
@@ -166,7 +176,7 @@ export function createAccountService(deps: {
     if (bound) return closeBound(userId);
     await halt(userId);
     await audit("platform.tenant_suspended", userId);
-    await mark(userId, { disabled: true, checkedAt: now() });
+    await mark(userId, { disabled: true, checkedAt: tick() });
     // 停到一半时，迟到的「正常」可能又把人放开了（见 settle 末尾）：记下已停以后再补停一次。
     if (!(await isAccessRevoked(database, userId))) await halt(userId);
   }
@@ -181,7 +191,7 @@ export function createAccountService(deps: {
       database.transaction(async (transaction) => {
         const open = await transaction
           .update(xiongbaoAccountLinks)
-          .set({ disabled: true, checkedAt: now() })
+          .set({ disabled: true, checkedAt: tick() })
           .where(
             and(
               eq(xiongbaoAccountLinks.userId, userId),
@@ -391,7 +401,7 @@ export function createAccountService(deps: {
           known.disabled &&
           (await mark(
             known.userId,
-            { checkedAt: now() },
+            { checkedAt: tick() },
             eq(xiongbaoAccountLinks.disabled, true),
           ));
         // 人却没停着的也补停一次：以前的版本里，管理员点「恢复」会把这一方停的也放开。绑在原有账户上的从不停人。
@@ -403,7 +413,7 @@ export function createAccountService(deps: {
       }
       throw new AccountRefusedError("disabled");
     }
-    if (known?.disabled && known.checkedAt > asked)
+    if (known?.disabled && known.checkedAt >= asked)
       throw new AccountRefusedError("disabled");
     const link = known ?? (await linkFor(account));
     const { userId, bound } = link;
@@ -415,10 +425,10 @@ export function createAccountService(deps: {
     const normal = (on: Pick<Database, "update">) =>
       mark(
         userId,
-        { disabled: false, userName: account.userName, checkedAt: now() },
+        { disabled: false, userName: account.userName, checkedAt: tick() },
         or(
           eq(xiongbaoAccountLinks.disabled, false),
-          lte(xiongbaoAccountLinks.checkedAt, asked),
+          lt(xiongbaoAccountLinks.checkedAt, asked),
         ),
         on,
       );
@@ -458,7 +468,7 @@ export function createAccountService(deps: {
 
   /** 重查一个已经有对应用户的账号。账号没了按停用处理。 */
   async function recheck(accountId: string): Promise<Link> {
-    const asked = now();
+    const asked = tick();
     let account: AccountUser;
     try {
       account = await client.user(accountId);
@@ -477,7 +487,7 @@ export function createAccountService(deps: {
   return {
     /** 用一次性票据换本站用户 id。 */
     async enter(ticket: string): Promise<string> {
-      const asked = now();
+      const asked = tick();
       const link = await settle(await client.exchange(ticket), asked);
       await assertAllowed(link);
       return link.userId;

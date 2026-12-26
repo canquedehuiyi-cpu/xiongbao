@@ -29,12 +29,13 @@
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
-import { botPauseReason } from "../agents/lifecycle";
+import { voidedAt, whyNotRun } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { ChannelStore } from "../channels/routes";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant, runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import {
   conversationBusy,
   type HoldConversation,
@@ -321,26 +322,25 @@ export function createRoutineRunner(options: {
      * the routines page can show it as broken, and the person can point it somewhere else.
      */
     const channel = await channelStore.get(owner, channelId);
+
+    /*
+     * Spec J5: an administrator's ban freezes this workspace's work, and a clock is the one thing that
+     * would otherwise ignore it. Like the ceiling and a paused Bot, the firing is `skipped` rather than
+     * `failed` — the routine is fine and the integration is not broken; the person is barred. This firing
+     * is not made up once they are back; the routine goes on with its next.
+     *
+     * Asked before a missing channel is: a shared group is out of the sight of somebody who is out, and
+     * would read as gone.
+     */
+    if (await accessRevokedOf?.(ownerUserId)) {
+      await routineStore.finishRun(routineRunId, "skipped", VOIDED_REASON);
+      return;
+    }
     if (!channel) {
       await routineStore.finishRun(
         routineRunId,
         "skipped",
         "the channel is gone",
-      );
-      return;
-    }
-
-    /*
-     * Spec J5, asked first: an administrator's ban freezes this workspace's work, and a clock is the
-     * one thing that would otherwise ignore it. Like the ceiling and a paused Bot, the firing is
-     * `skipped` rather than `failed` — the routine is fine and the integration is not broken; the
-     * person is barred. This firing is not made up once they are back; the routine goes on with its next.
-     */
-    if (await accessRevokedOf?.(ownerUserId)) {
-      await routineStore.finishRun(
-        routineRunId,
-        "skipped",
-        "access to this workspace has been revoked",
       );
       return;
     }
@@ -352,9 +352,9 @@ export function createRoutineRunner(options: {
     }
 
     // A paused Bot's firing is skipped, not failed, so a long pause never trips the fatigue rule.
-    const paused = await botPauseReason(ownerUserId, agentId);
-    if (paused) {
-      await routineStore.finishRun(routineRunId, "skipped", paused);
+    const refused = await whyNotRun(ownerUserId, agentId);
+    if (refused) {
+      await routineStore.finishRun(routineRunId, "skipped", refused);
       return;
     }
     /*
@@ -553,6 +553,29 @@ export function createRoutineRunner(options: {
           await say(error.message);
           return;
         }
+        // Stopped because its owner's account was disabled: void, and nothing for the fatigue rule.
+        if (await accessRevokedOf?.(ownerUserId).catch(() => false)) {
+          await routineStore.finishRun(routineRunId, "skipped", VOIDED_REASON);
+          if (carded && board)
+            await board
+              .finished({
+                tenantId: context.tenantId,
+                runRef: routineRunId,
+                failed: true,
+                voided: voidedAt(error),
+              })
+              .catch((boardError) =>
+                console.error(
+                  JSON.stringify({
+                    type: "routine-board-close-failed",
+                    routineId,
+                    routineRunId,
+                    reason: reasonOf(boardError),
+                  }),
+                ),
+              );
+          return;
+        }
         // The person wrote in the conversation as this was about to start: theirs goes first.
         if (conversationBusy(error)) return inUse();
         const reason = reasonOf(error);
@@ -644,6 +667,9 @@ export function createRoutineRunner(options: {
             runRef: routineRunId,
             // What the firing drew or handed over, for the person who opens 查收结果 (spec A9).
             deliverableRef: deliverableRefOf(produced),
+            // Its owner's account was disabled and is back since it answered: the card says void, and so
+            // does the run.
+            onlyUnsettled: true,
           })
           .catch((boardError) =>
             console.error(

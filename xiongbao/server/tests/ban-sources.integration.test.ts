@@ -45,7 +45,7 @@ import {
   isAccessRevoked,
   letBackIn,
 } from "../src/tenant/access";
-import { recordBan } from "../src/tenant/bans";
+import { banPerson, recordBan } from "../src/tenant/bans";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { VOIDED_REASON } from "../src/tenant/voided";
 import {
@@ -462,6 +462,26 @@ for (const first of ["管理员", "熊宝"] as const)
     expect(await connects()).toBe(true);
   });
 
+test("0.2.28 里移除的人，熊宝也停着：管理员恢复时电脑就解绑，熊宝启用、人回来以后也连不上", async () => {
+  const { accountId, id, connects } = await bearPerson();
+  // 那一版移除时不解绑电脑，只写下停用和审计。
+  await asPlatform(() => banPerson(database, id, adminId));
+  await runAsTenant(id, () =>
+    auditStore.insert({
+      eventType: "person.access_revoked",
+      targetType: "person",
+      targetId: id,
+      actorUserId: adminId,
+      payload: {},
+    }),
+  );
+  await account(accountId, true);
+  expect(await access(id, false)).toMatchObject({ heldBy: "account" });
+  await account(accountId, false);
+  expect(await banned(id)).toBe(false);
+  expect(await connects()).toBe(false);
+});
+
 test("熊宝停着的时候管理员移除了他：记得下来，熊宝启用了也不回来，管理员恢复才回来", async () => {
   const { accountId, id } = await bearPerson();
   await account(accountId, true);
@@ -629,6 +649,41 @@ for (const [when, answered] of [
     expect(await connects()).toBe(false);
     expect((await eventsOf(id)).at(-1)?.type).toBe("platform.tenant_suspended");
   });
+
+test("先后两次询问落在同一毫秒：照样分得出谁先问，停着的不会被放回来，也放得回来", async () => {
+  const { accountId, id } = await bearPerson();
+  await account(accountId, true);
+  const still = new Date();
+  const here = createAccountService({
+    database,
+    client,
+    createUser: () => Promise.reject(new Error("nobody new")),
+    now: () => still,
+  });
+  await here.check(accountId).catch(() => undefined);
+  // 先问的「正常」还在路上，后问的答「停用」。
+  aigc.set(accountId, false);
+  const answer = client.user;
+  let first = true;
+  client.user = async (asking) => {
+    if (!first) return answer(asking);
+    first = false;
+    const normal = await answer(asking);
+    aigc.set(accountId, true);
+    await here.check(accountId).catch(() => undefined);
+    return normal;
+  };
+  try {
+    expect(await here.check(accountId)).toBe("closed");
+  } finally {
+    client.user = answer;
+  }
+  expect(await banned(id)).toBe(true);
+  // 后来真的启用了，再问就回来，不用等下一毫秒。
+  aigc.set(accountId, false);
+  await here.check(accountId);
+  expect(await banned(id)).toBe(false);
+});
 
 test("「正常」刚记下、人还没放，后问的「停用」这时来：不能只当他本来就停着", async () => {
   const { accountId, id, connects } = await bearPerson();

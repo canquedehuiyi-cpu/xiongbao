@@ -56,6 +56,7 @@ import {
   type TurnArtifact,
 } from "../../../shared/turn-artifacts";
 import type { HandoffCaps } from "../agents/handoff";
+import { BotPausedError, workVoided } from "../agents/lifecycle";
 import { delegationFreed as readDelegationFreed } from "../approvals/delegation-freed";
 import type { ApprovalContinuation } from "../approvals/types";
 import {
@@ -106,7 +107,8 @@ import {
   runAsTenant,
 } from "../tenant/context";
 import { currentSignIn, stoppedInQueue } from "../tenant/sign-in-frame";
-import { VOIDED_IN_GROUP } from "../tenant/voided";
+import { voidGroupTurn } from "../tenant/void-records";
+import { VOIDED_IN_GROUP, VOIDED_REASON } from "../tenant/voided";
 import {
   COMPACTION_DONE_EVENT,
   COMPACTION_FAILED_EVENT,
@@ -222,6 +224,16 @@ export class GroupNotFoundError extends Error {
     this.name = "GroupNotFoundError";
   }
 }
+/**
+ * The sender's account was disabled since they asked: nothing more of the turn is done, and every answer
+ * still owed says so. `unbegun` is the Bot that was refused before it did anything.
+ */
+class GroupTurnVoidError extends Error {
+  constructor(readonly unbegun?: string) {
+    super("This group turn is void.");
+    this.name = "GroupTurnVoidError";
+  }
+}
 /** A request that can never succeed as sent. */
 export class GroupRefusedError extends Error {
   constructor(message: string) {
@@ -264,13 +276,19 @@ export type GroupStore = {
    * The outcome of this turn's own Bot row. The shared row gets the status and the details every
    * member may read; a `waiting` row's text and other details are held for its sender alone
    * (`group_message_private`). Throws GroupNotFoundError when the row is no longer this frame's.
+   * False, with nothing written, when the row was made void meanwhile (`tenant/void-waiting.ts`).
    */
   finish(
     id: string,
     text: string,
     status: GroupMessage["status"],
     details?: Record<string, unknown>,
-  ): Promise<void>;
+  ): Promise<boolean>;
+  /**
+   * Say of every Bot of this turn that has not answered that it will not (`tenant/void-records.ts`). Its
+   * sender's account was disabled, so the group is out of their sight.
+   */
+  voidTurn(turn: GroupTurn): Promise<void>;
   /**
    * The reply so far, while the Bot is still running: kept for its sender only, and shown by `list`
    * to them alone. A finished row is never overwritten.
@@ -1026,19 +1044,19 @@ export function createGroupStore(
       const { shared, held } = splitDetails(details);
       const waiting = status === "waiting";
       const voided = sql`(${groupMessages.status} = 'failed' and ${groupMessages.text} = ${VOIDED_IN_GROUP})`;
-      await database.transaction(async (tx) => {
+      return database.transaction(async (tx) => {
         const [row] = await tx
           .update(groupMessages)
           .set({ text: waiting ? "" : text, status, details: shared })
           .where(and(eq(groupMessages.id, id), not(voided)))
           .returning({ ownerUserId: groupMessages.ownerUserId });
         if (!row) {
-          // Void meanwhile, and says so (`tenant/void-waiting.ts`): what the turn ended as is nobody's news.
+          // Void meanwhile, and says so: what the turn ended as is nobody's news.
           const [said] = await tx
             .select({ id: groupMessages.id })
             .from(groupMessages)
             .where(and(eq(groupMessages.id, id), voided));
-          if (said) return;
+          if (said) return false;
           // Our own row, written by this turn: gone or refused means the group is no longer ours.
           throw new GroupNotFoundError();
         }
@@ -1053,8 +1071,13 @@ export function createGroupStore(
           await tx
             .delete(groupMessagePrivate)
             .where(eq(groupMessagePrivate.messageId, id));
+        return true;
       });
     },
+    voidTurn: (turn) =>
+      runAsTenant("platform", () =>
+        database.transaction((tx) => voidGroupTurn(tx, turn)),
+      ),
     async progress(id, text) {
       // Into the sender's private row, and only while the shared row is still running.
       // Stamped with the sender, as `holdBack` stamps a held reply, whatever frame writes it.
@@ -1979,10 +2002,22 @@ export function createGroupConversations(deps: {
   /** 告诉群里每个人「转录变了，重读一下」：不带内容，不改会话列表的预览（`groupTranscriptEvent`）。 */
   async function announceTranscript(channelId: string) {
     if (!deps.announce) return;
-    await deps.announce(
-      groupTranscriptEvent(channelId, await deps.store.members(channelId)),
+    // 按平台读成员：这句话是替一个账号停用了的人说的，他自己已经看不到这个群。
+    const members = await runAsTenant("platform", () =>
+      deps.store.members(channelId),
     );
+    await deps.announce(groupTranscriptEvent(channelId, members));
   }
+
+  /**
+   * Write what a turn ended as, and go on only if that stands. The sender's account may have been disabled
+   * and given back meanwhile: the row says already that this is off, and what it asks of another Bot, or
+   * its card in the review lane, would go on with work from before.
+   */
+  const settle: GroupStore["finish"] = async (...outcome) => {
+    if (!(await deps.store.finish(...outcome))) throw new GroupTurnVoidError();
+    return true;
+  };
 
   /**
    * Close the card this turn opened.
@@ -2360,6 +2395,8 @@ export function createGroupConversations(deps: {
         }),
       );
       await writing;
+      // Before the share check, which asks the owner about a reply that is off.
+      if (await workVoided(turn.ownerUserId)) throw new GroupTurnVoidError();
       // Its person stopped it half-way: a failure on its row and card, and no Bot it named is started.
       if (result.stopped) throw new Error(RUN_ENDED_EARLY);
       /*
@@ -2386,7 +2423,7 @@ export function createGroupConversations(deps: {
       const shownPlan = detached ? null : ownPlan();
       const shownReasoning = detached ? null : ownReasoning();
       if (gate.status === "pending") {
-        await deps.store.finish(id, "", "waiting", {
+        await settle(id, "", "waiting", {
           ...gate.details,
           ...chainOf(turn),
           ...withMarks(shownMarks),
@@ -2416,12 +2453,12 @@ export function createGroupConversations(deps: {
         ...withReasoning(shownReasoning),
       };
       if (gate.status === "denied") {
-        await deps.store.finish(id, gate.message, "failed", compaction);
+        await settle(id, gate.message, "failed", compaction);
         await closeCard(cardTurn, agentId, runId, true, round(gate.message));
         return;
       }
       // 回复放行了，这一轮的文件才跟着放出来。
-      await deps.store.finish(id, result.replyText, "completed", {
+      await settle(id, result.replyText, "completed", {
         ...compaction,
         ...withTurnArtifacts(shownArtifacts),
       });
@@ -2486,9 +2523,21 @@ export function createGroupConversations(deps: {
         return;
       }
       await writing;
+      // Whatever it stopped for, if its sender's account was disabled it is the turn that is void (`sweep`).
+      if (
+        error instanceof GroupTurnVoidError ||
+        (await workVoided(turn.ownerUserId))
+      ) {
+        // A colleague's external employee has its card with them, where `voidTurn` does not look.
+        if (cardTurn !== turn)
+          await closeCard(cardTurn, agentId, runId, true, round());
+        throw new GroupTurnVoidError(
+          error instanceof BotPausedError && !error.begun ? agentId : undefined,
+        );
+      }
       await postConsents(turn, agentId, threadId, id, consents);
       if (error instanceof HeadlessToolSuspension) {
-        await deps.store.finish(id, "", "waiting", {
+        await settle(id, "", "waiting", {
           ...error.waiting,
           message: error.message,
           ...chainOf(turn),
@@ -2547,7 +2596,7 @@ export function createGroupConversations(deps: {
                 hasFiles: true,
               }).catch(() => ({ status: "denied", message }) as const);
         if (gate.status === "pending") {
-          await deps.store.finish(id, "", "waiting", {
+          await settle(id, "", "waiting", {
             ...gate.details,
             ...chainOf(turn),
             ...failedDetails,
@@ -2575,6 +2624,45 @@ export function createGroupConversations(deps: {
         );
       }
     }
+  }
+
+  /** The sender's own card for an answer that is off. */
+  const voidCard = async (
+    turn: Pick<GroupTurn, "ownerUserId" | "channelId">,
+    agentId: string,
+    rowId: string,
+    voided: "begun" | "not begun",
+  ) =>
+    deps.board
+      ?.finished({
+        tenantId: turn.ownerUserId,
+        runRef: runIdFor(rowId),
+        failed: true,
+        onlyUnsettled: true,
+        voided,
+      })
+      .catch((error: unknown) =>
+        console.error(
+          JSON.stringify({
+            type: "group-board-close-failed",
+            channelId: turn.channelId,
+            agentId,
+            reason: error instanceof Error ? error.message : String(error),
+          }),
+        ),
+      );
+
+  /** A turn whose sender's account was disabled: every answer still owed, and the cards of those begun. */
+  async function voidTurn(turn: GroupTurn, unbegun?: string): Promise<void> {
+    await deps.store.voidTurn(turn);
+    for (const agentId of turn.agentIds)
+      await voidCard(
+        turn,
+        agentId,
+        `${turn.messageId}:${agentId}`,
+        agentId === unbegun ? "not begun" : "begun",
+      );
+    await announceTranscript(turn.channelId).catch(() => {});
   }
 
   /** The group's Bots that are this person's own external employees. */
@@ -2935,7 +3023,8 @@ export function createGroupConversations(deps: {
           );
           return { replyText: "" };
         }
-        await deps.store.finish(row.id, held.text, "completed", kept);
+        if (!(await deps.store.finish(row.id, held.text, "completed", kept)))
+          return { replyText: "" };
         await closeCard(
           { ownerUserId: row.ownerUserId, channelId: row.channelId },
           agentId,
@@ -3017,6 +3106,7 @@ export function createGroupConversations(deps: {
             if (mark) resumedMarks.push(mark);
           },
         });
+        if (await workVoided(row.ownerUserId)) throw new GroupTurnVoidError();
         // Stopped half-way by its person, as in `runBot`. Not thrown: whoever carries turns on would
         // take it for one to try again.
         if (outcome.stopped) {
@@ -3039,7 +3129,7 @@ export function createGroupConversations(deps: {
         });
         if (gate.status === "pending") {
           // Held for the owner; the card stays where the share ask parked it (see `runBot`).
-          await deps.store.finish(row.id, "", "waiting", {
+          await settle(row.id, "", "waiting", {
             ...gate.details,
             ...chainFrom(row.details),
             ...allMarks(),
@@ -3047,7 +3137,7 @@ export function createGroupConversations(deps: {
           return { replyText: "" };
         }
         if (gate.status === "denied") {
-          await deps.store.finish(row.id, gate.message, "failed", allMarks());
+          await settle(row.id, gate.message, "failed", allMarks());
           await closeCard(
             { ownerUserId: row.ownerUserId, channelId: row.channelId },
             agentId,
@@ -3056,12 +3146,7 @@ export function createGroupConversations(deps: {
           );
           return { replyText: "" };
         }
-        await deps.store.finish(
-          row.id,
-          outcome.replyText,
-          "completed",
-          allMarks(),
-        );
+        await settle(row.id, outcome.replyText, "completed", allMarks());
         await closeCard(
           { ownerUserId: row.ownerUserId, channelId: row.channelId },
           agentId,
@@ -3106,6 +3191,19 @@ export function createGroupConversations(deps: {
           );
         return outcome;
       } catch (error) {
+        const off = error instanceof GroupTurnVoidError;
+        if (off || (await workVoided(row.ownerUserId))) {
+          await deps.store.finish(
+            row.id,
+            VOIDED_IN_GROUP,
+            "failed",
+            allMarks(),
+          );
+          await voidCard(row, agentId, row.id, "begun");
+          await announceTranscript(row.channelId).catch(() => undefined);
+          if (off) return { replyText: "" };
+          throw error;
+        }
         // Another turn has the Bot's conversation: nothing ran, and the row waits for the next try.
         if (conversationBusy(error)) throw error;
         if (error instanceof HeadlessToolSuspension)
@@ -3479,6 +3577,9 @@ export function createGroupConversations(deps: {
               for (const agentId of turn.agentIds) {
                 if (leaseLost || !(await renewLease()))
                   throw new Error("The group turn lease was lost.");
+                // Their own channel stays in sight of somebody who is out; a shared group does not.
+                if (await workVoided(turn.ownerUserId))
+                  throw new GroupTurnVoidError();
                 const failed = await runBot(turn, agentId);
                 if (failed) unrecorded.push(failed);
               }
@@ -3496,6 +3597,26 @@ export function createGroupConversations(deps: {
               ...(unrecorded.length ? { reason: unrecorded.join("\n") } : {}),
             });
           } catch (error) {
+            /*
+             * Whatever it stopped for, a turn whose sender's account was disabled is void. They are out, so
+             * nobody else will say so; or they are back, and the restore has ended all of this already.
+             */
+            if (
+              error instanceof GroupTurnVoidError ||
+              (await workVoided(turn.ownerUserId))
+            ) {
+              await voidTurn(
+                turn,
+                error instanceof GroupTurnVoidError ? error.unbegun : undefined,
+              );
+              await deps.queue.finish({
+                kind: item.kind,
+                key: item.key,
+                owner: deps.owner,
+                reason: VOIDED_REASON,
+              });
+              return;
+            }
             /*
              * The sender can no longer see the group (taken out of it, or its row is gone): nothing
              * of this turn may be written, and no retry will change that. Ended, not released.

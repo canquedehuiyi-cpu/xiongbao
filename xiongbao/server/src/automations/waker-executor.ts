@@ -25,7 +25,10 @@
 
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { WakerFlowPlan } from "../../../shared/wakerflows";
-import { isBotPaused as defaultIsBotPaused } from "../agents/lifecycle";
+import {
+  isBotPaused as defaultIsBotPaused,
+  voidedAt,
+} from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { AgentChannel, ChannelStore } from "../channels/routes";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
@@ -34,6 +37,7 @@ import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import type { TurnRunner } from "../routines/runner";
 import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import {
   askAgainIn,
   conversationBusy,
@@ -323,7 +327,12 @@ export function createWakerAutomationExecutor(
     }
 
     async function closeCard(
-      input: { failed?: boolean; deliverableRef?: unknown } = {},
+      input: {
+        failed?: boolean;
+        deliverableRef?: unknown;
+        voided?: "begun" | "not begun";
+        onlyUnsettled?: boolean;
+      } = {},
     ) {
       if (!carded || !board) return;
       try {
@@ -617,6 +626,12 @@ export function createWakerAutomationExecutor(
         await say(error.message);
         return;
       }
+      // Stopped because its owner's account was disabled: void, and nothing for the breaker to count.
+      if (await deps.accessRevokedOf?.(ownerUserId).catch(() => false)) {
+        await store.finishFiring(firing.id, "skipped", VOIDED_REASON);
+        await closeCard({ failed: true, voided: voidedAt(error) });
+        return;
+      }
       // The person wrote in the conversation as this was about to start: theirs goes first.
       if (conversationBusy(error)) return inUse();
       await fail(reasonOf(error));
@@ -626,7 +641,12 @@ export function createWakerAutomationExecutor(
     await say(replyText);
     await store.finishFiring(firing.id, "succeeded");
     const deliverableRef = deliverableRefOf(produced);
-    await closeCard(deliverableRef ? { deliverableRef } : {});
+    // Its owner's account was disabled and is back since it answered: the card says void, and so does
+    // the firing.
+    await closeCard({
+      onlyUnsettled: true,
+      ...(deliverableRef ? { deliverableRef } : {}),
+    });
   }
 
   /*

@@ -57,7 +57,7 @@ import {
   EXTERNAL_UNATTENDED_REFUSAL,
   isExternalEmployee,
 } from "./acp/external";
-import { BotPausedError } from "./lifecycle";
+import { BotPausedError, workVoided } from "./lifecycle";
 import { WAKE_UP_KIND } from "./light-model";
 import type { AgentActor } from "./profile-types";
 
@@ -657,6 +657,12 @@ export function createWakeUpRunner(options: {
         }
         await runWaitingAsTenant(tenant, item.createdAt, async () => {
           try {
+            // Before their conversation is looked for, which somebody who is out has none of.
+            if (await workVoided(payload.ownerUserId)) {
+              await done("skipped", VOIDED_REASON);
+              report.skipped.push(item.key);
+              return;
+            }
             const signIn = await options.signInOf?.(
               payload.ownerUserId,
               payload,
@@ -722,7 +728,11 @@ export function createWakeUpRunner(options: {
                 console.warn("Could not notify about a follow-up.", error),
               );
             } catch (error) {
-              if (await waitsItsTurn(error)) {
+              // Whatever it ended with, one whose person was disabled under it is void.
+              if (await workVoided(payload.ownerUserId)) {
+                await done("skipped", VOIDED_REASON);
+                report.skipped.push(item.key);
+              } else if (await waitsItsTurn(error)) {
                 report.deferred = [...(report.deferred ?? []), item.key];
               } else if (error instanceof BotPausedError) {
                 await done("skipped", error.message);
