@@ -59,6 +59,13 @@ const ENTRA_ISSUERS = new Set([
 export const isEntraIssuer = (issuer: string): boolean =>
   URL.canParse(issuer) && ENTRA_ISSUERS.has(new URL(issuer).host);
 
+/**
+ * How far the database's clock, which a removal is told by, may be from the server's, which a deletion
+ * is. Within it a removal counts as the earlier of the two: that keeps somebody out until they are
+ * restored, where the other way would let in somebody who never was.
+ */
+const CLOCKS_APART_MS = 5 * 60_000;
+
 /** An address is nobody's id: those move from one person to the next. */
 export const isAddress = (id: string): boolean => id.includes("@");
 
@@ -291,7 +298,7 @@ export function createDirectorySignIn(options: {
     const sinceThen =
       removal &&
       (removal.revokedBy.startsWith(SCIM_REVOKED_BY_PREFIX) ||
-        removal.revokedAt <= deleted.deletedAt);
+        +removal.revokedAt - +deleted.deletedAt <= CLOCKS_APART_MS);
     return sinceThen
       ? {
           ...inactive,

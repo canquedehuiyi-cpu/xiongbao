@@ -316,14 +316,16 @@ export function createDirectoryTakeover(options: {
         ? await holdersOf(externalId, addresses, database)
         : [];
       for (const holder of new Set(holders.sort())) {
-        if (holder === userId || (await entryOf(holder, database))) continue;
+        if (holder === userId) continue;
         // Their row is kept until this is done, so that a change to another of their ids at this moment
         // waits, and is then judged by what this one has become. Judged side by side, neither sees the other.
+        // Everything that is asked of them below is asked after the wait, for the same reason.
         await database.update({
           model: "user",
           where: [{ field: "id", value: holder }],
           update: { updatedAt: new Date() },
         });
+        if (await entryOf(holder, database)) continue;
         const asItWas = active
           ? (await deletedEntriesOf(holder, database)).length > 0 &&
             (await removalOf(holder, database))?.revokedBy !==

@@ -18,7 +18,7 @@
  * `SCIM_BEARER_TOKEN` is unset.
  */
 import type { SCIMOptions } from "@better-auth/scim";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { enterpriseControls } from "../admin/controls";
 import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
@@ -94,6 +94,17 @@ export async function reconcileDirectoryState(
       .values({ email: normalized, revokedBy })
       .onConflictDoNothing()
       .returning({ email: revokedAccess.email });
+    // Out on its own account from now on, so that the other one being active again does not undo it.
+    if (revokedBy !== STOPPED_WITH_ANOTHER)
+      await deps.database
+        .update(revokedAccess)
+        .set({ revokedBy })
+        .where(
+          and(
+            eq(revokedAccess.email, normalized),
+            eq(revokedAccess.revokedBy, STOPPED_WITH_ANOTHER),
+          ),
+        );
     setTimeout(() => {
       void runAsTenant(tenant, async () => {
         await enterpriseControls()?.offboard(tenant, by);
