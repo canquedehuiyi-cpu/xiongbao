@@ -140,9 +140,9 @@ export function createComputerWaitStore(
           .where(
             and(
               sql`${computerWaits.createdAt} <= now() - (${graceMs} * interval '1 millisecond')`,
+              accessNotRevoked(computerWaits.ownerUserId),
               // Looking at a cloud computer starts it, so it waits for its person to agree to the terms.
               consentGiven(computerWaits.tenantId),
-              accessNotRevoked(computerWaits.ownerUserId),
               or(
                 eq(computerWaits.status, "waiting"),
                 and(
@@ -439,9 +439,9 @@ export function createComputerWaitSweep(deps: {
             await deps.store.finish(wait.id);
             carriedOn(wait.id);
           } catch (error) {
-            // Another turn has the conversation: nothing ran, and it is no failed try.
-            // Not a try either: their account is disabled now. It ends with its card as they come back
-            // (tenant/void-waiting.ts); one still here after that is given up like any other.
+            // Not a try: their account is disabled now. It ends with its card as they come back
+            // (tenant/void-waiting.ts); one still here after that is given up like any other. Nor is one
+            // that found another turn in the conversation: nothing of it ran.
             const { ownerUserId } = wait;
             if (
               conversationBusy(error) ||

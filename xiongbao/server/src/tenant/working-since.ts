@@ -33,7 +33,7 @@ export function workingFrom<T>(
   const moment = from ? from.createdAt : since;
   const at =
     moment instanceof Date || typeof moment === "number" ? Number(moment) : NaN;
-  const row = from ? rowName(from) : workingRow(person);
+  const row = from?.key === undefined ? workingRow(person) : rowName(from);
   return Number.isNaN(at)
     ? work()
     : store.run({ person, since: at, row }, work);

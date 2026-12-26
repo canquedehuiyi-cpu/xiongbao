@@ -30,6 +30,7 @@ import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
 import { createResponsibilityEngine } from "../src/responsibilities/engine";
 import { createResponsibilityStore } from "../src/responsibilities/store";
+import { createDelivery } from "../src/tasks/delivery";
 import { createTaskProjector } from "../src/tasks/projector";
 import { accessLost } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
@@ -45,6 +46,7 @@ const board = createTaskProjector(
 );
 const approvals = createApprovalStore(database, board);
 const queue = createWorkQueue(database);
+const delivery = createDelivery(database);
 /*
  * 长期目标停在一个要本人批准的动作上，批准以后动作做了，它正要接着往下做，这时整个账号停用：这一次作废，运行和卡都要说动作
  * 已经做了，不然本人照着「请重新交代」会做两遍。
@@ -74,7 +76,11 @@ afterAll(async () => {
   await database.$client.close();
 });
 
-async function scene(until: "asked" | "decided" | "resumed" = "resumed") {
+/** `tracked`：员工在头一轮里接下了这次的卡（accept_task），卡从此在跟，那一轮在卡的经过里有自己的编号。 */
+async function scene(
+  until: "asked" | "decided" | "resumed" = "resumed",
+  { tracked = false } = {},
+) {
   const id = `resumed-${suite}-${people.length}`;
   people.push(id);
   await asPlatform(() =>
@@ -139,12 +145,23 @@ async function scene(until: "asked" | "decided" | "resumed" = "resumed") {
       if (state.turns > 1) await state.ahead();
       const signal = await guardBotTurn(input);
       if (state.turns === 1) {
+        const round = randomUUID();
+        const threadId = `${id}-channel-thread`;
+        const card = tracked ? await cardOf() : undefined;
+        if (card)
+          await delivery.accept(id, card, {
+            runId: round,
+            threadRef: threadId,
+            dueAt: null,
+            actor: `agent:${id}-bot`,
+          });
         const request = await approvals.open(
           approvalAction({
             ...action,
             continuation: {
-              runId: randomUUID(),
-              threadId: `${id}-channel-thread`,
+              runId: round,
+              ...(tracked ? { cardRef: runId } : {}),
+              threadId,
               toolCallId: randomUUID(),
               toolName: "mcp/mail/send",
               args: { x: 1 },
@@ -156,6 +173,13 @@ async function scene(until: "asked" | "decided" | "resumed" = "resumed") {
           }),
         );
         state.requestId = request.id;
+        // 和运行器一样：这一轮记进卡的经过，写着它做的是目标的哪一次。
+        if (card)
+          await delivery.runEnded(id, card, {
+            runId: round,
+            failed: false,
+            workRef: runId,
+          });
         throw new HeadlessToolSuspension("等批准", {
           kind: "approval",
           approvalId: request.id,
@@ -212,6 +236,13 @@ async function scene(until: "asked" | "decided" | "resumed" = "resumed") {
     }),
   );
   const runId = runIds[0] as string;
+  const cardOf = async () => {
+    const [card] = await database
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.runRef, runId));
+    return card?.id;
+  };
   const first = async (sweep: () => Promise<unknown>) => {
     await runAsTenant(id, () =>
       database
@@ -277,20 +308,22 @@ async function scene(until: "asked" | "decided" | "resumed" = "resumed") {
 }
 
 const { done } = VOIDED_ACTION_REASONS;
-const voidedWith = (why: string, sent: number) => ({
+const voidedWith = (why: string, sent: number, tracked = false) => ({
   sent,
   said: [],
   run: [{ status: "skipped" as const, why, reply: null }],
-  card: [{ status: "failed" as const, why }],
+  // 在跟的卡留在员工手里，由本人了结。
+  card: [{ status: tracked ? ("running" as const) : ("failed" as const), why }],
   counted: [1],
 });
 
-test("动作做了，等着接着做时停用又恢复", async () => {
-  const work = await scene();
-  await stop(work.id);
-  await back(work.id);
-  expect(await work.left()).toEqual(voidedWith(done, 1));
-}, 30_000);
+for (const tracked of [false, true])
+  test(`动作做了，等着接着做时停用又恢复${tracked ? "，员工接下的卡还在跟" : ""}`, async () => {
+    const work = await scene("resumed", { tracked });
+    await stop(work.id);
+    await back(work.id);
+    expect(await work.left()).toEqual(voidedWith(done, 1, tracked));
+  }, 30_000);
 
 test("动作做了，停用期间轮到它，再恢复", async () => {
   const work = await scene();

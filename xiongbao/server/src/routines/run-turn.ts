@@ -40,6 +40,7 @@ import {
 import { answerFailed } from "../learning/tool-outcome";
 import { crewRunOf } from "../pipeline/parked";
 import { asksPersonOver } from "../tasks/delivery-stream";
+import { acceptedDelivery } from "../tasks/delivery-end";
 import { producedAttachments } from "../tasks/projector";
 import {
   currentTenant,
@@ -178,6 +179,9 @@ export function createTurnRunner(
   const run = createToolkitTurnRunner({
     admission: serverTurnAdmission,
     modelNamedIn,
+    // 交付即收尾（`tasks/delivery-end.ts`）：交付被接受以后没再说话的一轮算做完了，不算什么也没说；
+    // 交付以后才被停下的也一样。
+    handedIn: acceptedDelivery,
     answered: serverTurnAnswered,
     scope: serverTurnScope,
     observeTurn: serverTurnObserved,

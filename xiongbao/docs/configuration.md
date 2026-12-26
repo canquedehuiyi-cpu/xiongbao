@@ -775,7 +775,7 @@ A directory such as Okta or Entra ID can create, update and remove people throug
 | ------------------------ | ----------------------------------------------------------------------------------------------------------- |
 | `SCIM_BEARER_TOKEN`      | The token the directory sends as a bearer token. Setting it switches SCIM on.                              |
 | `SCIM_BEARER_TOKEN_NEXT` | Optional second token accepted beside the first, so the directory can move to a new one before the old one is removed. |
-| `SCIM_CONNECTION_ID`     | The name of the directory connection. Defaults to `directory`.                                             |
+| `SCIM_CONNECTION_ID`     | The name of the directory connection. Defaults to `directory`. Do not change it once a directory is connected; see below. |
 | `SCIM_SIGN_IN_PROVIDER`  | Which company sign-in the directory's people use: `okta`, `microsoft`, or the id a SAML or OIDC provider was registered under. Needed for anybody the directory creates to sign in. |
 
 Under `SIGNUP_MODE=invite`, connecting a directory also closes the company sign-in to people the
@@ -797,6 +797,22 @@ their own: nobody is let in while one of them still has that person out. Restori
 XiongBao Work therefore does nothing while the directory has them deactivated, and the member list says
 so. An administrator can let them in again once the directory reactivates or deletes them, or SCIM is
 off.
+
+**Before you connect a directory:**
+
+- Have a second administrator, best one the directory does not manage. The directory can deactivate the
+  only administrator, and nothing here prevents that or warns of it. To get back in, reactivate them there,
+  or put a colleague's address in `INITIAL_ADMIN_EMAILS` and restart: that colleague is an administrator
+  from their next sign-in.
+- Set up that company's sign-in only once. If the same Okta is in the environment and registered on the
+  admin screen too, the directory goes by the one `SCIM_SIGN_IN_PROVIDER` names. Somebody who last signed
+  in through the other one, and whose address here is not the directory's, is not recognised, and stays
+  signed in when the directory deactivates them.
+- Settle on `SCIM_CONNECTION_ID`. Under another name the directory counts as another one, and the people of
+  the first still count as active: it is told that somebody was deactivated while they stay signed in. If the
+  name was changed already, remove people here as well when they leave.
+- Settle on the provider's issuer. If it changes, for example because Okta moves to your own domain, people
+  who signed in before are refused although their id is the same.
 
 **The directory and the sign-in have to call a person by the same id.** The first time somebody the
 directory created signs in, they are matched by the `externalId` the directory sent, never by their
@@ -837,6 +853,8 @@ addresses. These are left for an administrator:
   they were. Remove them here to end that.
 - If the directory gives that person another `externalId`, or the setting is changed, while they are
   deactivated, reactivating them restores only the directory's own person. Restore the other address here.
+- If the directory gives that person another `externalId` before it deactivates them, or in the same request,
+  the account they use stays open. Remove them here when they leave.
 - If a registered sign-in was removed and added again under another name, somebody who has not signed in
   since is not found by it. Remove them here when they leave.
 - With Microsoft Entra registered by OIDC, a deactivation or reactivation finds the account they use only
@@ -874,13 +892,13 @@ ways to check.
   joined to it already, they were in, so it is taken off with whatever was set up on the account from
   that moment on: other sign-ins (unless the account has no older one: then those stay, and the page
   says to go through them with the owner), the 熊宝 account, paired computers, chat accounts and other
-  places Bots answer in, and linked outside accounts, which have to be connected again. Codes nobody has
-  used yet are void, phones registered since get no more notifications until those are switched on
+  places Bots answer in, and linked outside accounts, which have to be connected again. Invitations sent
+  from the account since then that nobody has used stop working. Codes nobody has used yet are void, phones registered since get no more notifications until those are switched on
   again, and everybody signed in to the account is signed out (signing in works again a few seconds
   later). Nobody can tell which of these were the owner's own, so the owner signs in as before and sets
   theirs up again, except for the other sign-ins; what was there before stays. The trail lists what was
-  disconnected. What was made in the account meanwhile (Bots, routines, app connections, files) is left
-  for the owner to look through. Without such a sign-in on the account nothing is taken off, a 熊宝
+  disconnected. What was made in the account meanwhile (Bots, routines, app connections, files, people
+  who came in on an invitation) is left for the owner to look through. Without such a sign-in on the account nothing is taken off, a 熊宝
   account included. That is also so when the account has a company sign-in with another id than the
   directory sent, which then goes on opening it. The page says so. If that one is theirs, correct the
   `externalId` mapping, and answer once the directory has sent them again.
@@ -934,6 +952,9 @@ trail as `session.refused`.
 - The company can give the address to somebody new. The directory creates them, and they get an account of
   their own with nothing of the other person's. Until it has, their sign-in is refused, the company's own
   included.
+- Without a directory, an administrator sends them an invitation, and they open its link and sign up with a
+  password. The link is what counts: a Google or GitHub sign-in at that address is refused even while an
+  invitation for it is open, because the other person may still have it there.
 - A sign-in that is not the company's own (Okta, Microsoft with a single tenant, or a registered provider)
   is not joined to an account whose address was another person's, and is refused with `account_not_linked`.
 - An address in `INITIAL_ADMIN_EMAILS` makes nobody an administrator but the first person to have it, and
@@ -948,8 +969,9 @@ trail as `session.refused`.
 
 Old addresses are in the table `former_addresses`, kept by a trigger from migration `0020` on. For a
 change made before that, the migration takes what the audit trail shows: an address somebody signed in
-with, or was created, removed or changed under. A change that left nothing there, or that is older than
-`AUDIT_RETENTION_DAYS`, is not known, and that old address still opens an account.
+with, or was created, removed or changed under, and who had it first when it was more than one person's. A
+change that left nothing there, or that is older than `AUDIT_RETENTION_DAYS`, is not known, and that old
+address still opens an account.
 
 An account opened with an old address before the upgrade goes on working, administrator or not, because it
 may be a newcomer's. After upgrading, look at who has an address that was another person's, as the owner

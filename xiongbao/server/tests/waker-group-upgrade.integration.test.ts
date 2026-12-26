@@ -2651,7 +2651,7 @@ describe("rollback runbook", () => {
     const made = await linkedGroup(alice, [bob]);
 
     const seen = await ownerRolledBack([], async (tx) => {
-      // The manual disables the one trigger beside those that void what a leaving admin had said.
+      // The manual disables the one trigger beside those that void what a leaving admin had said or sent.
       const triggers = [
         ...(await tx`select tgname from pg_trigger
                       where tgrelid = 'public.revoked_access'::regclass and not tgisinternal`),
@@ -2660,11 +2660,9 @@ describe("rollback runbook", () => {
       const [state] = await tx`select tgenabled from pg_trigger
                                  where tgrelid = 'public.revoked_access'::regclass
                                    and tgname = ${HAND_OVER_TRIGGER}`;
-      const others = [
-        ...(await tx`select tgenabled from pg_trigger
-                      where tgrelid = 'public.revoked_access'::regclass
-                        and tgname in (${INVITATIONS_TRIGGER}, ${ANSWERS_TRIGGER})`),
-      ].map((row: { tgenabled: string }) => row.tgenabled);
+      const others = await tx`select tgenabled from pg_trigger
+                                 where tgrelid = 'public.revoked_access'::regclass
+                                   and tgname in (${ANSWERS_TRIGGER}, ${INVITATIONS_TRIGGER})`;
       await tx`insert into revoked_access (email, revoked_by)
                values (${`${alice}@example.test`.toLowerCase()}, 'runbook-test')`;
       const [chat] =
@@ -2682,7 +2680,7 @@ describe("rollback runbook", () => {
         triggers,
         enabled: state?.tgenabled,
         enabledAgain: again?.tgenabled,
-        kept: others,
+        kept: [...others].map((row: { tgenabled: string }) => row.tgenabled),
         creator: chat?.created_by,
         members,
       };

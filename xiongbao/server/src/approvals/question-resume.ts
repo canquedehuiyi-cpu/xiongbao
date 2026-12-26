@@ -4,8 +4,10 @@ import type {
   Responsibility,
   ResponsibilityStore,
 } from "../responsibilities/types";
+import { answerFor } from "../threads/unattended-card";
 import {
   type PersonQuestion,
+  questionCardRef,
   questionConversationBot,
   questionResponseMessage,
 } from "./questions";
@@ -51,6 +53,9 @@ export async function resumePersonQuestion(input: {
     input.messageId,
   );
   const initiator = question.initiator ?? PERSON_INITIATOR;
+  // What was done before the question is known by the work that asked it.
+  const goingOn = <T>(turn: () => T) =>
+    answerFor(questionCardRef(question), turn);
   if (
     initiator.kind === "responsibility" &&
     input.responsibilities &&
@@ -90,29 +95,33 @@ export async function resumePersonQuestion(input: {
       responsibility,
       responsibilityRunId: latest?.id,
     });
-    const outcome = await run({
-      ownerUserId,
-      routineId: responsibility.id,
-      agentId,
-      threadId: question.threadId,
-      // Whether the goal is on trial is the goal's now, not what it was when the question was asked.
-      initiator: {
-        kind: "responsibility",
-        id: responsibility.id,
-        ...(responsibility.trial ? { trial: true as const } : {}),
-      },
-      instruction: "",
-      userMessage,
-    });
+    const outcome = await goingOn(() =>
+      run({
+        ownerUserId,
+        routineId: responsibility.id,
+        agentId,
+        threadId: question.threadId,
+        // Whether the goal is on trial is the goal's now, not what it was when the question was asked.
+        initiator: {
+          kind: "responsibility",
+          id: responsibility.id,
+          ...(responsibility.trial ? { trial: true as const } : {}),
+        },
+        instruction: "",
+        userMessage,
+      }),
+    );
     return { ...outcome, responsibilityId: responsibility.id };
   }
-  return input.runTurn({
-    ownerUserId,
-    routineId: "person-response",
-    agentId,
-    threadId: question.threadId,
-    initiator,
-    instruction: "",
-    userMessage,
-  });
+  return goingOn(() =>
+    input.runTurn({
+      ownerUserId,
+      routineId: "person-response",
+      agentId,
+      threadId: question.threadId,
+      initiator,
+      instruction: "",
+      userMessage,
+    }),
+  );
 }

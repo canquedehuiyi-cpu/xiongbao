@@ -210,8 +210,8 @@ export function createClosureStore(
           sql`select pg_advisory_xact_lock(hashtextextended('xiongbao.account-closure', 0))`,
         );
         if (await isLastAdmin(tx, userId, open)) return "last_admin";
-        // Written over a ban of their 熊宝 account or of the company directory, which that side lifts again
-        // by itself and would let them back in. An administrator's stays the administrator's.
+        // Written over a ban of their 熊宝 account or of the company directory, which that side lifts
+        // again by itself and would let them back in. An administrator's stays the administrator's.
         if ((await banPerson(tx, userId, SELF_CLOSURE)) === null) return null;
         await tx.delete(sessions).where(eq(sessions.userId, userId));
         await tx

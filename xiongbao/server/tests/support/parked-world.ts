@@ -651,8 +651,13 @@ export const snapshotOf = (
   ...(more.cardRef ? { cardRef: more.cardRef } : {}),
 });
 
-/** 真的登录请求：表单交上去就算登录成功。 */
-export const signInsOf = (w: World) =>
+/** 真的登录请求：表单交上去就算登录成功。`onResolved`：登录好了以后怎么接着做，没给就当场接着做。 */
+export const signInsOf = (
+  w: World,
+  onResolved: Parameters<typeof createSignInService>[0]["onResolved"] = (
+    request,
+  ) => createSignInResumer(w.resumeDeps)(request),
+) =>
   createSignInService({
     store: createPasswordStore(database),
     gateway: {
@@ -660,7 +665,7 @@ export const signInsOf = (w: World) =>
       signIn: async () => ({ submitted: true, url: `${SHOP}/home` }),
     } as never,
     encryptionKey: Buffer.alloc(32, 7).toString("base64"),
-    onResolved: (request) => createSignInResumer(w.resumeDeps)(request),
+    onResolved,
   } as Parameters<typeof createSignInService>[0]);
 /** 本人在网页上，用原来的登录把表单交上去。 */
 export const submitSignIn = (

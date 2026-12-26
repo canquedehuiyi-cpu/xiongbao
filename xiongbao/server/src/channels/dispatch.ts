@@ -64,6 +64,7 @@ import {
   WAIT_AT_MOST_MS,
   waitingFrom,
 } from "../threads/one-at-a-time";
+import { askedThenStopped, untilRecorded } from "../threads/stopped-runs";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
@@ -425,7 +426,17 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
       // Stopped half-way by its person: not finished, and half a reply is not said as one.
       if (result.stopped) throw new Error(RUN_ENDED_EARLY);
       if (carded) await closeCard(tenantId, runId, false);
-      await say(actor, channel, runId, `${bot.name}：${result.replyText}`);
+      await say(
+        actor,
+        channel,
+        runId,
+        // Empty when it ended by handing its card in, or was stopped with its question already put to them.
+        result.replyText
+          ? `${bot.name}：${result.replyText}`
+          : askedThenStopped(runId)
+            ? `${bot.name} 在等你处理一件事，请到任务看板查看。`
+            : `${bot.name} 已经交付，请到任务看板查收。`,
+      );
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) {
         const approvalId = error.waiting.approvalId;
@@ -611,8 +622,10 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
             await deps.queue.finish({ ...mine, ...(reason ? { reason } : {}) });
         }
       };
-      await runWaitingAsTenant(tenantId, item, () =>
-        withQueuedSignIn(item, tenantId, turn),
+      await untilRecorded(() =>
+        runWaitingAsTenant(tenantId, item, () =>
+          withQueuedSignIn(item, tenantId, turn),
+        ),
       );
       return true;
     },

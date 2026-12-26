@@ -135,6 +135,25 @@ export function apartFromCarriedOnCard<T>(body: () => T): T {
   return carriedOnCard.exit(body);
 }
 
+const answered = new AsyncLocalStorage<{ workRef: string; takenBy?: string }>();
+
+/**
+ * Run `body` -- the turn a person's answer to a question starts -- as going on with the work that asked
+ * (`questionCardRef`). It files its card as it did; what it says is whose work it is, on the line it leaves
+ * on a followed card. The first run accepted here and no other, as with {@link carryOnRunnerCard}.
+ */
+export function answerFor<T>(workRef: string, body: () => T): T {
+  return answered.run({ workRef }, () => personChat.exit(body));
+}
+
+/** The work the run `runId`, now being accepted, goes on with after its person's answer ({@link answerFor}). */
+export function answeredWork(runId: string): string | undefined {
+  const asked = answered.getStore();
+  if (!asked) return undefined;
+  asked.takenBy ??= runId;
+  return asked.takenBy === runId ? asked.workRef : undefined;
+}
+
 const hung = new AsyncLocalStorage<true>();
 
 /**

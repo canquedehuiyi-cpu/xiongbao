@@ -576,3 +576,47 @@ describe("the deny list and the directory's change stand or fall together", () =
     expect(await who.signIn()).toBe("refused");
   });
 });
+
+describe("the changes take turns", () => {
+  test("one the database never answers holds the others up for a while, not for good", async () => {
+    const changing = withDirectoryChanges(database, 300);
+    const answer = Promise.withResolvers<void>();
+    const silent = asPlatform(() => changing.transaction(() => answer.promise));
+    const next = asPlatform(() =>
+      changing.transaction(async (transaction) => {
+        await transaction.select({ id: users.id }).from(users).limit(1);
+        return "through";
+      }),
+    );
+    try {
+      expect(
+        await Promise.race([
+          next,
+          Bun.sleep(3_000).then(() => "still waiting"),
+        ]),
+      ).toBe("through");
+    } finally {
+      answer.resolve();
+      await Promise.all([silent, next]);
+    }
+  });
+
+  test("a line longer than that is still one at a time, as long as each is answered", async () => {
+    const changing = withDirectoryChanges(database, 1_000);
+    let open = 0;
+    let most = 0;
+    await Promise.all(
+      Array.from({ length: 6 }, () =>
+        asPlatform(() =>
+          changing.transaction(async () => {
+            open += 1;
+            most = Math.max(most, open);
+            await Bun.sleep(300);
+            open -= 1;
+          }),
+        ),
+      ),
+    );
+    expect(most).toBe(1);
+  });
+});

@@ -137,6 +137,8 @@ export function createWaitResumer(deps: {
     },
   ) => {
     const { ownerUserId } = answer;
+    // Their whole account is disabled: the goal's run is closed as void as they come back.
+    if (await workVoided(ownerUserId)) return;
     /*
      * 熊宝 was cut after the person answered: the goal is paused and takes no answer, and the cut, which
      * ends the runs that wait and the ones that are queued, found this one between the two. Not waiting any
@@ -237,8 +239,12 @@ export function createWaitResumer(deps: {
             conversationBusy(error) ||
             (error instanceof Error && error.message === QUEUED_CUT_REASON));
         if (
-          !(error instanceof AccountCutError) &&
-          !(await stoppedInQueue(answer.ownerUserId))
+          !(
+            error instanceof AccountCutError ||
+            (await stoppedInQueue(answer.ownerUserId))
+          ) ||
+          // Their whole account is disabled: what waited is void, and is closed so as they come back.
+          (await workVoided(answer.ownerUserId))
         )
           throw error;
         throw new AccountCutError(
@@ -282,6 +288,8 @@ export function createWaitResumer(deps: {
       outcome = await inAccount();
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) stoppedAgain = error;
+      // Void: what waited is closed as that, and not told as a cut or a failure.
+      else if (await workVoided(answer.ownerUserId)) throw error;
       else if (error instanceof AccountCutError) cut = error.message;
       else {
         // What it did before it stopped stays done, so it is not carried on again from the same place. One
@@ -385,7 +393,8 @@ export function createWaitResumer(deps: {
  * The tool result is `signInToolResult`, which is built from the row and carries no credential.
  *
  * The turn has been waiting since the answer: its person's whole account disabled after that, back
- * already or not, makes it void. Nothing else closes its card then, as the request was no longer open.
+ * already or not, makes it void. Its card says so from then on; what else waited on it is closed as they
+ * come back (tenant/void-waiting.ts). It is over with that, and nobody's to try again.
  */
 export function createSignInResumer(
   deps: Parameters<typeof createWaitResumer>[0],
@@ -408,15 +417,15 @@ export function createSignInResumer(
             `sign-in-result:${id}:${snapshot.toolCallId}`,
         });
       } catch (error) {
+        if (!(await workVoided(ownerUserId))) throw error;
         const card = cardOf(continuation);
-        if (card && (await workVoided(ownerUserId)))
+        if (card)
           await deps.board?.finished({
             tenantId: ownerUserId,
             runRef: card,
             failed: true,
             voided: "begun",
           });
-        throw error;
       }
     });
     carriedOn(id);

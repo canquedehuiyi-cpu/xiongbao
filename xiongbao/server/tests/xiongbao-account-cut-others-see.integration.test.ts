@@ -54,8 +54,10 @@ import { createPrivateShareCheck } from "../src/proactive/private-share";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { createRoutineRunner } from "../src/routines/runner";
 import { createRoutineStore } from "../src/routines/store";
+import { CARD_CUT_REASON } from "../src/tasks/account-cut";
 import { createDelivery } from "../src/tasks/delivery";
 import { createTaskProjector } from "../src/tasks/projector";
+import { roundOnCard } from "../src/tasks/turn-cards";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { VOIDED_WORDS } from "../src/tenant/voided";
@@ -358,9 +360,9 @@ const within = <T>(work: Promise<T>, ms = 15_000) =>
     }),
   ]);
 
-const until = async (ready: () => boolean) => {
-  for (let n = 0; n < 500 && !ready(); n += 1) await Bun.sleep(10);
-  expect(ready()).toBe(true);
+const until = async (ready: () => boolean | Promise<boolean>) => {
+  for (let n = 0; n < 500 && !(await ready()); n += 1) await Bun.sleep(10);
+  expect(await ready()).toBe(true);
 };
 
 type Person = Awaited<ReturnType<typeof person>>;
@@ -889,7 +891,8 @@ test("同事招聘的外部员工正在开工，提问的人断开了熊宝：�
   expect(JSON.stringify([card, lines])).not.toMatch(TELLS);
 }, 30_000);
 
-test("群里的流程跑到一半断开了熊宝，后来群交给同事：同事打开这次运行，看不到是谁的账号", async () => {
+/** 群里的一次流程，只有一步，小艾正做到一半；断开熊宝会停下它。`leave`：小王退群，群交给小李。 */
+async function flowHalfway() {
   const { wang, li, ada, channel } = await group("只断开熊宝", async () => ({
     replyText: "",
   }));
@@ -911,36 +914,44 @@ test("群里的流程跑到一半断开了熊宝，后来群交给同事：同�
     executeStep: createPipelineStepRunner({ runTurn: turn }),
   });
   hooks.abortRun = (run) => pipeline.abort({ ...run, reason: FLOW_CUT_REASON });
-  try {
-    const runId = await runAsTenant(wang.id, async () => {
-      const templateId = await pipeline.createTemplate({
-        tenantId: wang.id,
-        groupId: String(row?.waker_group_id),
-        name: "周报",
-        createdBy: wang.id,
-        steps: [{ id: "one", agentId: ada, instruction: "写周报" }],
-      } as Parameters<typeof pipeline.createTemplate>[0]);
-      const started = await pipeline.start({
-        tenantId: wang.id,
-        templateId,
-        task: "写周报",
-        initiatedBy: wang.id,
-      });
-      return started.runId;
+  const runId = await runAsTenant(wang.id, async () => {
+    const templateId = await pipeline.createTemplate({
+      tenantId: wang.id,
+      groupId: String(row?.waker_group_id),
+      name: "周报",
+      createdBy: wang.id,
+      steps: [{ id: "one", agentId: ada, instruction: "写周报" }],
+    } as Parameters<typeof pipeline.createTemplate>[0]);
+    const started = await pipeline.start({
+      tenantId: wang.id,
+      templateId,
+      task: "写周报",
+      initiatedBy: wang.id,
     });
-    const driving = runAsTenant(wang.id, () =>
-      pipeline.advance({ tenantId: wang.id, runId }),
-    );
-    await within(agent.said.promise);
+    return started.runId;
+  });
+  const driving = runAsTenant(wang.id, () =>
+    pipeline.advance({ tenantId: wang.id, runId }),
+  );
+  await within(agent.said.promise);
+  const stepsFor = async (tenantId: string) =>
+    (await runAsTenant(tenantId, () => pipeline.inspect({ tenantId, runId })))
+      ?.steps ?? [];
+  const leave = () =>
+    runAsTenant(wang.id, () => link.leave(wang.id, channel.id));
+  return { wang, li, ada, agent, driving, stepsFor, leave };
+}
+
+test("群里的流程跑到一半断开了熊宝，后来群交给同事：同事打开这次运行，看不到是谁的账号", async () => {
+  try {
+    const { wang, li, driving, stepsFor, leave } = await flowHalfway();
     await wang.stop();
     await within(driving);
     const errorsFor = async (tenantId: string) =>
-      (
-        await runAsTenant(tenantId, () => pipeline.inspect({ tenantId, runId }))
-      )?.steps.map(({ error }) => error);
+      (await stepsFor(tenantId)).map(({ error }) => error);
     expect(await errorsFor(wang.id)).toEqual([FLOW_CUT_REASON]);
     // 他还能用邮箱登录；过后自己退出这个群，群交给小李。
-    await runAsTenant(wang.id, () => link.leave(wang.id, channel.id));
+    await leave();
     const seen = await errorsFor(li.id);
     expect(seen).toEqual([expect.stringContaining("这次运行停在这一步")]);
     expect(JSON.stringify(seen)).not.toMatch(TELLS);
@@ -948,3 +959,93 @@ test("群里的流程跑到一半断开了熊宝，后来群交给同事：同�
     hooks.abortRun = async () => {};
   }
 }, 30_000);
+
+test.each(["正做到一半", "说完了，还没交"])(
+  "协作小组里的一步，员工接下了那张卡，%s时断开了熊宝：卡上、卡的经过里都不说是谁的账号；本人自己的卡照原话说",
+  async (when) => {
+    try {
+      const { wang, li, ada, agent, driving, stepsFor, leave } =
+        await flowHalfway();
+      const delivery = createDelivery(database);
+      /** 员工在 `runId` 这一轮里用 accept_task 接下一张卡，和 tasks/delivery-tools.ts 一样。 */
+      const takeOn = async (cardId: string, runId: string) => {
+        const taken = await delivery.accept(wang.id, cardId, {
+          eventId: randomUUID(),
+          runId,
+          threadRef: `group-run-${runId}`,
+          dueAt: null,
+          actor: `agent:${ada}`,
+        });
+        expect(taken).not.toBeNull();
+        roundOnCard(runId, wang.id, cardId);
+        return cardId;
+      };
+      const [step] = await stepsFor(wang.id);
+      const round = String(step?.runRef);
+      const crews = await takeOn(String(step?.taskId), round);
+      const chat = randomUUID();
+      const own = await takeOn(
+        String(
+          await board.opened({
+            tenantId: wang.id,
+            title: "发报价",
+            source: "chat",
+            executorAgentId: ada,
+            runRef: chat,
+          }),
+        ),
+        chat,
+      );
+      const why = async (reader: string, cardId: string) =>
+        (
+          (await runAsTenant(reader, () =>
+            database.execute(
+              sql`select last_error from tasks where id = ${cardId}`,
+            ),
+          )) as unknown as { last_error: string | null }[]
+        ).map((card) => card.last_error);
+      /** 卡的经过，断开时停在这里也记在里面。 */
+      const lines = async (cardId: string) =>
+        (await runAsTenant(wang.id, () =>
+          database.execute(
+            sql`select kind, detail from task_events where task_id = ${cardId}`,
+          ),
+        )) as unknown as { kind: string; detail: { runId?: string } }[];
+      /** 做这一步的那一轮收了尾，也记到卡上了。 */
+      const over = async () => {
+        await within(driving);
+        await until(async () =>
+          (await lines(crews)).some(
+            ({ kind, detail }) =>
+              ["run_ended", "run_failed"].includes(kind) &&
+              detail.runId === round,
+          ),
+        );
+      };
+      if (when === "说完了，还没交") {
+        agent.finish();
+        await over();
+      }
+      await wang.stop();
+      await over();
+      expect(await why(wang.id, own)).toEqual([CARD_CUT_REASON]);
+      expect(JSON.stringify(await lines(own))).toContain(CARD_CUT_REASON);
+      // 停在这里、怎么接着做，照样说。
+      const said = [expect.stringMatching(/^先不催员工接着做。.*再催/)];
+      expect(await why(wang.id, crews)).toEqual(said);
+      const told = JSON.stringify(await lines(crews));
+      expect(told).toContain("先不催员工接着做");
+      expect(told).not.toMatch(TELLS);
+      await leave();
+      const seen = await why(li.id, crews);
+      expect(seen).toEqual(said);
+      expect(JSON.stringify(seen)).not.toMatch(TELLS);
+      // 接手的同事取消了它，「再催就接着做」不再作数。
+      await delivery.cancelTask(li.id, crews, `user:${li.id}`);
+      expect(await why(li.id, crews)).toEqual([null]);
+    } finally {
+      hooks.abortRun = async () => {};
+    }
+  },
+  30_000,
+);

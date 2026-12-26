@@ -160,6 +160,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/agents/acp/external.ts": { "asPlatform(": 1 },
   "src/agents/bot-owner.ts": { "asPlatform(": 2 },
   "src/agents/handoff-runner.ts": { 'runAsTenant("platform"': 1 },
+  // Whether an answer goes home into a group others are in: one yes or no, by the conversation's id. Its
+  // person may be out, and then no longer sees that group.
+  "src/agents/handoff-wiring.ts": { 'runAsTenant("platform"': 1 },
   // A Bot's audit trail for an administrator holding the capability (D07): finding another person's
   // private Bot as `platform` (as GET /api/agents/:agentId does), and reading its rows across tenants.
   "src/agents/lifecycle-routes.ts": { "asAdminPlatform(": 2 },

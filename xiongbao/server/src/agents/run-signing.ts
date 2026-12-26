@@ -1,4 +1,6 @@
 import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
+import { workingSince } from "../tenant/working-since";
+import { acceptedSince } from "../threads/stopped-runs";
 import { runEndsWithAccount } from "../xiongbao-account/sign-in";
 import { mintedAt, mintRunAssertion, readRunAssertion } from "./callback-token";
 
@@ -39,18 +41,25 @@ export const createRunSigner =
       // The hop's own statement, except whether the run answering it now ends with the account. As old as
       // it was, too: signed again after its person's account was disabled and given back, it would be
       // taken for one from after that (`accessHeldSince`).
-      const { endsWithAccount: _of, acceptedAt: _at, ...hop } = previous;
+      const { endsWithAccount: _of, ...hop } = previous;
+      const minted = mintedAt(previousAssertion, encryptionKey);
+      const acceptedAt = Math.min(
+        hop.acceptedAt ?? minted,
+        since ?? Number.POSITIVE_INFINITY,
+      );
       return mintRunAssertion(
-        { ...hop, ...ends },
+        { ...hop, ...ends, acceptedAt },
         encryptionKey,
-        mintedAt(previousAssertion, encryptionKey),
+        minted,
       );
     }
+    const acceptedAt = acceptedSince(runId) ?? workingSince(actorId);
     return mintRunAssertion(
       {
         botId,
         actorId,
         runId,
+        ...(acceptedAt === undefined ? {} : { acceptedAt }),
         ...(threadId === undefined ? {} : { threadId }),
         initiator,
         ...(depth ? { depth } : {}),

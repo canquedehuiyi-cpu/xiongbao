@@ -13,7 +13,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { DECISION_KIND } from "../approvals/decision-waits";
-import { APPROVAL_ACCESS_REVOKED, ATTEMPTS } from "../approvals/lines";
+import { ATTEMPTS } from "../approvals/lines";
 import { channelUserGroupAccessSql } from "../auth/org-groups";
 import type { Database } from "../db/client";
 import {
@@ -26,6 +26,7 @@ import {
 } from "../db/schema";
 import type { TaskStatus } from "../proactive/contracts";
 import {
+  APPROVAL_ACCESS_REVOKED,
   saysVoided,
   VOIDED_ACTION_REASONS,
   VOIDED_REASON,

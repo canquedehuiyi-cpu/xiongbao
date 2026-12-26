@@ -57,6 +57,8 @@ export type PrivateShareInput = {
   audience: ShareAudience;
   /** The text about to be sent. Only a digest and a redacted preview reach the approval. */
   content: string;
+  /** What the text only names, such as the versions of files: in the digest, and not in the preview. */
+  versions?: readonly string[];
   /**
    * Where the content came from. `shared_conversation` with `sharedWithUserIds` naming the same
    * audience is the only origin that skips the check.
@@ -170,7 +172,7 @@ export function createPrivateShareCheck(deps: {
         reason: "The task asks before this send, with what it sends.",
       };
     const contentDigest = createHash("sha256")
-      .update(input.content)
+      .update([input.content, ...(input.versions ?? [])].join("\n"))
       .digest("hex");
     const candidate = {
       actorId: input.ownerUserId,

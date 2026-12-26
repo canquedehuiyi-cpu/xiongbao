@@ -47,6 +47,7 @@ import {
   type Try,
   WAIT_AT_MOST_MS,
 } from "../threads/one-at-a-time";
+import { untilRecorded } from "../threads/stopped-runs";
 import { markUntrusted } from "../untrusted-content";
 import { automationFlowInputs } from "../wakerflows/plan";
 import type { WakerFlowStore } from "../wakerflows/store";
@@ -143,7 +144,7 @@ export type WakerAutomationExecutorDeps = {
   hold?: HoldConversation;
   board?: AutomationBoard;
   quota?: Pick<QuotaService, "assertCapacity">;
-  accessRevokedOf?: (userId: string) => Promise<boolean>;
+  accessRevokedOf?: (userId: string, since?: number) => Promise<boolean>;
   /** 这件活凭哪种登录安排的，是不是因为熊宝账号断开了不能跑（`xiongbao-account/sign-in.ts`）。 */
   signInOf?: SignInOfWork;
   isBotPaused?: (ownerUserId: string, agentId: string) => Promise<boolean>;
@@ -673,7 +674,8 @@ export function createWakerAutomationExecutor(
       return;
     }
 
-    await say(replyText);
+    // Empty when it ended by handing its card in: that is on the card, not a line to say.
+    if (replyText) await say(replyText);
     await store.finishFiring(firing.id, "succeeded");
     const deliverableRef = deliverableRefOf(produced);
     // Its owner's account was disabled and is back since it answered: the card says void, and so does
@@ -745,20 +747,31 @@ export function createWakerAutomationExecutor(
                     runRef: firing.id,
                     failed: true,
                     onlyUnsettled: true,
+                    // Void, when its owner's account was disabled while it waited: it says so, and is not counted.
+                    ...((await deps
+                      .accessRevokedOf?.(ownerUserId, since)
+                      .catch(() => false))
+                      ? { voided: "not begun" as const }
+                      : {}),
                   })
                   .catch((error: unknown) =>
                     log("automation-board-close-failed", firing, error),
                   );
               };
               try {
-                outcome = await runAsOwner(
-                  firing,
-                  ownerUserId,
-                  event,
-                  since,
-                  queued || since !== undefined,
-                  taken,
-                );
+                const fire = () =>
+                  runAsOwner(
+                    firing,
+                    ownerUserId,
+                    event,
+                    since,
+                    queued || since !== undefined,
+                    taken,
+                  );
+                // A WakerFlow only starts here: its steps go on past this, and each records its own end.
+                outcome = await (target.kind === "waker"
+                  ? untilRecorded(fire)
+                  : fire());
               } finally {
                 await taken.held?.release();
                 // Also when it could not be read whether it is still wanted: nobody else closes that card.

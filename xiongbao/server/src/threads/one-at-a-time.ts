@@ -16,6 +16,7 @@
  * A PERSON'S OWN MESSAGE DOES NOT WAIT. It goes ahead of whatever runs, as it always has.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { isThreadBusy } from "@xiongbao/toolkit/lease";
 import type { WorkQueue } from "../work/queue";
 
 export type ConversationHold = { release(): Promise<void> };
@@ -112,6 +113,15 @@ export class NeverBeganError extends Error {
 export function conversationBusy(error: unknown): boolean {
   return error instanceof Error && error.name === "ThreadBusyError";
 }
+
+/**
+ * Whether a turn ended with nothing of it done: its conversation was taken, was no longer its person's
+ * (`ThreadUnavailableError`, by name as above), or its wait was over.
+ */
+export const neverBegan = (error: unknown): boolean =>
+  error instanceof NeverBeganError ||
+  isThreadBusy(error) ||
+  (error instanceof Error && error.name === "ThreadUnavailableError");
 
 /**
  * A conversation's run lock that holds the conversation too: null, as a lock somebody else has, when it

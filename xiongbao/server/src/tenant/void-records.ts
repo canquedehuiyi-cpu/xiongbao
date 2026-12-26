@@ -2,9 +2,21 @@
  * What a void piece of work leaves behind, the same whoever finds it: the restore that ends what is still
  * waiting (`./void-waiting.ts`), or a worker that had taken it up while its person was out.
  */
-import { and, eq, exists, gt, inArray, or, sql } from "drizzle-orm";
+import {
+  and,
+  eq,
+  exists,
+  gt,
+  inArray,
+  isNull,
+  or,
+  type SQL,
+  type SQLWrapper,
+  sql,
+} from "drizzle-orm";
 import type { ApprovalAction, ApprovalRecord } from "../approvals/types";
 import { firingOfInitiator } from "../automations/initiator";
+import { runIdFor } from "../channels/group-run-id";
 import type { Database } from "../db/client";
 import {
   automationFirings,
@@ -19,6 +31,8 @@ import {
   usageCounters,
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
+import { forEveryone } from "../xiongbao-account/sign-in";
+import { runAsTenant } from "./context";
 import {
   GROUP_WAITING_ENDED,
   VOIDED_ACTION_REASONS,
@@ -33,8 +47,24 @@ const now = sql`now()`;
 /** What a card or a run may say until what became of its action is known. */
 const SAID_LESS: readonly string[] = [
   VOIDED_REASON,
+  VOIDED_ACTION_REASONS.maybe,
   VOIDED_ACTION_REASONS.unsure,
 ];
+
+/**
+ * `reason` as a card says it. The cards of a crew go to a colleague with its group once whoever made it is
+ * out of that group, by a function in the database that asks nobody what they say: whose account it was is
+ * left out of them from the start.
+ */
+export const onCard = (reason: string): SQL<string> =>
+  sql<string>`case when ${tasks.source} = 'group_run' then ${forEveryone(reason)} else ${reason} end`;
+
+/** Whether a card says one of these, in either way (`onCard`). */
+export const cardSays = (reasons: readonly string[]): SQL =>
+  inArray(
+    tasks.lastError,
+    reasons.flatMap((said) => [said, forEveryone(said)]),
+  );
 
 /**
  * One line in a group, from an employee whose answer is not coming, to whoever asked. Filed as the group's
@@ -48,24 +78,33 @@ export const sayInGroup = (
     ownerUserId: string;
     agentId: string;
     threadId?: string;
+    text?: string;
   },
 ) =>
   tx.execute(sql`
     insert into ${groupMessages} (id, tenant_id, channel_id, owner_user_id, agent_id, thread_id, text, status)
     select ${line.id}, case when ${channels.tenantId} = ${TEAM_TENANT} then ${TEAM_TENANT} else ${line.ownerUserId} end,
-      ${channels.id}, ${line.ownerUserId}, ${line.agentId}, ${line.threadId ?? null}, ${VOIDED_IN_GROUP}, 'failed'
+      ${channels.id}, ${line.ownerUserId}, ${line.agentId}, ${line.threadId ?? null}, ${line.text ?? VOIDED_IN_GROUP}, 'failed'
     from ${channels}
     where ${channels.id} = ${line.channelId}
     on conflict do nothing
   `);
 
+/** Whether this conversation is an employee's in a group others are in, who would read what it says there. */
+export const isInSharedGroup = (threadId: SQLWrapper | string): SQL<boolean> =>
+  sql<boolean>`exists (
+    select 1 from ${groupBotThreads} join ${channels} on ${channels.id} = ${groupBotThreads.channelId}
+    where ${groupBotThreads.threadId} = ${threadId} and ${channels.tenantId} = ${TEAM_TENANT})`;
+
 /**
  * External employees' turns that are over. One asked for in a group had been promised there, maybe to a
- * colleague who can see nothing else of it.
+ * colleague who can see nothing else of it. `acted`: those that may have done something they were allowed
+ * to, which nobody is asked to have done again.
  */
 export async function sayTurnsVoid(
   tx: Transaction,
   turns: readonly { turnId: string; threadId: string }[],
+  acted: ReadonlySet<string> = new Set(),
 ): Promise<void> {
   if (turns.length === 0) return;
   const groups = await tx
@@ -79,7 +118,12 @@ export async function sayTurnsVoid(
     );
   for (const { turnId, threadId } of turns) {
     const group = groups.find((one) => one.threadId === threadId);
-    if (group) await sayInGroup(tx, { id: `${turnId}:voided`, ...group });
+    if (group)
+      await sayInGroup(tx, {
+        id: `${turnId}:voided`,
+        ...group,
+        ...(acted.has(turnId) ? { text: GROUP_WAITING_ENDED } : {}),
+      });
   }
 }
 
@@ -192,12 +236,12 @@ export async function voidAfterAction(
   if (followed)
     await tx
       .update(tasks)
-      .set({ lastError: reason, updatedAt: now })
+      .set({ lastError: onCard(reason), updatedAt: now })
       .where(
         and(
           eq(tasks.tenantId, userId),
           eq(tasks.id, followed),
-          inArray(tasks.lastError, [...saidLess]),
+          cardSays(saidLess),
         ),
       );
   return followed;
@@ -264,7 +308,7 @@ export async function closeCardsVoid(
     .update(tasks)
     .set({
       status: "failed",
-      lastError: reason,
+      lastError: onCard(reason),
       pendingApprovalId: null,
       updatedAt: now,
     })
@@ -272,17 +316,14 @@ export async function closeCardsVoid(
       and(
         eq(tasks.tenantId, userId),
         eq(tasks.tracked, false),
-        inArray(tasks.runRef, [...refs]),
+        among(tasks.runRef, refs),
         or(
           inArray(tasks.status, [
             "running",
             "needs_action",
             ...(waited ? (["awaiting_review"] as const) : []),
           ]),
-          and(
-            eq(tasks.status, "failed"),
-            inArray(tasks.lastError, [...saidLess]),
-          ),
+          and(eq(tasks.status, "failed"), cardSays(saidLess)),
         ),
       ),
     );
@@ -319,15 +360,49 @@ export async function endGroupWaiting(
   await database
     .update(groupMessages)
     .set({ status: "failed", text: GROUP_WAITING_ENDED })
-    .where(inArray(groupMessages.id, ids));
+    .where(among(groupMessages.id, ids));
   await database
     .delete(groupMessagePrivate)
-    .where(inArray(groupMessagePrivate.messageId, ids));
+    .where(among(groupMessagePrivate.messageId, ids));
 }
+
+/**
+ * One of these refs, however many: a list of values is a parameter each, of which a statement takes 65 535,
+ * and what was void before, or came in while the person was out, is never cleared away.
+ */
+export const among = (value: SQLWrapper, refs: readonly string[]) =>
+  sql`${value} in (select jsonb_array_elements_text(${JSON.stringify(refs)}::text::jsonb))`;
 
 /** The card of a queued turn, where the run that queued it left none of its own. */
 export const cardOfTurn = (turnId: string, runRef?: string | null) =>
   runRef ?? `acp-${turnId}`;
+
+/**
+ * Which of these runs had handed work in, and had it taken: said again, it would be done twice. One that was
+ * carried on after a wait did it under a run of its own, whose line names the first (`workRef`).
+ */
+export async function handedInBy(
+  database: Pick<Database, "selectDistinct">,
+  userId: string,
+  runIds: readonly string[],
+): Promise<string[]> {
+  if (runIds.length === 0) return [];
+  const runId = sql<string | null>`${taskEvents.detail}->>'runId'`;
+  const workRef = sql<string | null>`${taskEvents.detail}->>'workRef'`;
+  const rows = await database
+    .selectDistinct({ runId, workRef })
+    .from(taskEvents)
+    .where(
+      and(
+        eq(taskEvents.tenantId, userId),
+        eq(taskEvents.kind, "delivered"),
+        or(among(runId, runIds), among(workRef, runIds)),
+      ),
+    );
+  return rows
+    .flatMap((row) => [row.runId, row.workRef])
+    .filter((ref) => ref !== null);
+}
 
 /**
  * One group message's answers, from every employee it asked: those not begun, and one that was stopped at
@@ -343,25 +418,40 @@ export async function voidGroupTurn(
   },
 ): Promise<void> {
   const ids = turn.agentIds.map((agentId) => `${turn.messageId}:${agentId}`);
-  const stopped = await tx
-    .update(groupMessages)
-    .set({ status: "failed", text: VOIDED_IN_GROUP })
-    .where(
-      and(
-        inArray(groupMessages.id, ids),
-        eq(groupMessages.ownerUserId, turn.ownerUserId),
-        eq(groupMessages.status, "running"),
-      ),
-    )
-    .returning({ id: groupMessages.id });
-  // The part of the answer only its sender could read.
-  if (stopped.length > 0)
-    await tx.delete(groupMessagePrivate).where(
-      inArray(
-        groupMessagePrivate.messageId,
-        stopped.map(({ id }) => id),
-      ),
+  const begun = (
+    await tx
+      .select({ id: groupMessages.id })
+      .from(groupMessages)
+      .where(
+        and(
+          inArray(groupMessages.id, ids),
+          eq(groupMessages.ownerUserId, turn.ownerUserId),
+          eq(groupMessages.status, "running"),
+        ),
+      )
+      .for("update")
+  ).map(({ id }) => id);
+  if (begun.length > 0) {
+    const handedIn = await handedInBy(
+      tx,
+      turn.ownerUserId,
+      begun.map(runIdFor),
     );
+    for (const id of begun)
+      await tx
+        .update(groupMessages)
+        .set({
+          status: "failed",
+          text: handedIn.includes(runIdFor(id))
+            ? GROUP_WAITING_ENDED
+            : VOIDED_IN_GROUP,
+        })
+        .where(eq(groupMessages.id, id));
+    // The part of the answer only its sender could read.
+    await tx
+      .delete(groupMessagePrivate)
+      .where(inArray(groupMessagePrivate.messageId, begun));
+  }
   for (const agentId of turn.agentIds)
     await sayInGroup(tx, {
       id: `${turn.messageId}:${agentId}`,
@@ -393,12 +483,16 @@ export async function giveBackQuota(
     .where(
       and(
         eq(tasks.tenantId, userId),
-        inArray(tasks.runRef, [...refs]),
+        among(tasks.runRef, refs),
         gt(tasks.quotaUnits, 0),
         eq(tasks.tracked, false),
         or(
           inArray(tasks.status, ["running", "needs_action"]),
-          and(eq(tasks.status, "failed"), eq(tasks.lastError, VOIDED_REASON)),
+          and(
+            eq(tasks.status, "failed"),
+            // The second is said of a run that only went on with an earlier one, which was counted itself.
+            cardSays([VOIDED_REASON, VOIDED_ACTION_REASONS.maybe]),
+          ),
         ),
       ),
     )
@@ -408,6 +502,54 @@ export async function giveBackQuota(
     await uncount(tx, userId, createdAt, units);
   }
 }
+
+/**
+ * Work that was put back to wait because somebody wrote in its conversation just as it was to start: its
+ * card was closed then, with nothing to say (`threads/one-at-a-time.ts`), for the next try to take up.
+ */
+export async function sayWhyClosed(
+  tx: Pick<Database, "update">,
+  userId: string,
+  refs: readonly string[],
+): Promise<void> {
+  if (refs.length === 0) return;
+  await tx
+    .update(tasks)
+    .set({ lastError: onCard(VOIDED_REASON), updatedAt: now })
+    .where(
+      and(
+        eq(tasks.tenantId, userId),
+        among(tasks.runRef, refs),
+        eq(tasks.tracked, false),
+        eq(tasks.status, "failed"),
+        isNull(tasks.lastError),
+      ),
+    );
+}
+
+/**
+ * The same for one try, by the worker whose turn it is and who finds its person out, or let back in just
+ * now: the row is over then, and the restore does not come by it. Only for a try that has not begun.
+ */
+export const voidPutBack = (
+  database: Database,
+  userId: string,
+  runRef: string,
+): Promise<void> =>
+  runAsTenant(userId, () =>
+    database.transaction(async (tx) => {
+      await sayWhyClosed(tx, userId, [runRef]);
+      await giveBackQuota(tx, userId, [runRef]);
+    }),
+  ).catch((error: unknown) =>
+    console.error(
+      JSON.stringify({
+        type: "put-back-void-failed",
+        runRef,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    ),
+  );
 
 /** Take `units` back off the month they were counted in. */
 export const uncount = (

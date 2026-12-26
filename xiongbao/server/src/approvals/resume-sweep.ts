@@ -45,7 +45,12 @@ import {
 } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
 import { endGroupWaiting, voidAfterAction } from "../tenant/void-records";
-import { GROUP_WAITING_ENDED, VOIDED_ACTION_REASONS } from "../tenant/voided";
+import {
+  APPROVAL_ACCESS_REVOKED,
+  GROUP_WAITING_ENDED,
+  VOIDED_ACTION_REASONS,
+  VOIDED_REASON,
+} from "../tenant/voided";
 import { workingFrom } from "../tenant/working-since";
 import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
 import { untilRecorded } from "../threads/stopped-runs";
@@ -58,12 +63,7 @@ import {
 } from "../xiongbao-account/sign-in";
 import { type ActionBecame, actionBecame } from "./action-became";
 import { arrangedWithOwn } from "./arranged-by";
-import {
-  APPROVAL_ACCESS_REVOKED,
-  claimInLine,
-  linesOf,
-  putInLine,
-} from "./lines";
+import { claimInLine, linesOf, putInLine } from "./lines";
 import {
   ApprovalRecoveryBlockedError,
   type ApprovalResumeDependencies,
@@ -899,14 +899,15 @@ export function createApprovalResumeTick(deps: {
                   ? undefined
                   : VOIDED_ACTION_REASONS[became];
               voidedAs = voided;
-              // Before what waited is closed, which is how its card is found.
-              if (voided)
-                await voidAfterAction(
-                  database,
-                  input.ownerUserId,
-                  { id: input.approvalId, action },
-                  voided,
-                );
+              // Before what waited is closed, which is how its card is found, and as void rather than failed.
+              await voidAfterAction(
+                database,
+                input.ownerUserId,
+                { id: input.approvalId, action },
+                voided ?? VOIDED_REASON,
+                // Another action of the same work may have been done: what says so is not taken back.
+                voided ? undefined : [VOIDED_REASON],
+              );
               const { inGroup } = await endWaiters(
                 action,
                 voided ?? WAITING_ACCESS_REVOKED,

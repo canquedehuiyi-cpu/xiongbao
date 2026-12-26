@@ -58,7 +58,7 @@ import {
   EXTERNAL_UNATTENDED_REFUSAL,
   isExternalEmployee,
 } from "./acp/external";
-import { BotPausedError, workVoided } from "./lifecycle";
+import { BotPausedError, voidedAt, workVoided } from "./lifecycle";
 import { WAKE_UP_KIND } from "./light-model";
 import type { AgentActor } from "./profile-types";
 
@@ -544,6 +544,8 @@ export function createWakeUpRunner(options: {
     input: { id: string; text: string; kind: "reply" },
   ) => Promise<void>;
   leaseMs?: number;
+  /** One that is void before it began: the card of a try that was put back to wait says so (`voidPutBack`). */
+  putBackIsVoid?: (userId: string, runId: string) => Promise<void>;
 }) {
   const { queue, store, owner, actorFor, channels, notify } = options;
   const runTurn = options.hold
@@ -656,12 +658,16 @@ export function createWakeUpRunner(options: {
             }
           }
         }
+        const runId = steadyRunId(WAKE_UP_KIND, item.key);
+        const notBegun = async () =>
+          options.putBackIsVoid?.(payload.ownerUserId, runId);
         const waited = (work: () => Promise<void>) =>
           untilRecorded(() => runWaitingAsTenant(tenant, item, work));
         await waited(async () => {
           try {
             // Before their conversation is looked for, which somebody who is out has none of.
             if (await workVoided(payload.ownerUserId)) {
+              await notBegun();
               await done("skipped", VOIDED_REASON);
               report.skipped.push(item.key);
               return;
@@ -700,7 +706,7 @@ export function createWakeUpRunner(options: {
                   instruction: wakeUpInstruction(payload),
                   initiator,
                   // The runner files this turn's card under it, once however often it had to wait.
-                  runId: steadyRunId(WAKE_UP_KIND, item.key),
+                  runId,
                 });
               const { replyText, stopped } = await fileRunnerCardAs(
                 { source: "routine", triggerSource: "wake_up" },
@@ -711,14 +717,17 @@ export function createWakeUpRunner(options: {
               );
               // Its person stopped it: what it had said so far is not news to bring them.
               if (stopped) throw new Error(RUN_ENDED_EARLY);
-              await channels.recordActivity(
-                actor,
-                channel.id,
-                { text: replyText, agentId: payload.agentId, at: new Date() },
-                { id: `follow-up:${item.key}` },
-              );
+              // Empty when it ended by handing its card in: that is on the card, not a line to say.
+              if (replyText)
+                await channels.recordActivity(
+                  actor,
+                  channel.id,
+                  { text: replyText, agentId: payload.agentId, at: new Date() },
+                  { id: `follow-up:${item.key}` },
+                );
               await done("succeeded");
               report.ran.push(item.key);
+              if (!replyText) return;
               await notify?.(
                 {
                   ownerUserId: payload.ownerUserId,
@@ -733,6 +742,7 @@ export function createWakeUpRunner(options: {
             } catch (error) {
               // Whatever it ended with, one whose person was disabled under it is void.
               if (await workVoided(payload.ownerUserId)) {
+                if (voidedAt(error) === "not begun") await notBegun();
                 await done("skipped", VOIDED_REASON);
                 report.skipped.push(item.key);
               } else if (await waitsItsTurn(error)) {

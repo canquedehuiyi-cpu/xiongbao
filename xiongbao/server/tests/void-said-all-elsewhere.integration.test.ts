@@ -29,7 +29,11 @@ import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { withSignInFrame } from "../src/tenant/sign-in-frame";
-import { VOIDED_IN_GROUP, VOIDED_REASON } from "../src/tenant/voided";
+import {
+  VOIDED_IN_GROUP,
+  VOIDED_REASON,
+  withoutWhoseAccount,
+} from "../src/tenant/voided";
 import { createWorkQueue } from "../src/work/queue";
 import {
   board,
@@ -223,7 +227,8 @@ for (const disabled of [true, false])
       for (const card of cards)
         expect(card).toEqual(
           disabled
-            ? { status: "failed", why: VOIDED_REASON }
+            ? // 小组的卡以后可能归同事看，不提是谁的账号停用过。
+              { status: "failed", why: withoutWhoseAccount(VOIDED_REASON) }
             : { status: "awaiting_review", why: null },
         );
     } finally {

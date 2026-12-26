@@ -1282,6 +1282,7 @@ export function createAuth(
                 .delete(sessions)
                 .where(eq(sessions.id, session.id));
               throw new APIError("FORBIDDEN", {
+                code: ACCESS_REMOVED_CODE,
                 message: `Your access to ${englishName()} has been removed.`,
               });
             }

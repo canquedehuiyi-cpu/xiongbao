@@ -74,14 +74,14 @@ function describe(person: Person): string {
     ? `上次登录 ${new Date(person.lastSignedInAt).toLocaleDateString("zh-CN")}`
     : "从未登录";
 
+  if (person.closedBySelf)
+    return `本人已注销 · ${providers || "无登录方式"} · ${when}`;
   if (person.heldBy)
     return `${
       person.heldBy === "account"
         ? "熊宝账号已停用，在那边启用后才能进来"
         : "公司目录里已停用，在目录里启用后才能进来"
     } · ${providers || "无登录方式"} · ${when}`;
-  if (person.closedBySelf)
-    return `本人已注销 · ${providers || "无登录方式"} · ${when}`;
   if (person.revoked)
     return `已移除访问 · ${providers || "无登录方式"} · ${when}`;
   if (person.configuredAdmin) {

@@ -146,9 +146,10 @@ export type RunAssertion = {
    */
   endsWithAccount?: string;
   /**
-   * When that run was accepted. A Bot can take seconds to get ready before its assertion is signed, and
-   * a cut in between ended the run all the same: judged by when it was signed, the assertion would work
-   * again once the account is back. One signed before this existed is judged by that.
+   * When the work this run does was accepted, or began to wait. A Bot can take seconds to get ready before
+   * its assertion is signed: its person's account disabled and given back in between ended the run all the
+   * same, and judged by when it was signed the assertion would work again. One signed before this existed
+   * is judged by that.
    */
   acceptedAt?: number;
 };
@@ -475,7 +476,7 @@ export async function authoriseAgentCall(options: {
   try {
     held = await options.accessHeldSince?.(
       assertion.actorId,
-      mintedAt(run, encryptionKey),
+      assertion.acceptedAt ?? mintedAt(run, encryptionKey),
     );
   } catch (error) {
     console.error(
