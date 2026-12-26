@@ -483,8 +483,68 @@ fn show_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
+        keep_on_screen(&window);
         let _ = window.set_focus();
     }
+}
+
+fn monitor_of(window: &tauri::WebviewWindow) -> Option<tauri::Monitor> {
+    window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+}
+
+/// The device window with all of it on its screen (`workspace::inside`).
+fn keep_on_screen(window: &tauri::WebviewWindow) {
+    // Moved onto a screen of another scale it changes its size, so it is measured once more.
+    if bring_inside(window) {
+        bring_inside(window);
+    }
+}
+
+/// Whether the window had to be moved.
+fn bring_inside(window: &tauri::WebviewWindow) -> bool {
+    if window.is_maximized().unwrap_or(false) {
+        return false;
+    }
+    let Some(monitor) = monitor_of(window) else {
+        return false;
+    };
+    let (Ok(at), Ok(outer), Ok(inner)) = (
+        window.outer_position(),
+        window.outer_size(),
+        window.inner_size(),
+    ) else {
+        return false;
+    };
+    // Not drawn yet (X11): where it will be is not known.
+    if outer.width == 0 || outer.height == 0 {
+        return false;
+    }
+    let area = monitor.work_area();
+    let Some((x, y, w, h)) = workspace::inside(
+        (
+            area.position.x,
+            area.position.y,
+            area.size.width,
+            area.size.height,
+        ),
+        (at.x, at.y, outer.width, outer.height),
+        (10.0 * monitor.scale_factor()) as u32,
+    ) else {
+        return false;
+    };
+    if (w, h) != (outer.width, outer.height) {
+        // A size is given without the frame.
+        let _ = window.set_size(tauri::PhysicalSize::new(
+            w.saturating_sub(outer.width.saturating_sub(inner.width)),
+            h.saturating_sub(outer.height.saturating_sub(inner.height)),
+        ));
+    }
+    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    true
 }
 
 // --- 工作台 window (src/workspace.rs) ---
@@ -582,12 +642,7 @@ fn create_workspace(app: &AppHandle, server: &str) -> Result<(), String> {
 
 /// Size and centre the window inside its monitor's work area (see `workspace::fit`).
 fn place_workspace(window: &tauri::WebviewWindow) {
-    let monitor = window
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| window.primary_monitor().ok().flatten());
-    let Some(monitor) = monitor else {
+    let Some(monitor) = monitor_of(window) else {
         let _ = window.center();
         return;
     };
@@ -674,6 +729,15 @@ fn tell_page(app: &AppHandle) {
     });
 }
 
+/// Back from 「连接这台电脑」 to the settings: the person closed the window at that step, or opened it from
+/// the tray's 「设备设置…」. What the page asked for then does not come up again with the next thing this
+/// window is needed for.
+fn leave_connect(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.eval("window.leaveConnect && window.leaveConnect()");
+    }
+}
+
 /// The window, at 「连接这台电脑」: what the page's button brings up. Nothing is connected by it.
 fn show_connect(app: &AppHandle) {
     show_window(app);
@@ -737,13 +801,52 @@ fn signed_in(app: &AppHandle) -> Result<(connect::Server, String, String), conne
     Ok((asking, cookie, server))
 }
 
+/// How this computer stands with the person signed in as `account` (`connect::standing`).
+async fn standing(
+    app: &AppHandle,
+    asking: &connect::Server,
+    cookie: &str,
+    account: &str,
+) -> connect::Standing {
+    let device = app.state::<Device>();
+    let Some(settings) = device.settings() else {
+        return connect::standing(None, account, None);
+    };
+    let online = || matches!(*device.state.lock().unwrap(), State::Online);
+    let mut listed = None;
+    if let Some(id) = connect::device_id(&device.paths.data_dir) {
+        listed = asking.listed(cookie, &id).await;
+        // The runner is a moment ahead of the server's list when it has only just connected.
+        if online() && listed == Some(Some(false)) {
+            let _ = tauri::async_runtime::spawn_blocking(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            })
+            .await;
+            listed = asking.listed(cookie, &id).await;
+        }
+    }
+    let settled = std::fs::metadata(&device.paths.settings)
+        .and_then(|file| file.modified())
+        .ok()
+        .and_then(|paired| paired.elapsed().ok())
+        .is_some_and(|age| age > connect::SETTLED);
+    let paired = connect::Paired {
+        account: settings.account.as_deref(),
+        online: online(),
+        settled,
+    };
+    connect::standing(Some(paired), account, listed)
+}
+
 /// Whose account 「连接这台电脑」 would connect to and what that allows there, for the person to read
-/// before they press it.
+/// before they press it, and whether it is connected to it already.
 #[tauri::command]
 async fn connect_prompt(app: AppHandle) -> Result<connect::Prompt, connect::Refusal> {
     let (asking, cookie, server) = signed_in(&app)?;
+    let account = asking.account(&cookie).await?;
     Ok(connect::Prompt {
-        account: asking.account(&cookie).await?,
+        standing: standing(&app, &asking, &cookie, &account.id).await,
+        account,
         server: connect::host_of(&server),
         employees_run_on: asking.employees_run_on().await,
     })
@@ -756,10 +859,14 @@ async fn connect_later(app: AppHandle, declined: bool) {
     if declined {
         say_to_page(&app, workspace::declined_note);
     }
+    back_to_workspace(&app);
+}
+
+fn back_to_workspace(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
-    show_workspace(&app);
+    show_workspace(app);
 }
 
 /// 「连接这台电脑」, pressed in this window under the name `account` (an id) shows. Asks the server for
@@ -773,12 +880,19 @@ async fn connect_computer(app: AppHandle, account: String) -> Result<(), connect
             "工作台里换了账号，请看清上面的账号后再点一次。",
         ));
     }
+    // It came back by itself since the window was drawn: nothing to pair, only somewhere to go.
+    if standing(&app, &asking, &cookie, &account).await == connect::Standing::Connected {
+        back_to_workspace(&app);
+        return Ok(());
+    }
     let code = asking.pair_code(&cookie).await?;
     let device = app.state::<Device>();
-    let name = device.settings().and_then(|settings| settings.name);
-    *device.state.lock().unwrap() = State::Pairing;
-    device.connecting.store(true, Ordering::SeqCst);
-    start(&app, Settings { server, name }, Some(code)).map_err(connect::Refusal::new)
+    let settings = Settings {
+        server,
+        name: device.settings().and_then(|settings| settings.name),
+        account: Some(account),
+    };
+    start_pairing(&app, settings, code, true).map_err(connect::Refusal::new)
 }
 
 /// The window a launch brings up: the workspace once a server is known, otherwise the first step.
@@ -857,10 +971,32 @@ async fn pair(app: AppHandle, server: String, code: String, name: String) -> Res
             return Err(already_paired(&current.server));
         }
     }
+    start_pairing(&app, settings, code, false)
+}
+
+/// The one run that is given a pairing code. `connecting` when 「连接这台电脑」 asked for it.
+fn start_pairing(
+    app: &AppHandle,
+    settings: Settings,
+    code: String,
+    connecting: bool,
+) -> Result<(), String> {
     let device = app.state::<Device>();
+    // From here until the runner says it paired, nobody can say whose this computer is: the server may
+    // take the code and the answer never arrive, and it is the account before that the runner goes on
+    // working for. So the name is dropped first, and the file's date says when this was tried.
+    if let Some(held) = device.settings() {
+        let unclaimed = Settings {
+            account: None,
+            ..held
+        };
+        unclaimed
+            .save(&device.paths.settings)
+            .map_err(|error| format!("没能保存设备端的设置，请再试一次：{error}"))?;
+    }
     *device.state.lock().unwrap() = State::Pairing;
-    device.connecting.store(false, Ordering::SeqCst);
-    start(&app, settings, Some(code))
+    device.connecting.store(connecting, Ordering::SeqCst);
+    start(app, settings, Some(code))
 }
 
 /// Unpair this computer from its server, so it can be paired to another (the old server is not
@@ -1105,7 +1241,10 @@ fn show_folders(app: &AppHandle) {
 fn chose(app: &AppHandle, id: &str) {
     match id {
         "workspace" => show_workspace(app),
-        "open" => show_window(app),
+        "open" => {
+            leave_connect(app);
+            show_window(app);
+        }
         "folders" => show_folders(app),
         // Off the main thread: the guard is never locked there.
         "stop-desktop" => {
@@ -1594,6 +1733,9 @@ fn main() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                if window.label() == "main" {
+                    leave_connect(window.app_handle());
+                }
             }
         })
         .setup(move |app| {
@@ -1790,5 +1932,23 @@ mod tests {
             body[quitting..stops].contains("return Ok(());"),
             "and returns"
         );
+    }
+
+    /// Two pairings can cross when a run with a code is cut off (see `start_pairing`): whoever was
+    /// paired before must not stay written down as the owner, and there is no other way to a pairing.
+    #[test]
+    fn a_run_with_a_code_first_drops_whose_computer_it_was() {
+        let source = include_str!("main.rs");
+        let source = &source[..source.find("#[cfg(test)]").expect("the tests")];
+        assert_eq!(
+            source.matches("start(app, settings, Some(code))").count(),
+            1
+        );
+        assert_eq!(source.matches("Some(code)").count(), 1);
+        let body = &source[source.find("fn start_pairing(").expect("start_pairing")..];
+        let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("no {text}"));
+        assert!(at("account: None") < at(".save(&device.paths.settings)"));
+        assert!(at(".save(&device.paths.settings)") < at("State::Pairing"));
+        assert!(at("State::Pairing") < at("start(app, settings, Some(code))"));
     }
 }

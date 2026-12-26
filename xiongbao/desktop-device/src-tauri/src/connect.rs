@@ -10,6 +10,8 @@
 //!   server alone (redirects are not followed), kept in no file and written to no log.
 //! - The code is the same one-use, ten-minute code the web page shows, made by the same request.
 //! - The account shown is the account connected: `pair_code` runs only for the person `account` named.
+//! - "Already connected" is said only when it is certain ([`standing`]). Anything less and the window
+//!   keeps warning that connecting again moves this computer to the account it names.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -83,11 +85,76 @@ pub struct Account {
     pub email: String,
 }
 
+/// How this computer stands with the account that is signed in.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Standing {
+    /// Not paired to anybody.
+    New,
+    /// This account's, and working right now: there is nothing left to connect.
+    Connected,
+    /// This account's, only not reaching the server at the moment.
+    Away,
+    /// Was this account's until it was removed on the web page.
+    Removed,
+    /// Another account's.
+    Other,
+    /// Paired, and this app cannot tell to whom.
+    Unsure,
+}
+
+/// What this app itself knows about the pairing it has.
+#[derive(Clone, Copy, Debug)]
+pub struct Paired<'a> {
+    /// `Settings::account`.
+    pub account: Option<&'a str>,
+    /// The runner says it is connected.
+    pub online: bool,
+    /// Nothing about the pairing changed, or was tried, for longer than [`SETTLED`].
+    pub settled: bool,
+}
+
+/// The server calls a computer online for a minute after it last heard from it, and pairing counts as
+/// hearing from it even when this computer never learns that it worked. So for this long after a
+/// pairing was last tried, "online" on somebody's list may be about another one than the one in use.
+pub const SETTLED: Duration = Duration::from_secs(180);
+
+/// `listed` is this computer on the signed-in account's own list: absent from it, or there and online
+/// or not. None when the list could not be read.
+///
+/// The computer's id alone proves nothing. It stays the same when the computer is paired to somebody
+/// else, and the entry on the first account's list stays too, so that account would be told it is
+/// connected while the runner works for another. What counts is the account this app connected it to;
+/// without that, the list and the runner both saying "online" about a pairing that has not changed.
+pub fn standing(
+    paired: Option<Paired<'_>>,
+    signed_in: &str,
+    listed: Option<Option<bool>>,
+) -> Standing {
+    let Some(paired) = paired else {
+        return Standing::New;
+    };
+    let same = match paired.account {
+        Some(account) if account != signed_in => return Standing::Other,
+        Some(_) => true,
+        None => false,
+    };
+    match listed {
+        Some(Some(true)) if paired.online && (same || paired.settled) => Standing::Connected,
+        // The runner is connected and the list does not say so: it is connected as somebody else.
+        _ if paired.online || !same => Standing::Unsure,
+        Some(Some(_)) => Standing::Away,
+        Some(None) => Standing::Removed,
+        None => Standing::Unsure,
+    }
+}
+
 /// What the window says before 「连接这台电脑」 is pressed.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Prompt {
     pub account: Account,
+    pub standing: Standing,
     /// The server's host.
     pub server: String,
     /// `cloud` when only the person's windows, shared folders and local apps are used here, `device`
@@ -111,6 +178,19 @@ fn account_of(body: &serde_json::Value) -> Option<Account> {
     }
     let name = if name.is_empty() { email.clone() } else { name };
     Some(Account { id, name, email })
+}
+
+/// This computer in the answer of `GET /api/devices`: whether it is there, and then whether online.
+/// None from an answer that is not a list, which says nothing.
+fn listed(body: &serde_json::Value, device_id: &str) -> Option<Option<bool>> {
+    let devices = body.get("devices")?.as_array()?;
+    let own = devices
+        .iter()
+        .find(|device| device.get("deviceId").and_then(|id| id.as_str()) == Some(device_id));
+    match own {
+        Some(own) => own.get("online")?.as_bool().map(Some),
+        None => Some(None),
+    }
 }
 
 /// The `Cookie` header for the server, or None when the web view holds none for it.
@@ -274,6 +354,19 @@ impl Server {
         account_of(&body).ok_or_else(|| Refusal::sign_in(SIGN_IN_FIRST))
     }
 
+    /// This computer on the signed-in person's own list (see [`standing`]). None when it could not be
+    /// read: a question that failed is not an answer.
+    pub async fn listed(&self, cookie: &str, device_id: &str) -> Option<Option<bool>> {
+        let body = self
+            .read(
+                self.client.get(format!("{}/api/devices", self.base)),
+                cookie,
+            )
+            .await
+            .ok()?;
+        listed(&body, device_id)
+    }
+
     /// Where this server's coworkers work, as anybody may read it. No sign-in is sent.
     pub async fn employees_run_on(&self) -> Option<String> {
         let answer = self
@@ -381,6 +474,85 @@ mod tests {
         assert_eq!(account_of(&unnamed).unwrap().name, "w@example.com");
         assert_eq!(account_of(&json!({ "user": null })), None);
         assert_eq!(account_of(&json!({ "user": { "name": "x" } })), None);
+    }
+
+    #[test]
+    fn already_connected_is_said_only_when_it_is_certain() {
+        use Standing::*;
+        let paired = |account, online, settled| {
+            Some(Paired {
+                account,
+                online,
+                settled,
+            })
+        };
+        let (here, away, gone, unread) = (Some(Some(true)), Some(Some(false)), Some(None), None);
+        assert_eq!(standing(None, "u1", here), New);
+
+        // Connected by the button as this very account.
+        let own = |online| paired(Some("u1"), online, false);
+        assert_eq!(standing(own(true), "u1", here), Connected);
+        assert_eq!(standing(own(false), "u1", here), Away);
+        assert_eq!(standing(own(false), "u1", away), Away);
+        assert_eq!(standing(own(false), "u1", gone), Removed);
+        assert_eq!(standing(own(false), "u1", unread), Unsure);
+        // The runner is connected and this account does not see it: whoever it works for, not them.
+        assert_eq!(standing(own(true), "u1", away), Unsure);
+        assert_eq!(standing(own(true), "u1", gone), Unsure);
+        assert_eq!(standing(own(true), "u1", unread), Unsure);
+
+        // Somebody else signed in: their own old entry for this computer changes nothing.
+        for listed in [here, away, gone, unread] {
+            for online in [true, false] {
+                assert_eq!(standing(own(online), "u2", listed), Other, "{listed:?}");
+            }
+        }
+
+        // A typed code, or a pairing of an older version: only the two sides together say it, and not
+        // while the server may still be counting the pairing before this one.
+        assert_eq!(standing(paired(None, true, true), "u1", here), Connected);
+        assert_eq!(standing(paired(None, true, false), "u1", here), Unsure);
+        assert_eq!(standing(paired(None, false, true), "u1", here), Unsure);
+        for listed in [away, gone, unread] {
+            for online in [true, false] {
+                let unknown = paired(None, online, true);
+                assert_eq!(standing(unknown, "u1", listed), Unsure, "{listed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn this_computer_is_found_on_the_list_by_its_id_and_an_odd_answer_says_nothing() {
+        let list = json!({ "devices": [
+            { "deviceId": "other", "online": true },
+            { "deviceId": "mine", "online": false },
+            { "deviceId": "odd" },
+        ] });
+        assert_eq!(listed(&list, "other"), Some(Some(true)));
+        assert_eq!(listed(&list, "mine"), Some(Some(false)));
+        assert_eq!(listed(&list, "nobody"), Some(None));
+        assert_eq!(listed(&list, "odd"), None);
+        assert_eq!(listed(&json!({}), "mine"), None);
+        assert_eq!(listed(&json!({ "devices": "x" }), "mine"), None);
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_not_an_empty_one() {
+        let (base, asked) = serve(vec![
+            json_answer("200 OK", r#"{"devices":[{"deviceId":"d1","online":true}]}"#),
+            json_answer("401 Unauthorized", "{}"),
+        ]);
+        let said = tauri::async_runtime::block_on(async {
+            let server = Server::new(&base, "1").unwrap();
+            [
+                server.listed("s=1", "d1").await,
+                server.listed("s=1", "d1").await,
+            ]
+        });
+        assert_eq!(said, [Some(Some(true)), None]);
+        let request = asked.recv().unwrap().to_lowercase();
+        assert!(request.starts_with("get /api/devices "), "{request}");
+        assert!(request.contains("cookie: s=1\r\n"), "{request}");
     }
 
     #[test]

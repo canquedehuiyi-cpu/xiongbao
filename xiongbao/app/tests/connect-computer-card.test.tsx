@@ -204,7 +204,7 @@ test("in the desktop client it asks in place: what for, how long, where it is ta
   const text = view.container.textContent ?? "";
   expect(text).toContain("这件事要用到你的电脑");
   expect(text).toContain("每个任务都先请你当场允许");
-  expect(text).toContain("一直有效，随时可以在「电脑与设备」里移除这台电脑");
+  expect(text).toContain("随时可以在「电脑与设备」里移除这台电脑");
   expect(text).not.toContain("配对码");
   await view.user.click(connect);
   // It asks the client for its own window; it connects nothing and says nothing about whom.
@@ -276,7 +276,7 @@ test("an old computer that is away leaves the choice open: this one, or not now,
   expect(text).toContain("「我的笔记本」不在线。");
   expect(text).toContain("员工会接着做。换了电脑，就连接这台。");
   expect(text).toContain("每个任务都先请你当场允许");
-  expect(text).toContain("一直有效，随时可以在「电脑与设备」里移除这台电脑");
+  expect(text).toContain("随时可以在「电脑与设备」里移除这台电脑");
   await view.user.click(connect);
   expect(opened).toEqual([DEVICE_CLIENT_CONNECT_PATH]);
   expect(view.asked).toEqual([]);
@@ -730,7 +730,7 @@ test("an older card, and one in a group, change nothing about which computer is 
       { ...fresh, online: true, inUse: false },
     ];
     const back = draw(at);
-    await back.findByText(/现在可以用了|不是你要连接的/);
+    await back.findByText(/员工用的不是它|现在可以用了/);
     await settleReactWork();
     expect(uses()).toEqual([]);
     expect(back.asked).toEqual([]);
@@ -763,6 +763,64 @@ test("this very computer, on the list but not getting through, can be connected 
   await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
 });
 
+test("this very computer connected already, only not the one employees use, is used and not connected again", async () => {
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: "laptop-1" };
+  devices = [
+    { ...old, online: true, inUse: false },
+    { ...fresh, online: false, inUse: true },
+  ];
+  const view = draw(place());
+  await view.findByRole("button", { name: "用它继续" });
+  expect(view.queryByRole("button", { name: /连接这台电脑/ })).toBeNull();
+  view.getByRole("button", { name: "暂不" });
+});
+
+test("a card that is not the latest any more cannot change computers, so it says where to, and what is true now", async () => {
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: "laptop-1" };
+  const used = { ...fresh, online: false, inUse: true };
+  devices = [{ ...old, online: true, inUse: false }, used];
+  const at = place(false);
+  const view = draw(at);
+  await view.findByText(/不会自己换过去/);
+  expect(view.queryByRole("button", { name: /连接这台电脑|继续/ })).toBeNull();
+  expect(view.container.textContent).toContain(
+    "要用它，去电脑与设备点「改用这台」。",
+  );
+  view.getByRole("link", { name: "电脑与设备" });
+
+  // Nobody's choice yet: the button there has another name.
+  await view.read([
+    { ...old, online: true, inUse: false },
+    { ...used, inUse: false },
+  ]);
+  await view.findByText(/点「用这台」/);
+  expect(view.asked).toEqual([]);
+});
+
+test("connected from a card that is not the latest: it keeps looking until this one is on, and does not say employees use it", async () => {
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: "laptop-1" };
+  const used = { ...fresh, online: false, inUse: true };
+  devices = [{ ...old, online: false, inUse: false }, used];
+  const view = draw(place(false));
+  const again = await view.findByRole("button", { name: "重新连接这台电脑" });
+  expect(view.waiting()).toBe(false);
+  await view.user.click(again);
+  expect(view.waiting()).toBe(true);
+  await view.read([{ ...old, online: true, inUse: false }, used]);
+  await view.findByText(/连上了，不过员工用的不是它/);
+  expect(view.container.textContent).not.toContain("现在可以用了");
+  view.getByRole("link", { name: "电脑与设备" });
+  expect(uses()).toEqual([]);
+  expect(view.asked).toEqual([]);
+
+  // The one employees use, or a server that does not say: usable, as before.
+  for (const inUse of [true, undefined]) {
+    await view.read([{ ...old, online: true, inUse }, used]);
+    await view.findByText(/现在可以用了/);
+    expect(view.queryByRole("link", { name: "电脑与设备" })).toBeNull();
+  }
+});
+
 /*
  * 在设备端的窗口里点「暂不」（`workspace.rs` 的 `declined_note`）：请它的那张卡片不再等，别的卡片不受影响。替他说的
  * 那一句，只有他自己的对话里、还是最新一件事、当场画着的卡片才说，一次。
@@ -784,7 +842,7 @@ test("暂不 in the client's own window is an answer here: it stops waiting, say
   expect(view.asked).toEqual([]);
 
   await view.user.click(view.getByRole("button", { name: "连接这台电脑" }));
-  await view.findByText(/设备端的窗口已经打开，请在那里点「连接这台电脑」/);
+  await view.findByText(/设备端的窗口已经打开，请在那里确认/);
   expect(view.waiting()).toBe(true);
   await declined();
   await view.findByText("先不连接，什么都没有打开。");

@@ -321,7 +321,11 @@ function DeviceCard({
       {/* 只有一个位置：核查完最后一项，「已保存」那句还在眼前，不跟着上面的提示一起消失。 */}
       {reviewing ? <DeviceReviews id={device.id} /> : null}
 
-      {device.online ? null : here ? (
+      {device.online ? (
+        <p className="text-muted-foreground">
+          退出设备端就断开，重新打开会自动连上，不用再连接一次。不想再让员工用它，点「移除」。
+        </p>
+      ) : here ? (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="min-w-0 flex-1 basis-60">
             刚打开的话等一下就会自动连上。一直连不上，就重新连接一次，不用填配对码。

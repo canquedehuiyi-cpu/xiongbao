@@ -30,7 +30,7 @@ import {
 import {
   connectComputer,
   describeConnect,
-  LASTS,
+  lasts,
   openServer,
   readPrompt,
   signInStep,
@@ -44,9 +44,18 @@ let submitting = false;
 /** The workspace page's 「连接这台电脑」 brought this window up (main.rs `show_connect`). */
 let askedToConnect = false;
 let shown = "";
+/** The code form started the last pairing, not 「连接这台电脑」: what goes wrong is said at the form. */
+let codeTyped = false;
+/** The shell's state when the connect step last asked whose this computer is. */
+let askedIn = "";
 let lastView = {};
 
 function render(view) {
+  if (codeTyped && view.state.state === "online") {
+    // Connected by the code: what the page asked for is done, and with the account the code was for.
+    codeTyped = false;
+    askedToConnect = false;
+  }
   const screen = submitting ? "pairing" : screenFor(view, askedToConnect);
   lastView = view;
   $("start").hidden = screen !== "start";
@@ -58,10 +67,16 @@ function render(view) {
   $("advanced").hidden = !["status", "connect"].includes(screen);
   if (screen === "start") renderStart();
   if (screen === "connect") {
-    $("connect-again").hidden = !view.paired;
     if (!$("server-input").value) $("server-input").value = view.server ?? "";
-    // Entering the step asks whose account it is; after that only a look at the window does.
-    if (shown !== "connect") void refreshConnect();
+    // Entering the step asks whose account it is; after that a look at the window does, and this
+    // computer coming online or going, which can change the answer under the person's eyes.
+    const entering = shown !== "connect";
+    if (entering || askedIn !== view.state.state) {
+      askedIn = view.state.state;
+      if (entering) connectRefused = "";
+      // 「已经连接」 is not left standing while the server is asked: it is no longer known to be so.
+      void refreshConnect(entering || connectDone);
+    }
   }
   shown = screen;
   // The folders are this computer's, offered once it is paired to somebody's 分身.
@@ -71,13 +86,11 @@ function render(view) {
   syncDesktop();
   $("browser").hidden = !view.browserMissing || screen !== "status";
 
-  if (view.state.state === "failed") {
-    // Where the person tried: the code they typed, or the button.
-    if ($("by-code").open) $("form-error").textContent = view.state.message;
-    else if (screen === "connect" && !$("connect-error").textContent) {
-      $("connect-error").textContent = view.state.message;
-    }
+  // Where the person tried: the code they typed, or the button.
+  if (view.state.state === "failed" && codeTyped && !submitting) {
+    say("form-error", view.state.message);
   }
+  drawConnectError();
   const described = describeState(view.state);
   $("state").textContent = described.text;
   $("state").dataset.tone = described.tone;
@@ -229,11 +242,45 @@ $("start-form").addEventListener("submit", async (event) => {
 });
 
 let connectAsked = 0;
+/** The last question is not answered yet. */
+let connectPending = false;
 let connectAccount = "";
+/** 「这台电脑已经连接」 is what is shown. */
+let connectDone = false;
+/** Why the account could not be read. */
+let connectUnread = "";
+/** What the last press was refused with. It stays until the next press or another visit to the step. */
+let connectRefused = "";
+/** What is shown can turn into something else by itself (`describeStanding`). */
+let connectChanging = false;
+/** 「连接这台电脑」 is pressed and not answered yet: nothing may be redrawn under it. */
+let connecting = false;
+
+/** An alert is read out each time it is written, so the same words are written once. */
+function say(id, text) {
+  if ($(id).textContent !== text) $(id).textContent = text;
+}
+
+/** What went wrong, next to the buttons: the press, reading the account, or the service itself. */
+function drawConnectError() {
+  const state = lastView.state ?? {};
+  const failed = state.state === "failed" && !codeTyped ? state.message : "";
+  say(
+    "connect-error",
+    connecting ? "" : connectRefused || connectUnread || failed,
+  );
+}
 
 function renderConnect(answer) {
-  const described = describeConnect(answer);
+  const described = describeConnect(answer, lastView.state?.state);
+  const on = document.activeElement;
   connectAccount = described.accountId;
+  connectChanging = described.changing;
+  connectDone = described.connected;
+  connectUnread = described.error;
+  if (connectDone) connectRefused = "";
+  $("connect-title").textContent = described.title;
+  say("connect-lead", described.lead);
   $("connect-account").textContent = described.account;
   $("connect-server").textContent = described.server || (lastView.server ?? "");
   $("connect-scope").replaceChildren(
@@ -243,39 +290,75 @@ function renderConnect(answer) {
       return row;
     }),
   );
-  $("connect-lasts").textContent = LASTS;
-  $("connect-terms").hidden = !described.ready;
-  $("connect-yes").hidden = described.signIn;
+  $("connect-lasts").textContent = lasts(
+    described.connected,
+    lastView.autostart,
+  );
+  $("connect-lasts").hidden = !described.ready;
+  // Already connected: nothing is being agreed to, so nothing to read before agreeing.
+  $("connect-terms").hidden = !described.ready || described.connected;
+  say("connect-again", described.warning);
+  $("connect-again").hidden = !described.warning;
+  $("connect-yes").textContent = described.action;
+  $("connect-yes").hidden = described.signIn || described.connected;
   $("connect-yes").disabled = !described.ready;
+  $("connect-back").hidden = !described.connected;
+  $("connect-later").hidden = described.connected;
   $("connect-sign-in").hidden = !described.signIn;
-  $("connect-error").textContent = described.error;
+  drawConnectError();
+  // The button somebody was on is gone: they go on from the one in its place.
+  if (on?.hidden && $("connect-buttons").contains(on)) {
+    $("connect-buttons")
+      .querySelector("button:not([hidden]):not(:disabled)")
+      ?.focus();
+  }
 }
 
-/** Whose account it would be, asked again whenever the person comes back to this window. */
-async function refreshConnect() {
+/**
+ * Whose account it would be, asked again whenever the person comes back to this window. `afresh` clears
+ * what the last answer said; without it that stays until the new one is here.
+ */
+async function refreshConnect(afresh = true) {
+  if (connecting) return;
   const mine = ++connectAsked;
-  renderConnect({});
+  connectPending = true;
+  if (afresh) renderConnect({});
   const answer = await readPrompt(invoke);
-  if (mine === connectAsked) renderConnect(answer);
+  if (mine !== connectAsked) return;
+  connectPending = false;
+  renderConnect(answer);
 }
 window.addEventListener("focus", () => {
   if (shown === "connect" && !connectAccount) void refreshConnect();
 });
+setInterval(() => {
+  if (shown !== "connect" || document.hidden) return;
+  if (connectChanging && !connectPending) void refreshConnect(false);
+}, 10_000);
 
 $("connect-yes").addEventListener("click", async () => {
+  connecting = true;
+  codeTyped = false;
+  connectRefused = "";
+  // An answer still on its way belongs to before the press.
+  connectAsked++;
+  connectPending = false;
   $("connect-yes").disabled = true;
   // Pressed and under way: 「暂不」 could no longer keep the promise that nothing is connected.
   $("connect-later").disabled = true;
-  $("connect-error").textContent = "";
+  drawConnectError();
   const refusal = await connectComputer(connectAccount, invoke);
+  connecting = false;
   $("connect-later").disabled = false;
   if (refusal) {
     // The account may be another one by now: show who it is, and keep what was said.
+    connectRefused = refusal.message;
     await refreshConnect();
-    $("connect-error").textContent = refusal.message;
     return;
   }
   askedToConnect = false;
+  // Asked again even if the state is the one from before the press: it may have failed at once.
+  askedIn = "";
   await refresh();
 });
 /** Back to the workspace. 「暂不」 answers whoever asked there; going to sign in does not. */
@@ -286,13 +369,24 @@ async function backToWorkspace(declined) {
 }
 $("connect-later").addEventListener("click", () => backToWorkspace(true));
 $("connect-sign-in").addEventListener("click", () => backToWorkspace(false));
+$("connect-back").addEventListener("click", () => backToWorkspace(false));
 
 /** The workspace page asked for this step (main.rs `show_connect`). */
-window.showConnect = () => {
+window.showConnect = async () => {
+  const already = shown === "connect";
   askedToConnect = true;
-  void refresh();
-  void refreshConnect();
+  // Drawn first: a section that is not shown yet cannot be scrolled to.
+  await refresh();
+  if (already) {
+    connectRefused = "";
+    void refreshConnect();
+  }
   $("connect").scrollIntoView();
+};
+/** The tray's 「设备设置…」, and this window closed (main.rs `leave_connect`). */
+window.leaveConnect = () => {
+  askedToConnect = false;
+  void refresh();
 };
 // --- end signing in ---
 
@@ -309,6 +403,7 @@ $("form").addEventListener("submit", async (event) => {
     invoke,
   );
   submitting = false;
+  codeTyped = !message;
   if (message) $("form-error").textContent = message;
   await refresh();
 });
@@ -387,7 +482,9 @@ $("folder-form").addEventListener("submit", async (event) => {
 });
 
 /** The tray's 「添加本地文件夹…」 opens the window here (main.rs `show_folders`). */
-window.showFolders = () => {
+window.showFolders = async () => {
+  askedToConnect = false;
+  await refresh();
   void refreshFolders();
   $("folders").scrollIntoView();
   $("folder-name").focus();

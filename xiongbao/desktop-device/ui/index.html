@@ -233,7 +233,23 @@
       details.fold[open] > summary { margin-bottom: 10px; }
       #connect-scope { margin: 0; padding-left: 18px; color: var(--fg2); font-size: 13px; }
       #connect-scope li { margin-bottom: 4px; }
-      #connect-again { margin: 12px 0 0; }
+      /*
+       * What is decided stays in the window: the warning, 「连接这台电脑」 and 「暂不」 hold on to its bottom
+       * edge while the words above them scroll, and take their place at the section's end once it fits.
+       */
+      #connect-decide {
+        position: sticky;
+        bottom: 0;
+        margin: 12px -16px -15px;
+        padding: 12px 16px 14px;
+        border-top: 1px solid var(--line);
+        border-radius: 0 0 var(--radius) var(--radius);
+        background: var(--card);
+      }
+      #connect-decide > * { margin: 0; }
+      #connect-decide > :is(p, .error):not(:empty) { margin-bottom: 10px; }
+      #connect-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+      #connect-buttons button { margin: 0; }
       #restart, button.quiet {
         background: var(--card2);
         color: var(--fg);
@@ -463,8 +479,8 @@
       </section>
 
       <section id="connect" hidden>
-        <h2>让员工使用这台电脑</h2>
-        <p>聊天不需要这一步，任务要用到这台电脑时再连接。</p>
+        <h2 id="connect-title">让员工使用这台电脑</h2>
+        <p id="connect-lead" aria-live="polite">聊天不需要这一步，任务要用到这台电脑时再连接。</p>
         <dl>
           <dt>连接到</dt>
           <dd id="connect-account"></dd>
@@ -474,13 +490,18 @@
         <div id="connect-terms" hidden>
           <h3>连接后，员工可以</h3>
           <ul id="connect-scope"></ul>
-          <p id="connect-lasts" class="hint"></p>
         </div>
-        <p id="connect-again" class="notice" hidden>这台电脑以前连接过。再连接一次，会改成连接到上面这个账号。</p>
-        <button id="connect-yes" type="button">连接这台电脑</button>
-        <button id="connect-sign-in" type="button" hidden>去工作台登录</button>
-        <button id="connect-later" type="button" class="quiet">暂不</button>
-        <div id="connect-error" class="error" role="alert"></div>
+        <p id="connect-lasts" class="hint" hidden></p>
+        <div id="connect-decide">
+          <p id="connect-again" class="notice" role="status" hidden></p>
+          <div id="connect-error" class="error" role="alert"></div>
+          <div id="connect-buttons">
+            <button id="connect-yes" type="button">连接这台电脑</button>
+            <button id="connect-sign-in" type="button" hidden>去工作台登录</button>
+            <button id="connect-back" type="button" hidden>返回工作台</button>
+            <button id="connect-later" type="button" class="quiet">暂不</button>
+          </div>
+        </div>
       </section>
 
       <details id="by-code" class="fold" hidden>
@@ -519,7 +540,8 @@
           <dd><span id="version"></span> <button id="update-action" type="button" hidden></button></dd>
         </dl>
         <button id="restart" type="button" hidden>重新启动设备端服务</button>
-        <p class="hint">关闭此窗口后，设备端会继续在托盘中运行。要停止，请在托盘菜单中选择「退出」。</p>
+        <p class="hint">关闭此窗口后，设备端会继续在托盘中运行。要停止，请在托盘菜单中选择「退出」，重新打开会自动连上，不用再连接一次。</p>
+        <p class="hint">不想再让员工用这台电脑，点「打开工作台」，在「设置 › 电脑与设备」里移除它。移除以后要再用，得重新连接。</p>
       </section>
 
       <section id="folders" hidden>

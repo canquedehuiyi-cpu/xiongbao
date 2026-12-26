@@ -40,8 +40,10 @@ const named = (
  * 套餐的台数连满了，旧的那台不在线也占着位置，就先在这里请他移除一台：每台连没连着、哪天配对的都列出来，点了
  * 「移除」再问一次，写明移除以后会怎样（`RemoveDevice`）。
  *
- * 在设备端的窗口里，按钮请设备端问他要不要连接眼前这台电脑，不用抄配对码。在普通浏览器里没有「这台电脑」可连，
- * 就去「电脑与设备」，那里有另一台电脑上要怎么做。
+ * 在设备端的窗口里，按钮请设备端问他要不要连接眼前这台电脑，不用抄配对码；这台已经连着，就没有再连一次的按钮。
+ * 在普通浏览器里没有「这台电脑」可连，就去「电脑与设备」，那里有另一台电脑上要怎么做。
+ *
+ * 连着的不是员工用的那台，而这张卡片又不能替他换（对话往前走了、或者是群里的），就照实说，并指给他去哪里换。
  *
  * 他在设备端的窗口里点「暂不」，和在这里点是一样的：这张卡不再等，员工换个办法接着做，也可以重新选。替他说的那一句
  * 只有还是最新一件事的卡片、在他自己的对话里、当场画着的时候才说，一次。没说成的（他去看别的对话了），回来时由他按
@@ -89,9 +91,9 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   };
   const devices = useQuery({
     ...devicesQueryOptions(),
-    // 只有正等着它的那张卡勤快地问；翻回去看的旧卡片、说了「暂不」的，读一次就够。
+    // 只有正等着它的那张卡勤快地问：最新的，或者他刚在上面点了连接的。翻回去看的旧卡片、说了「暂不」的，读一次就够。
     refetchInterval: (query) =>
-      place?.latest &&
+      (place?.latest || (choice?.kind === "here" && justNow)) &&
       choice?.kind !== "later" &&
       !wanted(query.state.data ?? [])
         ? 3_000
@@ -123,6 +125,13 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   const usedOne = list.find((device) => device.id === used);
   const able = ready ?? (later ? others[0] : undefined);
   const done = carried || able !== undefined;
+  /** 连着，可是员工用的不是它，这张卡片也不会替他换。 */
+  const unused =
+    !carried && able?.inUse === false && !(ready && byItself && conversation);
+  /** 这张卡片上没有换过去的按钮，就指给他在哪里。 */
+  const switchElsewhere =
+    !offer &&
+    (unused || (!done && others.some((device) => device.inUse === false)));
   const own = pairedHere(here, list);
   /** 连上以后会怎样。以前留下的卡片不自己接着做，要他点一下，也照实说。 */
   const then = byItself
@@ -151,13 +160,15 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
     >
       <p className="flex items-center gap-1.5 font-medium">
         <IconDeviceLaptop aria-hidden className="size-[15px]" />
-        {done ? "你的电脑已经连接" : "这件事要用到你的电脑"}
+        {done && !unused ? "你的电脑已经连接" : "这件事要用到你的电脑"}
       </p>
       {done ? (
         <p className="text-muted-foreground" role="status">
           {carried
             ? `${usedOne ? `「${usedOne.name}」` : "电脑"}连接好了，员工接着做刚才的事。`
-            : `「${able?.name}」现在可以用了。`}
+            : unused && able
+              ? `${deviceCalled(able, list)}连上了，不过员工用的不是它，不会自己换过去。`
+              : `「${able?.name}」现在可以用了。`}
         </p>
       ) : devices.data ? (
         <div className="flex flex-col gap-2 text-muted-foreground">
@@ -215,7 +226,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
                 </li>
               </ul>
               <p className="mt-1">
-                一直有效，随时可以在「电脑与设备」里移除这台电脑。
+                一直有效，退出设备端再打开会自动连上。随时可以在「电脑与设备」里移除这台电脑。
               </p>
             </div>
           )}
@@ -254,7 +265,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
       ) : null}
       {waiting && !done ? (
         <p className="text-muted-foreground" role="status">
-          设备端的窗口已经打开，请在那里点「连接这台电脑」。窗口关掉了，就在这里再点一次。
+          设备端的窗口已经打开，请在那里确认。窗口关掉了，就在这里再点一次。
         </p>
       ) : null}
       {offer && !later ? (
@@ -278,6 +289,20 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
             ))
           )}
         </div>
+      ) : null}
+      {switchElsewhere ? (
+        <p className="text-muted-foreground">
+          {others.length > 1 ? "要用其中一台" : "要用它"}，去
+          <Link
+            className="mx-0.5 underline underline-offset-2"
+            hash="my-devices"
+            onClick={() => conversation?.leave()}
+            to="/settings/devices"
+          >
+            电脑与设备
+          </Link>
+          点「{noneChosen(list) ? "用这台" : "改用这台"}」。
+        </p>
       ) : null}
       {error && !carried ? (
         <p className="text-destructive" role="alert">
@@ -306,7 +331,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
           </div>
         ) : (
           <div className="flex flex-wrap gap-2">
-            {full ? null : here ? (
+            {full || own?.online ? null : here ? (
               <Button
                 onClick={askHere}
                 size="sm"
