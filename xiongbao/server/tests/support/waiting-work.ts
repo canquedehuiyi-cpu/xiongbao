@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, type SQL, sql } from "drizzle-orm";
+import { asc, eq, type SQL, sql } from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
 import type { Database } from "../../src/db/client";
 import {
@@ -15,16 +15,19 @@ import {
   computerWaits,
   deliveryInbox,
   deliveryOutbox,
+  groupBotThreads,
   groupMessagePrivate,
   groupMessages,
   groupTaskRuns,
   heartbeatRuns,
   knowledgeNotebooks,
+  localLearningState,
   memorySources,
   phoneTasks,
   proactiveCheckInRuns,
   proactivePings,
   proactiveSettings,
+  proactiveSuggestions,
   projectWikiJobs,
   registeredDevices,
   resourceProjects,
@@ -46,6 +49,7 @@ import {
   workItems,
 } from "../../src/db/schema";
 import { asPlatform, runAsTenant } from "../../src/tenant/context";
+import { ENDED_KINDS } from "../../src/tenant/void-waiting";
 
 /** 一个人手上每一种排着队、正在做、等本人决定的活各一件，放在各自真的表里。 */
 export type Waiting = Awaited<ReturnType<typeof seedWaitingWork>>;
@@ -132,7 +136,13 @@ export async function seedWaitingWork(
     avatarSeed: "1",
     visibility: "private",
   });
-  await row(channels, { id: channelId, name: "群", description: "" });
+  await row(channels, {
+    id: channelId,
+    name: "群",
+    description: "",
+    lastMessage: "小赵 在等你批准",
+    lastMessageSourceId: `dispatch:${id("run-ask")}`,
+  });
 
   // 等着电脑上线的一步，和发出去了还没有结果的一步。
   const deviceKind = `runner.action/${person}/${device}`;
@@ -213,13 +223,25 @@ export async function seedWaitingWork(
     threadId,
     continuation: {},
   });
-  await row(staffingProposals, {
-    ownerId: person,
-    proposedByAgentId: agentId,
-    kind: "employee",
-    draft: {},
-    expiresAt: later,
-  });
+  for (const more of [
+    {},
+    {
+      status: "applying",
+      result: [{ step: "写说明", outcome: "done" }],
+    },
+    {
+      status: "partially_applied",
+      result: [{ step: "建员工", outcome: "done" }],
+    },
+  ])
+    await row(staffingProposals, {
+      ownerId: person,
+      proposedByAgentId: agentId,
+      kind: "employee",
+      draft: {},
+      expiresAt: later,
+      ...more,
+    });
 
   // 外部员工排着的一轮，和正在做的一轮；正在做的那轮里有一个允许了、还没告诉它的动作。
   const acpTurn = (turnId: string, status: string, prompt: unknown) =>
@@ -236,6 +258,12 @@ export async function seedWaitingWork(
     runRef: id("acp-run"),
   });
   await acpTurn(id("acp-running"), "running", { content: [] });
+  await row(groupBotThreads, {
+    ownerUserId: person,
+    channelId,
+    agentId,
+    threadId,
+  });
   await approval("acp-allowed", {
     runId: `acp:${id("acp-running")}`,
     status: "approved",
@@ -298,6 +326,13 @@ export async function seedWaitingWork(
     text: "还没给大家看的",
     details: { approvalId: id("ask") },
   });
+  // 员工在群里交给另一位员工的：排队的号码不是哪一句话的。
+  await item("group.turn", `${id("reply")}>third`, {
+    messageId: `${id("reply")}>third`,
+    channelId,
+    text: "@小孙 请核对",
+    agentIds: ["third"],
+  });
   const inbound = async (name: string, state: string) => {
     await row(deliveryInbox, {
       id: id(name),
@@ -347,6 +382,14 @@ export async function seedWaitingWork(
     code: "1",
     kind: "approval",
     refId: id("ask"),
+    state: "open",
+  });
+  await row(wechatPrompts, {
+    id: id("pick"),
+    userId: person,
+    code: "2",
+    kind: "pick_agent",
+    refId: id("pick"),
     state: "open",
   });
   await row(wechatBindAttempts, {
@@ -483,6 +526,16 @@ export async function seedWaitingWork(
     trigger: "schedule",
   });
   await item("proactive.run", id("round"), { settingId: id("setting") });
+  await row(proactiveSuggestions, {
+    id: id("found"),
+    ownerUserId: person,
+    agentId,
+    settingId: id("setting"),
+    runId: id("check-in"),
+    title: "查到一件事",
+    detail: "要你看一下",
+  });
+  await row(localLearningState, { nextRunAt: past });
   await row(memorySources, {
     id: id("source"),
     ownerUserId: person,
@@ -534,6 +587,12 @@ export async function seedWaitingWork(
     status: "needs_action",
     pendingApprovalId: id("question"),
   });
+  // 在跟的一件，头一轮还排着没开始。
+  await card(id("followed-queued"), { tracked: true });
+  await acpTurn(id("acp-followed"), "queued", {
+    content: [],
+    runRef: id("followed-queued"),
+  });
   await row(boardCards, {
     ownerUserId: person,
     title: "等人领",
@@ -584,6 +643,28 @@ export async function seedWaitingWork(
     status: "queued",
     waitingForDevice: true,
   });
+
+  // 早就试完了没做成的：队列就让它这样留着，它的原因和时间就是历史。
+  for (const [kind, attempts] of Object.entries({
+    ...ENDED_KINDS,
+    "proactive.task": 2,
+  }))
+    await item(
+      kind,
+      id(`spent-${kind}`),
+      {
+        ownerUserId: person,
+        actorId: person,
+        channelId,
+        messageId: id(`spent-${kind}`),
+        agentIds: [agentId],
+      },
+      {
+        attempts,
+        lastError: "电脑连不上",
+        updatedAt: new Date(Date.now() - 30 * 24 * 60 * MINUTE),
+      },
+    );
 
   return {
     person,
@@ -637,8 +718,14 @@ const OWNED: Record<string, [PgTable, (person: string) => SQL, string]> = {
     (p) => eq(groupMessagePrivate.ownerUserId, p),
     "message_id",
   ],
+  channels: [channels, (p) => eq(channels.tenantId, p), "id"],
   crews: [groupTaskRuns, (p) => eq(groupTaskRuns.tenantId, p), "id"],
   heartbeatRuns: [heartbeatRuns, (p) => eq(heartbeatRuns.ownerUserId, p), "id"],
+  learning: [
+    localLearningState,
+    (p) => eq(localLearningState.tenantId, p),
+    "tenant_id",
+  ],
   memorySources: [memorySources, (p) => eq(memorySources.ownerUserId, p), "id"],
   phoneTasks: [phoneTasks, (p) => eq(phoneTasks.ownerUserId, p), "id"],
   checkIns: [
@@ -672,6 +759,11 @@ const OWNED: Record<string, [PgTable, (person: string) => SQL, string]> = {
     "id",
   ],
   prompts: [wechatPrompts, (p) => eq(wechatPrompts.userId, p), "id"],
+  suggestions: [
+    proactiveSuggestions,
+    (p) => eq(proactiveSuggestions.ownerUserId, p),
+    "id",
+  ],
   queue: [workItems, (p) => eq(workItems.tenantId, p), "key"],
 };
 
@@ -703,7 +795,11 @@ export async function clearWaitingWork(database: Database, person: string) {
       .delete(automationTriggers)
       .where(eq(automationTriggers.tenantId, person));
     await database.delete(automations).where(eq(automations.tenantId, person));
-    await database.delete(tasks).where(and(eq(tasks.tenantId, person)));
+    await database.delete(tasks).where(eq(tasks.tenantId, person));
+    // 没有连到本人那一行的：留着的话，别的测试的巡查会先领到它们。
+    await database
+      .delete(computerWaits)
+      .where(eq(computerWaits.tenantId, person));
     await database.delete(users).where(eq(users.id, person));
     await database.delete(agents).where(eq(agents.tenantId, person));
     await database.delete(channels).where(eq(channels.tenantId, person));
@@ -729,11 +825,16 @@ const OPEN: Record<string, (row: Record<string, unknown>) => boolean> = {
   outbox: ({ state }) => state === "queued",
   phoneTasks: ({ status }) => status === "queued" || status === "running",
   proposals: ({ status }) => status === "pending",
-  prompts: ({ state }) => state === "open",
-  queue: ({ finishedAt, attempts, kind }) =>
+  prompts: ({ state, kind }) => state === "open" && kind === "pick_agent",
+  queue: ({ finishedAt, attempts, leaseUntil, kind }) =>
     finishedAt === null &&
-    !(kind === "proactive.task" && Number(attempts) >= 2) &&
-    !(kind === "heartbeat.run"),
+    kind !== "heartbeat.run" &&
+    // 次数用完、也没人拿着的，再没人会领。
+    (Number(attempts) <
+      (({ ...ENDED_KINDS, "proactive.task": 2 } as Record<string, number>)[
+        String(kind)
+      ] ?? Number.MAX_SAFE_INTEGER) ||
+      Number(leaseUntil) > Date.now()),
   routineRuns: ({ status }) => status === null || status === "waiting",
   signIns: ({ status }) => status === "pending",
   wikiJobs: ({ status }) => status === "queued" || status === "running",

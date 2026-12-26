@@ -35,6 +35,7 @@ import {
   accessHeldSince,
   accessNotRevoked,
   isAccessRevoked,
+  letBackIn,
 } from "../src/tenant/access";
 import { recordBan } from "../src/tenant/bans";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
@@ -337,10 +338,13 @@ async function inDirectory(userId: string, active: boolean) {
   await directory(userId, active);
 }
 
-/** 别人的事务正拿着停用记录的时候做一件事：等它卡在同一行上了，那笔事务才提交。 */
+/**
+ * 别人的事务正拿着这件事要用的一行的时候做它：等它卡在那一行上了，做 `stuck`，那笔事务才提交。
+ */
 async function meanwhile<T>(
   other: (transaction: Database) => Promise<unknown>,
   act: () => Promise<T>,
+  stuck: () => Promise<unknown> = async () => {},
 ): Promise<T> {
   const holding = Promise.withResolvers<void>();
   const waiting = Promise.withResolvers<void>();
@@ -359,11 +363,12 @@ async function meanwhile<T>(
     await Bun.sleep(10);
     const rows = await asPlatform(() =>
       elsewhere.execute(
-        sql`select 1 from pg_stat_activity where wait_event_type = 'Lock' and datname = current_database() and query like '%revoked_access%'`,
+        sql`select 1 from pg_stat_activity where wait_event_type = 'Lock' and datname = current_database()`,
       ),
     );
     blocked = rows.length > 0;
   }
+  await stuck();
   waiting.resolve();
   await committed;
   return acting.finally(() => elsewhere.$client.close());
@@ -789,6 +794,68 @@ const only = (accountOnly: boolean, initialAdminEmails: string[] = []) =>
   configureSignIn({ database, accountOnly, initialAdminEmails });
 afterEach(() => configureSignIn({}));
 
+/** 公司目录改他的邮箱，停用跟着人走；这笔事务还没提交。 */
+const renamed = (id: string) => async (transaction: Database) => {
+  const [from, to] = [`${id}@acme.test`, `new-${id}@acme.test`];
+  await transaction.update(users).set({ email: to }).where(eq(users.id, id));
+  await transaction
+    .update(revokedAccess)
+    .set({ email: to })
+    .where(eq(revokedAccess.email, from));
+};
+
+for (const [how, stop] of Object.entries({
+  移除: (id: string): Promise<unknown> => access(id, true),
+  暂停: (id: string): Promise<unknown> => operator(id, "suspend"),
+}))
+  test(`目录正改着他的邮箱，管理员这一刻${how}了他：停的是改完的邮箱，恢复得了`, async () => {
+    const id = await mailPerson(
+      `rename-${how === "移除" ? "remove" : "suspend"}`,
+    );
+    await meanwhile(renamed(id), () => stop(id));
+    expect(await banned(id)).toBe(true);
+    expect(await access(id, false)).toMatchObject({ revoked: false });
+    expect(await banned(id)).toBe(false);
+  });
+
+test("停着的人，目录正改着他的邮箱，管理员这一刻恢复了他：真的回来，活也作废", async () => {
+  const id = await mailPerson("rename-restore");
+  await seedWaitingWork(database, id);
+  await access(id, true);
+  expect(await meanwhile(renamed(id), () => access(id, false))).toMatchObject({
+    revoked: false,
+  });
+  expect(await banned(id)).toBe(false);
+  expect(stillOpen(await readWork(database, id))).toEqual([]);
+});
+
+test("两下恢复挤在一起：先的那下放了人，后的那下不动他回来以后新做的事", async () => {
+  const id = await mailPerson("twice");
+  await access(id, true);
+  const gate = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  // 后的那下来的时候，先的那下还没提交。
+  const first = letBackIn(database, id, async (transaction) => {
+    await transaction
+      .delete(revokedAccess)
+      .where(eq(revokedAccess.email, `${id}@acme.test`));
+    second.resolve();
+    await Bun.sleep(100);
+    return true;
+  });
+  await second.promise;
+  const late = letBackIn(database, id, async () => {
+    await gate.promise;
+    return true;
+  });
+  await first;
+  await seedWaitingWork(database, id, `${id}@acme.test`);
+  const fresh = await readWork(database, id);
+  gate.resolve();
+  await late;
+  expect(await readWork(database, id)).toEqual(fresh);
+});
+
 describe("只留熊宝账号登录", () => {
   test("绑着的账号停用，这个人就整个停着；启用以后，停用前发的不能接着用", async () => {
     const { id, accountId, cut, connects } = await boundPerson("only");
@@ -829,6 +896,32 @@ describe("只留熊宝账号登录", () => {
     expect(await held()).toBe(false);
     await Bun.sleep(2);
     expect(await accessHeldSince(database, id, Date.now())).toBe(true);
+  });
+
+  test("熊宝启用的那一下还没办完，又送来一件活：和停用前的一起作废，不留到回来以后做", async () => {
+    const { id, accountId, cut } = await boundPerson("only-late");
+    only(true);
+    await cut();
+    const key = `late-${id}`;
+    await meanwhile(
+      (transaction) =>
+        runAsTenant(id, () =>
+          transaction
+            .select()
+            .from(xiongbaoAccountLinks)
+            .where(eq(xiongbaoAccountLinks.userId, id))
+            .for("update"),
+        ),
+      () => account(accountId, false),
+      () =>
+        runAsTenant(id, () =>
+          database
+            .insert(workItems)
+            .values({ tenantId: id, kind: "bot.wakeup", key, payload: {} }),
+        ),
+    );
+    expect(await banned(id)).toBe(false);
+    expect(stillOpen(await readWork(database, id))).toEqual([]);
   });
 
   test("管理员恢复一位熊宝也停着的老用户：本站这边解除了，人还没回来，审计写明；熊宝启用了才写回来", async () => {

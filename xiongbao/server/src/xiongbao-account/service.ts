@@ -13,7 +13,7 @@ import {
   restoreTenant,
   suspendTenant,
 } from "../platform/store";
-import { endEarlierAccess, isAccessRevoked } from "../tenant/access";
+import { isAccessRevoked, letBackIn } from "../tenant/access";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import {
   type AccountClient,
@@ -99,9 +99,10 @@ export function createAccountService(deps: {
     userId: string,
     set: Partial<typeof xiongbaoAccountLinks.$inferInsert>,
     onlyIf?: SQL,
+    on: Pick<Database, "update"> = database,
   ): Promise<boolean> {
     const rows = await runAsTenant(userId, () =>
-      database
+      on
         .update(xiongbaoAccountLinks)
         .set(set)
         .where(and(eq(xiongbaoAccountLinks.userId, userId), onlyIf))
@@ -268,18 +269,22 @@ export function createAccountService(deps: {
     const userId = link?.userId ?? (await userFor(account));
     // 只留了熊宝账号登录时，绑着它的人停用名单里可能没有：记下「正常」就回来了，下面没有名单可解除，先记住。
     const wasOut = link?.disabled && (await isAccessRevoked(database, userId));
-    // 停用前发出去的，在记下「正常」以前作废。只留了熊宝账号登录时，绑着它的人也是整个停着，停用名单里却没有他，
-    // 记下「正常」就放回来了。
-    if (link?.disabled) await endEarlierAccess(database, userId);
+    // 要问账号服务的先问完，下面记下「正常」和作废停用前的是一步，中间不隔着别的。
     await syncPlan(userId, account.id);
-    const marked = await mark(
-      userId,
-      { disabled: false, userName: account.userName, checkedAt: now() },
-      or(
-        eq(xiongbaoAccountLinks.disabled, false),
-        lte(xiongbaoAccountLinks.checkedAt, asked),
-      ),
-    );
+    const normal = (on: Pick<Database, "update">) =>
+      mark(
+        userId,
+        { disabled: false, userName: account.userName, checkedAt: now() },
+        or(
+          eq(xiongbaoAccountLinks.disabled, false),
+          lte(xiongbaoAccountLinks.checkedAt, asked),
+        ),
+        on,
+      );
+    // 只留了熊宝账号登录时，绑着它的人也是整个停着，停用名单里却没有他，记下「正常」就放回来了。
+    const marked = link?.disabled
+      ? await letBackIn(database, userId, normal)
+      : await normal(database);
     if (!marked) throw new AccountRefusedError("disabled");
     // 记下「正常」以后才放人：更晚问的答「停用」时上面就拒绝了，人一直停着。中途断了，下次核对再放。
     const back = await restoreTenant(database, userId, ACCOUNT_REVOKER);

@@ -22,6 +22,7 @@ import {
   createDecisionWaits,
   DECISION_KIND,
 } from "../src/approvals/decision-waits";
+import { createPersonResponseTick } from "../src/approvals/person-response-sweep";
 import { waitForReplyInTranscript } from "../src/approvals/reply-in-transcript";
 import {
   CONTINUATION_FAILED,
@@ -50,6 +51,7 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import type { AttentionResponse } from "../src/proactive/contracts";
 import { createProactiveStore } from "../src/proactive/store";
 import type { ResponsibilityStore } from "../src/responsibilities/types";
@@ -60,7 +62,9 @@ import { createTaskRunner } from "../src/tasks/runner";
 import { PROACTIVE_TASK_KIND } from "../src/tasks/state";
 import { createTaskStore } from "../src/tasks/store";
 import { createTaskTurn } from "../src/tasks/turn";
+import { accessLost } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { afterAll, test } from "./support/platform-frame";
@@ -1554,6 +1558,320 @@ describe("carried on after the person decides", () => {
     expect(told).toEqual([true]);
     expect(await conversation(task.channelId)).toMatchObject({
       lastMessage: whole,
+    });
+  });
+});
+
+/* ------------------------------------------------------------------------------------------------
+ * What a task was waiting on when its person's account was disabled is void once they are back.
+ * ---------------------------------------------------------------------------------------------- */
+
+describe("a task left waiting when its person's account was disabled", () => {
+  /** `meanwhile`: the loops go on asking for work while the person is out. */
+  const disabledAndBack = async (
+    owner: AgentActor,
+    meanwhile?: () => Promise<unknown>,
+  ) => {
+    await suspendTenant(database, owner.id, { id: "admin" });
+    await meanwhile?.();
+    expect(await restoreTenant(database, owner.id)).toMatchObject({
+      lifted: true,
+      heldBy: null,
+    });
+  };
+  /** A task whose Bot asked something in words, and is waiting on nothing the server knows of yet. */
+  const spoken = async () => {
+    const { owner, botId, item } = await seed();
+    script = (input) => reply(input, "Which launch date should I use?");
+    const task = await start(owner, item.id);
+    await tasks.idle();
+    const { threadId } = await taskStore.get(owner.id, task.id);
+    if (!threadId) throw new Error("The task has no thread.");
+    return { owner, botId, task, threadId };
+  };
+  type Spoken = Awaited<ReturnType<typeof spoken>>;
+  const question = ({ owner, botId, task, threadId }: Spoken) => ({
+    actorId: owner.id,
+    botId,
+    channelId: task.channelId,
+    threadId,
+    runId: `task-${task.id}`,
+    question: "Which launch date should I use?",
+    mode: "completed_question",
+  });
+  /** The person's answer, queued to be given to the Bot, as answering the question leaves it. */
+  const answered = async (asked: Spoken) => {
+    const key = `${prefix}-answer-${randomUUID()}`;
+    await asOwner(asked.owner, () =>
+      queue.offer({
+        kind: "person.response",
+        key,
+        payload: {
+          ownerUserId: asked.owner.id,
+          question: question(asked),
+          response: "Friday.",
+          threadId: asked.threadId,
+        },
+      }),
+    );
+    return and(eq(workItems.kind, "person.response"), eq(workItems.key, key));
+  };
+
+  /** The loop that gives answers to the Bot, as index.ts builds it. `run`: what the answer's turn does. */
+  const giveAnswers = (
+    run: () => Promise<{ replyText: string }> = async () => {
+      throw new Error("Nothing may run for somebody who is out.");
+    },
+  ) =>
+    createPersonResponseTick({
+      approvalQueue: queue,
+      personResponseOwner: `${prefix}-answers`,
+      authoriseQuestion: async () => undefined,
+      approvalContinuationRunner: run,
+      responsibilityStore: {} as ResponsibilityStore,
+      responsibilityAnswerTurn: () => {
+        throw new Error("No responsibility asked these.");
+      },
+      sourceForCoordinationRun: async () => null,
+      channelStore,
+      actorFor,
+      notify: async () => undefined,
+      accessLost: (userId) => accessLost(database, userId),
+    });
+  const decided = async (decision: "allow_once" | "deny") => {
+    const waiting = await waitingOnApproval("I sent your reply to Sam.");
+    await asOwner(waiting.owner, () =>
+      approvalService.decide(
+        waiting.owner.id,
+        waiting.request.id,
+        decision,
+        "web",
+      ),
+    );
+    return { ...waiting, meanwhile: resumeApproval };
+  };
+
+  const LEFT: Record<
+    string,
+    () => Promise<{
+      owner: AgentActor;
+      task: { id: string };
+      meanwhile?: () => Promise<unknown>;
+    }>
+  > = {
+    "an action allowed, met by the loop while they were out": () =>
+      decided("allow_once"),
+    "an action declined, met by the loop while they were out": () =>
+      decided("deny"),
+    "an answer met by the loop while they were out": async () => {
+      const asked = await spoken();
+      await answered(asked);
+      return { ...asked, meanwhile: giveAnswers() };
+    },
+    "an action to allow": () => waitingOnApproval("I sent your reply to Sam."),
+    "an action allowed and not carried out": async () => {
+      const waiting = await waitingOnApproval("I sent your reply to Sam.");
+      await asOwner(waiting.owner, () =>
+        approvalService.decide(
+          waiting.owner.id,
+          waiting.request.id,
+          "allow_once",
+          "web",
+        ),
+      );
+      return waiting;
+    },
+    "a question": async () => {
+      const asked = await spoken();
+      await asOwner(asked.owner, () =>
+        queue.offer({
+          kind: "person.question",
+          key: `${prefix}-question-${randomUUID()}`,
+          payload: question(asked),
+        }),
+      );
+      return asked;
+    },
+    "a card to fill in": async () => {
+      const asked = await spoken();
+      await asOwner(asked.owner, () =>
+        createDecisionWaits(database).opened({
+          threadId: asked.threadId,
+          runId: randomUUID(),
+          botId: asked.botId,
+          calls: [
+            {
+              toolCallId: `${prefix}-form-${randomUUID()}`,
+              toolName: "askForm",
+              title: "Plan your next project",
+            },
+          ],
+        }),
+      );
+      return asked;
+    },
+    "an answer not given to the Bot yet": async () => {
+      const asked = await spoken();
+      await answered(asked);
+      return asked;
+    },
+    "an answer the Bot was being given": async () => {
+      const asked = await spoken();
+      await database
+        .update(workItems)
+        .set({
+          attempts: 1,
+          claimedBy: "a-worker",
+          leaseUntil: sql`now() + interval '1 minute'`,
+        })
+        .where(await answered(asked));
+      return asked;
+    },
+  };
+
+  test.each(Object.keys(LEFT))(
+    "%s: reads failed with the reason, and Try again starts it over",
+    async (left) => {
+      const { owner, task, meanwhile } = await (
+        LEFT[left] as (typeof LEFT)[string]
+      )();
+      expect(["needs_input", "working"]).toContain(
+        (await taskStore.get(owner.id, task.id)).status,
+      );
+
+      const unsent = sent.length;
+      await disabledAndBack(owner, meanwhile);
+      expect(sent.length).toBe(unsent);
+
+      expect(await taskStore.get(owner.id, task.id)).toMatchObject({
+        status: "failed",
+        failure: VOIDED_REASON,
+        failedAt: expect.any(String),
+        // What it asked for is not there to be answered any more.
+        next: null,
+      });
+      expect(await tasks.counts(owner.id)).toMatchObject([
+        { needsInput: 0, ready: 0, failed: 1 },
+      ]);
+
+      const before = sent.length;
+      const from = asked.length;
+      script = (input) => reply(input, "The reply to Sam is drafted.");
+      expect((await call(owner.id, `/${task.id}/again`, "POST")).status).toBe(
+        200,
+      );
+      await tasks.idle();
+      expect(asked.length - from).toBe(1);
+      expect(sent.length).toBe(before);
+      expect(await taskStore.get(owner.id, task.id)).toMatchObject({
+        status: "ready_for_review",
+        failure: null,
+        next: "The reply to Sam is drafted.",
+      });
+    },
+  );
+
+  test("goes on once the person speaks there, and can be marked done with its reason kept", async () => {
+    const { owner, task } = await waitingOnApproval("I sent it.");
+    await disabledAndBack(owner);
+
+    expect(await taskStore.resolve(owner.id, task.id)).toMatchObject({
+      status: "resolved",
+      failure: VOIDED_REASON,
+    });
+    expect(await taskStore.reopen(owner.id, task.id)).toMatchObject({
+      status: "failed",
+      failure: VOIDED_REASON,
+    });
+
+    await Bun.sleep(5);
+    await channelStore.recordActivity(owner, task.channelId, {
+      text: "Send it after all.",
+      agentId: null,
+      at: new Date(),
+    });
+    expect(await taskStore.get(owner.id, task.id)).toMatchObject({
+      status: "ready_for_review",
+      failure: null,
+    });
+  });
+
+  test("the person was done with it before: it stays done, with nothing to say about it", async () => {
+    const { owner, task } = await waitingOnApproval("I sent it.");
+    expect((await taskStore.resolve(owner.id, task.id)).status).toBe(
+      "resolved",
+    );
+    await disabledAndBack(owner);
+    expect(await taskStore.get(owner.id, task.id)).toMatchObject({
+      status: "resolved",
+      failure: null,
+    });
+  });
+
+  test("an answer whose turn the disable stopped partway reads the same", async () => {
+    const left = await spoken();
+    const row = await answered(left);
+    const logged = spyOn(console, "error").mockImplementation(() => undefined);
+    await giveAnswers(async () => {
+      await suspendTenant(database, left.owner.id, { id: "admin" });
+      throw new Error("The Bot is paused, so it did not run.");
+    })().finally(() => logged.mockRestore());
+    expect(
+      await database
+        .select({ why: workItems.lastError, over: workItems.finishedAt })
+        .from(workItems)
+        .where(row),
+    ).toEqual([{ why: VOIDED_REASON, over: expect.any(Date) }]);
+    await restoreTenant(database, left.owner.id);
+    expect(await taskStore.get(left.owner.id, left.task.id)).toMatchObject({
+      status: "failed",
+      failure: VOIDED_REASON,
+    });
+  });
+
+  test("an answer being carried on, with something said in the conversation since, takes nothing from it", async () => {
+    const left = await spoken();
+    const row = await answered(left);
+    await database
+      .update(workItems)
+      .set({
+        attempts: 1,
+        claimedBy: "a-worker",
+        leaseUntil: sql`now() + interval '1 minute'`,
+      })
+      .where(row);
+    await Bun.sleep(5);
+    await channelStore.recordActivity(
+      left.owner,
+      left.task.channelId,
+      {
+        text: "The launch plan is ready.",
+        agentId: left.botId,
+        at: new Date(),
+      },
+      { id: `run-${randomUUID()}` },
+    );
+    await disabledAndBack(left.owner);
+    expect(
+      await database
+        .select({ why: workItems.lastError })
+        .from(workItems)
+        .where(row),
+    ).toEqual([{ why: VOIDED_REASON }]);
+    expect(await taskStore.get(left.owner.id, left.task.id)).toMatchObject({
+      status: "ready_for_review",
+      failure: null,
+      next: "The launch plan is ready.",
+    });
+  });
+
+  test("work that had ended is left as it was, whatever else of theirs was void", async () => {
+    const { owner, task } = await spoken();
+    await disabledAndBack(owner);
+    expect(await taskStore.get(owner.id, task.id)).toMatchObject({
+      status: "ready_for_review",
+      failure: null,
+      next: "Which launch date should I use?",
     });
   });
 });

@@ -1,7 +1,7 @@
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { computerWaits } from "../db/schema/computer-waits";
-import { runAsTenant } from "../tenant/context";
+import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
 import type { ComputerSeat } from "./computer-key";
 import type { ComputerGateway } from "./gateway";
 
@@ -349,7 +349,9 @@ export function createComputerWaitSweep(deps: {
       const due = await deps.store.claimDue({ limit: deps.batch ?? 10 });
       const started: Promise<void>[] = [];
       for (const wait of due) {
-        const one = runAsTenant(wait.tenantId, async () => {
+        const { tenantId, createdAt } = wait;
+        // The computer is read over the network: the person may be out and back in meanwhile.
+        const one = runWaitingAsTenant(tenantId, createdAt, async () => {
           let reading: Reading;
           try {
             const seat = await deps.gateway.seatFor(

@@ -21,7 +21,7 @@ import {
 } from "../db/schema";
 import { accountEmail } from "../xiongbao-account/identity";
 import { lockedOutByAccount } from "../xiongbao-account/sign-in";
-import { endEarlierAccess } from "./access";
+import { letBackIn } from "./access";
 import { runAsTenant } from "./context";
 
 /**
@@ -121,6 +121,8 @@ export async function heldOutside(
  *
  * A row left as it was is locked all the same until the caller's transaction ends, so a ban being
  * lifted at that moment waits, and then finds what this one was about (`liftBan`).
+ *
+ * By address, for a caller who has just written it or reads it locked; for anybody else `banPerson`.
  */
 export async function recordBan(
   database: Statements,
@@ -150,6 +152,24 @@ export async function recordBan(
   return written.length > 0;
 }
 
+/**
+ * The same for whoever this is now, in the caller's transaction. Their address is locked while the ban is
+ * written: the company directory may be changing it at this moment, and a ban on the old one would keep
+ * nobody out. Null when there is no such person.
+ */
+export async function banPerson(
+  transaction: Statements,
+  userId: string,
+  revokedBy: string,
+): Promise<boolean | null> {
+  const [person] = await transaction
+    .select({ email: users.email })
+    .from(users)
+    .where(eq(users.id, userId))
+    .for("share");
+  return person ? recordBan(transaction, person.email, revokedBy) : null;
+}
+
 export type Lifted = {
   /** Whether this side had them out, and does not any more. */
   lifted: boolean;
@@ -161,23 +181,23 @@ export type Lifted = {
  * Lift one side's ban. `here` is an administrator's word, which also clears away one that is written
  * down for another side and that side no longer means.
  *
- * `list` is where the deny-list and the person's address are read and written, for a caller already in
- * a transaction that changed either. Null when there is no such person.
+ * A caller already in a transaction that changed the deny-list or the person's address passes that as
+ * `database`. Null when there is no such person.
  */
 export async function liftBan(
   database: Database,
   userId: string,
   side: BanSide,
-  list: Statements = database,
 ): Promise<Lifted | null> {
   return runAsTenant("platform", async () => {
-    const [user] = await list
-      .select({ email: users.email })
-      .from(users)
-      .where(eq(users.id, userId))
-      .limit(1);
-    if (!user) return null;
-    const theirs = eq(revokedAccess.email, normalize(user.email));
+    const addressNow = async () => {
+      const [user] = await database
+        .select({ email: users.email })
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
+      return user && normalize(user.email);
+    };
 
     /** The other side that has them out, asked now. The one speaking says it does not. */
     const others = async (): Promise<OutsideSide | null> => {
@@ -210,19 +230,25 @@ export async function liftBan(
     /** The side this one's ban was written over to, once it was. */
     let handed: OutsideSide | null = null;
     for (;;) {
+      const address = await addressNow();
+      if (address === undefined) return null;
+      const theirs = eq(revokedAccess.email, address);
       // Locked, so that this waits for a side that is at the same row in a transaction of its own, and
       // a side that finds a row which is not its own keeps the next one waiting until it has committed.
-      const [ban] = await list
+      const [ban] = await database
         .select({ revokedBy: revokedAccess.revokedBy })
         .from(revokedAccess)
         .where(theirs)
         .limit(1)
         .for("update");
-      if (!ban)
+      if (!ban) {
+        // The directory changed their address in between, and took the ban along.
+        if ((await addressNow()) !== address) continue;
         return {
           lifted: handed !== null,
           heldBy: handed ? await lockedOut() : null,
         };
+      }
       const now = banSide(ban.revokedBy);
       if (side !== "here" && now !== side && now !== handed)
         return { lifted: handed !== null, heldBy: now };
@@ -231,7 +257,7 @@ export async function liftBan(
       const left = await others();
       if (left) {
         if (left === now) return { lifted: handed !== null, heldBy: left };
-        const passed = await list
+        const passed = await database
           .update(revokedAccess)
           .set({ revokedBy: REVOKERS[left], revokedAt: new Date() })
           .where(asRead)
@@ -240,18 +266,23 @@ export async function liftBan(
         if (passed.length > 0) handed = left;
         continue;
       }
-      // Before the ban goes, so that nothing handed out before it works again.
-      await endEarlierAccess(database, userId);
-      const gone = await list
-        .delete(revokedAccess)
-        .where(asRead)
-        .returning({ email: revokedAccess.email });
+      // With what was handed out before it, so that none of that works again.
+      const gone = await letBackIn(database, userId, async (transaction) => {
+        const rows = await transaction
+          .delete(revokedAccess)
+          .where(asRead)
+          .returning({ email: revokedAccess.email });
+        return rows.length > 0;
+      });
       // Somebody else wrote the row meanwhile: look again.
-      if (gone.length === 0) continue;
+      if (!gone) continue;
       // One of the other sides may have taken their access away in between, and left the row as it was
       // because there was one.
       const since = await others();
-      if (since) await recordBan(list, user.email, REVOKERS[since]);
+      if (since)
+        await database.transaction((transaction) =>
+          banPerson(transaction, userId, REVOKERS[since]),
+        );
       return { lifted: true, heldBy: since ?? (await lockedOut()) };
     }
   });

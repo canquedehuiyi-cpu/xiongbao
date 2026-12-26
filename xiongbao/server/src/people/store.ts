@@ -15,11 +15,11 @@ import {
   users,
 } from "../db/schema";
 import {
+  banPerson,
   heldOutside,
   type Lifted,
   liftBan,
   type OutsideSide,
-  recordBan,
 } from "../tenant/bans";
 
 /**
@@ -331,15 +331,9 @@ export function createPeopleStore(
      * expire, which can be days.
      */
     async revoke(userId, revokedBy) {
-      const [user] = await database
-        .select({ email: users.email })
-        .from(users)
-        .where(eq(users.id, userId))
-        .limit(1);
-      if (!user) return false;
-
       return database.transaction(async (tx) => {
-        const recorded = await recordBan(tx, user.email, revokedBy);
+        const recorded = await banPerson(tx, userId, revokedBy);
+        if (recorded === null) return false;
         await tx.delete(sessions).where(eq(sessions.userId, userId));
         return recorded;
       });

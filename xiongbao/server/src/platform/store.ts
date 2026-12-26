@@ -8,12 +8,12 @@ import {
   users,
 } from "../db/schema";
 import {
+  banPerson,
   banSide,
   heldOutside,
   type Lifted,
   liftBan,
   type OutsideSide,
-  recordBan,
 } from "../tenant/bans";
 import { runAsTenant } from "../tenant/context";
 
@@ -81,14 +81,13 @@ export async function suspendTenant(
   operator: { id: string; email?: string },
 ): Promise<boolean> {
   return runAsTenant("platform", async () => {
-    const [user] = await database
-      .select({ email: users.email })
-      .from(users)
-      .where(eq(users.id, userId))
-      .limit(1);
-    if (!user) return false;
-    await recordBan(database, user.email, operator.id);
-    await database.delete(sessions).where(eq(sessions.userId, userId));
+    const found = await database.transaction(async (transaction) => {
+      if ((await banPerson(transaction, userId, operator.id)) === null)
+        return false;
+      await transaction.delete(sessions).where(eq(sessions.userId, userId));
+      return true;
+    });
+    if (!found) return false;
     // Frozen here, not merely blocked at sign-in: a suspended tenant's
     // schedule must not keep spending model credit while nobody is watching.
     await database

@@ -5216,6 +5216,7 @@ await startupLifecycle.run(async (startup) => {
       ? { wechatWindow: createWechatWindow({ wechat: wechatStore }) }
       : {}),
     authoriseScope: authoriseDeliveryScope,
+    accessLost: (userId) => accessLost(database, userId),
     scopeFor: deliveryScopeFor,
     notifyEvent: (event) => responsibilityEngine.ingest(event),
     runTurn: async (input) => {
@@ -6653,6 +6654,7 @@ await startupLifecycle.run(async (startup) => {
           actorFor,
           notify: (scope, input) => deliveryNotifications(scope, input),
           board: taskProjector,
+          accessLost: (userId) => accessLost(database, userId),
         }),
         2_000,
       ),

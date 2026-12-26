@@ -6,6 +6,11 @@ import { appendTaskEvent } from "./events";
 /** The `reason` on a card's `run_failed` line: its account was taken away here, so no round starts by itself. */
 export const ACCOUNT_CUT = "account_cut";
 
+/** Whether this line of a card's is the one that says so. */
+export const saysHeld = (line: { kind: string; detail: unknown }) =>
+  line.kind === "run_failed" &&
+  (line.detail as { reason?: unknown } | null)?.reason === ACCOUNT_CUT;
+
 /**
  * Hold every followed card still with an employee, when its person's account was disabled: the card and
  * what is in it stay as they are (only the person ends a followed card), but the delivery checker starts

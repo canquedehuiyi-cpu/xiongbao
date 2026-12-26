@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { inArray } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { createActivityStore } from "../src/activity/activity";
 import {
   BotPausedError,
@@ -13,10 +13,23 @@ import { createApprovalQuestions } from "../src/approvals/questions";
 import { createAutomationStore } from "../src/automations/store";
 import { dispatchClaimedAutomations } from "../src/automations/sweep";
 import { createDatabase } from "../src/db/client";
-import { revokedAccess } from "../src/db/schema";
+import {
+  acpTurns,
+  channelMemberships,
+  channels,
+  groupBotThreads,
+  groupMessages,
+  responsibilities,
+  responsibilityRuns,
+  revokedAccess,
+  teamBotConsents,
+  workItems,
+} from "../src/db/schema";
+import { TEAM_TENANT } from "../src/db/schema/tenant";
 import { createDeviceQueue } from "../src/devices/queue";
 import { queuedResultText } from "../src/devices/queued-results";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createRoutineStore } from "../src/routines/store";
 import { dispatchClaimedRoutines } from "../src/routines/sweep";
 import { accessLost, isAccessRevoked } from "../src/tenant/access";
@@ -47,6 +60,7 @@ import {
  * 真的数据库，每一种活各一件，放在各自的表里。
  */
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
+const KINDS = Object.keys(ENDED_KINDS) as (keyof typeof ENDED_KINDS)[];
 const suite = randomUUID().slice(0, 8);
 const out = `void-out-${suite}`;
 const bystander = `void-by-${suite}`;
@@ -104,7 +118,8 @@ describe("停用一下马上恢复", () => {
       id("unsent"),
     ];
     for (const row of work.queue.filter(
-      ({ key }) => !kept.includes(String(key)),
+      ({ key }) =>
+        !kept.includes(String(key)) && !String(key).startsWith("spent-"),
     ))
       expect(row).toMatchObject({
         finishedAt: expect.any(Date),
@@ -125,6 +140,17 @@ describe("停用一下马上恢复", () => {
       claimedBy: null,
       lastError: VOIDED_REASON,
     });
+  });
+
+  test("早就试完了没做成的一件也不动：原来的原因和时间就是历史", () => {
+    const spent = (from: Work) =>
+      from.queue.filter(({ key }) => String(key).startsWith("spent-"));
+    expect(spent(work)).toHaveLength(KINDS.length + 1);
+    expect(spent(work)).toEqual(spent(before));
+    // 早就没做成的一轮群聊，也不在群里再补一句。
+    expect(
+      work.groupMessages.filter(({ id }) => String(id).startsWith("spent-")),
+    ).toEqual([]);
   });
 
   test("等着电脑上线的一步不发了；已经发给电脑的不动", () => {
@@ -176,11 +202,35 @@ describe("停用一下马上恢复", () => {
     expect(work.computerWaits).toMatchObject([
       { status: "done", leaseUntil: null },
     ]);
-    expect(work.proposals).toMatchObject([{ status: "discarded" }]);
+    // 作废的提案看得到原因；做过的几步留着。
+    const why = { step: "作废", outcome: "failed", message: VOIDED_REASON };
+    expect(work.proposals.map(({ status }) => status)).toEqual([
+      "discarded",
+      "discarded",
+      "discarded",
+    ]);
+    expect(work.proposals.map(({ result }) => result)).toContainEqual([why]);
+    for (const step of ["写说明", "建员工"])
+      expect(work.proposals.map(({ result }) => result)).toContainEqual([
+        { step, outcome: "done" },
+        why,
+      ]);
+    // 对话列表里那句「在等你批准」不再叫人去批。
+    expect(work.channels).toMatchObject([{ lastMessage: VOIDED_REASON }]);
   });
 
-  test("外部员工排着的一轮不发，正在做的一轮算中断", () => {
+  test("外部员工排着的一轮不发，正在做的一轮算中断，群里各有一句话", () => {
     const { id } = seeded;
+    for (const turn of ["acp-queued", "acp-running"])
+      expect(
+        one(work.groupMessages, { id: `${id(turn)}:voided` }),
+      ).toMatchObject({
+        channelId: seeded.channelId,
+        agentId: seeded.agentId,
+        threadId: seeded.threadId,
+        status: "failed",
+        text: VOIDED_IN_GROUP,
+      });
     expect(one(work.acpTurns, { turnId: id("acp-queued") }).status).toBe(
       "cancelled",
     );
@@ -262,6 +312,10 @@ describe("停用一下马上恢复", () => {
     expect(
       Number((work.memorySources[0] as { nextSyncAt: Date }).nextSyncAt),
     ).toBeGreaterThan(soon);
+    // 本地学习每天一次，花的也是本人的额度。
+    expect(
+      Number((work.learning[0] as { nextRunAt: Date }).nextRunAt),
+    ).toBeGreaterThan(soon + 23 * 60 * 60_000);
     // 心跳靠这一行接着排下一次：留着，领到时只排下一次，不做事。
     expect(one(work.queue, { key: id("beat") })).toMatchObject({
       finishedAt: null,
@@ -298,6 +352,10 @@ describe("停用一下马上恢复", () => {
         text: VOIDED_IN_GROUP,
         channelId: seeded.channelId,
       });
+    // 员工在群里交给另一位员工的那一件，也有一句。
+    expect(
+      one(work.groupMessages, { id: `${seeded.id("reply")}>third:third` }),
+    ).toMatchObject({ status: "failed", text: VOIDED_IN_GROUP });
     expect(VOIDED_IN_GROUP).not.toContain("账号");
     expect(work.groupPrivate).toEqual([]);
     expect(one(work.groupMessages, { id: messageId })).toEqual(
@@ -320,9 +378,17 @@ describe("停用一下马上恢复", () => {
     expect(one(work.queue, { key: id("sending") })).toEqual(
       one(before.queue, { key: id("sending") }),
     );
-    expect(work.prompts).toMatchObject([{ state: "done" }]);
+    // 回「1」还认得出是在答哪一条，才说得出它作废了；拿着一句旧话等着选员工的收掉。
+    expect(one(work.prompts, { kind: "approval" }).state).toBe("open");
+    expect(one(work.prompts, { kind: "pick_agent" }).state).toBe("done");
     expect(work.bindAttempts).toMatchObject([{ status: "expired" }]);
-    expect(work.pings).toMatchObject([{ offeredAt: expect.any(Date) }]);
+    // 写好没发的通知，和还没轮到通知的一件：都不再发给本人，事情还在列表里。
+    expect(work.pings).toHaveLength(2);
+    for (const ping of work.pings)
+      expect(ping).toMatchObject({ offeredAt: expect.any(Date) });
+    expect(work.suggestions).toMatchObject([
+      { status: "open", pingId: expect.any(String), deliveredAt: null },
+    ]);
     expect(work.phoneTasks).toMatchObject([
       { status: "failed", errorCode: "account_disabled" },
     ]);
@@ -342,14 +408,18 @@ describe("停用一下马上恢复", () => {
     expect(one(work.cards, { runRef: id("done-run") })).toEqual(
       one(before.cards, { runRef: id("done-run") }),
     );
-    for (const followed of [seeded.followed, seeded.followedWaiting])
+    for (const followed of [
+      seeded.followed,
+      seeded.followedWaiting,
+      String(one(before.cards, { runRef: id("followed-queued") }).id),
+    ])
       expect(one(work.cards, { id: followed })).toMatchObject({
         status: "running",
         lastError: VOIDED_REASON,
         pendingApprovalId: null,
         activeRunRef: null,
       });
-    expect(work.taskEvents).toHaveLength(2);
+    expect(work.taskEvents).toHaveLength(3);
     for (const line of work.taskEvents)
       expect(line).toMatchObject({
         kind: "run_failed",
@@ -404,6 +474,10 @@ describe("停用一下马上恢复", () => {
     const { id } = seeded;
     expect(one(work.cards, { runRef: id("dispatch") }).quotaUnits).toBe(0);
     expect(one(work.cards, { runRef: id("chat-run") }).quotaUnits).toBe(1);
+    // 在跟的卡还开着，接着做它不再另算一次，所以不退。
+    expect(one(work.cards, { runRef: id("followed-queued") }).quotaUnits).toBe(
+      1,
+    );
   });
 
   test("恢复过的人再点一次恢复，什么都不变，新交代的活也不动", async () => {
@@ -435,9 +509,17 @@ test("重启过也一样：停用以后换了一个进程，由它恢复，恢�
   const after = createDatabase(testDatabaseUrl(), TEST_POOL);
   expect(stillOpen(await readWork(after, person))).toEqual([]);
   const queue = createWorkQueue(after);
-  for (const kind of ENDED_KINDS)
+  for (const kind of KINDS)
     expect(
-      (await queue.claim({ kind, owner: "after", leaseMs: 1000, limit: 100 }))
+      (
+        await queue.claim({
+          kind,
+          owner: "after",
+          leaseMs: 1000,
+          limit: 100,
+          maxAttempts: ENDED_KINDS[kind],
+        })
+      )
         .filter(({ tenantId }) => tenantId === person)
         .map(({ key }) => key)
         // 动过手的和正在发的，留给它们自己的巡查收尾。
@@ -473,6 +555,282 @@ test("恢复没做成，人就还停着，活也一件没动", async () => {
   expect(await readWork(database, person)).toEqual(before);
 });
 
+test("同事在公用的群里问了停用的人雇的外部员工：群里说得出这一轮没接着做，不说是谁停用了", async () => {
+  const { person, agentId, device } = await seed("hirer");
+  const { person: colleague } = await seed("colleague");
+  const channelId = `team-${suite}`;
+  const threadId = `team-thread-${suite}`;
+  await asPlatform(async () => {
+    await database.insert(channels).values({
+      id: channelId,
+      tenantId: TEAM_TENANT,
+      name: "大家的群",
+      description: "",
+    });
+    await database
+      .insert(channelMemberships)
+      .values({ channelId, userId: colleague, tenantId: TEAM_TENANT });
+  });
+  try {
+    await runAsTenant(colleague, () =>
+      database.insert(groupBotThreads).values({
+        ownerUserId: colleague,
+        channelId,
+        agentId,
+        threadId,
+      }),
+    );
+    // 排在雇它的人名下，等他的电脑上线。
+    await runAsTenant(person, () =>
+      database.insert(acpTurns).values({
+        agentId,
+        threadId,
+        deviceId: device,
+        turnId: `asked-${suite}`,
+        status: "queued",
+        prompt: { content: [] },
+      } as never),
+    );
+    const theirs = await readWork(database, colleague);
+    await suspend(person);
+    await restore(person);
+    const said = await asPlatform(() =>
+      database
+        .select()
+        .from(groupMessages)
+        .where(eq(groupMessages.channelId, channelId)),
+    );
+    expect(said).toMatchObject([
+      {
+        tenantId: TEAM_TENANT,
+        ownerUserId: colleague,
+        agentId,
+        threadId,
+        status: "failed",
+        text: VOIDED_IN_GROUP,
+      },
+    ]);
+    const { groupMessages: now, ...rest } = await readWork(database, colleague);
+    const { groupMessages: then, ...untouched } = theirs;
+    expect(rest).toEqual(untouched);
+    expect(now).toHaveLength(then.length + 1);
+  } finally {
+    await asPlatform(() =>
+      database.delete(channels).where(eq(channels.id, channelId)),
+    );
+  }
+});
+
+test("「允许一次」没用掉的作废，「总是允许」留着", async () => {
+  const { person, agentId } = await seed("consent");
+  const consents = () =>
+    runAsTenant(person, () =>
+      database
+        .select({ decision: teamBotConsents.decision })
+        .from(teamBotConsents)
+        .where(eq(teamBotConsents.userId, person)),
+    );
+  await runAsTenant(person, () =>
+    database.insert(teamBotConsents).values([
+      { userId: person, agentId, serverId: "mail", decision: "once" },
+      { userId: person, agentId, serverId: "drive", decision: "always" },
+    ]),
+  );
+  await suspend(person);
+  expect(await consents()).toHaveLength(2);
+  await restore(person);
+  expect(await consents()).toEqual([{ decision: "always" }]);
+});
+
+test("服务器和数据库的钟差一小时：恢复以后新交代的照做，停用前的照样算停用前的", async () => {
+  const real = Date.now;
+  for (const off of [60, -60]) {
+    const { person } = await seed(`clock-${off}`);
+    const moment = async () => {
+      const [row] = (await asPlatform(() =>
+        database.execute(
+          sql`select extract(epoch from clock_timestamp()) * 1000 as "at"`,
+        ),
+      )) as unknown as { at: number }[];
+      return Number(row?.at);
+    };
+    const before = await moment();
+    await suspend(person);
+    Date.now = () => real() + off * 60_000;
+    try {
+      await restore(person);
+    } finally {
+      Date.now = real;
+    }
+    await Bun.sleep(2);
+    expect(await accessLost(database, person, before)).toBe(true);
+    expect(await accessLost(database, person, await moment())).toBe(false);
+  }
+});
+
+/** 等到有人在等别人手里的行。 */
+const somebodyWaits = async () => {
+  const watch = createDatabase(testDatabaseUrl(), TEST_POOL);
+  for (let stuck = false, tries = 0; !stuck && tries < 200; tries += 1) {
+    await Bun.sleep(10);
+    stuck =
+      (
+        await asPlatform(() =>
+          watch.execute(
+            sql`select 1 from pg_stat_activity where wait_event_type = 'Lock' and datname = current_database()`,
+          ),
+        )
+      ).length > 0;
+  }
+  await watch.$client.close();
+};
+
+test("一个人有好几个目标：收事和恢复按同一个先后拿它们，不会互相等住", async () => {
+  const { person, agentId, channelId } = await seed("goal-order");
+  const store = createResponsibilityStore(database, {
+    resolveTarget: async () => ({ threadId: "t" }),
+  });
+  const [low, high] = ["a", "z"].map((at) => `${at}-${person}`) as [
+    string,
+    string,
+  ];
+  // 后面的那个先写下来：不说先后的话，数据库就先拿它。
+  for (const goalId of [high, low]) {
+    const { id: made } = await runAsTenant(person, () =>
+      store.create(person, {
+        agentId,
+        channelId,
+        title: "盯着仓库",
+        instruction: "看一眼",
+        successCriteria: "看过",
+        subscriptions: [{ source: "github", eventType: "*" }],
+      }),
+    );
+    await runAsTenant(person, () =>
+      database
+        .update(responsibilities)
+        .set({ id: goalId })
+        .where(eq(responsibilities.id, made)),
+    );
+  }
+  const holding = Promise.withResolvers<void>();
+  const waiting = Promise.withResolvers<void>();
+  const taking = runAsTenant(person, () =>
+    database.transaction(async (tx) => {
+      const take = (goalId: string) =>
+        tx
+          .select({ id: responsibilities.id })
+          .from(responsibilities)
+          .where(eq(responsibilities.id, goalId))
+          .for("update");
+      await take(low);
+      holding.resolve();
+      await waiting.promise;
+      await take(high);
+    }),
+  );
+  await holding.promise;
+  const told = runAsTenant(person, () =>
+    store.ingestEvent({
+      ownerUserId: person,
+      source: "github",
+      externalId: randomUUID(),
+      type: "issues.edited",
+      subject: "issue-1",
+      payload: {},
+    }),
+  );
+  await somebodyWaits();
+  waiting.resolve();
+  const settled = await Promise.allSettled([taking, told]);
+  expect(settled.map(({ status }) => status)).toEqual([
+    "fulfilled",
+    "fulfilled",
+  ]);
+});
+
+test("目标正收着一件新的事、要并进排着的那一次：恢复等它写完，两边都不出错", async () => {
+  const { person, id } = await seed("goal-lock");
+  const goalId = id("goal");
+  const runId = id("goal-queued");
+  await suspend(person);
+  const holding = Promise.withResolvers<void>();
+  const waiting = Promise.withResolvers<void>();
+  // 收一件事（`ingestEvent`）时拿行的先后：目标，那一次，再是队列里的那一件。
+  const folding = runAsTenant(person, () =>
+    database.transaction(async (tx) => {
+      await tx
+        .select()
+        .from(responsibilities)
+        .where(eq(responsibilities.id, goalId))
+        .for("update");
+      await tx
+        .select()
+        .from(responsibilityRuns)
+        .where(eq(responsibilityRuns.id, runId))
+        .for("update");
+      holding.resolve();
+      await waiting.promise;
+      await tx
+        .update(workItems)
+        .set({ payload: { runId, folded: true } })
+        .where(eq(workItems.key, runId));
+    }),
+  );
+  await holding.promise;
+  const restoring = restore(person);
+  await somebodyWaits();
+  waiting.resolve();
+  const settled = await Promise.allSettled([folding, restoring]);
+  expect(settled.map(({ status }) => status)).toEqual([
+    "fulfilled",
+    "fulfilled",
+  ]);
+  expect(stillOpen(await readWork(database, person))).toEqual([]);
+});
+
+test("停用着的人，外面还不停地有事送给他的目标：恢复和收事都不出错", async () => {
+  const { person, agentId, channelId } = await seed("goal-busy");
+  const store = createResponsibilityStore(database, {
+    resolveTarget: async () => ({ threadId: "t" }),
+  });
+  const goal = await runAsTenant(person, () =>
+    store.create(person, {
+      agentId,
+      channelId,
+      title: "盯着仓库",
+      instruction: "看一眼",
+      successCriteria: "看过",
+      subscriptions: [{ source: "github", eventType: "*" }],
+    }),
+  );
+  const send = () =>
+    runAsTenant(person, () =>
+      store.ingestEvent({
+        ownerUserId: person,
+        source: "github",
+        externalId: randomUUID(),
+        type: "issues.edited",
+        subject: "issue-1",
+        payload: {},
+      }),
+    );
+  await send();
+  let over = false;
+  const refused: unknown[] = [];
+  const senders = Array.from({ length: 2 }, async () => {
+    while (!over) await send().catch((error) => void refused.push(error));
+  });
+  for (let round = 0; round < 8; round += 1) {
+    await suspend(person);
+    await restore(person);
+  }
+  over = true;
+  await Promise.all(senders);
+  expect(refused).toEqual([]);
+  expect(goal.status).toBe("active");
+});
+
 describe("恢复的那一刻，有人正领着活", () => {
   const owner = "worker";
   const mine = (items: WorkItem[], person: string) =>
@@ -487,15 +845,21 @@ describe("恢复的那一刻，有人正领着活", () => {
     const queue = createWorkQueue(database);
     await suspend(person);
     const held: WorkItem[] = [];
-    for (const kind of ENDED_KINDS)
+    for (const kind of KINDS)
       held.push(
         ...mine(
-          await queue.claim({ kind, owner, leaseMs: 60_000, limit: 100 }),
+          await queue.claim({
+            kind,
+            owner,
+            leaseMs: 60_000,
+            limit: 100,
+            maxAttempts: ENDED_KINDS[kind],
+          }),
           person,
         ),
       );
     // 等到以后才做的那一件没到点，没人领得到。
-    expect(held.length).toBeGreaterThan(ENDED_KINDS.length - 2);
+    expect(held.length).toBeGreaterThan(KINDS.length - 2);
     await restore(person);
 
     const start = (item: WorkItem) =>
@@ -530,6 +894,7 @@ describe("恢复的那一刻，有人正领着活", () => {
         owner,
         leaseMs: 60_000,
         limit: 100,
+        maxAttempts: ENDED_KINDS["channel.dispatch"],
       }),
       person,
     );
@@ -551,14 +916,14 @@ describe("恢复的那一刻，有人正领着活", () => {
         const queue = createWorkQueue(database);
         const me = `${owner}-${index}`;
         while (!over)
-          for (const kind of ENDED_KINDS)
+          for (const kind of KINDS)
             for (const item of mine(
               await queue.claim({
                 kind,
                 owner: me,
                 leaseMs: 60_000,
                 limit: 2,
-                maxAttempts: 50,
+                maxAttempts: ENDED_KINDS[kind],
               }),
               person,
             )) {
@@ -574,6 +939,7 @@ describe("恢复的那一刻，有人正领着活", () => {
                 key: item.key,
                 owner: me,
                 delayMs: 0,
+                uncounted: true,
               });
             }
       });
@@ -705,7 +1071,7 @@ test("每一种排队的活都说好了恢复时怎么办，新加的一种漏�
     ))
       kinds.add(name as string);
   }
-  const settled = [...ENDED_KINDS, ...ENDED_OTHERWISE, ...LEFT_ALONE];
+  const settled = [...KINDS, ...ENDED_OTHERWISE, ...LEFT_ALONE];
   expect(settled).toHaveLength(new Set(settled).size);
   expect([...kinds].filter((kind) => !settled.includes(kind as never))).toEqual(
     [],

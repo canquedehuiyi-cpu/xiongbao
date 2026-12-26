@@ -44,6 +44,7 @@ import { createWechatInbound } from "../src/delivery/wechat/inbound";
 import { createWechatStore } from "../src/delivery/wechat/store";
 import { readLaterTime } from "../src/delivery/wechat/when";
 import type { PeopleStore } from "../src/people/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import type { CardTurns } from "../src/tasks/card-turns";
 import { createDelivery } from "../src/tasks/delivery";
 import { listTaskEvents } from "../src/tasks/events";
@@ -636,17 +637,12 @@ describe("审批：回数字拍板", () => {
     const coder = await bot(f, "代码熊");
     const request = await approval(f, coder);
     await asPerson(f, () => decisions.openApprovalPrompt(f.userId, request.id));
-    await asPerson(f, () =>
-      database
-        .update(approvalRequests)
-        .set({
-          status: "completed",
-          completedAt: new Date(),
-          result: { content: VOIDED_REASON, error: VOIDED_REASON },
-        })
-        .where(eq(approvalRequests.id, request.id)),
-    );
+    await asPerson(f, () => wechatStore.setLastAgent(f.account.id, coder));
+    await suspendTenant(database, f.userId, { id: "operator" });
+    await restoreTenant(database, f.userId);
     await deliver(f, "1");
+    // 不当成一句新的话交给员工去做。
+    expect(turnLog.filter((t) => t.ownerUserId === f.userId)).toEqual([]);
     expect(lastSent(f)).toBe(VOIDED_REASON);
     expect((await approvalOf(f, request.id)).decision).toBeNull();
     expect(await openPrompts(f)).toEqual([]);

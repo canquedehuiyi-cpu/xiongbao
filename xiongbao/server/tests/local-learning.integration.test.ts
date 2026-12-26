@@ -24,6 +24,7 @@ import { MAX_RUNS_PER_PASS } from "../src/local-learning/evidence";
 import type { ProposalCall } from "../src/local-learning/propose";
 import { createLocalLearningRoutes } from "../src/local-learning/routes";
 import { QuotaExceeded } from "../src/quota/limits";
+import { liftBan as liftForReal } from "../src/tenant/bans";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { afterAll, beforeAll, test } from "./support/platform-frame";
@@ -540,6 +541,53 @@ describe("a banned person", () => {
       database.select().from(localLearningState),
     );
     expect(after?.evidenceCursor).toEqual(before?.evidenceCursor as Date);
+  });
+
+  test("banned and let back in while a model answers: nothing of that pass is kept, no further model is asked, and it is not made up", async () => {
+    await liftBan();
+    await due();
+    const already = asked();
+    answer = async (prompt) => {
+      if (prompt.includes("Bot: 对账员工"))
+        await runAsTenant("platform", async () => {
+          await ban();
+          expect(await liftForReal(database, D, "here")).toMatchObject({
+            lifted: true,
+          });
+        });
+      return JSON.stringify({
+        skills: [
+          {
+            slug: "check-accounts",
+            title: "对账",
+            summary: "按固定顺序对账",
+            instructions:
+              "先核对银行流水，再核对发票，最后写下差异和负责人，因为财务要按这个顺序复核每一笔账。",
+            reason: "两段对话都在对账",
+            evidence: [1, 2],
+          },
+        ],
+      });
+    };
+    try {
+      await engine.sweep();
+      expect(asked()).toBe(already + 1);
+      // 到了那天的时间才再学，不是一恢复就补。
+      await engine.sweep();
+      expect(asked()).toBe(already + 1);
+    } finally {
+      answer = () => '{"skills":[]}';
+    }
+    expect(
+      await runAsTenant(D, () => database.select().from(localSkillCandidates)),
+    ).toEqual([]);
+    expect((await runs()).at(-1)).toMatchObject({ outcome: "skipped" });
+
+    await runAsTenant(D, () =>
+      database.update(localLearningState).set({ nextRunAt: new Date(0) }),
+    );
+    await engine.sweep();
+    expect(asked()).toBe(already + 1 + AGENTS_D.length);
   });
 });
 

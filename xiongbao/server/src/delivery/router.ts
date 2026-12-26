@@ -15,6 +15,7 @@ import {
   runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkItem, WorkQueue } from "../work/queue";
 import {
@@ -105,12 +106,14 @@ type RouterStore = Pick<
   | "latestInbox"
   | "inbox"
   | "setInbox"
+  | "moveInbox"
   | "closeWaitingInbox"
   | "offerOutbox"
   | "outbox"
   | "outboxByKey"
   | "startOutbox"
   | "setOutbox"
+  | "refuseOutbox"
   | "offerReceipt"
   | "recordInbox"
   | "setSmsOptOut"
@@ -126,6 +129,8 @@ export function createDeliveryRouter(deps: {
   queue: Pick<WorkQueue, "claim" | "renew" | "finish" | "release">;
   owner: string;
   authoriseScope(scope: DeliveryScope): Promise<boolean>;
+  /** 这个人的账号现在是不是停着（`accessLost`，tenant/access.ts）：停着的，不收不发的原因写成作废。 */
+  accessLost?: (ownerUserId: string) => Promise<boolean>;
   /**
    * 安静时段（期 3·3.2）：这个人现在要是在安静时段，答它结束的时刻，否则 null。主动发出的通知（巡检的「有事找你」、
    * 开工收工清点、逾期提醒、人不在时的「这一轮结束了」）在这段时间里照常写进发件箱，但推迟到那个时刻才发，不丢。
@@ -264,6 +269,11 @@ export function createDeliveryRouter(deps: {
     }
     return null;
   }
+  /** Why a message of theirs was refused: their account is disabled, or it is this conversation they lost. */
+  const refusedBecause = async ({ ownerUserId }: DeliveryScope) =>
+    (await deps.accessLost?.(ownerUserId))
+      ? VOIDED_REASON
+      : "Conversation access has been revoked.";
   /**
    * The moment a held notification may go out: the end of the person's quiet hours, or undefined when
    * they may be told now (no quiet time, urgent, or nobody to ask). A failed read lets it through.
@@ -1015,19 +1025,15 @@ export function createDeliveryRouter(deps: {
       )
         return;
       if (row.state === "running") {
-        await deps.store.setInbox(
-          row.id,
+        await deps.store.moveInbox(
+          row,
           "unknown",
           "Previous agent turn stopped after execution began; inspect conversation before retrying.",
         );
         return;
       }
       if (!(await deps.authoriseScope(row))) {
-        await deps.store.setInbox(
-          row.id,
-          "failed",
-          "Conversation access has been revoked.",
-        );
+        await deps.store.moveInbox(row, "failed", await refusedBecause(row));
         return;
       }
       if (row.bindingId) {
@@ -1039,15 +1045,15 @@ export function createDeliveryRouter(deps: {
           binding.agentId !== row.agentId ||
           binding.threadId !== row.threadId
         ) {
-          await deps.store.setInbox(
-            row.id,
+          await deps.store.moveInbox(
+            row,
             "failed",
             "The source connection changed or was disconnected.",
           );
           return;
         }
       }
-      await deps.store.setInbox(row.id, "running");
+      if (!(await deps.store.moveInbox(row, "running"))) return;
       try {
         const result = await deps.runTurn({
           ownerUserId: row.ownerUserId,
@@ -1131,11 +1137,7 @@ export function createDeliveryRouter(deps: {
     }
     if (current.state !== "queued") return;
     if (!(await deps.authoriseScope(current))) {
-      await deps.store.setOutbox(
-        current.id,
-        "failed",
-        "Conversation access has been revoked.",
-      );
+      await deps.store.refuseOutbox(current.id, await refusedBecause(current));
       return;
     }
     const row = await deps.store.startOutbox(current.id);

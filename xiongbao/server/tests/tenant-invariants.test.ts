@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { sql } from "drizzle-orm";
 import ts from "typescript";
 import { createDatabase } from "../src/db/client";
@@ -322,7 +322,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     'runAsTenant("platform"': 3,
     'runAsTenant("system"': 2,
   },
-  "src/tenant/access.ts": { 'runAsTenant("platform"': 3 },
+  "src/tenant/access.ts": { 'runAsTenant("platform"': 4 },
   // Whose ban it is, and whether another side still has the person out: read and written for them.
   "src/tenant/bans.ts": { 'runAsTenant("platform"': 2 },
   // `asPlatform` itself.
@@ -453,6 +453,47 @@ describe("no silent fallback (I7)", () => {
         if (system) fallbacks.push(lineOf(parsed, node));
       });
     expect(fallbacks).toEqual([]);
+  });
+});
+
+describe("who may come in is asked by everything, and loads nothing that asks it", () => {
+  test("src/tenant/access.ts is not in a ring of imports", () => {
+    // A ring works or fails by which file is loaded first: the server starts, and a script that loads
+    // another of its files first stops with "Cannot access … before initialization". So what lifting a
+    // ban ends (`void-waiting.ts`, which reaches the queue and most of its workers) is loaded when it is
+    // called.
+    const transpiler = new Bun.Transpiler({ loader: "ts" });
+    const loads = new Map(
+      src.map(({ file, text }) => [
+        file,
+        transpiler
+          .scanImports(text)
+          .filter(
+            ({ kind, path }) =>
+              kind === "import-statement" && path.startsWith("."),
+          )
+          .map(({ path }) => join(dirname(file), path)),
+      ]),
+    );
+    const start = "src/tenant/access.ts";
+    const from = new Map<string, string>();
+    const next = [start];
+    for (let file = next.pop(); file !== undefined; file = next.pop())
+      for (const path of loads.get(file) ?? []) {
+        const to = [`${path}.ts`, `${path}/index.ts`, path].find((name) =>
+          loads.has(name),
+        );
+        if (!to || from.has(to)) continue;
+        from.set(to, file);
+        next.push(to);
+      }
+    expect(from.size).toBeGreaterThan(5);
+    const ring: string[] = [];
+    if (from.has(start))
+      for (let at = from.get(start); at && at !== start; at = from.get(at))
+        ring.unshift(at);
+    expect(ring).toEqual([]);
+    expect([...from.keys()]).not.toContain("src/tenant/void-waiting.ts");
   });
 });
 

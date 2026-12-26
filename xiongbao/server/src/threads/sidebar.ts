@@ -62,6 +62,7 @@ import {
   type PoolKeyEnvironment,
 } from "../models/runtime-resolver";
 import type { MachineTarget } from "../projects/context";
+import { saysHeld } from "../tasks/account-cut";
 import { stageOf } from "../tasks/delivery";
 import { DEFAULT_TIME_ZONE } from "../tasks/delivery-tools";
 import { QUIET_TASK_EVENT_KINDS, taskEventSentence } from "../tasks/events";
@@ -863,6 +864,7 @@ export function createConversationSidebar(
         dueAt: tasks.dueAt,
         overdueAt: tasks.overdueAt,
         returns: tasks.returns,
+        activeRunRef: tasks.activeRunRef,
       })
       .from(tasks)
       .where(
@@ -904,7 +906,7 @@ export function createConversationSidebar(
       returns: card.returns,
       rounds: Number(runs?.value ?? 0),
       lastCheck: card.tracked
-        ? await lastLineOf(viewer, card.id, card.status)
+        ? await lastLineOf(viewer, card)
         : await statusAndReply(card.status, reply),
       pendingApprovalId: await pendingApproval(viewer, refs),
     };
@@ -926,8 +928,11 @@ export function createConversationSidebar(
    */
   async function lastLineOf(
     viewer: AgentActor,
-    taskId: string,
-    status: SidebarGoalStatus,
+    {
+      id: taskId,
+      status,
+      activeRunRef,
+    }: { id: string; status: SidebarGoalStatus; activeRunRef: string | null },
   ): Promise<string> {
     const [line] = await database
       .select({ kind: taskEvents.kind, detail: taskEvents.detail })
@@ -941,6 +946,8 @@ export function createConversationSidebar(
       )
       .orderBy(desc(taskEvents.createdAt), desc(taskEvents.id))
       .limit(1);
+    // 账号停用时停下的活，本人又交代了、员工正在做：不再叫他「重新交代」。
+    if (activeRunRef && line && saysHeld(line)) return STATUS_WORDS[status];
     return (
       (line &&
         taskEventSentence(line, {

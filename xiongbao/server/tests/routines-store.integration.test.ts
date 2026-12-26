@@ -16,6 +16,8 @@ import {
   users,
 } from "../src/db/schema";
 import { SYSTEM_TENANT, TEAM_TENANT } from "../src/db/schema/tenant";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { createRoutineRunner } from "../src/routines/runner";
 import {
   createRoutineStore,
   MAX_ENABLED_ROUTINES,
@@ -24,7 +26,9 @@ import {
   RoutineNotFoundError,
   RoutineRefusedError,
 } from "../src/routines/store";
+import { accessLost } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 const databaseUrl = testDatabaseUrl();
@@ -1709,6 +1713,10 @@ describe("the runner's read of one firing", () => {
         ownerId,
       );
       const { runId } = await store.insertRun(routine.id);
+      const [run] = await asPlatform(() =>
+        database.select().from(routineRuns).where(eq(routineRuns.id, runId)),
+      );
+      if (!run) throw new Error("the run was not written");
 
       // The owner comes back because the runner acts AS the owner: the channel it posts into and the
       // thread it continues are that person's, and nothing else in the run row says who that is.
@@ -1730,6 +1738,8 @@ describe("the runner's read of one firing", () => {
         signedInWith: "unknown",
         // Still open: a run with an outcome is never run again.
         status: null,
+        // Since when it has been waiting to run.
+        createdAt: run.startedAt,
       };
       expect(await store.runContext(runId)).toEqual(expected);
 
@@ -1750,6 +1760,63 @@ describe("the runner's read of one firing", () => {
           tenantId: stamp,
         });
       }
+    });
+  });
+
+  test("a firing already read when its owner is out and back in is void: nothing is counted, run or said", async () => {
+    await asNewPerson(async (ownerId) => {
+      const { routine } = await makeRoutine(undefined, ownerId);
+      const done: string[] = [];
+      let away = true;
+      const runner = createRoutineRunner({
+        routineStore: store,
+        channelStore: {
+          ...channelStore,
+          async get(actor, channelId) {
+            if (away) {
+              await suspendTenant(database, ownerId, { id: "admin" });
+              await restoreTenant(database, ownerId);
+            }
+            away = false;
+            return channelStore.get(actor, channelId);
+          },
+          recordActivity: async () => void done.push("said"),
+        },
+        board: {
+          opened: async () => {
+            done.push("counted");
+            return "card";
+          },
+          finished: async () => undefined,
+        },
+        runTurn: async () => {
+          done.push("ran");
+          return { replyText: "Done." };
+        },
+        accessRevokedOf: (userId, since?: number) =>
+          accessLost(database, userId, since),
+      });
+      const outcomeOf = async (runId: string) => {
+        const [row] = await asPlatform(() =>
+          database.select().from(routineRuns).where(eq(routineRuns.id, runId)),
+        );
+        return { status: row?.status, error: row?.error };
+      };
+
+      const { runId } = await store.insertRun(routine.id);
+      await asPlatform(() => runner.run(runId));
+      expect(done).toEqual([]);
+      expect(await outcomeOf(runId)).toEqual({
+        status: "skipped",
+        error: VOIDED_REASON,
+      });
+
+      // Switched on again, its next firing runs as ever.
+      await store.setEnabled(ownerId, routine.id, true);
+      const next = await store.insertRun(routine.id);
+      await asPlatform(() => runner.run(next.runId));
+      expect(done).toEqual(["counted", "ran", "said"]);
+      expect((await outcomeOf(next.runId)).status).toBe("succeeded");
     });
   });
 

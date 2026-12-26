@@ -21,13 +21,16 @@ import {
   registeredDevices,
   revokedAccess,
   sessions,
+  teamBotConsents,
   users,
   verifications,
 } from "../db/schema";
+import { sqlState } from "../identity/audit-failure";
 import { lockedOutByAccount } from "../xiongbao-account/sign-in";
 import { runAsTenant } from "./context";
-import { voidWaitingWork } from "./void-waiting";
 import { workingSince } from "./working-since";
+
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 /**
  * Whether this person's whole access has been taken away: they are on the deny-list, or their disabled
@@ -48,7 +51,7 @@ import { workingSince } from "./working-since";
  * machine holding a token, or a clock, and neither arrives inside a session.
  */
 export async function isAccessRevoked(
-  database: Database,
+  database: Pick<Database, "select">,
   userId: string,
 ): Promise<boolean> {
   if (!userId) return false;
@@ -113,24 +116,56 @@ export const LONGEST_PASS_MS = 12 * 60 * 60 * 1000;
 /** The row the moment is kept in, one per person: a value with an expiry, which this table is for. */
 const returnedKey = (userId: string) => `access-returned:${userId}`;
 
+/** How long a return waits for a row somebody else holds. It fails then, and the person stays out. */
+const LOCK_WAIT = "10s";
+
+/** A return, and somebody's event or worker, that took the same rows in another order: tried again. */
+const DEADLOCK = "40P01";
+const TRIES = 3;
+
 /**
- * End what is left from before a ban, about to be lifted. Called by everything that lifts one, just
- * before it does: in that order a failure leaves the person banned rather than half let in. Nothing
- * happens for somebody who is not banned, whose sign-ins and passes are none of this one's business.
+ * Take away what keeps this person out, and with it what is left from before. `change` is the caller's
+ * part, answering whether there was anything to take away. Both happen or neither does, so a failure
+ * leaves them out rather than half let in, and nothing they do once they are back is taken for old.
+ *
+ * Whoever lifts a ban goes through here, one at a time for one person: a second return waits for the
+ * first, and then finds them in and leaves alone what they have started since. Nothing is ended for
+ * somebody who was not out, or whom another ban still keeps out.
  */
-export async function endEarlierAccess(
+export async function letBackIn(
   database: Database,
   userId: string,
-): Promise<void> {
-  if (await isAccessRevoked(database, userId))
-    await endHandedOut(database, userId);
+  change: (transaction: Transaction) => Promise<boolean>,
+): Promise<boolean> {
+  for (let attempt = 1; ; attempt += 1)
+    try {
+      return await runAsTenant("platform", () =>
+        database.transaction(async (transaction) => {
+          await transaction.execute(
+            sql`select set_config('lock_timeout', ${LOCK_WAIT}, true)`,
+          );
+          await transaction.execute(
+            sql`select pg_advisory_xact_lock(hashtextextended(${`access:${userId}`}, 0))`,
+          );
+          const out = await isAccessRevoked(transaction, userId);
+          if (!(await change(transaction))) return false;
+          if (out && !(await isAccessRevoked(transaction, userId)))
+            await endHandedOut(transaction, userId);
+          return true;
+        }),
+      );
+    } catch (error) {
+      if (attempt === TRIES || sqlState(error) !== DEADLOCK) throw error;
+    }
 }
 
-/** The same without asking, for a caller who knows they were out and the deployment no longer does. */
+/** What {@link letBackIn} ends, for a caller who lets many in with one change of its own. */
 export async function endHandedOut(
-  database: Database,
+  database: Database | Transaction,
   userId: string,
 ): Promise<void> {
+  // Loaded here: it reaches the queue and most of what works from it, and those ask this file.
+  const { voidWaitingWork } = await import("./void-waiting");
   await runAsTenant("platform", () =>
     database.transaction(async (transaction) => {
       // First: it takes the locks of queues that workers are at.
@@ -188,13 +223,26 @@ export async function endHandedOut(
             isNull(pendingAuthorizations.completedAt),
           ),
         );
+      // An 「允许一次」 for a shared employee that was not used up; the standing ones stay.
+      await transaction
+        .delete(teamBotConsents)
+        .where(
+          and(
+            eq(teamBotConsents.userId, userId),
+            eq(teamBotConsents.decision, "once"),
+          ),
+        );
       // A phone signed in back then is signed out, and is sent nothing until its notifications are
       // switched on again there.
       await transaction
         .update(pushDevices)
         .set({ enabled: false })
         .where(eq(pushDevices.ownerUserId, userId));
-      const at = Date.now();
+      // The database's clock, as the rows it is compared with have it.
+      const [moment] = (await transaction.execute(
+        sql`select floor(extract(epoch from clock_timestamp()) * 1000)::float8 as "at"`,
+      )) as unknown as { at: number }[];
+      const at = Number(moment?.at);
       const kept = {
         value: String(at),
         expiresAt: new Date(at + LONGEST_PASS_MS),

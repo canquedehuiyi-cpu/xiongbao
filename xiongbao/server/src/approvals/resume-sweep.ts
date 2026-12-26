@@ -28,16 +28,18 @@ import {
 } from "../tenant/context";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
-import { claimInLine, linesOf, putInLine } from "./lines";
+import {
+  APPROVAL_ACCESS_REVOKED,
+  claimInLine,
+  linesOf,
+  putInLine,
+} from "./lines";
 import {
   ApprovalRecoveryBlockedError,
   type ApprovalResumeDependencies,
   type ApprovalService,
 } from "./service";
 
-/** What the person reads on an approved action that was not carried out because their access was revoked. */
-export const APPROVAL_ACCESS_REVOKED =
-  "这个账号的访问权限已被收回，这一步没有执行。";
 /** What the person reads on the run that waited on such an action. */
 export const WAITING_ACCESS_REVOKED =
   "这个账号的访问权限已被收回，没有接着做。";

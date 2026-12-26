@@ -72,7 +72,7 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 
 进不了门时是 HTTP 状态码，内容同样是 `{ error: { code, message } }`：401 密钥不对，400 没写账号，403 账号停用，404 没有这个账号，413 请求太大，503 暂时不可用。
 
-`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`paused`（总开关关了）、`failed`。
+`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`paused`（总开关关了）、`account_disabled`（账号停用过，停用前没做完的已经作废）、`failed`。
 
 ## 员工能做什么
 
@@ -97,6 +97,8 @@ AIGC 在账号注销、停用、重新启用后来说一声，这边立刻回查
 答 `200 {"status": "closed" | "active" | "unknown"}`，`unknown` 是这边没有他。通知只是叫这边去问，停不停人只看 `user` 接口答的：`disabled: true` 就停，带不带 `deleted: true` 一样处理；`userName` 不能为空。重复通知没有坏处。401 是密钥不对，400 是没写对 `userId`，429 是一分钟超过 120 次，503 是回查不到，都可以稍后重试；通知丢了由巡查补上。
 
 停用时：退出登录，停掉手机任务、定时任务和正在答的对话；已经打开的网页会断开并回到登录页，不用刷新，恢复以后旧的登录也不再有效。**只停用，不删内容**，AIGC 那边恢复了，下次登录还是原来的工作区；关掉的定时任务要自己重新打开。
+
+停用时没做完的手机任务记成 `failed`，`error.code` 是 `account_disabled`；还没开工的不算当天和当月的次数。恢复后不会自己接着做，要做就用新的 `requestId` 重新派一次，同一个 `requestId` 只会答回作废的那件。
 
 上面说的是只能用熊宝账号登录的人，整个人都停。原来就有邮箱等登录方式、后来才绑定熊宝账号的老用户，只断开熊宝这条登录，任务按当初是凭哪种登录安排的来定（代码在 `server/src/xiongbao-account/sign-in.ts`）：
 

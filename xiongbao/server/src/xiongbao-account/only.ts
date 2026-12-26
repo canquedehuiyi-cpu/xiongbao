@@ -160,7 +160,7 @@ const boundAndDisabled = (database: Database) =>
 /**
  * 当作没有切换过。没有配熊宝账号的部署，启动时也清一次。
  *
- * 切换着的时候熊宝账号停着的人，原来的登录一开就又进得来了：停用前发出去的先作废，和解除停用一样。
+ * 切换着的时候熊宝账号停着的人，原来的登录一开就又进得来了：停用前发出去的一起作废，和解除停用一样。
  */
 export async function forgetAccountOnly(
   database: Database,
@@ -169,12 +169,16 @@ export async function forgetAccountOnly(
   const switched = await readSwitched(database);
   if (!switched) return;
   const admins = switched.admins ?? initialAdminEmails;
-  for (const { userId, email } of await boundAndDisabled(database))
-    if (!isConfiguredAdmin(email, admins)) await endHandedOut(database, userId);
+  const back = (await boundAndDisabled(database)).filter(
+    ({ email }) => !isConfiguredAdmin(email, admins),
+  );
   await asPlatform(() =>
-    database
-      .delete(enterpriseSettings)
-      .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING)),
+    database.transaction(async (transaction) => {
+      for (const { userId } of back) await endHandedOut(transaction, userId);
+      await transaction
+        .delete(enterpriseSettings)
+        .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING));
+    }),
   );
 }
 
@@ -199,14 +203,18 @@ export async function settleAccountOnly(
   if (switched) {
     // 停着的时候才加进应急名单的人，这次启动起就进得来了：停用前发出去的先作废。
     const before = switched.admins ?? admins;
-    for (const { userId, email } of await boundAndDisabled(database))
-      if (isConfiguredAdmin(email, admins) && !isConfiguredAdmin(email, before))
-        await endHandedOut(database, userId);
+    const back = (await boundAndDisabled(database)).filter(
+      ({ email }) =>
+        isConfiguredAdmin(email, admins) && !isConfiguredAdmin(email, before),
+    );
     await asPlatform(() =>
-      database
-        .update(enterpriseSettings)
-        .set({ value: { ...switched, admins } })
-        .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING)),
+      database.transaction(async (transaction) => {
+        for (const { userId } of back) await endHandedOut(transaction, userId);
+        await transaction
+          .update(enterpriseSettings)
+          .set({ value: { ...switched, admins } })
+          .where(eq(enterpriseSettings.key, ACCOUNT_ONLY_SETTING));
+      }),
     );
     return { only: true, blockers: [] };
   }

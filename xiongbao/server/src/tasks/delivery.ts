@@ -21,6 +21,8 @@ import {
   threadRunEvents,
 } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
+import { heldSinceCut } from "./account-cut";
 import { type DueRefusal, readDueTime } from "./due-time";
 import { appendTaskEvent, type TaskEventActor } from "./events";
 import { failureHandoffOf, renderFailureHandoff } from "./failure-handoff";
@@ -89,6 +91,7 @@ export type Delivery = {
    * or a question raised in the round (filed under the run id) parks this card. The round's own
    * history line is written by {@link Delivery.runEnded}, with its run id. A round the column still
    * names, which never reported its end, is replaced and logged `run_failed {reason: "superseded"}`.
+   * A card held since its person's account was disabled says so no longer: somebody is at it again.
    * False when nothing was hung: the card is not followed and open, or `keepIfRunning` kept the round
    * it names.
    */
@@ -106,7 +109,8 @@ export type Delivery = {
   ): Promise<boolean>;
   /**
    * Take back an `attachRun` of a round that then did not start: `active_run_ref` is cleared while it
-   * still names `runId`. Nothing is written to the history; the round never ran.
+   * still names `runId`. Nothing is written to the history; the round never ran. A card that was held
+   * says so again.
    */
   detachRun(tenantId: string, taskId: string, runId: string): Promise<void>;
   /**
@@ -709,6 +713,8 @@ export function createDelivery(database: Database): Delivery {
                 ) then ${tasks.criteria} else ${input.criteria} end`,
               ...(input.title ? { title: input.title.slice(0, 200) } : {}),
               activeRunRef: input.runId,
+              // An external employee's round reaches the card here and nowhere else: as in `attachRun`.
+              lastError: sql`nullif(${tasks.lastError}, ${VOIDED_REASON})`,
               updatedAt: now,
             })
             .where(
@@ -895,7 +901,11 @@ export function createDelivery(database: Database): Delivery {
             return false;
           await transaction
             .update(tasks)
-            .set({ activeRunRef: runId, updatedAt: new Date() })
+            .set({
+              activeRunRef: runId,
+              lastError: sql`nullif(${tasks.lastError}, ${VOIDED_REASON})`,
+              updatedAt: new Date(),
+            })
             .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
           /*
            * A round still named here never reported its end -- its process died, or a newer turn on the
@@ -916,9 +926,18 @@ export function createDelivery(database: Database): Delivery {
 
     detachRun: (tenantId, taskId, runId) =>
       runAsTenant(tenantId, async () => {
+        const held = await heldSinceCut(database, tenantId, taskId);
         await database
           .update(tasks)
-          .set({ activeRunRef: null, updatedAt: new Date() })
+          .set({
+            activeRunRef: null,
+            ...(held
+              ? {
+                  lastError: sql`coalesce(${tasks.lastError}, ${VOIDED_REASON})`,
+                }
+              : {}),
+            updatedAt: new Date(),
+          })
           .where(
             and(
               eq(tasks.tenantId, tenantId),

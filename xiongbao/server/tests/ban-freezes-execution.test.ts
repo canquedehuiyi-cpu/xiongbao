@@ -2,8 +2,8 @@ import { afterAll, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import { AGENT_MODEL_TOKEN_TTL_MS } from "../src/agents/model-proxy/token";
+import { APPROVAL_ACCESS_REVOKED } from "../src/approvals/lines";
 import {
-  APPROVAL_ACCESS_REVOKED,
   createApprovalResumeTick,
   GROUP_WAITING_ENDED,
   WAITING_ACCESS_REVOKED,

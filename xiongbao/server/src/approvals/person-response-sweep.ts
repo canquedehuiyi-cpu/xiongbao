@@ -8,6 +8,7 @@ import type { DeliveryScope } from "../delivery/types";
 import type { ResponsibilityStore } from "../responsibilities/types";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
 import { claimInLine, putInLine } from "./lines";
@@ -56,6 +57,8 @@ export function createPersonResponseTick(deps: {
     input: { id: string; text: string; kind: "reply" },
   ) => Promise<void>;
   board?: Pick<TaskProjector, "finished">;
+  /** Whether this person's account is disabled now (`accessLost`, tenant/access.ts). */
+  accessLost?: (ownerUserId: string) => Promise<boolean>;
 }): () => Promise<void> {
   const {
     approvalQueue,
@@ -92,6 +95,21 @@ export function createPersonResponseTick(deps: {
         item,
         item.payload.ownerUserId,
         async (tenantId) => {
+          /**
+           * The person's account is disabled, or was while the answer's turn ran: the answer is ended with
+           * that reason. Put back, it would only use up its one try, and once they are back nothing would
+           * say why it was never given (`readTaskStates`, tasks/state.ts).
+           */
+          const voided = async (): Promise<boolean> => {
+            if (!(await deps.accessLost?.(tenantId))) return false;
+            await approvalQueue.finish({
+              kind: item.kind,
+              key: item.key,
+              owner: personResponseOwner,
+              reason: VOIDED_REASON,
+            });
+            return true;
+          };
           try {
             const payload = z
               .object({
@@ -112,6 +130,7 @@ export function createPersonResponseTick(deps: {
               { threadId: payload.question.threadId },
             );
             if (putBack) return;
+            if (await voided()) return;
             await authoriseQuestion(payload.question);
             const outcome = await resumePersonQuestion({
               ownerUserId: payload.ownerUserId,
@@ -182,6 +201,7 @@ export function createPersonResponseTick(deps: {
                 "The question response lease was lost before completion.",
               );
           } catch (error) {
+            if (await voided().catch(() => false)) return;
             await approvalQueue.release({
               kind: item.kind,
               key: item.key,
