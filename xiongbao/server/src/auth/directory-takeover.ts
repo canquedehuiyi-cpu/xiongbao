@@ -17,11 +17,12 @@
  *
  * Nor does the directory's own entry for an account say whose it is for good. Okta looks for one with the
  * same user name before it adds somebody, deletes none, and gives the one it finds the new person's id.
- * So whoever it stopped under one id comes back under another on the same proof as anybody else.
+ * So whoever it stopped under one id comes back under another on the same proof as anybody else. Whom it
+ * stopped is written down by the database (`directory_stops`), whatever version of this server is running.
  */
 import type { SCIMOptions } from "@better-auth/scim";
 import { deriveSAMLIdentityProviderEntityID } from "@better-auth/sso";
-import type { DBAdapter } from "better-auth";
+import type { BetterAuthPlugin, DBAdapter } from "better-auth";
 import { APIError } from "better-auth/api";
 import { decodeJwt } from "jose";
 import {
@@ -30,12 +31,17 @@ import {
   recordPlatformAuditEvent,
 } from "../audit";
 import type { DirectoryClaims, DirectoryPerson } from "./directory-claims";
-import { isAddress, isEntraIssuer } from "./directory-sign-in";
+import {
+  isAddress,
+  isEntraIssuer,
+  stoppedAsAnother,
+} from "./directory-sign-in";
 
 type ResolveUser = NonNullable<
   NonNullable<SCIMOptions["identity"]>["resolveUser"]
 >;
 type Reads = Pick<DBAdapter, "findOne">;
+type Writes = Pick<DBAdapter, "findOne" | "delete">;
 type Statements = NonNullable<Parameters<DirectoryClaims["settled"]>[1]>;
 
 type Account = {
@@ -77,9 +83,9 @@ const DECLINED =
   "an administrator found that the account at this address is somebody else's: give this person another address in the directory";
 const HAD_ALREADY = "the directory has this person already, under another id";
 const STOPPED_AS_ANOTHER =
-  "the directory stopped whoever has this account under another id, and now says that the person with this one is active: they stay stopped until an administrator confirms that they are the same person";
+  "whoever has this account was stopped while the directory had them under another id, or none, and it now says that the person with this one is active: they stay stopped until an administrator confirms that they are the same person";
 const STOPPED_WITH_ID =
-  "the directory stopped whoever has this account under an id, and now says they are active without sending one that could be checked: map externalId to the person's id there";
+  "whoever has this account was stopped while the directory had them under an id, and it now says they are active without sending one that could be checked: map externalId to the person's id there";
 
 /** Answered to the directory, which shows it to whoever runs it. */
 const conflict = (detail: string) =>
@@ -161,20 +167,20 @@ function takeoverRecorder(auditStore: AuditStore | undefined) {
   };
 }
 
+/** `directory_stops`, as Better Auth has to be told of a table to read it in its own transaction. */
+export const DIRECTORY_STOPS = {
+  directoryStop: { fields: { externalId: { type: "string", required: true } } },
+} satisfies BetterAuthPlugin["schema"];
+
 /** What the directory has on file for an account, as the change it is making leaves that. */
 export type DirectoryEntry = {
-  /** Its id for the person, when that is one. */
-  externalId: string | undefined;
   /** Refuses the change when an administrator found that the account is not this person's. */
   isTheirs(statements: Statements): Promise<void>;
   /**
    * Refuses the change unless the person it is about is the one it had stopped. The administrator who
    * said so, when it took one.
    */
-  comesBack(
-    stoppedAs: string | null,
-    statements: Statements,
-  ): Promise<string | undefined>;
+  comesBack(statements: Statements): Promise<string | undefined>;
 };
 
 export function createDirectoryTakeover(options: {
@@ -189,7 +195,10 @@ export function createDirectoryTakeover(options: {
   auditStore: AuditStore | undefined;
 }): {
   resolveUser: ResolveUser;
-  entryOf(userId: string, database: Reads): Promise<DirectoryEntry | undefined>;
+  entryOf(
+    userId: string,
+    database: Writes,
+  ): Promise<DirectoryEntry | undefined>;
 } {
   const { signInProvider, environment, claims } = options;
   const record = takeoverRecorder(options.auditStore);
@@ -278,7 +287,7 @@ export function createDirectoryTakeover(options: {
 
   async function entryOf(
     userId: string,
-    database: Reads,
+    database: Writes,
   ): Promise<DirectoryEntry | undefined> {
     const row = await database.findOne<ScimUserRow>({
       model: "scimUser",
@@ -322,21 +331,37 @@ export function createDirectoryTakeover(options: {
       );
     };
     return {
-      externalId,
       async isTheirs(statements) {
         if (!externalId) return;
         const { notTheirs } = await claims.settled(externalId, statements);
         if (notTheirs.includes(userId)) refuse(DECLINED);
       },
-      async comesBack(stoppedAs, statements) {
-        if (!stoppedAs || stoppedAs === externalId) return undefined;
+      async comesBack(statements) {
+        if (!(await stoppedAsAnother(userId, database))) return undefined;
         if (!externalId) return refuse(STOPPED_WITH_ID);
         const addresses = [row.primaryEmail, row.userName];
-        if ((await holderOf(externalId, addresses, database)) === userId)
-          return undefined;
-        const answer = await claims.returns(person(), userId, statements);
-        if (typeof answer === "object") return answer.by;
-        return refuse(answer === "unsettled" ? LOOK_AGAIN : STOPPED_AS_ANOTHER);
+        const proven =
+          (await holderOf(externalId, addresses, database)) === userId;
+        const answer = proven
+          ? undefined
+          : await claims.returns(person(), userId, statements);
+        if (typeof answer === "string")
+          return refuse(
+            answer === "unsettled" ? LOOK_AGAIN : STOPPED_AS_ANOTHER,
+          );
+        await database.delete({
+          model: "directoryStop",
+          where: [{ field: "id", value: userId }],
+        });
+        // An id it had deleted once and has again: nobody signs in with it while it is down as deleted.
+        await database.delete({
+          model: "scimIdentityTombstone",
+          where: [
+            { field: "connectionId", value: options.connectionId },
+            { field: "externalId", value: externalId },
+          ],
+        });
+        return answer?.by;
       },
     };
   }

@@ -187,8 +187,18 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/automations/store.ts": { 'runAsTenant("platform"': 2 },
   "src/auth/admin-scope.ts": { "asPlatform(": 3, "withCapability(": 1 },
   "src/auth/dev-actor.ts": { 'runAsTenant("platform"': 2 },
+  // An administrator settling who the directory's person is (`directory-claims.ts`), in that request's own
+  // transaction and only while it holds the admin capability: which 熊宝 account opens the account in
+  // question, and, once that is found to be somebody else's, taking off what they may have left on it.
+  // Both are the owner's rows. The transaction is the administrator's again right after.
+  "src/auth/directory-eviction.ts": {
+    "set_config('app.tenant_id', ${tenant}": 1,
+  },
   "src/auth/guards.ts": { 'runAsTenant("platform"': 2 },
   "src/auth/role-writer-lifecycle.ts": { 'runAsTenant("platform"': 3 },
+  // Once at start-up, for a deployment with a company directory: who has the entry of somebody it had
+  // stopped, which an older version may have let through. Nobody's request reaches it.
+  "src/auth/scim.ts": { "asPlatform(": 1 },
   "src/channels/summary.ts": { 'runAsTenant("platform"': 2 },
   "src/computer/policy-store.ts": { 'runAsTenant("platform"': 1 },
   "src/computer/routes.ts": { "asAdminPlatform(": 1 },

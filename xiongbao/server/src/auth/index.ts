@@ -17,6 +17,7 @@ import type { DeploymentConfig } from "../config";
 import type { Database } from "../db/client";
 import {
   accounts,
+  directoryStops,
   scimConnectionBindings,
   scimGroupMembers,
   scimGroups,
@@ -290,7 +291,7 @@ export function createAuth(
     database,
     scimStatus(process.env).connectionId,
   );
-  const scimPluginOptions = scimOptions({
+  const scimPlugins = scimOptions({
     ...scimDeps,
     claims: directoryClaims,
   });
@@ -408,7 +409,7 @@ export function createAuth(
     });
 
   /** Whose account a sign-in opens when the directory made one, on a deployment that has one. */
-  const directory = scimPluginOptions
+  const directory = scimPlugins
     ? createDirectorySignIn({
         ...scimStatus(process.env),
         companyProviders: [
@@ -510,7 +511,7 @@ export function createAuth(
     /*
      * SCIM 2.0 at /api/auth/scim/v2, only when SCIM_BEARER_TOKEN is set. See scim.ts.
      */
-    ...(scimPluginOptions ? [scim(scimPluginOptions)] : []),
+    ...(scimPlugins ? [scim(scimPlugins.options), scimPlugins.catchUp] : []),
     ...(config.xiongbaoAccount ? [accountSignInPlugin()] : []),
     electron({ clientID: "xiongbao-desktop", codeExpiresIn: 120 }),
     ...(authConfig.okta
@@ -672,12 +673,13 @@ export function createAuth(
           scimIdentityTombstones,
           scimSubjects,
           scimUsers,
+          directoryStops,
           scimProjectionGrants,
           scimGroups,
           scimGroupMembers,
         },
         // The SCIM plugin needs interactive transactions; nothing else here asked for them.
-        transaction: Boolean(scimPluginOptions),
+        transaction: Boolean(scimPlugins),
       }),
       config.keyEncryptionKey,
     ),

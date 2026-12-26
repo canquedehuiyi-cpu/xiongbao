@@ -74,8 +74,11 @@ const CLAIM: DirectoryClaim = {
     admin: false,
     providers: ["google"],
     companySignIns: [],
+    olderSignIn: false,
     revokedBy: null,
+    xiongbao: null,
     formerIds: [],
+    stoppedUnnamed: false,
   },
   held: null,
   inherits: false,
@@ -212,7 +215,19 @@ describe("成员页 › 目录认不出的人", () => {
         [{ account: { admin: true } }, /这个账号是管理员/],
         [{ directory: { active: false } }, /会马上停用/],
         [{ account: { revokedBy: "directory" } }, /会重新启用它/],
-        [{ account: { revokedBy: "administrator" } }, /不会恢复访问/],
+        [
+          { account: { revokedBy: "administrator" } },
+          /访问权限已经移除。.*不会恢复访问/,
+        ],
+        [{ account: { revokedBy: "self" } }, /是本人注销的。.*不会恢复访问/],
+        [
+          {
+            account: {
+              xiongbao: { name: "敏敏", since: "2026-12-20T02:00:00.000Z" },
+            },
+          },
+          /绑着熊宝账号「敏敏」。.*仍然能登录这个账号/,
+        ],
         [
           { directory: { displayName: "周敏", email: "z@example.com" } },
           /不会变/,
@@ -301,7 +316,15 @@ describe("成员页 › 目录认不出的人", () => {
           {
             account: { companySignIns: [{ providerId: "okta", id: "dir-77" }] },
           },
-          /在所有设备上都会退出/,
+          /在所有设备上都会退出.*熊宝账号、配对的电脑和绑定的聊天账号也会断开，要由主人重新设置。$/,
+        ],
+        [
+          {
+            account: {
+              xiongbao: { name: "敏敏", since: "2026-12-20T02:00:00.000Z" },
+            },
+          },
+          /没有记录说明对方登录进来过，所以这个账号绑着的熊宝账号不会断开。$/,
         ],
       ] as [Parameters<typeof claimWith>[0], RegExp][]) {
         const { user } = await openPeople(() => ({
@@ -313,6 +336,21 @@ describe("成员页 › 目录认不出的人", () => {
         cleanup();
         queryClient.clear();
       }
+    },
+    TEST_MS,
+  );
+
+  test(
+    "是自己的账号，就不能答「不是同一个人」",
+    async () => {
+      const { user } = await openPeople(() => ({
+        claims: [claimWith({ account: { userId: "user-demo" } })],
+      }));
+      const dialog = await openDialog(user);
+      const button = (name: string) =>
+        dialog.getByRole("button", { name }) as HTMLButtonElement;
+      await waitFor(() => expect(button("不是同一个人").disabled).toBe(true));
+      expect(button("是同一个人").disabled).toBe(false);
     },
     TEST_MS,
   );
@@ -530,7 +568,7 @@ describe("成员页 › 目录认不出的人", () => {
       for (const [lapsed, words] of [
         ["changed", /资料变了，请重新核实/],
         ["expired", /已经超过 7 天/],
-        ["decider", /已经不是管理员/],
+        ["decider", /后来不是管理员了，或者被停用过，请重新核实/],
       ] as const) {
         await openPeople(() => ({
           claims: [claimWith({ decision: { ...SAME, lapsed } })],

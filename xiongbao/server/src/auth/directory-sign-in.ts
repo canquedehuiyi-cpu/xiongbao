@@ -109,6 +109,21 @@ export function directoryIdOf({
   return byToken ?? accountId;
 }
 
+/**
+ * Whether the directory had this account's person stopped, and not as whoever its entry names now. The
+ * database forgets a stop as soon as the same person is active again.
+ */
+export async function stoppedAsAnother(
+  userId: string,
+  database: Pick<DBTransactionAdapter, "findOne">,
+): Promise<boolean> {
+  const stop = await database.findOne({
+    model: "directoryStop",
+    where: [{ field: "id", value: userId }],
+  });
+  return stop !== null;
+}
+
 export function createDirectorySignIn(options: {
   /** The SCIM connection this deployment has (`SCIM_CONNECTION_ID`). */
   connectionId: string;
@@ -158,21 +173,28 @@ export function createDirectorySignIn(options: {
   /**
    * What the directory says of the person with this very id. Asked to turn somebody away, never to let
    * them in, so an id that is an address counts here.
+   *
+   * `passed on`: it has given them the entry of somebody it had stopped, and nobody has confirmed that
+   * they are one person. Only an older version of this server lets it (`catchUp`, scim.ts).
    */
   async function standing(
     arrival: DirectoryArrival,
     database: DBTransactionAdapter,
-  ): Promise<"active" | "inactive" | "deleted" | undefined> {
+  ): Promise<"active" | "passed on" | "inactive" | "deleted" | undefined> {
     if (!arrival.personId?.trim()) return undefined;
     const where = [
       { field: "connectionId", value: connectionId },
       { field: "externalId", value: arrival.personId },
     ];
-    const listed = await database.findOne<{ active: boolean }>({
+    const listed = await database.findOne<{ active: boolean; userId: string }>({
       model: "scimUser",
       where,
     });
-    if (listed) return listed.active ? "active" : "inactive";
+    if (listed && !listed.active) return "inactive";
+    if (listed)
+      return (await stoppedAsAnother(listed.userId, database))
+        ? "passed on"
+        : "active";
     const deleted = await database.findOne({
       model: "scimIdentityTombstone",
       where,
@@ -231,7 +253,8 @@ export function createDirectorySignIn(options: {
       { connectionId, externalId },
       { database },
     );
-    if (!link) return undefined;
+    if (!link || (await stoppedAsAnother(link.userId, database)))
+      return undefined;
     const { notTheirs } = await claims.settled(externalId);
     return notTheirs.includes(link.userId) ? undefined : link.userId;
   }
@@ -308,11 +331,13 @@ export function createDirectorySignIn(options: {
     const why =
       theirs !== true
         ? theirs
-        : known
-          ? usableId(arrival)
-            ? "the directory was changing them at that moment, or its connection is closed"
-            : "it names them by an address, which is not an id"
-          : "its id for them is not the externalId the directory sent";
+        : known === "passed on"
+          ? "it gave them the entry of somebody it had stopped, and an administrator has yet to confirm that they are one person"
+          : known
+            ? usableId(arrival)
+              ? "the directory was changing them at that moment, or its connection is closed"
+              : "it names them by an address, which is not an id"
+            : "its id for them is not the externalId the directory sent";
     return {
       code: "directory_person_not_matched",
       message: DIRECTORY_UNMATCHED_MESSAGE,

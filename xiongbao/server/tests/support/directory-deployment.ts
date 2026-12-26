@@ -96,24 +96,6 @@ export async function whileWritesFail(
   }
 }
 
-/** Nobody can read or write this table until `work` lets go of it: whatever asks waits. */
-export async function whileHeld(
-  table: string,
-  work: () => Promise<void>,
-): Promise<void> {
-  const url = new URL(process.env.TEST_DATABASE_ADMIN_URL ?? "");
-  url.pathname = `/${disposable?.databaseName}`;
-  const owner = postgres(url.href, { max: 1 });
-  try {
-    await owner.begin(async (transaction) => {
-      await transaction.unsafe(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`);
-      await work();
-    });
-  } finally {
-    await owner.end({ timeout: 5 });
-  }
-}
-
 /**
  * Give the test file a database of its own, and answer its requests to the providers above. Of its own
  * because which sign-in is the directory's depends on every provider this deployment has registered,
