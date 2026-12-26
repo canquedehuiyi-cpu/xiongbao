@@ -1,0 +1,50 @@
+[
+  {
+    "criteria": "必需：bun test",
+    "check": "bun test 失败，1 fail",
+    "delivered": true,
+    "bounced": false,
+    "why": "",
+    "status": "awaiting_review"
+  },
+  {
+    "criteria": "必需：bun test",
+    "check": "bun test 未运行",
+    "delivered": true,
+    "bounced": false,
+    "why": "",
+    "status": "awaiting_review"
+  },
+  {
+    "criteria": "必需：运行测试",
+    "check": "运行测试未通过",
+    "delivered": false,
+    "bounced": true,
+    "why": "你在自查或结论里说测过，但没有在 rerun 里写能复跑的核对命令：把这张卡里跑过、能证明结果的命令（测试、校验脚本、统计数）原样写进 re",
+    "status": "running"
+  },
+  {
+    "criteria": "必需：bun test",
+    "check": "没有执行测试",
+    "delivered": false,
+    "bounced": true,
+    "why": "验收标准里的必需项没对上：缺 bun test。在交付物标题或自查里逐一写到再交。",
+    "status": "running"
+  },
+  {
+    "criteria": "必需：bun test",
+    "check": "npm test 8 pass 0 fail",
+    "delivered": true,
+    "bounced": false,
+    "why": "",
+    "status": "awaiting_review"
+  },
+  {
+    "criteria": "必需：bun test",
+    "check": "bun test 8 pass 0 fail",
+    "delivered": true,
+    "bounced": false,
+    "why": "",
+    "status": "awaiting_review"
+  }
+]

@@ -1,0 +1,114 @@
+{
+  "sha": "71cb4a55af5d713a2f14568bd5f81501dc5be706",
+  "modelPlanCycle": [
+    {
+      "version": "v0.2.21",
+      "steps": [
+        {
+          "screen": "models-free",
+          "locked": true,
+          "noTrial": true
+        },
+        {
+          "screen": "plans-free",
+          "currentPlan": "Free",
+          "quota": "1 / 50"
+        },
+        {
+          "screen": "plans-pro",
+          "currentPlan": "Pro",
+          "quota": "1 / 1000"
+        },
+        {
+          "screen": "models-pro",
+          "locked": false,
+          "noTrial": true
+        },
+        {
+          "screen": "plans-restored",
+          "currentPlan": "Free",
+          "quota": "1 / 50"
+        },
+        {
+          "screen": "models-restored",
+          "locked": true,
+          "noTrial": true
+        }
+      ]
+    },
+    {
+      "version": "71cb4a5",
+      "steps": [
+        {
+          "screen": "models-free",
+          "locked": true,
+          "noTrial": true
+        },
+        {
+          "screen": "plans-free",
+          "currentPlan": "Free",
+          "quota": "1 / 50"
+        },
+        {
+          "screen": "plans-pro",
+          "currentPlan": "Pro",
+          "quota": "1 / 1000"
+        },
+        {
+          "screen": "models-pro",
+          "locked": false,
+          "noTrial": true
+        },
+        {
+          "screen": "plans-restored",
+          "currentPlan": "Free",
+          "quota": "1 / 50"
+        },
+        {
+          "screen": "models-restored",
+          "locked": true,
+          "noTrial": true
+        }
+      ]
+    }
+  ],
+  "routines": [
+    {
+      "label": "admin-department",
+      "direct": true,
+      "source": "schedule",
+      "status": "skipped",
+      "reason": "the channel is gone",
+      "calls": 0
+    },
+    {
+      "label": "admin-open",
+      "direct": true,
+      "source": "schedule",
+      "status": "succeeded",
+      "reason": null,
+      "calls": 1
+    },
+    {
+      "label": "member-department",
+      "direct": true,
+      "source": "schedule",
+      "status": "succeeded",
+      "reason": null,
+      "calls": 1
+    }
+  ],
+  "office": [
+    {
+      "fileBytes": 22365,
+      "xmlRowsBytes": 10878186,
+      "verdict": {
+        "ok": true
+      },
+      "receipt": {
+        "failures": [],
+        "unverified": []
+      }
+    }
+  ]
+}

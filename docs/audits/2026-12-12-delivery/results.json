@@ -1,0 +1,256 @@
+{
+  "evidence": [
+    {
+      "criteria": "必需：bun test",
+      "checks": [
+        "bun test 8 pass 0 fail"
+      ],
+      "parsed": [
+        "bun test"
+      ],
+      "passEvidence": true,
+      "gate": true
+    },
+    {
+      "criteria": "必需：bun test",
+      "checks": [
+        "没有执行测试"
+      ],
+      "parsed": [
+        "bun test"
+      ],
+      "passEvidence": false,
+      "gate": false
+    },
+    {
+      "criteria": "必需：bun test",
+      "checks": [
+        "bun test 失败，1 fail"
+      ],
+      "parsed": [
+        "bun test"
+      ],
+      "passEvidence": false,
+      "gate": true
+    },
+    {
+      "criteria": "必需：bun test",
+      "checks": [
+        "bun test 未运行"
+      ],
+      "parsed": [
+        "bun test"
+      ],
+      "passEvidence": false,
+      "gate": true
+    },
+    {
+      "criteria": "必需：bun test",
+      "checks": [
+        "npm test 8 pass 0 fail"
+      ],
+      "parsed": [
+        "bun test"
+      ],
+      "passEvidence": true,
+      "gate": true
+    },
+    {
+      "criteria": "必需：bun test",
+      "checks": [
+        "pytest 8 passed"
+      ],
+      "parsed": [
+        "bun test"
+      ],
+      "passEvidence": true,
+      "gate": false
+    },
+    {
+      "criteria": "必需：运行测试",
+      "checks": [
+        "运行测试未通过"
+      ],
+      "parsed": [
+        "运行测试"
+      ],
+      "passEvidence": false,
+      "gate": true
+    },
+    {
+      "criteria": "必需：bun test\n必需：提供截图",
+      "checks": [
+        "bun test 8 pass 0 fail"
+      ],
+      "parsed": [
+        "bun test"
+      ],
+      "passEvidence": true,
+      "gate": true
+    }
+  ],
+  "formats": [
+    {
+      "path": "ok.csv",
+      "ok": true,
+      "hint": "用 Excel 打开中文可能乱码，需要的话加 BOM"
+    },
+    {
+      "path": "short.csv",
+      "ok": false,
+      "reason": "short.csv 第 2 行有 1 列，表头有 2 列（可能是金额里的逗号没加引号）"
+    },
+    {
+      "path": "header.csv",
+      "ok": false,
+      "reason": "header.csv 只有表头，没有数据行"
+    },
+    {
+      "path": "bad-quotes.csv",
+      "ok": true,
+      "hint": "用 Excel 打开中文可能乱码，需要的话加 BOM"
+    },
+    {
+      "path": "bad.json",
+      "ok": false,
+      "reason": "bad.json 不是合法的 JSON，解析不出来"
+    },
+    {
+      "path": "empty.json",
+      "ok": false,
+      "reason": "empty.json 是空的"
+    },
+    {
+      "path": "null.json",
+      "ok": true
+    },
+    {
+      "path": "ok.json",
+      "ok": true
+    },
+    {
+      "path": "bad.xlsx",
+      "ok": false,
+      "detail": "文件不是有效的 OOXML 压缩包（文件过短或已损坏）"
+    },
+    {
+      "path": "bad.docx",
+      "ok": false,
+      "detail": "文件不是有效的 OOXML 压缩包（文件过短或已损坏）"
+    },
+    {
+      "path": "bad.pptx",
+      "ok": false,
+      "detail": "文件不是有效的 OOXML 压缩包（文件过短或已损坏）"
+    }
+  ],
+  "totals": [
+    {
+      "test": "first",
+      "result": "passed"
+    },
+    {
+      "test": "wrong-sum",
+      "result": "mismatch",
+      "why": "广东：金额 交的是 139.50，按来源算是 130.00（2 笔）"
+    },
+    {
+      "test": "refund-old",
+      "result": "mismatch",
+      "why": "广东：金额 交的是 130.00，按来源算是 120.50（1 笔）；广东：笔数 交的是 2，按来源算是 1；总计：金额 交的是 210.00，按来源算是 200.50（2 笔）；总计：笔数 交的是 3，按来源算是 2"
+    },
+    {
+      "test": "refund-new",
+      "result": "passed"
+    },
+    {
+      "test": "duplicate-total",
+      "result": "passed"
+    },
+    {
+      "test": "unsorted",
+      "result": "passed"
+    },
+    {
+      "test": "no-total",
+      "result": "passed"
+    },
+    {
+      "test": "lost-decimals",
+      "result": "passed"
+    }
+  ],
+  "handins": [
+    {
+      "test": "correct",
+      "gate": true,
+      "checks": [
+        {
+          "path": "audit-orders-summary.csv",
+          "check": "format",
+          "result": "passed",
+          "why": "用 Excel 打开中文可能乱码，需要的话加 BOM"
+        },
+        {
+          "path": "audit-orders-summary.csv",
+          "check": "recompute",
+          "result": "passed"
+        }
+      ]
+    },
+    {
+      "test": "wrong-declared",
+      "gate": true,
+      "checks": [
+        {
+          "path": "audit-orders-summary.csv",
+          "check": "format",
+          "result": "passed",
+          "why": "用 Excel 打开中文可能乱码，需要的话加 BOM"
+        },
+        {
+          "path": "audit-orders-summary.csv",
+          "check": "recompute",
+          "result": "mismatch",
+          "why": "广东：金额 交的是 139.50，按来源算是 130.00（2 笔）"
+        }
+      ]
+    },
+    {
+      "test": "wrong-not-declared",
+      "gate": true,
+      "checks": [
+        {
+          "path": "audit-orders-summary.csv",
+          "check": "format",
+          "result": "passed",
+          "why": "用 Excel 打开中文可能乱码，需要的话加 BOM"
+        }
+      ]
+    },
+    {
+      "test": "ragged",
+      "gate": false,
+      "checks": [],
+      "reason": "audit-orders-summary.csv 第 2 行有 1 列，表头有 2 列（可能是金额里的逗号没加引号）。改好再交。"
+    },
+    {
+      "test": "unreadable",
+      "gate": true,
+      "checks": [
+        {
+          "path": "audit-orders-summary.csv",
+          "check": "format",
+          "result": "unverified",
+          "why": "读不到文件内容"
+        },
+        {
+          "path": "audit-orders-summary.csv",
+          "check": "recompute",
+          "result": "unverified",
+          "why": "读不到文件内容"
+        }
+      ]
+    }
+  ]
+}

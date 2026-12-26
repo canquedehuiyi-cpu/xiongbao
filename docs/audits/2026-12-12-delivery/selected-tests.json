@@ -1,0 +1,153 @@
+{
+  "app/tests/acp-cards.test.tsx": {
+    "pass": 28
+  },
+  "app/tests/bot-setup-department.test.tsx": {
+    "pass": 6
+  },
+  "app/tests/dingtalk-wecom-binding.test.tsx": {
+    "pass": 4
+  },
+  "app/tests/feishu-binding.test.tsx": {
+    "pass": 4
+  },
+  "app/tests/home-skill-commands.test.tsx": {
+    "pass": 3
+  },
+  "app/tests/subagent-cards.test.tsx": {
+    "pass": 4
+  },
+  "app/tests/token-budget-section.test.tsx": {
+    "pass": 3
+  },
+  "server/tests/acp-agent.test.ts": {
+    "pass": 27,
+    "fail": 1
+  },
+  "server/tests/acp-cloud.test.ts": {
+    "pass": 28
+  },
+  "server/tests/acp-delivery.integration.test.ts": {
+    "pass": 19
+  },
+  "server/tests/acp-e2e.integration.test.ts": {
+    "pass": 6
+  },
+  "server/tests/acp-group.integration.test.ts": {
+    "pass": 6
+  },
+  "server/tests/acp-hire.integration.test.ts": {
+    "pass": 24
+  },
+  "server/tests/acp-open-model.test.ts": {
+    "pass": 4
+  },
+  "server/tests/acp-permissions.integration.test.ts": {
+    "pass": 13
+  },
+  "server/tests/acp-permissions.test.ts": {
+    "pass": 59
+  },
+  "server/tests/acp-relay.test.ts": {
+    "pass": 44
+  },
+  "server/tests/acp-translate.test.ts": {
+    "pass": 8
+  },
+  "server/tests/acp-turns.integration.test.ts": {
+    "pass": 12
+  },
+  "server/tests/agent-department.integration.test.ts": {
+    "pass": 7
+  },
+  "server/tests/agent-model-proxy-default.integration.test.ts": {
+    "pass": 7
+  },
+  "server/tests/agent-model-proxy.integration.test.ts": {
+    "pass": 7
+  },
+  "server/tests/agent-model-proxy.test.ts": {
+    "pass": 37
+  },
+  "server/tests/agent-model-translate.test.ts": {
+    "pass": 13
+  },
+  "server/tests/artifact-access.integration.test.ts": {
+    "pass": 27
+  },
+  "server/tests/artifact-access.test.ts": {
+    "pass": 35
+  },
+  "server/tests/computer-session-guard-replicas.integration.test.ts": {
+    "pass": 2
+  },
+  "server/tests/delivery-tools-limits.test.ts": {
+    "pass": 9
+  },
+  "server/tests/delivery-tools.integration.test.ts": {
+    "pass": 54
+  },
+  "server/tests/dingtalk-wecom-channel.test.ts": {
+    "pass": 10
+  },
+  "server/tests/enterprise-license-and-rbac.test.ts": {
+    "pass": 6
+  },
+  "server/tests/evidence-gate-required.test.ts": {
+    "pass": 13
+  },
+  "server/tests/feishu-channel.test.ts": {
+    "pass": 12
+  },
+  "server/tests/feishu-store.integration.test.ts": {
+    "pass": 1
+  },
+  "server/tests/file-evidence.test.ts": {
+    "pass": 31
+  },
+  "server/tests/file-format-check.test.ts": {
+    "pass": 16
+  },
+  "server/tests/multi-replica-ha.integration.test.ts": {
+    "pass": 3
+  },
+  "server/tests/project-context.integration.test.ts": {
+    "pass": 11
+  },
+  "server/tests/recompute-check.test.ts": {
+    "pass": 22
+  },
+  "server/tests/replica-coordinator.test.ts": {
+    "pass": 4
+  },
+  "server/tests/rerun-gate.test.ts": {
+    "pass": 41
+  },
+  "server/tests/subagent-budget.test.ts": {
+    "pass": 6
+  },
+  "server/tests/subagent-folding.test.ts": {
+    "pass": 3
+  },
+  "server/tests/subagent-model.test.ts": {
+    "pass": 17
+  },
+  "server/tests/subagent-progress.test.ts": {
+    "pass": 3
+  },
+  "server/tests/subagent-result.test.ts": {
+    "pass": 5
+  },
+  "server/tests/subagent-tools.test.ts": {
+    "pass": 5
+  },
+  "server/tests/subagent.integration.test.ts": {
+    "pass": 13
+  },
+  "server/tests/token-budget.integration.test.ts": {
+    "pass": 3
+  },
+  "server/tests/token-budget.test.ts": {
+    "pass": 16
+  }
+}

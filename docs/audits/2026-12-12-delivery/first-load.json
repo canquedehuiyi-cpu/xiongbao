@@ -1,0 +1,50 @@
+[
+  {
+    "version": "v0.2.21",
+    "round": 1,
+    "path": "/",
+    "js": 14,
+    "decoded": 6035051,
+    "encoded": 6035051
+  },
+  {
+    "version": "main",
+    "round": 1,
+    "path": "/",
+    "js": 14,
+    "decoded": 6229229,
+    "encoded": 6229229
+  },
+  {
+    "version": "main",
+    "round": 2,
+    "path": "/",
+    "js": 14,
+    "decoded": 6229229,
+    "encoded": 6229229
+  },
+  {
+    "version": "v0.2.21",
+    "round": 2,
+    "path": "/",
+    "js": 14,
+    "decoded": 6035051,
+    "encoded": 6035051
+  },
+  {
+    "version": "v0.2.21",
+    "round": 3,
+    "path": "/",
+    "js": 14,
+    "decoded": 6035051,
+    "encoded": 6035051
+  },
+  {
+    "version": "main",
+    "round": 3,
+    "path": "/",
+    "js": 14,
+    "decoded": 6229229,
+    "encoded": 6229229
+  }
+]
