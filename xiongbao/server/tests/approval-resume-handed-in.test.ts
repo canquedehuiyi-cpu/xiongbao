@@ -169,7 +169,7 @@ function fakeDatabase(conversation: boolean, goalRun?: string) {
           table === intelligenceChannelMappings && conversation
             ? [{ channelId: "channel-1" }]
             : table === responsibilityRuns && goalRun
-              ? [{ id: goalRun }]
+              ? [{ id: goalRun, goal: "active" }]
               : [],
         ),
     }),
@@ -408,7 +408,14 @@ test.each([
     goal.row.decision = decision;
     await goal.runOut();
     expect(goal.goals).toEqual([
-      [OWNER, "goal-run", expect.anything(), resumed],
+      [
+        OWNER,
+        "goal-run",
+        expect.anything(),
+        resumed,
+        // 哪一种都带着是什么时候答的：之后又收回的，就不接着做。
+        new Date(0).toISOString(),
+      ],
     ]);
   },
 );

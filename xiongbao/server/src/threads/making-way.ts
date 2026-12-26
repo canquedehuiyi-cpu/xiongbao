@@ -1,4 +1,5 @@
 import type { BaseEvent } from "@ag-ui/client";
+import type { DiffFile } from "../tasks/diff-summary";
 
 /**
  * 停它是因为后来的一轮顶了它在对话里的位置，不是有人叫它停：运行器在开始那一轮的同一步里停它（`postgres-runner.ts`）。外部
@@ -32,8 +33,18 @@ export function leaveGoingOn(runId: string) {
   }
 }
 
-/** 一件活到让位时做出来的：交活要看的事件，和说过的话。接着跟它的那一轮从这里往下加，按它答复的卡认。 */
-export type SoFar = { events: BaseEvent[]; reply: string };
+/** 报了改动、还没做完的步骤（在等批准的改动），按员工自己的编号：做完时它不一定再报一遍改了什么。 */
+export type Unfinished = ReadonlyMap<string, readonly DiffFile[]>;
+/**
+ * 一件活到让位、或者到点时电脑不在线，做出来的：交活要看的事件、说过的话、做到一半的改动。接着跟它的那一轮（`runId` 以后的）
+ * 从这里往下加，按它答复的卡认。
+ */
+export type SoFar = {
+  runId: string;
+  events: BaseEvent[];
+  reply: string;
+  unfinished: Unfinished;
+};
 const soFar = new Map<string, SoFar>();
 const keyOf = (tenantId: string, cardRef: string) =>
   JSON.stringify([tenantId, cardRef]);
@@ -51,6 +62,10 @@ export function leaveSoFar(tenantId: string, cardRef: string, left: SoFar) {
   }
 }
 
-export const dropSoFar = (tenantId: string, cardRef: string) => {
+/** 这一轮（`runId`）收尾了：前面的轮次留给它的，答一次就不再留。它自己留给后面的不动。 */
+export function takeSoFar(tenantId: string, cardRef: string, runId: string) {
+  const left = soFarOf(tenantId, cardRef);
+  if (!left || left.runId === runId) return undefined;
   soFar.delete(keyOf(tenantId, cardRef));
-};
+  return left;
+}

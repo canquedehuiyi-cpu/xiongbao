@@ -4,6 +4,7 @@ import { verifyPassword } from "better-auth/crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { computerGuidance } from "../../shared/bot-prompt";
 import { commandTimeoutMs } from "../../shared/computer-tool-words";
+import { computerCalled } from "../../shared/device-name";
 import { hardModelOf } from "../../shared/hard-model";
 import { lightModelOf } from "../../shared/light-model";
 import { isOwnersMachineTool } from "../../shared/local-tools";
@@ -186,6 +187,7 @@ import { createIdentityProviderStore } from "./auth/identity-provider-store";
 import { createInvitationStore } from "./auth/invitations";
 import { createOrganizationAuth } from "./auth/organization";
 import { organizationUserStore } from "./auth/organization-store";
+import { openedBeforePutOut } from "./auth/put-out";
 import { createRoleOf } from "./auth/role-of";
 import {
   checkDatabaseCredential,
@@ -416,6 +418,7 @@ import {
 import { wecomEnabled } from "./delivery/wecom/config";
 import { createWeComInbound } from "./delivery/wecom/inbound";
 import { createWeComTransport } from "./delivery/wecom/transport";
+import { createCallDevices } from "./devices/call-device";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
 import { connectComputerTools } from "./devices/connect-offer-tool";
 import {
@@ -894,7 +897,7 @@ import {
   ACCOUNT_NOTICE_ROUTE,
   createAccountNoticeRoutes,
 } from "./xiongbao-account/status-routes";
-import { createUnboundCut } from "./xiongbao-account/unbound";
+import { createUnboundCut, goThroughUnbound } from "./xiongbao-account/unbound";
 
 const config = loadConfig();
 // Before anything resolves a capability or reads an enterprise setting. See edition.ts.
@@ -1902,9 +1905,13 @@ await startupLifecycle.run(async (startup) => {
   const deviceSelector = createDeviceSelector(deviceSelection);
   // Cloud mode: the one machine of a person that all their coworkers see (desktop and local apps).
   const personDevices = createPersonDeviceSelector(deviceSelection);
+  const callDevices = createCallDevices(deviceSelector);
   async function deviceForBot(botId: string): Promise<DispatchTarget> {
-    return await deviceSelector.forBot(botId);
+    return await callDevices.forCall(botId);
   }
+  /** What a person calls this machine of theirs, for the approval card. */
+  const machineName = async ({ tenantId, deviceId }: DispatchTarget) =>
+    computerCalled(deviceId, await deviceStore.list(tenantId));
 
   /*
    * Story RES2: projects on the person's own machines. The context answers, per action, which project
@@ -1963,10 +1970,7 @@ await startupLifecycle.run(async (startup) => {
     taskRef?: string,
   ): Promise<string | null> {
     if (config.tenantRuntime !== "device") return null;
-    return await (taskRef
-      ? deviceSelector.forTask(agentId, taskRef)
-      : deviceSelector.forBot(agentId)
-    ).then(
+    return await callDevices.forWork(agentId, taskRef).then(
       (target) => target.deviceId,
       () => null,
     );
@@ -2069,6 +2073,7 @@ await startupLifecycle.run(async (startup) => {
                 }),
               },
             }),
+        machineName,
         /*
          * Story F1, stage 2: a 分身's read-only folders on its person's own machines. Always the
          * runner's transport, even when coworkers otherwise use this deployment's container, because
@@ -2358,8 +2363,7 @@ await startupLifecycle.run(async (startup) => {
     resume: (request, hold, failed) =>
       createSignInResumer({
         database,
-        resumeResponsibility: (owner, runId, result, resumed) =>
-          responsibilityStore.resumeWaiting(owner, runId, result, resumed),
+        resumeResponsibility: responsibilityStore.resumeWaiting,
         continueTurn: (input) => continueWaitingTurn("sign-in", input, hold),
         recordReply: recordWaitReply,
         board: taskProjector,
@@ -4749,8 +4753,7 @@ await startupLifecycle.run(async (startup) => {
     });
     const resumeWait = createWaitResumer({
       database,
-      resumeResponsibility: (owner, runId, result, resumed) =>
-        responsibilityStore.resumeWaiting(owner, runId, result, resumed),
+      resumeResponsibility: responsibilityStore.resumeWaiting,
       continueTurn: (input) => continueWaitingTurn("computer-wait", input),
       recordReply: recordWaitReply,
       board: taskProjector,
@@ -4759,7 +4762,7 @@ await startupLifecycle.run(async (startup) => {
     const computerWaitSweep = createComputerWaitSweep({
       store: computerWaitStore,
       gateway: computerGateway,
-      resume: (wait, content, handedBackAt) =>
+      resume: (wait, content, handedBackAt, answeredAt) =>
         resumeWait({
           key: "waitId",
           id: wait.id,
@@ -4768,6 +4771,7 @@ await startupLifecycle.run(async (startup) => {
           continuation: wait.continuation as Record<string, unknown>,
           content,
           ...(handedBackAt ? { cameBackAt: handedBackAt } : {}),
+          answeredAt,
           messageId: (snapshot) =>
             `computer-wait-result:${wait.id}:${snapshot.toolCallId}`,
         }),
@@ -5089,6 +5093,7 @@ await startupLifecycle.run(async (startup) => {
     accessRevokedOf: (userId: string, since?: number) =>
       accessLost(database, userId, since),
     signInOf,
+    say: sayAsBot,
     machine: computerMachine,
     appsFor: usesDeviceApps,
     disabledFor: (actorId, agentId) =>
@@ -5772,6 +5777,11 @@ await startupLifecycle.run(async (startup) => {
       (resource) => resource.stop(),
     );
   }
+  // 管理员解掉的对应过一会儿再收一遍。现在接没接熊宝账号都看：关掉它以前解掉的也要收完。
+  startup.acquireSync(
+    () => repeatAfterEach(() => goThroughUnbound(accountWork), 60_000),
+    (resource) => resource.stop(),
+  );
 
   /*
    * Check-ins: a Bot reading its owner's apps quietly in the background, restricted to reads by its
@@ -6997,6 +7007,7 @@ await startupLifecycle.run(async (startup) => {
         createPersonResponseTick({
           approvalQueue,
           personResponseOwner,
+          database,
           authoriseQuestion,
           approvalContinuationRunner: waitingContinuationRunner,
           responsibilityStore,
@@ -7010,6 +7021,7 @@ await startupLifecycle.run(async (startup) => {
           accessLost: (userId) => accessLost(database, userId),
           calledOff: (tenantId, initiator) =>
             runCalledOff(database, tenantId, initiator),
+          say: sayAsBot,
           reopen: (item) => reopenStoppedAnswer(database, item, taskProjector),
         }),
         2_000,
@@ -7261,9 +7273,10 @@ await startupLifecycle.run(async (startup) => {
             accessHeldSince(database, personId, at),
           artifact: artifactAccessDeps,
           roleOf,
-          ...(accountService
-            ? { signedOutSince: accountService.signedOutSince }
-            : {}),
+          signedOutSince:
+            accountService?.signedOutSince ??
+            ((personId, openedAt, byToken) =>
+              openedBeforePutOut(database, personId, openedAt, byToken)),
         })
       : undefined;
   const contentServer =
@@ -7470,7 +7483,11 @@ await startupLifecycle.run(async (startup) => {
                     tellEndedWait,
                   ),
                 abortRun: accountWork.abortRun,
-                stopRunning: stopAccountWork,
+                stopRunning: async (userId) => {
+                  await stopAccountWork(userId);
+                  // What it still set up before it stopped.
+                  await pauseWork(userId);
+                },
               }),
             ),
           }

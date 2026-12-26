@@ -23,6 +23,7 @@ import {
   approvalRequests,
   groupBotThreads,
   intelligenceChannelMappings,
+  responsibilities,
   responsibilityRuns,
   routineRuns,
   workItems,
@@ -30,6 +31,7 @@ import {
 import type { DeliveryScope } from "../delivery/types";
 import { CALLED_OFF_REASONS, runCalledOff } from "../pipeline/parked";
 import { APPROVAL_RESUME_GATED_REASON } from "../recovery/abandoned-work";
+import { endAnsweredRun } from "../responsibilities/account-cut";
 import type { ResponsibilityStore } from "../responsibilities/types";
 import type { TaskProjector } from "../tasks/projector";
 import {
@@ -52,12 +54,7 @@ import {
   VOIDED_REASON,
 } from "../tenant/voided";
 import { workingFrom } from "../tenant/working-since";
-import {
-  arrangementOf,
-  CALLED_OFF,
-  type CalledOff,
-  calledOff,
-} from "../threads/called-off";
+import { arrangementOf, calledOff } from "../threads/called-off";
 import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
 import { untilRecorded } from "../threads/stopped-runs";
 import { holdWhileWorking } from "../work/loop";
@@ -67,7 +64,12 @@ import {
   AccountCutError,
   STARTED_TURN_CUT_REASONS,
 } from "../xiongbao-account/sign-in";
-import { type ActionBecame, actionBecame } from "./action-became";
+import {
+  type ActionBecame,
+  actionBecame,
+  takenBackSince,
+  turnTakenBack,
+} from "./action-became";
 import { arrangedWithOwn } from "./arranged-by";
 import { claimInLine, linesOf, putInLine } from "./lines";
 import {
@@ -80,13 +82,6 @@ import type { ApprovalAction } from "./types";
 /** What the person reads on the run that waited on such an action. */
 export const WAITING_ACCESS_REVOKED =
   "这个账号的访问权限已被收回，没有接着做。";
-/** The same on one they took back after they had decided, with what had become of the action by then. */
-const takenBackSince = (became: ActionBecame, why: CalledOff) =>
-  ({
-    not_done: `还没轮到这一步，${CALLED_OFF[why]}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`,
-    done: `这一步已经执行了，之后${CALLED_OFF[why]}，所以没有接着做后面的。`,
-    unsure: `这一步已经开始执行，但没有确认结果，请先核对。之后${CALLED_OFF[why]}，所以没有接着做后面的。`,
-  })[became];
 
 /** The conversation cannot be told now: the decision is put back, to say it later. */
 class SayLaterError extends Error {
@@ -236,7 +231,7 @@ export function createApprovalResumeTick(deps: {
    * (`reopenStoppedApproval`). Answers whether it did: one already carried out does not.
    */
   reopen?: (approval: { id: string; ownerUserId: string }) => Promise<boolean>;
-  /** The board, whose card of work that was called off is closed here: no turn is there to. */
+  /** The board, whose card of work that was called off, or of a goal's run that does not go on, is closed here. */
   board?: Pick<TaskProjector, "finished">;
   /** An automation firing that stopped for this approval (D06), settled once the turn continued. */
   automations?: {
@@ -521,8 +516,15 @@ export function createApprovalResumeTick(deps: {
                   : undefined,
               );
               const [waitingRun] = await database
-                .select({ id: responsibilityRuns.id })
+                .select({
+                  id: responsibilityRuns.id,
+                  goal: responsibilities.status,
+                })
                 .from(responsibilityRuns)
+                .innerJoin(
+                  responsibilities,
+                  eq(responsibilities.id, responsibilityRuns.responsibilityId),
+                )
                 .where(
                   and(
                     eq(responsibilityRuns.status, "waiting"),
@@ -530,12 +532,37 @@ export function createApprovalResumeTick(deps: {
                   ),
                 )
                 .limit(1);
+              if (waitingRun && waitingRun.goal !== "active") {
+                // A goal that is not on takes no answer: its run would wait for it for ever.
+                if (await accessLost(database, input.ownerUserId)) {
+                  await endVoid(
+                    request.action,
+                    actionBecame({ ...request, result }),
+                  );
+                  return;
+                }
+                const reason = turnTakenBack({ ...request, result }, "over");
+                await tellStopped(request.action, reason, "off");
+                await endAnsweredRun(database, waitingRun.id, reason);
+                await deps.board
+                  ?.finished({
+                    tenantId: input.ownerUserId,
+                    runRef: waitingRun.id,
+                    stopped: true,
+                    keepFailed: true,
+                  })
+                  .catch((error) =>
+                    console.error("task projection failed", error),
+                  );
+                return;
+              }
               if (waitingRun) {
                 await responsibilityStore.resumeWaiting(
                   input.ownerUserId,
                   waitingRun.id,
                   result,
                   resumed,
+                  request.decidedAt?.toISOString(),
                 );
                 return;
               }

@@ -317,7 +317,7 @@ export function createTaskRunner(deps: {
       const claimed = await runAsClaimedTenant(
         item,
         item.payload.ownerUserId,
-        async (tenantId): Promise<{ stopped?: true }> => {
+        async (tenantId) => {
           /*
            * Its person's account was disabled while this waited, or under it. Asked before the task is
            * looked for: somebody who is out has no conversation, and it would read as gone. Left as the

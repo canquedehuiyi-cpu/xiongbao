@@ -26,7 +26,6 @@ import {
   BearMascot,
   WorkbenchEmpty,
 } from "@/components/layout/workbench-empty";
-import { AccountLinkGuide } from "@/components/onboarding/account-link-guide";
 import { StarterSuggestions } from "@/components/starter-tour/starter-suggestions";
 import { TalentMarketLink } from "@/components/summon/talent-market-link";
 import { Empty, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
@@ -275,7 +274,6 @@ function RouteComponent() {
               {HANDED_TO_YOU}
             </p>
           ) : null}
-          {noConversations ? <AccountLinkGuide /> : null}
           {error ? (
             <p
               className="mt-2 w-full max-w-2xl rounded-[12px] border border-signal/30 bg-signal-soft px-3 py-2 text-[13px] text-signal-ink"

@@ -62,6 +62,7 @@ tests/agent-summon.integration.test.ts
 tests/agent-test-connection-headers.test.ts
 tests/agent-test-connection-managed.test.ts
 tests/agent-tool-call-input.test.ts
+tests/answer-taken-back.integration.test.ts
 tests/app-access-arcade.integration.test.ts
 tests/app-access-card-and-approve.integration.test.ts
 tests/app-access-connect-before-tools.integration.test.ts
@@ -124,6 +125,7 @@ tests/approvals-questions.test.ts
 tests/approvals-saved-call.test.ts
 tests/approvals-store.integration.test.ts
 tests/approvals-team-desktop-words.integration.test.ts
+tests/approvals-two-conversations.integration.test.ts
 tests/approvals-would-allow.test.ts
 tests/approvals-zh-handoff.test.ts
 tests/approvals.test.ts
@@ -463,6 +465,7 @@ tests/directory-entra-token.integration.test.ts
 tests/directory-entry-given-away.integration.test.ts
 tests/directory-eviction.integration.test.ts
 tests/directory-first-sign-in.integration.test.ts
+tests/directory-put-out.integration.test.ts
 tests/directory-rename-with-work.integration.test.ts
 tests/directory-sign-in-address.integration.test.ts
 tests/directory-sign-in-at-once.integration.test.ts
@@ -887,6 +890,7 @@ tests/sandboxed-routes.test.ts
 tests/sandboxed-save-fields.test.ts
 tests/schema.test.ts
 tests/scim-address-change.integration.test.ts
+tests/scim-large-groups.integration.test.ts
 tests/search-conversation-tool.test.ts
 tests/security-headers.test.ts
 tests/self-host-banner.test.ts

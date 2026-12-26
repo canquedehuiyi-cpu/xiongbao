@@ -732,6 +732,40 @@ test("the command on a computer taken away stops at once, also when nobody can s
   expect(await command).toBe("not answered");
 });
 
+test("a command that is about to be sent as the computer is taken away is stopped too", async () => {
+  const target = { tenantId: "leaving", deviceId: "laptop" };
+  const sent: string[] = [];
+  const asked = Promise.withResolvers<boolean>();
+  const others = Promise.withResolvers<boolean>();
+  const channel = createDeviceChannel({
+    authorize: () => asked.promise,
+    leaving: () => others.promise,
+    validationIntervalMs: 60_000,
+  });
+  channel.attach(
+    target,
+    {
+      send: (value) => sent.push(JSON.parse(value).type),
+      close: () => sent.push("close"),
+    },
+    "v1",
+  );
+  const command = channel.dispatch(target, "exec", { command: "sleep 9" }).then(
+    () => "answered",
+    () => "not answered",
+  );
+  const left = channel.letGo(target);
+  // Asked before the removal, answered after it: it is still sent.
+  asked.resolve(true);
+  await Bun.sleep(5);
+  expect(sent.filter((type) => type !== "action")).toEqual([]);
+  expect(sent).toHaveLength(1);
+  others.resolve(true);
+  await left;
+  expect(sent.slice(1)).toEqual(["cancel", "close"]);
+  expect(await command).toBe("not answered");
+});
+
 test("a computer that is slow to go does not keep the others in", async () => {
   const closed: string[] = [];
   let letGo = () => {};
@@ -1118,8 +1152,8 @@ test("RES2: writing a file that may hold secrets in the project folder asks firs
 
 /*
  * AN APPROVAL IS FOR ONE COMPUTER (2026-12-26). The coworker's next call can go to another of the
- * person's machines (another task, a restart, a removed machine): what they allowed on the first one
- * is asked about again there, and never carried out unasked.
+ * person's machines, when the one they allowed it on was removed or its task has left it: it is asked
+ * about again there, and never carried out unasked.
  */
 test("a command allowed on one machine is not run on another one, and still runs once on its own", async () => {
   const runner = await governedRunner({ second: true });

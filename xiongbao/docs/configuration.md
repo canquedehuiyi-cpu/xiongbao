@@ -798,6 +798,79 @@ XiongBao Work therefore does nothing while the directory has them deactivated, a
 so. An administrator can let them in again once the directory reactivates or deletes them, or SCIM is
 off.
 
+A directory group can have up to 1,000 people directly in it. A larger one is refused with `400`: split it
+in the directory. Up to v0.2.28 the most was 100, and people in several groups could be missing from one of
+them here, or keep one that was deleted. An upgrade does not correct that by itself. Afterwards, look for
+who is out of step with the directory, as the owner of the database:
+
+```sql
+SELECT u.id, u.email,
+       ARRAY(SELECT unnest(d.groups) EXCEPT SELECT unnest(u.groups)) AS missing,
+       ARRAY(SELECT unnest(u.groups) EXCEPT SELECT unnest(d.groups)) AS left_over
+  FROM users u JOIN (
+    SELECT s.user_id, array_remove(array_agg(g.display_name) FILTER (WHERE s.active), NULL) AS groups
+      FROM scim_users s
+      LEFT JOIN scim_group_members m ON m.scim_user_id = s.id
+      LEFT JOIN scim_groups g ON g.id = m.group_id
+     GROUP BY s.user_id
+  ) d ON d.user_id = u.id
+ WHERE NOT (coalesce(u.groups, '{}') @> coalesce(d.groups, '{}')
+        AND coalesce(d.groups, '{}') @> coalesce(u.groups, '{}'));
+```
+
+Have the directory push the groups under `missing` again. Look at `left_over` before you clear anything: a
+group an administrator gave the person by hand is listed there too, and is on the audit trail as
+`member.groups_updated`. To clear one the directory deleted, have it push the person again in full.
+
+Every push that covers a person replaces all their groups with the directory's. Note the groups set by hand
+first, for `missing` as well, and set them again afterwards: as an administrator, `PUT` everything the
+person should have to `/api/admin/enterprise/members/<user id>/groups`, as `{"groups": ["…"]}`.
+
+**The address somebody had before** opens no new account, whether that person is still here or not.
+Google or GitHub may go on vouching for an old address as theirs, and an account opened with it would
+have nothing to do with the one the company has stopped. The sign-in is refused with
+`address_not_accepted`, which says to ask an admin and not whose the address was, and is on the audit
+trail as `session.refused`.
+
+- The company can give the address to somebody new. The directory creates them, and they get an account of
+  their own with nothing of the other person's. Until it has, their sign-in is refused, the company's own
+  included.
+- Without a directory, an administrator sends them an invitation, and they open its link and sign up with a
+  password. The link is what counts: a Google or GitHub sign-in at that address is refused even while an
+  invitation for it is open, because the other person may still have it there.
+- A sign-in that is not the company's own (Okta, Microsoft with a single tenant, or a registered provider)
+  is not joined to an account whose address was another person's, and is refused with `account_not_linked`.
+- An address in `INITIAL_ADMIN_EMAILS` makes nobody an administrator but the first person to have it, and
+  only while they have it. Somebody given it later starts as a `user`: make them an administrator on the
+  People page, or with `scripts/grant-admin.ts` when there is nobody left to do it. The way past required
+  single sign-on still goes by the address alone, so take it off the list as well.
+- Somebody who gets their own old address back has everything they had. Only when it was another
+  person's in between is a new Google or GitHub sign-in not joined to their account.
+- To open an address again without the directory, delete its rows as the owner of the database:
+  `DELETE FROM former_addresses WHERE email = 'ana@example.com';`, in lower case. Make sure first that
+  nobody else can still sign in anywhere with that address.
+
+Old addresses are in the table `former_addresses`, kept by a trigger from migration `0020` on. For a
+change made before that, the migration takes what the audit trail shows: an address somebody signed in
+with, or was created, removed or changed under, and who had it first when it was more than one person's. A
+change that left nothing there, or that is older than `AUDIT_RETENTION_DAYS`, is not known, and that old
+address still opens an account.
+
+An account opened with an old address before the upgrade goes on working, administrator or not, because it
+may be a newcomer's. After upgrading, look at who has an address that was another person's, as the owner
+of the database, and remove whoever should not be there on the People page:
+
+```sql
+SELECT u.id, u.email, u.created_at, EXISTS (
+    SELECT 1 FROM user_roles r WHERE r.user_id = u.id AND r.role = 'admin') AS admin
+  FROM users u JOIN former_addresses f ON f.email = lower(btrim(u.email)) AND f.user_id <> u.id;
+```
+
+An old address is kept as long as the account it belonged to, also when that account is removed or closed
+by its own person, and goes when the row in `users` is deleted. Count it when somebody asks for their data
+to be erased. Overwriting the address in `users` instead records the overwritten one here: delete that
+row too.
+
 **Before you connect a directory:**
 
 - Have a second administrator, best one the directory does not manage. The directory can deactivate the
@@ -961,51 +1034,6 @@ with `directory_person_not_matched`, and one for somebody deactivated or deleted
 `directory_person_inactive`. Each is on the audit trail as `session.refused`, with what did not match. With
 GitHub or Google the first usually reads `account_not_linked`, and is not on the trail. With SCIM on, a
 registered OIDC provider also has to return an ID token.
-
-**The address somebody had before** opens no new account, whether that person is still here or not.
-Google or GitHub may go on vouching for an old address as theirs, and an account opened with it would
-have nothing to do with the one the company has stopped. The sign-in is refused with
-`address_not_accepted`, which says to ask an admin and not whose the address was, and is on the audit
-trail as `session.refused`.
-
-- The company can give the address to somebody new. The directory creates them, and they get an account of
-  their own with nothing of the other person's. Until it has, their sign-in is refused, the company's own
-  included.
-- Without a directory, an administrator sends them an invitation, and they open its link and sign up with a
-  password. The link is what counts: a Google or GitHub sign-in at that address is refused even while an
-  invitation for it is open, because the other person may still have it there.
-- A sign-in that is not the company's own (Okta, Microsoft with a single tenant, or a registered provider)
-  is not joined to an account whose address was another person's, and is refused with `account_not_linked`.
-- An address in `INITIAL_ADMIN_EMAILS` makes nobody an administrator but the first person to have it, and
-  only while they have it. Somebody given it later starts as a `user`: make them an administrator on the
-  People page, or with `scripts/grant-admin.ts` when there is nobody left to do it. The way past required
-  single sign-on still goes by the address alone, so take it off the list as well.
-- Somebody who gets their own old address back has everything they had. Only when it was another
-  person's in between is a new Google or GitHub sign-in not joined to their account.
-- To open an address again without the directory, delete its rows as the owner of the database:
-  `DELETE FROM former_addresses WHERE email = 'ana@example.com';`, in lower case. Make sure first that
-  nobody else can still sign in anywhere with that address.
-
-Old addresses are in the table `former_addresses`, kept by a trigger from migration `0020` on. For a
-change made before that, the migration takes what the audit trail shows: an address somebody signed in
-with, or was created, removed or changed under, and who had it first when it was more than one person's. A
-change that left nothing there, or that is older than `AUDIT_RETENTION_DAYS`, is not known, and that old
-address still opens an account.
-
-An account opened with an old address before the upgrade goes on working, administrator or not, because it
-may be a newcomer's. After upgrading, look at who has an address that was another person's, as the owner
-of the database, and remove whoever should not be there on the People page:
-
-```sql
-SELECT u.id, u.email, u.created_at, EXISTS (
-    SELECT 1 FROM user_roles r WHERE r.user_id = u.id AND r.role = 'admin') AS admin
-  FROM users u JOIN former_addresses f ON f.email = lower(btrim(u.email)) AND f.user_id <> u.id;
-```
-
-An old address is kept as long as the account it belonged to, also when that account is removed or closed
-by its own person, and goes when the row in `users` is deleted. Count it when somebody asks for their data
-to be erased. Overwriting the address in `users` instead records the overwritten one here: delete that
-row too.
 
 ## One Bot handing work to another
 
