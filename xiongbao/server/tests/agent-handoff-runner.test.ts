@@ -19,7 +19,9 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../src/tenant/context";
+import { configureQueuedSignIn } from "../src/tenant/sign-in-frame";
 import type { WorkItem, WorkQueue } from "../src/work/queue";
+import { QUEUED_CUT_REASON } from "../src/xiongbao-account/sign-in";
 
 /**
  * Delivering a hop, and the three ways it must not go wrong.
@@ -51,6 +53,8 @@ function runner(options?: {
   /** What the delivery says the Bot answered. Null — nothing worth relaying — unless a test cares. */
   answer?: string | null;
   onSettled?: () => Promise<void>;
+  /** What the asking conversation answers when it is told that a hop was given up. */
+  sayStopped?: () => Promise<boolean>;
 }) {
   const calls: Array<{ verb: string; key: string; owner?: string }> = [];
   const events: string[] = [];
@@ -72,6 +76,10 @@ function runner(options?: {
   /** Each time the asking conversation was told the queue moved, with what the queue had seen by then. */
   const settled: Array<{ threadId: string; after: string[] }> = [];
 
+  /** Why each finished hop is over, where it was not delivered. */
+  const reasons: (string | undefined)[] = [];
+  const said: unknown[] = [];
+
   const queue = {
     claim: async () =>
       options?.claimed ?? [
@@ -84,8 +92,17 @@ function runner(options?: {
         },
       ],
     renew: async () => true,
-    finish: async ({ key, owner }: { key: string; owner: string }) => {
+    finish: async ({
+      key,
+      owner,
+      reason,
+    }: {
+      key: string;
+      owner: string;
+      reason?: string;
+    }) => {
       calls.push({ verb: "finish", key, owner });
+      reasons.push(reason);
       return true;
     },
     release: async ({
@@ -140,6 +157,8 @@ function runner(options?: {
     tenants,
     released,
     settled,
+    reasons,
+    said,
     runner: createHandoffRunner({
       queue,
       owner: "replica-a",
@@ -152,6 +171,10 @@ function runner(options?: {
           after: calls.map((call) => call.verb),
         });
         await options?.onSettled?.();
+      },
+      sayStopped: async (line) => {
+        said.push(line);
+        return (await options?.sayStopped?.()) ?? true;
       },
       delivery: {
         deliver: async ({ work, message, shown, assertion }) => {
@@ -482,6 +505,140 @@ describe("a hop that failed for good", () => {
     expect(offered[0]?.task).toContain("Use Bots is turned off");
     // A refusal can be about the asking Bot's own person: it is not blamed on the other Bot (F03 复核).
     expect(offered[0]?.task).not.toContain("not with you");
+  });
+
+  test("a hop queued before the 熊宝 account was cut is ended with the reason, not delivered or retried", async () => {
+    configureQueuedSignIn({ stoppedAtCut: async () => true });
+    try {
+      const {
+        runner: sweeper,
+        delivered,
+        calls,
+        written,
+        reasons,
+        said,
+      } = runner();
+      await sweeper.sweep();
+      expect(delivered).toEqual([]);
+      expect(calls.filter((call) => call.verb === "release")).toEqual([]);
+      expect(calls).toContainEqual({
+        verb: "finish",
+        key: "run-1:abc",
+        owner: "replica-a",
+      });
+      expect(JSON.stringify(written)).toContain("熊宝账号停用或注销了");
+      // The row keeps why, and the one who asked is told where they asked.
+      expect(reasons).toEqual([QUEUED_CUT_REASON]);
+      expect(said).toEqual([
+        {
+          tenantId: "user-1",
+          threadId: "thread-1",
+          agentId: "assistant",
+          id: "handoff-cut-run-1:abc",
+        },
+      ]);
+    } finally {
+      configureQueuedSignIn({});
+    }
+  });
+
+  test("a hop being answered as the 熊宝 account is cut is over with the reason, not tried again", async () => {
+    let cut = false;
+    configureQueuedSignIn({ stoppedAtCut: async () => cut });
+    try {
+      const {
+        runner: sweeper,
+        delivered,
+        calls,
+        reasons,
+        offered,
+        said,
+      } = runner({
+        deliver: async () => {
+          cut = true;
+          throw new Error("The run was stopped.");
+        },
+      });
+      await sweeper.sweep();
+      expect(delivered).toHaveLength(1);
+      expect(calls).toEqual([
+        { verb: "finish", key: "run-1:abc", owner: "replica-a" },
+      ]);
+      expect(reasons).toEqual([QUEUED_CUT_REASON]);
+      // No notice for the asking Bot to answer: a line, said where it was asked.
+      expect(offered).toEqual([]);
+      expect(said).toHaveLength(1);
+    } finally {
+      configureQueuedSignIn({});
+    }
+  });
+
+  test("a stopped hop waits while the asking conversation is mid-run, and costs no try", async () => {
+    configureQueuedSignIn({ stoppedAtCut: async () => true });
+    try {
+      const {
+        runner: sweeper,
+        delivered,
+        calls,
+        released,
+      } = runner({ sayStopped: async () => false });
+      await sweeper.sweep();
+      expect(delivered).toEqual([]);
+      expect(calls.map((call) => call.verb)).toEqual(["release"]);
+      expect(released[0]?.uncounted).toBe(true);
+    } finally {
+      configureQueuedSignIn({});
+    }
+  });
+
+  test("a stopped hop is given up even when the conversation could not be told", async () => {
+    configureQueuedSignIn({ stoppedAtCut: async () => true });
+    try {
+      const {
+        runner: sweeper,
+        delivered,
+        calls,
+      } = runner({
+        sayStopped: async () => {
+          throw new Error("no such conversation");
+        },
+      });
+      await sweeper.sweep();
+      expect(delivered).toEqual([]);
+      expect(calls.map((call) => call.verb)).toEqual(["finish"]);
+    } finally {
+      configureQueuedSignIn({});
+    }
+  });
+
+  test("an answer given before the cut is still carried home", async () => {
+    configureQueuedSignIn({ stoppedAtCut: async () => true });
+    try {
+      const {
+        runner: sweeper,
+        delivered,
+        said,
+      } = runner({
+        claimed: [
+          {
+            kind: "bot.message",
+            tenantId: "user-1",
+            key: "run-1:abc:answer",
+            payload: {
+              ...WORK,
+              answerIn: "thread-1",
+              answer: "between nine and ten",
+            },
+            attempts: 1,
+          } as WorkItem,
+        ],
+      });
+      await sweeper.sweep();
+      expect(delivered).toHaveLength(1);
+      expect(said).toEqual([]);
+    } finally {
+      configureQueuedSignIn({});
+    }
   });
 
   test("F03 审查后修复：被转交的员工没有模型可调，第一次就结束并告诉对方，不再隔一分钟重试", async () => {

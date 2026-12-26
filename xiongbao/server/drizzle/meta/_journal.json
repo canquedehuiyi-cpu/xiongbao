@@ -134,6 +134,13 @@
       "when": 1798231200000,
       "tag": "0018_board_cards_signed_in_with",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1798256488786,
+      "tag": "0019_invitations_and_consents",
+      "breakpoints": true
     }
   ]
 }

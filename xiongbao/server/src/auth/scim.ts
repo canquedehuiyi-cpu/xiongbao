@@ -27,6 +27,7 @@ import { assertPersonTenant, runAsTenant } from "../tenant/context";
 import { SCIM_REVOKED_BY_PREFIX, STOPPED_WITH_ANOTHER } from "./deny-list";
 import { createDirectoryTakeover } from "./directory-takeover";
 import { roleForEmail } from "./roles";
+import { withdrawInvitationsOf } from "./withdraw-invitations";
 
 export { SCIM_REVOKED_BY_PREFIX };
 
@@ -139,9 +140,11 @@ export async function reconcileDirectoryState(
     .limit(1);
   // An administrator's removal stands until an administrator lifts it.
   if (entry?.revokedBy.startsWith(SCIM_REVOKED_BY_PREFIX)) {
-    await deps.database
-      .delete(revokedAccess)
-      .where(eq(revokedAccess.email, normalized));
+    await deps.database.transaction(async (tx) => {
+      await tx.delete(revokedAccess).where(eq(revokedAccess.email, normalized));
+      // One they were sending as the directory stopped them.
+      await withdrawInvitationsOf(tx, person.id);
+    });
     if (deps.auditStore) {
       await recordPersonAuditEvent(deps.auditStore, tenant, {
         eventType: "person.reprovisioned",

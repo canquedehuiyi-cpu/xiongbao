@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { Message } from "@ag-ui/client";
+import type { BaseEvent, Message, RunAgentInput } from "@ag-ui/client";
 import { AbstractAgent, EventType } from "@ag-ui/client";
 import {
   DECLINED_BY_PERSON,
@@ -10,6 +10,7 @@ import {
   runStopReasonOf,
 } from "@xiongbao/shared/run-stop";
 import {
+  type HeadlessTool,
   HeadlessToolSuspension,
   XIONGBAO_WAITING_METADATA,
 } from "@xiongbao/toolkit/headless-tools";
@@ -20,7 +21,7 @@ import {
   frameFiring,
   sanitizeSeededHistory,
 } from "@xiongbao/toolkit/run-turn";
-import { EMPTY } from "rxjs";
+import { EMPTY, type Observable, of } from "rxjs";
 import { serverTurnAdmission } from "../src/agents/turn-admission";
 import { HEADLESS_COMPONENTS } from "../src/components/headless";
 import { runAsTenant } from "../src/tenant/context";
@@ -77,7 +78,7 @@ class FakeAgent extends AbstractAgent {
   /** Set by a driver that wants the run to end when the turn is stopped. */
   onAbort?: () => void;
 
-  run() {
+  run(_input?: RunAgentInput): Observable<BaseEvent> {
     return EMPTY;
   }
 
@@ -130,6 +131,8 @@ function harness(options: {
   onToolCall?: (call: { name: string; args: unknown }) => void;
   /** What the turn reports for each piece of thinking it finishes. */
   onReasoning?: (reasoning: { text: string; ms?: number }) => void;
+  /** What the turn may use without a browser. */
+  tools?: HeadlessTool[];
   /** Defaults to the server's own, which admits everything while nothing is configured. */
   admission?: TurnAdmission;
   /** A turn picked up again at the step it stopped on, as an approval's resume runs one. */
@@ -235,6 +238,7 @@ function harness(options: {
       builtFor.push(input);
       return agent;
     },
+    ...(options.tools ? { toolsForTurn: async () => options.tools ?? [] } : {}),
     ...(options.turnTimeoutMs === undefined
       ? {}
       : { turnTimeoutMs: options.turnTimeoutMs }),
@@ -1126,6 +1130,49 @@ describe("a turn's admission", () => {
     await expect(turn).rejects.toThrow("The headless turn was cancelled.");
     expect(calls.stops).toHaveLength(1);
     expect(calls.cleaned).toHaveLength(1);
+  });
+
+  test("a turn stopped while a tool runs does not ask the model again", async () => {
+    const paused = new AbortController();
+    let asked = 0;
+    let over: Promise<unknown> | undefined;
+    const { run } = harness({
+      admission: async () => paused.signal,
+      tools: [
+        {
+          definition: { name: "look", description: "Look.", parameters: {} },
+          execute: async () => {
+            paused.abort();
+            return "seen";
+          },
+        },
+      ],
+      drive: ({ agent, observer, request }) => {
+        agent.run = (input: RunAgentInput) => {
+          asked += 1;
+          const at = { threadId: input.threadId, runId: input.runId };
+          const toolCallId = `call_${asked}`;
+          return of<BaseEvent[]>(
+            { type: EventType.RUN_STARTED, ...at },
+            {
+              type: EventType.TOOL_CALL_START,
+              toolCallId,
+              toolCallName: "look",
+            },
+            { type: EventType.TOOL_CALL_END, toolCallId },
+            { type: EventType.RUN_FINISHED, ...at },
+          );
+        };
+        over = agent
+          .runAgent({ runId: request.input.runId })
+          .catch(() => undefined)
+          .finally(() => observer.complete());
+      },
+    });
+
+    await expect(run()).rejects.toThrow("The headless turn was cancelled.");
+    await over;
+    expect(asked).toBe(1);
   });
 });
 

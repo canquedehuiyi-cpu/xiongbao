@@ -5,6 +5,7 @@ import { PgRaw } from "drizzle-orm/pg-core/query-builders/raw";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import {
+  announceSessionEnded,
   announceTaskUpdate,
   CHANNEL_ACTIVITY_TOPIC,
   type ChannelActivityEvent,
@@ -93,6 +94,59 @@ describe("channel event hub", () => {
 
     expect(received).toHaveLength(2);
     expect(hub.connectionCount("user-1")).toBe(2);
+  });
+
+  test("登录被收回：屏幕和正在写的回答也断开，走掉的和别人的不动", () => {
+    const hub = createChannelEventHub();
+    const seen: string[] = [];
+    const note = (name: string) => () => seen.push(name);
+    hub.closeOnSignOut("user-1", note("断开屏幕"));
+    hub.closeOnSignOut("user-1", note("断开走掉的"))();
+    hub.closeOnSignOut("user-2", note("断开别人"));
+
+    hub.deliver(event({ channelId: "", sessionEnded: true }));
+
+    expect(seen).toEqual(["断开屏幕"]);
+  });
+
+  test("没收到通知也查得出来：登录不在的断开，还在的和一时问不到的都留着", async () => {
+    const alive = new Set(["甲", "乙", "丙"]);
+    let down = false;
+    const hub = createChannelEventHub(async (signIn, userId) => {
+      if (down) throw new Error("database gone");
+      expect(userId).toBe("user-1");
+      return alive.has(decodeURIComponent(signIn.get("cookie") ?? ""));
+    });
+    const closed: string[] = [];
+    const open = (name: string) => {
+      const detach = hub.register(
+        "user-1",
+        () => {},
+        () => {
+          closed.push(name);
+          detach();
+        },
+        new Headers({ cookie: encodeURIComponent(name) }),
+      );
+      return detach;
+    };
+    open("甲");
+    open("乙");
+    open("丙")();
+    // 刚验过登录、还没登记上就被收回的：一登记就断。
+    open("丁");
+    await Bun.sleep(1);
+    expect(closed).toEqual(["丁"]);
+
+    alive.clear();
+    alive.add("乙");
+    down = true;
+    await hub.recheckSignIns();
+    expect(closed).toEqual(["丁"]);
+    down = false;
+    await hub.recheckSignIns();
+    // 丙早就走了，不用再断。
+    expect(closed).toEqual(["丁", "甲"]);
   });
 
   test("a resync reaches every connection, whoever it belongs to", () => {
@@ -425,6 +479,34 @@ function within5s(arrived: Promise<void>) {
  * else would show them a pin they did not make.
  */
 describe("channel change delivery", () => {
+  test("收回登录的消息经数据库传到每个实例，断开这个人的连接", async () => {
+    const hub = createChannelEventHub();
+    const closed = Promise.withResolvers<void>();
+    const id = `user-${randomUUID()}`;
+    hub.register(id, () => closed.reject(new Error("sent")), closed.resolve);
+    const listener = await startChannelActivityListener(databaseUrl, hub);
+    try {
+      await announceSessionEnded(database, id);
+      await within5s(closed.promise);
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  test("通知一直没来，每隔一会儿也会自己查一遍", async () => {
+    let signedIn = true;
+    const hub = createChannelEventHub(async () => signedIn);
+    const closed = Promise.withResolvers<void>();
+    hub.register("user-1", () => {}, closed.resolve, new Headers());
+    const listener = await startChannelActivityListener(databaseUrl, hub, 50);
+    try {
+      signedIn = false;
+      await within5s(closed.promise);
+    } finally {
+      await listener.stop();
+    }
+  });
+
   test("announces a deleted channel to every member, exactly once", async () => {
     const owner = await createTestUser("Deleting Member");
     const other = await createTestUser("Other Member");
@@ -663,10 +745,21 @@ describe("channel change delivery", () => {
  */
 describe("a server whose subscription dropped", () => {
   test("tells its connections to refetch when the subscription comes back", async () => {
-    const hub = createChannelEventHub();
+    let signedIn = true;
+    const hub = createChannelEventHub(async () => signedIn);
     // The browser's end, registered once and never touched again: its socket does not drop.
     const received: string[] = [];
     hub.register("user-1", (payload) => received.push(payload));
+    // 另一个页面的登录，正好在订阅断着的时候被收回。
+    let closed = false;
+    hub.register(
+      "user-2",
+      () => {},
+      () => {
+        closed = true;
+      },
+      new Headers(),
+    );
 
     const before = new Set(await listenBackendPids());
     const listener = await startChannelActivityListener(databaseUrl, hub);
@@ -695,6 +788,8 @@ describe("a server whose subscription dropped", () => {
           await announce(
             event({ channelId: "channel_in_the_gap", deleted: true }),
           );
+          signedIn = false;
+          await announceSessionEnded(database, "user-2");
           published = true;
         }
       }
@@ -714,6 +809,9 @@ describe("a server whose subscription dropped", () => {
         false,
       );
       expect(received).toContain('{"resync":true}');
+      // 收回登录的通知一样丢了，所以重新连上时自己再查一遍。
+      await until(() => closed);
+      expect(closed).toBe(true);
     } finally {
       await listener.stop().catch(() => undefined);
     }

@@ -11,11 +11,14 @@
  * PostgreSQL runner directly and have no counterpart elsewhere.
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import type { TurnAnswered, TurnScope } from "@xiongbao/toolkit/ports";
 import {
   createTurnRunner as createToolkitTurnRunner,
   type DrawnComponent,
+  EmptyTurnError,
   frameFiring,
   type IntelligenceLike,
   type RunnerLike,
@@ -39,6 +42,7 @@ import {
   isPersonTenant,
   isTenantFramed,
 } from "../tenant/context";
+import { askedThenStopped, saidAll } from "../threads/stopped-runs";
 import {
   apartFromCarriedOnCard,
   asBoardTurn,
@@ -74,7 +78,13 @@ export const serverTurnAnswered: TurnAnswered = async ({
     runId: runRef ?? runId,
     ...(observedModel ? { observedModel } : {}),
   });
-  return { attachments: producedAttachments(added) };
+  // Stopped because its person's access went, it ends like one that answered, with whatever it had said
+  // so far. Every caller hears it did not finish, rather than sending half an answer on.
+  const whole = await saidAll({ runId, ownerUserId, agentId });
+  return {
+    attachments: producedAttachments(added),
+    ...(whole ? {} : { stopped: true as const }),
+  };
 };
 
 /**
@@ -104,6 +114,8 @@ export const serverTurnScope: TurnScope = (input, run) =>
               input.continuation.snapshot.cardRef ??
                 input.continuation.snapshot.runId,
               run,
+              // 拒绝、没批成的，答复里带着原因；本人处理好了的没有。
+              input.continuation.result.error !== undefined,
             )
           : // 从一轮续跑里面起的另一轮（子代理等）是另一件活，不挂到续跑的卡上。
             apartFromCarriedOnCard(run),
@@ -141,7 +153,7 @@ export function createTurnRunner(
     admission?: ToolkitOptions["admission"];
   },
 ): TurnRunner {
-  return createToolkitTurnRunner({
+  const run = createToolkitTurnRunner({
     admission: serverTurnAdmission,
     modelNamedIn,
     answered: serverTurnAnswered,
@@ -151,6 +163,47 @@ export function createTurnRunner(
     observeGraceMs: TURN_ARTIFACTS_DEADLINE_MS,
     ...options,
   });
+  return async (input) => {
+    const runId = input.runId ?? crypto.randomUUID();
+    try {
+      return await run({ ...input, runId });
+    } catch (error) {
+      // Stopped with its question already put to the person: tried again, it would ask it twice.
+      if (error instanceof EmptyTurnError && askedThenStopped(runId))
+        return { replyText: "" };
+      // Stopped before it said a word: not a turn that looked and had nothing to say, and not one to
+      // try again either, when its person stopped it.
+      if (
+        error instanceof EmptyTurnError &&
+        !(await saidAll({
+          runId,
+          ownerUserId: input.ownerUserId,
+          agentId: input.agentId,
+        }))
+      )
+        return { replyText: RUN_ENDED_EARLY, stopped: true };
+      /*
+       * Stopped just as it parked at the computer for its person. Cut, that wait is over already
+       * (`computer/account-cut.ts`): recorded as waiting, it would wait for good. So would a page that asks
+       * for them and is on no record to carry on from, once they stopped the turn themselves.
+       */
+      if (
+        error instanceof HeadlessToolSuspension &&
+        (error.waiting.kind === "computer_handoff" ||
+          error.waiting.waitId ||
+          error.waiting.signInRequestId) &&
+        !(await saidAll({
+          runId,
+          ownerUserId: input.ownerUserId,
+          agentId: input.agentId,
+        })) &&
+        !error.waiting.waitId &&
+        !error.waiting.signInRequestId
+      )
+        return { replyText: RUN_ENDED_EARLY, stopped: true };
+      throw error;
+    }
+  };
 }
 
 /**

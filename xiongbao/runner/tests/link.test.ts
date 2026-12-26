@@ -350,6 +350,7 @@ test("the desktop session ends when the runner's connection does", async () => {
   expect(sessions.status("bot-1", "u-1")).toBeUndefined();
   expect(sessions.ended("bot-1", "u-1")).toEqual({
     reason: "disconnected",
+    at: expect.any(Number),
     agoMs: expect.any(Number),
   });
 });

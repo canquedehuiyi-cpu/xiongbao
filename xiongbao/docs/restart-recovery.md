@@ -58,6 +58,15 @@ So a restarted conversation hears within about 45 seconds of the server being ba
 is not history until it is closed: loading a tenant's threads skips it, and the sweep hands the closed
 turn to a process that already holds the conversation.
 
+**One turn at a time.** What the server starts by itself (a dispatch, a routine, an automation, a goal,
+a follow-up, a relayed hop, an answer carried on) takes its conversation first, across every replica, and
+waits when another turn has it (`threads/one-at-a-time.ts`): on its queue where it can, so a restart loses
+none of it. Two wait in the server's memory, and a restart ends that wait: an automation, whose firing is
+closed as not done, and a board task on its second and last try, which then reads as not done. A routine or
+a goal is charged to the month only once the conversation is its own. A process that dies holding a
+conversation frees it when its heartbeat is 30 seconds old. A person's own message does not wait: it goes
+ahead of whatever runs, as before.
+
 **Several replicas.** A turn's live stream (the events a page that is watching receives) is held in the
 memory of the process running it. Another replica can read what has been written, but not follow the
 turn live, and it cannot take a request that belongs to a turn running elsewhere. A deployment with
@@ -84,13 +93,19 @@ before) and **the server carries it on when the person answers**:
   the tool's result;
 - a sign-in is the request in `sign_in_requests`. While the tool waits the request has no turn on it, so
   answering it resumes nothing twice; when the wait ends, the turn is hung on the request (kept open for a
-  day instead of a quarter hour), and answering it resumes the turn (`passwords/resume.ts`). An answer
-  that lands between the last look and the hanging is taken by the tool itself.
+  day instead of a quarter hour), and answering it puts the turn on the queue (kind `sign-in.turn`,
+  `passwords/carry-on.ts`), where it waits for its conversation and a restart does not lose it. It begins
+  once: one whose process died half-way is not run again, and the conversation is told. Nor is one begun
+  whose conversation was deleted while it waited, whose routine or automation was deleted or switched off
+  meanwhile (an automation that is off because its last run was the one that waits still goes on), or whose
+  answer is more than a day old. An answer that lands between the last look and the hanging is taken by the tool
+  itself.
 
 A group's turn is continued through the group (its waiting row is found by the wait's id) so the reply
 lands in the shared transcript; a responsibility run and a routine run waiting on the id are resumed
 the way an approval resumes them. A turn that stops again on another wait ends where it should and is
-not tried again; a continuation that fails is tried up to five times.
+not tried again; a continuation that fails is tried up to five times, except a sign-in's, which is told in
+the conversation at once.
 
 What does not change: the Bot never sees a secret (the tool returns only whether a value was entered),
 and while a person holds the wheel the Bot's own actions are still refused.

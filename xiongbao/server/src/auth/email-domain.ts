@@ -96,6 +96,8 @@ export function emailDomainAllowed(
   return allowedDomains.some((allowed) => normalizeDomain(allowed) === domain);
 }
 
+/** What our own sign-in page goes by when a provider's sign-in was refused for this. */
+export const DOMAIN_REFUSAL_CODE = "email_domain_refused";
 /** What a refused person is told. Names the rule, not the list, which is nobody else's business. */
 export const DOMAIN_REFUSAL_MESSAGE =
   "This deployment doesn't accept that email domain. Sign in with your work account, or ask an admin to add your domain.";

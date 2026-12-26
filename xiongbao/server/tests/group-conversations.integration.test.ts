@@ -13,6 +13,7 @@ import { Observable } from "rxjs";
 import { STEP_LIMIT_EVENT } from "../../shared/step-limit";
 import { REASONING_TEXT_LIMIT } from "../../shared/thinking";
 import { TURN_ARTIFACTS_EVENT } from "../../shared/turn-artifacts";
+import { DROPPED_TURN } from "../src/agents/acp/account-cut";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import {
@@ -49,6 +50,8 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
+import { createLegalConsent } from "../src/legal/consent";
+import { configureConsentGate } from "../src/legal/gate";
 import { createPrivateShareCheck } from "../src/proactive/private-share";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { createTaskProjector } from "../src/tasks/projector";
@@ -60,6 +63,15 @@ import {
   withRunSideEvents,
 } from "../src/threads/run-side-events";
 import { createWorkQueue } from "../src/work/queue";
+import {
+  ACTION_CUT_REASONS,
+  AccountCutError,
+  configureSignIn,
+  forEveryone,
+  QUEUED_CUT_REASON,
+  STARTED_TURN_CUT_REASONS,
+  stopQueuedTurns,
+} from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { bindTestRoleWriter } from "./support/role-writer";
 
@@ -71,6 +83,9 @@ const profileStore = createAgentProfileStore(
 const threadIdentity = createThreadIdentity("test-deployment");
 const channelStore = createChannelStore(database, profileStore, threadIdentity);
 const prefix = `group-${randomUUID()}`;
+/** 断开时停下的一件活，群里读到的：不写是谁的账号停用了。 */
+const STOPPED_HERE =
+  "这件活停在这里，没有做完，也不会自己接着做。需要的话请重新交代，已经做了的部分就不用再说一遍。";
 const createdUsers: string[] = [];
 const createdAgents: string[] = [];
 const createdChannels: string[] = [];
@@ -758,6 +773,18 @@ describe("group conversations in PostgreSQL", () => {
         "completed",
         "waiting",
       ]);
+
+      // The Bot's conversation is in use: the row waits on, and the answer is carried on at the next try.
+      await expect(
+        conversations.continueWaiting(`${prefix}-approval`, async () => {
+          throw Object.assign(new Error("in use"), { name: "ThreadBusyError" });
+        }),
+      ).rejects.toMatchObject({ name: "ThreadBusyError" });
+      ({ messages } = await conversations.list(owner.id, channel.id));
+      expect(messages.at(-1)).toMatchObject({
+        agentId: grace,
+        status: "waiting",
+      });
 
       await conversations.continueWaiting(`${prefix}-approval`, async () => ({
         replyText: "Approved and done.",
@@ -2166,6 +2193,119 @@ describe("group conversations in PostgreSQL", () => {
     });
   });
 
+  test("a message sent before new terms were published waits for its sender to agree, then is answered", async () => {
+    const owner = await person();
+    await as(owner, async () => {
+      const ada = await bot(owner, "Ada");
+      const grace = await bot(owner, "Grace");
+      let answered = 0;
+      const { conversations } = service({
+        replies: {
+          [ada]: () => {
+            answered += 1;
+            return "On it.";
+          },
+        },
+      });
+      const channel = await conversations.create(owner.id, {
+        agentIds: [ada, grace],
+      });
+      await conversations.send(owner.id, channel.id, {
+        id: `${prefix}-new-terms`,
+        text: "status?",
+        agentId: ada,
+      });
+      const legal = createLegalConsent(database, {
+        version: `group-${randomUUID()}`,
+        contentDigest: "digest",
+      });
+      configureConsentGate(legal);
+      try {
+        await drain(conversations);
+        expect(answered).toBe(0);
+        await legal.accept(owner.id);
+        await drain(conversations);
+        expect(answered).toBe(1);
+      } finally {
+        configureConsentGate(undefined);
+      }
+    });
+  });
+
+  test("a turn cut off before new terms were published is closed for the group while its sender has yet to agree", async () => {
+    const owner = await person();
+    await as(owner, async () => {
+      const ada = await bot(owner, "Ada");
+      const grace = await bot(owner, "Grace");
+      let answered = 0;
+      const { conversations } = service({
+        replies: {
+          [grace]: () => {
+            answered += 1;
+            return "On it.";
+          },
+        },
+      });
+      const channel = await conversations.create(owner.id, {
+        agentIds: [ada, grace],
+      });
+      const id = `${prefix}-cut-off`;
+      await conversations.send(owner.id, channel.id, {
+        id,
+        text: "@Ada @Grace status?",
+      });
+      // What a server that stopped during Ada's turn leaves: her place, and the message handed out once.
+      await database.insert(groupMessages).values({
+        id: `${id}:${ada}`,
+        channelId: channel.id,
+        ownerUserId: owner.id,
+        agentId: ada,
+        text: "",
+        status: "running",
+      });
+      const lease = (leaseUntil: Date) =>
+        database
+          .update(workItems)
+          .set({ attempts: 1, claimedBy: "gone", leaseUntil })
+          .where(eq(workItems.key, id));
+      const placeOf = async (agentId: string) =>
+        (await database
+          .select({ status: groupMessages.status, text: groupMessages.text })
+          .from(groupMessages)
+          .where(eq(groupMessages.id, `${id}:${agentId}`))) as unknown[];
+      const legal = createLegalConsent(database, {
+        version: `group-${randomUUID()}`,
+        contentDigest: "digest",
+      });
+      configureConsentGate(legal);
+      try {
+        // Another worker may still have it.
+        await lease(new Date(Date.now() + 60_000));
+        await drain(conversations);
+        expect(await placeOf(ada)).toEqual([{ status: "running", text: "" }]);
+
+        await lease(new Date(Date.now() - 1_000));
+        await drain(conversations);
+        expect(await placeOf(ada)).toEqual([
+          {
+            status: "failed",
+            text: "This Bot's earlier turn stopped before its outcome was saved. It was not repeated.",
+          },
+        ]);
+        expect(await placeOf(grace)).toEqual([]);
+
+        await legal.accept(owner.id);
+        await drain(conversations);
+        expect(answered).toBe(1);
+        expect(await placeOf(grace)).toEqual([
+          { status: "completed", text: "On it." },
+        ]);
+      } finally {
+        configureConsentGate(undefined);
+      }
+    });
+  });
+
   test("a peer turn resumed after an approval keeps its depth in the Bot-to-Bot chain", async () => {
     const owner = await person();
     await as(owner, async () => {
@@ -3296,6 +3436,103 @@ describe("group conversations in PostgreSQL", () => {
     });
   });
 
+  test("the 熊宝 account is cut while a queued turn's first Bot answers: its row says so, the Bots after it never start", async () => {
+    const owner = await person();
+    configureSignIn({ database });
+    try {
+      await as(owner, async () => {
+        const ada = await bot(owner, "Ada");
+        const grace = await bot(owner, "Grace");
+        const channel = await channelStore.create(owner, [ada, grace]);
+        createdChannels.push(channel.id);
+        const { conversations, calls } = service({
+          replies: {
+            [ada]: async () => {
+              await database.transaction((tx) => stopQueuedTurns(tx, owner.id));
+              throw new Error("This conversation is not available.");
+            },
+            [grace]: () => "I will take it from here.",
+          },
+        });
+        await conversations.send(owner.id, channel.id, {
+          id: `${prefix}-cut-midway`,
+          // Named, so Ada goes first.
+          text: "@Ada @Grace Build it",
+        });
+        while (await conversations.sweep().catch(() => false)) {}
+
+        expect(calls.map(({ agentId }) => agentId)).toEqual([ada]);
+        const { messages } = await conversations.list(owner.id, channel.id);
+        expect(
+          messages
+            .filter((message) => message.agentId)
+            .map(({ agentId, status, text }) => ({ agentId, status, text })),
+        ).toEqual(
+          [ada, grace].map((agentId) => ({
+            agentId,
+            status: "failed" as const,
+            text: STOPPED_HERE,
+          })),
+        );
+      });
+    } finally {
+      configureSignIn({});
+    }
+  });
+
+  test("this server's own line in a group is posted once for each thing it is about, with nothing asked about sharing it", async () => {
+    const owner = await person();
+    await as(owner, async () => {
+      const ada = await bot(owner, "Ada");
+      const channel = await channelStore.create(owner, [
+        ada,
+        await bot(owner, "Grace"),
+      ]);
+      createdChannels.push(channel.id);
+      const { state, privateShare } = askingShare(`${prefix}-fixed-share`);
+      let threadId = "";
+      const { conversations } = service({
+        replies: {
+          [ada]: (input) => {
+            threadId = input.threadId;
+            return "";
+          },
+        },
+        privateShare,
+      });
+      await conversations.send(owner.id, channel.id, {
+        id: `${prefix}-fixed`,
+        text: "Find it",
+        agentId: ada,
+      });
+      await drain(conversations);
+
+      const say = (id: string, agentId = ada) =>
+        conversations.sayFixed({
+          threadId,
+          agentId,
+          id: `${prefix}-${id}`,
+          text: QUEUED_CUT_REASON,
+        });
+      for (const id of ["one", "two", "one"]) expect(await say(id)).toBe(true);
+      const { messages } = await conversations.list(owner.id, channel.id);
+      expect(
+        messages
+          .filter(({ text }) => text === STOPPED_HERE)
+          .map(({ id, agentId, status }) => ({ id, agentId, status })),
+      ).toEqual(
+        ["one", "two"].map((id) => ({
+          id: `${prefix}-${id}`,
+          agentId: ada,
+          status: "completed" as const,
+        })),
+      );
+      expect(state.asked).toBe(0);
+      // Not that Bot's thread, or not a group's: somebody else says it.
+      expect(await say("three", "someone-else")).toBe(false);
+    });
+  });
+
   test("a queued turn whose payload names somebody other than its stamp is ended, never run", async () => {
     const owner = await person();
     const teammate = await person();
@@ -4072,10 +4309,14 @@ describe("a group turn carried on after an approval, with nothing said", () => {
         await as(owner, () => conversations.list(owner.id, channel.id))
       ).messages.at(-1);
 
-    await as(stranger, () => conversations.endWaiting(approvalId, "停了"));
+    expect(
+      await as(stranger, () => conversations.endWaiting(approvalId, "停了")),
+    ).toBe(false);
     expect((await last())?.status).toBe("waiting");
 
-    await as(owner, () => conversations.endWaiting(approvalId, "停了"));
+    expect(
+      await as(owner, () => conversations.endWaiting(approvalId, "停了")),
+    ).toBe(true);
     expect(await last()).toMatchObject({
       agentId: grace,
       status: "failed",
@@ -4086,6 +4327,58 @@ describe("a group turn carried on after an approval, with nothing said", () => {
     // Asked again, as a retry would: nothing waits any more.
     await as(owner, () => conversations.endWaiting(approvalId, "又一次"));
     expect((await last())?.text).toBe("停了");
+  });
+
+  test("断开时停下的每一种说法，写进群里都不提账号停用，后面该怎么办照留", () => {
+    for (const reason of [
+      ...Object.values(ACTION_CUT_REASONS),
+      ...Object.values(STARTED_TURN_CUT_REASONS),
+      DROPPED_TURN,
+    ]) {
+      expect(reason).toContain("熊宝账号");
+      const shown = forEveryone(reason);
+      expect(shown).not.toMatch(/账号|停用|注销/);
+      expect(reason.endsWith(shown.split("，").at(-1) ?? "")).toBe(true);
+    }
+  });
+
+  test("批准的动作做成以后本人的熊宝账号断开：群里写明动作已经做了，不写是谁的账号停用", async () => {
+    const done = "等你决定的那个动作已经做了，不用再做一遍；";
+    for (const [name, end, text] of [
+      [
+        "cut-not-begun",
+        (group: Awaited<ReturnType<typeof waitingGroup>>) =>
+          group.conversations.endWaiting(
+            group.approvalId,
+            ACTION_CUT_REASONS.done,
+          ),
+        `这件活停在这里。${done}后面的没有接着做，也不会自己接着做。需要的话只交代剩下的。`,
+      ],
+      [
+        "cut-half-way",
+        (group: Awaited<ReturnType<typeof waitingGroup>>) =>
+          group.conversations
+            .continueWaiting(group.approvalId, async () => {
+              throw new AccountCutError(STARTED_TURN_CUT_REASONS.done);
+            })
+            .catch(() => undefined),
+        `这件活停在这里。${done}后面的没有做完，也不会自己接着做。需要的话请先看看做到哪了，只交代剩下的。`,
+      ],
+    ] as const) {
+      const owner = await person();
+      const colleague = await person();
+      await as(owner, async () => {
+        const group = await waitingGroup(owner, name);
+        await group.conversations.addMember(owner.id, group.channel.id, {
+          email: await emailOf(colleague),
+        });
+        await end(group);
+        const { messages } = await as(colleague, () =>
+          group.conversations.list(colleague.id, group.channel.id),
+        );
+        expect(messages.at(-1)).toMatchObject({ status: "failed", text });
+      });
+    }
   });
 
   test("started and failed: the row fails and the group is told to read it again", async () => {

@@ -13,6 +13,10 @@ import {
 import { createApp } from "../src/app";
 import { loadConfig } from "../src/config";
 import { PluginRefusedError, type PluginStore } from "../src/plugins/store";
+import {
+  configureQueuedSignIn,
+  stoppedInQueue,
+} from "../src/tenant/sign-in-frame";
 import { markUntrusted } from "../src/untrusted-content";
 import { testEnvironment } from "./support/environment";
 
@@ -524,6 +528,54 @@ describe("the tool-call route a callback token guards", () => {
     expect(body.isError).toBe(true);
     return body.text;
   }
+
+  test("a Bot answering a hop hands work on as that hop's doing", async () => {
+    // Cut since: this hop's queue row carries the mark, another's does not.
+    configureQueuedSignIn({ stoppedAtCut: async ({ key }) => key === "cut" });
+    const seen: boolean[] = [];
+    const absent = Array.from({ length: 27 }, () => undefined);
+    const app = createApp(
+      ...([
+        config,
+        ...absent,
+        async () => {
+          seen.push(await stoppedInQueue("usr_7"));
+          return { text: "handed on", isError: false };
+        },
+      ] as unknown as Parameters<typeof createApp>),
+    );
+    try {
+      for (const key of ["cut", "kept", undefined]) {
+        const response = await app.request(
+          "http://xiongbao.local/api/agent-tools/call",
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-xiongbao-agent-token": DEPLOYMENT_TOKEN,
+            },
+            body: JSON.stringify({
+              name: "message_bot",
+              args: {},
+              run: mintRunAssertion(
+                {
+                  botId: "knowledge",
+                  actorId: "usr_7",
+                  runId: "run_1",
+                  ...(key ? { handoff: { key, owner: "replica-a" } } : {}),
+                },
+                config.keyEncryptionKey,
+              ),
+            }),
+          },
+        );
+        expect(await response.json()).toMatchObject({ text: "handed on" });
+      }
+    } finally {
+      configureQueuedSignIn({});
+    }
+    expect(seen).toEqual([true, false, false]);
+  });
 
   /**
    * The drizzle shape, spelled the way `plugin-store.integration.test.ts` spells it: the statement

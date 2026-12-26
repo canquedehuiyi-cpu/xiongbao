@@ -17,11 +17,6 @@ import {
   externalProtocol,
   externalTurnWaiting,
 } from "../src/agents/acp/delivery";
-import {
-  CHANNEL_DISPATCH_KIND,
-  channelDispatched,
-  createChannelDispatch,
-} from "../src/channels/dispatch";
 import { isExternalEmployee } from "../src/agents/acp/external";
 import { createAcpRelay } from "../src/agents/acp/relay";
 import { type AcpTurnRow, createAcpTurnStore } from "../src/agents/acp/turns";
@@ -30,6 +25,11 @@ import {
   resetBotLifecycleForTests,
 } from "../src/agents/lifecycle";
 import { createAgentProfileStore } from "../src/agents/profile-store";
+import {
+  CHANNEL_DISPATCH_KIND,
+  channelDispatched,
+  createChannelDispatch,
+} from "../src/channels/dispatch";
 import { createDatabase } from "../src/db/client";
 import {
   acpTurns,
@@ -413,13 +413,14 @@ async function harness(
       sessionUpdate: "agent_message_chunk",
       content: { type: "text", text },
     });
-  const end = (threadId: string, turnId: string) =>
+  const end = (threadId: string, turnId: string, how: Partial<Frame> = {}) =>
     device({
       type: "acp.turn.end",
       threadId,
       turnId,
       stopReason: "end_turn",
       interrupted: false,
+      ...how,
     });
 
   const cards = () =>
@@ -990,6 +991,49 @@ describe("external employees in the delivery loop", () => {
     expect(
       work.events.filter((event) => event.type === EventType.RUN_FINISHED),
     ).toHaveLength(1);
+  });
+
+  test.each([
+    ["cancelled there", { stopReason: "cancelled" }, "failed"],
+    [
+      "cut off as the computer shut down",
+      { stopReason: "interrupted", interrupted: true },
+      "failed",
+    ],
+    ["finished", {}, "awaiting_review"],
+  ] as const)(
+    "what a turn's card says once it is %s",
+    async (_, how, status) => {
+      const h = await harness();
+      const threadId = `acpdl-thread-${randomUUID().slice(0, 8)}`;
+      const work = h.say(threadId, "把导出改成异步");
+      const { turnId } = await h.open(threadId, 0);
+      await h.said(threadId, turnId, "我先看看。");
+      await h.end(threadId, turnId, how);
+      await work.done;
+      const closed = async () =>
+        (await h.cards()).find((card) => card.runRef === work.runId)?.status;
+      await until(async () => (await closed()) !== "running", "the card's end");
+      expect(await closed()).toBe(status);
+    },
+  );
+
+  test("stopped once it is done, while its hand-in is still being settled: it did finish", async () => {
+    const h = await harness({
+      ended: () => new Promise<string | undefined>(() => undefined),
+      deliverySettleMs: 30_000,
+    });
+    const threadId = `acpdl-thread-${randomUUID().slice(0, 8)}`;
+    const work = h.say(threadId, "把导出改成异步");
+    const { turnId } = await h.open(threadId, 0);
+    await h.said(threadId, turnId, "改好了。");
+    await h.end(threadId, turnId);
+    await runAsTenant(h.tenantId, () => h.runner.stop({ threadId }));
+    await work.done;
+    const closed = async () =>
+      (await h.cards()).find((card) => card.runRef === work.runId)?.status;
+    await until(async () => (await closed()) !== "running", "the card's end");
+    expect(await closed()).toBe("awaiting_review");
   });
 
   test("an overdue external card is nudged in its own words, naming no tool it does not have", async () => {

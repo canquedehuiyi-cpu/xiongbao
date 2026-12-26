@@ -111,14 +111,19 @@ export type DesktopStoppedInfo = {
   botId: string;
   actorId: string;
   reason: string;
+  /** The device's own clock. */
   at?: number;
 };
 
 export type RunnerMessageOptions = {
-  /** A heartbeat reported a desktop stop on this machine. Wired to the desktop write gate. */
+  /**
+   * A heartbeat reported a desktop stop on this machine; `heardAt`: when the beat arrived, by this
+   * server's clock. Wired to the desktop write gate.
+   */
   onDesktopStopped?: (
     target: DispatchTarget,
     info: DesktopStoppedInfo,
+    heardAt: number,
   ) => void | Promise<void>;
   /** The external agents' `acp.*` frames (agents/acp/relay.ts). Absent, they are dropped quietly. */
   acp?: Pick<AcpRelay, "fromRunner" | "drain" | "resumeQueued">;
@@ -150,6 +155,8 @@ export async function runnerMessage(
   screens?: DeviceScreens,
   options: RunnerMessageOptions = {},
 ): Promise<void> {
+  // Before anything is awaited: what a frame tells had happened by now.
+  const heardAt = Date.now();
   /*
    * The live screen, before the database is asked anything.
    *
@@ -239,7 +246,11 @@ export async function runnerMessage(
     const stopped = desktopStoppedOf(frame.desktopStopped);
     if (stopped && options.onDesktopStopped) {
       try {
-        await options.onDesktopStopped({ tenantId, deviceId }, stopped);
+        await options.onDesktopStopped(
+          { tenantId, deviceId },
+          stopped,
+          heardAt,
+        );
       } catch {
         // Recorded or not, the device has already ended its session.
       }

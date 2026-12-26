@@ -366,13 +366,14 @@ const betterAuth = createAuth(config, database, undefined, auditStore, {
 });
 /** The admin's Users page, as index.ts wires it: who is removed is read from here. */
 const people = createPeopleStore(database, authConfig.initialAdminEmails);
-const newEntra = (settings = microsoft) => {
+const newEntra = (settings = microsoft, accountOnly = false) => {
   const instance = createEntra({
     microsoft: settings,
     authConfig,
     auth: betterAuth,
     database,
     isRevoked: (address) => people.isRevoked(address),
+    accountOnly,
   });
   instances.push(instance);
   return instance;
@@ -649,6 +650,19 @@ describe("an app calls XiongBao with a person's Entra token", () => {
       ),
     ).toBeNull();
     expect(await userId(stranger.upn)).toBeNull();
+  });
+
+  test("a deployment where only 熊宝 accounts sign in takes no token either", async () => {
+    const closed = newEntra(microsoft, true);
+    // Somebody it knows: a stranger is refused by the sign-in itself (`account-invitation`).
+    const colleague = person("account-only");
+    const token = await tokenToXiongBao(colleague);
+    const asked = (instance: typeof closed) =>
+      asPlatform(() =>
+        instance.sessionFrom(new Headers({ authorization: `Bearer ${token}` })),
+      );
+    expect((await asked(signIn))?.user.email).toBe(colleague.upn);
+    expect(await asked(closed)).toBeNull();
   });
 
   test("the token does not sign anybody in at Better Auth's own endpoint", async () => {

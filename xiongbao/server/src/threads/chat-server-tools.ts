@@ -33,6 +33,7 @@ import {
 import type { ComputerToolsForTurn } from "../computer/turn-tools";
 import { runAsTenant } from "../tenant/context";
 import { openTracker } from "./open-tracker";
+import { stoppedOnItsOwn } from "./stopped-runs";
 import type { TurnEnd } from "./turn-notice";
 
 /**
@@ -236,6 +237,8 @@ export function createChatServerTools(options: {
       /** Stops what is running for the turn and says so in the conversation, as a finished turn. */
       const wrapUp = (why: Why) => {
         if (ended) return;
+        // It ends like one that answered; whoever records the work is not to take it for done.
+        stoppedOnItsOwn(input.runId);
         inner?.unsubscribe();
         const run = { threadId: input.threadId, runId: input.runId };
         if (!seen.started)

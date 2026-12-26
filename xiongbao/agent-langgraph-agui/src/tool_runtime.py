@@ -234,7 +234,8 @@ def provider_message(error: BaseException) -> str:
 
 
 # What a person reads when a run fails for a reason that is not the provider's.
-RUN_FAILED = "The Bot stopped before it finished answering. Try again."
+# The same sentence as RUN_ENDED_EARLY in shared/run-stop.ts, which says why it does not ask for a retry.
+RUN_FAILED = "员工还没说完就停下了。前面的动作可能已经做了，请先核对，再决定要不要继续。"
 
 _current: ContextVar[RunTools | None] = ContextVar("xiongbao_run_tools", default=None)
 

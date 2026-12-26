@@ -107,7 +107,8 @@ export type PasswordStore = {
    * Hang the conversation on a request that is not answered yet, so answering it carries the turn on,
    * and keep the request open `keepOpenMs` from now when that is said. Only while it is unanswered: one
    * that has already been answered had its chance to resume a turn and found none, which is how the
-   * caller knows to take the answer itself. True when it was attached.
+   * caller knows to take the answer itself. Nor on one still unanswered whose turn the cut of its person's
+   * 熊宝 account has ended: nothing carries that on. True when it was attached.
    */
   attachContinuation(
     ownerUserId: string,
