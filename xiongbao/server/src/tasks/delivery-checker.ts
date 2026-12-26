@@ -7,6 +7,7 @@ import {
 import type { Database } from "../db/client";
 import { taskEvents, tasks } from "../db/schema";
 import type { NoticeRunner } from "../devices/queued-results";
+import { consentGiven } from "../legal/gate";
 import {
   asPlatform,
   assertPersonTenant,
@@ -582,6 +583,8 @@ async function cardsAfter(
         and(
           eq(tasks.tracked, true),
           eq(tasks.status, "running"),
+          // Nobody is reminded about work that waits for them to agree to the terms.
+          consentGiven(tasks.tenantId),
           ...(deps.onlyTenants
             ? [inArray(tasks.tenantId, [...deps.onlyTenants])]
             : []),

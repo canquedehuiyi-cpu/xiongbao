@@ -1,6 +1,6 @@
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
 import { type AgentChannel, channelKeys } from "@/lib/channels/queries";
-import { client, RequestError } from "@/lib/client";
+import { client, noticeConsent, RequestError } from "@/lib/client";
 import { groupKeys } from "@/lib/groups";
 import {
   CrewRequestError,
@@ -47,15 +47,18 @@ async function crewRequest<T>(
     keepNotFound?: boolean;
   },
 ): Promise<T> {
-  const response = await fetch(path, {
-    method: options.method,
-    credentials: "include",
-    headers:
-      options.body === undefined
-        ? undefined
-        : { "content-type": "application/json" },
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
-  });
+  const response = noticeConsent(
+    await fetch(path, {
+      method: options.method,
+      credentials: "include",
+      headers:
+        options.body === undefined
+          ? undefined
+          : { "content-type": "application/json" },
+      body:
+        options.body === undefined ? undefined : JSON.stringify(options.body),
+    }),
+  );
   if (!response.ok) {
     const body: unknown = await response.json().catch(() => undefined);
     const record =

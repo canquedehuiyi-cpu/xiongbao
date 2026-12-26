@@ -12,6 +12,13 @@ async function signOut() {
   });
 }
 
+/** What leaving takes with it in this browser: everything kept for the person who was here. */
+export function forgetPerson(queryClient: QueryClient) {
+  forgetSession();
+  clearSkin();
+  queryClient.removeQueries({ queryKey: authKeys.all });
+}
+
 /**
  * Every way out of XiongBao signs out through here, the skins' own menus included.
  *
@@ -22,11 +29,7 @@ async function signOut() {
 export function signOutMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationFn: signOut,
-    onSuccess: () => {
-      forgetSession();
-      clearSkin();
-      queryClient.removeQueries({ queryKey: authKeys.all });
-    },
+    onSuccess: () => forgetPerson(queryClient),
   });
 }
 

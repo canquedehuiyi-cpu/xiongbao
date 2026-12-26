@@ -8,7 +8,12 @@ type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
  * 开通、登录和随手翻看时程序自己写的表，不能一有行就算用过。其余的表一律算：漏列一张只会多拒绝一次绑定，
  * 不会丢下谁的内容。
  */
-const AUTOMATIC = ["audit_events", "sessions", "xiongbao_account_links"];
+const AUTOMATIC = [
+  "audit_events",
+  "legal_acceptances",
+  "sessions",
+  "xiongbao_account_links",
+];
 
 /** 个人设置里程序自己记的：新手引导、填没填过名字、关没关提示条，还有浏览器报的时区。 */
 const OWN_PREFERENCES = sql`preferences - '{starterTourChannelId,profileNameSet,selfHostBannerDismissed}'::text[]

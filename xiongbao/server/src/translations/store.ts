@@ -18,7 +18,10 @@ export type TranslationStore = {
    * The Chinese versions of these texts that exist, keyed by the original text; the ones that need a
    * translation and have none yet are queued for the model, so the next read has them.
    */
-  chineseFor(texts: Iterable<string>): Promise<Record<string, string>>;
+  chineseFor(
+    texts: Iterable<string>,
+    options?: { queueMissing?: boolean },
+  ): Promise<Record<string, string>>;
   pending(limit: number): Promise<PendingText[]>;
   record(hash: string, translated: string): Promise<void>;
   failed(hash: string, error: string): Promise<void>;
@@ -26,7 +29,7 @@ export type TranslationStore = {
 
 export function createTranslationStore(database: Database): TranslationStore {
   return {
-    async chineseFor(texts) {
+    async chineseFor(texts, { queueMissing = true } = {}) {
       const wanted = new Map<string, string>();
       for (const text of texts) {
         if (needsChinese(text)) wanted.set(sourceHash(text), text);
@@ -47,7 +50,7 @@ export function createTranslationStore(database: Database): TranslationStore {
         );
       const known = new Set(rows.map((row) => row.hash));
       const missing = hashes.filter((hash) => !known.has(hash));
-      if (missing.length > 0) {
+      if (queueMissing && missing.length > 0) {
         await database
           .insert(textTranslations)
           .values(

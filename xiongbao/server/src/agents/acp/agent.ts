@@ -22,10 +22,18 @@ import {
 import type { Database } from "../../db/client";
 import { threads } from "../../db/schema";
 import type { DeviceChannel } from "../../devices/channel";
+import { CONSENT_DUE_MESSAGE, consentDue } from "../../legal/gate";
 import { dueSaidIn } from "../../tasks/due-time";
 import { runAsTenant } from "../../tenant/context";
 import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
-import { isMakingWay } from "../../threads/making-way";
+import {
+  isMakingWay,
+  leaveGoingOn,
+  leaveSoFar,
+  soFarOf,
+  workGoesOn,
+} from "../../threads/making-way";
+import { markModelFree } from "../../threads/model-free";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
 import {
@@ -38,6 +46,7 @@ import {
   onlyOnIdleThread,
 } from "../../threads/unattended-card";
 import { runErrorCode } from "../../wire-codes";
+import { BotPausedError } from "../lifecycle";
 import type { AcpModelAccess } from "../model-proxy/access";
 import { type AcpContextLoader, messageText } from "./context";
 import type { AcpDelivery, AcpDeliveryTurn } from "./delivery";
@@ -203,6 +212,9 @@ export function createAcpGroupTurn(options: {
      * goes back to the group thread it was asked in (`announceExternal`).
      */
     const tenantId = employee.ownerUserId;
+    // Not queued to wait for its hirer: whoever asked is told now, as with any other Bot of theirs.
+    if (await consentDue(tenantId))
+      throw new BotPausedError(CONSENT_DUE_MESSAGE);
     const target = { tenantId, deviceId: employee.deviceId };
     const text = messageText(input.userMessage?.content) || input.instruction;
     await options.turns.enqueue({
@@ -532,6 +544,15 @@ class AcpRun {
     this.trial =
       config.unattended?.trial === true ||
       (config.claimed ? acpPromptOf(config.claimed).trial === true : false);
+    const before = config.adopted
+      ? soFarOf(config.tenantId, this.cardRef)
+      : undefined;
+    if (!before) return;
+    this.reply = before.reply;
+    for (const event of before.events) {
+      this.produced.push(event);
+      this.trackDiff(event);
+    }
   }
 
   private log(message: string) {
@@ -1264,7 +1285,13 @@ class AcpRun {
         .unclaim(this.config.tenantId, this.turnId)
         .catch(() => undefined);
     const working = (this.left ?? this.phase) === "running" && this.turnId;
+    if (working)
+      leaveSoFar(this.config.tenantId, this.cardRef, {
+        events: this.produced.filter(({ type }) => type === EventType.CUSTOM),
+        reply: this.reply,
+      });
     this.handle.reject(new Error("a later message took the run's place"));
+    leaveGoingOn(this.input.runId);
     this.finish([this.finished()]);
     if (working) void this.config.relay.followAgain(this.target, working);
   }
@@ -1593,9 +1620,17 @@ export function createAcpTurnStarter(options: {
       const agent = agentFor(employee, row, adopted);
       if (!(agent instanceof DeviceAcpAgent))
         throw new Error("external employees cannot run on this server");
+      /*
+       * It asks for nothing new: the turn is already on the device and is only followed. A refusal here
+       * would be read as "not taken in", and the device would reconnect and send it again for ever.
+       */
+      if (adopted) markModelFree(agent);
       await runner.hydrate();
       if (await runner.isRunning({ threadId: row.threadId }))
         throw new Error(`thread ${row.threadId} is mid-run`);
+      // Stopped since it was claimed: a run of it would wait for a session nobody opens.
+      const stored = adopted ? null : await turns.get(row.tenantId, row.turnId);
+      if (stored && isFinalAcpTurnStatus(stored.status)) return false;
       const history = runner.getThreadMessages(row.threadId);
       agent.threadId = row.threadId;
       agent.setMessages(history);
@@ -1678,6 +1713,8 @@ export function createAcpTurnStarter(options: {
           runFailed(new Error("the run ended before its prompt was written"));
           // Before its prompt went out the turn is back in the queue: nothing to say yet.
           if (queuedAgain || !prompted) return;
+          // Half of an answer: the run that follows the work from here on tells it.
+          if (workGoesOn(runId)) return;
           const text = said.join("").trim();
           if (error) tell(text ? `${text}\n\n${error}` : error, true);
           else if (text) tell(text, false);

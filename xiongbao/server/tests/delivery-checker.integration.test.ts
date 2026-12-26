@@ -31,6 +31,8 @@ import {
   workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
+import { createLegalConsent } from "../src/legal/consent";
+import { configureConsentGate } from "../src/legal/gate";
 import { withinModelRun } from "../src/models/token-metering";
 import { REFUSAL_MARKER } from "../src/plugins/tools";
 import { createQuotaService } from "../src/quota/limits";
@@ -1345,6 +1347,44 @@ test("a nudge the coworker cannot get is recorded and retried two hours on; a bu
   await check(at(due, 246 * MINUTE));
   expect(turns).toBe(4);
   expect((await skipped()).length).toBe(2);
+});
+
+test("the cards of somebody who has yet to agree to the terms are left alone until they agree", async () => {
+  const due = new Date("2026-11-16T03:00:00Z");
+  const times = { acceptedAt: at(due, -HOUR), dueAt: due };
+  const waiting = await acceptedCard("consent-due", times);
+  const agreed = await acceptedCard("consent-given", times);
+  const { nudges, notices, check } = checker([
+    waiting.tenantId,
+    agreed.tenantId,
+  ]);
+  const consent = createLegalConsent(database, {
+    version: `delivery-${randomUUID()}`,
+    contentDigest: "test",
+  });
+
+  configureConsentGate(consent);
+  try {
+    await consent.accept(agreed.tenantId);
+    await check(at(due, 40 * MINUTE));
+    expect(nudges.map((nudge) => nudge.taskId)).toEqual([agreed.taskId]);
+    expect(notices.map(({ notice }) => notice.taskId)).toEqual([agreed.taskId]);
+    expect(await kinds(waiting.tenantId, waiting.taskId)).toEqual([]);
+    expect((await row(waiting.tenantId, waiting.taskId)).overdueAt).toBeNull();
+
+    await consent.accept(waiting.tenantId);
+    await check(at(due, 41 * MINUTE));
+    expect(nudges.map((nudge) => nudge.taskId)).toEqual([
+      agreed.taskId,
+      waiting.taskId,
+    ]);
+    expect(notices.map(({ notice }) => notice.taskId)).toEqual([
+      agreed.taskId,
+      waiting.taskId,
+    ]);
+  } finally {
+    configureConsentGate(undefined);
+  }
 });
 
 test("a pass checks the cards due first, one page at a time", async () => {

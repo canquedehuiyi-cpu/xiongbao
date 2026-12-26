@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { DeviceChannel, DispatchTarget } from "../../devices/channel";
+import { consentDue } from "../../legal/gate";
 import {
   type AcpTurnRow,
   type AcpTurnStore,
@@ -233,6 +234,8 @@ const LEAVE_MS = 2_000;
 const LEAVE_RETRY_MS = 200;
 /** When `followAgain` tries; after that the heartbeats do. */
 const FOLLOW_AGAIN_MS = [100, 200, 400, 800, 1_600, 3_200, 6_400];
+/** What a frame of such a turn waits for the conversation, before each further try to follow it. */
+const FOLLOW_SOON_MS = [25, 50, 100, 200, 400, 800];
 /** Heartbeats after an inventory before a turn it listed as ended, with no end since, is gone. */
 const ENDED_GRACE_BEATS = 2;
 /** Frames of no turn remembered per lane, to drop their replays. */
@@ -368,6 +371,8 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
   const promptedOn = new Map<string, string | null>();
   /** Claimed by `resumeQueued`, `startQueuedTurn` not settled yet. */
   const starting = new Set<string>();
+  /** turnId → the connection a frame of it was last not taken in on: nothing after it is, there. */
+  const missedOn = new Map<string, string>();
   /** device → turnId → heartbeats left before a turn listed `ended` with no end is gone. */
   const endedPending = new Map<string, Map<string, number>>();
   /** lane → frames of no turn taken in since the lane's last `acp.open`. */
@@ -447,6 +452,7 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
     if (isFinalAcpTurnStatus(turn.status))
       remember(finals, turn.turnId, turn, FINALS_KEPT);
     promptedOn.delete(turn.turnId);
+    missedOn.delete(turn.turnId);
     stopping.delete(turn.turnId);
     for (const requestId of turn.requests)
       requestTurn.delete(requestKey(turn, requestId));
@@ -533,9 +539,12 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
     // The run a stop ended closes its own card, as one still following would.
     const carried = followed(turn.turnId) || stopping.has(turn.turnId);
     if (!(await setStatus(turn, status))) return;
+    // Its run may have made way for a later message meanwhile: then nobody closes its card.
+    const kept =
+      carried && (followed(turn.turnId) || stopping.has(turn.turnId));
     deliver(turn.turnId, frame);
     forget(turn);
-    if (!carried || always) await tellClosed(turn, carried);
+    if (!kept || always) await tellClosed(turn, kept);
     void resume(turn, false).catch(() => undefined);
   }
 
@@ -638,6 +647,23 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
   }
 
   /**
+   * {@link follow} for a frame that came in: the later message that has the conversation just now only
+   * says that it waits, so the frame waits a moment for it rather than for the computer's next connection.
+   */
+  async function followSoon(from: DispatchTarget, turn: Turn) {
+    for (const wait of FOLLOW_SOON_MS) {
+      try {
+        return await follow(from, turn);
+      } catch (error) {
+        // Given up on: the job stops here.
+        if (error instanceof RelayJobTimeout) throw error;
+      }
+      await guarded(Bun.sleep(wait));
+    }
+    return follow(from, turn);
+  }
+
+  /**
    * One adoption per turn: a frame that comes while an earlier one is still under way (its job was
    * given up on) waits for that one instead of starting a second run. The run it starts gets the
    * replay of what the gone run had taken in.
@@ -735,7 +761,7 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       frame.seq <= turn.lastSeq;
     if (replay && followed(turnId) && !replayWanted(turn, frame.seq as number))
       return;
-    if (!(await follow(from, turn))) return;
+    if (!(await followSoon(from, turn))) return;
     if (replay) {
       const seq = frame.seq as number;
       if (replayWanted(turn, seq)) {
@@ -937,6 +963,8 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
   ): Promise<number> {
     const { tenantId, deviceId } = target;
     const source = { tenantId, deviceId };
+    // Queued turns wait until their hirer agrees to the terms in force; every start would be refused.
+    const waitsForConsent = await consentDue(tenantId);
     /** Claimed by the job so far: put back if it fails or is given up on. */
     const picked: AcpTurnRow[] = [];
     let claimed: AcpTurnRow[];
@@ -946,7 +974,9 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
         async () => {
           if (beat) await settleEnded(source);
           if (!channel.isReachable(source)) return [];
+          // Already on the computer: followed all the same, or no Stop would reach it.
           if (beat) await takeUpLeft(source);
+          if (waitsForConsent) return [];
           const queued = await turns.queuedForDevice(tenantId, deviceId);
           if (queued.length === 0) return [];
           const busy = new Set(
@@ -1030,19 +1060,28 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       const type = frame.type;
       if (typeof type !== "string" || !type.startsWith("acp.")) return;
       let job: () => Promise<void>;
+      const turnId = text(frame.turnId);
       if (type === "acp.inventory") job = () => onInventory(from, frame);
       else if (
         TURN_FRAMES.has(type) ||
         (type === "acp.error" && frame.turnId !== undefined)
       )
-        job = () => onTurnFrame(from, frame);
+        job = async () => {
+          // Taken in now, it would pass for the ones missing before it: they all come again.
+          const missed = turnId ? missedOn.get(turnId) : undefined;
+          if (missed !== undefined && missed === from.connectionId) return;
+          await onTurnFrame(from, frame);
+        };
       else if (type === "acp.session" || type === "acp.error")
         job = () => onLaneFrame(from, frame);
       else {
         log(`acp: dropped an unknown ${type} frame`);
         return;
       }
-      void serial(from, job, true).catch(() => undefined);
+      void serial(from, job, true).catch(() => {
+        if (turnId && from.connectionId)
+          remember(missedOn, turnId, from.connectionId, CANCELS_KEPT);
+      });
     },
 
     subscribe(turnId, listener, options) {

@@ -2,11 +2,12 @@ import type { BetterAuthPlugin } from "better-auth";
 import { APIError, createAuthEndpoint } from "better-auth/api";
 import { setSessionCookie } from "better-auth/cookies";
 import { z } from "zod";
+import { SIGN_UP_CLOSED_CODE } from "../auth/sign-up-closed";
 import { asPlatform } from "../tenant/context";
-import { asAccountSignIn } from "./identity";
+import { ACCOUNT_METHOD, accountIdOf, asAccountSignIn } from "./identity";
+import { AccountUninvitedError } from "./invitee";
 
-/** `decideSignInMethod` 认得的登录方式名。 */
-export const ACCOUNT_METHOD = "xiongbao-account";
+export { ACCOUNT_METHOD };
 
 /**
  * 熊宝账号在 Better Auth 里的两个动作：建用户、开会话。没有网址，浏览器调不到，只给本进程用。
@@ -60,8 +61,21 @@ export function createAccountSessions(auth: { api: unknown }) {
   // 插件只在配置了熊宝账号时才装，所以 `createAuth` 的返回类型里不一定有它。
   const api = auth.api as AccountApi;
   return {
-    createUser: async (user: { email: string; name: string }) =>
-      (await api.createXiongbaoAccountUser({ body: user })).id,
+    /** 没受到邀请时抛 {@link AccountUninvitedError}：谁能成为新成员只在 `auth/sign-up-gate.ts` 一处定。 */
+    createUser: async (user: { email: string; name: string }) => {
+      try {
+        return (await api.createXiongbaoAccountUser({ body: user })).id;
+      } catch (error) {
+        const accountId = accountIdOf(user.email);
+        if (
+          accountId &&
+          error instanceof APIError &&
+          error.body?.code === SIGN_UP_CLOSED_CODE
+        )
+          throw new AccountUninvitedError(accountId);
+        throw error;
+      }
+    },
 
     /** 给这个用户开一个会话，答要写进响应的 `Set-Cookie`。 */
     openSession: async (userId: string, request: Request) => {

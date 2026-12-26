@@ -129,6 +129,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Subprocess } from "bun";
+import { agreedTerms } from "../../ci/sign-up-terms.mjs";
 import {
   CONNECT_PATH,
   connectRequest,
@@ -178,6 +179,11 @@ import {
 } from "./deliverables-server";
 import { driveScript, type Script } from "./drive-script";
 import { pitfallPairSeeds } from "./gen-pitfall";
+import {
+  needsLoopbackSite,
+  startTaskSite,
+  type TaskSite,
+} from "./hard-v2-site";
 import {
   type RoundRecord,
   recordError,
@@ -308,11 +314,6 @@ import {
   wallSplit,
   wallSplitLine,
 } from "./wall-split";
-import {
-  needsLoopbackSite,
-  startTaskSite,
-  type TaskSite,
-} from "./hard-v2-site";
 
 const ROOT = resolve(import.meta.dir, "../../..");
 const SERVER_DIR = resolve(ROOT, "server");
@@ -843,6 +844,8 @@ async function startServer() {
       BETTER_AUTH_URL: ORIGIN,
       XIONGBAO_PUBLIC_URL: ORIGIN,
       INITIAL_ADMIN_EMAILS: ADMIN_EMAIL,
+      // 评测账号不经邀请直接注册。
+      SIGNUP_MODE: "open",
       INTELLIGENCE_MODE: "local",
       TENANT_PACKAGE_DIR: "../examples/xiongbao",
       // 项目说明书只在设备模式下有：那道题的员工在评测起的 runner 上干活（见 startWikiDevice）。
@@ -2736,6 +2739,7 @@ try {
       name: "对标评测",
       email: ADMIN_EMAIL,
       password: `pw-${randomUUID()}`,
+      ...(await agreedTerms(ORIGIN)),
     }),
     [200],
     "sign up",

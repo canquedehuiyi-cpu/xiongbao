@@ -1,3 +1,4 @@
+import { TEST_ONLY } from "@xiongbao/shared/legal-materials";
 import { Hono, type MiddlewareHandler } from "hono";
 import type { AppVariables } from "../auth/guards";
 import { supportUrl } from "../brand";
@@ -43,7 +44,7 @@ export const RECHECK_INTERVAL_MS = 10_000;
 /** How long a working answer from another service is served before a read asks again. */
 export const ANSWER_KEPT_MS = 5 * 60_000;
 
-export type SetupRowId = "model" | "computer" | "apps" | "chat";
+export type SetupRowId = "model" | "computer" | "apps" | "chat" | "legal";
 
 /**
  * How a gap is closed, or null when there is nothing for the reader to do.
@@ -129,6 +130,11 @@ export type SetupFacts = {
   apps: { configured: boolean; provider?: BrokerProvider };
   /** The OpenTag pairing that carries Slack and Microsoft Teams. */
   chat: boolean;
+  /**
+   * What still keeps the privacy policy and the terms from being published, each item in words; empty when
+   * they are. Absent where nobody signs in, which has no one to publish them to.
+   */
+  legal?: readonly string[];
 };
 
 const KEY_NAME = {
@@ -250,6 +256,7 @@ export function setupRows(
         docsUrl: supportUrl(),
       },
     }),
+    ...(facts.legal ? [deployment(legalRow(facts.legal))] : []),
   ];
   /*
    * NO SLACK AND TEAMS ROW ON THE PERSONAL EDITION. Its one person installed XiongBao Desktop and
@@ -296,6 +303,22 @@ function computerRow(status: SetupStatus, personal: boolean) {
       names: ["AGENT_COMPUTER_URL", "COMPUTER_TOKEN"],
       docsUrl: supportUrl(),
     },
+  };
+}
+
+/** No fix to click: the values are the company's own, and they go in the deployment's files. */
+function legalRow(problems: readonly string[]) {
+  return {
+    id: "legal" as const,
+    title: "隐私政策和用户协议",
+    required: false,
+    status:
+      problems.length === 0 ? ("ready" as const) : ("needs_setup" as const),
+    readyDetail: "登录页和设置里都能打开，新注册的人要先同意。",
+    gapDetail: problems.includes(TEST_ONLY)
+      ? `已经公布，但${TEST_ONLY}。`
+      : `还没有公布，请补齐部署包 legal 目录里的这些内容：${problems.join("；")}。`,
+    fix: null,
   };
 }
 
@@ -466,6 +489,7 @@ export function createSetupSources(input: {
   computerCheck?: () => Promise<SetupStatus>;
   apps: SetupFacts["apps"];
   chat: boolean;
+  legal?: SetupFacts["legal"];
 }): SetupSources {
   const keyFacts = {
     plan: input.model.plan,
@@ -552,6 +576,7 @@ export function createSetupSources(input: {
         computerStatus,
         apps: input.apps,
         chat: input.chat,
+        ...(input.legal ? { legal: input.legal } : {}),
       };
       if (Date.now() - round.at >= ANSWER_KEPT_MS || unanswered(facts)) {
         // For the next read, so this one never waits on it. A round that throws keeps the answers
