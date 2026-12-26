@@ -832,6 +832,10 @@ and in whatever holds the release, which is not where `KEY_ENCRYPTION_KEY` belon
 - name: SCIM_CONNECTION_ID
   value: {{ . | quote }}
 {{- end }}
+{{- with $scim.signInProvider }}
+- name: SCIM_SIGN_IN_PROVIDER
+  value: {{ . | quote }}
+{{- end }}
 {{- end }}
 {{- $inboundEmail := .Values.config.inboundEmail | default dict }}
 {{- with $inboundEmail.domain }}
