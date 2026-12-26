@@ -24,6 +24,18 @@ const loadPage: Leave = (path) => window.location.replace(path);
  */
 let pageUserId: string | undefined;
 let checking: Promise<void> | undefined;
+export type SessionEvent = "lost" | "switched";
+const sessionListeners = new Set<(event: SessionEvent) => void>();
+
+/** 在登录失效或换号跳转前收到通知，用于保留当前账号的未发送内容并避免误删或泄露。 */
+export function onSessionEvent(
+  listener: (event: SessionEvent) => void,
+): () => void {
+  sessionListeners.add(listener);
+  return () => {
+    sessionListeners.delete(listener);
+  };
+}
 
 /** 问一次现在是谁。同时来的几次合成一次；问不到（断网、服务器在重启）就当没问过，页面不动。 */
 export function checkSession(leave: Leave = loadPage): Promise<void> {
@@ -44,6 +56,8 @@ async function compare(leave: Leave): Promise<void> {
   }
   // 问的时候这一页已经自己退出或换人了，就不用管。
   if (now?.id === opened || pageUserId !== opened) return;
+  const kind: SessionEvent = now ? "switched" : "lost";
+  for (const listener of sessionListeners) listener(kind);
   forgetSession();
   clearSkin();
   if (now) return leave("/");

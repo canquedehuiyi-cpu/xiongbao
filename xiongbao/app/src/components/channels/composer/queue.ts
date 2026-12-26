@@ -52,6 +52,8 @@ import type { ComposerDraft } from "./draft";
  * be relied on to finish a request.
  */
 
+export type QueuedStatus = "queued" | "unsent" | "unknown";
+
 /** One message waiting for the Bot to finish, in the words the person typed. */
 export type QueuedMessage = {
   /**
@@ -70,6 +72,12 @@ export type QueuedMessage = {
    * Bot was ready still applies when the message eventually runs.
    */
   attachments: Attachment[];
+  /** Omitted for normal parked entries (`"queued"`). */
+  status?: QueuedStatus;
+  /** Why sending failed or the outcome is uncertain. */
+  reason?: string;
+  /** When true, never auto-drain or merge into an unrelated new send; only manual retry sends it. */
+  holdStandalone?: boolean;
 };
 
 export type QueueAction =
@@ -97,7 +105,24 @@ export type QueueAction =
    * a server that is down, so restoring is where this stops and the next turn is what carries them;
    * `conversation-view.tsx` holds the drain back until one starts.
    */
-  | { type: "restore"; messages: readonly QueuedMessage[] }
+  | {
+      type: "restore";
+      messages: readonly QueuedMessage[];
+      status?: "unsent" | "unknown";
+      reason?: string;
+      holdStandalone?: boolean;
+    }
+  /** Mark all active queued entries as unsent/unknown (e.g. account disconnected while parked). */
+  | {
+      type: "hold";
+      status: "unsent" | "unknown";
+      reason: string;
+      holdStandalone: boolean;
+    }
+  /** Merge persisted unsent/unknown entries back into this queue without duplicating ids. */
+  | { type: "hydrate"; messages: readonly QueuedMessage[] }
+  /** Take one entry out for manual retry without releasing its staged attachments. */
+  | { type: "take"; id: string }
   /** Second thoughts, before it has run. */
   | { type: "remove"; id: string };
 
@@ -169,6 +194,14 @@ export type QueueTransition = {
   restoreIfRunFails: readonly QueuedMessage[];
 };
 
+function isHeld(message: QueuedMessage): boolean {
+  return message.status === "unsent" || message.status === "unknown";
+}
+
+function isStandalone(message: QueuedMessage): boolean {
+  return message.status === "unknown" || message.holdStandalone === true;
+}
+
 /**
  * The whole rule, as one pure function, so the interesting cases can be checked without a browser
  * and a live model between the test and the behaviour.
@@ -179,41 +212,22 @@ export function reduceQueue(
 ): QueueTransition {
   switch (action.type) {
     case "submit": {
-      /*
-       * An idle send is not a queue of one. There is nothing to wait behind, so it goes straight
-       * out exactly as it did before any of this existed.
-       *
-       * WITH SOMETHING ALREADY WAITING IT TAKES THAT WITH IT rather than going first. The two
-       * disagreeing is not supposed to be reachable — the drain empties the queue on the same edge
-       * that frees the composer — but "not supposed to be reachable" is an argument about two
-       * components' timing, and this file is meant to hold the rule on its own. Jumping the line
-       * would run a correction after the sentence correcting it, which is the exact reordering the
-       * whole queue exists to prevent, so the safe reading of an impossible state is the one that
-       * keeps what the person typed in the order they typed it.
-       */
       if (!action.busy) {
-        if (queue.length === 0) {
-          // Nothing stranded: the run IS the draft in the box, and a send that fails hands its
-          // words and its chips straight back to the composer they came from.
+        const standalone = queue.filter(isStandalone);
+        const joinable = queue.filter((message) => !isStandalone(message));
+        if (joinable.length === 0) {
+          // Nothing joinable: the run IS the draft in the box, while standalone unsent/unknown
+          // entries stay parked untouched until the person explicitly retries or removes them.
           return {
-            queue,
+            queue: standalone.length === queue.length ? queue : standalone,
             run: action.draft,
             droppedAttachments: [],
             restoreIfRunFails: [],
           };
         }
-        /*
-         * ADDRESSED TO WHOEVER THE LIVE DRAFT IS ADDRESSED TO. This send is going out now, from a
-         * composer with a caret in it, so its `@mention` is a live routing decision and not a
-         * leftover — and the branch directly above, the same send with nothing parked behind it,
-         * honours it. Joining used to hardcode `null` here, which made `@Knowledge` mean one thing
-         * or the other depending on whether anything happened to be waiting, a coincidence nobody
-         * typing can see. The parked messages have no say: `QueuedMessage` carries no `agentId` at
-         * all, for the reason `joinQueued` records.
-         */
         const joined = joinQueued(
           [
-            ...queue,
+            ...joinable,
             {
               id: action.id,
               text: action.draft.text,
@@ -223,57 +237,13 @@ export function reduceQueue(
           ],
           action.draft.agentId,
         );
-        /*
-         * THE PARKED HALF OF WHAT THIS RUN IS CARRYING, AND ONLY THAT HALF. The queue is emptied
-         * here, so nothing holds the parked messages any more; the live draft's words, chips and
-         * attachments are still the composer's, which puts them back beside each other when the
-         * send fails. Restoring those as well would queue a second copy of a message somebody can
-         * already see in their box.
-         *
-         * The messages that were waiting BEFORE this send joined them, rather than a slice of what
-         * went out: the cap keeps the earliest, so the survivors happen to be the parked ones first
-         * today, and a rule that read that off a slice would quietly go wrong the day the ordering
-         * does. `carrying` filters by identity against what the join actually kept.
-         */
         return {
-          queue: [],
+          queue: standalone,
           run: joined.draft,
           droppedAttachments: joined.dropped,
-          restoreIfRunFails: carrying(queue, joined.draft.attachments),
+          restoreIfRunFails: carrying(joinable, joined.draft.attachments),
         };
       }
-      /*
-       * PARKED, WITH ITS FILES — AND THE FILES LEAVE ONE MORE PLACE THAN THE WORDS DO.
-       *
-       * The composer clears its own strip as this message is parked, which is what makes the words
-       * look like they landed. It empties something else at the same time: the number the CLIENT'S
-       * per-message cap is counted against. `stagedCount` in `composer.tsx` resyncs from the strip
-       * on every commit, so after a park it reads zero. The SERVER'S cap counts a different set —
-       * every row this person has staged in this composer's `uploadGroup` with `attachedAt IS NULL`
-       * — and a parked row is exactly that until the drained turn is sent. The two therefore
-       * disagree for the length of the turn: pick a ninth file behind eight parked ones and
-       * `screenPickedFiles` accepts it, the upload goes out, and the server answers 409.
-       *
-       * WHICH IS NOT THE FAILURE `uploadGroup` WAS ADDED TO REMOVE, and the difference decides what
-       * this is worth. That one was a 409 naming rows on NOBODY'S screen — a closed tab's, a
-       * stopped run's — unreachable by the person holding them, with 24 hours of locked uploads in
-       * that channel before the sweeper freed the count. These rows are on screen and are theirs to
-       * act on: `chat-transcript.tsx` draws every parked attachment as a tile under its queued line,
-       * taking the message back releases them (see `remove` below), and the drain stamps
-       * `attachedAt` and frees the group. The server's sentence is true when it arrives — there
-       * really are eight waiting to send. What is wrong is only WHO gets to say no, and how long it
-       * takes: a refusal that should be instant and in the client's own words costs a round trip and
-       * arrives in the server's.
-       *
-       * IT CANNOT BE CLOSED FROM THIS FILE, and the two ways it looks like it could are both worse.
-       * Releasing the rows as the message parks would delete files somebody is still waiting to
-       * send, which is the opposite of what every other release here is for. Re-applying the cap on
-       * the way IN would bound the queue — it cannot exceed the cap anyway, because the server
-       * refuses a ninth upload into one group — without changing the one number that decides
-       * whether a pick is accepted, so the 409 would arrive exactly as before. That number is
-       * `composer.tsx`'s, built from its own strip, and the queue is not something it can see; the
-       * fix is one addend on that side, counting what is parked alongside what is staged.
-       */
       return {
         queue: [
           ...queue,
@@ -299,18 +269,28 @@ export function reduceQueue(
           restoreIfRunFails: [],
         };
       }
+      const restored = action.status
+        ? action.messages.map((message) => ({
+            ...message,
+            status: action.status,
+            ...(action.reason !== undefined ? { reason: action.reason } : {}),
+            ...(action.holdStandalone !== undefined
+              ? { holdStandalone: action.holdStandalone }
+              : {}),
+          }))
+        : action.messages;
       return {
         // At the front: these were typed before anything that has parked while the failed run was
         // out, and the order somebody typed in is the order the Bot has to read.
-        queue: [...action.messages, ...queue],
+        queue: [...restored, ...queue],
         run: null,
         droppedAttachments: [],
         restoreIfRunFails: [],
       };
     }
 
-    case "settle": {
-      if (queue.length === 0) {
+    case "hold": {
+      if (!queue.some((message) => !isHeld(message))) {
         return {
           queue,
           run: null,
@@ -318,23 +298,84 @@ export function reduceQueue(
           restoreIfRunFails: [],
         };
       }
-      /*
-       * Nobody in particular. A drain has no live draft behind it — every message in it was parked
-       * minutes ago into a conversation already pinned to one coworker — so there is no mention
-       * here to honour and none is invented.
-       */
-      const joined = joinQueued(queue, null);
       return {
-        queue: [],
+        queue: queue.map((message) =>
+          isHeld(message)
+            ? message
+            : {
+                ...message,
+                status: action.status,
+                reason: action.reason,
+                holdStandalone: action.holdStandalone,
+              },
+        ),
+        run: null,
+        droppedAttachments: [],
+        restoreIfRunFails: [],
+      };
+    }
+
+    case "hydrate": {
+      if (action.messages.length === 0) {
+        return {
+          queue,
+          run: null,
+          droppedAttachments: [],
+          restoreIfRunFails: [],
+        };
+      }
+      const seen = new Set(queue.map((message) => message.id));
+      const added = action.messages.filter((message) => !seen.has(message.id));
+      if (added.length === 0) {
+        return {
+          queue,
+          run: null,
+          droppedAttachments: [],
+          restoreIfRunFails: [],
+        };
+      }
+      return {
+        queue: [...added, ...queue],
+        run: null,
+        droppedAttachments: [],
+        restoreIfRunFails: [],
+      };
+    }
+
+    case "settle": {
+      const ready = queue.filter((message) => !isHeld(message));
+      if (ready.length === 0) {
+        return {
+          queue,
+          run: null,
+          droppedAttachments: [],
+          restoreIfRunFails: [],
+        };
+      }
+      const kept = queue.filter(isHeld);
+      const joined = joinQueued(ready, null);
+      return {
+        queue: kept,
         run: joined.draft,
         droppedAttachments: joined.dropped,
-        /*
-         * ALL OF THEM. Every message in this drain was parked, which means the composer let go of
-         * its words and its attachments at the time, and the queue has just emptied itself to build
-         * this. There is no box for a failed drain to put anything back into — so the queue is the
-         * box, and a failure puts them back in it.
-         */
-        restoreIfRunFails: carrying(queue, joined.draft.attachments),
+        restoreIfRunFails: carrying(ready, joined.draft.attachments),
+      };
+    }
+
+    case "take": {
+      if (!queue.some((message) => message.id === action.id)) {
+        return {
+          queue,
+          run: null,
+          droppedAttachments: [],
+          restoreIfRunFails: [],
+        };
+      }
+      return {
+        queue: queue.filter((message) => message.id !== action.id),
+        run: null,
+        droppedAttachments: [],
+        restoreIfRunFails: [],
       };
     }
 
@@ -351,16 +392,6 @@ export function reduceQueue(
           restoreIfRunFails: [],
         };
       }
-      /*
-       * WHATEVER IT WAS CARRYING GOES BACK, because this is the last reference to it. The composer
-       * hands its staged attachments over as the message is parked and calls `removeAttachment`
-       * on its own strip in the same breath, so from that moment the queue is the only thing
-       * holding them. Dropping the entry without saying so left the rows staged server-side with
-       * nothing on any screen pointing at them until the 24-hour sweep — counting against that
-       * person's per-channel limit the whole time, and surfacing as a 409 naming files they have
-       * no way back to. The composer's own strip already answers this exact gesture by releasing
-       * the row behind a removed chip; this is the queue answering it the same way.
-       */
       return {
         queue: queue.filter((message) => message.id !== action.id),
         run: null,
