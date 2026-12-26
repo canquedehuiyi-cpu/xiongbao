@@ -72,8 +72,10 @@ import {
   DEVICE_HUMAN_HAS_CONTROL,
   type DeviceTakeovers,
 } from "../devices/takeover";
+import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import type { PinnedProject, ProjectRoot } from "../projects/context";
 import { pinnedProjectFor } from "../projects/pin";
+import { tenantFrame } from "../tenant/context";
 // --- end app discovery ---
 import { arrangementOf } from "../threads/called-off";
 import { withUntrustedNotice } from "../untrusted-content";
@@ -1105,6 +1107,13 @@ export function createComputerGateway(
      */
     const device = await options.resolveDevice?.(seat.botId);
     if (device) return runnerAddress(device);
+    /*
+     * Locating a hosted computer creates it, or wakes one that was put away, and that is paid for. Asked
+     * here because a screen opened to watch, a file read and a preview all get to a computer without a
+     * request the consent guard would refuse (`legal/gate.ts`).
+     */
+    if (await consentDue(tenantFrame() ?? ""))
+      throw new ComputerUnavailableError(CONSENT_DUE_MESSAGE);
     const address = await locateOnComputer(seat);
     await flushTurnMarks(seat, address);
     return address;

@@ -178,6 +178,7 @@ const PEOPLE: Person[] = [
     providers: ["google"],
     lastSignedInAt: "2026-11-07T01:40:00.000Z",
     revoked: false,
+    closedBySelf: false,
     configuredAdmin: true,
   },
   {
@@ -189,6 +190,7 @@ const PEOPLE: Person[] = [
     providers: ["okta"],
     lastSignedInAt: "2026-11-06T09:15:00.000Z",
     revoked: false,
+    closedBySelf: false,
     configuredAdmin: false,
   },
   {
@@ -200,6 +202,7 @@ const PEOPLE: Person[] = [
     providers: ["okta", "google"],
     lastSignedInAt: "2026-11-05T12:02:00.000Z",
     revoked: false,
+    closedBySelf: false,
     configuredAdmin: false,
   },
   {
@@ -211,6 +214,7 @@ const PEOPLE: Person[] = [
     providers: ["entra"],
     lastSignedInAt: null,
     revoked: false,
+    closedBySelf: false,
     configuredAdmin: false,
   },
   {
@@ -222,6 +226,7 @@ const PEOPLE: Person[] = [
     providers: ["google"],
     lastSignedInAt: "2026-09-30T03:20:00.000Z",
     revoked: true,
+    closedBySelf: false,
     configuredAdmin: false,
   },
 ];

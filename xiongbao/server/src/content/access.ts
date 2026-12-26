@@ -7,6 +7,7 @@ import {
   resolveArtifactDirAccess,
 } from "../computer/artifact-access";
 import { type ComputerSeat, computerKeyText } from "../computer/computer-key";
+import { consentDue } from "../legal/gate";
 import { isPersonTenant, runAsTenant } from "../tenant/context";
 import { bornOf, type ContentGrant } from "./token";
 
@@ -93,6 +94,8 @@ export function createContentAccess(deps: {
       )
     )
       return false;
+    // A link outlives the restart that publishes new terms, and opening one can start a cloud computer.
+    if (await consentDue(grant.person)) return false;
     const scope: ArtifactScope | null =
       grant.channel !== undefined ||
       grant.run !== undefined ||

@@ -93,5 +93,45 @@
     "file": "server/src/agents/acp/turns.ts",
     "text": "the 熊宝 account that asked for this turn is cut",
     "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/components/people/invitations-section.tsx",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/auth/invitation-routes.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/xiongbao-account/invitee.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/lib/auth/sign-in-refusal.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/admin/routes.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/components/legal/consent-records.tsx",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/legal/consent.ts",
+    "text": "熊宝手机端",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/components/legal/consent-records.tsx",
+    "text": "熊宝手机端",
+    "reason": "external-name: 熊宝接话手机应用的名字，不是本产品的名字"
   }
 ]

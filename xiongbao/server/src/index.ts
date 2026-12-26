@@ -1,5 +1,6 @@
 import type { AbstractAgent } from "@ag-ui/client";
 import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
+import { verifyPassword } from "better-auth/crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { computerGuidance } from "../../shared/bot-prompt";
 import { commandTimeoutMs } from "../../shared/computer-tool-words";
@@ -178,6 +179,7 @@ import { bearerJwt, createEntra, withEntraBearer } from "./auth/entra";
 import type { AuthService } from "./auth/guards";
 import { createRequireUser, createRoleRepository } from "./auth/guards";
 import { createIdentityProviderStore } from "./auth/identity-provider-store";
+import { createInvitationStore } from "./auth/invitations";
 import { createOrganizationAuth } from "./auth/organization";
 import { organizationUserStore } from "./auth/organization-store";
 import { createRoleOf } from "./auth/role-of";
@@ -307,7 +309,7 @@ import {
   WAIT_POLL_MS,
   WAIT_SWEEP_MS,
 } from "./computer/waits";
-import { loadConfig } from "./config";
+import { configuredAuthProviders, loadConfig } from "./config";
 import { createContentAccess } from "./content/access";
 import { createContentServer } from "./content/server";
 import {
@@ -462,6 +464,14 @@ import {
   markInjectedSkillsUsed,
   markPickedSkillUsed,
 } from "./learning/retrospect";
+import { createLegalConsent } from "./legal/consent";
+import {
+  CONSENT_DUE_MESSAGE,
+  configureConsentGate,
+  consentDue,
+  LegalConsentRequiredError,
+} from "./legal/gate";
+import { loadLegalMaterials } from "./legal/materials";
 import { createLocalLearningEngine } from "./local-learning/engine";
 import { readMediaConfig } from "./media/config";
 import { createMediaRoutes } from "./media/routes";
@@ -506,6 +516,7 @@ import {
 } from "./passwords/resume";
 import { createSignInService } from "./passwords/service";
 import { createPasswordStore } from "./passwords/store";
+import { createClosureStore } from "./people/closure";
 import { createOnboardingStore } from "./people/onboarding";
 import { createProfileStore } from "./people/profile";
 import { createPeopleStore } from "./people/store";
@@ -840,6 +851,8 @@ import { readAuditEvent, readWhatIfVocabulary } from "./what-if";
 import { leaveHeld, repeatAfterEach, repeatWithWorkers } from "./work/loop";
 import { createWorkQueue, startWorkOfferedListener } from "./work/queue";
 import { createAccountClient } from "./xiongbao-account/client";
+import { ACCOUNT_METHOD } from "./xiongbao-account/identity";
+import { createInviteeLookup } from "./xiongbao-account/invitee";
 import { createAccountLinking } from "./xiongbao-account/link";
 import {
   createLinkArrival,
@@ -1445,6 +1458,36 @@ await startupLifecycle.run(async (startup) => {
    * store that receives those rows has to exist before anything can sign in.
    */
   const signInAuditStore = createAuditStore(database);
+  /*
+   * The privacy policy and the terms, from the tenant package. Published only once every material is there;
+   * until then the pages say so and this line says what is missing. Not a refusal: a trial or an internal
+   * deployment runs without them, and what must not happen is a commercial release, which is stopped where
+   * it is built (`scripts/ci/legal-materials.mjs`).
+   */
+  const legal = loadLegalMaterials(config.tenantPackageDirectory);
+  // Only where people sign in: one person on their own machine agrees to nothing with themselves.
+  const signsPeopleIn = !config.singleUser && config.edition === "team";
+  if (signsPeopleIn && !legal.published)
+    console.warn(
+      JSON.stringify({
+        type: "legal-materials-incomplete",
+        note: "The privacy policy and the terms are not published. See docs/legal-materials.md.",
+        missing: legal.problems,
+      }),
+    );
+  else if (signsPeopleIn && legal.published?.testOnly)
+    console.warn(
+      JSON.stringify({
+        type: "legal-materials-test-only",
+        note: "The published privacy policy and terms are a test set. Not for a service offered to the public.",
+      }),
+    );
+  const legalConsent =
+    signsPeopleIn && legal.published
+      ? createLegalConsent(database, legal.published)
+      : undefined;
+  // Before anything that starts work: every worker and route asks it (legal/gate.ts).
+  configureConsentGate(legalConsent);
   const organizationAuth = config.organizationAuthUrl
     ? createOrganizationAuth({
         authorityUrl: config.organizationAuthUrl,
@@ -1453,21 +1496,40 @@ await startupLifecycle.run(async (startup) => {
     : undefined;
   // 先定下来再建登录：原来的登录关不关，要看有没有人会因此进不来。
   if (config.xiongbaoAccount) {
-    const { only, blockers } = await settleAccountOnly(
+    const { ssoRequired } = await asPlatform(() =>
+      createEnterpriseStore(database).settings(),
+    );
+    const {
+      only,
+      blockers,
+      shutOut = [],
+    } = await settleAccountOnly(
       {
         database,
         client: createAccountClient(config.xiongbaoAccount),
         initialAdminEmails: config.auth?.initialAdminEmails ?? [],
       },
-      config.xiongbaoAccount.only,
+      // 两样都开着，两边的登录就互相关掉，谁也进不来。
+      config.xiongbaoAccount.only && !ssoRequired,
     );
     if (config.xiongbaoAccount.only && !only)
       console.error(
         JSON.stringify({
           type: "xiongbao-account-only-refused",
-          note: "XIONGBAO_ACCOUNT_ONLY 没有生效，原来的登录照旧开着：这些人切换以后会进不来。",
+          note: ssoRequired
+            ? "XIONGBAO_ACCOUNT_ONLY 没有生效，原来的登录照旧开着：管理员开着「强制 SSO」，两样只能开一样。"
+            : "XIONGBAO_ACCOUNT_ONLY 没有生效，原来的登录照旧开着：这些人切换以后会进不来。",
           count: blockers.length,
           blockers: blockers.slice(0, 20),
+        }),
+      );
+    if (shutOut.length > 0)
+      console.warn(
+        JSON.stringify({
+          type: "xiongbao-account-only-shut-out",
+          note: "XIONGBAO_ACCOUNT_ONLY 开着，这些人没绑，进不来。要让他们进来，先设回 false 重启，等他们用原来的登录绑好。",
+          count: shutOut.length,
+          users: shutOut.slice(0, 20),
         }),
       );
     config.xiongbaoAccount = { ...config.xiongbaoAccount, only };
@@ -1483,6 +1545,7 @@ await startupLifecycle.run(async (startup) => {
             // Read when somebody signs in, by which time `entra` below exists.
             vouchesForMicrosoftToken: (token: string): boolean =>
               entra?.vouches(token) ?? false,
+            ...(legalConsent ? { legal: legalConsent } : {}),
           },
         )
       : undefined;
@@ -1505,6 +1568,7 @@ await startupLifecycle.run(async (startup) => {
           auth: betterAuth,
           database,
           isRevoked: (email) => peopleStore.isRevoked(email),
+          accountOnly: config.xiongbaoAccount?.only === true,
         })
       : undefined;
   const entra = entraService
@@ -3944,16 +4008,22 @@ await startupLifecycle.run(async (startup) => {
      * F03：内置员工这一轮没有模型可调（没绑定带密钥的模型，部署也没有密钥或套餐）时，在开卡、扣本月任务额度
      * 之前就拒绝，说同一句中文。和就绪检查同一个判断。
      */
-    (agentId, run) =>
-      modelNotConnected(
-        database,
-        agentId,
-        deploymentCredential,
-        async () =>
-          typeof (await unboundModelOf(run.ownerUserId, run.threadId, agentId, {
-            strict: true,
-          })) === "object",
-      ),
+    async (agentId, run) =>
+      // 先问同意没同意协议：没同意的什么都不开始，网页、聊天软件、手机和后台派来的都一样。
+      (await consentDue(run.ownerUserId))
+        ? new LegalConsentRequiredError()
+        : modelNotConnected(
+            database,
+            agentId,
+            deploymentCredential,
+            async () =>
+              typeof (await unboundModelOf(
+                run.ownerUserId,
+                run.threadId,
+                agentId,
+                { strict: true },
+              )) === "object",
+          ),
   );
   /*
    * What the server starts by itself takes its conversation first and waits when it is in use
@@ -5413,6 +5483,9 @@ await startupLifecycle.run(async (startup) => {
         throw new Error(
           "The delivery owner no longer has access to this conversation.",
         );
+      // Before the message is written down as part of the conversation: it has to be sent again.
+      if (await consentDue(input.ownerUserId))
+        throw new DeliveryRefusedError(CONSENT_DUE_MESSAGE);
       const actor = await actorFor(input.ownerUserId);
       await channelStore.recordActivity(
         actor,
@@ -5535,6 +5608,9 @@ await startupLifecycle.run(async (startup) => {
     config.xiongbaoAccount && betterAuth
       ? createAccountSessions(betterAuth)
       : undefined;
+  const accountClient = config.xiongbaoAccount
+    ? createAccountClient(config.xiongbaoAccount)
+    : undefined;
   const ssoOnly = async () =>
     (await createEnterpriseStore(database).settings()).ssoRequired;
   const tellEndedWait = async (
@@ -5555,10 +5631,10 @@ await startupLifecycle.run(async (startup) => {
       );
   };
   const accountService =
-    config.xiongbaoAccount && accountSessions
+    config.xiongbaoAccount && accountClient && accountSessions
       ? createAccountService({
           database,
-          client: createAccountClient(config.xiongbaoAccount),
+          client: accountClient,
           createUser: accountSessions.createUser,
           auditStore: bootAuditStore,
           ...(config.xiongbaoAccount.plans
@@ -6098,6 +6174,8 @@ await startupLifecycle.run(async (startup) => {
       return "off_person" as const;
     if (await proactiveStore.paused(ownerUserId, agentId))
       return "paused" as const;
+    // Asked by itself, because `allowed` answers no for this too and the log would then blame an administrator.
+    if (await consentDue(ownerUserId)) return "consent_due" as const;
     if (!(await proactiveEngine.allowed(ownerUserId)))
       return "off_admin" as const;
     try {
@@ -7082,6 +7160,7 @@ await startupLifecycle.run(async (startup) => {
         pickedModel: unboundModelOf,
         people: peopleStore,
         initialAdminEmails: config.auth?.initialAdminEmails ?? [],
+        accountOnly: config.xiongbaoAccount?.only === true,
       }),
     (controls) => controls.stop(),
   );
@@ -7596,6 +7675,7 @@ await startupLifecycle.run(async (startup) => {
             brokerWiring.provider ?? config.brokerProvider ?? "composio",
         },
         chat: Boolean(deliveryProviders.slack),
+        ...(signsPeopleIn ? { legal: legal.problems } : {}),
       }),
     },
     // "Is this conversation still here", answered from this deployment's own `threads` table.
@@ -7607,6 +7687,35 @@ await startupLifecycle.run(async (startup) => {
     identityStore,
     identityGithubCallback,
     profileStore,
+    {
+      legal: legal.published,
+      ...(legalConsent ? { consent: legalConsent } : {}),
+      // An external authority owns who exists where it signs people in; the two below are ours otherwise.
+      ...(betterAuth
+        ? {
+            invitations: createInvitationStore(database),
+            ...(accountClient
+              ? {
+                  invitee: createInviteeLookup({
+                    database,
+                    client: accountClient,
+                  }),
+                }
+              : {}),
+            closure: createClosureStore(database, peopleStore, verifyPassword, {
+              allowedEmailDomains: config.auth?.allowedEmailDomains ?? [],
+              providers: [
+                ...configuredAuthProviders(config.auth),
+                ...(config.xiongbaoAccount ? [ACCOUNT_METHOD] : []),
+              ],
+              initialAdminEmails: config.auth?.initialAdminEmails ?? [],
+              accountOnly: config.xiongbaoAccount?.only === true,
+              ssoRequired: async () =>
+                (await createEnterpriseStore(database).settings()).ssoRequired,
+            }),
+          }
+        : {}),
+    },
   );
 
   /*
@@ -8074,18 +8183,20 @@ await startupLifecycle.run(async (startup) => {
   );
 
   // 熊宝账号登录：没有会话，凭 AIGC 给的一次性票据进来。
+  const publicAppUrl =
+    config.appUrl ?? config.publicUrl ?? "http://localhost:3010";
   if (
     config.xiongbaoAccount &&
+    accountClient &&
     betterAuth &&
     accountService &&
     accountSessions
   ) {
-    const appUrl = config.appUrl ?? config.publicUrl ?? "http://localhost:3010";
     // 原来用邮箱注册的人，在设置里把熊宝账号绑到自己现有的账户上。
     const proof = createLinkProof(betterAuth);
     const linking = createAccountLinking({
       database,
-      client: createAccountClient(config.xiongbaoAccount),
+      client: accountClient,
       passwordMatches: proof.passwordMatches,
       ssoRequired: ssoOnly,
       plansFollowMembership: config.xiongbaoAccount.plans !== undefined,
@@ -8097,11 +8208,11 @@ await startupLifecycle.run(async (startup) => {
         service: accountService,
         openSession: accountSessions.openSession,
         loginUrl: config.xiongbaoAccount.loginUrl,
-        appUrl,
+        appUrl: publicAppUrl,
         linking: createLinkArrival({
           linking,
           sessionOf: proof.sessionOf,
-          appUrl,
+          appUrl: publicAppUrl,
         }),
       }),
     );
@@ -8111,7 +8222,7 @@ await startupLifecycle.run(async (startup) => {
         linking,
         requireUser: createRequireUser(auth as AuthService, roleRepository),
         sessionOf: proof.sessionOf,
-        appUrl,
+        appUrl: publicAppUrl,
       }),
     );
   }
@@ -8123,8 +8234,19 @@ await startupLifecycle.run(async (startup) => {
         key: config.phoneTasks.key,
         enabled: config.phoneTasks.enabled,
         accounts: accountService,
+        canLink: async () =>
+          !config.xiongbaoAccount?.only && !(await asPlatform(ssoOnly)),
         store: phoneTaskStore,
         runner: phoneTaskRunner,
+        ...(legalConsent
+          ? {
+              legal: {
+                ...legalConsent,
+                termsUrl: new URL("/legal/terms", publicAppUrl).toString(),
+                privacyUrl: new URL("/legal/privacy", publicAppUrl).toString(),
+              },
+            }
+          : {}),
       }),
     );
   // 熊宝账号断开时停下的任务，本人用原来的登录看过再恢复。

@@ -1,7 +1,9 @@
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { FINAL_ACP_TURN_STATUSES } from "../agents/acp/turns";
+import { ATTEMPTS } from "../approvals/lines";
 import {
   acpTurns,
+  approvalRequests,
   responsibilityRuns,
   routineRuns,
   tasks,
@@ -85,6 +87,9 @@ export function staleUnattendedCards(olderThanMs: number) {
     // and only the person ends it (spec 2026-11-15-delivery-loop §3).
     eq(tasks.tracked, false),
     sql`${tasks.updatedAt} < now() - (${olderThanMs} * interval '1 millisecond')`,
+    // Whichever kind of turn asked: an automation's, a routine's and a follow-up's card is in no run ledger
+    // while the decision waits.
+    sql`not ${stillToCarryOn()}`,
     /*
      * Not open in EITHER ledger, so each card is asked of the book its own source keeps. The `source`
      * guard on each half is what makes that true: without it a routine card would be kept alive by
@@ -140,6 +145,8 @@ export const UNWRITTEN_CHAT_TURN_MS = 24 * 60 * 60_000;
  * open, for the run that does that work to close (`adoptRunnerCard`), so a card with an ACP turn still
  * on its way -- named by the card (`prompt.runRef`), or on the card's thread for a turn stored before
  * it carried one -- is left alone. A card with no `run_ref` has no turn to ask, and is never touched.
+ *
+ * Nor is one whose person has decided or answered ({@link stillToCarryOn}).
  */
 function strandedChatTurn() {
   return and(
@@ -168,4 +175,38 @@ function strandedChatTurn() {
       )
     )`,
   );
+}
+
+/**
+ * Whether the card's person has decided or answered and that is still to be carried on: the turn that asked
+ * is over, and the card is `running` for the one that comes. It can wait in line, for its conversation, for
+ * the person's computer, or for days while they have new terms to agree to. One that has used up its tries
+ * is not waiting for anything.
+ */
+function stillToCarryOn() {
+  return sql`exists (
+  select 1 from ${workItems}
+  left join ${approvalRequests}
+    on ${workItems.kind} = 'approval.resume' and ${approvalRequests.id} = ${workItems.key}
+  where ${workItems.tenantId} = ${tasks.tenantId}
+    and ${workItems.finishedAt} is null
+    and (
+      (
+        ${workItems.kind} = 'approval.resume'
+        and (${workItems.attempts} < ${ATTEMPTS["approval.resume"]} or ${workItems.leaseUntil} > now())
+        and ${tasks.runRef} in (
+          ${approvalRequests.action}->'continuation'->>'runId',
+          ${approvalRequests.action}->'continuation'->>'cardRef'
+        )
+      )
+      or (
+        ${workItems.kind} = 'person.response'
+        and (${workItems.attempts} < ${ATTEMPTS["person.response"]} or ${workItems.leaseUntil} > now())
+        and ${tasks.runRef} in (
+          ${workItems.payload}->'question'->>'runId',
+          ${workItems.payload}->'question'->>'cardRef'
+        )
+      )
+    )
+)`;
 }

@@ -114,7 +114,11 @@ let stopFailsAs: "slow" | "offline" | 502 | 403 = "slow";
 /** 页面替他说的那一句，头几次没有送到服务器。 */
 let sayFails = 0;
 /** 服务器怎么不收的：直接拒绝，或者没有开始那一轮就报错（额度用完、没有模型）。 */
-type NotTaken = 503 | "quota_exceeded" | "model_not_connected";
+type NotTaken =
+  | 503
+  | "quota_exceeded"
+  | "model_not_connected"
+  | "legal_consent_required";
 let sayFailsAs: NotTaken = 503;
 /** 送出去以后断的：没有回话、回话开了头就断、员工收下了一直没有出声（服务器等不下去）、开始了才断。 */
 type Broken = "no answer" | "cut" | "stalled" | "begun";
@@ -563,7 +567,12 @@ test("connected from the card after a turn that ended as turns do: the task goes
   expect(words()).toHaveLength(2);
 }, 20_000);
 
-for (const how of [503, "quota_exceeded", "model_not_connected"] as const)
+for (const how of [
+  503,
+  "quota_exceeded",
+  "model_not_connected",
+  "legal_consent_required",
+] as const)
   test(`the server did not take the sentence (${how}): the card does not say the employee is on it, and theirs to press again`, async () => {
     answer = (run) => {
       replay = [

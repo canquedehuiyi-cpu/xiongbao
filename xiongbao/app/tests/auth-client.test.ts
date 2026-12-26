@@ -75,6 +75,33 @@ describe("signInWith", () => {
     expect(asked).toBe(resume);
   });
 
+  /** A sign-in the server refuses has to come back to a screen that says why, in words. */
+  test("sends a refusal back to the sign-in screen", async () => {
+    let asked = "";
+
+    await signInWith(
+      "google",
+      async (input) => {
+        asked = input.errorCallbackURL;
+        return {};
+      },
+      "http://localhost:3010/settings?x=1",
+    );
+
+    expect(asked).toBe("http://localhost:3010/sign");
+
+    await signInWith(
+      "google",
+      async (input) => {
+        asked = input.errorCallbackURL;
+        return {};
+      },
+      "http://localhost:3010/tasks/1",
+      "http://localhost:3010/sign?redirect=%2Ftasks%2F1",
+    );
+    expect(asked).toBe("http://localhost:3010/sign?redirect=%2Ftasks%2F1");
+  });
+
   test("throws what the client said when it refuses", async () => {
     const refuse = async () => ({
       error: { message: "That provider is not configured." },
@@ -152,6 +179,32 @@ describe("signInWithEmailDomain", () => {
     );
 
     expect(asked).toBe(resume);
+  });
+
+  /** Whoever the company sends and we turn away has to land where it is said why, never on the home page. */
+  test("names the sign-in screen for a refusal, or the page it was given", async () => {
+    const named: string[] = [];
+    const start = async (input: { errorCallbackURL: string }) => {
+      named.push(input.errorCallbackURL);
+      return {};
+    };
+    const resume = "http://localhost:3010/tasks/1";
+    const refusedTo = "http://localhost:3010/sign?redirect=%2Ftasks%2F1";
+
+    await signInWithEmailDomain("someone@company.com", start);
+    await signInWithEmailDomain("someone@company.com", start, resume);
+    await signInWithEmailDomain(
+      "someone@company.com",
+      start,
+      resume,
+      refusedTo,
+    );
+
+    expect(named).toEqual([
+      "http://localhost:3010/sign",
+      "http://localhost:3010/sign",
+      refusedTo,
+    ]);
   });
 
   test("throws what the client said when it refuses", async () => {

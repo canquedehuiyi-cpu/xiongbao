@@ -1,3 +1,4 @@
+import { noticeConsent } from "@/lib/client";
 import { decodePcm, encodePcm } from "./pcm";
 import type { ConnectVoice, VoiceEvent } from "./types";
 
@@ -117,13 +118,18 @@ export const connectWebSocket: ConnectVoice = async ({
     output = context.createMediaStreamDestination();
     onOutput(output.stream);
 
-    const response = await fetch("/api/voice/calls", {
-      method: "POST",
-      credentials: "include",
-      signal,
-      headers: { "Content-Type": "application/json", "x-xiongbao-voice": "1" },
-      body: JSON.stringify({ channelId }),
-    });
+    const response = noticeConsent(
+      await fetch("/api/voice/calls", {
+        method: "POST",
+        credentials: "include",
+        signal,
+        headers: {
+          "Content-Type": "application/json",
+          "x-xiongbao-voice": "1",
+        },
+        body: JSON.stringify({ channelId }),
+      }),
+    );
     const body: unknown = await response.json();
     if (!response.ok)
       throw new Error(

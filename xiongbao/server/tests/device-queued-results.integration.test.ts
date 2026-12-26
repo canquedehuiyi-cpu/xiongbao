@@ -38,6 +38,7 @@ import {
   queuedResultText,
 } from "../src/devices/queued-results";
 import { createDeviceStore } from "../src/devices/store";
+import { configureConsentGate } from "../src/legal/gate";
 import { createDelivery } from "../src/tasks/delivery";
 import { runAsTenant } from "../src/tenant/context";
 import { withWorkSignIn } from "../src/tenant/sign-in-frame";
@@ -322,6 +323,42 @@ test("a command queued for an away machine reports its result into the conversat
     1,
   );
   expect(second.frames.filter((frame) => frame.type === "action")).toEqual([]);
+});
+
+test("a command queued before new terms stays queued until its person agrees, then runs once", async () => {
+  const asked = await conversation("terms");
+  const target = { tenantId: asked.tenant, deviceId: "laptop" };
+  const { channel } = deployment();
+  const queued = await runCommand(
+    gatewayFor(channel, target),
+    asked,
+    "npm test",
+  );
+  expect(queued).toMatchObject({ queued: true });
+  let agreed = false;
+  configureConsentGate({
+    version: `queued-${suite}`,
+    contentDigest: "",
+    due: async () => !agreed,
+  });
+  try {
+    const laptop = machine(channel, target, {
+      ok: true,
+      output: { command: "npm test", exitCode: 0, stdout: "", stderr: "" },
+    });
+    const ran = () =>
+      laptop.frames.filter((frame) => frame.type === "action").length;
+    laptop.attach();
+    await settle(100);
+    expect(await channel.flush(target)).toBe(0);
+    expect(ran()).toBe(0);
+    agreed = true;
+    // What its next heartbeat does.
+    expect(await channel.flush(target)).toBe(1);
+    expect(ran()).toBe(1);
+  } finally {
+    configureConsentGate(undefined);
+  }
 });
 
 test("two replicas told at once post the result once", async () => {

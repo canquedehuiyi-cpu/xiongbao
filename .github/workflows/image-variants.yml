@@ -1,7 +1,7 @@
 # 两个没有发布、却写进了文档的镜像，每次改动都真的构建、真的跑一遍（交付前审计「没在真实环境验证」）：
 #
 # - standard：`docs/deployment/image-variants.md` 第 2 节的四段命令（t18:*）原样执行，外接一台 pgvector/pg17，
-#   再用邮箱注册一个人、在容器里跑 grant-admin，看到 admin-granted。
+#   再在容器里跑 grant-admin 拿到首位管理员的注册链接，没有邀请注册不了，用链接注册的人就是管理员。
 # - agent-computer：docker-compose.yml 里的员工电脑镜像，构建后起容器等 /health，再查文档工具链和 Claude Code 适配器。
 #
 # 发布流程（release.yml）只出 full 镜像，这里不推送任何镜像。
@@ -125,20 +125,36 @@ jobs:
           set -euo pipefail
           cd "$CUSTOMER"
           bash -euo pipefail "$EVIDENCE/standard-run.txt"
-      - name: Register the initial admin's address, then grant-admin in the container (section 2.3)
+      - name: The first administrator (section 2.3), and nobody registers without an invitation
         run: |
           set -euo pipefail
-          origin=https://xiongbao.example.com
-          status="$(curl -sS --max-time 60 -o "$RUNNER_TEMP/signup.json" -w '%{http_code}' \
-            -X POST -H "origin: $origin" -H 'content-type: application/json' \
-            --data "$(jq -cn --arg password "pw-$(openssl rand -hex 16)" '{name: "管理员", email: "admin@example.com", password: $password}')" \
-            http://127.0.0.1:3772/api/auth/sign-up/email)"
-          if [ "$status" != 200 ]; then
-            echo "::error::sign-up answered $status"; cat "$RUNNER_TEMP/signup.json"; exit 1
+          terms="$(curl -fsS --max-time 30 http://127.0.0.1:3772/api/legal \
+            | jq -c 'if .published then {legalVersion: .revision} else {} end')"
+          sign_up() { # <invitation code>: prints the status, and leaves the answer in signup.json
+            curl -sS --max-time 60 -o "$RUNNER_TEMP/signup.json" -w '%{http_code}' \
+              -X POST -H 'origin: https://xiongbao.example.com' -H 'content-type: application/json' \
+              --data "$(jq -cn --arg password "pw-$(openssl rand -hex 16)" --arg code "$1" --argjson terms "$terms" \
+                '{name: "管理员", email: "admin@example.com", password: $password} + $terms + (if $code == "" then {} else {invitation: $code} end)')" \
+              http://127.0.0.1:3772/api/auth/sign-up/email
+          }
+          status="$(sign_up "")"
+          if [ "$status" != 403 ] || [ "$(jq -r .code "$RUNNER_TEMP/signup.json")" != signup_closed ]; then
+            echo "::error::a sign-up without an invitation answered $status"; cat "$RUNNER_TEMP/signup.json"; exit 1
           fi
           out="$(docker exec xiongbao sh -c 'export DATABASE_URL="$(cat /run/s6/container_environment/DATABASE_URL)" ROLE_WRITER_DATABASE_URL="$(cat /run/s6/container_environment/ROLE_WRITER_DATABASE_URL)"; cd /app/server && bun scripts/grant-admin.ts admin@example.com')"
-          printf '%s\n' "$out"
-          grep -q '"type":"admin-granted"' <<< "$out"
+          [ "$(jq -r .type <<< "$out")" = admin-invited ]
+          link="$(jq -r .link <<< "$out")"
+          [[ "$link" == "https://xiongbao.example.com/sign?"*"#invitation="* ]]
+          code="${link##*#invitation=}"
+          echo "::add-mask::$code"
+          status="$(sign_up "$code")"
+          if [ "$status" != 200 ]; then
+            echo "::error::the invited sign-up answered $status"; cat "$RUNNER_TEMP/signup.json"; exit 1
+          fi
+          role="$(docker exec xiongbao-external-pg psql -U xiongbao -d xiongbao -At -v ON_ERROR_STOP=1 \
+            -c "SELECT r.role FROM user_roles r JOIN users u ON u.id = r.user_id WHERE u.email = 'admin@example.com'")"
+          echo "role=$role"
+          [ "$role" = admin ]
       - name: Container logs
         if: failure()
         run: docker logs xiongbao 2>&1 | tail -200 || true
