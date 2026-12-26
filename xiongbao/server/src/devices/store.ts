@@ -179,6 +179,13 @@ export type DeviceStore = {
       deviceId: string;
       name: string;
       platform: string | null;
+      /**
+       * Whose things lie open on the computer, as {@link accountName} names it: null when they are
+       * nobody's or an account's on another server, undefined when it did not say.
+       */
+      openAccount?: string | null | undefined;
+      /** Those things are in use there and cannot be put away: {@link AnotherAccount} for anybody else. */
+      onlyOpenAccount?: boolean;
     },
     quota?: QuotaService,
   ) => Promise<{
@@ -273,6 +280,9 @@ export function computerInUse<Machine extends { deviceId: string }>(
   if (chosen) return machines.find((each) => each.deviceId === chosen);
   return machines.length === 1 ? machines[0] : undefined;
 }
+
+/** The code is not the account's whose things are in use on the computer. It is not spent. */
+export class AnotherAccount extends Error {}
 
 /** What the person said, read from the row that keeps their preferences. */
 const CHOSEN = sql<string | null>`${users.preferences} ->> 'computer'`;
@@ -564,6 +574,9 @@ export function createDeviceStore(
               mintedByUserId: devicePairCodes.mintedByUserId,
             });
           if (!code) return null;
+          const account = accountName(code.tenantId, code.mintedByUserId);
+          if (input.onlyOpenAccount && input.openAccount !== account)
+            throw new AnotherAccount();
           // A refusal rolls the code claim back too. Re-pairing an existing id consumes no new seat.
           if (quota)
             await transaction.execute(
@@ -612,8 +625,12 @@ export function createDeviceStore(
                   .limit(1)
               : [];
           // Nothing asked of it before it was removed is carried out now that it is back, nor what was
-          // asked of it while it was somebody else's.
-          if (!samePerson || elsewhere)
+          // asked of it while it was somebody else's, which on another server only the computer knows.
+          if (
+            !samePerson ||
+            elsewhere ||
+            (input.openAccount !== undefined && input.openAccount !== account)
+          )
             await dropWaiting(transaction, {
               tenantId: code.tenantId,
               deviceId: input.deviceId,

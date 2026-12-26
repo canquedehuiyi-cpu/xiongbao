@@ -341,6 +341,7 @@ async function register(
     token?: string;
     account?: string;
     error?: string;
+    otherAccount?: boolean;
   }>(runner, "POST", "/register", {
     body: {
       code,
@@ -437,6 +438,32 @@ test("a device app that would hand one account's folders to the next is told to 
         .where(eq(registeredDevices.deviceId, first.deviceId)),
     );
   }
+});
+
+test("a computer whose files are in use is connected again to their account, and to no other", async () => {
+  const deviceId = `${suite}-in-use`;
+  const mine = { tenantId: tenant, person: "person-a", deviceId };
+  const first = await register(mine);
+  const stuck = {
+    keepsAccountsApart: true,
+    openAccount: first.body.account,
+    onlyOpenAccount: true,
+  };
+  for (const other of [
+    { ...mine, person: "person-b" },
+    { ...mine, tenantId: next },
+  ]) {
+    const refused = await register(other, stuck);
+    expect(refused.status).toBe(409);
+    expect(refused.body.otherAccount).toBe(true);
+    expect(refused.body.token).toBeUndefined();
+    // Nothing changed for the account it is connected to, and the code is still good.
+    expect(await store.deviceForToken(first.body.token ?? "")).toMatchObject({
+      account: first.body.account,
+    });
+    expect(await store.tenantForCode(refused.code)).toBe(other.tenantId);
+  }
+  expect((await register(mine, stuck)).status).toBe(201);
 });
 
 test("re-pairing the same machine replaces its token rather than adding a device", async () => {

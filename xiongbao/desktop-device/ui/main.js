@@ -45,7 +45,10 @@ import { describeUpdate, updateNow } from "./update.js";
 const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
 /** For the folders and apps, which are the connected account's. */
-const shared = createLook(invoke);
+const shared = createLook(invoke, readLists);
+/** The lists could not be read. They are read again once this computer is online, a few times at most. */
+let unread = false;
+let readsLeft = 0;
 
 let submitting = false;
 /** The workspace page's 「连接这台电脑」 brought this window up (main.rs `show_connect`). */
@@ -64,6 +67,8 @@ function render(view) {
     askedToConnect = false;
   }
   const screen = submitting ? "pairing" : screenFor(view, askedToConnect);
+  const online = view.state.state === "online";
+  if (online && lastView.state?.state !== "online") readsLeft = 3;
   lastView = view;
   $("start").hidden = screen !== "start";
   $("connect").hidden = screen !== "connect";
@@ -87,6 +92,12 @@ function render(view) {
   }
   // Another account may have been connected since the lists were read.
   if (screen === "status" && shown !== "status") readShared();
+  // What was in the way of the runner was in the way of the lists: files in use, for the most part.
+  else if (screen === "status" && online && unread && readsLeft > 0) {
+    readsLeft -= 1;
+    unread = false;
+    readLists();
+  }
   shown = screen;
   // The folders are the connected account's, offered once this computer is paired to it.
   $("folders").hidden = screen !== "status";
@@ -449,6 +460,14 @@ function readShared() {
   $("app-form").reset();
   renderAppKind();
   lastDiscovered = undefined;
+  unread = false;
+  void refreshFolders();
+  void refreshApps();
+  void refreshDiscovered();
+}
+
+/** The lists only: what is being typed in the forms stays. */
+function readLists() {
   void refreshFolders();
   void refreshApps();
   void refreshDiscovered();
@@ -478,7 +497,7 @@ function renderFolders({ roots, held }) {
       remove.textContent = "移除";
       remove.setAttribute("aria-label", item.remove);
       remove.addEventListener("click", async () => {
-        const result = await removeFolder(item.ref, shared.ask);
+        const result = await removeFolder(item.ref, shared.change);
         if ("error" in result) $("folder-error").textContent = result.error;
         else renderFolders(result);
       });
@@ -492,7 +511,9 @@ function renderFolders({ roots, held }) {
 async function refreshFolders() {
   try {
     renderFolders(await shared.ask("list_roots"));
+    $("folder-error").textContent = "";
   } catch (error) {
+    unread = true;
     $("folder-error").textContent = String(error);
   }
 }
@@ -514,7 +535,7 @@ $("folder-form").addEventListener("submit", async (event) => {
       path: $("folder-path").value,
       write: $("folder-write").checked,
     },
-    shared.ask,
+    shared.change,
   );
   if ("error" in result) {
     $("folder-error").textContent = result.error;
@@ -581,12 +602,12 @@ function renderApps({ apps, held }) {
           show(await testApp(item.ref, shared.ask));
         }),
         button(item.toggle, `${item.toggle} ${item.name}`, async () => {
-          show(await setAppEnabled(item.ref, !item.enabled, shared.ask));
+          show(await setAppEnabled(item.ref, !item.enabled, shared.change));
         }),
         button(
           "删除",
           item.remove,
-          async () => show(await removeApp(item.ref, shared.ask)),
+          async () => show(await removeApp(item.ref, shared.change)),
           true,
         ),
       );
@@ -600,7 +621,9 @@ function renderApps({ apps, held }) {
 async function refreshApps() {
   try {
     renderApps(await shared.ask("list_apps"));
+    $("app-error").textContent = "";
   } catch (error) {
+    unread = true;
     $("app-error").textContent = String(error);
   }
 }
@@ -639,7 +662,7 @@ function renderDiscovered(reply) {
         $("discover-status").textContent = box.checked
           ? "正在启用并测试，请稍候…"
           : "";
-        const result = await toggleCandidate(item, box.checked, shared.ask);
+        const result = await toggleCandidate(item, box.checked, shared.change);
         $("discover-status").textContent =
           "error" in result ? result.error : result.message;
         // What the runner now says is the truth: redraw both lists from it.
@@ -702,7 +725,7 @@ $("app-form").addEventListener("submit", async (event) => {
           cwd: $("app-cwd").value,
         }
       : { kind: "http", name: $("app-name").value, url: $("app-url").value },
-    shared.ask,
+    shared.change,
   );
   // The keys are write-only: gone from the field whether or not the add worked.
   $("app-env").value = "";

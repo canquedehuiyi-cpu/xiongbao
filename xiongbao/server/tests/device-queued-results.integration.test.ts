@@ -544,21 +544,24 @@ test("a computer that was another tenant's for a while does not carry out, when 
       announced.push(results.announce(revoked));
     },
   });
-  const pairedBy = async (person: string) => {
+  const pairedBy = async (person: string, openAccount?: string | null) => {
     const { code } = await store.mintPairCode(person, person);
     const paired = await store.redeemPairCode({
       code,
       deviceId: target.deviceId,
       name: "借出去的电脑",
       platform: "win32",
+      openAccount,
     });
     if (!paired) throw new Error("The computer was not paired.");
+    return paired.account;
   };
 
-  await pairedBy(asked.tenant);
+  const account = await pairedBy(asked.tenant);
   await runCommand(gatewayFor(channel, target), asked, "echo before");
   // The same person pairs it again, with nobody in between: what waits goes on waiting.
   await pairedBy(asked.tenant);
+  await pairedBy(asked.tenant, account);
   expect(await queue.pending(target)).toBe(1);
 
   await pairedBy(other.tenant);
@@ -568,6 +571,12 @@ test("a computer that was another tenant's for a while does not carry out, when 
   const said = notices(await messagesOf(asked.tenant, asked.threadId));
   expect(said).toHaveLength(1);
   expect(String(said[0]?.content)).toContain("换了账号");
+
+  // Lent to somebody on another server, which only the computer itself can say.
+  await runCommand(gatewayFor(channel, target), asked, "echo again");
+  expect(await queue.pending(target)).toBe(1);
+  await pairedBy(asked.tenant, null);
+  expect(await queue.pending(target)).toBe(0);
 
   const now = machine(channel, target, { ok: true, output: {} });
   now.attach();

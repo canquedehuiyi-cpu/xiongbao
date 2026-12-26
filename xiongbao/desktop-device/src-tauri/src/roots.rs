@@ -72,12 +72,14 @@ pub struct Root {
 }
 
 /// What the runner put aside because nobody can be shown to have added it (`runner/src/accounts.ts`):
-/// how much, never what, since a name would already be telling.
+/// how much, never what, since a name would already be telling. `place` is where the files among it are.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Held {
     pub folders: u32,
     pub apps: u32,
     pub files: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
 }
 
 /// The folders of the account this computer is connected to, and what is no longer among them.
@@ -333,7 +335,7 @@ mod tests {
         .unwrap();
         assert_eq!(written.roots[0].mode, RootMode::Write);
         let put_aside = parse_reply(
-            "{\"ok\":true,\"roots\":[],\"held\":{\"folders\":2,\"apps\":1,\"files\":true}}",
+            "{\"ok\":true,\"roots\":[],\"held\":{\"folders\":2,\"apps\":1,\"files\":true,\"place\":\"/data/runner-accounts\"}}",
         )
         .unwrap();
         assert_eq!(put_aside.roots, vec![]);
@@ -342,7 +344,8 @@ mod tests {
             Some(Held {
                 folders: 2,
                 apps: 1,
-                files: true
+                files: true,
+                place: Some("/data/runner-accounts".into()),
             })
         );
         assert_eq!(

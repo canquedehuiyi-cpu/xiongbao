@@ -9,7 +9,7 @@ import type { DispatchTarget } from "./channel";
 import { DeviceOfflineError } from "./channel";
 import type { DeviceQueue } from "./queue";
 import { QUEUE_ATTENTION_THRESHOLD } from "./queue";
-import type { DeviceStore } from "./store";
+import { AnotherAccount, type DeviceStore } from "./store";
 
 type Ctx = { Variables: AppVariables };
 
@@ -341,6 +341,9 @@ type RegisterBody = {
   platform?: unknown;
   /** Said by a runner that keeps what one account shared from the next (`runner/src/accounts.ts`). */
   keepsAccountsApart?: unknown;
+  /** Whose things lie open there, and that they cannot be put away now (`DeviceStore.redeemPairCode`). */
+  openAccount?: unknown;
+  onlyOpenAccount?: unknown;
 };
 
 /**
@@ -405,10 +408,24 @@ export function createRunnerRoutes(
             typeof body?.platform === "string"
               ? body.platform.trim().slice(0, 60)
               : null,
+          openAccount:
+            typeof body.openAccount === "string" || body.openAccount === null
+              ? body.openAccount
+              : undefined,
+          onlyOpenAccount: body.onlyOpenAccount === true,
         },
         quota,
       );
     } catch (thrown) {
+      if (thrown instanceof AnotherAccount)
+        return context.json(
+          {
+            error:
+              "这台电脑上原来账号的文件正在使用，收不起来，所以没有连接到另一个账号。",
+            otherAccount: true,
+          },
+          409,
+        );
       // This sentence is what the desktop client shows, so it is in Chinese and says what to do.
       if (thrown instanceof QuotaExceeded)
         return context.json(

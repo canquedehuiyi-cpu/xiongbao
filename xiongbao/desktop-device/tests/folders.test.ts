@@ -229,6 +229,11 @@ test("folders nobody can be shown to have added are counted, never named, and sa
   expect(said).toContain("重新添加");
   expect(said).toContain("工作文件");
   expect(said).toContain("文件都没有删除");
+  // Files are found again only by who knows where they are.
+  const place = "C:\\Users\\me\\AppData\\runner-accounts";
+  expect(
+    describeHeldFolders({ folders: 0, apps: 0, files: true, place }),
+  ).toContain(place);
   expect(
     describeHeldFolders({ folders: 1, apps: 0, files: false }),
   ).not.toContain("工作文件");
