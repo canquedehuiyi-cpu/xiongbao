@@ -2651,7 +2651,7 @@ describe("rollback runbook", () => {
     const made = await linkedGroup(alice, [bob]);
 
     const seen = await ownerRolledBack([], async (tx) => {
-      // The manual disables the one trigger beside those that void a leaving admin's invitations and answers.
+      // The manual disables the one trigger beside those that void what a leaving admin had said.
       const triggers = [
         ...(await tx`select tgname from pg_trigger
                       where tgrelid = 'public.revoked_access'::regclass and not tgisinternal`),
@@ -2660,9 +2660,11 @@ describe("rollback runbook", () => {
       const [state] = await tx`select tgenabled from pg_trigger
                                  where tgrelid = 'public.revoked_access'::regclass
                                    and tgname = ${HAND_OVER_TRIGGER}`;
-      const [other] = await tx`select tgenabled from pg_trigger
-                                 where tgrelid = 'public.revoked_access'::regclass
-                                   and tgname = ${INVITATIONS_TRIGGER}`;
+      const others = [
+        ...(await tx`select tgenabled from pg_trigger
+                      where tgrelid = 'public.revoked_access'::regclass
+                        and tgname in (${INVITATIONS_TRIGGER}, ${ANSWERS_TRIGGER})`),
+      ].map((row: { tgenabled: string }) => row.tgenabled);
       await tx`insert into revoked_access (email, revoked_by)
                values (${`${alice}@example.test`.toLowerCase()}, 'runbook-test')`;
       const [chat] =
@@ -2671,10 +2673,16 @@ describe("rollback runbook", () => {
         ...(await tx`select user_id from channel_memberships
                       where channel_id = ${made.channelId} order by created_at`),
       ].map((row: { user_id: string }) => row.user_id);
+      // Going forward again, the manual has the same step run with the one word changed.
+      await tx.unsafe(statement.replace("DISABLE TRIGGER", "ENABLE TRIGGER"));
+      const [again] = await tx`select tgenabled from pg_trigger
+                                 where tgrelid = 'public.revoked_access'::regclass
+                                   and tgname = ${HAND_OVER_TRIGGER}`;
       return {
         triggers,
         enabled: state?.tgenabled,
-        kept: other?.tgenabled,
+        enabledAgain: again?.tgenabled,
+        kept: others,
         creator: chat?.created_by,
         members,
       };
@@ -2685,8 +2693,9 @@ describe("rollback runbook", () => {
       INVITATIONS_TRIGGER,
       HAND_OVER_TRIGGER,
     ]);
-    expect(seen.kept).toBe("O");
+    expect(seen.kept).toEqual(["O", "O"]);
     expect(seen.enabled).toBe("D");
+    expect(seen.enabledAgain).toBe("O");
     // Deactivated with the trigger off: she stays in her group, and it stays hers.
     expect(seen.creator).toBe(alice);
     expect(seen.members).toEqual([alice, bob]);

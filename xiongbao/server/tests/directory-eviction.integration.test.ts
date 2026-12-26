@@ -51,6 +51,7 @@ import {
   github,
   person,
   sessionsOf,
+  somebodyWaits,
   useDirectoryDeployments,
   whileWritesWait,
 } from "./support/directory-deployment";
@@ -109,12 +110,6 @@ async function shared() {
     .where(and(eq(accounts.userId, userId), eq(accounts.providerId, "okta")));
   if (!joined) throw new Error("their sign-in is not on the account");
   return { app, arrive, who, userId, joined: joined.at };
-}
-
-/** Until this many requests wait to write to a table that `whileWritesWait` has. */
-async function somebodyWaitsFor(table: string, many = 1) {
-  const waiting = sql`select 1 from pg_locks where not granted and relation = ${table}::regclass`;
-  while ((await database.execute(waiting)).length < many) await Bun.sleep(5);
 }
 
 const disconnectedFor = async (userId: string) => {
@@ -520,10 +515,10 @@ describe("whoever an administrator found to be somebody else", () => {
     let arriving: ReturnType<typeof arrive> | undefined;
     await whileWritesWait("sessions", async () => {
       arriving = arrive(who);
-      await somebodyWaitsFor("sessions");
+      await somebodyWaits("sessions");
       // The answer is given while it waits, and has to get past it.
       void desk.decide(admin, claim, "different");
-      await somebodyWaitsFor("sessions", 2);
+      await somebodyWaits("sessions", 2);
     });
     expect((await arriving)?.userId).toBeNull();
     expect(await sessionsOf(userId)).toEqual([]);
@@ -557,7 +552,7 @@ describe("whoever an administrator found to be somebody else", () => {
     let both: Promise<[{ status: number }, unknown]> | undefined;
     await whileWritesWait("wechat_accounts", async () => {
       const answering = desk.decide(admin, claim, "different");
-      await somebodyWaitsFor("wechat_accounts");
+      await somebodyWaits("wechat_accounts");
       both = Promise.all([
         answering,
         devices.redeemPairCode({
