@@ -1,5 +1,6 @@
 import { HOST_OPERATION_FAILED } from "../host-access/tools";
 import { PRIVATE_SHARE_EFFECT } from "../proactive/private-share";
+import { CALLED_OFF, type CalledOff } from "../threads/called-off";
 import type { ApprovalRecord } from "./types";
 
 /**
@@ -7,6 +8,14 @@ import type { ApprovalRecord } from "./types";
  * 命令没跑成、点了没看到效果、还在等电脑上线，或者只是转交给了别的员工。
  */
 export type ActionBecame = "done" | "unsure" | "not_done";
+
+/** What the person reads on one they took back after they had decided, with what had become of it by then. */
+export const takenBackSince = (became: ActionBecame, why: CalledOff) =>
+  ({
+    not_done: `还没轮到这一步，${CALLED_OFF[why]}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`,
+    done: `这一步已经执行了，之后${CALLED_OFF[why]}，所以没有接着做后面的。`,
+    unsure: `这一步已经开始执行，但没有确认结果，请先核对。之后${CALLED_OFF[why]}，所以没有接着做后面的。`,
+  })[became];
 
 /** 电脑上的一步用 JSON 答：没成的、还排着队的，都不算做成。别的动作答的是一段话，出错的大多已经记成了 `error`。 */
 function confirmed(content: string): boolean {

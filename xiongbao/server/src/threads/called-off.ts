@@ -28,6 +28,8 @@ export const CALLED_OFF = {
   ended: "这件活就取消或换人接手了",
   run: "这次流程就被中止了",
   goal: "这个长期目标就暂停或删除了",
+  /** Whoever ended it, the person or the server: nothing says when. */
+  over: "这个长期目标就停下或结束了",
   routine: "这个例行任务就停用或删除了",
   automation: "这个自动任务就停用或删除了",
   gone: "这段对话或这位员工就被删除了",
@@ -36,11 +38,15 @@ export const CALLED_OFF = {
 } as const;
 export type CalledOff = keyof typeof CALLED_OFF;
 
+/** What is said of a turn that was to go on once its person had answered, and does not begin. */
+export const notGoneOn = (why: CalledOff) =>
+  `还没轮到接着做，${CALLED_OFF[why]}，所以没有接着做。还要做的话，再发一条消息说一声就行。`;
+
 /** A piece of work, as whoever is about to carry it on knows it. */
 export type Work = {
   agentId: string;
   threadId: string;
-  /** The turn that asked for it. */
+  /** The turn that asked for it, or, for an answer, the one its card is known by. */
   runId?: string | undefined;
   /** What had arranged that turn, where the person did not start it themselves ({@link arrangementOf}). */
   by?: string | undefined;
@@ -59,9 +65,16 @@ export type Work = {
  * `waiting`: it is, or would be, left for a computer that is away, to start by itself some time.
  * `running`: a step of a turn that is going on, about to be sent to a computer that is there.
  * `approved`: the person approved it, and it is carried out now.
+ * `answered`: they answered what its turn had asked them, and the turn that goes on is about to begin. What
+ * they said about the computer alone (「暂不」, another one) ends what was for it, not that turn.
  * `speaking`: a card is about to say 「请继续」 for the person.
  */
-export type About = "waiting" | "running" | "approved" | "speaking";
+export type About =
+  | "waiting"
+  | "running"
+  | "approved"
+  | "answered"
+  | "speaking";
 
 /** A moment as Postgres writes it, or a `Date`, which has lost what came after the millisecond. */
 type Moment = string | Date;
@@ -206,6 +219,24 @@ function arrangementOff(
   return undefined;
 }
 
+/** Whether the employee was deleted, or every conversation this is one. */
+const deleted = (agentId: string, threadId: string) =>
+  sql`exists (select 1 from ${agentProfiles} where agent_id = ${agentId} and deleted_at is not null)
+    or (select bool_and(${channels.deletedAt} is not null) from ${channels} where ${channels.id} in (
+      select channel_id from ${intelligenceChannelMappings} where thread_id = ${threadId}
+      union all select channel_id from ${groupBotThreads} where thread_id = ${threadId}))`;
+
+/** {@link deleted}, for what is left to its queue by everything else that is taken back. */
+export async function conversationDeleted(
+  handle: Handle,
+  { agentId, threadId }: Pick<Work, "agentId" | "threadId">,
+): Promise<boolean> {
+  const [answer] = await handle.execute<{ gone: boolean | null }>(
+    sql`select ${deleted(agentId, threadId)} as gone`,
+  );
+  return answer?.gone === true;
+}
+
 /** Whether the crew's run it was done in was aborted, which is of that run alone. */
 const runAborted = (runId: string) =>
   // A run inside it may be over already when the outer one is aborted.
@@ -220,9 +251,10 @@ const runAborted = (runId: string) =>
  * Whether the person took this work back after `since`, and how.
  *
  * Asked by everything that would carry work on by itself: what waits for a computer (`devices/queue.ts`),
- * a step on its way to one, an approved action whose turn has come (`approvals/resume-sweep.ts`), and a
- * card about to speak for the person (`threads/last-turn.ts`). One question, so that no way of taking work
- * back holds for some of them only.
+ * a step on its way to one, an approved action whose turn has come (`approvals/resume-sweep.ts`), a turn that
+ * goes on with an answer (`approvals/person-response-sweep.ts`, a goal's run, one that waited for a sign-in),
+ * and a card about to speak for the person (`threads/last-turn.ts`). One question, so that no way of taking
+ * work back holds for some of them only.
  *
  * `since` is when it was asked for ({@link askedAt}). `marksSince` where that differs for what they say on
  * the employee and in the conversation: a card counts from their press on it.
@@ -244,10 +276,14 @@ export async function calledOff(
     cases.push(sql`when ${is} then ${why}::text`);
   const scopes: Scope[] = [`bot:${agentId}`, `thread:${threadId}`];
   // What they said on the computer's card a card asks about itself (`goesOn` in `devices/store.ts`).
-  if (about !== "speaking") scopes.push(`computer:${threadId}`);
+  if (about !== "speaking" && about !== "answered")
+    scopes.push(`computer:${threadId}`);
   const keys = scopes.map((scope) => sql`${keyOf(tenantId, scope)}`);
+  /** It would begin by itself: not a turn going on, nor a card that speaks. */
+  const begins =
+    about === "waiting" || about === "approved" || about === "answered";
   const arranged =
-    by && (about === "waiting" || about === "approved")
+    by && begins
       ? arrangementOff(
           tenantId,
           by,
@@ -279,29 +315,30 @@ export async function calledOff(
   );
   /*
    * A cancelled task, and one somebody else has now. What waits goes with every task of the conversation:
-   * which of them it was for is not known. A step under way goes with its own only.
+   * which of them it was for is not known. A step under way goes with its own only, and so does an answer.
    */
+  const run = runId ?? "";
   when(
     "ended",
-    about === "running"
-      ? sql`exists (select 1 from ${taskEvents}
-          where tenant_id = ${tenantId} and created_at >= ${moment(since)} and detail->>'runId' = ${runId ?? ""}
+    about === "answered"
+      ? sql`exists (select 1 from ${taskEvents} event
+          left join ${tasks} task on task.tenant_id = event.tenant_id and task.id = event.task_id
+          where event.tenant_id = ${tenantId} and event.created_at >= ${moment(since)}
+            and (task.run_ref = ${run} or event.detail->>'runId' = ${run})
+            and (event.kind in ('cancelled', 'reassigned')
+              or (event.kind = 'run_failed' and event.detail->>'reason' = 'reassigned')))`
+      : about === "running"
+        ? sql`exists (select 1 from ${taskEvents}
+          where tenant_id = ${tenantId} and created_at >= ${moment(since)} and detail->>'runId' = ${run}
             and (kind = 'cancelled' or (kind = 'run_failed' and detail->>'reason' = 'reassigned')))`
-      : sql`exists (select 1 from ${taskEvents} event
+        : sql`exists (select 1 from ${taskEvents} event
           left join ${tasks} task on task.tenant_id = event.tenant_id and task.id = event.task_id
           where event.tenant_id = ${tenantId} and event.created_at >= ${moment(since)}
             and ((event.kind = 'cancelled' and task.thread_ref = ${threadId})
               or (event.kind = 'reassigned' and event.detail->>'previousThreadRef' = ${threadId})))`,
   );
   if (by?.startsWith("run:")) when("run", runAborted(by.slice(4)));
-  if (about === "waiting" || about === "approved")
-    when(
-      "gone",
-      sql`exists (select 1 from ${agentProfiles} where agent_id = ${agentId} and deleted_at is not null)
-        or (select bool_and(${channels.deletedAt} is not null) from ${channels} where ${channels.id} in (
-          select channel_id from ${intelligenceChannelMappings} where thread_id = ${threadId}
-          union all select channel_id from ${groupBotThreads} where thread_id = ${threadId}))`,
-    );
+  if (begins) when("gone", deleted(agentId, threadId));
   const [answer] = await handle.execute<{ why: CalledOff | null }>(
     sql`select coalesce(${mark}, case ${sql.join(cases, sql` `)} end) as why`,
   );

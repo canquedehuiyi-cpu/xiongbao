@@ -2358,8 +2358,7 @@ await startupLifecycle.run(async (startup) => {
     resume: (request, hold, failed) =>
       createSignInResumer({
         database,
-        resumeResponsibility: (owner, runId, result, resumed) =>
-          responsibilityStore.resumeWaiting(owner, runId, result, resumed),
+        resumeResponsibility: responsibilityStore.resumeWaiting,
         continueTurn: (input) => continueWaitingTurn("sign-in", input, hold),
         recordReply: recordWaitReply,
         board: taskProjector,
@@ -4749,8 +4748,7 @@ await startupLifecycle.run(async (startup) => {
     });
     const resumeWait = createWaitResumer({
       database,
-      resumeResponsibility: (owner, runId, result, resumed) =>
-        responsibilityStore.resumeWaiting(owner, runId, result, resumed),
+      resumeResponsibility: responsibilityStore.resumeWaiting,
       continueTurn: (input) => continueWaitingTurn("computer-wait", input),
       recordReply: recordWaitReply,
       board: taskProjector,
@@ -5089,6 +5087,7 @@ await startupLifecycle.run(async (startup) => {
     accessRevokedOf: (userId: string, since?: number) =>
       accessLost(database, userId, since),
     signInOf,
+    say: sayAsBot,
     machine: computerMachine,
     appsFor: usesDeviceApps,
     disabledFor: (actorId, agentId) =>
@@ -6997,6 +6996,7 @@ await startupLifecycle.run(async (startup) => {
         createPersonResponseTick({
           approvalQueue,
           personResponseOwner,
+          database,
           authoriseQuestion,
           approvalContinuationRunner: waitingContinuationRunner,
           responsibilityStore,
@@ -7010,6 +7010,7 @@ await startupLifecycle.run(async (startup) => {
           accessLost: (userId) => accessLost(database, userId),
           calledOff: (tenantId, initiator) =>
             runCalledOff(database, tenantId, initiator),
+          say: sayAsBot,
           reopen: (item) => reopenStoppedAnswer(database, item, taskProjector),
         }),
         2_000,
