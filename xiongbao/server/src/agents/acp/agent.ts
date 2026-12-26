@@ -19,6 +19,7 @@ import type { DeviceChannel } from "../../devices/channel";
 import { dueSaidIn } from "../../tasks/due-time";
 import { runAsTenant } from "../../tenant/context";
 import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
+import { isMakingWay } from "../../threads/making-way";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
 import { saidItsLast, stoppedOnItsOwn } from "../../threads/stopped-runs";
@@ -65,8 +66,9 @@ export { acpPromptOf };
  *
  * AWAY. A computer whose network dropped while its turn is on it keeps running it (spec §3): the
  * run stays open, a permission request keeps waiting, and the device replays what it kept when it
- * reconnects (its inventory reconciles a turn its runner lost). Stop while it is away (and not
- * connected to another server) cancels the row here, so the lane's next message is not held.
+ * reconnects (its inventory reconciles a turn its runner lost). Stop while it is away cancels the
+ * row here, so the lane's next message is not held; the server it is connected to, or comes back
+ * to, tells it to stop (relay.ts).
  *
  * HOW A RUN ENDS. With the device's `acp.turn.end`: `RUN_FINISHED` (a cancelled turn says so first);
  * `stopReason: "error"` → `RUN_ERROR` with the device's own sentence (`acp.error`); interrupted (the
@@ -1152,10 +1154,14 @@ class AcpRun {
 
   /**
    * Stop: the device is told to cancel, and the run ends here now. Also once the consumer has gone away:
-   * whoever stops a run may let go of its stream first (`threads/chat-server-tools.ts` does).
+   * whoever stops a run lets go of its stream first (`RunBuiltAgent`).
    */
   abort() {
     if (this.aborted || (this.phase === "over" && !this.left)) return;
+    if (isMakingWay() && (this.left || this.config.claimed)) {
+      this.makeWay();
+      return;
+    }
     this.aborted = true;
     const at = this.left ?? this.phase;
     const { turnId } = this;
@@ -1169,17 +1175,30 @@ class AcpRun {
         threadId: this.input.threadId,
         turnId,
       });
-      // Not connected here, nor to another server: ended here, so the lane's next message is not
-      // held behind it. Connected elsewhere, the turn is left to the device (no cross-server cancel).
-      if (!sent)
-        void this.onlineElsewhere().then((elsewhere) => {
-          if (!elsewhere) cancelHere(turnId);
-        });
+      // Not connected here: the row says it, so that the server the computer comes back to tells it
+      // (after a restart too), and the lane's next message is not held behind it.
+      if (!sent) cancelHere(turnId);
     }
     // Its prompt never went out: the device has nothing to cancel, the row is ended here.
     else if (turnId && at === "opening") cancelHere(turnId);
     this.handle.reject(new Error("the run was stopped"));
     this.finish([...this.note("这件活已停止。"), this.finished()]);
+  }
+
+  /**
+   * A later message in the thread takes the run's place. That is no stop: the turn goes on, whoever
+   * takes in its next frame follows it (relay.ts), and the message waits in its lane. Not for a run
+   * whose answer is waited for where it was started (a routine, a goal): that one is told it failed and
+   * may ask again, so the turn is stopped.
+   */
+  private makeWay() {
+    // Its prompt never went out: back in its lane, ahead of the message.
+    if (this.left === "opening" && this.turnId)
+      void this.config.turns
+        .unclaim(this.config.tenantId, this.turnId)
+        .catch(() => undefined);
+    this.handle.reject(new Error("a later message took the run's place"));
+    this.finish([this.finished()]);
   }
 
   /** The consumer went away: nothing more is said, the turn itself is left to the device. */

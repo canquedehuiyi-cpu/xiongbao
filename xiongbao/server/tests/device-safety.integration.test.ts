@@ -592,6 +592,33 @@ test("a computer not allowed on any more is told what to stop before its connect
     }
 });
 
+test("a computer that is slow to go does not keep the others in", async () => {
+  const closed: string[] = [];
+  let letGo = () => {};
+  const channel = createDeviceChannel({
+    authorize: async () => false,
+    leaving: ({ deviceId }) =>
+      deviceId === "slow"
+        ? new Promise<void>((resolve) => {
+            letGo = resolve;
+          })
+        : Promise.resolve(),
+    validationIntervalMs: 60_000,
+  });
+  for (const deviceId of ["slow", "quick"])
+    channel.attach(
+      { tenantId: "leaving", deviceId },
+      { send: () => undefined, close: () => closed.push(deviceId) },
+      "v1",
+    );
+  const checked = channel.validateConnections();
+  await Bun.sleep(5);
+  expect(closed).toEqual(["quick"]);
+  letGo();
+  await checked;
+  expect(closed).toEqual(["quick", "slow"]);
+});
+
 /*
  * SEC1 (docs/specs/2026-11-02-sec1-employee-tool-permissions.md §6.3): the employee's settings drive
  * the gate in front of a paired machine. The real gateway, the real runner transport and device

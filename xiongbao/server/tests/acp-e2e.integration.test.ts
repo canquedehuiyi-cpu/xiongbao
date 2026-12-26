@@ -395,9 +395,13 @@ async function deployment(
   const projector = createTaskProjector(database, undefined, quota);
   const runner = new PostgresAgentRunner(database, projector);
   // As copilot.ts wires it: a message sent from the page is run with the server's tools around it.
+  const notices: unknown[] = [];
   const chatTools = createChatServerTools({
     toolsForTurn: async () => [],
     holds: () => true,
+    turnEnded: ({ end }) => {
+      notices.push(end);
+    },
   });
   chatTools.watch(runner);
   let startAcpTurn: AcpTurnStarter | undefined;
@@ -750,6 +754,7 @@ async function deployment(
     stopTenant,
     threadEvents,
     announced,
+    notices,
     computer: computerSide,
     relay,
     bridge,
@@ -1574,7 +1579,7 @@ describe("an external employee, end to end", () => {
   /** A turn of this script at work on the computer, asked for with a 熊宝 sign-in. */
   const atWork = async (
     steps: FakeStep[],
-    { fromPage }: { fromPage: boolean },
+    { fromPage, away = false }: { fromPage: boolean; away?: boolean },
   ) => {
     const hirer = await person();
     const device = await computer(hirer);
@@ -1587,11 +1592,21 @@ describe("an external employee, end to end", () => {
     const agentId = await hire(d, device);
     await d.connect();
     await d.beat();
+    // `away`: it waits in its lane, and is started once the computer is back.
+    if (away) d.disconnect();
     const threadId = `${prefix}-thread-${randomUUID().slice(0, 8)}`;
     const run = await withWorkSignIn(hirer.id, "xiongbao", () =>
       d.say(agentId, threadId, "推送一下", { fromPage }),
     );
-    await until(() => texts(run.events).includes("在做。"), "the work");
+    if (away) {
+      await until(() => run.state.done, "it to be queued");
+      await d.connect();
+      await d.beat();
+      await until(
+        async () => (await d.turnRows(agentId))[0]?.status !== "queued",
+        "the queued work to start",
+      );
+    } else await until(() => texts(run.events).includes("在做。"), "the work");
     return { hirer, device, d, agentId, threadId, run };
   };
   /** Says nothing more until it is told to stop: only the cancel itself can end it. */
@@ -1676,6 +1691,7 @@ describe("an external employee, end to end", () => {
     expect(said).toContain("在做。");
     expect(said).not.toContain("做完了");
     expect(d.announced).toEqual([]);
+    expect(d.notices).toEqual([]);
     expect((await d.card(run.runId))[0]?.status).toBe("failed");
   };
 
@@ -1693,7 +1709,7 @@ describe("an external employee, end to end", () => {
       test(`an administrator disables the person while the employee is at work (${kind}, ${fromPage ? "asked from the page" : "asked elsewhere"}): the computer is told before its connection is closed`, async () => {
         const turn = await atWork(steps, { fromPage });
         await disable(turn);
-        await isOver(turn, "interrupted");
+        await isOver(turn);
         expect(turn.d.closed).toEqual(["Device access was revoked."]);
         // Whoever set it to work is told it stopped for its person, not that somebody pressed Stop.
         await expect(
@@ -1703,21 +1719,18 @@ describe("an external employee, end to end", () => {
             agentId: turn.agentId,
           }),
         ).rejects.toThrow("The headless turn was cancelled.");
-        // Past the check every running turn makes for itself (postgres-runner.ts `stopIfRevoked`).
-        await Bun.sleep(5_500);
-        await isOver(turn, "interrupted");
       }, 60_000);
 
   test("a person disabled while the employee works, and restored: the computer comes back, nothing of it goes on, and the next message is done", async () => {
     const turn = await atWork(talkingLong, { fromPage: true });
     const { d, threadId, agentId } = turn;
     await disable(turn);
-    await isOver(turn, "interrupted");
+    await isOver(turn);
     await enable(turn);
     await d.connect();
     await d.beat();
     await d.beat();
-    await isOver(turn, "interrupted", 2);
+    await isOver(turn, "cancelled", 2);
     expect(
       d.received().filter((message) => message.method === "session/cancel"),
     ).toHaveLength(1);
@@ -1728,7 +1741,7 @@ describe("an external employee, end to end", () => {
     expect(texts(next.events)).toBe("第二件做完了。");
   }, 60_000);
 
-  test("a person disabled while the employee waits for permission: the computer is told, and the approval expires", async () => {
+  test("a person disabled while the employee waits for permission: the computer is told, and the approval expires once it is back", async () => {
     const turn = await atWork([{ update: chunk("在做。") }, push], {
       fromPage: true,
     });
@@ -1738,9 +1751,60 @@ describe("an external employee, end to end", () => {
       "the approval",
     );
     await disable(turn);
-    await isOver(turn, "interrupted");
-    expect((await d.approvalRows())[0]?.status).toBe("denied");
+    await isOver(turn);
+    await enable(turn);
+    await d.connect();
+    await d.beat();
+    await until(
+      async () => (await d.approvalRows())[0]?.status === "denied",
+      "the approval to expire",
+    );
   }, 60_000);
+
+  for (const [how, asked] of Object.entries({
+    "asked from the page": { fromPage: true },
+    "asked elsewhere": { fromPage: false },
+    "started once its computer was back": { fromPage: true, away: true },
+  }))
+    test(`a second message comes in while the employee waits for permission (${how}): nothing is stopped, and both are done`, async () => {
+      const { d, threadId, agentId, run } = await atWork(
+        [
+          { update: chunk("在做。") },
+          push,
+          { update: chunk("第一件做完了。") },
+        ],
+        asked,
+      );
+      await until(
+        async () => (await d.approvalRows())[0]?.status === "pending",
+        "the approval",
+      );
+      const { fromPage } = asked;
+      const next = await d.say(agentId, threadId, "再做第二件", { fromPage });
+      await until(() => next.state.done, "the second message to be queued");
+      await Bun.sleep(300);
+      const [approval] = await d.approvalRows();
+      const decided = await d.call(
+        "POST",
+        `/approvals/${approval?.id}/decision`,
+        { decision: "allow_once" },
+      );
+      expect(decided.status).toBe(200);
+      let said = "";
+      await until(async () => {
+        await d.beat();
+        said = JSON.stringify(await d.threadEvents(threadId));
+        return said.includes("第二件做完了。");
+      }, "the second to be done");
+      expect(said).toContain("第一件做完了。");
+      expect(said).not.toContain("这件活已停止。");
+      expect(d.down.filter(({ type }) => type === "acp.cancel")).toEqual([]);
+      for (const { runId } of [run, next])
+        await until(
+          async () => (await d.card(runId))[0]?.status === "awaiting_review",
+          "its card to wait for the review",
+        );
+    }, 60_000);
 
   test("the computer is paired again while the employee works: nothing is stopped, and the work is done once it is back", async () => {
     const turn = await atWork(
@@ -1779,14 +1843,40 @@ describe("an external employee, end to end", () => {
     expect(texts(next.events)).toBe("第二件做完了。");
   }, 60_000);
 
-  test("stopped while the computer's line had just dropped: told as it is back, and nothing of it goes on", async () => {
-    const turn = await atWork(quiet, { fromPage: true });
-    turn.d.disconnect();
-    await turn.d.stop(turn.threadId);
-    await until(() => turn.run.state.done, "the stopped run to end");
-    await turn.d.connect();
-    await turn.d.beat();
-    await isOver(turn);
+  for (const [kind, steps] of Object.entries({ quiet, talking: talkingLong }))
+    for (const [where, moved] of [
+      ["the same server", false],
+      ["one that was restarted meanwhile, or another one", true],
+    ] as const)
+      test(`stopped while the computer's line had just dropped (${kind}): told as it is back on ${where}, and nothing of it goes on`, async () => {
+        const turn = await atWork(steps, { fromPage: true });
+        const { d, hirer, device, threadId } = turn;
+        d.disconnect();
+        await d.stop(threadId);
+        await until(() => turn.run.state.done, "the stopped run to end");
+        const back = moved
+          ? await deployment(hirer, device, { computer: d.computer })
+          : d;
+        await back.connect();
+        await back.beat();
+        await isOver({ ...turn, d: back });
+      }, 60_000);
+
+  test("stopped while the employee waits for permission and the line had just dropped: the request is over, not to be approved any more", async () => {
+    const turn = await atWork([{ update: chunk("在做。") }, push], {
+      fromPage: true,
+    });
+    const { d, threadId } = turn;
+    await until(
+      async () => (await d.approvalRows())[0]?.status === "pending",
+      "the approval",
+    );
+    d.disconnect();
+    await d.stop(threadId);
+    await until(async () => {
+      await d.bridge.poll();
+      return (await d.approvalRows())[0]?.status === "denied";
+    }, "the approval to expire");
   }, 60_000);
 
   test("stopped from the page while it waits for permission: its approval expires at once, and the computer is told", async () => {

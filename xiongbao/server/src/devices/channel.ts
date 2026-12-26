@@ -215,26 +215,38 @@ export function createDeviceChannel(options?: {
     entry.reject(error);
   };
 
-  /** Whether this connection may still be used. One that may not is closed. */
-  const stillAllowed = async (
+  /** Undefined: it could not be asked. */
+  const authorized = async (
+    target: DispatchTarget,
+    credentialVersion: string | undefined,
+  ): Promise<boolean | undefined> =>
+    options?.authorize
+      ? options.authorize(target, credentialVersion).catch(() => undefined)
+      : true;
+
+  /** Closes a connection that may not be used any more (`allowed`: what {@link authorized} said). */
+  const turnAway = async (
     target: DispatchTarget,
     connectionId: string | undefined,
-    credentialVersion: string | undefined,
-  ): Promise<boolean> => {
-    // Undefined: it could not be asked.
-    const allowed = options?.authorize
-      ? await options
-          .authorize(target, credentialVersion)
-          .catch(() => undefined)
-      : true;
-    if (allowed) return true;
+    allowed: false | undefined,
+  ) => {
     const live = () =>
       connectionId !== undefined &&
       byDevice.get(keyOf(target)) === connectionId;
     if (allowed === false && live())
       await options?.leaving?.(target).catch(() => undefined);
     if (live()) self.revoke(target);
-    return false;
+  };
+
+  /** Whether this connection may still be used. One that may not is closed. */
+  const stillAllowed = async (
+    target: DispatchTarget,
+    connectionId: string | undefined,
+    credentialVersion: string | undefined,
+  ): Promise<boolean> => {
+    const allowed = await authorized(target, credentialVersion);
+    if (!allowed) await turnAway(target, connectionId, allowed);
+    return allowed === true;
   };
 
   const sendDirect = async <T>(
@@ -424,8 +436,13 @@ export function createDeviceChannel(options?: {
 
     async validateConnections() {
       if (!options?.authorize) return;
-      for (const [id, identity] of [...identities])
-        await stillAllowed(identity.target, id, identity.credentialVersion);
+      const leaving: Promise<void>[] = [];
+      for (const [id, { target, credentialVersion }] of [...identities]) {
+        const allowed = await authorized(target, credentialVersion);
+        // Not waited for here: one that is slow to go does not keep the others in.
+        if (!allowed) leaving.push(turnAway(target, id, allowed));
+      }
+      await Promise.all(leaving);
     },
 
     isReachable(target) {

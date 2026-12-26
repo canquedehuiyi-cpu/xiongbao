@@ -66,14 +66,10 @@ export function runsElsewhere(runId: string): void {
   if (run) run.elsewhere = true;
 }
 
-/**
- * 不是从这边停的，它自己那头没说完就停了：外部员工在电脑上被取消，或者电脑关了机。电脑因为它的人停用不许再连、活停在
- * 那里的，也从这里记，在 {@link stoppingForLostAccess} 里调。
- */
+/** 不是从这边停的，它自己那头没说完就停了：外部员工在电脑上被取消，或者电脑关了机。 */
 export function stoppedOnItsOwn(runId: string): void {
   const run = running.get(runId);
-  if (run && !reachedEnd(run))
-    run.stopped ??= { accessLost: accessLost.getStore() === true };
+  if (run && !reachedEnd(run)) run.stopped ??= { accessLost: false };
 }
 
 /** 流里的这个错误只是这一轮被停下时带出来的，不是它真出了错。 */

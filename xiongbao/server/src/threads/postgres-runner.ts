@@ -83,6 +83,7 @@ import {
   ownAlsoEnds,
   QUEUED_CUT_REASON,
 } from "../xiongbao-account/sign-in";
+import { makeWayFor } from "./making-way";
 import { isModelFree } from "./model-free";
 import {
   FLUSH_EVERY_EVENTS,
@@ -980,7 +981,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
   protected continuationStream(
     request: AgentRunnerRunRequest,
   ): Observable<BaseEvent> {
-    return super.run(asStoreOwner(request, currentTenant()));
+    return makeWayFor(() => super.run(asStoreOwner(request, currentTenant())));
   }
 
   /** Whether a card is filed under `runRef` for `tenant`; a failed read answers yes (no extra charge). */
@@ -1827,7 +1828,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       // Running from here, as the store counts it; `finally` covers a `run` that throws instead.
       let started: Observable<BaseEvent>;
       try {
-        started = super.run(asStoreOwner(request, tenant));
+        started = makeWayFor(() => super.run(asStoreOwner(request, tenant)));
       } finally {
         entered();
       }

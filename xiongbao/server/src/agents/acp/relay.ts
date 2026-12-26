@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { DeviceChannel, DispatchTarget } from "../../devices/channel";
-import { stoppingForLostAccess } from "../../threads/stopped-runs";
 import {
   type AcpTurnRow,
   type AcpTurnStore,
@@ -99,7 +98,8 @@ export type AcpRelay = {
   /**
    * The run that carries this turn was told to stop: the device is told now, and the turn is ended
    * `cancelled` here (its run closes its own card). From this call on nobody goes on with it. False
-   * when the device is not connected here: the row is left alone, and the device is told once it is back.
+   * when the device is not connected here: the row is the caller's to end, and the device is told once
+   * it is back.
    */
   stopTurn(
     target: DispatchTarget,
@@ -109,9 +109,10 @@ export type AcpRelay = {
    * The device is not allowed on any more and its connection is about to be closed (`leaving` in
    * devices/channel.ts). When its person's access was taken away (`suspended`), every turn on it is
    * told to stop first: once the connection is gone it goes on by itself, and is not let back in to
-   * hear it. The turns a run here follows end `interrupted`; the row of one nobody follows is left to
-   * whatever settles what the person left unfinished. For any other reason nothing is stopped: a
-   * computer paired again comes back and goes on. Never throws, and never keeps the connection open long.
+   * hear it. Only told: the runs here are ended by whoever stops them (`stopIfRevoked` in
+   * threads/postgres-runner.ts), and the rows stay as they are. For any other reason nothing is
+   * stopped: a computer paired again comes back and goes on. Never throws, and never keeps the
+   * connection open long.
    */
   leave(target: DispatchTarget): Promise<void>;
   /**
@@ -212,6 +213,8 @@ type Turn = {
 
 /** How long `leave` may take: access that was taken away is not kept open for it. */
 const LEAVE_MS = 2_000;
+/** After a read that failed, `leave` asks again this much later. */
+const LEAVE_RETRY_MS = 200;
 /** Heartbeats after an inventory before a turn it listed as ended, with no end since, is gone. */
 const ENDED_GRACE_BEATS = 2;
 /** Frames of no turn remembered per lane, to drop their replays. */
@@ -850,7 +853,12 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       const threadId = text(item.threadId);
       if (!agentId || !threadId) continue;
       const turn = await own(from, agentId, threadId, turnId);
-      if (turn && isFinalAcpTurnStatus(turn.status)) cancelOnDevice(from, turn);
+      if (!turn) continue;
+      // What this process remembers of it may be older than the row: a stop writes that by itself.
+      const status = isFinalAcpTurnStatus(turn.status)
+        ? turn.status
+        : (await turns.get(from.tenantId, turnId))?.status;
+      if (status && isFinalAcpTurnStatus(status)) cancelOnDevice(from, turn);
     }
   }
 
@@ -940,25 +948,6 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       await store.unclaim(tenantId, row.turnId).catch(() => undefined);
     }
     return started;
-  }
-
-  /** The person of this device has lost their access: see `leave`. */
-  async function stopForLostAccess({
-    tenantId,
-    deviceId,
-  }: DispatchTarget): Promise<void> {
-    if (!deps.suspended || !(await guarded(deps.suspended(tenantId)))) return;
-    const target = { tenantId, deviceId };
-    for (const row of await turns.activeForDevice(tenantId, deviceId)) {
-      cancelOnDevice(target, row);
-      // One told to stop already ends by itself.
-      if (!followed(row.turnId) || stopping.has(row.turnId)) continue;
-      const turn = known.get(row.turnId) ?? fromRow(row);
-      // Not waited for: what its run does as it ends is no reason to keep the connection open.
-      void stoppingForLostAccess(() =>
-        jobScope.exit(() => serial(target, () => interrupt(turn), false)),
-      ).catch(() => undefined);
-    }
   }
 
   const relay: AcpRelay = {
@@ -1056,18 +1045,31 @@ export function createAcpRelay(deps: AcpRelayDeps): AcpRelay {
       return true;
     },
 
-    async leave(target) {
-      const scope = { expired: false };
-      await withDeadline(
-        jobScope.run(scope, () => stopForLostAccess(target)),
-        LEAVE_MS,
-        () => {
-          scope.expired = true;
-        },
-      ).catch((error: unknown) =>
-        log(
-          `acp: ${target.tenantId}/${target.deviceId} could not be told to stop before it was let go: ${error instanceof Error ? error.message : String(error)}`,
-        ),
+    async leave({ tenantId, deviceId }) {
+      const target = { tenantId, deviceId };
+      const until = Date.now() + LEAVE_MS;
+      const tell = async () => {
+        if (!deps.suspended || !(await deps.suspended(tenantId))) return;
+        const active = await store.activeForDevice(tenantId, deviceId);
+        // Too late: the connection there is now may be another one.
+        if (Date.now() < until)
+          for (const row of active) cancelOnDevice(target, row);
+      };
+      // It is not let back in to hear it later, so one failed read is not the end of it.
+      const told = async (): Promise<void> => {
+        try {
+          await tell();
+        } catch (error) {
+          if (Date.now() + LEAVE_RETRY_MS >= until) throw error;
+          await Bun.sleep(LEAVE_RETRY_MS);
+          await told();
+        }
+      };
+      await withDeadline(told(), LEAVE_MS, () => undefined).catch(
+        (error: unknown) =>
+          log(
+            `acp: ${tenantId}/${deviceId} could not be told to stop before it was let go: ${error instanceof Error ? error.message : String(error)}`,
+          ),
       );
     },
 

@@ -640,7 +640,9 @@ describe("runner socket and acp frames", () => {
       const seen: string[] = [];
       await runnerMessage(
         { ...ws, close: () => seen.push("close") },
-        { ...store, isCurrent } as unknown as DeviceStore,
+        { ...store, isCurrent } as unknown as Parameters<
+          typeof runnerMessage
+        >[1],
         channel,
         JSON.stringify({ type: "heartbeat" }),
         undefined,
@@ -1203,6 +1205,25 @@ describe("acp relay: turns nobody here follows", () => {
     expect(cancels(t.down)).toHaveLength(2);
   });
 
+  test("stopped on another server, or here while the device was away: one that says nothing is told by its inventory", async () => {
+    const t = orphans();
+    await t.running("turn-1");
+    // Taken in here before it was stopped: this process remembers it as live.
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    expect(await t.settle()).toBeTrue();
+    await t.turns.setStatus(target.tenantId, "turn-1", "cancelled");
+    t.state.connection = "conn-2";
+    t.relay.fromRunner(
+      t.from("conn-2"),
+      inventory([{ turnId: "turn-1", state: "running" }]),
+    );
+    expect(
+      await t.relay.drain({ ...target, connectionId: "conn-2" }),
+    ).toBeTrue();
+    expect(cancels(t.down)).toHaveLength(1);
+    expect(t.closed).toEqual([]);
+  });
+
   test("another tenant's or another device's turn listed in an inventory is never cancelled", async () => {
     const t = orphans();
     await t.turns.enqueue({
@@ -1403,47 +1424,40 @@ describe("acp relay: turns nobody here follows", () => {
     expect(t.adopted).toEqual([]);
   });
 
-  test("leave: the person was disabled, so every turn on the computer is told to stop first; a followed one ends interrupted, the rest is left as it is", async () => {
+  test("leave: the person was disabled, so every turn on the computer is told to stop, once, and nothing is changed here", async () => {
     const t = await following();
     await t.turn("asking", { threadId: "thread-2" }, "awaiting");
     await t.turn("waiting", { threadId: "thread-3" });
     await t.turn("over", { threadId: "thread-4" }, "done");
     await t.turn("elsewhere", { deviceId: "desktop" }, "running");
     t.mode.suspended = "yes";
-    await t.relay.leave(target);
+    // The check of every second, and an action on its way there, at the same time.
+    await Promise.all([t.relay.leave(target), t.relay.leave(target)]);
     // Written by the time it answers: the connection is closed right after.
     expect(cancels(t.down).map((frame) => frame.turnId)).toEqual([
       "turn-1",
       "asking",
     ]);
-    t.state.reachable = false;
     await t.settle();
-    expect(t.run).toMatchObject([{ type: "acp.turn.end", interrupted: true }]);
-    expect(t.statusOf("turn-1")).toBe("interrupted");
-    // Nobody here follows it: whoever settles what a disabled person left needs to find it open.
-    expect(t.statusOf("asking")).toBe("awaiting");
-    expect(t.statusOf("waiting")).toBe("queued");
-    expect(t.statusOf("elsewhere")).toBe("running");
-    // Its run closes its own card.
+    expect(t.run).toEqual([]);
     expect(t.closed).toEqual([]);
+    expect(t.turns.rows.map((row) => row.status)).toEqual([
+      "running",
+      "awaiting",
+      "queued",
+      "done",
+      "running",
+    ]);
   });
 
-  test("leave: asked twice (the check of every second, and an action on its way there), the computer is told once", async () => {
+  test("leave: one failed read is not the end of it, the computer is told all the same", async () => {
     const t = await following();
+    t.mode.suspended = "unknown";
+    const left = t.relay.leave(target);
+    await Bun.sleep(50);
+    expect(cancels(t.down)).toEqual([]);
     t.mode.suspended = "yes";
-    await Promise.all([t.relay.leave(target), t.relay.leave(target)]);
-    await t.settle();
-    expect(cancels(t.down)).toHaveLength(1);
-    expect(t.run).toHaveLength(1);
-  });
-
-  test("leave: a run told to stop already ends as stopped, not as interrupted", async () => {
-    const t = await following();
-    t.mode.suspended = "yes";
-    t.stop();
-    await t.relay.leave(target);
-    await t.settle();
-    expect(t.statusOf("turn-1")).toBe("cancelled");
+    await left;
     expect(cancels(t.down)).toHaveLength(1);
   });
 
@@ -1459,7 +1473,9 @@ describe("acp relay: turns nobody here follows", () => {
       const asked = Date.now();
       await t.relay.leave(target);
       expect(Date.now() - asked).toBeLessThan(3_000);
-      await t.settle();
+      // An answer that comes later: another connection may be there by then.
+      t.mode.suspended = "yes";
+      await Bun.sleep(300);
       expect(cancels(t.down)).toEqual([]);
       expect(t.run).toEqual([]);
       expect(t.statusOf("turn-1")).toBe("running");

@@ -43,6 +43,7 @@ import {
   deliverableFromEvents,
 } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
+import { makeWayFor } from "../src/threads/making-way";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { runErrorCode } from "../src/wire-codes";
 import { createMemoryAcpTurnStore } from "./support/acp-turns-memory";
@@ -761,6 +762,61 @@ describe("DeviceAcpAgent", () => {
     });
   });
 
+  describe("a later message takes the run's place (the runner aborts it to do so)", () => {
+    const madeWay = (agent: { abortRun: () => void }) =>
+      makeWayFor(() => agent.abortRun());
+
+    test("before the prompt went out: the turn goes back to its lane, ahead of the message", async () => {
+      const t = setup();
+      const agent = t.agent();
+      const run = watch(agent, input("长任务"));
+      await until(() => t.sent("acp.open").length === 1, "acp.open");
+      run.subscription.unsubscribe();
+      madeWay(agent);
+      await until(() => t.turns.rows[0]?.status === "queued", "it to go back");
+      const next = watch(t.agent(), input("下一件"));
+      await until(() => next.state.done, "the message to be queued");
+      expect(t.turns.rows.map(({ status }) => status)).toEqual([
+        "queued",
+        "queued",
+      ]);
+    });
+
+    test("one the relay started, before its prompt went out: put back too, and nothing is said", async () => {
+      const t = setup();
+      await t.turns.enqueue({
+        tenantId: t.target.tenantId,
+        agentId: "agent-1",
+        threadId: "thread-1",
+        deviceId: "laptop",
+        turnId: "turn-queued",
+        prompt: { content: [{ type: "text", text: "跑测试" }] },
+      });
+      const claimed = await t.turns.claim(t.target.tenantId, "turn-queued");
+      const agent = t.agent({ claimed: claimed ?? undefined });
+      const run = watch(agent, input("长任务"));
+      await until(() => t.sent("acp.open").length === 1, "acp.open");
+      madeWay(agent);
+      expect(run.state.done).toBe(true);
+      expect(texts(run.events)).toBe("");
+      // The relay puts it back (`resumeQueued`).
+      await expect(agent.started).rejects.toThrow("took the run's place");
+    });
+
+    test("one whose answer is waited for where it was started is stopped", async () => {
+      const t = setup();
+      const agent = t.agent();
+      const run = watch(agent, input("长任务"));
+      await until(() => t.sent("acp.open").length === 1, "acp.open");
+      await t.device({ type: "acp.session", sessionId: "s", loaded: true });
+      await until(() => t.sent("acp.prompt").length === 1, "acp.prompt");
+      madeWay(agent);
+      expect(t.sent("acp.cancel")).toHaveLength(1);
+      await until(() => t.turns.rows[0]?.status === "cancelled", "the cancel");
+      expect(run.state.done).toBe(true);
+    });
+  });
+
   test("a clone keeps its configuration", async () => {
     const t = setup({ reachable: false });
     const cloned = t.agent().clone();
@@ -1372,7 +1428,7 @@ test("a computer away for more than 30 minutes keeps its turn: it runs on, to be
   expect(texts(run.events)).toBe("断网期间做完了。");
 });
 
-test("stopping a turn while its computer is connected to another server leaves the row to the device", async () => {
+test("stopping a turn while its computer is connected to another server cancels the row: that server tells it", async () => {
   const t = setup();
   const agent = t.agent({ onlineElsewhere: async () => true });
   const run = watch(agent, input("长任务"));
@@ -1381,9 +1437,8 @@ test("stopping a turn while its computer is connected to another server leaves t
   await until(() => t.sent("acp.prompt").length === 1, "acp.prompt");
   t.state.reachable = false;
   agent.abortRun();
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await until(() => t.turns.rows[0]?.status === "cancelled", "the cancel");
   expect(run.state.done).toBe(true);
-  expect(t.turns.rows[0]?.status).toBe("sent");
 });
 
 test("stopping a turn while its computer is away cancels the row here", async () => {
