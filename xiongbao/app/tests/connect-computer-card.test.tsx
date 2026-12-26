@@ -44,6 +44,9 @@ import { settleReactWork } from "./settle-react-work";
 const originalFetch = globalThis.fetch;
 let originalOpen: typeof window.open;
 let devices: Partial<RegisteredDevice>[] = [];
+/** 套餐能连几台；没有就是不限。 */
+let seats: number | undefined;
+let requests: string[] = [];
 let opened: string[] = [];
 
 beforeAll(() => {
@@ -52,14 +55,30 @@ beforeAll(() => {
 });
 beforeEach(() => {
   devices = [];
+  seats = undefined;
+  requests = [];
   opened = [];
   window.open = ((url: string) => {
     opened.push(url);
     return null;
   }) as typeof window.open;
-  globalThis.fetch = Object.assign(async () => Response.json({ devices }), {
-    preconnect: originalFetch.preconnect,
-  });
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input instanceof Request ? input.url : input);
+      if (init?.method) requests.push(`${init.method} ${path}`);
+      if (path.endsWith("/api/quota"))
+        return Response.json({
+          plan: { id: "free", name: "Free" },
+          limits: seats === undefined ? null : { devices: seats },
+        });
+      if (init?.method === "DELETE") {
+        devices = devices.filter((device) => !path.endsWith(`/${device.id}`));
+        return Response.json({ ok: true });
+      }
+      return Response.json({ devices });
+    },
+    { preconnect: originalFetch.preconnect },
+  );
 });
 afterEach(() => {
   cleanup();
@@ -237,6 +256,42 @@ test("in a browser the way out of an old computer is to connect another one", as
   expect(link.getAttribute("href")).toBe("/settings/devices#my-devices");
   expect(view.getByRole("button", { name: "暂不" })).toBeTruthy();
   expect(view.container.textContent).toContain("一直有效");
+});
+
+test("with the plan's only seat taken by the old computer, the card says so and frees it on the person's press", async () => {
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: null };
+  seats = 1;
+  devices = [{ ...old, online: false }];
+  const view = draw(place());
+  // 直接连会被服务器拒绝，所以先不给这个按钮；旧的那台只在他点了以后才移除。
+  const remove = await view.findByRole("button", {
+    name: "移除「我的笔记本」",
+  });
+  expect(view.queryByRole("button", { name: "连接这台电脑" })).toBeNull();
+  expect(view.getByRole("button", { name: "暂不" })).toBeTruthy();
+  const text = view.container.textContent ?? "";
+  expect(text).toContain("你的套餐最多连接 1 台电脑，不在线的也算。");
+  expect(text).toContain("移除后，那台电脑要重新连接才能再用。");
+  expect(text).not.toContain("就连接这台。");
+  expect(requests).toEqual([]);
+
+  await view.user.click(remove);
+  await view.user.click(
+    await view.findByRole("button", { name: "连接这台电脑" }),
+  );
+  expect(requests).toEqual(["DELETE /api/devices/d1"]);
+  expect(opened).toEqual([DEVICE_CLIENT_CONNECT_PATH]);
+  expect(view.asked).toEqual([]);
+});
+
+test("a plan with room to spare asks nobody to remove anything", async () => {
+  seats = 3;
+  devices = [{ ...old, online: false }];
+  const view = draw(place());
+  await view.findByRole("link", { name: "去连接另一台" });
+  await settleReactWork();
+  expect(view.queryByRole("button", { name: /^移除/ })).toBeNull();
+  expect(view.container.textContent).not.toContain("套餐");
 });
 
 test("nothing chosen, the old computer switched on again carries on, as the card says", async () => {

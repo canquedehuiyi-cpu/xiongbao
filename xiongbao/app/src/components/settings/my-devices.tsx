@@ -19,6 +19,7 @@ import {
   devicesQueryOptions,
   type RegisteredDevice,
 } from "@/lib/devices/queries";
+import { useFullSeats } from "@/lib/devices/seats";
 import {
   askToConnectThisComputer,
   pairedHere,
@@ -74,6 +75,8 @@ export function MyDevices() {
   const own = pairedHere(here, list);
   /** 眼前这台还没连接：主要的一步是连它，不是抄配对码。列表读到以后才说，免得闪一下。 */
   const connectHere = here !== null && devices.data !== undefined && !own;
+  /** 套餐的台数连满了：再连一台会被拒绝，所以先说要移除一台，不给走不通的按钮。 */
+  const full = useFullSeats(list.length);
   const joined = pairing
     ? list.find(
         (device) =>
@@ -113,18 +116,22 @@ export function MyDevices() {
             <div className="min-w-0 flex-1 basis-60">
               <p className="font-medium">这台电脑还没有连接</p>
               <p className="mt-0.5 text-muted-foreground">
-                点「连接」后会弹出一个小窗口，写着连接以后员工能做什么，在那里确认就行，不用填配对码。
+                {full
+                  ? "先移除下面一台不再用的电脑，再连接这一台。"
+                  : "点「连接」后会弹出一个小窗口，写着连接以后员工能做什么，在那里确认就行，不用填配对码。"}
               </p>
             </div>
-            <Button
-              onClick={() => {
-                setAsked(true);
-                askToConnectThisComputer();
-              }}
-              size="sm"
-            >
-              连接这台电脑
-            </Button>
+            {full ? null : (
+              <Button
+                onClick={() => {
+                  setAsked(true);
+                  askToConnectThisComputer();
+                }}
+                size="sm"
+              >
+                连接这台电脑
+              </Button>
+            )}
           </div>
         ) : null}
         {list.map((device) => (
@@ -149,6 +156,11 @@ export function MyDevices() {
             onClose={() => setPairing(null)}
             pairing={pairing}
           />
+        ) : full ? (
+          <p className="text-muted-foreground text-sm">
+            你的套餐最多连接 {full}{" "}
+            台电脑，不在线的也算。要连接别的，先移除上面一台不再用的；移除后，那台电脑要重新连接才能再用。
+          </p>
         ) : (
           <div className="flex flex-wrap items-center gap-3">
             <Button

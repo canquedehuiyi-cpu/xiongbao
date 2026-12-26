@@ -6,6 +6,7 @@ import userEvent from "@testing-library/user-event";
 import { MyDevices } from "@/components/settings/my-devices";
 import { deploymentKeys } from "@/lib/deployment/queries";
 import { deviceKeys, type RegisteredDevice } from "@/lib/devices/queries";
+import { quotaKeys } from "@/lib/quota/queries";
 
 /**
  * Ticket 016 acceptance, at the screen where a person actually decides it: pairing a machine has to
@@ -475,6 +476,42 @@ test("inside the desktop client, the computer in front of the person is connecte
     expect(view.queryByRole("button", { name: "连接这台电脑" })).toBeNull();
   } finally {
     window.open = originalOpen;
+    delete window.xiongbaoDevice;
+  }
+});
+
+test("with the plan's seats full it says to remove one first, instead of buttons that would be refused", async () => {
+  const seats = (devices: number) => ({
+    plan: { id: "free", name: "Free" },
+    limits: { devices },
+  });
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: null };
+  try {
+    const { queryClient, view } = draw([laptop], "cloud");
+    // The read this screen makes of itself has answered (with nothing) before the plan is set.
+    await waitFor(() =>
+      expect(queryClient.getQueryData(quotaKeys.usage())).toBeDefined(),
+    );
+    act(() => {
+      queryClient.setQueryData(quotaKeys.usage(), seats(1));
+    });
+    await view.findByText(/你的套餐最多连接 1 台电脑，不在线的也算。/);
+    expect(
+      view.getByText("先移除下面一台不再用的电脑，再连接这一台。"),
+    ).toBeTruthy();
+    expect(view.queryByRole("button", { name: "连接这台电脑" })).toBeNull();
+    expect(view.queryByRole("button", { name: /^配对/ })).toBeNull();
+    expect(
+      view.getByRole("button", { name: "移除 Travel laptop" }),
+    ).toBeTruthy();
+    // 还有空位，或者移除了一台，就和平时一样。
+    act(() => {
+      queryClient.setQueryData(quotaKeys.usage(), seats(3));
+    });
+    await view.findByRole("button", { name: "连接这台电脑" });
+    expect(view.getByRole("button", { name: "配对另一台电脑" })).toBeTruthy();
+    expect(view.container.textContent).not.toContain("套餐");
+  } finally {
     delete window.xiongbaoDevice;
   }
 });

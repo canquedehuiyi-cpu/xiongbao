@@ -315,8 +315,15 @@ export function createRunnerRoutes(
         quota,
       );
     } catch (thrown) {
+      // This sentence is what the desktop client shows, so it is in Chinese and says what to do.
       if (thrown instanceof QuotaExceeded)
-        return context.json(thrown.body, 402);
+        return context.json(
+          {
+            ...thrown.body,
+            error: `你的套餐最多连接 ${thrown.limit} 台电脑，已经连了 ${thrown.used} 台，不在线的也算。请先在网页「设置 › 电脑与设备」里移除不再用的，再连接这一台。`,
+          },
+          402,
+        );
       throw thrown;
     }
     if (!claimed) {

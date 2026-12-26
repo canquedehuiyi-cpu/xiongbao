@@ -1,5 +1,5 @@
 import { IconDeviceLaptop } from "@tabler/icons-react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { productName } from "@/lib/brand";
@@ -8,10 +8,12 @@ import { useConversation } from "@/lib/copilot/conversation";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import { deviceAbilities } from "@/lib/devices/abilities";
 import { useConnectChoice } from "@/lib/devices/connect-choice";
+import { removeDeviceMutationOptions } from "@/lib/devices/mutations";
 import {
   devicesQueryOptions,
   type RegisteredDevice,
 } from "@/lib/devices/queries";
+import { useFullSeats } from "@/lib/devices/seats";
 import {
   askToConnectThisComputer,
   pairedHere,
@@ -33,6 +35,7 @@ const named = (devices: readonly RegisteredDevice[]) =>
  * 一连上，对话自己接着往下做（`useCarryOn`，和应用卡片同一套），不用再说一遍。
  *
  * 以前连过、现在都不在线的，一样能连别的：旧的那台可能已经不用了，只叫人回去开它，换了电脑的人就卡在这里。
+ * 套餐的台数连满了，旧的那台不在线也占着位置，就先在这里请他移除一台，写明移除以后会怎样；移除哪台由他点。
  *
  * 在设备端的窗口里，按钮请设备端问他要不要连接眼前这台电脑，不用抄配对码。在普通浏览器里没有「这台电脑」可连，
  * 就去「电脑与设备」，那里有另一台电脑上要怎么做。
@@ -88,6 +91,9 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   });
   const done = ready ?? (later || carried ? others[0] : undefined);
   const own = pairedHere(here, list);
+  /** 连满了，再连一台之前要先移除一台。 */
+  const full = useFullSeats(own ? 0 : list.length);
+  const remove = useMutation(removeDeviceMutationOptions(useQueryClient()));
   const { can } = deviceAbilities({ roots: [], apps: [] }, employeesRunOn);
 
   return (
@@ -129,9 +135,19 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
               {list.length > 1 ? "都" : ""}不在线。还在用的话，打开它上面的「
               {productName()} 设备端」就会自动连上
               {choice ? "" : "，员工会接着做"}。
-              {here
-                ? "换了电脑，就连接这台。"
-                : "换了电脑，就去连接现在用的这台。"}
+              {full
+                ? null
+                : here
+                  ? "换了电脑，就连接这台。"
+                  : "换了电脑，就去连接现在用的这台。"}
+            </p>
+          ) : null}
+          {full ? (
+            <p>
+              你的套餐最多连接 {full}{" "}
+              台电脑，不在线的也算。换了电脑，就先移除不再用的，再连接
+              {here ? "这台" : "现在用的这台"}
+              。移除后，那台电脑要重新连接才能再用。
             </p>
           ) : null}
           {own ? null : (
@@ -179,7 +195,19 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
           </div>
         ) : (
           <div className="flex flex-wrap gap-2">
-            {own ? null : here ? (
+            {own ? null : full ? (
+              list.map((device) => (
+                <Button
+                  disabled={remove.isPending}
+                  key={device.id}
+                  onClick={() => remove.mutate(device.id)}
+                  size="sm"
+                  variant="outline"
+                >
+                  移除「{device.name}」
+                </Button>
+              ))
+            ) : here ? (
               <Button
                 onClick={() => {
                   choose({ kind: "here" });
@@ -221,9 +249,9 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
           </div>
         )
       ) : null}
-      {devices.error ? (
+      {devices.error || remove.error ? (
         <p className="text-destructive" role="alert">
-          {devices.error.message}
+          {(devices.error ?? remove.error)?.message}
         </p>
       ) : null}
     </section>
