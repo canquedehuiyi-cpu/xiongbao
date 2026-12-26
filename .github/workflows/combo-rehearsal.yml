@@ -41,6 +41,9 @@ jobs:
             name: 停用前排着队的：作废、不补做、不重复扣费
           - script: newcomer
             name: 新手：受邀注册、直接聊、没同意不花钱、换电脑、同时点
+          - script: combo
+            alone: e9c0040a16190a48453f0283062e9398524336a3
+            name: "只有 #163：升级、退回、断开、复核、恢复"
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -51,6 +54,18 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
+      # 单独看一个 PR 合进主线会怎样：源码和手册换成它那个提交的，演练脚本仍用本分支的。
+      - name: 换成单独的那个提交
+        if: matrix.alone
+        env:
+          ALONE: ${{ matrix.alone }}
+        run: |
+          cp scripts/ci/combo-lib.ts scripts/ci/combo-rehearsal.ts "$RUNNER_TEMP/"
+          git fetch --quiet --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$ALONE"
+          git checkout --quiet --force --detach "$ALONE"
+          git clean -fdq .
+          cp "$RUNNER_TEMP/combo-lib.ts" "$RUNNER_TEMP/combo-rehearsal.ts" scripts/ci/
+          test "$(git rev-parse HEAD)" = "$ALONE"
       - run: bun install --frozen-lockfile
       - name: 上一个发布版的镜像
         env:
@@ -74,6 +89,6 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
-          name: ${{ matrix.script }}-rehearsal-evidence
+          name: ${{ matrix.script }}${{ matrix.alone && '-163' || '' }}-rehearsal-evidence
           path: ${{ runner.temp }}/combo/
           if-no-files-found: error
