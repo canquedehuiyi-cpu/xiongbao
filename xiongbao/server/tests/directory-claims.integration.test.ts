@@ -1370,7 +1370,11 @@ describe("who may answer", () => {
           displayName: "made up",
           active: true,
         });
-        expect(written.execute()).rejects.toThrow();
+        const refusal = await written.execute().then(
+          () => "written",
+          (error: Error) => String(error.cause),
+        );
+        expect(refusal).toContain("row-level security");
       });
     expect((await claimOf(who)).directory.displayName).toBe(who.email);
   });
@@ -1497,7 +1501,7 @@ describe("another directory connection", () => {
       details: {},
     };
     expect(await other.ask(theirs, undefined)).toBe("unknown");
-    expect(await other.settled(who.id)).toEqual({
+    expect(await other.settled(who.id)).toStrictEqual({
       notTheirs: [],
       theirs: undefined,
     });
