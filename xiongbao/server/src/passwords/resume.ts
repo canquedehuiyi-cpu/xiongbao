@@ -256,7 +256,7 @@ export function createWaitResumer(deps: {
         messageId: `${messageId}:${cut ? "cut" : "failed"}`,
       });
     const crewRunId = crewRunOf(snapshot.initiator);
-    if ((cut ?? gaveUp) && crewRunId)
+    if (crewRunId && (cut ?? gaveUp))
       await noteOnParkedStep(deps.database, {
         tenantId: answer.ownerUserId,
         runId: crewRunId,

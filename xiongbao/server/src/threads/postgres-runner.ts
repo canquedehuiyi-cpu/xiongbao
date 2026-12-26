@@ -1804,6 +1804,18 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               console.error("access check of an ended turn failed", error);
               return false;
             }));
+          // Before the card: whoever hears that it closed finds the step saying so. The card closes either way.
+          if (crewRunId && note && !failed && !voided)
+            await runAsTenant(tenant, () =>
+              noteOnParkedStep(this.database, {
+                tenantId: tenant,
+                runId: crewRunId,
+                runRef: cardRef,
+                reason: note,
+              }),
+            ).catch((error) =>
+              console.error("crew step note not written", loggable(error)),
+            );
           // biome-ignore lint/style/noNonNullAssertion: a board is set before any run is accepted here
           await this.board!.finished({
             tenantId: tenant,
@@ -1828,15 +1840,6 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             // A question this run left open parks the card it worked for.
             ...(cardRef !== runId ? { runId } : {}),
           });
-          if (crewRunId && note && !failed && !voided)
-            await runAsTenant(tenant, () =>
-              noteOnParkedStep(this.database, {
-                tenantId: tenant,
-                runId: crewRunId,
-                runRef: cardRef,
-                reason: note,
-              }),
-            );
           /*
            * The card this turn opened is nobody's followed card -- unless `accept_task` took it on
            * during the turn, and then it is among the turn's rounds, written there. A plain turn's
