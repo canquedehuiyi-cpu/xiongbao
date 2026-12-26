@@ -1739,7 +1739,7 @@ export function createGroupConversations(deps: {
     });
     if (verdict.status === "allowed") return { status: "allowed" };
     if (verdict.status === "denied")
-      return { status: "denied", message: verdict.message };
+      return { status: "denied", message: forEveryone(verdict.message) };
     return {
       status: "pending",
       details: {

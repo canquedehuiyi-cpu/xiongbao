@@ -18,6 +18,7 @@ import {
 } from "@ag-ui/client";
 import { inArray, sql } from "drizzle-orm";
 import { EMPTY } from "rxjs";
+import { TURN_ARTIFACTS_EVENT } from "../../shared/turn-artifacts";
 import {
   configureBotLifecycle,
   guardBotTurn,
@@ -27,11 +28,11 @@ import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import { takeBackUndone } from "../src/approvals/reopen";
 import { createApprovalStore } from "../src/approvals/store";
+import { createChannelDispatch } from "../src/channels/dispatch";
 import {
   createGroupConversations,
   createGroupStore,
 } from "../src/channels/group";
-import { createChannelDispatch } from "../src/channels/dispatch";
 import { createChannelStore } from "../src/channels/routes";
 import { createThreadIdentity } from "../src/channels/thread-identity";
 import { createDatabase } from "../src/db/client";
@@ -40,15 +41,16 @@ import { createOpenTagTransport } from "../src/delivery/opentag";
 import { createDeliveryRouter } from "../src/delivery/router";
 import { createDeliveryWebhookRoutes } from "../src/delivery/routes";
 import { createDeliveryStore } from "../src/delivery/store";
-import { createPeopleStore } from "../src/people/store";
-import { createTurnRunner } from "../src/routines/run-turn";
 import { createWaitResumer } from "../src/passwords/resume";
+import { createPeopleStore } from "../src/people/store";
 import { createPrivateShareCheck } from "../src/proactive/private-share";
+import { createTurnRunner } from "../src/routines/run-turn";
 import { createRoutineRunner } from "../src/routines/runner";
 import { createRoutineStore } from "../src/routines/store";
 import { createTaskProjector } from "../src/tasks/projector";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { VOIDED_WORDS } from "../src/tenant/voided";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { createWorkQueue } from "../src/work/queue";
 import type { AccountClient } from "../src/xiongbao-account/client";
@@ -59,7 +61,6 @@ import {
   createSignInOfWork,
   pauseAccountWork,
 } from "../src/xiongbao-account/sign-in";
-import { TURN_ARTIFACTS_EVENT } from "../../shared/turn-artifacts";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
@@ -604,6 +605,37 @@ test.each(STOPS)(
   },
   30_000,
 );
+
+test("恢复以后说「停用前的活作废了」：同事在会话列表里看不出是谁停用过，本人和员工的单聊里照原话说", async () => {
+  const { wang, ada, channel, liSees } = await group(
+    "管理员停用",
+    async () => ({
+      replyText: "",
+    }),
+  );
+  const own = await runAsTenant(wang.id, () =>
+    channelStore.create(wang.actor, [ada]),
+  );
+  for (const [n, text] of VOIDED_WORDS.entries()) {
+    for (const { id } of [channel, own])
+      await runAsTenant(wang.id, () =>
+        channelStore.recordActivity(wang.actor, id, {
+          text,
+          agentId: ada,
+          at: new Date(Date.now() + 1000 * (n + 1)),
+        }),
+      );
+    const { preview } = await liSees();
+    expect(preview).toEqual([expect.stringContaining("不会自己接着做")]);
+    expect(JSON.stringify(preview)).not.toMatch(TELLS);
+    const mine = await runAsTenant(wang.id, () =>
+      channelStore.list(wang.actor),
+    );
+    expect(
+      mine.channels.find(({ id }) => id === own.id)?.lastMessage,
+    ).toStartWith("账号停用过");
+  }
+}, 30_000);
 
 test.each(["正说到一半", "还排着队"])(
   "一对一派活，%s就断开了熊宝：本人在自己的卡片、对话或会话列表里看得到为什么停",

@@ -7,6 +7,16 @@ export const VOIDED_REASON =
   "账号停用过，停用前还没做完的活已经作废，不会自己接着做。还需要的话，请重新交代。";
 
 /**
+ * The same words where everybody reads them (a group, the preview in a colleague's list): what stopped and
+ * what to do stay, whose account it was does not.
+ */
+export const withoutWhoseAccount = (said: string): string =>
+  said.replaceAll(
+    "账号停用过，停用前还没做完的活已经作废，不会自己接着做。",
+    "这件活停在这里，不会自己接着做。",
+  );
+
+/**
  * The same, of work that had stopped for the person's decision, by what became of the action they decided
  * on (`actionBecame`, server/src/approvals/action-became.ts). Told only to ask for the work again, they
  * would have it done twice.

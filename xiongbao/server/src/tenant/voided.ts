@@ -4,6 +4,7 @@ export {
   VOIDED_ACTION_REASONS,
   VOIDED_REASON,
   VOIDED_WORDS,
+  withoutWhoseAccount,
 } from "@xiongbao/shared/voided-work";
 
 /** `VOIDED_REASON` in a group, where everybody reads it and nobody else's account is their business. */

@@ -45,6 +45,7 @@ import {
   withSignInFrame,
   withWorkSignIn as withSignInOf,
 } from "../tenant/sign-in-frame";
+import { withoutWhoseAccount } from "../tenant/voided";
 import type { WorkQueue } from "../work/queue";
 import { accountEmail, isAccountEmail } from "./identity";
 import { recordUnfired } from "./unfired";
@@ -507,7 +508,7 @@ export const STARTED_TURN_CUT_REASONS = {
  * 接下来怎么办照留；完整的原因在本人的卡片和他自己的对话里。
  */
 export const forEveryone = (reason: string): string =>
-  reason.replace(/熊宝账号[就已]?停用或注销了?，/g, "");
+  withoutWhoseAccount(reason).replace(/熊宝账号[就已]?停用或注销了?，/g, "");
 
 /** 一轮是断开时停下的，没有答完。 */
 export class AccountCutError extends Error {

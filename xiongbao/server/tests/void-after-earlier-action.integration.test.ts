@@ -422,8 +422,9 @@ test("长期目标：动作做了，接着做的一轮正排着队，断开后�
   await who.stop();
   await who.back();
   const { runs, cards } = await who.left();
-  expect([done, ACTION_CUT_REASONS.done]).toContain(runs[0]?.why ?? "");
-  expect(cards[0]).toMatchObject({ status: "failed", why: done });
+  // Ended by the cut itself, which says it on the run and closes the card without a word of its own.
+  expect(runs[0]).toEqual({ status: "skipped", why: ACTION_CUT_REASONS.done });
+  expect(cards[0]).toMatchObject({ status: "failed", why: null });
 }, 30_000);
 
 test.each(["对话", "例行任务"])(
