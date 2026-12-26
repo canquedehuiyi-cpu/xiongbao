@@ -222,7 +222,7 @@ export type DirectoryClaim = {
    * that very entry that it wants to give the id.
    */
   held: { externalId: string | null; active: boolean } | null;
-  /** Whether it is that entry of somebody it stopped that the directory wants to give them. */
+  /** Whether it is the entry it has for this account that the directory wants to give them. */
   inherits: boolean;
   decision: {
     answer: DirectoryDecision;
@@ -582,11 +582,14 @@ export function createDirectoryClaims(
           string[]
         >`array(select distinct ${accounts.providerId} from ${accounts} where ${accounts.userId} = ${users.id} order by 1)`,
         revokedBy: revokedAccess.revokedBy,
-        stoppedAs: directoryStops.externalId,
+        former: {
+          externalId: directoryStops.externalId,
+          stoppedAt: directoryStops.stoppedAt,
+        },
         // Without those their entry was only given once they were out.
         formerIds: sql<
           string[]
-        >`array(select ${scimIdentityTombstones.externalId} from ${scimIdentityTombstones} where ${scimIdentityTombstones.connectionId} = ${connectionId} and ${scimIdentityTombstones.userId} = ${users.id} and (${directoryStops.id} is null or ${scimIdentityTombstones.externalId} = ${directoryStops.externalId} or ${scimIdentityTombstones.deletedAt} < ${directoryStops.stoppedAt}) order by ${scimIdentityTombstones.deletedAt} desc)`,
+        >`array(select ${scimIdentityTombstones.externalId} from ${scimIdentityTombstones} where ${scimIdentityTombstones.connectionId} = ${connectionId} and ${scimIdentityTombstones.userId} = ${users.id} and (${directoryStops.stoppedAt} is null or ${scimIdentityTombstones.externalId} = ${directoryStops.externalId} or ${scimIdentityTombstones.deletedAt} < ${directoryStops.stoppedAt}) order by ${scimIdentityTombstones.deletedAt} desc)`,
         held: {
           id: scimUsers.id,
           externalId: scimUsers.externalId,
@@ -627,7 +630,7 @@ export function createDirectoryClaims(
                 ),
               ]),
           // Once the directory has the id, or has deleted it since it asked, the question is answered.
-          // Not while the entry it gave the id is still stopped as somebody else.
+          // Not while the entry it gave the id is still somebody else's.
           or(
             notExists(
               database
@@ -693,10 +696,11 @@ export function createDirectoryClaims(
       const bound = accountsBound.get(row.userId);
       const theirEntry = entry !== null && entry.id === row.entryId;
       const held = theirEntry ? null : entry;
-      const stoppedAs =
-        rest.stoppedAs ?? (theirEntry ? entry.externalId : null);
+      const before = rest.former
+        ? rest.former.externalId
+        : theirEntry && entry.externalId;
       const formerIds = [
-        ...new Set([...(stoppedAs ? [stoppedAs] : []), ...rest.formerIds]),
+        ...new Set([...(before ? [before] : []), ...rest.formerIds]),
       ];
       const own = signIns.filter(({ userId }) => userId === row.userId);
       const theirs = own.filter((one) => isTheirs(one, row.externalId));
@@ -733,7 +737,8 @@ export function createDirectoryClaims(
             ? { name: bound.name, since: bound.since.toISOString() }
             : null,
           formerIds,
-          stoppedUnnamed: rest.stoppedAs === "",
+          stoppedUnnamed:
+            rest.former?.externalId === "" && rest.former.stoppedAt !== null,
         },
         held: held && { externalId: held.externalId, active: held.active },
         inherits: theirEntry,
