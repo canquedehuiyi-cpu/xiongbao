@@ -29,7 +29,12 @@ import {
   verifications,
 } from "../db/schema";
 import type { LegalConsent } from "../legal/consent";
-import { CLOSED_ACCOUNT_MESSAGE, closedBySelf } from "../people/self-closure";
+import {
+  ACCESS_REMOVED_CODE,
+  CLOSED_ACCOUNT_CODE,
+  CLOSED_ACCOUNT_MESSAGE,
+  closedBySelf,
+} from "../people/self-closure";
 import { provisionTenant } from "../tenant/provisioning";
 import {
   carryDesktopSignIn,
@@ -49,7 +54,11 @@ import {
   accountSignInPlugin,
 } from "../xiongbao-account/session";
 import { markSession } from "../xiongbao-account/sign-in";
-import { DOMAIN_REFUSAL_MESSAGE, emailDomainAllowed } from "./email-domain";
+import {
+  DOMAIN_REFUSAL_CODE,
+  DOMAIN_REFUSAL_MESSAGE,
+  emailDomainAllowed,
+} from "./email-domain";
 import { encryptSsoConfig } from "./encrypt-sso-config";
 import { createInvitationStore, type InvitationGrant } from "./invitations";
 import {
@@ -59,6 +68,7 @@ import {
   setRole,
 } from "./roles";
 import { recordProvisioned, scimOptions } from "./scim";
+import { signInPage } from "./sign-in-page";
 import { SIGN_UP_CLOSED_CODE, SIGN_UP_CLOSED_MESSAGE } from "./sign-up-closed";
 import { createSignUpGate, type SignUpArrival } from "./sign-up-gate";
 
@@ -612,6 +622,7 @@ export function createAuth(
       },
     },
     baseURL: authConfig.baseUrl,
+    onAPIError: { errorURL: signInPage(config, authConfig.baseUrl) },
     secret: authConfig.secret,
     trustedOrigins: [
       ...authConfig.trustedOrigins,
@@ -790,6 +801,7 @@ export function createAuth(
                 },
               });
               throw new APIError("FORBIDDEN", {
+                code: DOMAIN_REFUSAL_CODE,
                 message: DOMAIN_REFUSAL_MESSAGE,
               });
             }
@@ -813,6 +825,7 @@ export function createAuth(
                 },
               });
               throw new APIError("FORBIDDEN", {
+                code: ACCESS_REMOVED_CODE,
                 message: `Your access to ${englishName()} has been removed.`,
               });
             }
@@ -915,6 +928,7 @@ export function createAuth(
                 session.userId,
               );
               throw new APIError("FORBIDDEN", {
+                code: DOMAIN_REFUSAL_CODE,
                 message: DOMAIN_REFUSAL_MESSAGE,
               });
             }
@@ -937,7 +951,9 @@ export function createAuth(
                 },
                 session.userId,
               );
+              // With a code, a provider's sign-in ends on the page that says it in words.
               throw new APIError("FORBIDDEN", {
+                code: closed ? CLOSED_ACCOUNT_CODE : ACCESS_REMOVED_CODE,
                 message: closed
                   ? CLOSED_ACCOUNT_MESSAGE
                   : `Your access to ${englishName()} has been removed.`,

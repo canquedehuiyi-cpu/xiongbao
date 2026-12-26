@@ -184,7 +184,7 @@ const longAgo = (due: { routineId: string; runId: string }, ago: string) =>
   asAlice(async () => {
     await database
       .update(routines)
-      .set({ enabledAt: sql`now() - interval '1 day'` })
+      .set({ enabledAt: sql`now() - ${ago}::interval - interval '1 day'` })
       .where(eq(routines.id, due.routineId));
     await database
       .update(routineRuns)
@@ -258,9 +258,13 @@ beforeAll(async () => {
   ).id;
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   place = { told: [], said: [], doneAfterMs: 10, deaf: false };
   revoked = false;
+  // 一个人同时开着的例行任务有上限，前面几条测试的不留着占数。
+  await asAlice(() =>
+    database.delete(routines).where(eq(routines.ownerUserId, alice.id)),
+  );
 });
 
 afterAll(async () => {
@@ -490,52 +494,138 @@ test("等着的时候停用、删除、取消或收回权限：都不再做，�
   ]);
 });
 
-test("等着的时候换了新版协议：本人同意以前，例行任务跳过、不扣次数，派的活留着，同意以后做一次", async () => {
-  place.doneAfterMs = null;
-  const here = server("terms");
-  const channel = await newConversation();
-  const { runId: long } = await dueRoutine(channel, "换版本时在做的");
-  const fired = fire(here, long);
-  await started("换版本时在做的");
-  const due = await dueRoutine(channel, "没同意时在等的");
-  const handed = await handOver(here, channel, "没同意时派着的");
-  await fire(here, due.runId);
-  await goRoundOfDispatch(here);
-
+/** 换了新版协议，本人还没同意：新开的几台服务器都按它来。 */
+async function withNewTerms(
+  body: (agree: () => Promise<unknown>) => Promise<void>,
+) {
   const consent = createLegalConsent(database, {
-    version: `turns-${suite}`,
+    version: `turns-${randomUUID()}`,
     contentDigest: "test",
   });
   configureBotLifecycle({ database });
   configureConsentGate(consent);
   try {
-    place.doneAfterMs = 10;
-    toldOf("换版本时在做的")[0]?.finish();
-    await fired;
-    await goRound(here);
-    await goRound(here);
-    expect(await runRowOf(due.runId)).toMatchObject({
-      status: "skipped",
-      error: CONSENT_DUE_MESSAGE,
-    });
-    expect(await cardsOf(due.runId)).toEqual([]);
-    expect((await itemsOf(handed.runId))[0]).toMatchObject({
-      attempts: 0,
-      finishedAt: null,
-    });
-    expect(story()).toHaveLength(1);
-
-    await consent.accept(alice.id);
-    await settle(here, [handed.runId]);
-    expect(place.told.map(({ text }) => text)).toEqual([
-      "换版本时在做的",
-      "没同意时派着的",
-    ]);
-    expect(await cardOf(handed.runId)).toBe("awaiting_review");
+    await body(() => consent.accept(alice.id));
   } finally {
     configureConsentGate(undefined);
     resetBotLifecycleForTests();
   }
+}
+
+test("等着的时候换了新版协议：到点的、事件触发的、本人点的和派的都留着，几天以后同意了各做一次；没同意时才到点的跳过", async () => {
+  place.doneAfterMs = null;
+  const before = server("terms");
+  const channel = await newConversation();
+  const { runId: long } = await dueRoutine(channel, "换版本时在做的");
+  const fired = fire(before, long);
+  await started("换版本时在做的");
+  const due = await dueRoutine(channel, "到点的");
+  const event = await dueRoutine(channel, "事件触发的");
+  const asked = await dueRoutine(channel, "本人点的");
+  await asAlice(async () => {
+    for (const [{ runId }, source] of [
+      [event, "trigger"],
+      [asked, "run_now"],
+    ] as const)
+      await database
+        .update(routineRuns)
+        .set({ source })
+        .where(eq(routineRuns.id, runId));
+  });
+  const queued = [due, event, asked];
+  for (const { runId } of queued) await fire(before, runId);
+  const handed = await handOver(before, channel, "派着的");
+  await goRoundOfDispatch(before);
+  const held = [...queued, handed].map(({ runId }) => runId);
+
+  // 重启换上新版：两台新的一起转。
+  const servers = [server("terms-1"), server("terms-2")];
+  await withNewTerms(async (agree) => {
+    place.doneAfterMs = 10;
+    toldOf("换版本时在做的")[0]?.finish();
+    await fired;
+    for (let round = 0; round < 3; round += 1)
+      await Promise.all(servers.map(goRound));
+    for (const each of queued) await longAgo(each, "3 days");
+    await routineStore.reapAbandonedRuns(50 * 60_000, "收走");
+    for (const runId of held)
+      expect((await itemsOf(runId))[0]).toMatchObject({
+        attempts: 0,
+        finishedAt: null,
+      });
+    for (const { runId } of queued) {
+      expect((await runRowOf(runId))?.status).toBeNull();
+      expect(await cardsOf(runId)).toEqual([]);
+    }
+    const late = await dueRoutine(channel, "没同意时才到点的");
+    await fire(servers[0] as Server, late.runId);
+    expect(await runRowOf(late.runId)).toMatchObject({
+      status: "skipped",
+      error: CONSENT_DUE_MESSAGE,
+    });
+    expect(story()).toHaveLength(1);
+
+    await agree();
+    await until("都做完", async () => {
+      await Promise.all(servers.map(goRound));
+      return (
+        place.told.length > held.length && place.told.every((t) => t.endedAt)
+      );
+    });
+    for (const here of servers) await settle(here, held);
+    expect(story().toSorted()).toEqual(
+      ["换版本时在做的", "到点的", "事件触发的", "本人点的", "派着的"]
+        .map((text) => [text, "done", 0])
+        .toSorted(),
+    );
+    for (const runId of held)
+      expect(await cardOf(runId)).toBe("awaiting_review");
+    expect(await cardsOf(late.runId)).toEqual([]);
+  });
+});
+
+test("开了卡又退回去等的，换了新版协议：卡不算失败，同意以后接着做一次", async () => {
+  place.doneAfterMs = null;
+  const before = server("carded");
+  const channel = await newConversation();
+  const { runId } = await dueRoutine(channel, "开了卡又在等的");
+  // 本人正好在它占到对话、开了卡、要开工的那一刻说话。
+  const hold = before.runner.hold.bind(before.runner);
+  let said: Promise<unknown> | undefined;
+  before.runner.hold = (async (turn: Parameters<typeof hold>[0]) => {
+    const got = await hold(turn);
+    said ??= asAlice(() =>
+      before.runTurn({
+        ownerUserId: alice.id,
+        routineId: "chat",
+        agentId: botId,
+        threadId: channel.threadId,
+        instruction: work("本人说的话"),
+      } as never),
+    );
+    await started("本人说的话");
+    return got;
+  }) as typeof before.runner.hold;
+  await fire(before, runId);
+  expect((await itemsOf(runId))[0]?.payload).toMatchObject({ carded: true });
+  const waiting = await cardOf(runId);
+
+  await withNewTerms(async (agree) => {
+    place.doneAfterMs = 10;
+    toldOf("本人说的话")[0]?.finish();
+    await said;
+    const after = server("carded-after");
+    await goRound(after);
+    await goRound(after);
+    expect(await cardOf(runId)).toBe(waiting);
+    expect((await runRowOf(runId))?.status).toBeNull();
+
+    await agree();
+    await settle(after, [runId]);
+    expect(toldOf("开了卡又在等的")).toHaveLength(1);
+    expect(await cardOf(runId)).toBe("awaiting_review");
+    expect((await runRowOf(runId))?.status).toBe("succeeded");
+  });
 });
 
 test("前一件一直不结束：等够两个小时就不等了，说清楚没开始，也不拖住再后面的", async () => {

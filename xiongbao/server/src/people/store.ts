@@ -5,6 +5,7 @@ import {
   setRole,
   type XiongBaoRole,
 } from "../auth/roles";
+import { withdrawInvitationsOf } from "../auth/withdraw-invitations";
 import type { Database } from "../db/client";
 import {
   accounts,
@@ -362,9 +363,14 @@ export function createPeopleStore(
         .limit(1);
       if (!user) return;
 
-      await database
-        .delete(revokedAccess)
-        .where(eq(revokedAccess.email, normalize(user.email)));
+      await database.transaction(async (tx) => {
+        const lifted = await tx
+          .delete(revokedAccess)
+          .where(eq(revokedAccess.email, normalize(user.email)))
+          .returning({ email: revokedAccess.email });
+        // One they were sending as they were removed.
+        if (lifted.length > 0) await withdrawInvitationsOf(tx, userId);
+      });
     },
 
     async isRevoked(email) {

@@ -2,11 +2,12 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { createAuditStore } from "../src/audit";
 import { createAuth } from "../src/auth";
 import { createInvitationStore, SHELL_INVITER } from "../src/auth/invitations";
 import { setRole } from "../src/auth/roles";
+import { reconcileDirectoryState } from "../src/auth/scim";
 import type { DeploymentConfig, SignUpMode } from "../src/config";
 import { createDatabase } from "../src/db/client";
 import {
@@ -33,6 +34,7 @@ import { createPeopleStore } from "../src/people/store";
 import { createPhoneMcpRoutes } from "../src/phone-tasks/mcp-routes";
 import { createPhoneTaskRunner } from "../src/phone-tasks/runner";
 import { createPhoneTaskStore } from "../src/phone-tasks/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
@@ -159,8 +161,8 @@ const invited = site("invite");
 const open = site("open");
 
 const invitationStore = createInvitationStore(database);
-const invite = async (accountId: string, invitedBy = SHELL_INVITER) => {
-  const made = await asPlatform(() =>
+const tryInvite = (accountId: string, invitedBy: string) =>
+  asPlatform(() =>
     invitationStore.create({
       email: accountEmail(accountId),
       name: "小王",
@@ -168,6 +170,20 @@ const invite = async (accountId: string, invitedBy = SHELL_INVITER) => {
       invitedBy,
     }),
   );
+/** 发邀请的人离开的那一刻正在写的一张：问的时候他还在，写下去时撤回已经做完了。 */
+const writtenAsTheyLeft = (accountId: string, invitedBy: string) =>
+  asPlatform(() =>
+    database.insert(signupInvitations).values({
+      email: accountEmail(accountId),
+      inviteeName: "小王",
+      role: "user",
+      tokenHash: randomUUID(),
+      invitedBy,
+      expiresAt: new Date(Date.now() + 60 * 60_000),
+    }),
+  );
+const invite = async (accountId: string, invitedBy = SHELL_INVITER) => {
+  const made = await tryInvite(accountId, invitedBy);
   if (!made.ok) throw new Error(`not invited: ${made.reason}`);
   return made.invitation;
 };
@@ -333,7 +349,14 @@ afterAll(async () => {
         .delete(revokedAccess)
         .where(eq(revokedAccess.email, email));
     }
-    await database.delete(users).where(eq(users.id, `boss-${suite}`));
+    for (const id of ["boss", "caught", "demoted"].map(
+      (name) => `${name}-${suite}`,
+    )) {
+      await database.delete(users).where(eq(users.id, id));
+      await database
+        .delete(revokedAccess)
+        .where(eq(revokedAccess.email, `${id}@acme.test`));
+    }
   });
   await releaseRoleWriter?.();
   await database.$client.end({ timeout: 5 });
@@ -450,6 +473,107 @@ test("发邀请的管理员被移除或不再是管理员，他发出的邀请�
   expect((await invited.enter(id)).at).toBe("/");
 });
 
+test("管理员正在发邀请时被停用：恢复以后，那一张也不能用；停着的时候发不出新的", async () => {
+  const boss = `caught-${suite}`;
+  await asPlatform(async () => {
+    await database
+      .insert(users)
+      .values({ id: boss, name: "Boss", email: `${boss}@acme.test` });
+    await setRole(database, boss, "admin");
+  });
+  const directory = (active: boolean) =>
+    reconcileDirectoryState(
+      { database, initialAdminEmails: [] },
+      { userId: boss, active },
+    );
+  const stops = [
+    {
+      stop: () => people.revoke(boss, "another-admin"),
+      back: () => people.restore(boss),
+    },
+    {
+      stop: () => suspendTenant(database, boss, { id: "an-operator" }),
+      back: () => restoreTenant(database, boss),
+    },
+    { stop: () => directory(false), back: () => directory(true) },
+  ];
+  for (const { stop, back } of stops) {
+    await asPlatform(async () => void (await stop()));
+    const id = newAccount();
+    expect(await tryInvite(id, boss)).toEqual({
+      ok: false,
+      reason: "sender_out",
+    });
+    await writtenAsTheyLeft(id, boss);
+    expect((await invited.enter(id)).at).toBe("/sign?account=uninvited");
+    await asPlatform(async () => void (await back()));
+    expect(await asPlatform(() => people.isRevoked(`${boss}@acme.test`))).toBe(
+      false,
+    );
+    expect((await invited.enter(id)).at).toBe("/sign?account=uninvited");
+    expect(await personOf(id)).toBeUndefined();
+    // 回来以后发的照常能用，再点一次恢复也不动它。
+    await invite(id, boss);
+    await asPlatform(async () => void (await back()));
+    expect((await invited.enter(id)).at).toBe("/");
+  }
+  await asPlatform(() => setRole(database, boss, "user"));
+  expect(await tryInvite(newAccount(), boss)).toEqual({
+    ok: false,
+    reason: "sender_out",
+  });
+});
+
+test("管理员正在发邀请时被改成普通成员：那一张随改动撤回，再当上管理员也不回来", async () => {
+  const boss = `demoted-${suite}`;
+  await asPlatform(async () => {
+    await database
+      .insert(users)
+      .values({ id: boss, name: "Boss", email: `${boss}@acme.test` });
+    await setRole(database, boss, "admin");
+  });
+  const id = newAccount();
+  const earlier = await invite(id);
+  // 问过发的人还在、要写下去的时候，等着一份占着这个地址的旧邀请。
+  const free = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const holding = asPlatform(() =>
+    database.transaction(async (tx) => {
+      await tx
+        .select({ id: signupInvitations.id })
+        .from(signupInvitations)
+        .where(eq(signupInvitations.id, earlier.id))
+        .for("update");
+      held.resolve();
+      await free.promise;
+    }),
+  );
+  await held.promise;
+  // 两条连接都占着了，来问的用自己的一条。
+  const beside = createDatabase(testDatabaseUrl(), { max: 1 });
+  const writing = tryInvite(id, boss);
+  // 等到它问过了、占着这个人的角色：这时改角色的只能排在它后面。
+  const askedAlready = () =>
+    asPlatform(async () => {
+      const [row] = await beside.execute<{ free: boolean }>(
+        sql`select pg_try_advisory_xact_lock(hashtextextended(${`xiongbao.role-authority:${boss}`}, 0)) as "free"`,
+      );
+      return row?.free === false;
+    });
+  for (let tries = 0; tries < 100 && !(await askedAlready()); tries += 1)
+    await Bun.sleep(20);
+  const demoted = asPlatform(() => setRole(database, boss, "user"));
+  await Bun.sleep(150);
+  free.resolve();
+  await holding;
+  expect(await writing).toMatchObject({ ok: true });
+  await demoted;
+  await beside.$client.end({ timeout: 5 });
+  await asPlatform(() => setRole(database, boss, "admin"));
+  expect((await invited.enter(id)).at).toBe("/sign?account=uninvited");
+  expect(await personOf(id)).toBeUndefined();
+});
+
 test("只留熊宝账号登录时，管理员的熊宝账号停用、整个人停着：他发出的邀请当场不能用，名单上也没有，恢复了也不回来", async () => {
   const boss = `locked-${suite}`;
   const viewer = `viewer-${suite}`;
@@ -492,9 +616,13 @@ test("只留熊宝账号登录时，管理员的熊宝账号停用、整个人�
     configureSignIn({ database, accountOnly: false, initialAdminEmails: [] });
     expect(await listed()).toBe(false);
     configureSignIn({ database, accountOnly: true, initialAdminEmails: [] });
-    // 断开那一刻正在写的，停着的时候一样不能用，他恢复了也不能用。
+    // 停着的时候发不出新的。断开那一刻正在写的，停着的时候一样不能用，他恢复了也不能用。
     const late = newAccount();
-    await invite(late, boss);
+    expect(await tryInvite(late, boss)).toEqual({
+      ok: false,
+      reason: "sender_out",
+    });
+    await writtenAsTheyLeft(late, boss);
     expect((await invited.enter(late)).at).toBe("/sign?account=uninvited");
 
     link.disabled = false;

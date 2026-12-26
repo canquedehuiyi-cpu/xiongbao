@@ -16,7 +16,7 @@ import {
   createAuditStore,
   recordAuditEvent,
 } from "../audit";
-import { withdrawInvitationsOf } from "../auth/invitations";
+import { withdrawInvitationsOf } from "../auth/withdraw-invitations";
 import type { Database } from "../db/client";
 import { againIfDeadlocked } from "../db/deadlock";
 import {

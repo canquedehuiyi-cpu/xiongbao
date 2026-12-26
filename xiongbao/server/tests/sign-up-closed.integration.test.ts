@@ -9,6 +9,7 @@ import {
   invitationLink,
   SHELL_INVITER,
 } from "../src/auth/invitations";
+import { signInPage } from "../src/auth/sign-in-page";
 import { SIGN_UP_CLOSED_MESSAGE } from "../src/auth/sign-up-closed";
 import { createSignUpGate } from "../src/auth/sign-up-gate";
 import type { DeploymentConfig, SignUpMode } from "../src/config";
@@ -22,6 +23,7 @@ import {
   revokedAccess,
   sessions,
   signupInvitations,
+  ssoProviders,
   subscriptions,
   userRoles,
   users,
@@ -64,6 +66,10 @@ const realFetch = globalThis.fetch;
 let releaseRoleWriter: (() => Promise<void>) | undefined;
 let githubPerson = { id: 0, email: "", verified: false };
 let microsoftPerson = { id: "", email: "" };
+/** A company that registered its own sign-in, by the domain of its addresses. */
+const COMPANY = `co-${suite}`;
+const IDP = `https://idp-${suite}.example.com`;
+let companyPerson = { id: "", email: "" };
 const MICROSOFT_TENANT = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
 /** Entra's ID token for `microsoftPerson`. Entra says nothing about the address being verified. */
 const microsoftToken = () =>
@@ -103,6 +109,15 @@ beforeAll(async () => {
       });
     if (url.hostname === "graph.microsoft.com")
       return new Response(null, { status: 404 });
+    if (url.origin === IDP && url.pathname === "/token")
+      return Response.json({ access_token: "stub", token_type: "Bearer" });
+    if (url.origin === IDP && url.pathname === "/userinfo")
+      return Response.json({
+        sub: companyPerson.id,
+        email: companyPerson.email,
+        email_verified: true,
+        name: "Colleague",
+      });
     if (url.hostname === "api.github.com" && url.pathname === "/user")
       return Response.json({
         id: githubPerson.id,
@@ -120,16 +135,40 @@ beforeAll(async () => {
       ]);
     return realFetch(input, init);
   }) as typeof fetch;
+  await asPlatform(() =>
+    database.insert(ssoProviders).values({
+      id: COMPANY,
+      providerId: COMPANY,
+      issuer: IDP,
+      domain: `${suite}.company.test`,
+      oidcConfig: JSON.stringify({
+        issuer: IDP,
+        clientId: "company-client",
+        clientSecret: "company-secret",
+        pkce: false,
+        discoveryEndpoint: `${IDP}/.well-known/openid-configuration`,
+        authorizationEndpoint: `${IDP}/authorize`,
+        tokenEndpoint: `${IDP}/token`,
+        userInfoEndpoint: `${IDP}/userinfo`,
+        jwksEndpoint: `${IDP}/jwks`,
+        scopes: ["openid", "email"],
+        tokenEndpointAuthentication: "client_secret_post",
+      }),
+    }),
+  );
 });
 
 afterAll(async () => {
   globalThis.fetch = realFetch;
-  const mine = `%-${suite}@closed.test`;
+  const mine = `%${suite}%.test`;
   const people = await asPlatform(() =>
     database
       .select({ id: users.id })
       .from(users)
       .where(like(users.email, mine)),
+  );
+  await asPlatform(() =>
+    database.delete(ssoProviders).where(eq(ssoProviders.id, COMPANY)),
   );
   for (const { id } of people) {
     await runAsTenant(id, async () => {
@@ -156,6 +195,8 @@ afterAll(async () => {
 
 function authWith(
   settings: {
+    /** Where the pages are, when that is not where this server is. */
+    appUrl?: string;
     signUp?: SignUpMode;
     initialAdminEmails?: string[];
     allowedEmailDomains?: string[];
@@ -164,17 +205,19 @@ function authWith(
   legal?: LegalConsent,
   isRevoked: (email: string) => Promise<boolean> = async () => false,
 ) {
+  const { appUrl, ...auth } = settings;
   return createAuth(
     {
+      appUrl,
       auth: {
         baseUrl: BASE,
         secret: "x".repeat(40),
-        trustedOrigins: [],
+        trustedOrigins: [IDP],
         initialAdminEmails: [],
         allowedEmailDomains: [],
         signUp: "invite",
         github: { clientId: "github-client-id", clientSecret: "github-secret" },
-        ...settings,
+        ...auth,
       },
       keyEncryptionKey: Buffer.alloc(32, 7).toString("base64"),
     } as unknown as DeploymentConfig,
@@ -248,12 +291,19 @@ async function invite(email: string, role: "user" | "admin" = "user") {
 async function through(
   auth: Auth,
   provider: "github" | "microsoft",
+  /** Where a refusal is to go. The desktop app's page and the mobile app name nowhere. */
+  errorCallbackURL: string | null = `${BASE}/sign`,
 ): Promise<URL> {
   const start = await post(auth, "/sign-in/social", {
     provider,
     callbackURL: `${BASE}/`,
-    errorCallbackURL: `${BASE}/sign`,
+    ...(errorCallbackURL ? { errorCallbackURL } : {}),
   });
+  return landing(auth, start, `/callback/${provider}`);
+}
+
+/** The provider sends the browser back: where it ends up. */
+async function landing(auth: Auth, start: Response, path: string) {
   const { url } = (await start.json()) as { url: string };
   const state = new URL(url).searchParams.get("state") ?? "";
   const cookie = start.headers
@@ -263,7 +313,7 @@ async function through(
   const callback = await asPlatform(() =>
     auth.handler(
       new Request(
-        `${BASE}/api/auth/callback/${provider}?code=stub&state=${encodeURIComponent(state)}`,
+        `${BASE}/api/auth${path}?code=stub&state=${encodeURIComponent(state)}`,
         { headers: { cookie, origin: BASE } },
       ),
     ),
@@ -279,6 +329,13 @@ function github(auth: Auth, who: { email: string; verified: boolean }) {
 function microsoft(auth: Auth, email: string, id: string = randomUUID()) {
   microsoftPerson = { id, email };
   return through(auth, "microsoft");
+}
+
+/** By the company's own sign-in, found by the address, naming no page for a refusal. */
+async function company(auth: Auth, email: string, id: string = randomUUID()) {
+  companyPerson = { id, email };
+  const start = await post(auth, "/sign-in/sso", { email, callbackURL: BASE });
+  return landing(auth, start, `/sso/callback/${COMPANY}`);
 }
 
 describe("a password sign-up while public sign-up is closed", () => {
@@ -752,6 +809,99 @@ describe("a sign-in through GitHub while public sign-up is closed", () => {
       verified: true,
     });
     expect((await person(colleague))?.role).toBe("user");
+  });
+});
+
+describe("a refusal whose sign-in named no page for it", () => {
+  const companyAddress = (name: string) => `${name}@${suite}.company.test`;
+  const people = createPeopleStore(database, []);
+  const guarded = () =>
+    authWith({}, undefined, (email) => people.isRevoked(email));
+
+  test("comes back to our own sign-in page: a stranger by the desktop app's page, or by the company's sign-in", async () => {
+    githubPerson = { id: 91, email: address("desk"), verified: true };
+    const byDesktop = await through(closed, "github", null);
+    const connected = withDirectory(guarded);
+    const byCompany = await company(connected, companyAddress("stranger"));
+    for (const landed of [byDesktop, byCompany]) {
+      expect(landed.origin + landed.pathname).toBe(`${BASE}/sign`);
+      expect(landed.searchParams.get("error")).toBe("signup_closed");
+    }
+    expect(await person(address("desk"))).toBeUndefined();
+    expect(await person(companyAddress("stranger"))).toBeUndefined();
+  });
+
+  test("is always an address that can be opened, whatever was written for the app's own", () => {
+    const base = "https://work.example.com";
+    const own = `${base}/sign`;
+    expect(signInPage({}, base)).toBe(own);
+    expect(signInPage({ appUrl: "https://app.example.com" }, base)).toBe(
+      "https://app.example.com/sign",
+    );
+    // Its own pages, whatever else is trusted: a provider's address stands in the same list.
+    expect(
+      signInPage({ appDistDir: "/app", appUrl: "https://acme.okta.com" }, base),
+    ).toBe(own);
+    for (const appUrl of [
+      "work.example.com",
+      "localhost:3010",
+      "*.example.com",
+      "https://*.example.com",
+      "xiongbao://",
+      "https://",
+    ])
+      expect(signInPage({ appUrl }, base)).toBe(own);
+    expect(() => authWith({ appUrl: "work.example.com" })).not.toThrow();
+  });
+
+  test("goes to where the pages are, when that is not this server", async () => {
+    const apart = authWith({ appUrl: "http://localhost:3010" });
+    githubPerson = { id: 92, email: address("apart"), verified: true };
+    const landed = await through(apart, "github", null);
+    expect(landed.href).toStartWith(
+      "http://localhost:3010/sign?error=signup_closed",
+    );
+  });
+
+  test("says so for an address this deployment does not accept, new or known", async () => {
+    const known = { email: address("moved"), verified: true };
+    await invite(known.email);
+    expect((await github(closed, known)).search).toBe("");
+    const { id } = githubPerson;
+    const narrowed = authWith({ allowedEmailDomains: ["elsewhere.test"] });
+    githubPerson = { id, ...known };
+    const back = await through(narrowed, "github");
+    const outsider = address("outsider");
+    await invite(outsider);
+    const fresh = await github(narrowed, { email: outsider, verified: true });
+    for (const landed of [back, fresh]) {
+      expect(landed.pathname).toBe("/sign");
+      expect(landed.searchParams.get("error")).toBe("email_domain_refused");
+    }
+    expect(await person(outsider)).toBeUndefined();
+  });
+
+  test("says which it is for somebody who had an account: closed by them, or stopped", async () => {
+    const email = companyAddress("veteran");
+    const id = randomUUID();
+    const connected = withDirectory(guarded);
+    await invite(email);
+    expect((await company(connected, email, id)).search).toBe("");
+    for (const [revokedBy, error] of [
+      [SELF_CLOSURE, "account_closed"],
+      ["an-administrator", "access_removed"],
+    ] as const) {
+      await asPlatform(() =>
+        database.insert(revokedAccess).values({ email, revokedBy }),
+      );
+      const landed = await company(connected, email, id);
+      expect(landed.origin + landed.pathname).toBe(`${BASE}/sign`);
+      expect(landed.searchParams.get("error")).toBe(error);
+      await asPlatform(() =>
+        database.delete(revokedAccess).where(eq(revokedAccess.email, email)),
+      );
+    }
+    expect((await company(connected, email, id)).search).toBe("");
   });
 });
 

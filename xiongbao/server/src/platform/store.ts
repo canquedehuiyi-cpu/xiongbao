@@ -1,4 +1,5 @@
 import { and, desc, eq, sql } from "drizzle-orm";
+import { withdrawInvitationsOf } from "../auth/withdraw-invitations";
 import type { Database } from "../db/client";
 import {
   revokedAccess,
@@ -108,16 +109,21 @@ export async function restoreTenant(
       .where(eq(users.id, userId))
       .limit(1);
     if (!user) return false;
-    await database
-      .delete(revokedAccess)
-      .where(
-        and(
-          eq(revokedAccess.email, normalize(user.email)),
-          revokedBy === undefined
-            ? undefined
-            : eq(revokedAccess.revokedBy, revokedBy),
-        ),
-      );
+    await database.transaction(async (tx) => {
+      const lifted = await tx
+        .delete(revokedAccess)
+        .where(
+          and(
+            eq(revokedAccess.email, normalize(user.email)),
+            revokedBy === undefined
+              ? undefined
+              : eq(revokedAccess.revokedBy, revokedBy),
+          ),
+        )
+        .returning({ email: revokedAccess.email });
+      // 停用那一刻正在写的邀请，也不跟着他回来。
+      if (lifted.length > 0) await withdrawInvitationsOf(tx, userId);
+    });
     return true;
   });
 }
