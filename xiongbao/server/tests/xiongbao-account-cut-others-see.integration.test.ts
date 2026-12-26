@@ -651,7 +651,9 @@ test("恢复以后说「停用前的活作废了」：同事在会话列表里�
   const own = await runAsTenant(wang.id, () =>
     channelStore.create(wang.actor, [ada]),
   );
-  for (const [n, text] of VOIDED_WORDS.entries()) {
+  const said = VOIDED_WORDS.filter((text) => text.startsWith("账号停用过"));
+  expect(said.length).toBe(VOIDED_WORDS.length / 2);
+  for (const [n, text] of said.entries()) {
     for (const { id } of [channel, own])
       await runAsTenant(wang.id, () =>
         channelStore.recordActivity(wang.actor, id, {

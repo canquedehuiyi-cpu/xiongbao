@@ -867,6 +867,38 @@ test.each(AGENTS)(
   20_000,
 );
 
+test.each([
+  [
+    "别的副本传来的停止",
+    async (turn: Started) => {
+      await suspended(turn);
+      await turn.runner.stopFromRemote({
+        tenantId: turn.who.id,
+        threadId: turn.threadId,
+        accessLost: "all",
+      });
+    },
+  ],
+  // 它自己每 5 秒看一次。
+  ["没有谁来叫停，等它自己发现", suspended],
+])(
+  "问了本人、还没开口说别的，整个账号停用，%s：不算做完",
+  async (_, stop) => {
+    const who = await person("mail");
+    const agent = new HalfSaid({ agentId: who.agentId });
+    agent.asked = true;
+    agent.silent = true;
+    const turn = await halfWay(who, { agent });
+    await askedIn(turn);
+    await stop(turn);
+    expect(await turn.ended).toStartWith("没做完");
+    const over = { status: "failed" as const, on: null };
+    expect(await settledAs(who, turn.runId, over)).toEqual(over);
+    expect((await cardOf(turn)).lastError).toBe(VOIDED_REASON);
+  },
+  20_000,
+);
+
 test("还在说话时本人就答了，这一轮让位给下一轮：卡不算失败", async () => {
   const who = await person("mail");
   const agent = new HalfSaid({ agentId: who.agentId });
@@ -956,6 +988,18 @@ test.each([
       await turn.runner.stopTenant(turn.who.id);
       await restoreTenant(database, turn.who.id);
     },
+  ],
+  ["管理员停用，没有谁来叫停", suspended],
+  [
+    "管理员停用，马上又恢复，没有谁来叫停",
+    async (turn: Started) => {
+      await suspended(turn);
+      await restoreTenant(database, turn.who.id);
+    },
+  ],
+  [
+    "管理员在成员页移除，没有谁来叫停",
+    ({ who }: Started) => asPlatform(() => store.revoke(who.id, "boss")),
   ],
   ["本人点了停止", byHand],
 ])("话已经说完，正在列这一轮留下的文件，%s：照实记做完", async (_, stop) => {
