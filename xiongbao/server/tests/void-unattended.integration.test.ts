@@ -28,6 +28,7 @@ import {
   groupMessages,
   heartbeatRuns,
   proactiveSettings,
+  responsibilityRuns,
   revokedAccess,
   tasks,
   usageCounters,
@@ -41,6 +42,8 @@ import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createProactiveEngine } from "../src/proactive/engine";
 import { createProactiveStore } from "../src/proactive/store";
 import { createQuotaService } from "../src/quota/limits";
+import { createResponsibilityEngine } from "../src/responsibilities/engine";
+import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createTaskProjector } from "../src/tasks/projector";
 import { createTaskRunner } from "../src/tasks/runner";
 import { PROACTIVE_TASK_KIND } from "../src/tasks/state";
@@ -49,6 +52,7 @@ import { accessLost, isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { cardOfTurn } from "../src/tenant/void-records";
 import { VOIDED_IN_GROUP, VOIDED_REASON } from "../src/tenant/voided";
+import { runErrorCode } from "../src/wire-codes";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -299,6 +303,193 @@ describe("外部员工排着的一轮", () => {
     await start(claimed);
     expect(looked).not.toContain(id);
     expect(await left(id, turnId)).toEqual({ turn: "interrupted", ...voided });
+  }, 30_000);
+});
+
+describe("长期目标", () => {
+  const store = createResponsibilityStore(database, {
+    resolveTarget: async (_owner, _agentId, channelId) => ({
+      threadId: `${channelId}-thread`,
+    }),
+  });
+  let happens: Moment = async () => {};
+  const engine = createResponsibilityEngine({
+    store,
+    queue,
+    board,
+    quota: createQuotaService(database),
+    accessRevokedOf: (userId, since) => accessLost(database, userId, since),
+    failedRetry: { firstMs: 0, maxMs: 0, tries: 3 },
+    tryAgain: (error) => String(error).includes("rate limited"),
+    busyRetry: { firstMs: 0, maxMs: 0, tries: 3 },
+    runTurn: async (input) => {
+      await happens(input.ownerUserId);
+      return turn(input);
+    },
+  });
+  afterEach(() => {
+    happens = async () => {};
+  });
+  const offline: Moment = () =>
+    Promise.reject(
+      Object.assign(new Error("员工的电脑不在线"), {
+        code: runErrorCode("ACP_NOT_STARTED"),
+      }),
+    );
+  const busy: Moment = () =>
+    Promise.reject(
+      Object.assign(new Error("Intelligence platform error 409"), {
+        name: "PlatformRequestError",
+        status: 409,
+        retryable: true,
+        code: "THREAD_LOCK_FAILED",
+      }),
+    );
+  /** 供应商那边忙，员工已经开过口。 */
+  const limited: Moment = () => Promise.reject(new Error("rate limited"));
+
+  async function goal(id: string) {
+    const made = await runAsTenant(id, () =>
+      store.create(id, {
+        agentId: `${id}-bot`,
+        channelId: `${id}-channel`,
+        title: "盯着仓库",
+        instruction: "看一眼",
+        successCriteria: "看过",
+        trial: false,
+      }),
+    );
+    return made.id;
+  }
+  async function asked(id: string, goalId: string) {
+    const { runIds } = await runAsTenant(id, () =>
+      engine.ingest({
+        ownerUserId: id,
+        responsibilityId: goalId,
+        source: "manual",
+        externalId: randomUUID(),
+        type: "requested",
+        payload: {},
+      }),
+    );
+    return runIds[0] as string;
+  }
+  /** 转到这一次的领过了为止，答引擎对它说了什么。 */
+  async function sweep(runId: string) {
+    for (let pass = 0; pass < 50; pass += 1) {
+      const report = await asPlatform(() =>
+        engine.dispatch({ owner: `${prefix}-goals` }),
+      );
+      for (const [what, of] of Object.entries(report))
+        if (
+          (of as (string | { runId: string })[]).some(
+            (one) => (typeof one === "string" ? one : one.runId) === runId,
+          )
+        )
+          return what;
+    }
+    throw new Error("一直没领到");
+  }
+  const left = (id: string, runId: string) =>
+    runAsTenant(id, async () => ({
+      run: await database
+        .select({
+          status: responsibilityRuns.status,
+          why: responsibilityRuns.error,
+        })
+        .from(responsibilityRuns)
+        .where(eq(responsibilityRuns.id, runId)),
+      card: await database
+        .select({ status: tasks.status, why: tasks.lastError })
+        .from(tasks)
+        .where(eq(tasks.runRef, runId)),
+      counted: (
+        await database
+          .select({ value: usageCounters.value })
+          .from(usageCounters)
+          .where(
+            and(
+              eq(usageCounters.tenantId, id),
+              eq(usageCounters.metric, "tasks"),
+            ),
+          )
+      ).map(({ value }) => Number(value)),
+    }));
+  const voided = {
+    run: [{ status: "skipped" as const, why: VOIDED_REASON }],
+    card: [{ status: "failed" as const, why: VOIDED_REASON }],
+  };
+
+  for (const [name, reason, says] of [
+    ["员工的电脑不在线", offline, "retrying"],
+    ["对话一直忙", busy, "busy"],
+  ] as const)
+    for (const meanwhile of ["停用又恢复", "停用期间轮到它"] as const)
+      test(`${name}，还没开过工，${meanwhile}：作废，次数退回，重新运行只算一次`, async () => {
+        const id = await person();
+        const goalId = await goal(id);
+        const runId = await asked(id, goalId);
+        happens = reason;
+        expect(await sweep(runId)).toBe(says);
+        expect((await left(id, runId)).counted).toEqual([1]);
+        await stop(id);
+        if (meanwhile === "停用期间轮到它") {
+          expect(await sweep(runId)).toBe("skipped");
+          expect(await left(id, runId)).toEqual({ ...voided, counted: [0] });
+        }
+        await back(id);
+        expect(await left(id, runId)).toEqual({ ...voided, counted: [0] });
+        happens = async () => {};
+        const again = await asked(id, goalId);
+        expect(again).not.toBe(runId);
+        expect(await sweep(again)).toBe("succeeded");
+        expect((await left(id, again)).counted).toEqual([1]);
+      }, 30_000);
+
+  test("领在手里、员工还没开工，停用又恢复：作废，次数退回，不放回去再等", async () => {
+    for (const reason of [offline, busy, undefined]) {
+      const id = await person();
+      const runId = await asked(id, await goal(id));
+      happens = async (user) => {
+        await stop(user);
+        await back(user);
+        await reason?.(user);
+      };
+      expect(await sweep(runId)).toBe("skipped");
+      expect(ran).not.toContain(id);
+      expect(await left(id, runId)).toEqual({ ...voided, counted: [0] });
+      expect(await items(id, "responsibility.run")).toMatchObject([
+        { finishedAt: expect.any(Date), why: VOIDED_REASON },
+      ]);
+    }
+  }, 30_000);
+
+  test("做到一半停用：写作废，次数不退，不算目标失败；别人的照常", async () => {
+    const id = await person();
+    const other = await person();
+    const goalId = await goal(id);
+    const runId = await asked(id, goalId);
+    const others = await asked(other, await goal(other));
+    during = async (user) => {
+      if (user === id) await stop(user);
+    };
+    expect(await sweep(runId)).toBe("skipped");
+    expect(await left(id, runId)).toEqual({ ...voided, counted: [1] });
+    await back(id);
+    expect(await left(id, runId)).toEqual({ ...voided, counted: [1] });
+    expect((await left(other, others)).run).toEqual([
+      { status: "succeeded", why: null },
+    ]);
+  }, 30_000);
+
+  test("开过工、因为供应商忙在等着再试，停用又恢复：作废，次数不退", async () => {
+    const id = await person();
+    const runId = await asked(id, await goal(id));
+    happens = limited;
+    expect(await sweep(runId)).toBe("retrying");
+    await stop(id);
+    await back(id);
+    expect(await left(id, runId)).toEqual({ ...voided, counted: [1] });
   }, 30_000);
 });
 

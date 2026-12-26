@@ -253,20 +253,6 @@ export function createRoutineRunner(options: {
     }
 
     /*
-     * Spec J5, asked first: an administrator's ban freezes this workspace's work, and a clock is the
-     * one thing that would otherwise ignore it. Like the ceiling and a paused Bot, the firing is
-     * `skipped` rather than `failed` — the routine is fine and the integration is not broken; the
-     * person is barred. This firing is not made up once they are back; the routine goes on with its next.
-     *
-     * Before the channel is looked for: a shared group is out of the sight of somebody who is out, and
-     * would read as gone.
-     */
-    if (await accessRevokedOf?.(ownerUserId)) {
-      await routineStore.finishRun(routineRunId, "skipped", VOIDED_REASON);
-      return;
-    }
-
-    /*
      * `get` as the owner already filters soft-deleted channels and non-members, so null covers all
      * three ways this can be over: the channel was deleted, the row is gone, or the owner is no
      * longer in it. No second check, and no turn — a reply with nowhere to land is model spend for
@@ -276,6 +262,20 @@ export function createRoutineRunner(options: {
      * the routines page can show it as broken, and the person can point it somewhere else.
      */
     const channel = await channelStore.get(owner, channelId);
+
+    /*
+     * Spec J5: an administrator's ban freezes this workspace's work, and a clock is the one thing that
+     * would otherwise ignore it. Like the ceiling and a paused Bot, the firing is `skipped` rather than
+     * `failed` — the routine is fine and the integration is not broken; the person is barred. This firing
+     * is not made up once they are back; the routine goes on with its next.
+     *
+     * Asked before a missing channel is: a shared group is out of the sight of somebody who is out, and
+     * would read as gone.
+     */
+    if (await accessRevokedOf?.(ownerUserId)) {
+      await routineStore.finishRun(routineRunId, "skipped", VOIDED_REASON);
+      return;
+    }
     if (!channel) {
       await routineStore.finishRun(
         routineRunId,

@@ -32,6 +32,7 @@ import {
   lt,
   lte,
   ne,
+  notExists,
   notInArray,
   or,
   type SQL,
@@ -188,11 +189,12 @@ export async function voidWaitingWork(
   await skipMissedOccurrences(tx, userId);
   await voidPipelines(tx, userId);
   await voidMessages(tx, userId);
+  const goals = await unstartedGoals(tx, userId);
   const { refs, replies } = await voidQueue(tx, userId);
   // After the queue: a firing writes its run and then asks whether its item is still its own.
   await voidRuns(tx, userId);
   await voidGroupReplies(tx, userId, replies);
-  await giveBackQuota(tx, userId, [...unstarted, ...refs]);
+  await giveBackQuota(tx, userId, [...unstarted, ...goals, ...refs]);
   // Last: the board says of every card what became of the work above.
   await voidCards(tx, userId);
   await asThePerson(tx, userId, () => voidWikiJobs(tx, userId));
@@ -285,8 +287,14 @@ async function voidDecisions(tx: Transaction, userId: string): Promise<void> {
           eq(approvalRequests.status, "pending"),
           and(
             eq(approvalRequests.status, "approved"),
-            isNull(approvalRequests.result),
-            or(sql`${approvalRequests.runId} not like 'acp:%'`, turnOpen),
+            or(
+              and(
+                isNull(approvalRequests.result),
+                or(sql`${approvalRequests.runId} not like 'acp:%'`, turnOpen),
+              ),
+              // Done by the person, or refused at the last check: only the employee was to go on from it.
+              unresumed,
+            ),
           ),
           and(eq(approvalRequests.status, "denied"), unresumed),
         ),
@@ -387,6 +395,39 @@ async function voidTurns(tx: Transaction, userId: string): Promise<string[]> {
     .returning({ turnId: acpTurns.turnId, threadId: acpTurns.threadId });
   await sayTurnsVoid(tx, [...queued, ...stopped]);
   return queued.map(({ turnId, runRef }) => cardOfTurn(turnId, runRef));
+}
+
+/**
+ * Runs of goals nobody had started: waiting for their turn, their conversation or their employee's
+ * computer, with the card of the first try open. One that is under way says itself whether it had begun,
+ * and one that waits after a try that failed had (`responsibilities/engine.ts`).
+ */
+async function unstartedGoals(
+  tx: Transaction,
+  userId: string,
+): Promise<string[]> {
+  const rows = await tx
+    .select({ id: responsibilityRuns.id })
+    .from(responsibilityRuns)
+    .where(
+      and(
+        eq(responsibilityRuns.tenantId, userId),
+        eq(responsibilityRuns.status, "queued"),
+        notExists(
+          tx
+            .select({ one: sql`1` })
+            .from(workItems)
+            .where(
+              and(
+                eq(workItems.kind, "responsibility.run"),
+                sql`${workItems.key} = ${responsibilityRuns.id}`,
+                sql`${workItems.payload} ? 'failedRetries'`,
+              ),
+            ),
+        ),
+      ),
+    );
+  return rows.map(({ id }) => id);
 }
 
 /** Runs of goals, routines, automations, heartbeats and check-ins that are queued, under way or waiting. */

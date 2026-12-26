@@ -1,7 +1,7 @@
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { isThreadBusy } from "@xiongbao/toolkit/lease";
 import { askedForAToolBefore } from "@xiongbao/toolkit/run-turn";
-import { whyNotRun } from "../agents/lifecycle";
+import { BotPausedError, whyNotRun } from "../agents/lifecycle";
 import { worthTryingAgain } from "../provider-error";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import {
@@ -18,7 +18,11 @@ import {
   WORK_CUT_REASON,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
-import type { ResponsibilityRunContext, ResponsibilityStore } from "./types";
+import {
+  ResponsibilityRefusedError,
+  type ResponsibilityRunContext,
+  type ResponsibilityStore,
+} from "./types";
 
 export const RESPONSIBILITY_RUN_KIND = "responsibility.run";
 export type RunResponsibilityTurn = (
@@ -105,6 +109,20 @@ export const PAUSED_AFTER_FAILURES =
 
 /** How the failure of a run whose conversation stayed busy begins, so it is not counted as one that ran. */
 export const NEVER_STARTED = "This goal's conversation was busy";
+
+/** What a waiting item counts its tries under, by why it waits. */
+const WAITED = ["busyRetries", "offlineRetries", "failedRetries"];
+
+/** An external employee's computer was away, or still busy: nothing was sent to it. */
+const computerWasAway = (error: unknown) =>
+  error instanceof Error &&
+  isRunErrorCode((error as Error & { code?: unknown }).code, "ACP_NOT_STARTED");
+
+/** Whether a turn that ended with this error had not begun. */
+const neverStarted = (error: unknown) =>
+  isThreadBusy(error) ||
+  computerWasAway(error) ||
+  (error instanceof BotPausedError && !error.begun);
 
 /** The longest a run waits in all, in whole minutes, for the sentence that says it gave up. */
 function waitedFor({ firstMs, maxMs, tries }: BusyRetry): string {
@@ -206,6 +224,8 @@ export function createResponsibilityEngine(options: {
           }))
         )
           throw new Error("Responsibility work lease expired before dispatch.");
+        /** Put back to wait before: the card of its first try is open. */
+        const cardOpen = WAITED.some((key) => item.payload[key] !== undefined);
         const context = await store.beginRun(runId, {
           recovered: item.attempts > 1,
         });
@@ -221,18 +241,50 @@ export function createResponsibilityEngine(options: {
          * lifting a ban should not require repairing a broken integration. Asked of all the time this run
          * has been waiting: one from before a ban is not carried out after it either.
          */
-        if (
-          await accessRevokedOf?.(
-            context.ownerUserId,
-            item.createdAt?.getTime(),
-          )
-        ) {
-          await store.settleRun(runId, {
-            status: "skipped",
-            error: VOIDED_REASON,
+        const accessLost = async () =>
+          accessRevokedOf?.(context.ownerUserId, item.createdAt?.getTime());
+        /**
+         * Its person's account was disabled while it waited or ran: void, whatever it came to, and not
+         * put back to wait. If they are back already, the run and its queue row were ended with that
+         * (`tenant/void-waiting.ts`), and only the card is left to close. `started` is of this try; one
+         * whose earlier try failed had started too, and stays in the month's count.
+         */
+        const endVoid = async (carded: boolean, started: boolean) => {
+          await store
+            .settleRun(runId, { status: "skipped", error: VOIDED_REASON })
+            .catch((error) => {
+              if (!(error instanceof ResponsibilityRefusedError)) throw error;
+            });
+          if (carded && board)
+            await board
+              .finished({
+                tenantId: context.ownerUserId,
+                runRef: runId,
+                failed: true,
+                voided:
+                  started || item.payload.failedRetries !== undefined
+                    ? "begun"
+                    : "not begun",
+              })
+              .catch((error) =>
+                console.error(
+                  JSON.stringify({
+                    type: "responsibility-board-close-failed",
+                    runId,
+                    reason: errorText(error),
+                  }),
+                ),
+              );
+          await queue.finish({
+            kind: RESPONSIBILITY_RUN_KIND,
+            key: item.key,
+            owner: input.owner,
+            reason: VOIDED_REASON,
           });
-          await finish(item.key);
           report.skipped.push(runId);
+        };
+        if (await accessLost()) {
+          await endVoid(cardOpen, false);
           continue;
         }
         // A paused Bot's run is skipped, not failed. See agents/lifecycle.ts.
@@ -380,7 +432,7 @@ export function createResponsibilityEngine(options: {
             );
         };
         const controller = new AbortController();
-        /** Put back on the queue to wait for its conversation, so not finished here. */
+        /** Put back on the queue to wait for its conversation, or ended as void: not finished here. */
         let released = false;
         let stopped = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -457,7 +509,10 @@ export function createResponsibilityEngine(options: {
             }
           }
         } catch (error) {
-          if (error instanceof HeadlessToolSuspension) {
+          if (await accessLost().catch(() => false)) {
+            await endVoid(carded, !neverStarted(error));
+            released = true;
+          } else if (error instanceof HeadlessToolSuspension) {
             await store.settleRun(runId, {
               status: "waiting",
               waiting: error.waiting,
@@ -507,14 +562,7 @@ export function createResponsibilityEngine(options: {
                 );
               report.busy.push(runId);
             }
-          } else if (
-            !lostLease &&
-            error instanceof Error &&
-            isRunErrorCode(
-              (error as Error & { code?: unknown }).code,
-              "ACP_NOT_STARTED",
-            )
-          ) {
+          } else if (!lostLease && computerWasAway(error)) {
             /*
              * AN EXTERNAL EMPLOYEE'S COMPUTER WAS AWAY, OR STILL BUSY IN THIS CONVERSATION. Nothing
              * started there and nothing was sent: the run goes back to queued and waits as a failed

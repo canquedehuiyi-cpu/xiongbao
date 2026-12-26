@@ -155,6 +155,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // member's frame cannot see another member's private employee; only {id, hirer, name} of a
   // device_acp row named by id leaves, and everything done with it runs in the hirer's own frame.
   // Same shape as bot-owner.ts's `ownerTenantsOfBots`; a SECURITY DEFINER lookup is the follow-up.
+  // A queued turn whose hirer was out: told in the group it was asked for in, which everyone there reads.
+  "src/agents/acp/agent.ts": { 'runAsTenant("platform"': 1 },
   "src/agents/acp/external.ts": { "asPlatform(": 1 },
   "src/agents/bot-owner.ts": { "asPlatform(": 2 },
   "src/agents/handoff-runner.ts": { 'runAsTenant("platform"': 1 },
