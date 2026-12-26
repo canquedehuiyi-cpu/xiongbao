@@ -28,8 +28,6 @@ import {
 } from "../db/schema/responsibilities";
 import type { DeliveryScope } from "../delivery/types";
 import { endAnsweredRun } from "../responsibilities/account-cut";
-import { FATIGUE_LIMIT } from "../routines/runner";
-import { createRoutineStore } from "../routines/store";
 import type { TaskProjector } from "../tasks/projector";
 import {
   currentSignIn,
@@ -116,6 +114,7 @@ export function createWaitResumer(deps: {
     answer: WaitAnswer,
     run: {
       id: string;
+      status: string;
       threadId: string;
       signedInWith: string | null;
       accountPausedAt: Date | null;
@@ -124,9 +123,11 @@ export function createWaitResumer(deps: {
     const { ownerUserId } = answer;
     /*
      * 熊宝 was cut after the person answered: the goal is paused and takes no answer, and the cut, which
-     * ends the runs that wait and the ones that are queued, found this one between the two.
+     * ends the runs that wait and the ones that are queued, found this one between the two. Not waiting any
+     * more, it has the answer already or was called off, or else was ended here and not told of everywhere.
      */
     const cut =
+      run.status !== "waiting" ||
       run.accountPausedAt !== null ||
       (run.signedInWith !== "own" && (await stoppedInQueue(ownerUserId)));
     if (!cut)
@@ -169,8 +170,7 @@ export function createWaitResumer(deps: {
       .where(sql`${responsibilityRuns.waiting}->>${answer.key} = ${answer.id}`)
       .limit(1);
     if (waitingRun) {
-      // Not waiting any more: it has the answer already, or was called off.
-      if (waitingRun.status === "waiting") await resumeGoal(answer, waitingRun);
+      await resumeGoal(answer, waitingRun);
       return;
     }
     const snapshot = parseApprovalContinuation(answer.continuation);
@@ -350,7 +350,11 @@ export function createSignInResumer(
   };
 }
 
-/** Whether a routine or an automation is on; if not, whether it switched itself off or its person did. */
+/**
+ * Whether a routine or an automation is on. `ended`: an automation that switched itself off with the last of
+ * its runs. Off for any other reason counts as its person's doing, who may have switched it off just as its
+ * end date passed or its tenth failure in a row came in.
+ */
 export type Switched = "on" | "ended" | "stopped";
 
 /** What a turn that waits belongs to, as far as it is there. */
@@ -412,7 +416,7 @@ async function routineOf(
   asked: AuditInitiator | undefined,
 ): Promise<Switched | undefined> {
   const [routine] = await database
-    .select({ id: routines.id, enabled: routines.enabled })
+    .select({ enabled: routines.enabled })
     .from(routines)
     .where(
       asked?.kind === "routine"
@@ -420,12 +424,7 @@ async function routineOf(
         : sql`exists (select 1 from ${routineRuns} where ${routineRuns.routineId} = ${routines.id} and ${routineRuns.waiting}->>'signInRequestId' = ${requestId})`,
     )
     .limit(1);
-  if (!routine) return undefined;
-  if (routine.enabled) return "on";
-  const failures = await createRoutineStore(database).consecutiveFailures(
-    routine.id,
-  );
-  return failures >= FATIGUE_LIMIT ? "ended" : "stopped";
+  return routine && (routine.enabled ? "on" : "stopped");
 }
 
 /** The automation whose firing asked for the turn. */
@@ -441,8 +440,6 @@ async function automationOf(
       maxRuns: automations.maxRuns,
       runCount: automations.runCount,
       endDate: automations.endDate,
-      // Its person switching it on again takes this mark away (`setEnabled`).
-      broke: sql<boolean>`exists (select 1 from automation_firings as other where other.automation_id = ${automations.id} and other.status = 'circuit_breaker')`,
     })
     .from(automationFirings)
     .innerJoin(automations, eq(automations.id, automationFirings.automationId))
@@ -455,9 +452,7 @@ async function automationOf(
     .limit(1);
   if (!automation) return undefined;
   if (automation.enabled) return "on";
-  return automation.broke || exhausted(automation, new Date())
-    ? "ended"
-    : "stopped";
+  return exhausted(automation, new Date()) === "max_runs" ? "ended" : "stopped";
 }
 
 /** The followed card the turn was a round of. */

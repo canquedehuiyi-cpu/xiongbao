@@ -49,6 +49,7 @@ import {
   cutSinceNoted,
   noteRunEndsWithAccount,
   ownAlsoEnds,
+  QUEUED_CUT_REASON,
   type SignInOfWork,
   WORK_CUT_REASON,
   withWorkSignIn,
@@ -275,11 +276,11 @@ export function createWakerAutomationExecutor(
       log("automation-firing-gone", firing, new Error("not running any more"));
       return;
     }
-    // Switched off or deleted while it waited. One that switched itself off, its runs or its time used up,
-    // is not, but it ends like the others once its person's 熊宝 account was cut, even if that is back by now.
+    // Switched off or deleted while it waited. One that switched itself off with its last run is not, but it
+    // ends like the others once its person's 熊宝 account was cut, even if that is back by now.
     if (waited && store.get) {
       const now = await store.get(automation.id);
-      const spent = now !== null && exhausted(now, new Date()) !== null;
+      const spent = now !== null && exhausted(now, new Date()) === "max_runs";
       const cut =
         (await deps.signInOf?.(ownerUserId, automation))?.cut ||
         (await cutSinceNoted(ownerUserId, firing.id, async () => false));
@@ -287,7 +288,12 @@ export function createWakerAutomationExecutor(
         await store.finishFiring(
           firing.id,
           "skipped",
-          cut ? WORK_CUT_REASON : AUTOMATION_SKIPPED_SWITCHED_OFF,
+          // Not every one the cut ends is paused by it: one is used up, or its person has no other sign-in.
+          !cut
+            ? AUTOMATION_SKIPPED_SWITCHED_OFF
+            : now?.enabled || spent
+              ? QUEUED_CUT_REASON
+              : WORK_CUT_REASON,
         );
         return;
       }
@@ -688,6 +694,19 @@ export function createWakerAutomationExecutor(
             for (let tries = 0; ; tries += 1) {
               const taken: Try = carded ? { card: "before" } : {};
               let outcome: "busy" | undefined;
+              const closeEarlier = async () => {
+                if (taken.card !== "before") return;
+                await board
+                  ?.finished({
+                    tenantId: ownerUserId,
+                    runRef: firing.id,
+                    failed: true,
+                    onlyUnsettled: true,
+                  })
+                  .catch((error: unknown) =>
+                    log("automation-board-close-failed", firing, error),
+                  );
+              };
               try {
                 outcome = await runAsOwner(
                   firing,
@@ -699,21 +718,10 @@ export function createWakerAutomationExecutor(
                 );
               } finally {
                 await taken.held?.release();
+                // Also when it could not be read whether it is still wanted: nobody else closes that card.
+                if (outcome !== "busy") await closeEarlier();
               }
-              if (outcome !== "busy") {
-                if (taken.card === "before")
-                  await board
-                    ?.finished({
-                      tenantId: ownerUserId,
-                      runRef: firing.id,
-                      failed: true,
-                      onlyUnsettled: true,
-                    })
-                    .catch((error: unknown) =>
-                      log("automation-board-close-failed", firing, error),
-                    );
-                return;
-              }
+              if (outcome !== "busy") return;
               carded = taken.card !== undefined;
               since ??= Date.now();
               await Bun.sleep(askAgainIn(tries));

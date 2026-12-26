@@ -79,7 +79,7 @@ import { runErrorCode } from "../wire-codes";
 import {
   accountCut,
   cutsHeardOf,
-  endNotedRuns,
+  endRunsAtCut,
   noteRunEndsWithAccount,
   ownAlsoEnds,
   QUEUED_CUT_REASON,
@@ -225,7 +225,7 @@ type EnteringTurn = {
   asksAnew?: boolean;
   stopped?: Stopper;
   cut?: Stopper;
-  /** 熊宝 was cut already when it asked as it came in. */
+  /** 熊宝 was cut already when it asked as it came in, and nothing it came with was taken by that cut. */
   afterCut?: boolean;
   /** How many cuts had been heard of here as it came in; none noted for one held before that. */
   cutsHeard?: number;
@@ -1118,7 +1118,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       threadSignIns.delete(threadId);
       latestRuns.set(threadId, runId);
       const knownSignIn = signIn.then(async (via) => {
-        arriving.afterCut = (await cutOnArrival) === true;
+        arriving.afterCut =
+          (await cutOnArrival) === true &&
+          via === "unknown" &&
+          !(personChat && (await signInLost));
         arriving.via = via;
         if (latestRuns.get(threadId) === runId)
           threadSignIns.set(threadId, via);
@@ -2487,7 +2490,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     accessLost,
   }: RunStopSignal): Promise<boolean> {
     // 断开的那个副本只记得自己那边的：这边该停的也从此算断开了，账号马上又恢复了也一样。
-    if (accessLost) endNotedRuns(tenantId);
+    if (accessLost) endRunsAtCut(tenantId);
     if (threadOwners.get(threadId) !== tenantId) return false;
     if (!storeRunning(threadId) && !entering(threadId)) return false;
     const keepOwn = accessLost === "account";
