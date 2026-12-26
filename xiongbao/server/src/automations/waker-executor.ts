@@ -27,6 +27,7 @@ import {
 import type { AgentActor } from "../agents/profile-types";
 import type { AgentChannel, ChannelStore } from "../channels/routes";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
+import { NOBODY_CAME, waitsAtComputer } from "../computer/nobody-came";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
 import type { TurnRunner } from "../routines/runner";
 import { deliverableRefOf, type TaskProjector } from "../tasks/projector";
@@ -544,6 +545,12 @@ export function createWakerAutomationExecutor(
         .accessRevokedOf?.(ownerUserId)
         .catch(() => false);
       if (error instanceof HeadlessToolSuspension && !voided) {
+        if (waitsAtComputer(error.waiting)) {
+          // What the Bot asked for is still open on their screen, so it is said too.
+          await say(error.message);
+          await fail(NOBODY_CAME);
+          return;
+        }
         await store.finishFiring(firing.id, "waiting", error.message);
         await closeCard();
         await say(error.message);

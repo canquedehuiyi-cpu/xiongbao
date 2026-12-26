@@ -85,7 +85,7 @@ test.each([
   { how: "只断开熊宝账号", accountOnly: false },
   { how: "只留熊宝账号登录，账号停用", accountOnly: true },
 ])(
-  "$how：到了点还没开工的一次性自动任务和例行任务，记下没做和原因，恢复以后不补做",
+  "$how ：到了点还没开工的一次性自动任务和例行任务，记下没做和原因，恢复以后不补做",
   async ({ accountOnly }) => {
     setUp(accountOnly);
     try {
@@ -705,4 +705,8 @@ test("退回旧版前要等到 0 的那句查询：过几秒再来的也算，�
       正做着: await queued(kind, limit, true),
     }).toEqual({ kind, 还会领: 1, 用完了: 0, 正做着: 1 });
   expect(await queued("person.decision", 0)).toBe(0);
+  // 排给还没上线的电脑的，只有凭原来的登录安排的留到现在：等不到 0，旧程序照做也对。正在电脑上做的要等。
+  const device = `runner.action/${w.id}/pc`;
+  expect(await queued(device, 0)).toBe(0);
+  expect(await queued(device, 0, true)).toBe(1);
 }, 60_000);
