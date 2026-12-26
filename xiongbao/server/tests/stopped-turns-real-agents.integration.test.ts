@@ -160,9 +160,9 @@ afterAll(async () => {
   await database.$client.end({ timeout: 5 });
 });
 
-const until = async (ready: () => boolean) => {
-  for (let n = 0; n < 800 && !ready(); n += 1) await Bun.sleep(10);
-  expect(ready()).toBe(true);
+const until = async (ready: () => boolean | Promise<boolean>) => {
+  for (let n = 0; n < 800 && !(await ready()); n += 1) await Bun.sleep(10);
+  expect(await ready()).toBe(true);
 };
 
 const actorFor = async (id: string) => ({ id, role: "user" as const });
@@ -335,11 +335,16 @@ async function work({
     await until(() => when(seen));
     await runAsTenant(id, () => runner.stop({ threadId: threadOf(id) }));
   }
-  // 留够它自己重来一遍的时间。
-  await Bun.sleep(1_000);
-  const cards = await runAsTenant(id, () =>
-    database.select({ status: tasks.status }).from(tasks),
+  const statuses = () =>
+    runAsTenant(id, () =>
+      database.select({ status: tasks.status }).from(tasks),
+    );
+  // 先等这一轮真的收了尾，再留够它自己重来一遍的时间。
+  await until(async () =>
+    (await statuses()).some(({ status }) => status !== "running"),
   );
+  await Bun.sleep(1_000);
+  const cards = await statuses();
   return {
     开工: seen.started,
     工具: seen.ran,

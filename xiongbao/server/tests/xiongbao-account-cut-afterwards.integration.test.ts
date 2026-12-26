@@ -344,6 +344,15 @@ test("本人答了问题，员工接着做、话已经说完，只差列留下�
   );
   await questions.parkRun({ tenantId: w.id, runRef });
   await w.own(() => questions.respond(w.id, key, "发给甲", { via: "web" }));
+  // 一次只领一条最早的：排到最前面，不被别的用例留下的回答占了这一次。
+  await runAsTenant(w.id, () =>
+    database
+      .update(workItems)
+      .set({ runAt: new Date(0) })
+      .where(
+        and(eq(workItems.kind, "person.response"), eq(workItems.key, key)),
+      ),
+  );
   const [listing, listed] = [
     Promise.withResolvers<void>(),
     Promise.withResolvers<void>(),
@@ -388,10 +397,7 @@ test("本人答了问题，员工接着做、话已经说完，只差列留下�
     const tick = createPersonResponseTick({
       approvalQueue: queue,
       personResponseOwner: `answers-${w.id}`,
-      // 库里可能还有别的用例留下的回答，那些不接。
-      authoriseQuestion: async ({ actorId }) => {
-        if (actorId !== w.id) throw new Error("别的用例留下的");
-      },
+      authoriseQuestion: async () => {},
       approvalContinuationRunner: turn,
       responsibilityStore: goals,
       responsibilityAnswerTurn: () => turn,
