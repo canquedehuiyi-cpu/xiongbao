@@ -30,6 +30,7 @@ import {
 } from "../db/schema";
 import type { LegalConsent } from "../legal/consent";
 import { CLOSED_ACCOUNT_MESSAGE, closedBySelf } from "../people/self-closure";
+import { isAccessRevoked } from "../tenant/access";
 import { provisionTenant } from "../tenant/provisioning";
 import {
   carryDesktopSignIn,
@@ -57,7 +58,12 @@ import {
   seedRole,
   setRole,
 } from "./roles";
-import { recordProvisioned, scimOptions } from "./scim";
+import {
+  keepAddress,
+  recordProvisioned,
+  scimOptions,
+  withDirectoryChanges,
+} from "./scim";
 import { SIGN_UP_CLOSED_CODE, SIGN_UP_CLOSED_MESSAGE } from "./sign-up-closed";
 import { createSignUpGate, type SignUpArrival } from "./sign-up-gate";
 
@@ -288,6 +294,9 @@ export function createAuth(
     ...(auditStore ? { auditStore } : {}),
   };
   const scimPluginOptions = scimOptions(scimDeps);
+  const adapterDatabase = scimPluginOptions
+    ? withDirectoryChanges(database)
+    : database;
   const enterpriseStore = createEnterpriseStore(database);
   /** 只留熊宝账号登录时，别的登录方式全挡住，公司的单点登录也是；管理员应急登录照样放行并留痕。 */
   const accountOnly = config.xiongbaoAccount?.only === true;
@@ -616,7 +625,7 @@ export function createAuth(
      * through `KEY_ENCRYPTION_KEY`; these two were the exception. See encrypt-sso-config.ts.
      */
     database: encryptSsoConfig(
-      drizzleAdapter(database, {
+      drizzleAdapter(adapterDatabase, {
         provider: "pg",
         usePlural: true,
         schema: {
@@ -872,6 +881,7 @@ export function createAuth(
             }
           },
         },
+        update: { before: () => keepAddress() },
       },
       session: {
         create: {
@@ -947,6 +957,20 @@ export function createAuth(
             return { data: session };
           },
           after: async (session, context) => {
+            /*
+             * Asked again now that the row exists. Access taken away while this sign-in was on its way
+             * ends the sessions there are, and this one may not have been there yet. And by person, not
+             * by address: the company directory can change that in the same moment.
+             */
+            if (await isAccessRevoked(database, session.userId)) {
+              await database
+                .delete(sessions)
+                .where(eq(sessions.id, session.id));
+              throw new APIError("FORBIDDEN", {
+                message: `Your access to ${englishName()} has been removed.`,
+              });
+            }
+
             await stampSignIn(database, session.userId, session.createdAt);
             await markSession(
               database,

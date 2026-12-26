@@ -772,7 +772,8 @@ password. Their directory groups become their XiongBao Work groups, which per-gr
 and network policies read. Deactivating or deleting someone in the directory ends their sessions,
 deny-lists the address, retires the connector credentials they granted and their linked accounts
 (see Linked accounts), and stops their Bots' computers. Reactivating them lifts a deny-list entry
-SCIM wrote, never one an administrator wrote.
+SCIM wrote, never one an administrator wrote. When the directory changes someone's address, a
+deny-list entry moves to the new address with them, whoever wrote it.
 
 An administrator, the directory and a person's 熊宝 account each take access away and give it back on
 their own: nobody is let in while one of them still has that person out. Restoring somebody in
