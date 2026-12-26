@@ -144,6 +144,8 @@ export const ENDED_KINDS = {
   "proactive.run": 1,
   "responsibility.run": 2,
   "routine.fire": DEFAULT_MAX_ATTEMPTS,
+  "routine.turn": 1,
+  "sign-in.turn": 2,
 } as const;
 
 /** Kinds that end another way, each for its own reason ({@link voidQueue}, {@link voidDeviceActions}). */
@@ -220,7 +222,7 @@ export async function voidWaitingWork(
   // Before the queue rows and the turns they are looked up by.
   const followed = await voidAfterActions(tx, userId, over);
   await voidGoalsAfterActions(tx, userId, over);
-  const parked = await voidDecisions(tx, userId);
+  const parked = await voidDecisions(tx, userId, rows);
   const unstarted = await voidTurns(tx, userId);
   await skipMissedOccurrences(tx, userId);
   const crews = await voidPipelines(tx, userId);
@@ -606,6 +608,7 @@ async function voidGoalsAfterActions(
 async function voidDecisions(
   tx: Transaction,
   userId: string,
+  over: readonly string[],
 ): Promise<string[]> {
   const reason = sql`case when ${approvalRequests.decision} = 'handled'
     then ${{ content: HANDLED_BY_PERSON }}::jsonb
@@ -682,6 +685,23 @@ async function voidDecisions(
     .from(signInRequests)
     .where(openSignIns)
     .for("update");
+  // Answered, with the turn that is to go on still in the queue (`passwords/carry-on.ts`), which ends below.
+  const answered = await tx
+    .select({
+      id: signInRequests.id,
+      continuation: signInRequests.continuation,
+    })
+    .from(signInRequests)
+    .innerJoin(
+      workItems,
+      and(
+        eq(workItems.kind, "sign-in.turn"),
+        sql`${workItems.key} = ${signInRequests.id}`,
+        isNull(workItems.finishedAt),
+        notThese(over),
+      ),
+    )
+    .where(eq(signInRequests.ownerUserId, userId));
   await tx
     .update(signInRequests)
     .set({
@@ -705,7 +725,9 @@ async function voidDecisions(
       id: computerWaits.id,
       continuation: computerWaits.continuation,
     });
-  const parked = [...signIns, ...waits].filter(({ id }) => !carryOnInTime(id));
+  const parked = [...signIns, ...answered, ...waits].filter(
+    ({ id }) => !carryOnInTime(id),
+  );
   // The list of conversations still says a dispatch waits for them, unless something was said since.
   const waitedFor = [
     ...undecided.map(({ runId }) => runId),
@@ -1383,8 +1405,11 @@ async function voidQueue(
   }));
   await recordUnfired(tx, userId, rows);
   return {
+    // A routine's firing has its card only if a person wrote in the conversation just as it was to start.
     refs: rows.flatMap(({ kind, key, attempts }) =>
-      kind === "channel.dispatch" && attempts === 0 ? [key] : [],
+      ["channel.dispatch", "routine.turn"].includes(kind) && attempts === 0
+        ? [key]
+        : [],
     ),
     replies: rows.flatMap(({ kind, key, payload }) =>
       kind === "group.turn" && Array.isArray(payload.agentIds)

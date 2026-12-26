@@ -306,7 +306,7 @@ test("停用时已经收下、还没跑起来的一轮不会再跑：停的那�
   await restoreTenant(database, gone);
 });
 
-test("停用时正在登记任务卡的一轮：停的那一下抓不到，一跑起来就停，卡也收尾", async () => {
+test("停用时正在登记任务卡的一轮：停的那一下就记住了，不再跑起来，卡也收尾", async () => {
   const gone = await person("carding");
   const board = createTaskProjector(database);
   const [reached, gate] = [
@@ -327,7 +327,7 @@ test("停用时正在登记任务卡的一轮：停的那一下抓不到，一�
   await reached.promise;
 
   await suspendTenant(database, gone, { id: "account" });
-  expect(await runner.stopTenant(gone)).toBe(0);
+  expect(await runner.stopTenant(gone)).toBe(1);
   gate.resolve();
   await until(async () => turn.ended, 2_000);
   const cards = () =>

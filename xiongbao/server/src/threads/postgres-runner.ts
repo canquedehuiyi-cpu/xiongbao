@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { BaseEvent, Message } from "@ag-ui/client";
+import type { AbstractAgent, BaseEvent, Message } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
 import {
   type AgentRunnerConnectRequest,
@@ -12,13 +12,15 @@ import {
   ɵGLOBAL_STORE,
   ɵSERVER_THREAD_OWNER,
 } from "@copilotkit/runtime/v2";
+import { COMMAND_TIMEOUT_MS } from "@xiongbao/shared/computer-tool-words";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { stampTimingEvent } from "@xiongbao/toolkit/runtime/agents";
-import { and, asc, desc, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, ne, or, sql } from "drizzle-orm";
 import {
   EMPTY,
   filter,
   finalize,
+  firstValueFrom,
   from,
   map,
   Observable,
@@ -48,7 +50,7 @@ import type { RunStopSignal } from "../ha/replica-coordinator";
 import { isPhoneTaskThread } from "../phone-tasks/turn-scope";
 import { isProjectWikiThread } from "../project-wiki/turn-scope";
 import type { QuotaService } from "../quota/limits";
-import { RUN_STALE_MS } from "../recovery/interrupted-runs";
+import { HELD_EVENT_COUNT, RUN_STALE_MS } from "../recovery/interrupted-runs";
 import {
   createDelivery,
   type Delivery,
@@ -91,6 +93,7 @@ import {
 import {
   endedWaiting,
   onlyStopped,
+  stoppedBeforeItBegan,
   stoppingForLostAccess,
   watchForStop,
 } from "./stopped-runs";
@@ -207,7 +210,57 @@ export class ThreadBusyError extends Error {
  * the same synchronous moment a turn is subscribed, so a turn that asks while another is on its way in
  * sees it, and a turn on its way in cannot be overtaken by one that asked a moment before.
  */
-const enteringRuns = new Map<string, Set<string>>();
+const enteringRuns = new Map<string, Map<string, EnteringTurn>>();
+/** Calls back as whoever stopped a turn did, in the async context of their stop, which may say what it is for. */
+type Stopper = <T>(stop: () => T) => T;
+/**
+ * `stopped`: somebody stopped it before it began, so it is closed there instead ({@link stopEntering}).
+ * `cut`: only the 熊宝 way in was cut, which is not for a turn of the person's own sign-in. Which one this
+ * turn came through (`via`) is not known until it arrives (`run`), so it is noted, and decided there.
+ */
+type EnteringTurn = {
+  tenant: string;
+  via?: SignedInWith;
+  asksAnew?: boolean;
+  stopped?: Stopper;
+  cut?: Stopper;
+};
+
+/** Whose stop the turn is to end with, as far as is known by now. */
+function stopperOf({ stopped, cut, via }: EnteringTurn): Stopper | undefined {
+  return stopped ?? (via === undefined || via === "own" ? undefined : cut);
+}
+
+/**
+ * Stopped before it began, a turn that asks anew -- a person's, or one the server held the conversation
+ * for -- never begins: its agent is not asked at all. Any other is stopped the moment it has begun. It may
+ * be the rest of work under way elsewhere (a queued external employee's, `agents/acp`), which only its
+ * agent can call off, or a message that is already decided (`isModelFree`), which still gets there.
+ */
+function neverBegins(turn: EnteringTurn): boolean {
+  return turn.asksAnew === true && stopperOf(turn) !== undefined;
+}
+
+/**
+ * What a turn hears that stands back for another: to come again later. Stopped meanwhile, it is over
+ * instead, and noted as stopped: put back on its queue, or taken for one that had its say, it would be done
+ * after all, or shown as done.
+ */
+function standBack(
+  threadId: string,
+  runId: string,
+  turn: EnteringTurn,
+): Observable<BaseEvent> {
+  if (!neverBegins(turn))
+    return new Observable((subscriber) =>
+      subscriber.error(new ThreadBusyError()),
+    );
+  stopperOf(turn)?.(() => stoppedBeforeItBegan(runId));
+  return from([
+    { type: EventType.RUN_STARTED, threadId, runId } as BaseEvent,
+    { type: EventType.RUN_FINISHED, threadId, runId } as BaseEvent,
+  ]);
+}
 
 /**
  * The threads whose turn was given up while it was still on its way in ({@link PostgresAgentRunner.windDown}):
@@ -222,6 +275,9 @@ const givenUp = new Set<string>();
 const persisting = new Map<string, Promise<void>>();
 /** The same writes, by thread then run: what {@link whenThreadPersisted} waits for. */
 const persistingByThread = new Map<string, Map<string, Promise<void>>>();
+
+/** How many of a conversation's latest turns {@link PostgresAgentRunner.hold} looks at for ones it missed. */
+const CATCH_UP_RUNS = 50;
 
 /** How long {@link whenRunPersisted} waits for a run's last write before it gives up. */
 export const RUN_PERSIST_WAIT_MS = 5_000;
@@ -282,8 +338,68 @@ function entering(threadId: string): boolean {
 function enteringOthers(threadId: string, runId: string): boolean {
   const runs = enteringRuns.get(threadId);
   if (!runs) return false;
-  for (const other of runs) if (other !== runId) return true;
+  for (const other of runs.keys()) if (other !== runId) return true;
   return false;
+}
+
+/**
+ * A stop for the turns still on their way in, which the runtime's own stop does not see: `tenant`'s on
+ * the thread, or `runId` alone; with `keepOwn` those of the person's own sign-in go on. True when there was
+ * one to stop. The tenant is asked of the turn, because a new conversation has no owner in the index until
+ * its row is written.
+ */
+function stopEntering(
+  threadId: string,
+  tenant: string,
+  { runId, keepOwn }: { runId?: string; keepOwn?: boolean } = {},
+): boolean {
+  let any = false;
+  for (const [id, turn] of enteringRuns.get(threadId) ?? [])
+    if (turn.tenant === tenant && (runId === undefined || runId === id)) {
+      turn[keepOwn ? "cut" : "stopped"] ??= AsyncLocalStorage.snapshot();
+      any ||= !keepOwn || turn.via !== "own";
+    }
+  return any;
+}
+
+/**
+ * Stops that got here before their turn did, by the run id they name. The page sends its two requests
+ * side by side, and the turn's is still being read (who asks, which employee) when the stop is through.
+ * Kept for a minute, the latest thousand; oldest first.
+ */
+const stoppedAhead = new Map<
+  string,
+  { tenant: string; threadId: string; at: number }
+>();
+const STOPPED_AHEAD_MS = 60_000;
+const STOPPED_AHEAD_MAX = 1_000;
+
+function stopAhead(runId: string, tenant: string, threadId: string): void {
+  stoppedAhead.delete(runId);
+  stoppedAhead.set(runId, { tenant, threadId, at: Date.now() });
+  for (const [id, { at }] of stoppedAhead) {
+    if (
+      stoppedAhead.size <= STOPPED_AHEAD_MAX &&
+      Date.now() - at < STOPPED_AHEAD_MS
+    )
+      break;
+    stoppedAhead.delete(id);
+  }
+}
+
+/** Whether `tenant` stopped its turn `runId` before it came in. */
+function wasStoppedAhead(
+  runId: string,
+  tenant: string,
+  threadId: string,
+): boolean {
+  const stop = stoppedAhead.get(runId);
+  return (
+    stop !== undefined &&
+    stop.tenant === tenant &&
+    stop.threadId === threadId &&
+    Date.now() - stop.at < STOPPED_AHEAD_MS
+  );
 }
 
 /** The runtime store's view of a thread: whether a turn runs or stops there, and which. */
@@ -326,6 +442,47 @@ function runIsLive(threadId: string, runId: string): boolean {
 function storeRunning(threadId: string): boolean {
   const store = storeOf(threadId);
   return Boolean(store?.isRunning || store?.stopRequested);
+}
+
+/**
+ * The turns whose conversation is held for them from before they start ({@link PostgresAgentRunner.hold}),
+ * by run id. `started` once the runtime's own `run` has taken the turn; `givenUp` ends it there.
+ */
+const heldRuns = new Map<string, HeldTurn>();
+type HeldTurn = { started: boolean; givenUp: Promise<void> };
+
+/**
+ * How long a stopped turn's conversation stays taken for it to wind down, before it is given up on. A
+ * stop does not reach a tool in the middle of its work, and a command may run for ten minutes: the next
+ * turn starts after it, not beside it.
+ */
+const WIND_DOWN_MS = COMMAND_TIMEOUT_MS.max + 60_000;
+
+/**
+ * Let a held turn be given up on: the runtime then sees its agent end, closes the turn's record like any
+ * stopped one's and is free for the next, whatever a tool that ignores its stop still does.
+ */
+function endsWhenGivenUp(agent: AbstractAgent, givenUp: Promise<void>): void {
+  const runAgent = agent.runAgent;
+  agent.runAgent = (...input) => {
+    agent.runAgent = runAgent;
+    return Promise.race([
+      runAgent.apply(agent, input),
+      givenUp.then(() => ({ result: undefined, newMessages: [] })),
+    ]);
+  };
+}
+
+/**
+ * For a turn that is to end before it begins: the runtime closes it like any stopped one, with what the
+ * person said kept in the thread, and its agent is never asked -- no model, no tool.
+ */
+function neverRuns(agent: AbstractAgent): void {
+  const runAgent = agent.runAgent;
+  agent.runAgent = async () => {
+    agent.runAgent = runAgent;
+    return { result: undefined, newMessages: [] };
+  };
 }
 
 /**
@@ -459,10 +616,12 @@ export type TurnObserver = (turn: FinishedTurn) => void | Promise<void>;
  * - `publishRemoteStop`：本副本未持有目标线程的活跃轮次、但 `thread_run_liveness` 显示同租户其他副本正在执行时，
  *   通过 PostgreSQL `NOTIFY xiongbao_run_stop` 广播停止请求；
  * - `staleMs`：判定 `thread_run_liveness.heartbeat_at` 仍活跃的时间窗（默认 `RUN_STALE_MS`）。
+ * - `windDownMs`：叫停了的一轮最多再占着对话多久（默认 `WIND_DOWN_MS`）。
  */
 export type ReplicaRunCoordination = {
   publishRemoteStop?: (target: RunStopSignal) => Promise<boolean>;
   staleMs?: number;
+  windDownMs?: number;
 };
 
 /**
@@ -482,6 +641,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
   private readonly turnObservers: TurnObserver[] = [];
   private remoteStopPublisher?: ReplicaRunCoordination["publishRemoteStop"];
   private readonly livenessStaleMs: number;
+  private readonly windDownMs: number;
 
   constructor(
     private readonly database: Database,
@@ -513,6 +673,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     this.delivery = createDelivery(database);
     this.remoteStopPublisher = coordination?.publishRemoteStop;
     this.livenessStaleMs = coordination?.staleMs ?? RUN_STALE_MS;
+    this.windDownMs = coordination?.windDownMs ?? WIND_DOWN_MS;
   }
 
   /** 注册或更新跨副本停止广播器（启动顺序允许在 `replicaCoordinator` 初始化后挂载）。 */
@@ -535,6 +696,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
   private async isRemotelyRunning(
     threadId: string,
     excludeRunId?: string,
+    onlyRunId?: string,
   ): Promise<boolean> {
     if (!isTenantFramed()) return false;
     await whenThreadPersisted(threadId);
@@ -552,6 +714,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             sql`now() - make_interval(secs => ${staleSecs})`,
           ),
           ...(excludeRunId ? [ne(threadRunLiveness.runId, excludeRunId)] : []),
+          ...(onlyRunId ? [eq(threadRunLiveness.runId, onlyRunId)] : []),
         ),
       )
       .limit(1);
@@ -881,7 +1044,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     // Whether the turn arrived as a person's own chat request, read here for the same reason (期 2).
     const personChat = personChatRequested();
     // A server-started turn (a nudge, a hand-over, a 退回) that stands back rather than supersede.
-    const idleOnly = onlyOnIdleThreadRequested();
+    const idleOnly =
+      onlyOnIdleThreadRequested() || heldRuns.has(request.input.runId);
     // A queued external employee's card, or else the card of the turn this one carries on.
     const carriedOn = carriedOnCardRef(request.input.runId);
     const adopted = adoptedCard.getStore() ?? carriedOn;
@@ -926,19 +1090,29 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        */
       const threadId = request.threadId;
       const runId = request.input.runId;
-      if (idleOnly && (storeRunning(threadId) || entering(threadId))) {
-        subscriber.error(new ThreadBusyError());
-        return;
-      }
+      // A held turn is on the list already, and may have been stopped since.
+      const arriving: EnteringTurn = enteringRuns.get(threadId)?.get(runId) ?? {
+        tenant,
+      };
+      arriving.asksAnew =
+        (personChat || heldRuns.has(runId)) && !isModelFree(request.agent);
+      if (
+        idleOnly &&
+        (storeRunning(threadId) || enteringOthers(threadId, runId))
+      )
+        return standBack(threadId, runId, arriving).subscribe(subscriber);
       threadSignIns.delete(threadId);
       latestRuns.set(threadId, runId);
-      void signIn.then((via) => {
+      const knownSignIn = signIn.then((via) => {
+        arriving.via = via;
         if (latestRuns.get(threadId) === runId)
           threadSignIns.set(threadId, via);
       });
-      const runs = enteringRuns.get(threadId) ?? new Set<string>();
-      runs.add(runId);
+      const runs = enteringRuns.get(threadId) ?? new Map();
+      runs.set(runId, arriving);
       enteringRuns.set(threadId, runs);
+      if (wasStoppedAhead(runId, tenant, threadId))
+        stopEntering(threadId, tenant, { runId });
       let entered = false;
       const enter = () => {
         if (entered) return;
@@ -1009,6 +1183,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         // The thread's stored history goes into the store before this run is appended after it.
         await this.hydrate();
         await this.claim(request, tenant);
+        // Before the turn begins: a cut that came meanwhile is for some and not for others.
+        await knownSignIn;
         if (idleOnly && (await this.isRemotelyRunning(threadId, runId))) {
           throw new ThreadBusyError();
         }
@@ -1021,6 +1197,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           (via !== "own" || (await ownAlsoEnds(tenant)));
         if (
           (await stopped) ||
+          // Cut while it was being got ready, whatever became of the link since.
+          (arriving.cut && via !== "own") ||
           ((endsWithAccount ||
             via === "xiongbao" ||
             (personChat && (await signInLost))) &&
@@ -1060,6 +1238,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               settledStays,
               voidStays,
               cutSince,
+              arriving,
             ).subscribe(subscriber);
           } catch (thrown) {
             enter();
@@ -1068,12 +1247,15 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         },
         (thrown: unknown) => {
           enter();
-          subscriber.error(thrown);
+          if (thrown instanceof ThreadBusyError)
+            standBack(threadId, runId, arriving).subscribe(subscriber);
+          else subscriber.error(thrown);
         },
       );
       return () => {
         closed = true;
-        enter();
+        // From `stream` on the turn goes on without its caller, and is on its way in until it is taken.
+        if (!inner) enter();
         inner?.unsubscribe();
       };
     });
@@ -1094,7 +1276,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    * id in between.
    */
   private async claim(
-    request: AgentRunnerRunRequest,
+    request: { threadId: string; agent: { agentId?: string } },
     tenant: string,
   ): Promise<void> {
     const { threadId } = request;
@@ -1124,6 +1306,229 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     threadOwners.set(threadId, tenant);
   }
 
+  /**
+   * Take a conversation nobody is using for one turn the server starts by itself, before anything of
+   * that turn is done: before its history is read, its card is opened, or anybody is told it works.
+   * {@link ThreadBusyError} when a turn runs there, is on its way in, or holds it, here or on another
+   * replica; nothing was written then, and the caller tries again later.
+   *
+   * Held until `release`, so of two such turns one starts and the other waits, whichever process each is
+   * in. Two steps, because two things can be asked at once: this process in one synchronous step
+   * (`enteringRuns`), the other replicas under a lock on the conversation for the length of one short
+   * transaction, where the turn's own `thread_run_liveness` row says it is taken. That row is the one the
+   * turn writes when it runs, so a process that dies holding it is found by its heartbeat like any other.
+   *
+   * A person's own message does not ask, and still goes ahead of a turn that holds the conversation: that
+   * turn is refused as it reaches the runtime (`run` treats it as idle-only) and waits like the rest.
+   */
+  async hold(turn: {
+    threadId: string;
+    runId: string;
+    agentId: string;
+  }): Promise<{ release(): Promise<void> }> {
+    const { threadId, runId, agentId } = turn;
+    const tenant = currentTenant();
+    const owner = threadOwners.get(threadId);
+    if (owner !== undefined && owner !== tenant)
+      throw new ThreadUnavailableError();
+    if (storeRunning(threadId) || entering(threadId))
+      throw new ThreadBusyError();
+    const entrants = enteringRuns.get(threadId) ?? new Map();
+    entrants.set(runId, { tenant });
+    enteringRuns.set(threadId, entrants);
+    const { promise: givenUp, resolve: giveUp } = Promise.withResolvers<void>();
+    const held: HeldTurn = { started: false, givenUp };
+    heldRuns.set(runId, held);
+    const letIn = () => {
+      heldRuns.delete(runId);
+      // Started, the turn took itself off the list; the same id is nobody else's.
+      const runs = enteringRuns.get(threadId);
+      runs?.delete(runId);
+      if (runs?.size === 0) enteringRuns.delete(threadId);
+    };
+    let opened: boolean;
+    try {
+      // The turn before this one may still be writing the thread as it left it.
+      await whenThreadPersisted(threadId);
+      await this.hydrate();
+      await this.claim({ threadId, agent: { agentId } }, tenant);
+      opened = await this.takeThread(turn);
+      await this.catchUp(tenant, threadId);
+    } catch (error) {
+      letIn();
+      // The row may be there: the conversation is not left taken by a turn that will not come.
+      if (!(error instanceof ThreadBusyError))
+        await this.leaveThread(tenant, runId, true).catch(() => undefined);
+      throw error;
+    }
+    const heartbeat = setInterval(() => {
+      // From its start on, the turn's own writes are its heartbeat.
+      if (held.started) return;
+      void runAsTenant(tenant, () =>
+        this.database
+          .update(threadRunLiveness)
+          .set({ heartbeatAt: sql`now()` })
+          .where(
+            and(
+              eq(threadRunLiveness.runId, runId),
+              eq(threadRunLiveness.status, "running"),
+            ),
+          ),
+      ).catch((error) => console.error("thread hold not renewed", error));
+    }, FLUSH_EVERY_MS);
+    heartbeat.unref?.();
+    const leave = async () => {
+      clearInterval(heartbeat);
+      try {
+        if (held.started) await whenRunPersisted(runId);
+        await this.leaveThread(tenant, runId, opened && !held.started);
+      } catch (error) {
+        // Its heartbeat has stopped, so the conversation is free again within `RUN_STALE_MS`.
+        console.error("thread hold not given back", threadId, error);
+      } finally {
+        letIn();
+      }
+    };
+    /** The turn is over for its entry, and the runtime still has it: stopped, and winding down. */
+    const windingDown = () => {
+      const store = storeOf(threadId);
+      return (
+        store?.currentRunId === runId &&
+        Boolean(store.isRunning || store.stopRequested)
+      );
+    };
+    let released = false;
+    return {
+      release: async () => {
+        if (released) return;
+        released = true;
+        if (!windingDown()) return leave();
+        // Not waited for by the entry, which has its answer; the next turn waits for it instead.
+        void (async () => {
+          const until = Date.now() + this.windDownMs;
+          while (windingDown() && Date.now() < until) await Bun.sleep(100);
+          if (windingDown()) {
+            console.error(
+              JSON.stringify({ type: "turn-abandoned", threadId, runId }),
+            );
+            giveUp();
+            for (let tries = 0; windingDown() && tries < 500; tries += 1)
+              await Bun.sleep(10);
+          }
+          await leave();
+        })();
+      },
+    };
+  }
+
+  /**
+   * The other replicas' half of {@link hold}: look for a turn alive on the thread and write this one's
+   * rows, one caller at a time. True when the turn's row is new, false when the id already had one.
+   */
+  private async takeThread(turn: {
+    threadId: string;
+    runId: string;
+    agentId: string;
+  }): Promise<boolean> {
+    const { threadId, runId, agentId } = turn;
+    const staleSecs = Math.max(1, this.livenessStaleMs / 1000);
+    return this.database.transaction(async (transaction) => {
+      await transaction.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${`thread:${threadId}`}, 0))`,
+      );
+      const [other] = await transaction
+        .select({ runId: threadRunLiveness.runId })
+        .from(threadRunLiveness)
+        .innerJoin(threadRuns, eq(threadRuns.id, threadRunLiveness.runId))
+        .where(
+          and(
+            eq(threadRuns.threadId, threadId),
+            eq(threadRunLiveness.status, "running"),
+            ne(threadRunLiveness.runId, runId),
+            gt(
+              threadRunLiveness.heartbeatAt,
+              sql`now() - make_interval(secs => ${staleSecs})`,
+            ),
+          ),
+        )
+        .limit(1);
+      if (other) throw new ThreadBusyError();
+      await transaction
+        .insert(threads)
+        .values({ id: threadId, agentId })
+        .onConflictDoNothing();
+      const created = await transaction
+        .insert(threadRuns)
+        .values({ id: runId, threadId, agentId, eventCount: HELD_EVENT_COUNT })
+        .onConflictDoNothing()
+        .returning({ id: threadRuns.id });
+      await transaction
+        .insert(threadRunLiveness)
+        .values({ runId, status: "running" })
+        .onConflictDoUpdate({
+          target: threadRunLiveness.runId,
+          set: { status: "running", heartbeatAt: sql`now()` },
+        });
+      return created.length > 0;
+    });
+  }
+
+  /** The end of {@link takeThread}: a turn that never started leaves no trace, any other is finished. */
+  private async leaveThread(
+    tenant: string,
+    runId: string,
+    neverStarted: boolean,
+  ): Promise<void> {
+    await runAsTenant(tenant, async () => {
+      if (neverStarted)
+        await this.database
+          .delete(threadRuns)
+          .where(and(eq(threadRuns.id, runId), lt(threadRuns.eventCount, 1)));
+      await this.database
+        .update(threadRunLiveness)
+        .set({ status: "finished" })
+        .where(
+          and(
+            eq(threadRunLiveness.runId, runId),
+            eq(threadRunLiveness.status, "running"),
+          ),
+        );
+    });
+  }
+
+  /**
+   * The turns another replica ran in this conversation since this process last knew it, put into the
+   * store: a turn is given the conversation from memory and writes all of it back as it ends, so without
+   * them it would answer without having seen them and then write the thread as if they had not happened.
+   */
+  private async catchUp(tenant: string, threadId: string): Promise<void> {
+    const recent = await this.database
+      .select({
+        id: threadRuns.id,
+        eventCount: threadRuns.eventCount,
+        status: threadRunLiveness.status,
+      })
+      .from(threadRuns)
+      .leftJoin(threadRunLiveness, eq(threadRunLiveness.runId, threadRuns.id))
+      .where(eq(threadRuns.threadId, threadId))
+      .orderBy(desc(threadRuns.createdAt), desc(threadRuns.id))
+      .limit(CATCH_UP_RUNS);
+    const known = new Set(
+      ɵGLOBAL_STORE
+        .peek(threadId)
+        ?.historicRuns.map((run: { runId: string }) => run.runId),
+    );
+    const missed: string[] = [];
+    for (const run of recent) {
+      if (known.has(run.id)) break;
+      if (run.status === "running" || run.eventCount < 1) continue;
+      if (run.id === storeOf(threadId)?.currentRunId) continue;
+      missed.push(run.id);
+    }
+    for (const runId of missed.reverse())
+      await this.adoptClosedRun(tenant, threadId, runId);
+  }
+
   /** The turn itself, once the plan has admitted it. */
   private stream(
     request: AgentRunnerRunRequest,
@@ -1151,6 +1556,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     voidStays = false,
     /** Whether a cut of the person's 熊宝 account since it was accepted ends it. */
     cutSince: () => Promise<boolean | undefined> = async () => false,
+    /** The turn as it came in, which may be stopped before it begins. */
+    arriving: EnteringTurn = { tenant },
   ): Observable<BaseEvent> {
     const { threadId } = request;
     const runId = request.input.runId;
@@ -1163,10 +1570,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
      */
     const busyHere = () =>
       storeRunning(threadId) || enteringOthers(threadId, runId);
-    if (idleOnly && busyHere())
-      return new Observable<BaseEvent>((subscriber) =>
-        subscriber.error(new ThreadBusyError()),
-      );
+    if (idleOnly && busyHere()) return standBack(threadId, runId, arriving);
     // `RunAgentInput` carries no agent id, so the agent instance is the only place it lives; the
     // fallback is honest about a caller that ran an anonymous agent rather than inventing one.
     const agentId = request.agent.agentId ?? "unknown";
@@ -1209,8 +1613,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
      * single-digit milliseconds while `opened` is still behind a device lookup and an INSERT, so its
      * `finished` UPDATE matches no row. Nothing corrects it later, because the turn is already over.
      */
+    // Stopped by now, it opens none of its own: no work is done, and the month is not charged for it.
     const card =
-      this.board && !cardIsTaken
+      this.board && !cardIsTaken && (adopted || !neverBegins(arriving))
         ? Promise.resolve(this.deviceOf?.(agentId, runId))
             .catch(() => null)
             .then((deviceId) =>
@@ -1402,9 +1807,17 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       /*
        * The last word for an idle-only turn, in the same synchronous step as the runtime's `run`: a turn
        * that got in while this one hung itself on the card (or opened one) wins, and this one stands
-       * back -- its hang taken back, its card closed -- instead of superseding it.
+       * back -- its hang taken back, its card closed -- instead of superseding it. So does a stopped turn
+       * that would only end there, when one that came in after it is running: it is over for whoever sent it.
        */
-      if (idleOnly && (!hung || busyHere())) {
+      const overtaken =
+        !idleOnly &&
+        neverBegins(arriving) &&
+        latestRuns.get(threadId) !== runId &&
+        storeRunning(threadId);
+      /** 熊宝 was cut just now, while its card was opened: refused like one cut a moment before (`run`). */
+      const cutOff = !arriving.stopped && neverBegins(arriving);
+      if (cutOff || overtaken || (idleOnly && (!hung || busyHere()))) {
         if (followed && hung)
           void this.delivery
             .detachRun(tenant, followed.id, runId)
@@ -1421,9 +1834,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               }),
             )
             .catch((error) => console.error("task projection failed", error));
-        return new Observable<BaseEvent>((subscriber) =>
-          subscriber.error(new ThreadBusyError()),
-        );
+        if (cutOff)
+          return new Observable<BaseEvent>((subscriber) =>
+            subscriber.error(new ThreadUnavailableError(QUEUED_CUT_REASON)),
+          );
+        return standBack(threadId, runId, arriving);
       }
       /*
        * Open for the delivery tools from here to the turn's end (`finish`, or a stop: `finalize`), with
@@ -1431,6 +1846,13 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        * queued external employee's run left open (`adoptRunnerCard`).
        */
       beginTurn(runId, entryCardRef ?? adopted);
+      const held = heldRuns.get(runId);
+      if (held) {
+        held.started = true;
+        endsWhenGivenUp(request.agent, held.givenUp);
+      }
+      const asStopped = stopperOf(arriving);
+      if (neverBegins(arriving)) neverRuns(request.agent);
       const watch = watchForStop(request.agent, runId, events, {
         ref: entryCardRef ?? cardRef,
         row: workingRow(tenant),
@@ -1443,10 +1865,17 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       } finally {
         entered();
       }
+      if (asStopped) {
+        const stop = () =>
+          void asStopped(() =>
+            super.stop({ threadId, runId, ...storeScope(threadId) }),
+          );
+        if (neverBegins(arriving)) stop();
+        else firstValueFrom(started).then(stop, () => undefined);
+      }
       /*
-       * {@link stopTenant} cannot stop a turn that is still on its way in, nor see one on another replica
-       * that has stored nothing yet. So the turn asks for itself: now that it can be stopped, for an access
-       * that went while its card was being written, and with every heartbeat for whatever was missed.
+       * {@link stopTenant} does not see a turn on another replica that has stored nothing yet. So the turn
+       * asks for itself: now that it can be stopped, and with every heartbeat for whatever was missed.
        */
       const stopIfRevoked = async () => {
         try {
@@ -1492,7 +1921,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             events.push(event);
             if (event.type === EventType.RUN_FINISHED) watch.finished();
             writer.push(event);
-            writer.ensureLiveness();
+            // A held turn's rows are there already, and say it has not begun: its first event does.
+            if (held && events.length === 1) writer.flushSoon();
+            else writer.ensureLiveness();
             if (writer.pending >= FLUSH_EVERY_EVENTS) writer.flushSoon();
           },
           complete: () => {
@@ -1566,7 +1997,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
      * before, never by unsubscribing.
      */
     const kept = new ReplaySubject<BaseEvent>();
-    turn.subscribe(kept);
+    // One that ends before the runtime took it is not on its way in any more either.
+    turn.pipe(finalize(entered)).subscribe(kept);
     // Whoever holds the stream is looking at the thread for as long as they hold it (`thread-viewers.ts`).
     return watched(tenant, threadId, kept.asObservable());
   }
@@ -2019,29 +2451,48 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    * unknown one does. A thread the index does not know yet is left to the parent, which is what a
    * local continuation's own cancellation stops before its write-through lands.
    *
+   * A turn still on its way in (`enteringRuns`) is stopped too, before it begins (`stream`). So is one whose
+   * request is not through to this process yet, when the stop names its run: "no active run" is the answer
+   * then. One that would have stood back for another turn and waited is over as well.
+   *
    * When no local run was stopped and `thread_run_liveness` reports a fresh running turn on another
-   * replica for this tenant, broadcasts `xiongbao_run_stop` over PostgreSQL NOTIFY (路线图 T-15).
+   * replica for this tenant, broadcasts `xiongbao_run_stop` over PostgreSQL NOTIFY (路线图 T-15). The
+   * broadcast names no run, so a stop that does is sent only for a turn that is that run.
    */
-  override async stop(
-    request: AgentRunnerStopRequest,
-  ): Promise<boolean | undefined> {
+  override async stop({
+    keepOwn,
+    ...request
+  }: AgentRunnerStopRequest & {
+    /** Leaves what the person does through their own sign-in ({@link stopTenant}). */
+    keepOwn?: boolean;
+  }): Promise<boolean | undefined> {
     const owner = threadOwners.get(request.threadId);
     if (owner !== undefined && (!isTenantFramed() || owner !== currentTenant()))
       return false;
+    const { threadId, runId } = request;
+    const stoppedEntering =
+      isTenantFramed() &&
+      stopEntering(threadId, currentTenant(), { runId, keepOwn });
+    if (keepOwn && threadSignIns.get(threadId) === "own")
+      return stoppedEntering;
+    if (runId && isTenantFramed() && !runIsLive(threadId, runId))
+      stopAhead(runId, currentTenant(), threadId);
     const stoppedLocally = await super.stop({
       ...request,
       ...storeScope(request.threadId),
     });
     if (stoppedLocally) return stoppedLocally;
     if (isTenantFramed() && this.remoteStopPublisher) {
-      if (await this.isRemotelyRunning(request.threadId)) {
-        return await this.remoteStopPublisher({
+      if (await this.isRemotelyRunning(threadId, undefined, runId)) {
+        const stoppedThere = await this.remoteStopPublisher({
           tenantId: currentTenant(),
           threadId: request.threadId,
+          ...(keepOwn ? { accessLost: "account" as const } : {}),
         });
+        return stoppedThere || stoppedEntering;
       }
     }
-    return stoppedLocally;
+    return stoppedLocally || stoppedEntering;
   }
 
   /**
@@ -2057,24 +2508,29 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     if (accessLost) endRunsAtCut(tenantId);
     if (threadOwners.get(threadId) !== tenantId) return false;
     if (!storeRunning(threadId) && !entering(threadId)) return false;
-    if (accessLost === "account" && threadSignIns.get(threadId) === "own")
-      return false;
-    const stop = () =>
-      runAsTenant(tenantId, () =>
+    const keepOwn = accessLost === "account";
+    const stop = async () => {
+      const stoppedEntering = stopEntering(threadId, tenantId, { keepOwn });
+      if (keepOwn && threadSignIns.get(threadId) === "own")
+        return stoppedEntering;
+      const running = await runAsTenant(tenantId, () =>
         super.stop({ threadId, ...storeScope(threadId) }),
       );
-    return Boolean(await (accessLost ? stoppingForLostAccess(stop) : stop()));
+      return Boolean(running) || stoppedEntering;
+    };
+    return accessLost ? stoppingForLostAccess(stop) : stop();
   }
 
   /**
    * 停下一个租户正在跑的每一轮：聊天、看板和定时任务都经过这里。熊宝账号停用时用，对话留着，只是不再往下跑。
    *
    * 本副本的看内存（还没写下存活行的也算），别的副本的看 `thread_run_liveness`，再各走一遍 {@link stop}。
-   * 已经收下、还没跑起来的，和别的副本上还没写下存活行的，这里停不到；每一轮开跑时和跑着时会自己问（`stream`
-   * 里的 `stopIfRevoked`），所以要先停人、再来停这些。
+   * 别的副本上还没写下存活行的，这里停不到；每一轮开跑时和跑着时会自己问（`stream` 里的 `stopIfRevoked`），
+   * 所以要先停人、再来停这些。
    * 答停下了几轮。
    *
    * `keepOwn`：只断开熊宝账号这条登录的路时用，凭原来的登录跑着的（{@link threadSignIns}）留下，看不出来的一样停。
+   * 还在进来的先记着，它是凭哪种登录来的要等它到了才知道（{@link EnteringTurn}）。
    * 别的副本上的是凭哪种登录跑的，只有它那边知道：把为什么停一起传过去，由它自己看（{@link stopFromRemote}）。
    */
   async stopTenant(
@@ -2088,6 +2544,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           owner === tenantId &&
           (storeRunning(threadId) || entering(threadId))
         )
+          running.add(threadId);
+      // 新对话还没写进库，归属表里查不到它的主人：还在进来的，看是谁带进来的。
+      for (const [threadId, turns] of enteringRuns)
+        if ([...turns.values()].some(({ tenant }) => tenant === tenantId))
           running.add(threadId);
       const staleSecs = Math.max(1, this.livenessStaleMs / 1000);
       const rows = await this.database
@@ -2105,11 +2565,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           ),
         );
       const stopped = await Promise.all([
-        ...[...running]
-          .filter((id) => !keepOwn || threadSignIns.get(id) !== "own")
-          .map((threadId) =>
-            stoppingForLostAccess(() => this.stop({ threadId })),
-          ),
+        ...[...running].map((threadId) =>
+          stoppingForLostAccess(() => this.stop({ threadId, keepOwn })),
+        ),
         ...rows
           .filter(({ threadId }) => !running.has(threadId))
           .map(({ threadId }) =>

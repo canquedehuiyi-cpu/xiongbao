@@ -108,6 +108,7 @@ import {
   COMPACTION_DONE_EVENT,
   COMPACTION_FAILED_EVENT,
 } from "../threads/compaction";
+import { conversationBusy } from "../threads/one-at-a-time";
 import { roundHungByEntry } from "../threads/unattended-card";
 import type { WorkQueue } from "../work/queue";
 import {
@@ -3150,6 +3151,8 @@ export function createGroupConversations(deps: {
           if (off) return { replyText: "" };
           throw error;
         }
+        // Another turn has the Bot's conversation: nothing ran, and the row waits for the next try.
+        if (conversationBusy(error)) throw error;
         if (error instanceof HeadlessToolSuspension)
           await deps.store.finish(row.id, "", "waiting", {
             ...error.waiting,

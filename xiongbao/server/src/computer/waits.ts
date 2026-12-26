@@ -6,6 +6,7 @@ import { accessLost, accessNotRevoked } from "../tenant/access";
 import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
 import { withWorkSignIn } from "../tenant/sign-in-frame";
 import { workingFrom } from "../tenant/working-since";
+import { conversationBusy } from "../threads/one-at-a-time";
 import { carriedOn } from "../threads/stopped-runs";
 import { endsWaitAtCut } from "./account-cut";
 import type { ComputerSeat } from "./computer-key";
@@ -427,12 +428,14 @@ export function createComputerWaitSweep(deps: {
             carriedOn(wait.id);
           } catch (error) {
             // Not a try: their account is disabled now. It ends with its card as they come back
-            // (tenant/void-waiting.ts); one still here after that is given up like any other.
+            // (tenant/void-waiting.ts); one still here after that is given up like any other. Nor is one
+            // that found another turn in the conversation: nothing of it ran.
             const { ownerUserId } = wait;
             if (
-              await workingFrom(ownerUserId, new Date(), () =>
+              conversationBusy(error) ||
+              (await workingFrom(ownerUserId, new Date(), () =>
                 workVoided(ownerUserId),
-              )
+              ))
             ) {
               await deps.store.release(wait.id);
               return;
