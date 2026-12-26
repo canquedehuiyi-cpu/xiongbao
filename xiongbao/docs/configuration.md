@@ -771,7 +771,7 @@ A directory such as Okta or Entra ID can create, update and remove people throug
 | ------------------------ | ----------------------------------------------------------------------------------------------------------- |
 | `SCIM_BEARER_TOKEN`      | The token the directory sends as a bearer token. Setting it switches SCIM on.                              |
 | `SCIM_BEARER_TOKEN_NEXT` | Optional second token accepted beside the first, so the directory can move to a new one before the old one is removed. |
-| `SCIM_CONNECTION_ID`     | The name of the directory connection. Defaults to `directory`.                                             |
+| `SCIM_CONNECTION_ID`     | The name of the directory connection. Defaults to `directory`. Do not change it once a directory is connected; see below. |
 | `SCIM_SIGN_IN_PROVIDER`  | Which company sign-in the directory's people use: `okta`, `microsoft`, or the id a SAML or OIDC provider was registered under. Needed for anybody the directory creates to sign in. |
 
 Under `SIGNUP_MODE=invite`, connecting a directory also closes the company sign-in to people the
@@ -786,6 +786,22 @@ and network policies read. Deactivating or deleting someone in the directory end
 deny-lists the address, retires the connector credentials they granted and their linked accounts
 (see Linked accounts), and stops their Bots' computers. Reactivating them lifts a deny-list entry
 SCIM wrote, never one an administrator wrote.
+
+**Before you connect a directory:**
+
+- Have a second administrator, best one the directory does not manage. The directory can deactivate the
+  only administrator, and nothing here prevents that or warns of it. To get back in, reactivate them there,
+  or put a colleague's address in `INITIAL_ADMIN_EMAILS` and restart: that colleague is an administrator
+  from their next sign-in.
+- Set up that company's sign-in only once. If the same Okta is in the environment and registered on the
+  admin screen too, the directory goes by the one `SCIM_SIGN_IN_PROVIDER` names. Somebody who last signed
+  in through the other one, and whose address here is not the directory's, is not recognised, and stays
+  signed in when the directory deactivates them.
+- Settle on `SCIM_CONNECTION_ID`. Under another name the directory counts as another one, and the people of
+  the first still count as active: it is told that somebody was deactivated while they stay signed in. If the
+  name was changed already, remove people here as well when they leave.
+- Settle on the provider's issuer. If it changes, for example because Okta moves to your own domain, people
+  who signed in before are refused although their id is the same.
 
 **The directory and the sign-in have to call a person by the same id.** The first time somebody the
 directory created signs in, they are matched by the `externalId` the directory sent, never by their
@@ -826,6 +842,8 @@ addresses. These are left for an administrator:
   they were. Remove them here to end that.
 - If the directory gives that person another `externalId`, or the setting is changed, while they are
   deactivated, reactivating them restores only the directory's own person. Restore the other address here.
+- If the directory gives that person another `externalId` before it deactivates them, or in the same request,
+  the account they use stays open. Remove them here when they leave.
 - If a registered sign-in was removed and added again under another name, somebody who has not signed in
   since is not found by it. Remove them here when they leave.
 - With Microsoft Entra registered by OIDC, a deactivation or reactivation finds the account they use only
