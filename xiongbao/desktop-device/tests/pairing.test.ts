@@ -6,16 +6,22 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  codeTaken,
+  describeFailedTry,
   describeState,
   forgetServer,
   forgetWarning,
   normalizeServer,
   screenFor,
-  stoppedByCode,
   submitPairing,
+  triedWell,
   validatePairing,
 } from "../ui/pairing.js";
+
+const shell = readFileSync(
+  join(import.meta.dir, "../src-tauri/src/supervise.rs"),
+  "utf8",
+);
+const page = readFileSync(join(import.meta.dir, "../ui/main.js"), "utf8");
 
 const form = {
   server: " https://bot.example.com/ ",
@@ -169,6 +175,9 @@ test("changing the server says what is lost, and nothing about a device record t
   expect(forgetWarning(true)).toContain("「设置 › 电脑与设备」里手动移除");
   expect(forgetWarning(true)).toContain("不会给别的账号用");
   expect(forgetWarning(false)).not.toContain("设备");
+  // What comes back is said only where it does.
+  expect(forgetWarning(true, true)).toContain("连回原来的账号");
+  expect(forgetWarning(true)).not.toContain("连回原来的账号");
 });
 
 test("every state the shell reports has words, matching the tray's", () => {
@@ -184,6 +193,14 @@ test("every state the shell reports has words, matching the tray's", () => {
     text: "出错：boom",
     tone: "bad",
   });
+  // A try to connect says so itself, on the tray too.
+  expect(
+    describeState({
+      state: "failed",
+      message: "没有连上：boom",
+      before: "kept",
+    }),
+  ).toEqual({ text: "没有连上：boom", tone: "bad" });
   expect(describeState({ state: "unpaired" }).text).toBe("未配对");
 });
 
@@ -202,66 +219,110 @@ test("changing the server asks the shell to forget the pairing and reports a ref
   ).toBe("无法清除原来的配对记录：拒绝访问");
 });
 
-test("a code counts as taken from the first state after the try, connected yet or not", () => {
+test("a try counts as worked from the first state after it, connected yet or not", () => {
   for (const state of ["starting", "online", "offline", "restarting"])
-    expect(codeTaken({ state: { state } })).toBe(true);
-  // While it is tried, after a refusal, and with nothing paired at all, it was not.
-  for (const state of ["pairing", "failed", "stopped", "unpaired"])
-    expect(codeTaken({ state: { state } })).toBe(false);
+    expect(triedWell({ state: { state } })).toBe(true);
+  // What goes wrong later is not about the try any more, and the shell then says nothing of before.
+  expect(triedWell({ state: { state: "failed" } })).toBe(true);
+  // While it is tried, after a refusal, and with nothing paired at all, it did not.
+  for (const state of ["pairing", "stopped", "unpaired"])
+    expect(triedWell({ state: { state } })).toBe(false);
+  for (const before of ["untouched", "kept", "ended", "unsure"])
+    expect(triedWell({ state: { state: "failed", before } })).toBe(false);
   // The states are the shell's own names, and a try is told apart from an ordinary start.
-  const shell = readFileSync(
-    join(import.meta.dir, "../src-tauri/src/supervise.rs"),
-    "utf8",
-  );
   for (const state of ["Starting", "Online", "Offline", "Restarting"])
     expect(shell).toContain(`State::${state}`);
   expect(shell).toContain("shared.set(if pairing {");
-  // Once it was taken, whatever goes wrong is not said at the form any more.
-  const page = readFileSync(join(import.meta.dir, "../ui/main.js"), "utf8");
-  expect(page).toContain("if (codeTyped && codeTaken(view)) {");
+  // The button's try too: whoever pressed it stays at the step until it worked.
+  expect(page).toContain("if (triedBy && triedWell(view)) {");
+  expect(page).toContain('triedBy = "button";');
+  expect(page).toContain('triedBy = "code";');
 });
 
-test("a refused code says that the connection there was has stopped too, and offers the way back", () => {
-  const failed = {
-    state: "failed",
-    message: "配对失败：该配对码无效或已过期。",
-  };
-  expect(stoppedByCode({ paired: true, state: failed }, true)).toBe(true);
-  // The try never got as far as the code: the connection was stopped for it all the same.
-  const unstarted = {
-    state: "failed",
-    message: "无法启动设备端服务：os error 740",
-  };
-  expect(stoppedByCode({ paired: true, state: unstarted }, true)).toBe(true);
-  // One that never had a connection lost none; and the button says it on the status page.
-  expect(stoppedByCode({ paired: false, state: failed }, true)).toBe(false);
-  expect(stoppedByCode({ paired: true, state: failed }, false)).toBe(false);
-  // The code was taken and this computer is on its account now: nothing from before to go back to.
-  const shell = readFileSync(
-    join(import.meta.dir, "../src-tauri/src/supervise.rs"),
-    "utf8",
-  );
-  for (const words of ['"配对失败：', '"配对失败，', '"无法启动设备端服务：'])
-    expect(shell).toContain(words);
-  for (const message of [
-    "设备端服务连续 5 次异常退出，已停止自动重启。日志：runner.log",
-    "设备端服务拒绝启动。",
-  ])
-    expect(
-      stoppedByCode(
-        { paired: true, state: { state: "failed", message } },
-        true,
-      ),
-    ).toBe(false);
-  for (const state of ["online", "pairing", "starting", "offline"])
-    expect(stoppedByCode({ paired: true, state: { state } }, true)).toBe(false);
-  const page = readFileSync(join(import.meta.dir, "../ui/index.html"), "utf8");
-  const form = page.slice(page.indexOf('<form id="form">'));
-  const said = form.slice(0, form.indexOf("</form>"));
-  expect(said).toContain('<div id="form-stopped" hidden>');
-  expect(said).toContain("这台电脑原来的连接也停了");
+const tried = (before: string, paired = true, byCode = false) =>
+  describeFailedTry({ paired, state: { state: "failed", before } }, byCode);
+
+test("a try that did not work says what became of the connection there was, and offers the way back only where there is one", () => {
+  for (const before of ["untouched", "kept"]) {
+    expect(tried(before)?.restore, before).toBe(true);
+    expect(tried(before)?.text, before).toContain("这次没连上不影响它");
+    expect(tried(before)?.text, before).toContain("「恢复原来的连接」");
+  }
+  expect(tried("ended")?.restore).toBe(false);
+  expect(tried("ended")?.text).toContain("恢复不了");
+  expect(tried("ended")?.text).not.toContain("「恢复原来的连接」");
+  // Not known, and a word this window does not have: said as it is, and it may be tried.
+  for (const before of ["unsure", "something-new"]) {
+    expect(tried(before)?.restore, before).toBe(true);
+    expect(tried(before)?.text, before).toContain("说不准");
+  }
+  // One that never had a connection lost none.
+  for (const before of ["untouched", "kept", "ended", "unsure"])
+    expect(tried(before, false), before).toEqual({ text: "", restore: false });
+});
+
+test("a typed code is spoken of to whoever typed it, and to nobody who only pressed the button", () => {
+  expect(tried("kept", true, true)?.text).toContain("配对码已经用掉了");
+  expect(tried("ended", false, true)?.text).toContain("换一个新的");
+  expect(tried("unsure", true, true)?.text).toContain("可能已经用掉");
+  // Not taken: whether it is still good is what the refusal itself says.
+  expect(tried("untouched", true, true)?.text).not.toContain("配对码");
+  for (const before of ["untouched", "kept", "ended", "unsure"])
+    for (const paired of [true, false])
+      expect(tried(before, paired)?.text, before).not.toContain("配对码");
+});
+
+test("whatever is not a try that failed has nothing from before to speak of", () => {
+  for (const state of ["online", "pairing", "starting", "offline", "stopped"])
+    expect(describeFailedTry({ paired: true, state: { state } }, true)).toBe(
+      null,
+    );
+  // The code was taken, and the service then failed: this computer is on its new account.
+  expect(
+    describeFailedTry({ paired: true, state: { state: "failed" } }, true),
+  ).toBe(null);
+  // The shell has these four, and no fifth.
+  const list = shell.match(/pub enum Before \{([\s\S]*?)\n\}/)?.[1] ?? "";
+  expect(
+    [...list.matchAll(/^ {4}([A-Z][a-z]+),$/gm)].map((name) =>
+      (name[1] ?? "").toLowerCase(),
+    ),
+  ).toEqual(["untouched", "kept", "ended", "unsure"]);
+});
+
+test("the reason, the way back and the next try are at the form, at the step and on the status page", () => {
+  const html = readFileSync(join(import.meta.dir, "../ui/index.html"), "utf8");
+  const part = (from: string, to: string) =>
+    html.slice(html.indexOf(from)).split(to)[0] ?? "";
+  const form = part('<form id="form">', "</form>");
+  const step = part('<div id="connect-decide">', "</section>");
+  const status = part('<section id="status"', "</section>");
+  for (const [where, ids] of [
+    [form, ["form-error", "form-stopped-text", "form-restart"]],
+    [step, ["connect-error", "connect-stopped", "connect-restore"]],
+    [status, ["status-stopped", "status-again", "restart"]],
+  ] as const)
+    for (const id of ids) expect(where).toContain(`id="${id}"`);
   // It submits nothing, and does not look like the main button of the form.
-  expect(said).toContain(
+  expect(form).toContain(
     '<button id="form-restart" type="button" class="quiet">',
   );
+  // Read before either button is reached.
+  expect(step.indexOf("connect-stopped")).toBeLessThan(
+    step.indexOf('id="connect-yes"'),
+  );
+});
+
+test("nothing a person reads in the window is a command line", () => {
+  const runner = readFileSync(
+    join(import.meta.dir, "../../runner/src/index.ts"),
+    "utf8",
+  );
+  const said = [...runner.matchAll(/"([^"\n]*[\u4e00-\u9fff][^"\n]*)"/g)].map(
+    (words) => words[1] ?? "",
+  );
+  expect(said.length).toBeGreaterThan(5);
+  // What begins with an argument is about that argument, for whoever typed it in a terminal.
+  for (const words of said.filter((words) => !words.startsWith("--")))
+    expect(words).not.toMatch(/(^|[^\w-])--?[a-z]/);
 });

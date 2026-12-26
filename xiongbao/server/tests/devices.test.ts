@@ -386,7 +386,37 @@ test("a computer is told whose it is: the same for the same person, another for 
   // It names nobody.
   expect(a).not.toContain("person-a");
   // Two ids that read the same when put together are still two people.
-  expect(accountName("ab", "c")).not.toBe(accountName("a", "bc"));
+  expect(accountName("ab", "c", null)).not.toBe(accountName("a", "bc", null));
+});
+
+test("without a sign-in everybody has one id: another server at the same address is still another account", async () => {
+  const deviceId = `${suite}-single`;
+  const person = `${suite}-local`;
+  const made = async (createdAt: Date) => {
+    await runAsTenant("platform", async () => {
+      await database.delete(users).where(eq(users.id, person));
+      await database.insert(users).values({
+        id: person,
+        email: `${person}@example.test`,
+        name: "Local",
+        createdAt,
+      });
+    });
+    const paired = await register({ tenantId: tenant, person, deviceId });
+    expect(paired.status).toBe(201);
+    const { account, token = "" } = paired.body;
+    // Told the same when it is paired and whenever it connects.
+    expect((await store.deviceForToken(token))?.account).toBe(account ?? "");
+    return account;
+  };
+  const one = new Date("2026-03-01T08:00:00.123Z");
+  const first = await made(one);
+  expect(await made(new Date("2026-04-02T09:30:00.456Z"))).not.toBe(first);
+  // The first one's database, restored: the same account.
+  expect(await made(one)).toBe(first);
+  await runAsTenant("platform", () =>
+    database.delete(users).where(eq(users.id, person)),
+  );
 });
 
 test("a computer paired by nobody known is told nothing, so it shares nothing on a guess", async () => {
@@ -434,7 +464,7 @@ test("a device app that would hand one account's folders to the next is told to 
     // One that is refused takes nothing from the one that is connected.
     expect((await register(first, saying)).status).toBe(409);
     expect(await store.deviceForToken(updated.body.token ?? "")).toMatchObject({
-      account: accountName(tenant, "person-a"),
+      account: accountName(tenant, "person-a", null),
     });
     await runAsTenant(tenant, () =>
       database

@@ -20,7 +20,7 @@ export type Result = {
 export function fakeDeployment(
   /**
    * `names: false` is a server from before it said whose computer it is. `accepted` runs when a code
-   * was spent and the computer has not heard so yet.
+   * was spent and the computer has not heard so yet; a response it gives is answered instead.
    */
   options: { names?: boolean; accepted?: () => unknown } = {},
 ) {
@@ -66,7 +66,8 @@ export function fakeDeployment(
         minted += 1;
         const token = `obot_dev_${person}_${minted}`;
         owners.set(token, person);
-        await options.accepted?.();
+        const instead = await options.accepted?.();
+        if (instead instanceof Response) return instead;
         return Response.json({ token, ...account(person) }, { status: 201 });
       }
       const token = url.searchParams.get("token") ?? "";

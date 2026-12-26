@@ -17,7 +17,7 @@ const { stopped, told, untold } = CUT_MARKS;
 export const DROPPED_TURN =
   "之前排队的这件活还没开始，熊宝账号就停用或注销了，已经作废，不会自己开始。需要的话请重新交代一次。";
 export const TURN_OF_REMOVED_COMPUTER =
-  "之前排队的这件活还没开始，那台电脑就被移除了，已经作废，不会自己开始。需要的话请重新交代一次。";
+  "之前排队的这件活还没开始，那台电脑就被移除、换了账号或换了服务器地址，已经作废，不会自己开始。需要的话请重新交代一次。";
 
 /**
  * 熊宝账号断开或停用时，外部员工手上的活也收回来：还排着队的作废，不然电脑一连上就自己开始；已经交给电脑的记一笔，
@@ -54,7 +54,7 @@ export async function takeBackAcpTurns(
 }
 
 /**
- * 电脑被移除了，外部员工排着队等它的活也作废：这台电脑以后重新配对，也不会自己开始（`devices/queue.ts` 的
+ * 电脑被移除或换了账号，外部员工排着队等它的活也作废：这台电脑以后重新配对，也不会自己开始（`devices/queue.ts` 的
  * `dropWaiting`）。已经交给它的不在这里管。
  */
 export async function dropAcpTurnsOf(
