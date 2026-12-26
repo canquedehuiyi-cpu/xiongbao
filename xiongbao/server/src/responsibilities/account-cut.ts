@@ -70,6 +70,32 @@ export async function lockGoals(
 }
 
 /**
+ * 本人已经答完，答案还没交给那一轮，熊宝账号就断开了：断开时它既不算在等，也没排着队，没人收。在这里收，原因同上。
+ * 答这一轮是不是这样收掉的。在这个人自己的帧里调。
+ */
+export async function endAnsweredRun(
+  database: Pick<Database, "update">,
+  runId: string,
+): Promise<boolean> {
+  const ended = await database
+    .update(responsibilityRuns)
+    .set({
+      status: "skipped",
+      error: QUEUED_CUT_REASON,
+      finishedAt: new Date(),
+      waiting: null,
+    })
+    .where(
+      and(
+        eq(responsibilityRuns.id, runId),
+        eq(responsibilityRuns.status, "waiting"),
+      ),
+    )
+    .returning({ id: responsibilityRuns.id });
+  return ended.length > 0;
+}
+
+/**
  * 绑着的熊宝账号断开时，本人已经答过、正排着队要接着做的那些轮长期目标到此为止，写明原因。`keepOwn`：凭原来的登录
  * 安排的照常接着做。在这个人自己的帧里、和断开同一笔事务里调；答提交以后要做的事：关掉看板上的卡，在原来的对话里说一声。
  */

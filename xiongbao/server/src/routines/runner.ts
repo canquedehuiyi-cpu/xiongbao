@@ -68,6 +68,8 @@ export type WaitingFiring = {
 export const STILL_WAITING_REASON =
   "上一次还在等这段对话空出来，这次不再重复排队。";
 
+export const ROUTINE_PAUSED_REASON = "这个例行任务停用了，这次没有执行。";
+
 /**
  * How much of a failure's reason the channel notification carries.
  *
@@ -79,7 +81,7 @@ export const STILL_WAITING_REASON =
 const MAX_NOTIFIED_REASON = 160;
 
 /** Consecutive failed firings after which a routine stops being fired at all. */
-const FATIGUE_LIMIT = 10;
+export const FATIGUE_LIMIT = 10;
 
 /**
  * What a card closed by the fatigue rule carries in `tasks.deliverable_ref` (spec C3).
@@ -261,7 +263,7 @@ export function createRoutineRunner(options: {
       await routineStore.finishRun(
         routineRunId,
         "skipped",
-        "the routine is paused",
+        context.accountPausedAt ? WORK_CUT_REASON : ROUTINE_PAUSED_REASON,
       );
       return;
     }
