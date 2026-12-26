@@ -21,6 +21,10 @@ import type { TurnRunner } from "../src/routines/runner";
 import { DISPATCH_LEDGER_KIND } from "../src/tasks/reclaim";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
 import { configureQueuedSignIn } from "../src/tenant/sign-in-frame";
+import {
+  NEVER_FREE_REASON,
+  WAIT_AT_MOST_MS,
+} from "../src/threads/one-at-a-time";
 import type { WorkItem } from "../src/work/queue";
 
 /**
@@ -57,6 +61,8 @@ function harness(
     runTurn?: TurnRunner;
     quotaFull?: boolean;
     noModel?: boolean;
+    hold?: ChannelDispatchDeps["hold"];
+    stillWanted?: ChannelDispatchDeps["stillWanted"];
   } = {},
 ) {
   const checked: string[] = [];
@@ -98,6 +104,14 @@ function harness(
         item.finished = true;
         return true;
       },
+      async release({ key, uncounted, payload }) {
+        const item = items.get(key);
+        if (!item || item.finished) return false;
+        if (uncounted) item.attempts -= 1;
+        item.payload = { ...item.payload, ...payload };
+        return true;
+      },
+      renew: async () => true,
     },
     board: {
       async opened(input) {
@@ -151,6 +165,8 @@ function harness(
     busy: async (threadId, value) => {
       busy.push([threadId, value]);
     },
+    ...(options.hold ? { hold: options.hold } : {}),
+    ...(options.stillWanted ? { stillWanted: options.stillWanted } : {}),
     modelNotConnected: async (agentId) => {
       checked.push(agentId);
       return options.noModel ? new ModelNotConnectedError() : null;
@@ -569,4 +585,185 @@ test("the route answers 202, 404, 400 as the story needs", async () => {
       })
     ).status,
   ).toBe(400);
+});
+
+/** What the runner throws when another turn has the conversation. */
+const taken = () =>
+  Object.assign(new Error("Thread already running"), {
+    name: "ThreadBusyError",
+  });
+
+test("a dispatch whose conversation is in use waits: nothing is run, said, closed or counted", async () => {
+  let free = false;
+  let released = 0;
+  const held: string[] = [];
+  const { service, items, cards, said, busy, turns } = harness({
+    hold: async ({ threadId, runId }) => {
+      if (!free) throw taken();
+      held.push(`${threadId} ${runId}`);
+      return {
+        release: async () => {
+          released += 1;
+        },
+      };
+    },
+  });
+  const { runId } = await submit(service, {
+    id: "m1",
+    agentId: "reviewer",
+    text: "@阿审 看一下",
+  });
+
+  expect(await service.sweep()).toBe(true);
+  const since = items.get(runId)?.payload.waitingSince;
+  expect(since).toBeNumber();
+  expect(await service.sweep()).toBe(true);
+  expect(items.get(runId)).toMatchObject({ attempts: 0, finished: false });
+  // Since the first time it was refused, not since the last.
+  expect(items.get(runId)?.payload.waitingSince).toBe(since);
+  expect(cards.get("task-1")?.status).toBe("running");
+  expect({ turns, said, busy }).toEqual({ turns: [], said: [], busy: [] });
+
+  free = true;
+  expect(await service.sweep()).toBe(true);
+  expect(turns).toHaveLength(1);
+  expect(held).toEqual([`${CHANNEL.threadId} ${runId}`]);
+  expect(released).toBe(1);
+  expect(items.get(runId)?.finished).toBe(true);
+  expect(cards.get("task-1")?.status).toBe("awaiting_review");
+  expect(busy).toEqual([
+    [CHANNEL.threadId, true],
+    [CHANNEL.threadId, false],
+  ]);
+});
+
+test("a person who writes as the dispatch is about to start goes first, and it waits like any other", async () => {
+  let refusals = 1;
+  let released = 0;
+  const { service, items, cards, said, turns } = harness({
+    hold: async () => ({
+      release: async () => {
+        released += 1;
+      },
+    }),
+    runTurn: async () => {
+      if (refusals-- > 0) throw taken();
+      return { replyText: "看完了" };
+    },
+  });
+  const { runId } = await submit(service, {
+    id: "m1",
+    agentId: "reviewer",
+    text: "@阿审 看一下",
+  });
+
+  await service.sweep();
+  expect(items.get(runId)).toMatchObject({ attempts: 0, finished: false });
+  expect(said).toEqual([]);
+  expect(released).toBe(1);
+  await service.sweep();
+  expect(turns).toHaveLength(2);
+  expect(released).toBe(2);
+  expect(cards.get("task-1")?.status).toBe("awaiting_review");
+});
+
+test("one that already waits loses nothing to a dropped connection; one that has begun is never done twice", async () => {
+  let down: "asking" | "holding" | undefined;
+  const lost = () => {
+    throw new Error("connection lost");
+  };
+  let free = false;
+  const { service, items, cards, turns } = harness({
+    hold: async () => {
+      if (down === "holding") lost();
+      if (!free) throw taken();
+      return { release: async () => undefined };
+    },
+    stillWanted: async () => {
+      if (down === "asking") lost();
+      return true;
+    },
+    runTurn: async () => lost(),
+  });
+  const { runId } = await submit(service, {
+    id: "m1",
+    agentId: "reviewer",
+    text: "@阿审 看一下",
+  });
+  await service.sweep();
+  for (down of ["asking", "holding"] as const) {
+    await service.sweep();
+    expect(items.get(runId)).toMatchObject({ attempts: 0, finished: false });
+    expect(cards.get("task-1")?.status).toBe("running");
+  }
+  expect(turns).toEqual([]);
+
+  down = undefined;
+  free = true;
+  await service.sweep();
+  expect(turns).toHaveLength(1);
+  expect(items.get(runId)?.finished).toBe(true);
+  expect(cards.get("task-1")?.status).toBe("failed");
+});
+
+test("a dispatch called off while it waited is let go without a word", async () => {
+  let wanted = true;
+  const { service, items, cards, said, turns } = harness({
+    hold: async () => {
+      throw taken();
+    },
+    stillWanted: async (tenantId, runId) =>
+      wanted ||
+      tenantId !== OWNER.id ||
+      runId !== dispatchRunId(OWNER.id, CHANNEL.id, "m1"),
+  });
+  const { runId } = await submit(service, {
+    id: "m1",
+    agentId: "reviewer",
+    text: "@阿审 看一下",
+  });
+  await service.sweep();
+  expect(items.get(runId)?.finished).toBe(false);
+
+  wanted = false;
+  const card = cards.get("task-1");
+  if (card) card.status = "cancelled";
+  await service.sweep();
+  expect(items.get(runId)?.finished).toBe(true);
+  expect(card?.status).toBe("cancelled");
+  expect({ turns, said }).toEqual({ turns: [], said: [] });
+});
+
+test("a dispatch whose conversation never comes free is closed after two hours, and the person is told", async () => {
+  const { service, items, cards, said, turns } = harness({
+    hold: async () => {
+      throw taken();
+    },
+  });
+  const { runId } = await submit(service, {
+    id: "m1",
+    agentId: "reviewer",
+    text: "@阿审 看一下",
+  });
+  await service.sweep();
+  const item = items.get(runId);
+  if (!item) throw new Error("nothing queued");
+  item.payload = {
+    ...item.payload,
+    waitingSince: Date.now() - WAIT_AT_MOST_MS + 60_000,
+  };
+  await service.sweep();
+  expect(item.finished).toBe(false);
+
+  item.payload = {
+    ...item.payload,
+    waitingSince: Date.now() - WAIT_AT_MOST_MS,
+  };
+  await service.sweep();
+  expect(item.finished).toBe(true);
+  expect(turns).toEqual([]);
+  expect(cards.get("task-1")?.status).toBe("failed");
+  expect(said.map(({ text }) => text)).toEqual([
+    `阿审 没有开始这次任务：${NEVER_FREE_REASON}`,
+  ]);
 });

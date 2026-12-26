@@ -4,6 +4,7 @@ import { computerWaits } from "../db/schema/computer-waits";
 import { consentGiven } from "../legal/gate";
 import { runAsTenant } from "../tenant/context";
 import { withWorkSignIn } from "../tenant/sign-in-frame";
+import { conversationBusy } from "../threads/one-at-a-time";
 import { carriedOn } from "../threads/stopped-runs";
 import { endsWaitAtCut } from "./account-cut";
 import type { ComputerSeat } from "./computer-key";
@@ -421,6 +422,11 @@ export function createComputerWaitSweep(deps: {
             await deps.store.finish(wait.id);
             carriedOn(wait.id);
           } catch (error) {
+            // Another turn has the conversation: nothing ran, and it is no failed try.
+            if (conversationBusy(error)) {
+              await deps.store.release(wait.id);
+              return;
+            }
             const gaveUp = await deps.store.retry(wait.id);
             log({
               type: gaveUp ? "computer-wait-abandoned" : "computer-wait-retry",
