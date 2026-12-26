@@ -823,6 +823,35 @@ test("a connection that is cut off does not make what was replaced the latest", 
   }
 });
 
+test("what was replaced and is then worked in again, by the token it was left with, is not passed over later", () => {
+  // Two files with a token (`--state`), one account, and a server that did not name it for a while.
+  for (const kept of [true, false]) {
+    const pc = shared();
+    const between = pc.connect("token-yi-b", undefined);
+    pc.fill("新");
+    pc.accounts.choseAgain(between.id, "folders");
+    pc.accounts.choseAgain(between.id, "apps");
+    pc.accounts.named(between.id, "yi");
+    if (!kept) {
+      createRootRegistry({ dataDir: pc.dataDir }).remove("新");
+      createAppRegistry({ dataDir: pc.dataDir }).remove("新");
+      for (const folder of ["runner-workspace", "runner-projects"])
+        rmSync(join(pc.dataDir, folder), { recursive: true });
+      rmSync(pc.places.profileRoot, { recursive: true });
+    }
+    pc.settle("token-yi");
+    expect(pc.open()).toEqual(allOf("乙"));
+    pc.connect("token-yi-2", "yi");
+    pc.connect("token-jia-2", "jia");
+    const back = pc.connect("token-yi-3", "yi");
+    expect(pc.open(), String(kept)).toEqual(allOf("乙"));
+    // And of what lies in the other one it is told.
+    expect(back.held, String(kept)).toEqual(
+      kept ? { folders: 1, apps: 1, files: true } : undefined,
+    );
+  }
+});
+
 test("the same account starts and connects again whether or not another one's note can be read", async () => {
   const pc = shared();
   const empty = pc.connect("token-bing", "bing");
