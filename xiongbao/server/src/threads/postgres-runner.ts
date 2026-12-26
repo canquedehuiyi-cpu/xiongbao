@@ -1273,7 +1273,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       });
     /** Whether it broke, rather than was stopped: a stop leaves an error of its own in some streams. */
     const broke = () =>
-      carriedFailure(events) && !onlyStopped(runId, runErrorOf(events) ?? "");
+      carriedFailure(events) &&
+      !onlyStopped(
+        runId,
+        events.find((event) => event.type === EventType.RUN_ERROR),
+      );
     /** Stopped, not broken: a question or an approval it left open is still waited on. */
     const closed = (failed: boolean) =>
       failed && stopped && !broke() ? { stopped: true } : { failed };

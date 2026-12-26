@@ -2513,7 +2513,7 @@ export function createGroupConversations(deps: {
                 runId,
                 text: shown,
                 hasFiles: true,
-              }).catch(() => ({ status: "denied", message }) as const);
+              }).catch(() => ({ status: "denied", message: shown }) as const);
         if (gate.status === "pending") {
           await settle(id, "", "waiting", {
             ...gate.details,

@@ -259,9 +259,15 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
       chain.settled = true;
       return skipped("dropped");
     }
-    // 断开了还开着的，问的时候就关掉了：这一串到此为止，恢复时从新的一串排起。
+    /*
+     * 断开了还开着的，问的时候就关掉了：这一串到此为止，恢复时从新的一串排起。问过以后仍开着的，是整个人停着的
+     * （只有熊宝账号一种登录，没有什么要他复核）：这一次不做，下一次照样排着，不然账号恢复以后再也不醒。
+     */
     const signIn = await deps.signInOf?.(payload.ownerUserId, settings);
     if (signIn?.cut) {
+      const left = await settingsOf(payload.agentId);
+      if (left?.enabled && left.chain === payload.chain)
+        await scheduleNext(payload, left, null);
       chain.settled = true;
       return skipped("dropped");
     }

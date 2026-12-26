@@ -44,6 +44,7 @@ import { TEAM_TENANT } from "../db/schema/tenant";
 import { parsePageLimit } from "../paging";
 import { currentTenant, isTenantFramed } from "../tenant/context";
 import type { UserPreferencesStore } from "../user-preferences";
+import { forEveryone } from "../xiongbao-account/sign-in";
 import {
   CHANNEL_ACTIVITY_TOPIC,
   type ChannelActivityEvent,
@@ -1445,10 +1446,27 @@ export function createChannelStore(
             if (!linked) throw new AgentNotFoundError(activity.agentId);
           }
 
+          // Every member reads this line, so a turn that ended with somebody's account does not say so
+          // here. Only the person themselves reads their own conversation with one Bot.
+          let shown = (text: string) => text;
+          if (
+            activity.agentId !== null &&
+            forEveryone(activity.text) !== activity.text
+          ) {
+            const [here] = await transaction
+              .select({
+                members: sql<number>`(select count(*)::int from ${channelMemberships} where ${channelMemberships.channelId} = ${channels.id})`,
+                bots: sql<number>`(select count(*)::int from ${channelAgents} where ${channelAgents.channelId} = ${channels.id})`,
+              })
+              .from(channels)
+              .where(eq(channels.id, channelId));
+            if (here?.members !== 1 || here.bots !== 1) shown = forEveryone;
+          }
+
           // A person's message and the agent's reply are reported separately, so they can arrive out
           // of order. Only move forwards, except to enrich the same source's placeholder.
           // The source, timestamp and text comparison is atomic across server replicas.
-          const lastMessage = previewOf(activity.text);
+          const lastMessage = previewOf(shown(activity.text));
           const applied = await transaction
             .update(channels)
             .set({
@@ -1468,7 +1486,10 @@ export function createChannelStore(
                     ? and(
                         eq(channels.lastMessageAt, activity.at),
                         eq(channels.lastMessageSourceId, source.id),
-                        eq(channels.lastMessage, previewOf(source.enrichFrom)),
+                        eq(
+                          channels.lastMessage,
+                          previewOf(shown(source.enrichFrom)),
+                        ),
                         ne(channels.lastMessage, lastMessage),
                         activity.agentId === null
                           ? isNull(channels.lastMessageAgentId)

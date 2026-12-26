@@ -856,7 +856,6 @@ import {
   configureSignIn,
   createSignInOfWork,
   FLOW_CUT_REASON,
-  forEveryone,
   markedAtCut,
   ownAlsoEnds,
   pauseAccountWork,
@@ -2249,6 +2248,7 @@ await startupLifecycle.run(async (startup) => {
               responsibilityStore.resumeWaiting(owner, runId, result),
             continueTurn: (input) => continueWaitingTurn("sign-in", input),
             recordReply: recordWaitReply,
+            board: taskProjector,
           })(request),
       })
     : undefined;
@@ -3924,7 +3924,7 @@ await startupLifecycle.run(async (startup) => {
       const actor = await actorFor(origin.actorId).catch(() => null);
       if (!actor) return;
       await channelStore.recordActivity(actor, mapped.channelId, {
-        text: forEveryone(text),
+        text,
         agentId: origin.botId,
         at: new Date(),
       });
@@ -4530,6 +4530,7 @@ await startupLifecycle.run(async (startup) => {
         responsibilityStore.resumeWaiting(owner, runId, result),
       continueTurn: (input) => continueWaitingTurn("computer-wait", input),
       recordReply: recordWaitReply,
+      board: taskProjector,
     });
     const computerWaitSweep = createComputerWaitSweep({
       store: computerWaitStore,

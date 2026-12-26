@@ -75,6 +75,22 @@ export function runStopReasonOf(
   return null;
 }
 
+/** 掐断一条网上来的流时，AG-UI 的客户端替它写的 `RUN_ERROR` 带的 `code`。 */
+const STREAM_ABORTED = "abort";
+
+/**
+ * 一条被我们停下的流，收尾时带出来的错误是不是只说了「停下了」：员工自带的运行时说没说完就停了；接在别处的员工，是客户端
+ * 掐断了连接。只在知道是自己停的时候才问，别处断线也可能是同一个样子。
+ */
+export const onlyEndedEarly = (error: {
+  type?: unknown;
+  message?: unknown;
+  code?: unknown;
+}): boolean =>
+  error.code === STREAM_ABORTED ||
+  (typeof error.message === "string" &&
+    runStopReasonOf(error.message)?.reason === "ended_early");
+
 /** 停下的原因念给人听：提前结束、步数到顶、超时 N 秒（不知道秒数时只说超时）。 */
 export function runStopText(stop: {
   reason: RunStopReason;

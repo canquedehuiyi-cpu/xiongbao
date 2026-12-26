@@ -42,6 +42,7 @@ import {
   automationFirings,
   automations,
   automationTriggers,
+  boardCards,
   computerWaits,
   groupTaskRuns,
   heartbeatRuns,
@@ -220,6 +221,8 @@ async function world(only = false) {
   const handoff = { id: requestId, status: "waiting" as string };
   /** 有 `held` 时，巡查去读电脑的那一下停在那里。 */
   const reading: { began?: () => void; held?: Promise<void> } = {};
+  /** 有 `held` 时，接着做的那一轮备员工（连模型、装工具）的那一下停在那里。 */
+  const building: { began?: () => void; held?: Promise<void> } = {};
   const store = createComputerWaitStore(database, { graceMs: 0 });
   const wait = await runAsTenant(id, () =>
     store.open({
@@ -257,6 +260,7 @@ async function world(only = false) {
       }) as never,
     } as Parameters<typeof store.open>[0]),
   );
+  if (!wait) throw new Error("没有记下来");
   const agent = new Speaks({ agentId: bot });
   const ports = {
     admission: async ({ signal }: { signal?: AbortSignal }) =>
@@ -276,7 +280,14 @@ async function world(only = false) {
     } as never,
     runner: runner as never,
   } satisfies Partial<Parameters<typeof createTurnRunner>[0]>;
-  const turn = createTurnRunner({ ...ports, buildAgentFor: async () => agent });
+  const turn = createTurnRunner({
+    ...ports,
+    buildAgentFor: async () => {
+      building.began?.();
+      await building.held;
+      return agent;
+    },
+  });
   const replies: string[] = [];
   const logs: unknown[] = [];
   const resumeDeps: Parameters<typeof createWaitResumer>[0] = {
@@ -348,6 +359,7 @@ async function world(only = false) {
     logs,
     handoff,
     reading,
+    building,
     tick: async () => void (await Promise.all(await sweep.tick())),
     cut: async (stop: boolean) => {
       disabled.set(accountId, stop);
@@ -715,28 +727,30 @@ test("正接着做的时候断开，这一次又因为别的出了错：不重�
   expect(await w.row()).toBe("done");
 });
 
-/** 一开口就请本人到电脑前来的员工。`opens`：改成打开一个网页。 */
+/** 一开口就请本人到电脑前来的员工。`opens`：改成打开一个网页。`signsIn`：改成请他登录一个网站。 */
 class AsksForHelp extends AbstractAgent {
   ran = 0;
   opens?: string;
+  signsIn?: string;
   override run({ threadId, runId }: RunAgentInput): Observable<BaseEvent> {
     this.ran += 1;
     const toolCallId = `help-${runId}`;
+    const [toolCallName, args] = this.signsIn
+      ? ["computer_request_sign_in", { site: this.signsIn }]
+      : this.opens
+        ? ["computer_navigate", { url: this.opens }]
+        : ["computer_request_help", { reason: "请登录" }];
     return of(
       { type: EventType.RUN_STARTED, threadId, runId },
       {
         type: EventType.TOOL_CALL_START,
         toolCallId,
-        toolCallName: this.opens
-          ? "computer_navigate"
-          : "computer_request_help",
+        toolCallName,
       },
       {
         type: EventType.TOOL_CALL_ARGS,
         toolCallId,
-        delta: JSON.stringify(
-          this.opens ? { url: this.opens } : { reason: "请登录" },
-        ),
+        delta: JSON.stringify(args),
       },
       { type: EventType.TOOL_CALL_END, toolCallId },
       { type: EventType.RUN_FINISHED, threadId, runId },
@@ -746,7 +760,7 @@ class AsksForHelp extends AbstractAgent {
 
 /**
  * 正在工具里等本人到电脑前来的一轮。`looked`：每看一次电脑叫一下，`parked` 是这时等人的那一行写下了没有。`opens`：
- * 打开的网页要本人来过一道验证，`looked` 在打开的时候叫。答这一轮和它写下的等人的行。
+ * 打开的网页要本人来过一道验证，`looked` 在打开的时候叫。`signIns`：改成请他登录一个网站。答这一轮和它写下的等人的行。
  */
 async function askingForHelp(
   w: Awaited<ReturnType<typeof world>>,
@@ -755,11 +769,15 @@ async function askingForHelp(
     looked,
     turnTimeoutMs,
     opens,
+    signIns,
+    initiator,
   }: {
     maxMs: number;
     looked?: (parked: boolean) => unknown;
     turnTimeoutMs?: number;
     opens?: string;
+    signIns?: ReturnType<typeof createSignInService>;
+    initiator?: AuditInitiator;
   },
 ) {
   const handoff = { id: `help-${w.id}`, status: "waiting", reason: "请登录" };
@@ -776,6 +794,7 @@ async function askingForHelp(
   };
   const agent = new AsksForHelp({ agentId: w.bot });
   if (opens) agent.opens = opens;
+  if (signIns) agent.signsIn = SHOP;
   const threadId = `thread-help-${w.id}`;
   const turn = createTurnRunner({
     ...w.ports,
@@ -808,6 +827,7 @@ async function askingForHelp(
         seat: personSeat(w.id, w.bot),
         actor: { id: w.id, userId: w.id, initiator: { kind: "person" } },
         waits: { store, maxMs, pollMs: 10 },
+        ...(signIns ? { signIn: signIns } : {}),
       }),
   });
   const ended = runAsTenant(w.id, () =>
@@ -817,9 +837,10 @@ async function askingForHelp(
       agentId: w.bot,
       threadId,
       instruction: "登录商城，把订单提交了",
+      ...(initiator ? { initiator } : {}),
     }),
   ).catch((error: unknown) => error);
-  await waiting.promise;
+  if (!signIns) await waiting.promise;
   return {
     agent,
     threadId,
@@ -858,13 +879,229 @@ test("工具里正等着本人到电脑前来时他自己点了停止：也马�
   expect(await asking.left()).toEqual([]);
 }, 30_000);
 
-test("工具里还等着本人，这一轮自己先到了时限：照样等他，他交还以后接着做", async () => {
+/** 只看这一轮自己写下的等人的行：`world` 里那一条先收掉。 */
+async function worldWithoutWait() {
   const w = await world();
-  const asking = await askingForHelp(w, { maxMs: 1_500, turnTimeoutMs: 200 });
-  expect(await asking.ended).toBeInstanceOf(Error);
-  // 这一轮已经算超时了，等人的那一行等工具等够了才写。
-  while ((await asking.left()).length === 0) await Bun.sleep(50);
+  await runAsTenant(w.id, () => w.store.finish(w.waitId));
+  return w;
+}
+const toldTo = (id: string) =>
+  told.filter(({ tenantId }) => tenantId === id).map(({ reason }) => reason);
+
+test("工具里还等着本人，这一轮先到了时限：马上写下在等他，他随后交还就接着做，只做一次", async () => {
+  const w = await worldWithoutWait();
+  const asking = await askingForHelp(w, {
+    maxMs: 60_000,
+    turnTimeoutMs: 200,
+  });
+  // 停在等人，不是超时没做完。
+  expect(await asking.ended).toBeInstanceOf(HeadlessToolSuspension);
   expect(await asking.left()).toEqual([{ status: "waiting" }]);
+  w.handoff.id = `help-${w.id}`;
+  w.handoff.status = "completed";
+  await w.tick();
+  await w.tick();
+  expect(w.agent.ran).toBe(1);
+  expect(await asking.left()).toEqual([{ status: "done" }]);
+}, 30_000);
+
+test("等本人时这一轮先到了时限、随后断开：到此为止，只说一声；恢复了、交还了、接管被打断都不接着做", async () => {
+  for (const by of ["person", "routine"] as const) {
+    const w = await worldWithoutWait();
+    if (by === "routine") await firing(w, null, "xiongbao");
+    const asking = await askingForHelp(w, {
+      maxMs: 60_000,
+      turnTimeoutMs: 200,
+      ...(by === "routine"
+        ? { initiator: { kind: "routine", id: `r-${w.id}` } }
+        : {}),
+    });
+    await asking.ended;
+    await w.cut(true);
+    expect(await asking.left()).toEqual([{ status: "done" }]);
+    expect(toldTo(w.id)).toEqual([QUEUED_CUT_REASON]);
+    await w.cut(false);
+    w.handoff.id = `help-${w.id}`;
+    for (const status of ["completed", "interrupted"]) {
+      w.handoff.status = status;
+      await w.tick();
+    }
+    expect([by, w.agent.ran]).toEqual([by, 0]);
+  }
+}, 30_000);
+
+test("凭原来的登录安排的例行任务，等本人时先到了时限再断开：照样等，交还以后接着做", async () => {
+  const w = await worldWithoutWait();
+  await firing(w, null, "own");
+  const asking = await askingForHelp(w, {
+    maxMs: 60_000,
+    turnTimeoutMs: 200,
+    initiator: { kind: "routine", id: `r-${w.id}` },
+  });
+  await asking.ended;
+  await w.cut(true);
+  expect(await asking.left()).toEqual([{ status: "waiting" }]);
+  w.handoff.id = `help-${w.id}`;
+  w.handoff.status = "completed";
+  await w.tick();
+  expect(w.agent.ran).toBe(1);
+}, 30_000);
+
+const SHOP = "https://shop.example.test";
+/** 真的登录请求：表单交上去就算登录成功。 */
+const signInsOf = (w: Awaited<ReturnType<typeof world>>) =>
+  createSignInService({
+    store: createPasswordStore(database),
+    gateway: {
+      seatFor: async () => personSeat(w.id, w.bot),
+      signIn: async () => ({ submitted: true, url: `${SHOP}/home` }),
+    } as never,
+    encryptionKey: Buffer.alloc(32, 7).toString("base64"),
+    onResolved: (request) => createSignInResumer(w.resumeDeps)(request),
+  } as Parameters<typeof createSignInService>[0]);
+const submitSignIn = (
+  w: Awaited<ReturnType<typeof world>>,
+  signIns: ReturnType<typeof createSignInService>,
+  id: string,
+) =>
+  // 交表单的那个登录随断开删了，查不到是谁。
+  withSignInFrame(
+    async () => ({ userId: "", via: "unknown" as const }),
+    () =>
+      runAsTenant(w.id, () =>
+        signIns.submit(
+          w.id,
+          id,
+          {
+            id: w.id,
+            userId: w.id,
+            initiator: { kind: "person" },
+          } as never,
+          { username: "u", password: "p-123456" },
+        ),
+      ),
+  );
+const signInRowOf = async (id: string) => {
+  const [row] = await runAsTenant(id, () =>
+    database
+      .select()
+      .from(signInRequests)
+      .where(eq(signInRequests.ownerUserId, id)),
+  );
+  return row;
+};
+
+test("等本人登录网站时先到了时限：登录好了接着做；随后断开的，请求作废，不接着做", async () => {
+  for (const cut of [false, true]) {
+    const w = await worldWithoutWait();
+    const signIns = signInsOf(w);
+    const asking = await askingForHelp(w, {
+      maxMs: 60_000,
+      turnTimeoutMs: 200,
+      signIns,
+    });
+    expect(await asking.ended).toBeInstanceOf(HeadlessToolSuspension);
+    if (cut) await w.cut(true);
+    const row = await signInRowOf(w.id);
+    expect(row).toMatchObject(
+      cut
+        ? { status: "cancelled", outcome: QUEUED_CUT_REASON }
+        : { status: "pending" },
+    );
+    await submitSignIn(w, signIns, row?.id as string).catch(() => {});
+    expect([cut, w.agent.ran]).toEqual([cut, cut ? 0 : 1]);
+  }
+}, 30_000);
+
+test("交还了电脑、登录好了网站，正在备员工时断开：不再开始，马上恢复了也一样", async () => {
+  for (const by of ["交还", "登录"])
+    for (const restored of [false, true]) {
+      const w = await world();
+      const held = Promise.withResolvers<void>();
+      const began = Promise.withResolvers<void>();
+      w.building.held = held.promise;
+      w.building.began = began.resolve;
+      let going: Promise<unknown>;
+      if (by === "交还") {
+        w.handoff.status = "completed";
+        going = w.tick();
+      } else {
+        const signIns = signInsOf(w);
+        const request = await runAsTenant(w.id, () =>
+          signIns.request({
+            ownerUserId: w.id,
+            botId: w.bot,
+            site: SHOP,
+            actor: {
+              id: w.id,
+              userId: w.id,
+              initiator: { kind: "person" },
+            } as never,
+            threadId: `thread-${w.id}`,
+            toolCallId: "call-1",
+            continuation: w.continuation as Record<string, unknown>,
+          }),
+        );
+        going = submitSignIn(w, signIns, request.id).catch(() => {});
+      }
+      await began.promise;
+      await w.cut(true);
+      if (restored) await w.cut(false);
+      held.resolve();
+      await going;
+      expect([by, restored, w.agent.ran]).toEqual([by, restored, 0]);
+    }
+}, 60_000);
+
+test("凭原来的登录放在看板上的卡，领走以后停在电脑前等他时断开：照旧等着，交还以后接着做", async () => {
+  const w = await world();
+  const taskId = await runAsTenant(w.id, async () => {
+    const id = await board.opened({
+      tenantId: w.id,
+      title: "提交订单",
+      executorAgentId: w.bot,
+      source: "routine",
+      triggerSource: "board_claim",
+      runRef: `board-card:${w.id}`,
+    });
+    await database.insert(boardCards).values({
+      ownerUserId: w.id,
+      title: "提交订单",
+      role: "采购",
+      status: "claimed",
+      createdBy: w.id,
+      claimedBy: w.bot,
+      claimedAt: new Date(),
+      taskId: id,
+      signedInWith: "own",
+    });
+    return id;
+  });
+  await startedBy(w, { kind: "routine", id: `task-nudge:${taskId}` });
+  await w.cut(true);
+  expect(await w.row()).toBe("waiting");
+  w.handoff.status = "completed";
+  await w.tick();
+  expect(w.agent.ran).toBe(1);
+}, 30_000);
+
+test("接着做的那一轮已经说完、还没记下结果时断开：照样记做完，不说它停下了", async () => {
+  const w = await world();
+  const read = await firing(
+    w,
+    { kind: "computer_handoff", waitId: w.waitId },
+    "xiongbao",
+  );
+  const carryOn = w.resumeDeps.continueTurn;
+  w.resumeDeps.continueTurn = async (input) => {
+    const result = await carryOn(input);
+    await w.cut(true);
+    return result;
+  };
+  w.handoff.status = "completed";
+  await w.tick();
+  expect(await read()).toMatchObject({ status: "succeeded", error: null });
+  expect(toldTo(w.id)).toEqual([]);
 }, 30_000);
 
 test("刚要停下来等本人的那一刻，他自己点了停止：记没做完，交还以后也不接着做", async () => {
