@@ -11,7 +11,7 @@ import {
 } from "@tanstack/react-router";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { ConnectAppCard } from "@/components/channels/connect-app-card";
-import { carryOnMessage } from "@/lib/copilot/carry-on";
+import { carryOnMessage, sentByItself } from "@/lib/copilot/carry-on";
 import { ConversationProvider } from "@/lib/copilot/conversation";
 import { settleReactWork } from "./settle-react-work";
 
@@ -282,7 +282,7 @@ test("says so once the account is actually listed, rather than once they return"
   expect(card.view.queryByRole("button", { name: /^连接$/ })).toBeNull();
 });
 
-test("once connected in front of the person, the conversation carries on by itself, once", async () => {
+test("once connected from the card, the conversation carries on by itself, once", async () => {
   const asked: string[] = [];
   const card = mounted({ finishes: true, asked });
   await waitFor(() => card.view.getByRole("button", { name: /^连接$/ }));
@@ -293,9 +293,10 @@ test("once connected in front of the person, the conversation carries on by itse
    * The person finishes in the other tab and closes it; the card asks for the connections again
    * once it sees the tab closed, and the account is listed from then on.
    */
-  await waitFor(() => expect(asked).toEqual([carryOnMessage("Notion")]), {
-    timeout: 4000,
-  });
+  await waitFor(
+    () => expect(asked).toEqual([sentByItself(carryOnMessage("Notion"))]),
+    { timeout: 4000 },
+  );
   expect(card.view.getByText("Notion 已连接。")).toBeTruthy();
   await settleReactWork();
   expect(asked).toHaveLength(1);

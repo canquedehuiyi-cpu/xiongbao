@@ -4,11 +4,13 @@ import type { AppVariables } from "../auth/guards";
 import type { Database } from "../db/client";
 import { threadRuns } from "../db/schema";
 import { runAsTenant } from "../tenant/context";
+import { calledOff } from "./called-off";
 
 /**
- * Whether the turn a page watched end is still the last one of its conversation. Asked just before a card
- * goes on with its task by itself, as the person: a page cannot see what another window has just said, nor
- * a routine that has just begun there, and speaking then would take a word that is theirs.
+ * Whether the turn a page watched end is still where its conversation stands. Asked just before a card
+ * goes on with its task as the person, who pressed on it a while ago: a page cannot see what another
+ * window has just said, nor a routine that has just begun there, nor that they have paused the employee
+ * or taken the task back since, and speaking then would take a word that is theirs.
  */
 export type WatchedTurn = { threadId: string; runId: string };
 
@@ -22,29 +24,50 @@ export const idIn = (said: unknown): string | undefined =>
     ? said
     : undefined;
 
-/** Whether nothing of this person's has run in the conversation since that run, in any window. */
-export async function isNewestRun(
+/**
+ * Whether nothing of this person's has run in the conversation since that run, in any window, and what it
+ * was about is still theirs to go on with ({@link calledOff}).
+ */
+export async function stillStands(
   database: Pick<Database, "select">,
   tenantId: string,
   { threadId, runId }: WatchedTurn,
 ): Promise<boolean> {
   const [newest] = await database
-    .select({ id: threadRuns.id })
+    .select({
+      id: threadRuns.id,
+      agentId: threadRuns.agentId,
+      startedAt: threadRuns.createdAt,
+    })
     .from(threadRuns)
     .where(
       and(eq(threadRuns.tenantId, tenantId), eq(threadRuns.threadId, threadId)),
     )
     .orderBy(desc(threadRuns.createdAt))
     .limit(1);
-  return newest?.id === runId;
+  return (
+    newest?.id === runId &&
+    !(await calledOff(
+      database,
+      tenantId,
+      { agentId: newest.agentId, threadId },
+      newest.startedAt,
+    ))
+  );
 }
 
-/** `GET /api/threads/:threadId/last-turn?runId=`: `{ last }`, and false for a turn that is not theirs. */
+/**
+ * `GET /api/threads/:threadId/last-turn?runId=`: `{ last }`, whether the conversation still stands where
+ * that turn left it ({@link stillStands}); false for a turn that is not theirs.
+ */
 export function createLastTurnRoutes(
   database: Database,
   requireUser: MiddlewareHandler<{ Variables: AppVariables }>,
   /** The last turn this server took in for a conversation, one that has not written anything yet included. */
   lastTurnOf: (threadId: string) => string | undefined = () => undefined,
+  /** Give up what still waits for a computer in the conversation the person stopped. */
+  giveUp: (tenantId: string, threadId: string) => Promise<void> = async () =>
+    undefined,
 ) {
   const routes = new Hono<{ Variables: AppVariables }>();
   routes.get("/:threadId/last-turn", requireUser, async (context) => {
@@ -58,9 +81,19 @@ export function createLastTurnRoutes(
       last:
         (taken === undefined || taken === runId) &&
         (await runAsTenant(tenantId, () =>
-          isNewestRun(database, tenantId, { threadId, runId }),
+          stillStands(database, tenantId, { threadId, runId }),
         )),
     });
+  });
+  /*
+   * The person pressed 「停止」. Said by the page and not read off the run's own stop: a page also stops a
+   * run that is to wait for an approval, and what waits beside it is not given up for that.
+   */
+  routes.post("/:threadId/stopped", requireUser, async (context) => {
+    const threadId = idIn(context.req.param("threadId"));
+    if (!threadId) return context.json({ error: "请求内容不正确。" }, 400);
+    await giveUp(context.var.actor.id, threadId);
+    return context.body(null, 204);
   });
   return routes;
 }

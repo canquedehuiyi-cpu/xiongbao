@@ -26,6 +26,7 @@ import {
   render,
   renderHook,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { DECLINED_BY_PERSON } from "@xiongbao/shared/approval-outcomes";
@@ -42,13 +43,14 @@ import { z } from "zod";
 import { ChannelChat } from "@/components/channels/channel-chat";
 import { COMPUTER_READY_MESSAGE } from "@/components/channels/connect-computer-card";
 import type { AppAccess } from "@/lib/app-access/queries";
+import { approvalInboxOptions } from "@/lib/approvals";
 import type { AgentChannel } from "@/lib/channels/queries";
 import {
   beginWatchedTurn,
   turnStopped,
   useTurnEnd,
 } from "@/lib/channels/turn-end";
-import { carryOnMessage } from "@/lib/copilot/carry-on";
+import { carryOnMessage, sentByItself } from "@/lib/copilot/carry-on";
 import { deploymentKeys } from "@/lib/deployment/queries";
 import { deviceKeys } from "@/lib/devices/queries";
 import { forgetSession } from "@/lib/session-memory";
@@ -61,9 +63,13 @@ import { settleReactWork } from "./settle-react-work";
  * 员工说要用到你的电脑（或者一个应用），画出连接卡片，这一轮结束；过后电脑自己上线，应用能用了。真的对话页（`ChannelChat`）和
  * AG-UI 核心，对着一个照真实样子答话的运行时。
  *
- * 只有一种情况页面替本人说「请继续」：这一轮在这一页里正常说完了，除了画这一张卡什么都没做，也没有什么在等他答复；
- * 开口以前服务器再说一次它还是最后一轮。别的一律只给「继续」，卡片上也不许先写「员工会接着做」。
+ * 只有一种情况页面替本人说「请继续」：他刚在这张卡上按过，这一轮在这一页里正常说完了，除了画这一张卡什么都没做，也没有
+ * 什么在等他答复；开口以前服务器再说一次它还是最后一轮、他也没有收回这件事。别的一律只给「继续」，卡片上也不许先写
+ * 「员工会接着做」。
  */
+
+/** 页面自己发出的那一句：写明不是他在答话。 */
+const COMPUTER_BY_ITSELF = sentByItself(COMPUTER_READY_MESSAGE);
 
 const BOT = "carry-bot";
 const channel: AgentChannel = {
@@ -90,8 +96,15 @@ let runs: RunAgentInput[] = [];
 /** 按了停止，运行时把开着的那一趟收掉。 */
 let stopped: (() => void) | null = null;
 let devices: unknown[] = [];
-/** `/use` 带了什么去问。 */
+/** `/use` 带了什么去问；答「该由他说」（员工暂停了、活取消或者换人了、他在别处另选了一台）。 */
 let used: unknown[] = [];
+let takenBack = false;
+/** 「用这一台」先不回话，等到放行。 */
+let useHeld: Promise<void> | undefined;
+/** 按了停止，告诉过服务器哪几段对话里等电脑的不用做了。 */
+let gaveUp: string[] = [];
+/** 说「停止」的头几次没有说成。 */
+let stopFails = 0;
 /** 这一轮跑起来以后，收件箱里有什么。 */
 let waiting: { requests: unknown[]; questions: unknown[] } | "unreadable";
 /** 刷新以后读回来的历史。 */
@@ -165,6 +178,8 @@ beforeAll(() => {
   GlobalRegistrator.register({ url: "http://localhost/" });
   originalFetch = globalThis.fetch;
   originalSocket = globalThis.WebSocket;
+  // 请设备端打开它的窗口、去登录 Gmail：这里没有真的窗口。
+  window.open = (() => null) as typeof window.open;
   globalThis.WebSocket = QuietSocket as unknown as typeof WebSocket;
   globalThis.fetch = Object.assign(
     async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
@@ -194,8 +209,9 @@ beforeAll(() => {
           (message) => message.role === "user",
         )?.content;
         if (
-          lastWords !== COMPUTER_READY_MESSAGE &&
-          lastWords !== carryOnMessage("Gmail")
+          ![COMPUTER_READY_MESSAGE, carryOnMessage("Gmail")].some((words) =>
+            String(lastWords).startsWith(words),
+          )
         )
           return answer(run, body);
         return sse([
@@ -207,6 +223,11 @@ beforeAll(() => {
       if (/\/agent\/[^/]+\/stop\/[^/]+$/.test(pathname)) {
         stopped?.();
         return NativeResponse.json({ stopped: true });
+      }
+      if (/^\/api\/threads\/[^/]+\/stopped$/.test(pathname)) {
+        gaveUp.push(`${request.method} ${pathname}`);
+        if (stopFails-- > 0) return NativeResponse.json({}, { status: 503 });
+        return new NativeResponse(null, { status: 204 });
       }
       if (pathname === `/api/threads/${channel.threadId}/last-turn`)
         return NativeResponse.json({
@@ -250,8 +271,12 @@ beforeAll(() => {
         });
       if (pathname === "/api/devices") return NativeResponse.json({ devices });
       if (/^\/api\/devices\/[^/]+\/use$/.test(pathname)) {
-        used.push(await request.json());
-        return new NativeResponse(null, { status: 204 });
+        const said = await request.json();
+        used.push(said);
+        await useHeld;
+        return takenBack && said.byItself
+          ? NativeResponse.json({ not: "theirs" })
+          : new NativeResponse(null, { status: 204 });
       }
       if (pathname === "/api/approvals") {
         if (waiting === "unreadable" && runs.length > 0)
@@ -265,6 +290,8 @@ beforeAll(() => {
           ...(runs.length > 0 && waiting !== "unreadable" ? waiting : {}),
         });
       }
+      if (pathname === "/api/devices/cards")
+        return new NativeResponse(null, { status: 204 });
       if (/\/api\/channels\/[^/]+\/(activity|busy)$/.test(pathname))
         return new NativeResponse(null, { status: 204 });
       return NativeResponse.json({ error: "Not found" }, { status: 404 });
@@ -275,6 +302,10 @@ beforeAll(() => {
 beforeEach(() => {
   runs = [];
   used = [];
+  takenBack = false;
+  useHeld = undefined;
+  gaveUp = [];
+  stopFails = 0;
   replay = [];
   joined = null;
   stopped = null;
@@ -391,8 +422,16 @@ async function comesOnline(online = true) {
   );
 }
 
-/** 电脑上线以后，话由他按了才说。 */
+/** 他在卡片上点了连接：这台就在列表里，只是没连上。 */
+const pressConnect = async (view: View) =>
+  userEvent
+    .setup({ document })
+    .click(await view.findByRole("button", { name: "重新连接这台电脑" }));
+
+/** 他点过连接，电脑也上线了，话还是由他按了才说。 */
 async function waitsForThem(view: View) {
+  await pressConnect(view);
+  await pause(20);
   expect(cardOf(view)).not.toContain("员工会接着做");
   await comesOnline();
   await pause();
@@ -401,23 +440,64 @@ async function waitsForThem(view: View) {
   await view.findByRole("button", { name: "继续刚才的事" });
 }
 
-test("the turn ended as turns do: the task goes on by itself, once, naming the turn it follows", async () => {
-  answer = (run) =>
-    sse([
-      { type: "RUN_STARTED", ...run },
-      ...offers(),
-      { type: "RUN_FINISHED", ...run },
-    ]);
+/** 员工只画了一张连接卡片，这一轮正常说完。 */
+const plainTurn = (run: Run) =>
+  sse([
+    { type: "RUN_STARTED", ...run },
+    ...offers(),
+    { type: "RUN_FINISHED", ...run },
+  ]);
+
+test("nobody pressed: an old computer that comes online says nothing for them, however well the turn ended", async () => {
+  answer = plainTurn;
   const view = render(page());
   await ask(view);
+  await pause();
+  expect(cardOf(view)).toContain("连上后在这里点「继续刚才的事」");
+  expect(cardOf(view)).not.toContain("员工会接着做");
+  await comesOnline();
+  const go = await view.findByRole("button", { name: "继续刚才的事" });
+  await pause();
+  expect(words()).toHaveLength(1);
+  expect(used).toEqual([]);
+  await userEvent.setup({ document }).click(go);
+  await waitFor(() => expect(words().at(-1)).toBe(COMPUTER_READY_MESSAGE));
+}, 20_000);
+
+test("connected from the card, and the employee paused, the task cancelled or handed over since: theirs to press", async () => {
+  answer = plainTurn;
+  takenBack = true;
+  const view = render(page());
+  await ask(view);
+  await pressConnect(view);
   await waitFor(() => expect(cardOf(view)).toContain("员工会接着做"));
   await comesOnline();
+  await waitFor(() => expect(used).toHaveLength(1));
+  const go = await view.findByRole("button", { name: "继续刚才的事" });
+  // 睡一下再醒，也不再去问。
+  await comesOnline(false);
+  await comesOnline();
+  await pause();
+  expect(used).toHaveLength(1);
+  expect(words()).toHaveLength(1);
+  await userEvent.setup({ document }).click(go);
   await waitFor(() => expect(words().at(-1)).toBe(COMPUTER_READY_MESSAGE));
+}, 20_000);
+
+test("connected from the card after a turn that ended as turns do: the task goes on by itself, once, naming the turn it follows", async () => {
+  answer = plainTurn;
+  const view = render(page());
+  await ask(view);
+  await pressConnect(view);
+  await waitFor(() => expect(cardOf(view)).toContain("员工会接着做"));
+  await comesOnline();
+  await waitFor(() => expect(words().at(-1)).toBe(COMPUTER_BY_ITSELF));
   expect(used).toEqual([
     {
       card: `offer-${cards}`,
       conversation: channel.id,
       byItself: true,
+      press: expect.any(Number),
       after: { threadId: channel.threadId, runId: runs[0]?.runId },
     },
   ]);
@@ -459,11 +539,12 @@ test("a turn of several runs is judged by its last, and the computer may be on b
   };
   const view = render(page());
   await ask(view);
+  await pressConnect(view);
   await comesOnline();
   await pause();
   expect(runs).toHaveLength(2);
   finish();
-  await waitFor(() => expect(words().at(-1)).toBe(COMPUTER_READY_MESSAGE));
+  await waitFor(() => expect(words().at(-1)).toBe(COMPUTER_BY_ITSELF));
   expect(used).toMatchObject([{ after: { runId: runs[1]?.runId } }]);
 }, 20_000);
 
@@ -479,6 +560,7 @@ test("gone to connect it and back: the turn this page watched end is still that 
   };
   const view = render(page());
   await ask(view);
+  await pressConnect(view);
   await waitFor(() => expect(cardOf(view)).toContain("员工会接着做"));
   view.unmount();
   await pause();
@@ -487,10 +569,11 @@ test("gone to connect it and back: the turn this page watched end is still that 
     timeout: 5000,
   });
   await comesOnline();
-  await waitFor(() => expect(words().at(-1)).toBe(COMPUTER_READY_MESSAGE));
+  await waitFor(() => expect(words().at(-1)).toBe(COMPUTER_BY_ITSELF));
 }, 20_000);
 
 test("they pressed Stop: whatever comes online afterwards, the next word is theirs", async () => {
+  stopFails = 1;
   answer = (run) => {
     const encoder = new TextEncoder();
     return new NativeResponse(
@@ -527,6 +610,12 @@ test("they pressed Stop: whatever comes online afterwards, the next word is thei
   );
   await waitFor(() =>
     expect(view.queryByRole("button", { name: "停止员工" })).toBeNull(),
+  );
+  // 这段对话里还等着电脑上线的，也不用做了：告诉服务器，没说成再说一次。
+  await waitFor(() =>
+    expect(gaveUp).toEqual(
+      Array(2).fill(`POST /api/threads/${channel.threadId}/stopped`),
+    ),
   );
   await waitsForThem(view);
   // 他自己按了，照说。
@@ -639,9 +728,10 @@ test("an employee that ends its runs under a number of its own: the turn is name
     ]);
   const view = render(page());
   await ask(view);
+  await pressConnect(view);
   await waitFor(() => expect(cardOf(view)).toContain("员工会接着做"));
   await comesOnline();
-  await waitFor(() => expect(words().at(-1)).toBe(COMPUTER_READY_MESSAGE));
+  await waitFor(() => expect(words().at(-1)).toBe(COMPUTER_BY_ITSELF));
   expect(used).toMatchObject([{ after: { runId: runs[0]?.runId } }]);
 }, 20_000);
 
@@ -676,6 +766,7 @@ test("the last run of the turn broke off before its first event: the one before 
   const view = render(page());
   await ask(view);
   await waitFor(() => expect(runs).toHaveLength(2));
+  await pressConnect(view);
   await pause();
   await comesOnline();
   await view.findByRole("button", { name: "继续刚才的事" });
@@ -738,7 +829,7 @@ test.each<[string, boolean, (run: Run) => unknown[]]>([
     ],
   ],
   [
-    "something else has run in the conversation since",
+    "something else has run in the conversation since, or they took the task back",
     false,
     () => {
       stillLast = false;
@@ -777,9 +868,19 @@ test.each<[string, boolean, (run: Run) => unknown[]]>([
     const view = render(page());
     await ask(view, () => appOf(view) === "not_connected");
     await pause();
+    // 他在这张卡上点了去连接；过后 Gmail 能用了。
+    await userEvent
+      .setup({ document })
+      .click(
+        within(
+          view.container.querySelector("[data-app-access]") as HTMLElement,
+        ).getByRole("button", { name: /连接/ }),
+      );
     await gmailReady();
     if (byItself)
-      await waitFor(() => expect(words().at(-1)).toBe(carryOnMessage("Gmail")));
+      await waitFor(() =>
+        expect(words().at(-1)).toBe(sentByItself(carryOnMessage("Gmail"))),
+      );
     else {
       await view.findByRole("button", { name: "继续" });
       await pause();
@@ -788,6 +889,22 @@ test.each<[string, boolean, (run: Run) => unknown[]]>([
   },
   20_000,
 );
+
+test("an app that an administrator switches on later: nobody pressed, so it is offered", async () => {
+  answer = (run) =>
+    sse([
+      { type: "RUN_STARTED", ...run },
+      ...showsGmail(),
+      { type: "RUN_FINISHED", ...run },
+    ]);
+  const view = render(page());
+  await ask(view, () => appOf(view) === "not_connected");
+  await pause();
+  await gmailReady();
+  await view.findByRole("button", { name: "继续" });
+  await pause();
+  expect(words()).toHaveLength(1);
+}, 20_000);
 
 test("what is said in the conversation while the inbox is read is not the end of the turn", () => {
   const said = [
@@ -854,6 +971,52 @@ const pendingHere = {
     target: null,
   },
 };
+
+/** 收尾以后，收件箱里才来了一件要他批准的。 */
+async function approvalArrives() {
+  waiting = { requests: [pendingHere], questions: [] };
+  await act(() =>
+    queryClient.invalidateQueries({
+      queryKey: approvalInboxOptions().queryKey,
+    }),
+  );
+}
+
+test("an approval that comes only after the turn has ended: the task is theirs to go on with", async () => {
+  answer = plainTurn;
+  const view = render(page());
+  await ask(view);
+  await pressConnect(view);
+  await waitFor(() => expect(cardOf(view)).toContain("员工会接着做"));
+  await approvalArrives();
+  await waitFor(() => expect(cardOf(view)).not.toContain("员工会接着做"));
+  await comesOnline();
+  await view.findByRole("button", { name: "继续刚才的事" });
+  await pause();
+  expect(words()).toHaveLength(1);
+  expect(used).toEqual([]);
+}, 20_000);
+
+test("an approval that comes while the server is asked whether to go on: nothing is said for them", async () => {
+  let letGo = () => {};
+  useHeld = new Promise((done) => {
+    letGo = done;
+  });
+  answer = plainTurn;
+  const view = render(page());
+  await ask(view);
+  await pressConnect(view);
+  await comesOnline();
+  await waitFor(() => expect(used).toHaveLength(1));
+  await approvalArrives();
+  await pause();
+  await act(async () => letGo());
+  const go = await view.findByRole("button", { name: "继续刚才的事" });
+  await pause();
+  expect(words()).toHaveLength(1);
+  await userEvent.setup({ document }).click(go);
+  await waitFor(() => expect(words().at(-1)).toBe(COMPUTER_READY_MESSAGE));
+}, 20_000);
 
 test.each<[string, (run: Run) => unknown[], (() => void)?]>([
   [
@@ -1062,6 +1225,7 @@ test("read back after a reload or the next sign-in: theirs to go on with", async
   };
   const view = render(page());
   await ask(view);
+  await pressConnect(view);
   await waitFor(() => expect(cardOf(view)).toContain("员工会接着做"));
   view.unmount();
   await pause();

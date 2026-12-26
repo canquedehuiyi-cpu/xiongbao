@@ -5,7 +5,7 @@ import { useState } from "react";
 import { RemoveDevice } from "@/components/devices/remove-device";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { productName } from "@/lib/brand";
-import { type CardPlace, useCarryOn } from "@/lib/copilot/carry-on";
+import { type CardPlace, pressOn, useCarryOn } from "@/lib/copilot/carry-on";
 import { useConversation } from "@/lib/copilot/conversation";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import { deviceAbilities } from "@/lib/devices/abilities";
@@ -25,9 +25,9 @@ import { rememberForSession } from "@/lib/session-memory";
 export const COMPUTER_READY_MESSAGE = "电脑连接好了，请继续刚才的任务。";
 /** 「暂不」以后替他说的一句，员工换个办法接着做。 */
 export const WITHOUT_COMPUTER_MESSAGE = "先不连接电脑，请用别的办法继续。";
-/** 服务器说这张卡已经接着做过了，而这一页没有做过。 */
-const GONE_ELSEWHERE =
-  "这件事多半已经在你的另一个窗口里接着做了。员工没有动静的话，可以再说一次。";
+/** 服务器说这张卡已经接着做过了，而这一页没有做过：在别的窗口里，或者这一页上一次没等到回话。 */
+const GONE_ON =
+  "这件事多半已经接着做了：可能是刚才那一次，也可能在你的另一个窗口里。员工没有动静的话，可以再说一次。";
 
 const named = (
   devices: readonly RegisteredDevice[],
@@ -42,7 +42,7 @@ rememberForSession(() => toldHere.clear());
  * 任务要用到自己的电脑、而一台都没连着时画的卡片（`offer_connect_computer`）。
  *
  * 聊天从不要求先连电脑，真要用到时才在这里问一次：做什么用、到什么时候、在哪里撤销，各一句。连不连都由人定；
- * 一连上，对话自己接着往下做（`useCarryOn`，和应用卡片同一套），不用再说一遍。
+ * 他在这里点了连接，一连上，对话自己接着往下做（`useCarryOn`，和应用卡片同一套），不用再说一遍。
  *
  * 以前连过、现在都不在线的，一样能连别的：旧的那台可能已经不用了，只叫人回去开它，换了电脑的人就卡在这里。
  * 套餐的台数连满了，旧的那台不在线也占着位置，就先在这里请他移除一台：每台连没连着、哪天配对的都列出来，点了
@@ -57,17 +57,18 @@ rememberForSession(() => toldHere.clear());
  * 只有还是最新一件事的卡片、在他自己的对话里、当场画着的时候才说，一次。没说成的（他去看别的对话了），回来时由他按
  * 「不用电脑，请继续」。
  *
- * 自己接着做只认一种：员工当着他的面问完，这一轮就正常说完了，除了画这一张卡什么都没做，也没有什么在等他答复；然后
- * 他要的那台连上了（`lib/devices/connect-choice.ts`），什么都没点、旧电脑自己上线也算，卡片上就是
- * 这么说的。别的都只给「继续刚才的事」：翻回来看到的旧卡片（刷新过、重新登录过、账号停用又恢复），他在这段对话里别的
- * 卡片上说过「暂不」，按钮已经给过他没有按、电脑又断开再连上。点了连接别的、或者「暂不」以后旧电脑上线，只说它连上了，
- * 用不用它由人按。
+ * 自己接着做只认一种：他刚在这张卡上点了连接（`lib/devices/connect-choice.ts`），他要的那台连上了，而那一轮这一页
+ * 看着正常说完，除了画这一张卡什么都没做，也没有什么在等他答复。旧电脑自己上线，谁都没点，就只说它连上了，给他
+ * 「继续刚才的事」：它上线说明不了他还要不要做，他也许早把员工暂停了、把活取消或者换人了。翻回来看到的旧卡片（刷新过、
+ * 重新登录过、账号停用又恢复），他在这段对话里别的卡片上说过「暂不」，按钮已经给过他没有按，也都一样。点了连接别的、
+ * 或者「暂不」以后旧电脑上线，用不用它由人按。
  *
  * 接着做以前先告诉服务器用哪一台（`chooseDevice`），答应了才替他说。员工用哪一台是记着的，服务器从不自己换：只连上
  * 不说，事情还是会去找原来那台。告诉不成就不说，写明没成，由他再按一次。几台里还没选过的，也在这里请他点一台。
  *
- * 设备端和浏览器可能同时开着这段对话，各看各的，所以由服务器最后把关：没人按的，得还是这一页看着说完的那一轮，这张卡
- * 没有在别处接着做过，他也没有在别处说「暂不」。已经在别处接着做的，写明白，再按一次才再说一遍。
+ * 他点连接到电脑连上，可能过了好一会儿，设备端和浏览器也可能同时开着这段对话，各看各的，所以自己接着做以前由服务器
+ * 最后把关：还是这一页看着说完的那一轮，员工没有暂停，活没有取消、没有换人，他没有在别处说「暂不」、没有在别处另点连接、没有另选
+ * 一台，这张卡也没有在别处接着做过。已经在别处接着做的，写明白，再按一次才再说一遍。
  */
 export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   const queryClient = useQueryClient();
@@ -118,16 +119,14 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
   /** 连着，但不是他要的那台。 */
   const others = ready ? [] : list.filter((device) => device.online);
   const later = choice?.kind === "later";
-  const { carried, offer, byItself, error } = useCarryOn({
+  const { carried, offer, byItself, busy, error } = useCarryOn({
     place,
     ready: devices.data ? Boolean(ready) || others.length > 0 : null,
     // 有电脑连着时员工手上没有这个工具，所以问的时候一定都没连着。
     blockedWhenAsked: true,
-    waited: Boolean(ready) && choice !== null && justNow,
     hold: !ready,
     // 他在这段对话里说过「暂不」：只给按钮。
     askFirst: declinedBefore,
-    // 电脑会自己上线，所以他在卡上按过也一样：没看着这一轮正常说完，就由他按。
     before: async (picked, alone) => {
       const id = picked ?? ready?.id;
       // 刚点的「连接」要先到服务器，不然它还当他说的是「暂不」。
@@ -140,7 +139,10 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
         conversation: conversation?.id,
         byItself: alone,
         ...(alone && turn?.how === "well"
-          ? { after: { threadId: turn.threadId, runId: turn.runId } }
+          ? {
+              press: pressOn(card),
+              after: { threadId: turn.threadId, runId: turn.runId },
+            }
           : {}),
         ...(gone || toldHere.has(card) ? { again: true } : {}),
       });
@@ -207,7 +209,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
             : unused && able
               ? `${deviceCalled(able, list)}连上了，不过员工用的不是它，不会自己换过去。`
               : gone
-                ? GONE_ELSEWHERE
+                ? GONE_ON
                 : `「${able?.name}」现在可以用了。`}
         </p>
       ) : devices.data ? (
@@ -225,7 +227,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
                     }，所以员工没有接着做。`}
               {offer
                 ? gone
-                  ? GONE_ELSEWHERE
+                  ? GONE_ON
                   : `要用${others.length > 1 ? "其中一台" : "它"}，请点下面的按钮。`
                 : ""}
             </p>
@@ -313,13 +315,14 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
       {offer && !later ? (
         <div className="flex flex-wrap gap-2">
           {ready ? (
-            <Button onClick={() => offer()} size="sm">
+            <Button disabled={busy} onClick={() => offer()} size="sm">
               {gone ? "再说一次" : "继续刚才的事"}
             </Button>
           ) : (
             others.map((device) => (
               <Button
                 className="h-auto min-h-7 max-w-full shrink whitespace-normal py-1 text-left [overflow-wrap:anywhere]"
+                disabled={busy}
                 key={device.id}
                 onClick={() => offer(device.id)}
                 size="sm"

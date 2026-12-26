@@ -26,17 +26,13 @@ import { useConversation } from "./conversation";
  * once per card, across re-renders, remounts and other tabs on this browser, by a mark kept in
  * `localStorage` under the tool call the card was drawn for, set before the message is sent.
  *
- * SEEN, OR OFFERED. A card that watched the app go from blocked to ready carries on by itself: the
- * person was here, and the change is what they were waiting for. A card drawn already ready, in a
- * conversation opened after the change (an admin approved overnight), cannot know the person still
- * wants the task done, so it offers Continue and leaves it to them.
- *
- * AND ONLY A TASK OF THIS VISIT. Seeing the change is not enough for a card read back from the
- * history: an account that was disabled and restored, or signed in to another way, must not have what
- * it was doing before made up for it (docs/phone-tasks.md), and a computer that dials in by itself is
- * not the person asking again. So this page must have been there when the Bot asked
- * ({@link sawAsked}), or the person must have pressed something on the card in it. Kept in memory and
- * dropped with the sign-in, so a reload, another tab and the next sign-in all get the button.
+ * PRESSED, OR OFFERED. A card goes on by itself in one case only: the person pressed the button on it that
+ * makes ready what it asks for, in this page, not long ago ({@link actedOnCard}), and now it is ready. That
+ * press said they want the task done, so they are not asked twice. Nobody pressed, and it became ready all
+ * the same (an administrator switched the app on, an old computer woke up): the card offers Continue, and
+ * going on is one press of theirs. What becomes ready by itself says nothing about the person, who may have
+ * paused the employee, cancelled the task or walked away meanwhile, and every rule for telling those apart
+ * from still waiting has let another one through.
  *
  * AND ONLY AFTER A TURN THAT ENDED AS TURNS DO. A turn the person stopped, one in which they said no to
  * a step, one that waits for their answer, one that failed or ran out of time: each is a place where the
@@ -44,13 +40,15 @@ import { useConversation } from "./conversation";
  * declined is not asked for again). There are more such endings than anybody lists, so none is listed
  * here: this page must have watched the turn end well (`lib/channels/turn-end.ts`), and the turn must have
  * done nothing but ask for what the card asks for ({@link CardPlace.settled}). Anything else, the unknown
- * included, gets the button, also when the person pressed something on the card: that asks for the app, and
- * says nothing about a turn this page cannot tell from one they stopped. And the server is asked last
- * ({@link isLastTurn}): what has run in the conversation since may not have reached this page yet.
+ * included, gets the button. And the server is asked last ({@link isLastTurn}): what has happened to the
+ * conversation or the task since may not have reached this page.
+ *
+ * What is sent then says that it was sent by itself ({@link sentByItself}): the employee may have asked
+ * something in words, and this is no answer to it.
  *
  * ONCE LEFT TO THEM, IT STAYS WITH THEM. A computer goes to sleep and wakes, a network drops and comes
- * back: what is ready turns not ready and ready again. Where Continue was drawn and nobody pressed it,
- * that is not the change the person was waiting for ({@link leaveToThem}).
+ * back: what is ready turns not ready and ready again. Where Continue was drawn, or the going on was
+ * refused, the press before it is used up ({@link leaveToThem}).
  */
 
 /** Where an app card sits in its conversation, as the transcript knows it. */
@@ -92,38 +90,39 @@ function markCarriedOn(toolCallId: string): boolean {
   return true;
 }
 
-/** Tool calls this page was there for since the person signed in. */
-const ofThisVisit = new Set<string>();
-/** Cards the person pressed something on, in this page, to make ready what they ask for. */
-const actedOn = new Set<string>();
-/** Cards that left it to the person since then, and were not acted on after. */
-const leftToThem = new Set<string>();
-rememberForSession(() => {
-  ofThisVisit.clear();
-  actedOn.clear();
-  leftToThem.clear();
-});
-
 /**
- * The Bot is making this call now, in front of the person. Said again on every redraw of a turn in
- * flight, so it takes nothing back: what was left to them meanwhile stays with them.
+ * When the person pressed something on a card, in this page, to make ready what it asks for. Dropped with
+ * the sign-in, so a reload, another tab and the next sign-in all get the button.
  */
-export function sawAsked(toolCallId: string): void {
-  ofThisVisit.add(toolCallId);
+const pressed = new Map<string, number>();
+rememberForSession(() => pressed.clear());
+
+/** How long a press stands for wanting the task done: enough to install and sign in, not for coming back later. */
+const PRESS_COUNTS_MS = 30 * 60_000;
+
+/** How much longer the press on this card counts; 0 when there is none that does. */
+const pressLasts = (toolCallId: string | undefined): number => {
+  const at = toolCallId === undefined ? undefined : pressed.get(toolCallId);
+  return at === undefined ? 0 : Math.max(0, at + PRESS_COUNTS_MS - Date.now());
+};
+
+/** The person pressed something on this card to make ready what it asks for. Answers which press it was. */
+export function actedOnCard(toolCallId: string): number {
+  const at = Date.now();
+  pressed.set(toolCallId, at);
+  return at;
 }
 
-/** The person pressed something on this card to make ready what it asks for. */
-export function actedOnCard(toolCallId: string): void {
-  actedOn.add(toolCallId);
-  leftToThem.delete(toolCallId);
-}
+/** The press on this card that it may still go on after, as {@link actedOnCard} answered it. */
+export const pressOn = (toolCallId: string): number | undefined =>
+  pressed.get(toolCallId);
 
 /**
  * This card offered to go on and was not pressed, or the person said no on it: whatever becomes ready
  * afterwards, going on is theirs to say, until they press something on it again ({@link actedOnCard}).
  */
 export function leaveToThem(toolCallId: string): void {
-  leftToThem.add(toolCallId);
+  pressed.delete(toolCallId);
 }
 
 /** What is sent as the person when the task carries on. Short, and true whoever made it ready. */
@@ -131,31 +130,32 @@ export function carryOnMessage(app: string): string {
   return `${app} 已经可以用了，请继续刚才的任务。`;
 }
 
+/** The same, sent without a press: no answer to anything the employee asked in words meanwhile. */
+export function sentByItself(message: string): string {
+  return `${message}（这句是弄好以后自动发出的。你问过我的，我还没有回答。）`;
+}
+
 /**
  * Carry on when this card's app becomes ready, or offer to.
  *
- * `ready` is null until the card knows; only a known `false` counts as having seen the app blocked.
- * `blockedWhenAsked` says whether the app was out of reach when the Bot asked — what lets a card
- * drawn already ready offer Continue only where something changed since. Returns `carried` once
- * this card has carried on (here or in another tab), `offer` when a Continue is worth drawing, and
- * `byItself` when none will be needed.
+ * `ready` is null until the card knows. `blockedWhenAsked` says whether the app was out of reach when the
+ * Bot asked — what lets a card drawn already ready offer Continue only where something changed since.
+ * Returns `carried` once this card has carried on (here or in another tab), `offer` when a Continue is
+ * worth drawing, and `byItself` when none will be needed.
  */
 export function useCarryOn({
   place,
   ready,
   blockedWhenAsked,
-  waited = false,
   hold = false,
   askFirst = false,
   before,
   app,
-  message,
+  message = carryOnMessage(app),
 }: {
   place: CardPlace | undefined;
   ready: boolean | null;
   blockedWhenAsked: boolean;
-  /** The person set about making it ready from this card, in this page: as good as having seen it change. */
-  waited?: boolean;
   /**
    * What became ready is not what the person chose, or they chose to go without: never carry on for
    * them. Continue is offered instead, for them to press.
@@ -170,8 +170,8 @@ export function useCarryOn({
    * What has to be settled before the message goes out. If it fails nothing is sent, `error` says why
    * and Continue is offered; answering `false` sends nothing either, because the person changed their
    * mind while it was being settled, or the same card has gone on in another window. It is given what
-   * `offer` was pressed with, and whether nobody pressed and the card carries on by itself. It is left to it
-   * then to ask whether the turn is still the last one; without it, that is asked here.
+   * `offer` was pressed with, and whether the card carries on by itself. It is left to it then to ask
+   * whether the turn is still the last one; without it, that is asked here.
    */
   before?: (
     picked: string | undefined,
@@ -183,19 +183,17 @@ export function useCarryOn({
 }): {
   carried: boolean;
   offer: ((picked?: string) => void) | null;
-  /** Once what it waits for is ready, the task goes on without a press: what the card may promise. */
+  /** They pressed, and once what it waits for is ready the task goes on: what the card may promise. */
   byItself: boolean;
+  /** The server is being asked, or the turn that has just ended is still looked at: nothing to press yet. */
+  busy: boolean;
   error: Error | null;
 } {
   const conversation = useConversation();
   const ask = conversation?.ask;
   const turn = conversation?.turn?.how;
-  const sawBlocked = useRef(false);
-  // Only re-renders this card once it has sent, so `carried` is read again.
+  // Only re-renders this card once something kept outside it has changed, so that is read again.
   const [, rerender] = useState(0);
-  useEffect(() => {
-    if (ready === false) sawBlocked.current = true;
-  }, [ready]);
 
   const toolCallId = place?.toolCallId;
   const carried = toolCallId ? hasCarriedOn(toolCallId) : false;
@@ -203,15 +201,15 @@ export function useCarryOn({
   const can = Boolean(
     ask && toolCallId && place?.latest && ready === true && turn !== "checking",
   );
-  const itself = can && !hold;
 
   const [error, setError] = useState<Error | null>(null);
-  const send = () => {
+  const [settling, setSettling] = useState(false);
+  const send = (words: string) => {
     if (!ask || !toolCallId || !markCarriedOn(toolCallId)) return;
-    ask(message ?? carryOnMessage(app));
+    ask(words);
     rerender((count) => count + 1);
   };
-  const settling = useRef(false);
+  const underway = useRef(false);
   /** Whether this card, as it is drawn now, may still speak: gone or moved on from, it may not. */
   const may = useRef(false);
   useEffect(() => {
@@ -221,50 +219,59 @@ export function useCarryOn({
     };
   }, [can]);
   const go = async (picked?: string, alone = false) => {
-    if (!before && !alone) return send();
-    if (!can || settling.current || carried) return;
-    settling.current = true;
+    if (!before && !alone) return send(message);
+    if (!can || underway.current || carried) return;
+    underway.current = true;
+    setSettling(true);
     setError(null);
     try {
       const yes = before
         ? (await before(picked, alone)) !== false
         : await isLastTurn(conversation?.turn);
-      if (!yes) {
-        leaveToThem(toolCallId as string);
-        rerender((count) => count + 1);
-      } else if (may.current && (!alone || presentRef.current))
-        sendRef.current();
+      if (!yes) leaveToThem(toolCallId as string);
+      else if (may.current && !alone) sendRef.current(message);
+      // Pressed too long ago by now, or no longer theirs to go on with: read again, the server took a while.
+      else if (may.current && presentRef.current && pressLasts(toolCallId) > 0)
+        sendRef.current(sentByItself(message));
     } catch (failed) {
+      leaveToThem(toolCallId as string);
       setError(failed as Error);
     } finally {
-      settling.current = false;
+      underway.current = false;
+      setSettling(false);
+      // The press may be used up now, and `settling` may never have been drawn: draw what is left either way.
+      rerender((count) => count + 1);
     }
   };
   const sendRef = useRef(send);
   sendRef.current = send;
   const goRef = useRef(go);
   goRef.current = go;
-  /** Read again once the server has answered: what lets it speak by itself may be gone by then. */
   const presentRef = useRef(false);
 
-  const pressed =
-    waited || (toolCallId !== undefined && actedOn.has(toolCallId));
+  const pressedAt = toolCallId ? pressed.get(toolCallId) : undefined;
   const present =
+    pressLasts(toolCallId) > 0 &&
     !askFirst &&
-    toolCallId !== undefined &&
-    !leftToThem.has(toolCallId) &&
-    (pressed || ofThisVisit.has(toolCallId)) &&
     turn === "well" &&
     place?.settled === true;
   presentRef.current = present;
-  const seen = present && (waited || sawBlocked.current);
+  const alone = can && !hold && present;
   useEffect(() => {
-    if (itself && present && (waited || sawBlocked.current))
-      void goRef.current(undefined, true);
-  }, [itself, present, waited]);
+    if (alone) void goRef.current(undefined, true);
+  }, [alone]);
+  // The promise that it goes on by itself ends with the press it rests on.
+  useEffect(() => {
+    if (pressedAt === undefined) return;
+    const over = setTimeout(
+      () => rerender((count) => count + 1),
+      pressedAt + PRESS_COUNTS_MS - Date.now(),
+    );
+    return () => clearTimeout(over);
+  }, [pressedAt]);
 
   const offered =
-    can && !carried && blockedWhenAsked && (hold || error !== null || !seen);
+    can && !carried && blockedWhenAsked && (hold || error !== null || !present);
   /** What is offered is to go on with what they wait for, not to take something else instead. */
   const left = offered && (!hold || error !== null);
   useEffect(() => {
@@ -275,6 +282,7 @@ export function useCarryOn({
     carried,
     offer: offered ? (picked) => void go(picked) : null,
     byItself: Boolean(place?.latest) && present,
+    busy: settling || turn === "checking",
     error,
   };
 }

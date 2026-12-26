@@ -23,7 +23,6 @@ import {
 import { createEnterpriseStore, fixSettings } from "./admin/settings-store";
 import {
   createDroppedTurnNotices,
-  DROPPED_TURN,
   takeBackAcpTurns,
 } from "./agents/acp/account-cut";
 import {
@@ -409,7 +408,11 @@ import { createWeComInbound } from "./delivery/wecom/inbound";
 import { createWeComTransport } from "./delivery/wecom/transport";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
 import { connectComputerTools } from "./devices/connect-offer-tool";
-import { createDeviceQueue, dropWaitingActions } from "./devices/queue";
+import {
+  createDeviceQueue,
+  dropWaitingActions,
+  giveUpWaiting,
+} from "./devices/queue";
 import {
   createQueuedResultNotices,
   createThreadResultPoster,
@@ -991,7 +994,7 @@ await startupLifecycle.run(async (startup) => {
     onRevoked: (target) => {
       deviceChannel.revoke(target);
       // What waited for a removed computer was given up: its conversation hears of it now, not never.
-      void queuedResults?.announce(target).catch(() => undefined);
+      tellGivenUp([target]);
     },
   });
 
@@ -1010,6 +1013,13 @@ await startupLifecycle.run(async (startup) => {
   let queuedResults: ReturnType<typeof createQueuedResultNotices> | undefined;
   /** An external employee's turns that never started and were cancelled by a cut, told the same way. */
   let tellDroppedTurns: ReturnType<typeof createDroppedTurnNotices> | undefined;
+  /** What waited for these computers was given up: the conversations it came from are told now. */
+  const tellGivenUp = (computers: DispatchTarget[]) => {
+    for (const target of computers)
+      void queuedResults?.announce(target).catch(() => undefined);
+    for (const tenantId of new Set(computers.map((each) => each.tenantId)))
+      void tellDroppedTurns?.(tenantId).catch(() => undefined);
+  };
   /*
    * A machine that comes back also carries on the project wiki jobs that waited for it (device mode
    * only). Built once the turn runner exists, further down.
@@ -3974,13 +3984,13 @@ await startupLifecycle.run(async (startup) => {
         failed: true,
         onlyUnsettled: true,
       }),
-    tell: ({ tenantId, agentId, threadId, turnId }) =>
+    tell: ({ tenantId, agentId, threadId, turnId, text }) =>
       sayWhereAsked({
         tenantId,
         agentId,
         threadId,
         id: `acp-dropped-${turnId}`,
-        text: DROPPED_TURN,
+        text,
       }),
   });
 
@@ -7419,7 +7429,7 @@ await startupLifecycle.run(async (startup) => {
       // AUT3: the WakerFlow target is registered above, so the form may offer it.
       wakerflowAutomations: true,
       lifecycle: {
-        lifecycle: createBotLifecycleStore(database),
+        lifecycle: createBotLifecycleStore(database, tellGivenUp),
         reset: createBotReset({
           database,
           softDeleteChannel: (actor, channelId) =>
@@ -7623,6 +7633,14 @@ await startupLifecycle.run(async (startup) => {
         ? createDevRequireUser(config.singleUserAccess)
         : createRequireUser(auth as AuthService, roleRepository),
       latestRunOf,
+      async (tenantId, threadId) =>
+        tellGivenUp(
+          await runAsTenant(tenantId, () =>
+            database.transaction((transaction) =>
+              giveUpWaiting(transaction, tenantId, { threadId }),
+            ),
+          ),
+        ),
     ),
   );
   app.route("/api/channels", sidebarRoutes.channels);

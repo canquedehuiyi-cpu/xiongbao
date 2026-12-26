@@ -108,20 +108,17 @@ export function TeamBotConsentCard({
     ? standing(consents.data, { botId, serverId }, app)
     : null;
   const allowed = chosen !== null || covered !== null;
-  const { carried, offer } = useCarryOn({
+  const { carried, offer, byItself, busy } = useCarryOn({
     place,
     ready: allowed ? true : consents.data ? false : null,
     blockedWhenAsked: true,
-    waited: chosen !== null,
-    // They said no here: something allowed elsewhere since is for them to go on with, not for the card.
-    hold: declined,
     app,
   });
   /** Said to the employee once for this card, whatever is pressed on it afterwards. */
   const toldWithout = useRef(false);
   const decline = () => {
     setDeclined(true);
-    // Kept beside the card's own state, which is gone when the conversation is opened again.
+    // They said no here: what is allowed elsewhere since is for them to go on with, not for the card.
     if (place) leaveToThem(place.toolCallId);
     if (!place?.latest || toldWithout.current) return;
     toldWithout.current = true;
@@ -176,7 +173,7 @@ export function TeamBotConsentCard({
             {chosen ? ANSWERED[chosen] : covered}
             {carried
               ? "员工接着做刚才的事。"
-              : offer
+              : offer || byItself || busy
                 ? null
                 : "跟员工说一声，它就接着做。"}
           </p>

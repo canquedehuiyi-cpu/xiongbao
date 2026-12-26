@@ -113,6 +113,7 @@ import {
 } from "@/lib/channels/step-limit";
 import {
   beginWatchedTurn,
+  giveUpWaiting,
   turnStopped,
   useTurnEnd,
   type WatchedTurn,
@@ -1868,6 +1869,7 @@ export function ChannelChat({
     nextStepsOwed.current = false;
     stoppedByPerson.current = true;
     turnStopped(channel.threadId);
+    giveUpWaiting(channel.threadId);
     stopEpoch.current++;
     copilotCore.stopAgent({ agent });
   };

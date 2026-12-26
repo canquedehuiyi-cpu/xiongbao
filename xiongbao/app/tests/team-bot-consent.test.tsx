@@ -27,7 +27,7 @@ import type { TurnEnd } from "@/lib/channels/turn-end";
 import {
   type CardPlace,
   carryOnMessage,
-  sawAsked,
+  sentByItself,
 } from "@/lib/copilot/carry-on";
 import {
   ConversationProvider,
@@ -48,11 +48,14 @@ const sent: unknown[] = [];
 let refuse = false;
 /** 服务器上现在还有效的授权。 */
 let standing: TeamBotConsents = { consents: [], everyBot: [] };
+/** 服务器说那一轮还是最后一轮，他也没有收回这件事。 */
+let last = true;
 
 beforeAll(() => GlobalRegistrator.register({ url: "http://localhost/" }));
 beforeEach(() => {
   sent.length = 0;
   refuse = false;
+  last = true;
   standing = { consents: [], everyBot: [] };
   globalThis.fetch = Object.assign(
     async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -70,8 +73,7 @@ beforeEach(() => {
       }
       if (String(input).endsWith("/api/team-bots/consents"))
         return Response.json(standing);
-      if (String(input).includes("/last-turn"))
-        return Response.json({ last: true });
+      if (String(input).includes("/last-turn")) return Response.json({ last });
       return Response.json({ agent: { id: "bot-1", name: "报销助手" } });
     },
     { preconnect: originalFetch.preconnect },
@@ -169,7 +171,9 @@ test("says who wants what, how far it reaches and where it is taken back, not th
 test("allowing it carries the task on, once, without the person asking again", async () => {
   const view = draw(here());
   await view.user.click(await view.findByRole("button", { name: "允许一次" }));
-  await waitFor(() => expect(view.asked).toEqual([carryOnMessage("Gmail")]));
+  await waitFor(() =>
+    expect(view.asked).toEqual([sentByItself(carryOnMessage("Gmail"))]),
+  );
   expect(sent).toEqual([
     {
       path: "/api/team-bots/bot-1/consents",
@@ -225,7 +229,7 @@ test("暂不 gives nothing, takes nothing back, tells the employee once to go on
   await waitFor(() =>
     expect(view.asked).toEqual([
       withoutAccountMessage("Gmail"),
-      carryOnMessage("Gmail"),
+      sentByItself(carryOnMessage("Gmail")),
     ]),
   );
 });
@@ -290,9 +294,7 @@ test("what was given to another employee or for another app does not cover this 
 });
 
 test("after 暂不, an answer given somewhere else does not send the employee on by itself", async () => {
-  const place = here();
-  sawAsked(place.toolCallId);
-  const view = draw(place);
+  const view = draw(here());
   await view.user.click(await view.findByRole("button", { name: /^暂不/ }));
   expect(view.asked).toEqual([withoutAccountMessage("Gmail")]);
   await view.reread({ consents: [], everyBot: ["gmail"] });
@@ -303,6 +305,50 @@ test("after 暂不, an answer given somewhere else does not send the employee on
     withoutAccountMessage("Gmail"),
     carryOnMessage("Gmail"),
   ]);
+});
+
+test("allowing it here failed, then 暂不: allowed elsewhere since, it is theirs to go on with, also when opened again", async () => {
+  const place = here();
+  const view = draw(place);
+  refuse = true;
+  await view.user.click(await view.findByRole("button", { name: "允许一次" }));
+  await view.findByRole("alert");
+  await view.user.click(view.getByRole("button", { name: /^暂不/ }));
+  const without = [withoutAccountMessage("Gmail")];
+  expect(view.asked).toEqual(without);
+  await view.reread({ consents: [], everyBot: ["gmail"] });
+  await view.findByRole("button", { name: "继续" });
+  await settleReactWork();
+  expect(view.asked).toEqual(without);
+  cleanup();
+  const again = draw(place);
+  await again.findByRole("button", { name: "继续" });
+  await settleReactWork();
+  expect(again.asked).toEqual([]);
+});
+
+test("nobody answered here: what is allowed on another card says it stands, and going on is theirs to press", async () => {
+  const view = draw(here());
+  await view.findByRole("button", { name: "允许一次" });
+  await view.reread({ consents: [], everyBot: ["gmail"] });
+  const go = await view.findByRole("button", { name: "继续" });
+  await settleReactWork();
+  expect(view.asked).toEqual([]);
+  await view.user.click(go);
+  expect(view.asked).toEqual([carryOnMessage("Gmail")]);
+});
+
+test("allowed here, and the employee paused or the task taken back meanwhile: the answer stands, the word is theirs", async () => {
+  last = false;
+  const view = draw(here());
+  await view.user.click(await view.findByRole("button", { name: "允许一次" }));
+  const go = await view.findByRole("button", { name: "继续" });
+  expect(view.container.textContent).toContain("已允许这一次。");
+  expect(view.container.textContent).not.toContain("它就接着做");
+  expect(view.asked).toEqual([]);
+  expect(sent).toHaveLength(1);
+  await view.user.click(go);
+  expect(view.asked).toEqual([carryOnMessage("Gmail")]);
 });
 
 test("the way to where it is taken back keeps the way back to this conversation", async () => {

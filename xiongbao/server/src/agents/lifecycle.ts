@@ -21,6 +21,8 @@
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { botLifecycle, updateRoutingPreferences } from "../db/schema/lifecycle";
+import type { DispatchTarget } from "../devices/channel";
+import { giveUpWaiting } from "../devices/queue";
 import { currentTenant, runAsTenant } from "../tenant/context";
 
 /** The sentence every skipped dispatch records, so the trail and the run rows say the same thing. */
@@ -288,13 +290,18 @@ export type BotLifecycleState = {
 export type BotLifecycleStore = ReturnType<typeof createBotLifecycleStore>;
 
 /** The per-person rows, read and written. Authorization (may this person reach the Bot) is the caller's. */
-export function createBotLifecycleStore(database: Database) {
+export function createBotLifecycleStore(
+  database: Database,
+  /** What waited for these computers was given up by a pause: the conversations it came from are told. */
+  onGivenUp?: (computers: DispatchTarget[]) => void,
+) {
   const upsert = (
     ownerUserId: string,
     agentId: string,
     values: { pausedAt?: Date | null; notify?: BotNotify },
+    handle: Pick<Database, "insert"> = database,
   ) =>
-    database
+    handle
       .insert(botLifecycle)
       .values({ ownerUserId, agentId, ...values })
       .onConflictDoUpdate({
@@ -359,10 +366,23 @@ export function createBotLifecycleStore(database: Database) {
     /**
      * Pause, and stop what this replica is running for the pair right now. Other replicas stop
      * theirs on their next check. Returns how many running turns were stopped here.
+     *
+     * What the Bot left waiting for a computer that is away is given up with it: it would run when that
+     * computer comes online, and after a resume nobody would expect it any more.
      */
     async pause(ownerUserId: string, agentId: string): Promise<number> {
-      await upsert(ownerUserId, agentId, { pausedAt: new Date() });
-      return stopRunningTurns(keyOf(ownerUserId, agentId));
+      const givenUp = await database.transaction(async (transaction) => {
+        await upsert(
+          ownerUserId,
+          agentId,
+          { pausedAt: new Date() },
+          transaction,
+        );
+        return giveUpWaiting(transaction, ownerUserId, { botId: agentId });
+      });
+      const stopped = stopRunningTurns(keyOf(ownerUserId, agentId));
+      if (givenUp.length > 0) onGivenUp?.(givenUp);
+      return stopped;
     },
 
     async resume(ownerUserId: string, agentId: string): Promise<void> {

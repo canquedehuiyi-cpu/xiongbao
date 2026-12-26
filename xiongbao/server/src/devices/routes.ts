@@ -22,6 +22,10 @@ function onCard(
   return card ? { card, ...(conversation ? { conversation } : {}) } : undefined;
 }
 
+/** Which press on that card it was, as the page counts them. */
+const pressOf = (said: { press?: unknown } | null): number | undefined =>
+  typeof said?.press === "number" ? said.press : undefined;
+
 /** The turn a page watched end. */
 function afterRun(said: { threadId?: unknown; runId?: unknown } | undefined) {
   const threadId = idIn(said?.threadId);
@@ -109,7 +113,11 @@ export function createDeviceRoutes(
     const card = onCard(said);
     if (!card || (said.said !== "later" && said.said !== "connect"))
       return context.json({ error: "请求内容不正确。" }, 400);
-    await store.sayOnCard(context.var.actor.id, { ...card, said: said.said });
+    await store.sayOnCard(context.var.actor.id, {
+      ...card,
+      said: said.said,
+      press: pressOf(said),
+    });
     return context.body(null, 204);
   });
 
@@ -118,9 +126,9 @@ export function createDeviceRoutes(
    * from the card in a conversation, or picked there or in the settings. Only their own, and only one that is
    * there, so a choice never waits for a machine that may not come back.
    *
-   * A card that is about to go on with its task names itself, and whether anybody pressed. Where it may
-   * not go on (see `goesOn`), nothing is changed and the answer says why, so that the page says nothing
-   * for the person either.
+   * A card that is about to go on with its task names itself, and whether this is the press itself or it
+   * goes on by itself some time after one. Where it may not (see `goesOn`), nothing is changed and the
+   * answer says why, so that the page says nothing for the person either.
    */
   routes.post("/:id/use", requireUser, async (context) => {
     const tenantId = context.var.actor.id;
@@ -145,14 +153,16 @@ export function createDeviceRoutes(
         card && !spoken
           ? await store.goesOn(tenantId, {
               ...card,
+              deviceId: device.deviceId,
+              choose: onePerPerson,
               byItself,
+              press: pressOf(said),
               after,
               again: said?.again === true,
             })
           : "theirs";
       if (answer !== "yes") return context.json({ not: answer });
-    }
-    if (onePerPerson)
+    } else if (onePerPerson)
       await store.choose({ tenantId, deviceId: device.deviceId });
     return context.body(null, 204);
   });

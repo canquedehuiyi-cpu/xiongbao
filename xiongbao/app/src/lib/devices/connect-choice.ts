@@ -16,8 +16,8 @@ import { askToConnectThisComputer } from "./this-computer";
  * 对话里那张「要用到你的电脑」卡片上，这个人选了什么。按卡片（工具调用的 id）记在这个浏览器里，刷新、去设置页
  * 再回来、开着另一个标签页，都是同一个答案。
  *
- * 记它只为一件事：员工接着做，得是因为他选的那台连上了。选了「连接这台电脑」又取消，或者点了「暂不」，这时
- * 旧电脑正好上线，不能替他接着做。
+ * 记它只为一件事：员工接着做，得是因为他点了连接、而且他选的那台连上了。没有点过、选了「连接这台电脑」又取消、
+ * 或者点了「暂不」，这时旧电脑正好上线，都不能替他接着做。
  */
 export type ConnectChoice =
   /** 连接眼前这台：只有这台连上才算。 */
@@ -118,8 +118,7 @@ function store(
     // 又点了连接，这张卡就重新等着它；「重新选择」还没有选，不算。
     else if (next.kind !== "open") {
       setDeclined(conversationId, null);
-      actedOnCard(toolCallId);
-      sayOnCard({ ...card, said: "connect" });
+      sayOnCard({ ...card, said: "connect", press: actedOnCard(toolCallId) });
     }
   }
   window.dispatchEvent(new Event(CHANGED));

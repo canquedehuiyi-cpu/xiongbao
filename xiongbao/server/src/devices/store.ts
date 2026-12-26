@@ -12,7 +12,7 @@ import {
 import type { QuotaService } from "../quota/limits";
 import { isAccessRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
-import { isNewestRun, type WatchedTurn } from "../threads/last-turn";
+import { stillStands, type WatchedTurn } from "../threads/last-turn";
 import { dropWaiting } from "./queue";
 
 /**
@@ -230,23 +230,29 @@ export type DeviceStore = {
   choose: (target: { tenantId: string; deviceId: string }) => Promise<void>;
   /**
    * What the person pressed on a card in a conversation that asks for a computer: not now, or connect
-   * one. Kept here for their other windows, since a browser and the desktop client share nothing: a
-   * computer that comes online by itself must not be taken for leave to go on where they said no in
-   * another.
+   * one. Kept here for their other windows, since a browser and the desktop client share nothing: where
+   * they said no, or chose another computer, in one of them, no other goes on by itself. `press` tells
+   * one 「connect」 from the next.
    */
   sayOnCard: (
     tenantId: string,
-    said: OnCard & { said: "later" | "connect" },
+    said: OnCard & { said: "later" | "connect"; press?: number | undefined },
   ) => Promise<void>;
   /**
-   * A card goes on with its task, now that a computer is there. `yes`, or why not: it has already, in
-   * another window perhaps (`gone`); or nobody pressed (`after` says which turn the page watched end)
-   * and since that turn the conversation has moved on, or the person said not now in it (`theirs`).
+   * A card goes on with its task on this computer, which is the one their coworkers use from then on
+   * (`choose`, where a person has one for all). `yes`, or why not: it has already, in another window
+   * perhaps (`gone`); or it would go on by itself, a while after they pressed 「连接」 on it, and that is
+   * no longer what they last said (`theirs`): nothing was pressed on it, they said not now, they pressed
+   * 「连接」 again elsewhere (`press` is another one), they picked another computer meanwhile, or the turn
+   * it was asked in (`after`) is not where things stand any more.
    */
   goesOn: (
     tenantId: string,
     going: OnCard & {
+      deviceId: string;
+      choose: boolean;
       byItself: boolean;
+      press?: number | undefined;
       after?: WatchedTurn | undefined;
       again?: boolean;
     },
@@ -287,7 +293,12 @@ const CARDS_KEPT = 20;
 const NOES_KEPT = 100;
 
 type OnCard = { card: string; conversation?: string | undefined };
-type Kept = OnCard & { said: "later" | "connect" | "gone" };
+type Kept = OnCard & {
+  said: "later" | "connect" | "gone";
+  press?: number | undefined;
+  /** The computer they picked after they pressed 「连接」 here, on another card or in the settings. */
+  picked?: string;
+};
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 const keptCards = (stored: unknown): Kept[] =>
@@ -322,7 +333,7 @@ async function onCards(
       .filter((each) => each.card !== said.card)
       .map((each) =>
         said.conversation && each.conversation === said.conversation
-          ? { card: each.card, said: each.said }
+          ? { ...each, conversation: undefined }
           : each,
       ),
     said,
@@ -337,6 +348,29 @@ async function onCards(
     .update(users)
     .set({
       preferences: sql`${users.preferences} || ${{ computerCards }}::jsonb`,
+    })
+    .where(eq(users.id, tenantId));
+}
+
+/** Their coworkers use this computer from here on, and every card that still waits for one knows it. */
+async function pick(
+  transaction: Transaction,
+  tenantId: string,
+  deviceId: string,
+): Promise<void> {
+  const [person] = await transaction
+    .select({ cards: CARDS })
+    .from(users)
+    .where(eq(users.id, tenantId))
+    .for("no key update");
+  const computerCards = keptCards(person?.cards).map((each) =>
+    each.said === "connect" ? { ...each, picked: deviceId } : each,
+  );
+  await transaction
+    .update(users)
+    .set({
+      preferences: sql`${users.preferences} || ${{ computer: deviceId, computerCards }}::jsonb`,
+      updatedAt: new Date(),
     })
     .where(eq(users.id, tenantId));
 }
@@ -640,43 +674,53 @@ export function createDeviceStore(
 
     async choose({ tenantId, deviceId }) {
       await runAsTenant(tenantId, () =>
-        database
-          .update(users)
-          .set(choosing(deviceId))
-          .where(eq(users.id, tenantId)),
-      );
-    },
-
-    async sayOnCard(tenantId, { card, conversation, said }) {
-      await runAsTenant(tenantId, () =>
         database.transaction((transaction) =>
-          onCards(transaction, tenantId, () => ({ card, conversation, said })),
+          pick(transaction, tenantId, deviceId),
         ),
       );
     },
 
-    async goesOn(tenantId, { card, conversation, byItself, after, again }) {
+    async sayOnCard(tenantId, { card, conversation, said, press }) {
+      await runAsTenant(tenantId, () =>
+        database.transaction((transaction) =>
+          onCards(transaction, tenantId, () => ({
+            card,
+            conversation,
+            said,
+            press,
+          })),
+        ),
+      );
+    },
+
+    async goesOn(tenantId, going) {
+      const { card, conversation, deviceId, byItself, press, after, again } =
+        going;
       return runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
           let answer: "yes" | "gone" | "theirs" = "yes";
           await onCards(transaction, tenantId, async (cards) => {
-            const before = cards.find((each) => each.card === card)?.said;
+            const before = cards.find((each) => each.card === card);
             const last = conversation
               ? cards.find((each) => each.conversation === conversation)
               : undefined;
-            if (before === "gone" && !again) answer = "gone";
+            if (before?.said === "gone" && !again) answer = "gone";
             else if (
               byItself &&
-              (before === "later" ||
+              (before?.said !== "connect" ||
+                before.press !== press ||
+                (before.picked ?? deviceId) !== deviceId ||
                 last?.said === "later" ||
                 !after ||
-                !(await isNewestRun(transaction, tenantId, after)))
+                !(await stillStands(transaction, tenantId, after)))
             )
               answer = "theirs";
             return answer === "yes"
               ? { card, conversation, said: "gone" }
               : undefined;
           });
+          if (answer === "yes" && going.choose)
+            await pick(transaction, tenantId, deviceId);
           return answer;
         }),
       );

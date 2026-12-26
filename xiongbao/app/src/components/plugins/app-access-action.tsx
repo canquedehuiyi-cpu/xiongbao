@@ -1,6 +1,6 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef } from "react";
 import {
   type ConnectInNewTab,
   useConnectInNewTab,
@@ -177,9 +177,15 @@ export function AppAccessAction({
   agentId,
   access,
   account,
+  onAct,
 }: {
   agentId: string;
   access: AppAccess;
+  /**
+   * Pressed one of the buttons that make the app usable. Not a request to an administrator, nor taking
+   * one back: those leave it to somebody else.
+   */
+  onAct?: () => void;
   /**
    * 被拒的那个账号（连接卡片标记里的 `account`，账号表行 id），只在拒绝落在这个人的第二个账号上时有。
    * 「重新连接」把它带给 `POST /servers/:id/connect?account=<id>`，就地重新连接的就是那个账号（X8-5）。
@@ -200,6 +206,14 @@ export function AppAccessAction({
    * swap: it is navigated, and the button that replaced the first one goes on waiting for it.
    */
   const tab = useConnectInNewTab();
+  const theirs = (action: ReactNode) =>
+    onAct ? (
+      <fieldset className="contents" onClickCapture={onAct}>
+        {action}
+      </fieldset>
+    ) : (
+      action
+    );
   if (access.state === "ready" || access.state === "shared_not_approved")
     return null;
   if (
@@ -208,24 +222,26 @@ export function AppAccessAction({
       (access.state === "disabled" &&
         (access.unavailable === null || access.unavailable === "absent")))
   )
-    return (
-      <PersonalConnectAction access={access} agentId={agentId} tab={tab} />
+    return theirs(
+      <PersonalConnectAction access={access} agentId={agentId} tab={tab} />,
     );
   if (access.state === "reconnect" && access.accountHolder === "owner")
     return null;
   if (access.state === "not_connected" || access.state === "reconnect")
-    return (
+    return theirs(
       <ConnectAction
         access={access}
         account={access.state === "reconnect" ? account : undefined}
         tab={tab}
-      />
+      />,
     );
   // Theirs to give, admin or not: an owner's grant keeps every call on the asker's own account.
   if (access.state === "owner_grantable")
-    return <OwnerGiveAction access={access} agentId={agentId} tab={tab} />;
+    return theirs(
+      <OwnerGiveAction access={access} agentId={agentId} tab={tab} />,
+    );
   if (me?.role === "admin")
-    return <AdminAction agentId={agentId} access={access} />;
+    return theirs(<AdminAction agentId={agentId} access={access} />);
   return <RequestAction agentId={agentId} access={access} />;
 }
 

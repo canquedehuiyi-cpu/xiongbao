@@ -497,6 +497,11 @@ export function createDeviceChannel(options?: {
           return (async () => {
             const origin = computerActionOrigin.getStore();
             const signedInWith = await arrangedNow(target.tenantId);
+            // Stopped since it was asked for: it is not left waiting for the computer.
+            if (caller?.aborted)
+              throw new DeviceActionError(
+                "The device action was stopped before dispatch.",
+              );
             await queue.enqueue(target, {
               key,
               action,

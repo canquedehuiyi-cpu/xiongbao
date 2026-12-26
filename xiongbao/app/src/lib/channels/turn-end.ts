@@ -6,8 +6,8 @@ import { client } from "@/lib/client";
 import { rememberForSession } from "@/lib/session-memory";
 
 /**
- * 一段对话最近的一轮是不是正常说完的，只为一件事：电脑连上、应用能用以后，卡片能不能自动替他说「请继续」
- * （`lib/copilot/carry-on.ts`）。
+ * 一段对话最近的一轮是不是正常说完的，只为一件事：他在卡片上点了连接、电脑连上或者应用能用以后，卡片能不能自动
+ * 替他说「请继续」（`lib/copilot/carry-on.ts`）。
  *
  * 只认一种：在这一页里从头跑到尾、正常说完的。他按了停止、出了错、步数或时间用完、停下来等他答复，都不算；
  * 没看见怎么收尾的（刷新过、别的窗口跑的、服务器替他接着跑的、离开又回来以后才答了那张卡的）也不算，不去猜。
@@ -137,7 +137,23 @@ export function turnStopped(threadId: string): void {
 }
 
 /**
- * 服务器收下的最后一轮还是它：没有哪个窗口又说了话，也没有别的事在这段对话里跑起来。问不到就当不是，由他按「继续」。
+ * 告诉服务器他按了停止：这段对话里还等着电脑上线的操作作废，不然旧电脑一上线就会执行。停下这一轮本身不管这些，
+ * 它们早就交出去了。没说成再说一次。
+ */
+export function giveUpWaiting(threadId: string): void {
+  const say = () =>
+    client(`/api/threads/${encodeURIComponent(threadId)}/stopped`, {
+      method: "POST",
+      signal: AbortSignal.timeout(10_000),
+    });
+  void say()
+    .catch(say)
+    .catch(() => undefined);
+}
+
+/**
+ * 服务器收下的最后一轮还是它，他也没有收回这件事：没有哪个窗口又说了话，没有别的事在这段对话里跑起来，员工没有
+ * 暂停，活没有取消或者换人。问不到就当不是，由他按「继续」。
  */
 export async function isLastTurn(turn: TurnEnd | undefined): Promise<boolean> {
   if (turn?.how !== "well") return false;
