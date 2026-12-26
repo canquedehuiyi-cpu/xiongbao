@@ -28,6 +28,7 @@ import {
 } from "../db/schema";
 import { sqlState } from "../identity/audit-failure";
 import { lockedOutByAccount } from "../xiongbao-account/sign-in";
+import { lockAccess } from "./access-lock";
 import { runAsTenant } from "./context";
 import { workingSince } from "./working-since";
 
@@ -145,9 +146,7 @@ export async function letBackIn(
           await transaction.execute(
             sql`select set_config('lock_timeout', ${LOCK_WAIT}, true)`,
           );
-          await transaction.execute(
-            sql`select pg_advisory_xact_lock(hashtextextended(${`access:${userId}`}, 0))`,
-          );
+          await lockAccess(transaction, userId);
           const out = await isAccessRevoked(transaction, userId);
           if (!(await change(transaction))) return false;
           if (out && !(await isAccessRevoked(transaction, userId)))

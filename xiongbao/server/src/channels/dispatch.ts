@@ -611,7 +611,7 @@ export function createChannelDispatch(deps: ChannelDispatchDeps) {
             await deps.queue.finish({ ...mine, ...(reason ? { reason } : {}) });
         }
       };
-      await runWaitingAsTenant(tenantId, item.createdAt, () =>
+      await runWaitingAsTenant(tenantId, item, () =>
         withQueuedSignIn(item, tenantId, turn),
       );
       return true;

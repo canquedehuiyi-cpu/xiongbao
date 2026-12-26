@@ -2287,3 +2287,93 @@ describe("the creator's own external employee when the creator leaves", () => {
     expect((await linked(channelId)).length).toBe(2);
   });
 });
+
+test.each(["停在等创建者批准的一步", "正做着一步"])(
+  "共用的群里，创建者的流程%s时他被停用又恢复，同事打开群接手了群组：流程和看板卡上看不出谁的账号停用过",
+  async (moment) => {
+    const alice = await person("alice");
+    const bob = await person("bob");
+    const { channelId, groupId, bots } = await linkedGroup(alice, [bob]);
+    const waiting = moment !== "正做着一步";
+    // 流程开了一次，和 pipeline/store.ts 写下的一样：一张总卡，第 1 步的卡，停在（或正做着）第 1 步。
+    const runId = await runAsTenant(alice.id, async () => {
+      const [template] = await database
+        .insert(groupTaskTemplates)
+        .values({ groupId, name: `流程-${randomUUID()}`, steps: [] })
+        .returning({ id: groupTaskTemplates.id });
+      const id = randomUUID();
+      const [parent] = await database
+        .insert(tasks)
+        .values({
+          title: "周报",
+          source: "group_run",
+          status: waiting ? "needs_action" : "running",
+          runRef: id,
+        })
+        .returning({ id: tasks.id });
+      const [step] = await database
+        .insert(tasks)
+        .values({
+          title: "第 1 步",
+          source: "group_run",
+          status: waiting ? "needs_action" : "running",
+          runRef: `step-${id}`,
+          parentTaskId: parent?.id,
+        })
+        .returning({ id: tasks.id });
+      createdTasks.push(parent?.id ?? "", step?.id ?? "");
+      await database.insert(groupTaskRuns).values({
+        id,
+        templateId: template?.id,
+        groupId,
+        parentTaskId: parent?.id,
+        status: waiting ? "awaiting_action" : "running",
+        cursor: 0,
+        steps: [
+          {
+            id: "s1",
+            agentId: bots[0] ?? "",
+            instruction: "发周报",
+            state: waiting ? "awaiting_action" : "running",
+            runRef: `step-${id}`,
+            taskId: step?.id,
+          },
+        ],
+      } as never);
+      return id;
+    });
+
+    await deactivate.operator(alice);
+    await restoreTenant(database, alice.id);
+    // 小李点开群的设置：`GET /api/waker-groups/for-channel/…`，这一步把群组交给他。
+    await runAsTenant(bob.id, () =>
+      crewActions().forChannel(bob.id, channelId),
+    );
+    expect((await crewRow(groupId))?.tenantId).toBe(bob.id);
+
+    // 小李的看板，和他打开那一次流程看到的。
+    const response = await board.request(
+      new Request(`http://xiongbao.test/?group=${groupId}`, {
+        headers: { "x-actor": bob.id },
+      }),
+    );
+    const { tasks: cards } = (await response.json()) as {
+      tasks: { title: string; lastError?: string | null }[];
+    };
+    const [run] = await runAsTenant(bob.id, () =>
+      database
+        .select({ status: groupTaskRuns.status, steps: groupTaskRuns.steps })
+        .from(groupTaskRuns)
+        .where(eq(groupTaskRuns.id, runId)),
+    );
+    const seen = [
+      ...cards.map(({ title, lastError }) => `${title}：${lastError}`),
+      ...((run?.steps ?? []) as { instruction: string; error?: string }[]).map(
+        ({ instruction, error }) => `流程「${instruction}」：${error}`,
+      ),
+    ];
+    expect(seen).toHaveLength(3);
+    expect(seen.filter((line) => /账号|停用/.test(line))).toEqual([]);
+  },
+  30_000,
+);

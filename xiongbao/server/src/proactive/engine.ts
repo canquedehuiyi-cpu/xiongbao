@@ -933,7 +933,7 @@ export function createProactiveEngine(deps: ProactiveEngineDeps) {
     renew.unref?.();
     try {
       // The whole chain — turn, items, memories, ping, ledger row, card — in that tenant.
-      await runWaitingAsTenant(tenant, item.createdAt, () =>
+      await runWaitingAsTenant(tenant, item, () =>
         work(tenant, item.payload, controller.signal),
       );
       await deps.queue.finish({ kind, key: item.key, owner: deps.owner });

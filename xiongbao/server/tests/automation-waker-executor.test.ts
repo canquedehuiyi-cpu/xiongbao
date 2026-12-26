@@ -561,6 +561,29 @@ describe("the gates, in the routine runner's order", () => {
     expect(await as(() => store.consecutiveFailures(automation.id))).toBe(0);
   });
 
+  test("请本人到电脑前的时候账号停用了：这一次作废，不写成没等到他", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    let out = false;
+    turnOutcome = async () => {
+      out = true;
+      throw new HeadlessToolSuspension("请登录", {
+        kind: "computer_handoff",
+        waitId: "wait-1",
+      });
+    };
+    await fire(firing, { accessRevokedOf: async () => out });
+
+    expect(await firingRow(firing.id)).toMatchObject({
+      status: "skipped",
+      error: VOIDED_REASON,
+    });
+    expect(await cardFor(firing.id)).toMatchObject([
+      { status: "failed", lastError: VOIDED_REASON },
+    ]);
+    expect(said).toEqual([]);
+  });
+
   test("a turn refused at the door as the account was disabled leaves the firing void and costs no task", async () => {
     const { automation, trigger } = await newAutomation();
     const firing = await begin(automation.id, trigger.id);

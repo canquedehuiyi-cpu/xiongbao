@@ -140,7 +140,6 @@ import {
 import { waitForReplyInTranscript } from "./approvals/reply-in-transcript";
 import {
   createApprovalResumeTick,
-  GROUP_WAITING_ENDED,
   RESUME_WORKERS,
   WAITING_ACCESS_REVOKED,
 } from "./approvals/resume-sweep";
@@ -781,6 +780,7 @@ import {
 } from "./tenant/context";
 import { stoppedInQueue, withWorkSignIn } from "./tenant/sign-in-frame";
 import { cardOfTurn } from "./tenant/void-records";
+import { GROUP_WAITING_ENDED } from "./tenant/voided";
 import {
   createPackageStatusReader,
   deploymentNameOf,

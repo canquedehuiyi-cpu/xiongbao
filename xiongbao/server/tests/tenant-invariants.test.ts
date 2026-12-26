@@ -176,6 +176,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     "asAdminPlatform(": 4,
     'runAsTenant("platform"': 4,
   },
+  // Carrying on after an approval whose person is out: whether it was asked for in a group, by thread id
+  // alone, and ending the group's own waiting line for it, which that person can no longer see.
+  "src/approvals/resume-sweep.ts": { 'runAsTenant("platform"': 2 },
   // M3: the second is prune of everybody's check-in ledger and pings (housekeeping).
   "src/audit-retention.ts": {
     'runAsTenant("platform"': 2,
@@ -201,8 +204,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/auth/invitations.ts": { "asPlatform(": 1 },
   "src/auth/role-writer-lifecycle.ts": { 'runAsTenant("platform"': 3 },
   // 等本人同意新协议的那条群聊消息里，断在半路的员工的位置：认不出是谁的，所以一次看全部，只收尾这几行。
-  // A group turn whose owner was out is ended for everyone in the group; the lines name that owner.
-  "src/channels/group.ts": { 'runAsTenant("platform"': 2, "asPlatform(": 1 },
+  // A group turn whose owner was out is ended for everyone in the group; the lines name that owner. Whether
+  // that group is shared (one yes or no, by its id) is asked the same way: the owner can no longer read it.
+  "src/channels/group.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 1 },
   // Once at start-up, for a deployment with a company directory: who has the entry of somebody it had
   // stopped, which an older version may have let through. Nobody's request reaches it.
   "src/auth/scim.ts": { "asPlatform(": 1 },

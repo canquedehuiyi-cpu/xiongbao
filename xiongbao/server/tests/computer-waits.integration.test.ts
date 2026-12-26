@@ -902,14 +902,18 @@ describe("the sweep", () => {
       );
       w.computer.handBack("req-w5");
       const started: string[] = [];
-      let restore = true;
+      let out = true;
       const sweep = createComputerWaitSweep({
         store: w.store,
         gateway: {
           ...w.computer.gateway,
           control: async (seat: ComputerSeat, requestId?: string) => {
-            if (restore) await restoreTenant(database, w.tenant);
-            restore = false;
+            // One already in hand: nobody takes it up while its person is out.
+            if (out) {
+              await suspendTenant(database, w.tenant, { id: "admin" });
+              await restoreTenant(database, w.tenant);
+            }
+            out = false;
             return w.computer.gateway.control(seat, requestId);
           },
         } as never,
@@ -920,7 +924,6 @@ describe("the sweep", () => {
         },
         log: () => undefined,
       });
-      await suspendTenant(database, w.tenant, { id: "admin" });
       await Promise.all(await sweep.tick());
       expect(started).toEqual([]);
       expect((await w.rows())[0]?.status).toBe("done");

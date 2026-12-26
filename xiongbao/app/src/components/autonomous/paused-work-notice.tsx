@@ -19,10 +19,10 @@ export function PausedWorkNotice() {
     ...accountLinkQueryOptions(),
     enabled: !!offered,
   });
-  // 没绑过的没有，本来就用熊宝账号建的工作区在设置里没有那一节。
+  // 没绑过的，设置里没有那一节。
   const { data } = useQuery({
     ...pausedWorkQueryOptions(),
-    enabled: !!link?.account && !link.native,
+    enabled: !!link?.account,
   });
   // 这一页上的开关和删除各有各的刷新，哪一个做成了，都再问一次还剩几件。
   useEffect(

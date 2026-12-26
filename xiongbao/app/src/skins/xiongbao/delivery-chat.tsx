@@ -285,7 +285,10 @@ function AcceptedCard({
       {card && mine && card.status === "done" ? (
         <ResultLine>这件活已经验收了</ResultLine>
       ) : null}
-      {blocked?.voided ? <ResultLine>{VOIDED_REASON}</ResultLine> : null}
+      {/* 停用时那个动作已经做了的、只断开熊宝账号的，卡上各有各的说法。 */}
+      {blocked?.voided ? (
+        <ResultLine>{card?.lastError || VOIDED_REASON}</ResultLine>
+      ) : null}
       {blocked?.lastStep ? (
         <ResultLine>{`最后成功的一步：${blocked.lastStep}`}</ResultLine>
       ) : null}

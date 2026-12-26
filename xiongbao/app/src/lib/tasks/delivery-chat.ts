@@ -482,7 +482,7 @@ export function lastSucceededStep(text: string): string | null {
 
 /**
  * 这件活是不是停在一轮失败上：是就给出最后成功的一步（读不出为 null），不是为 null。流水按时间正序。
- * `voided`：不是失败，是账号停用时停下的，不会自己接着做。
+ * `voided`：不是失败，是账号停用、或者熊宝账号断开时停下的，不会自己接着做；原因写在卡上（`lastError`）。
  * 卡此刻在不在员工手上（`running`）由调用方看：等你处理、已交、已结束的卡不说「受阻」。
  */
 export function blockedRound(
@@ -490,8 +490,11 @@ export function blockedRound(
 ): { lastStep: string | null; voided?: true } | null {
   const at = history.findLastIndex((line) => !NOT_A_SEQUEL.has(line.kind));
   const ended = history[at];
+  const reason = ended?.detail?.reason;
+  // 停用、断开以前就说完了的一轮，照实记成说完了；卡一样停在这里。
+  if (ended?.kind === "run_ended" && reason === "account_cut")
+    return { lastStep: null, voided: true };
   if (ended?.kind !== "run_failed") return null;
-  const reason = ended.detail?.reason;
   if (reason === "reassigned" || reason === "superseded") return null;
   if (reason === "account_cut") return { lastStep: null, voided: true };
   /*

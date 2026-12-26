@@ -55,10 +55,12 @@ import {
   WORK_CUT_REASON,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
-import { automationFiringInitiator } from "./initiator";
+import { automationFiringInitiator, firingOfInitiator } from "./initiator";
 import type { AutomationFiring, AutomationStore } from "./store";
 import type { AutomationEvent } from "./sweep";
 import { AutomationRefusedError, type AutomationTargetExecutor } from "./types";
+
+export { automationFiringInitiator, firingOfInitiator };
 
 /** Consecutive failed firings after which an automation stops being fired (C3). */
 export const AUTOMATION_BREAKER_LIMIT = 10;
@@ -621,7 +623,11 @@ export function createWakerAutomationExecutor(
       // Stopped half-way by its person: what it had said is not this firing's result.
       if (produced.stopped) throw new Error(RUN_ENDED_EARLY);
     } catch (error) {
-      if (error instanceof HeadlessToolSuspension) {
+      // Its owner's account was disabled while it ran, back already or not.
+      const voided = await deps
+        .accessRevokedOf?.(ownerUserId)
+        .catch(() => false);
+      if (error instanceof HeadlessToolSuspension && !voided) {
         if (waitsAtComputer(error.waiting)) {
           /*
            * Not done, but nothing is broken: its person may come later and the Bot then finishes, day after
@@ -638,8 +644,8 @@ export function createWakerAutomationExecutor(
         await say(error.message);
         return;
       }
-      // Stopped because its owner's account was disabled: void, and nothing for the breaker to count.
-      if (await deps.accessRevokedOf?.(ownerUserId).catch(() => false)) {
+      // Void, whatever it had stopped for, and nothing for the breaker to count.
+      if (voided) {
         await store.finishFiring(firing.id, "skipped", VOIDED_REASON);
         await closeCard({ failed: true, voided: voidedAt(error) });
         return;

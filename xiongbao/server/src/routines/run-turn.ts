@@ -42,7 +42,12 @@ import {
   isPersonTenant,
   isTenantFramed,
 } from "../tenant/context";
-import { askedThenStopped, saidAll } from "../threads/stopped-runs";
+import { workingFrom, workingSince } from "../tenant/working-since";
+import {
+  askedThenStopped,
+  endedInTime,
+  saidAll,
+} from "../threads/stopped-runs";
 import {
   apartFromCarriedOnCard,
   asBoardTurn,
@@ -84,6 +89,7 @@ export const serverTurnAnswered: TurnAnswered = async ({
   return {
     attachments: producedAttachments(added),
     ...(whole ? {} : { stopped: true as const }),
+    ...(whole && endedInTime(runId) ? { inTime: true as const } : {}),
   };
 };
 
@@ -163,10 +169,15 @@ export function createTurnRunner(
     observeGraceMs: TURN_ARTIFACTS_DEADLINE_MS,
     ...options,
   });
+  // What a turn leaves for later (a wait at the computer) is void once access was gone after it began.
+  const since = (person: string) => workingSince(person) ?? Date.now();
   return async (input) => {
     const runId = input.runId ?? crypto.randomUUID();
+    const { ownerUserId } = input;
     try {
-      return await run({ ...input, runId });
+      return await workingFrom(ownerUserId, since(ownerUserId), () =>
+        run({ ...input, runId }),
+      );
     } catch (error) {
       // Stopped with its question already put to the person: tried again, it would ask it twice.
       if (error instanceof EmptyTurnError && askedThenStopped(runId))

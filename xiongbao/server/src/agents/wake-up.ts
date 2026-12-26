@@ -45,6 +45,7 @@ import {
   waitingFrom,
 } from "../threads/one-at-a-time";
 import { fileRunnerCardAs } from "../threads/postgres-runner";
+import { untilRecorded } from "../threads/stopped-runs";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkQueue } from "../work/queue";
 import {
@@ -655,7 +656,9 @@ export function createWakeUpRunner(options: {
             }
           }
         }
-        await runWaitingAsTenant(tenant, item.createdAt, async () => {
+        const waited = (work: () => Promise<void>) =>
+          untilRecorded(() => runWaitingAsTenant(tenant, item, work));
+        await waited(async () => {
           try {
             // Before their conversation is looked for, which somebody who is out has none of.
             if (await workVoided(payload.ownerUserId)) {

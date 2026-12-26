@@ -193,6 +193,8 @@ export type TurnRunner = (input: {
    * is not a failure to try again -- they stopped it.
    */
   stopped?: true;
+  /** Its person's access was asked about as it said its last word, and was there: gone since, it is done. */
+  inTime?: true;
 }>;
 
 /** A display component the Bot drew in a turn and the server allowed, with the props it drew. */
@@ -907,7 +909,13 @@ export function createTurnRunner(options: {
     const { runRef, tenantId } = hostTurn;
     if (signal?.aborted) throw new Error("The headless turn was cancelled.");
     // A paused Bot or a refused capability throws here; a pause mid-turn aborts the returned signal.
-    signal = await admission({ ownerUserId, agentId, threadId, signal });
+    signal = await admission({
+      ownerUserId,
+      agentId,
+      threadId,
+      ...(suppliedRunId ? { runId: suppliedRunId } : {}),
+      signal,
+    });
     if (continuation && continuation.snapshot.threadId !== threadId)
       throw new Error(
         "The interrupted conversation does not match this thread.",
@@ -1351,7 +1359,11 @@ export function createTurnRunner(options: {
      * model and handed nothing over, so the host hears of none of them.
      */
     if (!answered) return reply;
-    const { attachments, stopped: short } = await answered({
+    const {
+      attachments,
+      stopped: short,
+      inTime,
+    } = await answered({
       ownerUserId,
       agentId,
       threadId,
@@ -1365,6 +1377,7 @@ export function createTurnRunner(options: {
       ...reply,
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
       ...(short ? { stopped: true as const } : {}),
+      ...(inTime ? { inTime } : {}),
     };
   };
 

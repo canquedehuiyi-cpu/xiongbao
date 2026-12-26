@@ -32,6 +32,7 @@ import {
   holdUnseen,
   ROUND_CUT,
   voidedRound,
+  withoutVoid,
 } from "./account-cut";
 import { type DueRefusal, readDueTime } from "./due-time";
 import { appendTaskEvent, type TaskEventActor } from "./events";
@@ -145,6 +146,8 @@ export type Delivery = {
       failed: boolean;
       error?: string;
       firstSentence?: string;
+      /** It had said everything before its person's account was disabled: it ended, though its card is held. */
+      inTime?: boolean;
       /** The round's events, when the caller has them: the last of them may not be stored yet. */
       events?: readonly BaseEvent[];
     },
@@ -731,7 +734,7 @@ export function createDelivery(database: Database): Delivery {
               ...(input.title ? { title: input.title.slice(0, 200) } : {}),
               activeRunRef: input.runId,
               // An external employee's round reaches the card here and nowhere else: as in `attachRun`.
-              lastError: sql`nullif(${tasks.lastError}, ${VOIDED_REASON})`,
+              lastError: withoutVoid,
               updatedAt: now,
             })
             .where(
@@ -920,7 +923,7 @@ export function createDelivery(database: Database): Delivery {
             .update(tasks)
             .set({
               activeRunRef: runId,
-              lastError: sql`nullif(${tasks.lastError}, ${VOIDED_REASON})`,
+              lastError: withoutVoid,
               updatedAt: new Date(),
             })
             .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
@@ -971,15 +974,16 @@ export function createDelivery(database: Database): Delivery {
         (await canReview(database, tenantId));
       return runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
-          const voided = await voidedRound(
+          const held = await voidedRound(
             transaction,
             tenantId,
             taskId,
             round.runId,
           );
+          const voided = round.inTime && !round.failed ? null : held;
           // 断开时停下的：卡上写断开的原因，等本人看过再接着做。赶在停下以前自己说完的，照实记说完了，卡一样等着。
           const cut =
-            voided ||
+            held !== null ||
             (endedByCut &&
               ((await heldSinceCut(transaction, tenantId, taskId)) ||
                 (await holdUnseen(
@@ -988,16 +992,16 @@ export function createDelivery(database: Database): Delivery {
                   taskId,
                   round.runId,
                 ))));
-          const error = voided
-            ? VOIDED_REASON
-            : !round.failed
+          const error =
+            voided ??
+            (!round.failed
               ? null
               : cut
                 ? CARD_CUT_REASON
                 : (round.error?.trim() || UNNAMED_FAILURE).slice(
                     0,
                     ERROR_CHARS,
-                  );
+                  ));
           /*
            * The row first, locked: two ends of the same round (the runner's and an entry's own, for a
            * card taken on mid-turn) queue here, and the second one's check below then sees the lines the
@@ -1014,7 +1018,7 @@ export function createDelivery(database: Database): Delivery {
             .update(tasks)
             .set({
               // Handed in, or waiting on the person, it waits for them as any other does.
-              lastError: cut && !voided ? cutOnCardFace(null) : error,
+              lastError: held ?? (cut ? cutOnCardFace(null) : error),
               // The round is over; a later round of the card writes its own.
               activeRunRef: sql`case when ${tasks.activeRunRef} = ${round.runId} then null else ${tasks.activeRunRef} end`,
               updatedAt: new Date(),

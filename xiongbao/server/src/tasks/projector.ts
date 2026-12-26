@@ -1,5 +1,5 @@
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
-import { and, count, eq, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, count, eq, inArray, lt, notInArray, or, sql } from "drizzle-orm";
 import { NOT_SHOWN } from "../../../shared/component-markers";
 import { attachmentIdsIn } from "../channels/attachment-parts";
 import { HEADLESS_COMPONENTS } from "../components/headless";
@@ -9,7 +9,12 @@ import { taskArchives } from "../db/schema/task-archives";
 import type { QuotaService } from "../quota/limits";
 import { runAsTenant } from "../tenant/context";
 import { giveBackQuota } from "../tenant/void-records";
-import { VOIDED_REASON } from "../tenant/voided";
+import {
+  VOIDED_ACTION_REASONS,
+  VOIDED_REASON,
+  VOIDED_WORDS,
+} from "../tenant/voided";
+import { withoutVoid } from "./account-cut";
 import { editedFiles } from "./diff-summary";
 import { staleUnattendedCards } from "./reclaim";
 
@@ -132,10 +137,17 @@ export type TaskProjector = {
      */
     keepFailed?: boolean;
     /**
+     * A card that says its work is void (`VOIDED_WORDS`) stays as it is, unless it is this conversation's
+     * own (its `channel_ref`): there the turn's answer itself is what the person reads.
+     */
+    keepVoidedOutside?: string;
+    /**
      * Not failed but void: its person's account was disabled while it waited or ran, and the card says
      * so (`VOIDED_REASON`). One nobody had begun is given back to the month's count.
      */
     voided?: "begun" | "not begun";
+    /** What the void card says, when that is more than that it is void (`VOIDED_ACTION_REASONS`). */
+    voidedReason?: string;
     /**
      * The run whose end this is, when the card is keyed by something else (`runRef`): a question it
      * left open parks the card too (`withQuestionParking`).
@@ -653,7 +665,20 @@ export function createTaskProjector(
             status: input.failed
               ? "failed"
               : sql`case when ${waiting} is not null then 'needs_action'::task_status else ${input.stopped ? "failed" : "awaiting_review"}::task_status end`,
-            ...(input.voided ? { lastError: VOIDED_REASON } : {}),
+            ...(input.voided
+              ? {
+                  // Whoever knows what became of the action it had stopped for may have been here first.
+                  lastError:
+                    input.voidedReason ??
+                    sql`case when ${inArray(tasks.lastError, Object.values(VOIDED_ACTION_REASONS))}
+                      then ${tasks.lastError} else ${VOIDED_REASON} end`,
+                }
+              : input.failed || input.stopped
+                ? {}
+                : {
+                    // Done after all: disabled and let back while the turn was ending, it was void in between.
+                    lastError: withoutVoid,
+                  }),
             deliverableRef: input.stopped
               ? null
               : (input.deliverableRef ?? null),
@@ -670,6 +695,11 @@ export function createTaskProjector(
                 ? [sql`${tasks.status} in ('running', 'needs_action')`]
                 : []),
               ...(input.keepFailed ? [sql`${tasks.status} <> 'failed'`] : []),
+              ...(input.keepVoidedOutside
+                ? [
+                    sql`not (${tasks.status} = 'failed' and ${tasks.channelRef} is distinct from ${input.keepVoidedOutside} and coalesce(${tasks.lastError}, '') in ${[...VOIDED_WORDS]})`,
+                  ]
+                : []),
               ...(input.pipelineRunId
                 ? [
                     sql`exists (select 1 from ${groupTaskRuns} where ${groupTaskRuns.id} = ${input.pipelineRunId} and ${groupTaskRuns.tenantId} = ${input.tenantId} and ${groupTaskRuns.status} not in ('aborted', 'failed'))`,

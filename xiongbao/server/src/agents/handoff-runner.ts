@@ -809,7 +809,7 @@ export function createHandoffRunner(options: {
               });
             }
           };
-          await runWaitingAsTenant(tenant, item.createdAt, () =>
+          await runWaitingAsTenant(tenant, item, () =>
             // An answer already given is only carried home, word for word: no model runs, so a cut that
             // came while it waited does not hold it back.
             work.answerIn && work.answer

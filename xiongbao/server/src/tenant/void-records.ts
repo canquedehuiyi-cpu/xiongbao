@@ -2,22 +2,39 @@
  * What a void piece of work leaves behind, the same whoever finds it: the restore that ends what is still
  * waiting (`./void-waiting.ts`), or a worker that had taken it up while its person was out.
  */
-import { and, eq, gt, inArray, or, sql } from "drizzle-orm";
+import { and, eq, exists, gt, inArray, or, sql } from "drizzle-orm";
+import type { ApprovalAction, ApprovalRecord } from "../approvals/types";
+import { firingOfInitiator } from "../automations/initiator";
 import type { Database } from "../db/client";
 import {
+  automationFirings,
   channels,
   groupBotThreads,
   groupMessagePrivate,
   groupMessages,
+  responsibilityRuns,
+  routineRuns,
+  taskEvents,
   tasks,
   usageCounters,
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
-import { VOIDED_IN_GROUP, VOIDED_REASON } from "./voided";
+import {
+  GROUP_WAITING_ENDED,
+  VOIDED_ACTION_REASONS,
+  VOIDED_IN_GROUP,
+  VOIDED_REASON,
+} from "./voided";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 const now = sql`now()`;
+
+/** What a card or a run may say until what became of its action is known. */
+const SAID_LESS: readonly string[] = [
+  VOIDED_REASON,
+  VOIDED_ACTION_REASONS.unsure,
+];
 
 /**
  * One line in a group, from an employee whose answer is not coming, to whoever asked. Filed as the group's
@@ -64,6 +81,248 @@ export async function sayTurnsVoid(
     const group = groups.find((one) => one.threadId === threadId);
     if (group) await sayInGroup(tx, { id: `${turnId}:voided`, ...group });
   }
+}
+
+/**
+ * What had stopped for the person's decision about an action, and was not gone on with: its run and its
+ * card say what became of the action (`VOIDED_ACTION_REASONS`), so that they do not ask for it again. The
+ * card of a followed one stays open, and says it as why it is held; answered, for the restore that holds it
+ * (`voidCards`).
+ *
+ * Whoever closed them before this was known said less, only that they are void or that it is to be looked
+ * at first: this says it instead.
+ */
+export async function voidAfterAction(
+  tx: Pick<Database, "select" | "update">,
+  userId: string,
+  approval: Pick<ApprovalRecord, "id" | "action">,
+  reason: string,
+  saidLess: readonly string[] = SAID_LESS,
+): Promise<string | null> {
+  const { continuation } = approval.action;
+  const cardRef = continuation?.cardRef;
+  const firingId = firingOfInitiator(continuation?.initiator);
+  const ended = {
+    status: "skipped" as const,
+    error: reason,
+    waiting: null,
+    finishedAt: now,
+  };
+  // An unattended turn's run and its card go by one id.
+  const goals = await tx
+    .update(responsibilityRuns)
+    .set({ ...ended, continuation: null })
+    .where(
+      and(
+        eq(responsibilityRuns.tenantId, userId),
+        or(
+          and(
+            eq(responsibilityRuns.status, "waiting"),
+            sql`${responsibilityRuns.waiting}->>'approvalId' = ${approval.id}`,
+          ),
+          cardRef
+            ? and(
+                eq(responsibilityRuns.id, cardRef),
+                eq(responsibilityRuns.status, "skipped"),
+                inArray(responsibilityRuns.error, [...saidLess]),
+              )
+            : undefined,
+        ),
+      ),
+    )
+    .returning({ id: responsibilityRuns.id });
+  const firings = await tx
+    .update(routineRuns)
+    .set(ended)
+    .where(
+      and(
+        eq(routineRuns.tenantId, userId),
+        or(
+          and(
+            eq(routineRuns.status, "waiting"),
+            sql`${routineRuns.waiting}->>'approvalId' = ${approval.id}`,
+          ),
+          cardRef
+            ? and(
+                eq(routineRuns.id, cardRef),
+                eq(routineRuns.status, "skipped"),
+                inArray(routineRuns.error, [...saidLess]),
+              )
+            : undefined,
+        ),
+      ),
+    )
+    .returning({ id: routineRuns.id });
+  if (firingId)
+    await tx
+      .update(automationFirings)
+      .set({
+        status: "skipped",
+        error: reason,
+        waitReason: null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(automationFirings.tenantId, userId),
+          sql`${automationFirings.id}::text = ${firingId}`,
+          or(
+            eq(automationFirings.status, "waiting"),
+            and(
+              eq(automationFirings.status, "skipped"),
+              inArray(automationFirings.error, [...saidLess]),
+            ),
+          ),
+        ),
+      );
+  const refs = [
+    ...(continuation ? [continuation.runId] : []),
+    ...(cardRef ? [cardRef] : []),
+    ...(firingId ? [firingId] : []),
+  ];
+  await closeCardsVoid(tx, userId, refs, reason, { saidLess });
+  await closeCardsVoid(
+    tx,
+    userId,
+    [...goals, ...firings].map(({ id }) => id),
+    reason,
+    { waited: true, saidLess },
+  );
+  const followed = await followedCardOf(tx, userId, approval.action);
+  if (followed)
+    await tx
+      .update(tasks)
+      .set({ lastError: reason, updatedAt: now })
+      .where(
+        and(
+          eq(tasks.tenantId, userId),
+          eq(tasks.id, followed),
+          inArray(tasks.lastError, [...saidLess]),
+        ),
+      );
+  return followed;
+}
+
+/**
+ * The followed card an action was for: the one its round is on, or was. A round that stopped for a decision
+ * is no longer named on its card, only in the card's history. Never a guess by the conversation: another
+ * card of the same employee would say that something was done which nobody asked for on it.
+ */
+export async function followedCardOf(
+  database: Pick<Database, "select">,
+  userId: string,
+  { continuation }: Pick<ApprovalAction, "continuation">,
+): Promise<string | null> {
+  const round = continuation?.cardRef ?? continuation?.runId;
+  if (!round) return null;
+  const [card] = await database
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(
+      and(
+        eq(tasks.tenantId, userId),
+        eq(tasks.tracked, true),
+        inArray(tasks.status, ["running", "needs_action"]),
+        or(
+          eq(tasks.activeRunRef, round),
+          eq(tasks.runRef, round),
+          exists(
+            database
+              .select({ one: sql`1` })
+              .from(taskEvents)
+              .where(
+                and(
+                  eq(taskEvents.tenantId, userId),
+                  sql`${taskEvents.taskId} = ${tasks.id}`,
+                  sql`${taskEvents.detail}->>'runId' = ${round}`,
+                ),
+              ),
+          ),
+        ),
+      ),
+    )
+    .limit(1);
+  return card?.id ?? null;
+}
+
+/**
+ * The open cards of this work, and those that said less of why it is void: void, and `reason` why.
+ * `waited`: its run was waiting, or was to go on from that, and its card may read as one to look at.
+ */
+export async function closeCardsVoid(
+  tx: Pick<Database, "update">,
+  userId: string,
+  refs: readonly string[],
+  reason: string,
+  {
+    waited = false,
+    saidLess = SAID_LESS,
+  }: { waited?: boolean; saidLess?: readonly string[] } = {},
+): Promise<void> {
+  if (refs.length === 0) return;
+  await tx
+    .update(tasks)
+    .set({
+      status: "failed",
+      lastError: reason,
+      pendingApprovalId: null,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(tasks.tenantId, userId),
+        eq(tasks.tracked, false),
+        inArray(tasks.runRef, [...refs]),
+        or(
+          inArray(tasks.status, [
+            "running",
+            "needs_action",
+            ...(waited ? (["awaiting_review"] as const) : []),
+          ]),
+          and(
+            eq(tasks.status, "failed"),
+            inArray(tasks.lastError, [...saidLess]),
+          ),
+        ),
+      ),
+    );
+}
+
+/**
+ * A round in a group whose approved action may have been done: over, without asking anybody to say it
+ * again. What was held back for its owner to allow is not shown to anybody.
+ */
+export async function endGroupWaiting(
+  database: Pick<Database, "select" | "update" | "delete">,
+  userId: string,
+  approvalId: string,
+): Promise<void> {
+  const rows = await database
+    .select({ id: groupMessages.id })
+    .from(groupMessages)
+    .innerJoin(
+      groupMessagePrivate,
+      and(
+        eq(groupMessagePrivate.messageId, groupMessages.id),
+        eq(groupMessagePrivate.ownerUserId, groupMessages.ownerUserId),
+      ),
+    )
+    .where(
+      and(
+        eq(groupMessages.ownerUserId, userId),
+        eq(groupMessages.status, "waiting"),
+        sql`${groupMessagePrivate.details}->>'approvalId' = ${approvalId}`,
+      ),
+    );
+  if (rows.length === 0) return;
+  const ids = rows.map(({ id }) => id);
+  await database
+    .update(groupMessages)
+    .set({ status: "failed", text: GROUP_WAITING_ENDED })
+    .where(inArray(groupMessages.id, ids));
+  await database
+    .delete(groupMessagePrivate)
+    .where(inArray(groupMessagePrivate.messageId, ids));
 }
 
 /** The card of a queued turn, where the run that queued it left none of its own. */

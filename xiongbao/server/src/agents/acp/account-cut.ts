@@ -1,6 +1,7 @@
-import { and, eq, notInArray, sql } from "drizzle-orm";
+import { and, eq, ne, notInArray, sql } from "drizzle-orm";
 import type { Database } from "../../db/client";
 import { acpTurns } from "../../db/schema";
+import { isAccessRevoked } from "../../tenant/access";
 import { runAsTenant } from "../../tenant/context";
 import {
   acpPromptOf,
@@ -20,12 +21,16 @@ export const DROPPED_TURN =
  * 熊宝账号断开或停用时，外部员工手上的活也收回来：还排着队的作废，不然电脑一连上就自己开始；已经交给电脑的记一笔，
  * 由停下对话的那一步去停，没跑起来的、或者重启以后没有哪一轮在跟的，也不再接着做。`keepOwn`：凭原来的登录派的留下，
  * 看不出的不留。重复调用没有副作用。
+ *
+ * 整个人停着时，还排着队的不在这里收：和管理员停用一样，停着时谁也不会开始，恢复那一刻一起作废，退回没开始的次数、
+ * 写明原因，群里说一句不提账号的话（`tenant/void-waiting.ts`）。
  */
 export async function takeBackAcpTurns(
-  database: Pick<Database, "update">,
+  database: Pick<Database, "select" | "update">,
   tenantId: string,
   { keepOwn }: { keepOwn: boolean },
 ): Promise<void> {
+  const out = await isAccessRevoked(database, tenantId);
   const queued = sql`${acpTurns.status} = 'queued'`;
   await database
     .update(acpTurns)
@@ -38,6 +43,7 @@ export async function takeBackAcpTurns(
       and(
         eq(acpTurns.tenantId, tenantId),
         notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES]),
+        ...(out ? [ne(acpTurns.status, "queued")] : []),
         ...(keepOwn
           ? [sql`${acpTurns.prompt}->>'signedInWith' is distinct from 'own'`]
           : []),

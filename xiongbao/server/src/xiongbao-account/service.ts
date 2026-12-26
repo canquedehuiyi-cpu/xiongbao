@@ -34,6 +34,7 @@ import {
 } from "../platform/store";
 import { endWikiAtCut } from "../project-wiki/account-cut";
 import { isAccessRevoked, letBackIn } from "../tenant/access";
+import { lockAccess } from "../tenant/access-lock";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import {
   type AccountClient,
@@ -193,6 +194,7 @@ export function createAccountService(deps: {
     const cut = await againIfDeadlocked(() =>
       asPlatform(() =>
         database.transaction(async (transaction) => {
+          await lockAccess(transaction, userId);
           const open = await transaction
             .update(xiongbaoAccountLinks)
             .set({ disabled: true, checkedAt: tick() })

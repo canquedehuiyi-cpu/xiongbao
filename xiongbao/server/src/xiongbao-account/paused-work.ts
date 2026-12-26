@@ -47,12 +47,12 @@ import {
 } from "../routines/store";
 import type { BoardCardsStore } from "../tasks/claim";
 import { runAsTenant } from "../tenant/context";
-import { presentWithOwn } from "../tenant/sign-in-frame";
 import {
   linkOf,
   notOwn,
   ownAlsoEnds,
   ownedAgent,
+  presentToReview,
   reviewNeeded,
 } from "./sign-in";
 
@@ -60,7 +60,7 @@ import {
  * 熊宝账号断开时停下的任务（{@link pauseAccountWork}），由本人看过以后一件一件恢复。
  *
  * 只认原来的登录：恢复就是给这件活补上原来登录的授权，以后熊宝账号再断开也不停它。恢复以后等下一次，停着的
- * 时候错过的不补。
+ * 时候错过的不补。只有熊宝账号一种登录的人，用熊宝登录恢复，来源也照实记（{@link presentToReview}）。
  */
 export const PAUSED_WORK_ROUTE = "/api/xiongbao-account/paused-work";
 
@@ -356,7 +356,7 @@ export function createPausedWork(deps: {
   return {
     list,
     /** 这次登录能不能恢复。 */
-    canResume: presentWithOwn,
+    canResume: (userId: string) => presentToReview(database, userId),
     async resume(
       userId: string,
       kind: PausedKind,

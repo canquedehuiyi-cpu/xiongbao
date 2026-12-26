@@ -1,0 +1,356 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import {
+  checkRunningTurnsForTests,
+  configureBotLifecycle,
+  guardBotTurn,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
+import { createApprovalResumeTick } from "../src/approvals/resume-sweep";
+import { createApprovalService } from "../src/approvals/service";
+import { createApprovalStore } from "../src/approvals/store";
+import { approvalAction, currentApprovalContext } from "../src/approvals/types";
+import { voidedReasonAfter } from "../src/approvals/voided-after";
+import type { ChannelStore } from "../src/channels/routes";
+import { createDatabase } from "../src/db/client";
+import {
+  agents,
+  approvalRequests,
+  channelAgents,
+  channels,
+  responsibilityRuns,
+  tasks,
+  usageCounters,
+  users,
+  workItems,
+} from "../src/db/schema";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { createQuotaService } from "../src/quota/limits";
+import { createResponsibilityEngine } from "../src/responsibilities/engine";
+import { createResponsibilityStore } from "../src/responsibilities/store";
+import { createTaskProjector } from "../src/tasks/projector";
+import { accessLost } from "../src/tenant/access";
+import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { VOIDED_ACTION_REASONS, VOIDED_REASON } from "../src/tenant/voided";
+import { createWorkQueue } from "../src/work/queue";
+import { TEST_POOL, testDatabaseUrl } from "./support/database";
+
+const database = createDatabase(testDatabaseUrl(), TEST_POOL);
+const board = createTaskProjector(
+  database,
+  undefined,
+  createQuotaService(database),
+);
+const approvals = createApprovalStore(database, board);
+const queue = createWorkQueue(database);
+/*
+ * 长期目标停在一个要本人批准的动作上，批准以后动作做了，它正要接着往下做，这时整个账号停用：这一次作废，运行和卡都要说动作
+ * 已经做了，不然本人照着「请重新交代」会做两遍。
+ * 真的：数据库、审批、队列、看板、目标的引擎、停用和恢复。假的：动作本身和员工的一轮。
+ */
+const suite = randomUUID().slice(0, 8);
+const people: string[] = [];
+const stop = (id: string) => suspendTenant(database, id, { id: "boss" });
+const back = (id: string) => restoreTenant(database, id);
+
+beforeAll(() =>
+  configureBotLifecycle({
+    database,
+    accessRevokedOf: (userId, since) => accessLost(database, userId, since),
+  }),
+);
+afterAll(async () => {
+  resetBotLifecycleForTests();
+  await asPlatform(async () => {
+    await database.delete(workItems).where(inArray(workItems.tenantId, people));
+    await database.delete(tasks).where(inArray(tasks.tenantId, people));
+    await database
+      .delete(approvalRequests)
+      .where(inArray(approvalRequests.ownerUserId, people));
+    await database.delete(users).where(inArray(users.id, people));
+  });
+  await database.$client.close();
+});
+
+async function scene(until: "asked" | "decided" | "resumed" = "resumed") {
+  const id = `resumed-${suite}-${people.length}`;
+  people.push(id);
+  await asPlatform(() =>
+    database.insert(users).values({ id, email: `${id}@example.test` }),
+  );
+  await runAsTenant(id, async () => {
+    await database.insert(agents).values({
+      id: `${id}-bot`,
+      name: "小赵",
+      type: "built_in",
+      configuration: {},
+    });
+    await database
+      .insert(channels)
+      .values({ id: `${id}-channel`, name: "对话", description: "" });
+    await database
+      .insert(channelAgents)
+      .values({ channelId: `${id}-channel`, agentId: `${id}-bot` });
+  });
+  const state = {
+    sent: 0,
+    said: [] as string[],
+    requestId: "",
+    ahead: async () => {},
+    turns: 0,
+    during: async () => {},
+  };
+  const store = createResponsibilityStore(database, {
+    resolveTarget: async (_o, _a, channelId) => ({
+      threadId: `${channelId}-thread`,
+    }),
+  });
+  const action = {
+    actorId: id,
+    botId: `${id}-bot`,
+    toolRef: "mcp/mail/send",
+    effect: "write" as const,
+    scope: "project" as const,
+    args: { x: 1 },
+    target: {},
+  };
+  const engine = createResponsibilityEngine({
+    store,
+    queue,
+    board,
+    quota: createQuotaService(database),
+    voidedReasonOf: ({ ownerUserId, continuation }) =>
+      runAsTenant(ownerUserId, () =>
+        voidedReasonAfter(
+          database,
+          ownerUserId,
+          continuation?.waiting.approvalId,
+        ),
+      ),
+    accessRevokedOf: (userId, since) => accessLost(database, userId, since),
+    busyRetry: { firstMs: 0, maxMs: 0, tries: 3 },
+    onReply: async (_c, text) => {
+      state.said.push(text);
+    },
+    runTurn: async (input) => {
+      state.turns += 1;
+      if (state.turns > 1) await state.ahead();
+      const signal = await guardBotTurn(input);
+      if (state.turns === 1) {
+        const request = await approvals.open(
+          approvalAction({
+            ...action,
+            continuation: {
+              runId: randomUUID(),
+              threadId: `${id}-channel-thread`,
+              toolCallId: randomUUID(),
+              toolName: "mcp/mail/send",
+              args: { x: 1 },
+              messages: [],
+              state: {},
+              context: [],
+              forwardedProps: {},
+            },
+          }),
+        );
+        state.requestId = request.id;
+        throw new HeadlessToolSuspension("等批准", {
+          kind: "approval",
+          approvalId: request.id,
+        });
+      }
+      await state.during();
+      await checkRunningTurnsForTests();
+      if (signal.aborted) throw new Error("The headless turn was cancelled.");
+      return { replyText: "都做完了" };
+    },
+  });
+  const service = createApprovalService(approvals, undefined, undefined, {
+    settlement: "database",
+  });
+  const tick = createApprovalResumeTick({
+    approvalQueue: queue,
+    approvalOwner: `r-${id}`,
+    approvalService: service,
+    executeApprovedAction: async () => {
+      await service.gate({ ...action, continuation: currentApprovalContext() });
+      state.sent += 1;
+      return "发出去了";
+    },
+    database,
+    responsibilityStore: store,
+    groupConversations: { continueWaiting: (_id, run) => run() },
+    approvalContinuationRunner: async () => ({ replyText: "" }),
+    channelStore: {} as ChannelStore,
+    actorFor: async () => ({ id }) as never,
+    notify: async () => undefined,
+    say: async ({ text }) => {
+      state.said.push(text);
+      return true;
+    },
+  });
+  const goal = await runAsTenant(id, () =>
+    store.create(id, {
+      agentId: `${id}-bot`,
+      channelId: `${id}-channel`,
+      title: "报价",
+      instruction: "给客户发报价，再记到表里",
+      successCriteria: "发了",
+      trial: false,
+    }),
+  );
+  const { runIds } = await runAsTenant(id, () =>
+    engine.ingest({
+      ownerUserId: id,
+      responsibilityId: goal.id,
+      source: "manual",
+      externalId: randomUUID(),
+      type: "requested",
+      payload: {},
+    }),
+  );
+  const runId = runIds[0] as string;
+  const first = async (sweep: () => Promise<unknown>) => {
+    await runAsTenant(id, () =>
+      database
+        .update(workItems)
+        .set({ runAt: sql`now() - interval '1 year'` })
+        .where(eq(workItems.tenantId, id)),
+    );
+    return sweep();
+  };
+  const dispatch = async () => {
+    const r = await first(() =>
+      asPlatform(() => engine.dispatch({ owner: `g-${id}` })),
+    );
+    for (const [what, of] of Object.entries(r as Record<string, unknown[]>))
+      for (const one of of)
+        if (
+          (typeof one === "string" ? one : (one as { runId: string }).runId) ===
+          runId
+        )
+          return what;
+    return "未领到";
+  };
+  const go = async () => {
+    for (let i = 0; i < 3; i += 1) await first(() => asPlatform(tick));
+  };
+  const left = () =>
+    runAsTenant(id, async () => ({
+      sent: state.sent,
+      said: [...state.said],
+      run: await database
+        .select({
+          status: responsibilityRuns.status,
+          why: responsibilityRuns.error,
+          reply: responsibilityRuns.replyText,
+        })
+        .from(responsibilityRuns)
+        .where(eq(responsibilityRuns.id, runId)),
+      card: await database
+        .select({ status: tasks.status, why: tasks.lastError })
+        .from(tasks)
+        .where(eq(tasks.runRef, runId)),
+      counted: (
+        await database
+          .select({ value: usageCounters.value })
+          .from(usageCounters)
+          .where(
+            and(
+              eq(usageCounters.tenantId, id),
+              eq(usageCounters.metric, "tasks"),
+            ),
+          )
+      ).map(({ value }) => Number(value)),
+    }));
+  // 第一段：做到要批准的动作；批准；动作做了；活放回队里等接着做。
+  const one = await dispatch();
+  if (until !== "asked")
+    await runAsTenant(id, () =>
+      approvals.decide(id, state.requestId, "allow_once", "web"),
+    );
+  const beforeGo = await left();
+  if (until === "resumed") await go();
+  return { id, runId, state, dispatch, left, one, beforeGo, engine };
+}
+
+const { done } = VOIDED_ACTION_REASONS;
+const voidedWith = (why: string, sent: number) => ({
+  sent,
+  said: [],
+  run: [{ status: "skipped" as const, why, reply: null }],
+  card: [{ status: "failed" as const, why }],
+  counted: [1],
+});
+
+test("动作做了，等着接着做时停用又恢复", async () => {
+  const work = await scene();
+  await stop(work.id);
+  await back(work.id);
+  expect(await work.left()).toEqual(voidedWith(done, 1));
+}, 30_000);
+
+test("动作做了，停用期间轮到它，再恢复", async () => {
+  const work = await scene();
+  await stop(work.id);
+  expect(await work.dispatch()).toBe("skipped");
+  expect(await work.left()).toEqual(voidedWith(done, 1));
+  await back(work.id);
+  expect(await work.left()).toEqual(voidedWith(done, 1));
+}, 30_000);
+
+test("动作做了，领到手、进门以前停用又恢复", async () => {
+  const work = await scene();
+  work.state.ahead = async () => {
+    await stop(work.id);
+    await back(work.id);
+  };
+  expect(await work.dispatch()).toBe("skipped");
+  expect(await work.left()).toEqual(voidedWith(done, 1));
+}, 30_000);
+
+test("动作做了，接着做到一半停用，再恢复", async () => {
+  const work = await scene();
+  work.state.during = async () => {
+    await stop(work.id);
+  };
+  expect(await work.dispatch()).toBe("skipped");
+  await back(work.id);
+  expect(await work.left()).toEqual(voidedWith(done, 1));
+}, 30_000);
+
+test("动作做了，接着做时对话正忙、放回去等，停用又恢复", async () => {
+  const work = await scene();
+  work.state.ahead = async () => {
+    throw Object.assign(new Error("Intelligence platform error 409"), {
+      name: "PlatformRequestError",
+      status: 409,
+      retryable: true,
+      code: "THREAD_LOCK_FAILED",
+    });
+  };
+  expect(await work.dispatch()).toBe("busy");
+  await stop(work.id);
+  await back(work.id);
+  expect(await work.left()).toEqual(voidedWith(done, 1));
+}, 30_000);
+
+for (const until of ["asked", "decided"] as const)
+  test(`动作还没做（${until === "asked" ? "等批准" : "刚批准"}），停用又恢复：照旧请他重新交代`, async () => {
+    const work = await scene(until);
+    await stop(work.id);
+    await back(work.id);
+    expect(await work.left()).toEqual(voidedWith(VOIDED_REASON, 0));
+  }, 30_000);
+
+test("没停用：接着做完", async () => {
+  const work = await scene();
+  expect(await work.dispatch()).toBe("succeeded");
+  expect(await work.left()).toMatchObject({
+    sent: 1,
+    said: ["都做完了"],
+    run: [{ status: "succeeded", why: null }],
+  });
+}, 30_000);

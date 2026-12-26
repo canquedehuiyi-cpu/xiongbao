@@ -75,7 +75,7 @@ import {
   signInGone,
   stoppedInQueue,
 } from "../tenant/sign-in-frame";
-import { workingSince } from "../tenant/working-since";
+import { workingRow, workingSince } from "../tenant/working-since";
 import { runErrorCode } from "../wire-codes";
 import {
   accountCut,
@@ -1055,6 +1055,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       adoptedCard.getStore() === undefined &&
       !!carriedOn &&
       carriedOnAfterDenial();
+    // And every turn that carries another on leaves a group's card that says its work is void.
+    const voidStays = adoptedCard.getStore() === undefined && !!carriedOn;
     /*
      * A thread id another tenant holds here is refused before anything else is asked: the parent's
      * `run` would supersede that tenant's live turn, append this run to their history, and the
@@ -1237,6 +1239,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               idleOnly,
               personChat,
               settledStays,
+              voidStays,
               cutSince,
               arriving,
             ).subscribe(subscriber);
@@ -1554,6 +1557,8 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     personChat = false,
     /** This turn carries another on: a card its denial ended stays failed (`carryOnRunnerCard`). */
     settledStays = false,
+    /** This turn carries another on: a group's card voided while it ended stays void (`keepVoidedOutside`). */
+    voidStays = false,
     /** Whether a cut of the person's 熊宝 account since it was accepted ends it. */
     cutSince: () => Promise<boolean | undefined> = async () => false,
     /** The turn as it came in, which may be stopped before it begins. */
@@ -1660,12 +1665,14 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       : undefined;
     /** Stopped before it got to its end (`stopped-runs.ts`); known once its stream is over. */
     let stopped = false;
+    /** It had said all it had to say before anybody stopped it. */
+    let over: (() => Promise<boolean>) | undefined;
     /*
      * A round of a followed card ends here, for the card this turn hangs on or for the card it opened
      * and followed while it ran (`accept_task`): its status stays, and the card records the round and
      * the reply's first sentence. For a card nobody follows `runEnded` matches nothing.
      */
-    const roundEnded = (
+    const roundEnded = async (
       taskId: string,
       failed: boolean,
       thrown?: unknown,
@@ -1683,7 +1690,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               // Its own events, for the failure hand-over: the last of them are not stored yet.
               events,
             }
-          : { firstSentence: firstSentenceOf(replyTextOf(events)) }),
+          : {
+              firstSentence: firstSentenceOf(replyTextOf(events)),
+              inTime: (await over?.()) === true,
+            }),
       });
     /** Whether it broke, rather than was stopped: a stop leaves an error of its own in some streams. */
     const broke = () =>
@@ -1759,13 +1769,16 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const end = closed(failed);
       void card
         .then(async () => {
-          // Stopped as its person's account was disabled, it ends like one that answered.
-          const voided = await accessLost(this.database, tenant, since).catch(
-            (error) => {
+          /*
+           * Its person's account was disabled while it ran: void with the rest of what they had asked
+           * for, unless it had said all it had to say before that.
+           */
+          const voided =
+            (failed || !(await over?.())) &&
+            (await accessLost(this.database, tenant, since).catch((error) => {
               console.error("access check of an ended turn failed", error);
               return false;
-            },
-          );
+            }));
           // biome-ignore lint/style/noNonNullAssertion: a board is set before any run is accepted here
           await this.board!.finished({
             tenantId: tenant,
@@ -1774,10 +1787,16 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               ? { failed: true, voided: "begun" as const }
               : { ...end, deliverableRef }),
             // A card the person's denial ended stays failed (`carryOnRunnerCard`), and so does a failed one
-            // whose turn, carried on, only stopped for them again: nothing is done yet.
-            ...(settledStays || endedWaiting(events)
+            // whose turn, carried on, only stopped for them again: nothing is done yet. A void one says so.
+            ...(settledStays || (!voided && endedWaiting(events))
               ? { keepFailed: true }
               : {}),
+            /*
+             * Its person was let back while this turn was ending, and a group's card was voided with the
+             * line this turn was to answer on. What the card says about the action that was done is then
+             * all they are told.
+             */
+            ...(voidStays ? { keepVoidedOutside: threadId } : {}),
             // A question this run left open parks the card it worked for.
             ...(cardRef !== runId ? { runId } : {}),
           });
@@ -1840,7 +1859,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       }
       const asStopped = stopperOf(arriving);
       if (neverBegins(arriving)) neverRuns(request.agent);
-      const watch = watchForStop(request.agent, runId, events);
+      const watch = watchForStop(request.agent, runId, events, {
+        ref: entryCardRef ?? cardRef,
+        row: workingRow(tenant),
+        lost: () => accessLost(this.database, tenant, since),
+      });
       // Running from here, as the store counts it; `finally` covers a `run` that throws instead.
       let started: Observable<BaseEvent>;
       try {
@@ -1860,7 +1883,6 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        * {@link stopTenant} does not see a turn on another replica that has stored nothing yet. So the turn
        * asks for itself: now that it can be stopped, and with every heartbeat for whatever was missed.
        */
-      const since = workingSince(tenant) ?? startedAt;
       const stopIfRevoked = async () => {
         try {
           if (
@@ -1903,6 +1925,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           next: (event) => {
             if (transient(event)) return;
             events.push(event);
+            if (event.type === EventType.RUN_FINISHED) watch.finished();
             writer.push(event);
             // A held turn's rows are there already, and say it has not begun: its first event does.
             if (held && events.length === 1) writer.flushSoon();
@@ -1923,6 +1946,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
              * a finished one (`stopped-runs.ts`), and half an answer is not work to review either.
              */
             stopped = watch.short();
+            over = watch.over;
             const failed = stopped || broke();
             finish(failed);
             this.turnEnded({

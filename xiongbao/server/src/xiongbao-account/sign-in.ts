@@ -14,6 +14,7 @@ import {
 import { HEARTBEAT_KEY } from "../../../shared/heartbeat";
 import { isConfiguredAdmin } from "../auth/roles";
 import type { Database } from "../db/client";
+import { againIfDeadlocked } from "../db/deadlock";
 import {
   agentProfiles,
   agents,
@@ -31,6 +32,7 @@ import {
   xiongbaoAccountLinks,
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
+import { lockAccess } from "../tenant/access-lock";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import {
   configureQueuedSignIn,
@@ -45,6 +47,7 @@ import {
   withSignInFrame,
   withWorkSignIn as withSignInOf,
 } from "../tenant/sign-in-frame";
+import { withoutWhoseAccount } from "../tenant/voided";
 import type { WorkQueue } from "../work/queue";
 import { accountEmail, isAccountEmail } from "./identity";
 import { recordUnfired } from "./unfired";
@@ -507,7 +510,7 @@ export const STARTED_TURN_CUT_REASONS = {
  * 停在哪、已经做了什么、接下来怎么办照留；完整的原因在本人的跟进卡、运行记录和他一对一的对话里。
  */
 export const forEveryone = (reason: string): string =>
-  reason.replace(/熊宝账号[就已]?停用或注销了?，/g, "");
+  withoutWhoseAccount(reason).replace(/熊宝账号[就已]?停用或注销了?，/g, "");
 
 /** 一轮是断开时停下的，没有答完。 */
 export class AccountCutError extends Error {
@@ -571,6 +574,25 @@ const hasOwnSignIn = (email: string | undefined): email is string =>
   Boolean(email) && !isAccountEmail(email);
 
 /**
+ * 停下的活，本人现在能不能看过以后放开：他在场，用的是原来的登录。只有熊宝账号这一种登录的人没有别的可用，整个账号
+ * 停用过再回来的，用熊宝登录在场就算。自己跑起来的活、断开时已经收回的，都不算在场。
+ */
+export async function presentToReview(
+  database: Database,
+  userId: string,
+): Promise<boolean> {
+  if (await presentWithOwn(userId)) return true;
+  const { userId: here, via, unattended, stopped } = await signInFrame();
+  return (
+    here === userId &&
+    via === "xiongbao" &&
+    !unattended &&
+    !stopped &&
+    !(await canReview(database, userId))
+  );
+}
+
+/**
  * 绑定用户的熊宝账号断开时，把不是凭原来登录安排的活都停下：例行任务、自动任务、长期目标、主动巡检和员工心跳关掉，
  * 看板上派给岗位的卡没人再领，正在跑的流程中止，排着队还没开工的作废，免得恢复以后又补上，运行记录里写明没做。配置和历史都留着，停的时间记在
  * `account_paused_at`。重复调用没有副作用：本人用原来的登录恢复的，已经是 `own`。
@@ -609,182 +631,193 @@ export async function pauseAccountWork(
     };
   const ownEnds = ownEndsFor(email);
   const unproven = ownEnds ? () => sql`true` : notOwn;
+  // 和管理员的恢复互相等住、被数据库掐掉的话马上重来：恢复锁这些行的先后不一样。
   const { runs, ...paused } = await runAsTenant(userId, () =>
-    database.transaction(async (tx) => {
-      const now = new Date();
-      const stoppedRoutines = await tx
-        .update(routines)
-        .set({ enabled: false, accountPausedAt: now, updatedAt: now })
-        .where(
-          and(
-            eq(routines.ownerUserId, userId),
-            eq(routines.enabled, true),
-            unproven(routines),
-          ),
-        )
-        .returning({ id: routines.id });
-      const stoppedAutomations = await tx
-        .update(automations)
-        .set({ enabled: false, accountPausedAt: now })
-        .where(
-          and(
-            eq(automations.tenantId, userId),
-            eq(automations.enabled, true),
-            unproven(automations),
-          ),
-        )
-        .returning({ id: automations.id });
-      const stoppedGoals = await tx
-        .update(responsibilities)
-        .set({ status: "paused", accountPausedAt: now, updatedAt: now })
-        .where(
-          and(
-            eq(responsibilities.ownerUserId, userId),
-            eq(responsibilities.status, "active"),
-            unproven(responsibilities),
-          ),
-        )
-        .returning({ id: responsibilities.id });
-      const stoppedCheckIns = await tx
-        .update(proactiveSettings)
-        .set({ enabled: false, accountPausedAt: now, updatedAt: now })
-        .where(
-          and(
-            eq(proactiveSettings.ownerUserId, userId),
-            eq(proactiveSettings.enabled, true),
-            unproven(proactiveSettings),
-          ),
-        )
-        .returning({ id: proactiveSettings.id });
-      // 心跳的设置在员工的配置里；排着的那一次醒来时看到关了，自己收掉。
-      const heartbeat = sql`${agents.configuration} -> ${HEARTBEAT_KEY}::text`;
-      const stoppedHeartbeats = await tx
-        .update(agents)
-        .set({
-          configuration: sql`${agents.configuration} || jsonb_build_object(${HEARTBEAT_KEY}::text, (${heartbeat}) || jsonb_build_object('enabled', false, 'accountPausedAt', ${now.toISOString()}::text))`,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            ownedAgent(database, userId),
-            sql`(${heartbeat}) ->> 'enabled' = 'true'`,
-            ownEnds
-              ? undefined
-              : sql`(${heartbeat}) ->> 'signedInWith' is distinct from 'own'`,
-          ),
-        )
-        .returning({ id: agents.id });
-      // 已经领走的也记：没做成、放回来就停着，不会又被领走。
-      const stoppedCards = await tx
-        .update(boardCards)
-        .set({
-          accountPausedAt: sql`coalesce(${boardCards.accountPausedAt}, ${now.toISOString()}::timestamptz)`,
-          status: sql`case ${boardCards.status} when 'open' then 'paused' else ${boardCards.status} end`,
-        })
-        .where(
-          and(
-            eq(boardCards.ownerUserId, userId),
-            // 退回旧程序期间放回来的是 `open`，还记着断开，也停回去。
-            or(
-              isNull(boardCards.accountPausedAt),
-              eq(boardCards.status, "open"),
-            ),
-            unproven(boardCards),
-          ),
-        )
-        .returning({ status: boardCards.status });
-      // 员工给自己安排的跟进只跑一次，还没到点的作废，写明原因。
-      await tx
-        .update(workItems)
-        .set({
-          finishedAt: now,
-          lastError: FOLLOW_UP_CUT_REASON,
-          payload: sql`${workItems.payload} || ${{ outcome: { status: "skipped", at: now.toISOString(), detail: FOLLOW_UP_CUT_REASON } }}::jsonb`,
-        })
-        .where(
-          and(
-            eq(workItems.kind, "bot.wakeup"),
-            isNull(workItems.finishedAt),
-            isNull(workItems.claimedBy),
-            sql`${workItems.payload} ->> 'ownerUserId' = ${userId}`,
-            ownEnds
-              ? undefined
-              : sql`${workItems.payload} ->> 'signedInWith' is distinct from 'own'`,
-          ),
-        );
-      const dropped = [
-        ["routine.fire", "routineId", stoppedRoutines],
-        ["automation.fire", "automationId", stoppedAutomations],
-        ["proactive.run", "settingId", stoppedCheckIns],
-      ] as const;
-      for (const [kind, field, stopped] of dropped)
-        if (stopped.length > 0) {
-          const unfired = await tx
-            .update(workItems)
-            .set({ finishedAt: now })
-            .where(
-              and(
-                eq(workItems.kind, kind),
-                isNull(workItems.finishedAt),
-                inArray(
-                  sql`${workItems.payload} ->> ${sql.raw(`'${field}'`)}`,
-                  stopped.map(({ id }) => id),
-                ),
-              ),
-            )
-            .returning({
-              key: workItems.key,
-              attempts: workItems.attempts,
-              payload: workItems.payload,
-            });
-          if (kind !== "proactive.run")
-            await recordUnfired(tx, unfired, kind, WORK_CUT_REASON);
-        }
-      if (stoppedGoals.length > 0)
-        await tx
-          .update(responsibilityRuns)
-          .set({ status: "skipped", error: WORK_CUT_REASON, finishedAt: now })
+    againIfDeadlocked(() =>
+      database.transaction(async (tx) => {
+        await lockAccess(tx, userId);
+        const now = new Date();
+        const stoppedRoutines = await tx
+          .update(routines)
+          .set({ enabled: false, accountPausedAt: now, updatedAt: now })
           .where(
             and(
-              eq(responsibilityRuns.status, "queued"),
-              inArray(
-                responsibilityRuns.responsibilityId,
-                stoppedGoals.map(({ id }) => id),
+              eq(routines.ownerUserId, userId),
+              eq(routines.enabled, true),
+              unproven(routines),
+            ),
+          )
+          .returning({ id: routines.id });
+        const stoppedAutomations = await tx
+          .update(automations)
+          .set({ enabled: false, accountPausedAt: now })
+          .where(
+            and(
+              eq(automations.tenantId, userId),
+              eq(automations.enabled, true),
+              unproven(automations),
+            ),
+          )
+          .returning({ id: automations.id });
+        const activeGoals = and(
+          eq(responsibilities.ownerUserId, userId),
+          eq(responsibilities.status, "active"),
+          unproven(responsibilities),
+        );
+        // 先按编号锁好，和外面来的一件事同一个先后（`ingestEvent`）。
+        await tx
+          .select({ id: responsibilities.id })
+          .from(responsibilities)
+          .where(activeGoals)
+          .orderBy(responsibilities.id)
+          .for("update");
+        const stoppedGoals = await tx
+          .update(responsibilities)
+          .set({ status: "paused", accountPausedAt: now, updatedAt: now })
+          .where(activeGoals)
+          .returning({ id: responsibilities.id });
+        const stoppedCheckIns = await tx
+          .update(proactiveSettings)
+          .set({ enabled: false, accountPausedAt: now, updatedAt: now })
+          .where(
+            and(
+              eq(proactiveSettings.ownerUserId, userId),
+              eq(proactiveSettings.enabled, true),
+              unproven(proactiveSettings),
+            ),
+          )
+          .returning({ id: proactiveSettings.id });
+        // 心跳的设置在员工的配置里；排着的那一次醒来时看到关了，自己收掉。
+        const heartbeat = sql`${agents.configuration} -> ${HEARTBEAT_KEY}::text`;
+        const stoppedHeartbeats = await tx
+          .update(agents)
+          .set({
+            configuration: sql`${agents.configuration} || jsonb_build_object(${HEARTBEAT_KEY}::text, (${heartbeat}) || jsonb_build_object('enabled', false, 'accountPausedAt', ${now.toISOString()}::text))`,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              ownedAgent(database, userId),
+              sql`(${heartbeat}) ->> 'enabled' = 'true'`,
+              ownEnds
+                ? undefined
+                : sql`(${heartbeat}) ->> 'signedInWith' is distinct from 'own'`,
+            ),
+          )
+          .returning({ id: agents.id });
+        // 已经领走的也记：没做成、放回来就停着，不会又被领走。
+        const stoppedCards = await tx
+          .update(boardCards)
+          .set({
+            accountPausedAt: sql`coalesce(${boardCards.accountPausedAt}, ${now.toISOString()}::timestamptz)`,
+            status: sql`case ${boardCards.status} when 'open' then 'paused' else ${boardCards.status} end`,
+          })
+          .where(
+            and(
+              eq(boardCards.ownerUserId, userId),
+              // 退回旧程序期间放回来的是 `open`，还记着断开，也停回去。
+              or(
+                isNull(boardCards.accountPausedAt),
+                eq(boardCards.status, "open"),
               ),
+              unproven(boardCards),
+            ),
+          )
+          .returning({ status: boardCards.status });
+        // 员工给自己安排的跟进只跑一次，还没到点的作废，写明原因。
+        await tx
+          .update(workItems)
+          .set({
+            finishedAt: now,
+            lastError: FOLLOW_UP_CUT_REASON,
+            payload: sql`${workItems.payload} || ${{ outcome: { status: "skipped", at: now.toISOString(), detail: FOLLOW_UP_CUT_REASON } }}::jsonb`,
+          })
+          .where(
+            and(
+              eq(workItems.kind, "bot.wakeup"),
+              isNull(workItems.finishedAt),
+              isNull(workItems.claimedBy),
+              sql`${workItems.payload} ->> 'ownerUserId' = ${userId}`,
+              ownEnds
+                ? undefined
+                : sql`${workItems.payload} ->> 'signedInWith' is distinct from 'own'`,
             ),
           );
-      // 停在等本人决定的不动，只记下断开过：之后要本人用原来的登录来决定，恢复或换绑了也一样。
-      await tx
-        .update(groupTaskRuns)
-        .set({ accountPausedAt: now })
-        .where(
-          and(
-            eq(groupTaskRuns.tenantId, userId),
-            eq(groupTaskRuns.status, "awaiting_action"),
-            isNull(groupTaskRuns.accountPausedAt),
-            unproven(groupTaskRuns),
-          ),
-        );
-      const live = await tx
-        .select({ id: groupTaskRuns.id })
-        .from(groupTaskRuns)
-        .where(
-          and(
-            eq(groupTaskRuns.tenantId, userId),
-            eq(groupTaskRuns.status, "running"),
-            unproven(groupTaskRuns),
-          ),
-        );
-      return {
-        routines: stoppedRoutines.length,
-        automations: stoppedAutomations.length,
-        goals: stoppedGoals.length,
-        checkIns: stoppedCheckIns.length,
-        heartbeats: stoppedHeartbeats.length,
-        cards: stoppedCards.filter(({ status }) => status === "paused").length,
-        runs: live,
-      };
-    }),
+        const dropped = [
+          ["routine.fire", "routineId", stoppedRoutines],
+          ["automation.fire", "automationId", stoppedAutomations],
+          ["proactive.run", "settingId", stoppedCheckIns],
+        ] as const;
+        for (const [kind, field, stopped] of dropped)
+          if (stopped.length > 0) {
+            const unfired = await tx
+              .update(workItems)
+              .set({ finishedAt: now })
+              .where(
+                and(
+                  eq(workItems.kind, kind),
+                  isNull(workItems.finishedAt),
+                  inArray(
+                    sql`${workItems.payload} ->> ${sql.raw(`'${field}'`)}`,
+                    stopped.map(({ id }) => id),
+                  ),
+                ),
+              )
+              .returning({
+                key: workItems.key,
+                attempts: workItems.attempts,
+                payload: workItems.payload,
+              });
+            if (kind !== "proactive.run")
+              await recordUnfired(tx, unfired, kind, WORK_CUT_REASON);
+          }
+        if (stoppedGoals.length > 0)
+          await tx
+            .update(responsibilityRuns)
+            .set({ status: "skipped", error: WORK_CUT_REASON, finishedAt: now })
+            .where(
+              and(
+                eq(responsibilityRuns.status, "queued"),
+                inArray(
+                  responsibilityRuns.responsibilityId,
+                  stoppedGoals.map(({ id }) => id),
+                ),
+              ),
+            );
+        // 停在等本人决定的不动，只记下断开过：之后要本人用原来的登录来决定，恢复或换绑了也一样。
+        await tx
+          .update(groupTaskRuns)
+          .set({ accountPausedAt: now })
+          .where(
+            and(
+              eq(groupTaskRuns.tenantId, userId),
+              eq(groupTaskRuns.status, "awaiting_action"),
+              isNull(groupTaskRuns.accountPausedAt),
+              unproven(groupTaskRuns),
+            ),
+          );
+        const live = await tx
+          .select({ id: groupTaskRuns.id })
+          .from(groupTaskRuns)
+          .where(
+            and(
+              eq(groupTaskRuns.tenantId, userId),
+              eq(groupTaskRuns.status, "running"),
+              unproven(groupTaskRuns),
+            ),
+          );
+        return {
+          routines: stoppedRoutines.length,
+          automations: stoppedAutomations.length,
+          goals: stoppedGoals.length,
+          checkIns: stoppedCheckIns.length,
+          heartbeats: stoppedHeartbeats.length,
+          cards: stoppedCards.filter(({ status }) => status === "paused")
+            .length,
+          runs: live,
+        };
+      }),
+    ),
   );
   for (const { id } of runs)
     await deps
