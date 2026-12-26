@@ -1348,7 +1348,9 @@ await startupLifecycle.run(async (startup) => {
     },
   };
   const channelEvents = createChannelEventHub(async (signIn, userId) => {
-    // 只有自己发的登录会被收回；组织的登录、凭 Entra 令牌来的，不归这里管。
+    // 整个账号停用着的，凭哪种登录开的都断开。
+    if (await isAccessRevoked(database, userId)) return false;
+    // 登录还在不在，只问自己发的；组织的登录、凭 Entra 令牌来的，不归这里管。
     if (!betterAuth || (entra && bearerJwt(signIn))) return true;
     // 只是看一眼：开着的页面不该让登录一直续下去。
     const session = await sessionFor(signIn, {

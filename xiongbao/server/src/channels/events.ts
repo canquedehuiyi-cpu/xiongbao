@@ -248,20 +248,35 @@ export function notifyChannelActivity(
   }
 }
 
+const sessionEnded = (userId: string): ChannelActivityEvent => ({
+  channelId: "",
+  memberIds: [userId],
+  lastMessage: null,
+  lastMessageAt: null,
+  lastMessageAgentId: null,
+  sessionEnded: true,
+});
+
 /** Close every live connection this person has open, on every instance. Call it once their sessions are gone. */
 export function announceSessionEnded(
   database: Pick<Database, "execute">,
   userId: string,
 ): Promise<void> {
   return runAsTenant(userId, () =>
-    notifyChannelActivity(database, {
-      channelId: "",
-      memberIds: [userId],
-      lastMessage: null,
-      lastMessageAt: null,
-      lastMessageAgentId: null,
-      sessionEnded: true,
-    }),
+    notifyChannelActivity(database, sessionEnded(userId)),
+  );
+}
+
+/**
+ * The same, as a statement of the transaction that takes their access away: sent when that commits, and
+ * not at all when it does not. In the caller's frame.
+ */
+export async function endLiveConnections(
+  transaction: Pick<Database, "execute">,
+  userId: string,
+): Promise<void> {
+  await transaction.execute(
+    sql`select pg_notify(${CHANNEL_ACTIVITY_TOPIC}, ${JSON.stringify(sessionEnded(userId))})`,
   );
 }
 
