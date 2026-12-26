@@ -91,6 +91,7 @@ import { runErrorCode } from "../wire-codes";
 import {
   accountCut,
   cutSinceNoted,
+  cutsHeardOf,
   endRunsAtCut,
   NOT_STARTED_CUT_REASON,
   noteRunEndsWithAccount,
@@ -231,7 +232,8 @@ type Stopper = <T>(stop: () => T) => T;
 /**
  * `stopped`: somebody stopped it before it began, so it is closed there instead ({@link stopEntering}).
  * `cut`: only the 熊宝 way in was cut, which is not for a turn of the person's own sign-in. Which one this
- * turn came through (`via`) is not known until it arrives (`run`), so it is noted, and decided there.
+ * turn came through (`via`) is not known until it arrives (`run`), so it is noted, and decided there. Nor
+ * is it for one that only came after the cut ({@link cutOf}): what the cut stopped is told by such a turn.
  */
 type EnteringTurn = {
   tenant: string;
@@ -241,11 +243,25 @@ type EnteringTurn = {
   cut?: Stopper;
   /** What its conversation says where its agent's answer would have been. */
   told?: string;
+  /** 熊宝 was cut already when it asked as it came in, and nothing it came with was taken by that cut. */
+  afterCut?: boolean;
+  /** How many cuts had been heard of here as it came in; none noted for one held before that. */
+  cutsHeard?: number;
 };
 
+/** The cut that found the turn on its way in, unless the turn only came after it. */
+function cutOf(turn: EnteringTurn): Stopper | undefined {
+  // Heard of since, it came while the question was on its way to the database.
+  const after = turn.afterCut && turn.cutsHeard === cutsHeardOf(turn.tenant);
+  return after ? undefined : turn.cut;
+}
+
 /** Whose stop the turn is to end with, as far as is known by now. */
-function stopperOf({ stopped, cut, via }: EnteringTurn): Stopper | undefined {
-  return stopped ?? (via === undefined || via === "own" ? undefined : cut);
+function stopperOf(turn: EnteringTurn): Stopper | undefined {
+  const { stopped, via } = turn;
+  return (
+    stopped ?? (via === undefined || via === "own" ? undefined : cutOf(turn))
+  );
 }
 
 /**
@@ -1141,6 +1157,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       // A held turn is on the list already, and may have been stopped since.
       const arriving: EnteringTurn = enteringRuns.get(threadId)?.get(runId) ?? {
         tenant,
+        cutsHeard: cutsHeardOf(tenant),
       };
       arriving.asksAnew =
         (personChat || heldRuns.has(runId)) && !isModelFree(request.agent);
@@ -1151,7 +1168,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         return standBack(threadId, runId, arriving).subscribe(subscriber);
       threadSignIns.delete(threadId);
       latestRuns.set(threadId, runId);
-      const knownSignIn = signIn.then((via) => {
+      const knownSignIn = signIn.then(async (via) => {
+        arriving.afterCut =
+          (await cutOnArrival) === true &&
+          via === "unknown" &&
+          !(personChat && (await signInLost));
         arriving.via = via;
         if (latestRuns.get(threadId) === runId)
           threadSignIns.set(threadId, via);
@@ -1257,7 +1278,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         if (
           (await stopped) ||
           // Cut while it was being got ready, whatever became of the link since.
-          (arriving.cut && via !== "own") ||
+          (cutOf(arriving) && via !== "own") ||
           ((endsWithAccount ||
             via === "xiongbao" ||
             (personChat && (await signInLost))) &&

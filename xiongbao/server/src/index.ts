@@ -2223,6 +2223,9 @@ await startupLifecycle.run(async (startup) => {
     );
   };
   const passwordStore = createPasswordStore(database);
+  // Everybody in a group reads its row, and why it ended is not theirs to know.
+  const endGroupWait = (id: string) =>
+    groupConversations.endWaiting(id, GROUP_WAITING_ENDED);
   const signInTurns = createSignInTurns({
     queue: createWorkQueue(database),
     owner: workOwner("sign-in-turn"),
@@ -2236,8 +2239,7 @@ await startupLifecycle.run(async (startup) => {
             (await signInOf(ownerUserId, arranged)).cut
           ? QUEUED_CUT_REASON
           : undefined;
-      // Everybody in a group reads its row, and why is not theirs to know.
-      if (reason) await groupConversations.endWaiting(id, GROUP_WAITING_ENDED);
+      if (reason) await endGroupWait(id);
       return reason;
     },
     resume: (request, hold, failed) =>
@@ -2248,6 +2250,7 @@ await startupLifecycle.run(async (startup) => {
         continueTurn: (input) => continueWaitingTurn("sign-in", input, hold),
         recordReply: recordWaitReply,
         board: taskProjector,
+        endGroupWait,
         failedUnheard: failed,
       })(request),
   });
@@ -4616,6 +4619,7 @@ await startupLifecycle.run(async (startup) => {
       continueTurn: (input) => continueWaitingTurn("computer-wait", input),
       recordReply: recordWaitReply,
       board: taskProjector,
+      endGroupWait,
     });
     const computerWaitSweep = createComputerWaitSweep({
       store: computerWaitStore,

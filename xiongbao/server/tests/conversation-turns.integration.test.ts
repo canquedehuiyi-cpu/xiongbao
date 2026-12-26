@@ -27,7 +27,10 @@ import {
   interruptStaleRuns,
   RUN_STALE_MS,
 } from "../src/recovery/interrupted-runs";
-import { STILL_WAITING_REASON } from "../src/routines/runner";
+import {
+  ROUTINE_PAUSED_REASON,
+  STILL_WAITING_REASON,
+} from "../src/routines/runner";
 import { createRoutineStore } from "../src/routines/store";
 import { ROUTINE_TURN_KIND } from "../src/routines/waiting";
 import { runAsTenant } from "../src/tenant/context";
@@ -35,6 +38,7 @@ import {
   NEVER_FREE_REASON,
   WAIT_AT_MOST_MS,
 } from "../src/threads/one-at-a-time";
+import { WORK_CUT_REASON } from "../src/xiongbao-account/sign-in";
 import {
   conversationServer,
   type Told,
@@ -547,7 +551,7 @@ test("等着的时候停用、又启用：停用以前到点的不补做，启�
   await goRoundWhileBusy(here);
   expect(await runRowOf(before.runId)).toMatchObject({
     status: "skipped",
-    error: "the routine is paused",
+    error: ROUTINE_PAUSED_REASON,
   });
   const { runId: after } = await asAlice(() =>
     routineStore.startManualRun(alice.id, before.routineId),
@@ -606,6 +610,36 @@ test("只是在等的例行任务：不显示成正在做，等再久也不能�
   await settle(here, [long, runId]);
   expect((await runRowOf(runId))?.status).toBe("succeeded");
   await asAlice(() => routineStore.startManualRun(alice.id, routineId));
+});
+
+test("例行任务等着的时候停用：本人停的写停用了，断开熊宝停的写断开了，很快又恢复、还没复核的也一样", async () => {
+  place.doneAfterMs = null;
+  const here = server("why");
+  const channel = await newConversation();
+  const { runId: long } = await dueRoutine(channel, "占着的活");
+  const fired = fire(here, long);
+  await started("占着的活");
+  const paused = await dueRoutine(channel, "本人停的");
+  const cut = await dueRoutine(channel, "断开停的");
+  for (const { runId } of [paused, cut]) await fire(here, runId);
+  await asAlice(async () => {
+    await routineStore.setEnabled(alice.id, paused.routineId, false);
+    await database
+      .update(routines)
+      .set({ enabled: false, accountPausedAt: new Date() })
+      .where(eq(routines.id, cut.routineId));
+  });
+  await goRoundWhileBusy(here);
+  expect(await runRowOf(paused.runId)).toMatchObject({
+    status: "skipped",
+    error: ROUTINE_PAUSED_REASON,
+  });
+  expect(await runRowOf(cut.runId)).toMatchObject({
+    status: "skipped",
+    error: WORK_CUT_REASON,
+  });
+  toldOf("占着的活")[0]?.finish();
+  await fired;
 });
 
 test("叫停了还不停的一轮：再等它一阵，之后不再等，它的记录收得完整，后面的接着做", async () => {
