@@ -33,6 +33,7 @@ import {
   say,
   settings,
   signUp,
+  until,
   who,
   work,
 } from "./combo-lib";
@@ -56,6 +57,9 @@ if (fromSource) {
   // 源码跑法要先在新树里 `bun run build` 出网页；镜像里本来就有。
   settings.APP_DIST_DIR = resolve(process.argv[3] ?? "", "app/dist");
 }
+
+/** 模型不该收到什么的时候收到了，要看得出是哪一句。 */
+const brief = (words: string) => words.slice(0, 120);
 
 /** 演练用的协议，全是编的；做法和 closed-rehearsal 一样。 */
 function publishLegal(version: string) {
@@ -352,7 +356,7 @@ await perform(async () => {
     403,
     "legal_consent_required",
   ]);
-  same("这一段模型一次都没被问", asked.length, 0);
+  same("这一段模型一次都没被问", asked.map(brief), []);
   must(
     await lao.open("/api/me/legal-consent", { version: revision }),
     "老用户同意",
@@ -407,7 +411,7 @@ await perform(async () => {
     1,
   );
   await fresh.waitForTimeout(35_000);
-  same("什么都没点，空着 35 秒，模型一次都没被问", asked.length, 0);
+  same("什么都没点，空着 35 秒，模型一次都没被问", asked.map(brief), []);
   await send(fresh, "帮我写一句问候");
   await fresh.getByText("写好了。").first().waitFor({ timeout: 40_000 });
   same("没有配对任何电脑，第一件事有回答", asked.length > 0, true);
@@ -576,6 +580,17 @@ await perform(async () => {
     reply.answer = () => undefined;
   }
 
+  // 对话的名字每十秒起一轮，也要问模型。等新人的四段都有名字了再停用，后面数到的才只会是停用那个人的。
+  await until(
+    "新人的对话都起好名字",
+    60,
+    async () =>
+      platform(
+        `SELECT count(*) FROM channels c JOIN channel_memberships m ON m.channel_id = c.id WHERE m.user_id = '${xin.id}' AND c.summary IS NOT NULL;`,
+      ).trim(),
+    (named) => Number(named) >= 4,
+  );
+
   say("# 六、停用以后：登录、电脑、翻译、撤销都进不来，也不花模型的钱");
   must(
     await boss.open(`/api/admin/people/${lao.id}/access`, { revoked: true }),
@@ -598,6 +613,8 @@ await perform(async () => {
     401,
   );
   same("停用以后电脑连不上", (await beats(laptop.json.token)) === 200, false);
-  same("模型一次都没被问", asked.length, 0);
+  // 至少再过一轮起名字和别的巡查，后台也不许替停用的人花钱。
+  await Bun.sleep(12_000);
+  same("模型一次都没被问", asked.map(brief), []);
   await chrome.close();
 });
