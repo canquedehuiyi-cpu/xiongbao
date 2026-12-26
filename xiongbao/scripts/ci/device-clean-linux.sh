@@ -289,8 +289,8 @@ phase_lifecycle() {
   # 1. A person and a pairing code.
   local email terms status code runner device app child round
   email="device-clean-$(date +%s)-$$@example.test"
-  # The published terms and privacy policy, where there are any: a sign-up names the version it agrees to.
-  terms=$(curl -fsS --max-time 15 "$ORIGIN/api/legal" | jq -c 'if .published then {legalVersion: .version} else {} end')
+  # The published terms and privacy policy, where there are any: a sign-up names the revision it agrees to.
+  terms=$(curl -fsS --max-time 15 "$ORIGIN/api/legal" | jq -c 'if .published then {legalVersion: .revision} else {} end')
   status=$(api POST /api/auth/sign-up/email \
     "$(jq -cn --arg email "$email" --arg password "pw-$(openssl rand -hex 16)" --argjson terms "$terms" '{name: "设备端全新机器检查", email: $email, password: $password} + $terms')")
   [ "$status" = 200 ] || fail "sign-up answered $status"

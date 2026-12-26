@@ -3,8 +3,10 @@ import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { PageShell } from "@/components/layout/page-shell";
 import { CloseAccountDialog } from "@/components/legal/close-account-dialog";
-import { askedAgainBecause } from "@/components/legal/consent-records";
-import { LegalConsentCheckbox } from "@/components/legal/legal-links";
+import {
+  LegalConsentCheckbox,
+  useConsentTick,
+} from "@/components/legal/legal-links";
 import { Button } from "@/components/ui/button";
 import { signOutMutationOptions } from "@/lib/auth/mutations";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
@@ -29,9 +31,11 @@ export const Route = createFileRoute("/_authed/legal-consent")({
     return back ? { redirect: back } : {};
   },
   beforeLoad: async ({ context }) => {
-    const user = await context.queryClient.ensureQueryData(
-      currentUserQueryOptions(),
-    );
+    // Asked now: a page that has been open since before the texts were published still remembers "not due".
+    const user = await context.queryClient.fetchQuery({
+      ...currentUserQueryOptions(),
+      staleTime: 0,
+    });
     if (!user?.legalConsentDue) throw redirect({ to: "/" });
   },
   component: LegalConsentPage,
@@ -43,12 +47,12 @@ function LegalConsentPage() {
   const legal = useQuery(legalSummaryQueryOptions());
   // 只为说明为什么又问一次。读不到也不妨碍同意，所以它出错不写在页面上。
   const history = useQuery(consentHistoryQueryOptions());
-  const again = history.data && askedAgainBecause(history.data);
+  const again = history.data?.published ? history.data.because : null;
   const accept = useMutation(acceptLegalMutationOptions(queryClient));
   const signOut = useMutation(signOutMutationOptions(queryClient));
-  const [agreed, setAgreed] = useState(false);
   const [closing, setClosing] = useState(false);
   const revision = legal.data?.published ? legal.data.revision : undefined;
+  const tick = useConsentTick(revision);
   const failure = accept.error ?? signOut.error ?? legal.error;
 
   return (
@@ -65,21 +69,21 @@ function LegalConsentPage() {
             </p>
           ) : null}
           {again ? <p className="text-sm">{again}</p> : null}
-          <LegalConsentCheckbox checked={agreed} onCheckedChange={setAgreed} />
-          {failure ? (
+          <LegalConsentCheckbox tick={tick} />
+          {failure && !tick.outdated ? (
             <p className="text-destructive text-sm" role="alert">
               {failure.message}
             </p>
           ) : null}
           <div className="flex flex-wrap gap-2">
             <Button
-              disabled={!agreed || revision === undefined || accept.isPending}
+              disabled={!tick.agreed || accept.isPending}
               onClick={() => {
                 if (revision === undefined) return;
                 accept.mutate(revision, {
                   onSuccess: () =>
                     back ? navigate({ href: back }) : navigate({ to: "/" }),
-                  onError: () => setAgreed(false),
+                  onError: () => tick.setAgreed(false),
                 });
               }}
               size="lg"

@@ -79,13 +79,17 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 | `consent_required` | 本人还没同意协议，`error.consent` 里有要同意的那一版。没有建任务，不算次数。用已经派成的 `requestId` 重试不会这样答，照旧答原来那件 |
 | `consent_outdated` | 交来的 `version` 不是现在这一版，`error.consent` 里是新的，重新给本人看 |
 | `consent_not_needed` | 这里没有公布协议，不用同意 |
+| `account_mismatch` | 只有 `acceptTerms` 会答：这个熊宝账号不是他现在绑定的那个，没有记下同意 |
+
+参数缺了或格式不对时不是这个样子：同样是 `isError: true`，内容却是一句以 `MCP error -32602` 开头的英文，不是 JSON，也没有 `error.code`。
+这是调用方写错了，记进日志去改，不要重试，也不要拿给本人看。
 
 进不了门时是 HTTP 状态码，内容同样是 `{ error: { code, message } }`：401 密钥不对，400 没写账号，403 账号停用，404 没有这个账号，413 请求太大，503 暂时不可用。
 
 403 `invitation_required` 是这个熊宝账号还没受到邀请（见「[登录](#登录)」），这边没有建任何东西。**不要自动重试**，把 `message` 和他的账号编号给本人看：
 新成员把编号发给管理员，受到邀请以后再派；已经有账户的，在网页上用原来的方式登录，再到「设置」里绑定。
 
-`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`paused`（总开关关了）、`consent_required`（协议换了新版本，这件没有做完；次数照算，同意以后换一个新的 `requestId` 再派）、`failed`。
+`failed` 的 `error.code`：`timeout`、`budget`（模型额度用完）、`no_answer`、`interrupted`、`paused`（总开关关了）、`consent_required`（协议改过，或者换绑了熊宝账号，要重新确认，这件没有做完；次数照算，同意以后换一个新的 `requestId` 再派）、`failed`。
 
 ### 先同意协议
 
@@ -98,9 +102,9 @@ AIGC 那边还要填 `XIONGBAO_EMPLOYEE_URL`，值是数字员工的地址。
 1. `getQuota` 的 `consent` 不是 `null`，或者 `createTask` 答 `consent_required`，就给本人看一页：两份文本的链接、一个默认不勾的「我已阅读并同意」。
 2. 本人勾选并确认以后，用看到的那个 `version` 调 `acceptTerms`，再派任务。**不能替他同意，也不能预先勾好。** 不同意就不派，其他功能不受影响。
    `consentRequestId` 是手机服务端日志里这次请求的编号，最多 200 个字符，只用英文、数字和符号，不能有空格；`agreedAt` 是它那边记的
-   同意时间，ISO 8601，要写时区，例如 `2026-12-26T11:20:00+08:00`。**两样都要传**，缺了或格式不对当成参数错误，不记同意：没有出处的
+   同意时间，ISO 8601，要写时区，例如 `2026-12-26T11:20:00+08:00`（写 `+08:00` 或 `Z`，`+0800` 不收）。**两样都要传**，缺了或格式不对当成参数错误，不记同意：没有出处的
    同意以后没法核对。答复里的 `recorded` 是这边算数的那一条，请和自己的日志一起存。已经同意过的再调一次不会多记，`recorded` 答的是以前那一条，
-   `consentRequestId` 也是以前的；以前是在网页上同意的，它是 `null`。
+   `consentRequestId` 也是以前的；本人在网页上也同意过的，答的是网页上那一条，它是 `null`。
 3. 答 `consent_outdated` 时，用 `error.consent` 里新的一版重新给他看。
 
 同意以前，查进度、取结果、取消和删除照常能用。

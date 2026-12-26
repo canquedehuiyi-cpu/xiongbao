@@ -59,10 +59,12 @@ export function createConsentRoutes(
     context.header("cache-control", "no-store");
     if (!consent) return context.json({ published: false });
     const records = await consent.history(context.var.actor.id);
+    const due = await consent.due(context.var.actor.id);
     return context.json({
       published: true,
       version: consent.version,
-      due: await consent.due(context.var.actor.id),
+      due,
+      because: due ? consent.againBecause(records) : null,
       records,
     });
   });

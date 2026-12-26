@@ -281,6 +281,14 @@ const consentsOf = async (accountId: string) => {
       .where(eq(legalAcceptances.tenantId, userId)),
   );
 };
+/** 这个人现在绑的是另一个熊宝账号。 */
+const relink = (userId: string, accountId: string) =>
+  runAsTenant(userId, () =>
+    database
+      .update(xiongbaoAccountLinks)
+      .set({ accountId })
+      .where(eq(xiongbaoAccountLinks.userId, userId)),
+  );
 /** 受邀的这个账号进来过，答他在本站的用户 id。 */
 const signedUp = async (accountId: string) => {
   await (await phoneFor(accountId))("getQuota");
@@ -765,6 +773,107 @@ test("在手机上同意过的，同一个人在网页上不用再同意，看�
   });
 });
 
+test("同时来的两次同意只记一条，两边答的是同一条", async () => {
+  const id = newAccount();
+  await invite(id);
+  const call = await phoneFor(id);
+  await call("getQuota");
+  const answers = await Promise.all(
+    ["tap-1", "tap-2", "tap-3"].map((consentRequestId) =>
+      call("acceptTerms", tapped({ consentRequestId })),
+    ),
+  );
+  const kept = await consentsOf(id);
+  expect(kept).toHaveLength(1);
+  for (const answer of answers)
+    expect(answer).toMatchObject({
+      accepted: true,
+      recorded: { consentRequestId: kept[0]?.reportedRequestId },
+    });
+});
+
+test("手机报来过，本人又在网页上点了同意：两条都留，以后算本人的那条，换绑也不用再问", async () => {
+  const id = newAccount();
+  await invite(id);
+  const call = await phoneFor(id);
+  await call("acceptTerms", tapped());
+  const userId = await signedUp(id);
+  await consent.accept(userId, { via: "web" });
+  await consent.accept(userId, { via: "web" });
+  expect(await consentPage(userId)).toMatchObject({
+    due: false,
+    records: [
+      { via: "web", report: null, lapsed: null },
+      { via: "phone", lapsed: null },
+    ],
+  });
+  // 手机再报一次不多记，答的是网页上那一条：没有请求编号，不拿这次的冒充。
+  expect((await call("acceptTerms", tapped())).recorded).toMatchObject({
+    via: "web",
+    consentRequestId: null,
+  });
+  expect(await consentsOf(id)).toHaveLength(2);
+
+  await relink(userId, newAccount());
+  // 换一份来问，不靠它记着的。
+  const restarted = createLegalConsent(database, consent);
+  expect(await restarted.due(userId)).toBe(false);
+});
+
+test("报来的熊宝账号不是现在绑定的那个：不记，也不答「已同意」", async () => {
+  configureConsentGate(consent);
+  const id = newAccount();
+  await invite(id);
+  const userId = await signedUp(id);
+  await relink(userId, newAccount());
+  const call = await phoneFor(id);
+  expect(await call("acceptTerms", tapped())).toMatchObject({
+    refused: true,
+    error: { code: "account_mismatch" },
+  });
+  expect(await consentPage(userId)).toMatchObject({ due: true, records: [] });
+});
+
+test("又要确认一次时，写明为什么；第一次的和不用确认的没有这一句", async () => {
+  const [byPhone, byWeb] = [newAccount(), newAccount()];
+  await invite(byPhone);
+  await invite(byWeb);
+  const [phoneUser, webUser] = [await signedUp(byPhone), await signedUp(byWeb)];
+  expect(await consentPage(webUser)).toMatchObject({
+    due: true,
+    because: null,
+  });
+  await (await phoneFor(byPhone))("acceptTerms", tapped());
+  await consent.accept(webUser, { via: "web" });
+  expect(await consentPage(webUser)).toMatchObject({
+    due: false,
+    because: null,
+  });
+
+  const next = createLegalConsent(database, {
+    version: `${VERSION}-next`,
+    contentDigest: "f".repeat(64),
+  });
+  expect(await consentPage(webUser, next)).toMatchObject({
+    due: true,
+    because: `你以前同意的是版本 ${VERSION}，现在是版本 ${VERSION}-next，请重新确认。`,
+    records: [{ lapsed: "version" }],
+  });
+  // 手机端报来的，这边没看到本人点：写是谁报的。
+  expect((await consentPage(phoneUser, next)).because).toStartWith(
+    `熊宝手机端报来过你同意版本 ${VERSION} 的记录`,
+  );
+  const edited = createLegalConsent(database, {
+    version: VERSION,
+    contentDigest: "e".repeat(64),
+  });
+  expect((await consentPage(webUser, edited)).because).toContain(
+    "《用户协议》或《隐私政策》的内容改过",
+  );
+  await relink(phoneUser, newAccount());
+  expect((await consentPage(phoneUser)).because).toContain("另一个熊宝账号");
+});
+
 test("换绑了别的熊宝账号：以前在手机上报来的同意当场不算数，要重新确认；自己在网页上同意的不受影响", async () => {
   const [byPhone, byWeb] = [newAccount(), newAccount()];
   await invite(byPhone);
@@ -787,13 +896,6 @@ test("换绑了别的熊宝账号：以前在手机上报来的同意当场不�
     });
   expect(await mayStart(phoneUser)).toBe(true);
 
-  const relink = (userId: string, accountId: string) =>
-    runAsTenant(userId, () =>
-      database
-        .update(xiongbaoAccountLinks)
-        .set({ accountId })
-        .where(eq(xiongbaoAccountLinks.userId, userId)),
-    );
   await relink(phoneUser, newAccount());
   await relink(webUser, newAccount());
   expect(await consentDue(phoneUser)).toBe(true);

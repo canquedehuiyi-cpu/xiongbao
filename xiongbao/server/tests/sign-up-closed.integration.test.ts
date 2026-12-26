@@ -651,7 +651,8 @@ describe("agreeing to the published texts", () => {
     expect(await legal.due(id)).toBe(true);
     const first = await legal.accept(id);
     expect(await legal.accept(id)).toEqual(first);
-    expect(await legal.history(id)).toEqual([first]);
+    expect(first).not.toBeNull();
+    expect(await legal.history(id)).toEqual(first ? [first] : []);
     expect(await legal.due(id)).toBe(false);
   });
 

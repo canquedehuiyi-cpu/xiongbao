@@ -23,10 +23,18 @@ export type LegalConsent = InForce & {
   refusalOf(revision: unknown): string | undefined;
   /** Whether this person still has to agree to what is in force. */
   due(userId: string): Promise<boolean>;
-  /** The record that counts. Agreeing again to what they agreed to already adds nothing and answers that one. */
-  accept(userId: string, by?: ConsentBy): Promise<ConsentRecord>;
+  /**
+   * The record that counts. Agreeing again to what they agreed to already adds nothing and answers that one,
+   * except that their own word is written down beside a report.
+   *
+   * Null when a report is about a 熊宝 account that is not the one linked to them: it would never count, so
+   * nothing is written.
+   */
+  accept(userId: string, by?: ConsentBy): Promise<ConsentRecord | null>;
   /** What this person agreed to, newest first, for them to check on the web page. */
   history(userId: string): Promise<ConsentRecord[]>;
+  /** Why somebody who agreed before is asked again, for the page that asks. Null for a first time. */
+  againBecause(records: readonly ConsentRecord[]): string | null;
 };
 
 type InForce = Pick<PublishedLegal, "version" | "contentDigest">;
@@ -125,9 +133,12 @@ export function createLegalConsent(
           : "account",
   });
   /** The one that counts, their own word before a report. */
-  const counting = async (userId: string) => {
+  const counting = async (
+    userId: string,
+    reader: Pick<Database, "select"> = database,
+  ) => {
     const [row] = await runAsTenant(userId, () =>
-      database
+      reader
         .select()
         .from(legalAcceptances)
         .where(and(eq(legalAcceptances.tenantId, userId), countsNow(published)))
@@ -139,6 +150,24 @@ export function createLegalConsent(
     );
     if (row && row.acceptedVia !== "phone") agreed.add(userId);
     return row && recordOf(row, true);
+  };
+
+  const linkedTo = async (
+    userId: string,
+    accountId: string,
+    reader: Pick<Database, "select">,
+  ) => {
+    const [link] = await reader
+      .select({ accountId: xiongbaoAccountLinks.accountId })
+      .from(xiongbaoAccountLinks)
+      .where(
+        and(
+          eq(xiongbaoAccountLinks.userId, userId),
+          eq(xiongbaoAccountLinks.accountId, accountId),
+        ),
+      )
+      .limit(1);
+    return link !== undefined;
   };
 
   return {
@@ -154,28 +183,37 @@ export function createLegalConsent(
       return !agreed.has(userId) && !(await counting(userId));
     },
     async accept(userId, by = { via: "web" }) {
-      const already = await counting(userId);
-      if (already) return already;
-      const [row] = await runAsTenant(userId, () =>
-        database
-          .insert(legalAcceptances)
-          .values({
-            tenantId: userId,
-            version,
-            contentDigest,
-            acceptedVia: by.via,
-            ...(by.via === "phone"
-              ? {
-                  reportedAccountId: by.accountId,
-                  reportedRequestId: by.requestId,
-                  reportedAt: by.agreedAt,
-                }
-              : {}),
-          })
-          .returning(),
+      return runAsTenant(userId, () =>
+        database.transaction(async (tx) => {
+          // One at a time for each person, so two requests at once do not leave two records that count.
+          await tx.execute(
+            sql`select pg_advisory_xact_lock(hashtextextended(${`xiongbao.legal-consent:${userId}`}, 0))`,
+          );
+          const already = await counting(userId, tx);
+          if (already && (already.via !== "phone" || by.via === "phone"))
+            return already;
+          if (by.via === "phone" && !(await linkedTo(userId, by.accountId, tx)))
+            return null;
+          const [row] = await tx
+            .insert(legalAcceptances)
+            .values({
+              tenantId: userId,
+              version,
+              contentDigest,
+              acceptedVia: by.via,
+              ...(by.via === "phone"
+                ? {
+                    reportedAccountId: by.accountId,
+                    reportedRequestId: by.requestId,
+                    reportedAt: by.agreedAt,
+                  }
+                : {}),
+            })
+            .returning();
+          if (!row) throw new Error("The agreement was not recorded.");
+          return recordOf(row, true);
+        }),
       );
-      if (!row) throw new Error("The agreement was not recorded.");
-      return recordOf(row, true);
     },
     async history(userId) {
       const rows = await runAsTenant(userId, () =>
@@ -190,6 +228,21 @@ export function createLegalConsent(
           .limit(SHOWN_RECORDS),
       );
       return rows.map(({ row, counts }) => recordOf(row, counts));
+    },
+    againBecause([last]) {
+      const reported = last?.via === "phone";
+      switch (last?.lapsed) {
+        case "version":
+          return reported
+            ? `熊宝手机端报来过你同意版本 ${last.version} 的记录，现在是版本 ${version}，请重新确认。`
+            : `你以前同意的是版本 ${last.version}，现在是版本 ${version}，请重新确认。`;
+        case "text":
+          return "你上次同意以后，《用户协议》或《隐私政策》的内容改过，请重新确认。";
+        case "account":
+          return "熊宝手机端报来的同意记录，用的是另一个熊宝账号，不是你现在绑定的这个，请重新确认。";
+        default:
+          return null;
+      }
     },
   };
 }

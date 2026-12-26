@@ -1,5 +1,6 @@
 import { IconChevronRight, IconFileCheck } from "@tabler/icons-react";
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import {
   Dialog,
@@ -19,7 +20,6 @@ import {
 } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
 import {
-  type ConsentHistory,
   type ConsentRecord,
   consentHistoryQueryOptions,
 } from "@/lib/legal/queries";
@@ -33,7 +33,7 @@ const WHERE: Record<ConsentRecord["via"], string> = {
 
 const LAPSED: Record<NonNullable<ConsentRecord["lapsed"]>, string> = {
   version: "协议已经换了版本，这一条不再有效。",
-  text: "协议的内容改过，这一条不再有效。",
+  text: "《用户协议》或《隐私政策》的内容改过，这一条不再有效。",
   account: "当时的熊宝账号不是你现在绑定的这个，这一条不再有效。",
 };
 
@@ -43,33 +43,40 @@ const when = (instant: string) =>
     timeStyle: "short",
   });
 
-/** 以前同意过、现在又要问一次的人，先告诉他为什么。第一次同意的人没有这一句。 */
-export function askedAgainBecause(history: ConsentHistory): string | null {
-  if (!history.published || !history.due) return null;
-  const [last] = history.records;
-  switch (last?.lapsed) {
-    case "version":
-      return `你以前同意的是版本 ${last.version}，现在是版本 ${history.version}，请重新确认。`;
-    case "text":
-      return "这两份文本的内容改过，请重新确认。";
-    case "account":
-      return "你以前是用另一个熊宝账号在手机上同意的，和现在绑定的不是同一个，请重新确认。";
-    default:
-      return null;
-  }
-}
-
 /** 设置 › 关于：自己什么时候、在哪里、同意了哪一版，现在还有没有效。没公布协议就没有这一行。 */
 export function ConsentRecordsRow() {
-  const { data: history } = useQuery(consentHistoryQueryOptions());
+  const { data: history, error } = useQuery(consentHistoryQueryOptions());
   const [open, setOpen] = useState(false);
+  // 读不到也留着这一行：整行不见了，看起来就像没有这条记录。
+  if (error && !history)
+    return (
+      <>
+        <Separator />
+        <Item size="sm">
+          <ItemMedia variant="icon">
+            <IconFileCheck />
+          </ItemMedia>
+          <ItemContent>
+            <ItemTitle>我的同意记录</ItemTitle>
+            <ItemDescription role="alert">{error.message}</ItemDescription>
+          </ItemContent>
+        </Item>
+      </>
+    );
   if (!history?.published) return null;
   const valid = history.records.find((record) => record.lapsed === null);
   return (
     <>
       <Separator />
       <Item
-        render={<button onClick={() => setOpen(true)} type="button" />}
+        // 还没同意现在这一版的（页面开着的时候刚公布或更新），点开就去确认，不是去看一张空表。
+        render={
+          history.due ? (
+            <Link search={{ redirect: "/settings" }} to="/legal-consent" />
+          ) : (
+            <button onClick={() => setOpen(true)} type="button" />
+          )
+        }
         size="sm"
       >
         <ItemMedia variant="icon">
@@ -80,7 +87,7 @@ export function ConsentRecordsRow() {
           <ItemDescription>
             {valid
               ? `版本 ${valid.version}，${when(valid.acceptedAt)} ${WHERE[valid.via]}。`
-              : "你还没有同意现在的版本。"}
+              : "你还没有同意现在的版本，点这里去确认。"}
           </ItemDescription>
         </ItemContent>
         <ItemActions>
@@ -101,7 +108,7 @@ export function ConsentRecordsRow() {
             ))}
             {history.records.some((record) => record.report) ? (
               <p className="text-muted-foreground text-sm">
-                熊宝手机端报来的记录，可以用请求编号和它核对。如果你没有在手机上同意过，请按《隐私政策》里的联系方式告诉我们。
+                熊宝手机端报来的记录，是它的服务器说你同意过。如果你没有在手机上同意过，请按《隐私政策》里的联系方式告诉我们，并附上请求编号，用来和熊宝手机端核对。
               </p>
             ) : null}
           </DialogBody>

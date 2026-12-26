@@ -1,5 +1,5 @@
-// What a scripted password sign-up has to agree to: the version of the terms and the privacy policy the
-// server has published, or nothing while it publishes none (docs/legal-materials.md). Without it these checks
+// What a scripted password sign-up has to agree to: the terms and the privacy policy the server has published,
+// by their `revision`, or nothing while it publishes none (docs/legal-materials.md). Without it these checks
 // would start failing the day the real texts are added. An older server has no such address and asks for
 // nothing.
 //
@@ -10,7 +10,7 @@ export async function agreedTerms(origin) {
   })
     .then((response) => (response.ok ? response.json() : null))
     .catch(() => null);
-  return legal?.published ? { legalVersion: legal.version } : {};
+  return legal?.published ? { legalVersion: legal.revision } : {};
 }
 
 /** The same on the sign-in page: tick the box, where there is one. */

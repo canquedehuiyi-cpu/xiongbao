@@ -543,6 +543,7 @@ tests/knowledge-base.integration.test.ts
 tests/knowledge-tools.test.ts
 tests/learning-retrospect.test.ts
 tests/learning-sensitive.test.ts
+tests/legal-published.test.ts
 tests/light-model-routes.test.ts
 tests/light-model-store.integration.test.ts
 tests/light-model.test.ts

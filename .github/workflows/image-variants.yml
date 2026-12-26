@@ -129,7 +129,7 @@ jobs:
         run: |
           set -euo pipefail
           terms="$(curl -fsS --max-time 30 http://127.0.0.1:3772/api/legal \
-            | jq -c 'if .published then {legalVersion: .version} else {} end')"
+            | jq -c 'if .published then {legalVersion: .revision} else {} end')"
           sign_up() { # <invitation code>: prints the status, and leaves the answer in signup.json
             curl -sS --max-time 60 -o "$RUNNER_TEMP/signup.json" -w '%{http_code}' \
               -X POST -H 'origin: https://xiongbao.example.com' -H 'content-type: application/json' \

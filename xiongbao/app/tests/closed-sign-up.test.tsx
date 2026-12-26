@@ -15,7 +15,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, render, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { SignUpInput } from "@/lib/auth/client";
 import {
@@ -182,6 +182,13 @@ const signedOut = (
 
 const INVITED = "/sign?invited=new%40team.test#invitation=the-code";
 
+/** 断了网又连上（笔记本合上再打开），页面会自己重读一遍。 */
+const reconnect = () =>
+  act(async () => {
+    window.dispatchEvent(new Event("offline"));
+    window.dispatchEvent(new Event("online"));
+  });
+
 describe("登录页", () => {
   test("关闭公开注册时没有注册入口，写明去要邀请", async () => {
     const view = open("/sign", signedOut());
@@ -301,6 +308,28 @@ describe("登录页", () => {
     await view.user.click(create);
     await waitFor(() => expect(signedUp).toHaveLength(1));
     expect(signedUp[0]?.legalVersion).toBe("测试版本 1-abc");
+  });
+
+  test("勾选以后正文换了，注册也要重新勾", async () => {
+    let legal = PUBLISHED;
+    const view = open(INVITED, {
+      ...signedOut(),
+      "GET /api/legal": () => Response.json(legal),
+    });
+    await view.user.type(await view.findByLabelText("你的名字"), "小王");
+    await view.user.type(view.getByLabelText("密码"), "long-enough");
+    await view.user.click(
+      await view.findByRole("checkbox", { name: /我已阅读并同意/ }),
+    );
+    const create = view.getByRole("button", {
+      name: "创建我的账户",
+    }) as HTMLButtonElement;
+    expect(create.disabled).toBe(false);
+    legal = { ...PUBLISHED, revision: "测试版本 1-new" };
+    await reconnect();
+    await view.findByText(/刚刚更新过/);
+    expect(create.disabled).toBe(true);
+    expect(signedUp).toEqual([]);
   });
 
   test("页脚写明运营主体和备案号；没有公布就什么都不画", async () => {
@@ -449,23 +478,83 @@ describe("协议和隐私政策", () => {
     ).toEqual({ version: "测试版本 1-abc" });
   });
 
-  test.each([
-    ["version", "你以前同意的是版本 旧版，现在是版本 测试版本 1，请重新确认。"],
-    ["text", "这两份文本的内容改过，请重新确认。"],
-    ["account", /用另一个熊宝账号在手机上同意的.*请重新确认/],
-  ] as const)("又要确认一次时写明为什么（%s）", async (lapsed, said) => {
+  /** 别人的、或者以前的一条，和服务器写的「为什么又要确认」。 */
+  const AGAIN = {
+    published: true,
+    version: "测试版本 1",
+    due: true,
+    because: "服务器写的原因，请重新确认。",
+    records: [{ ...ON_PHONE, version: "旧版", lapsed: "version" }],
+  };
+
+  test("又要确认一次时，照服务器说的写明为什么", async () => {
     const view = open("/legal-consent", {
       ...signedOut({}, PUBLISHED),
       "GET /api/me": () => Response.json(member(true)),
-      "GET /api/me/legal-consent": () =>
-        Response.json({
-          published: true,
-          version: "测试版本 1",
-          due: true,
-          records: [{ ...ON_PHONE, version: "旧版", lapsed }],
-        }),
+      "GET /api/me/legal-consent": () => Response.json(AGAIN),
     });
-    await view.findByText(said);
+    await view.findByText(AGAIN.because);
+  });
+
+  test("勾选以后正文换了：勾清掉，写明刚更新过，看过新的再勾才能交", async () => {
+    let legal = PUBLISHED;
+    const view = open("/legal-consent", {
+      ...signedOut(),
+      "GET /api/legal": () => Response.json(legal),
+      "GET /api/me": () => Response.json(member(true)),
+      "POST /api/me/legal-consent": () => Response.json({ ok: true }),
+    });
+    const go = (await view.findByRole("button", {
+      name: "同意并继续",
+    })) as HTMLButtonElement;
+    const box = view.getByRole("checkbox", { name: /我已阅读并同意/ });
+    await view.findByText(/测试用运营主体/);
+    await view.user.click(box);
+    expect(go.disabled).toBe(false);
+
+    legal = { ...PUBLISHED, revision: "测试版本 1-new" };
+    await reconnect();
+    await view.findByText(/刚刚更新过，请阅读新的版本后再同意/);
+    expect(go.disabled).toBe(true);
+    expect(box.getAttribute("aria-checked")).toBe("false");
+
+    await view.user.click(box);
+    expect(view.queryByText(/刚刚更新过/)).toBeNull();
+    await view.user.click(go);
+    await waitFor(() =>
+      expect(
+        view.calls
+          .filter((call) => call.at === "POST /api/me/legal-consent")
+          .map((call) => call.body),
+      ).toEqual([{ version: "测试版本 1-new" }]),
+    );
+  });
+
+  test("同一个标签页换了人：后来的人看不到前一个人的原因和记录", async () => {
+    const signedOutHere = signedOut({}, PUBLISHED);
+    let here = true;
+    const view = open("/legal-consent", {
+      ...signedOutHere,
+      "GET /api/me": () =>
+        here ? Response.json(member(true)) : signedOutHere["GET /api/me"](),
+      "GET /api/me/legal-consent": () =>
+        here ? Response.json(AGAIN) : signedOutHere["GET /api/me"](),
+      "POST /api/auth/sign-out": () => {
+        here = false;
+        return Response.json({});
+      },
+    });
+    await view.findByText(AGAIN.because);
+    await view.user.click(view.getByRole("button", { name: "退出登录" }));
+    await waitFor(() => expect(view.at()).toStartWith("/sign"));
+    expect(
+      queryClient
+        .getQueryCache()
+        .getAll()
+        .filter((query) =>
+          JSON.stringify(query.state.data)?.includes("req-42"),
+        ),
+    ).toEqual([]);
   });
 
   test("第一次同意的人看不到「重新确认」；记录读不到也能同意", async () => {
@@ -709,6 +798,49 @@ describe("我的同意记录", () => {
     ]);
     expect(row.textContent).toContain("在网页上同意。");
     expect(dialog.textContent).not.toContain("手机");
+  });
+
+  test("读不到时这一行还在，写明读不到", async () => {
+    const view = open("/settings", {
+      ...signedOut({}, PUBLISHED),
+      "GET /api/me": () => Response.json(member(false)),
+      "GET /api/me/closure": () => Response.json({ available: false }),
+      "GET /api/me/legal-consent": () =>
+        Response.json({ error: "坏了" }, { status: 500 }),
+    });
+    await view.findByText("我的同意记录", {}, { timeout: 15_000 });
+    expect(view.queryByRole("button", { name: /我的同意记录/ })).toBeNull();
+  }, 20_000);
+
+  test("页面开着时才公布的：点这一行去确认，确认完回到设置", async () => {
+    let due = false;
+    const view = open("/settings", {
+      ...signedOut({}, PUBLISHED),
+      "GET /api/me": () => Response.json(member(due)),
+      "GET /api/me/closure": () => Response.json({ available: false }),
+      "GET /api/me/legal-consent": () =>
+        Response.json({
+          published: true,
+          version: "测试版本 1",
+          due: true,
+          because: null,
+          records: [],
+        }),
+      "POST /api/me/legal-consent": () => {
+        due = false;
+        return Response.json({ ok: true });
+      },
+    });
+    const row = await view.findByRole("link", { name: /我的同意记录/ });
+    due = true;
+    await view.user.click(row);
+    await view.findByRole("button", { name: "同意并继续" });
+    expect(view.at()).toStartWith("/legal-consent");
+    await view.user.click(
+      view.getByRole("checkbox", { name: /我已阅读并同意/ }),
+    );
+    await view.user.click(view.getByRole("button", { name: "同意并继续" }));
+    await waitFor(() => expect(view.at()).toBe("/settings"));
   });
 
   test("没有公布协议时没有这一行", async () => {

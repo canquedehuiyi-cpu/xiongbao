@@ -1,4 +1,5 @@
 import { queryOptions } from "@tanstack/react-query";
+import { authKeys } from "@/lib/auth/queries";
 import { client } from "@/lib/client";
 
 /** The two texts this deployment publishes, by the last part of their address. */
@@ -47,13 +48,17 @@ export type ConsentRecord = {
   lapsed: "version" | "text" | "account" | null;
 };
 
-/** Newest first. `due` is the server's verdict, never worked out from the records. */
+/**
+ * Newest first. `due` is the server's verdict, never worked out from the records, and `because` its sentence
+ * for somebody who agreed before and is asked again.
+ */
 export type ConsentHistory =
   | { published: false }
   | {
       published: true;
       version: string;
       due: boolean;
+      because: string | null;
       records: ConsentRecord[];
     };
 
@@ -61,7 +66,8 @@ export const legalKeys = {
   all: ["legal"] as const,
   summary: () => ["legal", "summary"] as const,
   text: (document: LegalDocument) => ["legal", "text", document] as const,
-  consent: () => ["legal", "consent"] as const,
+  /** About the person signed in, so it is forgotten with everything else of theirs (`forgetPerson`). */
+  consent: () => [...authKeys.all, "legal-consent"] as const,
 };
 
 export function legalSummaryQueryOptions() {

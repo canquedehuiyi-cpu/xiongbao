@@ -22,6 +22,9 @@ export function acceptLegalMutationOptions(queryClient: QueryClient) {
       });
     },
     // Refused because a newer version is in force: the page shows that one.
-    onError: () => queryClient.invalidateQueries({ queryKey: legalKeys.all }),
+    onError: () => {
+      void queryClient.invalidateQueries({ queryKey: legalKeys.consent() });
+      return queryClient.invalidateQueries({ queryKey: legalKeys.all });
+    },
   });
 }

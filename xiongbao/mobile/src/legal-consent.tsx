@@ -146,6 +146,20 @@ function AskConsent({ consent, action }: Asking) {
   const legal = useLoad(loadLegal);
   const published = legal.data?.published ? legal.data : undefined;
   const revision = published?.revision;
+  // Only to say why somebody who agreed before is asked again. Not being able to read it stops nobody.
+  const [because, setBecause] = useState<string>();
+  useEffect(() => {
+    let left = false;
+    api<{ because?: string | null }>("/api/me/legal-consent").then(
+      (history) => {
+        if (!left) setBecause(history.because ?? undefined);
+      },
+      () => {},
+    );
+    return () => {
+      left = true;
+    };
+  }, []);
   const agreed = revision !== undefined && ticked === revision;
 
   const agree = () =>
@@ -184,6 +198,7 @@ function AskConsent({ consent, action }: Asking) {
           {published.effectiveDate} 起生效。
         </Text>
       ) : null}
+      {because ? <Text style={{ color: palette.fg }}>{because}</Text> : null}
       <LegalLink title="《用户协议》" path="/legal/terms" />
       <LegalLink title="《隐私政策》" path="/legal/privacy" />
       <Pressable

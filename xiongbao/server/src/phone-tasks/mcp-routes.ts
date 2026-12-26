@@ -54,6 +54,8 @@ const ERRORS = {
   daily_limit: "今天的次数用完了，明天再来。",
   monthly_limit: "这个月的次数用完了。",
   account_unavailable: UNAVAILABLE,
+  account_mismatch:
+    "这个熊宝账号不是你现在绑定的那个，没有记下同意。请用现在绑定的熊宝账号再试。",
 } as const;
 
 const CONSENT_REQUIRED = "请先阅读并同意《用户协议》和《隐私政策》，再派任务。";
@@ -62,7 +64,7 @@ const NO_CONSENT_NEEDED = "现在没有要同意的协议。";
 
 const FAILURES: Record<string, string> = {
   consent_required:
-    "协议换了新版本，这件没有做完。同意新版本以后，请重新派一次。",
+    "要重新确认《用户协议》和《隐私政策》，这件没有做完。确认以后，请重新派一次。",
   timeout: "时间到了还没做完，请把要求说得更具体再试。",
   budget: "可用的模型额度用完了。",
   no_answer: "没有写出内容，请换个说法再试。",
@@ -256,6 +258,7 @@ function phoneServer(
         requestId: consentRequestId,
         agreedAt: new Date(agreedAt),
       });
+      if (!counts) return refusal("account_mismatch");
       // 已经同意过的，算数的是以前那一条：手机服务端照着它对，不会拿这次的编号来找不存在的记录。
       return answer({
         accepted: true,

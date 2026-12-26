@@ -19,6 +19,7 @@ import { CloudFiligree, IP_LOGIN_MEDIA } from "@/components/layout/ip-motifs";
 import {
   LegalConsentCheckbox,
   LegalFooter,
+  useConsentTick,
 } from "@/components/legal/legal-links";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -249,7 +250,7 @@ function SignScreen() {
   const { data: legal } = useQuery(legalSummaryQueryOptions());
   /** The texts a new account agrees to, where this deployment has published them. */
   const legalVersion = legal?.published ? legal.revision : undefined;
-  const [agreed, setAgreed] = useState(false);
+  const tick = useConsentTick(legalVersion);
   /** Registering is offered to anybody only where it is open, and otherwise to whoever holds a link. */
   const maySignUp = options?.openSignUp === true || invitation !== null;
   const providers = options?.providers ?? [];
@@ -374,7 +375,7 @@ function SignScreen() {
     address.trim().length > 0 &&
     (mode === "sign-in" ||
       (accountName.trim().length > 0 &&
-        (legalVersion === undefined || agreed)));
+        (legalVersion === undefined || tick.agreed)));
 
   const [mascotMood, setMascotMood] = useState<PeekingMascotMood>("idle");
 
@@ -465,7 +466,7 @@ function SignScreen() {
         </p>
       ) : null}
       {mode === "sign-up" && legalVersion ? (
-        <LegalConsentCheckbox checked={agreed} onCheckedChange={setAgreed} />
+        <LegalConsentCheckbox tick={tick} />
       ) : null}
       {/*
        * Primary crimson CTA when password form is the sole sign-in option; alongside OAuth
