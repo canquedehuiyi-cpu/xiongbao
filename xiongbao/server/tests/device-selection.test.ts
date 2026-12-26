@@ -836,11 +836,12 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
     // So are the listings, which name neither an app nor a window.
     await gatewayOn(true).listApps("bot-1", { id: TENANT }, {});
     expect(asked.at(-1)?.target).toMatchObject({ machine: "laptop" });
-    // Device mode binds what it always did, so approvals waiting there survive the upgrade.
-    expect((await callOn(false, "laptop"))?.target).toEqual({
-      app: "Files",
-      tool: "delete",
-    });
+    // Device mode names the computer beside the target, whatever the tool (approval-machine.test.ts).
+    const deviceLaptop = await callOn(false, "laptop");
+    const deviceDesktop = await callOn(false, "desktop");
+    expect(deviceLaptop).toMatchObject({ machine: "laptop" });
+    expect(deviceLaptop?.target).toEqual({ app: "Files", tool: "delete" });
+    expect(digest(deviceDesktop)).not.toBe(digest(deviceLaptop));
   });
 });
 
