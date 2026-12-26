@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
+import { endsWaitAtCut } from "../computer/account-cut";
 import type { Database } from "../db/client";
 import { savedLogins, signInRequests } from "../db/schema/passwords";
 import type {
@@ -65,32 +66,36 @@ export function createPasswordStore(database: Database): PasswordStore {
       return rows.map(requestRow);
     },
     async attachContinuation(ownerUserId, id, continuation, keepOpenMs) {
-      const rows = await database
-        .update(signInRequests)
-        .set({
-          continuation,
-          ...(keepOpenMs === undefined
-            ? {}
-            : {
-                expiresAt: sql`now() + (${keepOpenMs} * interval '1 millisecond')`,
-              }),
-        })
-        .where(
-          and(
-            eq(signInRequests.ownerUserId, ownerUserId),
-            eq(signInRequests.id, id),
-            // Any request not yet answered, one being filled in this moment included: the answer that
-            // ends it hands the turn this snapshot.
-            notInArray(signInRequests.status, [
-              "signed_in",
-              "failed",
-              "cancelled",
-              "expired",
-            ]),
-          ),
-        )
-        .returning({ id: signInRequests.id });
-      return rows.length > 0;
+      return database.transaction(async (transaction) => {
+        if (await endsWaitAtCut(transaction, ownerUserId, continuation))
+          return false;
+        const rows = await transaction
+          .update(signInRequests)
+          .set({
+            continuation,
+            ...(keepOpenMs === undefined
+              ? {}
+              : {
+                  expiresAt: sql`now() + (${keepOpenMs} * interval '1 millisecond')`,
+                }),
+          })
+          .where(
+            and(
+              eq(signInRequests.ownerUserId, ownerUserId),
+              eq(signInRequests.id, id),
+              // Any request not yet answered, one being filled in this moment included: the answer that
+              // ends it hands the turn this snapshot.
+              notInArray(signInRequests.status, [
+                "signed_in",
+                "failed",
+                "cancelled",
+                "expired",
+              ]),
+            ),
+          )
+          .returning({ id: signInRequests.id });
+        return rows.length > 0;
+      });
     },
     async transition(ownerUserId, id, from, to) {
       const [row] = await database

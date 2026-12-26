@@ -7,6 +7,7 @@ import {
   type ApprovalResumeDependencies,
   createApprovalService,
   DECLINED_BY_PERSON,
+  HANDLED_BY_PERSON,
 } from "../src/approvals/service";
 import { createApprovalStore } from "../src/approvals/store";
 import {
@@ -428,6 +429,25 @@ test("the queue's last try abandons without running: the Bot is told it could no
   expect(continued[0]?.result.error).toContain("could not be carried out");
   expect(continued[0]?.result.error).toContain("network down");
   expect((await row(id)).status).toBe("completed");
+});
+
+test("the queue's last try, of a step the person did themselves: the Bot is told they did it", async () => {
+  commands.length = 0;
+  const id = await ask();
+  await asOwner(() =>
+    database
+      .update(approvalRequests)
+      .set({ status: "approved", decision: "handled", decidedAt: new Date() })
+      .where(eq(approvalRequests.id, id)),
+  );
+  const continued: Continued[] = [];
+  await asOwner(() =>
+    currentService.abandon(owner, id, "network down", worker(continued)),
+  );
+  expect(commands).toEqual([]);
+  expect(continued.map(({ result }) => result)).toEqual([
+    { content: HANDLED_BY_PERSON },
+  ]);
 });
 
 test("a refusal (the Bot may no longer run) ends the request without running or continuing", async () => {

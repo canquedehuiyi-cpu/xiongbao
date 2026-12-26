@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { replyShown } from "@xiongbao/shared/run-stop";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
 import type { RunAssertion } from "../agents/callback-token";
@@ -8,6 +10,8 @@ import type { DeliveryScope } from "../delivery/types";
 import type { ResponsibilityStore } from "../responsibilities/types";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant } from "../tenant/context";
+import { stoppedInQueue } from "../tenant/sign-in-frame";
+import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
 import { claimInLine, putInLine } from "./lines";
@@ -15,6 +19,7 @@ import { resumePersonQuestion } from "./question-resume";
 import {
   type PersonQuestion,
   personQuestionSchema,
+  questionAnswerId,
   questionCardRef,
   questionConversationBot,
 } from "./questions";
@@ -56,6 +61,12 @@ export function createPersonResponseTick(deps: {
     input: { id: string; text: string; kind: "reply" },
   ) => Promise<void>;
   board?: Pick<TaskProjector, "finished">;
+  /** An answer its person's 熊宝 account was cut on goes back to them (`reopenStoppedAnswer`). */
+  reopen?: (item: {
+    key: string;
+    tenantId: string;
+    claimedBy: string;
+  }) => Promise<void>;
 }): () => Promise<void> {
   const {
     approvalQueue,
@@ -68,6 +79,29 @@ export function createPersonResponseTick(deps: {
     actorFor,
   } = deps;
   const leaseMs = 10 * 60_000;
+  /**
+   * The turn an answer started did not get through it, and nothing starts it again: the card that asked,
+   * moved back to 进行中 by the answer, is not left there with nobody on it. One that stopped to ask
+   * again waits on a card of its own, so the one that asked first has been handed on and goes to review,
+   * as it does for an answer given in the open conversation. A responsibility's run closes its own.
+   */
+  const leftUndone = async (
+    tenantId: string,
+    item: { payload: { question?: unknown } },
+    error: unknown,
+  ): Promise<void> => {
+    const asked = personQuestionSchema.safeParse(item.payload.question);
+    if (!asked.success || asked.data.initiator?.kind === "responsibility")
+      return;
+    await deps.board
+      ?.finished({
+        tenantId,
+        runRef: questionCardRef(asked.data),
+        stopped: !(error instanceof HeadlessToolSuspension),
+        onlyUnsettled: true,
+      })
+      .catch((failed) => console.error("task projection failed", failed));
+  };
   /** One answer, if one is due. True when it was put back with its line, and the next may be. */
   const carryOne = async (): Promise<boolean> => {
     let putBack = false;
@@ -88,6 +122,16 @@ export function createPersonResponseTick(deps: {
         owner: personResponseOwner,
         leaseMs,
       });
+      /** The person's 熊宝 account was cut on this answer, now or while its turn ran. */
+      const givenBack = async (tenantId: string): Promise<boolean> => {
+        if (!deps.reopen || !(await stoppedInQueue(tenantId))) return false;
+        await deps.reopen({
+          key: item.key,
+          tenantId,
+          claimedBy: personResponseOwner,
+        });
+        return true;
+      };
       const claimed = await runAsClaimedTenant(
         item,
         item.payload.ownerUserId,
@@ -112,12 +156,14 @@ export function createPersonResponseTick(deps: {
               { threadId: payload.question.threadId },
             );
             if (putBack) return;
+            if (await givenBack(tenantId)) return;
             await authoriseQuestion(payload.question);
+            const answerId = questionAnswerId(item.key, payload.question);
             const outcome = await resumePersonQuestion({
               ownerUserId: payload.ownerUserId,
               question: payload.question,
               response: payload.response,
-              messageId: `person-response:${item.key}`,
+              messageId: answerId,
               runTurn: (turn) =>
                 approvalContinuationRunner({ ...turn, tenantId }),
               responsibilities: responsibilityStore,
@@ -126,6 +172,12 @@ export function createPersonResponseTick(deps: {
                 return (turn) => run({ ...turn, tenantId });
               },
             });
+            /*
+             * Stopped by the cut: what it had said is in the conversation, the rest is not gone on with. A
+             * turn that had said everything before the cut is not asked about: the answer was carried out,
+             * and giving it back would have the person answer it a second time.
+             */
+            if (outcome.stopped && (await givenBack(tenantId))) return;
             /*
              * Spec I3: the card that asked was moved back to 进行中 when the person answered; the turn
              * the answer started has now replied, so the card goes on to the review lane. A
@@ -136,6 +188,7 @@ export function createPersonResponseTick(deps: {
                 .finished({
                   tenantId,
                   runRef: questionCardRef(payload.question),
+                  stopped: outcome.stopped,
                   onlyUnsettled: true,
                 })
                 .catch((error) =>
@@ -151,11 +204,11 @@ export function createPersonResponseTick(deps: {
                 await actorFor(payload.ownerUserId),
                 source.channelId,
                 {
-                  text: outcome.replyText,
+                  text: replyShown(outcome),
                   agentId: questionConversationBot(payload.question),
                   at: new Date(),
                 },
-                { id: `person-response:${item.key}` },
+                { id: answerId },
               );
             if (source && outcome.replyText)
               await deps.notify(
@@ -166,8 +219,8 @@ export function createPersonResponseTick(deps: {
                   threadId: payload.question.threadId,
                 },
                 {
-                  id: `person-response:${item.key}`,
-                  text: outcome.replyText,
+                  id: answerId,
+                  text: replyShown(outcome),
                   kind: "reply",
                 },
               );
@@ -182,13 +235,20 @@ export function createPersonResponseTick(deps: {
                 "The question response lease was lost before completion.",
               );
           } catch (error) {
+            // This was its only try, so it goes back now or never.
+            if (await givenBack(tenantId).catch(() => false)) return;
+            // Another turn has the conversation: nothing ran, so its one try is given back.
+            const busy = conversationBusy(error);
+            if (!busy) await leftUndone(tenantId, item, error);
             await approvalQueue.release({
               kind: item.kind,
               key: item.key,
               owner: personResponseOwner,
-              delayMs: 0,
+              delayMs: busy ? ASK_AGAIN_MS : 0,
               reason: error instanceof Error ? error.message : String(error),
+              ...(busy ? { uncounted: true } : {}),
             });
+            if (busy) return;
             throw error;
           }
         },

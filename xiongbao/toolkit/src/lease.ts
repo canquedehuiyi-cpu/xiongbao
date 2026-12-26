@@ -33,8 +33,12 @@ export function isLockConflict(error: unknown): boolean {
  *
  * Read from the error's fields, and from the response body in its message, which is where the
  * runtime's request errors carry the code (`Intelligence platform error 409: {"error":{...}}`).
+ *
+ * A server that keeps its own conversations has no such lock; its runner refuses the turn by itself,
+ * as `ThreadBusyError`, and means the same: nothing has run yet.
  */
 export function isThreadBusy(error: unknown): boolean {
+  if (error instanceof Error && error.name === "ThreadBusyError") return true;
   if (!isLockConflict(error)) return false;
   const { retryable, code, message } = error as Error & {
     retryable?: unknown;

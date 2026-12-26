@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
+import { ApprovalRefusedError } from "../src/approvals/types";
 import { createOpenTagTransport } from "../src/delivery/opentag";
+import type { PairedApprovals } from "../src/delivery/opentag-agent";
 import type { ConverseResult } from "../src/delivery/router";
 import { createDeliveryWebhookRoutes } from "../src/delivery/routes";
 import { createTwilioTransport } from "../src/delivery/twilio";
@@ -69,6 +71,10 @@ function fixture(
       effect?: string;
       target?: unknown;
     };
+    /** What waits for the person's answer in the web inbox. */
+    questions?: Awaited<ReturnType<PairedApprovals["inbox"]>>["questions"];
+    /** What deciding throws. */
+    decideError?: Error;
   } = {},
 ) {
   const calls: unknown[] = [];
@@ -200,6 +206,7 @@ function fixture(
       },
       decide: async (...input) => {
         frame("decide");
+        if (options.decideError) throw options.decideError;
         decisions.push(input);
         return {};
       },
@@ -208,7 +215,7 @@ function fixture(
         decisions.push({ answer: input });
         return {};
       },
-      inbox: async () => ({ questions: [] }),
+      inbox: async () => ({ questions: options.questions ?? [] }),
     },
   });
   return { routes, calls, decisions, frames, consumed };
@@ -815,6 +822,52 @@ test("card resume decides through the approvals service as the binding owner onl
   expect(f.decisions).toHaveLength(1);
   await resume({ confirmed: false, by: "slack:T1:U1" });
   expect(f.decisions[1]).toEqual(["owner", APPROVAL, "deny", "slack"]);
+});
+test("a card for a request given back to its person says so in the refusal's own words", async () => {
+  const refusal = "熊宝账号断开以后退回来的，请用原来的登录在网页上批准。";
+  const f = fixture({ decideError: new ApprovalRefusedError(refusal) });
+  const { events } = await run(f, {
+    forwardedProps: {
+      command: {
+        resume: {
+          "0f8fad5bd9cb469fa16570867728950e": {
+            confirmed: true,
+            by: "slack:T1:U1",
+          },
+        },
+      },
+    },
+  });
+  expect(said(events)).toBe(refusal);
+  expect(f.decisions).toEqual([]);
+});
+test("a message answers the open question, not one given back to its person", async () => {
+  const asked = (id: string, reopened?: true) => ({
+    id,
+    threadId: "canonical",
+    question: "Which account?",
+    ...(reopened ? { reopened } : {}),
+  });
+  const say = (f: ReturnType<typeof fixture>) =>
+    run(f, {
+      context: [sender()],
+      messages: [{ id: "m9", role: "user", content: "the second one" }],
+    });
+  // Only one given back: what they say is a message of its own.
+  const givenBack = fixture({ questions: [asked("q-old", true)] });
+  await say(givenBack);
+  expect(givenBack.decisions).toEqual([]);
+  expect(givenBack.calls).toContainEqual(
+    expect.objectContaining({
+      converse: expect.objectContaining({ text: "the second one" }),
+    }),
+  );
+  // Another still open is the one they answer.
+  const both = fixture({ questions: [asked("q-old", true), asked("q-new")] });
+  await say(both);
+  expect(both.decisions).toEqual([
+    { answer: ["owner", "q-new", "the second one"] },
+  ]);
 });
 test("a Teams card's decision is recorded as made in Teams (Task 11)", async () => {
   const f = fixture({ cardTransport: "teams" });

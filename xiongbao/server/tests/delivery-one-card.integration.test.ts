@@ -9,7 +9,10 @@ import {
   type RunAgentParameters,
   type RunAgentResult,
 } from "@ag-ui/client";
-import { SEGMENT_LIMIT_MESSAGE } from "@xiongbao/toolkit/headless-tools";
+import {
+  HEADLESS_WAITING_EVENT,
+  SEGMENT_LIMIT_MESSAGE,
+} from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, asc, eq, inArray, like } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
@@ -1413,11 +1416,13 @@ describe("an approval in a plain chat turn", () => {
     says: string;
     continuation?: {
       snapshot: ApprovalContinuation;
-      result: { content: string };
+      result: { content: string; error?: string };
       messageId: string;
     };
     cardOwnedByCaller?: boolean;
     runRef?: string;
+    /** 这一轮说完以后又停下来等本人。 */
+    waits?: boolean;
     during?: (runId: string) => Promise<void>;
   }): Promise<string> {
     let ownRun = "";
@@ -1450,6 +1455,12 @@ describe("an approval in a plain chat turn", () => {
           delta: input.says,
         });
         emit({ type: EventType.TEXT_MESSAGE_END, messageId });
+        if (input.waits)
+          emit({
+            type: EventType.CUSTOM,
+            name: HEADLESS_WAITING_EVENT,
+            value: { kind: "computer_handoff", message: input.says },
+          } as BaseEvent);
         emit({
           type: EventType.RUN_FINISHED,
           threadId: run.threadId,
@@ -1524,7 +1535,11 @@ describe("an approval in a plain chat turn", () => {
       ...input,
       continuation: {
         snapshot,
-        result: { content: input.result },
+        // 被拒的，存下的答复里 `error` 也是那句话（`approvals/service.ts`）。
+        result: {
+          content: input.result,
+          ...(request.status === "denied" ? { error: input.result } : {}),
+        },
         messageId: `resume-${randomUUID()}`,
       },
     });
@@ -1633,6 +1648,74 @@ describe("an approval in a plain chat turn", () => {
         .delete(approvalRequests)
         .where(eq(approvalRequests.id, parked.approvalId)),
     );
+  });
+
+  test("nobody came to the computer in time and the card failed: once they came and the Bot finished, it waits for review; asked to come again, it does not", async () => {
+    const tenantId = await tenant("came-late");
+    const agentId = `agent-${suite}-came-late`;
+    const threadId = `thread-${suite}-${randomUUID().slice(0, 8)}`;
+    // 自动任务的卡挂在那一次自己的编号下，没等到本人时记成没做完（`automations/waker-executor.ts`）。
+    const cardRef = `firing-${randomUUID()}`;
+    await projector.opened({
+      tenantId,
+      title: "每天发报价",
+      executorAgentId: agentId,
+      source: "routine",
+      channelRef: threadId,
+      runRef: cardRef,
+    });
+    await projector.finished({ tenantId, runRef: cardRef, failed: true });
+    const comes = (says: string, waits: boolean) =>
+      headless({
+        tenantId,
+        agentId,
+        threadId,
+        says,
+        waits,
+        continuation: {
+          snapshot: {
+            runId: `run-${suite}-came-late`,
+            cardRef,
+            threadId,
+            toolCallId: "call-1",
+            toolName: "computer_request_help",
+            args: {},
+            messages: [
+              { id: "u", role: "user", content: "发报价" },
+              {
+                id: "a",
+                role: "assistant",
+                content: "",
+                toolCalls: [
+                  {
+                    id: "call-1",
+                    type: "function",
+                    function: {
+                      name: "computer_request_help",
+                      arguments: "{}",
+                    },
+                  },
+                ],
+              },
+            ],
+            state: {},
+            context: [],
+            forwardedProps: {},
+          },
+          result: { content: "handed back" },
+          messageId: `resume-${randomUUID()}`,
+        },
+      });
+    const status = async () =>
+      (await settledCards(tenantId, agentId)).map((row) => [
+        row.runRef,
+        row.status,
+      ]);
+    // 来了，员工又请他来一次：还是什么都没做完。
+    await comes("还要您输一下验证码。", true).catch(() => undefined);
+    expect(await status()).toEqual([[cardRef, "failed"]]);
+    await comes("报价发好了。", false);
+    expect(await status()).toEqual([[cardRef, "awaiting_review"]]);
   });
 
   /** 审批被撤回、不再续跑（子代理收尾时 `withdrawPending(resume: false)`）。 */

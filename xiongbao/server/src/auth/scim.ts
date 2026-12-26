@@ -32,6 +32,7 @@ import {
 } from "../db/schema";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
 import { roleForEmail } from "./roles";
+import { withdrawInvitationsOf } from "./withdraw-invitations";
 
 export const SCIM_REVOKED_BY_PREFIX = "scim:";
 
@@ -247,9 +248,13 @@ export async function reconcileDirectoryState(
     .limit(1);
   // An administrator's removal stands until an administrator lifts it.
   if (entry && byDirectory(entry)) {
-    await database
-      .delete(revokedAccess)
-      .where(eq(revokedAccess.email, normalized));
+    // Together: in the directory's own transaction, or in one of their own.
+    const lift = async (tx: Pick<Database, "delete" | "update">) => {
+      await tx.delete(revokedAccess).where(eq(revokedAccess.email, normalized));
+      // One they were sending as the directory stopped them.
+      await withdrawInvitationsOf(tx, person.id);
+    };
+    await (change ? lift(change.database) : deps.database.transaction(lift));
     const { auditStore } = deps;
     if (auditStore) {
       const record = () =>

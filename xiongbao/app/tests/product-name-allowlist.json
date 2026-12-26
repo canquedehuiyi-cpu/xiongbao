@@ -20,8 +20,123 @@
     "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
   },
   {
+    "file": "server/src/xiongbao-account/unfired.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/project-wiki/account-cut.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
     "file": "server/src/phone-tasks/mcp-routes.ts",
     "text": "熊宝账号",
     "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/components/settings/xiongbao-account.tsx",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/components/onboarding/account-link-guide.tsx",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/lib/xiongbao-account/queries.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/xiongbao-account/link-routes.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/components/settings/paused-work.tsx",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/components/tasks/post-role-card.tsx",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/components/autonomous/paused-work-notice.tsx",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/approvals/reopen.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/tasks/account-cut.ts",
+    "text": "熊宝账号停用或注销了，先不催员工接着做",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/devices/queue.ts",
+    "text": "熊宝账号已停用或注销，这一步没有执行",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/devices/queued-results.ts",
+    "text": "熊宝账号就停用或注销了，已经作废，没有执行",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/agents/acp/account-cut.ts",
+    "text": "熊宝账号就停用或注销了，已经作废，不会自己开始",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/agents/acp/turns.ts",
+    "text": "the 熊宝 account that asked for this turn is cut",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/components/people/invitations-section.tsx",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/auth/invitation-routes.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/xiongbao-account/invitee.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/lib/auth/sign-in-refusal.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/admin/routes.ts",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/components/legal/consent-records.tsx",
+    "text": "熊宝账号",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "server/src/legal/consent.ts",
+    "text": "熊宝手机端",
+    "reason": "external-name: 熊宝 AIGC 提供的账号的名字，不是本产品的名字"
+  },
+  {
+    "file": "app/src/components/legal/consent-records.tsx",
+    "text": "熊宝手机端",
+    "reason": "external-name: 熊宝接话手机应用的名字，不是本产品的名字"
   }
 ]

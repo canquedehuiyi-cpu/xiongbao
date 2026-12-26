@@ -1,5 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
-import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
+import {
+  createFileRoute,
+  redirect,
+  useLocation,
+  useNavigate,
+} from "@tanstack/react-router";
 import { motion, useReducedMotion } from "motion/react";
 import { useState } from "react";
 import coolIdleVideo from "@/assets/brand/bao-xiaoxiong/videos/cool-idle.mp4";
@@ -11,6 +16,11 @@ import {
 import { ProviderLogo } from "@/components/auth/provider-logo";
 import { BrandLogo } from "@/components/layout/brand-logo";
 import { CloudFiligree, IP_LOGIN_MEDIA } from "@/components/layout/ip-motifs";
+import {
+  LegalConsentCheckbox,
+  LegalFooter,
+  useConsentTick,
+} from "@/components/legal/legal-links";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
@@ -21,10 +31,17 @@ import {
   signInWithEmailDomain,
   signUpWithEmail,
 } from "@/lib/auth/client";
+import {
+  invitationFrom,
+  keepInvitation,
+  keptInvitation,
+} from "@/lib/auth/invitation";
 import { resumeUrlFor, verifierPathFor } from "@/lib/auth/resume";
 import { safeReturnPath } from "@/lib/auth/return-to";
+import { signInRefusal, takeRefusal } from "@/lib/auth/sign-in-refusal";
 import { appConfig } from "@/lib/generated/application-config";
-import { searchTextEntry } from "@/lib/search-text";
+import { legalSummaryQueryOptions } from "@/lib/legal/queries";
+import { searchText, searchTextEntry } from "@/lib/search-text";
 import { queryClient } from "@/query-client";
 import {
   type AuthProviderId,
@@ -48,10 +65,21 @@ type PasswordMode = "sign-in" | "sign-up";
 /** 从熊宝账号登录回来却没登上时，地址里带的原因（服务端 `xiongbao-account/routes.ts`）。 */
 const ACCOUNT_PROBLEMS = {
   expired: "登录已过期，请再点一次「用熊宝账号登录」。",
-  disabled: "这个熊宝账号已停用，请联系管理员。",
+  disabled: "这个账号已停用，请联系管理员。",
+  closed: "这个账号已由本人注销。要恢复请联系管理员。",
+  sso: "你的组织要求使用单点登录，不能用熊宝账号登录。",
+  link: "没有绑定：原来的账户已经退出登录。请先用原来的方式登录，再到「设置」里绑定。",
   unavailable: "暂时连不上熊宝账号，请稍后再试。",
+  uninvited: "这个熊宝账号还没有受到邀请，不能直接登录。",
 } as const;
 type AccountProblem = keyof typeof ACCOUNT_PROBLEMS;
+
+/**
+ * 没受到邀请的那个账号的编号，由服务端放在只给这一页的短期 cookie 里（`xiongbao-account/routes.ts`）。不看
+ * 地址：别人可以发一个写着自己编号的链接来，骗人当成自己的交给管理员。
+ */
+const uninvitedAccount = () =>
+  /(?:^|;\s*)xiongbao_account_uninvited=([\w-]+)/.exec(document.cookie)?.[1];
 
 const accountProblem = (value: unknown): AccountProblem | undefined =>
   typeof value === "string" && Object.hasOwn(ACCOUNT_PROBLEMS, value)
@@ -71,18 +99,31 @@ export const Route = createFileRoute("/sign")({
    * The key is omitted rather than set to undefined, for the reason the connected-accounts screen
    * gives for `?connected=`: present-but-undefined makes `search` a required prop on every Link to
    * this route, which is a lot of ripple for a parameter only the verifier sets.
+   *
+   * `?invited=` is who an invitation link is for (`invitationFrom`), and `?error=` the reason a provider's
+   * sign-in was refused (`signInRefusal`), which may come inside one of the others (`takeRefusal`).
    */
   validateSearch: (
     search: Record<string, unknown>,
-  ): { account?: AccountProblem; flow_id?: string; redirect?: string } => {
+  ): {
+    account?: AccountProblem;
+    flow_id?: string;
+    redirect?: string;
+    invited?: string;
+    error?: string;
+  } => {
     const problem = accountProblem(search.account);
-    // 登录完回去的那一页：只留本站的相对路径（`safeReturnPath`），别的当没有。
-    const back = safeReturnPath(
-      searchTextEntry("redirect", search.redirect).redirect,
-    );
+    const flow = takeRefusal(searchText(search.flow_id));
+    const target = takeRefusal(searchText(search.redirect));
+    // 登录完回去的那一页：只留本站的相对路径（`safeReturnPath`），别的当没有。原因拿走以后只剩首页的也要
+    // 写明是首页：不写的键，路由会照地址里原来的给。
+    const back =
+      safeReturnPath(target.value) ?? (target.error ? "/" : undefined);
     return {
-      ...searchTextEntry("flow_id", search.flow_id),
+      ...searchTextEntry("flow_id", flow.value),
       ...(back ? { redirect: back } : {}),
+      ...searchTextEntry("invited", search.invited),
+      ...searchTextEntry("error", search.error ?? target.error ?? flow.error),
       ...(problem ? { account: problem } : {}),
     };
   },
@@ -114,30 +155,108 @@ export const Route = createFileRoute("/sign")({
     }
     // Loaded here so the screen paints with its buttons rather than painting empty and then
     // growing them, which reads as "no providers" for exactly as long as the request takes.
-    await context.queryClient.ensureQueryData(authProvidersQueryOptions());
+    await Promise.all([
+      context.queryClient.ensureQueryData(authProvidersQueryOptions()),
+      // `prefetch`, which never throws: signing in does not wait on these texts being readable.
+      context.queryClient.prefetchQuery(legalSummaryQueryOptions()),
+    ]);
   },
   component: SignScreen,
 });
+
+/** 没受到邀请的熊宝账号怎么进来：新成员把编号发给管理员；已经有账户的不用邀请，登录以后自己绑定。 */
+function UninvitedHelp({
+  id,
+  canBind,
+}: {
+  id: string | undefined;
+  canBind: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="mt-3 flex flex-col gap-2 text-[13px] text-muted-foreground">
+      {canBind ? (
+        <p>已经有账户的，先用原来的方式登录，再到「设置」里绑定熊宝账号。</p>
+      ) : null}
+      <p>
+        {id
+          ? "新成员请把这个账号编号发给管理员，受到邀请以后再登录一次。"
+          : "新成员请联系管理员，受到邀请以后再登录一次。"}
+      </p>
+      {id ? (
+        <div className="flex gap-2">
+          <Input
+            aria-label="你的熊宝账号编号"
+            className="min-w-0 flex-1 text-[13px]"
+            onFocus={(event) => event.target.select()}
+            readOnly
+            value={id}
+          />
+          <Button
+            onClick={() =>
+              // 不让复制的浏览器里，点一下编号就全选了，可以手动复制。
+              void navigator.clipboard
+                .writeText(id)
+                .then(() => setCopied(true))
+                .catch(() => undefined)
+            }
+            type="button"
+            variant="outline"
+          >
+            {copied ? "已复制" : "复制编号"}
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 function SignScreen() {
   const {
     account: problem,
     flow_id: flowId,
     redirect: returnTo,
+    invited,
+    error: refusedWith,
   } = Route.useSearch();
+  /** The one this tab left for a provider with, when the provider's sign-in came back refused. */
+  const [kept] = useState(() => (refusedWith ? keptInvitation() : null));
+  const invitation =
+    invitationFrom(
+      invited,
+      useLocation({ select: (location) => location.hash }),
+    ) ?? kept;
   /** 登录后回到哪里：带着的站内地址，没有就首页（交给身份提供方回跳时是完整网址）。 */
   const back = safeReturnPath(returnTo);
   const callbackFor = (origin: string) =>
     verifierPathFor(flowId) || !back
       ? resumeUrlFor(origin, flowId)
       : `${origin}${back}`;
+  /** Where a refusal comes back to: this screen, still knowing where the person was going. */
+  const refusedTo = (origin: string) => {
+    const screen = new URL("/sign", origin);
+    if (flowId) screen.searchParams.set("flow_id", flowId);
+    if (back) screen.searchParams.set("redirect", back);
+    return screen.toString();
+  };
   // Which provider is being opened, rather than whether one is: with three buttons, a single
   // boolean would put "Opening…" on all of them.
   const [opening, setOpening] = useState<AuthProviderId | "sso" | null>(null);
   const [error, setError] = useState<string | null>(
-    problem ? ACCOUNT_PROBLEMS[problem] : null,
+    problem
+      ? ACCOUNT_PROBLEMS[problem]
+      : signInRefusal(refusedWith, invitation?.email),
+  );
+  const [accountId] = useState(() =>
+    problem === "uninvited" ? uninvitedAccount() : undefined,
   );
   const { data: options } = useQuery(authProvidersQueryOptions());
+  const { data: legal } = useQuery(legalSummaryQueryOptions());
+  /** The texts a new account agrees to, where this deployment has published them. */
+  const legalVersion = legal?.published ? legal.revision : undefined;
+  const tick = useConsentTick(legalVersion);
+  /** Registering is offered to anybody only where it is open, and otherwise to whoever holds a link. */
+  const maySignUp = options?.openSignUp === true || invitation !== null;
   const providers = options?.providers ?? [];
   const [email, setEmail] = useState("");
   const navigate = useNavigate();
@@ -149,10 +268,15 @@ function SignScreen() {
    * account — and sharing a field would mean either typing it twice for the wrong reason or watching
    * what somebody typed into one form appear in the other.
    */
-  const [mode, setMode] = useState<PasswordMode>("sign-in");
+  const [mode, setMode] = useState<PasswordMode>(
+    invitation ? "sign-up" : "sign-in",
+  );
   const [accountName, setAccountName] = useState("");
-  const [passwordEmail, setPasswordEmail] = useState("");
+  const [passwordEmail, setPasswordEmail] = useState(invitation?.email ?? "");
   const [password, setPassword] = useState("");
+  /** An invitation is for one address: whatever was typed under 登录 is not what it registers. */
+  const invitedEmail = mode === "sign-up" ? invitation?.email : undefined;
+  const address = invitedEmail ?? passwordEmail;
   const [submitting, setSubmitting] = useState(false);
 
   /**
@@ -165,12 +289,14 @@ function SignScreen() {
     submission.preventDefault();
     setError(null);
     setOpening("sso");
+    keepInvitation(invitation);
 
     try {
       await signInWithEmailDomain(
         email,
         undefined,
         callbackFor(window.location.origin),
+        refusedTo(window.location.origin),
       );
     } catch (caughtError) {
       setError(
@@ -185,12 +311,14 @@ function SignScreen() {
   async function handleSignIn(provider: AuthProviderId) {
     setError(null);
     setOpening(provider);
+    keepInvitation(invitation);
 
     try {
       await signInWith(
         provider,
         undefined,
         callbackFor(window.location.origin),
+        refusedTo(window.location.origin),
       );
     } catch (caughtError) {
       setError(
@@ -224,12 +352,15 @@ function SignScreen() {
       if (mode === "sign-up") {
         await signUpWithEmail({
           name: accountName.trim(),
-          email: passwordEmail.trim(),
+          email: address.trim(),
           password,
+          ...(invitation ? { invitation: invitation.code } : {}),
+          ...(legalVersion ? { legalVersion } : {}),
         });
       } else {
-        await signInWithEmail(passwordEmail.trim(), password);
+        await signInWithEmail(address.trim(), password);
       }
+      keepInvitation(null);
       queryClient.removeQueries({ queryKey: authKeys.all });
       await (back ? navigate({ href: back }) : navigate({ to: "/" }));
     } catch (caughtError) {
@@ -247,8 +378,10 @@ function SignScreen() {
   /** The card is submit-worthy once the fields its own mode asks for are filled in. */
   const passwordReady =
     password.length >= MIN_PASSWORD_LENGTH &&
-    passwordEmail.trim().length > 0 &&
-    (mode === "sign-in" || accountName.trim().length > 0);
+    address.trim().length > 0 &&
+    (mode === "sign-in" ||
+      (accountName.trim().length > 0 &&
+        (legalVersion === undefined || tick.agreed)));
 
   const [mascotMood, setMascotMood] = useState<PeekingMascotMood>("idle");
 
@@ -259,30 +392,37 @@ function SignScreen() {
        * a sunken track, the chosen half raised. `aria-pressed` says which half is on, since the two
        * are buttons rather than tabs over separate panels.
        */}
-      <div className="flex gap-[3px] rounded-[11px] border border-border bg-background/60 p-[3px]">
-        {(["sign-in", "sign-up"] as const).map((each) => (
-          <Button
-            aria-pressed={mode === each}
-            className={
-              mode === each
-                ? "h-[30px] flex-1 rounded-[8px] bg-accent font-medium tracking-tight shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] hover:bg-accent"
-                : "h-[30px] flex-1 rounded-[8px] text-muted-foreground tracking-tight"
-            }
-            // Toggling is how a person gets out of a refusal they caused on the other half, so the
-            // message goes with the mode rather than lingering over a different form.
-            key={each}
-            onClick={() => {
-              setMode(each);
-              setError(null);
-            }}
-            size="sm"
-            type="button"
-            variant="ghost"
-          >
-            {each === "sign-in" ? "登录" : "注册"}
-          </Button>
-        ))}
-      </div>
+      {maySignUp ? (
+        <div className="flex gap-[3px] rounded-[11px] border border-border bg-background/60 p-[3px]">
+          {(["sign-in", "sign-up"] as const).map((each) => (
+            <Button
+              aria-pressed={mode === each}
+              className={
+                mode === each
+                  ? "h-[30px] flex-1 rounded-[8px] bg-accent font-medium tracking-tight shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] hover:bg-accent"
+                  : "h-[30px] flex-1 rounded-[8px] text-muted-foreground tracking-tight"
+              }
+              // Toggling is how a person gets out of a refusal they caused on the other half, so the
+              // message goes with the mode rather than lingering over a different form.
+              key={each}
+              onClick={() => {
+                setMode(each);
+                setError(null);
+              }}
+              size="sm"
+              type="button"
+              variant="ghost"
+            >
+              {each === "sign-in" ? "登录" : "注册"}
+            </Button>
+          ))}
+        </div>
+      ) : null}
+      {mode === "sign-up" && invitation ? (
+        <p className="px-1 text-[13px] text-muted-foreground">
+          你收到了邀请。填上名字、设一个密码，就能用这个邮箱注册。
+        </p>
+      ) : null}
       {mode === "sign-up" ? (
         <Input
           aria-label="你的名字"
@@ -304,9 +444,11 @@ function SignScreen() {
         onChange={(event) => setPasswordEmail(event.target.value)}
         onFocus={() => setMascotMood("typing")}
         placeholder="you@example.com"
+        // The invitation is for this address and no other, so there is nothing to change it to.
+        readOnly={invitedEmail !== undefined}
         required
         type="email"
-        value={passwordEmail}
+        value={address}
       />
       <Input
         // `new-password` rather than `current-password` on the registration half, which is what tells
@@ -329,6 +471,9 @@ function SignScreen() {
           密码至少 {MIN_PASSWORD_LENGTH} 位。
         </p>
       ) : null}
+      {mode === "sign-up" && legalVersion ? (
+        <LegalConsentCheckbox tick={tick} />
+      ) : null}
       {/*
        * Primary crimson CTA when password form is the sole sign-in option; alongside OAuth
        * providers it stays outlined for parity with Google's sign-in guidelines.
@@ -346,6 +491,11 @@ function SignScreen() {
       >
         {submitting ? "请稍候…" : mode === "sign-up" ? "创建我的账户" : "登录"}
       </Button>
+      {maySignUp ? null : (
+        <p className="px-1 text-center text-[12px] text-muted-foreground">
+          还没有账号？请向管理员要一个邀请链接。
+        </p>
+      )}
     </div>
   );
 
@@ -624,7 +774,8 @@ function SignScreen() {
                 你的组织要求使用单点登录。
               </p>
             ) : null}
-            {options?.xiongbaoAccount ? (
+            {/* 邮箱邀请要用链接里的邮箱注册；在这里点熊宝账号只会被告知没受到邀请。 */}
+            {options?.xiongbaoAccount && !invitation ? (
               <Button
                 className="h-11 w-full rounded-[10px] border border-[#ff9b96]/25 bg-[#e5322d] font-semibold text-white tracking-tight shadow-[0_8px_24px_-6px_rgba(229,50,45,0.45)] hover:bg-[#cf2621]"
                 render={<a href={accountHref}>用熊宝账号登录</a>}
@@ -632,7 +783,16 @@ function SignScreen() {
                 size="lg"
               />
             ) : null}
-            {options?.xiongbaoAccount && !accountOnly ? (
+            {options?.xiongbaoAccount &&
+            !invitation &&
+            options.emailPassword &&
+            !options.ssoRequired &&
+            !accountOnly ? (
+              <p className="mt-2 text-center text-muted-foreground text-xs">
+                以前用邮箱注册过？先用邮箱登录，再到「设置」里绑定。
+              </p>
+            ) : null}
+            {options?.xiongbaoAccount && !invitation && !accountOnly ? (
               <div className="mt-3">{orDivider}</div>
             ) : null}
             {accountOnly ? null : providers.length > 0 &&
@@ -709,7 +869,14 @@ function SignScreen() {
                 {error}
               </p>
             ) : null}
+            {problem === "uninvited" ? (
+              <UninvitedHelp
+                canBind={!accountOnly && !options?.ssoRequired}
+                id={accountId}
+              />
+            ) : null}
           </motion.div>
+          <LegalFooter />
         </motion.div>
       </div>
     </div>

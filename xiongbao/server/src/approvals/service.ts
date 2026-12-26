@@ -15,8 +15,10 @@ import {
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { desktopActionWordsOf } from "../../../shared/desktop-control";
 import { PERSON_INITIATOR } from "../audit";
+import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import { entryCardRefOf } from "../tasks/turn-cards";
 import { currentTenant } from "../tenant/context";
+import { type ActionBecame, actionBecame } from "./action-became";
 import {
   DESKTOP_SESSION_TOOL,
   desktopActionFloor,
@@ -38,6 +40,7 @@ import {
   toolDisabled,
 } from "./policy";
 import type { ApprovalQuestions } from "./questions";
+import { REOPENED_REASON, wasReopened } from "./reopen";
 import {
   APPROVAL_DECISIONS,
   type ApprovalAction,
@@ -284,8 +287,13 @@ export type ApprovalResumeDependencies = {
    * Whether the deployment still lets this Bot run for this person (Use Bots, the model allowlist).
    * Asked before anything else, so a refused action is never carried out, and final: the Bot cannot
    * answer the result either, so the request ends with the refusal saved and no continuation.
+   * Asked again once the action has run, so it is told what became of the action: whoever reads the
+   * refusal must not be sent to do a second time what was done.
    */
-  refusal?(action: ApprovalAction): Promise<string | null>;
+  refusal?(
+    action: ApprovalAction,
+    became: ActionBecame,
+  ): Promise<string | null>;
   /** Resolve the target again and recheck current policy/grants; never trust approval as authority. */
   validate(action: ApprovalAction): Promise<ApprovalAction>;
   execute(action: ApprovalAction): Promise<unknown>;
@@ -404,7 +412,10 @@ export function createApprovalService(
   ) {
     // A Bot the deployment no longer lets run is not continued, even with an answer saved earlier.
     const refused = dependencies.refusal
-      ? await dependencies.refusal(request.action)
+      ? await dependencies.refusal(
+          request.action,
+          actionBecame({ ...request, result }),
+        )
       : null;
     const continuation = request.action.continuation;
     if (!refused && continuation)
@@ -919,6 +930,9 @@ export function createApprovalService(
         throw new ApprovalRefusedError(
           "这个账号的访问权限已被收回，不能处理审批。",
         );
+      // The same for somebody who has not agreed to the terms: allowing carries the paid work on.
+      if (await consentDue(ownerUserId))
+        throw new ApprovalRefusedError(CONSENT_DUE_MESSAGE);
       /*
        * AN EXTERNAL EMPLOYEE'S PERMISSION IS ITS HIRER'S TO GIVE (spec §1, §6): in a group, the
        * member who asked it to work and the group's owner see the card and cannot answer it. Its
@@ -976,12 +990,15 @@ export function createApprovalService(
       ownerUserId: string,
       id: string,
       response: string,
-      options?: { inConversation?: boolean },
+      options?: { inConversation?: boolean; via?: ApprovalVia },
     ) {
       if (!questions)
         throw new ApprovalRefusedError(
           "Questions are unavailable in this deployment.",
         );
+      // Left open, so the answer can be given once they have agreed.
+      if (await consentDue(ownerUserId))
+        throw new ApprovalRefusedError(CONSENT_DUE_MESSAGE);
       return questions.respond(ownerUserId, id, response, options);
     },
     async dismissQuestion(ownerUserId: string, id: string) {
@@ -1400,19 +1417,24 @@ export function createApprovalService(
       let result = request.result;
       const refused =
         (!result || databaseSettled) && dependencies.refusal
-          ? await dependencies.refusal(request.action)
+          ? await dependencies.refusal(request.action, actionBecame(request))
           : null;
       if (refused && databaseSettled) {
         /*
          * Final: the Bot cannot answer, so nothing is continued. An answer already saved is kept;
          * otherwise only the process that saves the refusal ends the request. A run that was
-         * started is not described as not done.
+         * started is not described as not done, nor is what the person did themselves.
          */
         const answer =
           request.status === "consumed" ? APPROVAL_OUTCOME_UNKNOWN : refused;
         if (
           !result &&
-          !(await saveFresh({ content: answer, error: answer }, "final"))
+          !(await saveFresh(
+            request.decision === "handled"
+              ? { content: HANDLED_BY_PERSON }
+              : { content: answer, error: answer },
+            "final",
+          ))
         )
           return;
         await store.finish(ownerUserId, id);
@@ -1539,7 +1561,12 @@ export function createApprovalService(
       if (databaseSettled) {
         if (!result) throw new ApprovalRecoveryBlockedError();
         // Saved before it is published: a retry after a crash here re-sends this answer, never the action.
-        await publishDatabase(request, ownerUserId, result, dependencies);
+        await publishDatabase(
+          executionClaimed ? { ...request, status: "consumed" } : request,
+          ownerUserId,
+          result,
+          dependencies,
+        );
         return;
       }
       const published = fresh
@@ -1570,7 +1597,10 @@ export function createApprovalService(
             request.status === "consumed"
               ? APPROVAL_OUTCOME_UNKNOWN
               : notCarriedOut(reason);
-          result = { content, error: content };
+          result =
+            request.decision === "handled"
+              ? { content: HANDLED_BY_PERSON }
+              : { content, error: content };
           if (!(await store.saveResult(ownerUserId, id, result))) return;
         }
         await publishDatabase(request, ownerUserId, result, dependencies);
@@ -1643,6 +1673,10 @@ function publicGrant(grant: ApprovalConversationGrant) {
 }
 function publicApproval(request: ApprovalRecord) {
   const { action, ...record } = request;
+  const reopened = wasReopened(request);
+  // 有的请求（私密内容的分享）没有策略：退回重批的也要写明原因。
+  const policy: Partial<ApprovalPolicyOutcome> | undefined =
+    action.policy ?? (reopened ? { behaviour: "ask", reason: "" } : undefined);
   return {
     ...record,
     result: request.result ? { error: request.result.error } : null,
@@ -1658,14 +1692,16 @@ function publicApproval(request: ApprovalRecord) {
       target: approvalPreview(action.target),
       // 卡片点名的账号：「send email（Gmail 账号 dana@work.example）」。
       ...(action.account ? { account: action.account } : {}),
-      ...(action.policy
+      ...(policy
         ? {
             policy: {
-              behaviour: action.policy.behaviour,
-              source: action.policy.source,
-              reason: action.policy.reason,
-              ...(action.policy.kind ? { kind: action.policy.kind } : {}),
-              ...(action.policy.closed ? { closed: true } : {}),
+              behaviour: policy.behaviour,
+              source: policy.source ?? "",
+              reason: reopened
+                ? `${REOPENED_REASON}${policy.reason}`
+                : policy.reason,
+              ...(policy.kind ? { kind: policy.kind } : {}),
+              ...(policy.closed ? { closed: true } : {}),
             },
           }
         : {}),

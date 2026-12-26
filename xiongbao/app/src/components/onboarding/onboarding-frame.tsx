@@ -189,9 +189,10 @@ export function OnboardingFrame({
        * at them: the fade above says there is more. On a desktop they sit at the bottom of the
        * pane, under the row that takes up the space between them and the sentence, and stay pinned
        * there when the step is taller than the window: at 1280×712 the welcome step with its 接入模型
-       * prompt pushed Continue below the fold (反重力审计 P1-5).
+       * prompt pushed Continue below the fold (反重力审计 P1-5). In a window too short for both (a
+       * phone on its side, a page zoomed in), pinned buttons would cover the step, so they come after it.
        */}
-      <footer className="sticky bottom-0 col-start-1 row-start-5 bg-background px-4 pt-3 pb-[max(env(safe-area-inset-bottom),20px)] before:pointer-events-none before:absolute before:inset-x-0 before:-top-8 before:h-8 before:bg-linear-to-t before:from-background before:to-transparent lg:col-start-1 lg:row-start-4 lg:px-10 lg:pt-4 lg:pb-8">
+      <footer className="sticky [@media(max-height:30rem)]:static [@media(max-height:30rem)]:before:hidden bottom-0 col-start-1 row-start-5 bg-background px-4 pt-3 pb-[max(env(safe-area-inset-bottom),20px)] before:pointer-events-none before:absolute before:inset-x-0 before:-top-8 before:h-8 before:bg-linear-to-t before:from-background before:to-transparent lg:col-start-1 lg:row-start-4 lg:px-10 lg:pt-4 lg:pb-8">
         <div className="mx-auto flex w-full max-w-md flex-col gap-3 lg:mx-0 lg:max-w-none">
           {notice}
           {footnote ? (

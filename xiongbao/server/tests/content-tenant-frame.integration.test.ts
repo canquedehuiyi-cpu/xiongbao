@@ -54,6 +54,8 @@ const personId = `content-frame-${randomUUID()}`;
 const BOT = "employee-1";
 const seat = personSeat(personId, BOT);
 const clock = { now: Date.now() };
+/** 这个人什么时候被断开过登录。 */
+let signedOutAt: number | undefined;
 
 const access = createContentAccess({
   canUseBot: async () => true,
@@ -64,6 +66,8 @@ const access = createContentAccess({
     singleUser: false,
     roles: createRoleRepository(database),
   }),
+  signedOutSince: async (_person, openedAt) =>
+    signedOutAt !== undefined && openedAt.getTime() <= signedOutAt,
 });
 
 const grant = (over: Partial<ContentGrant> = {}): ContentGrant => ({
@@ -128,6 +132,33 @@ afterAll(async () => {
 });
 
 describe("the content port with real sign-in", () => {
+  test("断开登录之前打开的网页不再给看，马上重新登录再打开的照常", async () => {
+    const page = async (cookie: string) =>
+      (await fetch(`${origin}/`, { headers: { cookie } })).status;
+    const target = { kind: "app", port: 4001, path: "" } as const;
+    const old = cookieOf(await open(grant({ target, born: clock.now })));
+    expect(await page(old)).toBe(200);
+    try {
+      signedOutAt = clock.now;
+      const link = issueOpenToken(grant({ target, born: clock.now }), KEY);
+      // 重新登录后再打开的，跟旧的问的是同一个程序，答案各是各的。
+      const fresh = cookieOf(
+        await open(grant({ target, born: clock.now + 1 })),
+      );
+      expect(await page(fresh)).toBe(200);
+      // 问过的答案记一分钟。
+      clock.now += 61_000;
+      expect(await page(old)).toBe(404);
+      expect(await page(fresh)).toBe(200);
+      const late = await fetch(`${origin}/__open/${link}`, {
+        redirect: "manual",
+      });
+      expect(await page(cookieOf(late))).toBe(404);
+    } finally {
+      signedOutAt = undefined;
+    }
+  });
+
   test("a folder opens: the link is taken, the cookie is set, and the page is served", async () => {
     const opened = await open(grant());
     expect(opened.status).toBe(302);

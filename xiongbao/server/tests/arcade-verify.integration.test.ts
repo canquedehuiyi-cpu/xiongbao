@@ -265,6 +265,14 @@ describe("connecting an Arcade app binds the consent to the person who pressed C
       `${APP_URL}/sign?flow_id=flow-dana-1`,
     );
     expect(state.confirms).toEqual([]);
+    // Turned away by the company's sign-in, which sent them here: the sign-in page has to know why.
+    const refused = await as(
+      null,
+      "/api/plugins/arcade/verify?flow_id=flow-dana-1&error=account_not_linked&error_description=x",
+    );
+    expect(refused.headers.get("location")).toBe(
+      `${APP_URL}/sign?flow_id=flow-dana-1&error=account_not_linked`,
+    );
   });
 
   test("somebody else's session cannot complete Dana's consent", async () => {

@@ -422,7 +422,11 @@ provider's discovery document listed in `TRUSTED_ORIGINS`, not only the issuer.
   the next time that person signs in. Only a verified address is promoted (an identity provider's,
   or one arriving through a registered SSO connection); an account that signed up with a password is
   never promoted by this list, because nobody verified who registered it. On a password-only
-  deployment, sign up first and then run `bun scripts/grant-admin.ts <email>` in the server.
+  deployment, run `bun scripts/grant-admin.ts <email>` in the server: it prints a one-day link that
+  registers the first administrator, or promotes the account when it exists already.
+- Nobody can register by themselves unless you set `SIGNUP_MODE=open`. Invite people under
+  `/settings/team/people`; accounts that exist already keep signing in. See
+  [Configuration](docs/configuration.md#authentication).
 - `MICROSOFT_OAUTH_TENANT_ID` defaults to `common`, which admits personal Microsoft accounts as well
   as work ones. On a multi-tenant app registration Entra may send no `email` claim at all, so
   XiongBao Work falls back to `upn` and then `preferred_username`. If none of the three arrives the
