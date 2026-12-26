@@ -14,6 +14,7 @@ import { groupBotThreads } from "../db/schema";
 import type { NoticeRunner } from "../devices/queued-results";
 import type { TurnRunner } from "../routines/run-turn";
 import { runAsTenant } from "../tenant/context";
+import { currentSignIn } from "../tenant/sign-in-frame";
 import { markModelFree } from "../threads/model-free";
 import { emitRunEvent } from "../threads/run-side-events";
 import {
@@ -50,12 +51,13 @@ export type CardTurns = {
    *
    * `taskId` names the followed card the message is about (a 退回's): the coworker's turn on it is a
    * round of THAT card, even when the coworker holds a newer open card on the same thread.
+   * `fromPage`: pressed on a web page (`GroupStore.submit`).
    */
   sendAsUser(
     tenantId: string,
     to: { threadId: string; agentId: string },
     text: string,
-    options?: { source?: string; taskId?: string },
+    options?: { source?: string; taskId?: string; fromPage?: boolean },
   ): Promise<{ runId: string | null; groupMessageId: string | null }>;
   /**
    * Stop the round `runId` running on the card's thread, through the runner's own stop -- the one the
@@ -121,7 +123,7 @@ export type GroupSend = (
   channelId: string,
   input: { id: string; text: string; agentId: string },
   /** The followed card the message is about: the group's turn on it hangs on that card. */
-  options?: { taskId?: string },
+  options?: { taskId?: string; fromPage?: boolean },
 ) => Promise<unknown>;
 
 export type CardTurnsDeps = {
@@ -240,6 +242,8 @@ export async function startThreadTurn(
   text: string,
   origin: ThreadTurnOrigin,
 ): Promise<string> {
+  // Read while its session is still there: a cut that comes before the turn starts takes the session along.
+  await currentSignIn(tenantId);
   // A turn already in flight on the thread would be superseded by this one: refused, not replaced.
   const busy = await runAsTenant(tenantId, async () => {
     await deps.runner.hydrate();
@@ -397,7 +401,7 @@ export function createCardTurns(deps: CardTurnsDeps): CardTurns {
     channelId: string,
     agentId: string,
     text: string,
-    taskId?: string,
+    options?: { taskId?: string; fromPage?: boolean },
   ): Promise<string> => {
     if (!deps.groupSend) throw new CardTurnRefused(GROUP_GONE);
     const name = await deps.botName?.(tenantId, agentId).catch(() => null);
@@ -409,7 +413,10 @@ export function createCardTurns(deps: CardTurnsDeps): CardTurns {
           tenantId,
           channelId,
           { id, text: name ? `@${name} ${text}` : text, agentId },
-          taskId ? { taskId } : undefined,
+          {
+            ...(options?.taskId ? { taskId: options.taskId } : {}),
+            ...(options?.fromPage ? { fromPage: true } : {}),
+          },
         ),
       );
     } catch (error) {
@@ -433,7 +440,7 @@ export function createCardTurns(deps: CardTurnsDeps): CardTurns {
             channelId,
             to.agentId,
             text,
-            options?.taskId,
+            options,
           ),
         };
 

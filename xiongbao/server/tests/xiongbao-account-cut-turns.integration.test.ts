@@ -40,11 +40,13 @@ import { createTurnRunner } from "../src/routines/run-turn";
 import { createRoutineRunner } from "../src/routines/runner";
 import { CARD_CUT_REASON, heldSinceCut } from "../src/tasks/account-cut";
 import { createCardAutonomy } from "../src/tasks/card-autonomy";
+import { createCardTurns } from "../src/tasks/card-turns";
 import { createBoardCards } from "../src/tasks/claim";
 import { createDelivery } from "../src/tasks/delivery";
 import { appendTaskEvent, listTaskEvents } from "../src/tasks/events";
 import { createNudgeRuns } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
+import { returnTaskWithReason } from "../src/tasks/return-task";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import {
   NOBODY,
@@ -848,6 +850,179 @@ async function disconnect(userId: string) {
   );
   await pauseAccountWork({ database, abortRun: async () => undefined }, userId);
 }
+
+/** 看板上一张卡，交给 `threadRef` 那段对话。 */
+const cardOf = (
+  who: Awaited<ReturnType<typeof person>>,
+  status: "running" | "awaiting_review",
+  threadRef: string = randomUUID(),
+) =>
+  runAsTenant(who.id, async () => {
+    const [card] = await database
+      .insert(tasks)
+      .values({
+        title: "整理报价",
+        source: "chat",
+        status,
+        tracked: true,
+        threadRef,
+        executorAgentId: who.agentId,
+        acceptedAt: new Date(),
+        runRef: randomUUID(),
+      })
+      .returning({ id: tasks.id });
+    if (!card) throw new Error("没有看板卡");
+    return card.id;
+  });
+
+/** 本人在网页上点「再催」，正准备员工时熊宝账号断开：登录会话跟着没了，这时去查已经认不出他。`starts`：这一轮在叫停之前还是之后开工。 */
+async function nudgedAtCut(via: SignedInWith, starts: "之前" | "之后") {
+  const who = await person();
+  let signedIn = true;
+  const { runner, agent, turn } = turnsOf(who, async () => {
+    await disconnect(who.id);
+    signedIn = via === "own";
+    if (starts === "之后") await runner.stopTenant(who.id, { keepOwn: true });
+  });
+  const taskId = await cardOf(who, "running");
+  const rounds = createNudgeRuns({
+    database,
+    runTurn: turn,
+    runner: runner as never,
+  } as unknown as Parameters<typeof createNudgeRuns>[0]);
+  const nudged = await withSignInFrame(
+    async () => (signedIn ? { userId: who.id, via } : NOBODY),
+    () =>
+      rounds.nudgeNow(who.id, taskId, {
+        actor: `user:${who.id}`,
+        now: new Date(),
+        timeZone: "UTC",
+      }),
+  );
+  if (starts === "之前") await runner.stopTenant(who.id, { keepOwn: true });
+  agent.finish();
+  return { nudged: nudged.ok, ran: agent.ran };
+}
+
+test.each(["之前", "之后"] as const)(
+  "点了「再催」，准备员工时熊宝断开，这一轮在叫停%s才开工：不做；用原来的登录点的照做",
+  async (starts) => {
+    expect(await nudgedAtCut("xiongbao", starts)).toEqual({
+      nudged: false,
+      ran: false,
+    });
+    expect(await nudgedAtCut("own", starts)).toEqual({
+      nudged: true,
+      ran: true,
+    });
+  },
+);
+
+test.each([
+  ["网页上用熊宝账号按的", "xiongbao", true, "不换"],
+  ["网页上用原来的登录按的", "own", true, "换"],
+  ["聊天软件里说的", undefined, false, "换"],
+] as const)(
+  "换人接手，正查新员工的对话时熊宝断开，%s：%s",
+  async (_name, via, fromPage, expected) => {
+    const who = await person();
+    const next = `bot-${randomUUID()}`;
+    await runAsTenant(who.id, () =>
+      database.insert(agents).values({
+        id: next,
+        name: "接手的",
+        type: "built_in",
+        configuration: {},
+      }),
+    );
+    const taskId = await cardOf(who, "running");
+    let signedIn = via !== undefined;
+    const { runner, agent, turn } = turnsOf(who, async () => undefined);
+    const rounds = createNudgeRuns({
+      database,
+      runTurn: turn,
+      runner: runner as never,
+      coworkerThread: async () => {
+        await disconnect(who.id);
+        signedIn = via === "own";
+        return randomUUID();
+      },
+    } as unknown as Parameters<typeof createNudgeRuns>[0]);
+    const moved = await withSignInFrame(
+      async () => (signedIn && via ? { userId: who.id, via } : NOBODY),
+      () =>
+        rounds.reassignTask(who.id, taskId, next, `user:${who.id}`, {
+          fromPage,
+        }),
+    );
+    agent.finish();
+    const [card] = await runAsTenant(who.id, () =>
+      database
+        .select({
+          agentId: tasks.executorAgentId,
+          handover: tasks.handoverPendingAt,
+        })
+        .from(tasks)
+        .where(eq(tasks.id, taskId)),
+    );
+    if (expected === "换") {
+      expect(moved.ok).toBeTrue();
+      expect(card?.agentId).toBe(next);
+    } else {
+      expect(moved).toEqual({ ok: false, why: "account_cut" });
+      expect(card).toEqual({ agentId: who.agentId, handover: null });
+    }
+  },
+);
+
+test.each(["xiongbao", "own"] as const)(
+  "按「退回」，正认领那张卡时熊宝断开（%s）：用熊宝账号按的不再做一轮，卡还是待查收",
+  async (via) => {
+    const who = await person();
+    const taskId = await cardOf(who, "awaiting_review");
+    let signedIn = true;
+    const { runner, agent, turn } = turnsOf(who, async () => undefined);
+    const delivery = createDelivery(database);
+    const returned = await withSignInFrame(
+      async () => (signedIn ? { userId: who.id, via } : NOBODY),
+      () =>
+        returnTaskWithReason(
+          {
+            delivery: {
+              ...delivery,
+              claimReturn: async (...args) => {
+                const claim = await delivery.claimReturn(...args);
+                await disconnect(who.id);
+                signedIn = via === "own";
+                await runner.stopTenant(who.id, { keepOwn: true });
+                return claim;
+              },
+            },
+            turns: createCardTurns({
+              database,
+              runTurn: turn,
+              runner: runner as never,
+            }),
+          },
+          who.id,
+          taskId,
+          { actor: `user:${who.id}`, reason: "数字不对", fromPage: true },
+        ),
+    );
+    agent.finish();
+    const [card] = await runAsTenant(who.id, () =>
+      database
+        .select({ status: tasks.status })
+        .from(tasks)
+        .where(eq(tasks.id, taskId)),
+    );
+    expect({ ok: returned.ok, ran: agent.ran, status: card?.status }).toEqual(
+      via === "own"
+        ? { ok: true, ran: true, status: "running" }
+        : { ok: false, ran: false, status: "awaiting_review" },
+    );
+  },
+);
 
 test("原来的登录安排的活，有一次没查到断没断开：还是原来的登录安排的，断开以后照做", async () => {
   const who = await person();
