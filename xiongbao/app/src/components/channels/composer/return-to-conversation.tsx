@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -8,6 +9,7 @@ import {
   ItemDescription,
   ItemTitle,
 } from "@/components/ui/item";
+import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { peekReturnPoint, takeReturnPoint } from "./draft";
 
 /**
@@ -17,7 +19,12 @@ import { peekReturnPoint, takeReturnPoint } from "./draft";
  * 只在挂载时读一次返回点：这一页停留期间它不会变，去授权页再回来是整页重新加载，会重新读。
  */
 export function ReturnToConversation() {
-  const [point] = useState(peekReturnPoint);
+  const accountId = useQuery({
+    ...currentUserQueryOptions(),
+    enabled: false,
+  }).data?.id;
+  const scope = accountId ? { accountId } : undefined;
+  const [point] = useState(() => peekReturnPoint(scope));
   if (!point) return null;
   return (
     <Item data-slot="return-to-conversation" size="sm" variant="outline">
@@ -32,7 +39,7 @@ export function ReturnToConversation() {
         <Button
           render={
             <Link
-              onClick={() => takeReturnPoint()}
+              onClick={() => takeReturnPoint(scope)}
               params={{ channelId: point.channelId }}
               to="/channel/$channelId"
             />

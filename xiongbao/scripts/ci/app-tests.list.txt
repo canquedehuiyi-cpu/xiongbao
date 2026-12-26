@@ -681,6 +681,7 @@ tests/wakers-screen.test.tsx
 tests/web-visible-names.test.ts
 tests/wechat-binding.test.tsx
 tests/what-if.test.tsx
+tests/work-queue-restore.test.tsx
 tests/workbench-chat-style.test.tsx
 tests/workbench-command-palette.test.tsx
 tests/workbench-contacts.test.tsx

@@ -313,6 +313,10 @@ type ChatTranscriptProps = {
   queued?: readonly QueuedMessage[];
   /** Take one back before it runs. Without it a queued line is shown but cannot be undone. */
   onRemoveQueued?: (id: string) => void;
+  /** Manually retry an unsent or unknown-outcome message. */
+  onRetryQueued?: (id: string) => void;
+  /** Disable retry buttons while a turn or another retry is already in flight. */
+  retryDisabled?: boolean;
   /** History has been asked for and has not arrived. Drawn only when there is nothing else to draw. */
   restoring?: boolean;
   /**
@@ -689,20 +693,24 @@ function describeParked(
 function Queued({
   attachments,
   text,
+  status,
+  reason,
   onRemove,
+  onRetry,
+  retryDisabled = false,
 }: {
   attachments: readonly Attachment[];
   text: string;
+  status?: QueuedMessage["status"];
+  reason?: string;
   onRemove?: (() => void) | undefined;
+  onRetry?: (() => void) | undefined;
+  retryDisabled?: boolean;
 }) {
-  /*
-   * THE FILES COME WITH IT, and until they did they were on NO SURFACE IN THE APP AT ALL. Parking
-   * consumes the draft, so the composer's strip empties in the same beat this line appears; drawing
-   * only `text` meant somebody who attached a screenshot mid-turn watched it vanish from the
-   * composer and never show up anywhere else. Same tiles as a sent turn, in the same order —
-   * pictures above the words — because this IS their message, just not yet run.
-   */
   const files = parkedTiles(attachments);
+  const label = describeParked(text, files);
+  const isUnknown = status === "unknown";
+  const isUnsent = status === "unsent";
 
   return (
     <MessageRow align="end">
@@ -710,11 +718,6 @@ function Queued({
         {files.length > 0 ? (
           <AttachmentTiles attachments={files} className="opacity-60" />
         ) : null}
-        {/*
-         * NO WORDS, NO BUBBLE. A screenshot pasted mid-turn with nothing typed is the ordinary way
-         * this gets used, and it drew an empty muted bubble above the footer — which reads as a
-         * message sent by mistake rather than as a file waiting its turn.
-         */}
         {text ? (
           // `data-mine` as on a sent bubble, so the skins draw it the same before and after it runs.
           <Bubble
@@ -730,24 +733,31 @@ function Queued({
           </Bubble>
         ) : null}
         <MessageFooter>
-          {/*
-           * `status` rather than `alert`, matching the thinking line: a person who has just chosen
-           * to queue something is not being interrupted by the news that it is queued.
-           */}
-          <span role="status">排队中</span>
+          {isUnknown ? (
+            <span className="text-destructive" role="alert">
+              发送结果未知，未自动重发{reason ? `：${reason}` : ""}
+            </span>
+          ) : isUnsent ? (
+            <span className="text-destructive" role="alert">
+              未发送{reason ? `：${reason}` : ""}
+            </span>
+          ) : (
+            <span role="status">排队中</span>
+          )}
+          {(isUnknown || isUnsent) && onRetry ? (
+            <button
+              aria-label={`${isUnknown ? "确认重发" : "重试发送"}：${label}`}
+              className="ml-2 underline underline-offset-2 hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+              disabled={retryDisabled}
+              onClick={onRetry}
+              type="button"
+            >
+              {isUnknown ? "确认重发" : "重试"}
+            </button>
+          ) : null}
           {onRemove ? (
             <button
-              /*
-               * The sentence it deletes, in the name. Three parked corrections put three buttons
-               * called "Remove" in a row, and somebody reading by name alone is told what they can
-               * do and nothing about which one it would happen to. The visible word stays short
-               * because the bubble it sits under is the answer for everybody who can see it.
-               *
-               * With no sentence to name it by, the FILES are what it deletes — see
-               * `describeParked`. An attachment-only message named the label after an empty string
-               * and read as "Remove queued message:", which is the same nothing three times over.
-               */
-              aria-label={`移除排队消息：${describeParked(text, files)}`}
+              aria-label={`移除排队消息：${label}`}
               className="ml-2 underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
               onClick={onRemove}
               type="button"
@@ -2421,6 +2431,8 @@ export function ChatTranscript({
   introBar,
   messages,
   onRemoveQueued,
+  onRetryQueued,
+  retryDisabled = false,
   queued = EMPTY_QUEUE,
   restoring = false,
   stopped,
@@ -2823,6 +2835,12 @@ export function ChatTranscript({
               onRemove={
                 onRemoveQueued ? () => onRemoveQueued(message.id) : undefined
               }
+              onRetry={
+                onRetryQueued ? () => onRetryQueued(message.id) : undefined
+              }
+              reason={message.reason}
+              retryDisabled={retryDisabled}
+              status={message.status}
               text={message.text}
             />
           ))}
@@ -3053,6 +3071,14 @@ export function ChatTranscript({
                               ? () => onRemoveQueued(message.id)
                               : undefined
                           }
+                          onRetry={
+                            onRetryQueued
+                              ? () => onRetryQueued(message.id)
+                              : undefined
+                          }
+                          reason={message.reason}
+                          retryDisabled={retryDisabled}
+                          status={message.status}
                           text={message.text}
                         />
                       ))}
