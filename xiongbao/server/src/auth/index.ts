@@ -50,6 +50,7 @@ import {
   accountSignInPlugin,
 } from "../xiongbao-account/session";
 import { markSession } from "../xiongbao-account/sign-in";
+import { createDirectoryClaims } from "./directory-claims";
 import {
   createDirectorySignIn,
   type DirectoryArrival,
@@ -326,7 +327,14 @@ export function createAuth(
       microsoft: authConfig.microsoft?.tenantId,
     },
   };
-  const scimPluginOptions = scimOptions(scimDeps);
+  const directoryClaims = createDirectoryClaims(
+    database,
+    scimStatus(process.env).connectionId,
+  );
+  const scimPluginOptions = scimOptions({
+    ...scimDeps,
+    claims: directoryClaims,
+  });
   const adapterDatabase = scimPluginOptions
     ? withDirectoryChanges(database)
     : database;
@@ -452,6 +460,7 @@ export function createAuth(
           ...(authConfig.okta ? ["okta"] : []),
           ...addressVouchingProviders,
         ],
+        claims: directoryClaims,
         onRefused: recordDirectoryRefusal,
       })
     : undefined;
@@ -709,10 +718,14 @@ export function createAuth(
             email: typeof user.email === "string" ? user.email : undefined,
           };
           const known = source.action === "sign-in";
-          const refusal = await (known ? directory.stopped : directory.refusal)(
-            arrival,
-            (await storage()).adapter,
-          );
+          const { adapter } = await storage();
+          const refusal = known
+            ? await directory.stopped(
+                arrival,
+                adapter,
+                typeof user.id === "string" ? user.id : undefined,
+              )
+            : await directory.refusal(arrival, adapter);
           if (refusal) {
             // The company's own were recorded when the account was looked for, before this.
             if (known || (providerId !== "okta" && providerId !== "microsoft"))
@@ -900,7 +913,8 @@ export function createAuth(
            * a password by whoever typed the address first; linking would hand the real person's
            * provider sign-in the squatter's account and leave the squatter's password working. A
            * row whose address nobody verified and which holds a password is therefore not joined:
-           * the person signs in with the password they set, or an administrator removes the row.
+           * the person signs in with the password they set, or an administrator removes the row, or
+           * confirms whose it is when the company's directory asks (`directory-claims.ts`).
            */
           before: async (account) => {
             if (account.providerId === "credential") return;
@@ -924,6 +938,8 @@ export function createAuth(
               )
               .limit(1);
             if (!password) return;
+            // Unless an administrator has made sure of who that is, and this is the sign-in they meant.
+            if (await directory?.confirmed(account)) return;
             await record(auditStore, {
               eventType: "session.refused",
               targetType: "person",

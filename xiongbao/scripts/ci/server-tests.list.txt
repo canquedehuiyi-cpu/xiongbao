@@ -433,6 +433,7 @@ tests/dictation-provider.test.ts
 tests/dictation-routes.test.ts
 tests/dingtalk-wecom-channel.test.ts
 tests/directory-cache.test.ts
+tests/directory-claims.integration.test.ts
 tests/directory-first-sign-in.integration.test.ts
 tests/directory-takeover.integration.test.ts
 tests/dockerfile-coding-tools.test.ts

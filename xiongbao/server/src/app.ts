@@ -61,6 +61,8 @@ import {
 import { type AuditVocabulary, createAuditAskRoutes } from "./audit-ask";
 import { createAdminScope } from "./auth/admin-scope";
 import { createDevRequireUser } from "./auth/dev-actor";
+import { createDirectoryClaimRoutes } from "./auth/directory-claim-routes";
+import type { DirectoryClaims } from "./auth/directory-claims";
 import {
   type AppVariables,
   type AuthService,
@@ -539,6 +541,11 @@ export function createApp(
         webhooks: Parameters<typeof createWeComWebhookRoutes>[0];
       };
     };
+    /**
+     * The people the company's directory sends whom nothing here recognises
+     * (auth/directory-claims.ts). Absent where there is no directory.
+     */
+    directoryClaims?: DirectoryClaims;
     memory?: { store: MemoryStore; ingestion: MemoryIngestion };
     proactive?: { store: ProactiveStore; engine: ProactiveEngine };
     /**
@@ -1498,6 +1505,14 @@ export function createApp(
         ...(auditStore ? { auditStore } : {}),
       }),
     );
+  app.route(
+    "/api/admin/people/directory-claims",
+    createDirectoryClaimRoutes({
+      requireAdminUser,
+      denied: (context) => requireAdmin(context) ?? staleAdminRefusal(context),
+      claims: coworker?.directoryClaims,
+    }),
+  );
   app.route(
     "/api/admin/people/invitations",
     createInvitationRoutes({

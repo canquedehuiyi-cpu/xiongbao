@@ -87,11 +87,29 @@ export async function whileWritesFail(
     await owner.unsafe(`
       CREATE FUNCTION refuse_write() RETURNS trigger LANGUAGE plpgsql
         AS $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$;
-      CREATE TRIGGER refuse_write BEFORE UPDATE ON ${table}
+      CREATE TRIGGER refuse_write BEFORE INSERT OR UPDATE ON ${table}
         FOR EACH ROW EXECUTE FUNCTION refuse_write();`);
     await work();
   } finally {
     await owner.unsafe("DROP FUNCTION IF EXISTS refuse_write() CASCADE");
+    await owner.end({ timeout: 5 });
+  }
+}
+
+/** Nobody can read or write this table until `work` lets go of it: whatever asks waits. */
+export async function whileHeld(
+  table: string,
+  work: () => Promise<void>,
+): Promise<void> {
+  const url = new URL(process.env.TEST_DATABASE_ADMIN_URL ?? "");
+  url.pathname = `/${disposable?.databaseName}`;
+  const owner = postgres(url.href, { max: 1 });
+  try {
+    await owner.begin(async (transaction) => {
+      await transaction.unsafe(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`);
+      await work();
+    });
+  } finally {
     await owner.end({ timeout: 5 });
   }
 }
@@ -133,7 +151,14 @@ type DirectoryPerson = {
   externalId?: string;
   userName?: string;
   active?: boolean;
+  displayName?: string;
+  title?: string;
+  department?: string;
+  employeeNumber?: string;
 };
+
+const ENTERPRISE = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+const PASSWORD = "a-passphrase-long-enough";
 
 /** A deployment with these settings, on the one database: `createAuth` as `index.ts` calls it. */
 export function deployment(
@@ -281,6 +306,21 @@ export function deployment(
 
   return {
     auth,
+    /** Somebody registers with an address nobody checks and a password. Their user id. */
+    async signsUp(email: string) {
+      const response = await post("/sign-up/email", {
+        name: "Regular",
+        email,
+        password: PASSWORD,
+      });
+      expect(response.status, await response.clone().text()).toBe(200);
+      return ((await response.json()) as { user: { id: string } }).user.id;
+    },
+    async withPassword(email: string) {
+      return outcome(
+        await post("/sign-in/email", { email, password: PASSWORD }),
+      );
+    },
     /** An administrator adds a company's OIDC sign-in, in the running product. */
     async registers(idp: CompanyIdp, providerId: string) {
       const admin = await post("/sign-up/email", {
@@ -386,9 +426,17 @@ export function deployment(
     },
     /** The directory sends somebody new, and is answered: their ids, or why not. */
     async directoryTries(person: DirectoryPerson) {
+      const { displayName, title, department, employeeNumber } = person;
+      const enterprise = department || employeeNumber;
       const response = await scim("POST", "/Users", {
-        schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        schemas: [
+          "urn:ietf:params:scim:schemas:core:2.0:User",
+          ...(enterprise ? [ENTERPRISE] : []),
+        ],
         userName: person.userName ?? person.email,
+        ...(displayName ? { displayName } : {}),
+        ...(title ? { title } : {}),
+        ...(enterprise ? { [ENTERPRISE]: { department, employeeNumber } } : {}),
         ...(person.externalId ? { externalId: person.externalId } : {}),
         emails: [{ value: person.email, primary: true, type: "work" }],
         active: person.active ?? true,
@@ -430,19 +478,33 @@ export function deployment(
       });
       expect(response.status).toBeLessThan(300);
     },
-    /** The directory sends somebody again, whole, as Okta does for every change. */
-    async directorySends(
+    /** The directory sends an entry it has again, whole, as Okta does for every change. */
+    async directoryResends(
       scimId: string,
-      person: { email: string; externalId: string; active: boolean },
+      person: {
+        email: string;
+        externalId?: string;
+        displayName?: string;
+        active: boolean;
+      },
     ) {
       const response = await scim("PUT", `/Users/${scimId}`, {
         schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
         userName: person.email,
-        externalId: person.externalId,
+        ...(person.externalId ? { externalId: person.externalId } : {}),
+        ...(person.displayName ? { displayName: person.displayName } : {}),
         emails: [{ value: person.email, primary: true, type: "work" }],
         active: person.active,
       });
-      expect(response.status, await response.text()).toBe(200);
+      return { status: response.status, answer: await response.text() };
+    },
+    /** The same, where nothing stands in its way. */
+    async directorySends(
+      scimId: string,
+      person: { email: string; externalId: string; active: boolean },
+    ) {
+      const { status, answer } = await this.directoryResends(scimId, person);
+      expect(status, answer).toBe(200);
     },
     async directoryDeletes(scimId: string) {
       expect((await scim("DELETE", `/Users/${scimId}`)).status).toBe(204);

@@ -816,6 +816,44 @@ them. It is what happens to somebody who has only a password, or signs in with G
 back under a new id. Sharing an address is not proof. Somebody who signs in once through the company
 sign-in, and has it added to their account, is taken over the next time the directory asks.
 
+**Confirming somebody by hand.** Those people are listed on the People page, under "目录认不出的人", for
+administrators only. An administrator opens them one at a time, compares what the directory sent with the
+account that has the address, and says whether it is the same person, how they checked (in person, against
+the HR record, or through a contact they already had) and what they found. There is no way to confirm
+several at once, and an address or a name in common is not among the ways to check.
+
+- **The same person** takes nothing over by itself. The directory takes the account over the next time it
+  sends that person, under that id and no other. Entra tries again by itself; in Okta somebody has to retry
+  the person. The answer stops counting after 7 days, when what the directory says about the person
+  changes (address, name, title, department, employee number), when another account has the address, or
+  when whoever gave it is no longer an administrator here. The person is then listed to be answered again.
+- **Not the same person** keeps the directory off that account, and refuses that person's company sign-in
+  to it. If theirs was joined to it already, it is taken off, and everybody signed in to the account is
+  signed out: its owner signs in again. All of that goes on holding for that account when the directory
+  moves the person to another address. Give them another address in the directory; they get an account of
+  their own.
+
+An answer can be taken back until the directory has acted on it, and has to be before another one is
+given. Somebody nobody has answered for drops off the list when the directory has not sent them for 30
+days, and is back when it does. Somebody the directory sends without a usable `externalId` cannot be listed:
+the audit trail says so, and the mapping has to be corrected first.
+
+The same goes for an entry the directory already has. Okta looks for one with the same user name before it
+adds somebody, and never deletes one, so somebody new can be given the entry, and with it the account, of
+whoever had the address before. When the directory stopped a person under one id and says that somebody
+with another is active in their place, that is answered with 409 and listed for an administrator, unless
+the account's own company sign-in shows the new id. For somebody else, change the user name as well as the
+address there. An entry that was not stopped can be given another id, which is what correcting the
+`externalId` mapping does.
+
+Confirming who somebody is lifts no ban. Somebody an administrator removed stays out until an administrator
+lets them in again. Somebody the directory itself had stopped comes back only when the directory takes the
+account over and says they are active. When the directory
+sends somebody as a new entry and still has the account under an older one, they cannot be confirmed until
+the older entry is deleted there. Each answer is on the audit trail with the
+administrator's name, how they checked and their note, as `person.directory_confirmed`,
+`person.directory_declined` or `person.directory_reopened`, and `person.provisioned` names who confirmed it.
+
 A sign-in that uses an address the directory manages without proving to be that person is refused with
 `directory_person_not_matched`, and one for somebody deactivated or deleted there with
 `directory_person_inactive`. With Okta or Microsoft set in the environment the first can also read

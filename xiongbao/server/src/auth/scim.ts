@@ -7,13 +7,15 @@
  * - Creating a user there creates the XiongBao user, with the `user` role (or `admin` for an address
  *   in INITIAL_ADMIN_EMAILS). They still sign in through the company's SSO, which is matched to them
  *   in `directory-sign-in.ts`; SCIM never creates a password or any other way in. Somebody who has an
- *   account here already is taken over, when their company sign-in proves it (`directory-takeover.ts`).
+ *   account here already is taken over, when their company sign-in proves it (`directory-takeover.ts`)
+ *   or an administrator has confirmed it (`directory-claims.ts`).
  * - Group membership there becomes `users.groups` here, which is what per-group capability switches
  *   and per-group network policies read (and what `channels.allowed_groups` was always waiting for).
  * - Deactivating or deleting the user there ends their sessions (the plugin does that) and, here,
  *   deny-lists the address, unpairs their own computers, retires every connector credential they
  *   granted, and stops their Bots' computers. Reactivating them lifts a deny-list entry SCIM wrote,
  *   never one an administrator did.
+ *   Saying that somebody else is active in their place does not: see `directory-takeover.ts`.
  * - Changing the address there changes it here, and a deny-list entry goes along, whoever wrote it.
  *
  * `SCIM_BEARER_TOKEN_NEXT` is accepted alongside the current token for rotation. Off entirely when
@@ -21,7 +23,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { SCIMOptions } from "@better-auth/scim";
-import { eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { enterpriseControls } from "../admin/controls";
 import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
@@ -43,7 +45,11 @@ import {
 } from "../tenant/bans";
 
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
-import { createDirectoryTakeover } from "./directory-takeover";
+import type { DirectoryClaims } from "./directory-claims";
+import {
+  createDirectoryTakeover,
+  type DirectoryEntry,
+} from "./directory-takeover";
 import { roleForEmail } from "./roles";
 
 export { SCIM_REVOKED_BY_PREFIX };
@@ -200,6 +206,8 @@ async function carryRevocation(
 export async function reconcileDirectoryState(
   deps: ScimDeps,
   state: { userId: string; active: boolean },
+  /** What the directory has on file for them, to tell whether they are whom it stopped. */
+  onFile?: DirectoryEntry,
 ): Promise<void> {
   const change = directoryChange.getStore();
   const database = change?.database ?? deps.database;
@@ -223,6 +231,17 @@ export async function reconcileDirectoryState(
 
   if (!state.active) {
     const inserted = await recordBan(database, normalized, by);
+    // Whom it stopped, also where they were stopped already. The first one it says, until they are back.
+    if (onFile?.externalId)
+      await database
+        .update(revokedAccess)
+        .set({ directoryId: onFile.externalId })
+        .where(
+          and(
+            eq(revokedAccess.email, normalized),
+            isNull(revokedAccess.directoryId),
+          ),
+        );
     // Not left to the part below, which a restart loses: a reactivation would find them as they were.
     await runAsTenant(tenant, () => unpairComputers(database, tenant));
     setTimeout(() => {
@@ -256,6 +275,16 @@ export async function reconcileDirectoryState(
     return;
   }
 
+  await onFile?.isTheirs(database);
+  const [entry] = await database
+    .select({ directoryId: revokedAccess.directoryId })
+    .from(revokedAccess)
+    .where(eq(revokedAccess.email, normalized))
+    .limit(1);
+  const confirmedBy = await onFile?.comesBack(
+    entry?.directoryId ?? null,
+    database,
+  );
   // An administrator's removal stands until an administrator lifts it, and a disabled 熊宝 account's
   // until that is enabled. All of it in the plugin's transaction: no second connection (`keepAddress`).
   const back = await liftBan(database as Database, state.userId, "directory");
@@ -266,7 +295,11 @@ export async function reconcileDirectoryState(
         eventType: "person.reprovisioned",
         targetType: "person",
         targetId: state.userId,
-        payload: { email, via: "SCIM" },
+        payload: {
+          email,
+          via: "SCIM",
+          ...(confirmedBy ? { confirmedBy } : {}),
+        },
       }).catch(() => undefined);
     if (!change) await record();
     else
@@ -276,13 +309,23 @@ export async function reconcileDirectoryState(
 
 /** The plugin's options, or undefined when SCIM is not configured. */
 export function scimOptions(
-  deps: ScimDeps,
+  deps: ScimDeps & {
+    /** What administrators have settled about the people nothing here recognises. */
+    claims: Pick<DirectoryClaims, "ask" | "proves" | "returns" | "settled">;
+  },
   env: Record<string, string | undefined> = process.env,
 ): SCIMOptions | undefined {
   const token = env.SCIM_BEARER_TOKEN?.trim();
   if (!token) return undefined;
   const next = env.SCIM_BEARER_TOKEN_NEXT?.trim();
   const { connectionId, signInProvider } = scimStatus(env);
+  const takeover = createDirectoryTakeover({
+    connectionId,
+    signInProvider,
+    environment: deps.signIns ?? {},
+    claims: deps.claims,
+    auditStore: deps.auditStore,
+  });
 
   return {
     connections: [
@@ -303,13 +346,13 @@ export function scimOptions(
       },
     ],
     identity: {
-      resolveUser: createDirectoryTakeover({
-        signInProvider,
-        environment: deps.signIns ?? {},
-        auditStore: deps.auditStore,
-      }),
-      reconcileUser: async (state) => {
-        await reconcileDirectoryState(deps, state);
+      resolveUser: takeover.resolveUser,
+      reconcileUser: async (state, { database }) => {
+        await reconcileDirectoryState(
+          deps,
+          state,
+          await takeover.entryOf(state.userId, database),
+        );
       },
     },
     /*

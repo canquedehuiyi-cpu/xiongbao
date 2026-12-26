@@ -141,6 +141,13 @@
       "when": 1798256488786,
       "tag": "0019_invitations_and_consents",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1798256700000,
+      "tag": "0021_directory_claims",
+      "breakpoints": true
     }
   ]
 }

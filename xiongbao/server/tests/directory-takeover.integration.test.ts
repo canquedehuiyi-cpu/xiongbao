@@ -19,6 +19,7 @@ import {
   useDirectoryDeployments,
   usersAt,
 } from "./support/directory-deployment";
+import { ways } from "./support/directory-ways";
 import { test } from "./support/platform-frame";
 
 /*
@@ -30,88 +31,6 @@ useDirectoryDeployments();
 
 type Who = { email: string; id: string };
 type App = ReturnType<typeof deployment>;
-
-/** Each company sign-in: a deployment whose directory uses it, and somebody signing in there. */
-const ways = {
-  okta: async () => {
-    const app = deployment({ okta: true, signInProvider: "okta" });
-    return {
-      app,
-      arrive: (who: Who) => app.social("okta", okta, claimsOf(who)),
-    };
-  },
-  microsoft: async () => {
-    const app = deployment({
-      microsoft: TENANT,
-      signInProvider: "microsoft",
-    });
-    return {
-      app,
-      arrive: (who: Who) =>
-        app.social("microsoft", entra, {
-          sub: `pairwise-${who.id}`,
-          oid: who.id,
-          tid: TENANT,
-          email: who.email,
-          name: "Regular",
-        }),
-    };
-  },
-  acme: async () => {
-    const app = deployment({ signInProvider: "acme" });
-    await app.registers(acme, "acme");
-    return { app, arrive: (who: Who) => app.sso("acme", acme, claimsOf(who)) };
-  },
-  entra: async () => {
-    const app = deployment({ signInProvider: "entra" });
-    await app.registers(entra, "entra");
-    return {
-      app,
-      arrive: (who: Who) =>
-        app.sso("entra", entra, {
-          ...claimsOf(who),
-          sub: `pairwise-${who.id}`,
-          oid: who.id,
-          tid: TENANT,
-        }),
-    };
-  },
-  saml: async () => {
-    const app = deployment({ signInProvider: "acme-saml" });
-    await app.registersSaml("acme-saml");
-    return {
-      app,
-      arrive: (who: Who) =>
-        app.samlSignIn("acme-saml", { nameId: who.id, email: who.email }),
-    };
-  },
-} satisfies Record<
-  string,
-  () => Promise<{
-    app: App;
-    arrive: (
-      who: Who,
-    ) => Promise<{ userId: string | null; error: string | null }>;
-  }>
->;
-
-const signUp = async (app: App, email: string) => {
-  const response = await app.auth.handler(
-    new Request("http://127.0.0.1:3000/api/auth/sign-up/email", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        origin: "http://127.0.0.1:3000",
-      },
-      body: JSON.stringify({
-        name: "Regular",
-        email,
-        password: "a-passphrase-long-enough",
-      }),
-    }),
-  );
-  return ((await response.json()) as { user: { id: string } }).user.id;
-};
 
 /** Refused, and nobody's account became the directory's to stop. */
 async function expectNotTakenOver(
@@ -189,7 +108,7 @@ describe("somebody who was here before the directory", () => {
   test("is not taken over by the address, whichever way they sign in", async () => {
     const { app } = await ways.acme();
     const typed = person("typed");
-    await expectNotTakenOver(app, typed, await signUp(app, typed.email));
+    await expectNotTakenOver(app, typed, await app.signsUp(typed.email));
     const vouched = person("vouched");
     const { userId } = await app.social("github", github, claimsOf(vouched));
     await expectNotTakenOver(app, vouched, userId ?? "");
