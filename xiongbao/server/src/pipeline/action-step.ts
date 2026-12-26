@@ -5,6 +5,7 @@ import {
 } from "../approvals/types";
 import type { AuditInitiator } from "../audit";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
+import { GROUP_RUN_PREFIX } from "./initiator";
 import type { StepResult } from "./store";
 
 /**
@@ -152,7 +153,7 @@ export function createActionStepRunner(
     // The trail names this run as what caused the call, as a step's turn does (`group-run:<id>`).
     const initiator: AuditInitiator = {
       kind: "routine",
-      id: `group-run:${input.runId}`,
+      id: `${GROUP_RUN_PREFIX}${input.runId}`,
     };
     const refuse = async (
       gate: ActionGate,

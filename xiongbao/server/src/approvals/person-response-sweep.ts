@@ -80,14 +80,14 @@ export function createPersonResponseTick(deps: {
   /**
    * The turn an answer started did not get through it, and nothing starts it again: the card that asked,
    * moved back to 进行中 by the answer, is not left there with nobody on it. One that stopped to ask
-   * again waits on that, and a responsibility's run closes its own.
+   * again waits on a card of its own, so the one that asked first has been handed on and goes to review,
+   * as it does for an answer given in the open conversation. A responsibility's run closes its own.
    */
   const leftUndone = async (
     tenantId: string,
     item: { payload: { question?: unknown } },
     error: unknown,
   ): Promise<void> => {
-    if (error instanceof HeadlessToolSuspension) return;
     const asked = personQuestionSchema.safeParse(item.payload.question);
     if (!asked.success || asked.data.initiator?.kind === "responsibility")
       return;
@@ -95,7 +95,7 @@ export function createPersonResponseTick(deps: {
       ?.finished({
         tenantId,
         runRef: questionCardRef(asked.data),
-        stopped: true,
+        stopped: !(error instanceof HeadlessToolSuspension),
         onlyUnsettled: true,
       })
       .catch((failed) => console.error("task projection failed", failed));

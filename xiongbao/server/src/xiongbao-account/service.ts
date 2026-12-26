@@ -551,6 +551,8 @@ export function createAccountService(deps: {
           .limit(SWEEP_BATCH),
       );
       let unreachable = 0;
+      // 一个人没核对成，不耽误别人：都问完了再抛出来。
+      let failed: PromiseRejectedResult | undefined;
       for (let from = 0; from < due.length; from += SWEEP_AT_ONCE) {
         const settled = await Promise.allSettled(
           due
@@ -560,13 +562,13 @@ export function createAccountService(deps: {
         for (const each of settled) {
           if (each.status === "fulfilled") continue;
           if (each.reason instanceof AccountRefusedError) continue;
-          unreachable += 1;
-          if (!(each.reason instanceof AccountUnreachableError))
-            throw each.reason;
+          if (each.reason instanceof AccountUnreachableError) unreachable += 1;
+          else failed ??= each;
         }
         // 一整批都问不到，就是账号服务不在，别把剩下的也撞一遍。
         if (unreachable >= SWEEP_AT_ONCE) break;
       }
+      if (failed) throw failed.reason;
       return { checked: due.length, unreachable };
     },
 

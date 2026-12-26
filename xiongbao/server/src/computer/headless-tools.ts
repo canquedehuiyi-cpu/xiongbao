@@ -314,6 +314,7 @@ function headlessComputerTools(options: {
     message: string;
     suspension: HeadlessWaiting;
     read: () => Promise<Reading>;
+    signal: AbortSignal;
   }): Promise<Record<string, unknown>> {
     const continuation = currentApprovalContext();
     // Nothing to carry the turn on from: it stops, with the request open, as before.
@@ -329,6 +330,12 @@ function headlessComputerTools(options: {
       threadId: continuation.threadId,
       continuation,
     });
+    // Stopped while this was written down: whoever stopped the turn may already have looked for what
+    // it left waiting, so it leaves nothing that would carry it on later.
+    if (input.signal.aborted) {
+      await waits.store.finish(wait.id);
+      return { ok: false, stopped: true, reason: "Stopped waiting." };
+    }
     const again = await input.read().catch((): Reading => ({ open: true }));
     if (!again.open && (await waits.store.claim(wait.id))) {
       await waits.store.finish(wait.id);
@@ -630,6 +637,7 @@ function headlessComputerTools(options: {
           },
           // Read late: the computer is asked once more, for a request that may have ended just now.
           read: () => readHandoff(gateway, seat, { id: request.id, reason }),
+          signal,
         });
       },
     ),
@@ -664,6 +672,7 @@ function headlessComputerTools(options: {
           message: `The person must enter ${input.label} directly into the page.`,
           suspension: { kind: "computer_secret", botId },
           read: () => readSecret(gateway, seat, input.label, true),
+          signal,
         });
       },
     ),
@@ -786,7 +795,8 @@ function headlessComputerTools(options: {
             read,
           });
           if (waited.kind === "answered") return waited.result;
-          if (waited.kind === "stopped")
+          // Stopped just as the time ran out: the turn is not hung on the request either.
+          if (waited.kind === "stopped" || signal.aborted)
             return {
               ok: false,
               stopped: true,

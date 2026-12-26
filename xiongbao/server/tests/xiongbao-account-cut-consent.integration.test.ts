@@ -47,11 +47,10 @@ const service = createAccountService({
   createUser: async () => {
     throw new Error("这里的人都是先建好的");
   },
-  pauseWork: (userId: string) =>
+  pauseWork: (userId) =>
     pauseAccountWork({ database, abortRun: async () => {} }, userId),
-  takeBackUndone: (transaction: never, userId: string) =>
-    takeBackUndone(transaction, userId),
-} as Parameters<typeof createAccountService>[0]);
+  takeBackUndone,
+});
 const teamBots = createTeamBots({
   database,
   connectedServers: async () => new Set(["gmail"]),
@@ -88,14 +87,12 @@ async function world() {
   const accountId = randomUUID();
   made.push(owner, id);
   await asPlatform(() =>
-    database
-      .insert(users)
-      .values(
-        [owner, id].map((each) => ({
-          id: each,
-          email: `${each}@example.test`,
-        })),
-      ),
+    database.insert(users).values(
+      [owner, id].map((each) => ({
+        id: each,
+        email: `${each}@example.test`,
+      })),
+    ),
   );
   // 管理员把自己的员工发布给大家。
   await asPlatform(() => setRole(database, owner, "admin"));

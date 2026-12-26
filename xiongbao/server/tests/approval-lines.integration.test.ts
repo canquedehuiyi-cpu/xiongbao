@@ -452,7 +452,7 @@ describe("work that names no line is named and put back the first time it is cla
     ]);
   });
 
-  test("an answer whose turn failed leaves no card at 进行中 with nobody on it; one that stopped to ask again still waits", async () => {
+  test("an answer whose turn failed leaves no card at 进行中 with nobody on it; one that stopped to ask again hands it on", async () => {
     const id = await person("fails");
     closed.length = 0;
     for (const threadId of [`silent-${id}`, `again-${id}`]) {
@@ -468,7 +468,10 @@ describe("work that names no line is named and put back the first time it is cla
       await passes(one);
     }
     expect(ran).toHaveLength(2);
-    expect(closed).toEqual([{ runRef: `silent-${id}`, stopped: true }]);
+    // The new request waits on the card of the turn that asked it: nothing would ever move this one.
+    expect(closed).toHaveLength(2);
+    expect(closed).toContainEqual({ runRef: `silent-${id}`, stopped: true });
+    expect(closed).toContainEqual({ runRef: `again-${id}`, stopped: false });
   });
 
   test("an answer to a goal's question leaves the card to the goal, also when its turn fails", async () => {

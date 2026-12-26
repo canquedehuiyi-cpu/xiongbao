@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Message } from "@ag-ui/client";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import {
   EmptyTurnError,
   settle,
@@ -18,7 +19,7 @@ import {
   type ApprovalStore,
   approvalAction,
 } from "../src/approvals/types";
-import { automationFiringInitiator } from "../src/automations/waker-executor";
+import { automationFiringInitiator } from "../src/automations/initiator";
 import type { ChannelStore } from "../src/channels/routes";
 import type { Database } from "../src/db/client";
 import { intelligenceChannelMappings, routineRuns } from "../src/db/schema";
@@ -396,6 +397,16 @@ test("续跑到一半被本人停下：协作流程的这一步算没做成，�
       drive: false,
     },
   ]);
+});
+
+test("批准以后接着做，又停下来等本人到电脑前：例行任务那一次改成等这个，他的回答才找得到它", async () => {
+  const waiting = { kind: "computer_handoff", waitId: "wait-1" };
+  const loop = resumeLoop(async (turn) => {
+    turn.onStarted?.();
+    throw new HeadlessToolSuspension("请你登录一下", waiting);
+  });
+  await loop.tick();
+  expect(loop.routineUpdates()).toEqual([{ waiting, error: "请你登录一下" }]);
 });
 
 test("团队的后续步骤在这次决定收尾之后才接着做，做多久都不占着它的队列项", async () => {

@@ -23,7 +23,7 @@ import {
 } from "../src/approvals/types";
 import { createServerApprovalService } from "../src/approvals/wiring";
 import { type AuditInitiator, PERSON_INITIATOR } from "../src/audit";
-import { automationFiringInitiator } from "../src/automations/waker-executor";
+import { automationFiringInitiator } from "../src/automations/initiator";
 import { createDatabase } from "../src/db/client";
 import {
   agents,

@@ -2923,6 +2923,37 @@ test(
   SLOW_MS,
 );
 
+test("巡查时一个人没断开成，排在后面的人照常断开，最后仍报出来", async () => {
+  // 比一批多一个：没断开成的在头一批，另一个停用的排到下一批。
+  const ids = Array.from({ length: 11 }, () => newAccount());
+  const people: string[] = [];
+  for (const [at, id] of ids.entries()) {
+    people.push((await service.resolve(id)).userId);
+    await asPlatform(() =>
+      database
+        .update(xiongbaoAccountLinks)
+        .set({ checkedAt: new Date(at) })
+        .where(eq(xiongbaoAccountLinks.accountId, id)),
+    );
+  }
+  const [stuck, last] = [people[0], people.at(-1)];
+  for (const id of [ids[0], ids.at(-1)]) {
+    const account = aigc.accounts.get(id ?? "");
+    if (!account) throw new Error("no account");
+    account.disabled = true;
+  }
+  const sweeping = createAccountService({
+    ...serviceDeps,
+    onDisabled: async (userId) => {
+      if (userId === stuck) throw new Error("数据库忙");
+      await serviceDeps.onDisabled?.(userId);
+    },
+  });
+  await expect(sweeping.sweep()).rejects.toThrow("数据库忙");
+  expect(cancelled).toContain(last ?? "");
+  expect(cancelled).not.toContain(stuck ?? "");
+});
+
 test("专用地址早被别人注册过：本人不会登进他的账户，仍能绑到自己原来的账户", async () => {
   const id = newAccount();
   const squatter = browser();

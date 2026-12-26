@@ -21,7 +21,6 @@
 import type { WakerFlowPlan } from "../../../shared/wakerflows";
 import { isBotPaused as defaultIsBotPaused } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
-import type { AuditInitiator } from "../audit";
 import type { AgentChannel, ChannelStore } from "../channels/routes";
 import { HeadlessToolSuspension } from "../computer/headless-tools";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
@@ -36,13 +35,10 @@ import {
   WORK_CUT_REASON,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
+import { automationFiringInitiator } from "./initiator";
 import type { AutomationFiring, AutomationStore } from "./store";
 import type { AutomationEvent } from "./sweep";
-import {
-  AutomationRefusedError,
-  type AutomationTargetExecutor,
-  FIRING_INITIATOR_PREFIX,
-} from "./types";
+import { AutomationRefusedError, type AutomationTargetExecutor } from "./types";
 
 /** Consecutive failed firings after which an automation stops being fired (C3). */
 export const AUTOMATION_BREAKER_LIMIT = 10;
@@ -199,25 +195,6 @@ export function automationInstruction(
     JSON.stringify(event.payload, null, 2),
     `automation ${event.source} payload`,
   )}`;
-}
-
-/**
- * Who a firing's turn acts as, for the audit trail and for an approval it stops for: a `routine`
- * initiator naming this firing. The approval snapshot keeps it, so the approval-resume path finds the
- * one firing it settles without a column of its own.
- */
-export function automationFiringInitiator(firingId: string): AuditInitiator {
-  return { kind: "routine", id: `${FIRING_INITIATOR_PREFIX}${firingId}` };
-}
-
-/** The firing an initiator names, or null when it is not an automation firing's. */
-export function firingOfInitiator(
-  initiator: AuditInitiator | null | undefined,
-): string | null {
-  if (initiator?.kind !== "routine") return null;
-  if (!initiator.id.startsWith(FIRING_INITIATOR_PREFIX)) return null;
-  const id = initiator.id.slice(FIRING_INITIATOR_PREFIX.length);
-  return id === "" ? null : id;
 }
 
 export function breakerMessage(name: string): string {

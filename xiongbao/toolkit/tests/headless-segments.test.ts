@@ -6,7 +6,6 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import { CUT_OFF_BEFORE_START } from "@xiongbao/shared/approval-outcomes";
-import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolsMiddleware, stopSignal } from "../src/headless-tools";
 import { TURN_LIMITS, toolSegmentsFor } from "../src/limits";
 
@@ -267,8 +266,6 @@ test("a stop that lands while a tool runs is kept: that tool's answer stands, no
     "first done",
     JSON.stringify({ ok: false, error: CUT_OFF_BEFORE_START }),
   ]);
-  expect(events.at(-1)).toMatchObject({
-    type: EventType.RUN_ERROR,
-    message: RUN_ENDED_EARLY,
-  });
+  // No error of its own: whoever runs the turn stopped it, and would try a failed one again.
+  expect(events.at(-1)?.type).toBe(EventType.TOOL_CALL_RESULT);
 });

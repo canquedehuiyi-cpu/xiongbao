@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
-import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
+import {
+  HeadlessToolSuspension,
+  type HeadlessWaiting,
+} from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { headlessTurnRefusal } from "../admin/controls";
 import type { AgentActor } from "../agents/profile-types";
 import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
-import { firingOfInitiator } from "../automations/waker-executor";
+import { firingOfInitiator } from "../automations/initiator";
 import type { GroupConversations } from "../channels/group";
 import type { ChannelStore } from "../channels/routes";
 import type { Database } from "../db/client";
@@ -431,7 +434,11 @@ export function createApprovalResumeTick(deps: {
                * says what it waits on, and the new request carries it on when it is answered.
                */
               let waitingOn:
-                | { message: string; approvalId?: string }
+                | {
+                    message: string;
+                    waiting: HeadlessWaiting;
+                    approvalId?: string;
+                  }
                 | undefined;
               let outcome: Awaited<
                 ReturnType<GroupConversations["continueWaiting"]>
@@ -493,6 +500,7 @@ export function createApprovalResumeTick(deps: {
                 } else {
                   waitingOn = {
                     message: error.message,
+                    waiting: error.waiting,
                     ...(typeof error.waiting.approvalId === "string"
                       ? { approvalId: error.waiting.approvalId }
                       : {}),
@@ -613,14 +621,20 @@ export function createApprovalResumeTick(deps: {
                     });
                 });
               }
-              // A routine run waiting on this decision now waits on the request its turn opened.
+              // A routine run waiting on this decision now waits on what its turn stopped for: another
+              // request, or its person at the computer, whose answer looks the run up by that wait.
               if (waitingOn) {
-                if (waitingOn.approvalId)
+                const { approvalId: next, waiting, message } = waitingOn;
+                if (next || waiting.waitId || waiting.signInRequestId)
                   await database
                     .update(routineRuns)
-                    .set({
-                      waiting: sql`jsonb_set(${routineRuns.waiting}, '{approvalId}', to_jsonb(${waitingOn.approvalId}::text))`,
-                    })
+                    .set(
+                      next
+                        ? {
+                            waiting: sql`jsonb_set(${routineRuns.waiting}, '{approvalId}', to_jsonb(${next}::text))`,
+                          }
+                        : { waiting, error: message },
+                    )
                     .where(
                       and(
                         eq(routineRuns.status, "waiting"),

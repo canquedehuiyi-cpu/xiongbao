@@ -1,18 +1,12 @@
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq, sql } from "drizzle-orm";
+import { arrangedBy } from "../approvals/arranged-by";
 import {
   type ApprovalContinuation,
   parseApprovalContinuation,
 } from "../approvals/types";
-import { firingOfInitiator } from "../automations/waker-executor";
 import type { Database } from "../db/client";
-import {
-  automationFirings,
-  automations,
-  intelligenceChannelMappings,
-  routineRuns,
-  routines,
-} from "../db/schema";
+import { intelligenceChannelMappings, routineRuns } from "../db/schema";
 import { responsibilityRuns } from "../db/schema/responsibilities";
 import type { DeliveryScope } from "../delivery/types";
 import { stoppedInQueue } from "../tenant/sign-in-frame";
@@ -98,23 +92,11 @@ export function createWaitResumer(deps: {
     const snapshot = parseApprovalContinuation(answer.continuation);
     const messageId = answer.messageId(snapshot);
     const waitedOn = sql`${routineRuns.waiting}->>${answer.key} = ${answer.id}`;
-    const firingId = firingOfInitiator(snapshot.initiator);
-    const [arranged] = firingId
-      ? await deps.database
-          .select({ signedInWith: automations.signedInWith })
-          .from(automationFirings)
-          .innerJoin(
-            automations,
-            eq(automations.id, automationFirings.automationId),
-          )
-          .where(eq(automationFirings.id, firingId))
-          .limit(1)
-      : await deps.database
-          .select({ signedInWith: routines.signedInWith })
-          .from(routineRuns)
-          .innerJoin(routines, eq(routines.id, routineRuns.routineId))
-          .where(and(eq(routineRuns.status, "waiting"), waitedOn))
-          .limit(1);
+    const arranged = await arrangedBy(
+      deps.database,
+      answer.ownerUserId,
+      snapshot.initiator,
+    );
     const carryOn = async () => {
       try {
         return await deps.continueTurn({

@@ -10,6 +10,10 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { WakerFlowPlan } from "../../shared/wakerflows";
 import {
+  automationFiringInitiator,
+  firingOfInitiator,
+} from "../src/automations/initiator";
+import {
   type AutomationFiring,
   createAutomationStore,
 } from "../src/automations/store";
@@ -23,11 +27,9 @@ import {
   AUTOMATION_FLOW_UNAVAILABLE,
   AUTOMATION_SKIPPED_ACCESS_REVOKED,
   AUTOMATION_SKIPPED_BOT_PAUSED,
-  automationFiringInitiator,
   automationInstruction,
   breakerMessage,
   createWakerAutomationExecutor,
-  firingOfInitiator,
   type WakerAutomationExecutorDeps,
   wakerflowAutomationTarget,
 } from "../src/automations/waker-executor";

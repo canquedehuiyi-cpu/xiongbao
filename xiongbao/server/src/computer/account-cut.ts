@@ -5,20 +5,18 @@ import {
   inArray,
   isNotNull,
   ne,
-  notExists,
   type SQL,
   sql,
 } from "drizzle-orm";
-import { FIRING_INITIATOR_PREFIX } from "../automations/types";
+import { arrangedBy } from "../approvals/arranged-by";
+import type { AuditInitiator } from "../audit";
+import { firingOfInitiator } from "../automations/initiator";
 import type { Database } from "../db/client";
 import {
   automationFirings,
-  automations,
   computerWaits,
-  responsibilities,
   responsibilityRuns,
   routineRuns,
-  routines,
   signInRequests,
 } from "../db/schema";
 import type { TaskProjector } from "../tasks/projector";
@@ -34,17 +32,30 @@ export type EndedWait = {
 };
 
 /** 等着它的那一次例行任务、那一轮长期目标。 */
-const waitedOnBy = (waiting: AnyColumn, id: AnyColumn | string[]): SQL => {
-  const on = sql`coalesce(${waiting}->>'waitId', ${waiting}->>'signInRequestId')`;
-  return Array.isArray(id) ? inArray(on, id) : sql`${on} = ${id}::text`;
-};
+const waitedOnBy = (waiting: AnyColumn, ids: string[]): SQL =>
+  inArray(
+    sql`coalesce(${waiting}->>'waitId', ${waiting}->>'signInRequestId')`,
+    ids,
+  );
+
+/** 那段对话里正说着别的，隔多久再试；一轮最多跑二十五分钟，半小时还插不上话就算了。 */
+const SAY_AGAIN_MS = 5_000;
+const SAY_FOR_MS = 30 * 60_000;
 
 /**
- * 停在这里的是哪一次自动任务：它的等待没有自己记着，记在续跑里。电脑那张表的续跑存成了一整段字符串，登录那张是对象，
- * `#>>'{}'` 两种都取得出来。
+ * 断开的那一刻，那段对话里可能正说着别的（这时还没轮到停它），话插不进去：等它说完再说，不然本人交还了电脑，只会白等。
+ * `say` 答说没说上；同一句话的编号是固定的，多说一次不会重复。进程没了就不再补，卡上写着没做完。
  */
-const firedBy = (continuation: AnyColumn): SQL =>
-  sql`(${continuation}#>>'{}')::jsonb->'initiator'->>'id' = ${FIRING_INITIATOR_PREFIX}::text || ${automationFirings.id}::text`;
+export async function sayWhenFree(
+  say: () => Promise<boolean>,
+  { everyMs = SAY_AGAIN_MS, forMs = SAY_FOR_MS } = {},
+): Promise<void> {
+  const until = Date.now() + forMs;
+  while (!(await say())) {
+    if (Date.now() >= until) throw new Error("conversation_busy");
+    await new Promise((resolve) => setTimeout(resolve, everyMs).unref());
+  }
+}
 
 /** 停在这里的活是凭哪张卡跟的：续跑过的记着原来那张。 */
 const cardOf = (continuation: unknown): string | undefined => {
@@ -52,16 +63,9 @@ const cardOf = (continuation: unknown): string | undefined => {
   return [cardRef, runId].find((ref): ref is string => typeof ref === "string");
 };
 
-/** 续跑里记着的，是哪一次自动任务的一轮；不是就没有。 */
-const firingOf = (continuation: unknown): string[] => {
-  const { initiator } = (continuation ?? {}) as {
-    initiator?: { id?: unknown };
-  };
-  const id = initiator?.id;
-  return typeof id === "string" && id.startsWith(FIRING_INITIATOR_PREFIX)
-    ? [id.slice(FIRING_INITIATOR_PREFIX.length)]
-    : [];
-};
+/** 续跑里记着的，是谁叫起来的这一轮。 */
+const initiatorOf = (continuation: unknown): AuditInitiator | undefined =>
+  (continuation as { initiator?: AuditInitiator } | null)?.initiator;
 
 /**
  * 绑着的熊宝账号断开时，停在电脑前等本人的那些轮次到此为止。以后交还了电脑、登录了网站，或者电脑重启打断了接管，都不再
@@ -85,98 +89,77 @@ export async function takeBackWaits(
     tell?: (wait: EndedWait, reason: string) => Promise<unknown>;
   },
 ): Promise<() => void> {
-  /** 没有哪件凭原来的登录安排的活在等它。 */
-  const notForOwn = (id: AnyColumn, continuation: AnyColumn) =>
-    keepOwn
-      ? and(
-          notExists(
-            transaction
-              .select({ one: sql`1` })
-              .from(automationFirings)
-              .innerJoin(
-                automations,
-                eq(automations.id, automationFirings.automationId),
-              )
-              .where(
-                and(
-                  eq(automationFirings.status, "waiting"),
-                  firedBy(continuation),
-                  eq(automations.signedInWith, "own"),
-                ),
-              ),
-          ),
-          notExists(
-            transaction
-              .select({ one: sql`1` })
-              .from(routineRuns)
-              .innerJoin(routines, eq(routines.id, routineRuns.routineId))
-              .where(
-                and(
-                  eq(routineRuns.status, "waiting"),
-                  waitedOnBy(routineRuns.waiting, id),
-                  eq(routines.signedInWith, "own"),
-                ),
-              ),
-          ),
-          notExists(
-            transaction
-              .select({ one: sql`1` })
-              .from(responsibilityRuns)
-              .innerJoin(
-                responsibilities,
-                eq(responsibilities.id, responsibilityRuns.responsibilityId),
-              )
-              .where(
-                and(
-                  eq(responsibilityRuns.status, "waiting"),
-                  waitedOnBy(responsibilityRuns.waiting, id),
-                  eq(responsibilities.signedInWith, "own"),
-                ),
-              ),
-          ),
-        )
-      : undefined;
+  /**
+   * 去掉凭原来的登录安排的活在等的。看续跑里是谁叫起来的这一轮，不看那件活记没记着自己在等：它可能还没来得及记，
+   * 也可能先等过一次批准，记着的还是那一次。续跑在这里读，不在库里拆：里面有员工读到的原文，半个表情、空字符都会让
+   * 数据库拆不开，整个断开就做不成。
+   */
+  const notForOwn = async <T extends { id: string; continuation: unknown }>(
+    open: T[],
+  ): Promise<T[]> => {
+    if (!keepOwn) return open;
+    const ending: T[] = [];
+    for (const wait of open) {
+      const by = initiatorOf(wait.continuation);
+      const work = await arrangedBy(transaction, tenantId, by);
+      if (work?.signedInWith !== "own") ending.push(wait);
+    }
+    return ending;
+  };
   const now = new Date();
-  const handoffs = await transaction
-    .update(computerWaits)
-    .set({ status: "done", finishedAt: now, leaseUntil: null })
-    .where(
-      and(
-        eq(computerWaits.ownerUserId, tenantId),
-        ne(computerWaits.status, "done"),
-        notForOwn(computerWaits.id, computerWaits.continuation),
-      ),
-    )
-    .returning({
-      id: computerWaits.id,
-      botId: computerWaits.botId,
-      threadId: computerWaits.threadId,
-      continuation: computerWaits.continuation,
-    });
-  // 没有挂着一轮的，是网页上正开着的对话要的：那一轮由断开停下，表单留着没有害处。
-  const waiting = and(
-    eq(signInRequests.ownerUserId, tenantId),
-    inArray(signInRequests.status, [
-      "pending",
-      "filling",
-      "code_required",
-      "taken_over",
-    ]),
-    isNotNull(signInRequests.continuation),
-    notForOwn(signInRequests.id, signInRequests.continuation),
+  const handoffs = await notForOwn(
+    await transaction
+      .select({
+        id: computerWaits.id,
+        botId: computerWaits.botId,
+        threadId: computerWaits.threadId,
+        continuation: computerWaits.continuation,
+      })
+      .from(computerWaits)
+      .where(
+        and(
+          eq(computerWaits.ownerUserId, tenantId),
+          ne(computerWaits.status, "done"),
+        ),
+      )
+      .for("update"),
   );
-  const signIns = await transaction
-    .select({
-      id: signInRequests.id,
-      botId: signInRequests.botId,
-      threadId: signInRequests.threadId,
-      continuation: signInRequests.continuation,
-    })
-    .from(signInRequests)
-    .where(waiting)
-    .for("update");
+  // 没有挂着一轮的，是网页上正开着的对话要的：那一轮由断开停下，表单留着没有害处。
+  const signIns = await notForOwn(
+    await transaction
+      .select({
+        id: signInRequests.id,
+        botId: signInRequests.botId,
+        threadId: signInRequests.threadId,
+        continuation: signInRequests.continuation,
+      })
+      .from(signInRequests)
+      .where(
+        and(
+          eq(signInRequests.ownerUserId, tenantId),
+          inArray(signInRequests.status, [
+            "pending",
+            "filling",
+            "code_required",
+            "taken_over",
+          ]),
+          isNotNull(signInRequests.continuation),
+        ),
+      )
+      .for("update"),
+  );
   const ended = [...handoffs, ...signIns];
   if (ended.length === 0) return () => {};
+  if (handoffs.length > 0)
+    await transaction
+      .update(computerWaits)
+      .set({ status: "done", finishedAt: now, leaseUntil: null })
+      .where(
+        inArray(
+          computerWaits.id,
+          handoffs.map(({ id }) => id),
+        ),
+      );
   if (signIns.length > 0)
     await transaction
       .update(signInRequests)
@@ -221,7 +204,9 @@ export async function takeBackWaits(
       ),
     )
     .returning({ id: responsibilityRuns.id });
-  const fired = ended.flatMap(({ continuation }) => firingOf(continuation));
+  const fired = ended.flatMap(
+    ({ continuation }) => firingOfInitiator(initiatorOf(continuation)) ?? [],
+  );
   const automated = fired.length
     ? await transaction
         .update(automationFirings)

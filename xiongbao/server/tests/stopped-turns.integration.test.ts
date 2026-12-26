@@ -18,8 +18,9 @@ import {
 } from "@ag-ui/client";
 import { PUT_TO } from "@xiongbao/shared/handoff-markers";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
 import { and, eq, inArray } from "drizzle-orm";
-import { EMPTY, type Observable, of } from "rxjs";
+import { EMPTY, Observable, of } from "rxjs";
 import { createHandoffDelivery } from "../src/agents/handoff-delivery";
 import {
   configureBotLifecycle,
@@ -132,17 +133,15 @@ class HalfSaid extends AbstractAgent {
     this.#finish.resolve();
     if (closed) this.#close.resolve();
   };
-  override async runAgent(
-    parameters?: RunAgentParameters,
-    subscriber?: AgentSubscriber,
-  ): Promise<RunAgentResult> {
-    const { threadId, runId } = parameters as RunAgentInput;
+  /** 带着的工具。 */
+  tools: HeadlessTool[] = [];
+  /** 开口，到说了半句为止。 */
+  protected speak(
+    { threadId, runId }: Pick<RunAgentInput, "threadId" | "runId">,
+    emit: (event: object) => void,
+  ): void {
     const messageId = `reply-${runId}`;
     const toolCallId = `call-${runId}`;
-    const emit = (event: object) =>
-      subscriber?.onEvent?.({ event: event as BaseEvent } as Parameters<
-        NonNullable<AgentSubscriber["onEvent"]>
-      >[0]);
     emit({ type: EventType.RUN_STARTED, threadId, runId });
     if (this.handedIn || this.asked) {
       emit({
@@ -172,11 +171,23 @@ class HalfSaid extends AbstractAgent {
         delta: "我先看看",
       });
       emit({ type: EventType.TEXT_MESSAGE_END, messageId });
+    }
+  }
+  override async runAgent(
+    parameters?: RunAgentParameters,
+    subscriber?: AgentSubscriber,
+  ): Promise<RunAgentResult> {
+    const { threadId, runId } = parameters as RunAgentInput;
+    const emit = (event: object) =>
+      subscriber?.onEvent?.({ event: event as BaseEvent } as Parameters<
+        NonNullable<AgentSubscriber["onEvent"]>
+      >[0]);
+    this.speak({ threadId, runId }, emit);
+    if (!this.silent)
       this.messages = [
         ...this.messages,
-        { id: messageId, role: "assistant", content: "我先看看" },
+        { id: `reply-${runId}`, role: "assistant", content: "我先看看" },
       ] as typeof this.messages;
-    }
     this.said.resolve();
     await this.#finish.promise;
     emit({ type: EventType.RUN_FINISHED, threadId, runId });
@@ -192,8 +203,39 @@ class HalfSaid extends AbstractAgent {
   }
 }
 
+const COMPUTER: HeadlessTool = {
+  definition: { name: "computer", description: "", parameters: {} },
+  execute: async () => "",
+};
+
+/**
+ * 带着工具的员工，说了半句：经过员工自己的那些中间件。停下它，模型那一头的流就断在那里，没有收尾，和真的模型一样。
+ */
+class HalfSaidWithTools extends HalfSaid {
+  override tools = [COMPUTER];
+  override runAgent = AbstractAgent.prototype.runAgent;
+  #cut = () => {};
+  override abortRun = () => this.#cut();
+  override run(input: RunAgentInput): Observable<BaseEvent> {
+    return new Observable((out) => {
+      this.#cut = () => out.complete();
+      this.finish = () => {
+        out.next({
+          type: EventType.RUN_FINISHED,
+          threadId: input.threadId,
+          runId: input.runId,
+        } as BaseEvent);
+        out.complete();
+      };
+      this.speak(input, (event) => out.next(event as BaseEvent));
+      this.said.resolve();
+    });
+  }
+}
+
 /** 有电脑的员工，一口气说完：经过员工自己的那些中间件，收尾以前还要列这一轮留下的文件。 */
 class SaysAll extends HalfSaid {
+  override tools = [COMPUTER];
   override runAgent = AbstractAgent.prototype.runAgent;
   override abortRun = () => {};
   override run({ threadId, runId }: RunAgentInput): Observable<BaseEvent> {
@@ -272,15 +314,7 @@ async function halfWay(
     intelligence: lock,
     runner: runner as never,
     buildAgentFor: async () => agent,
-    toolsForTurn: async () =>
-      agent instanceof SaysAll
-        ? [
-            {
-              definition: { name: "computer", description: "", parameters: {} },
-              execute: async () => "",
-            },
-          ]
-        : [],
+    toolsForTurn: async () => agent.tools,
     ...(turnTimeoutMs ? { turnTimeoutMs } : {}),
   });
   const ended = outcome(
@@ -467,10 +501,22 @@ const HOW = [
   ["说完了", {}, async ({ agent }: Started) => agent.finish()],
 ] as const;
 
-test.each(HOW)(
-  "看板卡，%s",
-  async (name, options, stop) => {
-    const turn = await halfWay(await person("mail"), options);
+/** 员工带不带工具：带着的，停下时流断在半路，没有收尾。 */
+const AGENTS = [
+  ["没带工具", HalfSaid],
+  ["带着工具", HalfSaidWithTools],
+] as const;
+
+test.each(
+  AGENTS.flatMap(([held, Agent]) =>
+    HOW.map((how) => [how[0], held, how[1], how[2], Agent] as const),
+  ),
+)(
+  "看板卡，%s，员工%s",
+  async (name, _, options, stop, Agent) => {
+    const who = await person("mail");
+    const agent = new Agent({ agentId: who.agentId });
+    const turn = await halfWay(who, { ...options, agent });
     await stop(turn);
     expect((await cardOf(turn)).status).toBe(
       name === "说完了" ? "awaiting_review" : "failed",
@@ -482,125 +528,132 @@ test.each(HOW)(
   20_000,
 );
 
-test("一个字还没说，本人就点了停止：卡记成没做完，也不当成出错、过一会儿自己再做一遍", async () => {
-  const who = await person("mail");
-  const agent = new HalfSaid({ agentId: who.agentId });
-  agent.silent = true;
-  const turn = await halfWay(who, { agent });
-  await byHand(turn);
-  expect(await turn.ended).toBe(`做完了：${RUN_ENDED_EARLY}`);
-  expect((await cardOf(turn)).status).toBe("failed");
-});
+test.each(AGENTS)(
+  "一个字还没说，本人就点了停止，员工%s：卡记成没做完，也不当成出错、过一会儿自己再做一遍",
+  async (_, Agent) => {
+    const who = await person("mail");
+    const agent = new Agent({ agentId: who.agentId });
+    agent.silent = true;
+    const turn = await halfWay(who, { agent });
+    await byHand(turn);
+    expect(await turn.ended).toBe(`做完了：${RUN_ENDED_EARLY}`);
+    expect((await cardOf(turn)).status).toBe("failed");
+  },
+);
 
-test("今日待办里开始的活，员工一个字还没说本人就点了停止：只开工一次", async () => {
-  const who = await person("mail");
-  const runner = new PostgresAgentRunner(database, board);
-  const threadId = `thread-${randomUUID()}`;
-  const started: HalfSaid[] = [];
-  const actorFor = async (id: string) => ({ id, role: "user" as const });
-  const lines: string[] = [];
-  const channels = {
-    create: async () => ({ id: "channel" }),
-    recordActivity: async (
-      _actor: unknown,
-      _channel: string,
-      line: { text: string },
-    ) => {
-      lines.push(line.text);
-    },
-    signalBusy: async () => {},
-  } as never;
-  const item = {
-    kind: "task.start",
-    key: "",
-    tenantId: who.id,
-    payload: {} as unknown,
-    attempts: 0,
-    free: true,
-    done: false,
-  };
-  const task = {
-    id: randomUUID(),
-    channelId: "channel",
-    agentId: who.agentId,
-    title: "整理本周进展",
-    why: null,
-    sourceLink: null,
-  };
-  const work = createTaskRunner({
-    database,
-    channels,
-    actorFor,
-    owner: "stopped-turns",
-    retryMs: 50,
-    queue: {
-      offer: async (offered: object) => {
-        Object.assign(item, offered);
-        return "queued";
+test.each(AGENTS)(
+  "今日待办里开始的活，员工%s，一个字还没说本人就点了停止：只开工一次",
+  async (_, Agent) => {
+    const who = await person("mail");
+    const runner = new PostgresAgentRunner(database, board);
+    const threadId = `thread-${randomUUID()}`;
+    const started: HalfSaid[] = [];
+    const actorFor = async (id: string) => ({ id, role: "user" as const });
+    const lines: string[] = [];
+    const channels = {
+      create: async () => ({ id: "channel" }),
+      recordActivity: async (
+        _actor: unknown,
+        _channel: string,
+        line: { text: string },
+      ) => {
+        lines.push(line.text);
       },
-      claim: async () => {
-        if (!item.free || item.done || item.attempts > 1) return [];
-        item.free = false;
-        item.attempts += 1;
-        return [{ ...item }];
-      },
-      finish: async () => {
-        item.done = true;
-        return true;
-      },
-      release: async () => {
-        item.free = true;
-        return true;
-      },
-      renew: async () => true,
-    } as never,
-    store: { byItem: async () => task, locate: async () => task } as never,
-    scopeFor: async () =>
-      ({
-        ownerUserId: who.id,
-        channelId: "channel",
-        agentId: who.agentId,
-        threadId,
-      }) as never,
-    runTask: createTaskTurn({
+      signalBusy: async () => {},
+    } as never;
+    const item = {
+      kind: "task.start",
+      key: "",
+      tenantId: who.id,
+      payload: {} as unknown,
+      attempts: 0,
+      free: true,
+      done: false,
+    };
+    const task = {
+      id: randomUUID(),
+      channelId: "channel",
+      agentId: who.agentId,
+      title: "整理本周进展",
+      why: null,
+      sourceLink: null,
+    };
+    const work = createTaskRunner({
+      database,
       channels,
       actorFor,
-      runTurn: createTurnRunner({
-        admission: async ({ signal }) => signal ?? new AbortController().signal,
-        intelligence: lock,
-        runner: runner as never,
-        buildAgentFor: async () => {
-          const agent = new HalfSaid({ agentId: who.agentId });
-          agent.silent = true;
-          started.push(agent);
-          return agent;
+      owner: "stopped-turns",
+      retryMs: 50,
+      queue: {
+        offer: async (offered: object) => {
+          Object.assign(item, offered);
+          return "queued";
         },
-        toolsForTurn: async () => [],
-      }),
-    }),
-  });
-  await runAsTenant(who.id, () =>
-    work.startFromItem({
-      ownerUserId: who.id,
-      item: {
-        id: "item",
-        agentId: who.agentId,
-        title: task.title,
-        detail: "",
+        claim: async () => {
+          if (!item.free || item.done || item.attempts > 1) return [];
+          item.free = false;
+          item.attempts += 1;
+          return [{ ...item }];
+        },
+        finish: async () => {
+          item.done = true;
+          return true;
+        },
+        release: async () => {
+          item.free = true;
+          return true;
+        },
+        renew: async () => true,
       } as never,
-    }),
-  );
-  while (!started[0]) await Bun.sleep(20);
-  await started[0].said.promise;
-  await runAsTenant(who.id, () => runner.stop({ threadId }));
-  // 留够重来一遍的时间。
-  await Bun.sleep(500);
-  started[1]?.finish();
-  await work.idle();
-  expect(started).toHaveLength(1);
-  expect(item.done).toBe(true);
-  expect(lines.at(-1)).toContain(RUN_ENDED_EARLY);
-});
+      store: { byItem: async () => task, locate: async () => task } as never,
+      scopeFor: async () =>
+        ({
+          ownerUserId: who.id,
+          channelId: "channel",
+          agentId: who.agentId,
+          threadId,
+        }) as never,
+      runTask: createTaskTurn({
+        channels,
+        actorFor,
+        runTurn: createTurnRunner({
+          admission: async ({ signal }) =>
+            signal ?? new AbortController().signal,
+          intelligence: lock,
+          runner: runner as never,
+          buildAgentFor: async () => {
+            const agent = new Agent({ agentId: who.agentId });
+            agent.silent = true;
+            started.push(agent);
+            return agent;
+          },
+          toolsForTurn: async () => new Agent({}).tools,
+        }),
+      }),
+    });
+    await runAsTenant(who.id, () =>
+      work.startFromItem({
+        ownerUserId: who.id,
+        item: {
+          id: "item",
+          agentId: who.agentId,
+          title: task.title,
+          detail: "",
+        } as never,
+      }),
+    );
+    while (!started[0]) await Bun.sleep(20);
+    await started[0].said.promise;
+    await runAsTenant(who.id, () => runner.stop({ threadId }));
+    // 留够重来一遍的时间。
+    await Bun.sleep(500);
+    started[1]?.finish();
+    await work.idle();
+    expect(started).toHaveLength(1);
+    expect(item.done).toBe(true);
+    expect(lines.at(-1)).toContain(RUN_ENDED_EARLY);
+  },
+);
 
 test("转交出去的一跳，自己开的看板卡，本人点了停止：没做完", async () => {
   const hop = await halfWayHop(await person("mail"), true);
@@ -718,20 +771,28 @@ async function settledAs(
   return card;
 }
 
-test.each([
-  ["本人点了停止", byHand],
-  ["管理员停用", suspended],
-])(
-  "问了本人以后、话没说完就被停下，%s：卡停在等本人回答，答了照常接着做",
-  async (_, stop) => {
+const CUT_SHORT: [string, { turnTimeoutMs?: number }, typeof byHand][] = [
+  ["本人点了停止", {}, byHand],
+  ["管理员停用", {}, async (turn) => suspended(turn)],
+  ["到时", { turnTimeoutMs: 400 }, async () => true],
+];
+test.each(
+  AGENTS.flatMap(([held, Agent]) =>
+    CUT_SHORT.map((how) => [how[0], held, how[1], how[2], Agent] as const),
+  ),
+)(
+  "问了本人以后、话没说完就被停下，%s，员工%s：卡停在等本人回答，答了照常接着做",
+  async (name, _, options, stop, Agent) => {
     const who = await person("mail");
-    const agent = new HalfSaid({ agentId: who.agentId });
+    const agent = new Agent({ agentId: who.agentId });
     agent.asked = true;
-    const turn = await halfWay(who, { agent });
+    const turn = await halfWay(who, { ...options, agent });
     const key = await askedIn(turn);
     await stop(turn);
     // 问题已经交给本人了，这一轮不算没做成：自己开卡的定时任务也不会把等着回答的卡记成失败。
-    expect(await turn.ended).toBe("做完了：我先看看");
+    expect(await turn.ended).toStartWith(
+      name === "到时" ? "没做完" : "做完了：我先看看",
+    );
     const parked = { status: "needs_action" as const, on: key };
     expect(await settledAs(who, turn.runId, parked)).toEqual(parked);
 

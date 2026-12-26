@@ -17,14 +17,18 @@ import {
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { eq, inArray } from "drizzle-orm";
 import { EMPTY } from "rxjs";
+import { HEARTBEAT_KEY } from "../../shared/heartbeat";
 import {
   configureBotLifecycle,
   resetBotLifecycleForTests,
 } from "../src/agents/lifecycle";
+import { FOLLOW_UP_PREFIX, HEARTBEAT_PREFIX } from "../src/agents/light-model";
+import { WAKE_UP_KIND } from "../src/agents/wake-up";
 import { takeBackUndone } from "../src/approvals/reopen";
 import { parseApprovalContinuation } from "../src/approvals/types";
-import { automationFiringInitiator } from "../src/automations/waker-executor";
-import type { EndedWait } from "../src/computer/account-cut";
+import type { AuditInitiator } from "../src/audit";
+import { automationFiringInitiator } from "../src/automations/initiator";
+import { type EndedWait, sayWhenFree } from "../src/computer/account-cut";
 import { personSeat } from "../src/computer/computer-key";
 import {
   createComputerWaitStore,
@@ -37,6 +41,8 @@ import {
   automations,
   automationTriggers,
   computerWaits,
+  groupTaskRuns,
+  heartbeatRuns,
   responsibilities,
   responsibilityEvents,
   responsibilityRuns,
@@ -45,6 +51,8 @@ import {
   signInRequests,
   tasks,
   users,
+  wakerGroups,
+  workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import {
@@ -53,6 +61,7 @@ import {
 } from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createPasswordStore } from "../src/passwords/store";
+import { GROUP_RUN_PREFIX } from "../src/pipeline/initiator";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { createTaskProjector } from "../src/tasks/projector";
 import { isAccessRevoked } from "../src/tenant/access";
@@ -115,7 +124,15 @@ afterAll(async () => {
     await database
       .delete(computerWaits)
       .where(inArray(computerWaits.ownerUserId, made));
-    for (const table of [automationFirings, automationTriggers, automations])
+    for (const table of [
+      automationFirings,
+      automationTriggers,
+      automations,
+      groupTaskRuns,
+      wakerGroups,
+      heartbeatRuns,
+      workItems,
+    ])
       await database.delete(table).where(inArray(table.tenantId, made));
     await database.delete(users).where(inArray(users.id, made));
   });
@@ -192,6 +209,8 @@ async function world() {
   });
   const requestId = `req-${id}`;
   const handoff = { id: requestId, status: "waiting" as string };
+  /** 有 `held` 时，巡查去读电脑的那一下停在那里。 */
+  const reading: { began?: () => void; held?: Promise<void> } = {};
   const store = createComputerWaitStore(database, { graceMs: 0 });
   const wait = await runAsTenant(id, () =>
     store.open({
@@ -287,7 +306,11 @@ async function world() {
     gateway: {
       seatFor: async () => personSeat(id, bot),
       control: async () => ({ request: { ...handoff, reason: "请登录" } }),
-      snapshot: async () => ({ snapshotId: 1, elements: [] }),
+      snapshot: async () => {
+        reading.began?.();
+        await reading.held;
+        return { snapshotId: 1, elements: [] };
+      },
     } as never,
     resume: (record, content) =>
       resume({
@@ -312,6 +335,7 @@ async function world() {
     replies,
     logs,
     handoff,
+    reading,
     tick: async () => void (await Promise.all(await sweep.tick())),
     cut: async (stop: boolean) => {
       disabled.set(accountId, stop);
@@ -336,14 +360,39 @@ async function world() {
   };
 }
 
+/** 续跑里记着的，是谁叫起来的这一轮。`content`：对话里员工读到的话。 */
+const startedBy = (
+  w: Pick<Awaited<ReturnType<typeof world>>, "id" | "waitId" | "continuation">,
+  initiator: AuditInitiator,
+  content = "登录商城，把订单提交了",
+) =>
+  runAsTenant(w.id, () =>
+    database
+      .update(computerWaits)
+      .set({
+        continuation: {
+          ...(w.continuation as Record<string, unknown>),
+          messages: (
+            w.continuation as { messages: Record<string, unknown>[] }
+          ).messages.map((message) =>
+            message.role === "user" ? { ...message, content } : message,
+          ),
+          initiator,
+        } as never,
+      })
+      .where(eq(computerWaits.id, w.waitId)),
+  );
+
 /** 断开以前停在这里的一次例行任务，凭 `via` 安排的。 */
 async function firing(
-  { id, bot }: { id: string; bot: string },
-  waiting: Record<string, unknown>,
+  w: Awaited<ReturnType<typeof world>>,
+  waiting: Record<string, unknown> | null,
   via: "own" | "xiongbao",
 ) {
+  const { id, bot } = w;
   const routineId = `r-${id}`;
   const runId = `rr-${id}`;
+  await startedBy(w, { kind: "routine", id: routineId });
   await runAsTenant(id, async () => {
     await database.insert(routines).values({
       id: routineId,
@@ -355,9 +404,13 @@ async function firing(
       nextRunAt: new Date(Date.now() + 3_600_000),
       signedInWith: via,
     });
-    await database
-      .insert(routineRuns)
-      .values({ id: runId, routineId, status: "waiting", waiting });
+    await database.insert(routineRuns).values({
+      id: runId,
+      routineId,
+      // 停下来的那一轮还在收尾时，这里还没记。
+      status: waiting ? "waiting" : null,
+      waiting,
+    });
   });
   // 和例行任务停在这里时一样：这一轮说完了，卡放到待查收。
   await board.opened({
@@ -488,6 +541,7 @@ test("长期目标停在这里时断开：那一轮记没做完；凭原来的�
         waiting: { kind: "computer_handoff", waitId: w.waitId },
       });
     });
+    await startedBy(w, { kind: "responsibility", id: goal });
     await w.cut(true);
     const [run] = await runAsTenant(w.id, () =>
       database
@@ -526,18 +580,9 @@ async function automated(
         status: "waiting",
       })
       .returning({ id: automationFirings.id });
-    const id = fired?.id as string;
-    await database
-      .update(computerWaits)
-      .set({
-        continuation: {
-          ...(w.continuation as Record<string, unknown>),
-          initiator: automationFiringInitiator(id),
-        } as never,
-      })
-      .where(eq(computerWaits.id, w.waitId));
-    return id;
+    return fired?.id as string;
   });
+  await startedBy(w, automationFiringInitiator(firingId));
   return async () => {
     const [fired] = await runAsTenant(w.id, () =>
       database
@@ -710,3 +755,123 @@ test("例行任务接着做时又要他到电脑前：那一次改成等新的�
     error: "还要你点一下付款",
   });
 }, 30_000);
+
+test.each([
+  ["半个表情", "快递到了\ud83d"],
+  ["空字符", "日志\u0000结束"],
+])(
+  "停在这里的那段对话里有%s：断开照样做成，那一轮也到此为止",
+  async (_, content) => {
+    const w = await world();
+    // 他还有一次凭原来的登录安排的自动任务停着：断开时要认出哪些是它的。
+    await automated(w, "own");
+    await startedBy(w, { kind: "person" }, content);
+    await w.cut(true);
+    expect(await w.link()).toBe(true);
+    expect(await w.row()).toBe("done");
+  },
+  30_000,
+);
+
+/** 停在这里的一轮，是这几样叫起来的：都不在自己身上记着在等哪一条，只有续跑里记着是谁。 */
+const kinds = {
+  跟进: async ({ id, bot }, signedInWith) => {
+    const key = `wake:${id}`;
+    await database.insert(workItems).values({
+      kind: WAKE_UP_KIND,
+      key,
+      finishedAt: new Date(),
+      payload: { ownerUserId: id, agentId: bot, signedInWith },
+    });
+    return `${FOLLOW_UP_PREFIX}${key}`;
+  },
+  心跳: async ({ id, bot }, signedInWith) => {
+    await database
+      .update(agents)
+      .set({ configuration: { [HEARTBEAT_KEY]: { signedInWith } } })
+      .where(eq(agents.id, bot));
+    const [run] = await database
+      .insert(heartbeatRuns)
+      .values({ ownerUserId: id, agentId: bot, scheduledFor: new Date() })
+      .returning({ id: heartbeatRuns.id });
+    return `${HEARTBEAT_PREFIX}${run?.id}`;
+  },
+  流程的一步: async ({ id }, signedInWith) => {
+    const [group] = await database
+      .insert(wakerGroups)
+      .values({ name: id, ownerUserId: id } as never)
+      .returning({ id: wakerGroups.id });
+    const [run] = await database
+      .insert(groupTaskRuns)
+      .values({ groupId: group?.id as string, steps: [], signedInWith })
+      .returning({ id: groupTaskRuns.id });
+    return `${GROUP_RUN_PREFIX}${run?.id}`;
+  },
+} satisfies Record<
+  string,
+  (
+    w: { id: string; bot: string },
+    signedInWith: "own" | "xiongbao",
+  ) => Promise<string>
+>;
+
+test.each(Object.keys(kinds) as (keyof typeof kinds)[])(
+  "%s停在这里时断开：凭原来的登录安排的照旧等着，交还以后接着做；熊宝安排的到此为止",
+  async (kind) => {
+    for (const via of ["own", "xiongbao"] as const) {
+      const w = await world();
+      const initiator = await runAsTenant(w.id, () => kinds[kind](w, via));
+      await startedBy(w, { kind: "routine", id: initiator });
+      await w.cut(true);
+      w.handoff.status = "completed";
+      await w.tick();
+      expect([via, w.agent.ran]).toEqual([via, via === "own" ? 1 : 0]);
+    }
+  },
+  30_000,
+);
+
+test.each([
+  ["先等过一次批准，记着的还是那一次", { kind: "approval", approvalId: "a-1" }],
+  ["刚停下来，还没记在等什么", null],
+])(
+  "凭原来的登录安排的例行任务%s：断开时照旧等着，交还以后接着做",
+  async (_, waiting) => {
+    const w = await world();
+    await firing(w, waiting, "own");
+    await w.cut(true);
+    expect(await w.row()).toBe("waiting");
+    w.handoff.status = "completed";
+    await w.tick();
+    expect(w.agent.ran).toBe(1);
+  },
+  30_000,
+);
+
+test("巡查领走了、正在读电脑的时候断开：不再开始，恢复了也一样", async () => {
+  for (const restored of [false, true]) {
+    const w = await world();
+    w.handoff.status = "completed";
+    const held = Promise.withResolvers<void>();
+    const began = Promise.withResolvers<void>();
+    w.reading.held = held.promise;
+    w.reading.began = began.resolve;
+    const ticking = w.tick();
+    await began.promise;
+    await w.cut(true);
+    if (restored) await w.cut(false);
+    held.resolve();
+    await ticking;
+    expect(w.agent.ran).toBe(0);
+    expect(await w.row()).toBe("done");
+  }
+}, 30_000);
+
+test("断开时那段对话正说着别的：等它说完再说；一直插不上就算了，不会没完没了", async () => {
+  let asked = 0;
+  await sayWhenFree(async () => ++asked === 3, { everyMs: 1 });
+  expect(asked).toBe(3);
+  await expect(
+    sayWhenFree(async () => false, { everyMs: 1, forMs: 5 }),
+  ).rejects.toThrow("conversation_busy");
+});

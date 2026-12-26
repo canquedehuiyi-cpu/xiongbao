@@ -113,7 +113,9 @@ export class HeadlessToolsMiddleware extends Middleware {
      * `maxSegments`: how many rounds of these tools one turn may take; 30 when not said (期五).
      *
      * `stopped`: the turn's stop ({@link stopSignal}). A tool already running is left to finish and its
-     * result is kept, since it may have acted; nothing is started after it, neither tool nor model.
+     * result is kept, since it may have acted; nothing is started after it, neither tool nor model. The
+     * stream then ends as a stopped turn without tools ends, with no terminal event of its own: whoever
+     * runs the turn knows it was stopped, and an error here would have it tried again.
      */
     options: { maxSegments?: number; stopped?: AbortSignal } = {},
   ) {
@@ -155,7 +157,7 @@ export class HeadlessToolsMiddleware extends Middleware {
         };
         for (let segment = 0; segment <= this.maxSegments; segment += 1) {
           if (subscriber.closed) return;
-          if (this.stopped?.aborted) throw new Error(RUN_ENDED_EARLY);
+          if (this.stopped?.aborted) return;
           const historical = new Set(
             request.messages.flatMap((message) =>
               message.role === "assistant"
@@ -206,7 +208,10 @@ export class HeadlessToolsMiddleware extends Middleware {
             });
           });
           if (subscriber.closed || failed) return;
-          if (!terminal) throw new Error(RUN_ENDED_EARLY);
+          if (!terminal) {
+            if (this.stopped?.aborted) return;
+            throw new Error(RUN_ENDED_EARLY);
+          }
           const answered = new Set(
             messages.flatMap((message) =>
               message.role === "tool" ? [message.toolCallId] : [],

@@ -1,28 +1,26 @@
 import { describe, expect, test } from "bun:test";
-import type { AgentChannel } from "../src/channels/routes";
+import { Hono } from "hono";
 import {
   createWakeUpRunner,
   WAKE_UP_KIND,
   type WakeUpStore,
 } from "../src/agents/wake-up";
+import type { AgentChannel } from "../src/channels/routes";
+import { createDeliveryRouter } from "../src/delivery/router";
+import { createProactiveEngine } from "../src/proactive/engine";
+import { runAsTenant } from "../src/tenant/context";
 import {
   createQuietUntil,
   inQuietHours,
+  QuietHoursRefusedError,
   type QuietUntil,
   type QuietUser,
   quietHoursEnd,
   quietHoursMode,
   quietHoursOf,
-} from "../src/user-preferences";
-import { createDeliveryRouter } from "../src/delivery/router";
-import { createProactiveEngine } from "../src/proactive/engine";
-import { runAsTenant } from "../src/tenant/context";
-import { Hono } from "hono";
-import { userPreferencesRoutes } from "../src/user-preferences-routes";
-import {
-  QuietHoursRefusedError,
   type UserPreferencesStore,
 } from "../src/user-preferences";
+import { userPreferencesRoutes } from "../src/user-preferences-routes";
 
 /**
  * 安静时段（期 3·3.2）：判断本身（按本人时区、跨午夜、边界），和每个主动入口怎么用它：推迟、不丢、紧急的不拦。
@@ -140,8 +138,13 @@ const awake: QuietUntil = async () => null;
 const NIGHT = new Date("2026-11-20T15:30:00Z");
 
 describe("跟进（wake_up）", () => {
-  function runner(quietUntil: QuietUntil, payload: Record<string, unknown>) {
+  function runner(
+    quietUntil: QuietUntil,
+    payload: Record<string, unknown>,
+    stopped?: true,
+  ) {
     const released: Record<string, unknown>[] = [];
+    const told: string[] = [];
     let turns = 0;
     const wake = createWakeUpRunner({
       queue: {
@@ -175,15 +178,17 @@ describe("跟进（wake_up）", () => {
         get: async () => null,
         direct: async () =>
           ({ id: "c1", threadId: "t1" }) as unknown as AgentChannel,
-        recordActivity: async () => {},
+        recordActivity: async (_actor, _channel, { text }) =>
+          void told.push(text),
       },
       runTurn: async () => {
         turns += 1;
-        return { replyText: "done" };
+        return { replyText: "done", ...(stopped ? { stopped } : {}) };
       },
+      notify: async (_scope, { text }) => void told.push(text),
       quietUntil,
     });
-    return { wake, released, turns: () => turns };
+    return { wake, released, told, turns: () => turns };
   }
 
   test("安静时段里到点：放回队列推迟到时段结束，不算一次尝试，这一轮没有开", async () => {
@@ -203,6 +208,13 @@ describe("跟进（wake_up）", () => {
     expect(released).toHaveLength(0);
     expect(turns()).toBe(1);
     expect(report.ran).toEqual(["wake:1"]);
+  });
+
+  test("本人叫停了这一轮：说了一半的话不当成消息去告诉他", async () => {
+    const { wake, told } = runner(awake, {}, true);
+    const report = await runAsTenant("platform", () => wake.sweep());
+    expect(report).toEqual({ ran: [], skipped: ["wake:1"] });
+    expect(told).toEqual([]);
   });
 
   test("不在安静时段照旧，报告里也没有 deferred 这一项", async () => {
@@ -476,7 +488,10 @@ describe("安静时段的读写接口", () => {
         patch: async () => {
           throw new QuietHoursRefusedError("start equals end");
         },
-      }).request("/api/settings/preferences/quiet-hours", patch({ end: "07:00" })),
+      }).request(
+        "/api/settings/preferences/quiet-hours",
+        patch({ end: "07:00" }),
+      ),
     );
     expect(response.status).toBe(400);
   });
