@@ -4,13 +4,11 @@ import {
   eq,
   exists,
   gt,
-  like,
   lt,
   lte,
   notExists,
   or,
   type SQL,
-  sql,
 } from "drizzle-orm";
 import {
   type AuditStore,
@@ -25,7 +23,6 @@ import {
   sessions,
   subscriptions,
   users,
-  verifications,
   xiongbaoAccountLinks,
 } from "../db/schema";
 import {
@@ -41,6 +38,7 @@ import {
   AccountUnreachableError,
   type AccountUser,
 } from "./client";
+import { voidCodes } from "./codes";
 import { accountEmail, asAccountProvisioner, isAccountEmail } from "./identity";
 import { actAs } from "./link";
 import { hasLiveWork } from "./sign-in";
@@ -190,15 +188,7 @@ export function createAccountService(deps: {
           .returning({ userId: xiongbaoAccountLinks.userId });
         if (open.length === 0) return undefined;
         await transaction.delete(sessions).where(eq(sessions.userId, userId));
-        // 桌面端登录用的一次性码也作废：它只认人，不看发它的那次登录还在不在。
-        await transaction
-          .delete(verifications)
-          .where(
-            and(
-              like(verifications.identifier, "electron:%"),
-              sql`position(${`"userId":${JSON.stringify(userId)}`} in ${verifications.value}) > 0`,
-            ),
-          );
+        await voidCodes(transaction, userId);
         // 跟在那台手机上退出登录一样：不再往它推送回答的内容，重新登录后可以再开。
         await transaction
           .update(pushDevices)

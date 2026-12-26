@@ -19,6 +19,7 @@ import {
   AccountUnreachableError,
   type AccountUser,
 } from "./client";
+import { voidCodes } from "./codes";
 import { isAccountEmail } from "./identity";
 import { workspaceUsed } from "./workspace-use";
 
@@ -518,5 +519,6 @@ async function release(
         ),
       );
   await transaction.delete(sessions).where(eq(sessions.userId, userId));
+  await voidCodes(transaction, userId);
   return undefined;
 }

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
-import { eq, like } from "drizzle-orm";
+import { and, eq, like } from "drizzle-orm";
 import { z } from "zod";
 import { createAuditStore } from "../src/audit";
 import { createAuth } from "../src/auth";
@@ -1116,6 +1116,155 @@ test("删除和到期都清空内容和对话，同一编号不会再开工", as
   for (const row of rows.tasks)
     expect(row).toMatchObject({ request: "", result: null, sources: [] });
   expect(turns).toHaveLength(2);
+});
+
+const writing = (request: string) => ({
+  ...task(request),
+  kind: "document" as const,
+});
+/** 一件任务的对话都还剩哪几个。 */
+const threadsLeft = (userId: string) =>
+  runAsTenant(userId, async () =>
+    (
+      await database
+        .select({ id: threads.id })
+        .from(threads)
+        .where(
+          and(eq(threads.tenantId, userId), like(threads.id, "phone-task-%")),
+        )
+    )
+      .map((each) => each.id)
+      .sort(),
+  );
+/** 那一轮停稳时，把对话整段存一遍。 */
+const saveThread = (userId: string, threadId: string) =>
+  runAsTenant(userId, () =>
+    database
+      .insert(threads)
+      .values({
+        id: threadId,
+        agentId: avatarAgentId(userId),
+        messagesSnapshot: [{ role: "user", content: "要删掉的内容" }],
+      })
+      .onConflictDoNothing(),
+  );
+/** 开工以后停在那里，放行才存对话、收尾。`end`：存完以后怎么收尾。 */
+function heldTurn(end: () => { replyText: string }) {
+  const started = Promise.withResolvers<{ ownerId: string; thread: string }>();
+  const release = Promise.withResolvers<void>();
+  turn = async ({ ownerUserId, threadId }) => {
+    started.resolve({ ownerId: ownerUserId, thread: threadId });
+    await release.promise;
+    await saveThread(ownerUserId, threadId);
+    return end();
+  };
+  return { started: started.promise, release: () => release.resolve() };
+}
+
+const late = () => ({ replyText: "迟到的结果" });
+const early = (): { replyText: string } => {
+  throw new Error("ended early");
+};
+test.each([
+  ["照常答完", late, false],
+  ["出错", early, false],
+  // 跑着它的这个进程没人告诉，那一轮自己走完。
+  ["在别的进程里删的", late, true],
+] as [string, () => { replyText: string }, boolean][])(
+  "删掉正在跑的任务，那一轮之后才存对话（%s）：什么都不留，别人的不动",
+  async (_how, end, elsewhere) => {
+    const [id, other] = [newAccount(), newAccount()];
+    const [call, theirs] = [await clientFor(id), await clientFor(other)];
+    const kept = await theirs("createTask", task("别人的"));
+    await runner.idle();
+    const [userId, otherId] = [await userOf(id), await userOf(other)];
+    const theirThread = `phone-task-${kept.taskId}-1`;
+    await saveThread(otherId, theirThread);
+
+    const held = heldTurn(end);
+    let taskId: string;
+    if (elsewhere) {
+      const here = createPhoneTaskRunner({ ...runnerDeps, beatMs: MINUTE });
+      taskId = (await store.create(userId, writing("要删掉的"))).task.id;
+      await here.kick(userId, taskId);
+      await held.started;
+      expect((await call("deleteTask", { taskId })).deleted).toBe(true);
+      held.release();
+      await here.idle();
+      expect(await threadsLeft(userId)).toEqual([]);
+    } else {
+      taskId = (await call("createTask", task("要删掉的"))).taskId;
+      await held.started;
+      expect((await call("deleteTask", { taskId })).deleted).toBe(true);
+    }
+    held.release();
+    await runner.idle();
+    expect((await call("getTask", { taskId })).error.code).toBe("not_found");
+    expect(await threadsLeft(userId)).toEqual([]);
+
+    // 再删、再清几次都一样。
+    expect((await call("deleteTask", { taskId })).deleted).toBe(true);
+    await store.clearLeftover(userId, taskId);
+    await runner.sweep();
+    expect(await threadsLeft(userId)).toEqual([]);
+    expect(await threadsLeft(otherId)).toEqual([theirThread]);
+    // 拿着别人的任务编号也清不到别人的对话。
+    await store.clearLeftover(userId, kept.taskId);
+    await store.purge(userId, kept.taskId);
+    expect(await threadsLeft(otherId)).toEqual([theirThread]);
+  },
+);
+
+test("存完对话、还没来得及再删，进程就没了或者没删成：重启后和之后的巡查都会清，没删的任务的留着", async () => {
+  const id = newAccount();
+  const call = await clientFor(id);
+  const kept = await call("createTask", task("留着的"));
+  await runner.idle();
+  const userId = await userOf(id);
+  const mine = `phone-task-${kept.taskId}-1`;
+  await saveThread(userId, mine);
+
+  // 这个进程没删成，等于收尾之前就没了。
+  const broken = createPhoneTaskRunner({
+    ...runnerDeps,
+    store: {
+      ...store,
+      clearLeftover: async () => {
+        throw new Error("database is gone");
+      },
+    },
+  });
+  const held = heldTurn(late);
+  const { task: gone } = await store.create(userId, writing("要删掉的"));
+  await broken.kick(userId, gone.id);
+  const { thread } = await held.started;
+  await broken.cancel(userId, gone.id);
+  await store.purge(userId, gone.id);
+  held.release();
+  await broken.idle();
+  expect(await threadsLeft(userId)).toEqual([mine, thread].sort());
+
+  // 重启：新的进程第一次巡查不管是什么时候删的都看；没有再开工。
+  const before = turns.length;
+  const restarted = createPhoneTaskRunner(runnerDeps);
+  await runAsTenant(userId, () =>
+    database
+      .update(phoneTasks)
+      .set({ purgedAt: new Date(Date.now() - 3 * 24 * 60 * MINUTE) })
+      .where(eq(phoneTasks.id, gone.id)),
+  );
+  await restarted.sweep();
+  await restarted.idle();
+  expect(await threadsLeft(userId)).toEqual([mine]);
+  expect(turns).toHaveLength(before);
+
+  // 之后每次巡查都看刚删的，两次开工的对话都清。
+  await call("deleteTask", { taskId: kept.taskId });
+  await saveThread(userId, mine);
+  await saveThread(userId, `phone-task-${kept.taskId}-2`);
+  await restarted.sweep();
+  expect(await threadsLeft(userId)).toEqual([]);
+  expect(await store.purgeLeftovers()).toBe(0);
 });
 
 test("服务断在排队之前，巡查会补上；没人管的收成失败", async () => {

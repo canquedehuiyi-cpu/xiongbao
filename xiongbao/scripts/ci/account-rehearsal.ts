@@ -987,6 +987,30 @@ async function rehearse() {
     ),
     "0\n1",
   );
+  // 正在写的时候删掉：那一轮停稳时会把对话整段再存一遍，存完也得没有。
+  hold();
+  const unwanted = await phone(
+    busy,
+    "createTask",
+    job("document", "慢慢写一份不要的"),
+  );
+  const stored = async () =>
+    sql(
+      `SET app.tenant_id = 'platform'; SELECT count(*) FROM threads WHERE id LIKE 'phone-task-${unwanted.taskId}-%';`,
+    );
+  await until("要删的任务写到一半", 60, stored, (count) => count === "1");
+  const removed = await phone(busy, "deleteTask", { taskId: unwanted.taskId });
+  release();
+  await Bun.sleep(8_000);
+  same(
+    "正在写的任务删掉，对话之后也没有存回来",
+    [
+      removed.deleted,
+      (await phone(busy, "getTask", { taskId: unwanted.taskId })).error?.code,
+      await stored(),
+    ],
+    [true, "not_found", "0"],
+  );
 
   say("# 七、熊宝账号停用、注销");
   const inUse = (await byAccount(late)).open;

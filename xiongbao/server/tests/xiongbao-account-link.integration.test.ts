@@ -44,6 +44,8 @@ import {
   approvalRequests,
   approvalRules,
   auditEvents,
+  channels,
+  identityLinkChallenges,
   phoneTasks,
   pushDevices,
   revokedAccess,
@@ -57,8 +59,12 @@ import {
   workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
+import { chatConnections } from "../src/db/schema/chat-apps";
+import { createChatAppStore } from "../src/delivery/feishu/store";
+import { createDeliveryStore } from "../src/delivery/store";
 import { createDeviceChannel } from "../src/devices/channel";
 import { createDeviceQueue } from "../src/devices/queue";
+import { createDeviceStore } from "../src/devices/store";
 import { createProfileStore } from "../src/people/profile";
 import { createPeopleStore } from "../src/people/store";
 import { createPhoneMcpRoutes } from "../src/phone-tasks/mcp-routes";
@@ -1440,31 +1446,131 @@ test.each([
   SLOW_MS,
 );
 
+/** 桌面端登录：浏览器里发码，桌面端拿码换登录。 */
+function desktopApp() {
+  const verifier = randomUUID() + randomUUID();
+  return {
+    code: async (from: ReturnType<typeof browser>) => {
+      const asked = new URLSearchParams({
+        client_id: "xiongbao-desktop",
+        state: "desktop",
+        code_challenge: createHash("sha256")
+          .update(verifier)
+          .digest("base64url"),
+      });
+      const answer = await from.auths(`/electron/transfer-user?${asked}`, {});
+      expect(answer.status).toBe(200);
+      return (await answer.json()).electron_authorization_code as string;
+    },
+    redeem: async (token: string) => {
+      const desktop = browser();
+      const answer = await desktop.auths("/electron/token", {
+        token,
+        state: "desktop",
+        code_verifier: verifier,
+      });
+      return [answer.ok, await desktop.whoAmI()];
+    },
+  };
+}
+
+test("让出账号的空工作区，以前发的桌面端登录码登不进去", async () => {
+  const id = newAccount();
+  const empty = browser();
+  await empty.enter(ticketFor(id));
+  const emptyId = (await empty.whoAmI()) ?? "";
+  const { code, redeem } = desktopApp();
+  const [first, second] = [await code(empty), await code(empty)];
+  expect(await redeem(first)).toEqual([true, emptyId]);
+  const user = await ready(id);
+  expect((await user.confirm()).status).toBe(200);
+  expect(await redeem(second)).toEqual([false, undefined]);
+});
+
+test("断开前开的配对码和绑定码，断开后都不能用；别人的照常，本人再开的也照常", async () => {
+  const id = newAccount();
+  const user = await ready(id);
+  await user.confirm();
+  const other = await oldUser();
+  const devices = createDeviceStore(database);
+  const chats = createChatAppStore(database);
+  const deliveries = createDeliveryStore(database);
+  const connectionId = await asPlatform(async () => {
+    await database
+      .insert(chatConnections)
+      .values({ id: randomUUID(), platform: "dingtalk", appId: "cut-codes" })
+      .onConflictDoNothing();
+    const [connection] = await database
+      .select({ id: chatConnections.id })
+      .from(chatConnections)
+      .where(eq(chatConnections.platform, "dingtalk"));
+    return connection?.id ?? "";
+  });
+  const open = async (userId: string) => {
+    const agentId = avatarAgentId(userId);
+    const channelId = `cut-codes-${randomUUID()}`;
+    return runAsTenant(userId, async () => {
+      await database
+        .insert(channels)
+        .values({ id: channelId, name: "绑定", description: "" });
+      await database.insert(identityLinkChallenges).values({
+        tokenHash: randomUUID(),
+        provider: "slack",
+        userId,
+        expiresAt: new Date(Date.now() + 5 * MINUTE),
+      });
+      return {
+        userId,
+        pair: (await devices.mintPairCode(userId, userId)).code,
+        chat: (await chats.createLinkCode({ connectionId, userId })).code,
+        delivery: await deliveries.challenge(
+          { ownerUserId: userId, channelId, agentId, threadId: channelId },
+          "slack",
+          null,
+        ),
+      };
+    });
+  };
+  /** 每种码还能不能用。 */
+  const use = async (codes: Awaited<ReturnType<typeof open>>) => {
+    const paired = await devices.redeemPairCode({
+      code: codes.pair,
+      deviceId: randomUUID(),
+      name: "电脑",
+      platform: null,
+    });
+    const chat = await chats.redeemLinkCode({
+      code: codes.chat,
+      connectionId,
+      platform: "dingtalk",
+      platformUserId: randomUUID(),
+    });
+    return runAsTenant(codes.userId, async () => [
+      paired !== null,
+      chat.ok,
+      await deliveries.consumeChallenge(codes.delivery, codes.userId),
+      (
+        await database
+          .select()
+          .from(identityLinkChallenges)
+          .where(eq(identityLinkChallenges.userId, codes.userId))
+      ).length > 0,
+    ]);
+  };
+  const [mine, theirs] = [await open(user.id), await open(other.id)];
+  aigc.accounts.set(id, { userName: "小王", disabled: true });
+  expect(await service.check(id)).toBe("closed");
+  expect(await use(mine)).toEqual([false, false, false, false]);
+  expect(await use(theirs)).toEqual([true, true, true, true]);
+  expect(await use(await open(user.id))).toEqual([true, true, true, true]);
+});
+
 test("断开前拿到的桌面端登录码，断开后换不出新的登录；别人的照常", async () => {
   const id = newAccount();
   const user = await ready(id);
   await user.confirm();
   const other = await oldUser();
-  const verifier = randomUUID() + randomUUID();
-  const code = async (own: typeof user) => {
-    const asked = new URLSearchParams({
-      client_id: "xiongbao-desktop",
-      state: "desktop",
-      code_challenge: createHash("sha256").update(verifier).digest("base64url"),
-    });
-    const answer = await own.auths(`/electron/transfer-user?${asked}`, {});
-    expect(answer.status).toBe(200);
-    return (await answer.json()).electron_authorization_code as string;
-  };
-  const redeem = async (token: string) => {
-    const desktop = browser();
-    const answer = await desktop.auths("/electron/token", {
-      token,
-      state: "desktop",
-      code_verifier: verifier,
-    });
-    return [answer.ok, await desktop.whoAmI()];
-  };
+  const { code, redeem } = desktopApp();
   const [first, second, others] = [
     await code(user),
     await code(user),

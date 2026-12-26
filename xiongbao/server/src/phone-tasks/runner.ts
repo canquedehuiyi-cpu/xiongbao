@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
+import { reasonWithoutStatement } from "../db/query-failure";
 import type { GrantedTool } from "../plugins/tools";
 import { QuotaExceeded, TokenBudgetExceeded } from "../quota/limits";
 import { asPlatform, runAsClaimedTenant, runAsTenant } from "../tenant/context";
@@ -47,6 +48,8 @@ export function createPhoneTaskRunner(deps: {
   /** 这个人的小管家能用的搜索和读网页；他关掉的不在里面。 */
   webTools: (ownerId: string, agentId: string) => Promise<GrantedTool[]>;
   isRevoked: (ownerId: string) => Promise<boolean>;
+  /** 这个对话停稳了：没有在跑的一轮，最后那次存档也写完了。等太久就不等了。 */
+  settled?: (threadId: string) => Promise<unknown>;
   config: Pick<PhoneTasksConfig, "enabled" | "timeoutMs" | "webCalls">;
   beatMs?: number;
 }) {
@@ -55,6 +58,7 @@ export function createPhoneTaskRunner(deps: {
   const running = new Map<string, AbortController>();
   const kicked = new Set<Promise<unknown>>();
   let drains = 0;
+  let lookedBack = false;
 
   /** 搜索和读网页：合起来数次数，记下出现过的网址（来源只认它们）。 */
   async function toolsFor(task: PhoneTask, seen: Set<string>) {
@@ -86,6 +90,7 @@ export function createPhoneTaskRunner(deps: {
 
   async function run(task: PhoneTask, attempt: number, lost: AbortSignal) {
     const { id, ownerUserId } = task;
+    const thread = phoneTaskThread(id, attempt);
     const cancelled = new AbortController();
     const timeout = AbortSignal.timeout(config.timeoutMs);
     running.set(id, cancelled);
@@ -107,7 +112,7 @@ export function createPhoneTaskRunner(deps: {
           tenantId: ownerUserId,
           routineId: `phone-task:${id}`,
           agentId: avatarAgentId(ownerUserId),
-          threadId: phoneTaskThread(id, attempt),
+          threadId: thread,
           instruction: phoneTaskInstruction(task),
           initiator: phoneTaskInitiator(id),
           // 建任务时已经记过次数，也不进任务看板。
@@ -150,6 +155,19 @@ export function createPhoneTaskRunner(deps: {
     } finally {
       clearInterval(beat);
       running.delete(id);
+      // 取消是马上答的，对话要过一会儿才停稳，停稳时整段存一遍。这中间删掉的任务，再删一次；没删到的由巡查补。
+      // 在别的进程里删的，这边不一定知道，所以每次都看。
+      await runAsTenant(ownerUserId, async () => deps.settled?.(thread))
+        .then(() => store.clearLeftover(ownerUserId, id))
+        .catch((error: unknown) =>
+          console.error(
+            JSON.stringify({
+              type: "phone-task-leftover",
+              taskId: id,
+              error: error instanceof Error ? error.name : "UnknownError",
+            }),
+          ),
+        );
     }
   }
 
@@ -228,7 +246,7 @@ export function createPhoneTaskRunner(deps: {
         console.error(
           JSON.stringify({
             type: "phone-task-drain-error",
-            error: error instanceof Error ? error.message : String(error),
+            error: reasonWithoutStatement(error),
           }),
         ),
       )
@@ -279,6 +297,11 @@ export function createPhoneTaskRunner(deps: {
       }
       if (config.enabled) startSoon();
       await store.purgeExpired();
+      // 刚启动时都看一遍，之后只看最近一天删的。
+      await store.purgeLeftovers(
+        lookedBack ? new Date(Date.now() - 24 * 60 * 60_000) : undefined,
+      );
+      lookedBack = true;
       await queue.purge({
         kind: PHONE_TASK_KIND,
         olderThanMs: 24 * 60 * 60_000,

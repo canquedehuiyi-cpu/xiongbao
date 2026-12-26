@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   AbstractAgent,
@@ -11,6 +11,7 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import { type Observable, ReplaySubject } from "rxjs";
 import { createDatabase } from "../src/db/client";
 import {
+  phoneTasks,
   tasks,
   threadRunEvents,
   threadRunLiveness,
@@ -20,7 +21,10 @@ import {
   workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
+import { createPhoneTaskRunner } from "../src/phone-tasks/runner";
+import { createPhoneTaskStore } from "../src/phone-tasks/store";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
+import { createQuotaService } from "../src/quota/limits";
 import {
   INTERRUPTED_CALL,
   INTERRUPTED_NOTICE,
@@ -45,6 +49,7 @@ import {
   RunEventWriter,
 } from "../src/threads/run-event-writer";
 import { asPersonChat } from "../src/threads/unattended-card";
+import { createWorkQueue } from "../src/work/queue";
 import {
   configureSignIn,
   QUEUED_CUT_REASON,
@@ -431,6 +436,73 @@ test("绑定的老用户只断开熊宝：那一刻刚要开跑的，凭邮箱�
   await late.end();
 }, 20_000);
 
+test("删掉正在跑的手机任务：停稳时又存回来的对话也删掉；只取消没删的留着", async () => {
+  const who = await linked("phone-delete");
+  const turns = new PostgresAgentRunner(database);
+  const phoneStore = createPhoneTaskStore({
+    database,
+    quota: createQuotaService(database),
+    config: {
+      perDay: new Map([["default", 9]]),
+      maxActive: 9,
+      retentionDays: 7,
+    },
+  });
+  const begun = new Map<string, ReturnType<typeof start>>();
+  const phone = createPhoneTaskRunner({
+    store: phoneStore,
+    queue: createWorkQueue(database),
+    owner: `phone-delete-${suite}`,
+    // 和真的一样：一取消就答，对话过一会儿才停下。
+    runTurn: ({ threadId, signal }) => {
+      const turn = start(turns, who.id, threadId);
+      turn.push(textTurn(threadId, turn.runId, 2));
+      begun.set(threadId, turn);
+      return new Promise((_, reject) =>
+        signal?.addEventListener("abort", () => {
+          setTimeout(() => void turn.end(), 300);
+          reject(new Error("The headless turn was cancelled."));
+        }),
+      );
+    },
+    settled: (threadId) => turns.settled(threadId),
+    webTools: async () => [],
+    isRevoked: async () => false,
+    config: { enabled: true, timeoutMs: 20_000, webCalls: 1 },
+  });
+  const running = async () => {
+    const { task } = await phoneStore.create(who.id, {
+      requestId: randomUUID(),
+      kind: "document",
+      request: "写一份",
+    });
+    await phone.kick(who.id, task.id);
+    const threadId = `phone-task-${task.id}-1`;
+    await until(async () => (begun.get(threadId)?.seen.length ?? 0) > 0);
+    return { id: task.id, threadId };
+  };
+  const kept = () =>
+    runAsTenant(who.id, async () =>
+      (
+        await database
+          .select({ id: threads.id })
+          .from(threads)
+          .where(eq(threads.tenantId, who.id))
+      ).map(({ id }) => id),
+    );
+  const [deleted, cancelled] = [await running(), await running()];
+  await phone.cancel(who.id, deleted.id);
+  await phoneStore.purge(who.id, deleted.id);
+  await phone.cancel(who.id, cancelled.id);
+  await phone.idle();
+  // 答「删好了」的时候它还在写；都收尾了才算跑完。
+  expect(begun.get(deleted.threadId)?.ended).toBe(true);
+  expect(await kept()).toEqual([cancelled.threadId]);
+  await runAsTenant(who.id, () =>
+    database.delete(phoneTasks).where(eq(phoneTasks.ownerUserId, who.id)),
+  );
+}, 20_000);
+
 test("断开前就排着队的：断开以后轮到了不跑，账号恢复了也不跑；一项里还没轮到的员工也不跑；断开以后才排进来的照常", async () => {
   const who = await linked("linked-queued");
   const runner = new PostgresAgentRunner(database);
@@ -664,6 +736,44 @@ describe("a turn is written while it runs", () => {
     ).toBe(true);
     expect((await headerOf(tenant, `huge-${suite}`))?.eventCount).toBe(total);
   }, 60_000);
+
+  test("a write that collides with the thread's deletion says why in the log, without what was said", async () => {
+    const tenant = await person("unlogged");
+    const threadId = `thread-unlogged-${suite}`;
+    const writer = new RunEventWriter(database, {
+      tenant,
+      threadId,
+      runId: `unlogged-${suite}`,
+      agentId: "worker",
+      startedAt: Date.now(),
+    });
+    const say = (delta: string) =>
+      writer.push({
+        type: EventType.TEXT_MESSAGE_CONTENT,
+        messageId: "m",
+        delta,
+      } as BaseEvent);
+    say("one ");
+    await writer.flush();
+    await runAsTenant(tenant, () =>
+      database.delete(threads).where(eq(threads.id, threadId)),
+    );
+    const logged = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      say("a private sentence");
+      writer.push({
+        type: EventType.TEXT_MESSAGE_END,
+        messageId: "m",
+      } as BaseEvent);
+      await writer.flush();
+      const lines = Bun.inspect(logged.mock.calls);
+      expect(lines).toContain("thread persistence failed");
+      expect(lines).toContain("violates foreign key constraint");
+      expect(lines).not.toContain("private");
+    } finally {
+      logged.mockRestore();
+    }
+  });
 
   test("one write of everything and a write in pieces store the same rows", async () => {
     const tenant = await person("same");

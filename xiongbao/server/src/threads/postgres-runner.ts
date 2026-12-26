@@ -34,6 +34,7 @@ import {
   takeLocalRunTicket,
 } from "../approvals/continuation-target-local";
 import type { Database } from "../db/client";
+import { loggable } from "../db/query-failure";
 import {
   tasks,
   threadRunEvents,
@@ -1529,7 +1530,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     try {
       snapshot = this.peekMessages(threadId);
     } catch (error) {
-      console.error("thread persistence failed", threadId, error);
+      console.error("thread persistence failed", threadId, loggable(error));
     }
     const out =
       writer ??
@@ -1578,7 +1579,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       this.loadStored(tenant),
     ).catch((error: unknown) => {
       if (tenantLoads.get(tenant) === load) tenantLoads.delete(tenant);
-      console.error("thread hydration failed", error);
+      console.error("thread hydration failed", loggable(error));
     });
     tenantLoads.set(tenant, load);
     return load;
@@ -1869,6 +1870,23 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     }
     if (!isTenantFramed()) return false;
     return this.isRemotelyRunning(request.threadId);
+  }
+
+  /**
+   * Resolves once no turn runs here on the caller's own thread and what the last one said is written:
+   * true then, false when `waitMs` passed first. A stop answers at once and the stopped turn still writes
+   * the thread as it ends, so whoever deletes the thread waits for this first. Turns on another replica
+   * are not waited for.
+   */
+  async settled(threadId: string, waitMs = 30_000): Promise<boolean> {
+    if (threadOwners.get(threadId) !== currentTenant()) return true;
+    const end = Date.now() + waitMs;
+    while (entering(threadId) || storeRunning(threadId)) {
+      if (Date.now() >= end) return false;
+      await Bun.sleep(100);
+    }
+    await whenThreadPersisted(threadId);
+    return true;
   }
 
   /**

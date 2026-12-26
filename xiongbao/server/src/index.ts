@@ -320,6 +320,7 @@ import {
   resolveModelApiKey,
 } from "./credentials";
 import { createDatabase } from "./db/client";
+import { reasonWithoutStatement } from "./db/query-failure";
 import { ROLE_FACTS_SQL } from "./db/rls-role";
 import {
   agents,
@@ -5468,6 +5469,7 @@ await startupLifecycle.run(async (startup) => {
       queue: createWorkQueue(database),
       owner: workOwner("phone-tasks"),
       runTurn: phoneTaskTurnRunner,
+      settled: (threadId) => localThreadRunner.settled(threadId),
       config: config.phoneTasks,
       isRevoked: async (ownerId) =>
         accountService
@@ -5511,10 +5513,7 @@ await startupLifecycle.run(async (startup) => {
               console.error(
                 JSON.stringify({
                   type: "xiongbao-account-sweep-error",
-                  error:
-                    each.reason instanceof Error
-                      ? each.reason.message
-                      : String(each.reason),
+                  error: reasonWithoutStatement(each.reason),
                 }),
               );
         }, 60_000),
