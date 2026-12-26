@@ -918,7 +918,11 @@ describe("desktop write gate", () => {
         send: () => {},
       } as never,
       { isCurrent: slowly, heartbeat: slowly } as unknown as DeviceStore,
-      { flush: async () => undefined, heard: () => undefined } as never,
+      {
+        flush: async () => undefined,
+        isAttached: () => true,
+        heard: () => undefined,
+      } as never,
       JSON.stringify({
         type: "heartbeat",
         roots: [],
@@ -981,6 +985,7 @@ describe("desktop write gate", () => {
     } as unknown as DeviceStore;
     const channel = {
       flush: async () => undefined,
+      isAttached: () => true,
       heard: () => undefined,
     } as never;
     const beat = (desktopStopped?: unknown) =>
