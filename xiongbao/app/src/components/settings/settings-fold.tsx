@@ -14,7 +14,7 @@ const EVERYONE: SectionAudience = { who: "everyone", edition: "both" };
  * 设置话题页上收起来的一组节：多数人用不到的（高级设置），和管理员替团队管的。标题和一句说明一直在，
  * 点开才看得到里面的节；默认收着，让一页只剩这个人自己用得着的几项。
  *
- * 收着时里面照样画，只是带 `hidden`：读屏、键盘和查找都碰不到它，展开时不用再等读取。
+ * 收着时里面照样画，只是带 `hidden`：读屏、键盘和查找都碰不到它，展开时不用再等读取。`notice` 是里面的事里收起来也要看得到的风险提示，一直画在标题下面。
  *
  * `anchors` 是里面每一节的 `id`。地址带着其中一个锚点来（旧链接、子页的返回），这一组就自己展开，
  * `useAnchorScroll` 才滚得到那一节。需要人处理的事（风险、待核查）不要放进来，要留在外面。
@@ -25,6 +25,7 @@ export function SettingsFold({
   children,
   className,
   description,
+  notice,
   title,
 }: {
   anchors: readonly string[];
@@ -32,6 +33,7 @@ export function SettingsFold({
   children: ReactNode;
   className?: string;
   description: ReactNode;
+  notice?: ReactNode;
   title: string;
 }) {
   const current = useSettingsAudience();
@@ -71,6 +73,7 @@ export function SettingsFold({
           />
         </button>
       </h2>
+      {notice}
       {/* 收起来的第一节不再隔开 48px：它紧跟在展开它的那一行下面。 */}
       <div className="[&>*:first-child]:mt-6" hidden={!open} id={contentId}>
         {children}

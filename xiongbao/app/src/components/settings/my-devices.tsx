@@ -2,15 +2,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { PageSection } from "@/components/layout/page-shell";
 import { Button } from "@/components/ui/button";
-import {
-  Item,
-  ItemActions,
-  ItemContent,
-  ItemDescription,
-  ItemTitle,
-} from "@/components/ui/item";
 import { Switch } from "@/components/ui/switch";
 import { productName } from "@/lib/brand";
+import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
+import { deviceAbilities, platformName } from "@/lib/devices/abilities";
 import {
   mintPairCodeMutationOptions,
   removeDeviceMutationOptions,
@@ -20,6 +15,7 @@ import {
 import {
   type DeviceActionReview,
   deviceActionsQueryOptions,
+  deviceKeys,
   devicesQueryOptions,
   type RegisteredDevice,
 } from "@/lib/devices/queries";
@@ -30,12 +26,28 @@ function runnerCommand(server: string, code: string): string {
   return `bun runner/src/index.ts --server ${server} --pair ${code}`;
 }
 
+/** 配对时记下的样子：哪些电脑已经在、各自上次配对的时间。之后多出来或变了的那台，就是刚连上的。 */
+type Pairing = {
+  code: string;
+  expiresAt: string;
+  before: Record<string, string | undefined>;
+};
+
+const pairedAtById = (devices: readonly RegisteredDevice[]) =>
+  Object.fromEntries(devices.map((device) => [device.id, device.pairedAt]));
+
+/**
+ * 我的设备（2026-12-26 改版）：先说哪台电脑连着、员工能用它做什么、还缺什么；配对别的电脑排在后面，只有一台
+ * 都没有时才是主要的一步。连接方式、源码命令、核查记录收在「技术细节」里。结果不明和「只读免审」这两样风险一直
+ * 写在外面，不收起来。
+ *
+ * 在设备端自己的窗口里打开这一页时，这台电脑的连接由设备端来问（`ConnectThisComputer`），不用抄配对码。
+ */
 export function MyDevices() {
   const queryClient = useQueryClient();
-  const devices = useQuery(devicesQueryOptions());
+  const employeesRunOn = useQuery(deploymentCapabilitiesQueryOptions()).data
+    ?.employeesRunOn;
   const mint = useMutation(mintPairCodeMutationOptions());
-  const remove = useMutation(removeDeviceMutationOptions(queryClient));
-  const [reviewing, setReviewing] = useState<string | null>(null);
 
   /*
    * The code lives in component state and nowhere else.
@@ -44,167 +56,83 @@ export function MyDevices() {
    * outlive the screen it was minted on and be served again by a cache hit. Leaving this screen, or
    * reloading it, drops it — which is the same lifetime the code has on the server.
    */
-  const [pairing, setPairing] = useState<{
-    code: string;
-    expiresAt: string;
-  } | null>(null);
+  const [pairing, setPairing] = useState<Pairing | null>(null);
+  const devices = useQuery({
+    ...devicesQueryOptions(),
+    // 有人正看着配对码等结果，问得勤一些。
+    ...(pairing ? { refetchInterval: 3_000 } : {}),
+  });
+  const list = devices.data ?? [];
+  const joined = pairing
+    ? list.find(
+        (device) =>
+          !(device.id in pairing.before) ||
+          pairing.before[device.id] !== device.pairedAt,
+      )
+    : undefined;
 
-  const error = devices.error ?? mint.error ?? remove.error;
+  const startPairing = () =>
+    mint.mutate(undefined, {
+      onSuccess: (minted) =>
+        setPairing({
+          ...minted,
+          before: pairedAtById(
+            queryClient.getQueryData<RegisteredDevice[]>(deviceKeys.list()) ??
+              [],
+          ),
+        }),
+    });
+
+  const error = devices.error ?? mint.error;
+  const none = devices.data !== undefined && list.length === 0;
 
   return (
     <PageSection
-      description="员工在上面干活的那些机器。每台都主动向外连接这个部署、自己不监听任何端口，所以既不用开入站端口，也就能在防火墙和网络地址转换后面正常工作。"
+      description={
+        employeesRunOn === "device"
+          ? "员工在你连接的电脑上干活。电脑关机或断网时，要用到它的事会等它回来。"
+          : "聊天不需要连接电脑。任务要用到你电脑上的窗口、文件夹或应用时，再连接。"
+      }
       id="my-devices"
       title="我的设备"
     >
       <div className="mt-4 flex flex-col gap-3">
+        {list.map((device) => (
+          <DeviceCard
+            device={device}
+            employeesRunOn={employeesRunOn}
+            key={device.id}
+          />
+        ))}
+        {none ? (
+          <p className="text-muted-foreground text-sm">
+            {employeesRunOn === "device"
+              ? "还没有连接电脑。可以先聊天，要员工动手做事时再连接一台。"
+              : "还没有连接电脑，不影响聊天。"}
+          </p>
+        ) : null}
+
         {pairing ? (
-          <div className="grid gap-2 rounded-lg border border-border bg-card p-3">
-            <p className="font-medium text-sm">
-              在那台电脑的「{productName()}{" "}
-              设备端」里填写下面两项，然后点「配对」。
-            </p>
-            {/*
-             * The two fields the desktop app asks for, each on its own.
-             *
-             * This used to show only the source-checkout command, and the first real pairing
-             * (2026-11-06) pasted that whole line into the app's code field, which refuses anything
-             * with a space in it. The app is how a person pairs now; the command stays below for a
-             * machine that runs the runner from a checkout.
-             */}
-            <dl className="grid grid-cols-[auto_1fr] items-center gap-x-3 gap-y-1 text-sm">
-              <dt className="text-muted-foreground">服务器地址</dt>
-              <dd>
-                <code className="break-all rounded bg-foreground/5 px-1.5 py-0.5 font-mono">
-                  {window.location.origin}
-                </code>
-              </dd>
-              <dt className="text-muted-foreground">配对码</dt>
-              <dd>
-                <code className="rounded bg-foreground/5 px-1.5 py-0.5 font-mono text-base tracking-widest">
-                  {pairing.code}
-                </code>
-              </dd>
-            </dl>
-            <details className="text-xs">
-              <summary className="cursor-pointer text-muted-foreground">
-                从源码运行设备端（开发者）
-              </summary>
-              <code className="mt-1 block break-all rounded bg-foreground/5 p-2 font-mono">
-                {runnerCommand(window.location.origin, pairing.code)}
-              </code>
-            </details>
-            <p className="text-muted-foreground text-xs">
-              配对码在{relativeTime(pairing.expiresAt)}
-              之前有效，只能用于一台机器。之后运行器会保存自己的设备令牌，不再需要配对码。
-            </p>
-            <div className="flex flex-wrap gap-2">
-              <Button
-                onClick={() => setPairing(null)}
-                size="sm"
-                variant="outline"
-              >
-                完成
-              </Button>
-            </div>
-          </div>
+          <PairingCard
+            joined={joined}
+            onClose={() => setPairing(null)}
+            pairing={pairing}
+          />
         ) : (
           <div className="flex flex-wrap items-center gap-3">
             <Button
               disabled={mint.isPending}
-              onClick={() => mint.mutate(undefined, { onSuccess: setPairing })}
+              onClick={startPairing}
               size="sm"
-              variant="outline"
+              variant={none ? "default" : "outline"}
             >
-              {mint.isPending ? "正在生成配对码…" : "配对一台设备"}
+              {mint.isPending
+                ? "正在生成配对码…"
+                : list.length > 0
+                  ? "配对另一台电脑"
+                  : "配对一台电脑"}
             </Button>
-            {devices.data?.length ? (
-              <p className="text-muted-foreground text-xs">
-                新机器用新的配对码；旧机器重新配对会覆盖原来的记录。
-              </p>
-            ) : null}
           </div>
-        )}
-
-        {devices.isPending ? null : devices.data?.length ? (
-          <div className="flex flex-col gap-2">
-            {devices.data.map((device) => (
-              <Item key={device.id} size="sm" variant="outline">
-                <ItemContent>
-                  <ItemTitle>
-                    <span className="flex items-center gap-2">
-                      <span
-                        aria-hidden
-                        className={
-                          device.online
-                            ? "size-2 rounded-full bg-emerald-500"
-                            : "size-2 rounded-full bg-muted-foreground/40"
-                        }
-                      />
-                      {device.name}
-                    </span>
-                  </ItemTitle>
-                  <ItemDescription>
-                    <span>
-                      {device.online
-                        ? "在线"
-                        : device.lastSeenAt
-                          ? `最后在线 ${relativeTime(device.lastSeenAt)}`
-                          : "从未上线"}
-                    </span>
-                    {device.platform ? <span>· {device.platform}</span> : null}
-                    {device.queued ? (
-                      <span>· {device.queued} 项等待执行</span>
-                    ) : null}
-                    {device.apps?.length ? (
-                      <span>
-                        · 本机应用：
-                        {device.apps.map((app) => app.name).join("、")}
-                      </span>
-                    ) : null}
-                    {device.uncertain ? (
-                      <span className="text-destructive">
-                        · {device.uncertain}{" "}
-                        项结果不明，已暂停自动执行，请在设备上核查
-                      </span>
-                    ) : null}
-                  </ItemDescription>
-                </ItemContent>
-                <ItemActions>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() =>
-                      setReviewing(reviewing === device.id ? null : device.id)
-                    }
-                  >
-                    {device.uncertain ? "核查并恢复" : "核查记录"}
-                  </Button>
-                  <Button
-                    aria-label={`移除 ${device.name}`}
-                    disabled={remove.isPending}
-                    onClick={() => remove.mutate(device.id)}
-                    size="sm"
-                    variant="outline"
-                  >
-                    移除
-                  </Button>
-                </ItemActions>
-                {device.apps?.some(
-                  (app) => typeof app.trustReadOnly === "boolean",
-                ) ? (
-                  <DeviceApps device={device} />
-                ) : null}
-                {reviewing === device.id ? (
-                  <DeviceReviews id={device.id} />
-                ) : null}
-              </Item>
-            ))}
-          </div>
-        ) : (
-          <p className="text-muted-foreground text-sm">
-            还没有设备。员工只能跑在你在这里配对过的机器上。
-          </p>
         )}
 
         {error ? (
@@ -214,6 +142,239 @@ export function MyDevices() {
         ) : null}
       </div>
     </PageSection>
+  );
+}
+
+/** 一台配对过的电脑：连没连着、员工能用它做什么、还缺什么，要人处理的风险，移除，最后是收起来的技术细节。 */
+function DeviceCard({
+  device,
+  employeesRunOn,
+}: {
+  device: RegisteredDevice;
+  employeesRunOn: "cloud" | "device" | undefined;
+}) {
+  const queryClient = useQueryClient();
+  const remove = useMutation(removeDeviceMutationOptions(queryClient));
+  const [reviewing, setReviewing] = useState(false);
+  const { can, missing } = deviceAbilities(device, employeesRunOn);
+  const platform = platformName(device.platform);
+  return (
+    <div
+      className="grid gap-3 rounded-lg border border-border bg-card p-4 text-sm"
+      data-device={device.id}
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="flex items-center gap-2 font-medium">
+            <span
+              aria-hidden
+              className={
+                device.online
+                  ? "size-2 shrink-0 rounded-full bg-emerald-500"
+                  : "size-2 shrink-0 rounded-full bg-muted-foreground/40"
+              }
+            />
+            <span className="min-w-0 break-words">{device.name}</span>
+          </h3>
+          <p className="mt-0.5 flex flex-wrap gap-x-1 text-muted-foreground">
+            <span>
+              {device.online
+                ? "已连接"
+                : device.lastSeenAt
+                  ? `不在线，最后在线 ${relativeTime(device.lastSeenAt)}`
+                  : "还没有连上过"}
+            </span>
+            {platform ? <span>· {platform}</span> : null}
+            {device.queued ? <span>· {device.queued} 项等待执行</span> : null}
+          </p>
+        </div>
+        <Button
+          aria-label={`移除 ${device.name}`}
+          disabled={remove.isPending}
+          onClick={() => remove.mutate(device.id)}
+          size="sm"
+          variant="outline"
+        >
+          移除
+        </Button>
+      </div>
+
+      {device.uncertain ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2">
+          <p className="min-w-0 flex-1 basis-60">
+            {device.uncertain}{" "}
+            项结果不明，已暂停自动执行。请在这台电脑上核查实际结果，再恢复。
+          </p>
+          <Button
+            onClick={() => setReviewing(!reviewing)}
+            size="sm"
+            variant="outline"
+          >
+            核查并恢复
+          </Button>
+        </div>
+      ) : null}
+      {/* 只有一个位置：核查完最后一项，「已保存」那句还在眼前，不跟着上面的提示一起消失。 */}
+      {reviewing ? <DeviceReviews id={device.id} /> : null}
+
+      {device.online ? null : (
+        <p>
+          打开这台电脑上的「{productName()}{" "}
+          设备端」，它会自动连上，不用重新配对。
+        </p>
+      )}
+      <div>
+        <p className="font-medium">
+          {device.online ? "员工现在可以" : "连上以后，员工可以"}
+        </p>
+        <ul className="mt-1 list-disc space-y-1 pl-5 text-muted-foreground">
+          {can.map((line) => (
+            <li key={line}>{line}</li>
+          ))}
+        </ul>
+      </div>
+      {missing.length > 0 ? (
+        <div>
+          <p className="font-medium">还缺什么</p>
+          <ul className="mt-1 list-disc space-y-1 pl-5 text-muted-foreground">
+            {missing.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {device.apps?.some((app) => typeof app.trustReadOnly === "boolean") ? (
+        <DeviceApps device={device} />
+      ) : null}
+      {remove.error ? (
+        <p className="text-destructive" role="alert">
+          {remove.error.message}
+        </p>
+      ) : null}
+
+      <details className="text-xs">
+        <summary className="cursor-pointer text-muted-foreground">
+          技术细节
+        </summary>
+        <div className="mt-2 grid gap-2 text-muted-foreground">
+          <p>
+            这台电脑主动连到{productName()}
+            ，自己不开放任何端口，在公司或家里的网络后面也能用，不用改路由器设置。
+          </p>
+          <p>设备编号：{device.deviceId}</p>
+          {device.uncertain ? null : (
+            <div>
+              <Button
+                onClick={() => setReviewing(!reviewing)}
+                size="sm"
+                variant="outline"
+              >
+                核查记录
+              </Button>
+            </div>
+          )}
+        </div>
+      </details>
+    </div>
+  );
+}
+
+/** 要抄到设备端里的一个值：单独一格，旁边能复制。 */
+function CopyValue({ label, value }: { label: string; value: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2_000);
+    } catch {
+      // 浏览器不让写剪贴板时，字就在旁边，可以手动选中。
+      setCopied(false);
+    }
+  };
+  return (
+    <>
+      <dt className="text-muted-foreground">{label}</dt>
+      <dd className="flex flex-wrap items-center gap-2">
+        {/* 单独一个元素只装这个值：设备端的配对码一栏不收带空格的内容。 */}
+        <code className="break-all rounded bg-foreground/5 px-1.5 py-0.5 font-mono">
+          {value}
+        </code>
+        <Button
+          aria-label={`复制${label}`}
+          onClick={() => void copy()}
+          size="sm"
+          variant="outline"
+        >
+          {copied ? "已复制" : "复制"}
+        </Button>
+      </dd>
+    </>
+  );
+}
+
+/** 配对码那张卡片。那台电脑一连上，它自己说「已连接」，不用人猜成没成。 */
+function PairingCard({
+  joined,
+  onClose,
+  pairing,
+}: {
+  joined: RegisteredDevice | undefined;
+  onClose: () => void;
+  pairing: Pairing;
+}) {
+  if (joined)
+    return (
+      <div
+        className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card p-4 text-sm"
+        role="status"
+      >
+        <p className="font-medium">「{joined.name}」已经连接，可以用了。</p>
+        <Button onClick={onClose} size="sm">
+          完成
+        </Button>
+      </div>
+    );
+  return (
+    <div className="grid gap-3 rounded-lg border border-border bg-card p-4 text-sm">
+      <p className="font-medium">
+        在那台电脑上打开「{productName()} 设备端」，在里面填写下面两项。
+      </p>
+      {/*
+       * The two fields the desktop app asks for, each on its own.
+       *
+       * This used to show only the source-checkout command, and the first real pairing
+       * (2026-11-06) pasted that whole line into the app's code field, which refuses anything
+       * with a space in it. The app is how a person pairs now; the command stays below for a
+       * machine that runs the runner from a checkout.
+       */}
+      <dl className="grid grid-cols-[auto_1fr] items-center gap-x-3 gap-y-2">
+        <CopyValue label="服务器地址" value={window.location.origin} />
+        <CopyValue label="配对码" value={pairing.code} />
+      </dl>
+      <p className="text-muted-foreground">
+        配对码在{" "}
+        {new Date(pairing.expiresAt).toLocaleTimeString("zh-CN", {
+          hour: "2-digit",
+          minute: "2-digit",
+        })}{" "}
+        前有效，只能用一次。那台电脑连上后，这里会自动显示。
+      </p>
+      <details className="text-xs">
+        <summary className="cursor-pointer text-muted-foreground">
+          从源码运行设备端（开发者）
+        </summary>
+        <code className="mt-1 block break-all rounded bg-foreground/5 p-2 font-mono">
+          {runnerCommand(window.location.origin, pairing.code)}
+        </code>
+      </details>
+      <div>
+        <Button onClick={onClose} size="sm" variant="outline">
+          取消
+        </Button>
+      </div>
+    </div>
   );
 }
 
