@@ -428,6 +428,7 @@ tests/dictation-provider.test.ts
 tests/dictation-routes.test.ts
 tests/dingtalk-wecom-channel.test.ts
 tests/directory-cache.test.ts
+tests/directory-first-sign-in.integration.test.ts
 tests/dockerfile-coding-tools.test.ts
 tests/dockerfile-runtime-tree.test.ts
 tests/drizzle-column-mappers.test.ts

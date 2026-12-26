@@ -734,6 +734,7 @@ A directory such as Okta or Entra ID can create, update and remove people throug
 | `SCIM_BEARER_TOKEN`      | The token the directory sends as a bearer token. Setting it switches SCIM on.                              |
 | `SCIM_BEARER_TOKEN_NEXT` | Optional second token accepted beside the first, so the directory can move to a new one before the old one is removed. |
 | `SCIM_CONNECTION_ID`     | The name of the directory connection. Defaults to `directory`.                                             |
+| `SCIM_SIGN_IN_PROVIDER`  | Which company sign-in the directory's people use, when there are several: `okta`, `microsoft`, or the id a SAML or OIDC provider was registered under. With only one company sign-in it is that one. |
 
 A person the directory creates gets the `user` role, or `admin` when their address is in
 `INITIAL_ADMIN_EMAILS`, and still signs in through the company's identity provider: SCIM creates no
@@ -742,6 +743,27 @@ and network policies read. Deactivating or deleting someone in the directory end
 deny-lists the address, retires the connector credentials they granted and their linked accounts
 (see Linked accounts), and stops their Bots' computers. Reactivating them lifts a deny-list entry
 SCIM wrote, never one an administrator wrote.
+
+**The directory and the sign-in have to call a person by the same id.** The first time somebody the
+directory created signs in, they are matched by the `externalId` the directory sent, never by their
+address: an address can pass to somebody else, and any provider can claim one. So `externalId` has to
+be the id the sign-in carries, and an id with an `@` in it is not accepted as one.
+
+| Company sign-in                                  | `externalId` has to equal                                                                 |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| Okta, or another OIDC provider                   | The ID token's `sub`. Okta uses its own user id for both.                                 |
+| Microsoft Entra, by OIDC                         | The person's object id. In the provisioning mappings, map `objectId` to `externalId`; the mapping Entra starts with sends the mail nickname. |
+| SAML                                             | The `NameID`. In Entra, set the unique user identifier to `user.objectid` as well.        |
+
+Change these before the directory sends its first people, or have it send them again afterwards. Google,
+GitHub and Microsoft open to every tenant (`common`, `organizations`, `consumers`) are nobody's
+directory, and do not let its people in.
+
+A sign-in that uses an address the directory manages without proving to be that person is refused with
+`directory_person_not_matched`, and one for somebody deactivated or deleted there with
+`directory_person_inactive`. With Okta or Microsoft set in the environment the first can also read
+`account_not_linked`. Each is on the audit trail as `session.refused`, with what did not match. With
+SCIM on, a registered OIDC provider also has to return an ID token.
 
 ## One Bot handing work to another
 

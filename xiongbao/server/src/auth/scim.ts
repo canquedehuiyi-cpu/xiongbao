@@ -5,8 +5,8 @@
  * the bearer token in `SCIM_BEARER_TOKEN`. From then on:
  *
  * - Creating a user there creates the XiongBao user, with the `user` role (or `admin` for an address
- *   in INITIAL_ADMIN_EMAILS). They still sign in through the company's SSO; SCIM never creates a
- *   password or any other way in.
+ *   in INITIAL_ADMIN_EMAILS). They still sign in through the company's SSO, which is matched to them
+ *   in `directory-sign-in.ts`; SCIM never creates a password or any other way in.
  * - Group membership there becomes `users.groups` here, which is what per-group capability switches
  *   and per-group network policies read (and what `channels.allowed_groups` was always waiting for).
  * - Deactivating or deleting the user there ends their sessions (the plugin does that) and, here,
@@ -33,6 +33,8 @@ export function scimStatus(env: Record<string, string | undefined>) {
   return {
     configured,
     connectionId: env.SCIM_CONNECTION_ID?.trim() || "directory",
+    /** Which company sign-in the directory's people use, when there are several. */
+    signInProvider: env.SCIM_SIGN_IN_PROVIDER?.trim() || undefined,
     baseUrl: base ? `${base}/api/auth/scim/v2` : null,
     rotating: Boolean(env.SCIM_BEARER_TOKEN_NEXT?.trim()),
   };

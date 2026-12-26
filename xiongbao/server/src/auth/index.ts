@@ -4,7 +4,7 @@ import { expo } from "@better-auth/expo";
 import { scim } from "@better-auth/scim";
 import { sso } from "@better-auth/sso";
 import { LEGACY_NATIVE_APP_SCHEME } from "@xiongbao/shared/legacy-names";
-import { betterAuth } from "better-auth";
+import { betterAuth, type DBAdapter } from "better-auth";
 import { APIError } from "better-auth/api";
 import { genericOAuth, okta } from "better-auth/plugins";
 import { and, eq, sql } from "drizzle-orm";
@@ -45,10 +45,15 @@ import {
   accountSignInPlugin,
 } from "../xiongbao-account/session";
 import { markSession } from "../xiongbao-account/sign-in";
+import {
+  createDirectorySignIn,
+  type DirectoryArrival,
+  type DirectoryRefusal,
+} from "./directory-sign-in";
 import { DOMAIN_REFUSAL_MESSAGE, emailDomainAllowed } from "./email-domain";
 import { encryptSsoConfig } from "./encrypt-sso-config";
 import { applyConfiguredAdmin, isConfiguredAdmin, seedRole } from "./roles";
-import { recordProvisioned, scimOptions } from "./scim";
+import { recordProvisioned, scimOptions, scimStatus } from "./scim";
 
 /** Answered when a provider sign-in would join an unverified password account with the same address. */
 export const LINK_REFUSAL_MESSAGE =
@@ -196,6 +201,28 @@ export function mapEntraProfile(profile: Record<string, unknown>) {
   return { email };
 }
 
+type AccountKey = { issuer: string; accountId: string };
+
+/** What `joinDirectoryPerson` needs of Better Auth's context. */
+type Storage = {
+  adapter: DBAdapter;
+  internalAdapter: {
+    findAccountByKey(key: AccountKey): Promise<unknown>;
+    createAccount(
+      account: AccountKey & { providerId: string; userId: string },
+    ): Promise<unknown>;
+  };
+};
+
+/** What Okta or Microsoft calls whoever signed in, in the form a directory sends it. */
+function personIdOf(
+  providerId: string | undefined,
+  profile: Record<string, unknown> | undefined,
+): string | undefined {
+  const id = providerId === "microsoft" ? profile?.oid : profile?.sub;
+  return typeof id === "string" ? id : undefined;
+}
+
 export function createAuth(
   config: DeploymentConfig,
   database: Database,
@@ -332,6 +359,114 @@ export function createAuth(
   };
 
   /*
+   * Providers whose address the configured administrator list may trust without a verified flag.
+   *
+   * Entra omits `email_verified` by default, so on an Entra-only deployment the list would otherwise
+   * promote nobody and leave nobody able to promote anyone. A single-tenant directory is the
+   * deployment's own, so its address is its administrator's word; `common`, `organizations` and
+   * `consumers` admit any tenant, whose administrator can write any address, so they are not.
+   * Providers registered through the SSO plugin are trusted in `applyConfiguredAdmin` itself.
+   */
+  const microsoftTenant = authConfig.microsoft?.tenantId.trim().toLowerCase();
+  const addressVouchingProviders: string[] =
+    microsoftTenant &&
+    !["common", "organizations", "consumers"].includes(microsoftTenant)
+      ? ["microsoft"]
+      : [];
+
+  /**
+   * Better Auth's own storage, once it exists: `joinDirectoryPerson` writes through the same hooks
+   * every other account is written through.
+   */
+  let storage: () => Promise<Storage>;
+
+  const recordDirectoryRefusal = (
+    arrival: DirectoryArrival,
+    refusal: DirectoryRefusal,
+  ) =>
+    record(auditStore, {
+      eventType: "session.refused",
+      targetType: "person",
+      payload: {
+        email: arrival.email,
+        provider: arrival.providerId,
+        reason: refusal.reason,
+      },
+    });
+
+  /** Whose account a sign-in opens when the directory made one, on a deployment that has one. */
+  const directory = scimPluginOptions
+    ? createDirectorySignIn({
+        ...scimStatus(process.env),
+        companyProviders: [
+          ...(authConfig.okta ? ["okta"] : []),
+          ...addressVouchingProviders,
+        ],
+        onRefused: recordDirectoryRefusal,
+      })
+    : undefined;
+
+  /**
+   * The same for the company sign-ins set in the environment, Okta and Microsoft.
+   *
+   * Better Auth's social sign-in has no `resolveUser`: it signs in whoever the account on file belongs
+   * to. So the account is put on file first, from the profile the provider has just proven, and
+   * nothing else about the sign-in changes. Without a match nothing is written, and the sign-in is
+   * refused by the rules for an address that is taken, or in `validateUserInfo` below.
+   */
+  const joinDirectoryPerson = async (
+    providerId: string,
+    issuer: unknown,
+    accountId: unknown,
+    email: unknown,
+  ): Promise<void> => {
+    if (!directory) return;
+    if (typeof issuer !== "string" || typeof accountId !== "string") return;
+    const arrival: DirectoryArrival = {
+      via: "oauth",
+      providerId,
+      personId: accountId,
+      email: typeof email === "string" ? email : undefined,
+    };
+    try {
+      const { adapter, internalAdapter } = await storage();
+      const key = { issuer, accountId };
+      if (await internalAdapter.findAccountByKey(key)) return;
+      const userId = await adapter.transaction((database) =>
+        directory.personOf(arrival, database),
+      );
+      if (userId) {
+        await internalAdapter.createAccount({ ...key, providerId, userId });
+        return;
+      }
+      const refusal = await directory.refusal(arrival, adapter);
+      if (refusal) await recordDirectoryRefusal(arrival, refusal);
+    } catch (error) {
+      // Not joined, so refused. Said here because the refusal itself will not say why.
+      console.error(
+        JSON.stringify({
+          type: "directory-sign-in-join-failed",
+          provider: providerId,
+          error: String(error),
+        }),
+      );
+    }
+  };
+
+  const joiningDirectory = (provider: ReturnType<typeof okta>) => ({
+    ...provider,
+    mapProfileToUser: async (profile: Record<string, unknown>) => {
+      await joinDirectoryPerson(
+        provider.providerId,
+        provider.accountIssuer,
+        profile.sub,
+        profile.email,
+      );
+      return {};
+    },
+  });
+
+  /*
    * The native app signs in through its custom scheme, and the Expo plugin appends the session cookie
    * to that redirect. Any Android app can register the same scheme, so the scheme is trusted only on
    * a deployment that runs the native app (EXPO_PROJECT_ID, as for push). Elsewhere a sign-in can
@@ -350,11 +485,13 @@ export function createAuth(
       ? [
           genericOAuth({
             config: [
-              okta({
-                clientId: authConfig.okta.clientId,
-                clientSecret: authConfig.okta.clientSecret,
-                issuer: authConfig.okta.issuer,
-              }),
+              joiningDirectory(
+                okta({
+                  clientId: authConfig.okta.clientId,
+                  clientSecret: authConfig.okta.clientSecret,
+                  issuer: authConfig.okta.issuer,
+                }),
+              ),
             ],
           }),
         ]
@@ -377,6 +514,8 @@ export function createAuth(
      * provider an administrator registered even when SAML reports no verified flag.
      */
     sso({
+      // Asked only with a directory: it needs the native transactions that SCIM switches on below.
+      ...(directory ? { resolveUser: directory.resolveUser } : {}),
       provisionUser: async ({ user }) => {
         await seedRole(
           database,
@@ -389,23 +528,7 @@ export function createAuth(
     }),
   ];
 
-  /*
-   * Providers whose address the configured administrator list may trust without a verified flag.
-   *
-   * Entra omits `email_verified` by default, so on an Entra-only deployment the list would otherwise
-   * promote nobody and leave nobody able to promote anyone. A single-tenant directory is the
-   * deployment's own, so its address is its administrator's word; `common`, `organizations` and
-   * `consumers` admit any tenant, whose administrator can write any address, so they are not.
-   * Providers registered through the SSO plugin are trusted in `applyConfiguredAdmin` itself.
-   */
-  const microsoftTenant = authConfig.microsoft?.tenantId.trim().toLowerCase();
-  const addressVouchingProviders: string[] =
-    microsoftTenant &&
-    !["common", "organizations", "consumers"].includes(microsoftTenant)
-      ? ["microsoft"]
-      : [];
-
-  return betterAuth({
+  const auth = betterAuth({
     user: {
       additionalFields: {
         preferences: {
@@ -425,6 +548,33 @@ export function createAuth(
         },
       },
       validateUserInfo: async ({ user, source }) => {
+        /*
+         * An outside sign-in about to join an account by its address, or to make one. Google and
+         * GitHub verify an address, and that is not enough to be somebody the directory manages.
+         */
+        if (
+          directory &&
+          source.method === "oauth" &&
+          source.action !== "sign-in"
+        ) {
+          const { providerId, profile } = source.oauth ?? {};
+          const arrival: DirectoryArrival = {
+            via: "oauth",
+            providerId: providerId ?? "",
+            personId: personIdOf(providerId, profile),
+            email: typeof user.email === "string" ? user.email : undefined,
+          };
+          const refusal = await directory.refusal(
+            arrival,
+            (await storage()).adapter,
+          );
+          if (refusal) {
+            // The company's own were recorded when the account was looked for, before this.
+            if (providerId !== "okta" && providerId !== "microsoft")
+              await recordDirectoryRefusal(arrival, refusal);
+            return { error: refusal.code, errorDescription: refusal.message };
+          }
+        }
         const verdict = await decideSignInMethod({
           method: source.method,
           email: typeof user.email === "string" ? user.email : undefined,
@@ -533,7 +683,16 @@ export function createAuth(
               clientId: authConfig.microsoft.clientId,
               clientSecret: authConfig.microsoft.clientSecret,
               tenantId: authConfig.microsoft.tenantId,
-              mapProfileToUser: mapEntraProfile,
+              mapProfileToUser: async (profile: Record<string, unknown>) => {
+                const mapped = mapEntraProfile(profile);
+                await joinDirectoryPerson(
+                  "microsoft",
+                  profile.iss,
+                  profile.oid,
+                  mapped.email,
+                );
+                return mapped;
+              },
               verifyIdToken: async (token: string) =>
                 options.vouchesForMicrosoftToken?.(token) ?? false,
             },
@@ -827,4 +986,8 @@ export function createAuth(
       },
     },
   });
+
+  // Typed by what is needed of it: the context's own type repeats every option above.
+  storage = async () => (await auth.$context) as unknown as Storage;
+  return auth;
 }
