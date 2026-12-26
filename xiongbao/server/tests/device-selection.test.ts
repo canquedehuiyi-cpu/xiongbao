@@ -559,6 +559,12 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
           messages: [],
         } as unknown as ApprovalCandidate["continuation"],
       }).actionDigest;
+    /** The approval asked for last. There has to be one: nothing is claimed about a missing card. */
+    const lastAsked = () => {
+      const candidate = asked.at(-1);
+      if (!candidate) throw new Error("no approval was asked for");
+      return candidate;
+    };
     const callOn = async (cloud: boolean, deviceId: string) => {
       current = deviceId;
       await gatewayOn(cloud).callApp(
@@ -566,27 +572,27 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
         { id: TENANT },
         { app: "Files", tool: "delete" },
       );
-      return asked.at(-1);
+      return lastAsked();
     };
 
     const onLaptop = await callOn(true, "laptop");
     const onDesktop = await callOn(true, "desktop");
-    expect(onLaptop?.target).toMatchObject({ machine: "laptop", app: "Files" });
-    expect(onDesktop?.target).toMatchObject({ machine: "desktop" });
+    expect(onLaptop.target).toMatchObject({ machine: "laptop", app: "Files" });
+    expect(onDesktop.target).toMatchObject({ machine: "desktop" });
     expect(digest(onDesktop)).not.toBe(digest(onLaptop));
     expect(digest(await callOn(true, "laptop"))).toBe(digest(onLaptop));
     // The card names it, and what it is called is no part of the action: called something else by the
     // time the person answers, or not to be read then, it is the same computer.
-    expect(onLaptop?.display).toEqual({ computer: "「laptop」" });
-    expect(onDesktop?.display).toEqual({ computer: "「desktop」" });
+    expect(onLaptop.display).toEqual({ computer: "「laptop」" });
+    expect(onDesktop.display).toEqual({ computer: "「desktop」" });
     names = () => "「书房」";
     const renamed = await callOn(true, "laptop");
-    expect(renamed?.display).toEqual({ computer: "「书房」" });
+    expect(renamed.display).toEqual({ computer: "「书房」" });
     names = () => {
       throw new Error("电脑列表暂时读不到");
     };
     const unread = await callOn(true, "laptop");
-    expect(unread?.display).toBeUndefined();
+    expect(unread.display).toBeUndefined();
     for (const each of [renamed, unread])
       expect(digest(each)).toBe(digest(onLaptop));
     names = (deviceId) => `「${deviceId}」`;
@@ -600,7 +606,7 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
       machine: "laptop",
       display: { computer: "「laptop」" },
     });
-    expect(deviceLaptop?.target).toEqual({ app: "Files", tool: "delete" });
+    expect(deviceLaptop.target).toEqual({ app: "Files", tool: "delete" });
     expect(digest(deviceDesktop)).not.toBe(digest(deviceLaptop));
     // A teammate asking for the same coworker's work is not told what its owner calls the computer.
     await gatewayOn(false).runCommand(
@@ -608,11 +614,12 @@ describe("cloud mode: one machine per person, whichever coworker is asked", () =
       { id: "teammate" },
       { command: "ls" },
     );
-    expect(asked.at(-1)).toMatchObject({
+    const teammates = lastAsked();
+    expect(teammates).toMatchObject({
       actorId: "teammate",
       machine: "desktop",
     });
-    expect(asked.at(-1)?.display).toBeUndefined();
+    expect(teammates.display).toBeUndefined();
   });
 });
 
