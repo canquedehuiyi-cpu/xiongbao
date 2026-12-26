@@ -336,6 +336,26 @@ describe("whoever the directory gives the entry of somebody it had stopped", () 
     expect(await arrive(who)).toEqual({ userId, error: null });
   });
 
+  test("does not have it when the directory only ever sent the one before as stopped", async () => {
+    const { app, arrive } = await ways.okta();
+    const old = person("never-here");
+    const { scimId, userId } = await app.directoryCreates({
+      ...sent(old),
+      active: false,
+    });
+    const who = { ...old, id: randomUUID() };
+    const passedOn = await app.directoryResends(scimId, {
+      ...sent(who),
+      active: true,
+    });
+    expect(passedOn.status).toBe(409);
+    for (const one of [old, who]) expect((await arrive(one)).userId).toBeNull();
+    expect((await asked(who)).account).toMatchObject({
+      userId,
+      formerIds: [old.id],
+    });
+  });
+
   test("does not have it on an answer about another account", async () => {
     const { app, who, resend } = await replaced();
     await resend();

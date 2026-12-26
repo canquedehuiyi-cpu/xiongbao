@@ -201,8 +201,10 @@ function cautions(claim: DirectoryClaim, own: boolean): string[] {
       "这个账号是公司目录停用的。确认以后，目录接管时会重新启用它。",
     account.revokedBy === "xiongbao" &&
       "这个账号的主人用的熊宝账号停用了，所以这里也停着。确认是谁不会恢复访问。",
-    (account.revokedBy === "administrator" || account.revokedBy === "self") &&
-      `${account.revokedBy === "self" ? "这个账号是本人注销的" : "这个账号的访问权限已经移除"}。确认是谁不会恢复访问，需要恢复请在成员名单里另外操作。`,
+    account.revokedBy === "administrator" &&
+      "这个账号的访问权限已经移除。确认是谁不会恢复访问，需要恢复请在成员名单里另外操作。",
+    account.revokedBy === "self" &&
+      "这个账号是本人注销的。确认是谁不会恢复访问，需要恢复请在成员名单里另外操作。",
   ].filter((caution): caution is string => Boolean(caution));
 }
 
