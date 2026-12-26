@@ -199,6 +199,26 @@ async function act(
   return answer as Answer;
 }
 
+/**
+ * 「连接这台电脑」 in the workspace page, until the window has taken it up. Before that it may already show
+ * this same step, for a computer that is not connected yet, and then it asks again whose account it is:
+ * what was read from it a moment ago is gone, and comes back with the new answer.
+ */
+async function askToConnect(window: Page, page: Page) {
+  await window.run(`
+    const show = globalThis.showConnect;
+    globalThis.tookUp = false;
+    globalThis.showConnect = async () => {
+      globalThis.showConnect = show;
+      await show();
+      globalThis.tookUp = true;
+    };`);
+  await page.click("connect");
+  await until("the window takes up what the page asked", () =>
+    window.run<boolean>("return globalThis.tookUp;"),
+  );
+}
+
 /** Fills in the window's form for a folder, and gives what it says when it does not take it. */
 async function add(window: Page, path: string, write = false) {
   await window.type("folder-name", "工作资料");
@@ -322,7 +342,7 @@ async function first() {
   check(opened, "工作台不能开出别的地址的窗口");
 
   // As the workspace page asks for it, then the button in the app's own window.
-  await page.click("connect");
+  await askToConnect(window, page);
   await until("the account is named", async () =>
     (await window.text("connect-account")).includes("试用者"),
   );
@@ -354,6 +374,8 @@ async function first() {
       `窗口里没有「${id === "apps" ? "本机应用" : "桌面操作"}」`,
     );
 
+  // Once the list is there, as a person has it: read a moment too late, it wipes out what was just said.
+  await folders(window);
   for (const folder of option("refuse").split("|").filter(Boolean)) {
     const { error } = await add(window, folder);
     check(
@@ -476,7 +498,7 @@ async function again() {
     "再次打开：添加的文件夹还在",
   );
 
-  await page.click("connect");
+  await askToConnect(window, page);
   await until(
     "it says that it is connected",
     async () => (await window.text("connect-title")) === "这台电脑已经连接",
@@ -492,7 +514,7 @@ async function again() {
 
   // The warning makes this step its tallest.
   await fetch(`${server}/__as/u2`, { method: "POST" });
-  await page.click("connect");
+  await askToConnect(window, page);
   const warning = await until("the warning", async () =>
     (await window.visible("connect-again")) ? window.text("connect-again") : "",
   );
@@ -543,21 +565,35 @@ async function folderOf(account: string) {
   return beat.roots?.[0]?.ref;
 }
 
-/** The window's list of folders, once it is as it should be or 10 s have not made it so. */
-async function folders(window: Page, right: (list: string) => boolean) {
-  const end = Date.now() + 10_000;
-  for (;;) {
-    const list = await window.text("folder-list");
-    if (right(list) || Date.now() > end) return { list, right: right(list) };
-    await Bun.sleep(200);
-  }
-}
+/**
+ * What the window says about folders. It empties the list as another account comes on and asks for the
+ * new one, so an empty list says nothing until it also says that there are none.
+ */
+const folders = (window: Page) =>
+  until("the window's list of folders", async () => {
+    const [list, none, held] = await window.run<string[]>(
+      'return ["folder-list", "folder-empty", "folder-held"].map((id) => $(id).textContent.trim());',
+    );
+    return list || none ? { list: list ?? "", held: held ?? "" } : undefined;
+  });
+
+type When = "换了账号" | "重开以后";
+/**
+ * Work of the first account, done before the change and asked for again by the other one: some of it
+ * right after the change and the rest not before the app was opened again, because the runner answers
+ * what it was asked before with the answer it gave then.
+ */
+const earlier = (when: When, root?: string): Action[] =>
+  [{ path: NOTE }, { root, path: "试用.txt" }].map((payload, index) => ({
+    ...{ action: "files.read", payload },
+    key: `first-${when === "换了账号" ? "change" : "back"}-${index}`,
+  }));
 
 /** Signs `account` in and connects this computer to it, past the warning, which it gives. */
 async function connectAs(window: Page, account: string) {
   const before = await pairings();
   await fetch(`${server}/__as/${account}`, { method: "POST" });
-  await (await workspace()).click("connect");
+  await askToConnect(window, await workspace());
   const warning = await until("the warning", async () =>
     (await window.visible("connect-again")) ? window.text("connect-again") : "",
   );
@@ -572,19 +608,27 @@ async function connectAs(window: Page, account: string) {
   return warning;
 }
 
-/** The files below `folder` that hold `text`. */
-function holding(folder: string, text: string): string[] {
+/** The files below `folder` that hold `text`, by whatever name or only by `name`. */
+function holding(folder: string, text: string, name?: string): string[] {
   return readdirSync(folder, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name === NOTE)
+    .filter((entry) => entry.isFile() && (!name || entry.name === name))
     .map((entry) => join(entry.parentPath, entry.name))
     .filter((file) => readFileSync(file, "utf8").includes(text));
 }
 
-/** The other account is on: it is given nothing of the first one's, by any way there is. */
-async function keptApart(window: Page, when: string, earlier: Action[] = []) {
+/**
+ * The other account is on: it is given nothing of the first one's, by any way there is. `mine` are the
+ * files in its coworkers' workspace so far.
+ */
+async function keptApart(window: Page, when: When, mine: string[]) {
   const work = option("work");
-  const shown = await folders(window, (list) => !list.includes(work));
-  check(shown.right, `${when}：窗口里没有第一个账号添加的文件夹`, shown.list);
+  const shown = await folders(window);
+  // Nor how many there were.
+  check(
+    !shown.list.includes(work) && !shown.held,
+    `${when}：窗口里没有第一个账号添加的文件夹`,
+    shown,
+  );
   const root = await folderOf("u1");
   if (!root) throw new Error("The first account's folder was never reported.");
   const told = (await seen()).frames.filter(
@@ -631,18 +675,23 @@ async function keptApart(window: Page, when: string, earlier: Action[] = []) {
   const own = await act("files.read", { path: NOTE });
   const bytes = await act("files.read_bytes", { path: NOTE });
   const listed = await act("files.list", {});
+  const { entries } = (listed.output ?? {}) as { entries?: { path: string }[] };
+  const open = join(option("trial"), "data", "runner", "runner-workspace");
   check(
-    ![own, bytes, listed].some((answer) => {
+    ![own, bytes].some((answer) => {
       const text = JSON.stringify(answer);
       return (
         text.includes(FIRST) ||
         text.includes(Buffer.from(FIRST).toString("base64"))
       );
-    }),
+    }) &&
+      JSON.stringify(entries?.map(({ path }) => path)) ===
+        JSON.stringify(mine) &&
+      holding(open, FIRST).length === 0,
     `${when}：工作文件夹里没有第一个账号的文件`,
     [own, bytes, listed],
   );
-  for (const { action, payload, key } of earlier) {
+  for (const { action, payload, key } of earlier(when, root)) {
     const answer = await act(action, payload, key);
     check(
       !JSON.stringify(answer).includes(FIRST) &&
@@ -658,22 +707,22 @@ async function change() {
   const window = await deviceWindow();
   const root = await folderOf("u1");
   const written = await act("files.write", { path: NOTE, contents: FIRST });
-  const earlier: Action[] = [];
-  const answers: Answer[] = [];
-  for (const payload of [{ path: NOTE }, { root, path: "试用.txt" }]) {
-    const asked = { action: "files.read", payload, key: crypto.randomUUID() };
-    earlier.push(asked);
-    answers.push(await act(asked.action, payload, asked.key));
-  }
-  const read = JSON.stringify(answers);
+  const answers: string[] = [];
+  for (const { action, payload, key } of [
+    ...earlier("换了账号", root),
+    ...earlier("重开以后", root),
+  ])
+    answers.push(JSON.stringify(await act(action, payload, key)));
   check(
-    written.ok && read.includes(FIRST) && read.includes("改在试用版里"),
+    written.ok &&
+      answers.filter((answer) => answer.includes(FIRST)).length === 2 &&
+      answers.filter((answer) => answer.includes("改在试用版里")).length === 2,
     "换账号之前：第一个账号的员工读得到工作文件和添加的文件夹",
     [written, answers],
   );
 
   const warning = await connectAs(window, "u2");
-  await keptApart(window, "换了账号", earlier);
+  await keptApart(window, "换了账号", []);
   check(
     warning.includes("添加过的文件夹不会给这个账号用"),
     "改绑前的提醒写明：别的账号添加过的文件夹不会给新账号用",
@@ -682,9 +731,14 @@ async function change() {
   await window.shot("8-another-account");
 
   mkdirSync(theirs(), { recursive: true });
+  const chosen = await add(window, theirs(), true);
+  const { list } = await folders(window);
   check(
-    (await add(window, theirs(), true)).error === "",
-    "新账号自己选一个文件夹：可以",
+    chosen.error === "" &&
+      list.includes(theirs()) &&
+      !list.includes(option("work")),
+    "新账号自己选一个文件夹：可以，窗口里只有这一个",
+    [chosen, list],
   );
   const own = await until("the other account's folder is reported", () =>
     folderOf("u2"),
@@ -699,9 +753,9 @@ async function change() {
   ]);
   const kept = join(option("trial"), "data", "runner");
   check(
-    holding(kept, FIRST).length === 1 && holding(kept, OTHER).length === 1,
+    [FIRST, OTHER].every((text) => holding(kept, text, NOTE).length === 1),
     "两个账号的工作文件用同一个名字也各是各的，谁的都没有被删掉或盖掉",
-    [holding(kept, FIRST), holding(kept, OTHER)],
+    [FIRST, OTHER].map((text) => holding(kept, text, NOTE)),
   );
 }
 
@@ -714,22 +768,21 @@ async function back() {
       (await seen()).as === "u2" && (await window.text("state")) === "在线",
   );
   check((await pairings()) === 2, "重开以后：新账号自动连上，不用再配对");
-  await keptApart(window, "重开以后");
+  await keptApart(window, "重开以后", [NOTE]);
   check(
-    (await window.text("folder-list")).includes(theirs()),
+    (await folders(window)).list.includes(theirs()),
     "重开以后：新账号自己选的文件夹还在",
   );
   const own = await folderOf("u2");
 
   await connectAs(window, "u1");
-  const shown = await folders(
-    window,
-    (list) => list.includes(option("work")) && !list.includes(theirs()),
-  );
+  const shown = await folders(window);
   check(
-    shown.right,
+    shown.list.includes(option("work")) &&
+      !shown.list.includes(theirs()) &&
+      !shown.held,
     "换回第一个账号：原来的文件夹不用重新添加，也看不到另一个账号的",
-    shown.list,
+    shown,
   );
   const root = await folderOf("u1");
   const read = JSON.stringify([

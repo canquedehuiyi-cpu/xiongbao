@@ -8,9 +8,9 @@
  *
  * It writes down every request, so a check can say what reached it and what did not. `POST /__ask` sends
  * the connected runner one frame and answers with the runner's frames for it; `GET /__seen` is the list.
- * `POST /__as/<id>` has another account signed in from then on. Each account's pairing has a token of its
- * own and stays when another account pairs the same computer, and the runner is told whose computer it
- * is, as on the real server.
+ * `POST /__as/<id>` has another account signed in from then on. As on the real server, every pairing gets
+ * a token nobody had before and ends the account's earlier one, another account's stays when this one
+ * pairs the same computer, and the runner is told whose computer it is.
  */
 import type { Server, ServerWebSocket } from "bun";
 
@@ -23,10 +23,6 @@ const TOKEN = "stand-in-token";
 const COOKIE = "trial_session=signed-in";
 const ACCOUNT = { id: "u1", name: "试用者", email: "trial@example.com" };
 const OTHER = { id: "u2", name: "另一个人", email: "other@example.com" };
-const TOKENS: Record<string, string> = {
-  [TOKEN]: ACCOUNT.id,
-  [`${TOKEN}-of-the-other`]: OTHER.id,
-};
 
 const PAGE = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>试用服务</title>
 <h1>试用服务</h1><p id="note"></p><a id="connect" href="/__xiongbao-device/connect" target="_blank">连接这台电脑</a>
@@ -40,6 +36,9 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
   const frames: Frame[] = [];
   let runner: Socket | undefined;
   let account = ACCOUNT;
+  /** Each account's token. The first one is there from the start, for a runner that was paired before. */
+  const tokens = new Map([[ACCOUNT.id, TOKEN]]);
+  let minted = 0;
   /** By account, the computer it paired. */
   const paired = new Map<string, string | undefined>();
   let waiting: { of: (frame: Frame) => boolean; tell: () => void } | undefined;
@@ -123,12 +122,14 @@ export function standIn(options: { port?: number; hostname?: string } = {}) {
           if (body.code !== CODE)
             return json({ error: "The code is wrong." }, 400);
           paired.set(account.id, body.deviceId);
-          const [token] =
-            Object.entries(TOKENS).find(([, of]) => of === account.id) ?? [];
+          minted += 1;
+          const token = `${TOKEN}-${minted}`;
+          tokens.set(account.id, token);
           return json({ token, account: account.id });
         }
         case "GET /api/runner/ws": {
-          const of = TOKENS[url.searchParams.get("token") ?? ""];
+          const given = url.searchParams.get("token");
+          const [of] = [...tokens].find(([, one]) => one === given) ?? [];
           if (!of) return json({ error: "Unauthorized" }, 401);
           return server.upgrade(request, { data: { of } })
             ? undefined

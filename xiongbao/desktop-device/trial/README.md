@@ -40,10 +40,13 @@ Windows 不拦同一个账户里的程序互相读文件，所以能绕开文件
 结果在 `target/package/`。工作区有没提交的改动或多出来的文件时会拒绝，因为包里写着提交号；自己试可以加 `--allow-changes`。
 
 平时由 `.github/workflows/device-trial.yml` 在云端构建，压缩包和它的 SHA-256 在那次运行的页面上。
+云端构建时，包里的 `说明.txt` 还列出主线是哪个提交、包里有哪些不属于这条主线的 PR、各是哪个提交。`included.ts`
+从 Git 和 GitHub 的推送记录查出来，不是手写的。
 
 ## 验证
 
 - `bun test ./desktop-device/trial/tests/check-source.ts`：派生出来的源码。`check-guard.ts`：放行规则。
+  `check-included.ts`：包里写的提交号对不对。
   `check-runner.ts`：编译出来的 runner 真的连上、做事、被拒绝。路径前面的 `./` 不能少。
 - `tests/isolation-windows.ps1`（云端 Windows 上跑）：装好发布过的 0.2.28 并配对、上线，再开、用、关、删
   试用版。两个客户端都以普通权限打开，和双击一样（`ordinary.cs`；云端机器默认什么都是管理员，那样看到的不算数）。

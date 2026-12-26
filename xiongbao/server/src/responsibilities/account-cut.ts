@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { actionBecame } from "../approvals/action-became";
 import type { ApprovalRecord } from "../approvals/types";
 import type { EndedWait } from "../computer/account-cut";
@@ -71,7 +71,7 @@ export async function lockGoals(
 
 /**
  * 本人已经答完，答案还没交给那一轮，熊宝账号就断开了：断开时它既不算在等，也没排着队，没人收。在这里收，原因同上。
- * 答这一轮是不是这样收掉的。在这个人自己的帧里调。
+ * 答这一轮是不是这样收掉的，上次收到一半再来也算：等的是哪一件留着不清，再来才认得出是它。在这个人自己的帧里调。
  */
 export async function endAnsweredRun(
   database: Pick<Database, "update">,
@@ -82,13 +82,19 @@ export async function endAnsweredRun(
     .set({
       status: "skipped",
       error: QUEUED_CUT_REASON,
-      finishedAt: new Date(),
-      waiting: null,
+      finishedAt: sql`coalesce(${responsibilityRuns.finishedAt}, now())`,
     })
     .where(
       and(
         eq(responsibilityRuns.id, runId),
-        eq(responsibilityRuns.status, "waiting"),
+        isNotNull(responsibilityRuns.waiting),
+        or(
+          eq(responsibilityRuns.status, "waiting"),
+          and(
+            eq(responsibilityRuns.status, "skipped"),
+            eq(responsibilityRuns.error, QUEUED_CUT_REASON),
+          ),
+        ),
       ),
     )
     .returning({ id: responsibilityRuns.id });
