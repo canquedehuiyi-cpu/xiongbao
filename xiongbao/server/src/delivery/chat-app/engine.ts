@@ -35,6 +35,7 @@ import { clockOf, dueRefusalText } from "../../tasks/due-time";
 import type { NudgeRuns } from "../../tasks/nudge-run";
 import { returnTaskWithReason } from "../../tasks/return-task";
 import { isPersonTenant, runAsTenant } from "../../tenant/context";
+import { isVoided, VOIDED_REASON } from "../../tenant/voided";
 import {
   type ApprovalCard,
   type CardActionSigner,
@@ -843,7 +844,9 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
         const who = await userLabelFor(identity.userId);
         if (record.status !== "pending") {
           const via = approvalViaName(record.decidedVia);
-          const msg = `这条审批已由 ${who} 在 ${via} 处理，按钮已失效。`;
+          const msg = isVoided(record)
+            ? VOIDED_REASON
+            : `这条审批已由 ${who} 在 ${via} 处理，按钮已失效。`;
           return {
             toast: { type: "info", content: msg },
             resolvedCard: {
@@ -899,7 +902,9 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
             );
             if (latest.status !== "pending") {
               const via = approvalViaName(latest.decidedVia);
-              const msg = `这条审批已由 ${who} 在 ${via} 处理，按钮已失效。`;
+              const msg = isVoided(latest)
+                ? VOIDED_REASON
+                : `这条审批已由 ${who} 在 ${via} 处理，按钮已失效。`;
               return {
                 toast: { type: "info", content: msg },
                 resolvedCard: {

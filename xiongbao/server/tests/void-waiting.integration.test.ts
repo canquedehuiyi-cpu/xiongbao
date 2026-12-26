@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { inArray } from "drizzle-orm";
+import { createActivityStore } from "../src/activity/activity";
 import {
   BotPausedError,
   checkRunningTurnsForTests,
@@ -8,10 +9,13 @@ import {
   guardBotTurn,
   resetBotLifecycleForTests,
 } from "../src/agents/lifecycle";
+import { createApprovalQuestions } from "../src/approvals/questions";
 import { createAutomationStore } from "../src/automations/store";
 import { dispatchClaimedAutomations } from "../src/automations/sweep";
 import { createDatabase } from "../src/db/client";
 import { revokedAccess } from "../src/db/schema";
+import { createDeviceQueue } from "../src/devices/queue";
+import { queuedResultText } from "../src/devices/queued-results";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createRoutineStore } from "../src/routines/store";
 import { dispatchClaimedRoutines } from "../src/routines/sweep";
@@ -355,6 +359,42 @@ describe("停用一下马上恢复", () => {
     expect(work.boardCards).toMatchObject([
       { status: "paused", accountPausedAt: expect.any(Date) },
     ]);
+  });
+
+  test("本人在动态里、在电脑那边的对话里、再去答的时候，看到的都是作废了和怎么办", async () => {
+    const { id, agentId } = seeded;
+    const activity = await runAsTenant(out, () =>
+      createActivityStore(database).forBot(out, agentId),
+    );
+    expect(one(activity.completed, { id: id("hop") })).toMatchObject({
+      title: "核对发票",
+      status: "stopped",
+      detail: VOIDED_REASON,
+    });
+    expect(one(activity.completed, { id: id("wake") })).toMatchObject({
+      status: "skipped",
+      detail: VOIDED_REASON,
+    });
+    expect(activity.inProgress).toEqual([]);
+
+    const target = { tenantId: out, deviceId: seeded.device };
+    const [notice, ...more] = await createDeviceQueue(database).claimNotices(
+      target,
+      "teller",
+    );
+    expect(more).toEqual([]);
+    expect(notice && queuedResultText(notice)).toBe(
+      `之前排队的操作（files.write）没有执行：${VOIDED_REASON}`,
+    );
+
+    const answered = runAsTenant(out, () =>
+      createApprovalQuestions(database, async () => {}).respond(
+        out,
+        id("question"),
+        "发给客户",
+      ),
+    );
+    await expect(answered).rejects.toThrow(VOIDED_REASON);
   });
 
   test("没开始的不占这个月的次数，开始过的照算", () => {

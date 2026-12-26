@@ -90,6 +90,8 @@ export type QueuedNotice = {
   payload: unknown;
   origin: QueuedOrigin;
   receipt: ActionReceipt;
+  /** Never sent: the person's account was disabled while it waited (`tenant/void-waiting.ts`). */
+  voided?: true;
 };
 const NOTICE_LEASE_MS = 120_000;
 const NOTICE_BATCH = 25;
@@ -752,6 +754,7 @@ export function createDeviceQueue(
             payload: body.payload,
             origin,
             receipt: receiptOf(row),
+            ...(body.voided === true ? { voided: true as const } : {}),
           },
         ];
       });

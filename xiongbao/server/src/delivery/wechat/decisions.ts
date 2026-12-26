@@ -54,6 +54,7 @@ import { DEFAULT_TIME_ZONE, DELIVERY_EVENTS } from "../../tasks/delivery-tools";
 import { clockOf, dueRefusalText } from "../../tasks/due-time";
 import type { NudgeRuns } from "../../tasks/nudge-run";
 import { returnTaskWithReason } from "../../tasks/return-task";
+import { isVoided, VOIDED_REASON } from "../../tenant/voided";
 import type { DeliveryStore } from "../store";
 import type { WechatPromptContext, WechatPromptHandler } from "./inbound";
 import type { WechatStore } from "./store";
@@ -63,6 +64,7 @@ import { readLaterTime } from "./when";
 const RETURN_REASON_CHARS = 500;
 
 type ApprovalLike = Pick<ApprovalRecord, "id" | "action">;
+type Settled = Pick<ApprovalRecord, "decidedVia" | "result">;
 type CardLike = { id: string; title: string; dueAt: Date | null };
 type Code = Pick<WechatPrompt, "code">;
 
@@ -434,7 +436,9 @@ export function createWechatDecisions(deps: WechatDecisionDeps) {
    * 「这条已由 某某 在 <渠道> 处理」。审批按它记下的 `decided_via` 说真实渠道（网页 / 微信 / Slack / Teams，
    * 中文名在 `shared/approval-via.ts`）；没记渠道的旧审批、交付卡和逾期卡（看板上处理的）说「网页」。
    */
-  async function handledText(userId: string, via?: string | null) {
+  async function handledText(userId: string, record?: Settled | null) {
+    if (record && isVoided(record)) return VOIDED_REASON;
+    const via = record?.decidedVia;
     return `这条已由 ${await personName(userId)} 在 ${approvalViaName(via)} 处理`;
   }
 
@@ -454,9 +458,7 @@ export function createWechatDecisions(deps: WechatDecisionDeps) {
   ) {
     const record = await getApproval(context.account.userId, prompt.refId);
     await close(context, prompt);
-    await context.reply(
-      await handledText(context.account.userId, record?.decidedVia),
-    );
+    await context.reply(await handledText(context.account.userId, record));
   }
 
   const approval: WechatPromptHandler = {
@@ -486,12 +488,12 @@ export function createWechatDecisions(deps: WechatDecisionDeps) {
         await context.reply("这条审批已经不在了。");
         return;
       }
-      const handled = async (via?: string | null) => {
+      const handled = async (settled?: Settled | null) => {
         await close(context, prompt);
-        await context.reply(await handledText(userId, via));
+        await context.reply(await handledText(userId, settled));
       };
       if (record.status !== "pending") {
-        await handled(record.decidedVia);
+        await handled(record);
         return;
       }
       const handOff = handedOff(record.action);
@@ -525,7 +527,7 @@ export function createWechatDecisions(deps: WechatDecisionDeps) {
         // 同一时刻在别处处理了：照实说。否则是审批服务不让（只说原因，提示还开着）。
         const latest = await getApproval(userId, record.id);
         if (latest?.status !== "pending") {
-          await handled(latest?.decidedVia);
+          await handled(latest);
           return;
         }
         // 审批服务的原因有的是英文：没有中文时不照搬，给一句中文兜底。

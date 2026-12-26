@@ -4,6 +4,7 @@ import {
   runStopReasonOf,
   runStopText,
 } from "@xiongbao/shared/run-stop";
+import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
 import { type CSSProperties, type ReactNode, useRef, useState } from "react";
 import {
   Dialog,
@@ -267,6 +268,18 @@ export function LastError({
   raw: string;
   className?: string;
 }) {
+  // 不是出错：账号停用过，这件活不会自己接着做。
+  if (raw === VOIDED_REASON)
+    return (
+      <p
+        className={cn(
+          "m-0 text-(--wb-amber-fg) leading-[1.5] [overflow-wrap:anywhere]",
+          className,
+        )}
+      >
+        {raw}
+      </p>
+    );
   const stop = runStopReasonOf(raw);
   if (stop) {
     const said = `上一轮被停下了：${runStopText(stop)}`;

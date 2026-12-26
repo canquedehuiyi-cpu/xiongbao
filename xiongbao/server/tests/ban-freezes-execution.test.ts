@@ -46,7 +46,9 @@ import {
   LONGEST_PASS_MS,
   unpairComputers,
 } from "../src/tenant/access";
+import { liftBan as restoreAccess } from "../src/tenant/bans";
 import { runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import type { WorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -621,7 +623,7 @@ test("what waited on an action the ban stopped is closed with the reason, not le
   await liftBan();
 });
 
-test("a banned person's answer in a chat app decides nothing, and the request still waits for them", async () => {
+test("a banned person's answer in a chat app decides nothing, and the request is void once they are back", async () => {
   await seed();
   await liftBan();
   const id = await askFirst();
@@ -637,7 +639,16 @@ test("a banned person's answer in a chat app decides nothing, and the request st
     decision: null,
   });
 
-  await liftBan();
-  await approve(id);
-  expect((await approvalOf(id)).status).toBe("approved");
+  // Let back in the way the people page and the operator's do, not by taking the row away.
+  await restoreAccess(database, tenant, "here");
+  expect(await approvalOf(id)).toMatchObject({
+    status: "completed",
+    decision: null,
+    result: { error: VOIDED_REASON },
+  });
+  await expect(approve(id)).rejects.toBeInstanceOf(ApprovalRefusedError);
+  // Asked for again, it is theirs to answer again.
+  const again = await askFirst();
+  await approve(again);
+  expect((await approvalOf(again)).status).toBe("approved");
 });

@@ -49,6 +49,7 @@ import { createDelivery } from "../src/tasks/delivery";
 import { listTaskEvents } from "../src/tasks/events";
 import type { NudgeRuns } from "../src/tasks/nudge-run";
 import { runAsTenant } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -630,6 +631,27 @@ describe("审批：回数字拍板", () => {
     expect(await openPrompts(f)).toEqual([]);
   });
 
+  test("账号停用时还没答的审批已经作废，再回「1」：说作废了、可以重新交代，不说谁处理过", async () => {
+    const f = await person("f-void", "小熊");
+    const coder = await bot(f, "代码熊");
+    const request = await approval(f, coder);
+    await asPerson(f, () => decisions.openApprovalPrompt(f.userId, request.id));
+    await asPerson(f, () =>
+      database
+        .update(approvalRequests)
+        .set({
+          status: "completed",
+          completedAt: new Date(),
+          result: { content: VOIDED_REASON, error: VOIDED_REASON },
+        })
+        .where(eq(approvalRequests.id, request.id)),
+    );
+    await deliver(f, "1");
+    expect(lastSent(f)).toBe(VOIDED_REASON);
+    expect((await approvalOf(f, request.id)).decision).toBeNull();
+    expect(await openPrompts(f)).toEqual([]);
+  });
+
   test("网页先批了、提示还开着，只有这一条时回「1」：答已处理，提示关掉，不交给员工", async () => {
     const f = await person("f2");
     const coder = await bot(f, "代码熊");
@@ -695,7 +717,9 @@ describe("审批：回数字拍板", () => {
     await asPerson(f, () =>
       decisions.openApprovalPrompts(f.userId, [one.id, two.id]),
     );
-    await asPerson(f, () => approvalService.decide(f.userId, one.id, "deny", "web"));
+    await asPerson(f, () =>
+      approvalService.decide(f.userId, one.id, "deny", "web"),
+    );
     await deliver(f, "1");
     expect((await approvalOf(f, two.id)).decision).toBe("allow_once");
     expect(lastSent(f)).toBe("已批准这一次，【代码熊】会继续。");
@@ -726,7 +750,9 @@ describe("审批：回数字拍板", () => {
     const coder = await bot(f, "代码熊");
     const one = await approval(f, coder);
     await asPerson(f, () => decisions.openApprovalPrompt(f.userId, one.id));
-    await asPerson(f, () => approvalService.decide(f.userId, one.id, "deny", "web"));
+    await asPerson(f, () =>
+      approvalService.decide(f.userId, one.id, "deny", "web"),
+    );
     const two = await approval(f, coder);
     const opened = await asPerson(f, () =>
       decisions.openApprovalPrompt(f.userId, two.id),

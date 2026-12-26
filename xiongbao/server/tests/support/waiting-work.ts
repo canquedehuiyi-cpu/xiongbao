@@ -186,7 +186,14 @@ export async function seedWaitingWork(
     decidedAt: past,
     result: { error: "本人没有同意" },
   });
-  await item("person.question", id("question"), { actorId: person });
+  await item("person.question", id("question"), {
+    actorId: person,
+    botId: agentId,
+    threadId,
+    runId: id("run-question"),
+    question: "发给谁？",
+    mode: "completed_question",
+  });
   await item("person.response", id("answer"));
   await item("person.decision", id("decision"), { actorId: person });
   await row(signInRequests, {
@@ -237,11 +244,23 @@ export async function seedWaitingWork(
   });
 
   // 员工之间交代的、自己约的、从对话里派的、群里的、入口来的。
-  await item("bot.message", id("hop"), { actorId: person });
+  await item("bot.message", id("hop"), {
+    actorId: person,
+    fromBotId: agentId,
+    toBotId: "second",
+    toName: "小钱",
+    task: "核对发票",
+    threadId,
+  });
   await item(
     "bot.wakeup",
     id("wake"),
-    { text: "过会儿再看" },
+    {
+      ownerUserId: person,
+      agentId,
+      reason: "过会儿再看",
+      text: "过会儿再看",
+    },
     { runAt: later },
   );
   await item("channel.dispatch", id("dispatch"), {

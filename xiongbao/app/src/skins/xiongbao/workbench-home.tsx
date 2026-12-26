@@ -19,6 +19,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, type LinkProps } from "@tanstack/react-router";
 import { runStopReasonOf, runStopText } from "@xiongbao/shared/run-stop";
 import { approvalPhrase } from "@xiongbao/shared/tool-name";
+import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
 import { useReducedMotion } from "motion/react";
 import { type ReactNode, useEffect, useId, useState } from "react";
 import coolIdleVideo from "@/assets/brand/bao-xiaoxiong/videos/cool-idle.mp4";
@@ -312,6 +313,8 @@ function taskLink(task: TodayTask, card: boolean): LinkProps {
 function runningWords(task: Pick<TodayTask, "title" | "lastError">): string {
   const error = task.lastError?.trim();
   if (!error) return `正在做「${task.title}」`;
+  if (error === VOIDED_REASON)
+    return `手上的「${task.title}」停下了：账号停用过，不会自己接着做`;
   const stop = runStopReasonOf(error);
   return stop
     ? `手上的「${task.title}」上一轮被停下了：${runStopText(stop)}`

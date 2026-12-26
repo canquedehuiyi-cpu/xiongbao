@@ -24,6 +24,7 @@ import {
   revokedAccess,
   scimUsers,
   users,
+  workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createDeviceStore } from "../src/devices/store";
@@ -50,6 +51,12 @@ import { configureSignIn } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { testEnvironment } from "./support/environment";
 import { bindTestRoleWriter } from "./support/role-writer";
+import {
+  clearWaitingWork,
+  readWork,
+  seedWaitingWork,
+  stillOpen,
+} from "./support/waiting-work";
 
 /*
  * 停一个人的有三方：这里的管理员、熊宝账号、公司目录。各停各的，任何一方还停着就不放人（`tenant/bans.ts`）。
@@ -383,8 +390,8 @@ afterAll(async () => {
         rows.map((row) => row.email.toLowerCase()),
       ),
     );
-    await database.delete(users).where(inArray(users.id, made));
   });
+  for (const id of made) await clearWaitingWork(database, id);
   await release?.();
   await database.$client.close();
 });
@@ -754,35 +761,35 @@ test("以前的版本里管理员把熊宝停着的人放开过：下次核对�
   expect(await connects()).toBe(false);
 });
 
-describe("只留熊宝账号登录", () => {
-  /** 绑着熊宝账号的老用户，和他的电脑。绑定、断开时只改对应，不停人（`closeBound`）。 */
-  async function boundPerson(name: string) {
-    const id = await mailPerson(name);
-    const accountId = randomUUID();
-    aigc.set(accountId, false);
+/** 绑着熊宝账号的老用户，和他的电脑。绑定、断开时只改对应，不停人（`closeBound`）。 */
+async function boundPerson(name: string) {
+  const id = await mailPerson(name);
+  const accountId = randomUUID();
+  aigc.set(accountId, false);
+  await runAsTenant(id, () =>
+    database.insert(xiongbaoAccountLinks).values({
+      tenantId: id,
+      userId: id,
+      accountId,
+      userName: "熊宝",
+    }),
+  );
+  const cut = async () => {
+    aigc.set(accountId, true);
     await runAsTenant(id, () =>
-      database.insert(xiongbaoAccountLinks).values({
-        tenantId: id,
-        userId: id,
-        accountId,
-        userName: "熊宝",
-      }),
+      database
+        .update(xiongbaoAccountLinks)
+        .set({ disabled: true })
+        .where(eq(xiongbaoAccountLinks.userId, id)),
     );
-    const cut = async () => {
-      aigc.set(accountId, true);
-      await runAsTenant(id, () =>
-        database
-          .update(xiongbaoAccountLinks)
-          .set({ disabled: true })
-          .where(eq(xiongbaoAccountLinks.userId, id)),
-      );
-    };
-    return { id, accountId, cut, connects: await computerOf(id) };
-  }
-  const only = (accountOnly: boolean, initialAdminEmails: string[] = []) =>
-    configureSignIn({ database, accountOnly, initialAdminEmails });
-  afterEach(() => configureSignIn({}));
+  };
+  return { id, accountId, cut, connects: await computerOf(id) };
+}
+const only = (accountOnly: boolean, initialAdminEmails: string[] = []) =>
+  configureSignIn({ database, accountOnly, initialAdminEmails });
+afterEach(() => configureSignIn({}));
 
+describe("只留熊宝账号登录", () => {
   test("绑着的账号停用，这个人就整个停着；启用以后，停用前发的不能接着用", async () => {
     const { id, accountId, cut, connects } = await boundPerson("only");
     const before = Date.now();
@@ -904,4 +911,167 @@ test("有自己邮箱的老用户，绑着的熊宝账号停用不算整个人�
   await access(id, true);
   expect(await access(id, false)).toMatchObject({ revoked: false });
   expect(await banned(id)).toBe(false);
+});
+
+describe("停用以前排着的、等本人批准的旧活，恢复时作废", () => {
+  type Way = { id: string; stop: () => unknown; back: () => unknown };
+  const ways: Record<string, () => Promise<Way>> = {
+    管理员暂停: async () => {
+      const id = await mailPerson("void-suspend");
+      return {
+        id,
+        stop: () => operator(id, "suspend"),
+        back: () => operator(id, "restore"),
+      };
+    },
+    管理员移除: async () => {
+      const id = await mailPerson("void-remove");
+      return {
+        id,
+        stop: () => access(id, true),
+        back: () => access(id, false),
+      };
+    },
+    公司目录停用: async () => {
+      const { id, active } = await directoryPerson("void-directory");
+      return { id, stop: () => active(false), back: () => active(true) };
+    },
+    熊宝账号停用: async () => {
+      const { id, accountId } = await bearPerson();
+      return {
+        id,
+        stop: () => account(accountId, true),
+        back: () => account(accountId, false),
+      };
+    },
+    "本人注销、由管理员恢复": async () => {
+      const id = await mailPerson("void-closed");
+      return {
+        id,
+        stop: () =>
+          asPlatform(() =>
+            recordBan(database, `${id}@acme.test`, "self-closure"),
+          ),
+        back: () => access(id, false),
+      };
+    },
+    "只留熊宝账号登录时，绑着的账号停用": async () => {
+      const { id, accountId, cut } = await boundPerson("void-only");
+      return {
+        id,
+        stop: () => {
+          only(true);
+          return cut();
+        },
+        back: () => account(accountId, false),
+      };
+    },
+    "只留熊宝账号登录时停着，后来关掉了这个设置": async () => {
+      const { id, cut } = await boundPerson("void-only-off");
+      return {
+        id,
+        stop: async () => {
+          await asPlatform(() =>
+            database
+              .insert(enterpriseSettings)
+              .values({ key: ACCOUNT_ONLY_SETTING, value: { admins: [] } })
+              .onConflictDoNothing(),
+          );
+          only(true);
+          await cut();
+        },
+        back: async () => {
+          only(false);
+          await forgetAccountOnly(database, []);
+        },
+      };
+    },
+  };
+  for (const [name, way] of Object.entries(ways))
+    test(name, async () => {
+      const { id, stop, back } = await way();
+      const other = await mailPerson(`void-other-${randomUUID().slice(0, 4)}`);
+      await seedWaitingWork(database, id);
+      await seedWaitingWork(database, other);
+      const before = await readWork(database, id);
+      const theirs = await readWork(database, other);
+      expect(stillOpen(before).length).toBeGreaterThan(30);
+
+      await stop();
+      expect(await banned(id)).toBe(true);
+      expect(stillOpen(await readWork(database, id))).toEqual(
+        stillOpen(before),
+      );
+      await back();
+      expect(await banned(id)).toBe(false);
+      expect(stillOpen(await readWork(database, id))).toEqual([]);
+      expect(await readWork(database, other)).toEqual(theirs);
+    });
+
+  test("三方都停了：不管哪一方先放开，旧活都不会回来，停着的时候送来的也一样作废", async () => {
+    const sides = ["here", "account", "directory"] as const;
+    for (const order of [
+      sides,
+      [...sides].reverse(),
+      ["account", "here", "directory"] as const,
+    ]) {
+      const { id, accountId } = await bearPerson();
+      await inDirectory(id, true);
+      const set = {
+        here: (out: boolean) => access(id, out),
+        account: (out: boolean) => account(accountId, out),
+        directory: (out: boolean) => inDirectory(id, !out),
+      };
+      await seedWaitingWork(database, id);
+      for (const side of sides) await set[side](true);
+      let open = stillOpen(await readWork(database, id));
+      for (const side of order.slice(0, 2)) {
+        await set[side](false);
+        expect(await banned(id)).toBe(true);
+        // 哪一方放开时就作废都行，作废了的不能再打开。
+        const left = stillOpen(await readWork(database, id));
+        expect(open).toEqual(expect.arrayContaining(left));
+        // 人还停着，这时又送来一件。
+        const key = `late-${side}-${id}`;
+        await runAsTenant(id, () =>
+          database.insert(workItems).values({
+            tenantId: id,
+            kind: "bot.wakeup",
+            key,
+            payload: {},
+          }),
+        );
+        open = stillOpen(await readWork(database, id));
+        expect(open).toContain(`queue bot.wakeup ${key}`);
+      }
+      await set[order[2] as (typeof sides)[number]](false);
+      expect(await banned(id)).toBe(false);
+      expect(stillOpen(await readWork(database, id))).toEqual([]);
+    }
+  });
+
+  test("绑着熊宝账号的老用户只断开熊宝：人没停，活一件也不作废，接上以后也不", async () => {
+    const { id, accountId, cut } = await boundPerson("void-bound");
+    await seedWaitingWork(database, id);
+    const before = await readWork(database, id);
+    await cut();
+    expect(await banned(id)).toBe(false);
+    expect(await readWork(database, id)).toEqual(before);
+    await account(accountId, false);
+    expect(await readWork(database, id)).toEqual(before);
+  });
+
+  test("停用两次、恢复两次：第一次恢复以后新交代的，第二次照样作废；没停用过的核对不动它", async () => {
+    const { id, accountId } = await bearPerson();
+    await account(accountId, true);
+    await account(accountId, false);
+    await seedWaitingWork(database, id);
+    const fresh = await readWork(database, id);
+    await account(accountId, false);
+    await access(id, false);
+    expect(await readWork(database, id)).toEqual(fresh);
+    await account(accountId, true);
+    await account(accountId, false);
+    expect(stillOpen(await readWork(database, id))).toEqual([]);
+  });
 });

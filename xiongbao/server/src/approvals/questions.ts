@@ -6,6 +6,7 @@ import type { Database } from "../db/client";
 import { workItems } from "../db/schema/work";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import { VOIDED_REASON } from "../tenant/voided";
 import { ApprovalNotFoundError, ApprovalRefusedError } from "./types";
 
 const questionSchema = z.object({
@@ -254,7 +255,11 @@ export function createApprovalQuestions(
           .limit(1);
         if (!row) throw new ApprovalNotFoundError();
         if (row.finishedAt)
-          throw new ApprovalRefusedError("You already answered this question.");
+          throw new ApprovalRefusedError(
+            row.lastError === VOIDED_REASON
+              ? VOIDED_REASON
+              : "You already answered this question.",
+          );
         claimedTenant = row.tenantId;
         // The question as locked: a park that landed since the read above wrote the card it waits on.
         const lockedQuestion = questionSchema.safeParse(row.payload);
