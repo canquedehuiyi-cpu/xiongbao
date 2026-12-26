@@ -16,7 +16,10 @@ import {
 } from "@tabler/icons-react";
 import { useQuery } from "@tanstack/react-query";
 import { outcomeForPerson } from "@xiongbao/shared/approval-outcomes";
-import { OFFER_CONNECT_COMPUTER_TOOL } from "@xiongbao/shared/connect-computer";
+import {
+  COMPUTER_ALREADY_CONNECTED,
+  OFFER_CONNECT_COMPUTER_TOOL,
+} from "@xiongbao/shared/connect-computer";
 import {
   readConnectPrompt,
   SHOW_APP_ACCESS_TOOL,
@@ -1826,6 +1829,7 @@ const ToolCallBody = memo(function ToolCallBody({
   args,
   result,
   latest,
+  workedAfter,
   spokeAfter,
 }: {
   toolCallId: string;
@@ -1834,6 +1838,8 @@ const ToolCallBody = memo(function ToolCallBody({
   result?: string;
   /** Nothing said or queued since this call, and the Bot is not working. See `CardPlace`. */
   latest: boolean;
+  /** The Bot went on after this call and got something done. See `CardPlace`. */
+  workedAfter: boolean;
   /** The Bot said something after this call in its turn. See `ToolPlace`. */
   spokeAfter: boolean;
 }) {
@@ -1897,7 +1903,7 @@ const ToolCallBody = memo(function ToolCallBody({
               <ServerToolLine
                 args={args}
                 name={name}
-                place={{ toolCallId, latest }}
+                place={{ toolCallId, latest, workedAfter }}
                 result={result}
               />
             }
@@ -1922,6 +1928,8 @@ type ToolRowProps = {
   /** The row's turn is still running. See `TurnInFlightContext`. */
   inFlight: boolean;
   latest: boolean;
+  /** The Bot went on after this row and got something done. See `CardPlace`. */
+  workedAfter: boolean;
   /** The Bot said something after this row in its turn. See `ToolPlace`. */
   spokeAfter: boolean;
   /** 这一轮走到哪一段，只有正在跑的那一行会说；见 `ChatTranscriptProps.stage`。 */
@@ -1945,6 +1953,7 @@ export function sameToolRow(a: ToolRowProps, b: ToolRowProps): boolean {
     a.active === b.active &&
     a.inFlight === b.inFlight &&
     a.latest === b.latest &&
+    a.workedAfter === b.workedAfter &&
     a.spokeAfter === b.spokeAfter &&
     // 阶段换了，正在跑的那一行要多说的那一行字也就换了：不参与比较就永远停在第一次说的那句。
     a.stage === b.stage &&
@@ -1971,6 +1980,7 @@ const ToolRow = memo(function ToolRow({
   active,
   inFlight,
   latest,
+  workedAfter,
   spokeAfter,
   stage,
   elapsed,
@@ -1997,6 +2007,7 @@ const ToolRow = memo(function ToolRow({
               result={only.result}
               spokeAfter={spokeAfter}
               toolCallId={only.toolCall.id}
+              workedAfter={workedAfter}
             />
           </ArgumentsArrivingContext.Provider>
         ) : (
@@ -2012,6 +2023,12 @@ const ToolRow = memo(function ToolRow({
     </TurnInFlightContext.Provider>
   );
 }, sameToolRow);
+
+/** The computer came on by itself before the Bot could ask for it: see `COMPUTER_ALREADY_CONNECTED`. */
+const connectedMeanwhile = (name: string, result: string | undefined) =>
+  name === OFFER_CONNECT_COMPUTER_TOOL &&
+  result !== undefined &&
+  asText(result) === COMPUTER_ALREADY_CONNECTED;
 
 /**
  * A tool the runtime executed, drawn for the person watching.
@@ -2036,10 +2053,16 @@ export function ServerToolLine({
 }) {
   const running = result === undefined;
   const named = readToolName(name, running);
-  const { label } = named;
+  // 员工要用对方的电脑，问的时候它刚好自己连上了：没有要问的，员工这一轮就接着做，只记一行，不画卡片。
+  const connected = connectedMeanwhile(name, result);
+  const label = connected ? "电脑已经连接了" : named.label;
   const folders = useContext(FolderNamesContext);
-  // 员工要用对方的电脑，而一台都没连接：画成卡片，连上以后自己接着做。
-  if (name === OFFER_CONNECT_COMPUTER_TOOL && result !== undefined)
+  // 一台都没连接：画成卡片，连上以后自己接着做。
+  if (
+    name === OFFER_CONNECT_COMPUTER_TOOL &&
+    result !== undefined &&
+    !connected
+  )
     return <ConnectComputerCard place={place} />;
   // 员工替对方申请访问某个应用：画成卡片，申请人可以在上面撤回（迁移 0153）。
   const accessRequest = readAppAccessCard(name, result);
@@ -2245,6 +2268,16 @@ export function latestFrom(
         (item.kind === "text" && item.role === "user") ||
         item.kind === "attachments",
     ) + 1
+  );
+}
+
+/** A step that did something: neither refused nor failed. One that nobody knows the end of counts. */
+function gotSomethingDone(step: ToolGroup["steps"][number]): boolean {
+  if (step.result === undefined) return false;
+  if (refusalOf(asText(step.result)) !== undefined) return false;
+  return (
+    !unofferedTool(step.result) &&
+    stepOutcome(step.toolCall.function.name, step.result) !== "failed"
   );
 }
 
@@ -2565,6 +2598,14 @@ export function ChatTranscript({
     (item) => item.kind === "text" && item.role === "assistant",
   );
 
+  /* The last row of steps that got something done, so a card can tell the Bot went on without it: see `CardPlace`. */
+  const lastWork = items.findLastIndex(
+    (item, index) =>
+      index >= turnStart &&
+      (item.kind === "tools" || item.kind === "tool") &&
+      (item.kind === "tools" ? item.steps : [item]).some(gotSomethingDone),
+  );
+
   /* One rule for both kinds of row — see `anchorRowIds`, which is where it is written down. */
   const anchorRows = anchorRowIds(items);
   /*
@@ -2862,6 +2903,7 @@ export function ChatTranscript({
           spokeAfter={lastBotWords > index}
           stage={stage}
           steps={item.kind === "tools" ? item.steps : [item]}
+          workedAfter={lastWork > index}
         />
         {after(item.id)}
       </MessageScrollerItem>

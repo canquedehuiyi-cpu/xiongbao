@@ -147,4 +147,6 @@ export type StoredPreferences = Partial<UserPreferences> & {
   quietHours?: Partial<QuietHours>;
   /** Which of their computers employees use (the runner's own id): kept by `devices/store.ts`. */
   computer?: string;
+  /** The last card in a conversation that went on once a computer was there (its tool call): kept there too. */
+  computerCard?: string;
 };

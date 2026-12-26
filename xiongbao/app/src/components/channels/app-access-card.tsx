@@ -11,7 +11,12 @@ import { Button } from "@/components/ui/button";
 import { agentQueryOptions } from "@/lib/agents/queries";
 import { type AppAccess, botAppQueryOptions } from "@/lib/app-access/queries";
 import { useDeclaredBotId } from "@/lib/copilot/active-bot";
-import { type CardPlace, sawAsked, useCarryOn } from "@/lib/copilot/carry-on";
+import {
+  type CardPlace,
+  leaveToThem,
+  sawAsked,
+  useCarryOn,
+} from "@/lib/copilot/carry-on";
 import { useConversation } from "@/lib/copilot/conversation";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import {
@@ -188,6 +193,8 @@ function LiveAppAccessCard({
   const scope = access ? appAccessScope(access, edition) : null;
   const decline = () => {
     setDeclined(true);
+    // 说了不用，以后它在别处变成可用了，也由他按「继续」；在这张卡上再动手才重新算。
+    if (place) leaveToThem(place.toolCallId);
     // 这张卡还是对话里最新的一件事时，替他说一句，员工就换个办法接着做，不停在这里。
     if (place?.latest) conversation?.ask(goWithoutMessage(name));
   };

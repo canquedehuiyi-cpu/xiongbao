@@ -5,7 +5,7 @@ import { connectorName } from "@xiongbao/shared/tool-name";
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { agentQueryOptions } from "@/lib/agents/queries";
-import { type CardPlace, useCarryOn } from "@/lib/copilot/carry-on";
+import { type CardPlace, sawAsked, useCarryOn } from "@/lib/copilot/carry-on";
 import { useConversation } from "@/lib/copilot/conversation";
 import {
   type TeamBotConsentDecision,
@@ -120,8 +120,10 @@ export function TeamBotConsentCard({
     toldWithout.current = true;
     conversation?.ask(withoutAccountMessage(app));
   };
-  const choose = (decision: TeamBotConsentDecision) =>
+  const choose = (decision: TeamBotConsentDecision) => {
+    if (place) sawAsked(place.toolCallId);
     answer.mutate({ botId, serverId, decision });
+  };
   const waiting = !allowed && !declined;
   return (
     /*

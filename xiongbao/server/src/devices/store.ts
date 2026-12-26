@@ -227,6 +227,13 @@ export type DeviceStore = {
   ) => Promise<AppTrustResult>;
   /** The person says which of their machines their coworkers use, from here on and on every server. */
   choose: (target: { tenantId: string; deviceId: string }) => Promise<void>;
+  /**
+   * A card in a conversation goes on with its task, now that a computer is there. False when it has
+   * already, in another window: a browser and the desktop client keep nothing in common, and both may
+   * have been waiting for the same computer. The last such card is all that is kept, because only
+   * windows open at the same moment can meet here.
+   */
+  goesOn: (tenantId: string, card: string) => Promise<boolean>;
   remove: (tenantId: string, id: string) => Promise<boolean>;
 };
 
@@ -561,6 +568,24 @@ export function createDeviceStore(
       );
     },
 
+    async goesOn(tenantId, card) {
+      const rows = await runAsTenant(tenantId, () =>
+        database
+          .update(users)
+          .set({
+            preferences: sql`${users.preferences} || ${{ computerCard: card }}::jsonb`,
+          })
+          .where(
+            and(
+              eq(users.id, tenantId),
+              sql`${users.preferences} ->> 'computerCard' is distinct from ${card}`,
+            ),
+          )
+          .returning({ id: users.id }),
+      );
+      return rows.length > 0;
+    },
+
     async tenantForCode(code) {
       const wanted = code.trim().toUpperCase();
       if (!wanted) return null;
@@ -717,6 +742,16 @@ export function createDeviceStore(
     async remove(tenantId, id) {
       const removed = await runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
+          // The person's row first, as pairing does.
+          const [person] = await transaction
+            .select({ chosen: CHOSEN })
+            .from(users)
+            .where(eq(users.id, tenantId))
+            .for("no key update");
+          const before = await transaction
+            .select({ deviceId: registeredDevices.deviceId })
+            .from(registeredDevices)
+            .where(eq(registeredDevices.tenantId, tenantId));
           const [device] = await transaction
             .delete(registeredDevices)
             .where(
@@ -726,11 +761,21 @@ export function createDeviceStore(
               ),
             )
             .returning({ deviceId: registeredDevices.deviceId });
-          if (device)
-            await dropWaiting(transaction, {
-              tenantId,
-              deviceId: device.deviceId,
-            });
+          if (!device) return undefined;
+          await dropWaiting(transaction, {
+            tenantId,
+            deviceId: device.deviceId,
+          });
+          /*
+           * Several and none of them said: the last one left would be used without a word, as a single
+           * machine is, though nobody ever said it. Written down as if this one had been the one, so
+           * that the work stops and asks until they say (`computerInUse`).
+           */
+          if (person && !person.chosen && before.length > 1)
+            await transaction
+              .update(users)
+              .set(choosing(device.deviceId))
+              .where(eq(users.id, tenantId));
           return device;
         }),
       );

@@ -9,7 +9,10 @@ import {
   IconWorld,
 } from "@tabler/icons-react";
 import { outcomeForPerson } from "@xiongbao/shared/approval-outcomes";
-import { OFFER_CONNECT_COMPUTER_TOOL } from "@xiongbao/shared/connect-computer";
+import {
+  COMPUTER_ALREADY_CONNECTED,
+  OFFER_CONNECT_COMPUTER_TOOL,
+} from "@xiongbao/shared/connect-computer";
 import {
   readConnectPrompt,
   SHOW_APP_ACCESS_TOOL,
@@ -250,10 +253,12 @@ function asksThePerson(result: string | undefined): boolean {
 /** The app a tool item draws a card for, or null when it draws none. */
 function cardApp(item: ToolItem): string | null {
   if (item.result === undefined) return null;
-  // The one card for the person's computer, whatever the answer says.
-  if (item.toolCall.function.name === OFFER_CONNECT_COMPUTER_TOOL)
-    return OFFER_CONNECT_COMPUTER_TOOL;
   const answer = asText(item.result);
+  // The one card for the person's computer, unless it was connected by then and nothing was asked.
+  if (item.toolCall.function.name === OFFER_CONNECT_COMPUTER_TOOL)
+    return answer === COMPUTER_ALREADY_CONNECTED
+      ? null
+      : OFFER_CONNECT_COMPUTER_TOOL;
   const prompt = answer.startsWith(REFUSAL_MARKER)
     ? readConnectPrompt(answer.slice(REFUSAL_MARKER.length).trim())
     : item.toolCall.function.name === SHOW_APP_ACCESS_TOOL

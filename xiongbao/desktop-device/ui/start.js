@@ -56,7 +56,7 @@ export async function openServer(server, anyway, invoke) {
 /** What connecting allows, for how long, and where it is taken back. One line each. */
 const WINDOWS =
   "看你打开的窗口。要替你点击或输入时，每个任务都先请你当场允许，你一动鼠标就停。";
-const SHARED = "文件夹和本机应用，只有你在这里添加过的才能用。";
+const SHARED = "文件夹和本机应用，只有在这台电脑上添加过的才能用。";
 const WORKS_HERE =
   "在这台电脑上打开网页、运行命令、处理工作文件，危险的命令会先问你。";
 const MAY_WORK_HERE =
@@ -85,6 +85,9 @@ export function connectScope(employeesRunOn) {
   return [WINDOWS, SHARED, MAY_WORK_HERE];
 }
 
+/** What another account gets along with this computer: whoever added it, nothing here is taken off. */
+const COMES_ALONG =
+  "以前在这里添加过的文件夹和本机应用都还留着，会一起给这个账号用。";
 const TITLE = "让员工使用这台电脑";
 const LEAD = "聊天不需要这一步，任务要用到这台电脑时再连接。";
 const CONNECT = "连接这台电脑";
@@ -140,15 +143,13 @@ export function describeStanding(standing, state) {
     case "other":
       return {
         ...step,
-        warning:
-          "这台电脑现在连接的是另一个账号。再连接一次，会改成连接到上面这个账号，原来那个账号就不能再用它。",
+        warning: `这台电脑现在连接的是另一个账号。再连接一次，会改成连接到上面这个账号，原来那个账号就不能再用它。${COMES_ALONG}`,
       };
     default:
       return {
         ...step,
         changing: true,
-        warning:
-          "这台电脑以前连接过，现在不能确定连的是不是这个账号。再连接一次，会改成连接到上面这个账号。",
+        warning: `这台电脑以前连接过，现在不能确定连的是不是这个账号。再连接一次，会改成连接到上面这个账号。${COMES_ALONG}`,
       };
   }
 }
