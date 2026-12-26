@@ -254,7 +254,8 @@ describe("device mode: an approval is carried out on the computer it was asked f
         );
         expect(d.sent).toEqual([]);
         const done = await d.allow(toolName);
-        expect(done.result?.error).toBeUndefined();
+        expect(done.result).toMatchObject({ content: expect.any(String) });
+        expect(done.result).not.toHaveProperty("error");
         expect(d.sent.length).toBeGreaterThan(0);
         expect(new Set(d.sent.map((each) => each.deviceId))).toEqual(
           new Set(["laptop"]),
@@ -339,7 +340,9 @@ describe("device mode: an approval is carried out on the computer it was asked f
       await expect(d.call("computer_run_command")).rejects.toBeInstanceOf(
         HeadlessToolSuspension,
       );
-      expect(d.rows.get("approval-call-1")?.action.machine).toBeUndefined();
+      const kept = d.rows.get("approval-call-1")?.action;
+      expect(kept).toMatchObject({ toolCallId: "call-1" });
+      expect(kept).not.toHaveProperty("machine");
       const refused = await d.allow("computer_run_command");
       expect(refused.result?.error).toContain("has changed");
       expect(d.sent).toEqual([]);
