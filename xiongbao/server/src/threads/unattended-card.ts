@@ -75,6 +75,8 @@ export function suppressedCardRef(): string | undefined {
 
 const carriedOnCard = new AsyncLocalStorage<{
   runRef: string;
+  /** The person declined what the turn stopped for ({@link carriedOnAfterDenial}). */
+  denied: boolean;
   /** The run that took it: the carried-on turn itself, the first run accepted in the frame. */
   takenBy?: string;
 }>();
@@ -84,17 +86,22 @@ const carriedOnCard = new AsyncLocalStorage<{
  * -- on the card the turn it carries on already has, under that turn's run id (`runRef`, the
  * snapshot's). The carried-on turn has a run id of its own, and without this it filed a second card
  * and was charged a second task for the same piece of work (审计 F04). Like `adoptRunnerCard`: no
- * second card, no second charge. Unlike it, a card the person's decision already settled stays
- * settled: a denial ends the card (`resumed` in `tasks/projector.ts`), and the turn that only says it
- * did not do the thing does not bring it back to 待查收. Set by `serverTurnScope`
+ * second card, no second charge. Unlike it, a card the person's denial (`denied`) ended stays ended
+ * (`resumed` in `tasks/projector.ts`): the turn that only says it did not do the thing does not bring
+ * it back to 待查收. One that failed for another reason does come back once the work is done: nobody
+ * came to the computer in time, or carrying it on broke the first time. Set by `serverTurnScope`
  * (`routines/run-turn.ts`) for a continuation whose caller owns no card; read at `run()`.
  *
  * ONLY THE CARRIED-ON TURN ITSELF. A turn it starts from inside (a subagent, a hop) runs in the same
  * async frame, and is other work with a card of its own: the first run accepted here takes the card,
  * and no other run does (`carriedOnCardRef`), whichever entry it comes through.
  */
-export function carryOnRunnerCard<T>(runRef: string, body: () => T): T {
-  return carriedOnCard.run({ runRef }, () => personChat.exit(body));
+export function carryOnRunnerCard<T>(
+  runRef: string,
+  body: () => T,
+  denied = false,
+): T {
+  return carriedOnCard.run({ runRef, denied }, () => personChat.exit(body));
 }
 
 /**
@@ -107,6 +114,10 @@ export function carriedOnCardRef(runId: string): string | undefined {
   carried.takenBy ??= runId;
   return carried.takenBy === runId ? carried.runRef : undefined;
 }
+
+/** Whether the turn carried on here follows its person's denial; read where {@link carriedOnCardRef} is. */
+export const carriedOnAfterDenial = (): boolean =>
+  carriedOnCard.getStore()?.denied === true;
 
 /** Run `body` outside any carried-on turn's frame: a turn it starts is its own work. */
 export function apartFromCarriedOnCard<T>(body: () => T): T {

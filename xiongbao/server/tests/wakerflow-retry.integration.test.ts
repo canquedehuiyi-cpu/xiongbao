@@ -2,6 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import type { WakerFlowPlan } from "../../shared/wakerflows";
+import { HeadlessToolSuspension } from "../src/computer/headless-tools";
+import { NOBODY_CAME } from "../src/computer/nobody-came";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
@@ -19,6 +21,7 @@ import {
   createPipelineStore,
   type PipelineStepRunner,
 } from "../src/pipeline/store";
+import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import { recoverInterruptedFlowRuns } from "../src/wakerflows/recovery";
@@ -136,8 +139,19 @@ async function fixture() {
     actor === tenantId && usable.has(agentId);
   const board = createTaskProjector(database);
   const calls: StepCall[] = [];
-  /** `failPublish`: how many more times step 3 fails; `crash`: the next drive throws instead. */
-  const control = { crash: false, failPublish: 0 };
+  /**
+   * `failPublish`: how many more times step 3 fails, `atComputer` saying it is because it asked its person
+   * to the computer and nobody came; `crash`: the next drive throws instead.
+   */
+  const control = { atComputer: false, crash: false, failPublish: 0 };
+  const asksForHelp = createPipelineStepRunner({
+    runTurn: async () => {
+      throw new HeadlessToolSuspension("请登录", {
+        kind: "computer_handoff",
+        waitId: "wait-1",
+      });
+    },
+  });
   const pipeline = createPipelineStore({
     database,
     board,
@@ -147,6 +161,7 @@ async function fixture() {
       calls.push(call);
       if (firstLine(call) === "发布" && control.failPublish > 0) {
         control.failPublish -= 1;
+        if (control.atComputer) return asksForHelp(call);
         return { status: "failed", error: "发布接口超时" };
       }
       return { status: "done", output: `${firstLine(call)}-${calls.length}` };
@@ -296,6 +311,26 @@ describe("retrying from the failed step (spec §3.5)", () => {
         .where(eq(flowRunRetries.id, retry.id)),
     );
     expect(row).toEqual({ sourceRevision: 1, definitionRevision: 1 });
+  });
+
+  test("一步请本人到电脑前，没等到：写明原因，本人处理好以后从这一步重试，前面的不重做", async () => {
+    const f = await fixture();
+    f.control.atComputer = true;
+    const sourceId = await f.failedRun();
+    const source = await f.store.run(f.tenantId, f.flow.id, sourceId);
+    expect(source.steps[2]?.error).toBe(NOBODY_CAME);
+    const retry = await f.store.retry(
+      f.tenantId,
+      f.tenantId,
+      f.flow.id,
+      sourceId,
+      { requestId: randomUUID() },
+    );
+    await f.settle();
+    expect(
+      (await f.store.run(f.tenantId, f.flow.id, retry.newRunId)).status,
+    ).toBe("done");
+    expect(f.calls.map(firstLine)).toEqual(["起草", "复核", "发布", "发布"]);
   });
 
   test("one request id is one new run; the same id for another run, or a second retry, is a 409", async () => {

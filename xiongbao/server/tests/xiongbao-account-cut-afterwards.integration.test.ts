@@ -670,7 +670,12 @@ test("退回旧版前要等到 0 的那句查询：过几秒再来的也算，�
   await w.cut();
   expect(await left()).toBe(1);
   /** 只剩这一条，断开时排着的，十秒后再来。 */
-  const queued = (kind: string, attempts: number, held = false) =>
+  const queued = (
+    kind: string,
+    attempts: number,
+    held = false,
+    claimedBy: string | null = null,
+  ) =>
     runAsTenant(w.id, async () => {
       await database.delete(workItems).where(eq(workItems.tenantId, w.id));
       await queue.offer({ kind, key: w.id, payload: { accountCut: true } });
@@ -678,6 +683,7 @@ test("退回旧版前要等到 0 的那句查询：过几秒再来的也算，�
         .update(workItems)
         .set({
           attempts,
+          claimedBy,
           runAt: sql`now() + interval '10 seconds'`,
           ...(held ? { leaseUntil: sql`now() + interval '1 minute'` } : {}),
         })
@@ -709,4 +715,7 @@ test("退回旧版前要等到 0 的那句查询：过几秒再来的也算，�
   const device = `runner.action/${w.id}/pc`;
   expect(await queued(device, 0)).toBe(0);
   expect(await queued(device, 0, true)).toBe(1);
+  // 服务占着还没发出去就突然没了：旧程序等电脑连上会照做。发出去过的，两边都不再做。
+  expect(await queued(device, 0, false, "gone")).toBe(1);
+  expect(await queued(device, 1, false, "gone")).toBe(0);
 }, 60_000);

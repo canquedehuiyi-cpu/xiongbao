@@ -325,8 +325,7 @@ describe("a firing that runs (AUT3, C2)", () => {
     const row = await firingRow(firing.id);
     expect([row?.status, row?.error]).toEqual(["failed", NOBODY_CAME]);
     expect((await cardFor(firing.id))[0]?.status).toBe("failed");
-    expect(said[0]).toBe("请登录");
-    expect(said[1]).toContain(NOBODY_CAME);
+    expect(said).toEqual(["请登录"]);
   });
 
   test("a waiting firing whose carried-on turn started and failed is settled as failed, with the error", async () => {
@@ -854,6 +853,43 @@ describe("failures and the breaker (C3)", () => {
         ),
       ),
     ).toBe(false);
+  });
+
+  /** 每天都要本人登录一下、他每次晚点才来的，员工来了照样做完：任务没有坏，关掉了后面的就都不做了。 */
+  test("没等到本人的不算连续失败：再多次也不自动关掉，也不让别的失败凑满", async () => {
+    const { automation, trigger } = await newAutomation();
+    const nobody = async () => {
+      throw new HeadlessToolSuspension("请登录", {
+        kind: "computer_handoff",
+        waitId: "wait-1",
+      });
+    };
+    const broken = async () => {
+      throw new Error("Notion 授权已过期");
+    };
+    const fires = async (outcome: typeof nobody, times: number) => {
+      turnOutcome = outcome;
+      for (let index = 0; index < times; index += 1)
+        await fire(await begin(automation.id, trigger.id));
+    };
+    await fires(nobody, AUTOMATION_BREAKER_LIMIT + 1);
+    expect((await automationRow(automation.id))?.enabled).toBe(true);
+    await fires(broken, AUTOMATION_BREAKER_LIMIT - 1);
+    await fires(nobody, 1);
+    const last = await begin(automation.id, trigger.id);
+    turnOutcome = broken;
+    await fire(last);
+    expect((await automationRow(automation.id))?.enabled).toBe(true);
+    // 数和关是两处各查一遍，要一样。
+    expect(await as(() => store.consecutiveFailures(automation.id))).toBe(1);
+    expect(
+      await as(() =>
+        store.tripBreaker(automation.id, last.id, AUTOMATION_BREAKER_LIMIT),
+      ),
+    ).toBe(false);
+    // 真坏了的，照样连着十次就关掉。
+    await fires(broken, AUTOMATION_BREAKER_LIMIT - 1);
+    expect((await automationRow(automation.id))?.enabled).toBe(false);
   });
 
   test("a success ends the streak", async () => {

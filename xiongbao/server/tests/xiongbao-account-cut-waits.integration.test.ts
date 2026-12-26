@@ -486,6 +486,70 @@ test("本人接管着没交还就断开：到此为止，在原来的对话里�
   expect(w.agent.ran).toBe(0);
 }, 30_000);
 
+test.each(["还在等他", "他交还了、正在备员工"])(
+  "没等到他已经记成没做完、他也归档了的卡，%s时断开都不动它：再记一次就又冒出来了",
+  async (when) => {
+    const w = await world();
+    w.resumeDeps.board = board;
+    const cardRef = `firing-${w.id}`;
+    const card = () =>
+      runAsTenant(w.id, async () => {
+        const [row] = await database
+          .select()
+          .from(tasks)
+          .where(eq(tasks.runRef, cardRef));
+        return row;
+      });
+    await runAsTenant(w.id, () =>
+      database
+        .update(computerWaits)
+        .set({
+          continuation: {
+            ...(w.continuation as Record<string, unknown>),
+            cardRef,
+          } as never,
+        })
+        .where(eq(computerWaits.id, w.waitId)),
+    );
+    await board.opened({
+      tenantId: w.id,
+      title: "每天发报价",
+      executorAgentId: w.bot,
+      source: "routine",
+      runRef: cardRef,
+    });
+    await board.finished({ tenantId: w.id, runRef: cardRef, failed: true });
+    expect(
+      await board.archived({
+        tenantId: w.id,
+        taskId: (await card())?.id ?? "",
+        archivedBy: w.id,
+      }),
+    ).toBe(true);
+    const before = await card();
+    expect(before?.status).toBe("failed");
+    if (when === "还在等他") await w.cut(true);
+    else {
+      const held = Promise.withResolvers<void>();
+      const began = Promise.withResolvers<void>();
+      w.building.held = held.promise;
+      w.building.began = began.resolve;
+      w.handoff.status = "completed";
+      const going = w.tick();
+      await began.promise;
+      await w.cut(true);
+      held.resolve();
+      await going;
+    }
+    expect(await w.row()).toBe("done");
+    expect(w.agent.ran).toBe(0);
+    // 看板的写入是发出去不等的。
+    await Bun.sleep(300);
+    expect(await card()).toEqual(before);
+  },
+  30_000,
+);
+
 test("熊宝账号恢复以后再交还电脑，也不接着做", async () => {
   const w = await world();
   w.handoff.status = "taken";
