@@ -49,7 +49,7 @@ export type RunnerSocketData = {
 export type RunnerStore = Pick<DeviceStore, "heartbeat" | "isCurrent">;
 export type RunnerChannel = Pick<
   DeviceChannel,
-  "attach" | "detach" | "flush" | "isAttached" | "settle"
+  "attach" | "detach" | "flush" | "isAttached" | "settle" | "turnAway"
 >;
 
 /** Frames held while a socket opens, at most; past that it is closed and the runner tries again. */

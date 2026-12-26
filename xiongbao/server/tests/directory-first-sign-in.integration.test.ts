@@ -28,6 +28,7 @@ import {
   usersAt,
   whileWritesFail,
 } from "./support/directory-deployment";
+import { renumbers } from "./support/directory-office";
 import { test } from "./support/platform-frame";
 
 /*
@@ -786,15 +787,16 @@ describe("somebody the directory has stopped", () => {
     });
     // They have been under a second id, signed in with it, and are deleted under the first.
     const second = { email: who.email, id: randomUUID() };
-    const under = (id: string) =>
-      app.directorySends(made.scimId, {
-        email: who.email,
-        externalId: id,
-        active: true,
-      });
-    await under(second.id);
+    await app.directorySends(made.scimId, {
+      email: who.email,
+      externalId: second.id,
+      active: true,
+    });
     expect((await arrive(claimsOf(second))).userId).toBe(made.userId);
-    await under(who.id);
+    await renumbers(app, made.scimId, {
+      email: who.email,
+      externalId: who.id,
+    });
     await app.directoryDeletes(made.scimId);
     const again = await app.directoryCreates({
       email: who.email,

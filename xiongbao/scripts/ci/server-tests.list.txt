@@ -454,10 +454,12 @@ tests/dictation-provider.test.ts
 tests/dictation-routes.test.ts
 tests/dingtalk-wecom-channel.test.ts
 tests/directory-cache.test.ts
+tests/directory-claims-account-only.integration.test.ts
 tests/directory-claims-address.integration.test.ts
 tests/directory-claims-at-once.integration.test.ts
 tests/directory-claims.integration.test.ts
 tests/directory-entra-token.integration.test.ts
+tests/directory-entry-given-away.integration.test.ts
 tests/directory-eviction.integration.test.ts
 tests/directory-first-sign-in.integration.test.ts
 tests/directory-rename-with-work.integration.test.ts

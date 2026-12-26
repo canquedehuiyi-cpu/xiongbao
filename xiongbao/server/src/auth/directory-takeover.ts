@@ -17,8 +17,9 @@
  *
  * Nor does the directory's own entry for an account say whose it is for good. Okta looks for one with the
  * same user name before it adds somebody, deletes none, and gives the one it finds the new person's id.
- * So whoever it stopped under one id comes back under another on the same proof as anybody else. Whom it
- * stopped is written down by the database (`directory_stops`), whatever version of this server is running.
+ * So whoever it stopped under one id comes back under another on the same proof as anybody else, and so
+ * does the entry of an account that somebody has used change its id. What the entry was is written down
+ * by the database (`directory_stops`), whatever version of this server is running.
  */
 import type { SCIMOptions } from "@better-auth/scim";
 import { deriveSAMLIdentityProviderEntityID } from "@better-auth/sso";
@@ -32,11 +33,7 @@ import {
 } from "../audit";
 import { removalOf, STOPPED_WITH_ANOTHER } from "./deny-list";
 import type { DirectoryClaims, DirectoryPerson } from "./directory-claims";
-import {
-  isAddress,
-  isEntraIssuer,
-  stoppedAsAnother,
-} from "./directory-sign-in";
+import { formerlyOf, isAddress, isEntraIssuer } from "./directory-sign-in";
 
 type ResolveUser = NonNullable<
   NonNullable<SCIMOptions["identity"]>["resolveUser"]
@@ -93,6 +90,8 @@ const DECLINED =
 const HAD_ALREADY = "the directory has this person already, under another id";
 const STOPPED_AS_ANOTHER =
   "whoever has this account was stopped while the directory had them under another id, or none, and it now says that the person with this one is active: they stay stopped until an administrator confirms that they are the same person";
+const ANOTHER_ID =
+  "the directory gave the entry of whoever uses this account another id: it keeps the one it had until an administrator confirms that the person with the new one is the same person";
 const STOPPED_WITH_ID =
   "whoever has this account was stopped while the directory had them under an id, and it now says they are active without sending one that could be checked: map externalId to the person's id there";
 
@@ -178,7 +177,12 @@ function takeoverRecorder(auditStore: AuditStore | undefined) {
 
 /** What is read of these tables in Better Auth's own transactions, which has to be told of them for that. */
 export const DIRECTORY_TABLES = {
-  directoryStop: { fields: { externalId: { type: "string", required: true } } },
+  directoryStop: {
+    fields: {
+      externalId: { type: "string", required: true },
+      stoppedAt: { type: "date", required: false },
+    },
+  },
   directoryClaim: {
     fields: {
       connectionId: { type: "string", required: true },
@@ -196,8 +200,8 @@ export type DirectoryEntry = {
   /** Refuses the change when an administrator found that the account is not this person's. */
   isTheirs(): Promise<void>;
   /**
-   * Refuses the change unless the person it is about is the one it had stopped. The administrator who
-   * said so, when it took one.
+   * Refuses the change unless the person it is about is the one it had stopped, or had the entry for.
+   * The administrator who said so, when it took one.
    */
   comesBack(statements: Statements): Promise<string | undefined>;
 };
@@ -418,7 +422,8 @@ export function createDirectoryTakeover(options: {
         if (notTheirs.includes(userId)) refuse(DECLINED);
       },
       async comesBack(statements) {
-        if (!(await stoppedAsAnother(userId, database))) {
+        const former = await formerlyOf(userId, database);
+        if (!former) {
           await usedAgain();
           return undefined;
         }
@@ -432,7 +437,11 @@ export function createDirectoryTakeover(options: {
           : await claims.returns(person(), userId, statements);
         if (typeof answer === "string")
           return refuse(
-            answer === "unsettled" ? LOOK_AGAIN : STOPPED_AS_ANOTHER,
+            answer === "unsettled"
+              ? LOOK_AGAIN
+              : former.stoppedAt
+                ? STOPPED_AS_ANOTHER
+                : ANOTHER_ID,
           );
         await database.delete({
           model: "directoryStop",

@@ -892,6 +892,7 @@ import {
   ACCOUNT_NOTICE_ROUTE,
   createAccountNoticeRoutes,
 } from "./xiongbao-account/status-routes";
+import { createUnboundCut } from "./xiongbao-account/unbound";
 
 const config = loadConfig();
 // Before anything resolves a capability or reads an enterprise setting. See edition.ts.
@@ -7444,11 +7445,17 @@ await startupLifecycle.run(async (startup) => {
               database,
               scimStatus(process.env).connectionId,
               undefined,
-              async (userId) => {
-                endRunsAtCut(userId);
-                await pauseAccountWork(accountWork, userId, { unbound: true });
-                await stopAccountWork(userId);
-              },
+              createUnboundCut({
+                takeBackUndone: (transaction, userId) =>
+                  takeBackUndone(
+                    transaction,
+                    userId,
+                    taskProjector,
+                    tellEndedWait,
+                  ),
+                abortRun: accountWork.abortRun,
+                stopRunning: stopAccountWork,
+              }),
             ),
           }
         : {}),

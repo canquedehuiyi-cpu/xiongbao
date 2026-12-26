@@ -1,6 +1,7 @@
 import { describe, expect } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, like, type SQL, sql } from "drizzle-orm";
+import { takeBackUndone } from "../src/approvals/reopen";
 import type { DirectoryClaim } from "../src/auth/directory-claims";
 import { asDeployment } from "../src/auth/directory-eviction";
 import { createInvitationStore } from "../src/auth/invitations";
@@ -22,17 +23,21 @@ import {
   deliveryBindings,
   deliveryChallenges,
   devicePairCodes,
+  groupTaskRuns,
   identityLinkChallenges,
   identityLinks,
   mcpServers,
   pendingAuthorizations,
   pushDevices,
   registeredDevices,
+  routines,
   signupInvitations,
   users,
   verifications,
+  wakerGroups,
   wechatAccounts,
   wechatBindAttempts,
+  workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { createWechatBind } from "../src/delivery/wechat/bind";
@@ -43,6 +48,8 @@ import {
 } from "../src/devices/store";
 import { createIdentityStore } from "../src/identity/store";
 import { runAsTenant } from "../src/tenant/context";
+import { createWorkQueue } from "../src/work/queue";
+import { createUnboundCut } from "../src/xiongbao-account/unbound";
 import {
   accountsOf,
   acme,
@@ -829,6 +836,130 @@ describe("whoever an administrator found to be somebody else", () => {
     await settle(who, "same");
     expect(await working(userId, token)).toEqual(ALL_WORKING);
     expect(await sessionsOf(userId)).toHaveLength(2);
+  });
+});
+
+describe("what the 熊宝 account they linked had arranged", () => {
+  /** An account with something arranged by each sign-in, and something queued; and what was stopped. */
+  async function arranged(linkedAt: (joined: Date) => Date) {
+    const stopped: string[] = [];
+    let queued = "";
+    let failing = false;
+    desk = office({
+      onUnbound: createUnboundCut({
+        takeBackUndone,
+        abortRun: async ({ tenantId }) => {
+          stopped.push(`flow ${await linkOf(tenantId)}`);
+        },
+        stopRunning: async (userId) => {
+          // By now the answer has been committed, so another connection sees it.
+          stopped.push(`${userId} ${await linkOf(userId)}`);
+          if (failing) throw new Error("the runner is gone");
+        },
+      }),
+    });
+    const { who, userId, joined } = await shared();
+    const { agentId, channelId } = await setUp(userId, linkedAt(joined));
+    await runAsTenant(userId, async () => {
+      for (const signedInWith of ["own", "xiongbao"])
+        await database.insert(routines).values({
+          id: `${signedInWith}-${agentId}`,
+          ownerUserId: userId,
+          agentId,
+          channelId,
+          nextRunAt: new Date(Date.now() + HOUR),
+          cron: "0 9 * * *",
+          instruction: signedInWith,
+          signedInWith,
+        });
+      const [group] = await database
+        .insert(wakerGroups)
+        .values({ name: agentId, ownerUserId: userId } as never)
+        .returning({ id: wakerGroups.id });
+      await database.insert(groupTaskRuns).values({
+        groupId: group?.id as string,
+        steps: [],
+        signedInWith: "xiongbao",
+      });
+      queued = `handoff-${agentId}`;
+      await createWorkQueue(database).offer({
+        kind: "agent.handoff",
+        key: queued,
+        payload: {},
+      });
+    });
+    const left = async () => ({
+      routines: Object.fromEntries(
+        (
+          await database
+            .select({ by: routines.signedInWith, on: routines.enabled })
+            .from(routines)
+            .where(eq(routines.ownerUserId, userId))
+        ).map(({ by, on }) => [by, on]),
+      ),
+      queuedIsCut: (
+        await database
+          .select({ payload: workItems.payload })
+          .from(workItems)
+          .where(eq(workItems.key, queued))
+      ).map(({ payload }) => (payload as { accountCut?: true }).accountCut)[0],
+    });
+    return {
+      who,
+      userId,
+      stopped,
+      left,
+      fails: () => {
+        failing = true;
+      },
+    };
+  }
+  const since = (joined: Date) => new Date(joined.getTime() + 1);
+  const ALL_GOES_ON = {
+    routines: { own: true, xiongbao: true },
+    queuedIsCut: undefined,
+  };
+  const STOPPED = {
+    routines: { own: true, xiongbao: false },
+    queuedIsCut: true as const,
+  };
+
+  test("stops with it, and what the owner arranged goes on", async () => {
+    const { who, userId, stopped, left } = await arranged(since);
+    expect(await left()).toEqual(ALL_GOES_ON);
+    await settle(who, "different");
+    expect(await left()).toEqual(STOPPED);
+    expect(stopped).toEqual(["flow null", `${userId} null`]);
+  });
+
+  test("goes on when the account is the owner's own", async () => {
+    const { who, stopped, left } = await arranged(
+      (joined) => new Date(joined.getTime() - 1),
+    );
+    await settle(who, "different");
+    expect(await left()).toEqual(ALL_GOES_ON);
+    expect(stopped).toEqual([]);
+  });
+
+  test("goes on when the answer was not taken", async () => {
+    const { who, stopped, left } = await arranged(since);
+    const claim = await claimOf(who);
+    const { status } = await desk.decide(
+      admin,
+      { ...claim, version: "another" },
+      "different",
+    );
+    expect(status).toBe(409);
+    expect(await left()).toEqual(ALL_GOES_ON);
+    expect(stopped).toEqual([]);
+  });
+
+  test("and the answer stands when something running could not be told", async () => {
+    const { who, fails, left } = await arranged(since);
+    fails();
+    await settle(who, "different");
+    expect(await left()).toEqual(STOPPED);
+    expect((await claimOf(who)).decision?.answer).toBe("different");
   });
 });
 

@@ -121,7 +121,8 @@ export const directoryClaims = pgTable(
 /**
  * Whom the company's directory has stopped, by the id it had for them then (0021): empty when it had none
  * that is one. It gives entries and addresses to somebody else, and their being active says nothing about
- * the person who had the account.
+ * the person who had the account. Also whose entry it gave another id without stopping them, when
+ * somebody has used the account.
  *
  * Written by the database as `scim_users` changes, so that nothing is missed while an older version runs.
  * One that is still here with the entry active is about somebody else than it names (`auth/scim.ts`).
@@ -132,8 +133,9 @@ export const directoryStops = pgTable("directory_stops", {
     .primaryKey()
     .references(() => users.id, { onDelete: "cascade" }),
   externalId: text("external_id").notNull(),
-  /** What the directory deleted since is an id that their entry was only given once they were out. */
-  stoppedAt: timestamp("stopped_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
+  /**
+   * What the directory deleted since is an id that their entry was only given once they were out. Null
+   * for somebody it did not stop.
+   */
+  stoppedAt: timestamp("stopped_at", { withTimezone: true }).defaultNow(),
 });

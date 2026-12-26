@@ -125,26 +125,24 @@ export function directoryIdOf({
   return byToken ?? accountId;
 }
 
-/** Under which id the directory has this account's person stopped, or had when it deleted them. */
-const stoppedAs = async (
-  userId: string,
-  database: Pick<DBTransactionAdapter, "findOne">,
-): Promise<string | undefined> =>
-  (
-    await database.findOne<{ externalId: string }>({
-      model: "directoryStop",
-      where: [{ field: "id", value: userId }],
-    })
-  )?.externalId;
-
 /**
- * Whether the directory had this account's person stopped, and not as whoever its entry names now. The
- * database forgets a stop as soon as the same person is active again.
+ * Whom the directory had this account for before it gave their entry another id, or stopped them. There
+ * for as long as nobody has settled that whoever has the entry now is the same person: the database
+ * forgets it as soon as they are active under that id again.
  */
-export const stoppedAsAnother = async (
+export const formerlyOf = (
   userId: string,
   database: Pick<DBTransactionAdapter, "findOne">,
-): Promise<boolean> => (await stoppedAs(userId, database)) !== undefined;
+) =>
+  database.findOne<{
+    /** Empty when it had none for them that says who somebody is. */
+    externalId: string;
+    /** Null when it had not stopped them. */
+    stoppedAt: Date | null;
+  }>({
+    model: "directoryStop",
+    where: [{ field: "id", value: userId }],
+  });
 
 export function createDirectorySignIn(options: {
   /** The SCIM connection this deployment has (`SCIM_CONNECTION_ID`). */
@@ -196,8 +194,8 @@ export function createDirectorySignIn(options: {
    * What the directory says of the person with this very id. Asked to turn somebody away, never to let
    * them in, so an id that is an address counts here.
    *
-   * `passed on`: it has given them the entry of somebody it had stopped, and nobody has confirmed that
-   * they are one person. Only an older version of this server lets it (`catchUp`, scim.ts).
+   * `passed on`: it has given them the entry of somebody else, and nobody has confirmed that they are
+   * one person. Only an older version of this server lets it (`catchUp`, scim.ts).
    */
   async function standing(
     arrival: DirectoryArrival,
@@ -214,7 +212,7 @@ export function createDirectorySignIn(options: {
     });
     if (listed && !listed.active) return "inactive";
     if (listed)
-      return (await stoppedAsAnother(listed.userId, database))
+      return (await formerlyOf(listed.userId, database))
         ? "passed on"
         : "active";
     const deleted = await database.findOne({
@@ -260,7 +258,7 @@ export function createDirectorySignIn(options: {
       });
       if (row) return true;
     }
-    return stoppedAsAnother(userId, database);
+    return (await formerlyOf(userId, database)) !== null;
   }
 
   /** Whom the directory had under this very id when it deleted them, and when that was. */
@@ -290,8 +288,8 @@ export function createDirectorySignIn(options: {
   ): Promise<string | undefined> {
     const userId = (await deletedUnder(arrival, database))?.userId;
     if (!userId) return undefined;
-    const as = await stoppedAs(userId, database);
-    if (as !== undefined && as !== arrival.personId) return undefined;
+    const former = await formerlyOf(userId, database);
+    if (former && former.externalId !== arrival.personId) return undefined;
     const anew = await database.findOne({
       model: "scimUser",
       where: [
@@ -318,7 +316,7 @@ export function createDirectorySignIn(options: {
       { database },
     );
     const found = link
-      ? (await stoppedAsAnother(link.userId, database))
+      ? (await formerlyOf(link.userId, database))
         ? undefined
         : link.userId
       : await letBackIn(arrival, database);
@@ -409,7 +407,7 @@ export function createDirectorySignIn(options: {
       theirs !== true
         ? theirs
         : known === "passed on"
-          ? "it gave them the entry of somebody it had stopped, and an administrator has yet to confirm that they are one person"
+          ? "it gave them the entry of somebody else, and an administrator has yet to confirm that they are one person"
           : known
             ? usableId(arrival)
               ? "the directory was changing them at that moment, or its connection is closed"
@@ -456,10 +454,12 @@ export function createDirectorySignIn(options: {
     const known = await standing(arrival, database);
     if (known === "inactive") return inactive;
     const deleted = await deletedUnder(arrival, database);
+    const former =
+      known === undefined && userId
+        ? await formerlyOf(userId, database)
+        : undefined;
     const old =
-      known === undefined &&
-      userId &&
-      externalId === (await stoppedAs(userId, database))
+      former?.stoppedAt && former.externalId === externalId
         ? userId
         : deleted?.userId;
     if (!old) return undefined;

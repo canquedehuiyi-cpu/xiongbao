@@ -701,7 +701,7 @@ export async function pauseAccountWork(
     abortRun: (input: { tenantId: string; runId: string }) => Promise<unknown>;
   },
   userId: string,
-  /** 对应已经解掉了（管理员核实那是别人绑的），照样停。 */
+  /** 对应已经解掉了（`unbound.ts`），照样停。 */
   { unbound = false }: { unbound?: boolean } = {},
 ): Promise<{
   routines: number;

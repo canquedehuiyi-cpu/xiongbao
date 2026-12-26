@@ -62,6 +62,9 @@ function effect(answer: DirectoryAnswer, claim: DirectoryClaim): string {
       joined &&
         `对方连在这个账号上的公司登录会断开，这个账号在所有设备上都会退出，账号的主人要重新登录。${signInsLeft(claim)}从那以后绑定的熊宝账号、聊天账号和外部账号，配对的电脑，还有手机上的通知，也都会断开，要由主人重新设置。`,
       joined &&
+        claim.account.xiongbao &&
+        "熊宝账号断开的话，凭它安排的任务也会停下，等主人看过再恢复。",
+      joined &&
         claim.account.admin &&
         "从那以后用这个账号发出、还没用掉的邀请也会作废。",
       !joined &&
@@ -177,6 +180,9 @@ function cautions(claim: DirectoryClaim, own: boolean): string[] {
       `公司目录里还有这个账号的旧条目${held.externalId ? `（编号 ${held.externalId}）` : ""}。请先在目录里删除旧条目，才能确认是同一个人。`,
     claim.inherits &&
       `目录想把原来的条目${account.formerIds[0] ? `（编号 ${account.formerIds[0]}）` : ""}交给这个人。用户名和邮箱可能换了人用，请先问清楚。`,
+    claim.inherits &&
+      account.revokedBy === null &&
+      "这个账号现在没有停用，原来的主人还能登录。他要是已经离职，请在成员名单里另外移除他的访问权限。",
     account.stoppedUnnamed &&
       "目录停用这个账号的时候没有给能用的编号，所以从编号看不出以前是谁在用。请问清楚账号的主人是谁。",
     own &&

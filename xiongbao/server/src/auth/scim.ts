@@ -307,22 +307,27 @@ export async function reconcileDirectoryState(
   // until that is enabled. All of it in the plugin's transaction: no second connection (`keepAddress`).
   const back = await liftBan(database as Database, state.userId, "directory");
   const { auditStore } = deps;
-  if (auditStore && back?.lifted && !back.heldBy) {
-    const record = () =>
-      recordPersonAuditEvent(auditStore, tenant, {
-        eventType: "person.reprovisioned",
-        targetType: "person",
-        targetId: state.userId,
-        payload: {
-          email,
-          via: "SCIM",
-          ...(confirmedBy ? { confirmedBy } : {}),
-        },
-      }).catch(() => undefined);
-    if (!change) await record();
-    else
-      void change.committed.then((stands) => (stands ? record() : undefined));
-  }
+  if (!auditStore) return;
+  const lifted = back?.lifted && !back.heldBy;
+  if (!lifted && !confirmedBy) return;
+  const record = () =>
+    recordPersonAuditEvent(auditStore, tenant, {
+      eventType: lifted ? "person.reprovisioned" : "person.provisioned",
+      targetType: "person",
+      targetId: state.userId,
+      payload: {
+        email,
+        via: "SCIM",
+        ...(confirmedBy ? { confirmedBy } : {}),
+        ...(lifted
+          ? {}
+          : {
+              note: "The directory gave their entry another id: an administrator confirmed they are the same person.",
+            }),
+      },
+    }).catch(() => undefined);
+  if (!change) await record();
+  else void change.committed.then((stands) => (stands ? record() : undefined));
 }
 
 /**
@@ -334,6 +339,10 @@ export async function reconcileDirectoryState(
  * it is the same person. Their entry is left as refusing the directory would have left it, not active.
  * Otherwise every start would find them again, whoever has let them back in since, and a directory that
  * sends no more than what differs would have nothing to send once they are confirmed.
+ *
+ * Whoever it had not stopped goes on using the account, and only the new id is kept out of it
+ * (`directory-sign-in.ts`). An administrator is asked at every start, and the answer acted on at the next
+ * one, or as soon as the directory sends the entry again.
  */
 function catchUp(
   deps: ScimDeps,
@@ -347,13 +356,16 @@ function catchUp(
     init: async ({ adapter }) => {
       await asPlatform(async () => {
         const passedOn = await database
-          .select({ userId: scimUsers.userId })
+          .select({
+            userId: scimUsers.userId,
+            stoppedAt: directoryStops.stoppedAt,
+          })
           .from(scimUsers)
           .innerJoin(directoryStops, eq(directoryStops.id, scimUsers.userId))
           .where(
             and(eq(scimUsers.connectionId, connectionId), scimUsers.active),
           );
-        for (const { userId } of passedOn) {
+        for (const { userId, stoppedAt } of passedOn) {
           const onFile = await takeover.entryOf(userId, adapter);
           try {
             await reconcileDirectoryState(
@@ -362,6 +374,7 @@ function catchUp(
               { onFile },
             );
           } catch {
+            if (!stoppedAt) continue;
             await reconcileDirectoryState(
               deps,
               { userId, active: false },
