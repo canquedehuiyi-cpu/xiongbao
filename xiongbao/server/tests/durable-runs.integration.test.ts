@@ -438,7 +438,19 @@ test("绑定的老用户只断开熊宝：那一刻刚要开跑的，凭邮箱�
 
 test("删掉正在跑的手机任务：停稳时又存回来的对话也删掉；只取消没删的留着", async () => {
   const who = await linked("phone-delete");
-  const turns = new PostgresAgentRunner(database);
+  /** 设了的话，开跑之前先停在这里。 */
+  let door: Promise<void> | undefined;
+  const turns = new PostgresAgentRunner(
+    database,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async () => {
+      await door;
+      return null;
+    },
+  );
   const phoneStore = createPhoneTaskStore({
     database,
     quota: createQuotaService(database),
@@ -447,6 +459,7 @@ test("删掉正在跑的手机任务：停稳时又存回来的对话也删掉�
       maxActive: 9,
       retentionDays: 7,
     },
+    forget: (threadId) => turns.forget(threadId),
   });
   const begun = new Map<string, ReturnType<typeof start>>();
   const phone = createPhoneTaskRunner({
@@ -465,12 +478,12 @@ test("删掉正在跑的手机任务：停稳时又存回来的对话也删掉�
         }),
       );
     },
-    settled: (threadId) => turns.settled(threadId),
+    windDown: (threadId) => turns.windDown(threadId),
     webTools: async () => [],
     isRevoked: async () => false,
     config: { enabled: true, timeoutMs: 20_000, webCalls: 1 },
   });
-  const running = async () => {
+  const running = async (through = true) => {
     const { task } = await phoneStore.create(who.id, {
       requestId: randomUUID(),
       kind: "document",
@@ -478,7 +491,10 @@ test("删掉正在跑的手机任务：停稳时又存回来的对话也删掉�
     });
     await phone.kick(who.id, task.id);
     const threadId = `phone-task-${task.id}-1`;
-    await until(async () => (begun.get(threadId)?.seen.length ?? 0) > 0);
+    await until(async () => {
+      const turn = begun.get(threadId);
+      return turn !== undefined && (!through || turn.seen.length > 0);
+    });
     return { id: task.id, threadId };
   };
   const kept = () =>
@@ -497,6 +513,29 @@ test("删掉正在跑的手机任务：停稳时又存回来的对话也删掉�
   await phone.idle();
   // 答「删好了」的时候它还在写；都收尾了才算跑完。
   expect(begun.get(deleted.threadId)?.ended).toBe(true);
+  expect(await kept()).toEqual([cancelled.threadId]);
+  // 内存里也没有了：网页那边是从内存里答的。
+  const inMemory = () =>
+    runAsTenant(who.id, async () => [
+      turns.listThreads().map(({ id }) => id),
+      turns.getThreadMessages(deleted.threadId).length,
+      turns.getThreadMessages(cancelled.threadId).length > 0,
+    ]);
+  expect(await inMemory()).toEqual([[cancelled.threadId], 0, true]);
+
+  // 还没跑起来就删：等它到了也不开跑，不拿删掉的要求去问模型。
+  const opened = Promise.withResolvers<void>();
+  door = opened.promise;
+  const arriving = await running(false);
+  await phone.cancel(who.id, arriving.id);
+  await phoneStore.purge(who.id, arriving.id);
+  await Bun.sleep(200);
+  opened.resolve();
+  await phone.idle();
+  const late = begun.get(arriving.threadId);
+  await until(async () => late?.refused !== undefined || late?.ended === true);
+  expect(late?.refused).toBeInstanceOf(ThreadUnavailableError);
+  expect(late?.seen).toEqual([]);
   expect(await kept()).toEqual([cancelled.threadId]);
   await runAsTenant(who.id, () =>
     database.delete(phoneTasks).where(eq(phoneTasks.ownerUserId, who.id)),

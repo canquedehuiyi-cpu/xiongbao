@@ -423,7 +423,9 @@ async def test_a_run_that_fails_for_its_own_reason_still_ends_with_a_terminal_er
     events = await run(run_body())
 
     assert [event["type"] for event in events][-1] == "RUN_ERROR", events
-    assert events[-1]["message"] == "The Bot stopped before it finished answering. Try again."
+    assert events[-1]["message"] == (
+        "员工还没说完就停下了。前面的动作可能已经做了，请先核对，再决定要不要继续。"
+    )
     # The harness's own words stay in its log, never in front of the person.
     assert "synthetic harness fault" not in json.dumps(events)
 

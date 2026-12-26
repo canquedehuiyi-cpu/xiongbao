@@ -30,6 +30,9 @@ const BEAT_MS = 5_000;
 const QUIET_MS = 60_000;
 /** 这么久没动静，就是没人会再管它了。 */
 const LOST_MS = 15 * 60_000;
+const DAY_MS = 24 * 60 * 60_000;
+/** 删了又存回来的对话，多久不限时间地看一遍。 */
+const LOOK_BACK_MS = 60 * 60_000;
 /** 一个进程同时跑几件。 */
 const AT_ONCE = 4;
 
@@ -48,17 +51,18 @@ export function createPhoneTaskRunner(deps: {
   /** 这个人的小管家能用的搜索和读网页；他关掉的不在里面。 */
   webTools: (ownerId: string, agentId: string) => Promise<GrantedTool[]>;
   isRevoked: (ownerId: string) => Promise<boolean>;
-  /** 这个对话停稳了：没有在跑的一轮，最后那次存档也写完了。等太久就不等了。 */
-  settled?: (threadId: string) => Promise<unknown>;
+  /** 这个对话用不着了：还在跑的停下，等它停稳、最后那次存档也写完。等太久就不等了。 */
+  windDown?: (threadId: string) => Promise<unknown>;
   config: Pick<PhoneTasksConfig, "enabled" | "timeoutMs" | "webCalls">;
   beatMs?: number;
+  now?: () => number;
 }) {
   const { store, queue, config } = deps;
   /** 这个进程里在跑的，按任务。 */
   const running = new Map<string, AbortController>();
   const kicked = new Set<Promise<unknown>>();
   let drains = 0;
-  let lookedBack = false;
+  let lookedBack = Number.NEGATIVE_INFINITY;
 
   /** 搜索和读网页：合起来数次数，记下出现过的网址（来源只认它们）。 */
   async function toolsFor(task: PhoneTask, seen: Set<string>) {
@@ -88,6 +92,28 @@ export function createPhoneTaskRunner(deps: {
     );
   }
 
+  const leftoverFailed = (taskId: string) => (error: unknown) =>
+    console.error(
+      JSON.stringify({
+        type: "phone-task-leftover",
+        taskId,
+        error: error instanceof Error ? error.name : "UnknownError",
+      }),
+    );
+  /** 删过的任务又存回来的对话，再删一次。删不成的记一行，下次巡查再来。 */
+  const clearLeftover = (ownerUserId: string, taskId: string) =>
+    store.clearLeftover(ownerUserId, taskId).catch(leftoverFailed(taskId));
+  /**
+   * 每分钟看最近一天删的；刚启动时和之后每小时不限时间都看一遍，删了很久才存回来的、一直没删成的都在里面。
+   */
+  async function clearLeftovers() {
+    const at = deps.now?.() ?? Date.now();
+    const all = at - lookedBack >= LOOK_BACK_MS;
+    const left = await store.leftovers(all ? undefined : new Date(at - DAY_MS));
+    for (const task of left) await clearLeftover(task.ownerId, task.id);
+    if (all) lookedBack = at;
+  }
+
   async function run(task: PhoneTask, attempt: number, lost: AbortSignal) {
     const { id, ownerUserId } = task;
     const thread = phoneTaskThread(id, attempt);
@@ -103,6 +129,12 @@ export function createPhoneTaskRunner(deps: {
       void look().catch(() => {});
     }, deps.beatMs ?? BEAT_MS);
     beat.unref?.();
+    /** 停用时对话自己先停下的，还没轮到取消：是停用取消的，不是没做成，也不是做成了。查不到的不算停用。 */
+    const endedByDisable = async () => {
+      if (!(await deps.isRevoked(ownerUserId).catch(() => false))) return false;
+      await store.cancel(ownerUserId);
+      return true;
+    };
     const seen = new Set<string>();
     try {
       const tools = await toolsFor(task, seen);
@@ -120,6 +152,8 @@ export function createPhoneTaskRunner(deps: {
           signal: AbortSignal.any([cancelled.signal, timeout, lost]),
         }),
       );
+      // 停用时对话也可能好好地停下，只写了一半：不能当成做成了。
+      if (await endedByDisable()) return;
       const reply = readReply(task, replyText, seen);
       await store.finish(
         ownerUserId,
@@ -132,11 +166,7 @@ export function createPhoneTaskRunner(deps: {
       // 租约没了：别的进程会接手，这里什么都不写。
       if (lost.aborted) throw error;
       if (cancelled.signal.aborted) return;
-      // 停用时对话自己先停下的，还没轮到取消：是停用取消的，不是没做成。查不到就照没做成记。
-      if (await deps.isRevoked(ownerUserId).catch(() => false)) {
-        await store.cancel(ownerUserId);
-        return;
-      }
+      if (await endedByDisable()) return;
       const errorCode = timeout.aborted
         ? "timeout"
         : error instanceof QuotaExceeded || error instanceof TokenBudgetExceeded
@@ -157,17 +187,10 @@ export function createPhoneTaskRunner(deps: {
       running.delete(id);
       // 取消是马上答的，对话要过一会儿才停稳，停稳时整段存一遍。这中间删掉的任务，再删一次；没删到的由巡查补。
       // 在别的进程里删的，这边不一定知道，所以每次都看。
-      await runAsTenant(ownerUserId, async () => deps.settled?.(thread))
-        .then(() => store.clearLeftover(ownerUserId, id))
-        .catch((error: unknown) =>
-          console.error(
-            JSON.stringify({
-              type: "phone-task-leftover",
-              taskId: id,
-              error: error instanceof Error ? error.name : "UnknownError",
-            }),
-          ),
-        );
+      await runAsTenant(ownerUserId, async () => deps.windDown?.(thread)).catch(
+        leftoverFailed(id),
+      );
+      await clearLeftover(ownerUserId, id);
     }
   }
 
@@ -266,6 +289,26 @@ export function createPhoneTaskRunner(deps: {
       }),
     );
 
+  /** 没动静的：被打断的接着跑，等太久的收成失败。 */
+  async function takeOver(): Promise<void> {
+    for (const task of await store.quiet(QUIET_MS)) {
+      // 总开关关着：关之前没做完的收成失败，不再花钱。
+      if (!config.enabled)
+        await store.finish(task.ownerId, task.id, {
+          status: "failed",
+          errorCode: "paused",
+        });
+      else if (Date.now() - task.updatedAt.getTime() > LOST_MS)
+        await store.finish(task.ownerId, task.id, {
+          status: "failed",
+          errorCode: "interrupted",
+        });
+      // 建好任务、还没排队就断了的，这里补排；已经排着的不会重复。
+      else await offer(task.ownerId, task.id);
+    }
+    if (config.enabled) startSoon();
+  }
+
   return {
     async kick(ownerUserId: string, taskId: string): Promise<void> {
       await offer(ownerUserId, taskId);
@@ -278,35 +321,28 @@ export function createPhoneTaskRunner(deps: {
         running.get(id)?.abort();
     },
 
-    /** 一分钟一次：接上被打断的，收掉没人管的，清掉过期的。 */
+    /** 一分钟一次：接上被打断的，收掉没人管的，清掉过期的和删了又存回来的。 */
     async sweep(): Promise<void> {
-      for (const task of await store.quiet(QUIET_MS)) {
-        // 总开关关着：关之前没做完的收成失败，不再花钱。
-        if (!config.enabled)
-          await store.finish(task.ownerId, task.id, {
-            status: "failed",
-            errorCode: "paused",
-          });
-        else if (Date.now() - task.updatedAt.getTime() > LOST_MS)
-          await store.finish(task.ownerId, task.id, {
-            status: "failed",
-            errorCode: "interrupted",
-          });
-        // 建好任务、还没排队就断了的，这里补排；已经排着的不会重复。
-        else await offer(task.ownerId, task.id);
-      }
-      if (config.enabled) startSoon();
-      await store.purgeExpired();
-      // 刚启动时都看一遍，之后只看最近一天删的。
-      await store.purgeLeftovers(
-        lookedBack ? new Date(Date.now() - 24 * 60 * 60_000) : undefined,
-      );
-      lookedBack = true;
-      await queue.purge({
-        kind: PHONE_TASK_KIND,
-        olderThanMs: 24 * 60 * 60_000,
-        maxAttempts: PHONE_TASK_RUNS,
-      });
+      const steps = [
+        takeOver,
+        () => store.purgeExpired(),
+        clearLeftovers,
+        () =>
+          queue.purge({
+            kind: PHONE_TASK_KIND,
+            olderThanMs: DAY_MS,
+            maxAttempts: PHONE_TASK_RUNS,
+          }),
+      ];
+      // 一步出错不挡后面的：不然前面一直出错，内容就一直清不掉。
+      const failures: unknown[] = [];
+      for (const step of steps)
+        try {
+          await step();
+        } catch (error) {
+          failures.push(error);
+        }
+      if (failures.length > 0) throw failures[0];
     },
 
     /** 都跑完之后答（测试和退出时用）。 */

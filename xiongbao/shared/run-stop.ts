@@ -20,7 +20,7 @@
  */
 export const RUN_ENDED_EARLY =
   "员工还没说完就停下了。前面的动作可能已经做了，请先核对，再决定要不要继续。";
-/** 以前的说法，存着的记录里还有，照样认。 */
+/** 以前的说法，存着的记录里还有，旧版的模型服务也还会发，照样认。 */
 const RUN_ENDED_EARLY_BEFORE =
   "The Bot stopped before it finished answering. Try again.";
 const endedEarly = [RUN_ENDED_EARLY, RUN_ENDED_EARLY_BEFORE];

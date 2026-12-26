@@ -5461,7 +5461,12 @@ await startupLifecycle.run(async (startup) => {
         })
       : undefined;
   const phoneTaskStore = config.phoneTasks
-    ? createPhoneTaskStore({ database, quota, config: config.phoneTasks })
+    ? createPhoneTaskStore({
+        database,
+        quota,
+        config: config.phoneTasks,
+        forget: (threadId) => localThreadRunner.forget(threadId),
+      })
     : undefined;
   if (config.phoneTasks && phoneTaskStore)
     phoneTaskRunner = createPhoneTaskRunner({
@@ -5469,7 +5474,7 @@ await startupLifecycle.run(async (startup) => {
       queue: createWorkQueue(database),
       owner: workOwner("phone-tasks"),
       runTurn: phoneTaskTurnRunner,
-      settled: (threadId) => localThreadRunner.settled(threadId),
+      windDown: (threadId) => localThreadRunner.windDown(threadId),
       config: config.phoneTasks,
       isRevoked: async (ownerId) =>
         accountService

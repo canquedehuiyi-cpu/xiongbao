@@ -4,7 +4,6 @@ import {
   count,
   desc,
   eq,
-  exists,
   gte,
   inArray,
   isNotNull,
@@ -61,6 +60,8 @@ export function createPhoneTaskStore(deps: {
   quota: QuotaService;
   config: Pick<PhoneTasksConfig, "perDay" | "maxActive" | "retentionDays">;
   now?: () => Date;
+  /** 对话删掉以后，把它从本进程的内存里也拿掉：网页那边是从内存里答的。 */
+  forget?: (threadId: string) => void;
 }) {
   const { database, quota, config } = deps;
   const now = () => deps.now?.() ?? new Date();
@@ -99,12 +100,12 @@ export function createPhoneTaskStore(deps: {
 
   /** 它跑过的几轮对话。 */
   const threadsOf = (id: string) =>
-    inArray(
-      threads.id,
-      Array.from({ length: PHONE_TASK_RUNS }, (_, index) =>
-        phoneTaskThread(id, index + 1),
-      ),
+    Array.from({ length: PHONE_TASK_RUNS }, (_, index) =>
+      phoneTaskThread(id, index + 1),
     );
+  const forget = (id: string) => {
+    for (const thread of threadsOf(id)) deps.forget?.(thread);
+  };
 
   /**
    * 删掉的时候那一轮还没停稳，停稳时会把对话整段再存一遍；存完了再来删一次。没删过的任务不动。
@@ -116,14 +117,16 @@ export function createPhoneTaskStore(deps: {
         .from(phoneTasks)
         .where(and(mine(ownerId, id), isNotNull(phoneTasks.purgedAt)))
         .limit(1);
-      if (gone) await database.delete(threads).where(threadsOf(id));
+      if (!gone) return;
+      await database.delete(threads).where(inArray(threads.id, threadsOf(id)));
+      forget(id);
     });
   }
 
   /** 清空内容和对话，留一行空壳。只清已经结束的；还没停稳的那一轮由 {@link clearLeftover} 收尾。 */
   async function purge(ownerId: string, id: string): Promise<void> {
-    await runAsTenant(ownerId, () =>
-      database.transaction(async (transaction) => {
+    await runAsTenant(ownerId, async () => {
+      const cleared = await database.transaction(async (transaction) => {
         const [gone] = await transaction
           .update(phoneTasks)
           .set({
@@ -141,10 +144,14 @@ export function createPhoneTaskStore(deps: {
             ),
           )
           .returning({ id: phoneTasks.id });
-        if (!gone) return;
-        await transaction.delete(threads).where(threadsOf(id));
-      }),
-    );
+        if (!gone) return false;
+        await transaction
+          .delete(threads)
+          .where(inArray(threads.id, threadsOf(id)));
+        return true;
+      });
+      if (cleared) forget(id);
+    });
   }
 
   return {
@@ -389,43 +396,43 @@ export function createPhoneTaskStore(deps: {
           )
           .limit(200),
       );
-      for (const task of due) await purge(task.ownerId, task.id);
+      // 一件清不掉的不挡别的，都试过再说。
+      const failures: unknown[] = [];
+      for (const task of due)
+        await purge(task.ownerId, task.id).catch((error: unknown) =>
+          failures.push(error),
+        );
+      if (failures.length > 0) throw failures[0];
       return due.length;
     },
 
     /**
-     * 删过的任务又留下了对话的，跨所有人找、在各自主人的帧里删：那一轮在别的进程里，或者还没收尾进程就没了。
-     * `since` 之后删的才看，不传就都看。
+     * 删过的任务里又留下了对话的，答编号和主人：那一轮在别的进程里，或者还没收尾进程就没了。`since` 之后删的才看，
+     * 不传就都看。跨所有人找，所以只读这两样，删由各自主人的帧来（{@link clearLeftover}）。
+     *
+     * 先算出对话编号再按编号去找：写成两张表对着比的话，行级权限让它用不上索引，每件任务都要扫一遍所有对话。
      */
-    async purgeLeftovers(since?: Date): Promise<number> {
+    async leftovers(since?: Date): Promise<{ id: string; ownerId: string }[]> {
       const left = await asPlatform(async () =>
         database
-          .select({ id: phoneTasks.id, ownerId: phoneTasks.ownerUserId })
-          .from(phoneTasks)
+          .select({ thread: threads.id, ownerId: threads.tenantId })
+          .from(threads)
           .where(
-            and(
-              isNotNull(phoneTasks.purgedAt),
-              since && gte(phoneTasks.purgedAt, since),
-              exists(
-                database
-                  .select({ id: threads.id })
-                  .from(threads)
-                  .where(
-                    or(
-                      ...Array.from({ length: PHONE_TASK_RUNS }, (_, index) =>
-                        eq(
-                          threads.id,
-                          sql`${THREAD_PREFIX} || ${phoneTasks.id} || ${`-${index + 1}`}`,
-                        ),
-                      ),
-                    ),
-                  ),
-              ),
-            ),
+            sql`${threads.id} = any(array(
+              select ${THREAD_PREFIX}::text || gone.id || '-' || run
+              from ${phoneTasks} gone, generate_series(1, ${PHONE_TASK_RUNS}::int) run
+              where gone.purged_at is not null
+              ${since ? sql`and gone.purged_at >= ${since.toISOString()}::timestamptz` : sql``}
+            ))`,
           ),
       );
-      for (const task of left) await clearLeftover(task.ownerId, task.id);
-      return left.length;
+      const tasks = new Map(
+        left.map(({ thread, ownerId }) => [
+          thread.slice(THREAD_PREFIX.length, thread.lastIndexOf("-")),
+          ownerId,
+        ]),
+      );
+      return [...tasks].map(([id, ownerId]) => ({ id, ownerId }));
     },
 
     expiresAt: (task: PhoneTask) =>

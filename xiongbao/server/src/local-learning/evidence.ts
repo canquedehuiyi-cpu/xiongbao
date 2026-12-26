@@ -1,7 +1,8 @@
-import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, notLike, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { threadRunEvents, threadRuns, threads } from "../db/schema";
 import { answerFailed } from "../learning/tool-outcome";
+import { THREAD_PREFIX } from "../phone-tasks/turn-scope";
 import { currentTenant } from "../tenant/context";
 
 /**
@@ -31,7 +32,7 @@ const MAX_THREAD_CHARS = 4_000;
 /**
  * 游标之后完成的运行，按线程合并成证据。
  *
- * 不要：失败的运行（流里有 `RUN_ERROR`）、还在进行的续跑（`ap-local-` 开头且没有事件）、没有一句
+ * 不要：手机派来的任务（说好不从里面学，任务删了，学出来的也不能留着）、失败的运行（流里有 `RUN_ERROR`）、还在进行的续跑（`ap-local-` 开头且没有事件）、没有一句
  * 人话的线程（只有员工自己说话的无人值守回合，看不出这个人要什么）。
  *
  * 返回读到的最晚时间作为新游标，即使其中一些被丢掉了：丢掉的下次也不会变得有用。
@@ -59,7 +60,11 @@ export async function collectEvidence(
     .from(threadRuns)
     // 只要本人租户的行：线程表的读策略也放行 `system` 线程（G01-E 之前的共享线程），那不是本人的对话。
     .where(
-      and(eq(threadRuns.tenantId, tenant), gt(threadRuns.createdAt, floor)),
+      and(
+        eq(threadRuns.tenantId, tenant),
+        gt(threadRuns.createdAt, floor),
+        notLike(threadRuns.threadId, `${THREAD_PREFIX}%`),
+      ),
     )
     .orderBy(asc(threadRuns.createdAt))
     .limit(MAX_RUNS_PER_PASS);
