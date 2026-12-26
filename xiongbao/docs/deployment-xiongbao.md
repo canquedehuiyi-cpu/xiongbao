@@ -671,7 +671,7 @@ docker start "$r"
 
 换成新版本的镜像启动同一个恢复出来的卷，会照常补上缺的迁移。以上备份、恢复和「升级后直接换回上一个版本」，
 每次改动迁移或镜像启动脚本时都由 `scripts/ci/release-rollback-rehearsal.sh` 用上一个发布版的真实镜像演练，
-命令就取自这一节。
+命令就取自这一节。京东云主站到腾讯云异地备份的离线校验与隔离空库恢复演练工具见[异地备份校验与隔离恢复演练](offsite-backup-drill.md)。
 
 升级先备份，按第 7 节取得新版本的 digest 并校验来源，在隔离环境验证迁移；
 单容器重建时使用原命名卷和原 env-file，并带上 `--restart unless-stopped`（服务端出错退出时整个容器会停下，没有它就要等人来启动），镜像写成 `ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<新 digest>`。
