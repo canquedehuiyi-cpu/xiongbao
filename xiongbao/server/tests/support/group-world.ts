@@ -89,6 +89,32 @@ export async function groupWorld(
   let asked = "";
   let askedBy = "";
   let sent = 0;
+  /** 批准的动作做了以后，员工接着往下做，又停在这一件上等批准；不给就照常把话说完。 */
+  let asksAgain = false;
+  const askAgain = async (turn: {
+    onStarted?(): void;
+    continuation: { snapshot: { runId: string; cardRef?: string } };
+  }) => {
+    turn.onStarted?.();
+    const { snapshot } = turn.continuation;
+    const { id: approvalId } = await approvals.open(
+      approvalAction({
+        ...mail(askedBy),
+        args: { again: true },
+        continuation: {
+          ...snapshot,
+          runId: `again-${randomUUID()}`,
+          cardRef: snapshot.cardRef ?? snapshot.runId,
+          toolCallId: "call-2",
+        },
+      } as never),
+    );
+    asked = approvalId;
+    throw new HeadlessToolSuspension("等批准第二件", {
+      kind: "approval",
+      approvalId,
+    });
+  };
   const activity: { text: string; agentId: string | null }[] = [];
   const groups = createGroupConversations({
     store: createGroupStore(database, () => identity.mint()),
@@ -183,7 +209,8 @@ export async function groupWorld(
       resolveTarget: async () => ({ threadId: `thread-${id}` }),
     }),
     groupConversations: groups,
-    approvalContinuationRunner: turn,
+    approvalContinuationRunner: (input) =>
+      asksAgain ? askAgain(input as never) : turn(input),
     channelStore: { recordActivity: async () => {} } as never,
     actorFor: async () => ({ id }) as never,
     notify: async () => undefined,
@@ -231,5 +258,8 @@ export async function groupWorld(
     activity,
     asked: () => asked,
     sent: () => sent,
+    askAgainNext: () => {
+      asksAgain = true;
+    },
   };
 }

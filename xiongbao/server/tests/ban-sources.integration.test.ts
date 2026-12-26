@@ -7,12 +7,20 @@ import {
   test,
 } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
+import {
+  AbstractAgent,
+  type BaseEvent,
+  EventType,
+  type RunAgentInput,
+} from "@ag-ui/client";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { Hono } from "hono";
+import { concatMap, defer, lastValueFrom, type Observable, of } from "rxjs";
 import {
   authoriseAgentCall,
   mintRunAssertion,
 } from "../src/agents/callback-token";
+import { signHandoffDeliveryRun } from "../src/agents/handoff-signing";
 import { createRunSigner } from "../src/agents/run-signing";
 import { createApp } from "../src/app";
 import { createAuditStore } from "../src/audit";
@@ -48,6 +56,8 @@ import {
 import { banPerson, recordBan } from "../src/tenant/bans";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { VOIDED_REASON } from "../src/tenant/voided";
+import { workingFrom } from "../src/tenant/working-since";
+import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import {
   type AccountClient,
   AccountRefusedError,
@@ -1315,6 +1325,30 @@ describe("绑在原有账户上的老用户，熊宝账号停用不停人", () =
   });
 });
 
+/** 跑在别处的员工，要准备一会儿：准备好了，才签给它这一轮的凭证。 */
+class GetsReady extends AbstractAgent {
+  readonly began = Promise.withResolvers<void>();
+  readonly ready = Promise.withResolvers<void>();
+  signed = "";
+  constructor(readonly sign: ReturnType<ReturnType<typeof createRunSigner>>) {
+    super({ agentId: `bot-${suite}` });
+  }
+  override run({ threadId, runId }: RunAgentInput): Observable<BaseEvent> {
+    return defer(() => {
+      this.began.resolve();
+      return this.ready.promise;
+    }).pipe(
+      concatMap(() => {
+        this.signed = this.sign(`bot-${suite}`, runId, threadId);
+        return of(
+          { type: EventType.RUN_STARTED, threadId, runId } as BaseEvent,
+          { type: EventType.RUN_FINISHED, threadId, runId } as BaseEvent,
+        );
+      }),
+    );
+  }
+}
+
 /*
  * 这几条要两边都在才有：熊宝断开时停下的办法（`xiongbao-account/sign-in.ts`）和整个账号停用时作废的办法
  * （`tenant/void-waiting.ts`）用的是同几处。
@@ -1358,6 +1392,100 @@ describe("和熊宝断开的办法合在一起", () => {
     expect(await calls(before, botId)).toBe(401);
     expect(await calls(again(before), botId)).toBe(401);
     expect(await calls(again(mintRunAssertion(hop, key)), botId)).toBe(200);
+  });
+
+  test("停用前收下的活，准备好时已经恢复：这时才签的凭证也不能用；恢复以后收下的能用", async () => {
+    const id = await mailPerson("ready");
+    const botId = `bot-${suite}`;
+    const sign = createRunSigner(key)(id);
+    const starts = async () => {
+      const [threadId, runId] = [randomUUID(), randomUUID()];
+      const agent = new GetsReady(sign);
+      const done = runAsTenant(id, () =>
+        lastValueFrom(
+          new PostgresAgentRunner(database).run({
+            threadId,
+            agent,
+            input: {
+              threadId,
+              runId,
+              messages: [],
+              tools: [],
+              context: [],
+              state: {},
+              forwardedProps: {},
+            },
+          }),
+        ),
+      );
+      await agent.began.promise;
+      return async () => {
+        agent.ready.resolve();
+        await done;
+        return calls(agent.signed, botId);
+      };
+    };
+    // 排着的活，从领来的那一行什么时候排上的算起。
+    const queued = (since: Date) =>
+      workingFrom(id, since, () => calls(sign(botId, randomUUID()), botId));
+    // 从前的版本签的没写收下的时刻，照旧按签的时刻算。
+    const plain = () =>
+      mintRunAssertion({ botId, actorId: id, runId: randomUUID() }, key);
+
+    const running = await starts();
+    const before = new Date();
+    const old = plain();
+    await Bun.sleep(2);
+    await access(id, true);
+    await access(id, false);
+    await Bun.sleep(2);
+    expect([
+      await running(),
+      await queued(before),
+      await calls(old, botId),
+    ]).toEqual([401, 401, 401]);
+    expect([
+      await (await starts())(),
+      await queued(new Date()),
+      await calls(plain(), botId),
+    ]).toEqual([200, 200, 200]);
+  });
+
+  test("停用前排上的转交，恢复以后才签的凭证不能用，答它的那一轮重签了也一样；恢复以后排上的能用", async () => {
+    const id = await mailPerson("late-hop");
+    const botId = `bot-${suite}`;
+    const signs = (since: Date) => {
+      const hop = workingFrom(id, since, () =>
+        signHandoffDeliveryRun(
+          {
+            fromBotId: "asker",
+            toBotId: botId,
+            actorId: id,
+            threadId: "asked-in",
+            runId: "asked-in",
+            depth: 1,
+            task: "查一下",
+          },
+          key,
+          undefined,
+          { key: "late-hop", owner: "worker" },
+        ),
+      );
+      const again = createRunSigner(key)(id)(
+        botId,
+        randomUUID(),
+        "asked-in",
+        hop,
+      );
+      return Promise.all([calls(hop, botId), calls(again, botId)]);
+    };
+    const before = new Date();
+    await Bun.sleep(2);
+    await access(id, true);
+    await access(id, false);
+    await Bun.sleep(2);
+    expect(await signs(before)).toEqual([401, 401]);
+    expect(await signs(new Date())).toEqual([200, 200]);
   });
 
   test("整个账号停用时正做着的一轮，恢复后才收尾：卡上还写作废的原因，本人说过话以后的照常记", async () => {

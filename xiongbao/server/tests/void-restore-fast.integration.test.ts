@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { sql } from "drizzle-orm";
+import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform } from "../src/tenant/context";
+import { VOIDED_REASON } from "../src/tenant/voided";
 import {
   database,
   setUp,
@@ -57,4 +59,19 @@ test("以前做完的活很多，别人的例行任务跑过很多次：恢复�
   await w.back();
   expect(performance.now() - at).toBeLessThan(2_000);
   expect((await w.cards()).map(({ status }) => status)).toContain("failed");
+}, 60_000);
+
+/** 停用期间外面送来的事一件记一行作废，以前作废的也一直留着：件数没有上限，恢复不能因为它们报错。 */
+test("作废的记录攒了很多：照样恢复得回来，做过的动作照样说得出来", async () => {
+  const w = await world("mail");
+  await finished(w, 1);
+  await asPlatform(() =>
+    database.execute(sql`
+      insert into tasks (tenant_id, title, status, source, executor_agent_id, run_ref, tracked, last_error)
+      select ${w.id}, '作废过的', 'failed', 'chat', ${w.bot}, ${w.id} || '-run-' || g, false, ${VOIDED_REASON}
+      from generate_series(2, 70000) g`),
+  );
+  await w.ban();
+  await w.back();
+  expect(await isAccessRevoked(database, w.id)).toBe(false);
 }, 60_000);

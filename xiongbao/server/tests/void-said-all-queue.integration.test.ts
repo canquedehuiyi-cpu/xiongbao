@@ -274,7 +274,13 @@ async function goalOf(w: World, asksFirst = false) {
   let asked = "";
   let sent = 0;
   const engine = createResponsibilityEngine({
-    store,
+    store: {
+      ...store,
+      settleRun: async (...result) => {
+        await recording();
+        return store.settleRun(...result);
+      },
+    },
     queue,
     board,
     voidedReasonOf: ({ ownerUserId, continuation }) =>
@@ -403,7 +409,7 @@ async function goalOf(w: World, asksFirst = false) {
 }
 
 for (const asksFirst of [false, true])
-  for (const when of MOMENTS)
+  for (const when of asksFirst ? MOMENTS : [...MOMENTS, ...WRITING])
     test(`长期目标${asksFirst ? "批准的动作做了以后接着做" : ""}的一轮说完了、正在列文件，${when}：记做完`, async () => {
       const w = await world("mail");
       const { engine, said, left } = await goalOf(w, asksFirst);

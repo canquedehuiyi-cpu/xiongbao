@@ -23,7 +23,6 @@
  * A process that never wired it (a unit test of some other module) answers "not paused", because
  * there is nobody who could have paused anything.
  */
-import { isThreadBusy } from "@xiongbao/toolkit/lease";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { botLifecycle, updateRoutingPreferences } from "../db/schema/lifecycle";
@@ -31,6 +30,7 @@ import { CONSENT_DUE_MESSAGE, consentDue } from "../legal/gate";
 import { currentTenant, runAsTenant } from "../tenant/context";
 import { VOIDED_REASON } from "../tenant/voided";
 import { workingSince } from "../tenant/working-since";
+import { neverBegan } from "../threads/one-at-a-time";
 
 /** The sentence every skipped dispatch records, so the trail and the run rows say the same thing. */
 export const BOT_PAUSED_REASON = "The Bot is paused, so it did not run.";
@@ -46,9 +46,12 @@ export class BotPausedError extends Error {
   }
 }
 
-/** How far a void turn had come when it ended with this error: refused at the door, or its conversation in use, it had not begun. */
+/**
+ * How far a void turn had come when it ended with this error: one refused at the door, or that never had
+ * its conversation, had not begun.
+ */
 export const voidedAt = (error: unknown): "begun" | "not begun" =>
-  (error instanceof BotPausedError && !error.begun) || isThreadBusy(error)
+  (error instanceof BotPausedError && !error.begun) || neverBegan(error)
     ? "not begun"
     : "begun";
 

@@ -21,12 +21,13 @@
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { workItems } from "../db/schema";
-import { runAsTenant } from "../tenant/context";
+import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
 import {
   askAgainIn,
   backToWaiting,
   waitingFrom,
 } from "../threads/one-at-a-time";
+import { untilRecorded } from "../threads/stopped-runs";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkItem, WorkQueue } from "../work/queue";
 import type { WaitingFiring } from "./runner";
@@ -60,13 +61,15 @@ export function createWaitingFirings(deps: {
     const tries = Number(item.payload.tries) || 0;
     const letGo = holdWhileWorking(queue, { ...mine, leaseMs: LEASE_MS });
     try {
-      const waits = await deps.attempt(
-        {
-          routineRunId: item.key,
-          tenantId: item.tenantId,
-          carded: item.payload.carded === true,
-        },
-        since,
+      const waits = await runWaitingAsTenant(item.tenantId, item, () =>
+        deps.attempt(
+          {
+            routineRunId: item.key,
+            tenantId: item.tenantId,
+            carded: item.payload.carded === true,
+          },
+          since,
+        ),
       );
       if (waits)
         await backToWaiting(queue, mine, {
@@ -134,7 +137,7 @@ export function createWaitingFirings(deps: {
         keepUntilAgreed: true,
       });
       return items.map((item) =>
-        carryOn(item).catch((error) =>
+        untilRecorded(() => carryOn(item)).catch((error) =>
           console.error(
             JSON.stringify({
               type: "routine-waiting-error",

@@ -416,7 +416,7 @@ test("a goal called off while it waited does not leave its card in progress", as
         tenantId: "person-1",
         runRef: "run-1",
         failed: true,
-        // Its person's account was disabled: void, and nothing of it ran, so its count goes back.
+        // Disabled: void, and as it had not begun, given back to the month's count.
         ...(calledOff === "banned"
           ? { voided: "not begun" }
           : { onlyUnsettled: true }),

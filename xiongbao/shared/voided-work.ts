@@ -25,19 +25,31 @@ export const VOIDED_ACTION_REASONS = {
   done: "账号停用过，停用前还没做完的活已经作废，不会自己接着做。等你决定的那个动作已经做了，不用再做一遍；还需要的话，只交代剩下的。",
   unsure:
     "账号停用过，停用前还没做完的活已经作废，不会自己接着做。你允许的那个动作已经开始做，但没有确认做成。请先看看它有没有生效，再决定要不要重新交代。",
+  /** Something was done before, and which of it was for this work nobody can tell. */
+  maybe:
+    "账号停用过，停用前还没做完的活已经作废，不会自己接着做。前面的动作有的可能已经做了，请先看看，再决定要不要重新交代。",
 };
 
 /** Every way a card or a run says it is void, also where a colleague may come to read it. */
 export const VOIDED_WORDS: readonly string[] = [
   VOIDED_REASON,
-  VOIDED_ACTION_REASONS.done,
-  VOIDED_ACTION_REASONS.unsure,
+  ...Object.values(VOIDED_ACTION_REASONS),
 ].flatMap((said) => [said, withoutWhoseAccount(said)]);
 
 export const saysVoided = (reason: string | null | undefined): boolean =>
   typeof reason === "string" && VOIDED_WORDS.includes(reason);
 
-/** Whether an approval ended this way: whatever the person had answered to it, it no longer allows anything. */
-export const isVoided = (request: {
+/** What an approval says that came up to be carried out while its person was out. */
+export const APPROVAL_ACCESS_REVOKED =
+  "这个账号的访问权限已被收回，这一步没有执行。";
+
+/**
+ * Whether an approval ended this way, as its person came back or before that: whatever they had answered to
+ * it, it no longer allows anything.
+ */
+export const isVoided = ({
+  result,
+}: {
   result?: { error?: string } | null;
-}): boolean => request.result?.error === VOIDED_REASON;
+}): boolean =>
+  result?.error === VOIDED_REASON || result?.error === APPROVAL_ACCESS_REVOKED;

@@ -7,6 +7,8 @@ import {
   takeBackAcpTurns,
 } from "../src/agents/acp/account-cut";
 import { acpPromptOf, createAcpTurnStore } from "../src/agents/acp/turns";
+import { createApprovalStore } from "../src/approvals/store";
+import { approvalAction } from "../src/approvals/types";
 import { createAuditStore } from "../src/audit";
 import {
   createGroupConversations,
@@ -30,10 +32,16 @@ import {
 import { dropWaitingActions } from "../src/devices/queue";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createQuotaService } from "../src/quota/limits";
+import { createDelivery } from "../src/tasks/delivery";
 import { createTaskProjector } from "../src/tasks/projector";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
-import { VOIDED_IN_GROUP, VOIDED_REASON } from "../src/tenant/voided";
+import {
+  GROUP_WAITING_ENDED,
+  VOIDED_ACTION_REASONS,
+  VOIDED_IN_GROUP,
+  VOIDED_REASON,
+} from "../src/tenant/voided";
 import { createWorkQueue } from "../src/work/queue";
 import type { AccountClient } from "../src/xiongbao-account/client";
 import { createAccountService } from "../src/xiongbao-account/service";
@@ -47,6 +55,7 @@ const board = createTaskProjector(
   createQuotaService(database),
 );
 const turns = createAcpTurnStore(database);
+const delivery = createDelivery(database);
 const prefix = `queued-out-${randomUUID().slice(0, 8)}`;
 const people: string[] = [];
 const aigc = new Map<string, boolean>();
@@ -307,3 +316,157 @@ test("已经交给电脑的一轮：熊宝账号停用整个人时照旧记下�
   const row = await runAsTenant(id, () => turns.get(id, turnId));
   expect(row && acpPromptOf(row).accountCut).toBe(true);
 }, 60_000);
+
+const approvals = createApprovalStore(database, board);
+/** 外部员工在这一轮里问，本人允许了。`sent`：答复已经送到它那台电脑。 */
+async function allows(
+  id: string,
+  {
+    turnId,
+    threadId,
+    sent = true,
+  }: { turnId: string; threadId: string; sent?: boolean },
+) {
+  const { id: approvalId } = await approvals.open(
+    approvalAction({
+      actorId: id,
+      botId: `${id}-bot`,
+      toolRef: "acp/execute",
+      effect: "write",
+      scope: "project",
+      args: { command: "git push" },
+      target: {},
+      continuation: {
+        runId: `acp:${turnId}`,
+        threadId,
+        toolCallId: "call-1",
+        toolName: "acp/execute",
+        args: {},
+        messages: [],
+        state: {},
+        context: [],
+        forwardedProps: {},
+      },
+    } as never),
+  );
+  await approvals.decide(id, approvalId, "allow_once", "web");
+  if (sent) await approvals.answerSent?.(id, approvalId);
+}
+
+/**
+ * 同事只读得到群里那一行：动作可能已经做了，还叫他「重新说一遍」，照着说就做了两次。`tracked`：员工接下了这张卡，从队列里
+ * 领出来的那一轮挂在卡上，用的是它自己的编号。
+ */
+for (const [what, sent, said, why, tracked] of [
+  [
+    "已经交给电脑：群里只说没有接着做，不请人再说一遍",
+    true,
+    GROUP_WAITING_ENDED,
+    VOIDED_ACTION_REASONS.unsure,
+    false,
+  ],
+  [
+    "已经交给电脑，员工接下的卡还在跟：卡上叫他先看看有没有生效",
+    true,
+    GROUP_WAITING_ENDED,
+    VOIDED_ACTION_REASONS.unsure,
+    true,
+  ],
+  [
+    "还没交给电脑（对照）：什么也没做，请人重新说一遍",
+    false,
+    VOIDED_IN_GROUP,
+    VOIDED_REASON,
+    false,
+  ],
+] as const)
+  test(`外部员工正做着的一轮，停用又恢复，本人允许的动作${what}`, async () => {
+    const colleague = await mail();
+    const { id } = await bear();
+    const { channelId, turnId, threadId } = await asked(id, colleague);
+    await runAsTenant(id, async () => {
+      await turns.setStatus(id, turnId, "running");
+      if (tracked) {
+        const [card] = await database
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(eq(tasks.runRef, `run-${turnId}`));
+        await delivery.accept(id, card?.id as string, {
+          runId: `acp-${turnId}-${randomUUID().slice(0, 8)}`,
+          threadRef: threadId,
+          dueAt: null,
+          actor: `agent:${id}-bot`,
+        });
+      }
+      await allows(id, { turnId, threadId, sent });
+    });
+    await suspendTenant(database, id, { id: "boss" });
+    await restoreTenant(database, id);
+    await tell(id);
+    expect(await left(id, channelId, colleague)).toEqual({
+      card: [{ status: tracked ? "running" : "failed", why, units: 1 }],
+      counted: [1],
+      group: [{ status: "failed", text: said }],
+    });
+  }, 60_000);
+
+for (const [acts, why] of [
+  ["后一轮", VOIDED_ACTION_REASONS.unsure],
+  // 那是前一轮的事，后一轮什么都没做：不说「没有确认做成」，也不让他照原样再交代一遍。
+  ["前一轮", VOIDED_ACTION_REASONS.maybe],
+] as const)
+  test(`外部员工接下的卡，群里又交代了一句，${acts}里允许过动作，停用又恢复：卡上叫他先看看`, async () => {
+    const { id } = await bear();
+    const { turnId: first, threadId } = await asked(id, await mail());
+    await runAsTenant(id, async () => {
+      const [card] = await database
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.runRef, `run-${first}`));
+      const cardId = card?.id as string;
+      /** 从队列里领出来的一轮，用的是它自己的编号；群里那一句的编号不写在卡上。 */
+      const round = async (
+        turnId: string,
+        take: (runId: string) => unknown,
+      ) => {
+        const runId = `acp-${turnId}-${randomUUID().slice(0, 8)}`;
+        await turns.setStatus(id, turnId, "running");
+        await take(runId);
+        if (acts === (turnId === first ? "前一轮" : "后一轮"))
+          await allows(id, { turnId, threadId });
+        await delivery.runEnded(id, cardId, {
+          runId,
+          workRef: `run-${turnId}`,
+          failed: false,
+        });
+        await turns.setStatus(id, turnId, "done");
+      };
+      await round(first, (runId) =>
+        delivery.accept(id, cardId, {
+          runId,
+          threadRef: threadId,
+          dueAt: null,
+          actor: `agent:${id}-bot`,
+        }),
+      );
+      const second = randomUUID();
+      await turns.enqueue({
+        tenantId: id,
+        agentId: `${id}-bot`,
+        threadId,
+        deviceId: "laptop",
+        turnId: second,
+        prompt: { content: [], runRef: `run-${second}` },
+      });
+      await round(second, (runId) => delivery.attachRun(id, cardId, runId));
+    });
+    await suspendTenant(database, id, { id: "boss" });
+    await restoreTenant(database, id);
+    const cards = await runAsTenant(id, () =>
+      database
+        .select({ why: tasks.lastError })
+        .from(tasks)
+        .where(eq(tasks.tenantId, id)),
+    );
+    expect(cards).toEqual([{ why }]);
+  }, 60_000);

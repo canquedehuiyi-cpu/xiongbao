@@ -780,7 +780,7 @@ import {
   runAsTenant,
 } from "./tenant/context";
 import { stoppedInQueue, withWorkSignIn } from "./tenant/sign-in-frame";
-import { cardOfTurn } from "./tenant/void-records";
+import { cardOfTurn, voidPutBack } from "./tenant/void-records";
 import { GROUP_WAITING_ENDED } from "./tenant/voided";
 import {
   createPackageStatusReader,
@@ -6110,6 +6110,7 @@ await startupLifecycle.run(async (startup) => {
     actorFor,
     channels: channelStore,
     hold: holdConversation,
+    putBackIsVoid: (userId, runId) => voidPutBack(database, userId, runId),
     runTurn: createTurnRunner({
       // A follow-up a Bot scheduled for itself runs unattended, on the working turn's clock (期五).
       turnTimeoutMs: turnTimeoutFor("unattended"),

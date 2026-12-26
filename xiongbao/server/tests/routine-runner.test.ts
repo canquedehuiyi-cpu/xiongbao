@@ -136,9 +136,9 @@ function harness(options: {
   /** How the runner reads the owner's real role (交付前审计 F12); the channel is read as this actor. */
   actorFor?: (userId: string) => Promise<AgentActor>;
   expectedActor?: AgentActor;
-  conversation?: Parameters<typeof createRoutineRunner>[0]["conversation"];
   /** Whether the owner's account is disabled, or was since this firing was due. */
   accessRevokedOf?: (userId: string) => Promise<boolean>;
+  conversation?: Parameters<typeof createRoutineRunner>[0]["conversation"];
 }) {
   const closes: Close[] = [];
   const recorded: Recorded = {
@@ -275,10 +275,10 @@ function harness(options: {
         },
       } as unknown as Parameters<typeof createRoutineRunner>[0]["quota"],
       ...(options.actorFor ? { actorFor: options.actorFor } : {}),
-      ...(options.conversation ? { conversation: options.conversation } : {}),
       ...(options.accessRevokedOf
         ? { accessRevokedOf: options.accessRevokedOf }
         : {}),
+      ...(options.conversation ? { conversation: options.conversation } : {}),
     }),
   };
 }
