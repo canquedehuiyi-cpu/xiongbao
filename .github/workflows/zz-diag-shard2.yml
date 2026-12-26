@@ -42,7 +42,6 @@ jobs:
       TEST_DATABASE_TEMPLATE: xiongbao_continuation_template
       TEST_DATABASE_BYPASS_URL: postgres://xiongbao_fixture:ci-fixture@127.0.0.1:5432/postgres
       PGPASSWORD: ci-owner
-      TEST_PG_DUMP: docker exec ${{ job.services.postgres.id }} pg_dump
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,6 +71,8 @@ jobs:
           done
           $P -c 'select pg_reload_conf()' -c 'show jit' -c 'select pg_jit_available()' -c 'show fsync'
       - name: Shard 2, with a sample of what the database is doing twice a second
+        env:
+          TEST_PG_DUMP: docker exec ${{ job.services.postgres.id }} pg_dump
         run: |
           (while :; do
             psql -h 127.0.0.1 -U xiongbao -d postgres -Atc "select clock_timestamp()::time(1), pid, state, wait_event_type, wait_event, pg_blocking_pids(pid), round(extract(epoch from clock_timestamp()-xact_start)::numeric,1), left(regexp_replace(query,'\s+',' ','g'),160) from pg_stat_activity where backend_type='client backend' and pid<>pg_backend_pid() and xact_start < clock_timestamp()-interval '400 milliseconds'"
