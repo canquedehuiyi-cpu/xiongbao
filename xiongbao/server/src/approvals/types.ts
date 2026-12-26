@@ -690,6 +690,8 @@ export type ApprovalStore = {
   ): Promise<ApprovalRecord>;
   /** Atomically claim only approved rows whose result is SQL NULL; settled results revoke execution eligibility. */
   consume(ownerUserId: string, id: string, digest: string): Promise<boolean>;
+  /** An external employee's permission: its answer was written to the computer (`consumedAt`). */
+  answerSent?(owner: string, id: string): Promise<void>;
   saveResult(
     ownerUserId: string,
     id: string,

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import { z } from "zod";
+import { inTurnOfItsOwn } from "../agents/run-mode";
 import type { ResponsibilityEngine } from "./engine";
 import {
   ResponsibilityNotFoundError,
@@ -250,7 +251,9 @@ export function responsibilityTools(options: {
         await owned(id);
         const repeats = action === "complete" ? await repeatsInRun(id) : null;
         if (repeats) throw new ResponsibilityRefusedError(repeats);
-        return store.transition(ownerUserId, id, status);
+        return store.transition(ownerUserId, id, status, {
+          byItself: inGoalRun || inTurnOfItsOwn(),
+        });
       }),
     );
   }

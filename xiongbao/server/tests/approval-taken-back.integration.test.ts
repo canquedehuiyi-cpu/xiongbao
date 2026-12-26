@@ -1,0 +1,431 @@
+import { afterAll, expect, spyOn, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { and, eq, inArray } from "drizzle-orm";
+import {
+  configureBotLifecycle,
+  createBotLifecycleStore,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
+import { createApprovedActionExecutor } from "../src/approvals/execute";
+import { createApprovalResumeTick } from "../src/approvals/resume-sweep";
+import { createApprovalStore } from "../src/approvals/store";
+import {
+  type ApprovalContinuation,
+  withApprovalContext,
+} from "../src/approvals/types";
+import { createServerApprovalService } from "../src/approvals/wiring";
+import { type AuditInitiator, PERSON_INITIATOR } from "../src/audit";
+import { personSeat } from "../src/computer/computer-key";
+import { createComputerGateway } from "../src/computer/gateway";
+import {
+  createHeadlessComputerTools,
+  HeadlessToolSuspension,
+} from "../src/computer/headless-tools";
+import { createRunnerTransport } from "../src/computer/runner-transport";
+import { createDatabase } from "../src/db/client";
+import {
+  agents,
+  tasks,
+  threadRuns,
+  threads,
+  users,
+  workItems,
+} from "../src/db/schema";
+import {
+  createDeviceChannel,
+  type DispatchTarget,
+} from "../src/devices/channel";
+import { createDeviceQueue, giveUpWaiting } from "../src/devices/queue";
+import { createDelivery } from "../src/tasks/delivery";
+import { runAsTenant } from "../src/tenant/context";
+import { writeTakenBack } from "../src/threads/called-off";
+import type { WorkQueue } from "../src/work/queue";
+import { TEST_POOL, testDatabaseUrl } from "./support/database";
+
+/**
+ * An action the person approved, and then took back before its turn came. The approval was on record as
+ * theirs, so it was carried out all the same: with the employee paused, the task cancelled or given to
+ * somebody else, and on a computer that only came online hours later. The real gate, the real sweep and
+ * PostgreSQL; the computer only writes down what it was sent.
+ */
+const database = createDatabase(testDatabaseUrl(), TEST_POOL);
+const queue = createDeviceQueue(database);
+const delivery = createDelivery(database);
+configureBotLifecycle({ database });
+const suite = randomUUID().slice(0, 8);
+const settle = (ms: number) =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+const decided: string[] = [];
+afterAll(async () => {
+  resetBotLifecycleForTests();
+  // The sweep here is handed its item, so the ones the approvals queued are still there.
+  await runAsTenant("platform", () =>
+    database
+      .delete(workItems)
+      .where(
+        and(
+          eq(workItems.kind, "approval.resume"),
+          inArray(workItems.key, decided),
+        ),
+      ),
+  );
+  await database.$client.end({ timeout: 5 });
+});
+const approvals = createServerApprovalService({
+  storedApprovals: createApprovalStore(database),
+  config: { keyEncryptionKey: Buffer.alloc(32, 7).toString("base64") },
+  database,
+  settlement: "database",
+  sourceForCoordinationRun: async () => null,
+} as unknown as Parameters<typeof createServerApprovalService>[0]);
+const ROUTINE = { kind: "routine", id: "routine_nightly" } as const;
+const COMMAND = "Remove-Item -Recurse -Force C:\\old-project";
+
+async function world(name: string) {
+  const tenant = `apback-${name}-${suite}`;
+  const botId = `${tenant}-bot`;
+  const threadId = randomUUID();
+  const as = <T>(run: () => Promise<T>) => runAsTenant(tenant, run);
+  const taskId = await as(async () => {
+    await database
+      .insert(users)
+      .values({ id: tenant, email: `${tenant}@example.test`, name: "Owner" });
+    await database
+      .insert(agents)
+      .values({ id: botId, name: "员工", type: "built_in", configuration: {} });
+    await database
+      .insert(threads)
+      .values({ id: threadId, agentId: botId, messagesSnapshot: [] });
+    await database
+      .insert(threadRuns)
+      .values({ id: `${threadId}-r1`, threadId, agentId: botId });
+    const [card] = await database
+      .insert(tasks)
+      .values({
+        title: "清理旧项目",
+        source: "chat",
+        executorAgentId: botId,
+        tracked: true,
+        threadRef: threadId,
+        channelRef: threadId,
+      })
+      .returning({ id: tasks.id });
+    return card?.id ?? "";
+  });
+  const target: DispatchTarget = { tenantId: tenant, deviceId: "old" };
+  const channel = createDeviceChannel({ queue });
+  const gateway = createComputerGateway({
+    provider: {
+      name: "unused",
+      isolation: "per-person",
+      locate: async () => {
+        throw new Error("never located");
+      },
+      status: async (seat) => ({ botId: seat.botId, state: "ready" }),
+      list: async () => [],
+      stop: async () => ({ wasRunning: false }),
+      reset: async () => ({ cleared: false }),
+    },
+    transport: createRunnerTransport(channel),
+    resolveDevice: async () => target,
+    auditStore: { insert: async () => undefined },
+    policy: () => ({ mode: "enforce", allow: ["true"], deny: [] }),
+    approvalGate: approvals.gate,
+  });
+  const ran: string[] = [];
+  const comesOnline = () =>
+    channel.attach(target, {
+      send(raw) {
+        const frame = JSON.parse(raw) as {
+          type: string;
+          id: string;
+          payload: { command: string };
+        };
+        if (frame.type !== "action") return;
+        const { command } = frame.payload;
+        ran.push(command);
+        queueMicrotask(
+          () =>
+            void channel.settle(target, {
+              id: frame.id,
+              ok: true,
+              output: { command, exitCode: 0, stdout: "ok", stderr: "" },
+            }),
+        );
+      },
+    });
+  const computerTools = async (
+    actorId: string,
+    agentId: string,
+    initiator?: AuditInitiator,
+  ) =>
+    createHeadlessComputerTools({
+      gateway,
+      seat: personSeat(actorId, agentId),
+      actor: { id: actorId, userId: actorId, initiator },
+      machine: "device",
+    } as Parameters<typeof createHeadlessComputerTools>[0]);
+
+  /** The employee wants to run the command, is asked about it, and the person says yes. */
+  const approved = async (asker: AuditInitiator = PERSON_INITIATOR) => {
+    const toolCallId = randomUUID();
+    const args = { command: COMMAND };
+    const context: ApprovalContinuation = {
+      runId: randomUUID(),
+      threadId,
+      toolCallId,
+      toolName: "computer_run_command",
+      args,
+      messages: [
+        {
+          id: "a1",
+          role: "assistant",
+          content: "",
+          toolCalls: [
+            {
+              id: toolCallId,
+              type: "function",
+              function: {
+                name: "computer_run_command",
+                arguments: JSON.stringify(args),
+              },
+            },
+          ],
+        },
+      ],
+      state: {},
+      context: [],
+      forwardedProps: {},
+      initiator: asker,
+    };
+    const tool = (await computerTools(tenant, botId, asker)).find(
+      ({ definition }) => definition.name === "computer_run_command",
+    );
+    const id = await as(() =>
+      withApprovalContext(context, async () => {
+        try {
+          await tool?.execute(args, {
+            toolCallId,
+            signal: new AbortController().signal,
+          } as Parameters<NonNullable<typeof tool>["execute"]>[1]);
+        } catch (error) {
+          if (error instanceof HeadlessToolSuspension)
+            return (error.waiting as { approvalId?: string }).approvalId;
+          throw error;
+        }
+        throw new Error("It was not asked about.");
+      }),
+    );
+    if (!id) throw new Error("no approval");
+    decided.push(id);
+    await as(() => approvals.decide(tenant, id, "allow_once", "web"));
+    return id;
+  };
+  const said: string[] = [];
+  const continued: string[] = [];
+  const turns = { refuse: false };
+  const execute = createApprovedActionExecutor({
+    sourceFor: async () => ({}),
+    gate: approvals.gate,
+    computerTools,
+    hostTools: () => [],
+    callTool: async () => {
+      throw new Error("not a tool of an app");
+    },
+    credentialActorFor: async (actor: string) => actor,
+    coordinationCall: async () => null,
+    answer: () => "",
+    privateShareToolRef: "unused",
+    refusalMarker: "REFUSED",
+    personInitiator: PERSON_INITIATOR,
+  } as unknown as Parameters<typeof createApprovedActionExecutor>[0]);
+  /** Its turn comes in the server's queue. */
+  const turnComes = async (approvalId: string) => {
+    let left = true;
+    await runAsTenant("platform", () =>
+      createApprovalResumeTick({
+        approvalQueue: {
+          claim: async () => {
+            if (!left) return [];
+            left = false;
+            return [
+              {
+                kind: "approval.resume",
+                key: approvalId,
+                tenantId: tenant,
+                payload: { ownerUserId: tenant, approvalId, threadId },
+                attempts: 1,
+              },
+            ];
+          },
+          finish: async () => true,
+          release: async () => true,
+          renew: async () => true,
+        } as unknown as WorkQueue,
+        approvalOwner: suite,
+        approvalService: approvals,
+        executeApprovedAction: execute,
+        database,
+        responsibilityStore: {},
+        groupConversations: {
+          continueWaiting: (_id: string, run: () => Promise<unknown>) => run(),
+        },
+        approvalContinuationRunner: async (turn: {
+          onStarted?: () => void;
+          continuation?: { result: { content: string } };
+        }) => {
+          if (turns.refuse) throw new Error("no turn may start yet");
+          turn.onStarted?.();
+          continued.push(turn.continuation?.result.content ?? "");
+          return { replyText: "" };
+        },
+        channelStore: { recordActivity: async () => undefined },
+        actorFor: async (id: string) => ({ id, role: "user" }),
+        notify: async () => undefined,
+        say: async ({ text }: { text: string }) => {
+          said.push(text);
+          return true;
+        },
+      } as unknown as Parameters<typeof createApprovalResumeTick>[0])(),
+    );
+  };
+  const by = `user:${tenant}` as const;
+  const back = {
+    stop: () =>
+      as(() =>
+        database.transaction((transaction) =>
+          giveUpWaiting(transaction, tenant, { threadId }),
+        ),
+      ),
+    /** 「暂不」 on the card that asked for the computer. */
+    later: () =>
+      as(() =>
+        database.transaction((transaction) =>
+          giveUpWaiting(transaction, tenant, { cardIn: [threadId] }),
+        ),
+      ),
+    switchOff: () =>
+      as(() =>
+        writeTakenBack(database, tenant, `routine:${ROUTINE.id}`, {
+          why: "routine",
+        }),
+      ),
+    pause: () =>
+      as(async () => {
+        const lifecycle = createBotLifecycleStore(database);
+        await lifecycle.pause(tenant, botId);
+        await lifecycle.resume(tenant, botId);
+      }),
+    cancel: async () =>
+      expect(
+        await as(() => delivery.cancelTask(tenant, taskId, by)),
+      ).not.toBeNull(),
+    handOver: async () =>
+      expect(
+        await as(() =>
+          delivery.reassign(tenant, taskId, {
+            agentId: `${botId}-2`,
+            threadRef: randomUUID(),
+            actor: by,
+          }),
+        ),
+      ).toMatchObject({ ok: true }),
+  };
+  return {
+    target,
+    approved,
+    turnComes,
+    turns,
+    comesOnline,
+    ran,
+    said,
+    continued,
+    back,
+  };
+}
+
+const WHY = {
+  stop: "你就按了停止",
+  later: "你就选了先不连接电脑",
+  pause: "这位员工就被暂停了",
+  cancel: "这件活就取消或换人接手了",
+  handOver: "这件活就取消或换人接手了",
+};
+const WAYS = ["stop", "later", "pause", "cancel", "handOver"] as const;
+
+test("a routine's step, approved and then the routine switched off: not carried out. Approved afterwards: carried out, also when the computer is away", async () => {
+  const before = await world("routine-before");
+  before.comesOnline();
+  const first = await before.approved(ROUTINE);
+  await settle(5);
+  await before.back.switchOff();
+  await before.turnComes(first);
+  expect(before.ran).toEqual([]);
+
+  const after = await world("routine-after");
+  await after.back.switchOff();
+  await settle(5);
+  await after.turnComes(await after.approved(ROUTINE));
+  after.comesOnline();
+  await settle(200);
+  expect(after.ran).toEqual([COMMAND]);
+});
+
+test("approved and not taken back, it is carried out and the turn goes on", async () => {
+  const here = await world("kept");
+  const id = await here.approved();
+  here.comesOnline();
+  await here.turnComes(id);
+  expect(here.ran).toEqual([COMMAND]);
+  expect(here.continued).toHaveLength(1);
+  expect(here.said).toEqual([]);
+});
+
+test("taken back before they approved it: what they approved afterwards is carried out", async () => {
+  const here = await world("before");
+  await here.back.stop();
+  await here.back.pause();
+  const id = await here.approved();
+  here.comesOnline();
+  await here.turnComes(id);
+  expect(here.ran).toEqual([COMMAND]);
+});
+
+for (const how of WAYS)
+  test(`approved, then ${how} before its turn came: not carried out, on a computer that is there or one that comes back`, async () => {
+    for (const online of [true, false]) {
+      const here = await world(`${how}-${online}`);
+      if (online) here.comesOnline();
+      const id = await here.approved();
+      await settle(5);
+      await here.back[how]();
+      await here.turnComes(id);
+      expect(await queue.pending(here.target)).toBe(0);
+      if (!online) here.comesOnline();
+      await settle(100);
+      expect(here.ran).toEqual([]);
+      expect(here.continued).toEqual([]);
+      expect(here.said).toEqual([
+        `还没轮到这一步，${WHY[how]}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`,
+      ]);
+    }
+  });
+
+for (const how of WAYS)
+  test(`approved and carried out, then ${how} before the employee went on: said as done, and nothing follows`, async () => {
+    const here = await world(`done-${how}`);
+    here.comesOnline();
+    const id = await here.approved();
+    here.turns.refuse = true;
+    const log = spyOn(console, "error").mockImplementation(() => undefined);
+    await here.turnComes(id).finally(() => log.mockRestore());
+    expect(here.ran).toEqual([COMMAND]);
+    here.turns.refuse = false;
+    await here.back[how]();
+    await here.turnComes(id);
+    expect(here.ran).toEqual([COMMAND]);
+    expect(here.continued).toEqual([]);
+    expect(here.said).toEqual([
+      `这一步已经执行了，之后${WHY[how]}，所以没有接着做后面的。`,
+    ]);
+  });

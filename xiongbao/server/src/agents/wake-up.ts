@@ -15,6 +15,7 @@
  * Bot are bound when the tools are built.
  */
 import { randomUUID } from "node:crypto";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
@@ -31,6 +32,16 @@ import {
   runAsTenant,
   TenantContextError,
 } from "../tenant/context";
+import {
+  backToWaiting,
+  conversationBusy,
+  type HoldConversation,
+  NEVER_FREE_REASON,
+  oneAtATime,
+  steadyRunId,
+  WAIT_AT_MOST_MS,
+  waitingFrom,
+} from "../threads/one-at-a-time";
 import { fileRunnerCardAs } from "../threads/postgres-runner";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkQueue } from "../work/queue";
@@ -45,9 +56,10 @@ import {
   isExternalEmployee,
 } from "./acp/external";
 import { BotPausedError } from "./lifecycle";
+import { WAKE_UP_KIND } from "./light-model";
 import type { AgentActor } from "./profile-types";
 
-export const WAKE_UP_KIND = "bot.wakeup";
+export { WAKE_UP_KIND };
 export const WAKE_UP_MIN_DELAY_MS = 60_000;
 export const WAKE_UP_MAX_DELAY_MS = 7 * 24 * 60 * 60_000;
 /** Follow-ups one Bot may have waiting for one person at once. */
@@ -476,7 +488,8 @@ export type WakeUpTurn = (input: {
   threadId: string;
   instruction: string;
   initiator: AuditInitiator;
-}) => Promise<{ replyText: string }>;
+  runId?: string;
+}) => Promise<{ replyText: string; stopped?: true }>;
 
 /**
  * Run the follow-ups that are due, one claim at a time.
@@ -507,6 +520,8 @@ export function createWakeUpRunner(options: {
     ): Promise<void>;
   };
   runTurn: WakeUpTurn;
+  /** Take the conversation for the turn (`threads/one-at-a-time.ts`). Refused, the follow-up waits. */
+  hold?: HoldConversation;
   /** 这次跟进是不是因为熊宝账号断开了不能跑。 */
   signInOf?: SignInOfWork;
   /** Tell the person off the web (push, Slack, SMS), subject to their routing. Best effort. */
@@ -521,7 +536,10 @@ export function createWakeUpRunner(options: {
   ) => Promise<void>;
   leaseMs?: number;
 }) {
-  const { queue, store, owner, actorFor, channels, runTurn, notify } = options;
+  const { queue, store, owner, actorFor, channels, notify } = options;
+  const runTurn = options.hold
+    ? oneAtATime(options.hold, options.runTurn)
+    : options.runTurn;
   const leaseMs = options.leaseMs ?? 15 * 60_000;
   return {
     async sweep(): Promise<{
@@ -554,6 +572,22 @@ export function createWakeUpRunner(options: {
             ...(detail ? { detail: detail.slice(0, 500) } : {}),
           });
           await queue.finish({ kind: WAKE_UP_KIND, key: item.key, owner });
+        };
+        /**
+         * Another turn has the conversation, so nothing of this one ran: handed back uncounted, to be
+         * tried again shortly. False once it has waited longer than anything should.
+         */
+        const waitsItsTurn = async (error: unknown): Promise<boolean> => {
+          if (!conversationBusy(error) || !queue.release) return false;
+          const since = waitingFrom(item.payload);
+          if (Date.now() - since >= WAIT_AT_MOST_MS) return false;
+          // Not put back when it was cancelled meanwhile: that is its outcome, and nothing is written over it.
+          await backToWaiting(
+            { release: queue.release },
+            { kind: WAKE_UP_KIND, key: item.key, owner },
+            { since },
+          );
+          return true;
         };
         if (!payload?.ownerUserId || !payload.agentId) {
           // The sweep's own frame is nobody's, so it says so rather than writing as `system`.
@@ -647,14 +681,18 @@ export function createWakeUpRunner(options: {
                   threadId: channel.threadId,
                   instruction: wakeUpInstruction(payload),
                   initiator,
+                  // The runner files this turn's card under it, once however often it had to wait.
+                  runId: steadyRunId(WAKE_UP_KIND, item.key),
                 });
-              const { replyText } = await fileRunnerCardAs(
+              const { replyText, stopped } = await fileRunnerCardAs(
                 { source: "routine", triggerSource: "wake_up" },
                 () =>
                   signIn
                     ? withWorkSignIn(payload.ownerUserId, signIn.via, turn)
                     : turn(),
               );
+              // Its person stopped it: what it had said so far is not news to bring them.
+              if (stopped) throw new Error(RUN_ENDED_EARLY);
               await channels.recordActivity(
                 actor,
                 channel.id,
@@ -675,7 +713,9 @@ export function createWakeUpRunner(options: {
                 console.warn("Could not notify about a follow-up.", error),
               );
             } catch (error) {
-              if (error instanceof BotPausedError) {
+              if (await waitsItsTurn(error)) {
+                report.deferred = [...(report.deferred ?? []), item.key];
+              } else if (error instanceof BotPausedError) {
                 await done("skipped", error.message);
                 report.skipped.push(item.key);
               } else if (error instanceof HeadlessToolSuspension) {
@@ -696,7 +736,11 @@ export function createWakeUpRunner(options: {
               } else {
                 await done(
                   "failed",
-                  error instanceof Error ? error.message : String(error),
+                  conversationBusy(error)
+                    ? NEVER_FREE_REASON
+                    : error instanceof Error
+                      ? error.message
+                      : String(error),
                 );
                 report.skipped.push(item.key);
               }

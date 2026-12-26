@@ -6,7 +6,18 @@ import type { Database } from "../db/client";
 import { workItems } from "../db/schema/work";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
-import { ApprovalNotFoundError, ApprovalRefusedError } from "./types";
+import { currentSignIn, presentWithOwn } from "../tenant/sign-in-frame";
+import {
+  DECISION_REVIEW_NEEDED,
+  refusedAtCut,
+  reviewNeeded,
+  SIGN_IN_AGAIN,
+} from "../xiongbao-account/sign-in";
+import {
+  ApprovalNotFoundError,
+  ApprovalRefusedError,
+  type ApprovalVia,
+} from "./types";
 
 const questionSchema = z.object({
   actorId: z.string().min(1),
@@ -23,6 +34,11 @@ const questionSchema = z.object({
    * an approval works on the first turn's card (审计 F04). Server-written by `parkRun`, never asked for.
    */
   cardRef: z.string().min(1).optional(),
+  /**
+   * The id its answer is stored under in the conversation, when that is not the first one's: set when
+   * an answer was given back (`reopen.ts`). Server-written, never asked for.
+   */
+  answerId: z.string().min(1).optional(),
   sourceBotId: z.string().min(1).optional(),
   channelId: z.string().min(1).optional(),
   /**
@@ -54,6 +70,14 @@ export type PersonQuestion = z.infer<typeof questionSchema>;
 /** The key of the board card a question waits on. */
 export const questionCardRef = (question: PersonQuestion) =>
   question.cardRef ?? question.runId;
+/**
+ * The id a question's answer is stored under in the conversation. A conversation keeps the first
+ * message it holds under an id, so an answer given again after the first was given back needs its own.
+ */
+export const questionAnswerId = (
+  key: string,
+  question?: Pick<PersonQuestion, "answerId">,
+) => question?.answerId ?? `person-response:${key}`;
 export const questionConversationBot = (question: PersonQuestion) =>
   question.sourceBotId ?? question.botId;
 /**
@@ -79,6 +103,9 @@ export const questionResponseMessage = (
   role: "user" as const,
   content: `In response to your question: ${question.question}\n\n${response}`,
 });
+/** Answered once, and given back when the person's 熊宝 account was cut (`reopen.ts`). */
+const wasReopened = (payload: unknown): boolean =>
+  (payload as { reopened?: unknown } | null)?.reopened === true;
 /**
  * A waiting question as the person's inbox lists it, or null for a row that is not one.
  *
@@ -104,6 +131,8 @@ export function listedQuestion(row: {
         why: value.data.why,
         parts: value.data.parts,
         createdAt: row.createdAt,
+        ...(value.data.answerId ? { answerId: value.data.answerId } : {}),
+        ...(wasReopened(row.payload) ? { reopened: true as const } : {}),
       }
     : null;
 }
@@ -220,7 +249,10 @@ export function createApprovalQuestions(
       owner: string,
       id: string,
       response: string,
-      { inConversation = false }: { inConversation?: boolean } = {},
+      {
+        inConversation = false,
+        via,
+      }: { inConversation?: boolean; via?: ApprovalVia } = {},
     ): Promise<
       { id: string; queued: true } | { id: string; continueHere: true }
     > {
@@ -242,10 +274,16 @@ export function createApprovalQuestions(
         actorId: owner,
         botId: questionConversationBot(parsed.data),
       });
+      // 从聊天软件来答的查不到登录，照旧；网页上的，断开以后只收原来的登录。
+      const found = await currentSignIn(owner);
+      const signedIn = via === "web" || found === "xiongbao" ? found : "own";
+      const reviewed = await presentWithOwn(owner);
       // The tenant of the row claimed and locked below, for the board after the commit.
       let claimedTenant: string | undefined;
       let question: PersonQuestion = parsed.data;
       const outcome = await database.transaction(async (tx) => {
+        if (await refusedAtCut(tx, owner, signedIn))
+          throw new ApprovalRefusedError(reviewNeeded(SIGN_IN_AGAIN));
         const [row] = await tx
           .select()
           .from(workItems)
@@ -255,6 +293,8 @@ export function createApprovalQuestions(
         if (!row) throw new ApprovalNotFoundError();
         if (row.finishedAt)
           throw new ApprovalRefusedError("You already answered this question.");
+        if (!reviewed && wasReopened(row.payload))
+          throw new ApprovalRefusedError(reviewNeeded(DECISION_REVIEW_NEEDED));
         claimedTenant = row.tenantId;
         // The question as locked: a park that landed since the read above wrote the card it waits on.
         const lockedQuestion = questionSchema.safeParse(row.payload);
@@ -267,7 +307,7 @@ export function createApprovalQuestions(
           await submitGroupTurn(tx, {
             ownerUserId: owner,
             channelId: group.channelId,
-            messageId: `person-response:${id}`,
+            messageId: questionAnswerId(id, parsed.data),
             agentIds: [group.botId],
             text: answer,
             inResponseTo: parsed.data.question,

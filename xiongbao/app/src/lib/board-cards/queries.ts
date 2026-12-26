@@ -17,6 +17,8 @@ export type BoardCard = {
   /** 领了之后开出来的看板卡，和那张卡现在的状态。 */
   taskId: string | null;
   taskStatus: string | null;
+  /** 熊宝账号断开时停下的：本人在设置里恢复以前，没有员工来领。 */
+  accountPausedAt: string | null;
   createdAt: string;
 };
 

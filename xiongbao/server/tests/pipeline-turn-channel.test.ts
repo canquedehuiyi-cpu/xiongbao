@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "../src/computer/headless-tools";
+import { NOBODY_CAME } from "../src/computer/nobody-came";
 import type { PipelineStepRunner } from "../src/pipeline/store";
 import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
 import { frameFiring } from "../src/routines/run-turn";
@@ -20,7 +22,7 @@ import type { TurnRunner } from "../src/routines/runner";
 type Call = Parameters<TurnRunner>[0];
 const calls: Call[] = [];
 
-function channel(reply: () => Promise<{ replyText: string }>) {
+function channel(reply: () => ReturnType<TurnRunner>) {
   calls.length = 0;
   return createPipelineStepRunner({
     runTurn: async (input) => {
@@ -66,6 +68,17 @@ test("pipeline cancellation reaches the existing governed turn channel", async (
   expect(calls[0]?.signal?.aborted).toBe(true);
 });
 
+test("a step stopped half-way fails: what it had said is not handed to the next step", async () => {
+  const runner = channel(async () => ({
+    replyText: "我先看看。",
+    stopped: true,
+  }));
+  expect(await runner(step())).toEqual({
+    status: "failed",
+    error: RUN_ENDED_EARLY,
+  });
+});
+
 /** A resumed step keeps its card, and the thread it was minted from is derived from that card's id. */
 test("the same step resumes in the same thread, so it finishes its own turn", async () => {
   const runner = channel(async () => ({ replyText: "接上次的往下做" }));
@@ -86,7 +99,7 @@ test("the same step resumes in the same thread, so it finishes its own turn", as
  * `routines/runner.ts` draws for a suspension of its own.
  */
 test("a turn parked on an approval reports the row, and a turn parked on a request reports none", async () => {
-  const asking = createPipelineStepRunner({
+  const approving = createPipelineStepRunner({
     runTurn: async () => {
       throw new HeadlessToolSuspension("这个动作等你批准", {
         kind: "approval",
@@ -95,7 +108,7 @@ test("a turn parked on an approval reports the row, and a turn parked on a reque
       });
     },
   });
-  await expect(asking(step())).resolves.toEqual({
+  await expect(approving(step())).resolves.toEqual({
     status: "awaiting_action",
     approvalId: "approval-9",
   });
@@ -112,6 +125,52 @@ test("a turn parked on an approval reports the row, and a turn parked on a reque
     status: "awaiting_action",
   });
 });
+
+/**
+ * 员工自己请本人到电脑前、去登录网站，没等到：以后本人处理了，也没有谁来告诉这一步。WakerFlow 的一步记成没做完、写明
+ * 原因，那一页能从这一步重试；停着等就是一直等，后面的步骤永远不做。
+ */
+const atTheComputer = [
+  { wait: "到电脑前", waiting: { kind: "computer_handoff", waitId: "w-1" } },
+  { wait: "交密码", waiting: { kind: "computer_secret", waitId: "w-2" } },
+  {
+    wait: "登录网站",
+    waiting: { kind: "computer_sign_in", signInRequestId: "s-1" },
+  },
+  // 页面自己弹出验证、本人正占着电脑：没有记下以后要接着做。
+  { wait: "页面要验证", waiting: { kind: "computer_handoff" } },
+];
+const asking = (waiting: HeadlessToolSuspension["waiting"]) =>
+  createPipelineStepRunner({
+    runTurn: async () => {
+      throw new HeadlessToolSuspension("请登录", waiting);
+    },
+  });
+const notDone = { status: "failed", error: NOBODY_CAME } as const;
+test.each(atTheComputer)(
+  "WakerFlow 的一步请本人处理（$wait ），没等到：记成没做完，不一直停着",
+  async ({ waiting }) => {
+    await expect(asking(waiting)(step({ flowId: "flow-1" }))).resolves.toEqual(
+      notDone,
+    );
+  },
+);
+
+/**
+ * 群组流程没有重试，整条重开的话前面的步骤又做一遍。它那一页有「我处理完了」，能从这一步往下走，所以照旧停着；这一轮
+ * 自己先到 25 分钟时限的，一直都是记失败。
+ */
+test.each(atTheComputer)(
+  "群组流程的一步请本人处理（$wait ），没等到：停着等他点「我处理完了」；这一轮先到时限的记没做完",
+  async ({ waiting }) => {
+    await expect(asking(waiting)(step())).resolves.toEqual({
+      status: "awaiting_action",
+    });
+    await expect(
+      asking({ ...waiting, outOfTime: true })(step()),
+    ).resolves.toEqual(notDone);
+  },
+);
 
 /**
  * A turn that answered nothing did not do the step.

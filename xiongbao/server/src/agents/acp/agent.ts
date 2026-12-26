@@ -18,10 +18,16 @@ import { threads } from "../../db/schema";
 import type { DeviceChannel } from "../../devices/channel";
 import { dueSaidIn } from "../../tasks/due-time";
 import { runAsTenant } from "../../tenant/context";
+import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
-import { clearPersonChat } from "../../threads/unattended-card";
+import { saidItsLast, stoppedOnItsOwn } from "../../threads/stopped-runs";
+import {
+  clearPersonChat,
+  onlyOnIdleThread,
+} from "../../threads/unattended-card";
 import { runErrorCode } from "../../wire-codes";
+import { isBotPaused } from "../lifecycle";
 import type { AcpModelAccess } from "../model-proxy/access";
 import { type AcpContextLoader, messageText } from "./context";
 import type { AcpDelivery, AcpDeliveryTurn } from "./delivery";
@@ -138,6 +144,12 @@ export function routeExternalTurns<
       : options.normal(input);
 }
 
+/** A turn of an employee its person has paused: `queuedForDevice` leaves it in the queue until then. */
+const pausedAndQueued = (name: string) =>
+  `${name}已暂停，这件活已排队，恢复以后才会开始。`;
+const paused = (tenantId: string, agentId: string) =>
+  runAsTenant(tenantId, () => isBotPaused(tenantId, agentId));
+
 /**
  * An external employee's turn in a group, ASYNCHRONOUS. A group answers its Bots one after another
  * on one sweep, and an external employee's turn can take hours (a permission answer the owner has
@@ -191,6 +203,7 @@ export function createAcpGroupTurn(options: {
       prompt: {
         content: [{ type: "text", text }],
         ...(input.runId ? { runRef: input.runId } : {}),
+        signedInWith: await currentSignIn(tenantId),
       },
     });
     /*
@@ -208,7 +221,9 @@ export function createAcpGroupTurn(options: {
         "group",
       );
     let replyText: string;
-    if (options.channel.isReachable(target)) {
+    if (await paused(tenantId, employee.id))
+      replyText = pausedAndQueued(employee.name);
+    else if (options.channel.isReachable(target)) {
       replyText = `${employee.name}开始干这件活了，做完会在群里回复。`;
       void options.relay
         .resumeQueued(target)
@@ -667,6 +682,7 @@ class AcpRun {
           content: this.prompt,
           runRef: input.runId,
           ...(config.unattended?.trial ? { trial: true } : {}),
+          signedInWith: await currentSignIn(config.tenantId),
         },
       };
       /*
@@ -690,9 +706,11 @@ class AcpRun {
           return;
         }
         this.queued(
-          (await this.onlineElsewhere())
-            ? `${this.name}的这件活已排队，马上开始。`
-            : `${this.name}的电脑现在离线，这件活已排队，电脑回来后自动继续。`,
+          (await paused(config.tenantId, config.agentId))
+            ? pausedAndQueued(this.name)
+            : (await this.onlineElsewhere())
+              ? `${this.name}的这件活已排队，马上开始。`
+              : `${this.name}的电脑现在离线，这件活已排队，电脑回来后自动继续。`,
           turnId,
         );
         return;
@@ -727,7 +745,9 @@ class AcpRun {
         // A cloud employee's older turn may be one nobody here follows any more: ask its computer.
         config.resume?.();
         this.queued(
-          `${this.name}在这个对话里还有一件活没做完，这件活已排队，前面的做完后自动继续。`,
+          (await paused(config.tenantId, config.agentId))
+            ? pausedAndQueued(this.name)
+            : `${this.name}在这个对话里还有一件活没做完，这件活已排队，前面的做完后自动继续。`,
           turnId,
         );
         return;
@@ -1031,6 +1051,9 @@ class AcpRun {
   private end(frame: Record<string, unknown>) {
     // Over before its prompt was written (reconciled away): there is nothing to put back.
     this.handle.resolve();
+    // Ended over there before it was done: nobody here stopped it, and it closes like any other run.
+    if (frame.interrupted === true || frame.stopReason === "cancelled")
+      stoppedOnItsOwn(this.input.runId);
     if (frame.interrupted === true) {
       this.finish([
         ...this.note("电脑关机，这件活中断了。"),
@@ -1064,6 +1087,8 @@ class AcpRun {
     }
     // The hand-in is settled before the run ends: the round is still the card's until then.
     this.ending = true;
+    // The employee is done: a stop from here on only cuts the wait for the hand-in.
+    saidItsLast(this.input.runId);
     for (const event of this.translator.close()) this.out(event);
     for (const event of this.trialNote()) this.emit(event);
     const turn = this.deliveryTurn;
@@ -1446,10 +1471,23 @@ export function createAcpTurnStarter(options: {
         claimed: row,
         adopted,
       }));
+  /** Whatever wakes the queue, the turn is the sign-in's that asked for it, and a cut since stops it. */
+  const inItsSignIn = <T>(row: AcpTurnRow, work: () => Promise<T>) =>
+    withWorkSignIn(
+      row.tenantId,
+      acpPromptOf(row).signedInWith ?? "unknown",
+      () => runAsTenant(row.tenantId, work),
+      async () => {
+        const stored = await turns.get(row.tenantId, row.turnId);
+        return stored !== null && acpPromptOf(stored).accountCut === true;
+      },
+    );
   /** False: the turn has nowhere to go on (not started, nothing changed). */
   const post = (row: AcpTurnRow, adopted: boolean): Promise<boolean> =>
-    runAsTenant(row.tenantId, async () => {
-      const { runRef } = acpPromptOf(row);
+    inItsSignIn(row, async () => {
+      const { runRef, accountCut } = acpPromptOf(row);
+      // Cut while the computer had it and no run followed it: not gone on with.
+      if (adopted && accountCut) return false;
       const employee = await options.employeeFor(row);
       const [thread] = await database
         .select({ agentId: threads.agentId, tenantId: threads.tenantId })
@@ -1527,9 +1565,9 @@ export function createAcpTurnStarter(options: {
             forwardedProps: {},
           },
         });
-      (runRef
-        ? adoptRunnerCard(runRef, start)
-        : clearPersonChat(start)
+      // Refused, not started over a turn that came in since the question above: it is tried again.
+      onlyOnIdleThread(() =>
+        runRef ? adoptRunnerCard(runRef, start) : clearPersonChat(start),
       ).subscribe({
         next: (event) => {
           const { delta, message, name } = event as {

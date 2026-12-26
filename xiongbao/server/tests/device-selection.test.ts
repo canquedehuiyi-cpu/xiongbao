@@ -205,6 +205,37 @@ describe("each task picks its own machine", () => {
     expect((await selector.forTask("bot-1", "run-1")).deviceId).toBe("desktop");
   });
 
+  test("the machine its person picks on a card is the one the task goes on with", async () => {
+    const devices = [
+      { deviceId: "laptop", online: true },
+      { deviceId: "desktop", online: true },
+    ];
+    const selector = selectorFor(devices, () => true);
+    const other = (id: string) => (id === "laptop" ? "desktop" : "laptop");
+
+    // A turn under way, and the next one of the same Bot that names no task.
+    const first = await selector.forTask("bot-1", "run-a");
+    const picked = other(first.deviceId);
+    selector.use("bot-1", { tenantId: TENANT, deviceId: picked });
+    expect((await selector.forTask("bot-1", "run-a")).deviceId).toBe(picked);
+    expect((await selector.forBot("bot-1")).deviceId).toBe(picked);
+
+    // Another Bot's task stays where it is.
+    const second = await selector.forTask("bot-2", "run-b");
+    selector.use("bot-1", { tenantId: TENANT, deviceId: second.deviceId });
+    selector.use("bot-1", {
+      tenantId: TENANT,
+      deviceId: other(second.deviceId),
+    });
+    expect((await selector.forTask("bot-2", "run-b")).deviceId).toBe(
+      second.deviceId,
+    );
+
+    // Asked before any task: the first one goes there too.
+    selector.use("bot-3", { tenantId: TENANT, deviceId: "desktop" });
+    expect((await selector.forBot("bot-3")).deviceId).toBe("desktop");
+  });
+
   test("peek answers what forBot would, and picks nothing", async () => {
     const devices = [
       { deviceId: "laptop", online: true },

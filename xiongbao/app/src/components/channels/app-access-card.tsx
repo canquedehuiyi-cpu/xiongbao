@@ -15,6 +15,7 @@ import {
   actedOnCard,
   type CardPlace,
   leaveToThem,
+  UNSURE_CARRIED_ON,
   useCarryOn,
 } from "@/lib/copilot/carry-on";
 import { useConversation } from "@/lib/copilot/conversation";
@@ -136,10 +137,10 @@ export function AppAccessRequestCard({ card }: { card: Card }) {
  * account was connected after the refusal, which is the reconnection. Anything else live is newer
  * than the refusal and is drawn as it is.
  *
- * AND THEN THE TASK CARRIES ON. Once the app is ready — connected in the other tab, switched on and
- * given by an admin — the card sends the conversation on by itself, or offers Continue where it was
- * not watching when that happened. `place` is where the card sits in its conversation, without
- * which (a card drawn outside one) it only says the app is ready. See `lib/copilot/carry-on.ts`.
+ * AND THEN THE TASK CARRIES ON. Once the app is ready because of what the person pressed here —
+ * connected in the other tab, given to their own Bot — the card sends the conversation on by itself;
+ * made ready by somebody else, it offers Continue. `place` is where the card sits in its conversation,
+ * without which (a card drawn outside one) it only says the app is ready. See `lib/copilot/carry-on.ts`.
  */
 export function AppAccessCard({
   prompt,
@@ -198,7 +199,7 @@ function LiveAppAccessCard({
     // 这张卡还是对话里最新的一件事时，替他说一句，员工就换个办法接着做，不停在这里。
     if (place?.latest) conversation?.ask(goWithoutMessage(name));
   };
-  const { carried, offer } = useCarryOn({
+  const { carried, unsure, offer, byItself, busy } = useCarryOn({
     place,
     ready: access ? access.state === "ready" : null,
     // A refusal was blocked by definition; `show_app_access` says what it found.
@@ -234,8 +235,8 @@ function LiveAppAccessCard({
             <p className="text-muted-foreground text-sm">
               {access.state !== "ready"
                 ? refusedSentence(access, prompt, bot, edition)
-                : carried || offer
-                  ? `${name} 现在可以用了。`
+                : carried || offer || byItself || busy
+                  ? `${name} 现在可以用了。${unsure ? UNSURE_CARRIED_ON : ""}`
                   : prompt.reason !== "access"
                     ? `${name} 现在可以用了。再说一次，员工就能用它。`
                     : refusedSentence(access, prompt, bot, edition)}
@@ -272,17 +273,13 @@ function LiveAppAccessCard({
               暂不
             </Button>
           ) : null}
-          {/* 他在这张卡上动了手，就是还要做这件事：办好以后员工接着做。 */}
-          <fieldset
-            className="contents"
-            onClickCapture={() => place && actedOnCard(place.toolCallId)}
-          >
-            <AppAccessAction
-              access={access}
-              account={prompt.account}
-              agentId={agentId}
-            />
-          </fieldset>
+          {/* 他在这张卡上自己动手办，就是还要做这件事：办好以后员工接着做。申请和撤回不算，那是等别人。 */}
+          <AppAccessAction
+            access={access}
+            account={prompt.account}
+            agentId={agentId}
+            onAct={() => place && actedOnCard(place.toolCallId)}
+          />
         </div>
       ) : offer ? (
         <div className="flex justify-end">

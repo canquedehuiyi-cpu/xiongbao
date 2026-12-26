@@ -74,9 +74,11 @@ import {
 } from "../devices/takeover";
 import type { PinnedProject, ProjectRoot } from "../projects/context";
 import { pinnedProjectFor } from "../projects/pin";
-import { withUntrustedNotice } from "../untrusted-content";
 // --- end app discovery ---
+import { arrangementOf } from "../threads/called-off";
+import { withUntrustedNotice } from "../untrusted-content";
 import {
+  askedFrom,
   computerActionIdentity,
   computerActionOrigin,
 } from "./action-identity";
@@ -2099,14 +2101,21 @@ export function createComputerGateway(
      * Where this action's outcome belongs if it has to wait for a machine that is away: the run's
      * own conversation, held by the server, never the model's arguments.
      */
-    const origin = continuation?.threadId
+    const from = askedFrom.getStore();
+    const threadId = from?.threadId ?? continuation?.threadId;
+    const runId = from ? from.runId : continuation?.runId;
+    const by = arrangementOf(actor.initiator ?? continuation?.initiator);
+    const origin = threadId
       ? {
           botId: seat.botId,
           actorId: actor.id,
-          threadId: continuation.threadId,
-          ...(continuation.toolCallId
+          threadId,
+          ...(continuation?.toolCallId
             ? { toolCallId: continuation.toolCallId }
             : {}),
+          ...(runId ? { runId } : {}),
+          ...(by ? { by } : {}),
+          ...(decidedAt ? { decidedAt: decidedAt.toISOString() } : {}),
         }
       : undefined;
     let result: T;

@@ -10,6 +10,7 @@ import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useId, useRef, useState } from "react";
 import { AutomationsSection } from "@/components/automations/automations-section";
 import { CreateAutomationPanel } from "@/components/autonomous/create-panel";
+import { PausedWorkNotice } from "@/components/autonomous/paused-work-notice";
 import { SignalArt } from "@/components/autonomous/signal-art";
 import { UnifiedAutomations } from "@/components/autonomous/unified-list";
 import {
@@ -150,6 +151,7 @@ function RouteComponent() {
       title="自主工作"
       width="workbench"
     >
+      <PausedWorkNotice />
       {view === "list" ? (
         <>
           <div className="scroll-mt-[16px]" ref={panel}>

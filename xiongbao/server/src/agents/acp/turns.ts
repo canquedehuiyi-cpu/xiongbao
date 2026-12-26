@@ -1,7 +1,18 @@
-import { and, asc, eq, inArray, notInArray, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  eq,
+  inArray,
+  isNotNull,
+  notExists,
+  notInArray,
+  sql,
+} from "drizzle-orm";
 import type { Database } from "../../db/client";
-import { type AcpTurnStatus, acpTurns } from "../../db/schema";
+import { type AcpTurnStatus, acpTurns, botLifecycle } from "../../db/schema";
 import { runAsTenant } from "../../tenant/context";
+import type { SignedInWith } from "../../tenant/sign-in-frame";
+import { refusedAtCut } from "../../xiongbao-account/sign-in";
 
 /**
  * The turns of external employees (Codex, Claude Code, Hermes on the owner's computer), one row
@@ -51,30 +62,65 @@ export type AcpTurnRow = typeof acpTurns.$inferSelect;
 
 /**
  * A stored turn's prompt: `{content, runRef?}` (`runRef`: the card of the run that queued it), or
- * the bare content of a turn stored before it carried one.
+ * the bare content of a turn stored before it carried one. `signedInWith` is the sign-in it was asked
+ * through (none stored: unknown); `accountCut` says the 熊宝 account was cut since (account-cut.ts).
  */
 export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
   content: unknown[];
   runRef?: string;
   /** A goal's turn on trial: held to reading, whoever follows it (`trialAllows`). */
   trial?: true;
+  signedInWith?: SignedInWith;
+  accountCut?: true;
+  /** Cancelled because its computer was removed, and told like a cut ({@link CUT_MARKS}). */
+  computerRemoved?: true;
 } {
   const { prompt } = row;
   if (Array.isArray(prompt)) return { content: prompt };
   if (prompt && typeof prompt === "object") {
-    const { content, runRef, trial } = prompt as {
+    const {
+      content,
+      runRef,
+      trial,
+      signedInWith,
+      accountCut,
+      computerRemoved,
+    } = prompt as {
       content?: unknown;
       runRef?: unknown;
       trial?: unknown;
+      signedInWith?: unknown;
+      accountCut?: unknown;
+      computerRemoved?: unknown;
     };
     return {
       content: Array.isArray(content) ? content : [],
       ...(typeof runRef === "string" && runRef ? { runRef } : {}),
       ...(trial === true ? { trial: true as const } : {}),
+      ...(signedInWith === "own" || signedInWith === "xiongbao"
+        ? { signedInWith }
+        : {}),
+      ...(accountCut ? { accountCut: true as const } : {}),
+      ...(computerRemoved ? { computerRemoved: true as const } : {}),
     };
   }
   return { content: [] };
 }
+
+/**
+ * What a cut of the 熊宝 account wrote on a turn (`prompt.accountCut`): `stopped` was with the computer
+ * and is not gone on with; `untold` never started and was cancelled; `told` is that, once its
+ * conversation has been told.
+ */
+export const CUT_MARKS = {
+  stopped: "stopped",
+  untold: "untold",
+  told: "told",
+} as const;
+export type CutMark = (typeof CUT_MARKS)[keyof typeof CUT_MARKS];
+export const cutMark = sql`${acpTurns.prompt}->>'accountCut'`;
+export const promptMarked = (mark: CutMark) =>
+  sql`(case when jsonb_typeof(${acpTurns.prompt}) = 'array' then jsonb_build_object('content', ${acpTurns.prompt}) else ${acpTurns.prompt} end) || jsonb_build_object('accountCut', ${mark}::text)`;
 
 export type AcpTurnStore = {
   /** Queue a turn. A `turnId` already stored is left as it is. */
@@ -95,7 +141,10 @@ export type AcpTurnStore = {
     threadId: string,
     agentId: string,
   ): Promise<AcpTurnRow | null>;
-  /** Every `queued` turn for this device, oldest first. */
+  /**
+   * Every `queued` turn for this device, oldest first, but not of an employee its person has paused:
+   * those stay in the queue, and start once the employee is resumed.
+   */
   queuedForDevice(tenantId: string, deviceId: string): Promise<AcpTurnRow[]>;
   /**
    * Moves the tenant's turn to `status` (and `lastSeq` up to `lastSeq`). False when the tenant has
@@ -124,7 +173,10 @@ export type AcpTurnStore = {
   ): Promise<AcpTurnRow[] | null>;
   /** `queued` → `sent`, once: the row when this call took it, null otherwise. */
   claim(tenantId: string, turnId: string): Promise<AcpTurnRow | null>;
-  /** `sent` → `queued`, for a claimed turn that could not be started. */
+  /**
+   * `sent` → `queued`, for a claimed turn that could not be started; → `cancelled` when the 熊宝 account
+   * was cut since it was asked for.
+   */
   unclaim(tenantId: string, turnId: string): Promise<void>;
   /** Raises `lastSeq` (never lowers it), whatever the status. */
   recordSeq(tenantId: string, turnId: string, lastSeq: number): Promise<void>;
@@ -139,7 +191,13 @@ export type AcpTurnStore = {
   ): Promise<AcpTurnRow[]>;
 };
 
-export function createAcpTurnStore(database: Database): AcpTurnStore {
+export function createAcpTurnStore(
+  database: Database,
+  options: {
+    /** A turn put back was cancelled instead (see `unclaim`): its owner has not been told. */
+    onDropped?: (tenantId: string) => void;
+  } = {},
+): AcpTurnStore {
   const inLane = (tenantId: string, threadId: string, agentId: string) =>
     and(
       eq(acpTurns.tenantId, tenantId),
@@ -152,19 +210,28 @@ export function createAcpTurnStore(database: Database): AcpTurnStore {
 
   return {
     async enqueue(turn) {
+      const { signedInWith } = acpPromptOf(turn);
       await runAsTenant(turn.tenantId, () =>
-        database
-          .insert(acpTurns)
-          .values({
-            tenantId: turn.tenantId,
-            agentId: turn.agentId,
-            threadId: turn.threadId,
-            deviceId: turn.deviceId,
-            turnId: turn.turnId,
-            status: "queued",
-            prompt: turn.prompt,
-          })
-          .onConflictDoNothing({ target: acpTurns.turnId }),
+        database.transaction(async (transaction) => {
+          // Asked for by a sign-in that is gone by now: queued after the cut, nothing would cancel it.
+          if (
+            signedInWith === "xiongbao" &&
+            (await refusedAtCut(transaction, turn.tenantId, signedInWith))
+          )
+            throw new Error("the 熊宝 account that asked for this turn is cut");
+          await transaction
+            .insert(acpTurns)
+            .values({
+              tenantId: turn.tenantId,
+              agentId: turn.agentId,
+              threadId: turn.threadId,
+              deviceId: turn.deviceId,
+              turnId: turn.turnId,
+              status: "queued",
+              prompt: turn.prompt,
+            })
+            .onConflictDoNothing({ target: acpTurns.turnId });
+        }),
       );
     },
 
@@ -206,6 +273,18 @@ export function createAcpTurnStore(database: Database): AcpTurnStore {
               eq(acpTurns.tenantId, tenantId),
               eq(acpTurns.deviceId, deviceId),
               eq(acpTurns.status, "queued"),
+              notExists(
+                database
+                  .select({ agentId: botLifecycle.agentId })
+                  .from(botLifecycle)
+                  .where(
+                    and(
+                      eq(botLifecycle.ownerUserId, tenantId),
+                      eq(botLifecycle.agentId, acpTurns.agentId),
+                      isNotNull(botLifecycle.pausedAt),
+                    ),
+                  ),
+              ),
             ),
           )
           .orderBy(...oldestFirst),
@@ -322,18 +401,25 @@ export function createAcpTurnStore(database: Database): AcpTurnStore {
     },
 
     async unclaim(tenantId, turnId) {
-      await runAsTenant(tenantId, () =>
+      const stopped = sql`${cutMark} is not null`;
+      const [row] = await runAsTenant(tenantId, () =>
         database
           .update(acpTurns)
-          .set({ status: "queued", updatedAt: sql`now()` })
+          .set({
+            status: sql`case when ${stopped} then 'cancelled' else 'queued' end`,
+            prompt: sql`case when ${stopped} then ${promptMarked(CUT_MARKS.untold)} else ${acpTurns.prompt} end`,
+            updatedAt: sql`now()`,
+          })
           .where(
             and(
               eq(acpTurns.tenantId, tenantId),
               eq(acpTurns.turnId, turnId),
               eq(acpTurns.status, "sent"),
             ),
-          ),
+          )
+          .returning({ status: acpTurns.status }),
       );
+      if (row?.status === "cancelled") options.onDropped?.(tenantId);
     },
 
     async openInThread(tenantId, threadId, agentId) {

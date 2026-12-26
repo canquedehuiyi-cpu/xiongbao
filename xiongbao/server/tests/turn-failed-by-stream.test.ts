@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { type BaseEvent, EventType } from "@ag-ui/client";
 import type { BuiltInAgentConfiguration } from "@copilotkit/runtime/v2";
+import { PUT_TO } from "@xiongbao/shared/handoff-markers";
 import { parametersFor } from "@xiongbao/toolkit/granted-tool";
 import {
   HeadlessToolsMiddleware,
@@ -9,6 +10,7 @@ import {
 import { BuiltInAgentWithSaneHistory } from "@xiongbao/toolkit/runtime/agents";
 import {
   acceptedDeliveryIndex,
+  endsOnQuestion,
   runErrorAfterDelivery,
   turnFailedByStream,
 } from "../src/tasks/delivery-stream";
@@ -38,6 +40,43 @@ const text = () =>
     delta: "hi",
   }) as BaseEvent;
 const finished = () => ({ type: EventType.RUN_FINISHED }) as BaseEvent;
+
+describe("endsOnQuestion：问过本人以后，是不是只等他答", () => {
+  const asked = [start("a", "ask_person"), result("a", `${PUT_TO}本人。`)];
+  test.each([
+    { what: "没问过", events: [text()], 内置: false, 别处: false },
+    {
+      what: "没送到",
+      events: [start("a", "ask_person"), result("a", "没送到。")],
+      内置: false,
+      别处: false,
+    },
+    { what: "问完就停", events: asked, 内置: true, 别处: true },
+    // 内置员工问完只剩说一句，说的就是那个问题；别处的员工说的可能是活。
+    { what: "问完又说话", events: [...asked, text()], 内置: true, 别处: false },
+    {
+      what: "问完又用了工具",
+      events: [...asked, start("b", "read")],
+      内置: false,
+      别处: false,
+    },
+    {
+      what: "又干了活，最后又问了一次",
+      events: [
+        ...asked,
+        start("b", "read"),
+        result("b", "x"),
+        start("c", "ask_person"),
+        result("c", `${PUT_TO}本人。`),
+      ],
+      内置: true,
+      别处: true,
+    },
+  ])("$what", ({ events, 内置, 别处 }) => {
+    expect(endsOnQuestion(events, false)).toBe(内置);
+    expect(endsOnQuestion(events, true)).toBe(别处);
+  });
+});
 
 describe("turnFailedByStream: the sequences", () => {
   test("no error: not failed", () => {
