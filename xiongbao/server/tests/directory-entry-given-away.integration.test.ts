@@ -18,8 +18,10 @@ import {
   person,
   refusalsAt,
   sessionsOf,
+  somebodyWaits,
   useDirectoryDeployments,
   usersAt,
+  whileWritesWait,
 } from "./support/directory-deployment";
 import {
   aWhileLater,
@@ -250,6 +252,30 @@ describe("the account of somebody who has signed in is not opened by another id"
     expect((await s.givenAway()).status).toBe(200);
     expect(await s.arrive(s.who)).toEqual({ userId: s.userId, error: null });
   });
+});
+
+describe("nor while whoever it was made for is signing in for the first time", () => {
+  for (const [way, open] of Object.entries(ways))
+    test(`one of the two gets in, ${way}`, async () => {
+      const { app, arrive } = await open();
+      const old = person("first");
+      const who = newcomerAt(old);
+      const { scimId, userId } = await app.directoryCreates(sent(old));
+      let arriving: ReturnType<typeof arrive> | undefined;
+      let giving: ReturnType<typeof app.directoryResends> | undefined;
+      // Recognised, and their sign-in not on file yet: what the directory may do goes by that.
+      await whileWritesWait("accounts", async () => {
+        arriving = arrive(old);
+        await somebodyWaits("accounts");
+        giving = app.directoryResends(scimId, { ...sent(who), active: true });
+        await Promise.race([giving, somebodyWaits(undefined, 2)]);
+      });
+      expect((await giving)?.status).toBe(409);
+      expect(await arriving).toEqual({ userId, error: null });
+      expect((await arrive(who)).userId).toBeNull();
+      expect(await arrive(old)).toEqual({ userId, error: null });
+      expect(await accountsOf(userId)).toHaveLength(1);
+    });
 });
 
 describe("the directory may correct an id by itself", () => {

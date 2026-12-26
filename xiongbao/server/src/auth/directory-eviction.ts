@@ -35,6 +35,7 @@ import {
 } from "../tenant/context";
 import { voidCodes } from "../xiongbao-account/codes";
 import { directoryIdOf } from "./directory-sign-in";
+import { notePutOut } from "./put-out";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
@@ -125,6 +126,12 @@ export async function evict(
         ),
       );
     await signInsOf().for("update");
+    // Before the account's own row, as whoever decides something by that sign-in does (`refusedAtCut`).
+    await transaction
+      .select({ id: xiongbaoAccountLinks.userId })
+      .from(xiongbaoAccountLinks)
+      .where(eq(xiongbaoAccountLinks.userId, userId))
+      .for("update");
     await holdAccount();
 
     const signIns = await signInsOf();
@@ -257,6 +264,8 @@ export async function evict(
         ),
       )
       .returning({ id: signupInvitations.id });
+    // For what was let through before this, and for the employees' pages they have open.
+    await notePutOut(transaction, userId);
     // A page is asked who it is only when it connects, and one of theirs may be open. Sent as this commits.
     await announceSessionEnded(transaction, userId);
     return [

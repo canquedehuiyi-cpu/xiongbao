@@ -495,9 +495,12 @@ export function createDirectorySignIn(options: {
    * Whether this new account is the directory's sign-in of somebody an administrator has confirmed the
    * account it joins to be. Somebody who only had a password has nothing else to show it by.
    */
-  async function confirmed(account: NewAccount): Promise<boolean> {
+  async function confirmed(
+    account: NewAccount,
+    database: Parameters<typeof claims.confirmed>[2],
+  ): Promise<boolean> {
     if (!signInProvider || account.providerId !== signInProvider) return false;
-    return claims.confirmed(account.userId, directoryIdOf(account));
+    return claims.confirmed(account.userId, directoryIdOf(account), database);
   }
 
   /**

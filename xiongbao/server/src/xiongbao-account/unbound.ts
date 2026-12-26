@@ -9,8 +9,8 @@ type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
  * 管理员核实账户不是目录里那个人的（`auth/directory-claims.ts`），对方绑上去的熊宝账号在 `transaction` 里解掉了：凭它
  * 安排的、定了还没做的，和断开时一样停下、退回，由账户的主人用自己的登录看过再说（`service.ts` 的 `closeBound`）。
  *
- * 对应已经没有了，以后开工时再问断没断开，问不出来，所以该停的都要在这一笔里停完。答提交以后要做的事；哪一步没做成都不
- * 影响别的，结论已经记下了，不会再来一遍。
+ * 对应已经没有了，凭熊宝登录来的以后都算断开；说不清是哪种的，过了刚解掉那一小会儿就问不出来（`sign-in.ts` 的 `roadCut`），
+ * 所以该停的都要在这一笔里停完。答提交以后要做的事；哪一步没做成都不影响别的，结论已经记下了，不会再来一遍。
  */
 export const createUnboundCut =
   (deps: {

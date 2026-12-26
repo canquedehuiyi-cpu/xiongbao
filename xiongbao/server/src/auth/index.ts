@@ -1,3 +1,7 @@
+import {
+  getCurrentAdapter,
+  runWithTransaction,
+} from "@better-auth/core/context";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter";
 import { electron } from "@better-auth/electron";
 import { expo } from "@better-auth/expo";
@@ -7,7 +11,7 @@ import { LEGACY_NATIVE_APP_SCHEME } from "@xiongbao/shared/legacy-names";
 import { betterAuth, type DBAdapter } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { genericOAuth, okta } from "better-auth/plugins";
-import { and, eq, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { decodeJwt } from "jose";
 import { createEnterpriseStore } from "../admin/settings-store";
 import type { AuditEventInput, AuditStore } from "../audit";
@@ -502,13 +506,17 @@ export function createAuth(
     const key = { issuer, accountId };
     if (await internalAdapter.findAccountByKey(key)) return;
     try {
-      const userId = await adapter.transaction((database) =>
-        directory.personOf(arrival, database),
-      );
-      if (userId) {
-        await internalAdapter.createAccount({ ...key, providerId, userId });
-        return;
-      }
+      // In one transaction: once recognised, nobody else is given their entry before that shows here.
+      const joined = await runWithTransaction(adapter, async () => {
+        const userId = await directory.personOf(
+          arrival,
+          await getCurrentAdapter(adapter),
+        );
+        if (userId)
+          await internalAdapter.createAccount({ ...key, providerId, userId });
+        return userId;
+      });
+      if (joined) return;
     } catch (error) {
       // Said here because the refusal itself will not say why.
       console.error(
@@ -951,29 +959,28 @@ export function createAuth(
            */
           before: async (account) => {
             if (account.providerId === "credential") return;
-            const [holder] = await database
-              .select({
-                email: users.email,
-                emailVerified: users.emailVerified,
-              })
-              .from(users)
-              .where(eq(users.id, account.userId))
-              .limit(1);
+            // Where it is being written: a second connection, asked for with one in hand, may never come.
+            const { adapter } = await storage();
+            const rows = await getCurrentAdapter(adapter);
+            const holder = await rows.findOne<{
+              email: string;
+              emailVerified: boolean;
+            }>({
+              model: "user",
+              where: [{ field: "id", value: account.userId }],
+            });
             if (!holder || holder.emailVerified === true) return;
-            const [password] = await database
-              .select({ id: accounts.id })
-              .from(accounts)
-              .where(
-                and(
-                  eq(accounts.userId, account.userId),
-                  eq(accounts.providerId, "credential"),
-                ),
-              )
-              .limit(1);
+            const password = await rows.findOne({
+              model: "account",
+              where: [
+                { field: "userId", value: account.userId },
+                { field: "providerId", value: "credential" },
+              ],
+            });
             if (!password) return;
             // Unless an administrator has made sure of who that is, and this is the sign-in they meant.
-            if (await directory?.confirmed(account)) return;
-            await record(auditStore, {
+            if (await directory?.confirmed(account, rows)) return;
+            const recorded = record(auditStore, {
               eventType: "session.refused",
               targetType: "person",
               targetId: account.userId,
@@ -984,6 +991,8 @@ export function createAuth(
                   "an unverified password account already holds this address; the provider was not linked to it",
               },
             });
+            // That is a second connection too, and stays on the trail although this is rolled back.
+            if (rows === adapter) await recorded;
             throw new APIError("FORBIDDEN", {
               message: LINK_REFUSAL_MESSAGE,
             });

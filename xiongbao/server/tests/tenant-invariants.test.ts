@@ -197,6 +197,10 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/auth/guards.ts": { 'runAsTenant("platform"': 2 },
   // 管理员看没用过的邀请：发邀请的人还进不进得来，要看别人的停用和绑定，管理员自己那一帧里看不见。只读，入口已验过管理员。
   "src/auth/invitations.ts": { "asPlatform(": 1 },
+  // Asked about a person whose page is opened or whose work goes on, with no request of theirs behind it: when
+  // somebody was put out of that account, and whether it has a session as old as the page. Both only read, and
+  // only that account's own rows.
+  "src/auth/put-out.ts": { "asPlatform(": 2 },
   "src/auth/role-writer-lifecycle.ts": { 'runAsTenant("platform"': 3 },
   // Once at start-up, for a deployment with a company directory: who has the entry of somebody it had
   // stopped, which an older version may have let through. Nobody's request reaches it.

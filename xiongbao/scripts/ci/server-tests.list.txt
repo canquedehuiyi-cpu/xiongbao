@@ -439,6 +439,7 @@ tests/directory-entra-token.integration.test.ts
 tests/directory-entry-given-away.integration.test.ts
 tests/directory-eviction.integration.test.ts
 tests/directory-first-sign-in.integration.test.ts
+tests/directory-put-out.integration.test.ts
 tests/directory-sign-in-closed-sign-up.integration.test.ts
 tests/directory-takeover.integration.test.ts
 tests/dockerfile-coding-tools.test.ts

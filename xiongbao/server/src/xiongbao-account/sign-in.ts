@@ -12,6 +12,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { HEARTBEAT_KEY } from "../../../shared/heartbeat";
+import { justPutOut, lastPutOut, TICKETS_LAST_MS } from "../auth/put-out";
 import { isConfiguredAdmin } from "../auth/roles";
 import type { Database } from "../db/client";
 import {
@@ -164,6 +165,22 @@ export async function linkOf(database: Database, userId: string) {
   return link;
 }
 
+/**
+ * 熊宝这条路对一件事来说断没断。对应还在，看它停没停用；管理员核实时连对应一起解掉的（`unbound.ts`），凭熊宝登录来的都算断开。
+ * 说不清的只算解掉以后那一小会儿：那时候已经在路上的，和停用时一样拦下；再往后来的是账户的主人。
+ */
+const roadCut = async (
+  database: Pick<Database, "select">,
+  userId: string,
+  link: { disabled: boolean } | undefined,
+  via: SignedInWith,
+): Promise<boolean> =>
+  link
+    ? link.disabled
+    : via === "xiongbao"
+      ? (await lastPutOut(database, userId)) !== undefined
+      : justPutOut(database, userId);
+
 /** 一次登录算哪种。没记的：这个人没有熊宝这条路，就只能是原来的登录；有，就看不出。 */
 const readSession = (
   signedInWith: string | null,
@@ -231,7 +248,8 @@ export async function signInOfWork(
   return {
     via,
     cut:
-      link?.disabled === true && (via !== "own" || (await ownAlsoEnds(userId))),
+      (via !== "own" || (await ownAlsoEnds(userId))) &&
+      (await roadCut(database, userId, link, via)),
   };
 }
 
@@ -356,7 +374,8 @@ export async function untilCut(
 
 /**
  * 一轮结束时问：它是不是断开时停下的。停下的一轮也照常收尾，交出来的可能只有半句，不能当作答完了。查不到的照旧
- * 算答完。`signed`：凭证上写着它断开就该停。在别的进程里跑的、重启以前跑的，这里没记过，照凭证补记。
+ * 算答完。`signed`：凭证上写着它断开就该停。在别的进程里跑的、重启以前跑的，这里没记过，照凭证补记；这种的凭证比「刚刚」
+ * 留得久，对应解掉一天之内都算。
  */
 export async function endedAtCut(
   userId: string,
@@ -366,10 +385,17 @@ export async function endedAtCut(
   try {
     if (await stoppedInQueue(userId)) return true;
     const { database } = state;
-    if (signed && !endingRuns.has(runId)) noteRunEndsWithAccount(runId, userId);
+    const elsewhere = signed && !endingRuns.has(runId);
+    if (elsewhere) noteRunEndsWithAccount(runId, userId);
     return (
       database !== undefined &&
-      (await cutSinceNoted(userId, runId, () => accountCut(database, userId)))
+      (await cutSinceNoted(
+        userId,
+        runId,
+        async () =>
+          (await accountCut(database, userId)) ??
+          (elsewhere && (await justPutOut(database, userId, TICKETS_LAST_MS))),
+      ))
     );
   } catch (error) {
     console.error(
@@ -471,17 +497,21 @@ export async function refusedAtCut(
     .from(xiongbaoAccountLinks)
     .where(eq(xiongbaoAccountLinks.userId, userId))
     .for("share");
-  return link?.disabled === true;
+  return roadCut(transaction, userId, link, via);
 }
 
 export const SIGN_IN_AGAIN =
   "熊宝账号已停用或注销，请退出后用原来的登录再来决定。";
 
-/** 绑着的熊宝账号现在是不是断开的；没绑过的答 undefined。 */
+/** 绑着的熊宝账号现在是不是断开的，刚刚连对应一起解掉的也算；没绑过的答 undefined。 */
 export const accountCut = async (
   database: Database,
   userId: string,
-): Promise<boolean | undefined> => (await linkOf(database, userId))?.disabled;
+): Promise<boolean | undefined> => {
+  const link = await linkOf(database, userId);
+  if (link) return link.disabled;
+  return (await justPutOut(database, userId)) || undefined;
+};
 
 export const WORK_CUT_REASON =
   "熊宝账号已停用或注销，这个任务已暂停。用原来的登录复核后可以恢复。";
@@ -764,14 +794,15 @@ export async function pauseAccountWork(
               ),
             ),
           );
-      // 停在等本人决定的不动，只记下断开过：之后要本人用原来的登录来决定，恢复或换绑了也一样。
+      // 停在等本人决定的不动，只记下断开过：之后要本人用原来的登录来决定，恢复或换绑了也一样。正在跑的也记，下面没能
+      // 当场中止的，谁再来接着跑都会停下。
       await tx
         .update(groupTaskRuns)
         .set({ accountPausedAt: now })
         .where(
           and(
             eq(groupTaskRuns.tenantId, userId),
-            eq(groupTaskRuns.status, "awaiting_action"),
+            inArray(groupTaskRuns.status, ["awaiting_action", "running"]),
             isNull(groupTaskRuns.accountPausedAt),
             unproven(groupTaskRuns),
           ),
