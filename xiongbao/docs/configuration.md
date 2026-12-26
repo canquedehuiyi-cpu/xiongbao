@@ -734,7 +734,7 @@ A directory such as Okta or Entra ID can create, update and remove people throug
 | `SCIM_BEARER_TOKEN`      | The token the directory sends as a bearer token. Setting it switches SCIM on.                              |
 | `SCIM_BEARER_TOKEN_NEXT` | Optional second token accepted beside the first, so the directory can move to a new one before the old one is removed. |
 | `SCIM_CONNECTION_ID`     | The name of the directory connection. Defaults to `directory`.                                             |
-| `SCIM_SIGN_IN_PROVIDER`  | Which company sign-in the directory's people use, when there are several: `okta`, `microsoft`, or the id a SAML or OIDC provider was registered under. With only one company sign-in it is that one. |
+| `SCIM_SIGN_IN_PROVIDER`  | Which company sign-in the directory's people use: `okta`, `microsoft`, or the id a SAML or OIDC provider was registered under. Needed for anybody the directory creates to sign in. |
 
 A person the directory creates gets the `user` role, or `admin` when their address is in
 `INITIAL_ADMIN_EMAILS`, and still signs in through the company's identity provider: SCIM creates no
@@ -747,7 +747,10 @@ SCIM wrote, never one an administrator wrote.
 **The directory and the sign-in have to call a person by the same id.** The first time somebody the
 directory created signs in, they are matched by the `externalId` the directory sent, never by their
 address: an address can pass to somebody else, and any provider can claim one. So `externalId` has to
-be the id the sign-in carries, and an id with an `@` in it is not accepted as one.
+be the id the sign-in carries, and an id with an `@` in it is not accepted as one. The id is taken only
+from the sign-in `SCIM_SIGN_IN_PROVIDER` names, because another company's provider can put any value in
+it. That is never guessed, even with a single company sign-in: unset, everybody the directory creates is
+refused.
 
 | Company sign-in                                  | `externalId` has to equal                                                                 |
 | ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
@@ -755,7 +758,8 @@ be the id the sign-in carries, and an id with an `@` in it is not accepted as on
 | Microsoft Entra, by OIDC                         | The person's object id. In the provisioning mappings, map `objectId` to `externalId`; the mapping Entra starts with sends the mail nickname. |
 | SAML                                             | The `NameID`. In Entra, set the unique user identifier to `user.objectid` as well.        |
 
-Change these before the directory sends its first people, or have it send them again afterwards. Google,
+Change these before the directory sends its first people, or have it send them again afterwards. The same
+id stops somebody the directory deactivates, whichever address they arrive with. Google,
 GitHub and Microsoft open to every tenant (`common`, `organizations`, `consumers`) are nobody's
 directory, and do not let its people in.
 

@@ -93,6 +93,12 @@ function SignInRows() {
                 ? `目录基础地址 ${scim.baseUrl ?? "（请设置 BETTER_AUTH_URL）"}，使用 SCIM_BEARER_TOKEN 作为 Bearer 令牌。注销开通会结束会话、把地址加入拒绝名单、停用连接器密钥并停掉他们的电脑。`
                 : "已关闭。设置 SCIM_BEARER_TOKEN 后，可以接受来自 Okta、Entra 或其他目录的自动开通。"}
             </ItemDescription>
+            {scim.configured && !scim.signInProvider ? (
+              <ItemDescription className="line-clamp-none text-destructive">
+                还没设置
+                SCIM_SIGN_IN_PROVIDER，目录新建的人第一次登录会被拒。请写明他们用哪个公司登录：okta、microsoft，或登记公司登录时用的编号。
+              </ItemDescription>
+            ) : null}
           </ItemContent>
           <ItemActions>
             {/* 只读状态写全「已开启 / 已关闭」，不写单字，免得看成一个开关的标签。 */}
