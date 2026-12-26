@@ -87,7 +87,7 @@ export async function whileWritesFail(
     await owner.unsafe(`
       CREATE FUNCTION refuse_write() RETURNS trigger LANGUAGE plpgsql
         AS $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$;
-      CREATE TRIGGER refuse_write BEFORE UPDATE ON ${table}
+      CREATE TRIGGER refuse_write BEFORE INSERT OR UPDATE ON ${table}
         FOR EACH ROW EXECUTE FUNCTION refuse_write();`);
     await work();
   } finally {
@@ -133,7 +133,14 @@ type DirectoryPerson = {
   externalId?: string;
   userName?: string;
   active?: boolean;
+  displayName?: string;
+  title?: string;
+  department?: string;
+  employeeNumber?: string;
 };
+
+const ENTERPRISE = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+const PASSWORD = "a-passphrase-long-enough";
 
 /** A deployment with these settings, on the one database: `createAuth` as `index.ts` calls it. */
 export function deployment(
@@ -281,6 +288,21 @@ export function deployment(
 
   return {
     auth,
+    /** Somebody registers with an address nobody checks and a password. Their user id. */
+    async signsUp(email: string) {
+      const response = await post("/sign-up/email", {
+        name: "Regular",
+        email,
+        password: PASSWORD,
+      });
+      expect(response.status, await response.clone().text()).toBe(200);
+      return ((await response.json()) as { user: { id: string } }).user.id;
+    },
+    async withPassword(email: string) {
+      return outcome(
+        await post("/sign-in/email", { email, password: PASSWORD }),
+      );
+    },
     /** An administrator adds a company's OIDC sign-in, in the running product. */
     async registers(idp: CompanyIdp, providerId: string) {
       const admin = await post("/sign-up/email", {
@@ -386,9 +408,17 @@ export function deployment(
     },
     /** The directory sends somebody new, and is answered: their ids, or why not. */
     async directoryTries(person: DirectoryPerson) {
+      const { displayName, title, department, employeeNumber } = person;
+      const enterprise = department || employeeNumber;
       const response = await scim("POST", "/Users", {
-        schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        schemas: [
+          "urn:ietf:params:scim:schemas:core:2.0:User",
+          ...(enterprise ? [ENTERPRISE] : []),
+        ],
         userName: person.userName ?? person.email,
+        ...(displayName ? { displayName } : {}),
+        ...(title ? { title } : {}),
+        ...(enterprise ? { [ENTERPRISE]: { department, employeeNumber } } : {}),
         ...(person.externalId ? { externalId: person.externalId } : {}),
         emails: [{ value: person.email, primary: true, type: "work" }],
         active: person.active ?? true,

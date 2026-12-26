@@ -134,6 +134,13 @@
       "when": 1798231200000,
       "tag": "0018_board_cards_signed_in_with",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1798256700000,
+      "tag": "0021_directory_claims",
+      "breakpoints": true
     }
   ]
 }

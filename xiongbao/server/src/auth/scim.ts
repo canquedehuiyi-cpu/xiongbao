@@ -7,7 +7,8 @@
  * - Creating a user there creates the XiongBao user, with the `user` role (or `admin` for an address
  *   in INITIAL_ADMIN_EMAILS). They still sign in through the company's SSO, which is matched to them
  *   in `directory-sign-in.ts`; SCIM never creates a password or any other way in. Somebody who has an
- *   account here already is taken over, when their company sign-in proves it (`directory-takeover.ts`).
+ *   account here already is taken over, when their company sign-in proves it (`directory-takeover.ts`)
+ *   or an administrator has confirmed it (`directory-claims.ts`).
  * - Group membership there becomes `users.groups` here, which is what per-group capability switches
  *   and per-group network policies read (and what `channels.allowed_groups` was always waiting for).
  * - Deactivating or deleting the user there ends their sessions (the plugin does that) and, here,
@@ -24,6 +25,7 @@ import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
 import { revokedAccess, userRoles, users } from "../db/schema";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
+import type { DirectoryClaims } from "./directory-claims";
 import { createDirectoryTakeover } from "./directory-takeover";
 import { roleForEmail } from "./roles";
 
@@ -141,7 +143,10 @@ export async function reconcileDirectoryState(
 
 /** The plugin's options, or undefined when SCIM is not configured. */
 export function scimOptions(
-  deps: ScimDeps,
+  deps: ScimDeps & {
+    /** What administrators have settled about the people nothing here recognises. */
+    claims: Pick<DirectoryClaims, "ask">;
+  },
   env: Record<string, string | undefined> = process.env,
 ): SCIMOptions | undefined {
   const token = env.SCIM_BEARER_TOKEN?.trim();
@@ -171,6 +176,7 @@ export function scimOptions(
       resolveUser: createDirectoryTakeover({
         signInProvider,
         environment: deps.signIns ?? {},
+        claims: deps.claims,
         auditStore: deps.auditStore,
       }),
       reconcileUser: async (state) => {

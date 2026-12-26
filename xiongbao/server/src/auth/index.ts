@@ -46,6 +46,7 @@ import {
   accountSignInPlugin,
 } from "../xiongbao-account/session";
 import { markSession } from "../xiongbao-account/sign-in";
+import { createDirectoryClaims } from "./directory-claims";
 import {
   createDirectorySignIn,
   type DirectoryArrival,
@@ -285,7 +286,14 @@ export function createAuth(
       microsoft: authConfig.microsoft?.tenantId,
     },
   };
-  const scimPluginOptions = scimOptions(scimDeps);
+  const directoryClaims = createDirectoryClaims(
+    database,
+    scimStatus(process.env).connectionId,
+  );
+  const scimPluginOptions = scimOptions({
+    ...scimDeps,
+    claims: directoryClaims,
+  });
   const enterpriseStore = createEnterpriseStore(database);
   /** 只留熊宝账号登录时，别的登录方式和「必须走 SSO」一样挡住，管理员应急登录也一样放行并留痕。 */
   const accountOnly = config.xiongbaoAccount?.only === true;
@@ -407,6 +415,7 @@ export function createAuth(
           ...(authConfig.okta ? ["okta"] : []),
           ...addressVouchingProviders,
         ],
+        claims: directoryClaims,
         onRefused: recordDirectoryRefusal,
       })
     : undefined;
@@ -748,7 +757,8 @@ export function createAuth(
            * a password by whoever typed the address first; linking would hand the real person's
            * provider sign-in the squatter's account and leave the squatter's password working. A
            * row whose address nobody verified and which holds a password is therefore not joined:
-           * the person signs in with the password they set, or an administrator removes the row.
+           * the person signs in with the password they set, or an administrator removes the row, or
+           * confirms whose it is when the company's directory asks (`directory-claims.ts`).
            */
           before: async (account) => {
             if (account.providerId === "credential") return;
@@ -772,6 +782,8 @@ export function createAuth(
               )
               .limit(1);
             if (!password) return;
+            // Unless an administrator has made sure of who that is, and this is the sign-in they meant.
+            if (await directory?.confirmed(account)) return;
             await record(auditStore, {
               eventType: "session.refused",
               targetType: "person",

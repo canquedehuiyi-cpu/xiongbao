@@ -9,7 +9,8 @@
  * They are taken over on the same proof a first sign-in is matched on (`directory-sign-in.ts`), read the
  * other way round: an account they already sign in with, from the directory's own sign-in, carries the
  * id the directory now sends. The same address proves nothing here either. An address passes from one
- * person to the next, and whoever holds an account at it may have typed it in.
+ * person to the next, and whoever holds an account at it may have typed it in. Whom that shows nothing
+ * about, an administrator can settle (`directory-claims.ts`), and is taken over on their word.
  *
  * Being taken over lets nobody back in. An administrator's removal stands, and so that it does, the
  * address it is written under is never changed by this.
@@ -17,12 +18,14 @@
 import type { SCIMOptions } from "@better-auth/scim";
 import { deriveSAMLIdentityProviderEntityID } from "@better-auth/sso";
 import type { DBAdapter } from "better-auth";
+import { APIError } from "better-auth/api";
 import { decodeJwt } from "jose";
 import {
   type AuditStore,
   recordPersonAuditEvent,
   recordPlatformAuditEvent,
 } from "../audit";
+import type { DirectoryClaims, DirectoryPerson } from "./directory-claims";
 import { isAddress, isEntraIssuer } from "./directory-sign-in";
 
 type ResolveUser = NonNullable<
@@ -46,8 +49,40 @@ type Provider = {
 const REFUSED_AGAIN_MS = 24 * 3_600_000;
 
 const NOT_SHOWN =
-  "an account here has this address, and none of its sign-ins shows it is the directory's person: the directory cannot take it over, or stop it when they leave";
+  "an account here has this address, and none of its sign-ins shows it is the directory's person: the directory cannot take it over, or stop it when they leave, until an administrator confirms who they are";
+const NO_ID =
+  "an account here has this address, and the directory sent no id for its person that could be checked: map externalId to the person's id there";
+const LOOK_AGAIN =
+  "an administrator confirmed which account is this person's, and since then the directory changed what it says of them, or a week went by: they have to be confirmed again";
 const HAD_ALREADY = "the directory has this person already, under another id";
+
+/** What the directory said of somebody it wants created, for whoever has to tell who they are. */
+function personSent(
+  externalId: string,
+  resource: Parameters<ResolveUser>[0]["resource"],
+): DirectoryPerson {
+  const { enterprise, title } = resource as {
+    enterprise?: Record<string, unknown>;
+    title?: unknown;
+  };
+  const details = {
+    title,
+    department: enterprise?.department,
+    employeeNumber: enterprise?.employeeNumber,
+  };
+  return {
+    externalId,
+    email: resource.primaryEmail,
+    userName: resource.userName,
+    displayName: resource.displayName,
+    active: resource.active,
+    details: Object.fromEntries(
+      Object.entries(details).filter(
+        ([, value]) => typeof value === "string" && value.trim(),
+      ),
+    ),
+  };
+}
 
 /** Put on the trail what became of somebody the directory sent who has an account here already. */
 function takeoverRecorder(auditStore: AuditStore | undefined) {
@@ -55,11 +90,11 @@ function takeoverRecorder(auditStore: AuditStore | undefined) {
   return async (
     email: string,
     /** Whose account it is, when the directory now has them, or why it does not. */
-    became: { userId: string } | { refused: string },
+    became: { userId: string; confirmedBy?: string } | { refused: string },
   ): Promise<void> => {
     if (!auditStore) return;
     if ("userId" in became) {
-      const { userId } = became;
+      const { userId, confirmedBy } = became;
       await recordPersonAuditEvent(auditStore, userId, {
         eventType: "person.provisioned",
         targetType: "person",
@@ -67,15 +102,19 @@ function takeoverRecorder(auditStore: AuditStore | undefined) {
         payload: {
           email,
           via: "SCIM",
-          note: "They had an account already: their company sign-in carries the directory's id for them.",
+          ...(confirmedBy ? { confirmedBy } : {}),
+          note: confirmedBy
+            ? "They had an account already: an administrator confirmed they are the directory's person."
+            : "They had an account already: their company sign-in carries the directory's id for them.",
         },
       }).catch(() => undefined);
       return;
     }
-    const last = refused.get(email);
+    const said = `${email} ${became.refused}`;
+    const last = refused.get(said);
     if (last !== undefined && Date.now() - last < REFUSED_AGAIN_MS) return;
     if (refused.size >= 10_000) refused.clear();
-    refused.set(email, Date.now());
+    refused.set(said, Date.now());
     await recordPlatformAuditEvent(auditStore, {
       eventType: "person.provision_refused",
       targetType: "person",
@@ -93,9 +132,11 @@ export function createDirectoryTakeover(options: {
   signInProvider: string | undefined;
   /** The company sign-ins set in the environment: Okta's issuer, and Microsoft's one tenant. */
   environment: { okta?: string | undefined; microsoft?: string | undefined };
+  /** What administrators have settled about the people no sign-in shows. */
+  claims: Pick<DirectoryClaims, "ask">;
   auditStore: AuditStore | undefined;
 }): ResolveUser {
-  const { signInProvider, environment } = options;
+  const { signInProvider, environment, claims } = options;
   const record = takeoverRecorder(options.auditStore);
 
   /**
@@ -181,15 +222,41 @@ export function createDirectoryTakeover(options: {
   }
 
   return async ({ connectionId, resource }, { database }) => {
-    const { externalId, primaryEmail, userName } = resource;
-    const userId =
-      externalId?.trim() && !isAddress(externalId)
-        ? await holderOf(externalId, [primaryEmail, userName], database)
+    const { primaryEmail, userName } = resource;
+    const externalId =
+      resource.externalId?.trim() && !isAddress(resource.externalId)
+        ? resource.externalId
         : undefined;
+    const proven = externalId
+      ? await holderOf(externalId, [primaryEmail, userName], database)
+      : undefined;
     const holder = await at(primaryEmail, database);
+    const settled =
+      externalId && !proven
+        ? await claims.ask(personSent(externalId, resource), holder?.id)
+        : "unknown";
+    if (settled === "unsettled" && !holder) {
+      // Nobody has the address any more, and they are not somebody new either.
+      await record(primaryEmail, { refused: LOOK_AGAIN });
+      throw new APIError("CONFLICT", {
+        schemas: ["urn:ietf:params:scim:api:messages:2.0:Error"],
+        status: "409",
+        detail: "An administrator has to confirm who this User is again",
+        scimType: "uniqueness",
+      });
+    }
+    const confirmed = typeof settled === "object" ? settled : undefined;
+    const userId = proven ?? confirmed?.userId;
     if (!userId) {
       // Refused by the plugin, which says no more than that the address is taken.
-      if (holder) await record(primaryEmail, { refused: NOT_SHOWN });
+      if (holder)
+        await record(primaryEmail, {
+          refused: !externalId
+            ? NO_ID
+            : settled === "unsettled"
+              ? LOOK_AGAIN
+              : NOT_SHOWN,
+        });
       return { action: "create" };
     }
     // Somebody the directory has already, under another id. The plugin refuses to have them twice.
@@ -200,7 +267,12 @@ export function createDirectoryTakeover(options: {
         { field: "userId", value: userId },
       ],
     });
-    await record(primaryEmail, had ? { refused: HAD_ALREADY } : { userId });
+    await record(
+      primaryEmail,
+      had
+        ? { refused: HAD_ALREADY }
+        : { userId, ...(confirmed ? { confirmedBy: confirmed.by } : {}) },
+    );
     return {
       action: "link",
       userId,

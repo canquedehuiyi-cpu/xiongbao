@@ -18,6 +18,8 @@
 import { acquireActiveSCIMUserLink } from "@better-auth/scim";
 import type { SSOOptions } from "@better-auth/sso";
 import type { DBTransactionAdapter } from "better-auth";
+import { decodeJwt } from "jose";
+import type { DirectoryClaims } from "./directory-claims";
 
 /** Shown when the sign-in is for somebody the directory has deactivated or deleted. */
 export const DIRECTORY_INACTIVE_MESSAGE =
@@ -26,6 +28,10 @@ export const DIRECTORY_INACTIVE_MESSAGE =
 /** Shown when the address is somebody's in the directory, and the sign-in does not prove it is them. */
 export const DIRECTORY_UNMATCHED_MESSAGE =
   "这个邮箱由公司目录管理，但这次登录对不上目录里的这个人。请用公司的登录方式；如果用的就是它，请联系管理员。";
+
+/** Shown when an administrator found that the account at the sign-in's address is somebody else's. */
+export const DIRECTORY_NOT_THEIRS_MESSAGE =
+  "管理员核实过，这个邮箱上的账号属于另一个人，不能用这次登录打开。请联系管理员。";
 
 /** A sign-in as its provider has already proven it. */
 export type DirectoryArrival = {
@@ -75,6 +81,15 @@ export function oidcPersonId(
   return typeof id === "string" ? id : undefined;
 }
 
+/** An account as it is about to be put on file. */
+type NewAccount = {
+  providerId: string;
+  accountId: string;
+  userId: string;
+  issuer?: string | null | undefined;
+  idToken?: string | null | undefined;
+};
+
 export function createDirectorySignIn(options: {
   /** The SCIM connection this deployment has (`SCIM_CONNECTION_ID`). */
   connectionId: string;
@@ -82,13 +97,15 @@ export function createDirectorySignIn(options: {
   signInProvider: string | undefined;
   /** The sign-ins set in the environment that are one company's own: Okta, single-tenant Microsoft. */
   companyProviders: readonly string[];
+  /** What administrators have settled about the people no sign-in shows (`directory-claims.ts`). */
+  claims: Pick<DirectoryClaims, "notTheirs" | "confirmed">;
   /** Told of each refusal at a registered provider, to put it on the trail. */
   onRefused: (
     arrival: DirectoryArrival,
     refusal: DirectoryRefusal,
   ) => Promise<void>;
 }) {
-  const { connectionId, signInProvider } = options;
+  const { connectionId, signInProvider, claims } = options;
 
   /** An environment sign-in's id is never a registered provider's too: Better Auth reserves it. */
   const theirKind =
@@ -196,6 +213,32 @@ export function createDirectorySignIn(options: {
   };
 
   /**
+   * An administrator has looked at the person with this id and at the account at this address, and found
+   * two people. Otherwise a provider vouching for the address would be enough to join them after all,
+   * and from then on the directory would take the account over on the strength of it.
+   */
+  async function notTheirs(
+    arrival: DirectoryArrival,
+    database: DBTransactionAdapter,
+  ): Promise<DirectoryRefusal | undefined> {
+    const externalId = usableId(arrival);
+    const somebodyElse = externalId && (await claims.notTheirs(externalId));
+    if (!somebodyElse || !arrival.email) return undefined;
+    const holder = await database.findOne<{ id: string }>({
+      model: "user",
+      where: [{ field: "email", value: arrival.email.toLowerCase() }],
+    });
+    return holder?.id === somebodyElse
+      ? {
+          code: "directory_person_not_matched",
+          message: DIRECTORY_NOT_THEIRS_MESSAGE,
+          reason:
+            "an administrator found that the account at this address is somebody else's",
+        }
+      : undefined;
+  }
+
+  /**
    * Why this sign-in may neither join an account nor make one, or undefined when the directory has no
    * say in it. For one that no account is on file for and `personOf` did not match.
    *
@@ -217,7 +260,7 @@ export function createDirectorySignIn(options: {
       !known &&
       !(arrival.email && (await managedAt(arrival.email, database)))
     )
-      return undefined;
+      return theirs === true ? notTheirs(arrival, database) : undefined;
     const why =
       theirs !== true
         ? theirs
@@ -237,16 +280,49 @@ export function createDirectorySignIn(options: {
    * Why somebody with an account on file may not use it: the directory has them deactivated. By their
    * id, because the deny list is by address, and the directory can change that, or know them here
    * under another one than they first signed in with. Somebody deleted there is on the deny list and
-   * no longer the directory's to stop: an administrator may let them back in.
+   * no longer the directory's to stop: an administrator may let them back in. Unless they came back
+   * under another id: that one is theirs then, and the deny list is lifted for it, not for the old one.
    */
   async function stopped(
     arrival: DirectoryArrival,
     database: DBTransactionAdapter,
   ): Promise<DirectoryRefusal | undefined> {
-    return isTheirs(arrival) === true &&
-      (await standing(arrival, database)) === "inactive"
-      ? inactive
+    if (isTheirs(arrival) !== true) return undefined;
+    const known = await standing(arrival, database);
+    if (known === "inactive") return inactive;
+    if (known !== "deleted") return undefined;
+    const ours = { field: "connectionId", value: connectionId };
+    const old = await database.findOne<{ userId: string }>({
+      model: "scimIdentityTombstone",
+      where: [ours, { field: "externalId", value: arrival.personId ?? "" }],
+    });
+    const anew =
+      old &&
+      (await database.findOne({
+        model: "scimUser",
+        where: [ours, { field: "userId", value: old.userId }],
+      }));
+    return anew
+      ? {
+          ...inactive,
+          reason: "the directory deleted this id, and has them under another",
+        }
       : undefined;
+  }
+
+  /**
+   * Whether this new account is the directory's sign-in of somebody an administrator has confirmed the
+   * account it joins to be. Somebody who only had a password has nothing else to show it by.
+   */
+  async function confirmed(account: NewAccount): Promise<boolean> {
+    if (!signInProvider || account.providerId !== signInProvider) return false;
+    const { accountId, idToken, issuer, userId } = account;
+    // A registered Entra's subject is another in every application; the object id is in its token.
+    const byToken =
+      idToken && issuer && isEntraIssuer(issuer)
+        ? oidcPersonId(issuer, decodeJwt(idToken))
+        : undefined;
+    return claims.confirmed(userId, [accountId, ...(byToken ? [byToken] : [])]);
   }
 
   /**
@@ -299,7 +375,7 @@ export function createDirectorySignIn(options: {
     return refused ? refuse(refused) : { action: "continue" };
   };
 
-  return { personOf, refusal, stopped, resolveUser };
+  return { personOf, refusal, stopped, confirmed, resolveUser };
 }
 
 export type DirectorySignIn = ReturnType<typeof createDirectorySignIn>;

@@ -786,6 +786,16 @@ export const auditEventTypes = [
    */
   "person.provisioned",
   "person.provision_refused",
+  /*
+   * What an administrator found out about somebody the directory could not take over
+   * (`auth/directory-claims.ts`): the account at the address is theirs, or it is somebody else's, or the
+   * answer was taken back. Target the person whose account it is; payload `externalId`, `directory` and
+   * `account` as they were compared, and for an answer `basis` (how it was checked) and `note`. `own`
+   * when the administrator settled their own.
+   */
+  "person.directory_confirmed",
+  "person.directory_declined",
+  "person.directory_reopened",
   "person.deprovisioned",
   "person.reprovisioned",
   /* An administrator ending a member's computers, and the sweep that ends unused ones. */

@@ -1,0 +1,364 @@
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from "bun:test";
+import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { cleanup, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { DirectoryClaim } from "@/lib/people/directory-claims";
+import { queryClient } from "@/query-client";
+import {
+  ENTERPRISE,
+  OfflineWebSocket,
+  renderAt,
+} from "./settings-audience-kit";
+import { settleReactWork } from "./settle-react-work";
+
+/**
+ * 成员页的「目录认不出的人」：公司目录要添加、邮箱上又已经有账号的人，由管理员逐个核实。
+ *
+ * 守住三件事：两边的资料和要留意的事都摆在结论前面；不说清楚怎么核实的就不能下结论；交上去的是屏幕上这一版，
+ * 服务端说资料变了，就把新的摆出来重新选。
+ */
+
+/** 文档由 happy-dom 在测试开始时才装上，库自带的 `screen` 读得太早。 */
+const screen = () => within(document.body);
+const TEST_MS = 60_000;
+const PATH = "/api/admin/people/directory-claims";
+const originalWebSocket = globalThis.WebSocket;
+let originalFetch: typeof fetch;
+
+beforeAll(() => {
+  GlobalRegistrator.register({ url: "http://localhost/" });
+  globalThis.WebSocket = OfflineWebSocket as unknown as typeof WebSocket;
+});
+beforeEach(() => {
+  originalFetch = globalThis.fetch;
+});
+afterEach(() => {
+  cleanup();
+  queryClient.clear();
+  globalThis.fetch = originalFetch;
+});
+afterAll(async () => {
+  await settleReactWork();
+  globalThis.WebSocket = originalWebSocket;
+  GlobalRegistrator.unregister();
+});
+
+const CLAIM: DirectoryClaim = {
+  id: "c1",
+  version: "v1",
+  firstAskedAt: "2026-12-24T02:00:00.000Z",
+  lastAskedAt: "2026-12-25T02:00:00.000Z",
+  directory: {
+    externalId: "dir-77",
+    email: "zhou.min@example.com",
+    userName: "zhou.min@example.com",
+    displayName: "周敏",
+    active: true,
+    details: { department: "采购部", employeeNumber: "1042" },
+  },
+  account: {
+    userId: "u-zhou",
+    email: "zhou.min@example.com",
+    name: "周敏",
+    createdAt: "2026-06-02T03:00:00.000Z",
+    lastSignedInAt: null,
+    emailVerified: true,
+    admin: false,
+    providers: ["google"],
+    revokedBy: null,
+    formerIds: [],
+  },
+  held: null,
+  decision: null,
+};
+
+type Changes = {
+  directory?: Partial<DirectoryClaim["directory"]>;
+  account?: Partial<DirectoryClaim["account"]>;
+} & Partial<Pick<DirectoryClaim, "version" | "held" | "decision">>;
+const claimWith = ({ directory, account, ...rest }: Changes = {}) => ({
+  ...CLAIM,
+  ...rest,
+  directory: { ...CLAIM.directory, ...directory },
+  account: { ...CLAIM.account, ...account },
+});
+
+const SAME: NonNullable<DirectoryClaim["decision"]> = {
+  answer: "same",
+  by: { id: "u-wang", name: "王强" },
+  at: "2026-12-25T03:00:00.000Z",
+  basis: "in_person",
+  note: "在前台看过工牌",
+  until: "2027-01-01T03:00:00.000Z",
+  lapsed: null,
+};
+
+/** 打开成员页，名单由 `answer` 现给；写请求连同内容记下来，由 `reply` 回答。 */
+async function openPeople(
+  answer: () => { claims: DirectoryClaim[]; more?: boolean },
+  reply: () => Response = () => Response.json({ ok: true }),
+) {
+  const { container } = await renderAt("/settings/team/people", "team-admin", {
+    reads: { [PATH]: () => Response.json({ more: false, ...answer() }) },
+  });
+  const writes: { method: string; path: string; body: unknown }[] = [];
+  const answered = globalThis.fetch;
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      const path = String(input);
+      if (method === "GET" || !path.includes(PATH))
+        return answered(input, init);
+      writes.push({
+        method,
+        path,
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      return reply();
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  return { container, writes, user: userEvent.setup({ document }) };
+}
+
+const openDialog = async (user: ReturnType<typeof userEvent.setup>) => {
+  await user.click(await screen().findByRole("button", { name: "核实 周敏" }));
+  return within(await screen().findByRole("dialog"));
+};
+
+const save = (dialog: ReturnType<typeof within>) =>
+  dialog.getByRole("button", { name: "保存结论" }) as HTMLButtonElement;
+
+describe("成员页 › 目录认不出的人", () => {
+  test(
+    "没有这样的人就不出现这一节",
+    async () => {
+      const { container } = await openPeople(() => ({ claims: [] }));
+      expect(container.textContent).not.toContain("目录认不出的人");
+      expect(container.textContent).toContain("成员");
+    },
+    TEST_MS,
+  );
+
+  test(
+    "两边的资料摆在一起，说清怎么核实的才能保存，交上去的是屏幕上这一版",
+    async () => {
+      let claims = [claimWith()];
+      const { writes, user } = await openPeople(() => ({ claims }));
+      const dialog = await openDialog(user);
+      const facts = within(
+        dialog.getByRole("region", { name: "公司目录里的人" }),
+      );
+      for (const fact of ["1042", "采购部", "dir-77", "在用"])
+        facts.getByText(fact);
+      const account = within(
+        dialog.getByRole("region", { name: "这里的账号" }),
+      );
+      for (const fact of ["Google", "从未登录", "成员", "正常"])
+        account.getByText(fact);
+
+      expect(save(dialog).disabled).toBe(true);
+      await user.click(dialog.getByRole("button", { name: "是同一个人" }));
+      expect(save(dialog).disabled).toBe(true);
+      await user.click(dialog.getByRole("combobox", { name: "怎么核实的" }));
+      await user.click(
+        await screen().findByRole("option", { name: "核对过人事记录" }),
+      );
+      expect(save(dialog).disabled).toBe(true);
+      await user.type(dialog.getByLabelText("核实经过"), "   ");
+      expect(save(dialog).disabled).toBe(true);
+      await user.type(dialog.getByLabelText("核实经过"), "工号对得上 ");
+      expect(writes).toEqual([]);
+
+      claims = [claimWith({ decision: SAME })];
+      await user.click(save(dialog));
+      await waitFor(() => expect(screen().queryByRole("dialog")).toBeNull());
+      expect(writes).toEqual([
+        {
+          method: "PUT",
+          path: `${PATH}/c1/decision`,
+          body: {
+            version: "v1",
+            decision: "same",
+            basis: "hr_record",
+            note: "工号对得上",
+          },
+        },
+      ]);
+      await screen().findByText(/是同一个人 · 王强 .* 核实 · 等目录接管/);
+      screen().getByText(/Okta 需要在它的管理后台里对这个人点重试/);
+    },
+    TEST_MS,
+  );
+
+  test(
+    "要留意的事按这个人的情况列出来",
+    async () => {
+      const cases: [Changes, RegExp][] = [
+        [
+          { account: { providers: ["credential"], emailVerified: false } },
+          /邮箱没有验证过，谁都可能填这个邮箱/,
+        ],
+        [{ account: { admin: true } }, /这个账号是管理员/],
+        [{ directory: { active: false } }, /会马上停用/],
+        [{ account: { revokedBy: "directory" } }, /会重新启用它/],
+        [{ account: { revokedBy: "administrator" } }, /不会恢复访问/],
+        [
+          { directory: { displayName: "周敏", email: "z@example.com" } },
+          /不会变/,
+        ],
+        [{ account: { name: "周民" } }, /两边的姓名不一样/],
+      ];
+      for (const [changes, words] of cases) {
+        const { user } = await openPeople(() => ({
+          claims: [claimWith(changes)],
+        }));
+        const dialog = await openDialog(user);
+        expect(
+          dialog.getAllByRole("listitem").map((one) => one.textContent),
+        ).toEqual([expect.stringMatching(words)]);
+        cleanup();
+        queryClient.clear();
+        globalThis.fetch = originalFetch;
+      }
+    },
+    TEST_MS,
+  );
+
+  test(
+    "目录里还有旧条目，就不能选「是同一个人」，说明先删旧条目",
+    async () => {
+      const { user } = await openPeople(() => ({
+        claims: [claimWith({ held: { externalId: "dir-old", active: false } })],
+      }));
+      const dialog = await openDialog(user);
+      dialog.getByText(/旧条目（编号 dir-old）。请先在目录里删除旧条目/);
+      expect(
+        dialog.getByRole<HTMLButtonElement>("button", { name: "是同一个人" })
+          .disabled,
+      ).toBe(true);
+      expect(
+        dialog.getByRole<HTMLButtonElement>("button", { name: "不是同一个人" })
+          .disabled,
+      ).toBe(false);
+    },
+    TEST_MS,
+  );
+
+  test(
+    "资料刚变：服务端拒绝，换上新资料，结论要重新选",
+    async () => {
+      let claims = [claimWith()];
+      const refusals = [
+        Response.json(
+          { error: "资料刚刚有变化，请看过新的资料再下结论。" },
+          { status: 409 },
+        ),
+      ];
+      const { writes, user } = await openPeople(
+        () => ({ claims }),
+        () => refusals.shift() ?? Response.json({ ok: true }),
+      );
+      const dialog = await openDialog(user);
+      await user.click(dialog.getByRole("button", { name: "不是同一个人" }));
+      await user.click(dialog.getByRole("combobox", { name: "怎么核实的" }));
+      await user.click(
+        await screen().findByRole("option", { name: "当面核对过本人" }),
+      );
+      await user.type(dialog.getByLabelText("核实经过"), "本人说不是");
+      claims = [
+        claimWith({ version: "v2", directory: { displayName: "周敏敏" } }),
+      ];
+      await user.click(save(dialog));
+      await dialog.findByText("资料刚刚有变化，请看过新的资料再下结论。");
+      await dialog.findByText("周敏敏");
+      expect(save(dialog).disabled).toBe(true);
+      await user.click(dialog.getByRole("button", { name: "不是同一个人" }));
+      await user.click(save(dialog));
+      await waitFor(() => expect(writes).toHaveLength(2));
+      expect(writes.map(({ body }) => body)).toEqual([
+        expect.objectContaining({ version: "v1", decision: "different" }),
+        expect.objectContaining({ version: "v2", decision: "different" }),
+      ]);
+    },
+    TEST_MS,
+  );
+
+  test(
+    "下过的结论可以撤回；过期或资料变了的，要重新核实",
+    async () => {
+      let claims = [claimWith({ decision: SAME })];
+      const { writes, user } = await openPeople(() => ({ claims }));
+      expect(screen().queryByRole("button", { name: "核实 周敏" })).toBeNull();
+      claims = [claimWith()];
+      await user.click(
+        await screen().findByRole("button", { name: "撤回对 周敏 的结论" }),
+      );
+      await screen().findByRole("button", { name: "核实 周敏" });
+      expect(writes).toEqual([
+        { method: "DELETE", path: `${PATH}/c1/decision`, body: null },
+      ]);
+      cleanup();
+      queryClient.clear();
+      globalThis.fetch = originalFetch;
+      for (const [lapsed, words] of [
+        ["changed", /资料变了，请重新核实/],
+        ["expired", /已经超过 7 天/],
+      ] as const) {
+        await openPeople(() => ({
+          claims: [claimWith({ decision: { ...SAME, lapsed } })],
+        }));
+        await screen().findByText(words);
+        await screen().findByRole("button", { name: "核实 周敏" });
+        cleanup();
+        queryClient.clear();
+        globalThis.fetch = originalFetch;
+      }
+    },
+    TEST_MS,
+  );
+});
+
+test(
+  "登录设置的 SCIM 一行：有人等着核实才写人数和去处，已经有结论的不算",
+  async () => {
+    for (const [configured, claims, expected] of [
+      [true, [claimWith(), claimWith({ decision: SAME })], true],
+      [true, [claimWith({ decision: SAME })], false],
+      [false, [claimWith()], false],
+    ] as const) {
+      const { container } = await renderAt("/settings/team", "team-admin", {
+        reads: {
+          "/api/admin/enterprise": {
+            ...ENTERPRISE,
+            scim: { ...ENTERPRISE.scim, configured },
+          },
+          [PATH]: { claims, more: false },
+        },
+      });
+      const section = container.querySelector<HTMLElement>("section#sign-in");
+      if (!section) throw new Error("没有 #sign-in 一节");
+      expect(section.textContent?.includes("有 1 个人目录认不出来")).toBe(
+        expected,
+      );
+      if (expected)
+        expect(
+          within(section)
+            .getByRole("link", { name: "到成员页逐个核实" })
+            .getAttribute("href"),
+        ).toBe("/settings/team/people");
+      cleanup();
+      queryClient.clear();
+      globalThis.fetch = originalFetch;
+    }
+  },
+  TEST_MS,
+);

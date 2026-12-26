@@ -163,6 +163,7 @@ import {
   provisionDevActorTenant,
   seedDevActorRole,
 } from "./auth/dev-actor";
+import { createDirectoryClaims } from "./auth/directory-claims";
 import { createEntra, withEntraBearer } from "./auth/entra";
 import type { AuthService } from "./auth/guards";
 import { createRequireUser, createRoleRepository } from "./auth/guards";
@@ -179,6 +180,7 @@ import {
   resolveRlsEnforcementMode,
 } from "./auth/role-writer-lifecycle";
 import { initializeRoleWriter, stopRoleWriter } from "./auth/roles";
+import { scimStatus } from "./auth/scim";
 import {
   createAutomationHookDirectory,
   createAutomationHookRoutes,
@@ -7084,6 +7086,16 @@ await startupLifecycle.run(async (startup) => {
     },
     {
       approvals: approvalService,
+      // Whom the company's directory sent and nothing here recognises. The one `createAuth` asks reads
+      // the same rows.
+      ...(betterAuth && scimStatus(process.env).configured
+        ? {
+            directoryClaims: createDirectoryClaims(
+              database,
+              scimStatus(process.env).connectionId,
+            ),
+          }
+        : {}),
       // M3: `shared: { modes, use }` (shared use and shared accounts) is not passed.
       ...(signInService ? { passwords: signInService } : {}),
       // A Bot's browser, worked by the person holding its wheel: its bar, wherever Bots have computers.
