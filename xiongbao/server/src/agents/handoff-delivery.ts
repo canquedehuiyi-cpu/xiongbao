@@ -31,7 +31,6 @@ import { suppressRunnerCard } from "../threads/unattended-card";
 import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
 import { RUN_ASSERTION_PROP } from "./callback-token";
 import type { HandoffDelivery, HandoffWork } from "./handoff-runner";
-import { personStopped, TURN_CANCELLED } from "./lifecycle";
 import { textOf } from "./message-text";
 
 /** Whatever runs an agent against a thread and records what it did. */
@@ -610,9 +609,6 @@ export function createHandoffDelivery(options: {
           // it said. An answer carried home is whole already, whatever was cut since.
           if (!spoken && (await endedAtCut(work.actorId, runId)))
             throw new AccountCutError();
-          // The same for a person whose whole account was disabled meanwhile.
-          if (!spoken && (await personStopped(work.actorId)))
-            throw new Error(TURN_CANCELLED);
           answered = true;
           /*
            * The model the hop ran on, on the row its card reads (story H4) — the gate never saw it.
