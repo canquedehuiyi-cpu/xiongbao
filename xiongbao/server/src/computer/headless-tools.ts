@@ -310,6 +310,9 @@ function headlessComputerTools(options: {
     { forPerson }: HeadlessToolContext,
     wait: (timeUp?: AbortSignal) => Promise<T>,
   ) => (forPerson ? forPerson(wait) : wait());
+  /** Said on a wait the turn's own time limit ended, not the wait's (`nobody-came.ts`). */
+  const outOfTime = (timeUp?: AbortSignal) =>
+    timeUp?.aborted ? { outOfTime: true } : {};
   /**
    * The turn as it stands, for the server to carry on once the person is done, with the key of the card
    * its entry filed when that is not the run id (a routine's, a firing's, a carried-on turn's): carried on
@@ -375,6 +378,7 @@ function headlessComputerTools(options: {
     throw new HeadlessToolSuspension(input.message, {
       ...input.suspension,
       waitId: wait.id,
+      ...outOfTime(input.timeUp),
     });
   }
   const tools = [
@@ -867,7 +871,10 @@ function headlessComputerTools(options: {
               const reading = await read();
               return reading.open ? over : reading.result;
             }
-            throw new HeadlessToolSuspension(message, suspension);
+            throw new HeadlessToolSuspension(message, {
+              ...suspension,
+              ...outOfTime(timeUp),
+            });
           });
         },
       ),

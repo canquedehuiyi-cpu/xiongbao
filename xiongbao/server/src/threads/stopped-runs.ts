@@ -13,11 +13,18 @@ import { isBotPaused } from "../agents/lifecycle";
 import { endsOnQuestion, ownDeliveryAccepted } from "../tasks/delivery-stream";
 import { AccountCutError, endedAtCut } from "../xiongbao-account/sign-in";
 
+const waits = (event: BaseEvent): boolean =>
+  event.type === EventType.CUSTOM &&
+  isHeadlessWaitingEvent((event as { name?: unknown }).name);
+
+/** 这一轮停下来是在等人（批准、到电脑前），不是说完了：等到了另起一轮接着做。 */
+export const endedWaiting = (events: readonly BaseEvent[]): boolean =>
+  events.some(waits);
+
 const ends = (event: BaseEvent): boolean =>
   event.type === EventType.RUN_FINISHED ||
   event.type === EventType.RUN_ERROR ||
-  (event.type === EventType.CUSTOM &&
-    isHeadlessWaitingEvent((event as { name?: unknown }).name));
+  waits(event);
 
 /** 停它是因为它的人不能再用了（停用、断开），不是有人叫它停。 */
 const accessLost = new AsyncLocalStorage<true>();

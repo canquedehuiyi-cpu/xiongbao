@@ -124,7 +124,10 @@ export type TaskProjector = {
     stopped?: boolean;
     pipelineRunId?: string;
     onlyUnsettled?: boolean;
-    /** A close after a person's decision: a card their denial ended stays failed. */
+    /**
+     * This close has nothing to add to a card that failed already: the person's denial ended it, or the
+     * turn only stopped for them again, or never ran. It stays as it is, filed away if they filed it.
+     */
     keepFailed?: boolean;
     /**
      * The run whose end this is, when the card is keyed by something else (`runRef`): a question it
