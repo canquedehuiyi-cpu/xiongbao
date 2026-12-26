@@ -48,7 +48,7 @@ import { markSession } from "../xiongbao-account/sign-in";
 import { DOMAIN_REFUSAL_MESSAGE, emailDomainAllowed } from "./email-domain";
 import { encryptSsoConfig } from "./encrypt-sso-config";
 import { applyConfiguredAdmin, isConfiguredAdmin, seedRole } from "./roles";
-import { recordProvisioned, scimOptions } from "./scim";
+import { recordProvisioned, scimOptions, withDirectoryChanges } from "./scim";
 
 /** Answered when a provider sign-in would join an unverified password account with the same address. */
 export const LINK_REFUSAL_MESSAGE =
@@ -254,6 +254,9 @@ export function createAuth(
     ...(auditStore ? { auditStore } : {}),
   };
   const scimPluginOptions = scimOptions(scimDeps);
+  const adapterDatabase = scimPluginOptions
+    ? withDirectoryChanges(database)
+    : database;
   const enterpriseStore = createEnterpriseStore(database);
   /** 只留熊宝账号登录时，别的登录方式和「必须走 SSO」一样挡住，管理员应急登录也一样放行并留痕。 */
   const accountOnly = config.xiongbaoAccount?.only === true;
@@ -475,7 +478,7 @@ export function createAuth(
      * through `KEY_ENCRYPTION_KEY`; these two were the exception. See encrypt-sso-config.ts.
      */
     database: encryptSsoConfig(
-      drizzleAdapter(database, {
+      drizzleAdapter(adapterDatabase, {
         provider: "pg",
         usePlural: true,
         schema: {
