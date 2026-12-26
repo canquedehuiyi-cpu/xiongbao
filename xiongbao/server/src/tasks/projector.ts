@@ -680,8 +680,13 @@ export function createTaskProjector(
                     lastError: withoutVoid,
                   }),
             deliverableRef: input.stopped
-              ? null
-              : (input.deliverableRef ?? null),
+              ? // What an earlier turn made for it is still there to be had.
+                input.keepFailed
+                ? sql`${tasks.deliverableRef}`
+                : null
+              : input.voided
+                ? sql`${tasks.deliverableRef}`
+                : (input.deliverableRef ?? null),
             pendingApprovalId: waiting ?? null,
             updatedAt: new Date(),
           })

@@ -52,6 +52,11 @@ import { createTaskProjector } from "../src/tasks/projector";
 import { currentTenant, runAsTenant } from "../src/tenant/context";
 import { VOIDED_REASON } from "../src/tenant/voided";
 import type { WakerFlowStore } from "../src/wakerflows/store";
+import {
+  endRunsAtCut,
+  QUEUED_CUT_REASON,
+  WORK_CUT_REASON,
+} from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -1354,6 +1359,147 @@ describe("the automation's conversation is in use", () => {
       status: "skipped",
       error: AUTOMATION_SKIPPED_SWITCHED_OFF,
     });
+  });
+
+  test("本人停用以后，排着的几次都不做，截止日期过没过、连着失败几次都一样；做满次数自己关掉的照做", async () => {
+    const over = () => ({ endDate: new Date(Date.now() - 1_000) });
+    for (const [when, does] of [
+      ["截止日期没到", 1],
+      ["截止日期过了才停用", 1],
+      ["停用以后才过截止日期", 1],
+      ["停用以后，正在做的那一次失败，凑满了次数", 1],
+      ["做满了，又把次数调大、打开、停用", 1],
+      ["做满次数自己关掉", 4],
+    ] as const) {
+      turns = [];
+      const { automation, trigger } = await newAutomation();
+      const { id } = automation;
+      const spends = when.startsWith("做满");
+      if (spends) await as(() => store.update(id, { maxRuns: 4 }));
+      const firings: AutomationFiring[] = [];
+      if (when.includes("失败"))
+        for (let n = 1; n < AUTOMATION_BREAKER_LIMIT; n += 1) {
+          const failed = await begin(id, trigger.id);
+          await as(() => store.finishFiring(failed.id, "failed", "网站打不开"));
+        }
+      for (let n = 0; n < 4; n += 1) firings.push(await begin(id, trigger.id));
+      const gate = Promise.withResolvers<void>();
+      turnOutcome = async () => {
+        await gate.promise;
+        if (when.includes("失败")) throw new Error("网站打不开");
+        return { replyText: "好了" };
+      };
+      const shared = executor();
+      const all = firings.map((firing) => as(() => shared.run(firing)));
+      await until(() => turns.length === 1, "the first turn");
+      const expire = () =>
+        as(() =>
+          database
+            .update(automations)
+            .set(over())
+            .where(eq(automations.id, id)),
+        );
+      if (when === "截止日期过了才停用") await expire();
+      if (when.includes("调大")) {
+        await as(() => store.update(id, { maxRuns: 9 }));
+        await as(() => store.setEnabled(id, true));
+      }
+      if (when !== "做满次数自己关掉")
+        await as(() => store.setEnabled(id, false));
+      if (when === "停用以后才过截止日期") await expire();
+      gate.resolve();
+      await Promise.all(all);
+      expect([when, turns.length]).toEqual([when, does]);
+      for (const { id: firingId } of firings.slice(1))
+        expect(await firingRow(firingId)).toMatchObject(
+          does === 1
+            ? { status: "skipped", error: AUTOMATION_SKIPPED_SWITCHED_OFF }
+            : { status: "succeeded", error: null },
+        );
+    }
+  });
+
+  test("查不到熊宝账号断开没有：记成失败，先开着的卡也收掉，不停在进行中", async () => {
+    const { automation, trigger } = await newAutomation();
+    const firing = await begin(automation.id, trigger.id);
+    // 头一次开了卡，本人正好也在说话，让开了。
+    turnOutcome = async () => {
+      throw taken();
+    };
+    await fire(firing, {
+      hold: async () => ({ release: async () => undefined }),
+      signInOf: async () => {
+        if (turns.length > 0) throw new Error("connection terminated");
+        return { via: "own", cut: false };
+      },
+    });
+    expect(turns).toHaveLength(1);
+    expect(await firingRow(firing.id)).toMatchObject({
+      status: "failed",
+      error: "connection terminated",
+    });
+    expect((await cardFor(firing.id)).map((card) => card.status)).toEqual([
+      "failed",
+    ]);
+  }, 15_000);
+
+  test("它做满次数自己关掉了，排着的最后一次照做；等着时熊宝账号断开过就不做，很快又恢复了也一样，凭邮箱安排的照做", async () => {
+    // 断开时暂停的，复核后可以恢复；次数用完的打不开，只有熊宝一种登录的没有暂停，不能这样说。
+    for (const [ended, via, during, reason] of [
+      ["maxRuns", "xiongbao", undefined, undefined],
+      ["maxRuns", "xiongbao", "cut", QUEUED_CUT_REASON],
+      ["maxRuns", "xiongbao", "cut and back", QUEUED_CUT_REASON],
+      ["maxRuns", "own", "cut and back", undefined],
+      ["not paused", "xiongbao", "cut", QUEUED_CUT_REASON],
+      ["not paused", "xiongbao", "cut and back", QUEUED_CUT_REASON],
+      ["", "xiongbao", "cut", WORK_CUT_REASON],
+      // 断开发生在另一个服务进程里，这里没有记号，只查得到账号断开了。
+      ["", "xiongbao", "cut elsewhere", WORK_CUT_REASON],
+      ["", "xiongbao", undefined, AUTOMATION_SKIPPED_SWITCHED_OFF],
+    ] as const) {
+      turns = [];
+      const { automation, trigger } = await newAutomation();
+      const first = await begin(automation.id, trigger.id);
+      const last = await begin(automation.id, trigger.id);
+      const gate = Promise.withResolvers<void>();
+      turnOutcome = async () => {
+        await gate.promise;
+        return { replyText: "好了" };
+      };
+      let cut = false;
+      let asked = 0;
+      const shared = executor({
+        signInOf: async () => {
+          asked += 1;
+          return { via, cut };
+        },
+      });
+      const both = [as(() => shared.run(first)), as(() => shared.run(last))];
+      await until(() => turns.length === 1 && asked >= 3, "the first turn");
+      await as(() =>
+        database
+          .update(automations)
+          .set({
+            enabled: ended === "not paused",
+            ...(ended === "maxRuns" ? { maxRuns: 2 } : {}),
+          })
+          .where(eq(automations.id, automation.id)),
+      );
+      if (during && during !== "cut elsewhere") endRunsAtCut(tenant);
+      cut = during === "cut" || during === "cut elsewhere";
+      gate.resolve();
+      await Promise.all(both);
+      expect([ended, via, during, turns.length]).toEqual([
+        ended,
+        via,
+        during,
+        reason ? 1 : 2,
+      ]);
+      expect(await firingRow(last.id)).toMatchObject({
+        status: reason ? "skipped" : "succeeded",
+        error: reason ?? null,
+      });
+    }
   });
 
   test("a person writes as it starts: its one card stays, the month is asked once, and a pause closes the card", async () => {

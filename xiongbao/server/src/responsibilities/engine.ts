@@ -260,8 +260,10 @@ export function createResponsibilityEngine(options: {
             .finished({
               tenantId: item.tenantId,
               runRef: runId,
-              failed: true,
-              onlyUnsettled: true,
+              // The first half of one carried on handed its card in, and the work is not done.
+              ...(context?.continuation
+                ? { stopped: true, keepFailed: true }
+                : { failed: true, onlyUnsettled: true }),
             })
             .catch((error) =>
               console.error(
