@@ -191,6 +191,10 @@ function Read-Audit([int[]]$Ids, [datetime]$From) {
 # opened, the connections it made, the names it looked up, the programs, and what it wrote elsewhere in AppData.
 # `Running` are processes seen running as theirs, which have to be among them.
 $formalObjects = 'com\.xiongbao\.device(\\|$)|熊宝数字员工 设备端(\\|\.lnk|$)|\\CurrentVersion\\Run(\\|$)'
+# The start-at-login entries of all the account's programs are values of one key. Microsoft's web view opens it
+# to ask for its own, whoever it works for and whatever switch it is given; so that is counted apart, and
+# Read-RunKey says which values were asked for. Any other way into the key is a finding.
+$webViewRun = '^msedgewebview2\.exe 46(56|63) 0x1 \\REGISTRY\\USER\\[^\\]+\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run$'
 function Get-Deeds([string]$Program, [int[]]$Roots, [datetime]$From, [int[]]$Running = @()) {
     Start-Sleep -Seconds 2
     # A process number is used again once its process has ended, so each is one only between two moments.
@@ -217,12 +221,16 @@ function Get-Deeds([string]$Program, [int[]]$Roots, [datetime]$From, [int[]]$Run
     $objects = [Collections.Generic.HashSet[string]]::new()
     $written = [Collections.Generic.HashSet[string]]::new()
     $seen = 0
+    $runs = 0
     foreach ($event in Read-Audit 4656, 4657, 4663 $From) {
         $seen++
         if (-not (& $its $event)) { continue }
         $by = Split-Path -Leaf "$($event.ProcessName)"
         $mask = [long]"$($event.AccessMask ?? 0)"
-        if ("$($event.ObjectName)" -match $formalObjects) { $null = $objects.Add(('{0} {1} 0x{2:x} {3} {4}' -f $by, $event.Id, $mask, $event.ObjectName, $event.ObjectValueName).Trim()) }
+        if ("$($event.ObjectName)" -match $formalObjects) {
+            $deed = ('{0} {1} 0x{2:x} {3} {4}' -f $by, $event.Id, $mask, $event.ObjectName, $event.ObjectValueName).Trim()
+            if ($deed -notmatch $webViewRun) { $null = $objects.Add($deed) } elseif ($event.Id -eq 4656) { $runs++ }
+        }
         elseif ($event.Id -eq 4663 -and ($mask -band 0x10046)) { $null = $written.Add("$by $($event.ObjectName)") }
     }
     $connections = [Collections.Generic.HashSet[string]]::new()
@@ -244,7 +252,27 @@ function Get-Deeds([string]$Program, [int[]]$Roots, [datetime]$From, [int[]]$Run
     foreach ($record in Get-WinEvent -FilterHashtable @{ LogName = $lookups; Id = 3006; StartTime = $From } -ErrorAction SilentlyContinue) {
         if (& $its @{ ProcessId = [long]$record.ProcessId; At = $record.TimeCreated.ToUniversalTime() }) { $null = $names.Add("$($record.Properties[0].Value)") }
     }
-    [pscustomobject]@{ Programs = $programs; Objects = @($objects | Sort-Object); Written = @($written | Sort-Object); Connections = @($connections | Sort-Object); Listening = @($open | Sort-Object); Udp = @($taken | Sort-Object); UdpTalk = @($talk | Sort-Object); Names = @($names | Sort-Object); Seen = $seen }
+    [pscustomobject]@{ Ids = @($of.Keys | Sort-Object); Programs = $programs; RunOpened = $runs; Objects = @($objects | Sort-Object); Written = @($written | Sort-Object); Connections = @($connections | Sort-Object); Listening = @($open | Sort-Object); Udp = @($taken | Sort-Object); UdpTalk = @($talk | Sort-Object); Names = @($names | Sort-Object); Seen = $seen }
+}
+# What these processes asked of the start-at-login key while `Trace` was written: how often it was opened, and each
+# value asked for by name. Anything else done to it is named by its event's number.
+function Read-RunKey([string]$Trace, [long[]]$Ids) {
+    $opened = 0
+    $asked = [Collections.Generic.List[string]]::new()
+    foreach ($id in $Ids) {
+        $held = [Collections.Generic.HashSet[string]]::new()
+        foreach ($record in Get-WinEvent -Path $Trace -Oldest -FilterXPath "*[System[Execution[@ProcessID=$id]]]" -ErrorAction SilentlyContinue) {
+            $opens = $record.Id -in 1, 2 -and @($record.Properties | Where-Object { "$($_.Value)" -match '(^|\\)CurrentVersion\\Run$' })
+            if (-not $opens -and -not $held.Count) { continue }
+            $of = @{}
+            foreach ($field in ([xml]$record.ToXml()).Event.EventData.Data) { $of[$field.Name] = $field.'#text' }
+            if ($opens) { if ($of.Status -eq '0') { $opened++; $null = $held.Add($of.KeyObject) } }
+            elseif (-not $held.Contains("$($of.KeyObject)")) { continue }
+            elseif ($record.Id -eq 13) { $null = $held.Remove($of.KeyObject) }
+            else { $asked.Add(($record.Id -eq 7 ? "$($of.ValueName)" : "事件 $($record.Id)")) }
+        }
+    }
+    [pscustomobject]@{ Opened = $opened; Asked = @($asked) }
 }
 # No port anyone could reach. The client's network library takes a UDP port of this computer's own address for
 # a moment to wake Windows' sockets, and the web view one of any address, to ask Windows whether there is a way
@@ -501,6 +529,10 @@ try {
     # As a person opens it: nothing of this script's in its environment. The port its buttons were pressed
     # through came from there, and nothing in the package asks for one.
     $plain = Get-Date
+    $trace = Join-Path ([IO.Path]::GetTempPath()) "trial-keys-$PID.etl"
+    & logman.exe start trial-keys -p Microsoft-Windows-Kernel-Registry 0xffff 5 -o $trace -ets -bs 1024 -nb 64 256 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "logman start exited $LASTEXITCODE" }
+    $control = Start-Process -FilePath reg.exe -ArgumentList 'query', "HKCU\$version\Run", '/v', 'xiongbao-device' -PassThru -Wait -WindowStyle Hidden
     $last = [Ordinary]::Open($trial, @{})
     if (-not (Wait-Until 45 { (Get-Trial).connected -and (Get-WebViews $folder) })) { throw 'Opened as a person opens it, the trial did not come online within 45 s.' }
     Start-Sleep -Seconds 5
@@ -509,9 +541,15 @@ try {
     $deeds = Get-Deeds 'xiongbao-trial.exe' $last.Id $plain
     Get-Process -Name 'xiongbao-trial', 'xiongbao-trial-runner' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     if (-not (Wait-Until 20 { -not (Get-Ids 'xiongbao-trial') -and -not (Get-Ids 'xiongbao-trial-runner') -and -not (Get-WebViews $folder) })) { throw 'The trial did not end.' }
+    & logman.exe stop trial-keys -ets | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "logman stop exited $LASTEXITCODE" }
     Test-That (-not $asked -and -not $inside) '不带任何测试设置、照平常那样打开：能上线，网页组件没有调试端口，客户端程序里也没有这个开关' ($asked + $inside)
     Test-Ports $deeds @() '审计：照平常那样打开时，没有监听任何端口，也没有收发过 UDP'
     Test-That (-not $deeds.Objects -and -not ($deeds.Connections -notmatch $loopback)) '审计：照平常那样打开时，同样没有碰正式版，只连本机' ($deeds.Objects + $deeds.Connections)
+    $known = Read-RunKey $trace $control.Id
+    $run = Read-RunKey $trace $deeds.Ids
+    Remove-Item -LiteralPath $trace
+    Test-That ($known.Asked -ccontains 'xiongbao-device' -and $run.Opened -eq $deeds.RunOpened -and -not ($run.Asked -cnotmatch '^MicrosoftEdgeAutoLaunch_[0-9A-F]{32}$')) "跟踪：开机启动那一项是全账户共用的，微软的网页组件打开过 $($run.Opened) 次，只问它自己的 MicrosoftEdgeAutoLaunch_…，没有问正式版那一条；对照程序问正式版那一条，被记下来了" (@("审计记下 $($deeds.RunOpened) 次") + $run.Asked + '对照' + $known.Asked)
     # The usual order: the installed app starts at login, and the trial is opened later. This time after a
     # trial that was ended from outside.
     $null = Start-Trial
@@ -538,7 +576,7 @@ try {
     $deeds = Get-Deeds 'xiongbao-trial.exe' $trials $from $running
     Say "INFO 审计：甲乙两轮里试用版打开 $($trials.Count) 次，一共启动了 $($deeds.Programs.Count) 个进程，这段时间 Windows 记下 $($deeds.Seen) 条文件和注册表访问"
     $deeds.Programs | Group-Object { Split-Path -Leaf $_.Path } | ForEach-Object { Say "       $($_.Count) 个 $($_.Name)" }
-    Test-That (-not $deeds.Objects) '审计：试用版的所有进程没有打开过正式版的任何文件、文件夹、注册表项和开机启动项' $deeds.Objects
+    Test-That (-not $deeds.Objects) '审计：试用版的所有进程没有打开过正式版的任何文件、文件夹和注册表项；开机启动那一项，客户端和 runner 没有碰过' $deeds.Objects
     $parts = 'xiongbao-trial.exe', 'xiongbao-trial-runner.exe', 'msedgewebview2.exe'
     $names = @($deeds.Programs | ForEach-Object { Split-Path -Leaf $_.Path })
     Test-That (-not ($names | Where-Object { $_ -notin $parts -and $_ -ne 'conhost.exe' })) '审计：除了自己的客户端、runner 和 Windows 的网页组件，试用版没有启动别的程序' ($names | Sort-Object -Unique)
@@ -551,8 +589,7 @@ try {
     Test-That (-not ($deeds.Names -ne 'localhost')) '审计：除了 localhost，试用版没有查过别的域名' $deeds.Names
     Test-Ports $deeds "msedgewebview2.exe 127.0.0.1:$cdp" '审计：除了验证用的调试端口，试用版没有监听任何端口，也没有收发过 UDP'
     $usual = Get-Deeds 'xiongbao-device.exe' $formals $from
-    Say 'INFO 审计：同一段时间里，正式版 0.2.28 自己的网页组件对开机启动项和 UDP 端口做的事：'
-    @($usual.Objects -match '^msedgewebview2.*\\Run') + @($usual.Udp) | ForEach-Object { Say "       $_" }
+    Say "INFO 审计：网页组件自己的习惯，两边比一比。打开开机启动那一项：试用版 $($deeds.RunOpened) 次（开了 $($trials.Count) 回），正式版 $($usual.RunOpened) 次（开了 $($formals.Count) 回）；临时占用 UDP 口：试用版 $($deeds.Udp.Count) 个，正式版 $($usual.Udp.Count) 个"
     $reached = @((Invoke-RestMethod -NoProxy -Uri "$trap/__seen" -TimeoutSec 5).seen | Where-Object path -ne '/control')
     Say "INFO 外部地址那一头收到的请求（系统代理指着它，别的程序的也在里面；试用版的看上面的审计）：$($reached.Count) 个"
     $reached | Select-Object -First 20 | ForEach-Object { Say "       $($_.method) $($_.path) $($_.agent)" }
@@ -588,55 +625,6 @@ try {
     Test-That (-not ($deeds.Connections -match " $([regex]::Escape($address)):") -and -not $deeds.Objects) '审计：网页用实时通话时也没有连本机的局域网地址，没有碰正式版' ($deeds.Connections + $deeds.Objects)
     Say 'INFO 审计：网页用实时通话时，网页组件开的端口和问过路的地址（只问走哪块网卡，不发数据）：'
     @($deeds.Listening) + @($deeds.Udp) + @($deeds.Connections -notmatch $loopback) | ForEach-Object { Say "       $_" }
-
-    # PROBE: what the web component asks of the account's start-at-login key, and whether a switch stops it.
-    try {
-        $library = (Get-Process -Name msedgewebview2 -ErrorAction SilentlyContinue | Select-Object -First 1).Path
-        $library = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application\*\msedge.dll" | Select-Object -Last 1 -ExpandProperty FullName
-        $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($library))
-        $features = @([regex]::Matches($text, '(?<=\0)[A-Za-z][A-Za-z0-9]{0,60}?(StartupBoost|AutoLaunch|LaunchOnStartup|LaunchOnLogin|LaunchAtLogin|BackgroundMode|StartupLaunch|AutoStart)[A-Za-z0-9]{0,60}(?=\0)') | ForEach-Object Value | Sort-Object -Unique)
-        $switches = @([regex]::Matches($text, '(?<=\0)[a-z][a-z-]{0,60}?(startup-boost|auto-launch|launch-on|background-mode|autostart|win-session-start)[a-z-]{0,60}(?=\0)') | ForEach-Object Value | Sort-Object -Unique)
-        $text = $null
-        Write-Host "PROBE features: $($features -join ' ')"
-        Write-Host "PROBE switches: $($switches -join ' ')"
-        $tries = [ordered]@{
-            plain    = ''
-            mode     = '--disable-background-mode'
-            features = "--disable-features=$(@($features | Where-Object Length -lt 60) -join ',')"
-            network  = '--disable-background-networking --disable-component-update --disable-sync'
-        }
-        foreach ($name in $tries.Keys) {
-            $etl = Join-Path ([IO.Path]::GetTempPath()) "trial-keys-$name.etl"
-            & logman start trial-keys -p Microsoft-Windows-Kernel-Registry 0xB411 5 -o $etl -ets -bs 1024 -nb 64 256 | Select-Object -First 1 | Write-Host
-            $from = Get-Date
-            $last = [Ordinary]::Open($trial, @{ WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $tries[$name] })
-            $null = Wait-Until 45 { Get-WebViews $folder }
-            Start-Sleep -Seconds 20
-            $main = Get-WebViews $folder | Where-Object CommandLine -notmatch ' --type=' | Select-Object -First 1
-            Write-Host "PROBE $name command: $("$($main.CommandLine)" -replace '^.*--user-data-dir="[^"]*"')"
-            Get-Process -Name 'xiongbao-trial', 'xiongbao-trial-runner' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-            $null = Wait-Until 20 { -not (Get-Ids 'xiongbao-trial') -and -not (Get-WebViews $folder) }
-            & logman stop trial-keys -ets | Out-Null
-            $found = Get-Deeds 'xiongbao-trial.exe' $last.Id $from
-            Write-Host "PROBE $name objects: $($found.Objects -join ' | ')"
-            $keys = [Collections.Generic.HashSet[string]]::new()
-            $count = 0
-            Get-WinEvent -Path $etl -Oldest -FilterXPath "*[System[Execution[@ProcessID=$($main.ProcessId)]]]" -ErrorAction SilentlyContinue | ForEach-Object {
-                $count++
-                $values = @($_.Properties | ForEach-Object { "$($_.Value)" })
-                if ($values -match 'CurrentVersion\\Run$') {
-                    $xml = ([xml]$_.ToXml()).Event.EventData.Data
-                    $null = $keys.Add(($xml | Where-Object Name -eq 'KeyObject').'#text')
-                    Write-Host "PROBE $name $($_.Id) $(($xml | ForEach-Object { "$($_.Name)=$($_.'#text')" }) -join ' ')"
-                } elseif ($keys.Count -and $_.Id -notin 1, 2) {
-                    $xml = ([xml]$_.ToXml()).Event.EventData.Data
-                    if ($keys.Contains(($xml | Where-Object Name -eq 'KeyObject').'#text')) { Write-Host "PROBE $name $($_.Id) $(($xml | ForEach-Object { "$($_.Name)=$($_.'#text')" }) -join ' ')" }
-                    if ($_.Id -eq 13) { $null = $keys.Remove(($xml | Where-Object Name -eq 'KeyObject').'#text') }
-                }
-            }
-            Write-Host "PROBE $name events: $count"
-        }
-    } catch { Write-Host "PROBE failed: $_ $($_.ScriptStackTrace)" }
 
     # Opened from inside the zip, Explorer unpacks that one file somewhere of its own.
     $alone = Join-Path ([IO.Path]::GetTempPath()) 'trial-alone'
