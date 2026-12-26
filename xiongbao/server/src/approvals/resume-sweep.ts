@@ -13,7 +13,11 @@ import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import type { GroupConversations } from "../channels/group";
 import type { ChannelStore } from "../channels/routes";
-import { NOBODY_CAME, waitsAtComputer } from "../computer/nobody-came";
+import {
+  NOBODY_CAME,
+  stepAtComputer,
+  waitsAtComputer,
+} from "../computer/nobody-came";
 import type { Database } from "../db/client";
 import {
   approvalRequests,
@@ -104,7 +108,14 @@ export type ResumablePipeline = {
   }): Promise<unknown>;
   runHoldingApproval(input: {
     approvalId: string;
-  }): Promise<{ runId: string; tenantId: string } | null | undefined>;
+  }): Promise<
+    { runId: string; tenantId: string; flowId?: string } | null | undefined
+  >;
+  noteParked(input: {
+    tenantId: string;
+    runId: string;
+    reason: string;
+  }): Promise<void>;
   resume(input: {
     tenantId: string;
     runId: string;
@@ -346,11 +357,16 @@ export function createApprovalResumeTick(deps: {
             }
             /**
              * A crew's step parked on this approval gets its answer, or why there is none, in its owner's
-             * frame; what follows in its plan is left for after this decision.
+             * frame; what follows in its plan is left for after this decision. `stoppedAt`: its turn, carried
+             * on, stopped for its person at the computer, and the step does as when a turn first stops there
+             * (`pipeline/turn-channel.ts`).
              */
             const answerCrew = async (
               approvalId: string,
-              answer: { output: string } | { error: string },
+              said:
+                | { output: string }
+                | { error: string }
+                | { stoppedAt: Record<string, unknown> },
             ): Promise<void> => {
               const parkedCrew = await pipeline?.runHoldingApproval({
                 approvalId,
@@ -364,6 +380,24 @@ export function createApprovalResumeTick(deps: {
                   )
                 : undefined;
               if (!pipeline || !parkedCrew || !crewTenant) return;
+              const waited =
+                "stoppedAt" in said
+                  ? stepAtComputer(said.stoppedAt, Boolean(parkedCrew.flowId))
+                  : undefined;
+              if (waited && !waited.fails) {
+                const { note } = waited;
+                if (note)
+                  await runAsTenant(crewTenant, () =>
+                    pipeline.noteParked({
+                      tenantId: crewTenant,
+                      runId: parkedCrew.runId,
+                      reason: note,
+                    }),
+                  );
+                return;
+              }
+              const answer =
+                "stoppedAt" in said ? { error: NOBODY_CAME } : said;
               const resumed = await runAsTenant(crewTenant, () =>
                 pipeline.resume({
                   tenantId: crewTenant,
@@ -658,10 +692,10 @@ export function createApprovalResumeTick(deps: {
                         sql`${routineRuns.waiting}->>'approvalId' = ${approvalId}`,
                       ),
                     );
-                // Its person at the computer, or a sign-in: the crew step and the firing end here.
+                // Its person at the computer, or a sign-in: the firing ends here, and so does a flow's step.
                 if (!next && waitsAtComputer(waiting)) {
                   await tell("crew", () =>
-                    answerCrew(approvalId, { error: NOBODY_CAME }),
+                    answerCrew(approvalId, { stoppedAt: waiting }),
                   );
                   await tell("firing", () =>
                     settleFiring(snapshot.initiator, NOBODY_CAME),

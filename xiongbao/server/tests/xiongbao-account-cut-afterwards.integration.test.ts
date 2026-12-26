@@ -43,9 +43,9 @@ import {
 import { createHeartbeatRunner } from "../src/heartbeat/runner";
 import { HEARTBEAT_KIND, heartbeatKey } from "../src/heartbeat/schedule";
 import { createHeartbeatStore } from "../src/heartbeat/store";
-import { createResponsibilityEngine } from "../src/responsibilities/engine";
 import { PHONE_TASK_KIND } from "../src/phone-tasks/runner";
 import { PHONE_TASK_RUNS } from "../src/phone-tasks/store";
+import { createResponsibilityEngine } from "../src/responsibilities/engine";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { PROACTIVE_TASK_KIND, TASK_RUNS } from "../src/tasks/state";
 import { isAccessRevoked } from "../src/tenant/access";
@@ -717,5 +717,19 @@ test("退回旧版前要等到 0 的那句查询：过几秒再来的也算，�
   expect(await queued(device, 0, true)).toBe(1);
   // 服务占着还没发出去就突然没了：旧程序等电脑连上会照做。发出去过的，两边都不再做。
   expect(await queued(device, 0, false, "gone")).toBe(1);
+  // 那台电脑不会再来了，照文档收掉；还占着的不动。
+  const close = doc.match(
+    /UPDATE work_items SET finished_at[\s\S]*?(?=;)/,
+  )?.[0];
+  if (!close) throw new Error("文档里没有收掉的那句了");
+  const closed = async () => {
+    await asPlatform(() =>
+      database.execute(sql`${sql.raw(close)} AND tenant_id = ${w.id}`),
+    );
+    return left();
+  };
+  expect(await closed()).toBe(0);
+  await queued(device, 0, true, "here");
+  expect(await closed()).toBe(1);
   expect(await queued(device, 1, false, "gone")).toBe(0);
 }, 60_000);

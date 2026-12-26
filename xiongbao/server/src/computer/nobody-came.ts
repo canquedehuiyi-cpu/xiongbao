@@ -11,6 +11,14 @@
 export const NOBODY_CAME =
   "员工要本人到电脑前处理一下，没等到，这次先记成没做完。本人处理以后，员工可能会自己接着做；要重试，请先看看它做到哪了，免得做两遍。";
 
+/**
+ * On a crew's step that stays parked with no wait on record: a page asked for a person, or the person was
+ * at the wheel already. Their answer finds no turn to carry on (`passwords/resume.ts`), and the page's
+ * button moves on to the next step.
+ */
+export const NOT_COMING_BACK =
+  "员工要本人到电脑前处理一下。处理好以后，员工不会自己回来做这一步：点「我处理完了」会把这一步当成做完，直接做下一步；要让员工做，请重新开一次。";
+
 const AT_THE_COMPUTER = new Set([
   "computer_handoff",
   "computer_secret",
@@ -25,4 +33,21 @@ export function waitsAtComputer(waiting: Record<string, unknown>): boolean {
         waiting.signInRequestId ||
         AT_THE_COMPUTER.has(String(waiting.kind))),
   );
+}
+
+/**
+ * What a crew's step does when its turn stopped for its person at the computer; undefined for any other
+ * stop. A WakerFlow's step fails, and is retried from there. A crew's run has no retry: its page has
+ * 「我处理完了」, so it stays parked, unless the turn ran out of its own time, which has always been a failure.
+ * Parked with nobody to carry it on, it says so (`note`).
+ */
+export function stepAtComputer(
+  waiting: Record<string, unknown>,
+  inFlow: boolean,
+): { fails: true } | { fails: false; note?: string } | undefined {
+  if (!waitsAtComputer(waiting)) return undefined;
+  if (inFlow || waiting.outOfTime) return { fails: true };
+  return waiting.waitId || waiting.signInRequestId
+    ? { fails: false }
+    : { fails: false, note: NOT_COMING_BACK };
 }

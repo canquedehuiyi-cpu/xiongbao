@@ -10,6 +10,7 @@ import type { Database } from "../db/client";
 import { intelligenceChannelMappings, routineRuns } from "../db/schema";
 import { responsibilityRuns } from "../db/schema/responsibilities";
 import type { DeliveryScope } from "../delivery/types";
+import { runCalledOff } from "../pipeline/parked";
 import type { TaskProjector } from "../tasks/projector";
 import {
   currentSignIn,
@@ -102,6 +103,11 @@ export function createWaitResumer(deps: {
       return;
     }
     const snapshot = parseApprovalContinuation(answer.continuation);
+    // Its person called the crew's run off while it waited: nothing of it goes on, and its card stays.
+    if (
+      await runCalledOff(deps.database, answer.ownerUserId, snapshot.initiator)
+    )
+      return;
     const messageId = answer.messageId(snapshot);
     const waitedOn = sql`${routineRuns.waiting}->>${answer.key} = ${answer.id}`;
     const arranged = await arrangedBy(

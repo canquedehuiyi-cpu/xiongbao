@@ -32,6 +32,7 @@ import {
 } from "../xiongbao-account/sign-in";
 import type { ActionStepRunner } from "./action-step";
 import { decide, routeAfter, stepBudget } from "./decision";
+import { noteOnParkedStep } from "./parked";
 import { reapAbandonedPipelineRuns } from "./reap";
 
 /**
@@ -84,6 +85,8 @@ export type StepResult =
       approvalId?: string;
       /** What the coworker asked, when it stopped on a question rather than an approval (WF8). */
       question?: string;
+      /** Why nobody comes back to this step by itself: shown beside it while it waits. */
+      note?: string;
     }
   | { status: "failed"; error: string };
 
@@ -1676,6 +1679,7 @@ export function createPipelineStore(options: {
             // Leaving it would make the run claim to be waiting on a decision that has been made.
             approvalId: undefined,
             question: undefined,
+            error: undefined,
           };
           if (
             !(await writeRun(
@@ -1799,6 +1803,7 @@ export function createPipelineStore(options: {
               state: "awaiting_action",
               ...(approvalId ? { approvalId } : {}),
               ...(question ? { question } : {}),
+              ...(result.note ? { error: result.note } : {}),
             };
             if (
               !(await writeRun(
@@ -1954,7 +1959,12 @@ export function createPipelineStore(options: {
           "条件判断步骤不能跳过；运行到它时会自动判断走哪个分支。",
         );
       }
-      records[at] = { ...closed, state: "skipped", skipReason: "person" };
+      records[at] = {
+        ...closed,
+        state: "skipped",
+        skipReason: "person",
+        error: undefined,
+      };
       let cursor = run.cursor;
       if (at === run.cursor) {
         // On along the skipped step's own route, as if it had finished.
@@ -2010,7 +2020,8 @@ export function createPipelineStore(options: {
       const { reason } = input;
       const records = run.steps.map((record, at): StepRecord => {
         if (stepIsSettled(record.state)) return record;
-        if (reason === undefined) return { ...record, state: "aborted" };
+        if (reason === undefined)
+          return { ...record, state: "aborted", error: undefined };
         return at === run.cursor
           ? {
               ...record,
@@ -2207,6 +2218,8 @@ export function createPipelineStore(options: {
         output,
         approvalId: undefined,
         question: undefined,
+        // Why it was parked (`StepResult`'s `note`): it is not any more.
+        error: undefined,
       };
       // WF7: on along the parked step's own route, as `advance` would have gone.
       const next = routeAfter(records, cursor);
@@ -2313,11 +2326,15 @@ export function createPipelineStore(options: {
       approvalId: string;
       /** WF7: only a run whose step holding the approval is of this kind (an action step). */
       kind?: "action";
-    }): Promise<{ tenantId: string; runId: string } | null> {
+    }): Promise<{ tenantId: string; runId: string; flowId?: string } | null> {
       const kind = input.kind;
       const [row] = await runAsTenant("platform", async () =>
         database
-          .select({ id: groupTaskRuns.id, tenantId: groupTaskRuns.tenantId })
+          .select({
+            id: groupTaskRuns.id,
+            tenantId: groupTaskRuns.tenantId,
+            flowId: groupTaskRuns.flowId,
+          })
           .from(groupTaskRuns)
           .where(
             and(
@@ -2338,7 +2355,22 @@ export function createPipelineStore(options: {
           )
           .limit(1),
       );
-      return row ? { tenantId: row.tenantId, runId: row.id } : null;
+      return row
+        ? {
+            tenantId: row.tenantId,
+            runId: row.id,
+            ...(row.flowId ? { flowId: row.flowId } : {}),
+          }
+        : null;
+    },
+
+    /** Say beside a step that stays parked why nobody comes back to it. In its owner's frame. */
+    async noteParked(input: {
+      tenantId: string;
+      runId: string;
+      reason: string;
+    }): Promise<void> {
+      await noteOnParkedStep(database, input);
     },
 
     /**

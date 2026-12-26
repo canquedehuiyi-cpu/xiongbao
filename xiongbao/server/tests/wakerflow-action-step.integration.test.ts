@@ -456,7 +456,7 @@ test("an action that needs approval parks with the approval's id; approved, the 
   );
   // What the approval queue does for a crew's action step (`index.ts`).
   const holder = await f.pipeline.actionHoldingApproval({ approvalId });
-  expect(holder).toEqual({ tenantId: f.tenantId, runId });
+  expect(holder).toEqual({ tenantId: f.tenantId, runId, flowId: flow.id });
   expect(
     await runAsTenant(f.tenantId, () =>
       f.pipeline.resumeAction({ tenantId: f.tenantId, runId, approvalId }),

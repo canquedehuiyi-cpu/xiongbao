@@ -19,11 +19,13 @@ import {
   routineRuns,
   signInRequests,
 } from "../db/schema";
+import { noteOnParkedStep, runOfInitiator } from "../pipeline/parked";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
 import { carryOnSaid } from "../threads/stopped-runs";
 import {
   cutSinceNoted,
+  FLOW_WAIT_CUT_REASON,
   ownAlsoEnds,
   QUEUED_CUT_REASON,
   refusedAtCut,
@@ -254,6 +256,16 @@ export async function takeBackWaits(
         )
         .returning({ id: automationFirings.id })
     : [];
+  for (const runId of new Set(
+    ended.flatMap(
+      ({ continuation }) => runOfInitiator(initiatorOf(continuation)) ?? [],
+    ),
+  ))
+    await noteOnParkedStep(transaction, {
+      tenantId,
+      runId,
+      reason: FLOW_WAIT_CUT_REASON,
+    });
   const cards = new Set(
     [
       ...firings.map(({ id }) => id),

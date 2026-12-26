@@ -90,13 +90,14 @@ import {
 import {
   endedWaiting,
   onlyStopped,
+  saidNothing,
   stoppingForLostAccess,
   watchForStop,
 } from "./stopped-runs";
 import { watched } from "./thread-viewers";
 import {
-  carriedOnAfterDenial,
   carriedOnCardRef,
+  carriedOnUndone,
   clearPersonChat,
   entryHungRound,
   onlyOnIdleThreadRequested,
@@ -884,11 +885,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     // A queued external employee's card, or else the card of the turn this one carries on.
     const carriedOn = carriedOnCardRef(request.input.runId);
     const adopted = adoptedCard.getStore() ?? carriedOn;
-    // A turn carried on after its person's denial leaves the card that ended as it is (`carryOnRunnerCard`).
+    // A turn carried on without what it stopped for leaves the card that ended as it is (`carryOnRunnerCard`).
     const settledStays =
-      adoptedCard.getStore() === undefined &&
-      !!carriedOn &&
-      carriedOnAfterDenial();
+      adoptedCard.getStore() === undefined && !!carriedOn && carriedOnUndone();
     /*
      * A thread id another tenant holds here is refused before anything else is asked: the parent's
      * `run` would supersede that tenant's live turn, append this run to their history, and the
@@ -1141,7 +1140,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     idleOnly = false,
     /** The turn arrived as a person's own chat request (`asPersonChat`). */
     personChat = false,
-    /** This turn carries another on: a card its denial ended stays failed (`carryOnRunnerCard`). */
+    /** This turn carries another on without what that stopped for: a failed card stays failed (`carryOnRunnerCard`). */
     settledStays = false,
     /** Whether a cut of the person's 熊宝 account since it was accepted ends it. */
     cutSince: () => Promise<boolean | undefined> = async () => false,
@@ -1328,13 +1327,13 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        * What the turn produced rides on the card (spec A9), read from the stream before it is handed
        * on. A failed turn's half-drawn output is not something to review, so it carries none.
        */
+      const earlier = new Set(
+        request.input.messages.map((message) => message.id),
+      );
       const produced = () => {
         // Read inside the stream's `complete`: a throw here would skip the transcript's write below.
         try {
-          return deliverableFromEvents(
-            events,
-            new Set(request.input.messages.map((message) => message.id)),
-          );
+          return deliverableFromEvents(events, earlier);
         } catch (error) {
           console.error("task deliverable unreadable", error);
           return undefined;
@@ -1351,9 +1350,12 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             runRef: cardRef,
             ...end,
             deliverableRef,
-            // A card the person's denial ended stays failed (`carryOnRunnerCard`), and so does a failed one
-            // whose turn, carried on, only stopped for them again: nothing is done yet.
-            ...(settledStays || endedWaiting(events)
+            // A card that failed stays failed when its person did not do what it stopped for
+            // (`carryOnRunnerCard`), and when the turn, carried on, only stopped for them again or had
+            // nothing to say and nothing to show: nothing is done yet.
+            ...(settledStays ||
+            endedWaiting(events) ||
+            (!deliverableRef && saidNothing(events, earlier))
               ? { keepFailed: true }
               : {}),
             // A question this run left open parks the card it worked for.

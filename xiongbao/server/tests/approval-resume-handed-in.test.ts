@@ -21,7 +21,7 @@ import {
 } from "../src/approvals/types";
 import { automationFiringInitiator } from "../src/automations/initiator";
 import type { ChannelStore } from "../src/channels/routes";
-import { NOBODY_CAME } from "../src/computer/nobody-came";
+import { NOBODY_CAME, NOT_COMING_BACK } from "../src/computer/nobody-came";
 import type { Database } from "../src/db/client";
 import { intelligenceChannelMappings, routineRuns } from "../src/db/schema";
 import type { ResponsibilityStore } from "../src/responsibilities/types";
@@ -242,6 +242,8 @@ function resumeLoop(
     crewWorks?: Promise<void>;
     /** The approval is an action step's, which the pipeline carries out itself. */
     action?: boolean;
+    /** The run waiting on it is a WakerFlow's, which can be retried from the step that failed. */
+    flow?: boolean;
   } = {},
 ) {
   const { row, store } = approvalRow();
@@ -290,7 +292,14 @@ function resumeLoop(
         crew.push(input);
         return true;
       },
-      runHoldingApproval: async () => ({ runId: "crew-run", tenantId: OWNER }),
+      runHoldingApproval: async () => ({
+        runId: "crew-run",
+        tenantId: OWNER,
+        ...(options.flow ? { flowId: "flow-1" } : {}),
+      }),
+      noteParked: async (input) => {
+        crew.push(input);
+      },
       resume: async (input) => {
         crew.push(input);
         return { status: "running" };
@@ -415,22 +424,50 @@ test.each([
   { what: "等本人到电脑前", kind: "computer_handoff", waitId: "wait-1" },
   { what: "等本人登录网站", kind: "handoff", signInRequestId: "sign-in-1" },
 ])(
-  "批准以后接着做，又停下来$what ：例行任务那一次改成等这个；协作流程的这一步和自动任务的那一次没人会来告诉，记没做完",
+  "批准以后接着做，又停下来$what ：例行任务那一次改成等这个；自动任务的那一次和 WakerFlow 的这一步没人会来告诉，记没做完；群组流程的这一步停着，等他点「我处理完了」",
   async ({ what: _what, ...waiting }) => {
-    const loop = resumeLoop(async (turn) => {
-      turn.onStarted?.();
-      throw new HeadlessToolSuspension("请你登录一下", waiting);
-    });
-    await loop.tick();
-    // 他的回答才找得到它。
-    expect(loop.routineUpdates()).toEqual([{ waiting, error: "请你登录一下" }]);
-    expect(loop.crew).toEqual([
+    const stops = async (at: Record<string, unknown>, flow: boolean) => {
+      const loop = resumeLoop(
+        async (turn) => {
+          turn.onStarted?.();
+          throw new HeadlessToolSuspension("请你登录一下", {
+            ...waiting,
+            ...at,
+          });
+        },
+        { flow },
+      );
+      await loop.tick();
+      expect(loop.firings).toEqual([[FIRING_ID, NOBODY_CAME]]);
+      expect(loop.calls).toEqual({ finish: 1, release: 0 });
+      return loop;
+    };
+    const failed = [
       { tenantId: OWNER, runId: "crew-run", error: NOBODY_CAME, drive: false },
-    ]);
-    expect(loop.firings).toEqual([[FIRING_ID, NOBODY_CAME]]);
-    expect(loop.calls).toEqual({ finish: 1, release: 0 });
+    ];
+    const crew = await stops({}, false);
+    // 他的回答才找得到它。
+    expect(crew.routineUpdates()).toEqual([{ waiting, error: "请你登录一下" }]);
+    // 不用整条重开，把前面的步骤又做一遍。
+    expect(crew.crew).toEqual([]);
+    // 这一轮自己先到了时限的，一直都是记没做完。
+    expect((await stops({ outOfTime: true }, false)).crew).toEqual(failed);
+    expect((await stops({}, true)).crew).toEqual(failed);
   },
 );
+
+test("批准以后接着做，停在网页的验证上：没有记下以后要接着做，群组流程的这一步停着，写明员工不会自己回来做", async () => {
+  const loop = resumeLoop(async (turn) => {
+    turn.onStarted?.();
+    throw new HeadlessToolSuspension("这一页要验证", {
+      kind: "computer_handoff",
+    });
+  });
+  await loop.tick();
+  expect(loop.crew).toEqual([
+    { tenantId: OWNER, runId: "crew-run", reason: NOT_COMING_BACK },
+  ]);
+});
 
 test("团队的后续步骤在这次决定收尾之后才接着做，做多久都不占着它的队列项", async () => {
   const { runner } = continuation({
