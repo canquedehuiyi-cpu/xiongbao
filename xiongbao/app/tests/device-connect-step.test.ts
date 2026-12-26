@@ -20,10 +20,14 @@ type State = {
 };
 
 /** The page's own clock, turned by the test: nothing here waits, and nothing goes on after the test. */
-let ticks: (() => unknown)[] = [];
-const runtimeInterval = globalThis.setInterval;
+const ticks = new Map<number, () => unknown>();
+let intervals = 0;
+const { setInterval: runtimeInterval, clearInterval: runtimeClear } =
+  globalThis;
 afterEach(() => {
-  ticks = [];
+  ticks.clear();
+  globalThis.setInterval = runtimeInterval;
+  globalThis.clearInterval = runtimeClear;
   document.body.innerHTML = "";
 });
 
@@ -80,23 +84,23 @@ async function openWindow(from: { paired: boolean; standing: string }) {
     return null;
   };
   Object.assign(window, { __TAURI__: { core: { invoke } } });
+  // For as long as the test runs: a card of the page starts its own clock only once it is shown.
   globalThis.setInterval = ((run: () => unknown) => {
-    ticks.push(run);
-    return 0;
+    ticks.set(++intervals, run);
+    return intervals;
   }) as unknown as typeof setInterval;
-  try {
-    opened++;
-    await import(`${ui}/main.js?window=${opened}`);
-  } finally {
-    globalThis.setInterval = runtimeInterval;
-  }
+  globalThis.clearInterval = ((id: number) => {
+    ticks.delete(id);
+  }) as unknown as typeof clearInterval;
+  opened++;
+  await import(`${ui}/main.js?window=${opened}`);
   const settle = async () => {
     for (let turn = 0; turn < 20; turn++) await Promise.resolve();
     await Bun.sleep(0);
   };
   /** A second goes by. */
   const tick = async () => {
-    for (const run of ticks) await run();
+    for (const run of [...ticks.values()]) await run();
     await settle();
   };
   const at = (id: string) => {

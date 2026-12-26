@@ -9,8 +9,9 @@
  *
  * 熊宝 AIGC 和模型都是这里起的假服务，不连外网。每条检查写的都是定好的规矩，没做到的就是 FAIL，不为已知问题放宽。
  */
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { connect } from "node:net";
 import {
   API,
   type Browser,
@@ -38,6 +39,7 @@ import {
   settings,
   signUp,
   standInUrl,
+  typed,
   until,
   who,
 } from "./combo-lib";
@@ -486,8 +488,10 @@ type Live = {
   sockets: Record<"消息" | "屏幕" | "终端", WebSocket>;
   /** 每条收到过几次。 */
   heard: Record<string, number>;
-  /** 什么时候断的。 */
-  closedAt: Record<string, number>;
+  /** 什么时候起用不了：已经在关，关闭事件可能还没到。 */
+  downAt: Record<string, number>;
+  /** 关闭事件什么时候到、带的什么码。 */
+  closed: Record<string, { at: number; code: number }>;
 };
 const LIVE = {
   消息: () => "/api/channels/events",
@@ -496,7 +500,7 @@ const LIVE = {
 };
 /** 一个开着的页面：消息、员工的屏幕、员工的终端，都凭这个浏览器现在的登录。 */
 async function watch(open: Browser, botId: string): Promise<Live> {
-  const live = { sockets: {}, heard: {}, closedAt: {} } as Live;
+  const live = { sockets: {}, heard: {}, downAt: {}, closed: {} } as Live;
   for (const [name, path] of Object.entries(LIVE)) {
     const socket = new WebSocket(
       `${SITE.replace("http", "ws")}${path(encodeURIComponent(botId))}`,
@@ -507,9 +511,16 @@ async function watch(open: Browser, botId: string): Promise<Live> {
     socket.onmessage = () => {
       live.heard[name] = (live.heard[name] ?? 0) + 1;
     };
-    socket.onclose = () => {
-      live.closedAt[name] = Date.now();
+    socket.onclose = ({ code }) => {
+      live.closed[name] = { at: Date.now(), code };
+      live.downAt[name] ??= Date.now();
     };
+    // 开始关和关闭事件是两回事，中间隔多久不由这边定，所以两个都记。
+    const looking = setInterval(() => {
+      if (socket.readyState <= WebSocket.OPEN) return;
+      live.downAt[name] ??= Date.now();
+      clearInterval(looking);
+    }, 50);
   }
   await until(
     "连上或者被拒绝",
@@ -530,6 +541,103 @@ const isOpen = ({ sockets }: Live) =>
       readyState === WebSocket.OPEN,
     ]),
   );
+
+/**
+ * 不理会关闭的旧页面：自己收发 WebSocket 的帧，收到关闭也不走，照样收、照样发。浏览器自己会停手，所以只看浏览器那边
+ * 分不出是服务器真断开了，还是只是浏览器不再收发。
+ */
+type Stubborn = {
+  /** 收到几条内容；`late` 是收到关闭以后又来的。 */
+  heard: number;
+  late: number;
+  closed?: { at: number; code: number };
+  /** 服务器那头什么时候把连接断掉。 */
+  endedAt?: number;
+  say: (text: string) => void;
+  drop: () => void;
+};
+async function holdOn(open: Browser, path: string): Promise<Stubborn> {
+  const { hostname, port, host: name } = new URL(SITE);
+  const socket = connect(Number(port), hostname);
+  const frame = (kind: number, body: Buffer) => {
+    const mask = randomBytes(4);
+    const size =
+      body.length < 126
+        ? [0x80 | body.length]
+        : [0x80 | 126, body.length >> 8, body.length & 0xff];
+    const masked = body.map((byte, at) => byte ^ (mask[at % 4] as number));
+    if (!socket.destroyed)
+      socket.write(
+        Buffer.concat([Buffer.from([0x80 | kind, ...size]), mask, masked]),
+      );
+  };
+  const held: Stubborn = {
+    heard: 0,
+    late: 0,
+    say: (text) => frame(1, Buffer.from(text)),
+    drop: () => socket.destroy(),
+  };
+  let rest = Buffer.alloc(0);
+  let answered = "";
+  const ended = () => {
+    held.endedAt ??= Date.now();
+  };
+  socket.on("end", ended).on("close", ended).on("error", ended);
+  socket.on("data", (more) => {
+    rest = Buffer.concat([rest, more as Buffer]);
+    if (!answered) {
+      const at = rest.indexOf("\r\n\r\n");
+      if (at < 0) return;
+      answered = rest.subarray(0, at).toString().split("\r\n")[0] as string;
+      rest = rest.subarray(at + 4);
+    }
+    for (;;) {
+      const [first = 0, second = 0] = rest;
+      const long = (second & 127) === 126 ? 2 : (second & 127) === 127 ? 8 : 0;
+      if (rest.length < 2 + long) return;
+      const size =
+        long === 2
+          ? rest.readUInt16BE(2)
+          : long === 8
+            ? Number(rest.readBigUInt64BE(2))
+            : second & 127;
+      if (rest.length < 2 + long + size) return;
+      const body = rest.subarray(2 + long, 2 + long + size);
+      rest = rest.subarray(2 + long + size);
+      const kind = first & 15;
+      if (kind === 8)
+        held.closed ??= {
+          at: Date.now(),
+          code: size >= 2 ? body.readUInt16BE(0) : 1005,
+        };
+      else if (kind === 9) frame(10, Buffer.from(body));
+      else if (kind <= 2) {
+        held.heard += 1;
+        if (held.closed) held.late += 1;
+      }
+    }
+  });
+  socket.write(
+    [
+      `GET ${path} HTTP/1.1`,
+      `Host: ${name}`,
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`,
+      "Sec-WebSocket-Version: 13",
+      `Cookie: ${open.cookie()}`,
+      `Origin: ${SITE}`,
+      "\r\n",
+    ].join("\r\n"),
+  );
+  await until(
+    "旧页面连上",
+    30,
+    async () => answered,
+    (line) => line.includes(" 101 "),
+  );
+  return held;
+}
 
 /** 整账号停用时，停用前打开的消息、屏幕和终端一分钟内断开；恢复以后凭旧登录连不回来。 */
 async function openPages() {
@@ -570,6 +678,32 @@ async function openPages() {
     gone.map(({ person }) => watch(person.open, `avatar-${person.id}`)),
   );
   const kept = await watch(stays.open, `avatar-${stays.id}`);
+  // 每人再开三条不理会关闭的，看断开以后服务器还理不理。
+  const held = await Promise.all(
+    gone.map(async ({ person }) =>
+      Object.fromEntries(
+        await Promise.all(
+          Object.entries(LIVE).map(async ([name, path]) => [
+            name,
+            await holdOn(
+              person.open,
+              path(encodeURIComponent(`avatar-${person.id}`)),
+            ),
+          ]),
+        ),
+      ),
+    ),
+  );
+  const sayOnOld = (when: string) => {
+    for (const [at, { how }] of gone.entries()) {
+      for (const [name, one] of Object.entries(held[at] ?? {}))
+        (one as Stubborn).say(`${when} ${how} ${name}`);
+      for (const [name, one] of Object.entries((pages[at] as Live).sockets))
+        if (one.readyState === WebSocket.OPEN)
+          one.send(`${when} ${how} ${name}`);
+    }
+  };
+  sayOnOld("停用前");
   same(
     "停用前都连着",
     [...pages, kept].map(isOpen),
@@ -581,6 +715,20 @@ async function openPages() {
       ({ heard }) => (heard.屏幕 ?? 0) > 0 && (heard.终端 ?? 0) > 0,
     ),
     true,
+  );
+
+  await until(
+    "停用前发的都到了员工电脑",
+    10,
+    async () => typed.filter((said) => said.startsWith("停用前 ")).length,
+    (arrived) => arrived >= gone.length * 4,
+  ).catch(() => {});
+  same(
+    "停用前，屏幕和终端上发的都到得了员工电脑",
+    [...new Set(typed.filter((said) => said.startsWith("停用前 ")))].sort(),
+    gone
+      .flatMap(({ how }) => [`停用前 ${how} 屏幕`, `停用前 ${how} 终端`])
+      .sort(),
   );
 
   const from = Date.now();
@@ -609,20 +757,61 @@ async function openPages() {
     ),
     Object.fromEntries(gone.map(({ how }) => [how, SHUT])),
   );
+  // 已经在关的，等它的关闭事件；多久算断开仍看上面记的时刻，不因为等就放宽。
+  await until(
+    "关闭事件都到了",
+    10,
+    async () => pages.map(({ closed }) => Object.keys(closed).length),
+    (counts) => counts.every((count) => count === 3),
+  ).catch(() => {});
+  const after = (at?: number) =>
+    at === undefined ? "没有" : `${Math.round((at - from) / 100) / 10} 秒`;
   for (const [at, { how }] of gone.entries()) {
-    const seconds = Object.entries((pages[at] as Live).closedAt).map(
-      ([name, when]) => [name, Math.round((when - from) / 100) / 10] as const,
-    );
-    say(
-      `记录 - ${how}，停用到断开：${seconds.map(([name, took]) => `${name} ${took} 秒`).join("，")}`,
-    );
+    const { downAt, closed, sockets } = pages[at] as Live;
+    for (const name of Object.keys(LIVE)) {
+      const one = held[at]?.[name] as Stubborn;
+      say(
+        `记录 - ${how}，${name}：不能用 ${after(downAt[name])}，关闭事件 ${after(closed[name]?.at)}（码 ${closed[name]?.code ?? "没有"}，状态 ${sockets[name as "消息"].readyState}）；不理会关闭的那条：收到关闭 ${after(one.closed?.at)}（码 ${one.closed?.code ?? "没有"}），服务器断开 ${after(one.endedAt)}，之后又收到 ${one.late} 条`,
+      );
+    }
     // 每 60 秒查一遍，一条条查，留 5 秒。
+    const times = Object.values(downAt).map((when) => (when - from) / 1000);
     same(
       `${how}：一分钟内断开`,
-      seconds.length === 3 && seconds.every(([, took]) => took <= 65),
+      times.length === 3 && times.every((took) => took <= 65),
       true,
     );
+    same(
+      `${how}：三条都收到关闭事件，说的是登录没了`,
+      Object.keys(LIVE).map((name) => closed[name]?.code),
+      [4401, 4401, 4401],
+    );
   }
+  // 不理会关闭的：再发、再等，服务器一条也不收，一条也不给。
+  const left = from + 65_000 - Date.now();
+  if (left > 0) await Bun.sleep(left);
+  const count = () =>
+    held.map((each) =>
+      Object.values(each).map((one) => (one as Stubborn).heard),
+    );
+  const before = count();
+  sayOnOld("断开后");
+  await Bun.sleep(5000);
+  same("断开以后，旧页面不肯走也再收不到", count(), before);
+  same(
+    "断开以后，旧页面再发的，员工电脑一条也没收到",
+    typed.filter((said) => said.startsWith("断开后 ")),
+    [],
+  );
+  same(
+    "断开以后，服务器那头也断了",
+    held.map((each) =>
+      Object.values(each).every(
+        (one) => (one as Stubborn).endedAt !== undefined,
+      ),
+    ),
+    gone.map(() => true),
+  );
   const heard = { ...kept.heard };
   const channelId = must(
     await stays.open("/api/channels", { agentIds: [`avatar-${stays.id}`] }),
@@ -679,6 +868,33 @@ async function openPages() {
     back.map(isOpen),
     back.map(() => OPEN),
   );
+  // 本人回来以后新出的消息，新页面收得到，停用前的旧页面收不到。
+  const old = {
+    pages: pages.map((page) => ({ ...page.heard })),
+    held: count(),
+  };
+  const news = back.map((page) => page.heard.消息 ?? 0);
+  for (const { person } of gone) {
+    const talk = must(
+      await person.open("/api/channels", { agentIds: [`avatar-${person.id}`] }),
+      "开对话",
+      201,
+    ).channel.id;
+    await person.open(`/api/channels/${talk}/busy`, { busy: true });
+  }
+  await Bun.sleep(3000);
+  same(
+    "本人回来以后，新页面收得到新消息",
+    back.map((page, at) => (page.heard.消息 ?? 0) > (news[at] ?? 0)),
+    back.map(() => true),
+  );
+  same(
+    "本人回来以后，停用前的旧页面还是什么都收不到",
+    { pages: pages.map((page) => ({ ...page.heard })), held: count() },
+    old,
+  );
+  for (const each of held)
+    for (const one of Object.values(each)) (one as Stubborn).drop();
   for (const { sockets } of [...back, kept])
     for (const socket of Object.values(sockets)) socket.close();
 }

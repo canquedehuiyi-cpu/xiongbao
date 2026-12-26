@@ -592,7 +592,9 @@ export function createAuth(
     /*
      * SCIM 2.0 at /api/auth/scim/v2, only when SCIM_BEARER_TOKEN is set. See scim.ts.
      */
-    ...(scimPlugins ? [scim(scimPlugins.options), scimPlugins.catchUp] : []),
+    ...(scimPlugins
+      ? [scim(scimPlugins.options), scimPlugins.catchUp, scimPlugins.recorder]
+      : []),
     ...(refusals ? [refusals.plugin, denyListTable] : []),
     ...(config.xiongbaoAccount ? [accountSignInPlugin()] : []),
     electron({ clientID: "xiongbao-desktop", codeExpiresIn: 120 }),

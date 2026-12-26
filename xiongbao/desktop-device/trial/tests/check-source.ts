@@ -189,12 +189,31 @@ describe("the trial", () => {
       expect(connectScope(where).join()).not.toMatch(/窗口|命令|网页/);
   });
 
-  test("names no apps when another account gets this computer: it adds none", async () => {
-    const { describeStanding } = await import(join(out, "ui", "start.js"));
-    for (const standing of ["other", "unsure"]) {
-      const { warning } = describeStanding(standing, { state: "online" });
+  test("speaks of no apps and no browser where it says what stays with an account", async () => {
+    const { describeStanding, describeWhose } = await import(
+      join(out, "ui", "start.js")
+    );
+    const { COMES_BACK, forgetWarning } = await import(
+      join(out, "ui", "pairing.js")
+    );
+    const { describeHeldFolders } = await import(join(out, "ui", "folders.js"));
+    const account = { id: "u1", name: "小王", email: "" };
+    const said = ["other", "unsure"].flatMap((standing) => [
+      describeStanding(standing, "online", { comesBack: true }).warning,
+      describeWhose({ prompt: { account, standing } }).warning,
+    ]);
+    for (const warning of [said[0], said[2]]) {
       expect(warning).toContain("别的账号在这里添加过的文件夹不会给这个账号用");
-      expect(warning).not.toContain("应用");
+      expect(warning).toEndWith(COMES_BACK);
+    }
+    expect(COMES_BACK).toContain("它的文件夹和工作文件都会恢复");
+    said.push(
+      forgetWarning(true, true),
+      describeHeldFolders({ folders: 1, apps: 0, files: true }),
+    );
+    for (const line of said) {
+      expect(line).toContain("文件");
+      expect(line).not.toMatch(/应用|浏览器/);
     }
   });
 

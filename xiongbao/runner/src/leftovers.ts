@@ -188,20 +188,32 @@ export function createLeftovers(
     },
     clear(folders) {
       if (platform !== "darwin" && platform !== "linux") return null;
-      const began = Date.now();
       const askedMs = deps.askedMs ?? ASKED_MS;
-      const asked = new Set<number>();
+      const clearMs = deps.clearMs ?? CLEAR_MS;
+      const asked = new Map<number, number>();
+      /** From the end of the first look: on a busy computer that alone may take long. */
+      let began: number | undefined;
+      let hasKilled = false;
+      let looksTooLate = 0;
       for (;;) {
         let still: StillHere | null;
         let because = "";
+        let killedBefore = false;
         try {
           const { theirs, others, say } = find(folders);
+          const now = Date.now();
+          began ??= now;
+          killedBefore = hasKilled;
           for (const { pid } of theirs) {
-            const late = Date.now() - began >= askedMs;
-            if (asked.has(pid) && !late) continue;
-            asked.add(pid);
+            const since = asked.get(pid);
+            const isLate =
+              now - began >= clearMs ||
+              (since !== undefined && now - since >= askedMs);
+            if (since !== undefined && !isLate) continue;
+            if (since === undefined) asked.set(pid, now);
+            if (isLate) hasKilled = true;
             try {
-              kill(pid, late ? "SIGKILL" : "SIGTERM");
+              kill(pid, isLate ? "SIGKILL" : "SIGTERM");
             } catch {
               // Over already, or not ours to end: the next look tells.
             }
@@ -216,7 +228,14 @@ export function createLeftovers(
           still = { why: "cannot tell", programs: [] };
           because = error instanceof Error ? error.message : String(error);
         }
-        if (!still || Date.now() - began >= (deps.clearMs ?? CLEAR_MS)) {
+        if (!still) return null;
+        began ??= Date.now();
+        const isOver = Date.now() - began >= clearMs;
+        if (isOver) looksTooLate += 1;
+        // However late a look came: what it killed is looked at again, and what it only saw once more.
+        const isKnown =
+          still.why === "will not end" ? killedBefore : looksTooLate > 1;
+        if (isOver && isKnown) {
           if (because)
             console.error(
               `runner: could not look for programs left running (${because})`,
