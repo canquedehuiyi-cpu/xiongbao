@@ -4,7 +4,7 @@
  *   bun test ./desktop-device/trial/tests/check-included.ts
  */
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { note } from "../build";
@@ -13,27 +13,30 @@ import { included } from "../included";
 let repo = "";
 const at: Record<string, string> = {};
 
-function git(...args: string[]): string {
-  const identity = ["-c", "user.name=t", "-c", "user.email=t@example.test"];
-  const child = Bun.spawnSync(["git", ...identity, ...args], { cwd: repo });
-  if (child.exitCode !== 0)
-    throw new Error(`git ${args.join(" ")}: ${child.stderr}`);
-  return child.stdout.toString().trim();
-}
-/** One commit, known by its message, which is also the file it writes. */
-function commit(name: string) {
-  writeFileSync(join(repo, name), name);
-  git("add", name);
-  git("commit", "-q", "-m", name);
-  at[name] = git("rev-parse", "HEAD");
-}
-const branch = (name: string, from: string) =>
-  git("checkout", "-q", "-b", name, from);
-/** As a checkout of the whole history has it. */
-const publish = (...names: string[]) => {
-  for (const name of names)
-    git("update-ref", `refs/remotes/origin/${name}`, name);
-};
+/**
+ * Commit by commit, each on the branch it is made on: its name, what it comes after, what it merges.
+ * Handed to git in one go, because starting git once for each takes Windows too long.
+ */
+const HISTORY: [
+  branch: string,
+  name: string,
+  after?: string,
+  merged?: string,
+][] = [
+  ["main", "main-1"],
+  ["setup", "setup-1", "main-1"],
+  // On top of another one, and later brought up to it.
+  ["trial", "trial-1", "setup-1"],
+  ["on-setup", "on-setup-1", "setup-1"],
+  ["combination", "setup-in", "main-1", "setup-1"],
+  ["combination", "combination", "setup-in", "trial-1"],
+  // What came after the combination was made.
+  ["setup", "setup-2", "setup-1"],
+  ["trial", "setup-again", "trial-1", "setup-2"],
+  ["trial", "trial-2", "setup-again"],
+  ["unrelated", "unrelated-1", "main-1"],
+  ["main", "main-2", "main-1"],
+];
 
 const pull = (number: number, ref: string, base = "main", from = "a/b") => ({
   ...{ number, title: `第 ${number} 个` },
@@ -43,30 +46,32 @@ const pull = (number: number, ref: string, base = "main", from = "a/b") => ({
 
 beforeAll(() => {
   repo = mkdtempSync(join(tmpdir(), "trial-included-"));
-  git("init", "-q", "-b", "main");
-  commit("main-1");
-  branch("setup", "main");
-  commit("setup-1");
-  // On top of another one, and later brought up to it.
-  branch("trial", "setup");
-  commit("trial-1");
-  branch("on-setup", "setup");
-  commit("on-setup-1");
-  branch("combination", "main");
-  git("merge", "-q", "--no-ff", "-m", "setup in", "setup");
-  git("merge", "-q", "--no-ff", "-m", "trial in", "trial");
-  at.combination = git("rev-parse", "HEAD");
-  // What came after the combination was made.
-  git("checkout", "-q", "setup");
-  commit("setup-2");
-  git("checkout", "-q", "trial");
-  git("merge", "-q", "--no-ff", "-m", "setup again", "setup");
-  commit("trial-2");
-  branch("unrelated", "main");
-  commit("unrelated-1");
-  git("checkout", "-q", "main");
-  commit("main-2");
-  publish("main", "setup", "trial", "on-setup", "unrelated", "combination");
+  const mark = (name: string) =>
+    `:${1 + HISTORY.findIndex(([, one]) => one === name)}`;
+  const stream = HISTORY.map(([branch, name, after, merged], index) =>
+    [
+      `commit refs/remotes/origin/${branch}`,
+      `mark ${mark(name)}`,
+      `committer t <t@example.test> ${1_700_000_000 + index} +0000`,
+      `data ${name.length}\n${name}`,
+      ...(after ? [`from ${mark(after)}`] : []),
+      ...(merged ? [`merge ${mark(merged)}`] : []),
+    ].join("\n"),
+  ).join("\n");
+  const run = (args: string[], stdin?: Uint8Array) => {
+    const child = Bun.spawnSync(["git", ...args], { cwd: repo, stdin });
+    if (child.exitCode !== 0) throw new Error(`${args[0]}: ${child.stderr}`);
+  };
+  run(["init", "-q"]);
+  run(
+    ["fast-import", "--quiet", "--export-marks=marks"],
+    new TextEncoder().encode(`${stream}\n`),
+  );
+  for (const line of readFileSync(join(repo, "marks"), "utf8").split("\n")) {
+    const [index, commit] = line.slice(1).split(" ");
+    const name = HISTORY[Number(index) - 1]?.[1];
+    if (name && commit) at[name] = commit;
+  }
 });
 afterAll(() => rmSync(repo, { recursive: true, force: true }));
 
@@ -97,7 +102,9 @@ test("a branch holds itself and what it is on top of", () => {
 });
 
 test("a branch that is not there stops it, and is not left out", () => {
-  expect(() => included(repo, "HEAD", [pull(7, "gone")])).toThrow("gone");
+  expect(() => included(repo, at.combination ?? "", [pull(7, "gone")])).toThrow(
+    "gone",
+  );
 });
 
 test("the note in the package names every one of them whole", () => {
