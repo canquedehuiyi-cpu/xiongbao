@@ -121,6 +121,17 @@ test.each([
     false,
   ],
   [
+    "接了活，交付被挡回",
+    [
+      ...called("accept_task"),
+      ...called(
+        "deliver_task",
+        JSON.stringify({ bounced: true, reason: "缺文件", note: "没交上" }),
+      ),
+    ],
+    false,
+  ],
+  [
     "应用调到一半断了，做没做说不准",
     called(app("send"), "That tool could not be called: Request timed out"),
     true,

@@ -15,7 +15,11 @@ import {
 } from "../audit";
 import { currentEdition } from "../edition";
 import { REFUSAL_MARKER } from "../plugins/tools";
-import { type HostAccessBroker, HostAccessRefusedError } from "./broker";
+import {
+  type HostAccessBroker,
+  HostAccessRefusedError,
+  HostOperationCutOffError,
+} from "./broker";
 
 /** How an operation that failed on its way answers: it may have run, or not. */
 export const HOST_OPERATION_FAILED =
@@ -160,14 +164,19 @@ async function answer(
           error instanceof HostAccessRefusedError
             ? reason.toLowerCase().includes("stop")
               ? "stopped"
-              : "refused"
+              : error instanceof HostOperationCutOffError
+                ? "failed"
+                : "refused"
             : error instanceof ApprovalRefusedError
               ? "refused"
               : "failed",
         ...(attempt ? { attempt } : {}),
         reason,
       });
-    if (error instanceof HostAccessRefusedError) {
+    if (
+      error instanceof HostAccessRefusedError &&
+      !(error instanceof HostOperationCutOffError)
+    ) {
       return `${REFUSAL_MARKER} ${error.message}`;
     }
     return `${HOST_OPERATION_FAILED} ${reason}`;
