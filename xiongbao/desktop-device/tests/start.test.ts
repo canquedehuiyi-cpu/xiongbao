@@ -10,6 +10,7 @@ import {
   connectScope,
   describeConnect,
   describeStanding,
+  describeWhose,
   hostOf,
   LASTS,
   lasts,
@@ -148,6 +149,64 @@ test("connecting that moves this computer to another account says so, also when 
     "只有在这台电脑上给这个账号添加过的才能用",
   );
   expect(says("away").warning).toContain("还是连到这个账号");
+});
+
+test("moving to another account says what comes back with the one before, where the shell knows that it does", () => {
+  const warning = (standing: string, comesBack?: boolean) =>
+    describeConnect({ prompt: { ...prompt, standing } }, "online", {
+      comesBack,
+    }).warning;
+  for (const moves of ["other", "unsure"]) {
+    expect(warning(moves, true), moves).toContain(
+      "以后在同一个服务器地址连回原来的账号，它的文件夹、本机应用、工作文件和浏览器登录都会恢复，不用重新添加。",
+    );
+    // A server that does not name accounts starts every connection empty.
+    expect(warning(moves, false), moves).not.toContain("都会恢复");
+    expect(warning(moves), moves).not.toContain("都会恢复");
+  }
+  for (const same of ["new", "connected", "away", "removed"])
+    expect(warning(same, true), same).not.toContain("都会恢复");
+});
+
+test("the page with the folders says whose this computer is, and warns where that is not who is signed in", () => {
+  const whose = (standing: string) =>
+    describeWhose({ prompt: { ...prompt, standing } });
+  for (const same of ["connected", "away", "removed"])
+    expect(whose(same), same).toEqual({
+      account: "小王（w@example.com）",
+      warning: "",
+    });
+  for (const not of ["other", "unsure", "something-new"]) {
+    expect(whose(not).account, not).toContain("小王（w@example.com）");
+    expect(whose(not).account, not).not.toBe("小王（w@example.com）");
+    // Before anything is added there: whose coworkers get it.
+    expect(whose(not).warning, not).toContain(
+      "在这里添加的文件夹和本机应用，会给",
+    );
+  }
+  expect(whose("other").warning).toContain("另一个账号");
+  expect(whose("unsure").warning).toContain("不能确定");
+  // Nobody to compare it with: nothing is made up.
+  expect(describeWhose({})).toEqual({ account: "正在查看…", warning: "" });
+  expect(describeWhose({ refusal: { signIn: true } })).toEqual({
+    account: "工作台还没有登录，登录后才能看到",
+    warning: "",
+  });
+  expect(describeWhose({ refusal: { signIn: false } }).account).toBe(
+    "暂时查不到",
+  );
+});
+
+test("after a try that did not work the button says that it is another try", () => {
+  const again = { again: true };
+  for (const standing of ["new", "away", "removed", "other", "unsure"])
+    expect(
+      describeConnect({ prompt: { ...prompt, standing } }, "failed", again)
+        .action,
+      standing,
+    ).toBe("再连接一次");
+  expect(describeConnect({}, "failed", again).action).toBe("再连接一次");
+  expect(says("new").action).toBe("连接这台电脑");
 });
 
 test("an answer that can change by itself is asked for again, a settled one is not", () => {

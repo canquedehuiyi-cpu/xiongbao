@@ -393,6 +393,7 @@ test("a code that is refused beside a running runner: it says that one was stopp
   const said = await new Response(second.stderr).text();
   expect(said).toContain("原来在运行的设备端已经停下");
   expect(said).toContain("该配对码无效");
+  expect(said).toContain("runner: not paired, the one before: untouched");
   await pc.start("jia");
   expect(pc.told("jia")).toEqual({ folders: ["合同"], apps: ["甲的邮箱"] });
 }, 60_000);
@@ -461,9 +462,9 @@ test("a runner that was stopped for a pairing is spoken of whatever then went wr
     ...["--pair", second.server.code("jia")],
   ]);
   expect(await lost.exited).not.toBe(0);
-  expect(await new Response(lost.stderr).text()).toContain(
-    "还是连不上，就用一个新的配对码连接",
-  );
+  const over = await new Response(lost.stderr).text();
+  expect(over).toContain("还是连不上，就再连接一次");
+  expect(over).toContain("runner: not paired, the one before: ended");
 }, 60_000);
 
 test("a runner that starts while the computer is being connected to another server says which one it is connected to", async () => {
@@ -621,13 +622,48 @@ test("files opened between asking and moving: it says the code is spent, and not
   open = () => {
     closed = inTheWay(pc);
   };
-  await expect(pc.pair("yi")).rejects.toThrow("新的配对码");
+  const failed = await pc.pair("yi").catch(String);
+  // The code was somebody else's, so the token from before is still good.
+  expect(failed).toContain("runner: not paired, the one before: kept");
+  expect(failed).toContain("再连接一次。");
+  // Read by a person who may have pressed a button and never saw a code.
+  expect(failed).not.toContain("配对码");
   open = undefined;
   await pc.start("jia");
   expect(pc.told("jia").folders).toEqual(["合同"]);
   closed();
   await pc.pair("yi");
   expect(pc.told("yi")).toEqual(NOTHING);
+}, 60_000);
+
+test("a pairing that got no answer says so, and that nobody can tell what became of the one before", async () => {
+  let instead: Response | undefined;
+  const pc = await jias({ accepted: () => instead });
+  // It took the code, and what stands before it lost the answer.
+  instead = new Response("Bad gateway", { status: 502 });
+  const failed = await pc.pair("yi").catch(String);
+  expect(failed).toContain("runner: not paired, the one before: unsure");
+  expect(failed).toContain("服务器没有答复");
+
+  // One that is not there took nothing.
+  const { url } = pc.server;
+  pc.server.stop();
+  const gone = pc.spawn([
+    ...["--server", url, "--name", "pc", "--interval", "5"],
+    ...["--pair", "ANY12345"],
+  ]);
+  expect(await gone.exited).not.toBe(0);
+  const said = await new Response(gone.stderr).text();
+  expect(said).toContain("runner: not paired, the one before: untouched");
+  expect(said).toContain("连不上服务器");
+}, 60_000);
+
+test("a server that does not say whose the code was leaves open what became of the one before", async () => {
+  let accepted: (() => unknown) | undefined;
+  const pc = await jias({ names: false, accepted: () => accepted?.() });
+  accepted = () => inTheWay(pc);
+  const failed = await pc.pair("yi").catch(String);
+  expect(failed).toContain("runner: not paired, the one before: unsure");
 }, 60_000);
 
 test("a code that is refused changes nothing", async () => {

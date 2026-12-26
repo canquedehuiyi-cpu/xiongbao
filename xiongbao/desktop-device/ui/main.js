@@ -24,17 +24,18 @@ import {
 } from "./folders.js";
 import { createLook, createSaying } from "./look.js";
 import {
-  codeTaken,
+  describeFailedTry,
   describeState,
   forgetServer,
   forgetWarning,
   screenFor,
-  stoppedByCode,
   submitPairing,
+  triedWell,
 } from "./pairing.js";
 import {
   connectComputer,
   describeConnect,
+  describeWhose,
   lasts,
   openServer,
   readPrompt,
@@ -55,16 +56,32 @@ let submitting = false;
 /** The workspace page's 「连接这台电脑」 brought this window up (main.rs `show_connect`). */
 let askedToConnect = false;
 let shown = "";
-/** The code form started the last pairing, not 「连接这台电脑」: what goes wrong is said at the form. */
-let codeTyped = false;
+/**
+ * What started the last try to connect: the code form or 「连接这台电脑」, empty once it worked. What goes
+ * wrong is said there, and the step stays open for the next try.
+ */
+let triedBy = "";
+/** Counts the tries: a state read before the last one was started says nothing about it. */
+let tries = 0;
+/** Why the form was not taken any further. It stays until the form is sent again. */
+let formRefused = "";
+/** Why the service could not be started from the status page. */
+let statusRefused = "";
 /** The shell's state when the connect step last asked whose this computer is. */
 let askedIn = "";
+/** The same for the status page, the question under way, and whether its answer may still change. */
+let whoseIn = "";
+let whoseAsked = 0;
+let whosePending = false;
+let whoseWarned = false;
+/** The runner was not there for a while: what the lists say is from before that. */
+let wasAway = false;
 let lastView = {};
 
 function render(view) {
-  if (codeTyped && codeTaken(view)) {
-    // Paired by the code: what the page asked for is done, and with the account the code was for.
-    codeTyped = false;
+  if (triedBy && triedWell(view)) {
+    // Paired: what the page asked for is done, also where a code was for another account.
+    triedBy = "";
     askedToConnect = false;
   }
   const screen = submitting ? "pairing" : screenFor(view, askedToConnect);
@@ -94,8 +111,18 @@ function render(view) {
       void refreshConnect(entering || connectDone);
     }
   }
+  const entered = screen === "status" && shown !== "status";
+  if (screen === "status" && (entered || whoseIn !== view.state.state)) {
+    whoseIn = view.state.state;
+    void refreshWhose(entered);
+  }
+  if (!["online", "offline"].includes(view.state.state)) wasAway = true;
+  const cameBack = wasAway && view.state.state === "online";
+  if (cameBack) wasAway = false;
   // Another account may have been connected since the lists were read.
-  if (screen === "status" && shown !== "status") readShared();
+  if (entered) readShared();
+  // The same where the runner was started again under this page. What is being typed stays.
+  else if (screen === "status" && cameBack) readListsAfresh();
   // What was in the way of the runner was in the way of the lists: files in use, for the most part.
   else if (screen === "status" && settled && unread && readsLeft > 0) {
     readsLeft -= 1;
@@ -110,19 +137,13 @@ function render(view) {
   syncDesktop();
   $("browser").hidden = !view.browserMissing || screen !== "status";
 
-  // Where the person tried: the code they typed, or the button.
-  if (view.state.state === "failed" && codeTyped && !submitting) {
-    say("form-error", view.state.message);
-  }
-  $("form-stopped").hidden = submitting || !stoppedByCode(view, codeTyped);
-  drawConnectError();
+  drawTry();
   const described = describeState(view.state);
   $("state").textContent = described.text;
   $("state").dataset.tone = described.tone;
   $("server").textContent = view.server ?? "";
   $("name").textContent = view.name ?? "（使用本机名称）";
   $("autostart").textContent = view.autostart ? "已开启" : "未开启";
-  $("restart").hidden = !["failed", "stopped"].includes(view.state.state);
   $("log").textContent = view.log;
   const update = describeUpdate(view.version, view.update);
   $("version").textContent = update.text;
@@ -215,10 +236,12 @@ for (const details of document.querySelectorAll("#about details")) {
 }
 
 async function refresh() {
+  const before = tries;
   try {
-    render(await invoke("status"));
+    const view = await invoke("status");
+    if (before === tries) render(view);
   } catch (error) {
-    $("form-error").textContent = String(error);
+    say("form-error", String(error));
   }
 }
 
@@ -286,18 +309,41 @@ function say(id, text) {
   if ($(id).textContent !== text) $(id).textContent = text;
 }
 
-/** What went wrong, next to the buttons: the press, reading the account, or the service itself. */
-function drawConnectError() {
+/**
+ * What went wrong, where the person tried: at the form for a typed code, else next to the buttons (the
+ * press, or the service itself, and reading the account). With it, what became of the connection this
+ * computer had, and the ways on from there. The status page has them too, for whoever left the step.
+ */
+function drawTry() {
   const state = lastView.state ?? {};
-  const failed = state.state === "failed" && !codeTyped ? state.message : "";
-  say(
-    "connect-error",
-    connecting ? "" : connectRefused || connectUnread || failed,
-  );
+  const failed = state.state === "failed" ? state.message : "";
+  const byCode = triedBy === "code";
+  if (!submitting) say("form-error", formRefused || (byCode ? failed : ""));
+  const pressed = connectRefused || (byCode ? "" : failed);
+  say("connect-error", connecting ? "" : [pressed, connectUnread].join(""));
+
+  const left = lastView.state ? describeFailedTry(lastView, byCode) : null;
+  const under = submitting || connecting;
+  const draw = (id, button, here) => {
+    say(id, here ? (left?.text ?? "") : "");
+    $(id).hidden = !$(id).textContent;
+    $(button).hidden = !here || !left?.restore;
+  };
+  draw("form-stopped-text", "form-restart", byCode && !under);
+  $("form-stopped").hidden = $("form-stopped-text").hidden;
+  draw("connect-stopped", "connect-restore", !byCode && !under);
+  draw("status-stopped", "restart", true);
+  say("status-error", statusRefused);
+  $("status-again").hidden = !left;
+  if (!left) $("restart").hidden = !["failed", "stopped"].includes(state.state);
+  $("restart").textContent = left ? "恢复原来的连接" : "重新启动设备端服务";
 }
 
 function renderConnect(answer) {
-  const described = describeConnect(answer, lastView.state?.state);
+  const described = describeConnect(answer, lastView.state?.state, {
+    comesBack: lastView.comesBack,
+    again: Boolean(lastView.state?.before),
+  });
   const on = document.activeElement;
   connectAccount = described.accountId;
   connectChanging = described.changing;
@@ -330,7 +376,7 @@ function renderConnect(answer) {
   $("connect-back").hidden = !described.connected;
   $("connect-later").hidden = described.connected;
   $("connect-sign-in").hidden = !described.signIn;
-  drawConnectError();
+  drawTry();
   // The button somebody was on is gone: they go on from the one in its place.
   if (on?.hidden && $("connect-buttons").contains(on)) {
     $("connect-buttons")
@@ -355,15 +401,41 @@ async function refreshConnect(afresh = true) {
 }
 window.addEventListener("focus", () => {
   if (shown === "connect" && !connectAccount) void refreshConnect();
+  // Somebody else may have signed in to the workspace meanwhile.
+  if (shown === "status") void refreshWhose(false);
 });
 setInterval(() => {
-  if (shown !== "connect" || document.hidden) return;
-  if (connectChanging && !connectPending) void refreshConnect(false);
+  if (document.hidden) return;
+  if (shown === "connect" && connectChanging && !connectPending)
+    void refreshConnect(false);
+  if (shown === "status" && whoseWarned && !whosePending)
+    void refreshWhose(false);
 }, 10_000);
+
+/** Whose this computer is, on the page where folders and apps are added to it. */
+function renderWhose(answer) {
+  const { account, warning } = describeWhose(answer);
+  whoseWarned = Boolean(warning);
+  say("whose", account);
+  for (const id of ["folder-whose", "app-whose"]) {
+    say(id, warning);
+    $(id).hidden = !warning;
+  }
+}
+
+async function refreshWhose(afresh) {
+  const mine = ++whoseAsked;
+  whosePending = true;
+  if (afresh) renderWhose({});
+  const answer = await readPrompt(invoke);
+  if (mine !== whoseAsked) return;
+  whosePending = false;
+  renderWhose(answer);
+}
 
 $("connect-yes").addEventListener("click", async () => {
   connecting = true;
-  codeTyped = false;
+  triedBy = "";
   connectRefused = "";
   // An answer still on its way belongs to before the press.
   connectAsked++;
@@ -371,7 +443,7 @@ $("connect-yes").addEventListener("click", async () => {
   $("connect-yes").disabled = true;
   // Pressed and under way: 「暂不」 could no longer keep the promise that nothing is connected.
   $("connect-later").disabled = true;
-  drawConnectError();
+  drawTry();
   const refusal = await connectComputer(connectAccount, invoke);
   connecting = false;
   $("connect-later").disabled = false;
@@ -381,7 +453,9 @@ $("connect-yes").addEventListener("click", async () => {
     await refreshConnect();
     return;
   }
-  askedToConnect = false;
+  // Not before it was taken on: this computer may be online for the account it had until then.
+  triedBy = "button";
+  tries++;
   // Asked again even if the state is the one from before the press: it may have failed at once.
   askedIn = "";
   await refresh();
@@ -417,20 +491,31 @@ window.leaveConnect = () => {
 
 $("form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  formRefused = "";
   $("form-error").textContent = "";
   submitting = true;
+  let sent = false;
   const message = await submitPairing(
     {
       server: $("server-input").value,
       code: $("code-input").value,
       name: $("name-input").value,
     },
-    invoke,
+    (command, args) => {
+      sent = true;
+      return invoke(command, args);
+    },
   );
   submitting = false;
-  codeTyped = !message;
-  if (message) $("form-error").textContent = message;
+  tries++;
+  if (message) formRefused = message;
+  else triedBy = "code";
   await refresh();
+  // Not started, but what was running is stopped by now: the way back belongs next to that too.
+  if (message && sent && lastView.state?.before === "untouched") {
+    triedBy = "code";
+    drawTry();
+  }
 });
 
 /** What nobody can be shown to have added is said above the list it is missing from. */
@@ -444,6 +529,15 @@ function sayHeld(id, text) {
  * the lists and forms held goes first: it may be another account's.
  */
 function readShared() {
+  $("folder-form").reset();
+  renderWriteWarning();
+  $("app-form").reset();
+  renderAppKind();
+  readListsAfresh();
+}
+
+/** The lists alone, cleared first for the same reason. */
+function readListsAfresh() {
   shared.afresh();
   // A scan whose answer never arrives holds nothing up.
   scansInFlight = 0;
@@ -455,18 +549,11 @@ function readShared() {
     saying.forget(id);
   sayHeld("folder-held", "");
   sayHeld("app-held", "");
-  $("folder-form").reset();
-  renderWriteWarning();
-  $("app-form").reset();
-  renderAppKind();
   lastDiscovered = undefined;
   unread = false;
-  void refreshFolders();
-  void refreshApps();
-  void refreshDiscovered();
+  readLists();
 }
 
-/** The lists only: what is being typed in the forms stays. */
 function readLists() {
   void refreshFolders();
   void refreshApps();
@@ -709,7 +796,8 @@ async function refreshDiscovered() {
 }
 $("discover-refresh").addEventListener("click", () => {
   saying.forget("discover-status");
-  void refreshDiscovered();
+  // The others too: this is the only button that reads anything again.
+  readLists();
 });
 // --- end app discovery ---
 
@@ -758,7 +846,10 @@ $("app-form").addEventListener("submit", async (event) => {
 });
 
 $("forget").addEventListener("click", () => {
-  $("forget-warning").textContent = forgetWarning(Boolean(lastView.paired));
+  $("forget-warning").textContent = forgetWarning(
+    Boolean(lastView.paired),
+    Boolean(lastView.comesBack),
+  );
   $("forget-error").textContent = "";
   $("forget").hidden = true;
   $("forget-confirm").hidden = false;
@@ -775,8 +866,9 @@ $("forget-yes").addEventListener("click", async () => {
   $("forget").hidden = false;
   $("forget-error").textContent = error ?? "";
   if (error === null) {
-    $("form-error").textContent = "";
-    $("connect-error").textContent = "";
+    triedBy = "";
+    formRefused = "";
+    connectRefused = "";
     $("server-input").value = "";
     connectAccount = "";
     askedToConnect = false;
@@ -784,25 +876,45 @@ $("forget-yes").addEventListener("click", async () => {
   await refresh();
 });
 
-/** Back to the pairing from before the code that was refused: it is still on this computer. */
-$("form-restart").addEventListener("click", async () => {
-  codeTyped = false;
-  $("form-error").textContent = "";
+/**
+ * Back to the pairing from before the try, or the service started again.
+ *
+ * @param {(why: string) => void} refused keeps why it could not be, for where the person pressed
+ */
+async function restart(refused) {
+  statusRefused = "";
   try {
     await invoke("restart");
   } catch (error) {
-    $("form-error").textContent = String(error);
+    refused(String(error));
+    await refresh();
+    return;
   }
+  triedBy = "";
+  formRefused = "";
+  connectRefused = "";
+  askedToConnect = false;
   await refresh();
-});
-
-$("restart").addEventListener("click", async () => {
-  try {
-    await invoke("restart");
-  } catch (error) {
-    $("state").textContent = String(error);
-  }
+}
+$("form-restart").addEventListener("click", () =>
+  restart((why) => {
+    formRefused = why;
+  }),
+);
+$("connect-restore").addEventListener("click", () =>
+  restart((why) => {
+    connectRefused = why;
+  }),
+);
+$("restart").addEventListener("click", () =>
+  restart((why) => {
+    statusRefused = why;
+  }),
+);
+$("status-again").addEventListener("click", async () => {
+  askedToConnect = true;
   await refresh();
+  $("connect").scrollIntoView();
 });
 
 await refresh();

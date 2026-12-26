@@ -1062,6 +1062,22 @@ export function parseArgs(
 }
 
 /** Spends the pairing code. `account` is whose computer this now is, when the server says so. */
+const PAIRING_WAIT_MS = 30_000;
+/** What `fetch` calls a server that was not there to take anything, by one version of Bun or another. */
+const NEVER_REACHED = new Set([
+  "ECONNREFUSED",
+  "ConnectionRefused",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "FailedToOpenSocket",
+]);
+/** The server may have taken the code all the same. */
+class NoAnswer extends Error {
+  constructor() {
+    super("服务器没有答复，不知道有没有连上。请检查网络，再连接一次。");
+  }
+}
+
 async function pair(
   options: Options,
   deviceId: string,
@@ -1084,6 +1100,12 @@ async function pair(
       keepsAccountsApart: true,
       ...lies,
     }),
+    signal: AbortSignal.timeout(PAIRING_WAIT_MS),
+  }).catch((error: NodeJS.ErrnoException) => {
+    console.error(`runner: could not ask the server (${error.message})`);
+    throw NEVER_REACHED.has(error.code ?? "")
+      ? new Error("连不上服务器。请检查网络，再试一次。")
+      : new NoAnswer();
   });
   const body = (await response.json().catch(() => null)) as {
     token?: string;
@@ -1092,10 +1114,12 @@ async function pair(
     otherAccount?: unknown;
   } | null;
   if (body?.otherAccount === true) throw new FilesInUse(true);
-  if (!response.ok || !body?.token) {
+  // Something between here and the server says this much too, whatever became of the code.
+  if (response.ok ? !body?.token : response.status >= 500) throw new NoAnswer();
+  if (!body?.token) {
     throw new Error(
       body?.error ??
-        `The deployment refused the pairing (HTTP ${response.status}).`,
+        `服务器没有同意连接（HTTP ${response.status}）。请稍后再试一次。`,
     );
   }
   return {
@@ -1176,17 +1200,27 @@ const IN_USE_WAIT_MS = 60_000;
 const ANOTHER_STARTED =
   "另一个设备端要用这台电脑上的文件，所以这一个停下来了。";
 /**
- * Before what went wrong with a pairing, where another runner served until it was asked to end. A code
- * that was taken ends the token before when both are the same account's, and only then.
+ * What a pairing that failed left of the one this computer had, whose runner was ended for it. The
+ * window says from this whether there is anything to go back to (`desktop-device/src-tauri/src/supervise.rs`
+ * reads the line), and the code is used up in every case but the first.
+ *
+ * - `untouched`: the server took nothing.
+ * - `kept`: the code was another account's, so the token from before is still good.
+ * - `ended`: it was the same account's, and a computer has one token for an account.
+ * - `unsure`: the server did not answer, or does not say whose the code was.
  */
+type Before = "untouched" | "kept" | "ended" | "unsure";
+const notPaired = (before: Before) =>
+  `runner: not paired, the one before: ${before}`;
+/** Before what went wrong with a pairing, where another runner served until it was asked to end. */
 const STOPPED_FOR_THIS =
-  "原来在运行的设备端已经停下，好让这一次连接。这次没有连上，要接着用原来的账号，请不带 --pair 重新启动设备端；还是连不上，就用一个新的配对码连接。";
+  "原来在运行的设备端已经停下，好让这一次连接。这次没有连上，要接着用原来的账号，请重新启动设备端；还是连不上，就再连接一次。";
 /** The code was still good. Whether this computer is still connected is the shell's to say. */
 const NOT_CHANGED =
   "要先把这台电脑上原来的文件收起来，但其中有文件正在使用，所以这次没有连接，文件和账号都没有变。请关掉打开着这些文件的程序或文件夹窗口，再试一次。";
-/** It was not. */
+/** It was not. Whoever pressed a button never saw a code: the window speaks of it to whoever typed one. */
 const CODE_SPENT =
-  "服务器已经同意连接，但原来账号的文件正在使用，收不起来，所以这次没有连上。请关掉打开着这些文件的程序或文件夹窗口，再用一个新的配对码连接。";
+  "服务器已经同意连接，但原来账号的文件正在使用，收不起来，所以这次没有连上。请关掉打开着这些文件的程序或文件夹窗口，再连接一次。";
 const pairedElsewhere = (server: string) =>
   `runner: this machine is already paired to ${server}. Remove it on that deployment's Devices screen before pointing it somewhere else.`;
 /** Read in the device window as it stands. */
@@ -1334,7 +1368,7 @@ export async function main(
     if (open) journal = createActionJournal(paths.journalFile, open.id);
   };
   if (parsed.pair) {
-    let spent = false;
+    let before: Before = "untouched";
     let stoppedOne = false;
     try {
       await accounts.takeOver(true, () => {
@@ -1355,7 +1389,12 @@ export async function main(
         }
       });
       const paired = await pair(parsed, deviceId, lies);
-      spent = true;
+      before =
+        paired.account === undefined || lies.openAccount === undefined
+          ? "unsure"
+          : paired.account === lies.openAccount
+            ? "ended"
+            : "kept";
       token = paired.token;
       account = await accounts.exclusive(async () => {
         const next = accounts.connect({ ...paired, server: parsed.server });
@@ -1364,14 +1403,16 @@ export async function main(
         return next;
       });
     } catch (error) {
+      if (error instanceof NoAnswer) before = "unsure";
+      console.error(notPaired(before));
       if (stoppedOne) console.error(STOPPED_FOR_THIS);
       if (!(error instanceof AccountsError)) throw error;
       console.error(
         !(error instanceof FilesInUse)
           ? error.message
-          : spent
-            ? CODE_SPENT
-            : NOT_CHANGED,
+          : before === "untouched"
+            ? NOT_CHANGED
+            : CODE_SPENT,
       );
       return 2;
     }

@@ -46,7 +46,15 @@ test("describeCandidates: a needs_uv candidate is greyed out with 需要先安�
   const stale = describeCandidates({
     platform: "win32",
     candidates: [
-      { ...base, ref: "c3", name: "旧", sourceLabel: "x", status: "missing_command", enabled: true, app: "app_C" },
+      {
+        ...base,
+        ref: "c3",
+        name: "旧",
+        sourceLabel: "x",
+        status: "missing_command",
+        enabled: true,
+        app: "app_C",
+      },
     ],
   });
   expect(stale.items[0]).toMatchObject({ on: true, disabled: false });
@@ -68,11 +76,11 @@ test("toggleCandidate: enabling a new candidate calls enable_candidate; switchin
   };
   const fresh = { ref: "cand_1", app: undefined, name: "笔记" };
   const added = await toggleCandidate(fresh, true, invoke);
-  expect(added).toEqual({ message: "已启用，员工可以使用" });
+  expect(added).toEqual({ message: "已启用，员工可以使用。" });
   const registered = { ref: "cand_2", app: "app_B", name: "表格" };
   await toggleCandidate(registered, true, invoke);
   const off = await toggleCandidate(registered, false, invoke);
-  expect(off).toEqual({ message: "已停用" });
+  expect(off).toEqual({ message: "已停用。" });
   expect(calls).toEqual([
     ["enable_candidate", { candidate: "cand_1" }],
     ["set_app_enabled", { target: "app_B", enabled: true }],

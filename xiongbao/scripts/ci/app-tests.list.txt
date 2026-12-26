@@ -307,6 +307,7 @@ tests/design-tokens.test.ts
 tests/detail-panel-preview-routes.test.tsx
 tests/detail-panel-preview.test.tsx
 tests/detail-panel.test.tsx
+tests/device-connect-step.test.ts
 tests/device-live-screen.test.tsx
 tests/device-presence.test.ts
 tests/devices-settings.test.tsx
