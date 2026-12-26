@@ -249,6 +249,7 @@ const PEOPLE: Person[] = [
     providers: [],
     lastSignedInAt: "2026-10-12T05:00:00.000Z",
     revoked: true,
+    closedBySelf: false,
     heldBy: "account",
     configuredAdmin: false,
   },

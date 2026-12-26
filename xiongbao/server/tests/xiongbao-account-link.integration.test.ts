@@ -199,6 +199,7 @@ const config = {
     trustedOrigins: [APP],
     initialAdminEmails: ["boss@acme.test"],
     allowedEmailDomains: ["acme.test"],
+    signUp: "open",
   },
   xiongbaoAccount: { only: false },
   keyEncryptionKey: Buffer.alloc(32, 7).toString("base64"),

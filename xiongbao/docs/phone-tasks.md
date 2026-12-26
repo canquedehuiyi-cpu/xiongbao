@@ -259,7 +259,7 @@ COMMIT;
 
 ## 升级和退回
 
-从 0.2.28 升级多五条迁移：`0014_phone_tasks` 加两张新表，`0015_work_signed_in_with`、`0016_account_paused_at`、`0017_standing_work_signed_in_with` 和 `0018_board_cards_signed_in_with` 给原来的表加空列。原来的行不动。上面的变量都不设时，没有熊宝登录和手机任务，登录和原来一样；同一版里别的改动见 `CHANGELOG.md`。
+从 0.2.28 升级多六条迁移：`0014_phone_tasks` 加两张新表，`0015_work_signed_in_with`、`0016_account_paused_at`、`0017_standing_work_signed_in_with` 和 `0018_board_cards_signed_in_with` 给原来的表加空列，`0019_invitations_and_consents` 加两张新表。原来的行不动。上面的变量都不设时，没有熊宝登录和手机任务，登录和原来一样；同一版里别的改动见 `CHANGELOG.md`。
 
 先升级、确认稳定，再打开这几个变量。打开之前查一下有没有人抢先注册过熊宝账号的专用地址，0.2.28 及更早的版本不拦：
 
@@ -271,7 +271,7 @@ COMMIT;
 - **退回旧版，数据库不动**：旧镜像直接能接手，老用户照常登录。绑定和手机任务留在两张新表里，再升级回来还在。退回期间：
   - 只用熊宝账号进来的人不能再登录，已经登录着的在会话到期前还能用。账号停用不再核对，手机任务到期也不清空，再升级回来才补上。
   - 旧版不认识 `XIONGBAO_ACCOUNT_ONLY`，公开注册和邮箱密码登录会重新打开。不想放开的，退回之前先在反向代理上挡住 `/api/auth/sign-up/email`。
-- **连迁移一起撤**：平常退回不要这样做，绑定、手机任务和任务的来源都会丢。要撤就先备份、停掉服务，先执行上面「账号注销或停用后马上生效」末尾那段清来源的 SQL，再在同一笔事务里清掉手机任务的对话，从 `0018` 到 `0014` 倒着按各个迁移文件开头的 `回滚` 执行，最后删它们在 `drizzle.__drizzle_migrations` 里的那五行。表先删了，那些对话就再也没有程序会清：
+- **连迁移一起撤**：平常退回不要这样做，绑定、手机任务和任务的来源都会丢。要撤就先备份、停掉服务，先执行上面「账号注销或停用后马上生效」末尾那段清来源的 SQL，再在同一笔事务里清掉手机任务的对话，从 `0019` 到 `0014` 倒着按各个迁移文件开头的 `回滚` 执行，最后删它们在 `drizzle.__drizzle_migrations` 里的那六行。表先删了，那些对话就再也没有程序会清：
 
       SELECT set_config('app.tenant_id', 'platform', true);
       DELETE FROM public.threads WHERE id LIKE 'phone-task-%';

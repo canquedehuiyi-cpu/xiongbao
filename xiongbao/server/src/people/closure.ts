@@ -15,12 +15,11 @@
  * is erased is the operator's to decide and to write in the privacy policy; until there is such a rule, a
  * closed account is a request an administrator can see on the People screen, act on, or undo.
  */
-import { and, eq, isNull, like, or, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import type { AppVariables } from "../auth/guards";
 import { isConfiguredAdmin } from "../auth/roles";
-import { SCIM_REVOKED_BY_PREFIX } from "../auth/scim";
 import type { Database } from "../db/client";
 import {
   accounts,
@@ -32,7 +31,7 @@ import {
   users,
   xiongbaoAccountLinks,
 } from "../db/schema";
-import { ACCOUNT_REVOKER } from "../platform/store";
+import { banPerson } from "../tenant/bans";
 import { asPlatform } from "../tenant/context";
 import { SELF_CLOSURE } from "./self-closure";
 import type { PeopleStore } from "./store";
@@ -188,28 +187,9 @@ export function createClosureStore(
           sql`select pg_advisory_xact_lock(hashtextextended('xiongbao.account-closure', 0))`,
         );
         if (await isLastAdmin(tx, userId, open)) return "last_admin";
-        const [user] = await tx
-          .select({ email: users.email })
-          .from(users)
-          .where(eq(users.id, userId))
-          .limit(1);
-        if (!user) return null;
-        await tx
-          .insert(revokedAccess)
-          .values({
-            email: user.email.trim().toLowerCase(),
-            revokedBy: SELF_CLOSURE,
-          })
-          // Written over a ban of their 熊宝 account or of the company directory, which that side lifts
-          // again by itself and would let them back in. An administrator's stays the administrator's.
-          .onConflictDoUpdate({
-            target: revokedAccess.email,
-            set: { revokedBy: SELF_CLOSURE, revokedAt: sql`now()` },
-            setWhere: or(
-              eq(revokedAccess.revokedBy, ACCOUNT_REVOKER),
-              like(revokedAccess.revokedBy, `${SCIM_REVOKED_BY_PREFIX}%`),
-            ),
-          });
+        // Written over a ban of their 熊宝 account or of the company directory, which that side lifts again
+        // by itself and would let them back in. An administrator's stays the administrator's.
+        if ((await banPerson(tx, userId, SELF_CLOSURE)) === null) return null;
         await tx.delete(sessions).where(eq(sessions.userId, userId));
         await tx
           .update(routines)
