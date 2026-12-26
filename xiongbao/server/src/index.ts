@@ -772,7 +772,7 @@ import {
 } from "./threads/turn-notice";
 import { lazyWorkspaceOutputSink } from "./tool-output";
 import { createTranslationRoutes } from "./translations/routes";
-import { createTranslationStore, translatePending } from "./translations/store";
+import { createTranslationStore } from "./translations/store";
 import { createTranslator } from "./translations/translator";
 import { createUserInstructionsStore } from "./user-instructions";
 import {
@@ -6735,12 +6735,12 @@ await startupLifecycle.run(async (startup) => {
 
   /*
    * 中文 for skills and plugins that arrived in English: their names, summaries, tool descriptions and
-   * instructions as the screens show them (migration 0145). Reads queue what has no translation yet;
-   * this loop asks the deployment's model for a few at a time. Display only: what a model is given
-   * stays the original. A deployment with no model key simply keeps showing the originals.
+   * instructions as the screens show them (migration 0145). Asked of the deployment's model only inside
+   * the request of somebody who pressed 「翻译成中文」 (`translations/routes.ts`); no loop sends anything on
+   * its own. Display only: what a model is given stays the original.
    */
   const textTranslationStore = createTranslationStore(database);
-  const translateToChinese = createTranslator(
+  const askForChinese = createTranslator(
     createModelCompleter({
       model: runtimeModel,
       resolveApiKey: resolveRuntimeModelApiKey,
@@ -6748,27 +6748,8 @@ await startupLifecycle.run(async (startup) => {
       maxTokens: 4096,
     }),
   );
-  startup.acquireSync(
-    () =>
-      repeatAfterEach(async () => {
-        try {
-          const report = await runAsTenant("platform", () =>
-            translatePending(textTranslationStore, translateToChinese),
-          );
-          if (report.translated > 0 || report.failed > 0) {
-            console.info(
-              JSON.stringify({ type: "text-translations", ...report }),
-            );
-          }
-        } catch (error) {
-          console.warn(
-            "[translations] skills and plugins could not be translated:",
-            error instanceof Error ? error.message : error,
-          );
-        }
-      }, 15_000),
-    (resource) => resource.stop(),
-  );
+  const translateToChinese = (texts: string[]) =>
+    runAsTenant("platform", () => askForChinese(texts));
 
   /*
    * Naming conversations, in the API process rather than `worker/`, which the single-image container
@@ -7936,6 +7917,7 @@ await startupLifecycle.run(async (startup) => {
       config.singleUser
         ? createDevRequireUser(config.singleUserAccess)
         : createRequireUser(auth as AuthService, roleRepository),
+      translateToChinese,
     ),
   );
 

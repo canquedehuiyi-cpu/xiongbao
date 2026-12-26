@@ -1,8 +1,9 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { TranslatedInstructions } from "@/components/skills/translated-instructions";
+import { TranslateButton } from "@/components/translations/translate-button";
 import { agentPluginsQueryOptions } from "@/lib/plugins/queries";
 import { useSkillCommands } from "@/lib/plugins/skill-commands";
 import { translationKeys, useZh } from "@/lib/translations/queries";
@@ -20,7 +21,11 @@ beforeAll(() => {
     registeredHere = true;
   }
 });
-afterEach(() => cleanup());
+const realFetch = globalThis.fetch;
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = realFetch;
+});
 afterAll(() => {
   if (registeredHere) GlobalRegistrator.unregister();
 });
@@ -105,4 +110,112 @@ test("the / menu describes a skill in Chinese and carries no instruction of its 
     "prompt",
   );
   expect(commands[0]?.kind).toBe("chip");
+});
+
+/** Answers the two translation requests from `reply`, and records what was sent to each. */
+function translationServer(reply: (texts: string[]) => Response) {
+  const asked: string[][] = [];
+  const others: string[] = [];
+  globalThis.fetch = (async (
+    input: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (!url.endsWith("/api/translations/translate")) {
+      others.push(
+        `${init?.method ?? "GET"} ${new URL(url, "http://x").pathname}`,
+      );
+      return Response.json({ zh: {} });
+    }
+    const { texts } = JSON.parse(String(init?.body)) as { texts: string[] };
+    asked.push(texts);
+    return reply(texts);
+  }) as typeof fetch;
+  return { asked, others };
+}
+
+const inChinese = (texts: string[]) =>
+  Response.json({
+    zh: Object.fromEntries(texts.map((text) => [text, `中文：${text}`])),
+  });
+
+test("nothing is sent to be translated until it is asked for, and then only what is shown", async () => {
+  const server = translationServer(inChinese);
+  const view = render(
+    <QueryClientProvider client={new QueryClient()}>
+      <Label text="Send a weekly digest" />
+      <TranslateButton
+        also={["Digest", "周报"]}
+        texts={["Send a weekly digest", "每周发一次摘要"]}
+        what="这一页技能的名字和简介"
+      />
+    </QueryClientProvider>,
+  );
+  const button = await view.findByRole("button", { name: "翻译成中文" });
+  expect(view.container.textContent).toContain(
+    "会把这一页技能的名字和简介发给模型翻译。只改显示，原文不变。",
+  );
+  // Reading the page read the cache, once, and nothing else.
+  expect(server.others).toEqual(["GET /api/translations/plugins"]);
+  expect(server.asked).toEqual([]);
+
+  fireEvent.click(button);
+  await view.findByText("中文：Send a weekly digest");
+  expect(server.asked).toEqual([["Send a weekly digest", "Digest"]]);
+  // All of it is Chinese now, so there is nothing left to offer.
+  await waitFor(() =>
+    expect(view.queryByRole("button", { name: "翻译成中文" })).toBeNull(),
+  );
+});
+
+test("a name alone is no reason to offer a translation", async () => {
+  const server = translationServer(inChinese);
+  const queryClient = new QueryClient();
+  queryClient.setQueryData(translationKeys.plugins, {});
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <TranslateButton also={["Google Drive"]} texts={["云端硬盘里的文件"]} />
+    </QueryClientProvider>,
+  );
+  expect(view.container.querySelector("button")).toBeNull();
+  expect(server.asked).toEqual([]);
+});
+
+test("a translation that fails says so and can be asked for again", async () => {
+  let answer: (texts: string[]) => Response = () =>
+    Response.json(
+      { error: "要翻译的内容已经变了，请刷新页面再试一次。" },
+      { status: 403 },
+    );
+  const server = translationServer((texts) => answer(texts));
+  const queryClient = new QueryClient();
+  queryClient.setQueryData(translationKeys.plugins, {});
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <TranslatedInstructions
+        also={["Digest"]}
+        text="Summarise the week's sales."
+      />
+    </QueryClientProvider>,
+  );
+  const press = () =>
+    fireEvent.click(view.getByRole("button", { name: "翻译成中文" }));
+  press();
+  expect((await view.findByRole("alert")).textContent).toBe(
+    "要翻译的内容已经变了，请刷新页面再试一次。",
+  );
+
+  // The model answered nothing: said as what it is, not as done.
+  answer = () => Response.json({ zh: {} });
+  press();
+  await waitFor(() =>
+    expect(view.getByRole("alert").textContent).toBe(
+      "有 2 段没有翻译成功，请再试一次。",
+    ),
+  );
+
+  answer = inChinese;
+  press();
+  await view.findByText("中文：Summarise the week's sales.");
+  expect(server.asked).toHaveLength(3);
 });

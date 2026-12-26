@@ -30,6 +30,7 @@ import {
   SettingsPart,
   SettingsSection,
 } from "@/components/settings/settings-section";
+import { TranslateButton } from "@/components/translations/translate-button";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -1728,6 +1729,15 @@ export function PluginPage({
           }
           title="工具"
         >
+          <TranslateButton
+            also={[server.title]}
+            texts={[
+              server.summary,
+              // The personal edition shows each tool in its own words, not its description.
+              ...(personal ? [] : listed.map((tool) => tool.description)),
+            ]}
+            what="这个应用和它的工具的说明"
+          />
           <SkippedToolsNotice
             names={server.skippedTools ?? []}
             serverId={personal ? key : undefined}

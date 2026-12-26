@@ -20,7 +20,9 @@ import {
  *
  * Deployment-wide, like `platform_model_pool`: no tenant column and no row security. A row is reached
  * only by the server hashing a text the caller is already allowed to read, so a translation can never
- * hand anybody a text they could not see. A row with no `translated` yet is waiting for the model.
+ * hand anybody a text they could not see. Written only when somebody asks for a translation. A row with
+ * no `translated`, and the `attempts` and `last_error` counts, are what an older version's queue left:
+ * nothing reads or sends them.
  */
 export const textTranslations = pgTable(
   "text_translations",
