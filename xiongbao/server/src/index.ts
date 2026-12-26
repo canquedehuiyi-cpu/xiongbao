@@ -5413,7 +5413,23 @@ await startupLifecycle.run(async (startup) => {
           },
           pauseWork,
           takeBackUndone: (transaction, userId) =>
-            takeBackUndone(transaction, userId, taskProjector),
+            takeBackUndone(
+              transaction,
+              userId,
+              taskProjector,
+              async ({ id, tenantId, botId, threadId }, reason) => {
+                // 群里等着的那一行自己写明原因，别的说在员工自己的对话里。
+                if (await groupConversations.endWaiting(id, reason)) return;
+                if (threadId)
+                  await sayAsBot({
+                    tenantId,
+                    agentId: botId,
+                    threadId,
+                    id: `wait-cut-${id}`,
+                    text: reason,
+                  });
+              },
+            ),
         })
       : undefined;
   const phoneTaskStore = config.phoneTasks

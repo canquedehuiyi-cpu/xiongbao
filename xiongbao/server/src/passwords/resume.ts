@@ -4,10 +4,24 @@ import {
   type ApprovalContinuation,
   parseApprovalContinuation,
 } from "../approvals/types";
+import { firingOfInitiator } from "../automations/waker-executor";
 import type { Database } from "../db/client";
-import { intelligenceChannelMappings, routineRuns } from "../db/schema";
+import {
+  automationFirings,
+  automations,
+  intelligenceChannelMappings,
+  routineRuns,
+  routines,
+} from "../db/schema";
 import { responsibilityRuns } from "../db/schema/responsibilities";
 import type { DeliveryScope } from "../delivery/types";
+import { stoppedInQueue } from "../tenant/sign-in-frame";
+import {
+  AccountCutError,
+  STARTED_TURN_CUT_REASONS,
+  signInOfWork,
+  withWorkSignIn,
+} from "../xiongbao-account/sign-in";
 import { signInToolResult } from "./service";
 import type { SignInRequestRecord } from "./types";
 
@@ -83,20 +97,62 @@ export function createWaitResumer(deps: {
     }
     const snapshot = parseApprovalContinuation(answer.continuation);
     const messageId = answer.messageId(snapshot);
+    const waitedOn = sql`${routineRuns.waiting}->>${answer.key} = ${answer.id}`;
+    const firingId = firingOfInitiator(snapshot.initiator);
+    const [arranged] = firingId
+      ? await deps.database
+          .select({ signedInWith: automations.signedInWith })
+          .from(automationFirings)
+          .innerJoin(
+            automations,
+            eq(automations.id, automationFirings.automationId),
+          )
+          .where(eq(automationFirings.id, firingId))
+          .limit(1)
+      : await deps.database
+          .select({ signedInWith: routines.signedInWith })
+          .from(routineRuns)
+          .innerJoin(routines, eq(routines.id, routineRuns.routineId))
+          .where(and(eq(routineRuns.status, "waiting"), waitedOn))
+          .limit(1);
+    const carryOn = async () => {
+      try {
+        return await deps.continueTurn({
+          ownerUserId: answer.ownerUserId,
+          botId: answer.botId,
+          snapshot,
+          result: { content: answer.content },
+          messageId,
+          waitKey: answer.id,
+        });
+      } catch (error) {
+        if (
+          error instanceof HeadlessToolSuspension ||
+          !(
+            error instanceof AccountCutError ||
+            (await stoppedInQueue(answer.ownerUserId))
+          )
+        )
+          throw error;
+        throw new AccountCutError(STARTED_TURN_CUT_REASONS.not_done);
+      }
+    };
     let outcome: { replyText?: string } = {};
-    let stoppedAgain: string | undefined;
+    let stoppedAgain: HeadlessToolSuspension | undefined;
+    // The person's 熊宝 account was cut while the turn was carried on: it is not tried again.
+    let cut: string | undefined;
     try {
-      outcome = await deps.continueTurn({
-        ownerUserId: answer.ownerUserId,
-        botId: answer.botId,
-        snapshot,
-        result: { content: answer.content },
-        messageId,
-        waitKey: answer.id,
-      });
+      // An arranged turn is carried on as what it was arranged with, so a cut stops the right ones.
+      const signIn =
+        arranged &&
+        (await signInOfWork(deps.database, answer.ownerUserId, arranged));
+      outcome = await (signIn
+        ? withWorkSignIn(answer.ownerUserId, signIn.via, carryOn)
+        : carryOn());
     } catch (error) {
-      if (!(error instanceof HeadlessToolSuspension)) throw error;
-      stoppedAgain = error.message;
+      if (error instanceof HeadlessToolSuspension) stoppedAgain = error;
+      else if (error instanceof AccountCutError) cut = error.message;
+      else throw error;
     }
     const channelId = await channelFor(
       deps.database,
@@ -117,24 +173,31 @@ export function createWaitResumer(deps: {
         ownerUserId: answer.ownerUserId,
         channelId,
         botId: answer.botId,
-        text: stoppedAgain,
+        text: stoppedAgain.message,
         messageId: `${messageId}:waiting`,
       });
-    // A routine firing that was waiting on this is finished now, as after an approval.
+    if (channelId && cut)
+      await deps.recordReply({
+        ownerUserId: answer.ownerUserId,
+        channelId,
+        botId: answer.botId,
+        text: cut,
+        messageId: `${messageId}:cut`,
+      });
+    // A routine firing that was waiting on this is finished now, as after an approval, or waits on.
     await deps.database
       .update(routineRuns)
-      .set({
-        status: "succeeded",
-        finishedAt: new Date(),
-        error: null,
-        waiting: null,
-      })
-      .where(
-        and(
-          eq(routineRuns.status, "waiting"),
-          sql`${routineRuns.waiting}->>${answer.key} = ${answer.id}`,
-        ),
-      );
+      .set(
+        stoppedAgain
+          ? { waiting: stoppedAgain.waiting, error: stoppedAgain.message }
+          : {
+              status: cut ? "failed" : "succeeded",
+              finishedAt: new Date(),
+              error: cut ?? null,
+              waiting: null,
+            },
+      )
+      .where(and(eq(routineRuns.status, "waiting"), waitedOn));
   };
 }
 

@@ -217,6 +217,9 @@ export type AutomationFiringStatus =
   | "circuit_breaker"
   | "circuit_breaker_resumed";
 
+/** How a turn's initiator names the firing that started it (`automationFiringInitiator`). */
+export const FIRING_INITIATOR_PREFIX = "automation-firing:";
+
 /** 验收 08: an automation's newest firing, in flight or not: when it started and where it stands. */
 export type AutomationLastRun = { at: Date; status: AutomationFiringStatus };
 

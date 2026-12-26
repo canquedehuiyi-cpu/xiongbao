@@ -24,10 +24,10 @@ const isCut = sql<boolean>`coalesce(${taskEvents.detail}->>'reason' = ${ACCOUNT_
 
 /**
  * 卡上写断开的原因，叫本人去催：只写在员工手上的。正等着本人的（许可、回答、验收）照旧等他，那里没有「再催」；断开的事在
- * 卡的经过里有。
+ * 卡的经过里有。外部员工要的许可也算在员工手上：它跟着停下的那一轮一起作废，卡随后就回到员工手上。
  */
 export const cutOnCardFace = (otherwise: AnyColumn | null) =>
-  sql`case when ${tasks.status} = 'running' then ${CARD_CUT_REASON} else ${otherwise} end`;
+  sql`case when ${tasks.status} = 'running' or (${tasks.status} = 'needs_action' and exists (select 1 from approval_requests ar where ar.tenant_id = "tasks"."tenant_id" and ar.id = "tasks"."pending_approval_id" and ar.action->>'toolRef' like 'acp/%')) then ${CARD_CUT_REASON} else ${otherwise} end`;
 
 /**
  * 绑着的熊宝账号断开时，还在员工手上的在跟的活都记一笔，停在等本人许可的也算：那一轮停下以后，它又回到员工手上。活是凭

@@ -2767,7 +2767,7 @@ export function createGroupConversations(deps: {
         /** 恢复后这一轮的思考：接在等待前记下的后面。 */
         onReasoning?: (reasoning: { text: string; ms?: number }) => void;
       }) => Promise<{ replyText: string; stopped?: true }>,
-    ): Promise<{ replyText: string }> {
+    ): Promise<{ replyText: string; stopped?: true }> {
       const row = await deps.store.waitingFor(approvalId);
       if (!row?.agentId) return run();
       const agentId = row.agentId;

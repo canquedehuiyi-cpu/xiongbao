@@ -38,7 +38,11 @@ import {
 } from "../xiongbao-account/sign-in";
 import type { AutomationFiring, AutomationStore } from "./store";
 import type { AutomationEvent } from "./sweep";
-import { AutomationRefusedError, type AutomationTargetExecutor } from "./types";
+import {
+  AutomationRefusedError,
+  type AutomationTargetExecutor,
+  FIRING_INITIATOR_PREFIX,
+} from "./types";
 
 /** Consecutive failed firings after which an automation stops being fired (C3). */
 export const AUTOMATION_BREAKER_LIMIT = 10;
@@ -196,8 +200,6 @@ export function automationInstruction(
     `automation ${event.source} payload`,
   )}`;
 }
-
-const FIRING_INITIATOR_PREFIX = "automation-firing:";
 
 /**
  * Who a firing's turn acts as, for the audit trail and for an approval it stops for: a `routine`

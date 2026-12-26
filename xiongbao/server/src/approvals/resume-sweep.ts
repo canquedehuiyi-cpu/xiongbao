@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, eq, sql } from "drizzle-orm";
@@ -432,7 +433,9 @@ export function createApprovalResumeTick(deps: {
               let waitingOn:
                 | { message: string; approvalId?: string }
                 | undefined;
-              let outcome: { replyText: string };
+              let outcome: Awaited<
+                ReturnType<GroupConversations["continueWaiting"]>
+              >;
               // A failure once the turn started is not retried (see `continue`); before it, it is.
               let failedAfterStart: unknown;
               /**
@@ -640,9 +643,9 @@ export function createApprovalResumeTick(deps: {
               await tell("crew", () =>
                 answerCrew(
                   approvalId,
-                  failure === undefined
+                  failure === undefined && !outcome.stopped
                     ? { output: outcome.replyText }
-                    : { error: failure },
+                    : { error: failure ?? RUN_ENDED_EARLY },
                 ),
               );
               // The routine run waiting on this decision ends as the turn did: succeeded, or failed.

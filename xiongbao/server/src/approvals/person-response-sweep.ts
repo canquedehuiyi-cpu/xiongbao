@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
 import type { RunAssertion } from "../agents/callback-token";
@@ -76,6 +77,29 @@ export function createPersonResponseTick(deps: {
     actorFor,
   } = deps;
   const leaseMs = 10 * 60_000;
+  /**
+   * The turn an answer started did not get through it, and nothing starts it again: the card that asked,
+   * moved back to 进行中 by the answer, is not left there with nobody on it. One that stopped to ask
+   * again waits on that, and a responsibility's run closes its own.
+   */
+  const leftUndone = async (
+    tenantId: string,
+    item: { payload: { question?: unknown } },
+    error: unknown,
+  ): Promise<void> => {
+    if (error instanceof HeadlessToolSuspension) return;
+    const asked = personQuestionSchema.safeParse(item.payload.question);
+    if (!asked.success || asked.data.initiator?.kind === "responsibility")
+      return;
+    await deps.board
+      ?.finished({
+        tenantId,
+        runRef: questionCardRef(asked.data),
+        stopped: true,
+        onlyUnsettled: true,
+      })
+      .catch((failed) => console.error("task projection failed", failed));
+  };
   /** One answer, if one is due. True when it was put back with its line, and the next may be. */
   const carryOne = async (): Promise<boolean> => {
     let putBack = false;
@@ -207,6 +231,7 @@ export function createPersonResponseTick(deps: {
           } catch (error) {
             // This was its only try, so it goes back now or never.
             if (await givenBack(tenantId).catch(() => false)) return;
+            await leftUndone(tenantId, item, error);
             await approvalQueue.release({
               kind: item.kind,
               key: item.key,

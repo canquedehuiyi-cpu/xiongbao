@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "../src/computer/headless-tools";
 import type { PipelineStepRunner } from "../src/pipeline/store";
 import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
@@ -20,7 +21,7 @@ import type { TurnRunner } from "../src/routines/runner";
 type Call = Parameters<TurnRunner>[0];
 const calls: Call[] = [];
 
-function channel(reply: () => Promise<{ replyText: string }>) {
+function channel(reply: () => ReturnType<TurnRunner>) {
   calls.length = 0;
   return createPipelineStepRunner({
     runTurn: async (input) => {
@@ -64,6 +65,17 @@ test("pipeline cancellation reaches the existing governed turn channel", async (
   expect(calls[0]?.signal).toBe(controller.signal);
   controller.abort();
   expect(calls[0]?.signal?.aborted).toBe(true);
+});
+
+test("a step stopped half-way fails: what it had said is not handed to the next step", async () => {
+  const runner = channel(async () => ({
+    replyText: "我先看看。",
+    stopped: true,
+  }));
+  expect(await runner(step())).toEqual({
+    status: "failed",
+    error: RUN_ENDED_EARLY,
+  });
 });
 
 /** A resumed step keeps its card, and the thread it was minted from is derived from that card's id. */

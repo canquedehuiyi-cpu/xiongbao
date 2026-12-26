@@ -9,6 +9,7 @@ import {
   test,
 } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { claimInLine, LEAVE_WITHIN_MS, linesOf } from "../src/approvals/lines";
 import { createPersonResponseTick } from "../src/approvals/person-response-sweep";
@@ -252,6 +253,13 @@ describe("work that names no line is named and put back the first time it is cla
         approvalContinuationRunner: async ({ ownerUserId, threadId }) => {
           expect(tenantFrame()).toBe(ownerUserId);
           await work(ownerUserId, threadId);
+          if (threadId.startsWith("silent-"))
+            throw new Error("The turn finished without saying anything.");
+          if (threadId.startsWith("again-"))
+            throw new HeadlessToolSuspension("Waiting for you.", {
+              kind: "approval",
+              approvalId: randomUUID(),
+            });
           return threadId.startsWith("stopped-")
             ? { replyText: "", stopped: true }
             : { replyText: "" };
@@ -442,6 +450,47 @@ describe("work that names no line is named and put back the first time it is cla
       true,
       undefined,
     ]);
+  });
+
+  test("an answer whose turn failed leaves no card at 进行中 with nobody on it; one that stopped to ask again still waits", async () => {
+    const id = await person("fails");
+    closed.length = 0;
+    for (const threadId of [`silent-${id}`, `again-${id}`]) {
+      const { question, ...rest } = answerTo(id, threadId);
+      await item("person.response", id, {
+        ...rest,
+        question: { ...question, runId: threadId },
+        threadId,
+      });
+    }
+    for (let pass = 0; pass < 3; pass++) {
+      await due();
+      await passes(one);
+    }
+    expect(ran).toHaveLength(2);
+    expect(closed).toEqual([{ runRef: `silent-${id}`, stopped: true }]);
+  });
+
+  test("an answer to a goal's question leaves the card to the goal, also when its turn fails", async () => {
+    const id = await person("goal");
+    closed.length = 0;
+    const { question, ...rest } = answerTo(id, `goal-${id}`);
+    await item("person.response", id, {
+      ...rest,
+      question: {
+        ...question,
+        initiator: { kind: "responsibility", id: randomUUID() },
+      },
+      threadId: question.threadId,
+    });
+    for (let pass = 0; pass < 3; pass++) {
+      await due();
+      await passes(one);
+    }
+    // Its turn is the goal's own, which this server has none of: it fails.
+    expect(ran).toEqual([]);
+    expect(logged).toHaveBeenCalled();
+    expect(closed).toEqual([]);
   });
 
   test("an answer its person's 熊宝 account was cut on is given back to them, not carried on", async () => {

@@ -11,6 +11,7 @@
  * PostgreSQL runner directly and have no counterpart elsewhere.
  */
 
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { toolSegmentsFor, turnTimeoutFor } from "@xiongbao/toolkit/limits";
 import type { TurnAnswered, TurnScope } from "@xiongbao/toolkit/ports";
 import {
@@ -164,13 +165,17 @@ export function createTurnRunner(
     try {
       return await run({ ...input, runId });
     } catch (error) {
-      // Stopped before it said a word: not a turn that looked and had nothing to say.
-      if (error instanceof EmptyTurnError)
-        await saidAll({
+      // Stopped before it said a word: not a turn that looked and had nothing to say, and not one to
+      // try again either, when its person stopped it.
+      if (
+        error instanceof EmptyTurnError &&
+        !(await saidAll({
           runId,
           ownerUserId: input.ownerUserId,
           agentId: input.agentId,
-        });
+        }))
+      )
+        return { replyText: RUN_ENDED_EARLY, stopped: true };
       throw error;
     }
   };

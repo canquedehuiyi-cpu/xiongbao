@@ -46,6 +46,8 @@ import { suspendTenant } from "../src/platform/store";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { DELIVER_TASK } from "../src/tasks/delivery-tools";
 import { createTaskProjector } from "../src/tasks/projector";
+import { createTaskRunner } from "../src/tasks/runner";
+import { createTaskTurn } from "../src/tasks/turn";
 import { isAccessRevoked } from "../src/tenant/access";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
@@ -480,6 +482,126 @@ test.each(HOW)(
   20_000,
 );
 
+test("一个字还没说，本人就点了停止：卡记成没做完，也不当成出错、过一会儿自己再做一遍", async () => {
+  const who = await person("mail");
+  const agent = new HalfSaid({ agentId: who.agentId });
+  agent.silent = true;
+  const turn = await halfWay(who, { agent });
+  await byHand(turn);
+  expect(await turn.ended).toBe(`做完了：${RUN_ENDED_EARLY}`);
+  expect((await cardOf(turn)).status).toBe("failed");
+});
+
+test("今日待办里开始的活，员工一个字还没说本人就点了停止：只开工一次", async () => {
+  const who = await person("mail");
+  const runner = new PostgresAgentRunner(database, board);
+  const threadId = `thread-${randomUUID()}`;
+  const started: HalfSaid[] = [];
+  const actorFor = async (id: string) => ({ id, role: "user" as const });
+  const lines: string[] = [];
+  const channels = {
+    create: async () => ({ id: "channel" }),
+    recordActivity: async (
+      _actor: unknown,
+      _channel: string,
+      line: { text: string },
+    ) => {
+      lines.push(line.text);
+    },
+    signalBusy: async () => {},
+  } as never;
+  const item = {
+    kind: "task.start",
+    key: "",
+    tenantId: who.id,
+    payload: {} as unknown,
+    attempts: 0,
+    free: true,
+    done: false,
+  };
+  const task = {
+    id: randomUUID(),
+    channelId: "channel",
+    agentId: who.agentId,
+    title: "整理本周进展",
+    why: null,
+    sourceLink: null,
+  };
+  const work = createTaskRunner({
+    database,
+    channels,
+    actorFor,
+    owner: "stopped-turns",
+    retryMs: 50,
+    queue: {
+      offer: async (offered: object) => {
+        Object.assign(item, offered);
+        return "queued";
+      },
+      claim: async () => {
+        if (!item.free || item.done || item.attempts > 1) return [];
+        item.free = false;
+        item.attempts += 1;
+        return [{ ...item }];
+      },
+      finish: async () => {
+        item.done = true;
+        return true;
+      },
+      release: async () => {
+        item.free = true;
+        return true;
+      },
+      renew: async () => true,
+    } as never,
+    store: { byItem: async () => task, locate: async () => task } as never,
+    scopeFor: async () =>
+      ({
+        ownerUserId: who.id,
+        channelId: "channel",
+        agentId: who.agentId,
+        threadId,
+      }) as never,
+    runTask: createTaskTurn({
+      channels,
+      actorFor,
+      runTurn: createTurnRunner({
+        admission: async ({ signal }) => signal ?? new AbortController().signal,
+        intelligence: lock,
+        runner: runner as never,
+        buildAgentFor: async () => {
+          const agent = new HalfSaid({ agentId: who.agentId });
+          agent.silent = true;
+          started.push(agent);
+          return agent;
+        },
+        toolsForTurn: async () => [],
+      }),
+    }),
+  });
+  await runAsTenant(who.id, () =>
+    work.startFromItem({
+      ownerUserId: who.id,
+      item: {
+        id: "item",
+        agentId: who.agentId,
+        title: task.title,
+        detail: "",
+      } as never,
+    }),
+  );
+  while (!started[0]) await Bun.sleep(20);
+  await started[0].said.promise;
+  await runAsTenant(who.id, () => runner.stop({ threadId }));
+  // 留够重来一遍的时间。
+  await Bun.sleep(500);
+  started[1]?.finish();
+  await work.idle();
+  expect(started).toHaveLength(1);
+  expect(item.done).toBe(true);
+  expect(lines.at(-1)).toContain(RUN_ENDED_EARLY);
+});
+
 test("转交出去的一跳，自己开的看板卡，本人点了停止：没做完", async () => {
   const hop = await halfWayHop(await person("mail"), true);
   await byHand(hop);
@@ -596,22 +718,31 @@ async function settledAs(
   return card;
 }
 
-test("问了本人以后、话没说完就被停下：卡停在等本人回答，答了照常接着做", async () => {
-  const who = await person("mail");
-  const agent = new HalfSaid({ agentId: who.agentId });
-  agent.asked = true;
-  const turn = await halfWay(who, { agent });
-  const key = await askedIn(turn);
-  await byHand(turn);
-  const parked = { status: "needs_action" as const, on: key };
-  expect(await settledAs(who, turn.runId, parked)).toEqual(parked);
+test.each([
+  ["本人点了停止", byHand],
+  ["管理员停用", suspended],
+])(
+  "问了本人以后、话没说完就被停下，%s：卡停在等本人回答，答了照常接着做",
+  async (_, stop) => {
+    const who = await person("mail");
+    const agent = new HalfSaid({ agentId: who.agentId });
+    agent.asked = true;
+    const turn = await halfWay(who, { agent });
+    const key = await askedIn(turn);
+    await stop(turn);
+    // 问题已经交给本人了，这一轮不算没做成：自己开卡的定时任务也不会把等着回答的卡记成失败。
+    expect(await turn.ended).toBe("做完了：我先看看");
+    const parked = { status: "needs_action" as const, on: key };
+    expect(await settledAs(who, turn.runId, parked)).toEqual(parked);
 
-  await runAsTenant(who.id, () => questions.respond(who.id, key, "main"));
-  expect(await waitingOn(who, turn.runId)).toEqual({
-    status: "running",
-    on: null,
-  });
-});
+    await runAsTenant(who.id, () => questions.respond(who.id, key, "main"));
+    expect(await waitingOn(who, turn.runId)).toEqual({
+      status: "running",
+      on: null,
+    });
+  },
+  20_000,
+);
 
 test("还在说话时本人就答了，这一轮让位给下一轮：卡不算失败", async () => {
   const who = await person("mail");

@@ -136,10 +136,11 @@ export async function saidAll(run: {
 }): Promise<boolean> {
   // 不是这个进程的对话运行器跑的，这里没有。
   const ending = endings.get(run.runId)?.ending;
-  if (ending === "whole") return true;
+  // 停下以前已经把问题交给了本人：这一轮要说的说完了，剩下的等他答了再做。
+  if (ending === "whole" || ending?.asked) return true;
   if (await endedAtCut(run.ownerUserId, run.runId)) throw new AccountCutError();
   if (!ending) return true;
   if (ending.accessLost || (await isBotPaused(run.ownerUserId, run.agentId)))
     throw new Error("The headless turn was cancelled.");
-  return !leftShort(ending);
+  return false;
 }

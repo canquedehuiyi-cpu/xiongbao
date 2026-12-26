@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Message } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import {
   EmptyTurnError,
   settle,
@@ -379,6 +380,22 @@ test("被挡回的交付不算交付；续跑已经开始，空轮也不再从�
   expect(loop.row.status).toBe("completed");
   expect(loggedTypes()).toContain("approval-continuation-ended");
   expect(loggedTypes()).not.toContain("approval-resume-error");
+});
+
+test("续跑到一半被本人停下：协作流程的这一步算没做成，后面的不拿说了一半的话接着做", async () => {
+  const loop = resumeLoop(async (turn) => {
+    turn.onStarted?.();
+    return { replyText: "我先看看", stopped: true };
+  });
+  await loop.tick();
+  expect(loop.crew).toEqual([
+    {
+      tenantId: OWNER,
+      runId: "crew-run",
+      error: RUN_ENDED_EARLY,
+      drive: false,
+    },
+  ]);
 });
 
 test("团队的后续步骤在这次决定收尾之后才接着做，做多久都不占着它的队列项", async () => {
