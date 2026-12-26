@@ -102,10 +102,11 @@ export function createAccountService(deps: {
   let last = 0;
   /**
    * 「什么时候问的、什么时候记下的」用的钟：每次都比上次晚，同一毫秒里的两次也排得出先后。两个进程的还可能
-   * 落在同一毫秒，那时以停用为准（见 {@link settle}），下次核对再放。
+   * 落在同一毫秒，那时以停用为准（见 {@link settle}），下次核对再放。机器的钟被往回拨了就跟着它走。
    */
   const tick = () => {
-    last = Math.max(last + 1, now().getTime());
+    const at = now().getTime();
+    last = at <= last && last - at < 1_000 ? last + 1 : at;
     return new Date(last);
   };
 
