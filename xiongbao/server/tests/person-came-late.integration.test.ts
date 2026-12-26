@@ -121,10 +121,17 @@ const SAYS = {
   不说话: "",
 };
 type Says = keyof typeof SAYS;
-type Calls = "请他来" | "请他登录" | "打开网页" | "看一眼" | "发邮件";
-type Move = Says | Calls | "交图";
+type Calls =
+  | "请他来"
+  | "请他登录"
+  | "打开网页"
+  | "看一眼"
+  | "更新计划"
+  | "发邮件";
+type Move = Says | Calls | "交图" | "模型断了";
 const CALLS: Record<Calls, [name: string, args: object]> = {
   看一眼: ["computer_snapshot", {}],
+  更新计划: ["update_plan", { items: [] }],
   发邮件: ["mail_send", { to: "客户" }],
   请他来: ["computer_request_help", { reason: "请登录" }],
   请他登录: ["computer_request_sign_in", { site: "https://shop.example.test" }],
@@ -145,6 +152,11 @@ class Scripted extends AbstractAgent {
     const move = script?.moves[script.played];
     if (!script || !move) throw new Error("剧本里没有这一轮");
     script.played += 1;
+    if (move === "模型断了")
+      return from([
+        { type: EventType.RUN_STARTED, threadId, runId },
+        { type: EventType.RUN_ERROR, message: "429 Too Many Requests" },
+      ] as BaseEvent[]);
     const messageId = randomUUID();
     const toolCallId = `call-${messageId}`;
     const says = (delta: string) => [
@@ -317,6 +329,14 @@ async function start(
           did.发邮件 += 1;
           return { ok: true };
         },
+      },
+      {
+        definition: {
+          name: "update_plan",
+          description: "列计划",
+          parameters: { type: "object", properties: {} },
+        },
+        execute: async () => "已更新计划：2 项，完成 0 项。",
       },
       ...createHeadlessComputerTools({
         gateway,
@@ -705,6 +725,11 @@ async function start(
     abort: () => own(() => pipeline.abort({ tenantId: id, runId })),
     handled: () =>
       own(() => pipeline.resume({ tenantId: id, runId, output: "我处理完了" })),
+    skipped: () =>
+      own(async () => {
+        await pipeline.skip({ tenantId: id, runId, stepId: "one" });
+        await pipeline.advance({ tenantId: id, runId });
+      }),
     signsIn: () =>
       own(async () => {
         const [asked] = await database
@@ -782,6 +807,12 @@ describe("没等到本人，已经记成没做完的卡", () => {
     expect(await s.look()).toMatchObject(DONE);
   }, 30_000);
 
+  test("他不批准，员工更新一下计划、说没做成：没做完，不说成待查收", async () => {
+    const s = await start("自动任务", ["更新计划", "说没做成"], true);
+    await s.carriesOn(() => s.approve("deny"));
+    expect(await s.look()).toEqual(FAILED);
+  }, 30_000);
+
   test("自动任务先批准、又请他来，没等到：记没做完，不说成待查收", async () => {
     const s = await start("自动任务", ["请他来", "说没做成"], true);
     await s.carriesOn(s.approve);
@@ -791,25 +822,44 @@ describe("没等到本人，已经记成没做完的卡", () => {
   }, 30_000);
 });
 
-describe("他来了，员工做了一件事、一个字没说就停了", () => {
+describe("他来了，员工接着做到一半停了", () => {
   test.each([
-    ["自动任务", { ...DONE, 交了: false }],
-    ["群组流程", { ...PARKED, 卡: "awaiting_review", 写着: wentOnNote("") }],
+    ["自动任务", "不说话", { ...DONE, 交了: false }],
+    [
+      "群组流程",
+      "不说话",
+      { ...PARKED, 卡: "awaiting_review", 写着: wentOnNote("") },
+    ],
+    ["自动任务", "模型断了", FAILED],
   ] as const)(
-    "%s：不从头再做一遍，做成没有请本人看",
-    async (kind, then) => {
-      const s = await start(kind, [
-        "请他来",
-        "发邮件",
-        "不说话",
-        "发邮件",
-        "不说话",
-      ]);
+    "%s，发过邮件以后%s：不从头再做一遍，请本人看",
+    async (kind, stops, then) => {
+      const s = await start(kind, ["请他来", "发邮件", stops, "发邮件", stops]);
       await s.carriesOn(s.answers("completed"));
       await s.answers("completed")();
       await Bun.sleep(100);
       expect(s.did.发邮件).toBe(1);
       expect(await s.look()).toEqual(then);
+    },
+    30_000,
+  );
+
+  test.each(["自动任务", "群组流程"] as const)(
+    "%s，只看过页面模型就断了：什么也没做过，自己再试，做成了",
+    async (kind) => {
+      const s = await start(kind, [
+        "请他来",
+        "看一眼",
+        "模型断了",
+        "发邮件",
+        "说发好了",
+      ]);
+      for (let tick = 0; tick < 2; tick += 1) {
+        await s.answers("completed")();
+        await Bun.sleep(100);
+      }
+      expect([s.did.发邮件, s.script.played]).toEqual([1, 5]);
+      expect(await s.look()).toMatchObject({ 卡: "awaiting_review" });
     },
     30_000,
   );
@@ -862,14 +912,21 @@ describe("群组流程的一步停着等本人", () => {
     30_000,
   );
 
-  test("他自己做完、点了「我处理完了」，再交还电脑：员工不再做一遍", async () => {
-    const s = await start("群组流程", ["请他来", "发邮件", "说发好了"]);
-    await s.handled();
-    await s.answers("completed")();
-    await Bun.sleep(200);
-    expect([s.did.发邮件, s.script.played]).toEqual([0, 1]);
-    expect(await s.look()).toMatchObject({ 流程: "done" });
-  }, 30_000);
+  test.each([
+    ["自己做完、点了「我处理完了」", "handled"],
+    ["跳过了这一步", "skipped"],
+  ] as const)(
+    "他%s，再交还电脑：员工不再做一遍",
+    async (_name, by) => {
+      const s = await start("群组流程", ["请他来", "发邮件", "说发好了"]);
+      await s[by]();
+      await s.answers("completed")();
+      await Bun.sleep(200);
+      expect([s.did.发邮件, s.script.played]).toEqual([0, 1]);
+      expect(await s.look()).toMatchObject({ 流程: "done" });
+    },
+    30_000,
+  );
 
   test("他来了，员工接着做时又停在他正占着的电脑前：也写明", async () => {
     const s = await start("群组流程", ["请他登录", "打开网页", "交图"]);

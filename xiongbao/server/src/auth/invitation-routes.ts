@@ -16,6 +16,7 @@ const REFUSALS: Record<InvitationRefusal, string> = {
   has_account: "这个邮箱已经有账号了，直接登录就行。",
   access_removed:
     "这个人的访问权限已经停用。请先在下面的名单里恢复，再让对方登录。",
+  sender_out: "你的账号刚被停用，或者已经不是管理员，邀请没有发出。",
 };
 
 /** A row id. Anything else is not one, and would only make the database complain. */

@@ -46,6 +46,11 @@ const REFUSALS: Record<
     status: 409,
     error: "这个熊宝账号已经属于另一个账户，不能再绑定到这里。",
   },
+  account_closed: {
+    status: 409,
+    error:
+      "这个熊宝账号在这里开过一个账户，后来由本人注销了。请联系管理员恢复那个账户，再来绑定。",
+  },
   account_in_use: {
     status: 409,
     error:
@@ -58,6 +63,7 @@ const ENDED: ReadonlySet<LinkRefusal> = new Set([
   "expired",
   "already_linked",
   "account_taken",
+  "account_closed",
   "account_in_use",
 ]);
 

@@ -66,6 +66,7 @@ import { createDeviceChannel } from "../src/devices/channel";
 import { createDeviceQueue } from "../src/devices/queue";
 import { createDeviceStore } from "../src/devices/store";
 import { createProfileStore } from "../src/people/profile";
+import { SELF_CLOSURE } from "../src/people/self-closure";
 import { createPeopleStore } from "../src/people/store";
 import { createPhoneMcpRoutes } from "../src/phone-tasks/mcp-routes";
 import { createPhoneTaskRunner } from "../src/phone-tasks/runner";
@@ -1193,6 +1194,42 @@ test("管理员停用的新工作区不会借绑定绕过去", async () => {
   const user = await ready(id);
   expect((await user.confirm()).code).toBe("account_taken");
   expect(await holderOf(id)).toBe(stopped);
+});
+
+test("本人注销过的工作区用过的：说清已经有内容、绑不了，不叫他去请管理员恢复", async () => {
+  const id = newAccount();
+  await browser().enter(ticketFor(id));
+  const closed = (await holderOf(id)) ?? "";
+  await asPlatform(() =>
+    database
+      .insert(userInstructions)
+      .values({ userId: closed, instructions: "叫我老王" }),
+  );
+  await suspendTenant(database, closed, { id: SELF_CLOSURE });
+  const user = await ready(id);
+  expect((await user.confirm()).code).toBe("account_in_use");
+  expect(await holderOf(id)).toBe(closed);
+});
+
+test("本人注销过的空工作区不让出账号，说清要请管理员恢复；恢复以后照常绑", async () => {
+  const id = newAccount();
+  await browser().enter(ticketFor(id));
+  const closed = (await holderOf(id)) ?? "";
+  await suspendTenant(database, closed, { id: SELF_CLOSURE });
+  const user = await ready(id);
+  expect(await user.confirm()).toMatchObject({
+    status: 409,
+    code: "account_closed",
+  });
+  expect(await holderOf(id)).toBe(closed);
+  // 这次绑定就此结束，不留着反复点。
+  expect((await user.status()).pending).toBeNull();
+
+  await restoreTenant(database, closed);
+  await user.start();
+  await user.enter(ticketFor(id));
+  expect((await user.confirm()).status).toBe(200);
+  expect(await holderOf(id)).toBe(user.id);
 });
 
 test("重复点、几个请求一起确认，只绑一次，答的都一样", async () => {
@@ -2546,10 +2583,20 @@ test("断开前的登录不会复活：账号恢复、注销后改绑新的，�
       expect(await open.whoAmI()).toBe(user.id);
     const run = randomUUID();
     noteRunEndsWithAccount(run, user.id);
+    const accepted = Date.now();
     expect(await endedAtCut(user.id, run)).toBe(false);
+    await Bun.sleep(5);
+    // 断开它的是旧版本：没有记下时刻。
+    const unnoted = () =>
+      asPlatform(() =>
+        database
+          .delete(verifications)
+          .where(eq(verifications.id, `xiongbao-account-cut:${user.id}`)),
+      );
     if (next === "恢复") {
       aigc.accounts.set(id, { userName: "小王", disabled: true });
       await service.check(id);
+      await unnoted();
       aigc.accounts.set(id, { userName: "小王", disabled: false });
       expect(await service.check(id)).toBe("active");
     } else {
@@ -2561,6 +2608,7 @@ test("断开前的登录不会复活：账号恢复、注销后改绑新的，�
         expired: true,
       });
       await service.check(id);
+      await unnoted();
       await back.signIn(user.email);
       expect((await back.start()).status).toBe(200);
       expect(await back.enter(ticketFor(other))).toBe(CONFIRM_PAGE);
@@ -2571,6 +2619,8 @@ test("断开前的登录不会复活：账号恢复、注销后改绑新的，�
     for (const old of [user, page, phone])
       expect(await old.whoAmI()).toBeUndefined();
     expect(await endedAtCut(user.id, run)).toBe(true);
+    // 别的进程不认得这一轮，只能照凭证上收下的时刻问。
+    expect(await endedAtCut(user.id, randomUUID(), accepted)).toBe(true);
     await phone.signIn(user.email);
     expect(await phone.whoAmI()).toBe(user.id);
   }

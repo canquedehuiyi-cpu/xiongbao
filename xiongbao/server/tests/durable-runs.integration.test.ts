@@ -52,6 +52,7 @@ import { asPersonChat } from "../src/threads/unattended-card";
 import { createWorkQueue } from "../src/work/queue";
 import {
   configureSignIn,
+  NOT_STARTED_CUT_REASON,
   QUEUED_CUT_REASON,
   stopQueuedTurns,
 } from "../src/xiongbao-account/sign-in";
@@ -625,9 +626,11 @@ test("网页上的对话赶在断开那一下，登录已经查不到了：不�
         }),
     );
   const lost = chat({ userId: "", via: "unknown" });
-  await until(async () => lost.refused !== undefined);
-  expect(lost.refused).toBeInstanceOf(ThreadUnavailableError);
-  expect(lost.seen).toEqual([]);
+  await until(async () => lost.ended);
+  // 员工那一轮的话（`d0`）一句也没有，只有写明没交给员工的那一句。
+  expect(
+    lost.seen.flatMap((event) => (event as { delta?: string }).delta ?? []),
+  ).toEqual([NOT_STARTED_CUT_REASON]);
   const mail = chat({ userId: who.id, via: "own" });
   await until(async () => mail.seen.length > 0);
   await mail.end();

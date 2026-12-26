@@ -264,6 +264,7 @@ tests/channel-summary.integration.test.ts
 tests/channel-titler.test.ts
 tests/channel-turn-work.integration.test.ts
 tests/channel-work.integration.test.ts
+tests/chat-app-accepted.test.ts
 tests/chat-server-computer-tools-config.test.ts
 tests/chat-server-tools.integration.test.ts
 tests/chat-turn-notice.integration.test.ts

@@ -181,6 +181,32 @@ describe("signInWithEmailDomain", () => {
     expect(asked).toBe(resume);
   });
 
+  /** Whoever the company sends and we turn away has to land where it is said why, never on the home page. */
+  test("names the sign-in screen for a refusal, or the page it was given", async () => {
+    const named: string[] = [];
+    const start = async (input: { errorCallbackURL: string }) => {
+      named.push(input.errorCallbackURL);
+      return {};
+    };
+    const resume = "http://localhost:3010/tasks/1";
+    const refusedTo = "http://localhost:3010/sign?redirect=%2Ftasks%2F1";
+
+    await signInWithEmailDomain("someone@company.com", start);
+    await signInWithEmailDomain("someone@company.com", start, resume);
+    await signInWithEmailDomain(
+      "someone@company.com",
+      start,
+      resume,
+      refusedTo,
+    );
+
+    expect(named).toEqual([
+      "http://localhost:3010/sign",
+      "http://localhost:3010/sign",
+      refusedTo,
+    ]);
+  });
+
   test("throws what the client said when it refuses", async () => {
     const refuse = async () => ({
       error: { message: "That domain is registered to another tenant." },

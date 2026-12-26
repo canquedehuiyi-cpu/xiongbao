@@ -28,6 +28,12 @@ const frames = new AsyncLocalStorage<{
  */
 export const workSince = (): number => frames.getStore()?.since ?? Date.now();
 
+/**
+ * 在一次网页请求里叫起来、请求答完了还一直开着的（聊天软件的长连接）：以后从它进来的，不算那次请求的，收下的时刻和登录
+ * 都各算各的。
+ */
+export const outsideRequest = <T>(work: () => T): T => frames.exit(work);
+
 /** 一个网页请求里做的事，都算这次登录的。用到时才查，一个请求最多查一次。 */
 export function withSignInFrame<T>(
   read: () => Promise<SignInFrame>,

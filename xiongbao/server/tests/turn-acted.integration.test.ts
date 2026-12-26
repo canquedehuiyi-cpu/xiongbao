@@ -4,13 +4,17 @@
  */
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { type BaseEvent, EventType } from "@ag-ui/client";
+import { Glob } from "bun";
 import { eq } from "drizzle-orm";
+import { DEFERRED_TOOLS, TOOL_BRIEFS } from "../src/agents/prompt-slim";
+import { DESKTOP_WRITE_TOOLS } from "../src/approvals/desktop-policy";
 import { createDatabase } from "../src/db/client";
 import { users } from "../src/db/schema";
 import { mcpServers, mcpTools } from "../src/db/schema/plugins";
 import { toolNameFor } from "../src/plugins/store-helpers";
-import { mayHaveActed } from "../src/tasks/acted";
+import { changesNothing, mayHaveActed } from "../src/tasks/acted";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -72,10 +76,24 @@ test.each([
       "host_read_file",
       "host_list_files",
       "web_fetch",
+      "acp/read",
+      "mcp__routines__list_triggers",
       app("search"),
     ].flatMap((name) => called(name)),
     false,
   ],
+  [
+    "只更新了计划、记了记忆、找了工具、爬了公开网页",
+    [
+      "update_plan",
+      "accept_task",
+      "save_observed_memory",
+      "search_tools",
+      "web_crawl",
+    ].flatMap((name) => called(name)),
+    false,
+  ],
+  ["下载了文件", called("computer_download_file"), true],
   ["应用的动作，名字长得要截短", called(app(LONG)), false],
   ["点了网页", called("computer_click"), true],
   ["在电脑上写了文件", called("host_write_file"), true],
@@ -89,8 +107,99 @@ test.each([
     called(app("send"), JSON.stringify({ ok: false, error: "没发出去" })),
     false,
   ],
+  [
+    "发出去了，没等到确认",
+    called(
+      "computer_click",
+      JSON.stringify({ ok: false, error: "超时", outcomeUnknown: true }),
+    ),
+    true,
+  ],
 ] as [string, BaseEvent[], boolean][])("%s", async (_name, events, acted) => {
   expect(await runAsTenant(owner, () => mayHaveActed(database, events))).toBe(
     acted,
   );
+});
+
+/** 做成了就算可能改动了什么的，说不准的也在这里。 */
+const ACTS = new Set([
+  "cancel_follow_up",
+  "check_video",
+  "complete_goal",
+  "computer_app_call",
+  "computer_app_enable",
+  "computer_click",
+  "computer_desktop_click",
+  "computer_desktop_click_at",
+  "computer_desktop_clipboard_write",
+  "computer_desktop_drag",
+  "computer_desktop_focus",
+  "computer_desktop_key",
+  "computer_desktop_launch",
+  "computer_desktop_scroll",
+  "computer_desktop_type",
+  "computer_edit_file",
+  "computer_key",
+  "computer_run_command",
+  "computer_type",
+  "computer_write_file",
+  "create_goal",
+  "create_trigger",
+  "delete_trigger",
+  "deliver_task",
+  "generate_image",
+  "generate_video",
+  "git_branch",
+  "git_commit",
+  "host_run_command",
+  "host_write_file",
+  "message_bot",
+  "open_pull_request",
+  "pause_goal",
+  "pause_trigger",
+  "plan_project_wiki",
+  "post_to_group",
+  "render_chart",
+  "resume_goal",
+  "resume_trigger",
+  "run_goal",
+  "run_subagent",
+  "schedule_follow_up",
+  "update_goal",
+  "write_project_wiki_page",
+]);
+
+/**
+ * 长得像工具、用不着归类的：把一句话读成规则时要模型填的表、语音通话自己的工具、批准卡上的名字，和后台看一看时的三个
+ * （那种运行没有卡，也不找本人到电脑前）。
+ */
+const NOT_SORTED =
+  /_reading$|^(?:ask_agent|computer_desktop_session|suggest_next_step|clear_next_step|form_memory)$/;
+
+test("自带的每个工具都归了类：做成了算不算做了事", async () => {
+  const names = new Set([
+    ...Object.keys(DEFERRED_TOOLS),
+    ...Object.keys(TOOL_BRIEFS),
+    ...DESKTOP_WRITE_TOOLS,
+  ]);
+  const root = join(import.meta.dir, "../..");
+  for (const dir of ["server/src", "toolkit/src", "shared"])
+    for (const file of new Glob("**/*.ts").scanSync(join(root, dir))) {
+      // 接进来的应用、招聘和例行任务两个自带应用，按应用目录和列出来时登记的算。
+      if (/\.test\.ts$|^db\/|^plugins\/|node_modules/.test(file)) continue;
+      const source = await Bun.file(join(root, dir, file)).text();
+      for (const [, named, constant, made] of source.matchAll(
+        /\bname: "([a-z]+(?:_[a-z]+)+)",\s(?=[\s\S]{0,900}?\b(?:description|parameters|inputSchema)\b)|\bconst \w*TOOL\w*(?:: \w+)? =\s+"([a-z]+(?:_[a-z]+)+)"|\btool\(\s*"([a-z]+(?:_[a-z]+)+)"/g,
+      ))
+        names.add((named ?? constant ?? made) as string);
+    }
+  const unsorted = [...names].filter(
+    (name) =>
+      !NOT_SORTED.test(name) && !ACTS.has(name) && !changesNothing(name),
+  );
+  // 新加的工具：只看、只问本人、只记自己进度的写进 `tasks/acted.ts`，其余写进上面的 ACTS。
+  expect(unsorted).toEqual([]);
+  expect([...ACTS].filter(changesNothing)).toEqual([]);
+  // 找法本身没坏。
+  expect(names.size).toBeGreaterThan(80);
 });

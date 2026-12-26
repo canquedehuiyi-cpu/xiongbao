@@ -10,7 +10,7 @@ import {
   type RunAgentResult,
 } from "@ag-ui/client";
 import { eq, inArray } from "drizzle-orm";
-import { EMPTY } from "rxjs";
+import { EMPTY, lastValueFrom } from "rxjs";
 import {
   mintedAt,
   mintRunAssertion,
@@ -53,7 +53,11 @@ import {
   withSignInFrame,
   withWorkSignIn,
 } from "../src/tenant/sign-in-frame";
-import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import {
+  PostgresAgentRunner,
+  whenRunPersisted,
+} from "../src/threads/postgres-runner";
+import { asPersonChat } from "../src/threads/unattended-card";
 import { createWorkQueue } from "../src/work/queue";
 import { accountEmail } from "../src/xiongbao-account/identity";
 import {
@@ -61,6 +65,7 @@ import {
   createSignInOfWork,
   endedAtCut,
   markedAtCut,
+  NOT_STARTED_CUT_REASON,
   noteCutAt,
   noteRunEndsWithAccount,
   pauseAccountWork,
@@ -334,6 +339,100 @@ test.each([
     else expect(outcome).toBe("我先看看");
   },
 );
+
+/** 本人在网页对话里发一句，`meanwhile`：收下以后、开始以前发生的事。答这段对话里留下的话。 */
+async function sentFromPage(
+  who: { id: string; agentId: string },
+  via: SignedInWith,
+  meanwhile: () => Promise<void>,
+  threadId = `thread-${randomUUID()}`,
+) {
+  const agent = new HalfSaid({ agentId: who.agentId });
+  const messages = [
+    { id: randomUUID(), role: "user" as const, content: "查一下订单" },
+  ];
+  agent.setMessages(messages);
+  agent.finish();
+  const runId = randomUUID();
+  // 开跑以前要问的那几件事，问到这里时。
+  const runner = new PostgresAgentRunner(
+    database,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async () => {
+      await meanwhile();
+      return null;
+    },
+  );
+  const input = {
+    threadId,
+    runId,
+    messages,
+    state: {},
+    tools: [],
+    context: [],
+    forwardedProps: {},
+  };
+  const refused = await runAsTenant(who.id, () =>
+    withSignInFrame(
+      async () => ({ userId: who.id, via }),
+      () =>
+        asPersonChat(() =>
+          lastValueFrom(runner.run({ threadId, agent, input })),
+        ),
+    ),
+  ).then(
+    () => null,
+    (error: Error) => error.message,
+  );
+  await whenRunPersisted(runId);
+  const [row] = await runAsTenant(who.id, () =>
+    database.select().from(threads).where(eq(threads.id, threadId)),
+  );
+  const said = ((row?.messagesSnapshot ?? []) as { content: string }[]).map(
+    ({ content }) => content,
+  );
+  return { ran: agent.ran, refused, said };
+}
+
+test.each([
+  ["凭熊宝登录", "xiongbao", "断开着", true],
+  ["凭熊宝登录", "xiongbao", "又恢复了", true],
+  ["凭邮箱登录", "own", "又恢复了", false],
+] as const)(
+  "网页对话里%s（%s）刚发的一句，还没开始就断开，%s：说的话留在对话里；没做的写明没有交给员工",
+  async (_, via, then, stops) => {
+    const who = await person();
+    expect(
+      await sentFromPage(who, via, () =>
+        then === "又恢复了" ? cutAndBack(who.id) : setCut(who.id),
+      ),
+    ).toEqual({
+      ran: !stops,
+      refused: null,
+      said: ["查一下订单", stops ? NOT_STARTED_CUT_REASON : "我先看看"],
+    });
+  },
+);
+
+test("同一段对话里凭邮箱登录交代的正在做，又凭熊宝发了一句，还没开始就断开：正在做的不被它顶掉", async () => {
+  const who = await person();
+  const first = await halfSaid(who, (work) =>
+    withWorkSignIn(who.id, "own", work),
+  );
+  const second = await sentFromPage(
+    who,
+    "xiongbao",
+    () => cutAndBack(who.id),
+    `thread-${first.runId}`,
+  );
+  expect(second.ran).toBe(false);
+  expect(second.refused).toBe(QUEUED_CUT_REASON);
+  first.agent.finish();
+  expect(await first.ended).toBe("我先看看");
+});
 
 test.each([
   ["刚收下", "xiongbao", "failed"],

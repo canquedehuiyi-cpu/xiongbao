@@ -1,6 +1,5 @@
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
-import { askedForAToolBefore } from "@xiongbao/toolkit/run-turn";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { workVoided } from "../agents/lifecycle";
 import { arrangedBy } from "../approvals/arranged-by";
@@ -38,6 +37,7 @@ import {
   runCalledOff,
 } from "../pipeline/parked";
 import { endAnsweredRun } from "../responsibilities/account-cut";
+import { mayHaveActedBefore } from "../tasks/acted";
 import type { TaskProjector } from "../tasks/projector";
 import {
   currentSignIn,
@@ -61,7 +61,7 @@ import {
 import { signInToolResult } from "./service";
 import type { SignInRequestRecord } from "./types";
 
-/** Said of a turn that was carried on, used its tools, and then stopped without a word of how it went. */
+/** Said of a turn that was carried on, did something, and then stopped without a word of how it went. */
 export const STOPPED_HALF_WAY =
   "员工接着往下做了，但没说做成没有就停了。有的动作可能已经做成，请先看看做到哪了，再决定要不要重新交代。";
 
@@ -190,8 +190,8 @@ export function createWaitResumer(deps: {
       return;
     }
     const snapshot = parseApprovalContinuation(answer.continuation);
-    // Its person called the crew's run off while it waited, or did the step themselves and moved the run
-    // on: nothing of it goes on, and its card stays.
+    // Its person called the crew's run off while it waited, or did the step themselves or skipped it and
+    // moved the run on: nothing of it goes on, and its card stays.
     const crewRunId = crewRunOf(snapshot.initiator);
     const runRef = snapshot.cardRef ?? snapshot.runId;
     if (
@@ -284,8 +284,9 @@ export function createWaitResumer(deps: {
       if (error instanceof HeadlessToolSuspension) stoppedAgain = error;
       else if (error instanceof AccountCutError) cut = error.message;
       else {
-        // What it did before it stopped stays done, so it is not carried on again from the same place.
-        halfWay = askedForAToolBefore(error) === true;
+        // What it did before it stopped stays done, so it is not carried on again from the same place. One
+        // that only looked is: a model that was busy for a moment must not cost its person the work.
+        halfWay = await mayHaveActedBefore(deps.database, error);
         gaveUp = halfWay ? STOPPED_HALF_WAY : deps.failedUnheard?.(error);
         if (!gaveUp) throw error;
         console.error(

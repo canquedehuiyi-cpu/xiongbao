@@ -38,10 +38,10 @@ import {
 } from "@/lib/auth/invitation";
 import { resumeUrlFor, verifierPathFor } from "@/lib/auth/resume";
 import { safeReturnPath } from "@/lib/auth/return-to";
-import { signInRefusal } from "@/lib/auth/sign-in-refusal";
+import { signInRefusal, takeRefusal } from "@/lib/auth/sign-in-refusal";
 import { appConfig } from "@/lib/generated/application-config";
 import { legalSummaryQueryOptions } from "@/lib/legal/queries";
-import { searchTextEntry } from "@/lib/search-text";
+import { searchText, searchTextEntry } from "@/lib/search-text";
 import { queryClient } from "@/query-client";
 import {
   type AuthProviderId,
@@ -101,7 +101,7 @@ export const Route = createFileRoute("/sign")({
    * this route, which is a lot of ripple for a parameter only the verifier sets.
    *
    * `?invited=` is who an invitation link is for (`invitationFrom`), and `?error=` the reason a provider's
-   * sign-in was refused (`signInRefusal`).
+   * sign-in was refused (`signInRefusal`), which may come inside one of the others (`takeRefusal`).
    */
   validateSearch: (
     search: Record<string, unknown>,
@@ -113,15 +113,17 @@ export const Route = createFileRoute("/sign")({
     error?: string;
   } => {
     const problem = accountProblem(search.account);
-    // 登录完回去的那一页：只留本站的相对路径（`safeReturnPath`），别的当没有。
-    const back = safeReturnPath(
-      searchTextEntry("redirect", search.redirect).redirect,
-    );
+    const flow = takeRefusal(searchText(search.flow_id));
+    const target = takeRefusal(searchText(search.redirect));
+    // 登录完回去的那一页：只留本站的相对路径（`safeReturnPath`），别的当没有。原因拿走以后只剩首页的也要
+    // 写明是首页：不写的键，路由会照地址里原来的给。
+    const back =
+      safeReturnPath(target.value) ?? (target.error ? "/" : undefined);
     return {
-      ...searchTextEntry("flow_id", search.flow_id),
+      ...searchTextEntry("flow_id", flow.value),
       ...(back ? { redirect: back } : {}),
       ...searchTextEntry("invited", search.invited),
-      ...searchTextEntry("error", search.error),
+      ...searchTextEntry("error", search.error ?? target.error ?? flow.error),
       ...(problem ? { account: problem } : {}),
     };
   },
@@ -287,12 +289,14 @@ function SignScreen() {
     submission.preventDefault();
     setError(null);
     setOpening("sso");
+    keepInvitation(invitation);
 
     try {
       await signInWithEmailDomain(
         email,
         undefined,
         callbackFor(window.location.origin),
+        refusedTo(window.location.origin),
       );
     } catch (caughtError) {
       setError(
