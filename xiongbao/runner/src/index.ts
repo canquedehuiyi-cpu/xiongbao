@@ -1173,7 +1173,7 @@ const LOOK_EVERY_MS = 2_000;
 /** How long files that are in use when the app starts are waited for, before a person is asked. */
 const IN_USE_WAIT_MS = 60_000;
 const ANOTHER_STARTED =
-  "另一个设备端接着用这台电脑上的文件，所以这一个停下来了。";
+  "另一个设备端要用这台电脑上的文件，所以这一个停下来了。";
 /** Before what went wrong with a pairing, where another runner served until it was asked to end. */
 const STOPPED_FOR_THIS =
   "原来在运行的设备端已经停下，好让这一次连接。这次没有连上，要接着用原来的账号，请不带 --pair 重新启动设备端。";
@@ -1651,14 +1651,17 @@ async function handleFrame(
 /** Not SIGHUP where it was turned off before the start (`nohup`): answering it would turn it on again. */
 function stopSignals(): NodeJS.Signals[] {
   if (process.platform === "win32") return ["SIGINT", "SIGTERM"];
+  // Both write the ignored signals as a hexadecimal mask, the first signal, SIGHUP, last. What cannot
+  // be read counts as not ignored: then nothing this one started outlives it.
   const hangupIgnored = () => {
-    // `nohup` sends both of them elsewhere; `| tee` and `>` leave one on the terminal.
-    if (process.platform !== "linux")
-      return !process.stdout.isTTY && !process.stderr.isTTY;
-    const mask = /^SigIgn:\s*[0-9a-f]*([0-9a-f])$/m.exec(
-      readFileSync("/proc/self/status", "utf8"),
-    )?.[1];
-    return mask !== undefined && (Number.parseInt(mask, 16) & 1) === 1;
+    const said =
+      process.platform === "linux"
+        ? /^SigIgn:(.*)$/m.exec(readFileSync("/proc/self/status", "utf8"))?.[1]
+        : Bun.spawnSync(["/bin/ps", "-o", "ignored=", "-p", `${process.pid}`], {
+            stderr: "ignore",
+          }).stdout.toString();
+    const last = /^\s*[0-9a-f]*([0-9a-f])\s*$/i.exec(said ?? "")?.[1];
+    return last !== undefined && (Number.parseInt(last, 16) & 1) === 1;
   };
   return [
     "SIGINT",

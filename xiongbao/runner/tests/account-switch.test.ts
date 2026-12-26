@@ -29,6 +29,13 @@ afterEach(async () => {
 });
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
+/** For a command that is the same in PowerShell and in bash: writes a line where it runs, then waits. */
+const SLOW = join(scratch, "slow.js");
+writeFileSync(
+  SLOW,
+  'require("node:fs").appendFileSync("ran.txt", "ran\\n"); setTimeout(() => {}, 30_000);',
+);
+
 type Folder = { ref: string; name: string; path: string; mode?: string };
 type Reply = {
   ok: boolean;
@@ -326,7 +333,7 @@ test("a runner that was left running for the first account ends before the compu
   expect(pc.server.online("jia")).toBe(false);
   expect(pc.told("yi")).toEqual(NOTHING);
   await pc.addFolder("乙的", pc.folder("yi", "乙的内容"));
-  expect(await pc.stop()).toContain("另一个设备端接着用这台电脑上的文件");
+  expect(await pc.stop()).toContain("另一个设备端要用这台电脑上的文件");
   expect(await pc.folders()).toEqual(["乙的"]);
 }, 60_000);
 
@@ -462,6 +469,7 @@ test("a runner started to outlive its terminal does", async () => {
 }, 60_000);
 
 test("a runner left running for an account whose computer was removed ends too, with what it was running", async () => {
+  if (process.platform === "win32") return; // The device app's job object ends what it ran there.
   const pc = await jias();
   const ran = join(pc.data, "runner-workspace", "late.txt");
   const answer = pc
@@ -488,7 +496,7 @@ test("a runner left running for an account whose computer was removed ends too, 
   expect(await Promise.race([answer, "nobody was told"])).toBe(
     "nobody was told",
   );
-  expect(await pc.stop()).toContain("另一个设备端接着用这台电脑上的文件");
+  expect(await pc.stop()).toContain("另一个设备端要用这台电脑上的文件");
 }, 60_000);
 
 test("files in use, and the same account connects again: nothing has to be moved, so it does", async () => {
@@ -571,7 +579,7 @@ test("an action one account asked for is neither answered to nor run for another
   const count = join(pc.contracts, "ran.txt");
   const slow = {
     root: pc.shared.ref,
-    command: "echo ran >> ran.txt; sleep 30",
+    command: `bun '${SLOW}'`,
     writable: true,
   };
   void pc.server.send("jia", "jia-slow", "exec", slow);
