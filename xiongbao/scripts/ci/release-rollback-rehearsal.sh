@@ -134,8 +134,10 @@ manual() { # marker
   case "$1:$block" in
     *:) die "docs/deployment-xiongbao.md has no $1 block" ;;
     backup:*xiongbao-restore* | backup-files:*xiongbao-restore* | restore-revoked:*xiongbao-restore*) die "the $1 block names a restored server" ;;
-    restore-new:*xiongbao-local* | restore:*xiongbao-local*) die "the $1 block names the server in use" ;;
+    restore-new:*xiongbao-local* | restore:*xiongbao-local* | restore-start:*xiongbao-local*) die "the $1 block names the server in use" ;;
   esac
+  # The one block written for either: here it is for the restored server.
+  [ "$1" != stop-revoked-run ] || block=${block/c=xiongbao-local/'c="$r"'}
   block=${block//xiongbao-local/$NAME}
   block=${block//xiongbao-restore-/$NAME-restored-}
   block=${block//"ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<备份时那个版本的 digest>"/$OLD_IMAGE}
@@ -206,6 +208,11 @@ if manual restore >"$EVIDENCE/damaged-backup.txt" 2>&1; then fail "the manual's 
 expect "after a damaged backup the server stays stopped" false "$(running "$R")"
 mv "$WORK/whole.dump" "$WORK/backup/database.dump"
 manual restore
+expect "the restore leaves the server stopped" false "$(running "$R")"
+awk '$0 == "<!-- stop-revoked:start -->" {on = 1; next} $0 == "<!-- stop-revoked:end -->" {on = 0} on' docs/deployment-xiongbao.md | sed '/^```/d' >"$WORK/stop-revoked.sql"
+[ -s "$WORK/stop-revoked.sql" ] || die "docs/deployment-xiongbao.md has no stop-revoked block"
+manual stop-revoked-run
+manual restore-start
 wait_healthy "after the restore it starts again" "$R" 3780
 manual restore-switch
 wait_healthy "it takes the usual name and port"

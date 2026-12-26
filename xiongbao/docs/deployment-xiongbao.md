@@ -543,6 +543,8 @@ docker run -d --name "$r" --restart unless-stopped --env-file .env.delivery \
 c=xiongbao-local
 ( set -e
   umask 077
+  rm -f backup/revoked.tsv
+  docker stop --time 30 "$c" >&2
   docker run --rm --volumes-from "$c" --entrypoint sh "$(docker inspect --format '{{.Image}}' "$c")" -c '
     set -e
     bin=/usr/lib/postgresql/16/bin
@@ -558,9 +560,10 @@ c=xiongbao-local
 ```
 <!-- restore-revoked:end -->
 
-   原来的库已经打不开的，跳过这一段，并删掉 `backup/revoked.tsv`（如果有）；恢复以后在「成员」页照着记得的重新停用。
-3. 执行下面这一段：停下新容器，删掉空库、建一个同名的库、装回备份，补上停用名单，放回文件，再启动。它会**删掉 `c=` 那个容器的整个数据库**，
-   只能对第 1 步新起的容器执行；Compose 的 `c=` 写成 `"$r-app-1"`。最后一行打印出容器名，才算恢复完。
+   这一段报错就先查清原因再重做，不要往下走：没有这份名单，恢复不会停下来提醒。原来的库已经打不开的，跳过这一段，
+   并删掉 `backup/revoked.tsv`（如果有）；恢复以后在「成员」页照着记得的重新停用。
+3. 执行下面这一段：停下新容器，删掉空库、建一个同名的库、装回备份，补上停用名单，放回文件。它会**删掉 `c=` 那个容器的整个数据库**，
+   只能对第 1 步新起的容器执行；Compose 的 `c=` 写成 `"$r-app-1"`。最后一行写着「已恢复，还没有启动」，才算恢复完。
    备份里的登录和没用过的邀请都作废：不然备份以后退出的登录、撤回的邀请又能用。所有人要重新登录，邀请要重新发。
    外接库也要做这几件：停掉服务以后导出 `revoked_access`，装回备份以后、启动服务以前补回去，再清空 `sessions`、撤回没用过的邀请。
 
@@ -591,7 +594,8 @@ c="$r"
     $bin/psql -d xiongbao -X -q -v ON_ERROR_STOP=1 --single-transaction <<"SQL"
 CREATE TEMP TABLE kept (email text, revoked_at timestamptz, revoked_by text);
 \copy kept from /tmp/revoked.tsv
-INSERT INTO revoked_access (email, revoked_at, revoked_by) SELECT * FROM kept ON CONFLICT DO NOTHING;
+INSERT INTO revoked_access (email, revoked_at, revoked_by) SELECT * FROM kept
+  ON CONFLICT (email) DO UPDATE SET revoked_at = excluded.revoked_at, revoked_by = excluded.revoked_by;
 DELETE FROM sessions;
 DO $$ BEGIN
   UPDATE signup_invitations SET revoked_at = now() WHERE accepted_at IS NULL AND revoked_at IS NULL;
@@ -599,10 +603,19 @@ EXCEPTION WHEN undefined_table THEN NULL; END $$;
 SQL
   '
   docker run --rm -i --volumes-from "$c" --entrypoint tar "$image" -C / -xzpf - < backup/files.tar.gz
-  docker start "$c"
+  echo "$c 已恢复，还没有启动"
 )
 ```
 <!-- restore:end -->
+
+   备份时是 v0.2.28 或更早版本的，启动以前先对这个停着的容器执行下面「退回上一个版本」里的那段 SQL（`c=` 写 `"$r"`，Compose 写 `"$r-app-1"`），
+   不然停用了的人，他们员工的心跳、巡检、跟进和从对话中学习一启动就会跑。然后启动（Compose 也写 `"$r-app-1"`），打印出容器名：
+
+<!-- restore-start:start -->
+```bash
+docker start "$r"
+```
+<!-- restore-start:end -->
 
 4. 3780 上的 `/health` 正常之后，把入口切过来：用平时的名字、端口和这三个新卷重建，镜像还是第 1 步那个。
    原来的容器改名留着。原来的 `docker run` 带过别的参数（如 `--network`、内容源端口），这里也要带上。
@@ -623,9 +636,6 @@ SQL
 )
 ```
 <!-- restore-switch:end -->
-
-   恢复到 v0.2.28 或更早版本的，切换以前先 `docker stop --time 30 "$r"`，对它执行下面「退回上一个版本」里停掉心跳、巡检和跟进的那一段
-   （`c=` 写 `"$r"`），再做这一步。
 
    用 Compose 的：先把 `.env.delivery` 里的 `XIONGBAO_IMAGE` 改成备份时的 digest 引用（不改的话，下一次 `up -d` 会换回要离开的那个版本），
    再用 `--project-name "$r"` 执行 `up -d`，不带第 1 步加的前缀。以后每条 Compose 命令的 `--project-name` 都写它，
@@ -672,8 +682,8 @@ Compose 把 `.env.delivery` 中的 `XIONGBAO_IMAGE` 改为同样的 digest 引�
   **不要撤销迁移**：撤销会连同数据删掉新表和新列；源码里的 `scripts/rollback-after-baseline.ts` 更是撤掉 v0.2.17 以来的全部迁移，只用于回到 v0.2.16。
 - **其余的**：按上面「恢复」用升级前的备份恢复，再用上一个版本的镜像启动。备份之后产生的数据会丢。
 
-退回 v0.2.28 或更早的版本，停用、移除和注销了的人，他们员工的心跳、主动巡检和自己安排的跟进会重新跑起来，会花模型的钱：旧版只在登录时看停用名单。
-停掉新版以后、启动旧版以前，执行下面这一段。恢复了账号的人，心跳和巡检要自己重新打开。旧版也没有「先同意协议」这一步，没同意的人的任务照常跑。
+退回 v0.2.28 或更早的版本，停用、移除和注销了的人，他们员工的心跳、主动巡检、自己安排的跟进和「从对话中学习」会重新跑起来，会花模型的钱：旧版只在登录时看停用名单。
+停掉新版以后、启动旧版以前，执行下面这一段。恢复了账号的人，心跳、巡检和从对话中学习要自己重新打开。旧版也没有「先同意协议」这一步，没同意的人的任务照常跑。
 
 <!-- stop-revoked:start -->
 ```sql
@@ -688,14 +698,18 @@ UPDATE agents SET configuration = jsonb_set(configuration, '{heartbeat,enabled}'
 UPDATE proactive_settings SET enabled = false WHERE owner_user_id IN (SELECT id FROM off);
 UPDATE work_items SET finished_at = now()
   WHERE kind = 'bot.wakeup' AND finished_at IS NULL AND payload ->> 'ownerUserId' IN (SELECT id FROM off);
+INSERT INTO local_learning_state (tenant_id, enabled) SELECT id, false FROM off
+  ON CONFLICT (tenant_id) DO UPDATE SET enabled = false;
 COMMIT;
 ```
 <!-- stop-revoked:end -->
 
-内嵌库在停掉的容器上这样执行（把上面那段存成 `stop-revoked.sql`）：
+内嵌库在停掉的容器上这样执行（把上面那段存成 `stop-revoked.sql`，`c=` 写那个停掉的容器）：
 
+<!-- stop-revoked-run:start -->
 ```bash
 c=xiongbao-local
+docker stop --time 30 "$c" &&
 docker run --rm -i --volumes-from "$c" --entrypoint sh "$(docker inspect --format '{{.Image}}' "$c")" -c '
   set -e
   bin=/usr/lib/postgresql/16/bin
@@ -707,6 +721,7 @@ docker run --rm -i --volumes-from "$c" --entrypoint sh "$(docker inspect --forma
   $bin/psql -d xiongbao -X -v ON_ERROR_STOP=1
 ' < stop-revoked.sql
 ```
+<!-- stop-revoked-run:end -->
 
 接了熊宝账号的部署，从有任务来源（迁移 0015）的版本退回没有的版本，之后**再升级之前**要先清空任务来源，
 语句和核对办法见 [phone-tasks.md](phone-tasks.md) 里 `clear-origins` 那一段。不做的话，退回期间用熊宝账号改过的任务还会算成邮箱安排的。

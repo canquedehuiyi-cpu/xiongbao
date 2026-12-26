@@ -47,9 +47,17 @@ if (verb === "sign-up") {
   });
 } else {
   const cookie = await enter("/api/auth/sign-in/email", { email, password });
-  if (verb === "add")
+  if (verb === "add") {
+    // Somebody whose account is older than the published texts agrees first, as the page has them do: until
+    // then the server takes no change from them.
+    const { legalVersion } = await agreedTerms(origin);
+    if (legalVersion)
+      await call("/api/me/legal-consent", {
+        cookie,
+        body: { version: legalVersion },
+      });
     await call("/api/waker-groups", { cookie, body: { name } });
-  else if (verb === "list") {
+  } else if (verb === "list") {
     const { value } = await call("/api/waker-groups", { cookie });
     console.log(
       value.groups

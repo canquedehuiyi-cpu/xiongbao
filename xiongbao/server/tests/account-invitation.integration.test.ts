@@ -656,9 +656,10 @@ test("派成了、手机没收到回答，协议又换了版本：同一个 requ
   };
   const deps = { ...phoneDeps, runner: watching };
   const sent = task();
-  const { taskId } = await (
-    await phoneFor(id, createPhoneMcpRoutes(deps))
-  )("createTask", sent);
+  const { taskId } = await (await phoneFor(id, createPhoneMcpRoutes(deps)))(
+    "createTask",
+    sent,
+  );
   expect(kicked).toEqual([taskId]);
 
   configureConsentGate(consent);

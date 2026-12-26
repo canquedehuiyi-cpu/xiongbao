@@ -251,15 +251,13 @@ describe("挑哪一张、能不能领", () => {
     await reset();
     const teamBot = `${prefix}-team`;
     await asPlatform(async () => {
-      await db
-        .insert(agents)
-        .values({
-          id: teamBot,
-          tenantId: "team",
-          name: teamBot,
-          type: "built_in",
-          configuration: { heartbeat: { enabled: true } },
-        });
+      await db.insert(agents).values({
+        id: teamBot,
+        tenantId: "team",
+        name: teamBot,
+        type: "built_in",
+        configuration: { heartbeat: { enabled: true } },
+      });
       await db.insert(agentProfiles).values({
         agentId: teamBot,
         tenantId: "team",

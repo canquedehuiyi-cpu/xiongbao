@@ -1,6 +1,6 @@
 /**
  * 部署手册「退回上一个版本」里那段 SQL，照抄执行：退回 v0.2.28 以前，把停用、移除和注销了的人的心跳、主动巡检、
- * 自己安排的跟进停掉（旧版只在登录时看停用名单）。其他人的一行都不能动。
+ * 自己安排的跟进、从对话中学习停掉（旧版只在登录时看停用名单）。其他人的一行都不能动。
  */
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { SQL } from "bun";
@@ -33,9 +33,12 @@ afterAll(async () => {
   await disposable?.drop();
 }, DISPOSABLE_DROP_TIMEOUT_MS);
 
-test("停掉停用的人的心跳、巡检和跟进，别人的照旧", async () => {
+test("停掉停用的人的心跳、巡检、跟进和学习，别人的照旧", async () => {
   if (!block) throw new Error("手册里没有 stop-revoked 这一段");
   await owner.unsafe("SELECT set_config('app.tenant_id', 'platform', false)");
+  // 从没学过的人没有这一行，旧版当成开着，所以也要补一行关着的。
+  await owner`INSERT INTO users (id, name, email) VALUES ('gone-learnt', 'g', 'gone-learnt@example.test')`;
+  await owner`INSERT INTO local_learning_state (tenant_id, enabled) VALUES ('gone-learnt', true)`;
   for (const who of ["gone", "here"]) {
     // 停用名单里存的是小写，账号里的邮箱可能带大写。
     await owner`INSERT INTO users (id, name, email) VALUES (${who}, ${who}, ${`${who === "gone" ? "Gone" : who}@example.test`})`;
@@ -47,7 +50,7 @@ test("停掉停用的人的心跳、巡检和跟进，别人的照旧", async ()
       await owner`INSERT INTO work_items (kind, key, payload, tenant_id)
         VALUES (${kind}, ${`${kind}-${who}`}, ${{ ownerUserId: who, agentId: `bot-${who}` }}::jsonb, ${who})`;
   }
-  await owner`INSERT INTO revoked_access (email, revoked_by) VALUES ('gone@example.test', 'admin')`;
+  await owner`INSERT INTO revoked_access (email, revoked_by) VALUES ('gone@example.test', 'admin'), ('gone-learnt@example.test', 'admin')`;
 
   await owner.unsafe(block).simple();
 
@@ -72,5 +75,11 @@ test("停掉停用的人的心跳、巡检和跟进，别人的照旧", async ()
   ]).toEqual([
     { key: "bot.wakeup-gone", done: true },
     { key: "bot.wakeup-here", done: false },
+  ]);
+  expect([
+    ...(await owner`SELECT tenant_id, enabled FROM local_learning_state ORDER BY tenant_id`),
+  ]).toEqual([
+    { tenant_id: "gone", enabled: false },
+    { tenant_id: "gone-learnt", enabled: false },
   ]);
 });

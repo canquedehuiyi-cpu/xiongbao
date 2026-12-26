@@ -606,11 +606,13 @@ new account is created only for:
   sign-in, so another account holding the same link gets nowhere. A first 熊宝 sign-in without an
   invitation opens no account, in the browser or from the phone.
 
-An invitation stops working when whoever sent it is suspended, removed or no longer an administrator.
+An invitation is withdrawn for good when whoever sent it is suspended, removed or no longer an
+administrator. Restoring that person does not bring it back.
 
 Everybody else is refused by the server, whether they came through the page or called
-`/api/auth/sign-up/email` themselves, and the answer is the same for an address that has an account
-and one that has none. `open` admits anybody who can reach the sign-in page, and still honours
+`/api/auth/sign-up/email` themselves. That address answers the same whether or not the e-mail has an
+account. A provider sign-in is different: somebody whose e-mail already has an account here, opened
+another way, is told to sign in the original way. `open` admits anybody who can reach the sign-in page, and still honours
 `SIGNIN_ALLOWED_EMAIL_DOMAINS`. A server that ran before this variable existed was open; it is closed
 from the first start of a version that has it, unless you set `open`.
 
