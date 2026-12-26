@@ -139,11 +139,14 @@ export function subtract(from: string[], remove: string[]): string[] {
   return left;
 }
 
+/** The tests and `src` together no longer fit in the 4 GB the other type-checks get (2026-12: 4.8 GB). */
+const TESTS_TYPECHECK_MAX_OLD_SPACE_MB = 6144;
+
 function runTsc(): string {
   const result = Bun.spawnSync({
     cmd: ["bunx", "tsc", "--noEmit", "--pretty", "false", "-p", project],
     cwd: REPO_ROOT,
-    env: withTypecheckHeap(),
+    env: withTypecheckHeap(process.env, TESTS_TYPECHECK_MAX_OLD_SPACE_MB),
     stdout: "pipe",
     stderr: "pipe",
   });
