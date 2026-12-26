@@ -866,7 +866,10 @@ function SignScreen() {
               </p>
             ) : null}
             {problem === "uninvited" ? (
-              <UninvitedHelp canBind={!accountOnly} id={accountId} />
+              <UninvitedHelp
+                canBind={!accountOnly && !options?.ssoRequired}
+                id={accountId}
+              />
             ) : null}
           </motion.div>
           <LegalFooter />

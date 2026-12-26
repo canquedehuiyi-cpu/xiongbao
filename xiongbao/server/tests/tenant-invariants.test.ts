@@ -256,8 +256,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // M5: one `asPlatform` is `adminRead`, the reads behind admin drafting
   // routes (audit questions, what-if, grant decisions), taken only while the capability is held.
   // 又一个 `asPlatform`：`configureSignIn` 按请求头问是哪次登录，和旁边的 `getSession` 一样。
-  // 再一个：启动时读「强制 SSO」，决定只留熊宝账号登录生不生效；那时还没有人，只读这一项部署设置。
-  "src/index.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 11 },
+  // 再两个：读「强制 SSO」这一项部署设置，那时都还没有人。一个在启动时，决定只留熊宝账号登录生不生效；一个在拒绝
+  // 没受到邀请的手机请求时，决定要不要提示他先登录原来的账户再绑定。
+  "src/index.ts": { 'runAsTenant("platform"': 3, "asPlatform(": 12 },
   "src/memory/ingestion.ts": { 'runAsTenant("platform"': 2 },
   // 本人注销前问「还有没有别的管理员进得来」：只读管理员里绑着没停用的熊宝账号的有哪些人，答的只是能不能注销。
   "src/people/closure.ts": { "asPlatform(": 1 },
@@ -367,7 +368,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     "set_config('app.tenant_id', ${tenant}": 1,
   },
   "src/xiongbao-account/link-routes.ts": { "asPlatform(": 2 },
-  "src/xiongbao-account/service.ts": { "asPlatform(": 9 },
+  "src/xiongbao-account/service.ts": { "asPlatform(": 10 },
   // 会话和登录用的一次性码是部署的身份表，没有 tenant；认会话时还没有人的帧。只按会话 id、一次性码或用户 id
   // 查登录方式和有没有绑熊宝账号，不读任何人的内容。轮到一项排队的活时还多查一次：它是不是断开前就排着的，只取这一笔。
   "src/xiongbao-account/desktop-sign-in.ts": { "asPlatform(": 2 },

@@ -8077,6 +8077,8 @@ await startupLifecycle.run(async (startup) => {
         key: config.phoneTasks.key,
         enabled: config.phoneTasks.enabled,
         accounts: accountService,
+        canLink: async () =>
+          !config.xiongbaoAccount?.only && !(await asPlatform(ssoOnly)),
         store: phoneTaskStore,
         runner: phoneTaskRunner,
         ...(legalConsent

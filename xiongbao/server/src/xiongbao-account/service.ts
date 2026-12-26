@@ -409,7 +409,12 @@ export function createAccountService(deps: {
       await restoreTenant(database, userId, ACCOUNT_REVOKER);
       await audit("platform.tenant_restored", userId);
     }
-    if (link.disabled && bound) await deps.pauseWork?.(userId);
+    if (link.disabled && bound) {
+      await deps.pauseWork?.(userId);
+      // 断开那一刻正在写的邀请，也不跟着他回来。
+      if (await ownAlsoEnds(userId))
+        await asPlatform(() => withdrawInvitationsOf(database, userId));
+    }
     if (!bound) await syncPlan(userId, account.id);
     const marked = await mark(
       userId,
