@@ -35,17 +35,31 @@ type Running = {
   events: readonly BaseEvent[];
   /** 员工已经说完了，收尾还压着没发（{@link saidItsLast}）：说完时有几个事件。 */
   said?: number;
+  /** 这一轮的活挂在哪张卡、哪条运行记录上。 */
+  ref: string;
+  /** 它的人能不能用断过没有：说完的那一刻问一次，答案留着（`inTime`），后来才停用的不算。 */
+  lost: () => Promise<boolean>;
+  asked?: Promise<void>;
+  inTime?: boolean;
   /** 没说完就被停下了；`accessLost`：因为它的人不能再用了。 */
   stopped?: { accessLost: boolean };
 };
 const running = new Map<string, Running>();
 
+/** 说完了，之后没有再开始（页面上的工具做完，会接着再来一段）。 */
+function saidSince({ events, said = -1 }: Running): boolean {
+  return (
+    said > events.findLastIndex((event) => event.type === EventType.RUN_STARTED)
+  );
+}
+
 /** 这一轮已经到头了：说完了、收了尾，或者停下来等人，之后没有再开始。再停它，什么也没打断。 */
-function reachedEnd({ events, said = -1 }: Running): boolean {
+function reachedEnd(run: Running): boolean {
+  const { events } = run;
   const started = events.findLastIndex(
     (event) => event.type === EventType.RUN_STARTED,
   );
-  return events.findLastIndex(ends) > started || said > started;
+  return events.findLastIndex(ends) > started || saidSince(run);
 }
 
 /**
@@ -54,8 +68,34 @@ function reachedEnd({ events, said = -1 }: Running): boolean {
  */
 export function saidItsLast(runId: string): void {
   const run = running.get(runId);
-  if (run) run.said = run.events.length;
+  if (!run) return;
+  run.said = run.events.length;
+  run.inTime = undefined;
+  run.asked = run.lost().then(
+    (lost) => {
+      run.inTime = !lost;
+    },
+    // 问不到的，收尾时再问。
+    () => {},
+  );
 }
+
+/** 停用以前就说完了，只剩收尾：没有被停下，也没有留下什么等本人。 */
+const finishedInTime = (run: Running): boolean =>
+  run.inTime === true &&
+  !run.stopped &&
+  saidSince(run) &&
+  !leftWaiting(run.events);
+
+/** 这一轮在停用以前就说完了，正在收尾：没有什么要停的，活也不作废。 */
+export function saidInTime(runId: string): boolean {
+  const run = running.get(runId);
+  return run !== undefined && finishedInTime(run);
+}
+
+/** 停用以前就说完、正在收尾的那些活（{@link saidInTime}），按各自的卡和运行记录：结果由它们自己记。只有这个进程里跑着的。 */
+export const endingInTime = (): string[] =>
+  [...running.values()].filter(finishedInTime).map(({ ref }) => ref);
 
 /** 不是从这边停的，它自己那头没说完就停了：外部员工在电脑上被取消，或者电脑关了机。 */
 export function stoppedOnItsOwn(runId: string): void {
@@ -130,6 +170,10 @@ export const carriedOn = (waitId: string): boolean => carrying.delete(waitId);
 export const carryOnSaid = (waitId: string): boolean =>
   carrying.get(waitId)?.() === true;
 
+/** 这样的每一项。 */
+export const carryOnsSaid = (): string[] =>
+  [...carrying.keys()].filter(carryOnSaid);
+
 /** 从头到尾说完了：没有人停它，没有出错，也没有又停下来等本人。 */
 function saidWhole({ events, said = -1, stopped }: Running): boolean {
   const started = events.findLastIndex(
@@ -147,16 +191,20 @@ function saidWhole({ events, said = -1, stopped }: Running): boolean {
  * 看着这一轮有没有被停下。从这边停它，每一种停法最后都落在 `agent.abortRun` 上，在它动手以前看一眼：还没到头的，就是没说完。
  *
  * `short` 在这一轮收尾时调用，记下它怎么收的尾，答看板要不要当成没做完。交付已经被接受的不算没说完，活已经交了，停掉的
- * 只是后面的话。`over`：话全说完了才来停它的，也没有留下什么等本人，这时停用的不作废，照实记做完。`release`：这一轮
- * 过去了。
+ * 只是后面的话。`over`：话全说完以后才停用的，也没有留下什么等本人，不作废，照实记做完，不管有没有人来停它、是不是
+ * 又恢复了。`release`：这一轮过去了。
  */
 export function watchForStop(
   agent: AbstractAgent,
   runId: string,
   events: readonly BaseEvent[],
-): { short: () => boolean; over: () => boolean; release: () => void } {
-  const run: Running = { events };
-  let stoppedAfter = false;
+  about: Pick<Running, "ref" | "lost">,
+): {
+  short: () => boolean;
+  over: () => Promise<boolean>;
+  release: () => void;
+} {
+  const run: Running = { events, ...about };
   running.set(runId, run);
   // 只认接着做的那一轮：它自己又叫起来的（转交、子任务），在它后面才来。
   const waitId = carriedWait.getStore();
@@ -170,7 +218,6 @@ export function watchForStop(
       run.stopped = {
         accessLost: before?.accessLost || accessLost.getStore() === true,
       };
-    else stoppedAfter = true;
     try {
       abort.call(agent);
     } catch (error) {
@@ -188,7 +235,10 @@ export function watchForStop(
       noteEnding(runId, ending);
       return leftShort(ending);
     },
-    over: () => stoppedAfter && !run.stopped && !leftWaiting(events),
+    over: async () => {
+      await run.asked;
+      return finishedInTime(run);
+    },
     release: () => {
       if (running.get(runId) === run) running.delete(runId);
       if (carried && carrying.has(waitId)) {

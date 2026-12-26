@@ -652,16 +652,22 @@ export async function pauseAccountWork(
           ),
         )
         .returning({ id: automations.id });
+      const activeGoals = and(
+        eq(responsibilities.ownerUserId, userId),
+        eq(responsibilities.status, "active"),
+        unproven(responsibilities),
+      );
+      // 先按编号锁好，和外面来的一件事同一个先后（`ingestEvent`）。
+      await tx
+        .select({ id: responsibilities.id })
+        .from(responsibilities)
+        .where(activeGoals)
+        .orderBy(responsibilities.id)
+        .for("update");
       const stoppedGoals = await tx
         .update(responsibilities)
         .set({ status: "paused", accountPausedAt: now, updatedAt: now })
-        .where(
-          and(
-            eq(responsibilities.ownerUserId, userId),
-            eq(responsibilities.status, "active"),
-            unproven(responsibilities),
-          ),
-        )
+        .where(activeGoals)
         .returning({ id: responsibilities.id });
       const stoppedCheckIns = await tx
         .update(proactiveSettings)

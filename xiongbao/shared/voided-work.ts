@@ -27,12 +27,12 @@ export const VOIDED_ACTION_REASONS = {
     "账号停用过，停用前还没做完的活已经作废，不会自己接着做。你允许的那个动作已经开始做，但没有确认做成。请先看看它有没有生效，再决定要不要重新交代。",
 };
 
-/** Every way a card or a run says it is void. */
+/** Every way a card or a run says it is void, also where a colleague may come to read it. */
 export const VOIDED_WORDS: readonly string[] = [
   VOIDED_REASON,
   VOIDED_ACTION_REASONS.done,
   VOIDED_ACTION_REASONS.unsure,
-];
+].flatMap((said) => [said, withoutWhoseAccount(said)]);
 
 export const saysVoided = (reason: string | null | undefined): boolean =>
   typeof reason === "string" && VOIDED_WORDS.includes(reason);

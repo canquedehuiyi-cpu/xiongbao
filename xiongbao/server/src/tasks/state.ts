@@ -21,6 +21,7 @@ import {
   botTasks,
   channels,
   intelligenceChannelMappings,
+  tasks,
   workItems,
 } from "../db/schema";
 import type { TaskStatus } from "../proactive/contracts";
@@ -534,7 +535,11 @@ export async function readTaskStates(
             askedAt: approvalRequests.createdAt,
             endedAt: approvalRequests.completedAt,
             begun: sql<boolean>`false`,
-            why: sql<string>`${VOIDED_REASON}`,
+            // An earlier action of the same work may have been done: its card says so.
+            why: sql<string>`coalesce((select card.last_error from ${tasks} card
+              where card.tenant_id = ${owner} and card.last_error in ${[...VOIDED_WORDS]} and card.run_ref in
+                (${approvalRequests.action}->'continuation'->>'cardRef', ${approvalRequests.action}->'continuation'->>'runId')
+              limit 1), ${VOIDED_REASON})`,
           })
           .from(approvalRequests)
           .where(

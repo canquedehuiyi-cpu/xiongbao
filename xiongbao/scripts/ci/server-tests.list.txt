@@ -1,4 +1,5 @@
 tests/account-argument.test.ts
+tests/account-cut-locks.integration.test.ts
 tests/account-sign-in.integration.test.ts
 tests/acp-agent.test.ts
 tests/acp-cloud.test.ts
@@ -1009,9 +1010,14 @@ tests/voice-summary-model.test.ts
 tests/void-after-action-more.integration.test.ts
 tests/void-after-action.integration.test.ts
 tests/void-after-earlier-action.integration.test.ts
+tests/void-carried-on.integration.test.ts
 tests/void-external-queued.integration.test.ts
+tests/void-followed.integration.test.ts
 tests/void-goal-after-action.integration.test.ts
 tests/void-midway-after-action.integration.test.ts
+tests/void-parked-late.integration.test.ts
+tests/void-parked.integration.test.ts
+tests/void-said-all.integration.test.ts
 tests/void-unattended.integration.test.ts
 tests/void-waiting.integration.test.ts
 tests/void-while-out.integration.test.ts

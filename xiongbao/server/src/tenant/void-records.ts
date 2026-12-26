@@ -2,7 +2,7 @@
  * What a void piece of work leaves behind, the same whoever finds it: the restore that ends what is still
  * waiting (`./void-waiting.ts`), or a worker that had taken it up while its person was out.
  */
-import { and, desc, eq, gt, inArray, or, sql } from "drizzle-orm";
+import { and, eq, exists, gt, inArray, or, sql } from "drizzle-orm";
 import type { ApprovalAction, ApprovalRecord } from "../approvals/types";
 import { firingOfInitiator } from "../automations/initiator";
 import type { Database } from "../db/client";
@@ -14,6 +14,7 @@ import {
   groupMessages,
   responsibilityRuns,
   routineRuns,
+  taskEvents,
   tasks,
   usageCounters,
 } from "../db/schema";
@@ -187,7 +188,7 @@ export async function voidAfterAction(
     reason,
     { waited: true, saidLess },
   );
-  const followed = await followedCardOf(tx, userId, approval.action, refs);
+  const followed = await followedCardOf(tx, userId, approval.action);
   if (followed)
     await tx
       .update(tasks)
@@ -203,22 +204,17 @@ export async function voidAfterAction(
 }
 
 /**
- * The followed card an action was for: the one its round or its turn names, or else the one its employee
- * has in hand in that conversation. A round that stopped for a decision is no longer named on its card.
+ * The followed card an action was for: the one its round is on, or was. A round that stopped for a decision
+ * is no longer named on its card, only in the card's history. Never a guess by the conversation: another
+ * card of the same employee would say that something was done which nobody asked for on it.
  */
 async function followedCardOf(
   database: Pick<Database, "select">,
   userId: string,
-  { botId, threadId }: Pick<ApprovalAction, "botId" | "threadId">,
-  refs: readonly string[],
+  { continuation }: Pick<ApprovalAction, "continuation">,
 ): Promise<string | null> {
-  const named =
-    refs.length === 0
-      ? sql<boolean>`false`
-      : or(
-          inArray(tasks.activeRunRef, [...refs]),
-          inArray(tasks.runRef, [...refs]),
-        );
+  const round = continuation?.cardRef ?? continuation?.runId;
+  if (!round) return null;
   const [card] = await database
     .select({ id: tasks.id })
     .from(tasks)
@@ -228,15 +224,22 @@ async function followedCardOf(
         eq(tasks.tracked, true),
         inArray(tasks.status, ["running", "needs_action"]),
         or(
-          named,
-          and(eq(tasks.threadRef, threadId), eq(tasks.executorAgentId, botId)),
+          eq(tasks.activeRunRef, round),
+          eq(tasks.runRef, round),
+          exists(
+            database
+              .select({ one: sql`1` })
+              .from(taskEvents)
+              .where(
+                and(
+                  eq(taskEvents.tenantId, userId),
+                  sql`${taskEvents.taskId} = ${tasks.id}`,
+                  sql`${taskEvents.detail}->>'runId' = ${round}`,
+                ),
+              ),
+          ),
         ),
       ),
-    )
-    .orderBy(
-      desc(sql`coalesce(${named}, false)`),
-      desc(sql`coalesce(${tasks.acceptedAt}, ${tasks.createdAt})`),
-      desc(tasks.createdAt),
     )
     .limit(1);
   return card?.id ?? null;

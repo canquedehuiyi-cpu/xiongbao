@@ -539,14 +539,18 @@ export function createWakerAutomationExecutor(
       // Stopped half-way by its person: what it had said is not this firing's result.
       if (produced.stopped) throw new Error(RUN_ENDED_EARLY);
     } catch (error) {
-      if (error instanceof HeadlessToolSuspension) {
+      // Its owner's account was disabled while it ran, back already or not.
+      const voided = await deps
+        .accessRevokedOf?.(ownerUserId)
+        .catch(() => false);
+      if (error instanceof HeadlessToolSuspension && !voided) {
         await store.finishFiring(firing.id, "waiting", error.message);
         await closeCard();
         await say(error.message);
         return;
       }
-      // Stopped because its owner's account was disabled: void, and nothing for the breaker to count.
-      if (await deps.accessRevokedOf?.(ownerUserId).catch(() => false)) {
+      // Void, whatever it had stopped for, and nothing for the breaker to count.
+      if (voided) {
         await store.finishFiring(firing.id, "skipped", VOIDED_REASON);
         await closeCard({ failed: true, voided: voidedAt(error) });
         return;

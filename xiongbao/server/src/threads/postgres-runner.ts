@@ -1245,7 +1245,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     /** Stopped before it got to its end (`stopped-runs.ts`); known once its stream is over. */
     let stopped = false;
     /** It had said all it had to say before anybody stopped it. */
-    let answered = false;
+    let over: (() => Promise<boolean>) | undefined;
     /*
      * A round of a followed card ends here, for the card this turn hangs on or for the card it opened
      * and followed while it ran (`accept_task`): its status stays, and the card records the round and
@@ -1343,15 +1343,14 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const deliverableRef = failed ? undefined : produced();
       // Read now: whether it was only stopped is forgotten once this run is over.
       const end = closed(failed);
-      const done = answered && !failed;
       void card
         .then(async () => {
           /*
            * Its person's account was disabled while it ran: void with the rest of what they had asked
-           * for, unless it had said all it had to say by the time it was stopped.
+           * for, unless it had said all it had to say before that.
            */
           const voided =
-            !done &&
+            (failed || !(await over?.())) &&
             (await accessLost(this.database, tenant, since).catch((error) => {
               console.error("access check of an ended turn failed", error);
               return false;
@@ -1410,7 +1409,10 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        * queued external employee's run left open (`adoptRunnerCard`).
        */
       beginTurn(runId, entryCardRef ?? adopted);
-      const watch = watchForStop(request.agent, runId, events);
+      const watch = watchForStop(request.agent, runId, events, {
+        ref: entryCardRef ?? cardRef,
+        lost: () => accessLost(this.database, tenant, since),
+      });
       // Running from here, as the store counts it; `finally` covers a `run` that throws instead.
       let started: Observable<BaseEvent>;
       try {
@@ -1483,7 +1485,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
              * a finished one (`stopped-runs.ts`), and half an answer is not work to review either.
              */
             stopped = watch.short();
-            answered = watch.over();
+            over = watch.over;
             const failed = stopped || broke();
             finish(failed);
             this.turnEnded({

@@ -20,6 +20,8 @@ export type TurnAdmission = (input: {
   agentId: string;
   /** The conversation whose saved model the host should judge. Absent uses the default. */
   threadId?: string;
+  /** The turn's own run, where whoever starts it names one. */
+  runId?: string;
   signal?: AbortSignal;
 }) => Promise<AbortSignal>;
 

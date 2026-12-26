@@ -31,7 +31,7 @@ import {
   suspendTenant,
 } from "../platform/store";
 import { endWikiAtCut } from "../project-wiki/account-cut";
-import { isAccessRevoked, letBackIn } from "../tenant/access";
+import { isAccessRevoked, letBackIn, lockAccess } from "../tenant/access";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import {
   type AccountClient,
@@ -189,6 +189,7 @@ export function createAccountService(deps: {
   async function closeBound(userId: string): Promise<void> {
     const cut = await asPlatform(() =>
       database.transaction(async (transaction) => {
+        await lockAccess(transaction, userId);
         const open = await transaction
           .update(xiongbaoAccountLinks)
           .set({ disabled: true, checkedAt: tick() })

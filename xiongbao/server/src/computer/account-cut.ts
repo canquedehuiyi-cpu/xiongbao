@@ -64,7 +64,7 @@ export async function sayWhenFree(
 }
 
 /** 停在这里的活是凭哪张卡跟的：续跑过的记着原来那张。 */
-const cardOf = (continuation: unknown): string | undefined => {
+export const cardOf = (continuation: unknown): string | undefined => {
   const { cardRef, runId } = (continuation ?? {}) as Record<string, unknown>;
   return [cardRef, runId].find((ref): ref is string => typeof ref === "string");
 };

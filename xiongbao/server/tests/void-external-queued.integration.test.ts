@@ -25,6 +25,7 @@ import {
   tasks,
   usageCounters,
   users,
+  xiongbaoAccountLinks,
 } from "../src/db/schema";
 import { dropWaitingActions } from "../src/devices/queue";
 import { restoreTenant, suspendTenant } from "../src/platform/store";
@@ -147,6 +148,9 @@ afterAll(async () => {
     await database
       .delete(revokedAccess)
       .where(like(revokedAccess.email, `%${prefix}%`));
+    await database
+      .delete(xiongbaoAccountLinks)
+      .where(inArray(xiongbaoAccountLinks.userId, people));
   });
   await database.$client.close();
 });
