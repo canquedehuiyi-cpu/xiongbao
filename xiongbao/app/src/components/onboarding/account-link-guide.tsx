@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Button } from "@/components/ui/button";
+import { Link } from "@tanstack/react-router";
 import { authProvidersQueryOptions } from "@/lib/auth/queries";
 import {
   accountLinkQueryOptions,
@@ -7,22 +7,12 @@ import {
 } from "@/lib/xiongbao-account/queries";
 
 /**
- * 引导没做完时打不开设置，而绑定熊宝账号就在设置里。这一行说明白，也给一条直接过去的路。
+ * 还没有对话的人，在首页看到一行：已经有熊宝账号的，去设置里绑定。
  *
- * 只给绑得了的人看：部署接了熊宝账号、这个账户还没绑、也不是用熊宝账号建的。还没读到或没读成就不画，
- * 不耽误引导本身。
+ * 只给绑得了的人看：部署接了熊宝账号、这个账户还没绑、也不是用熊宝账号建的。还没读到或没读成就不画。
+ * 不绑也能直接聊天，所以只是一行小字，不挡着输入框。
  */
-export function AccountLinkGuide({
-  busy,
-  leaving,
-  onLink,
-}: {
-  /** 引导正在结束，不管是往哪里去。 */
-  busy: boolean;
-  /** 正是为了去绑定而结束的。 */
-  leaving: boolean;
-  onLink: () => void;
-}) {
+export function AccountLinkGuide() {
   const offered = useQuery(authProvidersQueryOptions()).data?.xiongbaoAccount;
   const { data: link } = useQuery({
     ...accountLinkQueryOptions(),
@@ -30,20 +20,12 @@ export function AccountLinkGuide({
   });
   if (!link || !canLink(link)) return null;
   return (
-    <section
-      aria-label="绑定熊宝账号"
-      className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-muted-foreground text-sm"
-    >
-      <p>已经有熊宝账号？绑定在设置里，做完引导才能打开设置。</p>
-      <Button
-        disabled={busy}
-        onClick={onLink}
-        size="sm"
-        type="button"
-        variant="secondary"
-      >
-        {leaving ? "正在前往…" : "跳过引导，去绑定"}
-      </Button>
-    </section>
+    <p className="mt-1 w-full max-w-2xl text-[12px] text-faint text-center">
+      已经有熊宝账号？
+      <Link className="underline" hash="xiongbao-account" to="/settings">
+        去绑定
+      </Link>
+      ，以后两边用同一个账号登录。
+    </p>
   );
 }

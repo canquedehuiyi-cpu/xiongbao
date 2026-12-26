@@ -91,7 +91,15 @@ export function ticketFor(account: Account): string {
   tickets.set(ticket, account.id);
   return ticket;
 }
-const model = startMockModel(() => ({ text: "写好了。" }));
+/** 模型收到的每一次请求；`answer` 可以换成别的回答。 */
+export const asked: string[] = [];
+export const reply = {
+  answer: (_last: string): string | undefined => undefined,
+};
+const model = startMockModel((request) => {
+  asked.push(request.lastUser);
+  return { text: reply.answer(request.lastUser) ?? "写好了。" };
+});
 async function aigc(path: string, request: Request): Promise<Response> {
   if (request.headers.get("x-xiongbao-service-key") !== serviceKey)
     return Response.json({}, { status: 401 });

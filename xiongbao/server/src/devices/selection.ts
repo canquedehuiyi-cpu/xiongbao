@@ -1,6 +1,7 @@
 import { ComputerUnavailableError } from "../computer/client";
 import { localAppsAllowed } from "../computer/gateway";
 import type { ComputerProvider } from "../computer/provider";
+import { OFFLINE_AFTER_MS } from "../db/schema/devices";
 import type { DispatchTarget } from "./channel";
 
 /**
@@ -56,7 +57,7 @@ const DEFAULT_MAX_PINS = 10_000;
 const noTenant = (botId: string) =>
   `${botId} does not belong to a tenant with machines of its own.`;
 const NO_PAIRED_MACHINE =
-  "This workspace has no paired machine to carry out the work on. Pair one from the Devices page.";
+  "这件事要在你的电脑上做，但还没有连接电脑。请到「设置 › 电脑与设备」连接一台，再让员工接着做。";
 
 type Pin = { tenantId: string; deviceId: string; at: number };
 
@@ -178,6 +179,9 @@ export type PersonDeviceSelector = {
 
 export type PersonDevice = DeviceCandidate & { pairedAt: Date };
 
+/** As long as a machine takes to be shown away: one acted on more recently than this is in use. */
+const QUIET_MS = OFFLINE_AFTER_MS;
+
 /**
  * Which of a person's machines their coworkers look at and act on in cloud mode, where a paired
  * machine is the person's own desktop and local apps and nothing else.
@@ -189,17 +193,21 @@ export type PersonDevice = DeviceCandidate & { pairedAt: Date };
  * one heard from last, to be named as away.
  *
  * The connected machine last acted on is kept while it is connected or was heard from just now, so
- * neither a short drop nor another computer waking up moves a task to another desk. That is all this
- * process remembers: after a restart the same rule picks again from what is stored.
+ * neither a short drop nor another computer waking up moves a task to another desk. One paired after it
+ * had gone quiet does: the person was asked for a computer because this one was away, and connected
+ * that one, so this one coming back in between must not take the task. That is all this process
+ * remembers: after a restart the same rule picks again from what is stored.
  */
 export function createPersonDeviceSelector(options: {
   ownerOf: DeviceSelectorOptions["ownerOf"];
   /** The person's registered machines, most recently seen first. */
   devicesOf: (tenantId: string) => Promise<PersonDevice[]>;
   isReachable: DeviceSelectorOptions["isReachable"];
+  now?: () => number;
 }): PersonDeviceSelector {
-  /** Person to the machine last acted on while it was connected here. */
-  const inUse = new Map<string, string>();
+  const now = options.now ?? Date.now;
+  /** Person to the machine last acted on while it was connected here, and when that was. */
+  const inUse = new Map<string, { deviceId: string; at: number }>();
 
   const among: PersonDeviceSelector["among"] = (tenantId, devices) => {
     const connected = (device: PersonDevice) =>
@@ -210,11 +218,18 @@ export function createPersonDeviceSelector(options: {
           b.pairedAt.getTime() - a.pairedAt.getTime() ||
           a.deviceId.localeCompare(b.deviceId),
       )[0];
-    const kept = devices.find(
-      (device) => device.deviceId === inUse.get(tenantId),
-    );
+    const last = inUse.get(tenantId);
+    const kept = devices.find((device) => device.deviceId === last?.deviceId);
+    const replaced =
+      last !== undefined &&
+      devices.some(
+        (device) =>
+          device.deviceId !== last.deviceId &&
+          device.pairedAt.getTime() > last.at + QUIET_MS &&
+          connected(device),
+      );
     const device =
-      kept && (kept.online || connected(kept))
+      kept && !replaced && (kept.online || connected(kept))
         ? kept
         : (pairedLast(devices.filter(connected)) ??
           pairedLast(devices.filter((each) => each.online)) ??
@@ -229,7 +244,8 @@ export function createPersonDeviceSelector(options: {
       if (!tenantId) throw new ComputerUnavailableError(noTenant(botId));
       const target = among(tenantId, await options.devicesOf(tenantId));
       if (!target) throw new ComputerUnavailableError(NO_PAIRED_MACHINE);
-      if (options.isReachable(target)) inUse.set(tenantId, target.deviceId);
+      if (options.isReachable(target))
+        inUse.set(tenantId, { deviceId: target.deviceId, at: now() });
       return target;
     },
   };

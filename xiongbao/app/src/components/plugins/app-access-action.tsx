@@ -19,6 +19,7 @@ import {
   botAppQueryOptions,
 } from "@/lib/app-access/queries";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
+import { useConversation } from "@/lib/copilot/conversation";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import { useManagePaths } from "@/lib/manage-paths";
 import { queryClient } from "@/query-client";
@@ -92,6 +93,38 @@ export function appAccessSentence(
       const ask = `让${bot ?? "这位员工"}使用${yours}？`;
       return access.needsConnect ? `${ask}请先连接。` : ask;
     }
+  }
+}
+
+/**
+ * What allowing or connecting reaches, how long it lasts and where it is taken back, in one line
+ * under the question. Null where the person has nothing to give: the step is an administrator's or
+ * another owner's.
+ *
+ * `owner_grantable` gives the app's reading tools only (`POST /for/:agentId/apps/:app/give`, which
+ * leaves out every tool that writes). Connecting one's own account gives what the employee was
+ * already given there; deleting, sending, sharing and publishing ask each time wherever it is used.
+ */
+export function appAccessScope(
+  access: AppAccess,
+  edition: "team" | "personal" = "team",
+): string | null {
+  if (access.accountHolder === "owner") return null;
+  if (
+    edition === "personal" &&
+    (access.state === "not_granted" ||
+      (access.state === "disabled" &&
+        (access.unavailable === null || access.unavailable === "absent")))
+  )
+    return "你的员工都能用它。删除、发送、分享和发布之前仍会先问你。一直有效，随时可以断开。";
+  switch (access.state) {
+    case "owner_grantable":
+      return "只能读取，不能改动或发送。一直有效，随时可以在员工的「技能与应用」里收回。";
+    case "not_connected":
+    case "reconnect":
+      return "用的是你自己的账号。删除、发送、分享和发布之前仍会先问你。一直有效，随时可以断开。";
+    default:
+      return null;
   }
 }
 
@@ -315,6 +348,7 @@ function OwnerGiveAction({
   tab: ConnectInNewTab;
 }) {
   const bot = useQuery(agentQueryOptions(agentId)).data?.name ?? "这位员工";
+  const leave = useConversation()?.leave;
   const give = useMutation(giveBotAppMutationOptions(queryClient));
   const { waiting, stopWaiting } = tab;
   const name = access.displayName;
@@ -351,6 +385,7 @@ function OwnerGiveAction({
       <Button
         render={
           <Link
+            onClick={leave}
             params={{ key: access.key }}
             to="/settings/connections/apps/$key"
           />
@@ -439,6 +474,7 @@ function PersonalConnectAction({
   tab: ConnectInNewTab;
 }) {
   const approve = useMutation(approveBotAppMutationOptions(queryClient));
+  const leave = useConversation()?.leave;
   const { waiting } = tab;
   const name = access.displayName;
   const signsIn = access.connect === "oauth" || access.connect === "consent";
@@ -483,6 +519,7 @@ function PersonalConnectAction({
       <Button
         render={
           <Link
+            onClick={leave}
             params={{ key: access.key }}
             to="/settings/connections/apps/$key"
           />
@@ -581,6 +618,7 @@ function ConnectAction({
     }, 2_000);
     return () => clearInterval(timer);
   }, [waiting]);
+  const leave = useConversation()?.leave;
   const waited = useRef(false);
   waited.current ||= waiting;
   useEffect(
@@ -608,6 +646,7 @@ function ConnectAction({
       <Button
         render={
           <Link
+            onClick={leave}
             params={{ key: access.key }}
             to="/settings/connections/apps/$key"
           />

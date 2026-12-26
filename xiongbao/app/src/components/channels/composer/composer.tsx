@@ -218,6 +218,9 @@ export type ComposerProps = {
    * again, so a person who had clicked into something else — a search box, another channel's row —
    * had the cursor yanked back the moment a turn finished. A send of their own still returns the
    * caret, because that one they asked for.
+   *
+   * Turned off and on again by the screen, it is a new request and is honoured once more: the new
+   * conversation gives the caret up while its To: field is being answered, and wants it back after.
    */
   autoFocus?: boolean;
   /**
@@ -508,7 +511,7 @@ export function Composer({
     },
     disabled || voiceCall?.active === true,
   );
-  /** `autoFocus` has been honoured once, and is not owed again for the life of this composer. */
+  /** `autoFocus` has been honoured, and is not owed again until the screen turns it off and on. */
   const claimedAutoFocus = useRef(false);
   /**
    * EVERY REFUSAL THIS COMPOSER HAS EVER MADE, BECAUSE NOTHING ELSE REMEMBERS THEM.
@@ -1769,6 +1772,7 @@ export function Composer({
   useEffect(() => {
     if (wasDictating.current && !dictation.busy) wantsFocus.current = true;
     wasDictating.current = dictation.busy;
+    if (!autoFocus) claimedAutoFocus.current = false;
     if (disabled || isBusy || dictation.busy) {
       return;
     }

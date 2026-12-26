@@ -4,7 +4,8 @@
  *
  * Lifecycle driven through the UI (asserted on screen, and through the API where the screen is thin):
  *
- *   1. sign up a fresh person (the sign-in page's own email/password form);
+ *   1. sign up a fresh person (the sign-in page's own email/password form); while they only look around
+ *      and wait, and after a restart, the model is asked nothing at all;
  *   2. generate: one sentence -> the planning model (aimock) -> an editable plan on screen;
  *   3. edit a step's instruction, and add nothing else;
  *   4. save: the Flow is `ready` at a new revision, with the edited instruction;
@@ -37,8 +38,9 @@
  * Environment (all required unless a default is given):
  *   E2E_DATABASE_URL              the API's role (xiongbao_app, NOSUPERUSER NOBYPASSRLS)
  *   E2E_ROLE_WRITER_DATABASE_URL  the restricted role writer (migration 0109)
- *   E2E_OWNER_DATABASE_URL        the migration owner; used ONLY for the fresh-database check and the
- *                                 recovery-horizon time shift described above
+ *   E2E_OWNER_DATABASE_URL        the migration owner; used ONLY for the fresh-database check, the row
+ *                                 an older server left waiting, and the recovery-horizon time shift
+ *                                 described above
  *   E2E_APP_DIST_DIR              the built app (`bun run --cwd app build`), served by the server
  *   E2E_CHROME_PATH               a Chrome/Chromium binary (default: /opt/pw-browsers/chromium, then
  *                                 /usr/bin/google-chrome, /usr/bin/chromium)
@@ -213,6 +215,9 @@ const MARK = {
   reviewEdited: "E2E-REVIEW-EDITED",
   publish: "E2E-PUBLISH",
 } as const;
+
+/** Longer than the server's fastest background loops (15 s) take to come round. */
+const QUIET_MS = 20_000;
 
 let phase = "setup";
 const calls: Call[] = [];
@@ -679,6 +684,54 @@ try {
       "onboarding marked complete",
     );
   });
+
+  /*
+   * Nobody has asked for anything yet, so nothing may reach a model: not on the first page a new person
+   * lands on, not while they look around or leave it open, and not after a restart, when a loop would
+   * pick up whatever was left waiting. Every request counts, whatever it is for.
+   */
+  const unasked = (inPhase: string) =>
+    calls.filter((call) => call.phase === inPhase).map((call) => call.kind);
+
+  await step(
+    "a new person who does nothing sends the model nothing",
+    async () => {
+      const home = async () => {
+        await p.goto(ORIGIN);
+        await p.getByText("今天想做点什么").waitFor();
+      };
+      await home();
+      equal(
+        unasked("setup"),
+        [],
+        "no model request from signing up and landing",
+      );
+
+      phase = "idle";
+      await p.goto(`${ORIGIN}/channel/new`);
+      await p.getByRole("textbox").first().waitFor();
+      // An English skill, read but not asked to be translated.
+      await p.goto(
+        `${ORIGIN}/settings/connections/skills?view=humanize-ppt-team--humanize-ppt`,
+      );
+      await p.getByRole("button", { name: "翻译成中文" }).waitFor();
+      await home();
+      await Bun.sleep(QUIET_MS);
+      equal(unasked("idle"), [], "no model request while they look and wait");
+
+      phase = "quiet restart";
+      await killServer();
+      // What a server up to 0.2.28 left behind: texts it queued because somebody opened the home page.
+      await owner`
+      insert into text_translations (source_hash, locale, source)
+      values (${"0".repeat(64)}, 'zh-CN', 'Always answer in a friendly tone.')`;
+      await startServer();
+      await home();
+      await Bun.sleep(QUIET_MS);
+      equal(unasked("quiet restart"), [], "no model request after a restart");
+      phase = "setup";
+    },
+  );
 
   await step(
     "Pro plan, the mocked model and two coworkers (API setup)",

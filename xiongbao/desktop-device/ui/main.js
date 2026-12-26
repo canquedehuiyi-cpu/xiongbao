@@ -22,32 +22,61 @@ import {
 } from "./folders.js";
 import {
   describeState,
-  FORGET_WARNING,
   forgetServer,
+  forgetWarning,
   screenFor,
   submitPairing,
 } from "./pairing.js";
+import {
+  connectComputer,
+  describeConnect,
+  LASTS,
+  openServer,
+  readPrompt,
+  signInStep,
+} from "./start.js";
 import { describeUpdate, updateNow } from "./update.js";
 
 const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
 
 let submitting = false;
+/** The workspace page's 「连接这台电脑」 brought this window up (main.rs `show_connect`). */
+let askedToConnect = false;
+let shown = "";
+let lastView = {};
 
 function render(view) {
-  const screen = submitting ? "pairing" : screenFor(view);
-  $("form").hidden = screen !== "form";
+  const screen = submitting ? "pairing" : screenFor(view, askedToConnect);
+  lastView = view;
+  $("start").hidden = screen !== "start";
+  $("connect").hidden = screen !== "connect";
+  $("by-code").hidden = !["start", "connect"].includes(screen);
   $("waiting").hidden = screen !== "pairing";
   $("status").hidden = screen !== "status";
+  // Changing the server is for anybody who has one, whether or not this computer is connected to it.
+  $("advanced").hidden = !["status", "connect"].includes(screen);
+  if (screen === "start") renderStart();
+  if (screen === "connect") {
+    $("connect-again").hidden = !view.paired;
+    if (!$("server-input").value) $("server-input").value = view.server ?? "";
+    // Entering the step asks whose account it is; after that only a look at the window does.
+    if (shown !== "connect") void refreshConnect();
+  }
+  shown = screen;
   // The folders are this computer's, offered once it is paired to somebody's 分身.
   $("folders").hidden = screen !== "status";
   $("apps").hidden = screen !== "status";
   $("desktop").hidden = screen !== "status";
   syncDesktop();
-  $("browser").hidden = !view.browserMissing;
+  $("browser").hidden = !view.browserMissing || screen !== "status";
 
-  if (screen === "form" && view.state.state === "failed") {
-    $("form-error").textContent = view.state.message;
+  if (view.state.state === "failed") {
+    // Where the person tried: the code they typed, or the button.
+    if ($("by-code").open) $("form-error").textContent = view.state.message;
+    else if (screen === "connect" && !$("connect-error").textContent) {
+      $("connect-error").textContent = view.state.message;
+    }
   }
   const described = describeState(view.state);
   $("state").textContent = described.text;
@@ -154,6 +183,114 @@ async function refresh() {
     $("form-error").textContent = String(error);
   }
 }
+
+// --- signing in, then connecting this computer (start.js) ---
+let otherServer = false;
+/** The last sign-in could not reach the server: the next press opens the page anyway. */
+let openAnyway = false;
+
+function renderStart() {
+  const step = signInStep(lastView, otherServer);
+  $("start-address").hidden = !step.asksAddress;
+  $("start-other").hidden = !step.offersOther;
+  $("start-hint").textContent = step.hint;
+  $("sign-in").textContent = openAnyway ? "仍然打开" : "登录";
+}
+
+$("start-other").addEventListener("click", () => {
+  otherServer = true;
+  openAnyway = false;
+  $("start-error").textContent = "";
+  renderStart();
+  $("start-server").focus();
+});
+$("start-server").addEventListener("input", () => {
+  openAnyway = false;
+  renderStart();
+});
+$("start-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  $("start-error").textContent = "";
+  $("sign-in").disabled = true;
+  const typed = !$("start-address").hidden;
+  const result = await openServer(
+    typed ? $("start-server").value : (lastView.defaultServer ?? ""),
+    openAnyway,
+    invoke,
+  );
+  $("sign-in").disabled = false;
+  openAnyway = !result.ok && result.retry;
+  $("start-error").textContent = result.ok
+    ? ""
+    : result.retry
+      ? `${result.error}如果用浏览器能打开它，可以点「仍然打开」。`
+      : result.error;
+  await refresh();
+});
+
+let connectAsked = 0;
+let connectAccount = "";
+
+function renderConnect(answer) {
+  const described = describeConnect(answer);
+  connectAccount = described.accountId;
+  $("connect-account").textContent = described.account;
+  $("connect-server").textContent = described.server || (lastView.server ?? "");
+  $("connect-scope").replaceChildren(
+    ...described.scope.map((line) => {
+      const row = document.createElement("li");
+      row.textContent = line;
+      return row;
+    }),
+  );
+  $("connect-lasts").textContent = LASTS;
+  $("connect-terms").hidden = !described.ready;
+  $("connect-yes").hidden = described.signIn;
+  $("connect-yes").disabled = !described.ready;
+  $("connect-sign-in").hidden = !described.signIn;
+  $("connect-error").textContent = described.error;
+}
+
+/** Whose account it would be, asked again whenever the person comes back to this window. */
+async function refreshConnect() {
+  const mine = ++connectAsked;
+  renderConnect({});
+  const answer = await readPrompt(invoke);
+  if (mine === connectAsked) renderConnect(answer);
+}
+window.addEventListener("focus", () => {
+  if (shown === "connect" && !connectAccount) void refreshConnect();
+});
+
+$("connect-yes").addEventListener("click", async () => {
+  $("connect-yes").disabled = true;
+  $("connect-error").textContent = "";
+  const refusal = await connectComputer(connectAccount, invoke);
+  if (refusal) {
+    // The account may be another one by now: show who it is, and keep what was said.
+    await refreshConnect();
+    $("connect-error").textContent = refusal.message;
+    return;
+  }
+  askedToConnect = false;
+  await refresh();
+});
+for (const id of ["connect-later", "connect-sign-in"]) {
+  $(id).addEventListener("click", async () => {
+    askedToConnect = false;
+    await invoke("connect_later");
+    await refresh();
+  });
+}
+
+/** The workspace page asked for this step (main.rs `show_connect`). */
+window.showConnect = () => {
+  askedToConnect = true;
+  void refresh();
+  void refreshConnect();
+  $("connect").scrollIntoView();
+};
+// --- end signing in ---
 
 $("form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -425,14 +562,21 @@ $("app-form").addEventListener("submit", async (event) => {
     return;
   }
   $("app-status").textContent = "";
-  for (const id of ["app-name", "app-command", "app-args", "app-env", "app-cwd", "app-url"]) {
+  for (const id of [
+    "app-name",
+    "app-command",
+    "app-args",
+    "app-env",
+    "app-cwd",
+    "app-url",
+  ]) {
     $(id).value = "";
   }
   renderApps(result.apps);
 });
 
-$("forget-warning").textContent = FORGET_WARNING;
 $("forget").addEventListener("click", () => {
+  $("forget-warning").textContent = forgetWarning(Boolean(lastView.paired));
   $("forget-error").textContent = "";
   $("forget").hidden = true;
   $("forget-confirm").hidden = false;
@@ -448,7 +592,13 @@ $("forget-yes").addEventListener("click", async () => {
   $("forget-confirm").hidden = true;
   $("forget").hidden = false;
   $("forget-error").textContent = error ?? "";
-  if (error === null) $("form-error").textContent = "";
+  if (error === null) {
+    $("form-error").textContent = "";
+    $("connect-error").textContent = "";
+    $("server-input").value = "";
+    connectAccount = "";
+    askedToConnect = false;
+  }
   await refresh();
 });
 

@@ -146,31 +146,16 @@ function folderWords(
 }
 
 /**
- * 版本（曾删掉，审批设置画在 inbox.tsx 里），中文化后留给第二阶段的员工详情和管理页接上。
+ * What a saved rule covers, in words: its title, and the rest of what it matches on one line.
  *
- * One saved rule, as a row: what it matches, and what a Bot does about it. A locked rule — a team
- * rule seen by a member, or a personal rule the team has switched off — states its behaviour and
- * offers nothing to change.
+ * The action in its approval card's words is the title ("Click", "Any action on Gmail"); the rest of
+ * what the rule matches is the line beneath, never clamped, since two rules for one action differ
+ * only there. The title already names an app's rule's place.
  */
-export function RuleRow({
-  rule,
-  team,
-  locked,
-  disabled,
-  onRevoke,
-  onChange,
-}: {
-  rule: ApprovalRuleRow;
-  team?: boolean;
-  locked?: boolean;
-  disabled: boolean;
-  onRevoke: () => void;
-  onChange: (behaviour: RuleBehaviour) => void;
-}) {
-  const labels = team ? TEAM_BEHAVIOUR_LABELS : BEHAVIOUR_LABELS;
-  // The action in its approval card's words is the title ("Click", "Any action on Gmail"); the rest
-  // of what the rule matches is the line beneath, never clamped, since two rules for one action
-  // differ only there. The title already names an app's rule's place.
+export function useRuleWords(rule: ApprovalRuleRow): {
+  title: string;
+  match: string;
+} {
   const { title, place } = ruleTitle(rule);
   const botName = useBotNames();
   const folderRule = rule.scope.startsWith(FOLDER_GRANT);
@@ -196,6 +181,33 @@ export function RuleRow({
   ]
     .filter(Boolean)
     .join("，");
+  return { title, match };
+}
+
+/**
+ * 版本（曾删掉，审批设置画在 inbox.tsx 里），中文化后留给第二阶段的员工详情和管理页接上。
+ *
+ * One saved rule, as a row: what it matches, and what a Bot does about it. A locked rule — a team
+ * rule seen by a member, or a personal rule the team has switched off — states its behaviour and
+ * offers nothing to change.
+ */
+export function RuleRow({
+  rule,
+  team,
+  locked,
+  disabled,
+  onRevoke,
+  onChange,
+}: {
+  rule: ApprovalRuleRow;
+  team?: boolean;
+  locked?: boolean;
+  disabled: boolean;
+  onRevoke: () => void;
+  onChange: (behaviour: RuleBehaviour) => void;
+}) {
+  const labels = team ? TEAM_BEHAVIOUR_LABELS : BEHAVIOUR_LABELS;
+  const { title, match } = useRuleWords(rule);
   return (
     <Item size="sm">
       <ItemMedia variant="icon">

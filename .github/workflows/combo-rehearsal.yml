@@ -12,6 +12,7 @@ on:
       - xiongbao/scripts/ci/combo-rehearsal.ts
       - xiongbao/scripts/ci/closed-rehearsal.ts
       - xiongbao/scripts/ci/queued-rehearsal.ts
+      - xiongbao/scripts/ci/newcomer-rehearsal.ts
 
 permissions:
   contents: read
@@ -38,6 +39,8 @@ jobs:
             name: 邀请、管理员、停用后恢复、旧凭据：升级、退回、恢复
           - script: queued
             name: 停用前排着队的：作废、不补做、不重复扣费
+          - script: newcomer
+            name: 新手：受邀注册、直接聊、没同意不花钱、换电脑、同时点
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:

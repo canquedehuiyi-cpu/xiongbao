@@ -66,7 +66,7 @@ function markCarriedOn(toolCallId: string): boolean {
 
 /** What is sent as the person when the task carries on. Short, and true whoever made it ready. */
 export function carryOnMessage(app: string): string {
-  return `${app} is ready now. Please carry on.`;
+  return `${app} 已经可以用了，请继续刚才的任务。`;
 }
 
 /**
@@ -81,12 +81,24 @@ export function useCarryOn({
   place,
   ready,
   blockedWhenAsked,
+  waited = false,
+  hold = false,
   app,
+  message,
 }: {
   place: CardPlace | undefined;
   ready: boolean | null;
   blockedWhenAsked: boolean;
+  /** The person set about making it ready from this card, in this page: as good as having seen it change. */
+  waited?: boolean;
+  /**
+   * What became ready is not what the person chose, or they chose to go without: never carry on for
+   * them. Continue is offered instead, for them to press.
+   */
+  hold?: boolean;
   app: string;
+  /** What is sent instead of {@link carryOnMessage}, for something that is not an app. */
+  message?: string;
 }): { carried: boolean; offer: (() => void) | null } {
   const ask = useConversation()?.ask;
   const sawBlocked = useRef(false);
@@ -99,22 +111,25 @@ export function useCarryOn({
   const toolCallId = place?.toolCallId;
   const carried = toolCallId ? hasCarriedOn(toolCallId) : false;
   const can = Boolean(ask && toolCallId && place?.latest && ready === true);
+  const itself = can && !hold;
 
   const send = () => {
     if (!ask || !toolCallId || !markCarriedOn(toolCallId)) return;
-    ask(carryOnMessage(app));
+    ask(message ?? carryOnMessage(app));
     rerender((count) => count + 1);
   };
   const sendRef = useRef(send);
   sendRef.current = send;
 
   useEffect(() => {
-    if (can && sawBlocked.current) sendRef.current();
-  }, [can]);
+    if (itself && (sawBlocked.current || waited)) sendRef.current();
+  }, [itself, waited]);
 
   return {
     carried,
     offer:
-      can && !carried && !sawBlocked.current && blockedWhenAsked ? send : null,
+      can && !carried && blockedWhenAsked && (hold || !sawBlocked.current)
+        ? send
+        : null,
   };
 }

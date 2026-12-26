@@ -55,6 +55,7 @@ tests/approval-card-internals.test.tsx
 tests/approval-carry-on-running.test.tsx
 tests/approval-command-content.test.tsx
 tests/approval-decided-via.test.tsx
+tests/approval-granted.test.tsx
 tests/approval-media-legacy-ref.test.ts
 tests/approval-member-settings.test.tsx
 tests/approval-over-computer-sheet.test.tsx
@@ -268,6 +269,7 @@ tests/computer-tool-refusals.test.ts
 tests/computer-tools-offered.test.ts
 tests/connect-app-card.test.tsx
 tests/connect-app-catalogue-key.test.tsx
+tests/connect-computer-card.test.tsx
 tests/connected-account-grants.test.tsx
 tests/connected-accounts-list.test.tsx
 tests/connected-accounts-oneshot-params.test.tsx
@@ -359,6 +361,7 @@ tests/harness-mark.test.tsx
 tests/heartbeat-settings.test.tsx
 tests/help-handback.test.tsx
 tests/history-loading.test.ts
+tests/home-account-link.test.tsx
 tests/home-attachments.test.tsx
 tests/home-fallback-routing.test.tsx
 tests/home-skill-commands.test.tsx
@@ -391,7 +394,6 @@ tests/memory-card-holders.test.tsx
 tests/memory-settings.test.tsx
 tests/merge-stored-messages.test.ts
 tests/message-scroller-tab-stop.test.tsx
-tests/model-library-guide.test.tsx
 tests/model-picker.test.tsx
 tests/model-test-button.test.ts
 tests/my-devices.test.tsx
@@ -408,13 +410,10 @@ tests/new-id.test.ts
 tests/next-step-preference.test.tsx
 tests/notify-prompt.test.tsx
 tests/off-screen-tool-calls.test.tsx
-tests/onboarding-computer-copy.test.tsx
 tests/onboarding-frame.test.tsx
 tests/onboarding-name-step.test.tsx
 tests/onboarding-orb-room.test.tsx
-tests/onboarding-pictures.test.tsx
 tests/onboarding-route.test.tsx
-tests/onboarding-sources.test.tsx
 tests/onboarding-window-buttons.test.tsx
 tests/onboarding-window-drag.test.tsx
 tests/orb-palette.test.ts
@@ -611,6 +610,7 @@ tests/tasks-workbench-inflight.test.tsx
 tests/tasks-workbench-mutations.test.tsx
 tests/tasks-workbench-navigation.test.tsx
 tests/team-account-description.test.ts
+tests/team-bot-consent.test.tsx
 tests/team-bots-publish-enter.test.tsx
 tests/team-settings.test.tsx
 tests/terminal-block.test.tsx

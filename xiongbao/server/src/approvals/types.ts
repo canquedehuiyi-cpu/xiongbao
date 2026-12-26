@@ -172,8 +172,8 @@ export type ApprovalPolicyOutcome = {
   /** The kind of action XiongBao recognised this as, where it is one (see `ActionKind`). */
   kind?: ActionKind;
   /**
-   * The admin closed this kind to standing answers: it asks every time, so the card offers Allow
-   * once and Deny only (`offersStandingRule`).
+   * Asks every time, whatever is answered: the admin closed this kind to standing answers, or a floor
+   * asks after every rule. The card offers Allow once and Deny only (`offersStandingRule`).
    */
   closed?: true;
   /**
