@@ -23,7 +23,7 @@ function makeApp(options?: {
     next,
   ) => {
     const id = context.req.header("x-test-actor") ?? "actor-a";
-    context.set("actor", { id, role: "user" });
+    context.set("actor", { id, email: `${id}@example.test`, role: "user" });
     await next();
   };
   const check = async (actor: AgentActor, channelId: string) =>
