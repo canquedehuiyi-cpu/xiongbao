@@ -121,7 +121,7 @@ export async function tearDown() {
     await database.delete(workItems).where(inArray(workItems.tenantId, made));
     await database.delete(users).where(inArray(users.id, made));
   });
-  await database.$client.end({ timeout: 5 });
+  // Left open, as in `parked-world.ts`: files that use this world may share one process on a CI shard.
 }
 
 export type Person = Awaited<ReturnType<typeof person>>;

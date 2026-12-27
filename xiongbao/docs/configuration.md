@@ -149,6 +149,7 @@ and still open wherever they are pasted. They keep working until you finish the 
 | `WORKER_SHARED_SECRET` | unset; `start.sh` uses a fixed local default; the Helm chart generates one | The secret the routines worker presents to fire a due routine. Without it the server refuses every handoff, whether or not a worker exists to send one. |
 | `XIONGBAO_GENERATIVE_UI` | unset (capability on)               | Set `false` or `0` to stop Bots from answering with generated interfaces. |
 | `XIONGBAO_SELF_HOST_BANNER` | unset (banner off)              | Set `true` to show the support bar. It also needs the tenant `support_url` in brand.yaml, and each person can close it for themselves. |
+| `XIONGBAO_DEVICE_DOWNLOAD_URL` | unset | Where people download the desktop app, an `http(s)` page or file. Set, Settings › 电脑与设备 links to it in the step that needs the app installed; unset, that step says to ask an administrator for the installer. `/api/capabilities` serves it without a sign-in, so do not put a secret in the address. Any other value refuses to start. |
 | `XIONGBAO_ACCESSIBILITY_DISABLED` | unset | `true` or `1` stops naming XiongBao Work on the analytics the runtime already sends. |
 | `COMPOSIO_API_KEY`   | provisioned during desktop sign-in or local setup when no broker is configured | One project key for the whole deployment. Desktop sign-in saves a provisioned key in native protected storage and supplies it on Start/restart. A key in `.env` or the environment always wins and is never moved. `start.sh` / `bun run setup:composio` uses the existing CLI login; supplied keys are preserved. Direct server/container launches still need the prepared key. See [Composio](plugins/composio.md). |
 | `COMPOSIO_<SLUG>_CLIENT_ID`, `COMPOSIO_<SLUG>_CLIENT_SECRET` | unset | This deployment's own OAuth client for one Composio app that connects with a server-to-server grant (`S2S_OAUTH2`), such as `COMPOSIO_SHOPIFY_CLIENT_ID`. Both or neither. Set, the app can be enabled and connected as one shared account; unset, it stays hidden. Read only when the app is enabled; see [rotating the client](#rotating-a-composio-apps-own-client). See [Composio](plugins/composio.md#the-56-that-are-not-offered). |
@@ -791,6 +792,34 @@ deny-lists the address, retires the connector credentials they granted and their
 SCIM wrote, never one an administrator wrote. When the directory changes someone's address, a
 deny-list entry moves to the new address with them, whoever wrote it.
 
+A directory group can have up to 1,000 people directly in it. A larger one is refused with `400`: split it
+in the directory. Up to v0.2.28 the most was 100, and people in several groups could be missing from one of
+them here, or keep one that was deleted. An upgrade does not correct that by itself. Afterwards, look for
+who is out of step with the directory, as the owner of the database:
+
+```sql
+SELECT u.id, u.email,
+       ARRAY(SELECT unnest(d.groups) EXCEPT SELECT unnest(u.groups)) AS missing,
+       ARRAY(SELECT unnest(u.groups) EXCEPT SELECT unnest(d.groups)) AS left_over
+  FROM users u JOIN (
+    SELECT s.user_id, array_remove(array_agg(g.display_name) FILTER (WHERE s.active), NULL) AS groups
+      FROM scim_users s
+      LEFT JOIN scim_group_members m ON m.scim_user_id = s.id
+      LEFT JOIN scim_groups g ON g.id = m.group_id
+     GROUP BY s.user_id
+  ) d ON d.user_id = u.id
+ WHERE NOT (coalesce(u.groups, '{}') @> coalesce(d.groups, '{}')
+        AND coalesce(d.groups, '{}') @> coalesce(u.groups, '{}'));
+```
+
+Have the directory push the groups under `missing` again. Look at `left_over` before you clear anything: a
+group an administrator gave the person by hand is listed there too, and is on the audit trail as
+`member.groups_updated`. To clear one the directory deleted, have it push the person again in full.
+
+Every push that covers a person replaces all their groups with the directory's. Note the groups set by hand
+first, for `missing` as well, and set them again afterwards: as an administrator, `PUT` everything the
+person should have to `/api/admin/enterprise/members/<user id>/groups`, as `{"groups": ["…"]}`.
+
 **The address somebody had before** opens no new account, whether that person is still here or not.
 Google or GitHub may go on vouching for an old address as theirs, and an account opened with it would
 have nothing to do with the one the company has stopped. The sign-in is refused with
@@ -835,6 +864,12 @@ An old address is kept as long as the account it belonged to, also when that acc
 by its own person, and goes when the row in `users` is deleted. Count it when somebody asks for their data
 to be erased. Overwriting the address in `users` instead records the overwritten one here: delete that
 row too.
+
+An administrator, the directory and a person's 熊宝 account each take access away and give it back on
+their own: nobody is let in while one of them still has that person out. Restoring somebody in
+XiongBao Work therefore does nothing while the directory has them deactivated, and the member list says
+so. An administrator can let them in again once the directory reactivates or deletes them, or SCIM is
+off.
 
 **Before you connect a directory:**
 
@@ -908,6 +943,91 @@ asking). The directory cannot stop such an account when its person leaves: an ad
 them. It is what happens to somebody who has only a password, or signs in with GitHub or Google, or comes
 back under a new id. Sharing an address is not proof. Somebody who signs in once through the company
 sign-in, and has it added to their account, is taken over the next time the directory asks.
+
+**Confirming somebody by hand.** Those people are listed on the People page, under "目录认不出的人", for
+administrators only. An administrator opens them one at a time, compares what the directory sent with the
+account that has the address and what opens it, a 熊宝 account included, and says whether it is the same
+person, how they checked (in person, against the HR record, or through a contact they already had) and what
+they found. There is no way to confirm several at once, and an address or a name in common is not among the
+ways to check.
+
+- **The same person** takes nothing over by itself. The directory takes the account over the next time
+  it sends that person, under that id and no other. Entra tries again by itself; in Okta somebody has to
+  retry the person. The answer stops counting after 7 days, when what the directory says about the
+  person changes (address, name, title, department, employee number), when another account has the
+  address, or when whoever gave it stops being an administrator here: they lose the role or their
+  access, or, where only 熊宝 accounts can sign in, theirs is disabled. That holds for an answer they are
+  giving at that very moment too. It does not count again when that is undone. The person is then listed
+  to be answered again.
+- **Not the same person** keeps the directory off that account, and refuses that person's company
+  sign-in to it. Two people have had its address then, so no new sign-in joins the account by that
+  address any more, GitHub's and Google's included. Those already on it go on working. If theirs was
+  joined to it already, they were in, so it is taken off with whatever was set up on the account
+  from that moment on: other sign-ins (unless the account has no older one: then those stay, and the
+  page says to go through them with the owner), the 熊宝 account, paired computers, chat accounts and
+  other places Bots answer in, and linked outside accounts, which have to be connected again.
+  Invitations sent from the account since then that nobody has used stop working. What was arranged
+  by a 熊宝 account that is taken off this way stops too, as when that account is disabled: routines
+  and goals are paused and approvals not carried out yet are asked again, for the owner to look at.
+  Codes nobody has used yet are void, phones registered since get no more notifications until those
+  are switched on again, and everybody signed in to the account is signed out (signing in works
+  again a few seconds later). Nobody can tell which of these were the owner's own, so the owner
+  signs in as before and sets theirs up again, except for the other sign-ins; what was there before
+  stays. The trail lists what was disconnected. What was made in the account meanwhile (Bots,
+  routines, app connections, files, people who came in on an invitation) is left for the owner to
+  look through. Without such a sign-in on the account nothing is taken off, a 熊宝 account included.
+  That is also so when the account has a company sign-in with another id than the directory sent,
+  which then goes on opening it. The page says so. If that one is theirs, correct the `externalId`
+  mapping, and answer once the directory has sent them again.
+
+  All of that goes on holding for that account when the directory moves the person to another address. Give
+  them another address in the directory; they get an account of their own. Nobody can say this of their own
+  account: another administrator has to. Where only 熊宝 accounts can sign in, an owner who lost theirs this
+  way has no way in to bind it again: [phone-tasks.md](phone-tasks.md) says under "只留熊宝账号登录" how to
+  go back to the usual sign-ins for that.
+
+An answer can be taken back until the directory has acted on it, and has to be before another one is
+given. Somebody nobody has answered for drops off the list when the directory has not sent them for 30
+days, and is back when it does. Somebody the directory sends without a usable `externalId` cannot be listed:
+the audit trail says so, and the mapping has to be corrected first.
+
+The same goes for an entry the directory already has. Okta looks for one with the same user name before
+it adds somebody, and never deletes one, so somebody new can be given the entry, and with it the
+account, of whoever had the address before. So a person who is out keeps the id they had there when they
+left. When the directory says that somebody with another id is active in their place, that is answered
+with 409 and listed for an administrator, unless the account's own company sign-in shows the new id.
+With no usable id it is answered with 409 too, and as above cannot be listed. It makes no difference who
+took their access away, whether that was while an older version of xiongbao was running, or whether the
+deny list was restored from a backup. If an older version let such a change through, the person is
+stopped again and listed when this version starts. An administrator can let them back in from the People
+page, but that does not say whose entry it is: the company sign-in stays shut to them until somebody has
+been confirmed. The directory believes that it is done with them, so once they are confirmed it has to be
+made to send them again (Okta: force a sync; Entra: provision on demand). For somebody else, change the
+user name as well as the address there.
+
+It also makes no difference whether the directory stopped them first, or had them active again in
+between. Whoever the new id is could sign in to the account through the company, so once anybody has
+signed in to it, the entry gets another id only when the account's own company sign-in shows that id or
+an administrator confirms that it is the same person. Until then the directory is answered with 409 and
+nothing else in that request is done, unless it deactivates them, which always goes through; whoever
+uses the account goes on using it. That includes somebody who has left and whom the directory had
+active again before it gave their entry away: the account is open to them until the directory
+deactivates them again or an administrator removes them. The page says so.
+
+Correcting the `externalId` mapping needs nobody for people who have never signed in, and none for
+those whose company sign-in carries the corrected id: set `SCIM_SIGN_IN_PROVIDER` first. Everybody else
+is confirmed one by one. That is also so when the company moves to another identity provider and its
+directory takes over the entries of the old one. If an older version let such a change through, the new
+id opens nothing here and is listed when this version starts, and nobody is stopped. Once they are
+confirmed, make the directory send them again, or restart the server.
+
+Confirming who somebody is lifts no ban. Somebody an administrator removed stays out until an
+administrator lets them in again. Somebody the directory itself had stopped comes back only when the
+directory takes the account over and says they are active. When the directory sends somebody as a new
+entry and still has the account under an older one, they cannot be confirmed until the older entry is
+deleted there. Each answer is on the audit trail with the administrator's name, how they checked and
+their note, as `person.directory_confirmed`, `person.directory_declined` or `person.directory_reopened`,
+and `person.provisioned` names who confirmed it.
 
 A company sign-in that uses an address the directory manages without proving to be that person is refused
 with `directory_person_not_matched`, and one for somebody deactivated or deleted there with

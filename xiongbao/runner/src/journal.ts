@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { DESKTOP_CLIPBOARD_NOT_KEPT } from "../../shared/desktop-control";
 import { actionFingerprint } from "../../shared/runner-actions";
@@ -79,11 +79,8 @@ function replayed(action: string, outcome: ActionOutcome): ActionOutcome {
   return outcome;
 }
 
-/** The claim is flushed before touching the machine. Restarting never replays an unfinished claim. */
-export function createActionJournal(path: string) {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, "", { flag: "a", mode: 0o600 });
-  chmodSync(path, 0o600);
+/** The table every version made, and the column of this one: whose action it was (`accounts.ts`). */
+function openJournal(path: string): Database {
   const database = new Database(path, { create: true, strict: true });
   database.exec(
     "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;",
@@ -91,17 +88,80 @@ export function createActionJournal(path: string) {
   database.exec(
     "CREATE TABLE IF NOT EXISTS actions (scope TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT, PRIMARY KEY(scope, key));",
   );
+  const marked = () =>
+    database
+      .query<{ name: string }, []>("PRAGMA table_info(actions)")
+      .all()
+      .some((column) => column.name === "account");
+  if (!marked()) {
+    try {
+      // A version from before names the columns it writes, so it goes on working beside this one.
+      database.exec("ALTER TABLE actions ADD COLUMN account TEXT");
+    } catch (error) {
+      // Another process added it in between.
+      if (!marked()) throw error;
+    }
+  }
+  return database;
+}
+
+/**
+ * Gives the actions that name no account to this one. For a computer that was only ever paired once,
+ * so that what it had finished when it was updated is still answered from here. Best effort: without
+ * it, such an action is answered with "may already have run".
+ */
+export function claimUnmarked(path: string, account: string): void {
+  if (!existsSync(path)) return;
+  try {
+    const database = openJournal(path);
+    try {
+      database
+        .query("UPDATE actions SET account=? WHERE account IS NULL")
+        .run(account);
+    } finally {
+      database.close();
+    }
+  } catch (error) {
+    console.error(
+      `runner: could not take over the earlier actions (${error instanceof Error ? error.message : String(error)}); carrying on`,
+    );
+  }
+}
+
+/**
+ * The claim is flushed before touching the machine. Restarting never replays an unfinished claim.
+ *
+ * `account` is whose actions these are. One record serves every account of this computer, so that an
+ * action runs once whatever happens in between; what it says of another account's action is only that
+ * it may have run, never what came of it.
+ */
+export function createActionJournal(
+  path: string,
+  account: string | null = null,
+) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, "", { flag: "a", mode: 0o600 });
+  chmodSync(path, 0o600);
+  const database = openJournal(path);
   const claim = database.query(
-    "INSERT INTO actions(scope,key,fingerprint,state) VALUES (?,?,?,'running') ON CONFLICT DO NOTHING",
+    "INSERT INTO actions(scope,key,fingerprint,state,account) VALUES (?,?,?,'running',?) ON CONFLICT DO NOTHING",
   );
   const read = database.query<
-    { fingerprint: string; state: string; outcome: string | null },
+    {
+      fingerprint: string;
+      state: string;
+      outcome: string | null;
+      account: string | null;
+    },
     [string, string]
-  >("SELECT fingerprint,state,outcome FROM actions WHERE scope=? AND key=?");
+  >(
+    "SELECT fingerprint,state,outcome,account FROM actions WHERE scope=? AND key=?",
+  );
   const finish = database.query(
     "UPDATE actions SET state=?,outcome=? WHERE scope=? AND key=? AND state='running'",
   );
   const running = new Map<string, Promise<ActionOutcome>>();
+  let cutOff = false;
   const unknown = (): ActionOutcome => ({
     ok: false,
     error:
@@ -119,9 +179,10 @@ export function createActionJournal(path: string) {
         return { ok: false, error: "A stable action identity is required." };
       const fingerprint = actionFingerprint(action.action, action.payload);
       const identity = JSON.stringify([scope, key]);
-      const written = claim.run(scope, key, fingerprint);
+      const written = claim.run(scope, key, fingerprint, account);
       if (!written.changes) {
         const row = read.get(scope, key);
+        if (row && row.account !== account) return unknown();
         if (!row || row.fingerprint !== fingerprint)
           return {
             ok: false,
@@ -139,6 +200,7 @@ export function createActionJournal(path: string) {
       const result = (async () => {
         try {
           const outcome = await execute(action);
+          if (cutOff) throw new Error("Ended with the runner.");
           finish.run(
             "completed",
             JSON.stringify(journaled(action.action, outcome)),
@@ -155,6 +217,13 @@ export function createActionJournal(path: string) {
       })();
       running.set(identity, result);
       return result;
+    },
+    /**
+     * This runner ends what it is still doing. An action that is over after this was cut off in the
+     * middle, however it answers: nobody can say how far it got.
+     */
+    cutOff() {
+      cutOff = true;
     },
     close: () => database.close(),
   };

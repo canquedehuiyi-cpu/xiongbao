@@ -3,6 +3,7 @@ import { and, asc, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { endsWaitAtCut } from "../computer/account-cut";
 import type { Database } from "../db/client";
 import { savedLogins, signInRequests } from "../db/schema/passwords";
+import { accessLost } from "../tenant/access";
 import type {
   PasswordStore,
   SavedLoginRecord,
@@ -66,6 +67,8 @@ export function createPasswordStore(database: Database): PasswordStore {
       return rows.map(requestRow);
     },
     async attachContinuation(ownerUserId, id, continuation, keepOpenMs) {
+      // Its person's whole account was disabled since the turn began: what it left is void.
+      if (await accessLost(database, ownerUserId)) return false;
       return database.transaction(async (transaction) => {
         if (await endsWaitAtCut(transaction, ownerUserId, continuation))
           return false;

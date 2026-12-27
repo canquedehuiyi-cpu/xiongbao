@@ -39,9 +39,19 @@ import {
   type DesktopWritePost,
 } from "../src/computer/desktop-write";
 import { ActionRefusedError } from "../src/computer/gateway";
-import { DeviceActionError, runnerAddress } from "../src/devices/channel";
-import { runnerMessage } from "../src/devices/socket";
-import type { DeviceStore } from "../src/devices/store";
+import {
+  createDeviceChannel,
+  DeviceActionError,
+  runnerAddress,
+} from "../src/devices/channel";
+import {
+  type RunnerSocketLike,
+  type RunnerStore,
+  runnerClose,
+  runnerMessage,
+  runnerOpen,
+} from "../src/devices/socket";
+import type { DeviceOwner } from "../src/devices/store";
 import { currentTenant } from "../src/tenant/context";
 
 /**
@@ -338,6 +348,73 @@ const tokenHere = () =>
   );
 
 type Posted = { path: string; payload: Record<string, unknown> };
+
+/**
+ * The device's own socket, opened the way the server opens it: the real channel and the real frame
+ * handling, with only the database standing in. Every stand-in names all that is asked of it
+ * (`RunnerStore`), so one that lacks something fails the type check instead of the run.
+ */
+async function runnerLink(
+  sessions: ReturnType<typeof createDesktopSessionCache>,
+  over: Partial<RunnerStore> = {},
+) {
+  const channel = createDeviceChannel();
+  const rows: AuditEventInput[] = [];
+  const auditStore: AuditStore = {
+    insert: async (row) => {
+      // Filed in the machine owner's tenant, from the runner's credential.
+      expect(currentTenant()).toBe(MACHINE.tenantId);
+      rows.push(row);
+    },
+  };
+  const store: RunnerStore = {
+    isCurrent: async () => true,
+    heartbeat: async () => undefined,
+    ...over,
+  };
+  const runner: DeviceOwner = {
+    ...MACHINE,
+    id: "row-1",
+    account: null,
+    credentialVersion: "v1",
+  };
+  const open = async () => {
+    const sent: string[] = [];
+    const closed: (number | undefined)[] = [];
+    const ws: RunnerSocketLike = {
+      data: { runner },
+      send: (value) => void sent.push(JSON.parse(value).type),
+      close: (code) => void closed.push(code),
+    };
+    await runnerOpen(ws, store, channel);
+    return {
+      sent,
+      closed,
+      connection: () => ws.data.connection as string,
+      close: () => runnerClose(ws, channel),
+      beat: (desktopStopped?: unknown) =>
+        runnerMessage(
+          ws,
+          store,
+          channel,
+          JSON.stringify({
+            type: "heartbeat",
+            roots: [],
+            ...(desktopStopped ? { desktopStopped } : {}),
+          }),
+          undefined,
+          {
+            onDesktopStopped: createDesktopStoppedHandler({
+              sessions,
+              auditStore,
+            }),
+          },
+        ),
+    };
+  };
+  // `open` again is the device's next connection, which takes the place of the one before.
+  return { ...(await open()), channel, open, rows, store };
+}
 
 /**
  * The gate with a `govern` that stands in for the gateway's: the deployment's policy is permissive,
@@ -905,40 +982,26 @@ describe("desktop write gate", () => {
     const sessions = createDesktopSessionCache();
     const key = desktopSessionKey(MACHINE, "bot", OWNER);
     sessions.set(key, tokenHere());
-    const before = Date.now();
     let asked = 0;
     const slowly = async () => {
       asked ||= Date.now();
       await Bun.sleep(20);
       return true;
     };
-    await runnerMessage(
-      {
-        data: { runner: { ...MACHINE, credentialVersion: 1 }, connection: "c" },
-        send: () => {},
-      } as never,
-      { isCurrent: slowly, heartbeat: slowly } as unknown as DeviceStore,
-      { flush: async () => undefined } as never,
-      JSON.stringify({
-        type: "heartbeat",
-        roots: [],
-        desktopStopped: {
-          botId: "bot",
-          actorId: OWNER,
-          reason: "mouse",
-          at: 7,
-          // Not the device's to say.
-          heardAt: 1,
-        },
-      }),
-      undefined,
-      {
-        onDesktopStopped: createDesktopStoppedHandler({
-          sessions,
-          auditStore: { insert: async () => {} },
-        }),
-      },
-    );
+    const link = await runnerLink(sessions, {
+      isCurrent: slowly,
+      heartbeat: async () => void (await slowly()),
+    });
+    asked = 0;
+    const before = Date.now();
+    await link.beat({
+      botId: "bot",
+      actorId: OWNER,
+      reason: "mouse",
+      at: 7,
+      // Not the device's to say.
+      heardAt: 1,
+    });
     const stop = sessions.lastStop(key);
     expect(stop).toEqual({
       reason: "mouse",
@@ -958,43 +1021,7 @@ describe("desktop write gate", () => {
     const key = desktopSessionKey(MACHINE, "bot", OWNER);
     const token = tokenHere();
     sessions.set(key, token);
-    const rows: AuditEventInput[] = [];
-    const auditStore: AuditStore = {
-      insert: async (row) => {
-        // Filed in the machine owner's tenant, from the runner's credential.
-        expect(currentTenant()).toBe(MACHINE.tenantId);
-        rows.push(row);
-      },
-    };
-    const onDesktopStopped = createDesktopStoppedHandler({
-      sessions,
-      auditStore,
-    });
-    const sentFrames: string[] = [];
-    const ws = {
-      data: { runner: { ...MACHINE, credentialVersion: 1 }, connection: "c1" },
-      send: (value: string) => void sentFrames.push(value),
-    };
-    const store = {
-      isCurrent: async () => true,
-      heartbeat: async () => undefined,
-    } as unknown as DeviceStore;
-    const channel = {
-      flush: async () => undefined,
-    } as never;
-    const beat = (desktopStopped?: unknown) =>
-      runnerMessage(
-        ws as never,
-        store,
-        channel,
-        JSON.stringify({
-          type: "heartbeat",
-          roots: [],
-          ...(desktopStopped ? { desktopStopped } : {}),
-        }),
-        undefined,
-        { onDesktopStopped },
-      );
+    const { beat, rows, sent: sentFrames } = await runnerLink(sessions);
     await beat({ botId: "bot", actorId: OWNER, reason: "hotkey", at: 1 });
     expect(sessions.get(key)).toBeUndefined();
     expect(rows).toHaveLength(1);
@@ -1014,7 +1041,7 @@ describe("desktop write gate", () => {
       },
     });
     expect(JSON.stringify(rows)).not.toMatch(HEX64);
-    expect(sentFrames.map((f) => JSON.parse(f).type)).toEqual(["ack"]);
+    expect(sentFrames).toEqual(["welcome", "ack"]);
     // A plain beat, or one with a malformed stop, drops nothing and writes nothing.
     sessions.set(key, token);
     await beat();
@@ -1031,5 +1058,87 @@ describe("desktop write gate", () => {
     expect(rows[2]?.actorUserId).toBe(OWNER);
     expect(rows[2]?.payload).not.toHaveProperty("actor");
     expect(JSON.stringify(rows[2])).not.toContain("mallory");
+  });
+
+  const key = desktopSessionKey(MACHINE, "bot", OWNER);
+  const stop = (at: number, reason = "mouse") => ({
+    botId: "bot",
+    actorId: OWNER,
+    reason,
+    at,
+  });
+
+  test("a stop whose connection drops while the database is slow is still a stop", async () => {
+    const sessions = createDesktopSessionCache();
+    let answer: (value: boolean) => void = () => undefined;
+    const link = await runnerLink(sessions);
+    link.store.isCurrent = () =>
+      new Promise<boolean>((resolve) => {
+        answer = resolve;
+      });
+    sessions.set(key, tokenHere());
+    const beat = link.beat(stop(7, "hotkey"));
+    link.close();
+    expect(link.channel.isReachable(MACHINE)).toBeFalse();
+    answer(true);
+    await beat;
+    expect(sessions.get(key)).toBeUndefined();
+    expect(sessions.lastStop(key)).toMatchObject({ reason: "hotkey", at: 7 });
+    expect(link.rows.map((row) => row.payload.stoppedBy)).toEqual(["hotkey"]);
+    // Hearing it does not make the device reachable again.
+    expect(link.channel.isReachable(MACHINE)).toBeFalse();
+  });
+
+  test("a stop that comes late over the connection the device has left is still a stop, and leaves the new one alone", async () => {
+    const sessions = createDesktopSessionCache();
+    const old = await runnerLink(sessions);
+    const fresh = await old.open();
+    expect(old.channel.isAttached(old.connection())).toBeFalse();
+    sessions.set(key, tokenHere());
+    await old.beat(stop(7));
+    expect(sessions.get(key)).toBeUndefined();
+    expect(old.rows).toHaveLength(1);
+    // The new connection is the device's, was told nothing, and is not closed for it.
+    expect(old.channel.connectionOf(MACHINE)).toBe(fresh.connection());
+    expect(fresh.sent).toEqual(["welcome"]);
+    expect(fresh.closed).toEqual([]);
+    // The old one closing after that takes nothing of the new one's away either.
+    old.close();
+    expect(old.channel.isAttached(fresh.connection())).toBeTrue();
+  });
+
+  test("after a late stop the device is asked: a session it still holds goes on without a card, one it ended takes a new approval", async () => {
+    for (const held of [true, false]) {
+      const sessions = createDesktopSessionCache();
+      const old = await runnerLink(sessions);
+      await old.open();
+      // Opened over the new connection; then the old one's notice of an earlier stop turns up.
+      const token = tokenHere();
+      sessions.set(key, token);
+      await old.beat(stop(1));
+      const h = harness({
+        sessions,
+        status: () => ({
+          writable: true,
+          ...(held ? { session: { token } } : {}),
+        }),
+      });
+      expect(await h.click()).toEqual({ done: true });
+      expect(h.cards).toHaveLength(held ? 0 : 1);
+      if (held) expect(h.sent).toEqual([{ session: token, approved: false }]);
+      else expect(h.sent[0]?.session).not.toBe(token);
+    }
+  });
+
+  test("a device whose access was taken back is not listened to: nothing in the trail, and its connection ends", async () => {
+    const sessions = createDesktopSessionCache();
+    const link = await runnerLink(sessions);
+    link.store.isCurrent = async () => false;
+    await link.beat(stop(7));
+    expect(link.rows).toEqual([]);
+    expect(sessions.lastStop(key)).toBeUndefined();
+    expect(link.sent).toEqual(["welcome"]);
+    expect(link.closed).toEqual([1008]);
+    expect(link.channel.isReachable(MACHINE)).toBeFalse();
   });
 });

@@ -61,12 +61,15 @@ import {
 import { type AuditVocabulary, createAuditAskRoutes } from "./audit-ask";
 import { createAdminScope } from "./auth/admin-scope";
 import { createDevRequireUser } from "./auth/dev-actor";
+import { createDirectoryClaimRoutes } from "./auth/directory-claim-routes";
+import type { DirectoryClaims } from "./auth/directory-claims";
 import {
   type AppVariables,
   type AuthService,
   createRequireUser,
   type RoleRepository,
   requireAdmin,
+  rolesForRequest,
 } from "./auth/guards";
 import type { IdentityProviderStore } from "./auth/identity-provider-store";
 import { createInvitationRoutes } from "./auth/invitation-routes";
@@ -501,6 +504,8 @@ export function createApp(
   userPreferences?: UserPreferencesStore,
   voiceSessions?: VoiceSessionServices,
   coworker?: {
+    /** Whether a person has had access without a break since then (`tenant/access.ts`). */
+    accessHeldSince?: (personId: string, at: number) => Promise<boolean>;
     /** AUT3: whether an automation may target a WakerFlow (its executor is registered). */
     wakerflowAutomations?: boolean;
     approvals?: ApprovalService;
@@ -536,6 +541,11 @@ export function createApp(
         webhooks: Parameters<typeof createWeComWebhookRoutes>[0];
       };
     };
+    /**
+     * The people the company's directory sends whom nothing here recognises
+     * (auth/directory-claims.ts). Absent where there is no directory.
+     */
+    directoryClaims?: DirectoryClaims;
     memory?: { store: MemoryStore; ingestion: MemoryIngestion };
     proactive?: { store: ProactiveStore; engine: ProactiveEngine };
     /**
@@ -762,6 +772,14 @@ export function createApp(
       localEvaluation: config.singleUser,
       // Which product this is: the app shows the personal edition's screens instead of Admin.
       edition: config.edition,
+      /*
+       * Where employees work: on this deployment's own computers, or on the machine each person
+       * paired. 电脑与设备 reads it to say what a paired computer is for, and whether chatting needs
+       * one at all.
+       */
+      employeesRunOn: config.tenantRuntime,
+      // Where to get the desktop app, for the step that needs it installed. Null: ask an administrator.
+      deviceDownloadUrl: config.deviceDownloadUrl ?? null,
       transcription: Boolean(config.transcription),
       voice: Boolean(config.voice),
       /*
@@ -902,8 +920,10 @@ export function createApp(
         }),
       );
       const roles = session?.user
-        ? ((await asIdentityLayer(() =>
-            roleRepository?.rolesForUser(session.user.id),
+        ? ((await asIdentityLayer(
+            () =>
+              roleRepository &&
+              rolesForRequest(roleRepository, session.user.id),
           )) ?? [])
         : [];
       if (!roles.includes("admin")) {
@@ -1494,6 +1514,14 @@ export function createApp(
       }),
     );
   app.route(
+    "/api/admin/people/directory-claims",
+    createDirectoryClaimRoutes({
+      requireAdminUser,
+      denied: (context) => requireAdmin(context) ?? staleAdminRefusal(context),
+      claims: coworker?.directoryClaims,
+    }),
+  );
+  app.route(
     "/api/admin/people/invitations",
     createInvitationRoutes({
       requireAdminUser,
@@ -1689,19 +1717,27 @@ export function createApp(
         return context.json({ error: "不能移除你自己的访问权限。" }, 409);
       }
 
-      if (person.revoked !== revoked) {
-        if (revoked) {
-          await peopleStore.revoke(userId, context.var.actor.id);
-        } else {
-          await peopleStore.restore(userId);
-        }
-        await recordPersonEvent(
-          auditStore,
-          context,
-          revoked ? "person.access_revoked" : "person.access_restored",
-          person,
-          {},
-        );
+      if (revoked) {
+        // Also for somebody their 熊宝 account or the directory has out already: without the
+        // administrator's own ban they would be back the moment that one ends.
+        if (await peopleStore.revoke(userId, context.var.actor.id))
+          await recordPersonEvent(
+            auditStore,
+            context,
+            "person.access_revoked",
+            person,
+            {},
+          );
+      } else if (person.revoked) {
+        const restored = await peopleStore.restore(userId);
+        if (restored?.lifted)
+          await recordPersonEvent(
+            auditStore,
+            context,
+            "person.access_restored",
+            person,
+            restored.heldBy ? { stillHeldBy: restored.heldBy } : {},
+          );
       }
 
       if (revoked && adminScope) {
@@ -2628,10 +2664,11 @@ export function createApp(
            * than assuming yes. It also cannot remove anybody, which is exactly why guessing here
            * would be a hole nothing else closes.
            */
-          personHasAccess: async (userId) => {
+          personHasAccess: async (userId, since) => {
             if (!peopleStore) return false;
             const person = await peopleStore.find(userId);
-            return person !== undefined && !person.revoked;
+            if (!person || person.revoked) return false;
+            return (await coworker?.accessHeldSince?.(userId, since)) ?? true;
           },
           // The deployment-wide fallback a Bot may present, as a yes or no. The secret itself stays
           // in config and is checked in `/api/agent-tools/call`; the surface only needs to know
@@ -2691,6 +2728,9 @@ export function createApp(
         legacyToken,
         lookup: async (hash) =>
           (await agentProfileStore?.agentForCallbackToken(hash)) ?? null,
+        ...(coworker?.accessHeldSince
+          ? { accessHeldSince: coworker.accessHeldSince }
+          : {}),
       });
       if (!verdict.ok) {
         /*
@@ -2756,7 +2796,7 @@ export function createApp(
       if (frame === null)
         return context.json({ error: "Not authorised." }, 403);
       // A Bot answering a hop: what it does is that hop's doing, as in its in-process turn.
-      const { handoff, endsWithAccount } = verdict.run;
+      const { handoff, endsWithAccount, acceptedAt } = verdict.run;
       const inHop = <T>(work: () => T): T =>
         handoff
           ? withQueuedSignIn(
@@ -2773,7 +2813,13 @@ export function createApp(
        */
       if (
         endsWithAccount &&
-        (await inHop(() => endedAtCut(verdict.actorId, endsWithAccount, true)))
+        (await inHop(() =>
+          endedAtCut(
+            verdict.actorId,
+            endsWithAccount,
+            acceptedAt ?? verdict.signedAt,
+          ),
+        ))
       )
         return context.json({ error: "Not authorised." }, 401);
       return runAsTenant(frame, async () => {

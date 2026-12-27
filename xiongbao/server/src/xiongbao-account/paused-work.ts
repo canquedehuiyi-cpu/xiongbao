@@ -13,6 +13,7 @@ import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import { HEARTBEAT_KEY, heartbeatOf } from "../../../shared/heartbeat";
 import type { AppVariables } from "../auth/guards";
+import { lastPutOut } from "../auth/put-out";
 import type { AutomationStore } from "../automations/store";
 import {
   AutomationNotFoundError,
@@ -47,12 +48,12 @@ import {
 } from "../routines/store";
 import type { BoardCardsStore } from "../tasks/claim";
 import { runAsTenant } from "../tenant/context";
-import { presentWithOwn } from "../tenant/sign-in-frame";
 import {
   linkOf,
   notOwn,
   ownAlsoEnds,
   ownedAgent,
+  presentToReview,
   reviewNeeded,
 } from "./sign-in";
 
@@ -60,7 +61,7 @@ import {
  * 熊宝账号断开时停下的任务（{@link pauseAccountWork}），由本人看过以后一件一件恢复。
  *
  * 只认原来的登录：恢复就是给这件活补上原来登录的授权，以后熊宝账号再断开也不停它。恢复以后等下一次，停着的
- * 时候错过的不补。
+ * 时候错过的不补。只有熊宝账号一种登录的人，用熊宝登录恢复，来源也照实记（{@link presentToReview}）。
  */
 export const PAUSED_WORK_ROUTE = "/api/xiongbao-account/paused-work";
 
@@ -83,7 +84,7 @@ export type PausedWork = {
   schedule: { cron: string; timezone: string } | null;
   /** 主动巡检和员工心跳隔多少分钟一次；别的没有。 */
   intervalMinutes: number | null;
-  /** 熊宝登录安排的、看不出是谁安排的，还是原来的登录安排、因为只留了熊宝账号登录才一起停的。 */
+  /** 熊宝登录安排的、看不出是谁安排的，还是原来的登录安排、因为整个账号停用（或者只留了熊宝账号登录）才一起停的。 */
   reason: "xiongbao" | "unknown" | "own";
   /** 空着的是刚好撞上断开、还没来得及关掉的：它到点也不会开工。 */
   pausedAt: Date | null;
@@ -111,7 +112,10 @@ export function createPausedWork(deps: {
   const { database } = deps;
 
   async function list(userId: string): Promise<PausedWork[]> {
-    const cut = (await linkOf(database, userId))?.disabled === true;
+    const link = await linkOf(database, userId);
+    const cut = link
+      ? link.disabled
+      : (await lastPutOut(database, userId))?.toGoThrough === true;
     const ownEnds = cut && (await ownAlsoEnds(userId));
     const unproven = ownEnds ? () => sql`true` : notOwn;
     /** 停下的，加上断开了却还开着的。 */
@@ -356,7 +360,7 @@ export function createPausedWork(deps: {
   return {
     list,
     /** 这次登录能不能恢复。 */
-    canResume: presentWithOwn,
+    canResume: (userId: string) => presentToReview(database, userId),
     async resume(
       userId: string,
       kind: PausedKind,

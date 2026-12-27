@@ -38,6 +38,13 @@ import {
 } from "@/components/channels/composer";
 import { ComposerModel } from "@/components/channels/composer/model-picker";
 import { NextStepChips } from "@/components/channels/composer/next-step-chips";
+import {
+  DISCONNECTED_UNKNOWN_REASON,
+  DISCONNECTED_UNSENT_REASON,
+  httpStatusOfError,
+  isAccountCutMessage,
+  SendFailureError,
+} from "@/components/channels/composer/queue-recovery";
 import { ComposerStatusLine } from "@/components/channels/composer/status-line";
 import {
   ConversationIntro,
@@ -70,6 +77,8 @@ import {
   approvalInboxOptions,
   carryingOnAfterApproval,
 } from "@/lib/approvals";
+import { currentUserQueryOptions } from "@/lib/auth/queries";
+import { checkSession } from "@/lib/auth/session-watch";
 import {
   type AcpCardTracker,
   createAcpCardTracker,
@@ -112,6 +121,13 @@ import {
   type StepLimitTracker,
 } from "@/lib/channels/step-limit";
 import {
+  beginWatchedTurn,
+  giveUpWaiting,
+  turnStopped,
+  useTurnEnd,
+  type WatchedTurn,
+} from "@/lib/channels/turn-end";
+import {
   createTurnStopTracker,
   type TurnStopTracker,
 } from "@/lib/channels/turn-notice";
@@ -120,6 +136,7 @@ import {
   turnFinishedAway,
 } from "@/lib/channels/turns-finished-away";
 import { useTurnArtifactEvents } from "@/lib/channels/use-turn-artifact-events";
+import { CONSENT_DUE } from "@/lib/client";
 import { useConversationActivity } from "@/lib/computers/activity";
 import {
   createStreamActivity,
@@ -135,7 +152,10 @@ import {
   reportComputerActivity,
   withdrawComputerActivity,
 } from "@/lib/copilot/computer-activity";
-import { ConversationProvider } from "@/lib/copilot/conversation";
+import {
+  ConversationProvider,
+  type SendFailure,
+} from "@/lib/copilot/conversation";
 import { afterMs, joinWithin } from "@/lib/copilot/join-thread";
 import {
   repairUnansweredToolCalls,
@@ -155,7 +175,7 @@ import {
 import { useEveryModel } from "@/lib/models/choices";
 import { useConversationModel } from "@/lib/models/run-model";
 import { useSkillCommands } from "@/lib/plugins/skill-commands";
-import { reportIfQuotaError } from "@/lib/quota/guidance";
+import { QUOTA_RUN_ERROR_CODE, reportIfQuotaError } from "@/lib/quota/guidance";
 import { publishedSandboxedQueryOptions } from "@/lib/sandboxed/queries";
 import { useUserPreferences } from "@/lib/settings/message-list";
 import { useDeliveryChatEvents } from "@/lib/tasks/use-delivery-chat-events";
@@ -216,6 +236,27 @@ const SEND_WITHOUT_RUNTIME_AFTER_MS = 1500;
 
 /** What a turn that never left the browser says, with the person's words back in the box. */
 const NOT_SENT = "你的消息没有发出去，请重试。";
+/**
+ * A turn that failed before anything was heard of it. `unsent`: it certainly never got there, so what was
+ * said is nowhere but on this screen. `unknown`: the line broke first, and the server may be working on it.
+ */
+class NotHeardError extends Error {
+  constructor(
+    message: string,
+    readonly how: SendFailure,
+  ) {
+    super(message);
+  }
+}
+/** Answered by something in front of the server, which gave up on it with the request perhaps passed on. */
+const PASSED_ON = [502, 504, 520, 522, 524];
+/** What the server says of a turn it never began. Any other error may come from an employee who took it on. */
+const NOT_BEGUN: unknown[] = [
+  QUOTA_RUN_ERROR_CODE,
+  "token_budget_exceeded",
+  "model_not_connected",
+  CONSENT_DUE,
+];
 
 type ChannelActivitySignature = {
   agentId: string;
@@ -559,6 +600,10 @@ export function ChannelChat({
 }) {
   // The core attaches the frontend tool registry; direct agent runs do not.
   const { copilotkit: copilotCore } = useChatRuntime();
+  const accountId = useQuery({
+    ...currentUserQueryOptions(),
+    enabled: false,
+  }).data?.id;
   // Mentions are scoped to the channel's permitted agents.
   const { data: agentProfiles } = useQuery(agentListQueryOptions());
   // Groups expand into their members in the `@` menu (spec B1); a failed read just lists no Groups.
@@ -1203,6 +1248,13 @@ export function ChannelChat({
    * handle that `copilotCore.runAgent` does not hand back.
    */
   const turnFailure = useRef<string | null>(null);
+  const turnFailureMeta = useRef<{
+    outcome: "unsent" | "unknown";
+    holdStandalone: boolean;
+    accountCut: boolean;
+    httpStatus?: number;
+  } | null>(null);
+  const runStartedOnServer = useRef(false);
   /**
    * 下一步提示（输入框里的灰字和上方的按钮）欠这一轮一次：本标签页的一轮有了结果（它自己的 RUN_FINISHED），
    * 或者出错收尾。真正去要是在整轮走完、`say` 收尾的时候（见 `offerNextSteps`）：RUN_FINISHED 到的那一刻
@@ -1215,6 +1267,9 @@ export function ChannelChat({
   const runErrored = useRef(false);
   const stoppedByPerson = useRef(false);
   const offerNextStepsRef = useRef<() => void>(() => {});
+  const settleTurnRef = useRef<(turn: WatchedTurn) => Promise<void>>(
+    async () => {},
+  );
   const assistantMessagesBeforeRun = useRef<Set<string>>(new Set());
   /** The reply this turn last told the roster about, so a later run of the turn says only what's new. */
   const reportedReply = useRef<string | null>(null);
@@ -1317,6 +1372,8 @@ export function ChannelChat({
   const deliver = async (
     trimmed: string,
     attachments: Attachment[],
+    /** Watched from here, so its end is seen whether or not this screen is still up. */
+    turn: WatchedTurn,
     sent?: Message,
   ) => {
     // Wait briefly for the runtime agent instance before adding the message.
@@ -1380,6 +1437,8 @@ export function ChannelChat({
 
     setRunError(null);
     turnFailure.current = null;
+    turnFailureMeta.current = null;
+    runStartedOnServer.current = false;
     runErrored.current = false;
     nextStepsOwed.current = false;
     stoppedByPerson.current = false;
@@ -1433,11 +1492,25 @@ export function ChannelChat({
      * as sent: the box emptied, and the words were gone on the next reload.
      */
     let started = false;
+    /** And past the server's: it began the run, so the message is in the conversation it keeps. */
+    let begun = false;
+    let refused = false;
     const watching = target.subscribe({
       onRunInitialized: () => {
         started = true;
       },
+      onRunStartedEvent: () => {
+        begun = true;
+      },
+      onRunErrorEvent: ({ event }) => {
+        refused = NOT_BEGUN.includes(event.code);
+      },
+      onRunFailed: ({ error }) => {
+        const { status } = error as { status?: unknown };
+        refused = typeof status === "number" && !PASSED_ON.includes(status);
+      },
     });
+    const unwatch = turn.watch(target);
     setRunsInFlight((count) => count + 1);
     try {
       await withVoiceContext(copilotCore, target.agentId, voiceHistory, () =>
@@ -1445,6 +1518,7 @@ export function ChannelChat({
       );
     } finally {
       watching.unsubscribe();
+      unwatch();
       setRunsInFlight((count) => count - 1);
     }
     if (!started && turnFailure.current === null && awaitingReply.current) {
@@ -1454,31 +1528,24 @@ export function ChannelChat({
         target.messages.filter((message) => existingMessageIds.has(message.id)),
       );
       turnFailure.current = NOT_SENT;
+      turnFailureMeta.current = {
+        outcome: "unsent",
+        holdStandalone: true,
+        accountCut: false,
+      };
       setRunError(NOT_SENT);
     }
 
-    /*
-     * A TURN THAT DID NOT HAPPEN FAILS THE SEND, which is the only way anything upstream can tell.
-     * See `turnFailure` for why the resolved promise above says nothing about that.
-     *
-     * AFTER the `finally`, not inside the `try`: the run is over either way, so the counter that
-     * draws the Stop button must come down before this throws. Throwing from inside would leave
-     * `runsInFlight` high for a run that has already ended.
-     *
-     * WHAT THE THROW REACHES, so it is clear this is a message and not a crash. The composer's
-     * `catch` puts the words and the chips back; `conversation-view.tsx` puts a drained queue back
-     * as retryable entries carrying their files. Nothing here reports the failure — `runError` was
-     * already set from the same `fail` that set this, and the transcript already draws it — so this
-     * adds a retry, not a second sentence.
-     *
-     * THE MESSAGE STAYS ON SCREEN. `deliver` added it above and nothing takes it away: it is what
-     * the failed turn WAS, it is what the notice under it is about, and removing it would delete a
-     * partial answer that a mid-stream failure had already produced. The restored draft beside it
-     * is the retry, the same way a failed composer send has always put its words back while the
-     * transcript kept the turn.
-     */
     if (turnFailure.current !== null) {
-      throw new Error(turnFailure.current);
+      if (begun && !turnFailureMeta.current?.accountCut)
+        throw new Error(turnFailure.current);
+      throw new SendFailureError(
+        turnFailure.current,
+        turnFailureMeta.current ?? {
+          outcome: started && !refused ? "unknown" : "unsent",
+          holdStandalone: true,
+        },
+      );
     }
     return target.messages
       .filter(
@@ -1512,9 +1579,13 @@ export function ChannelChat({
 
     // Voice and typed requests share this turn boundary, including gaps between frontend tools.
     if (turnsRef.current > 0 || agentRef.current.isRunning) {
-      throw new Error("这位员工还在忙。等它做完，或者先让它停下。");
+      throw new NotHeardError(
+        "这位员工还在忙。等它做完，或者先让它停下。",
+        "unsent",
+      );
     }
 
+    const turn = beginWatchedTurn(channel.threadId);
     turnsRef.current += 1;
     turnsInFlightForStage.current = turnsRef.current;
     setTurnsInFlight(turnsRef.current);
@@ -1523,8 +1594,10 @@ export function ChannelChat({
       // The clock 「后台进行中」 counts from, until the server's own row says when the turn began.
       beginTurn(channel.id);
     }
+    let answered = false;
     try {
-      const reply = await deliver(trimmed, attachments, sent);
+      const reply = await deliver(trimmed, attachments, turn, sent);
+      answered = true;
       /*
        * The person left while this turn was running (holding control of the Bot's browser, say) and the turn went on
        * without this screen. The run-finished subscription that tells the roster what the Bot said went with it, so the
@@ -1541,6 +1614,9 @@ export function ChannelChat({
       }
       return reply;
     } finally {
+      // Before the composer hears it is idle, so no card offers Continue while the turn is looked at.
+      if (turn.over(answered, agentRef.current.messages))
+        void settleTurnRef.current(turn);
       turnsRef.current -= 1;
       turnsInFlightForStage.current = turnsRef.current;
       setTurnsInFlight(turnsRef.current);
@@ -1567,23 +1643,68 @@ export function ChannelChat({
      * nine steps into a form) ended the turn with its steps on screen and nothing said. Only a
      * RUN_ERROR counts there: the Bot said it failed, where a Stop ends a run as finished, cancelled.
      */
-    const fail = (message: string, laterRun = false) => {
+    const fail = (
+      message: string,
+      options?: { laterRun?: boolean; rawError?: unknown },
+    ) => {
+      const laterRun = options?.laterRun ?? false;
       if (!awaitingReply.current && !(laterRun && turnsRef.current > 0)) return;
       awaitingReply.current = false;
       // 这一轮出错收尾：下一步提示照样出，按「出错」挑。人自己按的停止走不到这里（见上）。
       runErrored.current = true;
       nextStepsOwed.current = true;
-      // Both halves of one fact: the sentence the transcript shows, and the reason `deliver` throws
-      // so the draft behind the turn is restored rather than counted as sent. See `turnFailure`.
+      const status = httpStatusOfError(options?.rawError);
+      const startedOnServer = runStartedOnServer.current;
+      const accountCut = isAccountCutMessage(message);
+      if (status === 401) {
+        void checkSession();
+        const reason = startedOnServer
+          ? DISCONNECTED_UNKNOWN_REASON
+          : DISCONNECTED_UNSENT_REASON;
+        turnFailure.current = reason;
+        turnFailureMeta.current = {
+          outcome: startedOnServer ? "unknown" : "unsent",
+          holdStandalone: true,
+          accountCut: true,
+          httpStatus: 401,
+        };
+        setRunError(reason);
+        return;
+      }
+      if (accountCut) {
+        const notStarted = message.includes("什么都没有做");
+        turnFailure.current = message;
+        turnFailureMeta.current = {
+          outcome: notStarted && !startedOnServer ? "unsent" : "unknown",
+          holdStandalone: true,
+          accountCut: true,
+          ...(status !== undefined ? { httpStatus: status } : {}),
+        };
+        setRunError(message);
+        return;
+      }
+      // 尚未收到 RUN_STARTED 时的 503 属于网关明确拒收，允许后续人工发送顺带携带，但仍不自动重发。
+      const preRun503 = !startedOnServer && status === 503;
       turnFailure.current = message;
+      turnFailureMeta.current = {
+        outcome: preRun503 ? "unsent" : "unknown",
+        holdStandalone: !preRun503,
+        accountCut: false,
+        ...(status !== undefined ? { httpStatus: status } : {}),
+      };
       setRunError(message);
     };
     const subscription = agent.subscribe?.({
+      onRunStartedEvent: () => {
+        runStartedOnServer.current = true;
+      },
       // Both surfaces fall back to the same sentence, from the same place, so a person who uses
       // both is not told two different things about the same silence.
       // A quota refusal also opens the guidance dialog (story K4); see `runErrorReason`.
-      onRunErrorEvent: ({ event }) => fail(runErrorReason(event), true),
-      onRunFailed: ({ error }) => fail(stoppedReason(error)),
+      onRunErrorEvent: ({ event }) =>
+        fail(runErrorReason(event), { laterRun: true, rawError: event }),
+      onRunFailed: ({ error }) =>
+        fail(stoppedReason(error), { rawError: error }),
       /*
        * 这一轮开始前自动压缩了：侧栏的用量和对话里的「已自动压缩」分隔线马上再读。没压成：这一轮照常跑，
        * 同一个对话一天提示一次。只在默认皮肤。
@@ -1739,6 +1860,22 @@ export function ChannelChat({
   offerNextStepsRef.current = () => {
     void offerNextSteps();
   };
+  /*
+   * 这一轮正常说完了，再看有没有什么在等他答复，记给对话里的卡片（`lib/channels/turn-end.ts`）：没有，电脑连上以后
+   * 卡片才自动替他说「请继续」。收件箱是轮询的，所以现读一次；读不到就当在等，只给按钮。
+   */
+  settleTurnRef.current = async (turn) => {
+    const inbox = await Promise.race([
+      queryClient
+        .fetchQuery({ ...approvalInboxOptions(), staleTime: 0 })
+        .catch(() => undefined),
+      afterMs(5_000).then(() => undefined),
+    ]);
+    turn.settle(
+      inbox !== undefined &&
+        !waitingOnPerson(inbox, channel.id, channel.threadId),
+    );
+  };
   const answer = useMutation(answerPersonQuestionMutationOptions(queryClient));
   const [answeredId, setAnsweredId] = useState<string | null>(null);
   const answerTo = async (text: string, asked = question) => {
@@ -1832,6 +1969,8 @@ export function ChannelChat({
     // 人按了停止：这一轮哪怕前一趟已经有了结果（用到浏览器的一轮是好几趟），也不出下一步提示。
     nextStepsOwed.current = false;
     stoppedByPerson.current = true;
+    turnStopped(channel.threadId);
+    giveUpWaiting(channel.threadId);
     stopEpoch.current++;
     copilotCore.stopAgent({ agent });
   };
@@ -1842,13 +1981,26 @@ export function ChannelChat({
    * The rejection is swallowed HERE rather than left to the void, and that is not a style choice:
    * `say` throws on a failed turn now (see `turnFailure`), and a voided promise with nothing on the
    * end of it is an unhandled rejection — in this repository's test runner, a failure attributed to
-   * whichever test happened to be running when it surfaced. There is nothing to restore for this
-   * caller either way: the words came from a button inside a rendered card, not from a box somebody
-   * is still holding, and the failed turn is already reported by `runError` under the transcript.
+   * whichever test happened to be running when it surfaced. The words came from a button inside a
+   * rendered card, not from a box somebody is still holding, and the failed turn is already reported by
+   * `runError` under the transcript. Only one that certainly never reached the server is taken back out of
+   * it, and the card is the latest thing here again, with its button.
    */
-  const askFromComponent = useCallback((text: string) => {
-    void sayRef.current(text).catch(() => undefined);
-  }, []);
+  const askFromComponent = useCallback(
+    (text: string, failed?: (how: SendFailure) => void) => {
+      const words = { id: newId(), role: "user" as const, content: text };
+      void sayRef.current(text, [], words).catch((error) => {
+        if (!(error instanceof NotHeardError)) return;
+        const target = agentRef.current;
+        if (error.how === "unsent")
+          target.setMessages(
+            target.messages.filter(({ id }) => id !== words.id),
+          );
+        failed?.(error.how);
+      });
+    },
+    [],
+  );
 
   /**
    * Send the create-channel seed once. No waiting of its own: `say` owns that for every turn, and a
@@ -1891,6 +2043,9 @@ export function ChannelChat({
   const [composerEmpty, setComposerEmpty] = useState(true);
   const [typedAfter, setTypedAfter] = useState<string | null>(null);
   const composerFill = useRef<ComposerFill>(null);
+  /* 还有什么在等他，或者服务器正接着他答复过的那一步往下跑：那一轮就不算正常说完。 */
+  const watchedEnd = useTurnEnd(channel.threadId, agent.messages);
+  const turnEnd = approvalWaitingHere || carryingOn ? undefined : watchedEnd;
   const working = agent.isRunning || turnsInFlight > 0 || carryingOn;
   const lastMessageId = agent.messages.at(-1)?.id ?? "";
   if (!working && !composerEmpty && typedAfter !== lastMessageId)
@@ -1920,7 +2075,11 @@ export function ChannelChat({
       agentId={localAgentId}
       threadId={channel.threadId}
     >
-      <ConversationProvider ask={askFromComponent}>
+      <ConversationProvider
+        ask={askFromComponent}
+        channelId={channel.id}
+        turn={turnEnd}
+      >
         <div className="relative isolate flex min-h-0 min-w-0 flex-1 flex-col">
           <VoiceCallWidget
             call={call}
@@ -2060,6 +2219,7 @@ export function ChannelChat({
               toGroupOptions(wakerGroups, roster),
             )}
             channelId={channel.id}
+            {...(accountId ? { accountId } : {})}
             /*
              * 下一步提示出来时不给新手建议。两者本来不会同时该显示（新手建议在显示时下一步提示不出，见
              * `starterTourHere`），不给是为了让 `ConversationView` 按「新手建议、下一步提示」的次序挑得出后者。

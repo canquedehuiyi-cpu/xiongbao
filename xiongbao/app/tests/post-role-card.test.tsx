@@ -152,6 +152,28 @@ test("还没人领的卡列在下面，可以撤；被领走的不列", async ()
   expect(view.queryByText(/已被领/)).toBeNull();
 });
 
+test("账号停用时停下的卡写「已暂停」和怎么办，照样能撤", async () => {
+  cards = [
+    { id: "x1", title: "等人领", role: "前端", urgent: false, status: "open" },
+    {
+      id: "x2",
+      title: "停着的",
+      role: "前端",
+      urgent: false,
+      status: "open",
+      accountPausedAt: "2026-12-26T03:00:00Z",
+    },
+  ];
+  serving();
+  const view = await draw(<PostRoleCard />);
+  fireEvent.click(view.getByRole("button", { name: "派给岗位" }));
+  expect(await view.findByText("· 前端 · 已暂停")).toBeTruthy();
+  expect(view.getByText("· 前端")).toBeTruthy();
+  expect(view.getByText(/没有员工会来领/)).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "撤掉「停着的」" }));
+  await waitFor(() => expect(withdrawn).toEqual(["x2"]));
+});
+
 test("熊宝账号断开时停下的卡写明已暂停、去哪里恢复；没有这样的卡就不提", async () => {
   const card = { role: "前端", urgent: false, status: "open" };
   cards = [{ ...card, id: "x1", title: "等人领", accountPausedAt: null }];
@@ -168,7 +190,7 @@ test("熊宝账号断开时停下的卡写明已暂停、去哪里恢复；没�
   });
   await queryClient.invalidateQueries();
   await view.findByText("· 前端 · 已暂停");
-  await view.findByText(/已暂停的是熊宝账号停用或注销时停下的/);
+  await view.findByText(/已暂停的是账号停用或注销时停下的/);
 });
 
 test("自领卡的子标签读作「员工自领」，心跳起的读作「心跳」", () => {

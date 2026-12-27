@@ -955,6 +955,7 @@ mod tests {
             },
             State::Failed {
                 message: "x".into(),
+                before: None,
             },
             State::Stopped,
         ] {

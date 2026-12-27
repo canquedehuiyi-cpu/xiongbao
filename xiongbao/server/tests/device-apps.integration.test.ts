@@ -684,7 +684,7 @@ test("an untrusted app's read-only tool asks first and says where to trust it; t
     source: "app_tool",
     reason: APP_TOOL_UNTRUSTED_READ_ONLY,
   });
-  expect(request?.action.policy?.reason).toContain("设置 › 我的设备");
+  expect(request?.action.policy?.reason).toContain("设置 › 电脑与设备");
 
   // Trusted: the same read-only tool runs without a card.
   expect(await device.trustApp("Notes")).toMatchObject({

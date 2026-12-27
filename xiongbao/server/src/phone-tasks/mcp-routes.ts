@@ -72,6 +72,7 @@ const FAILURES: Record<string, string> = {
   no_answer: "没有写出内容，请换个说法再试。",
   paused: "手机任务暂时关闭，这件没有做完。",
   interrupted: "服务中断，任务没有做完，请重新派一次。",
+  account_disabled: "账号停用过，这件任务已经作废。需要的话，请重新派一次。",
 };
 const FAILED = "没有做成，请稍后再试。";
 /** 早于这一年的「同意时间」是没赋值的时间，不是真的几点。 */

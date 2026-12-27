@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { createAccounts } from "../src/accounts";
 import { createAppRegistry } from "../src/apps";
 import { CANDIDATE_EXPIRED } from "../src/discover";
 import { createRootRegistry } from "../src/roots";
@@ -18,9 +19,13 @@ afterEach(() => {
   for (const dir of dirs.splice(0))
     rmSync(dir, { recursive: true, force: true });
 });
+/** A data directory whose apps are somebody's: what a test puts there itself would else be nobody's. */
 const fresh = () => {
   const dir = mkdtempSync(join(tmpdir(), "apps-cli-"));
   dirs.push(dir);
+  const parsed = parseAppCommand(["--data-dir", dir, "--list-apps"], {}, dir);
+  if (parsed === null || typeof parsed === "string") throw new Error("places");
+  createAccounts(parsed.places).command(true);
   return dir;
 };
 
@@ -176,7 +181,11 @@ test("--add-app - reads the app from stdin, so a key never appears on the comman
     throw new Error("not an app command");
   const lines: string[] = [];
   expect(
-    await runAppCommand(parsed, (line) => lines.push(line), async () => "{nope"),
+    await runAppCommand(
+      parsed,
+      (line) => lines.push(line),
+      async () => "{nope",
+    ),
   ).toBe(2);
   expect(JSON.parse(lines[0] ?? "null")).toMatchObject({ ok: false });
   expect(lines[0]).toContain("JSON");

@@ -1885,6 +1885,13 @@ export function createChannelRoutes(
     routes.get(
       "/events",
       requireUser,
+      async (context, next) =>
+        (await events.admits(
+          context.var.actor.id,
+          signInOf(context.req.raw.headers),
+        ))
+          ? next()
+          : context.json({ error: "Sign in first." }, 401),
       upgradeWebSocket((context) => {
         // Resolved at upgrade, not per message: the connection belongs to whoever authenticated it,
         // and nothing it later sends can change that.

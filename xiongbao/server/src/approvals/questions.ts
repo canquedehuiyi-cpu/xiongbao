@@ -7,6 +7,8 @@ import { workItems } from "../db/schema/work";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
 import { currentSignIn, presentWithOwn } from "../tenant/sign-in-frame";
+import { VOIDED_REASON } from "../tenant/voided";
+import { momentAgo } from "../threads/called-off";
 import {
   DECISION_REVIEW_NEEDED,
   refusedAtCut,
@@ -19,6 +21,23 @@ import {
   type ApprovalVia,
 } from "./types";
 
+/** What starts a run, apart from another employee handing it on. */
+const CAUSES = [
+  z.object({
+    kind: z.literal("person"),
+    // Asked in a chat app's group: the answer resumes it there, still without private memory.
+    audience: z.literal("im_group").optional(),
+  }),
+  z.object({ kind: z.literal("deployment") }),
+  z.object({ kind: z.literal("routine"), id: z.string().min(1) }),
+  z.object({
+    kind: z.literal("responsibility"),
+    id: z.string().min(1),
+    // A goal on trial stays one wherever its run is written down and read back.
+    trial: z.literal(true).optional(),
+  }),
+  z.object({ kind: z.literal("memory"), id: z.string().min(1) }),
+] as const;
 const questionSchema = z.object({
   actorId: z.string().min(1),
   botId: z.string().min(1),
@@ -47,21 +66,13 @@ const questionSchema = z.object({
    */
   initiator: z
     .discriminatedUnion("kind", [
+      ...CAUSES,
       z.object({
-        kind: z.literal("person"),
-        // Asked in a chat app's group: the answer resumes it there, still without private memory.
-        audience: z.literal("im_group").optional(),
-      }),
-      z.object({ kind: z.literal("deployment") }),
-      z.object({ kind: z.literal("routine"), id: z.string().min(1) }),
-      z.object({
-        kind: z.literal("responsibility"),
+        kind: z.literal("handoff"),
         id: z.string().min(1),
-        // A goal on trial stays one wherever its run is written down and read back.
-        trial: z.literal(true).optional(),
+        // What it was handed on from: switched off, nobody wants the rest of it either.
+        origin: z.discriminatedUnion("kind", CAUSES).optional(),
       }),
-      z.object({ kind: z.literal("memory"), id: z.string().min(1) }),
-      z.object({ kind: z.literal("handoff"), id: z.string().min(1) }),
     ])
     .optional(),
 });
@@ -292,7 +303,11 @@ export function createApprovalQuestions(
           .limit(1);
         if (!row) throw new ApprovalNotFoundError();
         if (row.finishedAt)
-          throw new ApprovalRefusedError("You already answered this question.");
+          throw new ApprovalRefusedError(
+            row.lastError === VOIDED_REASON
+              ? VOIDED_REASON
+              : "You already answered this question.",
+          );
         if (!reviewed && wasReopened(row.payload))
           throw new ApprovalRefusedError(reviewNeeded(DECISION_REVIEW_NEEDED));
         claimedTenant = row.tenantId;
@@ -330,6 +345,8 @@ export function createApprovalQuestions(
               ownerUserId: owner,
               question,
               response: answer,
+              // The turn it starts may have to wait, and what they take back meanwhile counts.
+              answeredAt: await momentAgo(tx, 0),
               // One conversation's answers are carried on one at a time (`person-response-sweep.ts`).
               threadId: question.threadId,
             },

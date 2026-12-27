@@ -225,6 +225,12 @@ export function whatText(event: AuditEvent, storedNames = true): string {
     event.payload?.change === "audience_changed"
   )
     return "更改团队 Bot 的使用范围";
+  // An administrator's own ban is gone and somebody else's is not: they are not back, so it must not
+  // read as if they were.
+  if (event.payload?.stillHeldBy === "account")
+    return "解除本站的停用，熊宝账号仍停用着";
+  if (event.payload?.stillHeldBy === "directory")
+    return "解除本站的停用，公司目录里仍停用着";
   const action = actionOf(event);
   if (action) return auditActionWords(action);
   const change =
