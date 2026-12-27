@@ -16,6 +16,7 @@ import {
   takeReturnPoint,
 } from "@/components/channels/composer/draft";
 import { queryClient } from "@/query-client";
+import { USER } from "./parity/fixtures";
 import { OfflineWebSocket, renderAt } from "./settings-audience-kit";
 import { settleReactWork } from "./settle-react-work";
 
@@ -26,6 +27,7 @@ import { settleReactWork } from "./settle-react-work";
  */
 
 const originalFetch = globalThis.fetch;
+const scope = { accountId: USER.id };
 const originalWebSocket = globalThis.WebSocket;
 
 beforeAll(() => {
@@ -33,8 +35,8 @@ beforeAll(() => {
   globalThis.WebSocket = OfflineWebSocket as unknown as typeof WebSocket;
 });
 beforeEach(() => {
-  takeReturnPoint();
-  clearStashedDraft("c1");
+  takeReturnPoint(scope);
+  clearStashedDraft("c1", scope);
 });
 afterEach(() => {
   cleanup();
@@ -71,7 +73,7 @@ test.each([
     cleanup();
     queryClient.clear();
 
-    saveReturnPoint("c1");
+    saveReturnPoint("c1", scope);
     const { container } = await renderAt(page, "team-member");
     const [bar, ...more] = await waitFor(() => {
       const found = bars(container);
@@ -93,11 +95,15 @@ test.each([
 test(
   "what was typed and not sent is said to be kept only when it is",
   async () => {
-    saveReturnPoint("c1");
-    stashDraft("c1", {
-      segments: [text("帮我整理报表")],
-      attachments: [],
-    });
+    saveReturnPoint("c1", scope);
+    stashDraft(
+      "c1",
+      {
+        segments: [text("帮我整理报表")],
+        attachments: [],
+      },
+      scope,
+    );
     const { container } = await renderAt("/settings/approvals", "team-member");
     await waitFor(() =>
       expect(bars(container)[0]?.textContent).toContain(

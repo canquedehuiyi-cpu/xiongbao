@@ -26,6 +26,7 @@ type Conversation = {
 const ConversationContext = createContext<Conversation | null>(null);
 
 export function ConversationProvider({
+  accountId,
   ask,
   channelId,
   turn,
@@ -34,6 +35,7 @@ export function ConversationProvider({
   ask: (text: string, failed?: (how: SendFailure) => void) => void;
   /** The conversation to come back to. Without one, leaving records nothing. */
   channelId?: string;
+  accountId?: string;
   turn?: TurnEnd | undefined;
   children: ReactNode;
 }) {
@@ -46,7 +48,8 @@ export function ConversationProvider({
       id: channelId,
       ask,
       leave: () => {
-        if (channelId) saveReturnPoint(channelId);
+        if (channelId)
+          saveReturnPoint(channelId, accountId ? { accountId } : undefined);
       },
       turn:
         how === "well"
@@ -55,7 +58,7 @@ export function ConversationProvider({
             : undefined
           : how && { how },
     }),
-    [ask, channelId, how, threadId, runId],
+    [ask, channelId, accountId, how, threadId, runId],
   );
   return (
     <ConversationContext.Provider value={value}>
