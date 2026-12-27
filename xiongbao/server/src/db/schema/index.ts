@@ -24,6 +24,7 @@ export * from "./delivery";
 export * from "./demonstrations";
 export * from "./device-binding-leases";
 export * from "./devices";
+export * from "./directory-claims";
 export * from "./flow-customization-foundations";
 export * from "./flow-customization-turns";
 export * from "./flow-official-bindings";

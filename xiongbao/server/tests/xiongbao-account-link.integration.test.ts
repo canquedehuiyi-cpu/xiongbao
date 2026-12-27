@@ -26,6 +26,7 @@ import {
   createRequireUser,
   createRoleRepository,
 } from "../src/auth/guards";
+import { notePutOut, noteToGoThrough } from "../src/auth/put-out";
 import { setRole } from "../src/auth/roles";
 import {
   announceSessionEnded,
@@ -2878,6 +2879,32 @@ test("绑着的熊宝账号注销了，能改绑新的，内容和手机任务�
   const { userId } = await service.resolve(next);
   expect((await store.get(userId, task.id))?.id).toBe(task.id);
 });
+
+for (const [when, left] of [
+  ["从没有过这回事", { xiongbao: true, unrecorded: true }],
+  ["刚刚", { xiongbao: false, unrecorded: false }],
+  ["早就收过第二遍了", { xiongbao: false, unrecorded: true }],
+] as const)
+  test(`管理员把别人从这个账户请出去过（${when}）：主人绑上自己的熊宝账号，那人漏下的不会跟着又跑起来`, async () => {
+    const account = newAccount();
+    const user = await ready(account);
+    await asPlatform(async () => {
+      if (when !== "从没有过这回事") await notePutOut(database, user.id);
+      if (when === "刚刚") await noteToGoThrough(database, user.id);
+    });
+    const ids = {
+      own: await routineOf(user.id, "own"),
+      xiongbao: await routineOf(user.id, "xiongbao"),
+      unrecorded: await routineOf(user.id, null),
+    };
+    expect((await user.confirm()).status).toBe(200);
+    expect(await holderOf(account)).toBe(user.id);
+    expect(await enabledOf(user.id)).toEqual({
+      [ids.own]: true,
+      [ids.xiongbao]: left.xiongbao,
+      [ids.unrecorded]: left.unrecorded,
+    });
+  });
 
 test("只是停用、注销了还能恢复，或问不到的，都不能改绑", async () => {
   const id = newAccount();

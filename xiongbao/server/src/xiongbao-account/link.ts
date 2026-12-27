@@ -362,8 +362,8 @@ export function createAccountLinking(deps: {
       const closed = (await closedForGood(bound))
         ? bound?.accountId
         : undefined;
-      // 改绑以后，断开那时该暂停却还开着的又会跑起来：先补停。
-      if (closed) await deps.pauseWork?.(userId);
+      // 绑上以后，断开那时该暂停却还开着的又会跑起来：先补停。从没断开过的，没有要停的。
+      if (closed || !bound) await deps.pauseWork?.(userId);
       const outcome = await asPlatform(() =>
         commitWithAudit(database, async (audit, transaction) => {
           const [attempt] = token

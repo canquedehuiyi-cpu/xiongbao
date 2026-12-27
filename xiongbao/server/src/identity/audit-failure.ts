@@ -1,5 +1,6 @@
 type Driver = { name?: unknown; errno?: unknown; code?: unknown };
 
+/** What Postgres said went wrong, when it is a Postgres error. */
 export function sqlState(error: unknown): string | undefined {
   // Bun's driver throws a `PostgresError` with the SQLSTATE in `errno`; node-style drivers use
   // `code`. Drizzle wraps the driver error as `cause`. Only a Postgres error is trusted: system
