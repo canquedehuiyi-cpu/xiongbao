@@ -1,0 +1,1074 @@
+/**
+ * 没人看着的活（自动任务、群组流程的一步）请本人到电脑前，没等到，后来有了答复：员工接着做一轮，看板上那张卡、流程停着的
+ * 那一步变成什么。真的：数据库、看板、对话运行器、流程、等人的表和巡查、登录请求、批准后的续跑。假的：模型、电脑。
+ */
+import { afterAll, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import {
+  AbstractAgent,
+  type BaseEvent,
+  EventType,
+  type RunAgentInput,
+} from "@ag-ui/client";
+import { PUT_TO } from "@xiongbao/shared/handoff-markers";
+import { and, eq } from "drizzle-orm";
+import { from, Observable } from "rxjs";
+import { createPersonResponseTick } from "../src/approvals/person-response-sweep";
+import { createApprovalQuestions } from "../src/approvals/questions";
+import { createApprovalResumeTick } from "../src/approvals/resume-sweep";
+import { createApprovalService } from "../src/approvals/service";
+import { createApprovalStore } from "../src/approvals/store";
+import { approvalAction } from "../src/approvals/types";
+import type { AuditInitiator } from "../src/audit";
+import { automationFiringInitiator } from "../src/automations/initiator";
+import { createAutomationStore } from "../src/automations/store";
+import { createWakerAutomationExecutor } from "../src/automations/waker-executor";
+import { HumanHasControlError } from "../src/computer/client";
+import { personSeat } from "../src/computer/computer-key";
+import { createHeadlessComputerTools } from "../src/computer/headless-tools";
+import { NOT_COMING_BACK, wentOnNote } from "../src/computer/nobody-came";
+import {
+  createComputerWaitStore,
+  createComputerWaitSweep,
+} from "../src/computer/waits";
+import { createDatabase } from "../src/db/client";
+import {
+  agents,
+  automationFirings,
+  automations,
+  automationTriggers,
+  computerWaits,
+  groupTaskRuns,
+  groupTaskTemplates,
+  signInRequests,
+  tasks,
+  users,
+  wakerGroupMembers,
+  wakerGroups,
+  workItems,
+} from "../src/db/schema";
+import {
+  createSignInResumer,
+  createWaitResumer,
+} from "../src/passwords/resume";
+import { createSignInService } from "../src/passwords/service";
+import { createPasswordStore } from "../src/passwords/store";
+import { GROUP_RUN_PREFIX } from "../src/pipeline/initiator";
+import { CALLED_OFF_REASONS, runCalledOff } from "../src/pipeline/parked";
+import { createPipelineStore } from "../src/pipeline/store";
+import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
+import { createTurnRunner } from "../src/routines/run-turn";
+import { createTaskProjector } from "../src/tasks/projector";
+import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { NeverBeganError } from "../src/threads/one-at-a-time";
+import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import { createWorkQueue } from "../src/work/queue";
+import { TEST_POOL, testDatabaseUrl } from "./support/database";
+
+const database = createDatabase(testDatabaseUrl(), TEST_POOL);
+const projector = createTaskProjector(database);
+/** 看板上收过几次卡：接着做的那一轮做完，卡是后来才写的，靠它等。 */
+let closings = 0;
+const seesClosing = new Map<string, () => Promise<void>>();
+const board: typeof projector = {
+  ...projector,
+  finished: async (input) => {
+    await projector.finished(input);
+    // 看板页听说这张卡收了就来看：那时候看到的。
+    await seesClosing.get(input.tenantId)?.();
+    closings += 1;
+  },
+};
+const approvals = createApprovalStore(database, board);
+const runner = new PostgresAgentRunner(database, board);
+const made: string[] = [];
+
+afterAll(async () => {
+  await asPlatform(async () => {
+    for (const id of made) {
+      await database
+        .delete(computerWaits)
+        .where(eq(computerWaits.ownerUserId, id));
+      for (const table of [
+        automationFirings,
+        automationTriggers,
+        automations,
+        tasks,
+        groupTaskRuns,
+        groupTaskTemplates,
+        wakerGroups,
+        workItems,
+      ])
+        await database.delete(table).where(eq(table.tenantId, id));
+      await database.delete(users).where(eq(users.id, id));
+    }
+  });
+  await database.$client.end({ timeout: 5 });
+});
+
+const until = async (happened: () => boolean, what: string) => {
+  for (let waited = 0; !happened(); waited += 10) {
+    if (waited > 10_000) throw new Error(`等不到：${what}`);
+    await Bun.sleep(10);
+  }
+};
+
+/** 员工每问一次模型，照着做一件：调一个工具、交一张图、问本人一句、只说一句，或者一个字不说。 */
+const SAYS = {
+  说没做成: "没有登录上，报价没有发",
+  说发好了: "不用登录了，报价我改用邮件发出去了",
+  问一句: "用哪一版报价？",
+  不说话: "",
+};
+type Says = keyof typeof SAYS;
+type Calls =
+  | "请他来"
+  | "请他登录"
+  | "打开网页"
+  | "看一眼"
+  | "更新计划"
+  | "派子代理"
+  | "问本人"
+  | "发邮件";
+type Move = Says | Calls | "交图" | "模型断了";
+const CALLS: Record<Calls, [name: string, args: object]> = {
+  看一眼: ["computer_snapshot", {}],
+  更新计划: ["update_plan", { items: [] }],
+  发邮件: ["mail_send", { to: "客户" }],
+  派子代理: ["agent", { task: "把报价发给客户" }],
+  问本人: ["ask_person", { question: SAYS.问一句 }],
+  请他来: ["computer_request_help", { reason: "请登录" }],
+  请他登录: ["computer_request_sign_in", { site: "https://shop.example.test" }],
+  打开网页: ["computer_navigate", { url: "https://shop.example.test" }],
+};
+
+class Scripted extends AbstractAgent {
+  static readonly of = new Map<
+    string,
+    { moves: Move[]; played: number; pause?: Promise<void> }
+  >();
+  private readonly stopped = Promise.withResolvers<void>();
+  override abortRun() {
+    this.stopped.resolve();
+  }
+  override run({ threadId, runId }: RunAgentInput): Observable<BaseEvent> {
+    const script = Scripted.of.get(this.agentId ?? "");
+    const move = script?.moves[script.played];
+    if (!script || !move) throw new Error("剧本里没有这一轮");
+    script.played += 1;
+    if (move === "模型断了")
+      return from([
+        { type: EventType.RUN_STARTED, threadId, runId },
+        { type: EventType.RUN_ERROR, message: "429 Too Many Requests" },
+      ] as BaseEvent[]);
+    const messageId = randomUUID();
+    const toolCallId = `call-${messageId}`;
+    const says = (delta: string) => [
+      { type: EventType.TEXT_MESSAGE_START, messageId, role: "assistant" },
+      { type: EventType.TEXT_MESSAGE_CONTENT, messageId, delta },
+      { type: EventType.TEXT_MESSAGE_END, messageId },
+    ];
+    const calls = (name: string, args: object) => [
+      { type: EventType.TOOL_CALL_START, toolCallId, toolCallName: name },
+      {
+        type: EventType.TOOL_CALL_ARGS,
+        toolCallId,
+        delta: JSON.stringify(args),
+      },
+      { type: EventType.TOOL_CALL_END, toolCallId },
+    ];
+    const answered = (content: string) => ({
+      type: EventType.TOOL_CALL_RESULT,
+      messageId: `${messageId}-r`,
+      toolCallId,
+      content,
+      role: "tool",
+    });
+    const events = [
+      { type: EventType.RUN_STARTED, threadId, runId },
+      ...(move === "交图"
+        ? [
+            ...calls("showBarChart", {
+              title: "报价",
+              points: [{ label: "甲", value: 1 }],
+            }),
+            answered("saved"),
+            ...says("报价发好了"),
+          ]
+        : move in CALLS
+          ? calls(...CALLS[move as Calls])
+          : [
+              ...(move === "问一句"
+                ? [
+                    ...calls("ask_person", { question: SAYS.问一句 }),
+                    answered(`${PUT_TO}本人`),
+                  ]
+                : []),
+              ...(move === "不说话" ? [] : says(SAYS[move as Says])),
+            ]),
+      { type: EventType.RUN_FINISHED, threadId, runId },
+    ] as BaseEvent[];
+    const { pause } = script;
+    if (!pause) return from(events);
+    const last = events.pop() as BaseEvent;
+    return new Observable((to) => {
+      for (const event of events) to.next(event);
+      void Promise.race([pause, this.stopped.promise]).then(() => {
+        to.next(last);
+        to.complete();
+      });
+    });
+  }
+}
+
+/**
+ * 一个人，和他的一件活：`自动任务`，或者两步的 `群组流程`（流水线页开的）、`WakerFlow`。第一步由照剧本做的员工来。
+ * `approvalFirst`：这件活先等一次批准，批准以后才照剧本做。
+ */
+async function start(
+  kind: "自动任务" | "群组流程" | "WakerFlow",
+  moves: Move[],
+  approvalFirst = false,
+) {
+  const id = `late-${randomUUID()}`;
+  const [bot, second] = [`${id}-bot`, `${id}-second`];
+  const threadId = `thread-${id}`;
+  made.push(id);
+  const script: {
+    moves: Move[];
+    played: number;
+    pause?: Promise<void>;
+    /** 轮到接着做时为什么不做了（`passwords/carry-on.ts`）。 */
+    over?: string;
+  } = { moves, played: 0 };
+  /** 真的做了几次：员工自己或子代理发的邮件，问本人的话，批准以后替他做的动作。 */
+  const did = { 发邮件: 0, 问本人: 0, 批准的动作: 0 };
+  Scripted.of.set(bot, script);
+  const own = <T>(work: () => Promise<T>) => runAsTenant(id, work);
+  await asPlatform(() =>
+    database.insert(users).values({ id, email: `${id}@example.test` }),
+  );
+  await own(() =>
+    database.insert(agents).values(
+      [bot, second].map((agentId) => ({
+        id: agentId,
+        name: "员工",
+        type: "built_in" as const,
+        configuration: {},
+      })),
+    ),
+  );
+
+  /** 电脑：最近一次请他来的那条请求，和他是不是正占着。 */
+  const computer = {
+    handoff: { id: "", status: "waiting", reason: "请登录" },
+    held: false,
+  };
+  const gateway = {
+    requestHelp: async () => {
+      computer.handoff = {
+        id: `help-${randomUUID()}`,
+        status: "waiting",
+        reason: "请登录",
+      };
+      return { request: computer.handoff };
+    },
+    control: async () => ({ request: computer.handoff }),
+    cancelControl: async () => ({ request: computer.handoff }),
+    snapshot: async () => ({ snapshotId: 1, elements: [] }),
+    seatFor: async () => personSeat(id, bot),
+    signIn: async () => ({
+      submitted: true,
+      url: "https://shop.example.test/home",
+    }),
+    navigate: async () => {
+      if (computer.held) throw new HumanHasControlError("本人正在用电脑");
+      return { title: "后台", text: "好" };
+    },
+  } as never;
+
+  const waits = createComputerWaitStore(database, { graceMs: 0 });
+  const claimDue = waits.claimDue.bind(waits);
+  // 别的用例留下的不碰。
+  waits.claimDue = async () => {
+    const rows = await claimDue({ limit: 200 });
+    for (const row of rows)
+      if (row.ownerUserId !== id) await asPlatform(() => waits.release(row.id));
+    return rows.filter((row) => row.ownerUserId === id);
+  };
+  const signIns = createSignInService({
+    store: createPasswordStore(database),
+    gateway,
+    encryptionKey: Buffer.alloc(32, 7).toString("base64"),
+    onResolved: (request) => createSignInResumer(resuming)(request),
+  } as Parameters<typeof createSignInService>[0]);
+  const actor = { id, userId: id, initiator: { kind: "person" } } as never;
+  const runTurn = createTurnRunner({
+    admission: async ({ signal }: { signal?: AbortSignal }) =>
+      signal ?? new AbortController().signal,
+    intelligence: {
+      getOrCreateThread: async (thread: { threadId: string }) => ({
+        thread: { id: thread.threadId },
+        created: false,
+      }),
+      getThreadMessages: async () => ({ messages: [] }),
+      ɵacquireThreadLock: async (lock: object) => ({ ...lock, joinToken: "t" }),
+      ɵrenewThreadLock: async () => ({ ttlSeconds: 20 }),
+      ɵcleanupThreadLock: async () => undefined,
+    },
+    runner,
+    turnTimeoutMs: 20_000,
+    abortGraceMs: 500,
+    observeGraceMs: 0,
+    buildAgentFor: async ({ agentId }: { agentId: string }) =>
+      new Scripted({ agentId }),
+    toolsForTurn: async () => [
+      {
+        definition: {
+          name: "mail_send",
+          description: "发邮件",
+          parameters: { type: "object", properties: {} },
+        },
+        execute: async () => {
+          did.发邮件 += 1;
+          return { ok: true };
+        },
+      },
+      {
+        definition: {
+          name: "agent",
+          description: "派一个子代理",
+          parameters: { type: "object", properties: {} },
+        },
+        // 子代理发完邮件，自己的模型也断了：答的是没做成。
+        execute: async () => {
+          did.发邮件 += 1;
+          return { error: "The subagent did not finish: 429" };
+        },
+      },
+      {
+        definition: {
+          name: "ask_person",
+          description: "问本人一句",
+          parameters: { type: "object", properties: {} },
+        },
+        execute: async () => {
+          did.问本人 += 1;
+          return `${PUT_TO}本人`;
+        },
+      },
+      {
+        definition: {
+          name: "update_plan",
+          description: "列计划",
+          parameters: { type: "object", properties: {} },
+        },
+        execute: async () => "已更新计划：2 项，完成 0 项。",
+      },
+      ...createHeadlessComputerTools({
+        gateway,
+        seat: personSeat(id, bot),
+        actor,
+        // 线上等十分钟；`await_ms` 再短，也等得到当场就来的人。
+        waits: { store: waits, maxMs: 300, pollMs: 10 },
+        signIn: signIns,
+      } as Parameters<typeof createHeadlessComputerTools>[0]),
+    ],
+  } as unknown as Parameters<typeof createTurnRunner>[0]);
+  const resuming: Parameters<typeof createWaitResumer>[0] = {
+    database,
+    board,
+    resumeResponsibility: async () => undefined,
+    recordReply: async () => undefined,
+    continueTurn: async ({
+      ownerUserId,
+      botId,
+      snapshot,
+      result,
+      messageId,
+    }) => {
+      if (script.over) throw new NeverBeganError(script.over);
+      return runTurn({
+        ownerUserId,
+        routineId: "computer-wait",
+        agentId: botId,
+        threadId: snapshot.threadId,
+        instruction: "",
+        initiator: snapshot.initiator ?? { kind: "person" },
+        continuation: { snapshot, result, messageId },
+      } as Parameters<typeof runTurn>[0]);
+    },
+    failedUnheard: () => script.over,
+  };
+  const resume = createWaitResumer(resuming);
+  const sweep = createComputerWaitSweep({
+    store: waits,
+    gateway,
+    resume: (wait, content) =>
+      resume({
+        key: "waitId",
+        id: wait.id,
+        ownerUserId: wait.ownerUserId,
+        botId: wait.botId,
+        continuation: wait.continuation as never,
+        content,
+        messageId: ({ toolCallId }) =>
+          `computer-wait-result:${wait.id}:${toolCallId}`,
+      }),
+  });
+
+  let approvalId = "";
+  const askApproval = async (
+    runId: string,
+    initiator: AuditInitiator,
+    cardRef?: string,
+  ) => {
+    const toolName = "mcp/mail/send";
+    const request = await own(() =>
+      approvals.open(
+        approvalAction({
+          actorId: id,
+          botId: bot,
+          toolRef: toolName,
+          effect: "write",
+          scope: "project",
+          args: {},
+          target: {},
+          continuation: {
+            runId,
+            ...(cardRef ? { cardRef } : {}),
+            threadId,
+            toolCallId: "ask",
+            toolName,
+            args: {},
+            messages: [
+              { id: "u", role: "user", content: "把报价发出去" },
+              {
+                id: "a",
+                role: "assistant",
+                content: "",
+                toolCalls: [
+                  {
+                    id: "ask",
+                    type: "function",
+                    function: { name: toolName, arguments: "{}" },
+                  },
+                ],
+              },
+            ],
+            state: {},
+            context: [],
+            forwardedProps: {},
+            initiator,
+          },
+        } as Parameters<typeof approvalAction>[0]),
+      ),
+    );
+    approvalId = request.id;
+    return request.id;
+  };
+
+  const step = createPipelineStepRunner({ runTurn });
+  const pipeline = createPipelineStore({
+    database,
+    board,
+    canUse: async () => true,
+    executeStep: async (input) => {
+      if (input.agentId === second)
+        return { status: "done", output: "汇总好了" };
+      if (approvalFirst)
+        return {
+          status: "awaiting_action",
+          approvalId: await askApproval(input.stepRunRef, {
+            kind: "routine",
+            id: `${GROUP_RUN_PREFIX}${input.runId}`,
+          }),
+        };
+      return step(kind === "WakerFlow" ? { ...input, flowId: "flow" } : input);
+    },
+  });
+  const store = createAutomationStore(database, {
+    executors: { get: () => undefined },
+  } as unknown as Parameters<typeof createAutomationStore>[1]);
+
+  let runId = "";
+  if (kind === "自动任务") {
+    const automationId = randomUUID();
+    const target = {
+      kind: "waker" as const,
+      agentId: bot,
+      instruction: "发报价",
+    };
+    const firingId = await own(async () => {
+      await database.insert(automations).values({
+        id: automationId,
+        name: "发报价",
+        target,
+        enabled: true,
+      });
+      const [trigger] = await database
+        .insert(automationTriggers)
+        .values({ automationId, config: {} })
+        .returning({ id: automationTriggers.id });
+      const [fired] = await database
+        .insert(automationFirings)
+        .values({
+          automationId,
+          triggerId: trigger?.id as string,
+          externalId: id,
+          fingerprint: id,
+          target,
+          status: approvalFirst ? "waiting" : "running",
+        })
+        .returning({ id: automationFirings.id });
+      return fired?.id as string;
+    });
+    if (approvalFirst) {
+      const runRef = `automation_run_${firingId}`;
+      await own(() =>
+        board.opened({
+          tenantId: id,
+          title: "发报价",
+          executorAgentId: bot,
+          source: "routine",
+          channelRef: `c-${id}`,
+          runRef,
+        }),
+      );
+      await askApproval(
+        `run-${firingId}`,
+        automationFiringInitiator(firingId),
+        runRef,
+      );
+      await own(() => board.finished({ tenantId: id, runRef }));
+    } else
+      await createWakerAutomationExecutor({
+        store,
+        channels: {
+          forAutomation: async () => ({
+            id: `c-${id}`,
+            threadId,
+            agentIds: [bot],
+          }),
+          recordActivity: async () => undefined,
+        },
+        actorFor: async () => ({ id }),
+        runTurn,
+        board,
+        isBotPaused: async () => false,
+      } as unknown as Parameters<typeof createWakerAutomationExecutor>[0]).run({
+        id: firingId,
+        automation: { id: automationId, tenantId: id, name: "发报价", target },
+        triggerId: "t",
+        triggerKind: "manual",
+        externalId: id,
+      } as never);
+  } else {
+    const groupId = randomUUID();
+    await own(async () => {
+      await database
+        .insert(wakerGroups)
+        .values({ id: groupId, tenantId: id, name: id });
+      await database.insert(wakerGroupMembers).values(
+        [bot, second].map((agentId, at) => ({
+          groupId,
+          agentId,
+          position: String(at),
+        })) as (typeof wakerGroupMembers.$inferInsert)[],
+      );
+    });
+    const templateId = await pipeline.createTemplate({
+      tenantId: id,
+      groupId,
+      name: "发报价",
+      steps: [
+        { id: "one", agentId: bot, instruction: "发报价" },
+        { id: "two", agentId: second, instruction: "汇总" },
+      ],
+    } as Parameters<typeof pipeline.createTemplate>[0]);
+    ({ runId } = await pipeline.start({
+      tenantId: id,
+      templateId,
+      task: "整条流程",
+      initiatedBy: id,
+    } as Parameters<typeof pipeline.start>[0]));
+    await pipeline.advance({ tenantId: id, runId });
+  }
+
+  /** 员工那张卡、交了什么；流程停在哪、那一步上写了什么。 */
+  const look = (): Promise<Record<string, unknown>> =>
+    own(async () => {
+      const [card] = await database
+        .select({ status: tasks.status, delivered: tasks.deliverableRef })
+        .from(tasks)
+        .where(eq(tasks.executorAgentId, bot));
+      const [run] = runId
+        ? await database
+            .select({
+              status: groupTaskRuns.status,
+              steps: groupTaskRuns.steps,
+            })
+            .from(groupTaskRuns)
+            .where(eq(groupTaskRuns.id, runId))
+        : [];
+      return {
+        卡: card?.status,
+        交了: card?.delivered != null,
+        ...(run ? { 流程: run.status, 写着: run.steps[0]?.error } : {}),
+      };
+    });
+  let atClosing: Record<string, unknown> = {};
+  seesClosing.set(id, async () => {
+    atClosing = await look();
+  });
+  /** 做一件会让员工接着做一轮的事，等那一轮的卡写好。答卡刚收好时看到的。 */
+  const carriesOn = async (happens: () => Promise<unknown>) => {
+    const before = closings;
+    await happens();
+    await until(() => closings > before, "接着做的那一轮收卡");
+    await Bun.sleep(50);
+    return atClosing;
+  };
+  const answers =
+    (status: "completed" | "cancelled" | "expired") => async () => {
+      computer.handoff = { ...computer.handoff, status };
+      await Promise.all(await sweep.tick());
+    };
+  const tick = createApprovalResumeTick({
+    approvalQueue: createWorkQueue(database),
+    approvalOwner: `t-${id}`,
+    approvalService: createApprovalService(approvals, undefined, undefined, {
+      settlement: "database",
+    }),
+    executeApprovedAction: async () => {
+      did.批准的动作 += 1;
+      return "发出去了";
+    },
+    database,
+    responsibilityStore: {},
+    groupConversations: {
+      continueWaiting: (_id: string, run: () => unknown) => run(),
+    },
+    approvalContinuationRunner: runTurn,
+    channelStore: { recordActivity: async () => undefined },
+    actorFor: async () => ({ id }),
+    notify: async () => undefined,
+    pipeline,
+    automations: store,
+    board,
+    say: async () => true,
+  } as unknown as Parameters<typeof createApprovalResumeTick>[0]);
+  const answerTick = createPersonResponseTick({
+    approvalQueue: createWorkQueue(database),
+    personResponseOwner: `a-${id}`,
+    authoriseQuestion: async () => undefined,
+    approvalContinuationRunner: runTurn,
+    responsibilityStore: {},
+    responsibilityAnswerTurn: () => runTurn,
+    sourceForCoordinationRun: async () => null,
+    channelStore: {},
+    actorFor: async () => ({ id }),
+    notify: async () => undefined,
+    board,
+    calledOff: (tenantId: string, initiator: AuditInitiator | undefined) =>
+      runCalledOff(database, tenantId, initiator),
+  } as unknown as Parameters<typeof createPersonResponseTick>[0]);
+  /** 流程的一步把活转交给了别的员工：他自己的一张卡，和他是谁叫起的。 */
+  const anotherCard = async (runRef: string): Promise<AuditInitiator> => {
+    await own(() =>
+      board.opened({
+        tenantId: id,
+        title: "转交的活",
+        executorAgentId: second,
+        source: "handoff",
+        channelRef: `c-${id}`,
+        runRef,
+      }),
+    );
+    return {
+      kind: "handoff",
+      id: bot,
+      origin: { kind: "routine", id: `${GROUP_RUN_PREFIX}${runId}` },
+    };
+  };
+  const cardOf = (runRef: string) =>
+    own(async () => {
+      const [card] = await database
+        .select({ status: tasks.status })
+        .from(tasks)
+        .where(eq(tasks.runRef, runRef));
+      return card?.status;
+    });
+  return {
+    script,
+    computer,
+    did,
+    anotherCard,
+    cardOf,
+    askApproval,
+    /** 等本人决定的那个动作，后来写着什么。 */
+    decided: () =>
+      own(async () => (await approvals.get(id, approvalId))?.result?.content),
+    /** 员工问过一句，本人现在才答。 */
+    answersQuestion: async (runRef: string) => {
+      const key = randomUUID();
+      const asked = {
+        actorId: id,
+        botId: bot,
+        threadId: `asked-${id}`,
+        runId: runRef,
+        question: SAYS.问一句,
+        mode: "completed_question",
+        initiator: { kind: "routine", id: `${GROUP_RUN_PREFIX}${runId}` },
+      };
+      const questions = createApprovalQuestions(
+        database,
+        async () => undefined,
+        board,
+      );
+      await own(async () => {
+        await database
+          .insert(workItems)
+          .values({ kind: "person.question", key, payload: asked });
+        await questions.respond(id, key, "用第二版");
+        await database
+          .update(workItems)
+          .set({ runAt: new Date(0) })
+          .where(eq(workItems.tenantId, id));
+      });
+      await asPlatform(answerTick);
+      const [left] = await own(() =>
+        database
+          .select({ finished: workItems.finishedAt })
+          .from(workItems)
+          .where(
+            and(eq(workItems.kind, "person.response"), eq(workItems.key, key)),
+          ),
+      );
+      return left?.finished != null;
+    },
+    carriesOn,
+    answers,
+    abort: () => own(() => pipeline.abort({ tenantId: id, runId })),
+    handled: () =>
+      own(() => pipeline.resume({ tenantId: id, runId, output: "我处理完了" })),
+    skipped: () =>
+      own(async () => {
+        await pipeline.skip({ tenantId: id, runId, stepId: "one" });
+        await pipeline.advance({ tenantId: id, runId });
+      }),
+    signsIn: () =>
+      own(async () => {
+        const [asked] = await database
+          .select({ id: signInRequests.id })
+          .from(signInRequests)
+          .where(eq(signInRequests.ownerUserId, id));
+        await signIns.submit(id, asked?.id as string, actor, {
+          username: "u",
+          password: "p-123456",
+        });
+      }),
+    approve: async (decision: "allow_once" | "deny" = "allow_once") => {
+      await own(() => approvals.decide(id, approvalId, decision, "web"));
+      await own(() =>
+        database
+          .update(workItems)
+          .set({ runAt: new Date(0) })
+          .where(eq(workItems.tenantId, id)),
+      );
+      await asPlatform(tick);
+    },
+    look,
+  };
+}
+
+const DONE = { 卡: "awaiting_review", 交了: true };
+const FAILED = { 卡: "failed", 交了: false };
+/** 群组流程停着等本人。 */
+const PARKED = {
+  卡: "running",
+  交了: false,
+  流程: "awaiting_action",
+  写着: undefined,
+};
+const ABORTED = { ...FAILED, 流程: "aborted" };
+
+describe("没等到本人，已经记成没做完的卡", () => {
+  test("请求过期以后员工又请他来，他当场来了、做完了：待查收，交的东西在", async () => {
+    const s = await start("自动任务", ["请他来", "请他来", "交图"]);
+    expect(await s.look()).toEqual(FAILED);
+    await s.carriesOn(async () => {
+      const first = s.computer.handoff.id;
+      const quick = until(
+        () => s.computer.handoff.id !== first,
+        "又请他来",
+      ).then(() => {
+        s.computer.handoff.status = "completed";
+      });
+      await s.answers("expired")();
+      await quick;
+    });
+    expect(await s.look()).toEqual(DONE);
+  }, 30_000);
+
+  test.each([
+    [["交图"], DONE],
+    [["说没做成"], FAILED],
+    [["看一眼", "说没做成"], FAILED],
+    // 换了个办法做的，做成没有只有本人看得出来。
+    [["发邮件", "说发好了"], { ...DONE, 交了: false }],
+  ] as [Move[], Record<string, unknown>][])(
+    "他点了取消，员工接着做时%j",
+    async (moves, then) => {
+      const s = await start("自动任务", ["请他来", ...moves]);
+      await s.carriesOn(s.answers("cancelled"));
+      expect(await s.look()).toEqual(then);
+    },
+    30_000,
+  );
+
+  test("WakerFlow 的一步照样：没等到记没做完，本人来了、做完了是待查收", async () => {
+    const s = await start("WakerFlow", ["请他来", "交图"]);
+    expect(await s.look()).toMatchObject(FAILED);
+    await s.carriesOn(s.answers("completed"));
+    expect(await s.look()).toMatchObject(DONE);
+  }, 30_000);
+
+  test("他不批准，员工更新一下计划、说没做成：没做完，不说成待查收", async () => {
+    const s = await start("自动任务", ["更新计划", "说没做成"], true);
+    await s.carriesOn(() => s.approve("deny"));
+    expect(await s.look()).toEqual(FAILED);
+  }, 30_000);
+
+  test("自动任务先批准、又请他来，没等到：记没做完，不说成待查收", async () => {
+    const s = await start("自动任务", ["请他来", "说没做成"], true);
+    await s.carriesOn(s.approve);
+    expect(await s.look()).toEqual(FAILED);
+    await s.carriesOn(s.answers("cancelled"));
+    expect(await s.look()).toEqual(FAILED);
+  }, 30_000);
+});
+
+describe("他来了，员工接着做到一半停了", () => {
+  test.each([
+    ["自动任务", "不说话", { ...DONE, 交了: false }],
+    [
+      "群组流程",
+      "不说话",
+      { ...PARKED, 卡: "awaiting_review", 写着: wentOnNote("") },
+    ],
+    ["自动任务", "模型断了", FAILED],
+  ] as const)(
+    "%s，发过邮件以后%s：不从头再做一遍，请本人看",
+    async (kind, stops, then) => {
+      const s = await start(kind, ["请他来", "发邮件", stops, "发邮件", stops]);
+      await s.carriesOn(s.answers("completed"));
+      await s.answers("completed")();
+      await Bun.sleep(100);
+      expect(s.did.发邮件).toBe(1);
+      expect(await s.look()).toEqual(then);
+    },
+    30_000,
+  );
+
+  test.each([
+    ["派了子代理，它发完邮件自己也断了", "派子代理", "发邮件"],
+    ["问了本人一句", "问本人", "问本人"],
+  ] as const)(
+    "%s，模型又断了：不从头再做一遍，请本人看",
+    async (_, move, what) => {
+      const s = await start("自动任务", [
+        "请他来",
+        move,
+        "模型断了",
+        move,
+        "说发好了",
+      ]);
+      await s.carriesOn(s.answers("completed"));
+      await s.answers("completed")();
+      await Bun.sleep(100);
+      expect([s.did[what], s.script.played]).toEqual([1, 3]);
+      expect(await s.look()).toEqual(FAILED);
+    },
+    30_000,
+  );
+
+  test.each(["自动任务", "群组流程"] as const)(
+    "%s，只看过页面、更新过计划模型就断了：什么也没做过，自己再试，做成了",
+    async (kind) => {
+      const s = await start(kind, [
+        "请他来",
+        "看一眼",
+        "更新计划",
+        "模型断了",
+        "发邮件",
+        "说发好了",
+      ]);
+      for (let tick = 0; tick < 2; tick += 1) {
+        await s.answers("completed")();
+        await Bun.sleep(100);
+      }
+      expect([s.did.发邮件, s.script.played]).toEqual([1, 6]);
+      expect(await s.look()).toMatchObject({ 卡: "awaiting_review" });
+    },
+    30_000,
+  );
+});
+
+describe("群组流程的一步停着等本人", () => {
+  test.each([false, true])(
+    "他点了取消：卡跟着流程停着，写明员工自己接着做了、最后说了什么（先等过批准：%p）",
+    async (approvalFirst) => {
+      const s = await start("群组流程", ["请他来", "说没做成"], approvalFirst);
+      if (approvalFirst) await s.carriesOn(s.approve);
+      expect(await s.look()).toEqual(PARKED);
+      const seen = await s.carriesOn(s.answers("cancelled"));
+      expect(seen).toEqual({ ...PARKED, 写着: wentOnNote(SAYS.说没做成) });
+      expect(await s.look()).toEqual(seen);
+      await s.abort();
+      expect(await s.look()).toMatchObject(ABORTED);
+    },
+    30_000,
+  );
+
+  test("他点了取消，员工改用邮件发好了：看得到这句话，不叫他重新开一次", async () => {
+    const s = await start("群组流程", ["请他来", "发邮件", "说发好了"]);
+    await s.carriesOn(s.answers("cancelled"));
+    const { 写着, ...rest } = await s.look();
+    expect(rest).toEqual({
+      卡: "awaiting_review",
+      交了: false,
+      流程: "awaiting_action",
+    });
+    expect(写着).toStartWith(
+      `员工自己接着往下做了，最后说：「${SAYS.说发好了}」。做成了就点「我处理完了」`,
+    );
+  }, 30_000);
+
+  test.each([
+    ["他点了取消，员工改问他一句", false],
+    ["他不批准，员工说没做成", true],
+  ] as const)(
+    "%s：那一步上不写",
+    async (_name, denies) => {
+      const s = denies
+        ? await start("群组流程", ["说没做成"], true)
+        : await start("群组流程", ["请他来", "问一句"]);
+      const seen = await s.carriesOn(
+        denies ? () => s.approve("deny") : s.answers("cancelled"),
+      );
+      expect(seen.写着).toBeUndefined();
+    },
+    30_000,
+  );
+
+  test.each([
+    ["自己做完、点了「我处理完了」", "handled"],
+    ["跳过了这一步", "skipped"],
+  ] as const)(
+    "他%s，再交还电脑：员工不再做一遍",
+    async (_name, by) => {
+      const s = await start("群组流程", ["请他来", "发邮件", "说发好了"]);
+      await s[by]();
+      await s.answers("completed")();
+      await Bun.sleep(200);
+      expect([s.did.发邮件, s.script.played]).toEqual([0, 1]);
+      expect(await s.look()).toMatchObject({ 流程: "done" });
+    },
+    30_000,
+  );
+
+  test("他来了，员工接着做时又停在他正占着的电脑前：也写明", async () => {
+    const s = await start("群组流程", ["请他登录", "打开网页", "交图"]);
+    expect(await s.look()).toEqual(PARKED);
+    s.computer.held = true;
+    await s.carriesOn(s.signsIn);
+    expect(await s.look()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
+  }, 30_000);
+
+  test("他登录好了，轮到接着做时已经不做了：那一步也写明，卡是没做完", async () => {
+    const s = await start("群组流程", ["请他登录", "交图"]);
+    s.script.over = "这段对话已经删掉了。";
+    await s.carriesOn(s.signsIn);
+    expect(await s.look()).toEqual({
+      ...FAILED,
+      流程: "awaiting_action",
+      写着: NOT_COMING_BACK,
+    });
+  }, 30_000);
+
+  test("批准以后停在他正占着的电脑前：也写明", async () => {
+    const s = await start("群组流程", ["打开网页"], true);
+    s.computer.held = true;
+    await s.carriesOn(s.approve);
+    expect(await s.look()).toEqual({ ...PARKED, 写着: NOT_COMING_BACK });
+  }, 30_000);
+
+  test("他来了，员工做完了：这一步的卡待查收，流程等他点「我处理完了」", async () => {
+    const s = await start("群组流程", ["请他来", "交图"], true);
+    await s.carriesOn(s.approve);
+    await s.carriesOn(s.answers("completed"));
+    expect(await s.look()).toEqual({ ...PARKED, ...DONE });
+    await s.handled();
+    expect(await s.look()).toMatchObject({ 流程: "done" });
+  }, 30_000);
+});
+
+describe("本人中止了的流程", () => {
+  test("员工正接着做：做完了，卡也还是没做完", async () => {
+    const s = await start("群组流程", ["请他来", "交图"]);
+    const goOn = Promise.withResolvers<void>();
+    s.script.pause = goOn.promise;
+    await s.carriesOn(async () => {
+      const coming = s.answers("completed")();
+      await until(() => s.script.played === 2, "员工接着做");
+      await s.abort();
+      goOn.resolve();
+      await coming;
+    });
+    expect(await s.look()).toMatchObject(ABORTED);
+  }, 30_000);
+
+  test("停着等批准时中止，后来才点批准：动作不做，员工也不接着做，卡还是没做完", async () => {
+    const s = await start("群组流程", ["交图"], true);
+    await s.abort();
+    await s.approve();
+    await Bun.sleep(200);
+    expect(await s.look()).toMatchObject(ABORTED);
+    expect([s.did.批准的动作, s.script.played]).toEqual([0, 0]);
+    expect(await s.decided()).toBe(CALLED_OFF_REASONS.not_done);
+  }, 30_000);
+
+  test("转交给别的员工的那一份，中止以后才批准：也不接着做，他的卡记没做完", async () => {
+    const s = await start("群组流程", ["请他来", "交图"]);
+    const runRef = `handed-${randomUUID()}`;
+    await s.askApproval(runRef, await s.anotherCard(runRef), runRef);
+    await s.abort();
+    await s.approve();
+    expect([s.did.批准的动作, s.script.played]).toEqual([0, 1]);
+    expect(await s.cardOf(runRef)).toBe("failed");
+  }, 30_000);
+
+  test("员工问过一句，中止以后才答：不接着做，挂着这一句的卡记没做完", async () => {
+    const s = await start("群组流程", ["请他来", "交图"]);
+    const runRef = `asked-${randomUUID()}`;
+    await s.anotherCard(runRef);
+    await s.abort();
+    expect(await s.answersQuestion(runRef)).toBe(true);
+    expect(s.script.played).toBe(1);
+    expect(await s.cardOf(runRef)).toBe("failed");
+  }, 30_000);
+
+  test("员工接着做到一半时中止：几秒里停下，后面的不再做", async () => {
+    const s = await start("群组流程", ["请他来", "看一眼", "发邮件"]);
+    s.script.pause = new Promise(() => undefined);
+    const coming = s.answers("completed")();
+    await until(() => s.script.played === 2, "员工接着做");
+    await s.abort();
+    const at = Date.now();
+    await coming;
+    expect(Date.now() - at).toBeLessThan(10_000);
+    expect(s.did.发邮件).toBe(0);
+    expect(await s.look()).toMatchObject(ABORTED);
+  }, 30_000);
+});

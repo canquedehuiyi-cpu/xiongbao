@@ -5,6 +5,7 @@ import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
 import type { RunAssertion } from "../agents/callback-token";
 import type { AgentActor } from "../agents/profile-types";
+import type { AuditInitiator } from "../audit";
 import type { ChannelStore } from "../channels/routes";
 import type { Database } from "../db/client";
 import type { DeliveryScope } from "../delivery/types";
@@ -92,6 +93,11 @@ export function createPersonResponseTick(deps: {
   }) => Promise<unknown>;
   /** Whether this person's account is disabled now (`accessLost`, tenant/access.ts). */
   accessLost?: (ownerUserId: string) => Promise<boolean>;
+  /** The crew's run that asked was called off by its person since: their answer carries nothing on. */
+  calledOff?: (
+    tenantId: string,
+    initiator: AuditInitiator | undefined,
+  ) => Promise<boolean>;
   /** An answer its person's 熊宝 account was cut on goes back to them (`reopenStoppedAnswer`). */
   reopen?: (item: {
     key: string;
@@ -314,6 +320,11 @@ export function createPersonResponseTick(deps: {
                   "The question response lease was lost before completion.",
                 );
             };
+            if (await deps.calledOff?.(tenantId, payload.question.initiator)) {
+              await leftUndone(tenantId, item, undefined);
+              await finish();
+              return;
+            }
             const answerId = questionAnswerId(item.key, payload.question);
             if (await takenBack(tenantId, payload, answerId))
               return await finish();

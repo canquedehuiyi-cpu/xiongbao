@@ -29,9 +29,9 @@ export const createRunSigner =
     previousAssertion?: unknown,
   ): string => {
     // The runner has noted it by now: a run is signed as the Bot is started.
-    const ends = runEndsWithAccount(runId, actorId)
-      ? { endsWithAccount: runId }
-      : {};
+    const since = runEndsWithAccount(runId, actorId);
+    const ends =
+      since === undefined ? {} : { endsWithAccount: runId, acceptedAt: since };
     const previous = readRunAssertion(previousAssertion, encryptionKey);
     if (previous?.handoff) {
       if (previous.botId !== botId || previous.actorId !== actorId)

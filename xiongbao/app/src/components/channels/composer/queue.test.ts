@@ -700,3 +700,103 @@ describe("restoring a failed run", () => {
     expect(result.queue).toBe(queue);
   });
 });
+
+describe("held unsent and unknown entries", () => {
+  test("settle skips unsent and unknown entries and drains only queued ones", () => {
+    const waiting = reduceQueue(park([], "one", "待发送"), {
+      type: "restore",
+      messages: [
+        {
+          id: "held-unknown",
+          text: "结果未知的消息",
+          commandIds: ["s1"],
+          attachments: [attachment("a1")],
+        },
+      ],
+      status: "unknown",
+      reason: "账号已断开",
+      holdStandalone: true,
+    }).queue;
+    const result = reduceQueue(waiting, { type: "settle" });
+    expect(result.run?.text).toBe("待发送");
+    expect(result.queue).toHaveLength(1);
+    expect(result.queue[0]?.id).toBe("held-unknown");
+    expect(result.queue[0]?.status).toBe("unknown");
+  });
+
+  test("an idle submit never silently merges standalone unknown entries", () => {
+    const waiting = reduceQueue([], {
+      type: "restore",
+      messages: [
+        {
+          id: "held-unknown",
+          text: "旧的未知消息",
+          commandIds: ["s1"],
+          attachments: [attachment("a1")],
+        },
+      ],
+      status: "unknown",
+      reason: "断开",
+      holdStandalone: true,
+    }).queue;
+    const sent = draft("新提问");
+    const result = reduceQueue(waiting, {
+      type: "submit",
+      id: "new-1",
+      draft: sent,
+      busy: false,
+    });
+    expect(result.run).toBe(sent);
+    expect(result.queue).toHaveLength(1);
+    expect(result.queue[0]?.id).toBe("held-unknown");
+    expect(result.restoreIfRunFails).toEqual([]);
+  });
+
+  test("hold marks only active queued messages and leaves held ones intact", () => {
+    const existing = reduceQueue(park([], "q1", "后来排队的"), {
+      type: "restore",
+      messages: [
+        {
+          id: "u1",
+          text: "已未知",
+          commandIds: [],
+          attachments: [],
+        },
+      ],
+      status: "unknown",
+      reason: "旧原因",
+      holdStandalone: true,
+    }).queue;
+    const held = reduceQueue(existing, {
+      type: "hold",
+      status: "unsent",
+      reason: "登录失效",
+      holdStandalone: true,
+    }).queue;
+    expect(held[0]?.status).toBe("unknown");
+    expect(held[0]?.reason).toBe("旧原因");
+    expect(held[1]?.status).toBe("unsent");
+    expect(held[1]?.reason).toBe("登录失效");
+    expect(held[1]?.holdStandalone).toBe(true);
+  });
+
+  test("hydrate deduplicates by id and take drops nothing", () => {
+    const saved: QueuedMessage = {
+      id: "saved-1",
+      text: "可恢复",
+      commandIds: ["cmd"],
+      attachments: [attachment("att-1")],
+      status: "unsent",
+      reason: "账号断开",
+      holdStandalone: true,
+    };
+    const hydrated = reduceQueue([saved], {
+      type: "hydrate",
+      messages: [saved, { ...saved, id: "saved-2", text: "另一条" }],
+    }).queue;
+    expect(hydrated.map((m) => m.id)).toEqual(["saved-2", "saved-1"]);
+    const taken = reduceQueue(hydrated, { type: "take", id: "saved-1" });
+    expect(taken.queue.map((m) => m.id)).toEqual(["saved-2"]);
+    expect(taken.droppedAttachments).toEqual([]);
+  });
+});

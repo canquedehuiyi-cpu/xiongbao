@@ -298,4 +298,36 @@ describe("回到原来的对话", () => {
       now.mockRestore();
     }
   });
+
+  test("不同账号和工作区的草稿与返回点互相隔离，取消只清自己的", () => {
+    const scopeA = { accountId: "user-a", workspaceId: "ws-1" };
+    const scopeB = { accountId: "user-b", workspaceId: "ws-1" };
+    const scopeA2 = { accountId: "user-a", workspaceId: "ws-2" };
+    const ready = attachment("ready");
+
+    saveReturnPoint("c1", scopeA);
+    stashDraft(
+      "c1",
+      { segments: [text("甲的草稿")], attachments: [ready] },
+      scopeA,
+    );
+
+    expect(peekReturnPoint(scopeB)).toBeNull();
+    expect(readStashedDraft("c1", scopeB)).toBeNull();
+    expect(peekReturnPoint(scopeA2)).toBeNull();
+    expect(readStashedDraft("c1", scopeA2)).toBeNull();
+    expect(peekReturnPoint(scopeA)).toEqual({ channelId: "c1" });
+    expect(readStashedDraft("c1", scopeA)?.segments).toEqual([
+      text("甲的草稿"),
+    ]);
+    expect(readStashedDraft("c1", scopeA)?.attachments).toEqual([ready]);
+
+    clearStashedDraft("c1", scopeB);
+    expect(readStashedDraft("c1", scopeA)?.segments).toEqual([
+      text("甲的草稿"),
+    ]);
+    takeReturnPoint(scopeA);
+    clearStashedDraft("c1", scopeA);
+    expect(readStashedDraft("c1", scopeA)).toBeNull();
+  });
 });

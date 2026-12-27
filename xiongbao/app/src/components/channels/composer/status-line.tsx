@@ -14,6 +14,7 @@ import {
   agentReadinessQueryOptions,
 } from "@/lib/agents/readiness";
 import { type AppAccess, botAppsQueryOptions } from "@/lib/app-access/queries";
+import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { useSettingsAudience } from "@/lib/settings/audience";
 import {
   appStatusLine,
@@ -172,7 +173,12 @@ export function ComposerStatusLine({
   const status = useAppStatus([agent]);
   const [open, setOpen] = useState<string | null>(null);
   const panelId = useId();
-  const leave = () => saveReturnPoint(channelId);
+  const accountId = useQuery({
+    ...currentUserQueryOptions(),
+    enabled: false,
+  }).data?.id;
+  const leave = () =>
+    saveReturnPoint(channelId, accountId ? { accountId } : undefined);
 
   const capabilities: Capability[] = [];
   if (readiness.error) {

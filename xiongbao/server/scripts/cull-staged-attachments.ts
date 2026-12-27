@@ -16,13 +16,44 @@
  * that could not be parsed. A staged attachment that is a minute past the window and swept on the
  * next run instead has lost nothing.
  */
-import { and, isNull, lt, sql } from "drizzle-orm";
+import { and, isNull, lt, not, type SQL, sql } from "drizzle-orm";
 import { createDatabase, type Database } from "../src/db/client";
-import { attachments } from "../src/db/schema";
+import { attachments, sessions, xiongbaoAccountLinks } from "../src/db/schema";
+import { accessNotRevoked } from "../src/tenant/access";
 import { runAsTenant } from "../src/tenant/context";
 
 /** How long a staged attachment is kept, absent a CLI argument saying otherwise. */
 const DEFAULT_OLDER_THAN_HOURS = 24;
+
+/** The longest a file waits for somebody who cannot get in, whatever became of their account. */
+const KEPT_FOR_THE_LOCKED_OUT_DAYS = 30;
+
+/**
+ * Whether the person who staged a file has been unable to come back for it.
+ *
+ * A message sent as their account was disconnected or disabled stays on their page, unsent, with its
+ * files, and they may send it by hand once they are let back in (`app/src/lib/channels/unsent.ts`). A day
+ * counted from the upload can pass entirely while they are locked out. So a file is kept while its owner
+ * is out, and for one window after they are back: with a linked account, or signed in again, and no
+ * sign-in as old as the window, they have not had that long to come for it.
+ *
+ * Nobody else's files wait: a person who was in all along, or never comes back, is swept as before.
+ */
+function ownerIsAway(cutoff: SQL): SQL {
+  const link = sql`select 1 from ${xiongbaoAccountLinks} where ${xiongbaoAccountLinks.userId} = ${attachments.uploadedBy}`;
+  const signIn = sql`select 1 from ${sessions} where ${sessions.userId} = ${attachments.uploadedBy} and ${sessions.expiresAt} > now()`;
+  return sql`(
+    ${attachments.createdAt} > now() - ${KEPT_FOR_THE_LOCKED_OUT_DAYS}::int * interval '1 day'
+    and (
+      not ${accessNotRevoked(attachments.uploadedBy)}
+      or exists (${link} and ${xiongbaoAccountLinks.disabled})
+      or (
+        (exists (${link}) or exists (${signIn}))
+        and not exists (${signIn} and ${sessions.createdAt} <= ${cutoff})
+      )
+    )
+  )`;
+}
 
 /**
  * How many rows one statement may delete.
@@ -134,6 +165,7 @@ export async function cullStagedAttachments(
           and(
             isNull(attachments.attachedAt),
             lt(attachments.createdAt, cutoff),
+            not(ownerIsAway(cutoff)),
           ),
         )
         // Oldest first, so a sweep that is cut off has reclaimed the rows nobody could still want.

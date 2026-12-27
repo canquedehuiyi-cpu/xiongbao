@@ -5,8 +5,8 @@ import {
 } from "../auth/put-out";
 import type { Database } from "../db/client";
 import { endWikiAtCut } from "../project-wiki/account-cut";
-import { actAs } from "./link";
-import { endRunsAtCut, linkOf, pauseAccountWork } from "./sign-in";
+import { actAs } from "../tenant/act-as";
+import { endRunsAtCut, linkOf, noteCutAt, pauseAccountWork } from "./sign-in";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
@@ -35,6 +35,7 @@ export const createUnboundCut =
   ): Promise<() => Promise<void>> => {
     const runs: Parameters<typeof deps.abortRun>[0][] = [];
     await actAs(transaction, userId);
+    await noteCutAt(transaction, userId);
     await endWikiAtCut(transaction, userId);
     const after = await deps.takeBackUndone(transaction, userId);
     await noteToGoThrough(transaction, userId);

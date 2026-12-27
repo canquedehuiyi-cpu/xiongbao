@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -8,6 +9,7 @@ import {
   ItemDescription,
   ItemTitle,
 } from "@/components/ui/item";
+import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { cn } from "@/lib/utils";
 import { peekReturnPoint, readStashedDraft, takeReturnPoint } from "./draft";
 
@@ -20,11 +22,18 @@ import { peekReturnPoint, readStashedDraft, takeReturnPoint } from "./draft";
  * 的，所以晚一步读，真有存下的才说还在。
  */
 export function ReturnToConversation({ className }: { className?: string }) {
-  const [point] = useState(peekReturnPoint);
+  const accountId = useQuery({
+    ...currentUserQueryOptions(),
+    enabled: false,
+  }).data?.id;
+  const scope = accountId ? { accountId } : undefined;
+  const [point] = useState(() => peekReturnPoint(scope));
   const [kept, setKept] = useState(false);
   useEffect(() => {
-    setKept(point !== null && readStashedDraft(point.channelId) !== null);
-  }, [point]);
+    setKept(
+      point !== null && readStashedDraft(point.channelId, scope) !== null,
+    );
+  }, [point, accountId]);
   if (!point) return null;
   return (
     <Item
@@ -46,7 +55,7 @@ export function ReturnToConversation({ className }: { className?: string }) {
         <Button
           render={
             <Link
-              onClick={() => takeReturnPoint()}
+              onClick={() => takeReturnPoint(scope)}
               params={{ channelId: point.channelId }}
               to="/channel/$channelId"
             />

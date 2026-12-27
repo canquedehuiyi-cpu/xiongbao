@@ -38,6 +38,13 @@ import {
 } from "@/components/channels/composer";
 import { ComposerModel } from "@/components/channels/composer/model-picker";
 import { NextStepChips } from "@/components/channels/composer/next-step-chips";
+import {
+  DISCONNECTED_UNKNOWN_REASON,
+  DISCONNECTED_UNSENT_REASON,
+  httpStatusOfError,
+  isAccountCutMessage,
+  SendFailureError,
+} from "@/components/channels/composer/queue-recovery";
 import { ComposerStatusLine } from "@/components/channels/composer/status-line";
 import {
   ConversationIntro,
@@ -70,6 +77,8 @@ import {
   approvalInboxOptions,
   carryingOnAfterApproval,
 } from "@/lib/approvals";
+import { currentUserQueryOptions } from "@/lib/auth/queries";
+import { checkSession } from "@/lib/auth/session-watch";
 import {
   type AcpCardTracker,
   createAcpCardTracker,
@@ -591,6 +600,10 @@ export function ChannelChat({
 }) {
   // The core attaches the frontend tool registry; direct agent runs do not.
   const { copilotkit: copilotCore } = useChatRuntime();
+  const accountId = useQuery({
+    ...currentUserQueryOptions(),
+    enabled: false,
+  }).data?.id;
   // Mentions are scoped to the channel's permitted agents.
   const { data: agentProfiles } = useQuery(agentListQueryOptions());
   // Groups expand into their members in the `@` menu (spec B1); a failed read just lists no Groups.
@@ -1235,6 +1248,13 @@ export function ChannelChat({
    * handle that `copilotCore.runAgent` does not hand back.
    */
   const turnFailure = useRef<string | null>(null);
+  const turnFailureMeta = useRef<{
+    outcome: "unsent" | "unknown";
+    holdStandalone: boolean;
+    accountCut: boolean;
+    httpStatus?: number;
+  } | null>(null);
+  const runStartedOnServer = useRef(false);
   /**
    * 下一步提示（输入框里的灰字和上方的按钮）欠这一轮一次：本标签页的一轮有了结果（它自己的 RUN_FINISHED），
    * 或者出错收尾。真正去要是在整轮走完、`say` 收尾的时候（见 `offerNextSteps`）：RUN_FINISHED 到的那一刻
@@ -1417,6 +1437,8 @@ export function ChannelChat({
 
     setRunError(null);
     turnFailure.current = null;
+    turnFailureMeta.current = null;
+    runStartedOnServer.current = false;
     runErrored.current = false;
     nextStepsOwed.current = false;
     stoppedByPerson.current = false;
@@ -1506,34 +1528,23 @@ export function ChannelChat({
         target.messages.filter((message) => existingMessageIds.has(message.id)),
       );
       turnFailure.current = NOT_SENT;
+      turnFailureMeta.current = {
+        outcome: "unsent",
+        holdStandalone: true,
+        accountCut: false,
+      };
       setRunError(NOT_SENT);
     }
 
-    /*
-     * A TURN THAT DID NOT HAPPEN FAILS THE SEND, which is the only way anything upstream can tell.
-     * See `turnFailure` for why the resolved promise above says nothing about that.
-     *
-     * AFTER the `finally`, not inside the `try`: the run is over either way, so the counter that
-     * draws the Stop button must come down before this throws. Throwing from inside would leave
-     * `runsInFlight` high for a run that has already ended.
-     *
-     * WHAT THE THROW REACHES, so it is clear this is a message and not a crash. The composer's
-     * `catch` puts the words and the chips back; `conversation-view.tsx` puts a drained queue back
-     * as retryable entries carrying their files. Nothing here reports the failure — `runError` was
-     * already set from the same `fail` that set this, and the transcript already draws it — so this
-     * adds a retry, not a second sentence.
-     *
-     * THE MESSAGE STAYS ON SCREEN. `deliver` added it above and nothing takes it away: it is what
-     * the failed turn WAS, it is what the notice under it is about, and removing it would delete a
-     * partial answer that a mid-stream failure had already produced. The restored draft beside it
-     * is the retry, the same way a failed composer send has always put its words back while the
-     * transcript kept the turn.
-     */
     if (turnFailure.current !== null) {
-      if (begun) throw new Error(turnFailure.current);
-      throw new NotHeardError(
+      if (begun && !turnFailureMeta.current?.accountCut)
+        throw new Error(turnFailure.current);
+      throw new SendFailureError(
         turnFailure.current,
-        started && !refused ? "unknown" : "unsent",
+        turnFailureMeta.current ?? {
+          outcome: started && !refused ? "unknown" : "unsent",
+          holdStandalone: true,
+        },
       );
     }
     return target.messages
@@ -1632,23 +1643,68 @@ export function ChannelChat({
      * nine steps into a form) ended the turn with its steps on screen and nothing said. Only a
      * RUN_ERROR counts there: the Bot said it failed, where a Stop ends a run as finished, cancelled.
      */
-    const fail = (message: string, laterRun = false) => {
+    const fail = (
+      message: string,
+      options?: { laterRun?: boolean; rawError?: unknown },
+    ) => {
+      const laterRun = options?.laterRun ?? false;
       if (!awaitingReply.current && !(laterRun && turnsRef.current > 0)) return;
       awaitingReply.current = false;
       // 这一轮出错收尾：下一步提示照样出，按「出错」挑。人自己按的停止走不到这里（见上）。
       runErrored.current = true;
       nextStepsOwed.current = true;
-      // Both halves of one fact: the sentence the transcript shows, and the reason `deliver` throws
-      // so the draft behind the turn is restored rather than counted as sent. See `turnFailure`.
+      const status = httpStatusOfError(options?.rawError);
+      const startedOnServer = runStartedOnServer.current;
+      const accountCut = isAccountCutMessage(message);
+      if (status === 401) {
+        void checkSession();
+        const reason = startedOnServer
+          ? DISCONNECTED_UNKNOWN_REASON
+          : DISCONNECTED_UNSENT_REASON;
+        turnFailure.current = reason;
+        turnFailureMeta.current = {
+          outcome: startedOnServer ? "unknown" : "unsent",
+          holdStandalone: true,
+          accountCut: true,
+          httpStatus: 401,
+        };
+        setRunError(reason);
+        return;
+      }
+      if (accountCut) {
+        const notStarted = message.includes("什么都没有做");
+        turnFailure.current = message;
+        turnFailureMeta.current = {
+          outcome: notStarted && !startedOnServer ? "unsent" : "unknown",
+          holdStandalone: true,
+          accountCut: true,
+          ...(status !== undefined ? { httpStatus: status } : {}),
+        };
+        setRunError(message);
+        return;
+      }
+      // 尚未收到 RUN_STARTED 时的 503 属于网关明确拒收，允许后续人工发送顺带携带，但仍不自动重发。
+      const preRun503 = !startedOnServer && status === 503;
       turnFailure.current = message;
+      turnFailureMeta.current = {
+        outcome: preRun503 ? "unsent" : "unknown",
+        holdStandalone: !preRun503,
+        accountCut: false,
+        ...(status !== undefined ? { httpStatus: status } : {}),
+      };
       setRunError(message);
     };
     const subscription = agent.subscribe?.({
+      onRunStartedEvent: () => {
+        runStartedOnServer.current = true;
+      },
       // Both surfaces fall back to the same sentence, from the same place, so a person who uses
       // both is not told two different things about the same silence.
       // A quota refusal also opens the guidance dialog (story K4); see `runErrorReason`.
-      onRunErrorEvent: ({ event }) => fail(runErrorReason(event), true),
-      onRunFailed: ({ error }) => fail(stoppedReason(error)),
+      onRunErrorEvent: ({ event }) =>
+        fail(runErrorReason(event), { laterRun: true, rawError: event }),
+      onRunFailed: ({ error }) =>
+        fail(stoppedReason(error), { rawError: error }),
       /*
        * 这一轮开始前自动压缩了：侧栏的用量和对话里的「已自动压缩」分隔线马上再读。没压成：这一轮照常跑，
        * 同一个对话一天提示一次。只在默认皮肤。
@@ -2163,6 +2219,7 @@ export function ChannelChat({
               toGroupOptions(wakerGroups, roster),
             )}
             channelId={channel.id}
+            {...(accountId ? { accountId } : {})}
             /*
              * 下一步提示出来时不给新手建议。两者本来不会同时该显示（新手建议在显示时下一步提示不出，见
              * `starterTourHere`），不给是为了让 `ConversationView` 按「新手建议、下一步提示」的次序挑得出后者。

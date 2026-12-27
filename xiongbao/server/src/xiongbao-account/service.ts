@@ -47,7 +47,7 @@ import {
 } from "./client";
 import { voidCodes } from "./codes";
 import { accountEmail, asAccountProvisioner, isAccountEmail } from "./identity";
-import { endRunsAtCut, hasLiveWork, ownAlsoEnds } from "./sign-in";
+import { endRunsAtCut, hasLiveWork, noteCutAt, ownAlsoEnds } from "./sign-in";
 
 /**
  * 熊宝账号和本站用户的对应：第一次来就建好用户和工作区，之后按账号 id 认人。
@@ -228,6 +228,7 @@ export function createAccountService(deps: {
           await endWikiAtCut(transaction, userId);
           const after = await deps.takeBackUndone?.(transaction, userId);
           await actAs(transaction, "platform");
+          await noteCutAt(transaction, userId);
           return after ?? (() => {});
         }),
       ),
@@ -432,7 +433,13 @@ export function createAccountService(deps: {
     const { userId, bound } = link;
     // 只留了熊宝账号登录时，绑着它的人停用名单里可能没有：记下「正常」就回来了，下面没有名单可解除，先记住。
     const wasOut = link.disabled && (await isAccessRevoked(database, userId));
-    if (link.disabled && bound) await deps.pauseWork?.(userId);
+    if (link.disabled && bound) {
+      await deps.pauseWork?.(userId);
+      // 断开它的那个版本还不记时刻的，恢复以前补上：最近一次核对时还断开着，那以前收下的都到此为止。
+      await runAsTenant(userId, () =>
+        noteCutAt(database, userId, link.checkedAt.getTime()),
+      );
+    }
     // 要问账号服务的先问完，下面记下「正常」和作废停用前的是一步，中间不隔着别的。
     if (!bound) await syncPlan(userId, account.id);
     const normal = (on: Pick<Database, "update">) =>

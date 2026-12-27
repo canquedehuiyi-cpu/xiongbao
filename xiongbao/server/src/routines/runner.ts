@@ -47,6 +47,7 @@ import { untilRecorded } from "../threads/stopped-runs";
 import {
   type SignInOfWork,
   WORK_CUT_REASON,
+  type WorkSignIn,
   withWorkSignIn,
 } from "../xiongbao-account/sign-in";
 import type { RoutineRunContext, RoutineStore } from "./store";
@@ -349,6 +350,11 @@ export function createRoutineRunner(options: {
     }
 
     const signIn = await options.signInOf?.(ownerUserId, context);
+    /** One that stood in line for its conversation was accepted when it first got there. */
+    const accepted = ({ via, since = waitingSince }: WorkSignIn) => ({
+      via,
+      since: Math.min(since, waitingSince),
+    });
     if (signIn?.cut) {
       await routineStore.finishRun(routineRunId, "skipped", WORK_CUT_REASON);
       return;
@@ -519,7 +525,7 @@ export function createRoutineRunner(options: {
             cardOwnedByCaller: carded,
           });
         ({ replyText, ...produced } = await (signIn
-          ? withWorkSignIn(ownerUserId, signIn.via, turn)
+          ? withWorkSignIn(ownerUserId, accepted(signIn), turn)
           : turn()));
         // Stopped half-way by its person: what it had said is not this firing's result.
         if (produced.stopped) throw new Error(RUN_ENDED_EARLY);

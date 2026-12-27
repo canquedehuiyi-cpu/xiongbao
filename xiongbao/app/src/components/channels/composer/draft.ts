@@ -262,6 +262,13 @@ export type StashedDraft = {
   attachments: Attachment[];
 };
 
+/** 隔离键：同时按站点来源、工作区与账号分开，避免换号时串读草稿或返回点。 */
+export type DraftScope = {
+  origin?: string | null;
+  workspaceId?: string | null;
+  accountId?: string | null;
+};
+
 const RETURN_POINT_KEY = "xiongbao:composer:return-point";
 const DRAFT_KEY_PREFIX = "xiongbao:composer:draft:";
 /** 返回点留这么久；过了还没回来，就不再提醒。 */
@@ -281,6 +288,37 @@ function storage(): Storage | null {
   } catch {
     return null;
   }
+}
+
+function currentOrigin(): string {
+  try {
+    if (typeof window !== "undefined" && window.location?.origin) {
+      return window.location.origin;
+    }
+  } catch {
+    // 非浏览器环境。
+  }
+  return "default";
+}
+
+function scopePrefix(scope?: DraftScope): string | null {
+  const accountId = scope?.accountId?.trim();
+  if (!accountId) return null;
+  const origin = scope?.origin?.trim() || currentOrigin();
+  const workspace = scope?.workspaceId?.trim() || "default";
+  return [origin, workspace, accountId].map(encodeURIComponent).join(":");
+}
+
+function returnPointKey(scope?: DraftScope): string {
+  const prefix = scopePrefix(scope);
+  return prefix ? `${RETURN_POINT_KEY}:scoped:${prefix}` : RETURN_POINT_KEY;
+}
+
+function draftKey(channelId: string, scope?: DraftScope): string {
+  const prefix = scopePrefix(scope);
+  return prefix
+    ? `${DRAFT_KEY_PREFIX}scoped:${prefix}:${encodeURIComponent(channelId)}`
+    : DRAFT_KEY_PREFIX + channelId;
 }
 
 function writeItem(key: string, value: string): void {
@@ -341,46 +379,54 @@ function writeFresh(key: string, value: unknown): void {
 }
 
 /** 离开对话页去连接、去申请授权之前调：记下要回到哪段对话。 */
-export function saveReturnPoint(channelId: string): void {
-  writeFresh(RETURN_POINT_KEY, { channelId } satisfies ReturnPoint);
+export function saveReturnPoint(channelId: string, scope?: DraftScope): void {
+  writeFresh(returnPointKey(scope), { channelId } satisfies ReturnPoint);
 }
 
-/** 看一眼返回点，不清掉。画「回到原来的对话」用。 */
-export function peekReturnPoint(): ReturnPoint | null {
-  const point = readFresh<ReturnPoint>(RETURN_POINT_KEY);
+/** 看一眼返回点，不清掉。连接页和应用页画「回到原来的对话」用。 */
+export function peekReturnPoint(scope?: DraftScope): ReturnPoint | null {
+  const point = readFresh<ReturnPoint>(returnPointKey(scope));
   return point && typeof point.channelId === "string" && point.channelId
     ? { channelId: point.channelId }
     : null;
 }
 
-/** 取走返回点：打开了一段对话，或者点了「回到原来的对话」。 */
-export function takeReturnPoint(): ReturnPoint | null {
-  const point = peekReturnPoint();
-  removeItem(RETURN_POINT_KEY);
+/** 取走返回点：回到了那段对话，或者点了「回到原来的对话」。 */
+export function takeReturnPoint(scope?: DraftScope): ReturnPoint | null {
+  const point = peekReturnPoint(scope);
+  removeItem(returnPointKey(scope));
   return point;
 }
 
 /**
  * 存下一段对话没发出的草稿。没有字也没有附件就不存（并清掉旧的）。还在上传的附件存不下来，只存传好的。
  */
-export function stashDraft(channelId: string, draft: StashedDraft): void {
+export function stashDraft(
+  channelId: string,
+  draft: StashedDraft,
+  scope?: DraftScope,
+): void {
+  const key = draftKey(channelId, scope);
   const attachments = draft.attachments.filter(
     (attachment) => attachment.status !== "uploading",
   );
   if (isSegmentsEmpty(draft.segments) && attachments.length === 0) {
-    removeItem(DRAFT_KEY_PREFIX + channelId);
+    removeItem(key);
     return;
   }
-  writeFresh(DRAFT_KEY_PREFIX + channelId, {
+  writeFresh(key, {
     segments: draft.segments,
     attachments,
   } satisfies StashedDraft);
 }
 
 /** 读这段对话存下的草稿，不清掉（React 可能把初始化跑两遍）。清掉用 `clearStashedDraft`。 */
-export function readStashedDraft(channelId: string): StashedDraft | null {
+export function readStashedDraft(
+  channelId: string,
+  scope?: DraftScope,
+): StashedDraft | null {
   const draft = readFresh<StashedDraft>(
-    DRAFT_KEY_PREFIX + channelId,
+    draftKey(channelId, scope),
     DRAFT_KEEP_MS,
   );
   if (!draft || !Array.isArray(draft.segments)) return null;
@@ -390,6 +436,6 @@ export function readStashedDraft(channelId: string): StashedDraft | null {
   };
 }
 
-export function clearStashedDraft(channelId: string): void {
-  removeItem(DRAFT_KEY_PREFIX + channelId);
+export function clearStashedDraft(channelId: string, scope?: DraftScope): void {
+  removeItem(draftKey(channelId, scope));
 }

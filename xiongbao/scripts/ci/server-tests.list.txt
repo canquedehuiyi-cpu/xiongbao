@@ -266,6 +266,7 @@ tests/channel-summary.integration.test.ts
 tests/channel-titler.test.ts
 tests/channel-turn-work.integration.test.ts
 tests/channel-work.integration.test.ts
+tests/chat-app-accepted.test.ts
 tests/chat-server-computer-tools-config.test.ts
 tests/chat-server-tools.integration.test.ts
 tests/chat-turn-notice.integration.test.ts
@@ -606,6 +607,7 @@ tests/memory-store.integration.test.ts
 tests/memory-unconfirmed.test.ts
 tests/memory.test.ts
 tests/merge-deliverables.test.ts
+tests/message-taken.integration.test.ts
 tests/migrate-teardown.test.ts
 tests/migration-baseline.test.ts
 tests/migration-journal.test.ts
@@ -672,6 +674,7 @@ tests/passwords-store.integration.test.ts
 tests/people-last-sign-in.integration.test.ts
 tests/people-paging.integration.test.ts
 tests/people-routes.test.ts
+tests/person-came-late.integration.test.ts
 tests/person-chat-marker.test.ts
 tests/persona.test.ts
 tests/personal-activity-report.integration.test.ts
@@ -949,6 +952,7 @@ tests/subscriptions-unique.integration.test.ts
 tests/support/database.test.ts
 tests/support/load-order.test.ts
 tests/support/source-scan.test.ts
+tests/taken-routes.test.ts
 tests/task-card-reclaim.test.ts
 tests/task-card-run-error.test.ts
 tests/task-deliverable.test.ts
@@ -1014,6 +1018,7 @@ tests/tool-selection-environment-restoration-driver.test.ts
 tests/tool-selection-environment-restoration.test.ts
 tests/tool-selection.integration.test.ts
 tests/toolkit-imports.test.ts
+tests/turn-acted.integration.test.ts
 tests/turn-artifacts-chat.integration.test.ts
 tests/turn-artifacts-replay.integration.test.ts
 tests/turn-artifacts-turns.test.ts

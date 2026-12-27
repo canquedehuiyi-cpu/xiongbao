@@ -147,9 +147,9 @@ export type RunAssertion = {
   endsWithAccount?: string;
   /**
    * When the work this run does was accepted, or began to wait. A Bot can take seconds to get ready before
-   * its assertion is signed: its person's account disabled and given back in between ended the run all the
-   * same, and judged by when it was signed the assertion would work again. One signed before this existed
-   * is judged by that.
+   * its assertion is signed: its person's account disabled and given back in between, or a cut in between,
+   * ended the run all the same, and judged by when it was signed the assertion would work again. One signed
+   * before this existed is judged by that.
    */
   acceptedAt?: number;
 };
@@ -338,6 +338,8 @@ export type CallVerdict =
       run: RunAssertion;
       /** The token holder's stamp, when a Bot's own token proved the call; see {@link callbackFrameFor}. */
       botTenant?: string;
+      /** When this deployment signed the run. */
+      signedAt: number;
     }
   | { ok: false; status: 401 | 403; reason: string };
 
@@ -495,6 +497,7 @@ export async function authoriseAgentCall(options: {
     initiator: assertion.initiator,
     run: assertion,
     ...(caller.tenantId !== undefined ? { botTenant: caller.tenantId } : {}),
+    signedAt: mintedAt(run, encryptionKey),
   };
 }
 
