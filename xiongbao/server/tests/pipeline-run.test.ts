@@ -1164,6 +1164,58 @@ test("a step nobody comes back to says why while it is parked, and no longer onc
 });
 
 /**
+ * The answered turn stopped on another request before the step was over: the step waits on that one, and
+ * is found by it. A decision told twice, or told after the person stopped the run, moves nothing and
+ * brings nothing back.
+ */
+test("a parked step whose turn asks again waits on the new request, for as long as it is parked", async () => {
+  const pipeline = build(async ({ agentId }) =>
+    agentId === STEPS[1]!.agentId
+      ? ({ status: "awaiting_action", approvalId: "ap-first" } as const)
+      : ({ status: "done", output: `ok:${agentId}` } as const),
+  );
+  const templateId = await pipeline.createTemplate({
+    tenantId: tenant,
+    groupId,
+    name: "一步要问两次的流水线",
+    steps: STEPS,
+  });
+  const { runId } = await pipeline.start({
+    tenantId: tenant,
+    templateId,
+    task: "停在审批上，批了又问",
+    initiatedBy: tenant,
+  });
+  const run = { tenantId: tenant, runId };
+  await pipeline.advance(run);
+  const [, step] = (await pipeline.inspect(run))?.steps ?? [];
+  const threadId = `group-run-${step?.runRef}`;
+  const waitOn = (approvalId: string, thread = threadId) =>
+    pipeline.waitOnNext({ ...run, threadId: thread, approvalId });
+
+  // Another conversation's request is not this step's to wait on.
+  expect(await waitOn("ap-other", "group-run-other")).toBe(false);
+  expect(await waitOn("ap-second")).toBe(true);
+  expect(
+    await pipeline.runHoldingApproval({ approvalId: "ap-first" }),
+  ).toBeNull();
+  expect(
+    await pipeline.runHoldingApproval({ approvalId: "ap-second" }),
+  ).toEqual(run);
+  const waiting = await pipeline.inspect(run);
+  expect(waiting).toMatchObject({ status: "awaiting_action", cursor: 1 });
+
+  // Told once more, nothing is written; told by two at the same time, one writes it.
+  expect(await waitOn("ap-second")).toBe(false);
+  const both = await Promise.all([waitOn("ap-third"), waitOn("ap-third")]);
+  expect(both.sort()).toEqual([false, true]);
+
+  await pipeline.abort(run);
+  expect(await waitOn("ap-fourth")).toBe(false);
+  expect(await pipeline.inspect(run)).toMatchObject({ status: "aborted" });
+});
+
+/**
  * Design test #7, against the risk the design doc calls this ticket's biggest one.
  *
  * A pipeline advances inside a request, so a server that dies mid-step leaves a run row saying

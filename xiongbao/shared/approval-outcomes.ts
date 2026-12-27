@@ -133,6 +133,11 @@ const WHY_FOR_PERSON = new Map<string, string>([
     "The rule that allowed this was removed before it ran.",
     "允许它的规则在它执行前被删除了。",
   ],
+  // The computer it was approved for is not the one in use now, or an older version did not note it.
+  [
+    "The approved action or resolved target has changed.",
+    "要做的事或要用的电脑变了，需要重新问你。",
+  ],
   ["it is waiting for another decision first.", "它要先等另一个决定。"],
   [
     "the saved request no longer has a valid shape.",

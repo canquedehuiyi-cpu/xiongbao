@@ -15,6 +15,11 @@ import type { DispatchTarget } from "./channel";
  * one the screen calls online, then the most recently seen registered one. A pick that is offline is
  * still a pick — the channel queues for it and drains when it reconnects. Only a tenant with no
  * registered machine at all is refused, because there is nobody to queue for.
+ *
+ * A task is a piece of work, not a turn: carried on after the person has answered, it is the same task
+ * and stays where it was. And a call goes where ITS task is, whatever else the coworker has started
+ * since: with one answer for all its work, two conversations waiting for the person at once each moved
+ * the other's computer, so what was allowed never fitted and was asked again, for ever.
  */
 
 export type DeviceCandidate = { deviceId: string; online: boolean };
@@ -33,9 +38,32 @@ export type DeviceSelectorOptions = {
   maxPins?: number;
 };
 
+/** What is known about one call when its machine is chosen (`call-device.ts` reads it). */
+export type DeviceCall = {
+  /** The task the call belongs to. */
+  taskRef?: string;
+  /** The machine the person allowed this very call on, while that is being carried out. */
+  allowedOn?: string;
+};
+
 export type DeviceSelector = {
-  /** The machine for one task, chosen on first ask and the same one for every later ask. */
-  forTask: (botId: string, taskRef: string) => Promise<DispatchTarget>;
+  /**
+   * The machine one call goes to: the one its task is on; for a task this process does not know (the
+   * server was started again, or the person took longer than a pick is kept), the one they allowed the
+   * call on; else the Bot's ({@link forBot}). The task then keeps it. Only a machine that is registered
+   * now is ever answered, and what is answered is still checked against what was allowed: allowed on a
+   * machine that was taken away since, or that its task has left, a call is asked again.
+   */
+  forCall: (botId: string, call: DeviceCall) => Promise<DispatchTarget>;
+  /**
+   * The machine for one task, chosen on first ask and the same one for every later ask. A task the same
+   * Bot started from inside another (`startedIn`: a subagent's) is a part of that work, on its machine.
+   */
+  forTask: (
+    botId: string,
+    taskRef: string,
+    startedIn?: string,
+  ) => Promise<DispatchTarget>;
   /** The machine for an action of this Bot: the one its latest task picked, else its own default. */
   forBot: (botId: string) => Promise<DispatchTarget>;
   /** Its person said to go on with this one: what the Bot was doing on another moves there. */
@@ -62,7 +90,7 @@ const NO_PAIRED_MACHINE =
 const NO_CHOSEN_MACHINE =
   "这件事要在你的电脑上做，但还没有选员工用哪一台。请到「设置 › 电脑与设备」选一台，再让员工接着做。";
 
-type Pin = { tenantId: string; deviceId: string; at: number };
+type Pin = { botId: string; tenantId: string; deviceId: string; at: number };
 
 export function createDeviceSelector(
   options: DeviceSelectorOptions,
@@ -112,55 +140,95 @@ export function createDeviceSelector(
     return ordered[0]?.device.deviceId ?? null;
   };
 
-  const pick = async (botId: string, taskRef: string) => {
+  const machinesOf = async (botId: string) => {
     const tenantId = await options.ownerOf(botId);
     if (!tenantId) {
       throw new ComputerUnavailableError(noTenant(botId));
     }
-    const key = `${tenantId}/${taskRef}`;
-    const devices = await options.devicesOf(tenantId);
+    return { tenantId, devices: await options.devicesOf(tenantId) };
+  };
+
+  /** The machine this task is on, while that is still registered. */
+  const pinnedTo = (key: string, devices: DeviceCandidate[]) => {
     const pinned = pins.get(key);
-    // A task stays on its machine while that machine is still registered, online or not: work for an
-    // absent machine waits for it rather than moving to another one halfway through.
-    if (
-      pinned &&
+    return pinned &&
       fresh(pinned) &&
       devices.some((device) => device.deviceId === pinned.deviceId)
-    ) {
+      ? pinned
+      : undefined;
+  };
+
+  const pin = (key: string, botId: string, target: DispatchTarget) => {
+    pins.delete(key);
+    pins.set(key, { botId, ...target, at: now() });
+    prune();
+  };
+
+  const pick = async (botId: string, taskRef: string, startedIn?: string) => {
+    const { tenantId, devices } = await machinesOf(botId);
+    const key = `${tenantId}/${taskRef}`;
+    const pinned = pinnedTo(key, devices);
+    // A task stays on its machine while that machine is still registered, online or not: work for an
+    // absent machine waits for it rather than moving to another one halfway through.
+    if (pinned) {
       return { key, target: { tenantId, deviceId: pinned.deviceId } };
     }
     pins.delete(key);
-    const deviceId = choose(tenantId, devices);
+    const outer = startedIn
+      ? pinnedTo(`${tenantId}/${startedIn}`, devices)
+      : undefined;
+    const deviceId =
+      outer?.botId === botId ? outer.deviceId : choose(tenantId, devices);
     if (!deviceId) {
       throw new ComputerUnavailableError(NO_PAIRED_MACHINE);
     }
-    pins.set(key, { tenantId, deviceId, at: now() });
-    prune();
-    return { key, target: { tenantId, deviceId } };
+    const target = { tenantId, deviceId };
+    pin(key, botId, target);
+    return { key, target };
+  };
+
+  const forBot = async (botId: string) => {
+    const key = latestTask.get(botId);
+    const pinned = key ? pins.get(key) : undefined;
+    if (key && fresh(pinned)) {
+      const taskRef = key.slice(key.indexOf("/") + 1);
+      return (await pick(botId, taskRef)).target;
+    }
+    latestTask.delete(botId);
+    return (await pick(botId, `bot:${botId}`)).target;
   };
 
   return {
-    async forTask(botId, taskRef) {
-      const { key, target } = await pick(botId, `task:${taskRef}`);
+    async forCall(botId, { taskRef, allowedOn }) {
+      if (!taskRef) return forBot(botId);
+      const { tenantId, devices } = await machinesOf(botId);
+      const key = `${tenantId}/task:${taskRef}`;
+      const own = () => pinnedTo(key, devices)?.deviceId;
+      let deviceId =
+        own() ?? devices.find((one) => one.deviceId === allowedOn)?.deviceId;
+      if (!deviceId) {
+        const { deviceId: ofBot } = await forBot(botId);
+        // Another call of the same task may have settled it meanwhile.
+        deviceId = own() ?? ofBot;
+      }
+      const target = { tenantId, deviceId };
+      if (!own()) pin(key, botId, target);
+      return target;
+    },
+    async forTask(botId, taskRef, startedIn) {
+      const { key, target } = await pick(
+        botId,
+        `task:${taskRef}`,
+        startedIn ? `task:${startedIn}` : undefined,
+      );
       latestTask.set(botId, key);
       return target;
     },
-    async forBot(botId) {
-      const key = latestTask.get(botId);
-      const pinned = key ? pins.get(key) : undefined;
-      if (key && fresh(pinned)) {
-        const taskRef = key.slice(key.indexOf("/") + 1);
-        return (await pick(botId, taskRef)).target;
-      }
-      latestTask.delete(botId);
-      return (await pick(botId, `bot:${botId}`)).target;
-    },
+    forBot,
     use(botId, target) {
       const own = `${target.tenantId}/bot:${botId}`;
-      for (const key of new Set([own, latestTask.get(botId) ?? own])) {
-        pins.delete(key);
-        pins.set(key, { ...target, at: now() });
-      }
+      for (const key of new Set([own, latestTask.get(botId) ?? own]))
+        pin(key, botId, target);
     },
     peek(botId, tenantId, devices) {
       const registered = (pin: Pin | undefined): pin is Pin =>

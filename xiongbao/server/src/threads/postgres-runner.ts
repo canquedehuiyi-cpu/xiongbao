@@ -1759,7 +1759,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     // Stopped by now, it opens none of its own: no work is done, and the month is not charged for it.
     const card =
       this.board && !cardIsTaken && (adopted || !neverBegins(arriving))
-        ? Promise.resolve(this.deviceOf?.(agentId, runId))
+        ? Promise.resolve(this.deviceOf?.(agentId, cardRef))
             .catch(() => null)
             .then((deviceId) =>
               // biome-ignore lint/style/noNonNullAssertion: a board is set before any run is accepted here
