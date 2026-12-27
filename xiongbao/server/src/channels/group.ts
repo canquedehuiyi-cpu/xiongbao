@@ -3287,6 +3287,37 @@ export function createGroupConversations(deps: {
       const agentId = row.agentId;
       // 等待前已经记下的标记；这一行之后每次重写都带上（标记不带内容，放行与否都显示）。
       const earlier = marksOf(row.details);
+      const stillInGroup = async () =>
+        (!deps.store.isChannelLive ||
+          (await deps.store.isChannelLive(row.channelId))) &&
+        (await deps.store.bots(row.channelId)).includes(agentId);
+      const closeStopped = async (
+        details: Record<string, unknown>,
+        reason: string,
+      ) => {
+        let closed = false;
+        try {
+          closed = await deps.store.finish(
+            row.id,
+            forEveryone(reason),
+            "failed",
+            details,
+          );
+        } catch (error) {
+          // Owner left a shared group during async `shareGate`: RLS hides `group_messages`, so
+          // leave `group_message_private` intact for `resume-sweep`'s existing `endGroupWaiting` door.
+          if (!(error instanceof GroupNotFoundError)) throw error;
+        }
+        await closeCard(
+          { ownerUserId: row.ownerUserId, channelId: row.channelId },
+          agentId,
+          runIdFor(row.id),
+          true,
+        );
+        // 行变成失败了：开着的群页面同样要重读，才看得到这一轮没做完。
+        if (closed)
+          await announceTranscript(row.channelId).catch(() => undefined);
+      };
       const held = row.details.privateShare as
         | {
             text?: unknown;
@@ -3296,6 +3327,10 @@ export function createGroupConversations(deps: {
           }
         | undefined;
       if (held && typeof held.text === "string") {
+        if (!(await stillInGroup())) {
+          await closeStopped(withMarks(earlier), GROUP_WAITING_ENDED);
+          return { replyText: "", stopped: true };
+        }
         const files = storedTurnArtifacts(row.details.heldTurnArtifacts);
         // A reply held for the owner's permission: nothing to re-run, only whether to show it now.
         const gate = await shareGate({
@@ -3310,6 +3345,10 @@ export function createGroupConversations(deps: {
           wordsOnly: held.filesNamed !== true,
           ...(held.continuation ? { continuation: held.continuation } : {}),
         });
+        if (!(await stillInGroup())) {
+          await closeStopped(withMarks(earlier), GROUP_WAITING_ENDED);
+          return { replyText: "", stopped: true };
+        }
         if (gate.status === "pending") return { replyText: "" };
         if (gate.status === "denied") {
           await deps.store.finish(
@@ -3406,27 +3445,9 @@ export function createGroupConversations(deps: {
             : earlierThought,
         ),
       });
-      const endUnfinished = async (reason: string) => {
-        await deps.store.finish(
-          row.id,
-          forEveryone(reason),
-          "failed",
-          allMarks(),
-        );
-        await closeCard(
-          { ownerUserId: row.ownerUserId, channelId: row.channelId },
-          agentId,
-          runIdFor(row.id),
-          true,
-        );
-        // 行变成失败了：开着的群页面同样要重读，才看得到这一轮没做完。
-        await announceTranscript(row.channelId).catch(() => undefined);
-      };
-      if (
-        (deps.store.isChannelLive &&
-          !(await deps.store.isChannelLive(row.channelId))) ||
-        !(await deps.store.bots(row.channelId)).includes(agentId)
-      ) {
+      const endUnfinished = (reason: string) =>
+        closeStopped(allMarks(), reason);
+      if (!(await stillInGroup())) {
         await endUnfinished(GROUP_WAITING_ENDED);
         return { replyText: "", stopped: true };
       }
@@ -3467,6 +3488,10 @@ export function createGroupConversations(deps: {
           runId: runIdFor(row.id),
           text: outcome.replyText,
         });
+        if (!(await stillInGroup())) {
+          await endUnfinished(GROUP_WAITING_ENDED);
+          return { replyText: "", stopped: true };
+        }
         if (gate.status === "pending") {
           // Held for the owner; the card stays where the share ask parked it (see `runBot`).
           await settle(row.id, "", "waiting", {
