@@ -494,6 +494,7 @@ describe("what they were just setting up at that moment, which the answer did no
       expect(await asked(userId, via)).toEqual({
         via,
         cut: true,
+        since: expect.any(Number),
       });
       expect(await goingOn(userId)).toEqual({ own: KINDS });
       expect(await toReview(userId)).toEqual(

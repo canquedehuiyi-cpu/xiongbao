@@ -123,7 +123,6 @@ import { watched } from "./thread-viewers";
 import {
   answeredWork,
   type CarriedOn,
-  carriedOnAfterDenial,
   carriedOnCardRef,
   carriedOnHow,
   clearPersonChat,
@@ -1149,17 +1148,14 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     // A queued external employee's card, or else the card of the turn this one carries on.
     const carriedOn = carriedOnCardRef(request.input.runId);
     const adopted = adoptedCard.getStore() ?? carriedOn;
-    // A turn carried on after its person's denial leaves the card that ended as it is (`carryOnRunnerCard`).
-    const settledStays =
-      adoptedCard.getStore() === undefined &&
-      !!carriedOn &&
-      carriedOnAfterDenial();
-    // And every turn that carries another on leaves a group's card that says its work is void.
-    const voidStays = adoptedCard.getStore() === undefined && !!carriedOn;
     const carriedHow =
       adoptedCard.getStore() === undefined && carriedOn
         ? carriedOnHow()
         : undefined;
+    // A turn carried on after its person's denial leaves the card that ended as it is (`carryOnRunnerCard`).
+    const settledStays = carriedHow?.undone === true;
+    // And every turn that carries another on leaves a group's card that says its work is void.
+    const voidStays = adoptedCard.getStore() === undefined && !!carriedOn;
     /*
      * A thread id another tenant holds here is refused before anything else is asked: the parent's
      * `run` would supersede that tenant's live turn, append this run to their history, and the

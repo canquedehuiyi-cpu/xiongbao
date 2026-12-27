@@ -229,8 +229,6 @@ export function createApprovalResumeTick(deps: {
     threadId: string;
     replyText: string;
   }) => Promise<void>;
-  /** The board, whose card of a goal's run that does not go on after the decision is closed. */
-  board?: Pick<TaskProjector, "finished">;
   /** A crew's pipeline, carried on when one of its steps was waiting on this decision. */
   pipeline?: ResumablePipeline;
   /**
@@ -415,7 +413,12 @@ export function createApprovalResumeTick(deps: {
                   )
                 : undefined;
               return pipeline && parked && tenantId
-                ? { pipeline, tenantId, runId: parked.runId, flowId: parked.flowId }
+                ? {
+                    pipeline,
+                    tenantId,
+                    runId: parked.runId,
+                    flowId: parked.flowId,
+                  }
                 : undefined;
             };
             /**
@@ -1042,7 +1045,7 @@ export function createApprovalResumeTick(deps: {
                   )
                 ) {
                   const reason = CALLED_OFF_REASONS[became];
-                  await endWaiters(continuation?.initiator, reason);
+                  await endWaiters(action, reason);
                   if (continuation)
                     await deps.board
                       ?.finished({

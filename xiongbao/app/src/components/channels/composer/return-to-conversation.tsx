@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Item,
@@ -26,14 +26,17 @@ export function ReturnToConversation({ className }: { className?: string }) {
     ...currentUserQueryOptions(),
     enabled: false,
   }).data?.id;
-  const scope = accountId ? { accountId } : undefined;
+  const scope = useMemo(
+    () => (accountId ? { accountId } : undefined),
+    [accountId],
+  );
   const [point] = useState(() => peekReturnPoint(scope));
   const [kept, setKept] = useState(false);
   useEffect(() => {
     setKept(
       point !== null && readStashedDraft(point.channelId, scope) !== null,
     );
-  }, [point, accountId]);
+  }, [point, scope]);
   if (!point) return null;
   return (
     <Item

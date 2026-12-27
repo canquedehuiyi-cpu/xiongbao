@@ -61,6 +61,7 @@ import {
   canSendDraft,
   clearStashedDraft,
   enforceSingleAgent,
+  peekReturnPoint,
   readStashedDraft,
   stashDraft,
   takeReturnPoint,

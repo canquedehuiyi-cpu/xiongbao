@@ -844,7 +844,15 @@ async function deployment(
   /** The person takes the computer away on the settings page (index.ts `deviceStore`). */
   const remove = () =>
     createDeviceStore(database, {
-      onRemoved: (where) => channel.letGo(where),
+      onRemoved: async (where) => {
+        const gone = channel.letGo(where);
+        await createDroppedTurnNotices({
+          database,
+          closeCard,
+          tell: async () => true,
+        })(where.tenantId);
+        await gone;
+      },
     }).remove(hirer.id, device.id);
 
   const closeCard = (tenantId: string, runRef: string) =>

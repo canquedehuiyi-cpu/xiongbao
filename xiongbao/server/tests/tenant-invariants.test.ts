@@ -415,6 +415,8 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // 查登录方式和有没有绑熊宝账号，不读任何人的内容。轮到一项排队的活时还多查一次：它是不是断开前就排着的，只取这一笔。
   "src/xiongbao-account/desktop-sign-in.ts": { "asPlatform(": 2 },
   "src/xiongbao-account/sign-in.ts": { "asPlatform(": 6 },
+  // 公司目录踢出时在同一笔事务里切进这个人的帧停掉他的活，再切回 platform。
+  "src/xiongbao-account/unbound.ts": { "actAs(": 2 },
   // 切换到只留熊宝账号登录前，在全部署里找会进不来的人，只取用户 id、邮箱和绑着的账号 id；切换过的记录是部署设置。
   "src/xiongbao-account/only.ts": { "asPlatform(": 8 },
   "src/xiongbao-account/session.ts": { "asPlatform(": 1 },

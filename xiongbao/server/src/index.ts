@@ -5320,7 +5320,6 @@ await startupLifecycle.run(async (startup) => {
           say: sayAsBot,
           reopen: (approval) =>
             reopenStoppedApproval(database, approval, taskProjector),
-          board: taskProjector,
           approvalContinuationRunner: waitingContinuationRunner,
           channelStore,
           actorFor,
