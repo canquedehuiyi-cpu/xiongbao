@@ -822,9 +822,16 @@ export function createApprovalResumeTick(deps: {
                             threadId: action.threadId,
                             runId: action.continuation?.runId,
                             turn: action.continuation?.initiator?.resumed?.turn,
-                            noComputer: !/^(?:computer_|acp\/)/.test(
-                              action.toolRef,
-                            ),
+                            // `approvalAction` strips `subject`, so real `host/` folder tools are told apart from a
+                            // custom MCP connector named `host` (`mcp__host__*`) by `continuation.toolName` (`execute.ts`).
+                            noComputer:
+                              !/^(?:computer_|acp\/)/.test(action.toolRef) &&
+                              !(
+                                action.toolRef.startsWith("host/") &&
+                                action.continuation?.toolName.startsWith(
+                                  "host_",
+                                )
+                              ),
                             by: arrangementOf(action.continuation?.initiator),
                           },
                           decidedAt,

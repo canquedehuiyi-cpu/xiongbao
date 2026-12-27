@@ -359,9 +359,9 @@ export async function calledOff(
   const sinceBack = cameBackAt
     ? sql` and mark.finished_at >= ${moment(cameBackAt)}`
     : sql``;
-  // Going on with another computer takes back what was for the others: asked once it is known which this is.
+  // Going on with another computer takes back what was for the others, and approvals not pinned to one.
   const elsewhere = sql`mark.payload->>'deviceId' is null
-    or mark.payload->>'deviceId' <> ${deviceId ?? null}::text`;
+    or mark.payload->>'deviceId' is distinct from ${deviceId ?? null}::text`;
   // Asked for as the turn after the stopped one began, which may have been while the stop was on its way.
   const next = sql`exists (select 1 from ${threadRuns} mine join ${threadRuns} stopped using (thread_id)
     where mine.id = ${runId ?? ""} and stopped.id = mark.payload->>'runId' and mine.created_at > stopped.created_at
