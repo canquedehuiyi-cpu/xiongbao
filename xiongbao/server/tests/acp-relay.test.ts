@@ -643,8 +643,8 @@ describe("runner socket and acp frames", () => {
     heartbeat: async () => undefined,
   };
 
-  function socket() {
-    const channel = createDeviceChannel();
+  function socket(options?: Parameters<typeof createDeviceChannel>[0]) {
+    const channel = createDeviceChannel(options);
     const sent: string[] = [];
     const closed: number[] = [];
     const ws = {
@@ -675,29 +675,41 @@ describe("runner socket and acp frames", () => {
   ] as const)(
     "a beat of a computer that %s: closed, and only the first is told what to stop before it",
     async (_name, isCurrent, order) => {
-      const { channel, ws } = socket();
       const seen: string[] = [];
+      const { channel, sent, ws } = socket({
+        leaving: async (left) => {
+          // Still open: what it is told goes out.
+          expect(channel.isReachable(left)).toBeTrue();
+          await Bun.sleep(1);
+          seen.push("leave");
+          return true;
+        },
+      });
+      const command = channel
+        .dispatch(target, "exec", { command: "sleep 9" })
+        .then(
+          () => "answered",
+          () => "not answered",
+        );
+      const close = ws.close;
+      ws.close = (code) => {
+        seen.push("close");
+        return close(code);
+      };
       await runnerMessage(
-        { ...ws, close: () => seen.push("close") },
+        ws,
         { ...store, isCurrent },
         channel,
         JSON.stringify({ type: "heartbeat" }),
-        undefined,
-        {
-          acp: {
-            fromRunner: () => undefined,
-            drain: async () => true,
-            resumeQueued: async () => 0,
-            leave: async (left): Promise<void> => {
-              // Still open: what it is told goes out.
-              expect(channel.isReachable(left)).toBeTrue();
-              await Bun.sleep(1);
-              seen.push("leave");
-            },
-          },
-        },
       );
-      expect(seen).toEqual([...order]);
+      expect(seen.filter((it, at) => seen.indexOf(it) === at)).toEqual([
+        ...order,
+      ]);
+      // Its command is told to stop too, and only then.
+      expect(sent.filter((frame) => frame.includes("cancel"))).toHaveLength(
+        order.length - 1,
+      );
+      expect(await command).toBe("not answered");
       expect(channel.isReachable(target)).toBeFalse();
     },
   );
@@ -709,7 +721,6 @@ describe("runner socket and acp frames", () => {
       fromRunner: (_from: unknown, frame: Frame) => seen.push(frame),
       drain: async () => true,
       resumeQueued: async () => 0,
-      leave: async () => undefined,
     };
     await runnerMessage(
       ws,
@@ -740,7 +751,6 @@ describe("runner socket and acp frames", () => {
         seen.push([from, frame.type]),
       drain: async () => true,
       resumeQueued: async () => 0,
-      leave: async () => undefined,
     };
     await runnerMessage(
       ws,
@@ -799,7 +809,6 @@ describe("runner socket and acp frames", () => {
         seen.push([from.connectionId, frame.type]),
       drain: async () => true,
       resumeQueued: async () => 0,
-      leave: async () => undefined,
     };
     const opening = runnerOpen(ws, slowStore, channel, undefined, acp);
     // The runner's inventory and replay, sent the moment its socket opened.
@@ -872,7 +881,6 @@ describe("runner socket and acp frames", () => {
         return true;
       },
       resumeQueued: async () => 0,
-      leave: async () => undefined,
     };
     const opening = runnerOpen(ws, store, channel, undefined, acp);
     await runnerMessage(
@@ -934,7 +942,6 @@ describe("runner socket and acp frames", () => {
           ...acp,
           drain: async () => true,
           resumeQueued: async () => 0,
-          leave: async () => undefined,
         },
       },
     );
@@ -960,7 +967,6 @@ describe("runner socket and acp frames", () => {
         order.push("resumed");
         return 0;
       },
-      leave: async () => undefined,
     };
     const beat = runnerMessage(
       ws,
@@ -984,7 +990,6 @@ describe("runner socket and acp frames", () => {
       fromRunner: () => undefined,
       drain: async () => false,
       resumeQueued: async () => 0,
-      leave: async () => undefined,
     };
     await runnerMessage(
       ws,
@@ -1032,7 +1037,9 @@ describe("acp relay: turns nobody here follows", () => {
       gate: Promise<void> | null;
       /** Whether the person has lost their access; "never": the answer does not come. */
       suspended: "no" | "yes" | "unknown" | "never";
-    } = { adopt, gate: null, suspended: "no" };
+      /** Whether its owner took the device away. */
+      removed: boolean;
+    } = { adopt, gate: null, suspended: "no", removed: false };
     const t = setup({
       deps: () => ({
         ...(mode.adopt === "none"
@@ -1068,6 +1075,11 @@ describe("acp relay: turns nobody here follows", () => {
             throw new Error("the database is away");
           if (mode.suspended === "never") return new Promise(() => undefined);
           return mode.suspended === "yes";
+        },
+        removed: async () => {
+          if (mode.suspended === "unknown")
+            throw new Error("the database is away");
+          return mode.removed;
         },
         ...(jobTimeoutMs ? { jobTimeoutMs } : {}),
       }),
@@ -1487,6 +1499,50 @@ describe("acp relay: turns nobody here follows", () => {
     ]);
   });
 
+  test("leave: the device was taken away, so it is told first, and every turn on it is cancelled, one that comes in meanwhile too", async () => {
+    const t = await following();
+    await t.turn("asking", { threadId: "thread-2" }, "awaiting");
+    await t.turn("waiting");
+    await t.turn("elsewhere", { deviceId: "desktop" }, "running");
+    t.mode.removed = true;
+    const setStatus = t.turns.setStatus.bind(t.turns);
+    let told: unknown[] | undefined;
+    t.turns.setStatus = async (...args) => {
+      if (!told) {
+        told = cancels(t.down).map((frame) => frame.turnId);
+        await t.turn("late", { threadId: "thread-3" }, "running");
+      }
+      return setStatus(...args);
+    };
+    expect(await t.relay.leave(target)).toBeTrue();
+    expect(told).toEqual(["turn-1", "asking"]);
+    expect(cancels(t.down).map((frame) => frame.turnId)).toEqual([
+      "turn-1",
+      "asking",
+      "late",
+    ]);
+    expect(
+      Object.fromEntries(t.turns.rows.map((row) => [row.turnId, row.status])),
+    ).toEqual({
+      "turn-1": "cancelled",
+      asking: "cancelled",
+      waiting: "cancelled",
+      late: "cancelled",
+      elsewhere: "running",
+    });
+    expect(t.started).toEqual([]);
+  });
+
+  test("leave: the device was taken away through another server, which ended its turns: the one it is at here is told all the same", async () => {
+    const t = await following();
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    await t.settle();
+    await t.turns.setStatus(target.tenantId, "turn-1", "cancelled");
+    t.mode.removed = true;
+    expect(await t.relay.leave(target)).toBeTrue();
+    expect(cancels(t.down).map((frame) => frame.turnId)).toEqual(["turn-1"]);
+  });
+
   test("leave: one failed read is not the end of it, the computer is told all the same", async () => {
     const t = await following();
     t.mode.suspended = "unknown";
@@ -1499,7 +1555,7 @@ describe("acp relay: turns nobody here follows", () => {
   });
 
   test.each([
-    ["the person still has their access (paired again, removed)", "no"],
+    ["the person still has their access (paired again)", "no"],
     ["nobody can say whether the person was disabled", "unknown"],
     ["the answer does not come", "never"],
   ] as const)(

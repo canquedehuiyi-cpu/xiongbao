@@ -1030,10 +1030,11 @@ await startupLifecycle.run(async (startup) => {
    * the machine opened. See devices/store.ts and the upgrade branch below.
    */
   const deviceStore = createDeviceStore(database, {
-    onRevoked: (target) => {
-      deviceChannel.revoke(target);
-      // What waited for a removed computer was given up: its conversation hears of it now, not never.
+    onRevoked: (target) => deviceChannel.revoke(target),
+    onRemoved: async (target) => {
+      const gone = deviceChannel.letGo(target);
       tellGivenUp([target]);
+      await gone;
     },
     onGivenUp: (computers) => tellGivenUp(computers),
     // 设备模式里员工记着上一件活用的那台：他在卡片上改用另一台，接着做的就要去新的那台。
@@ -1150,6 +1151,7 @@ await startupLifecycle.run(async (startup) => {
       return startAcpTurn.adopt(row);
     },
     suspended: (tenantId) => isAccessRevoked(database, tenantId),
+    removed: async (target) => !(await deviceStore.isRegistered(target)),
     // A permission request no run carries still reaches its hirer.
     permission: (row, frame) => {
       void acpPermissionBridge?.onRequest(acpPermissionRequestOf(row, frame));
