@@ -667,6 +667,11 @@ export function createApprovalResumeTick(deps: {
                 if (failedAfterStart !== undefined) throw failedAfterStart;
                 return;
               }
+              if (outcome.stopped) {
+                // If the owner left a shared group during async `shareGate`, `group.ts` could not
+                // update `group_messages` under RLS and left `group_message_private` intact.
+                await closeUnseenGroupWaiting(input.ownerUserId);
+              }
               const failure =
                 failedAfterStart === undefined
                   ? undefined
