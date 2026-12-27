@@ -39,6 +39,8 @@ import {
   type DispatchTarget,
 } from "../src/devices/channel";
 import { createDeviceQueue, giveUpWaiting } from "../src/devices/queue";
+import { createHostAccessBroker } from "../src/host-access/broker";
+import { hostAccessTools } from "../src/host-access/tools";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createDelivery } from "../src/tasks/delivery";
 import { runAsTenant } from "../src/tenant/context";
@@ -172,16 +174,70 @@ async function world(name: string) {
       machine: "device",
     } as Parameters<typeof createHeadlessComputerTools>[0]);
 
+  const hostBroker = createHostAccessBroker(Date.now, {
+    approvalGate: approvals.gate,
+  });
+  const hostGrantId = `grant-${name}-${suite}`;
+  const hostRan: string[] = [];
+  const hostToolsFor = (input: {
+    actorId: string;
+    botId: string;
+    initiator: AuditInitiator;
+  }) =>
+    hostAccessTools({
+      broker: hostBroker,
+      botId: input.botId,
+      actorId: input.actorId,
+      initiator: input.initiator,
+    });
+  const drainHost = () => {
+    for (;;) {
+      const polled = hostBroker.nextDesktopOperation();
+      const op = polled?.operations[0];
+      if (!op) break;
+      if (op.kind === "cancel" || op.kind === "stop") continue;
+      hostRan.push(op.command ?? op.relativePath ?? op.kind);
+      hostBroker.resolveDesktopOperation({
+        operationId: op.operationId,
+        ok: true,
+        result: { ok: true },
+      });
+    }
+  };
+  const connectHost = () => {
+    hostBroker.nextDesktopOperation();
+    hostBroker.rememberGrant({
+      id: hostGrantId,
+      botId,
+      actorId: tenant,
+      displayName: "项目",
+      revoked: false,
+    });
+  };
+  const withHostPoller = async <T>(work: () => Promise<T>): Promise<T> => {
+    const timer = setInterval(drainHost, 10);
+    try {
+      return await work();
+    } finally {
+      clearInterval(timer);
+      drainHost();
+    }
+  };
   /** The same with an app's tool, which needs no computer. */
   const sent: unknown[] = [];
-  const send = async (args: unknown) => {
+  const send = async (
+    args: unknown,
+    toolRef = "mail/send",
+    connector = false,
+  ) => {
     await approvals.gate({
       actorId: tenant,
       botId,
-      toolRef: "mail/send",
+      toolRef,
       effect: "send",
       scope: "send",
       destructive: true,
+      ...(connector ? { subject: { connector: true } } : {}),
       args,
     });
     sent.push(args);
@@ -191,11 +247,29 @@ async function world(name: string) {
   const approved = async (
     asker: AuditInitiator = PERSON_INITIATOR,
     decision: "allow_once" | "deny" = "allow_once",
-    byApp = false,
+    byApp: boolean | "host" | "host_write" | "connector_host" = false,
   ) => {
     const toolCallId = randomUUID();
-    const args = byApp ? { to: "a@example.test" } : { command: COMMAND };
-    const toolName = byApp ? "mail_send" : "computer_run_command";
+    const isHost = byApp === "host" || byApp === "host_write";
+    const isConnector = byApp === true || byApp === "connector_host";
+    const args =
+      byApp === "host"
+        ? { grantId: hostGrantId, command: COMMAND }
+        : byApp === "host_write"
+          ? { grantId: hostGrantId, path: ".env", content: "TOKEN=1" }
+          : isConnector
+            ? { to: "a@example.test" }
+            : { command: COMMAND };
+    const toolName =
+      byApp === "host"
+        ? "host_run_command"
+        : byApp === "host_write"
+          ? "host_write_file"
+          : byApp === "connector_host"
+            ? "mcp__host__run_command"
+            : byApp
+              ? "mail_send"
+              : "computer_run_command";
     const context: ApprovalContinuation = {
       runId: randomUUID(),
       threadId,
@@ -224,13 +298,20 @@ async function world(name: string) {
       forwardedProps: {},
       initiator: asker,
     };
-    const tool = (await computerTools(tenant, botId, asker)).find(
-      ({ definition }) => definition.name === "computer_run_command",
-    );
+    const tool = isHost
+      ? hostToolsFor({ actorId: tenant, botId, initiator: asker }).find(
+          ({ name: n }) => n === toolName,
+        )
+      : (await computerTools(tenant, botId, asker)).find(
+          ({ definition }) => definition.name === "computer_run_command",
+        );
     const id = await as(() =>
       withApprovalContext(context, async () => {
         try {
-          if (byApp) await send(args);
+          if (byApp === "connector_host")
+            await send(args, "host/run_command", true);
+          else if (byApp === true) await send(args, "mail/send", true);
+          else if (isHost) await tool?.execute(args);
           else
             await tool?.execute(args, {
               toolCallId,
@@ -255,8 +336,9 @@ async function world(name: string) {
     sourceFor: async () => ({}),
     gate: approvals.gate,
     computerTools,
-    hostTools: () => [],
-    callTool: ({ args }: { args: unknown }) => send(args),
+    hostTools: hostToolsFor,
+    callTool: ({ ref, args }: { ref: string; args: unknown }) =>
+      send(args, ref, true),
     credentialActorFor: async (actor: string) => actor,
     coordinationCall: async () => null,
     answer: () => "",
@@ -332,6 +414,16 @@ async function world(name: string) {
           giveUpWaiting(transaction, tenant, { cardIn: [threadId] }),
         ),
       ),
+    /** 「换电脑」 on the card that asked for the computer. */
+    moved: () =>
+      as(() =>
+        database.transaction((transaction) =>
+          giveUpWaiting(transaction, tenant, {
+            cardIn: [threadId],
+            deviceId: "new",
+          }),
+        ),
+      ),
     /** As 「停止」 on 「动态」 does it, on a task handed on. */
     stopTurn: (turn: string) =>
       as(() =>
@@ -373,6 +465,9 @@ async function world(name: string) {
     turnComes,
     turns,
     comesOnline,
+    connectHost,
+    withHostPoller,
+    hostRan,
     ran,
     sent,
     said,
@@ -384,6 +479,7 @@ async function world(name: string) {
 const WHY = {
   stop: "你就按了停止",
   later: "你就选了先不连接电脑",
+  moved: "你就改用了另一台电脑",
   pause: "这位员工就被暂停了",
   cancel: "这件活就取消或换人接手了",
   handOver: "这件活就取消或换人接手了",
@@ -592,3 +688,71 @@ for (const how of WAYS)
       `这一步已经执行了，之后${WHY[how]}，所以没有接着做后面的。`,
     ]);
   });
+
+for (const kind of ["host", "host_write"] as const)
+  for (const how of ["later", "moved"] as const)
+    test(`a ${kind} action, approved and then ${how} before its turn came: not carried out`, async () => {
+      const here = await world(`${kind}-${how}`);
+      here.connectHost();
+      const id = await here.approved(PERSON_INITIATOR, "allow_once", kind);
+      await settle(5);
+      await here.back[how]();
+      await here.withHostPoller(() => here.turnComes(id));
+      expect(here.hostRan).toEqual([]);
+      expect(here.continued).toEqual([]);
+      expect(here.said).toEqual([
+        `还没轮到这一步，${WHY[how]}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`,
+      ]);
+    });
+
+test("a computer command, approved and then moved to another computer before its turn came: not carried out", async () => {
+  const here = await world("computer-moved");
+  here.comesOnline();
+  const id = await here.approved();
+  await settle(5);
+  await here.back.moved();
+  await here.turnComes(id);
+  expect(here.ran).toEqual([]);
+  expect(here.continued).toEqual([]);
+  expect(here.said).toEqual([
+    `还没轮到这一步，${WHY.moved}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`,
+  ]);
+});
+
+test("a host action, approved and not taken back: carried out and the turn goes on", async () => {
+  const here = await world("host-kept");
+  here.connectHost();
+  const id = await here.approved(PERSON_INITIATOR, "allow_once", "host");
+  await here.withHostPoller(() => here.turnComes(id));
+  expect(here.hostRan).toEqual([COMMAND]);
+  expect(here.continued).toHaveLength(1);
+  expect(here.said).toEqual([]);
+});
+
+test("a connector tool whose server is named host, approved and then later or moved: carried out, for it needs no computer", async () => {
+  for (const how of ["later", "moved"] as const) {
+    const here = await world(`connector-host-${how}`);
+    const id = await here.approved(
+      PERSON_INITIATOR,
+      "allow_once",
+      "connector_host",
+    );
+    await settle(5);
+    await here.back[how]();
+    await here.turnComes(id);
+    expect(here.sent).toHaveLength(1);
+    expect(here.continued).toHaveLength(1);
+    expect(here.said).toEqual([]);
+  }
+});
+
+test("a non-computer app step, approved and then moved to another computer: carried out", async () => {
+  const here = await world("app-moved");
+  const id = await here.approved(PERSON_INITIATOR, "allow_once", true);
+  await settle(5);
+  await here.back.moved();
+  await here.turnComes(id);
+  expect(here.sent).toHaveLength(1);
+  expect(here.continued).toHaveLength(1);
+  expect(here.said).toEqual([]);
+});
