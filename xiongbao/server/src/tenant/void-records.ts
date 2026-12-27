@@ -405,9 +405,9 @@ export async function endGroupWaiting(
   database: Pick<Database, "select" | "update" | "delete">,
   userId: string,
   approvalId: string,
-): Promise<void> {
+): Promise<string[]> {
   const rows = await database
-    .select({ id: groupMessages.id })
+    .select({ id: groupMessages.id, channelId: groupMessages.channelId })
     .from(groupMessages)
     .innerJoin(
       groupMessagePrivate,
@@ -423,15 +423,27 @@ export async function endGroupWaiting(
         sql`${groupMessagePrivate.details}->>'approvalId' = ${approvalId}`,
       ),
     );
-  if (rows.length === 0) return;
+  if (rows.length === 0) return [];
   const ids = rows.map(({ id }) => id);
   await database
     .update(groupMessages)
     .set({ status: "failed", text: GROUP_WAITING_ENDED })
-    .where(among(groupMessages.id, ids));
+    .where(
+      and(
+        among(groupMessages.id, ids),
+        eq(groupMessages.ownerUserId, userId),
+        eq(groupMessages.status, "waiting"),
+      ),
+    );
   await database
     .delete(groupMessagePrivate)
-    .where(among(groupMessagePrivate.messageId, ids));
+    .where(
+      and(
+        among(groupMessagePrivate.messageId, ids),
+        eq(groupMessagePrivate.ownerUserId, userId),
+      ),
+    );
+  return [...new Set(rows.map(({ channelId }) => channelId))];
 }
 
 /**

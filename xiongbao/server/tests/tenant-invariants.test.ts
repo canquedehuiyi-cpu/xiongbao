@@ -181,9 +181,10 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
     "asAdminPlatform(": 4,
     'runAsTenant("platform"': 4,
   },
-  // Carrying on after an approval whose person is out: whether it was asked for in a group, by thread id
-  // alone, and ending the group's own waiting line for it, which that person can no longer see. The third
-  // ends the same line in a conversation's list (channels carry no tenant), by the run it names.
+  // Carrying on after an approval whose person is out or has left the group: whether it was asked for in
+  // a group, by thread id alone, and ending the group's own waiting line for it (strictly scoped to
+  // owner_user_id + approvalId + waiting), which that person can no longer see. The third ends the same
+  // line in a conversation's list (channels carry no tenant), by the run it names.
   "src/approvals/resume-sweep.ts": { 'runAsTenant("platform"': 3 },
   // M3: the second is prune of everybody's check-in ledger and pings (housekeeping).
   "src/audit-retention.ts": {

@@ -521,6 +521,7 @@ tests/granted-tools-destructive.test.ts
 tests/group-ask-person.integration.test.ts
 tests/group-auto-delivery.integration.test.ts
 tests/group-bots-change.integration.test.ts
+tests/group-continue-waiting-retry.integration.test.ts
 tests/group-conversations.integration.test.ts
 tests/group-conversations.test.ts
 tests/group-delegation-freed.integration.test.ts

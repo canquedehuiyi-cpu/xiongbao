@@ -37,6 +37,7 @@ import {
   automationFirings,
   automations,
   automationTriggers,
+  channels,
   computerWaits,
   groupTaskRuns,
   groupTaskTemplates,
@@ -100,6 +101,7 @@ afterAll(async () => {
         workItems,
       ])
         await database.delete(table).where(eq(table.tenantId, id));
+      await database.delete(channels).where(eq(channels.id, `c-${id}`));
       await database.delete(users).where(eq(users.id, id));
     }
   });
@@ -525,6 +527,13 @@ async function start(
     });
     if (approvalFirst) {
       const runRef = `automation_run_${firingId}`;
+      // The executor normally resolves a live channel before opening this card.
+      // A dangling channelRef represents a removed destination during approval.
+      await own(() =>
+        database
+          .insert(channels)
+          .values({ id: `c-${id}`, name: "发报价", description: "" }),
+      );
       await own(() =>
         board.opened({
           tenantId: id,
