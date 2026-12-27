@@ -366,8 +366,8 @@ export function GroupChat({ channelId }: { channelId: string }) {
   const landed = useRef(false);
   // Back in a conversation, so settings no longer offers the way back (the composer here has no channel).
   useEffect(() => {
-    takeReturnPoint();
-  }, []);
+    if (me?.id) takeReturnPoint({ accountId: me.id });
+  }, [me?.id]);
   const newest = messages.at(-1);
   const newestIsMine = newest !== undefined && newest.ownerUserId === me?.id;
   const lastKey = `${messages.length}:${newest?.status ?? ""}`;
@@ -425,7 +425,9 @@ export function GroupChat({ channelId }: { channelId: string }) {
               <GroupLine
                 key={message.id}
                 message={message}
-                onLeave={() => saveReturnPoint(channelId)}
+                onLeave={() => {
+                  if (me?.id) saveReturnPoint(channelId, { accountId: me.id });
+                }}
                 name={
                   message.agentId
                     ? (names.get(message.agentId) ?? "一位员工")

@@ -1685,9 +1685,13 @@ export function ChannelChat({
       }
       // 尚未收到 RUN_STARTED 时的 503 属于网关明确拒收，允许后续人工发送顺带携带，但仍不自动重发。
       const preRun503 = !startedOnServer && status === 503;
+      const explicitlyRefused =
+        !startedOnServer &&
+        laterRun &&
+        NOT_BEGUN.includes((options?.rawError as { code?: unknown })?.code);
       turnFailure.current = message;
       turnFailureMeta.current = {
-        outcome: preRun503 ? "unsent" : "unknown",
+        outcome: preRun503 || explicitlyRefused ? "unsent" : "unknown",
         holdStandalone: !preRun503,
         accountCut: false,
         ...(status !== undefined ? { httpStatus: status } : {}),
@@ -1990,13 +1994,19 @@ export function ChannelChat({
     (text: string, failed?: (how: SendFailure) => void) => {
       const words = { id: newId(), role: "user" as const, content: text };
       void sayRef.current(text, [], words).catch((error) => {
-        if (!(error instanceof NotHeardError)) return;
+        const how =
+          error instanceof NotHeardError
+            ? error.how
+            : error instanceof SendFailureError
+              ? error.outcome
+              : undefined;
+        if (!how) return;
         const target = agentRef.current;
-        if (error.how === "unsent")
+        if (how === "unsent")
           target.setMessages(
             target.messages.filter(({ id }) => id !== words.id),
           );
-        failed?.(error.how);
+        failed?.(how);
       });
     },
     [],
@@ -2076,6 +2086,7 @@ export function ChannelChat({
       threadId={channel.threadId}
     >
       <ConversationProvider
+        {...(accountId ? { accountId } : {})}
         ask={askFromComponent}
         channelId={channel.id}
         turn={turnEnd}

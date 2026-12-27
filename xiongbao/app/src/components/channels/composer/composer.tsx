@@ -61,7 +61,6 @@ import {
   canSendDraft,
   clearStashedDraft,
   enforceSingleAgent,
-  peekReturnPoint,
   readStashedDraft,
   stashDraft,
   takeReturnPoint,
@@ -709,7 +708,7 @@ export function Composer({
         if (rowId !== undefined) uploadedRows.current.add(rowId);
       }
     }
-    if (peekReturnPoint(scope)?.channelId === channelId) takeReturnPoint(scope);
+    takeReturnPoint(scope);
   }, [channelId, restored, accountId, workspaceId]);
 
   /**
