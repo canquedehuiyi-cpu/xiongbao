@@ -22,6 +22,7 @@ import type { Database } from "../db/client";
 import {
   approvalRequests,
   groupBotThreads,
+  groupMessages,
   intelligenceChannelMappings,
   responsibilities,
   responsibilityRuns,
@@ -871,7 +872,14 @@ export function createApprovalResumeTick(deps: {
                   .from(groupBotThreads)
                   .where(eq(groupBotThreads.threadId, action.threadId))
                   .limit(1);
-                return thread !== undefined;
+                if (thread) return true;
+                // A Bot removed from a group drops its `group_bot_threads` row while its messages stay.
+                const [message] = await database
+                  .select({ id: groupMessages.id })
+                  .from(groupMessages)
+                  .where(eq(groupMessages.threadId, action.threadId))
+                  .limit(1);
+                return message !== undefined;
               });
             /*
              * A banned person's decision is closed without its turn, so what waited on it is closed
@@ -883,6 +891,7 @@ export function createApprovalResumeTick(deps: {
               action: ApprovalAction,
               reason: string,
               groupReason = reason,
+              options?: { closeCards?: boolean },
             ): Promise<{ inGroup: boolean }> => {
               const { approvalId } = input;
               const ended = {
@@ -891,7 +900,7 @@ export function createApprovalResumeTick(deps: {
                 waiting: null,
                 finishedAt: new Date(),
               };
-              await database
+              const closedGoals = await database
                 .update(responsibilityRuns)
                 .set(ended)
                 .where(
@@ -899,8 +908,9 @@ export function createApprovalResumeTick(deps: {
                     eq(responsibilityRuns.status, "waiting"),
                     sql`${responsibilityRuns.waiting}->>'approvalId' = ${approvalId}`,
                   ),
-                );
-              await database
+                )
+                .returning({ id: responsibilityRuns.id });
+              const closedRoutines = await database
                 .update(routineRuns)
                 .set(ended)
                 .where(
@@ -908,13 +918,38 @@ export function createApprovalResumeTick(deps: {
                     eq(routineRuns.status, "waiting"),
                     sql`${routineRuns.waiting}->>'approvalId' = ${approvalId}`,
                   ),
-                );
+                )
+                .returning({ id: routineRuns.id });
               const closed = await groupConversations.endWaiting?.(
                 approvalId,
                 groupReason,
               );
               await answerCrew(approvalId, { error: reason });
               await settleFiring(action.continuation?.initiator, reason);
+              if (options?.closeCards !== false) {
+                const { continuation } = action;
+                const refs = new Set<string>(
+                  [
+                    ...closedGoals.map(({ id }) => id),
+                    ...closedRoutines.map(({ id }) => id),
+                    firingOfInitiator(continuation?.initiator),
+                    continuation?.cardRef,
+                    continuation?.runId,
+                  ].filter((ref): ref is string => Boolean(ref)),
+                );
+                for (const runRef of refs)
+                  await deps.board
+                    ?.finished({
+                      tenantId: action.actorId,
+                      runRef,
+                      stopped: true,
+                      onlyUnsettled: true,
+                      keepFailed: true,
+                    })
+                    .catch((error) =>
+                      console.error("task projection failed", error),
+                    );
+              }
               // Also where its line could not be ended: a person who is out has left the groups they
               // shared. A Bot's thread there is read by nobody but the Bot, for its next round.
               return {
@@ -1003,6 +1038,7 @@ export function createApprovalResumeTick(deps: {
                 action,
                 voided ?? WAITING_ACCESS_REVOKED,
                 GROUP_WAITING_ENDED,
+                { closeCards: false },
               );
               if (!voided) {
                 const { runId } = action.continuation ?? {};
@@ -1046,17 +1082,6 @@ export function createApprovalResumeTick(deps: {
                 ) {
                   const reason = CALLED_OFF_REASONS[became];
                   await endWaiters(action, reason);
-                  if (continuation)
-                    await deps.board
-                      ?.finished({
-                        tenantId: action.actorId,
-                        runRef: continuation.cardRef ?? continuation.runId,
-                        stopped: true,
-                        onlyUnsettled: true,
-                      })
-                      .catch((error) =>
-                        console.error("task projection failed", error),
-                      );
                   return reason;
                 }
                 /*
