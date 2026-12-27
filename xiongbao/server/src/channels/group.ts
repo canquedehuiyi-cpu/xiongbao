@@ -84,7 +84,9 @@ import {
   groupMessagePrivate,
   groupMessages,
 } from "../db/schema/group";
+import { tasks } from "../db/schema/tasks";
 import { TEAM_TENANT } from "../db/schema/tenant";
+import { threads } from "../db/schema/threads";
 import { workItems } from "../db/schema/work";
 import {
   CONSENT_UNREAD_MESSAGE,
@@ -342,6 +344,14 @@ export type GroupStore = {
     ownerUserId: string,
     threadId: string,
   ): Promise<{ id: string; channelId: string; agentId: string } | null>;
+  /** Whether a channel still exists and has not been soft-deleted. */
+  isChannelLive?(channelId: string): Promise<boolean>;
+  /** Whether the run's task card points at a channel that has been soft-deleted or hard-deleted. */
+  isChannelGoneForRun?(
+    ownerUserId: string,
+    runRef: string,
+    threadId?: string,
+  ): Promise<boolean>;
   /**
    * The peers among `peers` this conversation already lets this Bot hand work to without a new
    * approval: the framing says how to reach a peer, and a handoff the person has already allowed is
@@ -1329,6 +1339,43 @@ export function createGroupStore(
           };
         }),
       );
+    },
+    async isChannelLive(channelId) {
+      const [channel] = await database
+        .select({ id: channels.id })
+        .from(channels)
+        .where(and(eq(channels.id, channelId), isNull(channels.deletedAt)))
+        .limit(1);
+      return channel !== undefined;
+    },
+    async isChannelGoneForRun(ownerUserId, runRef, threadId) {
+      if (!ownerUserId || ownerUserId === "platform" || !runRef) return false;
+      return asPlatform(async () => {
+        const [card] = await database
+          .select({ channelRef: tasks.channelRef })
+          .from(tasks)
+          .where(
+            and(
+              eq(tasks.tenantId, ownerUserId),
+              or(eq(tasks.runRef, runRef), eq(tasks.activeRunRef, runRef)),
+            ),
+          )
+          .limit(1);
+        if (!card?.channelRef || card.channelRef === threadId) return false;
+        const [channel] = await database
+          .select({ id: channels.id, deletedAt: channels.deletedAt })
+          .from(channels)
+          .where(eq(channels.id, card.channelRef))
+          .limit(1);
+        if (channel) return channel.deletedAt !== null;
+        // Not a channel row: could be a handoff/delivery card carrying another thread id.
+        const [thread] = await database
+          .select({ id: threads.id })
+          .from(threads)
+          .where(eq(threads.id, card.channelRef))
+          .limit(1);
+        return thread === undefined;
+      });
     },
     async delegationFreed(input) {
       return readDelegationFreed(database, input);
@@ -3116,17 +3163,19 @@ export function createGroupConversations(deps: {
       options?: {
         /** The turn's thread id, when known, so a closed or inaccessible group row never detaches into `run()`. */
         threadId?: string;
+        /** The turn's task card run ref, when known, so a hard-deleted channel never detaches into `run()`. */
+        runRef?: string;
         /** Whether `run` has actually started (`onStarted`). False keeps the row `waiting` across retries. */
         hasStarted?: () => boolean;
       },
     ): Promise<{ replyText: string; stopped?: true }> {
       const row = await deps.store.waitingFor(approvalId);
       if (!row?.agentId) {
+        const ownerUserId = currentTenant();
         if (
           options?.threadId &&
           (await deps.store.isGroupThread?.(options.threadId))
         ) {
-          const ownerUserId = currentTenant();
           const closed = await deps.store.closeUnseenWaiting?.(
             approvalId,
             ownerUserId,
@@ -3141,6 +3190,24 @@ export function createGroupConversations(deps: {
             );
             await announceTranscript(closed.channelId).catch(() => undefined);
           }
+          return { replyText: "", stopped: true };
+        }
+        if (
+          options?.runRef &&
+          (await deps.store.isChannelGoneForRun?.(
+            ownerUserId,
+            options.runRef,
+            options.threadId,
+          ))
+        ) {
+          await deps.board
+            ?.finished({
+              tenantId: ownerUserId,
+              runRef: options.runRef,
+              failed: true,
+              keepFailed: true,
+            })
+            .catch(() => undefined);
           return { replyText: "", stopped: true };
         }
         return run();
@@ -3283,7 +3350,11 @@ export function createGroupConversations(deps: {
         // 行变成失败了：开着的群页面同样要重读，才看得到这一轮没做完。
         await announceTranscript(row.channelId).catch(() => undefined);
       };
-      if (!(await deps.store.bots(row.channelId)).includes(agentId)) {
+      if (
+        (deps.store.isChannelLive &&
+          !(await deps.store.isChannelLive(row.channelId))) ||
+        !(await deps.store.bots(row.channelId)).includes(agentId)
+      ) {
         await endUnfinished(GROUP_WAITING_ENDED);
         return { replyText: "", stopped: true };
       }

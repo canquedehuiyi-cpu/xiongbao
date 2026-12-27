@@ -635,6 +635,7 @@ export function createApprovalResumeTick(deps: {
                     }),
                   {
                     threadId: snapshot.threadId,
+                    runRef: snapshot.cardRef ?? snapshot.runId,
                     ...(abandoning ? {} : { hasStarted: () => turn.started }),
                   },
                 );

@@ -8,7 +8,10 @@ import { createApprovalStore } from "../src/approvals/store";
 import {
   approvalRequests,
   channelMemberships,
+  channels,
+  groupBotThreads,
   groupMessagePrivate,
+  groupMessages,
   tasks,
   users,
   workItems,
@@ -37,7 +40,6 @@ async function addColleague() {
       id,
       email,
       name: "Colleague",
-      role: "user",
     }),
   );
   return { id, email };
@@ -460,6 +462,125 @@ describe("group continueWaiting retry and removal consistency", () => {
     expect(await s.privateCount()).toBe(0);
     expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
     expect(s.announced).toHaveLength(1);
+  }, 30_000);
+
+  test("soft-deleted group refuses continuation and closes waiting row and card", async () => {
+    const s = await setupSharedGroup();
+    const tick = s.makeTick(async ({ onStarted }) => {
+      onStarted?.();
+      return { replyText: "PRIVATE_SECRET_RESULT" };
+    });
+
+    await asPlatform(() =>
+      database
+        .update(channels)
+        .set({ deletedAt: new Date() })
+        .where(eq(channels.id, s.g.channel.id)),
+    );
+    for (let i = 0; i < 200; i += 1) {
+      const [row] = await asPlatform(() =>
+        database
+          .select({ deletedAt: channels.deletedAt })
+          .from(channels)
+          .where(eq(channels.id, s.g.channel.id)),
+      );
+      if (row?.deletedAt) break;
+      await Bun.sleep(10);
+    }
+
+    await s.runTick(tick);
+    expect(s.counts()).toEqual({
+      shareCalls: 0,
+      runnerCalls: 0,
+      startedCalls: 0,
+      executedCount: 0,
+    });
+    expect(await s.g.lines(s.key)).toMatchObject([
+      { status: "failed", text: GROUP_WAITING_ENDED },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    expect(await s.approvalStatus()).toBe("completed");
+    expect(s.announced).toHaveLength(1);
+  }, 30_000);
+
+  test("direct continueWaiting on a soft-deleted group refuses continuation via isChannelLive", async () => {
+    const s = await setupSharedGroup();
+    await asPlatform(() =>
+      database
+        .update(channels)
+        .set({ deletedAt: new Date() })
+        .where(eq(channels.id, s.g.channel.id)),
+    );
+    for (let i = 0; i < 200; i += 1) {
+      const [row] = await asPlatform(() =>
+        database
+          .select({ deletedAt: channels.deletedAt })
+          .from(channels)
+          .where(eq(channels.id, s.g.channel.id)),
+      );
+      if (row?.deletedAt) break;
+      await Bun.sleep(10);
+    }
+
+    let ran = 0;
+    const outcome = await runAsTenant(s.w.id, () =>
+      s.g.groups.continueWaiting(s.approvalId, async () => {
+        ran += 1;
+        return { replyText: "PRIVATE_SECRET_RESULT" };
+      }),
+    );
+    expect(ran).toBe(0);
+    expect(outcome).toEqual({ replyText: "", stopped: true });
+    expect(await s.g.lines(s.key)).toMatchObject([
+      { status: "failed", text: GROUP_WAITING_ENDED },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    expect(s.announced).toHaveLength(1);
+  }, 30_000);
+
+  test("hard-deleted group with no group_messages or group_bot_threads refuses continuation via task card channelRef", async () => {
+    const s = await setupSharedGroup();
+    const tick = s.makeTick(async ({ onStarted }) => {
+      onStarted?.();
+      return { replyText: "PRIVATE_SECRET_RESULT" };
+    });
+
+    await asPlatform(() =>
+      database.delete(channels).where(eq(channels.id, s.g.channel.id)),
+    );
+    let remainingMessages: { id: string }[] = [];
+    let remainingThreads: { threadId: string }[] = [];
+    for (let i = 0; i < 200; i += 1) {
+      remainingMessages = await asPlatform(() =>
+        database
+          .select({ id: groupMessages.id })
+          .from(groupMessages)
+          .where(eq(groupMessages.channelId, s.g.channel.id)),
+      );
+      remainingThreads = await asPlatform(() =>
+        database
+          .select({ threadId: groupBotThreads.threadId })
+          .from(groupBotThreads)
+          .where(eq(groupBotThreads.channelId, s.g.channel.id)),
+      );
+      if (remainingMessages.length === 0 && remainingThreads.length === 0)
+        break;
+      await Bun.sleep(10);
+    }
+    expect(remainingMessages).toHaveLength(0);
+    expect(remainingThreads).toHaveLength(0);
+
+    await s.runTick(tick);
+    expect(s.counts()).toEqual({
+      shareCalls: 0,
+      runnerCalls: 0,
+      startedCalls: 0,
+      executedCount: 1,
+    });
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    expect(await s.approvalStatus()).toBe("completed");
   }, 30_000);
 
   test("non-group continuation with unknown threadId still runs normally", async () => {

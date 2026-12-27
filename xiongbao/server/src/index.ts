@@ -2321,7 +2321,10 @@ await startupLifecycle.run(async (startup) => {
             messageId: input.messageId,
           },
         }),
-      { threadId: input.snapshot.threadId },
+      {
+        threadId: input.snapshot.threadId,
+        runRef: input.snapshot.cardRef ?? input.snapshot.runId,
+      },
     );
   /** What a carried-on turn said, written into the conversation it belongs to. */
   const recordWaitReply = async ({
