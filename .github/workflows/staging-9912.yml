@@ -1,0 +1,112 @@
+name: Staging image 9912a368
+on:
+  push:
+    branches: ['codex/staging-image-9912a368']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+    working-directory: xiongbao
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 9912a368080d4b09543a418f97ae5b964133b321
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: docker build -f Dockerfile -t xiongbao:trackb .
+      # Each scan runs to the end and the verdict comes after, so one CI round shows every word list.
+      - name: Brand scan - image files, env, labels
+        id: scan_image
+        continue-on-error: true
+        run: |
+          docker run --rm --entrypoint sh xiongbao:trackb -c 'find / -xdev \( -path /proc -o -path /sys \) -prune -o -print' > "$RUNNER_TEMP/image-files.txt"
+          docker inspect xiongbao:trackb > "$RUNNER_TEMP/image-config.json"
+          rc=0
+          bun scripts/brand/scan-artifact.ts --kind image-files --input "$RUNNER_TEMP/image-files.txt" --allowlist app/tests/brand-artifacts/image-files.json --summary "$GITHUB_STEP_SUMMARY" || rc=1
+          bun scripts/brand/scan-artifact.ts --kind image-config --input "$RUNNER_TEMP/image-config.json" --allowlist app/tests/brand-artifacts/image-config.json --summary "$GITHUB_STEP_SUMMARY" || rc=1
+          exit "$rc"
+      # The s6 oneshot that writes the image's defaults and refuses settings still under their names before
+      # v0.2.16 only reads and writes files: on the host as the runner's own user, and in the image as root.
+      - name: env-defaults oneshot
+        run: |
+          sh docker/tests/env-defaults.test.sh
+          docker run --rm --user root --entrypoint /bin/sh -v "$PWD:/repo:ro" xiongbao:trackb /repo/docker/tests/env-defaults.test.sh
+      # The check that refuses a volume whose v0.2.16 migration never finished (its in-progress record, or names
+      # other than xiongbao), in the image's own shell: as root, as migrate.sh runs it, and as the image's
+      # postgres user. The upgrade of a v0.2.16 volume itself is rehearsed with v0.2.16's real image in
+      # upgrade-rehearsal.yml; a new volume's first and second boot are in image-smoke.sh.
+      - name: upgrade gate
+        run: |
+          docker run --rm --user root --entrypoint /bin/sh -v "$PWD:/repo:ro" xiongbao:trackb /repo/docker/tests/upgrade-gate.test.sh
+          docker run --rm --user postgres --entrypoint /bin/sh -v "$PWD:/repo:ro" xiongbao:trackb /repo/docker/tests/upgrade-gate.test.sh
+      # The per-employee root helper creates users, so it is tested as root inside the image.
+      - name: xb-bot helper (per-employee users)
+        run: docker run --rm --user root --entrypoint /bin/sh -v "$PWD/docker/tests:/t:ro" xiongbao:trackb /t/xb-bot.test.sh
+      # The documents toolchain, as the default employee: docx, xlsx, pptx and PDF with Chinese, read back.
+      - name: documents toolchain self-check (as pwuser)
+        run: docker run --rm --user pwuser --entrypoint python3 xiongbao:trackb /opt/docs-toolchain/selfcheck.py --require-pandoc --require-soffice
+      # Two employees cannot read each other's files, and a stopped command ends within 10 seconds.
+      - name: per-employee users smoke
+        env:
+          EVIDENCE_DIR: ${{ runner.temp }}/delivery-evidence
+        run: bash scripts/ci/per-bot-users-smoke.sh xiongbao:trackb
+      - name: DoD-2 and DoD-3 (no provider credentials)
+        env:
+          EVIDENCE_DIR: ${{ runner.temp }}/delivery-evidence
+        run: bash scripts/ci/image-smoke.sh xiongbao:trackb
+      - name: Brand scan - startup log (words only)
+        id: scan_logs
+        continue-on-error: true
+        run: bun scripts/brand/scan-artifact.ts --kind web --input "$RUNNER_TEMP/delivery-evidence/startup.log" --allowlist app/tests/brand-artifacts/image-logs.json --summary "$GITHUB_STEP_SUMMARY"
+      - name: Brand scans verdict
+        if: always()
+        env:
+          IMAGE_SCAN: ${{ steps.scan_image.outcome }}
+          LOG_SCAN: ${{ steps.scan_logs.outcome }}
+        run: |
+          echo "image files/env/labels: $IMAGE_SCAN; startup log: $LOG_SCAN"
+          test "$IMAGE_SCAN" != failure && test "$LOG_SCAN" != failure
+      - name: Print container logs (credentials masked)
+        if: failure()
+        run: |
+          for f in startup owner auth recreated; do
+            bash scripts/ci/print-diagnostics.sh "$RUNNER_TEMP/delivery-evidence/$f.log" || true
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: image-evidence
+          path: ${{ runner.temp }}/delivery-evidence/
+          if-no-files-found: error
+      - name: Verify the complete image with an isolated account upgrade
+        run: |
+          set -euo pipefail
+          old=ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:18d55371a38b3f54fb268f144c8ca786f491bf91a03ceca0df129dec6ccf297b
+          docker pull -q "$old"
+          export E2E_CHROME_PATH="$(command -v google-chrome-stable || command -v google-chrome)"
+          bun scripts/ci/account-rehearsal.ts "$old" xiongbao:trackb "$RUNNER_TEMP/rehearsal/image"
+      - name: Export verified full staging image
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 9912a368080d4b09543a418f97ae5b964133b321
+          mkdir "$RUNNER_TEMP/stage"
+          cd "$RUNNER_TEMP/stage"
+          docker tag xiongbao:trackb xiongbao-test:rc-9912a368
+          docker inspect -f '{{.Id}}' xiongbao-test:rc-9912a368 > IMAGE
+          docker save xiongbao-test:rc-9912a368 | gzip -1 > employee-9912a368.tar.gz
+          sha256sum employee-9912a368.tar.gz > SHA256SUMS
+          cat IMAGE SHA256SUMS
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: staging-9912a368
+          path: ${{ runner.temp }}/stage/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
