@@ -7,7 +7,7 @@ import {
   test,
 } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { cleanup, waitFor } from "@testing-library/react";
+import { act, cleanup, waitFor } from "@testing-library/react";
 import { text } from "prompt-area/helpers";
 import {
   clearStashedDraft,
@@ -15,6 +15,7 @@ import {
   stashDraft,
   takeReturnPoint,
 } from "@/components/channels/composer/draft";
+import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { queryClient } from "@/query-client";
 import { USER } from "./parity/fixtures";
 import { OfflineWebSocket, renderAt } from "./settings-audience-kit";
@@ -55,6 +56,24 @@ const bars = (container: HTMLElement) => [
     "[data-slot=return-to-conversation]",
   ),
 ];
+
+test(
+  "a mounted settings page drops the previous account's return link on switch",
+  async () => {
+    saveReturnPoint("c1", scope);
+    const { container } = await renderAt("/settings", "team-member");
+    await waitFor(() => expect(bars(container)).toHaveLength(1));
+    await act(async () => {
+      queryClient.setQueryData(currentUserQueryOptions().queryKey, {
+        ...USER,
+        id: "other-account",
+        role: "user",
+      });
+    });
+    await waitFor(() => expect(bars(container)).toHaveLength(0));
+  },
+  PAGE_MS,
+);
 
 test.each([
   "/settings",
