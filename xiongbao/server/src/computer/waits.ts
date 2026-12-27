@@ -1,9 +1,12 @@
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
+import { workVoided } from "../agents/lifecycle";
 import type { Database } from "../db/client";
 import { computerWaits } from "../db/schema/computer-waits";
 import { consentGiven } from "../legal/gate";
-import { runAsTenant } from "../tenant/context";
+import { accessLost, accessNotRevoked } from "../tenant/access";
+import { runAsTenant, runWaitingAsTenant } from "../tenant/context";
 import { withWorkSignIn } from "../tenant/sign-in-frame";
+import { workingFrom } from "../tenant/working-since";
 import { conversationBusy } from "../threads/one-at-a-time";
 import { carriedOn } from "../threads/stopped-runs";
 import { endsWaitAtCut } from "./account-cut";
@@ -49,7 +52,8 @@ export type ComputerWaitStore = {
   /**
    * Write a wait down, in the owner's frame. Nothing is written, and undefined answered, for a turn the
    * cut of its person's 熊宝 account has ended: a tool may still be waiting after the turn's own time
-   * limit, where the cut neither reaches it nor finds a wait to take back.
+   * limit, where the cut neither reaches it nor finds a wait to take back. Nor for one whose person's
+   * whole account was disabled since it began, back already or not: what it left is void.
    */
   open(input: {
     ownerUserId: string;
@@ -67,6 +71,11 @@ export type ComputerWaitStore = {
   held(id: string): Promise<boolean>;
   /** Take the waits that are due, from every tenant, for the sweep. */
   claimDue(input: { limit: number }): Promise<ComputerWaitRecord[]>;
+  /**
+   * Write down since when a taken wait is over (`overSince`, in what it goes on as): a computer says it
+   * of a handover alone, and only until it starts anew. The first time counts, however long the turn waits.
+   */
+  foundOver(wait: ComputerWaitRecord, overSince: string): Promise<void>;
   /** The person has not answered yet: give it back, without counting a try. */
   release(id: string): Promise<void>;
   /** The turn could not be carried on: give it back and count it. True when that was the last try. */
@@ -82,8 +91,9 @@ export function createComputerWaitStore(
   const graceMs = options.graceMs ?? WAIT_GRACE_MS;
   return {
     async open(input) {
+      const { ownerUserId, continuation } = input;
+      if (await accessLost(database, ownerUserId)) return undefined;
       return database.transaction(async (transaction) => {
-        const { ownerUserId, continuation } = input;
         if (await endsWaitAtCut(transaction, ownerUserId, continuation))
           return undefined;
         const [row] = await transaction
@@ -135,6 +145,7 @@ export function createComputerWaitStore(
           .where(
             and(
               sql`${computerWaits.createdAt} <= now() - (${graceMs} * interval '1 millisecond')`,
+              accessNotRevoked(computerWaits.ownerUserId),
               // Looking at a cloud computer starts it, so it waits for its person to agree to the terms.
               consentGiven(computerWaits.tenantId),
               or(
@@ -158,6 +169,15 @@ export function createComputerWaitStore(
           .where(inArray(computerWaits.id, due))
           .returning();
       });
+    },
+    async foundOver({ id, continuation }, overSince) {
+      await database
+        .update(computerWaits)
+        // Written whole: the column holds a JSON string, which `||` would make a list of.
+        .set({ continuation: { ...(continuation as object), overSince } })
+        .where(
+          and(eq(computerWaits.id, id), eq(computerWaits.status, "resuming")),
+        );
     },
     async release(id) {
       await database
@@ -219,7 +239,8 @@ export type WaitGateway = Pick<ComputerGateway, "control" | "snapshot">;
 
 export type Reading =
   | { open: true }
-  | { open: false; result: Record<string, unknown> };
+  /** `handedBackAt`: when the person was done, where they said so and the computer says when. */
+  | { open: false; result: Record<string, unknown>; handedBackAt?: string };
 
 /**
  * What the Bot is told when the person hands control back after doing what it asked. The same words the
@@ -234,6 +255,10 @@ export function handedBack(reason: string): string {
     "person, in one short sentence, what you are doing next; if nothing is left to do, tell them it is done."
   );
 }
+
+/** A computer's own clock may be ahead: a moment it gives is never after now. */
+const notAhead = (at: string) =>
+  Date.parse(at) > Date.now() ? new Date().toISOString() : at;
 
 /** Where a takeover request stands: still with the person, or over, and what the Bot is told if so. */
 export async function readHandoff(
@@ -267,6 +292,9 @@ export async function readHandoff(
         ...snapshot,
         requestId: request.id,
       },
+      ...(current.finishedAt && !current.leftOpen
+        ? { handedBackAt: notAhead(current.finishedAt) }
+        : {}),
     };
   }
   return {
@@ -321,7 +349,11 @@ export function pause(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export type Waited =
-  | { kind: "answered"; result: Record<string, unknown> }
+  | {
+      kind: "answered";
+      result: Record<string, unknown>;
+      handedBackAt?: string;
+    }
   | { kind: "stopped" }
   | { kind: "timeout" };
 
@@ -349,7 +381,13 @@ export async function waitForPerson(options: {
       // An answer that came with the turn's last moment is left to the durable wait: this turn has no
       // time left to go on with it.
       if (!reading.open && !timeUp?.aborted)
-        return { kind: "answered", result: reading.result };
+        return {
+          kind: "answered",
+          result: reading.result,
+          ...(reading.handedBackAt
+            ? { handedBackAt: reading.handedBackAt }
+            : {}),
+        };
     } catch {
       // Asked again below.
     }
@@ -371,7 +409,13 @@ export async function waitForPerson(options: {
 export function createComputerWaitSweep(deps: {
   store: ComputerWaitStore;
   gateway: WaitGateway & Pick<ComputerGateway, "seatFor">;
-  resume: (wait: ComputerWaitRecord, content: string) => Promise<void>;
+  resume: (
+    wait: ComputerWaitRecord,
+    content: string,
+    handedBackAt: string | undefined,
+    /** When the wait was over, whichever way: what its person took back since does not go on. */
+    overSince: string,
+  ) => Promise<void>;
   /** How many due waits one tick looks at. */
   batch?: number;
   log?: (line: Record<string, unknown>) => void;
@@ -384,7 +428,9 @@ export function createComputerWaitSweep(deps: {
       const due = await deps.store.claimDue({ limit: deps.batch ?? 10 });
       const started: Promise<void>[] = [];
       for (const wait of due) {
-        const one = runAsTenant(wait.tenantId, async () => {
+        const { tenantId, createdAt } = wait;
+        // The computer is read over the network: the person may be out and back in meanwhile.
+        const one = runWaitingAsTenant(tenantId, createdAt, async () => {
           let reading: Reading;
           try {
             const seat = await deps.gateway.seatFor(
@@ -407,23 +453,41 @@ export function createComputerWaitSweep(deps: {
             await deps.store.release(wait.id);
             return;
           }
+          const { result, handedBackAt } = reading;
+          const known = (wait.continuation as { overSince?: string } | null)
+            ?.overSince;
+          const overSince = known ?? handedBackAt ?? new Date().toISOString();
           try {
             // Reading the computer takes a while, and so does making the Bot ready: the wait may have been
             // ended in the meantime, and its person told that it does not go on. So it is asked again then.
             const ended = async () => !(await deps.store.held(wait.id));
             if (await ended()) return;
-            const { result } = reading;
+            if (!known) await deps.store.foundOver(wait, overSince);
             await withWorkSignIn(
               wait.ownerUserId,
               "unknown",
-              () => deps.resume(wait, JSON.stringify(result)),
+              () =>
+                deps.resume(
+                  wait,
+                  JSON.stringify(result),
+                  handedBackAt,
+                  overSince,
+                ),
               ended,
             );
             await deps.store.finish(wait.id);
             carriedOn(wait.id);
           } catch (error) {
-            // Another turn has the conversation: nothing ran, and it is no failed try.
-            if (conversationBusy(error)) {
+            // Not a try: their account is disabled now. It ends with its card as they come back
+            // (tenant/void-waiting.ts); one still here after that is given up like any other. Nor is one
+            // that found another turn in the conversation: nothing of it ran.
+            const { ownerUserId } = wait;
+            if (
+              conversationBusy(error) ||
+              (await workingFrom(ownerUserId, new Date(), () =>
+                workVoided(ownerUserId),
+              ))
+            ) {
               await deps.store.release(wait.id);
               return;
             }

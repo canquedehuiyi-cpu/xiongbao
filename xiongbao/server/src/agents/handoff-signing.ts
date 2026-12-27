@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { workingSince } from "../tenant/working-since";
 import { mintRunAssertion, type RunAssertion } from "./callback-token";
 import type { HandoffWork } from "./handoff-runner";
 
@@ -14,12 +15,14 @@ export function handoffDeliveryRunAssertion(
   runId: string,
   claim?: RunAssertion["handoff"],
 ): RunAssertion {
+  const acceptedAt = workingSince(work.actorId);
   return {
     botId: work.toBotId,
     actorId: work.actorId,
     runId,
     threadId: work.threadId,
     depth: work.depth,
+    ...(acceptedAt === undefined ? {} : { acceptedAt }),
     ...(work.initiator ? { initiator: work.initiator } : {}),
     ...(claim ? { handoff: claim } : {}),
   };

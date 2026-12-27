@@ -207,7 +207,7 @@ export function PostRoleCard() {
                 </ul>
                 {waiting.some((card) => card.accountPausedAt) ? (
                   <p className="mt-1 text-muted-foreground text-sm">
-                    已暂停的是熊宝账号停用或注销时停下的，没有员工会来领。可以在「设置
+                    已暂停的是账号停用或注销时停下的，没有员工会来领。还需要的话，撤掉它，再重新放一张；用熊宝账号登录过的，也可以在「设置
                     › 账户与外观」的「熊宝账号」里恢复。
                   </p>
                 ) : null}

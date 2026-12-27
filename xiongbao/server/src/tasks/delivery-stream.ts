@@ -51,6 +51,10 @@ export function ownDeliveryAccepted(events: readonly BaseEvent[]): boolean {
   return acceptedDeliveryIndex(events) >= 0;
 }
 
+/** 这一轮有没有把一个问题送到人那里（`ask_person`），不管问完又做了什么。 */
+export const ownQuestionPut = (events: readonly BaseEvent[]): boolean =>
+  resultIndexes(events, askedPerson).length > 0;
+
 /**
  * 这一轮把一个问题送到了人那里（`ask_person`），之后没有再干活，只等他答。问完又用了工具的，活还没干完。`elsewhere`：别处
  * 运行的员工问完停不停，我们管不到，它又开了口，说的可能是活，也不算；内置员工问完开口，说的就是那个问题。

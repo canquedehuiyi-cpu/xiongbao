@@ -64,8 +64,8 @@ function describe(link: AccountLink): string {
 }
 
 /**
- * 「熊宝账号」一节：把熊宝账号绑到现在登录着的账户上。部署没有接熊宝账号，或者本来就是用熊宝账号建的
- * 工作区，整节不画。
+ * 「熊宝账号」一节：把熊宝账号绑到现在登录着的账户上。部署没有接熊宝账号，整节不画；本来就是用熊宝账号建的
+ * 工作区，只在有暂停的任务要看时画。
  */
 export function XiongbaoAccountSection({
   onLeave = (address) => window.location.assign(address),
@@ -79,7 +79,8 @@ export function XiongbaoAccountSection({
   const settle = useMutation(settleAccountLinkMutationOptions(queryClient));
   const [open, setOpen] = useState(false);
   const link = query.data;
-  if (!offered || link?.native) return null;
+  if (!offered) return null;
+  if (link?.native) return <PausedWorkList alone />;
   // 还不知道要不要画：只留个位置，地址里带着 `#xiongbao-account` 的找得到。
   if (!link && !query.isError) return <div id="xiongbao-account" />;
   const notice =

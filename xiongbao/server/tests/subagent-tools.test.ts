@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { AbstractAgent } from "@ag-ui/client";
 import { type ChatCompletionRequest, LLMock } from "@copilotkit/aimock";
+import { OFFER_CONNECT_COMPUTER_TOOL } from "@xiongbao/shared/connect-computer";
 import { z } from "zod";
 import { OFFER_CHECK_IN_TOOL } from "../../shared/check-in-offer";
 import { SHOW_APP_ACCESS_TOOL } from "../../shared/connect-prompt";
@@ -88,7 +89,8 @@ const CATEGORY_OF: Record<string, string> = {
   list_follow_ups: "reminders",
   cancel_follow_up: "reminders",
   offer_check_in: "reminders",
-  show_app_access: "access card",
+  show_app_access: "app/PC card",
+  offer_connect_computer: "app/PC card",
   request_app_access: "app access",
   recall_personal_memory: "memory",
 };
@@ -107,6 +109,7 @@ const conversationTools = [
   "cancel_follow_up",
   OFFER_CHECK_IN_TOOL,
   SHOW_APP_ACCESS_TOOL,
+  OFFER_CONNECT_COMPUTER_TOOL,
 ];
 const workTools = [
   "web_fetch",

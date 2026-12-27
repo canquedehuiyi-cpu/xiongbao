@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import dgram from "node:dgram";
+import dns from "node:dns";
 import http, { request as namedHttpRequest } from "node:http";
 import http2 from "node:http2";
 import https, { get as namedHttpsGet } from "node:https";
@@ -268,8 +269,22 @@ describe("the test network guard lets the suite reach what the suite owns", () =
    */
   test("the configured database host, through a raw socket", async () => {
     const configured = process.env.TEST_DATABASE_URL;
+    const originalLookup = dns.lookup;
+    const lookedUp: string[] = [];
     process.env.TEST_DATABASE_URL =
       "postgres://u:p@db.xiongbao.home.arpa:5432/x";
+    dns.lookup = ((host: string, options: unknown, callback?: unknown) => {
+      lookedUp.push(host);
+      const done = (typeof options === "function" ? options : callback) as (
+        error: NodeJS.ErrnoException,
+      ) => void;
+      done(
+        Object.assign(new Error(`ENOTFOUND ${host}`), {
+          code: "ENOTFOUND",
+          hostname: host,
+        }),
+      );
+    }) as typeof dns.lookup;
     try {
       const { outcome, refused } = await plant(
         () =>
@@ -279,8 +294,11 @@ describe("the test network guard lets the suite reach what the suite owns", () =
       );
 
       expect(outcome).not.toContain(refusedCall);
+      expect(outcome).toContain("ENOTFOUND");
+      expect(lookedUp).toEqual(["db.xiongbao.home.arpa"]);
       expect(refused).toEqual([]);
     } finally {
+      dns.lookup = originalLookup;
       if (configured === undefined) delete process.env.TEST_DATABASE_URL;
       else process.env.TEST_DATABASE_URL = configured;
     }

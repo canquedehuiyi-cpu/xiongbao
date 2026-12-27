@@ -143,7 +143,8 @@ function runTsc(): string {
   const result = Bun.spawnSync({
     cmd: ["bunx", "tsc", "--noEmit", "--pretty", "false", "-p", project],
     cwd: REPO_ROOT,
-    env: withTypecheckHeap(),
+    // The combined server and test graph exceeds 4 GiB. Keep an explicit caller limit.
+    env: withTypecheckHeap(process.env, 6144),
     stdout: "pipe",
     stderr: "pipe",
   });

@@ -6,10 +6,12 @@ import {
 import { useEffect } from "react";
 import { PageShell } from "@/components/layout/page-shell";
 import {
+  SharedComputerNotice,
   TeamComputersSection,
   ThisComputerSections,
 } from "@/components/manage/computers-page";
 import { MyDevices } from "@/components/settings/my-devices";
+import { SettingsFold } from "@/components/settings/settings-fold";
 import { IdleComputersSection } from "@/components/settings/team/idle-computers-section";
 import { NetworkSection } from "@/components/settings/team/network-section";
 import {
@@ -21,7 +23,8 @@ import { useAnchorScroll } from "@/lib/settings/use-anchor-scroll";
 /**
  * 电脑与设备（spec §5.3.5）：本人配对的设备，个人版这台电脑上的员工浏览器和文件夹，团队版管理员的
  * 团队的电脑、网络和闲置电脑。原来分在「我的设备」、个人版的「电脑」、管理 › 电脑和企业管控四处。
- * 每节自己按受众决定画不画（`SettingsSection`）；我的设备人人都有，排第一。
+ * 每节自己按受众决定画不画（`SettingsSection`）；我的设备人人都有，排第一。团队的三节收在一起，多数时候管理员
+ * 来这一页也是看自己的电脑。
  */
 export const Route = createFileRoute("/_authed/settings/devices")({
   component: DevicesSettingsPage,
@@ -51,9 +54,12 @@ function useEditionComputerAnchor(audience: SettingsAudience): void {
   }, [audience.ready, audience.edition, audience.isAdmin, hash, navigate]);
 }
 
+/** 收起来的「团队的电脑与网络」里各节的锚点：旧链接带着它们来，那一组自己展开。 */
+const TEAM_COMPUTER_ANCHORS = ["team-computers", "network", "idle"] as const;
+
 /** 页面描述：人人有的一句，加上这个人在这页还能管的东西（读完受众之前只有第一句）。 */
 function descriptionFor(audience: SettingsAudience): string {
-  const own = "配对你自己的电脑，让员工在上面替你干活。";
+  const own = "看哪些电脑已经连接，员工能用它们做什么。";
   if (!audience.ready) return own;
   if (audience.edition === "personal") {
     return `${own}你也可以在这里停止或重置员工的浏览器，并选择员工能读取这台电脑上的哪些文件夹。`;
@@ -76,9 +82,17 @@ function DevicesSettingsPage() {
     >
       <MyDevices />
       <ThisComputerSections />
-      <TeamComputersSection />
-      <NetworkSection />
-      <IdleComputersSection />
+      <SettingsFold
+        anchors={TEAM_COMPUTER_ANCHORS}
+        audience={{ who: "team-admin", edition: "team" }}
+        description="只有管理员看得到。员工用的电脑、能连到哪里、闲置多久后停掉。"
+        notice={<SharedComputerNotice />}
+        title="团队的电脑与网络"
+      >
+        <TeamComputersSection />
+        <NetworkSection />
+        <IdleComputersSection />
+      </SettingsFold>
     </PageShell>
   );
 }

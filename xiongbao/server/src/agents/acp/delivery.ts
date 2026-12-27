@@ -414,7 +414,7 @@ export function createAcpDelivery(options: {
           items,
           checks,
           criteria: card.criteria,
-          externalRun: turn.runId,
+          externalRun: { runId: turn.runId, files },
         });
         if (!verdict.ok) {
           const bouncedLine = randomUUID();
@@ -439,6 +439,7 @@ export function createAcpDelivery(options: {
           agentId: turn.agentId,
           actor: actor(turn),
           deliverable: verdict.ref,
+          behindItsRun: true,
         });
         if (merged)
           said(turn.runId, DELIVERY_EVENTS.delivered, {

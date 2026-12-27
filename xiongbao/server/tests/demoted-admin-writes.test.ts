@@ -81,12 +81,14 @@ function build() {
     },
     revoke: async (userId) => {
       touched.push(`revoke:${userId}`);
+      return true;
     },
     retireOwned: async (userId) => {
       touched.push(`retireOwned:${userId}`);
     },
     restore: async (userId) => {
       touched.push(`restore:${userId}`);
+      return { lifted: true, heldBy: null };
     },
     isRevoked: async () => false,
   };

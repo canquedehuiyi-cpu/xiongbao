@@ -10,6 +10,10 @@ import {
 } from "@tanstack/react-router";
 import { cleanup, render } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import {
+  VOIDED_ACTION_REASONS,
+  VOIDED_REASON,
+} from "@xiongbao/shared/voided-work";
 import { agentKeys } from "@/lib/agents/queries";
 import {
   AttentionRegion,
@@ -367,6 +371,28 @@ test("a breaker-closed failure shows 已熔断·已自动停用 with a link to �
   const archive = view.getAllByRole("button", { name: "归档" });
   expect(archive).toHaveLength(3);
   expect(badges[0]?.closest("li")?.textContent).toContain("归档");
+});
+
+test("a failure left void by a disabled account says why on its row, and that it is theirs to ask for again", () => {
+  const failed = (title: string, lastError: string | null) => ({
+    ...card({ status: "failed", title }),
+    id: title,
+    lastError,
+  });
+  const view = draw([
+    failed("作废的活", VOIDED_REASON),
+    failed("动作做过的活", VOIDED_ACTION_REASONS.done),
+    failed("别的失败", "ECONNRESET"),
+    // 还没结束的不写：它说的是这件活怎么没的。
+    { ...failed("还在做的活", VOIDED_REASON), status: "needs_action" },
+  ]);
+  const said = view.getAllByText(VOIDED_REASON);
+  expect(said).toHaveLength(1);
+  expect(said[0]?.closest("li")?.textContent).toContain("作废的活");
+  expect(
+    view.getByText(VOIDED_ACTION_REASONS.done).closest("li")?.textContent,
+  ).toContain("动作做过的活");
+  expect(view.container.textContent).not.toContain("ECONNRESET");
 });
 
 test("an automation's breaker card reads as an automation, with its count", async () => {

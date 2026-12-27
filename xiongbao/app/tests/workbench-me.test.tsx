@@ -193,6 +193,7 @@ function renderPage(user: SignedIn = member) {
 const MENU: readonly (readonly [string, string])[] = [
   ["个人资料", "/settings#about-you"],
   ["电脑与设备", "/settings/devices"],
+  ["审批与安全", "/settings/approvals"],
   ["主动与通知", "/settings/notifications"],
   ["套餐与用量", "/settings/plans"],
   ["外观", "/settings#appearance"],
@@ -237,7 +238,7 @@ describe("「我」页面", () => {
     expect(link.getAttribute("href")).toBe(href);
   });
 
-  test("团队成员的菜单依次是 个人资料、我的分身、电脑与设备、主动与通知、套餐与用量、外观、设置", async () => {
+  test("团队成员的菜单依次是 个人资料、我的分身、电脑与设备、审批与安全、主动与通知、套餐与用量、外观、设置", async () => {
     const { view } = renderPage(member);
     await view.findByRole("link", { name: "我的分身" });
     await view.findByRole("link", { name: "设置" });
@@ -250,6 +251,7 @@ describe("「我」页面", () => {
       "个人资料",
       "我的分身",
       "电脑与设备",
+      "审批与安全",
       "主动与通知",
       "套餐与用量",
       "外观",
@@ -272,6 +274,7 @@ describe("「我」页面", () => {
       "个人资料",
       "我的分身",
       "电脑与设备",
+      "审批与安全",
       "主动与通知",
       "套餐与用量",
       "外观",

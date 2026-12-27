@@ -19,10 +19,17 @@ import {
   users,
 } from "../src/db/schema";
 import { createPeopleStore } from "../src/people/store";
+import { suspendTenant } from "../src/platform/store";
 import { isAccessRevoked } from "../src/tenant/access";
+import { lockAccess } from "../src/tenant/access-lock";
 import { runAsTenant } from "../src/tenant/context";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { bindTestRoleWriter } from "./support/role-writer";
+import {
+  clearWaitingWork,
+  readWork,
+  seedWaitingWork,
+} from "./support/waiting-work";
 
 /*
  * The deny list is keyed on the address, and a directory can change somebody's address. Whoever is
@@ -366,6 +373,64 @@ describe("reactivated and renamed in one update", () => {
     expect(await denied("again-old", "again-new")).toEqual({});
   });
 });
+
+test("given an address somebody else left refused, a person who works here is not taken for one who comes back", async () => {
+  const who = await provision("heir-old");
+  expect(await who.signIn()).toBe("in");
+  await seedWaitingWork(database, who.userId);
+  const before = await readWork(database, who.userId);
+  // As 0.2.28 left it, when it was told of a new address and a deactivation at once.
+  await asPlatform(() =>
+    database.insert(revokedAccess).values({
+      email: address("heir-new"),
+      revokedBy: "scim:directory",
+    }),
+  );
+
+  await who.patch({ email: address("heir-new") });
+
+  expect(await who.revoked()).toBe(false);
+  expect(await denied("heir-new")).toEqual({});
+  // Not one of the marks of a return: signed out, and what was waiting ended.
+  expect(await who.sessions()).toHaveLength(1);
+  expect(await readWork(database, who.userId)).toEqual(before);
+  expect(await trail(who.userId, "person.reprovisioned")).toEqual([]);
+  await clearWaitingWork(database, who.userId);
+}, 30_000);
+
+test("an administrator lets them back in just as the directory changes their address: neither waits for the other", async () => {
+  const who = await provision("both-old");
+  await suspendTenant(database, who.userId, { id: "boss" });
+  let renamed: Promise<void> | undefined;
+  // What a return does (`letBackIn`): this lock, then the ban, then rows that belong to the person's own.
+  await asPlatform(() =>
+    database.transaction(async (tx) => {
+      await lockAccess(tx, who.userId);
+      await tx
+        .select({ email: revokedAccess.email })
+        .from(revokedAccess)
+        .where(eq(revokedAccess.email, address("both-old")))
+        .for("update");
+      renamed = who.patch({ email: address("both-new") });
+      renamed.catch(() => {});
+      for (let waits = 0; waits === 0; ) {
+        await Bun.sleep(20);
+        const [row] = (await tx.execute(
+          sql`select count(*)::int as waits from pg_stat_activity where pg_backend_pid() = any(pg_blocking_pids(pid))`,
+        )) as unknown as { waits: number }[];
+        waits = row?.waits ?? 0;
+      }
+      await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.id, who.userId))
+        .for("key share");
+    }),
+  );
+  await renamed;
+  expect(await who.email()).toBe(address("both-new"));
+  expect(await who.revoked()).toBe(true);
+}, 30_000);
 
 describe("renamed while shut out", () => {
   test("a deactivated person stays out, and reactivating them later lifts it", async () => {

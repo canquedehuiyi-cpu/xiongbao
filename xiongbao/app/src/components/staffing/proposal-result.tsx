@@ -1,4 +1,5 @@
 import { Link } from "@tanstack/react-router";
+import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -7,7 +8,7 @@ import {
   useDiscardProposal,
   useRetryProposal,
 } from "@/lib/staffing/queries";
-import { ActionProblem, CardShell, TAP } from "./card-parts";
+import { ActionProblem, CardShell, stepsOf, TAP } from "./card-parts";
 
 /**
  * 执行之后的卡片：逐项写做成了什么——✓、已转申请、需要先连接（带连接按钮）、失败（可重试）——再给
@@ -54,9 +55,9 @@ export function ProposalResult({
   const retry = useRetryProposal(proposal.id);
   const discard = useDiscardProposal(proposal.id);
   const [error, setError] = useState<unknown>(null);
-  const items = proposal.result ?? [];
+  const { steps, voided } = stepsOf(proposal);
   // 结果的条目顺序固定（服务端按步骤顺序写），同一步可能出现多次（几个技能、几个应用），所以带上位置。
-  const rows = items.map((item, position) => ({
+  const rows = steps.map((item, position) => ({
     item,
     key: `${item.step}:${item.target ?? ""}:${position}`,
   }));
@@ -116,7 +117,7 @@ export function ProposalResult({
       ) : null}
       {proposal.status === "discarded" ? (
         <p className="mt-3 text-muted-foreground text-xs">
-          已作废：做成的几步保留，失败的不再重试。
+          {voided ? VOIDED_REASON : "已作废：做成的几步保留，失败的不再重试。"}
         </p>
       ) : null}
       {open ? (

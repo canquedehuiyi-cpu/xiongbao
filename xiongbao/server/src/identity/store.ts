@@ -7,6 +7,7 @@ import {
   identityLinkChallenges,
   identityLinks,
 } from "../db/schema";
+import { accessNotRevoked } from "../tenant/access";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
 import {
   acceptsMethod,
@@ -640,6 +641,7 @@ export function createIdentityStore(database: Database, credentials: Revoke) {
               and(
                 eq(identityLinkChallenges.tokenHash, hash),
                 gt(identityLinkChallenges.expiresAt, sql`clock_timestamp()`),
+                accessNotRevoked(identityLinkChallenges.userId),
               ),
             )
             .returning({ userId: identityLinkChallenges.userId });

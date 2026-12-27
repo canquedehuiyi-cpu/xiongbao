@@ -411,7 +411,10 @@ test("a goal called off while it waited does not leave its card in progress", as
         tenantId: "person-1",
         runRef: "run-1",
         failed: true,
-        onlyUnsettled: true,
+        // Disabled: void, and as it had not begun, given back to the month's count.
+        ...(calledOff === "banned"
+          ? { voided: "not begun" }
+          : { onlyUnsettled: true }),
       },
     ]);
     expect(again.finished).toEqual(["run-1"]);
@@ -430,8 +433,9 @@ test("a goal called off while it waited does not leave its card in progress", as
       kind: "finished",
       tenantId: "person-1",
       runRef: "run-1",
-      stopped: true,
-      keepFailed: true,
+      failed: true,
+      // Why it is void, the card says by itself, and what it had done if it knows: nothing better here.
+      voided: "begun",
     },
   ]);
 });
@@ -555,6 +559,37 @@ describe("a goal takes its conversation before it opens its card", () => {
     expect(asked()).toBe(0);
     expect(outcomes.map(({ status }) => status)).toEqual(["succeeded"]);
   });
+
+  for (const [how, options, voided] of [
+    ["carried on after a person's answer", { answered: true }, "begun"],
+    [
+      "put back before, nothing done yet",
+      { waited: { offlineRetries: 1 } },
+      "not begun",
+    ],
+    ["put back after a failed try", { waited: { failedRetries: 1 } }, "begun"],
+  ] as const)
+    test(`${how}, disabled while it asks for its conversation: the card from before is closed as void`, async () => {
+      let disabled = false;
+      const { engine, cards, outcomes } = cardFixture(
+        async () => {
+          throw new Error("must not run");
+        },
+        {
+          ...options,
+          get calledOff() {
+            return disabled ? ("banned" as const) : undefined;
+          },
+          hold: async () => {
+            disabled = true;
+            throw new Error("Connection closed");
+          },
+        },
+      );
+      await engine.dispatch({ owner: "replica-1" });
+      expect(outcomes.map(({ status }) => status)).toEqual(["skipped"]);
+      expect(cards).toMatchObject([{ kind: "finished", failed: true, voided }]);
+    });
 
   test("its card cannot be written on a later try: the one from before is closed with the run", async () => {
     const { engine, cards, outcomes } = cardFixture(

@@ -11,6 +11,7 @@ import {
   mcpServers,
   pendingAuthorizations,
 } from "../src/db/schema";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { asComposioBroker } from "../src/plugins/arcade-adapter";
 import type { ArcadeBroker } from "../src/plugins/broker";
 import { createPluginRoutes } from "../src/plugins/routes";
@@ -396,6 +397,18 @@ describe("connecting an Arcade app binds the consent to the person who pressed C
     expect(
       (await connectionsOf(DANA)).map((row) => row.toolkit).sort(),
     ).toEqual([GMAIL]);
+  });
+
+  test("a consent under way when the person's access was taken away is not completed once they are back", async () => {
+    const response = await connect(EVE, CALENDAR);
+    expect(response.status).toBe(200);
+    consented("flow-eve-out", EVE, (await attemptOf(EVE))?.authId as string);
+    await suspendTenant(database, EVE, { id: "boss" });
+    await restoreTenant(database, EVE);
+    const confirmsBefore = state.confirms.length;
+    expect(reasonOf(await verify(EVE, "flow-eve-out"))).toBe("cancelled");
+    expect(state.confirms.length).toBe(confirmsBefore);
+    expect(await connectionsOf(EVE)).toEqual([]);
   });
 
   test("an app switched to a shared team account mid-consent records nothing", async () => {

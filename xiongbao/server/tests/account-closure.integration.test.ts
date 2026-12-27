@@ -17,6 +17,7 @@ import {
   users,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
+import { createDeviceQueue } from "../src/devices/queue";
 import { createClosureStore } from "../src/people/closure";
 import { SELF_CLOSURE } from "../src/people/self-closure";
 import { createPeopleStore } from "../src/people/store";
@@ -199,6 +200,35 @@ describe("closing an account", () => {
     expect(person).toMatchObject({ revoked: false, closedBySelf: false });
     // Scheduled work stays off until its owner turns it on, so nothing missed is run at once.
     expect((await routinesOf(back.id))[0]?.enabled).toBe(false);
+  });
+
+  test("what waited for their computer is not carried out once an administrator lets them back in", async () => {
+    const back = await account("computer");
+    const target = { tenantId: back.id, deviceId: `laptop-${suite}` };
+    const queue = createDeviceQueue(database);
+    await runAsTenant(back.id, () =>
+      queue.enqueue(target, {
+        key: `write-${suite}`,
+        action: "write_file",
+        payload: { path: "报价.txt", content: "旧的" },
+        origin: {
+          botId: `agent-${back.id}`,
+          actorId: back.id,
+          threadId: `thread-${suite}`,
+        },
+      }),
+    );
+    await close(back.id);
+    await asPlatform(() => people.restore(back.id));
+
+    const sent: string[] = [];
+    await runAsTenant(back.id, () =>
+      queue.drain(target, "test", async ({ key }) => {
+        sent.push(key);
+        return {};
+      }),
+    );
+    expect(sent).toEqual([]);
   });
 
   test("does not turn an administrator's suspension into the person's own closure", async () => {
