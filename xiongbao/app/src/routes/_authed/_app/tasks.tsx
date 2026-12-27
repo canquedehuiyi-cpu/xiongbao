@@ -1202,10 +1202,10 @@ function TaskCard({
               data-breaker="circuit_breaker"
               title={`连续失败 ${breaker.failures} 次`}
             >
-              已熔断·已自动停用
+              系统已暂停
             </span>
             <span className="text-muted-foreground">
-              连续失败 {breaker.failures} 次，{breakerSubject(breaker)}
+              连续失败 {breaker.failures} 次，{breakerSubject(breaker)}。之前已允许的操作仍可能继续。
             </span>
             <Link
               className="text-foreground underline underline-offset-2"
