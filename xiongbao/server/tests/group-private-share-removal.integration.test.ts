@@ -11,13 +11,17 @@ import { approvalAction } from "../src/approvals/types";
 import {
   createGroupConversations,
   createGroupStore,
+  type GroupMessage,
+  type GroupPublishGuard,
 } from "../src/channels/group";
 import { createChannelStore } from "../src/channels/routes";
 import { createThreadIdentity } from "../src/channels/thread-identity";
 import {
   approvalRequests,
+  channelAgents,
   channelMemberships,
   channels,
+  groupBotThreads,
   groupMessagePrivate,
   groupMessages,
   tasks,
@@ -82,10 +86,13 @@ async function setupHeldPrivateShare(options?: {
   withFiles?: boolean;
   heldFailure?: boolean;
   toolApprovalFirst?: boolean;
+  deferSweep?: boolean;
+  nonCreatorSender?: boolean;
 }) {
   await asPlatform(() => database.delete(workItems));
   const w = await world();
   const colleague = await addColleague();
+  const senderId = options?.nonCreatorSender ? colleague.id : w.id;
   const ownerActor = { id: w.id, role: "user" as const };
   const profiles = createAgentProfileStore(
     database,
@@ -128,10 +135,50 @@ async function setupHeldPrivateShare(options?: {
     | ((input: PrivateShareInput) => Promise<void> | void)
     | undefined;
   let allowAfterHook = false;
+  let denyMessage: string | undefined;
+  let onBeforeFinishPublish:
+    | ((call: {
+        id: string;
+        text: string;
+        status: GroupMessage["status"];
+        details: Record<string, unknown>;
+        guard: GroupPublishGuard;
+      }) => Promise<void> | void)
+    | undefined;
+  let onBeforeAppend:
+    | ((call: {
+        id: string;
+        text: string;
+        guard: GroupPublishGuard;
+      }) => Promise<void> | void)
+    | undefined;
   let toolApprovalId = "";
 
+  const baseStore = createGroupStore(database, () => identity.mint());
+  const wrappedStore: typeof baseStore = {
+    ...baseStore,
+    async finishGuarded(id, text, status, details, guard) {
+      if (onBeforeFinishPublish) {
+        const hook = onBeforeFinishPublish;
+        onBeforeFinishPublish = undefined;
+        await hook({ id, text, status, details, guard });
+      }
+      if (!baseStore.finishGuarded)
+        throw new Error("group store must implement finishGuarded");
+      return baseStore.finishGuarded(id, text, status, details, guard);
+    },
+    async append(row, guard) {
+      if (guard && onBeforeAppend) {
+        const hook = onBeforeAppend;
+        onBeforeAppend = undefined;
+        await hook({ id: row.id, text: row.text, guard });
+      }
+      return baseStore.append(row, guard);
+    },
+  };
+
   const groups = createGroupConversations({
-    store: createGroupStore(database, () => identity.mint()),
+    store: wrappedStore,
     queue,
     owner: `group-ps-${w.id}`,
     roster: async () =>
@@ -206,6 +253,8 @@ async function setupHeldPrivateShare(options?: {
     privateShare: async (input: PrivateShareInput) => {
       shareInputs.push(input);
       if (onShareCheck) await onShareCheck(input);
+      if (denyMessage !== undefined)
+        return { status: "denied", message: denyMessage };
       if (allowAfterHook) return { status: "allowed", reason: "test-allowed" };
       return realPrivateShare(input);
     },
@@ -219,38 +268,43 @@ async function setupHeldPrivateShare(options?: {
   );
 
   const key = `group-${randomUUID()}`;
-  await runAsTenant(w.id, () =>
-    groups.send(w.id, channel.id, { id: key, text: "@Ada 整理并发给大家" }),
+  await runAsTenant(senderId, () =>
+    groups.send(senderId, channel.id, { id: key, text: "@Ada 整理并发给大家" }),
   );
-  await asPlatform(async () => {
-    while (await groups.sweep()) {}
-  });
+  const sweep = () =>
+    asPlatform(async () => {
+      while (await groups.sweep()) {}
+    });
 
-  const approvalId = options?.toolApprovalFirst
-    ? toolApprovalId
-    : ((
-        await asPlatform(() =>
-          database
-            .select({ id: approvalRequests.id })
-            .from(approvalRequests)
-            .where(eq(approvalRequests.ownerUserId, w.id)),
-        )
-      )[0]?.id ?? "");
-  expect(approvalId).toBeTruthy();
+  let approvalId = "";
+  if (!options?.deferSweep) {
+    await sweep();
+    approvalId = options?.toolApprovalFirst
+      ? toolApprovalId
+      : ((
+          await asPlatform(() =>
+            database
+              .select({ id: approvalRequests.id })
+              .from(approvalRequests)
+              .where(eq(approvalRequests.ownerUserId, senderId)),
+          )
+        )[0]?.id ?? "");
+    expect(approvalId).toBeTruthy();
 
-  await withSignInFrame(
-    async () => ({ userId: w.id, via: "own" as const }),
-    () =>
-      runAsTenant(w.id, () =>
-        approvals.decide(w.id, approvalId, "allow_once", "web"),
-      ),
-  );
-  await asPlatform(() =>
-    database
-      .update(workItems)
-      .set({ runAt: new Date(0) })
-      .where(eq(workItems.key, approvalId)),
-  );
+    await withSignInFrame(
+      async () => ({ userId: senderId, via: "own" as const }),
+      () =>
+        runAsTenant(senderId, () =>
+          approvals.decide(senderId, approvalId, "allow_once", "web"),
+        ),
+    );
+    await asPlatform(() =>
+      database
+        .update(workItems)
+        .set({ runAt: new Date(0) })
+        .where(eq(workItems.key, approvalId)),
+    );
+  }
 
   const tick = createApprovalResumeTick({
     approvalQueue: queue,
@@ -357,7 +411,7 @@ async function setupHeldPrivateShare(options?: {
       database
         .select({ status: tasks.status })
         .from(tasks)
-        .where(eq(tasks.tenantId, w.id)),
+        .where(eq(tasks.tenantId, senderId)),
     );
   const approvalStatus = async () =>
     (
@@ -368,6 +422,31 @@ async function setupHeldPrivateShare(options?: {
           .where(eq(approvalRequests.id, approvalId)),
       )
     )[0]?.status;
+  const removeColleagueViaStore = () =>
+    runAsTenant(w.id, () =>
+      groups.removeMember(w.id, channel.id, colleague.id),
+    );
+  const colleagueLeavesViaStore = () =>
+    runAsTenant(colleague.id, () =>
+      groups.removeMember(colleague.id, channel.id, colleague.id),
+    );
+  const softDeleteViaStore = () =>
+    runAsTenant(w.id, () => channelStore.softDelete(ownerActor, channel.id));
+  const adaThreadId = async () =>
+    (
+      await asPlatform(() =>
+        database
+          .select({ threadId: groupBotThreads.threadId })
+          .from(groupBotThreads)
+          .where(
+            and(
+              eq(groupBotThreads.channelId, channel.id),
+              eq(groupBotThreads.agentId, ada),
+              eq(groupBotThreads.ownerUserId, senderId),
+            ),
+          ),
+      )
+    )[0]?.threadId ?? "";
 
   const assertNoPrivateLeak = async (opts?: { allowAnnounce?: boolean }) => {
     const colRows = await linesAsColleague();
@@ -397,32 +476,64 @@ async function setupHeldPrivateShare(options?: {
     grace,
     key,
     groups,
+    channelStore,
+    ownerActor,
     approvalId,
     activity,
     announced,
     notified,
     audit,
     shareInputs,
+    sweep,
     tick: () => asPlatform(tick),
     directContinue: () =>
-      runAsTenant(w.id, () =>
+      runAsTenant(senderId, () =>
         groups.continueWaiting(approvalId, async () => {
           throw new Error("held privateShare must not re-run");
         }),
       ),
     setOnShareCheck: (
-      fn: (input: PrivateShareInput) => Promise<void> | void,
-      opts?: { allow?: boolean },
+      fn: ((input: PrivateShareInput) => Promise<void> | void) | undefined,
+      opts?: { allow?: boolean; denyMessage?: string },
     ) => {
       onShareCheck = fn;
       allowAfterHook = opts?.allow === true;
+      denyMessage = opts?.denyMessage;
+    },
+    setOnBeforeFinishPublish: (
+      fn:
+        | ((call: {
+            id: string;
+            text: string;
+            status: GroupMessage["status"];
+            details: Record<string, unknown>;
+            guard: GroupPublishGuard;
+          }) => Promise<void> | void)
+        | undefined,
+    ) => {
+      onBeforeFinishPublish = fn;
+    },
+    setOnBeforeAppend: (
+      fn:
+        | ((call: {
+            id: string;
+            text: string;
+            guard: GroupPublishGuard;
+          }) => Promise<void> | void)
+        | undefined,
+    ) => {
+      onBeforeAppend = fn;
     },
     resetShareInputs: () => {
       shareInputs.length = 0;
     },
     removeAda,
     ownerLeaves,
+    removeColleagueViaStore,
+    colleagueLeavesViaStore,
     softDeleteGroup,
+    softDeleteViaStore,
+    adaThreadId,
     linesAsColleague,
     linesAsPlatform,
     privateCount,
@@ -750,5 +861,424 @@ describe("group privateShare held text and files under removal/deletion", () => 
     expect(await s.privateCount()).toBe(0);
     expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
     expect(await s.approvalStatus()).toBe("completed");
+  }, 30_000);
+
+  test("before finishGuarded (direct continueWaiting): Bot removed blocks held text/files", async () => {
+    const s = await setupHeldPrivateShare();
+    s.setOnBeforeFinishPublish(async () => {
+      await s.removeAda();
+    });
+    const outcome = await s.directContinue();
+    expect(outcome).toEqual({ replyText: "", stopped: true });
+    await s.assertNoPrivateLeak();
+    expect(await s.linesAsPlatform()).toMatchObject([
+      { status: "failed", text: GROUP_WAITING_ENDED },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+  }, 30_000);
+
+  test("before finishGuarded (direct continueWaiting): owner left blocks held text/files and preserves private row for sweep", async () => {
+    const s = await setupHeldPrivateShare();
+    s.setOnBeforeFinishPublish(async () => {
+      await s.ownerLeaves();
+    });
+    const outcome = await s.directContinue();
+    expect(outcome).toEqual({ replyText: "", stopped: true });
+    await s.assertNoPrivateLeak({ allowAnnounce: false });
+    expect(await s.privateCount()).toBe(1);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+  }, 30_000);
+
+  test("before finishGuarded (direct continueWaiting): group soft-deleted blocks held text/files", async () => {
+    const s = await setupHeldPrivateShare();
+    s.setOnBeforeFinishPublish(async () => {
+      await s.softDeleteGroup();
+    });
+    const outcome = await s.directContinue();
+    expect(outcome).toEqual({ replyText: "", stopped: true });
+    await s.assertNoPrivateLeak();
+    expect(await s.linesAsPlatform()).toMatchObject([
+      { status: "failed", text: GROUP_WAITING_ENDED },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+  }, 30_000);
+
+  test("before finishGuarded (resume-sweep): Bot removed blocks held text/files, notify, and relay", async () => {
+    const s = await setupHeldPrivateShare();
+    s.setOnBeforeFinishPublish(async () => {
+      await s.removeAda();
+    });
+    await s.tick();
+    await s.assertNoPrivateLeak();
+    expect(await s.linesAsPlatform()).toMatchObject([
+      { status: "failed", text: GROUP_WAITING_ENDED },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    expect(await s.approvalStatus()).toBe("completed");
+  }, 30_000);
+
+  test("before finishGuarded (resume-sweep): owner left closes waiting row cleanly with no leak", async () => {
+    const s = await setupHeldPrivateShare();
+    s.setOnBeforeFinishPublish(async () => {
+      await s.ownerLeaves();
+    });
+    await s.tick();
+    await s.assertNoPrivateLeak();
+    expect(await s.linesAsPlatform()).toMatchObject([
+      { status: "failed", text: GROUP_WAITING_ENDED },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    expect(await s.approvalStatus()).toBe("completed");
+  }, 30_000);
+
+  test("before finishGuarded (resume-sweep): group soft-deleted blocks held text/files, notify, and relay", async () => {
+    const s = await setupHeldPrivateShare();
+    s.setOnBeforeFinishPublish(async () => {
+      await s.softDeleteGroup();
+    });
+    await s.tick();
+    await s.assertNoPrivateLeak();
+    expect(await s.linesAsPlatform()).toMatchObject([
+      { status: "failed", text: GROUP_WAITING_ENDED },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    expect(await s.approvalStatus()).toBe("completed");
+  }, 30_000);
+
+  test("before finishGuarded (attachments-only): Bot removed and soft-delete reveal no files", async () => {
+    for (const revoke of ["remove", "delete"] as const) {
+      const s = await setupHeldPrivateShare({ text: "", withFiles: true });
+      s.setOnBeforeFinishPublish(async () => {
+        if (revoke === "remove") await s.removeAda();
+        else await s.softDeleteGroup();
+      });
+      const outcome = await s.directContinue();
+      expect(outcome).toEqual({ replyText: "", stopped: true });
+      await s.assertNoPrivateLeak();
+      expect(await s.linesAsPlatform()).toMatchObject([
+        { status: "failed", text: GROUP_WAITING_ENDED },
+      ]);
+      expect(await s.privateCount()).toBe(0);
+      expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    }
+  }, 30_000);
+
+  test("before finishGuarded (heldFailure): Bot removed and soft-delete reveal neither error text nor files", async () => {
+    for (const revoke of ["remove", "delete"] as const) {
+      const s = await setupHeldPrivateShare({
+        heldFailure: true,
+        withFiles: true,
+      });
+      s.setOnBeforeFinishPublish(async () => {
+        if (revoke === "remove") await s.removeAda();
+        else await s.softDeleteGroup();
+      });
+      const outcome = await s.directContinue();
+      expect(outcome).toEqual({ replyText: "", stopped: true });
+      await s.assertNoPrivateLeak();
+      expect(await s.linesAsPlatform()).toMatchObject([
+        { status: "failed", text: GROUP_WAITING_ENDED },
+      ]);
+      expect(await s.privateCount()).toBe(0);
+      expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    }
+  }, 30_000);
+
+  test("before finishGuarded (post-run resume-sweep): Bot removed, owner left, and soft-delete block publish", async () => {
+    for (const revoke of ["remove", "leave", "delete"] as const) {
+      const s = await setupHeldPrivateShare({ toolApprovalFirst: true });
+      s.setOnShareCheck(undefined, { allow: true });
+      s.setOnBeforeFinishPublish(async () => {
+        if (revoke === "remove") await s.removeAda();
+        else if (revoke === "leave") await s.ownerLeaves();
+        else await s.softDeleteGroup();
+      });
+      await s.tick();
+      await s.assertNoPrivateLeak();
+      expect(await s.linesAsPlatform()).toMatchObject([
+        { status: "failed", text: GROUP_WAITING_ENDED },
+      ]);
+      expect(await s.privateCount()).toBe(0);
+      expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+      expect(await s.approvalStatus()).toBe("completed");
+    }
+  }, 30_000);
+
+  test("before finishGuarded (first-round runBot): Bot removed, owner left, and soft-delete block reply and files", async () => {
+    for (const revoke of ["remove", "leave", "delete"] as const) {
+      const s = await setupHeldPrivateShare({ deferSweep: true });
+      s.setOnShareCheck(undefined, { allow: true });
+      s.setOnBeforeFinishPublish(async () => {
+        if (revoke === "remove") await s.removeAda();
+        else if (revoke === "leave") await s.ownerLeaves();
+        else await s.softDeleteGroup();
+      });
+      await s.sweep();
+      await s.assertNoPrivateLeak(
+        revoke === "leave" ? { allowAnnounce: false } : undefined,
+      );
+      if (revoke !== "leave") {
+        expect(await s.linesAsPlatform()).toMatchObject([
+          { status: "failed", text: GROUP_WAITING_ENDED },
+        ]);
+      }
+      expect(await s.privateCount()).toBe(0);
+      expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    }
+  }, 30_000);
+
+  test("before finishGuarded (first-round runBot pending): soft-delete stores neither private row nor files", async () => {
+    const s = await setupHeldPrivateShare({ deferSweep: true });
+    s.setOnBeforeFinishPublish(async () => {
+      await s.softDeleteGroup();
+    });
+    await s.sweep();
+    await s.assertNoPrivateLeak();
+    expect(await s.linesAsPlatform()).toMatchObject([
+      { status: "failed", text: GROUP_WAITING_ENDED },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+  }, 30_000);
+
+  test("before finishGuarded (first-round runBot failure): Bot removed and soft-delete reveal neither error nor files", async () => {
+    for (const revoke of ["remove", "delete"] as const) {
+      const s = await setupHeldPrivateShare({
+        deferSweep: true,
+        heldFailure: true,
+        withFiles: true,
+      });
+      s.setOnShareCheck(undefined, { allow: true });
+      s.setOnBeforeFinishPublish(async () => {
+        if (revoke === "remove") await s.removeAda();
+        else await s.softDeleteGroup();
+      });
+      await s.sweep();
+      await s.assertNoPrivateLeak();
+      expect(await s.linesAsPlatform()).toMatchObject([
+        { status: "failed", text: GROUP_WAITING_ENDED },
+      ]);
+      expect(await s.privateCount()).toBe(0);
+      expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    }
+  }, 30_000);
+
+  test("denied share never forwards content and revocation before denied write closes with GROUP_WAITING_ENDED", async () => {
+    const heldDenied = await setupHeldPrivateShare();
+    heldDenied.setOnShareCheck(undefined, { denyMessage: "主人未同意分享。" });
+    await heldDenied.directContinue();
+    await heldDenied.assertNoPrivateLeak();
+    expect(await heldDenied.linesAsPlatform()).toMatchObject([
+      { status: "failed", text: "主人未同意分享。" },
+    ]);
+    expect(await heldDenied.privateCount()).toBe(0);
+
+    const revokedDenied = await setupHeldPrivateShare();
+    revokedDenied.setOnShareCheck(undefined, {
+      denyMessage: "主人未同意分享。",
+    });
+    revokedDenied.setOnBeforeFinishPublish(async () => {
+      await revokedDenied.softDeleteGroup();
+    });
+    expect(await revokedDenied.directContinue()).toEqual({
+      replyText: "",
+      stopped: true,
+    });
+    await revokedDenied.assertNoPrivateLeak();
+    expect(await revokedDenied.linesAsPlatform()).toMatchObject([
+      { status: "failed", text: GROUP_WAITING_ENDED },
+    ]);
+
+    const firstRoundDenied = await setupHeldPrivateShare({ deferSweep: true });
+    firstRoundDenied.setOnShareCheck(undefined, {
+      denyMessage: "主人未同意分享。",
+    });
+    await firstRoundDenied.sweep();
+    await firstRoundDenied.assertNoPrivateLeak();
+    expect(await firstRoundDenied.linesAsPlatform()).toMatchObject([
+      { status: "failed", text: "主人未同意分享。" },
+    ]);
+  }, 30_000);
+
+  test("announceHandoff guarded append blocks revoked writes while returning true (no DM fallback)", async () => {
+    const live = await setupHeldPrivateShare();
+    live.setOnShareCheck(undefined, { allow: true });
+    const liveThread = await live.adaThreadId();
+    expect(liveThread).toBeTruthy();
+    const liveOk = await runAsTenant(live.w.id, () =>
+      live.groups.announceHandoff({
+        threadId: liveThread,
+        actorId: live.w.id,
+        agentId: live.ada,
+        text: "RELAY_ALLOWED_TEXT",
+      }),
+    );
+    expect(liveOk).toBe(true);
+    expect(JSON.stringify(live.activity)).toContain("RELAY_ALLOWED_TEXT");
+
+    for (const revoke of ["remove", "delete"] as const) {
+      const s = await setupHeldPrivateShare();
+      s.setOnShareCheck(undefined, { allow: true });
+      s.activity.length = 0;
+      const threadId = await s.adaThreadId();
+      expect(threadId).toBeTruthy();
+      s.setOnBeforeAppend(async () => {
+        if (revoke === "remove") await s.removeAda();
+        else await s.softDeleteGroup();
+      });
+      const handled = await runAsTenant(s.w.id, () =>
+        s.groups.announceHandoff({
+          threadId,
+          actorId: s.w.id,
+          agentId: s.ada,
+          text: SECRET_TEXT,
+        }),
+      );
+      expect(handled).toBe(true);
+      expect(JSON.stringify(s.activity)).not.toContain("PRIVATE_SECRET_RESULT");
+      const handoffRows = await asPlatform(() =>
+        database
+          .select({ text: groupMessages.text })
+          .from(groupMessages)
+          .where(
+            and(
+              eq(groupMessages.channelId, s.channel.id),
+              like(groupMessages.id, "handoff:%"),
+            ),
+          ),
+      );
+      expect(handoffRows).toHaveLength(0);
+    }
+  }, 30_000);
+
+  test("real PG17 lock ordering: channels FOR UPDATE held by revocation serializes finishGuarded without deadlock", async () => {
+    for (const revoke of ["remove", "leave", "delete"] as const) {
+      const s = await setupHeldPrivateShare();
+      const events: string[] = [];
+      let txA: Promise<void> | undefined;
+      let markLocked: (() => void) | undefined;
+      const locked = new Promise<void>((resolve) => {
+        markLocked = resolve;
+      });
+
+      s.setOnBeforeFinishPublish(async () => {
+        txA = runAsTenant(s.w.id, () =>
+          database.transaction(async (tx) => {
+            await tx
+              .select({ id: channels.id })
+              .from(channels)
+              .where(eq(channels.id, s.channel.id))
+              .for("update");
+            events.push("txA:locked");
+            markLocked?.();
+            await new Promise((resolve) => setTimeout(resolve, 150));
+            if (revoke === "remove") {
+              await tx
+                .delete(channelAgents)
+                .where(
+                  and(
+                    eq(channelAgents.channelId, s.channel.id),
+                    eq(channelAgents.agentId, s.ada),
+                  ),
+                );
+            } else if (revoke === "leave") {
+              await tx
+                .delete(channelMemberships)
+                .where(
+                  and(
+                    eq(channelMemberships.channelId, s.channel.id),
+                    eq(channelMemberships.userId, s.w.id),
+                  ),
+                );
+            } else {
+              await tx
+                .update(channels)
+                .set({ deletedAt: new Date(), updatedAt: new Date() })
+                .where(eq(channels.id, s.channel.id));
+            }
+          }),
+        ).then(() => {
+          events.push("txA:committed");
+        });
+        await locked;
+      });
+
+      const outcome = await s.directContinue();
+      events.push("txB:done");
+      await txA;
+
+      expect(outcome).toEqual({ replyText: "", stopped: true });
+      expect(events).toEqual(["txA:locked", "txA:committed", "txB:done"]);
+      await s.assertNoPrivateLeak(
+        revoke === "leave" ? { allowAnnounce: false } : undefined,
+      );
+      if (revoke === "leave") {
+        expect(await s.privateCount()).toBe(1);
+      } else {
+        expect(await s.linesAsPlatform()).toMatchObject([
+          { status: "failed", text: GROUP_WAITING_ENDED },
+        ]);
+        expect(await s.privateCount()).toBe(0);
+      }
+      expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    }
+  }, 30_000);
+
+  test("parallel race with real removeBots, removeMember, and softDelete avoids deadlocks and never leaks when revocation wins", async () => {
+    for (const revoke of [
+      "remove",
+      "member-leave",
+      "member-remove",
+      "delete",
+    ] as const) {
+      const isMemberRevoke =
+        revoke === "member-leave" || revoke === "member-remove";
+      const s = await setupHeldPrivateShare(
+        isMemberRevoke ? { nonCreatorSender: true } : undefined,
+      );
+      const [outcome] = await Promise.all([
+        s.directContinue(),
+        revoke === "remove"
+          ? s.removeAda()
+          : revoke === "member-leave"
+            ? s.colleagueLeavesViaStore()
+            : revoke === "member-remove"
+              ? s.removeColleagueViaStore()
+              : s.softDeleteViaStore(),
+      ]);
+      if (outcome.stopped) {
+        await s.assertNoPrivateLeak(
+          isMemberRevoke ? { allowAnnounce: false } : undefined,
+        );
+        expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+      } else {
+        expect(outcome).toEqual({ replyText: SECRET_TEXT });
+      }
+    }
+  }, 30_000);
+
+  test("non-creator member passes RLS FOR SHARE on finishGuarded and is blocked when leaving via removeMember", async () => {
+    const allowed = await setupHeldPrivateShare({ nonCreatorSender: true });
+    const okOutcome = await allowed.directContinue();
+    expect(okOutcome).toEqual({ replyText: SECRET_TEXT });
+    expect(await allowed.linesAsColleague()).toMatchObject([
+      { status: "completed", text: SECRET_TEXT },
+    ]);
+    expect(await allowed.privateCount()).toBe(0);
+
+    const leaving = await setupHeldPrivateShare({ nonCreatorSender: true });
+    leaving.setOnBeforeFinishPublish(async () => {
+      await leaving.colleagueLeavesViaStore();
+    });
+    const blockedOutcome = await leaving.directContinue();
+    expect(blockedOutcome).toEqual({ replyText: "", stopped: true });
+    await leaving.assertNoPrivateLeak({ allowAnnounce: false });
+    expect(await leaving.privateCount()).toBe(1);
+    expect(await leaving.cardStates()).toMatchObject([{ status: "failed" }]);
   }, 30_000);
 });
