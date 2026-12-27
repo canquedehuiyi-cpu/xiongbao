@@ -589,6 +589,7 @@ async function deployment(
           id: device.id,
           tenantId: hirer.id,
           deviceId: device.deviceId,
+          account: null,
           credentialVersion: device.credentialVersion,
         },
       },

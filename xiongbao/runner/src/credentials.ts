@@ -29,6 +29,29 @@ export type CredentialStore = {
   save: (credentials: RunnerCredentials) => Promise<void>;
 };
 
+/** What the state file holds, or null when there is none that is complete. */
+export function readCredentials(path: string): RunnerCredentials | null {
+  try {
+    const parsed = JSON.parse(
+      readFileSync(path, "utf8"),
+    ) as Partial<RunnerCredentials>;
+    if (
+      typeof parsed.deviceId === "string" &&
+      typeof parsed.token === "string" &&
+      typeof parsed.server === "string"
+    ) {
+      return {
+        deviceId: parsed.deviceId,
+        token: parsed.token,
+        server: parsed.server,
+      };
+    }
+  } catch {
+    // No file, or one that is not ours yet. Either way, this run needs a pairing.
+  }
+  return null;
+}
+
 /**
  * The default store: `runner-state.json`, mode 0600.
  *
@@ -38,27 +61,7 @@ export type CredentialStore = {
 export function createFileCredentialStore(path: string): CredentialStore {
   return {
     location: path,
-    async load() {
-      try {
-        const parsed = JSON.parse(
-          readFileSync(path, "utf8"),
-        ) as Partial<RunnerCredentials>;
-        if (
-          typeof parsed.deviceId === "string" &&
-          typeof parsed.token === "string" &&
-          typeof parsed.server === "string"
-        ) {
-          return {
-            deviceId: parsed.deviceId,
-            token: parsed.token,
-            server: parsed.server,
-          };
-        }
-      } catch {
-        // No file, or one that is not ours yet. Either way, this run needs a pairing.
-      }
-      return null;
-    },
+    load: async () => readCredentials(path),
     /** The device token is a credential, so the file holding it is not world-readable. */
     async save(credentials) {
       mkdirSync(dirname(path), { recursive: true });

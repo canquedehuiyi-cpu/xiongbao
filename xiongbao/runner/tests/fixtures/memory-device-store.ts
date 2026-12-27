@@ -30,6 +30,7 @@ export function memoryDeviceStore() {
     id: device.id,
     tenantId: device.tenantId,
     deviceId: device.deviceId,
+    account: `${device.tenantId}/${device.pairedByUserId}`,
     credentialVersion: device.tokenHash,
   });
 
@@ -66,7 +67,11 @@ export function memoryDeviceStore() {
         tokenHash: hash(token),
       };
       devices.set(`${tenantId}/${input.deviceId}`, device);
-      return { token, device };
+      return {
+        token,
+        device,
+        account: `${tenantId}/${device.pairedByUserId}`,
+      };
     },
     async list(tenantId) {
       return [...devices.values()].filter((d) => d.tenantId === tenantId);

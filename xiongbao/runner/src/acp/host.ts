@@ -165,6 +165,8 @@ export type AcpHostDeps = {
   bufferLimit?: { count: number; bytes: number };
   /** Told when a turn starts running, and by what it returns when that turn is over (busy.ts). */
   beginWork?: BeginWork;
+  /** Goes into the environment of every agent, and so of what it starts (leftovers.ts). */
+  mark?: Record<string, string>;
   /** Told each time a turn's kept updates are compacted (tests). */
   onCompact?: (turnId: string) => void;
   /** At most this many ended turns, and bytes of them, wait for proof of delivery. */
@@ -926,7 +928,10 @@ export function createAcpHost(deps: AcpHostDeps): AcpHost {
               { processEnv, ...(launch ? { model: launch } : {}) },
             );
       if (closed) throw new HostError("start_failed");
-      proc.client = spawn(spec, handlersFor(proc));
+      proc.client = spawn(
+        { ...spec, env: { ...spec.env, ...deps.mark } },
+        handlersFor(proc),
+      );
       return proc.client.initialize();
     })();
     proc.ready.catch((error) => {

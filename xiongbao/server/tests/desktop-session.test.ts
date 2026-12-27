@@ -375,6 +375,7 @@ async function runnerLink(
   const runner: DeviceOwner = {
     ...MACHINE,
     id: "row-1",
+    account: null,
     credentialVersion: "v1",
   };
   const open = async () => {
