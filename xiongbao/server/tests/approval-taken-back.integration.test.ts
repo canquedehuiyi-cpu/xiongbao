@@ -27,6 +27,8 @@ import { createDatabase } from "../src/db/client";
 import {
   agents,
   approvalRequests,
+  channels,
+  groupMessages,
   responsibilityRuns,
   tasks,
   threadRuns,
@@ -43,6 +45,7 @@ import { createHostAccessBroker } from "../src/host-access/broker";
 import { hostAccessTools } from "../src/host-access/tools";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createDelivery } from "../src/tasks/delivery";
+import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import { writeTakenBack } from "../src/threads/called-off";
 import type { WorkQueue } from "../src/work/queue";
@@ -353,7 +356,10 @@ async function world(name: string) {
     resolveTarget: async () => ({ threadId }),
   });
   /** Its turn comes in the server's queue. */
-  const turnComes = async (approvalId: string) => {
+  const turnComes = async (
+    approvalId: string,
+    options?: { board?: ReturnType<typeof createTaskProjector> },
+  ) => {
     let left = true;
     await runAsTenant("platform", () =>
       createApprovalResumeTick({
@@ -399,6 +405,7 @@ async function world(name: string) {
           said.push(text);
           return true;
         },
+        ...(options?.board ? { board: options.board } : {}),
       } as unknown as Parameters<typeof createApprovalResumeTick>[0])(),
     );
   };
@@ -462,6 +469,7 @@ async function world(name: string) {
   return {
     botId,
     threadId,
+    taskId,
     goals,
     target,
     approved,
@@ -757,5 +765,135 @@ test("a non-computer app step, approved and then moved to another computer: carr
   await here.turnComes(id);
   expect(here.sent).toHaveLength(1);
   expect(here.continued).toHaveLength(1);
+  expect(here.said).toEqual([]);
+});
+
+test("approved and then stopped before its turn came: endWaiters closes unsettled untracked board cards and keeps tracked cards and deliverables", async () => {
+  const here = await world("endwaiters-board");
+  const board = createTaskProjector(database);
+  const { target, goals } = here;
+  const { goalId, runId: goalRunId } = await runAsTenant(
+    target.tenantId,
+    async () => {
+      const goal = await goals.create(target.tenantId, {
+        agentId: here.botId,
+        channelId: here.threadId,
+        title: "日报",
+        instruction: "发日报",
+        successCriteria: "已发送",
+        trial: false,
+      });
+      const { runIds: [run = ""] = [] } = await goals.ingestEvent({
+        ownerUserId: target.tenantId,
+        responsibilityId: goal.id,
+        source: "manual",
+        externalId: randomUUID(),
+        type: "requested",
+        payload: {},
+      });
+      await database.delete(workItems).where(eq(workItems.key, run));
+      return { goalId: goal.id, runId: run };
+    },
+  );
+  const id = await here.approved(
+    { kind: "responsibility", id: goalId },
+    "allow_once",
+    true,
+  );
+  const [req] = await runAsTenant(target.tenantId, () =>
+    database
+      .select({ action: approvalRequests.action })
+      .from(approvalRequests)
+      .where(eq(approvalRequests.id, id)),
+  );
+  const turnRunRef = req?.action.continuation?.runId ?? "";
+  const deliverable = { kind: "deliverable", notes: ["kept-note"] };
+  const [turnCardId, goalCardId] = await runAsTenant(
+    target.tenantId,
+    async () => {
+      const turnCard = await board.opened({
+        tenantId: target.tenantId,
+        title: "Turn card",
+        executorAgentId: here.botId,
+        source: "chat",
+        channelRef: here.threadId,
+        runRef: turnRunRef,
+      });
+      await database
+        .update(tasks)
+        .set({ deliverableRef: deliverable })
+        .where(eq(tasks.id, turnCard));
+      const goalCard = await board.opened({
+        tenantId: target.tenantId,
+        title: "Goal card",
+        executorAgentId: here.botId,
+        source: "responsibility",
+        channelRef: here.threadId,
+        runRef: goalRunId,
+      });
+      await database
+        .update(responsibilityRuns)
+        .set({
+          status: "waiting",
+          waiting: { kind: "approval", approvalId: id } as never,
+        })
+        .where(eq(responsibilityRuns.id, goalRunId));
+      return [turnCard, goalCard];
+    },
+  );
+  await settle(5);
+  await here.back.stop();
+  await here.turnComes(id, { board });
+  const [turnCard, goalCard, trackedCard] = await runAsTenant(
+    target.tenantId,
+    async () => {
+      const [t] = await database
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, turnCardId));
+      const [g] = await database
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, goalCardId));
+      const [tr] = await database
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, here.taskId));
+      return [t, g, tr];
+    },
+  );
+  expect(turnCard).toMatchObject({
+    status: "failed",
+    deliverableRef: deliverable,
+  });
+  expect(goalCard).toMatchObject({ status: "failed" });
+  expect(trackedCard?.status).toBe("running");
+  expect(here.sent).toHaveLength(0);
+});
+
+test("group thread retry after endWaiting closed the row and removeBots dropped group_bot_threads does not fall back to tellStopped", async () => {
+  const here = await world("group-removed-bot");
+  const { target } = here;
+  const groupChannelId = randomUUID();
+  await runAsTenant(target.tenantId, async () => {
+    await database
+      .insert(channels)
+      .values({ id: groupChannelId, name: "Group", description: "" });
+    await database.insert(groupMessages).values({
+      id: randomUUID(),
+      channelId: groupChannelId,
+      ownerUserId: target.tenantId,
+      agentId: here.botId,
+      threadId: here.threadId,
+      text: "这一轮没有接着做。",
+      status: "failed",
+    });
+  });
+  const id = await here.approved(PERSON_INITIATOR, "allow_once", true);
+  await settle(5);
+  await here.back.stop();
+  await here.turnComes(id);
+  expect(here.sent).toHaveLength(0);
+  expect(here.continued).toHaveLength(0);
   expect(here.said).toEqual([]);
 });
