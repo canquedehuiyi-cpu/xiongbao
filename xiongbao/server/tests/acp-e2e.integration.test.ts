@@ -1109,6 +1109,21 @@ describe("an external employee, end to end", () => {
       await as(() => lifecycle.resume(hirer.id, agentId));
       await d.beat();
       await until(() => prompts() === 2, "both to start after the resume");
+      // Both simulated employees can still be waiting for the fixture's permission.
+      await until(async () => {
+        for (const request of await d.approvalRows()) {
+          if (request.status !== "pending") continue;
+          const response = await d.call(
+            "POST",
+            `/approvals/${request.id}/decision`,
+            { decision: "allow_once" },
+          );
+          expect(response.status).toBe(200);
+        }
+        await d.beat();
+        const rows = await d.turnRows(agentId);
+        return rows.length === 2 && rows.every((row) => row.status === "done");
+      }, "both resumed turns to finish before teardown");
     } finally {
       resetBotLifecycleForTests();
     }
@@ -2348,6 +2363,19 @@ describe("an external employee, end to end", () => {
   };
   const changed = (path: string, id: string) => edit(id, path, "a\n", "b\nc\n");
 
+  // The first card can settle while the second turn still writes into this thread.
+  const finishBoth = async (
+    { d, agentId, run }: AtWork,
+    next: { state: { done: boolean } },
+  ) => {
+    await until(async () => {
+      await d.beat();
+      const rows = await d.turnRows(agentId);
+      return rows.length === 2 && rows.every((row) => row.status === "done");
+    }, "both turns to finish before teardown");
+    await until(() => run.state.done && next.state.done, "both streams to end");
+  };
+
   for (const dispatched of [false, true]) {
     const card = dispatched ? "a followed card" : "a plain card";
     test(`a file changed before a second message comes in is on the card (${card})`, async () => {
@@ -2363,9 +2391,12 @@ describe("an external employee, end to end", () => {
       );
       const { d, agentId, threadId, run } = turn;
       await until(() => texts(run.events).includes("再看一遍"), "the edit");
-      await d.say(agentId, threadId, "顺便看看今天星期几", { fromPage: true });
+      const next = await d.say(agentId, threadId, "顺便看看今天星期几", {
+        fromPage: true,
+      });
       const done = await cardSays(turn, run.runId, "awaiting_review");
       expect(done).toEqual({ files: 1, added: 2, removed: 1 });
+      await finishBoth(turn, next);
     }, 60_000);
 
     test(`a change that waits for permission while a second message comes in is on the card (${card})`, async () => {
@@ -2404,7 +2435,9 @@ describe("an external employee, end to end", () => {
         async () => (await asked())?.status === "pending",
         "the approval",
       );
-      await d.say(agentId, threadId, "再做第二件", { fromPage: true });
+      const next = await d.say(agentId, threadId, "再做第二件", {
+        fromPage: true,
+      });
       await until(
         async () => (await d.turnRows(agentId)).length === 2,
         "the second to wait in its lane",
@@ -2414,6 +2447,7 @@ describe("an external employee, end to end", () => {
       });
       const done = await cardSays(turn, run.runId, "awaiting_review");
       expect(done).toEqual({ files: 1, added: 2, removed: 1 });
+      await finishBoth(turn, next);
     }, 60_000);
   }
 
@@ -2441,6 +2475,7 @@ describe("an external employee, end to end", () => {
       if (!dispatched) await cardSays(turn, next.runId, "awaiting_review");
       const done = await cardSays(turn, run.runId, "awaiting_review");
       expect(done).toEqual({ files: 1, added: 2, removed: 1 });
+      await finishBoth(turn, next);
       expect(JSON.stringify(await d.threadEvents(threadId))).not.toContain(
         "已停止",
       );
@@ -2459,19 +2494,17 @@ describe("an external employee, end to end", () => {
       );
       const { d, agentId, threadId, run } = turn;
       let runs = 0;
+      let next: Awaited<ReturnType<typeof d.say>> | undefined;
       second = async () => {
         second = async () => {};
-        await d.say(agentId, threadId, "再做第二件", { fromPage });
+        next = await d.say(agentId, threadId, "再做第二件", { fromPage });
         runs += 1;
       };
       const done = await cardSays(turn, run.runId, "awaiting_review");
       expect(runs).toBe(1);
       expect(done).toEqual({ files: 1, added: 2, removed: 1 });
-      await until(async () => {
-        await d.beat();
-        const rows = await d.turnRows(agentId);
-        return rows.length === 2 && rows.every((row) => row.status === "done");
-      }, "both to be done");
+      if (!next) throw new Error("second turn did not start");
+      await finishBoth(turn, next);
       expect((await d.card(run.runId))[0]?.status).toBe("awaiting_review");
       expect(d.down.some(({ type }) => type === "acp.cancel")).toBeFalse();
       const said = await stored(turn, "第一件做完了。");

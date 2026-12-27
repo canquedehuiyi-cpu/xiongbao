@@ -64,11 +64,9 @@ test(
     const { container } = await renderAt("/settings", "team-member");
     await waitFor(() => expect(bars(container)).toHaveLength(1));
     await act(async () => {
-      queryClient.setQueryData(currentUserQueryOptions().queryKey, {
-        ...USER,
-        id: "other-account",
-        role: "user",
-      });
+      queryClient.setQueryData(currentUserQueryOptions().queryKey, (user) =>
+        user ? { ...user, id: "other-account" } : user,
+      );
     });
     await waitFor(() => expect(bars(container)).toHaveLength(0));
   },
