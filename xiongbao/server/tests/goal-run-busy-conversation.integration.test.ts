@@ -515,7 +515,7 @@ test("the goal or its employee paused after the answer, and left so: they are to
         async (runId: string) => {
           await store.transition(ownerId, await goalOf(runId), "active");
         },
-        "这个长期目标就暂停或删除了",
+        "这个长期目标就暂停或结束了",
       ],
       // By the server, after too many failures: nobody took it back, and it does not go on either.
       [

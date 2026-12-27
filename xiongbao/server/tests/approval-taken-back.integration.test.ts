@@ -172,18 +172,35 @@ async function world(name: string) {
       machine: "device",
     } as Parameters<typeof createHeadlessComputerTools>[0]);
 
+  /** The same with an app's tool, which needs no computer. */
+  const sent: unknown[] = [];
+  const send = async (args: unknown) => {
+    await approvals.gate({
+      actorId: tenant,
+      botId,
+      toolRef: "mail/send",
+      effect: "send",
+      scope: "send",
+      destructive: true,
+      args,
+    });
+    sent.push(args);
+    return { text: "sent", isError: false };
+  };
   /** The employee wants to run the command, is asked about it, and the person says yes. */
   const approved = async (
     asker: AuditInitiator = PERSON_INITIATOR,
     decision: "allow_once" | "deny" = "allow_once",
+    byApp = false,
   ) => {
     const toolCallId = randomUUID();
-    const args = { command: COMMAND };
+    const args = byApp ? { to: "a@example.test" } : { command: COMMAND };
+    const toolName = byApp ? "mail_send" : "computer_run_command";
     const context: ApprovalContinuation = {
       runId: randomUUID(),
       threadId,
       toolCallId,
-      toolName: "computer_run_command",
+      toolName,
       args,
       messages: [
         {
@@ -195,7 +212,7 @@ async function world(name: string) {
               id: toolCallId,
               type: "function",
               function: {
-                name: "computer_run_command",
+                name: toolName,
                 arguments: JSON.stringify(args),
               },
             },
@@ -213,10 +230,12 @@ async function world(name: string) {
     const id = await as(() =>
       withApprovalContext(context, async () => {
         try {
-          await tool?.execute(args, {
-            toolCallId,
-            signal: new AbortController().signal,
-          } as Parameters<NonNullable<typeof tool>["execute"]>[1]);
+          if (byApp) await send(args);
+          else
+            await tool?.execute(args, {
+              toolCallId,
+              signal: new AbortController().signal,
+            } as Parameters<NonNullable<typeof tool>["execute"]>[1]);
         } catch (error) {
           if (error instanceof HeadlessToolSuspension)
             return (error.waiting as { approvalId?: string }).approvalId;
@@ -237,9 +256,7 @@ async function world(name: string) {
     gate: approvals.gate,
     computerTools,
     hostTools: () => [],
-    callTool: async () => {
-      throw new Error("not a tool of an app");
-    },
+    callTool: ({ args }: { args: unknown }) => send(args),
     credentialActorFor: async (actor: string) => actor,
     coordinationCall: async () => null,
     answer: () => "",
@@ -315,6 +332,11 @@ async function world(name: string) {
           giveUpWaiting(transaction, tenant, { cardIn: [threadId] }),
         ),
       ),
+    /** As 「停止」 on 「动态」 does it, on a task handed on. */
+    stopTurn: (turn: string) =>
+      as(() =>
+        writeTakenBack(database, tenant, `turn:${turn}`, { why: "stopped" }),
+      ),
     switchOff: () =>
       as(() =>
         writeTakenBack(database, tenant, `routine:${ROUTINE.id}`, {
@@ -352,6 +374,7 @@ async function world(name: string) {
     turns,
     comesOnline,
     ran,
+    sent,
     said,
     continued,
     back,
@@ -487,12 +510,16 @@ for (const [how, decision] of [
     );
     if (how === "completed since") await off();
     await here.turnComes(id);
-    expect(here.ran).toEqual(decision === "deny" ? [] : [COMMAND]);
+    expect(here.ran).toEqual(
+      decision === "deny" || how === "completed since" ? [] : [COMMAND],
+    );
     expect(here.continued).toEqual([]);
     const said =
       decision === "deny"
         ? "还没轮到接着做，这个长期目标已经停下或结束了，所以没有接着做。还要做的话，再发一条消息说一声就行。"
-        : "这一步已经执行了，这个长期目标已经停下或结束了，所以没有接着做后面的。";
+        : how === "completed since"
+          ? "还没轮到这一步，这个长期目标就暂停或结束了，所以没有执行，之后也不会自动执行。需要的话请重新发起。"
+          : "这一步已经执行了，这个长期目标已经停下或结束了，所以没有接着做后面的。";
     expect(here.said).toEqual([said]);
     const [run] = await runAsTenant(target.tenantId, () =>
       database
@@ -522,6 +549,30 @@ for (const how of WAYS)
       ]);
     }
   });
+
+test("a step of an app, approved and then 「暂不」 to connecting a computer: carried out, for it needs none. Stopped, it is not", async () => {
+  for (const how of ["later", "stop"] as const) {
+    const here = await world(`app-${how}`);
+    const id = await here.approved(PERSON_INITIATOR, "allow_once", true);
+    await settle(5);
+    await here.back[how]();
+    await here.turnComes(id);
+    expect(here.sent).toHaveLength(how === "later" ? 1 : 0);
+    expect(here.continued).toHaveLength(how === "later" ? 1 : 0);
+  }
+});
+
+test("a turn nobody came back to goes on, and has a step approved: it goes with a hand-over stopped since", async () => {
+  const here = await world("still-that-turn");
+  here.comesOnline();
+  const turn = randomUUID();
+  const id = await here.approved({ ...PERSON_INITIATOR, resumed: { turn } });
+  await settle(5);
+  await here.back.stopTurn(turn);
+  await here.turnComes(id);
+  expect(here.ran).toEqual([]);
+  expect(here.continued).toEqual([]);
+});
 
 for (const how of WAYS)
   test(`approved and carried out, then ${how} before the employee went on: said as done, and nothing follows`, async () => {

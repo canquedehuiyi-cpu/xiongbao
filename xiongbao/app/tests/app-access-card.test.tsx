@@ -837,6 +837,39 @@ describe("carrying the task on once the app is ready", () => {
     expect(view.asked).toHaveLength(1);
   });
 
+  test("暂不 after 重新选择 sends again only when definitely unsent, never when already sent or unknown", async () => {
+    servingNow({ live: appAccess({ state: "not_connected" }) });
+    const view = inConversation(
+      <AppAccessCard
+        place={{ toolCallId: nextId(), latest: true }}
+        prompt={prompt()}
+      />,
+    );
+    const skip = () => view.findByRole("button", { name: "暂不使用 Gmail" });
+    fireEvent.click(await skip());
+    expect(view.asked).toEqual([goWithoutMessage("Gmail")]);
+    view.failed("unsent");
+    fireEvent.click(await view.findByRole("button", { name: "重新选择" }));
+    fireEvent.click(await skip());
+    expect(view.asked).toEqual(Array(2).fill(goWithoutMessage("Gmail")));
+    view.failed("unknown");
+    fireEvent.click(await view.findByRole("button", { name: "重新选择" }));
+    fireEvent.click(await skip());
+    expect(view.asked).toHaveLength(2);
+    // Synchronous double-click on a fresh card sends only once too.
+    cleanup();
+    const fresh = inConversation(
+      <AppAccessCard
+        place={{ toolCallId: nextId(), latest: true }}
+        prompt={prompt()}
+      />,
+    );
+    const button = await fresh.findByRole("button", { name: "暂不使用 Gmail" });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(fresh.asked).toEqual([goWithoutMessage("Gmail")]);
+  });
+
   test("after 暂不 an app that becomes ready elsewhere is theirs to go on with, also when their word never went out", async () => {
     const state = { live: appAccess({ state: "not_connected" }) };
     servingNow(state);

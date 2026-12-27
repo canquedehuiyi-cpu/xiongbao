@@ -1121,7 +1121,8 @@ export function createWakerFlowStore(options: {
           status: outcome.status,
           answer: outcome.answer,
           requestId: outcome.requestId,
-          updatedAt: new Date(),
+          // By the clock a switch-off is written down with: which came first counts (`threads/called-off.ts`).
+          updatedAt: sql`clock_timestamp()`,
         })
         .where(and(mine, eq(flowConfirmations.status, "pending")))
         .returning(confirmationColumns),
