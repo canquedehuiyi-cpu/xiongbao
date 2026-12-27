@@ -840,6 +840,13 @@ describe("没等到本人，已经记成没做完的卡", () => {
     expect(await s.look()).toEqual(FAILED);
   }, 30_000);
 
+  test("他不批准，被拒动作不执行；员工改用其他方式交出结果时不误丢", async () => {
+    const s = await start("自动任务", ["交图"], true);
+    await s.carriesOn(() => s.approve("deny"));
+    expect(s.did.批准的动作).toBe(0);
+    expect(await s.look()).toEqual(DONE);
+  }, 30_000);
+
   test("自动任务先批准、又请他来，没等到：记没做完，不说成待查收", async () => {
     const s = await start("自动任务", ["请他来", "说没做成"], true);
     await s.carriesOn(s.approve);

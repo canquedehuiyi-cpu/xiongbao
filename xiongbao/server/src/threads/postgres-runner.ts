@@ -1152,8 +1152,6 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       adoptedCard.getStore() === undefined && carriedOn
         ? carriedOnHow()
         : undefined;
-    // A turn carried on after its person's denial leaves the card that ended as it is (`carryOnRunnerCard`).
-    const settledStays = carriedHow?.undone === true;
     // And every turn that carries another on leaves a group's card that says its work is void.
     const voidStays = adoptedCard.getStore() === undefined && !!carriedOn;
     /*
@@ -1368,7 +1366,6 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               enter,
               idleOnly,
               personChat,
-              settledStays,
               voidStays,
               carriedHow,
               cutSince,
@@ -1685,8 +1682,6 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     idleOnly = false,
     /** The turn arrived as a person's own chat request (`asPersonChat`). */
     personChat = false,
-    /** This turn carries another on: a card its denial ended stays failed (`carryOnRunnerCard`). */
-    settledStays = false,
     /** This turn carries another on: a group's card voided while it ended stays void (`keepVoidedOutside`). */
     voidStays = false,
     /** This turn carries on one that stopped for its person: how (`carryOnRunnerCard`). */
@@ -1993,11 +1988,9 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
               : atComputer && carried?.firing
                 ? { failed: true, deliverableRef }
                 : { ...end, deliverableRef }),
-            // A card the person's denial ended stays failed (`carryOnRunnerCard`), and so does a failed one
-            // whose turn, carried on, only stopped for them again: nothing is done yet. A void one says so.
-            ...(settledStays || (!voided && (undone || endedWaiting(events)))
-              ? { keepFailed: true }
-              : {}),
+            // A card that failed stays failed when nothing was done yet or it stopped to wait again.
+            // A void card says so instead of keeping a generic failure.
+            ...(!voided && undone ? { keepFailed: true } : {}),
             ...(crewRunId ? { crewStep: { runId: crewRunId, undone } } : {}),
             /*
              * Its person was let back while this turn was ending, and a group's card was voided with the
