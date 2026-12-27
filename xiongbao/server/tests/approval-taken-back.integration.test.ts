@@ -298,10 +298,13 @@ async function world(name: string) {
       forwardedProps: {},
       initiator: asker,
     };
-    const tool = isHost
+    const hostTool = isHost
       ? hostToolsFor({ actorId: tenant, botId, initiator: asker }).find(
           ({ name: n }) => n === toolName,
         )
+      : undefined;
+    const tool = isHost
+      ? undefined
       : (await computerTools(tenant, botId, asker)).find(
           ({ definition }) => definition.name === "computer_run_command",
         );
@@ -311,7 +314,7 @@ async function world(name: string) {
           if (byApp === "connector_host")
             await send(args, "host/run_command", true);
           else if (byApp === true) await send(args, "mail/send", true);
-          else if (isHost) await tool?.execute(args);
+          else if (isHost) await hostTool?.execute(args);
           else
             await tool?.execute(args, {
               toolCallId,
