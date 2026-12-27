@@ -356,6 +356,7 @@ async function carriedOn(
   const heard = (runTurn: typeof speaking) =>
     due(
       createPersonResponseTick({
+        database,
         approvalQueue: queue,
         personResponseOwner: `parked-${id}`,
         authoriseQuestion: async () => {},

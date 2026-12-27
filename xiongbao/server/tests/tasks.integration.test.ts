@@ -1730,6 +1730,7 @@ describe("a task left waiting when its person's account was disabled", () => {
     },
   ) =>
     createPersonResponseTick({
+      database,
       approvalQueue: queue,
       personResponseOwner: `${prefix}-answers`,
       authoriseQuestion: async () => undefined,
