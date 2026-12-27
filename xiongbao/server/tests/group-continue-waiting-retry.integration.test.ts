@@ -1,0 +1,481 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import { reopenStoppedApproval } from "../src/approvals/reopen";
+import { createApprovalResumeTick } from "../src/approvals/resume-sweep";
+import { createApprovalService } from "../src/approvals/service";
+import { createApprovalStore } from "../src/approvals/store";
+import {
+  approvalRequests,
+  channelMemberships,
+  groupMessagePrivate,
+  tasks,
+  users,
+  workItems,
+} from "../src/db/schema";
+import { createResponsibilityStore } from "../src/responsibilities/store";
+import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { GROUP_WAITING_ENDED } from "../src/tenant/voided";
+import { createWorkQueue, DEFAULT_MAX_ATTEMPTS } from "../src/work/queue";
+import { groupWorld } from "./support/group-world";
+import {
+  board,
+  database,
+  setUp,
+  tearDown,
+  world,
+} from "./support/parked-world";
+
+const colleagues: string[] = [];
+
+async function addColleague() {
+  const id = `colleague-${randomUUID()}`;
+  const email = `${id}@example.test`;
+  colleagues.push(id);
+  await asPlatform(() =>
+    database.insert(users).values({
+      id,
+      email,
+      name: "Colleague",
+      role: "user",
+    }),
+  );
+  return { id, email };
+}
+
+async function setupSharedGroup(options?: { names?: string[] }) {
+  await asPlatform(() => database.delete(workItems));
+  const w = await world();
+  const colleague = await addColleague();
+  const announced: unknown[] = [];
+  let shareCalls = 0;
+  let runnerCalls = 0;
+  let startedCalls = 0;
+  let executedCount = 0;
+  const g = await groupWorld(w, {
+    shared: true,
+    asksFirst: true,
+    ...(options?.names ? { names: options.names } : {}),
+    more: {
+      privateShare: async () => {
+        shareCalls += 1;
+        return {
+          status: "denied" as const,
+          message: "私密内容不能发到群里",
+        };
+      },
+      announce: async (ev: unknown) => {
+        announced.push(ev);
+      },
+    },
+  });
+  await runAsTenant(w.id, () =>
+    g.groups.addMember(w.id, g.channel.id, { email: colleague.email }),
+  );
+  const key = await g.say("@Ada 提交订单");
+  await g.drain();
+  const approvalId = g.asked();
+  await g.allow();
+
+  const workState = async () => {
+    const [row] = await asPlatform(() =>
+      database
+        .select({
+          attempts: workItems.attempts,
+          runAt: workItems.runAt,
+          finishedAt: workItems.finishedAt,
+          lastError: workItems.lastError,
+          leaseUntil: workItems.leaseUntil,
+        })
+        .from(workItems)
+        .where(eq(workItems.key, approvalId)),
+    );
+    return row;
+  };
+
+  const makeDue = async () => {
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      await asPlatform(() =>
+        database
+          .update(workItems)
+          .set({ runAt: new Date(0) })
+          .where(eq(workItems.key, approvalId)),
+      );
+      const state = await workState();
+      if (state && state.runAt.getTime() === 0 && state.leaseUntil === null)
+        return;
+      await Bun.sleep(10);
+    }
+  };
+  await makeDue();
+
+  const makeTick = (
+    runner: (input: {
+      onStarted?: () => void;
+    }) => Promise<{ replyText: string; stopped?: true }>,
+  ) =>
+    createApprovalResumeTick({
+      approvalQueue: createWorkQueue(database),
+      approvalOwner: `group-retry-${w.id}`,
+      approvalService: createApprovalService(
+        createApprovalStore(database, board),
+        undefined,
+        undefined,
+        { settlement: "database" },
+      ),
+      executeApprovedAction: async () => {
+        executedCount += 1;
+        return "action-done";
+      },
+      database,
+      responsibilityStore: createResponsibilityStore(database, {
+        resolveTarget: async () => ({ threadId: `thread-${w.id}` }),
+      }),
+      groupConversations: g.groups,
+      approvalContinuationRunner: async (input: { onStarted?: () => void }) => {
+        runnerCalls += 1;
+        const result = await runner({
+          onStarted: () => {
+            startedCalls += 1;
+            input.onStarted?.();
+          },
+        });
+        return result;
+      },
+      channelStore: { recordActivity: async () => {} } as never,
+      actorFor: async () => ({ id: w.id }) as never,
+      notify: async () => undefined,
+      reopen: (req) => reopenStoppedApproval(database, req, board),
+      say: async () => true,
+      board,
+    });
+
+  const privateCount = async () => {
+    const [row] = await g.lines(key);
+    if (!row?.agentId) return 0;
+    const rows = await asPlatform(() =>
+      database
+        .select({ messageId: groupMessagePrivate.messageId })
+        .from(groupMessagePrivate)
+        .where(eq(groupMessagePrivate.messageId, `${key}:${row.agentId}`)),
+    );
+    return rows.length;
+  };
+
+  const approvalStatus = async () => {
+    const [row] = await asPlatform(() =>
+      database
+        .select({ status: approvalRequests.status })
+        .from(approvalRequests)
+        .where(eq(approvalRequests.id, approvalId)),
+    );
+    return row?.status;
+  };
+
+  const runTick = async (tick: () => Promise<void>) => {
+    const before = await workState();
+    await asPlatform(tick);
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      const state = await workState();
+      if (
+        state &&
+        state.leaseUntil === null &&
+        (state.finishedAt !== null || state.attempts > (before?.attempts ?? 0))
+      )
+        break;
+      await Bun.sleep(10);
+    }
+  };
+
+  const cardStates = () =>
+    asPlatform(() =>
+      database
+        .select({ status: tasks.status, lastError: tasks.lastError })
+        .from(tasks)
+        .where(eq(tasks.tenantId, w.id)),
+    );
+
+  return {
+    w,
+    g,
+    key,
+    approvalId,
+    announced,
+    makeTick,
+    makeDue,
+    runTick,
+    privateCount,
+    approvalStatus,
+    workState,
+    cardStates,
+    counts: () => ({ shareCalls, runnerCalls, startedCalls, executedCount }),
+  };
+}
+
+describe("group continueWaiting retry and removal consistency", () => {
+  beforeAll(() => {
+    setUp();
+  });
+
+  afterAll(async () => {
+    await asPlatform(async () => {
+      await database.delete(workItems);
+      for (const id of colleagues) {
+        await database.delete(users).where(eq(users.id, id));
+      }
+    });
+    await tearDown();
+  });
+
+  test("pre-onStarted failure keeps group row waiting so retry stays bound to group_messages and shareGate", async () => {
+    const s = await setupSharedGroup();
+    const tick = s.makeTick(async ({ onStarted }) => {
+      if (s.counts().runnerCalls === 1)
+        throw new Error("Transient pre-start lease error");
+      onStarted?.();
+      return { replyText: "PRIVATE_SECRET_RESULT" };
+    });
+
+    await s.runTick(tick);
+    expect(s.counts()).toEqual({
+      shareCalls: 0,
+      runnerCalls: 1,
+      startedCalls: 0,
+      executedCount: 1,
+    });
+    expect(await s.g.lines(s.key)).toMatchObject([
+      { status: "waiting", text: "" },
+    ]);
+    expect(await s.privateCount()).toBe(1);
+    expect(s.announced).toHaveLength(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "running" }]);
+    expect(await s.approvalStatus()).toBe("approved");
+    expect((await s.workState())?.finishedAt).toBeNull();
+
+    await s.makeDue();
+    await s.runTick(tick);
+    expect(s.counts()).toEqual({
+      shareCalls: 1,
+      runnerCalls: 2,
+      startedCalls: 1,
+      executedCount: 1,
+    });
+    expect(await s.g.lines(s.key)).toMatchObject([
+      { status: "failed", text: "私密内容不能发到群里" },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    expect(await s.approvalStatus()).toBe("completed");
+    expect((await s.workState())?.finishedAt).not.toBeNull();
+  }, 30_000);
+
+  test("pre-onStarted failure followed by Bot removal refuses retry execution and closes row and card", async () => {
+    const s = await setupSharedGroup({ names: ["Ada", "Grace", "Hal"] });
+    const tick = s.makeTick(async ({ onStarted }) => {
+      if (s.counts().runnerCalls === 1)
+        throw new Error("Transient pre-start lease error");
+      onStarted?.();
+      return { replyText: "PRIVATE_SECRET_RESULT" };
+    });
+
+    await s.runTick(tick);
+    const [waitingRow] = await s.g.lines(s.key);
+    expect(waitingRow?.status).toBe("waiting");
+    expect(await s.privateCount()).toBe(1);
+
+    await runAsTenant(s.w.id, () =>
+      s.g.groups.removeBots(s.w.id, s.g.channel.id, [
+        waitingRow?.agentId ?? "",
+      ]),
+    );
+
+    await s.makeDue();
+    await s.runTick(tick);
+    expect(s.counts()).toEqual({
+      shareCalls: 0,
+      runnerCalls: 1,
+      startedCalls: 0,
+      executedCount: 1,
+    });
+    expect(await s.g.lines(s.key)).toMatchObject([
+      { status: "failed", text: GROUP_WAITING_ENDED },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    expect(await s.approvalStatus()).toBe("completed");
+    expect(s.announced).toHaveLength(1);
+  }, 30_000);
+
+  test("owner leaving shared group before continuation closes waiting row without running detached", async () => {
+    const s = await setupSharedGroup();
+    const tick = s.makeTick(async ({ onStarted }) => {
+      onStarted?.();
+      return { replyText: "PRIVATE_SECRET_RESULT" };
+    });
+
+    await asPlatform(() =>
+      database
+        .delete(channelMemberships)
+        .where(
+          and(
+            eq(channelMemberships.channelId, s.g.channel.id),
+            eq(channelMemberships.userId, s.w.id),
+          ),
+        ),
+    );
+
+    await s.runTick(tick);
+    expect(s.counts()).toEqual({
+      shareCalls: 0,
+      runnerCalls: 0,
+      startedCalls: 0,
+      executedCount: 1,
+    });
+    expect(await s.g.lines(s.key)).toMatchObject([
+      { status: "failed", text: GROUP_WAITING_ENDED },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    expect(await s.approvalStatus()).toBe("completed");
+    expect(s.announced).toHaveLength(1);
+  }, 30_000);
+
+  test("pre-onStarted failure followed by owner leaving shared group closes waiting row without running detached", async () => {
+    const s = await setupSharedGroup();
+    const tick = s.makeTick(async ({ onStarted }) => {
+      if (s.counts().runnerCalls === 1)
+        throw new Error("Transient pre-start lease error");
+      onStarted?.();
+      return { replyText: "PRIVATE_SECRET_RESULT" };
+    });
+
+    await s.runTick(tick);
+    expect(await s.g.lines(s.key)).toMatchObject([{ status: "waiting" }]);
+
+    await asPlatform(() =>
+      database
+        .delete(channelMemberships)
+        .where(
+          and(
+            eq(channelMemberships.channelId, s.g.channel.id),
+            eq(channelMemberships.userId, s.w.id),
+          ),
+        ),
+    );
+
+    await s.makeDue();
+    await s.runTick(tick);
+    expect(s.counts()).toEqual({
+      shareCalls: 0,
+      runnerCalls: 1,
+      startedCalls: 0,
+      executedCount: 1,
+    });
+    expect(await s.g.lines(s.key)).toMatchObject([
+      { status: "failed", text: GROUP_WAITING_ENDED },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    expect(await s.approvalStatus()).toBe("completed");
+    expect(s.announced).toHaveLength(1);
+  }, 30_000);
+
+  test("already-closed group row after endWaiting and removeBots does not detach into run()", async () => {
+    const s = await setupSharedGroup({ names: ["Ada", "Grace", "Hal"] });
+    const tick = s.makeTick(async ({ onStarted }) => {
+      onStarted?.();
+      return { replyText: "PRIVATE_SECRET_RESULT" };
+    });
+    const [waitingRow] = await s.g.lines(s.key);
+    await runAsTenant(s.w.id, () =>
+      s.g.groups.endWaiting(s.approvalId, GROUP_WAITING_ENDED),
+    );
+    await runAsTenant(s.w.id, () =>
+      s.g.groups.removeBots(s.w.id, s.g.channel.id, [
+        waitingRow?.agentId ?? "",
+      ]),
+    );
+
+    await s.runTick(tick);
+    expect(s.counts()).toEqual({
+      shareCalls: 0,
+      runnerCalls: 0,
+      startedCalls: 0,
+      executedCount: 1,
+    });
+    expect(await s.g.lines(s.key)).toMatchObject([
+      { status: "failed", text: GROUP_WAITING_ENDED },
+    ]);
+    expect(await s.approvalStatus()).toBe("completed");
+  }, 30_000);
+
+  test("post-onStarted failure closes group row immediately and does not retry", async () => {
+    const s = await setupSharedGroup();
+    const tick = s.makeTick(async ({ onStarted }) => {
+      onStarted?.();
+      throw new Error("Mid-stream provider failure");
+    });
+
+    await s.runTick(tick);
+    expect(s.counts()).toEqual({
+      shareCalls: 0,
+      runnerCalls: 1,
+      startedCalls: 1,
+      executedCount: 1,
+    });
+    expect(await s.g.lines(s.key)).toMatchObject([
+      { status: "failed", text: "Mid-stream provider failure" },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    expect(await s.approvalStatus()).toBe("completed");
+    expect((await s.workState())?.finishedAt).not.toBeNull();
+    expect(s.announced).toHaveLength(1);
+  }, 30_000);
+
+  test("exhausted pre-onStarted retries close group row during final abandon instead of leaving it waiting", async () => {
+    const s = await setupSharedGroup();
+    const tick = s.makeTick(async () => {
+      throw new Error("Still unreachable before start");
+    });
+    await asPlatform(() =>
+      database
+        .update(workItems)
+        .set({ attempts: DEFAULT_MAX_ATTEMPTS - 1, runAt: new Date(0) })
+        .where(eq(workItems.key, s.approvalId)),
+    );
+
+    await s.runTick(tick);
+    expect(s.counts()).toEqual({
+      shareCalls: 0,
+      runnerCalls: 2,
+      startedCalls: 0,
+      executedCount: 1,
+    });
+    expect(await s.g.lines(s.key)).toMatchObject([
+      { status: "failed", text: "Still unreachable before start" },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    expect(s.announced).toHaveLength(1);
+  }, 30_000);
+
+  test("non-group continuation with unknown threadId still runs normally", async () => {
+    const s = await setupSharedGroup();
+    let ran = 0;
+    const outcome = await runAsTenant(s.w.id, () =>
+      s.g.groups.continueWaiting(
+        `non-group-${randomUUID()}`,
+        async () => {
+          ran += 1;
+          return { replyText: "dm-ok" };
+        },
+        { threadId: `dm-${randomUUID()}`, hasStarted: () => false },
+      ),
+    );
+    expect(ran).toBe(1);
+    expect(outcome).toEqual({ replyText: "dm-ok" });
+  }, 30_000);
+});

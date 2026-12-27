@@ -325,6 +325,7 @@ export function createApprovalResumeTick(deps: {
           ) => asDecided(() => deps.executeApprovedAction(action));
           // Set once the item is understood, so its last failed try can still tell the Bot.
           let abandon: ((reason: string) => Promise<void>) | undefined;
+          let abandoning = false;
           try {
             const input = z
               .object({
@@ -632,6 +633,10 @@ export function createApprovalResumeTick(deps: {
                     }).catch(async (error: unknown) => {
                       throw await saidAtCut(error);
                     }),
+                  {
+                    threadId: snapshot.threadId,
+                    ...(abandoning ? {} : { hasStarted: () => turn.started }),
+                  },
                 );
               } catch (error) {
                 if (!(error instanceof HeadlessToolSuspension)) {
@@ -1184,13 +1189,15 @@ export function createApprovalResumeTick(deps: {
                 }
               },
             };
-            abandon = (reason) =>
-              approvalService.abandon(
+            abandon = (reason) => {
+              abandoning = true;
+              return approvalService.abandon(
                 input.ownerUserId,
                 input.approvalId,
                 reason,
                 resumeDependencies,
               );
+            };
             await approvalService.resume(
               input.ownerUserId,
               input.approvalId,

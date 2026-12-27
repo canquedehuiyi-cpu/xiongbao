@@ -121,6 +121,7 @@ import { conversationBusy } from "../threads/one-at-a-time";
 import { roundHungByEntry } from "../threads/unattended-card";
 import type { WorkQueue } from "../work/queue";
 import {
+  AccountCutError,
   forEveryone,
   markIfCut,
   QUEUED_CUT_REASON,
@@ -333,6 +334,14 @@ export type GroupStore = {
   ): Promise<void>;
   /** The waiting row a paused approval belongs to, if it is a group turn's. */
   waitingFor(approvalId: string): Promise<GroupMessage | null>;
+  /** Whether a thread belongs to a group (`group_bot_threads` or `group_messages`), even after removal. */
+  isGroupThread?(threadId: string): Promise<boolean>;
+  /** Close the owner's own waiting group row when RLS hides it after they left the group. */
+  closeUnseenWaiting?(
+    approvalId: string,
+    ownerUserId: string,
+    threadId: string,
+  ): Promise<{ id: string; channelId: string; agentId: string } | null>;
   /**
    * The peers among `peers` this conversation already lets this Bot hand work to without a new
    * approval: the framing says how to reach a peer, and a handoff the person has already allowed is
@@ -1250,6 +1259,76 @@ export function createGroupStore(
             details: { ...row.message.details, ...row.held },
           }
         : null;
+    },
+    async isGroupThread(threadId) {
+      return asPlatform(async () => {
+        const [thread] = await database
+          .select({ channelId: groupBotThreads.channelId })
+          .from(groupBotThreads)
+          .where(eq(groupBotThreads.threadId, threadId))
+          .limit(1);
+        if (thread) return true;
+        // A Bot removed from a group drops its `group_bot_threads` row while its messages stay.
+        const [message] = await database
+          .select({ id: groupMessages.id })
+          .from(groupMessages)
+          .where(eq(groupMessages.threadId, threadId))
+          .limit(1);
+        return message !== undefined;
+      });
+    },
+    async closeUnseenWaiting(approvalId, ownerUserId, threadId) {
+      if (!ownerUserId || ownerUserId === "platform") return null;
+      return asPlatform(() =>
+        database.transaction(async (tx) => {
+          const [row] = await tx
+            .select({
+              id: groupMessages.id,
+              channelId: groupMessages.channelId,
+              agentId: groupMessages.agentId,
+            })
+            .from(groupMessages)
+            .innerJoin(
+              groupMessagePrivate,
+              and(
+                eq(groupMessagePrivate.messageId, groupMessages.id),
+                eq(groupMessagePrivate.ownerUserId, groupMessages.ownerUserId),
+              ),
+            )
+            .where(
+              and(
+                eq(groupMessages.ownerUserId, ownerUserId),
+                eq(groupMessages.threadId, threadId),
+                eq(groupMessages.status, "waiting"),
+                sql`(${groupMessagePrivate.details}->>'approvalId' = ${approvalId}
+                  or ${groupMessagePrivate.details}->>'signInRequestId' = ${approvalId}
+                  or ${groupMessagePrivate.details}->>'waitId' = ${approvalId})`,
+              ),
+            )
+            .limit(1);
+          if (!row?.agentId) return null;
+          const [closed] = await tx
+            .update(groupMessages)
+            .set({ status: "failed", text: GROUP_WAITING_ENDED })
+            .where(
+              and(
+                eq(groupMessages.id, row.id),
+                eq(groupMessages.ownerUserId, ownerUserId),
+                eq(groupMessages.status, "waiting"),
+              ),
+            )
+            .returning({ id: groupMessages.id });
+          if (!closed) return null;
+          await tx
+            .delete(groupMessagePrivate)
+            .where(eq(groupMessagePrivate.messageId, row.id));
+          return {
+            id: row.id,
+            channelId: row.channelId,
+            agentId: row.agentId,
+          };
+        }),
+      );
     },
     async delegationFreed(input) {
       return readDelegationFreed(database, input);
@@ -3034,9 +3113,38 @@ export function createGroupConversations(deps: {
         /** 恢复后这一轮的思考：接在等待前记下的后面。 */
         onReasoning?: (reasoning: { text: string; ms?: number }) => void;
       }) => Promise<{ replyText: string; stopped?: true; inTime?: true }>,
+      options?: {
+        /** The turn's thread id, when known, so a closed or inaccessible group row never detaches into `run()`. */
+        threadId?: string;
+        /** Whether `run` has actually started (`onStarted`). False keeps the row `waiting` across retries. */
+        hasStarted?: () => boolean;
+      },
     ): Promise<{ replyText: string; stopped?: true }> {
       const row = await deps.store.waitingFor(approvalId);
-      if (!row?.agentId) return run();
+      if (!row?.agentId) {
+        if (
+          options?.threadId &&
+          (await deps.store.isGroupThread?.(options.threadId))
+        ) {
+          const ownerUserId = currentTenant();
+          const closed = await deps.store.closeUnseenWaiting?.(
+            approvalId,
+            ownerUserId,
+            options.threadId,
+          );
+          if (closed) {
+            await closeCard(
+              { ownerUserId, channelId: closed.channelId },
+              closed.agentId,
+              runIdFor(closed.id),
+              true,
+            );
+            await announceTranscript(closed.channelId).catch(() => undefined);
+          }
+          return { replyText: "", stopped: true };
+        }
+        return run();
+      }
       const agentId = row.agentId;
       // 等待前已经记下的标记；这一行之后每次重写都带上（标记不带内容，放行与否都显示）。
       const earlier = marksOf(row.details);
@@ -3175,6 +3283,10 @@ export function createGroupConversations(deps: {
         // 行变成失败了：开着的群页面同样要重读，才看得到这一轮没做完。
         await announceTranscript(row.channelId).catch(() => undefined);
       };
+      if (!(await deps.store.bots(row.channelId)).includes(agentId)) {
+        await endUnfinished(GROUP_WAITING_ENDED);
+        return { replyText: "", stopped: true };
+      }
       try {
         const outcome = await run({
           onToolCall: ({ name, args }) => {
@@ -3308,6 +3420,14 @@ export function createGroupConversations(deps: {
             ...chainFrom(row.details),
             ...allMarks(),
           });
+        else if (
+          options?.hasStarted &&
+          !options.hasStarted() &&
+          !(error instanceof AccountCutError)
+        ) {
+          // Nothing ran before `onStarted`: keep the row `waiting` so retries stay bound to `group_messages` and `shareGate`.
+          throw error;
+        }
         // Suspended again: the new ask parked the card, and it stays there until that is answered.
         else
           await endUnfinished(

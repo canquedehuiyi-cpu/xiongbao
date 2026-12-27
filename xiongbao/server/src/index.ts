@@ -2299,26 +2299,29 @@ await startupLifecycle.run(async (startup) => {
     },
     hold: HoldConversation = holdConversation,
   ) =>
-    groupConversations.continueWaiting(input.waitKey, (hooks) =>
-      oneAtATime(
-        hold,
-        continuationRunner,
-      )({
-        ...(hooks?.onCustom ? { onCustom: hooks.onCustom } : {}),
-        ...(hooks?.onToolCall ? { onToolCall: hooks.onToolCall } : {}),
-        ...(hooks?.onReasoning ? { onReasoning: hooks.onReasoning } : {}),
-        ownerUserId: input.ownerUserId,
-        routineId,
-        agentId: input.botId,
-        threadId: input.snapshot.threadId,
-        instruction: "",
-        initiator: input.snapshot.initiator ?? PERSON_INITIATOR,
-        continuation: {
-          snapshot: input.snapshot,
-          result: input.result,
-          messageId: input.messageId,
-        },
-      }),
+    groupConversations.continueWaiting(
+      input.waitKey,
+      (hooks) =>
+        oneAtATime(
+          hold,
+          continuationRunner,
+        )({
+          ...(hooks?.onCustom ? { onCustom: hooks.onCustom } : {}),
+          ...(hooks?.onToolCall ? { onToolCall: hooks.onToolCall } : {}),
+          ...(hooks?.onReasoning ? { onReasoning: hooks.onReasoning } : {}),
+          ownerUserId: input.ownerUserId,
+          routineId,
+          agentId: input.botId,
+          threadId: input.snapshot.threadId,
+          instruction: "",
+          initiator: input.snapshot.initiator ?? PERSON_INITIATOR,
+          continuation: {
+            snapshot: input.snapshot,
+            result: input.result,
+            messageId: input.messageId,
+          },
+        }),
+      { threadId: input.snapshot.threadId },
     );
   /** What a carried-on turn said, written into the conversation it belongs to. */
   const recordWaitReply = async ({
@@ -5312,8 +5315,8 @@ await startupLifecycle.run(async (startup) => {
           responsibilityStore,
           // Read when an approval is resumed, long after the group conversations below are made.
           groupConversations: {
-            continueWaiting: (approvalId, run) =>
-              groupConversations.continueWaiting(approvalId, run),
+            continueWaiting: (approvalId, run, options) =>
+              groupConversations.continueWaiting(approvalId, run, options),
             endWaiting: (approvalId, reason) =>
               groupConversations.endWaiting(approvalId, reason),
           },
