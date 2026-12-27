@@ -883,6 +883,12 @@ export function createAuth(
         };
       },
     },
+    /*
+     * Better Auth reads a hundred rows when a query names no limit, and does not say that it left some
+     * out. The SCIM plugin names none where it reads a group's members and people's memberships, so
+     * people past the hundredth row lost groups they are in, or kept one that was deleted.
+     */
+    advanced: { database: { defaultFindManyLimit: 100_000 } },
     baseURL: authConfig.baseUrl,
     /*
      * Nothing here takes a sign-in off an account or joins one to it on request. Left open, somebody in
