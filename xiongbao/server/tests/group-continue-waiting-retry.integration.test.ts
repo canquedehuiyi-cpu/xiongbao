@@ -5,6 +5,7 @@ import { reopenStoppedApproval } from "../src/approvals/reopen";
 import { createApprovalResumeTick } from "../src/approvals/resume-sweep";
 import { createApprovalService } from "../src/approvals/service";
 import { createApprovalStore } from "../src/approvals/store";
+import { groupApprovalStop, isChannelGoneForRun } from "../src/channels/group";
 import {
   approvalRequests,
   channelMemberships,
@@ -13,11 +14,13 @@ import {
   groupMessagePrivate,
   groupMessages,
   tasks,
+  threads,
   users,
   workItems,
 } from "../src/db/schema";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { endGroupWaiting } from "../src/tenant/void-records";
 import { GROUP_WAITING_ENDED } from "../src/tenant/voided";
 import { createWorkQueue, DEFAULT_MAX_ATTEMPTS } from "../src/work/queue";
 import { groupWorld } from "./support/group-world";
@@ -333,7 +336,7 @@ describe("group continueWaiting retry and removal consistency", () => {
       shareCalls: 0,
       runnerCalls: 0,
       startedCalls: 0,
-      executedCount: 1,
+      executedCount: 0,
     });
     expect(await s.g.lines(s.key)).toMatchObject([
       { status: "failed", text: GROUP_WAITING_ENDED },
@@ -405,7 +408,7 @@ describe("group continueWaiting retry and removal consistency", () => {
       shareCalls: 0,
       runnerCalls: 0,
       startedCalls: 0,
-      executedCount: 1,
+      executedCount: 0,
     });
     expect(await s.g.lines(s.key)).toMatchObject([
       { status: "failed", text: GROUP_WAITING_ENDED },
@@ -577,10 +580,185 @@ describe("group continueWaiting retry and removal consistency", () => {
       shareCalls: 0,
       runnerCalls: 0,
       startedCalls: 0,
-      executedCount: 1,
+      executedCount: 0,
     });
     expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
     expect(await s.approvalStatus()).toBe("completed");
+  }, 30_000);
+
+  test("Bot removal before execution refuses before executeApprovedAction and closes row and card", async () => {
+    const s = await setupSharedGroup({ names: ["Ada", "Grace", "Hal"] });
+    const tick = s.makeTick(async ({ onStarted }) => {
+      onStarted?.();
+      return { replyText: "PRIVATE_SECRET_RESULT" };
+    });
+    const [waitingRow] = await s.g.lines(s.key);
+    expect(waitingRow?.status).toBe("waiting");
+    await runAsTenant(s.w.id, () =>
+      s.g.groups.removeBots(s.w.id, s.g.channel.id, [
+        waitingRow?.agentId ?? "",
+      ]),
+    );
+
+    await s.runTick(tick);
+    expect(s.counts()).toEqual({
+      shareCalls: 0,
+      runnerCalls: 0,
+      startedCalls: 0,
+      executedCount: 0,
+    });
+    expect(await s.g.lines(s.key)).toMatchObject([
+      { status: "failed", text: GROUP_WAITING_ENDED },
+    ]);
+    expect(await s.privateCount()).toBe(0);
+    expect(await s.cardStates()).toMatchObject([{ status: "failed" }]);
+    expect(await s.approvalStatus()).toBe("completed");
+    expect(s.announced).toHaveLength(1);
+  }, 30_000);
+
+  test("cross-tenant endGroupWaiting leaves another tenant's waiting group row untouched", async () => {
+    const victim = await setupSharedGroup();
+    const attacker = await world();
+    const closed = await asPlatform(() =>
+      endGroupWaiting(database, attacker.id, victim.approvalId),
+    );
+    expect(closed).toEqual([]);
+    expect(await victim.g.lines(victim.key)).toMatchObject([
+      { status: "waiting", text: "" },
+    ]);
+    expect(await victim.privateCount()).toBe(1);
+  }, 30_000);
+
+  test("cross-tenant isChannelGoneForRun and groupApprovalStop isolate tenant rows and fail closed on foreign channelRef", async () => {
+    const victim = await setupSharedGroup();
+    const attacker = await world();
+    const [victimCard] = await asPlatform(() =>
+      database
+        .select({
+          runRef: tasks.runRef,
+          threadRef: tasks.threadRef,
+          channelRef: tasks.channelRef,
+        })
+        .from(tasks)
+        .where(eq(tasks.tenantId, victim.w.id)),
+    );
+    expect(victimCard?.runRef).toBeTruthy();
+
+    // Attacker cannot see victim's task card, waiting private row, or group state.
+    const victimStop = await runAsTenant(attacker.id, () =>
+      groupApprovalStop(database, attacker.id, victim.approvalId, {
+        botId: victim.w.bot,
+        threadId: victimCard?.threadRef ?? `thread-${randomUUID()}`,
+        continuation: { runId: victimCard?.runRef ?? undefined },
+      }),
+    );
+    expect(victimStop).toBeUndefined();
+    const victimGone = await runAsTenant(attacker.id, () =>
+      isChannelGoneForRun(
+        database,
+        attacker.id,
+        victimCard?.runRef ?? undefined,
+        victimCard?.threadRef ?? undefined,
+      ),
+    );
+    expect(victimGone).toBe(false);
+
+    // A forged card owned by attacker referencing victim's live channel fails closed without reading victim's channel.
+    const forgedRunRef = `forged-${randomUUID()}`;
+    const forgedThreadId = `forged-thread-${randomUUID()}`;
+    await runAsTenant(attacker.id, () =>
+      database.transaction(async (tx) => {
+        await tx.insert(tasks).values({
+          tenantId: attacker.id,
+          title: "Forged",
+          status: "running",
+          source: "chat",
+          channelRef: victim.g.channel.id,
+          runRef: forgedRunRef,
+        });
+        expect(
+          await isChannelGoneForRun(
+            tx,
+            attacker.id,
+            forgedRunRef,
+            forgedThreadId,
+          ),
+        ).toBe(true);
+        expect(
+          await groupApprovalStop(tx, attacker.id, `approval-${randomUUID()}`, {
+            botId: attacker.bot,
+            threadId: forgedThreadId,
+            continuation: { runId: forgedRunRef },
+          }),
+        ).toEqual({ why: "gone", inGroup: true });
+      }),
+    );
+    expect(await victim.g.lines(victim.key)).toMatchObject([
+      { status: "waiting", text: "" },
+    ]);
+  }, 30_000);
+
+  test("ordinary DM with live personal channel or thread card and cardless DM pass groupApprovalStop", async () => {
+    const dm = await world();
+    const personalChannelId = `dm-ch-${randomUUID()}`;
+    const dmThreadId = `dm-th-${randomUUID()}`;
+    const otherThreadId = `dm-other-${randomUUID()}`;
+    const channelRunRef = `dm-run-ch-${randomUUID()}`;
+    const threadRunRef = `dm-run-th-${randomUUID()}`;
+
+    await runAsTenant(dm.id, () =>
+      database.transaction(async (tx) => {
+        await tx
+          .insert(channels)
+          .values({ id: personalChannelId, name: "DM", description: "" });
+        await tx.insert(threads).values([
+          { id: dmThreadId, tenantId: dm.id, agentId: dm.bot },
+          { id: otherThreadId, tenantId: dm.id, agentId: dm.bot },
+        ]);
+        await tx.insert(tasks).values([
+          {
+            tenantId: dm.id,
+            title: "DM channel card",
+            status: "running",
+            source: "chat",
+            channelRef: personalChannelId,
+            runRef: channelRunRef,
+          },
+          {
+            tenantId: dm.id,
+            title: "DM thread card",
+            status: "running",
+            source: "handoff",
+            channelRef: otherThreadId,
+            runRef: threadRunRef,
+          },
+        ]);
+        // Live personal channel card
+        expect(
+          await groupApprovalStop(tx, dm.id, `ap-${randomUUID()}`, {
+            botId: dm.bot,
+            threadId: dmThreadId,
+            continuation: { runId: channelRunRef },
+          }),
+        ).toBeUndefined();
+        // Live handoff/delivery card pointing at another thread owned by the same tenant
+        expect(
+          await groupApprovalStop(tx, dm.id, `ap-${randomUUID()}`, {
+            botId: dm.bot,
+            threadId: dmThreadId,
+            continuation: { runId: threadRunRef },
+          }),
+        ).toBeUndefined();
+        // Cardless DM compatibility
+        expect(
+          await groupApprovalStop(tx, dm.id, `ap-${randomUUID()}`, {
+            botId: dm.bot,
+            threadId: dmThreadId,
+            continuation: { runId: `no-card-${randomUUID()}` },
+          }),
+        ).toBeUndefined();
+      }),
+    );
   }, 30_000);
 
   test("non-group continuation with unknown threadId still runs normally", async () => {

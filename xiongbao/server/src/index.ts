@@ -5322,6 +5322,8 @@ await startupLifecycle.run(async (startup) => {
               groupConversations.continueWaiting(approvalId, run, options),
             endWaiting: (approvalId, reason) =>
               groupConversations.endWaiting(approvalId, reason),
+            announceTranscript: (channelId) =>
+              groupConversations.announceTranscript(channelId),
           },
           say: sayAsBot,
           reopen: (approval) =>

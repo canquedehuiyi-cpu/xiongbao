@@ -336,17 +336,13 @@ export type GroupStore = {
   ): Promise<void>;
   /** The waiting row a paused approval belongs to, if it is a group turn's. */
   waitingFor(approvalId: string): Promise<GroupMessage | null>;
-  /** Whether a thread belongs to a group (`group_bot_threads` or `group_messages`), even after removal. */
+  /** Whether a thread belongs to a group (`group_bot_threads` or `group_messages`) in the caller's frame. */
   isGroupThread?(threadId: string): Promise<boolean>;
-  /** Close the owner's own waiting group row when RLS hides it after they left the group. */
-  closeUnseenWaiting?(
-    approvalId: string,
-    ownerUserId: string,
-    threadId: string,
-  ): Promise<{ id: string; channelId: string; agentId: string } | null>;
-  /** Whether a channel still exists and has not been soft-deleted. */
+  /** Whether the owner still has a private waiting row for this wait id (visible even after leaving a shared group). */
+  hasPrivateWait?(approvalId: string, ownerUserId: string): Promise<boolean>;
+  /** Whether a channel still exists and has not been soft-deleted in the caller's frame. */
   isChannelLive?(channelId: string): Promise<boolean>;
-  /** Whether the run's task card points at a channel that has been soft-deleted or hard-deleted. */
+  /** Whether the run's task card points at a channel that is gone, soft-deleted, or no longer visible to the owner. */
   isChannelGoneForRun?(
     ownerUserId: string,
     runRef: string,
@@ -893,6 +889,156 @@ async function holdBack(
     });
 }
 
+/**
+ * Whether the run's task card points at a channel that is gone (hard-deleted), soft-deleted, or no
+ * longer visible to `ownerUserId` (e.g. after leaving a shared group). Runs strictly in the owner's
+ * own frame with zero `asPlatform`.
+ *
+ * Compatibility when no task card exists (e.g. `board` omitted or `openCard` failed): hard-deleting
+ * `channels` cascades `group_messages`, `group_bot_threads`, and `intelligence_channel_mappings`,
+ * and `threads` carries no `channel_id`, so no DB link remains; this returns `false` so cardless
+ * DMs and legitimate non-group approvals continue uninterrupted.
+ */
+export async function isChannelGoneForRun(
+  database: Pick<Database, "select">,
+  ownerUserId: string,
+  runRef: string | undefined,
+  threadId?: string,
+): Promise<boolean> {
+  if (!ownerUserId || ownerUserId === "platform" || !runRef) return false;
+  const [card] = await database
+    .select({ channelRef: tasks.channelRef })
+    .from(tasks)
+    .where(
+      and(
+        eq(tasks.tenantId, ownerUserId),
+        or(eq(tasks.runRef, runRef), eq(tasks.activeRunRef, runRef)),
+      ),
+    )
+    .limit(1);
+  if (!card?.channelRef || card.channelRef === threadId) return false;
+  const [channel] = await database
+    .select({ id: channels.id, deletedAt: channels.deletedAt })
+    .from(channels)
+    .where(eq(channels.id, card.channelRef))
+    .limit(1);
+  if (channel) return channel.deletedAt !== null;
+  // Not a visible channel: either a hard-deleted/left channel, or a handoff/delivery card holding another thread id.
+  const [thread] = await database
+    .select({ id: threads.id })
+    .from(threads)
+    .where(
+      and(eq(threads.id, card.channelRef), eq(threads.tenantId, ownerUserId)),
+    )
+    .limit(1);
+  return thread === undefined;
+}
+
+/**
+ * Pre-execution group guard run strictly in `ownerUserId`'s tenant frame (zero `asPlatform`) before
+ * `executeApprovedAction`. Blocks execution when the group was soft-deleted, the Bot was removed,
+ * the owner left a shared group (detected via `group_message_private`, always stamped with
+ * `ownerUserId`), or a hard-deleted group still has a `tasks` card pointing at the removed channel.
+ *
+ * When a group is hard-deleted with no `tasks` card, no row links `threadId`/`approvalId` to the
+ * deleted channel; returns `undefined` to preserve cardless DMs and valid non-group tasks.
+ */
+export async function groupApprovalStop(
+  database: Pick<Database, "select">,
+  ownerUserId: string,
+  approvalId: string,
+  action: {
+    botId: string;
+    threadId: string;
+    continuation?: { cardRef?: string; runId?: string } | undefined;
+  },
+): Promise<{ why: "gone"; inGroup: true } | undefined> {
+  if (!ownerUserId || ownerUserId === "platform") return undefined;
+  const [waiting] = await database
+    .select({
+      channelId: groupMessages.channelId,
+      agentId: groupMessages.agentId,
+    })
+    .from(groupMessages)
+    .innerJoin(
+      groupMessagePrivate,
+      and(
+        eq(groupMessagePrivate.messageId, groupMessages.id),
+        eq(groupMessagePrivate.ownerUserId, groupMessages.ownerUserId),
+      ),
+    )
+    .where(
+      and(
+        eq(groupMessages.ownerUserId, ownerUserId),
+        eq(groupMessages.status, "waiting"),
+        sql`${groupMessagePrivate.details}->>'approvalId' = ${approvalId}`,
+      ),
+    )
+    .limit(1);
+  if (waiting) {
+    const [channel] = await database
+      .select({ id: channels.id })
+      .from(channels)
+      .where(
+        and(eq(channels.id, waiting.channelId), isNull(channels.deletedAt)),
+      )
+      .limit(1);
+    if (!channel) return { why: "gone", inGroup: true };
+    const botId = waiting.agentId ?? action.botId;
+    const [member] = await database
+      .select({ agentId: channelAgents.agentId })
+      .from(channelAgents)
+      .where(
+        and(
+          eq(channelAgents.channelId, waiting.channelId),
+          eq(channelAgents.agentId, botId),
+        ),
+      )
+      .limit(1);
+    if (!member) return { why: "gone", inGroup: true };
+    return undefined;
+  }
+  const [hiddenWait] = await database
+    .select({ messageId: groupMessagePrivate.messageId })
+    .from(groupMessagePrivate)
+    .where(
+      and(
+        eq(groupMessagePrivate.ownerUserId, ownerUserId),
+        eq(groupMessagePrivate.tenantId, ownerUserId),
+        sql`${groupMessagePrivate.details}->>'approvalId' = ${approvalId}`,
+      ),
+    )
+    .limit(1);
+  if (hiddenWait) return { why: "gone", inGroup: true };
+  const runRef = action.continuation?.cardRef ?? action.continuation?.runId;
+  if (await isChannelGoneForRun(database, ownerUserId, runRef, action.threadId))
+    return { why: "gone", inGroup: true };
+  const [existingGroupMsg] = await database
+    .select({ channelId: groupMessages.channelId })
+    .from(groupMessages)
+    .where(
+      and(
+        eq(groupMessages.ownerUserId, ownerUserId),
+        eq(groupMessages.threadId, action.threadId),
+      ),
+    )
+    .limit(1);
+  if (existingGroupMsg) {
+    const [member] = await database
+      .select({ agentId: channelAgents.agentId })
+      .from(channelAgents)
+      .where(
+        and(
+          eq(channelAgents.channelId, existingGroupMsg.channelId),
+          eq(channelAgents.agentId, action.botId),
+        ),
+      )
+      .limit(1);
+    if (!member) return { why: "gone", inGroup: true };
+  }
+  return undefined;
+}
+
 export function createGroupStore(
   database: Database,
   mintThread: () => string,
@@ -1271,74 +1417,36 @@ export function createGroupStore(
         : null;
     },
     async isGroupThread(threadId) {
-      return asPlatform(async () => {
-        const [thread] = await database
-          .select({ channelId: groupBotThreads.channelId })
-          .from(groupBotThreads)
-          .where(eq(groupBotThreads.threadId, threadId))
-          .limit(1);
-        if (thread) return true;
-        // A Bot removed from a group drops its `group_bot_threads` row while its messages stay.
-        const [message] = await database
-          .select({ id: groupMessages.id })
-          .from(groupMessages)
-          .where(eq(groupMessages.threadId, threadId))
-          .limit(1);
-        return message !== undefined;
-      });
+      const [thread] = await database
+        .select({ channelId: groupBotThreads.channelId })
+        .from(groupBotThreads)
+        .where(eq(groupBotThreads.threadId, threadId))
+        .limit(1);
+      if (thread) return true;
+      // A Bot removed from a group drops its `group_bot_threads` row while its messages stay.
+      const [message] = await database
+        .select({ id: groupMessages.id })
+        .from(groupMessages)
+        .where(eq(groupMessages.threadId, threadId))
+        .limit(1);
+      return message !== undefined;
     },
-    async closeUnseenWaiting(approvalId, ownerUserId, threadId) {
-      if (!ownerUserId || ownerUserId === "platform") return null;
-      return asPlatform(() =>
-        database.transaction(async (tx) => {
-          const [row] = await tx
-            .select({
-              id: groupMessages.id,
-              channelId: groupMessages.channelId,
-              agentId: groupMessages.agentId,
-            })
-            .from(groupMessages)
-            .innerJoin(
-              groupMessagePrivate,
-              and(
-                eq(groupMessagePrivate.messageId, groupMessages.id),
-                eq(groupMessagePrivate.ownerUserId, groupMessages.ownerUserId),
-              ),
-            )
-            .where(
-              and(
-                eq(groupMessages.ownerUserId, ownerUserId),
-                eq(groupMessages.threadId, threadId),
-                eq(groupMessages.status, "waiting"),
-                sql`(${groupMessagePrivate.details}->>'approvalId' = ${approvalId}
-                  or ${groupMessagePrivate.details}->>'signInRequestId' = ${approvalId}
-                  or ${groupMessagePrivate.details}->>'waitId' = ${approvalId})`,
-              ),
-            )
-            .limit(1);
-          if (!row?.agentId) return null;
-          const [closed] = await tx
-            .update(groupMessages)
-            .set({ status: "failed", text: GROUP_WAITING_ENDED })
-            .where(
-              and(
-                eq(groupMessages.id, row.id),
-                eq(groupMessages.ownerUserId, ownerUserId),
-                eq(groupMessages.status, "waiting"),
-              ),
-            )
-            .returning({ id: groupMessages.id });
-          if (!closed) return null;
-          await tx
-            .delete(groupMessagePrivate)
-            .where(eq(groupMessagePrivate.messageId, row.id));
-          return {
-            id: row.id,
-            channelId: row.channelId,
-            agentId: row.agentId,
-          };
-        }),
-      );
+    async hasPrivateWait(approvalId, ownerUserId) {
+      if (!ownerUserId || ownerUserId === "platform") return false;
+      const [row] = await database
+        .select({ messageId: groupMessagePrivate.messageId })
+        .from(groupMessagePrivate)
+        .where(
+          and(
+            eq(groupMessagePrivate.ownerUserId, ownerUserId),
+            eq(groupMessagePrivate.tenantId, ownerUserId),
+            sql`(${groupMessagePrivate.details}->>'approvalId' = ${approvalId}
+              or ${groupMessagePrivate.details}->>'signInRequestId' = ${approvalId}
+              or ${groupMessagePrivate.details}->>'waitId' = ${approvalId})`,
+          ),
+        )
+        .limit(1);
+      return row !== undefined;
     },
     async isChannelLive(channelId) {
       const [channel] = await database
@@ -1349,33 +1457,7 @@ export function createGroupStore(
       return channel !== undefined;
     },
     async isChannelGoneForRun(ownerUserId, runRef, threadId) {
-      if (!ownerUserId || ownerUserId === "platform" || !runRef) return false;
-      return asPlatform(async () => {
-        const [card] = await database
-          .select({ channelRef: tasks.channelRef })
-          .from(tasks)
-          .where(
-            and(
-              eq(tasks.tenantId, ownerUserId),
-              or(eq(tasks.runRef, runRef), eq(tasks.activeRunRef, runRef)),
-            ),
-          )
-          .limit(1);
-        if (!card?.channelRef || card.channelRef === threadId) return false;
-        const [channel] = await database
-          .select({ id: channels.id, deletedAt: channels.deletedAt })
-          .from(channels)
-          .where(eq(channels.id, card.channelRef))
-          .limit(1);
-        if (channel) return channel.deletedAt !== null;
-        // Not a channel row: could be a handoff/delivery card carrying another thread id.
-        const [thread] = await database
-          .select({ id: threads.id })
-          .from(threads)
-          .where(eq(threads.id, card.channelRef))
-          .limit(1);
-        return thread === undefined;
-      });
+      return isChannelGoneForRun(database, ownerUserId, runRef, threadId);
     },
     async delegationFreed(input) {
       return readDelegationFreed(database, input);
@@ -3173,23 +3255,13 @@ export function createGroupConversations(deps: {
       if (!row?.agentId) {
         const ownerUserId = currentTenant();
         if (
-          options?.threadId &&
-          (await deps.store.isGroupThread?.(options.threadId))
+          (options?.threadId &&
+            (await deps.store.isGroupThread?.(options.threadId))) ||
+          (await deps.store.hasPrivateWait?.(approvalId, ownerUserId))
         ) {
-          const closed = await deps.store.closeUnseenWaiting?.(
-            approvalId,
-            ownerUserId,
-            options.threadId,
-          );
-          if (closed) {
-            await closeCard(
-              { ownerUserId, channelId: closed.channelId },
-              closed.agentId,
-              runIdFor(closed.id),
-              true,
-            );
-            await announceTranscript(closed.channelId).catch(() => undefined);
-          }
+          // Never detach into `run()` when the group row is closed, removed, or hidden by RLS.
+          // Approval refusals in `resume-sweep.ts` close unseen waiting rows via `endGroupWaiting`;
+          // direct callers leave `group_message_private` intact so cleanup can still match the row.
           return { replyText: "", stopped: true };
         }
         if (
@@ -3534,6 +3606,7 @@ export function createGroupConversations(deps: {
       await announceTranscript(row.channelId).catch(() => undefined);
       return true;
     },
+    announceTranscript,
     announceHandoff,
     /**
      * An external employee's own answer, from a turn its group did not wait for
