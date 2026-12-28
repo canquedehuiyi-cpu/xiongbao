@@ -144,7 +144,13 @@ const rowClassName =
  * Settings' own column (description (7) of the parity brief): ~240px on the list surface, between
  * the rail/sidebar and the settings page. 「← 返回」 on top, then the seven topics.
  */
-export function SettingsNav({ compact = false }: { compact?: boolean } = {}) {
+export function SettingsNav({
+  compact = false,
+  backLink = false,
+}: {
+  compact?: boolean;
+  backLink?: boolean;
+} = {}) {
   const audience = useSettingsAudience();
   const toFix = useSetupToFix();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
@@ -179,27 +185,40 @@ export function SettingsNav({ compact = false }: { compact?: boolean } = {}) {
       </Link>
     );
   });
-  // The workbench phone header already has a back link. Keep the full width for the task.
+  // The workbench phone header already has a back link. Classic skin opts in via `backLink`.
   if (compact) {
     return (
       <nav
         aria-label="设置导航"
         className="max-h-[42svh] shrink-0 overflow-y-auto border-border border-b bg-card"
       >
-        <details key={pathname}>
-          <summary className="cursor-pointer px-4 py-3 text-sm">
-            切换设置
-            <span className="ml-3 text-muted-foreground">
-              {topics.find((topic) => topic.id === active)?.title}
-            </span>
-            {toFix > 0 ? (
-              <span className="ml-2 text-xs">{toFix} 项待设置</span>
-            ) : null}
-          </summary>
-          <div className="grid grid-cols-1 gap-1 px-2 pb-2 min-[360px]:grid-cols-2">
-            {links}
-          </div>
-        </details>
+        <div className="flex items-start justify-between gap-2">
+          <details className="min-w-0 flex-1" key={pathname}>
+            <summary className="cursor-pointer px-4 py-3 text-sm">
+              切换设置
+              <span className="ml-3 text-muted-foreground">
+                {topics.find((topic) => topic.id === active)?.title}
+              </span>
+              {toFix > 0 ? (
+                <span className="ml-2 text-xs">{toFix} 项待设置</span>
+              ) : null}
+            </summary>
+            <div className="grid grid-cols-1 gap-1 px-2 pb-2 min-[360px]:grid-cols-2">
+              {links}
+            </div>
+          </details>
+          {backLink ? (
+            <Link
+              activeOptions={{ exact: true }}
+              activeProps={{}}
+              className="mr-3 mt-2.5 flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-muted-foreground text-sm hover:text-foreground"
+              to="/"
+            >
+              <IconArrowLeft className="size-4" />
+              返回
+            </Link>
+          ) : null}
+        </div>
       </nav>
     );
   }

@@ -40,7 +40,10 @@ function RouteComponent() {
     );
   }
   return (
-    <AppShell secondary={<SettingsNav />}>
+    <AppShell
+      secondary={<SettingsNav backLink={phone} compact={phone} />}
+      stackSecondaryOnPhone={phone}
+    >
       <ReturnToConversation className="mx-3 mt-3 w-auto shrink-0" />
       <Outlet />
     </AppShell>

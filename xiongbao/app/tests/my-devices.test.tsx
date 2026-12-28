@@ -925,3 +925,501 @@ test("an old server or unreadable reply cannot turn a change of list into an app
     "可能仍然有效",
   );
 });
+
+test("offline mint fails immediately with clear guidance and never auto-replays on reconnect", async () => {
+  const originalOnline = Object.getOwnPropertyDescriptor(
+    window.navigator,
+    "onLine",
+  );
+  Object.defineProperty(window.navigator, "onLine", {
+    configurable: true,
+    get: () => false,
+  });
+  try {
+    const { view } = draw([]);
+    const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+    await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+    expect((await view.findByRole("alert")).textContent).toContain(
+      "没有连上服务器",
+    );
+    expect(calls.filter((c) => c.path === "/api/devices/pair")).toHaveLength(0);
+    // Restoring network must not silently replay a paused mint mutation.
+    Object.defineProperty(window.navigator, "onLine", {
+      configurable: true,
+      get: () => true,
+    });
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(calls.filter((c) => c.path === "/api/devices/pair")).toHaveLength(0);
+    // Manual retry after reconnecting succeeds.
+    await user.click(view.getByRole("button", { name: "配对一台电脑" }));
+    expect(await view.findByText("K7M2QP4R")).toBeTruthy();
+    expect(calls.filter((c) => c.path === "/api/devices/pair")).toHaveLength(1);
+  } finally {
+    if (originalOnline) {
+      Object.defineProperty(window.navigator, "onLine", originalOnline);
+    } else {
+      delete (window.navigator as { onLine?: boolean }).onLine;
+    }
+  }
+});
+
+test("mint timeout reports an ambiguous result and allows manual retry", async () => {
+  const { view } = draw([]);
+  const original = globalThis.fetch;
+  let attempt = 0;
+  globalThis.fetch = (async (path, init) => {
+    if (String(path) === "/api/devices/pair") {
+      attempt += 1;
+      if (attempt === 1) {
+        const err = new Error("timeout");
+        err.name = "TimeoutError";
+        throw err;
+      }
+    }
+    return original(path, init);
+  }) as typeof fetch;
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+  const alert = await view.findByRole("alert");
+  expect(alert.textContent).toContain("超时");
+  expect(alert.textContent).toContain("可能已经生成");
+  await user.click(view.getByRole("button", { name: "配对一台电脑" }));
+  expect(await view.findByText("K7M2QP4R")).toBeTruthy();
+  expect(attempt).toBe(2);
+});
+
+test("devices loading or unknown quota blocks minting until ready", async () => {
+  // Unloaded devices list keeps pairing disabled.
+  const pendingClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  pendingClient.setQueryData(deploymentKeys.capabilities(), {
+    employeesRunOn: "device",
+  });
+  let releaseDevices!: () => void;
+  const waitDevices = new Promise<void>((resolve) => {
+    releaseDevices = resolve;
+  });
+  globalThis.fetch = (async (path, init) => {
+    const url = String(path);
+    calls.push({ method: init?.method ?? "GET", path: url });
+    if (url === "/api/devices") {
+      await waitDevices;
+      return new Response(JSON.stringify({ devices: [studio] }), {
+        status: 200,
+      });
+    }
+    if (url === "/api/quota") {
+      return new Response(JSON.stringify({ error: "quota down" }), {
+        status: 500,
+      });
+    }
+    if (url === "/api/devices/pair") {
+      return new Response(
+        JSON.stringify({
+          code: "K7M2QP4R",
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        }),
+        { status: 201 },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  const view = render(
+    <QueryClientProvider client={pendingClient}>
+      <MyDevices />
+    </QueryClientProvider>,
+  );
+  expect(
+    (await view.findByRole("button", {
+      name: /正在读取设备/,
+    })) as HTMLButtonElement,
+  ).toHaveProperty("disabled", true);
+  expect(calls.filter((c) => c.path === "/api/devices/pair")).toHaveLength(0);
+
+  // Once device list arrives with 1 device and quota fails, still block minting.
+  releaseDevices();
+  expect(await view.findByText(/暂时读不到套餐设备额度/)).toBeTruthy();
+  expect(view.queryByRole("button", { name: /^配对/ })).toBeNull();
+  expect(calls.filter((c) => c.path === "/api/devices/pair")).toHaveLength(0);
+});
+
+test("session switch discards late mint and never sends old code under new account", async () => {
+  const { SessionWatch } = await import("@/lib/auth/session-watch");
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  queryClient.setQueryData(authKeys.currentUser(), { id: "user-a" });
+  queryClient.setQueryData(deviceKeys.list(), []);
+  queryClient.setQueryData(deploymentKeys.capabilities(), {
+    employeesRunOn: "device",
+  });
+  let currentMe = "user-a";
+  let releaseMint!: () => void;
+  let mintCount = 0;
+  let cancelCount = 0;
+  let statusCount = 0;
+  globalThis.fetch = (async (path) => {
+    const url = String(path);
+    if (url === "/api/me")
+      return Response.json({ user: { id: currentMe } }, { status: 200 });
+    if (url === "/api/devices/pair") {
+      mintCount += 1;
+      if (mintCount === 1) {
+        await new Promise<void>((resolve) => {
+          releaseMint = resolve;
+        });
+      }
+      return Response.json(
+        {
+          code: "K7M2QP4R",
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        },
+        { status: 201 },
+      );
+    }
+    if (url === "/api/devices/pair/cancel") {
+      cancelCount += 1;
+      return new Response(null, { status: 204 });
+    }
+    if (url === "/api/devices/pair/status") {
+      statusCount += 1;
+      return Response.json({ state: "waiting" }, { status: 200 });
+    }
+    return Response.json({ devices: [] }, { status: 200 });
+  }) as typeof fetch;
+
+  // Prevent real navigation during SessionWatch redirect inside happy-dom.
+  const origReplace = window.location.replace;
+  const replaced: string[] = [];
+  Object.defineProperty(window.location, "replace", {
+    configurable: true,
+    value: (p: string) => replaced.push(p),
+  });
+  try {
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <SessionWatch />
+        <MyDevices />
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+    await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+    await waitFor(() => expect(mintCount).toBe(1));
+    // Switch account in backend before late mint resolves.
+    currentMe = "user-b";
+    releaseMint();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(view.queryByText("K7M2QP4R")).toBeNull();
+    expect(cancelCount).toBe(0);
+    expect(statusCount).toBe(0);
+  } finally {
+    Object.defineProperty(window.location, "replace", {
+      configurable: true,
+      value: origReplace,
+    });
+  }
+});
+
+test("cancel failure differentiates old server and 401, triggers session check, and offers safe exit", async () => {
+  const { SessionWatch } = await import("@/lib/auth/session-watch");
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  queryClient.setQueryData(authKeys.currentUser(), { id: "user-a" });
+  queryClient.setQueryData(deviceKeys.list(), []);
+  queryClient.setQueryData(deploymentKeys.capabilities(), {
+    employeesRunOn: "device",
+  });
+  let cancelMode: "html" | "401" = "html";
+  let meChecks = 0;
+  let cancelCalls = 0;
+  globalThis.fetch = (async (path) => {
+    const url = String(path);
+    if (url === "/api/me") {
+      meChecks += 1;
+      return Response.json({ user: { id: "user-a" } }, { status: 200 });
+    }
+    if (url === "/api/devices/pair") {
+      return Response.json(
+        {
+          code: "K7M2QP4R",
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        },
+        { status: 201 },
+      );
+    }
+    if (url === "/api/devices/pair/status") {
+      return Response.json({ state: "waiting" }, { status: 200 });
+    }
+    if (url === "/api/devices/pair/cancel") {
+      cancelCalls += 1;
+      if (cancelMode === "html")
+        return new Response("<html>old server</html>", { status: 200 });
+      return Response.json({ error: "Unauthorized" }, { status: 401 });
+    }
+    return Response.json({ devices: [] }, { status: 200 });
+  }) as typeof fetch;
+
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <SessionWatch />
+      <MyDevices />
+    </QueryClientProvider>,
+  );
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+  await view.findByText("K7M2QP4R");
+  await user.click(view.getByRole("button", { name: "取消配对" }));
+  expect((await view.findByRole("alert")).textContent).toContain("服务版本");
+  const meBefore401 = meChecks;
+  cancelMode = "401";
+  await user.click(view.getByRole("button", { name: "重试取消" }));
+  await waitFor(() => expect(meChecks).toBeGreaterThan(meBefore401));
+  expect((await view.findByRole("alert")).textContent).toContain("登录状态");
+  expect(cancelCalls).toBe(2);
+  // Safe exit closes the card without pretending cancellation succeeded.
+  await user.click(view.getByRole("button", { name: /关闭（码可能仍有效）/ }));
+  expect(
+    await view.findByRole("button", { name: "配对一台电脑" }),
+  ).toBeTruthy();
+  expect(view.queryByText("K7M2QP4R")).toBeNull();
+});
+
+test("cross-tab account switch before cancel never sends old code under new account cookie", async () => {
+  const { SessionWatch } = await import("@/lib/auth/session-watch");
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  queryClient.setQueryData(authKeys.currentUser(), { id: "user-a" });
+  queryClient.setQueryData(deviceKeys.list(), []);
+  queryClient.setQueryData(deploymentKeys.capabilities(), {
+    employeesRunOn: "device",
+  });
+  let currentMe = "user-a";
+  let cancelSent = 0;
+  globalThis.fetch = (async (path) => {
+    const url = String(path);
+    if (url === "/api/me")
+      return Response.json({ user: { id: currentMe } }, { status: 200 });
+    if (url === "/api/devices/pair") {
+      return Response.json(
+        {
+          code: "K7M2QP4R",
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        },
+        { status: 201 },
+      );
+    }
+    if (url === "/api/devices/pair/status") {
+      return Response.json({ state: "waiting" }, { status: 200 });
+    }
+    if (url === "/api/devices/pair/cancel") {
+      cancelSent += 1;
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ devices: [] }, { status: 200 });
+  }) as typeof fetch;
+
+  const origReplace = window.location.replace;
+  const replaced: string[] = [];
+  Object.defineProperty(window.location, "replace", {
+    configurable: true,
+    value: (p: string) => replaced.push(p),
+  });
+  try {
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <SessionWatch />
+        <MyDevices />
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+    await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+    await view.findByText("K7M2QP4R");
+    currentMe = "user-b";
+    await user.click(view.getByRole("button", { name: "取消配对" }));
+    await waitFor(() => expect(replaced).toContain("/"));
+    expect(cancelSent).toBe(0);
+    expect(view.queryByText("K7M2QP4R")).toBeNull();
+  } finally {
+    Object.defineProperty(window.location, "replace", {
+      configurable: true,
+      value: origReplace,
+    });
+  }
+});
+
+test("mintPairCodeMutationOptions aborts a hanging request on timeout", async () => {
+  const { mintPairCodeMutationOptions } = await import(
+    "@/lib/devices/mutations"
+  );
+  let sawAbort = false;
+  globalThis.fetch = (async (_path, init) => {
+    const signal = init?.signal;
+    return await new Promise<Response>((_resolve, reject) => {
+      signal?.addEventListener("abort", () => {
+        sawAbort = true;
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        reject(err);
+      });
+    });
+  }) as typeof fetch;
+  const opts = mintPairCodeMutationOptions(20);
+  let caught: unknown;
+  try {
+    await opts.mutationFn?.(undefined as never, {} as never);
+  } catch (err) {
+    caught = err;
+  }
+  expect(sawAbort).toBe(true);
+  expect(caught).toBeInstanceOf(Error);
+  expect((caught as Error).message).toContain("超时");
+  expect((caught as Error).message).toContain("可能已经生成");
+});
+
+test("joined card offers 回到原来的对话 beside 完成 when a scoped return point exists", async () => {
+  const {
+    createMemoryHistory,
+    createRootRoute,
+    createRoute,
+    createRouter,
+    RouterProvider,
+  } = await import("@tanstack/react-router");
+  const { peekReturnPoint, saveReturnPoint, takeReturnPoint } = await import(
+    "@/components/channels/composer/draft"
+  );
+  const scope = { accountId: "user-return-1" };
+  saveReturnPoint("chan-42", scope);
+  try {
+    const status: { value: { state: string; deviceId?: string } } = {
+      value: { state: "waiting" },
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    queryClient.setQueryData(authKeys.currentUser(), {
+      id: "user-return-1",
+      role: "user",
+    });
+    queryClient.setQueryData(deviceKeys.list(), []);
+    queryClient.setQueryData(deploymentKeys.capabilities(), {
+      employeesRunOn: "device",
+    });
+    globalThis.fetch = (async (path) => {
+      const url = String(path);
+      if (url === "/api/devices/pair") {
+        return Response.json(
+          {
+            code: "K7M2QP4R",
+            expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      if (url === "/api/devices/pair/status")
+        return Response.json(status.value, { status: 200 });
+      return Response.json({ devices: [studio] }, { status: 200 });
+    }) as typeof fetch;
+
+    const rootRoute = createRootRoute({
+      component: () => (
+        <QueryClientProvider client={queryClient}>
+          <MyDevices />
+        </QueryClientProvider>
+      ),
+    });
+    const channelRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/channel/$channelId",
+      component: () => <p>回到目标对话</p>,
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([channelRoute]),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    await router.load();
+    const view = render(<RouterProvider router={router} />);
+    const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+    await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+    await view.findByText("K7M2QP4R");
+    act(() => {
+      status.value = { state: "used", deviceId: studio.deviceId };
+      queryClient.setQueryData(deviceKeys.list(), [studio]);
+    });
+    expect(
+      await view.findByText("「Studio desktop」已经连接，可以用了。"),
+    ).toBeTruthy();
+    expect(view.getByRole("button", { name: "完成" })).toBeTruthy();
+    const backLink = view.getByRole("button", { name: "回到原来的对话" });
+    expect(backLink.getAttribute("href")).toBe("/channel/chan-42");
+    await user.click(backLink);
+    expect(peekReturnPoint(scope)).toBeNull();
+  } finally {
+    takeReturnPoint(scope);
+  }
+});
+
+test("classic skin phone settings stacks compact nav with a back link", async () => {
+  const { createMemoryHistory, createRootRoute, createRouter, RouterProvider } =
+    await import("@tanstack/react-router");
+  const { SettingsNav } = await import(
+    "@/components/settings/settings-sidebar"
+  );
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  queryClient.setQueryData(authKeys.currentUser(), {
+    id: "user-classic",
+    role: "user",
+  });
+  const rootRoute = createRootRoute({
+    component: () => (
+      <QueryClientProvider client={queryClient}>
+        <SettingsNav backLink compact />
+      </QueryClientProvider>
+    ),
+  });
+  const router = createRouter({
+    routeTree: rootRoute,
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  await router.load();
+  const view = render(<RouterProvider router={router} />);
+  expect(view.getByText("切换设置")).toBeTruthy();
+  const back = view.getByRole("link", { name: "返回" });
+  expect(back.getAttribute("href")).toBe("/");
+  const appShellSource = readFileSync(
+    join(
+      import.meta.dir,
+      "..",
+      "src",
+      "components",
+      "app-sidebar",
+      "app-shell.tsx",
+    ),
+    "utf8",
+  );
+  const routeSource = readFileSync(
+    join(
+      import.meta.dir,
+      "..",
+      "src",
+      "routes",
+      "_authed",
+      "settings",
+      "route.tsx",
+    ),
+    "utf8",
+  );
+  expect(appShellSource).toContain(
+    'stackSecondaryOnPhone && "flex-col md:flex-row"',
+  );
+  expect(routeSource).toContain("stackSecondaryOnPhone={phone}");
+  expect(routeSource).toContain("backLink={phone}");
+});

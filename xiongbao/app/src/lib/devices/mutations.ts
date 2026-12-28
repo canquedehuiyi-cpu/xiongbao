@@ -1,4 +1,10 @@
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
+import {
+  checkSessionIfRefused,
+  currentPageUserId,
+  ensurePageSession,
+  SESSION_ACCOUNT_CHANGED_CODE,
+} from "@/lib/auth/session-watch";
 import { type ClientOptions, client, RequestError } from "@/lib/client";
 import { rememberForSession } from "@/lib/session-memory";
 import { sidebarKeys } from "@/lib/threads/sidebar";
@@ -10,20 +16,98 @@ export type PairingCode = {
   expiresAt: string;
 };
 
-export function mintPairCodeMutationOptions() {
+export type PairingSession = {
+  epoch: number;
+  userId: string | undefined;
+};
+
+export type IssuedPairing = PairingCode & {
+  session: PairingSession;
+};
+
+const MINT_TIMEOUT_MS = 10_000;
+const STATUS_TIMEOUT_MS = 8_500;
+const CANCEL_TIMEOUT_MS = 10_000;
+
+export const currentPairingSession = (): PairingSession => ({
+  epoch: sessionEpoch,
+  userId: currentPageUserId(),
+});
+
+export const isPairingSessionCurrent = (session: PairingSession): boolean =>
+  session.epoch === sessionEpoch &&
+  (session.userId === undefined || session.userId === currentPageUserId());
+
+export const isSessionChangedError = (error: unknown): boolean =>
+  error instanceof RequestError && error.code === SESSION_ACCOUNT_CHANGED_CODE;
+
+const sessionChangedError = () =>
+  new RequestError("当前登录账号已变化，请刷新页面后重试。", 409, {
+    code: SESSION_ACCOUNT_CHANGED_CODE,
+  });
+
+const isTimeoutOrAbort = (error: unknown, signal: AbortSignal): boolean =>
+  signal.aborted ||
+  (error instanceof Error &&
+    (error.name === "TimeoutError" || error.name === "AbortError"));
+
+function assertSessionCurrent(session: PairingSession | undefined): void {
+  if (session && !isPairingSessionCurrent(session)) throw sessionChangedError();
+}
+
+export function mintPairCodeMutationOptions(timeoutMs = MINT_TIMEOUT_MS) {
   return mutationOptions({
+    ...NOT_LATER,
     gcTime: 0,
-    mutationFn: (): Promise<PairingCode> =>
-      client("/api/devices/pair", {
-        method: "POST",
-        fallback: "没能生成配对码。",
-      }).then(async (response) => {
+    retry: false,
+    mutationFn: async (): Promise<IssuedPairing> => {
+      if (!navigator.onLine) {
+        throw new Error("没有连上服务器，未生成配对码。请检查网络后手动重试。");
+      }
+      const session = currentPairingSession();
+      await ensurePageSession();
+      assertSessionCurrent(session);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const response = await client("/api/devices/pair", {
+          method: "POST",
+          signal: controller.signal,
+          fallback: "没能生成配对码。",
+        });
         const body = (await response.json()) as {
           code: string;
           expiresAt: string;
         };
-        return { code: body.code, expiresAt: body.expiresAt };
-      }),
+        await ensurePageSession();
+        assertSessionCurrent(session);
+        return { code: body.code, expiresAt: body.expiresAt, session };
+      } catch (error) {
+        if (isSessionChangedError(error)) throw error;
+        if (error instanceof RequestError) {
+          if (error.status === 401) {
+            checkSessionIfRefused(error);
+            throw new RequestError(
+              "登录状态已失效或账号已变化，未能确认是否已生成配对码。请重新登录后再试。",
+              401,
+            );
+          }
+          throw error;
+        }
+        if (isTimeoutOrAbort(error, controller.signal)) {
+          throw new Error(
+            "生成配对码超时，服务器可能已经生成。请先确认网络，再手动重试。",
+          );
+        }
+        throw new Error(
+          !navigator.onLine
+            ? "没有连上服务器，未确认是否已生成配对码。请检查网络后手动重试。"
+            : "和服务器的连接断了，未确认是否已生成配对码。请检查网络后手动重试。",
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+    },
   });
 }
 
@@ -35,10 +119,17 @@ export type PairStatus =
 export async function readPairStatus(
   code: string,
   signal?: AbortSignal,
+  session?: PairingSession,
 ): Promise<PairStatus> {
+  assertSessionCurrent(session);
+  if (!navigator.onLine) {
+    throw new Error("没有连上服务器，暂时无法核对配对结果。");
+  }
+  await ensurePageSession();
+  assertSessionCurrent(session);
   const controller = new AbortController();
   const abort = () => controller.abort();
-  const timer = setTimeout(abort, 8500);
+  const timer = setTimeout(abort, STATUS_TIMEOUT_MS);
   signal?.addEventListener("abort", abort, { once: true });
   try {
     if (signal?.aborted) abort();
@@ -48,11 +139,13 @@ export async function readPairStatus(
       signal: controller.signal,
       fallback: "暂时无法核对配对结果。",
     });
+    assertSessionCurrent(session);
     if (response.status === 200) {
       const data = (await response.json()) as {
         state?: unknown;
         deviceId?: unknown;
       } | null;
+      assertSessionCurrent(session);
       if (data?.state === "waiting" || data?.state === "unavailable")
         return { state: data.state };
       if (
@@ -63,6 +156,16 @@ export async function readPairStatus(
         return { state: "used", deviceId: data.deviceId };
     }
     throw new Error("暂时无法核对配对结果。");
+  } catch (error) {
+    if (isSessionChangedError(error)) throw error;
+    if (error instanceof RequestError && error.status === 401) {
+      checkSessionIfRefused(error);
+      throw new RequestError(
+        "登录状态已失效或账号已变化，暂时无法核对配对结果。",
+        401,
+      );
+    }
+    throw new Error("暂时无法核对配对结果。");
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", abort);
@@ -70,18 +173,68 @@ export async function readPairStatus(
 }
 
 /** Send the code in the authenticated body only. Never put a live code in a URL or a retry queue. */
-export async function cancelPairCode(code: string): Promise<void> {
+export async function cancelPairCode(
+  code: string,
+  session?: PairingSession,
+): Promise<void> {
+  assertSessionCurrent(session);
+  if (!navigator.onLine) {
+    throw new Error(
+      "没有连上服务器，配对码在过期前可能仍然有效。请检查网络后重试。",
+    );
+  }
+  await ensurePageSession();
+  assertSessionCurrent(session);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10000);
+  const timer = setTimeout(() => controller.abort(), CANCEL_TIMEOUT_MS);
   try {
     const response = await client("/api/devices/pair/cancel", {
       method: "POST",
       body: { code },
       signal: controller.signal,
-      fallback: "未确认取消配对。",
+      fallback: "未能确认取消配对，配对码可能仍然有效。",
     });
+    assertSessionCurrent(session);
     // An older deployment may answer an unknown route with the HTML app.
-    if (response.status !== 204) throw new Error("未确认取消配对。");
+    if (response.status !== 204) {
+      throw new Error(
+        "当前服务版本暂不支持确认取消配对，这个配对码在过期前可能仍然有效。",
+      );
+    }
+  } catch (error) {
+    if (isSessionChangedError(error)) throw error;
+    if (error instanceof RequestError) {
+      if (error.status === 401) {
+        checkSessionIfRefused(error);
+        throw new RequestError(
+          "登录状态已失效或账号已变化，未能确认取消配对，原配对码可能仍然有效。",
+          401,
+        );
+      }
+      if (error.status === 404 || error.status === 405) {
+        throw new RequestError(
+          "当前服务版本暂不支持确认取消配对，这个配对码在过期前可能仍然有效。",
+          error.status,
+        );
+      }
+      throw new RequestError(
+        error.message.includes("暂不支持")
+          ? error.message
+          : "未能确认取消配对，配对码在过期前可能仍然有效。请稍后重试。",
+        error.status,
+      );
+    }
+    if (isTimeoutOrAbort(error, controller.signal)) {
+      throw new Error("取消配对超时，配对码在过期前可能仍然有效。请稍后重试。");
+    }
+    if (error instanceof Error && error.message.includes("暂不支持")) {
+      throw error;
+    }
+    throw new Error(
+      !navigator.onLine
+        ? "没有连上服务器，配对码在过期前可能仍然有效。请检查网络后重试。"
+        : "和服务器的连接断了，未能确认取消配对，配对码在过期前可能仍然有效。请稍后重试。",
+    );
   } finally {
     clearTimeout(timer);
   }
