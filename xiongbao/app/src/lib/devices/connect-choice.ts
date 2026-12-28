@@ -127,6 +127,24 @@ function store(
 /** 画在页面上的卡片，各自在设备端里被「暂不」以后要做的事。 */
 const drawn = new Map<string, () => void>();
 
+export function readConnectChoice(
+  toolCallId: string | undefined,
+): ConnectChoice | null {
+  if (!toolCallId) return null;
+  return parse(stored(toolCallId, toolCallId));
+}
+
+export function subscribeConnectChoice(changed: () => void) {
+  return subscribe(changed);
+}
+
+export function reopenConnectChoice(
+  toolCallId: string,
+  conversationId: string | undefined,
+) {
+  store(toolCallId, toolCallId, conversationId, { kind: "open" });
+}
+
 function subscribe(changed: () => void) {
   window.addEventListener("storage", changed);
   window.addEventListener(CHANGED, changed);

@@ -119,6 +119,11 @@ export type SidebarDeps = {
     agentIds: readonly string[],
   ) => Promise<Map<string, MachineTarget>>;
   /**
+   * 设备模式下，确认哪些内置员工的主人名下明确没有任何已配对电脑（读取成功且列表为空）。
+   * 只在 `machinesOf` 成功且没查到该员工的电脑时调用；读不到或未提供时一律不标 `unpaired`。
+   */
+  unpairedOf?: (agentIds: readonly string[]) => Promise<ReadonlySet<string>>;
+  /**
    * 一条线程里的消息（同压缩会话读的线程存储），给「压缩会话」的预估数字数；不给时没有预估。在查看者的帧里调用。
    */
   loadMessages?: (threadId: string) => Promise<Message[]>;
@@ -211,6 +216,8 @@ type Place = {
   /** 设备模式内置员工那台电脑的主人；项目绑定在他名下。 */
   machineTenant: string | null;
   onComputer: boolean;
+  /** 设备模式下已读到主人名下确实一台电脑都没配对。 */
+  unpaired?: boolean;
 };
 
 /** 一位员工在一条线程上的上下文，算一次，单聊、群组成员行和明细共用。 */
@@ -465,17 +472,34 @@ export function createConversationSidebar(
    */
   async function placesOf(
     people: readonly Employee[],
+    viewerId: string,
   ): Promise<Map<string, Place>> {
     const builtIns =
       deps.runtime === "device"
         ? people.filter((person) => person.type === "built_in")
         : [];
+    let machinesFailed = false;
     const machines =
       builtIns.length > 0 && deps.machinesOf
         ? await deps
             .machinesOf(builtIns.map((person) => person.id))
-            .catch(() => new Map<string, MachineTarget>())
+            .catch(() => {
+              machinesFailed = true;
+              return new Map<string, MachineTarget>();
+            })
         : new Map<string, MachineTarget>();
+    const missingOwned =
+      !machinesFailed && deps.unpairedOf
+        ? builtIns
+            .filter(
+              (person) => person.owner === viewerId && !machines.has(person.id),
+            )
+            .map((person) => person.id)
+        : [];
+    const unpairedIds =
+      missingOwned.length > 0 && deps.unpairedOf
+        ? await deps.unpairedOf(missingOwned).catch(() => new Set<string>())
+        : new Set<string>();
     const targets = new Map<string, MachineTarget>();
     for (const person of people) {
       if (person.type === "device_acp") {
@@ -502,6 +526,7 @@ export function createConversationSidebar(
             onComputer:
               person.type === "device_acp" ||
               (person.type === "built_in" && deps.runtime === "device"),
+            ...(unpairedIds.has(person.id) ? { unpaired: true } : {}),
           },
         ];
       }),
@@ -619,9 +644,12 @@ export function createConversationSidebar(
         project: null,
         model,
       };
+    const unpaired =
+      !on && employee.owner === viewer.id && place?.unpaired === true;
     return {
       kind: "device",
       ...(on ? { deviceName: on.name, online: on.online } : {}),
+      ...(unpaired ? { unpaired: true } : {}),
       project:
         on && place?.machineTenant
           ? await project(place.machineTenant, employee.id, on.rowId)
@@ -1146,7 +1174,7 @@ export function createConversationSidebar(
       const person = people.get(id);
       return person ? [person] : [];
     });
-    const places = await placesOf(known);
+    const places = await placesOf(known, viewer.id);
     const contexts = await contextsOf(
       viewer,
       [
@@ -1243,7 +1271,7 @@ export function createConversationSidebar(
         )
       ).map((row) => [row.agentId, row]),
     );
-    const places = await placesOf(bots);
+    const places = await placesOf(bots, viewer.id);
     const contexts = await contextsOf(
       viewer,
       bots.map((bot) => ({

@@ -16,7 +16,10 @@ import {
   CONVERSATION_HEADER_CLASS,
   ConversationHeaderCard,
 } from "@/components/channels/conversation-header-card";
-import { ComputerChatControls } from "@/components/computer/computer-controls";
+import {
+  ComputerChatControls,
+  useComputerControlMode,
+} from "@/components/computer/computer-controls";
 import { ComputerViewPanel } from "@/components/computer/computer-panel";
 import { useAutoWatchScreen } from "@/components/computer/use-auto-watch-screen";
 import { DetailPanel } from "@/components/layout/detail-panel";
@@ -132,6 +135,13 @@ function RouteComponent() {
       : undefined;
   const sidebarTitle = card?.name ?? channel.data?.name;
   const phonePage = usePhoneSidebarPage();
+  const controlMode = useComputerControlMode({
+    computerId: external || agentProfiles === undefined ? undefined : agentId,
+    ownedByViewer: card?.mine ?? false,
+    threadId:
+      channel.data?.agentIds.length === 1 ? channel.data.threadId : undefined,
+    sidebarEnabled: Boolean(card?.builtIn || card?.external),
+  });
 
   useMarkOpenChannelRead(channelId);
   // 一轮在服务器上跑着时，顶栏上的「后台进行中 · 已跑 X 分钟」（期九·四）；没开这项的部署一直是 null。
@@ -297,6 +307,7 @@ function RouteComponent() {
             {external || agentProfiles === undefined ? null : (
               <ComputerChatControls
                 computerId={agentId}
+                controlMode={controlMode}
                 open={isWatching}
                 onOpenChange={(open) => show(open ? "watch" : null)}
               />
@@ -330,6 +341,7 @@ function RouteComponent() {
         ) : null}
         <ChannelBody
           channel={channel.data}
+          controlMode={controlMode}
           isPending={channel.isPending}
           hasError={Boolean(channel.error)}
           workbench={workbench}
@@ -353,11 +365,13 @@ function RouteComponent() {
  */
 function ChannelBody({
   channel,
+  controlMode,
   isPending,
   hasError,
   workbench,
 }: {
   channel: AgentChannel | undefined;
+  controlMode: ReturnType<typeof useComputerControlMode>;
   isPending: boolean;
   hasError: boolean;
   /** 默认皮肤：对话里画压缩会话的分隔线。 */
@@ -407,6 +421,7 @@ function ChannelBody({
             )
           : undefined
       }
+      controlMode={controlMode}
       key={channel.id}
       runtimeAgentId={runtimeAgentId}
     />

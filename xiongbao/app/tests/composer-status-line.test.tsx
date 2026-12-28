@@ -370,6 +370,9 @@ describe("发送区状态行", () => {
     expect(executionPlaceOf({ builtIn: true }, { kind: "device" })).toBe(
       "已配对电脑",
     );
+    expect(
+      executionPlaceOf({ builtIn: true }, { kind: "device", unpaired: true }),
+    ).toBe("未连接");
     // 按地址接入的员工：和建员工对话框同一个说法。侧栏怎么说都不看。
     expect(executionPlaceOf({ builtIn: false })).toBe("连接的电脑");
     expect(executionPlaceOf({ builtIn: false }, onLaptop)).toBe("连接的电脑");

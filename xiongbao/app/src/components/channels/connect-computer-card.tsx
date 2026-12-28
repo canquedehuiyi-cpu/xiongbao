@@ -1,6 +1,7 @@
 import { IconDeviceLaptop } from "@tabler/icons-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { WITHOUT_COMPUTER_MESSAGE } from "@xiongbao/shared/connect-computer";
 import { useRef, useState } from "react";
 import { RemoveDevice } from "@/components/devices/remove-device";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -28,8 +29,8 @@ import { rememberForSession } from "@/lib/session-memory";
 
 /** 连上以后替他说的一句，员工就接着做刚才的事。 */
 export const COMPUTER_READY_MESSAGE = "电脑连接好了，请继续刚才的任务。";
-/** 「暂不」以后替他说的一句，员工换个办法接着做。 */
-export const WITHOUT_COMPUTER_MESSAGE = "先不连接电脑，请用别的办法继续。";
+export { WITHOUT_COMPUTER_MESSAGE };
+
 /** 服务器说这张卡已经接着做过了，而这一页没有做过：在别的窗口里，或者这一页上一次没等到回话。 */
 const GONE_ON =
   "这件事多半已经接着做了：可能是刚才那一次，也可能在你的另一个窗口里。员工没有动静的话，可以再说一次。";
@@ -208,7 +209,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
     <section
       aria-label="要用到你的电脑"
       className="flex flex-col gap-2.5 rounded-[14px] border border-border bg-card p-3.5 text-[13px] leading-relaxed"
-      data-connect-computer=""
+      data-connect-computer={place?.toolCallId ?? ""}
     >
       <p className="flex items-center gap-1.5 font-medium">
         <IconDeviceLaptop aria-hidden className="size-[15px]" />
@@ -226,7 +227,7 @@ export function ConnectComputerCard({ place }: { place?: CardPlace }) {
                   ? GONE_ON
                   : `「${able?.name}」现在可以用了。`}
         </p>
-      ) : devices.data ? (
+      ) : devices.data && !later ? (
         <div className="flex flex-col gap-2 text-muted-foreground">
           {others.length > 0 ? (
             <p role="status">

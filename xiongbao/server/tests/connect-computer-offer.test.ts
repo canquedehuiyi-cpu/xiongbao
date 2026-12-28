@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
+  activeConnectOfferCard,
   COMPUTER_ALREADY_CONNECTED,
+  isConnectComputerDeclineTurn,
   OFFER_CONNECT_COMPUTER_TOOL,
+  WITHOUT_COMPUTER_MESSAGE,
 } from "@xiongbao/shared/connect-computer";
 import { connectComputerTools } from "../src/devices/connect-offer-tool";
 
@@ -79,5 +82,71 @@ describe("offer_connect_computer", () => {
     // Connected since the turn began. The page draws no card for these very words.
     machines = [{ online: true }];
     expect(await tool?.execute({})).toBe(COMPUTER_ALREADY_CONNECTED);
+  });
+});
+
+describe("connect-computer decline continuation", () => {
+  const offerTurn = (toolCallId = "call-1", result = "对方面前有一张卡片") => [
+    { role: "user", content: "看看我的桌面窗口" },
+    {
+      role: "assistant",
+      content: "",
+      toolCalls: [
+        {
+          id: toolCallId,
+          function: { name: OFFER_CONNECT_COMPUTER_TOOL },
+        },
+      ],
+    },
+    { role: "tool", toolCallId, content: result },
+  ];
+
+  test("detects the automatic continuation right after declining an offered card", () => {
+    const messages = [
+      ...offerTurn("call-decline"),
+      { role: "user", content: WITHOUT_COMPUTER_MESSAGE },
+    ];
+    expect(isConnectComputerDeclineTurn(messages)).toBe(true);
+    expect(activeConnectOfferCard(messages)).toBe("call-decline");
+
+    // Also supports AG-UI text part arrays.
+    const arrayMessages = [
+      ...offerTurn("call-arr"),
+      {
+        role: "user",
+        content: [{ type: "text", text: WITHOUT_COMPUTER_MESSAGE }],
+      },
+    ];
+    expect(isConnectComputerDeclineTurn(arrayMessages)).toBe(true);
+    expect(activeConnectOfferCard(arrayMessages)).toBe("call-arr");
+  });
+
+  test("does not block unrelated turns, later user re-asks, or already-connected turns", () => {
+    // User sent a new request after the decline continuation finished.
+    const reask = [
+      ...offerTurn("call-old"),
+      { role: "user", content: WITHOUT_COMPUTER_MESSAGE },
+      { role: "assistant", content: "好的，已暂不连接。" },
+      { role: "user", content: "再帮我看看我电脑桌面上的窗口" },
+    ];
+    expect(isConnectComputerDeclineTurn(reask)).toBe(false);
+    expect(activeConnectOfferCard(reask)).toBeNull();
+
+    // No card was drawn because the computer came online in time.
+    const connected = [
+      ...offerTurn("call-conn", COMPUTER_ALREADY_CONNECTED),
+      { role: "user", content: WITHOUT_COMPUTER_MESSAGE },
+    ];
+    expect(isConnectComputerDeclineTurn(connected)).toBe(false);
+    expect(activeConnectOfferCard(connected)).toBeNull();
+
+    // Same phrase with no preceding offer card is treated as a normal message.
+    expect(
+      isConnectComputerDeclineTurn([
+        { role: "user", content: "你好" },
+        { role: "assistant", content: "你好" },
+        { role: "user", content: WITHOUT_COMPUTER_MESSAGE },
+      ]),
+    ).toBe(false);
   });
 });

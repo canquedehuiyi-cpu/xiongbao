@@ -2066,3 +2066,92 @@ test("sayOnCard retries once in the same session, drops queued sends and retries
     "new-1",
   ]);
 });
+
+test("declining collapses verbose permissions and 重新选择 restores them", async () => {
+  const view = draw(place());
+  await view.findByText("连接以后，员工可以：");
+  await view.user.click(view.getByRole("button", { name: "暂不" }));
+  expect(view.queryByText("连接以后，员工可以：")).toBeNull();
+  expect(view.getByText("先不连接，什么都没有打开。")).toBeTruthy();
+  await view.user.click(view.getByRole("button", { name: "重新选择" }));
+  expect(await view.findByText("连接以后，员工可以：")).toBeTruthy();
+  expect(view.getByRole("link", { name: "去连接电脑" })).toBeTruthy();
+});
+
+test("viewport declined bar stays reachable when the declined card is scrolled out of view and reopens it", async () => {
+  const at = place(false);
+  localStorage.setItem(
+    `xiongbao:connect-choice:${at.toolCallId}`,
+    JSON.stringify({ kind: "later" }),
+  );
+  const transcriptMessages: Message[] = [
+    { id: "u1", role: "user", content: "帮我看看桌面" },
+    {
+      id: "a1",
+      role: "assistant",
+      content: "",
+      toolCalls: [
+        {
+          id: at.toolCallId,
+          type: "function",
+          function: { name: OFFER_CONNECT_COMPUTER_TOOL, arguments: "{}" },
+        },
+      ],
+    },
+    {
+      id: "t1",
+      role: "tool",
+      toolCallId: at.toolCallId,
+      content: "对方面前有一张卡片",
+    },
+    { id: "u2", role: "user", content: WITHOUT_COMPUTER_MESSAGE },
+    { id: "a2", role: "assistant", content: "好的，先不用电脑继续。" },
+  ];
+  const root = createRootRoute({ component: Outlet });
+  const router = createRouter({
+    routeTree: root.addChildren([
+      createRoute({
+        getParentRoute: () => root,
+        path: "/",
+        component: () => (
+          <ConversationProvider ask={() => {}} channelId="c-bar">
+            <ChatTranscript messages={transcriptMessages} threadId="t-bar" />
+          </ConversationProvider>
+        ),
+      }),
+    ]),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  queryClient.setQueryData(deploymentKeys.capabilities(), {
+    employeesRunOn: "device",
+  });
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <ChatRuntimeProvider runtimeUrl="http://localhost/api/copilotkit">
+        <RouterProvider router={router} />
+      </ChatRuntimeProvider>
+    </QueryClientProvider>,
+  );
+  // Happy-dom reports zero-sized rects for the card, mimicking a card outside the viewport.
+  const bar = await waitFor(() => {
+    const found = view.container.querySelector("[data-connect-declined-bar]");
+    expect(found).not.toBeNull();
+    return found as HTMLElement;
+  });
+  const retry = within(bar).getByRole("button", { name: "重新选择" });
+  await userEvent.click(retry);
+  await waitFor(() =>
+    expect(
+      view.container.querySelector("[data-connect-declined-bar]"),
+    ).toBeNull(),
+  );
+  expect(
+    JSON.parse(
+      localStorage.getItem(`xiongbao:connect-choice:${at.toolCallId}`) ??
+        "null",
+    ),
+  ).toEqual({ kind: "open" });
+});

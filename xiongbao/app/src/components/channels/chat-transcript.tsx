@@ -17,6 +17,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { outcomeForPerson } from "@xiongbao/shared/approval-outcomes";
 import {
+  activeConnectOfferCard,
   COMPUTER_ALREADY_CONNECTED,
   OFFER_CONNECT_COMPUTER_TOOL,
 } from "@xiongbao/shared/connect-computer";
@@ -45,6 +46,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { Streamdown } from "streamdown";
 import {
@@ -60,6 +62,7 @@ import {
   StaffingProposalCard,
 } from "@/components/staffing/staffing-proposal-card";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
+import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogClose,
@@ -91,8 +94,14 @@ import { readFiring } from "@/lib/channels/routine-firing";
 import { type RunStage, stageWords } from "@/lib/channels/run-stage";
 import type { CardPlace } from "@/lib/copilot/carry-on";
 import { foreignCodingCall } from "@/lib/copilot/coding-calls";
+import { useConversation } from "@/lib/copilot/conversation";
 import { ToolPlaceContext } from "@/lib/copilot/tool-place";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
+import {
+  readConnectChoice,
+  reopenConnectChoice,
+  subscribeConnectChoice,
+} from "@/lib/devices/connect-choice";
 import {
   type FolderNames,
   FolderNamesContext,
@@ -3191,6 +3200,23 @@ export function ChatTranscript({
                   onQueued={followOnQueued}
                 />
                 <FollowScroll request={follow.request} />
+                <ConnectDeclinedBar
+                  messages={messages}
+                  onReopen={(toolCallId) => {
+                    const element = viewportRef.current;
+                    const card = element?.querySelector(
+                      `[data-connect-computer="${CSS.escape(toolCallId)}"]`,
+                    );
+                    if (element && card) {
+                      dispatchFollow({ type: "jump" });
+                      element.scrollTop +=
+                        card.getBoundingClientRect().top -
+                        element.getBoundingClientRect().top -
+                        TURN_INSET_PX;
+                    }
+                  }}
+                  viewportRef={viewportRef}
+                />
                 <TranscriptRail
                   active={activeTurn}
                   onJump={jump}
@@ -3202,5 +3228,103 @@ export function ChatTranscript({
         </FolderNamesContext.Provider>
       </ConversationWorkingContext.Provider>
     </ArrivalsLive>
+  );
+}
+
+/**
+ * Keeps `重新选择` inside the current viewport right after the user declines a connect-computer
+ * card, when its automatic continuation message and reply scroll the original card above the fold.
+ */
+function ConnectDeclinedBar({
+  messages,
+  viewportRef,
+  onReopen,
+}: {
+  messages: readonly Message[];
+  viewportRef: { current: HTMLDivElement | null };
+  onReopen: (toolCallId: string) => void;
+}) {
+  const conversation = useConversation();
+  const cardId = useMemo(() => activeConnectOfferCard(messages), [messages]);
+  const readChoice = useCallback(
+    () => (cardId ? (readConnectChoice(cardId)?.kind ?? null) : null),
+    [cardId],
+  );
+  const choice = useSyncExternalStore(
+    subscribeConnectChoice,
+    readChoice,
+    () => null,
+  );
+  const declined = cardId !== null && choice === "later";
+  const [cardVisible, setCardVisible] = useState(true);
+
+  useEffect(() => {
+    if (!declined || !cardId) {
+      setCardVisible(true);
+      return;
+    }
+    const check = () => {
+      const viewport = viewportRef.current;
+      if (!viewport) return;
+      const card = viewport.querySelector(
+        `[data-connect-computer="${CSS.escape(cardId)}"]`,
+      );
+      if (!card) {
+        setCardVisible(false);
+        return;
+      }
+      const viewRect = viewport.getBoundingClientRect();
+      const cardRect = card.getBoundingClientRect();
+      // The `重新选择` button lives along the bottom edge of the collapsed card.
+      const visible =
+        cardRect.height > 0 &&
+        cardRect.bottom > viewRect.top + 32 &&
+        cardRect.bottom <= viewRect.bottom + 2;
+      setCardVisible(visible);
+    };
+    check();
+    const frame = window.requestAnimationFrame(check);
+    const viewport = viewportRef.current;
+    viewport?.addEventListener("scroll", check, { passive: true });
+    window.addEventListener("resize", check);
+    const observer =
+      typeof MutationObserver === "function" && viewport
+        ? new MutationObserver(check)
+        : null;
+    if (observer && viewport) {
+      observer.observe(viewport, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    }
+    return () => {
+      window.cancelAnimationFrame(frame);
+      viewport?.removeEventListener("scroll", check);
+      window.removeEventListener("resize", check);
+      observer?.disconnect();
+    };
+  }, [declined, cardId, viewportRef]);
+
+  if (!declined || !cardId || cardVisible) return null;
+  return (
+    <div
+      className="pointer-events-auto absolute bottom-3 left-3 right-14 z-10 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card/95 px-3 py-2 text-[13px] shadow-sm backdrop-blur"
+      data-connect-declined-bar={cardId}
+    >
+      <span className="text-muted-foreground" role="status">
+        已暂不连接电脑，什么都没有打开。
+      </span>
+      <Button
+        onClick={() => {
+          reopenConnectChoice(cardId, conversation?.id);
+          onReopen(cardId);
+        }}
+        size="sm"
+        variant="outline"
+      >
+        重新选择
+      </Button>
+    </div>
   );
 }

@@ -7961,6 +7961,27 @@ await startupLifecycle.run(async (startup) => {
               }
               return result;
             },
+            ...(computerMachine === "device"
+              ? {
+                  unpairedOf: async (agentIds: readonly string[]) => {
+                    const owners = await ownerTenantsOfBots(database, [
+                      ...agentIds,
+                    ]);
+                    const emptyOwners = new Set<string>();
+                    for (const owner of new Set(owners.values())) {
+                      if (!owner) continue;
+                      const machines = await deviceStore.list(owner);
+                      if (machines.length === 0) emptyOwners.add(owner);
+                    }
+                    return new Set(
+                      agentIds.filter((agentId) => {
+                        const owner = owners.get(agentId);
+                        return Boolean(owner && emptyOwners.has(owner));
+                      }),
+                    );
+                  },
+                }
+              : {}),
           }
         : {}),
     }),

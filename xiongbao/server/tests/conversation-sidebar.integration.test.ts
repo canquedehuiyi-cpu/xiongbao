@@ -599,6 +599,77 @@ describe("conversation sidebar", () => {
     });
   });
 
+  test("设备部署：仅在主人本人且明确读到零台设备时返回 unpaired，读失败、离线或非主人查看均不返回", async () => {
+    const owner = await person();
+    const other = await person();
+    const agentId = await employee(owner, "跟班");
+    const { threadId } = await directChat(owner, agentId);
+    const environment = async (viewer: string, deps: Partial<SidebarDeps>) =>
+      (await routesFor(viewer, { runtime: "device", ...deps }).thread(threadId))
+        .body.environment;
+
+    // 1. Owner, read succeeded, empty devices -> unpaired: true.
+    expect(
+      await environment(owner, {
+        machinesOf: async () => new Map(),
+        unpairedOf: async (ids) => new Set(ids),
+      }),
+    ).toMatchObject({ kind: "device", unpaired: true });
+
+    // 2. machinesOf read failed -> unpairedOf is never called, unpaired omitted.
+    let called = false;
+    const failedMachines = await environment(owner, {
+      machinesOf: async () => {
+        throw new Error("db down");
+      },
+      unpairedOf: async (ids) => {
+        called = true;
+        return new Set(ids);
+      },
+    });
+    expect(called).toBe(false);
+    expect(failedMachines).not.toHaveProperty("unpaired");
+
+    // 3. unpairedOf read failed -> unpaired omitted.
+    const failedUnpaired = await environment(owner, {
+      machinesOf: async () => new Map(),
+      unpairedOf: async () => {
+        throw new Error("db down");
+      },
+    });
+    expect(failedUnpaired).not.toHaveProperty("unpaired");
+
+    // 4. Non-owner viewer -> never exposes owner's unpaired state.
+    const nonOwnerEnv = await environment(other, {
+      machinesOf: async () => new Map(),
+      unpairedOf: async (ids) => new Set(ids),
+    });
+    expect(nonOwnerEnv).not.toHaveProperty("unpaired");
+
+    // 5. Paired offline device -> keeps deviceName & online: false, omits unpaired.
+    await runAsTenant(owner, () =>
+      database.insert(registeredDevices).values({
+        deviceId: "desk-offline",
+        name: "离线笔记本",
+        tokenHash: sha256Hex(randomUUID()),
+        lastSeenAt: new Date(Date.now() - 60 * 60 * 1000),
+      }),
+    );
+    const offlineEnv = await environment(owner, {
+      machinesOf: async (ids) =>
+        new Map(
+          ids.map((id) => [id, { tenantId: owner, deviceId: "desk-offline" }]),
+        ),
+      unpairedOf: async (ids) => new Set(ids),
+    });
+    expect(offlineEnv).toMatchObject({
+      kind: "device",
+      deviceName: "离线笔记本",
+      online: false,
+    });
+    expect(offlineEnv).not.toHaveProperty("unpaired");
+  });
+
   test("a platform pool model the run cannot use is shown as the deployment's model", async () => {
     const viewer = await person();
     const KEY = "XIONGBAO_POOL_SIDEBAR_TEST";

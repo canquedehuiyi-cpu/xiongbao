@@ -68,6 +68,10 @@ import {
   acpRuntimeFrom,
   codexCannotRunInCloud,
 } from "../../shared/acp";
+import {
+  isConnectComputerDeclineTurn,
+  OFFER_CONNECT_COMPUTER_TOOL,
+} from "../../shared/connect-computer";
 import { mediaGuidance } from "../../shared/media";
 import { planGuidance } from "../../shared/plan";
 import { READ_SKILL_TOOL, selfSkillGuidance } from "../../shared/self-skills";
@@ -2914,7 +2918,8 @@ async function buildAgent(
     !model.plan &&
     !holdsTools &&
     !holdsInstructions &&
-    !granted.some((tool) => tool.searchable)
+    !granted.some((tool) => tool.searchable) &&
+    !granted.some((tool) => tool.name === OFFER_CONNECT_COMPUTER_TOOL)
   )
     return whole;
 
@@ -2953,11 +2958,23 @@ async function buildAgent(
       const pickedSkill = pickedSkillForBuiltIn(input);
       // 重活分流（期 4）：先按规则看消息，有命中才查难任务模型和固定的 Codex、Claude Code 员工。
       const heavyFacts = await loadHeavyTaskFacts(agent.id, input.messages);
+      const declineContinuation = isConnectComputerDeclineTurn(input.messages);
       const selected = narrowing
         ? await selectionFor(input, signal)
         : { offered: granted, pinned: new Set<string>() };
-      const offered = yieldingReadSkill(selected.offered, input);
-      const { pinned } = selected;
+      const keptOffered = declineContinuation
+        ? selected.offered.filter(
+            (tool) => tool.name !== OFFER_CONNECT_COMPUTER_TOOL,
+          )
+        : selected.offered;
+      const offered = yieldingReadSkill(keptOffered, input);
+      const pinned = declineContinuation
+        ? new Set(
+            [...selected.pinned].filter(
+              (name) => name !== OFFER_CONNECT_COMPUTER_TOOL,
+            ),
+          )
+        : selected.pinned;
       signal.throwIfAborted();
       /*
        * The tool for handing work to another Bot is made per run, not per request.

@@ -55,12 +55,12 @@ export function executionPlaceOf(
   agent: Pick<AgentProfile, "builtIn" | "external">,
   environment?: Pick<
     SidebarEnvironment,
-    "kind" | "deviceName" | "online" | "ownComputer"
+    "kind" | "deviceName" | "online" | "ownComputer" | "unpaired"
   > | null,
 ): string {
   const paired = () => {
     const name = environment?.deviceName;
-    if (!name) return "已配对电脑";
+    if (!name) return environment?.unpaired ? "未连接" : "已配对电脑";
     return environment?.online === false
       ? `已配对电脑：${name}（不在线）`
       : `已配对电脑：${name}`;

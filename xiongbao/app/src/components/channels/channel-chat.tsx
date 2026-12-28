@@ -65,6 +65,7 @@ import {
 import { turnArtifactNotes } from "@/components/channels/turn-artifacts";
 import { turnStopNotes } from "@/components/channels/turn-stop-note";
 import { VoiceCallWidget } from "@/components/channels/voice-call-widget";
+import type { ComputerControlMode } from "@/components/computer/computer-controls";
 import { HandoffResumeNotice } from "@/components/computer/handoff-resume-notice";
 import { ProjectPicker } from "@/components/projects/project-picker";
 import { StarterSuggestions } from "@/components/starter-tour/starter-suggestions";
@@ -589,6 +590,7 @@ export function ChannelChat({
   channel,
   runtimeAgentId,
   compactionDivider,
+  controlMode = "poll",
 }: {
   channel: AgentChannel;
   runtimeAgentId: string;
@@ -597,6 +599,7 @@ export function ChannelChat({
    * 条数给压缩弹窗、接自动压缩的运行事件。
    */
   compactionDivider?: (compaction: LastCompaction) => ReactNode;
+  controlMode?: ComputerControlMode;
 }) {
   // The core attaches the frontend tool registry; direct agent runs do not.
   const { copilotkit: copilotCore } = useChatRuntime();
@@ -2381,7 +2384,8 @@ export function ChannelChat({
                     !restoring &&
                     channel.active &&
                     agentProfiles !== undefined &&
-                    !botProfile?.external
+                    !botProfile?.external &&
+                    controlMode === "poll"
                   }
                   run={async () => {
                     setRunsInFlight((count) => count + 1);

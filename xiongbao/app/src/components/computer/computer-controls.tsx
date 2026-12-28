@@ -1,7 +1,98 @@
 import { IconDeviceDesktop } from "@tabler/icons-react";
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { useComputerControl } from "@/lib/computers/use-control";
+import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
+import {
+  devicesSummaryQueryOptions,
+  type RegisteredDevice,
+} from "@/lib/devices/queries";
+import { sidebarQueryOptions } from "@/lib/threads/sidebar";
+import type { SidebarEnvironment } from "../../../../shared/conversation-sidebar";
+
+export type ComputerControlMode = "none" | "checking" | "unpaired" | "poll";
+
+/**
+ * Decides whether the chat header should poll `/api/computers/:botId/control`.
+ *
+ * Strictly fail-closed: polling and wheel-ownership protection are skipped ONLY when the deployment
+ * is explicitly in `device` mode (no cloud computer) AND there is confirmed evidence of zero paired
+ * devices. Loading capabilities errors, failed device/sidebar reads, cloud mode, non-owner views
+ * without explicit server confirmation, and any paired device (online OR offline) ALL keep polling.
+ */
+export function computerControlMode(input: {
+  computerId: string | undefined;
+  employeesRunOn: "cloud" | "device" | undefined;
+  capabilitiesError: boolean;
+  ownedByViewer: boolean;
+  sidebarEnvironment?: Pick<
+    SidebarEnvironment,
+    "kind" | "deviceName" | "unpaired"
+  > | null;
+  sidebarError?: boolean;
+  devices?: readonly RegisteredDevice[];
+  devicesError?: boolean;
+}): ComputerControlMode {
+  if (!input.computerId) return "none";
+  if (input.capabilitiesError) return "poll";
+  if (input.employeesRunOn === undefined) return "checking";
+  if (input.employeesRunOn === "cloud") return "poll";
+  if (input.sidebarEnvironment?.deviceName) return "poll";
+  if (input.ownedByViewer) {
+    if (input.devicesError || input.sidebarError) return "poll";
+    if (input.devices !== undefined) {
+      return input.devices.length === 0 ? "unpaired" : "poll";
+    }
+    return "checking";
+  }
+  if (
+    !input.sidebarError &&
+    input.sidebarEnvironment?.kind === "device" &&
+    input.sidebarEnvironment.unpaired === true
+  ) {
+    return "unpaired";
+  }
+  return "poll";
+}
+
+export function useComputerControlMode(input: {
+  computerId: string | undefined;
+  ownedByViewer: boolean;
+  threadId?: string;
+  sidebarEnabled?: boolean;
+}): ComputerControlMode {
+  const capabilities = useQuery(deploymentCapabilitiesQueryOptions());
+  const employeesRunOn = capabilities.data?.employeesRunOn;
+  const checkDevices = Boolean(
+    input.computerId && input.ownedByViewer && employeesRunOn === "device",
+  );
+  const devices = useQuery({
+    ...devicesSummaryQueryOptions(),
+    enabled: checkDevices,
+  });
+  const readSidebar = Boolean(
+    input.computerId &&
+      input.threadId &&
+      input.sidebarEnabled !== false &&
+      employeesRunOn === "device",
+  );
+  const sidebar = useQuery({
+    ...sidebarQueryOptions({ threadId: input.threadId ?? "" }),
+    enabled: readSidebar,
+    refetchInterval: false,
+  });
+  return computerControlMode({
+    computerId: input.computerId,
+    employeesRunOn,
+    capabilitiesError: capabilities.isError,
+    ownedByViewer: input.ownedByViewer,
+    sidebarEnvironment: sidebar.data?.environment ?? null,
+    sidebarError: readSidebar ? sidebar.isError && !sidebar.data : false,
+    devices: checkDevices ? devices.data : undefined,
+    devicesError: checkDevices ? devices.isError && !devices.data : false,
+  });
+}
 
 /** The same ownership action appears in chat, the computer sidebar, and the full-size viewer. */
 export function ComputerControlButton({
@@ -51,17 +142,20 @@ export function ComputerChatControls({
   computerId,
   open,
   onOpenChange,
+  controlMode = computerId ? "poll" : "none",
 }: {
   computerId?: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Defaults to `"poll"` so existing callers keep full control polling unless explicitly confirmed unpaired. */
+  controlMode?: ComputerControlMode;
 }) {
-  const { control, someoneElse } = useComputerControl(
-    computerId ?? "",
-    Boolean(computerId),
-  );
+  const active = Boolean(computerId) && controlMode === "poll";
+  const unpaired = controlMode === "unpaired";
+  const { control, someoneElse } = useComputerControl(computerId ?? "", active);
   const needsYou = Boolean(
-    control &&
+    active &&
+      control &&
       (control.requested ||
         (control.holder === "human" && !someoneElse) ||
         control.recoveryRequired ||
@@ -82,13 +176,15 @@ export function ComputerChatControls({
       <Button
         size="sm"
         variant={open ? "secondary" : "ghost"}
-        aria-label={open ? "关闭电脑" : "打开电脑"}
-        aria-expanded={open}
-        disabled={!computerId}
+        aria-label={unpaired ? "未连接电脑" : open ? "关闭电脑" : "打开电脑"}
+        aria-expanded={unpaired ? false : open}
+        data-computer-state={controlMode}
+        disabled={!active}
         onClick={() => onOpenChange(!open)}
+        title={unpaired ? "尚未配对电脑" : undefined}
       >
         <IconDeviceDesktop className="size-4" />
-        电脑
+        {unpaired ? "未连接" : "电脑"}
         {needsYou ? (
           <span
             className="size-2 rounded-full bg-amber-500"
@@ -97,7 +193,7 @@ export function ComputerChatControls({
           />
         ) : null}
       </Button>
-      {computerId ? (
+      {computerId && active ? (
         <ComputerControlButton
           computerId={computerId}
           onTakeControl={() => onOpenChange(true)}
