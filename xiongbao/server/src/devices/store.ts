@@ -31,8 +31,18 @@ const DEVICE_TOKEN_PREFIX = "obot_dev_";
 /** Pairing codes are read aloud and typed once, so they stay short and unmistakable. */
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_LENGTH = 8;
+const CODE_PATTERN = new RegExp(`^[${CODE_ALPHABET}]{${CODE_LENGTH}}$`);
+/** Epoch expiry marks a cancelled unused code invalid even against a redeem that read `now()` earlier. */
+const CANCELLED_CODE_EXPIRES_AT = new Date(0);
 /** How long a code survives unspent. Long enough to copy, short enough to be nothing by morning. */
 const CODE_TTL_MS = 10 * 60 * 1000;
+
+/** Trim and uppercase a candidate pairing code, or return null when its format is invalid. */
+export function normalizePairCode(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toUpperCase();
+  return CODE_PATTERN.test(normalized) ? normalized : null;
+}
 
 export type DeviceRecord = {
   id: string;
@@ -169,6 +179,18 @@ export type DeviceStore = {
     tenantId: string,
     mintedByUserId: string,
   ) => Promise<{ code: string; expiresAt: Date }>;
+  /**
+   * Atomically expire one unused pairing code minted by this user in this tenant.
+   *
+   * Leaves the row intact, never touches used codes, other codes, or paired devices, and sets
+   * `expires_at` to the Unix epoch so even a concurrent redeem started before cancellation sees it
+   * as expired once it acquires the row lock.
+   */
+  cancelPairCode: (
+    tenantId: string,
+    mintedByUserId: string,
+    code: string,
+  ) => Promise<void>;
   /**
    * Turn a code into a device, and return the token exactly once.
    *
@@ -632,6 +654,25 @@ export function createDeviceStore(
           .values({ code, tenantId, mintedByUserId, expiresAt }),
       );
       return { code, expiresAt };
+    },
+
+    async cancelPairCode(tenantId, mintedByUserId, code) {
+      const wanted = normalizePairCode(code);
+      if (!wanted) return;
+      await runAsTenant(tenantId, () =>
+        database
+          .update(devicePairCodes)
+          .set({ expiresAt: CANCELLED_CODE_EXPIRES_AT })
+          .where(
+            and(
+              eq(devicePairCodes.code, wanted),
+              eq(devicePairCodes.tenantId, tenantId),
+              eq(devicePairCodes.mintedByUserId, mintedByUserId),
+              isNull(devicePairCodes.usedAt),
+              gt(devicePairCodes.expiresAt, sql<Date>`now()`),
+            ),
+          ),
+      );
     },
 
     async redeemPairCode(input, quota) {

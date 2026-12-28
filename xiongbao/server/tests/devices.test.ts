@@ -1542,6 +1542,494 @@ test("an unknown frame is answered by name and rubbish is refused", async () => 
   expect(sent.length).toBe(4);
 });
 
+async function rawCancel(
+  app: { request: (input: Request) => Response | Promise<Response> },
+  path: string,
+  init: { body?: string; contentType?: string } = {},
+) {
+  const response = await app.request(
+    new Request(`http://xiongbao.test${path}`, {
+      method: "POST",
+      headers:
+        init.contentType === undefined
+          ? {}
+          : { "content-type": init.contentType },
+      ...(init.body === undefined ? {} : { body: init.body }),
+    }),
+  );
+  return { status: response.status, text: await response.text() };
+}
+
+test("POST /pair/cancel enforces authentication and rejects malformed payloads without echoing input", async () => {
+  const unauthed = createDeviceRoutes(store, async (context) =>
+    context.json({ error: "Unauthorized." }, 401),
+  );
+  const minted = await call<{ code: string }>(mine, "POST", "/pair");
+  expect(minted.status).toBe(201);
+  const code = minted.body.code;
+
+  const denied = await rawCancel(unauthed, "/pair/cancel", {
+    contentType: "application/json",
+    body: JSON.stringify({ code }),
+  });
+  expect(denied.status).toBe(401);
+
+  // Code supplied only in the URL query string is never read or accepted.
+  const queryOnly = await rawCancel(
+    mine,
+    `/pair/cancel?code=${encodeURIComponent(code)}`,
+  );
+  expect(queryOnly.status).toBe(400);
+  expect(queryOnly.text).not.toContain(code);
+
+  const badBodies = [
+    "{not-json",
+    "null",
+    "[]",
+    JSON.stringify("ABCD2345"),
+    JSON.stringify(123),
+    JSON.stringify({}),
+    JSON.stringify({ code: null }),
+    JSON.stringify({ code: 12345678 }),
+    JSON.stringify({ code: "" }),
+    JSON.stringify({ code: "   " }),
+    JSON.stringify({ code: "ABCD234" }),
+    JSON.stringify({ code: "ABCD23456" }),
+    JSON.stringify({ code: "ABCDI234" }),
+    JSON.stringify({ code: "ABCDL234" }),
+    JSON.stringify({ code: "ABCDO234" }),
+    JSON.stringify({ code: "ABCD0234" }),
+    JSON.stringify({ code: "ABCD1234" }),
+    JSON.stringify({ code: "ABCD-234" }),
+    JSON.stringify({ code: "ABCD 234" }),
+  ];
+  for (const body of badBodies) {
+    const res = await rawCancel(mine, "/pair/cancel", {
+      contentType: "application/json",
+      body,
+    });
+    expect(res.status).toBe(400);
+    // Error replies must never echo invalid inputs or candidate codes back.
+    if (body.includes("ABCD")) expect(res.text).not.toContain("ABCD");
+  }
+
+  // The valid code minted before the rejected calls must still be live.
+  expect(await store.tenantForCode(code)).toBe(tenant);
+});
+
+test("POST /pair/cancel atomically expires only the specified unused own code and leaves rows, siblings, and devices intact", async () => {
+  const existing = await pair(`${suite}-cancel-keep-device`, "Keep me");
+  const [existingBefore] = await runAsTenant(tenant, () =>
+    database
+      .select()
+      .from(registeredDevices)
+      .where(eq(registeredDevices.id, existing.device.id)),
+  );
+  const [usedCodeBefore] = await runAsTenant(tenant, () =>
+    database
+      .select()
+      .from(devicePairCodes)
+      .where(eq(devicePairCodes.deviceId, existing.device.deviceId)),
+  );
+
+  const target = (await call<{ code: string }>(mine, "POST", "/pair")).body
+    .code;
+  const sibling = (await call<{ code: string }>(mine, "POST", "/pair")).body
+    .code;
+  const [siblingBefore] = await runAsTenant(tenant, () =>
+    database
+      .select()
+      .from(devicePairCodes)
+      .where(eq(devicePairCodes.code, sibling)),
+  );
+
+  // Lowercase with surrounding whitespace normalizes to the same code.
+  const cancelled = await rawCancel(mine, "/pair/cancel", {
+    contentType: "application/json",
+    body: JSON.stringify({ code: `  ${target.toLowerCase()}  ` }),
+  });
+  expect(cancelled.status).toBe(204);
+  expect(cancelled.text).toBe("");
+
+  // Row is retained (not deleted) with used_at still NULL and expires_at set to epoch.
+  const [targetRow] = await runAsTenant(tenant, () =>
+    database
+      .select()
+      .from(devicePairCodes)
+      .where(eq(devicePairCodes.code, target)),
+  );
+  expect(targetRow).toBeDefined();
+  expect(targetRow!.usedAt).toBeNull();
+  expect(targetRow!.deviceId).toBeNull();
+  expect(targetRow!.expiresAt.getTime()).toBe(0);
+  expect(await store.tenantForCode(target)).toBeNull();
+
+  const redeemedAfterCancel = await call(runner, "POST", "/register", {
+    body: {
+      code: target,
+      deviceId: `${suite}-cancel-blocked`,
+      name: "Blocked",
+      keepsAccountsApart: true,
+    },
+  });
+  expect(redeemedAfterCancel.status).toBe(403);
+
+  // Duplicate cancel returns the identical empty 204.
+  const repeated = await rawCancel(mine, "/pair/cancel", {
+    contentType: "application/json",
+    body: JSON.stringify({ code: target }),
+  });
+  expect(repeated.status).toBe(204);
+  expect(repeated.text).toBe("");
+
+  // Sibling unused code for the same account is untouched and still redeemable.
+  const [siblingAfter] = await runAsTenant(tenant, () =>
+    database
+      .select()
+      .from(devicePairCodes)
+      .where(eq(devicePairCodes.code, sibling)),
+  );
+  expect(siblingAfter!.expiresAt.getTime()).toBe(
+    siblingBefore!.expiresAt.getTime(),
+  );
+  expect(siblingAfter!.usedAt).toBeNull();
+  const siblingRedeemed = await call(runner, "POST", "/register", {
+    body: {
+      code: sibling,
+      deviceId: `${suite}-cancel-sibling`,
+      name: "Sibling",
+      keepsAccountsApart: true,
+    },
+  });
+  expect(siblingRedeemed.status).toBe(201);
+
+  // Cancelling a valid-format nonexistent code returns the identical empty 204.
+  const missing = await rawCancel(mine, "/pair/cancel", {
+    contentType: "application/json",
+    body: JSON.stringify({ code: "ZZZZZZZZ" }),
+  });
+  expect(missing.status).toBe(204);
+  expect(missing.text).toBe("");
+
+  // Cancelling an already-used code returns identical empty 204 and preserves metadata and device.
+  const usedCancel = await rawCancel(mine, "/pair/cancel", {
+    contentType: "application/json",
+    body: JSON.stringify({ code: usedCodeBefore!.code }),
+  });
+  expect(usedCancel.status).toBe(204);
+  expect(usedCancel.text).toBe("");
+
+  const [usedCodeAfter] = await runAsTenant(tenant, () =>
+    database
+      .select()
+      .from(devicePairCodes)
+      .where(eq(devicePairCodes.code, usedCodeBefore!.code)),
+  );
+  expect(usedCodeAfter!.usedAt?.getTime()).toBe(
+    usedCodeBefore!.usedAt?.getTime(),
+  );
+  expect(usedCodeAfter!.deviceId).toBe(usedCodeBefore!.deviceId);
+  expect(usedCodeAfter!.expiresAt.getTime()).toBe(
+    usedCodeBefore!.expiresAt.getTime(),
+  );
+
+  const [existingAfter] = await runAsTenant(tenant, () =>
+    database
+      .select()
+      .from(registeredDevices)
+      .where(eq(registeredDevices.id, existing.device.id)),
+  );
+  expect(existingAfter!.tokenHash).toBe(existingBefore!.tokenHash);
+
+  // An already-expired (non-epoch) code is not overwritten with epoch.
+  const naturalExpired = "AAAA2222";
+  const expiredAt = new Date(Date.now() - 60_000);
+  await runAsTenant(tenant, () =>
+    database.insert(devicePairCodes).values({
+      code: naturalExpired,
+      tenantId: tenant,
+      mintedByUserId: tenant,
+      expiresAt: expiredAt,
+    }),
+  );
+  try {
+    const expiredCancel = await rawCancel(mine, "/pair/cancel", {
+      contentType: "application/json",
+      body: JSON.stringify({ code: naturalExpired }),
+    });
+    expect(expiredCancel.status).toBe(204);
+    expect(expiredCancel.text).toBe("");
+    const [expiredRow] = await runAsTenant(tenant, () =>
+      database
+        .select()
+        .from(devicePairCodes)
+        .where(eq(devicePairCodes.code, naturalExpired)),
+    );
+    expect(expiredRow!.expiresAt.getTime()).toBe(expiredAt.getTime());
+  } finally {
+    await runAsTenant(tenant, () =>
+      database
+        .delete(devicePairCodes)
+        .where(eq(devicePairCodes.code, naturalExpired)),
+    );
+  }
+});
+
+test("POST /pair/cancel isolates cross-tenant, different-minter, and unattributed codes with identical 204", async () => {
+  const theirsCode = (await call<{ code: string }>(theirs, "POST", "/pair"))
+    .body.code;
+  const crossAttempt = await rawCancel(mine, "/pair/cancel", {
+    contentType: "application/json",
+    body: JSON.stringify({ code: theirsCode }),
+  });
+  expect(crossAttempt.status).toBe(204);
+  expect(crossAttempt.text).toBe("");
+  expect(await store.tenantForCode(theirsCode)).toBe(other);
+
+  const theirsRedeemed = await call(runner, "POST", "/register", {
+    body: {
+      code: theirsCode,
+      deviceId: `${suite}-cancel-theirs`,
+      name: "Theirs",
+      keepsAccountsApart: true,
+    },
+  });
+  expect(theirsRedeemed.status).toBe(201);
+
+  const otherMinterCode = "BBBB3333";
+  const legacyCode = "CCCC4444";
+  const future = new Date(Date.now() + 10 * 60_000);
+  await runAsTenant(tenant, () =>
+    database.insert(devicePairCodes).values([
+      {
+        code: otherMinterCode,
+        tenantId: tenant,
+        mintedByUserId: other,
+        expiresAt: future,
+      },
+      {
+        code: legacyCode,
+        tenantId: tenant,
+        mintedByUserId: null,
+        expiresAt: future,
+      },
+    ]),
+  );
+  try {
+    for (const protectedCode of [otherMinterCode, legacyCode]) {
+      const res = await rawCancel(mine, "/pair/cancel", {
+        contentType: "application/json",
+        body: JSON.stringify({ code: protectedCode }),
+      });
+      expect(res.status).toBe(204);
+      expect(res.text).toBe("");
+      const [row] = await runAsTenant(tenant, () =>
+        database
+          .select()
+          .from(devicePairCodes)
+          .where(eq(devicePairCodes.code, protectedCode)),
+      );
+      expect(row!.usedAt).toBeNull();
+      expect(row!.expiresAt.getTime()).toBe(future.getTime());
+    }
+  } finally {
+    for (const protectedCode of [otherMinterCode, legacyCode]) {
+      await runAsTenant(tenant, () =>
+        database
+          .delete(devicePairCodes)
+          .where(eq(devicePairCodes.code, protectedCode)),
+      );
+    }
+  }
+});
+
+test("POST /pair/cancel and redeemPairCode serialize so only the first commit wins, including earlier-started redeems", async () => {
+  const observer = createDatabase(testDatabaseUrl(), { max: 1 });
+  const waitForLock = async () => {
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      const rows = await runAsTenant(tenant, () =>
+        observer.execute<{ waiting: number }>(
+          sql`select count(*)::int as waiting from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and wait_event_type = 'Lock'`,
+        ),
+      );
+      if (Number(rows[0]?.waiting ?? 0) > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    throw new Error("Timed out waiting for PostgreSQL row lock contention.");
+  };
+
+  let releaseCancel: (() => void) | undefined;
+  let releaseRedeem: (() => void) | undefined;
+  try {
+    // Case 1: Cancel acquires the row lock first and commits epoch expiry while a redeem
+    // started before cancellation (with an earlier timestamp) is blocked on the row lock.
+    const earlierNow = new Date(Date.now() - 5_000);
+    const raceCancelFirst = (
+      await call<{ code: string }>(mine, "POST", "/pair")
+    ).body.code;
+    const cancelFirstDeviceId = `${suite}-race-cancel-first`;
+    let cancelLocked!: () => void;
+    const cancelGate = new Promise<void>((resolve) => {
+      releaseCancel = resolve;
+    });
+    const cancelAcquired = new Promise<void>((resolve) => {
+      cancelLocked = resolve;
+    });
+
+    const cancelTx = runAsTenant(tenant, () =>
+      database.transaction(async (transaction) => {
+        await transaction
+          .update(devicePairCodes)
+          .set({ expiresAt: new Date(0) })
+          .where(eq(devicePairCodes.code, raceCancelFirst));
+        cancelLocked();
+        await cancelGate;
+      }),
+    );
+    await cancelAcquired;
+
+    const earlierRedeem = (async () =>
+      runAsTenant("platform", async () =>
+        database
+          .update(devicePairCodes)
+          .set({ usedAt: earlierNow, deviceId: cancelFirstDeviceId })
+          .where(
+            sql`${devicePairCodes.code} = ${raceCancelFirst} and ${devicePairCodes.usedAt} is null and ${devicePairCodes.expiresAt} > ${earlierNow.toISOString()}::timestamptz`,
+          )
+          .returning({ code: devicePairCodes.code }),
+      ))();
+    // Wait until the earlier-started UPDATE is genuinely blocked on the row lock.
+    // Note: Drizzle builders are lazy until awaited; wrapping inside async starts it immediately.
+    await waitForLock();
+    releaseCancel?.();
+    releaseCancel = undefined;
+    await cancelTx;
+    expect(await earlierRedeem).toHaveLength(0);
+
+    // Real store.redeemPairCode after the epoch expiry also refuses and registers nothing.
+    expect(
+      await store.redeemPairCode({
+        code: raceCancelFirst,
+        deviceId: cancelFirstDeviceId,
+        name: "Should fail",
+        platform: null,
+      }),
+    ).toBeNull();
+    const [cancelFirstRow] = await runAsTenant(tenant, () =>
+      database
+        .select()
+        .from(devicePairCodes)
+        .where(eq(devicePairCodes.code, raceCancelFirst)),
+    );
+    expect(cancelFirstRow!.usedAt).toBeNull();
+    expect(cancelFirstRow!.expiresAt.getTime()).toBe(0);
+    const [ghost] = await runAsTenant(tenant, () =>
+      database
+        .select()
+        .from(registeredDevices)
+        .where(eq(registeredDevices.deviceId, cancelFirstDeviceId)),
+    );
+    expect(ghost).toBeUndefined();
+
+    // Case 2: Redeem acquires the row lock first and commits used_at; blocked cancel
+    // wakes up, sees used_at IS NOT NULL, returns 204, and leaves the spent row untouched.
+    const raceRedeemFirst = (
+      await call<{ code: string }>(mine, "POST", "/pair")
+    ).body.code;
+    const redeemFirstDeviceId = `${suite}-race-redeem-first`;
+    const [redeemFirstBefore] = await runAsTenant(tenant, () =>
+      database
+        .select()
+        .from(devicePairCodes)
+        .where(eq(devicePairCodes.code, raceRedeemFirst)),
+    );
+    let redeemLocked!: () => void;
+    const redeemGate = new Promise<void>((resolve) => {
+      releaseRedeem = resolve;
+    });
+    const redeemAcquired = new Promise<void>((resolve) => {
+      redeemLocked = resolve;
+    });
+
+    const redeemTx = runAsTenant("platform", () =>
+      database.transaction(async (transaction) => {
+        await transaction
+          .update(devicePairCodes)
+          .set({ usedAt: new Date(), deviceId: redeemFirstDeviceId })
+          .where(eq(devicePairCodes.code, raceRedeemFirst));
+        redeemLocked();
+        await redeemGate;
+      }),
+    );
+    await redeemAcquired;
+
+    const blockedCancel = rawCancel(mine, "/pair/cancel", {
+      contentType: "application/json",
+      body: JSON.stringify({ code: raceRedeemFirst }),
+    });
+    await waitForLock();
+    releaseRedeem?.();
+    releaseRedeem = undefined;
+    await redeemTx;
+    const cancelRes = await blockedCancel;
+    expect(cancelRes.status).toBe(204);
+    expect(cancelRes.text).toBe("");
+
+    const [redeemFirstAfter] = await runAsTenant(tenant, () =>
+      database
+        .select()
+        .from(devicePairCodes)
+        .where(eq(devicePairCodes.code, raceRedeemFirst)),
+    );
+    expect(redeemFirstAfter!.usedAt).not.toBeNull();
+    expect(redeemFirstAfter!.deviceId).toBe(redeemFirstDeviceId);
+    expect(redeemFirstAfter!.expiresAt.getTime()).toBe(
+      redeemFirstBefore!.expiresAt.getTime(),
+    );
+
+    // Case 3: True parallel cancel vs redeem bursts always yield exactly one winner.
+    for (let i = 0; i < 6; i++) {
+      const code = (await call<{ code: string }>(mine, "POST", "/pair")).body
+        .code;
+      const deviceId = `${suite}-race-burst-${i}`;
+      const [cancelResBurst, redeemResBurst] = await Promise.all([
+        rawCancel(mine, "/pair/cancel", {
+          contentType: "application/json",
+          body: JSON.stringify({ code }),
+        }),
+        store.redeemPairCode({
+          code,
+          deviceId,
+          name: `Burst ${i}`,
+          platform: null,
+        }),
+      ]);
+      expect(cancelResBurst.status).toBe(204);
+      expect(cancelResBurst.text).toBe("");
+      const [row] = await runAsTenant(tenant, () =>
+        database
+          .select()
+          .from(devicePairCodes)
+          .where(eq(devicePairCodes.code, code)),
+      );
+      if (redeemResBurst) {
+        expect(row!.usedAt).not.toBeNull();
+        expect(row!.deviceId).toBe(deviceId);
+        expect(row!.expiresAt.getTime()).toBeGreaterThan(0);
+      } else {
+        expect(row!.usedAt).toBeNull();
+        expect(row!.deviceId).toBeNull();
+        expect(row!.expiresAt.getTime()).toBe(0);
+      }
+    }
+  } finally {
+    releaseCancel?.();
+    releaseRedeem?.();
+    await observer.$client.end({ timeout: 5 });
+  }
+});
+
 afterAll(async () => {
   for (const scope of [tenant, other]) {
     await runAsTenant(scope, async () => {

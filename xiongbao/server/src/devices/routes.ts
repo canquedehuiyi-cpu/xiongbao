@@ -9,7 +9,7 @@ import type { DispatchTarget } from "./channel";
 import { DeviceOfflineError } from "./channel";
 import type { DeviceQueue } from "./queue";
 import { QUEUE_ATTENTION_THRESHOLD } from "./queue";
-import { AnotherAccount, type DeviceStore } from "./store";
+import { AnotherAccount, type DeviceStore, normalizePairCode } from "./store";
 
 type Ctx = { Variables: AppVariables };
 
@@ -105,6 +105,25 @@ export function createDeviceRoutes(
       context.var.actor.id,
     );
     return context.json({ code: code.code, expiresAt: code.expiresAt }, 201);
+  });
+
+  routes.post("/pair/cancel", requireUser, async (context) => {
+    const body: unknown = await context.req.json().catch(() => null);
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body) ||
+      !Object.hasOwn(body, "code")
+    )
+      return context.json({ error: "配对码格式不正确。" }, 400);
+    const code = normalizePairCode((body as { code: unknown }).code);
+    if (!code) return context.json({ error: "配对码格式不正确。" }, 400);
+    await store.cancelPairCode(
+      context.var.actor.id,
+      context.var.actor.id,
+      code,
+    );
+    return context.body(null, 204);
   });
 
   /* What the person pressed on a card that asks for a computer, for their other windows (`sayOnCard`). */
