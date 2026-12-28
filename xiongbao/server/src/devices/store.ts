@@ -50,6 +50,12 @@ export type PairCodeStatus =
   | { state: "used"; deviceId: string }
   | { state: "unavailable" };
 
+/** Aggregate count and latest expiry of a user's own unused live pairing codes, without revealing codes. */
+export type PendingPairCodes = {
+  count: number;
+  latestExpiresAt: Date | null;
+};
+
 export type DeviceRecord = {
   id: string;
   deviceId: string;
@@ -209,6 +215,24 @@ export type DeviceStore = {
     mintedByUserId: string,
     code: string,
   ) => Promise<PairCodeStatus>;
+  /**
+   * Count and report the latest expiry of this user's own unused live pairing codes in this tenant,
+   * without returning plaintext codes.
+   */
+  pendingPairCodes: (
+    tenantId: string,
+    mintedByUserId: string,
+  ) => Promise<PendingPairCodes>;
+  /**
+   * Atomically expire every unused live pairing code minted by this user in this tenant.
+   *
+   * Sets `expires_at` to the Unix epoch without deleting rows, touching used codes, other users' or
+   * tenants' codes, unattributed rows, or registered devices, and never reads plaintext codes back.
+   */
+  cancelPendingPairCodes: (
+    tenantId: string,
+    mintedByUserId: string,
+  ) => Promise<{ cancelled: number }>;
   /**
    * Turn a code into a device, and return the token exactly once.
    *
@@ -722,6 +746,57 @@ export function createDeviceStore(
       return row.live === true
         ? { state: "waiting" }
         : { state: "unavailable" };
+    },
+
+    async pendingPairCodes(tenantId, mintedByUserId) {
+      const [row] = await runAsTenant(tenantId, () =>
+        database
+          .select({
+            count: sql<number>`count(*)::int`,
+            latestExpiresAt: sql<
+              Date | string | null
+            >`max(${devicePairCodes.expiresAt})`,
+          })
+          .from(devicePairCodes)
+          .where(
+            and(
+              eq(devicePairCodes.tenantId, tenantId),
+              eq(devicePairCodes.mintedByUserId, mintedByUserId),
+              isNull(devicePairCodes.usedAt),
+              gt(devicePairCodes.expiresAt, sql<Date>`now()`),
+            ),
+          ),
+      );
+      const count = row?.count ?? 0;
+      const latest =
+        count > 0 && row?.latestExpiresAt
+          ? row.latestExpiresAt instanceof Date
+            ? row.latestExpiresAt
+            : new Date(row.latestExpiresAt)
+          : null;
+      return {
+        count,
+        latestExpiresAt:
+          latest && Number.isFinite(latest.getTime()) ? latest : null,
+      };
+    },
+
+    async cancelPendingPairCodes(tenantId, mintedByUserId) {
+      const updated = await runAsTenant(tenantId, () =>
+        database
+          .update(devicePairCodes)
+          .set({ expiresAt: CANCELLED_CODE_EXPIRES_AT })
+          .where(
+            and(
+              eq(devicePairCodes.tenantId, tenantId),
+              eq(devicePairCodes.mintedByUserId, mintedByUserId),
+              isNull(devicePairCodes.usedAt),
+              gt(devicePairCodes.expiresAt, sql<Date>`now()`),
+            ),
+          )
+          .returning({ one: sql<number>`1` }),
+      );
+      return { cancelled: updated.length };
     },
 
     async redeemPairCode(input, quota) {

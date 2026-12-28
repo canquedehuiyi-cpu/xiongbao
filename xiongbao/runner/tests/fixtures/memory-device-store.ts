@@ -108,6 +108,45 @@ export function memoryDeviceStore(options?: { now?: () => number }) {
         ? { state: "waiting" }
         : { state: "unavailable" };
     },
+    async pendingPairCodes(tenantId, mintedByUserId) {
+      const at = now();
+      let count = 0;
+      let latestMs = -Infinity;
+      for (const entry of pairCodes.values()) {
+        if (
+          entry.tenantId !== tenantId ||
+          entry.mintedByUserId === null ||
+          entry.mintedByUserId !== mintedByUserId ||
+          entry.usedAt !== null ||
+          entry.expiresAt.getTime() <= at
+        )
+          continue;
+        count += 1;
+        const ms = entry.expiresAt.getTime();
+        if (ms > latestMs) latestMs = ms;
+      }
+      return {
+        count,
+        latestExpiresAt: count > 0 ? new Date(latestMs) : null,
+      };
+    },
+    async cancelPendingPairCodes(tenantId, mintedByUserId) {
+      const at = now();
+      let cancelled = 0;
+      for (const entry of pairCodes.values()) {
+        if (
+          entry.tenantId !== tenantId ||
+          entry.mintedByUserId === null ||
+          entry.mintedByUserId !== mintedByUserId ||
+          entry.usedAt !== null ||
+          entry.expiresAt.getTime() <= at
+        )
+          continue;
+        entry.expiresAt = new Date(CANCELLED_CODE_EXPIRES_AT.getTime());
+        cancelled += 1;
+      }
+      return { cancelled };
+    },
     async redeemPairCode(input) {
       const wanted = input.code.trim().toUpperCase();
       const entry = pairCodes.get(wanted);

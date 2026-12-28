@@ -83,6 +83,10 @@ function draw(
         { status: 200 },
       );
     }
+    if (url === "/api/devices/pair/pending")
+      return new Response(JSON.stringify({ count: 0, latestExpiresAt: null }), {
+        status: 200,
+      });
     if (url === "/api/devices/pair/status")
       return new Response(JSON.stringify(status.value), { status: 200 });
     if (url === "/api/devices/pair/cancel") {
@@ -90,7 +94,7 @@ function draw(
         status.value = { state: "unavailable" };
       return new Response(null, { status: 204 });
     }
-    if (url.includes("/pair")) {
+    if (url === "/api/devices/pair") {
       return new Response(
         JSON.stringify({
           code: "K7M2QP4R",
@@ -1450,6 +1454,10 @@ test("a signed-in device can reach the local service even when the browser repor
       if (!reachable) throw new TypeError("Failed to fetch");
       return Response.json({ user: { id: "local-user" } });
     }
+    if (url === "/api/devices/pair/pending") {
+      if (!reachable) throw new TypeError("Failed to fetch");
+      return Response.json({ count: 0, latestExpiresAt: null });
+    }
     if (url.startsWith("/api/devices/pair")) {
       writes.push([
         url,
@@ -1528,6 +1536,9 @@ test("a conflicting account followed by an unreachable session hides the code an
           throw new TypeError("offline");
         }
         return Response.json({ user: { id: "local-user" } });
+      }
+      if (url === "/api/devices/pair/pending") {
+        return Response.json({ count: 0, latestExpiresAt: null });
       }
       if (url.startsWith("/api/devices/pair")) {
         writes++;
@@ -1938,4 +1949,336 @@ test("post-mint account switch and prior uncancelled code keep the existing-code
     expect(alert.textContent).toContain("过期");
     cleanup();
   }
+});
+
+test("zero pending codes and unsupported older servers keep my-devices clean", async () => {
+  for (const respond of [
+    () => Response.json({ count: 0, latestExpiresAt: null }),
+    () => new Response(null, { status: 404 }),
+    () =>
+      new Response("<!doctype html><html></html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      }),
+  ]) {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    client.setQueryData(deviceKeys.list(), []);
+    client.setQueryData(deploymentKeys.capabilities(), {
+      employeesRunOn: "device",
+    });
+    let pendingReads = 0;
+    globalThis.fetch = (async (path) => {
+      if (String(path) === "/api/devices/pair/pending") {
+        pendingReads++;
+        return respond();
+      }
+      return Response.json({ devices: [] });
+    }) as typeof fetch;
+    const view = render(
+      <QueryClientProvider client={client}>
+        <MyDevices />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(pendingReads).toBe(1));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(view.queryByRole("button", { name: "取消全部待配对码" })).toBeNull();
+    expect(view.queryByText(/仍有效的未使用配对码/)).toBeNull();
+    expect(view.queryByRole("alert")).toBeNull();
+    cleanup();
+  }
+});
+
+test("refreshed page shows pending count without code, requires explicit scope confirmation, never auto-cancels, and handles concurrent new codes", async () => {
+  const { SessionWatch } = await import("@/lib/auth/session-watch");
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  client.setQueryData(authKeys.currentUser(), { id: "user-a" });
+  client.setQueryData(deviceKeys.list(), []);
+  client.setQueryData(deploymentKeys.capabilities(), {
+    employeesRunOn: "device",
+  });
+  const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
+  let pendingCount = 2;
+  let cancelPosts = 0;
+  const captured: { header: string | null; body: string | undefined }[] = [];
+  let concurrentAfterCancel = false;
+  globalThis.fetch = (async (path, init) => {
+    const url = String(path);
+    if (url === "/api/me") return Response.json({ user: { id: "user-a" } });
+    if (url === "/api/devices/pair/pending") {
+      return Response.json({
+        count: pendingCount,
+        latestExpiresAt: pendingCount > 0 ? expiresAt : null,
+      });
+    }
+    if (url === "/api/devices/pair/cancel-pending") {
+      cancelPosts++;
+      captured.push({
+        header: new Headers(init?.headers).get("X-Xiongbao-Expected-User-Id"),
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      const cancelled = pendingCount;
+      pendingCount = concurrentAfterCancel ? 1 : 0;
+      return Response.json({ cancelled });
+    }
+    return Response.json({ devices: [] });
+  }) as typeof fetch;
+
+  const view = render(
+    <QueryClientProvider client={client}>
+      <SessionWatch />
+      <MyDevices />
+    </QueryClientProvider>,
+  );
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  expect(await view.findByText(/你有 2 个仍有效的未使用配对码/)).toBeTruthy();
+  expect(view.getByText(/刷新页面后不再显示原配对码/)).toBeTruthy();
+  expect(cancelPosts).toBe(0);
+  expect(localStorage.length).toBe(0);
+  expect(sessionStorage.length).toBe(0);
+
+  // Opening and dismissing confirmation sends 0 POSTs.
+  await user.click(view.getByRole("button", { name: "取消全部待配对码" }));
+  expect(
+    view.getByText(
+      /包括其他窗口刚生成的.*已绑定的电脑和已使用过的配对码不受影响/,
+    ),
+  ).toBeTruthy();
+  await user.click(view.getByRole("button", { name: "暂不取消" }));
+  expect(cancelPosts).toBe(0);
+
+  // Confirming when another window concurrently mints a new code right after cancel shows the honest warning.
+  concurrentAfterCancel = true;
+  await user.click(view.getByRole("button", { name: "取消全部待配对码" }));
+  await user.click(view.getByRole("button", { name: "确认取消全部待配对码" }));
+  expect(
+    await view.findByText(
+      /已取消 2 个未使用的待配对码。.*之后又有 1 个新的未使用配对码生成/,
+    ),
+  ).toBeTruthy();
+  expect(cancelPosts).toBe(1);
+  expect(captured).toEqual([
+    { header: "user-a", body: JSON.stringify({ confirmAll: true }) },
+  ]);
+  expect(await view.findByText(/你有 1 个仍有效的未使用配对码/)).toBeTruthy();
+
+  // Confirming again clears the remaining code cleanly.
+  concurrentAfterCancel = false;
+  await user.click(view.getByRole("button", { name: "取消全部待配对码" }));
+  await user.click(view.getByRole("button", { name: "确认取消全部待配对码" }));
+  await waitFor(() =>
+    expect(view.queryByText(/仍有效的未使用配对码/)).toBeNull(),
+  );
+  expect(await view.findByText("已取消 1 个未使用的待配对码。")).toBeTruthy();
+  expect(cancelPosts).toBe(2);
+});
+
+test("cancel-pending blocks duplicate clicks and concurrent mint, and preserves retry state on weak network or offline", async () => {
+  const { SessionWatch } = await import("@/lib/auth/session-watch");
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  client.setQueryData(authKeys.currentUser(), { id: "user-a" });
+  client.setQueryData(deviceKeys.list(), []);
+  client.setQueryData(deploymentKeys.capabilities(), {
+    employeesRunOn: "device",
+  });
+  let cancelPosts = 0;
+  let mintPosts = 0;
+  let resolveCancel!: (res: Response) => void;
+  let failMode: "hang" | "timeout" | "ok" = "hang";
+  globalThis.fetch = (async (path) => {
+    const url = String(path);
+    if (url === "/api/me") return Response.json({ user: { id: "user-a" } });
+    if (url === "/api/devices/pair/pending") {
+      return Response.json({
+        count: failMode === "ok" ? 0 : 1,
+        latestExpiresAt:
+          failMode === "ok"
+            ? null
+            : new Date(Date.now() + 600_000).toISOString(),
+      });
+    }
+    if (url === "/api/devices/pair") {
+      mintPosts++;
+      return Response.json(
+        {
+          code: "NEWCODE2",
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        },
+        { status: 201 },
+      );
+    }
+    if (url === "/api/devices/pair/cancel-pending") {
+      cancelPosts++;
+      if (failMode === "hang") {
+        return new Promise<Response>((resolve) => {
+          resolveCancel = resolve;
+        });
+      }
+      if (failMode === "timeout") {
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+      return Response.json({ cancelled: 1 });
+    }
+    return Response.json({ devices: [] });
+  }) as typeof fetch;
+
+  const view = render(
+    <QueryClientProvider client={client}>
+      <SessionWatch />
+      <MyDevices />
+    </QueryClientProvider>,
+  );
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  await user.click(
+    await view.findByRole("button", { name: "取消全部待配对码" }),
+  );
+  const confirm = view.getByRole("button", { name: "确认取消全部待配对码" });
+  const mintBtn = view.getByRole("button", { name: "配对一台电脑" });
+
+  // Double-click while in flight sends only 1 POST and disables mint.
+  await user.click(confirm);
+  await waitFor(() => expect(cancelPosts).toBe(1));
+  expect((confirm as HTMLButtonElement).disabled).toBe(true);
+  expect((mintBtn as HTMLButtonElement).disabled).toBe(true);
+  await user.click(confirm);
+  await user.click(mintBtn);
+  expect(cancelPosts).toBe(1);
+  expect(mintPosts).toBe(0);
+
+  // Settle first request as 503 failure -> card stays, user can manually retry.
+  resolveCancel(new Response(null, { status: 503 }));
+  expect((await view.findByRole("alert")).textContent).toContain(
+    "可能仍然有效",
+  );
+  expect(cancelPosts).toBe(1);
+
+  // Manual retry hits timeout -> still keeps warning, no auto-retry.
+  failMode = "timeout";
+  await user.click(view.getByRole("button", { name: "确认取消全部待配对码" }));
+  expect((await view.findByRole("alert")).textContent).toContain("超时");
+  expect(cancelPosts).toBe(2);
+
+  // Manual retry succeeds -> cleared cleanly.
+  failMode = "ok";
+  await user.click(view.getByRole("button", { name: "确认取消全部待配对码" }));
+  await waitFor(() =>
+    expect(view.queryByText(/仍有效的未使用配对码/)).toBeNull(),
+  );
+  expect(await view.findByText("已取消 1 个未使用的待配对码。")).toBeTruthy();
+  expect(cancelPosts).toBe(3);
+});
+
+test("pending-code read error stays retryable without claiming zero, and 409/account-switch clears stale pending state", async () => {
+  const { SessionWatch } = await import("@/lib/auth/session-watch");
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  client.setQueryData(authKeys.currentUser(), { id: "user-a" });
+  client.setQueryData(deviceKeys.list(), []);
+  client.setQueryData(deploymentKeys.capabilities(), {
+    employeesRunOn: "device",
+  });
+  let mode: "error" | "count" | "conflict" = "error";
+  let pendingReads = 0;
+  let cancelPosts = 0;
+  globalThis.fetch = (async (path) => {
+    const url = String(path);
+    if (url === "/api/me") {
+      if (mode === "conflict") throw new TypeError("offline");
+      return Response.json({ user: { id: "user-a" } });
+    }
+    if (url === "/api/devices/pair/pending") {
+      pendingReads++;
+      if (mode === "error") return new Response(null, { status: 503 });
+      return Response.json({
+        count: 2,
+        latestExpiresAt: new Date(Date.now() + 600_000).toISOString(),
+      });
+    }
+    if (url === "/api/devices/pair/cancel-pending") {
+      cancelPosts++;
+      mode = "conflict";
+      return Response.json(
+        { code: "session_account_changed", error: "changed" },
+        { status: 409 },
+      );
+    }
+    return Response.json({ devices: [] });
+  }) as typeof fetch;
+
+  const view = render(
+    <QueryClientProvider client={client}>
+      <SessionWatch />
+      <MyDevices />
+    </QueryClientProvider>,
+  );
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  expect((await view.findByRole("status")).textContent).toContain(
+    "暂时无法确认",
+  );
+  mode = "count";
+  await user.click(view.getByRole("button", { name: "重新核对" }));
+  expect(await view.findByText(/你有 2 个仍有效的未使用配对码/)).toBeTruthy();
+  expect(pendingReads).toBe(2);
+
+  await user.click(view.getByRole("button", { name: "取消全部待配对码" }));
+  await user.click(view.getByRole("button", { name: "确认取消全部待配对码" }));
+  const alert = await view.findByRole("alert");
+  expect(alert.textContent).toContain("账号可能已切换");
+  expect(alert.textContent).toContain("之前生成的配对码");
+  expect(view.queryByText(/你有 2 个/)).toBeNull();
+  expect(cancelPosts).toBe(1);
+});
+
+test("late pending response after session switch is discarded and never shown to the next account", async () => {
+  const { SessionWatch } = await import("@/lib/auth/session-watch");
+  const { forgetSession } = await import("@/lib/session-memory");
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  client.setQueryData(authKeys.currentUser(), { id: "user-a" });
+  client.setQueryData(deviceKeys.list(), []);
+  client.setQueryData(deploymentKeys.capabilities(), {
+    employeesRunOn: "device",
+  });
+  let resolvePending!: (res: Response) => void;
+  globalThis.fetch = (async (path) => {
+    const url = String(path);
+    if (url === "/api/me") return Response.json({ user: { id: "user-a" } });
+    if (url === "/api/devices/pair/pending") {
+      return new Promise<Response>((resolve) => {
+        resolvePending = resolve;
+      });
+    }
+    return Response.json({ devices: [] });
+  }) as typeof fetch;
+
+  const view = render(
+    <QueryClientProvider client={client}>
+      <SessionWatch />
+      <MyDevices />
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(resolvePending).toBeDefined());
+  await act(async () => {
+    forgetSession();
+    resolvePending(
+      Response.json({
+        count: 3,
+        latestExpiresAt: new Date(Date.now() + 600_000).toISOString(),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+  });
+  expect(view.queryByText(/你有 3 个仍有效的未使用配对码/)).toBeNull();
+  expect(view.queryByRole("button", { name: "取消全部待配对码" })).toBeNull();
 });

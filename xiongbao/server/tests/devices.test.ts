@@ -2396,6 +2396,7 @@ async function rawPairRequest(
   app: { request: (input: Request) => Response | Promise<Response> },
   path: string,
   init: {
+    method?: string;
     body?: string;
     contentType?: string;
     headers?: Headers | Record<string, string>;
@@ -2406,7 +2407,7 @@ async function rawPairRequest(
     headers.set("content-type", init.contentType);
   const response = await app.request(
     new Request(`http://xiongbao.test${path}`, {
-      method: "POST",
+      method: init.method ?? "POST",
       headers,
       ...(init.body === undefined ? {} : { body: init.body }),
     }),
@@ -2694,6 +2695,281 @@ test("POST /pair, /pair/status, and /pair/cancel work for matching headers and l
   expect(legacyCancel.status).toBe(204);
   expect(legacyCancel.cacheControl).toBe("no-store");
   expect(legacyCancel.text).toBe("");
+});
+
+test("GET /pair/pending and POST /pair/cancel-pending enforce auth, no-store, confirmAll validation, and expected-user guards", async () => {
+  const unauthed = createDeviceRoutes(store, async (context) =>
+    context.json({ error: "Unauthorized." }, 401),
+  );
+  const { code: ownLive } = await call<{ code: string }>(
+    mine,
+    "POST",
+    "/pair",
+  ).then((r) => r.body);
+
+  // Unauthenticated -> 401 with no-store.
+  const deniedGet = await rawPairRequest(unauthed, "/pair/pending", {
+    method: "GET",
+  });
+  expect(deniedGet.status).toBe(401);
+  expect(deniedGet.cacheControl).toBe("no-store");
+  const deniedPost = await rawPairRequest(unauthed, "/pair/cancel-pending", {
+    contentType: "application/json",
+    body: JSON.stringify({ confirmAll: true }),
+  });
+  expect(deniedPost.status).toBe(401);
+  expect(deniedPost.cacheControl).toBe("no-store");
+
+  // Strict confirmAll body validation: never echoes input and never cancels codes.
+  for (const body of [
+    undefined,
+    "{not json",
+    JSON.stringify({}),
+    JSON.stringify({ confirmAll: false }),
+    JSON.stringify({ code: ownLive }),
+    JSON.stringify({ confirmAll: true, code: ownLive }),
+    JSON.stringify([true]),
+  ]) {
+    const bad = await rawPairRequest(mine, "/pair/cancel-pending", {
+      ...(body === undefined ? {} : { contentType: "application/json", body }),
+    });
+    expect(bad.status).toBe(400);
+    expect(bad.cacheControl).toBe("no-store");
+    expect(bad.text).not.toContain(ownLive);
+  }
+
+  // Expected-user mismatch on both GET and POST -> 409 with no-store and zero side effects.
+  for (const headerName of [EXPECTED_USER_HEADER, "X-Expected-User-Id"]) {
+    const getMismatch = await rawPairRequest(mine, "/pair/pending", {
+      method: "GET",
+      headers: { [headerName]: other },
+    });
+    expect(getMismatch.status).toBe(409);
+    expect(getMismatch.cacheControl).toBe("no-store");
+    expect(getMismatch.json).toEqual({
+      error: "当前登录账号已变化，请刷新页面后重试。",
+      code: SESSION_ACCOUNT_CHANGED_CODE,
+    });
+    expect(getMismatch.text).not.toContain(tenant);
+    expect(getMismatch.text).not.toContain(other);
+    expect(getMismatch.text).not.toContain(ownLive);
+
+    const postMismatch = await rawPairRequest(mine, "/pair/cancel-pending", {
+      contentType: "application/json",
+      headers: { [headerName]: other },
+      body: JSON.stringify({ confirmAll: true }),
+    });
+    expect(postMismatch.status).toBe(409);
+    expect(postMismatch.cacheControl).toBe("no-store");
+    expect(postMismatch.json).toEqual({
+      error: "当前登录账号已变化，请刷新页面后重试。",
+      code: SESSION_ACCOUNT_CHANGED_CODE,
+    });
+    expect(postMismatch.text).not.toContain(tenant);
+    expect(postMismatch.text).not.toContain(other);
+    expect(postMismatch.text).not.toContain(ownLive);
+  }
+
+  // Code is still waiting and untouched.
+  const still = await rawStatus(mine, "/pair/status", {
+    contentType: "application/json",
+    body: JSON.stringify({ code: ownLive }),
+  });
+  expect(still.json).toEqual({ state: "waiting" });
+
+  // Cleanup own code.
+  const cleaned = await rawPairRequest(mine, "/pair/cancel", {
+    contentType: "application/json",
+    body: JSON.stringify({ code: ownLive }),
+  });
+  expect(cleaned.status).toBe(204);
+});
+
+test("GET /pair/pending and POST /pair/cancel-pending isolate own live unused codes without leaking codes or harming devices/used/foreign rows", async () => {
+  await runAsTenant(tenant, async () => {
+    await database
+      .delete(devicePairCodes)
+      .where(eq(devicePairCodes.tenantId, tenant));
+  });
+  await runAsTenant(other, async () => {
+    await database
+      .delete(devicePairCodes)
+      .where(eq(devicePairCodes.tenantId, other));
+  });
+
+  // Two own live codes.
+  const first = (
+    await call<{ code: string; expiresAt: string }>(mine, "POST", "/pair")
+  ).body;
+  const second = (
+    await call<{ code: string; expiresAt: string }>(mine, "POST", "/pair")
+  ).body;
+  // One own used code + paired device.
+  const usedCode = (await call<{ code: string }>(mine, "POST", "/pair")).body
+    .code;
+  const deviceId = `${suite}-keep-device-pending`;
+  const redeemed = await call<{ token: string }>(runner, "POST", "/register", {
+    body: {
+      code: usedCode,
+      deviceId,
+      name: "Paired Machine",
+      keepsAccountsApart: true,
+    },
+  });
+  expect(redeemed.status).toBe(201);
+  // One other-tenant live code.
+  const foreignCode = (await call<{ code: string }>(theirs, "POST", "/pair"))
+    .body.code;
+  // One own expired code, one same-tenant different-minter live code, one unattributed live code.
+  const expiredCode = "EXPPEND2";
+  const otherMinterCode = "OTHMINT2";
+  const unattributedCode = "UNATTRB2";
+  await runAsTenant(tenant, async () => {
+    await database.insert(devicePairCodes).values([
+      {
+        code: expiredCode,
+        tenantId: tenant,
+        mintedByUserId: tenant,
+        expiresAt: new Date(Date.now() - 60_000),
+      },
+      {
+        code: otherMinterCode,
+        tenantId: tenant,
+        mintedByUserId: other,
+        expiresAt: new Date(Date.now() + 600_000),
+      },
+      {
+        code: unattributedCode,
+        tenantId: tenant,
+        mintedByUserId: null,
+        expiresAt: new Date(Date.now() + 600_000),
+      },
+    ]);
+  });
+
+  // Pending count sees ONLY first and second, never leaks code values.
+  const pendingRes = await rawPairRequest(mine, "/pair/pending", {
+    method: "GET",
+    headers: { [EXPECTED_USER_HEADER]: tenant },
+  });
+  expect(pendingRes.status).toBe(200);
+  expect(pendingRes.cacheControl).toBe("no-store");
+  const pendingBody = pendingRes.json as {
+    count: number;
+    latestExpiresAt: string | null;
+  };
+  expect(pendingBody.count).toBe(2);
+  expect(pendingBody.latestExpiresAt).toBe(
+    new Date(
+      Math.max(Date.parse(first.expiresAt), Date.parse(second.expiresAt)),
+    ).toISOString(),
+  );
+  for (const secret of [
+    first.code,
+    second.code,
+    usedCode,
+    foreignCode,
+    expiredCode,
+    otherMinterCode,
+    unattributedCode,
+    deviceId,
+  ]) {
+    expect(pendingRes.text).not.toContain(secret);
+  }
+
+  // Cancel all pending codes for mine.
+  const cancelRes = await rawPairRequest(mine, "/pair/cancel-pending", {
+    contentType: "application/json",
+    headers: { [EXPECTED_USER_HEADER]: tenant },
+    body: JSON.stringify({ confirmAll: true }),
+  });
+  expect(cancelRes.status).toBe(200);
+  expect(cancelRes.cacheControl).toBe("no-store");
+  expect(cancelRes.json).toEqual({ cancelled: 2 });
+  expect(cancelRes.text).not.toContain(first.code);
+  expect(cancelRes.text).not.toContain(second.code);
+
+  // Replay returns cancelled: 0.
+  const replay = await rawPairRequest(mine, "/pair/cancel-pending", {
+    contentType: "application/json",
+    body: JSON.stringify({ confirmAll: true }),
+  });
+  expect(replay.status).toBe(200);
+  expect(replay.cacheControl).toBe("no-store");
+  expect(replay.json).toEqual({ cancelled: 0 });
+
+  // Pending is now 0 / null.
+  const afterPending = await rawPairRequest(mine, "/pair/pending", {
+    method: "GET",
+  });
+  expect(afterPending.status).toBe(200);
+  expect(afterPending.json).toEqual({ count: 0, latestExpiresAt: null });
+
+  // Own live rows remain on disk with epoch expiry; used, expired, foreign, other-minter, unattributed stay intact.
+  const rows = await runAsTenant(tenant, () =>
+    database
+      .select()
+      .from(devicePairCodes)
+      .where(eq(devicePairCodes.tenantId, tenant)),
+  );
+  const byCode = new Map(rows.map((r) => [r.code, r]));
+  expect(byCode.get(first.code)?.expiresAt.getTime()).toBe(0);
+  expect(byCode.get(second.code)?.expiresAt.getTime()).toBe(0);
+  expect(byCode.get(usedCode)?.usedAt).not.toBeNull();
+  expect(byCode.get(usedCode)?.deviceId).toBe(deviceId);
+  expect(byCode.get(expiredCode)?.expiresAt.getTime()).toBeGreaterThan(0);
+  expect(byCode.get(otherMinterCode)?.expiresAt.getTime()).toBeGreaterThan(
+    Date.now(),
+  );
+  expect(byCode.get(unattributedCode)?.expiresAt.getTime()).toBeGreaterThan(
+    Date.now(),
+  );
+
+  // Foreign code is untouched.
+  const foreignStatus = await rawStatus(theirs, "/pair/status", {
+    contentType: "application/json",
+    body: JSON.stringify({ code: foreignCode }),
+  });
+  expect(foreignStatus.json).toEqual({ state: "waiting" });
+
+  // Paired device stays registered and its token remains valid.
+  expect(await store.deviceForToken(redeemed.body.token)).toEqual(
+    expect.objectContaining({ tenantId: tenant, deviceId }),
+  );
+});
+
+test("POST /pair/cancel-pending serializes cleanly against concurrent redeemPairCode", async () => {
+  await runAsTenant(tenant, async () => {
+    await database
+      .delete(devicePairCodes)
+      .where(eq(devicePairCodes.tenantId, tenant));
+  });
+  const { code } = (await call<{ code: string }>(mine, "POST", "/pair")).body;
+  const [cancelled, redeemed] = await Promise.all([
+    rawPairRequest(mine, "/pair/cancel-pending", {
+      contentType: "application/json",
+      body: JSON.stringify({ confirmAll: true }),
+    }),
+    store.redeemPairCode({
+      code,
+      deviceId: `${suite}-race-cancel-pending`,
+      name: "Race Machine",
+      platform: "linux",
+    }),
+  ]);
+  expect(cancelled.status).toBe(200);
+  const cancelledCount = (cancelled.json as { cancelled: number }).cancelled;
+  if (redeemed) {
+    expect(cancelledCount).toBe(0);
+    expect((await store.pairCodeStatus(tenant, tenant, code)).state).toBe(
+      "used",
+    );
+  } else {
+    expect(cancelledCount).toBe(1);
+    expect(await store.pairCodeStatus(tenant, tenant, code)).toEqual({
+      state: "unavailable",
+    });
+  }
 });
 
 afterAll(async () => {

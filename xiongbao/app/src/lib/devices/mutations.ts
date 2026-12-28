@@ -295,6 +295,187 @@ export async function cancelPairCode(
   }
 }
 
+export type PendingPairCodes = {
+  count: number;
+  latestExpiresAt: string | null;
+};
+
+/**
+ * Read the count and latest expiry of this account's own unused live pairing codes.
+ * Returns null only when an older server does not expose this endpoint (404/405/HTML fallback).
+ */
+export async function readPendingPairCodes(
+  signal?: AbortSignal,
+  session?: PairingSession,
+): Promise<PendingPairCodes | null> {
+  await verifyPairingSession(
+    session,
+    "暂时无法确认是否还有未使用的待配对码，请检查网络和登录状态。",
+  );
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const timer = setTimeout(abort, STATUS_TIMEOUT_MS);
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    if (signal?.aborted) abort();
+    const response = await client("/api/devices/pair/pending", {
+      headers: pairingHeaders(session),
+      method: "GET",
+      signal: controller.signal,
+      fallback: "暂时无法确认是否还有未使用的待配对码。",
+    });
+    assertSessionCurrent(session);
+    if (response.headers.get("content-type")?.includes("text/html")) {
+      return null;
+    }
+    const data = (await response.json().catch(() => null)) as {
+      count?: unknown;
+      latestExpiresAt?: unknown;
+    } | null;
+    assertSessionCurrent(session);
+    if (
+      !data ||
+      typeof data !== "object" ||
+      typeof data.count !== "number" ||
+      !Number.isInteger(data.count) ||
+      data.count < 0 ||
+      !(
+        data.latestExpiresAt === null ||
+        typeof data.latestExpiresAt === "string"
+      )
+    ) {
+      return null;
+    }
+    return {
+      count: data.count,
+      latestExpiresAt: data.count > 0 ? data.latestExpiresAt : null,
+    };
+  } catch (error) {
+    if (isSessionChangedError(error)) {
+      void checkSession();
+      throw error;
+    }
+    if (error instanceof RequestError) {
+      if (error.status === 404 || error.status === 405) return null;
+      if (error.status === 401) {
+        checkSessionIfRefused(error);
+        throw new RequestError(
+          "登录状态已失效或账号已变化，暂时无法确认是否还有未使用的待配对码。",
+          401,
+        );
+      }
+      throw new RequestError(
+        "暂时无法确认是否还有未使用的待配对码。",
+        error.status,
+      );
+    }
+    if (isTimeoutOrAbort(error, controller.signal)) {
+      throw new Error("确认待配对码超时，请检查网络后重试。");
+    }
+    throw new Error(
+      !navigator.onLine
+        ? "没有连上服务器，暂时无法确认是否还有未使用的待配对码。"
+        : "暂时无法确认是否还有未使用的待配对码。",
+    );
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
+/**
+ * Explicitly invalidate every unused live pairing code minted by this account in this tenant.
+ * Never retries automatically, never runs on another account's session, and never exposes codes.
+ */
+export async function cancelAllPendingPairCodes(
+  session?: PairingSession,
+): Promise<{ cancelled: number }> {
+  await verifyPairingSession(
+    session,
+    !navigator.onLine
+      ? "没有连上服务器，未确认是否已取消。原有待配对码在过期前可能仍然有效。请检查网络后手动重试。"
+      : "没能核对登录状态，原有待配对码在过期前可能仍然有效。请检查网络后手动重试。",
+  );
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CANCEL_TIMEOUT_MS);
+  try {
+    const response = await client("/api/devices/pair/cancel-pending", {
+      headers: pairingHeaders(session),
+      method: "POST",
+      body: { confirmAll: true },
+      signal: controller.signal,
+      fallback: "未能确认取消全部待配对码，原有配对码在过期前可能仍然有效。",
+    });
+    assertSessionCurrent(session);
+    if (response.headers.get("content-type")?.includes("text/html")) {
+      throw new Error(
+        "当前服务版本暂不支持取消全部待配对码，原有配对码在过期前可能仍然有效。",
+      );
+    }
+    const data = (await response.json().catch(() => null)) as {
+      cancelled?: unknown;
+    } | null;
+    assertSessionCurrent(session);
+    if (
+      !data ||
+      typeof data !== "object" ||
+      typeof data.cancelled !== "number" ||
+      !Number.isInteger(data.cancelled) ||
+      data.cancelled < 0
+    ) {
+      throw new Error(
+        "未能确认取消全部待配对码，原有配对码在过期前可能仍然有效。请稍后重新核对。",
+      );
+    }
+    return { cancelled: data.cancelled };
+  } catch (error) {
+    if (isSessionChangedError(error)) {
+      void checkSession();
+      throw error;
+    }
+    if (error instanceof RequestError) {
+      if (error.status === 401) {
+        checkSessionIfRefused(error);
+        throw new RequestError(
+          "登录状态已失效或账号已变化，未能确认是否已取消。原有待配对码在过期前可能仍然有效，请重新登录后再试。",
+          401,
+        );
+      }
+      if (error.status === 404 || error.status === 405) {
+        throw new RequestError(
+          "当前服务版本暂不支持取消全部待配对码，原有配对码在过期前可能仍然有效。",
+          error.status,
+        );
+      }
+      throw new RequestError(
+        error.message.includes("暂不支持")
+          ? error.message
+          : "未能确认取消全部待配对码，原有配对码在过期前可能仍然有效。请稍后手动重试。",
+        error.status,
+      );
+    }
+    if (isTimeoutOrAbort(error, controller.signal)) {
+      throw new Error(
+        "取消全部待配对码超时，原有配对码在过期前可能仍然有效。请检查网络后重新核对或手动重试。",
+      );
+    }
+    if (
+      error instanceof Error &&
+      (error.message.includes("暂不支持") ||
+        error.message.includes("未能确认取消全部待配对码"))
+    ) {
+      throw error;
+    }
+    throw new Error(
+      !navigator.onLine
+        ? "没有连上服务器，未确认是否已取消。原有待配对码在过期前可能仍然有效。请检查网络后手动重试。"
+        : "和服务器的连接断了，未能确认是否已取消。原有配对码在过期前可能仍然有效。请检查网络后重新核对或手动重试。",
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** 断网时浏览器自己的话是英文的（「Failed to fetch」），换成人看得懂的；服务器说的照原样。 */
 const reached = async (path: string, options: ClientOptions) => {
   // 发出去以前就没有网。发出去以后才断的，服务器也许已经照办，不能说「什么都没有改」。

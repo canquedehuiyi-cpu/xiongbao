@@ -185,6 +185,59 @@ export function createDeviceRoutes(
     },
   );
 
+  routes.get(
+    "/pair/pending",
+    noStore,
+    requireUser,
+    guardPairExpectedUser,
+    async (context) => {
+      const pending = await store.pendingPairCodes(
+        context.var.actor.id,
+        context.var.actor.id,
+      );
+      return context.json(
+        {
+          count: pending.count,
+          latestExpiresAt: pending.latestExpiresAt
+            ? pending.latestExpiresAt.toISOString()
+            : null,
+        },
+        200,
+      );
+    },
+  );
+
+  const parseConfirmCancelAllBody = async (context: {
+    req: { json: () => Promise<unknown> };
+  }): Promise<boolean> => {
+    const body: unknown = await context.req.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+    const record = body as Record<string, unknown>;
+    const keys = Object.keys(record);
+    return (
+      keys.length === 1 &&
+      keys[0] === "confirmAll" &&
+      record.confirmAll === true
+    );
+  };
+
+  routes.post(
+    "/pair/cancel-pending",
+    noStore,
+    requireUser,
+    guardPairExpectedUser,
+    async (context) => {
+      if (!(await parseConfirmCancelAllBody(context))) {
+        return context.json({ error: "请确认取消全部未使用的待配对码。" }, 400);
+      }
+      const result = await store.cancelPendingPairCodes(
+        context.var.actor.id,
+        context.var.actor.id,
+      );
+      return context.json({ cancelled: result.cancelled }, 200);
+    },
+  );
+
   /* What the person pressed on a card that asks for a computer, for their other windows (`sayOnCard`). */
   routes.post("/cards", requireUser, async (context) => {
     const said = await context.req.json().catch(() => null);

@@ -255,3 +255,83 @@ test("memoryDeviceStore enforces tenant, minter, null-minter, malformed-used, an
     expiring.expiresAt.getTime(),
   );
 });
+
+test("pendingPairCodes and cancelPendingPairCodes isolate own unused live codes and leave everything else intact", async () => {
+  const clock = { value: Date.UTC(2026, 11, 28, 14, 0, 0) };
+  const memory = memoryDeviceStore({ now: () => clock.value });
+  const tenantA = "tenant-a";
+  const tenantB = "tenant-b";
+
+  const first = await memory.store.mintPairCode(tenantA, tenantA);
+  clock.value += 1000;
+  const second = await memory.store.mintPairCode(tenantA, tenantA);
+  const used = await memory.store.mintPairCode(tenantA, tenantA);
+  await memory.store.redeemPairCode({
+    code: used.code,
+    deviceId: "dev-kept",
+    name: "Kept",
+    platform: null,
+  });
+  const foreign = await memory.store.mintPairCode(tenantB, tenantB);
+  memory.pairCodes.set("EXPPEND1", {
+    tenantId: tenantA,
+    mintedByUserId: tenantA,
+    expiresAt: new Date(clock.value - 1),
+    usedAt: null,
+    deviceId: null,
+  });
+  memory.pairCodes.set("OTHMINT1", {
+    tenantId: tenantA,
+    mintedByUserId: tenantB,
+    expiresAt: new Date(clock.value + 60_000),
+    usedAt: null,
+    deviceId: null,
+  });
+  memory.pairCodes.set("UNATTRB1", {
+    tenantId: tenantA,
+    mintedByUserId: null,
+    expiresAt: new Date(clock.value + 60_000),
+    usedAt: null,
+    deviceId: null,
+  });
+
+  expect(await memory.store.pendingPairCodes(tenantA, tenantA)).toEqual({
+    count: 2,
+    latestExpiresAt: second.expiresAt,
+  });
+  expect(await memory.store.cancelPendingPairCodes(tenantA, tenantA)).toEqual({
+    cancelled: 2,
+  });
+  expect(await memory.store.cancelPendingPairCodes(tenantA, tenantA)).toEqual({
+    cancelled: 0,
+  });
+  expect(await memory.store.pendingPairCodes(tenantA, tenantA)).toEqual({
+    count: 0,
+    latestExpiresAt: null,
+  });
+  expect(
+    await memory.store.pairCodeStatus(tenantA, tenantA, first.code),
+  ).toEqual({
+    state: "unavailable",
+  });
+  expect(
+    await memory.store.pairCodeStatus(tenantA, tenantA, second.code),
+  ).toEqual({
+    state: "unavailable",
+  });
+  expect(
+    await memory.store.pairCodeStatus(tenantA, tenantA, used.code),
+  ).toEqual({
+    state: "used",
+    deviceId: "dev-kept",
+  });
+  expect(
+    await memory.store.pairCodeStatus(tenantB, tenantB, foreign.code),
+  ).toEqual({ state: "waiting" });
+  expect(memory.pairCodes.get("OTHMINT1")?.expiresAt.getTime()).toBe(
+    clock.value + 60_000,
+  );
+  expect(memory.pairCodes.get("UNATTRB1")?.expiresAt.getTime()).toBe(
+    clock.value + 60_000,
+  );
+});

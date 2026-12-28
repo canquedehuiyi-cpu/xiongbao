@@ -12,19 +12,24 @@ import { Switch } from "@/components/ui/switch";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { onSessionEvent } from "@/lib/auth/session-watch";
 import { productName } from "@/lib/brand";
+import { RequestError } from "@/lib/client";
 import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import { deviceAbilities } from "@/lib/devices/abilities";
 import { deviceCalled, deviceFacts, noneChosen } from "@/lib/devices/facts";
 import {
+  cancelAllPendingPairCodes,
   cancelPairCode,
   chooseDeviceMutationOptions,
+  currentPairingSession,
   type IssuedPairing,
   isPairingSessionCurrent,
   isSessionChangedError,
   mayHaveIssuedPairCode,
   mintPairCodeMutationOptions,
+  type PairingSession,
   type PairStatus,
   readPairStatus,
+  readPendingPairCodes,
   reviewDeviceActionMutationOptions,
   setDeviceAppTrustMutationOptions,
 } from "@/lib/devices/mutations";
@@ -76,19 +81,59 @@ export function MyDevices() {
   const [pairingConflict, setPairingConflict] = useState<
     null | "no-code" | "possible-code"
   >(null);
+  const [pending, setPending] = useState<{
+    status: "idle" | "loading" | "unsupported" | "ready" | "error";
+    count: number;
+    latestExpiresAt: string | null;
+    error: string | null;
+    session: PairingSession | null;
+  }>({
+    status: "idle",
+    count: 0,
+    latestExpiresAt: null,
+    error: null,
+    session: null,
+  });
+  const [confirmingCancelAll, setConfirmingCancelAll] = useState(false);
+  const [cancellingPending, setCancellingPending] = useState(false);
+  const [pendingCancelError, setPendingCancelError] = useState<string | null>(
+    null,
+  );
+  const [pendingCancelNotice, setPendingCancelNotice] = useState<string | null>(
+    null,
+  );
   const codeMayExistRef = useRef(false);
   const mintInFlightRef = useRef(false);
+  const cancelPendingInFlightRef = useRef(false);
+  const pendingRequestIdRef = useRef(0);
+  const pendingAbortRef = useRef<AbortController | null>(null);
   const pairingRef = useRef<IssuedPairing | null>(null);
   pairingRef.current = pairing;
+  const resetPendingState = useCallback((keepError = false) => {
+    pendingAbortRef.current?.abort();
+    pendingRequestIdRef.current += 1;
+    setPending({
+      status: "idle",
+      count: 0,
+      latestExpiresAt: null,
+      error: null,
+      session: null,
+    });
+    setConfirmingCancelAll(false);
+    setPendingCancelNotice(null);
+    if (!keepError) setPendingCancelError(null);
+  }, []);
   const clearPairingSession = useCallback(() => {
     setPairing(null);
+    resetPendingState();
     mintResetRef.current();
-  }, []);
+  }, [resetPendingState]);
   const handleSessionEvent = useCallback(() => {
     setPairing(null);
+    resetPendingState(cancelPendingInFlightRef.current);
     // Keep an in-flight mint observer alive so its post-POST conflict handler can report whether a code may exist.
     if (!mintInFlightRef.current) mintResetRef.current();
-  }, []);
+  }, [resetPendingState]);
   // A 409 can reach us just as the follow-up session read loses the network.
   // Hide any credential immediately and explain accurately whether a code may already exist.
   const handlePairingConflict = useCallback(
@@ -104,6 +149,151 @@ export function MyDevices() {
     handlePairingConflict(true);
   }, [handlePairingConflict]);
   useEffect(() => onSessionEvent(handleSessionEvent), [handleSessionEvent]);
+  const refreshPending = useCallback(async () => {
+    pendingAbortRef.current?.abort();
+    const controller = new AbortController();
+    pendingAbortRef.current = controller;
+    const requestId = pendingRequestIdRef.current + 1;
+    pendingRequestIdRef.current = requestId;
+    const session = currentPairingSession();
+    setPending((previous) =>
+      previous.session && isPairingSessionCurrent(previous.session)
+        ? { ...previous, status: "loading", error: null }
+        : {
+            status: "loading",
+            count: 0,
+            latestExpiresAt: null,
+            error: null,
+            session,
+          },
+    );
+    try {
+      const result = await readPendingPairCodes(controller.signal, session);
+      if (
+        controller.signal.aborted ||
+        requestId !== pendingRequestIdRef.current
+      )
+        return { kind: "aborted" as const };
+      if (!isPairingSessionCurrent(session)) {
+        handlePairingConflict(false);
+        return { kind: "conflict" as const };
+      }
+      if (result === null) {
+        setConfirmingCancelAll(false);
+        setPending({
+          status: "unsupported",
+          count: 0,
+          latestExpiresAt: null,
+          error: null,
+          session,
+        });
+        return { kind: "unsupported" as const };
+      }
+      if (result.count === 0) setConfirmingCancelAll(false);
+      setPending({
+        status: "ready",
+        count: result.count,
+        latestExpiresAt: result.latestExpiresAt,
+        error: null,
+        session,
+      });
+      return { kind: "ready" as const, data: result };
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        requestId !== pendingRequestIdRef.current
+      )
+        return { kind: "aborted" as const };
+      if (isSessionChangedError(err) || !isPairingSessionCurrent(session)) {
+        handlePairingConflict(false);
+        return { kind: "conflict" as const };
+      }
+      const message =
+        err instanceof Error
+          ? err.message
+          : "暂时无法确认是否还有未使用的待配对码。";
+      setPending((previous) =>
+        previous.session &&
+        isPairingSessionCurrent(previous.session) &&
+        previous.count > 0
+          ? { ...previous, status: "error", error: message }
+          : {
+              status: "error",
+              count: 0,
+              latestExpiresAt: null,
+              error: message,
+              session,
+            },
+      );
+      return { kind: "error" as const, message };
+    }
+  }, [handlePairingConflict]);
+  useEffect(() => {
+    if (pairing || pairingConflict !== null) return;
+    void refreshPending();
+    return () => {
+      pendingAbortRef.current?.abort();
+    };
+  }, [pairing, pairingConflict, refreshPending]);
+  const confirmCancelPending = async () => {
+    if (cancelPendingInFlightRef.current || mintInFlightRef.current) return;
+    const session = pending.session ?? currentPairingSession();
+    if (!isPairingSessionCurrent(session)) {
+      handlePairingConflict(pending.count > 0);
+      return;
+    }
+    pendingAbortRef.current?.abort();
+    cancelPendingInFlightRef.current = true;
+    setCancellingPending(true);
+    setPendingCancelError(null);
+    setPendingCancelNotice(null);
+    try {
+      const { cancelled } = await cancelAllPendingPairCodes(session);
+      if (!isPairingSessionCurrent(session)) {
+        handlePairingConflict(true);
+        return;
+      }
+      const baseNotice =
+        cancelled > 0
+          ? `已取消 ${cancelled} 个未使用的待配对码。`
+          : "目前没有需要取消的未使用配对码（可能已过期、已使用或已在其他窗口取消）。";
+      setConfirmingCancelAll(false);
+      void queryClient.invalidateQueries({ queryKey: deviceKeys.list() });
+      const checked = await refreshPending();
+      if (checked.kind === "ready") {
+        if (checked.data.count === 0) {
+          codeMayExistRef.current = false;
+          setPendingCancelNotice(baseNotice);
+        } else {
+          setPendingCancelNotice(
+            `${baseNotice} 之后又有 ${checked.data.count} 个新的未使用配对码生成，如需取消请再次确认。`,
+          );
+        }
+      } else if (checked.kind === "error") {
+        setPendingCancelNotice(
+          `${baseNotice} 重新核对当前数量失败，请稍后手动点「重新核对」。`,
+        );
+      } else if (checked.kind !== "conflict") {
+        setPendingCancelNotice(baseNotice);
+      }
+    } catch (err) {
+      if (isSessionChangedError(err) || !isPairingSessionCurrent(session)) {
+        handlePairingConflict(true);
+        return;
+      }
+      if (err instanceof RequestError && err.status === 401) {
+        setConfirmingCancelAll(false);
+      }
+      setPendingCancelError(
+        err instanceof Error
+          ? err.message
+          : "未能确认取消全部待配对码，原有配对码在过期前可能仍然有效。请检查网络后手动重试。",
+      );
+    } finally {
+      cancelPendingInFlightRef.current = false;
+      setCancellingPending(false);
+    }
+  };
   /** 这个页面开在设备端里时，眼前这台电脑；普通浏览器里没有。 */
   const here = useThisComputer();
   const [asked, setAsked] = useState(false);
@@ -127,9 +317,13 @@ export function MyDevices() {
       !devicesReady ||
       devices.isError ||
       seats.state !== "open" ||
-      mint.isPending
+      mint.isPending ||
+      cancelPendingInFlightRef.current
     )
       return;
+    setConfirmingCancelAll(false);
+    setPendingCancelError(null);
+    setPendingCancelNotice(null);
     mintInFlightRef.current = true;
     mint.mutate(undefined, {
       onSuccess: (minted) => {
@@ -146,7 +340,11 @@ export function MyDevices() {
         mintInFlightRef.current = false;
         const possibleCode = mayHaveIssuedPairCode(err);
         if (possibleCode) codeMayExistRef.current = true;
-        if (isSessionChangedError(err)) handlePairingConflict(possibleCode);
+        if (isSessionChangedError(err)) {
+          handlePairingConflict(possibleCode);
+          return;
+        }
+        if (possibleCode) void refreshPending();
       },
     });
   };
@@ -157,6 +355,26 @@ export function MyDevices() {
     devices.error ??
     (mint.error && !isSessionChangedError(mint.error) ? mint.error : null);
   const none = devicesReady && list.length === 0;
+  const pendingExpiryLabel = useMemo(() => {
+    if (!pending.latestExpiresAt) return null;
+    const ms = Date.parse(pending.latestExpiresAt);
+    if (!Number.isFinite(ms)) return null;
+    return new Date(ms).toLocaleTimeString("zh-CN", {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }, [pending.latestExpiresAt]);
+  const showPendingCard =
+    !pairing &&
+    pending.session !== null &&
+    isPairingSessionCurrent(pending.session) &&
+    pending.count > 0;
+  const showPendingReadError =
+    !pairing &&
+    !showPendingCard &&
+    !devices.isError &&
+    pending.status === "error" &&
+    pending.error !== null;
 
   if (pairingConflict !== null) {
     return (
@@ -245,6 +463,114 @@ export function MyDevices() {
           </p>
         ) : null}
 
+        {showPendingCard ? (
+          <div className="grid gap-3 rounded-lg border border-border bg-card p-4 text-sm">
+            <div className="space-y-1">
+              <p className="font-medium">
+                你有 {pending.count} 个仍有效的未使用配对码
+                {pendingExpiryLabel
+                  ? `（最晚 ${pendingExpiryLabel} 过期）`
+                  : ""}
+              </p>
+              <p className="text-muted-foreground">
+                出于安全考虑，刷新页面后不再显示原配对码。如果你不再需要，可以主动取消当前账号下所有未使用的配对码。
+              </p>
+            </div>
+            {confirmingCancelAll ? (
+              <div className="grid gap-2 rounded-md border border-border/80 bg-muted/40 p-3">
+                <p>
+                  将取消当前账号下所有未使用的待配对码（包括其他窗口刚生成的），使其立即失效。已绑定的电脑和已使用过的配对码不受影响。
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    disabled={cancellingPending}
+                    onClick={() => void confirmCancelPending()}
+                    size="sm"
+                    variant="destructive"
+                  >
+                    {cancellingPending ? "正在取消…" : "确认取消全部待配对码"}
+                  </Button>
+                  <Button
+                    disabled={cancellingPending}
+                    onClick={() => {
+                      setConfirmingCancelAll(false);
+                      setPendingCancelError(null);
+                    }}
+                    size="sm"
+                    variant="outline"
+                  >
+                    暂不取消
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  disabled={cancellingPending || mint.isPending}
+                  onClick={() => {
+                    setPendingCancelError(null);
+                    setPendingCancelNotice(null);
+                    setConfirmingCancelAll(true);
+                  }}
+                  size="sm"
+                  variant="outline"
+                >
+                  取消全部待配对码
+                </Button>
+                <Button
+                  disabled={pending.status === "loading" || cancellingPending}
+                  onClick={() => {
+                    setPendingCancelError(null);
+                    void refreshPending();
+                  }}
+                  size="sm"
+                  variant="ghost"
+                >
+                  {pending.status === "loading" ? "正在核对…" : "重新核对"}
+                </Button>
+              </div>
+            )}
+            {pending.status === "error" && pending.error ? (
+              <p className="text-muted-foreground text-xs" role="status">
+                {pending.error}
+              </p>
+            ) : null}
+            {pendingCancelError ? (
+              <p className="text-destructive" role="alert">
+                {pendingCancelError}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
+        {pendingCancelNotice && !pairing ? (
+          <p className="text-muted-foreground text-sm" role="status">
+            {pendingCancelNotice}
+          </p>
+        ) : null}
+
+        {showPendingReadError ? (
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <p className="text-muted-foreground" role="status">
+              {pending.error}
+            </p>
+            <Button
+              disabled={cancellingPending}
+              onClick={() => void refreshPending()}
+              size="sm"
+              variant="outline"
+            >
+              重新核对
+            </Button>
+          </div>
+        ) : null}
+
+        {!showPendingCard && pendingCancelError && !pairing ? (
+          <p className="text-destructive text-sm" role="alert">
+            {pendingCancelError}
+          </p>
+        ) : null}
+
         {pairing ? (
           <PairingCard
             list={list}
@@ -296,7 +622,7 @@ export function MyDevices() {
         ) : (
           <div className="flex flex-wrap items-center gap-3">
             <Button
-              disabled={mint.isPending}
+              disabled={mint.isPending || cancellingPending}
               onClick={startPairing}
               size="sm"
               variant={none && !connectHere && !pairing ? "default" : "outline"}
@@ -319,7 +645,10 @@ export function MyDevices() {
           <Button
             className="self-start"
             disabled={devices.isFetching}
-            onClick={() => void devices.refetch()}
+            onClick={() => {
+              void devices.refetch();
+              void refreshPending();
+            }}
             size="sm"
             variant="outline"
           >
