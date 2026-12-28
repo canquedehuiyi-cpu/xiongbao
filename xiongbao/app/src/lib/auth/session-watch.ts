@@ -13,6 +13,9 @@ import { safeReturnPath } from "./return-to";
 
 /** 没有别的动静时，看得见的页面隔这么久问一次。引导页这类没有实时连接的，只靠它知道登录没了。 */
 const CHECK_EVERY_MS = 20_000;
+const SESSION_CHANNEL_NAME = "xiongbao:session";
+const SESSION_STORAGE_SIGNAL = "xiongbao:session-check";
+const SESSION_CHECK_MESSAGE = "check";
 
 /** 离开用整页加载，不用站内跳转：内存里上一个人的内容、连接和没答完的对话一起丢掉。 */
 type Leave = (path: string) => void;
@@ -24,6 +27,10 @@ const loadPage: Leave = (path) => window.location.replace(path);
  */
 let pageUserId: string | undefined;
 let sessionLeft = false;
+let checkSeq = 0;
+let recheckQueued = false;
+let signalTick = 0;
+let activeChannel: BroadcastChannel | null = null;
 export type SessionCheckOutcome = "same" | "left" | "unknown";
 let checking: Promise<SessionCheckOutcome> | undefined;
 export type SessionEvent = "lost" | "switched";
@@ -45,14 +52,100 @@ export function onSessionEvent(
   };
 }
 
+/**
+ * Notify other same-origin tabs after a successful sign-in or sign-out so they re-verify `/api/me`
+ * promptly. Carries no credentials, identity, or user data, and never triggers sign-out or deletion
+ * by itself.
+ */
+export function notifySessionChanged(): void {
+  if (typeof window === "undefined") return;
+  if (typeof BroadcastChannel === "function") {
+    try {
+      if (activeChannel) {
+        activeChannel.postMessage(SESSION_CHECK_MESSAGE);
+        return;
+      }
+      const channel = new BroadcastChannel(SESSION_CHANNEL_NAME);
+      try {
+        channel.postMessage(SESSION_CHECK_MESSAGE);
+      } finally {
+        channel.close();
+      }
+      return;
+    } catch {
+      // Restricted context or unsupported BroadcastChannel: fall back to storage event.
+    }
+  }
+  try {
+    signalTick += 1;
+    window.localStorage.setItem(
+      SESSION_STORAGE_SIGNAL,
+      `${Date.now()}:${signalTick}`,
+    );
+  } catch {
+    // Storage disabled/full: other tabs still fall back to focus, visibilitychange, and polling.
+  }
+}
+
+function requestSessionRecheck(): void {
+  if (sessionLeft || !pageUserId) return;
+  if (checking) {
+    recheckQueued = true;
+    return;
+  }
+  void checkSession();
+}
+
+function listenForSessionNudge(onNudge: () => void): () => void {
+  if (typeof BroadcastChannel === "function") {
+    try {
+      const channel = new BroadcastChannel(SESSION_CHANNEL_NAME);
+      activeChannel = channel;
+      const onMessage = (event: MessageEvent) => {
+        if (event.data === SESSION_CHECK_MESSAGE) onNudge();
+      };
+      channel.addEventListener("message", onMessage);
+      return () => {
+        channel.removeEventListener("message", onMessage);
+        channel.close();
+        if (activeChannel === channel) activeChannel = null;
+      };
+    } catch {
+      // Fall back to storage event below.
+    }
+  }
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== SESSION_STORAGE_SIGNAL || event.newValue === null) return;
+    if (event.storageArea && event.storageArea !== window.localStorage) return;
+    onNudge();
+  };
+  window.addEventListener("storage", onStorage);
+  return () => {
+    window.removeEventListener("storage", onStorage);
+  };
+}
+
 /** 问一次现在是谁。同时来的几次合成一次；问不到（断网、服务器在重启）就当没问过，页面不动。 */
 export function checkSession(
   leave: Leave = loadPage,
 ): Promise<SessionCheckOutcome> {
-  checking ??= compare(leave).finally(() => {
+  checking ??= runChecks(leave).finally(() => {
     checking = undefined;
   });
   return checking;
+}
+
+async function runChecks(leave: Leave): Promise<SessionCheckOutcome> {
+  while (true) {
+    const seq = ++checkSeq;
+    recheckQueued = false;
+    const outcome = await compare(leave, seq);
+    if (outcome === "left" || sessionLeft) {
+      recheckQueued = false;
+      return "left";
+    }
+    if (!recheckQueued || !pageUserId) return outcome;
+  }
 }
 
 /**
@@ -79,7 +172,10 @@ export async function ensurePageSession(
   throw new RequestError("没能确认当前登录账号，请稍后再试。", 503);
 }
 
-async function compare(leave: Leave): Promise<SessionCheckOutcome> {
+async function compare(
+  leave: Leave,
+  seq: number,
+): Promise<SessionCheckOutcome> {
   if (sessionLeft) return "left";
   const opened = pageUserId;
   if (!opened) return "same";
@@ -89,8 +185,9 @@ async function compare(leave: Leave): Promise<SessionCheckOutcome> {
   } catch {
     return "unknown";
   }
-  // 问的时候这一页已经自己退出或换人了，就不用管。
-  if (pageUserId !== opened) return sessionLeft ? "left" : "unknown";
+  // 问的时候这一页已经自己退出、换人或发起了更新的核验，旧结果不得覆盖。
+  if (seq !== checkSeq || pageUserId !== opened)
+    return sessionLeft ? "left" : "unknown";
   if (now?.id === opened) return "same";
   sessionLeft = true;
   const kind: SessionEvent = now ? "switched" : "lost";
@@ -114,11 +211,12 @@ export function checkSessionIfRefused(error: unknown): void {
     void checkSession();
 }
 
-/** 登录后的每一页都挂着：回到这一页时问一次，看得见的时候隔一会儿问一次。 */
+/** 登录后的每一页都挂着：收到同源换号提示、回到这一页时问一次，看得见的时候隔一会儿问一次。 */
 export function SessionWatch() {
   const queryClient = useQueryClient();
   useEffect(() => {
     sessionLeft = false;
+    recheckQueued = false;
     pageUserId = queryClient.getQueryData<AuthenticatedUser | null>(
       authKeys.currentUser(),
     )?.id;
@@ -126,12 +224,16 @@ export function SessionWatch() {
       if (document.visibilityState === "visible") void checkSession();
     };
     const timer = window.setInterval(check, CHECK_EVERY_MS);
+    const stopNudge = listenForSessionNudge(requestSessionRecheck);
     window.addEventListener("focus", check);
     document.addEventListener("visibilitychange", check);
     return () => {
+      checkSeq += 1;
       pageUserId = undefined;
       sessionLeft = false;
+      recheckQueued = false;
       window.clearInterval(timer);
+      stopNudge();
       window.removeEventListener("focus", check);
       document.removeEventListener("visibilitychange", check);
     };
