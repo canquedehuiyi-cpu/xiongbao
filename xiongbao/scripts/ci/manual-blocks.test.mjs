@@ -512,3 +512,31 @@ test("deployment manual documents cross-cluster credential recovery, 0014-0021 r
     expect(manual).toContain(phrase);
   }
 });
+
+test("deployment manual guards restore transaction ordering, device/code verification, and full-artifact cutover", () => {
+  const restore = manual.slice(
+    manual.indexOf("<!-- restore:start -->"),
+    manual.indexOf("<!-- restore:end -->"),
+  );
+  const rowSecurityPos = restore.indexOf("SET LOCAL row_security = off;");
+  const tempTablePos = restore.indexOf("CREATE TEMP TABLE kept");
+  const deleteSessionsPos = restore.indexOf("DELETE FROM sessions;");
+  const expireCodesPos = restore.indexOf("UPDATE device_pair_codes");
+  expect(rowSecurityPos).toBeGreaterThan(0);
+  expect(tempTablePos).toBeGreaterThan(rowSecurityPos);
+  expect(deleteSessionsPos).toBeGreaterThan(tempTablePos);
+  expect(expireCodesPos).toBeGreaterThan(deleteSessionsPos);
+
+  const verifyBlock = manual.slice(
+    manual.indexOf("<!-- restore-verify-devices:start -->"),
+    manual.indexOf("<!-- restore-verify-devices:end -->"),
+  );
+  expect(verifyBlock).toContain("SET LOCAL row_security = off;");
+  expect(verifyBlock).toContain("live_unused_pair_codes");
+  expect(verifyBlock).toContain("restored_devices");
+  expect(verifyBlock).toContain("ROLLBACK;");
+
+  expect(manual).toContain("严禁只往旧镜像里覆盖 `server/dist` 和 `app/dist`");
+  expect(manual).toContain("@xiongbao/shared/voided-work");
+  expect(manual).toContain("server/Dockerfile");
+});

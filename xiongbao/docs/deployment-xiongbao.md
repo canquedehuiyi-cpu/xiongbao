@@ -575,7 +575,7 @@ SQL
    并删掉 `backup/revoked.tsv`（如果有）；恢复以后在「成员」页照着记得的重新停用。
 3. 执行下面这一段：停下新容器，删掉空库、建一个同名的库、装回备份，补上停用名单，放回文件。它会**删掉 `c=` 那个容器的整个数据库**，
    只能对第 1 步新起的容器执行；Compose 的 `c=` 写成 `"$r-app-1"`。最后一行写着「已恢复，还没有启动」，才算恢复完。
-   恢复后，所有人都要重新登录，未用的邀请和电脑配对码也要重新申请。否则，备份后已撤销或使用过的码可能再次生效。备份里的已登记设备和历史配对记录会保留。外接库需用能处理全部租户的恢复账号执行整个事务，若有行级策略限制，应停下核对账号。
+   恢复后，所有人都要重新登录，未用的邀请和电脑配对码也要重新申请。否则，备份后已撤销或使用过的码可能再次生效。备份里的已登记设备和历史配对记录会保留，但备份后已移除的设备会在恢复后重新出现，必须人工核对并重新移除。外接库需用拥有 `BYPASSRLS` 或超级用户权限的恢复账号执行整个事务；若有行级策略限制，事务会在开头及 `FORCE ROW LEVEL SECURITY` 表（如 `device_pair_codes`）处报错并整体回滚，此时应停下核对账号。
    外接库也要做这几件：停掉服务以后导出 `revoked_access`（整行，包括目录编号 `directory_id`；没有这一列的版本不用管）和每个邮箱现在是哪个账号（`users.id`），
    装回备份以后、启动服务以前补回去，这些账号在备份里用的邮箱也写进去，再清空 `sessions`、撤回没用过的邀请，并按下方 SQL 让 `device_pair_codes` 中仍可使用的配对码失效。
 
@@ -604,6 +604,8 @@ c="$r"
     $bin/createdb --maintenance-db=postgres xiongbao
     $bin/pg_restore --exit-on-error --single-transaction -d xiongbao /tmp/database.dump
     $bin/psql -d xiongbao -X -q -v ON_ERROR_STOP=1 --single-transaction <<"SQL"
+-- Abort at the start of the transaction if tenant policies would hide any rows from recovery.
+SET LOCAL row_security = off;
 CREATE TEMP TABLE kept (email text, revoked_at timestamptz, revoked_by text, directory_id text, account_id text);
 \copy kept from /tmp/revoked.tsv
 INSERT INTO kept (email, revoked_at, revoked_by, directory_id)
@@ -615,8 +617,6 @@ INSERT INTO revoked_access (email, revoked_at, revoked_by) SELECT email, revoked
 DO $$ BEGIN
   UPDATE revoked_access r SET directory_id = k.directory_id FROM kept k WHERE k.email = r.email;
 EXCEPTION WHEN undefined_column THEN NULL; END $$;
--- Abort if tenant policies would hide any rows from this recovery transaction.
-SET LOCAL row_security = off;
 DELETE FROM sessions;
 -- A code valid at backup time may have been cancelled or spent afterwards.
 -- Invalidate unused live codes before the restored service accepts any requests.
@@ -676,6 +676,26 @@ docker start "$r"
 恢复以后到「设置 › 团队管理 › 成员」核对一遍。
 备份以后才同意协议的人，要再同意一次。
 
+**设备和配对码恢复核对。** 备份时已登记的设备与已消费配对记录会保留，但备份后被移除的设备会在恢复后重新出现（若该设备端仍持旧令牌且未被重新移除，仍可能连上）；备份后才新配对的设备则会失效、需要重新配对。恢复后启动前（或刚恢复后）用拥有 `BYPASSRLS` 或超级用户权限的恢复账号执行以下只读核对，并到「设置 › 我的设备」逐台核对、重新移除备份后已撤销的设备：
+
+<!-- restore-verify-devices:start -->
+```sql
+BEGIN;
+SET LOCAL row_security = off;
+SELECT
+  (SELECT count(*) FROM sessions) AS live_sessions,
+  (SELECT count(*) FROM device_pair_codes WHERE used_at IS NULL AND expires_at > now()) AS live_unused_pair_codes,
+  (SELECT count(*) FROM device_pair_codes WHERE used_at IS NOT NULL) AS spent_pair_codes,
+  (SELECT count(*) FROM registered_devices) AS restored_devices;
+SELECT id, tenant_id, device_id, name, paired_by_user_id, last_seen_at
+  FROM registered_devices
+  ORDER BY tenant_id, last_seen_at DESC NULLS LAST;
+ROLLBACK;
+```
+<!-- restore-verify-devices:end -->
+
+核对标准：`live_sessions` 为 `0`、`live_unused_pair_codes` 为 `0`；`spent_pair_codes` 与 `restored_devices` 和备份时点一致，且不存在备份后已撤销的设备。若旧备份尚无 `device_pair_codes` 表，跳过对应统计即可。
+
 接了熊宝账号的部署，备份比某个老用户绑定熊宝账号更早的，恢复以后他要重新绑。第 1 步起容器之前，先在 `.env.delivery` 里去掉 `PHONE_MCP_KEY`、
 把 `XIONGBAO_ACCOUNT_ONLY` 设成 `false`，等这些人用邮箱登录重新绑好，再把 `PHONE_MCP_KEY` 加回去重启。
 不先关手机入口的话，开放注册（`SIGNUP_MODE=open`）的部署上，他在手机上一派任务，服务端就会给这个熊宝账号另建一个新工作区，之后就绑不回原来的了。
@@ -692,6 +712,10 @@ docker start "$r"
 换成新版本的镜像启动同一个恢复出来的卷，会照常补上缺的迁移。以上备份、恢复和「升级后直接换回上一个版本」，
 每次改动迁移或镜像启动脚本时都由 `scripts/ci/release-rollback-rehearsal.sh` 用上一个发布版的真实镜像演练，
 命令就取自这一节。
+
+**全量制品切换要求。** 升级、回退与恢复**必须按 digest 切换从同一提交完整构建的镜像**，**严禁只往旧镜像里覆盖 `server/dist` 和 `app/dist`**。
+主发布镜像（仓库根目录 `Dockerfile`，由 `release.yml` 构建推送至 GHCR）用 `bun build --packages=external` 打包后端，至少 `@xiongbao/shared/*`（例如 `@xiongbao/shared/voided-work`）与 `@xiongbao/toolkit/*` 均保留为外部模块，运行时经 `node_modules/@xiongbao/*` 解析；同时版本间会同步变动 `shared/`、`toolkit/`、`server/drizzle/`、`agent-computer/src/`、启动 shims 与依赖锁。只覆盖前后端 `dist` 会在启动时直接因缺模块（如 `Cannot find module '@xiongbao/shared/voided-work'`）或迁移/源码错配而失败。
+（另注：Compose 与 Helm 外接库场景使用的是 `server/Dockerfile`，直接运行 TypeScript 源码、不含 Chromium、s6 和内嵌 PostgreSQL，同样必须按完整镜像切换，不得只替换部分目录。）
 
 升级先备份，按第 7 节取得新版本的 digest 并校验来源，在隔离环境验证迁移；
 单容器重建时使用原命名卷和原 env-file，并带上 `--restart unless-stopped`（服务端出错退出时整个容器会停下，没有它就要等人来启动），镜像写成 `ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<新 digest>`。
