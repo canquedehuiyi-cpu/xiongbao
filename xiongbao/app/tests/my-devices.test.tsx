@@ -1563,7 +1563,13 @@ test("a conflicting account followed by an unreachable session hides the code an
     await waitFor(() => expect(probes).toBeGreaterThan(0));
     const alert = await view.findByRole("alert");
     expect(alert.textContent).toContain("账号");
-    expect(alert.textContent).toContain("过期");
+    if (operation === "") {
+      expect(alert.textContent).toContain("未生成配对码");
+      expect(alert.textContent).not.toContain("之前生成");
+    } else {
+      expect(alert.textContent).toContain("过期");
+      expect(alert.textContent).toContain("之前生成");
+    }
     expect(alert.textContent).not.toContain("K7M2QP4R");
     expect(view.queryByText("K7M2QP4R")).toBeNull();
     expect(view.getByRole("button", { name: "刷新页面" })).toBeTruthy();
@@ -1639,4 +1645,297 @@ test("device read failure gives one safe retry without minting a code", async ()
   expect(view.queryByRole("button", { name: "重新读取设备" })).toBeNull();
   expect(reads).toBe(2);
   expect(writes).toEqual([]);
+});
+
+test("cached device refresh failure hides pairing button while keeping cached devices and retrying cleanly", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  client.setQueryData(deploymentKeys.capabilities(), {
+    employeesRunOn: "device",
+  });
+  const writes: string[] = [];
+  let failReads = false;
+  let reads = 0;
+  globalThis.fetch = (async (path, init) => {
+    if ((init?.method ?? "GET") !== "GET") writes.push(String(path));
+    if (String(path) === "/api/devices") {
+      reads++;
+      if (failReads) return new Response(null, { status: 503 });
+      return Response.json({ devices: [studio] });
+    }
+    return Response.json({});
+  }) as typeof fetch;
+  const view = render(
+    <QueryClientProvider client={client}>
+      <MyDevices />
+    </QueryClientProvider>,
+  );
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  await view.findByRole("button", { name: "配对另一台电脑" });
+  expect(view.getByText("Studio desktop")).toBeTruthy();
+
+  failReads = true;
+  await act(async () => {
+    await client.refetchQueries({ queryKey: deviceKeys.list() });
+  });
+  expect(view.getByText("Studio desktop")).toBeTruthy();
+  const retry = await view.findByRole("button", { name: "重新读取设备" });
+  expect(view.queryByRole("button", { name: "配对另一台电脑" })).toBeNull();
+  expect(view.queryByRole("alert")).toBeTruthy();
+
+  failReads = false;
+  await user.click(retry);
+  expect(
+    await view.findByRole("button", { name: "配对另一台电脑" }),
+  ).toBeTruthy();
+  expect(view.queryByRole("button", { name: "重新读取设备" })).toBeNull();
+  expect(view.queryByRole("alert")).toBeNull();
+  expect(reads).toBe(3);
+  expect(writes).toEqual([]);
+});
+
+test("expired pairing code stops automatic polling on persistent unknown status and allows manual re-check", async () => {
+  const { SessionWatch } = await import("@/lib/auth/session-watch");
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  client.setQueryData(authKeys.currentUser(), { id: "local-user" });
+  client.setQueryData(deviceKeys.list(), []);
+  client.setQueryData(deploymentKeys.capabilities(), {
+    employeesRunOn: "device",
+  });
+  let statusCalls = 0;
+  let statusMode: "503" | "unavailable" = "503";
+  let cancelMode: "503" | "204" = "503";
+  const origSetTimeout = globalThis.setTimeout;
+  const longDelays: number[] = [];
+  globalThis.setTimeout = ((
+    fn: TimerHandler,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    if (typeof ms === "number" && ms >= 9000) longDelays.push(ms);
+    return origSetTimeout(fn, ms, ...(args as []));
+  }) as typeof setTimeout;
+  globalThis.fetch = (async (path) => {
+    const url = String(path);
+    if (url === "/api/me") return Response.json({ user: { id: "local-user" } });
+    if (url === "/api/devices/pair") {
+      return Response.json(
+        {
+          code: "EXP12345",
+          expiresAt: new Date(Date.now() - 5_000).toISOString(),
+        },
+        { status: 201 },
+      );
+    }
+    if (url === "/api/devices/pair/status") {
+      statusCalls++;
+      if (statusCalls === 1) longDelays.length = 0;
+      if (statusMode === "503") return new Response(null, { status: 503 });
+      return Response.json({ state: "unavailable" });
+    }
+    if (url === "/api/devices/pair/cancel") {
+      longDelays.length = 0;
+      if (cancelMode === "503") return new Response(null, { status: 503 });
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ devices: [] });
+  }) as typeof fetch;
+  try {
+    const view = render(
+      <QueryClientProvider client={client}>
+        <SessionWatch />
+        <MyDevices />
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+    await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+    await waitFor(() => expect(statusCalls).toBe(1));
+    await view.findByText(/自动检查已停止/);
+    expect(longDelays).toEqual([]);
+    expect(
+      view.getByRole("button", { name: "关闭（未确认结果）" }),
+    ).toBeTruthy();
+
+    // Failed cancel on an expired code must not restart automatic polling.
+    await user.click(view.getByRole("button", { name: "取消配对" }));
+    await view.findByRole("button", { name: "重试取消" });
+    expect(longDelays.filter((ms) => ms === 15_000)).toEqual([]);
+    expect(statusCalls).toBe(1);
+
+    // Manual re-check triggers exactly one status read and closes cleanly once unavailable.
+    statusMode = "unavailable";
+    cancelMode = "204";
+    await user.click(view.getByRole("button", { name: "重新核对" }));
+    await view.findByText("这个配对码已失效。如需连接，请重新生成。");
+    expect(statusCalls).toBe(2);
+    expect(longDelays.filter((ms) => ms === 15_000)).toEqual([]);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
+});
+
+test("post-mint account switch and prior uncancelled code keep the existing-code warning; cancelled code does not", async () => {
+  const { SessionWatch } = await import("@/lib/auth/session-watch");
+
+  // Case 1: POST /pair returned 201, then follow-up /api/me shows a different account.
+  {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    client.setQueryData(authKeys.currentUser(), { id: "user-a" });
+    client.setQueryData(deviceKeys.list(), []);
+    client.setQueryData(deploymentKeys.capabilities(), {
+      employeesRunOn: "device",
+    });
+    let minted = false;
+    globalThis.fetch = (async (path) => {
+      const url = String(path);
+      if (url === "/api/me") {
+        return Response.json({
+          user: { id: minted ? "user-b" : "user-a" },
+        });
+      }
+      if (url === "/api/devices/pair") {
+        minted = true;
+        return Response.json(
+          {
+            code: "MINT201X",
+            expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      return Response.json({ devices: [] });
+    }) as typeof fetch;
+    const view = render(
+      <QueryClientProvider client={client}>
+        <SessionWatch />
+        <MyDevices />
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+    await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+    const alert = await view.findByRole("alert");
+    expect(alert.textContent).toContain("之前生成");
+    expect(alert.textContent).toContain("过期");
+    expect(alert.textContent).not.toContain("MINT201X");
+    cleanup();
+  }
+
+  // Case 2: prior code cancelled cleanly, then second mint hits 409 -> no existing-code warning.
+  {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    client.setQueryData(authKeys.currentUser(), { id: "user-a" });
+    client.setQueryData(deviceKeys.list(), []);
+    client.setQueryData(deploymentKeys.capabilities(), {
+      employeesRunOn: "device",
+    });
+    let pairCount = 0;
+    let cancelled = false;
+    globalThis.fetch = (async (path) => {
+      const url = String(path);
+      if (url === "/api/me") return Response.json({ user: { id: "user-a" } });
+      if (url === "/api/devices/pair") {
+        pairCount++;
+        if (pairCount === 1) {
+          return Response.json(
+            {
+              code: "FIRST234",
+              expiresAt: new Date(Date.now() + 600_000).toISOString(),
+            },
+            { status: 201 },
+          );
+        }
+        return Response.json(
+          { code: "session_account_changed", error: "changed" },
+          { status: 409 },
+        );
+      }
+      if (url === "/api/devices/pair/cancel") {
+        cancelled = true;
+        return new Response(null, { status: 204 });
+      }
+      if (url === "/api/devices/pair/status") {
+        return Response.json({ state: cancelled ? "unavailable" : "waiting" });
+      }
+      return Response.json({ devices: [] });
+    }) as typeof fetch;
+    const view = render(
+      <QueryClientProvider client={client}>
+        <SessionWatch />
+        <MyDevices />
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+    await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+    await user.click(await view.findByRole("button", { name: "取消配对" }));
+    await view.findByRole("button", { name: "配对一台电脑" });
+    await user.click(view.getByRole("button", { name: "配对一台电脑" }));
+    const alert = await view.findByRole("alert");
+    expect(alert.textContent).toContain("未生成配对码");
+    expect(alert.textContent).not.toContain("之前生成");
+    cleanup();
+  }
+
+  // Case 3: prior code cancel failed and closed unconfirmed, then second mint hits 409 -> warn existing code.
+  {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    client.setQueryData(authKeys.currentUser(), { id: "user-a" });
+    client.setQueryData(deviceKeys.list(), []);
+    client.setQueryData(deploymentKeys.capabilities(), {
+      employeesRunOn: "device",
+    });
+    let pairCount = 0;
+    globalThis.fetch = (async (path) => {
+      const url = String(path);
+      if (url === "/api/me") return Response.json({ user: { id: "user-a" } });
+      if (url === "/api/devices/pair") {
+        pairCount++;
+        if (pairCount === 1) {
+          return Response.json(
+            {
+              code: "STILL234",
+              expiresAt: new Date(Date.now() + 600_000).toISOString(),
+            },
+            { status: 201 },
+          );
+        }
+        return Response.json(
+          { code: "session_account_changed", error: "changed" },
+          { status: 409 },
+        );
+      }
+      if (url === "/api/devices/pair/cancel") {
+        return new Response(null, { status: 503 });
+      }
+      if (url === "/api/devices/pair/status") {
+        return Response.json({ state: "waiting" });
+      }
+      return Response.json({ devices: [] });
+    }) as typeof fetch;
+    const view = render(
+      <QueryClientProvider client={client}>
+        <SessionWatch />
+        <MyDevices />
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+    await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+    await user.click(await view.findByRole("button", { name: "取消配对" }));
+    await user.click(
+      await view.findByRole("button", { name: "关闭（码可能仍有效）" }),
+    );
+    await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+    const alert = await view.findByRole("alert");
+    expect(alert.textContent).toContain("之前生成");
+    expect(alert.textContent).toContain("过期");
+    cleanup();
+  }
 });

@@ -186,6 +186,7 @@ tests/channel-avatar-portrait.test.tsx
 tests/channel-chat-next-step.test.tsx
 tests/channel-chat.test.ts
 tests/channel-dispatch-composer.test.tsx
+tests/channel-error-retry.test.tsx
 tests/channel-event-patch.test.ts
 tests/channel-failed-run-restore.test.tsx
 tests/channel-history-notice.test.ts

@@ -42,6 +42,21 @@ export const isPairingSessionCurrent = (session: PairingSession): boolean =>
 export const isSessionChangedError = (error: unknown): boolean =>
   error instanceof RequestError && error.code === SESSION_ACCOUNT_CHANGED_CODE;
 
+const mintOutcomeUncertain = new WeakSet<object>();
+
+function markMintUncertain<T>(error: T): T {
+  if (typeof error === "object" && error !== null) {
+    mintOutcomeUncertain.add(error);
+  }
+  return error;
+}
+
+/** True only when a failed mint attempt may already have created a code on the server. */
+export const mayHaveIssuedPairCode = (error: unknown): boolean =>
+  typeof error === "object" &&
+  error !== null &&
+  mintOutcomeUncertain.has(error);
+
 const sessionChangedError = () =>
   new RequestError("当前登录账号已变化，请刷新页面后重试。", 409, {
     code: SESSION_ACCOUNT_CHANGED_CODE,
@@ -91,13 +106,17 @@ export function mintPairCodeMutationOptions(timeoutMs = MINT_TIMEOUT_MS) {
       );
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let requestSent = false;
+      let responseReceived = false;
       try {
+        requestSent = true;
         const response = await client("/api/devices/pair", {
           headers: pairingHeaders(session),
           method: "POST",
           signal: controller.signal,
           fallback: "没能生成配对码。",
         });
+        responseReceived = true;
         const body = (await response.json()) as {
           code: string;
           expiresAt: string;
@@ -110,28 +129,34 @@ export function mintPairCodeMutationOptions(timeoutMs = MINT_TIMEOUT_MS) {
       } catch (error) {
         if (isSessionChangedError(error)) {
           void checkSession();
-          throw error;
+          throw responseReceived ? markMintUncertain(error) : error;
         }
         if (error instanceof RequestError) {
           if (error.status === 401) {
             checkSessionIfRefused(error);
-            throw new RequestError(
-              "登录状态已失效或账号已变化，未能确认是否已生成配对码。请重新登录后再试。",
-              401,
+            throw markMintUncertain(
+              new RequestError(
+                "登录状态已失效或账号已变化，未能确认是否已生成配对码。请重新登录后再试。",
+                401,
+              ),
             );
           }
-          throw error;
+          throw responseReceived ? markMintUncertain(error) : error;
         }
         if (isTimeoutOrAbort(error, controller.signal)) {
-          throw new Error(
-            "生成配对码超时，服务器可能已经生成。请先确认网络，再手动重试。",
+          throw markMintUncertain(
+            new Error(
+              "生成配对码超时，服务器可能已经生成。请先确认网络，再手动重试。",
+            ),
           );
         }
-        throw new Error(
-          !navigator.onLine
-            ? "没有连上服务器，未确认是否已生成配对码。请检查网络后手动重试。"
-            : "和服务器的连接断了，未确认是否已生成配对码。请检查网络后手动重试。",
-        );
+        const message = !navigator.onLine
+          ? "没有连上服务器，未确认是否已生成配对码。请检查网络后手动重试。"
+          : "和服务器的连接断了，未确认是否已生成配对码。请检查网络后手动重试。";
+        const wrapped = new Error(message);
+        throw requestSent || responseReceived
+          ? markMintUncertain(wrapped)
+          : wrapped;
       } finally {
         clearTimeout(timer);
       }

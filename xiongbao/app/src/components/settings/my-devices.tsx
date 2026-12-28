@@ -21,6 +21,7 @@ import {
   type IssuedPairing,
   isPairingSessionCurrent,
   isSessionChangedError,
+  mayHaveIssuedPairCode,
   mintPairCodeMutationOptions,
   type PairStatus,
   readPairStatus,
@@ -72,18 +73,37 @@ export function MyDevices() {
    * reloading it, drops the local view. Explicit cancellation invalidates unused codes on the server.
    */
   const [pairing, setPairing] = useState<IssuedPairing | null>(null);
-  const [pairingConflict, setPairingConflict] = useState(false);
+  const [pairingConflict, setPairingConflict] = useState<
+    null | "no-code" | "possible-code"
+  >(null);
+  const codeMayExistRef = useRef(false);
+  const mintInFlightRef = useRef(false);
+  const pairingRef = useRef<IssuedPairing | null>(null);
+  pairingRef.current = pairing;
   const clearPairingSession = useCallback(() => {
     setPairing(null);
     mintResetRef.current();
   }, []);
+  const handleSessionEvent = useCallback(() => {
+    setPairing(null);
+    // Keep an in-flight mint observer alive so its post-POST conflict handler can report whether a code may exist.
+    if (!mintInFlightRef.current) mintResetRef.current();
+  }, []);
   // A 409 can reach us just as the follow-up session read loses the network.
-  // Hide the credential immediately and keep an actionable explanation until reload.
-  const handlePairingConflict = useCallback(() => {
-    clearPairingSession();
-    setPairingConflict(true);
-  }, [clearPairingSession]);
-  useEffect(() => onSessionEvent(clearPairingSession), [clearPairingSession]);
+  // Hide any credential immediately and explain accurately whether a code may already exist.
+  const handlePairingConflict = useCallback(
+    (possibleCode: boolean) => {
+      const hasPossible =
+        possibleCode || pairingRef.current !== null || codeMayExistRef.current;
+      clearPairingSession();
+      setPairingConflict(hasPossible ? "possible-code" : "no-code");
+    },
+    [clearPairingSession],
+  );
+  const handlePairingInvalidated = useCallback(() => {
+    handlePairingConflict(true);
+  }, [handlePairingConflict]);
+  useEffect(() => onSessionEvent(handleSessionEvent), [handleSessionEvent]);
   /** 这个页面开在设备端里时，眼前这台电脑；普通浏览器里没有。 */
   const here = useThisComputer();
   const [asked, setAsked] = useState(false);
@@ -103,15 +123,30 @@ export function MyDevices() {
   const quotaUnknown =
     devicesReady && list.length > 0 && seats.state === "unknown";
   const startPairing = () => {
-    if (!devicesReady || seats.state !== "open" || mint.isPending) return;
+    if (
+      !devicesReady ||
+      devices.isError ||
+      seats.state !== "open" ||
+      mint.isPending
+    )
+      return;
+    mintInFlightRef.current = true;
     mint.mutate(undefined, {
       onSuccess: (minted) => {
-        if (!isPairingSessionCurrent(minted.session)) return;
+        mintInFlightRef.current = false;
+        if (!isPairingSessionCurrent(minted.session)) {
+          handlePairingConflict(true);
+          return;
+        }
+        codeMayExistRef.current = true;
         mintResetRef.current();
         setPairing(minted);
       },
       onError: (err) => {
-        if (isSessionChangedError(err)) handlePairingConflict();
+        mintInFlightRef.current = false;
+        const possibleCode = mayHaveIssuedPairCode(err);
+        if (possibleCode) codeMayExistRef.current = true;
+        if (isSessionChangedError(err)) handlePairingConflict(possibleCode);
       },
     });
   };
@@ -123,12 +158,14 @@ export function MyDevices() {
     (mint.error && !isSessionChangedError(mint.error) ? mint.error : null);
   const none = devicesReady && list.length === 0;
 
-  if (pairingConflict) {
+  if (pairingConflict !== null) {
     return (
       <PageSection id="my-devices" title="我的设备">
         <div className="mt-4 grid justify-items-start gap-3 text-sm">
           <p role="alert">
-            登录账号可能已切换，配对已暂停。请刷新页面，确认账号后再连接。之前生成的配对码在过期前可能仍然有效，请勿分享。
+            {pairingConflict === "possible-code"
+              ? "登录账号可能已切换，配对已暂停。请刷新页面，确认账号后再连接。之前生成的配对码在过期前可能仍然有效，请勿分享。"
+              : "登录账号可能已切换，配对已暂停。本次未生成配对码，请刷新页面确认账号后再连接。"}
           </p>
           <Button size="sm" onClick={() => window.location.reload()}>
             刷新页面
@@ -211,13 +248,14 @@ export function MyDevices() {
         {pairing ? (
           <PairingCard
             list={list}
-            onClose={() => {
+            onClose={(outcome) => {
+              if (outcome === "confirmed-gone") codeMayExistRef.current = false;
               setPairing(null);
               void queryClient.invalidateQueries({
                 queryKey: deviceKeys.list(),
               });
             }}
-            onSessionInvalidated={handlePairingConflict}
+            onSessionInvalidated={handlePairingInvalidated}
             pairing={pairing}
           />
         ) : full ? (
@@ -247,7 +285,7 @@ export function MyDevices() {
               </Button>
             ) : null}
           </div>
-        ) : !devicesReady ? (
+        ) : !devicesReady || devices.isError ? (
           devices.isError ? null : (
             <div className="flex flex-wrap items-center gap-3">
               <Button disabled size="sm" variant="outline">
@@ -554,7 +592,7 @@ function PairingCard({
   pairing,
 }: {
   list: readonly RegisteredDevice[];
-  onClose: () => void;
+  onClose: (outcome: "confirmed-gone" | "unknown") => void;
   onSessionInvalidated: () => void;
   pairing: IssuedPairing;
 }) {
@@ -568,6 +606,8 @@ function PairingCard({
     "idle",
   );
   const [cancelError, setCancelError] = useState<string | null>(null);
+  const [pollStopped, setPollStopped] = useState(false);
+  const [checkingStatus, setCheckingStatus] = useState(false);
   const card = useRef<HTMLFieldSetElement>(null);
   const checking = useRef<AbortController | null>(null);
   const joined =
@@ -584,7 +624,10 @@ function PairingCard({
     .sort()
     .join(",");
   useEffect(() => {
-    if (terminal || cancel === "waiting") return;
+    if (terminal || cancel === "waiting" || pollStopped) {
+      setCheckingStatus(false);
+      return;
+    }
     if (!isPairingSessionCurrent(pairing.session)) {
       onSessionInvalidated();
       return;
@@ -593,6 +636,7 @@ function PairingCard({
     checking.current = watch;
     let alarm: ReturnType<typeof setTimeout> | undefined;
     const check = async () => {
+      setCheckingStatus(true);
       try {
         const answer = await readPairStatus(
           pairing.code,
@@ -609,20 +653,26 @@ function PairingCard({
           return;
         }
         setResult({ state: "unknown" });
+      } finally {
+        if (!watch.signal.aborted) setCheckingStatus(false);
       }
-      const remaining = Date.parse(pairing.expiresAt) - Date.now();
+      const expiresAtMs = Date.parse(pairing.expiresAt);
+      const remaining = Number.isFinite(expiresAtMs)
+        ? expiresAtMs - Date.now()
+        : 0;
+      if (remaining <= 0) {
+        setPollStopped(true);
+        return;
+      }
       const next = pairings ? 10000 : 15000;
-      alarm = setTimeout(
-        check,
-        remaining > 0 ? Math.min(next, remaining + 200) : next,
-      );
+      alarm = setTimeout(check, Math.min(next, remaining + 200));
     };
     void check();
     return () => {
       watch.abort();
       clearTimeout(alarm);
     };
-  }, [cancel, pairings, onSessionInvalidated, pairing, terminal]);
+  }, [cancel, onSessionInvalidated, pairing, pairings, pollStopped, terminal]);
 
   useEffect(() => {
     if (card.current) {
@@ -650,7 +700,7 @@ function PairingCard({
         undefined,
         pairing.session,
       );
-      if (answer.state === "unavailable") return onClose();
+      if (answer.state === "unavailable") return onClose("confirmed-gone");
       if (answer.state === "used") {
         setResult(answer);
         setCancel("spent");
@@ -692,7 +742,7 @@ function PairingCard({
               ? "这台电脑已在取消前完成配对。要断开连接，请在设备列表里移除它。"
               : "配对码已使用。请查看设备列表，确认连接的是你的电脑。"}
         </p>
-        <Button onClick={onClose} size="sm">
+        <Button onClick={() => onClose("confirmed-gone")} size="sm">
           知道了
         </Button>
       </div>
@@ -718,7 +768,7 @@ function PairingCard({
             </p>
           ) : null}
         </div>
-        <JoinedActions onClose={onClose} />
+        <JoinedActions onClose={() => onClose("confirmed-gone")} />
       </div>
     );
   }
@@ -775,7 +825,13 @@ function PairingCard({
         前有效，只能用一次，别发给他人。连接成功后这里会自动显示。
       </p>
       <div>
-        {result.state === "unknown" && cancel === "idle" ? (
+        {cancel === "idle" && pollStopped ? (
+          <p role="status" className="mb-2">
+            {result.state === "unknown"
+              ? "配对码已过有效期，且暂时无法向服务器核对最终结果。自动检查已停止，请检查网络后点「重新核对」，或在设备列表里确认。"
+              : "页面记录的配对码到期时间已过，自动检查已停止。请点「重新核对」，或在设备列表里确认。"}
+          </p>
+        ) : result.state === "unknown" && cancel === "idle" ? (
           <p role="status" className="mb-2">
             暂时无法核对配对结果。请检查网络，或在设备列表里确认。不要重复配对。
           </p>
@@ -793,9 +849,31 @@ function PairingCard({
                 ? "重试取消"
                 : "取消配对"}
           </Button>
+          {pollStopped && cancel !== "waiting" ? (
+            <Button
+              disabled={checkingStatus}
+              onClick={() => setPollStopped(false)}
+              size="sm"
+              variant="outline"
+            >
+              {checkingStatus ? "正在核对…" : "重新核对"}
+            </Button>
+          ) : null}
           {cancel === "failed" ? (
-            <Button onClick={onClose} size="sm" variant="ghost">
+            <Button
+              onClick={() => onClose("unknown")}
+              size="sm"
+              variant="ghost"
+            >
               关闭（码可能仍有效）
+            </Button>
+          ) : pollStopped ? (
+            <Button
+              onClick={() => onClose("unknown")}
+              size="sm"
+              variant="ghost"
+            >
+              关闭（未确认结果）
             </Button>
           ) : null}
         </div>

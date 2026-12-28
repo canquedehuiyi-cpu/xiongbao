@@ -36,6 +36,7 @@ import { useBackgroundRun } from "@/lib/channels/background-run";
 import { useMarkOpenChannelRead } from "@/lib/channels/mark-read";
 import { type AgentChannel, channelQueryOptions } from "@/lib/channels/queries";
 import { useScrollToCard } from "@/lib/channels/scroll-to-card";
+import { RequestError } from "@/lib/client";
 import { useOpenComputerOnRequest } from "@/lib/computers/panel-view";
 import {
   PREVIEW_PANEL_WIDTH,
@@ -342,8 +343,10 @@ function RouteComponent() {
         <ChannelBody
           channel={channel.data}
           controlMode={controlMode}
+          error={channel.error}
+          isFetching={channel.isFetching}
           isPending={channel.isPending}
-          hasError={Boolean(channel.error)}
+          onRetry={() => void channel.refetch()}
           workbench={workbench}
         />
         {phone && sidebarThread && phonePage.isOpen ? (
@@ -366,29 +369,67 @@ function RouteComponent() {
 function ChannelBody({
   channel,
   controlMode,
+  error,
+  isFetching,
   isPending,
-  hasError,
+  onRetry,
   workbench,
 }: {
   channel: AgentChannel | undefined;
   controlMode: ReturnType<typeof useComputerControlMode>;
+  error: Error | null;
+  isFetching: boolean;
   isPending: boolean;
-  hasError: boolean;
+  onRetry: () => void;
   /** 默认皮肤：对话里画压缩会话的分隔线。 */
   workbench: boolean;
 }) {
   // Nothing while the channel loads: a placeholder inside a local round-trip is a flicker.
   if (isPending) return null;
-  if (hasError || !channel) {
+  if (error || !channel) {
+    const isHttp = error instanceof RequestError;
+    const isNotFound = isHttp && error.status === 404;
+    const isForbidden = isHttp && error.status === 403;
+    const isOffline =
+      error !== null &&
+      !isHttp &&
+      typeof navigator !== "undefined" &&
+      !navigator.onLine;
+    const isNetwork = error !== null && !isHttp && !isOffline;
+    const heading = isNotFound
+      ? "找不到这段会话。"
+      : isForbidden
+        ? "暂时无法打开这段会话。"
+        : isOffline
+          ? "当前似乎已离线，未能打开这段会话。"
+          : isNetwork
+            ? "暂时连不上服务器，未能打开这段会话。"
+            : "暂时读不到这段会话。";
+    const detail = isNotFound
+      ? "它可能已被删除，或你没有访问权限。"
+      : isForbidden
+        ? "你当前没有权限查看这段会话。"
+        : isOffline
+          ? "请检查网络连接后重试。"
+          : isNetwork
+            ? "请确认网络或服务状态后重试，会话内容不会被删除。"
+            : "服务器暂时没有正常响应，请稍后重试。";
+    const action = isNotFound || isForbidden ? "重新加载" : "重试";
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
         <BearMascot mood="naughty" size={45} />
         <p className="font-medium text-[14px] text-signal-ink" role="alert">
-          读不到这段会话。
+          {heading}
         </p>
-        <p className="text-[12px] text-muted-foreground">
-          刷新页面再试一次；如果仍然打不开，它可能已被删除。
-        </p>
+        <p className="text-[12px] text-muted-foreground">{detail}</p>
+        <Button
+          disabled={isFetching}
+          onClick={onRetry}
+          size="sm"
+          variant="outline"
+        >
+          {isFetching ? "正在重试…" : action}
+        </Button>
       </div>
     );
   }
