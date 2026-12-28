@@ -286,3 +286,418 @@ test("ensurePageSession 阻止换号、登出或无法核验时的撤销请求�
     });
   }
 });
+
+test("跨标签 BroadcastChannel 提示只发裸指令，防旧结果覆盖、防循环、防重复刷新且同账号/失败不打断", async () => {
+  const { notifySessionChanged } = await import("@/lib/auth/session-watch");
+
+  class FakeBroadcastChannel {
+    static buses = new Map<string, Set<FakeBroadcastChannel>>();
+    readonly name: string;
+    readonly sent: unknown[] = [];
+    private readonly listeners = new Set<(event: MessageEvent) => void>();
+    constructor(name: string) {
+      this.name = name;
+      let set = FakeBroadcastChannel.buses.get(name);
+      if (!set) {
+        set = new Set();
+        FakeBroadcastChannel.buses.set(name, set);
+      }
+      set.add(this);
+    }
+    postMessage(data: unknown) {
+      this.sent.push(data);
+      for (const peer of FakeBroadcastChannel.buses.get(this.name) ?? []) {
+        if (peer === this) continue;
+        const event = { data } as MessageEvent;
+        for (const listener of peer.listeners) listener(event);
+      }
+    }
+    addEventListener(type: string, listener: (event: MessageEvent) => void) {
+      if (type === "message") this.listeners.add(listener);
+    }
+    removeEventListener(type: string, listener: (event: MessageEvent) => void) {
+      if (type === "message") this.listeners.delete(listener);
+    }
+    close() {
+      FakeBroadcastChannel.buses.get(this.name)?.delete(this);
+      this.listeners.clear();
+    }
+  }
+
+  const originalBc = globalThis.BroadcastChannel;
+  const originalReplace = window.location.replace;
+  const replaceCalls: string[] = [];
+  Object.defineProperty(globalThis, "BroadcastChannel", {
+    configurable: true,
+    value: FakeBroadcastChannel,
+  });
+  Object.defineProperty(window.location, "replace", {
+    configurable: true,
+    value: (path: string) => replaceCalls.push(path),
+  });
+
+  const draftKey =
+    "xiongbao:composer:draft:scoped:http%3A%2F%2Flocalhost:default:甲:c1";
+  sessionStorage.setItem(draftKey, "keep-alice-draft");
+  const receivedByPeer: unknown[] = [];
+  const observer = new FakeBroadcastChannel("xiongbao:session");
+  observer.addEventListener("message", (event) => {
+    receivedByPeer.push(event.data);
+  });
+
+  try {
+    // 1) 发送页双通道发出同一次无身份随机 nonce：仅投递给其他标签页（observer），不回环触发自身。
+    localStorage.removeItem("xiongbao:session-check");
+    const qcSame = openPage();
+    answer = signedInAs("甲");
+    notifySessionChanged();
+    const sentId = localStorage.getItem("xiongbao:session-check");
+    expect(sentId).toMatch(/^\d+:\d+:[a-z0-9]{1,16}$/);
+    expect(receivedByPeer).toEqual([{ type: "check", id: sentId }]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(asked).toBe(0);
+
+    // 同账号从另一标签页收到提示（兼容旧裸 "check"）：核验后不离开、不重刷、不删草稿、不回发消息。
+    const sender = new FakeBroadcastChannel("xiongbao:session");
+    sender.postMessage("check");
+    await waitFor(() => expect(asked).toBe(1));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(replaceCalls).toEqual([]);
+    expect(sessionStorage.getItem(draftKey)).toBe("keep-alice-draft");
+
+    // 2) 非预期消息负载（含伪造额外字段）被忽略，不发 /api/me。
+    sender.postMessage({ type: "sign-out", userId: "evil" });
+    sender.postMessage({ type: "check", id: sentId, userId: "evil" });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(asked).toBe(1);
+
+    // 3) 请求失败（503）不退出、不刷新、不循环。
+    answer = () => new Response("", { status: 503 });
+    sender.postMessage("check");
+    await waitFor(() => expect(asked).toBe(2));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(asked).toBe(2);
+    expect(replaceCalls).toEqual([]);
+    expect(sessionStorage.getItem(draftKey)).toBe("keep-alice-draft");
+
+    // 4) 旧请求在途返回甲，期间连发 5 次提示 -> 仅串行补查 1 次并得到乙 -> 只离开 1 次且不再回发。
+    let releaseFirst = () => {};
+    let meCount = 0;
+    global.fetch = (async () => {
+      asked += 1;
+      meCount += 1;
+      if (meCount === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        return signedInAs("甲")();
+      }
+      return signedInAs("乙")();
+    }) as unknown as typeof fetch;
+
+    const firstCheck = checkSession();
+    await waitFor(() => expect(meCount).toBe(1));
+    for (let i = 0; i < 5; i++) sender.postMessage("check");
+    releaseFirst();
+    await firstCheck;
+    await waitFor(() => expect(meCount).toBe(2));
+    expect(replaceCalls).toEqual(["/"]);
+    expect(sessionStorage.getItem(draftKey)).toBe("keep-alice-draft");
+    // 已离开后再收到提示，不再发 /api/me 也不再重复刷新。
+    sender.postMessage("check");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(meCount).toBe(2);
+    expect(replaceCalls).toEqual(["/"]);
+    // 只有最初 notifySessionChanged 发出的 1 条 + 测试注入的 8 条，无回发循环。
+    expect(
+      receivedByPeer.filter(
+        (m) =>
+          m === "check" ||
+          (typeof m === "object" &&
+            m !== null &&
+            (m as { type?: unknown }).type === "check" &&
+            Object.keys(m).length === 2),
+      ),
+    ).toHaveLength(9);
+
+    sender.close();
+    cleanup();
+    qcSame.clear();
+  } finally {
+    observer.close();
+    localStorage.removeItem("xiongbao:session-check");
+    sessionStorage.removeItem(draftKey);
+    FakeBroadcastChannel.buses.clear();
+    Object.defineProperty(globalThis, "BroadcastChannel", {
+      configurable: true,
+      value: originalBc,
+    });
+    Object.defineProperty(window.location, "replace", {
+      configurable: true,
+      value: originalReplace,
+    });
+  }
+});
+
+test("无 BroadcastChannel 时回退到 storage 事件且存储禁用时不抛错", async () => {
+  const { notifySessionChanged } = await import("@/lib/auth/session-watch");
+  const originalBc = globalThis.BroadcastChannel;
+  const originalReplace = window.location.replace;
+  const originalSetItem = Storage.prototype.setItem;
+  const replaceCalls: string[] = [];
+  Object.defineProperty(globalThis, "BroadcastChannel", {
+    configurable: true,
+    value: undefined,
+  });
+  Object.defineProperty(window.location, "replace", {
+    configurable: true,
+    value: (path: string) => replaceCalls.push(path),
+  });
+
+  try {
+    const qc = openPage();
+    answer = signedInAs("乙");
+    localStorage.removeItem("xiongbao:session-check");
+    notifySessionChanged();
+    const signal = localStorage.getItem("xiongbao:session-check");
+    expect(signal).toMatch(/^\d+:\d+:[a-z0-9]{1,16}$/);
+
+    // 无关键、删除事件和非法负载均忽略。
+    window.dispatchEvent(
+      new StorageEvent("storage", { key: "other", newValue: signal }),
+    );
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: "xiongbao:session-check",
+        newValue: null,
+      }),
+    );
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: "xiongbao:session-check",
+        newValue: "evil-user-id",
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(asked).toBe(0);
+
+    // 匹配信号触发核验并离开。
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: "xiongbao:session-check",
+        newValue: signal,
+      }),
+    );
+    await waitFor(() => expect(replaceCalls).toEqual(["/"]));
+    expect(asked).toBe(1);
+
+    // 存储禁用也不抛错，保留既有 focus/定时兜底。
+    Storage.prototype.setItem = () => {
+      throw new Error("denied");
+    };
+    expect(() => notifySessionChanged()).not.toThrow();
+
+    cleanup();
+    qc.clear();
+  } finally {
+    Storage.prototype.setItem = originalSetItem;
+    localStorage.removeItem("xiongbao:session-check");
+    Object.defineProperty(globalThis, "BroadcastChannel", {
+      configurable: true,
+      value: originalBc,
+    });
+    Object.defineProperty(window.location, "replace", {
+      configurable: true,
+      value: originalReplace,
+    });
+  }
+});
+
+test("双通道异构兼容、同次提示双向去重且不漏掉紧接着的第二次真实切换", async () => {
+  const { notifySessionChanged } = await import("@/lib/auth/session-watch");
+
+  class FakeBroadcastChannel {
+    static buses = new Map<string, Set<FakeBroadcastChannel>>();
+    static failPost = false;
+    readonly name: string;
+    private readonly listeners = new Set<(event: MessageEvent) => void>();
+    constructor(name: string) {
+      this.name = name;
+      let set = FakeBroadcastChannel.buses.get(name);
+      if (!set) {
+        set = new Set();
+        FakeBroadcastChannel.buses.set(name, set);
+      }
+      set.add(this);
+    }
+    postMessage(data: unknown) {
+      if (FakeBroadcastChannel.failPost) throw new Error("postMessage failed");
+      for (const peer of FakeBroadcastChannel.buses.get(this.name) ?? []) {
+        if (peer === this) continue;
+        const event = { data } as MessageEvent;
+        for (const listener of peer.listeners) listener(event);
+      }
+    }
+    addEventListener(type: string, listener: (event: MessageEvent) => void) {
+      if (type === "message") this.listeners.add(listener);
+    }
+    removeEventListener(type: string, listener: (event: MessageEvent) => void) {
+      if (type === "message") this.listeners.delete(listener);
+    }
+    close() {
+      FakeBroadcastChannel.buses.get(this.name)?.delete(this);
+      this.listeners.clear();
+    }
+  }
+
+  const originalBc = globalThis.BroadcastChannel;
+  const originalReplace = window.location.replace;
+  const originalSetItem = Storage.prototype.setItem;
+  const replaceCalls: string[] = [];
+  Object.defineProperty(globalThis, "BroadcastChannel", {
+    configurable: true,
+    value: FakeBroadcastChannel,
+  });
+  Object.defineProperty(window.location, "replace", {
+    configurable: true,
+    value: (path: string) => replaceCalls.push(path),
+  });
+
+  try {
+    // 1) A 正常订阅双通道，B 的 postMessage 抛错 -> 仍通过 storage 收到且只核验 1 次。
+    const qcA = openPage();
+    answer = signedInAs("甲");
+    FakeBroadcastChannel.failPost = true;
+    localStorage.removeItem("xiongbao:session-check");
+    notifySessionChanged();
+    const n1 = localStorage.getItem("xiongbao:session-check");
+    expect(n1).toMatch(/^\d+:\d+:[a-z0-9]{1,16}$/);
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: "xiongbao:session-check",
+        newValue: n1,
+      }),
+    );
+    await waitFor(() => expect(asked).toBe(1));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(asked).toBe(1);
+    FakeBroadcastChannel.failPost = false;
+
+    // 2) 双通道同时到达同一次提示（先 BC 后 storage，以及先 storage 后 BC）-> 各只核验 1 次。
+    const sender = new FakeBroadcastChannel("xiongbao:session");
+    const n2 = `${Date.now()}:200:dedup002`;
+    sender.postMessage({ type: "check", id: n2 });
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: "xiongbao:session-check",
+        newValue: n2,
+      }),
+    );
+    await waitFor(() => expect(asked).toBe(2));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(asked).toBe(2);
+
+    const n3 = `${Date.now()}:201:dedup003`;
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: "xiongbao:session-check",
+        newValue: n3,
+      }),
+    );
+    sender.postMessage({ type: "check", id: n3 });
+    await waitFor(() => expect(asked).toBe(3));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(asked).toBe(3);
+
+    // 3) 同次提示去重后，紧接着的第二次真实切换（新 id）绝不丢失，即使第一次 /api/me 返回旧账号甲。
+    let releaseN4 = () => {};
+    let seqCalls = 0;
+    global.fetch = (async () => {
+      asked += 1;
+      seqCalls += 1;
+      if (seqCalls === 1) {
+        await new Promise<void>((resolve) => {
+          releaseN4 = resolve;
+        });
+        return signedInAs("甲")();
+      }
+      return signedInAs("乙")();
+    }) as unknown as typeof fetch;
+
+    const n4 = `${Date.now()}:202:real0004`;
+    const n5 = `${Date.now()}:203:real0005`;
+    sender.postMessage({ type: "check", id: n4 });
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: "xiongbao:session-check",
+        newValue: n4,
+      }),
+    );
+    await waitFor(() => expect(seqCalls).toBe(1));
+    sender.postMessage({ type: "check", id: n5 });
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: "xiongbao:session-check",
+        newValue: n5,
+      }),
+    );
+    releaseN4();
+    await waitFor(() => expect(seqCalls).toBe(2));
+    await waitFor(() => expect(replaceCalls).toEqual(["/"]));
+    sender.close();
+    cleanup();
+    qcA.clear();
+
+    // 4) 反向：仅 A 禁用 BroadcastChannel，B 正常广播 -> 仍写入 storage 通知 A。
+    Object.defineProperty(globalThis, "BroadcastChannel", {
+      configurable: true,
+      value: undefined,
+    });
+    const qcNoBc = openPage();
+    Object.defineProperty(globalThis, "BroadcastChannel", {
+      configurable: true,
+      value: FakeBroadcastChannel,
+    });
+    global.fetch = (async () => {
+      asked += 1;
+      return signedInAs("乙")();
+    }) as unknown as typeof fetch;
+    replaceCalls.length = 0;
+    asked = 0;
+    localStorage.removeItem("xiongbao:session-check");
+    notifySessionChanged();
+    const n6 = localStorage.getItem("xiongbao:session-check");
+    expect(n6).toMatch(/^\d+:\d+:[a-z0-9]{1,16}$/);
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: "xiongbao:session-check",
+        newValue: n6,
+      }),
+    );
+    await waitFor(() => expect(replaceCalls).toEqual(["/"]));
+    expect(asked).toBe(1);
+
+    // 5) 双通道发送同时失败时不抛错，保留原有 focus 兜底。
+    FakeBroadcastChannel.failPost = true;
+    Storage.prototype.setItem = () => {
+      throw new Error("storage denied");
+    };
+    expect(() => notifySessionChanged()).not.toThrow();
+
+    cleanup();
+    qcNoBc.clear();
+  } finally {
+    FakeBroadcastChannel.failPost = false;
+    Storage.prototype.setItem = originalSetItem;
+    localStorage.removeItem("xiongbao:session-check");
+    FakeBroadcastChannel.buses.clear();
+    Object.defineProperty(globalThis, "BroadcastChannel", {
+      configurable: true,
+      value: originalBc,
+    });
+    Object.defineProperty(window.location, "replace", {
+      configurable: true,
+      value: originalReplace,
+    });
+  }
+});
