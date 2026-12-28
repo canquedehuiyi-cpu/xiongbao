@@ -694,7 +694,8 @@ ROLLBACK;
 ```
 <!-- restore-verify-devices:end -->
 
-核对标准：`live_sessions` 为 `0`、`live_unused_pair_codes` 为 `0`；`spent_pair_codes` 与 `restored_devices` 和备份时点一致，且不存在备份后已撤销的设备。若旧备份尚无 `device_pair_codes` 表，跳过对应统计即可。
+核对标准：`live_sessions` 为 `0`、`live_unused_pair_codes` 为 `0`；`spent_pair_codes` 与 `restored_devices` 和备份时点一致，且不存在备份后已撤销的设备。
+前提说明：`device_pair_codes` 和 `registered_devices`（含 `paired_by_user_id`、`minted_by_user_id`）自 `0000_baseline.sql`（`v0.2.17`）起存在；`SET LOCAL row_security = off;` 必须由拥有 `BYPASSRLS` 或超级用户权限的恢复账号（例如内嵌库 owner `xiongbao`）执行，若误用 `xiongbao_app` 会触发 `row-level security` 报错而不会静默返回 `0`。若更早的旧备份尚无 `device_pair_codes` 表，上述原样 SQL 会报 `device_pair_codes` 不存在，此时跳过对应子查询即可。
 
 接了熊宝账号的部署，备份比某个老用户绑定熊宝账号更早的，恢复以后他要重新绑。第 1 步起容器之前，先在 `.env.delivery` 里去掉 `PHONE_MCP_KEY`、
 把 `XIONGBAO_ACCOUNT_ONLY` 设成 `false`，等这些人用邮箱登录重新绑好，再把 `PHONE_MCP_KEY` 加回去重启。
@@ -716,6 +717,11 @@ ROLLBACK;
 **全量制品切换要求。** 升级、回退与恢复**必须按 digest 切换从同一提交完整构建的镜像**，**严禁只往旧镜像里覆盖 `server/dist` 和 `app/dist`**。
 主发布镜像（仓库根目录 `Dockerfile`，由 `release.yml` 构建推送至 GHCR）用 `bun build --packages=external` 打包后端，至少 `@xiongbao/shared/*`（例如 `@xiongbao/shared/voided-work`）与 `@xiongbao/toolkit/*` 均保留为外部模块，运行时经 `node_modules/@xiongbao/*` 解析；同时版本间会同步变动 `shared/`、`toolkit/`、`server/drizzle/`、`agent-computer/src/`、启动 shims 与依赖锁。只覆盖前后端 `dist` 会在启动时直接因缺模块（如 `Cannot find module '@xiongbao/shared/voided-work'`）或迁移/源码错配而失败。
 （另注：Compose 与 Helm 外接库场景使用的是 `server/Dockerfile`，直接运行 TypeScript 源码、不含 Chromium、s6 和内嵌 PostgreSQL，同样必须按完整镜像切换，不得只替换部分目录。）
+
+**主发布单容器镜像支持的运维命令。** 仓库根目录 `Dockerfile` 在打包阶段会删除 `server/src` 与 `server/scripts` 源码，仅保留 `docker/server-shims/` 中的单行入口垫片（指向 `server/dist/*.js`）：
+- 在 `/app/server` 下可用：`scripts/migrate.ts`、`scripts/fire-routines.ts`、`scripts/cull-idle-computers.ts`、`scripts/cull-staged-attachments.ts`、`scripts/grant-admin.ts`、`scripts/check-account-only.ts`。
+- 在 `/app` 下可用：`scripts/composio-smoke.ts`（`bun run composio:smoke`）。
+- **不在**主发布单容器镜像内（需在与目标版本一致的源码检出或 `server/Dockerfile` 源码运行镜像中执行）：`server/scripts/reseal-credentials.ts`、`server/scripts/role-writer-password.ts`（单容器内嵌库启动时直接由 `docker/s6/scripts/migrate.sh` 调 `psql` 设置口令）、`server/scripts/platform-models.ts`、`server/scripts/rollback-after-baseline.ts`，以及开发/测试脚本（`model-e2e.ts`、`reset-test-database.ts`、`test-network-guard.ts`、`test-preload.ts`）。
 
 升级先备份，按第 7 节取得新版本的 digest 并校验来源，在隔离环境验证迁移；
 单容器重建时使用原命名卷和原 env-file，并带上 `--restart unless-stopped`（服务端出错退出时整个容器会停下，没有它就要等人来启动），镜像写成 `ghcr.io/canquedehuiyi-cpu/xiongbao@sha256:<新 digest>`。

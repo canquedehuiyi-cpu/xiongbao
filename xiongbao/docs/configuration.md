@@ -107,6 +107,11 @@ and still open wherever they are pasted. They keep working until you finish the 
    cd server && bun scripts/reseal-credentials.ts
    ```
 
+   Note: `scripts/reseal-credentials.ts` is not shipped inside the all-in-one GHCR image built from
+   the repository-root `Dockerfile` (which keeps only the shims in `docker/server-shims/`); run it
+   from a matching source checkout or a `server/Dockerfile` image with the same `DATABASE_URL` and
+   `KEY_ENCRYPTION_KEY`.
+
    It lists tenants in the platform scope and reseals each tenant's rows inside that tenant's own
    scope, replacing a row only if its stored value is still the one it read, so it is safe on a live
    deployment and safe to run again. It prints one JSON line per tenant and a summary of counts and

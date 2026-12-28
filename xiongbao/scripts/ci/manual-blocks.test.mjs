@@ -539,4 +539,27 @@ test("deployment manual guards restore transaction ordering, device/code verific
   expect(manual).toContain("严禁只往旧镜像里覆盖 `server/dist` 和 `app/dist`");
   expect(manual).toContain("@xiongbao/shared/voided-work");
   expect(manual).toContain("server/Dockerfile");
+
+  const opsSection = manual.slice(
+    manual.indexOf("**主发布单容器镜像支持的运维命令。**"),
+    manual.indexOf("升级先备份，"),
+  );
+  const serverShims = readdirSync(
+    join(product, "docker", "server-shims", "server", "scripts"),
+  )
+    .filter((name) => name.endsWith(".ts"))
+    .sort();
+  expect(serverShims.length).toBeGreaterThan(0);
+  for (const shim of serverShims) {
+    expect(opsSection, shim).toContain(`scripts/${shim}`);
+  }
+  expect(opsSection).toContain("scripts/composio-smoke.ts");
+  for (const absent of [
+    "server/scripts/reseal-credentials.ts",
+    "server/scripts/role-writer-password.ts",
+    "server/scripts/platform-models.ts",
+    "server/scripts/rollback-after-baseline.ts",
+  ]) {
+    expect(opsSection, absent).toContain(absent);
+  }
 });

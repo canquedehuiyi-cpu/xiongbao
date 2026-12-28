@@ -128,4 +128,77 @@ describe("the runtime image's tree", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("server-bundle compiles production-entry.ts with eventsource as a runtime dependency", async () => {
+    const bundleStage =
+      dockerfile
+        .split(/^FROM\s/m)
+        .find((s) => s.includes("AS server-bundle")) ?? "";
+    expect(bundleStage).toContain(
+      "bundle server/src/production-entry.ts server;",
+    );
+    expect(bundleStage).not.toContain("bundle server/src/index.ts server;");
+
+    const serverPkg = JSON.parse(
+      readFileSync(join(import.meta.dir, "../package.json"), "utf8"),
+    ) as {
+      dependencies?: Record<string, string>;
+    };
+    expect(serverPkg.dependencies?.eventsource).toBeTruthy();
+
+    const serverRoot = join(import.meta.dir, "..");
+    const scratch = mkdtempSync(join(serverRoot, ".bundled-entry-"));
+    try {
+      const built = await Bun.build({
+        entrypoints: [join(serverRoot, "src/production-entry.ts")],
+        target: "bun",
+        minify: true,
+        packages: "external",
+        outdir: scratch,
+        naming: "server.js",
+      });
+      if (!built.success) throw new AggregateError(built.logs, "bundle failed");
+      expect(built.outputs).toHaveLength(1);
+
+      const bundledPath = join(scratch, "server.js");
+      const bundledCode = readFileSync(bundledPath, "utf8");
+      expect(bundledCode).toMatch(/import\s*"eventsource"/);
+      expect(bundledCode).not.toMatch(/import\(["']\.\/index(?:\.ts)?["']\)/);
+
+      // Run the bundled artifact directly from server/ without ROLE_WRITER_DATABASE_URL:
+      // it must fail cleanly at the configuration boundary before opening any DB connection.
+      const proc = Bun.spawn({
+        cmd: [process.execPath, bundledPath],
+        cwd: serverRoot,
+        env: {
+          PATH: process.env.PATH ?? "",
+          DATABASE_URL:
+            "postgres://application_fixture:synthetic@127.0.0.1:1/xiongbao",
+          KEY_ENCRYPTION_KEY: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+          XIONGBAO_SINGLE_USER: "true",
+          TENANT_PACKAGE_DIR: "../examples/xiongbao",
+          PORT: "39997",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const timer = setTimeout(() => proc.kill(), 15_000);
+      try {
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        const output = `${stdout}\n${stderr}`;
+        expect(exitCode).not.toBe(0);
+        expect(output).toContain("ROLE_WRITER_DATABASE_URL is required");
+        expect(output).not.toContain("Cannot find module");
+        expect(output).not.toContain("require() async module");
+      } finally {
+        clearTimeout(timer);
+      }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
