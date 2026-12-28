@@ -43,6 +43,21 @@ import { attachmentUrl } from "@/lib/channels/attachments";
 import type { RunStage } from "@/lib/channels/run-stage";
 import { newId } from "../../lib/new-id";
 
+// Only offer optional notifications on a simple first request. A tool can ask
+// for access in its own card. Leave that decision and its retry alone.
+function firstRequestWithoutTools(messages: readonly Message[]): boolean {
+  let asked = false;
+  for (const message of messages) {
+    if (message.role === "tool") return false;
+    if (message.role === "assistant" && message.toolCalls?.length) return false;
+    if (message.role === "user") {
+      if (asked) return false;
+      asked = true;
+    }
+  }
+  return asked;
+}
+
 export function ConversationView({
   messages,
   threadId,
@@ -557,12 +572,12 @@ export function ConversationView({
         data-slot="composer-column"
       >
         {notice}
-        {/*
-         * Notifications are offered once this person has started a task: a Bot is working for them,
-         * so what a notification is for is plain. Read off the transcript, so the conversation a
-         * first message from home opens offers it too.
-         */}
-        {messages.some((message) => message.role === "user") ? (
+        {!busy &&
+        !inFlight &&
+        !notice &&
+        !disabled &&
+        !acpApprovals &&
+        firstRequestWithoutTools(messages) ? (
           <NotifyPrompt />
         ) : null}
         {/*
