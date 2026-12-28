@@ -966,6 +966,43 @@ describe("carrying the task on once the app is ready", () => {
     expect(again.asked).toEqual([]);
   });
 
+  test("carriedHere suppresses re-offering within a session when storage is cleared, and resets on sign-out for the next account", async () => {
+    servingNow({ live: appAccess({ state: "ready" }) });
+    const place = { toolCallId: nextId(), latest: true };
+    const first = inConversation(
+      <AppAccessCard place={place} prompt={prompt()} />,
+    );
+    fireEvent.click(await first.findByRole("button", { name: "继续" }));
+    expect(first.asked).toEqual([carryOnMessage("Gmail")]);
+    await waitFor(() =>
+      expect(first.queryByRole("button", { name: "继续" })).toBeNull(),
+    );
+    cleanup();
+
+    // Same session with storage cleared/unavailable: still suppressed in memory.
+    localStorage.clear();
+    const sameSession = inConversation(
+      <AppAccessCard place={place} prompt={prompt()} />,
+    );
+    expect((await card(sameSession)).textContent).toContain(
+      "Gmail 现在可以用了。",
+    );
+    expect(sameSession.queryByRole("button", { name: "继续" })).toBeNull();
+    expect(sameSession.asked).toEqual([]);
+    cleanup();
+
+    // After sign-out with storage cleared, the next account reusing the same synthetic toolCallId sees Continue.
+    localStorage.clear();
+    forgetSession();
+    const nextSession = inConversation(
+      <AppAccessCard place={place} prompt={prompt()} />,
+    );
+    expect(
+      await nextSession.findByRole("button", { name: "继续" }),
+    ).toBeTruthy();
+    expect(nextSession.asked).toEqual([]);
+  });
+
   test.each([
     [true, true],
     [false, false],

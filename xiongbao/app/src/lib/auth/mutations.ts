@@ -16,7 +16,10 @@ async function signOut() {
 export function forgetPerson(queryClient: QueryClient) {
   forgetSession();
   clearSkin();
-  queryClient.removeQueries({ queryKey: authKeys.all });
+  // Drop every cached account resource (not only `auth`), and cancel in-flight reads so
+  // the departing account's responses cannot repopulate the cache for whoever signs in next.
+  void queryClient.cancelQueries();
+  queryClient.removeQueries();
 }
 
 /**

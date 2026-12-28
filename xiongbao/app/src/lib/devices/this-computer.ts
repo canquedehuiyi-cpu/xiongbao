@@ -1,5 +1,6 @@
 import { DEVICE_CLIENT_CONNECT_PATH } from "@xiongbao/shared/connect-computer";
 import { useSyncExternalStore } from "react";
+import { rememberForSession } from "@/lib/session-memory";
 import type { RegisteredDevice } from "./queries";
 
 /**
@@ -62,7 +63,8 @@ export function pairedHere(
 
 /*
  * 设备端的那个窗口只有一个，最后是哪里请它打开的，它的「暂不」就答给哪里：换一张卡片去请、从设置页去请，前一处就
- * 不再等这个答案。答过一次也就没有了，所以连点几下、过后又从托盘打开它点「暂不」，都不会再算到谁头上。
+ * 不再等这个答案。答过一次也就没有了，所以连点几下、过后又从托盘打开它点「暂不」，都不会再算到谁头上。退出登录时
+ * 同样忘掉：换号后迟到的「暂不」不能落到前一个账号的卡片上。
  */
 let onDeclined: (() => void) | null = null;
 
@@ -71,6 +73,14 @@ function declined() {
   onDeclined = null;
   answer?.();
 }
+
+function forgetDeclined() {
+  onDeclined = null;
+  if (typeof window !== "undefined")
+    window.removeEventListener(DECLINED, declined);
+}
+
+rememberForSession(forgetDeclined);
 
 /**
  * 请设备端打开它自己的「连接这台电脑」窗口。那里写着连到谁的账号、能做什么，要人在那里按下才连。`whenDeclined`：
