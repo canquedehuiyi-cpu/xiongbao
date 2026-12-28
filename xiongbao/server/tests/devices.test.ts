@@ -2,8 +2,9 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import type { MiddlewareHandler } from "hono";
+import { Hono } from "hono";
 import { createBotLifecycleStore } from "../src/agents/lifecycle";
-import type { AppVariables } from "../src/auth/guards";
+import { type AppVariables, createRequireUser } from "../src/auth/guards";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
@@ -24,6 +25,11 @@ import {
   runnerOpen,
 } from "../src/devices/socket";
 import { accountName, createDeviceStore } from "../src/devices/store";
+import {
+  CONSENT_DUE_CODE,
+  CONSENT_DUE_MESSAGE,
+  configureConsentGate,
+} from "../src/legal/gate";
 import { createDelivery } from "../src/tasks/delivery";
 import {
   EXPECTED_USER_HEADER,
@@ -2969,6 +2975,352 @@ test("POST /pair/cancel-pending serializes cleanly against concurrent redeemPair
     expect(await store.pairCodeStatus(tenant, tenant, code)).toEqual({
       state: "unavailable",
     });
+  }
+});
+
+test("pending legal consent allows cancelling own unused pair codes without loosening minting, status, other writes, or account guards", async () => {
+  await runAsTenant(tenant, async () => {
+    await database
+      .delete(devicePairCodes)
+      .where(eq(devicePairCodes.tenantId, tenant));
+  });
+  await runAsTenant(other, async () => {
+    await database
+      .delete(devicePairCodes)
+      .where(eq(devicePairCodes.tenantId, other));
+  });
+
+  const singleCode = (await call<{ code: string }>(mine, "POST", "/pair")).body
+    .code;
+  const bulkOne = (await call<{ code: string }>(mine, "POST", "/pair")).body
+    .code;
+  const bulkTwo = (await call<{ code: string }>(mine, "POST", "/pair")).body
+    .code;
+  const usedCode = (await call<{ code: string }>(mine, "POST", "/pair")).body
+    .code;
+  const deviceId = `${suite}-consent-keep-device`;
+  const redeemed = await call<{ token: string }>(runner, "POST", "/register", {
+    body: {
+      code: usedCode,
+      deviceId,
+      name: "Consent Paired Machine",
+      keepsAccountsApart: true,
+    },
+  });
+  expect(redeemed.status).toBe(201);
+  const foreignCode = (await call<{ code: string }>(theirs, "POST", "/pair"))
+    .body.code;
+  const otherMinterCode = "OTHMNTC1";
+  const unattributedCode = "UNATTRC1";
+  await runAsTenant(tenant, async () => {
+    await database.insert(devicePairCodes).values([
+      {
+        code: otherMinterCode,
+        tenantId: tenant,
+        mintedByUserId: other,
+        expiresAt: new Date(Date.now() + 600_000),
+      },
+      {
+        code: unattributedCode,
+        tenantId: tenant,
+        mintedByUserId: null,
+        expiresAt: new Date(Date.now() + 600_000),
+      },
+    ]);
+  });
+
+  let agreed = false;
+  const bannedId = `${suite}-banned`;
+  const auth = {
+    handler: () => new Response(null, { status: 204 }),
+    api: {
+      getSession: async ({ headers }: { headers: Headers }) => {
+        const who = headers.get("x-test-session-user");
+        if (!who) return null;
+        return { user: { id: who, email: `${who}@example.test`, name: who } };
+      },
+    },
+  };
+  const guardedApp = new Hono<{ Variables: AppVariables }>();
+  guardedApp.route(
+    "/api/devices",
+    createDeviceRoutes(
+      store,
+      createRequireUser(auth, {
+        rolesForUser: async (userId) => (userId === bannedId ? [] : ["user"]),
+      }),
+    ),
+  );
+  const ask = async (
+    who: string | null,
+    method: string,
+    path: string,
+    options: { body?: unknown; headers?: Record<string, string> } = {},
+  ) => {
+    const response = await guardedApp.request(`http://xiongbao.local${path}`, {
+      method,
+      headers: {
+        ...(who ? { "x-test-session-user": who } : {}),
+        ...(options.body === undefined
+          ? {}
+          : { "content-type": "application/json" }),
+        ...options.headers,
+      },
+      ...(options.body === undefined
+        ? {}
+        : { body: JSON.stringify(options.body) }),
+    });
+    const text = await response.text();
+    let json: unknown = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return {
+      status: response.status,
+      cacheControl: response.headers.get("cache-control"),
+      text,
+      json,
+    };
+  };
+
+  configureConsentGate({
+    version: "consent-cancel-pair-test",
+    contentDigest: "",
+    due: async (id) => id === tenant && !agreed,
+  });
+
+  try {
+    // Unauthenticated and banned callers remain refused before consent checks.
+    const unauthSingle = await ask(null, "POST", "/api/devices/pair/cancel", {
+      body: { code: singleCode },
+    });
+    expect(unauthSingle.status).toBe(401);
+    expect(unauthSingle.cacheControl).toBe("no-store");
+    const unauthBulk = await ask(
+      null,
+      "POST",
+      "/api/devices/pair/cancel-pending",
+      { body: { confirmAll: true } },
+    );
+    expect(unauthBulk.status).toBe(401);
+    expect(unauthBulk.cacheControl).toBe("no-store");
+    const bannedCancel = await ask(
+      bannedId,
+      "POST",
+      "/api/devices/pair/cancel-pending",
+      { body: { confirmAll: true } },
+    );
+    expect(bannedCancel.status).toBe(403);
+    expect(bannedCancel.json).toEqual({ error: "Authorization required." });
+
+    // Reads stay open and expose only count / latest expiry.
+    const pendingBefore = await ask(
+      tenant,
+      "GET",
+      "/api/devices/pair/pending",
+      {
+        headers: { [EXPECTED_USER_HEADER]: tenant },
+      },
+    );
+    expect(pendingBefore.status).toBe(200);
+    expect(pendingBefore.cacheControl).toBe("no-store");
+    expect((pendingBefore.json as { count: number }).count).toBe(3);
+    for (const secret of [
+      singleCode,
+      bulkOne,
+      bulkTwo,
+      foreignCode,
+      usedCode,
+    ]) {
+      expect(pendingBefore.text).not.toContain(secret);
+    }
+
+    // Minting, status checks, device actions, and unconfirmed bulk cancels stay blocked.
+    for (const [method, path, body] of [
+      ["POST", "/api/devices/pair", undefined],
+      ["POST", "/api/devices/pair/status", { code: singleCode }],
+      ["POST", `/api/devices/${deviceId}/use`, undefined],
+      ["PUT", `/api/devices/${deviceId}/apps/notes/trust`, { trusted: false }],
+      ["POST", "/api/devices/pair/cancel-pending", undefined],
+      ["POST", "/api/devices/pair/cancel-pending", {}],
+      ["POST", "/api/devices/pair/cancel-pending", { confirmAll: false }],
+      ["POST", "/api/devices/pair/cancel-pending", { confirmAll: "true" }],
+      [
+        "POST",
+        "/api/devices/pair/cancel-pending",
+        { confirmAll: true, code: singleCode },
+      ],
+      ["POST", "/api/devices/pair/cancel-pending", [true]],
+    ] as const) {
+      const blocked = await ask(tenant, method, path, { body });
+      expect([method, path, body, blocked.status]).toEqual([
+        method,
+        path,
+        body,
+        403,
+      ]);
+      expect(blocked.json).toEqual({
+        error: CONSENT_DUE_MESSAGE,
+        code: CONSENT_DUE_CODE,
+      });
+    }
+
+    // Another consented user is unaffected.
+    const otherMint = await ask(other, "POST", "/api/devices/pair");
+    expect(otherMint.status).toBe(201);
+
+    // Expected-user mismatches still fail closed with 409 and zero writes.
+    for (const headerName of [EXPECTED_USER_HEADER, "x-expected-user-id"]) {
+      const mismatchSingle = await ask(
+        tenant,
+        "POST",
+        "/api/devices/pair/cancel",
+        {
+          headers: { [headerName]: other },
+          body: { code: singleCode },
+        },
+      );
+      expect(mismatchSingle.status).toBe(409);
+      expect(mismatchSingle.cacheControl).toBe("no-store");
+      expect(mismatchSingle.json).toMatchObject({
+        code: SESSION_ACCOUNT_CHANGED_CODE,
+      });
+
+      const mismatchBulk = await ask(
+        tenant,
+        "POST",
+        "/api/devices/pair/cancel-pending",
+        {
+          headers: { [headerName]: other },
+          body: { confirmAll: true },
+        },
+      );
+      expect(mismatchBulk.status).toBe(409);
+      expect(mismatchBulk.cacheControl).toBe("no-store");
+      expect(mismatchBulk.json).toMatchObject({
+        code: SESSION_ACCOUNT_CHANGED_CODE,
+      });
+    }
+    expect(await store.pairCodeStatus(tenant, tenant, singleCode)).toEqual({
+      state: "waiting",
+    });
+
+    // Malformed single-code cancel returns 400 and touches nothing.
+    const malformed = await ask(tenant, "POST", "/api/devices/pair/cancel", {
+      body: { code: "bad" },
+    });
+    expect(malformed.status).toBe(400);
+    expect(malformed.cacheControl).toBe("no-store");
+
+    // Cross-user single cancel cannot revoke foreign code while consent is due.
+    const crossCancel = await ask(tenant, "POST", "/api/devices/pair/cancel", {
+      body: { code: foreignCode },
+    });
+    expect(crossCancel.status).toBe(204);
+    expect(await store.pairCodeStatus(other, other, foreignCode)).toEqual({
+      state: "waiting",
+    });
+
+    // Single-code cancel revokes only the named own unused code, and replay is idempotent.
+    const singleCancel = await ask(tenant, "POST", "/api/devices/pair/cancel", {
+      headers: { [EXPECTED_USER_HEADER]: tenant },
+      body: { code: singleCode },
+    });
+    expect(singleCancel.status).toBe(204);
+    expect(singleCancel.cacheControl).toBe("no-store");
+    expect(await store.pairCodeStatus(tenant, tenant, singleCode)).toEqual({
+      state: "unavailable",
+    });
+    const singleReplay = await ask(tenant, "POST", "/api/devices/pair/cancel", {
+      body: { code: singleCode },
+    });
+    expect(singleReplay.status).toBe(204);
+    expect(await store.pairCodeStatus(tenant, tenant, bulkOne)).toEqual({
+      state: "waiting",
+    });
+
+    // Bulk cancel revokes the remaining 2 own unused live codes; replay returns 0.
+    const bulkCancel = await ask(
+      tenant,
+      "POST",
+      "/api/devices/pair/cancel-pending",
+      {
+        headers: { [EXPECTED_USER_HEADER]: tenant },
+        body: { confirmAll: true },
+      },
+    );
+    expect(bulkCancel.status).toBe(200);
+    expect(bulkCancel.cacheControl).toBe("no-store");
+    expect(bulkCancel.json).toEqual({ cancelled: 2 });
+    const bulkReplay = await ask(
+      tenant,
+      "POST",
+      "/api/devices/pair/cancel-pending",
+      { body: { confirmAll: true } },
+    );
+    expect(bulkReplay.status).toBe(200);
+    expect(bulkReplay.json).toEqual({ cancelled: 0 });
+    expect((await store.pendingPairCodes(tenant, tenant)).count).toBe(0);
+
+    // Foreign, other-minter, unattributed, used codes, and paired device stay intact.
+    expect(await store.pairCodeStatus(other, other, foreignCode)).toEqual({
+      state: "waiting",
+    });
+    expect(await store.pairCodeStatus(tenant, tenant, usedCode)).toEqual({
+      state: "used",
+      deviceId,
+    });
+    expect(await store.deviceForToken(redeemed.body.token)).toEqual(
+      expect.objectContaining({ tenantId: tenant, deviceId }),
+    );
+    const tenantRows = await runAsTenant(tenant, () =>
+      database
+        .select()
+        .from(devicePairCodes)
+        .where(eq(devicePairCodes.tenantId, tenant)),
+    );
+    const byCode = new Map(tenantRows.map((row) => [row.code, row]));
+    expect(byCode.get(singleCode)?.expiresAt.getTime()).toBe(0);
+    expect(byCode.get(bulkOne)?.expiresAt.getTime()).toBe(0);
+    expect(byCode.get(bulkTwo)?.expiresAt.getTime()).toBe(0);
+    expect(byCode.get(otherMinterCode)?.expiresAt.getTime()).toBeGreaterThan(
+      Date.now(),
+    );
+    expect(byCode.get(unattributedCode)?.expiresAt.getTime()).toBeGreaterThan(
+      Date.now(),
+    );
+
+    // After consent, normal minting, status inspection, single cancel, and bulk cancel all work.
+    agreed = true;
+    const afterMintOne = await ask(tenant, "POST", "/api/devices/pair");
+    expect(afterMintOne.status).toBe(201);
+    const codeOne = (afterMintOne.json as { code: string }).code;
+    const statusOne = await ask(tenant, "POST", "/api/devices/pair/status", {
+      body: { code: codeOne },
+    });
+    expect(statusOne.status).toBe(200);
+    expect(statusOne.json).toEqual({ state: "waiting" });
+    expect(
+      (
+        await ask(tenant, "POST", "/api/devices/pair/cancel", {
+          body: { code: codeOne },
+        })
+      ).status,
+    ).toBe(204);
+    const afterMintTwo = await ask(tenant, "POST", "/api/devices/pair");
+    expect(afterMintTwo.status).toBe(201);
+    const afterBulk = await ask(
+      tenant,
+      "POST",
+      "/api/devices/pair/cancel-pending",
+      { body: { confirmAll: true } },
+    );
+    expect(afterBulk.status).toBe(200);
+    expect(afterBulk.json).toEqual({ cancelled: 1 });
+  } finally {
+    configureConsentGate(undefined);
   }
 });
 

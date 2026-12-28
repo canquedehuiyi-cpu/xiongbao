@@ -39,6 +39,7 @@ const STOPS: readonly (readonly [method: string, path: string])[] = [
   ["POST", "/api/wakerflows/:id/runs/:run/abort"],
   // The computers the work is done on.
   ["DELETE", "/api/devices/:id"],
+  ["POST", "/api/devices/pair/cancel"],
   ["POST", "/api/computers/:bot/computers/stop"],
   ["POST", "/api/host-access/stop"],
   ["DELETE", "/api/host-access/grants/:id"],
@@ -56,6 +57,11 @@ const SWITCHES: readonly {
   /** What else the body may hold: only which one is meant. */
   beside?: readonly string[];
 }[] = [
+  {
+    method: "POST",
+    path: "/api/devices/pair/cancel-pending",
+    says: ["confirmAll", true],
+  },
   {
     method: "PUT",
     path: "/api/routines/:id/enabled",

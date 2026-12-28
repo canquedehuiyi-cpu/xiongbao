@@ -40,6 +40,8 @@ export const ENDS_WORK: readonly Ask[] = [
   ["POST", `/api/wakerflows/${ID}/generate/cancel`, { requestId: OTHER }],
   ["POST", `/api/wakerflows/${ID}/runs/${OTHER}/abort`],
   ["DELETE", `/api/devices/${ID}`],
+  ["POST", "/api/devices/pair/cancel", { code: "bad" }],
+  ["POST", "/api/devices/pair/cancel-pending", { confirmAll: true }],
   ["POST", `/api/computers/${ID}/computers/stop`],
   ["POST", "/api/host-access/stop"],
   ["DELETE", `/api/host-access/grants/${ID}`],
@@ -105,6 +107,19 @@ export const STILL_WAITS: readonly Ask[] = [
   ["POST", `/api/group-pipelines/runs/${ID}/resume`],
   ["POST", `/api/wakerflows/${ID}/runs/${OTHER}/retry`],
   ["POST", `/api/platform/tenants/${ID}/restore`],
+  // Only explicit cancellation of own unused pairing codes is open before consent.
+  ["POST", "/api/devices/pair"],
+  ["POST", "/api/devices/pair/status", { code: "ABCD1234" }],
+  ["POST", "/api/devices/pair/cancel-pending"],
+  ["POST", "/api/devices/pair/cancel-pending", {}],
+  ["POST", "/api/devices/pair/cancel-pending", { confirmAll: false }],
+  ["POST", "/api/devices/pair/cancel-pending", { confirmAll: "true" }],
+  [
+    "POST",
+    "/api/devices/pair/cancel-pending",
+    { confirmAll: true, code: "ABCD1234" },
+  ],
+  ["POST", "/api/devices/pair/cancel-pending", [true]],
   // Another method, or one step further, is another request.
   ["POST", `/api/devices/${ID}`],
   ["PUT", `/api/devices/${ID}/apps/notes/trust`, { trusted: false }],
