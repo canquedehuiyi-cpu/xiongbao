@@ -23,9 +23,17 @@ const loadPage: Leave = (path) => window.location.replace(path);
  * 那个人的。没登录的页面没有。
  */
 let pageUserId: string | undefined;
-let checking: Promise<void> | undefined;
+let sessionLeft = false;
+export type SessionCheckOutcome = "same" | "left" | "unknown";
+let checking: Promise<SessionCheckOutcome> | undefined;
 export type SessionEvent = "lost" | "switched";
 const sessionListeners = new Set<(event: SessionEvent) => void>();
+
+/** Mirrors `SESSION_ACCOUNT_CHANGED_CODE` in server/src/team-bots/routes.ts. */
+export const SESSION_ACCOUNT_CHANGED_CODE = "session_account_changed";
+
+/** The account this page opened for, if SessionWatch is mounted. */
+export const currentPageUserId = (): string | undefined => pageUserId;
 
 /** 在登录失效或换号跳转前收到通知，用于保留当前账号的未发送内容并避免误删或泄露。 */
 export function onSessionEvent(
@@ -38,33 +46,66 @@ export function onSessionEvent(
 }
 
 /** 问一次现在是谁。同时来的几次合成一次；问不到（断网、服务器在重启）就当没问过，页面不动。 */
-export function checkSession(leave: Leave = loadPage): Promise<void> {
+export function checkSession(
+  leave: Leave = loadPage,
+): Promise<SessionCheckOutcome> {
   checking ??= compare(leave).finally(() => {
     checking = undefined;
   });
   return checking;
 }
 
-async function compare(leave: Leave): Promise<void> {
+/**
+ * Confirm the browser session still matches the account this page opened for before sending a
+ * consent revoke/clear request. Fails closed when switched, signed out, or unverifiable, and never
+ * deletes drafts.
+ */
+export async function ensurePageSession(
+  leave: Leave = loadPage,
+): Promise<void> {
+  if (sessionLeft) {
+    throw new RequestError("当前登录账号已变化，请刷新页面后重试。", 409, {
+      code: SESSION_ACCOUNT_CHANGED_CODE,
+    });
+  }
+  if (!pageUserId) return;
+  const outcome = await checkSession(leave);
+  if (outcome === "same") return;
+  if (outcome === "left") {
+    throw new RequestError("当前登录账号已变化，请刷新页面后重试。", 409, {
+      code: SESSION_ACCOUNT_CHANGED_CODE,
+    });
+  }
+  throw new RequestError("没能确认当前登录账号，请稍后再试。", 503);
+}
+
+async function compare(leave: Leave): Promise<SessionCheckOutcome> {
+  if (sessionLeft) return "left";
   const opened = pageUserId;
-  if (!opened) return;
+  if (!opened) return "same";
   let now: AuthenticatedUser | null;
   try {
     now = await currentUser();
   } catch {
-    return;
+    return "unknown";
   }
   // 问的时候这一页已经自己退出或换人了，就不用管。
-  if (now?.id === opened || pageUserId !== opened) return;
+  if (pageUserId !== opened) return sessionLeft ? "left" : "unknown";
+  if (now?.id === opened) return "same";
+  sessionLeft = true;
   const kind: SessionEvent = now ? "switched" : "lost";
   for (const listener of sessionListeners) listener(kind);
   forgetSession();
   clearSkin();
-  if (now) return leave("/");
+  if (now) {
+    leave("/");
+    return "left";
+  }
   const back = safeReturnPath(
     `${window.location.pathname}${window.location.search}`,
   );
   leave(back ? `/sign?redirect=${encodeURIComponent(back)}` : "/sign");
+  return "left";
 }
 
 /** 读写被答 401 时问一次：可能是登录没了，也可能只是那一处不让用，所以不凭 401 直接离开。 */
@@ -77,6 +118,7 @@ export function checkSessionIfRefused(error: unknown): void {
 export function SessionWatch() {
   const queryClient = useQueryClient();
   useEffect(() => {
+    sessionLeft = false;
     pageUserId = queryClient.getQueryData<AuthenticatedUser | null>(
       authKeys.currentUser(),
     )?.id;
@@ -88,6 +130,7 @@ export function SessionWatch() {
     document.addEventListener("visibilitychange", check);
     return () => {
       pageUserId = undefined;
+      sessionLeft = false;
       window.clearInterval(timer);
       window.removeEventListener("focus", check);
       document.removeEventListener("visibilitychange", check);

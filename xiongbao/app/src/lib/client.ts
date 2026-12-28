@@ -26,6 +26,8 @@ export type ClientOptions = {
   fallback?: string;
   /** For the calls a Bot makes on a person's behalf, which are abandoned when the turn is. */
   signal?: AbortSignal;
+  /** Optional extra headers (for example, expected account id on stale-tab guards). */
+  headers?: Record<string, string>;
 };
 
 /** Only this validated refusal data may accompany a RequestError. */
@@ -40,22 +42,36 @@ export type QuotaErrorDetails = Readonly<{
 
 function errorRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
+    ? (value as Record<string, unknown>)
     : undefined;
 }
 
 function quotaDetails(value: unknown): QuotaErrorDetails | undefined {
   const body = errorRecord(value);
-  if (body?.code !== "quota_exceeded" ||
-      (body.metric !== "wakers" && body.metric !== "tasksPerMonth" &&
-       body.metric !== "devices" && body.metric !== "customModels") ||
-      typeof body.used !== "number" || !Number.isFinite(body.used) || body.used < 0 ||
-      typeof body.limit !== "number" || !Number.isFinite(body.limit) || body.limit < 0 ||
-      typeof body.plan !== "string" || body.plan.trim().length === 0 ||
-      body.upgradeUrl !== "/plans") return undefined;
+  if (
+    body?.code !== "quota_exceeded" ||
+    (body.metric !== "wakers" &&
+      body.metric !== "tasksPerMonth" &&
+      body.metric !== "devices" &&
+      body.metric !== "customModels") ||
+    typeof body.used !== "number" ||
+    !Number.isFinite(body.used) ||
+    body.used < 0 ||
+    typeof body.limit !== "number" ||
+    !Number.isFinite(body.limit) ||
+    body.limit < 0 ||
+    typeof body.plan !== "string" ||
+    body.plan.trim().length === 0 ||
+    body.upgradeUrl !== "/plans"
+  )
+    return undefined;
   return Object.freeze({
-    code: "quota_exceeded", metric: body.metric, used: body.used,
-    limit: body.limit, plan: body.plan, upgradeUrl: "/plans",
+    code: "quota_exceeded",
+    metric: body.metric,
+    used: body.used,
+    limit: body.limit,
+    plan: body.plan,
+    upgradeUrl: "/plans",
   });
 }
 
@@ -100,25 +116,34 @@ export function noticeConsent(response: Response): Response {
  */
 export class RequestError extends Error {
   readonly status: number;
+  readonly code: string | undefined;
   readonly quota: QuotaErrorDetails | undefined;
 
   constructor(message: string, status: number, details: unknown = undefined) {
     super(message);
     this.status = status;
+    const code = errorRecord(details)?.code;
+    this.code = typeof code === "string" ? code : undefined;
     this.quota = quotaDetails(details);
   }
 }
 
 /** Every request in this app is authenticated, and every one of them is JSON or nothing. */
 async function send(path: string, options: ClientOptions): Promise<Response> {
+  const headers =
+    options.body === undefined && !options.headers
+      ? undefined
+      : {
+          ...(options.body === undefined
+            ? {}
+            : { "content-type": "application/json" }),
+          ...options.headers,
+        };
   return noticeConsent(
     await fetch(path, {
       method: options.method,
       credentials: "include",
-      headers:
-        options.body === undefined
-          ? undefined
-          : { "content-type": "application/json" },
+      headers,
       body:
         options.body === undefined ? undefined : JSON.stringify(options.body),
       ...(options.signal ? { signal: options.signal } : {}),
@@ -175,7 +200,8 @@ export async function client<T>(
      */
     const body: unknown = await response.json().catch(() => undefined);
     const record = errorRecord(body);
-    const message = typeof record?.error === "string" ? record.error : undefined;
+    const message =
+      typeof record?.error === "string" ? record.error : undefined;
     throw new RequestError(
       message ?? options.fallback ?? "这次请求没成功。",
       response.status,
