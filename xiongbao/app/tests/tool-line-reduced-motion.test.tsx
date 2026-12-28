@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
 import type { Browser, Page } from "playwright-core";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ProgressRow } from "../src/components/channels/progress-row";
 import { ToolLine } from "../src/components/channels/tool-line";
+import { stylesheet } from "./browser-stylesheet";
 
 /**
  * A running step's words pulse slowly, and stay still and readable under reduced motion.
@@ -21,28 +21,14 @@ import { ToolLine } from "../src/components/channels/tool-line";
  *
  * Rendered in a real Chromium, because the cascade of a media query, a layered utility and an
  * unlayered rule is what broke, and only a browser resolves it the way the app's WebView does. The
- * markup is the real components'; the stylesheet is the app's own. The two Tailwind utilities the
- * line wears are declared the way Tailwind v4 emits them, in `@layer utilities`, which an unlayered
- * rule outranks.
+ * markup is the real components'; the stylesheet is the app's own. Build the actual utilities for the
+ * rendered markup so the two distinct label colours and the screen-reader text are styled.
  *
  *   XIONGBAO_APP_BROWSER=1 bun test app/tests/tool-line-reduced-motion.test.tsx
  */
 const asked = process.env.XIONGBAO_APP_BROWSER === "1";
 
-const read = (path: string) =>
-  readFileSync(new URL(path, import.meta.url), "utf8");
-
 const PAGE = `<!doctype html>
-<style>@layer theme, base, components, utilities;</style>
-<style>${read("../src/theme.css")}</style>
-<style>${read("../src/styles.css")}</style>
-<style>
-  @layer utilities {
-    .text-muted-foreground { color: var(--muted-foreground); }
-    .text-sm { font-size: 0.875rem; line-height: 1.25rem; }
-  }
-  body { background: var(--background); color: var(--foreground); font: 16px sans-serif; }
-</style>
 <main>
   <div id="tool-line">${renderToStaticMarkup(
     <ToolLine label="Asked you" detail="Which city should I search?" running>
@@ -52,6 +38,7 @@ const PAGE = `<!doctype html>
   <div id="progress-row">${renderToStaticMarkup(
     <ProgressRow label="Asking Ana…" />,
   )}</div>
+  <span id="running" class="text-foreground/85">running</span>
   <span id="muted" class="text-muted-foreground">muted</span>
 </main>`;
 
@@ -74,6 +61,12 @@ async function open(reducedMotion: "reduce" | "no-preference"): Promise<Page> {
   const page = await browser.newPage();
   await page.emulateMedia({ reducedMotion });
   await page.setContent(PAGE);
+  const classes = await page.evaluate(() =>
+    [...document.querySelectorAll("[class]")].flatMap((el) => [
+      ...el.classList,
+    ]),
+  );
+  await page.addStyleTag({ content: await stylesheet(classes) });
   return page;
 }
 
@@ -106,16 +99,23 @@ describe.skipIf(!asked)("a running step under reduced motion", () => {
         "#muted",
         (probe) => getComputedStyle(probe).color,
       );
+      const running = await page.$eval(
+        "#running",
+        (probe) => getComputedStyle(probe).color,
+      );
+      expect(running).not.toBe(muted);
       const lines = await painted(page);
+      expect(lines.map((line) => line.color)).toEqual([running, muted]);
+      const status = page.locator("#tool-line .tool-line-running .sr-only");
+      expect(await status.count()).toBe(1);
+      expect(await status.textContent()).toBe("进行中");
       expect(lines.map((line) => line.text)).toEqual([
-        "Asked youWhich city should I search?",
+        "Asked youWhich city should I search?进行中",
         "Asking Ana…",
       ]);
       for (const line of lines) {
         expect(line.fill).not.toBe(TRANSPARENT);
         expect(line.fill).toBe(line.color);
-        // The line's own muted tone, not the darker colour of what holds it.
-        expect(line.color).toBe(muted);
         expect(line.background).toBe("none");
         expect(line.animation).toBe("none");
       }

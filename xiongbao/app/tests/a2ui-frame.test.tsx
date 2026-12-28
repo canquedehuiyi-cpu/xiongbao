@@ -8,7 +8,7 @@ import { LIBRARY_SCOPE } from "../../scripts/brand/guard/words";
 /**
  * An interface a Bot draws inside a Card shows one frame in the conversation, not two.
  *
- * The agent SDK draws its own frame, a border and 12px of padding, around every interface in a chat.
+ * The agent SDK draws its own frame, a border and 0.75rem of padding, around every interface in a chat.
  * The catalog's Card draws a border too, and a Bot puts most interfaces in one, so the trip budget
  * the starter task asks for showed a box inside a box with a gap between them. When the interface's
  * top component is a Card that draws a box, the frame gives up its border and padding and the Card
@@ -213,6 +213,17 @@ describe.skipIf(!asked)("the frame around an interface a Bot draws", () => {
   test("a Card on top is the one frame; without one, the frame stays", async () => {
     const page = await open();
     try {
+      // The app sets a 15px root. Keep the SDK's 0.75rem padding and 1px border.
+      const root = await page.evaluate(() =>
+        Number.parseFloat(getComputedStyle(document.documentElement).fontSize),
+      );
+      expect(root).toBe(15);
+      const padding = 0.75 * root;
+      const framed = {
+        bordered: ["frame"],
+        inset: Math.round(1 + padding),
+        padding: `${padding}px`,
+      };
       expect(await frames(page)).toEqual([
         // The trip budget: the Card's border alone, edge to edge with where the frame was.
         {
@@ -228,8 +239,8 @@ describe.skipIf(!asked)("the frame around an interface a Bot draws", () => {
           padding: "0px",
         },
         // Nothing else draws a box, so the frame keeps its border and padding.
-        { surface: "plain", bordered: ["frame"], inset: 13, padding: "12px" },
-        { surface: "section", bordered: ["frame"], inset: 13, padding: "12px" },
+        { surface: "plain", ...framed },
+        { surface: "section", ...framed },
       ]);
       // The budget is the whole interface, drawn: the total adds the three amounts.
       await page.getByText("Total $430").waitFor({ timeout: 4000 });
