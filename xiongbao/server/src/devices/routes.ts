@@ -1,6 +1,7 @@
 import type { MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import { type AuditStore, recordAuditEvent } from "../audit";
+import { checkExpectedUser, EXPECTED_USER_HEADER } from "../auth/expected-user";
 import type { AppVariables } from "../auth/guards";
 import type { QuotaService } from "../quota/limits";
 import { QuotaExceeded } from "../quota/limits";
@@ -99,13 +100,42 @@ export function createDeviceRoutes(
     return context.json({ devices: withBacklog });
   });
 
-  routes.post("/pair", requireUser, async (context) => {
-    const code = await store.mintPairCode(
-      context.var.actor.id,
-      context.var.actor.id,
-    );
-    return context.json({ code: code.code, expiresAt: code.expiresAt }, 201);
-  });
+  /**
+   * Pairing endpoints check both the repository's canonical header (`x-xiongbao-expected-user-id`)
+   * and `x-expected-user-id`, failing closed against the authenticated session actor.
+   */
+  const pairExpectedUserHeaders = [
+    EXPECTED_USER_HEADER,
+    "x-expected-user-id",
+  ] as const;
+
+  const noStore: MiddlewareHandler<Ctx> = async (context, next) => {
+    context.header("Cache-Control", "no-store");
+    await next();
+  };
+
+  const guardPairExpectedUser: MiddlewareHandler<Ctx> = async (
+    context,
+    next,
+  ) => {
+    const refused = checkExpectedUser(context, pairExpectedUserHeaders);
+    if (refused) return refused;
+    await next();
+  };
+
+  routes.post(
+    "/pair",
+    noStore,
+    requireUser,
+    guardPairExpectedUser,
+    async (context) => {
+      const code = await store.mintPairCode(
+        context.var.actor.id,
+        context.var.actor.id,
+      );
+      return context.json({ code: code.code, expiresAt: code.expiresAt }, 201);
+    },
+  );
 
   const parsePairCodeBody = async (context: {
     req: { json: () => Promise<unknown> };
@@ -121,24 +151,28 @@ export function createDeviceRoutes(
     return normalizePairCode((body as { code: unknown }).code);
   };
 
-  routes.post("/pair/cancel", requireUser, async (context) => {
-    const code = await parsePairCodeBody(context);
-    if (!code) return context.json({ error: "配对码格式不正确。" }, 400);
-    await store.cancelPairCode(
-      context.var.actor.id,
-      context.var.actor.id,
-      code,
-    );
-    return context.body(null, 204);
-  });
+  routes.post(
+    "/pair/cancel",
+    noStore,
+    requireUser,
+    guardPairExpectedUser,
+    async (context) => {
+      const code = await parsePairCodeBody(context);
+      if (!code) return context.json({ error: "配对码格式不正确。" }, 400);
+      await store.cancelPairCode(
+        context.var.actor.id,
+        context.var.actor.id,
+        code,
+      );
+      return context.body(null, 204);
+    },
+  );
 
   routes.post(
     "/pair/status",
-    async (context, next) => {
-      context.header("Cache-Control", "no-store");
-      await next();
-    },
+    noStore,
     requireUser,
+    guardPairExpectedUser,
     async (context) => {
       const code = await parsePairCodeBody(context);
       if (!code) return context.json({ error: "配对码格式不正确。" }, 400);

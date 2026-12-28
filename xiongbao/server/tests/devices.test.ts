@@ -25,6 +25,10 @@ import {
 } from "../src/devices/socket";
 import { accountName, createDeviceStore } from "../src/devices/store";
 import { createDelivery } from "../src/tasks/delivery";
+import {
+  EXPECTED_USER_HEADER,
+  SESSION_ACCOUNT_CHANGED_CODE,
+} from "../src/team-bots/routes";
 import { runAsTenant } from "../src/tenant/context";
 import { createLastTurnRoutes } from "../src/threads/last-turn";
 import { createUserPreferencesStore } from "../src/user-preferences";
@@ -2386,6 +2390,310 @@ test("POST /pair/status sees only committed state under concurrent redeem and ca
       );
     }
   }
+});
+
+async function rawPairRequest(
+  app: { request: (input: Request) => Response | Promise<Response> },
+  path: string,
+  init: {
+    body?: string;
+    contentType?: string;
+    headers?: Headers | Record<string, string>;
+  } = {},
+) {
+  const headers = new Headers(init.headers);
+  if (init.contentType !== undefined)
+    headers.set("content-type", init.contentType);
+  const response = await app.request(
+    new Request(`http://xiongbao.test${path}`, {
+      method: "POST",
+      headers,
+      ...(init.body === undefined ? {} : { body: init.body }),
+    }),
+  );
+  const text = await response.text();
+  let json: unknown = null;
+  try {
+    json = JSON.parse(text);
+  } catch {}
+  return {
+    status: response.status,
+    cacheControl: response.headers.get("cache-control"),
+    text,
+    json,
+  };
+}
+
+test("POST /pair, /pair/status, and /pair/cancel reject mismatched or invalid expected-user headers with no-store and zero side effects", async () => {
+  const countCodes = async (scope: string) =>
+    (
+      await runAsTenant(scope, () =>
+        database
+          .select({ code: devicePairCodes.code })
+          .from(devicePairCodes)
+          .where(eq(devicePairCodes.tenantId, scope)),
+      )
+    ).length;
+
+  const liveA = (await call<{ code: string }>(mine, "POST", "/pair")).body.code;
+  const usedA = (await call<{ code: string }>(mine, "POST", "/pair")).body.code;
+  const deviceIdA = `${suite}-expected-user-device-a`;
+  const redeemedA = await call<{ token: string }>(runner, "POST", "/register", {
+    body: {
+      code: usedA,
+      deviceId: deviceIdA,
+      name: "Expected User A",
+      keepsAccountsApart: true,
+    },
+  });
+  expect(redeemedA.status).toBe(201);
+
+  const countABefore = await countCodes(tenant);
+  const countBBefore = await countCodes(other);
+
+  // Both canonical x-xiongbao-expected-user-id and X-Expected-User-Id must fail closed with 409.
+  for (const headerName of [EXPECTED_USER_HEADER, "X-Expected-User-Id"]) {
+    // Mismatched on /pair: B's session expects A -> 409, no code minted for A or B, no identity leak.
+    const mintRefused = await rawPairRequest(theirs, "/pair", {
+      headers: { [headerName]: tenant },
+    });
+    expect(mintRefused.status).toBe(409);
+    expect(mintRefused.cacheControl).toBe("no-store");
+    expect(mintRefused.json).toEqual({
+      error: "当前登录账号已变化，请刷新页面后重试。",
+      code: SESSION_ACCOUNT_CHANGED_CODE,
+    });
+    expect(mintRefused.text).not.toContain(tenant);
+    expect(mintRefused.text).not.toContain(other);
+    expect(await countCodes(tenant)).toBe(countABefore);
+    expect(await countCodes(other)).toBe(countBBefore);
+
+    // Mismatched on /pair/status (including malformed body): 409, never reads or leaks code/deviceId.
+    for (const targetCode of [liveA, usedA, "bad-code"]) {
+      const statusRefused = await rawPairRequest(mine, "/pair/status", {
+        contentType: "application/json",
+        headers: { [headerName]: other },
+        body: JSON.stringify({ code: targetCode }),
+      });
+      expect(statusRefused.status).toBe(409);
+      expect(statusRefused.cacheControl).toBe("no-store");
+      expect(statusRefused.json).toEqual({
+        error: "当前登录账号已变化，请刷新页面后重试。",
+        code: SESSION_ACCOUNT_CHANGED_CODE,
+      });
+      expect(statusRefused.text).not.toContain(tenant);
+      expect(statusRefused.text).not.toContain(other);
+      expect(statusRefused.text).not.toContain(targetCode);
+      expect(statusRefused.text).not.toContain(deviceIdA);
+    }
+
+    // Mismatched on /pair/cancel: A's session expects B (and B's session expects A) -> 409, liveA stays waiting.
+    for (const [app, expected] of [
+      [mine, other],
+      [theirs, tenant],
+    ] as const) {
+      const cancelRefused = await rawPairRequest(app, "/pair/cancel", {
+        contentType: "application/json",
+        headers: { [headerName]: expected },
+        body: JSON.stringify({ code: liveA }),
+      });
+      expect(cancelRefused.status).toBe(409);
+      expect(cancelRefused.cacheControl).toBe("no-store");
+      expect(cancelRefused.json).toEqual({
+        error: "当前登录账号已变化，请刷新页面后重试。",
+        code: SESSION_ACCOUNT_CHANGED_CODE,
+      });
+      expect(cancelRefused.text).not.toContain(tenant);
+      expect(cancelRefused.text).not.toContain(other);
+      expect(cancelRefused.text).not.toContain(liveA);
+    }
+
+    // Confirm liveA is still waiting and uncancelled in PostgreSQL.
+    const [rowA] = await runAsTenant(tenant, () =>
+      database
+        .select()
+        .from(devicePairCodes)
+        .where(eq(devicePairCodes.code, liveA)),
+    );
+    expect(rowA!.usedAt).toBeNull();
+    expect(rowA!.expiresAt.getTime()).toBeGreaterThan(Date.now());
+
+    // Blank / oversized header -> 400 with no-store and zero side effects.
+    for (const badHeader of ["", "   ", "a".repeat(201)]) {
+      for (const [path, body] of [
+        ["/pair", undefined],
+        ["/pair/status", JSON.stringify({ code: liveA })],
+        ["/pair/cancel", JSON.stringify({ code: liveA })],
+      ] as const) {
+        const badRes = await rawPairRequest(mine, path, {
+          ...(body === undefined
+            ? {}
+            : { contentType: "application/json", body }),
+          headers: { [headerName]: badHeader },
+        });
+        expect(badRes.status).toBe(400);
+        expect(badRes.cacheControl).toBe("no-store");
+        expect(badRes.text).not.toContain(liveA);
+        expect(badRes.text).not.toContain(tenant);
+        expect(await countCodes(tenant)).toBe(countABefore);
+      }
+    }
+
+    // Duplicate header values fail closed with 409.
+    const dupHeaders = new Headers();
+    dupHeaders.append(headerName, tenant);
+    dupHeaders.append(headerName, other);
+    const dupRes = await rawPairRequest(mine, "/pair", { headers: dupHeaders });
+    expect(dupRes.status).toBe(409);
+    expect(dupRes.cacheControl).toBe("no-store");
+    expect(await countCodes(tenant)).toBe(countABefore);
+  }
+
+  // Conflicting canonical + alias headers fail closed (even if one matches or the other is blank).
+  const mismatchAndMatch = await rawPairRequest(mine, "/pair", {
+    headers: {
+      [EXPECTED_USER_HEADER]: tenant,
+      "X-Expected-User-Id": other,
+    },
+  });
+  expect(mismatchAndMatch.status).toBe(409);
+  expect(mismatchAndMatch.cacheControl).toBe("no-store");
+  expect(await countCodes(tenant)).toBe(countABefore);
+
+  const blankAndMismatch = await rawPairRequest(mine, "/pair", {
+    headers: {
+      [EXPECTED_USER_HEADER]: "   ",
+      "X-Expected-User-Id": other,
+    },
+  });
+  expect(blankAndMismatch.status).toBe(409);
+  expect(blankAndMismatch.cacheControl).toBe("no-store");
+  expect(await countCodes(tenant)).toBe(countABefore);
+
+  const matchAndBlank = await rawPairRequest(mine, "/pair/cancel", {
+    contentType: "application/json",
+    headers: {
+      [EXPECTED_USER_HEADER]: tenant,
+      "X-Expected-User-Id": "   ",
+    },
+    body: JSON.stringify({ code: liveA }),
+  });
+  expect(matchAndBlank.status).toBe(400);
+  expect(matchAndBlank.cacheControl).toBe("no-store");
+
+  // Unauthenticated callers cannot use either header to bypass auth.
+  const unauthed = createDeviceRoutes(store, async (context) =>
+    context.json({ error: "Unauthorized." }, 401),
+  );
+  for (const headerName of [EXPECTED_USER_HEADER, "X-Expected-User-Id"]) {
+    for (const [path, body] of [
+      ["/pair", undefined],
+      ["/pair/status", JSON.stringify({ code: liveA })],
+      ["/pair/cancel", JSON.stringify({ code: liveA })],
+    ] as const) {
+      const denied = await rawPairRequest(unauthed, path, {
+        ...(body === undefined
+          ? {}
+          : { contentType: "application/json", body }),
+        headers: { [headerName]: tenant },
+      });
+      expect(denied.status).toBe(401);
+      expect(denied.cacheControl).toBe("no-store");
+      expect(denied.text).not.toContain(liveA);
+      expect(denied.text).not.toContain(tenant);
+    }
+  }
+  expect(await countCodes(tenant)).toBe(countABefore);
+
+  // Matching header for B still cannot read or cancel A's code.
+  const crossStatus = await rawPairRequest(theirs, "/pair/status", {
+    contentType: "application/json",
+    headers: { "X-Expected-User-Id": other },
+    body: JSON.stringify({ code: liveA }),
+  });
+  expect(crossStatus.status).toBe(200);
+  expect(crossStatus.cacheControl).toBe("no-store");
+  expect(crossStatus.json).toEqual({ state: "unavailable" });
+  expect(crossStatus.text).not.toContain(liveA);
+
+  const crossCancel = await rawPairRequest(theirs, "/pair/cancel", {
+    contentType: "application/json",
+    headers: { [EXPECTED_USER_HEADER]: other },
+    body: JSON.stringify({ code: liveA }),
+  });
+  expect(crossCancel.status).toBe(204);
+  expect(crossCancel.cacheControl).toBe("no-store");
+  expect(crossCancel.text).toBe("");
+
+  const stillWaiting = await rawPairRequest(mine, "/pair/status", {
+    contentType: "application/json",
+    headers: { [EXPECTED_USER_HEADER]: `  ${tenant}  ` },
+    body: JSON.stringify({ code: liveA }),
+  });
+  expect(stillWaiting.status).toBe(200);
+  expect(stillWaiting.cacheControl).toBe("no-store");
+  expect(stillWaiting.json).toEqual({ state: "waiting" });
+});
+
+test("POST /pair, /pair/status, and /pair/cancel work for matching headers and legacy callers without headers with no-store", async () => {
+  // Matching canonical and alias headers follow the normal lifecycle.
+  for (const headerName of [EXPECTED_USER_HEADER, "X-Expected-User-Id"]) {
+    const minted = await rawPairRequest(mine, "/pair", {
+      headers: { [headerName]: tenant },
+    });
+    expect(minted.status).toBe(201);
+    expect(minted.cacheControl).toBe("no-store");
+    const { code } = minted.json as { code: string };
+
+    const waiting = await rawPairRequest(mine, "/pair/status", {
+      contentType: "application/json",
+      headers: { [headerName]: tenant },
+      body: JSON.stringify({ code }),
+    });
+    expect(waiting.status).toBe(200);
+    expect(waiting.cacheControl).toBe("no-store");
+    expect(waiting.json).toEqual({ state: "waiting" });
+
+    const cancelled = await rawPairRequest(mine, "/pair/cancel", {
+      contentType: "application/json",
+      headers: { [headerName]: tenant },
+      body: JSON.stringify({ code }),
+    });
+    expect(cancelled.status).toBe(204);
+    expect(cancelled.cacheControl).toBe("no-store");
+    expect(cancelled.text).toBe("");
+
+    const unavailable = await rawPairRequest(mine, "/pair/status", {
+      contentType: "application/json",
+      headers: { [headerName]: tenant },
+      body: JSON.stringify({ code }),
+    });
+    expect(unavailable.status).toBe(200);
+    expect(unavailable.cacheControl).toBe("no-store");
+    expect(unavailable.json).toEqual({ state: "unavailable" });
+  }
+
+  // Legacy callers omitting the header keep working and receive Cache-Control: no-store.
+  const legacyMinted = await rawPairRequest(mine, "/pair");
+  expect(legacyMinted.status).toBe(201);
+  expect(legacyMinted.cacheControl).toBe("no-store");
+  const { code: legacyCode } = legacyMinted.json as { code: string };
+
+  const legacyWaiting = await rawPairRequest(mine, "/pair/status", {
+    contentType: "application/json",
+    body: JSON.stringify({ code: legacyCode }),
+  });
+  expect(legacyWaiting.status).toBe(200);
+  expect(legacyWaiting.cacheControl).toBe("no-store");
+  expect(legacyWaiting.json).toEqual({ state: "waiting" });
+
+  const legacyCancel = await rawPairRequest(mine, "/pair/cancel", {
+    contentType: "application/json",
+    body: JSON.stringify({ code: legacyCode }),
+  });
+  expect(legacyCancel.status).toBe(204);
+  expect(legacyCancel.cacheControl).toBe("no-store");
+  expect(legacyCancel.text).toBe("");
 });
 
 afterAll(async () => {

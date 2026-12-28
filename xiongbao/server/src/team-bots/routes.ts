@@ -1,7 +1,12 @@
-import { type Context, Hono, type MiddlewareHandler } from "hono";
+import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import { OwnerlessBotPrivateError } from "../agents/profile-store";
 import type { AdminScope } from "../auth/admin-scope";
+import {
+  checkExpectedUser,
+  EXPECTED_USER_HEADER,
+  SESSION_ACCOUNT_CHANGED_CODE,
+} from "../auth/expected-user";
 import type { AppVariables } from "../auth/guards";
 import { capabilityFor, isPersonTenant } from "../tenant/context";
 import {
@@ -11,26 +16,7 @@ import {
   type TeamBots,
 } from "./team-bots";
 
-/** Optional header sent by newer browser pages so a stale tab cannot revoke or clear another account's consents. */
-export const EXPECTED_USER_HEADER = "x-xiongbao-expected-user-id";
-export const SESSION_ACCOUNT_CHANGED_CODE = "session_account_changed";
-
-function checkExpectedUser(context: Context<{ Variables: AppVariables }>) {
-  const raw = context.req.header(EXPECTED_USER_HEADER);
-  if (raw === undefined) return undefined;
-  const expected = raw.trim();
-  if (!expected || expected.length > 200)
-    return context.json({ error: "Expected account header is invalid." }, 400);
-  if (expected !== context.var.actor.id)
-    return context.json(
-      {
-        error: "当前登录账号已变化，请刷新页面后重试。",
-        code: SESSION_ACCOUNT_CHANGED_CODE,
-      },
-      409,
-    );
-  return undefined;
-}
+export { EXPECTED_USER_HEADER, SESSION_ACCOUNT_CHANGED_CODE };
 
 export function createTeamBotRoutes(
   teamBots: TeamBots,
