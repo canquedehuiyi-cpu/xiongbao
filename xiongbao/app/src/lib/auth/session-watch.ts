@@ -16,6 +16,8 @@ const CHECK_EVERY_MS = 20_000;
 const SESSION_CHANNEL_NAME = "xiongbao:session";
 const SESSION_STORAGE_SIGNAL = "xiongbao:session-check";
 const SESSION_CHECK_MESSAGE = "check";
+const SESSION_NUDGE_ID_PATTERN = /^\d+:\d+:[a-z0-9]{1,16}$/;
+const MAX_SEEN_NUDGES = 32;
 
 /** 离开用整页加载，不用站内跳转：内存里上一个人的内容、连接和没答完的对话一起丢掉。 */
 type Leave = (path: string) => void;
@@ -31,6 +33,7 @@ let checkSeq = 0;
 let recheckQueued = false;
 let signalTick = 0;
 let activeChannel: BroadcastChannel | null = null;
+const seenNudges = new Set<string>();
 export type SessionCheckOutcome = "same" | "left" | "unknown";
 let checking: Promise<SessionCheckOutcome> | undefined;
 export type SessionEvent = "lost" | "switched";
@@ -52,36 +55,67 @@ export function onSessionEvent(
   };
 }
 
+function nextNudgeId(): string {
+  signalTick += 1;
+  const rand = Math.random().toString(36).slice(2, 10) || "0";
+  return `${Date.now()}:${signalTick}:${rand}`;
+}
+
+function markNudgeSeen(id: string): boolean {
+  if (seenNudges.has(id)) return false;
+  seenNudges.add(id);
+  if (seenNudges.size > MAX_SEEN_NUDGES) {
+    const oldest = seenNudges.values().next().value;
+    if (oldest !== undefined) seenNudges.delete(oldest);
+  }
+  return true;
+}
+
+function parseBroadcastNudge(data: unknown): { id: string | null } | null {
+  if (data === SESSION_CHECK_MESSAGE) return { id: null };
+  if (data === null || typeof data !== "object" || Array.isArray(data))
+    return null;
+  const record = data as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (
+    keys.length === 2 &&
+    record.type === SESSION_CHECK_MESSAGE &&
+    typeof record.id === "string" &&
+    SESSION_NUDGE_ID_PATTERN.test(record.id)
+  ) {
+    return { id: record.id };
+  }
+  return null;
+}
+
 /**
  * Notify other same-origin tabs after a successful sign-in or sign-out so they re-verify `/api/me`
- * promptly. Carries no credentials, identity, or user data, and never triggers sign-out or deletion
- * by itself.
+ * promptly. Emits on both BroadcastChannel and localStorage with the same ephemeral non-identity
+ * nonce so heterogeneous tabs receive it and deduplicate duplicate delivery. Never carries
+ * credentials, identity, or user data, and never triggers sign-out or deletion by itself.
  */
 export function notifySessionChanged(): void {
   if (typeof window === "undefined") return;
+  const id = nextNudgeId();
   if (typeof BroadcastChannel === "function") {
     try {
+      const payload = { type: SESSION_CHECK_MESSAGE, id };
       if (activeChannel) {
-        activeChannel.postMessage(SESSION_CHECK_MESSAGE);
-        return;
+        activeChannel.postMessage(payload);
+      } else {
+        const channel = new BroadcastChannel(SESSION_CHANNEL_NAME);
+        try {
+          channel.postMessage(payload);
+        } finally {
+          channel.close();
+        }
       }
-      const channel = new BroadcastChannel(SESSION_CHANNEL_NAME);
-      try {
-        channel.postMessage(SESSION_CHECK_MESSAGE);
-      } finally {
-        channel.close();
-      }
-      return;
     } catch {
-      // Restricted context or unsupported BroadcastChannel: fall back to storage event.
+      // BroadcastChannel unavailable or postMessage failed; still try localStorage below.
     }
   }
   try {
-    signalTick += 1;
-    window.localStorage.setItem(
-      SESSION_STORAGE_SIGNAL,
-      `${Date.now()}:${signalTick}`,
-    );
+    window.localStorage.setItem(SESSION_STORAGE_SIGNAL, id);
   } catch {
     // Storage disabled/full: other tabs still fall back to focus, visibilitychange, and polling.
   }
@@ -97,30 +131,41 @@ function requestSessionRecheck(): void {
 }
 
 function listenForSessionNudge(onNudge: () => void): () => void {
+  let closeChannel: (() => void) | undefined;
   if (typeof BroadcastChannel === "function") {
     try {
       const channel = new BroadcastChannel(SESSION_CHANNEL_NAME);
       activeChannel = channel;
       const onMessage = (event: MessageEvent) => {
-        if (event.data === SESSION_CHECK_MESSAGE) onNudge();
+        const parsed = parseBroadcastNudge(event.data);
+        if (!parsed) return;
+        if (parsed.id !== null && !markNudgeSeen(parsed.id)) return;
+        onNudge();
       };
       channel.addEventListener("message", onMessage);
-      return () => {
+      closeChannel = () => {
         channel.removeEventListener("message", onMessage);
         channel.close();
         if (activeChannel === channel) activeChannel = null;
       };
     } catch {
-      // Fall back to storage event below.
+      // Restricted BroadcastChannel: storage listener below still runs.
     }
   }
   const onStorage = (event: StorageEvent) => {
-    if (event.key !== SESSION_STORAGE_SIGNAL || event.newValue === null) return;
+    if (
+      event.key !== SESSION_STORAGE_SIGNAL ||
+      typeof event.newValue !== "string" ||
+      !SESSION_NUDGE_ID_PATTERN.test(event.newValue)
+    )
+      return;
     if (event.storageArea && event.storageArea !== window.localStorage) return;
+    if (!markNudgeSeen(event.newValue)) return;
     onNudge();
   };
   window.addEventListener("storage", onStorage);
   return () => {
+    closeChannel?.();
     window.removeEventListener("storage", onStorage);
   };
 }
@@ -217,6 +262,7 @@ export function SessionWatch() {
   useEffect(() => {
     sessionLeft = false;
     recheckQueued = false;
+    seenNudges.clear();
     pageUserId = queryClient.getQueryData<AuthenticatedUser | null>(
       authKeys.currentUser(),
     )?.id;
@@ -232,6 +278,7 @@ export function SessionWatch() {
       pageUserId = undefined;
       sessionLeft = false;
       recheckQueued = false;
+      seenNudges.clear();
       window.clearInterval(timer);
       stopNudge();
       window.removeEventListener("focus", check);
