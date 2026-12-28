@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
-import { CopilotKitProvider } from "@copilotkit/react-core/v2";
+import { CopilotKitProvider as ChatRuntimeProvider } from "@copilotkit/react-core/v2";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render } from "@testing-library/react";
@@ -137,7 +137,7 @@ test("do not compete with access cards, pending decisions, or errors", () => {
   for (const name of ["offer_connect_computer", "show_app_access"]) {
     const view = render(
       <QueryClientProvider client={queryClient}>
-        <CopilotKitProvider>
+        <ChatRuntimeProvider>
           <ConversationView
             channelId="c"
             messages={[
@@ -157,7 +157,7 @@ test("do not compete with access cards, pending decisions, or errors", () => {
             ]}
             onSubmit={() => {}}
           />
-        </CopilotKitProvider>
+        </ChatRuntimeProvider>
       </QueryClientProvider>,
     );
     expect(prompt(view)).toBeNull();

@@ -75,7 +75,7 @@ async function verifyPairingSession(
 
 function pairingHeaders(session: PairingSession | undefined) {
   const expected = session?.userId ?? currentPageUserId();
-  return expected ? { "X-Expected-User-Id": expected } : undefined;
+  return expected ? { "x-xiongbao-expected-user-id": expected } : undefined;
 }
 
 export function mintPairCodeMutationOptions(timeoutMs = MINT_TIMEOUT_MS) {

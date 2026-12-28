@@ -2130,7 +2130,7 @@ test("viewport declined bar stays reachable when the declined card is scrolled o
   });
   const view = render(
     <QueryClientProvider client={queryClient}>
-      <ChatRuntimeProvider runtimeUrl="http://localhost/api/copilotkit">
+      <ChatRuntimeProvider runtimeUrl="http://localhost/api/runtime">
         <RouterProvider router={router} />
       </ChatRuntimeProvider>
     </QueryClientProvider>,

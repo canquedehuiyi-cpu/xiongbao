@@ -959,7 +959,12 @@ test("暂不 while the employee is still talking, then the computer comes online
   await pause();
   expect(words()).toHaveLength(1);
   expect(cardOf(view)).toContain("你点过「暂不」");
-  await user.click(view.getByRole("button", { name: "重新选择" }));
+  // The off-screen reminder can offer the same action. Exercise this card's own control.
+  const card = view.container.querySelector<HTMLElement>(
+    "[data-connect-computer]",
+  );
+  if (!card) throw new Error("The declined computer card disappeared");
+  await user.click(within(card).getByRole("button", { name: "重新选择" }));
   await user.click(await view.findByRole("button", { name: "用它继续" }));
   await waitFor(() => expect(words().at(-1)).toBe(COMPUTER_READY_MESSAGE));
 }, 20_000);

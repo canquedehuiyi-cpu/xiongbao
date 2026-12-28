@@ -72,10 +72,17 @@ export function MyDevices() {
    * reloading it, drops the local view. Explicit cancellation invalidates unused codes on the server.
    */
   const [pairing, setPairing] = useState<IssuedPairing | null>(null);
+  const [pairingConflict, setPairingConflict] = useState(false);
   const clearPairingSession = useCallback(() => {
     setPairing(null);
     mintResetRef.current();
   }, []);
+  // A 409 can reach us just as the follow-up session read loses the network.
+  // Hide the credential immediately and keep an actionable explanation until reload.
+  const handlePairingConflict = useCallback(() => {
+    clearPairingSession();
+    setPairingConflict(true);
+  }, [clearPairingSession]);
   useEffect(() => onSessionEvent(clearPairingSession), [clearPairingSession]);
   /** 这个页面开在设备端里时，眼前这台电脑；普通浏览器里没有。 */
   const here = useThisComputer();
@@ -104,7 +111,7 @@ export function MyDevices() {
         setPairing(minted);
       },
       onError: (err) => {
-        if (isSessionChangedError(err)) clearPairingSession();
+        if (isSessionChangedError(err)) handlePairingConflict();
       },
     });
   };
@@ -115,6 +122,21 @@ export function MyDevices() {
     devices.error ??
     (mint.error && !isSessionChangedError(mint.error) ? mint.error : null);
   const none = devicesReady && list.length === 0;
+
+  if (pairingConflict) {
+    return (
+      <PageSection id="my-devices" title="我的设备">
+        <div className="mt-4 grid justify-items-start gap-3 text-sm">
+          <p role="alert">
+            登录账号可能已切换，配对已暂停。请刷新页面，确认账号后再连接。之前生成的配对码在过期前可能仍然有效，请勿分享。
+          </p>
+          <Button size="sm" onClick={() => window.location.reload()}>
+            刷新页面
+          </Button>
+        </div>
+      </PageSection>
+    );
+  }
 
   return (
     <PageSection
@@ -195,7 +217,7 @@ export function MyDevices() {
                 queryKey: deviceKeys.list(),
               });
             }}
-            onSessionInvalidated={clearPairingSession}
+            onSessionInvalidated={handlePairingConflict}
             pairing={pairing}
           />
         ) : full ? (
@@ -254,6 +276,17 @@ export function MyDevices() {
           <p className="text-destructive text-sm" role="alert">
             {error.message}
           </p>
+        ) : null}
+        {devices.isError ? (
+          <Button
+            className="self-start"
+            disabled={devices.isFetching}
+            onClick={() => void devices.refetch()}
+            size="sm"
+            variant="outline"
+          >
+            {devices.isFetching ? "正在读取设备…" : "重新读取设备"}
+          </Button>
         ) : null}
       </div>
     </PageSection>
@@ -544,7 +577,12 @@ function PairingCard({
   const terminal = result.state === "used" || result.state === "unavailable";
 
   // A different window can pair another device while this code is still active.
-  // Refresh on a change to the list, but take proof of use only from the signed-in issuer's code.
+  // Only a new or repeated pairing needs an early check. Heartbeats must not
+  // abort a slow status request. Only the issuer's code proves a match.
+  const pairings = list
+    .map(({ deviceId, pairedAt }) => JSON.stringify([deviceId, pairedAt]))
+    .sort()
+    .join(",");
   useEffect(() => {
     if (terminal || cancel === "waiting") return;
     if (!isPairingSessionCurrent(pairing.session)) {
@@ -573,7 +611,7 @@ function PairingCard({
         setResult({ state: "unknown" });
       }
       const remaining = Date.parse(pairing.expiresAt) - Date.now();
-      const next = list.length ? 10000 : 15000;
+      const next = pairings ? 10000 : 15000;
       alarm = setTimeout(
         check,
         remaining > 0 ? Math.min(next, remaining + 200) : next,
@@ -584,7 +622,7 @@ function PairingCard({
       watch.abort();
       clearTimeout(alarm);
     };
-  }, [cancel, list, onSessionInvalidated, pairing, terminal]);
+  }, [cancel, pairings, onSessionInvalidated, pairing, terminal]);
 
   useEffect(() => {
     if (card.current) {

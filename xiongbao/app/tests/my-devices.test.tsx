@@ -1451,7 +1451,10 @@ test("a signed-in device can reach the local service even when the browser repor
       return Response.json({ user: { id: "local-user" } });
     }
     if (url.startsWith("/api/devices/pair")) {
-      writes.push([url, new Headers(init?.headers).get("X-Expected-User-Id")]);
+      writes.push([
+        url,
+        new Headers(init?.headers).get("X-Xiongbao-Expected-User-Id"),
+      ]);
     }
     if (url === "/api/devices/pair") {
       return Response.json(
@@ -1501,4 +1504,139 @@ test("a signed-in device can reach the local service even when the browser repor
     if (online) Object.defineProperty(window.navigator, "onLine", online);
     else delete (window.navigator as { onLine?: boolean }).onLine;
   }
+});
+
+test("a conflicting account followed by an unreachable session hides the code and gives a safe next step", async () => {
+  const { SessionWatch } = await import("@/lib/auth/session-watch");
+  for (const operation of ["", "/status", "/cancel"]) {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    client.setQueryData(authKeys.currentUser(), { id: "local-user" });
+    client.setQueryData(deviceKeys.list(), []);
+    client.setQueryData(deploymentKeys.capabilities(), {
+      employeesRunOn: "device",
+    });
+    let conflict = false;
+    let probes = 0;
+    let writes = 0;
+    globalThis.fetch = (async (path) => {
+      const url = String(path);
+      if (url === "/api/me") {
+        if (conflict) {
+          probes++;
+          throw new TypeError("offline");
+        }
+        return Response.json({ user: { id: "local-user" } });
+      }
+      if (url.startsWith("/api/devices/pair")) {
+        writes++;
+        if (url === `/api/devices/pair${operation}`) {
+          conflict = true;
+          return Response.json(
+            { code: "session_account_changed", error: "test-only" },
+            { status: 409 },
+          );
+        }
+        if (url.endsWith("/status")) return Response.json({ state: "waiting" });
+        return Response.json(
+          {
+            code: "K7M2QP4R",
+            expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          },
+          { status: 201 },
+        );
+      }
+      return Response.json({ devices: [] });
+    }) as typeof fetch;
+    const view = render(
+      <QueryClientProvider client={client}>
+        <SessionWatch />
+        <MyDevices />
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+    await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+    if (operation === "/cancel") {
+      await user.click(await view.findByRole("button", { name: "取消配对" }));
+    }
+    await waitFor(() => expect(probes).toBeGreaterThan(0));
+    const alert = await view.findByRole("alert");
+    expect(alert.textContent).toContain("账号");
+    expect(alert.textContent).toContain("过期");
+    expect(alert.textContent).not.toContain("K7M2QP4R");
+    expect(view.queryByText("K7M2QP4R")).toBeNull();
+    expect(view.getByRole("button", { name: "刷新页面" })).toBeTruthy();
+    expect(view.queryByRole("button", { name: "配对一台电脑" })).toBeNull();
+    expect(writes).toBe(operation === "" ? 1 : operation === "/status" ? 2 : 3);
+    cleanup();
+  }
+});
+
+test("a heartbeat alone does not restart the check for this pairing code", async () => {
+  const { view, queryClient, status } = draw([studio]);
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  const statusReads = () =>
+    calls.filter((call) => call.path.endsWith("/pair/status")).length;
+  await user.click(await view.findByRole("button", { name: "配对另一台电脑" }));
+  await waitFor(() => expect(statusReads()).toBe(1));
+  const refreshed = {
+    ...studio,
+    lastSeenAt: new Date(Date.now() + 3000).toISOString(),
+  };
+  await act(async () => {
+    queryClient.setQueryData(deviceKeys.list(), [refreshed]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+  expect(statusReads()).toBe(1);
+  status.value = { state: "used", deviceId: studio.deviceId };
+  queryClient.setQueryData(deviceKeys.list(), [
+    { ...refreshed, pairedAt: new Date().toISOString() },
+  ]);
+  await view.findByText("「Studio desktop」已经连接，可以用了。");
+  expect(statusReads()).toBe(2);
+});
+
+test("device read failure gives one safe retry without minting a code", async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  client.setQueryData(deploymentKeys.capabilities(), {
+    employeesRunOn: "cloud",
+  });
+  const writes: string[] = [];
+  let reads = 0;
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  globalThis.fetch = (async (path, init) => {
+    if ((init?.method ?? "GET") !== "GET") writes.push(String(path));
+    if (String(path) === "/api/devices") {
+      reads++;
+      if (reads === 1) return new Response(null, { status: 503 });
+      await pending;
+      return Response.json({ devices: [] });
+    }
+    return Response.json({});
+  }) as typeof fetch;
+  const view = render(
+    <QueryClientProvider client={client}>
+      <MyDevices />
+    </QueryClientProvider>,
+  );
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  const retry = await view.findByRole("button", { name: "重新读取设备" });
+  expect(view.queryByRole("button", { name: "配对一台电脑" })).toBeNull();
+  await user.click(retry);
+  await waitFor(() => expect(reads).toBe(2));
+  expect(view.queryByRole("button", { name: "配对一台电脑" })).toBeNull();
+  await act(async () => finish());
+  expect(
+    await view.findByRole("button", { name: "配对一台电脑" }),
+  ).toBeTruthy();
+  expect(view.queryByRole("alert")).toBeNull();
+  expect(view.queryByRole("button", { name: "重新读取设备" })).toBeNull();
+  expect(reads).toBe(2);
+  expect(writes).toEqual([]);
 });
