@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RemoveDevice } from "@/components/devices/remove-device";
 import { PageSection } from "@/components/layout/page-shell";
 import { Button } from "@/components/ui/button";
@@ -10,6 +10,7 @@ import { deploymentCapabilitiesQueryOptions } from "@/lib/deployment/queries";
 import { deviceAbilities } from "@/lib/devices/abilities";
 import { deviceCalled, deviceFacts, noneChosen } from "@/lib/devices/facts";
 import {
+  cancelPairCode,
   chooseDeviceMutationOptions,
   mintPairCodeMutationOptions,
   reviewDeviceActionMutationOptions,
@@ -63,7 +64,7 @@ export function MyDevices() {
    *
    * It is a credential that admits a machine, and it is good for one pairing; caching it would let it
    * outlive the screen it was minted on and be served again by a cache hit. Leaving this screen, or
-   * reloading it, drops it — which is the same lifetime the code has on the server.
+   * reloading it, drops the local view. Explicit cancellation invalidates unused codes on the server.
    */
   const [pairing, setPairing] = useState<Pairing | null>(null);
   /** 这个页面开在设备端里时，眼前这台电脑；普通浏览器里没有。 */
@@ -90,14 +91,16 @@ export function MyDevices() {
 
   const startPairing = () =>
     mint.mutate(undefined, {
-      onSuccess: (minted) =>
+      onSuccess: (minted) => {
+        mint.reset();
         setPairing({
           ...minted,
           before: pairedAtById(
             queryClient.getQueryData<RegisteredDevice[]>(deviceKeys.list()) ??
               [],
           ),
-        }),
+        });
+      },
     });
 
   /** 有电脑，还没有选员工用哪一台：服务器不替人选，先说清楚，再给按钮。 */
@@ -165,7 +168,7 @@ export function MyDevices() {
             unsaid={unsaid}
           />
         ))}
-        {none && !connectHere ? (
+        {none && !connectHere && !pairing ? (
           <p className="text-muted-foreground text-sm">
             {employeesRunOn === "device"
               ? "还没有连接电脑。可以先聊天，要员工动手做事时再连接一台。"
@@ -177,7 +180,12 @@ export function MyDevices() {
           <PairingCard
             joined={joined}
             list={list}
-            onClose={() => setPairing(null)}
+            onClose={() => {
+              setPairing(null);
+              void queryClient.invalidateQueries({
+                queryKey: deviceKeys.list(),
+              });
+            }}
             pairing={pairing}
           />
         ) : full ? (
@@ -191,7 +199,7 @@ export function MyDevices() {
               disabled={mint.isPending}
               onClick={startPairing}
               size="sm"
-              variant={none && !connectHere ? "default" : "outline"}
+              variant={none && !connectHere && !pairing ? "default" : "outline"}
             >
               {mint.isPending
                 ? "正在生成配对码…"
@@ -408,9 +416,9 @@ function CopyValue({ label, value }: { label: string; value: string }) {
   return (
     <>
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className="flex flex-wrap items-center gap-2">
+      <dd className="flex min-w-0 items-center justify-between gap-2 sm:justify-start">
         {/* 单独一个元素只装这个值：设备端的配对码一栏不收带空格的内容。 */}
-        <code className="break-all rounded bg-foreground/5 px-1.5 py-0.5 font-mono">
+        <code className="min-w-0 break-all rounded bg-foreground/5 px-1.5 py-0.5 font-mono">
           {value}
         </code>
         <Button
@@ -441,6 +449,26 @@ function PairingCard({
   const download = useQuery(deploymentCapabilitiesQueryOptions()).data
     ?.deviceDownloadUrl;
   const isAdmin = useQuery(currentUserQueryOptions()).data?.role === "admin";
+  const [cancel, setCancel] = useState<"idle" | "waiting" | "failed">("idle");
+  const card = useRef<HTMLFieldSetElement>(null);
+  // Once the person presses pair the button is gone. Move to the instructions, not the page top.
+  useEffect(() => {
+    if (!joined && card.current) {
+      card.current.focus({ preventScroll: true });
+      card.current.scrollIntoView?.({ block: "start" });
+    }
+  }, [joined]);
+  async function stopPairing() {
+    if (cancel === "waiting") return;
+    setCancel("waiting");
+    try {
+      await cancelPairCode(pairing.code);
+    } catch {
+      setCancel("failed");
+      return;
+    }
+    onClose();
+  }
   if (joined) {
     const used = list.find((device) => device.inUse);
     return (
@@ -469,8 +497,13 @@ function PairingCard({
   }
   const device = `${productName()} 设备端`;
   return (
-    <div className="grid gap-3 rounded-lg border border-border bg-card p-4 text-sm">
-      <p className="font-medium">在要连接的那台电脑上做这三步：</p>
+    <fieldset
+      ref={card}
+      tabIndex={-1}
+      aria-label="连接电脑"
+      className="grid min-w-0 grid-cols-1 gap-3 rounded-lg border border-border bg-card p-3 text-sm md:p-4"
+    >
+      <p className="font-medium">在要连接的电脑上操作</p>
       <ol className="list-decimal space-y-1.5 pl-5">
         <li>
           打开「{device}」。还没有安装，就
@@ -491,20 +524,9 @@ function PairingCard({
             "找管理员要安装包，装好再打开。"
           )}
         </li>
-        <li>
-          点开「用配对码连接」。
-          <span className="text-muted-foreground">
-            旧版没有这一行，直接填就行。那台电脑已经连接过别处的，要先点「更换服务器」，新版收在「高级」里。
-          </span>
-        </li>
+        <li>点开「用配对码连接」。</li>
         <li>填上下面两项，点「配对」。</li>
       </ol>
-      {isAdmin && !download ? (
-        <p className="text-muted-foreground">
-          你是管理员：在服务器上设置 XIONGBAO_DEVICE_DOWNLOAD_URL
-          以后，这里会直接给出下载入口。
-        </p>
-      ) : null}
       {/*
        * The two fields the desktop app asks for, each on its own.
        *
@@ -513,7 +535,7 @@ function PairingCard({
        * with a space in it. The app is how a person pairs now; the command stays below for a
        * machine that runs the runner from a checkout.
        */}
-      <dl className="grid grid-cols-[auto_1fr] items-center gap-x-3 gap-y-2">
+      <dl className="grid min-w-0 grid-cols-1 items-center gap-x-3 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)] sm:gap-y-2">
         <CopyValue label="服务器地址" value={window.location.origin} />
         <CopyValue label="配对码" value={pairing.code} />
       </dl>
@@ -523,8 +545,41 @@ function PairingCard({
           hour: "2-digit",
           minute: "2-digit",
         })}{" "}
-        前有效，只能用一次。那台电脑连上后，这里会自动显示。
+        前有效，只能用一次，别发给他人。连接成功后这里会自动显示。
       </p>
+      <div>
+        <Button
+          disabled={cancel === "waiting"}
+          onClick={() => void stopPairing()}
+          size="sm"
+          variant="outline"
+        >
+          {cancel === "waiting"
+            ? "正在取消…"
+            : cancel === "failed"
+              ? "重试取消"
+              : "取消配对"}
+        </Button>
+        {cancel === "failed" ? (
+          <p role="alert" className="mt-2 text-destructive">
+            没能确认取消，配对码可能仍然有效。请检查网络后重试。
+          </p>
+        ) : null}
+      </div>
+      <details className="text-xs text-muted-foreground">
+        <summary className="cursor-pointer">
+          找不到入口或已连过其他服务器？
+        </summary>
+        <p className="mt-2">
+          旧版可直接填写。如果连过其他服务器，在「高级」里点「更换服务器」。
+        </p>
+        {isAdmin && !download ? (
+          <p className="text-muted-foreground">
+            你是管理员：在服务器上设置 XIONGBAO_DEVICE_DOWNLOAD_URL
+            以后，这里会直接给出下载入口。
+          </p>
+        ) : null}
+      </details>
       <details className="text-xs">
         <summary className="cursor-pointer text-muted-foreground">
           从源码运行设备端（开发者）
@@ -533,12 +588,7 @@ function PairingCard({
           {runnerCommand(window.location.origin, pairing.code)}
         </code>
       </details>
-      <div>
-        <Button onClick={onClose} size="sm" variant="outline">
-          取消
-        </Button>
-      </div>
-    </div>
+    </fieldset>
   );
 }
 

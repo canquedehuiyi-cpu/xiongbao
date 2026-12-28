@@ -117,6 +117,10 @@ test("do not compete with access cards, pending decisions, or errors", () => {
     { pending: true },
     { busy: true },
     { disabled: true },
+    { stopped: "服务不可用" },
+    { attached: <div>需要回答</div> },
+    { restoring: true },
+    { notificationBlocked: true },
     { notice: "请稍后重试" },
   ]) {
     const view = render(
@@ -159,4 +163,20 @@ test("do not compete with access cards, pending decisions, or errors", () => {
     expect(prompt(view)).toBeNull();
     view.unmount();
   }
+});
+
+test("an idle channel can offer notifications while its empty status slots stay mounted", () => {
+  const props = {
+    channelId: "c-simple",
+    onSubmit: () => {},
+    acpApprovals: true,
+    notice: <></>,
+    messages: [{ id: "u", role: "user", content: "写个标题" }] as const,
+  };
+  const view = render(
+    <ConversationView {...props} notificationBlocked={false} />,
+  );
+  expect(prompt(view)).not.toBeNull();
+  view.rerender(<ConversationView {...props} notificationBlocked />);
+  expect(prompt(view)).toBeNull();
 });

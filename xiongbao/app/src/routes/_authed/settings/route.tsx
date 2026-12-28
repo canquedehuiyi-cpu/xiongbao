@@ -2,6 +2,7 @@ import { createFileRoute, Outlet } from "@tanstack/react-router";
 import { AppShell } from "@/components/app-sidebar/app-shell";
 import { ReturnToConversation } from "@/components/channels/composer/return-to-conversation";
 import { SettingsNav } from "@/components/settings/settings-sidebar";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { useActiveSkin } from "@/skins/registry";
 
 export const Route = createFileRoute("/_authed/settings")({
@@ -18,6 +19,7 @@ export const Route = createFileRoute("/_authed/settings")({
  * had to draw its own was one that could forget it (审批与安全 did).
  */
 function RouteComponent() {
+  const phone = useIsMobile();
   const { Frame, frameCoversSettings } = useActiveSkin();
   /*
    * The default skin's workbench keeps its frame on Settings too (`frameCoversSettings`), so the
@@ -27,8 +29,8 @@ function RouteComponent() {
   if (Frame && frameCoversSettings) {
     return (
       <Frame>
-        <div className="flex min-h-0 min-w-0 flex-1">
-          <SettingsNav />
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-row">
+          <SettingsNav compact={phone} />
           <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             <ReturnToConversation className="mx-3 mt-3 w-auto shrink-0" />
             <Outlet />

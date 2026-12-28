@@ -12,6 +12,7 @@ export type PairingCode = {
 
 export function mintPairCodeMutationOptions() {
   return mutationOptions({
+    gcTime: 0,
     mutationFn: (): Promise<PairingCode> =>
       client("/api/devices/pair", {
         method: "POST",
@@ -24,6 +25,24 @@ export function mintPairCodeMutationOptions() {
         return { code: body.code, expiresAt: body.expiresAt };
       }),
   });
+}
+
+/** Send the code in the authenticated body only. Never put a live code in a URL or a retry queue. */
+export async function cancelPairCode(code: string): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await client("/api/devices/pair/cancel", {
+      method: "POST",
+      body: { code },
+      signal: controller.signal,
+      fallback: "未确认取消配对。",
+    });
+    // An older deployment may answer an unknown route with the HTML app.
+    if (response.status !== 204) throw new Error("未确认取消配对。");
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** 断网时浏览器自己的话是英文的（「Failed to fetch」），换成人看得懂的；服务器说的照原样。 */

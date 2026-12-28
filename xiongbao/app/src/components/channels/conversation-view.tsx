@@ -69,6 +69,7 @@ export function ConversationView({
   elapsedObserved,
   busy = false,
   notice,
+  notificationBlocked = Boolean(notice || acpApprovals),
   attached,
   agents = [],
   crews = [],
@@ -119,6 +120,8 @@ export function ConversationView({
   busy?: boolean;
   /** Shown above the composer. An error, or why this conversation is read-only. */
   notice?: ReactNode;
+  /** A channel mounts its notice slot and approval reader even when both draw nothing. */
+  notificationBlocked?: boolean;
   /**
    * A drawer on the composer's top edge, for what the next message answers: a little narrower than
    * the composer, and tucked under it, so the two read as one control.
@@ -574,9 +577,12 @@ export function ConversationView({
         {notice}
         {!busy &&
         !inFlight &&
-        !notice &&
+        !notificationBlocked &&
         !disabled &&
-        !acpApprovals &&
+        !restoring &&
+        !stopped &&
+        !attached &&
+        queued.length === 0 &&
         firstRequestWithoutTools(messages) ? (
           <NotifyPrompt />
         ) : null}

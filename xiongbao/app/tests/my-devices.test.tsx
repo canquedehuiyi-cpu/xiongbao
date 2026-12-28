@@ -80,6 +80,8 @@ function draw(
         { status: 200 },
       );
     }
+    if (url === "/api/devices/pair/cancel")
+      return new Response(null, { status: 204 });
     if (url.includes("/pair")) {
       return new Response(
         JSON.stringify({
@@ -765,4 +767,64 @@ test("anything else calling itself the client is not believed", async () => {
     cleanup();
   }
   delete window.xiongbaoDevice;
+});
+
+test("cancel invalidates just the displayed code by body and waits for confirmation", async () => {
+  const { view } = draw([]);
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+  const stop = await view.findByRole("button", { name: "取消配对" });
+  const fetchBefore = globalThis.fetch;
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  globalThis.fetch = (async (path, init) => {
+    if (String(path).endsWith("/cancel")) await pending;
+    return fetchBefore(path, init);
+  }) as typeof fetch;
+  await user.click(stop);
+  expect(view.getByText("K7M2QP4R")).toBeTruthy();
+  expect(
+    (view.getByRole("button", { name: "正在取消…" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
+  finish();
+  await view.findByRole("button", { name: "配对一台电脑" });
+  expect(view.queryByText("K7M2QP4R")).toBeNull();
+  expect(calls.filter((c) => c.path.includes("/cancel"))).toEqual([
+    {
+      method: "POST",
+      path: "/api/devices/pair/cancel",
+      body: JSON.stringify({ code: "K7M2QP4R" }),
+    },
+  ]);
+});
+test("an offline or incompatible server never appears to have cancelled the code", async () => {
+  const { view } = draw([]);
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+  const stop = await view.findByRole("button", { name: "取消配对" });
+  const previous = globalThis.fetch;
+  let attempts = 0;
+  globalThis.fetch = (async (path, init) => {
+    if (String(path).endsWith("/cancel")) {
+      attempts++;
+      if (attempts === 1) throw new TypeError("offline");
+      if (attempts === 2)
+        return new Response("<html>old server</html>", { status: 200 });
+    }
+    return previous(path, init);
+  }) as typeof fetch;
+  await user.click(stop);
+  for (let i = 0; i < 2; i++) {
+    expect((await view.findByRole("alert")).textContent).toContain(
+      "可能仍然有效",
+    );
+    expect(view.getByText("K7M2QP4R")).toBeTruthy();
+    await user.click(await view.findByRole("button", { name: "重试取消" }));
+  }
+  await view.findByRole("button", { name: "配对一台电脑" });
+  expect(attempts).toBe(3);
+  expect(calls.filter((c) => c.path.endsWith("/pair"))).toHaveLength(1);
 });

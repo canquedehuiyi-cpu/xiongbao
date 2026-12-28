@@ -2119,6 +2119,21 @@ export function ChannelChat({
             autoFocus
             threadId={channel.threadId}
             acpApprovals
+            // These slots are mounted even on an idle channel. Only offer optional
+            // notifications after an ordinary reply without another decision.
+            notificationBlocked={Boolean(
+              !isReady ||
+                restoring ||
+                !botProfile ||
+                botProfile.external ||
+                controlMode === "checking" ||
+                controlMode === "poll" ||
+                voiceArchive.error ||
+                dispatchStatus ||
+                voiceContextNotice ||
+                historyNotice ||
+                answer.error,
+            )}
             compaction={compaction}
             // 这一轮走到哪一段：工具段画在活跃那一步的上面，回答段顶掉「思考中」那一格的话。
             stage={runStage}
