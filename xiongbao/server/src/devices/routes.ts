@@ -107,7 +107,9 @@ export function createDeviceRoutes(
     return context.json({ code: code.code, expiresAt: code.expiresAt }, 201);
   });
 
-  routes.post("/pair/cancel", requireUser, async (context) => {
+  const parsePairCodeBody = async (context: {
+    req: { json: () => Promise<unknown> };
+  }): Promise<string | null> => {
     const body: unknown = await context.req.json().catch(() => null);
     if (
       !body ||
@@ -115,8 +117,12 @@ export function createDeviceRoutes(
       Array.isArray(body) ||
       !Object.hasOwn(body, "code")
     )
-      return context.json({ error: "配对码格式不正确。" }, 400);
-    const code = normalizePairCode((body as { code: unknown }).code);
+      return null;
+    return normalizePairCode((body as { code: unknown }).code);
+  };
+
+  routes.post("/pair/cancel", requireUser, async (context) => {
+    const code = await parsePairCodeBody(context);
     if (!code) return context.json({ error: "配对码格式不正确。" }, 400);
     await store.cancelPairCode(
       context.var.actor.id,
@@ -125,6 +131,25 @@ export function createDeviceRoutes(
     );
     return context.body(null, 204);
   });
+
+  routes.post(
+    "/pair/status",
+    async (context, next) => {
+      context.header("Cache-Control", "no-store");
+      await next();
+    },
+    requireUser,
+    async (context) => {
+      const code = await parsePairCodeBody(context);
+      if (!code) return context.json({ error: "配对码格式不正确。" }, 400);
+      const status = await store.pairCodeStatus(
+        context.var.actor.id,
+        context.var.actor.id,
+        code,
+      );
+      return context.json(status, 200);
+    },
+  );
 
   /* What the person pressed on a card that asks for a computer, for their other windows (`sayOnCard`). */
   routes.post("/cards", requireUser, async (context) => {

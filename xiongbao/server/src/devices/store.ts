@@ -44,6 +44,12 @@ export function normalizePairCode(value: unknown): string | null {
   return CODE_PATTERN.test(normalized) ? normalized : null;
 }
 
+/** Exact status of one pairing code visible strictly to the tenant and user who minted it. */
+export type PairCodeStatus =
+  | { state: "waiting" }
+  | { state: "used"; deviceId: string }
+  | { state: "unavailable" };
+
 export type DeviceRecord = {
   id: string;
   deviceId: string;
@@ -191,6 +197,18 @@ export type DeviceStore = {
     mintedByUserId: string,
     code: string,
   ) => Promise<void>;
+  /**
+   * Read the exact state of one pairing code visible strictly to the tenant and user who minted it.
+   *
+   * Returns `"waiting"` only for an own unused live code, `"used"` with the admitted `deviceId` only
+   * for an own consumed code, and `"unavailable"` for everything else (missing, expired, cancelled,
+   * another tenant's, or another minter's code).
+   */
+  pairCodeStatus: (
+    tenantId: string,
+    mintedByUserId: string,
+    code: string,
+  ) => Promise<PairCodeStatus>;
   /**
    * Turn a code into a device, and return the token exactly once.
    *
@@ -673,6 +691,37 @@ export function createDeviceStore(
             ),
           ),
       );
+    },
+
+    async pairCodeStatus(tenantId, mintedByUserId, code) {
+      const wanted = normalizePairCode(code);
+      if (!wanted) return { state: "unavailable" };
+      const [row] = await runAsTenant(tenantId, () =>
+        database
+          .select({
+            usedAt: devicePairCodes.usedAt,
+            deviceId: devicePairCodes.deviceId,
+            live: sql<boolean>`${devicePairCodes.expiresAt} > now()`,
+          })
+          .from(devicePairCodes)
+          .where(
+            and(
+              eq(devicePairCodes.code, wanted),
+              eq(devicePairCodes.tenantId, tenantId),
+              eq(devicePairCodes.mintedByUserId, mintedByUserId),
+            ),
+          )
+          .limit(1),
+      );
+      if (!row) return { state: "unavailable" };
+      if (row.usedAt !== null) {
+        return row.deviceId
+          ? { state: "used", deviceId: row.deviceId }
+          : { state: "unavailable" };
+      }
+      return row.live === true
+        ? { state: "waiting" }
+        : { state: "unavailable" };
     },
 
     async redeemPairCode(input, quota) {
