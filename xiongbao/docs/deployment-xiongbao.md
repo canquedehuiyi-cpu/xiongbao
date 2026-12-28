@@ -673,8 +673,13 @@ docker start "$r"
 不先关手机入口的话，开放注册（`SIGNUP_MODE=open`）的部署上，他在手机上一派任务，服务端就会给这个熊宝账号另建一个新工作区，之后就绑不回原来的了。
 
 一定要装进**刚建的空库**，外接库也一样。对着已经跑过迁移的库用 `pg_restore`（加了 `--clean` 也不行），库里的默认授权会
-盖到每张新建的表上：审计、角色这些应用只能读或只能追加的表，会变成应用能改能删，服务端查到就拒绝启动。
+盖到每张新建的表上：审计、角色这些应用只能读或只能追加的表，会变成应用能改能删，服务端查到就拒绝启动（隔离演练中 `--clean` 实测触发 8 条报错且 ACL 摘要漂移）。
 中途出错时后面的步骤都不做，容器停着、没有启动；查清原因后把这一段**整个**再执行一遍，它会从删库重新开始。
+
+**跨集群或新实例恢复的角色与口令。** 单库 `pg_dump` 不包含集群级角色属性和口令；`0000_baseline.sql` 新建的 `xiongbao_role_writer` 默认没有口令，而内嵌库在 `/var/lib/postgresql` 下另存 `pgpassword`、`pgpassword-app`、`pgpassword-role-writer`。恢复到新集群或新容器时：
+- 内嵌库卷级搬迁必须连同这三个口令文件和 `KEY_ENCRYPTION_KEY`、`BETTER_AUTH_SECRET` 一起带走；
+- 跨集群 / 新外接库逻辑恢复后，必须在启动 API 前按第 4 节 `g7:external-roles` 重新执行 `ALTER ROLE xiongbao_app ...` 与 `ALTER ROLE xiongbao_role_writer ...` 设置独立随机口令，并核验 `rolsuper = f`、`rolbypassrls = f`（否则启动会报 `rls-role-check-unavailable` 或 `28P01` 鉴权失败）；
+- 恢复后除 `/health` 外，还必须核验 `KEY_ENCRYPTION_KEY` 能解封已有模型凭据。
 
 换成新版本的镜像启动同一个恢复出来的卷，会照常补上缺的迁移。以上备份、恢复和「升级后直接换回上一个版本」，
 每次改动迁移或镜像启动脚本时都由 `scripts/ci/release-rollback-rehearsal.sh` 用上一个发布版的真实镜像演练，
@@ -744,6 +749,20 @@ docker run --rm -i --volumes-from "$c" --entrypoint sh "$(docker inspect --forma
 ' < stop-revoked.sql
 ```
 <!-- stop-revoked-run:end -->
+
+**从 `v0.2.28`（`0013_responsibility_event_subject`）到 `0021_directory_claims` 的回退策略约束。** 这一段共新增 8 条迁移：
+- `0014_phone_tasks`：新增两张强制行级安全表 `xiongbao_account_links`、`phone_tasks`；
+- `0015_work_signed_in_with`、`0016_account_paused_at`、`0017_standing_work_signed_in_with`：新增 `signed_in_with`、`account_paused_at`；
+- `0018_board_cards_signed_in_with`：修改 `board_cards_status`/`board_cards_claimed` 约束（增加 `paused`）并改写历史行；
+- `0019_invitations_and_consents`：新增 `signup_invitations`、`legal_acceptances`（含最小授权与强制 RLS）及 2 个触发器；
+- `0020_former_addresses`：新增 `former_addresses`、1 个触发器与历史邮箱回填；
+- `0021_directory_claims`：新增 `directory_claims`、`directory_stops`、4 个触发器与停用目录回填。
+
+凡包含上述触发器、函数、约束/表/列删除、行回填/改写或 `signed_in_with`/`account_paused_at` 等需人工执行 `stop-revoked`、`clear-origins`、重放 `revoked.tsv`、清空 `sessions` 或封堵 `/api/auth/sign-up/email` 的版本，**禁止在 `release-policy.json` 中标为 `rollbackCompatible: true` 或 `recovery: "restart-previous"`**，必须标为 `rollbackCompatible: false` 与 `recovery: "restore-backup"`（`scripts/release-manifest.ts` 与 `tests/release-policy.test.ts` 会自动校验）。
+
+**真实演练边界说明（候选头 `d86f3a92` 隔离合成演练）。**
+- **已实测**：`v0.2.28` → 候选头升级（`0014`–`0021`）、静默同点 `pg_dump -Fc` + `files.tar.gz`、截断备份原子失败、`--clean` 覆盖已迁移库 ACL 漂移、`restore-revoked` 改邮箱账号重映射、`sessions` 归零、`stop-revoked`、`clear-origins`、`credentials.ts` AES-GCM+AAD 凭据解封、跨账号撤销 `409`、恢复后启动 `v0.2.28` 与幂等再升级（环境：PG `17.12` + `pgvector`、Bun `1.4.4`、合成 `WORKSPACE_DIR`/`PROFILES_DIR`）。
+- **未覆盖（正式发布前仍需单独验收）**：GHCR 正式单容器镜像（`s6` + **PG 16**）与 `workspace` 文件属主 `uid:gid` 恢复、Kubernetes/Helm/PVC 快照编排、WAL/PITR 连续归档、`reseal-credentials.ts` 密钥轮换、真实桌面/浏览器 profile 运行时、外部模型/OAuth/SCIM/熊宝 AIGC 联调，以及待人工补齐的法律材料、备案号与签名。
 
 接了熊宝账号的部署，有老用户的熊宝账号断开着的，**停掉新版以前**还有两步要做，见 [phone-tasks.md](phone-tasks.md#账号注销或停用后马上生效)。
 

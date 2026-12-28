@@ -74,9 +74,12 @@ jobs, in order:
 - `latest`: the `latest` tag moves to this release, unless it is a candidate or a newer release is
   already published (an old tag that is run again leaves it alone)
 
-A migration that the last release's image cannot run on needs `rollbackCompatible: false` in
-`release-policy.json`: the rehearsal then leaves the direct way back out, and the changelog section
-has to say that going back means restoring the backup.
+A migration that the last release's image cannot run on, or that requires manual recovery steps
+(such as `stop-revoked`, `clear-origins`, triggers, constraint drops, or row backfills), needs
+`rollbackCompatible: false` and `upgrade.recovery: "restore-backup"` in `release-policy.json`:
+`scripts/release-manifest.ts` and `tests/release-policy.test.ts` refuse `rollbackCompatible: true`
+on such transitions, the rehearsal leaves the direct way back out, and the changelog section has to
+say that going back means restoring the backup.
 
 ### 撤回一个有问题的服务器版本
 

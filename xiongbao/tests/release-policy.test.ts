@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+  findManualRecoveryReasons,
   parseReleasePolicy,
   readReleaseConfiguration,
 } from "../scripts/release-manifest";
@@ -136,11 +137,54 @@ const forVersion = (version: string, fromVersions = ["v0.3.0"]) => ({
 });
 
 describe("release policy", () => {
-  // Its database transition is checked at release time, against the release commit and tags. A
-  // test against this tree would fail every pull request that adds a migration, and CI's shallow
-  // checkout has no tags, so here it is held to everything else.
+  // CI checks the committed policy against the checked-in journal and migration SQL directly so a
+  // new migration or rollback-sensitive SQL cannot land while release-policy.json stays behind.
   test("the committed policy is a valid policy for the version it names", () => {
     expect(() => parseReleasePolicy(policy, policy.version)).not.toThrow();
+  });
+
+  test("the committed policy matches the latest migration with no skipped numbers", () => {
+    const journal = JSON.parse(
+      readFileSync(join(root, "server/drizzle/meta/_journal.json"), "utf8"),
+    ) as { entries: Array<{ idx: number; tag: string }> };
+    expect(journal.entries.length).toBeGreaterThan(0);
+    expect(journal.entries.map((entry) => entry.idx)).toEqual(
+      journal.entries.map((_, position) => position),
+    );
+    for (const entry of journal.entries) {
+      expect(existsSync(join(root, `server/drizzle/${entry.tag}.sql`))).toBe(
+        true,
+      );
+    }
+    const tags = new Set(journal.entries.map((entry) => entry.tag));
+    for (const from of policy.compatibility.database.from) {
+      expect(tags.has(from)).toBe(true);
+    }
+    expect(policy.compatibility.database.to).toBe(journal.entries.at(-1)?.tag);
+  });
+
+  test("the committed policy forbids rollbackCompatible: true when migrations require manual recovery", () => {
+    const journal = JSON.parse(
+      readFileSync(join(root, "server/drizzle/meta/_journal.json"), "utf8"),
+    ) as { entries: Array<{ idx: number; tag: string }> };
+    const findings = findManualRecoveryReasons(
+      journal.entries,
+      policy.compatibility.database.from,
+      (tag) => readFileSync(join(root, `server/drizzle/${tag}.sql`), "utf8"),
+    );
+    expect(findings.map((finding) => finding.tag)).toEqual([
+      "0015_work_signed_in_with",
+      "0016_account_paused_at",
+      "0017_standing_work_signed_in_with",
+      "0018_board_cards_signed_in_with",
+      "0019_invitations_and_consents",
+      "0020_former_addresses",
+      "0021_directory_claims",
+    ]);
+    if (findings.length > 0) {
+      expect(policy.compatibility.database.rollbackCompatible).toBe(false);
+      expect(policy.upgrade.recovery).toBe("restore-backup");
+    }
   });
 
   test("the committed policy is for this release or the next one, never an earlier one", () => {
@@ -319,6 +363,69 @@ describe("release policy", () => {
     const result = validate(repo, env);
     expect(result.exitCode).not.toBe(0);
     expect(result.output).toContain(reason);
+  });
+  test.each([
+    [
+      "names a trigger migration as rollbackCompatible",
+      "CREATE TRIGGER sample_tg AFTER INSERT ON public.users FOR EACH ROW EXECUTE FUNCTION public.noop();",
+      "creates trigger",
+    ],
+    [
+      "names a constraint rewrite migration as rollbackCompatible",
+      "ALTER TABLE public.board_cards DROP CONSTRAINT board_cards_status;",
+      "drops constraint",
+    ],
+    [
+      "names a backfill migration as rollbackCompatible",
+      "INSERT INTO public.former_addresses (email, user_id) VALUES ('a@example.test', 'u1');",
+      "rewrites or backfills rows",
+    ],
+    [
+      "names a sign-in origin column migration as rollbackCompatible",
+      "ALTER TABLE public.routines ADD COLUMN signed_in_with text;",
+      "adds sign-in origin or pause-tracking column",
+    ],
+  ])("refuses a policy that %s", (_name, sqlBody, expectedReason) => {
+    const candidate = {
+      ...forVersion("v0.4.0"),
+      compatibility: {
+        ...forVersion("v0.4.0").compatibility,
+        database: {
+          ...forVersion("v0.4.0").compatibility.database,
+          rollbackCompatible: true,
+        },
+      },
+      upgrade: {
+        ...forVersion("v0.4.0").upgrade,
+        recovery: "restart-previous",
+      },
+    };
+    const { repo, env } = publisher(candidate);
+    writeFileSync(
+      join(repo, `server/drizzle/${candidate.compatibility.database.to}.sql`),
+      `${sqlBody}\n`,
+    );
+    commit(repo, "add sql");
+    const result = validate(repo, {
+      ...env,
+      GITHUB_SHA: git(repo, "rev-parse", "HEAD"),
+    });
+    expect(result.exitCode).not.toBe(0);
+    expect(result.output).toContain(expectedReason);
+    expect(result.output).toContain("restore-backup");
+  });
+
+  test("ignores rollback instructions in SQL comments when evaluating rollback safety", () => {
+    const findings = findManualRecoveryReasons(
+      [
+        { idx: 0, tag: "0000_base" },
+        { idx: 1, tag: "0001_comment_only" },
+      ],
+      ["0000_base"],
+      () =>
+        "/* 回滚：DROP TRIGGER t ON public.users; UPDATE public.users SET a = 1; */\n-- signed_in_with\nCREATE TABLE public.extra (id text PRIMARY KEY);\n",
+    );
+    expect(findings).toEqual([]);
   });
 });
 

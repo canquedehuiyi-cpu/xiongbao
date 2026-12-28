@@ -476,3 +476,39 @@ test("no gitee.com in the README, deployment manuals or docker files", () => {
     }).toEqual({ file, gitee: false });
   }
 });
+
+test("release-policy.json tracks the latest migration and requires restore-backup when incompatible", () => {
+  const policy = JSON.parse(
+    readFileSync(join(product, "release-policy.json"), "utf8"),
+  );
+  const journal = JSON.parse(
+    readFileSync(
+      join(product, "server", "drizzle", "meta", "_journal.json"),
+      "utf8",
+    ),
+  );
+  expect(policy.compatibility.database.to).toBe(journal.entries.at(-1).tag);
+  if (policy.compatibility.database.rollbackCompatible === false) {
+    expect(policy.upgrade.recovery).toBe("restore-backup");
+  }
+});
+
+test("deployment manual documents cross-cluster credential recovery, 0014-0021 rollback constraints, and rehearsal boundaries", () => {
+  for (const phrase of [
+    "pgpassword-app",
+    "pgpassword-role-writer",
+    "xiongbao_role_writer",
+    "rls-role-check-unavailable",
+    "28P01",
+    "0021_directory_claims",
+    "rollbackCompatible: false",
+    "restore-backup",
+    "stop-revoked",
+    "clear-origins",
+    "PG 16",
+    "WAL/PITR",
+    "reseal-credentials.ts",
+  ]) {
+    expect(manual).toContain(phrase);
+  }
+});
