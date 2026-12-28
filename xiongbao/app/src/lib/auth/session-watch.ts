@@ -3,7 +3,7 @@ import { useEffect } from "react";
 import { RequestError } from "@/lib/client";
 import { forgetSession } from "@/lib/session-memory";
 import { clearSkin } from "@/skins/store";
-import { type AuthenticatedUser, authKeys, currentUser } from "./queries";
+import { type AuthenticatedUser, authKeys, readCurrentUser } from "./queries";
 import { safeReturnPath } from "./return-to";
 
 /**
@@ -226,7 +226,8 @@ async function compare(
   if (!opened) return "same";
   let now: AuthenticatedUser | null;
   try {
-    now = await currentUser();
+    // A single stalled session read must not block every later verification on this page.
+    now = await readCurrentUser(AbortSignal.timeout(8_000));
   } catch {
     return "unknown";
   }

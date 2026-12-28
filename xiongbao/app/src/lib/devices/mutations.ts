@@ -1,5 +1,6 @@
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
 import {
+  checkSession,
   checkSessionIfRefused,
   currentPageUserId,
   ensurePageSession,
@@ -55,22 +56,44 @@ function assertSessionCurrent(session: PairingSession | undefined): void {
   if (session && !isPairingSessionCurrent(session)) throw sessionChangedError();
 }
 
+// Offline indicators can be wrong for an intranet or a service on the same device.
+// A verified same-account response is stronger evidence. No queued writes on failure.
+async function verifyPairingSession(
+  session: PairingSession | undefined,
+  fallback: string,
+): Promise<void> {
+  assertSessionCurrent(session);
+  if (!navigator.onLine && !currentPageUserId()) throw new Error(fallback);
+  try {
+    await ensurePageSession();
+  } catch (error) {
+    if (isSessionChangedError(error)) throw error;
+    throw new Error(fallback);
+  }
+  assertSessionCurrent(session);
+}
+
+function pairingHeaders(session: PairingSession | undefined) {
+  const expected = session?.userId ?? currentPageUserId();
+  return expected ? { "X-Expected-User-Id": expected } : undefined;
+}
+
 export function mintPairCodeMutationOptions(timeoutMs = MINT_TIMEOUT_MS) {
   return mutationOptions({
     ...NOT_LATER,
     gcTime: 0,
     retry: false,
     mutationFn: async (): Promise<IssuedPairing> => {
-      if (!navigator.onLine) {
-        throw new Error("没有连上服务器，未生成配对码。请检查网络后手动重试。");
-      }
       const session = currentPairingSession();
-      await ensurePageSession();
-      assertSessionCurrent(session);
+      await verifyPairingSession(
+        session,
+        "没有连上服务器或无法确认登录，未生成配对码。请检查网络后手动重试。",
+      );
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const response = await client("/api/devices/pair", {
+          headers: pairingHeaders(session),
           method: "POST",
           signal: controller.signal,
           fallback: "没能生成配对码。",
@@ -79,11 +102,16 @@ export function mintPairCodeMutationOptions(timeoutMs = MINT_TIMEOUT_MS) {
           code: string;
           expiresAt: string;
         };
-        await ensurePageSession();
-        assertSessionCurrent(session);
+        await verifyPairingSession(
+          session,
+          "没能核对登录状态，服务器可能已经生成配对码。请确认网络和账号后重试。",
+        );
         return { code: body.code, expiresAt: body.expiresAt, session };
       } catch (error) {
-        if (isSessionChangedError(error)) throw error;
+        if (isSessionChangedError(error)) {
+          void checkSession();
+          throw error;
+        }
         if (error instanceof RequestError) {
           if (error.status === 401) {
             checkSessionIfRefused(error);
@@ -121,12 +149,10 @@ export async function readPairStatus(
   signal?: AbortSignal,
   session?: PairingSession,
 ): Promise<PairStatus> {
-  assertSessionCurrent(session);
-  if (!navigator.onLine) {
-    throw new Error("没有连上服务器，暂时无法核对配对结果。");
-  }
-  await ensurePageSession();
-  assertSessionCurrent(session);
+  await verifyPairingSession(
+    session,
+    "暂时无法核对配对结果，请检查网络和登录状态。",
+  );
   const controller = new AbortController();
   const abort = () => controller.abort();
   const timer = setTimeout(abort, STATUS_TIMEOUT_MS);
@@ -134,6 +160,7 @@ export async function readPairStatus(
   try {
     if (signal?.aborted) abort();
     const response = await client("/api/devices/pair/status", {
+      headers: pairingHeaders(session),
       method: "POST",
       body: { code },
       signal: controller.signal,
@@ -157,7 +184,10 @@ export async function readPairStatus(
     }
     throw new Error("暂时无法核对配对结果。");
   } catch (error) {
-    if (isSessionChangedError(error)) throw error;
+    if (isSessionChangedError(error)) {
+      void checkSession();
+      throw error;
+    }
     if (error instanceof RequestError && error.status === 401) {
       checkSessionIfRefused(error);
       throw new RequestError(
@@ -177,18 +207,15 @@ export async function cancelPairCode(
   code: string,
   session?: PairingSession,
 ): Promise<void> {
-  assertSessionCurrent(session);
-  if (!navigator.onLine) {
-    throw new Error(
-      "没有连上服务器，配对码在过期前可能仍然有效。请检查网络后重试。",
-    );
-  }
-  await ensurePageSession();
-  assertSessionCurrent(session);
+  await verifyPairingSession(
+    session,
+    "没能核对登录状态，配对码在过期前可能仍然有效。请检查网络后重试。",
+  );
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CANCEL_TIMEOUT_MS);
   try {
     const response = await client("/api/devices/pair/cancel", {
+      headers: pairingHeaders(session),
       method: "POST",
       body: { code },
       signal: controller.signal,
@@ -202,7 +229,10 @@ export async function cancelPairCode(
       );
     }
   } catch (error) {
-    if (isSessionChangedError(error)) throw error;
+    if (isSessionChangedError(error)) {
+      void checkSession();
+      throw error;
+    }
     if (error instanceof RequestError) {
       if (error.status === 401) {
         checkSessionIfRefused(error);

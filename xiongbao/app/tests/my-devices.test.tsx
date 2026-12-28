@@ -1423,3 +1423,82 @@ test("classic skin phone settings stacks compact nav with a back link", async ()
   expect(routeSource).toContain("stackSecondaryOnPhone={phone}");
   expect(routeSource).toContain("backLink={phone}");
 });
+
+test("a signed-in device can reach the local service even when the browser reports offline", async () => {
+  const { SessionWatch } = await import("@/lib/auth/session-watch");
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
+  client.setQueryData(authKeys.currentUser(), { id: "local-user" });
+  client.setQueryData(deviceKeys.list(), []);
+  client.setQueryData(deploymentKeys.capabilities(), {
+    employeesRunOn: "device",
+  });
+  const online = Object.getOwnPropertyDescriptor(window.navigator, "onLine");
+  Object.defineProperty(window.navigator, "onLine", {
+    configurable: true,
+    get: () => false,
+  });
+  let reachable = false;
+  let bounded = false;
+  let cancelled = false;
+  const writes: [string, string | null][] = [];
+  globalThis.fetch = (async (path, init) => {
+    const url = String(path);
+    if (url === "/api/me") {
+      bounded = Boolean(init?.signal);
+      if (!reachable) throw new TypeError("Failed to fetch");
+      return Response.json({ user: { id: "local-user" } });
+    }
+    if (url.startsWith("/api/devices/pair")) {
+      writes.push([url, new Headers(init?.headers).get("X-Expected-User-Id")]);
+    }
+    if (url === "/api/devices/pair") {
+      return Response.json(
+        {
+          code: "K7M2QP4R",
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        },
+        { status: 201 },
+      );
+    }
+    if (url === "/api/devices/pair/cancel") {
+      cancelled = true;
+      return new Response(null, { status: 204 });
+    }
+    if (url === "/api/devices/pair/status") {
+      return Response.json({ state: cancelled ? "unavailable" : "waiting" });
+    }
+    return Response.json({ devices: [] });
+  }) as typeof fetch;
+  try {
+    const view = render(
+      <QueryClientProvider client={client}>
+        <SessionWatch />
+        <MyDevices />
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+    const connect = await view.findByRole("button", { name: "配对一台电脑" });
+    await user.click(connect);
+    expect((await view.findByRole("alert")).textContent).toContain("检查网络");
+    expect(writes).toHaveLength(0);
+    reachable = true;
+    await user.click(connect);
+    expect(await view.findByText("K7M2QP4R")).toBeTruthy();
+    await waitFor(() =>
+      expect(writes.some(([path]) => path.endsWith("/status"))).toBe(true),
+    );
+    await user.click(view.getByRole("button", { name: "取消配对" }));
+    await waitFor(() => expect(view.queryByText("K7M2QP4R")).toBeNull());
+    expect(cancelled).toBe(true);
+    expect(bounded).toBe(true);
+    expect(
+      writes.filter(([path]) => path === "/api/devices/pair"),
+    ).toHaveLength(1);
+    expect(writes.every(([, id]) => id === "local-user")).toBe(true);
+  } finally {
+    if (online) Object.defineProperty(window.navigator, "onLine", online);
+    else delete (window.navigator as { onLine?: boolean }).onLine;
+  }
+});
