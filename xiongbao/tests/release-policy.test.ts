@@ -59,15 +59,17 @@ function commit(repo: string, message: string) {
     message,
   );
 }
-/** A Drizzle journal whose last migration is the given tag. */
-function journal(repo: string, last: string) {
+/** A Drizzle journal whose last migration is the given tag (keeping the starting tag when distinct). */
+function journal(repo: string, last: string, from?: string) {
+  const tags =
+    from && from !== last ? ["0000_schema", from, last] : ["0000_schema", last];
   mkdirSync(join(repo, "server/drizzle/meta"), { recursive: true });
   writeFileSync(
     join(repo, "server/drizzle/meta/_journal.json"),
     JSON.stringify({
       version: "7",
       dialect: "postgresql",
-      entries: ["0000_schema", last].map((tag, idx) => ({
+      entries: tags.map((tag, idx) => ({
         idx,
         version: "7",
         when: 1786891733850 + idx,
@@ -102,7 +104,7 @@ function publisher(
     commit(repo, version);
     git(repo, "tag", version);
   }
-  journal(repo, migration);
+  journal(repo, migration, Object.values(tags)[0]);
   writeFileSync(join(repo, "core.txt"), "release\n");
   if (committed !== undefined)
     writeFileSync(
@@ -426,6 +428,237 @@ describe("release policy", () => {
         "/* 回滚：DROP TRIGGER t ON public.users; UPDATE public.users SET a = 1; */\n-- signed_in_with\nCREATE TABLE public.extra (id text PRIMARY KEY);\n",
     );
     expect(findings).toEqual([]);
+  });
+
+  function monorepoPublisher(
+    committed: unknown,
+    {
+      prefix = "xiongbao",
+      includeJournal = true,
+      includeSql = true,
+      sqlBody = "CREATE TABLE public.extra (id text PRIMARY KEY);\n",
+    } = {},
+  ) {
+    const repo = mkdtempSync(join(tmpdir(), "xiongbao-monorepo-policy-"));
+    directories.push(repo);
+    git(repo, "init", "-b", "main");
+    const productRoot = prefix ? join(repo, prefix) : repo;
+    const writeJournal = (tags: string[]) => {
+      mkdirSync(join(productRoot, "server/drizzle/meta"), { recursive: true });
+      writeFileSync(
+        join(productRoot, "server/drizzle/meta/_journal.json"),
+        JSON.stringify({
+          version: "7",
+          dialect: "postgresql",
+          entries: tags.map((tag, idx) => ({
+            idx,
+            version: "7",
+            when: 1786891733850 + idx,
+            tag,
+            breakpoints: true,
+          })),
+        }),
+      );
+    };
+    writeJournal(["0000_schema", policy.compatibility.database.from[0]]);
+    writeFileSync(join(productRoot, "core.txt"), "v0.3.0\n");
+    commit(repo, "v0.3.0");
+    git(repo, "tag", "v0.3.0");
+    const historicalSha = git(repo, "rev-parse", "HEAD");
+
+    if (includeJournal) {
+      writeJournal([
+        "0000_schema",
+        policy.compatibility.database.from[0],
+        policy.compatibility.database.to,
+      ]);
+    } else {
+      rmSync(join(productRoot, "server/drizzle/meta/_journal.json"), {
+        force: true,
+      });
+    }
+    if (includeSql) {
+      mkdirSync(join(productRoot, "server/drizzle"), { recursive: true });
+      writeFileSync(
+        join(
+          productRoot,
+          `server/drizzle/${policy.compatibility.database.to}.sql`,
+        ),
+        sqlBody,
+      );
+    }
+    if (committed !== undefined) {
+      writeFileSync(
+        join(productRoot, "release-policy.json"),
+        `${JSON.stringify(committed, null, 2)}\n`,
+      );
+    }
+    commit(repo, "v0.4.0");
+    const releaseSha = git(repo, "rev-parse", "HEAD");
+    return { repo, productRoot, historicalSha, releaseSha };
+  }
+
+  test("validates policy from a monorepo subdirectory and from repo root identically", () => {
+    const sub = monorepoPublisher(forVersion("v0.4.0"), { prefix: "xiongbao" });
+    expect(
+      validate(sub.productRoot, {
+        GITHUB_REPOSITORY: "acme/xiongbao",
+        GITHUB_SHA: sub.releaseSha,
+        VERSION: "v0.4.0",
+      }),
+    ).toEqual({
+      exitCode: 0,
+      output: expect.stringContaining("describes v0.4.0"),
+    });
+
+    const flat = monorepoPublisher(forVersion("v0.4.0"), { prefix: "" });
+    expect(
+      validate(flat.productRoot, {
+        GITHUB_REPOSITORY: "acme/xiongbao",
+        GITHUB_SHA: flat.releaseSha,
+        VERSION: "v0.4.0",
+      }),
+    ).toEqual({
+      exitCode: 0,
+      output: expect.stringContaining("describes v0.4.0"),
+    });
+  });
+
+  test("reads a specified historical commit in a monorepo subdirectory without consulting later commits or working tree", () => {
+    const sub = monorepoPublisher(forVersion("v0.4.0"), { prefix: "xiongbao" });
+    const historyPolicy = {
+      ...forVersion("v0.3.5", ["v0.3.0"]),
+      compatibility: {
+        ...forVersion("v0.3.5", ["v0.3.0"]).compatibility,
+        database: {
+          from: [policy.compatibility.database.from[0]],
+          to: "0014_history_only",
+          rollbackCompatible: false,
+        },
+      },
+      upgrade: {
+        fromVersions: ["v0.3.0"],
+        requiresDowntime: true,
+        recovery: "restore-backup",
+      },
+    };
+    const historyRepo = mkdtempSync(join(tmpdir(), "xiongbao-hist-policy-"));
+    directories.push(historyRepo);
+    git(historyRepo, "init", "-b", "main");
+    const productRoot = join(historyRepo, "xiongbao");
+    const writeAt = (
+      last: string,
+      committed: unknown,
+      body = "SELECT 1;\n",
+    ) => {
+      mkdirSync(join(productRoot, "server/drizzle/meta"), { recursive: true });
+      writeFileSync(
+        join(productRoot, "server/drizzle/meta/_journal.json"),
+        JSON.stringify({
+          version: "7",
+          dialect: "postgresql",
+          entries: ["0000_schema", last].map((tag, idx) => ({
+            idx,
+            version: "7",
+            when: 1786891733850 + idx,
+            tag,
+            breakpoints: true,
+          })),
+        }),
+      );
+      writeFileSync(join(productRoot, `server/drizzle/${last}.sql`), body);
+      if (committed !== undefined) {
+        writeFileSync(
+          join(productRoot, "release-policy.json"),
+          `${JSON.stringify(committed, null, 2)}\n`,
+        );
+      }
+    };
+    writeAt(policy.compatibility.database.from[0], undefined);
+    commit(historyRepo, "v0.3.0");
+    git(historyRepo, "tag", "v0.3.0");
+    writeAt("0014_history_only", historyPolicy);
+    commit(historyRepo, "v0.3.5");
+    const targetSha = git(historyRepo, "rev-parse", "HEAD");
+    // Advance HEAD to a newer incompatible commit and dirty working tree; validating targetSha must still succeed.
+    writeAt("0015_newer", forVersion("v0.4.0", ["v0.3.0"]));
+    commit(historyRepo, "v0.4.0");
+    writeFileSync(
+      join(productRoot, "release-policy.json"),
+      "{not valid json\n",
+    );
+    expect(
+      validate(productRoot, {
+        GITHUB_REPOSITORY: "acme/xiongbao",
+        GITHUB_SHA: targetSha,
+        VERSION: "v0.3.5",
+      }),
+    ).toEqual({
+      exitCode: 0,
+      output: expect.stringContaining("describes v0.3.5"),
+    });
+    // Also confirm reading the even earlier tag commit with no policy fails closed.
+    const earlier = validate(sub.productRoot, {
+      GITHUB_REPOSITORY: "acme/xiongbao",
+      GITHUB_SHA: sub.historicalSha,
+      VERSION: "v0.3.0",
+    });
+    expect(earlier.exitCode).not.toBe(0);
+    expect(earlier.output).toContain("has no xiongbao/release-policy.json");
+  });
+
+  test("refuses release in a monorepo subdirectory when policy, journal, or rollback-checked SQL is missing", () => {
+    const noPolicy = monorepoPublisher(undefined, { prefix: "xiongbao" });
+    const policyRes = validate(noPolicy.productRoot, {
+      GITHUB_REPOSITORY: "acme/xiongbao",
+      GITHUB_SHA: noPolicy.releaseSha,
+      VERSION: "v0.4.0",
+    });
+    expect(policyRes.exitCode).not.toBe(0);
+    expect(policyRes.output).toContain("has no xiongbao/release-policy.json");
+
+    const noJournal = monorepoPublisher(forVersion("v0.4.0"), {
+      prefix: "xiongbao",
+      includeJournal: false,
+    });
+    const journalRes = validate(noJournal.productRoot, {
+      GITHUB_REPOSITORY: "acme/xiongbao",
+      GITHUB_SHA: noJournal.releaseSha,
+      VERSION: "v0.4.0",
+    });
+    expect(journalRes.exitCode).not.toBe(0);
+    expect(journalRes.output).toContain(
+      "has no xiongbao/server/drizzle/meta/_journal.json",
+    );
+
+    const compatPolicy = {
+      ...forVersion("v0.4.0"),
+      compatibility: {
+        ...forVersion("v0.4.0").compatibility,
+        database: {
+          ...forVersion("v0.4.0").compatibility.database,
+          rollbackCompatible: true,
+        },
+      },
+      upgrade: {
+        ...forVersion("v0.4.0").upgrade,
+        recovery: "restart-previous",
+      },
+    };
+    const noSql = monorepoPublisher(compatPolicy, {
+      prefix: "xiongbao",
+      includeSql: false,
+    });
+    const sqlRes = validate(noSql.productRoot, {
+      GITHUB_REPOSITORY: "acme/xiongbao",
+      GITHUB_SHA: noSql.releaseSha,
+      VERSION: "v0.4.0",
+    });
+    expect(sqlRes.exitCode).not.toBe(0);
+    expect(sqlRes.output).toContain(
+      `has no xiongbao/server/drizzle/${policy.compatibility.database.to}.sql`,
+    );
+    expect(sqlRes.output).toContain("refusing rollbackCompatible: true");
   });
 });
 
