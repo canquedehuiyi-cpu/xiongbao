@@ -161,6 +161,10 @@ person sign-up "$EMAIL"
 person add "$EMAIL" before-upgrade
 expect "the group is there" before-upgrade "$(person list "$EMAIL")"
 person sign-up "$STOPPED"
+# At the backup boundary one live code can still be revoked or spent after the snapshot.
+echo "INSERT INTO device_pair_codes (code, tenant_id, minted_by_user_id, expires_at)
+  SELECT 'TESTWXYZ', id, id, now() + interval '10 minutes' FROM users WHERE email = '$EMAIL';" | owner_sql
+expect "a pending pairing exists at backup" 1 "$(echo "SELECT count(*) FROM device_pair_codes WHERE code = 'TESTWXYZ' AND used_at IS NULL AND expires_at > now();" | owner_sql)"
 OLD_LEDGER=$(ledger)
 OLD_RIGHTS=$(rights)
 manual backup
@@ -197,6 +201,7 @@ fi
 # 5. ------------------------------------------------------------------------------------------------
 start "$NAME" "$NEW_IMAGE" "this tree serves while a second server is made ready"
 echo "INSERT INTO revoked_access (email, revoked_by) VALUES ('$STOPPED', 'rehearsal');" | owner_sql
+echo "UPDATE device_pair_codes SET expires_at = to_timestamp(0) WHERE code = 'TESTWXYZ';" | owner_sql
 manual restore-new
 wait_healthy "the last release starts on new volumes beside it" "$R" 3780
 docker stop --time 30 "$NAME" >/dev/null
@@ -221,6 +226,8 @@ expect "the restored ledger is the last release's" "$OLD_LEDGER" "$(ledger)"
 expect "nobody has other rights in the database than before" "$OLD_RIGHTS" "$(rights)"
 expect "who was stopped after the backup is still stopped, and nobody is signed in" "$STOPPED 0" \
   "$(echo "SELECT (SELECT string_agg(email, ',') FROM revoked_access) || ' ' || (SELECT count(*) FROM sessions);" | owner_sql)"
+expect "the revoked code stays unusable even after an immediate rollback" 1 \
+  "$(echo "SELECT count(*) FROM device_pair_codes WHERE code = 'TESTWXYZ' AND used_at IS NULL AND expires_at = to_timestamp(0);" | owner_sql)"
 expect "the person signs in and finds only the group from before the backup" before-upgrade "$(person list "$EMAIL")"
 expect "the employee's file is back, its owner and mode too, and so is the browser's" "1234:1234 600 kept login" \
   "$(docker exec "$NAME" sh -c 'echo "$(stat -c "%u:%g %a" /workspace/rehearsal/note.txt) $(cat /workspace/rehearsal/note.txt /profiles/rehearsal.txt | tr "\n" " ")"' | sed 's/ *$//')"

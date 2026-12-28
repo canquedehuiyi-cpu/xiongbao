@@ -456,18 +456,32 @@ export function parseReleasePolicy(
   return { compatibility: checked.compatibility, upgrade: checked.upgrade };
 }
 
+function gitPrefix(repositoryRoot: string): string {
+  return git(repositoryRoot, "rev-parse", "--show-prefix");
+}
+
+function showCommittedFile(
+  repositoryRoot: string,
+  revision: string,
+  relativePath: string,
+): { path: string; content: string } {
+  const path = `${gitPrefix(repositoryRoot)}${relativePath}`;
+  return { path, content: git(repositoryRoot, "show", `${revision}:${path}`) };
+}
+
 /** Reads the policy from the release commit itself, never from the working tree or the environment. */
 export function readReleasePolicy(
   repositoryRoot: string,
   commit: string,
   version: string,
 ): ReleasePolicy {
+  const path = `${gitPrefix(repositoryRoot)}${RELEASE_POLICY_FILE}`;
   let text: string;
   try {
-    text = git(repositoryRoot, "show", `${commit}:${RELEASE_POLICY_FILE}`);
+    text = git(repositoryRoot, "show", `${commit}:${path}`);
   } catch {
     throw new Error(
-      `${commit} has no ${RELEASE_POLICY_FILE}. Commit the reviewed compatibility and upgrade policy for ${version} before releasing.`,
+      `${commit} has no ${path}. Commit the reviewed compatibility and upgrade policy for ${version} before releasing.`,
     );
   }
   return parseReleasePolicy(JSON.parse(text), version);
@@ -484,11 +498,12 @@ export function readMigrationJournal(
   repositoryRoot: string,
   revision: string,
 ): MigrationJournalEntry[] {
+  const path = `${gitPrefix(repositoryRoot)}${MIGRATION_JOURNAL}`;
   let text: string;
   try {
-    text = git(repositoryRoot, "show", `${revision}:${MIGRATION_JOURNAL}`);
+    text = git(repositoryRoot, "show", `${revision}:${path}`);
   } catch {
-    throw new Error(`${revision} has no ${MIGRATION_JOURNAL}.`);
+    throw new Error(`${revision} has no ${path}.`);
   }
   const journal: unknown = JSON.parse(text);
   const raw =
@@ -496,7 +511,7 @@ export function readMigrationJournal(
       ? journal.entries
       : undefined;
   if (!Array.isArray(raw) || raw.length === 0)
-    throw new Error(`${MIGRATION_JOURNAL} at ${revision} has no migrations.`);
+    throw new Error(`${path} at ${revision} has no migrations.`);
   return raw.map((entry, position) => {
     const idx =
       typeof entry === "object" && entry !== null && "idx" in entry
@@ -508,11 +523,11 @@ export function readMigrationJournal(
         : undefined;
     if (typeof idx !== "number" || !Number.isInteger(idx) || idx < 0)
       throw new Error(
-        `${MIGRATION_JOURNAL} at ${revision} entry ${position} has invalid idx.`,
+        `${path} at ${revision} entry ${position} has invalid idx.`,
       );
     if (typeof tag !== "string" || !tag)
       throw new Error(
-        `${MIGRATION_JOURNAL} at ${revision} entry ${position} has invalid tag.`,
+        `${path} at ${revision} entry ${position} has invalid tag.`,
       );
     return { idx, tag };
   });
@@ -592,7 +607,7 @@ export function findManualRecoveryReasons(
 /**
  * Refuses `rollbackCompatible: true` when any migration added since `compatibility.database.from`
  * carries triggers, functions, constraint/table/column drops, row rewrites/backfills, or sign-in
- * origin / account pause columns.
+ * origin / account pause columns, or when its SQL file is missing from the release commit.
  */
 export function checkRollbackSafety(
   repositoryRoot: string,
@@ -605,14 +620,14 @@ export function checkRollbackSafety(
     entries,
     policy.compatibility.database.from,
     (tag) => {
+      const relative = `server/drizzle/${tag}.sql`;
       try {
-        return git(
-          repositoryRoot,
-          "show",
-          `${commit}:server/drizzle/${tag}.sql`,
-        );
+        return showCommittedFile(repositoryRoot, commit, relative).content;
       } catch {
-        return undefined;
+        const fullPath = `${gitPrefix(repositoryRoot)}${relative}`;
+        throw new Error(
+          `${commit} has no ${fullPath} for migration ${tag}; refusing rollbackCompatible: true without inspecting its SQL.`,
+        );
       }
     },
   );

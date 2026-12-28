@@ -575,9 +575,9 @@ SQL
    并删掉 `backup/revoked.tsv`（如果有）；恢复以后在「成员」页照着记得的重新停用。
 3. 执行下面这一段：停下新容器，删掉空库、建一个同名的库、装回备份，补上停用名单，放回文件。它会**删掉 `c=` 那个容器的整个数据库**，
    只能对第 1 步新起的容器执行；Compose 的 `c=` 写成 `"$r-app-1"`。最后一行写着「已恢复，还没有启动」，才算恢复完。
-   备份里的登录和没用过的邀请都作废：不然备份以后退出的登录、撤回的邀请又能用。所有人要重新登录，邀请要重新发。
+   恢复后，所有人都要重新登录，未用的邀请和电脑配对码也要重新申请。否则，备份后已撤销或使用过的码可能再次生效。备份里的已登记设备和历史配对记录会保留。外接库需用能处理全部租户的恢复账号执行整个事务，若有行级策略限制，应停下核对账号。
    外接库也要做这几件：停掉服务以后导出 `revoked_access`（整行，包括目录编号 `directory_id`；没有这一列的版本不用管）和每个邮箱现在是哪个账号（`users.id`），
-   装回备份以后、启动服务以前补回去，这些账号在备份里用的邮箱也写进去，再清空 `sessions`、撤回没用过的邀请。
+   装回备份以后、启动服务以前补回去，这些账号在备份里用的邮箱也写进去，再清空 `sessions`、撤回没用过的邀请，并按下方 SQL 让 `device_pair_codes` 中仍可使用的配对码失效。
 
 <!-- restore:start -->
 ```bash
@@ -615,7 +615,15 @@ INSERT INTO revoked_access (email, revoked_at, revoked_by) SELECT email, revoked
 DO $$ BEGIN
   UPDATE revoked_access r SET directory_id = k.directory_id FROM kept k WHERE k.email = r.email;
 EXCEPTION WHEN undefined_column THEN NULL; END $$;
+-- Abort if tenant policies would hide any rows from this recovery transaction.
+SET LOCAL row_security = off;
 DELETE FROM sessions;
+-- A code valid at backup time may have been cancelled or spent afterwards.
+-- Invalidate unused live codes before the restored service accepts any requests.
+DO $$ BEGIN
+  UPDATE device_pair_codes SET expires_at = to_timestamp(0)
+    WHERE used_at IS NULL AND expires_at > now();
+EXCEPTION WHEN undefined_table THEN NULL; END $$;
 DO $$ BEGIN
   UPDATE signup_invitations SET revoked_at = now() WHERE accepted_at IS NULL AND revoked_at IS NULL;
 EXCEPTION WHEN undefined_table THEN NULL; END $$;
