@@ -1,5 +1,6 @@
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
 import { type ClientOptions, client, RequestError } from "@/lib/client";
+import { rememberForSession } from "@/lib/session-memory";
 import { sidebarKeys } from "@/lib/threads/sidebar";
 import { deviceKeys } from "./queries";
 
@@ -89,6 +90,11 @@ const ANSWER_WITHIN_MS = 8_000;
 
 /** One after another, so the last thing said is the last thing kept. */
 let saying: Promise<unknown> = Promise.resolve();
+/** Bumped when signing out or switching accounts so queued retries never replay under the next account. */
+let sessionEpoch = 0;
+rememberForSession(() => {
+  sessionEpoch += 1;
+});
 
 /**
  * What the person pressed on a card that asks for a computer: not now, or connect one. Kept on the
@@ -99,13 +105,16 @@ let saying: Promise<unknown> = Promise.resolve();
 export function sayOnCard(
   said: OnCard & ({ said: "later" } | { said: "connect"; press: number }),
 ): void {
+  const epoch = sessionEpoch;
   const tell = () =>
-    client("/api/devices/cards", {
-      method: "POST",
-      body: said,
-      signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
-      fallback: "没能记下你的选择。",
-    });
+    epoch !== sessionEpoch
+      ? undefined
+      : client("/api/devices/cards", {
+          method: "POST",
+          body: said,
+          signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
+          fallback: "没能记下你的选择。",
+        });
   saying = saying
     .then(tell)
     .catch(tell)
