@@ -72,6 +72,7 @@ const MARK = "xiongbao:carried-on:";
 
 /** Marks kept here as well, for a browser that refuses `localStorage` (a private window, a policy). */
 const carriedHere = new Set<string>();
+rememberForSession(() => carriedHere.clear());
 
 function hasCarriedOn(toolCallId: string): boolean {
   if (carriedHere.has(toolCallId)) return true;

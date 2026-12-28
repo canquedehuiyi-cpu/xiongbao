@@ -57,6 +57,10 @@ import {
   type SendFailure,
 } from "@/lib/copilot/conversation";
 import { deploymentKeys } from "@/lib/deployment/queries";
+import {
+  sayOnCard as postSayOnCard,
+  saidOnCards,
+} from "@/lib/devices/mutations";
 import { deviceKeys, type RegisteredDevice } from "@/lib/devices/queries";
 import { askToConnectThisComputer } from "@/lib/devices/this-computer";
 import { forgetSession } from "@/lib/session-memory";
@@ -1969,4 +1973,96 @@ test("the address the page opens is the one the client answers", () => {
   );
   for (const side of [client, page])
     expect(side).toContain("xiongbao-device-declined");
+});
+
+test("a delayed desktop decline after sign-out does not touch the prior card or send to the server, while a new session's decline still runs", async () => {
+  // Positive: same-session decline runs once.
+  let sameSession = 0;
+  askToConnectThisComputer(() => {
+    sameSession += 1;
+  });
+  window.dispatchEvent(new Event("xiongbao-device-declined"));
+  window.dispatchEvent(new Event("xiongbao-device-declined"));
+  expect(sameSession).toBe(1);
+
+  // Negative: signing out drops the pending callback and listener for the prior card.
+  window.xiongbaoDevice = { version: "0.2.29", deviceId: null };
+  const conversation = "conv-declined-guard";
+  const view = draw(place(), "cloud", conversation);
+  await view.user.click(
+    await view.findByRole("button", { name: "连接这台电脑" }),
+  );
+  await waitFor(() => expect(saidOnCard).toHaveLength(1));
+  await saidOnCards();
+  saidOnCard = [];
+  cleanup();
+  forgetSession();
+
+  window.dispatchEvent(new Event("xiongbao-device-declined"));
+  await settle();
+  expect(
+    localStorage.getItem(`xiongbao:connect-declined:${conversation}`),
+  ).toBeNull();
+  expect(saidOnCard).toEqual([]);
+
+  // Positive: next session on the same page receives its own decline callback.
+  let nextSession = 0;
+  askToConnectThisComputer(() => {
+    nextSession += 1;
+  });
+  window.dispatchEvent(new Event("xiongbao-device-declined"));
+  expect(nextSession).toBe(1);
+});
+
+test("sayOnCard retries once in the same session, drops queued sends and retries after sign-out, and works for the next session", async () => {
+  const sent: { card: string; said: string }[] = [];
+  let releaseOld = () => {};
+  const oldGate = new Promise<void>((resolve) => {
+    releaseOld = resolve;
+  });
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input instanceof Request ? input.url : input);
+      if (init?.method === "POST" && path.endsWith("/api/devices/cards")) {
+        const body = JSON.parse(String(init.body)) as {
+          card: string;
+          said: string;
+        };
+        sent.push(body);
+        if (body.card === "same-1" && sent.length === 1)
+          return Response.json({ error: "temporary" }, { status: 500 });
+        if (body.card === "old-1") {
+          await oldGate;
+          return Response.json({ error: "temporary" }, { status: 500 });
+        }
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ devices });
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  // Positive: transient failure in the same session retries once.
+  postSayOnCard({ card: "same-1", conversation: "c-same", said: "later" });
+  await saidOnCards();
+  expect(sent.map((item) => item.card)).toEqual(["same-1", "same-1"]);
+
+  // Negative: sign-out before failure/queue settles drops both retry of old-1 and queued old-2.
+  postSayOnCard({ card: "old-1", conversation: "c-old", said: "later" });
+  postSayOnCard({ card: "old-2", conversation: "c-old", said: "later" });
+  await waitFor(() => expect(sent).toHaveLength(3));
+  forgetSession();
+  releaseOld();
+  await saidOnCards();
+  expect(sent.map((item) => item.card)).toEqual(["same-1", "same-1", "old-1"]);
+
+  // Positive: the next session sends normally.
+  postSayOnCard({ card: "new-1", conversation: "c-new", said: "later" });
+  await saidOnCards();
+  expect(sent.map((item) => item.card)).toEqual([
+    "same-1",
+    "same-1",
+    "old-1",
+    "new-1",
+  ]);
 });
