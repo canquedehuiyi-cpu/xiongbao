@@ -4,7 +4,13 @@ import {
   queryOptions,
 } from "@tanstack/react-query";
 import { agentKeys } from "@/lib/agents/queries";
-import { client } from "@/lib/client";
+import {
+  checkSession,
+  currentPageUserId,
+  ensurePageSession,
+  SESSION_ACCOUNT_CHANGED_CODE,
+} from "@/lib/auth/session-watch";
+import { client, RequestError } from "@/lib/client";
 
 /** A published Team Bot as this person sees it. Audience fields only for its owner and admins. */
 export type TeamBot = {
@@ -156,6 +162,51 @@ export function teamBotConsentsQueryOptions() {
   });
 }
 
+/** Mirrors `EXPECTED_USER_HEADER` in server/src/team-bots/routes.ts. */
+const EXPECTED_USER_HEADER = "x-xiongbao-expected-user-id";
+
+async function writeConsentChange(
+  url: string,
+  options: Parameters<typeof client>[1],
+): Promise<void> {
+  const expectedUserId = currentPageUserId();
+  await ensurePageSession();
+  try {
+    await client(url, {
+      ...options,
+      ...(expectedUserId
+        ? {
+            headers: {
+              ...options?.headers,
+              [EXPECTED_USER_HEADER]: expectedUserId,
+            },
+          }
+        : {}),
+    });
+  } catch (error) {
+    if (
+      error instanceof RequestError &&
+      error.status === 409 &&
+      error.code === SESSION_ACCOUNT_CHANGED_CODE
+    ) {
+      void checkSession();
+    }
+    throw error;
+  }
+}
+
+function refreshConsentsIfSameSession(
+  queryClient: QueryClient,
+  error: unknown,
+) {
+  if (
+    error instanceof RequestError &&
+    error.code === SESSION_ACCOUNT_CHANGED_CODE
+  )
+    return;
+  return queryClient.invalidateQueries({ queryKey: teamBotConsentKeys.all });
+}
+
 /**
  * Take back one answer; with no `botId`, the one given to every shared employee. The other kind, where
  * the person gave both, still stands: {@link revokeAppConsentsMutationOptions} takes back both.
@@ -163,14 +214,14 @@ export function teamBotConsentsQueryOptions() {
 export function revokeTeamBotConsentMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationFn: async (input: { serverId: string; botId?: string }) => {
-      await client("/api/team-bots/consents/revoke", {
+      await writeConsentChange("/api/team-bots/consents/revoke", {
         method: "POST",
         body: input,
         fallback: "没能撤销，请再试一次。",
       });
     },
-    onSettled: () =>
-      queryClient.invalidateQueries({ queryKey: teamBotConsentKeys.all }),
+    onSettled: (_data, error) =>
+      refreshConsentsIfSameSession(queryClient, error),
   });
 }
 
@@ -178,27 +229,27 @@ export function revokeTeamBotConsentMutationOptions(queryClient: QueryClient) {
 export function revokeAppConsentsMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationFn: async (serverIds: readonly string[]) => {
-      await client("/api/team-bots/consents/revoke-app", {
+      await writeConsentChange("/api/team-bots/consents/revoke-app", {
         method: "POST",
         body: { serverIds },
         fallback: "没能撤销，这些授权都还有效。请再试一次。",
       });
     },
-    onSettled: () =>
-      queryClient.invalidateQueries({ queryKey: teamBotConsentKeys.all }),
+    onSettled: (_data, error) =>
+      refreshConsentsIfSameSession(queryClient, error),
   });
 }
 
 export function clearTeamBotConsentsMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     mutationFn: async () => {
-      await client("/api/team-bots/consents", {
+      await writeConsentChange("/api/team-bots/consents", {
         method: "DELETE",
         fallback: "你给共享员工的授权没能清除。",
       });
     },
-    onSettled: () =>
-      queryClient.invalidateQueries({ queryKey: teamBotConsentKeys.all }),
+    onSettled: (_data, error) =>
+      refreshConsentsIfSameSession(queryClient, error),
   });
 }
 

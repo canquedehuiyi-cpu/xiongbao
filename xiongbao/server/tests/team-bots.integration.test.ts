@@ -42,7 +42,11 @@ import {
 import { TEAM_TENANT } from "../src/db/schema/tenant";
 import { PluginRefusedError } from "../src/plugins/store";
 import { teamBotAccess } from "../src/team-bots/access";
-import { createTeamBotRoutes } from "../src/team-bots/routes";
+import {
+  createTeamBotRoutes,
+  EXPECTED_USER_HEADER,
+  SESSION_ACCOUNT_CHANGED_CODE,
+} from "../src/team-bots/routes";
 import {
   createTeamBots,
   TEAM_BOT_CONSENT_MARKER,
@@ -107,6 +111,7 @@ function teamBotRequest(
   path: string,
   body?: unknown,
   store: TeamBots = teamBots,
+  extraHeaders?: Record<string, string>,
 ) {
   const signedIn: MiddlewareHandler<{ Variables: AppVariables }> = async (
     context,
@@ -117,14 +122,17 @@ function teamBotRequest(
   };
   const app = new Hono<{ Variables: AppVariables }>();
   app.route("/", createTeamBotRoutes(store, signedIn, adminScope));
+  const headers =
+    body === undefined && !extraHeaders
+      ? undefined
+      : {
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+          ...extraHeaders,
+        };
   return app.request(`http://test${path}`, {
     method,
-    ...(body === undefined
-      ? {}
-      : {
-          body: JSON.stringify(body),
-          headers: { "content-type": "application/json" },
-        }),
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(headers ? { headers } : {}),
   });
 }
 
@@ -885,6 +893,83 @@ describe("Team Bots in PostgreSQL", () => {
     expect(
       await revoke({ serverIds: ["gmail"], userId: other.id }, "-app"),
     ).toBe(400);
+  });
+
+  test("expected account header guards consent revoke, revoke-app, and clear without breaking legacy callers", async () => {
+    const { teammate, other, first, allow, call } = await twoSharedBots();
+    await allow(teammate, first, "gmail", "allow_always");
+    await allow(teammate, first, "github", "allow_always");
+    await allow(teammate, first, "gmail", "allow_all_team_bots");
+    await allow(other, first, "gmail", "allow_always");
+    const listed = async (who: typeof teammate) =>
+      (await teamBotRequest(who, "GET", "/consents")).json();
+    const teammateBefore = await listed(teammate);
+    const otherBefore = await listed(other);
+
+    // Mismatched expected account: refused with 409 on all 3 endpoints, zero DB writes.
+    for (const [method, path, body] of [
+      ["POST", "/consents/revoke", { serverId: "gmail", botId: first }],
+      ["POST", "/consents/revoke-app", { serverIds: ["gmail"] }],
+      ["DELETE", "/consents", undefined],
+    ] as const) {
+      const refused = await teamBotRequest(
+        other,
+        method,
+        path,
+        body,
+        teamBots,
+        { [EXPECTED_USER_HEADER]: teammate.id },
+      );
+      expect(refused.status).toBe(409);
+      expect((await refused.json()) as { code?: string }).toMatchObject({
+        code: SESSION_ACCOUNT_CHANGED_CODE,
+      });
+      expect(await listed(teammate)).toEqual(teammateBefore);
+      expect(await listed(other)).toEqual(otherBefore);
+    }
+
+    // Blank / oversized header: refused with 400, zero DB writes.
+    for (const bad of ["", "   ", "a".repeat(201)]) {
+      const refused = await teamBotRequest(
+        teammate,
+        "DELETE",
+        "/consents",
+        undefined,
+        teamBots,
+        { [EXPECTED_USER_HEADER]: bad },
+      );
+      expect(refused.status).toBe(400);
+      expect(await listed(teammate)).toEqual(teammateBefore);
+    }
+
+    // Matching expected account: proceeds normally and touches only the session actor.
+    const matched = await teamBotRequest(
+      teammate,
+      "POST",
+      "/consents/revoke",
+      { serverId: "gmail", botId: first },
+      teamBots,
+      { [EXPECTED_USER_HEADER]: teammate.id },
+    );
+    expect(matched.status).toBe(204);
+    expect(await call(other, first)).toBe(other.id);
+    expect((await listed(teammate)).everyBot).toEqual(["gmail"]);
+
+    // Legacy callers omitting the header remain compatible and act only on the session actor.
+    expect(
+      (
+        await teamBotRequest(teammate, "POST", "/consents/revoke-app", {
+          serverIds: ["gmail"],
+        })
+      ).status,
+    ).toBe(204);
+    expect((await listed(teammate)).everyBot).toEqual([]);
+    expect(await listed(other)).toEqual(otherBefore);
+    expect((await teamBotRequest(teammate, "DELETE", "/consents")).status).toBe(
+      204,
+    );
+    expect(await listed(teammate)).toEqual({ consents: [], everyBot: [] });
+    expect(await listed(other)).toEqual(otherBefore);
   });
 
   test("taking an app back whole, or everything, that fails half way takes back nothing and says it failed", async () => {

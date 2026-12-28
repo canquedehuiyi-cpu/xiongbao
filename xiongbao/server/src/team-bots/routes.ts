@@ -1,4 +1,4 @@
-import { Hono, type MiddlewareHandler } from "hono";
+import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import { OwnerlessBotPrivateError } from "../agents/profile-store";
 import type { AdminScope } from "../auth/admin-scope";
@@ -10,6 +10,27 @@ import {
   TeamBotRefusedError,
   type TeamBots,
 } from "./team-bots";
+
+/** Optional header sent by newer browser pages so a stale tab cannot revoke or clear another account's consents. */
+export const EXPECTED_USER_HEADER = "x-xiongbao-expected-user-id";
+export const SESSION_ACCOUNT_CHANGED_CODE = "session_account_changed";
+
+function checkExpectedUser(context: Context<{ Variables: AppVariables }>) {
+  const raw = context.req.header(EXPECTED_USER_HEADER);
+  if (raw === undefined) return undefined;
+  const expected = raw.trim();
+  if (!expected || expected.length > 200)
+    return context.json({ error: "Expected account header is invalid." }, 400);
+  if (expected !== context.var.actor.id)
+    return context.json(
+      {
+        error: "当前登录账号已变化，请刷新页面后重试。",
+        code: SESSION_ACCOUNT_CHANGED_CODE,
+      },
+      409,
+    );
+  return undefined;
+}
 
 export function createTeamBotRoutes(
   teamBots: TeamBots,
@@ -77,6 +98,8 @@ export function createTeamBotRoutes(
   );
   // One answer. `revoke-app` takes back every answer for an app, the plain DELETE below all of them.
   routes.post("/consents/revoke", async (context) => {
+    const mismatch = checkExpectedUser(context);
+    if (mismatch) return mismatch;
     const input = z
       .strictObject({
         serverId: z.string().min(1).max(200),
@@ -87,6 +110,8 @@ export function createTeamBotRoutes(
     return context.body(null, 204);
   });
   routes.post("/consents/revoke-app", async (context) => {
+    const mismatch = checkExpectedUser(context);
+    if (mismatch) return mismatch;
     const { serverIds } = z
       .strictObject({
         // More than one where the site offers an app twice: the person sees one app of that name.
@@ -97,6 +122,8 @@ export function createTeamBotRoutes(
     return context.body(null, 204);
   });
   routes.delete("/consents", async (context) => {
+    const mismatch = checkExpectedUser(context);
+    if (mismatch) return mismatch;
     await teamBots.clearConsents(context.var.actor);
     return context.body(null, 204);
   });
