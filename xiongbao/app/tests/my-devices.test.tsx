@@ -51,6 +51,9 @@ function draw(
   devices: RegisteredDevice[],
   employeesRunOn?: "cloud" | "device",
 ) {
+  const status: { value: { state: string; deviceId?: string } } = {
+    value: { state: "waiting" },
+  };
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
@@ -80,8 +83,13 @@ function draw(
         { status: 200 },
       );
     }
-    if (url === "/api/devices/pair/cancel")
+    if (url === "/api/devices/pair/status")
+      return new Response(JSON.stringify(status.value), { status: 200 });
+    if (url === "/api/devices/pair/cancel") {
+      if (status.value.state !== "used")
+        status.value = { state: "unavailable" };
       return new Response(null, { status: 204 });
+    }
     if (url.includes("/pair")) {
       return new Response(
         JSON.stringify({
@@ -95,6 +103,7 @@ function draw(
   }) as typeof fetch;
 
   return {
+    status,
     queryClient,
     view: render(
       <QueryClientProvider client={queryClient}>
@@ -293,12 +302,13 @@ test("the pairing card says by itself that the computer connected, for a new one
       "Studio desktop",
     ],
   ] as const) {
-    const { view, queryClient } = draw([...before]);
+    const { view, queryClient, status } = draw([...before]);
     await userEvent
       .setup({ document: view.baseElement.ownerDocument })
       .click(await view.findByRole("button", { name: /^配对.*电脑$/ }));
     expect(await view.findByText("K7M2QP4R")).toBeTruthy();
     expect(view.queryByText(/已经连接，可以用了/)).toBeNull();
+    status.value = { state: "used", deviceId: studio.deviceId };
     queryClient.setQueryData(deviceKeys.list(), [...after]);
     expect(
       await view.findByText(`「${name}」已经连接，可以用了。`),
@@ -511,11 +521,12 @@ test("none said to be the one: the page says so first, and one press says it", a
 });
 
 test("a second computer paired from here does not take the work: the card says which one is used and how to change it", async () => {
-  const { view, queryClient } = draw([{ ...studio, inUse: true }]);
+  const { view, queryClient, status } = draw([{ ...studio, inUse: true }]);
   await userEvent
     .setup({ document: view.baseElement.ownerDocument })
     .click(await view.findByRole("button", { name: "配对另一台电脑" }));
   await view.findByText("K7M2QP4R");
+  status.value = { state: "used", deviceId: laptop.deviceId };
   queryClient.setQueryData(deviceKeys.list(), [
     { ...studio, inUse: true },
     { ...laptop, online: true, inUse: false },
@@ -827,4 +838,90 @@ test("an offline or incompatible server never appears to have cancelled the code
   await view.findByRole("button", { name: "配对一台电脑" });
   expect(attempts).toBe(3);
   expect(calls.filter((c) => c.path.endsWith("/pair"))).toHaveLength(1);
+});
+
+test("another tab pairing a different computer never consumes this code or hides its cancel button", async () => {
+  const devices: RegisteredDevice[] = [];
+  const { view, queryClient } = draw(devices);
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+  await view.findByText("K7M2QP4R");
+  devices.push(laptop);
+  queryClient.setQueryData(deviceKeys.list(), [...devices]);
+  await view.findByText("Travel laptop");
+  await waitFor(() =>
+    expect(
+      calls.filter((c) => c.path.endsWith("/pair/status")).length,
+    ).toBeGreaterThan(1),
+  );
+  expect(view.queryByText("完成")).toBeNull();
+  expect(view.getByText("K7M2QP4R")).toBeTruthy();
+  await user.click(view.getByRole("button", { name: "取消配对" }));
+  await view.findByRole("button", { name: "配对另一台电脑" });
+  for (const entry of calls.filter((c) => c.path.endsWith("/pair/status"))) {
+    expect(entry.method).toBe("POST");
+    expect(entry.body).toBe(JSON.stringify({ code: "K7M2QP4R" }));
+    expect(entry.path).toBe("/api/devices/pair/status");
+  }
+});
+
+test("a spent code names only the matching device even if two appear at once", async () => {
+  const { view, queryClient, status } = draw([]);
+  await userEvent
+    .setup({ document: view.baseElement.ownerDocument })
+    .click(await view.findByRole("button", { name: "配对一台电脑" }));
+  await view.findByText("K7M2QP4R");
+  status.value = { state: "used", deviceId: studio.deviceId };
+  queryClient.setQueryData(deviceKeys.list(), [laptop, studio]);
+  expect(
+    await view.findByText("「Studio desktop」已经连接，可以用了。"),
+  ).toBeTruthy();
+  expect(view.queryByText(/「Travel laptop」已经连接/)).toBeNull();
+  expect(view.queryByText("K7M2QP4R")).toBeNull();
+});
+
+test("if registration won the cancel race the person is told how to remove the computer", async () => {
+  const { view, status } = draw([]);
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+  await view.findByText("K7M2QP4R");
+  status.value = { state: "used", deviceId: laptop.deviceId };
+  await user.click(view.getByRole("button", { name: "取消配对" }));
+  expect(await view.findByText(/取消前完成配对/)).toBeTruthy();
+  expect(view.queryByText("K7M2QP4R")).toBeNull();
+  expect(view.queryByText("完成")).toBeNull();
+});
+
+test("the page stops showing an expired code, and only the user can mint another", async () => {
+  const { view, status } = draw([]);
+  status.value = { state: "unavailable" };
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+  expect(await view.findByText(/配对码已失效/)).toBeTruthy();
+  expect(view.queryByText("K7M2QP4R")).toBeNull();
+  expect(calls.filter((c) => c.path.endsWith("/pair"))).toHaveLength(1);
+  await user.click(view.getByRole("button", { name: "知道了" }));
+  expect(
+    await view.findByRole("button", { name: "配对一台电脑" }),
+  ).toBeTruthy();
+});
+
+test("an old server or unreadable reply cannot turn a change of list into an apparent success", async () => {
+  const { view, queryClient } = draw([]);
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (path, init) =>
+    String(path).endsWith("/pair/status")
+      ? new Response("<html>old server</html>", { status: 200 })
+      : original(path, init)) as typeof fetch;
+  const user = userEvent.setup({ document: view.baseElement.ownerDocument });
+  await user.click(await view.findByRole("button", { name: "配对一台电脑" }));
+  await view.findByText(/暂时无法核对/);
+  queryClient.setQueryData(deviceKeys.list(), [studio]);
+  await view.findByText("Studio desktop");
+  expect(view.queryByText("完成")).toBeNull();
+  expect(view.getByText("K7M2QP4R")).toBeTruthy();
+  await user.click(view.getByRole("button", { name: "取消配对" }));
+  expect((await view.findByRole("alert")).textContent).toContain(
+    "可能仍然有效",
+  );
 });

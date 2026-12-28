@@ -27,6 +27,48 @@ export function mintPairCodeMutationOptions() {
   });
 }
 
+export type PairStatus =
+  | { state: "waiting" | "unavailable" }
+  | { state: "used"; deviceId: string };
+
+/** Read only the issued code. It must never be part of a URL or query cache key. */
+export async function readPairStatus(
+  code: string,
+  signal?: AbortSignal,
+): Promise<PairStatus> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const timer = setTimeout(abort, 8500);
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    if (signal?.aborted) abort();
+    const response = await client("/api/devices/pair/status", {
+      method: "POST",
+      body: { code },
+      signal: controller.signal,
+      fallback: "暂时无法核对配对结果。",
+    });
+    if (response.status === 200) {
+      const data = (await response.json()) as {
+        state?: unknown;
+        deviceId?: unknown;
+      } | null;
+      if (data?.state === "waiting" || data?.state === "unavailable")
+        return { state: data.state };
+      if (
+        data?.state === "used" &&
+        typeof data.deviceId === "string" &&
+        data.deviceId.trim()
+      )
+        return { state: "used", deviceId: data.deviceId };
+    }
+    throw new Error("暂时无法核对配对结果。");
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
 /** Send the code in the authenticated body only. Never put a live code in a URL or a retry queue. */
 export async function cancelPairCode(code: string): Promise<void> {
   const controller = new AbortController();

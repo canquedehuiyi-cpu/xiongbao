@@ -13,6 +13,9 @@ import {
   cancelPairCode,
   chooseDeviceMutationOptions,
   mintPairCodeMutationOptions,
+  type PairingCode,
+  type PairStatus,
+  readPairStatus,
   reviewDeviceActionMutationOptions,
   setDeviceAppTrustMutationOptions,
 } from "@/lib/devices/mutations";
@@ -31,20 +34,12 @@ import {
 } from "@/lib/devices/this-computer";
 import { relativeTime } from "@/lib/relative-time";
 
+const noDevices: readonly RegisteredDevice[] = [];
+
 /** How a runner is told where to dial, in the form the person can paste. */
 function runnerCommand(server: string, code: string): string {
   return `bun runner/src/index.ts --server ${server} --pair ${code}`;
 }
-
-/** 配对时记下的样子：哪些电脑已经在、各自上次配对的时间。之后多出来或变了的那台，就是刚连上的。 */
-type Pairing = {
-  code: string;
-  expiresAt: string;
-  before: Record<string, string | undefined>;
-};
-
-const pairedAtById = (devices: readonly RegisteredDevice[]) =>
-  Object.fromEntries(devices.map((device) => [device.id, device.pairedAt]));
 
 /**
  * 我的设备（2026-12-26 改版）：先说哪台电脑连着、员工能用它做什么、还缺什么；配对别的电脑排在后面，只有一台
@@ -66,7 +61,7 @@ export function MyDevices() {
    * outlive the screen it was minted on and be served again by a cache hit. Leaving this screen, or
    * reloading it, drops the local view. Explicit cancellation invalidates unused codes on the server.
    */
-  const [pairing, setPairing] = useState<Pairing | null>(null);
+  const [pairing, setPairing] = useState<PairingCode | null>(null);
   /** 这个页面开在设备端里时，眼前这台电脑；普通浏览器里没有。 */
   const here = useThisComputer();
   const [asked, setAsked] = useState(false);
@@ -75,31 +70,17 @@ export function MyDevices() {
     // 有人正看着配对码、或正在设备端里点连接，问得勤一些。
     ...(pairing || asked ? { refetchInterval: 3_000 } : {}),
   });
-  const list = devices.data ?? [];
+  const list = devices.data ?? noDevices;
   const own = pairedHere(here, list);
   /** 眼前这台还没连接：主要的一步是连它，不是抄配对码。列表读到以后才说，免得闪一下。 */
   const connectHere = here !== null && devices.data !== undefined && !own;
   /** 套餐的台数连满了：再连一台会被拒绝，所以先说要移除一台，不给走不通的按钮。 */
   const full = useFullSeats(list.length);
-  const joined = pairing
-    ? list.find(
-        (device) =>
-          !(device.id in pairing.before) ||
-          pairing.before[device.id] !== device.pairedAt,
-      )
-    : undefined;
-
   const startPairing = () =>
     mint.mutate(undefined, {
       onSuccess: (minted) => {
         mint.reset();
-        setPairing({
-          ...minted,
-          before: pairedAtById(
-            queryClient.getQueryData<RegisteredDevice[]>(deviceKeys.list()) ??
-              [],
-          ),
-        });
+        setPairing(minted);
       },
     });
 
@@ -178,7 +159,6 @@ export function MyDevices() {
 
         {pairing ? (
           <PairingCard
-            joined={joined}
             list={list}
             onClose={() => {
               setPairing(null);
@@ -436,38 +416,110 @@ function CopyValue({ label, value }: { label: string; value: string }) {
 
 /** 配对码那张卡片。那台电脑一连上，它自己说「已连接」，不用人猜成没成。 */
 function PairingCard({
-  joined,
   list,
   onClose,
   pairing,
 }: {
-  joined: RegisteredDevice | undefined;
   list: readonly RegisteredDevice[];
   onClose: () => void;
-  pairing: Pairing;
+  pairing: PairingCode;
 }) {
   const download = useQuery(deploymentCapabilitiesQueryOptions()).data
     ?.deviceDownloadUrl;
   const isAdmin = useQuery(currentUserQueryOptions()).data?.role === "admin";
-  const [cancel, setCancel] = useState<"idle" | "waiting" | "failed">("idle");
+  const [result, setResult] = useState<PairStatus | { state: "unknown" }>({
+    state: "waiting",
+  });
+  const [cancel, setCancel] = useState<"idle" | "waiting" | "failed" | "spent">(
+    "idle",
+  );
   const card = useRef<HTMLFieldSetElement>(null);
-  // Once the person presses pair the button is gone. Move to the instructions, not the page top.
+  const checking = useRef<AbortController | null>(null);
+  const joined =
+    result.state === "used"
+      ? list.find((device) => device.deviceId === result.deviceId)
+      : undefined;
+  const terminal = result.state === "used" || result.state === "unavailable";
+
+  // A different window can pair another device while this code is still active.
+  // Refresh on a change to the list, but take proof of use only from the signed-in issuer's code.
   useEffect(() => {
-    if (!joined && card.current) {
+    if (terminal || cancel === "waiting") return;
+    const watch = new AbortController();
+    checking.current = watch;
+    let alarm: ReturnType<typeof setTimeout> | undefined;
+    const check = async () => {
+      try {
+        const answer = await readPairStatus(pairing.code, watch.signal);
+        if (watch.signal.aborted) return;
+        setResult(answer);
+        if (answer.state !== "waiting") return;
+      } catch {
+        if (watch.signal.aborted) return;
+        setResult({ state: "unknown" });
+      }
+      const remaining = Date.parse(pairing.expiresAt) - Date.now();
+      const next = list.length ? 10000 : 15000;
+      alarm = setTimeout(
+        check,
+        remaining > 0 ? Math.min(next, remaining + 200) : next,
+      );
+    };
+    void check();
+    return () => {
+      watch.abort();
+      clearTimeout(alarm);
+    };
+  }, [cancel, list, pairing, terminal]);
+
+  useEffect(() => {
+    if (card.current) {
       card.current.focus({ preventScroll: true });
       card.current.scrollIntoView?.({ block: "start" });
     }
-  }, [joined]);
+  }, []);
+
   async function stopPairing() {
     if (cancel === "waiting") return;
+    checking.current?.abort();
     setCancel("waiting");
     try {
       await cancelPairCode(pairing.code);
+      // Cancellation is idempotent. A concurrent registration can have won the race.
+      const answer = await readPairStatus(pairing.code);
+      if (answer.state === "unavailable") return onClose();
+      if (answer.state === "used") {
+        setResult(answer);
+        setCancel("spent");
+        return;
+      }
     } catch {
-      setCancel("failed");
-      return;
+      // Keep the same code and retry action when the outcome isn't known.
     }
-    onClose();
+    setCancel("failed");
+  }
+
+  if (
+    result.state === "unavailable" ||
+    (result.state === "used" && (!joined || cancel === "spent"))
+  ) {
+    return (
+      <div
+        role="status"
+        className="grid gap-3 rounded-lg border border-border p-3 text-sm"
+      >
+        <p>
+          {result.state === "unavailable"
+            ? "这个配对码已失效。如需连接，请重新生成。"
+            : cancel === "spent"
+              ? "这台电脑已在取消前完成配对。要断开连接，请在设备列表里移除它。"
+              : "配对码已使用。请查看设备列表，确认连接的是你的电脑。"}
+        </p>
+        <Button onClick={onClose} size="sm">
+          知道了
+        </Button>
+      </div>
+    );
   }
   if (joined) {
     const used = list.find((device) => device.inUse);
@@ -548,6 +600,11 @@ function PairingCard({
         前有效，只能用一次，别发给他人。连接成功后这里会自动显示。
       </p>
       <div>
+        {result.state === "unknown" && cancel === "idle" ? (
+          <p role="status" className="mb-2">
+            暂时无法核对配对结果。请检查网络，或在设备列表里确认。不要重复配对。
+          </p>
+        ) : null}
         <Button
           disabled={cancel === "waiting"}
           onClick={() => void stopPairing()}
