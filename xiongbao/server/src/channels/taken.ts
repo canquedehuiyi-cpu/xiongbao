@@ -171,7 +171,7 @@ export function createTakenCheck(deps: {
     return {
       running: turn.running,
       unclear: turn.unclear,
-      taken: [...taken],
+      taken: ids.filter((id) => taken.has(id)),
       arriving: turn.arriving.filter((id) => !taken.has(id)),
       gone: files.filter((id) => !there.has(id)),
     };
