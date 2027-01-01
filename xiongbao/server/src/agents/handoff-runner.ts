@@ -164,8 +164,8 @@ const PAUSED_SINCE = "这件活停了，不会自己接着做。做没做完请�
 export type GivenUp = {
   /** The last of its tries was at that work here, as the hop was given up. */
   atWork: boolean;
-  /** Work that is not over goes on, and is not said to have stopped. */
-  keepsOpen?: boolean;
+  /** Its employee was paused: work that is not over goes on once it is not, and of a try that went wrong that is why. */
+  paused?: boolean;
 };
 
 /**
@@ -238,7 +238,7 @@ export function createHandoffRunner(options: {
   /**
    * The same of a hop (`key`) that is given up (`why`), for the work of its tries (the runs `runIds`), which
    * another server may have seen end too. `done`: that work was done all the same. `soon`: as for
-   * `alreadyAtIt`. `open`: it is not over, where that is to be left (`keepsOpen`). False: nobody but the hop says
+   * `alreadyAtIt`. `open`: it is not over, where that is to be left (`paused`). False: nobody but the hop says
    * what became of it.
    */
   givenUpAfter?: (
@@ -782,7 +782,7 @@ export function createHandoffRunner(options: {
                 item.key,
                 item.attempts - 1,
                 PAUSED_SINCE,
-                { atWork: false, keepsOpen: true },
+                { atWork: false, paused: true },
               );
               if (home !== "open") {
                 ours.delete(item.key);

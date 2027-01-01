@@ -122,7 +122,8 @@ export async function endOnCard(
         id: tasks.id,
         round: tasks.activeRunRef,
         // 不看 `acceptedAt`：换人接手时它会清掉，前一位做过的还在。`${tasks.id}` 在这里会被当成流水自己的编号。
-        taken: sql<boolean>`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id and ${taskEvents.kind} = 'accepted')`,
+        // 也看有没有别的轮次：转交的活重试时跟着同一张卡走，前一次做到一半才有人跟进的，没有「接下」这一条。
+        taken: sql<boolean>`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id and ${taskEvents.kind} = 'accepted') or ${othersOnCard(turn)}`,
         live: sql<boolean>`exists (select 1 from ${threadRunLiveness} where ${threadRunLiveness.runId} = ${tasks.activeRunRef} and ${threadRunLiveness.status} = 'running')`,
       })
       .from(tasks)
@@ -168,6 +169,18 @@ export async function endOnCard(
 }
 
 const endingOf = (turnId: string) => `acp-ended-${turnId}`;
+
+/** 这张卡（查询里的 `tasks`）的流水里，有没有这一轮（`runRef`）以外的轮次：有就是别的轮次也做过它。 */
+export const othersOnCard = ({
+  tenantId,
+  turnId,
+  runRef,
+}: {
+  tenantId: string;
+  turnId: string | undefined;
+  runRef?: string | undefined;
+}) =>
+  sql<boolean>`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id and ${taskEvents.detail}->>'runId' not in (${runRef ?? ""}, ${endingOf(turnId ?? "")}))`;
 
 /**
  * 电脑上的一件活没做完就结束了，这时却没有哪一轮在跟它：到点时电脑不在线，对话里说的是「电脑连回来以后，做完的会补在

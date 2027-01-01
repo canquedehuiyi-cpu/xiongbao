@@ -268,7 +268,7 @@ export function createAcpTurnStore(
   return {
     async enqueue(turn) {
       const { signedInWith, runRef } = acpPromptOf(turn);
-      const { tenantId, turnId } = turn;
+      const { tenantId, turnId, agentId } = turn;
       const stopped = async (handle: Pick<Database, "execute">) =>
         runRef !== undefined && (await turnTakenBack(handle, tenantId, runRef));
       const never = () =>
@@ -283,11 +283,16 @@ export function createAcpTurnStore(
           )
             throw new Error("the 熊宝 account that asked for this turn is cut");
           if (await stopped(transaction)) throw never();
+          // Held until this is written: whoever cancels the card, or gives it to another, finds the turn after that.
           const [hop] = runRef
             ? await transaction
-                .select({ askedIn: threads.id })
+                .select({
+                  askedIn: threads.id,
+                  status: tasks.status,
+                  by: tasks.executorAgentId,
+                })
                 .from(tasks)
-                .innerJoin(threads, eq(threads.id, tasks.channelRef))
+                .leftJoin(threads, eq(threads.id, tasks.channelRef))
                 .where(
                   and(
                     eq(tasks.tenantId, tenantId),
@@ -296,7 +301,10 @@ export function createAcpTurnStore(
                   ),
                 )
                 .limit(1)
+                .for("share", { of: tasks })
             : [];
+          if (hop?.status === "cancelled" || (hop?.by && hop.by !== agentId))
+            throw never();
           await transaction
             .insert(acpTurns)
             .values({
@@ -306,7 +314,7 @@ export function createAcpTurnStore(
               deviceId: turn.deviceId,
               turnId: turn.turnId,
               status: "queued",
-              prompt: hop
+              prompt: hop?.askedIn
                 ? { ...(turn.prompt as object), askedIn: hop.askedIn }
                 : turn.prompt,
             })

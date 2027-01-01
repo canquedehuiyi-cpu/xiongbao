@@ -260,7 +260,9 @@ export type Delivery = {
       threadId: string;
       cardRef?: string;
     },
-  ): Promise<(RunCard & { dueReported: boolean }) | null>;
+  ): Promise<
+    (RunCard & { dueReported: boolean; runRef: string | null }) | null
+  >;
   /**
    * The due time an external employee said in its reply (「预计 16:00」, spec §9), the first one only:
    * on an accepted, open followed card that has no reported time yet, `due_reported` becomes true,
@@ -661,6 +663,7 @@ export function createDelivery(database: Database): Delivery {
             criteria: tasks.criteria,
             parentTaskId: tasks.parentTaskId,
             dueReported: tasks.dueReported,
+            runRef: tasks.runRef,
           })
           .from(tasks)
           .where(

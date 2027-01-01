@@ -324,7 +324,9 @@ export function createAcpDelivery(options: {
       undefined as string | undefined,
       async (turn: AcpDeliveryTurn) => {
         const card = await cardOf(turn);
-        return card?.tracked && card.acceptedAt === null
+        // Work it was handed has a conversation of its own at each try, also where an earlier one took the card on.
+        return card?.tracked &&
+          (card.acceptedAt === null || card.runRef === turn.runId)
           ? externalProtocol()
           : undefined;
       },
