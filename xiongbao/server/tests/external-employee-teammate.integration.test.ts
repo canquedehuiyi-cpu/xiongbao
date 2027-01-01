@@ -6,6 +6,7 @@ import {
   dropAcpTurnsOf,
   dropTurnsOfOthers,
   endFollowedCard,
+  HOP_OF_ANOTHERS_EMPLOYEE,
   TURN_OF_ANOTHERS_EMPLOYEE,
   TURN_OF_REMOVED_COMPUTER,
   TURN_WITHOUT_ITS_HIRER,
@@ -487,7 +488,9 @@ test("what colleagues had waiting for it is given up, and said where each was as
   expect(await lastIn(teammate, direct)).toBe(TURN_OF_ANOTHERS_EMPLOYEE);
   expect(await lastIn(teammate, mentioned)).toBe(named);
   expect(await lastIn(teammate, handedOver)).toBe(TURN_OF_ANOTHERS_EMPLOYEE);
-  expect(await lastIn(teammate, askedIn)).toBe(named);
+  expect(await lastIn(teammate, askedIn)).toBe(
+    HOP_OF_ANOTHERS_EMPLOYEE.replace("转交出去的这件活", "交给小码的这件活"),
+  );
   expect(await lastIn(teammate, scratch)).toBe("把发票导出做完");
 
   const cards = await runAsTenant(teammate.id, () =>
@@ -520,7 +523,7 @@ test("what colleagues had waiting for it is given up, and said where each was as
       .from(workItems)
       .where(eq(workItems.key, key)),
   );
-  expect(hop?.lastError).toBe(TURN_OF_ANOTHERS_EMPLOYEE);
+  expect(hop?.lastError).toBe(HOP_OF_ANOTHERS_EMPLOYEE);
   expect((await turns.get(hirer.id, kept))?.status).toBe("queued");
 });
 
@@ -906,6 +909,56 @@ for (const first of ["running", "done"] as const)
       { status: "running", why: null },
     ]);
     expect((await here.said()).at(-1)).toBe(TURN_WITHOUT_ITS_HIRER);
+  });
+
+for (const first of ["done", "stopped halfway", "never begun"] as const)
+  test(`published before, a colleague follows what they asked in their own group (${first}) and asks for more: only what never began is said to be unbegun`, async () => {
+    const hirer = await person();
+    const teammate = await person();
+    const external = await bot(hirer, "小码", true);
+    const assistant = await bot(teammate, "我的助手");
+    await publishedBefore(hirer, external);
+    const channel = await runAsTenant(teammate.id, () =>
+      channelStore.create(teammate, [external, assistant], { shared: true }),
+    );
+    await writes(teammate, channel.id, external, "@小码 修构建");
+    const [card] = await runAsTenant(teammate.id, () =>
+      database.select().from(tasks).where(eq(tasks.executorAgentId, external)),
+    );
+    expect(
+      await delivery.track(teammate.id, card?.id ?? "", `user:${teammate.id}`),
+    ).toMatchObject({ ok: true });
+    const [turn] = await turnsOf(hirer, external);
+    if (!turn) throw new Error("nothing waits");
+    if (first !== "never begun") {
+      await turns.claim(hirer.id, turn.turnId);
+      await turns.setStatus(hirer.id, turn.turnId, "running");
+      await turns.recordSeq(hirer.id, turn.turnId, 3);
+      await turns.setStatus(
+        hirer.id,
+        turn.turnId,
+        first === "done" ? "done" : "cancelled",
+      );
+    }
+    await writes(teammate, channel.id, external, "@小码 再看下依赖");
+    await serverStarts();
+
+    const statuses = (await turnsOf(hirer, external)).map(
+      ({ turnId, status }) => [turnId === turn.turnId, status],
+    );
+    expect(new Map(statuses as [boolean, string][])).toEqual(
+      new Map([
+        [true, first === "done" ? "done" : "cancelled"],
+        [false, "cancelled"],
+      ]),
+    );
+    const { said, cards } = await inGroup(teammate, channel.id);
+    expect(said.at(-1)).toBe(TURN_WITHOUT_ITS_HIRER);
+    expect(cards.filter(({ by }) => by === external)).toMatchObject([
+      first === "never begun"
+        ? { status: "cancelled", why: TURN_WITHOUT_ITS_HIRER }
+        : { status: "running", why: null },
+    ]);
   });
 
 test("its hirer has left the group and nudges their own card: that round is theirs, and stays; given up later, only they are told", async () => {

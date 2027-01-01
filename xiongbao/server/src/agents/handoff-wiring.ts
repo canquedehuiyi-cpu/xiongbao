@@ -36,6 +36,7 @@ import { forEveryone, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import {
   DROPPED_TURN,
   type DroppedTurn,
+  HOP_OF_ANOTHERS_EMPLOYEE,
   HOP_OF_CHANGED_COMPUTER,
   TURN_OF_REMOVED_COMPUTER,
 } from "./acp/account-cut";
@@ -222,7 +223,7 @@ export const sayWhereTurnWasAsked =
               ? VOIDED_QUEUED_ACTED
               : text === DROPPED_TURN
                 ? QUEUED_CUT_REASON
-                : text;
+                : HOP_OF_ANOTHERS_EMPLOYEE;
         if (hop) {
           const row = (key: string) =>
             and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, key));
