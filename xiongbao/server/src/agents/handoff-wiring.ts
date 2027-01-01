@@ -115,8 +115,9 @@ export const sayWhereHopWasAsked =
         .from(threads)
         .where(eq(threads.id, line.threadId))
         .limit(1);
-      // In its own conversation the employee speaks of itself.
-      const other = thread?.agentId === handedTo ? undefined : handedTo;
+      // In its own conversation the employee speaks of itself, also before its first run made the row.
+      const other =
+        (thread?.agentId ?? line.agentId) === handedTo ? undefined : handedTo;
       // Read past the frame: one that is its hirer's alone again was still theirs to hand work to.
       const names =
         other && (await asPlatform(() => botNamesFrom(database)([other])));

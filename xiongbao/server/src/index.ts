@@ -4124,7 +4124,7 @@ await startupLifecycle.run(async (startup) => {
         failed: true,
         onlyUnsettled: true,
       }),
-    giveUpCard: endFollowedCard(database, deliveryLoop),
+    giveUpCard: endFollowedCard(deliveryLoop),
     tell: sayWhereTurnWasAsked(database, sayWhereAsked),
   });
   // What colleagues had queued at an external employee while it could be published: no computer takes it.

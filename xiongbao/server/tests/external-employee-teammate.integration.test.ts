@@ -7,14 +7,29 @@ import {
   endFollowedCard,
   TURN_OF_ANOTHERS_EMPLOYEE,
 } from "../src/agents/acp/account-cut";
-import { EXTERNAL_HIRER_ONLY } from "../src/agents/acp/external";
+import { createAcpGroupTurn } from "../src/agents/acp/agent";
+import {
+  EXTERNAL_HIRER_ONLY,
+  externalEmployeesAmong,
+  externalHirerOf,
+} from "../src/agents/acp/external";
 import { createAcpTurnStore } from "../src/agents/acp/turns";
 import { HANDOFF_KIND, handoffRunId } from "../src/agents/handoff";
 import { sayWhereTurnWasAsked } from "../src/agents/handoff-wiring";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
-import { createRuntimeAgentLoader } from "../src/agents/runtime-agents";
+import {
+  createRuntimeAgentLoader,
+  loadDeviceAcpEmployee,
+} from "../src/agents/runtime-agents";
 import { setRole } from "../src/auth/roles";
+import {
+  createGroupConversations,
+  createGroupStore,
+} from "../src/channels/group";
+import { createGroupRoster } from "../src/channels/group-roster";
+import { createChannelStore } from "../src/channels/routes";
+import { createThreadIdentity } from "../src/channels/thread-identity";
 import { createDatabase } from "../src/db/client";
 import {
   acpTurns,
@@ -42,6 +57,7 @@ import {
   PostgresAgentRunner,
   whenRunPersisted,
 } from "../src/threads/postgres-runner";
+import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { publishedBefore } from "./support/published";
 import { bindTestRoleWriter } from "./support/role-writer";
@@ -68,8 +84,28 @@ const post = createThreadResultPoster({
   database,
   runner: new PostgresAgentRunner(database, projector),
 });
+const identity = createThreadIdentity("teammate-test");
+const channelStore = createChannelStore(database, profiles, identity);
+const groupStore = createGroupStore(database, () => identity.mint());
+const groups = createGroupConversations({
+  store: groupStore,
+  queue: createWorkQueue(database),
+  owner: "teammate-test",
+  roster: createGroupRoster({
+    actorFor: async (id) => ({ id, role: "user" }),
+    channel: (actor, id) => channelStore.get(actor, id),
+    profile: (actor, id) => profiles.get(actor, id),
+    externalEmployees: (ids) => externalEmployeesAmong(database, ids),
+    members: (id) => groupStore.members(id),
+  }),
+  runTurn: async () => ({ replyText: "" }),
+  caps: { maxDepth: 1, maxPerRun: 2 },
+  mayAddress: async () => true,
+  auditStore: { insert: async () => undefined },
+  externalHirer: (id) => externalHirerOf(database, id),
+});
 /** As the server starts it (`index.ts`). */
-const tellDropped = createDroppedTurnNotices({
+const notices: Parameters<typeof createDroppedTurnNotices>[0] = {
   database,
   closeCard: (tenantId, runRef) =>
     projector.finished({
@@ -78,22 +114,22 @@ const tellDropped = createDroppedTurnNotices({
       failed: true,
       onlyUnsettled: true,
     }),
-  giveUpCard: endFollowedCard(database, delivery),
-  tell: sayWhereTurnWasAsked(
-    database,
-    async ({ tenantId, agentId, threadId, id, text }) => {
-      const outcome = await post({
-        tenantId,
-        origin: { botId: agentId, actorId: tenantId, threadId },
-        runId: id,
-        text,
-      });
-      // The transcript is written a moment after the run.
-      await whenRunPersisted(id);
-      return outcome !== "busy";
-    },
-  ),
-});
+  giveUpCard: endFollowedCard(delivery),
+  tell: sayWhereTurnWasAsked(database, async (line) => {
+    const { tenantId, agentId, threadId, id, text } = line;
+    if (await runAsTenant(tenantId, () => groups.sayFixed(line))) return true;
+    const outcome = await post({
+      tenantId,
+      origin: { botId: agentId, actorId: tenantId, threadId },
+      runId: id,
+      text,
+    });
+    // The transcript is written a moment after the run.
+    await whenRunPersisted(id);
+    return outcome !== "busy";
+  }),
+};
+const tellDropped = createDroppedTurnNotices(notices);
 const people: string[] = [];
 const bots: string[] = [];
 
@@ -236,7 +272,10 @@ test("one published before goes back to its hirer at the start, on record with w
   expect(stamps).toEqual({ agent: hirer.id, profile: hirer.id });
   const [record] = await runAsTenant(hirer.id, () =>
     database
-      .select({ payload: auditEvents.payload })
+      .select({
+        payload: auditEvents.payload,
+        startedBy: auditEvents.initiatorKind,
+      })
       .from(auditEvents)
       .where(
         and(
@@ -253,6 +292,7 @@ test("one published before goes back to its hirer at the start, on record with w
     groups: ["研发"],
     owner: hirer.id,
   });
+  expect(record?.startedBy).toBe("deployment");
   expect((await atStart()).returned).not.toContain(external);
 
   // Should it be allowed again: published to the same people it is as it was, its assignment too.
@@ -334,6 +374,32 @@ test("what colleagues had waiting for it is given up, and said where each was as
       .set({ tracked: true, activeRunRef: followed })
       .where(eq(tasks.runRef, followed)),
   );
+  // Taken from their assistant and handed over to it: the card no longer names the round that queued it.
+  const handedOver = await conversation(teammate, external);
+  const handover = `run-${randomUUID()}`;
+  await waiting(teammate, handedOver, {
+    runRef: handover,
+    source: "chat",
+    channelRef: handedOver,
+  });
+  const opened = `run-${randomUUID()}`;
+  await runAsTenant(teammate.id, () =>
+    database
+      .update(tasks)
+      .set({ tracked: true, runRef: opened, threadRef: handedOver })
+      .where(eq(tasks.runRef, handover)),
+  );
+  const [taken] = await runAsTenant(teammate.id, () =>
+    database
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.runRef, opened)),
+  );
+  // As that round leaves it once the work is in the queue.
+  await delivery.runEnded(teammate.id, taken?.id ?? "", {
+    runId: handover,
+    failed: false,
+  });
   // Handed on by the assistant, in a scratch conversation nobody reads; by a second try.
   const askedIn = await conversation(teammate, assistant);
   const key = `${randomUUID()}:${external}`;
@@ -385,6 +451,7 @@ test("what colleagues had waiting for it is given up, and said where each was as
   );
   expect(await lastIn(direct)).toBe(TURN_OF_ANOTHERS_EMPLOYEE);
   expect(await lastIn(mentioned)).toBe(named);
+  expect(await lastIn(handedOver)).toBe(TURN_OF_ANOTHERS_EMPLOYEE);
   expect(await lastIn(askedIn)).toBe(named);
   expect(await lastIn(scratch)).toBe("把发票导出做完");
 
@@ -398,13 +465,18 @@ test("what colleagues had waiting for it is given up, and said where each was as
       .from(tasks)
       .where(eq(tasks.tenantId, teammate.id)),
   );
-  expect(cards.find(({ runRef }) => runRef === followed)).toMatchObject({
-    status: "cancelled",
-    why: TURN_OF_ANOTHERS_EMPLOYEE,
-  });
+  const ofFollowed = (runRef: string | null) =>
+    runRef === followed || runRef === opened;
   expect(
     cards
-      .filter(({ runRef }) => runRef !== followed)
+      .filter(({ runRef }) => ofFollowed(runRef))
+      .map(({ status, why }) => ({ status, why })),
+  ).toEqual(
+    Array(2).fill({ status: "cancelled", why: TURN_OF_ANOTHERS_EMPLOYEE }),
+  );
+  expect(
+    cards
+      .filter(({ runRef }) => !ofFollowed(runRef))
       .map(({ status }) => status),
   ).toEqual(["failed", "failed"]);
   const [hop] = await runAsTenant(teammate.id, () =>
@@ -415,4 +487,147 @@ test("what colleagues had waiting for it is given up, and said where each was as
   );
   expect(hop?.lastError).toBe(TURN_OF_ANOTHERS_EMPLOYEE);
   expect((await turns.get(hirer.id, kept))?.status).toBe("queued");
+});
+
+test("a server that ends while it tells them leaves the rest to the next start", async () => {
+  const hirer = await person();
+  const teammate = await person();
+  const external = await bot(hirer, "小码", true);
+  for (let n = 0; n < 3; n += 1)
+    await turns.enqueue({
+      tenantId: teammate.id,
+      agentId: external,
+      threadId: `thread-${randomUUID()}`,
+      deviceId: "laptop",
+      turnId: randomUUID(),
+      prompt: { content: [] },
+    });
+  await dropTurnsOfOthers(database);
+
+  // It goes away in the middle of the first one.
+  const saying = Promise.withResolvers<void>();
+  void createDroppedTurnNotices({
+    ...notices,
+    tell: () => {
+      saying.resolve();
+      return new Promise(() => undefined);
+    },
+  })(teammate.id);
+  await saying.promise;
+
+  expect(await dropTurnsOfOthers(database)).toContain(teammate.id);
+  const told: string[] = [];
+  await createDroppedTurnNotices({
+    ...notices,
+    tell: async ({ threadId }) => {
+      told.push(threadId);
+      return true;
+    },
+  })(teammate.id);
+  expect(new Set(told).size).toBe(2);
+});
+
+test("asked in a colleague's group its hirer is not in: given up, said there, and theirs to take it out of", async () => {
+  const hirer = await person();
+  const teammate = await person();
+  const external = await bot(hirer, "小码", true);
+  const assistant = await bot(teammate, "我的助手");
+  const other = await bot(teammate, "另一位助手");
+  await publishedBefore(hirer, external);
+  const ask = createAcpGroupTurn({
+    turns,
+    relay: { resumeQueued: async () => 0 },
+    channel: { isReachable: () => false },
+    employeeFor: (id) =>
+      runAsTenant("platform", () => loadDeviceAcpEmployee(database, id)),
+  });
+  const askedInGroup = async (withHirer: boolean) => {
+    const channel = await runAsTenant(teammate.id, () =>
+      channelStore.create(teammate, [external, assistant, other], {
+        shared: true,
+      }),
+    );
+    if (withHirer)
+      await runAsTenant(teammate.id, () =>
+        groups.addMember(teammate.id, channel.id, {
+          email: `${hirer.id}@example.test`,
+        }),
+      );
+    const threadId = await runAsTenant(teammate.id, () =>
+      groupStore.thread(teammate.id, channel.id, external),
+    );
+    const runId = `run-${randomUUID()}`;
+    await runAsTenant(teammate.id, async () => {
+      await projector.opened({
+        tenantId: teammate.id,
+        title: "看下构建为什么失败",
+        executorAgentId: external,
+        source: "chat",
+        channelRef: threadId,
+        runRef: runId,
+      });
+      await ask({
+        agentId: external,
+        threadId,
+        instruction: "看下构建为什么失败",
+        runId,
+      });
+    });
+    return {
+      channelId: channel.id,
+      after: async () => {
+        const [turn] = await runAsTenant(hirer.id, () =>
+          database
+            .select({ status: acpTurns.status })
+            .from(acpTurns)
+            .where(eq(acpTurns.threadId, threadId)),
+        );
+        const [card] = await runAsTenant(teammate.id, () =>
+          database
+            .select({ status: tasks.status })
+            .from(tasks)
+            .where(eq(tasks.runRef, runId)),
+        );
+        const { messages } = await runAsTenant(teammate.id, () =>
+          groups.list(teammate.id, channel.id),
+        );
+        return {
+          turn: turn?.status,
+          card: card?.status,
+          said: messages.map(({ text }) => text),
+        };
+      },
+    };
+  };
+  const alone = await askedInGroup(false);
+  const together = await askedInGroup(true);
+
+  await atStart();
+  const toTell = await dropTurnsOfOthers(database);
+  expect(toTell).toContain(hirer.id);
+  await tellDropped(hirer.id);
+
+  expect(await alone.after()).toEqual({
+    turn: "cancelled",
+    card: "failed",
+    said: [TURN_OF_ANOTHERS_EMPLOYEE],
+  });
+  // The hirer is in this one: done on their computer, and answered there.
+  expect(await together.after()).toEqual({
+    turn: "queued",
+    card: "running",
+    said: [],
+  });
+
+  await runAsTenant(teammate.id, () =>
+    groups.removeBots(teammate.id, alone.channelId, [external]),
+  );
+  expect(
+    await runAsTenant(teammate.id, () => groupStore.bots(alone.channelId)),
+  ).not.toContain(external);
+  await expect(
+    runAsTenant(teammate.id, () =>
+      groups.removeBots(teammate.id, together.channelId, [external]),
+    ),
+  ).rejects.toThrow("外部员工只能由招它的人移出群组");
 });

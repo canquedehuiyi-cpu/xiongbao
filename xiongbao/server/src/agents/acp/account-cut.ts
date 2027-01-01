@@ -1,6 +1,22 @@
-import { and, eq, isNotNull, ne, notInArray, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  eq,
+  isNotNull,
+  isNull,
+  ne,
+  notInArray,
+  or,
+  sql,
+} from "drizzle-orm";
 import type { Database } from "../../db/client";
-import { acpTurns, agentProfiles, agents, tasks } from "../../db/schema";
+import {
+  acpTurns,
+  agentProfiles,
+  agents,
+  channelMemberships,
+  groupBotThreads,
+} from "../../db/schema";
 import type { Delivery } from "../../tasks/delivery";
 import { asPlatform, runAsTenant } from "../../tenant/context";
 import {
@@ -76,33 +92,58 @@ export const TURN_OF_ANOTHERS_EMPLOYEE =
   "之前排队的这件活一直没有开始，已经作废：外部员工只归招它的人用，现在不再公开给团队。";
 
 /**
- * 外部员工以前能公开给团队，同事找它的活排在同事名下，谁的电脑都不会来接（`team-bots/return-members-bots.ts`）：作废，答
- * 哪些人要听一声，上次没说完的也算。
+ * 外部员工以前能公开给团队（`team-bots/return-members-bots.ts`），同事找它、还排着的活作废，答哪些人名下有要说的，上次没
+ * 说完的也算。单独找它的排在同事名下，谁的电脑都不会来接；招它的人不在的群里问的排在招它的人名下，做完了回答也没有人收
+ * 得到。
  */
 export async function dropTurnsOfOthers(database: Database): Promise<string[]> {
-  const notTheirs = sql`'{"notTheirs": true}'::jsonb`;
+  const hirer = agentProfiles.ownerUserId;
   const waiting = await asPlatform(() =>
     database
-      .selectDistinct({
+      .select({
         tenantId: acpTurns.tenantId,
-        agentId: acpTurns.agentId,
+        turnId: acpTurns.turnId,
+        askedInGroupBy: groupBotThreads.ownerUserId,
       })
       .from(acpTurns)
       .innerJoin(agents, eq(agents.id, acpTurns.agentId))
       .innerJoin(agentProfiles, eq(agentProfiles.agentId, acpTurns.agentId))
+      .leftJoin(
+        groupBotThreads,
+        eq(groupBotThreads.threadId, acpTurns.threadId),
+      )
+      .leftJoin(
+        channelMemberships,
+        and(
+          eq(channelMemberships.channelId, groupBotThreads.channelId),
+          eq(channelMemberships.userId, hirer),
+        ),
+      )
       .where(
         and(
           eq(agents.type, "device_acp"),
-          isNotNull(agentProfiles.ownerUserId),
-          ne(agentProfiles.ownerUserId, acpTurns.tenantId),
+          isNotNull(hirer),
           or(
-            eq(acpTurns.status, "queued"),
-            and(eq(cutMark, untold), sql`${acpTurns.prompt} @> ${notTheirs}`),
+            and(
+              eq(acpTurns.status, "queued"),
+              or(
+                ne(acpTurns.tenantId, hirer),
+                and(
+                  ne(groupBotThreads.ownerUserId, hirer),
+                  isNull(channelMemberships.userId),
+                ),
+              ),
+            ),
+            and(
+              eq(cutMark, untold),
+              sql`${acpTurns.prompt} @> '{"notTheirs": {}}'::jsonb`,
+            ),
           ),
         ),
       ),
   );
-  for (const { tenantId, agentId } of waiting)
+  for (const { tenantId, turnId, askedInGroupBy } of waiting) {
+    const notTheirs = sql`jsonb_build_object('notTheirs', jsonb_build_object('askedBy', ${askedInGroupBy ?? tenantId}::text))`;
     await runAsTenant(tenantId, () =>
       database
         .update(acpTurns)
@@ -114,11 +155,12 @@ export async function dropTurnsOfOthers(database: Database): Promise<string[]> {
         .where(
           and(
             eq(acpTurns.tenantId, tenantId),
-            eq(acpTurns.agentId, agentId),
+            eq(acpTurns.turnId, turnId),
             eq(acpTurns.status, "queued"),
           ),
         ),
     );
+  }
   return [...new Set(waiting.map(({ tenantId }) => tenantId))];
 }
 
@@ -139,28 +181,29 @@ export type DroppedTurn = {
 
 /** `createDroppedTurnNotices` 的 `giveUpCard`。已经换人接手的卡不动。 */
 export const endFollowedCard =
-  (database: Database, delivery: Pick<Delivery, "runEnded" | "cancelTask">) =>
+  (
+    delivery: Pick<Delivery, "cardOfExternalTurn" | "runEnded" | "cancelTask">,
+  ) =>
   async (
-    { tenantId, agentId, runRef }: DroppedTurn & { runRef: string },
+    {
+      tenantId,
+      agentId,
+      threadId,
+      turnId,
+      runRef,
+    }: DroppedTurn & { runRef: string },
     why: string,
   ): Promise<void> => {
-    const [card] = await runAsTenant(tenantId, () =>
-      database
-        .select({ id: tasks.id })
-        .from(tasks)
-        .where(
-          and(
-            eq(tasks.tenantId, tenantId),
-            eq(tasks.tracked, true),
-            eq(tasks.executorAgentId, agentId),
-            or(eq(tasks.runRef, runRef), eq(tasks.activeRunRef, runRef)),
-          ),
-        )
-        .limit(1),
-    );
-    if (!card) return;
-    await delivery.runEnded(tenantId, card.id, {
+    // 换人接手给它的，排上队的那一轮一结束，卡上就没有记着它了：按对话找，和它的每一轮一样。
+    const card = await delivery.cardOfExternalTurn(tenantId, {
       runId: runRef,
+      agentId,
+      threadId,
+    });
+    if (!card?.tracked || card.status === "awaiting_review") return;
+    await delivery.runEnded(tenantId, card.id, {
+      // 排上队的那一轮已经记过一次结束，再记它就写不上原因了。
+      runId: `acp-dropped-${turnId}`,
       failed: true,
       error: why,
     });
@@ -187,12 +230,7 @@ export function createDroppedTurnNotices(deps: {
   tellAgainMs?: number;
 }): (tenantId: string) => Promise<void> {
   const { database, tellAgainMs = TELL_AGAIN_MS } = deps;
-  const move = (
-    tenantId: string,
-    from: CutMark,
-    to: CutMark,
-    turnId?: string,
-  ) =>
+  const move = (tenantId: string, from: CutMark, to: CutMark, turnId: string) =>
     runAsTenant(tenantId, () =>
       database
         .update(acpTurns)
@@ -202,10 +240,24 @@ export function createDroppedTurnNotices(deps: {
             eq(acpTurns.tenantId, tenantId),
             eq(acpTurns.status, "cancelled"),
             sql`${cutMark} = ${from}`,
-            ...(turnId ? [eq(acpTurns.turnId, turnId)] : []),
+            eq(acpTurns.turnId, turnId),
           ),
         )
         .returning(),
+    );
+  const untoldOf = (tenantId: string) =>
+    runAsTenant(tenantId, () =>
+      database
+        .select({ turnId: acpTurns.turnId })
+        .from(acpTurns)
+        .where(
+          and(
+            eq(acpTurns.tenantId, tenantId),
+            eq(acpTurns.status, "cancelled"),
+            sql`${cutMark} = ${untold}`,
+          ),
+        )
+        .orderBy(asc(acpTurns.createdAt)),
     );
   const waiting = new Set<string>();
   const again = (tenantId: string, times: number) => {
@@ -220,18 +272,28 @@ export function createDroppedTurnNotices(deps: {
   };
   const tellAll = async (tenantId: string, times: number) => {
     let left = false;
-    for (const row of await move(tenantId, untold, told)) {
+    // 说到哪一件才记哪一件：进程这时停下，没说的下次还会说。
+    for (const { turnId } of await untoldOf(tenantId)) {
+      const [row] = await move(tenantId, untold, told, turnId);
+      if (!row) continue;
       const { runRef, computerRemoved, notTheirs } = acpPromptOf(row);
       const text = notTheirs
         ? TURN_OF_ANOTHERS_EMPLOYEE
         : computerRemoved
           ? TURN_OF_REMOVED_COMPUTER
           : DROPPED_TURN;
+      // 卡和对话都是问它的那个人的。
+      const turn = {
+        ...row,
+        tenantId: notTheirs?.askedBy ?? tenantId,
+        runRef,
+        text,
+      };
       try {
-        if (runRef) await deps.closeCard(tenantId, runRef);
+        if (runRef) await deps.closeCard(turn.tenantId, runRef);
         if (runRef && notTheirs)
-          await deps.giveUpCard?.({ ...row, runRef, text }, text);
-        if (await deps.tell({ ...row, runRef, text })) continue;
+          await deps.giveUpCard?.({ ...turn, runRef }, text);
+        if (await deps.tell(turn)) continue;
       } catch (error) {
         console.error(
           JSON.stringify({

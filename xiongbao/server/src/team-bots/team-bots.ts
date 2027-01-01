@@ -47,7 +47,11 @@ import {
   OwnerlessBotPrivateError,
 } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
-import { createAuditStore, recordAuditEvent } from "../audit";
+import {
+  createAuditStore,
+  DEPLOYMENT_INITIATOR,
+  recordAuditEvent,
+} from "../audit";
 import type { Database } from "../db/client";
 import { agents, users } from "../db/schema/core";
 import { agentProfiles } from "../db/schema/coworker";
@@ -830,10 +834,12 @@ export function createTeamBots(options: {
           targetType: "agent",
           targetId: botId,
           actorUserId: actor.id,
+          // With a reason, this server's own doing and not the owner's.
+          ...(reason ? { initiator: DEPLOYMENT_INITIATOR } : {}),
           payload: {
             name: bot.name,
             audience: removed[0]?.audience,
-            // Not its owner's doing: to whom, as `team_bot.published` has it, to publish it to them again.
+            // To whom, as `team_bot.published` has it, to publish it to them again.
             ...(reason
               ? { reason, people: named("user").sort(), groups: named("group") }
               : {}),

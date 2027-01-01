@@ -2594,7 +2594,8 @@ export function createGroupConversations(deps: {
   /**
    * Who may add or remove these Bots: the group's creator for ordinary Bots, and for an external
    * employee its hirer and nobody else, the creator included. A change naming only the caller's own
-   * external employees needs them to be in the group, not to have started it.
+   * external employees needs them to be in the group, not to have started it. One whose hirer is not in
+   * the group (it could once be published to the team) is the creator's to take out: nobody else can.
    */
   const hirerOrCreator = async (
     owner: string,
@@ -2603,9 +2604,13 @@ export function createGroupConversations(deps: {
     change: "add" | "remove",
   ) => {
     let others = false;
+    const people = (await deps.store.people(channel)).map(
+      ({ userId }) => userId,
+    );
     for (const id of agentIds) {
       const hirer = (await deps.externalHirer?.(id)) ?? null;
-      if (hirer === null) others = true;
+      if (hirer === null || (change === "remove" && !people.includes(hirer)))
+        others = true;
       else if (hirer !== owner)
         throw new GroupRefusedError(
           change === "add"
@@ -2655,7 +2660,8 @@ export function createGroupConversations(deps: {
       return false;
     const bots = await orderedRoster(thread.ownerUserId, thread.channelId);
     const speaking = bots?.find((bot) => bot.id === thread.agentId);
-    if (!speaking) return true;
+    // Taken out since, or no longer theirs to see: only why its work stopped is still said, as theirs.
+    if (!bots || (!speaking && !input.fixed)) return true;
     /*
      * Whose words these are. An external employee answers from its hirer's computer and files, so
      * its hirer is asked whether they may reach the group, and its line is the hirer's: written in
@@ -2664,7 +2670,7 @@ export function createGroupConversations(deps: {
      * thread owner's, as before.
      */
     const owner =
-      input.via === "device_acp" && speaking.hiredBy
+      input.via === "device_acp" && speaking?.hiredBy
         ? speaking.hiredBy
         : thread.ownerUserId;
     return owner === thread.ownerUserId

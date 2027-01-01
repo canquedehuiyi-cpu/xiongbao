@@ -2369,7 +2369,7 @@ export function ChannelChat({
                     className="pb-2 text-sm text-muted-foreground"
                     role="status"
                   >
-                    这位员工已被删除。对话仍然可以查看，但它不会再回复了。
+                    这位员工已被删除，或不再给你用了。对话仍然可以查看，但它不会再回复了。
                   </p>
                 )}
                 {/*
