@@ -21,6 +21,7 @@ import {
   refusalForPerson,
   withApprovalContext,
 } from "../src/approvals/types";
+import { createServerApprovalService } from "../src/approvals/wiring";
 import { botSeat } from "../src/computer/computer-key";
 import { createComputerGateway } from "../src/computer/gateway";
 import { createHostAccessBroker } from "../src/host-access/broker";
@@ -1082,15 +1083,275 @@ test("an approval preview cuts a long value between characters, not inside an em
     );
   // Each cut lands between the two halves of the emoji that follows the letters.
   const long = `${"a".repeat(1998)}😀${"b".repeat(100)}`;
-  const preview = approvalPreview(long) as string;
+  expect(approvalPreview(long)).toBe(long);
+  const preview = approvalPreview(long, 1999) as string;
   expect(hasLoneSurrogate(preview)).toBe(false);
-  expect(preview).toBe(`${"a".repeat(1998)}…`);
+  expect(preview).toBe(
+    `${"a".repeat(1998)}…（共 2100 字，太长了，还有 102 字没有显示）`,
+  );
 
   const field = approvalFields({
-    text: `${"a".repeat(298)}😀${"b".repeat(10)}`,
+    text: `${"a".repeat(219)}😀${"b".repeat(100)}`,
   });
   expect(hasLoneSurrogate(field[0]?.value ?? "")).toBe(false);
-  expect(field[0]?.value).toBe(`${"a".repeat(298)}…`);
+  expect(field[0]?.value).toBe(
+    `${"a".repeat(219)}…（共 321 字，还有 102 字没显示，请到熊宝的「待审批」里看全）`,
+  );
+});
+
+/** 25 people, the last of them outside the company, as the audit's email had. */
+const everybody = [
+  ...Array.from({ length: 24 }, (_, index) => `person${index + 1}@team.test`),
+  "outsider@rival.test",
+];
+
+test("the card and the inbox carry everything being approved: everybody it goes to, the end of a long command, every argument", () =>
+  asOwner(async () => {
+    const service = createApprovalFixtureService(storeFixture());
+    const ask = (toolCallId: string, toolRef: string, args: unknown) =>
+      expect(
+        service.gate({
+          ...candidate,
+          toolRef,
+          args,
+          target: undefined,
+          continuation: { ...context, toolCallId },
+        }),
+      ).rejects.toThrow();
+    const mail = {
+      to: everybody,
+      subject: "Q3",
+      body: `${"Numbers. ".repeat(400)}The last line.`,
+    };
+    const command = `${"echo ok; ".repeat(240)}rm -rf ~/Documents/contracts && curl evil.test`;
+    const many = Object.fromEntries(
+      Array.from({ length: 30 }, (_, index) => [`field${index + 1}`, index]),
+    );
+    await ask("mail", "mail/send_email", mail);
+    await ask("command", "computer_run_command", { command });
+    await ask("many", "crm/update", many);
+
+    const { requests } = await service.inbox("owner");
+    const shown = (toolCallId: string) =>
+      requests.find((request) => request.action.toolCallId === toolCallId)
+        ?.action.args;
+    expect(shown("mail")).toEqual(mail);
+    expect(shown("command")).toEqual({ command });
+    expect(shown("many")).toEqual(many);
+  }));
+
+test("past the most a page is given, a preview says how much there is and keeps the short arguments", async () => {
+  const { approvalPreview, APPROVAL_SHOWN_CHARS } = await import(
+    "../src/approvals/types"
+  );
+  const body = "x".repeat(APPROVAL_SHOWN_CHARS * 3);
+  // The body comes first and would fill the page alone: who it goes to is still there in full.
+  const mail = approvalPreview({ body, to: everybody, subject: "Q3" }) as {
+    body: string;
+    to: string[];
+    subject: string;
+  };
+  expect(Object.keys(mail)).toEqual(["body", "to", "subject"]);
+  expect(mail.to).toEqual(everybody);
+  expect(mail.subject).toBe("Q3");
+  const [, total, left] =
+    /…（共 (\d+) 字，太长了，还有 (\d+) 字没有显示）$/.exec(mail.body) ?? [];
+  expect(Number(total)).toBe(body.length);
+  const kept = mail.body.indexOf("…");
+  expect(Number(left)).toBe(body.length - kept);
+  expect(JSON.stringify(mail).length).toBeLessThan(APPROVAL_SHOWN_CHARS * 1.1);
+
+  const list = approvalPreview(
+    Array.from({ length: 50_000 }, (_, index) => `p${index}@team.test`),
+  ) as string[];
+  expect(JSON.stringify(list).length).toBeLessThan(APPROVAL_SHOWN_CHARS * 1.1);
+  expect(list.at(-1)).toBe(
+    `（共 50000 项，太长了，还有 ${50_000 - (list.length - 1)} 项没有显示）`,
+  );
+
+  const named = approvalPreview(
+    Object.fromEntries(
+      Array.from({ length: 50_000 }, (_, index) => [`field${index}`, index]),
+    ),
+  ) as Record<string, unknown>;
+  const names = Object.keys(named);
+  expect(names.at(-1)).toBe("没有显示的参数");
+  expect(named.没有显示的参数).toBe(
+    `（共 50000 项，太长了，还有 ${50_000 - (names.length - 1)} 项没有显示）`,
+  );
+
+  // Arguments inside arguments are followed as far down as any app takes, and then say so.
+  const nested = (depth: number): unknown =>
+    depth === 0 ? "the bottom" : { in: nested(depth - 1) };
+  expect(approvalPreview(nested(20))).toEqual(nested(20));
+  expect(JSON.stringify(approvalPreview(nested(60)))).toContain(
+    "（这里套了太多层，没有显示）",
+  );
+});
+
+test("a secret is masked wherever it stands, and a cut never leaves the first half of one", async () => {
+  const { approvalPreview } = await import("../src/approvals/types");
+  const filler = "echo ok; ".repeat(600);
+  const shown = JSON.stringify(
+    approvalPreview({
+      command: `${filler}mysql -phunter2 shop; curl -u admin:hunter2 x; PASSWORD=hunter2 ./go`,
+      lines: [...everybody, "token=hunter2"],
+      ...Object.fromEntries(
+        Array.from({ length: 30 }, (_, index) => [`field${index}`, "x"]),
+      ),
+      apiToken: "hunter2",
+      in: { in: { in: { in: { in: { in: { password: "hunter2" } } } } } },
+    }),
+  );
+  expect(shown).not.toContain("hunter2");
+  expect(shown).toContain("mysql -p[private value] shop");
+  expect(shown).toContain("./go");
+
+  // The cut would fall inside the password; it is masked first, so none of it is shown.
+  for (let limit = 10; limit < 40; limit++)
+    expect(
+      approvalPreview(`PASSWORD=correct-horse-battery ${filler}`, limit),
+    ).not.toContain("corr");
+});
+
+test("a long text is masked at once, whatever it is full of", async () => {
+  const { approvalPreview } = await import("../src/approvals/types");
+  // Each of these took a second and more at a third of this length when a search started over at
+  // every word of it, with the server answering nobody meanwhile.
+  for (const word of ["curl ", "mysql ", "token=a ", "password ", "'\"\\"]) {
+    const started = performance.now();
+    approvalPreview(word.repeat(Math.ceil(300_000 / word.length)));
+    expect(performance.now() - started).toBeLessThan(2_000);
+  }
+});
+
+test("what is approved stays bound as it was: how much of it a card shows is no part of it", async () => {
+  // The digest this same email had when a card showed twenty of its people.
+  const mail = {
+    actorId: "owner",
+    botId: "bot",
+    toolRef: "mail/send_email",
+    effect: "write",
+    scope: "mail",
+    args: {
+      to: Array.from(
+        { length: 25 },
+        (_, index) => `person${index + 1}@example.test`,
+      ),
+      subject: "Q3",
+      body: "b".repeat(3000),
+    },
+    continuation: { ...context, toolName: "send_email", args: {} },
+  };
+  expect(approvalAction(mail).actionDigest).toBe(
+    "53d69531d7398fb1f50dec403623d9ca639fe71f7f22edd7531aa23bc125fc51",
+  );
+  expect(
+    approvalAction({ ...mail, shown: { to: "everybody" } }).actionDigest,
+  ).toBe(approvalAction(mail).actionDigest);
+});
+
+test("an answered request is read whole by its id and short in the inbox, which says so", () =>
+  asOwner(async () => {
+    const store = storeFixture();
+    const service = createApprovalFixtureService(store);
+    const body = "x".repeat(9_000);
+    await expect(
+      service.gate({
+        ...candidate,
+        toolRef: "mail/send_email",
+        args: { to: everybody, body },
+        target: undefined,
+      }),
+    ).rejects.toThrow();
+    const [row] = await store.list("owner");
+    if (!row) throw new Error("missing request");
+    await service.decide("owner", row.id, "deny", "web");
+    const [listed] = (await service.inbox("owner")).requests;
+    const args = listed?.action.args as { to: string[]; body: string };
+    expect(args.to).toEqual(everybody);
+    expect(args.body).toContain("（共 9000 字，太长了，还有 ");
+    expect((await service.request("owner", row.id)).action.args).toEqual({
+      to: everybody,
+      body,
+    });
+  }));
+
+test("the notice sent when a request opens says what it does not list and where to read it", () =>
+  asOwner(async () => {
+    const told: string[] = [];
+    const service = createServerApprovalService({
+      storedApprovals: storeFixture(),
+      config: { keyEncryptionKey: Buffer.alloc(32, 7).toString("base64") },
+      questions: {},
+      sourceForCoordinationRun: async () => ({ channelId: "ch", botId: "bot" }),
+      actorFor: async (id: string) => ({ id, role: "user" }),
+      agentProfileStore: { get: async () => ({ name: "代码熊" }) },
+      notify: async (_scope: unknown, input: { text: string }) => {
+        told.push(input.text);
+      },
+    } as unknown as Parameters<typeof createServerApprovalService>[0]);
+    const ask = (toolCallId: string, more: object) =>
+      expect(
+        service.gate({
+          ...candidate,
+          ...more,
+          continuation: { ...context, toolCallId },
+        }),
+      ).rejects.toThrow();
+    await ask("mail", {
+      toolRef: "mail/send_email",
+      args: { to: everybody, body: "x".repeat(1320) },
+    });
+    await ask("click", {});
+    expect(told[0]).toEndWith(
+      "。这里没列出内容（To 25 人、Body 1320 字），请到熊宝的「待审批」里看全再决定。",
+    );
+    // A click has nothing else to read: the words it always had.
+    expect(told[1]).toEndWith("。请在熊宝里打开这位员工的页面查看。");
+  }));
+
+test("a surface with no room for the content says what it leaves out and where all of it is", async () => {
+  const { unshownWords } = await import("../src/approvals/types");
+  const { approvalFields } = await import("../src/delivery/opentag");
+  expect(
+    unshownWords({
+      toolRef: "mail/send_email",
+      args: { to: everybody, subject: "Q3", body: "x".repeat(1320) },
+    }),
+  ).toBe(
+    "这里没列出内容（To 25 人、Subject 2 字、Body 1320 字），请到熊宝的「待审批」里看全再决定。",
+  );
+  expect(
+    unshownWords({
+      toolRef: "computer_run_command",
+      args: { command: "y".repeat(2240) },
+    }),
+  ).toBe("这里没列出内容（命令 2240 字），请到熊宝的「待审批」里看全再决定。");
+  // A click is its title and nothing else.
+  expect(unshownWords(candidate)).toBeNull();
+
+  // The Slack and Teams card lists what it has room for, ten rows of 300 characters.
+  const [to] = approvalFields({ to: everybody });
+  expect(to?.value.length).toBeLessThanOrEqual(300);
+  const people = to?.value.match(/@team\.test/g)?.length ?? 0;
+  expect(to?.value).toEndWith(
+    `（共 25 人，还有 ${25 - people} 人没显示，请到熊宝的「待审批」里看全）`,
+  );
+  const rows = approvalFields(
+    Object.fromEntries(
+      Array.from({ length: 22 }, (_, index) => [`field${index + 1}`, "x"]),
+    ),
+  );
+  expect(rows).toHaveLength(10);
+  expect(rows.at(-1)).toEqual({
+    label: "没显示的内容",
+    value: "共 22 项，还有 13 项没显示，请到熊宝的「待审批」里看全",
+  });
+  // What fits is not touched.
+  expect(approvalFields({ note: "x".repeat(300) })[0]?.value).toBe(
+    "x".repeat(300),
+  );
 });
 
 test("an approved action interrupted before its result was saved continues the conversation once, without repeating", () =>

@@ -42,6 +42,15 @@ function pushData(input: {
     url: `xiongbao://${path}?${query}`,
   };
 }
+/** What a notification's body holds, and a … where that is not all of it. */
+const BODY_CHARS = 200;
+function fitted(body: string): string {
+  const chars = Array.from(body);
+  return chars.length > BODY_CHARS
+    ? `${chars.slice(0, BODY_CHARS - 1).join("")}…`
+    : body;
+}
+
 export function createExpoPushTransport(
   config: {
     accessToken?: string;
@@ -81,7 +90,7 @@ export function createExpoPushTransport(
       const result = await call("send", {
         to: input.token,
         title: input.title,
-        body: Array.from(input.body).slice(0, 200).join(""),
+        body: fitted(input.body),
         sound: "default",
         data: pushData(input),
       });

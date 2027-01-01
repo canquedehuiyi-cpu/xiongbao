@@ -78,6 +78,7 @@ import {
   unlistedAdvertisedTools,
 } from "../src/plugins/store";
 import { grantedTools, REFUSAL_MARKER } from "../src/plugins/tools";
+import type { PrivateShareInput } from "../src/proactive/private-share";
 import {
   proactiveInitiator,
   restrictToolsForRun,
@@ -708,6 +709,62 @@ describe("the policy is asked as well as the grant", () => {
         },
       });
       expect(JSON.stringify(rejected)).not.toContain(secret);
+    }));
+
+  test("a send is put to its owner with the whole call: everybody it goes to, and all of it", () =>
+    asPlatform(async () => {
+      const name = `send_message_${suite}`;
+      const sendRef = `${serverId}/${name}`;
+      await database.insert(mcpTools).values({
+        serverId,
+        name,
+        description: "Sends a message.",
+        effect: "write",
+      });
+      const asked: PrivateShareInput[] = [];
+      const asking = createPluginStore({
+        database,
+        auditStore: createAuditStore(database),
+        credentials: credentialsStub,
+        encryptionKey: "x".repeat(44),
+        policy: () => policy,
+        privateShareCheck: async (input) => {
+          asked.push(input);
+          return { status: "denied", message: "No." };
+        },
+      });
+      const args = {
+        to: Array.from({ length: 25 }, (_, n) => `person${n + 1}@team.test`),
+        bcc: "outsider@rival.test",
+        body: `${"Numbers. ".repeat(100)}The last line.`,
+      };
+      try {
+        await asking.grant("mcp", sendRef, holderId, "admin@xiongbao.local");
+        await expect(
+          asking.callTool({
+            ref: sendRef,
+            args,
+            botId: holderId,
+            actorId: `audit-call-${randomUUID()}@xiongbao.local`,
+          }),
+        ).rejects.toBeInstanceOf(PluginRefusedError);
+      } finally {
+        await database
+          .delete(pluginGrants)
+          .where(eq(pluginGrants.ref, sendRef));
+        await database
+          .delete(mcpTools)
+          .where(and(eq(mcpTools.serverId, serverId), eq(mcpTools.name, name)));
+      }
+      const [server] = await database
+        .select({ title: mcpServers.title })
+        .from(mcpServers)
+        .where(eq(mcpServers.id, serverId));
+      expect(asked).toHaveLength(1);
+      // By the app's name, not the id a person's own server has.
+      expect(asked[0]?.shown).toEqual({ audience: server?.title, ...args });
+      // What the answer is bound to is what it was: the first 200 characters of who it goes to.
+      expect(asked[0]?.audience.id).toHaveLength(200);
     }));
 
   test("a granted tool is still refused by a deny rule, and the rule is named", () =>

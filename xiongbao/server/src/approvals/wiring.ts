@@ -25,6 +25,7 @@ import {
   type ApprovalDecision,
   ApprovalRefusedError,
   type ApprovalStore,
+  unshownWords,
   wantsTo,
 } from "./types";
 
@@ -179,7 +180,7 @@ export function createServerApprovalService(deps: {
                 id: request.id,
                 kind: "approval",
                 requestId: request.id,
-                text: `${wantsTo(botName, action)}。请在${shortName()}里打开这位员工的页面查看。`,
+                text: `${wantsTo(botName, action)}。${unshownWords(action) ?? `请在${shortName()}里打开这位员工的页面查看。`}`,
               },
             );
         }

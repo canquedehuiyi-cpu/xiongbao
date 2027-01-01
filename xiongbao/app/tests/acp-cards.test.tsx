@@ -1322,6 +1322,58 @@ describe("分享到群的审批", () => {
   });
 });
 
+describe("从应用里发出去的内容", () => {
+  test("the approvals list names everybody it goes to and all of its text, not the first 200 characters", async () => {
+    single.set("/api/me", {
+      user: { id: "user-he", role: "user", email: "he@example.test" },
+    });
+    const to = [
+      ...Array.from({ length: 24 }, (_, n) => `person${n + 1}@team.test`),
+      "outsider@rival.test",
+    ];
+    inbox = [
+      {
+        id: "share-mail",
+        status: "pending",
+        createdAt: "2026-11-15T08:02:00.000Z",
+        action: {
+          botId: "ext-codex",
+          toolRef: ["xiongbao", "share_private_information"].join("/"),
+          effect: "share_private",
+          scope: `external:${to.join(" ").slice(0, 200)}`,
+          threadId: "t-mail",
+          toolCallId: "call-mail",
+          args: {
+            audience: "Mail",
+            to,
+            subject: "季度数据",
+            body: `${"数据。".repeat(400)}最后一句。`,
+          },
+          target: { kind: "external", id: to.join(" ").slice(0, 200) },
+        },
+      },
+    ];
+    const view = openApproval("");
+    const card = within(await view.findByRole("region", { name: "分享到群" }));
+    const user = userEvent.setup({ document });
+    await user.click(
+      card.getByRole("button", {
+        name: "共 25 人，还有 5 人没显示，点开看全部",
+      }),
+    );
+    expect(card.getByText(/outsider@rival\.test/)).toBeTruthy();
+    await user.click(
+      card.getByRole("button", {
+        name: "共 1205 字，还有 605 字没显示，点开看全部",
+      }),
+    );
+    expect(card.getByText(/最后一句。/)).toBeTruthy();
+    expect(card.getByText("季度数据")).toBeTruthy();
+    // Nothing on the card was answered by looking.
+    expect(sent.filter((request) => request.method === "POST")).toEqual([]);
+  });
+});
+
 describe("会话列表里群的最后发言人", () => {
   test("an external employee another member hired is named by the server, not called gone", () => {
     const group = {

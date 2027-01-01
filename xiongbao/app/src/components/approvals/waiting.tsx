@@ -56,6 +56,7 @@ import {
 import { relativeTime } from "@/lib/relative-time";
 import { cn } from "@/lib/utils";
 import { queryClient } from "@/query-client";
+import { FoldedLines } from "./folded";
 
 type WaitingQuestion = ApprovalInboxData["questions"][number];
 type WaitingRequest = ApprovalInboxData["requests"][number];
@@ -165,19 +166,9 @@ function ApprovalDetails({
   return (
     <dl
       aria-label="它要发送的内容"
-      className={cn(
-        "max-h-52 space-y-1 overflow-auto rounded bg-muted p-3 text-xs",
-        className,
-      )}
+      className={cn("space-y-2 rounded bg-muted p-3 text-xs", className)}
     >
-      {details.map((detail) => (
-        <div key={detail.label}>
-          <dt className="font-medium">{detail.label}</dt>
-          <dd className="whitespace-pre-wrap break-words text-muted-foreground">
-            {detail.value}
-          </dd>
-        </div>
-      ))}
+      <FoldedLines lines={details} />
     </dl>
   );
 }

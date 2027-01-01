@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
+  amountOf,
+  foldList,
+  foldText,
+  listCutNote,
+  textCutNote,
+} from "@xiongbao/shared/approval-shown";
+import {
+  approvalAmounts,
   approvalDetails,
   approvalPhrase,
   approvalWords,
@@ -257,6 +265,79 @@ describe("naming what an approval asks to do", () => {
       { label: "X", value: "12" },
       { label: "Y", value: "30" },
     ]);
+  });
+});
+
+describe("what an approval does not show is counted, never dropped in silence", () => {
+  const people = (count: number) =>
+    Array.from({ length: count }, (_, index) => `person${index + 1}@team.test`);
+
+  test("a list is folded between its entries, counted in people where they are addresses", () => {
+    expect(foldList(people(20))).toBeUndefined();
+    expect(foldList(people(25))).toEqual({
+      head: `${people(20).join(", ")} …`,
+      note: "共 25 人，还有 5 人没显示",
+    });
+    expect(
+      foldList([...people(24), "Outsider <outsider@rival.test>"])?.note,
+    ).toBe("共 25 人，还有 5 人没显示");
+    expect(foldList([...people(24), "everyone"])?.note).toBe(
+      "共 25 项，还有 5 项没显示",
+    );
+    // Long entries fill the room before twenty of them do, and none is cut in two.
+    const long = Array.from({ length: 5 }, (_, n) => `${n}${"x".repeat(250)}`);
+    expect(foldList(long)).toEqual({
+      head: `${long[0]}, ${long[1]} …`,
+      note: "共 5 项，还有 3 项没显示",
+    });
+    // One entry too long for the room alone is folded as the text it is.
+    expect(foldList(["x".repeat(900), "y"])?.note).toBe(
+      "共 903 字，还有 303 字没显示",
+    );
+  });
+
+  test("a text is folded by its length or its lines, and not for blank lines alone", () => {
+    expect(foldText("x".repeat(600))).toBeUndefined();
+    expect(foldText("x".repeat(601))).toEqual({
+      head: `${"x".repeat(600)}…`,
+      note: "共 601 字，还有 1 字没显示",
+    });
+    const lines = Array.from({ length: 13 }, (_, n) => `line ${n + 1}`);
+    expect(foldText(lines.slice(0, 12).join("\n"))).toBeUndefined();
+    expect(foldText(lines.join("\n"))?.head).toBe(
+      `${lines.slice(0, 12).join("\n")}…`,
+    );
+    expect(foldText(`short${"\n".repeat(40)}`)).toBeUndefined();
+    // Not through the middle of an emoji.
+    expect(foldText(`${"x".repeat(599)}😀y`)?.head).toBe(`${"x".repeat(599)}…`);
+  });
+
+  test("what the server itself had to leave out is counted in the true total", () => {
+    const text = `${"x".repeat(2_000)}${textCutNote(300_000, 298_000)}`;
+    expect(foldText(text)?.note).toBe("共 300000 字，还有 299400 字没显示");
+    expect(amountOf(text)).toBe("300000 字");
+    const list = [...people(30), listCutNote(50_000, 49_970)];
+    expect(foldList(list)?.note).toBe("共 50000 人，还有 49980 人没显示");
+    expect(amountOf(list)).toBe("50000 人");
+  });
+
+  test("a surface with no room for the content names what it leaves out", () => {
+    const amounts = (args: unknown, toolRef = "mail/send_email") =>
+      approvalAmounts({ toolRef, args });
+    expect(amounts({ to: people(25), subject: "Q3", urgent: true })).toBe(
+      "To 25 人、Subject 2 字、Urgent",
+    );
+    expect(amounts({ command: "x".repeat(2240) }, "computer_run_command")).toBe(
+      "命令 2240 字",
+    );
+    expect(
+      amounts(Object.fromEntries("abcdefgh".split("").map((k) => [k, 1]))),
+    ).toBe("A、B、C、D、E、F等 8 项");
+    // A page's handles are not content, and a click has none.
+    expect(
+      amounts({ ref: "e4", snapshotId: 7 }, "computer_click"),
+    ).toBeUndefined();
+    expect(amounts({})).toBeUndefined();
   });
 });
 

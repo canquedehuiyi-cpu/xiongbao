@@ -474,6 +474,23 @@ describe("提示文字", () => {
     expect(text).not.toContain("3");
   });
 
+  test("审批：没列出来的内容有多少、去哪里看全，写在选项前面", () => {
+    const mail = {
+      ...record,
+      action: {
+        ...record.action,
+        toolRef: "mail/send_email",
+        args: {
+          to: Array.from({ length: 25 }, (_, n) => `p${n}@team.test`),
+          body: "x".repeat(1320),
+        },
+      },
+    } as ApprovalRecord;
+    expect(approvalText({ code: "A1" }, mail, "代码熊")).toBe(
+      `【代码熊】想要${afterChinese(approvalPhrase(mail.action))}。这里没列出内容（To 25 人、Body 1320 字），请到熊宝的「待审批」里看全再决定。回复 1 批准一次，2 拒绝，3 这次对话里都允许`,
+    );
+  });
+
   test("交付待验收、逾期", () => {
     const work = {
       id: "t-1",

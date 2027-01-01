@@ -95,9 +95,10 @@ export function renderWeComTemplateCard(
       const where = card.conversationTitle
         ? `（所在对话：${card.conversationTitle}）`
         : "";
+      const unshown = card.unshown ? `\n${card.unshown}` : "";
       const subTitle = card.handedOff
-        ? `【${card.botName}】需要你亲自完成：${card.phrase}${where}`
-        : `【${card.botName}】请求许可：${card.phrase}${where}`;
+        ? `【${card.botName}】需要你亲自完成：${card.phrase}${where}${unshown}`
+        : `【${card.botName}】请求许可：${card.phrase}${where}${unshown}`;
       const buttons: WeComButton[] = card.handedOff
         ? [
             { text: "我已完成", style: 1, key: card.actions.primaryToken },

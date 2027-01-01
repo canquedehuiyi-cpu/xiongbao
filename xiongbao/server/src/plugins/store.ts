@@ -11532,6 +11532,11 @@ export function createPluginStore(options: PluginStoreOptions) {
           botId: input.botId,
           audience: share.audience,
           content: share.content,
+          // The card lists the call as it goes out: everybody in To, Cc and Bcc, and the whole text.
+          shown: {
+            audience: row.title,
+            ...("audience" in vendorArgs ? { args: vendorArgs } : vendorArgs),
+          },
           origin: { kind: "unknown" },
         });
         if (shareVerdict.status !== "allowed") {

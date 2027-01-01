@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { GrantedTool } from "@xiongbao/toolkit/granted-tool";
 import { z } from "zod";
-import type { ApprovalRecord } from "../src/approvals/types";
+import {
+  type ApprovalAction,
+  type ApprovalRecord,
+  approvalArgsPreview,
+} from "../src/approvals/types";
 import {
   createProactiveEngine,
   PROACTIVE_RUN_KIND,
@@ -1093,6 +1097,106 @@ describe("private information sharing check", () => {
     const preview = (opened[0] as { args: { preview: string } }).args.preview;
     expect(preview).toBe("a".repeat(279));
     expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(preview)).toBe(false);
+  });
+
+  const people = Array.from(
+    { length: 25 },
+    (_, index) => `person${index + 1}@example.test`,
+  );
+  const body = `Owner's salary: ${"b".repeat(3000)} password=hunter2 The last line.`;
+
+  test("the card shows everybody a send goes to and all of its text, and the answer is bound as before", async () => {
+    const { store, opened } = approvals("pending");
+    const check = createPrivateShareCheck({ approvals: store });
+    // To a channel: the whole text, not its first 280 characters.
+    await check({ ...input, content: body });
+    // From an app: the call as it goes out.
+    const sent = {
+      audience: {
+        kind: "external" as const,
+        id: people.join(" ").slice(0, 200),
+        label: `mail: ${people.join(" ")}`.slice(0, 200),
+        recipientUserIds: [],
+      },
+      content: "b".repeat(3000),
+      continuation: { ...continuation, toolName: "send_email" },
+    };
+    await check({
+      ...input,
+      ...sent,
+      shown: { audience: "Mail", to: people, body, apiToken: "hunter2" },
+    });
+    await check({ ...input, ...sent });
+    const [channel, mail, bare] = opened as ApprovalAction[];
+    const masked = body.replace("hunter2", "[private value]");
+    expect(approvalArgsPreview(channel as ApprovalAction)).toEqual({
+      audience: "#design",
+      recipients: 2,
+      preview: masked,
+    });
+    expect(approvalArgsPreview(mail as ApprovalAction)).toEqual({
+      audience: "Mail",
+      to: people,
+      body: masked,
+      apiToken: "[private value]",
+    });
+    // The digest this send had when its card showed the first 200 characters of its people.
+    for (const action of [mail, bare])
+      expect(action?.actionDigest).toBe(
+        "0cd0019631f0eef766800a7d14e41886b063802143f34812c178cfe00564eb0b",
+      );
+  });
+
+  test("a request from before its card kept the whole says what it cannot show, and its yes still counts", async () => {
+    const { store, opened } = approvals("pending");
+    const audience = {
+      kind: "external" as const,
+      id: people.join(" ").slice(0, 200),
+      label: `mail: ${people.join(" ")}`.slice(0, 200),
+      recipientUserIds: [],
+    };
+    const send = { ...input, audience, content: body };
+    await createPrivateShareCheck({ approvals: store })(send);
+    // As the release before this one saved it: the same action, and nothing kept for its card.
+    const { shown: _shown, ...before } = opened[0] as ApprovalAction;
+    expect(approvalArgsPreview(before)).toEqual({
+      audience: `${audience.label}…（这条请求只存了开头 200 个字，再后面的没有显示）`,
+      preview: `${body.slice(0, 280)}…（这条请求只存了开头 280 个字，再后面的没有显示）`,
+    });
+    const verdict = await createPrivateShareCheck({
+      approvals: {
+        rules: async () => [],
+        list: async () => [
+          {
+            id: "before",
+            ownerUserId: "owner",
+            action: before,
+            status: "approved",
+            decision: "allow_once",
+            createdAt: new Date(),
+            decidedAt: new Date(),
+          } as ApprovalRecord,
+        ],
+        open: async (action) =>
+          ({
+            id: "before",
+            status:
+              action.actionDigest === before.actionDigest
+                ? "approved"
+                : "pending",
+          }) as ApprovalRecord,
+      },
+    })(send);
+    expect(verdict.status).toBe("allowed");
+
+    // One that fitted is shown as it is: nothing of it was left out.
+    await createPrivateShareCheck({ approvals: store })(input);
+    const { shown: _kept, ...short } = opened[1] as ApprovalAction;
+    expect(approvalArgsPreview(short)).toEqual({
+      audience: "#design",
+      recipients: 2,
+      preview: input.content,
+    });
   });
 });
 

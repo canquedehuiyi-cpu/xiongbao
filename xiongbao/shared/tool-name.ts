@@ -1,3 +1,12 @@
+import {
+  amountOf,
+  CARD_ROOM,
+  type Folded,
+  type FoldRoom,
+  foldList,
+  foldText,
+  listText,
+} from "./approval-shown";
 import { OFFER_CHECK_IN_TOOL } from "./check-in-offer";
 import { SHOW_APP_ACCESS_TOOL } from "./connect-prompt";
 import {
@@ -396,10 +405,13 @@ const INTERNAL_ARGS = new Set([
  * The card showed the arguments as JSON, and a click read `{ "ref": "f3e43", "snapshotId": 4 }`, two
  * handles to a page snapshot nobody can see. Those are left out, so a click has nothing to add to its
  * title and shows no lines at all. Everything else stays whole: nobody allows what they were not shown.
+ * A line too long to lay out at once also carries what to show first and how much that leaves out
+ * (`folded`, by `room`), for the surface to draw with a way to the rest.
  */
 export function approvalDetails(
   args: unknown,
-): { label: string; value: string }[] {
+  room: FoldRoom = CARD_ROOM,
+): ApprovalLine[] {
   if (!args || typeof args !== "object" || Array.isArray(args)) return [];
   return Object.entries(args).flatMap(([key, value]) => {
     if (INTERNAL_ARGS.has(key) || value === undefined || value === null)
@@ -413,16 +425,54 @@ export function approvalDetails(
             : "否"
           : typeof value === "number"
             ? String(value)
-            : Array.isArray(value) &&
-                value.every((entry) => typeof entry === "string")
-              ? value.join(", ")
+            : Array.isArray(value)
+              ? listText(value)
               : JSON.stringify(value, null, 2);
     const words = wordsOf(key)
       .map((word) => ACRONYMS[word] ?? word)
       .join(" ");
     const label = words ? words.charAt(0).toUpperCase() + words.slice(1) : key;
-    return [{ label, value: text }];
+    const folded = Array.isArray(value)
+      ? foldList(value, room)
+      : foldText(text, room);
+    return [{ label, value: text, ...(folded ? { folded } : {}) }];
   });
+}
+
+export type ApprovalLine = { label: string; value: string; folded?: Folded };
+
+/** How many of an action's lines a surface that does not show them names one by one. */
+const NAMED_LINES = 6;
+
+/**
+ * What an action carries, by name and amount and not what it says: 「To 25 人、Subject 7 字、Body 1320 字」,
+ * 「命令 2240 字」. For a surface that asks with no room for the content, a chat app's card or a phone's
+ * notification, to say what it leaves out. Undefined where there is nothing to leave out, as for a click.
+ * `args` is the same masked copy `approvalContent` takes.
+ */
+export function approvalAmounts(action: {
+  toolRef: string;
+  args: unknown;
+}): string | undefined {
+  const { args } = action;
+  if (!args || typeof args !== "object" || Array.isArray(args))
+    return undefined;
+  const command = (args as { command?: unknown }).command;
+  if (COMMAND_TOOLS.has(action.toolRef) && typeof command === "string")
+    return `命令 ${amountOf(command)}`;
+  const named = Object.entries(args).flatMap(([key, value]) => {
+    if (action.toolRef.startsWith("host/") && FOLDER_HANDLES.has(key))
+      return [];
+    const [line] = approvalDetails({ [key]: value });
+    if (!line) return [];
+    const name =
+      line.label.length > 24 ? `${line.label.slice(0, 23)}…` : line.label;
+    const counted = typeof value === "string" || typeof value === "object";
+    return [counted ? `${name} ${amountOf(value)}` : name];
+  });
+  if (named.length === 0) return undefined;
+  const said = named.slice(0, NAMED_LINES).join("、");
+  return named.length > NAMED_LINES ? `${said}等 ${named.length} 项` : said;
 }
 
 /**
@@ -445,7 +495,7 @@ export type ApprovalContent =
       access?: string;
       timeout?: string;
     }
-  | { kind: "fields"; fields: { label: string; value: string }[] };
+  | { kind: "fields"; fields: ApprovalLine[] };
 
 const COMMAND_TOOLS = new Set(["computer_run_command", "host/run_command"]);
 const FOLDER_HANDLES = new Set(["grantId", "actorId", "botId"]);

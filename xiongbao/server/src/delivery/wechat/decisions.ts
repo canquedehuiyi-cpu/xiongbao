@@ -38,6 +38,7 @@ import {
   type ApprovalVia,
   afterChinese,
   offersStandingRule,
+  unshownWords,
 } from "../../approvals/types";
 import { shortName } from "../../brand";
 import type { Database } from "../../db/client";
@@ -110,7 +111,8 @@ export function approvalText(
           : []),
       ].join("，");
   const detail = options.link ? `；详情：${options.link}` : "";
-  return `${tag}${approvalLine(record, botName)}${where}。${choices}${detail}`;
+  const unshown = unshownWords(record.action) ?? "";
+  return `${tag}${approvalLine(record, botName)}${where}。${unshown}${choices}${detail}`;
 }
 
 /** 交付待验收：「【代码熊】已提交「核对本周发票」，待验收。回复 验收，或 退回 原因；详情：<链接>」。 */
