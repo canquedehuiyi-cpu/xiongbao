@@ -2211,11 +2211,16 @@ test("whether work was taken back is looked up by its own keys, however many oth
   type Node = { "Relation Name"?: string; "Index Cond"?: string } & {
     Plans?: Node[];
   };
-  const marksRead: (string | undefined)[] = [];
+  /** A bitmap scan reads the table in one node, and its index in those below. */
+  const indexed = (node: Node): string[] => [
+    ...(node["Index Cond"] ? [node["Index Cond"]] : []),
+    ...(node.Plans ?? []).flatMap(indexed),
+  ];
+  const marksRead: string[] = [];
   const walk = (node: Node) => {
     if (node["Relation Name"] === "work_items")
-      marksRead.push(node["Index Cond"]);
-    node.Plans?.forEach(walk);
+      marksRead.push(indexed(node).join(" ") || JSON.stringify(node));
+    else node.Plans?.forEach(walk);
   };
   const explained = {
     execute: async (query: SQL) => {
