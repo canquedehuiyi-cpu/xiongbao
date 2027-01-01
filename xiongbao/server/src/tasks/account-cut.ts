@@ -7,8 +7,8 @@ import {
   inArray,
   isNotNull,
   isNull,
-  ne,
   not,
+  notInArray,
   or,
   type SQL,
   sql,
@@ -182,7 +182,7 @@ export async function holdUnseen(
 
 /** 这一轮是不是这张卡的（`card` 是它在查询里的名字）：开卡的那一轮，正做着的，和经过里记着的。 */
 export const roundOf = (card: SQL, run: SQL) =>
-  sql`(coalesce(${run} in (${card}.run_ref, ${card}.active_run_ref), false) or exists (select 1 from ${taskEvents} line where line.task_id = ${card}.id and line.detail->>'runId' = ${run}))`;
+  sql`(coalesce(${run} in (${card}.run_ref, ${card}.active_run_ref), false) or exists (select 1 from ${taskEvents} line where line.tenant_id = ${card}.tenant_id and line.task_id = ${card}.id and line.detail->>'runId' = ${run}))`;
 
 /**
  * 外部员工的一轮轮到时另起了编号（`acp-<turnId>-…`，`acpRunsOf`），记在这段对话里最新的一张卡上。排它进去的那一轮是别的卡
@@ -226,8 +226,14 @@ async function holding(
         or(
           and(
             sql`${taskEvents.actor} like 'user:%'`,
-            // 同事的卡上写着要点「再催」才接着做：只改了时间、标准的不算。
-            going ? ne(taskEvents.kind, "edited") : undefined,
+            // 同事的卡上写着要点「再催」才接着做：只改了时间、标准的，批了、没批延期的不算。
+            going
+              ? notInArray(taskEvents.kind, [
+                  "edited",
+                  "extension_granted",
+                  "extension_denied",
+                ])
+              : undefined,
           ),
           and(
             isNotNull(runId),

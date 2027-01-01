@@ -13,6 +13,7 @@ import {
   isNull,
   ne,
   notInArray,
+  or,
   sql,
 } from "drizzle-orm";
 import {
@@ -151,6 +152,35 @@ async function stillSettling(
   return live !== undefined;
 }
 
+/** 他在这个群里又跟这位员工说的，还没轮到处理就断开了：还没排成一轮，`acp_turns` 里看不见，随后也不会排进去。 */
+async function saidNotQueued(
+  handle: Pick<Database, "select">,
+  userId: string,
+  threadId: string,
+  agentId: string,
+): Promise<boolean> {
+  const [said] = await handle
+    .select({ key: workItems.key })
+    .from(workItems)
+    .innerJoin(
+      groupBotThreads,
+      and(
+        eq(groupBotThreads.threadId, threadId),
+        sql`${groupBotThreads.channelId} = ${workItems.payload}->>'channelId'`,
+      ),
+    )
+    .where(
+      and(
+        eq(workItems.tenantId, userId),
+        eq(workItems.kind, "group.turn"),
+        isNull(workItems.finishedAt),
+        sql`${workItems.payload}->'agentIds' ? ${agentId}`,
+      ),
+    )
+    .limit(1);
+  return said !== undefined;
+}
+
 /** 招聘人那边跟着的卡也停住（`holdAskedCard`）。这张卡最后一轮是招聘人自己交代的不停，做完了没交的也是。 */
 async function holdAskedCards(
   transaction: Handle,
@@ -187,7 +217,16 @@ async function holdAskedCards(
     const [last] = await transaction
       .select({ byHirer: sql<boolean>`${askedByHirer}` })
       .from(acpTurns)
-      .where(and(lane, ne(acpTurns.status, "cancelled")))
+      .where(
+        and(
+          lane,
+          // 他后来又说的一句，这次断开才作废的，也算最后一轮：员工没收到，照招聘人上一回交代的做就错了。
+          or(
+            ne(acpTurns.status, "cancelled"),
+            and(isNotNull(cutMark), sql`not ${askedByHirer}`),
+          ),
+        ),
+      )
       .orderBy(desc(acpTurns.createdAt))
       .limit(1);
     const open = await transaction
@@ -200,7 +239,12 @@ async function holdAskedCards(
       .where(
         and(lane, notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES])),
       );
-    if (last?.byHirer || open.some(({ byHirer }) => byHirer)) continue;
+    if (
+      last?.byHirer &&
+      (open.some(({ byHirer }) => byHirer) ||
+        !(await saidNotQueued(transaction, userId, threadId, agentId)))
+    )
+      continue;
     await holdAskedCard(
       transaction,
       tenantId,
