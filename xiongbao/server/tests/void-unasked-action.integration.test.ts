@@ -236,9 +236,14 @@ for (const when of MOMENTS)
     ["建了日程", callOf("calendar_create", "建好了"), DONE],
     ["日程正在建、还没答", callOf("calendar_create"), DONE],
     [
-      "日程没建成",
-      callOf("calendar_create", '{"ok":false,"error":"没有权限"}'),
+      "日程没让建",
+      callOf("calendar_create", "Refused. 员工没有这个工具的权限"),
       NOT_DONE,
+    ],
+    [
+      "日程自己说没建成",
+      callOf("calendar_create", '{"ok":false,"error":"没有写权限"}'),
+      DONE,
     ],
     ["只看了网页", callOf("web_fetch", "页面上写着"), NOT_DONE],
     ["什么工具都没用", [], NOT_DONE],

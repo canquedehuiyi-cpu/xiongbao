@@ -4,10 +4,19 @@
  * it was done in. Void work of which nothing better is known says by these whether some of it may be done.
  */
 import { type BaseEvent, EventType } from "@ag-ui/client";
-import { saysOutcomeUnknown } from "@xiongbao/shared/approval-outcomes";
+import {
+  ALREADY_WAITING,
+  CUT_OFF_BEFORE_START,
+  DECLINED_BY_PERSON,
+  NOT_DONE,
+  saysNotCarriedOut,
+  saysOutcomeUnknown,
+} from "@xiongbao/shared/approval-outcomes";
 import { type SQL, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { answerFailed } from "../learning/tool-outcome";
+import { REFUSAL_MARKER } from "../plugins/refusal";
+import { toolNameFor } from "../plugins/store-helpers";
 import { HELD_EVENT_COUNT } from "../recovery/interrupted-runs";
 import { mayHaveActed } from "../tasks/acted";
 import { followedSince, sinceCard, threadsOfCard } from "./acted-nearby";
@@ -54,20 +63,57 @@ const mayGoOn = (tool: string, { outcome }: Step): boolean =>
   (outcome?.type !== "interrupt" && BY_THE_PAGE.test(tool));
 
 /**
- * Whether this answer says that a tool failed which may have done something first: a command that failed on
- * the person's computer had run, and a subagent that did not finish had used tools of its own.
+ * Refusals in name only: a framework employee's runtime puts every error its callback got this way, and the
+ * bridge to a folder says so too of an operation the desktop had taken when its time ran out.
  */
-function failedHalfway(tool: string | undefined, answer: string): boolean {
-  if (tool === "acp/execute") return answer.startsWith("失败：");
-  if (tool !== "run_subagent" || !answerFailed(answer)) return false;
+const AFTER_IT_BEGAN =
+  /^Refused\. (?:Tool callback returned HTTP (?:408|409|5\d\d)|.*before the operation finished|Host access was stopped|The native host operation failed)/;
+
+/** What a computer says of a step that did not reach it, or that its page did not let happen. */
+const NOT_AT_THE_COMPUTER =
+  /^(?:The Bot's computer isn't running\.$|The computer is still starting\.|设备 \S+ 现在没有连到服务器)|so (?:the click can't reach it|it can't be used|it couldn't be used|nothing was sent)|It's read-only on the page/;
+
+/** Whole answers, or whole errors, of a step that was not let begin. */
+const NOT_LET = new Set([
+  ALREADY_WAITING,
+  CUT_OFF_BEFORE_START,
+  DECLINED_BY_PERSON,
+  NOT_DONE,
+]);
+
+/**
+ * Whether this answer, of a tool that did not succeed, says in words of our own that it never began. Any
+ * other failure may have come after the work: a mail was sent and the answer lost, a page was clicked and
+ * closed itself, a picture was paid for and not saved. There is no end to the ways to word those, and an
+ * app's own "error" may be one of them, so what is listed here is what did nothing, not what did.
+ */
+function neverBegan(answer: string): boolean {
+  if (saysOutcomeUnknown(answer)) return false;
+  if (answer.startsWith(REFUSAL_MARKER)) return !AFTER_IT_BEGAN.test(answer);
+  if (/^没有(?:生成|提交)：/.test(answer)) return true;
   try {
-    return Number((JSON.parse(answer) as { steps?: unknown }).steps) > 0;
+    const { error, outcomeUnknown, notPerformed, bounced, steps } = JSON.parse(
+      answer,
+    ) as Record<string, unknown>;
+    if (outcomeUnknown === true) return false;
+    // A computer that was still starting; work handed in and not accepted; a subagent that had used no tool.
+    if (notPerformed === true || bounced === true || steps === 0) return true;
+    return (
+      typeof error === "string" &&
+      (NOT_LET.has(error) ||
+        /^Not (?:done|run): /.test(error) ||
+        saysNotCarriedOut(error) ||
+        NOT_AT_THE_COMPUTER.test(error))
+    );
   } catch {
     return false;
   }
 }
 
-/** These steps, with every call nobody knows the outcome of answered as such: it may have been done. */
+/**
+ * These steps, with every call answered as unknown that may have been done for all anybody can tell. Which
+ * tools change nothing, whatever they answer, is for `mayHaveActed` to say.
+ */
 function asFarAsKnown(steps: readonly Step[]): Step[] {
   /** The tool of each call, and the calls that have no answer yet. */
   const tools = new Map<string, string>();
@@ -93,8 +139,8 @@ function asFarAsKnown(steps: readonly Step[]): Step[] {
     }
     open.delete(toolCallId);
     return typeof content === "string" &&
-      (saysOutcomeUnknown(content) ||
-        failedHalfway(tools.get(toolCallId), content))
+      answerFailed(content) &&
+      !neverBegan(content.trim())
       ? unknown(toolCallId)
       : step;
   });
@@ -103,6 +149,24 @@ function asFarAsKnown(steps: readonly Step[]): Step[] {
 
 const acted = (database: Reads, steps: readonly Step[]): Promise<boolean> =>
   mayHaveActed(database, asFarAsKnown(steps));
+
+/**
+ * Whether one of these tools, called by its ref with no turn around it (an action step of a Flow), may have
+ * changed something: there is no step of such a call, and nobody had to be asked about it.
+ */
+export const toolsMayAct = async (
+  database: Reads,
+  refs: readonly string[],
+): Promise<boolean> =>
+  refs.length > 0 &&
+  acted(
+    database,
+    refs.map((ref) => ({
+      type: EventType.TOOL_CALL_START,
+      toolCallId: ref,
+      toolCallName: toolNameFor(ref),
+    })),
+  );
 
 /** Where to look for the steps of `of`: one run, or what was done in a conversation in this time. */
 type Place = {

@@ -11,10 +11,20 @@ export const VOIDED_REASON =
  * what to do stay, whose account it was does not.
  */
 export const withoutWhoseAccount = (said: string): string =>
-  said.replaceAll(
+  WHOSE_ACCOUNT.reduce(
+    (left, [mine, everyones]) => left.replaceAll(mine, everyones),
+    said,
+  );
+/** How each of the fixed sentences begins (the rest are in `server/src/tenant/voided.ts`), and for everybody. */
+const WHOSE_ACCOUNT = [
+  [
     "账号停用过，停用前还没做完的活已经作废，不会自己接着做。",
     "这件活停在这里，不会自己接着做。",
-  );
+  ],
+  ["账号停用过，停用前留下的这一条已经作废，", "停在这里的这一条已经作废，"],
+  ["账号停用过，这句话还没有交给员工，", "这句话还没有交给员工，"],
+  ["账号停用过，之前排队的这件活", "之前排队的这件活"],
+] as const;
 
 /**
  * The same, of work that had stopped for the person's decision, by what became of the action they decided

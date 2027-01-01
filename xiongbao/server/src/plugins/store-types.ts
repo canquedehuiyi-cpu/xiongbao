@@ -961,6 +961,8 @@ export type PluginStoreOptions = {
   ) => Promise<{
     text: string;
     isError: boolean;
+    /** 做没做不知道（见 `McpCallResult.outcomeUnknown`）。 */
+    outcomeUnknown?: true;
     /** 厂商以「需要授权」拒绝了这个动作（见 `McpCallResult.actionNotAllowed`）。 */
     actionNotAllowed?: true;
   }>;

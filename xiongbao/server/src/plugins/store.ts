@@ -150,7 +150,7 @@ import {
   entraTokenFor,
   MOVED_WHILE_ADDING,
 } from "./entra-access";
-import { type ListedTool, McpServerError } from "./mcp";
+import { type ListedTool, type McpCallResult, McpServerError } from "./mcp";
 import { registerDynamicClient } from "./oauth";
 import {
   type GivenApp,
@@ -11006,7 +11006,7 @@ export function createPluginStore(options: PluginStoreOptions) {
        * asked, rather than asking which conversation.
        */
       threadId?: string;
-    }): Promise<{ text: string; isError: boolean }> {
+    }): Promise<Pick<McpCallResult, "text" | "isError" | "outcomeUnknown">> {
       // 模型拿到的是截短过的名字时（{@link toolNameFor}），先换回真正的动作，之后每一道门问的都是它。
       const input = { ...asked, ref: await canonicalToolRef(asked.ref) };
       const [serverId, ...rest] = input.ref.split("/");
@@ -11794,7 +11794,14 @@ export function createPluginStore(options: PluginStoreOptions) {
               }
             : decided,
         });
-        const answer = { text: result.text, isError: result.isError };
+        const answer = {
+          text: result.text,
+          isError: result.isError,
+          // 只是查一查的，没等到答复也没有改过什么。
+          ...(result.outcomeUnknown && effect !== "read"
+            ? { outcomeUnknown: true as const }
+            : {}),
+        };
         await approval?.complete(answer);
         if (!result.actionNotAllowed) return answer;
         // 厂商不让这个账号执行这个动作：出了这个 try 再处理，这次调用上面已经记过一次失败。

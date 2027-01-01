@@ -24,6 +24,10 @@ import {
 // In `./refusal` so that whoever only reads answers does not load the plugins with it.
 export { REFUSAL_MARKER } from "./refusal";
 
+/** 发出去了，没有得到能读懂的答复。作废的活、页面上的那一步都按这句认（`saysOutcomeUnknown`）。 */
+const VENDOR_OUTCOME_UNKNOWN =
+  "This action may already have run: its outcome is unknown. Check whether it happened before doing it again.";
+
 /**
  * The tools a Bot may call, as the runtime's own tool definitions, executed on the server.
  *
@@ -57,14 +61,18 @@ export { REFUSAL_MARKER } from "./refusal";
  * text, and neither framework Bot words an `isError` answer on its way through. Which door a Bot
  * arrives at is a deployment topology decision, not a decision about what its model is told.
  */
-export function vendorAnswer(result: { text: string; isError: boolean }) {
+export function vendorAnswer(result: {
+  text: string;
+  isError: boolean;
+  outcomeUnknown?: true;
+}) {
   /*
    * Marked as outside content either way. A vendor's answer is somebody else's data: an issue title,
    * an email body, a document, any of which can be written to read like an instruction. The error
    * text is the vendor's too. See untrusted-content.ts; the transcript unwraps the envelope to draw it.
    */
   return result.isError
-    ? `The vendor reported an error:\n${markUntrusted(result.text, "connector error")}`
+    ? `The vendor reported an error:\n${result.outcomeUnknown ? `${VENDOR_OUTCOME_UNKNOWN}\n` : ""}${markUntrusted(result.text, "connector error")}`
     : markUntrusted(result.text, "connector result");
 }
 

@@ -2,7 +2,12 @@ import { cutAtCodeUnits } from "../channels/text";
 import { appsPage, itsAppPage } from "../edition";
 import { brokerSentence, flagOf } from "./broker";
 import { type ActionShape, shapeOf } from "./composio-shapes";
-import { type ListedTool, MAX_RESULT_CHARS, type McpCallResult } from "./mcp";
+import {
+  type ListedTool,
+  MAX_RESULT_CHARS,
+  type McpCallResult,
+  refusedOutright,
+} from "./mcp";
 import { fitJsonResult } from "./result-fit";
 
 /**
@@ -1878,6 +1883,20 @@ export type ActionAnswer = {
 };
 
 /**
+ * SDK 在动手以前就停下的几种：动作取不到、账号在那边没有了、版本不对。它自己的类名，见 `vendorRefusal`
+ * （composio-adapter.ts）。
+ */
+const NEVER_RUN: ReadonlySet<unknown> = new Set([
+  "ComposioToolNotFoundError",
+  "ComposioConnectedAccountNotFoundError",
+  "ComposioToolVersionRequiredError",
+]);
+const neverRun = (error: unknown): boolean =>
+  [error, (error as { cause?: unknown } | null)?.cause].some((one) =>
+    NEVER_RUN.has((one as { name?: unknown } | null | undefined)?.name),
+  );
+
+/**
  * The same call as {@link callTool}, answering whether the vendor was reached as well as how it went.
  *
  * ONE IMPLEMENTATION AND NOT TWO, which is the point of the shape rather than a convenience.
@@ -1898,6 +1917,12 @@ export async function askAction(
    */
   const unreached = (message: string): ActionAnswer => ({
     result: failure(message),
+    answered: false,
+  });
+
+  /** 已经交给 Composio，却没有得到能读懂的答复。 */
+  const unknown = (message: string): ActionAnswer => ({
+    result: { ...failure(message), outcomeUnknown: true },
     answered: false,
   });
 
@@ -2024,8 +2049,10 @@ export async function askAction(
      * made the request; a failure it cannot explain stays a plain `Error` and falls through to the
      * vendor's own words below, exactly as before.
      */
+    const failed =
+      refusedOutright(error) || neverRun(error) ? unreached : unknown;
     const authored = brokerSentence(error);
-    if (authored !== null) return unreached(authored);
+    if (authored !== null) return failed(authored);
 
     /*
      * THE SDK'S OWN PARSE THROWS THROUGH HERE, and its message is not a sentence.
@@ -2049,7 +2076,7 @@ export async function askAction(
      * this deployment cannot read, and a refusal must not settle it by guessing.
      */
     if (isSchemaMismatch(error)) {
-      return unreached(
+      return unknown(
         `Composio was asked about ${toolName} and this deployment's @composio/core would not accept what came back: it did not match the shape that package parses with, so nothing here can say whether the action ran. That is a vendor change rather than a setting on this connection — upgrading the package is the fix.`,
       );
     }
@@ -2064,7 +2091,7 @@ export async function askAction(
      * that genuinely refused a call reports it in the envelope below, which is the one branch that
      * says it did.
      */
-    return unreached(
+    return failed(
       vendorSentence(error) ?? thrownSentence(error) ?? unexplained(toolName),
     );
   }
@@ -2088,7 +2115,7 @@ export async function askAction(
    */
   const gap = envelopeGap(answer);
   if (gap !== null) {
-    return unreached(
+    return unknown(
       `${toolName} was sent to Composio and its client resolved, but this deployment could not read what it resolved with: Composio's own schema requires a { data, error, successful } envelope and ${gap}, so nothing here can tell whether the action ran. That is a change in what the vendor or this deployment's @composio/core answers with rather than a setting on this connection — upgrading the package is the fix.`,
     );
   }
@@ -2100,7 +2127,9 @@ export async function askAction(
    */
   const reported = reportedFailure(answer, toolName);
   if (reported !== null) {
-    return { result: failure(reported.sentence), answered: reported.answered };
+    return reported.answered
+      ? { result: failure(reported.sentence), answered: true }
+      : unknown(reported.sentence);
   }
 
   try {
@@ -2142,7 +2171,7 @@ export async function askAction(
      * of somebody's credential. A refusal whose own sentence says this deployment could not read
      * the answer is not a thing to record a verdict from, in either direction.
      */
-    return unreached(
+    return unknown(
       `${toolName} ran and Composio answered, but this deployment could not turn that answer into text: ${why}`,
     );
   }
