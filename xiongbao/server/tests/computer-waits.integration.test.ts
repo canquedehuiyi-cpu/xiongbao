@@ -4,6 +4,7 @@ import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import { and, eq } from "drizzle-orm";
 import {
   type ApprovalContinuation,
+  currentApprovalContext,
   parseApprovalContinuation,
   withApprovalContext,
 } from "../src/approvals/types";
@@ -881,6 +882,33 @@ describe("the sweep", () => {
     const [row] = await w.rows();
     expect(row?.status).toBe("waiting");
     expect(row?.attempts).toBe(0);
+  });
+
+  test("the page handed back is read as the stopped turn's own call, so on that turn's computer", async () => {
+    const w = await world("sweep-frame", { maxMs: 100, pollMs: 10 });
+    await suspension(
+      w.call("computer_request_help", { reason: "Sign in" }, "w6"),
+    );
+    w.computer.handBack("req-w6");
+    // In device mode the call under way is what tells which of the person's computers it goes to.
+    const calls: (string | undefined)[] = [];
+    const sweep = createComputerWaitSweep({
+      store: w.store,
+      gateway: {
+        ...w.computer.gateway,
+        snapshot: async (...args: unknown[]) => {
+          calls.push(currentApprovalContext()?.toolCallId);
+          return (
+            w.computer.gateway.snapshot as (...args: unknown[]) => unknown
+          )(...args);
+        },
+      } as never,
+      resume: async () => void calls.push(currentApprovalContext()?.toolCallId),
+      log: () => undefined,
+    });
+    await Promise.all(await sweep.tick());
+    // Carrying the turn on is not part of that call.
+    expect(calls).toEqual(["w6", undefined]);
   });
 
   test("a wait is only found in the frame of its own tenant", async () => {

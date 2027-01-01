@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils";
  * 「要执行的内容」：审批在决定之前给人看的那一块，对话里的卡片、审批列表和详情页画的是同一块（线上审计 P1
  * 「命令审批可读」）。
  *
- * 命令：命令原文（等宽、保留换行）、执行位置、文件夹命令的读写权限、超时。其余动作：参数一行一项（`approvalDetails`）。内容是服务端
+ * 命令：命令原文（等宽、保留换行）、执行位置、文件夹命令的读写权限、超时。其余动作：在本人的哪台电脑上，参数一行一项（`approvalDetails`）。内容是服务端
  * 已经脱敏的参数，这里只读，不放任何能改写它的输入框。
  *
  * `fold` 时，命令以外的动作收在「查看具体内容」里（对话里的卡片用：点击、输入这些标题已经说清楚了）；命令总是
@@ -18,7 +18,13 @@ export function ApprovalContent({
 }: {
   request: {
     id: string;
-    action: { toolRef: string; scope: string; args: unknown; target?: unknown };
+    action: {
+      toolRef: string;
+      scope: string;
+      args: unknown;
+      target?: unknown;
+      computer?: string;
+    };
   };
   fold?: boolean;
   className?: string;

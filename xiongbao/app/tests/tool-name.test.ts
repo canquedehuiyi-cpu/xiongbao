@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { computerCalled } from "@xiongbao/shared/device-name";
 import {
   approvalDetails,
   approvalPhrase,
@@ -317,5 +318,71 @@ describe("an approval's phrase never shows an internal name", () => {
         target: { kind: "group" },
       }),
     ).toBe("把回答发到群里（可能含私人信息）");
+  });
+});
+
+describe("an action on one of the person's own computers says which one", () => {
+  const computer = "「办公室」";
+  test("in its title, and over its place in a list", () => {
+    const cases: [Parameters<typeof approvalPhrase>[0], string, string][] = [
+      [
+        { toolRef: "computer_run_command", scope: "workspace" },
+        "在 你的电脑「办公室」 上执行命令",
+        "你的电脑「办公室」",
+      ],
+      [
+        { toolRef: "computer_desktop_launch", scope: "desktop" },
+        "在 你的电脑「办公室」 上启动程序",
+        "你的电脑「办公室」",
+      ],
+      [
+        { toolRef: "computer_click", scope: "example.com" },
+        "在 example.com 上点击（电脑「办公室」）",
+        "example.com（电脑「办公室」）",
+      ],
+      [
+        {
+          toolRef: "computer_write_file",
+          scope: "share",
+          target: { filePath: "share/todo.txt" },
+        },
+        "保存文件 share/todo.txt（电脑「办公室」）",
+        "share/todo.txt（电脑「办公室」）",
+      ],
+    ];
+    for (const [action, phrase, place] of cases) {
+      expect(approvalPhrase({ ...action, computer })).toBe(phrase);
+      // As a chat app reads it, off the saved request.
+      expect(approvalPhrase({ ...action, display: { computer } })).toBe(phrase);
+      expect(approvalWords({ ...action, computer }).place).toBe(place);
+      expect(approvalPhrase(action)).not.toContain("办公室");
+    }
+  });
+
+  test("two of the same name are told apart by their numbers", () => {
+    const list = [
+      { deviceId: "pc-4f9a21", name: "办公室" },
+      { deviceId: "pc-00c4d2", name: "办公室" },
+      { deviceId: "pc-7777aa", name: "家里" },
+    ];
+    expect(computerCalled("pc-4f9a21", list)).toBe("「办公室」（尾号 4f9a21）");
+    expect(computerCalled("pc-7777aa", list)).toBe("「家里」");
+    expect(computerCalled("pc-gone", list)).toBeUndefined();
+    // One line, and short: it goes into the sentence of a WeChat or Feishu card.
+    const long = (deviceId: string, end: string) => ({
+      deviceId,
+      name: `财务\n  部 ${"很长的名字".repeat(20)}${end}`,
+    });
+    const shown = computerCalled("pc-1", [long("pc-1", "一")]) ?? "";
+    expect(shown).toStartWith("「财务 部 很长的名字");
+    expect(shown).toEndWith("…」");
+    expect([...shown].length).toBeLessThanOrEqual(32);
+    // Two names that are cut to the same one are told apart like namesakes.
+    expect(
+      computerCalled("pc-4f9a21", [
+        long("pc-4f9a21", "一"),
+        long("pc-2", "二"),
+      ]),
+    ).toEndWith("…」（尾号 4f9a21）");
   });
 });

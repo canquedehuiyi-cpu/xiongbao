@@ -121,6 +121,7 @@ tests/approvals-questions.test.ts
 tests/approvals-saved-call.test.ts
 tests/approvals-store.integration.test.ts
 tests/approvals-team-desktop-words.integration.test.ts
+tests/approvals-two-conversations.integration.test.ts
 tests/approvals-would-allow.test.ts
 tests/approvals-zh-handoff.test.ts
 tests/approvals.test.ts

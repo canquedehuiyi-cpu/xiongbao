@@ -12,6 +12,7 @@ import { createComputerGateway } from "../src/computer/gateway";
 import { HeadlessToolSuspension } from "../src/computer/headless-tools";
 import type { ActionPolicy } from "../src/computer/policy";
 import { createRunnerTransport } from "../src/computer/runner-transport";
+import { createCallDevices } from "../src/devices/call-device";
 import {
   createDeviceChannel,
   type DispatchTarget,
@@ -27,10 +28,10 @@ import {
 } from "./helpers/approval-producer-model";
 
 /*
- * AN APPROVAL IS FOR ONE COMPUTER (2026-12-26). In device mode the same coworker's next call can go to
- * another of the person's machines: another task of theirs picked it, the server restarted and picked
- * again, or the first one was removed. What the person allowed on the first one is then another
- * action, asked about again, and never carried out on the second.
+ * AN APPROVAL IS FOR ONE COMPUTER (2026-12-26). In device mode what the person allowed on one of their
+ * machines is carried out on that one, whatever the coworker has started on another since and also
+ * after the server was started again. Where it cannot be, because that machine was removed or its task
+ * has left it, it is another action, asked about again, and never carried out on the other machine.
  *
  * The real picker, gateway, runner transport and channel, and the real approval service over a store
  * in memory; device-safety.integration.test.ts has the same with PostgreSQL behind it.
@@ -43,9 +44,10 @@ const args = { command: "make clean" };
 const continuation = (
   toolName: string,
   toolCallId = "call-1",
+  runId = "run-1",
 ): ApprovalContinuation =>
   ({
-    runId: "run-1",
+    runId,
     threadId: "thread-1",
     toolCallId,
     toolName,
@@ -61,6 +63,7 @@ function deployment() {
   const channel = createDeviceChannel();
   /** What each machine was sent, the desktop's own questions left out. */
   const sent: { deviceId: string; action: string }[] = [];
+  const pages: Record<string, number> = {};
   for (const { deviceId } of devices) {
     const target: DispatchTarget = { tenantId: OWNER, deviceId };
     channel.attach(target, {
@@ -71,14 +74,24 @@ function deployment() {
         const action = String(frame.action);
         if (action !== "desktop.session_status" && action !== "apps.tools")
           sent.push({ deviceId, action });
+        // Each machine's browser is on a page of its own and counts its own pages.
+        if (action === "snapshot") pages[deviceId] = (pages[deviceId] ?? 0) + 1;
         const output =
           action === "apps.tools"
             ? { tools: [{ name: "delete" }] }
             : action === "desktop.session_status"
               ? { writable: true, platform: "windows" }
-              : action === "shell.exec" || action === "exec"
-                ? { stdout: "", stderr: "", exitCode: 0 }
-                : { ok: true, content: [], delivery: "verified" };
+              : action === "snapshot"
+                ? {
+                    snapshotId: pages[deviceId],
+                    url: `https://${deviceId}.example/`,
+                    elements: [
+                      { ref: "e1", role: "button", name: `在${deviceId}上` },
+                    ],
+                  }
+                : action === "shell.exec" || action === "exec"
+                  ? { stdout: "", stderr: "", exitCode: 0 }
+                  : { ok: true, content: [], delivery: "verified" };
         queueMicrotask(() =>
           channel.settle(target, { type: "result", id, ok: true, output }),
         );
@@ -159,7 +172,7 @@ function deployment() {
     transport: createRunnerTransport(channel),
     resolveDevice: async (botId) => {
       if (unknown) throw unknown;
-      return selector.forBot(botId);
+      return createCallDevices(selector).forCall(botId);
     },
     deviceApps: async () => [
       { ref: "app-1", name: "Files", trustReadOnly: false },
@@ -175,6 +188,7 @@ function deployment() {
       gateway.writeFile(seat, actor, { path: "a.txt", contents: "x" }),
     computer_click: () =>
       gateway.click(seat, actor, { ref: "e1", snapshotId: 1 }),
+    computer_snapshot: () => gateway.snapshot(seat),
     computer_app_call: () =>
       gateway.callApp(BOT, actor, { app: "Files", tool: "delete" }),
     computer_desktop_launch: () =>
@@ -188,11 +202,13 @@ function deployment() {
     sent,
     rows,
     selector: () => selector,
+    /** Off the person's list; what it answers puts it back on. */
     remove: (deviceId: string) => {
-      devices.splice(
+      const removed = devices.splice(
         devices.findIndex((device) => device.deviceId === deviceId),
         1,
       );
+      return () => devices.unshift(...removed);
     },
     restart: () => {
       // The machines come back in another order: whichever is seen first is picked.
@@ -207,17 +223,20 @@ function deployment() {
     cannotTell: (error: Error | undefined) => {
       unknown = error;
     },
-    call: (toolName: Call, toolCallId?: string) =>
-      withApprovalContext(continuation(toolName, toolCallId), () =>
+    call: (toolName: Call, toolCallId?: string, runId?: string) =>
+      withApprovalContext(continuation(toolName, toolCallId, runId), () =>
         callTool(toolName),
       ),
     /** The person allows it, and the server carries it out as the resume sweep does. */
-    async allow(toolName: Call, during?: () => void) {
-      const row = rows.get("approval-call-1") as ApprovalRecord;
+    async allow(toolName: Call, during?: () => void, toolCallId = "call-1") {
+      const row = rows.get(`approval-${toolCallId}`) as ApprovalRecord;
       row.status = "approved";
       row.decidedAt = new Date();
       const tool = () =>
-        withApprovalContext(continuation(toolName), () => callTool(toolName));
+        withApprovalContext(
+          continuation(toolName, toolCallId, row.action.runId),
+          () => callTool(toolName),
+        );
       await service.resume(OWNER, row.id, {
         validate: (action: ApprovalRecord["action"]) =>
           service.validateReentry(action, tool),
@@ -242,38 +261,75 @@ const TOOLS = [
 
 const as = (run: () => Promise<void>) => () => runAsTenant(OWNER, run);
 
+/** Carried out, and on this computer alone. */
+const doneOn = (
+  deviceId: string,
+  d: ReturnType<typeof deployment>,
+  done: ApprovalRecord,
+) => {
+  expect(done.result).toMatchObject({ content: expect.any(String) });
+  expect(done.result).not.toHaveProperty("error");
+  expect(d.sent.length).toBeGreaterThan(0);
+  expect(new Set(d.sent.map((each) => each.deviceId))).toEqual(
+    new Set([deviceId]),
+  );
+};
+
 describe("device mode: an approval is carried out on the computer it was asked for, or not at all", () => {
   for (const toolName of TOOLS) {
+    const seePage = async (
+      d: ReturnType<typeof deployment>,
+      toolCallId = "call-1",
+    ) => {
+      if (toolName !== "computer_click") return;
+      await d.call("computer_snapshot", `snap-${toolCallId}`);
+      d.sent.length = 0;
+    };
+
     test(
       `${toolName}: allowed and carried out on the same computer`,
       as(async () => {
         const d = deployment();
-        await d.selector().forTask(BOT, "one");
+        await d.selector().forTask(BOT, "run-1");
+        await seePage(d);
         await expect(d.call(toolName)).rejects.toBeInstanceOf(
           HeadlessToolSuspension,
         );
         expect(d.sent).toEqual([]);
-        const done = await d.allow(toolName);
-        expect(done.result).toMatchObject({ content: expect.any(String) });
-        expect(done.result).not.toHaveProperty("error");
-        expect(d.sent.length).toBeGreaterThan(0);
-        expect(new Set(d.sent.map((each) => each.deviceId))).toEqual(
-          new Set(["laptop"]),
-        );
+        doneOn("laptop", d, await d.allow(toolName));
       }),
     );
 
     test(
-      `${toolName}: another task moved the coworker to another computer before it ran`,
+      `${toolName}: allowed after the coworker started something on another computer`,
       as(async () => {
         const d = deployment();
-        await d.selector().forTask(BOT, "one");
+        await d.selector().forTask(BOT, "run-1");
+        await seePage(d);
         await expect(d.call(toolName)).rejects.toBeInstanceOf(
           HeadlessToolSuspension,
         );
-        expect(await d.selector().forTask(BOT, "two")).toMatchObject({
+        expect(await d.selector().forTask(BOT, "run-2")).toMatchObject({
           deviceId: "desktop",
         });
+        doneOn("laptop", d, await d.allow(toolName));
+      }),
+    );
+
+    test(
+      `${toolName}: its task had to leave the computer before it was allowed`,
+      as(async () => {
+        const d = deployment();
+        await seePage(d);
+        await expect(d.call(toolName)).rejects.toBeInstanceOf(
+          HeadlessToolSuspension,
+        );
+        const back = d.remove("laptop");
+        await seePage(d, "call-2");
+        await expect(d.call(toolName, "call-2")).rejects.toBeInstanceOf(
+          HeadlessToolSuspension,
+        );
+        back();
         const refused = await d.allow(toolName);
         expect(refused.result?.error).toContain("has changed");
         expect(d.sent).toEqual([]);
@@ -284,12 +340,13 @@ describe("device mode: an approval is carried out on the computer it was asked f
       `${toolName}: moved between the check and the run`,
       as(async () => {
         const d = deployment();
-        await d.selector().forTask(BOT, "one");
+        await d.selector().forTask(BOT, "run-1");
+        await seePage(d);
         await expect(d.call(toolName)).rejects.toBeInstanceOf(
           HeadlessToolSuspension,
         );
         const refused = await d.allow(toolName, () => {
-          void d.selector().forTask(BOT, "two");
+          void d.selector().forTask(BOT, "run-2");
           d.remove("laptop");
         });
         expect(refused.result?.error).toBeTruthy();
@@ -299,16 +356,63 @@ describe("device mode: an approval is carried out on the computer it was asked f
   }
 
   test(
-    "the server restarted and picked another computer",
+    "the server was started again, and would now pick another computer",
     as(async () => {
       const d = deployment();
       await expect(d.call("computer_run_command")).rejects.toBeInstanceOf(
         HeadlessToolSuspension,
       );
       d.restart();
-      const refused = await d.allow("computer_run_command");
-      expect(refused.result?.error).toContain("has changed");
-      expect(d.sent).toEqual([]);
+      expect(await d.selector().forBot(BOT)).toMatchObject({
+        deviceId: "desktop",
+      });
+      doneOn("laptop", d, await d.allow("computer_run_command"));
+    }),
+  );
+
+  test(
+    "a button on each computer's page: each is told by its own page, and pressed there",
+    as(async () => {
+      for (const order of [
+        ["1", "2"],
+        ["2", "1"],
+      ]) {
+        const d = deployment();
+        for (const each of ["1", "2"]) {
+          await d.selector().forTask(BOT, `run-${each}`);
+          await d.call("computer_snapshot", undefined, `run-${each}`);
+          await expect(
+            d.call("computer_click", `call-${each}`, `run-${each}`),
+          ).rejects.toBeInstanceOf(HeadlessToolSuspension);
+        }
+        const machines = { "1": "laptop", "2": "desktop" } as Record<
+          string,
+          string
+        >;
+        for (const each of ["1", "2"])
+          expect(d.rows.get(`approval-call-${each}`)?.action).toMatchObject({
+            machine: machines[each],
+            target: {
+              pageUrl: `https://${machines[each]}.example/`,
+              element: { name: `在${machines[each]}上` },
+            },
+          });
+        d.sent.length = 0;
+        for (const each of order) {
+          const done = await d.allow(
+            "computer_click",
+            undefined,
+            `call-${each}`,
+          );
+          expect(done.result).not.toHaveProperty("error");
+        }
+        expect(d.sent).toEqual(
+          order.map((each) => ({
+            deviceId: String(machines[each]),
+            action: "click",
+          })),
+        );
+      }
     }),
   );
 

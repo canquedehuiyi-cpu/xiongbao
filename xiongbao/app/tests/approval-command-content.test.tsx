@@ -101,7 +101,18 @@ const clickOnPage: Request = {
   },
 };
 
-const requests = [onComputer, onHostFolder, clickOnPage];
+/** The same two on one of the person's own computers, which the server names. */
+const onTheirs = [onComputer, clickOnPage].map((request) => ({
+  ...request,
+  id: `${request.id}-theirs`,
+  action: {
+    ...request.action,
+    toolCallId: `${request.action.toolCallId}-theirs`,
+    computer: "「办公室」",
+  },
+})) satisfies Request[];
+
+const requests = [onComputer, onHostFolder, clickOnPage, ...onTheirs];
 /** Every decision a card sent, by approval id. */
 const decided: string[] = [];
 let originalFetch: typeof fetch;
@@ -221,6 +232,35 @@ test("the card in the conversation shows the command and its timeout before anyo
   expect(block.textContent).toContain("5 分钟");
   // Read-only: nothing on the card edits what was asked.
   expect(block.querySelector("input, textarea, [contenteditable]")).toBeNull();
+});
+
+test("on one of the person's own computers, every place an approval is shown says which", async () => {
+  const command = card("call-cmd-1-theirs");
+  await command.findByText("在 你的电脑「办公室」 上执行命令");
+  expect(contentOf(command.container, "cmd-1-theirs").textContent).toContain(
+    "执行位置你的电脑「办公室」",
+  );
+  cleanup();
+  const typing = card("call-click-1-theirs");
+  await typing.findByText(/（电脑「办公室」）$/);
+  cleanup();
+
+  const list = render(
+    <QueryClientProvider client={client()}>
+      <ApprovalInbox />
+    </QueryClientProvider>,
+  );
+  await waitFor(() => {
+    for (const { id } of onTheirs)
+      expect(contentOf(list.container, id).textContent).toContain("「办公室」");
+  });
+  cleanup();
+  const page = detail("click-1-theirs");
+  await waitFor(() => {
+    expect(contentOf(page.container, "click-1-theirs").textContent).toStartWith(
+      "电脑「办公室」",
+    );
+  });
 });
 
 test("a command in a folder on the person's computer names the folder and the sub-folder", async () => {

@@ -1,3 +1,7 @@
+import {
+  type ApprovalContinuation,
+  withApprovalContext,
+} from "@xiongbao/toolkit/continuation";
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Database } from "../db/client";
 import { computerWaits } from "../db/schema/computer-waits";
@@ -257,7 +261,7 @@ export async function readHandoff(
   if (current.status === "waiting" || current.status === "taken")
     return { open: true };
   if (current.status === "completed") {
-    const snapshot = await gateway.snapshot(seat, signal);
+    const snapshot = await gateway.snapshot(seat, signal, request.id);
     return {
       open: false,
       result: {
@@ -391,13 +395,18 @@ export function createComputerWaitSweep(deps: {
               wait.botId,
               wait.ownerUserId,
             );
-            reading =
-              wait.kind === "help" && wait.requestId
-                ? await readHandoff(deps.gateway, seat, {
-                    id: wait.requestId,
-                    reason: wait.label,
-                  })
-                : await readSecret(deps.gateway, seat, wait.label, true);
+            // As the stopped turn's own call: the page the Bot is given is the one the person left on the
+            // computer that turn works on, not on the one another conversation of the Bot is at by now.
+            reading = await withApprovalContext(
+              wait.continuation as ApprovalContinuation,
+              () =>
+                wait.kind === "help" && wait.requestId
+                  ? readHandoff(deps.gateway, seat, {
+                      id: wait.requestId,
+                      reason: wait.label,
+                    })
+                  : readSecret(deps.gateway, seat, wait.label, true),
+            );
           } catch {
             // A computer that cannot be reached is not an answer, and is not a failed try either.
             await deps.store.release(wait.id).catch(() => undefined);

@@ -134,7 +134,8 @@ export async function awaitHandoff(
         const snapshot = await callComputer(
           botId,
           "/snapshot",
-          { method: "POST" },
+          // The page they left, on the computer they left it on.
+          { method: "POST", body: { requestId } },
           signal,
         );
         if (!snapshot.ok)

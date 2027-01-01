@@ -4,6 +4,7 @@ import { verifyPassword } from "better-auth/crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { computerGuidance } from "../../shared/bot-prompt";
 import { commandTimeoutMs } from "../../shared/computer-tool-words";
+import { computerCalled } from "../../shared/device-name";
 import { hardModelOf } from "../../shared/hard-model";
 import { lightModelOf } from "../../shared/light-model";
 import { isOwnersMachineTool } from "../../shared/local-tools";
@@ -412,6 +413,7 @@ import {
 import { wecomEnabled } from "./delivery/wecom/config";
 import { createWeComInbound } from "./delivery/wecom/inbound";
 import { createWeComTransport } from "./delivery/wecom/transport";
+import { createCallDevices } from "./devices/call-device";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
 import { createDeviceQueue, dropWaitingActions } from "./devices/queue";
 import {
@@ -1007,6 +1009,7 @@ await startupLifecycle.run(async (startup) => {
    */
   const deviceStore = createDeviceStore(database, {
     onRevoked: (target) => deviceChannel.revoke(target),
+    onRemoved: (target) => deviceTakeovers.removed(target),
   });
 
   /*
@@ -1164,6 +1167,7 @@ await startupLifecycle.run(async (startup) => {
   const deviceTakeovers = createDeviceTakeovers({
     stillWatching: (target, botId, userId) =>
       deviceScreens.watching(target, botId, userId),
+    isReachable: (target) => deviceChannel.isReachable(target),
     // In the device's own tenant: the handback happened on the owner's machine, to the owner's Bot.
     onReleasedOnDisconnect: ({ target, botId, userId }) =>
       void recordPersonAuditEvent(bootAuditStore, target.tenantId, {
@@ -1852,9 +1856,13 @@ await startupLifecycle.run(async (startup) => {
   const deviceSelector = createDeviceSelector(deviceSelection);
   // Cloud mode: the one machine of a person that all their coworkers see (desktop and local apps).
   const personDevices = createPersonDeviceSelector(deviceSelection);
+  const callDevices = createCallDevices(deviceSelector);
   async function deviceForBot(botId: string): Promise<DispatchTarget> {
-    return await deviceSelector.forBot(botId);
+    return await callDevices.forCall(botId);
   }
+  /** What a person calls this machine of theirs, for the approval card. */
+  const machineName = async ({ tenantId, deviceId }: DispatchTarget) =>
+    computerCalled(deviceId, await deviceStore.list(tenantId));
 
   /*
    * Story RES2: projects on the person's own machines. The context answers, per action, which project
@@ -1913,10 +1921,7 @@ await startupLifecycle.run(async (startup) => {
     taskRef?: string,
   ): Promise<string | null> {
     if (config.tenantRuntime !== "device") return null;
-    return await (taskRef
-      ? deviceSelector.forTask(agentId, taskRef)
-      : deviceSelector.forBot(agentId)
-    ).then(
+    return await callDevices.forWork(agentId, taskRef).then(
       (target) => target.deviceId,
       () => null,
     );
@@ -2019,6 +2024,7 @@ await startupLifecycle.run(async (startup) => {
                 }),
               },
             }),
+        machineName,
         /*
          * Story F1, stage 2: a 分身's read-only folders on its person's own machines. Always the
          * runner's transport, even when coworkers otherwise use this deployment's container, because

@@ -460,6 +460,21 @@ describe("提示文字", () => {
     );
   });
 
+  test("在本人的电脑上做的，写明是哪一台", () => {
+    const onTheirs = {
+      ...record,
+      action: {
+        ...record.action,
+        toolRef: "computer_run_command",
+        scope: "workspace",
+        display: { computer: "「办公室」" },
+      },
+    } as ApprovalRecord;
+    expect(approvalText({ code: "A1" }, onTheirs, "代码熊")).toStartWith(
+      "【代码熊】想要 在 你的电脑「办公室」 上执行命令。",
+    );
+  });
+
   test("底线类不出现「3」；多条待处理时带编号", () => {
     const floor = {
       ...record,
