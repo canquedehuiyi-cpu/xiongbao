@@ -32,6 +32,7 @@ import {
   PostgresAgentRunner,
   whenRunPersisted,
 } from "../src/threads/postgres-runner";
+import { withUntrustedNotice } from "../src/untrusted-content";
 import type { WorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -96,7 +97,8 @@ const readAsDone = (prompt: Prompt, tool: string) =>
     ({ step, result = "" }) =>
       step === tool &&
       !result.includes("Not done") &&
-      !result.includes("outcome is unknown"),
+      !result.includes("outcome is unknown") &&
+      !result.includes('"exitCode":1'),
   ) ||
   prompt.some(
     ({ role, content }) =>
@@ -105,7 +107,7 @@ const readAsDone = (prompt: Prompt, tool: string) =>
       content.some(
         (part) =>
           part.toolName === tool &&
-          !JSON.stringify(part.output).includes("Not done"),
+          !/Not done|"exitCode\\*":1/.test(JSON.stringify(part.output)),
       ),
   );
 const asked = (prompt: Prompt, tool: string) =>
@@ -116,6 +118,21 @@ const asked = (prompt: Prompt, tool: string) =>
 const lastWords = (prompt: Prompt) =>
   JSON.stringify(prompt.findLast(({ role }) => role === "user")?.content);
 
+/** 在电脑上跑一段脚本的结果，和员工读到的一样：`ok` 只说跑起来了，做成没有看退出码，它排在脚本原文后面。 */
+const ran = (exitCode: number) => ({
+  ok: true,
+  ...withUntrustedNotice(
+    {
+      command: `python3 - <<'EOF'\n${"ledger.append(row)\n".repeat(100)}EOF`,
+      exitCode,
+      stdout: exitCode ? "" : "1 row written",
+      stderr: exitCode ? "Error: disk full" : "",
+    },
+    "command output",
+    ["stdout", "stderr"],
+  ),
+});
+
 /**
  * 一段对话，和在里面干活的员工。`first`：一开口就要的几步；头一步有了结果，再照次序做 `rest`。`send_` 开头的要本人批准。
  */
@@ -123,12 +140,16 @@ function conversation(first: readonly string[], rest = ["log"]) {
   const threadId = randomUUID();
   const did: string[] = [];
   const waits = new Map<string, string>();
+  /** 登记台账跑的是一段脚本：这几次没登记上。 */
+  const ledger = { fails: 0 };
   const read: Prompt[] = [];
   const next = (prompt: Prompt): string[] | string => {
     const [start = ""] = first;
     if (!asked(prompt, start)) return [...first];
     if (/先登记/.test(lastWords(prompt)))
-      return readAsDone(prompt, "log") ? "登记好了" : ["log"];
+      return asked(prompt, "log") ? "看结果" : ["log"];
+    if (/看看文件/.test(lastWords(prompt)))
+      return asked(prompt, "look") ? "看过了" : Array(25).fill("look");
     if (!readAsDone(prompt, start)) return "好";
     const calledOff = toldSince(prompt).some(
       ({ who, text = "" }) => who === "user" && /不用登记/.test(text),
@@ -225,9 +246,14 @@ function conversation(first: readonly string[], rest = ["log"]) {
         maxSteps: 12,
         tools: [
           ...[...first, ...rest].filter((name) => name !== "log").map(send),
+          tool("look", async () => ({ ok: true, entries: [] })),
           tool("log", async () => {
+            if (ledger.fails-- > 0) {
+              did.push("log failed");
+              return ran(1);
+            }
             did.push("log");
-            return { ok: true, row: did.length };
+            return ran(0);
           }),
         ],
       } as never,
@@ -350,7 +376,17 @@ function conversation(first: readonly string[], rest = ["log"]) {
     } as unknown as Parameters<typeof createApprovalResumeTick>[0])();
     return settled;
   };
-  return { threadId, did, read, say, fromChatApp, approve, carryOn, stored };
+  return {
+    threadId,
+    did,
+    read,
+    ledger,
+    say,
+    fromChatApp,
+    approve,
+    carryOn,
+    stored,
+  };
 }
 
 test("two steps of one message wait: what the first one's turn did is not done again after the second", async () => {
@@ -393,6 +429,23 @@ test.each(["web", "chat app"])(
     await talk.approve("send_zhang");
     expect(await talk.carryOn("send_zhang")).toEqual(["finish"]);
     expect(talk.did).toEqual(["log", "send_zhang"]);
+  },
+);
+
+test.each([
+  ["right before", false],
+  ["long before", true],
+])(
+  "a step that did not work while another waited is told as not done, and is done then (%s)",
+  async (_, more) => {
+    const talk = conversation(["send_zhang"]);
+    await talk.say("把合同发给张三，发了就登记到台账");
+    talk.ledger.fails = 1;
+    await talk.say("先登记台账");
+    if (more) await talk.say("再帮我看看文件");
+    await talk.approve("send_zhang");
+    expect(await talk.carryOn("send_zhang")).toEqual(["finish"]);
+    expect(talk.did).toEqual(["log failed", "send_zhang", "log"]);
   },
 );
 

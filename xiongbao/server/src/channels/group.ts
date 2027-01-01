@@ -18,8 +18,10 @@
  * each hop is one deeper), the same fan-out cap per reply, the same durable leased queue, and the same
  * `agent.handoff_*` audit rows. Nothing here orchestrates beyond that one rule.
  */
+
 import { createHash } from "node:crypto";
 import type { Message } from "@ag-ui/client";
+import { answerToQuestion } from "@xiongbao/shared/question-answer";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
@@ -2142,7 +2144,7 @@ export function createGroupConversations(deps: {
     const role = groupFraming(self, others, { handoffTool, freed });
     // An answer is told as one, with the question it answers, as a one-Bot conversation tells it.
     const said = turn.inResponseTo
-      ? `In response to your question: ${turn.inResponseTo}\n\n${turn.text}`
+      ? answerToQuestion(turn.inResponseTo, turn.text)
       : turn.text;
     /*
      * A peer's hop carries the paragraph that named it and the rest of the reply as context

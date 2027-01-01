@@ -50,7 +50,7 @@ const LEAD = "【失败交接】上一轮没做完就停了，下面是它停下
 /** `text` 开头的那段交接（{@link renderFailureHandoff}），后面拼着本人的话；没有就是 null。 */
 export function failureHandoffIn(text: string): string | null {
   const end = `\n下一步：${NEXT_STEP}\n\n`;
-  const at = text.startsWith(LEAD) ? text.lastIndexOf(end) : -1;
+  const at = text.startsWith(LEAD) ? text.indexOf(end) : -1;
   return at < 0 ? null : text.slice(0, at + end.length);
 }
 /** 一句参数摘要最多多少字。 */
