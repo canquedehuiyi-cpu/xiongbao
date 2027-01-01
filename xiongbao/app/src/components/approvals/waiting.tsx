@@ -7,7 +7,11 @@ import {
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { offersStandingRule } from "@xiongbao/shared/standing-rule";
-import { approvalDetails, approvalWords } from "@xiongbao/shared/tool-name";
+import {
+  approvalDetails,
+  approvalWords,
+  listedArgs,
+} from "@xiongbao/shared/tool-name";
 import { Fragment, type ReactNode, useState } from "react";
 import { BotOrb } from "@/components/agents/bot-orb";
 import { HERE_ONLY_NOTE } from "@/components/channels/composer/queue-recovery";
@@ -58,6 +62,7 @@ import {
 import { relativeTime } from "@/lib/relative-time";
 import { cn } from "@/lib/utils";
 import { queryClient } from "@/query-client";
+import { FoldedLines } from "./folded";
 
 type WaitingQuestion = ApprovalInboxData["questions"][number];
 type WaitingRequest = ApprovalInboxData["requests"][number];
@@ -161,30 +166,20 @@ function QuestionRow({
  * the title has not said already, as a click does: its ref and snapshot are handles for the model.
  */
 function ApprovalDetails({
-  args,
+  action,
   className,
 }: {
-  args: unknown;
+  action: WaitingRequest["action"];
   className?: string;
 }) {
-  const details = approvalDetails(args);
+  const details = approvalDetails(listedArgs(action));
   if (details.length === 0) return null;
   return (
     <dl
       aria-label="它要发送的内容"
-      className={cn(
-        "max-h-52 space-y-1 overflow-auto rounded bg-muted p-3 text-xs",
-        className,
-      )}
+      className={cn("space-y-2 rounded bg-muted p-3 text-xs", className)}
     >
-      {details.map((detail) => (
-        <div key={detail.label}>
-          <dt className="font-medium">{detail.label}</dt>
-          <dd className="whitespace-pre-wrap break-words text-muted-foreground">
-            {detail.value}
-          </dd>
-        </div>
-      ))}
+      <FoldedLines lines={details} />
     </dl>
   );
 }
@@ -220,7 +215,7 @@ function RequestRow({
             {request.action.policy.reason}
           </p>
         ) : null}
-        <ApprovalDetails args={request.action.args} className="mt-1" />
+        <ApprovalDetails action={request.action} className="mt-1" />
       </ItemContent>
       {request.action.policy?.behaviour === "hand_off" ? (
         <ItemFooter className="flex-wrap justify-start pl-11">
@@ -610,7 +605,7 @@ function RequestBoardRow({ request }: { request: WaitingRequest }) {
           </span>
         ) : null,
       ]}
-      more={<ApprovalDetails args={request.action.args} />}
+      more={<ApprovalDetails action={request.action} />}
       open
       title={action}
       waiting

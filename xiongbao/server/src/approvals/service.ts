@@ -1056,7 +1056,12 @@ export function createApprovalService(
         : [undefined, undefined, []];
       return {
         enabled: await store.enabled(ownerUserId),
-        requests: requests.map(publicApproval),
+        requests: requests.map((request) =>
+          publicApproval(
+            request,
+            request.status === "pending" ? undefined : DECIDED_SHOWN_CHARS,
+          ),
+        ),
         rules: await store.rules(ownerUserId),
         teamRules,
         conversationGrants: (
@@ -1707,7 +1712,13 @@ function publicGrant(grant: ApprovalConversationGrant) {
     createdAt: grant.createdAt,
   };
 }
-function publicApproval(request: ApprovalRecord) {
+/**
+ * How much of a decided request's arguments the inbox carries. It is read again every few seconds with
+ * the newest hundred requests in it, and nobody is asked about these any more; the whole of one is read
+ * by its id.
+ */
+const DECIDED_SHOWN_CHARS = 2_000;
+function publicApproval(request: ApprovalRecord, shownChars?: number) {
   const { action, ...record } = request;
   const reopened = wasReopened(request);
   // 有的请求（私密内容的分享）没有策略：退回重批的也要写明原因。
@@ -1724,7 +1735,7 @@ function publicApproval(request: ApprovalRecord) {
       threadId: action.threadId,
       // The owner's own call id, so the conversation can draw this request where the action was.
       toolCallId: action.toolCallId,
-      args: approvalArgsPreview(action),
+      args: approvalArgsPreview(action, shownChars),
       target: approvalPreview(action.target),
       // 卡片点名的账号：「send email（Gmail 账号 dana@work.example）」。
       ...(action.account ? { account: action.account } : {}),

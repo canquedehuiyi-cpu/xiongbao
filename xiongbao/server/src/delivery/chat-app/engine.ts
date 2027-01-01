@@ -14,6 +14,7 @@ import {
   afterChinese,
   offersStandingRule,
   refusalForPerson,
+  unshownWords,
 } from "../../approvals/types";
 import { productName, shortName } from "../../brand";
 import type { ChannelStore } from "../../channels/routes";
@@ -302,7 +303,9 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
       handedOff: handOff,
       offerConversation,
       conversationTitle,
-      detailUrl: appLink(deps.appUrl, "/settings/approvals"),
+      unshown: unshownWords(record.action),
+      // 等着批的在「待审批」里；设置页只有规则，看不到这一条。
+      detailUrl: appLink(deps.appUrl, "/approvals"),
       actions: {
         primaryToken: sealToken({
           connectionId,

@@ -9,7 +9,14 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { listCutNote, textCutNote } from "@xiongbao/shared/approval-shown";
 import { approvalContent } from "@xiongbao/shared/tool-name";
 import { ApprovalDetail } from "@/components/approvals/approval-detail";
 import { ApprovalInbox } from "@/components/approvals/inbox";
@@ -361,4 +368,163 @@ test("the detail page shows the command a Bot of ours asks to run", async () => 
   });
   const block = contentOf(view.container, "cmd-1");
   expect(block.querySelector("pre")?.textContent).toBe(COMMAND);
+});
+
+/*
+ * 要批准的内容一个都不悄悄少：25 个收件人、2240 字的命令、30 个参数。太长的先摆开头，写明还有多少没显示，
+ * 点开看得到全部。以前只列前 20 个、前 2000 字，没有一个字提到还有，点了「允许」照样全部发出。
+ */
+const people = [
+  ...Array.from({ length: 24 }, (_, index) => `person${index + 1}@team.test`),
+  "outsider@rival.test",
+];
+const LONG_COMMAND = `${"echo step; ".repeat(200)}rm -rf ~/Documents/contracts`;
+const ask = (id: string, toolRef: string, args: unknown): Request => ({
+  ...clickOnPage,
+  id,
+  action: { ...clickOnPage.action, toolRef, toolCallId: `call-${id}`, args },
+});
+requests.push(
+  ask("mail-25", "mail/send_email", {
+    to: people,
+    subject: "季度数据",
+    body: "第一段。\n\n第二段。",
+  }),
+  ask("cmd-long", "computer_run_command", { command: LONG_COMMAND }),
+  ask(
+    "args-30",
+    "crm/update_record",
+    Object.fromEntries(
+      Array.from({ length: 30 }, (_, index) => [`field${index + 1}`, "x"]),
+    ),
+  ),
+  // 大到服务器也给不全的：一条 70 万字的命令，和一次 5 万个参数的调用。
+  ask("cmd-cut", "computer_run_command", {
+    command: `${"x".repeat(100_000)}${textCutNote(700_040, 600_040)}`,
+  }),
+  ask("args-cut", "crm/update_record", {
+    ...Object.fromEntries(
+      Array.from({ length: 30 }, (_, index) => [`field${index + 1}`, "x"]),
+    ),
+    没有显示的参数: listCutNote(50_000, 49_970),
+  }),
+);
+
+const more = (root: HTMLElement, name: string) =>
+  within(root).getByRole("button", { name: `${name}，点开看全部` });
+
+test("an email to 25 people says five are not shown, and one click shows every one of them", async () => {
+  const view = card("call-mail-25");
+  await view.findByRole("region", { name: "等你批准" });
+  // Before anything is opened, the closed line already says how many it goes to.
+  const fold = view.container.querySelector("summary") as HTMLElement;
+  expect(fold.textContent).toBe(
+    "查看具体内容（To 25 人、Subject 4 字、Body 10 字）",
+  );
+  const block = contentOf(view.container, "mail-25");
+  expect(block.textContent).toContain("person20@team.test");
+  expect(block.textContent).not.toContain("outsider@rival.test");
+  const unfold = more(block, "共 25 人，还有 5 人没显示");
+  expect(unfold.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(unfold);
+  for (const person of people) expect(block.textContent).toContain(person);
+  expect(
+    within(block)
+      .getByRole("button", { name: "收起" })
+      .getAttribute("aria-expanded"),
+  ).toBe("true");
+});
+
+test("the approvals list and the detail page say the same of the same email", async () => {
+  const list = render(
+    <QueryClientProvider client={client()}>
+      <ApprovalInbox />
+    </QueryClientProvider>,
+  );
+  const page = detail("mail-25");
+  for (const view of [list, page]) {
+    await waitFor(() => {
+      expect(
+        view.container.querySelector('[data-approval-content="mail-25"]'),
+      ).not.toBeNull();
+    });
+    const block = contentOf(view.container, "mail-25");
+    fireEvent.click(more(block, "共 25 人，还有 5 人没显示"));
+    expect(block.textContent).toContain("outsider@rival.test");
+  }
+});
+
+test("a long command says how much of it is not shown, and shows its end when asked", async () => {
+  const view = card("call-cmd-long");
+  await view.findByRole("region", { name: "等你批准" });
+  const block = contentOf(view.container, "cmd-long");
+  expect(block.textContent).not.toContain("rm -rf");
+  const total = LONG_COMMAND.length;
+  fireEvent.click(more(block, `共 ${total} 字，还有 ${total - 600} 字没显示`));
+  expect(block.querySelector("pre")?.textContent).toBe(`${LONG_COMMAND}收起`);
+});
+
+test("more than twenty arguments say how many are not shown, and all of them open", async () => {
+  const view = detail("args-30");
+  await waitFor(() => {
+    expect(
+      view.container.querySelector('[data-approval-content="args-30"]'),
+    ).not.toBeNull();
+  });
+  const block = contentOf(view.container, "args-30");
+  expect(block.textContent).toContain("Field20");
+  expect(block.textContent).not.toContain("Field21");
+  fireEvent.click(more(block, "共 30 项，还有 10 项没显示"));
+  expect(block.textContent).toContain("Field30");
+});
+
+test("what the server could not give whole is not promised whole: the button says how much opens", async () => {
+  const list = render(
+    <QueryClientProvider client={client()}>
+      <ApprovalInbox />
+    </QueryClientProvider>,
+  );
+  await waitFor(() => {
+    expect(
+      list.container.querySelector('[data-approval-content="args-cut"]'),
+    ).not.toBeNull();
+  });
+  const open = (id: string, name: string) =>
+    fireEvent.click(
+      within(contentOf(list.container, id)).getByRole("button", { name }),
+    );
+  open(
+    "cmd-cut",
+    "共 700040 字，还有 699440 字没显示，点开只能看到其中 100000 字",
+  );
+  open("args-cut", "共 50000 项，还有 49980 项没显示，点开只能看到其中 30 项");
+  // Opened, each ends with what is still missing.
+  expect(contentOf(list.container, "cmd-cut").textContent).toContain(
+    "还有 600040 字没有显示）收起",
+  );
+  expect(contentOf(list.container, "args-cut").textContent).toContain(
+    "还有 49970 项没有显示）",
+  );
+});
+
+test("Enter on the button that unfolds a command decides nothing", async () => {
+  const before = [...decided];
+  const view = card("call-cmd-long");
+  await view.findByRole("region", { name: "等你批准" });
+  const unfold = within(contentOf(view.container, "cmd-long")).getByRole(
+    "button",
+    { name: /点开看全部$/ },
+  );
+  unfold.focus();
+  const enter = new KeyboardEvent("keydown", {
+    key: "Enter",
+    code: "Enter",
+    bubbles: true,
+    cancelable: true,
+  });
+  unfold.dispatchEvent(enter);
+  await settleReactWork();
+  expect(decided).toEqual(before);
+  // The browser's own Enter on a button (pressing it) is not taken away.
+  expect(enter.defaultPrevented).toBe(false);
 });

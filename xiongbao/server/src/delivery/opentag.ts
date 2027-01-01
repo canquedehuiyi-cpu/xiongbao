@@ -20,6 +20,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { approvalDetails } from "@xiongbao/shared/tool-name";
 import { z } from "zod";
+import { shortName } from "../brand";
 import { cutAtCodeUnits } from "../channels/text";
 import { DELIVERY_REQUEST_TIMEOUT_MS } from "../timeouts";
 import {
@@ -383,21 +384,42 @@ export function confirmWriteInterrupt(input: {
   };
 }
 
-/** Approver-readable rows from an already-redacted approval preview. */
+/** What a confirm card's rows hold: how many, and how long one may be. */
+const CARD_ROWS = 10;
+const ROW_CHARS = 300;
+/** How much of a row that is too long comes before the words on what it leaves out. */
+const ROW_ROOM = { entries: 20, chars: 220, lines: ROW_CHARS };
+
+/**
+ * Approver-readable rows from an already-redacted approval preview. What does not fit says how much is
+ * missing and where the whole of it is, in its own row, and so does a card with more rows than it holds.
+ */
 export function approvalFields(preview: unknown) {
   if (!preview || typeof preview !== "object" || Array.isArray(preview))
     return preview === undefined
       ? []
       : [{ label: "Arguments", value: clip(JSON.stringify(preview)) }];
   // Labelled as the card in XiongBao labels them, without the page handles a click carries.
-  return approvalDetails(preview)
-    .slice(0, 10)
-    .map(({ label, value }) => ({
-      label: clip(label, 60),
-      value: clip(value),
-    }));
+  const lines = approvalDetails(preview, ROW_ROOM);
+  const whole = `请到${shortName()}的「待审批」里看全`;
+  const rows = lines.map(({ label, value, folded }) => ({
+    label: clip(label, 60),
+    value:
+      value.length > ROW_CHARS && folded
+        ? clip(`${folded.head}（${folded.note}，${whole}）`)
+        : clip(value),
+  }));
+  if (rows.length <= CARD_ROWS) return rows;
+  const shown = CARD_ROWS - 1;
+  return [
+    ...rows.slice(0, shown),
+    {
+      label: "没显示的内容",
+      value: `共 ${rows.length} 项，还有 ${rows.length - shown} 项没显示，${whole}`,
+    },
+  ];
 }
-function clip(value: string | undefined, max = 300) {
+function clip(value: string | undefined, max = ROW_CHARS) {
   const text = value ?? "";
   return text.length <= max ? text : `${cutAtCodeUnits(text, max - 1)}…`;
 }

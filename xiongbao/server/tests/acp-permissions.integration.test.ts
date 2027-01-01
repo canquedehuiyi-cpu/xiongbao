@@ -443,6 +443,38 @@ describe("an external employee's permission requests", () => {
     });
   });
 
+  test("a turn that changed more files than its card lists says how many more there are", async () => {
+    const hirer = await person("hirer");
+    const { request, approvals, device, turnId } = await harness(hirer);
+    await device({
+      type: "acp.update",
+      turnId,
+      seq: 1,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "edit-1",
+        kind: "edit",
+        title: "Rename it everywhere",
+        status: "completed",
+        content: Array.from({ length: 53 }, (_, index) => ({
+          type: "diff",
+          path: `src/file${index + 1}.ts`,
+          oldText: "a\n",
+          newText: "b\n",
+        })),
+      },
+    });
+    await request("req-1", "git push origin main");
+    const [row] = await approvals();
+    if (!row) throw new Error("expected an approval");
+    const { files } = (row.action.target as { acp: AcpApprovalCard }).acp;
+    expect(files).toHaveLength(51);
+    expect(files.slice(-2)).toEqual([
+      "src/file50.ts",
+      "（共 53 项，太长了，还有 3 项没有显示）",
+    ]);
+  });
+
   test("allowed while its computer was away, then the 熊宝 account was cut: not sent on reconnect, asked again", async () => {
     const hirer = await person("hirer");
     const { request, approvals, answers, card, turns, turnId, away } =

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { FoldedText } from "@/components/approvals/folded";
 import type { TranscriptNote } from "@/components/channels/chat-transcript";
 import type {
   AcpCard,
@@ -470,7 +471,11 @@ export function AcpPermissionCard({
           <span className={cn("text-[12px]", MUTED_TEXT)}>{card.hit}</span>
         ) : null}
       </div>
-      {raw ? <pre className={MONO_BLOCK}>{raw}</pre> : null}
+      {raw ? (
+        <pre className={MONO_BLOCK}>
+          <FoldedText text={raw} />
+        </pre>
+      ) : null}
       <span className={cn("leading-relaxed", SECONDARY_TEXT)}>
         {raw ? card.reason || card.action : card.action || card.reason}
       </span>

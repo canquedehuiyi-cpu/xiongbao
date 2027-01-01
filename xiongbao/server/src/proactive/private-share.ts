@@ -55,7 +55,7 @@ export type PrivateShareInput = {
   ownerUserId: string;
   botId: string;
   audience: ShareAudience;
-  /** The text about to be sent. Only a digest and a redacted preview reach the approval. */
+  /** The text about to be sent. Only a digest and a redacted copy for its card reach the approval. */
   content: string;
   /** What the text only names, such as the versions of files: in the digest, and not in the preview. */
   versions?: readonly string[];
@@ -74,6 +74,8 @@ export type PrivateShareInput = {
    * send, so this check leaves the asking to it rather than ask the person twice about one send.
    */
   gatedNext?: true;
+  /** What the card lists, where the send is more than its text: a connector call's own arguments. */
+  shown?: Record<string, unknown>;
 };
 
 export type PrivateShareVerdict =
@@ -187,6 +189,18 @@ export function createPrivateShareCheck(deps: {
         preview: approvalPreview(cutAtCodeUnits(input.content, 280)),
       },
       target: { kind: input.audience.kind, id: input.audience.id },
+      /*
+       * The arguments above are what the answer is bound to, and keep the first 280 characters and a
+       * digest. The card shows this instead: everybody it goes to and all of what is sent, so nobody
+       * allows a recipient or a line they were not shown.
+       */
+      shown: approvalPreview(
+        input.shown ?? {
+          audience: input.audience.label ?? scope,
+          recipients: input.audience.recipientUserIds.length,
+          preview: input.content,
+        },
+      ),
       continuation,
     };
     const action = approvalAction(candidate);

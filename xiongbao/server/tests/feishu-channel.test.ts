@@ -1058,6 +1058,13 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
     const allowToken = allowBtn?.value?.xb_action ?? "";
     expect(allowToken.startsWith("xbca1.")).toBe(true);
     expect(JSON.stringify(sentCards[0]?.card)).not.toContain("appr-normal");
+    // 卡片上只有动作：没列出来的有多少、去哪里看全，写在卡片上；「打开」去的就是列着它的那一页
+    expect(JSON.stringify(sentCards[0]?.card)).toContain(
+      "请到熊宝的「待审批」里看全再决定，这里没列出：Path 9 字。",
+    );
+    expect(JSON.stringify(sentCards[0]?.card)).toContain(
+      '"https://xb.example/approvals"',
+    );
 
     const bobReplay = await inbound.handleCardAction({
       header: { event_type: "card.action.trigger" },

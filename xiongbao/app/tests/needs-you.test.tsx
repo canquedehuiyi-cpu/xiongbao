@@ -24,6 +24,7 @@ import {
 } from "@testing-library/react";
 import { BotNeedsYou, NeedsYouBoard } from "@/components/needs-you/board";
 import { DoneTasks, useNeedsYou } from "@/components/needs-you/needs-you";
+import type { ApprovalInboxData } from "@/lib/approvals";
 import { queryClient } from "@/query-client";
 import {
   TASKS_VIEW_STORAGE_KEY,
@@ -123,6 +124,8 @@ const task = (overrides: Partial<Task> & { id: string; title: string }) => ({
 
 let items: Item[] = [];
 let tasks: Task[] = [];
+/** What waits on the person's permission, as the approvals list has it. */
+let requests: ApprovalInboxData["requests"] = [];
 /** Conversations a turn is running in right now, as the sidebar's live list says. */
 let busy: string[] = [];
 const sent: { method: string; path: string }[] = [];
@@ -201,7 +204,7 @@ function serving() {
         enabled: true,
         rules: [],
         teamRules: [],
-        requests: [],
+        requests,
         questions: [],
       });
     if (path === "/api/bots/attention")
@@ -226,6 +229,7 @@ function serving() {
 beforeEach(() => {
   items = [];
   tasks = [];
+  requests = [];
   busy = [];
   // Work on it, Dismiss and a task's actions invalidate the app's one cache, so the lists draw from it.
   queryClient.clear();
@@ -246,9 +250,9 @@ function EveryBotsNeedsYou() {
   );
 }
 
-/** The Bots page, the Inbox Bot's page and OpenDuet's Tasks on its Up next list, side by side. */
-async function drawAll() {
-  window.localStorage.setItem(TASKS_VIEW_STORAGE_KEY, "up_next");
+/** The Bots page, the Inbox Bot's page and OpenDuet's Tasks on one of its lists, side by side. */
+async function drawAll(tasksView = "up_next") {
+  window.localStorage.setItem(TASKS_VIEW_STORAGE_KEY, tasksView);
   const rootRoute = createRootRoute();
   const routeTree = rootRoute.addChildren([
     createRoute({
@@ -293,6 +297,63 @@ async function drawAll() {
   const region = (name: string) => within(view.getByRole("region", { name }));
   return { view, region };
 }
+
+test("an approval on each list says how many people it does not show, and one click shows them all", async () => {
+  const people = [
+    ...Array.from({ length: 24 }, (_, index) => `person${index + 1}@team.test`),
+    "outsider@rival.test",
+  ];
+  const body = `${"Numbers. ".repeat(100)}The last line.`;
+  const ask = (id: string, toolRef: string, args: unknown) => ({
+    id,
+    status: "pending" as const,
+    createdAt: now,
+    action: {
+      botId: "inbox",
+      toolRef,
+      effect: "write",
+      scope: "mail",
+      threadId: "t-1",
+      toolCallId: `call-${id}`,
+      args,
+      target: null,
+    },
+  });
+  requests = [
+    ask("mail", "mail/send_email", { to: people, body, ref: "draft-7" }),
+    // A click is its title: the page's own handles are nothing to read.
+    ask("click", "computer_click", { ref: "e9", snapshotId: 4 }),
+  ];
+  serving();
+  const { region } = await drawAll("active");
+  // All three have the button that allows it, so none may leave anything out without saying so.
+  for (const name of ["Bots page", "Bot page", "OpenDuet"]) {
+    const list = region(name);
+    const details = await list.findByLabelText("它要发送的内容", undefined, {
+      timeout: 4_000,
+    });
+    const shown = within(details);
+    expect(details.textContent).toContain("person20@team.test");
+    expect(details.textContent).not.toContain("outsider@rival.test");
+    expect(details.textContent).not.toContain("The last line.");
+    expect(shown.getByText("draft-7")).toBeDefined();
+    fireEvent.click(
+      shown.getByRole("button", {
+        name: "共 25 人，还有 5 人没显示，点开看全部",
+      }),
+    );
+    fireEvent.click(
+      shown.getByRole("button", {
+        name: `共 ${body.length} 字，还有 ${body.length - 600} 字没显示，点开看全部`,
+      }),
+    );
+    for (const person of people) expect(details.textContent).toContain(person);
+    expect(details.textContent).toContain("The last line.");
+    expect(list.queryByText("e9")).toBeNull();
+  }
+  // Nothing was answered by looking.
+  expect(sent).toEqual([]);
+});
 
 test("an item says what it is, why, which Bot found it and where, with Work on it and Dismiss", async () => {
   items = [item({ id: "s1", title: "Send Dana the Q3 numbers" })];

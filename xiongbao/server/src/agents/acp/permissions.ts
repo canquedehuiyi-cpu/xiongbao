@@ -10,6 +10,7 @@ import {
   WITHDRAWN_APPROVALS_OFF,
   WITHDRAWN_RULE_ALLOWS,
 } from "../../../../shared/approval-outcomes";
+import { listCutNote } from "../../../../shared/approval-shown";
 import {
   ONCE_ONLY_SOURCES,
   offersStandingRule,
@@ -110,6 +111,9 @@ const record = (value: unknown): Loose | null =>
 
 const str = (value: unknown): string | null =>
   typeof value === "string" && value !== "" ? value : null;
+
+/** How many of the turn's changed files a permission card lists; more than that says how many more. */
+const CARD_FILES = 50;
 
 const clip = (text: string, limit: number) =>
   text.length > limit ? `${text.slice(0, limit)}…` : text;
@@ -1295,7 +1299,16 @@ export function createAcpPermissionBridge(
               .map((step) => clip(step, 120))
               .join("；")}`
           : "这一轮还没有完成别的步骤。",
-      files: progress.files.slice(0, 50),
+      files:
+        progress.files.length > CARD_FILES
+          ? [
+              ...progress.files.slice(0, CARD_FILES),
+              listCutNote(
+                progress.files.length,
+                progress.files.length - CARD_FILES,
+              ),
+            ]
+          : progress.files,
       offerConversation: decided.offerConversation,
       deviceId: request.deviceId,
       requestId: entry.requestId,

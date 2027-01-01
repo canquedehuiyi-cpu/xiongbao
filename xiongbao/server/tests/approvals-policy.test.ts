@@ -2141,7 +2141,7 @@ describe("device apps: the app-tool floor", () => {
       await decideAction({ ...base, candidate: appCall(undefined, spoofed) }),
     ).toMatchObject({ behaviour: "ask", source: "app_tool" });
   });
-  test("the card masks secrets by name before cutting an app call's arguments to 2 KB", () => {
+  test("the card shows all of an app call's arguments, with secrets by name masked", () => {
     const shown = approvalArgsPreview({
       toolRef: "computer_app_call",
       args: {
@@ -2156,12 +2156,10 @@ describe("device apps: the app-tool floor", () => {
       tool: "write_note",
       description: "Write a note",
     });
-    expect(shown.args).not.toContain("tok-SECRET");
-    expect(shown.args).toContain("[private value]");
-    expect(new TextEncoder().encode(shown.args).length).toBeLessThanOrEqual(
-      2048,
-    );
-    expect(shown.args.endsWith("…")).toBeTrue();
+    expect(JSON.parse(shown.args)).toEqual({
+      token: "[private value]",
+      note: "长".repeat(5000),
+    });
     // Every other tool keeps the ordinary preview.
     expect(
       approvalArgsPreview({

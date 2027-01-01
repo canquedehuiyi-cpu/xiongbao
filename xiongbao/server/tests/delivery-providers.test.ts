@@ -241,6 +241,31 @@ describe("real HTTP provider adapters", () => {
       revokeDevice: true,
     });
   });
+  test("a notification too long for the phone ends with a …, and one that fits is whole", async () => {
+    const wire = http([
+      { data: { status: "ok", id: "t1" } },
+      { data: { status: "ok", id: "t2" } },
+    ]);
+    const push = createExpoPushTransport({ fetch: wire.fetch });
+    const bodies = [
+      `${"长".repeat(198)}😀${"后".repeat(50)}`,
+      "长".repeat(200),
+    ];
+    for (const body of bodies)
+      await push.send({
+        token: "ExpoPushToken[abc]",
+        title: "XiongBao",
+        body,
+        channelId: "ch1",
+        kind: "approval",
+        requestId: "a1",
+      });
+    expect(
+      wire.requests.map(
+        (request) => JSON.parse(String(request?.init?.body)).body,
+      ),
+    ).toEqual([`${"长".repeat(198)}😀…`, "长".repeat(200)]);
+  });
 });
 
 test("a quiet OpenTag stream speaks before Bun closes it as idle", async () => {

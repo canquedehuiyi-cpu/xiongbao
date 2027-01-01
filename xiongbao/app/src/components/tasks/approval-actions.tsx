@@ -5,6 +5,8 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
+import { approvalAmounts } from "@xiongbao/shared/tool-name";
 import { useEffect, useRef, useState } from "react";
 import { HERE_ONLY_NOTE } from "@/components/channels/composer/queue-recovery";
 import { useAnswerDraft } from "@/lib/answer-drafts";
@@ -362,6 +364,8 @@ export function ApprovalActions({
   if (request?.status !== "pending") return null;
   const handOff = request.action.policy?.behaviour === "hand_off";
   const busy = pending.has(approvalId);
+  // 卡上没地方列要批准的内容：写明没列的是什么、有多少，点过去看全。
+  const unshown = approvalAmounts(request.action);
   return (
     <>
       {approvalChoices(handOff).map(({ decision, label }) => (
@@ -378,6 +382,16 @@ export function ApprovalActions({
           {label}
         </button>
       ))}
+      {unshown ? (
+        <Link
+          className="text-[12px] text-muted-foreground underline underline-offset-2"
+          // 列表里有的去列表，在那里看全也在那里批；排在最新一百条以外的只有按 id 打开才看得到。
+          search={listed ? { focus: approvalId } : { id: approvalId }}
+          to="/approvals"
+        >
+          这里没列出内容（{unshown}），去看全
+        </Link>
+      ) : null}
     </>
   );
 }
