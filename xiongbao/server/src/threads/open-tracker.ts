@@ -1,4 +1,6 @@
 import { type BaseEvent, EventType } from "@ag-ui/client";
+import { NO_ANSWER_YET } from "@xiongbao/shared/approval-outcomes";
+import { HEADLESS_WAITING_EVENT } from "@xiongbao/toolkit/headless-tools";
 
 /** What a stream has opened and not closed, so a turn cut short can be closed in order. */
 export function openTracker() {
@@ -8,6 +10,8 @@ export function openTracker() {
   const steps = new Set<string>();
   const calls = new Set<string>();
   const unanswered = new Set<string>();
+  /** Calls that wait for the person's decision, while the turn still does the rest of what was asked with them. */
+  const asking = new Set<string>();
   let started = false;
   const idOf = (event: BaseEvent, key: string) =>
     String((event as unknown as Record<string, unknown>)[key]);
@@ -59,6 +63,16 @@ export function openTracker() {
           calls.delete(idOf(event, "toolCallId"));
           unanswered.delete(idOf(event, "toolCallId"));
           break;
+        case EventType.CUSTOM: {
+          const { name, value } = event as unknown as {
+            name?: string;
+            value?: { asking?: unknown };
+          };
+          if (name === HEADLESS_WAITING_EVENT && Array.isArray(value?.asking))
+            for (const toolCallId of value.asking)
+              asking.add(String(toolCallId));
+          break;
+        }
       }
     },
     /**
@@ -95,10 +109,12 @@ export function openTracker() {
           role: "tool",
           content:
             said?.get(toolCallId) ??
-            JSON.stringify({
-              ok: false,
-              error: calls.has(toolCallId) ? unwrittenText : unansweredText,
-            }),
+            (asking.has(toolCallId)
+              ? NO_ANSWER_YET
+              : JSON.stringify({
+                  ok: false,
+                  error: calls.has(toolCallId) ? unwrittenText : unansweredText,
+                })),
           timestamp,
         });
       texts.clear();
@@ -107,6 +123,7 @@ export function openTracker() {
       steps.clear();
       calls.clear();
       unanswered.clear();
+      asking.clear();
       return events as BaseEvent[];
     },
   };

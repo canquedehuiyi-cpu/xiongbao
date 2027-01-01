@@ -6,8 +6,14 @@ import {
   EventType,
   type Message,
 } from "@ag-ui/client";
+import { NO_ANSWER_YET } from "@xiongbao/shared/approval-outcomes";
+import { HEADLESS_WAITING_EVENT } from "@xiongbao/toolkit/headless-tools";
 import { EMPTY, from } from "rxjs";
-import { messagesAfter } from "../src/recovery/interrupted-runs";
+import {
+  INTERRUPTED_CALL,
+  interruptionEvents,
+  messagesAfter,
+} from "../src/recovery/interrupted-runs";
 
 /*
  * A turn the process died in leaves the thread's messages rebuilt from its stored events. The client
@@ -158,4 +164,38 @@ test("a turn of twenty thousand events is read in a moment", () => {
   const messages = messagesAfter([], events);
   expect(messages).toHaveLength(10_000);
   expect(Date.now() - started).toBeLessThan(2_000);
+});
+
+test("a step that was waiting for the person when the process died is told as waiting, not as cut off", () => {
+  const call = (toolCallId: string) => [
+    e({
+      type: EventType.TOOL_CALL_START,
+      toolCallId,
+      toolCallName: toolCallId,
+    }),
+    e({ type: EventType.TOOL_CALL_END, toolCallId }),
+  ];
+  const closing = interruptionEvents(
+    [
+      e({ type: EventType.RUN_STARTED, threadId: "t", runId: "r" }),
+      ...call("send_zhang"),
+      ...call("send_li"),
+      ...call("computer_look"),
+      e({
+        type: EventType.CUSTOM,
+        name: HEADLESS_WAITING_EVENT,
+        value: { kind: "approval", asking: ["send_zhang", "send_li"] },
+      }),
+    ],
+    "t",
+    "r",
+  );
+  const told = messagesAfter([], closing).flatMap((message) =>
+    message.role === "tool" ? [[message.toolCallId, message.content]] : [],
+  );
+  expect(told).toEqual([
+    ["send_zhang", NO_ANSWER_YET],
+    ["send_li", NO_ANSWER_YET],
+    ["computer_look", JSON.stringify({ ok: false, error: INTERRUPTED_CALL })],
+  ]);
 });
