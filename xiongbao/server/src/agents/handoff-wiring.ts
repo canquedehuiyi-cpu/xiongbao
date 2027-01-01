@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { workOwner } from "@xiongbao/shared/work-owner";
 import {
   and,
@@ -68,6 +69,7 @@ import {
   goneOnFromCard,
   isFinalAcpTurnStatus,
   oneAtATimeFor,
+  onOpenCard,
 } from "./acp/turns";
 import {
   GOES_ON_FROM_CARD,
@@ -580,7 +582,11 @@ const bringsHome =
         text.endsWith(CANCELLED) &&
         (await wasBegun(database, tenantId, runRef, found));
       const words = halfway
-        ? text.slice(0, -CANCELLED.length) + cancelledHalfway(name)
+        ? // Instead of the line on a run that was stopped, which says to check first as well.
+          text
+            .slice(0, -CANCELLED.length)
+            .replace(RUN_ENDED_EARLY, "")
+            .trimStart() + cancelledHalfway(name)
         : text.replace(GO_ON, "要接着做，请再交代一次。");
       const said = why ?? (words || doneWithoutAWord(name));
       // This server's own words: for everybody in a group, as its other lines there are (`sayFixed`).
@@ -1073,6 +1079,7 @@ const withItsCard = (
         runRef: tasks.runRef,
         round: tasks.activeRunRef,
         threadRef: tasks.threadRef,
+        handover: tasks.handoverPendingAt,
         // Within another, or their columns would be written without their tables here.
         begun: sql<boolean>`${begunOnCard(tenantId, { by: toBotId })}`,
         goneOn: sql<boolean>`${goneOnFromCard(tenantId)}`,
@@ -1096,12 +1103,14 @@ const withItsCard = (
         .update(tasks)
         .set({ runRef, updatedAt: sql`now()` })
         .where(eq(tasks.id, card.id));
-    // No round has it, none waits for its computer, and nothing it says so far has gone wrong: the card says so
-    // itself, or it would read as work somebody is at.
+    // No round has it, none waits for its computer (another card's in this conversation is no round of it), and
+    // nothing it says so far has gone wrong: the card says so itself, or it would read as work somebody is at.
     const quiet =
       over === "onCard" &&
       card.status === "running" &&
       !card.round &&
+      // Given back, and its conversation busy: the checker begins that round by itself.
+      !card.handover &&
       !card.lastError &&
       (await transaction.$count(
         acpTurns,
@@ -1110,6 +1119,7 @@ const withItsCard = (
           eq(acpTurns.threadId, card.threadRef ?? ""),
           eq(acpTurns.agentId, toBotId),
           notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES]),
+          sql`not ${onOpenCard(card.id)}`,
         ),
       )) === 0;
     if (quiet) {

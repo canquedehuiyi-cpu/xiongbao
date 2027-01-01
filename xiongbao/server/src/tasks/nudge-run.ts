@@ -260,13 +260,21 @@ export function createNudgeRuns(deps: NudgeRunsDeps): NudgeRuns {
       const external = claim.card.agentId
         ? await isExternal(tenantId, claim.card.agentId)
         : false;
-      const text =
-        nudgeTextOf(claim.card, input.now, input.timeZone, claim.waitingSince, {
-          external,
-        }) + askedInFull(claim.card.title, claim.asked);
+      const text = nudgeTextOf(
+        claim.card,
+        input.now,
+        input.timeZone,
+        claim.waitingSince,
+        { external },
+      );
       let outcome: "started" | "skipped_running";
       try {
-        outcome = await startNudgeRun(tenantId, taskId, text);
+        // What was asked for is on the card's history once (`track`), not once more with each nudge.
+        outcome = await startNudgeRun(
+          tenantId,
+          taskId,
+          text + askedInFull(claim.card.title, claim.asked),
+        );
       } catch (error) {
         await giveBack();
         if (error instanceof NotNudgeable)

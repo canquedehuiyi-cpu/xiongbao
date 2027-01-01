@@ -7,7 +7,7 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import { TURN_LIMITS } from "@xiongbao/toolkit/limits";
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, desc, eq, or, sql } from "drizzle-orm";
 import { Observable, type Subscriber } from "rxjs";
 import type {
   AcpHarness,
@@ -20,7 +20,7 @@ import {
   timeUpNotice,
 } from "../../../../shared/turn-notices";
 import type { Database } from "../../db/client";
-import { threadRunLiveness, threadRuns, threads } from "../../db/schema";
+import { tasks, threadRunLiveness, threadRuns, threads } from "../../db/schema";
 import type { DeviceChannel } from "../../devices/channel";
 import { CONSENT_DUE_MESSAGE, consentDue } from "../../legal/gate";
 import { dueSaidIn } from "../../tasks/due-time";
@@ -48,6 +48,7 @@ import {
 import {
   clearPersonChat,
   onlyOnIdleThread,
+  turnForCard,
 } from "../../threads/unattended-card";
 import { runErrorCode } from "../../wire-codes";
 import { BotPausedError, isBotPaused } from "../lifecycle";
@@ -62,6 +63,7 @@ import {
   type AcpTurnStore,
   acpPromptOf,
   isFinalAcpTurnStatus,
+  isRunOfCard,
 } from "./turns";
 
 export { acpPromptOf };
@@ -1700,6 +1702,29 @@ export function createAcpTurnStarter(options: {
       .limit(1);
     return run !== undefined;
   };
+  /**
+   * The card followed in the turn's conversation that the run which asked for the turn was of (that run is over, or
+   * went with its server). Not told, the turn would be a round of the card that conversation had last.
+   */
+  const cardOf = async (row: AcpTurnRow): Promise<string | undefined> => {
+    const { runRef } = acpPromptOf(row);
+    if (!runRef) return undefined;
+    const [card] = await database
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(
+        and(
+          eq(tasks.tenantId, row.tenantId),
+          eq(tasks.threadRef, row.threadId),
+          eq(tasks.executorAgentId, row.agentId),
+          eq(tasks.tracked, true),
+          isRunOfCard(runRef),
+        ),
+      )
+      .orderBy(desc(tasks.createdAt))
+      .limit(1);
+    return card?.id;
+  };
   /** False: the turn has nowhere to go on (not started, nothing changed). */
   const post = (row: AcpTurnRow, adopted: boolean): Promise<boolean> =>
     inItsSignIn(row, async () => {
@@ -1784,7 +1809,8 @@ export function createAcpTurnStarter(options: {
           ),
         );
       };
-      const start = () =>
+      const card = await cardOf(row);
+      const begin = () =>
         runner.run({
           threadId: row.threadId,
           agent,
@@ -1798,6 +1824,7 @@ export function createAcpTurnStarter(options: {
             forwardedProps: {},
           },
         });
+      const start = () => (card ? turnForCard(card, begin) : begin());
       // Refused, not started over a turn that came in since the question above: it is tried again.
       onlyOnIdleThread(() =>
         runRef ? adoptRunnerCard(runRef, start) : clearPersonChat(start),

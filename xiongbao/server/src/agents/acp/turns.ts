@@ -4,6 +4,7 @@ import {
   eq,
   inArray,
   isNotNull,
+  ne,
   notExists,
   notInArray,
   or,
@@ -259,18 +260,28 @@ export type AcpTurnStore = {
 export const goneOnFromCard = (tenantId: string) =>
   sql<boolean>`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id and ${taskEvents.kind} in ('nudged', 'reassigned'))`;
 
-/** Whether a turn (the `acp_turns` of the query) is a round of a card that is followed, open and its employee's. */
-const onOpenCard = sql`exists (
+/** Whether a run is one of a card's (the `tasks` of the query): that filed it, is its round, or is in its history. */
+export const isRunOfCard = (run: string | SQL) =>
+  sql`(${tasks.runRef} = ${run} or ${tasks.activeRunRef} = ${run} or exists (select 1 from ${taskEvents}
+    where ${taskEvents.tenantId} = ${tasks.tenantId} and ${taskEvents.taskId} = ${tasks}.id
+      and ${taskEvents.detail}->>'runId' = ${run}))`;
+
+/**
+ * Whether a turn (the `acp_turns` of the query) is a round of a card that is followed, open and its employee's, but
+ * for the card `besides`. Servers before this one hung a round that had waited for its computer on the card its
+ * conversation had last: it is of the card that asked for it, which has it in its history.
+ */
+export const onOpenCard = (besides?: string) => sql`exists (
   select 1 from ${tasks}
     where ${tasks.tenantId} = ${acpTurns.tenantId} and ${tasks.tracked}
       and ${tasks.status} in ('running', 'needs_action', 'awaiting_review')
       and ${tasks.executorAgentId} = ${acpTurns.agentId}
-      and (${tasks.runRef} = ${acpTurns.prompt}->>'runRef'
-        or ${tasks.activeRunRef} = ${acpTurns.prompt}->>'runRef'
-        or starts_with(${tasks.activeRunRef}, 'acp-' || ${acpTurns.turnId} || '-')
-        or exists (select 1 from ${taskEvents}
-          where ${taskEvents.tenantId} = ${tasks.tenantId} and ${taskEvents.taskId} = ${tasks}.id
-            and ${taskEvents.detail}->>'runId' = ${acpTurns.prompt}->>'runRef')))`;
+      and ${besides === undefined ? sql`true` : ne(tasks.id, besides)}
+      and (${isRunOfCard(sql`${acpTurns.prompt}->>'runRef'`)}
+        or case when starts_with(${tasks.activeRunRef}, 'acp-' || ${acpTurns.turnId} || '-')
+          then not exists (select 1 from ${taskEvents}
+            where ${taskEvents.tenantId} = ${tasks.tenantId} and ${taskEvents.taskId} <> ${tasks}.id
+              and ${taskEvents.detail}->>'runId' = ${acpTurns.prompt}->>'runRef') end))`;
 
 export function createAcpTurnStore(
   database: Database,
@@ -603,7 +614,7 @@ export function createAcpTurnStore(
               eq(acpTurns.tenantId, tenantId),
               eq(acpTurns.threadId, threadId),
               ...(agentId ? [eq(acpTurns.agentId, agentId)] : []),
-              ...(ofNoOpenCard ? [sql`not ${onOpenCard}`] : []),
+              ...(ofNoOpenCard ? [sql`not ${onOpenCard()}`] : []),
               notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES]),
             ),
           )
