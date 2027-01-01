@@ -48,7 +48,7 @@ import {
   externalHirerOf,
   isExternalEmployee,
 } from "./agents/acp/external";
-import { createLeftWork } from "./agents/acp/left-work";
+import { createLeftWork, endOnCard } from "./agents/acp/left-work";
 import {
   type AcpPermissionBridge,
   type AcpPermissionBridgeDeps,
@@ -74,7 +74,12 @@ import { createAgentFetch } from "./agents/endpoint";
 import { createHandoffDesk } from "./agents/handoff";
 import { createHandoffRunner } from "./agents/handoff-runner";
 import {
+  endedUnfollowed,
+  endHandedWork,
   handedWorkComesBack,
+  NEVER_BEGUN,
+  rosterLineFrom,
+  sayWhereHopWasAsked,
   sayWhereTurnWasAsked,
   startHandoffDelivery,
 } from "./agents/handoff-wiring";
@@ -4123,12 +4128,21 @@ await startupLifecycle.run(async (startup) => {
         failed: true,
         onlyUnsettled: true,
       }),
+    endOnCard: (turn, error) =>
+      endOnCard({ database, delivery: deliveryLoop }, turn, error, {
+        begun: false,
+      }),
     tell: sayWhereTurnWasAsked(database, sayWhereAsked),
   });
+  const bringHandedWorkBack = handedWorkComesBack(database);
+  /** Of an external employee's work, in the conversation it was given in with @ too, which is another's. */
+  const sayInWhosever = sayWhereHopWasAsked(database, sayWhereAsked);
   closeLeftWork = createLeftWork({
     database,
     delivery: deliveryLoop,
-    say: sayWhereAsked,
+    bringBack: (turn) =>
+      bringHandedWorkBack({ ...turn, text: endedUnfollowed(turn) }),
+    say: (line) => sayInWhosever({ ...line, handedTo: line.agentId }),
   });
 
   /*
@@ -4136,21 +4150,30 @@ await startupLifecycle.run(async (startup) => {
    * same runner. Its answer then reaches the conversation as a relayed answer does: into a group's
    * shared transcript for a group thread, else the roster is bumped like a queued action's outcome.
    */
-  const bringHandedWorkBack = handedWorkComesBack(database);
   startAcpTurn = createAcpTurnStarter({
     database,
     turns: acpTurnStore,
     runner: localThreadRunner,
     employeeFor: (row) => loadDeviceAcpEmployee(database, row.agentId),
     // A card the queueing run left open, for a turn that will now never run, is closed failed.
-    abandoned: async (row, runRef) => {
-      if (runRef)
-        await taskProjector.finished({
-          tenantId: row.tenantId,
-          runRef,
-          failed: true,
-          onlyUnsettled: true,
-        });
+    abandoned: async ({ tenantId, agentId, threadId, turnId }, runRef) => {
+      if (!runRef) return;
+      await taskProjector.finished({
+        tenantId,
+        runRef,
+        failed: true,
+        onlyUnsettled: true,
+      });
+      const text = NEVER_BEGUN;
+      if (await bringHandedWorkBack({ tenantId, runRef, text })) return;
+      await sayInWhosever({
+        tenantId,
+        agentId,
+        threadId,
+        id: `acp-dropped-${turnId}`,
+        text,
+        handedTo: agentId,
+      });
     },
     announce: async ({
       tenantId,
@@ -4159,25 +4182,22 @@ await startupLifecycle.run(async (startup) => {
       ownerUserId,
       runRef,
       text,
+      goesOn,
     }) => {
       // Work another employee handed to it is waited for in that one's conversation, not in this thread.
-      if (await bringHandedWorkBack({ tenantId, runRef, text })) return;
+      if (await bringHandedWorkBack({ tenantId, runRef, text, goesOn })) return;
       if (!text) return;
       if (
         await groupConversations.announceExternal({ threadId, agentId, text })
       )
         return;
-      const [mapped] = await database
-        .select({ channelId: intelligenceChannelMappings.channelId })
-        .from(intelligenceChannelMappings)
-        .where(eq(intelligenceChannelMappings.threadId, threadId))
-        .limit(1);
-      if (!mapped) return;
+      const line = await rosterLineFrom(database)({ threadId, agentId, text });
+      if (!line) return;
       const actor = await actorFor(ownerUserId).catch(() => null);
       if (!actor) return;
-      await channelStore.recordActivity(actor, mapped.channelId, {
-        text,
-        agentId,
+      await channelStore.recordActivity(actor, line.channelId, {
+        text: line.text,
+        agentId: line.agentId,
         at: new Date(),
       });
     },
@@ -4667,8 +4687,14 @@ await startupLifecycle.run(async (startup) => {
     try {
       const closed = await interruptStaleRuns({
         database,
+        // Not one the work has settled since: an external employee's goes on without the server.
         closeCard: ({ tenantId, runId }) =>
-          taskProjector.finished({ tenantId, runRef: runId, failed: true }),
+          taskProjector.finished({
+            tenantId,
+            runRef: runId,
+            failed: true,
+            onlyUnsettled: true,
+          }),
         closed: async (run) => {
           try {
             await localThreadRunner.adoptClosedRun(
@@ -7664,13 +7690,19 @@ await startupLifecycle.run(async (startup) => {
       // AUT3: the WakerFlow target is registered above, so the form may offer it.
       wakerflowAutomations: true,
       lifecycle: {
-        lifecycle: createBotLifecycleStore(database, tellGivenUp),
+        lifecycle: createBotLifecycleStore(
+          database,
+          tellGivenUp,
+          endHandedWork(database, acpRelay),
+        ),
         reset: createBotReset({
           database,
           softDeleteChannel: (actor, channelId) =>
             channelStore.softDelete(actor, channelId),
         }),
-        activity: createActivityStore(database),
+        activity: createActivityStore(database, {
+          endTurn: (tenantId, turnId) => acpRelay.cancelTurn(tenantId, turnId),
+        }),
         wakeUps: wakeUpStore,
         profiles: agentProfileStore,
         tasks: taskRunner,

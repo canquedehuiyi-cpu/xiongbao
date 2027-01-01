@@ -66,8 +66,8 @@ function runner(options?: {
   sayStopped?: () => Promise<boolean>;
   /** Whether the computer of the one asked was removed or somebody else's since. */
   computerChanged?: () => Promise<boolean>;
-  /** The one asked is an external employee. */
-  external?: boolean;
+  /** The one asked is an external employee, and what came of its turn. */
+  external?: { waiting?: true; error?: Error };
   /** What is said where that one still has the work from an earlier try. */
   alreadyAtIt?: (work: HandoffWork, runIds: string[]) => Promise<string | null>;
   /** The lease went to another replica while this one delivered. */
@@ -81,7 +81,8 @@ function runner(options?: {
   }> = [];
   const delivered: Array<{ message: string; assertion: string }> = [];
   const offered: HandoffWork[] = [];
-  const offeredAs: string[] = [];
+  /** What an external employee's turn brought home by itself. */
+  const broughtHome: { runId: string; text: string }[] = [];
   const delays: number[] = [];
   /** The tenant each outside effect ran as: the claimed row's, or nobody's. */
   const tenants = {
@@ -139,7 +140,7 @@ function runner(options?: {
       calls.push({ verb: "release", key, owner });
       delays.push(delayMs);
       released.push({ uncounted: uncounted === true, payload });
-      return true;
+      return !options?.leaseLost;
     },
     offer: async ({
       key,
@@ -151,7 +152,6 @@ function runner(options?: {
       calls.push({ verb: "offer", key });
       tenants.offer.push(currentTenant());
       offered.push(payload as unknown as HandoffWork);
-      offeredAs.push(key);
     },
   } as unknown as WorkQueue;
 
@@ -172,7 +172,7 @@ function runner(options?: {
     written,
     delivered,
     offered,
-    offeredAs,
+    broughtHome,
     delays,
     tenants,
     released,
@@ -198,6 +198,8 @@ function runner(options?: {
       },
       computerChanged: options?.computerChanged,
       alreadyAtIt: options?.alreadyAtIt,
+      comesBack: async ({ runId, text }) =>
+        void broughtHome.push({ runId, text }),
       delivery: {
         deliver: async ({ work, message, shown, assertion }) => {
           delivered.push({ message, assertion });
@@ -205,7 +207,9 @@ function runner(options?: {
           await options?.deliver?.({ work, message, shown });
           return {
             answer: options?.answer ?? null,
-            ...(options?.external ? { external: true } : {}),
+            ...(options?.external
+              ? { external: true, ...options.external }
+              : {}),
           };
         },
       },
@@ -250,21 +254,27 @@ describe("work for an external employee, which is given out once", () => {
     }
   });
 
-  test.each([
-    [true, [`relay:${handoffRunId("run-1:abc", 1)}`]],
-    [false, []],
-  ])(
-    "the lease went elsewhere while it answered (external: %p): its answer goes home as %p",
-    async (external, keys) => {
-      const { runner: sweeper, offeredAs } = runner({
+  const home = [{ runId: handoffRunId("run-1:abc", 1), text: "做好了" }];
+  for (const [what, external, comes] of [
+    ["an external employee's answer", {}, home],
+    ["that it went wrong", { error: new Error("no") }, home],
+    ["not that it is still at it", { waiting: true }, []],
+    ["not anybody else's answer", undefined, []],
+  ] as const)
+    test(`the lease went elsewhere while it was asked, and it brings home by itself: ${what}`, async () => {
+      const {
+        runner: sweeper,
+        broughtHome,
+        offered,
+      } = runner({
         external,
         answer: "做好了",
         leaseLost: true,
       });
       await sweeper.sweep();
-      expect(offeredAs).toEqual(keys);
-    },
-  );
+      expect(broughtHome).toEqual([...comes]);
+      expect(offered).toEqual([]);
+    });
 });
 
 describe("delivering a hop", () => {

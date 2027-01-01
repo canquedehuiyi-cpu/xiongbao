@@ -22,6 +22,7 @@ import type {
 import { TURN_LIMIT_EVENT } from "../../shared/turn-notices";
 import {
   createDroppedTurnNotices,
+  TURN_OF_REMOVED_COMPUTER,
   takeBackAcpTurns,
 } from "../src/agents/acp/account-cut";
 import {
@@ -36,7 +37,11 @@ import {
 } from "../src/agents/acp/agent";
 import { createAcpContextLoader } from "../src/agents/acp/context";
 import { createAcpDelivery } from "../src/agents/acp/delivery";
-import { createLeftWork, LEFT_WORK } from "../src/agents/acp/left-work";
+import {
+  createLeftWork,
+  endOnCard,
+  LEFT_WORK,
+} from "../src/agents/acp/left-work";
 import {
   type AcpPermissionBridge,
   createAcpApprovalHirer,
@@ -50,6 +55,10 @@ import {
   acpPromptOf,
   createAcpTurnStore,
 } from "../src/agents/acp/turns";
+import {
+  sayWhereHopWasAsked,
+  sayWhereTurnWasAsked,
+} from "../src/agents/handoff-wiring";
 import {
   configureBotLifecycle,
   createBotLifecycleStore,
@@ -448,16 +457,32 @@ async function deployment(
   let startAcpTurn: AcpTurnStarter | undefined;
   let bridgeLate: AcpPermissionBridge | undefined;
   const post = createThreadResultPoster({ database, runner });
+  /** In whosever conversation it was asked: with `@` that is another employee's. */
+  const sayWhereAsked = async (line: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    id: string;
+    text: string;
+  }) =>
+    (await post({
+      tenantId: line.tenantId,
+      origin: {
+        botId: line.agentId,
+        actorId: line.tenantId,
+        threadId: line.threadId,
+      },
+      runId: line.id,
+      text: line.text,
+    })) !== "busy";
   const leftWork = createLeftWork({
     database,
     delivery: createDelivery(database),
-    say: async ({ tenantId, agentId, threadId, id, text }) =>
-      (await post({
-        tenantId,
-        origin: { botId: agentId, actorId: tenantId, threadId },
-        runId: id,
-        text,
-      })) !== "busy",
+    say: (line) =>
+      sayWhereHopWasAsked(
+        database,
+        sayWhereAsked,
+      )({ ...line, handedTo: line.agentId }),
     sayAgainMs: 50,
   });
   // As index.ts wires it.
@@ -864,7 +889,23 @@ async function deployment(
   /** The person takes the computer away on the settings page (index.ts `deviceStore`). */
   const remove = () =>
     createDeviceStore(database, {
-      onRemoved: (where) => channel.letGo(where),
+      onRemoved: async (where) => {
+        const gone = channel.letGo(where);
+        await createDroppedTurnNotices({
+          database,
+          closeCard,
+          endOnCard: (turn, error) =>
+            endOnCard(
+              { database, delivery: createDelivery(database) },
+              turn,
+              error,
+              { begun: false },
+            ),
+          tell: sayWhereTurnWasAsked(database, sayWhereAsked),
+          tellAgainMs: 50,
+        })(where.tenantId);
+        await gone;
+      },
     }).remove(hirer.id, device.id);
 
   const closeCard = (tenantId: string, runRef: string) =>
@@ -2302,7 +2343,11 @@ describe("an external employee, end to end", () => {
       "the agent to be told",
       5_000,
     );
-    expect((await d.card(run.runId))[0]?.status).toBe("failed");
+    // Written after the run has ended for whoever follows it.
+    await until(
+      async () => (await d.card(run.runId))[0]?.status === "failed",
+      "its card to say so",
+    );
   }, 60_000);
 
   test("its person takes the computer away while it is offline, and pairs it again: what it was at is not gone on with", async () => {
@@ -2563,6 +2608,15 @@ describe("an external employee, end to end", () => {
       return card;
     });
 
+  /** A conversation the person has with another employee: that is where work is handed over with `@`. */
+  const anothers = async (hirer: AgentActor) => {
+    const id = `${prefix}-thread-${randomUUID().slice(0, 8)}`;
+    await runAsTenant(hirer.id, () =>
+      database.insert(threads).values({ id, agentId: `${prefix}-another` }),
+    );
+    return id;
+  };
+
   /** The first of its messages, handed over with `@` in another conversation, at work on the computer. */
   const handedOver = async (
     steps: FakeStep[],
@@ -2581,7 +2635,7 @@ describe("an external employee, end to end", () => {
     const agentId = await hire(d, device);
     await d.connect();
     await d.beat();
-    const threadId = `${prefix}-thread-${randomUUID().slice(0, 8)}`;
+    const threadId = await anothers(hirer);
     const job = await d.dispatch(agentId, threadId, "修一下登录页");
     const said = (words: string) => stored({ d, threadId }, words);
     await until(
@@ -2683,15 +2737,15 @@ describe("an external employee, end to end", () => {
     const d = await deployment(hirer, device, { dispatched: true });
     const agentId = await hire(d, device);
     await lastSeenLongAgo(hirer);
-    const threadId = `${prefix}-thread-${randomUUID().slice(0, 8)}`;
+    const threadId = await anothers(hirer);
     const job = await d.dispatch(agentId, threadId, "修一下登录页");
     await job.ran;
     await d.remove();
-    await stored({ d, threadId }, LEFT_WORK.unstarted);
+    await stored({ d, threadId }, NOT_BEGUN);
     expect((await d.turnRows(agentId))[0]?.status).toBe("cancelled");
     expect(await cardOf(hirer, job.runId)).toMatchObject({
       tracked: true,
-      lastError: LEFT_WORK.unstarted,
+      lastError: TURN_OF_REMOVED_COMPUTER,
     });
   }, 60_000);
 
@@ -2815,7 +2869,7 @@ describe("an external employee, end to end", () => {
     });
     await until(() => more.state.done, "it to wait");
     await d.remove();
-    await job.said(LEFT_WORK.unstarted);
+    await job.said(NOT_BEGUN);
     await Bun.sleep(200);
     expect(await cardOf(hirer, runId)).toMatchObject({
       status: "awaiting_review",
@@ -2920,7 +2974,7 @@ describe("an external employee, end to end", () => {
     const d = await deployment(hirer, device, { dispatched: true });
     const agentId = await hire(d, device);
     await lastSeenLongAgo(hirer);
-    const threadId = `${prefix}-thread-${randomUUID().slice(0, 8)}`;
+    const threadId = await anothers(hirer);
     const job = await d.dispatch(agentId, threadId, "修一下登录页");
     await job.ran;
     for (const text of ["顺便把按钮改成蓝色", "再把标题加粗"]) {

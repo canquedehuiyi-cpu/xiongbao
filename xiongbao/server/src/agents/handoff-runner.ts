@@ -107,10 +107,18 @@ export type HandoffDelivery = {
     assertion: string;
     /** The run id to ask for. The same for each try that found the conversation busy. */
     runId?: string;
+    /** Whether the hop is still this runner's, asked again once it has waited for the conversation. */
+    stillDue?: () => Promise<boolean>;
   }) => Promise<{
     answer: string | null;
     /** An external employee's: nobody else's try does this work again while its turn is open. */
     external?: boolean;
+    /** It is still at it: `answer` says so, and is not what came of the work. */
+    waiting?: boolean;
+    /** It ended before it was done. */
+    cutShort?: boolean;
+    /** What went wrong, where `answer` says so: an external employee's. Anybody else's is thrown. */
+    error?: unknown;
   }>;
 };
 
@@ -179,11 +187,25 @@ export function createHandoffRunner(options: {
    */
   computerChanged?: (work: HandoffWork, key: string) => Promise<boolean>;
   /**
-   * What to say where a hop is tried again though the external employee it is for still has the work of an
+   * What to say where a hop (`key`) is tried again though the external employee it is for had the work from an
    * earlier try (one of the runs `runIds`), its server having gone in between: the same work is not given
-   * out twice, and its answer comes home from the turn that has it. Null: nobody has it.
+   * out twice, and its answer comes home from the turn that has it. Empty: it is home already. Null: the
+   * work is to be given out.
    */
-  alreadyAtIt?: (work: HandoffWork, runIds: string[]) => Promise<string | null>;
+  alreadyAtIt?: (
+    work: HandoffWork,
+    runIds: string[],
+    key: string,
+  ) => Promise<string | null>;
+  /**
+   * Brings home an external employee's answer (to the try `runId`) where the hop went elsewhere, or was
+   * stopped by its person, while it was given.
+   */
+  comesBack?: (input: {
+    actorId: string;
+    runId: string;
+    text: string;
+  }) => Promise<unknown>;
   /** The first wait after a busy conversation, doubled each time up to `BUSY_RETRY_MAX_MS`. */
   busyRetryFirstMs?: number;
   /**
@@ -231,6 +253,7 @@ export function createHandoffRunner(options: {
     answerGone,
     computerChanged,
     alreadyAtIt,
+    comesBack,
     onSettled,
     sayStopped,
   } = options;
@@ -641,13 +664,14 @@ export function createHandoffRunner(options: {
              * Running a hop that is no longer ours is the expensive half of a duplicate: a whole agent
              * turn, billed, ending in a second answer in somebody's conversation.
              */
-            const stillOurs = await queue.renew({
-              kind: HANDOFF_KIND,
-              key: item.key,
-              owner,
-              leaseMs,
-            });
-            if (!stillOurs) {
+            const stillDue = () =>
+              queue.renew({
+                kind: HANDOFF_KIND,
+                key: item.key,
+                owner,
+                leaseMs,
+              });
+            if (!(await stillDue())) {
               ours.delete(item.key);
               report.skipped.push({
                 key: item.key,
@@ -656,6 +680,8 @@ export function createHandoffRunner(options: {
               return;
             }
 
+            /** What an external employee's failed try came to, for whoever still waits for it. */
+            let failedWith: string | null = null;
             try {
               const shown = summarise(work);
               const runId = handoffRunId(item.key, item.attempts);
@@ -666,17 +692,32 @@ export function createHandoffRunner(options: {
                       Array.from({ length: item.attempts - 1 }, (_, before) =>
                         handoffRunId(item.key, before + 1),
                       ),
+                      item.key,
                     )
                   : null;
-              const { answer, external } = hasIt
-                ? { answer: hasIt }
-                : await delivery.deliver({
-                    work,
-                    message: attribute(work),
-                    ...(shown ? { shown } : {}),
-                    assertion: sign(work, { key: item.key, owner }),
-                    runId,
-                  });
+              const { answer, external, waiting, cutShort, ...ended } =
+                typeof hasIt === "string"
+                  ? { answer: hasIt || null }
+                  : await delivery.deliver({
+                      work,
+                      message: attribute(work),
+                      ...(shown ? { shown } : {}),
+                      assertion: sign(work, { key: item.key, owner }),
+                      runId,
+                      stillDue,
+                    });
+              if ("error" in ended) {
+                failedWith = answer;
+                throw ended.error;
+              }
+              // Its computer was removed while it was at work there: that is what is said, not half an answer.
+              if (
+                cutShort &&
+                (await givenUpAtCut(report, work, item, tenant, { startedAt }))
+              ) {
+                ours.delete(item.key);
+                return;
+              }
               const kept = await queue.finish({
                 kind: HANDOFF_KIND,
                 key: item.key,
@@ -696,13 +737,17 @@ export function createHandoffRunner(options: {
                   reason: "delivered, but the lease had gone elsewhere",
                 });
                 // Whoever has the hop now found the work still being done (`alreadyAtIt`) and left it to this.
-                if (external && answer)
-                  await offerAnswerHome(queue, work, runId, answer).catch(
-                    (failure) =>
-                      console.warn(
-                        "Could not queue the relay for a delivered hop.",
-                        failure,
-                      ),
+                // Not that it still is: what comes of it has the same one chance to be said.
+                if (external && answer && !waiting)
+                  await comesBack?.({
+                    actorId: work.actorId,
+                    runId,
+                    text: answer,
+                  }).catch((failure) =>
+                    console.warn(
+                      "Could not queue the relay for a delivered hop.",
+                      failure,
+                    ),
                   );
                 await recordAuditEvent(auditStore, {
                   eventType: "agent.handoff_retried",
@@ -845,20 +890,28 @@ export function createHandoffRunner(options: {
                * refused it once will probably refuse it again in the next second. A refusal by the
                * controls is the exception: it is final, so the work ends here.
                */
-              if (refused)
-                await queue.finish({
-                  kind: HANDOFF_KIND,
-                  key: item.key,
-                  owner,
-                });
-              else
-                await queue.release({
-                  kind: HANDOFF_KIND,
-                  key: item.key,
-                  owner,
-                  delayMs: 60_000,
-                  reason,
-                });
+              const kept = refused
+                ? await queue.finish({
+                    kind: HANDOFF_KIND,
+                    key: item.key,
+                    owner,
+                  })
+                : await queue.release({
+                    kind: HANDOFF_KIND,
+                    key: item.key,
+                    owner,
+                    delayMs: 60_000,
+                    reason,
+                  });
+              // Whoever has the hop now said that it was still being done, and leaves the end to this.
+              if (!kept && failedWith)
+                await comesBack?.({
+                  actorId: work.actorId,
+                  runId: handoffRunId(item.key, item.attempts),
+                  text: failedWith,
+                }).catch((failure) =>
+                  console.warn("Could not say that a hop failed.", failure),
+                );
               ours.delete(item.key);
               report.skipped.push({ key: item.key, reason });
               await settled(work);

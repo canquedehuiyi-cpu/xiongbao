@@ -18,6 +18,7 @@ import {
 } from "../src/agents/acp/permissions";
 import { createAcpRelay } from "../src/agents/acp/relay";
 import type { AcpTurnRow } from "../src/agents/acp/turns";
+import { handedWorkComesBack } from "../src/agents/handoff-wiring";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import { createApprovalService } from "../src/approvals/service";
@@ -174,6 +175,7 @@ async function harness(
   options: {
     privateShare?: CheckPrivateShare;
     announce?: (event: ChannelActivityEvent) => Promise<void>;
+    writerSays?: string;
   } = {},
 ) {
   const external = await bot(owner, "小码");
@@ -231,7 +233,10 @@ async function harness(
   const normal: TurnRunner = async (input) => {
     builtIn.push(input.agentId);
     return {
-      replyText: `${input.agentId === writer ? "Writer" : "Reviewer"} 看过了。`,
+      replyText:
+        input.agentId === writer
+          ? (options.writerSays ?? "Writer 看过了。")
+          : "Reviewer 看过了。",
     };
   };
   const groupStore = createGroupStore(database, () => threadIdentity.mint());
@@ -299,11 +304,12 @@ async function harness(
         onPermission: (request) => permissions.push(request),
         log: () => undefined,
       }),
-    // As index.ts announces it: into the group thread's owner's frame, whoever that is.
-    announce: ({ threadId, agentId, text }) =>
-      conversations
-        .announceExternal({ threadId, agentId, text })
-        .then(() => undefined),
+    // As index.ts announces it: work handed to it outside a group goes back there, and the rest into the
+    // group thread's owner's frame, whoever that is.
+    announce: async ({ threadId, agentId, text, ...turn }) => {
+      if (!(await handedWorkComesBack(database)({ ...turn, text })))
+        await conversations.announceExternal({ threadId, agentId, text });
+    },
     log: () => undefined,
   });
   const from = { ...target, connectionId: "conn-1" };
@@ -634,6 +640,70 @@ describe("an external employee in a group", () => {
     ]);
     expect(await tasksUsed(owner.id)).toBe(hirerBefore + 1);
     expect(await tasksUsed(teammate.id)).toBe(teammateBefore);
+  });
+  test("handed work by another employee's @ in the group, it answers into the group", async () => {
+    const owner = await person();
+    const {
+      external,
+      writer,
+      turns,
+      down,
+      conversations,
+      device,
+      sweepAll,
+      list,
+    } = await harness(owner, { writerSays: "@小码 修一下登录页" });
+    const channel = await runAsTenant(owner.id, () =>
+      conversations.create(owner.id, { agentIds: [external, writer] }),
+    );
+    createdChannels.push(channel.id);
+    await runAsTenant(owner.id, () =>
+      conversations.send(owner.id, channel.id, {
+        id: `${prefix}-p1`,
+        text: "@Writer 登录页坏了",
+      }),
+    );
+    await sweepAll();
+    expect(turns.rows).toHaveLength(1);
+    const { threadId, turnId } = turns.rows[0] as AcpTurnRow;
+    await until(
+      () => down.some((frame) => frame.type === "acp.open"),
+      "acp.open",
+    );
+    await device({
+      type: "acp.session",
+      threadId,
+      sessionId: "s",
+      loaded: true,
+    });
+    await until(
+      () => down.some((frame) => frame.type === "acp.prompt"),
+      "acp.prompt",
+    );
+    await device({
+      type: "acp.update",
+      threadId,
+      turnId,
+      seq: 1,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "登录页修好了。" },
+      },
+    });
+    await device({
+      type: "acp.turn.end",
+      threadId,
+      turnId,
+      stopReason: "end_turn",
+    });
+    await until(
+      async () =>
+        (await list(channel.id)).messages.some(
+          ({ agentId, text }) =>
+            agentId === external && text === "登录页修好了。",
+        ),
+      "the answer in the group",
+    );
   });
   test("while its hirer has yet to agree to the terms in force, whoever asks is told so and nothing is queued", async () => {
     const owner = await person();

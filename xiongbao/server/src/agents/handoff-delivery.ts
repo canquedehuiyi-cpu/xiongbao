@@ -27,6 +27,7 @@ import { modelNamedIn, recordHeadlessModelUsage } from "../admin/controls";
 import type { AuditInitiator } from "../audit";
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
+import { workGoesOn } from "../threads/making-way";
 import { markModelFree } from "../threads/model-free";
 import { onlyStopped, saidAll } from "../threads/stopped-runs";
 import { suppressRunnerCard } from "../threads/unattended-card";
@@ -188,11 +189,15 @@ export function createHandoffDelivery(options: {
    * the work is brought home later (`comesBack`).
    */
   externalEmployee?: (botId: string) => Promise<string | null>;
-  /** Brings home what became of work that went on after its hop (`runId`) was over. */
+  /**
+   * Brings home what became of work that went on after its hop (`runId`) was over. `goesOn`: the run is over,
+   * the work is not, and another run brings home what comes of it.
+   */
   comesBack?: (input: {
     actorId: string;
     runId: string;
     text: string;
+    goesOn: boolean;
   }) => Promise<unknown>;
   /**
    * How long a hop waits for the conversation it speaks in to be free before handing the hop back to
@@ -249,6 +254,7 @@ export function createHandoffDelivery(options: {
         shown,
         assertion,
         runId: asRun,
+        stillDue,
       }: Parameters<HandoffDelivery["deliver"]>[0],
       hop: HopTurn,
     ) {
@@ -462,6 +468,7 @@ export function createHandoffDelivery(options: {
             }),
           busyWaitMs,
           paused,
+          stillDue,
         );
         if (!held) {
           /*
@@ -656,6 +663,7 @@ export function createHandoffDelivery(options: {
             }));
           // What it had said is carried back, marked as half of an answer.
           if (stopped && said.length > 0) said.unshift(RUN_ENDED_EARLY);
+          hop.cutShort = stopped;
           answered = true;
           /*
            * The model the hop ran on, on the row its card reads (story H4) — the gate never saw it.
@@ -699,10 +707,11 @@ export function createHandoffDelivery(options: {
            * finish. The write never replaces the hop's own outcome -- the throw still goes up to the
            * runner, which is what puts the hop back on the queue or relays the failure.
            *
-           * Not where the turn only went into an external employee's queue (`acp.queued`): nothing was done
-           * yet, and the run that does the work finishes this card (`adoptRunnerCard`).
+           * Not where the turn only went into an external employee's queue (`acp.queued`), nor where its
+           * computer went away and the work goes on over there: the run that follows the work from then on
+           * finishes this card (`adoptRunnerCard`).
            */
-          if (board && card && !hop.queued) {
+          if (board && card && !hop.queued && !workGoesOn(runId)) {
             await board
               .finished({
                 tenantId: work.actorId,
@@ -753,34 +762,43 @@ export function createHandoffDelivery(options: {
       const hop: HopTurn = { deadlineMs: name ? null : deadlineMs };
       const ended = inFull.deliver(input, hop);
       if (!name) return ended;
+      /** What to say of work that went wrong: as far as it got, and why. */
+      const wentWrong = (error: unknown) =>
+        [
+          ...(hop.said ?? []),
+          hop.error ??
+            (error instanceof BotPausedError
+              ? pausedHalfway(name)
+              : `${name}没能完成这件活。`),
+        ].join("\n\n");
       let waited: ReturnType<typeof setTimeout> | undefined;
       const inTime = await Promise.race([
-        ended,
+        ended.catch((error: unknown) => ({ answer: wentWrong(error), error })),
         new Promise<null>((resolve) => {
           waited = setTimeout(() => resolve(null), deadlineMs);
         }),
       ]).finally(() => clearTimeout(waited));
-      if (inTime) return { ...inTime, external: true };
+      if (inTime) {
+        if ("error" in inTime) return { ...inTime, external: true };
+        if (hop.queued) return { ...inTime, external: true, waiting: true };
+        if (workGoesOn(hop.runId ?? "")) return atIt(name);
+        return {
+          ...inTime,
+          external: true,
+          ...(hop.cutShort ? { cutShort: true } : {}),
+        };
+      }
 
       hop.letGo = true;
       await setBusy?.({ threadId: work.threadId, busy: false }).catch(() => {});
       void ended
-        .then(
-          ({ answer }) => answer ?? doneWithoutAWord(name),
-          (error: unknown) =>
-            [
-              ...(hop.said ?? []),
-              hop.error ??
-                (error instanceof BotPausedError
-                  ? `${name}已经暂停，这件活没有做完。`
-                  : `${name}没能完成这件活。`),
-            ].join("\n\n"),
-        )
+        .then(({ answer }) => answer ?? doneWithoutAWord(name), wentWrong)
         .then((text) =>
           comesBack?.({
             actorId: work.actorId,
             runId: hop.runId ?? "",
             text,
+            goesOn: workGoesOn(hop.runId ?? ""),
           }),
         )
         .catch((error: unknown) =>
@@ -789,10 +807,16 @@ export function createHandoffDelivery(options: {
             error,
           ),
         );
-      return { answer: stillAtIt(name), external: true };
+      return atIt(name);
     },
   };
 }
+
+const atIt = (name: string) => ({
+  answer: stillAtIt(name),
+  external: true,
+  waiting: true,
+});
 
 /** One hop's turn, as the wait for it and the turn itself both see it. */
 type HopTurn = {
@@ -804,6 +828,8 @@ type HopTurn = {
   queued?: boolean;
   /** The hop is over and the work goes on. */
   letGo?: boolean;
+  /** It ended before it was done. */
+  cutShort?: boolean;
   /** What was said, and what the run said went wrong. */
   said?: string[];
   error?: string;
@@ -815,6 +841,10 @@ export const stillAtIt = (name: string) =>
 
 /** It did the work and left no words to bring home. */
 export const doneWithoutAWord = (name: string) => `${name}做完了这件活。`;
+
+/** It was paused while it was at work on what was handed to it. */
+export const pausedHalfway = (name: string) =>
+  `${name}已经暂停，这件活没有做完。`;
 
 /**
  * The conversation, as a person would read it, with the asking Bot's tool traffic left out.
@@ -988,7 +1018,8 @@ const BUSY_RETRY_FIRST_MS = 250;
 const BUSY_RETRY_MAX_MS = 2_000;
 
 /**
- * The lock, taken as soon as the conversation is free, or null if it is still busy after `waitMs`.
+ * The lock, taken as soon as the conversation is free, or null if it is still busy after `waitMs`, or
+ * the hop is no longer due (`stillDue`).
  *
  * Gives up at once, with the pause's own reason, when the person pauses the Bot while it waits: the
  * same way a paused run ends.
@@ -997,13 +1028,18 @@ async function acquireWhenFree(
   acquire: () => Promise<{ runId: string } | null>,
   waitMs: number,
   paused: AbortSignal,
+  stillDue?: () => Promise<boolean>,
 ): Promise<{ runId: string } | null> {
   const giveUpAt = Date.now() + waitMs;
   let delayMs = BUSY_RETRY_FIRST_MS;
+  let waited = false;
   for (;;) {
     paused.throwIfAborted();
+    // What a hop had to say may have been overtaken while it waited (`interimOver` in handoff-wiring.ts).
+    if (waited && (await stillDue?.()) === false) return null;
     const held = await acquire();
     if (held) return held;
+    waited = true;
     const left = giveUpAt - Date.now();
     if (left <= 0) return null;
     await new Promise<void>((resolve) => {

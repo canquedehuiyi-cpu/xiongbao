@@ -31,6 +31,7 @@ import {
   leaveGoingOn,
   leaveSoFar,
   soFarOf,
+  workGoesOn,
 } from "../../threads/making-way";
 import { markModelFree } from "../../threads/model-free";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
@@ -1637,6 +1638,8 @@ export function createAcpTurnStarter(options: {
     /** Empty where it did the work and said nothing. */
     text: string;
     failed: boolean;
+    /** The run had its time while the computer was away: another run tells what comes of the work. */
+    goesOn: boolean;
   }) => Promise<void>;
   abandoned?: (row: AcpTurnRow, runRef: string | undefined) => Promise<void>;
   log?: (message: string) => void;
@@ -1670,16 +1673,16 @@ export function createAcpTurnStarter(options: {
       if (adopted && accountCut) return false;
       const employee = await options.employeeFor(row);
       const [thread] = await database
-        .select({ agentId: threads.agentId, tenantId: threads.tenantId })
+        .select({ tenantId: threads.tenantId })
         .from(threads)
         .where(eq(threads.id, row.threadId))
         .limit(1);
-      // A thread not stored yet (an employee's first turn in a group) is made by the run itself.
+      // A thread not stored yet (an employee's first turn in a group) is made by the run itself. One that is
+      // another employee's is where its person gave it this work with @ (`channels/dispatch.ts`).
       if (
         !employee ||
         employee.deviceId !== row.deviceId ||
-        (thread &&
-          (thread.tenantId !== row.tenantId || thread.agentId !== row.agentId))
+        (thread && thread.tenantId !== row.tenantId)
       ) {
         if (adopted) return false;
         log(
@@ -1733,6 +1736,7 @@ export function createAcpTurnStarter(options: {
             ...(runRef ? { runRef } : {}),
             text,
             failed: failedRun,
+            goesOn: workGoesOn(runId),
           }),
         ).catch((reason: unknown) =>
           log(
@@ -1764,6 +1768,12 @@ export function createAcpTurnStarter(options: {
             message?: unknown;
             name?: unknown;
           };
+          // Each message on its own, as where it was waited for (`handoff-delivery.ts`).
+          if (
+            event.type === EventType.TEXT_MESSAGE_START &&
+            said.at(-1)?.trim()
+          )
+            said.push("\n\n");
           if (
             event.type === EventType.TEXT_MESSAGE_CONTENT &&
             typeof delta === "string"

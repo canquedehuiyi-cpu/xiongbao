@@ -100,6 +100,11 @@ const endingOf = (turnId: string) => `acp-ended-${turnId}`;
 export function createLeftWork(deps: {
   database: Pick<Database, "select">;
   delivery: Pick<Delivery, "runEnded">;
+  /**
+   * 别的员工转交给它的活，由它带回原来的对话（`handoff-wiring.ts`），那里等着结果；这段对话没有人看。答 `false`：不是转交的，
+   * 照下面说。怎么结束的都问它，做完了、本人自己取消的也算。
+   */
+  bringBack?: (turn: AcpClosedTurn) => Promise<boolean>;
   /** 答说没说成：对话正忙时说不成。 */
   say: (line: {
     tenantId: string;
@@ -129,6 +134,7 @@ export function createLeftWork(deps: {
   };
 
   return async (turn) => {
+    if (await deps.bringBack?.(turn)) return;
     if (!turn.why) return;
     if (turn.why === "cancelled") return endOnCard(deps, turn);
     const id = endingOf(turn.turnId);

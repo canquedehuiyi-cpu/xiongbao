@@ -110,6 +110,7 @@ type HandoffPayload = {
   toBotId?: unknown;
   toName?: unknown;
   fromBotId?: unknown;
+  fromName?: unknown;
   answerIn?: unknown;
 };
 
@@ -238,7 +239,10 @@ export async function workIn(
       kind: "handoff",
       key,
       botId,
-      botName: text(isRelay ? original?.toName : payload.toName),
+      // The answer of work that outlasted its hop is not filed under that hop, and names its sender.
+      botName: isRelay
+        ? (text(original?.toName) ?? text(payload.fromName))
+        : text(payload.toName),
       since: (isRelay ? hop.askedAt : null) ?? hop.createdAt,
     });
   }
