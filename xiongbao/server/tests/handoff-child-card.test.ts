@@ -4,12 +4,14 @@ import type { AbstractAgent, BaseEvent } from "@ag-ui/client";
 import { asc, eq } from "drizzle-orm";
 import { Observable } from "rxjs";
 import { createHandoffDelivery } from "../src/agents/handoff-delivery";
-import { serverTurnAdmission } from "../src/agents/turn-admission";
 import type { HandoffWork } from "../src/agents/handoff-runner";
+import { serverTurnAdmission } from "../src/agents/turn-admission";
+import { carriedOnBy, PERSON_INITIATOR } from "../src/audit";
 import { createDatabase } from "../src/db/client";
-import { tasks } from "../src/db/schema";
+import { tasks, workItems } from "../src/db/schema";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
+import { askedAt } from "../src/threads/called-off";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -101,6 +103,7 @@ const FINISHED = [
 afterAll(async () => {
   await runAsTenant(person, async () => {
     await database.delete(tasks);
+    await database.delete(workItems);
   });
   await database.$client.close();
 });
@@ -135,6 +138,29 @@ test("a hop that answered is one card, under the turn that asked", async () => {
   expect(card?.parentTaskId).toBe(parentId);
   // An hop that came back is work waiting to be reviewed, never work still going.
   expect(card?.status).toBe("awaiting_review");
+});
+
+/*
+ * It waits in the queue until the coworker is free, and its person may take back what they asked for
+ * meanwhile. So it is as old as the turn that asked, or as their last word on that one.
+ */
+test("a hop is from when the turn that asked was told to go on, however late it begins", async () => {
+  const at = "2026-12-01T08:00:00.000Z";
+  const runId = `${hopRunId}-late`;
+  await runAsTenant(person, () =>
+    harness(FINISHED, true, runId).deliver({
+      work: {
+        ...WORK,
+        runId: `${WORK.runId}-late`,
+        initiator: carriedOnBy(PERSON_INITIATOR, { at }),
+      },
+      message: "worker was asked to find the outage window",
+      shown: "Ask worker: find the outage window",
+      assertion: "signed",
+    }),
+  );
+  const asked = await runAsTenant(person, () => askedAt(database, { runId }));
+  expect(new Date(asked).toISOString()).toBe(at);
 });
 
 /**

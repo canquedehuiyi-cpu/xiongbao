@@ -7,7 +7,7 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
-import type { AuditInitiator } from "@xiongbao/toolkit/initiator";
+import type { AuditInitiator, Resumed } from "@xiongbao/toolkit/initiator";
 import { eq, like, type SQL, sql } from "drizzle-orm";
 import { Observable } from "rxjs";
 import { createActivityStore } from "../src/activity/activity";
@@ -2125,6 +2125,7 @@ test("another computer picked in one conversation: what waited there for the old
 async function handedOver(
   { as, beside, tenant, threadId, turn }: World,
   to = beside.botId,
+  by?: { runId: string; resumed?: Resumed },
 ) {
   const scratch = { botId: to, threadId: randomUUID() };
   await as(() =>
@@ -2143,6 +2144,7 @@ async function handedOver(
       source: "handoff",
       channelRef: threadId,
       runRef: runId,
+      ...(by ? { handedOnBy: by } : {}),
     }),
   );
   return { ...scratch, runId };
@@ -2200,6 +2202,89 @@ test("「暂不」 where something was handed to a colleague: what they wait for
   const { runId: afterwards, ...again } = await handedOver(here);
   await here.asks("echo afterwards", { in: again, runId: afterwards });
   expect(here.ran).toEqual(["echo beside", "echo afterwards"]);
+});
+
+for (const how of ["「暂不」", "a pause, over by then,"])
+  test(`${how} after something was handed over and before the colleague begins: nothing of it is done on the computer`, async () => {
+    const why = how === "「暂不」" ? "declined" : "paused";
+    const here = await world(`before-begun-${why}`);
+    const { beside } = here;
+    const by = { runId: await here.turn() };
+    if (why === "declined") await here.back.later();
+    else {
+      const lifecycle = createBotLifecycleStore(database);
+      await here.as(() => lifecycle.pause(here.tenant, beside.botId));
+      await here.as(() => lifecycle.resume(here.tenant, beside.botId));
+    }
+    const { runId, ...colleague } = await handedOver(here, beside.botId, by);
+    const asked = { in: colleague, runId };
+    expect(await outcome(here.asks("echo away", asked))).toBe(notDone(why));
+    here.comesOnline();
+    expect(await outcome(here.asks("echo there", asked))).toBe(notDone(why));
+    // Nor by whoever that colleague asks in turn.
+    const nested = { ...here, threadId: colleague.threadId };
+    const third = await handedOver(nested, beside.botId, {
+      runId,
+    });
+    expect(
+      await outcome(here.asks("echo third", { in: third, runId: third.runId })),
+    ).toBe(notDone(why));
+    expect(here.ran).toEqual([]);
+    // They allow a step of it now: that, and what its turn goes on with, they want.
+    const at = await here.as(() => momentAgo(database, 0));
+    await here.asks("echo allowed", {
+      ...asked,
+      by: carriedOnBy({ kind: "person" }, { at }),
+    });
+    const next = await handedOver(nested, beside.botId, {
+      runId,
+      resumed: { at },
+    });
+    await here.asks("echo handed on", { in: next, runId: next.runId });
+    // And so they do what they ask for from now on.
+    const again = await handedOver(here, beside.botId, {
+      runId: await here.turn(),
+    });
+    await here.asks("echo afterwards", { in: again, runId: again.runId });
+    expect(here.ran).toEqual([
+      "echo allowed",
+      "echo handed on",
+      "echo afterwards",
+    ]);
+  });
+
+for (const how of ["answered before it", "nobody came back to"])
+  test(`「暂不」, and a turn that goes on later, ${how}, hands something over: not done on the computer`, async () => {
+    const here = await world(`later-goes-on-${how.slice(0, 3)}`);
+    const first = await here.turn();
+    const at = await here.as(() => momentAgo(database, 0));
+    await here.back.later();
+    here.comesOnline();
+    const { runId, ...colleague } = await handedOver(here, here.beside.botId, {
+      runId: await here.turn(),
+      resumed: how.startsWith("answered") ? { at } : { turn: first },
+    });
+    expect(
+      await outcome(here.asks("echo next", { in: colleague, runId })),
+    ).toBe(notDone("declined"));
+    expect(here.ran).toEqual([]);
+  });
+
+test("「暂不」, and then going on with the same computer, before the colleague begins: it is done", async () => {
+  const here = await world("later-and-on");
+  const by = { runId: await here.turn() };
+  await here.back.later();
+  await store.goesOn(here.tenant, {
+    card: "card-again",
+    conversation: here.channelId,
+    deviceId: here.target.deviceId,
+    choose: false,
+    byItself: false,
+  });
+  here.comesOnline();
+  const { runId, ...colleague } = await handedOver(here, here.beside.botId, by);
+  await here.asks("echo goes-on", { in: colleague, runId });
+  expect(here.ran).toEqual(["echo goes-on"]);
 });
 
 for (const how of ["another of their own computers", "「暂不」"])
