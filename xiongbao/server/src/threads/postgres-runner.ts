@@ -60,12 +60,7 @@ import { isProjectWikiThread } from "../project-wiki/turn-scope";
 import type { QuotaService } from "../quota/limits";
 import { HELD_EVENT_COUNT, RUN_STALE_MS } from "../recovery/interrupted-runs";
 import { gotTo, mayHaveActed } from "../tasks/acted";
-import {
-  answersInFull,
-  askOf,
-  cutShort,
-  lastWordsOf,
-} from "../tasks/answer-only";
+import { answerHandedIn, withAnswerAsked } from "../tasks/answer-only";
 import {
   createDelivery,
   type Delivery,
@@ -1374,9 +1369,16 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           // A turn that throws on its way in leaves the way in, and says so to its caller.
           try {
             inner = this.stream(
-              receiptAsked
-                ? { ...request, input: withReceiptAsked(request.input) }
-                : request,
+              {
+                ...request,
+                input: withAnswerAsked(
+                  receiptAsked
+                    ? withReceiptAsked(request.input)
+                    : request.input,
+                  // Nobody came or they declined, on a card of its own: how an answer in words counts.
+                  carriedHow?.undone === true && !cardIsTaken && !followed,
+                ),
+              },
               tenant,
               cardIsTaken || followed !== null,
               lane,
@@ -1941,14 +1943,13 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const waiting = endedWaiting(events);
       const unanswered =
         !deliverableRef && carried?.undone === true && !personCame(events);
-      // An answer in words, where that is all it was asked for, is something to show.
+      // An answer in words, where that is all it was asked for and the coworker says it is whole, is something to show.
       const answered =
         unanswered &&
         !failed &&
         !waiting &&
         !endsOnQuestion(events, false) &&
-        !cutShort(events) &&
-        answersInFull(askOf(request.input.messages), lastWordsOf(events));
+        answerHandedIn(request.input.messages, events);
       const nothingToShow =
         (unanswered && !answered) ||
         (!deliverableRef && saidNothing(events, earlier));

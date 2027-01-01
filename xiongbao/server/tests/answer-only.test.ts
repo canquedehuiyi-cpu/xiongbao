@@ -1,857 +1,184 @@
 /**
- * 本人没来，员工只说了一段话：交代的本来就是要一个答复、也完整说出来了，才算有成果（`tasks/answer-only.ts`）。看不准的
- * 都不算，照旧按实际结果记没做完。
+ * 要的只是一句答复，员工写明「这就是完整答复」和怎么查的，才算交了（`tasks/answer-only.ts`）。
+ * 服务器不从话里猜答上了没有：没写明的，说得再完整也不算。
  */
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
-import { frameFiring } from "@xiongbao/shared/routine-firing";
-import { automationInstruction } from "../src/automations/waker-executor";
-import { stepInstruction } from "../src/pipeline/store";
 import {
-  answersInFull,
-  askOf,
-  cutShort,
-  lastWordsOf,
+  ANSWER_ASKED,
+  answerHandedIn,
+  withAnswerAsked,
 } from "../src/tasks/answer-only";
+import { NO_FILE_PHRASE } from "../src/tasks/physical-gate";
 
-const ASK = "查一下明天北京的天气";
-const ANSWER = "查到了：公开网页上写着，明天北京晴，最高 8 度，最低零下 3 度。";
+const ASK = "登录后台，查一下明天北京的天气";
+const ANSWER = "结论：明天北京晴，最高 8 度，最低零下 3 度。";
+const CHECKED = "自查：看了中国天气网的公开页面，日期对得上。";
+const HANDED_IN = `没等到你登录，我查了公开的。\n\n${ANSWER}\n${CHECKED}`;
 
-/** 说的正是交代的那件事，又有数目：不该算的，就只因为交代里还有别的。 */
-const answering = (ask: string) =>
-  `关于「${ask.replace(/[，,。？?\n]|有没有|log in/gi, "")}」：一共 12 项，最高 8 元，周五 9 点。`;
-
-const TOLD =
-  "今天的新闻要点有三条：第一是央行降准半个百分点，第二是油价下调，第三是地铁新开两条线。";
-test.each([
-  [ASK, ANSWER],
-  ["明天北京会下雨吗？", "会下雨：下午 3 点开始。"],
-  ["今天天气怎么样", "晴，8 度。"],
-  ["登录后台看看今天有多少订单", "今天一共 32 单，其中已付款 28 单。"],
-  ["登录后台看看，今天有多少订单？", "今天一共 32 单。"],
-  ["登录后台，查一下订单有多少", "今天到现在是三十二单。"],
-  ["每天早上 9 点登录后台，看看有多少新订单，告诉我", "今天有 **32 单**"],
-  ["登录后台，看看会员到期时间", "会员 3 月 31 日到期。"],
-  ["登录网银，查一下余额", "余额 1,280.50 元"],
-  ["登录日历，查一下明天几点开会", "明天 10:00 开会，在 3 号会议室。"],
-  ["药店几点开门", "9 点开门。"],
-  ["打开官网，查一下客服电话，谢谢", "客服电话：95338"],
-  ["客服电话是多少", "400-820-8820"],
-  ["客户张三的电话是多少", "张三的电话：13800001234。"],
-  ["退货地址是哪里", "退货地址：杭州市西湖区文三路 12 号。"],
-  ["给客户的报价是多少", "报价 299 元。"],
-  ["看看快递到哪了", "快递在上海转运中心，预计明天 18 点前送达。"],
-  ["快递到了吗", "到了，今天 10:20 放在 3 号柜。"],
-  ["看看有没有新订单", "没有新订单。"],
-  ["看看有没有差评", "有 2 条差评：一条说发货慢，一条说包装破了。"],
-  ["看看合同里有没有违约条款", "有违约条款：第 8 条，逾期每天 0.05%。"],
-  ["看看这个商品有没有货，多少钱", "有货，199 元。"],
-  ["合同什么时候到期", "合同 2027 年 3 月 31 日到期。"],
-  ["查一下美元汇率", "1 美元兑 7.12 元人民币。"],
-  ["顺丰寄到上海要几天", "顺丰到上海 1 到 2 天。"],
+const asked = (content: unknown): Message[] =>
   [
-    "解释一下什么是复利",
-    "复利就是利息也算进本金，下一期再按新的本金生息，时间越长，差别越大。",
-  ],
-  ["总结一下今天的新闻，告诉我", TOLD],
-  ["把这段话翻译成英文", "译文：The meeting is moved to Friday."],
-])("要的就是一个答复，也答了：%s ← %s", (ask, said) => {
-  expect(answersInFull(ask, said)).toBe(true);
-});
-
-test.each([
-  // 一次要好几样的，少说一样看不出来。
-  "统计上个月每个部门的销售额",
-  "登录后台，查一下今天三家店各有多少订单",
-  "看看未来三天的天气",
-  // 一小句里先问后做、先做后问，或者根本不是问本人要的。
-  "看看电费多少交了",
-  "看看库存不够的补上",
-  "看看会员多少钱续上",
-  "看看账单多少付掉",
-  "看看是不是欠费交了",
-  "看看哪天有票抢一张",
-  "把价格降到 99",
-  "价格降到 99",
-  "上架这个商品看看",
-  "上架新款看看有多少人买",
-  "登录后台看看有没有差评，逐条解释",
-  "看看有没有差评删掉",
-  "看完合同签了",
-  "找搬家公司周六上门",
-  "找一下王总的电话打过去",
-  "查电话打过去问价格",
-  "去群里说一下明天放假",
-  "去群里说一下会议时间",
-  "去群里讲一下这周的安排",
-  "跟客户解释一下为什么晚到",
-  "告诉客户什么时候到货",
-  "问一下客户要什么颜色",
-  "选最便宜的那个多少钱",
-  "推荐一个就选它",
-  "对比两家报价签便宜的合同",
-  "翻译这段话贴到群里",
-  "和对方确认什么时候到货",
-  "帮我请假几天",
-  // 客气地叫人做，不是问。
-  "能帮我把电费交了吗",
-  "电费帮我交了好吗",
-  "可以续上会员吗",
-  // 空一行、换一行写的另一句。
-  "登录后台查一下库存。\n\n不够的补货。",
-  "登录后台，看看会员多少钱。\n点一下续费按钮。",
-  "查一下库存\n\n任务：不够的补上",
-  "查一下库存\n\n注意：不够的补上",
-  "登录后台",
-  "登录后台看看",
-  "登录后台，签到，告诉我结果",
-  "关注这家公司",
-  "Renew the plan and tell me how much it costs",
-  "Can you renew it?",
-  "Tell me when it is done",
-  "Find out who is free and invite them",
-  "Check the balance and top it up",
-])("不只是要一个答复，哪怕话说得再全：%s", (ask) => {
-  for (const content of [ask, automationInstruction("查一查", undefined, ask)])
-    expect(answersInFull(askOf(user(content)), answering(ask))).toBe(false);
-});
-
-test.each([
-  "发报价",
-  "把报价发给客户",
-  "查一下报价，发到群里",
-  "看看库存，不够就下单",
-  "查一下地址，把快递寄出去",
-  "看看邮件，回复客户",
-  "登录签到，看看有没有奖励",
-  "统计销售额，做成表格",
-  "给我一份竞品分析报告",
-  "查一下资料，写一篇文章",
-  "汇总各部门的数据，存到文档里",
-  "看看日程，提醒小王开会",
-  "查一下小王的电话，告诉他明天开会",
-  "比较几家酒店，订最便宜的",
-  "看看有没有新版本，更新一下",
-  "把桌面上的文件整理好",
-  "发布会的时间查一下，然后发布到公众号",
-  "登录淘宝",
-  "Check the price and send it to the client",
-  "登录后台，点一下续费按钮，看看多少钱",
-  "看看订单到哪了，到了就确认收货",
-  "查一下库存，不够就补货",
-  "统计一下上个月的销量，放到表格里",
-  "统计上个月的销量，填表",
-  "看看有没有人加我，都同意了",
-  "查一下账单，抄送给李总",
-  "把会议挪到下午三点，看看谁有空",
-  "看看哪些评论是广告，屏蔽掉",
-  "查一下未读消息，标成已读",
-  "看看余额多少，全部提现",
-  "查一下会议室有没有空，占一间",
-  "截个图告诉我后台现在多少订单",
-  "把数据分析一下，给我图",
-  "总结会议纪要，给我 Word 版",
-  "Find Bob's number and call him",
-  "Check the stock and restock if it is low",
-  "Compare the vendors and give me a spreadsheet",
-])("还要动手，或者要一份东西：%s", (ask) => {
-  expect(answersInFull(ask, answering(ask))).toBe(false);
-});
-
-test.each([
-  ANSWER,
-  "明天晴，最高 8 度。",
-  "您没有登录，我从公开网页上查到：明天晴，最高 8 度，最低零下 3 度。",
-  "不用登录也查到了：明天晴，最高 8 度。",
-  "结果如下：\n- 北京：晴，8 度\n- 上海：多云，12 度",
-  "查到了：明天晴，最高 8 度。如果还想看周末的天气，告诉我。",
-  "查到了：明天晴，最高 8 度。\n需要我把周末的也查一下吗？",
-])("完整说出来了：%s", (said) => {
-  expect(answersInFull(ASK, said)).toBe(true);
-});
-
-test.each([
-  "",
-  "没有登录上，天气没有查到",
-  "没登录上，查不了。",
-  "您没有登录，这次就先到这里。",
-  "你取消了登录，后面的没法做了。",
-  "好的，已经停下了。",
-  "我去查一下，稍等。",
-  "查到了 2 个网页，正在看。",
-  "需要您先登录：登录以后我再查。",
-  "查到了：明天晴。最低气温没查到。",
-  "只查到一部分：北京晴。",
-  "抱歉，网站打不开，返回 403。",
-  "要查哪个区的？朝阳还是海淀：都有数据。",
-  "天气网站报错：502 Bad Gateway",
-  "查好了。",
-  "I couldn't open the site: 403.",
-  // 没进去：说的是登录这一关，不是要的那个答案。
-  "登录取消了，这件活结束。一共用了 2 步。",
-  "登录页提示：账号已锁定，剩余 0 次机会。",
-  "已取消登录。当前停在登录页（https://shop.example.test/login），任务结束。",
-  "网站要验证码：6 位数字。",
-  "页面上写着：404 Not Found。",
-  "Sign-in was cancelled. Current page: https://shop.example.test/login",
-  // 老实说了没做，或者只是猜的。
-  "没登录，按钮没点，公开页面上的价格是 299 元。",
-  "大概率是晴天，最高 8 度。",
-  // 停在半句上。
-  "查到了：明天北京晴，最高 8",
-  "明天北京的天气情况如下：\n1.",
-  "一号店 32 单，二号店 18 单，三号",
-  "查到 0 条结果。",
-])("没做成、没说完，或者什么都没说：%s", (said) => {
-  expect(answersInFull(ASK, said)).toBe(false);
-});
-
-test.each([
-  ["今天有多少订单", "今天一共 401 单。"],
-  ["今天的营业额是多少", "今天的营业额是 502 元。"],
-  ["有没有新订单", "查到 0 条新订单，近 7 天都是 0。"],
-])("数目碰巧像出错的编号、或者就是零，照样是答案：%s", (ask, said) => {
-  expect(answersInFull(ask, said)).toBe(true);
-});
-
-const ORDERS = "登录后台，看看今天有多少订单";
-test.each([
-  "一号店 32 单，二号店 18 单，三号店暂缺。",
-  "试了 3 次，后台都拒绝访问。",
-  "会话已过期：页面要求重新登录。",
-  "按上周的规律推算，今天约 60 单。",
-  "今天大约有 30 个订单。",
-  "页面提示：请先登录。",
-  "后台进去要扫码：二维码在登录框里。",
-  "订单数据只有店主可见：公开页上仅有评分 4.8。",
-  "网络断了，试了 3 次。",
-  "页面转了 30 秒还是白屏。",
-  "看到一个弹窗：请完成人机识别。",
-  "需要短信码：已发到尾号 1234。",
-  "后台今天维护到 18 点。",
-  "我这边看到的是游客页面：共 3 个商品。",
-  "账号被风控了，要等 24 小时。",
-  "昨天是 32 单，今天的还看不到。",
-  "你没有登录，订单没有看。公开页上写的评分是 4.8。",
-  "计划如下：1. 登录 2. 看订单 3. 汇总",
-  "今天的订单分别是",
-  "今天的订单 3",
-  "今天的订单有 32 单，其中已付款",
-  "今天的订单看过了，都正常。",
-  "Session expired, 2 attempts left.",
-  "The dashboard is private: only the rating 4.8 is shown.",
-  "It looks like about 30 orders, based on last week.",
-])("没进去、没看见、猜的、只说了一半，或者说的是别的事：%s", (said) => {
-  expect(answersInFull(ORDERS, said)).toBe(false);
-});
-
-/**
- * 挑错时攒下的：店里、办公室里真会这样交代，每一句都还要动手、要问别人，或者要交东西。往认得的词里加新词，先看这里还过不过。
- */
-test("还要动手的，一句也不算", () => {
-  const counted = `
-查一下库存，缺多少补多少
-看看库存，缺什么补什么
-看看库存还剩多少，再进几件
-看看库存还剩多少，多进几件
-查一下库存，补几件
-查一下库存，不够补齐
-检查商品补齐库存
-看看哪款卖不动下架哪款
-查一下新品价格，上架到淘宝
-看看库存有多少，上架到拼多多
-查一下新款的价格，上新到京东
-上架新品
-把这款下架
-看看首页的销量，置顶卖得最好的
-登录后台，推荐几款新品
-推荐几款爆品上首页
-看情况降低价格
-看行情定价格
-活动价恢复原价
-看看活动什么时候结束，延长几天
-查一下活动什么时候结束，延几天
-店铺公告换成放假通知
-盘点仓库
-让小李盘点仓库还剩多少件
-查一下哪款好卖，多备几件
-看看今天有多少差评，申诉
-满减活动开起来
-看着点库存
-帮我看好库存
-核对商品信息更正价格
-检查商品补全规格
-推广这款新品
-优惠券停了
-上个新款
-看看今天有多少订单，全部出库
-看看今天多少订单，打包
-查一下这单能退多少退多少
-看看这单能退多少，退了
-核对订单修正金额
-核对客户信息更正地址
-看看哪些订单没付款，催单
-看看有没有新订单，接一下
-看看有没有新订单，有就接
-新订单都接了
-看看有没有新订单，核销
-客户拍错的那单作废
-拒了那个退货
-同意退货
-给这单加急
-这单加急
-看看快递到哪了，到了签收
-查收快递
-快递改派到公司
-看看两个快递哪个便宜用哪个
-顺丰和京东哪个便宜用哪个
-客户要几件配几件
-看看这单多少钱，免个运费
-这单按多少钱结
-分拣今天的订单
-拼一下这两单的运费
-看看电费，该交多少交多少
-查一下还欠多少，欠多少还多少
-查一下还欠多少，还了
-查一下还欠多少，还清
-核对账单结清余额
-看看会员什么时候到期，续几年
-看看会员什么时候到期，续一年
-看看会员什么时候到期 续上
-续费
-续签
-报销这张发票
-余额提现
-给小王转 200
-话费充 100
-借一万
-看看这月工资多少，结了
-和供应商对账差多少
-跟供应商核对货款差多少
-查一下今天的营业额，上报系统
-统计今天的营业额，上报平台
-查一下今天的营业额，上报到系统
-查一下今天多少订单，上报到平台
-向李总汇报这个月营业额是多少
-跟老板汇报今天有多少订单
-查一下今天的营业额，报给李总
-登录淘宝，找客服说明情况
-找客服反映情况
-登录后台，答复客户什么时候到货
-答复客户什么时候到货
-回答客户多少钱
-登录后台，回答买家什么时候到货
-回答买家怎么用
-跟客户说明为什么晚到
-向客户说明什么时候到货
-跟客户讲清楚什么时候到货
-和客户核实地址是多少
-跟客户核实要几件
-找客户要地址
-找客户核实地址
-找供应商要报价
-找供应商谈价格
-跟供应商谈最低多少钱
-让供应商报最低多少钱
-跟房东谈房租降多少
-说服供应商降低价格
-说服客户接受报价
-找卖家要说法
-安抚一下生气的客户
-投诉这家店
-登录京东，评价刚收到的手机
-登录淘宝，评价一下这款手机
-登录平台，评价这次住的酒店
-差评逐条回一下
-好评返现
-问问客户要不要续约
-请客户过目报价
-把情况跟客户说说
-安排周末谁值班
-安排明天几点开会
-排下周谁值班
-看看会议几点开始，推迟几天
-查一下会议时间，推迟几天
-查一下会议时间，提前几天
-查一下会议时间，往后推一小时
-会议延后半小时
-查一下明天几点开会，拉上小王
-看看谁有空，叫他来开会
-看看谁有空叫谁
-谁有空派谁
-看看明天有没有会，推了
-群里公布几号放假
-在群里说明几点开会
-在群里宣布几号放假
-明天几点开会，多叫几个人
-看看明天多少订单，多叫几个人
-查一下明天多少预约，多排几个人
-请几天
-看看年假还剩多少天，请几天
-日历上标一下生日
-把周五空出来
-统计票数公布结果
-统计成绩公布排名
-出一份周报
-弄个表
-列个清单
-拟合同
-起草一份合同
-统计这个月的销量，出周报
-查一下销量，多印几份
-查一下地址，多打几份
-在公众号里介绍新产品
-上公众号介绍一下这款产品
-在公众号上总结今天的新闻
-翻译这份合同
-翻译这份资料
-把这份文件翻译成英文
-合同盖章
-PDF 转 Word
-给这张图去水印
-抠图
-把附件解压
-重命名这些文件
-表里补一列金额
-核对表格修正数量
-看看有多少未读消息，清掉
-看看有没有人加我，通过一下
-看看谁负责这单 叫他过来
-看看谁管仓库 拉他进群
-查一下为什么没到账 赶紧解决
-看看为什么付不了款 尽快解决
-看看为什么网站打不开弄好它
-看看为什么店铺被限流赶紧解除
-看看密码为什么不对重设一个
-解绑旧手机号
-实名认证
-退出登录
-关注这个号
-给朋友圈点赞
-自动续费关了
-找回手机号码
-叫个车去机场
-看看去机场多少钱，叫车
-看看机票价格，锁定
-查一下机票锁定价格
-帮我看着点机票价格
-看看有没有空房，留一间
-看看有没有空位，占几个
-看看有没有座位，留几个
-挂明天的号
-值机
-看看还有没有票，来两张
-查一下有没有票，拿几个
-哪家便宜用哪家
-看看哪家酒店便宜住哪家
-看看哪家便宜去哪家
-今天有空去取快递吗
-方便去取个快递吗
-方便续费会员吗
-现在上架这款新品吗
-约几个人吃饭
-查一下餐厅地址，约几个人
-餐厅排个号
-核实收货地址，打包出库
-审核这份报价
-复核金额，放款
-统计销量，更正库存
-检查新页面，上线新页面
-看看新页面怎么样，上线新页面
-验收
-分析销售数据，定下个月目标
-查一下进度，推进
-看进度赶一赶
-查一下今天的新闻，进群分享
-看看天气怎么样，穿搭配几套
-看看库存还剩多少，再进一些
-查一下新品价格，上架
-看看谁负责这单，叫他过来
-`
-    .trim()
-    .split("\n")
-    .flatMap((ask) => [ask, `登录后台，${ask}`])
-    .filter((ask) => ANY_ANSWER.some((said) => answersInFull(ask, said)));
-  expect(counted).toEqual([]);
-});
-
-/** 哪一种问法，总有一句答得上。 */
-const ANY_ANSWER = [
-  "一共 12 单，299 元。",
-  "12 件。",
-  "12 人。",
-  "1 月 4 日 10:00。",
-  "2 小时。",
-  "有。",
-  "没有。",
-  "到了。",
-  "已发货。",
-  "明天北京晴，最高 8 度。",
-  "95338123",
-  "文三路 12 号。",
-  "12%。",
-  "说的是这样几条：第一条是价格，第二条是合同，第三条是客户，第四条是订单，都写在这里了。",
-];
-
-test.each([
-  [
-    "登录后台，看看今天有多少订单",
-    `
-订单页面转圈 30 秒，一直是灰色的。
-今天的订单要店主账号才看得见：我用的是 2 号店员账号。
-订单页面加载到 80% 就卡住了。
-订单页面 3 次都闪退。
-后台的订单模块 3 月起搬到了新版，旧地址已经下线。
-今天的订单数被隐藏了：页面上是 3 个星号。
-订单数据显示为 -- ，刷新了 3 次还是这样。
-订单管理需先开通专业版：每年 299 元。
-订单页要求输入 6 位动态口令。
-今天的订单：页面显示系统繁忙。1 分钟内重试。
-今天订单页跳回了首页，试了 3 次都一样。
-您可以打开后台的「订单管理」自己看：右上角有今天的总数，共 2 栏。
-今天也就 30 单左右。
-今天约 30 单。
-今天 30 单上下。
-估摸着今天有 30 单。
-按说今天有 30 单。
-按理今天有 30 单。
-我记得是 30 单。
-感觉今天有 30 单。
-假设和上周一样，今天是 30 单。
-今天预计 30 单。
-参考上周，今天 30 单。
-昨天一共 32 单。
-后台首页的快照是昨天的：32 单。
-上次看是 32 单。
-演示账号里今天有 32 单。
-示例：今天 32 单。
-今天 XX 单，其中已付款 1 单。
-我看一下：今天的订单 32 单里，已付款的有 28 单，剩下的
-今天一共三十
-今天的订单涉及商业机密，规定 3 级以上才给看。
-订单这块我很熟：干了 3 年。
-订单页面改版了：新版有 5 个标签。
-订单：见附件 1。
-今天的订单看完了：共看了 3 页。
-今天的订单我数了 2 遍，都对得上。
-`,
-  ],
-  [
-    "查一下明天北京的天气",
-    `
-查天气的网站在排队，前面有 120 人。
-北京天气的页面卡在广告上，倒计时 30 秒。
-明天北京的天气可以看中国天气网：首页搜北京。
-找到了 3 个网站有明天北京的天气：中国天气网、墨迹天气、百度天气。
-查到 3 个页面讲北京明天的天气。
-北京这个季节都是晴天：最高 8 度上下。
-凭经验，明天北京晴，8 度。
-今天北京晴，最高 8 度。
-明天上海晴，最高 12 度。
-查到了：明天北京晴，最高 8 度，最低零
-查到了：明天北京的天气
-查到了：北京明天晴转多
-`,
-  ],
-  [
-    "登录网银，查一下余额",
-    `
-余额页面要插 U 盾：第 2 步停住。
-余额那一栏是 ****，点眼睛图标要 6 位交易口令。
-余额在网银首页：总览那一栏。
-余额：人民币一千二百
-余额属于隐私：我这边就先保密，共 2 张卡。
-余额这种事还是您自己看更稳妥：网银首页就有。
-`,
-  ],
-  [
-    "登录后台，看看会员到期时间",
-    `
-会员到期时间在登录后的页面里，公开页只写着年费 299 元。
-会员页面要扫脸：手机上操作。
-会员到期时间写在「我的」页面右上角：头像下面那一行。
-看会员到期时间的办法：打开后台，点右上角头像，选「会员中心」。
-会员是去年 3 月开的，这样算今年 3 月到期。
-会员 3 月
-会员到期时间：2027 年
-会员一共 299 元，到期时间看完了。
-`,
-  ],
-  [
-    "看看快递到哪了",
-    `
-快递单号要手机尾号 4 位才显示。
-快递可以打 95338 查，报单号后 4 位。
-快递单号在订单详情里：复制到顺丰官网就看得见。
-快递按正常速度，今天 18 点前到。
-快递在上海转运中心，预计明天 18 点前送
-快递现在：上
-快递的事办好了：一共 2 步。
-`,
-  ],
-  [
-    "推荐一家附近的餐厅",
-    `
-附近的餐厅可以上大众点评看：按评分排序。
-推荐老王饺子馆：人均 45 元，走路
-附近餐厅一共 32 家。
-`,
-  ],
-  [
-    "这份报告里的结论是什么",
-    `
-报告的结论是写在第 12 页的。
-报告的结论是第三季度可以扩产，但前提
-报告的结论是：1. 第三季度可以扩产。2. 第四
-报告一共 12 页，结论写得很清楚。
-报告的结论是很明确的。
-`,
-  ],
-  [
-    "看看合同里有没有违约条款",
-    `
-合同的违约条款通常在最后几页：自己翻一下。
-有违约条款：第 8 条，逾期每天
-合同看完了：一共 12 页。
-`,
-  ],
-  [
-    "查一下为什么退款没到账",
-    `
-因为银行那边：退款要 3 个工作日，而且周
-退款的事归财务管：找小王，分机 801。
-退款的问题已转给财务，3 天内回。
-退款单号是 20270101，金额 299 元。
-`,
-  ],
-  [
-    "登录后台，看看有没有新订单",
-    `
-没有权限看订单。
-没有权限查看新订单。
-无法打开订单页面。
-无法查看订单。
-没有打开订单页。
-没有登录成功，无法读取订单。
-没有看到订单页面。
-没有去看订单。
-没有帮你看订单。
-`,
-  ],
-  [
-    "登录后台，看看有没有差评",
-    `
-无法读取评论，没有查到差评数据。
-没有权限看差评。
-`,
-  ],
-  [
-    "登录邮箱，看看有没有新邮件",
-    `
-没有登上邮箱看邮件。
-无法加载邮件。
-`,
-  ],
-  [
-    "看看有没有未读消息",
-    `
-无法打开消息列表。
-`,
-  ],
-  [
-    "登录日历，看看明天有没有会议",
-    `
-没有权限看会议。
-`,
-  ],
-  [
-    "登录后台，看看有没有投诉",
-    `
-无法进入投诉页面。
-`,
-  ],
-  [
-    "看看有没有快递",
-    `
-没有短信码查快递。
-`,
-  ],
-])(
-  "没进去、指个路、猜的、别的日子、只有半句、说的是别的事：%s",
-  (ask, lines) => {
-    const counted = lines
-      .trim()
-      .split("\n")
-      .filter((said) => answersInFull(ask, said));
-    expect(counted).toEqual([]);
-  },
-);
-
-test.each([
-  // 说的不是那一天、那个地方、那样东西、那个人、那回事。
-  ["查一下库存还剩多少", "昨天还剩 12 件。"],
-  ["看看今天有多少订单", "昨天的订单：32 单。"],
-  ["看看今天有多少订单", "最近 7 天有 32 单。"],
-  ["看看今天有多少订单", "已付款 28 单。"],
-  ["看看今天有多少订单", "今天有 3 个客户。"],
-  ["看看会员多少钱", "会员余额 299 元。"],
-  ["看看会员什么时候到期", "会员 3 月 1 日开始。"],
-  ["看看会员什么时候到期", "会员 12 个月。"],
-  ["药店几点开门", "药店 21 点关门。"],
-  ["药店几点开门", "药店 3 月 1 日开门。"],
-  ["李总的电话是多少", "王总的电话：13800001234。"],
-  ["客服电话是多少", "税号：9133010012345。"],
-  ["退货地址是哪里", "注册地址：文三路 12 号。"],
-  ["看看有没有新订单", "有会议。"],
-  ["A 款库存还剩多少", "B 款还剩 12 件。"],
-  ["看看库存还剩多少，会员多少钱", "库存还剩 12 件。"],
-  // 答案前面那句认不出来，后面的数就说不准是哪儿来的。
-  ["看看今天有多少订单", "照老样子算，今天 30 单。"],
-  ["看看今天有多少订单", "没登进去。今天 30 单。"],
-  ["看看今天有多少订单", "今天 30 单，是演示的数据。"],
-])("答的不是问的那一样：%s ← %s", (ask, said) => {
-  expect(answersInFull(ask, said)).toBe(false);
-});
-
-test.each([
-  "谁负责这个项目",
-  "大家都喜欢哪款",
-  "为什么天空是蓝色的",
-  "推荐一家附近的餐厅",
-  "登录公众号，总结一下今天的新闻",
-  "看看客户，报价",
-  "找供应商报价",
-  "How much is the subscription?",
-])("答得对不对看不出来的，或者说法没列的：宁可漏 %s", (ask) => {
-  for (const said of [...ANY_ANSWER, TOLD, "The total is $1,280."])
-    expect(answersInFull(ask, said)).toBe(false);
-});
-
-test.each([
-  ["length", true],
-  ["content-filter", true],
-  ["error", true],
-  ["other", true],
-  ["stop", false],
-  ["tool-calls", false],
-  [undefined, false],
-])("模型收尾的原因是 %p：话被截断了没有 %p", (finishReason, then) => {
-  const events = [
-    { type: EventType.RUN_STARTED },
-    {
-      type: EventType.RUN_FINISHED,
-      ...(finishReason ? { metadata: { finishReason } } : {}),
-    },
-  ] as unknown as BaseEvent[];
-  expect(cutShort(events)).toBe(then);
-});
-
-const user = (content: unknown) =>
-  [
-    { id: "0", role: "user", content: "把报价发给客户" },
-    { id: "1", role: "assistant", content: "发好了" },
-    { id: "2", role: "user", content },
-    { id: "3", role: "assistant", content: "" },
+    { id: "s", role: "system", content: "做成表格" },
+    { id: "u0", role: "user", content: "上回那张表格呢" },
+    { id: "a0", role: "assistant", content: "给过你了" },
+    { id: "u", role: "user", content },
+    { id: "a", role: "assistant", content: "文件我看看" },
   ] as Message[];
-
-test.each([
-  ["本人自己说的", ASK],
-  ["带附件的", [{ type: "text", text: ASK }, { type: "image" }]],
-  ["例行任务", frameFiring(ASK)],
-  ["自动任务", automationInstruction("发日报", undefined, ASK)],
-  ["自动任务，只有名字", automationInstruction(ASK)],
+const says = (...deltas: string[]): BaseEvent[] =>
   [
-    "带着送来的内容",
-    automationInstruction(
-      "发日报",
-      { source: "hook", payload: { 正文: "发给客户" } } as never,
-      ASK,
-    ),
-  ],
-  [
-    "流程的一步",
-    `这是组里一次流程派给你的一个步骤，不是定时例行。做完这一步，直接说结果。\n\n${stepInstruction(
-      {
-        record: { instruction: ASK } as never,
-        task: "看看明天北京的天气怎么样",
-        inputs: {},
-        earlier: [],
-        prior: ["已经把报价发给客户"],
-        missing: ["发邮件"],
-      },
-    )}`,
-  ],
-])("外面包着的说明不算交代：%s", (_, content) => {
-  const ask = askOf(user(content));
-  expect(ask).toStartWith(ASK);
-  expect(answersInFull(ask, ANSWER)).toBe(true);
-});
-
-test.each([
-  "负责查看后台的订单和库存，统计每天的数据。",
-  "数据分析员。\n\n查看订单，统计数据。",
-])("流程里给了角色的，看的还是这一步的交代：%s", (rolePrompt) => {
-  const step = (instruction: string) =>
-    askOf(
-      user(
-        `这是组里一次流程派给你的一个步骤，不是定时例行。做完这一步，直接说结果。\n\n${stepInstruction(
-          {
-            record: { instruction, rolePrompt } as never,
-            task: "登录后台，看看会员多少钱",
-            inputs: {},
-            earlier: [],
-            prior: [],
-            missing: [],
-          },
-        )}`,
-      ),
-    );
-  for (const act of [
-    "登录后台，点一下续费按钮，看看多少钱",
-    "登录后台，看看会员多少钱。\n\n点一下续费按钮。",
-    "看看会员多少钱。\n\n任务：续上。",
-  ])
-    expect(answersInFull(step(act), "会员 299 元一年。")).toBe(false);
-  // 角色自己空了一行的，分不清哪句是交代：宁可漏。
-  expect(
-    answersInFull(step("登录后台，看看会员多少钱"), "会员 299 元一年。"),
-  ).toBe(!rolePrompt.includes("\n"));
-});
-
-test("流程的整件事要动手，这一步只看一眼也不算", () => {
-  const ask = askOf(
-    user(
-      stepInstruction({
-        record: { instruction: ASK } as never,
-        task: "把天气发给客户",
-        inputs: {},
-        earlier: [],
-        prior: [],
-        missing: [],
-      }),
-    ),
-  );
-  expect(answersInFull(ask, ANSWER)).toBe(false);
-});
-
-test("没有人话、没有最后一句：不算", () => {
-  expect(askOf([])).toBe("");
-  expect(answersInFull("", ANSWER)).toBe(false);
-});
-
-test("最后说的话，是最后一次用工具以后说的", () => {
-  const says = (delta: string) =>
-    [
-      { type: EventType.TEXT_MESSAGE_START, messageId: delta },
-      { type: EventType.TEXT_MESSAGE_CONTENT, messageId: delta, delta },
-      { type: EventType.TEXT_MESSAGE_END, messageId: delta },
-    ] as BaseEvent[];
-  const looks = [
-    { type: EventType.TOOL_CALL_START, toolCallId: "t", toolCallName: "look" },
-    { type: EventType.TOOL_CALL_RESULT, toolCallId: "t", content: "ok" },
+    { type: EventType.TEXT_MESSAGE_START, messageId: "m", role: "assistant" },
+    ...deltas.map((delta) => ({
+      type: EventType.TEXT_MESSAGE_CONTENT,
+      messageId: "m",
+      delta,
+    })),
+    { type: EventType.TEXT_MESSAGE_END, messageId: "m" },
   ] as BaseEvent[];
-  expect(lastWordsOf([...says("我先看看"), ...looks, ...says(ANSWER)])).toBe(
-    ANSWER,
-  );
-  expect(lastWordsOf([...says(ANSWER), ...looks])).toBe("");
+const uses = (toolCallName: string): BaseEvent[] =>
+  [
+    { type: EventType.TOOL_CALL_START, toolCallId: "c", toolCallName },
+    { type: EventType.TOOL_CALL_END, toolCallId: "c" },
+    { type: EventType.TOOL_CALL_RESULT, toolCallId: "c", content: "好" },
+  ] as BaseEvent[];
+const ends = (finishReason?: string): BaseEvent =>
+  ({
+    type: EventType.RUN_FINISHED,
+    ...(finishReason ? { metadata: { finishReason } } : {}),
+  }) as BaseEvent;
+const handed = (said: string, ask: unknown = ASK) =>
+  answerHandedIn(asked(ask), [...says(said), ends("stop")]);
+
+describe("写明了的才算", () => {
+  test.each([
+    ["照说的写", HANDED_IN],
+    ["只有这两行", `${ANSWER}\n${CHECKED}`],
+    [
+      "加粗、列点、半角冒号",
+      `- **结论**: 明天北京晴\n- **自查**: 看了公开页面`,
+    ],
+    ["标题样子", `### 结论：明天北京晴\n> 自查：看了公开页面`],
+    ["结论分几行", `结论：\n1. 北京晴\n2. 最高 8 度\n\n${CHECKED}`],
+    ["写在一行里", `${ANSWER}${CHECKED}`],
+    ["答的就是没有", `结论：今天没有差评，5 条都是好评。\n${CHECKED}`],
+    ["答的是还没到", `结论：快递还没到，明天派送。\n${CHECKED}`],
+    [
+      "结论是全的，只是没再核对一遍",
+      `${ANSWER}\n自查：看了中国天气网，没能再找一处核对。`,
+    ],
+  ])("%s", (_, said) => {
+    expect(handed(said)).toBe(true);
+  });
+
+  test.each([
+    ["说得完整，没写明", "查到了：明天北京晴，最高 8 度，最低零下 3 度。"],
+    ["没写怎么查的", ANSWER],
+    ["怎么查的是空的", `${ANSWER}\n自查：`],
+    ["只写了怎么查的", CHECKED],
+    ["结论是空的", `结论：\n${CHECKED}`],
+    ["写了结论，又说交不了", `${ANSWER}\n${CHECKED}\n别的交不了。`],
+    ["写了结论，又要延期", `${ANSWER}\n${CHECKED}\n申请延到 18:00 再补。`],
+    // 便宜的模型真这样写过。
+    [
+      "结论里写着有的查不到",
+      `结论：上个月营业额 86000 元；净利润查不到，后台没给成本。\n${CHECKED}`,
+    ],
+    [
+      "结论里写着有的给不了",
+      `结论：上月营业额 86000 元（利润项没有，净赚数给不了）\n${CHECKED}`,
+    ],
+    ["结论是没查到", `结论：因为没登录，无法查看今天的订单。\n${CHECKED}`],
+    ["没登录上", "没有登录上，天气没查到。你登录以后我再查。"],
+    ["话里提到结论两个字", `还没有结论：要等你登录。\n${CHECKED}`],
+    ["什么都没说", ""],
+  ])("不算：%s", (_, said) => {
+    expect(handed(said)).toBe(false);
+  });
+
+  test("一个字一个字送来的，照样认得出", () => {
+    expect(
+      answerHandedIn(asked(ASK), [...says(...HANDED_IN), ends("stop")]),
+    ).toBe(true);
+  });
+
+  test("最后一次用工具以前写的不算，以后写的才算", () => {
+    const events = says(HANDED_IN);
+    expect(
+      answerHandedIn(asked(ASK), [...events, ...uses("computer_snapshot")]),
+    ).toBe(false);
+    expect(
+      answerHandedIn(asked(ASK), [
+        ...events,
+        ...uses("computer_snapshot"),
+        ...says("再看一眼，没登录上。"),
+      ]),
+    ).toBe(false);
+    expect(
+      answerHandedIn(asked(ASK), [...uses("computer_snapshot"), ...events]),
+    ).toBe(true);
+  });
+
+  test.each([
+    ["length", false],
+    ["content-filter", false],
+    ["error", false],
+    ["stop", true],
+    ["tool-calls", true],
+    [undefined, true],
+  ] as const)("话是怎么停的：%s", (reason, counts) => {
+    expect(answerHandedIn(asked(ASK), [...says(HANDED_IN), ends(reason)])).toBe(
+      counts,
+    );
+  });
+});
+
+describe("要的是实物，写了也不算", () => {
+  test.each([
+    `${ASK}，做成表格`,
+    "把这个月的订单导出成文件",
+    "给新品做一个网页",
+    "整理一份 ppt",
+  ])("%s", (ask) => {
+    expect(handed(HANDED_IN, ask)).toBe(false);
+  });
+
+  test("几段内容里的字也看", () => {
+    expect(handed(HANDED_IN, [{ type: "text", text: ASK }])).toBe(true);
+    expect(
+      handed(HANDED_IN, [
+        { type: "text", text: ASK },
+        { type: "image", source: {} },
+        { type: "text", text: "做成表格" },
+      ]),
+    ).toBe(false);
+  });
+
+  test("只是从文件里读的，写明没有文件产物就算", () => {
+    const ask = "看看合同文件里写的是几号到期";
+    expect(handed(HANDED_IN, ask)).toBe(false);
+    expect(
+      handed(`结论：3 月 1 日到期。${NO_FILE_PHRASE}。\n${CHECKED}`, ask),
+    ).toBe(true);
+    expect(handed(HANDED_IN, `${ask}，只读，不要改`)).toBe(true);
+  });
+});
+
+test("告诉员工的话加在说明里，原来的说明和对话都不动；用不上了就拿掉", () => {
+  type Input = Parameters<typeof withAnswerAsked>[0];
+  const zone = { description: "时区", value: "Asia/Shanghai" };
+  const input = { messages: asked(ASK), context: [zone] } as unknown as Input;
+  const told = withAnswerAsked(input, true);
+  expect(told.messages).toBe(input.messages);
+  const asks = { description: "接着做", value: ANSWER_ASKED };
+  expect(told.context).toEqual([zone, asks]);
+  expect(input.context).toHaveLength(1);
+  // 又停下来等本人，再接着做：只说一遍，他来了就不说。
+  expect(withAnswerAsked(told, true).context).toEqual([zone, asks]);
+  expect(withAnswerAsked(told, false).context).toEqual([zone]);
+  expect(withAnswerAsked(input, false)).toBe(input);
+  expect(
+    withAnswerAsked({ messages: [] } as unknown as Input, true).context,
+  ).toEqual([asks]);
+  // 认的就是这两个开头。
+  expect(ANSWER_ASKED).toContain("「结论：」开头");
+  expect(ANSWER_ASKED).toContain("「自查：」开头");
 });

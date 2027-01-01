@@ -74,6 +74,7 @@ import { CALLED_OFF_REASONS, runCalledOff } from "../src/pipeline/parked";
 import { createPipelineStore } from "../src/pipeline/store";
 import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
 import { createTurnRunner } from "../src/routines/run-turn";
+import { ANSWER_ASKED } from "../src/tasks/answer-only";
 import { createDelivery } from "../src/tasks/delivery";
 import { deliveryTools } from "../src/tasks/delivery-tools";
 import { NUDGE_RUN_PREFIX } from "../src/tasks/initiator";
@@ -165,9 +166,12 @@ const SAYS = {
   说没做成: "没有登录上，报价没有发",
   说发好了: "不用登录了，报价我改用邮件发出去了",
   说出答案: "查到了：公开网页上写着，明天北京晴，最高 8 度，最低零下 3 度。",
+  交出答复:
+    "没等到你，我查了公开的。\n结论：明天北京晴，最高 8 度，最低零下 3 度。\n自查：看了中国天气网的公开页面。",
   问一句: "用哪一版报价？",
   不说话: "",
-  说到一半: "查到了：公开网页上写着，明天北京晴，最高 8 度，最低",
+  说到一半:
+    "结论：明天北京晴，最高 8 度，最低零下 3 度。\n自查：看了中国天气网，另外",
 };
 type Says = keyof typeof SAYS;
 type Calls =
@@ -196,17 +200,30 @@ const CALLS: Record<Calls, [name: string, args: object]> = {
 class Scripted extends AbstractAgent {
   static readonly of = new Map<
     string,
-    { moves: Move[]; played: number; pause?: Promise<void> }
+    {
+      moves: Move[];
+      played: number;
+      /** 每问一次模型，说明里有几句「要的只是一句答复、也答全了，怎么写」。 */
+      toldHow: number[];
+      pause?: Promise<void>;
+    }
   >();
   private readonly stopped = Promise.withResolvers<void>();
   override abortRun() {
     this.stopped.resolve();
   }
-  override run({ threadId, runId }: RunAgentInput): Observable<BaseEvent> {
+  override run({
+    threadId,
+    runId,
+    context,
+  }: RunAgentInput): Observable<BaseEvent> {
     const script = Scripted.of.get(this.agentId ?? "");
     const move = script?.moves[script.played];
     if (!script || !move) throw new Error("剧本里没有这一轮");
     script.played += 1;
+    script.toldHow.push(
+      context.filter(({ value }) => value === ANSWER_ASKED).length,
+    );
     if (move === "模型断了")
       return from([
         { type: EventType.RUN_STARTED, threadId, runId },
@@ -297,12 +314,13 @@ async function start(
   const script: {
     moves: Move[];
     played: number;
+    toldHow: number[];
     pause?: Promise<void>;
     /** 轮到接着做时为什么不做了（`passwords/carry-on.ts`）。 */
     over?: string;
     /** 接着做时断了没有人会再叫它：在对话里说的话（登录请求的那一路，同一个文件）。 */
     unheard?: string;
-  } = { moves, played: 0 };
+  } = { moves, played: 0, toldHow: [] };
   /** 真的做了几次：员工自己或子代理发的邮件，问本人的话，批准以后替他做的动作。 */
   const did = { 发邮件: 0, 问本人: 0, 批准的动作: 0 };
   Scripted.of.set(bot, script);
@@ -1275,19 +1293,31 @@ describe("本人没来，员工用一段话作答", () => {
   const ASK = "登录后台，查一下明天北京的天气";
   const ANSWERED = { ...DONE, 交了: false };
   test.each([
-    ["要的就是答复，完整说了：待查收", ASK, ["看一眼", "说出答案"], ANSWERED],
+    [
+      "要的就是答复，写明答全了、怎么查的：待查收",
+      ASK,
+      ["看一眼", "交出答复"],
+      ANSWERED,
+    ],
+    // 服务器不猜话里答上了没有。
+    [
+      "只说了一段话，没写明是完整答复：没做完",
+      ASK,
+      ["看一眼", "说出答案"],
+      FAILED,
+    ],
     ["要的是答复，没做成：没做完", ASK, ["看一眼", "说没做成"], FAILED],
     ["要的是答复，又问他一句：还没做完", ASK, ["问一句"], FAILED],
     [
-      "还要一份文件，只说了话：没做完",
+      "还要一份文件，只给了答复：没做完",
       `${ASK}，做成表格`,
-      ["看一眼", "说出答案"],
+      ["看一眼", "交出答复"],
       FAILED,
     ],
     ["要文件，真交了：待查收", `${ASK}，做成表格`, ["交图"], DONE],
     [
-      "还要动手，只说了话：没做完",
-      `${ASK}，发给客户`,
+      "要动手，只说了话：没做完",
+      "去店铺后台点一下续费按钮",
       ["看一眼", "说出答案"],
       FAILED,
     ],
@@ -1314,23 +1344,23 @@ describe("本人没来，员工用一段话作答", () => {
     30_000,
   );
 
-  test("要的就是答复，还没说模型就断了：没做完；自己再试，说完整了才是待查收", async () => {
+  test("要的就是答复，还没说模型就断了：没做完；自己再试，答全了才是待查收", async () => {
     const s = await start(
       "自动任务",
-      ["请他来", "更新计划", "模型断了", "说出答案"],
+      ["请他来", "更新计划", "模型断了", "交出答复"],
       false,
       ASK,
     );
     await s.answers("cancelled")();
     await Bun.sleep(100);
     expect(await s.look()).toEqual(FAILED);
-    // 什么都没做过，自己再试，这回说完整了。
+    // 什么都没做过，自己再试，这回答全了。
     await s.carriesOn(s.answers("cancelled"));
     expect(await s.look()).toEqual(ANSWERED);
   }, 30_000);
 
-  test("他不批准，员工换个办法查到了、说完整了：待查收", async () => {
-    const s = await start("自动任务", ["看一眼", "说出答案"], true, ASK);
+  test("他不批准，员工换个办法查到了、答全了：待查收", async () => {
+    const s = await start("自动任务", ["看一眼", "交出答复"], true, ASK);
     await s.carriesOn(() => s.approve("deny"));
     expect(await s.look()).toEqual(ANSWERED);
   }, 30_000);
@@ -1338,7 +1368,7 @@ describe("本人没来，员工用一段话作答", () => {
   test("群组流程的一步：卡待查收，那一步写明员工说了什么，等他点", async () => {
     const s = await start(
       "群组流程",
-      ["请他来", "看一眼", "说出答案"],
+      ["请他来", "看一眼", "交出答复"],
       false,
       ASK,
     );
@@ -1346,8 +1376,22 @@ describe("本人没来，员工用一段话作答", () => {
     expect(await s.look()).toEqual({
       ...ANSWERED,
       流程: "awaiting_action",
-      写着: wentOnNote(SAYS.说出答案),
+      写着: wentOnNote(SAYS.交出答复),
     });
+  }, 30_000);
+
+  test("怎么写才算答全了，只在他没来、不批准以后告诉员工；后来他来了就不说了", async () => {
+    const s = await start(
+      "自动任务",
+      ["请他来", "看一眼", "请他来", "看一眼", "说发好了"],
+      false,
+      ASK,
+    );
+    expect(s.script.toldHow).toEqual([0]);
+    await s.carriesOn(s.answers("cancelled"));
+    expect(s.script.toldHow).toEqual([0, 1, 1]);
+    await s.carriesOn(s.answers("completed"));
+    expect(s.script.toldHow).toEqual([0, 1, 1, 0, 0]);
   }, 30_000);
 });
 
