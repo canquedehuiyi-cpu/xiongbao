@@ -1221,9 +1221,12 @@ export function createApprovalResumeTick(deps: {
                   return approvalService.validateReentry(action, () =>
                     executeApprovedAction(action),
                   );
-                // Somebody else's, whose employee they use, is not theirs to leave, nor to take off the list.
-                const owner =
-                  (await ownerTenantOfBot(database, action.botId)) ?? actorId;
+                // Somebody else's, whose employee they use, is not theirs to leave, nor to take off the list. A
+                // folder is always on a computer of the person who shared it with the employee.
+                const owner = action.toolRef.startsWith("host/")
+                  ? actorId
+                  : ((await ownerTenantOfBot(database, action.botId)) ??
+                    actorId);
                 const left =
                   owner === actorId && decidedAt
                     ? await runAsTenant(actorId, () =>

@@ -546,6 +546,10 @@ export function createHandoffDelivery(options: {
                 channelRef: work.threadId,
                 runRef: runId,
                 parentRunRef: work.runId,
+                handedOnBy: {
+                  runId: work.runId,
+                  resumed: work.initiator?.resumed,
+                },
               });
 
           await suppressRunnerCard(async () =>

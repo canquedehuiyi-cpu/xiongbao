@@ -25,6 +25,7 @@ import {
 import { createRunnerTransport } from "../src/computer/runner-transport";
 import { createDatabase } from "../src/db/client";
 import {
+  agentProfiles,
   agents,
   approvalRequests,
   channels,
@@ -38,6 +39,7 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
+import { TEAM_TENANT } from "../src/db/schema/tenant";
 import {
   createDeviceChannel,
   type DispatchTarget,
@@ -50,7 +52,7 @@ import { hostAccessTools } from "../src/host-access/tools";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createDelivery } from "../src/tasks/delivery";
 import { createTaskProjector } from "../src/tasks/projector";
-import { runAsTenant } from "../src/tenant/context";
+import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { chosenFor, writeTakenBack } from "../src/threads/called-off";
 import type { WorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
@@ -1032,6 +1034,30 @@ test("group thread retry after endWaiting closed the row and removeBots dropped 
   expect(here.said).toEqual([]);
 });
 
+/** The employee is somebody else's, who lets everybody use it. */
+const sharedBySomebodyElse = (botId: string) =>
+  asPlatform(async () => {
+    const ownerUserId = `${botId}-owner`;
+    await database.insert(users).values({
+      id: ownerUserId,
+      email: `${ownerUserId}@example.test`,
+      name: "别人",
+    });
+    await database
+      .update(agents)
+      .set({ tenantId: TEAM_TENANT })
+      .where(eq(agents.id, botId));
+    await database.insert(agentProfiles).values({
+      agentId: botId,
+      tenantId: TEAM_TENANT,
+      ownerUserId,
+      title: "助手",
+      roleDescription: "助手",
+      avatarSeed: "x",
+      visibility: "public",
+    });
+  });
+
 /** One computer per person, or each conversation with its own; and a step there on the computer in use. */
 const MODES = [
   [false, false, "device"],
@@ -1088,27 +1114,30 @@ for (const [choose, kind, machine] of [...MODES, FOLDER])
       ]);
     });
 
-for (const [how, refused] of [
-  ["later", "本人选了先不连接电脑"],
-  ["new", "The approved action or resolved target has changed."],
-  ["old", undefined],
-] as const)
-  test(`a colleague's step in a folder on their computer, approved, and then ${how === "later" ? "「暂不」" : how === "new" ? "they go on with another computer" : "they go on with the same one"} where it was handed over: ${refused ? "not carried out, and the colleague goes on to say so" : "carried out"}`, async () => {
-    const here = await world(`handed-folder-${how}`);
-    here.connectHost();
-    here.comesOnline();
-    await here.handedOver();
-    const id = await here.approved(PERSON_INITIATOR, "allow_once", "host");
-    await settle(5);
-    if (how === "later") await here.back.later();
-    else await here.back.goesOn(how);
-    await here.withHostPoller(() => here.turnComes(id));
-    expect(here.hostRan).toEqual(refused ? [] : [COMMAND]);
-    expect(here.said).toEqual([]);
-    expect(here.continued).toEqual([
-      refused ? expect.stringContaining(refused) : expect.any(String),
-    ]);
-  });
+for (const whose of ["their own", "somebody else's, shared with them"])
+  for (const [how, refused] of [
+    ["later", "本人选了先不连接电脑"],
+    ["new", "The approved action or resolved target has changed."],
+    ["old", undefined],
+  ] as const)
+    test(`a colleague's step in a folder on their computer, the colleague ${whose}, approved, and then ${how === "later" ? "「暂不」" : how === "new" ? "they go on with another computer" : "they go on with the same one"} where it was handed over: ${refused ? "not carried out, and the colleague goes on to say so" : "carried out"}`, async () => {
+      const shared = whose !== "their own";
+      const here = await world(`handed-folder-${how}-${shared}`);
+      here.connectHost();
+      here.comesOnline();
+      await here.handedOver();
+      if (shared) await sharedBySomebodyElse(here.botId);
+      const id = await here.approved(PERSON_INITIATOR, "allow_once", "host");
+      await settle(5);
+      if (how === "later") await here.back.later();
+      else await here.back.goesOn(how);
+      await here.withHostPoller(() => here.turnComes(id));
+      expect(here.hostRan).toEqual(refused ? [] : [COMMAND]);
+      expect(here.said).toEqual([]);
+      expect(here.continued).toEqual([
+        refused ? expect.stringContaining(refused) : expect.any(String),
+      ]);
+    });
 
 /*
  * Each conversation with a computer of its own, and that for a folder approved without saying which it was for.

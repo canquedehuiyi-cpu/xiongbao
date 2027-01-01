@@ -1,7 +1,7 @@
 import { type SQL, sql } from "drizzle-orm";
 import { HEARTBEAT_KEY } from "../../../shared/heartbeat";
 import { HEARTBEAT_PREFIX } from "../agents/light-model";
-import type { AuditInitiator } from "../audit";
+import type { AuditInitiator, Resumed } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import type { Database } from "../db/client";
 import {
@@ -425,27 +425,55 @@ export async function momentAgo(handle: Handle, ago: number): Promise<string> {
   return (then as { at: string }).at;
 }
 
+/** When the work of a colleague's turn was asked for: a finished row of the work queue, by that turn. */
+const HANDED_ON = "work.handed-on";
+
+/** What tells when a step was asked for, as it goes along with the step (`QueuedOrigin` in `devices/queue.ts`). */
+type Asked = {
+  runId?: string | undefined;
+  turn?: string | undefined;
+  decidedAt?: string | undefined;
+};
+
 /**
  * When a step was asked for: when its turn began, or the one that turn is still part of (`turn`), or when the
  * person last had it go on ({@link Work} `decidedAt`), which may be a while before the turn that goes on
- * finds its conversation free. Not when it
+ * finds its conversation free. What a colleague was handed was asked for in the turn that handed it on
+ * ({@link handedOn}), however long it waited for the colleague to begin. Not when it
  * turns up at the computer: it may have been looked at for a while on its way there, and what they did
  * meanwhile counts. In the frame of the person whose turn it is.
  */
 export async function askedAt(
   handle: Handle,
-  {
-    runId,
-    turn,
-    decidedAt,
-  }: { runId?: string | undefined; turn?: string; decidedAt?: string },
+  { runId, turn, decidedAt }: Asked,
 ): Promise<string> {
+  const turns = sql`(${runId ?? ""}, ${turn ?? ""})`;
   const [asked] = await handle.execute<{ at: string }>(sql`
     select coalesce(
       ${decidedAt ?? null}::text::timestamptz,
-      (select min(created_at) from ${threadRuns} where ${threadRuns.id} in (${runId ?? ""}, ${turn ?? ""})),
+      least(
+        (select min(created_at) from ${threadRuns} where ${threadRuns.id} in ${turns}),
+        (select min(finished_at) from ${workItems} where kind = ${HANDED_ON} and key in ${turns})),
       clock_timestamp())::text as at`);
   return (asked as { at: string }).at;
+}
+
+/** A colleague takes on, with the turn `runId`, what this turn handed them. In the person's own frame. */
+export async function handedOn(
+  handle: Handle,
+  tenantId: string,
+  runId: string,
+  by: { runId: string; resumed?: Resumed | undefined },
+): Promise<void> {
+  const asked = await askedAt(handle, {
+    runId: by.runId,
+    turn: by.resumed?.turn,
+    decidedAt: by.resumed?.at,
+  });
+  await handle.execute(sql`
+    insert into ${workItems} (tenant_id, kind, key, finished_at, payload)
+    values (${tenantId}, ${HANDED_ON}, ${runId}, ${moment(asked)}, '{}'::jsonb)
+    on conflict (kind, key) do nothing`);
 }
 
 /** What had arranged a turn, in one word: a goal, a routine, an automation's firing, a crew's run, a heartbeat. */
