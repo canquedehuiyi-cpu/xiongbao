@@ -1,7 +1,9 @@
 import {
   and,
   asc,
+  desc,
   eq,
+  gt,
   isNotNull,
   isNull,
   ne,
@@ -95,6 +97,10 @@ export const TURN_OF_ANOTHERS_EMPLOYEE =
 
 export const TURN_WITHOUT_ITS_HIRER =
   "之前排队的这件活一直没有开始，已经作废：外部员工只归招它的人用，招它的人不在这个群里。";
+
+/** 转交给它的活，第一次没做成、第二次才排下的：可能已经做了一部分，先请本人核对。 */
+export const HOP_OF_ANOTHERS_EMPLOYEE =
+  "转交出去的这件活还没做完，停在这里，不会自己接着做：外部员工只归招它的人用，现在不再公开给团队。可能已经做了一部分，请先核对，需要的话再重新交代。";
 
 /**
  * 外部员工以前能公开给团队（`team-bots/return-members-bots.ts`），同事找它、还排着的活作废，答哪些人名下有要说的，上次没
@@ -193,6 +199,8 @@ export type DroppedTurn = {
   text: string;
   /** 他自己在卡上催的、系统替他催的那一轮，不是谁在对话里问的。 */
   ownRoundOf?: string;
+  /** 这位员工在这个对话里最近一件真的开始过的活，是什么时候排下的。 */
+  begunAt?: Date;
 };
 
 /** `createDroppedTurnNotices` 的 `giveUpCard`。已经换人接手的卡不动，已经接下、做过一些的也不动。 */
@@ -207,6 +215,7 @@ export const endFollowedCard =
       threadId,
       turnId,
       runRef,
+      begunAt,
     }: DroppedTurn & { runRef: string },
     why: string,
   ): Promise<void> => {
@@ -218,6 +227,8 @@ export const endFollowedCard =
     });
     if (!card?.tracked || card.acceptedAt || card.status === "awaiting_review")
       return;
+    // 招它的人不在的群里，活在他名下做，问的人这张卡记不下「接下」：开卡以后开始过的，就是做过一些。
+    if (begunAt && begunAt >= card.createdAt) return;
     await delivery.runEnded(tenantId, card.id, {
       // 排上队的那一轮已经记过一次结束，再记它就写不上原因了。
       runId: `acp-dropped-${turnId}`,
@@ -297,6 +308,31 @@ export function createDroppedTurnNotices(deps: {
         .limit(1);
       return open.length > 0;
     });
+  const lastBegun = ({
+    tenantId,
+    agentId,
+    threadId,
+  }: Pick<DroppedTurn, "tenantId" | "agentId" | "threadId">) =>
+    runAsTenant(tenantId, async () => {
+      const [begun] = await database
+        .select({ at: acpTurns.createdAt })
+        .from(acpTurns)
+        .where(
+          and(
+            eq(acpTurns.tenantId, tenantId),
+            eq(acpTurns.agentId, agentId),
+            eq(acpTurns.threadId, threadId),
+            // 做到一半被停下的也是 cancelled，电脑那边来过内容。
+            or(
+              notInArray(acpTurns.status, ["queued", "cancelled"]),
+              gt(acpTurns.lastSeq, 0),
+            ),
+          ),
+        )
+        .orderBy(desc(acpTurns.createdAt))
+        .limit(1);
+      return begun ? { begunAt: begun.at } : {};
+    });
   const waiting = new Set<string>();
   const again = (tenantId: string, times: number) => {
     if (times === 0 || waiting.has(tenantId)) return;
@@ -344,13 +380,14 @@ export function createDroppedTurnNotices(deps: {
       };
       try {
         // 群里问的，卡在问的人那里，招它的人当时在群里的就在他那里。
-        const over = notTheirs && !(await stillAtIt(row));
+        const over =
+          notTheirs && !(await stillAtIt(row)) && (await lastBegun(row));
         if (runRef)
           for (const holder of new Set([askedBy, tenantId])) {
             await deps.closeCard(holder, runRef);
             if (over)
               await deps.giveUpCard?.(
-                { ...turn, tenantId: holder, runRef },
+                { ...turn, ...over, tenantId: holder, runRef },
                 text,
               );
           }
