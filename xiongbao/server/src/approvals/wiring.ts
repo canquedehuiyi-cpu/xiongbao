@@ -3,8 +3,7 @@ import type { HeadlessTool } from "@xiongbao/toolkit/headless-tools";
 import type { IntelligenceLike } from "@xiongbao/toolkit/run-turn";
 import {
   type RunAssertion,
-  readRunAssertion,
-  runAssertionIn,
+  readApprovedRunAssertion,
 } from "../agents/callback-token";
 import type { AgentProfileStore } from "../agents/profile-store";
 import type { AgentActor } from "../agents/profile-types";
@@ -21,6 +20,7 @@ import {
   type PersonQuestion,
 } from "./questions";
 import { createApprovalService } from "./service";
+import { signedRunOf } from "./signed-run";
 import {
   type ApprovalDecision,
   ApprovalRefusedError,
@@ -142,23 +142,16 @@ export function createServerApprovalService(deps: {
       open: async (action) => {
         const request = await storedApprovals.open(action);
         if (request.status === "pending") {
-          const carried = runAssertionIn(action.continuation?.forwardedProps);
-          const signed =
-            carried === undefined
-              ? null
-              : readRunAssertion(carried, config.keyEncryptionKey);
-          const run =
-            signed &&
-            signed.actorId === action.actorId &&
-            signed.botId === action.botId
-              ? signed
-              : {
-                  actorId: action.actorId,
-                  botId: action.botId,
-                  runId: action.runId,
-                  threadId: action.threadId,
-                  depth: 0,
-                };
+          // Kept with the turn, which may have begun long ago: one a person answered goes on and asks again.
+          const run = signedRunOf(action, (carried) =>
+            readApprovedRunAssertion(carried, config.keyEncryptionKey),
+          ) ?? {
+            actorId: action.actorId,
+            botId: action.botId,
+            runId: action.runId,
+            threadId: action.threadId,
+            depth: 0,
+          };
           const source = await sourceForCoordinationRun(run);
           const botName = source
             ? ((

@@ -245,6 +245,15 @@ export function createApprovalResumeTick(deps: {
     id: string;
     text: string;
   }) => Promise<unknown>;
+  /**
+   * Says what a colleague's turn came to where its work was asked for: the thread it ran in belongs to no
+   * conversation (`agents/handoff-home.ts`). Nothing for any other turn.
+   */
+  tellAsker?: (input: {
+    action: ApprovalAction;
+    key: string;
+    text: string;
+  }) => Promise<void>;
   approvalContinuationRunner: TurnRunner;
   channelStore: ChannelStore;
   actorFor: (ownerUserId: string) => Promise<AgentActor>;
@@ -824,6 +833,22 @@ export function createApprovalResumeTick(deps: {
                       kind: "reply",
                     });
                 });
+              }
+              if (!source && !waitingOn) {
+                const text =
+                  failure === undefined
+                    ? outcome.replyText && replyShown(outcome)
+                    : failedAfterStart instanceof AccountCutError
+                      ? failure
+                      : CONTINUATION_FAILED;
+                if (text)
+                  await tell("asker", async () =>
+                    deps.tellAsker?.({
+                      action: request.action,
+                      key: approvalId,
+                      text,
+                    }),
+                  );
               }
               // A crew's step or a routine run waiting on this decision now waits on what its turn stopped
               // for: another request, or (the routine run) its person at the computer, whose answer looks
