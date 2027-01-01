@@ -47,6 +47,7 @@ import {
 } from "../work/queue";
 import { forEveryone, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import {
+  DROPPED_TURN,
   type DroppedTurn,
   HOP_OF_CHANGED_COMPUTER,
   TURN_OF_REMOVED_COMPUTER,
@@ -57,6 +58,8 @@ import type { AcpClosedTurn, AcpRelay } from "./acp/relay";
 import {
   ACTIVE_ACP_TURN_STATUSES,
   acpPromptOf,
+  CUT_MARKS,
+  cutMark,
   FINAL_ACP_TURN_STATUSES,
   isFinalAcpTurnStatus,
   oneAtATimeFor,
@@ -275,15 +278,33 @@ const interimOf = (hop: { key: string } | undefined, runRef: string): SQL =>
     ? eq(workItems.key, relayKey(hop.key))
     : sql`${workItems.payload}->>'owes' = ${runRef}`;
 
+/** What is said of a turn that was dropped (`text`), where an earlier try of its hop may have done some of it. */
+const droppedOf = (text: string, triedBefore: boolean): string =>
+  !triedBefore
+    ? text
+    : text === TURN_OF_REMOVED_COMPUTER
+      ? HOP_OF_CHANGED_COMPUTER
+      : QUEUED_CUT_REASON;
+
+/** Says what was dropped of this person's and not yet told (`createDroppedTurnNotices`). Once, whoever asks. */
+type TellDropped = ((tenantId: string) => Promise<void>) | undefined;
+
 /**
  * Ends a hop whose work an external employee goes on with, and puts on its way what is said of that, in one
  * step: whoever brings home what comes of it (`handedWorkComesBack`) finds the hop open, or both. So that
  * sentence never follows the answer, and what it promises is known to be owed (`owes`, by which run) until it
- * is brought home, also where the server goes in between (`bringHomeWhatIsOwed`).
+ * is brought home, also where the server goes in between (`bringHomeWhatIsOwed`). Dropped by then, with its
+ * computer or its account, it does not go on, and its notice says so.
  */
 const endsOwingFrom =
-  (database: Database) =>
   ({
+    database,
+    tellDropped,
+  }: {
+    database: Database;
+    tellDropped?: TellDropped;
+  }) =>
+  async ({
     work,
     key,
     owner,
@@ -295,12 +316,33 @@ const endsOwingFrom =
     owner: string;
     runId: string;
     text: string;
-  }): Promise<boolean> =>
-    database.transaction(async (transaction) => {
+  }): Promise<boolean> => {
+    let dropped = false;
+    const ended = await database.transaction(async (transaction) => {
       const queue = createWorkQueue(transaction as unknown as Database);
       const kind = HANDOFF_KIND;
-      if (!(await queue.finish({ kind, key, owner, reason: null })))
-        return false;
+      // Held until this is written down: dropped after that, the notice finds the hop over, and this line.
+      const [turn] = await transaction
+        .select({ prompt: acpTurns.prompt })
+        .from(acpTurns)
+        .where(
+          and(
+            eq(acpTurns.tenantId, work.actorId),
+            sql`${acpTurns.prompt}->>'runRef' = ${runId}`,
+          ),
+        )
+        .orderBy(desc(acpTurns.createdAt))
+        .limit(1)
+        .for("share");
+      const prompt = turn && acpPromptOf(turn);
+      dropped = prompt?.dropped === true;
+      const reason = dropped
+        ? droppedOf(
+            prompt?.computerRemoved ? TURN_OF_REMOVED_COMPUTER : DROPPED_TURN,
+            runId !== handoffRunId(key, 1),
+          )
+        : null;
+      if (!(await queue.finish({ kind, key, owner, reason }))) return false;
       const [home] = await transaction
         .select({ key: workItems.key })
         .from(workItems)
@@ -308,9 +350,13 @@ const endsOwingFrom =
           and(eq(workItems.kind, kind), eq(workItems.key, relayKey(runId))),
         )
         .limit(1);
-      if (!home) await offerAnswerHome(queue, work, key, text, { owes: runId });
+      if (!home && !dropped)
+        await offerAnswerHome(queue, work, key, text, { owes: runId });
       return true;
     });
+    if (dropped) await tellDropped?.(work.actorId);
+    return ended;
+  };
 
 /**
  * Says that an external employee's waiting turn was given up, where it was asked: for work handed to
@@ -334,11 +380,7 @@ export const sayWhereTurnWasAsked =
           ? hop.nth > 1
           : found.card !== undefined &&
             (await failedBefore(database, found.card));
-        const why = !triedBefore
-          ? text
-          : text === TURN_OF_REMOVED_COMPUTER
-            ? HOP_OF_CHANGED_COMPUTER
-            : QUEUED_CUT_REASON;
+        const why = droppedOf(text, triedBefore);
         if (hop) {
           await database
             .update(workItems)
@@ -641,7 +683,12 @@ const closesCard =
     );
     // Handed in already: what was made for it stays.
     if (card && card.status !== "awaiting_review")
-      await board?.finished({ tenantId, runRef, failed });
+      await board?.finished({
+        tenantId,
+        runRef,
+        failed,
+        ...(failed ? { onlyUnsettled: true } : {}),
+      });
   };
 
 /**
@@ -678,8 +725,9 @@ const closesUnfollowed = (deps: {
 export const bringHomeWhatIsOwed = (deps: {
   database: Database;
   board?: Pick<TaskProjector, "finished"> | undefined;
+  tellDropped?: TellDropped;
 }) => {
-  const { database } = deps;
+  const { database, tellDropped } = deps;
   const closes = closesUnfollowed(deps);
   return async (): Promise<number> => {
     // Everybody's: which work it is and how it ended, no more. What follows is done in each person's own frame.
@@ -691,6 +739,7 @@ export const bringHomeWhatIsOwed = (deps: {
           runRef: sql<string>`${workItems.payload}->>'owes'`,
           status: acpTurns.status,
           failed: sql<boolean>`coalesce((${acpTurns.prompt}->>'failed')::boolean, false)`,
+          dropped: sql<boolean>`coalesce(${cutMark} in (${CUT_MARKS.untold}, ${CUT_MARKS.told}), false)`,
         })
         .from(workItems)
         .innerJoin(
@@ -710,9 +759,10 @@ export const bringHomeWhatIsOwed = (deps: {
         )
         .limit(50),
     );
-    for (const { key, failed, ...turn } of owed) {
+    for (const { key, failed, dropped, ...turn } of owed) {
       const { tenantId } = turn;
-      await closes({ ...turn, ...(failed ? { failed } : {}) });
+      if (dropped) await tellDropped?.(tenantId);
+      else await closes({ ...turn, ...(failed ? { failed } : {}) });
       // Also where nothing is said of it, its person having stopped it.
       await runAsTenant(tenantId, () =>
         database
@@ -792,6 +842,7 @@ const lastTry = async (
     said,
     /** That try went wrong by itself: the hop goes on, or says so. */
     wentWrong: wrong && !said,
+    dropped: dropped === true,
     /** Whoever followed it may be about to say how it ended. */
     justOver: last.justOver,
   };
@@ -806,8 +857,9 @@ const lastTry = async (
 const givenUpAfter = (deps: {
   database: Database;
   board?: Pick<TaskProjector, "finished"> | undefined;
+  tellDropped?: TellDropped;
 }) => {
-  const { database } = deps;
+  const { database, tellDropped } = deps;
   const comesBack = handedWorkComesBack(database);
   const closes = closesCard(deps);
   return async (
@@ -818,8 +870,13 @@ const givenUpAfter = (deps: {
     { atWork }: { atWork: boolean },
   ): Promise<"said" | "done" | "soon" | false> => {
     const last = await lastTry(database, work, runIds, key);
-    if (!last || last.wentWrong) return false;
+    if (!last) return false;
     const { runRef, done } = last;
+    if (last.wentWrong) {
+      if (!atWork) await closes(work.actorId, runRef, true);
+      return false;
+    }
+    if (last.dropped) await tellDropped?.(work.actorId);
     if (!last.said) {
       if (!last.open && !atWork) {
         if (last.justOver) return "soon";
@@ -974,6 +1031,7 @@ export async function startHandoffDelivery(deps: {
   hopWaitsMs?: number;
   /** Overridden by tests: {@link OWED_EVERY_MS}. */
   owedEveryMs?: number;
+  tellDropped?: TellDropped;
   startup?: Pick<StartupScope, "acquire" | "acquireSync">;
 }): Promise<WorkOfferedListener> {
   const {
@@ -1004,7 +1062,7 @@ export async function startHandoffDelivery(deps: {
     answerGone: answerGoneFrom(database),
     computerChanged: hopComputerChangedFrom(database),
     alreadyAtIt: alreadyAtItFrom(deps),
-    endsOwing: endsOwingFrom(database),
+    endsOwing: endsOwingFrom(deps),
     comesBack: ({ actorId, runId, text }) =>
       comesBack({ tenantId: actorId, runRef: runId, text }),
     givenUpAfter: givenUpAfter(deps),

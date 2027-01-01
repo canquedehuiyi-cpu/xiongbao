@@ -7053,6 +7053,7 @@ await startupLifecycle.run(async (startup) => {
         modelNotConnected(database, agentId, deploymentCredential),
       hold: holdConversation,
       say: sayWhereAsked,
+      tellDropped: async (tenantId) => tellDroppedTurns?.(tenantId),
       startup,
     });
   }
