@@ -64,6 +64,7 @@ import { workingFrom } from "../tenant/working-since";
 import {
   arrangementOf,
   calledOff,
+  handedOnSince,
   movedOff,
   removedSince,
 } from "../threads/called-off";
@@ -1250,6 +1251,19 @@ export function createApprovalResumeTick(deps: {
                 )
                   throw new ApprovalRefusedError(
                     "批准以后，本人移除了批准时用的那台电脑，这个批准不再算数。",
+                  );
+                // What they approved before another account had it is not made up for now that it is back.
+                if (
+                  decidedAt &&
+                  (machine || onTheirComputer(action, deps.machine)) &&
+                  (await runAsTenant(action.actorId, () =>
+                    handedOnSince(database, action.actorId, machine, decidedAt),
+                  ))
+                )
+                  throw new ApprovalRefusedError(
+                    machine
+                      ? "批准以后，批准时用的那台电脑改连过别的账号，这个批准不再算数。"
+                      : "批准以后，本人的电脑改连过别的账号，不能确定是不是批准时用的那台，这个批准不再算数。",
                   );
                 return approvalService.validateReentry(action, () =>
                   executeApprovedAction(action),

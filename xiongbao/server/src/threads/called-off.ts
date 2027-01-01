@@ -131,6 +131,7 @@ const TAKEN_BACK = "work.taken-back";
  * left the one it had used for another (`left`), which going on with the same one again does not hide: once
  * for the conversation, and once for each computer that was not the one they went on with (`/<deviceId>`).
  * `removed`: a computer, which may be paired again ({@link removedSince}).
+ * `handed`: a computer that was another account's in between ({@link handedOnSince}).
  */
 type Scope =
   | `bot:${string}`
@@ -141,6 +142,7 @@ type Scope =
   /** The computer a conversation goes on with, where each has one of its own ({@link chosenFor}). */
   | `moved:${string}`
   | `removed:${string}`
+  | `handed:${string}`
   | `goal:${string}`
   | `routine:${string}`
   | `automation:${string}`
@@ -210,6 +212,26 @@ export async function removedSince(
     select 1 from ${workItems}
     where tenant_id = ${tenantId} and kind = ${TAKEN_BACK}
       and key = ${keyOf(tenantId, `removed:${deviceId}`)} and finished_at >= ${moment(since)}`);
+  return mark !== undefined;
+}
+
+/**
+ * Whether this computer was connected to another account since then, and came back. Where the approval does
+ * not say which computer it was for: whether any of theirs was, as it may have been that one.
+ */
+export async function handedOnSince(
+  handle: Handle,
+  tenantId: string,
+  deviceId: string | undefined,
+  since: Moment,
+): Promise<boolean> {
+  const handed = keyOf(tenantId, `handed:${deviceId ?? ""}`);
+  const [mark] = await handle.execute(sql`
+    select 1 from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK}
+      and ${deviceId ? sql`key = ${handed}` : sql`starts_with(key, ${handed}::text)`}
+      and finished_at >= ${moment(since)}
+    limit 1`);
   return mark !== undefined;
 }
 

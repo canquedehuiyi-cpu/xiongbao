@@ -976,11 +976,21 @@ export function createDeviceStore(
             !samePerson ||
             elsewhere ||
             (input.openAccount !== undefined && input.openAccount !== account)
-          )
+          ) {
             await dropWaiting(transaction, {
               tenantId: code.tenantId,
               deviceId: input.deviceId,
             });
+            // Nor what they had approved by then. One that is new here had nothing approved for it, and
+            // one they removed says so itself.
+            if (listed)
+              await writeTakenBack(
+                transaction,
+                code.tenantId,
+                `handed:${input.deviceId}`,
+                { why: "moved" },
+              );
+          }
           /*
            * Spent or expired codes are refused the same way and for the same reason: a code that reads
            * `expired` is a hint that the format was right, which is a hint nobody outside needs.
