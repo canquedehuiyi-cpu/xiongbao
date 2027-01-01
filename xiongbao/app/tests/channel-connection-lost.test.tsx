@@ -1713,6 +1713,37 @@ for (const then of ["再打一句", "通话里又交代一件", "按了卡片上
     }
   }, 30_000);
 
+test("问服务器的时候，排着的一句被别的窗口接过去发了，还没通知到这一页：这边不再发一遍", async () => {
+  const page = open();
+  await refusedWithOneBehind(page);
+  const heard = Promise.withResolvers<object>();
+  let asked = 0;
+  taken = () => {
+    asked += 1;
+    return heard.promise;
+  };
+  const keyOf = (text: string) =>
+    Object.keys(localStorage).find((name) =>
+      localStorage.getItem(name)?.includes(text),
+    ) as string;
+  // 前一句在别的窗口里收了尾，这一页去问能不能发下一句。
+  anotherWindow(keyOf("把报价发给客户"), null);
+  await waitFor(() => expect(asked).toBeGreaterThan(0));
+  const key = keyOf("发完把合同也寄给他");
+  const row = JSON.parse(localStorage.getItem(key) as string);
+  localStorage.setItem(
+    key,
+    JSON.stringify({
+      ...row,
+      message: { ...row.message, status: "sending", sentAs: ["sent-there"] },
+      holder: { page: "another-window", at: Date.now() },
+    }),
+  );
+  heard.resolve({});
+  await settle(1_000);
+  expect(runs).toHaveLength(1);
+}, 15_000);
+
 /** 排着的一句在等别的窗口重发的那一句。 */
 async function waitingElsewhere(page: ReturnType<typeof open>) {
   await refusedWithOneBehind(page);

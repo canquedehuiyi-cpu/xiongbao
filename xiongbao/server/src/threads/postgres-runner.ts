@@ -14,6 +14,7 @@ import {
 } from "@copilotkit/runtime/v2";
 import { COMMAND_TIMEOUT_MS } from "@xiongbao/shared/computer-tool-words";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
+import type { AskedTool } from "@xiongbao/toolkit/run-turn";
 import { stampTimingEvent } from "@xiongbao/toolkit/runtime/agents";
 import { and, asc, desc, eq, gt, inArray, lt, ne, or, sql } from "drizzle-orm";
 import {
@@ -1851,7 +1852,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       failed: boolean,
       thrown?: unknown,
       tenantId = tenant,
-      unbegun?: { notBegun: boolean; earlier: boolean },
+      unbegun?: { notBegun: boolean; earlier: boolean; meanwhile: boolean },
     ) =>
       this.delivery.runEnded(tenantId, taskId, {
         runId,
@@ -1893,35 +1894,51 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const brokeAtComputer =
         failed && carried?.atComputer === true && !wasStopped(runId);
       // As `passwords/resume.ts` tells it in the conversation: of this work, and of all before it.
-      const got = (ever: boolean) =>
-        runAsTenant(tenant, async () =>
+      const got = (ever: boolean, others: readonly AskedTool[] = []) =>
+        runAsTenant(tenant, () =>
           gotTo(this.database, [
             ...askedBeforeWait(
               request.input.messages,
               request.input.context,
               ever,
             ),
-            // And while it waited, told to by its person in the meantime.
-            ...(ever && carried?.stopped
-              ? await askedInOtherTurns(this.database, {
-                  threadId,
-                  stopped: carried.stopped,
-                  runId,
-                  stored: () => this.peekMessages(threadId),
-                })
-              : []),
+            ...others,
             ...toolsAsked(events),
           ]),
         );
       const otherRounds = async (done?: string | null) => {
         if (rounds.length === 0) return;
         const notBegun = brokeAtComputer && (await got(false)) === "not begun";
-        const earlier = notBegun && (await got(true)) === "unclear";
+        const stoppedAt = carried?.stopped;
+        // And while it waited, told to by its person in the meantime.
+        const others =
+          notBegun && stoppedAt
+            ? await runAsTenant(tenant, () =>
+                askedInOtherTurns(this.database, {
+                  threadId,
+                  stopped: stoppedAt,
+                  known: request.input.messages,
+                  runId,
+                  stored: () => this.peekMessages(threadId),
+                }),
+              )
+            : [];
+        const meanwhile =
+          notBegun &&
+          (await runAsTenant(tenant, () =>
+            gotTo(
+              this.database,
+              others.filter(({ late }) => late),
+            ),
+          )) === "unclear";
+        const earlier =
+          notBegun && (meanwhile || (await got(true, others)) === "unclear");
         for (const round of rounds)
           if (round.taskId !== done)
             await roundEnded(round.taskId, failed, thrown, round.tenantId, {
               notBegun,
               earlier,
+              meanwhile,
             });
       };
       if (followed) {

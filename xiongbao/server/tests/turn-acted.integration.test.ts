@@ -35,6 +35,7 @@ import { users } from "../src/db/schema";
 import { mcpServers, mcpTools } from "../src/db/schema/plugins";
 import { toolNameFor } from "../src/plugins/store-helpers";
 import {
+  askedInOtherTurns,
   changesNothing,
   type GotTo,
   gotTo,
@@ -597,6 +598,103 @@ test("查不到工具会不会改东西的，按可能动过手算", async () =>
   } as unknown as typeof database;
   expect(await gotTo(broken, [{ name: app("search") }])).toBe("unclear");
 });
+
+test.each([
+  ["编号各不相同", 20_000, false],
+  ["编号每一轮都从头编起，答的都一样", 10, true],
+  ["编号每一轮都从头编起，答的各不一样", 10, false],
+  ["编号全都一样，答的各不一样", 1, false],
+])(
+  "对话里有两万步，%s：一眼就查完，不把整台服务器占住",
+  async (_, ids, same) => {
+    const calls = Array.from({ length: 20_000 }, (_, step) => ({
+      runId: `r${Math.floor(step / 10)}`,
+      at: Math.floor(step / 10),
+      step,
+      id: `call_${step % ids}`,
+      content: same ? "登录页" : `第 ${step} 页`,
+    }));
+    // 每一轮带进来他的一句话，第 1000 轮那一句交代的是手上这件活。
+    const said = (at: number) => `u${at}`;
+    const answers = [
+      calls.flatMap((call) => [
+        ...(call.step % 10 === 0
+          ? [
+              {
+                ...call,
+                id: null,
+                type: EventType.RUN_STARTED,
+                brought: [said(call.at)],
+                said: [said(call.at)],
+              },
+            ]
+          : []),
+        {
+          ...call,
+          type: EventType.TOOL_CALL_START,
+          name: "computer_snapshot",
+        },
+        { ...call, type: EventType.TOOL_CALL_RESULT },
+      ]),
+      [],
+    ];
+    const query = (rows: object[] | undefined): object =>
+      Object.assign(
+        Promise.resolve(rows),
+        Object.fromEntries(
+          ["from", "innerJoin", "where", "orderBy", "limit"].map((part) => [
+            part,
+            () => query(rows),
+          ]),
+        ),
+      );
+    const stored = calls.flatMap(({ step, id, content }) => [
+      {
+        id: `a-${step}`,
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          {
+            id,
+            type: "function",
+            function: { name: "computer_snapshot", arguments: "{}" },
+          },
+        ],
+      },
+      {
+        id: `t-${step}`,
+        role: "tool",
+        toolCallId: id,
+        content,
+      },
+    ]) as Message[];
+    const from = performance.now();
+    const asked = await askedInOtherTurns(
+      { select: () => query(answers.shift()) } as unknown as typeof database,
+      {
+        threadId: "t",
+        stopped: {
+          runId: "r1000",
+          toolCallId: "call_0",
+          toolName: "computer_snapshot",
+        },
+        known: [
+          { id: said(999), role: "user", content: "看看昨天的订单" },
+          { id: "a", role: "assistant", content: "看过了。" },
+          { id: said(1000), role: "user", content: "把报价发给客户" },
+        ],
+        runId: undefined,
+        stored: () => stored,
+      },
+    );
+    // 一步一步去整份里找，要几秒到十几秒；这里几十毫秒。
+    expect(performance.now() - from).toBeLessThan(2_000);
+    expect(asked).toHaveLength(calls.length);
+    expect(asked.filter(({ late }) => late)).toHaveLength(10_000);
+    expect(asked.every(({ name }) => changesNothing(name))).toBe(true);
+  },
+  60_000,
+);
 
 /** 做成了就算可能改动了什么的，说不准的也在这里。 */
 const ACTS = new Set([

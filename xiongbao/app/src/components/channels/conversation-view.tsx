@@ -545,13 +545,15 @@ export function ConversationView({
   const held = useSyncExternalStore(watchUnsent, waitsForOne, () => false);
   /** Send what is in line, if nothing is in its way now. */
   const drain = useCallback(() => {
+    // The server may have taken a while to answer: another window may have taken one of these over since.
+    mirror();
     if (inFlightRef.current || waitsForOne()) return;
     const next = apply({ type: "settle" });
     if (!next.run) {
       return;
     }
     void send(next.run, next.restoreIfRunFails).catch(() => undefined);
-  }, [apply, send, waitsForOne]);
+  }, [apply, mirror, send, waitsForOne]);
 
   useEffect(() => {
     if (inFlight || disabled) return;
