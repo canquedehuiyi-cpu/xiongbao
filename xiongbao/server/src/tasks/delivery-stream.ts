@@ -7,6 +7,7 @@
  */
 import type { BaseEvent, Message, RunAgentInput } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
+import { SUBAGENT_TOOL } from "@xiongbao/shared/subagent";
 import type { AskedTool } from "@xiongbao/toolkit/run-turn";
 import { askedPerson } from "../agents/ask-end";
 import { answerFailed } from "../learning/tool-outcome";
@@ -66,6 +67,11 @@ export function toolsAsked(events: readonly BaseEvent[]): AskedTool[] {
 export const SUMMARISED_AWAY = "(summarised away)";
 
 /**
+ * 和停下来等他的那一步同一口气叫的，一般还没有轮到。子代理不排队：一叫就开始做了，只是答复没等到（`agents/subagent.ts`）。
+ */
+export const startsAtOnce = (tool: string): boolean => tool === SUBAGENT_TOOL;
+
+/**
  * 请本人来以前叫过的工具：接着做的一轮带着整段对话，停下以前做过什么都在里面。只要这件活的（`work-began.ts`）；
  * `ever` 要整段对话的，别的活也在内。
  */
@@ -92,11 +98,11 @@ export function askedBeforeWait(
       });
     }
   }
-  // 和停下来等的那一步同一口气叫的，没有轮到。
   const last = messages.findLast(({ role }) => role === "assistant");
   if (last?.role === "assistant")
-    for (const { id } of last.toolCalls ?? [])
-      if (asked.get(id)?.result === undefined) asked.delete(id);
+    for (const { id, function: tool } of last.toolCalls ?? [])
+      if (asked.get(id)?.result === undefined && !startsAtOnce(tool.name))
+        asked.delete(id);
   return [
     ...(summarised ? [{ name: SUMMARISED_AWAY }] : []),
     ...asked.values(),

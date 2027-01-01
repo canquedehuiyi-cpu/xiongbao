@@ -143,6 +143,7 @@ import {
   type Sending,
   type Settled,
   sendUnsent,
+  turnTakenOver,
   turnWentThrough,
   type UnsentMessage,
   type UnsentPlace,
@@ -610,6 +611,8 @@ function notCarriedOn(error: unknown, status: number): string {
     why ? `：${why}` : `（HTTP ${status}）`
   }。先看看做到哪了，要它接着做就说一句「继续」。`;
 }
+const STOPPED_UNHEARD =
+  "你按了停止，服务器一直没有回音，还不知道员工收到没有。连上以后会自己确认，先不用重发。";
 const LEFT_ON_A_STEP =
   "断线的时候员工停在这一步上，没有接着做。先看看做到哪了，要它接着做就说一句「继续」。";
 
@@ -1427,9 +1430,12 @@ export function ChannelChat({
    * is over, so what is typed meanwhile waits for it rather than cutting it off, and then what it wrote
    * is read. `lost` from the moment the connection goes until the server has answered: nothing is said of
    * it yet, and nothing else is sent in between.
+   *
+   * `elsewhere` is a turn that is not this screen's, with something queued here behind it: sent again from
+   * another window, or handed to another coworker. Nothing is said of it, but it is not cut off either.
    */
   const [following, setFollowing] = useState<
-    "taken" | "asking" | "lost" | null
+    "taken" | "asking" | "lost" | "elsewhere" | null
   >(null);
   const followingRef = useRef(following);
   followingRef.current = following;
@@ -1517,9 +1523,13 @@ export function ChannelChat({
         follow(
           settled.taken.length > 0 || now === "taken" ? "taken" : "asking",
         );
+      else if (settled.elsewhere) follow(now ?? "elsewhere");
       else if (
         now !== null &&
-        (settled.idle || (now !== "taken" && awaited.current.size === 0))
+        (settled.idle ||
+          (now !== "taken" &&
+            now !== "elsewhere" &&
+            awaited.current.size === 0))
       )
         follow(null);
       if (settled.missing.length > 0) takeOut(settled.missing);
@@ -1528,7 +1538,8 @@ export function ChannelChat({
       const begun = turnsBegun.current;
       if (settled.idle && (now !== null || settled.taken.length > 0))
         void readAgain().then((read) => {
-          if (read && now !== null) return afterLost(begun);
+          if (read && now !== null && now !== "elsewhere")
+            return afterLost(begun);
         });
       const unheard = unheardError.current;
       if (unheard === null || unheard.settled || answered.length === 0 || !ours)
@@ -1759,6 +1770,8 @@ export function ChannelChat({
     let arrived = false;
     /** It ended on something that is put to the person. */
     let interrupted = false;
+    /** It was called off before its end: by the person's Stop, or for what was said from somewhere else. */
+    let calledOff = false;
     let stranded = false;
     let missed: SendFailureError | null = null;
     /** The Bot said or did something in this turn. Not read off the messages: others' arrive meanwhile. */
@@ -1791,9 +1804,9 @@ export function ChannelChat({
       },
       onRunFinishedEvent: ({ event }) => {
         over = true;
-        interrupted =
-          (event as { outcome?: { type?: unknown } }).outcome?.type ===
-          "interrupt";
+        const end = (event as { outcome?: { type?: unknown } }).outcome?.type;
+        interrupted = end === "interrupt";
+        calledOff = end === "cancelled";
       },
       onRunErrorEvent: ({ event }) => {
         over = true;
@@ -1842,8 +1855,15 @@ export function ChannelChat({
       });
       setRunError(NOT_SENT);
     }
-    // The stream closed with the run still going, and nothing said so: the server, or a proxy, hung up.
-    if (!over) missed = turnFailed(CONNECTION_LOST, undefined, onServer, false);
+    /*
+     * The stream closed with the run still going, and nothing said so: the server, or a proxy, hung up. Or
+     * before it had said a word of the run, the first of this turn or a later one: that is how the server ends
+     * what is open when a sign-in ends, and the run may be going on there, or never have been begun.
+     */
+    if (!over || (started && !arrived && missed === null)) {
+      stranded = onServer && !arrived;
+      missed = turnFailed(CONNECTION_LOST, undefined, onServer, false);
+    }
     /*
      * `fail` below hears a connection go in the first run of a turn only, and only while this screen is open.
      * A turn that breaks off later has broken off all the same, unless the person stopped it.
@@ -1862,6 +1882,22 @@ export function ChannelChat({
         : { text: unnoticed.message, stranded, heard: saidBy(target.messages) };
       setRunError(unnoticed.message);
       if (unnoticed.httpStatus === 401) void checkSession();
+    }
+    /*
+     * Stopped before the server had said a word of it: it may never have left this browser, and then the
+     * only place that has the person's words is this screen, until the next reload. Asked after like one
+     * whose connection went.
+     */
+    if (stoppedByPerson.current && !onServer && turnFailure.current === null) {
+      turnFailure.current = new SendFailureError(STOPPED_UNHEARD, {
+        outcome: "unknown",
+      });
+      unheardError.current = {
+        text: STOPPED_UNHEARD,
+        stranded: false,
+        heard: saidBy(target.messages),
+      };
+      setRunError(STOPPED_UNHEARD);
     }
 
     const broke = turnFailure.current as SendFailureError | null;
@@ -1884,6 +1920,9 @@ export function ChannelChat({
       setRunError((shown) => (shown === broke.message ? reason : shown));
       throw new SendFailureError(reason, broke);
     }
+    if (calledOff && !stoppedByPerson.current)
+      turnTakenOver(channel.id, message.id, sentAt);
+    else if (sent) turnWentThrough(channel.id, message.id);
     return target.messages
       .filter(
         (message) =>
@@ -1949,7 +1988,6 @@ export function ChannelChat({
     }
     try {
       const reply = await deliver(trimmed, attachments, sent);
-      if (sent) turnWentThrough(channel.id, sent.id);
       /*
        * The person left while this turn was running (holding control of the Bot's browser, say) and the turn went on
        * without this screen. The run-finished subscription that tells the roster what the Bot said went with it, so the
@@ -2368,6 +2406,9 @@ export function ChannelChat({
     stoppedByPerson.current = true;
     stopEpoch.current++;
     copilotCore.stopAgent({ agent });
+    // Asked anew by the queue, if it still has anything to wait with: a server that no longer answers must
+    // not leave the conversation busy for good.
+    if (followingRef.current === "elsewhere") follow(null);
   };
 
   /**
@@ -2978,7 +3019,12 @@ export function ChannelChat({
              * run of its own for Stop to reach then, and a Stop that does nothing is worse than none. Nor
              * before the server has answered (`lost`).
              */
-            stoppable={agent.isRunning || runsInFlight > 0 || followed}
+            stoppable={
+              agent.isRunning ||
+              runsInFlight > 0 ||
+              followed ||
+              following === "elsewhere"
+            }
             /*
              * At the END OF THE TRANSCRIPT rather than above the composer, which is where this used to
              * be. A turn that ends without an answer leaves a gap exactly where the reply was going to
@@ -3015,9 +3061,10 @@ export function ChannelChat({
                       className="m-0 text-muted-foreground text-sm"
                       role="status"
                     >
+                      {stoppedByPerson.current ? "" : "刚才断了一下，"}
                       {following === "taken"
-                        ? `刚才断了一下，你的话${botName}收到了，还在做。做完会出现在这里，不用重发。`
-                        : `刚才断了一下，正在确认${botName}收到你的话没有，先不用重发。`}
+                        ? `你的话${botName}收到了，还在做。做完会出现在这里，不用重发。`
+                        : `正在确认${botName}收到你的话没有，先不用重发。`}
                     </p>
                   ) : null}
                   {readingAnswer ? (

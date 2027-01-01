@@ -1,8 +1,10 @@
+import type { Message } from "@ag-ui/client";
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import {
   type AskedTool,
   askedForAToolBefore,
+  runThatFailed,
   toolsAskedBefore,
 } from "@xiongbao/toolkit/run-turn";
 import { and, desc, eq, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
@@ -34,6 +36,7 @@ import {
   routines,
   taskEvents,
   tasks,
+  threads,
 } from "../db/schema";
 import {
   responsibilities,
@@ -49,7 +52,7 @@ import {
 import { REFUSAL_MARKER } from "../plugins/tools";
 import { lastingRefusal, rateLimited } from "../provider-error";
 import { endAnsweredRun } from "../responsibilities/account-cut";
-import { gotTo } from "../tasks/acted";
+import { askedInOtherTurns, gotTo } from "../tasks/acted";
 import { askedBeforeWait, SUMMARISED_AWAY } from "../tasks/delivery-stream";
 import { ACCEPT_TASK } from "../tasks/delivery-tools";
 import { NUDGE_RUN_PREFIX } from "../tasks/initiator";
@@ -223,6 +226,19 @@ export async function stillFollowed(
     .limit(1);
   return card !== undefined;
 }
+
+/** The conversation as it is kept, with whatever was said and done in it while a turn waited. */
+const storedMessages = async (
+  database: Pick<Database, "select">,
+  threadId: string,
+): Promise<Message[]> => {
+  const [thread] = await database
+    .select({ messages: threads.messagesSnapshot })
+    .from(threads)
+    .where(eq(threads.id, threadId))
+    .limit(1);
+  return (thread?.messages ?? []) as Message[];
+};
 
 /** Whether work was taken on among these, or may have been. */
 const tookWorkOn = (tools: readonly AskedTool[]): boolean =>
@@ -430,6 +446,8 @@ export function createWaitResumer(deps: {
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) stoppedAgain = error;
       else if (error instanceof AccountCutError) cut = error.message;
+      // Somebody is talking to the Bot: nothing of this ran, and it is no failed try, not even the last.
+      else if (conversationBusy(error)) throw error;
       else {
         // What it did before it stopped stays done, so it is not carried on again from the same place, nor
         // is one that had asked its person something. One that only looked is: a model that was busy for a
@@ -456,10 +474,16 @@ export function createWaitResumer(deps: {
         // nothing was changed, so that is said of this alone.
         earlier =
           gotAsFarAs === "not begun" &&
-          (await gotTo(
-            deps.database,
-            askedBeforeWait(snapshot.messages, snapshot.context, true),
-          )) === "unclear";
+          (await gotTo(deps.database, [
+            ...askedBeforeWait(snapshot.messages, snapshot.context, true),
+            // Nor is what it did while it waited, told to by its person in the meantime.
+            ...(await askedInOtherTurns(deps.database, {
+              threadId: snapshot.threadId,
+              stopped: snapshot,
+              runId: runThatFailed(error),
+              stored: () => storedMessages(deps.database, snapshot.threadId),
+            })),
+          ])) === "unclear";
         // One it took on only now is closed with a turn that had not begun (`notBegun` in `tasks/delivery.ts`),
         // and followed after any other. Not knowing it must not lose the error, nor have the turn run again.
         const onlyNow = gotAsFarAs !== "not begun";

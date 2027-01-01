@@ -14,7 +14,7 @@ import { groupBotThreads } from "../db/schema";
 import type { NoticeRunner } from "../devices/queued-results";
 import type { TurnRunner } from "../routines/run-turn";
 import { runAsTenant } from "../tenant/context";
-import { currentSignIn } from "../tenant/sign-in-frame";
+import { currentSignIn, pressedBy } from "../tenant/sign-in-frame";
 import { markModelFree } from "../threads/model-free";
 import { emitRunEvent } from "../threads/run-side-events";
 import {
@@ -443,12 +443,14 @@ export function createCardTurns(deps: CardTurnsDeps): CardTurns {
           ),
         };
 
-      const runId = await startThreadTurn(deps, tenantId, to, text, {
-        source: options?.source ?? "task-card",
-        ...(options?.taskId ? { taskId: options.taskId } : {}),
-        initiator: PERSON_INITIATOR,
-        messagePrefix: "card-user",
-      });
+      const runId = await pressedBy(tenantId, () =>
+        startThreadTurn(deps, tenantId, to, text, {
+          source: options?.source ?? "task-card",
+          ...(options?.taskId ? { taskId: options.taskId } : {}),
+          initiator: PERSON_INITIATOR,
+          messagePrefix: "card-user",
+        }),
+      );
       return { runId, groupMessageId: null };
     },
 

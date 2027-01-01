@@ -733,6 +733,15 @@ export function settle(evidence: TurnEvidence): TurnOutcome {
  * and {@link toolsAskedBefore}.
  */
 const toolsBeforeFailure = new WeakMap<object, readonly AskedTool[]>();
+/** The run a turn that failed was, by the error it failed with. */
+const runBeforeFailure = new WeakMap<object, string>();
+
+/** The run that ended in `error`: none for an error no turn recorded, as of one that never ran. */
+export function runThatFailed(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null
+    ? runBeforeFailure.get(error)
+    : undefined;
+}
 
 /** A tool a turn asked for, and what it answered: no `result` for one that never did. */
 export type AskedTool = { name: string; result?: string };
@@ -1366,6 +1375,8 @@ export function createTurnRunner(options: {
     const asked = toolsAskedIn(added);
     const reply = await conclude(outcome, stopPromise, turnTimeoutMs).catch(
       (error: unknown) => {
+        if (typeof error === "object" && error !== null)
+          runBeforeFailure.set(error, runId);
         // One that ended without a word or ran out of time is only recorded for having asked.
         if (
           typeof error === "object" &&

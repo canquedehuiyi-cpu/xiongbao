@@ -34,6 +34,16 @@ export const workSince = (): number => frames.getStore()?.since ?? Date.now();
  */
 export const outsideRequest = <T>(work: () => T): T => frames.exit(work);
 
+const pressing = new AsyncLocalStorage<string>();
+/**
+ * 本人自己要的（在卡上退回、再催），从哪里按的都算。飞书、企业微信里按的没有登录可查，来源仍然算不知道，可是看得出不是别人要的。
+ */
+export const pressedBy = <T>(userId: string, work: () => T): T =>
+  pressing.run(userId, work);
+/** 现在做的是不是这个人自己按的。 */
+export const isPressedBy = (userId: string): boolean =>
+  pressing.getStore() === userId;
+
 /** 一个网页请求里做的事，都算这次登录的。用到时才查，一个请求最多查一次。 */
 export function withSignInFrame<T>(
   read: () => Promise<SignInFrame>,

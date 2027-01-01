@@ -79,6 +79,8 @@ export type CarriedOn = {
   undone?: boolean;
   /** What it stopped for was its person at the computer, or signing in to a site: not an approval. */
   atComputer?: boolean;
+  /** The step it stopped on, and the run that was. */
+  stopped?: { runId: string; toolCallId: string; toolName: string };
   /** The card is a step's of this crew's run, which closes it with the step. */
   crewRunId?: string;
   /** The card is an automation's firing's. */

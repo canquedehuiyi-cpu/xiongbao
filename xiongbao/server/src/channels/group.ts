@@ -113,6 +113,7 @@ import { conversationBusy } from "../threads/one-at-a-time";
 import { roundHungByEntry } from "../threads/unattended-card";
 import type { WorkQueue } from "../work/queue";
 import {
+  AccountCutError,
   forEveryone,
   markIfCut,
   QUEUED_CUT_REASON,
@@ -2543,19 +2544,29 @@ export function createGroupConversations(deps: {
             ...(gate.status === "allowed" ? withTurnArtifacts(leftFiles) : {}),
           },
         );
+        /*
+         * Refused on its way into the hirer's queue, because whoever asked was cut: no round ran on the
+         * card it would have gone on with, and nothing is written on it.
+         */
+        const neverQueued =
+          bot.hiredBy !== undefined &&
+          followed !== null &&
+          error instanceof AccountCutError;
         await closeCard(
           cardTurn,
           agentId,
           runId,
           true,
-          round(
-            gate.status === "denied"
-              ? gate.message
-              : // Its hirer's card, when somebody else asked: not theirs to read whose account it was.
-                cardTurn.ownerUserId === turn.ownerUserId
-                ? message
-                : shown,
-          ),
+          neverQueued
+            ? undefined
+            : round(
+                gate.status === "denied"
+                  ? gate.message
+                  : // Its hirer's card, when somebody else asked: not theirs to read whose account it was.
+                    cardTurn.ownerUserId === turn.ownerUserId
+                    ? message
+                    : shown,
+              ),
         );
       }
     }

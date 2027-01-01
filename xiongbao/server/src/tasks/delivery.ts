@@ -29,7 +29,11 @@ import {
 } from "../xiongbao-account/sign-in";
 import {
   ACCOUNT_CUT,
+  askedLineGone,
+  askedOnCardFace,
+  askedRoundOver,
   CARD_CUT_REASON,
+  cutLineGone,
   cutOnCardFace,
   heldSinceCut,
   holdCards,
@@ -761,6 +765,7 @@ export function createDelivery(database: Database): Delivery {
                 ) then ${tasks.criteria} else ${input.criteria} end`,
               ...(input.title ? { title: input.title.slice(0, 200) } : {}),
               activeRunRef: input.runId,
+              lastError: askedLineGone,
               updatedAt: now,
             })
             .where(
@@ -947,7 +952,11 @@ export function createDelivery(database: Database): Delivery {
             return false;
           await transaction
             .update(tasks)
-            .set({ activeRunRef: runId, updatedAt: new Date() })
+            .set({
+              activeRunRef: runId,
+              lastError: askedLineGone,
+              updatedAt: new Date(),
+            })
             .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
           /*
            * A round still named here never reported its end -- its process died, or a newer turn on the
@@ -1025,7 +1034,17 @@ export function createDelivery(database: Database): Delivery {
             .update(tasks)
             .set({
               // Handed in, or waiting on the person, it waits for them as any other does.
-              lastError: cut ? cutOnCardFace(null) : error,
+              lastError: cut
+                ? cutOnCardFace(null)
+                : error === null &&
+                    (await askedRoundOver(
+                      transaction,
+                      tenantId,
+                      taskId,
+                      round.runId,
+                    ))
+                  ? askedOnCardFace(null)
+                  : error,
               ...(notBegun
                 ? { status: "failed" as const, tracked: false }
                 : {}),
@@ -1416,8 +1435,7 @@ export function createDelivery(database: Database): Delivery {
             .set({
               status: "cancelled",
               activeRunRef: null,
-              // 断开时留的「点再催就接着做」，取消了就不再作数。
-              lastError: sql`nullif(${tasks.lastError}, ${CARD_CUT_REASON})`,
+              lastError: cutLineGone,
               updatedAt: new Date(),
             })
             .where(and(eq(tasks.tenantId, tenantId), eq(tasks.id, taskId)));
@@ -1783,6 +1801,7 @@ export function createDelivery(database: Database): Delivery {
             .update(tasks)
             .set({
               nudges: sql`${tasks.nudges} + 1`,
+              lastError: cutLineGone,
               lastNudgedAt: input.at,
               nudgedCount: sql`case when ${tasks.nudgedOn} = ${input.day}::date then ${tasks.nudgedCount} + 1 else 1 end`,
               nudgedOn: input.day,
