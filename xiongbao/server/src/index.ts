@@ -789,6 +789,7 @@ import {
   runAsTenant,
 } from "./tenant/context";
 import { stoppedInQueue, withWorkSignIn } from "./tenant/sign-in-frame";
+import { reasonOfRun } from "./tenant/void-actions";
 import { cardOfTurn, voidPutBack } from "./tenant/void-records";
 import { GROUP_WAITING_ENDED } from "./tenant/voided";
 import {
@@ -1008,6 +1009,10 @@ await startupLifecycle.run(async (startup) => {
   configureBotLifecycle({
     database,
     accessRevokedOf: (userId, since) => accessLost(database, userId, since),
+    voidedReasonOf: (userId, runRef) =>
+      runAsTenant(userId, () =>
+        reasonOfRun(database, userId, runRef, undefined),
+      ),
   });
   await startup.step(() => initializeDevActorUser(database, config.singleUser));
   // After the user row: its admin role in `user_roles`, which RLS and the admin capability read.

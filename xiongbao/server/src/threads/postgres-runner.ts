@@ -79,6 +79,7 @@ import { withReceiptAsked } from "../tasks/delivery-tools";
 import { deliverableFromEvents, type TaskProjector } from "../tasks/projector";
 import { beginTurn, endTurn } from "../tasks/turn-cards";
 import { accessLost } from "../tenant/access";
+import { keepSteps } from "../tenant/acted-steps";
 import {
   currentTenant,
   isPersonTenant,
@@ -2154,6 +2155,13 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         void stopIfRevoked();
       }, FLUSH_EVERY_MS);
       heartbeat.unref?.();
+      const stored = keepSteps(runId, {
+        tenant,
+        threadId,
+        work: entryCardRef ?? cardRef,
+        startedAt,
+        events,
+      });
       let persisted = false;
       const persistOnce = () => {
         if (persisted) return;
@@ -2167,6 +2175,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           startedAt,
           writer,
         );
+        void persisting.get(runId)?.finally(stored);
       };
       return started.pipe(
         // Stamp bare timing boundaries at live arrival (before batched persistence); replay via
@@ -2230,6 +2239,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         finalize(() => {
           stopHeartbeat();
           if (writer.started) persistOnce();
+          if (!persisted) stored();
           endTurn(runId);
           watch.release();
         }),

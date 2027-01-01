@@ -2,7 +2,7 @@ import { IconCheck, IconLoader2, IconShieldCheck } from "@tabler/icons-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { offersStandingRule } from "@xiongbao/shared/standing-rule";
 import { approvalPhrase } from "@xiongbao/shared/tool-name";
-import { isVoided, VOIDED_REASON } from "@xiongbao/shared/voided-work";
+import { isVoided, VOIDED_STEP } from "@xiongbao/shared/voided-work";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { type ReactNode, useState } from "react";
 import {
@@ -289,7 +289,7 @@ function VoidedApproval({ title }: { title: string }) {
       <span className="min-w-0 truncate">
         {title ? `已作废：${title}` : "已作废"}
       </span>
-      <span>{VOIDED_REASON}</span>
+      <span>{VOIDED_STEP}</span>
     </div>
   );
 }

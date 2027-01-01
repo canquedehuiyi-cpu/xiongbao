@@ -10,8 +10,8 @@ import type { Database } from "../db/client";
 import { mcpTools } from "../db/schema/plugins";
 import { catalogueEntry, classifyTool } from "../plugins/catalogue";
 import { refFromToolName, toolNameFor } from "../plugins/store-helpers";
-import { REFUSAL_MARKER } from "../plugins/tools";
-import { PROACTIVE_OWN_READS, TRIAL_OWN_READS } from "../proactive/restriction";
+import { REFUSAL_MARKER } from "../plugins/refusal";
+import { PROACTIVE_OWN_READS, TRIAL_OWN_READS } from "../proactive/own-reads";
 import { toolsDone } from "./delivery-stream";
 
 /**

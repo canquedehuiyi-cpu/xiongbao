@@ -10,7 +10,7 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { cleanup, render, waitFor } from "@testing-library/react";
-import { VOIDED_REASON } from "@xiongbao/shared/voided-work";
+import { VOIDED_REASON, VOIDED_STEP } from "@xiongbao/shared/voided-work";
 import { ApprovalDetail } from "@/components/approvals/approval-detail";
 import { decidedElsewhereWords } from "@/lib/approvals";
 import { settleReactWork } from "./settle-react-work";
@@ -213,7 +213,7 @@ test("账号停用时还没办的：标题「已作废」，说原因和怎么�
         result: { error: VOIDED_REASON },
       };
       const view = page("voided");
-      expect(await view.findByText(VOIDED_REASON)).toBeDefined();
+      expect(await view.findByText(VOIDED_STEP)).toBeDefined();
       expect(view.getByRole("heading", { name: "已作废" })).toBeDefined();
       expect(view.queryByText(/已由/)).toBeNull();
       expect(view.queryByRole("button")).toBeNull();

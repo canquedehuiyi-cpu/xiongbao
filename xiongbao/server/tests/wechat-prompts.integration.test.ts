@@ -50,7 +50,7 @@ import { createDelivery } from "../src/tasks/delivery";
 import { listTaskEvents } from "../src/tasks/events";
 import type { NudgeRuns } from "../src/tasks/nudge-run";
 import { runAsTenant } from "../src/tenant/context";
-import { VOIDED_REASON } from "../src/tenant/voided";
+import { VOIDED_STEP } from "../src/tenant/voided";
 import { createWorkQueue } from "../src/work/queue";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -647,7 +647,7 @@ describe("审批：回数字拍板", () => {
     expect(await openPrompts(f)).toEqual([]);
   });
 
-  test("账号停用时还没答的审批已经作废，再回「1」：说作废了、可以重新交代，不说谁处理过", async () => {
+  test("账号停用时还没答的审批已经作废，再回「1」：说作废了、先看看前面做到哪里，不说谁处理过", async () => {
     const f = await person("f-void", "小熊");
     const coder = await bot(f, "代码熊");
     const request = await approval(f, coder);
@@ -658,7 +658,7 @@ describe("审批：回数字拍板", () => {
     await deliver(f, "1");
     // 不当成一句新的话交给员工去做。
     expect(turnLog.filter((t) => t.ownerUserId === f.userId)).toEqual([]);
-    expect(lastSent(f)).toBe(VOIDED_REASON);
+    expect(lastSent(f)).toBe(VOIDED_STEP);
     expect((await approvalOf(f, request.id)).decision).toBeNull();
     expect(await openPrompts(f)).toEqual([]);
   });

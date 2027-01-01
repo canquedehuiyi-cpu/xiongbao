@@ -2,14 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { workVoided } from "../agents/lifecycle";
+import { voidedWhy, workVoided } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { ChannelStore } from "../channels/routes";
 import type { Database } from "../db/client";
 import { proactiveSuggestions } from "../db/schema";
 import type { TaskService } from "../proactive/contracts";
 import { runAsClaimedTenant } from "../tenant/context";
-import { VOIDED_REASON } from "../tenant/voided";
 import { untilRecorded } from "../threads/stopped-runs";
 import type { WorkQueue } from "../work/queue";
 import { PROACTIVE_TASK_KIND, STOPPED_BY_PERSON, TASK_RUNS } from "./state";
@@ -58,6 +57,27 @@ export function taskExecutionId(input: {
   return again || attempt > 1
     ? `task-${taskId}-${createHash("sha256").update(`${workKey}:${attempt}`).digest("hex").slice(0, 16)}`
     : `task-${taskId}`;
+}
+
+/** The runs a queued task's tries have had: whatever one of them did was done for it. */
+export function triedRuns({
+  key,
+  attempts,
+  payload,
+}: {
+  key: string;
+  attempts: number;
+  payload: unknown;
+}): string[] {
+  const { taskId, again } = (payload ?? {}) as {
+    taskId?: string;
+    again?: boolean;
+  };
+  return taskId
+    ? Array.from({ length: attempts }, (_, at) =>
+        taskExecutionId({ taskId, workKey: key, attempt: at + 1, again }),
+      )
+    : [];
 }
 
 /**
@@ -328,7 +348,7 @@ export function createTaskRunner(deps: {
             deps.queue.release({
               ...held,
               delayMs: 0,
-              reason: VOIDED_REASON,
+              reason: await voidedWhy(tenantId, ...triedRuns(item)),
               spent: TASK_RUNS,
             });
           const nothing: { stopped?: true } = {};

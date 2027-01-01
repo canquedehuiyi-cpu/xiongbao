@@ -42,12 +42,15 @@ export async function groupWorld(
     asksFirst = false,
     more = {},
     names = ["Ada", "Grace"],
+    tools = async () => [COMPUTER],
   }: {
     shared: boolean;
     agent?: AbstractAgent & { ran: number };
     asksFirst?: boolean;
     more?: Record<string, unknown>;
     names?: string[];
+    /** 员工手上有哪些工具。 */
+    tools?: () => Promise<never[]>;
   },
 ) {
   const { id } = w;
@@ -81,7 +84,7 @@ export async function groupWorld(
   const turn = createGroupTurnRunner({
     ...w.ports,
     buildAgentFor: async () => agent,
-    toolsForTurn: async () => [COMPUTER],
+    toolsForTurn: tools,
   });
   const mail = (botId: string) =>
     ({

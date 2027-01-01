@@ -23,7 +23,7 @@ import {
   type HeartbeatSettings,
   isHeartbeatQuiet,
 } from "../../../shared/heartbeat";
-import { BotPausedError, workVoided } from "../agents/lifecycle";
+import { BotPausedError, voidedWhy, workVoided } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { AuditInitiator } from "../audit";
 import type { AgentChannel } from "../channels/routes";
@@ -33,7 +33,6 @@ import {
   runWaitingAsTenant,
   TenantContextError,
 } from "../tenant/context";
-import { VOIDED_REASON } from "../tenant/voided";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkQueue } from "../work/queue";
 import { type SignInOfWork, withWorkSignIn } from "../xiongbao-account/sign-in";
@@ -391,7 +390,7 @@ export function createHeartbeatRunner(deps: HeartbeatRunnerDeps) {
         return;
       }
       error = voided
-        ? VOIDED_REASON
+        ? await voidedWhy(payload.ownerUserId, runId)
         : cause instanceof Error
           ? cause.message
           : String(cause);

@@ -29,7 +29,7 @@
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
-import { voidedAt, whyNotRun } from "../agents/lifecycle";
+import { voidedAt, voidedWhy, whyNotRun } from "../agents/lifecycle";
 import type { AgentActor } from "../agents/profile-types";
 import type { ChannelStore } from "../channels/routes";
 import { QuotaExceeded, type QuotaService } from "../quota/limits";
@@ -566,7 +566,13 @@ export function createRoutineRunner(options: {
         }
         // Void, whatever it had stopped for, and nothing for the fatigue rule.
         if (voided) {
-          await routineStore.finishRun(routineRunId, "skipped", VOIDED_REASON);
+          await routineStore.finishRun(
+            routineRunId,
+            "skipped",
+            voidedAt(error) === "begun"
+              ? await voidedWhy(ownerUserId, routineRunId)
+              : VOIDED_REASON,
+          );
           if (carded && board)
             await board
               .finished({

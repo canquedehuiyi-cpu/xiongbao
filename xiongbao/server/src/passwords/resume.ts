@@ -63,6 +63,7 @@ import {
   stoppedInQueue,
   withWorkSignIn as withSignInOf,
 } from "../tenant/sign-in-frame";
+import { reasonsOfWork } from "../tenant/void-actions";
 import { dispatchWaitsNoMore } from "../tenant/void-records";
 import { workingFrom } from "../tenant/working-since";
 import {
@@ -537,10 +538,11 @@ export function createSignInResumer(
           });
         // Nothing of it is left for their return to say this of.
         const { runId } = (continuation ?? {}) as { runId?: string };
-        if (runId)
-          await runAsTenant("platform", () =>
-            dispatchWaitsNoMore(deps.database, [runId]),
-          );
+        if (!runId) return;
+        const did = await reasonsOfWork(deps.database, ownerUserId, [runId]);
+        await runAsTenant("platform", () =>
+          dispatchWaitsNoMore(deps.database, [runId], did),
+        );
       }
     });
     carriedOn(id);

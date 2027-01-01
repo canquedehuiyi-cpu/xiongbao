@@ -7,7 +7,7 @@ import { workItems } from "../db/schema/work";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
 import { currentSignIn, presentWithOwn } from "../tenant/sign-in-frame";
-import { VOIDED_REASON } from "../tenant/voided";
+import { VOIDED_REASON, VOIDED_STEP } from "../tenant/voided";
 import { momentAgo } from "../threads/called-off";
 import {
   DECISION_REVIEW_NEEDED,
@@ -305,7 +305,7 @@ export function createApprovalQuestions(
         if (row.finishedAt)
           throw new ApprovalRefusedError(
             row.lastError === VOIDED_REASON
-              ? VOIDED_REASON
+              ? VOIDED_STEP
               : "You already answered this question.",
           );
         if (!reviewed && wasReopened(row.payload))

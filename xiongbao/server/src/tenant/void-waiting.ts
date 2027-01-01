@@ -90,6 +90,7 @@ import { TEAM_TENANT } from "../db/schema/tenant";
 import { PHONE_TASK_RUNS } from "../phone-tasks/store";
 import { nextOccurrence, ScheduleRefusedError } from "../routines/schedule";
 import { holdCards } from "../tasks/account-cut";
+import { triedRuns } from "../tasks/runner";
 import { TASK_RUNS } from "../tasks/state";
 import { steadyRunId } from "../threads/one-at-a-time";
 import {
@@ -101,6 +102,7 @@ import { flowRunEventWriter } from "../wakerflows/store";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 import { WORK_CUT_REASON } from "../xiongbao-account/sign-in";
 import { actedNearCard, actedNearCardUntil } from "./acted-nearby";
+import { cardsActedNear } from "./acted-steps";
 import {
   actedInReplies,
   begunActions,
@@ -258,7 +260,7 @@ export async function voidWaitingWork(
   const stopped = (await runsThatWaited(tx, userId)).filter(
     (id) => !over.includes(id),
   );
-  const { refs, replies } = await voidQueue(tx, userId, rows);
+  const { refs, replies, begun } = await voidQueue(tx, userId, rows);
   // After the queue: a firing writes its run and then asks whether its item is still its own.
   await voidRuns(tx, userId, over);
   await voidGroupReplies(tx, userId, replies, over);
@@ -279,6 +281,7 @@ export async function voidWaitingWork(
     over.filter((ref) => !steps.includes(ref)),
   );
   await sayWhatWasDone(tx, userId);
+  await sayInTheQueue(tx, userId, begun);
   await asThePerson(tx, userId, () => voidWikiJobs(tx, userId));
 }
 
@@ -439,6 +442,15 @@ async function sayWhatWasDone(tx: Transaction, userId: string): Promise<void> {
           inArray(responsibilityRuns.error, less),
         ),
       )),
+    ...(await tx
+      .select({ ref: sql<string>`${automationFirings.id}::text` })
+      .from(automationFirings)
+      .where(
+        and(
+          eq(automationFirings.tenantId, userId),
+          inArray(automationFirings.error, less),
+        ),
+      )),
   ].flatMap(({ ref }) => ref ?? []);
   if (work.length === 0) return;
   const said = await begunActions(
@@ -456,21 +468,44 @@ async function sayWhatWasDone(tx: Transaction, userId: string): Promise<void> {
   // What was begun and says no more than that yet; what was not has been given back (`giveBackQuota`), but
   // for a crew's steps, which are counted with the crew. However long they were out: whoever closed it then
   // could not look. By what was done up to then, as it may be an old one.
+  const begun = and(
+    eq(tasks.tenantId, userId),
+    eq(tasks.tracked, false),
+    cardSays([VOIDED_REASON]),
+    or(gt(tasks.quotaUnits, 0), eq(tasks.source, "group_run")),
+  );
   const near = await tx
     .update(tasks)
     .set({ lastError: onCard(maybe) })
     .where(
       and(
-        eq(tasks.tenantId, userId),
-        eq(tasks.tracked, false),
-        cardSays([VOIDED_REASON]),
-        or(gt(tasks.quotaUnits, 0), eq(tasks.source, "group_run")),
+        begun,
         actedNearCardUntil(sql`"tasks"."updated_at" + interval '1 minute'`),
       ),
     )
     .returning({ ref: tasks.runRef });
+  // And what nobody was asked about, which is in no request.
+  const unasked = await cardsActedNear(tx, userId, begun);
+  if (unasked.length > 0)
+    near.push(
+      ...(await tx
+        .update(tasks)
+        .set({ lastError: onCard(maybe) })
+        .where(and(begun, among(sql`${tasks.id}::text`, unasked)))
+        .returning({ ref: tasks.runRef })),
+    );
   const runs = near.flatMap(({ ref }) => ref ?? []);
   if (runs.length === 0) return;
+  await tx
+    .update(automationFirings)
+    .set({ error: maybe })
+    .where(
+      and(
+        eq(automationFirings.tenantId, userId),
+        eq(automationFirings.error, VOIDED_REASON),
+        among(sql`${automationFirings.id}::text`, runs),
+      ),
+    );
   for (const table of [routineRuns, responsibilityRuns])
     await tx
       .update(table)
@@ -482,6 +517,45 @@ async function sayWhatWasDone(tx: Transaction, userId: string): Promise<void> {
           among(table.id, runs),
         ),
       );
+}
+
+/**
+ * The same of work whose row in the queue is where its person reads what became of it: a follow-up, what one
+ * employee had asked of another, a task of their list.
+ */
+async function sayInTheQueue(
+  tx: Transaction,
+  userId: string,
+  begun: readonly Begun[],
+): Promise<void> {
+  const said = await reasonsOfWork(
+    tx,
+    userId,
+    begun.flatMap(({ tries }) => tries),
+  );
+  for (const { kind, key, tries } of begun) {
+    const reason = firstOf(tries.flatMap((ref) => said.get(ref) ?? []));
+    if (reason === VOIDED_REASON) continue;
+    await tx
+      .update(workItems)
+      .set(
+        kind === "bot.wakeup"
+          ? {
+              // An older release could leave one that is not an object.
+              payload: sql`case when jsonb_typeof(${workItems.payload}) = 'object'
+                then jsonb_set(${workItems.payload}, '{outcome,detail}', to_jsonb(${reason}::text))
+                else ${workItems.payload} end`,
+            }
+          : { lastError: reason },
+      )
+      .where(
+        and(
+          eq(workItems.kind, kind),
+          eq(workItems.key, key),
+          eq(workItems.lastError, VOIDED_REASON),
+        ),
+      );
+  }
 }
 
 /**
@@ -631,18 +705,19 @@ async function afterOtherActions(
   tx: Transaction,
   userId: string,
 ): Promise<string[]> {
+  const open = and(
+    eq(tasks.tenantId, userId),
+    eq(tasks.tracked, true),
+    inArray(tasks.status, ["running", "needs_action"]),
+  );
   const cards = await tx
     .select({ id: tasks.id })
     .from(tasks)
-    .where(
-      and(
-        eq(tasks.tenantId, userId),
-        eq(tasks.tracked, true),
-        inArray(tasks.status, ["running", "needs_action"]),
-        actedNearCard,
-      ),
-    );
-  return cards.map(({ id }) => id);
+    .where(and(open, actedNearCard));
+  return [
+    ...cards.map(({ id }) => id),
+    ...(await cardsActedNear(tx, userId, open)),
+  ];
 }
 
 /**
@@ -832,7 +907,12 @@ async function voidDecisions(
       return runId ? [runId] : [];
     }),
   ];
-  if (waitedFor.length > 0) await dispatchWaitsNoMore(tx, waitedFor);
+  if (waitedFor.length > 0)
+    await dispatchWaitsNoMore(
+      tx,
+      waitedFor,
+      await reasonsOfWork(tx, userId, waitedFor),
+    );
   await tx
     .update(staffingProposals)
     .set({
@@ -861,6 +941,10 @@ const turnNotOver = notInArray(acpTurns.status, [
   "cancelled",
 ]);
 
+const runRefOfTurn = sql<
+  string | null
+>`case when jsonb_typeof(${acpTurns.prompt}) = 'object' then ${acpTurns.prompt}->>'runRef' end`;
+
 /**
  * External employees' turns: queued for a computer, or on one and not reported over. Answers which cards
  * belong to turns no computer had been sent.
@@ -874,16 +958,19 @@ async function voidTurns(tx: Transaction, userId: string): Promise<string[]> {
     .returning({
       turnId: acpTurns.turnId,
       threadId: acpTurns.threadId,
-      runRef: sql<
-        string | null
-      >`case when jsonb_typeof(${acpTurns.prompt}) = 'object' then ${acpTurns.prompt}->>'runRef' end`,
+      runRef: runRefOfTurn,
     });
   const stopped = await tx
     .update(acpTurns)
     .set({ status: "interrupted", updatedAt: now })
     .where(and(mine, turnNotOver))
-    .returning({ turnId: acpTurns.turnId, threadId: acpTurns.threadId });
-  // Said once more where the computer had been told to go ahead with something, that would be done twice.
+    .returning({
+      turnId: acpTurns.turnId,
+      threadId: acpTurns.threadId,
+      runRef: runRefOfTurn,
+    });
+  // Said once more where the computer had been told to go ahead with something, or had not had to ask, that
+  // would be done twice.
   const permission = (turnId: string) => `acp:${turnId}`;
   const allowed = await begunActions(
     tx,
@@ -893,12 +980,21 @@ async function voidTurns(tx: Transaction, userId: string): Promise<string[]> {
       stopped.map(({ turnId }) => permission(turnId)),
     ),
   );
-  const acted = stopped.flatMap(({ turnId }) =>
-    allowed.some(({ runId }) => runId === permission(turnId)) ? turnId : [],
+  const unasked = await reasonsOfWork(
+    tx,
+    userId,
+    stopped.map(({ turnId, runRef }) => cardOfTurn(turnId, runRef)),
   );
-  await sayTurnsVoid(tx, [...queued, ...stopped], new Set(acted));
+  const acted = stopped.flatMap(({ turnId, runRef }) =>
+    unasked.has(cardOfTurn(turnId, runRef)) ||
+    allowed.some(({ runId }) => runId === permission(turnId))
+      ? turnId
+      : [],
+  );
+  await sayTurnsVoid(tx, userId, [...queued, ...stopped], new Set(acted));
   await dropQueuedTurns(
     tx,
+    userId,
     queued.map(({ turnId }) => turnId),
   );
   return queued.map(({ turnId, runRef }) => cardOfTurn(turnId, runRef));
@@ -1095,7 +1191,7 @@ async function voidRuns(
         notInArray(sql`${automationFirings.id}::text`, [...over]),
       ),
     );
-  await tx
+  const beats = await tx
     .update(heartbeatRuns)
     .set({ outcome: "failed", error: VOIDED_REASON, finishedAt: now })
     .where(
@@ -1103,7 +1199,18 @@ async function voidRuns(
         eq(heartbeatRuns.ownerUserId, userId),
         eq(heartbeatRuns.outcome, "running"),
       ),
-    );
+    )
+    .returning({ id: heartbeatRuns.id });
+  const beaten = await reasonsOfWork(
+    tx,
+    userId,
+    beats.map(({ id }) => id),
+  );
+  for (const [id, error] of beaten)
+    await tx
+      .update(heartbeatRuns)
+      .set({ error })
+      .where(eq(heartbeatRuns.id, id));
   await tx
     .update(proactiveCheckInRuns)
     .set({ outcome: "failed", error: VOIDED_REASON, finishedAt: now })
@@ -1400,15 +1507,18 @@ async function voidMessages(tx: Transaction, userId: string): Promise<void> {
 /** A group turn's replies that were still to come, by the message that asked for them. */
 type Unanswered = { messageId: string; channelId: string; agentIds: string[] };
 
+/** A row of the queue that had been handed out, with the runs its tries had. */
+type Begun = { kind: string; key: string; tries: string[] };
+
 /**
- * The queue itself. Answers which cards belong to work nobody had started, and which group messages were
- * waiting for replies.
+ * The queue itself. Answers which cards belong to work nobody had started, which group messages were
+ * waiting for replies, and what had been begun that says so itself.
  */
 async function voidQueue(
   tx: Transaction,
   userId: string,
   over: readonly string[],
-): Promise<{ refs: string[]; replies: Unanswered[] }> {
+): Promise<{ refs: string[]; replies: Unanswered[]; begun: Begun[] }> {
   const voided = await tx
     .update(workItems)
     .set({
@@ -1456,7 +1566,7 @@ async function voidQueue(
 
   // A finished one would read as ready to look at. This is how one that used its tries up reads, with
   // 「再试一次」 beside it.
-  await tx
+  const listed = await tx
     .update(workItems)
     .set({
       attempts: sql`greatest(${workItems.attempts}, ${TASK_RUNS})`,
@@ -1467,7 +1577,8 @@ async function voidQueue(
     })
     .where(
       and(waiting(userId, { "proactive.task": TASK_RUNS }), notThese(over)),
-    );
+    )
+    .returning({ key: workItems.key, payload: workItems.payload });
   // Each beat arranges the next one, so its row stays. One that has been handed out before does only that.
   await tx
     .update(workItems)
@@ -1522,7 +1633,35 @@ async function voidQueue(
     payload: (row.payload ?? {}) as Record<string, unknown>,
   }));
   await recordUnfired(tx, userId, rows);
+  const begun = [
+    ...rows.flatMap(({ kind, key, attempts }): Begun[] =>
+      attempts === 0
+        ? []
+        : kind === "bot.wakeup"
+          ? [{ kind, key, tries: [steadyRunId(kind, key)] }]
+          : kind === "bot.message"
+            ? [
+                {
+                  kind,
+                  key,
+                  tries: Array.from({ length: attempts }, (_, at) =>
+                    steadyRunId(kind, key, at + 1),
+                  ),
+                },
+              ]
+            : [],
+    ),
+    // Whether one of these was begun is in no column any more; a try there never was has no run.
+    ...listed.map(
+      ({ key, payload }): Begun => ({
+        kind: "proactive.task",
+        key,
+        tries: triedRuns({ key, payload, attempts: TASK_RUNS }),
+      }),
+    ),
+  ];
   return {
+    begun,
     // Most have a card only if a person wrote in the conversation just as they were to start.
     refs: rows.flatMap(({ kind, key, attempts, payload }) => {
       // A hand-off's tries each have a run of their own (`steadyRunId`, agents/handoff-runner.ts). One

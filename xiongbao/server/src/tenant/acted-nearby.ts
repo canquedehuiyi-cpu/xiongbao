@@ -37,7 +37,7 @@ export const actedInThreads = (
  * those of the work it was handed on from: whoever asks for that again has all of it done again. Not a
  * crew's, whose card says it of all its steps (`voidPipelines`).
  */
-const threadsOfCard = sql`
+export const threadsOfCard: SQL = sql`
   select place.thread_id from (
     select "tasks"."tenant_id", "tasks"."thread_ref", "tasks"."channel_ref", "tasks"."executor_agent_id"
     union all select up.tenant_id, up.thread_ref, up.channel_ref, up.executor_agent_id from tasks up
@@ -54,7 +54,7 @@ const threadsOfCard = sql`
     where moved.tenant_id = "tasks"."tenant_id" and moved.task_id = "tasks"."id" and moved.kind = 'reassigned'`;
 
 /** Since when there is work that is followed in the conversation of an external employee's turn, if any. */
-const followedSince = sql`(
+export const followedSince: SQL = sql`(
     select min(card.created_at) from tasks card
     where card.tenant_id = "acp_turns"."tenant_id" and card.tracked
       and card.status in ('running', 'needs_action')
@@ -76,23 +76,21 @@ export const actedNearTurn: SQL<boolean> = actedInThreads(
  */
 export const actedBeforeRound: SQL<boolean> = sql<boolean>`(${followedSince} is not null and ${actedNearTurn})`;
 
-/** `actedNearCard`, up to `until` where the card has been closed since: what was done later is other work. */
-export const actedNearCardUntil = (until?: SQL): SQL<boolean> =>
-  actedInThreads(
-    sql`"tasks"."tenant_id"`,
-    threadsOfCard,
-    sql`(case when not "tasks"."tracked" and "tasks"."source" in ('routine', 'responsibility') then "tasks"."created_at"
+/**
+ * From when on what was done in them may have been for a card. The turn it is about may have begun, and
+ * acted, a while before the card was there, and an answer may have come days after its question. The card of
+ * a routine's or a goal's run is there from the start: what an earlier run did says nothing of this one.
+ */
+export const sinceCard: SQL = sql`(case when not "tasks"."tracked" and "tasks"."source" in ('routine', 'responsibility') then "tasks"."created_at"
     else least("tasks"."created_at", (
       select min(asked.created_at) from work_items asked
       where asked.tenant_id = "tasks"."tenant_id" and asked.kind = 'person.question'
         and asked.finished_at > "tasks"."created_at" - interval '1 day'
-        and asked.payload->>'threadId' in (${threadsOfCard}))) - interval '1 day' end)`,
-    until,
-  );
+        and asked.payload->>'threadId' in (${threadsOfCard}))) - interval '1 day' end)`;
 
-/**
- * The same of a card, as part of a statement about `tasks`. The turn it is about may have begun, and acted,
- * a while before the card was there, and an answer may have come days after its question. The card of a
- * routine's or a goal's run is there from the start: what an earlier run did says nothing of this one.
- */
+/** `actedNearCard`, up to `until` where the card has been closed since: what was done later is other work. */
+export const actedNearCardUntil = (until?: SQL): SQL<boolean> =>
+  actedInThreads(sql`"tasks"."tenant_id"`, threadsOfCard, sinceCard, until);
+
+/** The same of a card, as part of a statement about `tasks`. */
 export const actedNearCard: SQL<boolean> = actedNearCardUntil();
