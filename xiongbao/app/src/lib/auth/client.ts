@@ -1,6 +1,7 @@
 import { ssoClient } from "@better-auth/sso/client";
 import { createAuthClient } from "better-auth/react";
 import type { AuthProviderId } from "./queries";
+import { passwordRefusal } from "./sign-in-refusal";
 
 export const authClient = createAuthClient({ plugins: [ssoClient()] });
 
@@ -92,7 +93,9 @@ export async function signInWithEmailDomain(
 }
 
 /** What the password endpoints answer with: a session, or a reason there is none. */
-type EmailResult = { error?: { message?: string } | null };
+type EmailResult = {
+  error?: { code?: string; message?: string; status?: number } | null;
+};
 
 /**
  * Sign in with an address and a password.
@@ -117,7 +120,12 @@ export async function signInWithEmail(
   const result = await start({ email, password });
 
   if (result.error) {
-    throw new Error(result.error.message || "用这个邮箱地址和密码没能登录。");
+    throw new Error(
+      passwordRefusal(
+        result.error,
+        "没能登录。请再试一次，还是不行就联系管理员。",
+      ),
+    );
   }
 }
 
@@ -147,6 +155,11 @@ export async function signUpWithEmail(
   const result = await start(input);
 
   if (result.error) {
-    throw new Error(result.error.message || "无法用这个邮箱地址创建账号。");
+    throw new Error(
+      passwordRefusal(
+        result.error,
+        "没能创建账号。请再试一次，还是不行就联系管理员。",
+      ),
+    );
   }
 }
