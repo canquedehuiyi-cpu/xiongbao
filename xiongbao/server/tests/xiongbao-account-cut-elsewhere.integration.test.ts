@@ -1,0 +1,243 @@
+/**
+ * 熊宝账号断开的人请同事的员工做、还等着同事那台电脑的：不做了。电脑和排的队都是同事的，要不在断开时收回，同事的电脑一连上
+ * 就照做，账号恢复以后才连上的也一样。凭原来的登录请的照做。
+ *
+ * 真的：数据库、断开、设备的队列和通道、外部员工的队列。假的：电脑，叫它做什么都说做了。
+ */
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import type { Message } from "@ag-ui/client";
+import { eq } from "drizzle-orm";
+import { createDroppedTurnNotices } from "../src/agents/acp/account-cut";
+import { createAcpTurnStore } from "../src/agents/acp/turns";
+import { computerActionOrigin } from "../src/computer/action-identity";
+import { groupBotThreads, threads } from "../src/db/schema";
+import { endAskedElsewhere } from "../src/devices/asked-elsewhere";
+import { createDeviceChannel } from "../src/devices/channel";
+import { createDeviceQueue } from "../src/devices/queue";
+import {
+  createQueuedResultNotices,
+  createThreadResultPoster,
+} from "../src/devices/queued-results";
+import { runAsTenant } from "../src/tenant/context";
+import { type SignedInWith, withWorkSignIn } from "../src/tenant/sign-in-frame";
+import { PostgresAgentRunner } from "../src/threads/postgres-runner";
+import {
+  database,
+  type Person,
+  person,
+  setUp,
+  tearDown,
+} from "./support/account-cut-world";
+
+beforeAll(() => setUp());
+afterAll(tearDown);
+
+const queue = createDeviceQueue(database);
+const runner = new PostgresAgentRunner(database);
+const turns = createAcpTurnStore(database);
+
+/** 同事 `owner` 的电脑，现在没开；`asker` 用他的员工，和这位员工说话的对话是 `asker` 自己的。 */
+async function away(asker: Person, owner: Person) {
+  const target = { tenantId: owner.id, deviceId: `laptop-${randomUUID()}` };
+  const threadId = randomUUID();
+  await runAsTenant(asker.id, () =>
+    database.insert(threads).values({
+      id: threadId,
+      tenantId: asker.id,
+      agentId: owner.bot,
+      messagesSnapshot: [{ id: randomUUID(), role: "user", content: "跑一下" }],
+    }),
+  );
+  const results = createQueuedResultNotices({
+    queue,
+    post: createThreadResultPoster({ database, runner }),
+  });
+  const channel = createDeviceChannel({
+    queue,
+    afterFlush: (which) => results.announce(which),
+  });
+  const ran: string[] = [];
+  return {
+    target,
+    ran,
+    ask: (command: string, via: SignedInWith, actorId = asker.id) =>
+      withWorkSignIn(actorId, via, () =>
+        computerActionOrigin.run({ botId: owner.bot, actorId, threadId }, () =>
+          channel.dispatch(target, "exec", { command }),
+        ),
+      ),
+    /** 电脑开了：排着的都发给它，做完、说完才答。 */
+    open: async () => {
+      channel.attach(target, {
+        send(raw) {
+          const { id, type, payload } = JSON.parse(raw);
+          if (type !== "action") return;
+          ran.push(payload.command);
+          queueMicrotask(() =>
+            channel.settle(target, {
+              id,
+              ok: true,
+              output: { exitCode: 0, stdout: "做了" },
+            }),
+          );
+        },
+      });
+      await channel.flush(target);
+      for (let i = 0; i < 100 && (await queue.pending(target)) > 0; i += 1)
+        await Bun.sleep(20);
+      await results.announce(target);
+    },
+    /** 他自己的对话里说作废了的几句；等到有这么多句为止。 */
+    dropped: async (enough: number) => {
+      for (let tries = 0; ; tries += 1) {
+        const lines = await runAsTenant(asker.id, async () => {
+          const [row] = await database
+            .select({ messages: threads.messagesSnapshot })
+            .from(threads)
+            .where(eq(threads.id, threadId));
+          return ((row?.messages ?? []) as Message[])
+            .map(({ content }) => String(content))
+            .filter((line) => line.includes("已经作废，没有执行"));
+        });
+        if (lines.length >= enough || tries === 100) return lines;
+        await Bun.sleep(20);
+      }
+    },
+  };
+}
+
+test.each([
+  ["断开着", false],
+  ["已经恢复了", true],
+])(
+  "断开以前请同事的员工做、排在同事电脑上的一步，电脑连上时账号%s：不做，在他自己的对话里说明",
+  async (_when, back) => {
+    const [asker, owner, other] = [
+      await person({ bound: true }),
+      await person({ bound: true }),
+      await person({ bound: true }),
+    ];
+    const at = await away(asker, owner);
+    expect(await at.ask("echo bear", "xiongbao")).toMatchObject({
+      queued: true,
+    });
+    await at.ask("echo nobody-knows", "unknown");
+    await at.ask("echo mail", "own");
+    await at.ask("echo other", "xiongbao", other.id);
+    await at.ask("echo owner", "xiongbao", owner.id);
+    await asker.cut();
+    if (back) await asker.uncut();
+    await at.open();
+    expect(at.ran).toEqual(["echo mail", "echo other", "echo owner"]);
+    // 每一步说一次，不说是谁的账号。
+    const dropped = await at.dropped(2);
+    expect(dropped.map((line) => line.match(/`(.+)`/)?.[1]).sort()).toEqual([
+      "echo bear",
+      "echo nobody-knows",
+    ]);
+    expect(dropped.join()).not.toContain("熊宝账号");
+    await at.open();
+    expect(at.ran).toHaveLength(3);
+  },
+);
+
+test("同事自己断开：别人请他的员工做的，凭什么登录请的不算数，照旧按看不出的作废", async () => {
+  const [asker, owner] = [
+    await person({ bound: true }),
+    await person({ bound: true }),
+  ];
+  const at = await away(asker, owner);
+  await at.ask("echo asked", "own");
+  await at.ask("echo mine", "own", owner.id);
+  await owner.cut();
+  await at.open();
+  // 他的电脑，他自己那一半怎么收没有变（`dropWaitingActions`）。
+  expect(at.ran).toEqual(["echo mine"]);
+});
+
+test("断开和同事的电脑刚连上撞在一起：要么作废，要么照常执行一次", async () => {
+  for (let round = 0; round < 8; round += 1) {
+    const [asker, owner] = [
+      await person({ bound: true }),
+      await person({ bound: true }),
+    ];
+    const at = await away(asker, owner);
+    for (const command of ["1", "2", "3"]) await at.ask(command, "xiongbao");
+    await Promise.all([asker.cut(), at.open()]);
+    await at.open();
+    expect(at.ran.length + (await at.dropped(3 - at.ran.length)).length).toBe(
+      3,
+    );
+    expect(new Set(at.ran).size).toBe(at.ran.length);
+  }
+});
+
+test("在群里请同事的外部员工做、还排着的一轮：作废，在群里说一次；已经开始的、别人请的不动", async () => {
+  const [asker, owner, other] = [
+    await person({ bound: true }),
+    await person({ bound: true }),
+    await person({ bound: true }),
+  ];
+  const threadOf = async (who: Person) => {
+    const threadId = randomUUID();
+    await runAsTenant(who.id, () =>
+      database.insert(groupBotThreads).values({
+        ownerUserId: who.id,
+        channelId: who.channel,
+        agentId: owner.bot,
+        threadId,
+      }),
+    );
+    return threadId;
+  };
+  const [asked, others, owners] = [
+    await threadOf(asker),
+    await threadOf(other),
+    await threadOf(owner),
+  ];
+  const turn = async (threadId: string, begun = false) => {
+    const turnId = randomUUID();
+    await turns.enqueue({
+      tenantId: owner.id,
+      agentId: owner.bot,
+      threadId,
+      deviceId: "laptop",
+      turnId,
+      prompt: { content: [], runRef: `run-${turnId}` },
+    });
+    if (begun) await turns.setStatus(owner.id, turnId, "running");
+    return turnId;
+  };
+  const [begun, waiting, theirs, mine] = [
+    await turn(asked, true),
+    await turn(asked),
+    await turn(others),
+    await turn(owners),
+  ];
+  const statusOf = async (turnId: string) =>
+    (await turns.get(owner.id, turnId))?.status;
+  await asker.cut();
+  expect(
+    await Promise.all([begun, waiting, theirs, mine].map(statusOf)),
+  ).toEqual(["running", "cancelled", "queued", "queued"]);
+  // 断开提交以后、停下他的对话以前，又排进去一轮。
+  const late = await turn(asked);
+  const hirers = () => endAskedElsewhere(database, asker.id, { keepOwn: true });
+  expect(await hirers()).toEqual([owner.id]);
+  expect(await statusOf(late)).toBe("cancelled");
+  const told: string[] = [];
+  const closed: string[] = [];
+  const tell = createDroppedTurnNotices({
+    database,
+    closeCard: async (_tenant, runRef) => void closed.push(runRef),
+    tell: async ({ turnId }) => {
+      told.push(turnId);
+      return true;
+    },
+  });
+  for (const hirer of await hirers()) await tell(hirer);
+  expect(new Set(told)).toEqual(new Set([waiting, late]));
+  expect(new Set(closed)).toEqual(new Set([`run-${waiting}`, `run-${late}`]));
+  expect(await hirers()).toEqual([]);
+});

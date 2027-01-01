@@ -414,6 +414,7 @@ import {
 import { wecomEnabled } from "./delivery/wecom/config";
 import { createWeComInbound } from "./delivery/wecom/inbound";
 import { createWeComTransport } from "./delivery/wecom/transport";
+import { endAskedElsewhere } from "./devices/asked-elsewhere";
 import { createDeviceChannel, type DispatchTarget } from "./devices/channel";
 import { createDeviceQueue, dropWaitingActions } from "./devices/queue";
 import {
@@ -5638,6 +5639,11 @@ await startupLifecycle.run(async (startup) => {
             );
             endWaits?.();
             await tellDroppedTurns?.(userId);
+            // 请同事的员工做、还等着同事那台电脑的，也一样。
+            for (const hirer of await endAskedElsewhere(database, userId, {
+              keepOwn,
+            }))
+              await tellDroppedTurns?.(hirer);
           },
           pauseWork,
           takeBackUndone: (transaction, userId) =>

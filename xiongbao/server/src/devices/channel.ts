@@ -500,11 +500,15 @@ export function createDeviceChannel(options?: {
           return (async () => {
             const origin = computerActionOrigin.getStore();
             const signedInWith = await arrangedNow(target.tenantId);
+            const asker = origin?.actorId;
             await queue.enqueue(target, {
               key,
               action,
               payload,
               signedInWith,
+              ...(asker && asker !== target.tenantId
+                ? { askedWith: await arrangedNow(asker) }
+                : {}),
               ...(origin ? { origin } : {}),
               ...(timeoutMs ? { timeoutMs } : {}),
             });

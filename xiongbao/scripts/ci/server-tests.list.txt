@@ -1078,6 +1078,7 @@ tests/workspace-files-written.test.ts
 tests/wrap-up-wiring.test.ts
 tests/xiongbao-account-cut-afterwards.integration.test.ts
 tests/xiongbao-account-cut-consent.integration.test.ts
+tests/xiongbao-account-cut-elsewhere.integration.test.ts
 tests/xiongbao-account-cut-others-see.integration.test.ts
 tests/xiongbao-account-cut-turns.integration.test.ts
 tests/xiongbao-account-cut-waits.integration.test.ts

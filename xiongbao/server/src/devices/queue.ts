@@ -28,7 +28,7 @@ export function runnerQueueKind(target: DispatchTarget): string {
   return `runner.action/${target.tenantId}/${target.deviceId}`;
 }
 /** One change at a time to one device's queue, until the transaction ends. */
-const deviceLock = (kind: string) =>
+export const deviceLock = (kind: string) =>
   sql`select pg_advisory_xact_lock(hashtextextended(${kind}, 0))`;
 export const QUEUE_ATTENTION_THRESHOLD = 20;
 /** How long a sent action counts as under way without a word from the process that sent it. */
@@ -87,6 +87,8 @@ export type QueuedAction = {
   origin?: QueuedOrigin;
   /** 凭哪种登录要做的（`xiongbao-account/sign-in.ts`）；没写的算看不出。 */
   signedInWith?: SignedInWith;
+  /** 请同事的员工做的：请的那个人是凭哪种登录请的（`asked-elsewhere.ts`）。 */
+  askedWith?: SignedInWith;
   /** How long its caller would wait for the answer, kept for when the backlog sends it later. */
   timeoutMs?: number;
 };
@@ -513,6 +515,7 @@ export function createDeviceQueue(
               fingerprint,
               ...(origin ? { origin } : {}),
               ...(item.signedInWith ? { signedInWith: item.signedInWith } : {}),
+              ...(item.askedWith ? { askedWith: item.askedWith } : {}),
               ...(item.timeoutMs ? { timeoutMs: item.timeoutMs } : {}),
             },
             ...(heldFor

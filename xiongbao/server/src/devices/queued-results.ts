@@ -18,6 +18,7 @@ import {
   onlyOnIdleThread,
   suppressRunnerCard,
 } from "../threads/unattended-card";
+import { forEveryone } from "../xiongbao-account/sign-in";
 import type { DispatchTarget } from "./channel";
 import type { DeviceQueue, QueuedNotice, QueuedOrigin } from "./queue";
 
@@ -155,12 +156,17 @@ export function createQueuedResultNotices(options: {
     let deferred = false;
     for (const notice of due) {
       let outcome: "posted" | "busy" | "gone";
+      const { origin } = notice;
+      // 同事请这台电脑主人的员工做的：说在同事自己的对话里，不说是谁的账号。
+      const colleagues =
+        notice.accountCut && origin.actorId !== target.tenantId;
+      const text = queuedResultText(notice);
       try {
         outcome = await post({
-          tenantId: target.tenantId,
-          origin: notice.origin,
+          tenantId: colleagues ? origin.actorId : target.tenantId,
+          origin,
           runId: queuedResultRunId(target, notice.key),
-          text: queuedResultText(notice),
+          text: colleagues ? forEveryone(text) : text,
         });
       } catch (error) {
         console.warn(

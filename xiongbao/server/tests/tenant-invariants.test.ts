@@ -223,6 +223,7 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // 跨租户认领到期的已绑定账号（加租约），`renewLease` 只续自己持有的租约。处理每条消息都在
   // `runAsTenant(account.tenantId, …)` 里，不在 `platform` 帧写别的表。
   "src/delivery/wechat/store.ts": { 'runAsTenant("platform"': 3 },
+  "src/devices/asked-elsewhere.ts": { "asPlatform(": 1 },
   "src/devices/store.ts": { 'runAsTenant("platform"': 4 },
   // The third is the background translator (migration 0145): it reads and writes only
   // `text_translations`, a deployment-wide cache with no tenant column and no row security, and
