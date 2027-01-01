@@ -132,6 +132,33 @@ describe("what a carried-on turn is told of the conversation since it stopped", 
     expect(told(later).note).toContain("看不出做没做成的，先查");
   });
 
+  test("one of many that did not work is said of the part left out, and a step long ago is still listed", () => {
+    const batch = (failed: number) =>
+      JSON.stringify({
+        ok: true,
+        results: Array.from({ length: 12 }, (_, row) => ({
+          row,
+          text: "张三 合同 2026-12-31 ".repeat(8),
+          ok: row !== failed,
+        })),
+      });
+    const read = (content: string) =>
+      told([step("c1", "log_many"), result("c1", content)]).lines[0]?.result;
+    expect(read(batch(6))).toContain("里面有没做成的");
+    expect(read(batch(-1))).not.toContain("里面有没做成的");
+
+    const { lines, value } = told([
+      step("c1", "log"),
+      result("c1", '{"ok":true,"row":1}'),
+      ...Array.from({ length: 25 }, (_, n) => [
+        step(`r${n}`, "computer_read_file"),
+        result(`r${n}`, JSON.stringify({ ok: true, text: "行".repeat(9_000) })),
+      ]).flat(),
+    ]);
+    expect(lines[0]).toMatchObject({ step: "log" });
+    expect(value.length).toBeLessThan(30_000);
+  });
+
   test("a part that is left out is said to be, and a step done twice under one number has two results", () => {
     const parts = {
       ok: true,
@@ -231,6 +258,26 @@ describe("what a carried-on turn is told of the conversation since it stopped", 
     expect(note).toContain("后来另外交代的事有它自己的那一轮，不要在这里做");
     expect(note).toContain("they may have stopped that turn");
     expect(note).toContain("改了的，照后来说的做");
+  });
+
+  test("what the employee had promised to do after the step is asked about, not done: they may have stopped it after that", () => {
+    const { note, lines } = told([
+      user("把旧文件都删掉"),
+      {
+        id: "a1",
+        role: "assistant",
+        content: "好的，等批准了我就删",
+      } as Message,
+    ]);
+    // 答应以后本人按没按停止，对话里看不出来：这两行和没按过的一模一样。
+    expect(lines).toEqual([
+      { who: "user", text: "把旧文件都删掉", enveloped: false },
+      { who: "employee", text: "好的，等批准了我就删", enveloped: true },
+    ]);
+    expect(note).toContain("员工当时答应过等这一步完了再做的也一样");
+    expect(note).toContain("告诉本人那件还没有做，问要不要做");
+    expect(note).toContain("ask whether they still want it");
+    expect(note).not.toContain("才在这里做");
   });
 
   test("a result that came later is told with the name of its step", () => {

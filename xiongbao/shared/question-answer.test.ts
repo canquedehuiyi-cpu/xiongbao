@@ -11,9 +11,9 @@ test("an answer is told apart from the question it quotes, whatever either holds
       expect(splitAnswer(answerToQuestion(question, answer))?.answer).toBe(
         answer,
       );
-  expect(splitAnswer(answerToQuestion("a\n\n  b\nc", "d"))?.question).toBe(
-    "a\n  b\nc",
-  );
+  expect(
+    splitAnswer(answerToQuestion("a\n\n  b \r\n \r\nc", "d"))?.question,
+  ).toBe("a\n  b\nc");
 });
 
 test("an answer stored before, whose question still has empty lines, is told apart by what was asked", () => {

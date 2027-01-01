@@ -5,8 +5,13 @@
  */
 const LEAD = "In response to your question: ";
 
-export const answerToQuestion = (question: string, response: string) =>
-  `${LEAD}${question.trim().replace(/\s*\n\s*\n/g, "\n")}\n\n${response}`;
+export const answerToQuestion = (question: string, response: string) => {
+  const lines = question
+    .trim()
+    .split("\n")
+    .filter((line) => line.trim());
+  return `${LEAD}${lines.map((line) => line.trimEnd()).join("\n")}\n\n${response}`;
+};
 
 /**
  * 分开 {@link answerToQuestion} 写的那一条；不是它写的就是 null。以前存下的那些，抄的问题里还留着空行：`asked` 是员工在这段
