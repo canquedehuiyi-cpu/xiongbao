@@ -50,6 +50,7 @@ import {
   clearPersonChat,
   suppressRunnerCard,
 } from "../threads/unattended-card";
+import { sinceTheStop } from "./since-the-stop";
 
 export type { DrawnComponent, IntelligenceLike, RunnerLike, TurnRunner };
 export { frameFiring };
@@ -157,6 +158,7 @@ export function createTurnRunner(
     admission: serverTurnAdmission,
     modelNamedIn,
     answered: serverTurnAnswered,
+    sinceTheStop,
     scope: serverTurnScope,
     observeTurn: serverTurnObserved,
     // The stopped turn's files are listed after its stop, and that wait may take as long as the lister does.

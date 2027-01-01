@@ -1,4 +1,5 @@
 import type { RunAgentInput } from "@ag-ui/client";
+import { isSinceTheStop } from "@xiongbao/toolkit/run-turn";
 import { and, desc, eq, inArray, max, notLike } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -563,7 +564,11 @@ export function runContextSections(run: ContextBreakdownRun): ContextSection[] {
   for (const entry of run.input.context ?? []) {
     if (isPersonalMemoryContext(entry.description))
       add("memory", entry.value.length);
-    else if (entry.description === COMPACTION_SUMMARY_CONTEXT)
+    else if (
+      entry.description === COMPACTION_SUMMARY_CONTEXT ||
+      // 停下等本人以后这段对话里又说过、做过的（`routines/since-the-stop.ts`）：也是对话历史。
+      isSinceTheStop(entry)
+    )
       add("messages", entry.value.length);
     else add("system", entry.description.length + entry.value.length);
   }

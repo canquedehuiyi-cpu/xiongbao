@@ -354,7 +354,7 @@ function conversational(messages: readonly Message[]): Message[] {
   );
 }
 
-function textOf(content: unknown): string {
+export function textOf(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content
@@ -393,7 +393,7 @@ export type SummaryEntry =
  * 消息内容里的媒体部分（不是文字的那些）变成 attachment 条目：文件名取 `metadata.filename`，没有时按
  * 类型叫「图片」「文件」；引用取 source 的 URL 或文件句柄，内联字节不带。
  */
-function attachmentEntries(
+export function attachmentEntries(
   content: unknown,
   from: "user" | "employee",
 ): SummaryEntry[] {
