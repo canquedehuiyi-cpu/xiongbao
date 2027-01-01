@@ -299,9 +299,10 @@ export function createActivityStore(
         card === "done"
       )
         went.delete(key);
+      // Stopped with its card still open (a cut, a pause, its computer removed), nobody cancelled it.
       else
         went.set(key, {
-          status: status === "cancelled" ? "cancelled" : "failed",
+          status: status === "cancelled" && !card ? "cancelled" : "failed",
           open: false,
         });
     }

@@ -58,7 +58,7 @@ import {
   untellDropped,
 } from "./acp/account-cut";
 import { isExternalEmployee } from "./acp/external";
-import { couldNotFinish, LEFT_WORK, othersOnCard } from "./acp/left-work";
+import { begunOnCard, couldNotFinish, LEFT_WORK } from "./acp/left-work";
 import type { AcpClosedTurn, AcpRelay } from "./acp/relay";
 import {
   ACTIVE_ACP_TURN_STATUSES,
@@ -453,7 +453,6 @@ export const rosterLineFrom =
 const failedBefore = async (
   database: Database,
   card: typeof tasks.$inferSelect,
-  turnId: string | undefined,
 ): Promise<boolean> =>
   (
     await database
@@ -463,14 +462,7 @@ const failedBefore = async (
         and(
           eq(tasks.tenantId, card.tenantId),
           or(
-            and(
-              eq(tasks.id, card.id),
-              othersOnCard({
-                tenantId: card.tenantId,
-                turnId,
-                runRef: card.runRef ?? undefined,
-              }),
-            ),
+            and(eq(tasks.id, card.id), begunOnCard(card.tenantId)),
             and(
               eq(tasks.source, "handoff"),
               eq(tasks.status, "failed"),
@@ -490,11 +482,11 @@ const failedBefore = async (
 const triedBefore = async (
   database: Database,
   hop: { nth: number } | undefined,
-  { card, turn }: Pick<HandedOver, "card" | "turn">,
+  { card }: Pick<HandedOver, "card">,
 ): Promise<boolean> =>
   hop
     ? hop.nth > 1
-    : card !== undefined && (await failedBefore(database, card, turn?.turnId));
+    : card !== undefined && (await failedBefore(database, card));
 
 /**
  * Whether the external employee a hop is for works on a computer of the person's that was removed, or was
