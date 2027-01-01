@@ -31,8 +31,10 @@ import {
   CALLED_OFF,
   type CalledOff,
   calledOff,
+  handedOnSince,
   momentAgo,
   removedComputers,
+  removedSince,
   writeTakenBack,
 } from "../threads/called-off";
 import { refusedAtCut } from "../xiongbao-account/sign-in";
@@ -672,6 +674,20 @@ export function createDeviceQueue(
       cameBackAt,
       deviceId,
     };
+    /*
+     * Approved before this computer was removed or was another account's, and only on its way here by then.
+     * Removing and pairing hold the device too: either they void the action, or their mark is seen here.
+     */
+    const changedSince = async (at: string) =>
+      (await removedSince(tx, tenantId, deviceId, at)) ||
+      (await handedOnSince(tx, tenantId, deviceId, at));
+    if (
+      origin.decidedAt &&
+      (await changedSince(origin.decidedAt)) &&
+      // What they came back for since, they want on the computer as it is now.
+      (!cameBackAt || (await changedSince(cameBackAt)))
+    )
+      return "unsure";
     const theirsOff = (tenant: string) =>
       calledOff(tx, tenant, work, since, about);
     if (actorId === tenantId) return theirsOff(tenantId);
