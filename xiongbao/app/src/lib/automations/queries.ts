@@ -193,6 +193,21 @@ export const automationKeys = {
   flows: () => ["automations", "wakerflows"] as const,
 };
 
+/**
+ * How soon to read again, by how the newest firings stand. Nothing pushes, and a firing moves the run count
+ * and the next trigger time. One that is under way or waits for its person may end at any moment: a page
+ * left open is not to go on saying so for long after it has.
+ */
+function firingsRefetchInterval(
+  statuses: readonly (string | undefined)[] = [],
+) {
+  return statuses.some(
+    (status) => firingInFlight(status) || status === "waiting",
+  )
+    ? 60_000
+    : 300_000;
+}
+
 const LIST_FALLBACK = "自动任务加载失败，请稍后再试。";
 const FIRINGS_FALLBACK = "请稍后再试。";
 
@@ -213,8 +228,10 @@ export function automationListQueryOptions() {
       if (!Array.isArray(automations)) throw new Error(LIST_FALLBACK);
       return automations as Automation[];
     },
-    // A firing moves the run count and the next trigger time, and nothing pushes.
-    refetchInterval: 300_000,
+    refetchInterval: (query) =>
+      firingsRefetchInterval(
+        query.state.data?.map((automation) => automation.lastRun?.status),
+      ),
   });
 }
 
@@ -258,7 +275,8 @@ export function automationFiringsQueryOptions(id: string) {
       if (!Array.isArray(firings)) throw new Error(FIRINGS_FALLBACK);
       return firings as AutomationFiring[];
     },
-    refetchInterval: 300_000,
+    refetchInterval: (query) =>
+      firingsRefetchInterval(query.state.data?.map((firing) => firing.status)),
   });
 }
 

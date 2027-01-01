@@ -316,7 +316,8 @@ export function createWakerAutomationExecutor(
    */
   async function settleFlow(firing: AutomationFlowFiring): Promise<void> {
     const { automation, outcome, tenantId } = firing;
-    // A ban ends their work without saying anything about it, so it is no step towards the breaker.
+    // Nothing is written while they are banned. The first look after they are back writes how it ended, and
+    // counts it then like any other.
     if (await deps.accessRevokedOf?.(tenantId)) return;
     const reason = {
       running: null,

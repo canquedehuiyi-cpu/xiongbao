@@ -780,6 +780,60 @@ test("the unified list reads automation details without polling them, and respon
   ).toEqual([60_000]);
 });
 
+/**
+ * A WakerFlow's run may be under way for a while, or wait for its person. Nobody tells the page when that is
+ * over, so one left open asks again within a minute, and goes back to five when there is nothing to wait for.
+ */
+test.each([
+  ["running", 60_000],
+  ["waiting", 60_000],
+  ["failed", 300_000],
+  ["aborted", 300_000],
+] as const)(
+  "with a run that is %s, the list and that automation's runs are read again every %i ms",
+  async (status, every) => {
+    const AT = at(-HOUR);
+    serve((path) =>
+      path.startsWith("/api/automations/auto-1/firings")
+        ? Response.json({
+            firings: [
+              {
+                id: "firing-1",
+                triggerKind: "schedule",
+                status,
+                error: null,
+                at: AT,
+                finishedAt: null,
+              },
+            ],
+          })
+        : readFixtures(path),
+    );
+    const { view, user, queryClient } = draw({
+      automations: [
+        automation({ id: "auto-1", name: "Flow", lastRun: { at: AT, status } }),
+        automation({ id: "auto-2", name: "Idle", lastRun: null }),
+      ],
+    });
+    const row = await view.findByRole("listitem", { name: "Flow" });
+    await user.click(within(row).getByRole("button", { name: /^详情/ }));
+    await within(row).findByRole("list", { name: "运行记录列表" });
+    for (const queryKey of [
+      automationKeys.list(),
+      automationKeys.firings("auto-1"),
+    ]) {
+      const query = queryClient.getQueryCache().find({ queryKey });
+      const intervals = query?.observers.map(({ options }) =>
+        typeof options.refetchInterval === "function"
+          ? options.refetchInterval(query)
+          : options.refetchInterval,
+      );
+      expect(intervals?.length).toBeGreaterThan(0);
+      expect(new Set(intervals)).toEqual(new Set([every]));
+    }
+  },
+);
+
 test("an automation's detail is read again when the list shows it ran, and only that one", async () => {
   serve();
   const { view, queryClient } = draw();

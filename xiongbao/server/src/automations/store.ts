@@ -260,15 +260,16 @@ export type AutomationStore = {
     },
   ): Promise<boolean>;
   /**
-   * Failed firings in a row, newest first, up to `window`. Skipped and in-flight firings neither
+   * Failed firings in a row, from the last to end, up to `window`. Skipped and in-flight firings neither
    * count nor break the streak; a success, a wait, or the firing that tripped the breaker ends it.
    */
   consecutiveFailures(automationId: string, window?: number): Promise<number>;
   /**
    * C3, single winner: under the automation's row lock, count the failed streak again and, only when
    * it has reached `limit`, switch the automation off and mark `firingId` as the firing that tripped
-   * the breaker. True for the one caller that tripped it; a failure that arrives after finds that mark
-   * and gets false until a person switches the automation back on, so it neither trips nor notifies.
+   * the breaker. True for the one caller that tripped it; a failure that arrives after, or once the
+   * automation is off for another reason, gets false until a person switches it back on, so it neither
+   * trips nor notifies.
    */
   tripBreaker(
     automationId: string,
@@ -289,8 +290,9 @@ export type AutomationStore = {
    */
   settleWaitingFiring(firingId: string, failure?: string): Promise<boolean>;
   /**
-   * Every tenant's open firings whose WakerFlow run stands elsewhere than they say, oldest first. Run as
-   * `platform`, like `dueTriggers`; what is done about each one runs in its own tenant's frame.
+   * Every tenant's open firings whose WakerFlow run stands elsewhere than they say, in the order the runs
+   * got there: that is the order the breaker counts them in. Run as `platform`, like `dueTriggers`; what is
+   * done about each one runs in its own tenant's frame.
    */
   flowFirings(): Promise<AutomationFlowFiring[]>;
   /**
@@ -326,10 +328,9 @@ const WAKERFLOW_NOT_AVAILABLE =
 const ONCE_MISSED = "一次性触发错过了预定时间，没有执行。";
 const TRIGGER_UNREADABLE = "这个触发条件无法读取，已停用。";
 /**
- * The firings that have finished, newest first, as the breaker counts its streak and the list reads
- * whether the breaker stopped an automation. `circuit_breaker` is the firing that tripped it;
- * `circuit_breaker_resumed` is that same firing after a person switched the automation back on, so
- * it still ends the streak but no longer says the breaker is why the automation is off.
+ * The firings that have finished, as the breaker counts its streak. `circuit_breaker` is the firing that
+ * tripped it; `circuit_breaker_resumed` is that same firing after a person switched the automation back
+ * on, so it still ends the streak but no longer says the breaker is why the automation is off.
  */
 const FINISHED_FIRING_STATUSES = [
   "failed",
@@ -338,6 +339,19 @@ const FINISHED_FIRING_STATUSES = [
   "circuit_breaker",
   "circuit_breaker_resumed",
 ] as const;
+
+/**
+ * They are counted from the last to end, not the last to start: runs overlap, so one that started before
+ * others can end after them, and what ended before a person switched the automation back on is no part of
+ * the streak after it. `updated_at` is when: nothing writes to a firing that has ended but the breaker's
+ * mark, and that is written as it trips and as a person switches it back on. Written here by the
+ * database's clock: it is the same for every server, and tells two in one millisecond apart.
+ */
+const LAST_ENDED_FIRST = [
+  desc(automationFirings.updatedAt),
+  desc(automationFirings.createdAt),
+  desc(automationFirings.id),
+];
 
 /**
  * Whether a finished firing is one more of a streak of failures. One that ended because nobody came to the
@@ -1016,7 +1030,7 @@ export function createAutomationStore(
            */
           await tx
             .update(automationFirings)
-            .set({ status: "circuit_breaker_resumed", updatedAt: new Date() })
+            .set({ status: "circuit_breaker_resumed", updatedAt: sql`now()` })
             .where(
               and(
                 eq(automationFirings.tenantId, current.tenantId),
@@ -1564,7 +1578,7 @@ export function createAutomationStore(
             error === null
               ? null
               : Array.from(error).slice(0, MAX_FIRING_ERROR).join(""),
-          updatedAt: new Date(),
+          updatedAt: sql`now()`,
         })
         .where(
           and(
@@ -1609,7 +1623,7 @@ export function createAutomationStore(
             inArray(automationFirings.status, [...FINISHED_FIRING_STATUSES]),
           ),
         )
-        .orderBy(desc(automationFirings.createdAt), desc(automationFirings.id))
+        .orderBy(...LAST_ENDED_FIRST)
         .limit(window);
       let failures = 0;
       for (const row of rows) {
@@ -1623,10 +1637,13 @@ export function createAutomationStore(
       const tenant = callerTenant();
       return await database.transaction(async (tx) => {
         // The row lock is what makes this single-winner: a second failure waits here, then finds it
-        // switched off with the first one's `circuit_breaker` mark. Counting alone would not do: WakerFlow
-        // runs overlap, so a whole new streak can end after the one that tripped it.
+        // switched off. Counting alone would not do: WakerFlow runs overlap, so a whole new streak can end
+        // after the one that tripped it.
         const automation = await lockAutomation(tx, tenant, automationId);
         if (!automation.enabled) {
+          // Off for another reason (by hand, past its end date), so it is not failures that stop it. Only
+          // the last run it may have is switched off as it starts, before anybody knows how that ends.
+          if (exhausted(automation, new Date()) !== "max_runs") return false;
           const [tripped] = await tx
             .select({ id: automationFirings.id })
             .from(automationFirings)
@@ -1653,10 +1670,7 @@ export function createAutomationStore(
               inArray(automationFirings.status, [...FINISHED_FIRING_STATUSES]),
             ),
           )
-          .orderBy(
-            desc(automationFirings.createdAt),
-            desc(automationFirings.id),
-          )
+          .orderBy(...LAST_ENDED_FIRST)
           .limit(limit);
         let failures = 0;
         for (const row of rows) {
@@ -1667,7 +1681,7 @@ export function createAutomationStore(
         // The tripping firing must be one of the streak, still recorded as failed.
         const marked = await tx
           .update(automationFirings)
-          .set({ status: "circuit_breaker", updatedAt: new Date() })
+          .set({ status: "circuit_breaker", updatedAt: sql`now()` })
           .where(
             and(
               eq(automationFirings.id, firingId),
@@ -1715,8 +1729,8 @@ export function createAutomationStore(
         .update(automationFirings)
         .set(
           failure === undefined
-            ? { status: "succeeded", error: null, updatedAt: new Date() }
-            : { status: "failed", error: failure, updatedAt: new Date() },
+            ? { status: "succeeded", error: null, updatedAt: sql`now()` }
+            : { status: "failed", error: failure, updatedAt: sql`now()` },
         )
         .where(
           and(
@@ -1750,7 +1764,7 @@ export function createAutomationStore(
             select
               firing.id, firing.tenant_id, firing.automation_id, automation.name,
               trigger.config ->> 'kind' as trigger_kind,
-              run.id as run_id, firing.status, firing.created_at,
+              run.id as run_id, run.updated_at as moved_at, firing.status, firing.created_at,
               case
                 when run.status = 'done' then 'succeeded'
                 when run.status in ('failed', 'aborted') then run.status
@@ -1782,7 +1796,7 @@ export function createAutomationStore(
             where firing.status in ('running', 'waiting')
           ) firing
           where outcome <> status
-          order by created_at, id
+          order by moved_at, created_at, id
         `),
       );
       return [...rows].map((row) => ({
@@ -1800,7 +1814,7 @@ export function createAutomationStore(
       const tenant = callerTenant();
       const rows = await database
         .update(automationFirings)
-        .set({ status: outcome, error, updatedAt: new Date() })
+        .set({ status: outcome, error, updatedAt: sql`now()` })
         .where(
           and(
             eq(automationFirings.id, firingId),

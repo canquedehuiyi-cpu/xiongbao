@@ -219,6 +219,20 @@ async function person() {
     if (!request?.runId) throw new Error("No run was registered.");
     return request.runId;
   };
+  /** Until the run it started has ended or stopped, with others still going. */
+  const ended = async (firing: { id: string }) => {
+    const runId = await runOf(firing);
+    for (;;) {
+      const [run] = await as(() =>
+        database
+          .select({ status: groupTaskRuns.status })
+          .from(groupTaskRuns)
+          .where(eq(groupTaskRuns.id, runId)),
+      );
+      if (run && run.status !== "running") return;
+      await Bun.sleep(5);
+    }
+  };
   /** What the page shows of it: the list's row, and its run history. */
   const listed = async (automation: { id: string }) =>
     (await as(() => store.list())).find((row) => row.id === automation.id);
@@ -262,6 +276,7 @@ async function person() {
     begin,
     fire,
     runOf,
+    ended,
     listed,
     history,
     failures,
@@ -406,6 +421,119 @@ describe("a firing that started a WakerFlow run ends as the run does", () => {
     expect(ended.filter((status) => status === "circuit_breaker")).toHaveLength(
       1,
     );
+
+    // All of them ended before a person switched it back on, whichever started last: none is counted after.
+    await p.as(() => p.store.setEnabled(automation.id, true));
+    expect(await p.failures(automation)).toBe(0);
+    await p.fire(automation);
+    await p.drained();
+    await p.settle();
+    expect(await p.listed(automation)).toMatchObject({
+      enabled: true,
+      breakerTripped: false,
+      lastRun: { status: "failed" },
+    });
+    expect(await p.failures(automation)).toBe(1);
+    expect(await p.breakerCards()).toHaveLength(1);
+  });
+
+  test("one that started first and fails last switches it off, and is not counted again once it is back on", async () => {
+    const p = await person();
+    const slow = held();
+    p.answers.set("对账", slow.answer);
+    const automation = await p.automate((await p.flow("对账流程", "对账")).id);
+    const first = await p.fire(automation);
+    while (!p.ran.includes("对账")) await Bun.sleep(5);
+    p.answers.set("对账", async () => BROKEN);
+    const failOnce = async () => {
+      await p.ended(await p.fire(automation));
+      await p.settle();
+    };
+    for (let n = 1; n < AUTOMATION_BREAKER_LIMIT; n += 1) await failOnce();
+    expect(await p.failures(automation)).toBe(AUTOMATION_BREAKER_LIMIT - 1);
+    expect((await p.listed(automation))?.enabled).toBe(true);
+
+    slow.end(BROKEN);
+    await p.drained();
+    await p.settle();
+    expect((await p.listed(automation))?.breakerTripped).toBe(true);
+    expect((await p.breakerCards()).map((card) => card.runRef)).toEqual([
+      first.id,
+    ]);
+
+    await p.as(() => p.store.setEnabled(automation.id, true));
+    await failOnce();
+    expect(await p.listed(automation)).toMatchObject({
+      enabled: true,
+      breakerTripped: false,
+    });
+    expect(await p.failures(automation)).toBe(1);
+  });
+
+  test("runs that ended between two looks count in the order they ended, whichever started first", async () => {
+    const p = await person();
+    const slow = held();
+    p.answers.set("对账", slow.answer);
+    const automation = await p.automate((await p.flow("对账流程", "对账")).id);
+    await p.fire(automation);
+    while (!p.ran.includes("对账")) await Bun.sleep(5);
+    p.answers.set("对账", async () => BROKEN);
+    for (let n = 0; n < 3; n += 1) await p.ended(await p.fire(automation));
+    // Not in the same millisecond as the last of those.
+    await Bun.sleep(5);
+    slow.end(DONE);
+    await p.drained();
+    await p.settle();
+    expect((await p.history(automation)).map((row) => row.status)).toEqual([
+      "failed",
+      "failed",
+      "failed",
+      "succeeded",
+    ]);
+    // The last thing that happened is that it worked.
+    expect(await p.failures(automation)).toBe(0);
+  });
+
+  test("one that its person has switched off is not switched off again by what was still going", async () => {
+    const p = await person();
+    const step = held();
+    p.answers.set("对账", step.answer);
+    const automation = await p.automate((await p.flow("对账流程", "对账")).id);
+    for (let n = 0; n < AUTOMATION_BREAKER_LIMIT; n += 1)
+      await p.fire(automation);
+    await p.as(() => p.store.setEnabled(automation.id, false));
+    step.end(BROKEN);
+    await p.drained();
+    await p.settle();
+    expect(await p.listed(automation)).toMatchObject({
+      enabled: false,
+      breakerTripped: false,
+      lastRun: { status: "failed" },
+    });
+    expect(await p.failures(automation)).toBe(AUTOMATION_BREAKER_LIMIT);
+    expect(await p.breakerCards()).toEqual([]);
+  });
+
+  test("one whose last run is under way is still said to have failed ten times in a row, once", async () => {
+    const p = await person();
+    const step = held();
+    p.answers.set("对账", step.answer);
+    const count = AUTOMATION_BREAKER_LIMIT * 2 + 1;
+    const automation = await p.automate(
+      (await p.flow("对账流程", "对账")).id,
+      count,
+    );
+    for (let n = 0; n < count; n += 1) await p.fire(automation);
+    // Its runs are used up as the last one starts, and that is what switched it off so far.
+    expect(await p.listed(automation)).toMatchObject({
+      enabled: false,
+      breakerTripped: false,
+    });
+    step.end(BROKEN);
+    await p.drained();
+    await p.settle();
+    expect((await p.listed(automation))?.breakerTripped).toBe(true);
+    expect(await p.breakerCards()).toHaveLength(1);
   });
 
   test("with the month's cards used up, the run's own card says that it was switched off", async () => {
@@ -698,6 +826,8 @@ describe("whose run it is", () => {
     banned = false;
     await executor.settleFlows();
     expect((await p.listed(automation))?.lastRun?.status).toBe("failed");
+    // And is counted from then on, like any other failure.
+    expect(await p.failures(automation)).toBe(1);
   });
 
   test("one person's trouble holds up nobody else's, and nobody writes on another's", async () => {

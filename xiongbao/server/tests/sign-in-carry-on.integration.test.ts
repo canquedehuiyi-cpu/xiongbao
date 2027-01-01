@@ -771,6 +771,9 @@ test("等的时候本人停用或者删掉那个自动任务：不再做，过�
   };
   const trip = async ({ id, firingId }: Work) =>
     expect(await store.tripBreaker(id, firingId, 1)).toBe(true);
+  /** 本人已经停用了，不算是连着失败停的。 */
+  const failAgain = async ({ id, firingId }: Work) =>
+    expect(await store.tripBreaker(id, firingId, 1)).toBe(false);
   const lastRunDone = { runCount: 3, maxRuns: 3, enabled: false };
   const over = { endDate: new Date(Date.now() - 1_000) };
   for (const [what, values, meanwhile, done] of [
@@ -779,7 +782,7 @@ test("等的时候本人停用或者删掉那个自动任务：不再做，过�
     ["停用又打开", {}, reopened, true],
     ["截止日期过了才停用", over, off, false],
     ["停用以后才过截止日期", {}, offAnd(expireOnly), false],
-    ["停用以后又失败，凑满了次数", {}, offAnd(trip), false],
+    ["停用以后又失败，凑满了次数", {}, offAnd(failAgain), false],
     // 它自己关掉的，和本人关的分不清：不做，在对话里说。
     ["过了截止日期又触发，自己关掉", {}, expire, false],
     ["连着失败太多次，自己关掉", {}, trip, false],
