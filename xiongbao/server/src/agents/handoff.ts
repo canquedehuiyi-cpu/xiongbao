@@ -16,6 +16,7 @@
  * reads to the person as the Bot ignoring them.
  */
 import { createHash } from "node:crypto";
+import { approvedDecisionUnderway } from "../approvals/service";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import { steadyRunId } from "../threads/one-at-a-time";
 import type { WorkQueue } from "../work/queue";
@@ -192,6 +193,12 @@ export function createHandoffDesk(options: {
    * says only that there is no such Bot.
    */
   addressable?: (fromBotId: string) => Promise<readonly string[]>;
+  /** Whether this computer of the person's was removed, or was another account's, since then. */
+  computerChanged?: (
+    userId: string,
+    deviceId: string,
+    since: Date,
+  ) => Promise<boolean>;
   auditStore: AuditStore;
   caps: HandoffCaps;
   /**
@@ -207,6 +214,7 @@ export function createHandoffDesk(options: {
     mayAddress,
     actorFor,
     addressable,
+    computerChanged,
     auditStore,
     caps,
     onOffered,
@@ -430,6 +438,24 @@ export function createHandoffDesk(options: {
           paused === BOT_PAUSED_REASON
             ? `${found.name} is paused, so nothing was sent. The person can resume it from its profile.`
             : paused,
+        );
+      }
+
+      // An external employee starts on the person's computer, and may not ask before it acts there: what
+      // they approved for it is for that computer as it was, as with a step approved for it.
+      const approvedAt = approvedDecisionUnderway()?.decidedAt;
+      const on = found.externalRun;
+      if (
+        approvedAt &&
+        on &&
+        on.runtime !== "cloud" &&
+        (await computerChanged?.(from.actorId, on.deviceId, approvedAt))
+      ) {
+        return refuse(
+          from,
+          target,
+          "computer_changed",
+          `批准以后，${found.name}工作的那台电脑移除过或者重新配对过，所以没有交出去。还需要的话请重新发起。`,
         );
       }
 

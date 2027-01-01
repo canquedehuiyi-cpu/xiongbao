@@ -9,6 +9,7 @@ import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { headlessTurnRefusal } from "../admin/controls";
+import { ownerTenantOfBot } from "../agents/bot-owner";
 import type { AgentActor } from "../agents/profile-types";
 import { type AuditInitiator, carriedOnBy, goesOn } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
@@ -38,6 +39,7 @@ import {
   CALLED_OFF,
   type CalledOff,
   calledOff,
+  handedOnSince,
   removedSince,
 } from "../threads/called-off";
 import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
@@ -156,6 +158,39 @@ function onTheirComputer(
 function approvedFor({ target }: ApprovalAction): string | undefined {
   const machine = (target as { machine?: unknown } | null | undefined)?.machine;
   return typeof machine === "string" ? machine : undefined;
+}
+
+/**
+ * Why what they approved no longer counts, where the computer it was for was removed since then, or was another
+ * account's in between, however it is connected now. Whose computer that is: a colleague may use an employee
+ * that works on its owner's, and is not told what became of that one. A folder is on the asker's own.
+ */
+async function computerChanged(
+  database: Database,
+  action: ApprovalAction,
+  works: "device" | "workspace" | undefined,
+  since: Date,
+): Promise<string | undefined> {
+  const machine = approvedFor(action);
+  if (!machine && !onTheirComputer(action, works)) return undefined;
+  const { actorId, botId, toolRef } = action;
+  const whose = toolRef.startsWith("host/")
+    ? actorId
+    : ((await ownerTenantOfBot(database, botId)) ?? actorId);
+  const [removed, handed] = await runAsTenant(whose, async () => [
+    await removedSince(database, whose, machine, since),
+    await handedOnSince(database, whose, machine, since),
+  ]);
+  if (!removed && !handed) return undefined;
+  if (whose !== actorId)
+    return machine
+      ? "批准以后，这位员工用的电脑变过，这个批准不再算数。"
+      : "批准以后，这位员工能用的电脑变过，不能确定是不是批准时用的那台，这个批准不再算数。";
+  if (machine)
+    return removed
+      ? "批准以后，本人移除了批准时用的那台电脑，这个批准不再算数。"
+      : "批准以后，批准时用的那台电脑重新配对过，这个批准不再算数。";
+  return `批准以后，本人${removed ? "移除过电脑" : "的电脑重新配对过"}，不能确定是不是批准时用的那台，这个批准不再算数。`;
 }
 
 /**
@@ -915,17 +950,15 @@ export function createApprovalResumeTick(deps: {
                 });
               },
               validate: async (action, decidedAt) => {
-                const machine = approvedFor(action);
-                if (
-                  machine &&
+                const changed =
                   decidedAt &&
-                  (await runAsTenant(action.actorId, () =>
-                    removedSince(database, action.actorId, machine, decidedAt),
-                  ))
-                )
-                  throw new ApprovalRefusedError(
-                    "批准以后，本人移除了批准时用的那台电脑，这个批准不再算数。",
-                  );
+                  (await computerChanged(
+                    database,
+                    action,
+                    deps.machine,
+                    decidedAt,
+                  ));
+                if (changed) throw new ApprovalRefusedError(changed);
                 return approvalService.validateReentry(action, () =>
                   executeApprovedAction(action),
                 );

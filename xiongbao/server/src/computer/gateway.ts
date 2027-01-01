@@ -2132,6 +2132,7 @@ export function createComputerGateway(
           ...(by ? { by } : {}),
           ...(turn ? { turn } : {}),
           ...(wanted ? { decidedAt: wanted } : {}),
+          ...(decidedAt ? { approvedAt: decidedAt.toISOString() } : {}),
           ...(here ? { cameBackAt: here } : {}),
         }
       : undefined;

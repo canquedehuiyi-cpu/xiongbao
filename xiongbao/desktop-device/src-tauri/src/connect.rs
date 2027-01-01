@@ -76,6 +76,21 @@ pub fn device_id(runner_dir: &Path) -> Option<String> {
     .then_some(runner.device_id)
 }
 
+/// Whether what the connected account added here comes back when it is connected again after another
+/// one: the runner keeps it under the name the server gave that account (`runner/src/accounts.ts`), and
+/// a server from before accounts had one gives none.
+pub fn comes_back(runner_dir: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Note {
+        account: Option<String>,
+    }
+    std::fs::read_to_string(runner_dir.join("runner-account.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Note>(&text).ok())
+        .and_then(|note| note.account)
+        .is_some_and(|account| !account.is_empty())
+}
+
 /// Who is signed in, as the window names them.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Account {
@@ -457,6 +472,28 @@ mod tests {
         write("x\");alert(1);(\"");
         assert_eq!(device_id(&dir), None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_an_account_added_comes_back_only_where_the_server_named_it() {
+        let dir = std::env::temp_dir().join(format!("xiongbao-comes-back-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!comes_back(&dir), "nothing was ever connected here");
+        for (note, expected) in [
+            (json!({ "id": "a", "account": "7c1f" }), true),
+            // A server from before accounts had a name, and one that has not said it yet.
+            (json!({ "id": "a", "account": null }), false),
+            (json!({ "id": "a" }), false),
+            (json!("x"), false),
+        ] {
+            std::fs::write(dir.join("runner-account.json"), note.to_string()).unwrap();
+            assert_eq!(comes_back(&dir), expected, "{note}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The file and the field are the runner's own.
+        let runner = include_str!("../../../runner/src/accounts.ts");
+        assert!(runner.contains(r#"ACCOUNT_FILE = "runner-account.json""#));
+        assert!(runner.contains("  account: string | null;"));
     }
 
     #[test]

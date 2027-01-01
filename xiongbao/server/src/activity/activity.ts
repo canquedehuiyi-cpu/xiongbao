@@ -21,6 +21,11 @@ import {
   type SQL,
   sql,
 } from "drizzle-orm";
+import {
+  DROPPED_TURN,
+  HOP_OF_CHANGED_COMPUTER,
+  TURN_OF_REMOVED_COMPUTER,
+} from "../agents/acp/account-cut";
 import { HANDOFF_KIND, handoffRunId } from "../agents/handoff";
 import { BOT_PAUSED_REASON } from "../agents/lifecycle";
 import { readWakeUpPayload, wakeUpsOwnedBy } from "../agents/wake-up";
@@ -113,6 +118,9 @@ const NOT_DELIVERED = new Set<string | null>([
   STOPPED_BY_PERSON,
   BOT_PAUSED_REASON,
   QUEUED_CUT_REASON,
+  DROPPED_TURN,
+  TURN_OF_REMOVED_COMPUTER,
+  HOP_OF_CHANGED_COMPUTER,
 ]);
 
 /**

@@ -16,7 +16,7 @@ const { stopped, told, untold } = CUT_MARKS;
 export const DROPPED_TURN =
   "之前排队的这件活还没开始，熊宝账号就停用或注销了，已经作废，不会自己开始。需要的话请重新交代一次。";
 export const TURN_OF_REMOVED_COMPUTER =
-  "之前排队的这件活还没开始，那台电脑就被移除了，已经作废，不会自己开始。需要的话请重新交代一次。";
+  "之前排队的这件活还没开始，那台电脑就被移除、换了账号或换了服务器地址，已经作废，不会自己开始。需要的话请重新交代一次。";
 
 /**
  * 熊宝账号断开或停用时，外部员工手上的活也收回来：还排着队的作废，不然电脑一连上就自己开始；已经交给电脑的记一笔，
@@ -48,7 +48,7 @@ export async function takeBackAcpTurns(
 }
 
 /**
- * 电脑被移除了，外部员工排着队等它的活也作废：这台电脑以后重新配对，也不会自己开始（`devices/queue.ts` 的
+ * 电脑被移除或换了账号，外部员工排着队等它的活也作废：这台电脑以后重新配对，也不会自己开始（`devices/queue.ts` 的
  * `dropWaiting`）。已经交给它的不在这里管。
  */
 export async function dropAcpTurnsOf(
@@ -71,11 +71,17 @@ export async function dropAcpTurnsOf(
     );
 }
 
+/** 转交给他的活，第一次没做成、等着再试时电脑变了：可能已经做了一部分，先请本人核对。 */
+export const HOP_OF_CHANGED_COMPUTER =
+  "转交出去的这件活还没做完，它用的那台电脑就被移除或换了账号，停在这里，不会自己接着做。可能已经做了一部分，请先核对，需要的话再重新交代。";
+
 export type DroppedTurn = {
   tenantId: string;
   agentId: string;
   threadId: string;
   turnId: string;
+  /** 让它排队的那一轮的卡（`acpPromptOf`）。 */
+  runRef?: string;
   /** 在对话里说的那一句。 */
   text: string;
 };
@@ -133,7 +139,7 @@ export function createDroppedTurnNotices(deps: {
       const text = computerRemoved ? TURN_OF_REMOVED_COMPUTER : DROPPED_TURN;
       try {
         if (runRef) await deps.closeCard(tenantId, runRef);
-        if (await deps.tell({ ...row, text })) continue;
+        if (await deps.tell({ ...row, runRef, text })) continue;
       } catch (error) {
         console.error(
           JSON.stringify({

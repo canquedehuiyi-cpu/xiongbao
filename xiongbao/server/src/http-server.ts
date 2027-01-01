@@ -440,6 +440,7 @@ export function startHttpServer(deps: {
               tenantId: owner.tenantId,
               deviceId: owner.deviceId,
               id: owner.id,
+              account: owner.account,
               credentialVersion: owner.credentialVersion,
             },
           } as SocketData,

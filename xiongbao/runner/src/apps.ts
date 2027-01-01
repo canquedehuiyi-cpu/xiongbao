@@ -7,6 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import type { AccountHold } from "./accounts";
 
 /**
  * Apps on this machine whose MCP tools the owner lets their 分身 call (the device-side local MCP
@@ -18,6 +19,9 @@ import { dirname, join } from "node:path";
  * reference and the name are what the server is told (`reported()`); how to start or reach the app
  * stays in `runner-apps.json` beside the token, because a command line, its environment and its
  * working folder routinely carry API keys and the names of the owner's projects.
+ *
+ * ONE ACCOUNT'S AT A TIME, like the folders: put away when this computer moves to another account
+ * (`accounts.ts`).
  *
  * TWO KINDS, BOTH LOCAL. A `stdio` app is a command this runner starts and talks to over its pipes.
  * An `http` app is one already running here, and only a loopback url is accepted (127.0.0.1,
@@ -146,7 +150,11 @@ function readEntry(value: unknown): AppEntry | undefined {
   return undefined;
 }
 
-export function createAppRegistry(opts: { dataDir: string }): {
+export function createAppRegistry(opts: {
+  dataDir: string;
+  /** Whose apps these are, for a caller that outlives a change of account. */
+  account?: AccountHold;
+}): {
   /** Every app with its command: for printing on this machine, never for the server. */
   list(): AppEntry[];
   /** What the server is told: reference and name of the enabled apps. */
@@ -159,6 +167,8 @@ export function createAppRegistry(opts: { dataDir: string }): {
   byName(name: string): AppEntry | undefined;
 } {
   const file = join(opts.dataDir, APPS_FILE);
+  const change = <T>(run: () => T): T =>
+    opts.account ? opts.account.change(run) : run();
 
   const list = (): AppEntry[] => {
     let parsed: unknown;
@@ -170,6 +180,8 @@ export function createAppRegistry(opts: { dataDir: string }): {
     }
     const apps = (parsed as { apps?: unknown } | null)?.apps;
     if (!Array.isArray(apps)) return [];
+    // Asked after reading: what was read is this account's if the place still is.
+    if (opts.account && !opts.account.mine()) return [];
     return apps.flatMap((app) => readEntry(app) ?? []);
   };
 
@@ -209,79 +221,87 @@ export function createAppRegistry(opts: { dataDir: string }): {
     byName,
 
     add(input) {
-      const name = typeof input.name === "string" ? input.name.trim() : "";
-      const length = [...name].length;
-      if (length < 1 || length > APP_NAME_LIMIT) {
-        throw new AppRegistryError(`名称需要 1–${APP_NAME_LIMIT} 个字。`);
-      }
-      const apps = list();
-      if (apps.some((app) => sameName(app.name, name))) {
-        throw new AppRegistryError(`已经有一个叫「${name}」的应用了（重名）。`);
-      }
-      if (apps.length >= MAX_APPS) {
-        throw new AppRegistryError(`最多添加 ${MAX_APPS} 个本机应用。`);
-      }
-      const enabled = input.enabled ?? true;
-      let entry: AppEntry;
-      if (input.kind === "http") {
-        const url = typeof input.url === "string" ? input.url.trim() : "";
-        if (!isLoopbackUrl(url)) {
+      return change(() => {
+        const name = typeof input.name === "string" ? input.name.trim() : "";
+        const length = [...name].length;
+        if (length < 1 || length > APP_NAME_LIMIT) {
+          throw new AppRegistryError(`名称需要 1–${APP_NAME_LIMIT} 个字。`);
+        }
+        const apps = list();
+        if (apps.some((app) => sameName(app.name, name))) {
           throw new AppRegistryError(
-            "网址只能填本机地址（127.0.0.1、localhost 或 [::1]，以 http:// 或 https:// 开头）。",
+            `已经有一个叫「${name}」的应用了（重名）。`,
           );
         }
-        entry = { ref: mintRef(), name, kind: "http", url, enabled };
-      } else if (input.kind === "stdio") {
-        const command =
-          typeof input.command === "string" ? input.command.trim() : "";
-        if (!command) throw new AppRegistryError("请填写启动应用的命令。");
-        if (
-          !Array.isArray(input.args) ||
-          !input.args.every((arg) => typeof arg === "string")
-        ) {
-          throw new AppRegistryError("命令的参数需要是文字列表。");
+        if (apps.length >= MAX_APPS) {
+          throw new AppRegistryError(`最多添加 ${MAX_APPS} 个本机应用。`);
         }
-        if (!isStringRecord(input.env)) {
-          throw new AppRegistryError("环境变量需要是「名称: 值」的文字对。");
+        const enabled = input.enabled ?? true;
+        let entry: AppEntry;
+        if (input.kind === "http") {
+          const url = typeof input.url === "string" ? input.url.trim() : "";
+          if (!isLoopbackUrl(url)) {
+            throw new AppRegistryError(
+              "网址只能填本机地址（127.0.0.1、localhost 或 [::1]，以 http:// 或 https:// 开头）。",
+            );
+          }
+          entry = { ref: mintRef(), name, kind: "http", url, enabled };
+        } else if (input.kind === "stdio") {
+          const command =
+            typeof input.command === "string" ? input.command.trim() : "";
+          if (!command) throw new AppRegistryError("请填写启动应用的命令。");
+          if (
+            !Array.isArray(input.args) ||
+            !input.args.every((arg) => typeof arg === "string")
+          ) {
+            throw new AppRegistryError("命令的参数需要是文字列表。");
+          }
+          if (!isStringRecord(input.env)) {
+            throw new AppRegistryError("环境变量需要是「名称: 值」的文字对。");
+          }
+          if (input.runtime !== undefined && input.runtime !== "bundled") {
+            throw new AppRegistryError(
+              "应用的运行方式只能是自带运行时（bundled）。",
+            );
+          }
+          const cwd = input.cwd?.trim();
+          entry = {
+            ref: mintRef(),
+            name,
+            kind: "stdio",
+            command,
+            args: [...input.args],
+            env: { ...input.env },
+            ...(cwd ? { cwd } : {}),
+            ...(input.runtime ? { runtime: input.runtime } : {}),
+            enabled,
+          };
+        } else {
+          throw new AppRegistryError("应用的类型只能是 stdio 或 http。");
         }
-        if (input.runtime !== undefined && input.runtime !== "bundled") {
-          throw new AppRegistryError(
-            "应用的运行方式只能是自带运行时（bundled）。",
-          );
-        }
-        const cwd = input.cwd?.trim();
-        entry = {
-          ref: mintRef(),
-          name,
-          kind: "stdio",
-          command,
-          args: [...input.args],
-          env: { ...input.env },
-          ...(cwd ? { cwd } : {}),
-          ...(input.runtime ? { runtime: input.runtime } : {}),
-          enabled,
-        };
-      } else {
-        throw new AppRegistryError("应用的类型只能是 stdio 或 http。");
-      }
-      save([...apps, entry]);
-      return entry;
+        save([...apps, entry]);
+        return entry;
+      });
     },
 
     remove(target) {
-      const app = find(target);
-      if (!app) return false;
-      save(list().filter((other) => other.ref !== app.ref));
-      return true;
+      return change(() => {
+        const app = find(target);
+        if (!app) return false;
+        save(list().filter((other) => other.ref !== app.ref));
+        return true;
+      });
     },
 
     setEnabled(target, enabled) {
-      const app = find(target);
-      if (!app)
-        throw new AppRegistryError(`没有叫「${target.trim()}」的应用。`);
-      const updated: AppEntry = { ...app, enabled };
-      save(list().map((other) => (other.ref === app.ref ? updated : other)));
-      return updated;
+      return change(() => {
+        const app = find(target);
+        if (!app)
+          throw new AppRegistryError(`没有叫「${target.trim()}」的应用。`);
+        const updated: AppEntry = { ...app, enabled };
+        save(list().map((other) => (other.ref === app.ref ? updated : other)));
+        return updated;
+      });
     },
   };
 }
