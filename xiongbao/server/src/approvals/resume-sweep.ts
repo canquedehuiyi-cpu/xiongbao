@@ -1322,8 +1322,8 @@ export function createApprovalResumeTick(deps: {
              * turn that carries on from it waits, uncounted. It leaves its computer's line, so that it
              * holds up nobody else's work there; its turn may then run beside another conversation's.
              */
-            if (conversationBusy(error)) {
-              await approvalQueue.release({
+            const carriedOnLater = () =>
+              approvalQueue.release({
                 kind: item.kind,
                 key: item.key,
                 owner: approvalOwner,
@@ -1332,6 +1332,8 @@ export function createApprovalResumeTick(deps: {
                 uncounted: true,
                 payload: { computer: null },
               });
+            if (conversationBusy(error)) {
+              await carriedOnLater();
               return;
             }
             // The queue will not hand this item out again, so the conversation hears now or never.
@@ -1347,6 +1349,11 @@ export function createApprovalResumeTick(deps: {
               } catch (failure) {
                 if (failure instanceof SayLaterError) {
                   await sayLater(failure);
+                  return;
+                }
+                // Nor is the turn that asked over: its row would wait on this for good.
+                if (conversationBusy(failure)) {
+                  await carriedOnLater();
                   return;
                 }
                 console.error(

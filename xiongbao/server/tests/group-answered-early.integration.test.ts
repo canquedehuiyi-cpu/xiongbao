@@ -323,7 +323,7 @@ test("群里那一轮还在列文件时本人就同意：收完尾以后员工�
   });
 }, 30_000);
 
-test("那一轮的行还在等上一件时，下一件就被同意了：不收掉，等它收完尾再来；已经结束的行照旧收掉", async () => {
+test("那一行在等本人答复别的事，或者已经结束：不占着队，照旧收掉", async () => {
   const real = await realWorld();
   const { g, asked, askedIn } = real;
   const key = await g.send("@Ada 发邮件");
@@ -339,12 +339,13 @@ test("那一轮的行还在等上一件时，下一件就被同意了：不收�
           went += 1;
           return { replyText: "接着做" };
         },
-        // 接着做的那一轮再开的审批，快照里的 cardRef 是群消息那一轮。
         { threadId, runRef: askedIn[0] as string },
       ),
     ).catch((error: Error) => error.name);
-  expect(await next("another-approval")).toBe("ThreadBusyError");
-  expect(went).toBe(0);
+  expect(await next("another-approval")).toEqual({
+    replyText: "",
+    stopped: true,
+  });
   await g.decide(asked[0] as string);
   await g.tick();
   expect((await g.lines(key))[0]?.status).toBe("completed");
