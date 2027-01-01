@@ -38,6 +38,7 @@ import {
 import { SYSTEM_TENANT, TEAM_TENANT } from "../src/db/schema/tenant";
 import { createLegalConsent } from "../src/legal/consent";
 import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
+import { startRoutineClock } from "../src/routines/clock";
 import { createRoutineRunner } from "../src/routines/runner";
 import { MINIMUM_INTERVAL_MS } from "../src/routines/schedule";
 import { createRoutineStore } from "../src/routines/store";
@@ -2033,5 +2034,156 @@ describe("saying that a sweep happened at all", () => {
     const rows = await asPlatform(() => database.select().from(routineSweeps));
     expect(rows).toHaveLength(1);
     expect(rows[0]?.owner).toBe("sweeper-two");
+  });
+});
+
+/**
+ * The server firing its own routines (`routines/clock.ts`): what a deployment of one container has, and
+ * all of what it has. Started here at a few milliseconds a pass, over the same database and queue.
+ */
+describe("the server's own clock", () => {
+  const clocks: { stop: () => void }[] = [];
+  /** Every run a clock started, in order. */
+  let started: string[] = [];
+
+  function startClock(
+    overrides: Partial<Parameters<typeof startRoutineClock>[0]> = {},
+    everyMs = 20,
+  ) {
+    const clock = startRoutineClock(
+      {
+        routineStore: store,
+        queue,
+        owner: `clock-${clocks.length}`,
+        runner: {
+          run: async (routineRunId) => {
+            started.push(routineRunId);
+          },
+        },
+        ...overrides,
+      },
+      everyMs,
+    );
+    clocks.push(clock);
+    return clock;
+  }
+  async function until(what: string, done: () => Promise<boolean> | boolean) {
+    const deadline = Date.now() + 5_000;
+    while (!(await done())) {
+      if (Date.now() > deadline) throw new Error(`never: ${what}`);
+      await Bun.sleep(10);
+    }
+  }
+
+  beforeEach(() => {
+    started = [];
+  });
+  afterEach(async () => {
+    for (const clock of clocks.splice(0)) clock.stop();
+    // A pass already begun is left to finish; nothing after this test may meet it.
+    await Bun.sleep(50);
+  });
+
+  test("a due routine is run with nothing else running, and the page is told somebody is looking", async () => {
+    await asPlatform(() => database.delete(routineSweeps));
+    const { routine } = await makeRoutine("Nobody else here.");
+    const { next } = await makeDueAMinuteAgo(routine.id);
+
+    startClock();
+    await until("the routine was run", () => started.length > 0);
+
+    const runs = await runsFor(routine.id);
+    expect(runs.map((run) => run.id)).toEqual(started);
+    expect((await readRoutine(routine.id))?.nextRunAt).toEqual(next);
+    const sweptAt = await asPlatform(() => store.lastSweptAt());
+    expect(Date.now() - (sweptAt?.getTime() ?? 0)).toBeLessThan(60_000);
+  });
+
+  test("two servers and a CronJob that still runs the script start it once between them", async () => {
+    const due = await Promise.all(
+      ["First.", "Second.", "Third."].map((each) => makeRoutine(each)),
+    );
+    for (const { routine } of due) await makeDueAMinuteAgo(routine.id);
+
+    startClock();
+    startClock();
+    for (let pass = 0; pass < 5; pass += 1) {
+      await asPlatform(async () => {
+        await offerDueRoutines(sweepOptions({ owner: "cron" }));
+        await dispatchClaimedRoutines(sweepOptions({ owner: "cron" }));
+      });
+      await Bun.sleep(20);
+    }
+
+    const ran = [...started, ...dispatched];
+    const opened = await Promise.all(
+      due.map(({ routine }) => runsFor(routine.id)),
+    );
+    expect(opened.map((runs) => runs.length)).toEqual([1, 1, 1]);
+    expect(ran.sort()).toEqual(
+      opened
+        .flat()
+        .map((run) => run.id)
+        .sort(),
+    );
+  });
+
+  test("what is due as the server starts is noticed at once, and begun only by the first pass", async () => {
+    const { routine } = await makeRoutine("Due while it was down.");
+    await makeDueAMinuteAgo(routine.id);
+
+    startClock({}, 60_000);
+    await until(
+      "the firing was queued",
+      async () => (await firingsFor(routine.id)).length === 1,
+    );
+
+    expect(started).toEqual([]);
+    expect(await runsFor(routine.id)).toHaveLength(0);
+  });
+
+  test("a pass the database failed is one line in the log, and the routine still runs", async () => {
+    const { routine } = await makeRoutine("The database blinked.");
+    await makeDueAMinuteAgo(routine.id);
+    const errors: string[] = [];
+    const loud = spyOn(console, "error").mockImplementation((...args) => {
+      errors.push(String(args[0]));
+    });
+    let blinks = 3;
+    try {
+      startClock({
+        routineStore: {
+          ...store,
+          dueRoutines: async (...args) => {
+            if (blinks > 0) {
+              blinks -= 1;
+              throw new Error("the database said no");
+            }
+            return store.dueRoutines(...args);
+          },
+        },
+      });
+      await until("the routine was run", () => started.length > 0);
+    } finally {
+      loud.mockRestore();
+    }
+
+    expect(errors.map((line) => JSON.parse(line).type)).toEqual([
+      "routine-sweep-error",
+      "routine-sweep-error",
+      "routine-sweep-error",
+    ]);
+    expect(await runsFor(routine.id)).toHaveLength(1);
+  });
+
+  test("once stopped it starts nothing more", async () => {
+    startClock().stop();
+    await Bun.sleep(50);
+    const { routine } = await makeRoutine("After the server stopped.");
+    await makeDueAMinuteAgo(routine.id);
+    await Bun.sleep(100);
+
+    expect(started).toEqual([]);
+    expect(await firingsFor(routine.id)).toHaveLength(0);
   });
 });

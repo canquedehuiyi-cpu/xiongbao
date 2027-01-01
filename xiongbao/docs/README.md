@@ -7,7 +7,7 @@ Start with the root [README](../README.md), then use these references:
 - [Personal edition](personal-edition.md): XiongBao Work for one person, with no sign-in and no Admin.
 - [Development](development.md): local setup, migrations, ports, and quality checks.
 - [Coworkers](coworkers.md): durable Bot profiles, channels, visibility, deletion, and external AG-UI registration.
-- [Routines](routines.md): standing instructions a Bot runs on a schedule, the worker that fires them, and who they run as.
+- [Routines](routines.md): standing instructions a Bot runs on a schedule, what fires them, and who they run as.
 - [招聘与组群](staffing.md): 在对话里让小管家起草新员工、员工改动和群聊，确认卡片上的各项，谁能确认，以及限制。
 - [招入外部员工](external-agents.md): 把电脑上的 Codex、Claude Code 招成员工：前提、招入步骤、手机批准、离线排队和常见问题。
 - [熊宝账号与手机任务](phone-tasks.md): 用熊宝账号登录，和给熊宝手机服务端用的 MCP 入口：配置、工具、次数、保留与删除。

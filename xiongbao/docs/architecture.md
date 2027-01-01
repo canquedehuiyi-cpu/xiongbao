@@ -191,9 +191,9 @@ that fires on a schedule and posts its reply into that channel as the person who
 
 The sweep that notices a routine is due sits beside the computer culler on one shared mechanism: both
 write to `work_items`, one PostgreSQL table claimed with `select ... for update skip locked`, leases
-timed on the database's own clock, and an attempt cap. Neither runs as a timer inside the API, because
-a timer fires in every replica and each would decide independently that the same firing or the same
-suspension is due; the queue is what lets exactly one claim it while every other replica's attempt
+timed on the database's own clock, and an attempt cap. The API server runs the routines sweep on a timer
+of its own, except on Kubernetes, where a CronJob does. Every replica's timer decides independently that
+the same firing is due; the queue is what lets exactly one claim it while every other replica's attempt
 collides harmlessly with the same row. See [routines.md](routines.md).
 
 ## Components

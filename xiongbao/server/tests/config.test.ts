@@ -355,6 +355,21 @@ describe("deployment configuration", () => {
     }
   });
 
+  test("fires due routines itself unless told not to, and refuses a typo", () => {
+    const sweeps = (value?: string) =>
+      loadConfig({
+        ...baseEnvironment,
+        ...(value === undefined ? {} : { XIONGBAO_ROUTINE_SWEEP: value }),
+      }).routineSweep;
+    // Nothing set is a single container with nothing else to fire them.
+    expect(sweeps()).toBe(true);
+    expect(sweeps("on")).toBe(true);
+    expect(sweeps("off")).toBe(false);
+    expect(() => sweeps("no")).toThrow(
+      'XIONGBAO_ROUTINE_SWEEP must be "on" or "off"',
+    );
+  });
+
   test("enables Google authentication when its complete deployment contract is present", () => {
     const config = loadConfig({
       ...baseEnvironment,
