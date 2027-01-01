@@ -471,8 +471,9 @@ export const createWaitStanding =
       cardId,
       handedOver:
         !cardId && (await cardIsAnothers(database, request, answered.cardId)),
-      // Stopped, the employee paused, resumed or not, or its heartbeat switched off. Not by what else had
-      // arranged it: a routine or an automation is asked about above, for switched off and on again its
+      // Stopped, the employee paused, resumed or not, its heartbeat switched off, or, for a crew's run, the
+      // automation that had begun it, or the run aborted. Not by what else had arranged it: a routine, or an
+      // automation that asked the employee itself, is asked about above, for switched off and on again its
       // person wants what they had seen to, and a goal ends its run itself.
       takenBack:
         threadId !== null && request.resolvedAt
@@ -483,7 +484,7 @@ export const createWaitStanding =
                 agentId: request.botId,
                 threadId,
                 runId: turn.cardRef ?? turn.runId,
-                by: by?.startsWith("heartbeat:") ? by : undefined,
+                by: /^(?:heartbeat|run):/.test(by ?? "") ? by : undefined,
               },
               request.resolvedAt,
               "answered",
