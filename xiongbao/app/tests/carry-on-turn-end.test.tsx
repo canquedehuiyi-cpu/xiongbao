@@ -36,6 +36,7 @@ import {
   SHOW_APP_ACCESS_TOOL,
 } from "@xiongbao/shared/connect-prompt";
 import { desktopMessage } from "@xiongbao/shared/desktop-control";
+import { HISTORY_UNREAD } from "@xiongbao/shared/history-unread";
 import { STEP_LIMIT_EVENT } from "@xiongbao/shared/step-limit";
 import { SEARCH_TOOLS } from "@xiongbao/shared/tool-search";
 import { TURN_LIMIT_EVENT } from "@xiongbao/shared/turn-notices";
@@ -123,6 +124,8 @@ let sayFailsAs: NotTaken = 503;
 /** 送出去以后断的：没有回话、回话开了头就断、员工收下了一直没有出声（服务器等不下去）、开始了才断（运行时说的，或者连接自己断）。 */
 type Broken = "no answer" | "cut" | "stalled" | "begun" | "under way";
 let sayBreaks: Broken | null = null;
+/** 服务器读不出这段对话以前的内容：哪一句都不收，来读的也答不上。 */
+let unread = false;
 /** 断了以后问过服务器哪几句；服务器答都收到了，那一轮还在做。没开的时候答不上来。 */
 let asked: string[][] = [];
 let atWork = false;
@@ -225,6 +228,8 @@ beforeAll(() => {
       if (pathname.endsWith("/run")) {
         const body = RunAgentInputSchema.parse(await request.json());
         runs.push(body);
+        if (unread)
+          return sse([{ type: "RUN_ERROR", message: HISTORY_UNREAD }]);
         const run = { threadId: body.threadId, runId: body.runId };
         const lastWords = body.messages.findLast(
           (message) => message.role === "user",
@@ -314,7 +319,9 @@ beforeAll(() => {
       if (pathname === "/api/team-bots/consents")
         return NativeResponse.json({ consents: [], everyBot: [] });
       if (/\/threads\/[^/]+\/messages$/.test(pathname))
-        return NativeResponse.json({ messages: [] });
+        return unread
+          ? NativeResponse.json({}, { status: 500 })
+          : NativeResponse.json({ messages: [] });
       if (pathname === "/api/me")
         return NativeResponse.json({
           user: {
@@ -388,6 +395,7 @@ beforeEach(() => {
   sayFails = 0;
   sayFailsAs = 503;
   sayBreaks = null;
+  unread = false;
   asked = [];
   atWork = false;
   replay = [];
@@ -629,6 +637,44 @@ for (const how of [
     await userEvent.setup({ document }).click(go);
     await waitFor(() => expect(words()).toHaveLength(3));
     expect(words().at(-1)).toBe(COMPUTER_READY_MESSAGE);
+    await waitFor(() => expect(cardOf(view)).toContain("员工接着做"));
+  }, 20_000);
+
+for (const known of [false, true])
+  test(`the server cannot read the conversation${known ? ", which the page knows from the sentence before" : ""}: 「继续刚才的事」 was not sent, is theirs to press again, and goes out once`, async () => {
+    answer = plainTurn;
+    const view = render(page());
+    const user = await ask(view);
+    await comesOnline();
+    const offered = () =>
+      view.findByRole("button", { name: "继续刚才的事" }, { timeout: 5000 });
+    await offered();
+    await pause();
+    unread = true;
+    if (known) {
+      await user.type(
+        view.getByRole("textbox", { name: "消息" }),
+        "顺便说一句",
+      );
+      await user.click(view.getByRole("button", { name: "发送消息" }));
+      await waitFor(() => expect(words().at(-1)).toBe("顺便说一句"));
+      await pause(600);
+    }
+    await user.click(await offered());
+    await pause(600);
+    // 页面已经知道读不出来的，自己就没有发；不知道的发过一次，服务器没有收。
+    expect(words()).toHaveLength(2);
+    await offered();
+    expect(cardOf(view)).not.toContain("员工接着做");
+    expect(cardOf(view)).not.toContain("不确定");
+    unread = false;
+    await user.click(await offered());
+    await waitFor(() => expect(words()).toHaveLength(3), { timeout: 5000 });
+    expect(
+      runs
+        .at(-1)
+        ?.messages.filter(({ content }) => content === COMPUTER_READY_MESSAGE),
+    ).toHaveLength(1);
     await waitFor(() => expect(cardOf(view)).toContain("员工接着做"));
   }, 20_000);
 

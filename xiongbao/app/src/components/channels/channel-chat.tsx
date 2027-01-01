@@ -1768,7 +1768,11 @@ export function ChannelChat({
         historyMissing.current = null;
       } else if (historyRefused()) {
         setRunError(HISTORY_UNREAD);
-        throw new Error(HISTORY_UNREAD);
+        // It never left this page: whoever sent it offers it again, and nobody is told that it is being done.
+        throw new SendFailureError(HISTORY_UNREAD, {
+          outcome: "unsent",
+          ended: true,
+        });
       }
     }
     /*
@@ -1959,6 +1963,12 @@ export function ChannelChat({
     // The server took nothing of it, so neither is it part of the conversation: sent again, it would be there twice.
     if (historyRefused() && target.messages.at(-1)?.role === "user")
       target.setMessages(target.messages.slice(0, -1));
+    // And it is certain that it did not: no need to ask, nor to say that nobody knows.
+    if (historyRefused() && !onServer && turnFailure.current !== null)
+      turnFailure.current = new SendFailureError(HISTORY_UNREAD, {
+        outcome: "unsent",
+        ended: true,
+      });
     if (!started && turnFailure.current === null && awaitingReply.current) {
       awaitingReply.current = false;
       // It never left this browser, so it is not part of the conversation: the words go back in the box.

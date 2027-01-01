@@ -520,6 +520,7 @@ tests/file-format-check.test.ts
 tests/form-check-guidance.test.ts
 tests/former-address-invitation.integration.test.ts
 tests/former-address.integration.test.ts
+tests/gateway-decided-computer.test.ts
 tests/generated-media-group.integration.test.ts
 tests/generated-media.integration.test.ts
 tests/git-tools-approval-real.test.ts
@@ -1097,6 +1098,7 @@ tests/void-external-queued.integration.test.ts
 tests/void-failed-but-done.integration.test.ts
 tests/void-failed-words.integration.test.ts
 tests/void-flow-action.integration.test.ts
+tests/void-flow-fired-acted.integration.test.ts
 tests/void-flow-fired.integration.test.ts
 tests/void-followed-parked.integration.test.ts
 tests/void-followed.integration.test.ts

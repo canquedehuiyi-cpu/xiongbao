@@ -272,6 +272,8 @@ export async function voidWaitingWork(
   // Before the runs still going are ended, which have not come to anything.
   const flowsOver = await flowsOverBeforeTheBan(tx, userId, held);
   const steps = await voidPipelines(tx, userId);
+  // And one that came to its end as its row was waited for: what is ended there is never `done`.
+  flowsOver.push(...(await flowsOverBeforeTheBan(tx, userId, () => false)));
   await voidMessages(tx, userId);
   const goals = await unstartedGoals(tx, userId);
   const stopped = (await runsThatWaited(tx, userId)).filter(
@@ -298,6 +300,7 @@ export async function voidWaitingWork(
     over.filter((ref) => !steps.includes(ref)),
   );
   await sayWhatWasDone(tx, userId);
+  await sayWhatFlowsDid(tx, userId);
   await sayInTheQueue(tx, userId, begun);
   await asThePerson(tx, userId, () => voidWikiJobs(tx, userId));
 }
@@ -538,6 +541,32 @@ async function sayWhatWasDone(tx: Transaction, userId: string): Promise<void> {
           among(table.id, runs),
         ),
       );
+}
+
+/**
+ * The same of a firing that started a WakerFlow. The card, the steps and the actions are its run's, which
+ * goes by a ref of its own; and a run that stopped by itself while its person was out says nothing of this
+ * anywhere else.
+ */
+async function sayWhatFlowsDid(tx: Transaction, userId: string): Promise<void> {
+  const fired = await flowsOfFirings(
+    tx,
+    userId,
+    eq(automationFirings.error, VOIDED_REASON),
+  );
+  for (const run of fired) {
+    const reason = firstOf(await saidBySteps(tx, userId, stepsOf(run), []));
+    if (reason !== VOIDED_REASON)
+      await tx
+        .update(automationFirings)
+        .set({ error: reason })
+        .where(
+          and(
+            eq(automationFirings.tenantId, userId),
+            sql`${automationFirings.id}::text = ${run.id}`,
+          ),
+        );
+  }
 }
 
 /**
@@ -1159,21 +1188,18 @@ async function overBeforeTheBan(
   };
 }
 
-/**
- * Firings whose WakerFlow run is done, or had failed or been stopped before the ban: `settleFlows`
- * (automations/waker-executor.ts) has only to write that on them, and it is what they came to. One that
- * failed while they were out was broken off by the ban, and is void.
- */
-async function flowsOverBeforeTheBan(
+/** This person's firings that started a WakerFlow and answer `which`, with the run each of them started. */
+const flowsOfFirings = (
   tx: Transaction,
   userId: string,
-  held: Held,
-): Promise<string[]> {
-  const rows = await tx
+  which: SQL | undefined,
+) =>
+  tx
     .select({
       id: sql<string>`${automationFirings.id}::text`,
       status: groupTaskRuns.status,
       at: groupTaskRuns.updatedAt,
+      steps: groupTaskRuns.steps,
     })
     .from(automationFirings)
     .innerJoin(
@@ -1190,13 +1216,26 @@ async function flowsOverBeforeTheBan(
         eq(groupTaskRuns.id, wakerFlowRequests.runId),
       ),
     )
-    .where(
-      and(
-        eq(automationFirings.tenantId, userId),
-        inArray(automationFirings.status, ["running", "waiting"]),
-        inArray(groupTaskRuns.status, ["done", "failed", "aborted"]),
-      ),
-    );
+    .where(and(eq(automationFirings.tenantId, userId), which));
+
+/**
+ * Firings whose WakerFlow run is done, or had failed or been stopped before the ban: `settleFlows`
+ * (automations/waker-executor.ts) has only to write that on them, and it is what they came to. One that
+ * failed while they were out was broken off by the ban, and is void.
+ */
+async function flowsOverBeforeTheBan(
+  tx: Transaction,
+  userId: string,
+  held: Held,
+): Promise<string[]> {
+  const rows = await flowsOfFirings(
+    tx,
+    userId,
+    and(
+      inArray(automationFirings.status, ["running", "waiting"]),
+      inArray(groupTaskRuns.status, ["done", "failed", "aborted"]),
+    ),
+  );
   return rows
     .filter(({ status, at }) => status === "done" || held(+at, +at))
     .map(({ id }) => id);
