@@ -1952,7 +1952,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         !failed &&
         !waiting &&
         !endsOnQuestion(events, false) &&
-        answerHandedIn(request.input.messages, events);
+        answerHandedIn(request.input, events);
       const nothingToShow =
         (unanswered && !answered) ||
         (!deliverableRef && saidNothing(events, earlier));

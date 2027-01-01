@@ -1164,6 +1164,52 @@ test("a step nobody comes back to says why while it is parked, and no longer onc
   expect(JSON.stringify(await pipeline.inspect(run))).not.toContain("晚了");
 });
 
+test("a later step that failed with 'try again' says the steps done before are done again, unless none was", async () => {
+  const again = "没等到本人，要重试请先看看。";
+  const plain = "这一步出错了。";
+  let parks = false;
+  let error = again;
+  const pipeline = build(async ({ agentId }) =>
+    agentId === STEPS[1]!.agentId
+      ? parks
+        ? ({ status: "awaiting_action", approvalId: "ap-again" } as const)
+        : ({ status: "failed", error } as const)
+      : ({ status: "done", output: "ok" } as const),
+  );
+  const templateId = await pipeline.createTemplate({
+    tenantId: tenant,
+    groupId,
+    name: "第二步没做成的流水线",
+    steps: STEPS,
+  });
+  const run = async (skipsFirst = false) => {
+    const { runId } = await pipeline.start({
+      tenantId: tenant,
+      templateId,
+      task: "第二步没做成",
+      initiatedBy: tenant,
+    });
+    const at = { tenantId: tenant, runId };
+    if (skipsFirst) await pipeline.skip(at);
+    return { ...at, steps: (await pipeline.advance(at)).steps };
+  };
+  expect((await run()).steps[1]?.error).toBe(`${again}${STEPS_BEFORE}`);
+  // Nothing was done before it, so nothing is done twice.
+  expect((await run(true)).steps[1]?.error).toBe(again);
+  error = plain;
+  expect((await run()).steps[1]?.error).toBe(plain);
+  // The same when it had parked, and was ended from outside.
+  parks = true;
+  const { steps: _, ...first } = await run();
+  expect(
+    (await pipeline.resume({ ...first, error: again })).steps[1]?.error,
+  ).toBe(`${again}${STEPS_BEFORE}`);
+  const { steps: __, ...second } = await run();
+  expect(
+    (await pipeline.abort({ ...second, reason: again })).steps[1]?.error,
+  ).toBe(`${again}${STEPS_BEFORE}`);
+});
+
 /**
  * Design test #7, against the risk the design doc calls this ticket's biggest one.
  *

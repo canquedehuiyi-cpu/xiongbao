@@ -48,5 +48,15 @@ export function groupWords(text: string): string {
     .replace(/^[\s，,：:、]+/, "");
 }
 
+/** 同一条消息，只去掉开头的身份说明和点到这个员工的名字：别的员工转来时带的、后面拼着的群聊记录都留着。 */
+export function groupSaid(text: string): string {
+  const [role = "", ...rest] = text.split("\n\n");
+  const named = role.indexOf(GROUP_ROLE);
+  if (!role.startsWith(YOU_ARE) || named < 0) return text;
+  return rest
+    .join("\n\n")
+    .replaceAll(`@${role.slice(YOU_ARE.length, named)}`, "");
+}
+
 /** 群聊记录里人说的话的说话人（员工用名字）。 */
 export const GROUP_PERSON_SPEAKER = "person";

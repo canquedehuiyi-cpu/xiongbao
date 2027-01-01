@@ -103,15 +103,24 @@ export const stepCalledOff = ({ tenantId, runId, runRef }: CrewStep) =>
     sql`exists (select 1 from jsonb_array_elements(${groupTaskRuns.steps}) step where step ->> 'runRef' = ${runRef})`,
   )})`;
 
-/** 前面还有步骤的，接在后面说：流程重新开是从第一步来，做过的会再做一遍。 */
-export const STEPS_BEFORE =
-  "前面的步骤已经走过了，从头重新开会把它们再做一遍。";
-/** 停在第 `cursor` 步（从 0 数）时写的话。WakerFlow 的从停下的那一步重试，不用说。 */
+/** 前面有做过的步骤，接在后面说：流程重新开是从第一步来，会再做一遍。 */
+export const STEPS_BEFORE = "前面做过的步骤，从头重新开会再做一遍。";
+type AtStep = {
+  cursor: number;
+  steps: readonly { state: string }[];
+  flowId: string | null | undefined;
+};
+/** 停在第 `cursor` 步（从 0 数）时写的话。WakerFlow 的从停下的那一步重试，不用说；前面的都被跳过了，也不用说。 */
 export const noteAtStep = (
   note: string,
-  cursor: number,
-  flowId: string | null | undefined,
-): string => (cursor > 0 && !flowId ? `${note}${STEPS_BEFORE}` : note);
+  { cursor, steps, flowId }: AtStep,
+): string =>
+  !flowId && steps.slice(0, cursor).some(({ state }) => state === "done")
+    ? `${note}${STEPS_BEFORE}`
+    : note;
+/** 这一步没做成时写的话：叫他重来的，才接上那一句。 */
+export const errorAtStep = (error: string, at: AtStep): string =>
+  /重试|重新/.test(error) ? noteAtStep(error, at) : error;
 
 /**
  * 群组流程停在等本人的那一步，写上员工为什么不会自己接着做。流程照样停着，本人自己决定怎么办；已经往下走了的，停着的
@@ -128,7 +137,7 @@ export async function noteOnParkedStep(
   await database
     .update(groupTaskRuns)
     .set({
-      steps: sql`jsonb_set(${steps}, array[${cursor}::text, 'error'], to_jsonb(${reason}::text || case when ${cursor} > 0 then ${STEPS_BEFORE}::text else '' end))`,
+      steps: sql`jsonb_set(${steps}, array[${cursor}::text, 'error'], to_jsonb(${reason}::text || case when exists (select 1 from jsonb_array_elements(${steps}) with ordinality before(step, nth) where nth <= ${cursor} and step ->> 'state' = 'done') then ${STEPS_BEFORE}::text else '' end))`,
     })
     .where(and(parkedOn(step), isNull(groupTaskRuns.flowId)));
 }

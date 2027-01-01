@@ -32,7 +32,7 @@ import {
 } from "../xiongbao-account/sign-in";
 import type { ActionStepRunner } from "./action-step";
 import { decide, routeAfter, stepBudget } from "./decision";
-import { noteAtStep } from "./parked";
+import { errorAtStep, noteAtStep } from "./parked";
 import { reapAbandonedPipelineRuns } from "./reap";
 
 /**
@@ -1804,7 +1804,13 @@ export function createPipelineStore(options: {
               ...(approvalId ? { approvalId } : {}),
               ...(question ? { question } : {}),
               ...(result.note
-                ? { error: noteAtStep(result.note, cursor, run.flowId) }
+                ? {
+                    error: noteAtStep(result.note, {
+                      cursor,
+                      steps: records,
+                      flowId: run.flowId,
+                    }),
+                  }
                 : {}),
             };
             if (
@@ -1862,7 +1868,11 @@ export function createPipelineStore(options: {
             // biome-ignore lint/style/noNonNullAssertion: the loop condition is this array's own length
             ...records[cursor]!,
             state: "failed",
-            error: result.error,
+            error: errorAtStep(result.error, {
+              cursor,
+              steps: records,
+              flowId: run.flowId,
+            }),
           };
           if (
             !(await writeRun(
@@ -2028,7 +2038,7 @@ export function createPipelineStore(options: {
           ? {
               ...record,
               state: "failed",
-              error: reason,
+              error: errorAtStep(reason, run),
               approvalId: undefined,
               question: undefined,
             }
@@ -2188,7 +2198,11 @@ export function createPipelineStore(options: {
         records[cursor] = {
           ...parked,
           state: "failed",
-          error: input.error,
+          error: errorAtStep(input.error, {
+            cursor,
+            steps: records,
+            flowId: run.flowId,
+          }),
           approvalId: undefined,
           question: undefined,
         };

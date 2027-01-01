@@ -9,14 +9,14 @@
  * 一字不差，写在最后：「结论：还没查到」也是结论，写了「结论」不等于答全了。没写的照旧按实际结果记没做完，话仍然在对话里；
  * 写了的也只是待查收，由本人看过才算完。
  */
-import {
-  type BaseEvent,
-  EventType,
-  type Message,
-  type RunAgentInput,
-} from "@ag-ui/client";
-import { uncheckedPhysical } from "./physical-gate";
-import { QUESTION, saidSoFar } from "./work-began";
+import { type BaseEvent, EventType, type RunAgentInput } from "@ag-ui/client";
+import { FOLLOW_UP_OPENS, readFiring } from "@xiongbao/shared/routine-firing";
+import { textOf } from "../agents/message-text";
+import { groupSaid, groupWords } from "../channels/group-transcript";
+import { COMPACTION_SUMMARY_CONTEXT } from "../threads/context-usage";
+
+type Conversation = Pick<RunAgentInput, "messages"> &
+  Partial<Pick<RunAgentInput, "context">>;
 
 /** 员工写在最后一行的话：三样都得当着本人的面说死，没答全的、还要动手的、要文件的都说不出口。 */
 export const ANSWERED_IN_FULL =
@@ -46,37 +46,77 @@ export function withAnswerAsked(
   };
 }
 
-/** 话里要的是表格、文件这类实物：和 `deliver_task` 只交文字时同一条规矩（`physical-gate.ts`）。 */
-const namesFile = (title: string): boolean =>
-  uncheckedPhysical({
-    items: [{ kind: "note", ref: "" }],
-    criteria: null,
-    title,
-    messages: [],
-  });
+/** 带着「份」「图」，说的却不是一样东西。「表示」不在内：「把订单表示例发我」要的就是表。 */
+const NOT_A_THING = /[月年股身省]份|份额|[企试意]图|图书/g;
+/** 要交的是一样东西：表、文件、报告、图。 */
+const THING =
+  /文件|檔案|文[档檔稿]|稿|[表錶]|[报報](?:告|表)|[周日月季年简]报|簡報|幻灯|投影片|课件|演示|海报|海報|[图圖]|照片|相片|截[屏圖]|视频|影片|音频|录[音像]|附件|压缩包|[清名][单單]|\b(?:files?|documents?|docx?|reports?|tables?|(?:spread)?sheets?|workbooks?|excel|xlsx?|csv|pdf|word|pptx?|slides?|decks?|presentations?|charts?|graphs?|images?|pictures?|photos?|screenshots?|posters?|videos?|audio|recordings?|attachments?|exports?|downloads?)\b/i;
+/** 也可能只是去看的地方：同一段话里说了要做，才算。 */
+const PLACE =
+  /网[页站]|網[頁站]|页面|頁面|程[序式]|应用|應用|软件|軟體|脚本|代码|\b(?:pages?|web ?sites?|apps?|programs?|scripts?|code)\b/i;
+const MAKES =
+  /[做写寫弄搞建搭画畫改]|设计|設計|生成|制作|製作|\b(?:make|create|build|write|design|generate|draw)\b/i;
+/** 没说是什么东西，说的是要一样东西的话：「导出来」「整理一下发我」「来一份」。 */
+const HAND_OVER =
+  /[导匯][出成]|下[载載]|[存做弄写寫]成|保存|生成|制作|製作|设计|設計|[画畫份]|整理|[汇彙][总總]|归档|打包|[做弄搞写寫][个個一]|一[版张張套]/;
+const namesThing = (words: string): boolean => {
+  const plain = words.replace(NOT_A_THING, " ");
+  return THING.test(plain) || (PLACE.test(plain) && MAKES.test(plain));
+};
+const asksForThing = (words: string): boolean =>
+  namesThing(words) || HAND_OVER.test(words.replace(NOT_A_THING, " "));
 
-/** 明明白白地说不：员工问「要做成表格吗？」，这样答的才不算要。 */
-const REFUSES =
-  /^(?:不用|不要|不需要|不必|没必要|算了|不|no)[了的吧]?(?=$|[\s，,。.！!、；;])/i;
-
-/** 另外要的一句答复，自己就说全了；先答应一声再说的，可能还是前面那件。 */
-const LOOKS_UP = /查|看一?看|看一?下|告诉我|问一?问|问一?下|说说|统计/;
-const AGREES_FIRST =
-  /^(?:可以|好|行|嗯|[对對]|是|需要|当然|[没沒]问题|就这[样么]|那就|ok|yes|sure)[的了吧啊呀嘛]*[\s，,。.！!]/i;
-const asksAnew = (words: string): boolean =>
-  (QUESTION.test(words) || LOOKS_UP.test(words)) && !AGREES_FIRST.test(words);
+/** 到点的交代里带着这些，说的就不只是它自己：「照上次的样子」「把刚才那件做完」。 */
+const LOOKS_BACK =
+  /[刚剛]才|上[次回面]|[之以]前|前面|那[个個份张張件些]|照|同上|老样子|一[样樣]|[继繼][续續]|接着|要求|说[过好的]|\b(?:previous|last|earlier|before|same|that|those|continue|as (?:agreed|asked))\b/i;
 
 /**
- * 交代里要表格、文件的，只说话不算交了。拿不准就当要：说过一次就一直算，连同员工问他要不要、他没有说不的；直到他另外
- * 要了一句答复，或者到点交代的又说了一遍。看多了，最多是答全了的也记没做完，话还在对话里；看漏了，没交的就成了待查收。
+ * 交代里要的是表格、文件这样一样东西，只说话就不算交了。
+ *
+ * 不去分辨哪一句说的是手上这件活。分过几遍，每一遍都有漏的：「我登录好了，你再看看」「为什么少了两单？补上」「整理一下发我」
+ * 接的都是前面要的那张表。所以这段对话里他要过、员工提过（他可能答应了）、群聊里别人说过的，都当要，说了「不用」的也一样，
+ * 已经交过的也一样（可能还要改）。只有到点由服务器交代的那一轮每次都把话说全，只看它自己。
+ *
+ * 看多了，最多是答全了的也记没做完，话还在对话里；看漏了，没交的就成了待查收。
  */
-function wantsFile(messages: readonly Message[]): boolean {
-  let wanted = false;
-  for (const { words, answers, piece, fired } of saidSoFar(messages)) {
-    if (piece === "new" && (fired || asksAnew(words))) wanted = false;
-    wanted ||= namesFile(words) || (!REFUSES.test(words) && namesFile(answers));
-  }
-  return wanted;
+function wantsThing({ messages, context }: Conversation): boolean {
+  const asked = messages.findLastIndex(({ role }) => role === "user");
+  const firing = readFiring(
+    groupWords(textOf(messages[asked]?.content)).trim(),
+  );
+  const alone =
+    firing !== null &&
+    !firing.startsWith(FOLLOW_UP_OPENS) &&
+    !LOOKS_BACK.test(firing);
+  const summaries = alone
+    ? []
+    : (context ?? []).filter(
+        ({ description }) => description === COMPACTION_SUMMARY_CONTEXT,
+      );
+  return (
+    summaries.some(({ value }) => namesThing(value)) ||
+    messages.slice(alone ? asked : 0).some((message, at) => {
+      if (message.role === "user") {
+        const { content } = message;
+        return (
+          asksForThing(groupSaid(textOf(content))) ||
+          // 他附了东西来：多半是要照着做、改好。
+          (Array.isArray(content) &&
+            content.some(({ type }) => type !== "text"))
+        );
+      }
+      if (message.role !== "assistant") return false;
+      return (
+        // 这一轮里说的，他还没有看到，不会是答应了。
+        (!alone && at < asked && namesThing(textOf(message.content))) ||
+        // 接活、提问时写的。看电脑的那些，写的是去看哪里。
+        (message.toolCalls ?? []).some(
+          ({ function: call }) =>
+            !call.name.startsWith("computer_") && namesThing(call.arguments),
+        )
+      );
+    })
+  );
 }
 
 /** 员工最后说的那一段话：最后一次用工具以后、分几段说的只看最后一段。前面写过、后来又改口的不算。 */
@@ -122,20 +162,27 @@ const linesOf = (said: string): string[] =>
     .map((line) => line.replaceAll("**", "").trim())
     .filter((line) => line !== "");
 
-const withoutStop = (line: string) => line.replace(/[。.！!]+$/, "");
+/** 就是那一句，末尾的句号写没写、写成什么都行。长的不是它，也不逐字去找行尾。 */
+const isHandIn = (line: string): boolean => {
+  const end = (words: string) => words.replace(/[。.！!]+$/, "");
+  return (
+    line.length <= ANSWERED_IN_FULL.length + 5 &&
+    end(line) === end(ANSWERED_IN_FULL)
+  );
+};
 
 /**
  * 员工把答复当成果交了：话说完了，写了怎么查的，最后一行就是那一句。交代里要实物的，员工写了也不算。
  */
 export function answerHandedIn(
-  messages: readonly Message[],
+  conversation: Conversation,
   events: readonly BaseEvent[],
 ): boolean {
   if (cutShort(events)) return false;
   const lines = linesOf(lastWordsOf(events));
   return (
-    withoutStop(lines.at(-1) ?? "") === withoutStop(ANSWERED_IN_FULL) &&
+    isHandIn(lines.at(-1) ?? "") &&
     lines.some((line) => /^(?:[-*•]\s*)?自查\s*[：:]\s*\S/.test(line)) &&
-    !wantsFile(messages)
+    !wantsThing(conversation)
   );
 }

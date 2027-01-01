@@ -2,7 +2,7 @@
  * 一段对话里，员工手上这件活是从哪一句开始交代的。
  *
  * 出错停下的一轮要告诉本人「还没开始」还是「可能做过了，先看看」，看的是这件活以前动过手没有（`delivery-stream.ts` 的
- * `askedBeforeWait`）；只说了一段话的一轮算不算答全了，看的是这件活要的是什么（`answer-only.ts`）。两处都从这里读本人说过的话。
+ * `askedBeforeWait`）。
  *
  * 对话里没有哪里写着「这是新的一件」，只能看话，总有看漏的：「把剩下两家也发了」接在一句没说完的话后面，也可能还是那件活。所以用它
  * 的地方不能靠它说死：以前动过手的，只说「这次交代的还没开始」，不说「什么都没有改动」（`passwords/resume.ts` 的 `notBegun`）。
@@ -31,10 +31,10 @@ const ANSWER = /^person-response:/;
 
 /** 叫员工接着上一轮做的话：「继续」按钮发的就是这两个字（`app/src/lib/channels/step-limit.ts`），自己打的也这样开头。 */
 const GO_ON =
-  /^(?:@\S+\s+)?(?:(?:请|麻烦你?|你|那就?|好的?[，,]?)*(?:继续|繼續|接着|重试|再试|再来|重新)|(?:go on|continue|retry|try again)\b)/i;
+  /^(?:@\S+\s+)?(?:(?:请|麻烦|你|那就?|好的?[，,]?)*(?:继续|繼續|接着|重试|再试|再来|重新)|(?:go on|continue|retry|try again)\b)/i;
 
 /** 在问一件事：自己就说全了，不用看前面。 */
-export const QUESTION =
+const QUESTION =
   /[？?]|几|多少|谁|什么|哪|吗|呢|怎么|咋|为何|是否|有没有|是不是/;
 
 /** 一句短短的答应或者挑一个：答的是员工刚才说的事，自己不交代什么，也不问什么。 */
@@ -75,32 +75,17 @@ const asksBack = (words: string): boolean =>
     .map((sentence) => sentence.trim())
     .some((sentence) => ASKS.test(withoutPolite(sentence)));
 
-/** 本人（或者到点的服务器）说的一句，和说的时候前面那一段停在哪。 */
-export type Said = {
-  /** 在对话里的下标。 */
-  at: number;
-  /** 他自己的话：不算拼在前后的说明、群聊记录和员工问的那一句。 */
-  words: string;
-  /** 这句话答的是什么：员工用工具问的，或者它最后那段话，他在答它、或者短短地答应了。没有就是空的。 */
-  answers: string;
-  /** 接着手上这件活说的，还是另外交代了一件；`older`：接着以前的一件，不知道是哪一件。 */
-  piece: "same" | "new" | "older";
-  /** 到点由服务器交代的（定时任务、自动任务、心跳、主动巡检）：每次都把话说全。 */
-  fired: boolean;
-};
-
-/** 对话里他说过的每一句。 */
-export function saidSoFar(messages: readonly Message[]): Said[] {
-  const all: Said[] = [];
-  const calls = new Map<string, { name: string; arguments: string }>();
+/** 这件活从哪一句开始交代：那句话在对话里的下标。 */
+export function whereWorkBegan(messages: readonly Message[]): number {
+  let from = 0;
+  const calls = new Map<string, string>();
   /** 本人为手上这件活说过的话。 */
   let known = new Set<string>();
   /** 没说完：最后是工具，或者服务器替它收了尾。交出去了的是说完了。 */
   let open = true;
   /** 用提问的工具问了他。 */
   let questioned = false;
-  /** 员工最后那段话（用提问的工具问的，就是问的那些），和它是不是在问他。 */
-  let last = "";
+  /** 员工最后那段话是在问他。 */
   let asking = false;
   messages.forEach((message, at) => {
     if (message.role === "user") {
@@ -110,7 +95,6 @@ export function saidSoFar(messages: readonly Message[]): Said[] {
       const firing = readFiring(words);
       const fired =
         firing !== null || /^(?:heartbeat|check-in):/.test(message.id);
-      const agreed = agrees(words);
       const same =
         open ||
         questioned ||
@@ -120,33 +104,22 @@ export function saidSoFar(messages: readonly Message[]): Said[] {
         (!fired &&
           (words === "" ||
             asking ||
-            agreed ||
+            agrees(words) ||
             known.has(words) ||
             GO_ON.test(words)));
-      const piece =
-        // 员工自己约的跟进：接着做原来那件。
-        ON_A_CARD.test(message.id) || firing?.startsWith(FOLLOW_UP_OPENS)
-          ? "older"
-          : same
-            ? "same"
-            : "new";
-      if (piece === "new") known = new Set();
+      // 员工自己约的跟进、服务器为一张卡叫起的：接着以前的一件，不知道是哪一件，整段都算。
+      if (ON_A_CARD.test(message.id) || firing?.startsWith(FOLLOW_UP_OPENS))
+        from = 0;
+      else if (!same) {
+        from = at;
+        known = new Set();
+      }
       known.add(words);
-      all.push({
-        at,
-        words,
-        answers:
-          asked || (!fired && (questioned || asking || agreed) ? last : ""),
-        piece,
-        fired,
-      });
       open = true;
       questioned = asking = false;
-      last = "";
     } else if (message.role === "assistant") {
       const asked = message.toolCalls ?? [];
       const words = textOf(message.content).trim();
-      if (words) last = words;
       open =
         asked.length > 0 ||
         // 只看结尾那一截：长话里逐字找行尾的空白太慢。
@@ -155,27 +128,14 @@ export function saidSoFar(messages: readonly Message[]): Said[] {
           .replace(/[*_\s]+$/, "")
           .endsWith(REPLY_TO_GO_ON);
       asking = asked.length === 0 && asksBack(words);
-      for (const call of asked) calls.set(call.id, call.function);
+      for (const call of asked) calls.set(call.id, call.function.name);
     } else if (message.role === "tool") {
-      const call = calls.get(message.toolCallId);
+      const tool = calls.get(message.toolCallId) ?? "";
       const result = resultOf(message.content);
-      open = !acceptedDelivery(call?.name ?? "", result);
+      open = !acceptedDelivery(tool, result);
       asking = false;
-      if (call && askedPerson(call.name, result)) {
-        questioned = true;
-        last = call.arguments;
-      }
+      if (askedPerson(tool, result)) questioned = true;
     }
   });
-  return all;
-}
-
-/** 这件活从哪一句开始交代：那句话在对话里的下标。 */
-export function whereWorkBegan(messages: readonly Message[]): number {
-  let from = 0;
-  for (const { at, piece } of saidSoFar(messages)) {
-    if (piece === "older") from = 0;
-    if (piece === "new") from = at;
-  }
   return from;
 }

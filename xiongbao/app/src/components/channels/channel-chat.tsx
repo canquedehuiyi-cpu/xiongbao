@@ -596,25 +596,36 @@ function turnFailed(
 
 /** A later run of a turn, which the server did not take: the step before it is done, and nothing came after. */
 function notCarriedOn(error: unknown, status: number): string {
-  // What the server says of it is for the person when it is a sentence; `busy` and the like are not.
-  const said = /"(?:error|message)"\s*:\s*"([^"]*[\u4e00-\u9fff][^"]*)"/.exec(
-    error instanceof Error ? error.message : "",
-  )?.[1];
+  // What the server says of a refusal is for the person when it is one plain sentence; `busy`, and what it
+  // says of its own breakdown, are not.
+  const { error: said } = ((error as { payload?: unknown } | null)?.payload ??
+    {}) as { error?: unknown };
+  const why =
+    status < 500 &&
+    typeof said === "string" &&
+    /^[\u4e00-\u9fff][^\n]{0,200}$/.test(said)
+      ? said.replace(/[。.]$/, "")
+      : undefined;
   return `员工做完一步，服务器没有接着往下做${
-    said ? `：${said.replace(/[。.]$/, "")}` : `（HTTP ${status}）`
+    why ? `：${why}` : `（HTTP ${status}）`
   }。先看看做到哪了，要它接着做就说一句「继续」。`;
 }
 const LEFT_ON_A_STEP =
   "断线的时候员工停在这一步上，没有接着做。先看看做到哪了，要它接着做就说一句「继续」。";
+
+/** Steps that wait for the person themselves: their cards say so, and the server goes on once they are done. */
+const WAITS_FOR_PERSON = new Set([
+  "computer_request_help",
+  "computer_request_secret",
+  "computer_request_sign_in",
+]);
 
 /** What the Bot said last, when it ends on a step nothing answered. Not one before the last thing said. */
 function openStepOf(messages: readonly Message[]) {
   const last = messages.findLast(({ role }) => role !== "tool");
   if (last?.role !== "assistant") return undefined;
   const open = unansweredToolCalls(messages);
-  const calls = (last.toolCalls ?? []).flatMap(({ id }) =>
-    open.has(id) ? [id] : [],
-  );
+  const calls = (last.toolCalls ?? []).filter(({ id }) => open.has(id));
   return calls.length > 0 ? { id: last.id, calls } : undefined;
 }
 
@@ -1393,6 +1404,8 @@ export function ChannelChat({
   const [turnsInFlight, setTurnsInFlight] = useState(0);
   /* Authoritative once this screen unmounts, where `setTurnsInFlight` becomes a no-op. */
   const turnsRef = useRef(0);
+  /** How many were begun here so far: what is read after one of them may be the next one's already. */
+  const turnsBegun = useRef(0);
   /** Whether this chat is still on screen, for a turn that finishes after it closed. */
   const onScreen = useRef(true);
   useEffect(() => {
@@ -1436,37 +1449,49 @@ export function ChannelChat({
   const [leftOn, setLeftOn] = useState<string | null>(null);
   /**
    * A turn this screen lost sight of is over, and what it wrote has been read. Said of it now is only what
-   * is still so: it answered after all, or it stopped on a step that this screen was to take.
+   * is still so: it answered after all, or it stopped on a step that this screen was to take. Nothing is said of
+   * a step once the next turn has begun (`begun`: as many as there were when this one ended).
    */
-  const afterLost = useCallback(async () => {
-    const unheard = unheardError.current;
-    if (
-      unheard?.settled &&
-      agentRef.current.messages.some(
-        ({ id, role }) => role === "assistant" && !unheard.heard.has(id),
+  const afterLost = useCallback(
+    async (begun: number) => {
+      const unheard = unheardError.current;
+      if (
+        unheard?.settled &&
+        agentRef.current.messages.some(
+          ({ id, role }) => role === "assistant" && !unheard.heard.has(id),
+        )
+      ) {
+        unheardError.current = null;
+        setRunError((shown) => (shown === unheard.text ? null : shown));
+      }
+      const movedOn = () =>
+        turnsBegun.current !== begun || stoppedByPerson.current;
+      const step = openStepOf(agentRef.current.messages);
+      if (
+        !step ||
+        movedOn() ||
+        step.calls.some((call) => WAITS_FOR_PERSON.has(call.function.name))
       )
-    ) {
-      unheardError.current = null;
-      setRunError((shown) => (shown === unheard.text ? null : shown));
-    }
-    const step = openStepOf(agentRef.current.messages);
-    if (!step || stoppedByPerson.current) return;
-    // One put to the person has its card, and the server takes it from there.
-    const inbox = await queryClient
-      .fetchQuery({ ...approvalInboxOptions(), staleTime: 0 })
-      .catch(() => undefined);
-    if (
-      !inbox ||
-      waitingOnPerson(inbox, channel.id, channel.threadId) ||
-      inbox.requests.some(({ action }) =>
-        step.calls.includes(action.toolCallId ?? ""),
+        return;
+      // One put to the person has its card, and the server takes it from there.
+      const inbox = await queryClient
+        .fetchQuery({ ...approvalInboxOptions(), staleTime: 0 })
+        .catch(() => undefined);
+      if (
+        !inbox ||
+        movedOn() ||
+        waitingOnPerson(inbox, channel.id, channel.threadId) ||
+        inbox.requests.some(({ action }) =>
+          step.calls.some(({ id }) => id === action.toolCallId),
+        )
       )
-    )
-      return;
-    setLeftOn(step.id);
-    if (unheard && unheard === unheardError.current)
-      setRunError((shown) => (shown === unheard.text ? null : shown));
-  }, [channel.id, channel.threadId]);
+        return;
+      setLeftOn(step.id);
+      if (unheard && unheard === unheardError.current)
+        setRunError((shown) => (shown === unheard.text ? null : shown));
+    },
+    [channel.id, channel.threadId],
+  );
   /** The first message, drawn before the agent has it, turned out never to have arrived. */
   const [seedMissing, setSeedMissing] = useState(false);
   /** A message that is not part of the conversation after all: it is on the list of what was not sent. */
@@ -1498,9 +1523,12 @@ export function ChannelChat({
       )
         follow(null);
       if (settled.missing.length > 0) takeOut(settled.missing);
+      if (settled.idle)
+        for (const id of settled.taken) turnWentThrough(channel.id, id);
+      const begun = turnsBegun.current;
       if (settled.idle && (now !== null || settled.taken.length > 0))
         void readAgain().then((read) => {
-          if (read && now !== null) return afterLost();
+          if (read && now !== null) return afterLost(begun);
         });
       const unheard = unheardError.current;
       if (unheard === null || unheard.settled || answered.length === 0 || !ours)
@@ -1512,7 +1540,7 @@ export function ChannelChat({
       unheardError.current = null;
       setRunError((shown) => (shown === unheard.text ? null : shown));
     },
-    [afterLost, follow, readAgain, takeOut],
+    [channel.id, afterLost, follow, readAgain, takeOut],
   );
   /*
    * Asked by the messages themselves, not read off what is kept of them: another window may have heard first,
@@ -1911,6 +1939,7 @@ export function ChannelChat({
       );
     }
     turnsRef.current += 1;
+    turnsBegun.current += 1;
     turnsInFlightForStage.current = turnsRef.current;
     setTurnsInFlight(turnsRef.current);
     if (turnsRef.current === 1) {
@@ -2414,7 +2443,11 @@ export function ChannelChat({
   /** What the server has said so far of the turn that was lost is drawn; before that there is nothing to draw. */
   const followed = following === "taken" || following === "asking";
   const left =
-    leftOn !== null && !working && openStepOf(agent.messages)?.id === leftOn;
+    leftOn !== null &&
+    !working &&
+    // The server has a turn of its own going: once they signed in on another page, say.
+    !channel.work?.some(({ kind }) => kind === "turn") &&
+    openStepOf(agent.messages)?.id === leftOn;
   const lastMessageId = agent.messages.at(-1)?.id ?? "";
   if (!working && !composerEmpty && typedAfter !== lastMessageId)
     setTypedAfter(lastMessageId);
