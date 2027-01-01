@@ -4353,6 +4353,9 @@ describe("a group turn carried on after an approval, with nothing said", () => {
     expect(forEveryone(HOP_OF_CHANGED_COMPUTER)).toBe(
       "转交出去的这件活还没做完，停在这里，不会自己接着做。可能已经做了一部分，请先核对，需要的话再重新交代。",
     );
+    // What an employee writes of its own accord stays as it is.
+    const own = "昨天那台电脑就被移除了，现在用新的。";
+    expect(forEveryone(own)).toBe(own);
   });
 
   test("批准的动作做成以后本人的熊宝账号断开：群里写明动作已经做了，不写是谁的账号停用", async () => {

@@ -45,6 +45,7 @@ import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { createWorkQueue, WORK_OFFERED_TOPIC } from "../src/work/queue";
+import { QUEUED_CUT_REASON } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -372,6 +373,11 @@ async function scene(name: string) {
     eq(workItems.kind, "bot.message"),
     sql`${workItems.payload}->>'toBotId' = ${codex.id}`,
   );
+  const homeward = and(
+    eq(workItems.tenantId, me.id),
+    eq(workItems.kind, "bot.message"),
+    sql`${workItems.payload}->>'answerIn' = ${me.threadId}`,
+  );
   const hop = () =>
     runAsTenant(
       me.id,
@@ -400,6 +406,30 @@ async function scene(name: string) {
           database.select().from(acpTurns).where(eq(acpTurns.tenantId, me.id)),
         )
       ).map(({ status }) => status),
+    /** As the queue leaves it where a hop is put back (`release`). */
+    saysWhyPutBack: (why: string) =>
+      runAsTenant("platform", () =>
+        database.update(workItems).set({ lastError: why }).where(mine),
+      ),
+    /** The employee's answer on its way to the conversation that asked. */
+    goingHome: async () =>
+      (
+        await runAsTenant(me.id, () =>
+          database.select().from(workItems).where(homeward),
+        )
+      ).map((row) => ({ over: row.finishedAt !== null, why: row.lastError })),
+    /** Behind somebody else's long hop, say. */
+    stillOnItsWay: () =>
+      runAsTenant("platform", () =>
+        database
+          .update(workItems)
+          .set({
+            finishedAt: null,
+            claimedBy: null,
+            runAt: sql`now() + interval '1 hour'`,
+          })
+          .where(homeward),
+      ),
     /** A day later the hop's row is gone. */
     sweptAway: () =>
       runAsTenant("platform", () => database.delete(workItems).where(mine)),
@@ -537,6 +567,19 @@ async function handedOverWhileOff(name: string) {
   expect(await here.shown()).toEqual(["delivered"]);
   return here;
 }
+/** The same, but a first try began, and went wrong: it is the second that found the computer off. */
+async function triedAndThenOff(name: string) {
+  const here = await scene(name);
+  here.behaves.fails = true;
+  await here.handsOver();
+  expect(await until(here.failed)).toBe(true);
+  expect(here.prompts()).toBe(1);
+  here.off();
+  await here.minuteLater();
+  expect(await until(here.over)).toBe(true);
+  expect(await here.waiting()).toContain("queued");
+  return here;
+}
 const isToldWhereItWasAsked = async (here: Scene, why = "那台电脑就被移除") => {
   expect(here.prompts()).toBe(0);
   expect(said).toEqual([
@@ -592,6 +635,64 @@ test("their whole account is cut instead: said where it was asked, and not shown
   await tellsDropped(here.me.id);
   await isToldWhereItWasAsked(here, "熊宝账号就停用或注销了");
   expect(await here.shown()).toEqual(["stopped"]);
+});
+
+for (const [what, swept] of [
+  ["soon", false],
+  ["a day later, with the hop's row swept away", true],
+] as const)
+  test(`a first try had begun and the computer was off for the second, and it is removed ${what}: they are asked to look first`, async () => {
+    const here = await triedAndThenOff(`tried-${swept}`);
+    if (swept) await here.sweptAway();
+    await removedAndBack(here);
+    await tellsDropped(here.me.id);
+    expect(here.prompts()).toBe(1);
+    expect(said).toEqual([
+      expect.stringMatching(
+        new RegExp(`^交给${here.codex.name}的这件活还没做完，.*请先核对`),
+      ),
+    ]);
+    expect(saidIn).toEqual([here.me.threadId]);
+    if (!swept) expect(await here.shown()).toEqual(["stopped"]);
+  });
+
+test("a first try had begun, the computer was off for the second, and their account is cut: not said to be unbegun", async () => {
+  const here = await triedAndThenOff("tried-cut");
+  await runAsTenant(here.me.id, () =>
+    takeBackAcpTurns(database, here.me.id, { keepOwn: false }),
+  );
+  await tellsDropped(here.me.id);
+  expect(said).toEqual([QUEUED_CUT_REASON]);
+  expect(saidIn).toEqual([here.me.threadId]);
+  expect(await here.shown()).toEqual(["stopped"]);
+});
+
+test("the hop was put back once before anything began, and its row still says why: not begun, and not shown as delivered", async () => {
+  const here = await scene("off-put-back");
+  here.off();
+  await busyWithSomebodyElse("off-put-back");
+  await here.handsOver();
+  await here.saysWhyPutBack("the database went away");
+  slow.free();
+  expect(await until(here.over)).toBe(true);
+  await here.removes();
+  await tellsDropped(here.me.id);
+  await isToldWhereItWasAsked(here);
+  expect(await here.shown()).toEqual(["stopped"]);
+});
+
+test("that it will go on once the computer is back is still on its way as it is dropped: it is not said after that", async () => {
+  const here = await handedOverWhileOff("off-on-its-way");
+  expect(await until(async () => (await here.goingHome()).length > 0)).toBe(
+    true,
+  );
+  await here.stillOnItsWay();
+  await here.removes();
+  await tellsDropped(here.me.id);
+  await isToldWhereItWasAsked(here);
+  expect(await here.goingHome()).toEqual([
+    { over: true, why: TURN_OF_REMOVED_COMPUTER },
+  ]);
 });
 
 test("asked of the external employee itself: said in its own conversation, as ever", async () => {
