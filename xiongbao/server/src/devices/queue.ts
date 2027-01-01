@@ -403,8 +403,8 @@ export async function giveUpWaiting(
     | {
         cardIn: readonly string[];
         deviceId?: string | undefined;
-        /** The conversations whose employee was using that computer already. */
-        same?: readonly string[];
+        /** The conversations it was used in already, and since when: no other one was left for it just now. */
+        already?: ReadonlyMap<string, Date>;
       },
 ): Promise<DispatchTarget[]> {
   const bot = "botId" in of;
@@ -434,8 +434,10 @@ export async function giveUpWaiting(
     });
   if (card)
     for (const id of of.cardIn)
-      if (!of.same?.includes(id))
-        await writeTakenBack(transaction, tenantId, `left:${id}`, { at, why });
+      await writeTakenBack(transaction, tenantId, `left:${id}`, {
+        at: of.already?.get(id)?.toISOString() ?? at,
+        why,
+      });
   if (!bot && threadIds.length === 0) return [];
   return giveUp(
     transaction,

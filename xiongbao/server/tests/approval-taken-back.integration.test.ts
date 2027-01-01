@@ -1,5 +1,5 @@
 import { afterAll, expect, spyOn, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import {
   configureBotLifecycle,
@@ -41,6 +41,7 @@ import {
   type DispatchTarget,
 } from "../src/devices/channel";
 import { createDeviceQueue, giveUpWaiting } from "../src/devices/queue";
+import { createDeviceSelector } from "../src/devices/selection";
 import { createDeviceStore } from "../src/devices/store";
 import { createHostAccessBroker } from "../src/host-access/broker";
 import { hostAccessTools } from "../src/host-access/tools";
@@ -140,6 +141,8 @@ async function world(name: string, queued = true) {
   });
   const target: DispatchTarget = { tenantId: tenant, deviceId: "old" };
   const channel = createDeviceChannel(queued ? { queue } : {});
+  /** Where a step is carried out. */
+  let worksOn = target.deviceId;
   const gateway = createComputerGateway({
     provider: {
       name: "unused",
@@ -153,15 +156,16 @@ async function world(name: string, queued = true) {
       reset: async () => ({ cleared: false }),
     },
     transport: createRunnerTransport(channel),
-    resolveDevice: async () => target,
+    resolveDevice: async () => ({ ...target, deviceId: worksOn }),
     auditStore: { insert: async () => undefined },
     policy: () => ({ mode: "enforce", allow: ["true"], deny: [] }),
     approvalGate: approvals.gate,
   });
   const ran: string[] = [];
   const turns = { refuse: false, whileItRuns: () => {} };
-  const comesOnline = () =>
-    channel.attach(target, {
+  const comesOnline = (deviceId = target.deviceId) => {
+    const attached = { ...target, deviceId };
+    return channel.attach(attached, {
       send(raw) {
         const frame = JSON.parse(raw) as {
           type: string;
@@ -174,7 +178,7 @@ async function world(name: string, queued = true) {
         turns.whileItRuns();
         queueMicrotask(
           () =>
-            void channel.settle(target, {
+            void channel.settle(attached, {
               id: frame.id,
               ok: true,
               output: { command, exitCode: 0, stdout: "ok", stderr: "" },
@@ -182,6 +186,7 @@ async function world(name: string, queued = true) {
         );
       },
     });
+  };
   const computerTools = async (
     actorId: string,
     agentId: string,
@@ -360,14 +365,24 @@ async function world(name: string, queued = true) {
   };
   const said: string[] = [];
   const continued: string[] = [];
-  /** The computer this employee uses, where each keeps to one of its own (`devices/selection.ts`). */
-  let uses = target.deviceId;
+  /** The computer this employee uses, where each keeps to one of its own: in the server's memory. */
+  const clock = { ahead: 0 };
+  let reachable = target.deviceId;
+  const started = () =>
+    createDeviceSelector({
+      ownerOf: async () => tenant,
+      devicesOf: (owner) => store.list(owner),
+      isReachable: ({ deviceId }) => deviceId === reachable,
+      now: () => Date.now() + clock.ahead,
+    });
+  let selector = started();
   const store = createDeviceStore(database, {
-    usedBy: () => uses,
-    onMoved: (_, { deviceId }) => {
-      uses = deviceId;
+    usedBy: (agentId, owner) => selector.held(agentId, owner),
+    onMoved: (agentIds, to) => {
+      for (const agentId of agentIds) selector.use(agentId, to);
     },
   });
+  expect((await selector.forBot(botId)).deviceId).toBe(target.deviceId);
   const execute = createApprovedActionExecutor({
     sourceFor: async () => ({}),
     gate: approvals.gate,
@@ -462,7 +477,8 @@ async function world(name: string, queued = true) {
         ),
       ),
     /** 「继续」 on that card, on this computer; `choose`: with one computer per person, as in the cloud. */
-    goesOn: async (deviceId: string, choose = false) =>
+    goesOn: async (deviceId: string, choose = false) => {
+      worksOn = deviceId;
       expect(
         await store.goesOn(tenant, {
           card: randomUUID(),
@@ -471,9 +487,33 @@ async function world(name: string, queued = true) {
           choose,
           byItself: false,
         }),
-      ).toBe("yes"),
+      ).toBe("yes");
+    },
     /** Said in the settings, not on a card. */
     choose: (deviceId: string) => store.choose({ tenantId: tenant, deviceId }),
+    removed: async (deviceId: string) => {
+      const row = (await store.list(tenant)).find(
+        (each) => each.deviceId === deviceId,
+      );
+      expect(await store.remove(tenant, row?.id ?? "")).toBe(true);
+    },
+    restarted: async () => {
+      selector = started();
+    },
+    /** As if what it works on had been picked half a day ago. */
+    halfADayLater: async () => {
+      clock.ahead = -13 * 60 * 60 * 1000;
+      selector = started();
+      await selector.forBot(botId);
+      clock.ahead = 0;
+    },
+    /** Its next task, in another conversation, went to the computer that is there. */
+    tookTaskOn: async (deviceId: string) => {
+      reachable = deviceId;
+      expect((await selector.forTask(botId, randomUUID())).deviceId).toBe(
+        deviceId,
+      );
+    },
     /** As 「停止」 on 「动态」 does it, on a task handed on. */
     stopTurn: (turn: string) =>
       as(() =>
@@ -761,6 +801,83 @@ for (const choose of [false, true])
         `还没轮到这一步，${WHY[after === "later" ? "later" : "moved"]}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`,
       ]);
     });
+
+type Back = Awaited<ReturnType<typeof world>>["back"];
+for (const [choose, how, leave] of [
+  [false, "the old one is removed", (back) => back.removed("old")],
+  [false, "the server starts anew", (back) => back.restarted()],
+  [false, "half a day goes by", (back) => back.halfADayLater()],
+  [
+    false,
+    "its next task goes to the new one",
+    (back) => back.tookTaskOn("new"),
+  ],
+  [
+    true,
+    "they choose the new one in the settings",
+    (back) => back.choose("new"),
+  ],
+  [
+    true,
+    "the old one is removed and the new one chosen",
+    async (back) => {
+      await back.removed("old");
+      await back.choose("new");
+    },
+  ],
+] as [boolean, string, (back: Back) => Promise<void>][])
+  test(`approved for one computer, then ${how}, and they go on with the new one${choose ? ", one computer per person" : ""}: not carried out there`, async () => {
+    const here = await world(
+      `elsewhere-${createHash("md5").update(how).digest("hex").slice(0, 6)}`,
+    );
+    here.connectHost();
+    here.comesOnline();
+    here.comesOnline("new");
+    if (choose) await here.back.choose("old");
+    const ids = [
+      await here.approved(),
+      await here.approved(PERSON_INITIATOR, "host"),
+    ];
+    await settle(5);
+    await leave(here.back);
+    await settle(5);
+    await here.back.goesOn("new", choose);
+    for (const id of ids) await here.withHostPoller(() => here.turnComes(id));
+    expect([...here.ran, ...here.hostRan]).toEqual([]);
+    expect(here.continued).toEqual([]);
+    expect(here.said).toEqual(
+      ids.map(
+        () =>
+          `还没轮到这一步，${WHY.moved}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`,
+      ),
+    );
+    // Approved since, it is for this one.
+    const again = await here.approved();
+    await settle(5);
+    await here.back.goesOn("new", choose);
+    await here.turnComes(again);
+    expect(here.ran).toEqual([COMMAND]);
+    expect(here.continued).toHaveLength(1);
+  });
+
+test("they chose another computer in the settings and then the first again: what they approved before is not carried out, what they approved since is", async () => {
+  const here = await world("there-and-back");
+  here.comesOnline();
+  await here.back.choose("old");
+  const before = await here.approved();
+  await settle(5);
+  await here.back.choose("new");
+  await here.back.choose("old");
+  await settle(5);
+  const since = await here.approved();
+  await settle(5);
+  await here.back.choose("old");
+  await here.back.goesOn("old", true);
+  await here.turnComes(before);
+  expect(here.ran).toEqual([]);
+  await here.turnComes(since);
+  expect(here.ran).toEqual([COMMAND]);
+});
 
 for (const how of ["later", "moved"] as const)
   test(`with employees on the deployment's computer, approved and then ${how} about their own: a command there is carried out, a step of an app on their own is not`, async () => {

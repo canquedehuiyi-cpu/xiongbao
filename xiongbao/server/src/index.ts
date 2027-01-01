@@ -1022,8 +1022,7 @@ await startupLifecycle.run(async (startup) => {
     onMoved: (agentIds, target) => {
       for (const agentId of agentIds) deviceSelector.use(agentId, target);
     },
-    usedBy: (agentId, tenantId, machines) =>
-      deviceSelector.peek(agentId, tenantId, machines)?.deviceId,
+    usedBy: (agentId, tenantId) => deviceSelector.held(agentId, tenantId),
   });
 
   /*

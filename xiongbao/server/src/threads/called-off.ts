@@ -104,7 +104,7 @@ const TAKEN_BACK = "work.taken-back";
 /**
  * What an entry counts for: an employee, a conversation, a turn, or what arranges work; and, from a
  * conversation's card, what was last said of a computer there (`computer`), and when they last said 「暂不」 or
- * went on with another than it had used (`left`), which going on with the same one again does not hide.
+ * left the one it had used for another (`left`), which going on with the same one again does not hide.
  */
 type Scope =
   | `bot:${string}`

@@ -50,6 +50,14 @@ export type DeviceSelector = {
     tenantId: string,
     devices: DeviceCandidate[],
   ) => DispatchTarget | null;
+  /**
+   * The one it is working on, and since when it certainly was: its latest task's, or its own without one.
+   * None where that pick is over or its machine no longer there, and {@link peek} would name another.
+   */
+  held: (
+    botId: string,
+    tenantId: string,
+  ) => { deviceId: string; at: Date } | undefined;
 };
 
 const DEFAULT_PIN_TTL_MS = 12 * 60 * 60 * 1000;
@@ -62,7 +70,8 @@ const NO_PAIRED_MACHINE =
 const NO_CHOSEN_MACHINE =
   "这件事要在你的电脑上做，但还没有选员工用哪一台。请到「设置 › 电脑与设备」选一台，再让员工接着做。";
 
-type Pin = { tenantId: string; deviceId: string; at: number };
+/** `since`: where it was on this machine before the person said to go on with it (`use`). */
+type Pin = { tenantId: string; deviceId: string; at: number; since?: number };
 
 export function createDeviceSelector(
   options: DeviceSelectorOptions,
@@ -139,6 +148,13 @@ export function createDeviceSelector(
     return { key, target: { tenantId, deviceId } };
   };
 
+  const held: DeviceSelector["held"] = (botId, tenantId) => {
+    const pin = pins.get(latestTask.get(botId) ?? `${tenantId}/bot:${botId}`);
+    return pin && fresh(pin) && pin.tenantId === tenantId
+      ? { deviceId: pin.deviceId, at: new Date(pin.since ?? pin.at) }
+      : undefined;
+  };
+
   return {
     async forTask(botId, taskRef) {
       const { key, target } = await pick(botId, `task:${taskRef}`);
@@ -157,11 +173,15 @@ export function createDeviceSelector(
     },
     use(botId, target) {
       const own = `${target.tenantId}/bot:${botId}`;
+      const before = held(botId, target.tenantId);
+      const since =
+        before?.deviceId === target.deviceId ? before.at.getTime() : now();
       for (const key of new Set([own, latestTask.get(botId) ?? own])) {
         pins.delete(key);
-        pins.set(key, { ...target, at: now() });
+        pins.set(key, { ...target, at: now(), since });
       }
     },
+    held,
     peek(botId, tenantId, devices) {
       const registered = (pin: Pin | undefined): pin is Pin =>
         pin !== undefined &&
