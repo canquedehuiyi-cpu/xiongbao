@@ -505,7 +505,7 @@ export function createCardTurns(deps: CardTurnsDeps): CardTurns {
       }
       if (where.runId && emitRunEvent(where.runId, event)) return;
       await runAsTenant(tenantId, async () => {
-        await deps.runner.hydrate();
+        await deps.runner.hydrate(where.threadId);
         if (await deps.runner.isRunning({ threadId: where.threadId })) {
           log("task-card-notice-skipped", {
             threadId: where.threadId,

@@ -280,11 +280,13 @@ export async function interruptStaleRuns(deps: InterruptDeps): Promise<number> {
           const closing = interruptionEvents(stored, run.threadId, run.id);
           const next =
             rows.length === 0 ? 0 : (rows[rows.length - 1]?.seq ?? -1) + 1;
+          // Held until this lands: a later turn in the thread writes them as it ends.
           const [header] = await transaction
             .select({ messages: threads.messagesSnapshot })
             .from(threads)
             .where(eq(threads.id, run.threadId))
-            .limit(1);
+            .limit(1)
+            .for("no key update");
           const messages = messagesAfter(
             (header?.messages ?? []) as Message[],
             [...stored, ...closing],

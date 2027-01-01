@@ -106,8 +106,8 @@ export function createLocalThreadPlatform(
       return { thread: summary, created: stored === null };
     },
     getThreadMessages: async ({ threadId }) => {
-      // The store is cold after a restart until this tenant's threads are loaded (G01-E P18).
-      await runner.hydrate();
+      // The store is cold after a restart (G01-E P18), and lets go of what was not used for long.
+      await runner.hydrate(threadId);
       return {
         messages: runner.getThreadMessages(threadId).map(toPlatformRow),
       };

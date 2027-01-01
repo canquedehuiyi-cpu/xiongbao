@@ -306,7 +306,7 @@ export function createQueuedResultNotices(options: {
 
 /** Just enough of the deployment's thread runner (`threads/postgres-runner.ts`) to post one reply. */
 export type NoticeRunner = {
-  hydrate: () => Promise<void>;
+  hydrate: (threadId?: string) => Promise<void>;
   isRunning: (request: { threadId: string }) => Promise<boolean>;
   getThreadMessages: (threadId: string) => Message[];
   run: (request: {
@@ -405,7 +405,7 @@ export function createThreadResultPoster(options: {
         .where(eq(threadRuns.id, runId))
         .limit(1);
       if (already) return "posted";
-      await runner.hydrate();
+      await runner.hydrate(origin.threadId);
       if (await runner.isRunning({ threadId: origin.threadId })) return "busy";
       const history = runner.getThreadMessages(origin.threadId);
       const agent = new FixedReply(origin.botId, text);

@@ -4784,6 +4784,8 @@ export function mountCopilotRuntime(
      * endpoints and connect replay answer synchronously out of the in-memory store, which a restart
      * empties while the rows stay; so the person's first request that can touch a thread loads their
      * stored threads, in their frame, and every later one finds that load done. `/info` touches none.
+     * A request that reads one conversation names it: that load brings back the newest only, and the
+     * store lets go of what was not used for long. A run and a reconnect ask for theirs in the runner.
      */
     /*
      * What arrives here is a person's own chat, and the runner is told so (`asPersonChat`): it is what
@@ -4798,7 +4800,7 @@ export function mountCopilotRuntime(
     else request.signal.addEventListener("abort", arrived, { once: true });
     return runAsRuntimeActor(actor, () =>
       asPersonChat(async () => {
-        if (!describesItself) await runner.hydrate();
+        if (!describesItself) await runner.hydrate(threadRead(request.url));
         /*
          * A run or a reconnect can say nothing for longer than `Bun.serve` lets a response (a long
          * command the server runs, a model thinking, a card waiting for the person), so a stream that
@@ -4885,11 +4887,24 @@ export function mountCopilotRuntime(
      * that read safe to hand to a hop.
      */
     history: async (input: { threadId: string; actorId: string }) => {
-      // After a restart the store is cold until this tenant's threads are loaded (G01-E P18).
-      await runner.hydrate();
+      // The store is cold after a restart (G01-E P18), and lets go of what was not used for long.
+      await runner.hydrate(input.threadId);
       return runner.getThreadMessages(input.threadId);
     },
   };
+}
+
+/** The conversation a request to the runtime's own thread endpoints reads, which answer from memory. */
+function threadRead(url: string): string | undefined {
+  const id = /\/threads\/([^/]+)\/+(?:messages|events|state)\/*$/.exec(
+    new URL(url).pathname,
+  )?.[1];
+  try {
+    return id && decodeURIComponent(id);
+  } catch {
+    // The runtime answers an id it cannot read itself.
+    return undefined;
+  }
 }
 
 /** The checklist a routine's firing in these messages carries, as words, or nothing. */

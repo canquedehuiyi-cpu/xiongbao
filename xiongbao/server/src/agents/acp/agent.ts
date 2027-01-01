@@ -1645,7 +1645,7 @@ export function deviceAcpAgentFor(
 
 /** Just enough of the deployment's thread runner (`threads/postgres-runner.ts`) to post one run. */
 export type AcpThreadRunner = {
-  hydrate: () => Promise<void>;
+  hydrate: (threadId?: string) => Promise<void>;
   isRunning: (request: { threadId: string }) => Promise<boolean>;
   getThreadMessages: (threadId: string) => Message[];
   run: (request: {
@@ -1881,7 +1881,7 @@ export function createAcpTurnStarter(options: {
        * would be read as "not taken in", and the device would reconnect and send it again for ever.
        */
       if (adopted) markModelFree(agent);
-      await runner.hydrate();
+      await runner.hydrate(row.threadId);
       if (await runner.isRunning({ threadId: row.threadId }))
         throw new ConversationTaken(
           `thread ${row.threadId} is mid-run`,
