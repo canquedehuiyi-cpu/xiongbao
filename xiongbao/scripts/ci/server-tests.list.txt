@@ -893,6 +893,7 @@ tests/runner-socket-stubs.test.ts
 tests/runs-that-finish.test.ts
 tests/runtime-agents.integration.test.ts
 tests/runtime-own-runs.test.ts
+tests/said-its-last-twice.integration.test.ts
 tests/sandboxed-components.integration.test.ts
 tests/sandboxed-publication.integration.test.ts
 tests/sandboxed-routes.test.ts

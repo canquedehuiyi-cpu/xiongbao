@@ -128,7 +128,8 @@ function reachedEnd(run: Running): boolean {
  */
 export function saidItsLast(runId: string): void {
   const run = running.get(runId);
-  if (!run) return;
+  // 外部员工说两次：写下做完以前一次，收尾时一次。算头一次的：停用落在中间，活是停用以前做完的。
+  if (!run || (run.last && saidSince(run))) return;
   run.said = run.events.length;
   run.last = askLast(run);
 }
