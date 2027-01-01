@@ -42,10 +42,15 @@ export const createRunSigner =
       // it was, too: signed again after its person's account was disabled and given back, it would be
       // taken for one from after that (`accessHeldSince`).
       const { endsWithAccount: _of, ...hop } = previous;
+      const minted = mintedAt(previousAssertion, encryptionKey);
+      const acceptedAt = Math.min(
+        hop.acceptedAt ?? minted,
+        since ?? Number.POSITIVE_INFINITY,
+      );
       return mintRunAssertion(
-        { ...hop, ...ends },
+        { ...hop, ...ends, acceptedAt },
         encryptionKey,
-        mintedAt(previousAssertion, encryptionKey),
+        minted,
       );
     }
     const acceptedAt = acceptedSince(runId) ?? workingSince(actorId);

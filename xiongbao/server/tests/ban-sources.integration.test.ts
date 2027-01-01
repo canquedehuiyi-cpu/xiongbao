@@ -67,7 +67,10 @@ import {
   forgetAccountOnly,
 } from "../src/xiongbao-account/only";
 import { createAccountService } from "../src/xiongbao-account/service";
-import { configureSignIn } from "../src/xiongbao-account/sign-in";
+import {
+  configureSignIn,
+  noteRunEndsWithAccount,
+} from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 import { testEnvironment } from "./support/environment";
 import { bindTestRoleWriter } from "./support/role-writer";
@@ -1392,6 +1395,40 @@ describe("和熊宝断开的办法合在一起", () => {
     expect(await calls(before, botId)).toBe(401);
     expect(await calls(again(before), botId)).toBe(401);
     expect(await calls(again(mintRunAssertion(hop, key)), botId)).toBe(200);
+  });
+
+  // 答转交的那一轮断开熊宝就该停时，重签的凭证写着收下它的时刻：不能把停用前的转交写成恢复以后的。
+  test("停用前的转交，恢复以后由断开就该停的一轮来答：重签的凭证还是停用前的", async () => {
+    const id = await mailPerson("hop-ends");
+    const botId = `bot-${suite}`;
+    const hop = (acceptedAt?: number) =>
+      mintRunAssertion(
+        {
+          botId,
+          actorId: id,
+          runId: "asked-in",
+          threadId: "asked-in",
+          depth: 1,
+          handoff: { key: "hop-ends", owner: "worker" },
+          ...(acceptedAt === undefined ? {} : { acceptedAt }),
+        },
+        key,
+      );
+    const again = (previous: string) => {
+      const runId = randomUUID();
+      noteRunEndsWithAccount(runId, id);
+      return createRunSigner(key)(id)(botId, runId, "asked-in", previous);
+    };
+    const [plain, queued] = [hop(), Date.now()];
+    expect(await calls(again(plain), botId)).toBe(200);
+    await Bun.sleep(2);
+    await access(id, true);
+    await access(id, false);
+    await Bun.sleep(2);
+    // 停用前签的；停用前排上、恢复以后才签的。
+    expect(await calls(again(plain), botId)).toBe(401);
+    expect(await calls(again(hop(queued)), botId)).toBe(401);
+    expect(await calls(again(hop()), botId)).toBe(200);
   });
 
   test("停用前收下的活，准备好时已经恢复：这时才签的凭证也不能用；恢复以后收下的能用", async () => {
