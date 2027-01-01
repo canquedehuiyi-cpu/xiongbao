@@ -136,7 +136,11 @@ export function createRoutineRunner(options: {
   /** 这件活凭哪种登录安排的，是不是因为熊宝账号断开了不能跑（`xiongbao-account/sign-in.ts`）。 */
   signInOf?: SignInOfWork;
   /** Which of the owner's machines this coworker's actions run on, in device mode. */
-  deviceIdOf?: (agentId: string, taskRef?: string) => Promise<string | null>;
+  deviceIdOf?: (
+    agentId: string,
+    taskRef?: string,
+    channelId?: string,
+  ) => Promise<string | null>;
   /**
    * F03：这位内置员工这一轮有没有模型可调（`models/run-credential.ts` 的 `modelNotConnected`，在 owner 的帧里问）。
    * 给出错误就在问额度、开卡之前跳过这次触发。
@@ -466,7 +470,8 @@ export function createRoutineRunner(options: {
           triggerSource: "routine",
           channelRef: channelId,
           runRef: routineRunId,
-          deviceId: (await deviceIdOf?.(agentId, routineRunId)) ?? null,
+          deviceId:
+            (await deviceIdOf?.(agentId, routineRunId, channelId)) ?? null,
         });
         carded = true;
         taken.card = "now";

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { COMPUTER_ALREADY_CONNECTED } from "../../shared/connect-computer";
 import {
   isOwnersMachineTool,
   LOCAL_TOOL_NAMES,
@@ -106,11 +107,17 @@ function answeringSocket(
 function selectorFor(
   devices: DeviceCandidate[],
   reachable: (target: DispatchTarget) => boolean,
+  /** What the person said on a card, by conversation: kept by the store, not by the selector. */
+  said: ReadonlyMap<string, string> = new Map(),
+  now?: () => number,
 ) {
   return createDeviceSelector({
     ownerOf: async (botId) => (botId.startsWith("bot-") ? TENANT : null),
     devicesOf: async (tenantId) => (tenantId === TENANT ? devices : []),
     isReachable: reachable,
+    movedTo: async (tenantId, place) =>
+      tenantId === TENANT ? said.get(place) : undefined,
+    ...(now ? { now } : {}),
   });
 }
 
@@ -206,63 +213,65 @@ describe("each task picks its own machine", () => {
     expect((await selector.forTask("bot-1", "run-1")).deviceId).toBe("desktop");
   });
 
-  test("the machine its person picks on a card is the one the task goes on with", async () => {
+  test("the machine its person picks on a card is the one the conversation goes on with", async () => {
     const devices = [
       { deviceId: "laptop", online: true },
       { deviceId: "desktop", online: true },
     ];
-    const selector = selectorFor(devices, () => true);
-    const other = (id: string) => (id === "laptop" ? "desktop" : "laptop");
+    const said = new Map<string, string>();
+    const selector = selectorFor(devices, () => true, said);
+    const place = "conversation";
+    const first = await selector.forTask("bot-1", "run-a", { place });
+    const picked = first.deviceId === "laptop" ? "desktop" : "laptop";
+    said.set(place, picked);
 
-    // A turn under way, and the next one of the same Bot that names no task.
-    const first = await selector.forTask("bot-1", "run-a");
-    const picked = other(first.deviceId);
-    selector.use("bot-1", { tenantId: TENANT, deviceId: picked });
-    expect((await selector.forTask("bot-1", "run-a")).deviceId).toBe(picked);
-    expect((await selector.forBot("bot-1")).deviceId).toBe(picked);
-
-    // Another Bot's task stays where it is.
-    const second = await selector.forTask("bot-2", "run-b");
-    selector.use("bot-1", { tenantId: TENANT, deviceId: second.deviceId });
-    selector.use("bot-1", {
-      tenantId: TENANT,
-      deviceId: other(second.deviceId),
-    });
-    expect((await selector.forTask("bot-2", "run-b")).deviceId).toBe(
-      second.deviceId,
+    // The task under way, the next one, and an action that names no task.
+    expect(
+      (await selector.forCall("bot-1", { taskRef: "run-a", place })).deviceId,
+    ).toBe(picked);
+    expect((await selector.forTask("bot-1", "run-b", { place })).deviceId).toBe(
+      picked,
     );
-
-    // Asked before any task: the first one goes there too.
-    selector.use("bot-3", { tenantId: TENANT, deviceId: "desktop" });
-    expect((await selector.forBot("bot-3")).deviceId).toBe("desktop");
+    expect((await selector.forBot("bot-1", place)).deviceId).toBe(picked);
+    // What it hands to another Bot of theirs is asked for there as well.
+    expect(
+      (await selector.forCall("bot-2", { taskRef: "handed-over", place }))
+        .deviceId,
+    ).toBe(picked);
   });
 
-  test("the earlier of a Bot's two conversations goes on with the machine picked on its card too", async () => {
+  test("the earlier of a Bot's two conversations goes on with the machine picked on its card too, and the other stays", async () => {
     const devices = [
       { deviceId: "laptop", online: true },
       { deviceId: "desktop", online: true },
     ];
-    const selector = selectorFor(devices, () => true);
+    const said = new Map<string, string>();
+    const selector = selectorFor(devices, () => true, said);
 
     // Two conversations of one Bot wait for the person at once, each on a machine of its own, and the
     // card answered is the earlier one's: the latest task is not the one the person is talking about.
-    const earlier = await selector.forTask("bot-1", "run-a");
-    const later = await selector.forTask("bot-1", "run-b");
+    const earlier = await selector.forTask("bot-1", "run-a", { place: "a" });
+    const later = await selector.forTask("bot-1", "run-b", { place: "b" });
     expect(later.deviceId).not.toBe(earlier.deviceId);
-    selector.use("bot-1", later);
+    const on = async (taskRef: string, place: string, allowedOn?: string) =>
+      (
+        await selector.forCall("bot-1", {
+          taskRef,
+          place,
+          ...(allowedOn ? { allowedOn } : {}),
+        })
+      ).deviceId;
 
+    said.set("a", later.deviceId);
     // Neither its next step nor the call that was allowed may run on the machine they left.
-    const goesOn = selector.forCall("bot-1", {
-      taskRef: "run-a",
-      allowedOn: earlier.deviceId,
-    });
-    expect((await goesOn).deviceId).toBe(later.deviceId);
-    expect((await selector.forTask("bot-1", "run-a")).deviceId).toBe(
-      later.deviceId,
-    );
-    expect((await selector.forTask("bot-1", "run-b")).deviceId).toBe(
-      later.deviceId,
-    );
+    expect(await on("run-a", "a", earlier.deviceId)).toBe(later.deviceId);
+    expect(await on("run-b", "b")).toBe(later.deviceId);
+
+    // The later one's card: it goes to the other machine, and the earlier one stays where they put it.
+    said.set("b", earlier.deviceId);
+    expect(await on("run-b", "b")).toBe(earlier.deviceId);
+    expect(await on("run-a", "a")).toBe(later.deviceId);
+    expect(await on("run-c", "a")).toBe(later.deviceId);
   });
 
   test("peek answers what forBot would, and picks nothing", async () => {
@@ -284,31 +293,43 @@ describe("each task picks its own machine", () => {
     expect(selector.peek("bot-3", TENANT, [])).toBeNull();
   });
 
-  test("what the person said is kept over a restart, for as long as a pick, and while it is theirs", async () => {
+  test("peek names the machine the person said for the conversation that is looked at", async () => {
     const devices = [
       { deviceId: "laptop", online: true },
       { deviceId: "desktop", online: true },
     ];
-    const said = new Date("2027-01-01T00:00:00Z");
-    /** A server that has just started, `hours` after they said to go on with the desktop. */
-    const startedAgain = (hours: number) =>
-      createDeviceSelector({
-        ownerOf: async () => TENANT,
-        devicesOf: async () => devices,
-        isReachable: () => true,
-        now: () => said.getTime() + hours * 60 * 60 * 1000,
-        movedTo: async (tenantId, botId) =>
-          tenantId === TENANT && botId === "bot-1"
-            ? { deviceId: "desktop", at: said }
-            : undefined,
-      });
-    const first = async (hours: number, botId = "bot-1") =>
-      (await startedAgain(hours).forTask(botId, "run")).deviceId;
-    expect(await first(1)).toBe("desktop");
-    expect(await first(1, "bot-2")).toBe("laptop");
-    expect(await first(13)).toBe("laptop");
+    const selector = selectorFor(devices, () => true);
+    await selector.forTask("bot-1", "run");
+    const peek = (chosen?: string) =>
+      selector.peek("bot-1", TENANT, devices, chosen)?.deviceId;
+    expect(peek()).toBe("laptop");
+    expect(peek("desktop")).toBe("desktop");
+    expect(peek("no longer theirs")).toBe("laptop");
+  });
+
+  test("what the person said holds over a restart and however long ago it was, while that machine is theirs", async () => {
+    const devices = [
+      { deviceId: "laptop", online: true },
+      { deviceId: "desktop", online: true },
+    ];
+    let time = 0;
+    const said = new Map([["conversation", "desktop"]]);
+    /** A server that has just started, or another one beside it. */
+    const first = async (place: string) =>
+      (
+        await selectorFor(
+          devices,
+          () => true,
+          said,
+          () => time,
+        ).forTask("bot-1", "run", { place })
+      ).deviceId;
+    expect(await first("conversation")).toBe("desktop");
+    expect(await first("another")).toBe("laptop");
+    time = 400 * 24 * 60 * 60 * 1000;
+    expect(await first("conversation")).toBe("desktop");
     devices.splice(1, 1);
-    expect(await first(1)).toBe("laptop");
+    expect(await first("conversation")).toBe("laptop");
   });
 
   test("the one they said is away and another is on: its work waits there, and they are offered to move it", async () => {
@@ -316,38 +337,43 @@ describe("each task picks its own machine", () => {
       { deviceId: "laptop", online: true },
       { deviceId: "desktop", online: false },
     ];
-    let move: { deviceId: string; at: Date } | undefined = {
-      deviceId: "desktop",
-      at: new Date(),
+    const said = new Map([["conversation", "desktop"]]);
+    const selector = selectorFor(
+      devices,
+      ({ deviceId }) => deviceId === "laptop",
+      said,
+    );
+    const away = () =>
+      devices.some(
+        (one) => !one.online && [...said.values()].includes(one.deviceId),
+      );
+    /** What the tool answers in this conversation; undefined where the run does not get it at all. */
+    const offered = async (here: string) => {
+      const [tool] = await connectComputerTools({
+        botId: "bot-1",
+        actorId: TENANT,
+        ownerOf: async () => TENANT,
+        devicesOf: (tenantId, place) =>
+          selector.couldGoTo(tenantId, place, devices),
+        here: () => here,
+        awaySomewhere: async () => away(),
+      });
+      const answer = await tool?.execute({});
+      return answer && answer !== COMPUTER_ALREADY_CONNECTED
+        ? "card"
+        : answer && "connected";
     };
-    const selector = createDeviceSelector({
-      ownerOf: async () => TENANT,
-      devicesOf: async () => devices,
-      isReachable: ({ deviceId }) => deviceId === "laptop",
-      movedTo: async () => move,
-    });
-    const offered = async () =>
-      (
-        await connectComputerTools({
-          botId: "bot-1",
-          actorId: TENANT,
-          ownerOf: async () => TENANT,
-          devicesOf: (tenantId) =>
-            selector.couldGoTo("bot-1", tenantId, devices),
-        })
-      ).length;
-    const next = async (run: string) =>
-      (await selector.forTask("bot-1", run)).deviceId;
-    expect(await next("first")).toBe("desktop");
-    expect(await offered()).toBe(1);
+    const next = async (run: string, place: string) =>
+      (await selector.forTask("bot-1", run, { place })).deviceId;
+    expect(await next("first", "conversation")).toBe("desktop");
+    expect(await offered("conversation")).toBe("card");
+    // In another conversation nothing was said: new work takes the one that is on by itself.
+    expect(await next("other", "another")).toBe("laptop");
+    expect(await offered("another")).toBe("connected");
     // Said to go on with the one that is on: nothing is left to ask.
-    move = { deviceId: "laptop", at: new Date() };
-    expect(await next("second")).toBe("laptop");
-    expect(await offered()).toBe(0);
-    // Nothing said: new work takes the one that is on by itself.
-    move = undefined;
-    expect(await next("third")).toBe("laptop");
-    expect(await offered()).toBe(0);
+    said.set("conversation", "laptop");
+    expect(await next("second", "conversation")).toBe("laptop");
+    expect(await offered("conversation")).toBeUndefined();
   });
 
   test("work a Bot starts inside its own task is on that task's machine; another Bot's picks its own", async () => {
@@ -359,11 +385,26 @@ describe("each task picks its own machine", () => {
       () => true,
     );
     const on = async (botId: string, taskRef: string, startedIn?: string) =>
-      (await selector.forTask(botId, taskRef, startedIn)).deviceId;
+      (await selector.forTask(botId, taskRef, { startedIn })).deviceId;
     expect(await on("bot-1", "run")).toBe("laptop");
     expect(await on("bot-1", "part", "run")).toBe("laptop");
     expect(await on("bot-1", "part-of-the-part", "part")).toBe("laptop");
     expect(await on("bot-2", "handed-over", "run")).toBe("desktop");
+  });
+
+  test("two steps of one piece of work that start together are on one machine", async () => {
+    const selector = selectorFor(
+      [
+        { deviceId: "laptop", online: true },
+        { deviceId: "desktop", online: true },
+      ],
+      () => true,
+    );
+    const [card, call] = await Promise.all([
+      selector.forTask("bot-1", "run", { place: "conversation" }),
+      selector.forCall("bot-1", { taskRef: "run", place: "conversation" }),
+    ]);
+    expect(call.deviceId).toBe(card.deviceId);
   });
 
   test("a tenant with no paired machine is refused, and a Bot with no tenant too", async () => {

@@ -56,6 +56,7 @@ export const deviceKeys = {
   all: ["devices"] as const,
   list: () => ["devices", "list"] as const,
   actions: (id: string) => ["devices", id, "actions"] as const,
+  conversation: (id: string) => ["devices", "conversations", id] as const,
 };
 
 export type DeviceActionReview = {
@@ -96,6 +97,29 @@ export function devicesQueryOptions() {
     },
     // Presence is a fact about a machine that is not here, so the only way to learn it is to ask
     // again. Ten seconds is well inside the window that decides online or offline.
+    refetchInterval: 10_000,
+  });
+}
+
+/** 一段对话里的事在哪台电脑上做（还不知道就是 null），和在等每台电脑的有几步。都按电脑那一行的 id。 */
+export type ConversationComputer = {
+  uses: string | null;
+  waiting: Record<string, number>;
+};
+
+/** 设备模式里员工各用各的电脑，卡片上要先说清楚换了会怎样。旧服务器没有这个接口，就不说。 */
+export function conversationComputerQueryOptions(id: string) {
+  return queryOptions({
+    queryKey: deviceKeys.conversation(id),
+    queryFn: async () =>
+      (await (
+        await client(
+          `/api/devices/conversations/${encodeURIComponent(id)}`,
+          // 卡片在等它，才给「接着做」的按钮。
+          { signal: AbortSignal.timeout(8_000) },
+        )
+      ).json()) as ConversationComputer,
+    retry: false,
     refetchInterval: 10_000,
   });
 }

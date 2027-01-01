@@ -1,5 +1,15 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  ne,
+  sql,
+} from "drizzle-orm";
 import type { Database } from "../db/client";
 import {
   type DeviceApp,
@@ -8,15 +18,22 @@ import {
   intelligenceChannelMappings,
   OFFLINE_AFTER_MS,
   registeredDevices,
+  tasks,
   threads,
   users,
 } from "../db/schema";
 import type { QuotaService } from "../quota/limits";
 import { accessNotRevoked, isAccessRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
+import {
+  chosenFor,
+  computerRemoved,
+  type Moment,
+  writeTakenBack,
+} from "../threads/called-off";
 import { stillStands, type WatchedTurn } from "../threads/last-turn";
 import type { DispatchTarget } from "./channel";
-import { dropWaiting, giveUpWaiting } from "./queue";
+import { dropWaiting, giveUpWaiting, type Left, waitingFrom } from "./queue";
 
 /**
  * Devices and the pairing that admits one (ticket 016).
@@ -272,6 +289,15 @@ export type DeviceStore = {
       again?: boolean;
     },
   ) => Promise<"yes" | "gone" | "theirs">;
+  /**
+   * Where each piece of work has a computer of its own: the one this conversation's goes to, as far as that
+   * is known and the computer still theirs, and how many steps asked for here, or by a colleague it was
+   * handed to, wait for which. Going on with another one gives those up. By the computers' row ids.
+   */
+  inConversation: (
+    tenantId: string,
+    conversation: string,
+  ) => Promise<{ uses: string | null; waiting: Record<string, number> }>;
   remove: (tenantId: string, id: string) => Promise<boolean>;
 };
 
@@ -377,7 +403,7 @@ async function onCards(
 
 /** The threads behind one of the person's own conversations, and who answers there. */
 const threadsIn = (
-  transaction: Transaction,
+  transaction: Pick<Database, "select">,
   tenantId: string,
   conversation: string | undefined,
 ) =>
@@ -396,6 +422,45 @@ const threadsIn = (
             eq(intelligenceChannelMappings.channelId, conversation),
           ),
         );
+
+/**
+ * Where each piece of work has a computer of its own: the one this conversation's goes to as far as that is
+ * written down, and since when. What they last said here (`said`; none once that one was removed), else the
+ * one its latest task was given: with nothing said, two conversations of one employee may be on two.
+ */
+async function usedIn(
+  transaction: Pick<Database, "execute" | "select">,
+  tenantId: string,
+  threadId: string,
+  conversation: string | undefined,
+): Promise<{ deviceId?: string; at?: Moment; said: boolean } | undefined> {
+  const choice = await chosenFor(transaction, tenantId, threadId);
+  if (choice)
+    return choice.removed
+      ? { said: true }
+      : { deviceId: choice.deviceId, at: choice.since, said: true };
+  const [task] = await transaction
+    .select({
+      deviceId: tasks.deviceId,
+      at: sql<string>`${tasks.createdAt}::text`,
+    })
+    .from(tasks)
+    .where(
+      and(
+        eq(tasks.tenantId, tenantId),
+        inArray(tasks.channelRef, [
+          threadId,
+          ...(conversation ? [conversation] : []),
+        ]),
+        isNotNull(tasks.deviceId),
+      ),
+    )
+    .orderBy(desc(tasks.createdAt))
+    .limit(1);
+  return task?.deviceId
+    ? { deviceId: task.deviceId, at: task.at, said: false }
+    : undefined;
+}
 
 /** Their coworkers use this computer from here on, and every card that still waits for one knows it. */
 async function pick(
@@ -556,10 +621,29 @@ const record = (row: {
     reportedApps(row.apps) ?? [],
     trustedAppRefs(row.trustedAppRefs),
   ),
+  online: present(row).online,
+});
+
+const present = (row: { deviceId: string; lastSeenAt: Date | null }) => ({
+  deviceId: row.deviceId,
   online:
     row.lastSeenAt !== null &&
     Date.now() - row.lastSeenAt.getTime() < OFFLINE_AFTER_MS,
 });
+
+/** A person's computers, most recently seen first, and which one they chose. */
+const machinesOf = async (
+  handle: Pick<Database, "select">,
+  tenantId: string,
+) => {
+  const rows = await handle
+    .select({ device: registeredDevices, chosen: CHOSEN })
+    .from(registeredDevices)
+    .leftJoin(users, eq(users.id, registeredDevices.tenantId))
+    .where(eq(registeredDevices.tenantId, tenantId))
+    .orderBy(desc(registeredDevices.lastSeenAt));
+  return { machines: rows.map((row) => row.device), chosen: rows[0]?.chosen };
+};
 
 const withTrust = (
   apps: DeviceApp[],
@@ -574,8 +658,6 @@ export function createDeviceStore(
     onRevoked?: (target: { tenantId: string; deviceId: string }) => void;
     /** What waited for these computers was given up with a press on a card: its conversation is to be told. */
     onGivenUp?: (computers: DispatchTarget[]) => void;
-    /** The person goes on with this computer, in a conversation with these employees. */
-    onMoved?: (agentIds: string[], target: DispatchTarget) => void;
     /** Taken away by its owner: what it is doing is stopped, then its connection is closed. */
     onRemoved?: (target: {
       tenantId: string;
@@ -802,16 +884,10 @@ export function createDeviceStore(
     },
 
     async list(tenantId) {
-      const rows = await runAsTenant(tenantId, () =>
-        database
-          .select({ device: registeredDevices, chosen: CHOSEN })
-          .from(registeredDevices)
-          .leftJoin(users, eq(users.id, registeredDevices.tenantId))
-          .where(eq(registeredDevices.tenantId, tenantId))
-          .orderBy(desc(registeredDevices.lastSeenAt)),
+      const { machines, chosen } = await runAsTenant(tenantId, () =>
+        machinesOf(database, tenantId),
       );
-      const machines = rows.map((row) => row.device);
-      const used = computerInUse(machines, rows[0]?.chosen);
+      const used = computerInUse(machines, chosen);
       return machines.map((each) => record({ ...each, inUse: each === used }));
     },
 
@@ -847,7 +923,7 @@ export function createDeviceStore(
     async goesOn(tenantId, going) {
       const { card, conversation, deviceId, byItself, press, after, again } =
         going;
-      const { answer, givenUp, agentIds } = await runAsTenant(tenantId, () =>
+      const { answer, givenUp } = await runAsTenant(tenantId, () =>
         database.transaction(async (transaction) => {
           let answer: "yes" | "gone" | "theirs" = "yes";
           await onCards(transaction, tenantId, async (cards) => {
@@ -870,24 +946,82 @@ export function createDeviceStore(
               ? { card, conversation, said: "gone" }
               : undefined;
           });
-          if (answer !== "yes") return { answer, givenUp: [], agentIds: [] };
+          if (answer !== "yes") return { answer, givenUp: [] };
+          const asked = await threadsIn(transaction, tenantId, conversation);
+          const { machines, chosen } = await machinesOf(transaction, tenantId);
+          const pairedAt = machines.find(
+            (each) => each.deviceId === deviceId,
+          )?.createdAt;
+          const inUse = computerInUse(machines, chosen)?.deviceId;
+          const left = new Map<string, Left>();
+          for (const { id, agentId } of asked) {
+            // One computer per person, which was none or this one: the press leaves no other.
+            if (going.choose) {
+              if ((inUse ?? deviceId) === deviceId) left.set(id, "none");
+              continue;
+            }
+            /*
+             * Else a folder's does not, and what they approved before this one was in use here may have been
+             * for another, which was left in some other way than on this card.
+             */
+            const used = await usedIn(transaction, tenantId, id, conversation);
+            const same = used?.deviceId === deviceId;
+            const since =
+              pairedAt && same
+                ? used.at && new Date(used.at) > pairedAt
+                  ? used.at
+                  : pairedAt
+                : undefined;
+            const said = used?.said === true;
+            left.set(id, {
+              at: since,
+              why: said || (used && !same) ? "moved" : "unsure",
+            });
+            // From here on what this conversation has done is done there. Said already, it stays said.
+            if (!(same && said))
+              await writeTakenBack(transaction, tenantId, `moved:${id}`, {
+                why: "moved",
+                deviceId,
+                agentId,
+                usedSince: since,
+              });
+          }
           if (going.choose) await pick(transaction, tenantId, deviceId);
           // It is done on this one now: not on the one it waited for as well, when that comes back.
-          const asked = await threadsIn(transaction, tenantId, conversation);
-          const agentIds = [...new Set(asked.map((thread) => thread.agentId))];
           const givenUp = await giveUpWaiting(transaction, tenantId, {
             cardIn: asked.map((thread) => thread.id),
             deviceId,
-            // Where they have one for all, that one is kept (`pick`); else each employee's own is.
-            moved: going.choose ? [] : agentIds,
+            left,
+            own: !going.choose,
           });
-          return { answer, givenUp, agentIds };
+          return { answer, givenUp };
         }),
       );
       if (givenUp.length > 0) options?.onGivenUp?.(givenUp);
-      if (agentIds.length > 0)
-        options?.onMoved?.(agentIds, { tenantId, deviceId });
       return answer;
+    },
+
+    async inConversation(tenantId, conversation) {
+      return runAsTenant(tenantId, async () => {
+        const asked = await threadsIn(database, tenantId, conversation);
+        const { machines } = await machinesOf(database, tenantId);
+        const rows = new Map(machines.map((each) => [each.deviceId, each.id]));
+        const [first] = asked;
+        const used =
+          first &&
+          (await usedIn(database, tenantId, first.id, conversation))?.deviceId;
+        const waiting: Record<string, number> = {};
+        if (first)
+          for (const { deviceId, steps } of await waitingFrom(
+            database,
+            tenantId,
+            asked.map((thread) => thread.id),
+          )) {
+            const row = rows.get(deviceId);
+            if (row) waiting[row] = (waiting[row] ?? 0) + steps;
+          }
+        return { uses: (used && rows.get(used)) ?? null, waiting };
+      });
     },
 
     async tenantForCode(code) {
@@ -1070,6 +1204,8 @@ export function createDeviceStore(
             tenantId,
             deviceId: device.deviceId,
           });
+          // What they approved for it and is not carried out yet, should it be paired again before then.
+          await computerRemoved(transaction, tenantId, device.deviceId);
           /*
            * Several and none of them said: the last one left would be used without a word, as a single
            * machine is, though nobody ever said it. A name no machine has is written down instead, so that

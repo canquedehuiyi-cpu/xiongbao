@@ -949,6 +949,9 @@ test("return and the extension answer on a group card are said in the group, and
       .set({ status: "awaiting_review" })
       .where(eq(tasks.id, taskId)),
   );
+  // The history is in order of time, and the return is dated to the millisecond it was pressed in: pressed in
+  // the very one the round ended in, it would stand before that end.
+  await Bun.sleep(2);
   const adaTurnsBefore = recorders.get(ada)?.seen.length ?? 0;
 
   const returned = await call("POST", `${taskId}/return`, {

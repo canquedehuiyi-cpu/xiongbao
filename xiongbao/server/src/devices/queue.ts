@@ -16,13 +16,12 @@ import {
   isNull,
   ne,
   notInArray,
-  or,
   type SQL,
   sql,
 } from "drizzle-orm";
 import { dropAcpTurnsOf } from "../agents/acp/account-cut";
 import type { Database } from "../db/client";
-import { threadRuns, workItems } from "../db/schema";
+import { registeredDevices, threadRuns, workItems } from "../db/schema";
 import { actAs } from "../tenant/act-as";
 import { runAsTenant } from "../tenant/context";
 import type { SignedInWith } from "../tenant/sign-in-frame";
@@ -32,7 +31,9 @@ import {
   CALLED_OFF,
   type CalledOff,
   calledOff,
+  type Moment,
   momentAgo,
+  sentFrom,
   writeTakenBack,
 } from "../threads/called-off";
 import { refusedAtCut } from "../xiongbao-account/sign-in";
@@ -118,6 +119,8 @@ export type QueuedAction = {
 /** A concluded queued action whose outcome is owed to the conversation that asked for it. */
 export type QueuedNotice = {
   key: string;
+  /** When it ended. What was given up with one press ended at the same moment, on every computer. */
+  endedAt?: string;
   /** Never sent: its computer was removed, or became somebody else's, while it waited ({@link dropWaiting}). */
   removed?: true;
   action: string;
@@ -386,6 +389,51 @@ async function pressedAt(
 }
 
 /**
+ * What waits for a computer that is away and was asked for in these conversations, or by a colleague they
+ * handed something to: in which thread, for which computer, how many steps. In the person's own frame.
+ */
+export async function waitingFrom(
+  handle: Handle,
+  tenantId: string,
+  conversations: readonly string[],
+): Promise<{ threadId: string; deviceId: string; steps: number }[]> {
+  const prefix = runnerQueueKind({ tenantId, deviceId: "" });
+  const waiting = await handle.execute<{
+    thread: string;
+    kind: string;
+    steps: number;
+  }>(sql`select payload->'origin'->>'threadId' as thread, kind, count(*)::int as steps
+    from ${workItems} where ${and(
+      eq(workItems.tenantId, tenantId),
+      sql`starts_with(${workItems.kind}, ${prefix})`,
+      WAITING,
+      sql`${workItems.payload}->'origin'->>'threadId' is not null`,
+    )} group by 1, 2`);
+  const theirs = new Map<string, boolean>();
+  for (const { thread } of waiting)
+    if (!theirs.has(thread))
+      theirs.set(
+        thread,
+        conversations.includes(thread) ||
+          (await sentFrom(handle, tenantId, thread, conversations)),
+      );
+  return waiting
+    .filter(({ thread }) => theirs.get(thread))
+    .map(({ thread, kind, steps }) => ({
+      threadId: thread,
+      deviceId: kind.slice(prefix.length),
+      steps,
+    }));
+}
+
+/**
+ * Going on with a computer in a conversation, where that is not plainly leaving another one for it just now:
+ * they left none, or it was left at some moment before, or it is not known when. For what does not say which
+ * computer it was approved for; what does is held to that one.
+ */
+export type Left = "none" | { at?: Moment | undefined; why: CalledOff };
+
+/**
  * The person took back what they had asked for: they paused an employee, pressed 「停止」 in a
  * conversation, or said on its card not to connect a computer, or to go on with another one
  * (`deviceId`). What waits there for a computer that is away is given up, so that it neither runs when
@@ -406,14 +454,14 @@ export async function giveUpWaiting(
     | {
         cardIn: readonly string[];
         deviceId?: string | undefined;
-        /** The employees all of whose work goes to `deviceId` now, whichever conversation it is in. */
-        moved?: readonly string[];
+        left?: ReadonlyMap<string, Left>;
+        /** Each piece of work has a computer of its own: what these conversations sent out goes with them. */
+        own?: boolean;
       },
 ): Promise<DispatchTarget[]> {
   const bot = "botId" in of;
   const card = "cardIn" in of;
   const deviceId = card ? of.deviceId : undefined;
-  const moved = (card && of.moved) || [];
   const why: CalledOff = bot
     ? "paused"
     : card
@@ -425,32 +473,53 @@ export async function giveUpWaiting(
     ? momentAgo(transaction, 0)
     : pressedAt(transaction, of));
   const threadIds = bot ? [] : card ? of.cardIn : [of.threadId];
-  const ofBots = bot ? [of.botId] : moved;
   for (const scope of bot
     ? ([`bot:${of.botId}`] as const)
-    : [
-        ...threadIds.map((id) =>
-          card ? (`computer:${id}` as const) : (`thread:${id}` as const),
-        ),
-        ...moved.map((id) => `moved:${id}` as const),
-      ])
+    : threadIds.map((id) =>
+        card ? (`computer:${id}` as const) : (`thread:${id}` as const),
+      ))
     await writeTakenBack(transaction, tenantId, scope, {
       at,
       why,
       ...(deviceId ? { deviceId } : {}),
       ...("runId" in of && of.runId ? { runId: of.runId } : {}),
     });
+  if (card) {
+    const theirs = await transaction
+      .selectDistinct({ id: registeredDevices.deviceId })
+      .from(registeredDevices)
+      .where(eq(registeredDevices.tenantId, tenantId));
+    for (const id of of.cardIn) {
+      for (const other of theirs)
+        if (other.id !== deviceId)
+          await writeTakenBack(
+            transaction,
+            tenantId,
+            `left:${id}/${other.id}`,
+            {
+              at,
+              why,
+            },
+          );
+      const left = of.left?.get(id);
+      if (left !== "none")
+        await writeTakenBack(transaction, tenantId, `left:${id}`, {
+          at: left?.at ?? at,
+          why: left?.why ?? why,
+        });
+    }
+  }
   if (!bot && threadIds.length === 0) return [];
+  const sentOut =
+    card && of.own ? await waitingFrom(transaction, tenantId, threadIds) : [];
+  const asked = [...threadIds, ...sentOut.map((each) => each.threadId)];
   return giveUp(
     transaction,
     tenantId,
     and(
-      or(
-        inArray(sql`${workItems.payload}->'origin'->>'botId'`, [...ofBots]),
-        inArray(sql`${workItems.payload}->'origin'->>'threadId'`, [
-          ...threadIds,
-        ]),
-      ),
+      bot
+        ? sql`${workItems.payload}->'origin'->>'botId' = ${of.botId}`
+        : inArray(sql`${workItems.payload}->'origin'->>'threadId'`, asked),
       sql`${ROW_ASKED_AT} <= ${at}::text::timestamptz`,
       deviceId
         ? ne(workItems.kind, runnerQueueKind({ tenantId, deviceId }))
@@ -1131,6 +1200,9 @@ export function createDeviceQueue(
         return [
           {
             key: row.key.slice(`${runnerQueueKind(target)}:`.length),
+            ...(row.finishedAt
+              ? { endedAt: row.finishedAt.toISOString() }
+              : {}),
             ...(body.removed === true ? { removed: true as const } : {}),
             action: String(body.action ?? ""),
             payload: body.payload,

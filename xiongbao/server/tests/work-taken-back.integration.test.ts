@@ -8,7 +8,7 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import type { AuditInitiator } from "@xiongbao/toolkit/initiator";
-import { eq, like, sql } from "drizzle-orm";
+import { eq, like, type SQL, sql } from "drizzle-orm";
 import { Observable } from "rxjs";
 import { createActivityStore } from "../src/activity/activity";
 import { auditRoutineStore } from "../src/admin/controls";
@@ -37,6 +37,7 @@ import { createThreadIdentity } from "../src/channels/thread-identity";
 import {
   askedFrom,
   computerActionIdentity,
+  noteCameBack,
 } from "../src/computer/action-identity";
 import { personSeat } from "../src/computer/computer-key";
 import { createComputerGateway } from "../src/computer/gateway";
@@ -50,6 +51,7 @@ import {
   automationTriggers,
   groupTaskRuns,
   intelligenceChannelMappings,
+  registeredDevices,
   responsibilities,
   routines as routineRows,
   tasks,
@@ -87,8 +89,11 @@ import { runAsTenant } from "../src/tenant/context";
 import {
   CALLED_OFF,
   type CalledOff,
+  calledOff,
+  chosenFor,
   momentAgo,
   notGoneOn,
+  toldIn,
 } from "../src/threads/called-off";
 import { createLocalThreadPlatform } from "../src/threads/local-platform";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
@@ -112,6 +117,8 @@ const runner = new PostgresAgentRunner(database);
 const results = createQueuedResultNotices({
   queue,
   post: createThreadResultPoster({ database, runner }),
+  toldIn: (tenantId, threadId) =>
+    runAsTenant(tenantId, () => toldIn(database, tenantId, threadId)),
 });
 const tell = async (computers: DispatchTarget[]) => {
   for (const computer of computers) await results.announce(computer);
@@ -277,8 +284,7 @@ async function world(name: string) {
       ),
     );
   };
-  /** What the conversation was told of the commands it had queued. */
-  const told = (threadId = made.threadId, person = tenant) =>
+  const said = (threadId: string, person: string, opening: string) =>
     runAsTenant(person, async () => {
       await runner.hydrate();
       return runner
@@ -286,10 +292,16 @@ async function world(name: string) {
         .filter(
           (message: Message) =>
             message.role === "assistant" &&
-            String(message.content).startsWith("之前排队的"),
+            String(message.content).startsWith(opening),
         )
         .map((message) => String(message.content));
     });
+  /** What the conversation was told of the commands it had queued. */
+  const told = (threadId = made.threadId, person = tenant) =>
+    said(threadId, person, "之前排队的");
+  /** What it was told of those a colleague had queued, whom it had handed something to. */
+  const toldOfColleague = () =>
+    said(made.threadId, tenant, "交给同事做的那件事里");
   /** A turn of this conversation that has begun, and the card it works on. */
   const turn = (threadId = made.threadId, agentId = made.botId) =>
     as(async () => {
@@ -371,6 +383,7 @@ async function world(name: string) {
     comesOnline,
     asks,
     told,
+    toldOfColleague,
     turn,
     card,
     back,
@@ -1252,6 +1265,7 @@ for (const [what, { why, given, turns, asBefore }] of Object.entries(
     };
     await here.asks("echo while-away", next);
     here.comesOnline();
+    await poll(async () => (await queue.pending(here.target)) === 0);
     await here.asks("echo there", next);
     await poll(async () => (await queue.pending(here.target)) === 0);
     expect(here.ran).toEqual(["echo while-away", "echo there"]);
@@ -1728,6 +1742,23 @@ test("a subagent waited for the person on the spot, who paused and resumed the e
   );
 });
 
+test("two subagents waited for the person on the spot, and the earlier hand-back is heard of last: the turn that sent them out goes on", async () => {
+  const here = await world("spot-two-subagents");
+  const runId = await here.turn();
+  const earlier = new Date().toISOString();
+  await settle(5);
+  await here.back.pause();
+  await here.back.resume();
+  await settle(5);
+  noteCameBack(runId, new Date().toISOString());
+  noteCameBack(runId, earlier);
+  expect(await outcome(here.asks("echo sent-them-out", { runId }))).toBe(
+    "queued",
+  );
+  await here.back.pause();
+  expect(await outcome(here.asks("echo paused", { runId }))).not.toBe("queued");
+});
+
 for (const way of ["stop", "later", "pause"] as const)
   test(`a step approved after they had handed back on the spot and then said ${way}: it is done`, async () => {
     const here = await world(`spot-approved-${way}`);
@@ -1912,6 +1943,7 @@ test("「停止」 that gets here only once the next turn has begun takes back t
   );
   await here.asks("echo next-too", { runId: next });
   here.comesOnline();
+  await poll(async () => (await queue.pending(here.target)) === 0);
   await here.asks("echo next-there", { runId: next });
   await poll(async () => (await queue.pending(here.target)) === 0);
   expect(here.ran).toEqual(["echo next", "echo next-too", "echo next-there"]);
@@ -2026,8 +2058,8 @@ test("「暂不」 and another computer picked leave alone what is asked for aft
   expect(here.ran).toEqual(["echo later"]);
 });
 
-test("another computer picked in one conversation takes along what the employee had waiting for the old one in the others", async () => {
-  const here = await world("moved-all");
+test("another computer picked in one conversation: what waited there for the old one is not done, and what the others of the same employee wait for is", async () => {
+  const here = await world("moved-here");
   const second = { botId: here.botId, threadId: randomUUID() };
   await here.as(() =>
     database.insert(threads).values({
@@ -2044,30 +2076,167 @@ test("another computer picked in one conversation takes along what the employee 
       choose: false,
       byItself: false,
     });
-  const runId = await here.turn(second.threadId);
-  await here.asks("echo elsewhere", { in: second, runId });
+  const runId = await here.turn();
+  const theirs = {
+    in: second,
+    runId: await here.turn(second.threadId),
+  };
+  await here.asks("echo asked-here", { runId });
+  await here.asks("echo elsewhere", theirs);
   await here.asks("echo beside", { in: here.beside });
   await pick("new");
   // Told at once, not when the old one comes back, which may be never.
-  await poll(async () => (await here.told(second.threadId)).length === 1);
-  expect(await here.told(second.threadId)).toEqual([
-    voided("echo elsewhere", "moved"),
-  ]);
+  await poll(async () => (await here.told()).length === 1);
+  expect(await here.told()).toEqual([voided("echo asked-here", "moved")]);
   // Asked for before, and only now on its way to the old one.
-  expect(
-    await outcome(here.asks("echo on-its-way", { in: second, runId })),
-  ).toBe(notDone("moved"));
+  expect(await outcome(here.asks("echo on-its-way", { runId }))).toBe(
+    notDone("moved"),
+  );
+  expect(await outcome(here.asks("echo elsewhere-too", theirs))).toBe("queued");
   // Picked again, that turn goes on there.
   await pick(here.target.deviceId);
-  expect(await outcome(here.asks("echo back", { in: second, runId }))).toBe(
-    "queued",
+  expect(await outcome(here.asks("echo back", { runId }))).toBe("queued");
+  here.comesOnline();
+  await poll(async () => (await queue.pending(here.target)) === 0);
+  expect(here.ran).toEqual([
+    "echo elsewhere",
+    "echo beside",
+    "echo elsewhere-too",
+    "echo back",
+  ]);
+  expect(
+    (await here.told(second.threadId)).filter((line) => line.includes("作废")),
+  ).toEqual([]);
+});
+
+/** Something this conversation handed to a colleague, who works on it in a thread nobody is shown. */
+async function handedOver({ as, beside, tenant, threadId, turn }: World) {
+  const scratch = { botId: beside.botId, threadId: randomUUID() };
+  await as(() =>
+    database.insert(threads).values({
+      id: scratch.threadId,
+      agentId: scratch.botId,
+      messagesSnapshot: [],
+    }),
   );
+  const runId = await turn(scratch.threadId, scratch.botId);
+  await as(() =>
+    board.opened({
+      tenantId: tenant,
+      title: "交给同事的活",
+      executorAgentId: scratch.botId,
+      source: "handoff",
+      channelRef: threadId,
+      runRef: runId,
+    }),
+  );
+  return { ...scratch, runId };
+}
+
+test("another computer picked where something was handed to a colleague: what the colleague waits for goes along, and is told where it was asked for", async () => {
+  const here = await world("moved-handed-over");
+  const { runId, ...scratch } = await handedOver(here);
+  const pick = (deviceId: string) =>
+    store.goesOn(here.tenant, {
+      card: `card-${deviceId}`,
+      conversation: here.channelId,
+      deviceId,
+      choose: false,
+      byItself: false,
+    });
+  const before = { in: scratch, runId };
+  await here.asks("echo handed-over", before);
+  await here.asks("echo beside", { in: here.beside });
+  await pick("new");
+  await poll(async () => (await here.told(scratch.threadId)).length === 1);
+  await poll(async () => (await here.toldOfColleague()).length === 1);
+  expect(await here.toldOfColleague()).toEqual([
+    `交给同事做的那件事里，${voided("echo handed-over", "moved")}`,
+  ]);
+  expect(await outcome(here.asks("echo on-its-way", before))).toBe(
+    notDone("moved"),
+  );
+  await pick(here.target.deviceId);
+  expect(await outcome(here.asks("echo back", before))).toBe("queued");
   here.comesOnline();
   await poll(async () => (await queue.pending(here.target)) === 0);
   expect(here.ran).toEqual(["echo beside", "echo back"]);
 });
 
-test("the owner picks another computer: what a colleague had waiting for the old one is not done there, and their turn goes on on the new one", async () => {
+test("a conversation says which computer it uses and how many steps going on with another one gives up, to its own person only", async () => {
+  const here = await world("moved-counted");
+  const { runId, ...scratch } = await handedOver(here);
+  const [oldRow, newRow] = await here.as(() =>
+    database
+      .insert(registeredDevices)
+      .values(
+        ["old", "new"].map((deviceId) => ({
+          deviceId,
+          name: deviceId,
+          tokenHash: `${deviceId}-${here.tenant}`,
+          lastSeenAt: new Date(),
+        })),
+      )
+      .returning({ id: registeredDevices.id }),
+  );
+  const asked = (tenant = here.tenant) =>
+    store.inConversation(tenant, here.channelId);
+  expect(await asked()).toEqual({ uses: null, waiting: {} });
+  await here.asks("echo asked-here");
+  await here.asks("echo handed-over", { in: scratch, runId });
+  await here.asks("echo beside", { in: here.beside });
+  // Nobody said which one yet.
+  expect(await asked()).toEqual({
+    uses: null,
+    waiting: { [String(oldRow?.id)]: 2 },
+  });
+  expect(await asked((await world("moved-nosy")).tenant)).toEqual({
+    uses: null,
+    waiting: {},
+  });
+  await store.goesOn(here.tenant, {
+    card: "card-new",
+    conversation: here.channelId,
+    deviceId: "new",
+    choose: false,
+    byItself: false,
+  });
+  expect(await asked()).toEqual({ uses: String(newRow?.id), waiting: {} });
+  expect(
+    await store.inConversation(here.tenant, here.beside.channelId),
+  ).toEqual({ uses: null, waiting: { [String(oldRow?.id)]: 1 } });
+});
+
+test("a question answered long after the switch: the turn that goes on does nothing on the old computer", async () => {
+  const here = await world("moved-long-ago");
+  const asking = await here.turn();
+  await store.goesOn(here.tenant, {
+    card: "card-new",
+    conversation: here.channelId,
+    deviceId: "new",
+    choose: false,
+    byItself: false,
+  });
+  await here.as(() =>
+    database.execute(sql`update ${workItems} set finished_at = finished_at - interval '3 days'
+      where tenant_id = ${here.tenant} and kind = 'work.taken-back'`),
+  );
+  await here.as(() =>
+    database
+      .update(threadRuns)
+      .set({ createdAt: sql`now() - interval '4 days'` })
+      .where(eq(threadRuns.id, asking)),
+  );
+  // The choice was made days ago and still stands: whoever picks a computer for that turn reads it.
+  expect(
+    await here.as(() => chosenFor(database, here.tenant, here.threadId)),
+  ).toMatchObject({ deviceId: "new", removed: false });
+  expect(await outcome(here.asks("echo old", { runId: asking }))).toBe(
+    notDone("moved"),
+  );
+});
+
+test("the owner picks another computer in their own conversation: what a colleague has waiting for the old one stays as it was", async () => {
   const here = await world("moved-owner");
   const colleague = await world("moved-colleague");
   await colleague.as(() =>
@@ -2081,25 +2250,18 @@ test("the owner picks another computer: what a colleague had waiting for the old
     in: { botId: here.botId, threadId: colleague.threadId },
     person: colleague.tenant,
   };
-  const pick = (deviceId: string) =>
-    store.goesOn(here.tenant, {
-      card: `card-${deviceId}`,
-      conversation: here.channelId,
-      deviceId,
-      choose: false,
-      byItself: false,
-    });
-  const told = () => here.told(colleague.threadId, colleague.tenant);
   await here.asks("echo asked", theirs);
-  await pick("new");
-  await poll(async () => (await told()).length === 1);
-  // Which computer the owner uses is not the colleague's to read.
-  expect(await told()).toEqual([voided("echo asked", "withdrawn")]);
-  expect(await outcome(here.asks("echo before", theirs))).toBe(
-    notDone("withdrawn"),
-  );
-  await pick(here.target.deviceId);
-  expect(await outcome(here.asks("echo on-picked", theirs))).toBe("queued");
+  await store.goesOn(here.tenant, {
+    card: "card-new",
+    conversation: here.channelId,
+    deviceId: "new",
+    choose: false,
+    byItself: false,
+  });
+  expect(await outcome(here.asks("echo after", theirs))).toBe("queued");
+  here.comesOnline();
+  await poll(async () => (await queue.pending(here.target)) === 0);
+  expect(here.ran).toEqual(["echo asked", "echo after"]);
 });
 
 /** A subagent's model: its first step runs a command, its second says so. */
@@ -2250,4 +2412,74 @@ test("a colleague waits on the spot with somebody's employee, whose owner pauses
   );
   await spot.handBack();
   expect(await spot.runs("echo after")).toBe("queued");
+});
+
+test("whether work was taken back is looked up by its own keys, however many others have taken theirs back", async () => {
+  const here = await world("by-key");
+  const many = sql`${workItems.tenantId} = ${here.tenant} and ${workItems.key} like 'many-%'`;
+  await here.as(() =>
+    database.execute(sql`
+      insert into ${workItems} (tenant_id, kind, key, finished_at)
+      select ${here.tenant}, 'work.taken-back', 'many-' || ${suite}::text || n, clock_timestamp()
+      from generate_series(1, 5000) n`),
+  );
+  // As autovacuum does on a running system. While the statistics know of no mark at all, both indexes look
+  // as good, and which one is taken is chance.
+  const ownerUrl = new URL(process.env.TEST_DATABASE_ADMIN_URL ?? "");
+  ownerUrl.pathname = new URL(testDatabaseUrl()).pathname;
+  const owner = createDatabase(ownerUrl.toString(), { max: 1 });
+  await owner.$client.unsafe("analyze work_items");
+  await owner.$client.end();
+  type Node = { "Relation Name"?: string; "Index Cond"?: string } & {
+    Plans?: Node[];
+  };
+  /** A bitmap scan reads the table in one node, and its index in those below. */
+  const indexed = (node: Node): string[] => [
+    ...(node["Index Cond"] ? [node["Index Cond"]] : []),
+    ...(node.Plans ?? []).flatMap(indexed),
+  ];
+  const marksRead: string[] = [];
+  const walk = (node: Node) => {
+    if (node["Relation Name"] === "work_items")
+      marksRead.push(indexed(node).join(" ") || JSON.stringify(node));
+    else node.Plans?.forEach(walk);
+  };
+  const explained = {
+    execute: async (query: SQL) => {
+      const [row] = await database.execute<{ "QUERY PLAN": [{ Plan: Node }] }>(
+        sql`explain (format json) ${query}`,
+      );
+      walk((row as { "QUERY PLAN": [{ Plan: Node }] })["QUERY PLAN"][0].Plan);
+      return [{ why: null }];
+    },
+  } as unknown as Parameters<typeof calledOff>[0];
+  const wanted = [
+    undefined,
+    "goal:g",
+    "routine:r",
+    `firing:${randomUUID()}`,
+    `run:${randomUUID()}`,
+    `heartbeat:${randomUUID()}`,
+  ];
+  try {
+    for (const by of wanted)
+      await here.as(() =>
+        calledOff(
+          explained,
+          here.tenant,
+          {
+            agentId: here.botId,
+            threadId: here.threadId,
+            runId: randomUUID(),
+            by,
+          },
+          new Date(),
+          "waiting",
+        ),
+      );
+  } finally {
+    await here.as(() => database.delete(workItems).where(many));
+  }
+  expect(marksRead).toHaveLength(wanted.length);
+  for (const by of marksRead) expect(by).toContain("(key = ANY");
 });
