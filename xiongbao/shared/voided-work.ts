@@ -24,6 +24,8 @@ const WHOSE_ACCOUNT = [
   ["账号停用过，停用前留下的这一条已经作废，", "停在这里的这一条已经作废，"],
   ["账号停用过，这句话还没有交给员工，", "这句话还没有交给员工，"],
   ["账号停用过，之前排队的这件活", "之前排队的这件活"],
+  // The same, naming who it had been handed to (`sayWhereHopWasAsked`).
+  ["账号停用过，交给", "交给"],
 ] as const;
 
 /**

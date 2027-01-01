@@ -41,10 +41,12 @@ import {
 import { createDeviceChannel } from "../src/devices/channel";
 import { createDeviceQueue } from "../src/devices/queue";
 import { createDeviceStore } from "../src/devices/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { createWorkQueue, WORK_OFFERED_TOPIC } from "../src/work/queue";
+import { forEveryone } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -592,6 +594,23 @@ test("their whole account is cut instead: said where it was asked, and not shown
   await tellsDropped(here.me.id);
   await isToldWhereItWasAsked(here, "熊宝账号就停用或注销了");
   expect(await here.shown()).toEqual(["stopped"]);
+});
+
+test("their whole account was disabled and is back: said where it was asked and to whom it went, and not shown as delivered", async () => {
+  const here = await handedOverWhileOff("off-disabled");
+  await suspendTenant(database, here.me.id, { id: "boss" });
+  await tellsDropped(here.me.id);
+  expect(said).toEqual([]);
+  await restoreTenant(database, here.me.id);
+  await tellsDropped(here.me.id);
+  const told = `交给${here.codex.name}的这件活还没开始就作废了`;
+  expect(said).toEqual([expect.stringContaining(`账号停用过，${told}`)]);
+  expect(saidIn).toEqual([here.me.threadId]);
+  expect(await here.shown()).toEqual(["stopped"]);
+  // In a group nobody reads whose account it was.
+  expect(forEveryone(said[0] ?? "").startsWith(told)).toBe(true);
+  await here.online();
+  expect(here.prompts()).toBe(0);
 });
 
 test("asked of the external employee itself: said in its own conversation, as ever", async () => {

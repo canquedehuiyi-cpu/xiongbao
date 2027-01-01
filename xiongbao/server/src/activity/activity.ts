@@ -56,7 +56,11 @@ import {
 import { routineRunsGoal } from "../responsibilities/types";
 import { describeCron } from "../routines/schedule";
 import { listedTask } from "../tasks/store";
-import { saysVoided } from "../tenant/voided";
+import {
+  saysVoided,
+  VOIDED_QUEUED,
+  VOIDED_QUEUED_ACTED,
+} from "../tenant/voided";
 import { writeTakenBack } from "../threads/called-off";
 import { DEFAULT_MAX_ATTEMPTS } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
@@ -122,6 +126,8 @@ const NOT_DELIVERED = new Set<string | null>([
   DROPPED_TURN,
   TURN_OF_REMOVED_COMPUTER,
   HOP_OF_CHANGED_COMPUTER,
+  VOIDED_QUEUED,
+  VOIDED_QUEUED_ACTED,
 ]);
 
 /**

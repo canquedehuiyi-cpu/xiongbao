@@ -124,13 +124,16 @@ export const sayWhereHopWasAsked =
       ...line,
       ...(thread ? { agentId: thread.agentId } : {}),
       text: name
-        ? text.replace(HANDED_OVER, () => `交给${name}的这件活`)
+        ? text.replace(
+            HANDED_OVER,
+            (_, disabled = "") => `${disabled}交给${name}的这件活`,
+          )
         : text,
     });
   };
 
-/** How `DROPPED_TURN`, `TURN_OF_REMOVED_COMPUTER` and `HOP_OF_CHANGED_COMPUTER` begin. */
-const HANDED_OVER = /^(?:之前排队|转交出去)的这件活/;
+/** How `DROPPED_TURN`, `TURN_OF_REMOVED_COMPUTER`, `HOP_OF_CHANGED_COMPUTER` and `VOIDED_QUEUED` begin. */
+const HANDED_OVER = /^(账号停用过，)?(?:之前排队|转交出去)的这件活/;
 
 /**
  * Says that an external employee's waiting turn was given up, where it was asked: for work handed to
