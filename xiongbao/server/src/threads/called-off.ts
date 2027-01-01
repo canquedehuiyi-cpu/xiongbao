@@ -214,6 +214,18 @@ export async function removedSince(
   return mark !== undefined;
 }
 
+/** The computers they ever removed: one may be paired again, and what was approved for it is still there. */
+export async function removedComputers(
+  handle: Handle,
+  tenantId: string,
+): Promise<string[]> {
+  const removed = keyOf(tenantId, "removed:");
+  const marks = await handle.execute<{ id: string }>(sql`
+    select substr(key, length(${removed}::text) + 1) as id from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and starts_with(key, ${removed}::text)`);
+  return marks.map(({ id }) => id);
+}
+
 /**
  * A conversation, by its own id or its thread's, and with it those its work was sent out from: what a
  * colleague is handed is done in a thread of its own that nobody is shown (`agents/handoff-delivery.ts`),
@@ -570,9 +582,6 @@ export async function calledOff(
           ? `left:${threadId}/${deviceId}`
           : `left:${threadId}`,
     );
-  // Gone from their list when they went on with another one here, it was not written down as left.
-  if (about === "approved" && deviceId && !work.noComputer)
-    scopes.push(`moved:${threadId}`);
   const keys = scopes.map((scope) => sql`${keyOf(tenantId, scope)}`);
   /** It would begin by itself: not a turn going on, nor a card that speaks. */
   const begins =
