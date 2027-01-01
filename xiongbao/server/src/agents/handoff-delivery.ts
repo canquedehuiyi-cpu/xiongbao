@@ -200,6 +200,11 @@ export function createHandoffDelivery(options: {
    */
   externalEmployee?: (botId: string) => Promise<string | null>;
   /**
+   * Whether an external employee's computer had done the work of this run, also where the run is still handing
+   * in what was made: a pause then stops nothing, and the work is not said to be unfinished.
+   */
+  workIsDone?: (input: { actorId: string; runId: string }) => Promise<boolean>;
+  /**
    * Brings home what became of work that went on after its hop (`runId`) was over. `goesOn`: the run is over,
    * the work is not, and another run brings home what comes of it.
    */
@@ -249,6 +254,7 @@ export function createHandoffDelivery(options: {
     modelNotConnected,
     botNames,
     externalEmployee,
+    workIsDone,
     comesBack,
     deadlineMs = DEFAULT_DELIVERY_DEADLINE_MS,
     busyWaitMs = BUSY_WAIT_MS,
@@ -683,7 +689,13 @@ export function createHandoffDelivery(options: {
             // Its work was done before it was stopped, and only a closing word is missing: it answered.
             if (error === paused.reason && (await doneBeforeStop(runId)))
               return;
-            throw error;
+            const done =
+              hop.deadlineMs === null &&
+              error instanceof BotPausedError &&
+              // With its person's whole account, only what was done by then counts, which was asked above.
+              !(await workVoided(work.actorId)) &&
+              (await workIsDone?.({ actorId: work.actorId, runId }));
+            if (!done) throw error;
           });
           // Stopped because its person's access went, it ends like one that answered, with half of it said.
           // An answer carried home is whole already, whatever was cut since.
@@ -896,9 +908,9 @@ export const stillAtIt = (name: string) =>
 /** It did the work and left no words to bring home. */
 export const doneWithoutAWord = (name: string) => `${name}做完了这件活。`;
 
-/** It was paused while it was at work on what was handed to it. */
+/** It was paused while it was at work on what was handed to it. Its computer may have done it all the same. */
 export const pausedHalfway = (name: string) =>
-  `${name}已经暂停，这件活没有做完。`;
+  `${name}已经暂停，这件活停了。做没做完请先核对。`;
 
 /**
  * The conversation, as a person would read it, with the asking Bot's tool traffic left out.

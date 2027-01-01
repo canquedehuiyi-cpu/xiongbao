@@ -35,7 +35,12 @@ import {
   FINAL_ACP_TURN_STATUSES,
   isFinalAcpTurnStatus,
 } from "../agents/acp/turns";
-import { HANDOFF_KIND, handoffRunId } from "../agents/handoff";
+import {
+  GOES_ON_FROM_CARD,
+  HANDOFF_KIND,
+  handoffRunId,
+  TAKEN_BACK_ON_CARD,
+} from "../agents/handoff";
 import { relayKey } from "../agents/handoff-runner";
 import { BOT_PAUSED_REASON } from "../agents/lifecycle";
 import { readWakeUpPayload, wakeUpsOwnedBy } from "../agents/wake-up";
@@ -133,6 +138,7 @@ const STOPPED_BY_PERSON = "Stopped by the person";
 /** A hop that is over without the asked Bot having run: what `last_error` says for each. */
 const NOT_DELIVERED = new Set<string | null>([
   STOPPED_BY_PERSON,
+  TAKEN_BACK_ON_CARD,
   BOT_PAUSED_REASON,
   QUEUED_CUT_REASON,
   DROPPED_TURN,
@@ -249,11 +255,17 @@ export function createActivityStore(
    * an external employee's computer was off, or it is at work for longer than a hop waits. Told by the turn it
    * has of it, and then by its card while that is still its own: followed, that one is open after the work is
    * over, and may be another employee's by then. `open`: that turn is not over, which is what a stop can reach.
-   * Absent: the work was done with its hop, or was no external employee's.
+   * Gone on with from its card (`GOES_ON_FROM_CARD`): by that card. Absent: the work was done with its hop, or
+   * was no external employee's.
    */
   async function whereHandedWorkIs(
     ownerUserId: string,
-    hops: readonly { key: string; attempts: number }[],
+    hops: readonly {
+      key: string;
+      attempts: number;
+      lastError: string | null;
+      payload: unknown;
+    }[],
   ): Promise<
     Map<
       string,
@@ -319,9 +331,52 @@ export function createActivityStore(
         card === "done"
       )
         went.delete(key);
+      // Stopped with its card still open (a cut, a pause, its computer removed), nobody cancelled it.
       else
         went.set(key, {
-          status: status === "cancelled" ? "cancelled" : "failed",
+          status: status === "cancelled" && !card ? "cancelled" : "failed",
+          open: false,
+        });
+    }
+    const onCard = new Map(
+      hops.flatMap(({ key, lastError, payload }) =>
+        lastError === GOES_ON_FROM_CARD
+          ? [[key, (payload as HandoffPayload).toBotId] as const]
+          : [],
+      ),
+    );
+    const runs = [...hopOf].flatMap(([run, key]) =>
+      onCard.has(key) ? [run] : [],
+    );
+    if (runs.length === 0) return went;
+    const cards = await database
+      .select({
+        runRef: tasks.runRef,
+        status: tasks.status,
+        by: tasks.executorAgentId,
+        says: tasks.lastError,
+      })
+      .from(tasks)
+      .where(
+        and(
+          eq(tasks.tenantId, ownerUserId),
+          eq(tasks.source, "handoff"),
+          // The one its person follows, of all that its tries opened.
+          eq(tasks.tracked, true),
+          inArray(tasks.runRef, runs),
+        ),
+      );
+    for (const { runRef, status, by, says } of cards) {
+      const key = hopOf.get(runRef ?? "");
+      if (!key) continue;
+      const own = by === onCard.get(key);
+      if (!own || (status !== "awaiting_review" && status !== "done"))
+        went.set(key, {
+          status: saysVoided(says)
+            ? "stopped"
+            : status === "cancelled"
+              ? "cancelled"
+              : "failed",
           open: false,
         });
     }

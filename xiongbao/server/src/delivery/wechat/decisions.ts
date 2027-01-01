@@ -841,6 +841,7 @@ export function createWechatDecisions(deps: WechatDecisionDeps) {
             threadId: cancelled.threadRef,
             agentId: cancelled.agentId,
             runId: cancelled.runId,
+            runRef: cancelled.runRef,
           });
         await context.reply(`已取消「${card.title}」。`);
         return;

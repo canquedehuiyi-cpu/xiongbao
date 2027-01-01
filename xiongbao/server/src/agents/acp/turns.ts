@@ -15,6 +15,7 @@ import {
   type AcpTurnStatus,
   acpTurns,
   botLifecycle,
+  taskEvents,
   tasks,
   threads,
 } from "../../db/schema";
@@ -294,6 +295,14 @@ export type AcpTurnStore = {
   ): Promise<AcpTurnRow[]>;
 };
 
+/**
+ * Whether work handed over has gone on from its card (the `tasks` of the query), beside the tries of its hop: with
+ * 催一下, its person's or the checker's, or given to another and back. Told by its history: a nudge that began no
+ * round leaves `last_nudged_at` behind all the same.
+ */
+export const goneOnFromCard = (tenantId: string) =>
+  sql<boolean>`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id and ${taskEvents.kind} in ('nudged', 'reassigned'))`;
+
 export function createAcpTurnStore(
   database: Database,
   options: {
@@ -314,7 +323,7 @@ export function createAcpTurnStore(
   return {
     async enqueue(turn) {
       const { signedInWith, runRef } = acpPromptOf(turn);
-      const { tenantId, turnId } = turn;
+      const { tenantId, turnId, agentId } = turn;
       // Asked for in a group by somebody who did not hire this employee: queued in the hirer's name.
       const here = isTenantFramed() ? currentTenant() : undefined;
       const asker =
@@ -342,11 +351,17 @@ export function createAcpTurnStore(
           )
             throw new AccountCutError(forEveryone(QUEUED_CUT_REASON));
           if (await stopped(transaction)) throw never();
+          // Held until this is written: whoever cancels the card, or gives it to another, finds the turn after that.
           const [hop] = runRef
             ? await transaction
-                .select({ askedIn: threads.id })
+                .select({
+                  askedIn: threads.id,
+                  status: tasks.status,
+                  by: tasks.executorAgentId,
+                  goneOn: goneOnFromCard(tenantId),
+                })
                 .from(tasks)
-                .innerJoin(threads, eq(threads.id, tasks.channelRef))
+                .leftJoin(threads, eq(threads.id, tasks.channelRef))
                 .where(
                   and(
                     eq(tasks.tenantId, tenantId),
@@ -355,7 +370,14 @@ export function createAcpTurnStore(
                   ),
                 )
                 .limit(1)
+                .for("share", { of: tasks })
             : [];
+          if (
+            hop?.status === "cancelled" ||
+            hop?.goneOn ||
+            (hop?.by && hop.by !== agentId)
+          )
+            throw never();
           await transaction
             .insert(acpTurns)
             .values({
@@ -366,10 +388,10 @@ export function createAcpTurnStore(
               turnId: turn.turnId,
               status: "queued",
               prompt:
-                hop || byHirer
+                hop?.askedIn || byHirer
                   ? {
                       ...(turn.prompt as object),
-                      ...(hop ? { askedIn: hop.askedIn } : {}),
+                      ...(hop?.askedIn ? { askedIn: hop.askedIn } : {}),
                       ...(byHirer ? { byHirer } : {}),
                     }
                   : turn.prompt,

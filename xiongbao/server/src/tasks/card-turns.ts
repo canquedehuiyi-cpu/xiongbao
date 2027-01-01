@@ -68,7 +68,13 @@ export type CardTurns = {
    */
   stopRound(
     tenantId: string,
-    round: { threadId: string; agentId: string | null; runId: string | null },
+    round: {
+      threadId: string;
+      agentId: string | null;
+      runId: string | null;
+      /** The run the card's work began with, when the work is over with the round (`Delivery.cancelTask`). */
+      runRef?: string | null;
+    },
   ): Promise<void>;
   /**
    * Tell the card's conversation what the person decided. One-to-one: the server's `delivery.*` event,
@@ -150,7 +156,12 @@ export type CardTurnsDeps = {
    */
   cancelExternalTurn?: (
     tenantId: string,
-    turn: { threadId: string; agentId: string; runId: string | null },
+    turn: {
+      threadId: string;
+      agentId: string;
+      runId: string | null;
+      runRef?: string;
+    },
   ) => Promise<void>;
   /**
    * The failure hand-over a new round of a card starts with (spec 2026-11-25-borrowed-improvements
@@ -469,9 +480,14 @@ export function createCardTurns(deps: CardTurnsDeps): CardTurns {
         );
       }
       if (round.agentId && deps.cancelExternalTurn) {
-        const { agentId, threadId, runId } = round;
+        const { agentId, threadId, runId, runRef } = round;
         await deps
-          .cancelExternalTurn(tenantId, { threadId, agentId, runId })
+          .cancelExternalTurn(tenantId, {
+            threadId,
+            agentId,
+            runId,
+            ...(runRef ? { runRef } : {}),
+          })
           .catch((error) =>
             log("task-card-external-cancel-failed", {
               threadId: round.threadId,

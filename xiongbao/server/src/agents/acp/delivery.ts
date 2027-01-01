@@ -324,7 +324,10 @@ export function createAcpDelivery(options: {
       undefined as string | undefined,
       async (turn: AcpDeliveryTurn) => {
         const card = await cardOf(turn);
-        return card?.tracked && card.acceptedAt === null
+        // Work it was handed has a conversation of its own at each try, also where an earlier one took the card on.
+        return card?.tracked &&
+          (card.acceptedAt === null ||
+            card.runRef === (turn.cardRef ?? turn.runId))
           ? externalProtocol()
           : undefined;
       },
@@ -468,22 +471,26 @@ export function createAcpDelivery(options: {
  * 取消 reaches an external employee's turns too (spec §6: 外部员工排队或进行中的轮次一并取消): every turn of
  * the employee on the card's thread that is not over -- queued, on the computer, waiting for an answer
  * -- is cancelled through the relay's own stop (`cancelTurn`), as its hirer's stop would. So is the one the
- * card's round began, wherever it runs: the card of work another employee handed over is followed in the
- * employee's conversation with its person, and done in one of its own. What `createCardTurns`'s
- * `cancelExternalTurn` is given.
+ * card's round or the card's work began, wherever it runs: the card of work another employee handed over is
+ * followed in the employee's conversation with its person, and done in one of its own. What
+ * `createCardTurns`'s `cancelExternalTurn` is given.
  */
 export function cancelExternalTurns(deps: {
   turns: Pick<AcpTurnStore, "openInThread" | "openFor">;
   relay: Pick<AcpRelay, "cancelTurn">;
 }): (
   tenantId: string,
-  turn: { threadId: string; agentId: string; runId: string | null },
+  turn: {
+    threadId: string;
+    agentId: string;
+    runId: string | null;
+    runRef?: string;
+  },
 ) => Promise<void> {
-  return async (tenantId, { threadId, agentId, runId }) => {
-    const open = [
-      ...(await deps.turns.openInThread(tenantId, threadId, agentId)),
-      ...(runId ? await deps.turns.openFor(tenantId, runId) : []),
-    ];
+  return async (tenantId, { threadId, agentId, runId, runRef }) => {
+    const open = await deps.turns.openInThread(tenantId, threadId, agentId);
+    for (const run of [runId, runRef])
+      if (run) open.push(...(await deps.turns.openFor(tenantId, run)));
     for (const id of new Set(open.map(({ turnId }) => turnId)))
       await deps.relay.cancelTurn(tenantId, id);
   };

@@ -30,6 +30,10 @@ export const HANDOFF_KIND = "bot.message";
 /** The turn a hop's attempt runs as: told again from the hop alone, so that one can be stopped by its hop. */
 export const handoffRunId = (key: string, attempt: number) =>
   steadyRunId(HANDOFF_KIND, key, attempt);
+/** What a hop ended with whose card its person cancelled, or gave to another, before its work had reached anybody. */
+export const TAKEN_BACK_ON_CARD = "Taken back by the person on its card";
+/** The same where they had the work go on from the card: what came of it is that card's to say. */
+export const GOES_ON_FROM_CARD = "Goes on from its card";
 
 /** The kind of grant that lets one Bot address another. */
 export const HANDOFF_GRANT = "bot";

@@ -340,6 +340,7 @@ export function createNudgeRuns(deps: NudgeRunsDeps): NudgeRuns {
           threadId: moved.previous.threadRef,
           agentId: moved.previous.agentId,
           runId: moved.previous.runId,
+          runRef: moved.previous.runRef,
         });
       let started = false;
       try {

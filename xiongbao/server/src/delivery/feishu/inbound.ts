@@ -1825,6 +1825,7 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
               threadId: cancelled.threadRef,
               agentId: cancelled.agentId,
               runId: cancelled.runId,
+              runRef: cancelled.runRef,
             });
           }
           return resolvedResponse(

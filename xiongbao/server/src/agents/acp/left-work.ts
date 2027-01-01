@@ -1,6 +1,8 @@
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Database } from "../../db/client";
 import {
+  acpTurns,
+  agents,
   taskEvents,
   tasks,
   threadRunLiveness,
@@ -127,7 +129,8 @@ export async function endOnCard(
         id: tasks.id,
         round: tasks.activeRunRef,
         // 不看 `acceptedAt`：换人接手时它会清掉，前一位做过的还在。`${tasks.id}` 在这里会被当成流水自己的编号。
-        taken: sql<boolean>`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id and ${taskEvents.kind} = 'accepted')`,
+        // 也看别的轮次：转交的活重试时跟着同一张卡走，前一次做到一半才有人跟进的，没有「接下」这一条。
+        taken: sql<boolean>`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id and ${taskEvents.kind} = 'accepted') or ${begunOnCard(tenantId, { besides: turn.turnId })} or ${begunByAnother(tenantId)}`,
         live: sql<boolean>`exists (select 1 from ${threadRunLiveness} where ${threadRunLiveness.runId} = ${tasks.activeRunRef} and ${threadRunLiveness.status} = 'running')`,
       })
       .from(tasks)
@@ -172,7 +175,46 @@ export async function endOnCard(
   });
 }
 
-const endingOf = (turnId: string) => `acp-ended-${turnId}`;
+const ENDING = "acp-ended-";
+const endingOf = (turnId: string) => `${ENDING}${turnId}`;
+
+/**
+ * 这张卡（查询里的 `tasks`）的流水里，有没有电脑已经接过手的轮次：有就是活可能做过一部分。只在排队、没开始过的不算：后来又补
+ * 的几句也挂在卡上。`besides` 是正在说的这一轮，它自己开始没有由调用的人判断：认领了又退回排队的，留着认领的时间。`by`：
+ * 只看这位员工的。
+ */
+export const begunOnCard = (
+  tenantId: string,
+  { besides, by }: { besides?: string | undefined; by?: string } = {},
+) =>
+  sql<boolean>`exists (
+    select 1 from ${taskEvents} inner join ${acpTurns}
+      on ${taskEvents.detail}->>'runId' in (${acpTurns.prompt}->>'runRef', ${ENDING} || ${acpTurns.turnId})
+    where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id
+      and ${acpTurns.tenantId} = ${tenantId}
+      and ${and(
+        besides === undefined ? undefined : ne(acpTurns.turnId, besides),
+        by === undefined ? undefined : eq(acpTurns.agentId, by),
+        or(
+          sql`${acpTurns.prompt} ? 'claimedAt'`,
+          notInArray(acpTurns.status, ["queued", "cancelled"]),
+        ),
+      )})`;
+
+/** 这张卡（查询里的 `tasks`）换人接手以前，是不是由不在电脑上干活的员工做过：它的轮次不在 `acp_turns` 里。 */
+const begunByAnother = (tenantId: string) =>
+  sql<boolean>`exists (
+    select 1 from ${taskEvents} given
+      where given.tenant_id = ${tenantId} and given.task_id = ${tasks}.id and given.kind = 'reassigned'
+        and not exists (select 1 from ${agents} where ${agents.id} = given.detail->>'from' and ${agents.type} = 'device_acp')
+        and exists (select 1 from ${taskEvents} round
+          where round.tenant_id = ${tenantId} and round.task_id = given.task_id
+            and round.kind in ('run_ended', 'run_failed') and round.created_at <= given.created_at
+            and not exists (select 1 from ${taskEvents} before
+              where before.tenant_id = ${tenantId} and before.task_id = given.task_id and before.kind = 'reassigned'
+                and before.created_at < given.created_at and before.created_at >= round.created_at)
+            and not exists (select 1 from ${acpTurns}
+              where ${acpTurns.tenantId} = ${tenantId} and ${acpTurns.prompt}->>'runRef' = round.detail->>'runId')))`;
 
 /**
  * 电脑上的一件活没做完就结束了，这时却没有哪一轮在跟它：到点时电脑不在线，对话里说的是「电脑连回来以后，做完的会补在
