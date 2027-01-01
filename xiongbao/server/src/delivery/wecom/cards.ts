@@ -122,7 +122,10 @@ export function renderWeComTemplateCard(
         desc: `来自 ${card.botName}`,
         subTitle,
         buttons,
-        detailLabel: `在${productName()}里看详情`,
+        // 上面的说明太长时手机上可能显示不全，卡片底部的链接总在：内容没列全的，链接直接写明去哪里看全。
+        detailLabel: card.unshown
+          ? "到「待审批」里看全"
+          : `在${productName()}里看详情`,
         detailUrl: card.detailUrl,
         taskId,
       });

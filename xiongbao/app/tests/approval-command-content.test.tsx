@@ -16,6 +16,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { listCutNote, textCutNote } from "@xiongbao/shared/approval-shown";
 import { approvalContent } from "@xiongbao/shared/tool-name";
 import { ApprovalDetail } from "@/components/approvals/approval-detail";
 import { ApprovalInbox } from "@/components/approvals/inbox";
@@ -357,6 +358,16 @@ requests.push(
       Array.from({ length: 30 }, (_, index) => [`field${index + 1}`, "x"]),
     ),
   ),
+  // 大到服务器也给不全的：一条 70 万字的命令，和一次 5 万个参数的调用。
+  ask("cmd-cut", "computer_run_command", {
+    command: `${"x".repeat(100_000)}${textCutNote(700_040, 600_040)}`,
+  }),
+  ask("args-cut", "crm/update_record", {
+    ...Object.fromEntries(
+      Array.from({ length: 30 }, (_, index) => [`field${index + 1}`, "x"]),
+    ),
+    没有显示的参数: listCutNote(50_000, 49_970),
+  }),
 );
 
 const more = (root: HTMLElement, name: string) =>
@@ -425,6 +436,35 @@ test("more than twenty arguments say how many are not shown, and all of them ope
   expect(block.textContent).not.toContain("Field21");
   fireEvent.click(more(block, "共 30 项，还有 10 项没显示"));
   expect(block.textContent).toContain("Field30");
+});
+
+test("what the server could not give whole is not promised whole: the button says how much opens", async () => {
+  const list = render(
+    <QueryClientProvider client={client()}>
+      <ApprovalInbox />
+    </QueryClientProvider>,
+  );
+  await waitFor(() => {
+    expect(
+      list.container.querySelector('[data-approval-content="args-cut"]'),
+    ).not.toBeNull();
+  });
+  const open = (id: string, name: string) =>
+    fireEvent.click(
+      within(contentOf(list.container, id)).getByRole("button", { name }),
+    );
+  open(
+    "cmd-cut",
+    "共 700040 字，还有 699440 字没显示，点开只能看到其中 100000 字",
+  );
+  open("args-cut", "共 50000 项，还有 49980 项没显示，点开只能看到其中 30 项");
+  // Opened, each ends with what is still missing.
+  expect(contentOf(list.container, "cmd-cut").textContent).toContain(
+    "还有 600040 字没有显示）收起",
+  );
+  expect(contentOf(list.container, "args-cut").textContent).toContain(
+    "还有 49970 项没有显示）",
+  );
 });
 
 test("Enter on the button that unfolds a command decides nothing", async () => {

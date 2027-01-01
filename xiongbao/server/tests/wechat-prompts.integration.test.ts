@@ -487,7 +487,7 @@ describe("提示文字", () => {
       },
     } as ApprovalRecord;
     expect(approvalText({ code: "A1" }, mail, "代码熊")).toBe(
-      `【代码熊】想要${afterChinese(approvalPhrase(mail.action))}。这里没列出内容（To 25 人、Body 1320 字），请到熊宝的「待审批」里看全再决定。回复 1 批准一次，2 拒绝，3 这次对话里都允许`,
+      `【代码熊】想要${afterChinese(approvalPhrase(mail.action))}。请到熊宝的「待审批」里看全再决定，这里没列出：To 25 人、Body 1320 字。回复 1 批准一次，2 拒绝，3 这次对话里都允许`,
     );
   });
 

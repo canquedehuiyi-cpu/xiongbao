@@ -59,7 +59,9 @@ export function ShareApprovalCard({
       ? args.audience
       : "别人";
   const preview = typeof args?.preview === "string" ? args.preview : "";
-  const { audience: _where, preview: _text, ...sent } = args ?? {};
+  const { audience: _where, ...sent } = args ?? {};
+  // 是文字的 `preview` 在上面单独画；应用自己的参数也可以叫这个名字，不是文字的照样列出来。
+  if (preview) delete sent.preview;
   // 群和频道的 `recipients` 只是人数，标题已经说了发到哪里。
   const lines = target?.kind === "external" ? approvalDetails(sent) : [];
   return (

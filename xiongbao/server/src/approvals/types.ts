@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import { RunAgentInputSchema } from "@ag-ui/core/schemas";
-import { listCutNote, textCutNote } from "@xiongbao/shared/approval-shown";
+import {
+  listAmount,
+  listCutNote,
+  textAmount,
+  textCutNote,
+} from "@xiongbao/shared/approval-shown";
 import { approvalAmounts, approvalPhrase } from "@xiongbao/shared/tool-name";
 import {
   type ApprovalContinuation,
@@ -967,7 +972,18 @@ const BARE = String.raw`(?:[^\s;&|<>()\`'"\\]|\\.)+`;
  * operator, so `-phunter2&&rm -rf ./reports` keeps the `&&rm ...`. A quote that is never closed takes
  * the bare text after it.
  */
-const SECRET = String.raw`((?:${DOUBLE_QUOTED}|${SINGLE_QUOTED}|${BARE})+|["'](?:[^\s;&|<>()\`'"\\]|\\.)*)`;
+const secretWord = (double: string, single: string) =>
+  String.raw`((?:${double}|${single}|${BARE})+|["'](?:[^\s;&|<>()\`'"\\]|\\.)*)`;
+const SECRET = secretWord(DOUBLE_QUOTED, SINGLE_QUOTED);
+/**
+ * The same in a text that is only the start of a longer one, where a quote may close after the cut: a
+ * quote still open there runs up to it. Read as never closed it would end at its first space, and the
+ * rest of a password of several words would stay in sight.
+ */
+const SECRET_TO_CUT = secretWord(
+  String.raw`"(?:[^"\\\n]|\\.)*(?:"|\\?$)`,
+  String.raw`'[^'\n]*(?:'|$)`,
+);
 
 const ONE_QUOTED = new RegExp(`^(?:${DOUBLE_QUOTED}|${SINGLE_QUOTED})$`);
 
@@ -1058,8 +1074,10 @@ type Mask = (
  * `sh -c "mysql --password hunter2"; rm -rf ./reports`, ends where that outer quote closes; read
  * alone, the outer closing quote would open another piece of the password and swallow the commands
  * after it, hiding them from the person approving. One text's matches, in the order they stand in it.
+ * Where the text was `cut`, a value that runs to the cut goes whole, whatever is in it: where it ends, and
+ * what comes after it, is not known.
  */
-function inQuotes(mask: Mask) {
+function inQuotes(mask: Mask, cut: boolean) {
   let quoteAt: ((at: number) => string) | undefined;
   return (
     match: string,
@@ -1068,6 +1086,8 @@ function inQuotes(mask: Mask) {
     offset: number,
     whole: string,
   ): string => {
+    if (cut && offset + match.length === whole.length)
+      return `${before}[private value]`;
     quoteAt ??= quotesOf(whole);
     const quote = quoteAt(offset + before.length);
     const end = quote ? closingQuote(value, quote) : -1;
@@ -1106,10 +1126,12 @@ function maskAfterFlag(
   commands: string,
   flag: string,
   mask: Mask,
+  cut: boolean,
 ): string {
   const command = new RegExp(String.raw`\b(?:${commands})\b`, "gi");
-  const next = new RegExp(`(${flag})${SECRET}|[;&|\\n]`, "gi");
-  const replace = inQuotes(mask);
+  const secret = cut ? SECRET_TO_CUT : SECRET;
+  const next = new RegExp(`(${flag})${secret}|[;&|\\n]`, "gi");
+  const replace = inQuotes(mask, cut);
   let said = "";
   let done = 0;
   for (;;) {
@@ -1128,22 +1150,26 @@ function maskAfterFlag(
   return said + text.slice(done);
 }
 
-/** A text as it may be shown: whole, with the secret-looking values in it masked. */
-function maskedText(text: string): string {
+/**
+ * A text as it may be shown: whole, with the secret-looking values in it masked. `cut` says it is only
+ * the start of a longer one.
+ */
+function maskedText(text: string, cut: boolean): string {
+  const secret = cut ? SECRET_TO_CUT : SECRET;
   const named = text
     .replace(
       new RegExp(
-        String.raw`((?:password|token|secret|api[_-]?key)\s*[=:]\s*)${SECRET}`,
+        String.raw`((?:password|token|secret|api[_-]?key)\s*[=:]\s*)${secret}`,
         "gi",
       ),
-      inQuotes(masked),
+      inQuotes(masked, cut),
     )
     // A command's own ways of passing one: `--password hunter2`, mysql's `-phunter2`,
     // `curl -u admin:hunter2` and a Basic header. The command around them stays readable, and
     // each secret ends at a shell operator: `-phunter2&&rm -rf ./reports` keeps the `&&rm ...`.
     .replace(
-      new RegExp(String.raw`(--pass(?:word|wd)\s+)(?!-)${SECRET}`, "gi"),
-      inQuotes(masked),
+      new RegExp(String.raw`(--pass(?:word|wd)\s+)(?!-)${secret}`, "gi"),
+      inQuotes(masked, cut),
     );
   return maskAfterFlag(
     maskAfterFlag(
@@ -1151,12 +1177,14 @@ function maskedText(text: string): string {
       "mysql|mysqldump|mysqladmin|mariadb",
       String.raw`\s-p(?!\s)`,
       masked,
+      cut,
     ),
     // Only curl and wget take user:password after -u / --user: `sed -u` and `sort -u` are flags,
     // and what follows them is the script or the data the person is approving.
     "curl|wget",
     String.raw`\s(?:-u|--user)\s+(?!-)`,
     maskedUser,
+    cut,
   )
     .replace(
       /(Authorization:\s*Basic\s+)[A-Za-z0-9+/=._~-]+/gi,
@@ -1170,6 +1198,12 @@ function maskedText(text: string): string {
  * a card, and a limit all the same: one action must not be able to hold up the page that shows it.
  */
 export const APPROVAL_SHOWN_CHARS = 100_000;
+/**
+ * The most of one text that is read for secrets, and so the most of it that can be shown. In a secret of
+ * about half a million characters a pattern gives up without a word, and that secret and every one after
+ * it in the text would be shown as they are.
+ */
+const MASKED_CHARS = 2 * APPROVAL_SHOWN_CHARS;
 /** How deep arguments are followed: deeper than anything an app takes, and an end to what is not. */
 const SHOWN_DEPTH = 32;
 
@@ -1190,7 +1224,7 @@ export function approvalPreview(
 function fitted(
   value: unknown,
   limit: number,
-  said: (text: string) => string,
+  said: (text: string, cut: boolean) => string,
 ): unknown {
   const size = JSON.stringify(value)?.length ?? 0;
   const left = size > limit ? limit : Number.POSITIVE_INFINITY;
@@ -1198,21 +1232,26 @@ function fitted(
 }
 
 function shownWithin(
-  room: { left: number; said: (text: string) => string },
+  room: { left: number; said: (text: string, cut: boolean) => string },
   value: unknown,
   depth: number,
 ): unknown {
   if (typeof value === "string") {
+    const read = cutAtCodeUnits(value, MASKED_CHARS);
     // Masked before it is cut, so a cut never leaves the first half of a secret behind.
-    const text = room.said(value);
+    const text = room.said(read, read !== value);
     const shown =
       text.length > room.left
         ? cutAtCodeUnits(text, Math.max(0, room.left))
         : text;
     room.left -= shown.length;
-    return shown === text
-      ? text
-      : shown + textCutNote(text.length, text.length - shown.length);
+    if (shown === text && read === value) return text;
+    // Counted as the text was written, and not by how little is left of it with a long secret masked.
+    const total = Math.max(
+      textAmount(value).total,
+      text.length + value.length - read.length,
+    );
+    return shown + textCutNote(total, total - shown.length);
   }
   if (!value || typeof value !== "object") return value;
   if (depth > SHOWN_DEPTH) return "（这里套了太多层，没有显示）";
@@ -1224,8 +1263,9 @@ function shownWithin(
       room.left -= 4;
       shown.push(shownWithin(room, entry, depth + 1));
     }
-    const left = value.length - shown.length;
-    return left > 0 ? [...shown, listCutNote(value.length, left)] : shown;
+    if (shown.length === value.length) return shown;
+    const { total } = listAmount(value);
+    return [...shown, listCutNote(total, total - shown.length)];
   }
   const entries = Object.entries(value);
   const turns = entries.map((_, index) => index);
@@ -1329,7 +1369,8 @@ const SHARE_EFFECT = "share_private";
 /**
  * A share asked about before its card kept what it shows (`shown`): only the first 280 characters of
  * the content and the first 200 of who it goes to were saved, with no word that there was more. The
- * rest cannot be shown any more, and the card says so.
+ * rest cannot be shown any more, and the card says so. It says "may": a short text with a secret in it
+ * was saved masked, so its digest does not match either, although all of it is there.
  */
 function shareKeptBefore(args: unknown, limit: number): unknown {
   const kept = approvalPreview(args, limit);
@@ -1348,7 +1389,7 @@ function shareKeptBefore(args: unknown, limit: number): unknown {
   return lines;
 }
 const startOnly = (chars: number) =>
-  `…（这条请求只存了开头 ${chars} 个字，再后面的没有显示）`;
+  `…（这条请求可能只存了开头 ${chars} 个字，后面要是还有，这里没有显示）`;
 
 /** Database parent columns, not HTTP claims or an owner-derived tenant. */
 export type ApprovalRecoveryContext = {
@@ -1465,7 +1506,8 @@ export function wantsTo(
 
 /**
  * 聊天软件的卡片和手机通知里不列要批准的内容（收件人、命令、正文），只说动作。没列出来的有哪些、各有多少、去哪里
- * 看全，都写在这一句里，不让人以为看到的就是全部。点击这类没有别的内容的动作是 null。
+ * 看全，都写在这一句里，不让人以为看到的就是全部。去哪里看全写在前面：放不下的地方断掉的是后面。点击这类没有
+ * 别的内容的动作是 null。
  */
 export function unshownWords(
   action: Parameters<typeof approvalArgsPreview>[0],
@@ -1475,7 +1517,7 @@ export function unshownWords(
     args: approvalArgsPreview(action),
   });
   return amounts
-    ? `这里没列出内容（${amounts}），请到${shortName()}的「待审批」里看全再决定。`
+    ? `请到${shortName()}的「待审批」里看全再决定，这里没列出：${amounts}。`
     : null;
 }
 

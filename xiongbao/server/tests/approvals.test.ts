@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import type { AbstractAgent } from "@ag-ui/client";
 import { LLMock } from "@copilotkit/aimock";
 import { readSubagentResult } from "@xiongbao/shared/subagent";
@@ -24,12 +24,18 @@ import {
 import { createServerApprovalService } from "../src/approvals/wiring";
 import { botSeat } from "../src/computer/computer-key";
 import { createComputerGateway } from "../src/computer/gateway";
+import { createDatabase } from "../src/db/client";
 import { createHostAccessBroker } from "../src/host-access/broker";
 import { CONSENT_DUE_MESSAGE, configureConsentGate } from "../src/legal/gate";
 import { CatalogueEntryUnknownError } from "../src/plugins/store";
 import { runAsTenant } from "../src/tenant/context";
 import { createApprovalFixtureService } from "./helpers/approval-producer-model";
+import { testDatabaseUrl } from "./support/database";
 import { fetchDouble } from "./support/fetch-double";
+
+/** For whether a person is still let in, which a gate may look up first: nobody here is kept out. */
+const database = createDatabase(testDatabaseUrl(), { max: 1 });
+afterAll(() => database.$client.close());
 
 const context = {
   runId: "run",
@@ -1214,6 +1220,60 @@ test("a secret is masked wherever it stands, and a cut never leaves the first ha
     ).not.toContain("corr");
 });
 
+test("a secret of any length is masked, and so are the short ones after it, with the true length said", async () => {
+  const { approvalPreview } = await import("../src/approvals/types");
+  // Past about half a million characters a pattern gives up on a match in silence, and on all after it.
+  const key = "Ab9".repeat(230_000);
+  for (const secret of [
+    `token=${key}`,
+    `password="${key}"`,
+    `token="a ${key}`,
+  ]) {
+    const command = `cat > a.env <<X\n${secret}\npassword=hunter2\nX`;
+    const shown = approvalPreview(command) as string;
+    expect(shown).not.toContain("Ab9");
+    expect(shown).not.toContain("hunter2");
+    expect(shown).toStartWith("cat > a.env <<X\n");
+    const kept = shown.indexOf("…（共");
+    expect(shown.slice(kept)).toBe(
+      `…（共 ${command.length} 字，太长了，还有 ${command.length - kept} 字没有显示）`,
+    );
+  }
+});
+
+test("where a very long text stops being read, no half of a secret is left: bare, quoted, or a command's own way", async () => {
+  const { approvalPreview, APPROVAL_SHOWN_CHARS } = await import(
+    "../src/approvals/types"
+  );
+  const read = 2 * APPROVAL_SHOWN_CHARS;
+  // The text stops being read at every place inside the secret in turn. What fills it up to there is
+  // one long token, which is masked to a few characters, so the cut is in sight.
+  for (const [before, secret, after] of [
+    ["token=", "correct-horse", " x"],
+    ['password="', "correct horse battery", '" x'],
+    ["PASSWORD='", "correct horse battery", "' x"],
+    ['password="', 'correct \\" horse', '" x'],
+    ['mysql --password "', "correct horse", '" shop'],
+    ["mysql -p'", "correct horse", "' shop"],
+    ['curl -u "admin:', "correct horse", '" https://x'],
+    ["bash -c 'curl -u \"admin:", "correct horse", "\" https://x'"],
+    ['sh -c "deploy"; PASSWORD="', "correct horse", '" ./go'],
+    // Read to the cut, the outer quote's password takes in the one after it: both go.
+    ['sh -c "mysql --password one"; ./go --password ', "correct-horse", " x"],
+  ] as const)
+    for (let inside = 1; inside <= secret.length; inside++) {
+      const open = `start Bearer `;
+      const rest = ` ${before}${secret.slice(0, inside)}`;
+      const text = `${open}${"k".repeat(read - open.length - rest.length)}${rest}${secret.slice(inside)}${after}`;
+      const shown = approvalPreview(text) as string;
+      expect(shown).toStartWith("start Bearer [private value] ");
+      expect(shown).toContain(before.slice(0, 5));
+      for (const word of ["corr", "hors", "batt", "ect", "ors", "att"])
+        expect(shown).not.toContain(word);
+      expect(shown).toContain(`…（共 ${text.length} 字，太长了，还有 `);
+    }
+});
+
 test("a long text is masked at once, whatever it is full of", async () => {
   const { approvalPreview } = await import("../src/approvals/types");
   // Each of these took a second and more at a third of this length when a search started over at
@@ -1277,10 +1337,37 @@ test("an answered request is read whole by its id and short in the inbox, which 
     });
   }));
 
+test("what was already cut once says its first length when it is cut again", async () => {
+  const { approvalArgsPreview, approvalPreview } = await import(
+    "../src/approvals/types"
+  );
+  // A share keeps what its card shows, already fitted, and the inbox shortens a decided one further.
+  const to = Array.from({ length: 50_000 }, (_, n) => `p${n}@team.test`);
+  for (const [sent, first] of [
+    [{ body: "x".repeat(300_000) }, "…（共 300000 字，"],
+    [{ to }, "（共 50000 项，"],
+  ] as const) {
+    const shown = approvalPreview(sent);
+    expect(JSON.stringify(shown)).toContain(first);
+    const again = approvalArgsPreview(
+      {
+        toolRef: "xiongbao/share",
+        effect: "share_private",
+        args: {},
+        shown,
+      },
+      2_000,
+    );
+    expect(JSON.stringify(again).length).toBeLessThan(3_000);
+    expect(JSON.stringify(again)).toContain(first);
+  }
+});
+
 test("the notice sent when a request opens says what it does not list and where to read it", () =>
   asOwner(async () => {
     const told: string[] = [];
     const service = createServerApprovalService({
+      database,
       storedApprovals: storeFixture(),
       config: { keyEncryptionKey: Buffer.alloc(32, 7).toString("base64") },
       questions: {},
@@ -1305,10 +1392,40 @@ test("the notice sent when a request opens says what it does not list and where 
     });
     await ask("click", {});
     expect(told[0]).toEndWith(
-      "。这里没列出内容（To 25 人、Body 1320 字），请到熊宝的「待审批」里看全再决定。",
+      "。请到熊宝的「待审批」里看全再决定，这里没列出：To 25 人、Body 1320 字。",
     );
     // A click has nothing else to read: the words it always had.
     expect(told[1]).toEndWith("。请在熊宝里打开这位员工的页面查看。");
+
+    // A phone shows the first 200 characters. A long path is what gives way, not where to read it all,
+    // and neither do the names of many arguments push that out.
+    const relativePath = `客户/${"很长的目录名/".repeat(30)}报价.xlsx`;
+    await ask("file", {
+      toolRef: "host/write_file",
+      scope: "grant",
+      target: { displayName: "项目资料", relativePath },
+      args: { grantId: "grant", relativePath, content: "x" },
+    });
+    await ask("long names", {
+      toolRef: "crm/update_record",
+      target: { displayName: "项目资料", relativePath },
+      args: Object.fromEntries(
+        "abcdef"
+          .split("")
+          .map((letter) => [
+            `${letter}_rather_long_argument_name`,
+            "x".repeat(12_345),
+          ]),
+      ),
+    });
+    expect(told[2]).toContain("保存文件 客户/很长的目录名/");
+    expect(told[2]).toEndWith(
+      `…。请到熊宝的「待审批」里看全再决定，这里没列出：Relative path ${relativePath.length} 字、Content 1 字。`,
+    );
+    expect(told[2]).toHaveLength(200);
+    expect(told[3]?.slice(0, 199)).toContain(
+      "请到熊宝的「待审批」里看全再决定",
+    );
   }));
 
 test("a surface with no room for the content says what it leaves out and where all of it is", async () => {
@@ -1320,14 +1437,14 @@ test("a surface with no room for the content says what it leaves out and where a
       args: { to: everybody, subject: "Q3", body: "x".repeat(1320) },
     }),
   ).toBe(
-    "这里没列出内容（To 25 人、Subject 2 字、Body 1320 字），请到熊宝的「待审批」里看全再决定。",
+    "请到熊宝的「待审批」里看全再决定，这里没列出：To 25 人、Subject 2 字、Body 1320 字。",
   );
   expect(
     unshownWords({
       toolRef: "computer_run_command",
       args: { command: "y".repeat(2240) },
     }),
-  ).toBe("这里没列出内容（命令 2240 字），请到熊宝的「待审批」里看全再决定。");
+  ).toBe("请到熊宝的「待审批」里看全再决定，这里没列出：命令 2240 字。");
   // A click is its title and nothing else.
   expect(unshownWords(candidate)).toBeNull();
 

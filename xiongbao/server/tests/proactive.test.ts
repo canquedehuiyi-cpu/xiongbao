@@ -1160,8 +1160,8 @@ describe("private information sharing check", () => {
     // As the release before this one saved it: the same action, and nothing kept for its card.
     const { shown: _shown, ...before } = opened[0] as ApprovalAction;
     expect(approvalArgsPreview(before)).toEqual({
-      audience: `${audience.label}…（这条请求只存了开头 200 个字，再后面的没有显示）`,
-      preview: `${body.slice(0, 280)}…（这条请求只存了开头 280 个字，再后面的没有显示）`,
+      audience: `${audience.label}…（这条请求可能只存了开头 200 个字，后面要是还有，这里没有显示）`,
+      preview: `${body.slice(0, 280)}…（这条请求可能只存了开头 280 个字，后面要是还有，这里没有显示）`,
     });
     const verdict = await createPrivateShareCheck({
       approvals: {

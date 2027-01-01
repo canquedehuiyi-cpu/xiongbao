@@ -11,25 +11,48 @@ export const textCutNote = (total: number, left: number): string =>
   `…（共 ${total} 字，太长了，还有 ${left} 字没有显示）`;
 export const listCutNote = (total: number, left: number): string =>
   `（共 ${total} 项，太长了，还有 ${left} 项没有显示）`;
-const TEXT_CUT = /…（共 (\d+) 字，太长了，还有 \d+ 字没有显示）$/;
-const LIST_CUT = /^（共 (\d+) 项，太长了，还有 \d+ 项没有显示）$/;
+const CUT = /…?（共 \d+ ([字项])，太长了，还有 (\d{1,9}) \1没有显示）/g;
+const LIST_CUT = /^（共 (\d{1,9}) 项，太长了，还有 \d+ 项没有显示）$/;
 
 /** 一项内容先摆多少：名单几个、文字几个字、几行。 */
 export type FoldRoom = { entries: number; chars: number; lines: number };
 /** 网页卡片上先摆的，其余的点开看。 */
 export const CARD_ROOM: FoldRoom = { entries: 20, chars: 600, lines: 12 };
 
-/** 先摆出来的开头，和「共 25 人，还有 5 人没显示」。 */
-export type Folded = { head: string; note: string };
+/** 先摆出来的开头，「共 25 人，还有 5 人没显示」，和点开能看到多少。 */
+export type Folded = { head: string; note: string; more: string };
 
-const folded = (head: string, total: number, shown: number, unit: string) => ({
-  head,
-  note: `共 ${total} ${unit}，还有 ${total - shown} ${unit}没显示`,
-});
+/** 一共多少；`given` 是服务器给到的，服务器没有截过的不写。 */
+type Amount = { total: number; given?: number };
 
-/** 一段文字一共多少字；服务器给的时候已经截过的，按原来的长度算。 */
-const textTotal = (text: string): number =>
-  Number(TEXT_CUT.exec(text)?.[1] ?? text.length);
+/** 折起来的一段写的话：服务器已经截过的，点开也看不全，照实说能看到多少。 */
+export function foldedTo(
+  head: string,
+  { total, given }: Amount,
+  shown: number,
+  unit: string,
+): Folded {
+  return {
+    head,
+    note: `共 ${total} ${unit}，还有 ${total - shown} ${unit}没显示`,
+    more:
+      given === undefined ? "点开看全部" : `点开只能看到其中 ${given} ${unit}`,
+  };
+}
+
+/**
+ * 一段文字有多少字；服务器已经截过的（整段，或者里面的某一段），把它没给的也算上。那句说明内容自己也写得出来，
+ * 所以只往大里加：末尾写一句「共 5 字」，改不小这段文字的字数。
+ */
+export function textAmount(text: string): Amount {
+  let total = text.length;
+  let given = text.length;
+  for (const [note, , left] of text.matchAll(CUT)) {
+    total += Math.max(0, Number(left) - note.length);
+    given -= note.length;
+  }
+  return given === text.length ? { total } : { total, given };
+}
 
 /** 太长的文字先摆的开头；放得下的是 undefined，照原样全摆。 */
 export function foldText(
@@ -47,23 +70,25 @@ export function foldText(
   const last = text.charCodeAt(end - 1);
   if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
   if (!text.slice(end).trim()) return undefined;
-  return folded(`${text.slice(0, end)}…`, textTotal(text), end, "字");
+  return foldedTo(`${text.slice(0, end)}…`, textAmount(text), end, "字");
 }
 
-/** 一份名单有几个，按什么数：都是邮箱地址就按「人」，别的按「项」。 */
-function listTotal(entries: readonly unknown[]): {
-  total: number;
-  unit: string;
-} {
+/** 一份名单有几个，按什么数：都是邮箱地址就按「人」，别的按「项」。服务器截过的同样只往大里算。 */
+export function listAmount(
+  entries: readonly unknown[],
+): Amount & { unit: string } {
   const last = entries.at(-1);
   const cut = typeof last === "string" ? LIST_CUT.exec(last) : null;
-  const people = (cut ? entries.slice(0, -1) : entries).every(
-    (entry) =>
-      typeof entry === "string" &&
-      /^(?:[^<>]{0,200}<)?[^\s@<>]+@[^\s@<>]+>?$/.test(entry),
-  );
+  const people =
+    entries.length > 0 &&
+    (cut ? entries.slice(0, -1) : entries).every(
+      (entry) =>
+        typeof entry === "string" &&
+        /^(?:[^<>]{0,200}<)?[^\s@<>]+@[^\s@<>]+>?$/.test(entry),
+    );
   return {
-    total: cut ? Number(cut[1]) : entries.length,
+    total: Math.max(entries.length, Number(cut?.[1] ?? 0)),
+    ...(cut ? { given: entries.length - 1 } : {}),
     unit: people ? "人" : "项",
   };
 }
@@ -88,16 +113,21 @@ export function foldList(
   if (shown === entries.length) return undefined;
   // 头一个就放不下的，按文字摆开头。
   if (shown === 0) return foldText(listText(entries), room);
-  const { total, unit } = listTotal(entries);
-  return folded(`${listText(entries.slice(0, shown))} …`, total, shown, unit);
+  const { unit, ...amount } = listAmount(entries);
+  return foldedTo(
+    `${listText(entries.slice(0, shown))} …`,
+    amount,
+    shown,
+    unit,
+  );
 }
 
 /** 「25 人」「1320 字」：一项内容有多少，给不列内容、只说有多少的地方用。 */
 export function amountOf(value: unknown): string {
   if (Array.isArray(value)) {
-    const { total, unit } = listTotal(value);
+    const { total, unit } = listAmount(value);
     return `${total} ${unit}`;
   }
   const text = typeof value === "string" ? value : JSON.stringify(value);
-  return `${textTotal(text ?? "")} 字`;
+  return `${textAmount(text ?? "").total} 字`;
 }

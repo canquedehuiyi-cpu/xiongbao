@@ -1,13 +1,16 @@
 import {
   CARD_ROOM,
   type Folded,
+  foldedTo,
   foldText,
+  listAmount,
 } from "@xiongbao/shared/approval-shown";
 import type { ApprovalLine } from "@xiongbao/shared/tool-name";
 import { useState } from "react";
 
 /**
- * 批准之前要看的一段内容：放得下就全摆出来，太长时先摆开头，接一句「共 25 人，还有 5 人没显示」和看全部的按钮。
+ * 批准之前要看的一段内容：放得下就全摆出来，太长时先摆开头，接一句「共 25 人，还有 5 人没显示」和看全部的按钮
+ * （大到服务器也给不全的，按钮写明点开能看到多少）。
  * 以前长内容收在一个小框里滚动，框外没有一个字说下面还有。
  */
 export function FoldedText({
@@ -24,7 +27,7 @@ export function FoldedText({
     <>
       {open ? text : folded.head}
       <More
-        note={folded.note}
+        folded={folded}
         onToggle={() => setOpen((value) => !value)}
         open={open}
       />
@@ -55,7 +58,12 @@ export function FoldedLines({ lines }: { lines: readonly ApprovalLine[] }) {
           <dt className="sr-only">其余的项</dt>
           <dd className="m-0">
             <More
-              note={`共 ${lines.length} 项，还有 ${lines.length - entries} 项没显示`}
+              folded={foldedTo(
+                "",
+                listAmount(lines.map((line) => line.value)),
+                entries,
+                "项",
+              )}
               onToggle={() => setOpen((value) => !value)}
               open={open}
             />
@@ -67,11 +75,11 @@ export function FoldedLines({ lines }: { lines: readonly ApprovalLine[] }) {
 }
 
 function More({
-  note,
+  folded,
   open,
   onToggle,
 }: {
-  note: string;
+  folded: Folded;
   open: boolean;
   onToggle: () => void;
 }) {
@@ -82,7 +90,7 @@ function More({
       onClick={onToggle}
       type="button"
     >
-      {open ? "收起" : `${note}，点开看全部`}
+      {open ? "收起" : `${folded.note}，${folded.more}`}
     </button>
   );
 }

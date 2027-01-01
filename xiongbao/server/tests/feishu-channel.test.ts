@@ -1060,7 +1060,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
     expect(JSON.stringify(sentCards[0]?.card)).not.toContain("appr-normal");
     // 卡片上只有动作：没列出来的有多少、去哪里看全，写在卡片上；「打开」去的就是列着它的那一页
     expect(JSON.stringify(sentCards[0]?.card)).toContain(
-      "这里没列出内容（Path 9 字），请到熊宝的「待审批」里看全再决定。",
+      "请到熊宝的「待审批」里看全再决定，这里没列出：Path 9 字。",
     );
     expect(JSON.stringify(sentCards[0]?.card)).toContain(
       '"https://xb.example/approvals"',

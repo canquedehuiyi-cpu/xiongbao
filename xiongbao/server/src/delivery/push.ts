@@ -43,7 +43,7 @@ function pushData(input: {
   };
 }
 /** What a notification's body holds, and a … where that is not all of it. */
-const BODY_CHARS = 200;
+export const BODY_CHARS = 200;
 function fitted(body: string): string {
   const chars = Array.from(body);
   return chars.length > BODY_CHARS

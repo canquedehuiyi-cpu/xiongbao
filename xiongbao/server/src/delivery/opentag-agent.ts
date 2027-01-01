@@ -13,7 +13,7 @@
  * owner. A row stamped as nobody's is treated as no binding at all.
  */
 import { randomUUID } from "node:crypto";
-import { approvalPhrase } from "@xiongbao/shared/tool-name";
+import { approvalPhrase, listedArgs } from "@xiongbao/shared/tool-name";
 import type { DrawnComponent } from "@xiongbao/toolkit/run-turn";
 import { z } from "zod";
 import { acpCardOf } from "../agents/acp/permissions";
@@ -638,7 +638,12 @@ async function approvalCard(
     approver: `${binding.transport}:${binding.identity}`,
     effect: record.action.effect,
     // The approvals preview already redacts secrets and private content.
-    fields: approvalFields(approvalArgsPreview(record.action)),
+    fields: approvalFields(
+      listedArgs({
+        toolRef: record.action.toolRef,
+        args: approvalArgsPreview(record.action),
+      }),
+    ),
     allowAlways: offersStandingAnswer(record.action),
   });
 }

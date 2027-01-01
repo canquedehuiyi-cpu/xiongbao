@@ -943,6 +943,33 @@ test("a click waiting in Slack is named in words, with no tool id or page handle
     /computer_click|snapshotId|f3e43/,
   );
 });
+test("an app's own ref is a row on its card: the branch it writes to is what the person allows", async () => {
+  const f = fixture({
+    action: {
+      toolRef: "github/merge_branch",
+      scope: "github",
+      args: { ref: "release/3.2", title: "Ship it" },
+    },
+    converse: {
+      kind: "waiting",
+      binding: bound,
+      inboxId: "in1",
+      replyText: "",
+      extras: { approvals: [APPROVAL], questions: [] },
+    },
+  });
+  const result = await run(f, {
+    context: [sender()],
+    messages: [{ id: "m9", role: "user", content: "<@UBOT> merge it" }],
+  });
+  const card = result.events.find(
+    (e) => e.type === "CUSTOM" && e.name === "on_interrupt",
+  );
+  expect(card.value.__copilotkit_interrupt_value__.args.fields).toEqual([
+    { label: "Ref", value: "release/3.2" },
+    { label: "Title", value: "Ship it" },
+  ]);
+});
 test("a deleting action's card offers no Always allow, and an always answer from an old card is taken as once", async () => {
   const f = fixture({
     policySource: "destructive_tool",

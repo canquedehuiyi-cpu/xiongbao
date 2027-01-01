@@ -8,9 +8,11 @@ import {
 } from "@xiongbao/shared/approval-shown";
 import {
   approvalAmounts,
+  approvalContent,
   approvalDetails,
   approvalPhrase,
   approvalWords,
+  listedArgs,
   readToolName,
 } from "@xiongbao/shared/tool-name";
 
@@ -260,11 +262,37 @@ describe("naming what an approval asks to do", () => {
     ).toEqual({ action: "读取剪贴板", place: "你的电脑" });
     // The window's handle names nothing a person could check.
     expect(
-      approvalDetails({ windowId: "a0123456789abcdef", x: 12, y: 30 }),
+      approvalDetails(
+        listedArgs({
+          toolRef: "computer_desktop_click_at",
+          args: { windowId: "a0123456789abcdef", x: 12, y: 30 },
+        }),
+      ),
     ).toEqual([
       { label: "X", value: "12" },
       { label: "Y", value: "30" },
     ]);
+  });
+
+  test("an app's own ref, signal and window are listed: only a computer's are handles nobody can check", () => {
+    const args = { ref: "release/3.2", signal: "stop", windowId: "w1" };
+    const of = (toolRef: string) => ({ toolRef, scope: "github", args });
+    const merge = of("github/merge_branch");
+    expect(approvalContent(merge)).toEqual({
+      kind: "fields",
+      fields: [
+        { label: "Ref", value: "release/3.2" },
+        { label: "Signal", value: "stop" },
+        { label: "Window ID", value: "w1" },
+      ],
+    });
+    expect(approvalAmounts(merge)).toBe(
+      "Ref 11 字、Signal 4 字、Window ID 2 字",
+    );
+    for (const toolRef of ["computer_click", "host/read_file"]) {
+      expect(approvalContent(of(toolRef))).toBeNull();
+      expect(approvalAmounts(of(toolRef))).toBeUndefined();
+    }
   });
 });
 
@@ -277,6 +305,7 @@ describe("what an approval does not show is counted, never dropped in silence", 
     expect(foldList(people(25))).toEqual({
       head: `${people(20).join(", ")} …`,
       note: "共 25 人，还有 5 人没显示",
+      more: "点开看全部",
     });
     expect(
       foldList([...people(24), "Outsider <outsider@rival.test>"])?.note,
@@ -289,6 +318,7 @@ describe("what an approval does not show is counted, never dropped in silence", 
     expect(foldList(long)).toEqual({
       head: `${long[0]}, ${long[1]} …`,
       note: "共 5 项，还有 3 项没显示",
+      more: "点开看全部",
     });
     // One entry too long for the room alone is folded as the text it is.
     expect(foldList(["x".repeat(900), "y"])?.note).toBe(
@@ -301,6 +331,7 @@ describe("what an approval does not show is counted, never dropped in silence", 
     expect(foldText("x".repeat(601))).toEqual({
       head: `${"x".repeat(600)}…`,
       note: "共 601 字，还有 1 字没显示",
+      more: "点开看全部",
     });
     const lines = Array.from({ length: 13 }, (_, n) => `line ${n + 1}`);
     expect(foldText(lines.slice(0, 12).join("\n"))).toBeUndefined();
@@ -312,13 +343,46 @@ describe("what an approval does not show is counted, never dropped in silence", 
     expect(foldText(`${"x".repeat(599)}😀y`)?.head).toBe(`${"x".repeat(599)}…`);
   });
 
-  test("what the server itself had to leave out is counted in the true total", () => {
+  test("what the server itself had to leave out is counted in the true total, and opening does not promise all of it", () => {
     const text = `${"x".repeat(2_000)}${textCutNote(300_000, 298_000)}`;
-    expect(foldText(text)?.note).toBe("共 300000 字，还有 299400 字没显示");
+    expect(foldText(text)).toMatchObject({
+      note: "共 300000 字，还有 299400 字没显示",
+      more: "点开只能看到其中 2000 字",
+    });
     expect(amountOf(text)).toBe("300000 字");
     const list = [...people(30), listCutNote(50_000, 49_970)];
-    expect(foldList(list)?.note).toBe("共 50000 人，还有 49980 人没显示");
+    expect(foldList(list)).toMatchObject({
+      note: "共 50000 人，还有 49980 人没显示",
+      more: "点开只能看到其中 30 人",
+    });
     expect(amountOf(list)).toBe("50000 人");
+    // The same inside an argument that holds others, as a mail in one object does.
+    const mail = { to: people(2), body: text };
+    const shown = JSON.stringify(mail, null, 2).length + 298_000;
+    const note = textCutNote(300_000, 298_000).length;
+    expect(
+      approvalDetails({ message: mail })[0]?.folded?.note.startsWith(
+        `共 ${shown - note} 字，`,
+      ),
+    ).toBe(true);
+    expect(approvalDetails({ message: mail })[0]?.folded?.more).toStartWith(
+      "点开只能看到其中 ",
+    );
+  });
+
+  test("the words for what is left out, written in the content itself, never make it read smaller", () => {
+    // A Bot writes the body and the list of people, and can end either with the server's own words.
+    const body = `${"Numbers. ".repeat(300)}${textCutNote(5, 1)}`;
+    expect(amountOf(body)).toBe(`${body.length} 字`);
+    expect(foldText(body)?.note).toBe(
+      `共 ${body.length} 字，还有 ${body.length - 600} 字没显示`,
+    );
+    const to = [...people(30), listCutNote(2, 1)];
+    expect(amountOf(to)).toBe("31 人");
+    expect(foldList(to)?.note).toBe("共 31 人，还有 11 人没显示");
+    expect(
+      approvalAmounts({ toolRef: "mail/send_email", args: { to, body } }),
+    ).toBe(`To 31 人、Body ${body.length} 字`);
   });
 
   test("a surface with no room for the content names what it leaves out", () => {
@@ -333,6 +397,27 @@ describe("what an approval does not show is counted, never dropped in silence", 
     expect(
       amounts(Object.fromEntries("abcdefgh".split("").map((k) => [k, 1]))),
     ).toBe("A、B、C、D、E、F等 8 项");
+    // Who it goes to comes first, in the order a database keeps these eight (by length), and an empty
+    // Bcc is nobody.
+    expect(
+      amounts({
+        cc: people(1),
+        bcc: [],
+        body: "Hi.",
+        is_html: false,
+        subject: "Q3",
+        user_id: "me",
+        recipient_email: "a@b.cn",
+        extra_recipients: people(24),
+      }),
+    ).toBe(
+      "Cc 1 人、Recipient email 6 字、Extra recipients 24 人、Body 3 字、Is html、Subject 2 字等 7 项",
+    );
+    expect(amounts({ text: "Hi.", channel: "C1", bcc: "" })).toBe(
+      "Channel 2 字、Text 3 字",
+    );
+    // Any other list that is empty is named: an update with no members takes everybody out.
+    expect(amounts({ members: [] })).toBe("Members 0 项");
     // A page's handles are not content, and a click has none.
     expect(
       amounts({ ref: "e4", snapshotId: 7 }, "computer_click"),

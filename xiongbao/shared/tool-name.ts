@@ -400,11 +400,28 @@ const INTERNAL_ARGS = new Set([
 ]);
 
 /**
+ * An action's arguments without those handles, for its card. Only a computer's or a folder's own actions
+ * carry them: to an app, `ref` is an argument like any other, such as the branch it writes to.
+ */
+export function listedArgs(action: {
+  toolRef: string;
+  args: unknown;
+}): unknown {
+  const { args } = action;
+  if (!/^(?:computer_|host\/)/.test(action.toolRef)) return args;
+  if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+  return Object.fromEntries(
+    Object.entries(args).filter(([key]) => !INTERNAL_ARGS.has(key)),
+  );
+}
+
+/**
  * What an approval would send, as labelled lines for its card: "Text: hello", "To: sam@example.test".
  * 标签由参数名生成（`wordsOf`），和应用工具名一样保持英文，不翻；值里的是/否写成中文。
  * The card showed the arguments as JSON, and a click read `{ "ref": "f3e43", "snapshotId": 4 }`, two
- * handles to a page snapshot nobody can see. Those are left out, so a click has nothing to add to its
- * title and shows no lines at all. Everything else stays whole: nobody allows what they were not shown.
+ * handles to a page snapshot nobody can see. Those are left out before it comes here (`listedArgs`), so
+ * a click has nothing to add to its title and shows no lines at all. Everything else stays whole: nobody
+ * allows what they were not shown.
  * A line too long to lay out at once also carries what to show first and how much that leaves out
  * (`folded`, by `room`), for the surface to draw with a way to the rest.
  */
@@ -414,8 +431,7 @@ export function approvalDetails(
 ): ApprovalLine[] {
   if (!args || typeof args !== "object" || Array.isArray(args)) return [];
   return Object.entries(args).flatMap(([key, value]) => {
-    if (INTERNAL_ARGS.has(key) || value === undefined || value === null)
-      return [];
+    if (value === undefined || value === null) return [];
     const text =
       typeof value === "string"
         ? value
@@ -443,18 +459,33 @@ export type ApprovalLine = { label: string; value: string; folded?: Folded };
 
 /** How many of an action's lines a surface that does not show them names one by one. */
 const NAMED_LINES = 6;
+/** Words in the name of an argument that says who or where an action goes to. */
+const RECIPIENT_WORDS = new Set([
+  "to",
+  "cc",
+  "bcc",
+  "recipient",
+  "recipients",
+  "receiver",
+  "receivers",
+  "channel",
+  "channels",
+  "chat",
+  "conversation",
+]);
 
 /**
  * What an action carries, by name and amount and not what it says: 「To 25 人、Subject 7 字、Body 1320 字」,
  * 「命令 2240 字」. For a surface that asks with no room for the content, a chat app's card or a phone's
- * notification, to say what it leaves out. Undefined where there is nothing to leave out, as for a click.
+ * notification, to say what it leaves out. Who it goes to comes first, whatever order the arguments are
+ * in: past the sixth they are only counted. Undefined where there is nothing to leave out, as for a click.
  * `args` is the same masked copy `approvalContent` takes.
  */
 export function approvalAmounts(action: {
   toolRef: string;
   args: unknown;
 }): string | undefined {
-  const { args } = action;
+  const args = listedArgs(action);
   if (!args || typeof args !== "object" || Array.isArray(args))
     return undefined;
   const command = (args as { command?: unknown }).command;
@@ -465,13 +496,21 @@ export function approvalAmounts(action: {
       return [];
     const [line] = approvalDetails({ [key]: value });
     if (!line) return [];
+    const recipient = wordsOf(key).some((word) => RECIPIENT_WORDS.has(word));
+    // An empty Bcc goes to nobody.
+    if (recipient && (Array.isArray(value) ? value.length === 0 : value === ""))
+      return [];
     const name =
       line.label.length > 24 ? `${line.label.slice(0, 23)}…` : line.label;
     const counted = typeof value === "string" || typeof value === "object";
-    return [counted ? `${name} ${amountOf(value)}` : name];
+    return [{ recipient, said: counted ? `${name} ${amountOf(value)}` : name }];
   });
   if (named.length === 0) return undefined;
-  const said = named.slice(0, NAMED_LINES).join("、");
+  const said = named
+    .sort((a, b) => Number(b.recipient) - Number(a.recipient))
+    .slice(0, NAMED_LINES)
+    .map((line) => line.said)
+    .join("、");
   return named.length > NAMED_LINES ? `${said}等 ${named.length} 项` : said;
 }
 
@@ -506,11 +545,10 @@ export function approvalContent(action: {
   args: unknown;
   target?: unknown;
 }): ApprovalContent | null {
+  const listed = listedArgs(action);
   const args =
-    action.args &&
-    typeof action.args === "object" &&
-    !Array.isArray(action.args)
-      ? (action.args as Record<string, unknown>)
+    listed && typeof listed === "object" && !Array.isArray(listed)
+      ? (listed as Record<string, unknown>)
       : undefined;
   const folder = action.toolRef.startsWith("host/");
   if (
