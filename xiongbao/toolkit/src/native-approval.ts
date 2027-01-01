@@ -389,7 +389,12 @@ class NativeApprovalMiddleware extends Middleware {
           subscriber.next({
             type: EventType.CUSTOM,
             name: HEADLESS_WAITING_EVENT,
-            value: { ...error.waiting, message: error.message },
+            // 等本人的不一定只有停下的这一步。这一轮还要做完电脑步骤才结束，那时才停的，靠它知道哪几步在等。
+            value: {
+              ...error.waiting,
+              message: error.message,
+              asking: [...run.asking],
+            },
           });
           subscriber.next({
             type: EventType.RUN_FINISHED,
