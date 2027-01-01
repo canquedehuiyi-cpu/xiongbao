@@ -10,6 +10,36 @@
 
 use tauri::Url;
 
+/// The one thing the page may ask of this app: to bring up the app's own window, where the person can
+/// connect this computer (src/connect.rs). A new-window request for this path on the server's own
+/// origin, which no server answers and this app never loads. It carries nothing: whatever follows the
+/// path is ignored, and only the button in the app's window connects anything.
+pub const CONNECT_PATH: &str = "/__xiongbao-device/connect";
+
+/// The page's side: `window.xiongbaoDevice`, on the server's own origin alone, so the web app knows it
+/// is shown inside this app and which of the listed computers it is on. Said again with an event when
+/// that changes. A version and an id the server already has; no function to call.
+pub fn page_note(server: &Url, version: &str, device_id: Option<&str>) -> String {
+    let quoted = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| "null".into());
+    format!(
+        "if(location.origin==={origin}){{window.xiongbaoDevice=Object.freeze({{version:{version},deviceId:{device}}});window.dispatchEvent(new Event(\"xiongbao-device\"))}}",
+        origin = quoted(&server.origin().ascii_serialization()),
+        version = quoted(version),
+        device = device_id.map_or_else(|| "null".into(), quoted),
+    )
+}
+
+/// Told to the page when the person pressed 「暂不」 in this app's window: the page asked for that
+/// window and is waiting for an answer. Like the note above it says one thing and carries nothing, on
+/// the server's own origin alone; which conversation asked is the page's to know.
+pub fn declined_note(server: &Url) -> String {
+    format!(
+        "if(location.origin==={origin}){{window.dispatchEvent(new Event(\"xiongbao-device-declined\"))}}",
+        origin = serde_json::to_string(&server.origin().ascii_serialization())
+            .unwrap_or_else(|_| "null".into()),
+    )
+}
+
 /// The window's label. Never `main`: only `main` may call this app's commands.
 pub const LABEL: &str = "workspace";
 pub const TITLE: &str = "熊宝数字员工";
@@ -62,6 +92,31 @@ pub fn fit(
     )
 }
 
+/// Where the device window goes so that all of it is on its screen: its buttons are at its bottom, and
+/// at 150% on a small screen the bottom of a window the system placed is below the taskbar. `area` is
+/// the monitor's work area and `window` the window with its frame, both `(x, y, width, height)` in
+/// physical pixels. None when it is fine where it is: `slack` is what may stick out, because a window
+/// on Windows has an invisible border that does when it is put against an edge.
+pub fn inside(
+    area: (i32, i32, u32, u32),
+    window: (i32, i32, u32, u32),
+    slack: u32,
+) -> Option<(i32, i32, u32, u32)> {
+    // Along one axis: no longer than the area, then moved no further than it takes.
+    let along = |from: i32, length: u32, at: i32, size: u32| {
+        let slack = slack as i32;
+        let (end, reach) = (from + length as i32, at + size as i32);
+        if at >= from - slack && reach <= end + slack {
+            return (at, size);
+        }
+        let size = size.min(length);
+        (at.clamp(from, end - size as i32), size)
+    };
+    let (x, w) = along(area.0, area.2, window.0, window.2);
+    let (y, h) = along(area.1, area.3, window.1, window.3);
+    ((x, y, w, h) != window).then_some((x, y, w, h))
+}
+
 /// What to do with a navigation of the window's own page.
 ///
 /// Any web page may be shown: signing in with an organization's SSO and connecting an app both pass
@@ -86,6 +141,8 @@ pub fn navigation(url: &Url) -> Navigation {
 /// What to do with a page's `window.open` or a `target="_blank"` link.
 #[derive(Debug, PartialEq, Eq)]
 pub enum NewWindow {
+    /// Not a window at all: the page asks for this app's own (see `CONNECT_PATH`).
+    Connect,
     /// A window of this app, sharing the workspace's sign-in: the server's own pages, and the blank
     /// tab the web app claims on a click and only then points at a consent page (see
     /// `app/src/components/plugins/connect-in-new-tab.ts`).
@@ -98,6 +155,9 @@ pub enum NewWindow {
 pub fn new_window(server: &Url, url: &Url) -> NewWindow {
     match url.scheme() {
         "about" if url.path() == "blank" => NewWindow::Allow,
+        "https" | "http" if url.origin() == server.origin() && url.path() == CONNECT_PATH => {
+            NewWindow::Connect
+        }
         "https" | "http" if url.origin() == server.origin() => NewWindow::Allow,
         "https" | "http" | "mailto" => NewWindow::System(url.clone()),
         _ => NewWindow::Deny,
@@ -153,6 +213,34 @@ mod tests {
         );
         assert!(start_url("file:///etc/passwd").is_err());
         assert!(start_url("not a url").is_err());
+    }
+
+    #[test]
+    fn the_device_window_is_brought_wholly_onto_its_screen() {
+        // 1920x1080 at 150% with a 72 px taskbar: 460x600 logical and its frame, placed by the system.
+        let area = (0, 0, 1920, 1008);
+        assert_eq!(
+            inside(area, (300, 200, 706, 947), 15),
+            Some((300, 61, 706, 947))
+        );
+        // Taller than the screen has room for: shortened too.
+        assert_eq!(
+            inside((0, 0, 1366, 690), (100, 40, 690, 780), 15),
+            Some((100, 0, 690, 690))
+        );
+        // Wholly on it, or only its invisible border over the edge: left where the person put it.
+        assert_eq!(inside(area, (0, 0, 706, 947), 15), None);
+        assert_eq!(inside(area, (-11, 0, 982, 1019), 15), None);
+        // A second screen to the left, whose coordinates are below zero.
+        assert_eq!(
+            inside((-1920, 0, 1920, 1040), (-300, 500, 476, 639), 10),
+            Some((-476, 401, 476, 639))
+        );
+        // Off the screen altogether, as when that second one was unplugged.
+        assert_eq!(
+            inside(area, (-3000, -500, 476, 639), 10),
+            Some((0, 0, 476, 639))
+        );
     }
 
     #[test]
@@ -214,6 +302,44 @@ mod tests {
         assert_eq!(
             new_window(&server, &url("file:///etc/passwd")),
             NewWindow::Deny
+        );
+    }
+
+    #[test]
+    fn the_page_can_only_ask_for_the_apps_own_window() {
+        let server = url("https://work.example.com/");
+        for asked in [
+            "https://work.example.com/__xiongbao-device/connect",
+            // Nothing the page adds is read.
+            "https://work.example.com/__xiongbao-device/connect?server=https://evil.example&code=AB12",
+        ] {
+            assert_eq!(new_window(&server, &url(asked)), NewWindow::Connect);
+        }
+        // Another site's page of that name is only a page.
+        let elsewhere = url("https://evil.example/__xiongbao-device/connect");
+        assert_eq!(
+            new_window(&server, &elsewhere),
+            NewWindow::System(elsewhere.clone())
+        );
+    }
+
+    #[test]
+    fn the_page_is_told_a_version_and_an_id_on_the_servers_own_pages_alone() {
+        let server = url("https://work.example.com/app");
+        assert_eq!(
+            page_note(&server, "0.2.29", Some("d-1")),
+            r#"if(location.origin==="https://work.example.com"){window.xiongbaoDevice=Object.freeze({version:"0.2.29",deviceId:"d-1"});window.dispatchEvent(new Event("xiongbao-device"))}"#
+        );
+        assert!(page_note(&server, "0.2.29", None).contains("deviceId:null"));
+        // What cannot be plain text in a script is quoted, never pasted in.
+        assert!(page_note(&server, "1\"});alert(1)", None).contains(r#"version:"1\"});alert(1)""#));
+    }
+
+    #[test]
+    fn the_page_is_told_that_the_person_said_not_now_and_nothing_else() {
+        assert_eq!(
+            declined_note(&url("https://work.example.com/app")),
+            r#"if(location.origin==="https://work.example.com"){window.dispatchEvent(new Event("xiongbao-device-declined"))}"#
         );
     }
 

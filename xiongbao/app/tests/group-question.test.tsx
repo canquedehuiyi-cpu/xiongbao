@@ -14,6 +14,7 @@ import { BotsNavBadge } from "@/components/bot-profile/attention";
 import { GroupChat } from "@/components/channels/group-chat";
 import type { GroupMessage } from "@/lib/groups";
 import { queryClient } from "@/query-client";
+import { networkOf } from "./network";
 import { settleReactWork } from "./settle-react-work";
 
 /**
@@ -230,4 +231,31 @@ test("a Bot's question waits in the group, and answering it there clears the bad
   );
   await view.findByText(ANSWER);
   await view.findByText(REPLY);
+});
+
+test("answered with no network, it says so, the words stay in the box, and nothing is sent once there is one", async () => {
+  const reaches = globalThis.fetch;
+  const network = networkOf(reaches);
+  globalThis.fetch = network.fetch;
+  try {
+    const view = conversation();
+    const user = userEvent.setup({ document: view.container.ownerDocument });
+    await view.findByRole("region", { name: "Errand Helper在等你的回答" });
+    const box = await view.findByRole("textbox", { name: "消息" });
+    await user.type(box, ANSWER);
+    await network.goes();
+    await user.click(view.getByRole("button", { name: "发送消息" }));
+    await view.findByText(
+      "没有连上服务器，什么都没有改。请看一下网络，再试一次。",
+    );
+    await waitFor(() => expect(box.textContent).toContain(ANSWER));
+    await network.isBack();
+    expect(answers).toEqual([]);
+    expect(
+      view.getByRole("region", { name: "Errand Helper在等你的回答" }),
+    ).toBeTruthy();
+  } finally {
+    await network.restore();
+    globalThis.fetch = reaches;
+  }
 });

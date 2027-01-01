@@ -7,6 +7,7 @@ const {
   DECLINED_BY_PERSON,
   doneByPerson,
   HANDLED_BY_PERSON,
+  notDoneOnRecheck,
   OUTCOME_UNKNOWN,
   outcomeForPerson,
   WITHDRAWN_APPROVALS_OFF,
@@ -63,6 +64,16 @@ test("any other step not done keeps why, and loses the Bot's next step", () => {
       "Not done: The disk is full. Ask the person again if it is still needed.",
     ),
   ).toBe("没有执行：The disk is full.");
+  // One in Chinese ends with its own full stop, and the Bot's next step is left out there as well.
+  expect(
+    outcomeForPerson(
+      notDoneOnRecheck(
+        "批准以后，批准时用的那台电脑重新配对过，这个批准不再算数。",
+      ),
+    ),
+  ).toBe(
+    "没有执行：批准以后，批准时用的那台电脑重新配对过，这个批准不再算数。",
+  );
   // A reason in parentheses can hold its own full stops; the sentence ends after them.
   expect(
     outcomeForPerson(

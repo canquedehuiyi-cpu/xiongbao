@@ -94,6 +94,7 @@ tests/approval-resume-handed-in.test.ts
 tests/approval-rule-backtest.test.ts
 tests/approval-rule-translate.test.ts
 tests/approval-rules-save.integration.test.ts
+tests/approval-taken-back.integration.test.ts
 tests/approvals-account.integration.test.ts
 tests/approvals-ask-once.test.ts
 tests/approvals-confirm-receipt.test.ts
@@ -336,6 +337,7 @@ tests/computer-waits.integration.test.ts
 tests/computer-wire-headers.test.ts
 tests/config-github-app.test.ts
 tests/config.test.ts
+tests/connect-computer-offer.test.ts
 tests/connection-siblings.integration.test.ts
 tests/connections-team-account-shape.integration.test.ts
 tests/connector-tokens-never-reach-computer.test.ts
@@ -468,7 +470,6 @@ tests/entra-profile.test.ts
 tests/env-name.test.ts
 tests/evidence-gate-required.test.ts
 tests/external-agents-schema.integration.test.ts
-tests/external-employee-teammate.integration.test.ts
 tests/failure-handoff.test.ts
 tests/fastpath-gate.test.ts
 tests/feishu-channel.test.ts
@@ -508,6 +509,7 @@ tests/ha-turn-snapshot-order.integration.test.ts
 tests/handoff-availability-prompt.test.ts
 tests/handoff-caps-defaults.test.ts
 tests/handoff-child-card.test.ts
+tests/handoff-computer-changed.integration.test.ts
 tests/handoff-fanout-cap.integration.test.ts
 tests/handoff-origin.test.ts
 tests/hard-model-routes.test.ts
@@ -845,6 +847,7 @@ tests/runner-browser.test.ts
 tests/runner-channel.test.ts
 tests/runner-dispatch.test.ts
 tests/runner-previous-release.test.ts
+tests/runner-socket-stubs.test.ts
 tests/runs-that-finish.test.ts
 tests/runtime-agents.integration.test.ts
 tests/runtime-own-runs.test.ts
@@ -1068,6 +1071,7 @@ tests/who-can-check.test.ts
 tests/who-can.integration.test.ts
 tests/work-loop.test.ts
 tests/work-queue.integration.test.ts
+tests/work-taken-back.integration.test.ts
 tests/workbuddy-judge-workflow.test.ts
 tests/workspace-files-written.test.ts
 tests/wrap-up-wiring.test.ts

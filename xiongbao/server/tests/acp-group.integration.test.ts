@@ -20,7 +20,6 @@ import { createAcpRelay } from "../src/agents/acp/relay";
 import type { AcpTurnRow } from "../src/agents/acp/turns";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
-import { externalEmployeeOf } from "../src/agents/runtime-agents";
 import { createApprovalService } from "../src/approvals/service";
 import { createApprovalStore } from "../src/approvals/store";
 import type { ChannelActivityEvent } from "../src/channels/events";
@@ -60,7 +59,6 @@ import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { createWorkQueue } from "../src/work/queue";
 import { createMemoryAcpTurnStore } from "./support/acp-turns-memory";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
-import { publishToTeam } from "./support/published";
 
 /*
  * 群聊里的外部员工（agent.ts `createAcpGroupTurn`）：群聊不等它——轮次排进它自己的群聊线程，群里先答
@@ -205,7 +203,6 @@ async function harness(
     persona: "",
   };
 
-  const found = (agentId: string) => externalEmployeeOf(database, agentId);
   const permissions: AcpPermissionRequest[] = [];
   const turns = createMemoryAcpTurnStore();
   const down: Frame[] = [];
@@ -252,13 +249,14 @@ async function harness(
       members: (channelId) => groupStore.members(channelId),
     }),
     runTurn: routeExternalTurns({
-      isExternal: async (agentId) => (await found(agentId)) !== null,
+      isExternal: async (agentId) => agentId === external,
       normal,
       external: createAcpGroupTurn({
         turns,
         relay,
         channel: { isReachable: () => true },
-        employeeFor: found,
+        employeeFor: async (agentId) =>
+          agentId === external ? employee : null,
         log: () => undefined,
       }),
     }),
@@ -637,30 +635,6 @@ describe("an external employee in a group", () => {
     expect(await tasksUsed(owner.id)).toBe(hirerBefore + 1);
     expect(await tasksUsed(teammate.id)).toBe(teammateBefore);
   });
-  test("published to the team, it works in a teammate's own group, in its hirer's queue", async () => {
-    const owner = await person();
-    const teammate = await person();
-    const { external, conversations, down, sweepAll, turns } =
-      await harness(owner);
-    await publishToTeam(owner, external);
-    const mine = await bot(teammate, "我的助手");
-    const group = await runAsTenant(teammate.id, () =>
-      conversations.create(teammate.id, { agentIds: [external, mine] }),
-    );
-    createdChannels.push(group.id);
-
-    await runAsTenant(teammate.id, () =>
-      conversations.send(teammate.id, group.id, {
-        id: `${prefix}-team`,
-        text: "@小码 帮我看下构建",
-      }),
-    );
-    await sweepAll();
-    await until(() => down.length > 0, "the hirer's computer to be asked");
-
-    expect(turns.rows.map((row) => row.tenantId)).toEqual([owner.id]);
-  });
-
   test("while its hirer has yet to agree to the terms in force, whoever asks is told so and nothing is queued", async () => {
     const owner = await person();
     const teammate = await person();

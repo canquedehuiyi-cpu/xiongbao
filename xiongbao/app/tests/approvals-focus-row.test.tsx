@@ -8,12 +8,13 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { ApprovalInbox } from "@/components/approvals/inbox";
 import type { ApprovalInboxData } from "@/lib/approvals";
 import { Route as ApprovalsRoute } from "@/routes/_authed/_app/approvals";
-import { settleReactWork } from "./settle-react-work";
+import { networkOf } from "./network";
 import { editRoute } from "./route-sandbox";
+import { settleReactWork } from "./settle-react-work";
 
 /**
  * Landing on the one approval a group line is stopped on.
@@ -51,6 +52,7 @@ function waiting(
 }
 
 let requests: ApprovalInboxData["requests"] = [];
+let questions: ApprovalInboxData["questions"] = [];
 let approvalsFail = false;
 let originalFetch: typeof fetch;
 
@@ -79,7 +81,7 @@ beforeAll(() => {
         requests,
         rules: [],
         teamRules: [],
-        questions: [],
+        questions,
       });
     if (url.pathname === "/api/me")
       return Response.json({
@@ -97,6 +99,7 @@ beforeAll(() => {
 afterEach(() => {
   cleanup();
   requests = [];
+  questions = [];
   approvalsFail = false;
 });
 afterAll(async () => {
@@ -125,6 +128,54 @@ test("the approval a line linked here for is marked as the one to decide", async
   expect(container.querySelector("[data-focus]")?.id).toBe(
     "approval-approval-target",
   );
+});
+
+test("allowed with no network, the page says so at once, and nothing is sent once there is one", async () => {
+  requests = [waiting("approval-first", "First")];
+  const reads = globalThis.fetch;
+  const network = networkOf(reads);
+  globalThis.fetch = network.fetch;
+  try {
+    const view = inbox();
+    const allow = await view.findByRole("button", { name: "允许一次" });
+    await network.goes();
+    fireEvent.click(allow);
+    await view.findAllByText(/没有连上服务器，什么都没有改/);
+    await network.isBack();
+    expect(network.posts).toEqual([]);
+  } finally {
+    await network.restore();
+    globalThis.fetch = reads;
+  }
+});
+
+test("a question answered with no network keeps the words and says so, and nothing is sent once there is one", async () => {
+  questions = [
+    {
+      id: "q-1",
+      botId: ADA,
+      threadId: "thread-1",
+      question: "Which city?",
+      createdAt: new Date().toISOString(),
+    },
+  ];
+  const reads = globalThis.fetch;
+  const network = networkOf(reads);
+  globalThis.fetch = network.fetch;
+  try {
+    const view = inbox();
+    const box = await view.findByRole("textbox", { name: "你的回答" });
+    fireEvent.change(box, { target: { value: "Chicago" } });
+    await network.goes();
+    fireEvent.click(view.getByRole("button", { name: "发送回答" }));
+    await view.findByText(/没有连上服务器，什么都没有改/);
+    expect(box).toHaveProperty("value", "Chicago");
+    await network.isBack();
+    expect(network.posts).toEqual([]);
+  } finally {
+    await network.restore();
+    globalThis.fetch = reads;
+  }
 });
 
 test("without an id nothing is marked", async () => {

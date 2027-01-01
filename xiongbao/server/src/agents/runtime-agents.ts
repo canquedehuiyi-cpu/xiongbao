@@ -11,9 +11,7 @@ import {
   channels,
 } from "../db/schema";
 import { teamBotAccess } from "../team-bots/access";
-import { runAsTenant } from "../tenant/context";
 import { agentAuthHeaders, authFromConfiguration } from "./auth-header";
-import { ownerTenantOfBot } from "./bot-owner";
 import { isManagedEndpoint } from "./managed-endpoint";
 import type { AgentActor } from "./profile-types";
 
@@ -154,14 +152,6 @@ export async function loadDeviceAcpEmployee(
     .limit(1);
   const agent = row ? registeredAgentFromRow(row) : null;
   return agent?.type === "device_acp" ? agent : null;
-}
-
-/** The same for whoever asks: read as the person it belongs to, also once it is published to the team. */
-export async function externalEmployeeOf(database: Database, agentId: string) {
-  const owner = await ownerTenantOfBot(database, agentId);
-  return owner
-    ? runAsTenant(owner, () => loadDeviceAcpEmployee(database, agentId))
-    : null;
 }
 
 /**

@@ -27,7 +27,7 @@ export type RegisteredDevice = {
    * reference and the name the owner gave it on the machine. Never a path. Empty, or absent from an
    * older server, when it offers none.
    */
-  roots?: { ref: string; name: string }[];
+  roots?: { ref: string; name: string; mode?: "read" | "write" }[];
   /**
    * The local MCP apps the machine offers (the device MCP bridge): an opaque reference and the name the
    * owner gave each on the machine. Never a command, url or key. Absent from an older server.
@@ -43,6 +43,13 @@ export type RegisteredDevice = {
    * an older server.
    */
   pairedByUserId?: string | null;
+  /**
+   * The one employees use, whether it is on or not. False on every one while the person has not said
+   * which. Absent where each task has its own (device mode) and from an older server.
+   */
+  inUse?: boolean;
+  /** When it was last paired: pairing the same machine again moves it. Absent from an older server. */
+  pairedAt?: string;
 };
 
 export const deviceKeys = {
@@ -71,13 +78,22 @@ export function deviceActionsQueryOptions(id: string) {
   });
 }
 
+/**
+ * 新配对的在前。服务器按最近一次心跳排，几台都在线就隔几秒换一次位置：他正要点的按钮会在手底下换成另一台。
+ */
+const byPairing = (one: RegisteredDevice, other: RegisteredDevice) =>
+  (other.pairedAt ?? "").localeCompare(one.pairedAt ?? "") ||
+  one.id.localeCompare(other.id);
+
 export function devicesQueryOptions() {
   return queryOptions({
     queryKey: deviceKeys.list(),
-    queryFn: () =>
-      client("/api/devices", "devices", {
+    queryFn: async () => {
+      const devices = (await client("/api/devices", "devices", {
         fallback: "读不到你的设备。",
-      }) as Promise<RegisteredDevice[]>,
+      })) as RegisteredDevice[];
+      return devices.sort(byPairing);
+    },
     // Presence is a fact about a machine that is not here, so the only way to learn it is to ask
     // again. Ten seconds is well inside the window that decides online or offline.
     refetchInterval: 10_000,

@@ -8,6 +8,7 @@ import {
   DEVICE_PAUSED,
   DeviceDeliveryError,
   type DeviceQueue,
+  notDone,
 } from "./queue";
 
 /**
@@ -489,17 +490,29 @@ export function createDeviceChannel(options?: {
            */
           if (queue && (await queue.uncertain(target)) > 0)
             throw new DeviceDeliveryError(DEVICE_PAUSED, false);
+          const asked = computerActionOrigin.getStore();
+          if (
+            queue &&
+            asked?.approvedAt &&
+            (await queue.outlived(target, asked))
+          )
+            throw new DeviceDeliveryError(notDone("unsure"), false);
           // `sendDirect` asks `authorize` itself before writing the frame.
           return sendDirect<T>(target, action, payload, timeoutMs, key, caller);
         })();
       }
+      const origin = computerActionOrigin.getStore();
       const offer = (): Promise<T> => {
         if (!self.isReachable(target)) {
           if (!queue)
             return Promise.reject(new DeviceOfflineError(target.deviceId));
           return (async () => {
-            const origin = computerActionOrigin.getStore();
             const signedInWith = await arrangedNow(target.tenantId);
+            // Stopped since it was asked for: it is not left waiting for the computer.
+            if (caller?.aborted)
+              throw new DeviceActionError(
+                "The device action was stopped before dispatch.",
+              );
             await queue.enqueue(target, {
               key,
               action,
@@ -539,7 +552,7 @@ export function createDeviceChannel(options?: {
           ? queue
               .executeOnce<T>(
                 target,
-                { key, action, payload },
+                { key, action, payload, ...(origin ? { origin } : {}) },
                 () =>
                   sendDirect<T>(
                     target,

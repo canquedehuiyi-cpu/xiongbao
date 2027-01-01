@@ -87,7 +87,7 @@ import {
   deviceAcpAgentFor,
 } from "./agents/acp/agent";
 import { acpPersonaText } from "./agents/acp/context";
-import { EXTERNAL_GOAL_TRIAL_ONLY, outOfReach } from "./agents/acp/external";
+import { EXTERNAL_GOAL_TRIAL_ONLY } from "./agents/acp/external";
 import {
   type ActorAgentResolver,
   CoworkerUnavailableError,
@@ -2079,8 +2079,7 @@ async function buildAgent(
      */
     // A Codex employee saved as `cloud` (the cloud computer has none) is not run, not moved to a
     // computer of the owner's: it says why instead.
-    const refusedBecause =
-      externalRefusalReason(agent) ?? outOfReach(agent, currentTenant());
+    const refusedBecause = externalRefusalReason(agent);
     if (refusedBecause)
       return new UnavailableAgent({
         id: agent.id,

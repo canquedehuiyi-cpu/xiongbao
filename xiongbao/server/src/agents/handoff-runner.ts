@@ -27,11 +27,15 @@ import {
   withQueuedSignIn,
   withWorkSignIn,
 } from "../tenant/sign-in-frame";
-import { conversationBusy, steadyRunId } from "../threads/one-at-a-time";
+import { conversationBusy } from "../threads/one-at-a-time";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
+import {
+  HOP_OF_CHANGED_COMPUTER,
+  TURN_OF_REMOVED_COMPUTER,
+} from "./acp/account-cut";
 import { isEndpointRefusal } from "./endpoint";
-import { HANDOFF_KIND } from "./handoff";
+import { HANDOFF_KIND, handoffRunId } from "./handoff";
 import { botPauseReason } from "./lifecycle";
 
 /** What a hop carries, as `handoff.ts` wrote it. */
@@ -136,6 +140,13 @@ const BUSY_RETRY_MAX_MS = 60_000;
  */
 const REAP_OLDER_THAN_MS = 24 * 60 * 60 * 1_000;
 
+/**
+ * The queue's key of a hop's answer going home. Outside the run's fan-out prefix and keyed on the hop, for
+ * the same two reasons as the notice of one that failed: a relay is not a Bot this run asked for, and one
+ * run may legally ask the same Bot two different things.
+ */
+export const relayKey = (hopKey: string) => `relay:${hopKey}`;
+
 export function createHandoffRunner(options: {
   queue: WorkQueue;
   delivery: HandoffDelivery;
@@ -158,6 +169,11 @@ export function createHandoffRunner(options: {
    * it was. Answered only from positive evidence; a conversation it cannot place is waited for.
    */
   answerGone?: (work: HandoffWork) => Promise<string | null>;
+  /**
+   * Whether the external employee a hop is for works on a computer that was removed, or was another
+   * account's, since the hop (`key`) was offered: it is not begun there, nor again, paired anew or not.
+   */
+  computerChanged?: (work: HandoffWork, key: string) => Promise<boolean>;
   /** The first wait after a busy conversation, doubled each time up to `BUSY_RETRY_MAX_MS`. */
   busyRetryFirstMs?: number;
   /**
@@ -176,14 +192,19 @@ export function createHandoffRunner(options: {
    */
   onSettled?: (work: HandoffWork) => Promise<void>;
   /**
-   * Says in the conversation that asked that a hop queued before its person's 熊宝 account was cut
-   * was given up. False: that conversation is mid-run, and the hop waits to be given up until it is not.
+   * Says in the conversation that asked that a hop queued before its person's 熊宝 account was cut, or
+   * before its computer changed, was given up. False: that conversation is mid-run, and the hop
+   * waits to be given up until it is not.
    */
   sayStopped?: (line: {
     tenantId: string;
     agentId: string;
     threadId: string;
     id: string;
+    /** Absent where the account was cut. */
+    text?: string;
+    /** Who the hop was for. */
+    handedTo?: string;
   }) => Promise<boolean>;
 }) {
   const {
@@ -198,6 +219,7 @@ export function createHandoffRunner(options: {
     renewEveryMs = RENEW_EVERY_MS,
     busyRetryFirstMs = BUSY_RETRY_FIRST_MS,
     answerGone,
+    computerChanged,
     onSettled,
     sayStopped,
   } = options;
@@ -237,23 +259,59 @@ export function createHandoffRunner(options: {
   };
 
   /**
-   * A hop its person's 熊宝 account was cut on, waiting or being answered: said where it was asked, and
-   * over. While that conversation is mid-run it waits to be said. False: it was not cut.
+   * A hop its person's 熊宝 account was cut on, or whose computer changed, waiting or being answered: said
+   * where it was asked, and over. While that conversation is mid-run it waits to be said. False: neither.
+   * `wentWrong`: after a try that did, not before one.
    */
   const givenUpAtCut = async (
     report: HandoffRunReport,
     work: HandoffWork,
     item: { key: string; attempts: number },
     tenant: string,
-    startedAt?: number,
+    wentWrong?: { startedAt?: number },
   ): Promise<boolean> => {
-    if (!(await stoppedInQueue(tenant))) return false;
+    const startedAt = wentWrong?.startedAt;
+    const cut = await stoppedInQueue(tenant);
+    let changed = false;
+    try {
+      if (!cut && !work.answerIn)
+        changed = (await computerChanged?.(work, item.key)) ?? false;
+    } catch (error) {
+      console.warn("Could not ask whether a hop's computer changed.", error);
+      // After a try, whatever went wrong is dealt with as ever: it is asked again before the next one.
+      if (wentWrong) return false;
+      // Nothing begins without an answer, and the other hops claimed with this one do not wait for it.
+      const reason =
+        error instanceof Error ? error.message : "could not be looked up";
+      await queue.release({
+        kind: HANDOFF_KIND,
+        key: item.key,
+        owner,
+        delayMs: busyRetryFirstMs,
+        reason,
+        uncounted: true,
+      });
+      report.skipped.push({ key: item.key, reason });
+      return true;
+    }
+    const why = cut
+      ? QUEUED_CUT_REASON
+      : changed
+        ? // Begun before, as far as anybody can tell: some of it may be done.
+          item.attempts > 1 || startedAt !== undefined
+          ? HOP_OF_CHANGED_COMPUTER
+          : TURN_OF_REMOVED_COMPUTER
+        : undefined;
+    if (!why) return false;
     const said = await sayStopped?.({
       tenantId: tenant,
       threadId: work.threadId,
       // A notice is the asking Bot's to say already; a hop is said by the Bot that asked.
       agentId: work.answerIn ? work.toBotId : work.fromBotId,
       id: `handoff-cut-${item.key}`,
+      ...(why === QUEUED_CUT_REASON
+        ? {}
+        : { text: why, handedTo: work.toBotId }),
     }).catch((error: unknown) =>
       console.warn("Could not say that a hop was stopped.", error),
     );
@@ -263,11 +321,12 @@ export function createHandoffRunner(options: {
         key: item.key,
         owner,
         delayMs: busyRetryFirstMs,
-        reason: QUEUED_CUT_REASON,
-        uncounted: true,
+        reason: why,
+        // A first try that did begin stays counted, or the next claim would say that nothing had.
+        uncounted: startedAt === undefined || item.attempts > 1,
       });
-      report.skipped.push({ key: item.key, reason: QUEUED_CUT_REASON });
-    } else await notDelivered(report, work, item, QUEUED_CUT_REASON, startedAt);
+      report.skipped.push({ key: item.key, reason: why });
+    } else await notDelivered(report, work, item, why, startedAt);
     return true;
   };
 
@@ -313,10 +372,7 @@ export function createHandoffRunner(options: {
   const relay = (work: HandoffWork, key: string, answer: string) =>
     queue.offer({
       kind: HANDOFF_KIND,
-      // Outside the run's fan-out prefix and keyed on the hop, for the same two reasons as the
-      // notice below: a relay is not a Bot this run asked for, and one run may legally ask the
-      // same Bot two different things.
-      key: `relay:${key}`,
+      key: relayKey(key),
       payload: {
         fromBotId: work.toBotId,
         toBotId: work.fromBotId,
@@ -539,7 +595,8 @@ export function createHandoffRunner(options: {
               await notDelivered(report, work, item, paused);
               return;
             }
-            // Queued before the person's 熊宝 account was cut: it starts nothing, now or later.
+            // Queued before the person's 熊宝 account was cut, or its computer changed: it starts nothing,
+            // now or later.
             if (await givenUpAtCut(report, work, item, tenant)) {
               ours.delete(item.key);
               return;
@@ -612,7 +669,7 @@ export function createHandoffRunner(options: {
                 message: attribute(work),
                 ...(shown ? { shown } : {}),
                 assertion: sign(work, { key: item.key, owner }),
-                runId: steadyRunId(HANDOFF_KIND, item.key, item.attempts),
+                runId: handoffRunId(item.key, item.attempts),
               });
               const kept = await queue.finish({
                 kind: HANDOFF_KIND,
@@ -687,8 +744,10 @@ export function createHandoffRunner(options: {
                 },
               });
             } catch (error) {
-              // Being answered as it was cut: not tried again, and said where it was asked.
-              if (await givenUpAtCut(report, work, item, tenant, startedAt)) {
+              // Being answered as it was cut, or its computer changed: not tried again, and said where it
+              // was asked. Where its conversation was busy, it had not begun.
+              const wentWrong = conversationBusy(error) ? {} : { startedAt };
+              if (await givenUpAtCut(report, work, item, tenant, wentWrong)) {
                 ours.delete(item.key);
                 return;
               }

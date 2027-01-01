@@ -63,19 +63,23 @@ export function createRoleRepository(database: Database): RoleRepository {
 /**
  * What somebody who has not agreed to the published terms may still change: agree, or close the
  * account. Signing out and in is `/api/auth/*`, which this guard is not in front of; the phone app takes
- * itself off the push list first.
+ * itself off the push list first. And to hold work back: 「停止」, 「暂不」, a pause, cancelling a task. Those
+ * start nothing, and refused here what they were about would be done by their computer once they agree.
  */
 const OPEN_BEFORE_CONSENT = new Set([
   "/api/me/legal-consent",
   "/api/me/closure",
 ]);
 const LEAVING_PUSH = /^\/api\/delivery\/devices\/[^/]+$/;
+const HOLDING_BACK =
+  /^\/api\/(?:threads\/[^/]+\/stopped|devices\/cards|bots\/[^/]+\/pause|tasks\/[^/]+\/cancel)$/;
 const READS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 const mayBeforeConsent = (method: string, path: string) =>
   READS.has(method) ||
   OPEN_BEFORE_CONSENT.has(path) ||
-  (method === "DELETE" && LEAVING_PUSH.test(path));
+  (method === "DELETE" && LEAVING_PUSH.test(path)) ||
+  (method === "POST" && HOLDING_BACK.test(path));
 
 export function createRequireUser(
   auth: AuthService,

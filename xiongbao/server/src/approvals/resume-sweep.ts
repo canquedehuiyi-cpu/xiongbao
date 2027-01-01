@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isOwnersMachineTool } from "@xiongbao/shared/local-tools";
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import {
   HeadlessToolSuspension,
@@ -8,8 +9,9 @@ import type { TurnRunner } from "@xiongbao/toolkit/run-turn";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { headlessTurnRefusal } from "../admin/controls";
+import { ownerTenantOfBot } from "../agents/bot-owner";
 import type { AgentActor } from "../agents/profile-types";
-import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
+import { type AuditInitiator, carriedOnBy, goesOn } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import type { GroupConversations } from "../channels/group";
 import type { ChannelStore } from "../channels/routes";
@@ -32,6 +34,14 @@ import {
   TenantContextError,
 } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
+import {
+  arrangementOf,
+  CALLED_OFF,
+  type CalledOff,
+  calledOff,
+  handedOnSince,
+  removedSince,
+} from "../threads/called-off";
 import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
@@ -40,7 +50,7 @@ import {
   AccountCutError,
   STARTED_TURN_CUT_REASONS,
 } from "../xiongbao-account/sign-in";
-import { actionBecame } from "./action-became";
+import { type ActionBecame, actionBecame } from "./action-became";
 import { arrangedWithOwn } from "./arranged-by";
 import { claimInLine, linesOf, putInLine } from "./lines";
 import {
@@ -48,6 +58,7 @@ import {
   type ApprovalResumeDependencies,
   type ApprovalService,
 } from "./service";
+import { type ApprovalAction, ApprovalRefusedError } from "./types";
 
 /** What the person reads on an approved action that was not carried out because their access was revoked. */
 export const APPROVAL_ACCESS_REVOKED =
@@ -55,6 +66,13 @@ export const APPROVAL_ACCESS_REVOKED =
 /** What the person reads on the run that waited on such an action. */
 export const WAITING_ACCESS_REVOKED =
   "这个账号的访问权限已被收回，没有接着做。";
+/** The same on one they took back after they had decided, with what had become of the action by then. */
+const takenBackSince = (became: ActionBecame, why: CalledOff) =>
+  ({
+    not_done: `还没轮到这一步，${CALLED_OFF[why]}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`,
+    done: `这一步已经执行了，之后${CALLED_OFF[why]}，所以没有接着做后面的。`,
+    unsure: `这一步已经开始执行，但没有确认结果，请先核对。之后${CALLED_OFF[why]}，所以没有接着做后面的。`,
+  })[became];
 /** The same in a group, where everybody reads it and whose access was revoked is not theirs to know. */
 export const GROUP_WAITING_ENDED = "这一轮没有接着做。";
 
@@ -119,6 +137,63 @@ export type ResumablePipeline = {
 };
 
 /**
+ * Whether it is done on a computer of the person's, so that what they say about those is about it as well. With
+ * employees working on the deployment's computer (`workspace`), only some of their tools reach the person's.
+ */
+function onTheirComputer(
+  { toolRef, continuation }: ApprovalAction,
+  machine: "device" | "workspace" = "device",
+): boolean {
+  if (toolRef.startsWith("acp/")) return true;
+  // `approvalAction` strips `subject`, so real `host/` folder tools are told apart from a custom MCP
+  // connector named `host` (`mcp__host__*`) by `continuation.toolName` (`execute.ts`).
+  if (toolRef.startsWith("host/"))
+    return continuation?.toolName.startsWith("host_") === true;
+  return machine === "device"
+    ? toolRef.startsWith("computer_")
+    : isOwnersMachineTool(toolRef);
+}
+
+/** The computer of theirs it was approved for, where the approval names it (`onMachine` in computer/gateway.ts). */
+function approvedFor({ target }: ApprovalAction): string | undefined {
+  const machine = (target as { machine?: unknown } | null | undefined)?.machine;
+  return typeof machine === "string" ? machine : undefined;
+}
+
+/**
+ * Why what they approved no longer counts, where the computer it was for was removed since then, or was another
+ * account's in between, however it is connected now. Whose computer that is: a colleague may use an employee
+ * that works on its owner's, and is not told what became of that one. A folder is on the asker's own.
+ */
+async function computerChanged(
+  database: Database,
+  action: ApprovalAction,
+  works: "device" | "workspace" | undefined,
+  since: Date,
+): Promise<string | undefined> {
+  const machine = approvedFor(action);
+  if (!machine && !onTheirComputer(action, works)) return undefined;
+  const { actorId, botId, toolRef } = action;
+  const whose = toolRef.startsWith("host/")
+    ? actorId
+    : ((await ownerTenantOfBot(database, botId)) ?? actorId);
+  const [removed, handed] = await runAsTenant(whose, async () => [
+    await removedSince(database, whose, machine, since),
+    await handedOnSince(database, whose, machine, since),
+  ]);
+  if (!removed && !handed) return undefined;
+  if (whose !== actorId)
+    return machine
+      ? "批准以后，这位员工用的电脑变过，这个批准不再算数。"
+      : "批准以后，这位员工能用的电脑变过，不能确定是不是批准时用的那台，这个批准不再算数。";
+  if (machine)
+    return removed
+      ? "批准以后，本人移除了批准时用的那台电脑，这个批准不再算数。"
+      : "批准以后，批准时用的那台电脑重新配对过，这个批准不再算数。";
+  return `批准以后，本人${removed ? "移除过电脑" : "的电脑重新配对过"}，不能确定是不是批准时用的那台，这个批准不再算数。`;
+}
+
+/**
  * One pass of the approval resume loop: claim a decided approval, carry it out, and pick the waiting
  * turn back up — a responsibility run, a group conversation or a routine run — then tell the channel.
  *
@@ -139,6 +214,8 @@ export function createApprovalResumeTick(deps: {
   approvalOwner: string;
   /** Only for tests. */
   leaseMs?: number;
+  /** Where the employees' computer tools work: on their owner's own computer, or on the deployment's. */
+  machine?: "device" | "workspace";
   approvalService: ApprovalService;
   executeApprovedAction: ApprovalResumeDependencies["execute"];
   database: Database;
@@ -416,6 +493,19 @@ export function createApprovalResumeTick(deps: {
               }: Parameters<ApprovalResumeDependencies["continue"]>[0],
               turn: { started: boolean },
             ): Promise<void> => {
+              const request = await approvalService.store.get(
+                input.ownerUserId,
+                approvalId,
+              );
+              // Said no to, or withdrawn, it goes on without the step: nobody asked for the rest.
+              const resumed = goesOn(
+                snapshot,
+                request.decision &&
+                  request.decision !== "deny" &&
+                  request.decidedAt
+                  ? { at: request.decidedAt.toISOString() }
+                  : undefined,
+              );
               const [waitingRun] = await database
                 .select({ id: responsibilityRuns.id })
                 .from(responsibilityRuns)
@@ -431,13 +521,10 @@ export function createApprovalResumeTick(deps: {
                   input.ownerUserId,
                   waitingRun.id,
                   result,
+                  resumed,
                 );
                 return;
               }
-              const request = await approvalService.store.get(
-                input.ownerUserId,
-                approvalId,
-              );
               /*
                * ASKING AGAIN IS WHERE THE TURN STOPS, NOT A FAILURE. A carried-on turn that reaches
                * another action needing the person opens its own request and stops on it, nothing
@@ -500,7 +587,7 @@ export function createApprovalResumeTick(deps: {
                       agentId: request.action.botId,
                       threadId: snapshot.threadId,
                       instruction: "",
-                      initiator: snapshot.initiator ?? PERSON_INITIATOR,
+                      initiator: carriedOnBy(snapshot.initiator, resumed),
                       continuation: { snapshot, result, messageId },
                     }).catch(async (error: unknown) => {
                       throw await saidAtCut(error);
@@ -767,7 +854,7 @@ export function createApprovalResumeTick(deps: {
               // Asked before the action runs: with the person banned (spec J5), Use Bots off, or the
               // Bot's model off the allowlist, nothing is carried out and the refusal is final rather
               // than retried.
-              refusal: async (action, became) => {
+              refusal: async (action, became, decidedAt) => {
                 if (await isAccessRevoked(database, action.actorId)) {
                   await endWaiters(
                     action.continuation?.initiator,
@@ -782,15 +869,43 @@ export function createApprovalResumeTick(deps: {
                  * waited on it is closed here and its conversation is told, with what became of the
                  * action: told only that the work was not finished, they would ask for all of it again.
                  */
-                if (await stoppedInQueue(action.actorId)) {
-                  const reason = ACTION_CUT_REASONS[became];
+                const cut = await stoppedInQueue(action.actorId);
+                /*
+                 * Taken back since they decided, in a way no turn hears of: the employee paused, the task
+                 * cancelled or given to another, the crew's run aborted. The same: nothing more is done.
+                 */
+                const off =
+                  cut || !decidedAt
+                    ? undefined
+                    : await runAsTenant(action.actorId, () =>
+                        calledOff(
+                          database,
+                          action.actorId,
+                          {
+                            agentId: action.botId,
+                            threadId: action.threadId,
+                            runId: action.continuation?.runId,
+                            turn: action.continuation?.initiator?.resumed?.turn,
+                            noComputer: !onTheirComputer(action, deps.machine),
+                            deviceId: approvedFor(action),
+                            by: arrangementOf(action.continuation?.initiator),
+                          },
+                          decidedAt,
+                          "approved",
+                        ),
+                      );
+                if (cut || off) {
+                  const reason = off
+                    ? takenBackSince(became, off)
+                    : ACTION_CUT_REASONS[became];
                   const { inGroup } = await endWaiters(
                     action.continuation?.initiator,
                     reason,
+                    off && GROUP_WAITING_ENDED,
                   );
                   if (inGroup) return reason;
                   const line = {
-                    id: `approval-cut-${input.approvalId}`,
+                    id: `approval-${off ? "off" : "cut"}-${input.approvalId}`,
                     text: reason,
                   };
                   // A line that cannot be said does not keep the decision open.
@@ -834,10 +949,20 @@ export function createApprovalResumeTick(deps: {
                   threadId: action.threadId,
                 });
               },
-              validate: (action) =>
-                approvalService.validateReentry(action, () =>
+              validate: async (action, decidedAt) => {
+                const changed =
+                  decidedAt &&
+                  (await computerChanged(
+                    database,
+                    action,
+                    deps.machine,
+                    decidedAt,
+                  ));
+                if (changed) throw new ApprovalRefusedError(changed);
+                return approvalService.validateReentry(action, () =>
                   executeApprovedAction(action),
-                ),
+                );
+              },
               execute: executeApprovedAction,
               /*
                * ONCE THE CARRIED-ON TURN HAS STARTED, NOTHING HERE RUNS IT AGAIN. Its tools ran as it

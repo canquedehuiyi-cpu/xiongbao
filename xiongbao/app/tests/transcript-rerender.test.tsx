@@ -89,6 +89,7 @@ test("a rebuilt but identical tool row is the same row", () => {
     active: false,
     inFlight: false,
     latest: false,
+    settled: false,
     spokeAfter: false,
   };
   expect(
@@ -119,6 +120,12 @@ test("a rebuilt but identical tool row is the same row", () => {
     sameToolRow(
       { ...props, steps: [step("a", "done")] },
       { ...props, spokeAfter: true, steps: [step("a", "done")] },
+    ),
+  ).toBe(false);
+  expect(
+    sameToolRow(
+      { ...props, steps: [step("a", "done")] },
+      { ...props, settled: true, steps: [step("a", "done")] },
     ),
   ).toBe(false);
   // A subtask's card stops saying it is working when its turn ends, so the row must redraw then.
