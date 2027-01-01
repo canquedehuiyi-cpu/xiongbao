@@ -49,6 +49,7 @@ import {
   externalHirerOf,
   isExternalEmployee,
 } from "./agents/acp/external";
+import { createLeftWork } from "./agents/acp/left-work";
 import {
   type AcpPermissionBridge,
   type AcpPermissionBridgeDeps,
@@ -1131,6 +1132,8 @@ await startupLifecycle.run(async (startup) => {
   let startAcpTurn: AcpTurnStarter | undefined;
   // The permission bridge, built further down once the approval service exists.
   let acpPermissionBridge: AcpPermissionBridge | undefined;
+  /** What a computer was at when it was taken away, or had lost when it came back, with no run following it. */
+  let closeLeftWork: ReturnType<typeof createLeftWork> | undefined;
   /** The group service's `acpPermission`, once it is built (below). */
   let acpGroupLine: AcpPermissionBridgeDeps["groupLine"];
   const acpRelay = createAcpRelay({
@@ -1170,6 +1173,7 @@ await startupLifecycle.run(async (startup) => {
           failed: turn.status !== "done",
           onlyUnsettled: true,
         });
+      if (!followed) await closeLeftWork?.(turn);
     },
   });
   /*
@@ -4152,6 +4156,11 @@ await startupLifecycle.run(async (startup) => {
         id: `acp-dropped-${turnId}`,
         text,
       }),
+  });
+  closeLeftWork = createLeftWork({
+    database,
+    delivery: deliveryLoop,
+    say: sayWhereAsked,
   });
 
   /*
