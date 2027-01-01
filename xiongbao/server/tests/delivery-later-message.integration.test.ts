@@ -210,6 +210,7 @@ const say = (
     audience?: "im_group";
     onWaiting?: () => void;
     acknowledge?: (text: string) => Promise<unknown>;
+    called?: string;
     externalId?: string;
   } = {},
 ) =>
@@ -691,6 +692,316 @@ describe("先说的先做，不分从哪里说的、哪台服务器收的", () =
   }, 20_000);
 });
 
+describe("几台服务器收着同一个会话的话", () => {
+  for (const [how, busy] of [
+    ["前面没有别的活", false],
+    ["前面还有一件在做，也有一句在等", true],
+  ] as const)
+    test(`连发的几句分到两台，一台还在等下一句，另一台先收齐了：一句不少（${how}）`, async () => {
+      const slow = server({ quietMs: 600 });
+      const quick = server();
+      const where = await conversation();
+      const before = busy ? [say(quick, where, "核对昨天的账单")] : [];
+      const checking = busy ? await begun(where, 1) : undefined;
+      if (busy) before.push((await waitsIn(quick, where, "打个电话")).over);
+      const ahead = busy ? ["打个电话"] : [];
+      const said = [say(slow, where, "写封信")];
+      await kept(where, ...ahead, "写封信");
+      said.push(say(slow, where, "发给老王"));
+      await kept(where, ...ahead, "写封信", "发给老王");
+      // 并进了上一台还没收齐的最后一句。
+      expect((await say(quick, where, "抄送我")).kind).toBe("merged");
+      said.push(say(slow, where, "标题写急"));
+      await kept(where, ...ahead, "写封信", "发给老王", "标题写急");
+
+      await Bun.sleep(900);
+      checking?.finish();
+      const doing = await begun(where, busy ? 2 : 1);
+      expect(doing.text).toBe(
+        [...ahead, "写封信", "发给老王", "抄送我", "标题写急"].join("\n"),
+      );
+      doing.finish();
+      await Promise.all([...before, ...said]);
+      expect(
+        (await states(where)).filter((state) => !state.endsWith("：sent")),
+      ).toEqual([]);
+      expect(turnsOf(where)).toHaveLength(busy ? 2 : 1);
+    }, 20_000);
+});
+
+/** 他在网页上和同一位员工用了另一段对话，这个企业微信会话再说一句就连到那段去了（`channels.direct`）。 */
+async function movedOn(where: Conversation): Promise<Conversation> {
+  const other = await conversation();
+  await as(() =>
+    store.bind({
+      ...scopeOf(other),
+      transport: "wecom",
+      realm: suite,
+      identity: where.identity,
+      address: where.identity,
+    }),
+  );
+  return { ...other, identity: where.identity };
+}
+
+describe("等着的时候，这个会话连到了和同一位员工的另一段对话", () => {
+  test("先说的那句照样在原来那段里做完、答回这个会话；后说的在新的那段里，谁也不等谁", async () => {
+    const here = server();
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+    const second = await waitsIn(here, where, "顺便发给老王");
+    const other = await movedOn(where);
+    const third = say(here, other, "明天几点开会");
+    (await begun(other, 1)).finish();
+    expect((await third).kind).toBe("replied");
+    expect(turnsOf(where)).toHaveLength(1);
+
+    checking.finish();
+    expect((await first).kind).toBe("replied");
+    const sending = await begun(where, 2);
+    expect(sending.text).toBe("顺便发给老王");
+    sending.finish();
+    expect(await second.over).toMatchObject({
+      kind: "replied",
+      replyText: "好的，顺便发给老王做完了",
+    });
+  }, 20_000);
+
+  test("原来等着它的那台服务器没了，由队列接着做：照做，答回这个会话", async () => {
+    const old = server();
+    const where = await conversation();
+    const first = say(old, where, "核对昨天的账单");
+    await begun(where, 1);
+    const second = await waitsIn(old, where, "顺便发给老王");
+    old.stop.abort();
+    expect((await second.over).kind).toBe("merged");
+    await first;
+    await movedOn(where);
+
+    const fresh = server();
+    const swept = sweep(fresh);
+    (await begun(where, 2)).finish();
+    await swept;
+    // 一次只发一条：先轮到的是还连在原来那段上的 Slack。
+    await sweep(fresh);
+    expect(sent).toEqual(["好的，顺便发给老王做完了"]);
+    expect((await states(where)).at(-1)).toBe("顺便发给老王：sent");
+  }, 20_000);
+
+  test("答复写好了、还没发出去，这时才连到另一段：照样发回这个会话", async () => {
+    const where = await conversation();
+    await due(await leftByCrash(where, "顺便发给老王"));
+    const here = server();
+    const swept = here.router.sweep("delivery.inbound");
+    (await begun(where, 1)).finish();
+    await swept;
+    await movedOn(where);
+    for (let nth = 0; nth < 3; nth += 1) await sweep(here);
+    expect(sent).toEqual(["好的，顺便发给老王做完了"]);
+  }, 20_000);
+
+  test("这时说「停下」：原来那段里在做的、等着的都停；别的会话里交代的不动", async () => {
+    const here = server();
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+    const second = await waitsIn(here, where, "顺便发给老王");
+    const elsewhere = await conversation();
+    const apart = say(here, elsewhere, "整理客户名单");
+    const sorting = await begun(elsewhere, 1);
+
+    const stopped = await say(here, await movedOn(where), "停下");
+    expect(stopped).toMatchObject({
+      kind: "replied",
+      replyText:
+        "「核对昨天的账单」停下了，已经做了的部分不会撤回。\n还没开始的这几句不做了：「顺便发给老王」。",
+    });
+    expect(checking.state).toBe("aborted");
+    await first;
+    expect((await second.over).kind).toBe("merged");
+    expect(turnsOf(where)).toHaveLength(1);
+    expect(sorting.state).toBe("running");
+    sorting.finish();
+    await apart;
+  }, 20_000);
+
+  test("原来那段里只有在做的一件：说「停下」也停得住", async () => {
+    const here = server();
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+    expect(await say(here, await movedOn(where), "停下")).toMatchObject({
+      kind: "replied",
+      replyText: "「核对昨天的账单」停下了，已经做了的部分不会撤回。",
+    });
+    expect(checking.state).toBe("aborted");
+    await first;
+  }, 20_000);
+
+  test("原来那段里在做的是从手机上交代的，这个会话的一句等着它：说「停下」，两件都停", async () => {
+    const here = server();
+    const where = await conversation();
+    await onPhone(here, where, "整理客户名单");
+    void here.router.sweep("delivery.inbound");
+    const sorting = await begun(where, 1);
+    const second = await waitsIn(here, where, "顺便发给老王");
+    expect(await say(here, await movedOn(where), "停下")).toMatchObject({
+      replyText:
+        "「整理客户名单」停下了，已经做了的部分不会撤回。\n还没开始的这几句不做了：「顺便发给老王」。",
+    });
+    expect(sorting.state).toBe("aborted");
+    expect((await second.over).kind).toBe("merged");
+  }, 20_000);
+
+  test("原来那段里他从手机上交代的一件，不是从这个会话说的：不跟着停", async () => {
+    const here = server();
+    const where = await conversation();
+    await onPhone(here, where, "整理客户名单");
+    void here.router.sweep("delivery.inbound");
+    const sorting = await begun(where, 1);
+    const other = await movedOn(where);
+    const stop = say(here, other, "停下");
+    // 没有什么可停的，照常交给员工来答。
+    (await begun(other, 1)).finish();
+    expect((await stop).kind).toBe("replied");
+    expect(sorting.state).toBe("running");
+  }, 20_000);
+
+  test("原来那段里他从手机上交代的、还没开工的一句，也不跟着放下", async () => {
+    const here = server();
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+    await onPhone(here, where, "整理客户名单");
+    expect(await say(here, await movedOn(where), "停下")).toMatchObject({
+      replyText: "「核对昨天的账单」停下了，已经做了的部分不会撤回。",
+    });
+    expect(checking.state).toBe("aborted");
+    await first;
+    expect(await states(where)).toContain("整理客户名单：queued");
+    await due();
+    void here.router.sweep("delivery.inbound");
+    expect((await begun(where, 2)).text).toBe("整理客户名单");
+  }, 20_000);
+
+  test("Slack 账号换连了另一位员工：说「停下」，先前那位的活不动", async () => {
+    const here = server();
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单", { from: "slack" });
+    const checking = await begun(where, 1);
+    const another = `dl-bot-${randomUUID()}`;
+    const other = await conversation();
+    await as(async () => {
+      await database.insert(agents).values({
+        id: another,
+        name: "另一位",
+        type: "built_in",
+        configuration: {},
+      });
+      await store.bind({
+        ...scopeOf(other),
+        agentId: another,
+        transport: "slack",
+        realm: suite,
+        identity: where.identity,
+        address: where.identity,
+      });
+    });
+    const stop = say(here, { ...other, identity: where.identity }, "停下", {
+      from: "slack",
+    });
+    (await begun(other, 1)).finish();
+    expect((await stop).kind).toBe("replied");
+    expect(checking.state).toBe("running");
+    checking.finish();
+    await first;
+  }, 20_000);
+
+  /** 员工做「顺便发给老王」这一句时，先问他一句。 */
+  const asksWhich = (): Server => {
+    const here: Server = server({
+      work: async (input) => {
+        if (input.text === "顺便发给老王")
+          await here.router.notify(
+            {
+              ownerUserId: input.ownerUserId,
+              channelId: input.channelId,
+              agentId: input.agentId,
+              threadId: input.threadId,
+            },
+            { id: randomUUID(), kind: "question", text: "哪个老王？" },
+          );
+        return atWork(input);
+      },
+    });
+    return here;
+  };
+  const ASKED_ELSEWHERE =
+    "哪个老王？\n这是先前那段对话里问的，在这里回复答不到它。请打开熊宝回答。";
+  for (const moved of [false, true])
+    test(`等着的那句做到一半问他：问到这个会话里来${moved ? "，说清在这里回复答不到" : ""}`, async () => {
+      const here = asksWhich();
+      const where = await conversation();
+      const first = say(here, where, "核对昨天的账单");
+      const checking = await begun(where, 1);
+      const second = await waitsIn(here, where, "顺便发给老王");
+      if (moved) await movedOn(where);
+      checking.finish();
+      await first;
+      (await begun(where, 2)).finish();
+      const answer = await second.over;
+      expect(answer).toMatchObject({
+        kind: "replied",
+        extras: {
+          questions: [
+            moved
+              ? { text: ASKED_ELSEWHERE, elsewhere: true }
+              : { text: "哪个老王？" },
+          ],
+        },
+      });
+    }, 20_000);
+
+  test("由队列接着做的那句问他：也问到这个会话里来", async () => {
+    const where = await conversation();
+    await due(await leftByCrash(where, "顺便发给老王"));
+    await movedOn(where);
+    const here = asksWhich();
+    const swept = here.router.sweep("delivery.inbound");
+    (await begun(where, 1)).finish();
+    await swept;
+    for (let nth = 0; nth < 4; nth += 1) await sweep(here);
+    expect(sent.toSorted()).toEqual(
+      [ASKED_ELSEWHERE, "好的，顺便发给老王做完了"].toSorted(),
+    );
+  }, 20_000);
+
+  test("停下来等他批准的那句：批准以后做成了什么，也回到这个会话", async () => {
+    const here = server();
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+    const second = await waitsIn(here, where, NEEDS_APPROVAL);
+    await movedOn(where);
+    checking.finish();
+    await first;
+    const waits = await second.over;
+    if (waits?.kind !== "waiting") throw new Error("it did not stop for him");
+    await as(() =>
+      here.router.notify(scopeOf(where), {
+        id: randomUUID(),
+        kind: "reply",
+        text: "付好了",
+        turn: waits.inboxId,
+      }),
+    );
+    for (let nth = 0; nth < 3; nth += 1) await sweep(here);
+    expect(sent).toEqual(["付好了"]);
+    expect((await states(where)).at(-1)).toBe(`${NEEDS_APPROVAL}：sent`);
+  }, 20_000);
+});
+
 describe("等着的时候服务重启，不丢也不做两遍", () => {
   test("服务更新：交给队列，换上来的那台等前一件做完再做，并进来的一起，回复发回原处", async () => {
     const old = server();
@@ -1036,6 +1347,12 @@ describe("本人说了「停下」", () => {
       "快停",
       "先停一下吧",
       "赶紧停下来",
+      "都停下",
+      "都先停下",
+      "全都别做了",
+      // 照着先回他的那句，连引号一起回的。
+      "「停下」",
+      "“停下”。",
     ]) {
       const where = await conversation();
       const first = say(here, where, "核对昨天的账单");
@@ -1062,6 +1379,8 @@ describe("本人说了「停下」", () => {
       "停下了",
       "停车场的也算上",
       "别做了那张表",
+      "「停下」是什么意思",
+      "都停了",
     ];
     const done = [];
     // Slack 里一条是一条，不并。
@@ -1079,6 +1398,34 @@ describe("本人说了「停下」", () => {
       (await begun(where, nth)).finish();
     for (const one of done) expect((await one).kind).toBe("replied");
   }, 40_000);
+
+  test("紧接着又说一句，那声「停下」还没收尾：后说的照做，不跟着它一起没了", async () => {
+    const closing = Promise.withResolvers<void>();
+    const here = server({
+      line: {
+        stop: async (...args) => {
+          const stopped = await line.stop(...args);
+          await closing.promise;
+          return stopped;
+        },
+      },
+    });
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    await begun(where, 1);
+    const stop = say(here, where, "停下");
+    await kept(where, "停下");
+    const next = say(here, where, "改成发给小李");
+    await kept(where, "停下", "改成发给小李");
+    await Bun.sleep(300);
+    closing.resolve();
+    expect((await stop).kind).toBe("replied");
+    await first;
+    const sending = await begun(where, 2);
+    expect(sending.text).toBe("改成发给小李");
+    sending.finish();
+    expect((await next).kind).toBe("replied");
+  }, 20_000);
 
   test("没有什么可停的：照常交给员工，由它来答", async () => {
     const here = server();
@@ -1275,6 +1622,24 @@ describe("前一件还没做完，先回他一句", () => {
     expect(told).toEqual([QUEUED]);
   }, 20_000);
 
+  test("一个会话里找得到几位员工的：教他带上名字，他中间找过别人也停得对", async () => {
+    const here = server();
+    const where = await conversation();
+    const first = say(here, where, "核对昨天的账单");
+    const checking = await begun(where, 1);
+    const { told, acknowledge } = chat();
+    const { over } = await waitsIn(here, where, "顺便发给老王", {
+      acknowledge,
+      called: "@甲熊",
+    });
+    await until(() => told.length > 0);
+    expect(told).toEqual([`${QUEUED}要都停下，就回：@甲熊 停下`]);
+    checking.finish();
+    await first;
+    (await begun(where, 2)).finish();
+    await over;
+  }, 20_000);
+
   test("照着回「停下」：都停，不再说排上了", async () => {
     const here = server();
     const where = await conversation();
@@ -1408,6 +1773,17 @@ describe("从队列里接着做的那一边", () => {
   }, 20_000);
 
   const LEFT_UNDONE = expect.stringContaining("这件事没有做完");
+
+  test("轮到时熊宝账号断开了：不开工，在原来的聊天软件里告诉他", async () => {
+    const where = await conversation();
+    const left = await leftByCrash(where, "顺便发给老王");
+    configureQueuedSignIn({ stoppedAtCut: async ({ key }) => key === left });
+    await due(left);
+    const here = server();
+    for (let nth = 0; nth < 3; nth += 1) await sweep(here);
+    expect(sent).toEqual([QUEUED_CUT_REASON]);
+    expect(turnsOf(where)).toEqual([]);
+  }, 20_000);
 
   test("没做成：告诉他，不自己再做一遍，也不占着后面的", async () => {
     const here = server();

@@ -5,7 +5,7 @@ import {
   type UpdateRoute,
   type UpdateRouteInput,
 } from "../agents/lifecycle";
-import { productName } from "../brand";
+import { productName, shortName } from "../brand";
 import type { AttentionPing } from "../proactive/contracts";
 import { pingHeadline } from "../proactive/ping";
 import {
@@ -72,7 +72,12 @@ const COALESCED_TRANSPORTS: ReadonlySet<string> = new Set([
 /** What a paired chat turn produced besides its reply, surfaced in that same turn. */
 export type InlineTurnExtras = {
   approvals: string[];
-  questions: { id: string; text: string }[];
+  questions: {
+    id: string;
+    text: string;
+    /** Asked in the conversation this chat has since moved on from: an answer said here does not reach it. */
+    elsewhere?: true;
+  }[];
 };
 export type ConverseResult =
   | { kind: "unbound" }
@@ -144,10 +149,11 @@ const TURN_LEFT_UNDONE =
 
 /**
  * 只说了「停下」的一句。聊天软件里没有停止键，这么说就是在按它。「取消」不算：它多半是在答员工刚问的一句（「现在发，还是
- * 取消？」），那时在做的是另一件。「停了」「停下了」是在说一件事停了，也不算。
+ * 取消？」），那时在做的是另一件。「停了」「停下了」是在说一件事停了，也不算。照着先回他的那句（{@link queuedOrStop}）连引号
+ * 一起回的、说「都停下」的，也算。
  */
 const SAYS_STOP =
-  /^(?:请|快|先|赶紧)?(?:停|停止|停下|停下来|停一下|别做了|别弄了|不要做了|不用做了|stop)吧?[\s。.!！~～]*$/iu;
+  /^[「『“"]?(?:请|快|先|赶紧|都|全部|全都|全){0,3}(?:停|停止|停下|停下来|停一下|别做了|别弄了|不要做了|不用做了|stop)吧?[\s。.!！~～」』”"]*$/iu;
 
 /** 收件箱里，还没开始就被本人叫停的那几句写的原因。 */
 const STOPPED_UNBEGUN = "本人叫停了，这句没有开始。";
@@ -169,10 +175,17 @@ function stoppedLine(
 
 /** 前一件还没做完，这一句排上了：先回他一句，不叫他以为没人听见。 */
 const QUEUED = "收到，做完手上这件就做。";
-/** 他要的要是「先别做了」，等着就晚了：聊天软件里没有停止键，说给他听。群里的「停下」不算叫停，不说。 */
-const QUEUED_OR_STOP = `${QUEUED}要都停下，就回「停下」。`;
+/**
+ * 他要的要是「先别做了」，等着就晚了：聊天软件里没有停止键，说给他听。群里的「停下」不算叫停，不说。`called`：一个会话里
+ * 找得到几位员工的，要带上名字，不然他中间找过别的员工，「停下」就交给那一位了；不加引号，照着原样发就认得出是在找谁。
+ */
+const queuedOrStop = (called?: string) =>
+  `${QUEUED}要都停下，就回${called ? `：${called} 停下` : "「停下」。"}`;
 /** 回过他「做完就做」，轮到时却进不去这段对话了。 */
 const NOT_BEGUN = "现在进不去这段对话，这句没有开始。";
+/** 先说的那句做到一半问他的，问到这里来了；这里已经连到另一段对话，他在这里回一句，先前那段里听不到。 */
+const askedElsewhere = () =>
+  `这是先前那段对话里问的，在这里回复答不到它。请打开${shortName()}回答。`;
 
 /** 先回的那一句卡在路上：答复最多为它等这么久。 */
 const QUEUED_WITHIN_MS = 15_000;
@@ -337,11 +350,21 @@ export function createDeliveryRouter(deps: {
     }
   }
   /**
-   * Bindings with a paired chat turn open in this process. An approval or question raised during
-   * that turn is shown in the turn itself (an OpenTag card, or text), so it is collected here rather
-   * than also sent as a second, proactive message to the same person.
+   * The chat apps' turns open in this process: where each was said, and where it is done. An approval or
+   * question raised during one that is answered where it was said is shown in the turn itself (an OpenTag
+   * card, or text), so it is collected in `extras` rather than also sent as a second, proactive message to
+   * the same person. One chat can have two open: what was said before it moved on to another conversation
+   * is still done in the first ({@link connected}).
    */
-  const inline = new Map<string, InlineTurnExtras>();
+  const open = new Set<{
+    bindingId: string;
+    threadId: string;
+    extras: InlineTurnExtras;
+  }>();
+  const openIn = (threadId: string, bindingId: string) =>
+    [...open].find(
+      (turn) => turn.threadId === threadId && turn.bindingId === bindingId,
+    )?.extras;
   /** 本进程里等着开工的那几批，在队里写这个名字：和 `sweep` 领的分开，它不会把自己等着的又领走。 */
   const waiter = `${deps.owner}:waiting`;
   const failedStep = (type: string, id: string) => (error: unknown) =>
@@ -366,7 +389,10 @@ export function createDeliveryRouter(deps: {
   }
   /** 这句话不能开工了，为什么：本人进不去这段对话了，或者它来的那个聊天软件断开了、换了人。 */
   async function refusedNow(
-    from: DeliveryScope & { bindingId: string | null },
+    from: DeliveryScope & {
+      bindingId: string | null;
+      source: DeliveryInbox["source"];
+    },
   ): Promise<string | undefined> {
     if (!(await deps.authoriseScope(from)))
       return "Conversation access has been revoked.";
@@ -374,17 +400,23 @@ export function createDeliveryRouter(deps: {
       ? undefined
       : "The source connection changed or was disconnected.";
   }
-  /** 它来的那个聊天软件还连着，连的也还是他这段对话。 */
+  /**
+   * 它来的那个聊天软件还连着，连的也还是他和这位员工。
+   *
+   * 聊天软件连着的是两人最近的那段对话（`channels.direct`）：等着的时候他在网页上用了另一段，再说一句就连到那段去了。人、账号、
+   * 员工都没变，先说的那句照样在原来那段对话里做，不算断开；「停下」也管得到它（{@link stopAll}）。短信的仍要是同一段对话。
+   */
   async function connected(
-    from: DeliveryScope & { id: string },
+    from: DeliveryScope & { id: string; source: DeliveryInbox["source"] },
   ): Promise<boolean> {
     const binding = await deps.store.binding(from.id);
     return (
       binding?.enabled === true &&
       binding.ownerUserId === from.ownerUserId &&
-      binding.channelId === from.channelId &&
       binding.agentId === from.agentId &&
-      binding.threadId === from.threadId
+      (isChatSource(from.source) ||
+        (binding.channelId === from.channelId &&
+          binding.threadId === from.threadId))
     );
   }
   /** `id` 那一轮真的开始了：不再算等着的，`over`：出队。正要开始的那一会儿里本人叫了停的，马上停下。 */
@@ -495,7 +527,11 @@ export function createDeliveryRouter(deps: {
         }
         // 等了一阵，来的时候查过的再查一遍，和队列那边一样（`deliver`）。
         const refused = waited
-          ? await refusedNow({ ...binding, bindingId: binding.id })
+          ? await refusedNow({
+              ...binding,
+              bindingId: binding.id,
+              source: binding.transport,
+            })
           : undefined;
         if (refused) {
           await over(refused);
@@ -532,21 +568,47 @@ export function createDeliveryRouter(deps: {
   /**
    * 本人在聊天软件里说了 `id` 这句「停下」：在做的停下，还没开工的几句都不做了，不分从哪里说的。答回他的那一句；什么都没有
    * 可停的答 undefined，那句话照常交给员工。正要开工的也停（{@link began}）：宁可多停，不可漏停。
+   *
+   * 这个会话先前连着的那段对话里，他从这里说的也停（`line.elsewhere`）：在他眼里是同一个会话。那段里别处说的不动，除非是这里
+   * 说的正等着的那一件：先回他的那句说的就是它。
    */
   async function stopAll(
     { line, stop }: NonNullable<typeof deps.waiting>,
     scope: DeliveryScope,
     id: string,
+    bindingId: string,
   ): Promise<string | undefined> {
     const { dropped, starting } = await line.stop(
       scope.threadId,
       id,
       STOPPED_UNBEGUN,
     );
-    const at = await stop(scope);
-    if (!at && !starting.length && !dropped.length) return undefined;
+    const halted = [await stop(scope)];
+    const before = Map.groupBy(
+      await line.elsewhere(scope, bindingId),
+      ({ threadId }) => threadId,
+    );
+    for (const [threadId, said] of before) {
+      const [where] = said;
+      if (!where) continue;
+      const there = await line.stop(threadId, id, STOPPED_UNBEGUN, bindingId);
+      dropped.push(...there.dropped);
+      starting.push(...there.starting);
+      // 有还等着的，它等的那件也停；没有的，只停他从这里说的那一件。
+      const runs = said.every(({ begun }) => begun)
+        ? said.map((one) => one.id)
+        : [undefined];
+      for (const runId of runs) halted.push(await stop(where, runId));
+    }
+    const at = halted.filter((one) => one !== undefined);
+    if (!at.length && !starting.length && !dropped.length) return undefined;
+    const asked = at.flatMap((one) => (one.asked ? [one.asked] : []));
     return stoppedLine(
-      at?.asked ? [at.asked] : at || starting.length ? starting : undefined,
+      asked.length
+        ? asked
+        : at.length || starting.length
+          ? starting
+          : undefined,
       dropped,
     );
   }
@@ -619,14 +681,14 @@ export function createDeliveryRouter(deps: {
       /** Not held for the person's quiet hours (only an `away` notice is held at all). */
       urgent?: boolean;
       /**
-       * The binding whose own message this `reply` answers, when its turn ran from the queue and not where the
-       * message came in ({@link inTurn}): it goes there as that turn's answer would have, whatever the routing
-       * for replies says.
+       * The binding whose own message this answers, or whose turn asked it, when that is not said where the message
+       * came in (its turn ran from the queue, {@link inTurn}; others can read there): it goes there as that turn's
+       * answer would have, whatever the routing for its kind says.
        */
       answers?: string;
       /**
-       * The turn this `reply` carries on, where one stopped for an approval (its card's reference, which for a
-       * chat app's message is its inbox row). What was said and done there since does not take its place.
+       * The turn this carries on, where one stopped for an approval (its card's reference, which for a chat app's
+       * message is its inbox row), or comes from. What was said and done there since does not take its place.
        */
       turn?: string;
     },
@@ -674,6 +736,28 @@ export function createDeliveryRouter(deps: {
     if (includeBindings && (away?.chat ?? true)) {
       const bindings: DeliveryBinding[] = await deps.store.bindingsFor(scope);
       /*
+       * 它来的那个会话已经连到和同一位员工的另一段对话上了：回答、做到一半问他的、批准以后的结果，还是回到那个会话里
+       * （{@link connected}）。
+       */
+      const from =
+        input.answers ??
+        (input.turn
+          ? (await deps.store.inbox(input.turn))?.bindingId
+          : input.kind === "reply"
+            ? undefined
+            : await deps.waiting?.line.saidFrom(scope.threadId));
+      let movedOn: string | undefined;
+      if (from && !bindings.some(({ id }) => id === from)) {
+        const asked = await deps.store.binding(from);
+        if (
+          asked &&
+          (await connected({ ...scope, id: asked.id, source: asked.transport }))
+        ) {
+          bindings.push(asked);
+          movedOn = asked.id;
+        }
+      }
+      /*
        * 「等你确认」在这段对话没有对口的微信绑定时（任务卡片那段对话、没在微信里找过的员工），回落到本人最近用过
        * 的那个微信绑定，和逾期、清点一样（`notifyPerson`）。文字由微信出口按审批本身写（员工名、对话名、编号），
        * 所以这一行记在那个绑定的对话下。本人没打开微信、时间窗关着时照常不发。Slack / Teams 不回落。
@@ -692,15 +776,24 @@ export function createDeliveryRouter(deps: {
         }
       }
       for (const binding of bindings) {
-        const open = inline.get(binding.id);
-        if (open && input.kind === "approval" && input.requestId) {
-          open.approvals.push(input.requestId);
+        const inline =
+          openIn(scope.threadId, binding.id) ??
+          openIn(binding.threadId, binding.id);
+        // 在那里回一句，说给的是它现在连着的那段对话，答不到这一问上。
+        const elsewhere = input.kind === "question" && binding.id === movedOn;
+        const text =
+          elsewhere && !input.text.endsWith(askedElsewhere())
+            ? `${input.text}\n${askedElsewhere()}`
+            : input.text;
+        if (inline && input.kind === "approval" && input.requestId) {
+          inline.approvals.push(input.requestId);
           continue;
         }
-        if (open && input.kind === "question") {
-          open.questions.push({
+        if (inline && input.kind === "question") {
+          inline.questions.push({
             id: input.requestId ?? input.id,
-            text: input.text,
+            text,
+            ...(elsewhere ? { elsewhere } : {}),
           });
           continue;
         }
@@ -794,7 +887,7 @@ export function createDeliveryRouter(deps: {
             binding.transport !== "sms" &&
             binding.agentId === scope.agentId
               ? away.chatText
-              : input.text,
+              : text,
           kind: input.kind,
           requestId: input.requestId ?? null,
           ...later,
@@ -1169,6 +1262,8 @@ export function createDeliveryRouter(deps: {
      * （没回成、卡住了的不算）这次对话才答，所以不会落在做完的那句后面。
      */
     acknowledge?: (text: string) => Promise<unknown>;
+    /** 在这个会话里怎么点这位员工的名（「@甲熊」）。一个会话只连一位员工的不写。 */
+    called?: string;
   }): Promise<ConverseResult> {
     // Looked up as the platform, then run as the binding's own tenant, as `receive` is.
     const binding = await runAsTenant("platform", () =>
@@ -1191,6 +1286,7 @@ export function createDeliveryRouter(deps: {
       sentAt?: number | null;
       onWaiting?: () => void;
       acknowledge?: (text: string) => Promise<unknown>;
+      called?: string;
     },
   ): Promise<ConverseResult> {
     if (!(await deps.authoriseScope(binding))) return { kind: "unbound" };
@@ -1209,21 +1305,20 @@ export function createDeliveryRouter(deps: {
       text: input.text,
     };
     const { waiting } = deps;
+    const saysStop =
+      input.audience === undefined && SAYS_STOP.test(input.text.trim());
     const row = await (waiting
       ? waiting.line.record(message, {
           owner: waiter,
           holdMs: leaseMs,
           ...(input.audience ? { audience: input.audience } : {}),
+          ...(saysStop ? { alone: true } : {}),
         })
       : deps.store.recordInbox(message));
     if (!row) return { kind: "duplicate", binding };
     // 叫停的话不能排在要停的那件后面，也不等后面还有没有话：到了就停。
-    if (
-      waiting &&
-      input.audience === undefined &&
-      SAYS_STOP.test(input.text.trim())
-    ) {
-      const replyText = await stopAll(waiting, scope, row.id);
+    if (waiting && saysStop) {
+      const replyText = await stopAll(waiting, scope, row.id, binding.id);
       if (replyText) {
         // 已经停了，这两笔写不成也照样回他。
         await surelyWritten(() => deps.store.setInbox(row.id, "sent"))
@@ -1271,7 +1366,7 @@ export function createDeliveryRouter(deps: {
       if (told || !input.acknowledge || input.signal.aborted) return;
       told = Promise.race([
         input
-          .acknowledge(input.audience ? QUEUED : QUEUED_OR_STOP)
+          .acknowledge(input.audience ? QUEUED : queuedOrStop(input.called))
           .catch(failedStep("delivery-line-unacknowledged", row.id)),
         Bun.sleep(QUEUED_WITHIN_MS),
       ]);
@@ -1308,7 +1403,11 @@ export function createDeliveryRouter(deps: {
       (said, onStarted) => answer(binding, scope, lead, input, said, onStarted),
     ).finally(() => told);
     // 说过做完就做的，没有开始也要说一声。聊天软件断开了、换了人的，不往那边发。
-    if (told && done?.kind === "unbound" && (await connected(binding)))
+    if (
+      told &&
+      done?.kind === "unbound" &&
+      (await connected({ ...binding, source: binding.transport }))
+    )
       return { kind: "failed", binding, inboxId: lead, message: NOT_BEGUN };
     if (done) return done;
     // Slack、Teams 里每条都在等自己的回答：等着的时候叫停了的，说它没有开始。
@@ -1362,7 +1461,8 @@ export function createDeliveryRouter(deps: {
     // Slack responsibilities are fed by the pairing route through `ingestSlackEvent`, once per
     // event, so the turn itself does not also emit one.
     const extras: InlineTurnExtras = { approvals: [], questions: [] };
-    inline.set(binding.id, extras);
+    const turn = { bindingId: binding.id, threadId: scope.threadId, extras };
+    open.add(turn);
     try {
       const result = await deps.runTurn({
         ...scope,
@@ -1426,7 +1526,7 @@ export function createDeliveryRouter(deps: {
       });
       return { kind: "failed", binding, inboxId, message };
     } finally {
-      if (inline.get(binding.id) === extras) inline.delete(binding.id);
+      open.delete(turn);
     }
   }
   /**
@@ -1518,7 +1618,9 @@ export function createDeliveryRouter(deps: {
         await deps
           .say?.({ tenantId: tenant, agentId, threadId, ...line })
           .catch(untold);
-        await notify(scope, { ...line, kind: "reply" }).catch(untold);
+        await notify(scope, { ...line, kind: "reply", ...answers }).catch(
+          untold,
+        );
         return true;
       };
       const refused = await refusedNow(row);
@@ -1720,9 +1822,11 @@ export function createDeliveryRouter(deps: {
         if (
           !binding?.enabled ||
           binding.ownerUserId !== row.ownerUserId ||
-          binding.channelId !== row.channelId ||
           binding.agentId !== row.agentId ||
-          binding.threadId !== row.threadId
+          // 对先说的那句的回答，照旧回到他说它的那个会话（{@link connected}）；别的通知不跟过去。
+          (!(row.kind === "reply" && isChatSource(row.transport)) &&
+            (binding.channelId !== row.channelId ||
+              binding.threadId !== row.threadId))
         )
           throw new DeliveryRefusedError(
             "Connection unavailable or moved to another conversation.",

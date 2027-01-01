@@ -735,11 +735,19 @@ test("in a conversation others may read, the answer goes to the owner privately"
     const sent = f.calls
       .map(
         (c) =>
-          (c as { notify?: [unknown, { kind: string; text: string }] })
-            .notify?.[1],
+          (
+            c as {
+              notify?: [
+                unknown,
+                { kind: string; text: string; answers?: string },
+              ];
+            }
+          ).notify?.[1],
       )
       .filter(Boolean);
     expect(sent.map((n) => n?.kind)).toEqual(["reply", "question", "approval"]);
+    // Back to the account it was asked from, also where that one has since moved on to another conversation.
+    expect(sent.map((n) => n?.answers)).toEqual([bound.id, bound.id, bound.id]);
     expect(sent[0]?.text).toBe("Your salary review is attached.");
   }
 });

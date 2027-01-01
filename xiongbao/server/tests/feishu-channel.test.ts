@@ -888,7 +888,9 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
       router: {
         converse: async (input) => {
           observedTenants.push(currentTenant());
-          await input.acknowledge?.("收到，做完手上这件就做。");
+          await input.acknowledge?.(
+            `收到，做完手上这件就做。回：${input.called} 停下`,
+          );
           if (input.text.includes("提问")) {
             return {
               kind: "waiting",
@@ -1022,7 +1024,7 @@ describe("飞书入站派活、幂等去重、跨租户隔离、卡片审批与�
     expect(observedTenants).toEqual(["user-alice"]);
     expect(sentTexts[1]).toEqual({
       openId: "ou_alice",
-      text: "【代码熊】收到，做完手上这件就做。",
+      text: "【代码熊】收到，做完手上这件就做。回：@代码熊 停下",
     });
     expect(sentTexts[2]?.text).toContain("【代码熊】正在检查");
     expect(sentCards).toHaveLength(1);

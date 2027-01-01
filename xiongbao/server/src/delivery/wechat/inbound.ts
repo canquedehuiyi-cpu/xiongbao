@@ -475,6 +475,7 @@ export function createWechatInbound(deps: WechatInboundDeps) {
               .catch((error) => logFailure("wechat-picks-left-open", error))
               .then(onWaiting);
           },
+          called: `@${agent.name}`,
           acknowledge: (line) => reply(signed(line)),
         })
         .catch((error) => {

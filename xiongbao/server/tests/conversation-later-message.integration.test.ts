@@ -14,11 +14,16 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
+import {
+  notRun,
+  WITHDRAWN_APPROVALS_OFF,
+} from "@xiongbao/shared/approval-outcomes";
 import { eq, inArray, sql } from "drizzle-orm";
 import { Observable } from "rxjs";
 import { textOf } from "../src/agents/message-text";
 import { createDatabase } from "../src/db/client";
 import {
+  revokedAccess,
   tasks,
   threadRunLiveness,
   threadRuns,
@@ -28,6 +33,7 @@ import {
 import { serverTurnScope } from "../src/routines/run-turn";
 import { createTaskProjector } from "../src/tasks/projector";
 import { runAsTenant } from "../src/tenant/context";
+import { withWorkSignIn } from "../src/tenant/sign-in-frame";
 import {
   PostgresAgentRunner,
   ThreadBusyError,
@@ -60,6 +66,8 @@ type AtWork = {
   input: RunAgentInput;
 };
 const atWork = new Map<string, AtWork>();
+/** 每一次开工，同一轮开了两次就有两个。 */
+const starts: string[] = [];
 /** 叫停了也听不见，过后才停，像一个不理会停止的工具。 */
 let deaf = false;
 /** 这个员工的活在它自己的电脑上排队（外部员工）。 */
@@ -95,6 +103,7 @@ class Worker extends AbstractAgent {
         },
       };
       atWork.set(runId, turn);
+      starts.push(runId);
       emit({ type: EventType.RUN_STARTED, threadId, runId });
       emit({
         type: EventType.TEXT_MESSAGE_START,
@@ -245,6 +254,7 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   atWork.clear();
+  starts.length = 0;
   sentBack.length = 0;
   deaf = false;
   external = false;
@@ -569,6 +579,303 @@ describe("本人交代的活正在做，他又说了一句", () => {
     (await begun(again)).finish();
     expect(await over).toBe("over");
   });
+});
+
+/** 还没有人答的一步，页面发出去时替它补上的那句（`repair-history.ts`）。 */
+const UNANSWERED = notRun(
+  "no result came back for this call before the conversation moved on.",
+);
+/** 员工在卡上问他的一步，和他点的那个（`undefined`：还没有人答，页面替它占着位置）。 */
+const onCard = (call: string, choice?: string): Message[] => [
+  {
+    id: `asked-${call}`,
+    role: "assistant",
+    toolCalls: [
+      {
+        id: call,
+        type: "function",
+        function: { name: "askChoice", arguments: '{"title":"发给谁"}' },
+      },
+    ],
+  },
+  {
+    id: randomUUID(),
+    role: "tool",
+    toolCallId: call,
+    content: choice ?? UNANSWERED,
+  },
+];
+/** 在网页的卡片上点了一个，这就把网页关了。 */
+const answersAndLeaves = (runner: PostgresAgentRunner, turn: Turn) =>
+  as(async () => {
+    const page = (await asPersonChat(() => runner.run(turn))).subscribe({
+      error: () => {},
+    });
+    await Bun.sleep(300);
+    page.unsubscribe();
+  });
+
+describe("他在卡片上点的答复，赶上前一件还在做", () => {
+  /** 员工在卡上问过他，他还没答；别处说的一句正在做。 */
+  const askedWhileBusy = async (here: PostgresAgentRunner) => {
+    const asking = said("写封信，问我发给谁");
+    const over = inPage(here, asking);
+    (await begun(asking)).finish();
+    await over;
+    const other = turnOf(asking.threadId, [
+      ...asking.input.messages,
+      { id: randomUUID(), role: "user", content: "查库存" },
+    ]);
+    const otherOver = inPage(here, other);
+    const checking = await begun(other);
+    const chosen = (...cards: Message[][]) =>
+      turnOf(asking.threadId, [...asking.input.messages, ...cards.flat()]);
+    return { checking, otherOver, chosen, threadId: asking.threadId };
+  };
+
+  test("点完就关了网页：前一件不掐断，轮到了照做", async () => {
+    const here = server();
+    const { checking, otherOver, chosen } = await askedWhileBusy(here);
+    const answer = chosen(onCard("call-1", "发给老王"));
+    await answersAndLeaves(here, answer);
+    expect(checking.state).toBe("working");
+    checking.finish();
+    expect(await otherOver).toBe("over");
+    (await begun(answer)).finish();
+    await until(async () => (await stored(answer)).includes("tool：发给老王"));
+  });
+
+  for (const [how, held] of [
+    ["", false],
+    ["；对话里还留着这张卡没人答时占的位置", true],
+  ] as const)
+    test(`关了又打开，改选了另一个：只照后选的做${how}`, async () => {
+      const here = server();
+      const { checking, otherOver, chosen, threadId } =
+        await askedWhileBusy(here);
+      let working = checking;
+      let workingOver = otherOver;
+      if (held) {
+        checking.finish();
+        await otherOver;
+        const next = turnOf(threadId, [
+          ...onCard("call-1"),
+          { id: randomUUID(), role: "user", content: "再查一遍" },
+        ]);
+        const nextOver = inPage(here, next);
+        (await begun(next)).finish();
+        await nextOver;
+        const last = said("核对数目", threadId);
+        workingOver = inPage(here, last);
+        working = await begun(last);
+      }
+      const before = chosen(onCard("call-1", "发给老王"));
+      await answersAndLeaves(here, before);
+      const after = chosen(onCard("call-1", "发给老李"));
+      const afterOver = inPage(here, after);
+      await Bun.sleep(300);
+      working.finish();
+      await workingOver;
+      (await begun(after)).finish();
+      expect(await afterOver).toBe("over");
+      await Bun.sleep(1_200);
+      expect(atWork.has(before.input.runId)).toBe(false);
+    }, 15_000);
+
+  test("已经照着做了，同一张卡又点了一次：说它正在做，不做第二遍", async () => {
+    const here = server();
+    const { checking, otherOver, chosen } = await askedWhileBusy(here);
+    const answer = chosen(onCard("call-1", "发给老王"));
+    await answersAndLeaves(here, answer);
+    checking.finish();
+    await otherOver;
+    const sending = await begun(answer);
+    const again = chosen(onCard("call-1", "发给老李"));
+    expect(await inPage(here, again)).toBe("over");
+    expect(heardSaying.get(again.input.runId)).toContain("它正在做，不用再发");
+    expect(sending.state).toBe("working");
+    sending.finish();
+    await whenRunPersisted(answer.input.runId);
+    expect(atWork.has(again.input.runId)).toBe(false);
+  });
+
+  for (const [how, first] of [
+    ["还没有人答，占着位置", []],
+    ["没有跟着来", undefined],
+  ] as const)
+    test(`两张卡各点各的，前一张照着做时后一张${how}：两张都照做，谁也不吃掉谁`, async () => {
+      const here = server();
+      const { checking, otherOver, chosen } = await askedWhileBusy(here);
+      const one = onCard("call-1", "发给老王");
+      // 点前一张的时候，后一张还没有人答。
+      const answer = chosen(one, ...(first ? [onCard("call-2")] : []));
+      await answersAndLeaves(here, answer);
+      checking.finish();
+      await otherOver;
+      const sending = await begun(answer);
+      // 页面读到的对话里，前一张的答复也在。
+      const other = chosen(one, onCard("call-2", "明早九点"));
+      const otherCard = inPage(here, other);
+      await Bun.sleep(300);
+      expect(sending.state).toBe("working");
+      sending.finish();
+      (await begun(other)).finish();
+      expect(await otherCard).toBe("over");
+    });
+
+  for (const result of ["", WITHDRAWN_APPROVALS_OFF])
+    test(`前一张照着做时，另一步交回来的是${result ? "「没有做」" : "空的"}：也接着它往下做`, async () => {
+      const here = server();
+      const { checking, otherOver, chosen } = await askedWhileBusy(here);
+      const one = onCard("call-1", "发给老王");
+      const answer = chosen(one, onCard("call-2"));
+      await answersAndLeaves(here, answer);
+      checking.finish();
+      await otherOver;
+      const sending = await begun(answer);
+      const other = chosen(one, onCard("call-2", result));
+      const otherOverToo = inPage(here, other);
+      await Bun.sleep(300);
+      expect(sending.state).toBe("working");
+      sending.finish();
+      (await begun(other)).finish();
+      expect(await otherOverToo).toBe("over");
+    });
+
+  test("连接断了，同一个请求又发来一次：不做第二遍", async () => {
+    const here = server();
+    const { checking, otherOver, chosen, threadId } =
+      await askedWhileBusy(here);
+    const answer = chosen(onCard("call-1", "发给老王"));
+    const resent = () => {
+      const again = turnOf(threadId, answer.input.messages);
+      again.input.runId = answer.input.runId;
+      return again;
+    };
+    await answersAndLeaves(here, answer);
+    // 还在等的时候一次，照着做的时候又一次。
+    expect(await inPage(here, resent())).toBe("over");
+    expect(heardSaying.get(answer.input.runId)).toContain("不用再发");
+    expect(checking.state).toBe("working");
+    checking.finish();
+    await otherOver;
+    const sending = await begun(answer);
+    expect(await inPage(here, resent())).toBe("over");
+    expect(sending.state).toBe("working");
+    sending.finish();
+    await whenRunPersisted(answer.input.runId);
+    await Bun.sleep(1_200);
+    expect(starts.filter((id) => id === answer.input.runId)).toHaveLength(1);
+  }, 15_000);
+
+  test("按了停止，紧接着说一句新的：等着的那张卡这才醒过来，不掐断新的", async () => {
+    const here = server();
+    const { otherOver, chosen, threadId } = await askedWhileBusy(here);
+    const answer = chosen(onCard("call-1", "发给老王"));
+    // 它睡到新的那句开工以后才醒。
+    const awake = Promise.withResolvers<void>();
+    const ownWork = here.ownWork.bind(here);
+    here.ownWork = async (where, runId) => {
+      const going = await ownWork(where, runId);
+      if (runId !== answer.input.runId || going) return going;
+      await awake.promise;
+      return going;
+    };
+    await answersAndLeaves(here, answer);
+    await as(() => here.stop({ threadId }));
+    await otherOver;
+    const next = said("换一件", threadId);
+    const nextOver = inPage(here, next);
+    const changing = await begun(next);
+    awake.resolve();
+    await Bun.sleep(1_500);
+    expect(changing.state).toBe("working");
+    changing.finish();
+    expect(await nextOver).toBe("over");
+    expect(atWork.has(answer.input.runId)).toBe(false);
+  }, 15_000);
+
+  test("两张都在等，分别从两个页面点的，谁也没带着谁：两张都照做", async () => {
+    const here = server();
+    const { checking, otherOver, chosen } = await askedWhileBusy(here);
+    const one = chosen(onCard("call-1", "发给老王"));
+    await answersAndLeaves(here, one);
+    const two = chosen(onCard("call-2", "明早九点"));
+    await answersAndLeaves(here, two);
+    checking.finish();
+    await otherOver;
+    (await begun(one)).finish();
+    (await begun(two)).finish();
+    await whenRunPersisted(two.input.runId);
+  }, 15_000);
+
+  test("关了网页以后按停止：两件都不再做，再说一句照做", async () => {
+    const here = server();
+    const { checking, otherOver, chosen, threadId } =
+      await askedWhileBusy(here);
+    const answer = chosen(onCard("call-1", "发给老王"));
+    await answersAndLeaves(here, answer);
+    await as(() => here.stop({ threadId }));
+    expect(await otherOver).toBe("over");
+    expect(checking.state).toBe("stopped");
+    await Bun.sleep(1_500);
+    expect(atWork.has(answer.input.runId)).toBe(false);
+    const next = said("换一件", threadId);
+    const nextOver = inPage(here, next);
+    (await begun(next)).finish();
+    expect(await nextOver).toBe("over");
+  });
+
+  test("关了网页以后整个账号停用了：轮到了也不做，恢复了也不补", async () => {
+    const here = server();
+    const { checking, otherOver, chosen } = await askedWhileBusy(here);
+    const answer = chosen(onCard("call-1", "发给老王"));
+    await answersAndLeaves(here, answer);
+    const email = `${alice}@example.test`;
+    await runAsTenant("platform", () =>
+      database.insert(revokedAccess).values({ email, revokedBy: alice }),
+    );
+    try {
+      checking.finish();
+      await otherOver;
+      await Bun.sleep(1_500);
+    } finally {
+      await runAsTenant("platform", () =>
+        database.delete(revokedAccess).where(eq(revokedAccess.email, email)),
+      );
+    }
+    await Bun.sleep(1_200);
+    expect(atWork.has(answer.input.runId)).toBe(false);
+  });
+});
+
+describe("后一句还在等的时候断开熊宝账号：停不停，看在做的那件自己凭哪种登录", () => {
+  for (const [atWorkBy, waitsBy, left] of [
+    ["own", "xiongbao", "working"],
+    ["xiongbao", "own", "stopped"],
+  ] as const)
+    test(`在做的凭 ${atWorkBy}，等着的凭 ${waitsBy}`, async () => {
+      const here = server();
+      const first = said("整理周报");
+      const firstOver = withWorkSignIn(alice, atWorkBy, () =>
+        inPage(here, first),
+      ).catch(() => "cut");
+      const weekly = await begun(first);
+      const second = said("再核对账单", first.threadId);
+      const secondOver = withWorkSignIn(alice, waitsBy, () =>
+        inPage(here, second),
+      ).catch(() => "cut");
+      await Bun.sleep(300);
+      await here.stopTenant(alice, { keepOwn: true });
+      expect(weekly.state).toBe(left);
+      weekly.finish();
+      await firstOver;
+      await Promise.race([
+        secondOver,
+        begun(second).then((turn) => turn.finish()),
+      ]);
+      await secondOver;
+    }, 15_000);
 });
 
 describe("这些照旧马上能说", () => {

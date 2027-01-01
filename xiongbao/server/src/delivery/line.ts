@@ -1,5 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, gt, inArray, isNull, lt, ne, not, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNull,
+  lt,
+  ne,
+  not,
+  sql,
+} from "drizzle-orm";
 import type { Database } from "../db/client";
 import { deliveryInbox } from "../db/schema/delivery";
 import { workItems } from "../db/schema/work";
@@ -164,7 +175,13 @@ export function createInboundLine(database: Database) {
         externalId: string;
         text: string;
       },
-      by: { owner: string; holdMs: number; audience?: "im_group" },
+      by: {
+        owner: string;
+        holdMs: number;
+        audience?: "im_group";
+        /** 它自己了结（一句「停下」）：后面的话不并进来，不然跟着它一起没了。 */
+        alone?: boolean;
+      },
     ) {
       return database.transaction(async (tx) => {
         const [row] = await tx
@@ -181,6 +198,7 @@ export function createInboundLine(database: Database) {
           payload: {
             threadId: row.threadId,
             ...(by.audience ? { audience: by.audience } : {}),
+            ...(by.alone ? { alone: true } : {}),
           },
         });
         return row;
@@ -214,12 +232,20 @@ export function createInboundLine(database: Database) {
         const into =
           before?.state === "queued" &&
           before.bindingId === bindingId &&
-          !before.payload.audience
+          !before.payload.audience &&
+          !before.payload.alone
             ? before
             : lead;
         const already =
           into === lead && !lead.payload.batch ? [] : batchOf(into);
-        await add(tx, into.key, { batch: [...new Set([...already, ...mine])] });
+        // 自己这几句还没收齐的时候，别的服务器可能已经把它收到的一句并进了其中一句：一起带走，那一句没有别的地方记着。
+        const brought = line
+          .filter(({ key }) => mine.includes(key))
+          .sort((a, b) => mine.indexOf(a.key) - mine.indexOf(b.key))
+          .flatMap(batchOf);
+        await add(tx, into.key, {
+          batch: [...new Set([...already, ...brought])],
+        });
         const others = mine.filter((id) => id !== into.key);
         if (others.length) await finish(tx, others);
         return into === lead ? { lead: lead.key } : { into: into.key };
@@ -284,12 +310,13 @@ export function createInboundLine(database: Database) {
     },
     /**
      * 本人说了 `id` 这句「停下」：在它以前说的、还没开工的都不做了。答放下了哪几句（`dropped`），和已经拿在手里的几句
-     * （`starting`）：正要开工的在它身上记一笔，开工的那一边看见了就停（`began`）。
+     * （`starting`）：正要开工的在它身上记一笔，开工的那一边看见了就停（`began`）。`from`：只管从这个会话说的那几句。
      */
     async stop(
       threadId: string,
       id: string,
       reason: string,
+      from?: string,
     ): Promise<{ dropped: string[]; starting: string[] }> {
       return database.transaction(async (tx) => {
         const line = await locked(tx, threadId, unfinished);
@@ -297,6 +324,7 @@ export function createInboundLine(database: Database) {
         const dropped: string[] = [];
         const starting: string[] = [];
         for (const item of here < 0 ? line : line.slice(0, here)) {
+          if (from && item.bindingId !== from) continue;
           const ids = batchOf(item);
           const texts = async (
             rows: PromiseLike<{ id: string; text: string }[]>,
@@ -337,6 +365,58 @@ export function createInboundLine(database: Database) {
         }
         return { dropped, starting };
       });
+    },
+    /**
+     * 本人在这个会话里说的、还在等或者在做的，落在和这位员工的别的对话里的几句：等着的时候他在网页上用了另一段，会话就连到
+     * 那段去了，先说的还在原来那段里。
+     */
+    async elsewhere(
+      { agentId, threadId }: DeliveryScope,
+      bindingId: string,
+    ): Promise<(DeliveryScope & { id: string; begun: boolean })[]> {
+      const rows = await database
+        .select()
+        .from(deliveryInbox)
+        .where(
+          and(
+            eq(deliveryInbox.bindingId, bindingId),
+            // 换连到别的员工的账号（Slack、Teams）编号不变：那边的活不归这声「停下」管。
+            eq(deliveryInbox.agentId, agentId),
+            ne(deliveryInbox.threadId, threadId),
+            inArray(deliveryInbox.state, ["queued", "running"]),
+            gt(deliveryInbox.createdAt, sql`now() - interval '1 day'`),
+          ),
+        );
+      return rows.map((row) => ({
+        id: row.id,
+        begun: row.state === "running",
+        ownerUserId: row.ownerUserId,
+        channelId: row.channelId,
+        agentId: row.agentId,
+        threadId: row.threadId,
+      }));
+    },
+    /**
+     * 这段对话里在做的、停下等本人的那一轮，是从哪个会话说的。会话后来连到了和这位员工的另一段对话，做到一半要问他的、要他批准的
+     * 还是回到那里。
+     */
+    async saidFrom(threadId: string): Promise<string | undefined> {
+      const [row] = await database
+        .select({ bindingId: deliveryInbox.bindingId })
+        .from(deliveryInbox)
+        .where(
+          and(
+            eq(deliveryInbox.threadId, threadId),
+            inArray(deliveryInbox.state, ["running", "accepted"]),
+            gt(deliveryInbox.createdAt, sql`now() - interval '1 day'`),
+          ),
+        )
+        .orderBy(
+          desc(eq(deliveryInbox.state, "running")),
+          desc(deliveryInbox.createdAt),
+        )
+        .limit(1);
+      return row?.bindingId ?? undefined;
     },
     /**
      * `id` 那一轮真的开始了，以后由运行器看着。`over`：出队；不然留到它做完，由做它的那一边了结。答它正要开始的时候本人

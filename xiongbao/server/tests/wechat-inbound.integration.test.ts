@@ -1008,9 +1008,9 @@ describe("前一件还没做完，这一条排着等", () => {
       wechat: wechatStore,
       deliveries: deliveryStore,
       router: {
-        converse: async ({ onWaiting, acknowledge }) => {
+        converse: async ({ onWaiting, acknowledge, called }) => {
           onWaiting?.();
-          await acknowledge?.("收到，做完手上这件就做。");
+          await acknowledge?.(`收到，做完手上这件就做。回：${called} 停下`);
           asked.resolve();
           return over();
         },
@@ -1055,7 +1055,7 @@ describe("前一件还没做完，这一条排着等", () => {
     });
     await over;
     expect(sentTo(p).map(({ text }) => text)).toEqual([
-      "【甲熊】收到，做完手上这件就做。",
+      "【甲熊】收到，做完手上这件就做。回：@甲熊 停下",
       "【甲熊】发好了",
     ]);
     expect(await openPrompts(p)).toHaveLength(1);
@@ -1071,7 +1071,7 @@ describe("前一件还没做完，这一条排着等", () => {
       handle(p.account, message(p, "@乙熊 顺便发给老王")),
     );
     expect(sentTo(p).map(({ text }) => text)).toEqual([
-      "【乙熊】收到，做完手上这件就做。",
+      "【乙熊】收到，做完手上这件就做。回：@乙熊 停下",
       expect.stringContaining("这一轮没有完成"),
     ]);
   });

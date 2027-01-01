@@ -507,6 +507,7 @@ export function createChatAppEngine<TCreds>(deps: ChatAppEngineDeps<TCreds>) {
       text: input.text,
       signal: input.signal,
       sentAt: input.sentAt,
+      called: `@${agent.name}`,
       acknowledge: (text) =>
         deps.sendText(
           input.creds,

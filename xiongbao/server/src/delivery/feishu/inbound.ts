@@ -706,6 +706,7 @@ export function createFeishuInbound(deps: FeishuInboundDeps) {
       text: input.text,
       signal: input.signal,
       sentAt: input.sentAt,
+      called: `@${agent.name}`,
       acknowledge: (text) =>
         deps.client.sendText({
           ...input.creds,

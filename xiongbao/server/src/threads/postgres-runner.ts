@@ -249,6 +249,10 @@ type EnteringTurn = {
   asksAnew?: boolean;
   /** Its person's own message, which what they say after it waits for ({@link PostgresAgentRunner.ownWork}). */
   message?: boolean;
+  /** The calls its page answers with it ({@link answersIn}), for as long as it has not begun. */
+  answers?: string[];
+  /** All of them were answered again while it waited, and the later answers go; or they are at work already. */
+  answeredAgain?: boolean;
   stopped?: Stopper;
   cut?: Stopper;
   /** 熊宝 was cut already when it asked as it came in, and nothing it came with was taken by that cut. */
@@ -331,6 +335,47 @@ function sameWords(one: Message | undefined, other: Message): boolean {
     (one.id === other.id || words(one) === words(other))
   );
 }
+
+/** Per thread, the turn that began with its page's answers, and the calls it answers. */
+const answering = new Map<string, { runId: string; calls: string[] }>();
+
+/**
+ * What a page fills in, as it sends the conversation, for a call that nobody has answered yet (`UNANSWERED` in the
+ * app's `repair-history.ts`), by its first sentence: it only holds the place.
+ */
+const HOLDS_THE_PLACE =
+  "Not run: no result came back for this call before the conversation moved on.";
+
+/**
+ * The calls a page answers with what it sends by itself. It brings the whole conversation along: what that holds
+ * already, in these words, is no news. In other words it is, for what a card was given to hold its place counts
+ * for nothing once its person has chosen. Nor is what only holds a place ({@link HOLDS_THE_PLACE}), or an empty result
+ * brought along; sent for its own sake, as the last of them, an empty one says that the page's step is done.
+ */
+function answersIn(threadId: string, messages: Message[]): string[] {
+  const held = new Map<string, string>();
+  for (const message of ɵGLOBAL_STORE.peek(threadId)?.messagesSnapshot ?? [])
+    if (message.role === "tool")
+      held.set(message.toolCallId, textOf(message.content));
+  return messages.flatMap((message) => {
+    if (message.role !== "tool") return [];
+    const answer = textOf(message.content);
+    return answer.startsWith(HOLDS_THE_PLACE) ||
+      (answer === "" && message !== messages.at(-1)) ||
+      held.get(message.toolCallId) === answer
+      ? []
+      : [message.toolCallId];
+  });
+}
+
+/** Whether there are any, and `others` answers every one of them: a turn that answers one call more has work of its own. */
+const allAnsweredBy = (
+  calls: string[] | undefined,
+  others: string[] | undefined,
+): boolean =>
+  calls !== undefined &&
+  calls.length > 0 &&
+  calls.every((call) => others?.includes(call));
 
 /**
  * The threads whose turn was given up while it was still on its way in ({@link PostgresAgentRunner.windDown}):
@@ -994,9 +1039,11 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
    * One that is at work already, sent again by a page that lost its line, is not taken a second time
    * ({@link AlreadyAtItError}).
    *
-   * What a page sends by itself (`byPage`: the result of a tool it ran) is nobody's to type again, and the
-   * page is there for as long as it waits. It is part of what they asked for already, so it does not wait for
-   * what stands in line, which waits for that.
+   * What a page sends by itself (`byPage`: the result of a tool it ran, or what its person chose on a card) is
+   * nobody's to type again, and it waits here whether the page stays or not (`kept` in `run`). Answered again
+   * meanwhile by a page that was opened anew, only the later answer goes; once it is at work, no other does. An
+   * answer to another card is neither's, and goes in its turn. It is part of what they asked for already, so it
+   * does not wait for what stands in line, which waits for that.
    */
   private async afterOwnWork(
     threadId: string,
@@ -1004,8 +1051,12 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
     message: Message | undefined,
     /** Sent in a page, which shows one answer to one message. */
     personChat: boolean,
-    /** Its caller is gone, or it was stopped itself. */
-    asked: { gone: () => boolean; stopped: () => boolean },
+    /** Its caller is gone, or it was stopped itself; or another turn brings what it answers ({@link EnteringTurn}). */
+    asked: {
+      gone: () => boolean;
+      stopped: () => boolean;
+      answered: () => boolean;
+    },
   ): Promise<void> {
     const since = Date.now();
     const byPage = message?.role !== "user";
@@ -1013,6 +1064,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const going = await (byPage
         ? this.ownWork(threadId, runId)
         : this.waitsBehind(threadId, runId));
+      if (asked.answered()) throw new AlreadyAtItError();
       if (!going || asked.gone()) return;
       const waited = Date.now() - since;
       // Stopped by its own name, it is over; the work before it is not what was stopped.
@@ -1408,8 +1460,17 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        */
       const threadId = request.threadId;
       const runId = request.input.runId;
+      const waiting = enteringRuns.get(threadId)?.get(runId);
+      // The same request once more, as a line that dropped has it sent again: the first is done without its page.
+      if (
+        message &&
+        personChat &&
+        runIsLive(threadId, runId) &&
+        !(waiting && neverBegins(waiting))
+      )
+        return saysAtIt(threadId, runId).subscribe(subscriber);
       // A held turn is on the list already, and may have been stopped since.
-      const arriving: EnteringTurn = enteringRuns.get(threadId)?.get(runId) ?? {
+      const arriving: EnteringTurn = waiting ?? {
         tenant,
         cutsHeard: cutsHeardOf(tenant),
       };
@@ -1421,12 +1482,28 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       )
         return standBack(threadId, runId, arriving).subscribe(subscriber);
       arriving.message = message;
-      const before = {
-        runId: latestRuns.get(threadId),
-        via: threadSignIns.get(threadId),
+      // Sent by the page itself, it goes on without the page, as a turn that has begun does (`afterOwnWork`).
+      const kept =
+        message && personChat && request.input.messages.at(-1)?.role !== "user";
+      const chosen = kept ? answersIn(threadId, request.input.messages) : [];
+      for (const turn of enteringRuns.get(threadId)?.values() ?? [])
+        if (turn !== arriving && allAnsweredBy(turn.answers, chosen))
+          turn.answeredAgain = true;
+      arriving.answers = chosen;
+      const atWork = answering.get(threadId);
+      if (
+        atWork &&
+        allAnsweredBy(chosen, atWork.calls) &&
+        runIsLive(threadId, atWork.runId)
+      )
+        arriving.answeredAgain = true;
+      // While a person's message waits, the thread's latest turn is still the one before it, which is at work.
+      const becomesLatest = () => {
+        threadSignIns.delete(threadId);
+        latestRuns.set(threadId, runId);
+        if (arriving.via) threadSignIns.set(threadId, arriving.via);
       };
-      threadSignIns.delete(threadId);
-      latestRuns.set(threadId, runId);
+      if (!message) becomesLatest();
       const knownSignIn = signIn.then(async (via) => {
         arriving.afterCut =
           (await cutOnArrival) === true &&
@@ -1466,17 +1543,21 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             });
         if (refused) throw refused;
         // Before anything is opened, charged or written for it.
-        if (message)
+        if (message) {
           await this.afterOwnWork(
             threadId,
             runId,
             request.input.messages.at(-1),
             personChat,
             {
-              gone: () => closed,
+              gone: () => closed && !kept,
               stopped: () => stopperOf(arriving) !== undefined,
+              answered: () => arriving.answeredAgain === true,
             },
           );
+          // Stopped as it waited, it makes way for what its person said since.
+          if (!neverBegins(arriving)) becomesLatest();
+        }
         const followed =
           this.board && !cardIsTaken
             ? await this.delivery
@@ -1556,10 +1637,17 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         return { followed, receiptAsked, cutSince };
       })().then(
         ({ followed, receiptAsked, cutSince }) => {
-          if (closed) {
+          if (arriving.answeredAgain || (closed && !kept)) {
             enter();
+            // Nobody hears it where the page is gone.
+            saysAtIt(threadId, runId).subscribe(subscriber);
             return;
           }
+          arriving.answers = undefined;
+          for (const [where, turn] of answering)
+            if (!runIsLive(where, turn.runId)) answering.delete(where);
+          if (chosen.length > 0)
+            answering.set(threadId, { runId, calls: chosen });
           // A turn that throws on its way in leaves the way in, and says so to its caller.
           try {
             inner = this.stream(
@@ -1594,12 +1682,6 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           }
           if (personChat && message && !neverBegins(arriving))
             refuseWords(request);
-          // The thread's latest turn is still the one before it, which is at work.
-          if (latestRuns.get(threadId) === runId && before.runId) {
-            latestRuns.set(threadId, before.runId);
-            if (before.via) threadSignIns.set(threadId, before.via);
-            else threadSignIns.delete(threadId);
-          }
           (atIt
             ? saysAtIt(threadId, runId)
             : standBack(threadId, runId, arriving, thrown)
@@ -1609,7 +1691,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       return () => {
         closed = true;
         // From `stream` on the turn goes on without its caller, and is on its way in until it is taken.
-        if (!inner) enter();
+        if (!inner && !kept) enter();
         inner?.unsubscribe();
       };
     });

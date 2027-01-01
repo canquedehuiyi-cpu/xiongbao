@@ -429,7 +429,8 @@ async function answerAsBinding(
   const questions = result.extras.questions.map((q) => q.text);
   const approvalId = result.extras.approvals[0];
   const parts = [result.replyText, ...questions].filter(Boolean);
-  if (questions.length) parts.push("直接在这里回复就能回答。");
+  if (result.extras.questions.some(({ elsewhere }) => !elsewhere))
+    parts.push("直接在这里回复就能回答。");
   if (approvalId) {
     const card = await approvalCard(deps, result.binding, approvalId);
     if (result.extras.approvals.length > 1)
@@ -466,11 +467,14 @@ async function answerPrivately(
     agentId: result.binding.agentId,
     threadId: result.binding.threadId,
   };
+  // The account it came from may have moved on to another conversation meanwhile: it still goes there.
+  const answers = result.binding.id;
   if (result.replyText)
     await deps.router.notify(scope, {
       id: `opentag-reply:${result.inboxId}`,
       text: result.replyText,
       kind: "reply",
+      answers,
     });
   for (const question of result.extras.questions)
     await deps.router.notify(scope, {
@@ -478,6 +482,7 @@ async function answerPrivately(
       text: question.text,
       kind: "question",
       requestId: question.id,
+      answers,
     });
   const bot = await deps.store.botIdentity(result.binding.agentId);
   for (const approvalId of result.extras.approvals)
@@ -486,6 +491,7 @@ async function answerPrivately(
       text: `${bot?.name ?? YOUR_BOT} 在等你审批。请到${shortName()}的员工页上查看。`,
       kind: "approval",
       requestId: approvalId,
+      answers,
     });
   return {
     text: "这个对话可能有别人能看到，所以我把回答私信发给你了。",

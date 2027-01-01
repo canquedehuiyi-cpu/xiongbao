@@ -227,6 +227,8 @@ function harness(
       converse: async (input) => {
         tenants.push(currentTenant());
         conversed.push(input as unknown as Record<string, unknown>);
+        // 群里的「停下」不算叫停，不教他怎么说。
+        expect(input.called).toBeUndefined();
         if (options.busy) await input.acknowledge?.("收到，做完手上这件就做。");
         return (
           options.converse?.(input) ?? {

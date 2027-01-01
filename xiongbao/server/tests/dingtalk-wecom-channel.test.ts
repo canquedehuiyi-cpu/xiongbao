@@ -854,8 +854,8 @@ describe("钉钉与企业微信端到端入站闭环、传输层与审批底线�
         bind: async () => ({}) as never,
       },
       router: {
-        converse: async ({ acknowledge }) => {
-          await acknowledge?.("收到，做完手上这件就做。");
+        converse: async ({ acknowledge, called }) => {
+          await acknowledge?.(`收到，做完手上这件就做。回：${called} 停下`);
           return {
             kind: "replied",
             binding: {} as never,
@@ -939,7 +939,7 @@ describe("钉钉与企业微信端到端入站闭环、传输层与审批底线�
     // 员工手上还有一件：先回的那一句在答复前面。
     expect(sentTexts.at(-2)).toEqual({
       userId: "staff_alice",
-      text: "【代码熊】收到，做完手上这件就做。",
+      text: "【代码熊】收到，做完手上这件就做。回：@代码熊 停下",
     });
     expect(sentTexts.at(-1)?.text).toContain("已查完日志");
     expect(sentTexts.at(-1)?.text).toContain("要继续修复吗？");
