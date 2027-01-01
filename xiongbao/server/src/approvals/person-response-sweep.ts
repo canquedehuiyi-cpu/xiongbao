@@ -6,16 +6,23 @@ import { z } from "zod";
 import type { RunAssertion } from "../agents/callback-token";
 import type { AgentActor } from "../agents/profile-types";
 import type { ChannelStore } from "../channels/routes";
+import type { Database } from "../db/client";
 import type { DeliveryScope } from "../delivery/types";
+import { endAnsweredRun } from "../responsibilities/account-cut";
 import type { ResponsibilityStore } from "../responsibilities/types";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsClaimedTenant } from "../tenant/context";
 import { stoppedInQueue } from "../tenant/sign-in-frame";
-import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
+import { arrangementOf, calledOff, notGoneOn } from "../threads/called-off";
+import {
+  ASK_AGAIN_MS,
+  conversationBusy,
+  surelyWritten,
+} from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
 import type { WorkQueue } from "../work/queue";
 import { claimInLine, putInLine } from "./lines";
-import { resumePersonQuestion } from "./question-resume";
+import { askingRun, resumePersonQuestion } from "./question-resume";
 import {
   type PersonQuestion,
   personQuestionSchema,
@@ -24,6 +31,15 @@ import {
   questionConversationBot,
 } from "./questions";
 import { ApprovalRefusedError } from "./types";
+
+const clip = (text: string, limit: number) => {
+  const whole = Array.from(text);
+  return whole.length > limit ? `${whole.slice(0, limit).join("")}…` : text;
+};
+
+/** Nothing of it ran: the answer waits, as for a conversation in use, and it is no failed try. */
+const notYet = (reason: string) =>
+  Object.assign(new Error(reason), { name: "ThreadBusyError" });
 
 /**
  * One pass of the person-response loop: claim a person's answer to a Bot's question, check the
@@ -40,11 +56,15 @@ import { ApprovalRefusedError } from "./types";
  *
  * With a `board` (this product's task board, spec I3), the card that asked goes on to the review lane
  * once the answer's turn has replied.
+ *
+ * AN ANSWER MAY WAIT, for another turn in its conversation, and its person may take the work back meanwhile
+ * (`threads/called-off.ts`). No turn begins then, and they are told, with their answer.
  */
 export function createPersonResponseTick(deps: {
   approvalQueue: WorkQueue;
   /** This process, as the queue names it; each claim adds an id of its own. */
   personResponseOwner: string;
+  database: Database;
   authoriseQuestion: (question: PersonQuestion) => Promise<unknown>;
   approvalContinuationRunner: TurnRunner;
   responsibilityStore: ResponsibilityStore;
@@ -61,6 +81,14 @@ export function createPersonResponseTick(deps: {
     input: { id: string; text: string; kind: "reply" },
   ) => Promise<void>;
   board?: Pick<TaskProjector, "finished">;
+  /** One line of a Bot in its own conversation. False: the conversation is mid-run, and it is said later. */
+  say?: (line: {
+    tenantId: string;
+    agentId: string;
+    threadId: string;
+    id: string;
+    text: string;
+  }) => Promise<unknown>;
   /** An answer its person's 熊宝 account was cut on goes back to them (`reopenStoppedAnswer`). */
   reopen?: (item: {
     key: string;
@@ -101,6 +129,99 @@ export function createPersonResponseTick(deps: {
         onlyUnsettled: true,
       })
       .catch((failed) => console.error("task projection failed", failed));
+  };
+  /**
+   * Taken back since they answered, a while ago as it may be: told where it was asked, with their answer,
+   * which is nowhere in the conversation yet, and whatever waited for it is closed. False: it is to go on.
+   */
+  const takenBack = async (
+    tenantId: string,
+    {
+      question,
+      response,
+      answeredAt,
+    }: { question: PersonQuestion; response: string; answeredAt?: string },
+    answerId: string,
+  ): Promise<boolean> => {
+    // Saved by an earlier version, which did not say when.
+    if (!answeredAt) return false;
+    const scope = {
+      agentId: questionConversationBot(question),
+      threadId: question.threadId,
+    };
+    // The answer's only try is not lost to a database that does not answer: nothing began, it is asked later.
+    const [taken, waits] = await surelyWritten(
+      async () =>
+        [
+          await calledOff(
+            deps.database,
+            tenantId,
+            {
+              ...scope,
+              runId: questionCardRef(question),
+              by: arrangementOf(question.initiator),
+            },
+            answeredAt,
+            "answered",
+          ),
+          await askingRun(deps.database, question),
+        ] as const,
+    ).catch((error: unknown) => {
+      throw notYet(error instanceof Error ? error.message : String(error));
+    });
+    // A goal that is not on takes no answer, and its run would wait for it for ever. Or ended here already,
+    // and not told of yet.
+    const over =
+      (waits?.status === "waiting" && waits.goal !== "active") ||
+      waits?.error === notGoneOn("over");
+    const why = taken ?? (over ? "over" : undefined);
+    if (!why) return false;
+    const reason = notGoneOn(why);
+    const goalRun =
+      waits && (await endAnsweredRun(deps.database, waits.id, reason))
+        ? waits.id
+        : undefined;
+    const close = (
+      card: Omit<Parameters<TaskProjector["finished"]>[0], "tenantId">,
+    ) =>
+      deps.board
+        ?.finished({ tenantId, stopped: true, ...card })
+        .catch((error) => console.error("task projection failed", error));
+    await close({ runRef: questionCardRef(question), onlyUnsettled: true });
+    // The half before the question handed its card in, and the work is not done.
+    if (goalRun) await close({ runRef: goalRun, keepFailed: true });
+    // In full where they can read it again: nothing else shows what they wrote.
+    const line = (limit = Number.POSITIVE_INFINITY) => ({
+      id: `${answerId}:off`,
+      text: `${reason}\n\n问题：${clip(question.question, 500)}\n\n你的回答：${clip(response, limit)}`,
+    });
+    // A line that cannot be said does not keep the answer open.
+    const untold = (error: unknown) =>
+      console.error(
+        JSON.stringify({
+          type: "person-response-off-untold",
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+    const said = await surelyWritten(async () =>
+      deps.say?.({ tenantId, ...scope, ...line() }),
+    ).catch(untold);
+    if (said === false) throw notYet("The conversation is mid-run.");
+    // Answered in WeChat or on the phone: they read there what became of it.
+    const tellThere = async () => {
+      const source = await sourceForCoordinationRun({
+        ...question,
+        botId: scope.agentId,
+        depth: 0,
+      });
+      if (source)
+        await deps.notify(
+          { ownerUserId: tenantId, channelId: source.channelId, ...scope },
+          { ...line(2000), kind: "reply" },
+        );
+    };
+    await tellThere().catch(untold);
+    return true;
   };
   /** One answer, if one is due. True when it was put back with its line, and the next may be. */
   const carryOne = async (): Promise<boolean> => {
@@ -158,8 +279,22 @@ export function createPersonResponseTick(deps: {
             );
             if (putBack) return;
             if (await givenBack(tenantId)) return;
-            await authoriseQuestion(payload.question);
+            const finish = async () => {
+              if (
+                !(await approvalQueue.finish({
+                  kind: item.kind,
+                  key: item.key,
+                  owner: personResponseOwner,
+                }))
+              )
+                throw new Error(
+                  "The question response lease was lost before completion.",
+                );
+            };
             const answerId = questionAnswerId(item.key, payload.question);
+            if (await takenBack(tenantId, payload, answerId))
+              return await finish();
+            await authoriseQuestion(payload.question);
             const outcome = await resumePersonQuestion({
               ownerUserId: payload.ownerUserId,
               question: payload.question,
@@ -226,16 +361,7 @@ export function createPersonResponseTick(deps: {
                   kind: "reply",
                 },
               );
-            if (
-              !(await approvalQueue.finish({
-                kind: item.kind,
-                key: item.key,
-                owner: personResponseOwner,
-              }))
-            )
-              throw new Error(
-                "The question response lease was lost before completion.",
-              );
+            await finish();
           } catch (error) {
             // This was its only try, so it goes back now or never.
             if (await givenBack(tenantId).catch(() => false)) return;

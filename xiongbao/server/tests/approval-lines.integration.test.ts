@@ -317,6 +317,7 @@ describe("work that names no line is named and put back the first time it is cla
       answers: createPersonResponseTick({
         ...shared,
         personResponseOwner: `${owner}-${name}`,
+        database,
         authoriseQuestion: async () => undefined,
         approvalContinuationRunner: async ({ ownerUserId, threadId }) => {
           expect(tenantFrame()).toBe(ownerUserId);

@@ -19,12 +19,15 @@ import type { Database } from "../db/client";
 import {
   approvalRequests,
   intelligenceChannelMappings,
+  responsibilities,
   responsibilityRuns,
   routineRuns,
 } from "../db/schema";
 import type { DeliveryScope } from "../delivery/types";
 import { APPROVAL_RESUME_GATED_REASON } from "../recovery/abandoned-work";
+import { endAnsweredRun } from "../responsibilities/account-cut";
 import type { ResponsibilityStore } from "../responsibilities/types";
+import type { TaskProjector } from "../tasks/projector";
 import { isAccessRevoked } from "../tenant/access";
 import {
   assertPersonTenant,
@@ -33,13 +36,7 @@ import {
   TenantContextError,
 } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
-import {
-  arrangementOf,
-  CALLED_OFF,
-  type CalledOff,
-  calledOff,
-  removedSince,
-} from "../threads/called-off";
+import { arrangementOf, calledOff, removedSince } from "../threads/called-off";
 import { ASK_AGAIN_MS, conversationBusy } from "../threads/one-at-a-time";
 import { holdWhileWorking } from "../work/loop";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
@@ -48,7 +45,7 @@ import {
   AccountCutError,
   STARTED_TURN_CUT_REASONS,
 } from "../xiongbao-account/sign-in";
-import { type ActionBecame, actionBecame } from "./action-became";
+import { actionBecame, takenBackSince, turnTakenBack } from "./action-became";
 import { arrangedWithOwn } from "./arranged-by";
 import { claimInLine, linesOf, putInLine } from "./lines";
 import {
@@ -64,13 +61,6 @@ export const APPROVAL_ACCESS_REVOKED =
 /** What the person reads on the run that waited on such an action. */
 export const WAITING_ACCESS_REVOKED =
   "这个账号的访问权限已被收回，没有接着做。";
-/** The same on one they took back after they had decided, with what had become of the action by then. */
-const takenBackSince = (became: ActionBecame, why: CalledOff) =>
-  ({
-    not_done: `还没轮到这一步，${CALLED_OFF[why]}，所以没有执行，之后也不会自动执行。需要的话请重新发起。`,
-    done: `这一步已经执行了，之后${CALLED_OFF[why]}，所以没有接着做后面的。`,
-    unsure: `这一步已经开始执行，但没有确认结果，请先核对。之后${CALLED_OFF[why]}，所以没有接着做后面的。`,
-  })[became];
 /** The same in a group, where everybody reads it and whose access was revoked is not theirs to know. */
 export const GROUP_WAITING_ENDED = "这一轮没有接着做。";
 
@@ -219,6 +209,8 @@ export function createApprovalResumeTick(deps: {
     threadId: string;
     replyText: string;
   }) => Promise<void>;
+  /** The board, whose card of a goal's run that does not go on after the decision is closed. */
+  board?: Pick<TaskProjector, "finished">;
   /** A crew's pipeline, carried on when one of its steps was waiting on this decision. */
   pipeline?: ResumablePipeline;
   /**
@@ -444,6 +436,47 @@ export function createApprovalResumeTick(deps: {
                 .limit(1);
               return mapped;
             };
+            /** Tells the person, where they decided, that it is not gone on with. */
+            const sayOff = async (
+              action: ApprovalAction,
+              how: "off" | "cut",
+              text: string,
+            ): Promise<void> => {
+              const line = { id: `approval-${how}-${input.approvalId}`, text };
+              // A line that cannot be said does not keep the decision open.
+              const untold = (error: unknown) =>
+                console.error(
+                  JSON.stringify({
+                    type: "approval-cut-untold",
+                    approvalId: input.approvalId,
+                    error: messageOf(error),
+                  }),
+                );
+              const said = await deps
+                .say?.({
+                  tenantId: action.actorId,
+                  agentId: action.botId,
+                  threadId: action.threadId,
+                  ...line,
+                })
+                .catch(untold);
+              if (said === false) throw new ConversationBusyError();
+              // Decided in WeChat or on the phone: they read there what became of it.
+              const told = async () => {
+                const source = await channelOf(action.threadId);
+                if (source)
+                  await deps.notify(
+                    {
+                      ownerUserId: input.ownerUserId,
+                      channelId: source.channelId,
+                      agentId: action.botId,
+                      threadId: action.threadId,
+                    },
+                    { ...line, kind: "reply" },
+                  );
+              };
+              await told().catch(untold);
+            };
             /**
              * The decision's answer, carried on into the conversation that asked. `turn.started` is
              * set once the carried-on turn's run is under way, which is where repeating it would
@@ -472,8 +505,15 @@ export function createApprovalResumeTick(deps: {
                   : undefined,
               );
               const [waitingRun] = await database
-                .select({ id: responsibilityRuns.id })
+                .select({
+                  id: responsibilityRuns.id,
+                  goal: responsibilities.status,
+                })
                 .from(responsibilityRuns)
+                .innerJoin(
+                  responsibilities,
+                  eq(responsibilities.id, responsibilityRuns.responsibilityId),
+                )
                 .where(
                   and(
                     eq(responsibilityRuns.status, "waiting"),
@@ -481,12 +521,30 @@ export function createApprovalResumeTick(deps: {
                   ),
                 )
                 .limit(1);
+              if (waitingRun && waitingRun.goal !== "active") {
+                // A goal that is not on takes no answer: its run would wait for it for ever.
+                const reason = turnTakenBack({ ...request, result }, "over");
+                await sayOff(request.action, "off", reason);
+                await endAnsweredRun(database, waitingRun.id, reason);
+                await deps.board
+                  ?.finished({
+                    tenantId: input.ownerUserId,
+                    runRef: waitingRun.id,
+                    stopped: true,
+                    keepFailed: true,
+                  })
+                  .catch((error) =>
+                    console.error("task projection failed", error),
+                  );
+                return;
+              }
               if (waitingRun) {
                 await responsibilityStore.resumeWaiting(
                   input.ownerUserId,
                   waitingRun.id,
                   result,
                   resumed,
+                  request.decidedAt?.toISOString(),
                 );
                 return;
               }
@@ -868,44 +926,8 @@ export function createApprovalResumeTick(deps: {
                     reason,
                     off && GROUP_WAITING_ENDED,
                   );
-                  if (inGroup) return reason;
-                  const line = {
-                    id: `approval-${off ? "off" : "cut"}-${input.approvalId}`,
-                    text: reason,
-                  };
-                  // A line that cannot be said does not keep the decision open.
-                  const untold = (error: unknown) =>
-                    console.error(
-                      JSON.stringify({
-                        type: "approval-cut-untold",
-                        approvalId: input.approvalId,
-                        error: messageOf(error),
-                      }),
-                    );
-                  const said = await deps
-                    .say?.({
-                      tenantId: action.actorId,
-                      agentId: action.botId,
-                      threadId: action.threadId,
-                      ...line,
-                    })
-                    .catch(untold);
-                  if (said === false) throw new ConversationBusyError();
-                  // Decided in WeChat or on the phone: they read there what became of it.
-                  const told = async () => {
-                    const source = await channelOf(action.threadId);
-                    if (source)
-                      await deps.notify(
-                        {
-                          ownerUserId: input.ownerUserId,
-                          channelId: source.channelId,
-                          agentId: action.botId,
-                          threadId: action.threadId,
-                        },
-                        { ...line, kind: "reply" },
-                      );
-                  };
-                  await told().catch(untold);
+                  if (!inGroup)
+                    await sayOff(action, off ? "off" : "cut", reason);
                   return reason;
                 }
                 return headlessTurnRefusal({

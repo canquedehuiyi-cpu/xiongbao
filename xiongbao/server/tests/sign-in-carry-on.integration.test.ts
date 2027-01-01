@@ -2,6 +2,8 @@ import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { and, eq, sql } from "drizzle-orm";
+import { createBotLifecycleStore } from "../src/agents/lifecycle";
+import { HEARTBEAT_PREFIX } from "../src/agents/light-model";
 import { createAgentProfileStore } from "../src/agents/profile-store";
 import type { AgentActor } from "../src/agents/profile-types";
 import { createAutomationStore } from "../src/automations/store";
@@ -14,6 +16,8 @@ import {
   automations,
   automationTriggers,
   channelAgents,
+  groupTaskRuns,
+  heartbeatRuns,
   responsibilities,
   responsibilityRuns,
   routineRuns,
@@ -21,9 +25,14 @@ import {
   signInRequests,
   tasks,
   users,
+  wakerFlowRequests,
+  wakerFlows,
+  wakerGroups,
   workItems,
   xiongbaoAccountLinks,
 } from "../src/db/schema";
+import { giveUpWaiting } from "../src/devices/queue";
+import { createHeartbeatStore } from "../src/heartbeat/store";
 import { createLegalConsent } from "../src/legal/consent";
 import { configureConsentGate } from "../src/legal/gate";
 import {
@@ -44,6 +53,7 @@ import {
 } from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createPasswordStore } from "../src/passwords/store";
+import { GROUP_RUN_PREFIX } from "../src/pipeline/initiator";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { createRoutineStore } from "../src/routines/store";
 import { createDelivery } from "../src/tasks/delivery";
@@ -1012,11 +1022,17 @@ test("在跟的一张卡做到一半等登录：等的时候取消、移交了�
       actor: `user:${alice.id}`,
     });
   };
+  /** 同一段对话里另一张不相干的卡。 */
+  const cancelOther = async (_cardId: string, task: Task) =>
+    cancel(
+      await followed({ ...task, stoppedRunId: `run-${randomUUID()}` }, false),
+    );
   for (const [change, reason, laterRound] of [
     [cancel, CARD_CANCELLED_REASON, false],
     [cancel, CARD_CANCELLED_REASON, true],
     [handOver, HANDED_OVER_REASON, false],
     [handOver, HANDED_OVER_REASON, true],
+    [cancelOther, undefined, false],
     [undefined, undefined, false],
   ] as const) {
     said = [];
@@ -1027,12 +1043,191 @@ test("在跟的一张卡做到一半等登录：等的时候取消、移交了�
     const busy = await task.occupy();
     await task.answer();
     await here.sweep();
-    if (change) expect(await change(cardId)).toBeTruthy();
+    if (change) expect(await change(cardId, task)).toBeTruthy();
     await busy.release();
     await here.sweep();
     expect(place.told).toHaveLength(reason ? 0 : 1);
     if (reason) expect(said).toEqual(failedFor(reason));
   }
+});
+
+test("等的时候本人按了停止、暂停过员工：不再做，说清是哪一种；停止在处理登录以前的照做", async () => {
+  const lifecycle = createBotLifecycleStore(database);
+  const stops = (threadId: string) =>
+    asAlice(() =>
+      database.transaction((transaction) =>
+        giveUpWaiting(transaction, alice.id, { threadId }),
+      ),
+    );
+  for (const [takeBack, why] of [
+    [({ threadId }: Task) => stops(threadId), "你就按了停止"],
+    [
+      () =>
+        asAlice(async () => {
+          await lifecycle.pause(alice.id, botId);
+          await lifecycle.resume(alice.id, botId);
+        }),
+      "这位员工就被暂停了",
+    ],
+  ] as const) {
+    said = [];
+    const { task, itsTurn } = await waiting();
+    await takeBack(task);
+    await itsTurn();
+    expect(place.told).toEqual([]);
+    expect(said).toEqual(
+      failedFor(`还没轮到，${why}。还要做的话，再发一条消息说一声就行。`),
+    );
+    expect((await task.routineRun())?.status).toBe("failed");
+    expect(await task.card()).toBe("failed");
+  }
+  // 暂停记在员工名下，这个文件里都是同一位：不留给后面的测试。
+  await asAlice(() =>
+    database.delete(workItems).where(eq(workItems.kind, "work.taken-back")),
+  );
+  said = [];
+  const here = server();
+  const task = await answered(here);
+  await stops(task.threadId);
+  // 登录处理完的时间只记到毫秒。
+  await Bun.sleep(2);
+  await task.answer();
+  await here.sweep();
+  expect(place.told).toHaveLength(1);
+  expect((await task.routineRun())?.status).toBe("succeeded");
+});
+
+test("等的时候本人关掉了员工的心跳：那次醒来的活不再做，说清原因，又打开也一样；处理登录以前就关了的照做", async () => {
+  const beats = createHeartbeatStore(database, {
+    queue: { offer: async () => "queued" },
+  });
+  const beating = (enabled: boolean) =>
+    asAlice(() => beats.apply(alice.id, botId, { enabled }));
+  /** 心跳开着，醒来的一次。 */
+  const beat = async () => {
+    await beating(true);
+    const id = randomUUID();
+    await asAlice(() =>
+      database.insert(heartbeatRuns).values({
+        id,
+        ownerUserId: alice.id,
+        agentId: botId,
+        scheduledFor: new Date(),
+      }),
+    );
+    return { kind: "routine", id: `${HEARTBEAT_PREFIX}${id}` };
+  };
+  for (const openedAgain of [false, true]) {
+    said = [];
+    const by = await beat();
+    const { task, itsTurn } = await waiting(() => by);
+    await beating(false);
+    if (openedAgain) await beating(true);
+    await itsTurn();
+    expect(place.told).toEqual([]);
+    expect(said).toEqual(
+      failedFor(
+        "还没轮到，这位员工的心跳就关掉了。还要做的话，再发一条消息说一声就行。",
+      ),
+    );
+    expect(await task.card()).toBe("failed");
+  }
+  const by = await beat();
+  const here = server();
+  const task = await answered(here, () => by);
+  await beating(false);
+  // 登录处理完的时间只记到毫秒。
+  await Bun.sleep(2);
+  await task.answer();
+  await here.sweep();
+  expect(place.told).toHaveLength(1);
+});
+
+/** 一个自动任务跑了一次流程，`by`：流程里的一步。 */
+async function flowOfAutomation() {
+  const { id: automationId, firingId } = await automation({});
+  return asAlice(async () => {
+    const [group] = await database
+      .insert(wakerGroups)
+      .values({ name: `组-${randomUUID()}` } as typeof wakerGroups.$inferInsert)
+      .returning({ id: wakerGroups.id });
+    const [run] = await database
+      .insert(groupTaskRuns)
+      .values({
+        groupId: group?.id,
+        steps: [],
+      } as unknown as typeof groupTaskRuns.$inferInsert)
+      .returning({ id: groupTaskRuns.id });
+    const [flow] = await database
+      .insert(wakerFlows)
+      .values({
+        createdBy: alice.id,
+        ownerUserId: alice.id,
+        idea: "整理",
+        name: "整理",
+      } as typeof wakerFlows.$inferInsert)
+      .returning({ id: wakerFlows.id });
+    await database.insert(wakerFlowRequests).values({
+      requestId: firingId,
+      flowId: flow?.id,
+      kind: "run",
+      fingerprint: "seed",
+      runId: run?.id,
+    } as typeof wakerFlowRequests.$inferInsert);
+    return {
+      automationId,
+      runId: run?.id as string,
+      by: {
+        kind: "routine" as const,
+        id: `${GROUP_RUN_PREFIX}${run?.id}`,
+      },
+    };
+  });
+}
+
+test("等的时候本人停掉了跑流程的自动任务，或者中止了这次流程：流程的一步和转交给同事的都不再做，又打开也一样；处理登录以前就停了的照做", async () => {
+  const enabled = (automationId: string, on: boolean) =>
+    asAlice(() => createAutomationStore(database).setEnabled(automationId, on));
+  const switchedOff = failedFor(
+    "还没轮到，这个自动任务就停用或删除了。还要做的话，再发一条消息说一声就行。",
+  );
+  for (const handed of [false, true]) {
+    const waitingStep = async () => {
+      said = [];
+      place.told = [];
+      const flow = await flowOfAutomation();
+      const turn = await waiting(() =>
+        handed ? { kind: "handoff", id: "someone", origin: flow.by } : flow.by,
+      );
+      return { ...flow, ...turn };
+    };
+    for (const openedAgain of [false, true]) {
+      const { automationId, task, itsTurn } = await waitingStep();
+      await enabled(automationId, false);
+      if (openedAgain) await enabled(automationId, true);
+      await itsTurn();
+      expect([place.told, said]).toEqual([[], switchedOff]);
+      expect(await task.card()).toBe("failed");
+    }
+    const aborted = await waitingStep();
+    await asAlice(() =>
+      database
+        .update(groupTaskRuns)
+        .set({ status: "aborted" })
+        .where(eq(groupTaskRuns.id, aborted.runId)),
+    );
+    await aborted.itsTurn();
+    expect(place.told).toEqual([]);
+  }
+  const { automationId, by } = await flowOfAutomation();
+  const here = server();
+  const task = await answered(here, () => by);
+  await enabled(automationId, false);
+  // 登录处理完的时间只记到毫秒。
+  await Bun.sleep(2);
+  await task.answer();
+  await here.sweep();
+  expect(place.told).toHaveLength(1);
 });
 
 test("答的时候例行任务早就停用了：本人照样处理了登录，这一次接着做完", async () => {
@@ -1250,6 +1445,7 @@ test("长期目标等着这次登录：交回给目标自己接着做，交回�
     waiting: { signInRequestId: task.requestId },
     // They said no to it: it goes on as the turn that had waited.
     resumed: { turn: expect.any(String) },
+    answeredAt: expect.any(String),
   });
   expect((await task.item())?.finishedAt).toBeTruthy();
 });

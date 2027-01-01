@@ -20,6 +20,7 @@ import { CONSENT_DUE_MESSAGE, consentDue } from "../../legal/gate";
 import { dueSaidIn } from "../../tasks/due-time";
 import { runAsTenant } from "../../tenant/context";
 import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
+import { conversationDeleted } from "../../threads/called-off";
 import { markModelFree } from "../../threads/model-free";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
@@ -1427,9 +1428,9 @@ export type AcpThreadRunner = {
  * history the next turn reads, and on the board, where it finishes the card of the run that queued
  * it (`adoptRunnerCard`): one card for one piece of work. Resolves once its prompt is on the device;
  * throws (the turn goes back in the queue, tried again on the next heartbeat) when the thread is
- * mid-run or the device went away again. An employee that is gone or moved to another computer, or
- * a thread that is another tenant's or another employee's, cancels the turn (`abandoned` is told,
- * to close the card it left open).
+ * mid-run or the device went away again. An employee that is gone or moved to another computer, a
+ * conversation its person has deleted, or a thread that is another tenant's or another employee's,
+ * cancels the turn (`abandoned` is told, to close the card it left open).
  *
  * Once the run is over, `announce` is told its answer, or that it failed (to bump the roster, or put
  * it in a group's shared transcript). A run that only found the turn queued again says nothing.
@@ -1503,6 +1504,8 @@ export function createAcpTurnStarter(options: {
       if (
         !employee ||
         employee.deviceId !== row.deviceId ||
+        // Deleted while it waited: nobody would see it work, nor what became of it.
+        (!adopted && (await conversationDeleted(database, row))) ||
         (thread &&
           (thread.tenantId !== row.tenantId || thread.agentId !== row.agentId))
       ) {

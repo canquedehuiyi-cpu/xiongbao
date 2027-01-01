@@ -41,6 +41,12 @@ import {
   stoppedInQueue,
   withWorkSignIn as withSignInOf,
 } from "../tenant/sign-in-frame";
+import {
+  arrangementOf,
+  type CalledOff,
+  calledOff,
+  notGoneOn,
+} from "../threads/called-off";
 import { conversationBusy, NeverBeganError } from "../threads/one-at-a-time";
 import { carriedOn, carryingOn } from "../threads/stopped-runs";
 import {
@@ -79,6 +85,8 @@ export type WaitAnswer = {
   content: string;
   /** When the person did what it waited for. Absent when they said no or never came. */
   cameBackAt?: string;
+  /** When the wait was over, whichever way. */
+  answeredAt?: string;
   /** The id of the message the result is written under; the same for a retry, so a retry adds nothing. */
   messageId: (snapshot: ApprovalContinuation) => string;
 };
@@ -90,6 +98,7 @@ export function createWaitResumer(deps: {
     runId: string,
     result: string,
     resumed: Resumed | undefined,
+    answeredAt: string | undefined,
   ): Promise<unknown>;
   continueTurn(input: {
     ownerUserId: string;
@@ -127,6 +136,7 @@ export function createWaitResumer(deps: {
       threadId: string;
       signedInWith: string | null;
       accountPausedAt: Date | null;
+      goal: string;
     },
   ) => {
     const { ownerUserId } = answer;
@@ -139,14 +149,18 @@ export function createWaitResumer(deps: {
       run.status !== "waiting" ||
       run.accountPausedAt !== null ||
       (run.signedInWith !== "own" && (await stoppedInQueue(ownerUserId)));
-    if (!cut)
+    // A goal that is not on takes no answer: its run would wait for it for ever.
+    const over = !cut && run.goal !== "active";
+    const reason = over ? notGoneOn("over") : QUEUED_CUT_REASON;
+    if (!cut && !over)
       return deps.resumeResponsibility(
         ownerUserId,
         run.id,
         answer.content,
         resumed,
+        answer.answeredAt,
       );
-    if (!(await endAnsweredRun(deps.database, run.id))) return;
+    if (!(await endAnsweredRun(deps.database, run.id, reason))) return;
     await deps.board?.finished({
       tenantId: ownerUserId,
       runRef: run.id,
@@ -163,8 +177,8 @@ export function createWaitResumer(deps: {
         ownerUserId,
         channelId,
         botId: answer.botId,
-        text: QUEUED_CUT_REASON,
-        messageId: `goal-run-cut:${run.id}`,
+        text: reason,
+        messageId: `goal-run-${over ? "off" : "cut"}:${run.id}`,
       });
   };
   const resume = async (answer: WaitAnswer) => {
@@ -175,6 +189,7 @@ export function createWaitResumer(deps: {
         threadId: responsibilities.threadId,
         signedInWith: responsibilities.signedInWith,
         accountPausedAt: responsibilities.accountPausedAt,
+        goal: responsibilities.status,
       })
       .from(responsibilityRuns)
       .innerJoin(
@@ -263,8 +278,27 @@ export function createWaitResumer(deps: {
     let cut: string | undefined;
     // Over and not done, with nobody left to hear of it: said in the conversation.
     let gaveUp: string | undefined;
+    // After a takeover or a secret; a sign-in's turn was asked about before it got here (`carry-on.ts`).
+    const takenBack =
+      answer.key === "waitId" && answer.answeredAt
+        ? await calledOff(
+            deps.database,
+            answer.ownerUserId,
+            {
+              agentId: answer.botId,
+              threadId: snapshot.threadId,
+              runId: snapshot.cardRef ?? snapshot.runId,
+              by: arrangementOf(snapshot.initiator),
+            },
+            answer.answeredAt,
+            "answered",
+          )
+        : undefined;
     try {
-      outcome = await inAccount();
+      if (takenBack) {
+        neverStarted = true;
+        gaveUp = notGoneOn(takenBack);
+      } else outcome = await inAccount();
     } catch (error) {
       if (error instanceof HeadlessToolSuspension) stoppedAgain = error;
       else if (error instanceof AccountCutError) cut = error.message;
@@ -323,7 +357,8 @@ export function createWaitResumer(deps: {
         messageId: `${messageId}:${cut ? "cut" : "failed"}`,
       });
     // The group kept its row for a turn that found its conversation in use and was to come again.
-    if (neverStarted && cut) await deps.endGroupWait?.(answer.id);
+    if (neverStarted && (cut || takenBack))
+      await deps.endGroupWait?.(answer.id);
     if (neverStarted || outcome.stopped)
       for (const runRef of [
         ...settled.map(({ id }) => id),
@@ -365,8 +400,13 @@ export function createSignInResumer(
       botId: request.botId,
       continuation: request.continuation,
       content: JSON.stringify(signInToolResult(request)),
-      ...(request.status === "signed_in" && request.resolvedAt
-        ? { cameBackAt: request.resolvedAt.toISOString() }
+      ...(request.resolvedAt
+        ? {
+            answeredAt: request.resolvedAt.toISOString(),
+            ...(request.status === "signed_in"
+              ? { cameBackAt: request.resolvedAt.toISOString() }
+              : {}),
+          }
         : {}),
       messageId: (snapshot) =>
         `sign-in-result:${request.id}:${snapshot.toolCallId}`,
@@ -393,6 +433,8 @@ export type WaitStanding = {
   cardId?: string;
   /** That card is another coworker's now. */
   handedOver?: boolean;
+  /** Why its person does not want it any more, in a way that leaves all of the above as it was. */
+  takenBack?: CalledOff | undefined;
   /** What the work that asked for the turn was arranged with; nothing for what its person asked for. */
   arrangedWith?: SignedInWith;
 };
@@ -413,6 +455,7 @@ export const createWaitStanding =
     // Handed on by a coworker, it is still a part of the work that asked first.
     const asked = initiator?.kind === "handoff" ? initiator.origin : initiator;
     const arranged = await arrangedBy(database, ownerUserId, asked);
+    const by = arrangementOf(asked);
     const channelId =
       threadId === null
         ? undefined
@@ -428,6 +471,25 @@ export const createWaitStanding =
       cardId,
       handedOver:
         !cardId && (await cardIsAnothers(database, request, answered.cardId)),
+      // Stopped, the employee paused, resumed or not, its heartbeat switched off, or, for a crew's run, the
+      // automation that had begun it, or the run aborted. Not by what else had arranged it: a routine, or an
+      // automation that asked the employee itself, is asked about above, for switched off and on again its
+      // person wants what they had seen to, and a goal ends its run itself.
+      takenBack:
+        threadId !== null && request.resolvedAt
+          ? await calledOff(
+              database,
+              ownerUserId,
+              {
+                agentId: request.botId,
+                threadId,
+                runId: turn.cardRef ?? turn.runId,
+                by: /^(?:heartbeat|run):/.test(by ?? "") ? by : undefined,
+              },
+              request.resolvedAt,
+              "answered",
+            )
+          : undefined,
       arrangedWith:
         arranged &&
         ((arranged.signedInWith as SignedInWith | null) ?? "unknown"),

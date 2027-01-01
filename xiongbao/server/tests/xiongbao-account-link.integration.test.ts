@@ -2251,6 +2251,7 @@ test("正在处理一次回答时断开：停下以后退回再答，说了一�
         },
       },
       personResponseOwner: "test",
+      database,
       authoriseQuestion: async () => {},
       approvalContinuationRunner: async ({ userMessage }) => {
         heard.push([userMessage?.id ?? "", String(userMessage?.content)]);

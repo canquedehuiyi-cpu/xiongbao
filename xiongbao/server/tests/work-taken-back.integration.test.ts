@@ -90,6 +90,7 @@ import {
   type CalledOff,
   calledOff,
   momentAgo,
+  notGoneOn,
 } from "../src/threads/called-off";
 import { createLocalThreadPlatform } from "../src/threads/local-platform";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
@@ -1101,6 +1102,10 @@ async function afterAnswer(
   const tick = createPersonResponseTick({
     approvalQueue: createWorkQueue(database),
     personResponseOwner: `back-${suite}`,
+    database,
+    say: async ({ tenantId, text }: { tenantId: string; text: string }) => {
+      if (tenantId === here.tenant) said = text;
+    },
     authoriseQuestion: async () => undefined,
     approvalContinuationRunner: async (turn: {
       agentId: string;
@@ -1264,7 +1269,7 @@ for (const [what, { why, given, turns, asBefore }] of Object.entries(
     await settle(5);
     // Answered, and switched off before the turn the answer begins has got to its step.
     expect(await afterAnswer(here, colleague, "echo too-late", off)).toBe(
-      notDone(why),
+      `${notGoneOn(why)}\n\n问题：要不要现在整理？\n\n你的回答：要，做吧。`,
     );
     await settle(5);
     expect(await afterAnswer(here, colleague, "echo after-all")).toBe("queued");

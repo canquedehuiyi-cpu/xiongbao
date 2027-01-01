@@ -2331,8 +2331,7 @@ await startupLifecycle.run(async (startup) => {
     resume: (request, hold, failed) =>
       createSignInResumer({
         database,
-        resumeResponsibility: (owner, runId, result, resumed) =>
-          responsibilityStore.resumeWaiting(owner, runId, result, resumed),
+        resumeResponsibility: responsibilityStore.resumeWaiting,
         continueTurn: (input) => continueWaitingTurn("sign-in", input, hold),
         recordReply: recordWaitReply,
         board: taskProjector,
@@ -4719,8 +4718,7 @@ await startupLifecycle.run(async (startup) => {
     });
     const resumeWait = createWaitResumer({
       database,
-      resumeResponsibility: (owner, runId, result, resumed) =>
-        responsibilityStore.resumeWaiting(owner, runId, result, resumed),
+      resumeResponsibility: responsibilityStore.resumeWaiting,
       continueTurn: (input) => continueWaitingTurn("computer-wait", input),
       recordReply: recordWaitReply,
       board: taskProjector,
@@ -4729,7 +4727,7 @@ await startupLifecycle.run(async (startup) => {
     const computerWaitSweep = createComputerWaitSweep({
       store: computerWaitStore,
       gateway: computerGateway,
-      resume: (wait, content, handedBackAt) =>
+      resume: (wait, content, handedBackAt, answeredAt) =>
         resumeWait({
           key: "waitId",
           id: wait.id,
@@ -4738,6 +4736,7 @@ await startupLifecycle.run(async (startup) => {
           continuation: wait.continuation as Record<string, unknown>,
           content,
           ...(handedBackAt ? { cameBackAt: handedBackAt } : {}),
+          answeredAt,
           messageId: (snapshot) =>
             `computer-wait-result:${wait.id}:${snapshot.toolCallId}`,
         }),
@@ -5058,6 +5057,7 @@ await startupLifecycle.run(async (startup) => {
     deviceIdOf: deviceIdForBot,
     accessRevokedOf: (userId: string) => isAccessRevoked(database, userId),
     signInOf,
+    say: sayAsBot,
     machine: computerMachine,
     appsFor: usesDeviceApps,
     disabledFor: (actorId, agentId) =>
@@ -5284,6 +5284,7 @@ await startupLifecycle.run(async (startup) => {
           say: sayAsBot,
           reopen: (approval) =>
             reopenStoppedApproval(database, approval, taskProjector),
+          board: taskProjector,
           approvalContinuationRunner: waitingContinuationRunner,
           channelStore,
           actorFor,
@@ -6960,6 +6961,7 @@ await startupLifecycle.run(async (startup) => {
         createPersonResponseTick({
           approvalQueue,
           personResponseOwner,
+          database,
           authoriseQuestion,
           approvalContinuationRunner: waitingContinuationRunner,
           responsibilityStore,
@@ -6970,6 +6972,7 @@ await startupLifecycle.run(async (startup) => {
           actorFor,
           notify: (scope, input) => deliveryNotifications(scope, input),
           board: taskProjector,
+          say: sayAsBot,
           reopen: (item) => reopenStoppedAnswer(database, item, taskProjector),
         }),
         2_000,

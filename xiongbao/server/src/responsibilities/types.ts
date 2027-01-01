@@ -164,6 +164,8 @@ export type ResponsibilityContinuation = {
   response: unknown;
   /** How it goes on (`goesOn` in audit.ts). Absent on a run answered by an earlier version. */
   resumed?: Resumed;
+  /** When its wait was over, where `resumed` does not say: the person said no, or never came. */
+  answeredAt?: string;
 };
 /**
  * Why a goal runs again and again, so that no run of it is the last: it was made `recurring`, an
@@ -323,6 +325,11 @@ export type ResponsibilityRunContext = {
     payload: Record<string, unknown>;
   }[];
   continuation: ResponsibilityContinuation | null;
+  /**
+   * The goal was paused or completed after its person had come back to this run: it does not go on, and they
+   * are told. Why, as the run's record says it.
+   */
+  off?: string;
   /** Why this goal runs again, or null when this run may complete it. Absent is null. */
   repeats?: GoalRepeats | null;
   /** 凭哪种登录安排的（`xiongbao-account/sign-in.ts`）。 */
@@ -405,5 +412,6 @@ export type ResponsibilityStore = {
     runId: string,
     response: unknown,
     resumed?: Resumed,
+    answeredAt?: string,
   ): Promise<boolean>;
 };
