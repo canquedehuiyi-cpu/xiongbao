@@ -26,7 +26,7 @@ export const FAILURE_HANDOFF_FILES = 10;
 
 /**
  * 一次工具调用：名字、一句参数摘要（已脱敏）、成没成。没有答复的（停在那一步）不算成；电脑不在线、只排了队的
- * （`queued`）也不算，但它连上以后会做，所以另外说。
+ * （`queued`）也不算，但它后来可能做了，也可能作废了，所以另外说。
  */
 export type RunStep = {
   tool: string;
@@ -218,7 +218,7 @@ export function renderFailureHandoff(handoff: FailureHandoff): string {
           `最后 ${handoff.steps.length} 次工具调用：`,
           ...handoff.steps.map(
             (step, index) =>
-              `${index + 1}. ${step.tool}${step.summary ? `（${step.summary}）` : ""}：${step.queued ? "电脑不在线，已排队，还没做，连上以后会做" : step.ok ? "成功" : "没成"}`,
+              `${index + 1}. ${step.tool}${step.summary ? `（${step.summary}）` : ""}：${step.queued ? "电脑当时不在线，只排了队，做没做请先核对" : step.ok ? "成功" : "没成"}`,
           ),
         ]
       : ["最后几次工具调用：没有"]),

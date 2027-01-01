@@ -59,6 +59,12 @@ export const HANDLED_BY_PERSON =
  */
 export const OUTCOME_UNKNOWN =
   "This action was started but its outcome is unknown. It was not repeated. Check whether it happened before asking the person again.";
+/**
+ * What a withdrawn request, or a share the person allowed, is answered with long after: the Bot was told
+ * then to do the step again, and may have. Told so a second time, it would do it twice.
+ */
+export const MAY_HAVE_BEEN_DONE_SINCE =
+  "This step was let go ahead without this request, so its outcome is unknown here: it may have been done since. Check whether it was before doing it or asking the person again.";
 /** An approved step that was turned away by the check just before it ran, with no reason of its own. */
 export const NOT_DONE = "Not done.";
 /**
@@ -153,6 +159,7 @@ const FOR_PERSON = new Map<string, string>([
   [NOT_RUN_WHILE_WAITING, "没有执行：员工停下来等你处理另一步了。"],
   [NO_ANSWER_YET, "还没有结果：这一步在等你决定，或者还没做完。"],
   [OUTCOME_UNKNOWN, "已经开始执行，但熊宝无法确定它是否完成，没有再执行一次。"],
+  [MAY_HAVE_BEEN_DONE_SINCE, "这一步后来不用再问你了，做没做要看一眼。"],
   [NOT_DONE, "没有执行。"],
 ]);
 
@@ -247,14 +254,18 @@ export function declinedByPerson(text: string): boolean {
   return text.trim() === DECLINED_BY_PERSON;
 }
 
-/** Where the first sentence ends: a full stop followed by a space, outside any parentheses. */
+/** Where the first sentence ends: a full stop of either language followed by a space, outside any parentheses. */
 function firstSentenceEnd(text: string): number {
   let depth = 0;
   for (let index = 0; index < text.length; index += 1) {
     const character = text[index];
     if (character === "(") depth += 1;
     else if (character === ")") depth = Math.max(0, depth - 1);
-    else if (character === "." && depth === 0 && text[index + 1] === " ")
+    else if (
+      (character === "." || character === "。") &&
+      depth === 0 &&
+      text[index + 1] === " "
+    )
       return index;
   }
   return -1;

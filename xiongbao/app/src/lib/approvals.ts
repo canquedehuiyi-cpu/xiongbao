@@ -220,48 +220,6 @@ export function systemApprovalHolding(
 }
 
 /**
- * 外部员工的审批：对话里用的是它自己的工具调用 id。和画卡片的 `acpCardOf` 认法一样，但这里不引它：
- * 引了它，凡是读审批的地方都会带上整个聊天界面。
- */
-function acpCallOf(action: {
-  toolRef: string;
-  target: unknown;
-}): { id: string } | null {
-  if (!action.toolRef.startsWith("acp/")) return null;
-  const card = (action.target as { acp?: unknown } | null)?.acp;
-  if (!card || typeof card !== "object" || Array.isArray(card)) return null;
-  const { toolCallId } = card as { toolCallId?: unknown };
-  return { id: typeof toolCallId === "string" ? toolCallId : "" };
-}
-
-/**
- * 这个对话里问过本人的那几步（工具调用 id）。它们的答案由服务器写进对话：
- *
- * - `waiting`：在等本人决定，或者决定了、还没做完。这时说「没有结果，可以再做一遍」是错的。
- * - `over`：已经了结。对话里还是没有答案的，就不会再有了（账号停用过、员工用不了了）。
- *
- * 外部员工的审批决定以后没有「了结」这一步，所以只在还等着时算。
- */
-export function approvedSteps(
-  inbox: ApprovalInboxData | undefined,
-  threadId: string,
-): { waiting: ReadonlySet<string>; over: ReadonlySet<string> } {
-  const waiting = new Set<string>();
-  const over = new Set<string>();
-  for (const { status, action } of inbox?.requests ?? []) {
-    if (!threadId || action.threadId !== threadId) continue;
-    const acp = acpCallOf(action);
-    const call = acp ? acp.id : action.toolCallId;
-    if (!call) continue;
-    if (status === "completed") over.add(call);
-    else if (!acp || status === "pending") waiting.add(call);
-  }
-  // 同一步问过两回：只要有一回还开着，就还在等。
-  for (const call of waiting) over.delete(call);
-  return { waiting, over };
-}
-
-/**
  * 在别的渠道决定的审批怎么说：「已由 小熊 在 微信 批准」。网页上决定的（`web`）、没记渠道的旧数据、还在等的
  * 返回 null，各处保持原来的文案，不为它们硬加「在 网页」。渠道的中文名在 shared/approval-via.ts。
  */
@@ -296,6 +254,31 @@ export const approvalRequestOptions = (id: string) =>
       return response.json();
     },
   });
+
+/**
+ * 这段对话里没有答案的这几步（工具调用 id），问过本人的，各自该怎么答，是服务器存着的原话
+ * （`server/src/approvals/answer.ts`）：还没定的为 null，没问过的不在里面。`withinMs` 以内问不到，返回 null。
+ */
+export async function stepAnswers(
+  threadId: string,
+  calls: readonly string[],
+  withinMs: number,
+): Promise<ReadonlyMap<string, string | null> | null> {
+  try {
+    const answers = await client<Record<string, string | null>>(
+      `/api/approvals/threads/${encodeURIComponent(threadId)}/answers`,
+      "answers",
+      {
+        method: "POST",
+        body: { calls },
+        signal: AbortSignal.timeout(withinMs),
+      },
+    );
+    return new Map(Object.entries(answers));
+  } catch {
+    return null;
+  }
+}
 
 /**
  * A request the person has decided and the server has not finished carrying on from.

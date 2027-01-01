@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import type { BaseEvent, Message } from "@ag-ui/client";
 import type { BuiltInAgentConfiguration } from "@copilotkit/runtime/v2";
+import { OUTCOME_UNKNOWN } from "@xiongbao/shared/approval-outcomes";
 import { TOOL_PICTURE_MARK } from "@xiongbao/shared/run-notices";
 import { currentApprovalContext } from "../src/continuation";
 import { parametersFor } from "../src/granted-tool";
-import { HeadlessToolsMiddleware } from "../src/headless-tools";
+import {
+  HeadlessToolSuspension,
+  HeadlessToolsMiddleware,
+} from "../src/headless-tools";
 import { executeNativeApprovalTool } from "../src/native-approval";
 import { BuiltInAgentWithSaneHistory } from "../src/runtime/agents";
 
@@ -284,4 +288,117 @@ test("a tool's picture is shown to the model, and the approval a tool asks for n
     "tool",
     "assistant",
   ]);
+});
+
+/*
+ * 员工一口气要了两步：起草不用问本人，发送要问。两步同时在做，发送一停，这一轮就到此为止。起草做完了的，结果照样要进
+ * 对话；以前停下以后才做完的，结果就丢了，接着说的那一轮说它「没有执行，需要就再做一遍」。
+ */
+describe("a step done beside the one that stopped for the person", () => {
+  const stopping = (draft: () => Promise<unknown>, asksAfterMs: number) => {
+    const tool = (name: string, execute: () => Promise<unknown>) => ({
+      name,
+      description: name,
+      parameters: parametersFor({ type: "object", properties: {} } as never),
+      execute: (args: unknown, context?: { toolCallId?: string }) =>
+        executeNativeApprovalTool(
+          name,
+          args,
+          context?.toolCallId,
+          undefined,
+          execute,
+        ),
+    });
+    const agent = new BuiltInAgentWithSaneHistory(
+      {
+        model: {
+          specificationVersion: "v3",
+          provider: "fake",
+          modelId: "fake",
+          supportedUrls: {},
+          doGenerate: async () => {
+            throw new Error("Only streamed here.");
+          },
+          doStream: async () => ({
+            stream: new ReadableStream({
+              start(controller) {
+                controller.enqueue({ type: "stream-start", warnings: [] });
+                for (const toolName of ["draft", "send"])
+                  controller.enqueue({
+                    type: "tool-call",
+                    toolCallId: `call-${toolName}`,
+                    toolName,
+                    input: "{}",
+                  });
+                controller.enqueue({
+                  type: "finish",
+                  finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                  usage,
+                });
+                controller.close();
+              },
+            }),
+          }),
+        } as never,
+        prompt: "Work.",
+        maxSteps: 3,
+        tools: [
+          tool("draft", draft),
+          tool("send", async () => {
+            await Bun.sleep(asksAfterMs);
+            throw new HeadlessToolSuspension("Waiting for the person.", {
+              kind: "approval",
+              requestId: "request",
+            } as never);
+          }),
+        ],
+      } as unknown as BuiltInAgentConfiguration,
+      { observe: (stream) => stream },
+    );
+    agent.threadId = "thread";
+    agent.setMessages([{ id: "ask", role: "user", content: "Write, send." }]);
+    return agent;
+  };
+
+  test.each([
+    ["before it stopped", 0, 60],
+    ["after it stopped", 60, 0],
+  ])(
+    "finished %s, its result is kept once",
+    async (_name, takes, asksAfter) => {
+      const agent = stopping(async () => {
+        await Bun.sleep(takes);
+        return { id: "draft-1" };
+      }, asksAfter);
+      const { types } = await run(agent);
+      expect(types.filter((type) => type === "TOOL_CALL_RESULT")).toHaveLength(
+        1,
+      );
+      expect(types.at(-1)).toBe("RUN_FINISHED");
+      expect(
+        agent.messages.flatMap((message) =>
+          message.role === "tool"
+            ? [[message.toolCallId, message.content]]
+            : [],
+        ),
+      ).toEqual([["call-draft", '{"id":"draft-1"}']]);
+    },
+  );
+
+  // 停下时旁边的步骤也收到停止信号，之后才报的错说不准是不是被打断的。
+  test.each([
+    ["before it stopped", 0, 60, "Error: the mailbox is full"],
+    ["after it stopped", 60, 0, OUTCOME_UNKNOWN],
+  ])("failed %s, it says so", async (_name, takes, asksAfter, said) => {
+    const agent = stopping(async () => {
+      await Bun.sleep(takes);
+      throw new Error("the mailbox is full");
+    }, asksAfter);
+    await run(agent);
+    expect(
+      agent.messages.flatMap((message) =>
+        message.role === "tool" ? [[message.toolCallId, message.content]] : [],
+      ),
+    ).toEqual([["call-draft", said]]);
+  });
 });

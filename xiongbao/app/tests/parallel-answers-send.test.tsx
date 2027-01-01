@@ -118,6 +118,9 @@ beforeAll(() => {
         return new NativeResponse(null, { status: 204 });
       if (url.pathname === "/api/voice/sessions")
         return NativeResponse.json({ sessions: [], nextCursor: null });
+      // Nobody was asked about any of them.
+      if (/^\/api\/approvals\/threads\/[^/]+\/answers$/.test(url.pathname))
+        return NativeResponse.json({ answers: {} });
       if (/\/threads\/[^/]+\/messages$/.test(url.pathname))
         return NativeResponse.json({
           messages: lookupsStored("asked", storedAnswers),

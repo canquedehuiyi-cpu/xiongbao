@@ -68,8 +68,8 @@ import {
   type ApprovalInboxData,
   answerPersonQuestionMutationOptions,
   approvalInboxOptions,
-  approvedSteps,
   carryingOnAfterApproval,
+  stepAnswers,
 } from "@/lib/approvals";
 import {
   type AcpCardTracker,
@@ -218,8 +218,8 @@ const SEND_WITHOUT_RUNTIME_AFTER_MS = 1500;
 /** What a turn that never left the browser says, with the person's words back in the box. */
 const NOT_SENT = "你的消息没有发出去，请重试。";
 
-/** 发消息以前，最多等审批收件箱这么久。 */
-const INBOX_BEFORE_SEND_MS = 1500;
+/** 发消息以前，最多花这么久去问没有答案的那几步后来怎样了。 */
+const ANSWERS_BEFORE_SEND_MS = 1500;
 
 type ChannelActivitySignature = {
   agentId: string;
@@ -1222,6 +1222,8 @@ export function ChannelChat({
   const assistantMessagesBeforeRun = useRef<Set<string>>(new Set());
   /** The reply this turn last told the roster about, so a later run of the turn says only what's new. */
   const reportedReply = useRef<string | null>(null);
+  /** 服务器说过没有问过本人的那几步：补过「没有执行」就到此为止，不再每句话都重问一遍。 */
+  const neverAsked = useRef(new Set<string>());
 
   /*
    * TWO DIFFERENT FACTS ABOUT ONE TURN, AND NEITHER OF THEM IS `agent.isRunning`.
@@ -1368,36 +1370,33 @@ export function ChannelChat({
      * further down only ever explains a call nothing answered. Before this message is added, so each
      * answer goes in beside its call rather than after the person's words. See `withStoredAnswers`.
      */
-    let asked: Partial<ReturnType<typeof approvedSteps>> | undefined;
-    if (unansweredToolCalls(target.messages).size > 0) {
+    const lacking = unansweredToolCalls(target.messages, neverAsked.current);
+    let asked: ReadonlyMap<string, string | null> = new Map();
+    if (lacking.size > 0) {
       /*
-       * 刚挂上的卡片，轮询的那份里可能还没有，所以现读一次；读不到、读得慢就用手上的，本人的话不等它。
-       * 排在读对话前面：这里说已经了结的一步，答案在后面那一读里一定已经有了，不会当成没有。
+       * 问过本人的那几步，服务器知道后来怎样了。问不到就都当作还没有结果，只叫员工别重复，下一句话再问。
+       * 排在读对话前面：这里说已经了结的一步，对话里该有的答案在后面那一读里一定已经有了。
        */
-      const inbox = await Promise.race([
-        queryClient
-          .fetchQuery({ ...approvalInboxOptions(), staleTime: 0 })
-          .catch(() => undefined),
-        afterMs(INBOX_BEFORE_SEND_MS).then(() => undefined),
-      ]);
-      const steps = approvedSteps(
-        inbox ??
-          queryClient.getQueryData<ApprovalInboxData>(
-            approvalInboxOptions().queryKey,
-          ),
+      const known = await stepAnswers(
         channel.threadId,
+        [...lacking],
+        ANSWERS_BEFORE_SEND_MS,
       );
+      asked = known ?? new Map([...lacking].map((call) => [call, null]));
+      if (known)
+        for (const call of lacking)
+          if (!known.has(call)) neverAsked.current.add(call);
       const stored = await readThreadMessages(
         channel.threadId,
         runtimeAgentId,
       ).catch(() => null);
       if (stored?.availability === "ready") {
-        asked = steps;
-        const answered = withStoredAnswers(target.messages, stored.messages);
+        const answered = withStoredAnswers(
+          target.messages,
+          stored.messages,
+          neverAsked.current,
+        );
         if (answered !== target.messages) target.setMessages(answered);
-      } else {
-        // 对话没读到，了结的那几步有没有答案就不知道：先叫员工别重复，下一句话再看。
-        asked = { waiting: new Set([...steps.waiting, ...steps.over]) };
       }
     }
     const existingMessageIds = new Set(
@@ -1445,11 +1444,10 @@ export function ChannelChat({
     report(trimmed || describeAttachments(attachments), null);
 
     // Providers reject later turns if prior tool calls have no result; repair before sending.
-    const repaired = repairUnansweredToolCalls(
-      target.messages,
-      undefined,
+    const repaired = repairUnansweredToolCalls(target.messages, undefined, {
       asked,
-    );
+      neverAsked: neverAsked.current,
+    });
     if (repaired !== target.messages) {
       target.setMessages(repaired as typeof target.messages);
     }

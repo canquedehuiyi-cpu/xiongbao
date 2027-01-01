@@ -74,6 +74,7 @@ tests/app-grants-rules.test.ts
 tests/app-probe.test.ts
 tests/approval-account-binding.integration.test.ts
 tests/approval-activity-words.integration.test.ts
+tests/approval-answer.test.ts
 tests/approval-continuation-preparation-transaction.integration.test.ts
 tests/approval-continuation-store.integration.test.ts
 tests/approval-decided-via.integration.test.ts

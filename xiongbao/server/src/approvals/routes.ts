@@ -147,6 +147,24 @@ export function createApprovalRoutes(
         )) === true,
     }),
   );
+  /*
+   * 这段对话里的这几步，问过本人的，各自该怎么答：还没定的为 null，没问过的不在里面。页面发下一句话以前，拿对话里
+   * 没有答案的那几步来问，不经收件箱：收件箱只有最近的 100 条。只答提问的人自己的。
+   */
+  routes.post("/threads/:threadId/answers", async (context) => {
+    const { calls } = z
+      .strictObject({ calls: z.array(z.string()).min(1).max(5000) })
+      .parse(await context.req.json());
+    return context.json({
+      answers: Object.fromEntries(
+        (await service.store.stepAnswers?.(
+          context.var.actor.id,
+          context.req.param("threadId"),
+          calls,
+        )) ?? [],
+      ),
+    });
+  });
   routes.post("/computer/:botId", async (context) => {
     try {
       return context.json({

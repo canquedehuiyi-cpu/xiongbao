@@ -53,9 +53,14 @@ import type {
   BaseEvent,
   Message,
   RunAgentInput,
+  ToolCall,
 } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
-import { NOT_RUN_WHILE_WAITING } from "@xiongbao/shared/approval-outcomes";
+import {
+  NO_ANSWER_YET,
+  NOT_RUN_WHILE_WAITING,
+  saysNothingOfTheStep,
+} from "@xiongbao/shared/approval-outcomes";
 import { NOT_SHOWN } from "@xiongbao/shared/component-markers";
 import { frameFiring } from "@xiongbao/shared/routine-firing";
 import {
@@ -74,7 +79,11 @@ import {
   isHeadlessWaitingEvent,
   stopSignal,
 } from "./headless-tools";
-import { sanitizeSeededHistory } from "./history-sanitize";
+import {
+  callsWithoutResult,
+  sanitizeSeededHistory,
+  withAnswersInPlace,
+} from "./history-sanitize";
 import type { AuditInitiator } from "./initiator";
 import { keepLease } from "./lease";
 import { TURN_LIMITS } from "./limits";
@@ -229,6 +238,14 @@ export type IntelligenceLike = {
     threadId: string;
     userId: string;
   }): Promise<{ messages: ThreadHistoryMessage[] }>;
+  /**
+   * 对话里没有结果的那几步，问过本人的，各自该怎么答：还没定的为 null，没问过的不在里面。没有审批的部署不给。
+   */
+  stepAnswers?(params: {
+    threadId: string;
+    userId: string;
+    calls: readonly string[];
+  }): Promise<ReadonlyMap<string, string | null>>;
   ɵacquireThreadLock(params: {
     threadId: string;
     runId: string;
@@ -417,10 +434,80 @@ export function turnMessages(input: {
         ];
   return {
     messages,
+    // 「还没有结果」不算这一轮说的话，不必存。本机的存储不看这一份，照样会存下它：它让位给真正的答案，不顶掉什么。
     persistedInputMessages: messages.filter(
-      (message) => !historicIds.has(message.id),
+      (message) =>
+        !historicIds.has(message.id) && message.content !== NO_ANSWER_YET,
     ),
   };
+}
+
+/** 一步的参数写完整了没有：停下时流一断，后面那一步可能只写了一半。 */
+function wholeCall({ function: { arguments: args } }: ToolCall): boolean {
+  try {
+    JSON.parse(args);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 停下时的那一份，加上同一口气里别的步骤，和存着的对话里已经有的结果。
+ *
+ * 内置员工同时做一口气要的几步。要问本人的那一步停下时，那一份只到它自己为止：排在它后面的步骤不在里面，旁边不用
+ * 问的已经做完了，结果也不在里面。这些都在存着的对话里。不带上，员工就以为没有做过，再做一遍。
+ */
+function withStoredSteps(
+  { messages, toolCallId }: { messages: Message[]; toolCallId: string },
+  stored: readonly Message[],
+): Message[] {
+  const callsOf = (message: Message): ToolCall[] =>
+    message.role === "assistant" ? (message.toolCalls ?? []) : [];
+  const has = (message: Message) =>
+    callsOf(message).some(({ id }) => id === toolCallId);
+  const known = new Set(messages.flatMap(callsOf).map(({ id }) => id));
+  const beside = stored
+    .filter(has)
+    .flatMap(callsOf)
+    .filter((call) => !known.has(call.id) && wholeCall(call));
+  const whole = beside.length
+    ? messages.map((message) =>
+        has(message)
+          ? ({
+              ...message,
+              toolCalls: [...callsOf(message), ...beside],
+            } as Message)
+          : message,
+      )
+    : messages;
+  const lacking = new Set(callsWithoutResult(whole));
+  lacking.delete(toolCallId);
+  const results = stored.filter(
+    (message) =>
+      message.role === "tool" &&
+      lacking.has(message.toolCallId) &&
+      !saysNothingOfTheStep(message.content),
+  );
+  return results.length ? [...whole, ...results] : whole;
+}
+
+/** `messages`，每一步的结果都在它的位置上；没有结果的，问 `ask`（`withAnswersInPlace`）。问不到就不补，这一轮照跑。 */
+async function withStepAnswers(
+  messages: Message[],
+  settling: string | undefined,
+  ask: (
+    calls: readonly string[],
+  ) => Promise<ReadonlyMap<string, string | null>> | undefined,
+): Promise<Message[]> {
+  const calls = callsWithoutResult(messages).filter((id) => id !== settling);
+  let known: ReadonlyMap<string, string | null> | undefined;
+  try {
+    if (calls.length) known = await ask(calls);
+  } catch (error) {
+    console.error("could not look up the answers of earlier steps", error);
+  }
+  return withAnswersInPlace(messages, known);
 }
 
 /**
@@ -434,6 +521,7 @@ export function turnMessages(input: {
  * goes on, waited for them for ever: the person's decision reached it and it said nothing.
  *
  * A step that was answered before the turn stopped keeps its answer; only a step with none gets this.
+ * 内置员工是同时做的：旁边做完了的，结果先由 `withStoredSteps` 带进来，到这里还没有的才是真没做。
  */
 function notRunBeside(
   continuation: NonNullable<Parameters<TurnRunner>[0]["continuation"]>,
@@ -962,7 +1050,18 @@ export function createTurnRunner(options: {
       { messages: [] as ThreadHistoryMessage[] },
     );
 
-    const seeded = sanitizeSeededHistory(history.messages.map(toAgentMessage));
+    /*
+     * 接着说的那一轮读的是停下时的那一份，别的轮次读存着的对话。里面没有结果的那几步，先问问服务器知不知道：
+     * 批准了、做成了，结果却没进对话的，照真的说；还没做完的，叫员工别重复。正接着的这一步自己带着结果。
+     */
+    const stored = history.messages.map(toAgentMessage);
+    const recalled = await withStepAnswers(
+      continuation ? withStoredSteps(continuation.snapshot, stored) : stored,
+      continuation?.snapshot.toolCallId,
+      (calls) =>
+        intelligence.stepAnswers?.({ threadId, userId: ownerUserId, calls }),
+    );
+    const seeded = continuation ? [] : sanitizeSeededHistory(recalled);
     /*
      * This turn's own message — and the ONLY message that is framed. See {@link frameFiring} for the
      * firing it did nothing on. The seeded history above is untouched, which is what keeps a previous
@@ -979,7 +1078,14 @@ export function createTurnRunner(options: {
       seeded,
       historicIds: new Set(history.messages.map((message) => message.id)),
       turn,
-      ...(continuation ? { continuation } : {}),
+      ...(continuation
+        ? {
+            continuation: {
+              ...continuation,
+              snapshot: { ...continuation.snapshot, messages: recalled },
+            },
+          }
+        : {}),
     });
 
     /*

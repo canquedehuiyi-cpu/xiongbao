@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import type { Message } from "@ag-ui/core";
-import { NO_ANSWER_YET } from "@xiongbao/shared/approval-outcomes";
+import {
+  NO_ANSWER_YET,
+  OUTCOME_UNKNOWN,
+} from "@xiongbao/shared/approval-outcomes";
 import {
   repairUnansweredToolCalls,
   UNANSWERED,
@@ -301,39 +304,80 @@ describe("a step held for the person, who says something else first", () => {
     ).toEqual(["a1", saved.content, "u2"]);
   });
 
-  test("a step an open card holds goes out the same way when nothing here stands in for it", () => {
-    const messages = [save, said] as Message[];
+  test('"run it again" is looked up once more, until the server says the person was never asked', () => {
+    const local = [save, answer("t1", UNANSWERED), said] as Message[];
+    expect([...unansweredToolCalls(local)]).toEqual(["c1"]);
     expect(
       contents(
-        repairUnansweredToolCalls(messages, ids, { waiting: new Set(["c1"]) }),
+        repairUnansweredToolCalls(
+          withStoredAnswers(local, [...local, saved] as Message[]),
+          ids,
+        ),
       ),
-    ).toEqual(["a1", NO_ANSWER_YET, "u2"]);
-    expect(contents(repairUnansweredToolCalls(messages, ids))).toEqual([
-      "a1",
-      UNANSWERED,
-      "u2",
-    ]);
+    ).toEqual(["a1", saved.content, "u2"]);
+    // 没有问过的不再找：不然有过一次中断的对话，以后每句话都要先重读一遍。
+    const neverAsked = new Set(["c1"]);
+    expect([...unansweredToolCalls(local, neverAsked)]).toEqual([]);
+    expect(
+      withStoredAnswers(local, [...local, saved] as Message[], neverAsked),
+    ).toBe(local);
+    expect(repairUnansweredToolCalls(local, ids, { neverAsked })).toBe(local);
+  });
+
+  test("a step an open card holds goes out the same way when nothing here stands in for it", () => {
+    const asked = new Map([["c1", null]]);
+    for (const messages of [
+      [save, said],
+      [save, answer("t1", UNANSWERED), said],
+    ] as Message[][])
+      expect(
+        contents(repairUnansweredToolCalls(messages, ids, { asked })),
+      ).toEqual(["a1", NO_ANSWER_YET, "u2"]);
+    expect(
+      contents(repairUnansweredToolCalls([save, said] as Message[], ids)),
+    ).toEqual(["a1", UNANSWERED, "u2"]);
+    // 已经是这一句的，不换成新的一条。
+    const before = [save, answer("t1", NO_ANSWER_YET), said] as Message[];
+    expect(repairUnansweredToolCalls(before, ids, { asked })).toBe(before);
   });
 
   test.each([
     ["the sentence filled in before", NO_ANSWER_YET],
+    ['an earlier "run it again"', UNANSWERED],
     ["the SDK's empty one", ""],
   ])(
-    "once the server is done with a step and stored no answer, %s no longer tells anyone to wait",
+    "once the server knows how a step ended, %s gives way to it",
     (_name, standIn) => {
       const messages = [save, answer("t1", standIn), said] as Message[];
-      const over = new Set(["c1"]);
+      const asked = new Map([["c1", OUTCOME_UNKNOWN]]);
       expect(
-        contents(repairUnansweredToolCalls(messages, ids, { over })),
-      ).toEqual(["a1", UNANSWERED, "u2"]);
+        contents(repairUnansweredToolCalls(messages, ids, { asked })),
+      ).toEqual(["a1", OUTCOME_UNKNOWN, "u2"]);
       // 有真正的答案的，照旧是它。
       expect(
         contents(
           repairUnansweredToolCalls([...messages, saved] as Message[], ids, {
-            over,
+            asked,
           }),
         ),
       ).toEqual(["a1", saved.content, "u2"]);
     },
   );
+
+  test("no answer yet is taken back for a step nobody was asked about, never for the computer's", () => {
+    const neverAsked = new Set(["c1"]);
+    const filled = answer("t1", NO_ANSWER_YET);
+    const mail = { ...save, toolCalls: [call("c1", "mcp__gmail__SEND")] };
+    expect(
+      contents(
+        repairUnansweredToolCalls([mail, filled, said] as Message[], ids, {
+          neverAsked,
+        }),
+      ),
+    ).toEqual(["a1", UNANSWERED, "u2"]);
+    // 请本人接手电脑的一步没有审批，答案还会来。
+    const local = [save, filled, said] as Message[];
+    expect(repairUnansweredToolCalls(local, ids, { neverAsked })).toBe(local);
+    expect([...unansweredToolCalls(local, neverAsked)]).toEqual(["c1"]);
+  });
 });
