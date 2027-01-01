@@ -1508,11 +1508,7 @@ for (const [what, change] of CHANGES)
       await here.turnComes(id, { machine });
       expect([...here.ran, ...here.sent]).toEqual([]);
       expect(here.continued).toEqual([
-        expect.stringContaining(
-          kind
-            ? "这位员工用的电脑变过，这个批准"
-            : "这位员工能用的电脑变过，不能确定是不是批准时用的那台",
-        ),
+        expect.stringContaining("这位员工用的电脑变过，这个批准"),
       ]);
       expect(here.continued[0]).not.toMatch(/本人|账号/);
       await here.turnComes(since, { machine });
@@ -1613,7 +1609,7 @@ test("a colleague's employee, a step in a folder on the computer of the one who 
   for (const own of [false, true]) {
     const here = await world(`lent-folder-${own}`, true, true);
     here.connectHost();
-    const id = await here.approved(PERSON_INITIATOR, "host");
+    const id = await here.approved(PERSON_INITIATOR, "allow_once", "host");
     await settle(5);
     if (own) await here.back.wentToAnother("own-old", "elsewhere", here.asker);
     else {
