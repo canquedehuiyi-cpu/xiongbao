@@ -130,7 +130,7 @@ export async function endOnCard(
         round: tasks.activeRunRef,
         // 不看 `acceptedAt`：换人接手时它会清掉，前一位做过的还在。`${tasks.id}` 在这里会被当成流水自己的编号。
         // 也看别的轮次：转交的活重试时跟着同一张卡走，前一次做到一半才有人跟进的，没有「接下」这一条。
-        taken: sql<boolean>`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id and ${taskEvents.kind} = 'accepted') or ${begunOnCard(tenantId, { besides: turn.turnId })} or ${begunByAnother(tenantId)}`,
+        taken: sql<boolean>`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id and ${taskEvents.kind} = 'accepted') or ${begunOnCard(tenantId, { besides: turn.turnId })} or ${begunByAnother(tenantId)} or ${triedOnAnotherCard(tenantId)}`,
         live: sql<boolean>`exists (select 1 from ${threadRunLiveness} where ${threadRunLiveness.runId} = ${tasks.activeRunRef} and ${threadRunLiveness.status} = 'running')`,
       })
       .from(tasks)
@@ -179,19 +179,23 @@ const ENDING = "acp-ended-";
 const endingOf = (turnId: string) => `${ENDING}${turnId}`;
 
 /**
- * 这张卡（查询里的 `tasks`）的流水里，有没有电脑已经接过手的轮次：有就是活可能做过一部分。只在排队、没开始过的不算：后来又补
- * 的几句也挂在卡上。`besides` 是正在说的这一轮，它自己开始没有由调用的人判断：认领了又退回排队的，留着认领的时间。`by`：
- * 只看这位员工的。
+ * 这张卡（查询里的 `tasks`）的流水里，或者开这张卡的那一轮，有没有电脑已经接过手的：有就是活可能做过一部分。开卡的那一轮要单独
+ * 看：排过队才开工、后来才跟进的，换人接手时流水里没有它。只在排队、没开始过的不算：后来又补的几句也挂在卡上。`besides` 是正在
+ * 说的这一轮，它自己开始没有由调用的人判断：认领了又退回排队的，留着认领的时间。`by`：只看这位员工的。流水先收成一份再找：
+ * 一条一条去对，这个人有多少轮就要从头看多少遍。
  */
 export const begunOnCard = (
   tenantId: string,
   { besides, by }: { besides?: string | undefined; by?: string } = {},
-) =>
-  sql<boolean>`exists (
-    select 1 from ${taskEvents} inner join ${acpTurns}
-      on ${taskEvents.detail}->>'runId' in (${acpTurns.prompt}->>'runRef', ${ENDING} || ${acpTurns.turnId})
-    where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id
-      and ${acpTurns.tenantId} = ${tenantId}
+) => {
+  const runs = sql`array(select ${taskEvents.detail}->>'runId' from ${taskEvents}
+      where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id and ${taskEvents.detail} ? 'runId')`;
+  return sql<boolean>`exists (
+    select 1 from ${acpTurns}
+    where ${acpTurns.tenantId} = ${tenantId}
+      and (${acpTurns.prompt}->>'runRef' = ${tasks}.run_ref
+        or ${acpTurns.prompt}->>'runRef' = any(${runs})
+        or ${ENDING} || ${acpTurns.turnId} = any(${runs}))
       and ${and(
         besides === undefined ? undefined : ne(acpTurns.turnId, besides),
         by === undefined ? undefined : eq(acpTurns.agentId, by),
@@ -200,6 +204,21 @@ export const begunOnCard = (
           notInArray(acpTurns.status, ["queued", "cancelled"]),
         ),
       )})`;
+};
+
+/**
+ * 转交的活重试时另开一张卡（上一次没有人跟进）：这张卡（查询里的 `tasks`）以前，是不是还有一次没做成的。对话里也这样认
+ * （`handoff-wiring.ts` 的 `failedBefore`），卡上和对话里说的才是一回事。
+ */
+const triedOnAnotherCard = (tenantId: string) =>
+  sql<boolean>`exists (
+    select 1 from ${tasks} earlier
+    where ${tasks}.source = 'handoff' and earlier.tenant_id = ${tenantId} and earlier.source = 'handoff'
+      and earlier.status = 'failed' and earlier.title = ${tasks}.title
+      and earlier.executor_agent_id is not distinct from ${tasks}.executor_agent_id
+      and earlier.channel_ref is not distinct from ${tasks}.channel_ref
+      and earlier.parent_task_id is not distinct from ${tasks}.parent_task_id
+      and earlier.created_at < ${tasks}.created_at)`;
 
 /** 这张卡（查询里的 `tasks`）换人接手以前，是不是由不在电脑上干活的员工做过：它的轮次不在 `acp_turns` 里。 */
 const begunByAnother = (tenantId: string) =>

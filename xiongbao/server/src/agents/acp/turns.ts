@@ -287,11 +287,13 @@ export type AcpTurnStore = {
   /**
    * The thread's turns that are not over (queued, on a device, waiting for an answer), oldest first:
    * of one employee when `agentId` is given, else of every employee in it, whatever the device.
+   * `ofNoOpenCard`: but for the rounds of its cards that are followed and open.
    */
   openInThread(
     tenantId: string,
     threadId: string,
     agentId?: string,
+    options?: { ofNoOpenCard?: boolean },
   ): Promise<AcpTurnRow[]>;
 };
 
@@ -302,6 +304,19 @@ export type AcpTurnStore = {
  */
 export const goneOnFromCard = (tenantId: string) =>
   sql<boolean>`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id and ${taskEvents.kind} in ('nudged', 'reassigned'))`;
+
+/** Whether a turn (the `acp_turns` of the query) is a round of a card that is followed, open and its employee's. */
+const onOpenCard = sql`exists (
+  select 1 from ${tasks}
+    where ${tasks.tenantId} = ${acpTurns.tenantId} and ${tasks.tracked}
+      and ${tasks.status} in ('running', 'needs_action', 'awaiting_review')
+      and ${tasks.executorAgentId} = ${acpTurns.agentId}
+      and (${tasks.runRef} = ${acpTurns.prompt}->>'runRef'
+        or ${tasks.activeRunRef} = ${acpTurns.prompt}->>'runRef'
+        or starts_with(${tasks.activeRunRef}, 'acp-' || ${acpTurns.turnId} || '-')
+        or exists (select 1 from ${taskEvents}
+          where ${taskEvents.tenantId} = ${tasks.tenantId} and ${taskEvents.taskId} = ${tasks}.id
+            and ${taskEvents.detail}->>'runId' = ${acpTurns.prompt}->>'runRef')))`;
 
 export function createAcpTurnStore(
   database: Database,
@@ -358,7 +373,7 @@ export function createAcpTurnStore(
                   askedIn: threads.id,
                   status: tasks.status,
                   by: tasks.executorAgentId,
-                  goneOn: goneOnFromCard(tenantId),
+                  id: tasks.id,
                 })
                 .from(tasks)
                 .leftJoin(threads, eq(threads.id, tasks.channelRef))
@@ -372,9 +387,16 @@ export function createAcpTurnStore(
                 .limit(1)
                 .for("share", { of: tasks })
             : [];
+          // Asked once it is held: a nudge that had it until then is on it by now.
+          const [goneOn] = hop
+            ? await transaction
+                .select({ id: tasks.id })
+                .from(tasks)
+                .where(and(eq(tasks.id, hop.id), goneOnFromCard(tenantId)))
+            : [];
           if (
+            goneOn ||
             hop?.status === "cancelled" ||
-            hop?.goneOn ||
             (hop?.by && hop.by !== agentId)
           )
             throw never();
@@ -635,7 +657,7 @@ export function createAcpTurnStore(
       if (row?.status === "cancelled") options.onDropped?.(tenantId);
     },
 
-    async openInThread(tenantId, threadId, agentId) {
+    async openInThread(tenantId, threadId, agentId, { ofNoOpenCard } = {}) {
       return runAsTenant(tenantId, () =>
         database
           .select()
@@ -645,6 +667,7 @@ export function createAcpTurnStore(
               eq(acpTurns.tenantId, tenantId),
               eq(acpTurns.threadId, threadId),
               ...(agentId ? [eq(acpTurns.agentId, agentId)] : []),
+              ...(ofNoOpenCard ? [sql`not ${onOpenCard}`] : []),
               notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES]),
             ),
           )

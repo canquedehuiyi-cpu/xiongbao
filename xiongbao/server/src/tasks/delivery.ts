@@ -12,6 +12,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
+import { askedForIn } from "../agents/hop-of-run";
 import type { Database } from "../db/client";
 import {
   groupBotThreads,
@@ -566,6 +567,8 @@ export type Delivery = {
           runRef: string | null;
         };
         title: string;
+        /** As `askedOn` has it. */
+        asked: string | null;
         criteria: string | null;
         deliverable: DeliverableRef | null;
         /** The first coworker's latest progress line. */
@@ -595,6 +598,7 @@ export type Delivery = {
   ): Promise<{
     pendingAt: Date;
     title: string;
+    asked: string | null;
     criteria: string | null;
     deliverable: DeliverableRef | null;
     progress: string | null;
@@ -1348,6 +1352,7 @@ export function createDelivery(database: Database): Delivery {
             .select({
               tracked: tasks.tracked,
               status: tasks.status,
+              source: tasks.source,
               channelRef: tasks.channelRef,
               executorAgentId: tasks.executorAgentId,
               runRef: tasks.runRef,
@@ -1375,6 +1380,16 @@ export function createDelivery(database: Database): Delivery {
               ? card.runRef
               : null;
           if (live) roundOnCard(live, tenantId, taskId);
+          // Handed over, it was given in another conversation than the one its rounds are on from here.
+          const asked =
+            card.source === "handoff" && card.runRef
+              ? await askedForIn(
+                  transaction,
+                  tenantId,
+                  card.executorAgentId,
+                  card.runRef,
+                )
+              : null;
           await transaction
             .update(tasks)
             .set({
@@ -1395,7 +1410,11 @@ export function createDelivery(database: Database): Delivery {
             taskId,
             kind: "dispatched",
             actor,
-            detail: { via: "track", ...(threadRef ? { threadRef } : {}) },
+            detail: {
+              via: "track",
+              ...(threadRef ? { threadRef } : {}),
+              ...(asked ? { asked } : {}),
+            },
           });
           if (held)
             await holdCards(transaction, tenantId, { onlyTask: taskId });
@@ -1827,6 +1846,7 @@ export function createDelivery(database: Database): Delivery {
               runRef: card.runRef,
             },
             title: card.title,
+            asked: await askedOn(transaction, tenantId, taskId),
             criteria: card.criteria,
             deliverable: isDeliverableRef(card.deliverableRef)
               ? card.deliverableRef
@@ -1870,6 +1890,7 @@ export function createDelivery(database: Database): Delivery {
         return {
           pendingAt: card.pendingAt,
           title: card.title,
+          asked: await askedOn(database, tenantId, taskId),
           criteria: card.criteria,
           deliverable: isDeliverableRef(card.deliverableRef)
             ? card.deliverableRef
@@ -2269,6 +2290,30 @@ async function latestProgress(
     .limit(1);
   const said = latest?.detail.text;
   return typeof said === "string" && said.trim() ? said : null;
+}
+
+/**
+ * What a followed card's work was asked for in full, where that was handed over by another coworker: kept as the
+ * card was followed (`track`), for the rounds of the card are on another conversation than the one that has it.
+ */
+export async function askedOn(
+  database: Pick<Database, "select">,
+  tenantId: string,
+  taskId: string,
+): Promise<string | null> {
+  const [followed] = await database
+    .select({ asked: sql<string>`${taskEvents.detail}->>'asked'` })
+    .from(taskEvents)
+    .where(
+      and(
+        eq(taskEvents.tenantId, tenantId),
+        eq(taskEvents.taskId, taskId),
+        eq(taskEvents.kind, "dispatched"),
+        sql`${taskEvents.detail} ? 'asked'`,
+      ),
+    )
+    .limit(1);
+  return followed?.asked ?? null;
 }
 
 /** The card, when it is followed and has not ended. */
