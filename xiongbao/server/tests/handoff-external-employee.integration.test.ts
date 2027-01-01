@@ -79,11 +79,14 @@ import { createCardTurns } from "../src/tasks/card-turns";
 import { createDelivery } from "../src/tasks/delivery";
 import { createNudgeRuns } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
+import { accessLost, isAccessRevoked } from "../src/tenant/access";
+import { banPerson, liftBan } from "../src/tenant/bans";
 import { runAsTenant } from "../src/tenant/context";
 import {
   configureQueuedSignIn,
   withWorkSignIn,
 } from "../src/tenant/sign-in-frame";
+import { reasonOfRun } from "../src/tenant/void-actions";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
 import { createWorkQueue, WORK_OFFERED_TOPIC } from "../src/work/queue";
 import { QUEUED_CUT_REASON } from "../src/xiongbao-account/sign-in";
@@ -315,6 +318,7 @@ const starterOn = (runner: PostgresAgentRunner) =>
     turns,
     runner,
     employeeFor: (row) => loadDeviceAcpEmployee(database, row.agentId),
+    accessLost: (userId, since) => accessLost(database, userId, since),
     abandoned: (row, runRef) => closesAbandoned(closed)(row, runRef),
     announce: async (answer) => void (await comesBack(answer)),
   });
@@ -441,6 +445,7 @@ async function scene(name: string, turnTimeoutMs?: number) {
       turns,
       startQueuedTurn: (row) => startAcpTurn(row),
       adoptTurn: (row) => startAcpTurn.adopt(row),
+      suspended: (tenantId) => isAccessRevoked(database, tenantId),
       removed: async (to) => !(await store.isRegistered(to)),
       closed,
       log: () => undefined,
@@ -2671,3 +2676,101 @@ test("its person cancels the card of work that is done: the activity has it as c
   expect(await here.turns()).toEqual(["done"]);
   expect(await here.shown()).toEqual({ completed: ["cancelled", "cancelled"] });
 }, 30_000);
+
+/** An administrator disables the whole account, and what runs is stopped (index.ts). */
+const disables = async (id: string) => {
+  configureBotLifecycle({
+    database,
+    accessRevokedOf: (userId, since) => accessLost(database, userId, since),
+    voidedReasonOf: (userId, runRef) =>
+      runAsTenant(userId, () =>
+        reasonOfRun(database, userId, runRef, undefined),
+      ),
+  });
+  await runAsTenant("platform", () =>
+    database.transaction((transaction) => banPerson(transaction, id, "admin")),
+  );
+  await threadRunner.stopTenant(id, { keepOwn: false });
+};
+/** And lets its person back in: what waited is void, and who is to hear so is told. */
+const letsBackIn = async (id: string) => {
+  expect(await liftBan(database, id, "here")).toMatchObject({ heldBy: null });
+  await notices(id);
+  await runAsTenant("platform", () =>
+    database.execute(
+      sql`select pg_notify(${WORK_OFFERED_TOPIC}, 'bot.message')`,
+    ),
+  );
+};
+const VOID = expect.stringMatching(/^账号停用过，停用前还没做完的活已经作废/);
+
+for (const how of ["there", "away", "restarted"] as const)
+  test(`the whole account is disabled while the work goes on, its hop over, and its person is let back in (its computer: ${how}): said once, and why`, async () => {
+    const here = await longWork(`disabled-${how}`);
+    here.computer.says("整理到一半");
+    if (how === "away") here.computer.goesAway();
+    if (how === "restarted") await here.computer.serverRestarts();
+    await disables(here.id);
+    await settle(500);
+    // Nobody is there to read it.
+    expect(await here.reads()).toEqual([STILL]);
+    await letsBackIn(here.id);
+    if (how !== "there") await here.computer.isBack("running");
+    await settle(300);
+    await here.wasAWhileAgo();
+    await bringsOwed();
+    await until(async () => (await here.reads()).length > 1);
+    await allSaid(here);
+    expect(await here.reads()).toEqual([STILL, VOID]);
+    expect(await here.cards()).toEqual(["failed"]);
+    expect(here.computer.begun()).toBe(1);
+  }, 60_000);
+
+test("the whole account is disabled while the hop waits for the work: void with the rest, and it is not given out again", async () => {
+  const here = await atWork("disabled-in-time");
+  await disables(here.id);
+  await until(here.hopIsOver);
+  await letsBackIn(here.id);
+  await here.wasAWhileAgo();
+  await bringsOwed();
+  await settle(300);
+  expect(await here.reads()).toEqual([]);
+  expect(await here.cards()).toEqual(["failed"]);
+  expect(here.computer.begun()).toBe(1);
+}, 60_000);
+
+test("the whole account is disabled while the work waits for its computer: void, which is said once its person is back, and it never begins", async () => {
+  const here = await scene("disabled-queued");
+  await here.handsOver();
+  await until(async () => (await here.reads()).length > 0);
+  await until(async () => (await here.onItsWay()).length === 0);
+  await disables(here.id);
+  await letsBackIn(here.id);
+  await here.computer.connects();
+  await here.wasAWhileAgo();
+  await bringsOwed();
+  await until(async () => (await here.reads()).length > 1);
+  await allSaid(here);
+  expect(await here.reads()).toEqual([
+    QUEUED,
+    expect.stringMatching(/^账号停用过，交给小码的这件活还没开始就作废了/),
+  ]);
+  expect(await here.turns()).toEqual(["cancelled"]);
+  expect(here.computer.begun()).toBe(0);
+}, 60_000);
+
+test("the work is done, and the whole account is disabled before its answer is read: it is there once its person is back", async () => {
+  const here = await longWork("disabled-done");
+  busy.add(here.threadId);
+  here.computer.ends(DONE);
+  await until(async () => (await here.onItsWay()).length > 0);
+  await disables(here.id);
+  busy.delete(here.threadId);
+  await settle(300);
+  expect(await here.reads()).toEqual([STILL]);
+  await letsBackIn(here.id);
+  await until(async () => (await here.reads()).length > 1);
+  await allSaid(here);
+  expect(await here.reads()).toEqual([STILL, DONE]);
+  expect(await here.cards()).toEqual(["awaiting_review"]);
+}, 60_000);
