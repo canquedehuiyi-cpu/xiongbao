@@ -433,10 +433,10 @@ test("workspace files handed in with a finished run stay on the card", async () 
 });
 
 /*
- * The turn closes its card first; the group, or the crew whose step it was, closes it again right after
- * with nothing of its own to say.
+ * The group, or the crew whose step it was, closes the card of a turn that has closed it itself, with
+ * nothing of its own to say.
  */
-test("that a turn only said something stays on the card through a later close, and only that does", async () => {
+test("that a turn only said something stays on the card when its entry closes it too, and only then", async () => {
   const words = {
     kind: "deliverable",
     notes: ["这一轮只答了一段话"],
@@ -444,21 +444,16 @@ test("that a turn only said something stays on the card through a later close, a
   };
   const files = { kind: "deliverable", workspaceFiles: ["reports/对比.xlsx"] };
   const closes: [string, unknown, object, unknown][] = [
-    ["a later close with nothing to add", words, {}, words],
+    ["the entry, nothing to add", words, { sameTurn: true }, words],
     [
-      "a later close that hands something in",
+      "the entry, with files",
       words,
-      { deliverableRef: files },
+      { sameTurn: true, deliverableRef: files },
       files,
     ],
-    [
-      "a later turn of its own that left nothing",
-      words,
-      { deliverableRef: null },
-      null,
-    ],
-    ["a later close that failed", words, { failed: true }, null],
-    ["files, as before", files, {}, null],
+    ["the entry, failed", words, { sameTurn: true, failed: true }, null],
+    ["the entry, files before", files, { sameTurn: true }, null],
+    ["a later turn, or the person's own answer", words, {}, null],
   ];
   for (const [index, [when, before, later, after]] of closes.entries()) {
     const runRef = `run-words-${index}-${suite}`;

@@ -2036,6 +2036,7 @@ export function createGroupConversations(deps: {
         tenantId: turn.ownerUserId,
         runRef: runId,
         failed,
+        sameTurn: true,
         ...(deliverableRef ? { deliverableRef } : {}),
         ...(afterDecision ? { keepFailed: true } : {}),
       });

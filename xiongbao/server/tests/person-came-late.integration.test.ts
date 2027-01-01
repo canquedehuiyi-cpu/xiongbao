@@ -924,7 +924,14 @@ async function start(
     answers,
     abort: () => own(() => pipeline.abort({ tenantId: id, runId })),
     handled: () =>
-      own(() => pipeline.resume({ tenantId: id, runId, output: "我处理完了" })),
+      own(() =>
+        pipeline.resume({
+          tenantId: id,
+          runId,
+          output: "我处理完了",
+          byPerson: true,
+        }),
+      ),
     skipped: () =>
       own(async () => {
         await pipeline.skip({ tenantId: id, runId, stepId: "one" });
@@ -1491,6 +1498,13 @@ describe("本人没来，员工用一段话作答", () => {
       ...ANSWERED,
       流程: "awaiting_action",
       写着: wentOnNote(SAYS.交出答复),
+    });
+    // 本人自己做完、点了「我处理完了」：卡上不再写这件活还没有做完。
+    await s.handled();
+    expect(await s.look()).toMatchObject({
+      流程: "done",
+      卡: "awaiting_review",
+      交了: false,
     });
   }, 30_000);
 

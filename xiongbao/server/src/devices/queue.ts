@@ -431,6 +431,8 @@ export function createDeviceQueue(
   });
   const replay = <T>(receipt: ActionReceipt): T => {
     if (receipt.state === "completed") return receipt.output as T;
+    // Taken back while the computer was away: it never got there.
+    if (receipt.dropped) throw new DeviceDeliveryError(ASKED_ACTION_CUT, false);
     throw new DeviceDeliveryError(
       receipt.state === "failed"
         ? "设备拒绝了这项操作，不会重放。"

@@ -735,6 +735,7 @@ export function createPipelineStore(options: {
     runRef: string,
     failed: boolean,
     pipelineRunId?: string,
+    sameTurn?: boolean,
   ) {
     if (!runRef) return;
     await board
@@ -743,6 +744,7 @@ export function createPipelineStore(options: {
         runRef,
         failed,
         ...(pipelineRunId ? { pipelineRunId } : {}),
+        ...(sameTurn ? { sameTurn } : {}),
       })
       .catch(() => undefined);
   }
@@ -2165,6 +2167,8 @@ export function createPipelineStore(options: {
        * driver, so a person's answer is not held open while the crew works through what follows.
        */
       drive?: boolean;
+      /** The person answered for the step themselves (「我处理完了」), not its own turn as it went on. */
+      byPerson?: boolean;
       /** WF7: answer only if the run is still parked on this step, waiting on this child. */
       parked?: { stepId: string; childRunId: string };
     }): Promise<RunOutcome> {
@@ -2255,7 +2259,13 @@ export function createPipelineStore(options: {
         return currentOutcome(input.tenantId, input.runId);
       }
       if (parked.runRef)
-        await closeCard(input.tenantId, parked.runRef, false, input.runId);
+        await closeCard(
+          input.tenantId,
+          parked.runRef,
+          false,
+          input.runId,
+          !input.byPerson,
+        );
       /*
        * Then the rest of the plan, through the same door the first press used.
        *

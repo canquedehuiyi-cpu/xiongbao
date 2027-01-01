@@ -2029,7 +2029,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             deliverableRef:
               answered && onlyTalked
                 ? wordsOnly(events, unsure)
-                : (deliverableRef ?? null),
+                : deliverableRef,
             // A card that failed stays failed until something is done.
             ...(undone ? { keepFailed: true } : {}),
             ...(crewRunId ? { crewStep: { runId: crewRunId, undone } } : {}),

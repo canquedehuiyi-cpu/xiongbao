@@ -280,6 +280,10 @@ test.each(["同事的电脑", "自己的电脑"])(
     // 恢复以后再问，答的还是那一步怎么了。
     await asker.uncut();
     await expect(ask(asleep, "waiting")).rejects.toThrow(notDone);
+    // 电脑后来开着的时候问，也一样：它没收到过，不是它拒绝的。
+    await asleep.open();
+    await expect(ask(asleep, "waiting")).rejects.toThrow(ASKED_ACTION_CUT);
+    expect(asleep.ran).toEqual([]);
   },
 );
 

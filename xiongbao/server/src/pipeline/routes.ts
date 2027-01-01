@@ -181,6 +181,7 @@ export function createPipelineRoutes(
           runId: context.req.param("runId"),
           ...(output === undefined ? {} : { output }),
           ...(error === undefined ? {} : { error }),
+          byPerson: true,
         }),
       );
     } catch (caught) {
