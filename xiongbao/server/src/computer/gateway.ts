@@ -517,7 +517,8 @@ export interface ComputerGateway {
    * computer holds one of its own.
    */
   tokenFor(seat: ComputerSeat): string | undefined;
-  locate(seat: ComputerSeat): Promise<string>;
+  /** `viewerId`: for the screen this person is shown, which is not always where the Bot works (`machineOf`). */
+  locate(seat: ComputerSeat, viewerId?: string): Promise<string>;
   status(seat: ComputerSeat): Promise<ComputerStatus>;
   /**
    * Whether this gateway keeps a frame of every page its `navigate` opens for a tool call, so the
@@ -531,8 +532,14 @@ export interface ComputerGateway {
   screenshot(
     seat: ComputerSeat,
     signal?: AbortSignal,
+    viewerId?: string,
   ): Promise<ScreenshotResult>;
-  snapshot(seat: ComputerSeat, signal?: AbortSignal): Promise<SnapshotResult>;
+  /** `requestId`: the page as the person left it when they handed back, on the machine they did that on. */
+  snapshot(
+    seat: ComputerSeat,
+    signal?: AbortSignal,
+    requestId?: string,
+  ): Promise<SnapshotResult>;
   read(seat: ComputerSeat, signal?: AbortSignal): Promise<ReadResult>;
   navigate(
     seat: ComputerSeat,
@@ -771,7 +778,12 @@ export interface ComputerGateway {
    * desktop. For what a surface tells the model; it decides nothing.
    */
   machine(): "workspace" | "device";
-  control(seat: ComputerSeat, requestId?: string): Promise<ControlState>;
+  /** With no `requestId`, what the screen this person (`viewerId`) is shown has to say. */
+  control(
+    seat: ComputerSeat,
+    requestId?: string,
+    viewerId?: string,
+  ): Promise<ControlState>;
   /** `source` is `manual` for a person taking the wheel themselves; the Bot's own requests are `model`. */
   requestHelp(
     seat: ComputerSeat,
@@ -1106,7 +1118,10 @@ export function createComputerGateway(
    * Not the navigation check. That one refuses private hosts, which is the right answer for where a
    * Bot may browse and the wrong one here, where loopback is the normal case.
    */
-  async function locate(seat: ComputerSeat): Promise<string> {
+  async function locate(
+    seat: ComputerSeat,
+    viewerId?: string,
+  ): Promise<string> {
     /*
      * A device answers for itself.
      *
@@ -1114,7 +1129,7 @@ export function createComputerGateway(
      * hosts the machine, so there is no container to locate, and the person's own computer is where
      * the action belongs. A device is a per-Bot option, so it is asked for by the seat's Bot.
      */
-    const device = await options.resolveDevice?.(seat.botId);
+    const device = await machineOf(seat, viewerId);
     if (device) return runnerAddress(device);
     /*
      * Locating a hosted computer creates it, or wakes one that was put away, and that is paid for. Asked
@@ -1149,6 +1164,25 @@ export function createComputerGateway(
   }
 
   /**
+   * The machine this Bot's call goes to in device mode, or the one whose screen `viewerId` is shown.
+   *
+   * With two of a person's computers at work, the Bot may be waiting for them on one while it goes on with
+   * something else on the other. The page asks by the Bot alone, so what it shows (who has the wheel, the
+   * picture, the live screen) is answered for one machine, the same one each time: where they are wanted.
+   */
+  async function machineOf(
+    seat: ComputerSeat,
+    viewerId?: string,
+  ): Promise<{ tenantId: string; deviceId: string } | null> {
+    const atWork = (await options.resolveDevice?.(seat.botId)) ?? null;
+    if (!atWork || viewerId === undefined) return atWork;
+    return (
+      options.deviceTakeovers?.shownTo(atWork.tenantId, seat.botId, viewerId) ??
+      atWork
+    );
+  }
+
+  /**
    * The machine whose takeover state answers this Bot's handovers, or null for a container.
    *
    * Only with a takeover registry: without one a device-mode gateway keeps the old behaviour of
@@ -1157,9 +1191,10 @@ export function createComputerGateway(
   async function takeoverTarget(
     seat: ComputerSeat,
     requestId?: string,
+    viewerId?: string,
   ): Promise<{ tenantId: string; deviceId: string } | null> {
     if (!options.deviceTakeovers || !options.resolveDevice) return null;
-    const fallback = await options.resolveDevice(seat.botId);
+    const fallback = await machineOf(seat, viewerId);
     if (requestId && fallback) {
       const owner = options.deviceTakeovers.targetFor(
         fallback.tenantId,
@@ -1175,9 +1210,10 @@ export function createComputerGateway(
     seat: ComputerSeat,
     path: string,
     signal?: AbortSignal,
+    viewerId?: string,
   ): Promise<T> {
     return transport.call<T>(
-      ...route(seat, await locate(seat)),
+      ...route(seat, await locate(seat, viewerId)),
       path,
       undefined,
       signal,
@@ -1369,8 +1405,9 @@ export function createComputerGateway(
   async function screenshot(
     seat: ComputerSeat,
     signal?: AbortSignal,
+    viewerId?: string,
   ): Promise<ScreenshotResult> {
-    return get<ScreenshotResult>(seat, "/screenshot", signal);
+    return get<ScreenshotResult>(seat, "/screenshot", signal, viewerId);
   }
 
   /**
@@ -1386,8 +1423,11 @@ export function createComputerGateway(
   async function snapshot(
     seat: ComputerSeat,
     signal?: AbortSignal,
+    requestId?: string,
   ): Promise<SnapshotResult> {
-    const base = await locate(seat);
+    // Not looked up by the task: it may have been so long that nothing remembers where that one works.
+    const handedBack = requestId ? await takeoverTarget(seat, requestId) : null;
+    const base = handedBack ? runnerAddress(handedBack) : await locate(seat);
     /*
      * Which run this is, asked before the page is drawn rather than after it.
      *
@@ -2924,7 +2964,12 @@ export function createComputerGateway(
       toolCallId?: string,
       source?: RequestHelpSource,
     ) {
-      const device = await takeoverTarget(seat);
+      // A person takes the wheel of the screen in front of them; the Bot asks where it is at work.
+      const device = await takeoverTarget(
+        seat,
+        undefined,
+        source === "manual" ? actor.id : undefined,
+      );
       const state = device
         ? (options.deviceTakeovers as DeviceTakeovers).request(
             device,
@@ -3022,8 +3067,9 @@ export function createComputerGateway(
     async control(
       seat: ComputerSeat,
       requestId?: string,
+      viewerId?: string,
     ): Promise<ControlState> {
-      const device = await takeoverTarget(seat, requestId);
+      const device = await takeoverTarget(seat, requestId, viewerId);
       if (device)
         return (options.deviceTakeovers as DeviceTakeovers).state(
           device,

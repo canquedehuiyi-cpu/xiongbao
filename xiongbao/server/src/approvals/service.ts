@@ -302,8 +302,16 @@ export type ApprovalResumeDependencies = {
     became: ActionBecame,
     decidedAt: Date | null,
   ): Promise<string | null>;
-  /** Resolve the target again and recheck current policy/grants; never trust approval as authority. */
-  validate(action: ApprovalAction): Promise<ApprovalAction>;
+  /**
+   * Resolve the target again and recheck current policy/grants; never trust approval as authority.
+   * `askedAt` is when the request was made, which is what the person's answer is about; `decidedAt` is when
+   * they answered.
+   */
+  validate(
+    action: ApprovalAction,
+    askedAt: Date,
+    decidedAt: Date | null,
+  ): Promise<ApprovalAction>;
   execute(action: ApprovalAction): Promise<unknown>;
   /** Persist this deterministic tool result and resume its canonical conversation. */
   continue(input: {
@@ -1505,7 +1513,11 @@ export function createApprovalService(
           let refusal: string | undefined;
           try {
             current = await approvedDecision.run(decisionOf(request), () =>
-              dependencies.validate(request.action),
+              dependencies.validate(
+                request.action,
+                request.createdAt,
+                request.decidedAt,
+              ),
             );
             if (
               current.actorId !== ownerUserId ||

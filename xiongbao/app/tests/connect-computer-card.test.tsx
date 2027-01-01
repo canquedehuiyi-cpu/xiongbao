@@ -89,6 +89,12 @@ let silent: string | undefined;
 let notHere: "gone" | "theirs" | undefined;
 /** 「用这一台」带了什么去问。 */
 let told: unknown[] = [];
+/** 设备模式里这段对话用的是哪一台、几步在等哪一台；没有就是旧服务器，没有这个接口。 */
+let conversationUses:
+  | { uses: string | null; waiting: Record<string, number> }
+  | undefined;
+/** 问这段对话用哪一台的先不回话，等到放行。 */
+let usesHeld: Promise<void> | undefined;
 /** 他在卡片上选了什么，告诉过服务器的。 */
 let saidOnCard: unknown[] = [];
 /** 说选了什么的那一次先不回话，等到放行。 */
@@ -108,6 +114,8 @@ beforeEach(() => {
   silent = undefined;
   notHere = undefined;
   told = [];
+  conversationUses = undefined;
+  usesHeld = undefined;
   saidOnCard = [];
   cardsHeld = undefined;
   window.open = ((url: string) => {
@@ -137,6 +145,12 @@ beforeEach(() => {
           teamRules: [],
           questions: [],
         });
+      if (path.includes("/api/devices/conversations/")) {
+        await usesHeld;
+        return conversationUses
+          ? Response.json(conversationUses)
+          : Response.json({ error: "Not found" }, { status: 404 });
+      }
       if (init?.method === "DELETE") {
         devices = devices.filter((device) => !path.endsWith(`/${device.id}`));
         return Response.json({ ok: true });
@@ -384,7 +398,11 @@ test("an older card, and one in a group, never speak for the person", async () =
  * 接着做，只能是因为他选的那台连上了：选了别的、或者点了「暂不」以后，旧电脑上线不替他接着做。
  */
 
-const old = { ...laptop, pairedAt: "2026-12-01T00:00:00.000Z" };
+/** Of this year: the card leaves the year out then. */
+const old = {
+  ...laptop,
+  pairedAt: `${new Date().getFullYear()}-12-01T00:00:00.000Z`,
+};
 const fresh = {
   id: "d2",
   deviceId: "desktop-2",
@@ -885,6 +903,96 @@ test("the one employees use is away and another is on: it does not move by itsel
   await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
   expect(uses()).toEqual(["POST /api/devices/d1/use"]);
   expect(view.container.textContent).toContain("「我的笔记本」连接好了");
+});
+
+test("where each conversation has a computer of its own and it is not known which, none that is on is taken for it: each by its name, and that only this one changes is said", async () => {
+  // Device mode: the server does not say which one is used, and the card is only drawn while it is away.
+  devices = [
+    { ...old, online: true },
+    { ...fresh, online: false },
+  ];
+  const view = draw(place(), "device");
+  await view.findByText(/现在连着的有「我的笔记本」，不会自己换过去。/);
+  expect(view.container.textContent).toContain("这件事要用到你的电脑");
+  await view.findByText(/只换这段对话里的事，其他对话不变。/);
+  expect(view.asked).toEqual([]);
+  // The one that was away is back: whichever they press, and nothing before that.
+  await view.read([
+    { ...old, online: true },
+    { ...fresh, online: true },
+  ]);
+  await view.findByRole("button", { name: "用「我的笔记本」继续" });
+  expect(view.asked).toEqual([]);
+  expect(uses()).toEqual([]);
+  await view.user.click(view.getByRole("button", { name: "用「新电脑」继续" }));
+  await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
+  expect(uses()).toEqual(["POST /api/devices/d2/use"]);
+  expect(view.container.textContent).toContain("「新电脑」连接好了");
+});
+
+test("this conversation's own computer is away: which one, how many steps are given up, and only then a button", async () => {
+  devices = [
+    { ...old, online: false },
+    { ...fresh, online: true },
+  ];
+  conversationUses = { uses: "d1", waiting: { d1: 3 } };
+  let release = () => {};
+  usesHeld = new Promise((resolve) => {
+    release = resolve;
+  });
+  const view = draw(place(), "device");
+  await view.findByText(/现在连着的有「新电脑」/);
+  // Not before it is known what a press gives up.
+  expect(view.queryByRole("button", { name: /继续/ })).toBeNull();
+  release();
+  const go = await view.findByRole("button", { name: "改用「新电脑」继续" });
+  const text = view.container.textContent ?? "";
+  expect(text).toContain("这段对话用的是「我的笔记本」，它现在不在线。");
+  expect(text).toContain("只换这段对话里的事，其他对话不变。");
+  expect(text).toContain(
+    "这段对话里有 3 步在等「我的笔记本」。用别的电脑接着做，这几步就作废，不会再做。",
+  );
+  expect(uses()).toEqual([]);
+  await view.user.click(go);
+  await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
+  expect(uses()).toEqual(["POST /api/devices/d2/use"]);
+  // Gone on: there is nothing left to warn of.
+  expect(view.container.textContent).not.toContain("就作废");
+});
+
+test("this conversation's own computer is back: it goes on there, and nothing is said to be given up", async () => {
+  devices = [
+    { ...old, online: false },
+    { ...fresh, online: true },
+  ];
+  conversationUses = { uses: "d1", waiting: { d1: 1 } };
+  const view = draw(place(), "device");
+  await view.findByRole("button", { name: "改用「新电脑」继续" });
+  await view.read([
+    { ...old, online: true },
+    { ...fresh, online: true },
+  ]);
+  await view.user.click(
+    await view.findByRole("button", { name: "继续刚才的事" }),
+  );
+  expect(view.container.textContent).not.toContain("就作废");
+  await waitFor(() => expect(view.asked).toEqual([COMPUTER_READY_MESSAGE]));
+  expect(uses()).toEqual(["POST /api/devices/d1/use"]);
+});
+
+test("steps wait for several computers: whichever goes on, those for the others are given up", async () => {
+  const third = { id: "d3", deviceId: "laptop-3", name: "第三台" };
+  devices = [
+    // Connected before the other one: the last connected is named first.
+    { ...old, pairedAt: "2026-12-01T00:00:00.000Z", online: false },
+    { ...fresh, online: false },
+    { ...third, online: true },
+  ];
+  conversationUses = { uses: "d1", waiting: { d1: 2, d2: 1 } };
+  const view = draw(place(), "device");
+  await view.findByText(
+    "这段对话里有 1 步在等「新电脑」、2 步在等「我的笔记本」。用哪一台接着做，等其他电脑的就作废，不会再做。",
+  );
 });
 
 test("or it comes back, and the task goes on there", async () => {

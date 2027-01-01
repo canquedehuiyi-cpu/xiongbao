@@ -144,6 +144,8 @@ export type HandoffDesk = {
     /** The Bot being addressed, as the model named it. */
     target: string;
     envelope: HandoffEnvelope;
+    /** When the person allowed this hop, where they were asked about it. */
+    allowedAt?: Date;
   }) => Promise<HandoffOutcome>;
   /**
    * What the tool answers when the Bot it names is the one asking, or null for any other Bot.
@@ -293,7 +295,7 @@ export function createHandoffDesk(options: {
         return null;
       }
     },
-    async send({ from, target, envelope }) {
+    async send({ from, target, envelope, allowedAt }) {
       const task = envelope.task?.trim() ?? "";
       if (!task) {
         return refuse(
@@ -486,6 +488,7 @@ export function createHandoffDesk(options: {
            */
           depth: depth + 1,
           ...(from.initiator ? { initiator: from.initiator } : {}),
+          ...(allowedAt ? { allowedAt: allowedAt.toISOString() } : {}),
           /*
            * The asking Bot's display name, resolved here against the same roster the target was.
            *

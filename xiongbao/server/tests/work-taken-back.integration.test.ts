@@ -8,7 +8,7 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import type { AuditInitiator } from "@xiongbao/toolkit/initiator";
-import { eq, like, sql } from "drizzle-orm";
+import { eq, like, type SQL, sql } from "drizzle-orm";
 import { Observable } from "rxjs";
 import { createActivityStore } from "../src/activity/activity";
 import { auditRoutineStore } from "../src/admin/controls";
@@ -26,7 +26,14 @@ import {
   type ApprovalContinuation,
   withApprovalContext,
 } from "../src/approvals/types";
-import { carriedOnBy, goesOn, handoffInitiator } from "../src/audit";
+import {
+  carriedOnBy,
+  createAuditStore,
+  goesOn,
+  handoffInitiator,
+  PERSON_INITIATOR,
+  recordAuditEvent,
+} from "../src/audit";
 import {
   automationFiringInitiator,
   firingOfInitiator,
@@ -37,6 +44,7 @@ import { createThreadIdentity } from "../src/channels/thread-identity";
 import {
   askedFrom,
   computerActionIdentity,
+  noteCameBack,
 } from "../src/computer/action-identity";
 import { personSeat } from "../src/computer/computer-key";
 import { createComputerGateway } from "../src/computer/gateway";
@@ -44,12 +52,14 @@ import { createHeadlessComputerTools } from "../src/computer/headless-tools";
 import { createRunnerTransport } from "../src/computer/runner-transport";
 import { createDatabase } from "../src/db/client";
 import {
+  agentProfiles,
   agents,
   automationFirings,
   automations,
   automationTriggers,
   groupTaskRuns,
   intelligenceChannelMappings,
+  registeredDevices,
   responsibilities,
   routines as routineRows,
   tasks,
@@ -77,6 +87,7 @@ import { heartbeatInitiator } from "../src/heartbeat/runner";
 import { createHeartbeatStore } from "../src/heartbeat/store";
 import { GROUP_RUN_PREFIX } from "../src/pipeline/initiator";
 import { createPipelineStore } from "../src/pipeline/store";
+import { restoreTenant, suspendTenant } from "../src/platform/store";
 import { callTool, useRoutineTools } from "../src/plugins/builtin-routines";
 import { createResponsibilityStore } from "../src/responsibilities/store";
 import { responsibilityTools } from "../src/responsibilities/tools";
@@ -87,8 +98,11 @@ import { runAsTenant } from "../src/tenant/context";
 import {
   CALLED_OFF,
   type CalledOff,
+  calledOff,
+  chosenFor,
   momentAgo,
   notGoneOn,
+  toldIn,
 } from "../src/threads/called-off";
 import { createLocalThreadPlatform } from "../src/threads/local-platform";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
@@ -112,6 +126,8 @@ const runner = new PostgresAgentRunner(database);
 const results = createQueuedResultNotices({
   queue,
   post: createThreadResultPoster({ database, runner }),
+  toldIn: (tenantId, threadId) =>
+    runAsTenant(tenantId, () => toldIn(database, tenantId, threadId)),
 });
 const tell = async (computers: DispatchTarget[]) => {
   for (const computer of computers) await results.announce(computer);
@@ -277,8 +293,7 @@ async function world(name: string) {
       ),
     );
   };
-  /** What the conversation was told of the commands it had queued. */
-  const told = (threadId = made.threadId, person = tenant) =>
+  const said = (threadId: string, person: string, opening: string) =>
     runAsTenant(person, async () => {
       await runner.hydrate();
       return runner
@@ -286,10 +301,16 @@ async function world(name: string) {
         .filter(
           (message: Message) =>
             message.role === "assistant" &&
-            String(message.content).startsWith("之前排队的"),
+            String(message.content).startsWith(opening),
         )
         .map((message) => String(message.content));
     });
+  /** What the conversation was told of the commands it had queued. */
+  const told = (threadId = made.threadId, person = tenant) =>
+    said(threadId, person, "之前排队的");
+  /** What it was told of those a colleague had queued, whom it had handed something to. */
+  const toldOfColleague = () =>
+    said(made.threadId, tenant, "交给同事做的那件事里");
   /** A turn of this conversation that has begun, and the card it works on. */
   const turn = (threadId = made.threadId, agentId = made.botId) =>
     as(async () => {
@@ -371,6 +392,7 @@ async function world(name: string) {
     comesOnline,
     asks,
     told,
+    toldOfColleague,
     turn,
     card,
     back,
@@ -1238,6 +1260,39 @@ for (const [what, { why, given, turns, asBefore }] of Object.entries(
     expect(here.ran).toEqual(["echo again"]);
   });
 
+  test(`a ${what} switched off: what it had asked to hand over is done by the colleague only if they allowed it afterwards`, async () => {
+    const here = await world(`allowed-${what.replace(/\W/g, "")}`);
+    const { id, by } = await given(here);
+    const runId = await here.turn();
+    const allows = async () => {
+      await settle(2);
+      const at = await here.as(() => momentAgo(database, 0));
+      await settle(2);
+      return new Date(at).toISOString();
+    };
+    const colleague = async (command: string, allowedAt: string) => {
+      const { runId: turn, ...scratch } = await handedOver(
+        here,
+        here.beside.botId,
+        { runId, allowedAt, sentAt: new Date() },
+      );
+      return outcome(
+        here.asks(command, {
+          in: scratch,
+          by: handoffInitiator(here.botId, by),
+          runId: turn,
+        }),
+      );
+    };
+    const before = await allows();
+    await here.as(() => turns(here, id, false));
+    expect(await colleague("echo too-late", before)).toBe(notDone(why));
+    expect(await colleague("echo after-all", await allows())).toBe("queued");
+    here.comesOnline();
+    await poll(async () => (await queue.pending(here.target)) === 0);
+    expect(here.ran).toEqual(["echo after-all"]);
+  });
+
   test(`a ${what} switched off here and on again by an older server: what it asks for since is done`, async () => {
     const here = await world(`before-${what.replace(/\W/g, "")}`);
     const { id, by } = await given(here);
@@ -1252,6 +1307,7 @@ for (const [what, { why, given, turns, asBefore }] of Object.entries(
     };
     await here.asks("echo while-away", next);
     here.comesOnline();
+    await poll(async () => (await queue.pending(here.target)) === 0);
     await here.asks("echo there", next);
     await poll(async () => (await queue.pending(here.target)) === 0);
     expect(here.ran).toEqual(["echo while-away", "echo there"]);
@@ -1728,6 +1784,23 @@ test("a subagent waited for the person on the spot, who paused and resumed the e
   );
 });
 
+test("two subagents waited for the person on the spot, and the earlier hand-back is heard of last: the turn that sent them out goes on", async () => {
+  const here = await world("spot-two-subagents");
+  const runId = await here.turn();
+  const earlier = new Date().toISOString();
+  await settle(5);
+  await here.back.pause();
+  await here.back.resume();
+  await settle(5);
+  noteCameBack(runId, new Date().toISOString());
+  noteCameBack(runId, earlier);
+  expect(await outcome(here.asks("echo sent-them-out", { runId }))).toBe(
+    "queued",
+  );
+  await here.back.pause();
+  expect(await outcome(here.asks("echo paused", { runId }))).not.toBe("queued");
+});
+
 for (const way of ["stop", "later", "pause"] as const)
   test(`a step approved after they had handed back on the spot and then said ${way}: it is done`, async () => {
     const here = await world(`spot-approved-${way}`);
@@ -1912,6 +1985,7 @@ test("「停止」 that gets here only once the next turn has begun takes back t
   );
   await here.asks("echo next-too", { runId: next });
   here.comesOnline();
+  await poll(async () => (await queue.pending(here.target)) === 0);
   await here.asks("echo next-there", { runId: next });
   await poll(async () => (await queue.pending(here.target)) === 0);
   expect(here.ran).toEqual(["echo next", "echo next-too", "echo next-there"]);
@@ -2024,6 +2098,509 @@ test("「暂不」 and another computer picked leave alone what is asked for aft
   here.comesOnline();
   await poll(() => here.ran.length > 0);
   expect(here.ran).toEqual(["echo later"]);
+});
+
+test("another computer picked in one conversation: what waited there for the old one is not done, and what the others of the same employee wait for is", async () => {
+  const here = await world("moved-here");
+  const second = { botId: here.botId, threadId: randomUUID() };
+  await here.as(() =>
+    database.insert(threads).values({
+      id: second.threadId,
+      agentId: here.botId,
+      messagesSnapshot: [],
+    }),
+  );
+  const pick = (deviceId: string) =>
+    store.goesOn(here.tenant, {
+      card: `card-${deviceId}`,
+      conversation: here.channelId,
+      deviceId,
+      choose: false,
+      byItself: false,
+    });
+  const runId = await here.turn();
+  const theirs = {
+    in: second,
+    runId: await here.turn(second.threadId),
+  };
+  await here.asks("echo asked-here", { runId });
+  await here.asks("echo elsewhere", theirs);
+  await here.asks("echo beside", { in: here.beside });
+  await pick("new");
+  // Told at once, not when the old one comes back, which may be never.
+  await poll(async () => (await here.told()).length === 1);
+  expect(await here.told()).toEqual([voided("echo asked-here", "moved")]);
+  // Asked for before, and only now on its way to the old one.
+  expect(await outcome(here.asks("echo on-its-way", { runId }))).toBe(
+    notDone("moved"),
+  );
+  expect(await outcome(here.asks("echo elsewhere-too", theirs))).toBe("queued");
+  // Picked again, that turn goes on there.
+  await pick(here.target.deviceId);
+  expect(await outcome(here.asks("echo back", { runId }))).toBe("queued");
+  here.comesOnline();
+  await poll(async () => (await queue.pending(here.target)) === 0);
+  expect(here.ran).toEqual([
+    "echo elsewhere",
+    "echo beside",
+    "echo elsewhere-too",
+    "echo back",
+  ]);
+  expect(
+    (await here.told(second.threadId)).filter((line) => line.includes("作废")),
+  ).toEqual([]);
+});
+
+/**
+ * Something this conversation handed to a colleague, who works on it in a thread nobody is shown. `to`: an
+ * employee somebody else shares.
+ */
+async function handedOver(
+  { as, beside, tenant, threadId, turn }: World,
+  to = beside.botId,
+  by?: Parameters<typeof board.opened>[0]["handedOnBy"],
+) {
+  const scratch = { botId: to, threadId: randomUUID() };
+  await as(() =>
+    database.insert(threads).values({
+      id: scratch.threadId,
+      agentId: scratch.botId,
+      messagesSnapshot: [],
+    }),
+  );
+  const runId = await turn(scratch.threadId, scratch.botId);
+  await as(() =>
+    board.opened({
+      tenantId: tenant,
+      title: "交给同事的活",
+      executorAgentId: scratch.botId,
+      source: "handoff",
+      channelRef: threadId,
+      runRef: runId,
+      ...(by ? { handedOnBy: by } : {}),
+    }),
+  );
+  return { ...scratch, runId };
+}
+
+test("another computer picked where something was handed to a colleague: what the colleague waits for goes along, and is told where it was asked for", async () => {
+  const here = await world("moved-handed-over");
+  const { runId, ...scratch } = await handedOver(here);
+  const pick = (deviceId: string) =>
+    store.goesOn(here.tenant, {
+      card: `card-${deviceId}`,
+      conversation: here.channelId,
+      deviceId,
+      choose: false,
+      byItself: false,
+    });
+  const before = { in: scratch, runId };
+  await here.asks("echo handed-over", before);
+  await here.asks("echo beside", { in: here.beside });
+  await pick("new");
+  await poll(async () => (await here.told(scratch.threadId)).length === 1);
+  await poll(async () => (await here.toldOfColleague()).length === 1);
+  expect(await here.toldOfColleague()).toEqual([
+    `交给同事做的那件事里，${voided("echo handed-over", "moved")}`,
+  ]);
+  expect(await outcome(here.asks("echo on-its-way", before))).toBe(
+    notDone("moved"),
+  );
+  await pick(here.target.deviceId);
+  expect(await outcome(here.asks("echo back", before))).toBe("queued");
+  here.comesOnline();
+  await poll(async () => (await queue.pending(here.target)) === 0);
+  expect(here.ran).toEqual(["echo beside", "echo back"]);
+});
+
+test("「暂不」 where something was handed to a colleague: what they wait for and their next step are not done, and what is handed over afterwards is", async () => {
+  const here = await world("later-handed-over");
+  const { runId, ...scratch } = await handedOver(here);
+  const before = { in: scratch, runId };
+  await here.asks("echo handed-over", before);
+  await here.asks("echo beside", { in: here.beside });
+  await here.back.later();
+  await poll(async () => (await here.toldOfColleague()).length === 1);
+  expect(await here.toldOfColleague()).toEqual([
+    `交给同事做的那件事里，${voided("echo handed-over", "declined")}`,
+  ]);
+  expect(await outcome(here.asks("echo on-its-way", before))).toBe(
+    notDone("declined"),
+  );
+  here.comesOnline();
+  await poll(async () => (await queue.pending(here.target)) === 0);
+  expect(await outcome(here.asks("echo next", before))).toBe(
+    notDone("declined"),
+  );
+  const { runId: afterwards, ...again } = await handedOver(here);
+  await here.asks("echo afterwards", { in: again, runId: afterwards });
+  expect(here.ran).toEqual(["echo beside", "echo afterwards"]);
+});
+
+for (const how of ["「暂不」", "a pause, over by then,"])
+  test(`${how} after something was handed over and before the colleague begins: nothing of it is done on the computer`, async () => {
+    const why = how === "「暂不」" ? "declined" : "paused";
+    const here = await world(`before-begun-${why}`);
+    const { beside } = here;
+    const by = { runId: await here.turn() };
+    if (why === "declined") await here.back.later();
+    else {
+      const lifecycle = createBotLifecycleStore(database);
+      await here.as(() => lifecycle.pause(here.tenant, beside.botId));
+      await here.as(() => lifecycle.resume(here.tenant, beside.botId));
+    }
+    const { runId, ...colleague } = await handedOver(here, beside.botId, by);
+    const asked = { in: colleague, runId };
+    expect(await outcome(here.asks("echo away", asked))).toBe(notDone(why));
+    here.comesOnline();
+    expect(await outcome(here.asks("echo there", asked))).toBe(notDone(why));
+    // Nor by whoever that colleague asks in turn.
+    const nested = { ...here, threadId: colleague.threadId };
+    const third = await handedOver(nested, beside.botId, {
+      runId,
+    });
+    expect(
+      await outcome(here.asks("echo third", { in: third, runId: third.runId })),
+    ).toBe(notDone(why));
+    expect(here.ran).toEqual([]);
+    // They allow a step of it now: that, and what its turn goes on with, they want.
+    const at = await here.as(() => momentAgo(database, 0));
+    await here.asks("echo allowed", {
+      ...asked,
+      by: carriedOnBy({ kind: "person" }, { at }),
+    });
+    const next = await handedOver(nested, beside.botId, {
+      runId,
+      resumed: { at },
+    });
+    await here.asks("echo handed on", { in: next, runId: next.runId });
+    // And so they do what they ask for from now on.
+    const again = await handedOver(here, beside.botId, {
+      runId: await here.turn(),
+    });
+    await here.asks("echo afterwards", { in: again, runId: again.runId });
+    expect(here.ran).toEqual([
+      "echo allowed",
+      "echo handed on",
+      "echo afterwards",
+    ]);
+  });
+
+for (const whose of ["their own", "somebody else's, who did that"])
+  test(`a colleague, ${whose}, paused and back at work before they are sent something, in the middle of the turn that sends it: it is done`, async () => {
+    const shared = whose !== "their own";
+    const here = await world(`paused-before-${shared}`);
+    const theirs = shared ? await world("pauses-before") : here;
+    if (shared)
+      await theirs.as(() =>
+        database
+          .update(agentProfiles)
+          .set({ visibility: "public" })
+          .where(eq(agentProfiles.agentId, theirs.beside.botId)),
+      );
+    const { botId } = theirs.beside;
+    const turn = await here.turn();
+    const pauses = async () => {
+      const lifecycle = createBotLifecycleStore(database);
+      await theirs.as(() => lifecycle.pause(theirs.tenant, botId));
+      await theirs.as(() => lifecycle.resume(theirs.tenant, botId));
+    };
+    const sent = async () =>
+      new Date(await here.as(() => momentAgo(database, 0)));
+    const begins = async (sentAt: Date) => {
+      const { runId, ...colleague } = await handedOver(here, botId, {
+        runId: turn,
+        sentAt,
+      });
+      return { in: colleague, runId, person: here.tenant };
+    };
+    theirs.comesOnline();
+    await pauses();
+    await settle(2);
+    const asked = await begins(await sent());
+    await theirs.asks("echo sent after", asked);
+    // And one from after they were sent it is about it, also where it is over when they begin.
+    const before = await sent();
+    await settle(2);
+    await pauses();
+    expect(
+      await outcome(theirs.asks("echo sent before", await begins(before))),
+    ).toBe(notDone(shared ? "withdrawn" : "paused"));
+    expect(theirs.ran).toEqual(["echo sent after"]);
+  });
+
+/*
+ * Allowed, it may have to wait its turn: another approval of the same conversation is still gone on with. A
+ * pause in between is about what they allowed, as the one right after it is. Whose employee it is never said
+ * anything about it, and had them back at work before they were sent it.
+ */
+for (const pauses of ["the one who allowed it", "the employee's owner"])
+  test(`a hand-over they allowed waits before it is sent, and ${pauses} pauses the colleague meanwhile, over by then`, async () => {
+    const own = pauses === "the one who allowed it";
+    const here = await world(`allowed-waits-${own}`);
+    const theirs = await world(`allowed-waits-for-${own}`);
+    await theirs.as(() =>
+      database
+        .update(agentProfiles)
+        .set({ visibility: "public" })
+        .where(eq(agentProfiles.agentId, theirs.beside.botId)),
+    );
+    const now = async () =>
+      new Date(await here.as(() => momentAgo(database, 0)));
+    const turn = await here.turn();
+    const allowed = await now();
+    await settle(2);
+    const lifecycle = createBotLifecycleStore(database);
+    const by = own ? here : theirs;
+    const colleagues = [
+      theirs.beside.botId,
+      ...(own ? [here.beside.botId] : []),
+    ];
+    for (const botId of colleagues) {
+      await by.as(() => lifecycle.pause(by.tenant, botId));
+      await by.as(() => lifecycle.resume(by.tenant, botId));
+    }
+    await settle(2);
+    const sentAt = await now();
+    theirs.comesOnline();
+    here.comesOnline();
+    for (const botId of colleagues) {
+      const does = async (what: string, allowedAt?: Date) => {
+        const { runId, ...colleague } = await handedOver(here, botId, {
+          runId: turn,
+          sentAt,
+          ...(allowedAt ? { allowedAt: allowedAt.toISOString() } : {}),
+        });
+        const where = botId === here.beside.botId ? here : theirs;
+        return outcome(
+          where.asks(what, { in: colleague, runId, person: here.tenant }),
+        );
+      };
+      const said = await does("echo allowed", allowed);
+      if (own) expect(said).toBe(notDone("paused"));
+      // Nobody was asked about this one: they were back at work before they were sent it.
+      await does("echo not asked");
+    }
+    const ran = own ? ["echo not asked"] : ["echo allowed", "echo not asked"];
+    expect(theirs.ran).toEqual(ran);
+    expect(here.ran).toEqual(own ? ran : []);
+  });
+
+for (const how of ["answered before it", "nobody came back to"])
+  test(`「暂不」, and a turn that goes on later, ${how}, hands something over: not done on the computer`, async () => {
+    const here = await world(`later-goes-on-${how.slice(0, 3)}`);
+    const first = await here.turn();
+    const at = await here.as(() => momentAgo(database, 0));
+    await here.back.later();
+    here.comesOnline();
+    const { runId, ...colleague } = await handedOver(here, here.beside.botId, {
+      runId: await here.turn(),
+      resumed: how.startsWith("answered") ? { at } : { turn: first },
+    });
+    expect(
+      await outcome(here.asks("echo next", { in: colleague, runId })),
+    ).toBe(notDone("declined"));
+    expect(here.ran).toEqual([]);
+  });
+
+test("「暂不」, and then going on with the same computer, before the colleague begins: it is done", async () => {
+  const here = await world("later-and-on");
+  const by = { runId: await here.turn() };
+  await here.back.later();
+  await store.goesOn(here.tenant, {
+    card: "card-again",
+    conversation: here.channelId,
+    deviceId: here.target.deviceId,
+    choose: false,
+    byItself: false,
+  });
+  here.comesOnline();
+  const { runId, ...colleague } = await handedOver(here, here.beside.botId, by);
+  await here.asks("echo goes-on", { in: colleague, runId });
+  expect(here.ran).toEqual(["echo goes-on"]);
+});
+
+for (const how of ["another of their own computers", "「暂不」"])
+  test(`handed to an employee somebody else shares, and then ${how} in the conversation: what is done on the other person's computer goes on`, async () => {
+    const name = how === "「暂不」" ? "later" : "moved";
+    const here = await world(`shared-${name}`);
+    const theirs = await world(`shares-${name}`);
+    await theirs.as(() =>
+      database
+        .update(agentProfiles)
+        .set({ visibility: "public" })
+        .where(eq(agentProfiles.agentId, theirs.botId)),
+    );
+    const { runId, ...scratch } = await handedOver(here, theirs.botId);
+    const asked = { in: scratch, runId, person: here.tenant };
+    await theirs.asks("echo waits", asked);
+    if (name === "later") await here.back.later();
+    else
+      await store.goesOn(here.tenant, {
+        card: "card-new",
+        conversation: here.channelId,
+        deviceId: "new",
+        choose: false,
+        byItself: false,
+      });
+    expect(await queue.pending(theirs.target)).toBe(1);
+    theirs.comesOnline();
+    await poll(async () => (await queue.pending(theirs.target)) === 0);
+    await theirs.asks("echo next", asked);
+    expect(theirs.ran).toEqual(["echo waits", "echo next"]);
+  });
+
+test("handed to an employee somebody else shares, whose account is disabled and enabled again: whoever handed it over reads that it was not done, and nothing of that account", async () => {
+  const here = await world("shared-out");
+  const theirs = await world("shares-out");
+  await theirs.as(() =>
+    database
+      .update(agentProfiles)
+      .set({ visibility: "public" })
+      .where(eq(agentProfiles.agentId, theirs.botId)),
+  );
+  const { runId, ...scratch } = await handedOver(here, theirs.botId);
+  await theirs.asks("echo waits", {
+    in: scratch,
+    runId,
+    person: here.tenant,
+  });
+  await suspendTenant(database, theirs.tenant, { id: "boss" });
+  await runAsTenant("platform", () =>
+    recordAuditEvent(createAuditStore(database), {
+      eventType: "platform.tenant_suspended",
+      targetType: "person",
+      targetId: theirs.tenant,
+      initiator: PERSON_INITIATOR,
+      payload: {},
+    }),
+  );
+  await restoreTenant(database, theirs.tenant);
+  theirs.comesOnline();
+  await poll(async () => (await here.toldOfColleague()).length === 1);
+  const line = voided("echo waits", "withdrawn");
+  expect(await here.told(scratch.threadId)).toEqual([line]);
+  expect(await here.toldOfColleague()).toEqual([
+    `交给同事做的那件事里，${line}`,
+  ]);
+  expect(theirs.ran).toEqual([]);
+});
+
+test("a conversation says which computer it uses and how many steps going on with another one gives up, to its own person only", async () => {
+  const here = await world("moved-counted");
+  const { runId, ...scratch } = await handedOver(here);
+  const [oldRow, newRow] = await here.as(() =>
+    database
+      .insert(registeredDevices)
+      .values(
+        ["old", "new"].map((deviceId) => ({
+          deviceId,
+          name: deviceId,
+          tokenHash: `${deviceId}-${here.tenant}`,
+          lastSeenAt: new Date(),
+        })),
+      )
+      .returning({ id: registeredDevices.id }),
+  );
+  const asked = (tenant = here.tenant) =>
+    store.inConversation(tenant, here.channelId);
+  expect(await asked()).toEqual({ uses: null, waiting: {} });
+  await here.asks("echo asked-here");
+  await here.asks("echo handed-over", { in: scratch, runId });
+  await here.asks("echo beside", { in: here.beside });
+  // Nobody said which one yet.
+  expect(await asked()).toEqual({
+    uses: null,
+    waiting: { [String(oldRow?.id)]: 2 },
+  });
+  expect(await asked((await world("moved-nosy")).tenant)).toEqual({
+    uses: null,
+    waiting: {},
+  });
+  await store.goesOn(here.tenant, {
+    card: "card-new",
+    conversation: here.channelId,
+    deviceId: "new",
+    choose: false,
+    byItself: false,
+  });
+  expect(await asked()).toEqual({ uses: String(newRow?.id), waiting: {} });
+  expect(
+    await store.inConversation(here.tenant, here.beside.channelId),
+  ).toEqual({ uses: null, waiting: { [String(oldRow?.id)]: 1 } });
+  // What the sidebar shows is the same: with nothing said there, where the conversation's latest task is done.
+  const shown = ({ threadId } = here as { threadId: string }) =>
+    store.usedInThread(here.tenant, threadId);
+  expect([await shown(), await shown(here.beside)]).toEqual(["new", undefined]);
+  await here.as(() =>
+    board.opened({
+      tenantId: here.tenant,
+      title: "对话里的活",
+      executorAgentId: here.beside.botId,
+      source: "chat",
+      channelRef: here.beside.channelId,
+      runRef: randomUUID(),
+      deviceId: "old",
+    }),
+  );
+  expect([await shown(), await shown(here.beside)]).toEqual(["new", "old"]);
+});
+
+test("a question answered long after the switch: the turn that goes on does nothing on the old computer", async () => {
+  const here = await world("moved-long-ago");
+  const asking = await here.turn();
+  await store.goesOn(here.tenant, {
+    card: "card-new",
+    conversation: here.channelId,
+    deviceId: "new",
+    choose: false,
+    byItself: false,
+  });
+  await here.as(() =>
+    database.execute(sql`update ${workItems} set finished_at = finished_at - interval '3 days'
+      where tenant_id = ${here.tenant} and kind = 'work.taken-back'`),
+  );
+  await here.as(() =>
+    database
+      .update(threadRuns)
+      .set({ createdAt: sql`now() - interval '4 days'` })
+      .where(eq(threadRuns.id, asking)),
+  );
+  // The choice was made days ago and still stands: whoever picks a computer for that turn reads it.
+  expect(
+    await here.as(() => chosenFor(database, here.tenant, here.threadId)),
+  ).toMatchObject({ deviceId: "new", removed: false });
+  expect(await outcome(here.asks("echo old", { runId: asking }))).toBe(
+    notDone("moved"),
+  );
+});
+
+test("the owner picks another computer in their own conversation: what a colleague has waiting for the old one stays as it was", async () => {
+  const here = await world("moved-owner");
+  const colleague = await world("moved-colleague");
+  await colleague.as(() =>
+    database
+      .update(threads)
+      .set({ agentId: here.botId })
+      .where(eq(threads.id, colleague.threadId)),
+  );
+  const theirs = {
+    runId: await colleague.turn(colleague.threadId, here.botId),
+    in: { botId: here.botId, threadId: colleague.threadId },
+    person: colleague.tenant,
+  };
+  await here.asks("echo asked", theirs);
+  await store.goesOn(here.tenant, {
+    card: "card-new",
+    conversation: here.channelId,
+    deviceId: "new",
+    choose: false,
+    byItself: false,
+  });
+  expect(await outcome(here.asks("echo after", theirs))).toBe("queued");
+  here.comesOnline();
+  await poll(async () => (await queue.pending(here.target)) === 0);
+  expect(here.ran).toEqual(["echo asked", "echo after"]);
 });
 
 /** A subagent's model: its first step runs a command, its second says so. */
@@ -2174,4 +2751,74 @@ test("a colleague waits on the spot with somebody's employee, whose owner pauses
   );
   await spot.handBack();
   expect(await spot.runs("echo after")).toBe("queued");
+});
+
+test("whether work was taken back is looked up by its own keys, however many others have taken theirs back", async () => {
+  const here = await world("by-key");
+  const many = sql`${workItems.tenantId} = ${here.tenant} and ${workItems.key} like 'many-%'`;
+  await here.as(() =>
+    database.execute(sql`
+      insert into ${workItems} (tenant_id, kind, key, finished_at)
+      select ${here.tenant}, 'work.taken-back', 'many-' || ${suite}::text || n, clock_timestamp()
+      from generate_series(1, 5000) n`),
+  );
+  // As autovacuum does on a running system. While the statistics know of no mark at all, both indexes look
+  // as good, and which one is taken is chance.
+  const ownerUrl = new URL(process.env.TEST_DATABASE_ADMIN_URL ?? "");
+  ownerUrl.pathname = new URL(testDatabaseUrl()).pathname;
+  const owner = createDatabase(ownerUrl.toString(), { max: 1 });
+  await owner.$client.unsafe("analyze work_items");
+  await owner.$client.end();
+  type Node = { "Relation Name"?: string; "Index Cond"?: string } & {
+    Plans?: Node[];
+  };
+  /** A bitmap scan reads the table in one node, and its index in those below. */
+  const indexed = (node: Node): string[] => [
+    ...(node["Index Cond"] ? [node["Index Cond"]] : []),
+    ...(node.Plans ?? []).flatMap(indexed),
+  ];
+  const marksRead: string[] = [];
+  const walk = (node: Node) => {
+    if (node["Relation Name"] === "work_items")
+      marksRead.push(indexed(node).join(" ") || JSON.stringify(node));
+    else node.Plans?.forEach(walk);
+  };
+  const explained = {
+    execute: async (query: SQL) => {
+      const [row] = await database.execute<{ "QUERY PLAN": [{ Plan: Node }] }>(
+        sql`explain (format json) ${query}`,
+      );
+      walk((row as { "QUERY PLAN": [{ Plan: Node }] })["QUERY PLAN"][0].Plan);
+      return [{ why: null }];
+    },
+  } as unknown as Parameters<typeof calledOff>[0];
+  const wanted = [
+    undefined,
+    "goal:g",
+    "routine:r",
+    `firing:${randomUUID()}`,
+    `run:${randomUUID()}`,
+    `heartbeat:${randomUUID()}`,
+  ];
+  try {
+    for (const by of wanted)
+      await here.as(() =>
+        calledOff(
+          explained,
+          here.tenant,
+          {
+            agentId: here.botId,
+            threadId: here.threadId,
+            runId: randomUUID(),
+            by,
+          },
+          new Date(),
+          "waiting",
+        ),
+      );
+  } finally {
+    await here.as(() => database.delete(workItems).where(many));
+  }
+  expect(marksRead).toHaveLength(wanted.length);
+  for (const by of marksRead) expect(by).toContain("(key = ANY");
 });

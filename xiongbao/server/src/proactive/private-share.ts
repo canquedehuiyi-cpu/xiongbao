@@ -77,7 +77,8 @@ export type PrivateShareInput = {
 };
 
 export type PrivateShareVerdict =
-  | { status: "allowed"; reason: string }
+  /** `decidedAt`: when its owner allowed it, where this very send is what they were asked about. */
+  | { status: "allowed"; reason: string; decidedAt?: Date | undefined }
   | { status: "denied"; message: string }
   | {
       status: "pending";
@@ -134,19 +135,18 @@ export function createPrivateShareCheck(deps: {
     }
     const scope = audienceScope(input.audience);
     const rules = await deps.approvals.rules(input.ownerUserId);
-    if (
-      rules.some(
-        (rule) =>
-          !rule.revokedAt &&
-          rule.botId === input.botId &&
-          rule.toolRef === PRIVATE_SHARE_TOOL_REF &&
-          rule.effect === PRIVATE_SHARE_EFFECT &&
-          rule.scope === scope,
-      )
-    )
-      return { status: "allowed", reason: "You always allow this." };
-
+    const always = rules.find(
+      (rule) =>
+        !rule.revokedAt &&
+        rule.botId === input.botId &&
+        rule.toolRef === PRIVATE_SHARE_TOOL_REF &&
+        rule.effect === PRIVATE_SHARE_EFFECT &&
+        rule.scope === scope,
+    );
     const continuation = input.continuation ?? currentApprovalContext();
+    // Only a handoff asks when it was allowed.
+    if (always && (!continuation || input.audience.kind !== "handoff"))
+      return { status: "allowed", reason: "You always allow this." };
     if (!continuation)
       return {
         status: "denied",
@@ -201,9 +201,22 @@ export function createPrivateShareCheck(deps: {
           record.decision === "allow_always") &&
         !isVoided(record) &&
         record.decidedAt &&
-        now().getTime() - record.decidedAt.getTime() < ONCE_WINDOW_MS,
+        (always ||
+          now().getTime() - record.decidedAt.getTime() < ONCE_WINDOW_MS),
     );
-    if (recent) return { status: "allowed", reason: "You allowed this share." };
+    // Said on another card, 「总是允许」 is no word about what this turn does.
+    if (always)
+      return {
+        status: "allowed",
+        reason: "You always allow this.",
+        decidedAt: recent?.decidedAt ?? undefined,
+      };
+    if (recent)
+      return {
+        status: "allowed",
+        reason: "You allowed this share.",
+        decidedAt: recent.decidedAt ?? undefined,
+      };
 
     const request = await deps.approvals.open(action);
     if (request.status === "denied")

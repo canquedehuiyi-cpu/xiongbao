@@ -113,10 +113,11 @@ export type SidebarDeps = {
   ) => Promise<Map<string, string | null>>;
   /**
    * 内置员工主人的哪台电脑归这位员工用，只读（`deviceSelector.peek`，不留下选择）：设备模式下它的动作都落在
-   * 那里，云端模式下只有桌面和本机应用在那里。
+   * 那里，云端模式下只有桌面和本机应用在那里。`threadId` 是正在看的单聊：是那段对话用的那台（`usedInThread`），和对话里的卡片一致。
    */
   machinesOf?: (
     agentIds: readonly string[],
+    threadId?: string,
   ) => Promise<Map<string, MachineTarget>>;
   /**
    * 一条线程里的消息（同压缩会话读的线程存储），给「压缩会话」的预估数字数；不给时没有预估。在查看者的帧里调用。
@@ -465,6 +466,7 @@ export function createConversationSidebar(
    */
   async function placesOf(
     people: readonly Employee[],
+    threadId?: string | null,
   ): Promise<Map<string, Place>> {
     const builtIns =
       deps.runtime === "device"
@@ -473,7 +475,10 @@ export function createConversationSidebar(
     const machines =
       builtIns.length > 0 && deps.machinesOf
         ? await deps
-            .machinesOf(builtIns.map((person) => person.id))
+            .machinesOf(
+              builtIns.map((person) => person.id),
+              threadId ?? undefined,
+            )
             .catch(() => new Map<string, MachineTarget>())
         : new Map<string, MachineTarget>();
     const targets = new Map<string, MachineTarget>();
@@ -1146,7 +1151,7 @@ export function createConversationSidebar(
       const person = people.get(id);
       return person ? [person] : [];
     });
-    const places = await placesOf(known);
+    const places = await placesOf(known, threadId);
     const contexts = await contextsOf(
       viewer,
       [

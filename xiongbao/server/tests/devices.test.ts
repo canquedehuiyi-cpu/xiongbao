@@ -7,7 +7,9 @@ import type { AppVariables } from "../src/auth/guards";
 import { createDatabase } from "../src/db/client";
 import {
   agents,
+  channels,
   devicePairCodes,
+  intelligenceChannelMappings,
   OFFLINE_AFTER_MS,
   registeredDevices,
   tasks,
@@ -1342,6 +1344,40 @@ test("「连接」 pressed in one window and again in another: only the one pres
   expect(await alone()).toBe("theirs");
   expect(await alone(2)).toBeUndefined();
   expect(await alone(2)).toBe("gone");
+});
+
+test("a conversation's computer and what waits in it are read by its own person", async () => {
+  const me = await person("asked-in");
+  const { conversation, after } = await conversationOf(me);
+  await runAsTenant(me.id, async () => {
+    await database
+      .insert(channels)
+      .values({ id: conversation, name: "对话", description: "" });
+    await database.insert(intelligenceChannelMappings).values({
+      userId: me.id,
+      channelId: conversation,
+      threadId: after.threadId,
+    });
+  });
+  const asked = (who: typeof me) =>
+    call(who.routes, "GET", `/conversations/${conversation}`);
+  const nothing = { status: 200, body: { uses: null, waiting: {} } };
+  expect(await asked(me)).toEqual(nothing);
+  expect(await asked(await person("asked-nosy"))).toEqual(nothing);
+  await me.pair("desk");
+  const { id, deviceId } = await me.row("desk");
+  await store.goesOn(me.id, {
+    card: "card",
+    conversation,
+    deviceId,
+    choose: false,
+    byItself: false,
+  });
+  expect(await asked(me)).toEqual({
+    status: 200,
+    body: { uses: id, waiting: {} },
+  });
+  expect(await asked(await person("asked-nosy-too"))).toEqual(nothing);
 });
 
 test("a turn just taken in from another window, with nothing written yet, is not broken off", async () => {

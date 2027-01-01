@@ -225,7 +225,7 @@ export function createHandoffDelivery(options: {
   } = options;
 
   return {
-    async deliver({ work, message, shown, assertion, runId: asRun }) {
+    async deliver({ work, message, shown, assertion, sentAt, runId: asRun }) {
       /*
        * Admitted before anything else, as every headless turn is: refused if the person paused the
        * Bot while this hop waited, or if "Use Bots" or the model allowlist refuse it, before the Bot
@@ -546,6 +546,13 @@ export function createHandoffDelivery(options: {
                 channelRef: work.threadId,
                 runRef: runId,
                 parentRunRef: work.runId,
+                handedOnBy: {
+                  runId: work.runId,
+                  resumed: work.initiator?.resumed,
+                  // What goes back to the Bot that asked is still the work of its own turn.
+                  sentAt: work.answerIn ? undefined : sentAt,
+                  allowedAt: work.allowedAt,
+                },
               });
 
           await suppressRunnerCard(async () =>

@@ -86,6 +86,12 @@ export function memoryDeviceStore() {
       if (choose) await this.choose({ tenantId, deviceId });
       return "yes";
     },
+    async inConversation() {
+      return { uses: null, waiting: {} };
+    },
+    async usedInThread() {
+      return undefined;
+    },
     async tenantForCode(code) {
       return codes.get(code) ?? null;
     },

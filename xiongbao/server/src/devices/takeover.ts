@@ -38,6 +38,9 @@ const REQUEST_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_RELEASE_GRACE_MS = 15_000;
 /** The finished requests kept per Bot, so a suspended turn can still read how its request ended. */
 const KEPT_REQUESTS = 32;
+/** How a request ended whose computer its person took off their list. The Bot reads it. */
+const REMOVED =
+  "The person removed this computer, so what they did on it cannot be seen any more.";
 /** Entries kept at all; the oldest idle ones go first. */
 const MAX_ENTRIES = 10_000;
 
@@ -69,6 +72,8 @@ export type DeviceTakeoversOptions = {
     botId: string,
     userId: string,
   ) => boolean;
+  /** Whether this machine is connected here. One that is not has no screen to show. */
+  isReachable?: (target: DispatchTarget) => boolean;
   /** The wheel went back because the person's screen closed. For the audit trail. */
   onReleasedOnDisconnect?: (release: TakeoverRelease) => void;
 };
@@ -117,6 +122,20 @@ export type DeviceTakeovers = {
     botId: string,
     requestId: string,
   ) => DispatchTarget | null;
+  /**
+   * The machine whose screen this person is to be shown for this Bot, where that is not simply the one it
+   * was last at work on: the one they are driving, until they hand it back; else the one where somebody
+   * has been asked for and can be reached, the longest waiting first, so that a request made meanwhile never
+   * takes the screen away from the one before it. Of two made at the same moment always the same one. Null
+   * when nobody is asked for anywhere.
+   */
+  shownTo: (
+    tenantId: string,
+    botId: string,
+    userId: string,
+  ) => DispatchTarget | null;
+  /** The person took this machine off their list: nobody is waited for there, and nobody drives it. */
+  removed: (target: DispatchTarget) => void;
   /** A person's last screen for this Bot on this device closed. */
   viewerGone: (watch: {
     target: DispatchTarget;
@@ -170,7 +189,7 @@ export function createDeviceTakeovers(
   const finish = (
     entry: Entry,
     request: HandoffRequest,
-    status: "completed" | "cancelled" | "expired",
+    status: "completed" | "cancelled" | "expired" | "interrupted",
   ) => {
     const at = iso();
     request.status = status;
@@ -330,6 +349,44 @@ export function createDeviceTakeovers(
         }
       }
       return null;
+    },
+
+    shownTo(tenantId, botId, userId) {
+      let waiting: { target: DispatchTarget; since: string } | undefined;
+      const before = (target: DispatchTarget, since: string) =>
+        !waiting ||
+        since < waiting.since ||
+        (since === waiting.since && target.deviceId < waiting.target.deviceId);
+      for (const entry of entries.values()) {
+        if (entry.target.tenantId !== tenantId || entry.botId !== botId)
+          continue;
+        expire(entry);
+        if (entry.holder === "human" && entry.userId === userId)
+          return { ...entry.target };
+        const request = current(entry);
+        if (
+          request?.status === "waiting" &&
+          options.isReachable?.(entry.target) !== false &&
+          before(entry.target, request.createdAt)
+        )
+          waiting = { target: entry.target, since: request.createdAt };
+      }
+      return waiting ? { ...waiting.target } : null;
+    },
+
+    removed({ tenantId, deviceId }) {
+      for (const entry of entries.values()) {
+        const { target, requests } = entry;
+        if (target.tenantId !== tenantId || target.deviceId !== deviceId)
+          continue;
+        for (const request of [...requests]) {
+          // Also one handed back: the page it was left on cannot be read any more.
+          if (active(request) || request.status === "completed") {
+            finish(entry, request, "interrupted");
+            request.interruption = REMOVED;
+          }
+        }
+      }
     },
 
     viewerGone({ target, botId, userId }) {

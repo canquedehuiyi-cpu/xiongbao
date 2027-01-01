@@ -1,7 +1,7 @@
 import { type SQL, sql } from "drizzle-orm";
 import { HEARTBEAT_KEY } from "../../../shared/heartbeat";
 import { HEARTBEAT_PREFIX } from "../agents/light-model";
-import type { AuditInitiator } from "../audit";
+import type { AuditInitiator, Resumed } from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import type { Database } from "../db/client";
 import {
@@ -21,6 +21,7 @@ import {
   taskEvents,
   tasks,
   threadRuns,
+  threads,
   wakerFlowRequests,
   workItems,
 } from "../db/schema";
@@ -34,6 +35,8 @@ export const CALLED_OFF = {
   stopped: "你就按了停止",
   declined: "你就选了先不连接电脑",
   moved: "你就改用了另一台电脑",
+  /** They went on with a computer, and since when it has been the one in use is not known, or only since. */
+  unsure: "批准时用的不一定是现在这台电脑",
   ended: "这件活就取消或换人接手了",
   run: "这次流程就被中止了",
   goal: "这个长期目标就暂停或结束了",
@@ -87,7 +90,14 @@ export type Work = {
    * then, and what had arranged it switched off before then, are not about what they came back for.
    */
   cameBackAt?: Moment | undefined;
-  /** The computer it would run on. */
+  /** When this employee was sent it by another one: a pause of theirs from before then is not about it. */
+  sentAt?: Moment | undefined;
+  /**
+   * When the person allowed just that, where they were asked: theirs from then on, though it may have waited
+   * its turn before it was sent, and whatever they had switched off before.
+   */
+  allowedAt?: Moment | undefined;
+  /** The computer it would run on, where that is known. */
   deviceId?: string | undefined;
 };
 
@@ -109,7 +119,7 @@ export type About =
   | "speaking";
 
 /** A moment as Postgres writes it, or a `Date`, which has lost what came after the millisecond. */
-type Moment = string | Date;
+export type Moment = string | Date;
 const moment = (at: Moment) =>
   sql`${typeof at === "string" ? at : at.toISOString()}::text::timestamptz`;
 
@@ -123,12 +133,22 @@ type Handle = Pick<Database, "execute">;
  * the work queue: nobody claims it.
  */
 const TAKEN_BACK = "work.taken-back";
-/** What an entry counts for: an employee, a conversation, a turn, what a computer is for in one, or what arranges work. */
+/**
+ * What an entry counts for: an employee, a conversation, a turn, or what arranges work; and, from a
+ * conversation's card, what was last said of a computer there (`computer`), and when they last said 「暂不」 or
+ * left the one it had used for another (`left`), which going on with the same one again does not hide: once
+ * for the conversation, and once for each computer that was not the one they went on with (`/<deviceId>`).
+ * `removed`: a computer, which may be paired again ({@link removedSince}).
+ */
 type Scope =
   | `bot:${string}`
   | `thread:${string}`
   | `turn:${string}`
   | `computer:${string}`
+  | `left:${string}`
+  /** The computer a conversation goes on with, where each has one of its own ({@link chosenFor}). */
+  | `moved:${string}`
+  | `removed:${string}`
   | `goal:${string}`
   | `routine:${string}`
   | `automation:${string}`
@@ -141,7 +161,7 @@ export const ANY_EMPLOYEE = "*";
  * Write down that the person took back what they had asked for until `at`, or now. `before`: until just
  * before then, where what they asked for at that very moment is wanted. `agentId`: whose work it arranged.
  * `runId`: the turn they stopped; what begins after it is not taken back, however late this is written.
- * In their own frame.
+ * `usedSince`: since when it was done on the computer they go on with already. In their own frame.
  */
 export async function writeTakenBack(
   handle: Handle,
@@ -154,13 +174,15 @@ export async function writeTakenBack(
     deviceId,
     agentId,
     runId,
+    usedSince,
   }: {
-    at?: string;
+    at?: Moment;
     before?: string;
     why: CalledOff;
     deviceId?: string;
     agentId?: string;
     runId?: string;
+    usedSince?: Moment | undefined;
   },
 ): Promise<void> {
   const said = JSON.stringify({
@@ -168,6 +190,7 @@ export async function writeTakenBack(
     ...(deviceId ? { deviceId } : {}),
     ...(agentId ? { agentId } : {}),
     ...(runId ? { runId } : {}),
+    ...(usedSince ? { usedSince } : {}),
   });
   const until = before
     ? sql`${moment(before)} - interval '1 microsecond'`
@@ -182,6 +205,209 @@ export async function writeTakenBack(
         payload = case when ${workItems.finishedAt} < excluded.finished_at then excluded.payload
           else ${workItems.payload} - 'again' end,
         updated_at = now()`);
+}
+
+/** Whether they removed this computer since then. Paired again since or not, it is not what they had approved. */
+export async function removedSince(
+  handle: Handle,
+  tenantId: string,
+  deviceId: string,
+  since: Moment,
+): Promise<boolean> {
+  const [mark] = await handle.execute(sql`
+    select 1 from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK}
+      and key = ${keyOf(tenantId, `removed:${deviceId}`)} and finished_at >= ${moment(since)}`);
+  return mark !== undefined;
+}
+
+/** The computers they ever removed: one may be paired again, and what was approved for it is still there. */
+export async function removedComputers(
+  handle: Handle,
+  tenantId: string,
+): Promise<string[]> {
+  const removed = keyOf(tenantId, "removed:");
+  const marks = await handle.execute<{ id: string }>(sql`
+    select substr(key, length(${removed}::text) + 1) as id from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and starts_with(key, ${removed}::text)`);
+  return marks.map(({ id }) => id);
+}
+
+/**
+ * A conversation, by its own id or its thread's, and with it those its work was sent out from: what a
+ * colleague is handed is done in a thread of its own that nobody is shown (`agents/handoff-delivery.ts`),
+ * and what the person says where they asked for it is about that as well. In the frame of who asked.
+ */
+const askedIn = (
+  tenantId: string,
+  place: string,
+) => sql`asked_in(thread_id) as (
+  (select ${place}::text
+    union all select thread_id from ${intelligenceChannelMappings}
+      where user_id = ${tenantId} and channel_id = ${place})
+  union select card.channel_ref from asked_in
+    join ${threadRuns} hop on hop.thread_id = asked_in.thread_id
+    join ${tasks} card on card.run_ref = hop.id
+    where card.tenant_id = ${tenantId} and card.source = 'handoff' and card.channel_ref is not null
+      and not exists (select 1 from ${intelligenceChannelMappings} shown where shown.thread_id = asked_in.thread_id))`;
+
+/** What they last said of the computer for a conversation: `device`, when (`at`), and whether it was removed since. */
+const choiceFor = (tenantId: string, place: string) => sql`(
+  with recursive ${askedIn(tenantId, place)}
+  select payload->>'deviceId' as device, finished_at as at, payload->'removed' is not null as removed,
+    coalesce(payload->>'usedSince', finished_at::text) as since
+  from ${workItems} where tenant_id = ${tenantId} and kind = ${TAKEN_BACK}
+    and key in (select ${`${tenantId}/moved:`}::text || thread_id from asked_in)
+  order by finished_at desc limit 1)`;
+
+/** The computer the person had a conversation go on with (`goesOn` in `devices/store.ts`), and when. */
+export type Choice = {
+  deviceId: string;
+  /** Since when its work is done there: from before they said so, where it was there already. */
+  since: string;
+  /** It was taken away since: it says where the work is not, and no longer where it goes. */
+  removed: boolean;
+};
+
+/**
+ * Where a deployment gives each piece of work a computer by itself, that is kept in memory only. What the
+ * person said about it is written down, for that conversation and what it sends out, and holds until they
+ * say otherwise there or take that computer away: the server starting again, or a long wait, does not take
+ * the work back to the one they had it leave. In their own frame.
+ */
+export async function chosenFor(
+  handle: Handle,
+  tenantId: string,
+  place: string,
+): Promise<Choice | undefined> {
+  const [choice] = await handle.execute<{
+    device: string;
+    since: string;
+    removed: boolean;
+  }>(
+    sql`select device, since, removed from ${choiceFor(tenantId, place)} choice`,
+  );
+  return (
+    choice && {
+      deviceId: choice.device,
+      since: choice.since,
+      removed: choice.removed,
+    }
+  );
+}
+
+/**
+ * Whether what was asked for at `since`, on this computer, is from before its conversation went on with
+ * another one. The one it was asked about must not do it then, however late its person allows it: they
+ * are asked again, about the computer it is on now.
+ */
+export async function movedOff(
+  handle: Handle,
+  tenantId: string,
+  work: { threadId: string; deviceId: string },
+  since: Moment,
+): Promise<boolean> {
+  const [moved] = await handle.execute(
+    sql`select 1 from ${choiceFor(tenantId, work.threadId)} choice
+      where choice.device <> ${work.deviceId} and choice.at >= ${moment(since)}`,
+  );
+  return moved !== undefined;
+}
+
+/**
+ * How they left a computer since then, in a conversation this work was sent out from: what was allowed there
+ * before is not done on it. `deviceId` where the approval names it; one that does not may have been for any.
+ * Of its own conversation the same marks are asked about in {@link calledOff}. In their own frame.
+ */
+export async function leftWhereAsked(
+  handle: Handle,
+  tenantId: string,
+  { threadId, deviceId }: { threadId: string; deviceId?: string | undefined },
+  since: Moment,
+): Promise<CalledOff | undefined> {
+  const [left] = await handle.execute<{ why: CalledOff }>(sql`
+    with recursive ${askedIn(tenantId, threadId)}
+    select payload->>'why' as why from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK}
+      and key in (select ${keyOf(tenantId, "left:")}::text || thread_id || ${deviceId ? `/${deviceId}` : ""}::text
+        from asked_in where thread_id <> ${threadId})
+      and finished_at >= ${moment(since)}
+    order by finished_at desc limit 1`);
+  return left?.why;
+}
+
+/** The computers an employee's conversations were told to go on with, where one is. In their own frame. */
+export async function chosenWith(
+  handle: Handle,
+  tenantId: string,
+  agentId: string,
+): Promise<string[]> {
+  const chosen = await handle.execute<{ device: string }>(
+    sql`select distinct payload->>'deviceId' as device from ${workItems}
+      where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and starts_with(key, ${`${tenantId}/moved:`})
+        and payload->>'agentId' = ${agentId} and payload->'removed' is null`,
+  );
+  return chosen.map(({ device }) => device);
+}
+
+/**
+ * A computer was taken away: no conversation goes on with it any more, and what was approved for it and not
+ * carried out yet is not, also when it is paired again.
+ */
+export async function computerRemoved(
+  handle: Handle,
+  tenantId: string,
+  deviceId: string,
+): Promise<void> {
+  await writeTakenBack(handle, tenantId, `removed:${deviceId}`, {
+    why: "moved",
+  });
+  await handle.execute(sql`
+    update ${workItems} set payload = payload || '{"removed":true}'::jsonb, updated_at = now()
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and starts_with(key, ${`${tenantId}/moved:`})
+      and payload->>'deviceId' = ${deviceId}`);
+}
+
+/** Whether this work was asked for in one of these conversations, or sent out from there. In their own frame. */
+export async function sentFrom(
+  handle: Handle,
+  tenantId: string,
+  threadId: string,
+  conversations: readonly string[],
+): Promise<boolean> {
+  const from = await handle.execute<{ thread_id: string }>(
+    sql`with recursive ${askedIn(tenantId, threadId)} select thread_id from asked_in`,
+  );
+  return from.some(({ thread_id }) => conversations.includes(thread_id));
+}
+
+/**
+ * Where the person reads of work done in this thread, where that is not the thread itself: the conversation
+ * it was sent out from, or the group a Bot's thread there stands for. In their own frame.
+ */
+export async function toldIn(
+  handle: Handle,
+  tenantId: string,
+  threadId: string,
+): Promise<{ threadId: string; agentId: string; group: boolean } | undefined> {
+  const [shown] = await handle.execute<{
+    id: string;
+    agent_id: string;
+    in_group: boolean;
+  }>(sql`with recursive ${askedIn(tenantId, threadId)}
+    select thread.id, thread.agent_id, in_group from asked_in
+    join ${threads} thread on thread.id = asked_in.thread_id,
+    lateral (select exists (select 1 from ${groupBotThreads} where thread_id = thread.id) as in_group) as place
+    where in_group or (thread.id <> ${threadId}
+      and exists (select 1 from ${intelligenceChannelMappings} shown where shown.thread_id = thread.id))
+    limit 1`);
+  return (
+    shown && {
+      threadId: shown.id,
+      agentId: shown.agent_id,
+      group: shown.in_group,
+    }
+  );
 }
 
 /**
@@ -207,26 +433,89 @@ export async function momentAgo(handle: Handle, ago: number): Promise<string> {
 }
 
 /**
+ * When the work of a colleague's turn was asked for, and when they were sent it: a finished row of the work
+ * queue, by that turn. Dropped with the hop itself, only much later (`reap` in agents/handoff-runner.ts).
+ */
+export const HANDED_ON = "work.handed-on";
+
+/** What tells when a step was asked for, as it goes along with the step (`QueuedOrigin` in `devices/queue.ts`). */
+type Asked = {
+  runId?: string | undefined;
+  turn?: string | undefined;
+  decidedAt?: string | undefined;
+};
+
+/**
  * When a step was asked for: when its turn began, or the one that turn is still part of (`turn`), or when the
  * person last had it go on ({@link Work} `decidedAt`), which may be a while before the turn that goes on
- * finds its conversation free. Not when it
+ * finds its conversation free. What a colleague was handed was asked for in the turn that handed it on
+ * ({@link handedOn}), however long it waited for the colleague to begin. Not when it
  * turns up at the computer: it may have been looked at for a while on its way there, and what they did
  * meanwhile counts. In the frame of the person whose turn it is.
  */
 export async function askedAt(
   handle: Handle,
-  {
-    runId,
-    turn,
-    decidedAt,
-  }: { runId?: string | undefined; turn?: string; decidedAt?: string },
+  { runId, turn, decidedAt }: Asked,
 ): Promise<string> {
+  const turns = sql`(${runId ?? ""}, ${turn ?? ""})`;
   const [asked] = await handle.execute<{ at: string }>(sql`
     select coalesce(
       ${decidedAt ?? null}::text::timestamptz,
-      (select min(created_at) from ${threadRuns} where ${threadRuns.id} in (${runId ?? ""}, ${turn ?? ""})),
+      least(
+        (select min(created_at) from ${threadRuns} where ${threadRuns.id} in ${turns}),
+        (select min(finished_at) from ${workItems} where kind = ${HANDED_ON} and key in ${turns})),
       clock_timestamp())::text as at`);
   return (asked as { at: string }).at;
+}
+
+/**
+ * When a colleague was sent what this turn of theirs does, and when its person allowed just that, where they
+ * were asked. In the frame of that person.
+ */
+export async function handOver(
+  handle: Handle,
+  { runId, turn }: Asked,
+): Promise<{ sentAt?: string; allowedAt?: string }> {
+  const [sent] = await handle.execute<{
+    sent: string | null;
+    allowed: string | null;
+  }>(sql`
+    select max(payload->>'sentAt') as sent, max(payload->>'allowedAt') as allowed from ${workItems}
+    where kind = ${HANDED_ON} and key in (${runId ?? ""}, ${turn ?? ""})`);
+  return {
+    ...(sent?.sent ? { sentAt: sent.sent } : {}),
+    ...(sent?.allowed ? { allowedAt: sent.allowed } : {}),
+  };
+}
+
+/** A colleague takes on, with the turn `runId`, what this turn handed them. In the person's own frame. */
+export async function handedOn(
+  handle: Handle,
+  tenantId: string,
+  runId: string,
+  by: {
+    runId: string;
+    resumed?: Resumed | undefined;
+    /** When they were sent it, which may be long after the turn that did began. */
+    sentAt?: Date | undefined;
+    /** When the person allowed it. One from before the turn that did began was about an earlier time. */
+    allowedAt?: string | undefined;
+  },
+): Promise<void> {
+  const asked = await askedAt(handle, {
+    runId: by.runId,
+    turn: by.resumed?.turn,
+    decidedAt: by.resumed?.at,
+  });
+  // A `Date` of it has lost what came after the millisecond.
+  const allowed = sql`${by.allowedAt ?? null}::text`;
+  await handle.execute(sql`
+    insert into ${workItems} (tenant_id, kind, key, finished_at, payload)
+    values (${tenantId}, ${HANDED_ON}, ${runId},
+      greatest(${moment(asked)}, ${allowed}::timestamptz),
+      jsonb_strip_nulls(jsonb_build_object('sentAt', ${by.sentAt?.toISOString() ?? null}::text,
+        'allowedAt', case when ${allowed}::timestamptz >= date_trunc('milliseconds', ${moment(asked)}) then ${allowed} end)))
+    on conflict (kind, key) do nothing`);
 }
 
 /** What had arranged a turn, in one word: a goal, a routine, an automation's firing, a crew's run, a heartbeat. */
@@ -282,7 +571,7 @@ function arrangement(
   if (kind === "heartbeat")
     return {
       tables: sql`beat as (select agent_id from ${heartbeatRuns} where id = ${named}::uuid)`,
-      key: sql`${keyOf(tenantId, "heartbeat:")}::text || (select agent_id from beat)`,
+      key: sql`(select ${keyOf(tenantId, "heartbeat:")}::text || agent_id from beat)`,
       on: sql`exists (select 1 from ${agents} where id = (select agent_id from beat)
         and configuration->${HEARTBEAT_KEY}::text->>'enabled' = 'true')`,
     };
@@ -307,7 +596,7 @@ function arrangement(
               on inner_run.tenant_id = ${tenantId} and inner_run.parent_run_id = tree.id), `
         : sql``
     }firing as (${firing})`,
-    key: sql`${keyOf(tenantId, "automation:")}::text || (select automation_id::text from firing)`,
+    key: sql`(select ${keyOf(tenantId, "automation:")}::text || automation_id from firing)`,
     began: sql`(select created_at from firing)`,
     on: sql`exists (select 1 from ${automations}
       where id = (select automation_id from firing) and enabled and deleted_at is null)`,
@@ -368,6 +657,8 @@ export async function calledOff(
     by,
     decidedAt,
     cameBackAt,
+    allowedAt,
+    sentAt: sent,
     deviceId,
   } = work;
   const cases: SQL[] = [];
@@ -376,8 +667,15 @@ export async function calledOff(
   const scopes: Scope[] = [`bot:${agentId}`, `thread:${threadId}`];
   for (const id of [runId, turn]) if (id) scopes.push(`turn:${id}`);
   // What they said on the computer's card a card asks about itself (`goesOn` in `devices/store.ts`).
+  // Going on with the one an approval was given for takes nothing of it back. Not every approval says which.
   if (about !== "speaking" && about !== "answered" && !work.noComputer)
-    scopes.push(`computer:${threadId}`);
+    scopes.push(
+      about !== "approved"
+        ? `computer:${threadId}`
+        : deviceId
+          ? `left:${threadId}/${deviceId}`
+          : `left:${threadId}`,
+    );
   const keys = scopes.map((scope) => sql`${keyOf(tenantId, scope)}`);
   /** It would begin by itself: not a turn going on, nor a card that speaks. */
   const begins =
@@ -389,7 +687,7 @@ export async function calledOff(
    * again.
    */
   const offStill =
-    about === "waiting" && !decidedAt
+    about === "waiting" && !decidedAt && !allowedAt
       ? sql` or (mark.payload->>'again' is null and not ${arranged?.on ?? sql`true`}
           ${arranged?.began ? sql`and mark.finished_at >= ${arranged.began}` : sql``})`
       : sql``;
@@ -397,6 +695,11 @@ export async function calledOff(
   const pauseOver = cameBackAt
     ? sql`and not (mark.payload->>'why' = 'paused' and mark.finished_at < ${moment(cameBackAt)})`
     : sql``;
+  // In the middle of the turn that sent it to them they may have been paused, and back at work by then.
+  const sentSince =
+    sent && !allowedAt
+      ? sql`and not (mark.key = ${keyOf(tenantId, `bot:${agentId}`)} and mark.finished_at < ${moment(sent)})`
+      : sql``;
   const sinceBack = cameBackAt
     ? sql` and mark.finished_at >= ${moment(cameBackAt)}`
     : sql``;
@@ -409,9 +712,11 @@ export async function calledOff(
       and date_trunc('milliseconds', mine.created_at) <= ${moment(marksSince)})`;
   const mark = sql`(${arranged?.tables ? sql`with recursive ${arranged.tables}` : sql``}
     select mark.payload->>'why' from ${workItems} mark
-    where mark.tenant_id = ${tenantId} and mark.kind = ${TAKEN_BACK} and (
+    where mark.tenant_id = ${tenantId} and mark.kind = ${TAKEN_BACK}
+      -- Everybody's are in this table: by their keys, each a value or a whole query, or the index goes unused.
+      and mark.key in (${sql.join(arranged ? [...keys, arranged.key] : keys, sql`, `)}) and (
       (mark.key in (${sql.join(keys, sql`, `)}) and mark.finished_at >= ${moment(marksSince)} and (${elsewhere})
-        and not ${next} ${pauseOver})
+        and not ${next} ${pauseOver} ${sentSince})
       ${
         arranged
           ? sql`or (mark.key = ${arranged.key} and (mark.finished_at >= ${moment(marksSince)}${offStill})${sinceBack})`
@@ -432,6 +737,32 @@ export async function calledOff(
             : moment(marksSince)
         })`,
   );
+  /*
+   * Its own conversation's card is among the marks; these are where it was sent out from another one. 「暂不」
+   * there is about it as well. What was allowed is refused instead ({@link movedOff}, {@link leftWhereAsked}):
+   * nobody has that turn go on with a word of their own, so it does, and says what was not done or asks
+   * again about the computer it is on now.
+   */
+  if (
+    deviceId &&
+    !work.noComputer &&
+    (about === "waiting" || about === "running")
+  ) {
+    when(
+      "declined",
+      sql`exists (with recursive ${askedIn(tenantId, threadId)}
+        select 1 from ${workItems} said
+        where said.tenant_id = ${tenantId} and said.kind = ${TAKEN_BACK}
+          and said.key in (select ${keyOf(tenantId, "computer:")}::text || thread_id
+            from asked_in where thread_id <> ${threadId})
+          and said.payload->>'why' = 'declined' and said.finished_at >= ${moment(marksSince)})`,
+    );
+    when(
+      "moved",
+      sql`exists (select 1 from ${choiceFor(tenantId, threadId)} choice
+        where choice.device <> ${deviceId} and choice.at >= ${moment(marksSince)})`,
+    );
+  }
   /*
    * A cancelled task, and one somebody else has now. What waits goes with every task of the conversation:
    * which of them it was for is not known. A step under way goes with its own only, and so does an answer:

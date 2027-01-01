@@ -1149,14 +1149,18 @@ describe("delegation is gated", () => {
 
 describe("handing work to another person's Bot checks private sharing first", () => {
   const sends: string[] = [];
+  const allowed: (Date | undefined)[] = [];
   const desk = {
-    send: async () => {
+    send: async ({ allowedAt }: { allowedAt?: Date }) => {
       sends.push("sent");
+      allowed.push(allowedAt);
       return { ok: true as const, toName: "Priya's Bot" };
     },
   } as unknown as Parameters<typeof handoffTool>[0]["desk"];
-  const share = (decision?: "denied") => {
-    const { store } = memoryStore({});
+  const share = (
+    decision?: "denied",
+    { store }: Pick<ReturnType<typeof memoryStore>, "store"> = memoryStore({}),
+  ) => {
     const open = store.open;
     store.open = async (action) => {
       const row = await open(action);
@@ -1205,6 +1209,32 @@ describe("handing work to another person's Bot checks private sharing first", ()
     expect(sends).toEqual([]);
   });
 
+  // The turn that goes on may have had to wait, and what they took back in between is about this.
+  test("once they allow it, it is sent as theirs from when they did", async () => {
+    allowed.length = 0;
+    const { store, requests } = memoryStore({});
+    const send = (toolCallId: string) =>
+      withApprovalContext(
+        { ...context, toolCallId },
+        () =>
+          share(undefined, { store })?.execute({
+            bot: "Priya's Bot",
+            task: "Review my notes",
+          }) as Promise<string>,
+      );
+    await send("asks").catch(() => undefined);
+    const decidedAt = new Date(Date.now() - 60_000);
+    for (const row of requests.values())
+      Object.assign(row, {
+        status: "approved",
+        decision: "allow_once",
+        decidedAt,
+      });
+    // By the same call, and by the turn that goes on, which calls the tool again.
+    for (const call of ["asks", "asks again"]) await send(call);
+    expect(allowed).toEqual([decidedAt, decidedAt]);
+  });
+
   test("a person's own turn tells the model to wait, and a no is not sent", async () => {
     sends.length = 0;
     const waiting = await withApprovalContext(
@@ -1239,6 +1269,7 @@ describe("handing work to another person's Bot checks private sharing first", ()
         }) as Promise<string>,
     );
     expect(sends).toEqual(["sent"]);
+    expect(allowed.at(-1)).toBeUndefined();
   });
 });
 

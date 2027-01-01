@@ -16,6 +16,7 @@ import {
   VOIDED_REASON,
   VOIDED_WORDS,
 } from "../tenant/voided";
+import { handedOn } from "../threads/called-off";
 import { withoutVoid } from "./account-cut";
 import { editedFiles } from "./diff-summary";
 import { staleUnattendedCards } from "./reclaim";
@@ -96,6 +97,11 @@ export type TaskProjector = {
      * reaped while this hop waited on the queue, and the work the person asked for still happened.
      */
     parentRunRef?: string;
+    /**
+     * The turn a hop was sent out by. The hop begins whenever its coworker is free, and what its person took
+     * back in between is about it as well (`handedOn` in `threads/called-off.ts`).
+     */
+    handedOnBy?: Parameters<typeof handedOn>[3];
     /** The machine the coworker's actions will be carried out on, when there is one. */
     deviceId?: string | null;
   }): Promise<string>;
@@ -573,6 +579,13 @@ export function createTaskProjector(
             .returning({ id: tasks.id });
           if (units > 0)
             await quota?.recordTaskWithin(transaction, input.tenantId, units);
+          if (input.handedOnBy && input.runRef)
+            await handedOn(
+              transaction,
+              input.tenantId,
+              input.runRef,
+              input.handedOnBy,
+            );
           return row.id;
         }),
       );
