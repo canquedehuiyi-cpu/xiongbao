@@ -123,6 +123,7 @@ async function world(name: string, queued = true) {
       ["old", "new"].map((deviceId) => ({
         deviceId,
         name: deviceId,
+        pairedByUserId: tenant,
         tokenHash: `${tenant}-${deviceId}`,
       })),
     );
@@ -473,6 +474,22 @@ async function world(name: string, queued = true) {
     );
   };
   const by = `user:${tenant}` as const;
+  const pairs = async (
+    person: string,
+    deviceId: string,
+    openAccount?: string,
+  ) => {
+    const { code } = await store.mintPairCode(person, person);
+    expect(
+      await store.redeemPairCode({
+        code,
+        deviceId,
+        name: deviceId,
+        platform: "win32",
+        ...(openAccount ? { openAccount } : {}),
+      }),
+    ).not.toBeNull();
+  };
   const back = {
     stop: () =>
       as(() =>
@@ -521,16 +538,21 @@ async function world(name: string, queued = true) {
       );
       expect(await store.remove(tenant, row?.id ?? "")).toBe(true);
     },
-    pairedAgain: async (deviceId: string) => {
-      const { code } = await store.mintPairCode(tenant, tenant);
-      expect(
-        await store.redeemPairCode({
-          code,
-          deviceId,
-          name: deviceId,
-          platform: "win32",
+    pairedAgain: (deviceId: string) => pairs(tenant, deviceId),
+    /** Connected to somebody else's account, on this server or as it says on another, and back again. */
+    wentToAnother: async (deviceId: string, where: "here" | "elsewhere") => {
+      if (where === "elsewhere")
+        return pairs(tenant, deviceId, "an account of another server");
+      const other = `${tenant}-other`;
+      await runAsTenant(other, () =>
+        database.insert(users).values({
+          id: other,
+          email: `${other}@example.test`,
+          name: "Somebody else",
         }),
-      ).not.toBeNull();
+      );
+      await pairs(other, deviceId);
+      await pairs(tenant, deviceId);
     },
     restarted: async () => {
       selector = started();
@@ -1007,6 +1029,28 @@ for (const [choose, kind, machine] of MODES)
     await here.withHostPoller(() => here.turnComes(since, machine));
     expect([...here.ran, ...here.hostRan, ...here.sent]).toHaveLength(1);
   });
+
+for (const [choose, kind, machine] of [...MODES, FOLDER])
+  for (const where of ["here", "elsewhere"] as const)
+    test(`${kind || "a command"}, approved for a computer that somebody else's account had since${where === "here" ? "" : ", on another server"}${choose ? ", one computer per person" : ""}: not carried out now that it is back, and the turn goes on`, async () => {
+      const here = await world(`handed-${kind}-${machine}-${where}`);
+      here.connectHost();
+      here.comesOnline();
+      if (choose) await here.back.choose("old");
+      const id = await here.approved(PERSON_INITIATOR, kind);
+      await settle(5);
+      await here.back.wentToAnother("old", where);
+      await settle(5);
+      const since = await here.approved(PERSON_INITIATOR, kind);
+      await here.withHostPoller(() => here.turnComes(id, machine));
+      expect([...here.ran, ...here.hostRan, ...here.sent]).toEqual([]);
+      expect(here.continued).toEqual([
+        expect.stringContaining("改连过别的账号"),
+      ]);
+      // Approved since it is back: for this account, and so carried out.
+      await here.withHostPoller(() => here.turnComes(since, machine));
+      expect([...here.ran, ...here.hostRan, ...here.sent]).toHaveLength(1);
+    });
 
 for (const how of ["later", "moved"] as const)
   test(`with employees on the deployment's computer, approved and then ${how} about their own: a command there is carried out, a step of an app on their own is not`, async () => {
