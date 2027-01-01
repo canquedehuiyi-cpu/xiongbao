@@ -32,7 +32,12 @@ import {
   LEFT_WORK,
 } from "../src/agents/acp/left-work";
 import { type AcpRelay, createAcpRelay } from "../src/agents/acp/relay";
-import { type AcpTurnStore, createAcpTurnStore } from "../src/agents/acp/turns";
+import {
+  type AcpTurnStore,
+  CUT_MARKS,
+  createAcpTurnStore,
+  promptMarked,
+} from "../src/agents/acp/turns";
 import { createHandoffDesk, handoffRunId } from "../src/agents/handoff";
 import { createHandoffRunner } from "../src/agents/handoff-runner";
 import {
@@ -2276,8 +2281,10 @@ const drops = async (
 };
 /** The hop is over, and nothing of it is on its way any more. */
 const allSaid = async (here: Awaited<ReturnType<typeof scene>>) => {
-  await until(here.hopIsOver);
-  await until(async () => (await here.onItsWay()).length === 0);
+  expect(await until(here.hopIsOver, 20_000)).toBeTrue();
+  expect(
+    await until(async () => (await here.onItsWay()).length === 0, 20_000),
+  ).toBeTrue();
   await settle(300);
 };
 
@@ -2325,9 +2332,13 @@ for (const how of ["removed", "cut"] as const)
     expect(await here.cards()).toEqual(["failed"]);
   }, 30_000);
 
-for (const how of ["removed", "cut"] as const)
-  test(`the work waits for the computer and is dropped (${how}), and the server goes before it says so: the next round does, once`, async () => {
-    const here = await scene(`untold-${how}`);
+for (const [how, marked] of [
+  ["removed", false],
+  ["cut", false],
+  ["removed", true],
+] as const)
+  test(`the work waits for the computer and is dropped (${how}), and the server goes before it says so (marked as told by then: ${marked}): the next round does, once`, async () => {
+    const here = await scene(`untold-${how}-${marked}`);
     await here.handsOver();
     await until(async () => (await here.reads()).length > 0);
     await until(async () => (await here.onItsWay()).length === 0);
@@ -2335,14 +2346,56 @@ for (const how of ["removed", "cut"] as const)
     await drops(here, how);
     await settle(300);
     delete inTheWay.noNotice;
+    if (marked)
+      await runAsTenant(here.id, () =>
+        database
+          .update(acpTurns)
+          .set({ prompt: promptMarked(CUT_MARKS.told) })
+          .where(eq(acpTurns.tenantId, here.id)),
+      );
     expect(await here.reads()).toEqual([QUEUED]);
     await here.wasAWhileAgo();
     await bringsOwed();
     await bringsOwed();
+    await tellDropped(here.id);
     await allSaid(here);
     expect(await here.reads()).toEqual([QUEUED, NEVER_BEGAN(how)]);
     expect(await here.cards()).toEqual(["failed"]);
   }, 30_000);
+
+test("the conversation is busy as what was dropped is to be said, and the server goes: said as soon as it is not, once", async () => {
+  const here = await scene("untold-busy");
+  await here.handsOver();
+  await until(async () => (await here.reads()).length > 0);
+  await until(async () => (await here.onItsWay()).length === 0);
+  const then = post;
+  let tries = 0;
+  post = async () => {
+    tries += 1;
+    return "busy";
+  };
+  inTheWay.noNotice = true;
+  await here.computer.removed();
+  await here.wasAWhileAgo();
+  await bringHomeWhatIsOwed({
+    database,
+    board,
+    // The server goes after that one try.
+    tellDropped: createDroppedTurnNotices({
+      database,
+      closeCard: async () => undefined,
+      tell: sayWhereTurnWasAsked(database, sayAsBot),
+      tellAgainMs: 1_000_000,
+    }),
+  })();
+  expect(tries).toBe(1);
+  expect(await here.reads()).toEqual([QUEUED]);
+  post = then;
+  await bringsOwed();
+  await bringsOwed();
+  await allSaid(here);
+  expect(await here.reads()).toEqual([QUEUED, NEVER_BEGAN("removed")]);
+}, 30_000);
 
 for (const how of ["removed", "cut"] as const)
   test(`the work is dropped (${how}) before its hop is over, and the server goes before it says so: said as the hop is given up`, async () => {
@@ -2425,6 +2478,21 @@ for (const how of ["removed", "cut"] as const)
     expect(reads.filter((line) => line !== QUEUED)).toHaveLength(1);
   }, 30_000);
 
+for (const [how, text, stop] of [
+  ["without a word", "小码做完了这件活。"],
+  ["in an error", "小码没能完成这件活。", "error"],
+] as const)
+  test(`its work is over ${how} after the hop is, and who asked is paused by then: that is said all the same`, async () => {
+    const here = await longWork(`paused-${stop ?? "wordless"}`);
+    await until(async () => (await here.reads()).length > 0);
+    await runAsTenant(here.id, () =>
+      createBotLifecycleStore(database).pause(here.id, `${here.id}-bot`),
+    );
+    here.computer.ends("", stop);
+    await allSaid(here);
+    expect(await here.reads()).toEqual([STILL, text]);
+  }, 30_000);
+
 for (const how of ["removed", "cut"] as const)
   test(`the server goes as the work went wrong over there, and then (${how}) before the hop is tried again: its card is closed`, async () => {
     const here = await atWork(`left-wrong-${how}`);
@@ -2454,6 +2522,31 @@ for (const how of ["removed", "cut"] as const)
     expect(await here.cards()).toEqual(["failed"]);
     expect(await here.shown()).toEqual({ completed: ["stopped", "stopped"] });
   }, 30_000);
+
+test("the server goes as the work went wrong over there, and the hop is tried again: the first try's card is closed", async () => {
+  const here = await atWork("wrong-again");
+  await here.hopIsLeft();
+  await here.computer.serverRestarts();
+  await runAsTenant(here.id, () =>
+    database
+      .update(acpTurns)
+      .set({
+        status: "done",
+        prompt: sql`${acpTurns.prompt} || '{"failed": true}'::jsonb`,
+      })
+      .where(eq(acpTurns.tenantId, here.id)),
+  );
+  await here.wasAWhileAgo();
+  expect(await here.cards()).toEqual(["running"]);
+  await here.computer.isBack("lost");
+  await here.hopIsTakenUpAgain();
+  await until(() => here.computer.begun() === 2);
+  expect(await here.cards()).toEqual(["failed", "running"]);
+  here.computer.ends(DONE);
+  await allSaid(here);
+  expect(await here.reads()).toEqual([DONE]);
+  expect(await here.cards()).toEqual(["failed", "awaiting_review"]);
+}, 30_000);
 
 test("a try went wrong under the version before, and its computer is removed before the next one: not said to be done", async () => {
   const here = await atWork("before-wrong-removed");

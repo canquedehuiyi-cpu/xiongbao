@@ -5,9 +5,15 @@ import { ThreadBusyError } from "../src/agents/handoff-delivery";
 import {
   createHandoffRunner,
   type HandoffWork,
+  offerAnswerHome,
 } from "../src/agents/handoff-runner";
 import { signHandoffDeliveryRun } from "../src/agents/handoff-signing";
+import {
+  configureBotLifecycle,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
 import type { AuditStore } from "../src/audit";
+import { configureConsentGate } from "../src/legal/gate";
 import {
   MODEL_NOT_CONNECTED_MESSAGE,
   ModelNotConnectedError,
@@ -225,6 +231,68 @@ function runner(options?: {
 }
 
 describe("work for an external employee, which is given out once", () => {
+  test("what this server says itself of how the work ended waits for new terms, and costs no try", async () => {
+    const query = {
+      from: () => query,
+      where: () => query,
+      limit: async () => [],
+    };
+    configureBotLifecycle({
+      database: { select: () => query } as unknown as Parameters<
+        typeof configureBotLifecycle
+      >[0]["database"],
+    });
+    configureConsentGate({
+      version: "2",
+      contentDigest: "2",
+      due: async () => true,
+    });
+    const {
+      runner: sweeper,
+      delivered,
+      calls,
+      released,
+    } = runner({
+      claimed: [
+        {
+          ...claimed("relay:run-1:abc", 1),
+          payload: {
+            ...WORK,
+            answerIn: "thread-1",
+            answer: "小码没能完成这件活。",
+            fixed: "handoff-fixed-run-1:abc",
+          },
+        },
+      ],
+    });
+    try {
+      await sweeper.sweep();
+    } finally {
+      configureConsentGate(undefined);
+      resetBotLifecycleForTests();
+    }
+    expect(delivered).toEqual([]);
+    expect(calls).toEqual([
+      { verb: "release", key: "relay:run-1:abc", owner: "replica-a" },
+    ]);
+    expect(released.map(({ uncounted }) => uncounted)).toEqual([true]);
+  });
+
+  test("what this server says itself of two pieces of work asked in one conversation is two lines, and of one tried again is one", async () => {
+    const lines: (string | undefined)[] = [];
+    const queue = {
+      offer: async ({ payload }: { payload?: unknown }) => {
+        lines.push((payload as HandoffWork).fixed);
+      },
+    } as unknown as WorkQueue;
+    for (const key of ["run-1:abc", "run-1:def", "run-1:abc"])
+      await offerAnswerHome(queue, WORK, key, "小码没能完成这件活。", {
+        fixed: true,
+      });
+    expect(new Set(lines).size).toBe(2);
+    expect(lines[2]).toBe(lines[0] as string);
+  });
+
   test("a later try finds it still has the work: nothing is run, and that is said where it was asked", async () => {
     const asked: string[][] = [];
     const {

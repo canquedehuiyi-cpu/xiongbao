@@ -31,6 +31,7 @@ import { workGoesOn } from "../threads/making-way";
 import { markModelFree } from "../threads/model-free";
 import { onlyStopped, saidAll } from "../threads/stopped-runs";
 import { suppressRunnerCard } from "../threads/unattended-card";
+import { couldNotFinish } from "./acp/left-work";
 import { RUN_ASSERTION_PROP } from "./callback-token";
 import type { HandoffDelivery, HandoffWork } from "./handoff-runner";
 import { BotPausedError } from "./lifecycle";
@@ -785,7 +786,7 @@ export function createHandoffDelivery(options: {
           hop.error ??
             (error instanceof BotPausedError
               ? pausedHalfway(name)
-              : `${name}没能完成这件活。`),
+              : couldNotFinish(name)),
         ].join("\n\n");
       let waited: ReturnType<typeof setTimeout> | undefined;
       const inTime = await Promise.race([

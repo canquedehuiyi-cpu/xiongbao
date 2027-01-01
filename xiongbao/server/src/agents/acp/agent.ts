@@ -54,6 +54,7 @@ import { BotPausedError, isBotPaused } from "../lifecycle";
 import type { AcpModelAccess } from "../model-proxy/access";
 import { type AcpContextLoader, messageText } from "./context";
 import type { AcpDelivery, AcpDeliveryTurn } from "./delivery";
+import { couldNotFinish } from "./left-work";
 import { ACP_SAID, type AcpRelay, ConversationTaken } from "./relay";
 import { createAcpTranslator } from "./translate";
 import {
@@ -1822,7 +1823,7 @@ export function createAcpTurnStarter(options: {
             error =
               typeof message === "string" && message
                 ? message
-                : `${employee.name}没能完成这件活。`;
+                : couldNotFinish(employee.name);
           else if (event.type === EventType.CUSTOM && name === "acp.queued")
             queuedAgain = true;
         },
@@ -1833,7 +1834,7 @@ export function createAcpTurnStarter(options: {
               : reason,
           );
           // Before its prompt went out it goes back in the queue and is tried again: nothing to say.
-          if (prompted) tell(`${employee.name}没能完成这件活。`, true);
+          if (prompted) tell(couldNotFinish(employee.name), true);
         },
         complete: () => {
           runFailed(new Error("the run ended before its prompt was written"));

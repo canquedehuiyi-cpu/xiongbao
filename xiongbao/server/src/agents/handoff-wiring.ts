@@ -51,9 +51,11 @@ import {
   type DroppedTurn,
   HOP_OF_CHANGED_COMPUTER,
   TURN_OF_REMOVED_COMPUTER,
+  toldOfDropped,
+  untellDropped,
 } from "./acp/account-cut";
 import { isExternalEmployee } from "./acp/external";
-import { LEFT_WORK } from "./acp/left-work";
+import { couldNotFinish, LEFT_WORK } from "./acp/left-work";
 import type { AcpClosedTurn, AcpRelay } from "./acp/relay";
 import {
   ACTIVE_ACP_TURN_STATUSES,
@@ -250,10 +252,16 @@ const hopOf = async (
     }))
     .find(({ nth }) => nth > 0);
 
+/** What a hop said of its work is made good: it owes nothing more (`endsOwingFrom`). */
+const owesNothing = (database: Pick<Database, "update">, which: SQL) =>
+  database
+    .update(workItems)
+    .set({ payload: sql`${workItems.payload} - 'owes'` })
+    .where(and(eq(workItems.kind, HANDOFF_KIND), which));
+
 /**
- * What a hop said of its work while it went on (「电脑回来后自动继续」, 「做完会告诉你」) is out of date, and owes
- * nothing more (`endsOwingFrom`). It is not said any more where it is still on its way: it would be the last
- * word.
+ * What a hop said of its work while it went on (「电脑回来后自动继续」, 「做完会告诉你」) is out of date: not said any
+ * more where it is still on its way, as it would be the last word. What it promised is owed until it is said.
  */
 const interimOver = (
   database: Pick<Database, "update">,
@@ -268,7 +276,6 @@ const interimOver = (
       claimedBy: null,
       leaseUntil: null,
       lastError: sql`case when ${workItems.finishedAt} is null then ${why}::text else ${workItems.lastError} end`,
-      payload: sql`${workItems.payload} - 'owes'`,
     })
     .where(and(eq(workItems.kind, HANDOFF_KIND), which));
 
@@ -389,13 +396,17 @@ export const sayWhereTurnWasAsked =
               and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, hop.key)),
             );
         }
-        await interimOver(database, interimOf(hop, runRef), why);
-        return { threadId: found.askedIn, text: why };
+        const interim = interimOf(hop, runRef);
+        await interimOver(database, interim, why);
+        return { now: { threadId: found.askedIn, text: why }, interim };
       }));
-    return sayWhereHopWasAsked(
+    const said = await sayWhereHopWasAsked(
       database,
       say,
-    )({ ...line, threadId, ...asked, handedTo: agentId });
+    )({ ...line, threadId, ...(asked ? asked.now : {}), handedTo: agentId });
+    if (said && asked)
+      await runAsTenant(tenantId, () => owesNothing(database, asked.interim));
+    return said;
   };
 
 /**
@@ -539,7 +550,10 @@ const bringsHome =
         (text.replace(GO_ON, "要接着做，请再交代一次。") ||
           doneWithoutAWord(name));
       // This server's own words: for everybody in a group, as its other lines there are (`sayFixed`).
-      const fixed = ended === true || why !== null;
+      const fixed =
+        ended === true ||
+        why !== null ||
+        ["", doneWithoutAWord(name), couldNotFinish(name)].includes(text);
       const answer =
         fixed && (await isInGroup(database, askedIn))
           ? forEveryone(said)
@@ -564,11 +578,9 @@ const bringsHome =
               )
               .for("update")
           : [];
-        await interimOver(
-          transaction,
-          interimOf(hop, runRef),
-          "its answer came",
-        );
+        const interim = interimOf(hop, runRef);
+        await interimOver(transaction, interim, "its answer came");
+        await owesNothing(transaction, interim);
         await offerAnswerHome(
           createWorkQueue(transaction as unknown as Database),
           {
@@ -760,16 +772,18 @@ export const bringHomeWhatIsOwed = (deps: {
         .limit(50),
     );
     for (const { key, failed, dropped, ...turn } of owed) {
-      const { tenantId } = turn;
-      if (dropped) await tellDropped?.(tenantId);
-      else await closes({ ...turn, ...(failed ? { failed } : {}) });
+      const { tenantId, runRef } = turn;
+      const own = <T>(body: () => Promise<T>) => runAsTenant(tenantId, body);
+      if (dropped) {
+        // Owed still, it was not said, also where it is marked as told: the server went in between.
+        await own(() => untellDropped(database, tenantId, runRef));
+        await tellDropped?.(tenantId);
+        // Its conversation is busy: the next round.
+        if (!(await own(() => toldOfDropped(database, tenantId, runRef))))
+          continue;
+      } else await closes({ ...turn, ...(failed ? { failed } : {}) });
       // Also where nothing is said of it, its person having stopped it.
-      await runAsTenant(tenantId, () =>
-        database
-          .update(workItems)
-          .set({ payload: sql`${workItems.payload} - 'owes'` })
-          .where(and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, key))),
-      );
+      await own(() => owesNothing(database, eq(workItems.key, key)));
     }
     return owed.length;
   };
@@ -935,7 +949,11 @@ const alreadyAtItFrom = (deps: {
             });
         });
     const last = await lastTry(database, work, runIds, key);
-    if (!last || last.wentWrong) return null;
+    if (!last) return null;
+    if (last.wentWrong) {
+      await closesCard(deps)(tenantId, last.runRef, true);
+      return null;
+    }
     if (last.open) return { runId: last.runRef, text: stillAtIt(last.name) };
     if (!last.said) {
       if (last.justOver) return "soon";

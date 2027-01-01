@@ -21,6 +21,8 @@ export const LEFT_WORK = {
   failed:
     "这件活在电脑上出错停下了，没有做完。可能已经做了一部分，请先核对，需要的话再重新交代。",
 } as const;
+/** 出了错，又没留下别的话：派的人读到的那一句。 */
+export const couldNotFinish = (name: string) => `${name}没能完成这件活。`;
 /** 没开始的只是后来补的那一句，这件活本身有人接下做过。 */
 const LATER_GONE =
   "这件活后来补的那一句还没开始就取消了。做没做完请先核对，需要的话请再说一次。";
