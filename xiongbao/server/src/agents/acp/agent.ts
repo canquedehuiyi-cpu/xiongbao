@@ -1432,7 +1432,8 @@ export type AcpThreadRunner = {
  * to close the card it left open).
  *
  * Once the run is over, `announce` is told its answer, or that it failed (to bump the roster, or put
- * it in a group's shared transcript). A run that only found the turn queued again says nothing.
+ * it in a group's shared transcript), or with no text that it ended without a word. A run that only
+ * found the turn queued again says nothing.
  *
  * `adopt` (the relay's `adoptTurn`): the same, for a turn ALREADY ON THE DEVICE that no run of this
  * process follows (after a restart, or a reconnect from another server). The run sends nothing: it
@@ -1460,6 +1461,9 @@ export function createAcpTurnStarter(options: {
     agentId: string;
     threadId: string;
     ownerUserId: string;
+    /** The card the turn answers for. */
+    runRef?: string;
+    /** Empty where it did the work and said nothing. */
     text: string;
     failed: boolean;
   }) => Promise<void>;
@@ -1552,6 +1556,7 @@ export function createAcpTurnStarter(options: {
             agentId: row.agentId,
             threadId: row.threadId,
             ownerUserId: employee.ownerUserId,
+            ...(runRef ? { runRef } : {}),
             text,
             failed: failedRun,
           }),
@@ -1609,7 +1614,7 @@ export function createAcpTurnStarter(options: {
           if (queuedAgain || !prompted) return;
           const text = said.join("").trim();
           if (error) tell(text ? `${text}\n\n${error}` : error, true);
-          else if (text) tell(text, false);
+          else tell(text, false);
         },
       });
       await Promise.race([agent.started, failed]);

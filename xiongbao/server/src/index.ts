@@ -73,6 +73,7 @@ import { createAgentFetch } from "./agents/endpoint";
 import { createHandoffDesk } from "./agents/handoff";
 import { createHandoffRunner } from "./agents/handoff-runner";
 import {
+  handedWorkComesBack,
   sayWhereTurnWasAsked,
   startHandoffDelivery,
 } from "./agents/handoff-wiring";
@@ -4118,6 +4119,7 @@ await startupLifecycle.run(async (startup) => {
    * same runner. Its answer then reaches the conversation as a relayed answer does: into a group's
    * shared transcript for a group thread, else the roster is bumped like a queued action's outcome.
    */
+  const bringHandedWorkBack = handedWorkComesBack(database);
   startAcpTurn = createAcpTurnStarter({
     database,
     turns: acpTurnStore,
@@ -4133,7 +4135,17 @@ await startupLifecycle.run(async (startup) => {
           onlyUnsettled: true,
         });
     },
-    announce: async ({ threadId, agentId, ownerUserId, text }) => {
+    announce: async ({
+      tenantId,
+      threadId,
+      agentId,
+      ownerUserId,
+      runRef,
+      text,
+    }) => {
+      // Work another employee handed to it is waited for in that one's conversation, not in this thread.
+      if (await bringHandedWorkBack({ tenantId, runRef, text })) return;
+      if (!text) return;
       if (
         await groupConversations.announceExternal({ threadId, agentId, text })
       )

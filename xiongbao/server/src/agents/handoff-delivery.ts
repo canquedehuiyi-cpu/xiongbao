@@ -32,6 +32,7 @@ import { onlyStopped, saidAll } from "../threads/stopped-runs";
 import { suppressRunnerCard } from "../threads/unattended-card";
 import { RUN_ASSERTION_PROP } from "./callback-token";
 import type { HandoffDelivery, HandoffWork } from "./handoff-runner";
+import { BotPausedError } from "./lifecycle";
 import { textOf } from "./message-text";
 
 /** Whatever runs an agent against a thread and records what it did. */
@@ -179,6 +180,21 @@ export function createHandoffDelivery(options: {
    */
   deadlineMs?: number;
   /**
+   * The name of the external employee this Bot is (Codex and the like), or null for any other Bot.
+   *
+   * Its turn is work on somebody's computer, which takes the time it takes and is bounded by itself. Given
+   * up on at the deadline, the hop would be tried again and the computer given the same work once more, while
+   * it is still doing it: so at the deadline only the WAIT ends. The hop is over, says so, and what comes of
+   * the work is brought home later (`comesBack`).
+   */
+  externalEmployee?: (botId: string) => Promise<string | null>;
+  /** Brings home what became of work that went on after its hop (`runId`) was over. */
+  comesBack?: (input: {
+    actorId: string;
+    runId: string;
+    text: string;
+  }) => Promise<unknown>;
+  /**
    * How long a hop waits for the conversation it speaks in to be free before handing the hop back to
    * the queue. Overridden by tests; see `BUSY_WAIT_MS`.
    */
@@ -217,14 +233,25 @@ export function createHandoffDelivery(options: {
     quota,
     modelNotConnected,
     botNames,
+    externalEmployee,
+    comesBack,
     deadlineMs = DEFAULT_DELIVERY_DEADLINE_MS,
     busyWaitMs = BUSY_WAIT_MS,
     renewEveryMs = LOCK_RENEW_EVERY_MS,
     lockLifetimeMs = THREAD_LOCK_TTL_SECONDS * 1000,
   } = options;
 
-  return {
-    async deliver({ work, message, shown, assertion, runId: asRun }) {
+  const inFull = {
+    async deliver(
+      {
+        work,
+        message,
+        shown,
+        assertion,
+        runId: asRun,
+      }: Parameters<HandoffDelivery["deliver"]>[0],
+      hop: HopTurn,
+    ) {
       /*
        * Admitted before anything else, as every headless turn is: refused if the person paused the
        * Bot while this hop waited, or if "Use Bots" or the model allowlist refuse it, before the Bot
@@ -302,6 +329,7 @@ export function createHandoffDelivery(options: {
        * will ever be shown.
        */
       const said: string[] = [];
+      hop.said = said;
       let saying = "";
       /** The first model the stream named: what a remote Bot, which picks its own, is recorded as. */
       let observedModel: string | undefined;
@@ -324,6 +352,14 @@ export function createHandoffDelivery(options: {
                 seen.count += 1;
                 const type = String(emitted?.event?.type ?? "");
                 seen.last = type;
+                const { name, message: why } = (emitted?.event ?? {}) as {
+                  name?: unknown;
+                  message?: unknown;
+                };
+                if (type === "CUSTOM" && name === "acp.queued")
+                  hop.queued = true;
+                if (type === "RUN_ERROR" && typeof why === "string")
+                  hop.error = why;
                 if (
                   !observedModel &&
                   type !== "MESSAGES_SNAPSHOT" &&
@@ -438,6 +474,7 @@ export function createHandoffDelivery(options: {
         }
 
         const runId = held.runId;
+        hop.runId = runId;
 
         /*
          * The board's place for this hop, and whether it got an answer. Declared here rather than where
@@ -593,7 +630,7 @@ export function createHandoffDelivery(options: {
                   forwardedProps: { [RUN_ASSERTION_PROP]: assertion },
                 },
               }),
-              deadlineMs,
+              hop.deadlineMs,
               AbortSignal.any([paused, lockLost.signal]),
               () => {
                 return runner
@@ -661,8 +698,11 @@ export function createHandoffDelivery(options: {
            * deadline, and on a pause, so anything that did not come back answered is a hop that did not
            * finish. The write never replaces the hop's own outcome -- the throw still goes up to the
            * runner, which is what puts the hop back on the queue or relays the failure.
+           *
+           * Not where the turn only went into an external employee's queue (`acp.queued`): nothing was done
+           * yet, and the run that does the work finishes this card (`adoptRunnerCard`).
            */
-          if (board && card) {
+          if (board && card && !hop.queued) {
             await board
               .finished({
                 tenantId: work.actorId,
@@ -689,7 +729,7 @@ export function createHandoffDelivery(options: {
             .catch(() => {});
         }
       } finally {
-        if (lightsAskingChannel) {
+        if (lightsAskingChannel && !hop.letGo) {
           await setBusy?.({ threadId: work.threadId, busy: false }).catch(
             () => {},
           );
@@ -703,7 +743,78 @@ export function createHandoffDelivery(options: {
       return { answer: said.length > 0 ? said.join("\n\n") : null };
     },
   };
+
+  return {
+    async deliver(input) {
+      const { work } = input;
+      const name = work.answerIn
+        ? null
+        : ((await externalEmployee?.(work.toBotId)) ?? null);
+      const hop: HopTurn = { deadlineMs: name ? null : deadlineMs };
+      const ended = inFull.deliver(input, hop);
+      if (!name) return ended;
+      let waited: ReturnType<typeof setTimeout> | undefined;
+      const inTime = await Promise.race([
+        ended,
+        new Promise<null>((resolve) => {
+          waited = setTimeout(() => resolve(null), deadlineMs);
+        }),
+      ]).finally(() => clearTimeout(waited));
+      if (inTime) return { ...inTime, external: true };
+
+      hop.letGo = true;
+      await setBusy?.({ threadId: work.threadId, busy: false }).catch(() => {});
+      void ended
+        .then(
+          ({ answer }) => answer ?? doneWithoutAWord(name),
+          (error: unknown) =>
+            [
+              ...(hop.said ?? []),
+              hop.error ??
+                (error instanceof BotPausedError
+                  ? `${name}已经暂停，这件活没有做完。`
+                  : `${name}没能完成这件活。`),
+            ].join("\n\n"),
+        )
+        .then((text) =>
+          comesBack?.({
+            actorId: work.actorId,
+            runId: hop.runId ?? "",
+            text,
+          }),
+        )
+        .catch((error: unknown) =>
+          console.warn(
+            "Could not bring home the answer of work that outlasted its hop.",
+            error,
+          ),
+        );
+      return { answer: stillAtIt(name), external: true };
+    },
+  };
 }
+
+/** One hop's turn, as the wait for it and the turn itself both see it. */
+type HopTurn = {
+  /** When the turn is given up on. Null: never here, it is bounded by itself. */
+  deadlineMs: number | null;
+  /** The run it became, which its card is filed under. */
+  runId?: string;
+  /** It went into an external employee's queue and has not begun. */
+  queued?: boolean;
+  /** The hop is over and the work goes on. */
+  letGo?: boolean;
+  /** What was said, and what the run said went wrong. */
+  said?: string[];
+  error?: string;
+};
+
+/** An external employee is at work on what was handed to it, and the hop does not wait any longer. */
+export const stillAtIt = (name: string) =>
+  `${name}还没做完这件活，做完会在这里告诉你。`;
+
+/** It did the work and left no words to bring home. */
+export const doneWithoutAWord = (name: string) => `${name}做完了这件活。`;
 
 /**
  * The conversation, as a person would read it, with the asking Bot's tool traffic left out.
@@ -929,7 +1040,7 @@ const DEFAULT_DELIVERY_DEADLINE_MS = 5 * 60_000;
  */
 function settled(
   events: Observable<BaseEvent>,
-  deadlineMs: number,
+  deadlineMs: number | null,
   /**
    * Aborts when the person pauses the Bot or the conversation's lock is lost; the run is stopped and
    * the hop fails with the reason.
@@ -976,9 +1087,12 @@ function settled(
       subscription?.unsubscribe();
       settle();
     };
-    const timer = setTimeout(() => {
-      finish(() => reject(new Error(timedOut())));
-    }, deadlineMs);
+    const timer =
+      deadlineMs === null
+        ? undefined
+        : setTimeout(() => {
+            finish(() => reject(new Error(timedOut())));
+          }, deadlineMs);
     if (paused.aborted) {
       onPause();
       return;

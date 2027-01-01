@@ -534,7 +534,7 @@ async function handedOverWhileOff(name: string) {
   await here.handsOver();
   expect(await until(here.over)).toBe(true);
   expect(await here.waiting()).toEqual(["queued"]);
-  expect(await here.shown()).toEqual(["delivered"]);
+  expect(await here.shown()).toEqual(["queued"]);
   return here;
 }
 const isToldWhereItWasAsked = async (here: Scene, why = "那台电脑就被移除") => {
@@ -553,7 +553,7 @@ for (const [n, [what, waits, change]] of CHANGES.entries())
     if (waits) {
       expect(await here.waiting()).toEqual(["queued"]);
       expect(said).toEqual([]);
-      expect(await here.shown()).toEqual(["delivered"]);
+      expect(await here.shown()).toEqual(["queued"]);
       return;
     }
     await isToldWhereItWasAsked(here);

@@ -107,7 +107,11 @@ export type HandoffDelivery = {
     assertion: string;
     /** The run id to ask for. The same for each try that found the conversation busy. */
     runId?: string;
-  }) => Promise<{ answer: string | null }>;
+  }) => Promise<{
+    answer: string | null;
+    /** An external employee's: nobody else's try does this work again while its turn is open. */
+    external?: boolean;
+  }>;
 };
 
 export type HandoffRunReport = {
@@ -167,6 +171,12 @@ export function createHandoffRunner(options: {
    * account's, since the hop (`key`) was offered: it is not begun there, nor again, paired anew or not.
    */
   computerChanged?: (work: HandoffWork, key: string) => Promise<boolean>;
+  /**
+   * What to say where a hop is tried again though the external employee it is for still has the work of an
+   * earlier try (one of the runs `runIds`), its server having gone in between: the same work is not given
+   * out twice, and its answer comes home from the turn that has it. Null: nobody has it.
+   */
+  alreadyAtIt?: (work: HandoffWork, runIds: string[]) => Promise<string | null>;
   /** The first wait after a busy conversation, doubled each time up to `BUSY_RETRY_MAX_MS`. */
   busyRetryFirstMs?: number;
   /**
@@ -213,6 +223,7 @@ export function createHandoffRunner(options: {
     busyRetryFirstMs = BUSY_RETRY_FIRST_MS,
     answerGone,
     computerChanged,
+    alreadyAtIt,
     onSettled,
     sayStopped,
   } = options;
@@ -363,27 +374,7 @@ export function createHandoffRunner(options: {
    * conversation, and in every prompt that reads it afterwards.
    */
   const relay = (work: HandoffWork, key: string, answer: string) =>
-    queue.offer({
-      kind: HANDOFF_KIND,
-      // Outside the run's fan-out prefix and keyed on the hop, for the same two reasons as the
-      // notice below: a relay is not a Bot this run asked for, and one run may legally ask the
-      // same Bot two different things.
-      key: `relay:${key}`,
-      payload: {
-        fromBotId: work.toBotId,
-        toBotId: work.fromBotId,
-        actorId: work.actorId,
-        threadId: work.threadId,
-        runId: work.runId,
-        depth: work.depth,
-        ...(work.initiator ? { initiator: work.initiator } : {}),
-        ...(work.toName ? { fromName: work.toName } : {}),
-        ...(work.fromName ? { toName: work.fromName } : {}),
-        answerIn: work.threadId,
-        answer: clip(answer),
-        task: `You asked ${work.toName ?? work.toBotId} to help with this: ${work.task}\n\nIt answered:\n\n${clip(answer)}\n\nGive the person the outcome. Keep what matters, drop the pleasantries, and say it came from ${work.toName ?? work.toBotId}.`,
-      } as unknown as Record<string, unknown>,
-    });
+    offerAnswerHome(queue, work, key, answer);
 
   /*
    * What the asking Bot is told when a hop failed for good: by the asked Bot's name, and plainly whose
@@ -660,13 +651,25 @@ export function createHandoffRunner(options: {
 
             try {
               const shown = summarise(work);
-              const { answer } = await delivery.deliver({
-                work,
-                message: attribute(work),
-                ...(shown ? { shown } : {}),
-                assertion: sign(work, { key: item.key, owner }),
-                runId: handoffRunId(item.key, item.attempts),
-              });
+              const runId = handoffRunId(item.key, item.attempts);
+              const hasIt =
+                item.attempts > 1 && !work.answerIn
+                  ? await alreadyAtIt?.(
+                      work,
+                      Array.from({ length: item.attempts - 1 }, (_, before) =>
+                        handoffRunId(item.key, before + 1),
+                      ),
+                    )
+                  : null;
+              const { answer, external } = hasIt
+                ? { answer: hasIt }
+                : await delivery.deliver({
+                    work,
+                    message: attribute(work),
+                    ...(shown ? { shown } : {}),
+                    assertion: sign(work, { key: item.key, owner }),
+                    runId,
+                  });
               const kept = await queue.finish({
                 kind: HANDOFF_KIND,
                 key: item.key,
@@ -685,6 +688,15 @@ export function createHandoffRunner(options: {
                   key: item.key,
                   reason: "delivered, but the lease had gone elsewhere",
                 });
+                // Whoever has the hop now found the work still being done (`alreadyAtIt`) and left it to this.
+                if (external && answer)
+                  await offerAnswerHome(queue, work, runId, answer).catch(
+                    (failure) =>
+                      console.warn(
+                        "Could not queue the relay for a delivered hop.",
+                        failure,
+                      ),
+                  );
                 await recordAuditEvent(auditStore, {
                   eventType: "agent.handoff_retried",
                   targetType: "agent",
@@ -895,6 +907,39 @@ function clip(answer: string): string {
   if (answer.length <= RELAY_ANSWER_LIMIT) return answer;
   return `${cutAtCodeUnits(answer, RELAY_ANSWER_LIMIT)}\n\n[…the answer was cut here for length]`;
 }
+
+/**
+ * An answer, on its way home through the queue (`relay` in the runner above says why there). `key` is the
+ * hop's, or the run's for an answer that comes after its hop was over: that hop may have said something
+ * already, under its own key.
+ */
+export const offerAnswerHome = (
+  queue: Pick<WorkQueue, "offer">,
+  work: HandoffWork,
+  key: string,
+  answer: string,
+) =>
+  queue.offer({
+    kind: HANDOFF_KIND,
+    // Outside the run's fan-out prefix and keyed on the hop, for the same two reasons as the
+    // runner's notice: a relay is not a Bot this run asked for, and one run may legally ask the
+    // same Bot two different things.
+    key: `relay:${key}`,
+    payload: {
+      fromBotId: work.toBotId,
+      toBotId: work.fromBotId,
+      actorId: work.actorId,
+      threadId: work.threadId,
+      runId: work.runId,
+      depth: work.depth,
+      ...(work.initiator ? { initiator: work.initiator } : {}),
+      ...(work.toName ? { fromName: work.toName } : {}),
+      ...(work.fromName ? { toName: work.fromName } : {}),
+      answerIn: work.threadId,
+      answer: clip(answer),
+      task: `You asked ${work.toName ?? work.toBotId} to help with this: ${work.task}\n\nIt answered:\n\n${clip(answer)}\n\nGive the person the outcome. Keep what matters, drop the pleasantries, and say it came from ${work.toName ?? work.toBotId}.`,
+    } as unknown as Record<string, unknown>,
+  });
 
 /**
  * The same failure, in words that can be said out loud.

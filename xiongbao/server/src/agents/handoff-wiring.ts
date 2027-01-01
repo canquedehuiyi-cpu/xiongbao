@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { workOwner } from "@xiongbao/shared/work-owner";
-import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, notInArray, sql } from "drizzle-orm";
 import { type AuditStore, handoffInitiator } from "../audit";
 import type { StartupScope } from "../auth/role-writer-lifecycle";
 import type { GroupConversations } from "../channels/group";
@@ -10,6 +10,7 @@ import type { DeploymentConfig } from "../config";
 import type { MountedCopilotRuntime } from "../copilot";
 import type { Database } from "../db/client";
 import {
+  acpTurns,
   agentProfiles,
   agents,
   channels,
@@ -32,9 +33,18 @@ import {
 } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import type { DroppedTurn } from "./acp/account-cut";
+import { FINAL_ACP_TURN_STATUSES } from "./acp/turns";
 import { HANDOFF_KIND, handoffRunId } from "./handoff";
-import { createHandoffDelivery } from "./handoff-delivery";
-import { createHandoffRunner, type HandoffWork } from "./handoff-runner";
+import {
+  createHandoffDelivery,
+  doneWithoutAWord,
+  stillAtIt,
+} from "./handoff-delivery";
+import {
+  createHandoffRunner,
+  type HandoffWork,
+  offerAnswerHome,
+} from "./handoff-runner";
 import { signHandoffDeliveryRun } from "./handoff-signing";
 import type { AgentActor } from "./profile-types";
 import { loadDeviceAcpEmployee } from "./runtime-agents";
@@ -122,6 +132,29 @@ export const sayWhereHopWasAsked =
 const HANDED_OVER = /^(?:之前排队|转交出去)的这件活/;
 
 /**
+ * The card of the hop whose turn ran as `runRef`: where the work was asked, who has it and what it is. It
+ * outlives the hop's row. Null: that run was no hop's. In the person's own frame.
+ */
+const hopCard = async (database: Database, tenantId: string, runRef: string) =>
+  (
+    await database
+      .select({
+        askedIn: tasks.channelRef,
+        doneBy: tasks.executorAgentId,
+        title: tasks.title,
+      })
+      .from(tasks)
+      .where(
+        and(
+          eq(tasks.tenantId, tenantId),
+          eq(tasks.runRef, runRef),
+          eq(tasks.source, "handoff"),
+        ),
+      )
+      .limit(1)
+  )[0] ?? null;
+
+/**
  * Says that an external employee's waiting turn was given up, where it was asked: for work handed to
  * it, the conversation that handed it on, by the card its hop opened there, and not the scratch thread
  * nobody reads. Its hop, over since the turn was queued, then no longer reads as delivered.
@@ -134,17 +167,7 @@ export const sayWhereTurnWasAsked =
     const askedIn =
       runRef &&
       (await runAsTenant(tenantId, async () => {
-        const [card] = await database
-          .select({ threadId: tasks.channelRef })
-          .from(tasks)
-          .where(
-            and(
-              eq(tasks.tenantId, tenantId),
-              eq(tasks.runRef, runRef),
-              eq(tasks.source, "handoff"),
-            ),
-          )
-          .limit(1);
+        const card = await hopCard(database, tenantId, runRef);
         if (!card) return null;
         const hops = await database
           .select({ key: workItems.key, attempts: workItems.attempts })
@@ -154,12 +177,14 @@ export const sayWhereTurnWasAsked =
               eq(workItems.tenantId, tenantId),
               eq(workItems.kind, HANDOFF_KIND),
               isNotNull(workItems.finishedAt),
-              isNull(workItems.lastError),
               sql`${workItems.payload}->>'toBotId' = ${agentId}`,
             ),
           );
-        const hop = hops.find(
-          ({ key, attempts }) => handoffRunId(key, attempts) === runRef,
+        // Any try's: a later one leaves the work to the turn that has it (`alreadyAtIt`).
+        const hop = hops.find(({ key, attempts }) =>
+          Array.from({ length: attempts }, (_, before) =>
+            handoffRunId(key, before + 1),
+          ).includes(runRef),
         );
         if (hop)
           await database
@@ -168,7 +193,7 @@ export const sayWhereTurnWasAsked =
             .where(
               and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, hop.key)),
             );
-        return card.threadId;
+        return card.askedIn;
       }));
     return askedIn
       ? sayWhereHopWasAsked(
@@ -201,6 +226,82 @@ export const hopComputerChangedFrom =
         hop.offeredAt,
       )
     );
+  };
+
+/**
+ * Brings home what became of work an external employee had from a hop that is over: its computer was off and
+ * the work waited, or it took longer than a hop waits. Through the queue, as an answer in time goes, and read
+ * off the hop's card, which outlives the hop's row. False: the run (`runRef`) was no hop's. No text: it ended
+ * without a word. Told twice, it is said once.
+ */
+export const handedWorkComesBack = (database: Database) => {
+  const queue = createWorkQueue(database);
+  return ({
+    tenantId,
+    runRef,
+    text,
+  }: {
+    tenantId: string;
+    runRef?: string;
+    text: string;
+  }): Promise<boolean> =>
+    runAsTenant(tenantId, async () => {
+      const card = runRef && (await hopCard(database, tenantId, runRef));
+      if (!card) return false;
+      const { askedIn, doneBy, title } = card;
+      const [asked] = askedIn
+        ? await database
+            .select({ by: threads.agentId })
+            .from(threads)
+            .where(eq(threads.id, askedIn))
+            .limit(1)
+        : [];
+      // The conversation is gone: there is nobody to tell.
+      if (!askedIn || !asked || !doneBy) return true;
+      const askedBy = asked.by;
+      const names = await botNamesFrom(database)([askedBy, doneBy]);
+      const [fromName, toName] = [names.get(askedBy), names.get(doneBy)];
+      await offerAnswerHome(
+        queue,
+        {
+          fromBotId: askedBy,
+          toBotId: doneBy,
+          actorId: tenantId,
+          threadId: askedIn,
+          runId: runRef,
+          depth: 1,
+          task: title,
+          ...(fromName ? { fromName } : {}),
+          ...(toName ? { toName } : {}),
+        },
+        runRef,
+        text || doneWithoutAWord(toName ?? doneBy),
+      );
+      return true;
+    });
+};
+
+/**
+ * What to say of a hop that is tried again while the external employee it is for still has the work from an
+ * earlier try (one of the runs `runIds`), waiting or under way. Null: it has not. In the person's own frame.
+ */
+const alreadyAtItFrom =
+  (database: Database) =>
+  async (work: HandoffWork, runIds: string[]): Promise<string | null> => {
+    const [turn] = await database
+      .select({ name: agents.name })
+      .from(acpTurns)
+      .innerJoin(agents, eq(agents.id, acpTurns.agentId))
+      .where(
+        and(
+          eq(acpTurns.tenantId, work.actorId),
+          eq(acpTurns.agentId, work.toBotId),
+          notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES]),
+          inArray(sql<string>`${acpTurns.prompt}->>'runRef'`, runIds),
+        ),
+      )
+      .limit(1);
+    return turn ? stillAtIt(turn.name) : null;
   };
 
 /**
@@ -253,6 +354,8 @@ export async function startHandoffDelivery(deps: {
   hold?: HoldConversation;
   /** Says a line where the hop was asked. False: that conversation is mid-run. */
   say?: (line: Line) => Promise<boolean>;
+  /** How long a hop waits for its answer. Overridden by tests; see `createHandoffDelivery`. */
+  hopWaitsMs?: number;
   startup?: Pick<StartupScope, "acquire" | "acquireSync">;
 }): Promise<WorkOfferedListener> {
   const {
@@ -266,6 +369,7 @@ export async function startHandoffDelivery(deps: {
     channelStore,
     say,
   } = deps;
+  const comesBack = handedWorkComesBack(database);
   const runner = createHandoffRunner({
     queue: createWorkQueue(database),
     owner: workOwner("handoff"),
@@ -280,6 +384,7 @@ export async function startHandoffDelivery(deps: {
     onSettled: (work) => channelStore.signalWork(work.threadId),
     answerGone: answerGoneFrom(database),
     computerChanged: hopComputerChangedFrom(database),
+    alreadyAtIt: alreadyAtItFrom(database),
     ...(say ? { sayStopped: sayWhereHopWasAsked(database, say) } : {}),
     delivery: createHandoffDelivery({
       admission: serverTurnAdmission,
@@ -361,6 +466,12 @@ export async function startHandoffDelivery(deps: {
       // Who answered, for another Bot's answer in the conversation a forward hop quotes.
       botNames: botNamesFrom(database),
       newRunId: () => randomUUID(),
+      // An external employee's work goes on when the hop stops waiting for it, and is brought home then.
+      externalEmployee: async (botId) =>
+        (await loadDeviceAcpEmployee(database, botId))?.name ?? null,
+      comesBack: ({ actorId, runId, text }) =>
+        comesBack({ tenantId: actorId, runRef: runId, text }),
+      ...(deps.hopWaitsMs === undefined ? {} : { deadlineMs: deps.hopWaitsMs }),
       // The deployment's own runner, which is what the mounted runtime is running a person's turns
       // through, so the hop writes to the same store (R0: local threads).
       runner: copilotRuntime.threadRunner() as never,

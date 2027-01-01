@@ -12,6 +12,7 @@
 import { approvalPhrase } from "@xiongbao/shared/tool-name";
 import {
   and,
+  asc,
   desc,
   eq,
   gte,
@@ -37,6 +38,7 @@ import { channelMemberGroupAccessSql } from "../auth/org-groups";
 import { plainLine } from "../channels/text";
 import type { Database } from "../db/client";
 import {
+  acpTurns,
   approvalRequests,
   botTasks,
   channelAgents,
@@ -51,6 +53,7 @@ import {
   responsibilityTriggers,
   routineRuns,
   routines,
+  tasks,
   workItems,
 } from "../db/schema";
 import { routineRunsGoal } from "../responsibilities/types";
@@ -213,6 +216,61 @@ export function createActivityStore(database: Database) {
       // Forward hops only: a relay or a failure notice is the tail of a hop, not a task of its own.
       sql`${workItems.payload}->>'answerIn' is null`,
     );
+
+  /**
+   * Where the work of these hops is, by key, for a hop that is over while its work is not: an external
+   * employee's computer was off, or it is at work for longer than a hop waits. Told by the hop's card, and
+   * by the turn that answers for it. Absent: the work was over with its hop.
+   */
+  async function whereHandedWorkIs(
+    ownerUserId: string,
+    hops: readonly { key: string; attempts: number }[],
+  ): Promise<Map<string, "queued" | "running" | "failed" | "cancelled">> {
+    const went = new Map<
+      string,
+      "queued" | "running" | "failed" | "cancelled"
+    >();
+    const hopOf = new Map(
+      hops.flatMap(({ key, attempts }) =>
+        Array.from(
+          { length: attempts },
+          (_, before) => [handoffRunId(key, before + 1), key] as const,
+        ),
+      ),
+    );
+    if (hopOf.size === 0) return went;
+    const cards = await database
+      .select({
+        runRef: tasks.runRef,
+        status: tasks.status,
+        waits: sql<boolean>`exists (
+          select 1 from ${acpTurns}
+          where ${acpTurns.tenantId} = ${tasks.tenantId}
+            and ${acpTurns.status} = 'queued'
+            and ${acpTurns.prompt}->>'runRef' = ${tasks.runRef}
+        )`,
+      })
+      .from(tasks)
+      .where(
+        and(
+          eq(tasks.tenantId, ownerUserId),
+          eq(tasks.source, "handoff"),
+          inArray(tasks.runRef, [...hopOf.keys()]),
+        ),
+      )
+      // The last try's card speaks for the hop.
+      .orderBy(asc(tasks.createdAt));
+    for (const { runRef, status, waits } of cards) {
+      const key = hopOf.get(runRef ?? "");
+      if (!key) continue;
+      if (status === "running" || status === "needs_action")
+        went.set(key, waits ? "queued" : "running");
+      else if (status === "failed" || status === "cancelled")
+        went.set(key, status);
+      else went.delete(key);
+    }
+    return went;
+  }
 
   return {
     async forBot(ownerUserId: string, agentId: string): Promise<BotActivity> {
@@ -412,6 +470,12 @@ export function createActivityStore(database: Database) {
       const hopChannels = await channelsForThreads(
         hops.map((hop) => (hop.payload as HandoffPayload).threadId ?? ""),
       );
+      const went = await whereHandedWorkIs(
+        ownerUserId,
+        hops.filter(
+          (hop) => hop.finishedAt && !NOT_DELIVERED.has(hop.lastError),
+        ),
+      );
       for (const hop of hops) {
         const work = hop.payload as HandoffPayload;
         const asked = work.fromBotId === agentId;
@@ -432,7 +496,7 @@ export function createActivityStore(database: Database) {
           status: hop.finishedAt
             ? NOT_DELIVERED.has(hop.lastError)
               ? "stopped"
-              : "delivered"
+              : (went.get(hop.key) ?? "delivered")
             : gaveUp
               ? "failed"
               : running
@@ -446,7 +510,11 @@ export function createActivityStore(database: Database) {
           stoppable: !hop.finishedAt && !gaveUp,
           cancellable: false,
         };
-        if (hop.finishedAt) activity.completed.push(item);
+        if (hop.finishedAt && item.status === "queued")
+          activity.scheduled.push(item);
+        else if (hop.finishedAt && item.status === "running")
+          activity.inProgress.push(item);
+        else if (hop.finishedAt) activity.completed.push(item);
         else if (running || gaveUp) activity.inProgress.push(item);
         else activity.scheduled.push(item);
       }
