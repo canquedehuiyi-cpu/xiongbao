@@ -157,6 +157,12 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // device_acp row named by id leaves, and everything done with it runs in the hirer's own frame.
   // Same shape as bot-owner.ts's `ownerTenantsOfBots`; a SECURITY DEFINER lookup is the follow-up.
   "src/agents/acp/external.ts": { "asPlatform(": 1 },
+  // Which people have work waiting at an external employee somebody else hired (it could once be published
+  // to the team): only their ids leave, and their rows are given up in each one's own frame.
+  "src/agents/acp/account-cut.ts": { "asPlatform(": 1 },
+  // The name of a Bot a person handed work to, which may be its hirer's alone again by the time they are
+  // told it was given up.
+  "src/agents/handoff-wiring.ts": { "asPlatform(": 1 },
   "src/agents/bot-owner.ts": { "asPlatform(": 2 },
   "src/agents/handoff-runner.ts": { 'runAsTenant("platform"': 1 },
   // A Bot's audit trail for an administrator holding the capability (D07): finding another person's
@@ -193,7 +199,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/auth/invitations.ts": { "asPlatform(": 1 },
   "src/auth/role-writer-lifecycle.ts": { 'runAsTenant("platform"': 3 },
   // 等本人同意新协议的那条群聊消息里，断在半路的员工的位置：认不出是谁的，所以一次看全部，只收尾这几行。
-  "src/channels/group.ts": { "asPlatform(": 1 },
+  // 再一个：群里问的活停下了，要在群里说一声，可是问的人、招它的人可能已经退了群，在他那一帧里看不见。只读是哪个群、群里有
+  // 谁，写的时候在还在群里的人的帧里。
+  "src/channels/group.ts": { "asPlatform(": 2 },
   "src/channels/summary.ts": { 'runAsTenant("platform"': 2 },
   "src/computer/policy-store.ts": { 'runAsTenant("platform"': 1 },
   "src/computer/routes.ts": { "asAdminPlatform(": 1 },

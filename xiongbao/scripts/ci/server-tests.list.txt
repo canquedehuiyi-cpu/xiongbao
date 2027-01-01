@@ -470,6 +470,7 @@ tests/entra-profile.test.ts
 tests/env-name.test.ts
 tests/evidence-gate-required.test.ts
 tests/external-agents-schema.integration.test.ts
+tests/external-employee-teammate.integration.test.ts
 tests/failure-handoff.test.ts
 tests/fastpath-gate.test.ts
 tests/feishu-channel.test.ts

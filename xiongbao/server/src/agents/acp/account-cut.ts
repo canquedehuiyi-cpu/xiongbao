@@ -1,7 +1,28 @@
-import { and, eq, notInArray, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  isNotNull,
+  isNull,
+  ne,
+  notExists,
+  notInArray,
+  or,
+  sql,
+} from "drizzle-orm";
 import type { Database } from "../../db/client";
-import { acpTurns } from "../../db/schema";
-import { runAsTenant } from "../../tenant/context";
+import {
+  acpTurns,
+  agentProfiles,
+  agents,
+  channelMemberships,
+  groupBotThreads,
+  threadRuns,
+} from "../../db/schema";
+import type { Delivery } from "../../tasks/delivery";
+import { asPlatform, runAsTenant } from "../../tenant/context";
 import {
   acpPromptOf,
   CUT_MARKS,
@@ -71,6 +92,98 @@ export async function dropAcpTurnsOf(
     );
 }
 
+export const TURN_OF_ANOTHERS_EMPLOYEE =
+  "之前排队的这件活一直没有开始，已经作废：外部员工只归招它的人用，现在不再公开给团队。";
+
+export const TURN_WITHOUT_ITS_HIRER =
+  "之前排队的这件活一直没有开始，已经作废：外部员工只归招它的人用，招它的人不在这个群里。";
+
+/** 转交给它的活，第一次没做成、第二次才排下的：可能已经做了一部分，先请本人核对。 */
+export const HOP_OF_ANOTHERS_EMPLOYEE =
+  "转交出去的这件活还没做完，停在这里，不会自己接着做：外部员工只归招它的人用，现在不再公开给团队。可能已经做了一部分，请先核对，需要的话再重新交代。";
+
+/**
+ * 外部员工以前能公开给团队（`team-bots/return-members-bots.ts`），同事找它、还排着的活作废，答哪些人名下有要说的，上次没
+ * 说完的也算。单独找它的排在同事名下，谁的电脑都不会来接；招它的人不在的群里问的（没公开过、他后来退了群的也一样）排在
+ * 招它的人名下，做完了回答也没有人收得到。招它的人自己催的、系统替他催的也在那个对话里，是他的，留着：那是对话里的一轮，
+ * 群里问的不是。
+ */
+export async function dropTurnsOfOthers(database: Database): Promise<string[]> {
+  const hirer = agentProfiles.ownerUserId;
+  const waiting = await asPlatform(() =>
+    database
+      .select({
+        tenantId: acpTurns.tenantId,
+        turnId: acpTurns.turnId,
+        askedInGroupBy: groupBotThreads.ownerUserId,
+      })
+      .from(acpTurns)
+      .innerJoin(agents, eq(agents.id, acpTurns.agentId))
+      .innerJoin(agentProfiles, eq(agentProfiles.agentId, acpTurns.agentId))
+      .leftJoin(
+        groupBotThreads,
+        eq(groupBotThreads.threadId, acpTurns.threadId),
+      )
+      .leftJoin(
+        channelMemberships,
+        and(
+          eq(channelMemberships.channelId, groupBotThreads.channelId),
+          eq(channelMemberships.userId, hirer),
+        ),
+      )
+      .where(
+        and(
+          eq(agents.type, "device_acp"),
+          isNotNull(hirer),
+          or(
+            and(
+              eq(acpTurns.status, "queued"),
+              or(
+                ne(acpTurns.tenantId, hirer),
+                and(
+                  ne(groupBotThreads.ownerUserId, hirer),
+                  isNull(channelMemberships.userId),
+                  notExists(
+                    database
+                      .select({ id: threadRuns.id })
+                      .from(threadRuns)
+                      .where(
+                        sql`${threadRuns.id} = ${acpTurns.prompt}->>'runRef'`,
+                      ),
+                  ),
+                ),
+              ),
+            ),
+            and(
+              eq(cutMark, untold),
+              sql`${acpTurns.prompt} @> '{"notTheirs": {}}'::jsonb`,
+            ),
+          ),
+        ),
+      ),
+  );
+  for (const { tenantId, turnId, askedInGroupBy } of waiting) {
+    const notTheirs = sql`jsonb_build_object('notTheirs', jsonb_build_object('askedBy', ${askedInGroupBy ?? tenantId}::text))`;
+    await runAsTenant(tenantId, () =>
+      database
+        .update(acpTurns)
+        .set({
+          status: "cancelled",
+          prompt: sql`${promptMarked(untold)} || ${notTheirs}`,
+          updatedAt: sql`now()`,
+        })
+        .where(
+          and(
+            eq(acpTurns.tenantId, tenantId),
+            eq(acpTurns.turnId, turnId),
+            eq(acpTurns.status, "queued"),
+          ),
+        ),
+    );
+  }
+  return [...new Set(waiting.map(({ tenantId }) => tenantId))];
+}
+
 /** 转交给他的活，第一次没做成、等着再试时电脑变了：可能已经做了一部分，先请本人核对。 */
 export const HOP_OF_CHANGED_COMPUTER =
   "转交出去的这件活还没做完，它用的那台电脑就被移除或换了账号，停在这里，不会自己接着做。可能已经做了一部分，请先核对，需要的话再重新交代。";
@@ -84,7 +197,46 @@ export type DroppedTurn = {
   runRef?: string;
   /** 在对话里说的那一句。 */
   text: string;
+  /** 他自己在卡上催的、系统替他催的那一轮，不是谁在对话里问的。 */
+  ownRoundOf?: string;
+  /** 这位员工在这个对话里最近一件真的开始过的活，是什么时候排下的。 */
+  begunAt?: Date;
 };
+
+/** `createDroppedTurnNotices` 的 `giveUpCard`。已经换人接手的卡不动，已经接下、做过一些的也不动。 */
+export const endFollowedCard =
+  (
+    delivery: Pick<Delivery, "cardOfExternalTurn" | "runEnded" | "cancelTask">,
+  ) =>
+  async (
+    {
+      tenantId,
+      agentId,
+      threadId,
+      turnId,
+      runRef,
+      begunAt,
+    }: DroppedTurn & { runRef: string },
+    why: string,
+  ): Promise<void> => {
+    // 换人接手给它的，排上队的那一轮一结束，卡上就没有记着它了：按对话找，和它的每一轮一样。
+    const card = await delivery.cardOfExternalTurn(tenantId, {
+      runId: runRef,
+      agentId,
+      threadId,
+    });
+    if (!card?.tracked || card.acceptedAt || card.status === "awaiting_review")
+      return;
+    // 招它的人不在的群里，活在他名下做，问的人这张卡记不下「接下」：开卡以后开始过的，就是做过一些。
+    if (begunAt && begunAt >= card.createdAt) return;
+    await delivery.runEnded(tenantId, card.id, {
+      // 排上队的那一轮已经记过一次结束，再记它就写不上原因了。
+      runId: `acp-dropped-${turnId}`,
+      failed: true,
+      error: why,
+    });
+    await delivery.cancelTask(tenantId, card.id, "system");
+  };
 
 /** 没说成的隔多久再说、最多再试几次。 */
 const TELL_AGAIN_MS = 60_000;
@@ -96,17 +248,17 @@ const TELL_AGAIN_TIMES = 30;
 export function createDroppedTurnNotices(deps: {
   database: Database;
   closeCard: (tenantId: string, runRef: string) => Promise<void>;
+  /** 这位员工不再归他用了：在跟的那张卡（`closeCard` 不动它）也写明原因，结束。 */
+  giveUpCard?: (
+    turn: DroppedTurn & { runRef: string },
+    why: string,
+  ) => Promise<void>;
   /** 答说没说成。 */
   tell: (turn: DroppedTurn) => Promise<boolean>;
   tellAgainMs?: number;
 }): (tenantId: string) => Promise<void> {
   const { database, tellAgainMs = TELL_AGAIN_MS } = deps;
-  const move = (
-    tenantId: string,
-    from: CutMark,
-    to: CutMark,
-    turnId?: string,
-  ) =>
+  const move = (tenantId: string, from: CutMark, to: CutMark, turnId: string) =>
     runAsTenant(tenantId, () =>
       database
         .update(acpTurns)
@@ -116,11 +268,71 @@ export function createDroppedTurnNotices(deps: {
             eq(acpTurns.tenantId, tenantId),
             eq(acpTurns.status, "cancelled"),
             sql`${cutMark} = ${from}`,
-            ...(turnId ? [eq(acpTurns.turnId, turnId)] : []),
+            eq(acpTurns.turnId, turnId),
           ),
         )
         .returning(),
     );
+  const untoldOf = (tenantId: string) =>
+    runAsTenant(tenantId, () =>
+      database
+        .select({ turnId: acpTurns.turnId })
+        .from(acpTurns)
+        .where(
+          and(
+            eq(acpTurns.tenantId, tenantId),
+            eq(acpTurns.status, "cancelled"),
+            sql`${cutMark} = ${untold}`,
+          ),
+        )
+        .orderBy(asc(acpTurns.createdAt)),
+    );
+  /** 同一个对话里它还有没结束的活：那张卡是两件共用的（后一句话只找到前一件的卡）。 */
+  const stillAtIt = ({
+    tenantId,
+    agentId,
+    threadId,
+  }: Pick<DroppedTurn, "tenantId" | "agentId" | "threadId">) =>
+    runAsTenant(tenantId, async () => {
+      const open = await database
+        .select({ turnId: acpTurns.turnId })
+        .from(acpTurns)
+        .where(
+          and(
+            eq(acpTurns.tenantId, tenantId),
+            eq(acpTurns.agentId, agentId),
+            eq(acpTurns.threadId, threadId),
+            notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES]),
+          ),
+        )
+        .limit(1);
+      return open.length > 0;
+    });
+  const lastBegun = ({
+    tenantId,
+    agentId,
+    threadId,
+  }: Pick<DroppedTurn, "tenantId" | "agentId" | "threadId">) =>
+    runAsTenant(tenantId, async () => {
+      const [begun] = await database
+        .select({ at: acpTurns.createdAt })
+        .from(acpTurns)
+        .where(
+          and(
+            eq(acpTurns.tenantId, tenantId),
+            eq(acpTurns.agentId, agentId),
+            eq(acpTurns.threadId, threadId),
+            // 做到一半被停下的也是 cancelled，电脑那边来过内容。
+            or(
+              notInArray(acpTurns.status, ["queued", "cancelled"]),
+              gt(acpTurns.lastSeq, 0),
+            ),
+          ),
+        )
+        .orderBy(desc(acpTurns.createdAt))
+        .limit(1);
+      return begun ? { begunAt: begun.at } : {};
+    });
   const waiting = new Set<string>();
   const again = (tenantId: string, times: number) => {
     if (times === 0 || waiting.has(tenantId)) return;
@@ -134,12 +346,52 @@ export function createDroppedTurnNotices(deps: {
   };
   const tellAll = async (tenantId: string, times: number) => {
     let left = false;
-    for (const row of await move(tenantId, untold, told)) {
-      const { runRef, computerRemoved } = acpPromptOf(row);
-      const text = computerRemoved ? TURN_OF_REMOVED_COMPUTER : DROPPED_TURN;
+    // 说到哪一件才记哪一件：进程这时停下，没说的下次还会说。
+    for (const { turnId } of await untoldOf(tenantId)) {
+      const [row] = await move(tenantId, untold, told, turnId);
+      if (!row) continue;
+      const { runRef, computerRemoved, notTheirs } = acpPromptOf(row);
+      // 对话是问它的那个人的。
+      const askedBy = notTheirs?.askedBy ?? tenantId;
+      const text = notTheirs
+        ? askedBy === tenantId
+          ? TURN_OF_ANOTHERS_EMPLOYEE
+          : TURN_WITHOUT_ITS_HIRER
+        : computerRemoved
+          ? TURN_OF_REMOVED_COMPUTER
+          : DROPPED_TURN;
+      // 对话里的一轮；群里问的不是（`dropTurnsOfOthers`）。
+      const own =
+        runRef && !notTheirs
+          ? await runAsTenant(tenantId, () =>
+              database
+                .select({ id: threadRuns.id })
+                .from(threadRuns)
+                .where(eq(threadRuns.id, runRef))
+                .limit(1),
+            )
+          : [];
+      const turn = {
+        ...row,
+        tenantId: askedBy,
+        runRef,
+        text,
+        ...(own.length > 0 ? { ownRoundOf: tenantId } : {}),
+      };
       try {
-        if (runRef) await deps.closeCard(tenantId, runRef);
-        if (await deps.tell({ ...row, runRef, text })) continue;
+        // 群里问的，卡在问的人那里，招它的人当时在群里的就在他那里。
+        const over =
+          notTheirs && !(await stillAtIt(row)) && (await lastBegun(row));
+        if (runRef)
+          for (const holder of new Set([askedBy, tenantId])) {
+            await deps.closeCard(holder, runRef);
+            if (over)
+              await deps.giveUpCard?.(
+                { ...turn, ...over, tenantId: holder, runRef },
+                text,
+              );
+          }
+        if (await deps.tell(turn)) continue;
       } catch (error) {
         console.error(
           JSON.stringify({
