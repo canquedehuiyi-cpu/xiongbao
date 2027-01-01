@@ -1,4 +1,9 @@
-import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
+import {
+  type BaseEvent,
+  EventType,
+  type Message,
+  type ToolCall,
+} from "@ag-ui/client";
 import {
   ALREADY_WAITING,
   CUT_OFF_BEFORE_START,
@@ -9,7 +14,7 @@ import {
 } from "@xiongbao/shared/approval-outcomes";
 import { resultText } from "@xiongbao/shared/tool-result";
 import type { AskedTool } from "@xiongbao/toolkit/run-turn";
-import { and, eq, inArray, ne, type SQL, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, type SQL, sql } from "drizzle-orm";
 import {
   COMPUTER_APPROVAL_TOOLS,
   HOST_APPROVAL_TOOLS,
@@ -24,7 +29,7 @@ import { REFUSAL_MARKER } from "../plugins/tools";
 import { PROACTIVE_OWN_READS, TRIAL_OWN_READS } from "../proactive/restriction";
 import { HELD_EVENT_COUNT } from "../recovery/interrupted-runs";
 import { SUMMARISED_AWAY, startsAtOnce, toolsDone } from "./delivery-stream";
-import { resultOf } from "./work-began";
+import { resultOf, whereWorkBegan } from "./work-began";
 
 /**
  * 自带的工具里只看不改的。没列在这里和 {@link NOT_THE_WORK} 里的都算可能改动了什么；新加一个工具，`turn-acted` 测试会
@@ -178,27 +183,67 @@ export async function gotTo(
 const LONG_ANSWER = 4_000;
 
 /** 一轮里叫过的一个工具。编号只在它自己那一轮里认：有的模型每一轮都从 `call_0` 编起。 */
-type Call = AskedTool & { id: string; runId?: string };
+type Call = AskedTool & Step & { runId?: string };
+type Step = { id: string; name: string };
+/** `late`：手上这件活开工以后，别的一轮才叫的，或者才有答复的。说不准的也算。 */
+type Asked = AskedTool & { late: boolean };
 
 /**
- * 后来才写上的答复，答的是以前哪一步。同一个编号有好几步、没答的又不止一步的，说不准是谁的，都当没答；和已经写上的一字不差的，
- * 可能只是又报了一遍，也不算答了另一步。
+ * 编号一样的几步，和它们已经有的答复。对话可以有几万步，编号又可能全都一样：一步一步去找，会把整台服务器占住几十秒。
  */
-function answeredLater(
-  calls: readonly Call[],
-  id: string,
-  result: string,
-): Call | undefined {
-  const same = calls.filter((call) => call.id === id);
-  if (same.some((call) => call.result === result)) return undefined;
-  const open = same.filter(({ result }) => result === undefined);
-  const [only, ...more] = same.length === 1 ? same : open;
-  return more.length ? undefined : only;
+function stepsById<T extends Call>() {
+  type Same = { calls: T[]; open: Set<T>; said: Map<string, number> };
+  const lists = new Map<string, Same>();
+  const at = (id: string): Same => {
+    let same = lists.get(id);
+    if (!same) {
+      same = { calls: [], open: new Set(), said: new Map() };
+      lists.set(id, same);
+    }
+    return same;
+  };
+  return {
+    has: (id: string) => lists.has(id),
+    add: (call: T) => {
+      const { calls, open } = at(call.id);
+      calls.push(call);
+      open.add(call);
+    },
+    /** 同一步写了两次答复的，一次说没有做、一次不是，按做过的那次算。 */
+    answer: (call: T, result: string) => {
+      const { open, said } = at(call.id);
+      if (call.result !== undefined) {
+        if (!surelyNotDone(call)) return;
+        said.set(call.result, (said.get(call.result) ?? 1) - 1);
+      }
+      open.delete(call);
+      call.result = result;
+      said.set(result, (said.get(result) ?? 0) + 1);
+    },
+    /**
+     * 后来才写上的答复，答的是以前哪一步。没答的不止一步的，说不准是谁的，都当没答；和已经写上的一字不差的，可能只是又报了
+     * 一遍，也不算答了另一步。
+     */
+    answeredLater: (id: string, result: string): T | undefined => {
+      const { calls, open, said } = at(id);
+      if (said.get(result)) return undefined;
+      if (calls.length === 1) return calls[0];
+      return open.size === 1 ? [...open][0] : undefined;
+    },
+  };
 }
 
-/** 同一步写了两次答复的，一次说没有做、一次不是，按做过的那次算。 */
-function answer(call: Call, result: string): void {
-  if (call.result === undefined || surelyNotDone(call)) call.result = result;
+const keyOf = ({ id, name }: Step): string => JSON.stringify([id, name]);
+/** 照哪一步分好。 */
+function byStep<T extends Call>(calls: readonly T[]) {
+  const lists = new Map<string, T[]>();
+  for (const call of calls) {
+    const key = keyOf(call);
+    const list = lists.get(key);
+    if (list) list.push(call);
+    else lists.set(key, [call]);
+  }
+  return (step: Step): readonly T[] => lists.get(keyOf(step)) ?? [];
 }
 
 /** 停下来等他的那一步：叫什么、编号多少、在哪一轮。 */
@@ -209,28 +254,38 @@ export type StoppedAt = { runId: string; toolCallId: string; toolName: string };
  * 记下的事件和存着的对话两边都看：被他下一句顶掉的一轮、随服务器重启断掉的一轮，做过的事不在对话里；别处替它做完的一步、自己
  * 不报事件的员工做的，只在对话里。
  *
- * 没答的、没收尾的、对不上的、查不到的，都按可能动过手算。在这个人自己的帧里调。
+ * 没答的、没收尾的、对不上的、查不到的，都按可能动过手算。在这个人自己的帧里调。手上这件活开工以后才做的带着 `late`：他可能
+ * 换了个办法叫员工把同一件活做完了，那就不能说这次交代的还没开始。从开工算起，不从最近这次停下算起：它可能停下来等过他几回，
+ * 前一回等的时候做的也算。
  */
 export async function askedInOtherTurns(
   database: Pick<Database, "select">,
   options: {
     threadId: string;
     stopped: StoppedAt;
+    /** 停下来的那一轮手上的对话。 */
+    known: readonly Message[];
     /** 接着做的这一轮自己，它另外算。没开起来的没有。 */
     runId: string | undefined;
     /** 存着的对话。 */
     stored: () => Promise<readonly Message[]> | readonly Message[];
   },
-): Promise<AskedTool[]> {
-  const { threadId, stopped, runId } = options;
+): Promise<Asked[]> {
+  const { threadId, stopped, known, runId } = options;
   const others = and(
     eq(threadRuns.threadId, threadId),
     ...(runId ? [ne(threadRuns.id, runId)] : []),
   );
+  const ids = (messages: readonly Message[]) =>
+    new Set(messages.map(({ id }) => id));
+  const knownIds = ids(known);
+  const workIds = ids(known.slice(whereWorkBegan(known)));
   try {
-    const calls = await callsIn(database, threadId, others);
+    const { runs, calls } = await callsIn(database, threadId, others);
+    const began = beganAt(runs, workIds, knownIds);
+    const late = (at: number) => began === undefined || at >= began;
     const [open] = await database
-      .select({ runId: threadRuns.id })
+      .select({ runId: threadRuns.id, at: startedAt })
       .from(threadRuns)
       .innerJoin(threadRunLiveness, eq(threadRunLiveness.runId, threadRuns.id))
       .where(
@@ -241,63 +296,119 @@ export async function askedInOtherTurns(
           ne(threadRuns.eventCount, HELD_EVENT_COUNT),
         ),
       )
+      .orderBy(desc(threadRuns.createdAt))
       .limit(1);
-    const stored = callsStored(await options.stored(), stopped);
-    const same = (of: readonly Call[], { id, name }: Call) =>
-      of.filter((call) => call.id === id && call.name === name);
+    const stored = callsStored(
+      await options.stored(),
+      stopped,
+      workIds,
+      knownIds,
+    );
+    const [reported, kept] = [byStep(calls), byStep(stored)];
     return [
       // 最后几秒做了什么，可能还没记下来就断了。
-      ...(open ? [{ name: SUMMARISED_AWAY }] : []),
+      ...(open ? [{ name: SUMMARISED_AWAY, late: late(open.at) }] : []),
       ...calls
-        .map((call) => {
-          const [kept, ...more] = same(stored, call);
-          return call.result !== undefined ||
-            more.length ||
-            same(calls, call).length > 1
-            ? call
-            : { ...call, result: kept?.result };
-        })
         // 和停下来的那一步同一口气叫的，没答就是没有轮到。
         .filter(
-          ({ runId: its, name, result }) =>
-            its !== stopped.runId || result !== undefined || startsAtOnce(name),
-        ),
+          (call) =>
+            call.runId !== stopped.runId ||
+            (call.result ?? kept(call)[0]?.result) !== undefined ||
+            startsAtOnce(call.name),
+        )
+        .map((call) => {
+          const inStored = kept(call);
+          return call.result !== undefined ||
+            inStored.length > 1 ||
+            reported(call).length > 1
+            ? { ...call, late: late(call.at) }
+            : {
+                ...call,
+                result: inStored[0]?.result,
+                late: late(call.at) || inStored[0]?.late === true,
+              };
+        }),
       // 对话里有、哪一轮都没有报过的。
-      ...stored.filter(
-        (call) => same(stored, call).length > same(calls, call).length,
-      ),
-    ].map(({ name, result }: AskedTool) => ({ name, result }));
+      ...stored.filter((call) => kept(call).length > reported(call).length),
+    ].map(({ name, result, late }: Asked) => ({ name, result, late }));
   } catch {
-    return [{ name: SUMMARISED_AWAY }];
+    return [{ name: SUMMARISED_AWAY, late: true }];
   }
 }
 
-/** 这几轮记下的事件里叫过的工具，照先后。 */
+/** 数据库记的开跑时刻，微秒：取成日期只到毫秒。 */
+const startedAt =
+  sql<number>`(extract(epoch from ${threadRuns.createdAt}) * 1000000)::bigint`.mapWith(
+    Number,
+  );
+type Reported = Call & { runId: string; at: number };
+/** 一轮开跑时新带进来的话，`said` 是其中本人说的。以前几轮的不在里面。 */
+type Round = { at: number; brought: string[]; said: string[] };
+
+/**
+ * 手上这件活是什么时候开工的：带进来它头一句话的那一轮开跑的时刻。被他下一句顶掉的一轮，连他那句话带做过的事都不在对话里，
+ * 所以紧挨在前面、他说的话对话里一句都没有的几轮也算这件活的。找不到的答 undefined，都算在它以后。
+ */
+function beganAt(
+  runs: readonly Round[],
+  work: ReadonlySet<string>,
+  known: ReadonlySet<string>,
+): number | undefined {
+  let first = runs.findIndex(({ brought }) =>
+    brought.some((id) => work.has(id)),
+  );
+  // 内存里只留最近一百轮：再早的话，往后每一轮都整段再带一遍。以前哪一轮带过的，不算这一轮说的；前面没有记全的，看最后一句。
+  const before = new Set<string>();
+  const last = runs.slice(0, Math.max(first, 0)).map(({ brought, said }) => {
+    const own = said.findLast((id) => !before.has(id));
+    for (const id of brought) before.add(id);
+    return own;
+  });
+  for (let at = first - 1; at >= 0; at -= 1) {
+    const said = last[at];
+    if (said === undefined) continue;
+    if (known.has(said)) break;
+    first = at;
+  }
+  return runs[first]?.at;
+}
+
+/** 这几轮记下的事件里有哪几轮、叫过哪些工具，照先后。 */
 async function callsIn(
   database: Pick<Database, "select">,
   threadId: string,
-  runs: SQL | undefined,
-): Promise<Call[]> {
-  // 有的一行把事件存成了一整段字。
-  const event = sql`(CASE WHEN jsonb_typeof(${threadRunEvents.event}) = 'string' THEN (${threadRunEvents.event} #>> '{}')::jsonb ELSE ${threadRunEvents.event} END)`;
+  which: SQL | undefined,
+): Promise<{ runs: Round[]; calls: Reported[] }> {
+  // 有的一行把事件存成了一整段字。每一行只拆一次（`OFFSET 0` 不让它并回外面）：对话长了，开跑的那一行有好几兆，一样一样各拆一遍要十几秒。
+  const parsed = sql`LATERAL (SELECT CASE WHEN jsonb_typeof(${threadRunEvents.event}) = 'string' THEN (${threadRunEvents.event} #>> '{}')::jsonb ELSE ${threadRunEvents.event} END AS event OFFSET 0) parsed`;
+  const event = sql`parsed.event`;
   const field = (name: string) => sql<string | null>`${event}->>${name}`;
+  const ids = (of: SQL) =>
+    sql<
+      string[] | null
+    >`CASE WHEN ${field("type")} = ${EventType.RUN_STARTED} THEN jsonb_path_query_array(${event}, ${of}) END`;
   const rows = await database
     .select({
       runId: threadRunEvents.runId,
+      at: startedAt,
       type: field("type"),
       id: field("toolCallId"),
       name: field("toolCallName"),
       content: sql<
         string | null
       >`CASE WHEN length(${field("content")}) <= ${LONG_ANSWER} THEN ${field("content")} END`,
+      brought: ids(sql`'$.input.messages[*].id'`),
+      said: ids(sql`'$.input.messages[*] ? (@.role == "user").id'`),
     })
     .from(threadRunEvents)
     .innerJoin(threadRuns, eq(threadRuns.id, threadRunEvents.runId))
+    .innerJoin(parsed, sql`true`)
     .where(
       and(
-        runs,
+        which,
         eq(threadRunEvents.threadId, threadId),
         inArray(field("type"), [
+          EventType.RUN_STARTED,
           EventType.TOOL_CALL_START,
           EventType.TOOL_CALL_CHUNK,
           EventType.TOOL_CALL_RESULT,
@@ -305,43 +416,69 @@ async function callsIn(
       ),
     )
     .orderBy(threadRuns.createdAt, threadRuns.id, threadRunEvents.seq);
-  const calls: Call[] = [];
-  for (const { runId, type, id, name, content } of rows) {
+  const runs: Round[] = [];
+  const calls: Reported[] = [];
+  const steps = stepsById<Reported>();
+  /** 正看着的这一轮里，每个编号最后叫的那一步。一轮的事件是挨着的。 */
+  let latest = new Map<string, Reported>();
+  let reading: string | undefined;
+  for (const { runId, at, type, id, name, content, brought, said } of rows) {
+    if (brought) runs.push({ at, brought, said: said ?? [] });
     if (!id) continue;
+    if (runId !== reading) {
+      reading = runId;
+      latest = new Map();
+    }
     const answers = type === EventType.TOOL_CALL_RESULT;
-    let call = calls.findLast((one) => one.id === id && one.runId === runId);
+    let call = latest.get(id);
     // 这一轮只写了答复，没有叫过：答的是以前的一步。
-    if (!call && answers && calls.some((one) => one.id === id)) {
-      call = answeredLater(calls, id, content ?? "");
+    if (!call && answers && steps.has(id)) {
+      call = steps.answeredLater(id, content ?? "");
       if (!call) continue;
     }
     if (!call || type === EventType.TOOL_CALL_START) {
-      call = { id, runId, name: "" };
+      call = { id, runId, name: "", at };
       calls.push(call);
+      steps.add(call);
+      latest.set(id, call);
     }
     if (name) call.name = name;
     // 太长的不取：那样的答复不会是「没有做」。
-    if (answers) answer(call, content ?? "");
+    if (answers) steps.answer(call, content ?? "");
+    call.at = Math.max(call.at, at);
   }
-  return calls;
+  return { runs, calls };
 }
 
 /** 存着的对话里叫过的工具，照先后。 */
-function callsStored(messages: readonly Message[], stopped: StoppedAt): Call[] {
-  const calls: (Call & { besideStop: boolean })[] = [];
-  for (const message of messages) {
+function callsStored(
+  messages: readonly Message[],
+  stopped: StoppedAt,
+  work: ReadonlySet<string>,
+  known: ReadonlySet<string>,
+): (Call & { late: boolean })[] {
+  const isStop = ({ id, function: { name } }: ToolCall) =>
+    id === stopped.toolCallId && name === stopped.toolName;
+  const began = messages.findIndex(({ id }) => work.has(id));
+  const calls: (Call & { late: boolean; besideStop: boolean })[] = [];
+  const steps = stepsById<(typeof calls)[number]>();
+  for (const [at, message] of messages.entries()) {
+    const late = at > began && !known.has(message.id);
     if (message.role === "assistant") {
-      const asked = message.toolCalls ?? [];
-      const besideStop = asked.some(
-        ({ id, function: { name } }) =>
-          id === stopped.toolCallId && name === stopped.toolName,
-      );
-      for (const { id, function: tool } of asked)
-        calls.push({ id, name: tool.name, besideStop });
+      const besideStop =
+        work.has(message.id) || message.toolCalls?.some(isStop) === true;
+      for (const { id, function: tool } of message.toolCalls ?? []) {
+        const call = { id, name: tool.name, besideStop, late };
+        calls.push(call);
+        steps.add(call);
+      }
     } else if (message.role === "tool") {
       const result = resultOf(message.content);
-      const call = answeredLater(calls, message.toolCallId, result);
-      if (call) answer(call, result);
+      const call = steps.answeredLater(message.toolCallId, result);
+      if (call) {
+        steps.answer(call, result);
+        call.late ||= late;
+      }
     }
   }
   return calls.filter(
