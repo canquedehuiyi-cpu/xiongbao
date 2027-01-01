@@ -60,6 +60,7 @@ tests/agent-summon.integration.test.ts
 tests/agent-test-connection-headers.test.ts
 tests/agent-test-connection-managed.test.ts
 tests/agent-tool-call-input.test.ts
+tests/answer-only.test.ts
 tests/app-access-arcade.integration.test.ts
 tests/app-access-card-and-approve.integration.test.ts
 tests/app-access-connect-before-tools.integration.test.ts
