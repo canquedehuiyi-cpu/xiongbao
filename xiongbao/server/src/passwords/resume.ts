@@ -6,7 +6,12 @@ import {
   type ApprovalContinuation,
   parseApprovalContinuation,
 } from "../approvals/types";
-import type { AuditInitiator } from "../audit";
+import {
+  type AuditInitiator,
+  carriedOnBy,
+  goesOn,
+  type Resumed,
+} from "../audit";
 import { firingOfInitiator } from "../automations/initiator";
 import { exhausted } from "../automations/store";
 import type { Database } from "../db/client";
@@ -72,6 +77,8 @@ export type WaitAnswer = {
   continuation: Record<string, unknown>;
   /** The tool's result. Built from the outcome and never from a credential. */
   content: string;
+  /** When the person did what it waited for. Absent when they said no or never came. */
+  cameBackAt?: string;
   /** The id of the message the result is written under; the same for a retry, so a retry adds nothing. */
   messageId: (snapshot: ApprovalContinuation) => string;
 };
@@ -82,6 +89,7 @@ export function createWaitResumer(deps: {
     ownerUserId: string,
     runId: string,
     result: string,
+    resumed: Resumed | undefined,
   ): Promise<unknown>;
   continueTurn(input: {
     ownerUserId: string;
@@ -112,6 +120,7 @@ export function createWaitResumer(deps: {
   /** A goal's run that waited is given the answer, and goes on by itself. */
   const resumeGoal = async (
     answer: WaitAnswer,
+    resumed: Resumed | undefined,
     run: {
       id: string;
       status: string;
@@ -131,7 +140,12 @@ export function createWaitResumer(deps: {
       run.accountPausedAt !== null ||
       (run.signedInWith !== "own" && (await stoppedInQueue(ownerUserId)));
     if (!cut)
-      return deps.resumeResponsibility(ownerUserId, run.id, answer.content);
+      return deps.resumeResponsibility(
+        ownerUserId,
+        run.id,
+        answer.content,
+        resumed,
+      );
     if (!(await endAnsweredRun(deps.database, run.id))) return;
     await deps.board?.finished({
       tenantId: ownerUserId,
@@ -169,11 +183,19 @@ export function createWaitResumer(deps: {
       )
       .where(sql`${responsibilityRuns.waiting}->>${answer.key} = ${answer.id}`)
       .limit(1);
+    const saved = parseApprovalContinuation(answer.continuation);
+    const resumed = goesOn(
+      saved,
+      answer.cameBackAt ? { at: answer.cameBackAt } : undefined,
+    );
     if (waitingRun) {
-      await resumeGoal(answer, waitingRun);
+      await resumeGoal(answer, resumed, waitingRun);
       return;
     }
-    const snapshot = parseApprovalContinuation(answer.continuation);
+    const snapshot = {
+      ...saved,
+      initiator: carriedOnBy(saved.initiator, resumed),
+    };
     const messageId = answer.messageId(snapshot);
     const waitedOn = sql`${routineRuns.waiting}->>${answer.key} = ${answer.id}`;
     const arranged = await arrangedBy(
@@ -343,6 +365,9 @@ export function createSignInResumer(
       botId: request.botId,
       continuation: request.continuation,
       content: JSON.stringify(signInToolResult(request)),
+      ...(request.status === "signed_in" && request.resolvedAt
+        ? { cameBackAt: request.resolvedAt.toISOString() }
+        : {}),
       messageId: (snapshot) =>
         `sign-in-result:${request.id}:${snapshot.toolCallId}`,
     });

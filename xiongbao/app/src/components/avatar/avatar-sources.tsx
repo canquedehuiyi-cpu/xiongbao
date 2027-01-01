@@ -22,13 +22,13 @@ import {
   type RegisteredDevice,
 } from "@/lib/devices/queries";
 import { knowledgeNotebooksQueryOptions } from "@/lib/knowledge/queries";
-import { advanceOnboardingMutationOptions } from "@/lib/onboarding/mutations";
 
 /**
  * Where a person tells their 分身 where their material lives (story F1, stages 1 and 2).
  *
- * Two places, one vocabulary: the onboarding step right after the welcome, and the 分身's own detail
- * page, where a person who skipped the step configures it later (spec D3). Two kinds of source:
+ * One place: the 分身's own detail page, when the person wants it to know their material. It was also
+ * a step of the first run (spec D3) until 2026-12-26; nobody has to answer it before their first
+ * message now. Two kinds of source:
  *
  * - 文字声明: a name and a note in the person's own words. Nothing is read, uploaded or linked, and
  *   the page says so, because "信息来源" otherwise reads like a folder picker.
@@ -405,8 +405,7 @@ function KindSwitch({ editor }: { editor: SourceEditor }) {
  * what the 分身 reads in it goes to the model.
  *
  * No machine at all is the D4 case: how to pair one, and that the other kind can be saved meanwhile.
- * `pairingHref` is where My Devices is; during onboarding there is none to follow yet (the rest of
- * the app opens after it), so the step names the place instead of linking to it.
+ * `pairingHref` is where My Devices is.
  */
 function FolderPicker({
   editor,
@@ -415,7 +414,7 @@ function FolderPicker({
 }: {
   editor: SourceEditor;
   idPrefix: string;
-  pairingHref?: string;
+  pairingHref: string;
 }) {
   const devices = useQuery(devicesQueryOptions());
   const taken = new Set(
@@ -443,15 +442,9 @@ function FolderPicker({
           设备端，并在「设置 ›
           电脑与设备」里配对；然后在设备端添加要交给分身的文件夹，再回到这里选择。你可以先保存文字声明。
         </p>
-        {pairingHref ? (
-          <a className="text-primary underline" href={pairingHref}>
-            前往「电脑与设备」配对电脑
-          </a>
-        ) : (
-          <p className="text-muted-foreground">
-            完成引导后，可以在分身详情页添加本地文件夹。
-          </p>
-        )}
+        <a className="text-primary underline" href={pairingHref}>
+          前往「电脑与设备」配对电脑
+        </a>
       </div>
     );
   }
@@ -593,7 +586,7 @@ function PickedFooter({
 /**
  * Pick one of the person's own notebooks on the 知识库 screen (S3). Only theirs are listed; one
  * already given to the 分身 is shown but cannot be picked again. With none yet, the step says where
- * to make one; `knowledgeHref` is a link to it outside onboarding.
+ * to make one, and `knowledgeHref` links to it.
  */
 function NotebookPicker({
   editor,
@@ -602,7 +595,7 @@ function NotebookPicker({
 }: {
   editor: SourceEditor;
   idPrefix: string;
-  knowledgeHref?: string;
+  knowledgeHref: string;
 }) {
   const notebooks = useQuery(knowledgeNotebooksQueryOptions());
   const taken = new Set(
@@ -627,15 +620,9 @@ function NotebookPicker({
         <p className="text-muted-foreground">
           先在「知识库」里新建一个知识库，把资料粘贴进去，再回到这里交给分身。你可以先保存其他信息来源。
         </p>
-        {knowledgeHref ? (
-          <a className="text-primary underline" href={knowledgeHref}>
-            前往「知识库」新建
-          </a>
-        ) : (
-          <p className="text-muted-foreground">
-            完成引导后，可以在分身详情页添加知识库。
-          </p>
-        )}
+        <a className="text-primary underline" href={knowledgeHref}>
+          前往「知识库」新建
+        </a>
       </div>
     );
   }
@@ -696,7 +683,7 @@ function ConnectorPicker({
   editor,
   idPrefix,
 }: {
-  accountsHref?: string;
+  accountsHref: string;
   editor: SourceEditor;
   idPrefix: string;
 }) {
@@ -721,15 +708,9 @@ function ConnectorPicker({
           连接器用你自己的账号读取资料，例如云盘。先在「设置 › 连接与技能 ›
           连接」里用自己的账号连接，再回到这里交给分身。你可以先保存其他信息来源。
         </p>
-        {accountsHref ? (
-          <a className="text-primary underline" href={accountsHref}>
-            前往「连接」
-          </a>
-        ) : (
-          <p className="text-muted-foreground">
-            完成引导后，可以在分身详情页添加连接器。
-          </p>
-        )}
+        <a className="text-primary underline" href={accountsHref}>
+          前往「连接」
+        </a>
       </div>
     );
   }
@@ -794,15 +775,15 @@ function DraftFor({
 }: {
   editor: SourceEditor;
   idPrefix: string;
-  /** Where My Devices, 知识库 and 已连接的账号 are; none during onboarding. */
-  links?: { pairing: string; knowledge: string; accounts: string };
+  /** Where My Devices, 知识库 and 已连接的账号 are. */
+  links: { pairing: string; knowledge: string; accounts: string };
 }) {
   if (editor.kind === "local_folder") {
     return (
       <FolderPicker
         editor={editor}
         idPrefix={idPrefix}
-        pairingHref={links?.pairing}
+        pairingHref={links.pairing}
       />
     );
   }
@@ -811,14 +792,14 @@ function DraftFor({
       <NotebookPicker
         editor={editor}
         idPrefix={idPrefix}
-        knowledgeHref={links?.knowledge}
+        knowledgeHref={links.knowledge}
       />
     );
   }
   if (editor.kind === "connector") {
     return (
       <ConnectorPicker
-        accountsHref={links?.accounts}
+        accountsHref={links.accounts}
         editor={editor}
         idPrefix={idPrefix}
       />
@@ -842,104 +823,11 @@ function DraftFor({
   );
 }
 
-/**
- * The onboarding step (spec D3, D8): save and continue, or skip and configure it later.
- *
- * Both ways out write the step to the server before moving on, so a reload comes back to the step
- * after this one; skipping writes no source and leaves the 分身 待配置.
- */
-export function SourcesStep({
-  nextStep,
-  onAdvanced,
-}: {
-  /** The wizard step this one leads to. */
-  nextStep: number;
-  onAdvanced: () => void;
-}) {
-  const queryClient = useQueryClient();
-  const editor = useSourceEditor();
-  const advance = useMutation(advanceOnboardingMutationOptions(queryClient));
-  const busy = editor.add.isPending || advance.isPending;
-
-  const moveOn = () => advance.mutate(nextStep, { onSuccess: onAdvanced });
-
-  const canAddAnother =
-    editor.agreed && editor.drafted && !editor.problem && !editor.full;
-  const canContinue = editor.drafted
-    ? canAddAnother
-    : editor.sources.length > 0;
-
-  return (
-    <div className="mx-auto flex w-full max-w-lg flex-col gap-4 lg:mx-0">
-      {/* The same heading as every onboarding step (`StepIntro`): centred on a phone, flush left beside the eyebrow on a desktop. */}
-      <h1 className="text-center font-bold text-[clamp(28px,3vw,40px)] leading-[1.12] tracking-[-0.03em] text-pretty lg:text-left">
-        告诉你的分身，你的资料在哪里
-      </h1>
-      <p className="text-center text-[14px] text-muted-foreground leading-[1.65] lg:text-left">
-        写下资料放在哪里、是什么，或者把你的本地文件夹、知识库、已连接的账号交给分身，它回答与你本人有关的问题时会参考这些信息来源。最多{" "}
-        {AVATAR_SOURCE_LIMIT} 个，之后也可以在分身的详情页修改。
-      </p>
-
-      <SavedSources
-        onRemove={(id) => editor.remove.mutate(id)}
-        removingId={
-          editor.remove.isPending ? (editor.remove.variables ?? null) : null
-        }
-        sources={editor.sources}
-      />
-
-      {editor.full ? (
-        <p className="text-muted-foreground text-sm">
-          已经登记了 {AVATAR_SOURCE_LIMIT} 个信息来源，这是上限。
-        </p>
-      ) : (
-        <>
-          <KindSwitch editor={editor} />
-          <DraftFor editor={editor} idPrefix="onboarding-source" />
-        </>
-      )}
-
-      {editor.drafted && editor.problem ? (
-        <p className="text-muted-foreground text-sm">{editor.problem}</p>
-      ) : null}
-      {editor.add.error || advance.error || editor.remove.error ? (
-        <p className="text-destructive text-sm" role="alert">
-          {(editor.add.error ?? advance.error ?? editor.remove.error)?.message}
-        </p>
-      ) : null}
-
-      <div className="flex flex-col gap-2">
-        <Button
-          disabled={busy || !canContinue}
-          onClick={async () => {
-            if (editor.drafted && !(await editor.saveDraft())) return;
-            moveOn();
-          }}
-          size="lg"
-        >
-          {busy ? "正在保存…" : "保存并继续"}
-        </Button>
-        <Button
-          disabled={busy || !canAddAnother}
-          onClick={() => void editor.saveDraft()}
-          size="lg"
-          variant="outline"
-        >
-          保存，再加一个
-        </Button>
-        <Button disabled={busy} onClick={moveOn} size="lg" variant="ghost">
-          跳过，稍后在分身详情页配置
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-/** The 分身's detail page: list, add and remove, the same rules as the step. */
+/** The 分身's detail page: list, add and remove. */
 export function AvatarSourcesPanel({
   accountsHref = "/settings/connections/apps",
   knowledgeHref = "/capabilities/knowledge",
-  pairingHref = "/settings",
+  pairingHref = "/settings/devices#my-devices",
 }: {
   /** Where 设置 › 连接与技能 › 连接 is, for a person with no connected account yet (S4). */
   accountsHref?: string;

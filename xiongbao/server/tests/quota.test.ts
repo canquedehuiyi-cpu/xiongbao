@@ -231,6 +231,10 @@ test("the second machine is refused, and the pairing code survives it", async ()
   );
   expect(over.status).toBe(402);
   expect(over.body).toMatchObject({ metric: "devices", used: 1, limit: 1 });
+  // The desktop client shows this sentence as it is: in Chinese, with what to do about it.
+  expect(over.body.error).toBe(
+    "你的套餐最多连接 1 台电脑，已经连了 1 台，不在线的也算。请先在网页「设置 › 电脑与设备」里移除不再用的，再连接这一台。",
+  );
 
   /*
    * Upgrading spends the code already typed, because the refusal cost the person nothing but the tier.

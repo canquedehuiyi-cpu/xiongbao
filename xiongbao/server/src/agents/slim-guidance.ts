@@ -19,6 +19,7 @@ import {
   type ComputerHolding,
   promptSection,
 } from "../../../shared/bot-prompt";
+import { OFFER_CONNECT_COMPUTER_TOOL } from "../../../shared/connect-computer";
 import { SHOW_APP_ACCESS_TOOL } from "../../../shared/connect-prompt";
 import { UPDATE_PLAN_TOOL } from "../../../shared/plan";
 import { RESEARCH_APP_NAMES } from "../../../shared/research";
@@ -314,12 +315,17 @@ export function slimComputerGuidance(holding: ComputerHolding): string {
  * 主人自己那台电脑（`<paired_computer>`）：只给持有 `computer_desktop_windows` 的运行。员工自己的浏览器和主人的
  * 桌面是两回事：真机验收（2026-12-23）里，问「看一下我电脑上的画图窗口」，员工截了自己浏览器的空白页就说看不到。
  * 升级后在同一个对话里再问，它照着自己早先的回答又说看不到（2026-12-24），所以写明早先的回答可能过时。
+ * 员工该用的那台不在线时（`offer_connect_computer` 只在这时才有）改请他看卡片：换了电脑的人，旧的那台等不回来；
+ * 他选的那台不在、别的连着，换不换也由他在卡片上定。
  */
 export function pairedComputerGuidance(
   toolNames: readonly string[],
 ): string | undefined {
   if (!toolNames.includes("computer_desktop_windows")) return undefined;
-  return "The person has paired their own computer with you. A window, program or picture on their screen (「我的电脑」「我电脑上的…」) is there, not in your browser: call computer_desktop_windows first, then computer_desktop_snapshot with the windowId, with screenshot: true when they ask what it looks like. computer_screenshot and computer_snapshot only show your own browser. Say you cannot see their computer only after one of these desktop calls has failed in this turn, and give its reason: an earlier reply that you could not may be out of date.";
+  const away = toolNames.includes(OFFER_CONNECT_COMPUTER_TOOL)
+    ? ` The computer you would use is not connected right now, so those calls would fail: when the task needs one, call ${OFFER_CONNECT_COMPUTER_TOOL} once instead (search_tools finds it). Its card also lets them connect the computer they are on now, which may be a new one.`
+    : "";
+  return `The person has paired their own computer with you. A window, program or picture on their screen (「我的电脑」「我电脑上的…」) is there, not in your browser: call computer_desktop_windows first, then computer_desktop_snapshot with the windowId, with screenshot: true when they ask what it looks like. computer_screenshot and computer_snapshot only show your own browser. Say you cannot see their computer only after one of these desktop calls has failed in this turn, and give its reason: an earlier reply that you could not may be out of date.${away}`;
 }
 
 /**

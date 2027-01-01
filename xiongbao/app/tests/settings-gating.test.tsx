@@ -21,6 +21,10 @@ import { useMoreSidebarOnly } from "@/components/app-sidebar/app-sidebar";
 import { SettingsSection } from "@/components/settings/settings-section";
 import { useNavigationItems } from "@/lib/navigation";
 import {
+  ADVANCED_ANCHORS,
+  TEAM_ANCHORS,
+} from "@/lib/settings/approval-anchors";
+import {
   type SectionAudience,
   useSettingsAudience,
 } from "@/lib/settings/audience";
@@ -312,16 +316,29 @@ describe("renderAt 夹具", () => {
 /* -------------------- 审批与安全（Task 9，spec §5.3.3 前五项） -------------------- */
 
 describe("审批与安全页", () => {
-  test("页标题审批与安全；第一节「你的设置」里第一个开关叫「改动前先问我」", async () => {
+  test("页标题审批与安全；第一节只有一个选择：什么时候先问你", async () => {
     const { container } = await renderAt("/settings/approvals", "team-admin");
     expect(container.querySelector("h1")?.textContent).toBe("审批与安全");
-    const first = container.querySelector("section#my-approvals");
-    expect(first?.querySelector("h2")?.textContent).toBe("你的设置");
-    expect(
-      first?.querySelector('[role="switch"]')?.getAttribute("aria-label"),
-    ).toBe("改动前先问我");
-    expect(first?.textContent).toContain("自动审查");
-    expect(first?.textContent).not.toContain("自动审核");
+    const first = container.querySelector(
+      "section#my-approvals",
+    ) as HTMLElement;
+    expect(first.querySelector("h2")?.textContent).toBe("什么时候先问你");
+    const important = within(first).getByRole("radio", {
+      name: /只在重要的事上问我/,
+    }) as HTMLInputElement;
+    const everything = within(first).getByRole("radio", {
+      name: /改动前先问我/,
+    }) as HTMLInputElement;
+    // 夹具里的这个人选了「改动前先问我」。
+    expect(important.checked).toBe(false);
+    expect(everything.checked).toBe(true);
+    // 不管选哪个都不变的几件一直写在外面，不收起来。
+    expect(first.textContent).toContain("不管选哪个，这几件不会变");
+    expect(first.textContent).toContain("付款和账号安全设置的改动");
+    // 自动审查、运行命令的档位不在第一眼里。
+    expect(first.querySelector('[role="switch"]')).toBeNull();
+    expect(first.textContent).not.toContain("自动审查");
+    expect(container.textContent).not.toContain("自动审核");
     expect(container.textContent).not.toContain("员工动手之前");
     expect(container.textContent).not.toContain("做任何改动前都先问我");
   }, 60000);
@@ -333,16 +350,36 @@ describe("审批与安全页", () => {
     expect(container.textContent).not.toContain("团队设置、共享账号申请");
   }, 60000);
 
-  test("节的锚点：你的设置、规则、共享给你的员工、审计记录，然后是管理员的团队节", async () => {
+  test("高级设置和团队的几节默认收着，点开才看得到", async () => {
+    const { container } = await renderAt("/settings/approvals", "team-admin");
+    const folded = (id: string) =>
+      container.querySelector(`section#${id}`)?.closest("[hidden]") !== null;
+    for (const id of ["my-approvals", "granted", "audit"])
+      expect({ id, folded: folded(id) }).toEqual({ id, folded: false });
+    for (const id of [...ADVANCED_ANCHORS, ...TEAM_ANCHORS]) {
+      // 「其他生效的规则」只在有的时候才画。
+      if (id === "other-rules") continue;
+      expect({ id, folded: folded(id) }).toEqual({ id, folded: true });
+    }
+    await userEvent.click(
+      within(container).getByRole("button", { name: /^高级设置/ }),
+    );
+    expect(folded("more-approvals")).toBe(false);
+    expect(folded("team-approvals")).toBe(true);
+  }, 60000);
+
+  test("节的锚点：什么时候先问你、已给的授权、审计记录，再是高级设置里的几节和管理员的团队节", async () => {
     const { container } = await renderAt("/settings/approvals", "team-admin");
     const ids = [...container.querySelectorAll("section[id]")].map(
       (node) => node.id,
     );
     expect(ids).toEqual([
       "my-approvals",
+      "granted",
+      "audit",
+      "more-approvals",
       "my-rules",
       "shared-consents",
-      "audit",
       "team-approvals",
       "always-ask",
       "desktop-words",
@@ -399,11 +436,20 @@ describe("审批与安全页", () => {
     expect(member.container.textContent).not.toContain("审计记录");
   }, 120000);
 
-  test("地址里的锚点滚到对应的节", async () => {
+  test("地址里的锚点滚到对应的节，那一节收着时先展开", async () => {
     const { scrolled, restore } = spyScrollIntoView();
     try {
-      await renderAt("/settings/approvals#my-rules", "team-admin");
+      const { container } = await renderAt(
+        "/settings/approvals#my-rules",
+        "team-admin",
+      );
       await waitFor(() => expect(scrolled).toContain("my-rules"));
+      expect(
+        container.querySelector("section#my-rules")?.closest("[hidden]"),
+      ).toBeNull();
+      expect(
+        container.querySelector("section#team-rules")?.closest("[hidden]"),
+      ).not.toBeNull();
     } finally {
       restore();
     }
@@ -583,6 +629,7 @@ function expectedEntrances(audience: AudienceName): Entrances {
       "/settings#about-you",
       "/bots/agent-avatar",
       "/settings/devices",
+      "/settings/approvals",
       "/settings/notifications",
       "/settings/plans",
       "/settings#appearance",
@@ -593,6 +640,7 @@ function expectedEntrances(audience: AudienceName): Entrances {
       "/me",
       "/bots/agent-avatar",
       "/settings/devices",
+      "/settings/approvals",
       "/settings/notifications",
       "/settings/plans",
       "/settings",
@@ -706,11 +754,13 @@ function expectedTopicPage(
         href: path,
         sections: [
           "my-approvals",
+          "granted",
+          // 个人版所有人看自己的；团队版只有管理员看到这一行。
+          ...(personal || admin ? ["audit"] : []),
+          "more-approvals",
           "my-rules",
           // ▲ 只在团队版。
           ...(personal ? [] : ["shared-consents"]),
-          // 个人版所有人看自己的；团队版只有管理员看到这一行。
-          ...(personal || admin ? ["audit"] : []),
           ...(admin
             ? [
                 "team-approvals",

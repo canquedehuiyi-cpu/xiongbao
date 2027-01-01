@@ -75,12 +75,6 @@ const MUTATIONS: Mutation[] = [
   },
 ];
 
-/**
- * 固定的例外（不会随后续 PR 消失）：首次引导里的「改动前先问我」开关和审批与安全页是同一份数据的
- * 两个入口，引导是一次性流程、不算设置页（spec §5.4 第一行）。
- */
-const FIXED_EXCEPTION = "app/src/components/onboarding/ask-first-switch.tsx";
-
 type PendingEntry = {
   mutation: string;
   key: string;
@@ -109,7 +103,6 @@ function writersByGroup(
     ) {
       continue;
     }
-    if (file === FIXED_EXCEPTION) continue;
     const code = stripComments(source);
     for (const mutation of MUTATIONS) {
       const referencing = new RegExp(`\\b${mutation.name}\\b`).test(code);
@@ -159,11 +152,6 @@ describe("写设置的 mutation 只被一个组件文件引用", () => {
     expect(groups.get("teamApprovalSettingsMutationOptions *")).toEqual([
       "app/src/components/approvals/team-settings.tsx",
     ]);
-  });
-
-  test("固定例外还在用 mutation（不在就删掉这条例外）", () => {
-    const source = sources.find((entry) => entry.file === FIXED_EXCEPTION);
-    expect(source?.source).toContain("approvalPreferencesMutationOptions");
   });
 
   test("没有新的多写入点：多于一个文件的组都在 PENDING 里，且文件一字不差", () => {
@@ -254,18 +242,16 @@ describe("量具自检：合成源码", () => {
     ]);
   });
 
-  test("能力开关按 capability 字面量分组；固定例外文件不计", () => {
+  test("能力开关按 capability 字面量分组", () => {
     const groups = writersByGroup(
       sources({
         "app/src/routes/p.tsx": `
           useMutation(setCapabilityMutationOptions(q));
           set.mutate({ scopeKind: "organization", capability: "proactive" });`,
-        [FIXED_EXCEPTION]: "approvalPreferencesMutationOptions(q)",
       }),
     );
     expect(groups.get("setCapabilityMutationOptions proactive")).toEqual([
       "app/src/routes/p.tsx",
     ]);
-    expect(groups.has("approvalPreferencesMutationOptions *")).toBe(false);
   });
 });

@@ -39,6 +39,11 @@ import { createAcpRelay } from "../src/agents/acp/relay";
 import { createExternalAgentRoutes } from "../src/agents/acp/routes";
 import { type AcpTurnRow, createAcpTurnStore } from "../src/agents/acp/turns";
 import {
+  configureBotLifecycle,
+  createBotLifecycleStore,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
+import {
   type AgentPresence,
   type PresenceDeviceReachable,
   readAgentPresence,
@@ -906,6 +911,46 @@ describe("an external employee, end to end", () => {
     expect(await d.presence(agentId)).toEqual([
       { agentId, status: "resting", doing: null },
     ]);
+  }, 60_000);
+
+  test("paused while its work waits for the computer: the computer comes back and nothing starts, until it is resumed", async () => {
+    const hirer = await person();
+    const device = await computer(hirer);
+    const d = await deployment(hirer, device);
+    const agentId = await hire(d, device);
+    const lifecycle = createBotLifecycleStore(database);
+    const as = <T>(run: () => Promise<T>) => runAsTenant(hirer.id, run);
+    configureBotLifecycle({ database });
+    try {
+      const threadId = `${prefix}-thread-${randomUUID().slice(0, 8)}`;
+      const queued = await d.say(agentId, threadId, "把依赖升级一下");
+      await until(() => queued.state.done, "the queued answer");
+      await as(() => lifecycle.pause(hirer.id, agentId));
+      // Said while it is paused and away: queued as well, and the reason is the pause.
+      const second = await d.say(agentId, `${threadId}-2`, "再跑一遍测试");
+      await until(() => second.state.done, "the answer of a paused employee");
+      expect(texts(second.events)).toBe(
+        "小码已暂停，这件活已排队，恢复以后才会开始。",
+      );
+
+      await d.connect();
+      await d.beat();
+      await Bun.sleep(200);
+      await d.beat();
+      const prompts = () =>
+        d.down.filter((frame) => frame.type === "acp.prompt").length;
+      expect(prompts()).toBe(0);
+      expect((await d.turnRows(agentId)).map((row) => row.status)).toEqual([
+        "queued",
+        "queued",
+      ]);
+
+      await as(() => lifecycle.resume(hirer.id, agentId));
+      await d.beat();
+      await until(() => prompts() === 2, "both to start after the resume");
+    } finally {
+      resetBotLifecycleForTests();
+    }
   }, 60_000);
 
   test("the person who asked leaves while it waits for permission: the server still ends the turn, writes the history, closes the card", async () => {

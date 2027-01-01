@@ -20,6 +20,7 @@ import {
   carryingOnFrom,
   decideApproval,
 } from "@/lib/approvals";
+import { atOnce } from "@/lib/at-once";
 import { noteWatched } from "@/lib/computers/activity";
 import { EASE_OUT } from "@/lib/motion";
 import { ApprovalContent } from "./approval-content";
@@ -66,19 +67,20 @@ const CHOICE_WORDS: Record<
   },
   allow_conversation: {
     label: "在这段对话里都允许",
-    description: "员工现在就做，这段对话里再遇到同样的操作不再问你。",
+    description:
+      "员工现在就做，这段对话里再遇到同样的操作不再问你。「审批与安全」里可以撤销。",
     done: "已在这段对话里都允许",
     tone: "positive",
   },
   allow_always: {
     label: "在这里总是允许",
-    description: "员工现在就做，以后在这里不再问你。",
+    description: "员工现在就做，以后在这里不再问你。「审批与安全」里可以撤销。",
     done: "已在这里总是允许",
     tone: "positive",
   },
   deny: {
     label: "拒绝",
-    description: "员工不去做，并知道你拒绝了。",
+    description: "员工不做这一步，会知道你拒绝了。想让它再试，跟它说一声就行。",
     done: "已拒绝",
     tone: "negative",
   },
@@ -135,8 +137,9 @@ export function InlineApproval({
    */
   const [answered, setAnswered] = useState<ApprovalDecision | null>(null);
   const decision = useMutation({
-    mutationFn: (choice: ApprovalDecision) =>
+    ...atOnce((choice: ApprovalDecision) =>
       decideApproval(request?.id ?? "", choice),
+    ),
     onSuccess: (_, choice) => {
       setAnswered(choice);
       // Answered here, so the step's entry in Activity says when, even on a page opened after it was asked.

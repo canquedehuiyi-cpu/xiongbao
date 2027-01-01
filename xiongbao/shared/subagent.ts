@@ -61,8 +61,8 @@ export function subagentGuidance(
  *    the Bot. A subagent has no card; the Bot hands the card in.
  *  - `schedule_follow_up`, `list_follow_ups`, `cancel_follow_up`: follow-ups that wake a conversation,
  *    and the conversation is the Bot's.
- *  - `offer_check_in`, `show_app_access`: each draws a card for the person to answer, and nobody sees a
- *    subagent's thread.
+ *  - `offer_check_in`, `show_app_access`, `offer_connect_computer`: each draws a card for the person to
+ *    answer, and nobody sees a subagent's thread.
  *
  * Each costs a definition (and with `accept_task`, the delivery rules in the prompt) on every step the
  * subagent takes; the work they stand for was always the Bot's own. By name, because the server builds
@@ -77,6 +77,7 @@ export const SUBAGENT_WITHOUT_TOOLS: readonly string[] = [
   "cancel_follow_up",
   "offer_check_in",
   "show_app_access",
+  "offer_connect_computer",
 ];
 
 /** The tools a subagent is offered out of the ones its Bot holds. */

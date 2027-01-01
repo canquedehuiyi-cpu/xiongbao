@@ -288,14 +288,19 @@ export type ApprovalResumeDependencies = {
    * Asked before anything else, so a refused action is never carried out, and final: the Bot cannot
    * answer the result either, so the request ends with the refusal saved and no continuation.
    * Asked again once the action has run, so it is told what became of the action: whoever reads the
-   * refusal must not be sent to do a second time what was done.
+   * refusal must not be sent to do a second time what was done. `decidedAt` is when the person decided:
+   * what they took back since then is refused as well.
    */
   refusal?(
     action: ApprovalAction,
     became: ActionBecame,
+    decidedAt: Date | null,
   ): Promise<string | null>;
   /** Resolve the target again and recheck current policy/grants; never trust approval as authority. */
-  validate(action: ApprovalAction): Promise<ApprovalAction>;
+  validate(
+    action: ApprovalAction,
+    decidedAt: Date | null,
+  ): Promise<ApprovalAction>;
   execute(action: ApprovalAction): Promise<unknown>;
   /** Persist this deterministic tool result and resume its canonical conversation. */
   continue(input: {
@@ -415,6 +420,7 @@ export function createApprovalService(
       ? await dependencies.refusal(
           request.action,
           actionBecame({ ...request, result }),
+          request.decidedAt,
         )
       : null;
     const continuation = request.action.continuation;
@@ -1417,7 +1423,11 @@ export function createApprovalService(
       let result = request.result;
       const refused =
         (!result || databaseSettled) && dependencies.refusal
-          ? await dependencies.refusal(request.action, actionBecame(request))
+          ? await dependencies.refusal(
+              request.action,
+              actionBecame(request),
+              request.decidedAt,
+            )
           : null;
       if (refused && databaseSettled) {
         /*
@@ -1481,7 +1491,7 @@ export function createApprovalService(
           let refusal: string | undefined;
           try {
             current = await approvedDecision.run(decisionOf(request), () =>
-              dependencies.validate(request.action),
+              dependencies.validate(request.action, request.decidedAt),
             );
             if (
               current.actorId !== ownerUserId ||

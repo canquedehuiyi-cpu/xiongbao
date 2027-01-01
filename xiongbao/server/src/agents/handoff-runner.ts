@@ -27,11 +27,11 @@ import {
   withQueuedSignIn,
   withWorkSignIn,
 } from "../tenant/sign-in-frame";
-import { conversationBusy, steadyRunId } from "../threads/one-at-a-time";
+import { conversationBusy } from "../threads/one-at-a-time";
 import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
 import { isEndpointRefusal } from "./endpoint";
-import { HANDOFF_KIND } from "./handoff";
+import { HANDOFF_KIND, handoffRunId } from "./handoff";
 import { botPauseReason } from "./lifecycle";
 
 /** What a hop carries, as `handoff.ts` wrote it. */
@@ -612,7 +612,7 @@ export function createHandoffRunner(options: {
                 message: attribute(work),
                 ...(shown ? { shown } : {}),
                 assertion: sign(work, { key: item.key, owner }),
-                runId: steadyRunId(HANDOFF_KIND, item.key, item.attempts),
+                runId: handoffRunId(item.key, item.attempts),
               });
               const kept = await queue.finish({
                 kind: HANDOFF_KIND,

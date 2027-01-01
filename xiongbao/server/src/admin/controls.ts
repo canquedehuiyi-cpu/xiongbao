@@ -1196,8 +1196,12 @@ export function auditRoutineStore<T extends RoutineLike>(
   const update = store.update.bind(store) as (
     ...args: unknown[]
   ) => Promise<unknown>;
-  const remove = store.remove.bind(store);
-  const setEnabled = store.setEnabled.bind(store);
+  const remove = store.remove.bind(store) as (
+    ...args: unknown[]
+  ) => Promise<unknown>;
+  const setEnabled = store.setEnabled.bind(store) as (
+    ...args: unknown[]
+  ) => Promise<unknown>;
   const write = (input: Parameters<typeof recordAuditEvent>[1]) =>
     recordAuditEvent(auditStore, input).catch(() => undefined);
 
@@ -1234,8 +1238,12 @@ export function auditRoutineStore<T extends RoutineLike>(
     });
     return result;
   }) as T["update"];
-  store.remove = (async (ownerUserId: string, id: string) => {
-    await remove(ownerUserId, id);
+  store.remove = (async (
+    ownerUserId: string,
+    id: string,
+    ...options: unknown[]
+  ) => {
+    await remove(ownerUserId, id, ...options);
     await write({
       eventType: "routine.deleted",
       targetType: "routine",
@@ -1248,8 +1256,10 @@ export function auditRoutineStore<T extends RoutineLike>(
     ownerUserId: string,
     id: string,
     enabled: boolean,
+    ...options: unknown[]
   ) => {
-    await setEnabled(ownerUserId, id, enabled);
+    // Handed on whole, as in `remove`: who switches it off decides what becomes of the work it had asked for.
+    await setEnabled(ownerUserId, id, enabled, ...options);
     await write({
       eventType: "routine.enabled_changed",
       targetType: "routine",
