@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ConnectPrompt } from "@xiongbao/shared/connect-prompt";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   AppAccessAction,
   appAccessScope,
@@ -191,13 +191,19 @@ function LiveAppAccessCard({
   const conversation = useConversation();
   /** 「暂不」：这张卡先收起按钮，随时能再打开。没有给出任何权限，也不用记到服务器上。 */
   const [declined, setDeclined] = useState(false);
+  /** 「暂不」以后替他说过的那一句：只有确定没发出去才允许重试，避免点「重新选择」再点「暂不」或连点时重复发送。 */
+  const toldWithout = useRef(false);
   const scope = access ? appAccessScope(access, edition) : null;
   const decline = () => {
     setDeclined(true);
     // 说了不用，以后它在别处变成可用了，也由他按「继续」；在这张卡上再动手才重新算。
     if (place) leaveToThem(place.toolCallId);
     // 这张卡还是对话里最新的一件事时，替他说一句，员工就换个办法接着做，不停在这里。
-    if (place?.latest) conversation?.ask(goWithoutMessage(name));
+    if (!place?.latest || toldWithout.current || !conversation) return;
+    toldWithout.current = true;
+    conversation.ask(goWithoutMessage(name), (how) => {
+      if (how === "unsent") toldWithout.current = false;
+    });
   };
   const { carried, unsure, offer, byItself, busy } = useCarryOn({
     place,

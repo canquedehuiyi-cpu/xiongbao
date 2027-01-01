@@ -85,6 +85,7 @@ export function TeamBotConsentCard({
   onLeave?: () => void;
 }) {
   const queryClient = useQueryClient();
+  const answering = useRef(false);
   const answer = useMutation({
     ...teamBotConsentMutationOptions(),
     onSuccess: (_, { decision }) => {
@@ -92,6 +93,10 @@ export function TeamBotConsentCard({
       return queryClient.invalidateQueries({
         queryKey: teamBotConsentKeys.all,
       });
+    },
+    onError: () => {
+      answering.current = false;
+      if (place) leaveToThem(place.toolCallId);
     },
   });
   const consents = useQuery({
@@ -118,16 +123,19 @@ export function TeamBotConsentCard({
   /** Said to the employee once for this card, whatever is pressed on it afterwards. */
   const toldWithout = useRef(false);
   const decline = () => {
+    if (answering.current) return;
     setDeclined(true);
     // They said no here: what is allowed elsewhere since is for them to go on with, not for the card.
     if (place) leaveToThem(place.toolCallId);
-    if (!place?.latest || toldWithout.current) return;
+    if (!place?.latest || toldWithout.current || !conversation) return;
     toldWithout.current = true;
-    conversation?.ask(withoutAccountMessage(app), (how) => {
+    conversation.ask(withoutAccountMessage(app), (how) => {
       if (how === "unsent") toldWithout.current = false;
     });
   };
   const choose = (decision: TeamBotConsentDecision) => {
+    if (answering.current) return;
+    answering.current = true;
     if (place) actedOnCard(place.toolCallId);
     answer.mutate({ botId, serverId, decision });
   };

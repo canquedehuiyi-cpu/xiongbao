@@ -16,7 +16,13 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { peekReturnPoint } from "@/components/channels/composer/draft";
 import {
@@ -411,4 +417,42 @@ test("a card that sends the person to a settings page leaves the way back to thi
   expect(peekReturnPoint()).toBeNull();
   view.getByRole("button").click();
   expect(peekReturnPoint()).toEqual({ channelId: "c-9" });
+});
+
+test("allowing it here failed (without 暂不), then allowed elsewhere since: it is theirs to go on with", async () => {
+  const view = draw(here());
+  refuse = true;
+  await view.user.click(await view.findByRole("button", { name: "允许一次" }));
+  await view.findByRole("alert");
+  await view.reread({ consents: [], everyBot: ["gmail"] });
+  const go = await view.findByRole("button", { name: "继续" });
+  await settleReactWork();
+  expect(view.asked).toEqual([]);
+  await view.user.click(go);
+  expect(view.asked).toEqual([carryOnMessage("Gmail")]);
+});
+
+test("synchronous double-click on 允许一次 sends one request and still allows retry after failure", async () => {
+  let posts = 0;
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") posts += 1;
+      return previousFetch(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  refuse = true;
+  const view = draw(here());
+  const allow = await view.findByRole("button", { name: "允许一次" });
+  fireEvent.click(allow);
+  fireEvent.click(allow);
+  await view.findByRole("alert");
+  expect(posts).toBe(1);
+
+  refuse = false;
+  fireEvent.click(allow);
+  fireEvent.click(allow);
+  await view.findByText(/已允许这一次/);
+  expect(posts).toBe(2);
 });
