@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { workOwner } from "@xiongbao/shared/work-owner";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { type AuditStore, handoffInitiator } from "../audit";
 import type { StartupScope } from "../auth/role-writer-lifecycle";
 import type { GroupConversations } from "../channels/group";
@@ -15,11 +15,14 @@ import {
   channels,
   groupBotThreads,
   intelligenceChannelMappings,
+  tasks,
   threads,
+  workItems,
 } from "../db/schema";
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
 import { runAsTenant } from "../tenant/context";
+import { computerChangedSince } from "../threads/called-off";
 import { type HoldConversation, heldLock } from "../threads/one-at-a-time";
 import { repeatAfterEach } from "../work/loop";
 import {
@@ -28,11 +31,21 @@ import {
   type WorkOfferedListener,
 } from "../work/queue";
 import { QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
-import { HANDOFF_KIND } from "./handoff";
+import {
+  type DroppedTurn,
+  HOP_OF_CHANGED_COMPUTER,
+  TURN_OF_REMOVED_COMPUTER,
+} from "./acp/account-cut";
+import { HANDOFF_KIND, handoffRunId } from "./handoff";
 import { createHandoffDelivery } from "./handoff-delivery";
-import { createHandoffRunner, type HandoffWork } from "./handoff-runner";
+import {
+  createHandoffRunner,
+  type HandoffWork,
+  relayKey,
+} from "./handoff-runner";
 import { signHandoffDeliveryRun } from "./handoff-signing";
 import type { AgentActor } from "./profile-types";
+import { loadDeviceAcpEmployee } from "./runtime-agents";
 import { serverTurnAdmission } from "./turn-admission";
 
 /**
@@ -86,23 +99,168 @@ type Line = {
 
 /**
  * Says where a hop was asked that it was given up, as the Bot that conversation is with: only that one
- * can speak there, and a hop two Bots deep was handed on by another.
+ * can speak there, and a hop two Bots deep was handed on by another. `handedTo` is named in it, since
+ * more than one may be given up at once.
  */
 export const sayWhereHopWasAsked =
   (database: Database, say: (line: Line) => Promise<boolean>) =>
-  async (line: Omit<Line, "text">): Promise<boolean> => {
-    const [thread] = await runAsTenant(line.tenantId, () =>
-      database
+  async (
+    asked: Omit<Line, "text"> & { text?: string; handedTo?: string },
+  ): Promise<boolean> => {
+    const { handedTo, text = QUEUED_CUT_REASON, ...line } = asked;
+    const { thread, name } = await runAsTenant(line.tenantId, async () => {
+      const [thread] = await database
         .select({ agentId: threads.agentId })
         .from(threads)
         .where(eq(threads.id, line.threadId))
-        .limit(1),
-    );
+        .limit(1);
+      const names = handedTo && (await botNamesFrom(database)([handedTo]));
+      return { thread, name: names ? names.get(handedTo) : undefined };
+    });
     return say({
       ...line,
       ...(thread ? { agentId: thread.agentId } : {}),
-      text: QUEUED_CUT_REASON,
+      text: name
+        ? text.replace(HANDED_OVER, () => `交给${name}的这件活`)
+        : text,
     });
+  };
+
+/** How `DROPPED_TURN`, `TURN_OF_REMOVED_COMPUTER` and `HOP_OF_CHANGED_COMPUTER` begin. */
+const HANDED_OVER = /^(?:之前排队|转交出去)的这件活/;
+
+/**
+ * Says that an external employee's waiting turn was given up, where it was asked: for work handed to
+ * it, the conversation that handed it on, by the card its hop opened there, and not the scratch thread
+ * nobody reads. Its hop, over since the turn was queued, then no longer reads as delivered. Queued by a
+ * second try, some of it may be done: it is not said to be unbegun.
+ */
+export const sayWhereTurnWasAsked =
+  (database: Database, say: (line: Line) => Promise<boolean>) =>
+  async (turn: DroppedTurn): Promise<boolean> => {
+    const { tenantId, agentId, threadId, turnId, runRef, text } = turn;
+    const line = { tenantId, agentId, id: `acp-dropped-${turnId}`, text };
+    const asked =
+      runRef &&
+      (await runAsTenant(tenantId, async () => {
+        const [card] = await database
+          .select()
+          .from(tasks)
+          .where(
+            and(
+              eq(tasks.tenantId, tenantId),
+              eq(tasks.runRef, runRef),
+              eq(tasks.source, "handoff"),
+            ),
+          )
+          .limit(1);
+        if (!card?.channelRef) return null;
+        const hops = await database
+          .select({ key: workItems.key, attempts: workItems.attempts })
+          .from(workItems)
+          .where(
+            and(
+              eq(workItems.tenantId, tenantId),
+              eq(workItems.kind, HANDOFF_KIND),
+              isNotNull(workItems.finishedAt),
+              sql`${workItems.payload}->>'toBotId' = ${agentId}`,
+            ),
+          );
+        // Which try of which hop queued it.
+        const hop = hops
+          .map(({ key, attempts }) => ({
+            key,
+            nth:
+              1 +
+              Array.from({ length: attempts }, (_, before) =>
+                handoffRunId(key, before + 1),
+              ).indexOf(runRef),
+          }))
+          .find(({ nth }) => nth > 0);
+        const triedBefore = hop
+          ? hop.nth > 1
+          : await failedBefore(database, card);
+        const why = !triedBefore
+          ? text
+          : text === TURN_OF_REMOVED_COMPUTER
+            ? HOP_OF_CHANGED_COMPUTER
+            : QUEUED_CUT_REASON;
+        if (hop) {
+          const row = (key: string) =>
+            and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, key));
+          await database
+            .update(workItems)
+            .set({ lastError: why })
+            .where(row(hop.key));
+          // "It goes on once the computer is back", still on its way there, would be the last word.
+          await database
+            .update(workItems)
+            .set({ finishedAt: sql`now()`, lastError: why })
+            .where(
+              and(
+                row(relayKey(hop.key)),
+                isNull(workItems.finishedAt),
+                isNull(workItems.claimedBy),
+              ),
+            );
+        }
+        return { threadId: card.channelRef, text: why };
+      }));
+    return asked
+      ? sayWhereHopWasAsked(
+          database,
+          say,
+        )({ ...line, ...asked, handedTo: agentId })
+      : say({ ...line, threadId });
+  };
+
+/** Whether an earlier try of a card's hop went wrong, by the card it left: the hop's row is gone in a day. */
+const failedBefore = async (
+  database: Database,
+  card: typeof tasks.$inferSelect,
+): Promise<boolean> =>
+  (
+    await database
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(
+        and(
+          eq(tasks.tenantId, card.tenantId),
+          eq(tasks.source, "handoff"),
+          eq(tasks.status, "failed"),
+          eq(tasks.title, card.title),
+          sql`${tasks.executorAgentId} is not distinct from ${card.executorAgentId}`,
+          sql`${tasks.channelRef} is not distinct from ${card.channelRef}`,
+          sql`${tasks.parentTaskId} is not distinct from ${card.parentTaskId}`,
+          lt(tasks.createdAt, card.createdAt),
+        ),
+      )
+      .limit(1)
+  ).length > 0;
+
+/**
+ * Whether the external employee a hop is for works on a computer of the person's that was removed, or was
+ * another account's, since the hop was offered: both by the database's clock. In the person's own frame.
+ */
+export const hopComputerChangedFrom =
+  (database: Database) =>
+  async (work: HandoffWork, key: string): Promise<boolean> => {
+    const employee = await loadDeviceAcpEmployee(database, work.toBotId);
+    if (!employee || employee.runtime === "cloud") return false;
+    const [hop] = await database
+      .select({ offeredAt: workItems.createdAt })
+      .from(workItems)
+      .where(and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, key)))
+      .limit(1);
+    return (
+      hop !== undefined &&
+      computerChangedSince(
+        database,
+        work.actorId,
+        employee.deviceId,
+        hop.offeredAt,
+      )
+    );
   };
 
 /**
@@ -181,6 +339,7 @@ export async function startHandoffDelivery(deps: {
     // The asking conversation, told what it is waiting on once the queue has moved for a hop.
     onSettled: (work) => channelStore.signalWork(work.threadId),
     answerGone: answerGoneFrom(database),
+    computerChanged: hopComputerChangedFrom(database),
     ...(say ? { sayStopped: sayWhereHopWasAsked(database, say) } : {}),
     delivery: createHandoffDelivery({
       admission: serverTurnAdmission,

@@ -31,6 +31,7 @@ import {
   CALLED_OFF,
   type CalledOff,
   calledOff,
+  computerChangedSince,
   momentAgo,
   removedComputers,
   writeTakenBack,
@@ -100,6 +101,8 @@ export type QueuedOrigin = {
   turn?: string;
   /** When the person approved it or came back to its turn, where they did. */
   decidedAt?: string;
+  /** When they approved this very step, where it was asked about. */
+  approvedAt?: string;
   /** When they came back to that turn while it waited for them on the spot, and went on as the same turn. */
   cameBackAt?: string;
   /** When it was asked for (`askedAt`), written by the queue. */
@@ -155,6 +158,7 @@ function originOf(value: unknown): QueuedOrigin | null {
     "by",
     "turn",
     "decidedAt",
+    "approvedAt",
     "cameBackAt",
     "askedAt",
   ] as const) {
@@ -214,6 +218,8 @@ export type DeviceQueue = {
   ) => Promise<"queued" | "already" | "refused">;
   pending: (target: DispatchTarget) => Promise<number>;
   uncertain: (target: DispatchTarget) => Promise<number>;
+  /** Whether what is sent without waiting here was approved for the computer as it was before, and not as it is. */
+  outlived: (target: DispatchTarget, origin: QueuedOrigin) => Promise<boolean>;
   reviews: (target: DispatchTarget) => Promise<DeviceActionReview[]>;
   review: (
     target: DispatchTarget,
@@ -649,6 +655,18 @@ export function createDeviceQueue(
     return { ...origin, askedAt: at };
   };
   /**
+   * Whether this very step was approved before the computer was removed or was another account's, and was
+   * only on its way here by then. What its turn goes on to do, which nobody had to approve, is not that.
+   * Removing and pairing hold the device too: either they void the action, or their mark is seen here.
+   */
+  const outlivesComputer = async (
+    tx: Transaction,
+    { tenantId, deviceId }: DispatchTarget,
+    { approvedAt }: QueuedOrigin,
+  ): Promise<boolean> =>
+    approvedAt !== undefined &&
+    (await computerChangedSince(tx, tenantId, deviceId, approvedAt));
+  /**
    * Whether what was asked for from here has been taken back since ({@link calledOff}): by the person it
    * was done for, who may be a colleague using an employee of the computer's owner, or by that owner.
    * Asked while the device is held, in the frame of each in turn on this one connection.
@@ -672,6 +690,8 @@ export function createDeviceQueue(
       cameBackAt,
       deviceId,
     };
+    if (await outlivesComputer(tx, { tenantId, deviceId }, origin))
+      return "unsure";
     const theirsOff = (tenant: string) =>
       calledOff(tx, tenant, work, since, about);
     if (actorId === tenantId) return theirsOff(tenantId);
@@ -856,6 +876,8 @@ export function createDeviceQueue(
       );
       return row?.value ?? 0;
     },
+    outlived: (target, origin) =>
+      withDevice(target, (tx) => outlivesComputer(tx, target, origin)),
     async uncertain(target) {
       const [row] = await withDevice(target, (tx) =>
         tx.select({ value: count() }).from(workItems).where(unresolved(target)),
