@@ -7,7 +7,7 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import { TURN_LIMITS } from "@xiongbao/toolkit/limits";
-import { eq } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import { Observable, type Subscriber } from "rxjs";
 import type {
   AcpHarness,
@@ -20,7 +20,7 @@ import {
   timeUpNotice,
 } from "../../../../shared/turn-notices";
 import type { Database } from "../../db/client";
-import { threads } from "../../db/schema";
+import { threadRunLiveness, threadRuns, threads } from "../../db/schema";
 import type { DeviceChannel } from "../../devices/channel";
 import { CONSENT_DUE_MESSAGE, consentDue } from "../../legal/gate";
 import { dueSaidIn } from "../../tasks/due-time";
@@ -35,9 +35,13 @@ import {
   leaveGoingOn,
   leaveSoFar,
   soFarOf,
+  workGoesOn,
 } from "../../threads/making-way";
 import { markModelFree } from "../../threads/model-free";
-import { adoptRunnerCard } from "../../threads/postgres-runner";
+import {
+  adoptRunnerCard,
+  ThreadBusyError,
+} from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
 import {
   saidInTime,
@@ -55,7 +59,8 @@ import { BotPausedError, isBotPaused } from "../lifecycle";
 import type { AcpModelAccess } from "../model-proxy/access";
 import { type AcpContextLoader, messageText } from "./context";
 import type { AcpDelivery, AcpDeliveryTurn } from "./delivery";
-import type { AcpRelay } from "./relay";
+import { couldNotFinish } from "./left-work";
+import { ACP_SAID, type AcpRelay, ConversationTaken } from "./relay";
 import { createAcpTranslator } from "./translate";
 import {
   type AcpTurnRow,
@@ -136,6 +141,8 @@ export const ACP_DELIVERY_SETTLE_MS = 15_000;
 
 /** How long a computer that is back gets to replay what it kept, a turn that ended meanwhile above all. */
 const ACP_REPLAY_MS = 10_000;
+/** How soon a run whose time is up looks again, while the relay still hands it what it had kept. */
+const ACP_HELD_MS = 100;
 
 /** Said when its time is up and its computer is not connected: what it did there is not known yet. */
 const timeUpAway = (minutes: number) =>
@@ -1025,6 +1032,11 @@ class AcpRun {
         this.turnError = message;
         return;
       }
+      case ACP_SAID: {
+        const said = str(frame.text);
+        if (said) this.say(said);
+        return;
+      }
       case "acp.update":
         this.track(frame.update);
         for (const event of this.translator.update(frame.update)) {
@@ -1319,6 +1331,9 @@ class AcpRun {
   private timeUp() {
     if (this.phase === "over") return;
     if (this.workDone) return this.handIn();
+    // What came before this run could follow it is on its way here: the end may be among it.
+    if (this.turnId && this.config.relay.holds(this.turnId))
+      return this.setClock(ACP_HELD_MS);
     const working = this.turnId !== null && this.phase === "running";
     const away = working && !this.config.reachable();
     if (working && !away) {
@@ -1667,14 +1682,15 @@ const SAY_TRIES = 3;
  * it is not coming.
  *
  * Once the run is over, `announce` is told its answer, or that it failed (to bump the roster, or put
- * it in a group's shared transcript). A run that only found the turn queued again says nothing.
+ * it in a group's shared transcript), or with no text that it ended without a word. A run that only
+ * found the turn queued again says nothing.
  *
  * `adopt` (the relay's `adoptTurn`): the same, for a turn ALREADY ON THE DEVICE that no run of this
  * process follows (after a restart, or a reconnect from another server). The run sends nothing: it
  * follows the turn from now on, finishes the card the turn answers for, and its answer is announced
  * the same way. Resolves true once it follows the turn; false, changing nothing, when the turn has no
- * employee, computer or thread to go on in (the relay then cancels it); throws when the thread is
- * mid-run here (tried again on the device's next replay).
+ * employee, computer or thread to go on in (the relay then cancels it); throws `ConversationTaken` when
+ * the thread is mid-run (the relay tries again, and keeps what comes of the turn meanwhile).
  */
 export type AcpTurnStarter = ((row: AcpTurnRow) => Promise<void>) & {
   adopt: (row: AcpTurnRow) => Promise<boolean>;
@@ -1695,8 +1711,13 @@ export function createAcpTurnStarter(options: {
     agentId: string;
     threadId: string;
     ownerUserId: string;
+    /** The card the turn answers for. */
+    runRef?: string;
+    /** Empty where it did the work and said nothing. */
     text: string;
     failed: boolean;
+    /** The run had its time while the computer was away: another run tells what comes of the work. */
+    goesOn: boolean;
   }) => Promise<void>;
   abandoned?: (
     row: AcpTurnRow,
@@ -1751,6 +1772,26 @@ export function createAcpTurnStarter(options: {
         await new Promise((resolve) => setTimeout(resolve, tries * 200));
       }
   };
+  /** Whether the run going on in the turn's conversation is one that carries this turn. */
+  const byItsOwnRun = async (row: AcpTurnRow): Promise<boolean> => {
+    const { runRef } = acpPromptOf(row);
+    const [run] = await database
+      .select({ id: threadRuns.id })
+      .from(threadRunLiveness)
+      .innerJoin(threadRuns, eq(threadRuns.id, threadRunLiveness.runId))
+      .where(
+        and(
+          eq(threadRuns.threadId, row.threadId),
+          eq(threadRunLiveness.status, "running"),
+          or(
+            sql`starts_with(${threadRuns.id}, ${`acp-${row.turnId}-`})`,
+            ...(runRef ? [eq(threadRuns.id, runRef)] : []),
+          ),
+        ),
+      )
+      .limit(1);
+    return run !== undefined;
+  };
   /** False: the turn has nowhere to go on (not started, nothing changed). */
   const post = (row: AcpTurnRow, adopted: boolean): Promise<boolean> =>
     inItsSignIn(row, async () => {
@@ -1786,18 +1827,18 @@ export function createAcpTurnStarter(options: {
       }
       const employee = await options.employeeFor(row);
       const [thread] = await database
-        .select({ agentId: threads.agentId, tenantId: threads.tenantId })
+        .select({ tenantId: threads.tenantId })
         .from(threads)
         .where(eq(threads.id, row.threadId))
         .limit(1);
-      // A thread not stored yet (an employee's first turn in a group) is made by the run itself.
+      // A thread not stored yet (an employee's first turn in a group) is made by the run itself. One that is
+      // another employee's is where its person gave it this work with @ (`channels/dispatch.ts`).
       if (
         !employee ||
         employee.deviceId !== row.deviceId ||
         // Deleted while it waited: nobody would see it work, nor what became of it.
         (!adopted && (await conversationDeleted(database, row))) ||
-        (thread &&
-          (thread.tenantId !== row.tenantId || thread.agentId !== row.agentId))
+        (thread && thread.tenantId !== row.tenantId)
       ) {
         if (adopted) return false;
         log(
@@ -1817,7 +1858,10 @@ export function createAcpTurnStarter(options: {
       if (adopted) markModelFree(agent);
       await runner.hydrate();
       if (await runner.isRunning({ threadId: row.threadId }))
-        throw new Error(`thread ${row.threadId} is mid-run`);
+        throw new ConversationTaken(
+          `thread ${row.threadId} is mid-run`,
+          adopted && (await byItsOwnRun(row)),
+        );
       // Stopped since it was claimed: a run of it would wait for a session nobody opens.
       const stored = adopted ? null : await turns.get(row.tenantId, row.turnId);
       if (stored && isFinalAcpTurnStatus(stored.status)) return false;
@@ -1879,8 +1923,10 @@ export function createAcpTurnStarter(options: {
             agentId: row.agentId,
             threadId: row.threadId,
             ownerUserId: employee.ownerUserId,
+            ...(runRef ? { runRef } : {}),
             text,
             failed: failedRun,
+            goesOn: workGoesOn(runId),
           });
         }).catch((reason: unknown) =>
           log(
@@ -1924,6 +1970,12 @@ export function createAcpTurnStarter(options: {
             message?: unknown;
             name?: unknown;
           };
+          // Each message on its own, as where it was waited for (`handoff-delivery.ts`).
+          if (
+            event.type === EventType.TEXT_MESSAGE_START &&
+            said.at(-1)?.trim()
+          )
+            said.push("\n\n");
           if (
             event.type === EventType.TEXT_MESSAGE_CONTENT &&
             typeof delta === "string"
@@ -1933,16 +1985,20 @@ export function createAcpTurnStarter(options: {
             error =
               typeof message === "string" && message
                 ? message
-                : `${employee.name}没能完成这件活。`;
+                : couldNotFinish(employee.name);
           else if (event.type === EventType.CUSTOM && name === "acp.queued")
             queuedAgain = true;
         },
         error: (reason) => {
           over = true;
           clearInterval(asking);
-          runFailed(reason);
+          runFailed(
+            reason instanceof ThreadBusyError
+              ? new ConversationTaken(reason.message)
+              : reason,
+          );
           // Before its prompt went out it goes back in the queue and is tried again: nothing to say.
-          if (prompted && !gone) tell(`${employee.name}没能完成这件活。`, true);
+          if (prompted && !gone) tell(couldNotFinish(employee.name), true);
         },
         complete: () => {
           over = true;
@@ -1954,7 +2010,7 @@ export function createAcpTurnStarter(options: {
           if (agent.madeWay) return;
           const text = said.join("").trim();
           if (error) tell(text ? `${text}\n\n${error}` : error, true);
-          else if (text) tell(text, false);
+          else tell(text, false);
         },
       });
       await Promise.race([agent.started, failed]);

@@ -39,8 +39,14 @@ import {
   TURN_OF_REMOVED_COMPUTER,
 } from "./acp/account-cut";
 import { isEndpointRefusal } from "./endpoint";
-import { HANDOFF_KIND } from "./handoff";
-import { voidedAt, voidedWhy, whyNotRun, workVoided } from "./lifecycle";
+import { HANDOFF_KIND, handoffRunId } from "./handoff";
+import {
+  BotPausedError,
+  voidedAt,
+  voidedWhy,
+  whyNotRun,
+  workVoided,
+} from "./lifecycle";
 
 /** What a hop carries, as `handoff.ts` wrote it. */
 export type HandoffWork = {
@@ -82,6 +88,8 @@ export type HandoffWork = {
    * second line where they are told, and the same answer told again is not.
    */
   answerId?: string;
+  /** `answer` is this server's own words of how that Bot's work ended, which are known by this id in a group. */
+  fixed?: string;
 };
 
 export type HandoffDelivery = {
@@ -120,7 +128,19 @@ export type HandoffDelivery = {
     sentAt?: Date;
     /** The run id to ask for. The same for each try that found the conversation busy. */
     runId?: string;
-  }) => Promise<{ answer: string | null }>;
+    /** Whether the hop is still this runner's, asked again once it has waited for the conversation. */
+    stillDue?: () => Promise<boolean>;
+  }) => Promise<{
+    answer: string | null;
+    /** An external employee's: nobody else's try does this work again while its turn is open. */
+    external?: boolean;
+    /** It is still at it: `answer` says so, and is not what came of the work. */
+    waiting?: boolean;
+    /** It ended before it was done. */
+    cutShort?: boolean;
+    /** What went wrong, where `answer` says so: an external employee's. Anybody else's is thrown. */
+    error?: unknown;
+  }>;
 };
 
 export type HandoffRunReport = {
@@ -170,6 +190,9 @@ const REAP_OLDER_THAN_MS = 24 * 60 * 60 * 1_000;
  */
 const HANDED_ON_KEPT_MS = 90 * 24 * 60 * 60 * 1_000;
 
+/** When a hop is looked at again whose work ended only just now, and is being brought home (`alreadyAtIt`). */
+const SOON_MS = 15_000;
+
 /**
  * The queue's key of a hop's answer going home. Outside the run's fan-out prefix and keyed on the hop, for
  * the same two reasons as the notice of one that failed: a relay is not a Bot this run asked for, and one
@@ -211,6 +234,52 @@ export function createHandoffRunner(options: {
    * account's, since the hop (`key`) was offered: it is not begun there, nor again, paired anew or not.
    */
   computerChanged?: (work: HandoffWork, key: string) => Promise<boolean>;
+  /**
+   * What to say where a hop (`key`) is tried again though the external employee it is for had the work from an
+   * earlier try (one of the runs `runIds`), its server having gone in between: the same work is not given
+   * out twice, and its answer comes home from the turn that has it (`runId`). No text: it is home already.
+   * `soon`: it ended only just now, and whoever followed it may be about to say how. Null: the work is to be
+   * given out.
+   */
+  alreadyAtIt?: (
+    work: HandoffWork,
+    runIds: string[],
+    key: string,
+  ) => Promise<{ runId: string; text: string } | "soon" | null>;
+  /**
+   * Ends a hop (`key`) whose work goes on, and puts on its way what is said of that (`text`), in one step: what
+   * comes of it is owed by the run `runId` from then on. False: the hop was not ours any more. Absent: the two
+   * are done one after the other.
+   */
+  endsOwing?: (input: {
+    work: HandoffWork;
+    key: string;
+    owner: string;
+    runId: string;
+    text: string;
+  }) => Promise<boolean>;
+  /**
+   * Brings home what came of an external employee's work (at the try `runId`): all of it goes this one way,
+   * whichever server saw it end, so that it is said once. False: it had no such work.
+   */
+  comesBack?: (input: {
+    actorId: string;
+    runId: string;
+    text: string;
+  }) => Promise<boolean>;
+  /**
+   * The same of a hop (`key`) that is given up (`why`), for the work of its tries (the runs `runIds`), which
+   * another server may have seen end too. `atWork`: the last of them was at it here as the hop was given up.
+   * `done`: that work was done all the same. `soon`: as for `alreadyAtIt`. False: nobody but the hop says what
+   * became of it.
+   */
+  givenUpAfter?: (
+    work: HandoffWork,
+    runIds: string[],
+    key: string,
+    why: string,
+    at: { atWork: boolean },
+  ) => Promise<"said" | "done" | "soon" | false>;
   /** The first wait after a busy conversation, doubled each time up to `BUSY_RETRY_MAX_MS`. */
   busyRetryFirstMs?: number;
   /**
@@ -259,6 +328,10 @@ export function createHandoffRunner(options: {
     answerIsShared,
     putBackIsVoid,
     computerChanged,
+    alreadyAtIt,
+    endsOwing,
+    comesBack,
+    givenUpAfter,
     onSettled,
     sayStopped,
   } = options;
@@ -293,6 +366,91 @@ export function createHandoffRunner(options: {
         reason: `not delivered: ${reason}`,
         final: true,
         ...(startedAt === undefined ? {} : { ms: Date.now() - startedAt }),
+      },
+    });
+  };
+
+  /** What came of an external employee's work at the `nth` try of a hop, on its way home. Never thrown. */
+  const bringsHome = async (
+    work: HandoffWork,
+    key: string,
+    nth: number,
+    text: string,
+  ): Promise<boolean> => {
+    try {
+      return (
+        (await comesBack?.({
+          actorId: work.actorId,
+          runId: handoffRunId(key, nth),
+          text,
+        })) ?? false
+      );
+    } catch (failure) {
+      console.warn("Could not bring home what came of a hop.", failure);
+      return false;
+    }
+  };
+
+  /** The runs of the first `tries` tries of a hop, oldest first. */
+  const runsOf = (key: string, tries: number) =>
+    Array.from({ length: tries }, (_, before) => handoffRunId(key, before + 1));
+
+  /** What became of a hop's work is on its way home, or said (`givenUpAfter`). False: nobody else says it. */
+  const workGoesHome = async (
+    work: HandoffWork,
+    key: string,
+    tries: number,
+    why: string,
+    atWork: boolean,
+  ) => {
+    if (work.answerIn || tries === 0) return false;
+    try {
+      return (
+        (await givenUpAfter?.(work, runsOf(key, tries), key, why, {
+          atWork,
+        })) ?? false
+      );
+    } catch (failure) {
+      console.warn("Could not bring home that a hop was stopped.", failure);
+      return false;
+    }
+  };
+
+  /** Put back, uncounted: its work ended just now, and whoever followed it may be about to say how. */
+  const lookedAtSoon = async (
+    report: HandoffRunReport,
+    item: { key: string },
+  ) => {
+    await queue.release({
+      kind: HANDOFF_KIND,
+      key: item.key,
+      owner,
+      delayMs: SOON_MS,
+      uncounted: true,
+    });
+    report.skipped.push({
+      key: item.key,
+      reason: "its work is over, and is being brought home",
+    });
+  };
+
+  const wasDelivered = async (work: HandoffWork, startedAt: number) => {
+    await settled(work);
+    await recordAuditEvent(auditStore, {
+      eventType: "agent.handoff_delivered",
+      targetType: "agent",
+      targetId: work.toBotId,
+      ...(work.actorId ? { actorUserId: work.actorId } : {}),
+      initiator: { kind: "handoff", id: work.fromBotId },
+      payload: {
+        // See the same key on `agent.handoff_offered`: the Audit screen's Bot column reads
+        // `payload.bot`, so a row without it names no Bot.
+        bot: work.fromBotId,
+        from: work.fromBotId,
+        to: work.toBotId,
+        run: work.runId,
+        depth: work.depth,
+        ms: Date.now() - startedAt,
       },
     });
   };
@@ -342,6 +500,31 @@ export function createHandoffRunner(options: {
           : TURN_OF_REMOVED_COMPUTER
         : undefined;
     if (!why) return false;
+    const atWork = startedAt !== undefined;
+    const home = await workGoesHome(
+      work,
+      item.key,
+      atWork ? item.attempts : item.attempts - 1,
+      why,
+      atWork,
+    );
+    if (home) {
+      if (home === "soon") await lookedAtSoon(report, item);
+      else if (home === "said")
+        await notDelivered(report, work, item, why, startedAt);
+      else {
+        // Nothing of it was stopped: it reads as the work it is.
+        await queue.finish({
+          kind: HANDOFF_KIND,
+          key: item.key,
+          owner,
+          reason: null,
+        });
+        report.delivered.push(work.toBotId);
+        await wasDelivered(work, startedAt ?? Date.now());
+      }
+      return true;
+    }
     const said = await sayStopped?.({
       tenantId: tenant,
       threadId: work.threadId,
@@ -432,11 +615,7 @@ export function createHandoffRunner(options: {
    * conversation, and in every prompt that reads it afterwards.
    */
   const relay = (work: HandoffWork, key: string, answer: string) =>
-    queue.offer({
-      kind: HANDOFF_KIND,
-      key: relayKey(key),
-      payload: answerGoingHome(work, answer),
-    });
+    offerAnswerHome(queue, work, key, answer);
 
   /*
    * What the asking Bot is told when a hop failed for good: by the asked Bot's name, and plainly whose
@@ -511,6 +690,8 @@ export function createHandoffRunner(options: {
         kind: HANDOFF_KIND,
         olderThanMs: REAP_OLDER_THAN_MS,
         maxAttempts,
+        // 「做完会告诉你」: what came of the work is still to be said, and this is what says so.
+        keepWith: "owes",
       });
       return (
         hops +
@@ -644,6 +825,13 @@ export function createHandoffRunner(options: {
             // A hop to a Bot its person paused, or of somebody whose account was disabled, is dropped, not
             // delivered, and recorded as such. See agents/lifecycle.ts.
             let refused = await whyNotRun(work.actorId, work.toBotId);
+            // This server's own words are not that Bot's, and are said as where a turn was dropped.
+            if (
+              work.fixed &&
+              refused !== CONSENT_DUE_MESSAGE &&
+              refused !== VOIDED_REASON
+            )
+              refused = null;
             // New terms to agree to since it was claimed: it stays, and goes on once they are.
             if (refused === CONSENT_DUE_MESSAGE) {
               ours.delete(item.key);
@@ -721,13 +909,14 @@ export function createHandoffRunner(options: {
              * Running a hop that is no longer ours is the expensive half of a duplicate: a whole agent
              * turn, billed, ending in a second answer in somebody's conversation.
              */
-            const stillOurs = await queue.renew({
-              kind: HANDOFF_KIND,
-              key: item.key,
-              owner,
-              leaseMs,
-            });
-            if (!stillOurs) {
+            const stillDue = () =>
+              queue.renew({
+                kind: HANDOFF_KIND,
+                key: item.key,
+                owner,
+                leaseMs,
+              });
+            if (!(await stillDue())) {
               ours.delete(item.key);
               report.skipped.push({
                 key: item.key,
@@ -736,21 +925,71 @@ export function createHandoffRunner(options: {
               return;
             }
 
+            /** What an external employee's failed try came to, for whoever still waits for it. */
+            let failedWith: string | null = null;
+            /** What it answered: whatever goes wrong here from then on, it does not do the work again for it. */
+            let answered: string | null = null;
+            const comesHome = (text: string) =>
+              bringsHome(work, item.key, item.attempts, text);
             try {
               const shown = summarise(work);
-              const { answer } = await delivery.deliver({
-                work,
-                message: attribute(work),
-                ...(shown ? { shown } : {}),
-                assertion: sign(work, { key: item.key, owner }),
-                ...(item.createdAt ? { sentAt: item.createdAt } : {}),
-                runId,
-              });
-              const finished = await queue.finish({
-                kind: HANDOFF_KIND,
-                key: item.key,
-                owner,
-              });
+              const hasIt =
+                item.attempts > 1 && !work.answerIn
+                  ? await alreadyAtIt?.(
+                      work,
+                      runsOf(item.key, item.attempts - 1),
+                      item.key,
+                    )
+                  : null;
+              if (hasIt === "soon") {
+                ours.delete(item.key);
+                await lookedAtSoon(report, item);
+                return;
+              }
+              const { answer, external, waiting, cutShort, ...ended } = hasIt
+                ? { answer: hasIt.text || null, external: true, waiting: true }
+                : await delivery.deliver({
+                    work,
+                    message: attribute(work),
+                    ...(shown ? { shown } : {}),
+                    assertion: sign(work, { key: item.key, owner }),
+                    ...(item.createdAt ? { sentAt: item.createdAt } : {}),
+                    runId,
+                    stillDue,
+                  });
+              if ("error" in ended) {
+                failedWith = answer;
+                throw ended.error;
+              }
+              // Its computer was removed while it was at work there: that is what is said, not half an answer.
+              if (
+                cutShort &&
+                (await givenUpAtCut(report, work, item, tenant, { startedAt }))
+              ) {
+                ours.delete(item.key);
+                return;
+              }
+              if (external && !waiting) answered = answer;
+              const broughtHome =
+                answered !== null &&
+                !work.answerIn &&
+                !(await offInGroup(work)) &&
+                (await comesHome(answered));
+              const owing = waiting && !work.answerIn && answer && endsOwing;
+              const finished = owing
+                ? await owing({
+                    work,
+                    key: item.key,
+                    owner,
+                    runId: hasIt?.runId ?? runId,
+                    text: answer,
+                  })
+                : await queue.finish({
+                    kind: HANDOFF_KIND,
+                    key: item.key,
+                    owner,
+                    reason: null,
+                  });
               ours.delete(item.key);
               /*
                * `finish` answering false means the lease went elsewhere while this ran, so another
@@ -789,7 +1028,13 @@ export function createHandoffRunner(options: {
                * ever. Only for a forward hop with words to carry — a relay of a relay is the loop the
                * `answerIn` check exists to stop, and a wordless turn has nothing to say.
                */
-              if (!work.answerIn && answer && !(await offInGroup(work))) {
+              if (
+                !work.answerIn &&
+                answer &&
+                !owing &&
+                !broughtHome &&
+                !(await offInGroup(work))
+              ) {
                 await relay(work, item.key, answer).catch((failure) => {
                   // The turn happened and is on record; a relay that cannot be queued must not undo
                   // that by failing the hop into a retry and a second turn.
@@ -800,24 +1045,7 @@ export function createHandoffRunner(options: {
                 });
               }
               // After the relay is queued, so the conversation reads as still waiting on the answer.
-              await settled(work);
-              await recordAuditEvent(auditStore, {
-                eventType: "agent.handoff_delivered",
-                targetType: "agent",
-                targetId: work.toBotId,
-                ...(work.actorId ? { actorUserId: work.actorId } : {}),
-                initiator: { kind: "handoff", id: work.fromBotId },
-                payload: {
-                  // See the same key on `agent.handoff_offered`: the Audit screen's Bot column reads
-                  // `payload.bot`, so a row without it names no Bot.
-                  bot: work.fromBotId,
-                  from: work.fromBotId,
-                  to: work.toBotId,
-                  run: work.runId,
-                  depth: work.depth,
-                  ms: Date.now() - startedAt,
-                },
-              });
+              await wasDelivered(work, startedAt);
             } catch (error) {
               // Void with the rest: its person's account was disabled while it ran. Nobody is told by a
               // Bot, whose notice would be a turn of its own once they are back.
@@ -881,6 +1109,20 @@ export function createHandoffRunner(options: {
                 await settled(work);
                 return;
               }
+              // Paused while it was at work: that is how it ends, as it does once the hop is over. Tried
+              // again, it would be dropped without a word, or begun anew where its person has it go on.
+              const paused =
+                failedWith && error instanceof BotPausedError
+                  ? await whyNotRun(work.actorId, work.toBotId)
+                  : undefined;
+              if (failedWith && paused && paused !== CONSENT_DUE_MESSAGE) {
+                ours.delete(item.key);
+                await notDelivered(report, work, item, paused, startedAt);
+                await comesHome(failedWith);
+                return;
+              }
+              // It did the work, and only writing that down went wrong.
+              if (answered) await comesHome(answered);
               /*
                * The last try, so the person is told rather than left waiting.
                *
@@ -900,7 +1142,11 @@ export function createHandoffRunner(options: {
                   (error.name === "CapabilityRefusedError" ||
                     error.name === "ModelNotConnectedError")) ||
                 isEndpointRefusal(error);
-              if ((refused || item.attempts >= maxAttempts) && !work.answerIn) {
+              if (
+                (refused || item.attempts >= maxAttempts) &&
+                !work.answerIn &&
+                !answered
+              ) {
                 await tell(
                   work,
                   item.key,
@@ -921,20 +1167,25 @@ export function createHandoffRunner(options: {
                * refused it once will probably refuse it again in the next second. A refusal by the
                * controls is the exception: it is final, so the work ends here.
                */
-              if (refused)
-                await queue.finish({
-                  kind: HANDOFF_KIND,
-                  key: item.key,
-                  owner,
-                });
-              else
-                await queue.release({
-                  kind: HANDOFF_KIND,
-                  key: item.key,
-                  owner,
-                  delayMs: 60_000,
-                  reason,
-                });
+              const released = refused
+                ? await queue.finish({
+                    kind: HANDOFF_KIND,
+                    key: item.key,
+                    owner,
+                  })
+                : await queue.release({
+                    kind: HANDOFF_KIND,
+                    key: item.key,
+                    owner,
+                    delayMs: 60_000,
+                    reason,
+                    // Which try it was that went wrong (`alreadyAtItFrom` in handoff-wiring.ts).
+                    ...(failedWith
+                      ? { payload: { failedTry: item.attempts } }
+                      : {}),
+                  });
+              // Whoever has the hop now said that it was still being done, and leaves the end to this.
+              if (!released && failedWith) await comesHome(failedWith);
               ours.delete(item.key);
               report.skipped.push({ key: item.key, reason });
               await settled(work);
@@ -1012,6 +1263,41 @@ export const answerGoingHome = (
   answer: clip(answer),
   task: `You asked ${work.toName ?? work.toBotId} to help with this: ${work.task}\n\nIt answered:\n\n${clip(answer)}\n\nGive the person the outcome. Keep what matters, drop the pleasantries, and say it came from ${work.toName ?? work.toBotId}.`,
 });
+
+/**
+ * An answer, on its way home through the queue (`relay` in the runner above says why there). `key` is the
+ * hop's, or the run's for an answer that comes after its hop was over: that hop may have said something
+ * already, under its own key.
+ */
+export const offerAnswerHome = (
+  queue: Pick<WorkQueue, "offer">,
+  work: HandoffWork,
+  key: string,
+  answer: string,
+  {
+    owes,
+    fixed,
+    hop,
+  }: {
+    /** It only says that the work goes on: the run that owes what comes of it. */
+    owes?: string;
+    /** This server's own words, and not the Bot's: in a group nobody is asked whether they may be shared. */
+    fixed?: boolean;
+    /** The hop that waits for it still, where `key` is not that one's: one wait on the page (`workIn`). */
+    hop?: string;
+  } = {},
+) =>
+  queue.offer({
+    kind: HANDOFF_KIND,
+    key: relayKey(key),
+    payload: {
+      ...answerGoingHome(work, answer),
+      ...(owes ? { owes } : {}),
+      // The same where it is tried again, so that it is not said twice there.
+      ...(fixed ? { fixed: `handoff-fixed-${key}` } : {}),
+      ...(hop ? { hop } : {}),
+    },
+  });
 
 /**
  * The same failure, in words that can be said out loud.

@@ -208,6 +208,22 @@ export async function writeTakenBack(
         updated_at = now()`);
 }
 
+/**
+ * Whether they stopped this very turn (`turn:`), as 「动态」 does with work handed on to another employee; or that
+ * work is given out by another server now, and is not to be begun from here any more (`alreadyAtItFrom`).
+ */
+export async function turnTakenBack(
+  handle: Handle,
+  tenantId: string,
+  runId: string,
+): Promise<boolean> {
+  const [mark] = await handle.execute(sql`
+    select 1 from ${workItems}
+    where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and key = ${keyOf(tenantId, `turn:${runId}`)}
+    limit 1`);
+  return mark !== undefined;
+}
+
 /** Whether it became so of this computer of theirs since then, or, where it is not known which, of any. */
 async function becameSince(
   handle: Handle,

@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { type AcpRelayDeps, createAcpRelay } from "../src/agents/acp/relay";
-import type { AcpTurnRow } from "../src/agents/acp/turns";
+import {
+  type AcpRelayDeps,
+  ConversationTaken,
+  createAcpRelay,
+} from "../src/agents/acp/relay";
+import { type AcpTurnRow, acpPromptOf } from "../src/agents/acp/turns";
 import { createDeviceChannel } from "../src/devices/channel";
 import {
   type RunnerStore,
@@ -1020,17 +1024,26 @@ const permissionRequest = (turnId: string, requestId = "req-1"): Frame => ({
 describe("acp relay: turns nobody here follows", () => {
   /** A relay whose `adoptTurn` starts a "run" (a run listener) unless told otherwise. */
   function orphans(
-    adopt: "run" | "impossible" | "throws" | "none" = "run",
+    adopt: "run" | "impossible" | "throws" | "taken" | "none" = "run",
     jobTimeoutMs?: number,
+    runStaleMs?: number,
   ) {
     const adopted: AcpTurnRow[] = [];
     const runFrames: Frame[] = [];
-    const permissions: { row: AcpTurnRow; frame: Frame }[] = [];
+    const permissions: {
+      row: AcpTurnRow;
+      frame: Frame;
+      say?: (text: string) => void;
+    }[] = [];
+    /** What ended each of `closed`, where the computer did not. */
+    const whys: (string | undefined)[] = [];
     const closed: {
       turnId: string;
       runRef?: string;
       followed: boolean;
       status: string;
+      failed?: true;
+      handedIn?: true;
     }[] = [];
     const mode: {
       adopt: typeof adopt;
@@ -1039,7 +1052,9 @@ describe("acp relay: turns nobody here follows", () => {
       suspended: "no" | "yes" | "unknown" | "never";
       /** Whether its owner took the device away. */
       removed: boolean;
-    } = { adopt, gate: null, suspended: "no", removed: false };
+      /** Whether it is the turn's own run that has the conversation (`taken`). */
+      own: boolean;
+    } = { adopt, gate: null, suspended: "no", removed: false, own: false };
     const t = setup({
       deps: () => ({
         ...(mode.adopt === "none"
@@ -1049,6 +1064,8 @@ describe("acp relay: turns nobody here follows", () => {
                 adopted.push(row);
                 if (mode.gate) await mode.gate;
                 if (mode.adopt === "throws") throw new Error("thread mid-run");
+                if (mode.adopt === "taken")
+                  throw new ConversationTaken("thread mid-run", mode.own);
                 if (mode.adopt === "impossible") return false;
                 t.relay.subscribe(
                   row.turnId,
@@ -1060,14 +1077,17 @@ describe("acp relay: turns nobody here follows", () => {
                 return true;
               },
             }),
-        permission: (row: AcpTurnRow, frame: Frame) =>
-          permissions.push({ row, frame }),
+        permission: (row, frame, say) =>
+          permissions.push({ row, frame, ...(say ? { say } : {}) }),
         closed: async (turn, info) => {
+          whys.push(turn.why);
           closed.push({
             turnId: turn.turnId,
             ...(turn.runRef ? { runRef: turn.runRef } : {}),
             followed: info.followed,
             status: turn.status,
+            ...(turn.failed ? { failed: true as const } : {}),
+            ...(turn.handedIn ? { handedIn: true as const } : {}),
           });
         },
         suspended: async () => {
@@ -1082,6 +1102,7 @@ describe("acp relay: turns nobody here follows", () => {
           return mode.removed;
         },
         ...(jobTimeoutMs ? { jobTimeoutMs } : {}),
+        ...(runStaleMs ? { runStaleMs } : {}),
       }),
     });
     const running = async (
@@ -1102,7 +1123,16 @@ describe("acp relay: turns nobody here follows", () => {
       if (status !== "queued")
         await t.turns.setStatus(target.tenantId, turnId, status);
     };
-    return { ...t, adopted, runFrames, permissions, closed, mode, running };
+    return {
+      ...t,
+      adopted,
+      runFrames,
+      permissions,
+      closed,
+      whys,
+      mode,
+      running,
+    };
   }
   const cancels = (down: Frame[]) =>
     down.filter((frame) => frame.type === "acp.cancel");
@@ -1713,6 +1743,364 @@ describe("acp relay: turns nobody here follows", () => {
       t.relay.fromRunner(t.from(), update("turn-1", seq));
     expect(await t.relay.drain(t.from())).toBeTrue();
     expect(t.runFrames.map(({ seq }) => seq)).toEqual([1, 2, 3]);
+  });
+
+  test("another run has the conversation for a while: what comes of the turn is kept for its run, in order, and the connection is not given up", async () => {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    for (const seq of [1, 2])
+      t.relay.fromRunner(t.from(), update("turn-1", seq));
+    const ask: Frame = {
+      type: "acp.permission.request",
+      agentId: "agent-1",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      requestId: "ask-1",
+    };
+    t.relay.fromRunner(t.from(), ask);
+    // All taken in, and what it asks its person does not wait.
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    expect(t.relay.holds("turn-1")).toBeTrue();
+    expect(t.permissions.map(({ frame }) => frame.requestId)).toEqual([
+      "ask-1",
+    ]);
+    expect(t.statusOf("turn-1")).toBe("awaiting");
+    expect(t.runFrames).toEqual([]);
+
+    // Behind those before it, though the conversation is free by now.
+    t.mode.adopt = "run";
+    t.relay.fromRunner(t.from(), update("turn-1", 3));
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    await t.relay.followAgain(target, "turn-1");
+    expect(t.runFrames.map(({ type, seq }) => seq ?? type)).toEqual([
+      1,
+      2,
+      "acp.permission.request",
+      3,
+      "acp.turn.end",
+    ]);
+    expect(t.relay.holds("turn-1")).toBeFalse();
+    expect(t.statusOf("turn-1")).toBe("done");
+    // Asked once.
+    expect(t.permissions).toHaveLength(1);
+    expect(cancels(t.down)).toEqual([]);
+  });
+
+  test("what it asked is answered while its words are kept: its run is not asked again", async () => {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    t.relay.fromRunner(t.from(), permissionRequest("turn-1"));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    t.relay.send(target, {
+      type: "acp.permission.answer",
+      agentId: "agent-1",
+      threadId: "thread-1",
+      requestId: "req-1",
+      optionId: "allow",
+    });
+    await t.settle();
+    t.mode.adopt = "run";
+    await t.relay.followAgain(target, "turn-1");
+    expect(t.runFrames.map(({ type, seq }) => seq ?? type)).toEqual([1]);
+    expect(t.statusOf("turn-1")).toBe("running");
+  });
+
+  test("the conversation is free by the time the next word comes: it does not overtake the one that is kept", async () => {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    t.mode.adopt = "run";
+    t.relay.fromRunner(t.from(), update("turn-1", 2));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    await t.relay.followAgain(target, "turn-1");
+    expect(seqs(t.runFrames)).toEqual([1, 2]);
+  });
+
+  test("nobody asks for what is kept: its run gets it on its own once the conversation is free, also an end listed by the inventory", async () => {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    t.relay.fromRunner(
+      t.from(),
+      inventory([{ turnId: "turn-1", state: "ended" }]),
+    );
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    // Its end is here: not one that never came.
+    for (let beat = 0; beat < 4; beat += 1) {
+      await t.relay.resumeQueued(target);
+      expect(await t.relay.drain(t.from())).toBeTrue();
+    }
+    expect(t.statusOf("turn-1")).toBe("running");
+    expect(t.closed).toEqual([]);
+    t.mode.adopt = "run";
+    while (t.relay.holds("turn-1")) await Bun.sleep(20);
+    expect(t.runFrames.map(({ type, seq }) => seq ?? type)).toEqual([
+      1,
+      "acp.turn.end",
+    ]);
+    expect(t.statusOf("turn-1")).toBe("done");
+  });
+
+  /** A turn that is done on its computer, which has let go of it, while another run has its conversation. */
+  async function doneThere() {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    return t;
+  }
+  for (const [what, happens] of [
+    [
+      "its employee is paused",
+      async (t) =>
+        expect(
+          await t.relay.cancelTurn(target.tenantId, "turn-1", "paused"),
+        ).toBe("over"),
+    ],
+    [
+      "its person stops it",
+      async (t) =>
+        expect(await t.relay.cancelTurn(target.tenantId, "turn-1")).toBe(
+          "over",
+        ),
+    ],
+    [
+      "its computer's program starts again without it",
+      async (t) => {
+        t.relay.fromRunner(t.from("conn-2"), inventory([]));
+        expect(await t.relay.drain(t.from("conn-2"))).toBeTrue();
+      },
+    ],
+    [
+      "its computer is taken away",
+      async (t) => {
+        t.mode.removed = true;
+        const began = Date.now();
+        await t.relay.leave(target);
+        // Nothing to wait for: the connection is not kept open over it.
+        expect(Date.now() - began).toBeLessThan(1_500);
+      },
+    ],
+  ] as [string, (t: Awaited<ReturnType<typeof doneThere>>) => Promise<void>][])
+    test(`done there, and ${what} before its conversation is free: what it said comes all the same`, async () => {
+      const t = await doneThere();
+      await happens(t);
+      expect(t.closed).toEqual([]);
+      t.mode.adopt = "run";
+      await t.relay.followAgain(target, "turn-1");
+      expect(t.runFrames.map(({ type, seq }) => seq ?? type)).toEqual([
+        1,
+        "acp.turn.end",
+      ]);
+      expect(t.statusOf("turn-1")).toBe("done");
+      expect(cancels(t.down)).toEqual([]);
+    });
+
+  test("the database fails as what was kept is handed over: nothing of it is lost, and the connection stays", async () => {
+    const t = await doneThere();
+    t.mode.adopt = "run";
+    const setStatus = t.turns.setStatus.bind(t.turns);
+    let failures = 1;
+    t.turns.setStatus = async (...args) => {
+      if (args[2] === "done" && failures-- > 0)
+        throw new Error("the database is away");
+      return setStatus(...args);
+    };
+    while (t.relay.holds("turn-1")) await Bun.sleep(20);
+    expect(failures).toBeLessThan(1);
+    expect(t.runFrames.map(({ type, seq }) => seq ?? type)).toEqual([
+      1,
+      "acp.turn.end",
+    ]);
+    expect(t.statusOf("turn-1")).toBe("done");
+    expect(await t.relay.drain(t.from())).toBeTrue();
+  });
+
+  for (const [what, connections, words, from] of [
+    ["the computer connects again and sends them again: once", 2, 6_000, 1],
+    ["more than is kept: the oldest go, and that is said", 1, 10_001, 4],
+  ] as const)
+    test(`its words while another run has the conversation, ${what}; its connection stays`, async () => {
+      const t = orphans("taken");
+      await t.running("turn-1");
+      for (let n = 1; n <= connections; n += 1) {
+        for (let seq = 1; seq <= words; seq += 1)
+          t.relay.fromRunner(t.from(`conn-${n}`), update("turn-1", seq));
+        t.relay.fromRunner(t.from(`conn-${n}`), end("turn-1"));
+        expect(await t.relay.drain(t.from(`conn-${n}`))).toBeTrue();
+      }
+      t.mode.adopt = "run";
+      await t.relay.followAgain(target, "turn-1");
+      expect(seqs(t.runFrames)).toEqual(
+        Array.from({ length: words - from + 1 }, (_, at) => at + from),
+      );
+      expect(
+        t.runFrames.flatMap(({ type }, at) =>
+          type === "acp.said" ? [at] : [],
+        ),
+      ).toEqual(from > 1 ? [0] : []);
+      expect(t.statusOf("turn-1")).toBe("done");
+    });
+
+  test("so large that few of them are kept: the newest are", async () => {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    const large = "x".repeat(5 * 1024 * 1024);
+    for (let seq = 1; seq <= 8; seq += 1)
+      t.relay.fromRunner(t.from(), { ...update("turn-1", seq), large });
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    t.mode.adopt = "run";
+    await t.relay.followAgain(target, "turn-1");
+    expect(seqs(t.runFrames)).toEqual([3, 4, 5, 6, 7, 8]);
+  });
+
+  test("its own run has the conversation on another server: that one is to have its frames, so the computer dials again", async () => {
+    const t = orphans("taken", undefined, 50);
+    t.mode.own = true;
+    await t.running("turn-1");
+    await Bun.sleep(60);
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    expect(await t.relay.drain(t.from())).toBeFalse();
+    expect(t.relay.holds("turn-1")).toBeFalse();
+    t.relay.fromRunner(
+      t.from("conn-2"),
+      inventory([{ turnId: "turn-1", state: "running" }]),
+    );
+    expect(await t.relay.drain(t.from("conn-2"))).toBeFalse();
+    // The run here has just let go of it, and is handing in what it had.
+    t.relay.subscribe("turn-1", () => undefined, { run: true })();
+    t.relay.fromRunner(t.from("conn-3"), update("turn-1", 1));
+    expect(await t.relay.drain(t.from("conn-3"))).toBeTrue();
+    expect(t.relay.holds("turn-1")).toBeTrue();
+  });
+
+  test("its own run seems to have the conversation just after this server started: that is the one before it, and its words are kept", async () => {
+    const t = orphans("taken");
+    t.mode.own = true;
+    await t.running("turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    expect(t.relay.holds("turn-1")).toBeTrue();
+  });
+
+  test("what is said of what it asks while its words are kept comes before its end, and straight to its run once one follows it", async () => {
+    const t = orphans("taken");
+    await t.running("turn-1");
+    t.relay.fromRunner(t.from(), update("turn-1", 1));
+    t.relay.fromRunner(t.from(), permissionRequest("turn-1"));
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    expect(await t.relay.drain(t.from())).toBeTrue();
+    const say = t.permissions[0]?.say;
+    say?.("refused");
+    t.mode.adopt = "run";
+    await t.relay.followAgain(target, "turn-1");
+    expect(
+      t.runFrames
+        .map(({ type, seq, text }) => text ?? seq ?? type)
+        .filter((each) => each !== "acp.permission.request"),
+    ).toEqual([1, "refused", "acp.turn.end"]);
+    say?.("and again");
+    expect(t.runFrames.at(-1)?.text).toBe("and again");
+  });
+
+  test("nobody here can go on with it, its account was cut, its employee was paused, it stopped over there: whoever closes its card is told which", async () => {
+    const t = orphans("impossible");
+    for (const turnId of ["left", "cut", "paused"]) await t.running(turnId);
+    const cut = t.turns.rows.find(({ turnId }) => turnId === "cut");
+    Object.assign(cut?.prompt ?? {}, { accountCut: true });
+    for (const turnId of ["left", "cut"])
+      t.relay.fromRunner(t.from(), update(turnId, 1));
+    await t.relay.cancelTurn(target.tenantId, "paused", "paused");
+    expect(await t.settle()).toBeTrue();
+    expect(t.closed.map(({ turnId }, at) => [turnId, t.whys[at]])).toEqual([
+      ["left", "left"],
+      ["cut", undefined],
+      ["paused", "paused"],
+    ]);
+    const alone = orphans("none");
+    await alone.running("turn-1");
+    alone.relay.fromRunner(alone.from(), end("turn-1", { interrupted: true }));
+    expect(await alone.settle()).toBeTrue();
+    expect(alone.whys).toEqual(["stopped"]);
+  });
+
+  test("ended in an error over there: its run is not told that it is done", async () => {
+    const t = orphans();
+    await t.running("turn-1");
+    let told = false;
+    t.relay.subscribe("turn-1", () => undefined, {
+      run: true,
+      done: () => {
+        told = true;
+      },
+    });
+    t.relay.fromRunner(t.from(), end("turn-1", { stopReason: "error" }));
+    expect(await t.settle()).toBeTrue();
+    expect(t.statusOf("turn-1")).toBe("done");
+    expect(told).toBeFalse();
+  });
+
+  test("ended in an error over there: whoever closes its card is told, and the turn says so afterwards", async () => {
+    const t = orphans();
+    for (const turnId of ["turn-wrong", "turn-right"]) {
+      await t.running(turnId);
+      const leave = t.relay.subscribe(turnId, () => undefined, { run: true });
+      const setStatus = t.turns.setStatus.bind(t.turns);
+      t.turns.setStatus = async (...args) => {
+        leave();
+        return setStatus(...args);
+      };
+      t.relay.fromRunner(
+        t.from(),
+        end(
+          turnId,
+          turnId === "turn-wrong" ? { stopReason: "error", error: "x" } : {},
+        ),
+      );
+      expect(await t.settle()).toBeTrue();
+    }
+    expect(t.closed).toEqual([
+      {
+        turnId: "turn-wrong",
+        runRef: "card-turn-wrong",
+        followed: false,
+        status: "done",
+        failed: true,
+      },
+      {
+        turnId: "turn-right",
+        runRef: "card-turn-right",
+        followed: false,
+        status: "done",
+      },
+    ]);
+    const prompts = t.turns.rows.map(({ prompt }) => acpPromptOf({ prompt }));
+    expect(prompts.map(({ failed }) => failed)).toEqual([true, undefined]);
+  });
+
+  test("its run knew that it was done and left before that was written: whoever closes its card is told so", async () => {
+    const t = orphans();
+    await t.running("turn-1");
+    const leave = t.relay.subscribe("turn-1", () => undefined, {
+      run: true,
+      done: () => leave(),
+    });
+    t.relay.fromRunner(t.from(), end("turn-1"));
+    expect(await t.settle()).toBeTrue();
+    expect(t.closed).toEqual([
+      {
+        turnId: "turn-1",
+        runRef: "card-turn-1",
+        followed: false,
+        status: "done",
+        handedIn: true,
+      },
+    ]);
   });
 
   test("after a frame that was not taken in, nothing of that turn is until the device is back and sends it again", async () => {

@@ -192,6 +192,63 @@ export async function dropTurnsOfOthers(database: Database): Promise<string[]> {
   return [...new Set(waiting.map(({ tenantId }) => tenantId))];
 }
 
+/** 没开始就作废的这一轮，在原来的对话里说哪一句。 */
+export const whyDropped = (
+  tenantId: string,
+  {
+    computerRemoved,
+    voided,
+    notTheirs,
+  }: Pick<
+    ReturnType<typeof acpPromptOf>,
+    "computerRemoved" | "voided" | "notTheirs"
+  >,
+): string => {
+  if (notTheirs)
+    return notTheirs.askedBy === tenantId
+      ? TURN_OF_ANOTHERS_EMPLOYEE
+      : TURN_WITHOUT_ITS_HIRER;
+  if (voided) return voided === "acted" ? VOIDED_QUEUED_ACTED : VOIDED_QUEUED;
+  return computerRemoved ? TURN_OF_REMOVED_COMPUTER : DROPPED_TURN;
+};
+
+/** `runRef` 这一轮没开始就作废了，而且记着说过。 */
+const toldOf = (tenantId: string, runRef: string) =>
+  and(
+    eq(acpTurns.tenantId, tenantId),
+    inArray(acpTurns.status, ["cancelled", "interrupted"]),
+    sql`${acpTurns.prompt}->>'runRef' = ${runRef}`,
+    sql`${cutMark} = ${told}`,
+  );
+
+export const toldOfDropped = async (
+  database: Pick<Database, "select">,
+  tenantId: string,
+  runRef: string,
+): Promise<boolean> =>
+  (
+    await database
+      .select({ turnId: acpTurns.turnId })
+      .from(acpTurns)
+      .where(toldOf(tenantId, runRef))
+      .limit(1)
+  ).length > 0;
+
+/**
+ * 记着说过、其实没说成的（说之前服务器就没了），改回没说，`createDroppedTurnNotices` 再说一次。真说过的再说也只有一条：
+ * 那一句的编号是这一轮的。
+ */
+export async function untellDropped(
+  database: Pick<Database, "update">,
+  tenantId: string,
+  runRef: string,
+): Promise<void> {
+  await database
+    .update(acpTurns)
+    .set({ prompt: promptMarked(untold) })
+    .where(toldOf(tenantId, runRef));
+}
+
 /** 转交给他的活，第一次没做成、等着再试时电脑变了：可能已经做了一部分，先请本人核对。 */
 export const HOP_OF_CHANGED_COMPUTER =
   "转交出去的这件活还没做完，它用的那台电脑就被移除或换了账号，停在这里，不会自己接着做。可能已经做了一部分，请先核对，需要的话再重新交代。";
@@ -364,20 +421,11 @@ export function createDroppedTurnNotices(deps: {
     for (const { turnId } of await untoldOf(tenantId)) {
       const [row] = await move(tenantId, untold, told, turnId);
       if (!row) continue;
-      const { runRef, computerRemoved, voided, notTheirs } = acpPromptOf(row);
+      const prompt = acpPromptOf(row);
+      const { runRef, computerRemoved, voided, notTheirs } = prompt;
       // 对话是问它的那个人的。
       const askedBy = notTheirs?.askedBy ?? tenantId;
-      const text = notTheirs
-        ? askedBy === tenantId
-          ? TURN_OF_ANOTHERS_EMPLOYEE
-          : TURN_WITHOUT_ITS_HIRER
-        : voided
-          ? voided === "acted"
-            ? VOIDED_QUEUED_ACTED
-            : VOIDED_QUEUED
-          : computerRemoved
-            ? TURN_OF_REMOVED_COMPUTER
-            : DROPPED_TURN;
+      const text = whyDropped(tenantId, prompt);
       // 对话里的一轮；群里问的不是（`dropTurnsOfOthers`）。
       const own =
         runRef && !notTheirs

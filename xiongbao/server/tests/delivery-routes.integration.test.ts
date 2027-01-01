@@ -1085,7 +1085,11 @@ test("a return of the older of two open followed group cards hangs the group tur
 
 test("cancel stops a running turn and marks cancelled", async () => {
   const { tenantId, agentId, threadId, taskId } = await acceptedCard("cancel");
-  const externalCancels: { threadId: string; agentId: string }[] = [];
+  const externalCancels: {
+    threadId: string;
+    agentId: string;
+    runId?: string | null;
+  }[] = [];
   const call = routesFor(tenantId, {
     turns: cardTurns(new Recorder(agentId), {
       cancelExternalTurn: async (_tenant, turnOf) => {
@@ -1132,7 +1136,7 @@ test("cancel stops a running turn and marks cancelled", async () => {
       (event) => event.kind === "run_ended" || event.kind === "run_failed",
     ),
   ).toBe(false);
-  expect(externalCancels).toEqual([{ threadId, agentId }]);
+  expect(externalCancels).toEqual([{ threadId, agentId, runId }]);
 
   // Over: nothing more to cancel.
   expect((await call("POST", `${taskId}/cancel`)).status).toBe(409);

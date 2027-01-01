@@ -12,11 +12,13 @@
 import { approvalPhrase } from "@xiongbao/shared/tool-name";
 import {
   and,
+  asc,
   desc,
   eq,
   gte,
   inArray,
   isNull,
+  notInArray,
   or,
   type SQL,
   sql,
@@ -29,7 +31,12 @@ import {
   TURN_OF_REMOVED_COMPUTER,
   TURN_WITHOUT_ITS_HIRER,
 } from "../agents/acp/account-cut";
+import {
+  FINAL_ACP_TURN_STATUSES,
+  isFinalAcpTurnStatus,
+} from "../agents/acp/turns";
 import { HANDOFF_KIND, handoffRunId } from "../agents/handoff";
+import { relayKey } from "../agents/handoff-runner";
 import { BOT_PAUSED_REASON } from "../agents/lifecycle";
 import { readWakeUpPayload, wakeUpsOwnedBy } from "../agents/wake-up";
 import {
@@ -40,6 +47,7 @@ import { channelMemberGroupAccessSql } from "../auth/org-groups";
 import { plainLine } from "../channels/text";
 import type { Database } from "../db/client";
 import {
+  acpTurns,
   approvalRequests,
   botTasks,
   channelAgents,
@@ -54,6 +62,7 @@ import {
   responsibilityTriggers,
   routineRuns,
   routines,
+  tasks,
   workItems,
 } from "../db/schema";
 import { routineRunsGoal } from "../responsibilities/types";
@@ -201,7 +210,15 @@ type QuestionPayload = {
 
 export type ActivityStore = ReturnType<typeof createActivityStore>;
 
-export function createActivityStore(database: Database) {
+export function createActivityStore(
+  database: Database,
+  {
+    endTurn,
+  }: {
+    /** Ends a turn of an external employee's, on its computer too (`cancelTurn` in agents/acp/relay.ts). */
+    endTurn?: (tenantId: string, turnId: string) => Promise<unknown>;
+  } = {},
+) {
   /** The channel a thread is shown in, for the items that know only their thread. */
   async function channelsForThreads(
     threadIds: string[],
@@ -226,6 +243,83 @@ export function createActivityStore(database: Database) {
       // Forward hops only: a relay or a failure notice is the tail of a hop, not a task of its own.
       sql`${workItems.payload}->>'answerIn' is null`,
     );
+
+  /**
+   * Where the work of these hops is, by key, for a hop that is over while its work is not, or came to nothing:
+   * an external employee's computer was off, or it is at work for longer than a hop waits. Told by the turn it
+   * has of it, and then by its card while that is still its own: followed, that one is open after the work is
+   * over, and may be another employee's by then. `open`: that turn is not over, which is what a stop can reach.
+   * Absent: the work was done with its hop, or was no external employee's.
+   */
+  async function whereHandedWorkIs(
+    ownerUserId: string,
+    hops: readonly { key: string; attempts: number }[],
+  ): Promise<
+    Map<
+      string,
+      { status: "queued" | "running" | "failed" | "cancelled"; open: boolean }
+    >
+  > {
+    const went: Awaited<ReturnType<typeof whereHandedWorkIs>> = new Map();
+    const hopOf = new Map(
+      hops.flatMap(({ key, attempts }) =>
+        Array.from(
+          { length: attempts },
+          (_, before) => [handoffRunId(key, before + 1), key] as const,
+        ),
+      ),
+    );
+    if (hopOf.size === 0) return went;
+    const runRef = sql<string>`${acpTurns.prompt}->>'runRef'`;
+    const turns = await database
+      .select({
+        runRef,
+        status: acpTurns.status,
+        failed: sql<boolean>`coalesce((${acpTurns.prompt}->>'failed')::boolean, false)`,
+        card: tasks.status,
+      })
+      .from(acpTurns)
+      .leftJoin(
+        tasks,
+        and(
+          eq(tasks.tenantId, acpTurns.tenantId),
+          eq(tasks.source, "handoff"),
+          eq(tasks.runRef, runRef),
+          eq(tasks.executorAgentId, acpTurns.agentId),
+        ),
+      )
+      .where(
+        and(
+          eq(acpTurns.tenantId, ownerUserId),
+          inArray(runRef, [...hopOf.keys()]),
+        ),
+      )
+      // The last try's speaks for the hop.
+      .orderBy(asc(acpTurns.createdAt));
+    for (const { runRef, status, failed, card } of turns) {
+      const key = hopOf.get(runRef);
+      if (!key) continue;
+      if (!isFinalAcpTurnStatus(status))
+        went.set(key, {
+          status: status === "queued" ? "queued" : "running",
+          open: true,
+        });
+      else if (card === "failed" || card === "cancelled")
+        went.set(key, { status: card, open: false });
+      else if (
+        (status === "done" && !failed) ||
+        card === "awaiting_review" ||
+        card === "done"
+      )
+        went.delete(key);
+      else
+        went.set(key, {
+          status: status === "cancelled" ? "cancelled" : "failed",
+          open: false,
+        });
+    }
+    return went;
+  }
 
   return {
     async forBot(ownerUserId: string, agentId: string): Promise<BotActivity> {
@@ -425,6 +519,12 @@ export function createActivityStore(database: Database) {
       const hopChannels = await channelsForThreads(
         hops.map((hop) => (hop.payload as HandoffPayload).threadId ?? ""),
       );
+      const went = await whereHandedWorkIs(
+        ownerUserId,
+        hops.filter(
+          (hop) => hop.finishedAt && !NOT_DELIVERED.has(hop.lastError),
+        ),
+      );
       for (const hop of hops) {
         const work = hop.payload as HandoffPayload;
         const asked = work.fromBotId === agentId;
@@ -437,6 +537,7 @@ export function createActivityStore(database: Database) {
           hop.leaseUntil !== null &&
           hop.leaseUntil.getTime() > now;
         const gaveUp = !hop.finishedAt && hop.attempts >= DEFAULT_MAX_ATTEMPTS;
+        const goesOn = went.get(hop.key);
         const item: ActivityItem = {
           id: hop.key,
           kind: "handoff",
@@ -450,7 +551,7 @@ export function createActivityStore(database: Database) {
           status: hop.finishedAt
             ? NOT_DELIVERED.has(hop.lastError) || saysVoided(hop.lastError)
               ? "stopped"
-              : "delivered"
+              : (goesOn?.status ?? "delivered")
             : gaveUp
               ? "failed"
               : running
@@ -461,10 +562,14 @@ export function createActivityStore(database: Database) {
           at: iso(hop.finishedAt ?? hop.updatedAt),
           channelId: hopChannels.get(work.threadId ?? "") ?? null,
           needsYou: gaveUp,
-          stoppable: !hop.finishedAt && !gaveUp,
+          stoppable: hop.finishedAt ? goesOn?.open === true : !gaveUp,
           cancellable: false,
         };
-        if (hop.finishedAt) activity.completed.push(item);
+        if (hop.finishedAt && item.status === "queued")
+          activity.scheduled.push(item);
+        else if (hop.finishedAt && item.status === "running")
+          activity.inProgress.push(item);
+        else if (hop.finishedAt) activity.completed.push(item);
         else if (running || gaveUp) activity.inProgress.push(item);
         else activity.scheduled.push(item);
       }
@@ -617,7 +722,9 @@ export function createActivityStore(database: Database) {
      * Marked finished with a reason, which the hop runner reads as "no longer mine": a queued hop is
      * never claimed, and one being delivered has its relay dropped because `finish` answers false. What
      * its turns have asked of a computer that is away, or still ask, is taken back with it
-     * (`threads/called-off.ts`).
+     * (`threads/called-off.ts`). What an external employee has of it, waiting or under way, is ended at its
+     * computer: also once the hop is over, which it is as soon as nobody waits for that work on the spot.
+     * Nothing more is said of it (`handedWorkComesBack`).
      * Returns what was stopped, or null when there was nothing of theirs to stop.
      */
     async stopHandoff(
@@ -625,38 +732,64 @@ export function createActivityStore(database: Database) {
       agentId: string,
       key: string,
     ): Promise<{ key: string; toBotId: string | null } | null> {
-      const row = await database.transaction(async (transaction) => {
-        const [stopped] = await transaction
-          .update(workItems)
-          .set({
-            finishedAt: sql`now()`,
-            claimedBy: null,
-            leaseUntil: null,
-            lastError: STOPPED_BY_PERSON,
-            updatedAt: sql`now()`,
-          })
+      const openOf = (handle: Pick<Database, "select">, tries: string[]) =>
+        handle
+          .select({ id: acpTurns.turnId })
+          .from(acpTurns)
           .where(
             and(
-              handoffsFor(ownerUserId, agentId),
-              eq(workItems.key, key),
+              eq(acpTurns.tenantId, ownerUserId),
+              notInArray(acpTurns.status, [...FINAL_ACP_TURN_STATUSES]),
+              inArray(sql<string>`${acpTurns.prompt}->>'runRef'`, tries),
+            ),
+          );
+      const stopped = await database.transaction(async (transaction) => {
+        const [row] = await transaction
+          .select()
+          .from(workItems)
+          .where(and(handoffsFor(ownerUserId, agentId), eq(workItems.key, key)))
+          .for("update");
+        if (!row) return null;
+        const tries = Array.from({ length: row.attempts }, (_, before) =>
+          handoffRunId(key, before + 1),
+        );
+        if (row.finishedAt && (await openOf(transaction, tries)).length === 0)
+          return null;
+        const over = {
+          finishedAt: sql`now()`,
+          claimedBy: null,
+          leaseUntil: null,
+          lastError: STOPPED_BY_PERSON,
+          updatedAt: sql`now()`,
+        };
+        await transaction
+          .update(workItems)
+          .set(over)
+          .where(and(eq(workItems.kind, HANDOFF_KIND), eq(workItems.key, key)));
+        // 「做完会告诉你」, where it is still on its way: nothing will.
+        await transaction
+          .update(workItems)
+          .set(over)
+          .where(
+            and(
+              eq(workItems.kind, HANDOFF_KIND),
+              eq(workItems.key, relayKey(key)),
               isNull(workItems.finishedAt),
             ),
-          )
-          .returning({
-            key: workItems.key,
-            payload: workItems.payload,
-            attempts: workItems.attempts,
-          });
-        for (let attempt = 1; attempt <= (stopped?.attempts ?? 0); attempt++)
-          await writeTakenBack(
-            transaction,
-            ownerUserId,
-            `turn:${handoffRunId(key, attempt)}`,
-            { why: "stopped" },
           );
-        return stopped;
+        for (const runId of tries)
+          await writeTakenBack(transaction, ownerUserId, `turn:${runId}`, {
+            why: "stopped",
+          });
+        return { row, tries };
       });
-      if (!row) return null;
+      if (!stopped) return null;
+      const { row, tries } = stopped;
+      // Only now: one written meanwhile is among them, or finds that it was stopped (`enqueue` in acp/turns.ts).
+      for (const { id } of await openOf(database, tries))
+        await endTurn?.(ownerUserId, id).catch((error: unknown) =>
+          console.error("A stopped task could not be ended.", error),
+        );
       return {
         key: row.key,
         toBotId: (row.payload as HandoffPayload).toBotId ?? null,

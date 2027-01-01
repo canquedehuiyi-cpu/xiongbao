@@ -1,12 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import { readRunAssertion } from "../src/agents/callback-token";
+import { handoffRunId } from "../src/agents/handoff";
 import { ThreadBusyError } from "../src/agents/handoff-delivery";
 import {
   createHandoffRunner,
   type HandoffWork,
+  offerAnswerHome,
 } from "../src/agents/handoff-runner";
 import { signHandoffDeliveryRun } from "../src/agents/handoff-signing";
+import {
+  configureBotLifecycle,
+  resetBotLifecycleForTests,
+} from "../src/agents/lifecycle";
 import type { AuditStore } from "../src/audit";
+import { configureConsentGate } from "../src/legal/gate";
 import {
   MODEL_NOT_CONNECTED_MESSAGE,
   ModelNotConnectedError,
@@ -43,6 +50,14 @@ const WORK: HandoffWork = {
   expecting: "a date range",
 };
 
+const claimed = (key: string, attempts: number) => ({
+  kind: "bot.message" as const,
+  tenantId: "user-1",
+  key,
+  payload: WORK,
+  attempts,
+});
+
 function runner(options?: {
   claimed?: WorkItem[];
   deliver?: (input: {
@@ -57,6 +72,17 @@ function runner(options?: {
   sayStopped?: () => Promise<boolean>;
   /** Whether the computer of the one asked was removed or somebody else's since. */
   computerChanged?: () => Promise<boolean>;
+  /** The one asked is an external employee, and what came of its turn. */
+  external?: { waiting?: true; error?: Error };
+  /** Nobody finds the work its answer is of any more. */
+  workGone?: boolean;
+  /** What is said where that one still has the work from an earlier try. */
+  alreadyAtIt?: (
+    work: HandoffWork,
+    runIds: string[],
+  ) => Promise<{ runId: string; text: string } | "soon" | null>;
+  /** The lease went to another replica while this one delivered. */
+  leaseLost?: boolean;
 }) {
   const calls: Array<{ verb: string; key: string; owner?: string }> = [];
   const events: string[] = [];
@@ -66,6 +92,8 @@ function runner(options?: {
   }> = [];
   const delivered: Array<{ message: string; assertion: string }> = [];
   const offered: HandoffWork[] = [];
+  /** What an external employee's turn brought home by itself. */
+  const broughtHome: { runId: string; text: string }[] = [];
   const delays: number[] = [];
   /** The tenant each outside effect ran as: the claimed row's, or nobody's. */
   const tenants = {
@@ -79,7 +107,7 @@ function runner(options?: {
   const settled: Array<{ threadId: string; after: string[] }> = [];
 
   /** Why each finished hop is over, where it was not delivered. */
-  const reasons: (string | undefined)[] = [];
+  const reasons: (string | null | undefined)[] = [];
   const said: unknown[] = [];
 
   const queue = {
@@ -101,11 +129,11 @@ function runner(options?: {
     }: {
       key: string;
       owner: string;
-      reason?: string;
+      reason?: string | null;
     }) => {
       calls.push({ verb: "finish", key, owner });
       reasons.push(reason);
-      return true;
+      return !options?.leaseLost;
     },
     release: async ({
       key,
@@ -123,7 +151,7 @@ function runner(options?: {
       calls.push({ verb: "release", key, owner });
       delays.push(delayMs);
       released.push({ uncounted: uncounted === true, payload });
-      return true;
+      return !options?.leaseLost;
     },
     offer: async ({
       key,
@@ -155,6 +183,7 @@ function runner(options?: {
     written,
     delivered,
     offered,
+    broughtHome,
     delays,
     tenants,
     released,
@@ -179,17 +208,177 @@ function runner(options?: {
         return (await options?.sayStopped?.()) ?? true;
       },
       computerChanged: options?.computerChanged,
+      alreadyAtIt: options?.alreadyAtIt,
+      comesBack: async ({ runId, text }) => {
+        broughtHome.push({ runId, text });
+        return options?.workGone !== true;
+      },
       delivery: {
         deliver: async ({ work, message, shown, assertion }) => {
           delivered.push({ message, assertion });
           tenants.deliver.push(currentTenant());
           await options?.deliver?.({ work, message, shown });
-          return { answer: options?.answer ?? null };
+          return {
+            answer: options?.answer ?? null,
+            ...(options?.external
+              ? { external: true, ...options.external }
+              : {}),
+          };
         },
       },
     }),
   };
 }
+
+describe("work for an external employee, which is given out once", () => {
+  test("what this server says itself of how the work ended waits for new terms, and costs no try", async () => {
+    const query = {
+      from: () => query,
+      where: () => query,
+      limit: async () => [],
+    };
+    configureBotLifecycle({
+      database: { select: () => query } as unknown as Parameters<
+        typeof configureBotLifecycle
+      >[0]["database"],
+    });
+    configureConsentGate({
+      version: "2",
+      contentDigest: "2",
+      due: async () => true,
+    });
+    const {
+      runner: sweeper,
+      delivered,
+      calls,
+      released,
+    } = runner({
+      claimed: [
+        {
+          ...claimed("relay:run-1:abc", 1),
+          payload: {
+            ...WORK,
+            answerIn: "thread-1",
+            answer: "小码没能完成这件活。",
+            fixed: "handoff-fixed-run-1:abc",
+          },
+        },
+      ],
+    });
+    try {
+      await sweeper.sweep();
+    } finally {
+      configureConsentGate(undefined);
+      resetBotLifecycleForTests();
+    }
+    expect(delivered).toEqual([]);
+    expect(calls).toEqual([
+      { verb: "release", key: "relay:run-1:abc", owner: "replica-a" },
+    ]);
+    expect(released.map(({ uncounted }) => uncounted)).toEqual([true]);
+  });
+
+  test("what this server says itself of two pieces of work asked in one conversation is two lines, and of one tried again is one", async () => {
+    const lines: (string | undefined)[] = [];
+    const queue = {
+      offer: async ({ payload }: { payload?: unknown }) => {
+        lines.push((payload as HandoffWork).fixed);
+      },
+    } as unknown as WorkQueue;
+    for (const key of ["run-1:abc", "run-1:def", "run-1:abc"])
+      await offerAnswerHome(queue, WORK, key, "小码没能完成这件活。", {
+        fixed: true,
+      });
+    expect(new Set(lines).size).toBe(2);
+    expect(lines[2]).toBe(lines[0] as string);
+  });
+
+  test("a later try finds it still has the work: nothing is run, and that is said where it was asked", async () => {
+    const asked: string[][] = [];
+    const {
+      runner: sweeper,
+      delivered,
+      offered,
+      calls,
+    } = runner({
+      claimed: [claimed("run-1:abc", 3)],
+      alreadyAtIt: async (_work, runIds) => {
+        asked.push(runIds);
+        return { runId: "the-try-that-has-it", text: "还没做完" };
+      },
+    });
+    await sweeper.sweep();
+    expect(delivered).toHaveLength(0);
+    expect(asked).toEqual([
+      [handoffRunId("run-1:abc", 1), handoffRunId("run-1:abc", 2)],
+    ]);
+    expect(offered).toMatchObject([
+      { answerIn: "thread-1", answer: "还没做完", fromBotId: "researcher" },
+    ]);
+    expect(calls.map(({ verb }) => verb)).toEqual(["finish", "offer"]);
+  });
+
+  test("a first try, and one whose work nobody has, are delivered as ever", async () => {
+    for (const attempts of [1, 2]) {
+      const { runner: sweeper, delivered } = runner({
+        claimed: [claimed("run-1:abc", attempts)],
+        alreadyAtIt: async () =>
+          attempts === 1 ? { runId: "another", text: "还没做完" } : null,
+      });
+      await sweeper.sweep();
+      expect(delivered).toHaveLength(1);
+    }
+  });
+
+  const home = [{ runId: handoffRunId("run-1:abc", 1), text: "做好了" }];
+  for (const [what, external, comes] of [
+    ["an external employee's answer", {}, home],
+    ["that it went wrong", { error: new Error("no") }, home],
+    ["not that it is still at it", { waiting: true }, []],
+    ["not anybody else's answer", undefined, []],
+  ] as const)
+    test(`the lease went elsewhere while it was asked, and it brings home by itself: ${what}`, async () => {
+      const {
+        runner: sweeper,
+        broughtHome,
+        offered,
+      } = runner({
+        external,
+        answer: "做好了",
+        leaseLost: true,
+      });
+      await sweeper.sweep();
+      expect(broughtHome).toEqual([...comes]);
+      expect(offered).toEqual([]);
+    });
+
+  for (const workGone of [false, true])
+    test(`its answer in time goes home one way, whoever else may bring it (its work cannot be found any more: ${workGone})`, async () => {
+      const {
+        runner: sweeper,
+        broughtHome,
+        offered,
+        reasons,
+      } = runner({ external: {}, answer: "做好了", workGone });
+      await sweeper.sweep();
+      expect(broughtHome).toEqual(home);
+      expect(offered.map(({ answer }) => answer)).toEqual(
+        workGone ? ["做好了"] : [],
+      );
+      // Nor does it keep why an earlier try of it was put off.
+      expect(reasons).toEqual([null]);
+    });
+
+  test("its try went wrong: which one that was is kept with the hop, for a server that finds its work over", async () => {
+    const { runner: sweeper, released } = runner({
+      claimed: [claimed("run-1:abc", 2)],
+      external: { error: new Error("no") },
+      answer: "做了一半",
+    });
+    await sweeper.sweep();
+    expect(released).toEqual([{ uncounted: false, payload: { failedTry: 2 } }]);
+  });
+});
 
 describe("delivering a hop", () => {
   test("runs the addressed Bot and finishes the work as its owner", async () => {
@@ -641,14 +830,6 @@ describe("a hop that failed for good", () => {
       expect(released.map((each) => each.uncounted)).toEqual([uncounted]);
       expect(reasons).toEqual([]);
     });
-
-  const claimed = (key: string, attempts: number) => ({
-    kind: "bot.message" as const,
-    tenantId: "user-1",
-    key,
-    payload: WORK,
-    attempts,
-  });
 
   test("whether the computer changed cannot be looked up before a hop begins: it alone is put back, as if never tried", async () => {
     let asked = 0;

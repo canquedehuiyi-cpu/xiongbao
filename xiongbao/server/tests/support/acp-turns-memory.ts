@@ -66,12 +66,24 @@ export function createMemoryAcpTurnStore(): AcpTurnStore & {
         ),
       ).map(copy);
     },
-    async setStatus(tenantId, turnId, status, lastSeq) {
+    async setStatus(tenantId, turnId, status, lastSeq, failed) {
       const row = byTurn(tenantId, turnId);
       if (!row || isFinalAcpTurnStatus(row.status)) return false;
       row.status = status;
+      if (failed) row.prompt = { ...acpPromptOf(row), failed: true };
       if (lastSeq !== undefined) row.lastSeq = Math.max(row.lastSeq, lastSeq);
       return true;
+    },
+    async openFor(tenantId, runId) {
+      return ordered(
+        rows.filter(
+          (row) =>
+            row.tenantId === tenantId &&
+            (acpPromptOf(row).runRef === runId ||
+              runId.startsWith(`acp-${row.turnId}-`)) &&
+            !isFinalAcpTurnStatus(row.status),
+        ),
+      ).map(copy);
     },
     async countQueued(tenantId, agentId) {
       return rows.filter(

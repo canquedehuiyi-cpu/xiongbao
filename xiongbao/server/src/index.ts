@@ -51,7 +51,13 @@ import {
   externalHirerOf,
   isExternalEmployee,
 } from "./agents/acp/external";
-import { createLeftWork, endOnCard } from "./agents/acp/left-work";
+import {
+  closeInterruptedCard,
+  closesAbandoned,
+  closesTurns,
+  createLeftWork,
+  endOnCard,
+} from "./agents/acp/left-work";
 import {
   type AcpPermissionBridge,
   type AcpPermissionBridgeDeps,
@@ -75,6 +81,11 @@ import { createHandoffDesk } from "./agents/handoff";
 import { createLaterAnswers } from "./agents/handoff-home";
 import { createHandoffRunner } from "./agents/handoff-runner";
 import {
+  endWorkUnderWay,
+  handedWorkComesBack,
+  handedWorkEnds,
+  rosterLineFrom,
+  sayWhereHopWasAsked,
   sayWhereTurnWasAsked,
   startHandoffDelivery,
 } from "./agents/handoff-wiring";
@@ -1144,6 +1155,12 @@ await startupLifecycle.run(async (startup) => {
   let acpPermissionBridge: AcpPermissionBridge | undefined;
   /** What a computer was at when it was taken away, or had lost when it came back, with no run following it. */
   let closeLeftWork: ReturnType<typeof createLeftWork> | undefined;
+  const externalTurnClosed = closesTurns({
+    // Built further down too.
+    board: { finished: (run) => taskProjector.finished(run) },
+    expire: (turn) => acpPermissionBridge?.expireTurn(turn),
+    leftWork: (turn) => closeLeftWork?.(turn),
+  });
   /** The group service's `acpPermission`, once it is built (below). */
   let acpGroupLine: AcpPermissionBridgeDeps["groupLine"];
   const acpRelay = createAcpRelay({
@@ -1167,24 +1184,13 @@ await startupLifecycle.run(async (startup) => {
     suspended: (tenantId) => isAccessRevoked(database, tenantId),
     removed: async (target) => !(await deviceStore.isRegistered(target)),
     // A permission request no run carries still reaches its hirer.
-    permission: (row, frame) => {
-      void acpPermissionBridge?.onRequest(acpPermissionRequestOf(row, frame));
+    permission: (row, frame, say) => {
+      void acpPermissionBridge?.onRequest({
+        ...acpPermissionRequestOf(row, frame),
+        ...(say ? { say } : {}),
+      });
     },
-    /*
-     * A turn ended here: its open approvals expire, and, when no run followed it, the card it answers
-     * for is closed (failed, unless it was done in the moment a later message took its run's place).
-     */
-    closed: async (turn, { followed }) => {
-      await acpPermissionBridge?.expireTurn(turn);
-      if (!followed && turn.runRef)
-        await taskProjector.finished({
-          tenantId: turn.tenantId,
-          runRef: turn.runRef,
-          failed: turn.status !== "done",
-          onlyUnsettled: true,
-        });
-      if (!followed) await closeLeftWork?.(turn);
-    },
+    closed: externalTurnClosed,
   });
   /*
    * Whether a computer not connected to this process is connected to another server of this
@@ -4182,10 +4188,14 @@ await startupLifecycle.run(async (startup) => {
         begun: false,
       }),
   });
+  const bringHandedWorkBack = handedWorkComesBack(database);
+  /** Of an external employee's work, in the conversation it was given in with @ too, which is another's. */
+  const sayInWhosever = sayWhereHopWasAsked(database, sayWhereAsked);
   closeLeftWork = createLeftWork({
     database,
     delivery: deliveryLoop,
-    say: sayWhereAsked,
+    bringBack: handedWorkEnds(database),
+    say: (line) => sayInWhosever({ ...line, handedTo: line.agentId }),
   });
   // What colleagues had queued at an external employee while it could be published: no computer takes it.
   void dropTurnsOfOthers(database)
@@ -4207,33 +4217,41 @@ await startupLifecycle.run(async (startup) => {
     runner: localThreadRunner,
     employeeFor: (row) => loadDeviceAcpEmployee(database, row.agentId),
     accessLost: (userId, since) => accessLost(database, userId, since),
-    // A card the queueing run left open, for a turn that will now never run, is closed failed.
+    // A turn that will now never run, whose card the queueing run left open.
     abandoned: async (row, runRef, why) => {
-      if (runRef || why === "void")
-        await taskProjector.finished({
-          tenantId: row.tenantId,
-          runRef: cardOfTurn(row.turnId, runRef),
-          failed: true,
-          onlyUnsettled: true,
-          ...(why === "void" ? { voided: "not begun" as const } : {}),
-        });
+      if (why === "gone")
+        return closesAbandoned(externalTurnClosed)(row, runRef);
+      await taskProjector.finished({
+        tenantId: row.tenantId,
+        runRef: cardOfTurn(row.turnId, runRef),
+        failed: true,
+        onlyUnsettled: true,
+        voided: "not begun",
+      });
     },
-    announce: async ({ threadId, agentId, ownerUserId, text }) => {
+    announce: async ({
+      tenantId,
+      threadId,
+      agentId,
+      ownerUserId,
+      runRef,
+      text,
+      goesOn,
+    }) => {
+      // Work another employee handed to it is waited for in that one's conversation, not in this thread.
+      if (await bringHandedWorkBack({ tenantId, runRef, text, goesOn })) return;
+      if (!text) return;
       if (
         await groupConversations.announceExternal({ threadId, agentId, text })
       )
         return;
-      const [mapped] = await database
-        .select({ channelId: intelligenceChannelMappings.channelId })
-        .from(intelligenceChannelMappings)
-        .where(eq(intelligenceChannelMappings.threadId, threadId))
-        .limit(1);
-      if (!mapped) return;
+      const line = await rosterLineFrom(database)({ threadId, agentId, text });
+      if (!line) return;
       const actor = await actorFor(ownerUserId).catch(() => null);
       if (!actor) return;
-      await channelStore.recordActivity(actor, mapped.channelId, {
-        text,
-        agentId,
+      await channelStore.recordActivity(actor, line.channelId, {
+        text: line.text,
+        agentId: line.agentId,
         at: new Date(),
       });
     },
@@ -4734,8 +4752,10 @@ await startupLifecycle.run(async (startup) => {
     try {
       const closed = await interruptStaleRuns({
         database,
-        closeCard: ({ tenantId, runId }) =>
-          taskProjector.finished({ tenantId, runRef: runId, failed: true }),
+        closeCard: closeInterruptedCard({
+          turns: acpTurnStore,
+          board: taskProjector,
+        }),
         closed: async (run) => {
           try {
             await localThreadRunner.adoptClosedRun(
@@ -7149,6 +7169,7 @@ await startupLifecycle.run(async (startup) => {
         modelNotConnected(database, agentId, deploymentCredential),
       hold: holdConversation,
       say: sayWhereAsked,
+      tellDropped: async (tenantId) => tellDroppedTurns?.(tenantId),
       startup,
     });
   }
@@ -7798,13 +7819,19 @@ await startupLifecycle.run(async (startup) => {
       accessHeldSince: (personId, at) =>
         accessHeldSince(database, personId, at),
       lifecycle: {
-        lifecycle: createBotLifecycleStore(database, tellGivenUp),
+        lifecycle: createBotLifecycleStore(
+          database,
+          tellGivenUp,
+          endWorkUnderWay(database, acpRelay),
+        ),
         reset: createBotReset({
           database,
           softDeleteChannel: (actor, channelId) =>
             channelStore.softDelete(actor, channelId),
         }),
-        activity: createActivityStore(database),
+        activity: createActivityStore(database, {
+          endTurn: (tenantId, turnId) => acpRelay.cancelTurn(tenantId, turnId),
+        }),
         wakeUps: wakeUpStore,
         profiles: agentProfileStore,
         tasks: taskRunner,

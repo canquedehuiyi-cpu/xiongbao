@@ -1068,6 +1068,30 @@ describe("DeviceAcpAgent", () => {
       expect(t.sent("acp.cancel")).toEqual([]);
     });
 
+    test("up by now, and what came before this run is on its way to it: that is heard first, done counts as done", async () => {
+      const t = setup();
+      const claimed = await handedOver(t, 60 * 60_000);
+      let kept = true;
+      const run = watch(
+        t.agent({
+          claimed,
+          adopted: true,
+          turnTimeoutMs: 60,
+          relay: { ...t.relay, holds: () => kept },
+        }),
+        input(""),
+      );
+      await Bun.sleep(150);
+      expect(run.state.done).toBeFalse();
+      await t.device(chunk(1, "turn-old", "做完了。"));
+      await t.device(end("turn-old"));
+      kept = false;
+      await until(() => run.state.done, "the run to end");
+      expect(texts(run.events)).toBe("做完了。");
+      expect(limited(run.events)).toBe(0);
+      expect(t.sent("acp.cancel")).toEqual([]);
+    });
+
     test("up by now, the computer is just back and still at it: stopped after that moment", async () => {
       const t = setup();
       const claimed = await handedOver(t, 60 * 60_000);

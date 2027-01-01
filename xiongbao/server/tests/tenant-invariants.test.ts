@@ -172,8 +172,10 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   // person may be out, and then no longer sees that group.
   // The second: the name of a Bot a person handed work to, which may be its hirer's alone again by the time
   // they are told it was given up.
+  // 交给外部员工的活做完了，结果还没带回原来那段对话，服务就停了：每分钟跨所有人找一遍，只读编号、主人和怎么结束的，
+  // 带回去、改记号都在各自主人的帧里。
   "src/agents/handoff-wiring.ts": {
-    'runAsTenant("platform"': 1,
+    'runAsTenant("platform"': 2,
     "asPlatform(": 1,
   },
   // A Bot's audit trail for an administrator holding the capability (D07): finding another person's

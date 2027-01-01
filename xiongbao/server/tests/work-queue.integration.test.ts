@@ -243,6 +243,31 @@ describe("claiming durable work", () => {
     ).toHaveLength(0);
   });
 
+  test("finished rows that still carry what somebody waits for are kept", async () => {
+    for (const [key, payload] of [
+      ["said", {}],
+      ["owing", { owes: "run-1" }],
+    ] as const) {
+      await asPlatform(() => queue.offer({ kind, key, payload }));
+      await asPlatform(() =>
+        queue.claim({ kind, owner: "replica-1", leaseMs: 30_000 }),
+      );
+      await asPlatform(() => queue.finish({ kind, key, owner: "replica-1" }));
+    }
+    const sweep = { kind, olderThanMs: 0 };
+    expect(
+      await asPlatform(() => queue.purge({ ...sweep, keepWith: "owes" })),
+    ).toBe(1);
+    const left = await asPlatform(() =>
+      database
+        .select({ key: workItems.key })
+        .from(workItems)
+        .where(eq(workItems.kind, kind)),
+    );
+    expect(left).toEqual([{ key: "owing" }]);
+    expect(await asPlatform(() => queue.purge(sweep))).toBe(1);
+  });
+
   test("finished rows are swept once they are past their retention", async () => {
     await asPlatform(() => queue.offer({ kind, key: "bot-a" }));
     await asPlatform(() =>
