@@ -497,6 +497,17 @@ async function world(name: string, queued = true) {
       );
       expect(await store.remove(tenant, row?.id ?? "")).toBe(true);
     },
+    pairedAgain: async (deviceId: string) => {
+      const { code } = await store.mintPairCode(tenant, tenant);
+      expect(
+        await store.redeemPairCode({
+          code,
+          deviceId,
+          name: deviceId,
+          platform: "win32",
+        }),
+      ).not.toBeNull();
+    },
     restarted: async () => {
       selector = started();
     },
@@ -878,6 +889,22 @@ test("they chose another computer in the settings and then the first again: what
   await here.turnComes(since);
   expect(here.ran).toEqual([COMMAND]);
 });
+
+for (const choose of [false, true])
+  test(`approved for a computer that is removed and then paired again${choose ? ", one computer per person" : ""}: not carried out when they go on with it, as nothing is that waited for it`, async () => {
+    const here = await world(`paired-again-${choose}`);
+    here.comesOnline();
+    if (choose) await here.back.choose("old");
+    const id = await here.approved();
+    await settle(5);
+    await here.back.removed("old");
+    await here.back.pairedAgain("old");
+    await settle(5);
+    await here.back.goesOn("old", choose);
+    await here.turnComes(id);
+    expect(here.ran).toEqual([]);
+    expect(here.said).toHaveLength(1);
+  });
 
 for (const how of ["later", "moved"] as const)
   test(`with employees on the deployment's computer, approved and then ${how} about their own: a command there is carried out, a step of an app on their own is not`, async () => {
