@@ -557,8 +557,12 @@ describe("本人交代的活正在做，他又说了一句", () => {
         {
           initiator: { kind: "person" },
           continuation: {
-            snapshot: { runId: first.input.runId },
-            result: {},
+            snapshot: {
+              runId: first.input.runId,
+              toolCallId: "call-pay",
+              toolName: "pay",
+            },
+            result: { content: "已经付好了。" },
           },
         } as Parameters<typeof serverTurnScope>[0],
         async () => start(),
