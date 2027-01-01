@@ -738,6 +738,10 @@ import {
   savedWorkHours,
   threadRunning,
 } from "./tasks/delivery-checker";
+import {
+  createDeliveryCopies,
+  withDeliveryCopies,
+} from "./tasks/delivery-copies";
 import { acceptedDelivery } from "./tasks/delivery-end";
 import {
   ACCEPT_TASK_REF,
@@ -3189,6 +3193,27 @@ await startupLifecycle.run(async (startup) => {
     appProbe: computerGateway ? createAppProbe(computerGateway) : undefined,
   });
   /*
+   * 交付时把工作区文件另存一份（`tasks/delivery-copies.ts`）。只读部署自己的电脑：在本人自己电脑上干活的员工，
+   * 文件不搬到服务器上来（不带 `allowDevice`），交付卡照实写没有留底。
+   */
+  const deliveryCopies = computerGateway
+    ? createDeliveryCopies(
+        database,
+        ({ tenantId, agentId, path, maxBytes, signal }) =>
+          runAsTenant(tenantId, async () =>
+            computerGateway.readForCheck(
+              await computerGateway.seatFor(agentId, tenantId),
+              { path, maxBytes },
+              signal,
+            ),
+          ),
+      )
+    : undefined;
+  // 一轮没交付就结束、带着写过的文件进等验收的卡，也留底。
+  const closingBoard = deliveryCopies
+    ? withDeliveryCopies(taskProjector, deliveryCopies)
+    : taskProjector;
+  /*
    * External employees walk the same three steps, the server walking them for them (spec §9,
    * `agents/acp/delivery.ts`): their 「预计 16:00」 is read on the person's saved zone.
    */
@@ -3493,6 +3518,7 @@ await startupLifecycle.run(async (startup) => {
               ),
             )
         : undefined,
+      copies: deliveryCopies,
       /*
        * 交付时复跑核对命令（`tasks/rerun-gate.ts`）：在员工自己的座位上、以这一轮的人的身份执行，和电脑工具一样
        * 先问这个人能不能用这台电脑；先用审批服务只读预判，真执行时也不开审批请求。没有电脑时都记「未复核」。
@@ -6313,7 +6339,7 @@ await startupLifecycle.run(async (startup) => {
      * own run id -- which is also the id an approval raised inside that turn is filed under, so the card
      * lands in 需要操作 when the coworker stops to ask, and comes back on its own when the person answers.
      */
-    board: taskProjector,
+    board: closingBoard,
     // A person's message on a thread with an open followed card is a round of that card (一件活一张卡).
     delivery: deliveryLoop,
     // A turn that ends without a hand-in moves its card to 等验收 carrying the files it wrote.
@@ -6864,7 +6890,7 @@ await startupLifecycle.run(async (startup) => {
       ({ ownerUserId }) => ownerUserId,
     ),
     owner: workOwner("channel-dispatch"),
-    board: taskProjector,
+    board: closingBoard,
     channel: (actor, channelId) => channelStore.get(actor, channelId),
     // The same two ways a coworker can be the caller's that the memory ingestion asks, and a ban
     // freezes this work as it freezes a routine firing (spec J5).

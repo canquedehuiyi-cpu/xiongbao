@@ -2028,6 +2028,7 @@ test("a late deliver_task from the old employee after reassign is refused", asyn
     board: projector,
     ownerUserId: tenantId,
     agentId,
+    copies: undefined,
     timeZone: () => "Asia/Shanghai",
     emit: () => {},
   }).filter((tool) => tool.name === "deliver_task");

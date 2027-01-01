@@ -1,4 +1,9 @@
+import { createHash } from "node:crypto";
 import { type Context, Hono, type MiddlewareHandler } from "hono";
+import {
+  FILE_VERSION_MAX_BYTES,
+  isFileVersion,
+} from "../../../shared/file-version";
 import { type AuditStore, recordAuditEvent } from "../audit";
 import type { AppVariables } from "../auth/guards";
 import type { ArtifactScope } from "../computer/artifact-access";
@@ -40,13 +45,19 @@ export type OpenRoutesDeps = {
   content: DeploymentConfig["content"];
   key: string;
   access: Pick<ContentAccess, "authorize" | "authorizeApp">;
-  gateway: Pick<ComputerGateway, "statFile">;
+  gateway: Pick<ComputerGateway, "statFile" | "readForCheck">;
   auditStore?: AuditStore;
   now?: () => number;
 };
 
 type Body =
-  | { kind: "dir"; path: string; scope: ArtifactScope | null }
+  | {
+      kind: "dir";
+      path: string;
+      /** 要的是哪一版 `index.html`（`shared/file-version.ts`）；没有就是文件夹里现在的。 */
+      version?: string;
+      scope: ArtifactScope | null;
+    }
   | {
       kind: "app";
       port: number;
@@ -84,9 +95,15 @@ function parseBody(raw: unknown): Body | null {
     scoped = true;
   }
   if (raw.kind === "dir") {
-    return typeof raw.path === "string"
-      ? { kind: "dir", path: raw.path, scope: scoped ? scope : null }
-      : null;
+    const { path, sha256: version } = raw;
+    if (typeof path !== "string") return null;
+    if (version !== undefined && !isFileVersion(version)) return null;
+    return {
+      kind: "dir",
+      path,
+      ...(version === undefined ? {} : { version }),
+      scope: scoped ? scope : null,
+    };
   }
   if (raw.kind === "app") {
     const { port, path } = raw;
@@ -189,6 +206,27 @@ export function createOpenRoutes(deps: OpenRoutesDeps) {
           page.kind !== "file"
         ) {
           return context.json({ error: NOT_FOUND }, 404);
+        }
+        /*
+         * 交付卡、本轮产物上的网页指明了版本：文件夹里现在的首页不是那一版就不开。内容源给的永远是文件夹里
+         * 现在的文件，开了就成了拿别人后来写的页面冒充交付的那一份。页面退回受限预览，那里给得出留底。
+         */
+        if (body.version !== undefined) {
+          const now = await deps.gateway
+            .readForCheck(access.seat, {
+              path: index,
+              maxBytes: FILE_VERSION_MAX_BYTES,
+            })
+            .catch(() => null);
+          if (
+            !(now instanceof Uint8Array) ||
+            createHash("sha256").update(now).digest("hex") !== body.version
+          ) {
+            return context.json(
+              { error: "This page has changed since.", version: "changed" },
+              409,
+            );
+          }
         }
         seat = access.seat;
         target = { kind: "dir", path: dir };

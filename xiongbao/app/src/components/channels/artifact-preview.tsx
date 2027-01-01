@@ -1,6 +1,15 @@
 import { IconX } from "@tabler/icons-react";
-import { type ReactNode, useEffect, useState } from "react";
+import {
+  type MouseEventHandler,
+  type ReactNode,
+  useEffect,
+  useState,
+} from "react";
 import { ARTIFACT_DOWNLOAD_LINK } from "@/components/channels/turn-artifacts";
+import {
+  useVersionedDownload,
+  versionStateOf,
+} from "@/components/channels/versioned-download";
 import { artifactHref } from "@/lib/computers/artifact";
 import {
   type AppPreviewTarget,
@@ -19,6 +28,7 @@ import {
   scopeFields,
   textHref,
 } from "@/lib/computers/preview";
+import { cn } from "@/lib/utils";
 
 /*
  * 侧边栏里的文件预览面板。
@@ -43,12 +53,27 @@ type TextAnswer = {
   truncated: boolean;
 };
 
-/** 一次取回的结果：还在取、能画、预览不了这个类型、取失败。 */
+/** 要的那一版预览不了：文件后来改过，还是不在了；`kept` 是交付时留过底，还能下载。 */
+type OtherVersion = { state: "changed" | "missing"; kept: boolean };
+
+/** 一次取回的结果：还在取、能画、预览不了这个类型、取失败，或给不出要的那一版。 */
 type Loaded<T> =
   | { state: "loading" }
   | { state: "ready"; value: T }
   | { state: "unsupported" }
-  | { state: "failed" };
+  | { state: "failed" }
+  | OtherVersion;
+
+/** 服务器没给文件：给不出要的那一版，还是别的失败。 */
+async function refusalOf(
+  response: Response,
+): Promise<OtherVersion | { state: "failed" }> {
+  const body: unknown = await response.json().catch(() => undefined);
+  const state = versionStateOf(response.status, body);
+  return state === "changed" || state === "missing"
+    ? { state, kept: (body as { kept?: unknown }).kept === true }
+    : { state: "failed" };
+}
 
 /** 结果记着它属于哪个地址：换了文件，旧结果在新地址的第一帧就不算数。 */
 type Keyed<T> = { url: string | undefined; result: Loaded<T> };
@@ -80,7 +105,7 @@ function useTextAnswer(url: string | undefined, enabled: boolean) {
       try {
         const response = await fetch(url, { signal: abort.signal });
         if (response.status === 415) return setLoaded({ state: "unsupported" });
-        if (!response.ok) return setLoaded({ state: "failed" });
+        if (!response.ok) return setLoaded(await refusalOf(response));
         const body = (await response.json()) as Partial<TextAnswer>;
         if (typeof body.text !== "string")
           return setLoaded({ state: "failed" });
@@ -101,8 +126,12 @@ function useTextAnswer(url: string | undefined, enabled: boolean) {
   return currentResult(keyed, url);
 }
 
-/** office：先问一次，转不了时服务器答 200 的 `{unavailable:true}`，否则是 pdf，交给 iframe 去显示。 */
-function useOfficeAvailable(url: string | undefined, enabled: boolean) {
+/**
+ * 交给 iframe、图片、音视频标签之前先问一次：标签自己说不出服务器为什么没给。
+ *
+ * office：转不了时服务器答 200 的 `{unavailable:true}`，否则是 pdf。指明了版本的文件：给得出这一版才画。
+ */
+function useFileAvailable(url: string | undefined, enabled: boolean) {
   const [keyed, setKeyed] = useState<Keyed<true>>({
     url: undefined,
     result: { state: "loading" },
@@ -121,7 +150,7 @@ function useOfficeAvailable(url: string | undefined, enabled: boolean) {
     (async () => {
       try {
         const response = await fetch(url, { signal: abort.signal });
-        if (!response.ok) return setLoaded({ state: "failed" });
+        if (!response.ok) return setLoaded(await refusalOf(response));
         const type = response.headers.get("content-type") ?? "";
         if (type.includes("application/json")) {
           const body = (await response.json()) as { unavailable?: unknown };
@@ -131,7 +160,7 @@ function useOfficeAvailable(url: string | undefined, enabled: boolean) {
               : { state: "failed" },
           );
         }
-        // 不读 pdf 的内容：iframe 会自己再取一次。
+        // 不读内容：标签会自己再取一次。
         await response.body?.cancel().catch(() => {});
         setLoaded({ state: "ready", value: true });
       } catch {
@@ -157,10 +186,15 @@ type Opened =
   | { state: "refused" };
 
 /** `scope` 用 JSON 字符串传：对象每次渲染都是新的，字符串才能当依赖。 */
-function openBody(dir: string, scopeJson: string): OpenBody {
+function openBody(
+  dir: string,
+  scopeJson: string,
+  version: string | undefined,
+): OpenBody {
   return {
     kind: "dir",
     path: dir,
+    ...(version === undefined ? {} : { sha256: version }),
     ...(JSON.parse(scopeJson) as ReturnType<typeof scopeFields>),
   };
 }
@@ -241,15 +275,23 @@ function useOpenedPage(botId: string, request: string | undefined) {
 function Note({
   children,
   download,
+  onDownload,
 }: {
   children: ReactNode;
-  download?: string;
+  download?: string | undefined;
+  /** 指明了版本的下载由页面自己取（`useVersionedDownload`）；没有就由浏览器下载。 */
+  onDownload?: MouseEventHandler<HTMLAnchorElement> | undefined;
 }) {
   return (
     <div className="flex flex-col items-start gap-2 p-4 text-sm text-muted-foreground">
       <span>{children}</span>
       {download === undefined ? null : (
-        <a className={ARTIFACT_DOWNLOAD_LINK} download="" href={download}>
+        <a
+          className={ARTIFACT_DOWNLOAD_LINK}
+          download=""
+          href={download}
+          onClick={onDownload}
+        >
           下载
         </a>
       )}
@@ -391,7 +433,32 @@ export function ArtifactPreview({
       target={target}
     />
   ) : (
-    <FilePreview onClose={onClose} target={target} />
+    <VersionedPreview onClose={onClose} target={target} />
+  );
+}
+
+/**
+ * 指明了版本的先给那一版；给不出来时，人点了「看现在的版本」才换成现在的文件，标签也跟着换。
+ * 记着是为哪个文件点的：换了文件，重新从那一版看起。
+ */
+function VersionedPreview({
+  target,
+  onClose,
+}: {
+  target: FilePreviewTarget;
+  onClose?: (() => void) | undefined;
+}) {
+  const key = JSON.stringify(target);
+  const [currentOf, setCurrentOf] = useState<string>();
+  const { version, ...current } = target;
+  return version === undefined || currentOf === key ? (
+    <FilePreview onClose={onClose} target={current} />
+  ) : (
+    <FilePreview
+      onClose={onClose}
+      onCurrent={() => setCurrentOf(key)}
+      target={target}
+    />
   );
 }
 
@@ -493,9 +560,12 @@ function AppPreview({
 function FilePreview({
   target,
   onClose,
+  onCurrent,
 }: {
   target: FilePreviewTarget;
   onClose?: (() => void) | undefined;
+  /** 改看工作区里现在的文件；只有指明了版本的才有。 */
+  onCurrent?: (() => void) | undefined;
 }) {
   const kind = previewKindOfTarget(target);
   const textual = kind === "markdown" || kind === "csv" || kind === "text";
@@ -504,27 +574,68 @@ function FilePreview({
   const framed = src === undefined ? undefined : `${src}#navpanes=0`;
   const download = artifactHref(target);
   const name = target.path.split("/").pop() ?? target.path;
+  const { version } = target;
+  /** 指明的那一版是什么时候的：交付卡上的是交付时，本轮产物里的是当时。 */
+  const onCard = target.scope !== undefined && "task" in target.scope;
+  const when = onCard ? "交付时" : "当时";
+  const save = useVersionedDownload(download, name);
   const openDir: ReturnType<typeof openDirOf> =
     kind === "html" ? openDirOf(target.path) : { kind: "none" };
   const scopeJson = JSON.stringify(scopeFields(target.scope));
   const page = useOpenedPage(
     target.botId,
     openDir.kind === "dir"
-      ? JSON.stringify(openBody(openDir.dir, scopeJson))
+      ? JSON.stringify(openBody(openDir.dir, scopeJson, version))
       : undefined,
   );
   const [opening, setOpening] = useState(false);
   const [blocked, setBlocked] = useState(false);
   const text = useTextAnswer(textHref(target), textual);
-  const office = useOfficeAvailable(src, kind === "office");
+  const office = kind === "office";
+  const checksVersion =
+    version !== undefined && !office && !textual && kind !== "none";
+  const file = useFileAvailable(src, office || checksVersion);
   // 一次取回的结果只对取它的那个地址有效：换了文件，下一帧先当作「还在取」。
   const [failedImage, setFailedImage] = useState<string>();
   const imageFailed = failedImage === src;
 
   const unsupported = (
-    <Note download={download}>预览不了这个类型，可以下载后查看。</Note>
+    <Note download={download} onDownload={save.onClick}>
+      预览不了这个类型，可以下载后查看。
+    </Note>
   );
-  const failed = <Note download={download}>预览加载失败</Note>;
+  const failed = (
+    <Note download={download} onDownload={save.onClick}>
+      预览加载失败
+    </Note>
+  );
+  /** 给不出要的那一版：说清是改过还是不在了、那一份还拿不拿得到，不拿现在的内容顶上。 */
+  const otherVersion = ({ state, kept }: OtherVersion) => (
+    <>
+      <Note download={kept ? download : undefined} onDownload={save.onClick}>
+        {state === "changed"
+          ? `这个文件后来改过，现在的内容和${when}的不一样。`
+          : "这个文件已经不在了，可能被删除或改了名。"}
+        {kept
+          ? `${when}的那一份不能在这里预览，点「下载」可以拿到。`
+          : onCard
+            ? "交付时的那一份没有留底。"
+            : "这里没有留下当时的那一份；交付过的，可以到交付卡上找。"}
+      </Note>
+      {state === "changed" && onCurrent ? (
+        <button
+          className={cn(
+            ARTIFACT_DOWNLOAD_LINK,
+            "self-start px-4 text-sm text-muted-foreground",
+          )}
+          onClick={onCurrent}
+          type="button"
+        >
+          看现在的版本
+        </button>
+      ) : null}
+    </>
+  );
 
   let body: ReactNode;
   let canOpen = !textual;
@@ -538,8 +649,14 @@ function FilePreview({
     else if (text.state === "unsupported") {
       body = unsupported;
     } else if (text.state === "failed") body = failed;
-    else body = <TextBody answer={text.value} />;
-  } else if (kind === "image")
+    else if (text.state === "ready") body = <TextBody answer={text.value} />;
+    else body = otherVersion(text);
+  } else if (file.state === "changed" || file.state === "missing") {
+    body = otherVersion(file);
+    canOpen = false;
+  } else if (checksVersion && file.state !== "ready")
+    body = file.state === "loading" ? <Note>加载中…</Note> : failed;
+  else if (kind === "image")
     body = imageFailed ? (
       failed
     ) : (
@@ -593,7 +710,11 @@ function FilePreview({
     else if (page.result.state === "refused")
       body = (
         <>
-          <Banner>打不开这个网页，已改用受限预览</Banner>
+          <Banner>
+            {version === undefined
+              ? "打不开这个网页，已改用受限预览"
+              : `这个网页的文件夹打不开或后来改过，这里用受限预览显示${when}的那一份，图片和样式可能不全`}
+          </Banner>
           {sandboxed}
         </>
       );
@@ -604,6 +725,11 @@ function FilePreview({
           {page.result.replaces ? (
             <Banner>已替换你之前打开的程序</Banner>
           ) : null}
+          {version === undefined ? null : (
+            <Banner>
+              {`网页本身和${when}一样；它用到的图片、样式和数据是文件夹里现在的`}
+            </Banner>
+          )}
           {page.expired ? (
             <Banner>
               <button
@@ -629,11 +755,11 @@ function FilePreview({
   } else if (kind === "pdf")
     // 不加 sandbox 属性：它会拦掉 PDF 查看器。隔离靠响应头里的 CSP sandbox。
     body = <iframe className={FRAME} src={framed} title={name} />;
-  else if (office.state === "loading") body = <Note>正在转成 PDF…</Note>;
-  else if (office.state === "unsupported") {
+  else if (file.state === "loading") body = <Note>正在转成 PDF…</Note>;
+  else if (file.state === "unsupported") {
     body = unsupported;
     canOpen = false;
-  } else if (office.state === "failed") body = failed;
+  } else if (file.state === "failed") body = failed;
   else body = <iframe className={FRAME} src={framed} title={name} />;
 
   return (
@@ -650,16 +776,19 @@ function FilePreview({
           {name}
         </span>
         {/*
-         * 预览和这里的「下载」读的都是工作区里现在的文件，不是哪一轮留下的那一版（审计 F05）：
-         * 说出来，别让人把它当成原件。
+         * 说出来看的是哪一版，别让人把现在的文件当成原件（审计 F05）：指明了版本的，预览和这里的「下载」给的
+         * 都是那一版；没指明的读的是工作区里现在的文件。
          */}
-        <span className="shrink-0 text-xs text-muted-foreground">当前版本</span>
+        <span className="shrink-0 text-xs text-muted-foreground">
+          {version === undefined ? "当前版本" : `${when}的版本`}
+        </span>
         {download === undefined ? null : (
           <a
             aria-label={`下载 ${name}`}
             className={ARTIFACT_DOWNLOAD_LINK}
             download=""
             href={download}
+            onClick={save.onClick}
           >
             下载
           </a>
@@ -673,7 +802,10 @@ function FilePreview({
               setOpening(true);
               setBlocked(false);
               (openDir.kind === "dir"
-                ? openInNewTab(target.botId, openBody(openDir.dir, scopeJson))
+                ? openInNewTab(
+                    target.botId,
+                    openBody(openDir.dir, scopeJson, version),
+                  )
                 : Promise.resolve("opened" as const)
               )
                 .then((answer) => setBlocked(answer === "blocked"))
@@ -705,6 +837,7 @@ function FilePreview({
         )}
       </div>
       {blocked ? <Banner>浏览器拦截了新标签页</Banner> : null}
+      {save.notice ? <div className="px-3">{save.notice}</div> : null}
       {body}
     </section>
   );

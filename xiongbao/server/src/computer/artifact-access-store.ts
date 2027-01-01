@@ -16,6 +16,7 @@ import {
   threadRunEvents,
   threadRuns,
 } from "../db/schema";
+import { readDeliveryCopy } from "../tasks/delivery-copies";
 import { runAsTenant } from "../tenant/context";
 import { type ArtifactAccessDeps, deliveredAppsOf } from "./artifact-access";
 
@@ -167,6 +168,8 @@ export function createArtifactAccessDeps(
       }
       return null;
     },
+
+    keptFor: (actor, wanted) => readDeliveryCopy(database, actor.id, wanted),
 
     cardFor: (actor, taskId) =>
       runAsTenant(actor.id, async () => {

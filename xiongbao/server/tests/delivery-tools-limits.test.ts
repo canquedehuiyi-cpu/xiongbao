@@ -30,6 +30,7 @@ function deliver() {
     board: {} as never,
     ownerUserId: "owner",
     agentId: "bot-1",
+    copies: undefined,
     emit: () => {},
   });
   return tool as NonNullable<typeof tool>;

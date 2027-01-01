@@ -675,6 +675,10 @@ export const attachments = pgTable(
      * field the browser chose, and comparing text that is not uuid-shaped against a `uuid` column
      * raises `22P02` and throws — the same trap `isUuidShaped` in channels/attachments.ts exists to
      * step around. As text, a nonsense group is simply a group with nothing in it.
+     *
+     * One value is the server's own: `delivery-copy` marks the copy kept of a file an employee handed
+     * in (`tasks/delivery-copies.ts`), which nobody staged or sent, and which the routes for
+     * attachments do not serve.
      */
     uploadGroup: text("upload_group"),
   },

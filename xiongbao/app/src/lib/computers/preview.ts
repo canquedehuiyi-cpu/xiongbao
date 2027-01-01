@@ -1,6 +1,7 @@
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { createContext, useContext, useMemo } from "react";
 import { noticeConsent } from "@/lib/client";
+import { isFileVersion } from "../../../../shared/file-version";
 import { previewKindOf } from "../../../../shared/preview-kind";
 import { normalizedArtifactPath, scopedFileHref } from "./artifact";
 
@@ -21,6 +22,11 @@ export type FilePreviewTarget = {
   botId: string;
   path: string;
   scope?: PreviewScope;
+  /**
+   * 要看的是哪一版（`shared/file-version.ts`）：交付时、这一轮留下的那一份。没有就是工作区里现在的文件。
+   * 服务器给不出这一版时面板如实说，不拿现在的内容顶上。
+   */
+  version?: string;
 };
 
 /** 一个运行中的程序：哪位员工的、哪个端口与首页路径、在哪张交付卡（或哪次 run）里被宣布。 */
@@ -117,9 +123,14 @@ export function decodePreview(
       };
     }
     if (!nonEmpty(path)) return undefined;
-    return decodedScope === undefined
-      ? { botId, path }
-      : { botId, path, scope: decodedScope };
+    const { version } = parsed as Record<string, unknown>;
+    if (version !== undefined && !isFileVersion(version)) return undefined;
+    return {
+      botId,
+      path,
+      ...(decodedScope === undefined ? {} : { scope: decodedScope }),
+      ...(version === undefined ? {} : { version }),
+    };
   } catch {
     return undefined;
   }
@@ -263,9 +274,12 @@ export function parseCsv(text: string): string[][] {
  * 内容源上的路径令牌地址，页面在不透明源里运行。没配内容源时答 `{ available: false }`。
  */
 
-/** 打开请求的体：`dir` 是工作区里一个网页目录；`app` 是运行中的程序（本期服务器返回不可用占位）。 */
+/**
+ * 打开请求的体：`dir` 是工作区里一个网页目录（带 `sha256` 时要的是那一版 `index.html`，目录里现在的不是这一版
+ * 服务器就不开）；`app` 是运行中的程序（本期服务器返回不可用占位）。
+ */
 export type OpenBody = (
-  | { kind: "dir"; path: string }
+  | { kind: "dir"; path: string; sha256?: string }
   | { kind: "app"; port: number; path?: string }
 ) & { channel?: string; run?: string; task?: string };
 
