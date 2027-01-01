@@ -633,7 +633,10 @@ export const STARTED_TURN_CUT_REASONS = {
 export const forEveryone = (reason: string): string =>
   withoutWhoseAccount(reason)
     .replace(/熊宝账号[就已]?停用或注销了?，|这个账号的访问权限已被收回，/g, "")
-    .replace(/(?:它用的)?那台电脑就被移除[^，。]*，/g, "");
+    .replace(
+      /那台电脑就被移除、换了账号或换了服务器地址，|它用的那台电脑就被移除或换了账号，/g,
+      "",
+    );
 
 /** 一轮是断开时停下的，没有答完。 */
 export class AccountCutError extends Error {
