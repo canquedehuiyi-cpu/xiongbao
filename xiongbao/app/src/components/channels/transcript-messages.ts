@@ -1,5 +1,6 @@
 import type { Message } from "@ag-ui/core";
 import type { Attachment } from "@copilotkit/react-core/v2";
+import type { UnsentMessage } from "@/lib/channels/unsent";
 
 /**
  * What a transcript shows while a brand-new channel is still joining.
@@ -34,8 +35,9 @@ export function seedMessage(text: string, id: string): Message {
  * app. It also earns something router state would not give: taking is destructive, so a component
  * that mounts twice cannot send the same message twice.
  *
- * Deliberately not persisted. A reload finds nothing here, which is correct, by then the message
- * is in the thread and arrives through the normal replay.
+ * Deliberately not persisted. A reload finds nothing here: by then the message is in the thread and
+ * arrives through the normal replay, or it is kept as one that was not sent (`lib/channels/unsent.ts`),
+ * for the person to send.
  */
 export type FirstMessage = {
   /**
@@ -49,6 +51,8 @@ export type FirstMessage = {
    * 字段，从前存下的那种只有字的第一条消息照旧能读。
    */
   attachments?: Attachment[];
+  /** 为它留着的那一条（`lib/channels/unsent.ts`）：打开对话以前整页刷新了，字和附件也还在。 */
+  kept?: UnsentMessage;
 };
 
 const firstMessages = new Map<string, FirstMessage>();
@@ -57,11 +61,13 @@ export function stashFirstMessage(
   channelId: string,
   text: string,
   attachments: readonly Attachment[] = [],
+  kept?: UnsentMessage,
 ): void {
-  firstMessages.set(
-    channelId,
-    attachments.length > 0 ? { text, attachments: [...attachments] } : { text },
-  );
+  firstMessages.set(channelId, {
+    text,
+    ...(attachments.length > 0 ? { attachments: [...attachments] } : {}),
+    ...(kept ? { kept } : {}),
+  });
 }
 
 /** Read the pending first message and forget it. Null for a channel opened any other way. */

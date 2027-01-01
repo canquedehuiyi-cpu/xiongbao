@@ -690,11 +690,12 @@ function describeParked(
  * they have decided this was a mistake, and because a control on the bubble itself would have to
  * hover over the words it is offering to delete.
  */
-function Queued({
+export function Queued({
   attachments,
   text,
   status,
   reason,
+  lostFiles = [],
   onRemove,
   onRetry,
   retryDisabled = false,
@@ -703,6 +704,8 @@ function Queued({
   text: string;
   status?: QueuedMessage["status"];
   reason?: string;
+  /** Files it had that are not on the server any more, by name. */
+  lostFiles?: readonly string[] | undefined;
   onRemove?: (() => void) | undefined;
   onRetry?: (() => void) | undefined;
   retryDisabled?: boolean;
@@ -741,10 +744,19 @@ function Queued({
             <span className="text-destructive" role="alert">
               未发送{reason ? `：${reason}` : ""}
             </span>
+          ) : status === "checking" ? (
+            <span role="status">{reason ?? "正在确认有没有送到…"}</span>
           ) : (
             <span role="status">排队中</span>
           )}
-          {(isUnknown || isUnsent) && onRetry ? (
+          {lostFiles.length > 0 ? (
+            <span className="ml-2 text-destructive" role="alert">
+              附件过期了，重新发送时不会带上：{lostFiles.join("、")}
+            </span>
+          ) : null}
+          {(isUnknown || isUnsent) &&
+          onRetry &&
+          (text.trim() || attachments.length > 0) ? (
             <button
               aria-label={`${isUnknown ? "确认重发" : "重试发送"}：${label}`}
               className="ml-2 underline underline-offset-2 hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
@@ -2838,6 +2850,7 @@ export function ChatTranscript({
               onRetry={
                 onRetryQueued ? () => onRetryQueued(message.id) : undefined
               }
+              lostFiles={message.lostFiles}
               reason={message.reason}
               retryDisabled={retryDisabled}
               status={message.status}
@@ -3076,6 +3089,7 @@ export function ChatTranscript({
                               ? () => onRetryQueued(message.id)
                               : undefined
                           }
+                          lostFiles={message.lostFiles}
                           reason={message.reason}
                           retryDisabled={retryDisabled}
                           status={message.status}

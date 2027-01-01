@@ -31,6 +31,7 @@ import { reportIfQuotaRunError } from "@/lib/quota/guidance";
  * no other way to find out what went wrong.
  */
 export function stoppedReason(reported: unknown): string {
+  if (connectionLost(reported)) return CONNECTION_LOST;
   const said =
     reported instanceof Error
       ? reported.message
@@ -43,6 +44,19 @@ export function stoppedReason(reported: unknown): string {
   if (isBareRunStop(said) && runStopReasonOf(said)?.reason === "ended_early")
     return RUN_ENDED_EARLY;
   return said.trim() || "员工停下了，没有说原因。";
+}
+
+export const CONNECTION_LOST = "网络断了，没等到员工的回话。";
+
+/** What each browser throws when a request or a stream is cut off: a `TypeError` in words of its own. */
+function connectionLost(reported: unknown): boolean {
+  return (
+    reported instanceof Error &&
+    reported.name === "TypeError" &&
+    /failed to fetch|fetch failed|network|load failed|terminated/i.test(
+      reported.message,
+    )
+  );
 }
 
 /**
