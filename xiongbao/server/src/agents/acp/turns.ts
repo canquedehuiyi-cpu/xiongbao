@@ -81,6 +81,8 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
   trial?: true;
   signedInWith?: SignedInWith;
   accountCut?: true;
+  /** Cancelled before it began, by a cut or with its computer: `createDroppedTurnNotices` says so, once. */
+  dropped?: true;
   /** Cancelled because its computer was removed, and told like a cut ({@link CUT_MARKS}). */
   computerRemoved?: true;
   /** When it was last handed to the computer, in epoch milliseconds (`claim`). */
@@ -125,6 +127,9 @@ export function acpPromptOf(row: Pick<AcpTurnRow, "prompt">): {
         ? { signedInWith }
         : {}),
       ...(accountCut ? { accountCut: true as const } : {}),
+      ...(accountCut === CUT_MARKS.untold || accountCut === CUT_MARKS.told
+        ? { dropped: true as const }
+        : {}),
       ...(computerRemoved ? { computerRemoved: true as const } : {}),
       ...(typeof claimedAt === "number" ? { claimedAt } : {}),
       ...(typeof askedIn === "string" ? { askedIn } : {}),

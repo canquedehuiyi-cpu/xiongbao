@@ -15,8 +15,9 @@
  *
  * ONE ENTRY PER PIECE OF WORK, keyed by the work. A hop retried five times is one row on the queue
  * and one entry here. A hop whose answer is on its way back is the same entry too: the relay is
- * keyed `relay:<hop key>`, so it is folded into the hop it carries the answer for, and the timer a
- * person is watching does not restart when the answer turns around.
+ * keyed `relay:<hop key>`, or names the hop (`hop`) where it is keyed on the run, so it is folded into
+ * the hop it carries the answer for, and the timer a person is watching does not restart when the
+ * answer turns around.
  */
 import { TURN_LIMITS } from "@xiongbao/toolkit/limits";
 import {
@@ -112,6 +113,7 @@ type HandoffPayload = {
   fromBotId?: unknown;
   fromName?: unknown;
   answerIn?: unknown;
+  hop?: unknown;
 };
 
 const text = (value: unknown): string | null =>
@@ -189,7 +191,7 @@ export async function workIn(
          */
         eq(
           asked.key,
-          sql`substr(${workItems.key}, ${RELAY_PREFIX.length + 1})`,
+          sql`coalesce(${workItems.payload}->>'hop', substr(${workItems.key}, ${RELAY_PREFIX.length + 1}))`,
         ),
       ),
     )
@@ -227,7 +229,9 @@ export async function workIn(
     if (!channelId) continue;
     const isRelay = text(payload.answerIn) !== null;
     const original = (hop.askedPayload ?? null) as HandoffPayload | null;
-    const key = isRelay ? hop.key.slice(RELAY_PREFIX.length) : hop.key;
+    const key = isRelay
+      ? (text(payload.hop) ?? hop.key.slice(RELAY_PREFIX.length))
+      : hop.key;
     if (seen.has(key)) continue;
     seen.add(key);
     // A relay is sent BY the Bot that was asked, so its sender is the one being waited on.

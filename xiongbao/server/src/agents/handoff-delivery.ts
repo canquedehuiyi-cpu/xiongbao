@@ -268,12 +268,18 @@ export function createHandoffDelivery(options: {
        * The signal it returns aborts if they pause the Bot while it works, on this replica at once
        * and from any other through the watcher. The runner's check before claiming is not enough on
        * its own, because a hop runs for minutes.
+       *
+       * Not where it only says this server's own words of how handed-over work ended: no Bot speaks
+       * there, and its person is told, whoever is paused.
        */
-      const paused = await admission({
-        ownerUserId: work.actorId,
-        agentId: work.toBotId,
-        threadId: work.answerIn ?? undefined,
-      });
+      const paused =
+        work.answerIn && work.answer && work.fixed
+          ? new AbortController().signal
+          : await admission({
+              ownerUserId: work.actorId,
+              agentId: work.toBotId,
+              threadId: work.answerIn ?? undefined,
+            });
       /*
        * An answer going home is said, not generated. The Bot that was asked has already answered;
        * what is left is putting its words in the person's conversation under its name, which needs
@@ -695,7 +701,7 @@ export function createHandoffDelivery(options: {
               agentId: work.toBotId,
               text: said.join("\n\n"),
               ...(spoken ? { answeredBy: work.fromBotId } : {}),
-              ...(work.fixed ? { fixed: `handoff-fixed-${runId}` } : {}),
+              ...(work.fixed ? { fixed: work.fixed } : {}),
             }).catch(() => {
               // The turn happened. A roster that has not caught up is worth less than a hop reported
               // as failed and run a second time.
