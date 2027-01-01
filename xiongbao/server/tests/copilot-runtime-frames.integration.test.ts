@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { buildAGUITextResponse } from "@copilotkit/aimock";
 import { AGUIMock } from "@copilotkit/aimock/agui";
 import { ɵGLOBAL_STORE } from "@copilotkit/runtime/v2";
+import { HISTORY_UNREAD } from "@xiongbao/shared/history-unread";
 import { eq, inArray } from "drizzle-orm";
 import { createActorAgentResolver } from "../src/agents/agent-resolver";
 import { createRuntimeAgentLoader } from "../src/agents/runtime-agents";
@@ -986,7 +987,6 @@ describe("after a restart a person's stored threads are theirs again, and nobody
  */
 describe("a conversation the store let go of is the person's as before", () => {
   const limits = ɵGLOBAL_STORE.ɵlimits;
-  const sorry = "这段对话以前的内容现在读不出来，请稍后再试。";
 
   /** Others' conversations came since: the runtime's own limit, and its own letting go. */
   function letGo(threadId: string) {
@@ -1116,7 +1116,7 @@ describe("a conversation the store let go of is the person's as before", () => {
         runInput(threadId),
         down,
       );
-      expect(answered.text).toContain(sorry);
+      expect(answered.text).toContain(HISTORY_UNREAD);
       expect(answered.text).not.toContain("RUN_STARTED");
     }
     expect(await stored(threadId)).toEqual(before);

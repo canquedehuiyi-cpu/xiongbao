@@ -7,6 +7,7 @@ import {
   useCopilotKit as useChatRuntime,
 } from "@copilotkit/react-core/v2";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { HISTORY_UNREAD } from "@xiongbao/shared/history-unread";
 import { isStarterTourAgent } from "@xiongbao/shared/starter-tour";
 import type { UserPreferences } from "@xiongbao/shared/user-preferences";
 import {
@@ -299,7 +300,7 @@ export function channelHistoryNotice({
     historyAvailability === "unavailable" &&
     (historyReadFailed || (messageCount === 0 && lastMessageAt !== null))
   ) {
-    return "更早的消息暂时读不到，你可以继续使用这段对话。";
+    return "更早的消息现在读不到，请过一会儿刷新页面。";
   }
 
   if (unreadable > 0) {
@@ -677,6 +678,22 @@ export function ChannelChat({
   >("ready");
   const [historyReadFailed, setHistoryReadFailed] = useState(false);
   /**
+   * What is on screen is not the whole conversation: its history could not be read. `"refused"` when the
+   * server said so itself, and takes no message until it can. Read again before the next one (`deliver`).
+   */
+  const historyMissing = useRef<"unread" | "refused" | null>(null);
+  const historyRefused = () => historyMissing.current === "refused";
+  // Ahead of the join below, which is told the same way when it cannot replay the conversation.
+  useEffect(() => {
+    const subscription = agent.subscribe?.({
+      onRunErrorEvent: ({ event }) => {
+        if (event.message === HISTORY_UNREAD)
+          historyMissing.current = "refused";
+      },
+    });
+    return () => subscription?.unsubscribe();
+  }, [agent]);
+  /**
    * Why the last run ended without an answer, drawn under the transcript.
    *
    * Set by a turn of this mount that fails, and on joining the thread when the history it replays
@@ -962,6 +979,8 @@ export function ChannelChat({
           setHistoryAvailability(stored.availability);
           // A gateway snapshot may be partial; neither it nor a later send proves this read succeeded.
           setHistoryReadFailed(stored.availability === "unavailable");
+          if (stored.availability === "ready") historyMissing.current = null;
+          else historyMissing.current ??= "unread";
         }
       } finally {
         // Cleared on failure too: placeholders over an empty transcript promise messages that are
@@ -1065,6 +1084,7 @@ export function ChannelChat({
             if (delayMs === 1500 && !sawReady) {
               setHistoryAvailability("unavailable");
               setHistoryReadFailed(true);
+              historyMissing.current ??= "unread";
             }
             continue;
           }
@@ -1073,6 +1093,7 @@ export function ChannelChat({
           setUnreadable(stored.unreadable);
           setHistoryAvailability("ready");
           setHistoryReadFailed(false);
+          historyMissing.current = null;
           const current = agentRef.current;
           const messages = mergeStoredMessages(
             withCurrentA2uiVersions(current.messages),
@@ -1360,6 +1381,30 @@ export function ChannelChat({
       .finally(() => clearTimeout(voiceHistoryTimer));
     const target = agentRef.current;
     /*
+     * THE HISTORY THAT COULD NOT BE READ IS READ AGAIN FIRST. The Bot is told what this screen holds, so a
+     * message sent without it was answered as the first of a new conversation, long after the server could
+     * read the rest. While it still cannot be read, a server that said so takes no message, and none is sent;
+     * any other failure is this screen's alone, and is no reason to keep somebody from talking.
+     */
+    if (historyMissing.current) {
+      const stored = await readThreadMessages(channel.threadId, runtimeAgentId);
+      if (stored.availability === "ready") {
+        target.setMessages(
+          mergeStoredMessages(
+            withCurrentA2uiVersions(target.messages),
+            stored.messages,
+          ),
+        );
+        setUnreadable(stored.unreadable);
+        setHistoryAvailability("ready");
+        setHistoryReadFailed(false);
+        historyMissing.current = null;
+      } else if (historyRefused()) {
+        setRunError(HISTORY_UNREAD);
+        throw new Error(HISTORY_UNREAD);
+      }
+    }
+    /*
      * A call this screen holds no answer for is answered from the stored thread first, so the repair
      * further down only ever explains a call nothing answered. Before this message is added, so each
      * answer goes in beside its call rather than after the person's words. See `withStoredAnswers`.
@@ -1447,6 +1492,9 @@ export function ChannelChat({
       watching.unsubscribe();
       setRunsInFlight((count) => count - 1);
     }
+    // The server took nothing of it, so neither is it part of the conversation: sent again, it would be there twice.
+    if (historyRefused() && target.messages.at(-1)?.role === "user")
+      target.setMessages(target.messages.slice(0, -1));
     if (!started && turnFailure.current === null && awaitingReply.current) {
       awaitingReply.current = false;
       // It never left this browser, so it is not part of the conversation: the words go back in the box.

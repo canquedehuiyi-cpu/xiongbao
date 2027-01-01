@@ -4,6 +4,7 @@ import {
   beforeAll,
   describe,
   expect,
+  setDefaultTimeout,
   test,
 } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -17,7 +18,8 @@ import {
   type RunAgentInput,
 } from "@ag-ui/client";
 import { ɵGLOBAL_STORE } from "@copilotkit/runtime/v2";
-import { eq, inArray } from "drizzle-orm";
+import { HISTORY_UNREAD } from "@xiongbao/shared/history-unread";
+import { eq, inArray, sql } from "drizzle-orm";
 import { lastValueFrom, Observable, toArray } from "rxjs";
 import { createDatabase, type Database } from "../src/db/client";
 import { threadRunEvents, threadRuns, threads, users } from "../src/db/schema";
@@ -32,6 +34,7 @@ import {
   whenRunPersisted,
 } from "../src/threads/postgres-runner";
 import { RunEventWriter } from "../src/threads/run-event-writer";
+import { asPersonChat } from "../src/threads/unattended-card";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -44,6 +47,9 @@ import { TEST_POOL, testDatabaseUrl } from "./support/database";
  * 文件名须排在 `local-threads.test.ts` 之前：那个文件把 `@copilotkit/runtime/v2` 换成一个不跑轮次的替身，换掉
  * 之后在同一个分片进程里一直有效（`ha-turn-snapshot-order.integration.test.ts` 也是这样排的）。
  */
+
+// 每一项都是真的聊好几轮、真的挤出内存；答案不看快慢，时限给足。
+setDefaultTimeout(60_000);
 
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
 const suite = randomUUID().slice(0, 8);
@@ -79,17 +85,21 @@ afterAll(async () => {
 const words = (messages: readonly unknown[]) =>
   (messages as { content?: unknown }[]).map(({ content }) => String(content));
 
-/** 一位照着最后一句回话的员工；`told` 是它这一轮收到的对话，`until` 没到它就一直在答。 */
+/**
+ * 一位照着最后一句回话的员工；`told` 是它这一轮收到的对话，`until` 没到它就一直在答，`began` 在它开始的那一刻叫一声。
+ */
 class Echo extends AbstractAgent {
   told: string[] = [];
   constructor(
     private readonly until?: Promise<unknown>,
     private readonly condensed?: Message[],
+    private readonly began?: () => void,
   ) {
     super({ agentId });
   }
   override run(input: RunAgentInput): Observable<BaseEvent> {
     this.told = words(input.messages);
+    this.began?.();
     return new Observable<BaseEvent>((subscriber) => {
       const { threadId, runId } = input;
       const messageId = `a-${runId}`;
@@ -129,9 +139,14 @@ async function say(
     before = [],
     agent = new Echo(),
     by = runner,
-  }: { before?: Message[]; agent?: Echo; by?: PostgresAgentRunner } = {},
+    runId = `r-${randomUUID()}`,
+  }: {
+    before?: Message[];
+    agent?: Echo;
+    by?: PostgresAgentRunner;
+    runId?: string;
+  } = {},
 ) {
-  const runId = `r-${randomUUID()}`;
   const messages = [
     ...before,
     { id: `u-${runId}`, role: "user", content: text } as Message,
@@ -161,14 +176,18 @@ async function say(
   return { runId, agent, events };
 }
 
-const stored = (person: string, threadId: string) =>
+/** 库里存着的这段对话。 */
+const row = (person: string, threadId: string) =>
   runAsTenant(person, async () => {
-    const [row] = await database
+    const [found] = await database
       .select({ messages: threads.messagesSnapshot })
       .from(threads)
       .where(eq(threads.id, threadId));
-    return words(row?.messages ?? []);
+    return (found?.messages ?? []) as Message[];
   });
+
+const stored = async (person: string, threadId: string) =>
+  words(await row(person, threadId));
 
 /** 页面打开这段对话时读到的：重放的事件，和最后一份完整消息。 */
 async function opened(person: string, threadId: string, by = runner) {
@@ -249,6 +268,27 @@ function readingThrough(
       return typeof value === "function" ? value.bind(target) : value;
     },
   }) as Database;
+}
+
+/** 补读以后、真正开跑以前要等的最后一件事是开卡：正好在那时候做一件别的。 */
+const whileOpeningCard = (meanwhile: () => unknown) =>
+  ({
+    opened: async () => {
+      await meanwhile();
+      return null;
+    },
+    finished: async () => undefined,
+  }) as unknown as TaskProjector;
+
+/** 有别的连接在等 `transaction` 锁着的那一行，才往下走。 */
+async function waitedFor(transaction: Pick<Database, "execute">) {
+  for (;;) {
+    const waiting = (await transaction.execute(
+      sql`select 1 from pg_locks where not granted and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1`,
+    )) as unknown[];
+    if (waiting.length > 0) return;
+    await Bun.sleep(10);
+  }
 }
 
 /** 一轮没收尾进程就没了：库里留着它开头的事件，还标着在跑。 */
@@ -389,6 +429,119 @@ describe("被挤出内存的旧对话", () => {
     ]);
   });
 
+  test("补读的时候前后脚说了两句：还是先说的先开跑，最后留下的是后说的", async () => {
+    const threadId = await oldConversation();
+    const reading = Promise.withResolvers<void>();
+    const bothHere = Promise.withResolvers<void>();
+    const laterBegan = Promise.withResolvers<void>();
+    const began: string[] = [];
+    let first = false;
+    const by = new PostgresAgentRunner(
+      readingThrough(async (table, rows) => {
+        if (table === threadRunEvents) {
+          reading.resolve();
+          await bothHere.promise;
+          first = true;
+        } else if (first) {
+          // 一起放行以后，先说的那句还要查库，这一查正好慢：谁先开跑不能看谁查得快。
+          first = false;
+          await Promise.race([laterBegan.promise, Bun.sleep(1_000)]);
+        }
+        return rows();
+      }),
+    );
+    const earlier = say(alice, threadId, "先说的", {
+      by,
+      agent: new Echo(laterBegan.promise, undefined, () =>
+        began.push("先说的"),
+      ),
+    });
+    await reading.promise;
+    const later = say(alice, threadId, "后说的", {
+      by,
+      agent: new Echo(undefined, undefined, () => {
+        began.push("后说的");
+        laterBegan.resolve();
+      }),
+    });
+    await Bun.sleep(10);
+    bothHere.resolve();
+    await Promise.all([earlier, later]);
+    expect(began).toEqual(["先说的", "后说的"]);
+    const after = await stored(alice, threadId);
+    expect(after.slice(0, 4)).toEqual(OLD);
+    expect(after.slice(-2)).toEqual(["后说的", "答「后说的」"]);
+  });
+
+  test("一起等着补读的两句，先说的那句开卡时被停下了：后说的不再等它", async () => {
+    const threadId = await oldConversation();
+    const opening = Promise.withResolvers<void>();
+    const goOn = Promise.withResolvers<void>();
+    const laterBegan = Promise.withResolvers<void>();
+    let cards = 0;
+    const by = new PostgresAgentRunner(
+      database,
+      whileOpeningCard(async () => {
+        cards += 1;
+        if (cards > 1) return;
+        opening.resolve();
+        await goOn.promise;
+      }),
+    );
+    const runId = `stopped-${randomUUID()}`;
+    const earlier = asPersonChat(() =>
+      say(alice, threadId, "先说的", { by, runId }),
+    );
+    await opening.promise;
+    let began = false;
+    const later = say(alice, threadId, "后说的", {
+      by,
+      agent: new Echo(goOn.promise, undefined, () => {
+        began = true;
+        laterBegan.resolve();
+      }),
+    });
+    await Bun.sleep(10);
+    expect(began).toBe(false);
+    expect(await runAsTenant(alice, () => by.stop({ threadId, runId }))).toBe(
+      true,
+    );
+    await Promise.race([laterBegan.promise, Bun.sleep(20_000)]);
+    expect(began).toBe(true);
+    goOn.resolve();
+    await Promise.all([earlier, later]);
+    expect(await stored(alice, threadId)).toEqual(
+      expect.arrayContaining([...OLD, "后说的", "答「后说的」"]),
+    );
+  });
+
+  test("聊了很多轮的：内存里只留最近几轮的经过，更早几轮的就不从库里读；说过的话一句不少", async () => {
+    const threadId = `whole-${randomUUID()}`;
+    const runs: string[] = [];
+    for (const text of ["一", "二", "三", "四"])
+      runs.push((await say(alice, threadId, text)).runId);
+    await pushedOut();
+    const readRuns = new Set<unknown>();
+    const by = new PostgresAgentRunner(
+      readingThrough(async (table, rows) => {
+        const found = await rows();
+        if (table === threadRunEvents)
+          for (const { runId } of found as { runId: string }[])
+            readRuns.add(runId);
+        return found;
+      }),
+    );
+    ɵGLOBAL_STORE.setLimits({ ...limits, maxRunsPerThread: 2 });
+    expect(await opened(alice, threadId, by)).toMatchObject({
+      runs: 2,
+      words: ["一", "二", "三", "四"].flatMap((text) => [
+        text,
+        `答「${text}」`,
+      ]),
+    });
+    expect([...readRuns].sort()).toEqual(runs.slice(-2).sort());
+  });
+
   test("正在跑的一轮不会被挤出去：跑完以后新的旧的都在", async () => {
     const threadId = await oldConversation();
     const { promise: answer, resolve } = Promise.withResolvers<void>();
@@ -463,24 +616,90 @@ test("重启以后，最近 500 个以外的对话也打得开，接着说旧的
 });
 
 describe("写回库里时，内存里的历史缺了旧的", () => {
-  test("补回来以后、真正开跑以前又被挤出去：库里旧的还在，内存也重新补全", async () => {
+  test("补回来以后、真正开跑以前又被挤出去，不管页面手里有没有以前的消息：库里旧的还在，内存里说过的话和几轮的经过也重新补全", async () => {
+    for (const shown of [true, false]) {
+      const threadId = await oldConversation();
+      const before = shown ? await row(alice, threadId) : [];
+      const by = new PostgresAgentRunner(database, whileOpeningCard(pushedOut));
+      await say(alice, threadId, "挤在半路", { by, before });
+      const after = [...OLD, "挤在半路", "答「挤在半路」"];
+      expect(await stored(alice, threadId)).toEqual(after);
+      expect(await opened(alice, threadId)).toMatchObject({
+        runs: 3,
+        words: after,
+      });
+    }
+  });
+
+  test.each(["还在跑", "已经说完"])(
+    "内存正从库里重新补全，同一段对话这时又来了一轮，%s：那一轮说的也留着",
+    async (then) => {
+      const threadId = await oldConversation();
+      const halfway = Promise.withResolvers<void>();
+      const goOn = Promise.withResolvers<void>();
+      let refilling = false;
+      // 停在已经读到这段对话说过什么、还没读到几轮经过的那一刻。
+      const by = new PostgresAgentRunner(
+        readingThrough(async (table, rows) => {
+          if (refilling && table === threadRunEvents) {
+            halfway.resolve();
+            await goOn.promise;
+          }
+          return rows();
+        }),
+        whileOpeningCard(async () => {
+          await pushedOut();
+          refilling = true;
+        }),
+      );
+      const evicted = say(alice, threadId, "挤在半路", { by });
+      await halfway.promise;
+      const answer = Promise.withResolvers<void>();
+      const next = say(alice, threadId, "又来一轮", {
+        agent: new Echo(answer.promise),
+      });
+      while (!ɵGLOBAL_STORE.peek(threadId)?.isRunning) await Bun.sleep(5);
+      if (then === "已经说完") {
+        answer.resolve();
+        await next;
+      }
+      goOn.resolve();
+      await evicted;
+      answer.resolve();
+      await next;
+      const after = [
+        ...OLD,
+        "挤在半路",
+        "答「挤在半路」",
+        "又来一轮",
+        "答「又来一轮」",
+      ];
+      expect(await stored(alice, threadId)).toEqual(after);
+      expect(await opened(alice, threadId)).toMatchObject({
+        runs: 4,
+        words: after,
+      });
+    },
+  );
+
+  test("一轮被后来的话掐断，而内存里没有旧的：旧的不算是它的员工去掉的，都还在", async () => {
     const threadId = await oldConversation();
-    // 开卡是开跑以前最后一件要等的事：正好在这时候被挤出去。
-    const board = {
-      opened: async () => {
-        await pushedOut();
-        return null;
-      },
-      finished: async () => undefined,
-    } as unknown as TaskProjector;
-    const by = new PostgresAgentRunner(database, board);
-    await say(alice, threadId, "挤在半路", { by });
-    const after = [...OLD, "挤在半路", "答「挤在半路」"];
-    expect(await stored(alice, threadId)).toEqual(after);
-    expect(await opened(alice, threadId)).toMatchObject({
-      runs: 3,
-      words: after,
+    const before = await row(alice, threadId);
+    const laterBegan = Promise.withResolvers<void>();
+    const cut = say(alice, threadId, "被掐断的", {
+      by: new PostgresAgentRunner(database, whileOpeningCard(pushedOut)),
+      before,
+      agent: new Echo(laterBegan.promise),
     });
+    while (!ɵGLOBAL_STORE.peek(threadId)?.isRunning) await Bun.sleep(5);
+    expect(runsInMemory(threadId)).toBe(0);
+    await say(alice, threadId, "后说的", {
+      agent: new Echo(undefined, undefined, laterBegan.resolve),
+    });
+    await cut;
+    const after = await stored(alice, threadId);
+    expect(after.slice(0, 4)).toEqual(OLD);
+    expect(after.slice(-2)).toEqual(["后说的", "答「后说的」"]);
   });
 
   test("一轮说完、还没写进库就被挤出去：这一轮说的和旧的都在", async () => {
@@ -533,13 +752,7 @@ describe("写回库里时，内存里的历史缺了旧的", () => {
     const threadId = `whole-${randomUUID()}`;
     await say(alice, threadId, "第一句");
     const message = (id: string) => ({ id, role: "user", content: id });
-    const before = await runAsTenant(alice, async () => {
-      const [row] = await database
-        .select({ messages: threads.messagesSnapshot })
-        .from(threads)
-        .where(eq(threads.id, threadId));
-      return row?.messages ?? [];
-    });
+    const before = await row(alice, threadId);
     const write = (runId: string, added: string) =>
       new RunEventWriter(database, {
         tenant: alice,
@@ -557,6 +770,40 @@ describe("写回库里时，内存里的历史缺了旧的", () => {
     ]);
   });
 
+  test("两轮正好一起写完，另一轮先占着那一行：等它写完再对一遍，两边说的都在", async () => {
+    const threadId = await oldConversation();
+    const message = (content: string) => ({
+      id: `${content}-${suite}`,
+      role: "user",
+      content,
+    });
+    let mine: Promise<void> = Promise.resolve();
+    await runAsTenant(alice, () =>
+      database.transaction(async (other) => {
+        const [held] = await other
+          .select({ messages: threads.messagesSnapshot })
+          .from(threads)
+          .where(eq(threads.id, threadId))
+          .for("no key update");
+        const old = held?.messages ?? [];
+        mine = new RunEventWriter(database, {
+          tenant: alice,
+          threadId,
+          runId: `together-${suite}`,
+          agentId,
+          startedAt: Date.now(),
+        }).finish([...old, message("这一轮")]);
+        await waitedFor(other);
+        await other
+          .update(threads)
+          .set({ messagesSnapshot: [...old, message("另一轮")] })
+          .where(eq(threads.id, threadId));
+      }),
+    );
+    await mine;
+    expect(await stored(alice, threadId)).toEqual([...OLD, "另一轮", "这一轮"]);
+  });
+
   test("给重启打断的一轮收尾，正好碰上后一轮写完：两边说的都在", async () => {
     const threadId = await oldConversation();
     await cutOff(threadId);
@@ -569,7 +816,7 @@ describe("写回库里时，内存里的历史缺了旧的", () => {
           .where(eq(threads.id, threadId))
           .for("no key update");
         swept = interruptStaleRuns({ database, staleMs: 0 });
-        await Bun.sleep(300);
+        await waitedFor(later);
         await later
           .update(threads)
           .set({
@@ -614,17 +861,31 @@ describe("写回库里时，内存里的历史缺了旧的", () => {
 });
 
 describe("本人清空过的对话", () => {
-  test("读起来还是空的；接着说，存着的旧的一句没少", async () => {
+  test("读起来还是空的；接着说，存着的旧的一句没少，以后也照样读得到", async () => {
     const threadId = await oldConversation();
     await read(alice, threadId);
     runAsTenant(alice, () => runner.clearThreads());
     expect(await read(alice, threadId)).toEqual([]);
     expect(await opened(alice, threadId)).toMatchObject({ runs: 0, words: [] });
     await say(alice, threadId, "清空以后说");
-    expect(await stored(alice, threadId)).toEqual([
+    const after = [...OLD, "清空以后说", "答「清空以后说」"];
+    expect(await stored(alice, threadId)).toEqual(after);
+    await pushedOut();
+    expect(await read(alice, threadId)).toEqual(after);
+  });
+
+  test("清空时正有一句在进来：它照常说完，以后旧的新的都读得到", async () => {
+    const threadId = await oldConversation();
+    const by = new PostgresAgentRunner(
+      database,
+      whileOpeningCard(() => runAsTenant(alice, () => runner.clearThreads())),
+    );
+    await say(alice, threadId, "正在进来", { by });
+    await pushedOut();
+    expect(await read(alice, threadId)).toEqual([
       ...OLD,
-      "清空以后说",
-      "答「清空以后说」",
+      "正在进来",
+      "答「正在进来」",
     ]);
   });
 
@@ -652,14 +913,13 @@ test("库里一时读不出来：打开时说读不出来，接着说的一轮�
       down ? Promise.reject(new Error("connection refused")) : rows(),
     ),
   );
-  const sorry = "这段对话以前的内容现在读不出来，请稍后再试。";
   const page = await opened(alice, threadId, by);
   expect(page.events.map(({ type, message }) => [type, message])).toEqual([
-    [EventType.RUN_ERROR, sorry],
+    [EventType.RUN_ERROR, HISTORY_UNREAD],
   ]);
   const agent = new Echo();
   await expect(say(alice, threadId, "还能说吗", { agent, by })).rejects.toThrow(
-    sorry,
+    HISTORY_UNREAD,
   );
   expect(agent.told).toEqual([]);
   down = false;

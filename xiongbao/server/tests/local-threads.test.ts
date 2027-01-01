@@ -60,6 +60,8 @@ const visible = (threadId: string, scope?: { ownerId: string }) => {
 mock.module("@copilotkit/runtime/v2", () => ({
   ...realRuntime,
   ɵGLOBAL_STORE: {
+    // How many turns of a thread it keeps: what is read back from the rows goes by it.
+    ɵlimits: realRuntime.ɵGLOBAL_STORE.ɵlimits,
     getOrCreate(threadId: string, ownerId = SERVER_OWNER) {
       const entry = stored.get(threadId) ?? {
         ownerId,
