@@ -1210,6 +1210,11 @@ export class DeviceAcpAgent extends AbstractAgent {
     return this.handle.promise;
   }
 
+  /** `LetGoFirst` (toolkit/src/runtime/agents.ts). A getter: the base clone copies no field of this class. */
+  get letGoFirst(): boolean {
+    return true;
+  }
+
   /** The device this employee works on is connected to this server now. */
   reachable(): boolean {
     return this.config.reachable();
