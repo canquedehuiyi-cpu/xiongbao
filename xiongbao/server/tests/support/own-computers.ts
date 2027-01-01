@@ -21,27 +21,33 @@ import {
 import { createRunnerTransport } from "../../src/computer/runner-transport";
 import { createDatabase } from "../../src/db/client";
 import {
+  agentProfiles,
   agents,
   approvalRequests,
+  channels,
   groupTaskRuns,
+  intelligenceChannelMappings,
   tasks,
   users,
   wakerGroupMembers,
   wakerGroups,
   workItems,
 } from "../../src/db/schema";
+import { TEAM_TENANT } from "../../src/db/schema/tenant";
 import { createCallDevices } from "../../src/devices/call-device";
 import { createDeviceChannel } from "../../src/devices/channel";
 import {
   createDeviceComputerProvider,
   createDeviceSelector,
 } from "../../src/devices/selection";
+import { createDeviceStore } from "../../src/devices/store";
 import { createPipelineStore } from "../../src/pipeline/store";
 import { createPipelineStepRunner } from "../../src/pipeline/turn-channel";
 import type { ResponsibilityStore } from "../../src/responsibilities/types";
 import { createTurnRunner } from "../../src/routines/run-turn";
 import { createTaskProjector } from "../../src/tasks/projector";
 import { asPlatform, runAsTenant } from "../../src/tenant/context";
+import { lastMove } from "../../src/threads/called-off";
 import { createLocalThreadPlatform } from "../../src/threads/local-platform";
 import { PostgresAgentRunner } from "../../src/threads/postgres-runner";
 import { createWorkQueue } from "../../src/work/queue";
@@ -143,6 +149,8 @@ export function peopleWithComputers() {
         await database
           .delete(groupTaskRuns)
           .where(eq(groupTaskRuns.tenantId, owner));
+        await database.delete(channels).where(eq(channels.tenantId, owner));
+        await database.delete(agents).where(eq(agents.id, `${owner}-bot`));
         await database.delete(users).where(eq(users.id, owner));
       }
     });
@@ -151,9 +159,13 @@ export function peopleWithComputers() {
 
   /**
    * One person with these computers connected, and a server beside them. A computer is called what its id
-   * is, unless `names` calls it something else.
+   * is, unless `names` calls it something else. `shared`: the employee is one they share with their team.
    */
-  async function world(machines: string[], names: Record<string, string> = {}) {
+  async function world(
+    machines: string[],
+    names: Record<string, string> = {},
+    { shared = false } = {},
+  ) {
     const owner = `asked-again-${randomUUID()}`;
     const bot = `${owner}-bot`;
     owners.push(owner);
@@ -162,11 +174,26 @@ export function peopleWithComputers() {
         .insert(users)
         .values({ id: owner, email: `${owner}@example.test` }),
     );
-    await runAsTenant(owner, () =>
-      database
-        .insert(agents)
-        .values({ id: bot, name: "员工", type: "built_in", configuration: {} }),
-    );
+    await asPlatform(async () => {
+      const tenantId = shared ? TEAM_TENANT : owner;
+      await database.insert(agents).values({
+        id: bot,
+        tenantId,
+        name: "员工",
+        type: "built_in",
+        configuration: {},
+      });
+      if (shared)
+        await database.insert(agentProfiles).values({
+          agentId: bot,
+          tenantId,
+          ownerUserId: owner,
+          title: "助手",
+          roleDescription: "助手",
+          avatarSeed: bot,
+          visibility: "private",
+        });
+    });
 
     const devices = machines.map((deviceId) => ({
       deviceId,
@@ -207,8 +234,15 @@ export function peopleWithComputers() {
         ownerOf: async () => owner,
         devicesOf: async () => devices,
         isReachable: (target) => channel.isReachable(target),
+        movedTo: (tenantId, botId) =>
+          runAsTenant(tenantId, () => lastMove(database, tenantId, botId)),
       });
     let selector = chooseAfresh();
+    const pairing = createDeviceStore(database, {
+      onMoved: (agentIds, target) => {
+        for (const agentId of agentIds) selector.use(agentId, target);
+      },
+    });
 
     const board = createTaskProjector(database);
     const store = createApprovalStore(database, board);
@@ -374,6 +408,29 @@ export function peopleWithComputers() {
           if (!(error instanceof HeadlessToolSuspension)) throw error;
         });
         return threadId;
+      },
+      /** 「改用这台」 on the card in this conversation that asks for a computer. */
+      async goOnWith(threadId: string, deviceId: string) {
+        const conversation = `conversation-${threadId}`;
+        await mine(async () => {
+          await database
+            .insert(channels)
+            .values({ id: conversation, name: "对话", description: "" })
+            .onConflictDoNothing();
+          await database
+            .insert(intelligenceChannelMappings)
+            .values({ userId: owner, channelId: conversation, threadId })
+            .onConflictDoNothing();
+        });
+        expect(
+          await pairing.goesOn(owner, {
+            card: randomUUID(),
+            conversation,
+            deviceId,
+            choose: false,
+            byItself: false,
+          }),
+        ).toBe("yes");
       },
       /** The server is started again, and the computers now come in the other order. */
       restartWithTheOtherComputerFirst() {

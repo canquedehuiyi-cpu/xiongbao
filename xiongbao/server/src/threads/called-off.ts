@@ -129,6 +129,8 @@ type Scope =
   | `thread:${string}`
   | `turn:${string}`
   | `computer:${string}`
+  /** An employee's work moved to another computer, all of it: read by {@link lastMove} alone. */
+  | `moved:${string}`
   | `goal:${string}`
   | `routine:${string}`
   | `automation:${string}`
@@ -182,6 +184,45 @@ export async function writeTakenBack(
         payload = case when ${workItems.finishedAt} < excluded.finished_at then excluded.payload
           else ${workItems.payload} - 'again' end,
         updated_at = now()`);
+}
+
+/** The computer the person last had this employee go on with (`goesOn` in `devices/store.ts`), and when. */
+export type Move = { deviceId: string; at: Date };
+
+/**
+ * Where a deployment gives each employee a computer by itself, that is kept in memory only. What the
+ * person said about it is written down, so that the server starting again does not take the work back to
+ * the computer they had it leave. In their own frame.
+ */
+export async function lastMove(
+  handle: Handle,
+  tenantId: string,
+  agentId: string,
+): Promise<Move | undefined> {
+  const [move] = await handle.execute<{ device: string | null; at: string }>(
+    sql`select payload->>'deviceId' as device, finished_at::text as at from ${workItems}
+      where tenant_id = ${tenantId} and kind = ${TAKEN_BACK} and key = ${keyOf(tenantId, `moved:${agentId}`)}`,
+  );
+  return move?.device
+    ? { deviceId: move.device, at: new Date(move.at) }
+    : undefined;
+}
+
+/**
+ * Whether what was asked for at `since`, on this computer, is from before its employee was moved to
+ * another one. The one it was asked about must not do it then, however late its person allows it: they
+ * are asked again, about the computer it is on now.
+ */
+export async function movedOff(
+  handle: Handle,
+  tenantId: string,
+  work: { agentId: string; deviceId: string },
+  since: Date,
+): Promise<boolean> {
+  const move = await lastMove(handle, tenantId, work.agentId);
+  return (
+    move !== undefined && move.deviceId !== work.deviceId && move.at >= since
+  );
 }
 
 /**

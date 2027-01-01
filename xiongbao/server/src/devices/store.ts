@@ -14,6 +14,7 @@ import {
 import type { QuotaService } from "../quota/limits";
 import { accessNotRevoked, isAccessRevoked } from "../tenant/access";
 import { runAsTenant } from "../tenant/context";
+import { writeTakenBack } from "../threads/called-off";
 import { stillStands, type WatchedTurn } from "../threads/last-turn";
 import type { DispatchTarget } from "./channel";
 import { dropWaiting, giveUpWaiting } from "./queue";
@@ -878,11 +879,15 @@ export function createDeviceStore(
             cardIn: asked.map((thread) => thread.id),
             deviceId,
           });
-          return {
-            answer,
-            givenUp,
-            agentIds: asked.map((thread) => thread.agentId),
-          };
+          const agentIds = [...new Set(asked.map((thread) => thread.agentId))];
+          // Where they have one for all, that one is kept (`pick`); else each employee's own is.
+          if (!going.choose)
+            for (const agentId of agentIds)
+              await writeTakenBack(transaction, tenantId, `moved:${agentId}`, {
+                why: "moved",
+                deviceId,
+              });
+          return { answer, givenUp, agentIds };
         }),
       );
       if (givenUp.length > 0) options?.onGivenUp?.(givenUp);

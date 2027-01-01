@@ -795,6 +795,7 @@ import {
   loadTenantPackage,
   synchronizeTenantPackage,
 } from "./tenant-package";
+import { lastMove } from "./threads/called-off";
 import { createChatServerTools } from "./threads/chat-server-tools";
 import {
   advisoryThreadLock,
@@ -1903,6 +1904,8 @@ await startupLifecycle.run(async (startup) => {
     // In the owner's own frame (device store), whoever's turn asked.
     devicesOf: (tenantId: string) => deviceStore.list(tenantId),
     isReachable: (target: DispatchTarget) => deviceChannel.isReachable(target),
+    movedTo: (tenantId: string, botId: string) =>
+      runAsTenant(tenantId, () => lastMove(database, tenantId, botId)),
   };
   const deviceSelector = createDeviceSelector(deviceSelection);
   // Cloud mode: the one machine of a person that all their coworkers see (desktop and local apps).
