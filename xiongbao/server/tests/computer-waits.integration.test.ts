@@ -37,6 +37,7 @@ import { createMemoryPasswordStore } from "../src/passwords/store";
 import type { SignInRequestRecord } from "../src/passwords/types";
 import { beginTurn, endTurn } from "../src/tasks/turn-cards";
 import { runAsTenant } from "../src/tenant/context";
+import { stoppedFromHere } from "../src/tenant/sign-in-frame";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 /**
@@ -875,6 +876,40 @@ describe("the sweep", () => {
     expect((await w.rows())[0]?.status).toBe("done");
     expect(carriedOn).toBe(1);
   });
+
+  test.each([
+    ["gone on to its end", "goes on", false],
+    ["broken down", "breaks", false],
+    ["had its wait ended by the cut of its person's account", "is cut", true],
+  ] as const)(
+    "a turn that has %s: what it still writes down once the wait is closed is told the same",
+    async (_, how, takenBack) => {
+      const w = await world(`sweep-after-${how.replace(" ", "-")}`, {
+        maxMs: 100,
+        pollMs: 10,
+      });
+      await suspension(
+        w.call("computer_request_help", { reason: "Sign in" }, "w6"),
+      );
+      w.computer.handBack("req-w6");
+      let asked: (() => Promise<boolean>) | undefined;
+      const sweep = createComputerWaitSweep({
+        store: w.store,
+        gateway: w.computer.gateway as never,
+        resume: async (wait) => {
+          asked = stoppedFromHere(w.tenant);
+          expect(await asked()).toBe(false);
+          if (how === "breaks") throw new Error("the model is down");
+          if (how === "is cut") await w.store.finish(wait.id);
+        },
+        log: () => undefined,
+      });
+      await Promise.all(await sweep.tick());
+      expect(await runAsTenant(w.tenant, async () => await asked?.())).toBe(
+        takenBack,
+      );
+    },
+  );
 
   test("a computer that cannot be reached is not an answer and not a failed try", async () => {
     const w = await world("sweep-offline", { maxMs: 100, pollMs: 10 });

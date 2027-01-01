@@ -416,10 +416,16 @@ export function createComputerWaitSweep(deps: {
             await deps.store.release(wait.id);
             return;
           }
+          // Reading the computer takes a while, and so does making the Bot ready: the wait may have been
+          // ended in the meantime, and its person told that it does not go on. So it is asked again then.
+          let before: boolean | undefined;
+          const ended = async () => before ?? !(await deps.store.held(wait.id));
+          // Closed from here it has not been ended: what the turn still writes down after that, its card
+          // above all, is told how it was before.
+          const closing = async () => {
+            before = await ended().catch(() => false);
+          };
           try {
-            // Reading the computer takes a while, and so does making the Bot ready: the wait may have been
-            // ended in the meantime, and its person told that it does not go on. So it is asked again then.
-            const ended = async () => !(await deps.store.held(wait.id));
             if (await ended()) return;
             const { result } = reading;
             await withWorkSignIn(
@@ -428,9 +434,11 @@ export function createComputerWaitSweep(deps: {
               () => deps.resume(wait, JSON.stringify(result)),
               ended,
             );
+            await closing();
             await deps.store.finish(wait.id);
             carriedOn(wait.id);
           } catch (error) {
+            await closing();
             // Another turn has the conversation: nothing ran, and it is no failed try.
             if (conversationBusy(error)) {
               await deps.store.release(wait.id);

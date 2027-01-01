@@ -83,7 +83,6 @@ const PAGE_PREFIX = `${PREFIX}${encodeURIComponent(`page-${page}`)}:`;
 const holding = new Set<string>();
 const listeners = new Set<() => void>();
 let reporting: ReturnType<typeof setInterval> | undefined;
-let watched: Window | undefined;
 
 function storage(): Storage | null {
   try {
@@ -216,16 +215,18 @@ export function watchUnsent(listener: () => void): () => void {
   };
 }
 
-/** 第一次用到时挂上：别的窗口改了要知道，这一页要走时把拿着的放下。 */
+/** 别的窗口改了要知道，这一页要走时把拿着的放下。每次用到都挂一遍：同一个函数，浏览器只认一次。 */
 function settleIn(): void {
-  if (typeof window === "undefined" || watched === window) return;
-  watched = window;
-  window.addEventListener("storage", (event) => {
-    if (event.key === null || event.key.startsWith(PREFIX)) changed();
-  });
-  window.addEventListener("pagehide", () => letGo(LEFT_BEHIND_REASON));
-  onSessionEvent(() => letGo(DISCONNECTED_UNSENT_REASON));
+  if (typeof window === "undefined") return;
+  window.addEventListener("storage", onStorage);
+  window.addEventListener("pagehide", onPageHide);
+  onSessionEvent(onSession);
 }
+const onStorage = (event: StorageEvent) => {
+  if (event.key === null || event.key.startsWith(PREFIX)) changed();
+};
+const onPageHide = () => letGo(LEFT_BEHIND_REASON);
+const onSession = () => letGo(DISCONNECTED_UNSENT_REASON);
 
 /**
  * 这一页要走了：排着队的不会再自己发出去，正在发的没人等回音了。都放下，下次打开这段对话时列出来。整页离开时
