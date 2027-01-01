@@ -2,7 +2,12 @@ import { type AuditInitiator, PERSON_INITIATOR } from "../audit";
 import { workingSince } from "../tenant/working-since";
 import { acceptedSince } from "../threads/stopped-runs";
 import { runEndsWithAccount } from "../xiongbao-account/sign-in";
-import { mintedAt, mintRunAssertion, readRunAssertion } from "./callback-token";
+import {
+  mintedAt,
+  mintRunAssertion,
+  readApprovedRunAssertion,
+  readRunAssertion,
+} from "./callback-token";
 
 /**
  * What the deployment tells a remote Bot about the run it is starting.
@@ -51,6 +56,28 @@ export const createRunSigner =
         { ...hop, ...ends, acceptedAt },
         encryptionKey,
         minted,
+      );
+    }
+    /*
+     * A hop's turn going on after its person took longer than those ten minutes to answer. Signed as of
+     * now, or the Bot's calls would be refused; still that hop's, or what it asks next belongs to no
+     * conversation (`approvals/signed-run.ts`); and still judged by when the hop was accepted.
+     */
+    const late = previous
+      ? null
+      : readApprovedRunAssertion(previousAssertion, encryptionKey);
+    if (late?.handoff && late.botId === botId && late.actorId === actorId) {
+      const { endsWithAccount: _of, ...hop } = late;
+      return mintRunAssertion(
+        {
+          ...hop,
+          ...ends,
+          acceptedAt: Math.min(
+            hop.acceptedAt ?? mintedAt(previousAssertion, encryptionKey),
+            since ?? Number.POSITIVE_INFINITY,
+          ),
+        },
+        encryptionKey,
       );
     }
     const acceptedAt = acceptedSince(runId) ?? workingSince(actorId);

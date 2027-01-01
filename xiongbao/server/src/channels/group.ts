@@ -3376,6 +3376,8 @@ export function createGroupConversations(deps: {
     via?: "device_acp";
     /** This server's own fixed words, under this id: nothing of anybody's to ask before sharing. */
     fixed?: string;
+    /** `HandoffWork.answerId`. */
+    answerId?: string;
   }): Promise<boolean> {
     const thread = await deps.store.threadRow(input.threadId);
     if (
@@ -3412,6 +3414,7 @@ export function createGroupConversations(deps: {
       text: string;
       via?: "device_acp";
       fixed?: string;
+      answerId?: string;
     },
     thread: { channelId: string; agentId: string },
     owner: string,
@@ -3419,7 +3422,9 @@ export function createGroupConversations(deps: {
     const id =
       input.fixed ??
       `handoff:${createHash("sha256")
-        .update(`${input.threadId}\n${input.agentId}\n${input.text}`)
+        .update(
+          `${input.threadId}\n${input.agentId}\n${input.text}${input.answerId ? `\n${input.answerId}` : ""}`,
+        )
         .digest("hex")
         .slice(0, 32)}`;
     const publishGuard: GroupPublishGuard = {

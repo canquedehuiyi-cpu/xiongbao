@@ -77,6 +77,7 @@ import { DEFAULT_MAX_ATTEMPTS, type WorkQueue } from "../work/queue";
 import {
   ACTION_CUT_REASONS,
   AccountCutError,
+  forEveryone,
   STARTED_TURN_CUT_REASONS,
 } from "../xiongbao-account/sign-in";
 import {
@@ -875,12 +876,20 @@ export function createApprovalResumeTick(deps: {
                 });
               }
               if (!source && !waitingOn) {
+                /*
+                 * What was done is on record in the colleague's own thread alone. Told only to have it go
+                 * on, whoever asked would have all of it done again, so this says what became of the action.
+                 */
                 const text =
                   failure === undefined
                     ? outcome.replyText && replyShown(outcome)
                     : failedAfterStart instanceof AccountCutError
                       ? failure
-                      : CONTINUATION_FAILED;
+                      : forEveryone(
+                          STARTED_TURN_CUT_REASONS[
+                            actionBecame({ ...request, result })
+                          ],
+                        );
                 if (text)
                   await tell("asker", async () =>
                     deps.tellAsker?.({
