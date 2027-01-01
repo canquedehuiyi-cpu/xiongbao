@@ -13,6 +13,7 @@ import {
   approvalRequestOptions,
   decideApproval,
 } from "@/lib/approvals";
+import { atOnce } from "@/lib/at-once";
 
 /**
  * Spec A8: a card waiting on a person's approval is answered on the board itself, and the card moves
@@ -150,15 +151,17 @@ export function useApprovalDecision() {
    */
   const [failure, setFailure] = useState<Error | null>(null);
   const mutation = useMutation({
-    mutationFn: async (input: {
-      approvalId: string;
-      decision: BoardAnswer;
-      response?: string;
-    }): Promise<void> => {
-      if (input.decision === "answer")
-        await answerPersonQuestion(input.approvalId, input.response ?? "");
-      else await decideApproval(input.approvalId, input.decision);
-    },
+    ...atOnce(
+      async (input: {
+        approvalId: string;
+        decision: BoardAnswer;
+        response?: string;
+      }): Promise<void> => {
+        if (input.decision === "answer")
+          await answerPersonQuestion(input.approvalId, input.response ?? "");
+        else await decideApproval(input.approvalId, input.decision);
+      },
+    ),
     // A decision is not replayable: a lost response may still have landed.
     retry: false,
     onMutate: async (input) => ({

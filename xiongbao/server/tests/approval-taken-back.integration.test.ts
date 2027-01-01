@@ -287,7 +287,8 @@ async function world(name: string, queued = true) {
   /** The employee wants to run the command, is asked about it, and the person says yes. */
   const approved = async (
     asker: AuditInitiator = PERSON_INITIATOR,
-    decision: "allow_once" | "deny" = "allow_once",
+    /** What they say, or what happens before they allow it. */
+    decision: "allow_once" | "deny" | (() => Promise<void>) = "allow_once",
     byApp:
       | boolean
       | "host"
@@ -378,7 +379,15 @@ async function world(name: string, queued = true) {
     );
     if (!id) throw new Error("no approval");
     decided.push(id);
-    await as(() => approvals.decide(tenant, id, decision, "web"));
+    if (typeof decision === "function") await decision();
+    await as(() =>
+      approvals.decide(
+        tenant,
+        id,
+        decision === "deny" ? "deny" : "allow_once",
+        "web",
+      ),
+    );
     return id;
   };
   const said: string[] = [];
@@ -1146,6 +1155,27 @@ test("approved for an app on one computer, and another chosen in the settings: n
   expect(here.sent).toEqual([]);
   expect(here.continued).toHaveLength(1);
 });
+
+for (const how of ["later", "new"] as const)
+  test(`approved for an app on a computer removed since it was asked about, then ${how === "later" ? "「暂不」" : "they go on with another"}, and the first is paired again: not carried out`, async () => {
+    const here = await world(`removed-first-${how}`);
+    await here.back.choose("old");
+    const id = await here.approved(
+      PERSON_INITIATOR,
+      () => here.back.removed("old"),
+      "local_app",
+    );
+    await settle(5);
+    if (how === "later") await here.back.later();
+    else await here.back.goesOn("new", true);
+    await here.back.pairedAgain("old");
+    await here.back.choose("old");
+    await here.turnComes(id, { machine: "workspace" });
+    expect(here.sent).toEqual([]);
+    expect(here.said).toEqual([
+      notDone(WHY[how === "later" ? "later" : "moved"]),
+    ]);
+  });
 
 test("one computer per person, refused or already done when the computer is removed: the turn goes on with what became of the step", async () => {
   const no = await world("removed-refused");

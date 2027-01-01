@@ -4,6 +4,7 @@ import {
   queryOptions,
 } from "@tanstack/react-query";
 import { agentKeys } from "@/lib/agents/queries";
+import { atOnce } from "@/lib/at-once";
 import {
   checkSession,
   currentPageUserId,
@@ -124,17 +125,19 @@ export type TeamBotConsentDecision =
 
 export function teamBotConsentMutationOptions() {
   return mutationOptions({
-    mutationFn: async (input: {
-      botId: string;
-      serverId: string;
-      decision: TeamBotConsentDecision;
-    }) => {
-      await client(path(input.botId, "/consents"), {
-        method: "POST",
-        body: { serverId: input.serverId, decision: input.decision },
-        fallback: "你的回答没能保存。",
-      });
-    },
+    ...atOnce(
+      async (input: {
+        botId: string;
+        serverId: string;
+        decision: TeamBotConsentDecision;
+      }) => {
+        await client(path(input.botId, "/consents"), {
+          method: "POST",
+          body: { serverId: input.serverId, decision: input.decision },
+          fallback: "你的回答没能保存。",
+        });
+      },
+    ),
   });
 }
 
@@ -213,13 +216,13 @@ function refreshConsentsIfSameSession(
  */
 export function revokeTeamBotConsentMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    mutationFn: async (input: { serverId: string; botId?: string }) => {
+    ...atOnce(async (input: { serverId: string; botId?: string }) => {
       await writeConsentChange("/api/team-bots/consents/revoke", {
         method: "POST",
         body: input,
         fallback: "没能撤销，请再试一次。",
       });
-    },
+    }),
     onSettled: (_data, error) =>
       refreshConsentsIfSameSession(queryClient, error),
   });
@@ -228,13 +231,13 @@ export function revokeTeamBotConsentMutationOptions(queryClient: QueryClient) {
 /** Take back every answer for an app at once, an unused "once" too: all of them or, when it fails, none. */
 export function revokeAppConsentsMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    mutationFn: async (serverIds: readonly string[]) => {
+    ...atOnce(async (serverIds: readonly string[]) => {
       await writeConsentChange("/api/team-bots/consents/revoke-app", {
         method: "POST",
         body: { serverIds },
         fallback: "没能撤销，这些授权都还有效。请再试一次。",
       });
-    },
+    }),
     onSettled: (_data, error) =>
       refreshConsentsIfSameSession(queryClient, error),
   });
@@ -242,12 +245,12 @@ export function revokeAppConsentsMutationOptions(queryClient: QueryClient) {
 
 export function clearTeamBotConsentsMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    mutationFn: async () => {
+    ...atOnce(async () => {
       await writeConsentChange("/api/team-bots/consents", {
         method: "DELETE",
         fallback: "你给共享员工的授权没能清除。",
       });
-    },
+    }),
     onSettled: (_data, error) =>
       refreshConsentsIfSameSession(queryClient, error),
   });

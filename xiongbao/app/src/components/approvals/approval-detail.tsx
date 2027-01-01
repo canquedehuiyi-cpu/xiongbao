@@ -21,6 +21,7 @@ import {
   decideApproval,
   decidedElsewhereWords,
 } from "@/lib/approvals";
+import { atOnce } from "@/lib/at-once";
 import { currentUserQueryOptions } from "@/lib/auth/queries";
 import { cn } from "@/lib/utils";
 import { ApprovalContent } from "./approval-content";
@@ -62,7 +63,7 @@ function OneApproval({ id }: { id: string }) {
   const me = useQuery(currentUserQueryOptions());
   const [answered, setAnswered] = useState<AcpChoice | null>(null);
   const decision = useMutation({
-    mutationFn: (choice: AcpChoice) => decideApproval(id, choice),
+    ...atOnce((choice: AcpChoice) => decideApproval(id, choice)),
     onSuccess: (_, choice) => {
       setAnswered(choice);
       return cache.invalidateQueries({ queryKey: ["approvals"] });
