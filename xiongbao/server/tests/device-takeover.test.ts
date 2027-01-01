@@ -14,6 +14,7 @@ import {
 import type { ActionPolicy } from "../src/computer/policy";
 import { createRunnerTransport } from "../src/computer/runner-transport";
 import { createInMemorySnapshotStore } from "../src/computer/snapshot-store";
+import { readHandoff } from "../src/computer/waits";
 import {
   createDeviceChannel,
   type DeviceChannel,
@@ -70,6 +71,8 @@ function answeringSocket(
             url: "https://example.test/",
             title: "Example",
             text: "",
+            snapshotId: 1,
+            elements: [],
           },
         });
       });
@@ -661,4 +664,55 @@ test("taking the wheel unasked takes that of the computer on the page; the Bot's
   );
   expect(mine.device?.deviceId).toBe("laptop-1");
   expect(mine.request?.id).toBe(onLaptop);
+});
+
+test("the page a person hands back is read on the computer they left it on, wherever the Bot is by then", async () => {
+  const h = await twoComputers();
+  const onLaptop = await h.ask(laptop, "call-a");
+  await h.gateway.takeControl(seat("bot-1"), ACTOR, onLaptop);
+  await h.gateway.releaseControl(seat("bot-1"), ACTOR, onLaptop);
+  // Nothing remembers any more where the stopped turn works, or the page asks, which says no task.
+  h.moveTo(h.desktop);
+  const readOn = (deviceId: string) =>
+    h.framesOf(deviceId).filter(({ action }) => action === "snapshot").length;
+  const handoff = { id: onLaptop, reason: "登录" };
+  expect(await readHandoff(h.gateway, seat("bot-1"), handoff)).toMatchObject({
+    open: false,
+    result: { ok: true },
+  });
+  expect([readOn("laptop-1"), readOn("desktop-2")]).toEqual([1, 0]);
+  // What the Bot itself looks at is the page where it works.
+  await h.gateway.snapshot(seat("bot-1"));
+  expect([readOn("laptop-1"), readOn("desktop-2")]).toEqual([1, 1]);
+
+  // That computer taken off the list: no other one's page passes for it.
+  h.takeovers.removed(laptop);
+  const gone = await readHandoff(h.gateway, seat("bot-1"), handoff);
+  expect(gone).toMatchObject({
+    open: false,
+    result: { ok: false, handoffStatus: "interrupted" },
+  });
+  expect([readOn("laptop-1"), readOn("desktop-2")]).toEqual([1, 1]);
+});
+
+test("asked for on both at the same moment, the page stays with one of them", async () => {
+  const h = await twoComputers({ now: () => 1_000 });
+  await h.ask(laptop, "call-a");
+  await h.ask(h.desktop, "call-b");
+  const first = await h.shown();
+  for (let again = 0; again < 3; again += 1)
+    expect(await h.shown()).toEqual(first);
+});
+
+test("a computer taken off the list does not keep the page: the next one waited for is shown", async () => {
+  let clock = Date.parse("2026-11-04T08:00:00Z");
+  const h = await twoComputers({ now: () => clock });
+  const onLaptop = await h.ask(laptop, "call-a");
+  await h.gateway.takeControl(seat("bot-1"), ACTOR, onLaptop);
+  clock += 1_000;
+  await h.ask(h.desktop, "call-b");
+  expect(await h.shown()).toEqual(h.all("laptop-1"));
+  h.takeovers.removed(laptop);
+  expect(await h.shown()).toEqual(h.all("desktop-2"));
+  expect(h.takeovers.holder(laptop, "bot-1")).toBeNull();
 });

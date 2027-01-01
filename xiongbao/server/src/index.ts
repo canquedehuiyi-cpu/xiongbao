@@ -1009,6 +1009,7 @@ await startupLifecycle.run(async (startup) => {
    */
   const deviceStore = createDeviceStore(database, {
     onRevoked: (target) => deviceChannel.revoke(target),
+    onRemoved: (target) => deviceTakeovers.removed(target),
   });
 
   /*

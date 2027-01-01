@@ -531,7 +531,12 @@ export interface ComputerGateway {
     signal?: AbortSignal,
     viewerId?: string,
   ): Promise<ScreenshotResult>;
-  snapshot(seat: ComputerSeat, signal?: AbortSignal): Promise<SnapshotResult>;
+  /** `requestId`: the page as the person left it when they handed back, on the machine they did that on. */
+  snapshot(
+    seat: ComputerSeat,
+    signal?: AbortSignal,
+    requestId?: string,
+  ): Promise<SnapshotResult>;
   read(seat: ComputerSeat, signal?: AbortSignal): Promise<ReadResult>;
   navigate(
     seat: ComputerSeat,
@@ -1415,8 +1420,11 @@ export function createComputerGateway(
   async function snapshot(
     seat: ComputerSeat,
     signal?: AbortSignal,
+    requestId?: string,
   ): Promise<SnapshotResult> {
-    const base = await locate(seat);
+    // Not looked up by the task: it may have been so long that nothing remembers where that one works.
+    const handedBack = requestId ? await takeoverTarget(seat, requestId) : null;
+    const base = handedBack ? runnerAddress(handedBack) : await locate(seat);
     /*
      * Which run this is, asked before the page is drawn rather than after it.
      *

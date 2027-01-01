@@ -340,6 +340,8 @@ export function createDeviceStore(
   database: Database,
   options?: {
     onRevoked?: (target: { tenantId: string; deviceId: string }) => void;
+    /** Taken off the list by its person, and not merely paired again. */
+    onRemoved?: (target: { tenantId: string; deviceId: string }) => void;
   },
 ): DeviceStore {
   const revoke = (target: { tenantId: string; deviceId: string }) =>
@@ -662,7 +664,10 @@ export function createDeviceStore(
             deviceId: registeredDevices.deviceId,
           }),
       );
-      if (removed) revoke({ tenantId, deviceId: removed.deviceId });
+      if (removed) {
+        revoke({ tenantId, deviceId: removed.deviceId });
+        options?.onRemoved?.({ tenantId, deviceId: removed.deviceId });
+      }
       return Boolean(removed);
     },
   };
