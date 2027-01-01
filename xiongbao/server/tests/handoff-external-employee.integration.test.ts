@@ -2695,12 +2695,14 @@ const disables = async (id: string) => {
 /** And lets its person back in: what waited is void, and who is to hear so is told. */
 const letsBackIn = async (id: string) => {
   expect(await liftBan(database, id, "here")).toMatchObject({ heldBy: null });
-  await notices(id);
+  // What waits to be said may be looked for before what was dropped is told.
   await runAsTenant("platform", () =>
     database.execute(
       sql`select pg_notify(${WORK_OFFERED_TOPIC}, 'bot.message')`,
     ),
   );
+  await settle(300);
+  await notices(id);
 };
 const VOID = expect.stringMatching(/^账号停用过，停用前还没做完的活已经作废/);
 
@@ -2759,6 +2761,32 @@ test("the whole account is disabled while the work waits for its computer: void,
   expect(await here.turns()).toEqual(["cancelled"]);
   expect(here.computer.begun()).toBe(0);
 }, 60_000);
+
+for (const how of ["at work", "restarted", "queued"] as const)
+  test(`the whole account is disabled before the conversation could be told that the work goes on (${how}): that is not said once its person is back, only that it is void`, async () => {
+    const here = await scene(`disabled-untold-${how.replace(" ", "-")}`);
+    busy.add(here.threadId);
+    if (how !== "queued") await here.computer.connects();
+    await here.handsOver();
+    await until(async () => (await here.onItsWay()).length > 0);
+    await until(here.hopIsOver);
+    if (how === "restarted") await here.computer.serverRestarts();
+    await disables(here.id);
+    busy.delete(here.threadId);
+    await settle(300);
+    expect(await here.reads()).toEqual([]);
+    await letsBackIn(here.id);
+    await here.wasAWhileAgo();
+    await bringsOwed();
+    await until(async () => (await here.reads()).length > 0);
+    await allSaid(here);
+    expect(await here.reads()).toEqual([
+      how === "queued"
+        ? expect.stringMatching(/^账号停用过，交给小码的这件活还没开始就作废了/)
+        : VOID,
+    ]);
+    expect(await here.cards()).toEqual(["failed"]);
+  }, 60_000);
 
 test("the work is done, and the whole account is disabled before its answer is read: it is there once its person is back", async () => {
   const here = await longWork("disabled-done");

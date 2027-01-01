@@ -1775,6 +1775,17 @@ async function voidQueue(
       payload: workItems.payload,
     });
 
+  // That an external employee goes on with it (`endsOwingFrom`, agents/handoff-wiring.ts) is not true any more.
+  // What came of it is owed still, and said in its place.
+  await tx
+    .update(workItems)
+    .set(ended)
+    .where(
+      and(
+        waiting(userId, { "bot.message": DEFAULT_MAX_ATTEMPTS }),
+        sql`${workItems.payload}->>'owes' is not null`,
+      ),
+    );
   await tx
     .update(workItems)
     .set({ runAt: now, updatedAt: now })
