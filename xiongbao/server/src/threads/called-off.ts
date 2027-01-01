@@ -101,12 +101,17 @@ type Handle = Pick<Database, "execute">;
  * the work queue: nobody claims it.
  */
 const TAKEN_BACK = "work.taken-back";
-/** What an entry counts for: an employee, a conversation, a turn, what a computer is for in one, or what arranges work. */
+/**
+ * What an entry counts for: an employee, a conversation, a turn, or what arranges work; and, from a
+ * conversation's card, what was last said of a computer there (`computer`), and when they last said 「暂不」 or
+ * went on with another than it had used (`left`), which going on with the same one again does not hide.
+ */
 type Scope =
   | `bot:${string}`
   | `thread:${string}`
   | `turn:${string}`
   | `computer:${string}`
+  | `left:${string}`
   | `goal:${string}`
   | `routine:${string}`
   | `automation:${string}`
@@ -335,8 +340,11 @@ export async function calledOff(
   const scopes: Scope[] = [`bot:${agentId}`, `thread:${threadId}`];
   for (const id of [runId, turn]) if (id) scopes.push(`turn:${id}`);
   // What they said on the computer's card a card asks about itself (`goesOn` in `devices/store.ts`).
+  // An approval does not say which computer it was given for: one they stayed with takes nothing of it back.
   if (about !== "speaking" && !work.noComputer)
-    scopes.push(`computer:${threadId}`);
+    scopes.push(
+      about === "approved" ? `left:${threadId}` : `computer:${threadId}`,
+    );
   const keys = scopes.map((scope) => sql`${keyOf(tenantId, scope)}`);
   const arranged =
     by && (about === "waiting" || about === "approved")

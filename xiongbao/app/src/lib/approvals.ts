@@ -5,6 +5,7 @@ import {
 } from "@tanstack/react-query";
 import { offersStandingRule as offersStandingRuleFor } from "@xiongbao/shared/standing-rule";
 import { TURN_TIME_LIMIT_MINUTES } from "@xiongbao/shared/turn-notices";
+import { atOnce } from "@/lib/at-once";
 import { botLifecycleKeys } from "@/lib/bot-lifecycle/queries";
 import { client } from "@/lib/client";
 import {
@@ -471,12 +472,12 @@ export const revokeConversationGrantMutationOptions = (
   queryClient: QueryClient,
 ) =>
   mutationOptions({
-    mutationFn: revokeConversationGrant,
+    ...atOnce(revokeConversationGrant),
     onSettled: settle(queryClient),
   });
 export const revokeApprovalRuleMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: revokeApprovalRule,
+    ...atOnce(revokeApprovalRule),
     onSettled: settle(queryClient),
   });
 export const teamApprovalSettingsMutationOptions = (queryClient: QueryClient) =>
@@ -509,8 +510,9 @@ export const revokeTeamApprovalRuleMutationOptions = (
 /** Allow once, for this conversation or always, deny, or "I did it myself" on one waiting action. */
 export const decideApprovalMutationOptions = (queryClient: QueryClient) =>
   mutationOptions({
-    mutationFn: ({ id, choice }: { id: string; choice: ApprovalDecision }) =>
+    ...atOnce(({ id, choice }: { id: string; choice: ApprovalDecision }) =>
       decideApproval(id, choice),
+    ),
     onSuccess: settle(queryClient),
   });
 /** Answer a question a Bot asked mid-run; the run resumes with the answer. */

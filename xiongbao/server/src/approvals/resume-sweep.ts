@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isOwnersMachineTool } from "@xiongbao/shared/local-tools";
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import {
   HeadlessToolSuspension,
@@ -54,6 +55,7 @@ import {
   type ApprovalResumeDependencies,
   type ApprovalService,
 } from "./service";
+import type { ApprovalAction } from "./types";
 
 /** What the person reads on an approved action that was not carried out because their access was revoked. */
 export const APPROVAL_ACCESS_REVOKED =
@@ -132,6 +134,24 @@ export type ResumablePipeline = {
 };
 
 /**
+ * Whether it is done on a computer of the person's, so that what they say about those is about it as well. With
+ * employees working on the deployment's computer (`workspace`), only some of their tools reach the person's.
+ */
+function onTheirComputer(
+  { toolRef, continuation }: ApprovalAction,
+  machine: "device" | "workspace" = "device",
+): boolean {
+  if (toolRef.startsWith("acp/")) return true;
+  // `approvalAction` strips `subject`, so real `host/` folder tools are told apart from a custom MCP
+  // connector named `host` (`mcp__host__*`) by `continuation.toolName` (`execute.ts`).
+  if (toolRef.startsWith("host/"))
+    return continuation?.toolName.startsWith("host_") === true;
+  return machine === "device"
+    ? toolRef.startsWith("computer_")
+    : isOwnersMachineTool(toolRef);
+}
+
+/**
  * One pass of the approval resume loop: claim a decided approval, carry it out, and pick the waiting
  * turn back up — a responsibility run, a group conversation or a routine run — then tell the channel.
  *
@@ -152,6 +172,8 @@ export function createApprovalResumeTick(deps: {
   approvalOwner: string;
   /** Only for tests. */
   leaseMs?: number;
+  /** Where the employees' computer tools work: on their owner's own computer, or on the deployment's. */
+  machine?: "device" | "workspace";
   approvalService: ApprovalService;
   executeApprovedAction: ApprovalResumeDependencies["execute"];
   database: Database;
@@ -822,16 +844,7 @@ export function createApprovalResumeTick(deps: {
                             threadId: action.threadId,
                             runId: action.continuation?.runId,
                             turn: action.continuation?.initiator?.resumed?.turn,
-                            // `approvalAction` strips `subject`, so real `host/` folder tools are told apart from a
-                            // custom MCP connector named `host` (`mcp__host__*`) by `continuation.toolName` (`execute.ts`).
-                            noComputer:
-                              !/^(?:computer_|acp\/)/.test(action.toolRef) &&
-                              !(
-                                action.toolRef.startsWith("host/") &&
-                                action.continuation?.toolName.startsWith(
-                                  "host_",
-                                )
-                              ),
+                            noComputer: !onTheirComputer(action, deps.machine),
                             by: arrangementOf(action.continuation?.initiator),
                           },
                           decidedAt,

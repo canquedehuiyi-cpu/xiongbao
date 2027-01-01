@@ -97,6 +97,8 @@ export function TeamBotConsentCard({
     onError: () => {
       answering.current = false;
       if (place) leaveToThem(place.toolCallId);
+      // The answer may have been kept and only its receipt lost: ask what stands.
+      void queryClient.invalidateQueries({ queryKey: teamBotConsentKeys.all });
     },
   });
   const consents = useQuery({

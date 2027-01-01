@@ -1927,6 +1927,7 @@ test("「停止」 that gets here only once the next turn has begun takes back t
   );
   await here.asks("echo next-too", { runId: next });
   here.comesOnline();
+  await poll(async () => (await queue.pending(here.target)) === 0);
   await here.asks("echo next-there", { runId: next });
   await poll(async () => (await queue.pending(here.target)) === 0);
   expect(here.ran).toEqual(["echo next", "echo next-too", "echo next-there"]);

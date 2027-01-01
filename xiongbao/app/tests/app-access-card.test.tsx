@@ -53,6 +53,7 @@ import { REFUSAL_MARKER } from "@/lib/plugins/tool-result";
 import { forgetSession } from "@/lib/session-memory";
 import { writeAppAccessRequestAnswer } from "../../shared/app-access-request";
 import { appAccess } from "./app-access-fixture";
+import { networkOf } from "./network";
 import { settleReactWork } from "./settle-react-work";
 
 /**
@@ -835,6 +836,70 @@ describe("carrying the task on once the app is ready", () => {
     expect(view.getByRole("button", { name: "连接 Gmail" })).toBeTruthy();
     // Looking again says nothing for the person.
     expect(view.asked).toHaveLength(1);
+  });
+
+  for (const [what, live, press] of [
+    ["an owner's", { state: "owner_grantable" }, "让这位员工使用 Gmail"],
+    ["a sign-in's", { state: "not_connected" }, "连接 Gmail"],
+  ] as const)
+    test(`${what} press with no network says so at once, and is not sent after 暂不 once there is one`, async () => {
+      servingNow({ live: appAccess(live) });
+      const network = networkOf(global.fetch);
+      global.fetch = network.fetch;
+      try {
+        const view = inConversation(
+          <AppAccessCard
+            place={{ toolCallId: nextId(), latest: true }}
+            prompt={prompt()}
+          />,
+        );
+        const allow = await view.findByRole("button", { name: press });
+        await network.goes();
+        fireEvent.click(allow);
+        expect((await view.findByRole("alert")).textContent).toBe(
+          "没有连上服务器，什么都没有改。请看一下网络，再试一次。",
+        );
+        fireEvent.click(view.getByRole("button", { name: "暂不使用 Gmail" }));
+        await view.findByText("先不用 Gmail，没有给出任何权限。");
+        await network.isBack();
+        expect(network.posts).toEqual([]);
+      } finally {
+        await network.restore();
+      }
+    });
+
+  test("while what they allowed is on its way, 暂不 waits for what comes of it", async () => {
+    const state = { live: appAccess({ state: "owner_grantable" }) };
+    servingNow(state);
+    const reads = global.fetch;
+    const given = Promise.withResolvers<Response>();
+    global.fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+      init?.method === "POST"
+        ? given.promise
+        : reads(input, init)) as unknown as typeof fetch;
+    const view = inConversation(
+      <AppAccessCard
+        place={{ toolCallId: nextId(), latest: true }}
+        prompt={prompt()}
+      />,
+    );
+    fireEvent.click(
+      await view.findByRole("button", { name: "让这位员工使用 Gmail" }),
+    );
+    await view.findByRole("button", { name: "正在允许…" });
+    const skip = view.getByRole("button", { name: "暂不使用 Gmail" });
+    await waitFor(() => expect(skip).toHaveProperty("disabled", true));
+    fireEvent.click(skip);
+    expect(view.asked).toEqual([]);
+    given.resolve(Response.json({ error: "没能交给它。" }, { status: 500 }));
+    await view.findByRole("alert");
+    await waitFor(() => expect(skip).toHaveProperty("disabled", false));
+    fireEvent.click(skip);
+    expect(view.asked).toEqual([goWithoutMessage("Gmail")]);
+    // 连点两下「重新选择」，第二下落不到最右边的「允许」上：它在这一行的最左边。
+    const again = view.getByRole("button", { name: "重新选择" });
+    expect(again.previousElementSibling).toBeNull();
+    expect(again.parentElement?.className).not.toContain("justify-end");
   });
 
   test("暂不 after 重新选择 sends again only when definitely unsent, never when already sent or unknown", async () => {

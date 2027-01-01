@@ -17,6 +17,7 @@ import { runAsTenant } from "../tenant/context";
 import { stillStands, type WatchedTurn } from "../threads/last-turn";
 import type { DispatchTarget } from "./channel";
 import { dropWaiting, giveUpWaiting } from "./queue";
+import type { DeviceCandidate } from "./selection";
 
 /**
  * Devices and the pairing that admits one (ticket 016).
@@ -507,10 +508,29 @@ const record = (row: {
     reportedApps(row.apps) ?? [],
     trustedAppRefs(row.trustedAppRefs),
   ),
+  online: present(row).online,
+});
+
+const present = (row: { deviceId: string; lastSeenAt: Date | null }) => ({
+  deviceId: row.deviceId,
   online:
     row.lastSeenAt !== null &&
     Date.now() - row.lastSeenAt.getTime() < OFFLINE_AFTER_MS,
 });
+
+/** A person's computers, most recently seen first, and which one they chose. */
+const machinesOf = async (
+  handle: Pick<Database, "select">,
+  tenantId: string,
+) => {
+  const rows = await handle
+    .select({ device: registeredDevices, chosen: CHOSEN })
+    .from(registeredDevices)
+    .leftJoin(users, eq(users.id, registeredDevices.tenantId))
+    .where(eq(registeredDevices.tenantId, tenantId))
+    .orderBy(desc(registeredDevices.lastSeenAt));
+  return { machines: rows.map((row) => row.device), chosen: rows[0]?.chosen };
+};
 
 const withTrust = (
   apps: DeviceApp[],
@@ -526,6 +546,12 @@ export function createDeviceStore(
     onGivenUp?: (computers: DispatchTarget[]) => void;
     /** The person goes on with this computer, in a conversation with these employees. */
     onMoved?: (agentIds: string[], target: DispatchTarget) => void;
+    /** Where each employee keeps to a computer of its own: the one it uses now, of these. */
+    usedBy?: (
+      agentId: string,
+      tenantId: string,
+      machines: DeviceCandidate[],
+    ) => string | undefined;
   },
 ): DeviceStore {
   const revoke = (target: { tenantId: string; deviceId: string }) =>
@@ -693,16 +719,10 @@ export function createDeviceStore(
     },
 
     async list(tenantId) {
-      const rows = await runAsTenant(tenantId, () =>
-        database
-          .select({ device: registeredDevices, chosen: CHOSEN })
-          .from(registeredDevices)
-          .leftJoin(users, eq(users.id, registeredDevices.tenantId))
-          .where(eq(registeredDevices.tenantId, tenantId))
-          .orderBy(desc(registeredDevices.lastSeenAt)),
+      const { machines, chosen } = await runAsTenant(tenantId, () =>
+        machinesOf(database, tenantId),
       );
-      const machines = rows.map((row) => row.device);
-      const used = computerInUse(machines, rows[0]?.chosen);
+      const used = computerInUse(machines, chosen);
       return machines.map((each) => record({ ...each, inUse: each === used }));
     },
 
@@ -762,12 +782,21 @@ export function createDeviceStore(
               : undefined;
           });
           if (answer !== "yes") return { answer, givenUp: [], agentIds: [] };
+          const asked = await threadsIn(transaction, tenantId, conversation);
+          const { machines, chosen } = await machinesOf(transaction, tenantId);
+          const used = (agentId: string) =>
+            going.choose
+              ? computerInUse(machines, chosen)?.deviceId
+              : options?.usedBy?.(agentId, tenantId, machines.map(present));
+          const same = asked
+            .filter((thread) => used(thread.agentId) === deviceId)
+            .map((thread) => thread.id);
           if (going.choose) await pick(transaction, tenantId, deviceId);
           // It is done on this one now: not on the one it waited for as well, when that comes back.
-          const asked = await threadsIn(transaction, tenantId, conversation);
           const givenUp = await giveUpWaiting(transaction, tenantId, {
             cardIn: asked.map((thread) => thread.id),
             deviceId,
+            same,
           });
           return {
             answer,

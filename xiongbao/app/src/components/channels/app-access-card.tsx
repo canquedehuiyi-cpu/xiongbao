@@ -1,4 +1,9 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import type { ConnectPrompt } from "@xiongbao/shared/connect-prompt";
 import { useRef, useState } from "react";
 import {
@@ -10,6 +15,7 @@ import { PluginLogo } from "@/components/plugins/plugin-logo";
 import { Button } from "@/components/ui/button";
 import { agentQueryOptions } from "@/lib/agents/queries";
 import { type AppAccess, botAppQueryOptions } from "@/lib/app-access/queries";
+import { ALLOWING } from "@/lib/at-once";
 import { useDeclaredBotId } from "@/lib/copilot/active-bot";
 import {
   actedOnCard,
@@ -193,6 +199,8 @@ function LiveAppAccessCard({
   const [declined, setDeclined] = useState(false);
   /** 「暂不」以后替他说过的那一句：只有确定没发出去才允许重试，避免点「重新选择」再点「暂不」或连点时重复发送。 */
   const toldWithout = useRef(false);
+  /** 「允许」还在路上时不能说「没有给出任何权限」：等它有了结果再选。 */
+  const allowing = useIsMutating({ mutationKey: ALLOWING }) > 0;
   const scope = access ? appAccessScope(access, edition) : null;
   const decline = () => {
     setDeclined(true);
@@ -258,13 +266,18 @@ function LiveAppAccessCard({
         </div>
       </div>
       {access && access.state !== "ready" && declined ? (
-        <div className="flex flex-wrap items-center justify-end gap-2">
+        // 「重新选择」在最左边：点开以后「允许」在最右边，连点两下不会点到它。
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            onClick={() => setDeclined(false)}
+            size="sm"
+            variant="outline"
+          >
+            重新选择
+          </Button>
           <p className="text-muted-foreground text-sm" role="status">
             先不用 {name}，没有给出任何权限。
           </p>
-          <Button onClick={() => setDeclined(false)} size="sm" variant="ghost">
-            重新选择
-          </Button>
         </div>
       ) : access && access.state !== "ready" ? (
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -272,6 +285,7 @@ function LiveAppAccessCard({
           {scope ? (
             <Button
               aria-label={`暂不使用 ${name}`}
+              disabled={allowing}
               onClick={decline}
               size="sm"
               variant="ghost"

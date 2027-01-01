@@ -1,5 +1,6 @@
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
-import { type ClientOptions, client, RequestError } from "@/lib/client";
+import { atOnce, reached } from "@/lib/at-once";
+import { client } from "@/lib/client";
 import { sidebarKeys } from "@/lib/threads/sidebar";
 import { deviceKeys } from "./queries";
 
@@ -11,35 +12,21 @@ export type PairingCode = {
 
 export function mintPairCodeMutationOptions() {
   return mutationOptions({
-    mutationFn: (): Promise<PairingCode> =>
-      client("/api/devices/pair", {
-        method: "POST",
-        fallback: "没能生成配对码。",
-      }).then(async (response) => {
-        const body = (await response.json()) as {
-          code: string;
-          expiresAt: string;
-        };
-        return { code: body.code, expiresAt: body.expiresAt };
-      }),
+    ...atOnce(
+      (): Promise<PairingCode> =>
+        client("/api/devices/pair", {
+          method: "POST",
+          fallback: "没能生成配对码。",
+        }).then(async (response) => {
+          const body = (await response.json()) as {
+            code: string;
+            expiresAt: string;
+          };
+          return { code: body.code, expiresAt: body.expiresAt };
+        }),
+    ),
   });
 }
-
-/** 断网时浏览器自己的话是英文的（「Failed to fetch」），换成人看得懂的；服务器说的照原样。 */
-const reached = async (path: string, options: ClientOptions) => {
-  // 发出去以前就没有网。发出去以后才断的，服务器也许已经照办，不能说「什么都没有改」。
-  const offline = !navigator.onLine;
-  try {
-    return await client(path, options);
-  } catch (failed) {
-    if (failed instanceof RequestError) throw failed;
-    if (offline)
-      throw new Error("没有连上服务器，什么都没有改。请看一下网络，再试一次。");
-    throw failed instanceof Error && failed.name === "TimeoutError"
-      ? new Error("服务器一直没有回应，不知道改过来没有。请再试一次。")
-      : new Error("和服务器的连接断了，不知道改过来没有。请再试一次。");
-  }
-};
 
 /** A card in a conversation that asks for a computer, as the server keeps it: see {@link sayOnCard}. */
 type OnCard = { card: string; conversation?: string | undefined };
@@ -70,12 +57,14 @@ export async function chooseDevice(
   id: string,
   going?: GoingOn,
 ): Promise<"yes" | "gone" | "theirs"> {
-  const answer = await reached(`/api/devices/${encodeURIComponent(id)}/use`, {
-    method: "POST",
-    ...(going ? { body: going } : {}),
-    signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
-    fallback: "没能换到这台电脑，请再试一次。",
-  });
+  const answer = await reached(() =>
+    client(`/api/devices/${encodeURIComponent(id)}/use`, {
+      method: "POST",
+      ...(going ? { body: going } : {}),
+      signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
+      fallback: "没能换到这台电脑，请再试一次。",
+    }),
+  );
   if (answer.status === 204) return "yes";
   const said: unknown = await answer.json().catch(() => null);
   return (said as { not?: unknown } | null)?.not === "gone" ? "gone" : "theirs";
@@ -122,28 +111,23 @@ const refreshDevices = (queryClient: QueryClient) =>
     queryClient.invalidateQueries({ queryKey: sidebarKeys.all }),
   ]);
 
-/** 断网时马上说没有连上，不攒到有网以后再发：那时本人也许已经点了取消。 */
-const NOT_LATER = { networkMode: "always" } as const;
-
 export function chooseDeviceMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    ...NOT_LATER,
-    mutationFn: async (id: string): Promise<void> => {
+    ...atOnce(async (id: string): Promise<void> => {
       await chooseDevice(id);
-    },
+    }),
     onSettled: () => refreshDevices(queryClient),
   });
 }
 
 export function removeDeviceMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    ...NOT_LATER,
-    mutationFn: async (id: string): Promise<void> => {
-      await reached(`/api/devices/${encodeURIComponent(id)}`, {
+    ...atOnce(async (id: string): Promise<void> => {
+      await client(`/api/devices/${encodeURIComponent(id)}`, {
         method: "DELETE",
         fallback: "这台设备没能移除。",
       });
-    },
+    }),
     onSuccess: () => refreshDevices(queryClient),
   });
 }
@@ -188,7 +172,7 @@ export function setDeviceAppTrustMutationOptions(
   id: string,
 ) {
   return mutationOptions({
-    mutationFn: async (input: { ref: string; trusted: boolean }) => {
+    ...atOnce(async (input: { ref: string; trusted: boolean }) => {
       const response = await client(
         `/api/devices/${encodeURIComponent(id)}/apps/${encodeURIComponent(input.ref)}/trust`,
         {
@@ -200,7 +184,7 @@ export function setDeviceAppTrustMutationOptions(
       return response.json() as Promise<{
         app: { ref: string; name: string; trustReadOnly: boolean };
       }>;
-    },
+    }),
     onSuccess: () =>
       queryClient.invalidateQueries({ queryKey: deviceKeys.all }),
   });

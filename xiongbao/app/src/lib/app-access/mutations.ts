@@ -1,4 +1,5 @@
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
+import { ALLOWING, atOnce } from "@/lib/at-once";
 import { client } from "@/lib/client";
 import { pluginKeys } from "@/lib/plugins/queries";
 import type { AppAccessRequest } from "./queries";
@@ -21,17 +22,19 @@ const refresh = (queryClient: QueryClient) =>
  */
 export function requestAppAccessMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    mutationFn: async (variables: {
-      agentId: string;
-      app: string;
-    }): Promise<{ request: AppAccessRequest; created: boolean }> => {
-      const response = await client("/api/plugins/access-requests", {
-        method: "POST",
-        body: variables,
-        fallback: FALLBACK,
-      });
-      return response.json();
-    },
+    ...atOnce(
+      async (variables: {
+        agentId: string;
+        app: string;
+      }): Promise<{ request: AppAccessRequest; created: boolean }> => {
+        const response = await client("/api/plugins/access-requests", {
+          method: "POST",
+          body: variables,
+          fallback: FALLBACK,
+        });
+        return response.json();
+      },
+    ),
     onSettled: () => refresh(queryClient),
   });
 }
@@ -41,15 +44,17 @@ export function cancelAppAccessRequestMutationOptions(
   queryClient: QueryClient,
 ) {
   return mutationOptions({
-    mutationFn: (id: string): Promise<AppAccessRequest> =>
-      client(
-        `/api/plugins/access-requests/${encodeURIComponent(id)}`,
-        "request",
-        {
-          method: "DELETE",
-          fallback: "申请没能撤回。",
-        },
-      ),
+    ...atOnce(
+      (id: string): Promise<AppAccessRequest> =>
+        client(
+          `/api/plugins/access-requests/${encodeURIComponent(id)}`,
+          "request",
+          {
+            method: "DELETE",
+            fallback: "申请没能撤回。",
+          },
+        ),
+    ),
     onSettled: () => refresh(queryClient),
   });
 }
@@ -63,24 +68,26 @@ export function approveAppAccessRequestMutationOptions(
   queryClient: QueryClient,
 ) {
   return mutationOptions({
-    mutationFn: async (variables: {
-      id: string;
-      refs?: string[];
-    }): Promise<{
-      request: AppAccessRequest;
-      enabled: boolean;
-      granted: string[];
-    }> => {
-      const response = await client(
-        `/api/plugins/access-requests/${encodeURIComponent(variables.id)}/approve`,
-        {
-          method: "POST",
-          ...(variables.refs ? { body: { refs: variables.refs } } : {}),
-          fallback: "申请没能批准。",
-        },
-      );
-      return response.json();
-    },
+    ...atOnce(
+      async (variables: {
+        id: string;
+        refs?: string[];
+      }): Promise<{
+        request: AppAccessRequest;
+        enabled: boolean;
+        granted: string[];
+      }> => {
+        const response = await client(
+          `/api/plugins/access-requests/${encodeURIComponent(variables.id)}/approve`,
+          {
+            method: "POST",
+            ...(variables.refs ? { body: { refs: variables.refs } } : {}),
+            fallback: "申请没能批准。",
+          },
+        );
+        return response.json();
+      },
+    ),
     onSettled: () => refresh(queryClient),
   });
 }
@@ -93,20 +100,23 @@ export function approveAppAccessRequestMutationOptions(
  */
 export function approveBotAppMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    mutationFn: async (variables: {
-      agentId: string;
-      app: string;
-    }): Promise<{
-      request: AppAccessRequest;
-      enabled: boolean;
-      granted: string[];
-    }> => {
-      const response = await client(
-        `/api/plugins/for/${encodeURIComponent(variables.agentId)}/apps/${encodeURIComponent(variables.app)}/approve`,
-        { method: "POST", fallback: "没能打开这个应用。请再试一次。" },
-      );
-      return response.json();
-    },
+    mutationKey: ALLOWING,
+    ...atOnce(
+      async (variables: {
+        agentId: string;
+        app: string;
+      }): Promise<{
+        request: AppAccessRequest;
+        enabled: boolean;
+        granted: string[];
+      }> => {
+        const response = await client(
+          `/api/plugins/for/${encodeURIComponent(variables.agentId)}/apps/${encodeURIComponent(variables.app)}/approve`,
+          { method: "POST", fallback: "没能打开这个应用。请再试一次。" },
+        );
+        return response.json();
+      },
+    ),
     onSettled: () => refresh(queryClient),
   });
 }
@@ -130,7 +140,8 @@ export async function giveBotApp(variables: {
 /** One press of "Let it use your Gmail", on the card or a Bot's page. */
 export function giveBotAppMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    mutationFn: giveBotApp,
+    mutationKey: ALLOWING,
+    ...atOnce(giveBotApp),
     onSettled: () => refresh(queryClient),
   });
 }
@@ -138,16 +149,18 @@ export function giveBotAppMutationOptions(queryClient: QueryClient) {
 /** Take back what you gave a Bot you own. Anything an admin gave it stays. */
 export function takeBackBotAppMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    mutationFn: async (variables: {
-      agentId: string;
-      app: string;
-    }): Promise<{ revoked: string[] }> => {
-      const response = await client(
-        `/api/plugins/for/${encodeURIComponent(variables.agentId)}/apps/${encodeURIComponent(variables.app)}/give`,
-        { method: "DELETE", fallback: "没能收回这个应用。" },
-      );
-      return response.json();
-    },
+    ...atOnce(
+      async (variables: {
+        agentId: string;
+        app: string;
+      }): Promise<{ revoked: string[] }> => {
+        const response = await client(
+          `/api/plugins/for/${encodeURIComponent(variables.agentId)}/apps/${encodeURIComponent(variables.app)}/give`,
+          { method: "DELETE", fallback: "没能收回这个应用。" },
+        );
+        return response.json();
+      },
+    ),
     onSettled: () => refresh(queryClient),
   });
 }
@@ -157,12 +170,14 @@ export function dismissAppAccessRequestMutationOptions(
   queryClient: QueryClient,
 ) {
   return mutationOptions({
-    mutationFn: (id: string): Promise<AppAccessRequest> =>
-      client(
-        `/api/plugins/access-requests/${encodeURIComponent(id)}/dismiss`,
-        "request",
-        { method: "POST", fallback: "申请没能忽略。" },
-      ),
+    ...atOnce(
+      (id: string): Promise<AppAccessRequest> =>
+        client(
+          `/api/plugins/access-requests/${encodeURIComponent(id)}/dismiss`,
+          "request",
+          { method: "POST", fallback: "申请没能忽略。" },
+        ),
+    ),
     onSettled: () => refresh(queryClient),
   });
 }
