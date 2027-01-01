@@ -15,6 +15,7 @@ import {
   type AcpTurnStatus,
   acpTurns,
   botLifecycle,
+  taskEvents,
   tasks,
   threads,
 } from "../../db/schema";
@@ -248,6 +249,14 @@ export type AcpTurnStore = {
   ): Promise<AcpTurnRow[]>;
 };
 
+/**
+ * Whether work handed over has gone on from its card (the `tasks` of the query), beside the tries of its hop: with
+ * 催一下, its person's or the checker's, or given to another and back. Told by its history: a nudge that began no
+ * round leaves `last_nudged_at` behind all the same.
+ */
+export const goneOnFromCard = (tenantId: string) =>
+  sql<boolean>`exists (select 1 from ${taskEvents} where ${taskEvents.tenantId} = ${tenantId} and ${taskEvents.taskId} = ${tasks}.id and ${taskEvents.kind} in ('nudged', 'reassigned'))`;
+
 export function createAcpTurnStore(
   database: Database,
   options: {
@@ -290,6 +299,7 @@ export function createAcpTurnStore(
                   askedIn: threads.id,
                   status: tasks.status,
                   by: tasks.executorAgentId,
+                  goneOn: goneOnFromCard(tenantId),
                 })
                 .from(tasks)
                 .leftJoin(threads, eq(threads.id, tasks.channelRef))
@@ -303,7 +313,11 @@ export function createAcpTurnStore(
                 .limit(1)
                 .for("share", { of: tasks })
             : [];
-          if (hop?.status === "cancelled" || (hop?.by && hop.by !== agentId))
+          if (
+            hop?.status === "cancelled" ||
+            hop?.goneOn ||
+            (hop?.by && hop.by !== agentId)
+          )
             throw never();
           await transaction
             .insert(acpTurns)

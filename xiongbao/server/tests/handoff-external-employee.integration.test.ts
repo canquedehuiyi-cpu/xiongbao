@@ -4,6 +4,7 @@ import { ɵGLOBAL_STORE } from "@copilotkit/runtime/v2";
 import {
   and,
   asc,
+  desc,
   eq,
   isNotNull,
   isNull,
@@ -42,7 +43,11 @@ import {
   createAcpTurnStore,
   promptMarked,
 } from "../src/agents/acp/turns";
-import { createHandoffDesk, handoffRunId } from "../src/agents/handoff";
+import {
+  createHandoffDesk,
+  HANDOFF_KIND,
+  handoffRunId,
+} from "../src/agents/handoff";
 import { createHandoffRunner } from "../src/agents/handoff-runner";
 import {
   bringHomeWhatIsOwed,
@@ -68,6 +73,7 @@ import {
   channels,
   groupBotThreads,
   registeredDevices,
+  taskEvents,
   tasks,
   threadRuns,
   threads,
@@ -81,6 +87,7 @@ import { createDeviceStore } from "../src/devices/store";
 import { interruptStaleRuns } from "../src/recovery/interrupted-runs";
 import { createCardTurns } from "../src/tasks/card-turns";
 import { createDelivery } from "../src/tasks/delivery";
+import { runDeliveryCheck } from "../src/tasks/delivery-checker";
 import { createNudgeRuns } from "../src/tasks/nudge-run";
 import { createTaskProjector } from "../src/tasks/projector";
 import { createTaskRoutes } from "../src/tasks/routes";
@@ -91,7 +98,11 @@ import {
   withWorkSignIn,
 } from "../src/tenant/sign-in-frame";
 import { PostgresAgentRunner } from "../src/threads/postgres-runner";
-import { createWorkQueue, WORK_OFFERED_TOPIC } from "../src/work/queue";
+import {
+  createWorkQueue,
+  DEFAULT_MAX_ATTEMPTS,
+  WORK_OFFERED_TOPIC,
+} from "../src/work/queue";
 import { QUEUED_CUT_REASON } from "../src/xiongbao-account/sign-in";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
@@ -758,13 +769,14 @@ async function scene(name: string, turnTimeoutMs?: number) {
             .orderBy(asc(tasks.createdAt))
         ).map(({ status }) => status),
       ),
-    /** The card of the work, as the board and whoever follows it have it. */
+    /** The card of the work, the last one where there are more, as the board and whoever follows it have it. */
     card: () =>
       runAsTenant(id, async () => {
         const [card] = await database
           .select()
           .from(tasks)
-          .where(and(eq(tasks.tenantId, id), eq(tasks.source, "handoff")));
+          .where(and(eq(tasks.tenantId, id), eq(tasks.source, "handoff")))
+          .orderBy(desc(tasks.createdAt));
         if (!card) throw new Error("no card was filed");
         return card;
       }),
@@ -3045,8 +3057,111 @@ for (const how of OFF) {
     await allSaid(here);
     expect(here.computer.begun()).toBe(0);
     expect(await here.reads()).toEqual([never]);
+    expect(await here.shown()).toEqual({ completed: ["stopped", "stopped"] });
   }, 30_000);
 }
+
+/** The hop has its last try next. */
+const lastTryNext = ({ id }: { id: string }) =>
+  runAsTenant("platform", () =>
+    database
+      .update(workItems)
+      .set({ attempts: DEFAULT_MAX_ATTEMPTS - 1 })
+      .where(
+        and(
+          eq(workItems.tenantId, id),
+          eq(workItems.kind, HANDOFF_KIND),
+          isNull(workItems.finishedAt),
+        ),
+      ),
+  );
+/** What the asking employee is to be told of a hop nobody answered (`neverAnswered`). */
+const neverAnswered = ({ id }: { id: string }) =>
+  runAsTenant(id, () =>
+    database
+      .select({ key: workItems.key })
+      .from(workItems)
+      .where(
+        and(
+          eq(workItems.tenantId, id),
+          sql`starts_with(${workItems.key}, 'notice:')`,
+        ),
+      ),
+  );
+
+for (const how of OFF) {
+  const { does, says } = OFF_CARD[how];
+  test(`its card is ${how} as the last try is about to be queued: that is said, and not that nobody answered`, async () => {
+    const here = await betweenTries(`off-card-last-${how}`);
+    await lastTryNext(here);
+    inTheWay.turns = {
+      enqueue: async (turn) => {
+        await does(here);
+        return turns.enqueue(turn);
+      },
+    };
+    await here.minuteLater();
+    await until(here.hopIsOver);
+    await until(async () => (await here.reads()).length > 0);
+    await allSaid(here);
+    expect(here.computer.begun()).toBe(1);
+    expect(await here.reads()).toEqual([says]);
+    expect(await neverAnswered(here)).toEqual([]);
+    const shown = how === "cancelled" ? "cancelled" : "failed";
+    expect(await here.shown()).toEqual({ completed: [shown, shown] });
+  }, 30_000);
+}
+
+test("the last try goes wrong on the computer, its card open still: nobody answered, and the one who asked is told", async () => {
+  const here = await betweenTries("last-wrong");
+  await lastTryNext(here);
+  await here.minuteLater();
+  await until(() => here.computer.begun() === 2);
+  here.computer.ends("又整理到一半", "error");
+  expect(
+    await until(async () => (await neverAnswered(here)).length > 0),
+  ).toBeTrue();
+}, 30_000);
+
+test("its card is given to another employee and back as the next try is made ready: the work is not done once more beside it", async () => {
+  const here = await betweenTries("off-card-and-back");
+  let did = false;
+  inTheWay.history = async () => {
+    if (did) return;
+    did = true;
+    await here.reassigns(await here.another());
+    await here.reassigns({ agentId: here.codex.id, threadId: randomUUID() });
+  };
+  await here.minuteLater();
+  await until(() => did);
+  await until(async () => !(await here.hopIsHeld()));
+  await here.minuteLater();
+  await until(async () => (await here.reads()).length > 0);
+  await allSaid(here);
+  expect(here.computer.begun()).toBe(1);
+  expect(await here.reads()).toEqual([ON_THE_CARD]);
+}, 30_000);
+
+test("the hop is stopped in the activity just as its card is looked at: nothing more is said of it", async () => {
+  const here = await betweenTries("off-card-stopped");
+  await OFF_CARD.reassigned.does(here);
+  let stopped = false;
+  inTheWay.transaction = async (run) => {
+    const done = await run();
+    if (!stopped && (done as { over?: string } | undefined)?.over) {
+      stopped = true;
+      await here.stops();
+    }
+    return done;
+  };
+  await here.minuteLater();
+  expect(await until(() => stopped)).toBeTrue();
+  await until(async () => !(await here.hopIsHeld()));
+  await settle(300);
+  await allSaid(here);
+  expect(await here.reads()).toEqual([]);
+  expect(await here.shown()).toEqual({ completed: ["stopped", "stopped"] });
+}, 30_000);
 
 test("the first try was at the work, the second waits for the computer, and the card is given to another employee: not said that it was never begun", async () => {
   const here = await betweenTries("off-card-half");
@@ -3059,55 +3174,113 @@ test("the first try was at the work, the second waits for the computer, and the 
   expect(await here.reads()).toEqual([QUEUED, OFF_CARD.reassigned.says]);
 }, 30_000);
 
-const ON_THE_CARD = "这件活小码已经在卡上接着做了，结果在那张卡里。";
+const ON_THE_CARD =
+  "这件活转到看板的卡上了，这里不会再自己重做一遍。小码做到哪了请看那张卡，要接着做也在卡上操作。";
+type Here = Awaited<ReturnType<typeof scene>>;
+/** Its person has it go on from the card (催一下): what ends that round. */
+const nudgeBegins = async (here: Here) => {
+  const { id } = await here.card();
+  const runId = `nudged-${randomUUID()}`;
+  expect(await delivery.attachRun(here.id, id, runId)).toBe(true);
+  await delivery.nudged(here.id, id, {
+    actor: `user:${here.id}`,
+    text: "催一下",
+    at: new Date(),
+    day: "2027-01-01",
+  });
+  return {
+    ends: (failed = false) => delivery.runEnded(here.id, id, { runId, failed }),
+    /** Its computer is away: the round is over, and its work waits. */
+    waits: async () => {
+      await runAsTenant(here.id, () =>
+        database.insert(acpTurns).values({
+          tenantId: here.id,
+          agentId: here.codex.id,
+          threadId: randomUUID(),
+          deviceId: `${here.id}-away`,
+          turnId: randomUUID(),
+          status: "queued",
+          prompt: { runRef: runId, content: [] },
+        }),
+      );
+      await delivery.runEnded(here.id, id, { runId, failed: false });
+    },
+  };
+};
+const nudges = async (here: Here, ends?: { failed: boolean }) => {
+  const round = await nudgeBegins(here);
+  if (ends) await round.ends(ends.failed);
+};
+/** What it was asked to do is handed in on its card. */
+const handsInOnCard = async (here: Here, agentId = here.codex.id) => {
+  const { id, threadRef } = await here.card();
+  const actor = `agent:${agentId}` as const;
+  const round = { runId: "nudged", actor };
+  await delivery.attachRun(here.id, id, "nudged");
+  await delivery.accept(here.id, id, {
+    ...round,
+    eventId: randomUUID(),
+    at: new Date(),
+    threadRef: threadRef ?? "",
+    dueAt: null,
+  });
+  await delivery.delivered(here.id, id, {
+    ...round,
+    eventId: randomUUID(),
+    agentId,
+    deliverable: { kind: "deliverable", notes: [DONE] },
+  });
+  await delivery.runEnded(here.id, id, { runId: "nudged", failed: false });
+};
+const HANDED_IN = "这件活小码已经交了，结果在那张卡里。";
 for (const [what, goesOn, says, card] of [
   [
     "has it go on from the card (催一下)",
-    async (here) => {
-      const { id } = await here.card();
-      expect(await delivery.attachRun(here.id, id, "nudged")).toBe(true);
-    },
+    (here) => nudges(here),
     ON_THE_CARD,
     "running",
   ],
   [
     "had it go on from the card (催一下), and that round is over",
+    (here) => nudges(here, { failed: false }),
+    ON_THE_CARD,
+    "running",
+  ],
+  [
+    "had it go on from the card (催一下), which waits for the computer",
+    async (here) => (await nudgeBegins(here)).waits(),
+    ON_THE_CARD,
+    "running",
+  ],
+  [
+    "had it go on from the card, and that round went wrong too, or was stopped",
+    (here) => nudges(here, { failed: true }),
+    ON_THE_CARD,
+    "running",
+  ],
+  [
+    "had it go on from the card twice, the second time before the first was over",
     async (here) => {
-      const { id } = await here.card();
-      await delivery.attachRun(here.id, id, "nudged");
-      await delivery.nudged(here.id, id, {
-        actor: `user:${here.id}`,
-        text: "催一下",
-        at: new Date(),
-        day: "2027-01-01",
-      });
-      await delivery.runEnded(here.id, id, { runId: "nudged", failed: false });
+      await nudges(here);
+      await nudges(here, { failed: false });
+    },
+    ON_THE_CARD,
+    "running",
+  ],
+  [
+    "had it go on from the card, and gave it to another employee and back meanwhile",
+    async (here) => {
+      await nudges(here);
+      await here.reassigns(await here.another());
+      await here.reassigns({ agentId: here.codex.id, threadId: randomUUID() });
     },
     ON_THE_CARD,
     "running",
   ],
   [
     "had it go on from the card, where it was handed in",
-    async (here) => {
-      const { id, threadRef } = await here.card();
-      const actor = `agent:${here.codex.id}` as const;
-      const round = { runId: "nudged", actor };
-      await delivery.accept(here.id, id, {
-        ...round,
-        eventId: randomUUID(),
-        at: new Date(),
-        threadRef: threadRef ?? "",
-        dueAt: null,
-      });
-      await delivery.delivered(here.id, id, {
-        ...round,
-        eventId: randomUUID(),
-        agentId: here.codex.id,
-        deliverable: { kind: "deliverable", notes: [DONE] },
-      });
-      await delivery.runEnded(here.id, id, { runId: "nudged", failed: false });
-    },
-    "这件活小码已经交了，结果在那张卡里。",
+    handsInOnCard,
+    HANDED_IN,
     "awaiting_review",
   ],
   [
@@ -3138,6 +3311,342 @@ for (const [what, goesOn, says, card] of [
     expect(await here.cards()).toHaveLength(1);
   }, 30_000);
 
+test("the first try went wrong, and the checker's nudge was refused: nothing went on from the card, and it is tried again", async () => {
+  const here = await betweenTries("nudge-refused");
+  await runDeliveryCheck(
+    {
+      database,
+      workHours: async () => ({
+        start: "00:00",
+        end: "24:00",
+        weekends: true,
+        timeZone: "Asia/Shanghai",
+      }),
+      notify: async () => "sent",
+      nudge: async () => {
+        throw new Error("the employee is paused");
+      },
+      turnRunning: async () => false,
+      onlyTenants: [here.id],
+    },
+    new Date(Date.now() + 6 * 60_000),
+  );
+  expect((await here.card()).lastNudgedAt).not.toBeNull();
+  await here.minuteLater();
+  expect(await until(() => here.computer.begun() === 2)).toBeTrue();
+  here.computer.ends(DONE);
+  await until(async () => (await here.reads()).length > 0);
+  await allSaid(here);
+  expect((await here.reads())[0]).toStartWith(DONE);
+}, 30_000);
+
+test("the work goes on from its card, in the conversation that asked, and its hop is over before that round is: what is said after it is true then too", async () => {
+  const here = await betweenTries("card-said-later");
+  const round = await nudgeBegins(here);
+  busy.add(here.threadId);
+  await here.minuteLater();
+  await until(here.hopIsOver);
+  await round.ends(true);
+  busy.delete(here.threadId);
+  await until(async () => (await here.reads()).length > 0);
+  await allSaid(here);
+  expect((await here.card()).activeRunRef).toBeNull();
+  expect(await here.reads()).toEqual([ON_THE_CARD]);
+}, 30_000);
+
+/** Its person has the work go on from the card (催一下) while the first try is at it, which then goes wrong. */
+const nudgedBefore = async (name: string, over: boolean) => {
+  inTheWay.onCard = true;
+  const here = await atWork(name);
+  await here.follows();
+  const round = await nudgeBegins(here);
+  if (over) await round.ends();
+  here.computer.ends("整理到一半", "error");
+  await until(async () => (await here.turns())[0] === "done");
+  await until(async () => !(await here.hopIsHeld()));
+  return { here, round };
+};
+
+for (const over of ["before", "after", "not"] as const)
+  test(`its person had the work go on from the card (催一下) as the first try was at it, which went wrong (that round was over: ${over} then): not done once more beside it`, async () => {
+    const { here, round } = await nudgedBefore(
+      `nudged-before-${over}`,
+      over === "before",
+    );
+    if (over === "after") await round.ends();
+    await here.minuteLater();
+    await until(async () => (await here.reads()).length > 0);
+    await allSaid(here);
+    expect(here.computer.begun()).toBe(1);
+    expect(await here.reads()).toEqual([ON_THE_CARD]);
+  }, 30_000);
+
+for (const first of [true, false])
+  for (const what of ["nudged", "given to another employee and back"] as const)
+    test(`its card is ${what} as a try (the first one: ${first}) is about to be queued: the work is the card's, and not done beside it`, async () => {
+      const name = `card-as-queued-${first}-${what.length}`;
+      const here = first ? await scene(name) : await betweenTries(name);
+      if (first) await here.computer.connects();
+      let did = false;
+      inTheWay.turns = {
+        enqueue: async (turn) => {
+          if (!did) {
+            did = true;
+            if (first) await here.follows();
+            if (what === "nudged") await nudges(here);
+            else {
+              const own = { agentId: here.codex.id, threadId: randomUUID() };
+              await here.reassigns(await here.another());
+              await here.reassigns(own);
+            }
+          }
+          return turns.enqueue(turn);
+        },
+      };
+      if (first) await here.handsOver();
+      else await here.minuteLater();
+      await until(() => did);
+      await until(async () => !(await here.hopIsHeld()));
+      await here.minuteLater();
+      await until(async () => (await here.reads()).length > 0);
+      await allSaid(here);
+      expect(here.computer.begun()).toBe(first ? 0 : 1);
+      expect(await here.reads()).toEqual([ON_THE_CARD]);
+    }, 30_000);
+
+test("given to another employee and back, and the round of that went wrong: not begun again by itself, and said where it was asked", async () => {
+  const here = await betweenTries("back-wrong");
+  await here.reassigns(await here.another());
+  const own = { agentId: here.codex.id, threadId: randomUUID() };
+  await runAsTenant(here.id, () =>
+    database
+      .insert(threads)
+      .values({ id: own.threadId, agentId: own.agentId, messagesSnapshot: [] }),
+  );
+  await here.reassigns(own);
+  const { id, handoverPendingAt } = await here.card();
+  await delivery.attachRun(here.id, id, "given-back");
+  if (handoverPendingAt)
+    await delivery.handedOver(here.id, id, handoverPendingAt);
+  await delivery.runEnded(here.id, id, { runId: "given-back", failed: true });
+  await here.minuteLater();
+  await until(async () => (await here.reads()).length > 0);
+  await allSaid(here);
+  expect(here.computer.begun()).toBe(1);
+  expect(await here.reads()).toEqual([ON_THE_CARD]);
+}, 30_000);
+
+/** The first tries failed before they got as far as the computer, and its person follows the last one's card. */
+const gotThereNever = async (name: string, tries: number) => {
+  const here = await scene(name);
+  await here.computer.connects();
+  let tried = 0;
+  inTheWay.turns = {
+    enqueue: async () => {
+      if (tried + 1 === tries) await here.follows();
+      tried += 1;
+      return lost();
+    },
+  };
+  await here.handsOver();
+  for (let nth = 1; nth <= tries; nth += 1) {
+    await until(() => tried === nth);
+    await until(async () => !(await here.hopIsHeld()));
+    if (nth < tries) await here.minuteLater();
+  }
+  delete inTheWay.turns;
+  return here;
+};
+const neverGotThere = (name: string) => gotThereNever(name, 1);
+const neverGotThereTwice = (name: string) => gotThereNever(name, 2);
+
+for (const begins of [neverGotThere, neverGotThereTwice, betweenTries])
+  for (const then of ["stays", "is paused"] as const)
+    for (const by of ["it", "another"] as const)
+      test(`the work went on from its card, as its tries had come to nothing (${begins.name}), and its employee ${then}: what is handed in there by ${by} is in the activity as it is`, async () => {
+        const here = await begins(`handed-in-${begins.name}-${then}-${by}`);
+        const begun = here.computer.begun();
+        await nudges(here, { failed: false });
+        if (then === "is paused") await here.pauses();
+        await here.minuteLater();
+        await until(async () => (await here.reads()).length > 0);
+        await allSaid(here);
+        expect(await here.reads()).toEqual([ON_THE_CARD]);
+        expect(await here.shown()).toEqual({ completed: ["failed", "failed"] });
+        const other = by === "another" ? await here.another() : undefined;
+        if (other) await here.reassigns(other);
+        await handsInOnCard(here, other?.agentId);
+        expect((await here.card()).status).toBe("awaiting_review");
+        const shown = other ? "failed" : "delivered";
+        expect(await here.shown()).toEqual({ completed: [shown, shown] });
+        expect(here.computer.begun()).toBe(begun);
+      }, 30_000);
+
+for (const own of [true, false])
+  test(`the first try never got as far as the computer, a round from its card did (its own: ${own}), and the card is another employee's: said whether it had begun`, async () => {
+    const here = await neverGotThere(`never-moved-${own}`);
+    if (!own) await here.reassigns(await here.another());
+    const { executorAgentId } = await here.card();
+    const round = await nudgeBegins(here);
+    await round.waits();
+    await runAsTenant(here.id, () =>
+      database
+        .update(acpTurns)
+        .set({ status: "interrupted", agentId: executorAgentId ?? "" })
+        .where(eq(acpTurns.tenantId, here.id)),
+    );
+    if (own) await here.reassigns(await here.another());
+    await here.minuteLater();
+    await until(async () => (await here.reads()).length > 0);
+    await allSaid(here);
+    const { says, never } = OFF_CARD.reassigned;
+    expect(await here.reads()).toEqual([own ? says : never]);
+  }, 30_000);
+
+for (const how of ["removed", "cut"] as const)
+  for (const [what, does, says] of [
+    [
+      "its card is given to another employee",
+      OFF_CARD.reassigned.does,
+      OFF_CARD.reassigned.says,
+    ],
+    ["its card is cancelled", OFF_CARD.cancelled.does, OFF_CARD.cancelled.says],
+    ["the work is handed in on its card", handsInOnCard, HANDED_IN],
+    [
+      "the work went on from its card",
+      (here) => nudges(here, { failed: false }),
+      ON_THE_CARD,
+    ],
+  ] satisfies [string, (here: Here) => Promise<unknown>, string][])
+    test(`the first try went wrong, ${what}, and then its employee can do no more (${how}): said as it is`, async () => {
+      const here = await betweenTries(`gone-${how}-${what.length}`);
+      await does(here);
+      if (how === "cut")
+        configureQueuedSignIn({ stoppedAtCut: async () => true });
+      try {
+        await drops(here, how);
+        await here.minuteLater();
+        await until(async () => (await here.reads()).length > 0);
+        await allSaid(here);
+      } finally {
+        configureQueuedSignIn({});
+      }
+      expect(here.computer.begun()).toBe(1);
+      expect(await here.reads()).toEqual([says]);
+    }, 30_000);
+
+for (const [kept, asItBegins] of [
+  [true, false],
+  [true, true],
+  [false, false],
+] as const)
+  test(`its card is followed (as the try begins: ${asItBegins}), the computer is gone just as it was to be given the work, and is removed then (its hop is still kept: ${kept}): not said that some of it may be done`, async () => {
+    const here = await scene(`taken-and-back-${kept}-${asItBegins}`);
+    // That the try is over, which waits for the computer, is in the history of the card then.
+    if (asItBegins)
+      inTheWay.turns = {
+        enqueue: async (turn) => {
+          await here.follows();
+          return turns.enqueue(turn);
+        },
+      };
+    await here.handsOver();
+    await until(async () => (await here.reads()).length > 0);
+    await allSaid(here);
+    if (!asItBegins) await here.follows();
+    const [turn] = await runAsTenant(here.id, () =>
+      database.select().from(acpTurns).where(eq(acpTurns.tenantId, here.id)),
+    );
+    expect(await turns.claim(here.id, turn?.turnId ?? "")).not.toBeNull();
+    await turns.unclaim(here.id, turn?.turnId ?? "");
+    if (!kept) await aDayLater(here.id);
+    await here.computer.removed();
+    await until(async () => (await here.reads()).length > 1);
+    await allSaid(here);
+    expect(await here.reads()).toEqual([QUEUED, NEVER_BEGAN("removed")]);
+    expect((await here.card()).lastError).toBe(TURN_OF_REMOVED_COMPUTER);
+  }, 30_000);
+
+for (const wasAtIt of [true, false])
+  test(`the card was another employee's without a computer of its own (which was at it: ${wasAtIt}), and is given to one whose computer is away, which is removed: the card says whether it was begun`, async () => {
+    const here = await scene(`after-another-${wasAtIt}`);
+    await here.handsOver();
+    await until(async () => (await here.reads()).length > 0);
+    await allSaid(here);
+    await here.follows();
+    const { id } = await here.card();
+    const other = await here.another();
+    const writes = (
+      kind: "run_failed" | "reassigned",
+      detail: Record<string, unknown>,
+    ) =>
+      runAsTenant(here.id, () =>
+        database.insert(taskEvents).values({
+          tenantId: here.id,
+          taskId: id,
+          actor: "system",
+          kind,
+          detail,
+        }),
+      );
+    const [it, them] = [here.codex.id, other.agentId];
+    // Of a try that never got as far as the computer, before the other one had it.
+    await writes("run_failed", { runId: "never-got-there" });
+    await writes("reassigned", { from: it, to: them });
+    if (wasAtIt) await writes("run_failed", { runId: "the-others" });
+    await writes("reassigned", { from: them, to: it });
+    await here.computer.removed();
+    await until(async () => (await here.card()).lastError !== null);
+    expect((await here.card()).lastError).toBe(
+      wasAtIt ? LEFT_WORK.removed : TURN_OF_REMOVED_COMPUTER,
+    );
+  }, 30_000);
+
+for (const [what, does, says, shown] of [
+  [
+    "its card is given to another employee",
+    OFF_CARD.reassigned.does,
+    OFF_CARD.reassigned.says,
+    "stopped",
+  ],
+  [
+    "its card is cancelled",
+    OFF_CARD.cancelled.does,
+    OFF_CARD.cancelled.says,
+    "stopped",
+  ],
+  ["the work is handed in on its card", handsInOnCard, HANDED_IN, "delivered"],
+  [
+    "the work goes on from its card, where it stops too",
+    (here) => nudges(here),
+    ON_THE_CARD,
+    "failed",
+  ],
+  [
+    "the work goes on from its card and was over there",
+    (here) => nudges(here, { failed: false }),
+    ON_THE_CARD,
+    "failed",
+  ],
+  [
+    "the work goes on from its card, where it waits for the computer",
+    async (here) => (await nudgeBegins(here)).waits(),
+    ON_THE_CARD,
+    "failed",
+  ],
+] satisfies [string, (here: Here) => Promise<unknown>, string, string][])
+  test(`the first try went wrong, ${what}, and then the employee is paused: said as it is`, async () => {
+    const here = await betweenTries(`paused-card-${what.length}`);
+    await does(here);
+    await here.pauses();
+    await here.minuteLater();
+    await until(async () => (await here.reads()).length > 0);
+    await allSaid(here);
+    expect(here.computer.begun()).toBe(1);
+    expect(await here.reads()).toEqual([says]);
+    expect(await here.shown()).toEqual({ completed: [shown, shown] });
+  }, 30_000);
+
 test("the first try went wrong, followed by a round of this server's own after a restart: that is no round of its person's, and it is tried again", async () => {
   const here = await betweenTries("card-own-round");
   const { id } = await here.card();
@@ -3153,21 +3662,29 @@ test("the first try went wrong, followed by a round of this server's own after a
   expect(await here.cards()).toEqual(["running"]);
 }, 30_000);
 
-test("the first two tries went wrong and its card is followed: the third is told how to hand in too", async () => {
-  const here = await secondTry("carried-told");
-  here.computer.ends("又整理到一半", "error");
-  await until(async () => (await here.card()).activeRunRef === null);
-  await until(async () => !(await here.hopIsHeld()));
-  await here.minuteLater();
-  await until(() => here.computer.begun() === 3);
-  const told = here.computer.told().map((prompt) => prompt.includes("自查："));
-  // Nobody followed the card yet as the first was asked.
-  expect(told).toEqual([false, true, true]);
-  here.computer.ends(`${DONE}\n\n结论：${DONE}\n自查：看过一遍`);
-  await until(async () => (await here.reads()).length > 0);
-  await allSaid(here);
-  expect(await here.cards()).toEqual(["awaiting_review"]);
-}, 30_000);
+for (const away of [false, true])
+  test(`the first two tries went wrong and its card is followed: the third is told how to hand in too (it waits for the computer first: ${away})`, async () => {
+    const here = await secondTry(`carried-told-${away}`);
+    here.computer.ends("又整理到一半", "error");
+    await until(async () => (await here.card()).activeRunRef === null);
+    await until(async () => !(await here.hopIsHeld()));
+    if (away) here.computer.goesAway();
+    await here.minuteLater();
+    if (away) {
+      await until(async () => (await here.reads()).length > 0);
+      await here.computer.connects();
+    }
+    await until(() => here.computer.begun() === 3);
+    const told = here.computer
+      .told()
+      .map((prompt) => prompt.includes("自查："));
+    // Nobody followed the card yet as the first was asked.
+    expect(told).toEqual([false, true, true]);
+    here.computer.ends(`${DONE}\n\n结论：${DONE}\n自查：看过一遍`);
+    await until(async () => (await here.cards())[0] === "awaiting_review");
+    await allSaid(here);
+    expect(await here.cards()).toEqual(["awaiting_review"]);
+  }, 30_000);
 
 for (const kept of [true, false])
   for (const half of [true, false])

@@ -168,6 +168,15 @@ export type GivenUp = {
   paused?: boolean;
 };
 
+/** What became of a hop that is given up (`givenUpAfter`). */
+export type GivenUpAs =
+  | "said"
+  | "done"
+  | "soon"
+  | "open"
+  | { why: string }
+  | false;
+
 /**
  * The queue's key of a hop's answer going home. Outside the run's fan-out prefix and keyed on the hop, for
  * the same two reasons as the notice of one that failed: a relay is not a Bot this run asked for, and one
@@ -205,15 +214,17 @@ export function createHandoffRunner(options: {
   /**
    * What to say where a hop (`key`) is tried again though the external employee it is for had the work from an
    * earlier try (one of the runs `runIds`), its server having gone in between: the same work is not given
-   * out twice, and its answer comes home from the turn that has it (`runId`). No text: it is home already.
-   * `soon`: it ended only just now, and whoever followed it may be about to say how. Null: the work is to be
-   * given out.
+   * out twice, and its answer comes home from the turn that has it (`runId`). No text: it is home already, or
+   * its person had its card end or go on, `why` where the hop ends for that. `soon`: it ended only just now, and
+   * whoever followed it may be about to say how. Null: the work is to be given out.
    */
   alreadyAtIt?: (
     work: HandoffWork,
     runIds: string[],
     key: string,
-  ) => Promise<{ runId: string; text: string } | "soon" | null>;
+  ) => Promise<
+    { runId: string; text: string; why?: string | undefined } | "soon" | null
+  >;
   /**
    * Ends a hop (`key`) whose work goes on, and puts on its way what is said of that (`text`), in one step: what
    * comes of it is owed by the run `runId` from then on. False: the hop was not ours any more. Absent: the two
@@ -238,8 +249,8 @@ export function createHandoffRunner(options: {
   /**
    * The same of a hop (`key`) that is given up (`why`), for the work of its tries (the runs `runIds`), which
    * another server may have seen end too. `done`: that work was done all the same. `soon`: as for
-   * `alreadyAtIt`. `open`: it is not over, where that is to be left (`paused`). False: nobody but the hop says
-   * what became of it.
+   * `alreadyAtIt`. `open`: it is not over, where that is to be left (`paused`). `why`: its person had its card
+   * end or go on, which is why it is over. False: nobody but the hop says what became of it.
    */
   givenUpAfter?: (
     work: HandoffWork,
@@ -247,7 +258,16 @@ export function createHandoffRunner(options: {
     key: string,
     why: string,
     how: GivenUp,
-  ) => Promise<"said" | "done" | "soon" | "open" | false>;
+  ) => Promise<GivenUpAs>;
+  /**
+   * The same of a hop whose last try went wrong, where its person cancelled its card meanwhile, gave it to another,
+   * or has it there: it is not that nobody answered. Null: nothing of the kind.
+   */
+  overOnItsCard?: (
+    work: HandoffWork,
+    runIds: string[],
+    key: string,
+  ) => Promise<{ handedIn: boolean; why?: string } | null>;
   /** The first wait after a busy conversation, doubled each time up to `BUSY_RETRY_MAX_MS`. */
   busyRetryFirstMs?: number;
   /**
@@ -298,6 +318,7 @@ export function createHandoffRunner(options: {
     endsOwing,
     comesBack,
     givenUpAfter,
+    overOnItsCard,
     onSettled,
     sayStopped,
   } = options;
@@ -368,7 +389,7 @@ export function createHandoffRunner(options: {
     tries: number,
     why: string,
     how: GivenUp,
-  ) => {
+  ): Promise<GivenUpAs> => {
     if (work.answerIn || tries === 0) return false;
     try {
       return (
@@ -425,12 +446,14 @@ export function createHandoffRunner(options: {
     work: HandoffWork,
     item: { key: string; attempts: number },
     why: string,
-    home: Awaited<ReturnType<typeof goesHome>>,
+    home: GivenUpAs,
     startedAt?: number,
   ) => {
     if (home === "soon") return lookedAtSoon(report, item);
-    if (home !== "done")
-      return notDelivered(report, work, item, why, startedAt);
+    if (home !== "done") {
+      const reason = typeof home === "object" ? home.why : why;
+      return notDelivered(report, work, item, reason, startedAt);
+    }
     // Nothing of it was stopped: it reads as the work it is.
     await queue.finish({
       kind: HANDOFF_KIND,
@@ -881,6 +904,11 @@ export function createHandoffRunner(options: {
               }
               const runId =
                 hasIt?.runId ?? handoffRunId(item.key, item.attempts);
+              if (hasIt?.why) {
+                ours.delete(item.key);
+                await notDelivered(report, work, item, hasIt.why);
+                return;
+              }
               const { answer, external, waiting, cutShort, ...ended } = hasIt
                 ? { answer: hasIt.text || null, external: true, waiting: true }
                 : await delivery.deliver({
@@ -1053,11 +1081,27 @@ export function createHandoffRunner(options: {
                   (error.name === "CapabilityRefusedError" ||
                     error.name === "ModelNotConnectedError")) ||
                 isEndpointRefusal(error);
-              if (
+              const last =
                 (refused || item.attempts >= maxAttempts) &&
                 !work.answerIn &&
-                !answered
-              ) {
+                !answered;
+              const over =
+                last &&
+                (await overOnItsCard?.(
+                  work,
+                  runsOf(item.key, item.attempts),
+                  item.key,
+                ).catch((failure: unknown) =>
+                  console.warn("Could not look at a hop's card.", failure),
+                ));
+              if (over) {
+                ours.delete(item.key);
+                const home = over.handedIn ? "done" : "said";
+                const why = over.why ?? reason;
+                await givenUp(report, work, item, why, home, startedAt);
+                return;
+              }
+              if (last) {
                 await tell(
                   work,
                   item.key,
