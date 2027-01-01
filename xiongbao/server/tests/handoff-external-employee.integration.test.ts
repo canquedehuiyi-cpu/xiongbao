@@ -162,8 +162,8 @@ const inTheWay: {
   close?: () => void;
   /** Before a statement of a transaction of the delivery, by how that begins. */
   statement?: (begins: string) => Promise<unknown>;
-  /** Before a transaction of the delivery is written down. */
-  commit?: () => Promise<unknown>;
+  /** Before a transaction of the delivery is written down, which it reads by: the pool has two connections. */
+  commit?: (transaction: Pick<typeof database, "select">) => Promise<unknown>;
   /** The server goes before it says of what was dropped. */
   noNotice?: true;
 } = {};
@@ -183,7 +183,7 @@ const delivering = new Proxy(database, {
       return (work: Parameters<typeof database.transaction>[0]) =>
         target.transaction(async (transaction) => {
           const done = await work(transaction);
-          await inTheWay.commit?.();
+          await inTheWay.commit?.(transaction);
           return done;
         });
     if (key === "transaction" && inTheWay.statement)
@@ -2462,8 +2462,12 @@ for (const how of ["removed", "cut"] as const)
   test(`the work is dropped (${how}) just as the hop is written down as over: that it goes on by itself is not the last word`, async () => {
     const here = await scene(`dropped-as-${how}`);
     let dropped: Promise<void> | undefined;
-    inTheWay.commit = async () => {
-      if (dropped || (await here.turns()).length === 0) return;
+    inTheWay.commit = async (transaction) => {
+      const queued = await transaction
+        .select({ turnId: acpTurns.turnId })
+        .from(acpTurns)
+        .where(eq(acpTurns.tenantId, here.id));
+      if (dropped || queued.length === 0) return;
       dropped = drops(here, how);
       // Time enough to be told, if nothing keeps it.
       await settle(700);
