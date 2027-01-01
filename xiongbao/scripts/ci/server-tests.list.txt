@@ -778,6 +778,7 @@ tests/remote-coordination.test.ts
 tests/remote-person-question.integration.test.ts
 tests/replica-coordinator.test.ts
 tests/request-actor.test.ts
+tests/request-address.test.ts
 tests/request-trust.integration.test.ts
 tests/required-test-runs.test.ts
 tests/rerun-gate.test.ts
@@ -882,6 +883,7 @@ tests/shared-use-unconfigured.test.ts
 tests/shared-use.test.ts
 tests/shipped-bot-instructions.test.ts
 tests/sign-in-carry-on.integration.test.ts
+tests/sign-in-limits.integration.test.ts
 tests/sign-up-closed.integration.test.ts
 tests/single-user-identity-store.integration.test.ts
 tests/single-user-identity.integration.test.ts

@@ -396,6 +396,19 @@ describe("deployment configuration", () => {
     expect(() => mode("true")).toThrow("SIGNUP_MODE");
   });
 
+  test("believes no proxy until one is named, and does not start on a name that is no address", () => {
+    const proxies = (TRUSTED_PROXIES: string) =>
+      loadConfig({ ...baseEnvironment, TRUSTED_PROXIES }).auth?.trustedProxies;
+    expect(proxies(" ")).toBeUndefined();
+    expect(proxies("172.18.0.1, 10.42.0.0/16 ,fd00::/8")).toEqual([
+      "172.18.0.1",
+      "10.42.0.0/16",
+      "fd00::/8",
+    ]);
+    for (const wrong of ["nginx", "172.18.0.1, 10.42.0.0/99", "true"])
+      expect(() => proxies(wrong)).toThrow("TRUSTED_PROXIES names");
+  });
+
   test("names domains the way somebody writes them", () => {
     const config = loadConfig({
       ...baseEnvironment,
