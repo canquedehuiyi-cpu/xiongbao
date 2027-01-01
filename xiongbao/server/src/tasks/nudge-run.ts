@@ -9,8 +9,9 @@ import {
   startThreadTurn,
   ThreadBusy,
 } from "./card-turns";
-import { createDelivery, type Delivery } from "./delivery";
+import { askedOn, createDelivery, type Delivery } from "./delivery";
 import {
+  askedInFull,
   handoverText,
   localDay,
   nudgeTextOf,
@@ -238,6 +239,7 @@ export function createNudgeRuns(deps: NudgeRunsDeps): NudgeRuns {
             card,
             // How long a card still waiting to be taken on has waited: since it was followed or handed over.
             waitingSince: await waitingSinceOf(transaction, tenantId, card),
+            asked: await askedOn(transaction, tenantId, taskId),
           } as const;
         }),
       );
@@ -267,7 +269,12 @@ export function createNudgeRuns(deps: NudgeRunsDeps): NudgeRuns {
       );
       let outcome: "started" | "skipped_running";
       try {
-        outcome = await startNudgeRun(tenantId, taskId, text);
+        // What was asked for is on the card's history once (`track`), not once more with each nudge.
+        outcome = await startNudgeRun(
+          tenantId,
+          taskId,
+          text + askedInFull(claim.card.title, claim.asked),
+        );
       } catch (error) {
         await giveBack();
         if (error instanceof NotNudgeable)
@@ -338,6 +345,7 @@ export function createNudgeRuns(deps: NudgeRunsDeps): NudgeRuns {
           threadId: moved.previous.threadRef,
           agentId: moved.previous.agentId,
           runId: moved.previous.runId,
+          runRef: moved.previous.runRef,
         });
       let started = false;
       try {

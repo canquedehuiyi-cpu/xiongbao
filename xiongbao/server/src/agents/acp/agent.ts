@@ -6,40 +6,64 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
-import { eq } from "drizzle-orm";
+import { TURN_LIMITS } from "@xiongbao/toolkit/limits";
+import { and, desc, eq, or, sql } from "drizzle-orm";
 import { Observable, type Subscriber } from "rxjs";
 import type {
   AcpHarness,
   AcpOpenModel,
   AcpRuntime,
 } from "../../../../shared/acp";
+import {
+  TURN_LIMIT_EVENT,
+  type TurnLimitPayload,
+  timeUpNotice,
+} from "../../../../shared/turn-notices";
 import type { Database } from "../../db/client";
-import { threads } from "../../db/schema";
+import { tasks, threadRunLiveness, threadRuns, threads } from "../../db/schema";
 import type { DeviceChannel } from "../../devices/channel";
 import { CONSENT_DUE_MESSAGE, consentDue } from "../../legal/gate";
 import { dueSaidIn } from "../../tasks/due-time";
 import { runAsTenant } from "../../tenant/context";
 import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
+import { conversationDeleted } from "../../threads/called-off";
+import {
+  isMakingWay,
+  leaveGoingOn,
+  leaveSoFar,
+  soFarOf,
+  workGoesOn,
+} from "../../threads/making-way";
 import { markModelFree } from "../../threads/model-free";
-import { adoptRunnerCard } from "../../threads/postgres-runner";
+import {
+  adoptRunnerCard,
+  ThreadBusyError,
+} from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
-import { saidItsLast, stoppedOnItsOwn } from "../../threads/stopped-runs";
+import {
+  saidItsLast,
+  stoppedOnItsOwn,
+  timesItself,
+} from "../../threads/stopped-runs";
 import {
   clearPersonChat,
   onlyOnIdleThread,
+  turnForCard,
 } from "../../threads/unattended-card";
 import { runErrorCode } from "../../wire-codes";
 import { BotPausedError, isBotPaused } from "../lifecycle";
 import type { AcpModelAccess } from "../model-proxy/access";
 import { type AcpContextLoader, messageText } from "./context";
 import type { AcpDelivery, AcpDeliveryTurn } from "./delivery";
-import type { AcpRelay } from "./relay";
+import { couldNotFinish } from "./left-work";
+import { ACP_SAID, type AcpRelay, ConversationTaken } from "./relay";
 import { createAcpTranslator } from "./translate";
 import {
   type AcpTurnRow,
   type AcpTurnStore,
   acpPromptOf,
   isFinalAcpTurnStatus,
+  isRunOfCard,
 } from "./turns";
 
 export { acpPromptOf };
@@ -68,8 +92,9 @@ export { acpPromptOf };
  *
  * AWAY. A computer whose network dropped while its turn is on it keeps running it (spec §3): the
  * run stays open, a permission request keeps waiting, and the device replays what it kept when it
- * reconnects (its inventory reconciles a turn its runner lost). Stop while it is away (and not
- * connected to another server) cancels the row here, so the lane's next message is not held.
+ * reconnects (its inventory reconciles a turn its runner lost). Stop while it is away cancels the
+ * row here, so the lane's next message is not held; the server it is connected to, or comes back
+ * to, tells it to stop (relay.ts).
  *
  * HOW A RUN ENDS. With the device's `acp.turn.end`: `RUN_FINISHED` (a cancelled turn says so first);
  * `stopReason: "error"` → `RUN_ERROR` with the device's own sentence (`acp.error`); interrupted (the
@@ -80,9 +105,15 @@ export { acpPromptOf };
  * turn starts a fresh one.
  *
  * WAITING. An ACP turn can run for long stretches without a word (a long command, a permission
- * request waiting hours for the owner), so the run says `CUSTOM acp.waiting` every 8 seconds
+ * request waiting for the owner), so the run says `CUSTOM acp.waiting` every 8 seconds
  * while it is open: anything that watches a stream for silence sees it alive. A permission request
  * is handed to `onPermission` (the permission bridge, Task 7) with the run it belongs to.
+ *
+ * ITS TIME. One piece of work gets 25 minutes from the moment it is handed to the computer, whoever asked
+ * for it and however many runs follow it; what it waits for (a permission answer) counts. Then it is
+ * stopped as a Stop does, and the conversation says so with 「继续」 (`CUSTOM turn-limit`). A computer that
+ * is away then may have done it already: the run ends, saying that this is not known yet, and the turn is
+ * left as it is. Once the computer is back it is followed again, with the moment it needs to say so.
  *
  * STOP. `abortRun` sends the device `acp.cancel` and ends the run here at once.
  */
@@ -102,6 +133,15 @@ export const BUN_IDLE_TIMEOUT_MS = 10_000;
  * hangs (a pool with no connection left) must not leave the thread busy for good.
  */
 export const ACP_DELIVERY_SETTLE_MS = 15_000;
+
+/** How long a computer that is back gets to replay what it kept, a turn that ended meanwhile above all. */
+const ACP_REPLAY_MS = 10_000;
+/** How soon a run whose time is up looks again, while the relay still hands it what it had kept. */
+const ACP_HELD_MS = 100;
+
+/** Said when its time is up and its computer is not connected: what it did there is not known yet. */
+const timeUpAway = (minutes: number) =>
+  `这一轮已经跑满 ${minutes} 分钟，电脑现在不在线，还不知道做完没有。电脑连回来以后，做完的会补在这里，没做完的会停下。`;
 
 /** Said when the hand-in was not settled within {@link ACP_DELIVERY_SETTLE_MS}. */
 export const ACP_DELIVERY_LATE_NOTE =
@@ -154,9 +194,8 @@ const paused = (tenantId: string, agentId: string) =>
 
 /**
  * An external employee's turn in a group, ASYNCHRONOUS. A group answers its Bots one after another
- * on one sweep, and an external employee's turn can take hours (a permission answer the owner has
- * not given yet), so the group never waits for it: the turn is queued in the employee's own group
- * thread (its lane), the group is told at once that it started (`detached: true`: the group leaves
+ * on one sweep, and an external employee's turn can wait hours for its computer, so the group never
+ * waits for it: the turn is queued in the employee's own group thread (its lane), the group is told at once that it started (`detached: true`: the group leaves
  * the turn's card open), and the relay starts it (`resumeQueued` now, else the next heartbeat).
  * `createAcpTurnStarter` runs it in that thread, finishes the card, and its answer reaches the group
  * through `announce` (the group's own share check). The prompt is the group's framed message: who
@@ -386,6 +425,8 @@ export type DeviceAcpAgentConfig = {
    */
   adopted?: boolean;
   waitingMs?: number;
+  /** How long one piece of work may take, from the moment it is handed over ({@link TURN_LIMITS.workTurnTimeoutMs}). */
+  turnTimeoutMs?: number;
   /**
    * Whether the computer is connected to another server of this deployment (`reachable` asks only
    * this process). Absent: it is not.
@@ -469,6 +510,9 @@ class AcpRun {
   private turnId: string | null = null;
   private prompt: unknown[] = [];
   private phase: "starting" | "opening" | "running" | "over" = "starting";
+  private clock: ReturnType<typeof setTimeout> | undefined;
+  /** Where the run was when its consumer went away ({@link dispose}): the turn may go on, and a stop still reaches it. */
+  private left: "starting" | "opening" | "running" | null = null;
   private loaded = true;
   private openError: string | null = null;
   private turnError: string | null = null;
@@ -494,8 +538,12 @@ class AcpRun {
   private startedWrite: Promise<void> | undefined;
   private dueWrite: Promise<void> | undefined;
   private dueSeen = false;
+  /** Its computer said it is done, which is being written down: its end comes in a moment. */
+  private workDone = false;
   /** The turn ended and the run is settling its hand-in before it finishes. */
   private ending = false;
+  /** A later message took its place, and another run follows the work. */
+  madeWay = false;
   /** A trial run's refused requests, listed at its end (`trialNote`). */
   private readonly trialDenied: string[] = [];
   /**
@@ -510,7 +558,6 @@ class AcpRun {
     private readonly subscriber: Subscriber<BaseEvent>,
     private readonly handle: StartHandle,
   ) {
-    this.translator = createAcpTranslator({ idPrefix: input.runId });
     this.lane = {
       tenantId: config.tenantId,
       agentId: config.agentId,
@@ -523,6 +570,19 @@ class AcpRun {
     this.trial =
       config.unattended?.trial === true ||
       (config.claimed ? acpPromptOf(config.claimed).trial === true : false);
+    const before = config.adopted
+      ? soFarOf(config.tenantId, this.cardRef)
+      : undefined;
+    this.translator = createAcpTranslator({
+      idPrefix: input.runId,
+      unfinished: before?.unfinished,
+    });
+    if (!before) return;
+    this.reply = before.reply;
+    for (const event of before.events) {
+      this.produced.push(event);
+      this.trackDiff(event);
+    }
   }
 
   private log(message: string) {
@@ -573,6 +633,7 @@ class AcpRun {
   }
 
   private release() {
+    clearTimeout(this.clock);
     this.stopWaiting?.();
     this.stopWaiting = null;
     this.unsubscribe?.();
@@ -635,12 +696,34 @@ class AcpRun {
     this.emit(event);
   }
 
+  /** How long the work may take ({@link DeviceAcpAgentConfig.turnTimeoutMs}). */
+  private get limitMs() {
+    return this.config.turnTimeoutMs ?? TURN_LIMITS.workTurnTimeoutMs;
+  }
+
+  /** A turn followed again goes on with the time it had. */
+  private timeLeft() {
+    const { adopted, claimed } = this.config;
+    const since =
+      adopted && claimed ? acpPromptOf(claimed).claimedAt : undefined;
+    return since === undefined
+      ? this.limitMs
+      : Math.max(0, since + this.limitMs - Date.now());
+  }
+
+  private setClock(ms: number) {
+    this.clock = setTimeout(() => this.timeUp(), ms);
+    this.clock.unref?.();
+  }
+
   start() {
     this.emit({
       type: EventType.RUN_STARTED,
       threadId: this.input.threadId,
       runId: this.input.runId,
     } as BaseEvent);
+    timesItself(this.input.runId);
+    this.setClock(this.timeLeft());
     const waitingMs = this.config.waitingMs ?? ACP_WAITING_MS;
     this.stopWaiting = (this.config.every ?? defaultEvery)(waitingMs, () => {
       this.emit({
@@ -795,6 +878,7 @@ class AcpRun {
     this.turnId = turnId;
     this.unsubscribe = relay.subscribe(turnId, (frame) => this.onFrame(frame), {
       run: true,
+      done: () => this.isDone(),
     });
     if (config.adopted) {
       // Already on the device: what it does from here on comes to this run.
@@ -931,6 +1015,11 @@ class AcpRun {
         if (frame.code === "ask_mode_lost")
           this.config.sessions?.drop(this.lane);
         this.turnError = message;
+        return;
+      }
+      case ACP_SAID: {
+        const said = str(frame.text);
+        if (said) this.say(said);
         return;
       }
       case "acp.update":
@@ -1085,15 +1174,25 @@ class AcpRun {
       this.finish([...this.note("这件活已取消。"), this.finished()]);
       return;
     }
+    this.isDone();
+    this.handIn();
+  }
+
+  /** The employee is done: a stop from here on only cuts the wait for the hand-in. */
+  private isDone() {
+    this.workDone = true;
+    saidItsLast(this.input.runId);
+  }
+
+  /** The hand-in is settled before the run ends: the round is still the card's until then. */
+  private handIn() {
+    if (this.ending) return;
+    this.ending = true;
     const { delivery } = this.config;
     if (!delivery) {
       this.finish([...this.trialNote(), this.finished()]);
       return;
     }
-    // The hand-in is settled before the run ends: the round is still the card's until then.
-    this.ending = true;
-    // The employee is done: a stop from here on only cuts the wait for the hand-in.
-    saidItsLast(this.input.runId);
     for (const event of this.translator.close()) this.out(event);
     for (const event of this.trialNote()) this.emit(event);
     const turn = this.deliveryTurn;
@@ -1166,38 +1265,122 @@ class AcpRun {
     });
   }
 
-  /** Stop: the device is told to cancel, and the run ends here now. */
+  /**
+   * Stop: the device is told to cancel, and the run ends here now. Also once the consumer has gone away:
+   * whoever stops a run lets go of its stream first (`RunBuiltAgent`).
+   */
   abort() {
+    if (this.aborted || (this.phase === "over" && !this.left)) return;
+    if (this.workDone) this.handIn();
+    if (isMakingWay()) {
+      // Done, and only its hand-in is being settled: that goes on without the run.
+      if (this.ending) return this.finish([this.finished()]);
+      if (this.left || this.config.claimed) return this.makeWay();
+    }
+    this.cutShort(this.workDone ? [] : this.note("这件活已停止。"));
+  }
+
+  /**
+   * It has had its time (Feng, 2026-12-26): stopped as {@link abort} stops it, on the computer too, whatever
+   * it waits for. Not while its hand-in is settled: it is done, and that wait has its own end. Nor what its
+   * computer may have done while it was away: a computer just back says so first.
+   */
+  private timeUp() {
     if (this.phase === "over") return;
+    if (this.workDone) return this.handIn();
+    // What came before this run could follow it is on its way here: the end may be among it.
+    if (this.turnId && this.config.relay.holds(this.turnId))
+      return this.setClock(ACP_HELD_MS);
+    const working = this.turnId !== null && this.phase === "running";
+    const away = working && !this.config.reachable();
+    if (working && !away) {
+      const back = this.config.relay.backAt(this.target);
+      const replaying =
+        back === undefined
+          ? 0
+          : back + Math.min(this.limitMs, ACP_REPLAY_MS) - Date.now();
+      if (replaying > 0) return this.setClock(replaying);
+    }
+    // It ends like one that answered; whoever records the work is not to take it for done.
+    stoppedOnItsOwn(this.input.runId);
+    const minutes = Math.max(1, Math.round(this.limitMs / 60_000));
+    if (away) {
+      // Its card waits as well: the run that follows the work once the computer is back closes it.
+      this.leaveToNext();
+      leaveGoingOn(this.input.runId);
+      this.finish([...this.note(timeUpAway(minutes)), this.finished()]);
+      return;
+    }
+    this.cutShort([
+      ...this.note(timeUpNotice(minutes)),
+      {
+        type: EventType.CUSTOM,
+        name: TURN_LIMIT_EVENT,
+        value: { reason: "time" } satisfies TurnLimitPayload,
+      } as BaseEvent,
+    ]);
+  }
+
+  /** Tells the computer to stop, and ends the run here with `last`. */
+  private cutShort(last: BaseEvent[]) {
     this.aborted = true;
+    const at = this.left ?? this.phase;
     const { turnId } = this;
     const cancelHere = (id: string) =>
       void this.config.turns
         .setStatus(this.config.tenantId, id, "cancelled")
         .catch(() => undefined);
-    if (turnId && this.phase === "running") {
-      const sent = this.config.relay.send(this.target, {
-        type: "acp.cancel",
+    if (turnId && at === "running") {
+      const sent = this.config.relay.stopTurn(this.target, {
         agentId: this.config.agentId,
         threadId: this.input.threadId,
         turnId,
       });
-      // Not connected here, nor to another server: ended here, so the lane's next message is not
-      // held behind it. Connected elsewhere, the turn is left to the device (no cross-server cancel).
-      if (!sent)
-        void this.onlineElsewhere().then((elsewhere) => {
-          if (!elsewhere) cancelHere(turnId);
-        });
+      // Not connected here: the row says it, so that the server the computer comes back to tells it
+      // (after a restart too), and the lane's next message is not held behind it.
+      if (!sent) cancelHere(turnId);
     }
     // Its prompt never went out: the device has nothing to cancel, the row is ended here.
-    else if (turnId && this.phase === "opening") cancelHere(turnId);
+    else if (turnId && at === "opening") cancelHere(turnId);
     this.handle.reject(new Error("the run was stopped"));
-    this.finish([...this.note("这件活已停止。"), this.finished()]);
+    this.finish([...last, this.finished()]);
+  }
+
+  /** What the turn has done and said, for the run that follows it after this one. */
+  private leaveToNext() {
+    leaveSoFar(this.config.tenantId, this.cardRef, {
+      runId: this.input.runId,
+      events: this.produced.filter(({ type }) => type === EventType.CUSTOM),
+      reply: this.reply,
+      unfinished: this.translator.unfinished(),
+    });
+  }
+
+  /**
+   * A later message in the thread takes the run's place. That is no stop: the turn goes on, another run
+   * follows it (`followAgain`), and the message waits in its lane. Not for a run
+   * whose answer is waited for where it was started (a routine, a goal): that one is told it failed and
+   * may ask again, so the turn is stopped.
+   */
+  private makeWay() {
+    // Its prompt never went out: back in its lane, ahead of the message.
+    if (this.left === "opening" && this.turnId)
+      void this.config.turns
+        .unclaim(this.config.tenantId, this.turnId)
+        .catch(() => undefined);
+    const working = (this.left ?? this.phase) === "running" && this.turnId;
+    if (working) this.leaveToNext();
+    this.handle.reject(new Error("a later message took the run's place"));
+    this.madeWay = true;
+    leaveGoingOn(this.input.runId);
+    this.finish([this.finished()]);
+    if (working) void this.config.relay.followAgain(this.target, working);
   }
 
   /** The consumer went away: nothing more is said, the turn itself is left to the device. */
   dispose() {
     if (this.phase === "over") return;
+    this.left = this.phase;
     this.release();
     this.phase = "over";
   }
@@ -1227,6 +1410,11 @@ export class DeviceAcpAgent extends AbstractAgent {
     return this.config.reachable();
   }
 
+  /** A later message took the run's place: what it said is half an answer. */
+  get madeWay(): boolean {
+    return this.current?.madeWay === true;
+  }
+
   run(input: RunAgentInput): Observable<BaseEvent> {
     /*
      * With room for the server's own events (the delivery loop's cards, `emitRunEvent`), and what the
@@ -1238,10 +1426,8 @@ export class DeviceAcpAgent extends AbstractAgent {
         const run = new AcpRun(this.config, input, subscriber, this.handle);
         this.current = run;
         run.start();
-        return () => {
-          run.dispose();
-          if (this.current === run) this.current = undefined;
-        };
+        // Still `current` afterwards: a stop that comes after this one still has to reach the device.
+        return () => run.dispose();
       }),
     );
   }
@@ -1298,6 +1484,8 @@ export type DeviceAcpRuntime = {
    * on the owner's own settings.
    */
   model?: AcpModelAccess;
+  /** See {@link DeviceAcpAgentConfig.turnTimeoutMs}. Injected for a test. */
+  turnTimeoutMs?: number;
   /**
    * The link to cloud employees' computers (cloud-link.ts). Absent: a cloud employee's turns have no
    * road, and its computer is not reachable.
@@ -1396,6 +1584,7 @@ export function deviceAcpAgentFor(
     ...(options.claimed ? { claimed: options.claimed } : {}),
     ...(options.claimed && options.adopted ? { adopted: true } : {}),
     ...(options.unattended ? { unattended: options.unattended } : {}),
+    turnTimeoutMs: runtime.turnTimeoutMs,
   });
 }
 
@@ -1432,14 +1621,15 @@ export type AcpThreadRunner = {
  * to close the card it left open).
  *
  * Once the run is over, `announce` is told its answer, or that it failed (to bump the roster, or put
- * it in a group's shared transcript). A run that only found the turn queued again says nothing.
+ * it in a group's shared transcript), or with no text that it ended without a word. A run that only
+ * found the turn queued again says nothing.
  *
  * `adopt` (the relay's `adoptTurn`): the same, for a turn ALREADY ON THE DEVICE that no run of this
  * process follows (after a restart, or a reconnect from another server). The run sends nothing: it
  * follows the turn from now on, finishes the card the turn answers for, and its answer is announced
  * the same way. Resolves true once it follows the turn; false, changing nothing, when the turn has no
- * employee, computer or thread to go on in (the relay then cancels it); throws when the thread is
- * mid-run here (tried again on the device's next replay).
+ * employee, computer or thread to go on in (the relay then cancels it); throws `ConversationTaken` when
+ * the thread is mid-run (the relay tries again, and keeps what comes of the turn meanwhile).
  */
 export type AcpTurnStarter = ((row: AcpTurnRow) => Promise<void>) & {
   adopt: (row: AcpTurnRow) => Promise<boolean>;
@@ -1460,8 +1650,13 @@ export function createAcpTurnStarter(options: {
     agentId: string;
     threadId: string;
     ownerUserId: string;
+    /** The card the turn answers for. */
+    runRef?: string;
+    /** Empty where it did the work and said nothing. */
     text: string;
     failed: boolean;
+    /** The run had its time while the computer was away: another run tells what comes of the work. */
+    goesOn: boolean;
   }) => Promise<void>;
   abandoned?: (row: AcpTurnRow, runRef: string | undefined) => Promise<void>;
   log?: (message: string) => void;
@@ -1487,6 +1682,49 @@ export function createAcpTurnStarter(options: {
         return stored !== null && acpPromptOf(stored).accountCut === true;
       },
     );
+  /** Whether the run going on in the turn's conversation is one that carries this turn. */
+  const byItsOwnRun = async (row: AcpTurnRow): Promise<boolean> => {
+    const { runRef } = acpPromptOf(row);
+    const [run] = await database
+      .select({ id: threadRuns.id })
+      .from(threadRunLiveness)
+      .innerJoin(threadRuns, eq(threadRuns.id, threadRunLiveness.runId))
+      .where(
+        and(
+          eq(threadRuns.threadId, row.threadId),
+          eq(threadRunLiveness.status, "running"),
+          or(
+            sql`starts_with(${threadRuns.id}, ${`acp-${row.turnId}-`})`,
+            ...(runRef ? [eq(threadRuns.id, runRef)] : []),
+          ),
+        ),
+      )
+      .limit(1);
+    return run !== undefined;
+  };
+  /**
+   * The card followed in the turn's conversation that the run which asked for the turn was of (that run is over, or
+   * went with its server). Not told, the turn would be a round of the card that conversation had last.
+   */
+  const cardOf = async (row: AcpTurnRow): Promise<string | undefined> => {
+    const { runRef } = acpPromptOf(row);
+    if (!runRef) return undefined;
+    const [card] = await database
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(
+        and(
+          eq(tasks.tenantId, row.tenantId),
+          eq(tasks.threadRef, row.threadId),
+          eq(tasks.executorAgentId, row.agentId),
+          eq(tasks.tracked, true),
+          isRunOfCard(runRef),
+        ),
+      )
+      .orderBy(desc(tasks.createdAt))
+      .limit(1);
+    return card?.id;
+  };
   /** False: the turn has nowhere to go on (not started, nothing changed). */
   const post = (row: AcpTurnRow, adopted: boolean): Promise<boolean> =>
     inItsSignIn(row, async () => {
@@ -1495,16 +1733,18 @@ export function createAcpTurnStarter(options: {
       if (adopted && accountCut) return false;
       const employee = await options.employeeFor(row);
       const [thread] = await database
-        .select({ agentId: threads.agentId, tenantId: threads.tenantId })
+        .select({ tenantId: threads.tenantId })
         .from(threads)
         .where(eq(threads.id, row.threadId))
         .limit(1);
-      // A thread not stored yet (an employee's first turn in a group) is made by the run itself.
+      // A thread not stored yet (an employee's first turn in a group) is made by the run itself. One that is
+      // another employee's is where its person gave it this work with @ (`channels/dispatch.ts`).
       if (
         !employee ||
         employee.deviceId !== row.deviceId ||
-        (thread &&
-          (thread.tenantId !== row.tenantId || thread.agentId !== row.agentId))
+        // Deleted while it waited: nobody would see it work, nor what became of it.
+        (!adopted && (await conversationDeleted(database, row))) ||
+        (thread && thread.tenantId !== row.tenantId)
       ) {
         if (adopted) return false;
         log(
@@ -1524,7 +1764,13 @@ export function createAcpTurnStarter(options: {
       if (adopted) markModelFree(agent);
       await runner.hydrate();
       if (await runner.isRunning({ threadId: row.threadId }))
-        throw new Error(`thread ${row.threadId} is mid-run`);
+        throw new ConversationTaken(
+          `thread ${row.threadId} is mid-run`,
+          adopted && (await byItsOwnRun(row)),
+        );
+      // Stopped since it was claimed: a run of it would wait for a session nobody opens.
+      const stored = adopted ? null : await turns.get(row.tenantId, row.turnId);
+      if (stored && isFinalAcpTurnStatus(stored.status)) return false;
       const history = runner.getThreadMessages(row.threadId);
       agent.threadId = row.threadId;
       agent.setMessages(history);
@@ -1552,8 +1798,10 @@ export function createAcpTurnStarter(options: {
             agentId: row.agentId,
             threadId: row.threadId,
             ownerUserId: employee.ownerUserId,
+            ...(runRef ? { runRef } : {}),
             text,
             failed: failedRun,
+            goesOn: workGoesOn(runId),
           }),
         ).catch((reason: unknown) =>
           log(
@@ -1561,7 +1809,8 @@ export function createAcpTurnStarter(options: {
           ),
         );
       };
-      const start = () =>
+      const card = await cardOf(row);
+      const begin = () =>
         runner.run({
           threadId: row.threadId,
           agent,
@@ -1575,6 +1824,7 @@ export function createAcpTurnStarter(options: {
             forwardedProps: {},
           },
         });
+      const start = () => (card ? turnForCard(card, begin) : begin());
       // Refused, not started over a turn that came in since the question above: it is tried again.
       onlyOnIdleThread(() =>
         runRef ? adoptRunnerCard(runRef, start) : clearPersonChat(start),
@@ -1585,6 +1835,12 @@ export function createAcpTurnStarter(options: {
             message?: unknown;
             name?: unknown;
           };
+          // Each message on its own, as where it was waited for (`handoff-delivery.ts`).
+          if (
+            event.type === EventType.TEXT_MESSAGE_START &&
+            said.at(-1)?.trim()
+          )
+            said.push("\n\n");
           if (
             event.type === EventType.TEXT_MESSAGE_CONTENT &&
             typeof delta === "string"
@@ -1594,22 +1850,28 @@ export function createAcpTurnStarter(options: {
             error =
               typeof message === "string" && message
                 ? message
-                : `${employee.name}没能完成这件活。`;
+                : couldNotFinish(employee.name);
           else if (event.type === EventType.CUSTOM && name === "acp.queued")
             queuedAgain = true;
         },
         error: (reason) => {
-          runFailed(reason);
+          runFailed(
+            reason instanceof ThreadBusyError
+              ? new ConversationTaken(reason.message)
+              : reason,
+          );
           // Before its prompt went out it goes back in the queue and is tried again: nothing to say.
-          if (prompted) tell(`${employee.name}没能完成这件活。`, true);
+          if (prompted) tell(couldNotFinish(employee.name), true);
         },
         complete: () => {
           runFailed(new Error("the run ended before its prompt was written"));
           // Before its prompt went out the turn is back in the queue: nothing to say yet.
           if (queuedAgain || !prompted) return;
+          // Half of an answer: the run that follows the work from here on tells it.
+          if (agent.madeWay) return;
           const text = said.join("").trim();
           if (error) tell(text ? `${text}\n\n${error}` : error, true);
-          else if (text) tell(text, false);
+          else tell(text, false);
         },
       });
       await Promise.race([agent.started, failed]);

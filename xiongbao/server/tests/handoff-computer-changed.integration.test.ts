@@ -564,7 +564,7 @@ async function handedOverWhileOff(name: string) {
   await here.handsOver();
   expect(await until(here.over)).toBe(true);
   expect(await here.waiting()).toEqual(["queued"]);
-  expect(await here.shown()).toEqual(["delivered"]);
+  expect(await here.shown()).toEqual(["queued"]);
   return here;
 }
 /** The same, but a first try began, and went wrong: it is the second that found the computer off. */
@@ -596,7 +596,7 @@ for (const [n, [what, waits, change]] of CHANGES.entries())
     if (waits) {
       expect(await here.waiting()).toEqual(["queued"]);
       expect(said).toEqual([]);
-      expect(await here.shown()).toEqual(["delivered"]);
+      expect(await here.shown()).toEqual(["queued"]);
       return;
     }
     await isToldWhereItWasAsked(here);
@@ -662,7 +662,9 @@ test("a first try had begun, the computer was off for the second, and their acco
     takeBackAcpTurns(database, here.me.id, { keepOwn: false }),
   );
   await tellsDropped(here.me.id);
-  expect(said).toEqual([QUEUED_CUT_REASON]);
+  expect(said).toEqual([
+    QUEUED_CUT_REASON.replace("这件活", `交给${here.codex.name}的这件活`),
+  ]);
   expect(saidIn).toEqual([here.me.threadId]);
   expect(await here.shown()).toEqual(["stopped"]);
 });

@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { type BaseEvent, EventType, type RunAgentInput } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import {
   ACP_DELIVERY_LATE_NOTE,
@@ -20,6 +21,7 @@ import {
 import { isExternalEmployee } from "../src/agents/acp/external";
 import { createAcpRelay } from "../src/agents/acp/relay";
 import { type AcpTurnRow, createAcpTurnStore } from "../src/agents/acp/turns";
+import { rosterLineFrom } from "../src/agents/handoff-wiring";
 import {
   configureBotLifecycle,
   resetBotLifecycleForTests,
@@ -35,6 +37,9 @@ import {
   acpTurns,
   agentProfiles,
   agents,
+  channelAgents,
+  channels,
+  intelligenceChannelMappings,
   tasks,
   threadRunEvents,
   threadRuns,
@@ -136,6 +141,7 @@ afterAll(async () => {
       await database.delete(threadRuns).where(eq(threadRuns.tenantId, id));
       await database.delete(threads).where(eq(threads.tenantId, id));
       await database.delete(tasks).where(eq(tasks.tenantId, id));
+      await database.delete(channels).where(eq(channels.tenantId, id));
       await database
         .delete(usageCounters)
         .where(eq(usageCounters.tenantId, id));
@@ -165,6 +171,8 @@ async function harness(
     /** Stands in for the delivery loop's end hook (a slow one, say). */
     ended?: AcpDelivery["ended"];
     deliverySettleMs?: number;
+    /** What the card's 接下 waits for before it is written. */
+    beforeAccept?: () => Promise<void>;
   } = {},
 ) {
   const tenantId = `acpdl-${suite}-${randomUUID().slice(0, 8)}`;
@@ -232,7 +240,13 @@ async function harness(
     log: () => undefined,
   });
   const realDelivery = createAcpDelivery({
-    delivery,
+    delivery: {
+      ...delivery,
+      accept: async (...card) => {
+        await options.beforeAccept?.();
+        return delivery.accept(...card);
+      },
+    },
     gate,
     dispatched: channelDispatched(database),
     timeZone: async () => "Asia/Shanghai",
@@ -264,12 +278,15 @@ async function harness(
       ...(claimed ? { claimed } : {}),
       log: () => undefined,
     });
+  /** What the runs its queue started had to say, where nobody waited for them. */
+  const told: { text: string }[] = [];
   starter = createAcpTurnStarter({
     database,
     turns,
     runner,
     employeeFor: async () => employee,
     agentFor: (_employee, row) => agentOf(row),
+    announce: async (answer) => void told.push(answer),
     log: () => undefined,
   });
   const from = { ...target, connectionId: "conn-1" };
@@ -509,6 +526,7 @@ async function harness(
     employee,
     acpDelivery,
     runTurn,
+    told,
     state,
     target,
     relay,
@@ -1018,6 +1036,32 @@ describe("external employees in the delivery loop", () => {
     },
   );
 
+  test("stopped as it starts, before the card has it down as taken on: the card has no round on any more, and says that it stopped", async () => {
+    const taking = Promise.withResolvers<void>();
+    const stopped = Promise.withResolvers<void>();
+    const h = await harness({
+      beforeAccept: async () => {
+        taking.resolve();
+        await stopped.promise;
+      },
+    });
+    const threadId = `acpdl-thread-${randomUUID().slice(0, 8)}`;
+    const work = h.say(threadId, "把导出改成异步", { dispatched: true });
+    await h.open(threadId, 0);
+    await taking.promise;
+    await runAsTenant(h.tenantId, () => h.runner.stop({ threadId }));
+    await work.done;
+    stopped.resolve();
+    const card = async () =>
+      (await h.cards()).find((row) => row.runRef === work.runId);
+    await until(async () => Boolean((await card())?.lastError), "the card");
+    expect(await card()).toMatchObject({
+      tracked: true,
+      activeRunRef: null,
+      lastError: RUN_ENDED_EARLY,
+    });
+  });
+
   test("stopped once it is done, while its hand-in is still being settled: it did finish", async () => {
     const h = await harness({
       ended: () => new Promise<string | undefined>(() => undefined),
@@ -1224,6 +1268,105 @@ describe("external employees in the delivery loop", () => {
     expect((await h.history(card.id)).map((row) => row.kind)).toEqual(
       expect.arrayContaining(["dispatched", "accepted"]),
     );
+  });
+
+  test("the same while its computer is away: begun in that conversation once it is back, and answered there", async () => {
+    const h = await harness();
+    const channelId = `acpdl-ch-${randomUUID().slice(0, 8)}`;
+    const threadId = `acpdl-thread-${randomUUID().slice(0, 8)}`;
+    const pinned = `acpdl-pinned-${suite}`;
+    await runAsTenant(h.tenantId, async () => {
+      await database.insert(agents).values({
+        id: pinned,
+        name: "小助",
+        type: "built_in",
+        configuration: {},
+      });
+      await database.insert(threads).values({ id: threadId, agentId: pinned });
+      await database
+        .insert(channels)
+        .values({ id: channelId, name: "小助", description: "" });
+      await database
+        .insert(channelAgents)
+        .values({ channelId, agentId: pinned });
+      await database
+        .insert(intelligenceChannelMappings)
+        .values({ userId: h.tenantId, channelId, threadId });
+    });
+    const dispatch = createChannelDispatch({
+      queue: createWorkQueue(database),
+      owner: `acpdl-dispatch-${randomUUID()}`,
+      board: projector,
+      channel: async () => ({ id: channelId, threadId, agentIds: [pinned] }),
+      bot: async () => ({ id: h.agentId, name: "小码" }),
+      actorFor: async (id) => ({ id, role: "user" }),
+      runTurn: h.runTurn,
+    });
+    h.state.reachable = false;
+    const submitted = await runAsTenant(h.tenantId, () =>
+      dispatch.submit({ id: h.tenantId, role: "user" }, channelId, {
+        id: `msg-${randomUUID()}`,
+        agentId: h.agentId,
+        text: "把发票导出做完",
+      }),
+    );
+    expect(await dispatch.sweep()).toBe(true);
+
+    h.state.reachable = true;
+    const resumed = h.relay.resumeQueued(h.target);
+    const turn = await h.open(threadId, 0);
+    await resumed;
+    await h.said(
+      threadId,
+      turn.turnId,
+      "结论：发票导出做完了。\n自查：导出过一次。",
+    );
+    await h.end(threadId, turn.turnId);
+    await until(
+      async () =>
+        (await h.cards()).find((row) => row.id === submitted.taskId)?.status ===
+        "awaiting_review",
+      "the card",
+    );
+    const read = async () => {
+      const [row] = await runAsTenant(h.tenantId, () =>
+        database
+          .select({ messages: threads.messagesSnapshot })
+          .from(threads)
+          .where(eq(threads.id, threadId)),
+      );
+      return JSON.stringify(row?.messages);
+    };
+    await until(
+      async () => (await read()).includes("发票导出做完了。"),
+      "the answer",
+    );
+    expect(h.told.map(({ text }) => text)).toEqual([
+      "结论：发票导出做完了。\n自查：导出过一次。",
+    ]);
+    // On the roster that conversation is the other employee's, so the line says whose answer it is.
+    const roster = (agentId: string) =>
+      runAsTenant(h.tenantId, () =>
+        rosterLineFrom(database)({ threadId, agentId, text: "做完了" }),
+      );
+    expect(await roster(h.agentId)).toEqual({
+      channelId,
+      agentId: pinned,
+      text: "小码：做完了",
+    });
+    expect(await roster(pinned)).toMatchObject({ text: "做完了" });
+    // Whoever its first run was of: the person may have begun it with the work they gave with @.
+    await runAsTenant(h.tenantId, () =>
+      database
+        .update(threads)
+        .set({ agentId: h.agentId })
+        .where(eq(threads.id, threadId)),
+    );
+    expect(await roster(h.agentId)).toEqual({
+      channelId,
+      agentId: pinned,
+      text: "小码：做完了",
+    });
   });
 
   test("work asked of it in a group is followed; a peer's 转交 is not", async () => {

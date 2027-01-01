@@ -49,6 +49,13 @@ import {
   isExternalEmployee,
 } from "./agents/acp/external";
 import {
+  closeInterruptedCard,
+  closesAbandoned,
+  closesTurns,
+  createLeftWork,
+  endOnCard,
+} from "./agents/acp/left-work";
+import {
   type AcpPermissionBridge,
   type AcpPermissionBridgeDeps,
   createAcpApprovalHirer,
@@ -73,6 +80,11 @@ import { createAgentFetch } from "./agents/endpoint";
 import { createHandoffDesk } from "./agents/handoff";
 import { createHandoffRunner } from "./agents/handoff-runner";
 import {
+  endWorkUnderWay,
+  handedWorkComesBack,
+  handedWorkEnds,
+  rosterLineFrom,
+  sayWhereHopWasAsked,
   sayWhereTurnWasAsked,
   startHandoffDelivery,
 } from "./agents/handoff-wiring";
@@ -1021,6 +1033,11 @@ await startupLifecycle.run(async (startup) => {
       // What waited for a removed computer was given up: its conversation hears of it now, not never.
       tellGivenUp([target]);
     },
+    onRemoved: async (target) => {
+      const gone = deviceChannel.letGo(target);
+      tellGivenUp([target]);
+      await gone;
+    },
     onGivenUp: (computers) => tellGivenUp(computers),
     // 设备模式里员工记着上一件活用的那台：他在卡片上改用另一台，接着做的就要去新的那台。
     onMoved: (agentIds, target) => {
@@ -1059,6 +1076,7 @@ await startupLifecycle.run(async (startup) => {
   const deviceChannel = createDeviceChannel({
     queue: deviceQueue,
     authorize: (target, version) => deviceStore.isRegistered(target, version),
+    leaving: (target) => acpRelay.leave(target),
     afterFlush: async (target) => {
       await queuedResults?.announce(target).catch(() => undefined);
       await tellDroppedTurns?.(target.tenantId).catch(() => undefined);
@@ -1115,6 +1133,14 @@ await startupLifecycle.run(async (startup) => {
   let startAcpTurn: AcpTurnStarter | undefined;
   // The permission bridge, built further down once the approval service exists.
   let acpPermissionBridge: AcpPermissionBridge | undefined;
+  /** What a computer was at when it was taken away, or had lost when it came back, with no run following it. */
+  let closeLeftWork: ReturnType<typeof createLeftWork> | undefined;
+  const externalTurnClosed = closesTurns({
+    // Built further down too.
+    board: { finished: (run) => taskProjector.finished(run) },
+    expire: (turn) => acpPermissionBridge?.expireTurn(turn),
+    leftWork: (turn) => closeLeftWork?.(turn),
+  });
   /** The group service's `acpPermission`, once it is built (below). */
   let acpGroupLine: AcpPermissionBridgeDeps["groupLine"];
   const acpRelay = createAcpRelay({
@@ -1135,24 +1161,16 @@ await startupLifecycle.run(async (startup) => {
         throw new Error("外部员工的轮次在这台服务器上还不能运行。");
       return startAcpTurn.adopt(row);
     },
+    suspended: (tenantId) => isAccessRevoked(database, tenantId),
+    removed: async (target) => !(await deviceStore.isRegistered(target)),
     // A permission request no run carries still reaches its hirer.
-    permission: (row, frame) => {
-      void acpPermissionBridge?.onRequest(acpPermissionRequestOf(row, frame));
+    permission: (row, frame, say) => {
+      void acpPermissionBridge?.onRequest({
+        ...acpPermissionRequestOf(row, frame),
+        ...(say ? { say } : {}),
+      });
     },
-    /*
-     * A turn ended here: its open approvals expire, and, when no run followed it, the card it answers
-     * for is closed (failed: it did not finish its work).
-     */
-    closed: async (turn, { followed }) => {
-      await acpPermissionBridge?.expireTurn(turn);
-      if (!followed && turn.runRef)
-        await taskProjector.finished({
-          tenantId: turn.tenantId,
-          runRef: turn.runRef,
-          failed: true,
-          onlyUnsettled: true,
-        });
-    },
+    closed: externalTurnClosed,
   });
   /*
    * Whether a computer not connected to this process is connected to another server of this
@@ -4110,7 +4128,20 @@ await startupLifecycle.run(async (startup) => {
         failed: true,
         onlyUnsettled: true,
       }),
+    endOnCard: (turn, error) =>
+      endOnCard({ database, delivery: deliveryLoop }, turn, error, {
+        begun: false,
+      }),
     tell: sayWhereTurnWasAsked(database, sayWhereAsked),
+  });
+  const bringHandedWorkBack = handedWorkComesBack(database);
+  /** Of an external employee's work, in the conversation it was given in with @ too, which is another's. */
+  const sayInWhosever = sayWhereHopWasAsked(database, sayWhereAsked);
+  closeLeftWork = createLeftWork({
+    database,
+    delivery: deliveryLoop,
+    bringBack: handedWorkEnds(database),
+    say: (line) => sayInWhosever({ ...line, handedTo: line.agentId }),
   });
 
   /*
@@ -4123,32 +4154,31 @@ await startupLifecycle.run(async (startup) => {
     turns: acpTurnStore,
     runner: localThreadRunner,
     employeeFor: (row) => loadDeviceAcpEmployee(database, row.agentId),
-    // A card the queueing run left open, for a turn that will now never run, is closed failed.
-    abandoned: async (row, runRef) => {
-      if (runRef)
-        await taskProjector.finished({
-          tenantId: row.tenantId,
-          runRef,
-          failed: true,
-          onlyUnsettled: true,
-        });
-    },
-    announce: async ({ threadId, agentId, ownerUserId, text }) => {
+    // A turn that will now never run, whose card the queueing run left open.
+    abandoned: closesAbandoned(externalTurnClosed),
+    announce: async ({
+      tenantId,
+      threadId,
+      agentId,
+      ownerUserId,
+      runRef,
+      text,
+      goesOn,
+    }) => {
+      // Work another employee handed to it is waited for in that one's conversation, not in this thread.
+      if (await bringHandedWorkBack({ tenantId, runRef, text, goesOn })) return;
+      if (!text) return;
       if (
         await groupConversations.announceExternal({ threadId, agentId, text })
       )
         return;
-      const [mapped] = await database
-        .select({ channelId: intelligenceChannelMappings.channelId })
-        .from(intelligenceChannelMappings)
-        .where(eq(intelligenceChannelMappings.threadId, threadId))
-        .limit(1);
-      if (!mapped) return;
+      const line = await rosterLineFrom(database)({ threadId, agentId, text });
+      if (!line) return;
       const actor = await actorFor(ownerUserId).catch(() => null);
       if (!actor) return;
-      await channelStore.recordActivity(actor, mapped.channelId, {
-        text,
-        agentId,
+      await channelStore.recordActivity(actor, line.channelId, {
+        text: line.text,
+        agentId: line.agentId,
         at: new Date(),
       });
     },
@@ -4638,8 +4668,10 @@ await startupLifecycle.run(async (startup) => {
     try {
       const closed = await interruptStaleRuns({
         database,
-        closeCard: ({ tenantId, runId }) =>
-          taskProjector.finished({ tenantId, runRef: runId, failed: true }),
+        closeCard: closeInterruptedCard({
+          turns: acpTurnStore,
+          board: taskProjector,
+        }),
         closed: async (run) => {
           try {
             await localThreadRunner.adoptClosedRun(
@@ -7021,6 +7053,7 @@ await startupLifecycle.run(async (startup) => {
         modelNotConnected(database, agentId, deploymentCredential),
       hold: holdConversation,
       say: sayWhereAsked,
+      tellDropped: async (tenantId) => tellDroppedTurns?.(tenantId),
       startup,
     });
   }
@@ -7635,13 +7668,19 @@ await startupLifecycle.run(async (startup) => {
       // AUT3: the WakerFlow target is registered above, so the form may offer it.
       wakerflowAutomations: true,
       lifecycle: {
-        lifecycle: createBotLifecycleStore(database, tellGivenUp),
+        lifecycle: createBotLifecycleStore(
+          database,
+          tellGivenUp,
+          endWorkUnderWay(database, acpRelay),
+        ),
         reset: createBotReset({
           database,
           softDeleteChannel: (actor, channelId) =>
             channelStore.softDelete(actor, channelId),
         }),
-        activity: createActivityStore(database),
+        activity: createActivityStore(database, {
+          endTurn: (tenantId, turnId) => acpRelay.cancelTurn(tenantId, turnId),
+        }),
         wakeUps: wakeUpStore,
         profiles: agentProfileStore,
         tasks: taskRunner,

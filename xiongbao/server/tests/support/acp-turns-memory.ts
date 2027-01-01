@@ -2,6 +2,7 @@ import {
   ACTIVE_ACP_TURN_STATUSES,
   type AcpTurnRow,
   type AcpTurnStore,
+  acpPromptOf,
   isFinalAcpTurnStatus,
 } from "../../src/agents/acp/turns";
 import type { AcpTurnStatus } from "../../src/db/schema";
@@ -65,12 +66,24 @@ export function createMemoryAcpTurnStore(): AcpTurnStore & {
         ),
       ).map(copy);
     },
-    async setStatus(tenantId, turnId, status, lastSeq) {
+    async setStatus(tenantId, turnId, status, lastSeq, failed) {
       const row = byTurn(tenantId, turnId);
       if (!row || isFinalAcpTurnStatus(row.status)) return false;
       row.status = status;
+      if (failed) row.prompt = { ...acpPromptOf(row), failed: true };
       if (lastSeq !== undefined) row.lastSeq = Math.max(row.lastSeq, lastSeq);
       return true;
+    },
+    async openFor(tenantId, runId) {
+      return ordered(
+        rows.filter(
+          (row) =>
+            row.tenantId === tenantId &&
+            (acpPromptOf(row).runRef === runId ||
+              runId.startsWith(`acp-${row.turnId}-`)) &&
+            !isFinalAcpTurnStatus(row.status),
+        ),
+      ).map(copy);
     },
     async countQueued(tenantId, agentId) {
       return rows.filter(
@@ -111,6 +124,7 @@ export function createMemoryAcpTurnStore(): AcpTurnStore & {
       const row = byTurn(tenantId, turnId);
       if (row?.status !== "queued") return null;
       row.status = "sent";
+      row.prompt = { ...acpPromptOf(row), claimedAt: Date.now() };
       return copy(row);
     },
     async unclaim(tenantId, turnId) {

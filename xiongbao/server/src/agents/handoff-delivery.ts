@@ -27,11 +27,14 @@ import { modelNamedIn, recordHeadlessModelUsage } from "../admin/controls";
 import type { AuditInitiator } from "../audit";
 import type { QuotaService } from "../quota/limits";
 import type { TaskProjector } from "../tasks/projector";
+import { workGoesOn } from "../threads/making-way";
 import { markModelFree } from "../threads/model-free";
 import { onlyStopped, saidAll } from "../threads/stopped-runs";
 import { suppressRunnerCard } from "../threads/unattended-card";
+import { couldNotFinish } from "./acp/left-work";
 import { RUN_ASSERTION_PROP } from "./callback-token";
 import type { HandoffDelivery, HandoffWork } from "./handoff-runner";
+import { BotPausedError } from "./lifecycle";
 import { textOf } from "./message-text";
 
 /** Whatever runs an agent against a thread and records what it did. */
@@ -132,6 +135,8 @@ export function createHandoffDelivery(options: {
     text: string;
     /** The Bot whose words these are, when they are not the thread's own Bot's. */
     answeredBy?: string;
+    /** They are this server's own, under this id (`offerAnswerHome`). */
+    fixed?: string;
   }) => Promise<void>;
   /**
    * Show the asking conversation as working while a FORWARD hop runs, and stop when it is over.
@@ -179,6 +184,30 @@ export function createHandoffDelivery(options: {
    */
   deadlineMs?: number;
   /**
+   * The name of the external employee this Bot is (Codex and the like), or null for any other Bot.
+   *
+   * Its turn is work on somebody's computer, which takes the time it takes and is bounded by itself. Given
+   * up on at the deadline, the hop would be tried again and the computer given the same work once more, while
+   * it is still doing it: so at the deadline only the WAIT ends. The hop is over, says so, and what comes of
+   * the work is brought home later (`comesBack`).
+   */
+  externalEmployee?: (botId: string) => Promise<string | null>;
+  /**
+   * Whether an external employee's computer had done the work of this run, also where the run is still handing
+   * in what was made: a pause then stops nothing, and the work is not said to be unfinished.
+   */
+  workIsDone?: (input: { actorId: string; runId: string }) => Promise<boolean>;
+  /**
+   * Brings home what became of work that went on after its hop (`runId`) was over. `goesOn`: the run is over,
+   * the work is not, and another run brings home what comes of it.
+   */
+  comesBack?: (input: {
+    actorId: string;
+    runId: string;
+    text: string;
+    goesOn: boolean;
+  }) => Promise<unknown>;
+  /**
    * How long a hop waits for the conversation it speaks in to be free before handing the hop back to
    * the queue. Overridden by tests; see `BUSY_WAIT_MS`.
    */
@@ -217,14 +246,27 @@ export function createHandoffDelivery(options: {
     quota,
     modelNotConnected,
     botNames,
+    externalEmployee,
+    workIsDone,
+    comesBack,
     deadlineMs = DEFAULT_DELIVERY_DEADLINE_MS,
     busyWaitMs = BUSY_WAIT_MS,
     renewEveryMs = LOCK_RENEW_EVERY_MS,
     lockLifetimeMs = THREAD_LOCK_TTL_SECONDS * 1000,
   } = options;
 
-  return {
-    async deliver({ work, message, shown, assertion, runId: asRun }) {
+  const inFull = {
+    async deliver(
+      {
+        work,
+        message,
+        shown,
+        assertion,
+        runId: asRun,
+        stillDue,
+      }: Parameters<HandoffDelivery["deliver"]>[0],
+      hop: HopTurn,
+    ) {
       /*
        * Admitted before anything else, as every headless turn is: refused if the person paused the
        * Bot while this hop waited, or if "Use Bots" or the model allowlist refuse it, before the Bot
@@ -233,12 +275,18 @@ export function createHandoffDelivery(options: {
        * The signal it returns aborts if they pause the Bot while it works, on this replica at once
        * and from any other through the watcher. The runner's check before claiming is not enough on
        * its own, because a hop runs for minutes.
+       *
+       * Not where it only says this server's own words of how handed-over work ended: no Bot speaks
+       * there, and its person is told, whoever is paused.
        */
-      const paused = await admission({
-        ownerUserId: work.actorId,
-        agentId: work.toBotId,
-        threadId: work.answerIn ?? undefined,
-      });
+      const paused =
+        work.answerIn && work.answer && work.fixed
+          ? new AbortController().signal
+          : await admission({
+              ownerUserId: work.actorId,
+              agentId: work.toBotId,
+              threadId: work.answerIn ?? undefined,
+            });
       /*
        * An answer going home is said, not generated. The Bot that was asked has already answered;
        * what is left is putting its words in the person's conversation under its name, which needs
@@ -302,6 +350,7 @@ export function createHandoffDelivery(options: {
        * will ever be shown.
        */
       const said: string[] = [];
+      hop.said = said;
       let saying = "";
       /** The first model the stream named: what a remote Bot, which picks its own, is recorded as. */
       let observedModel: string | undefined;
@@ -324,6 +373,14 @@ export function createHandoffDelivery(options: {
                 seen.count += 1;
                 const type = String(emitted?.event?.type ?? "");
                 seen.last = type;
+                const { name, message: why } = (emitted?.event ?? {}) as {
+                  name?: unknown;
+                  message?: unknown;
+                };
+                if (type === "CUSTOM" && name === "acp.queued")
+                  hop.queued = true;
+                if (type === "RUN_ERROR" && typeof why === "string")
+                  hop.error = why;
                 if (
                   !observedModel &&
                   type !== "MESSAGES_SNAPSHOT" &&
@@ -426,6 +483,7 @@ export function createHandoffDelivery(options: {
             }),
           busyWaitMs,
           paused,
+          stillDue,
         );
         if (!held) {
           /*
@@ -438,6 +496,7 @@ export function createHandoffDelivery(options: {
         }
 
         const runId = held.runId;
+        hop.runId = runId;
 
         /*
          * The board's place for this hop, and whether it got an answer. Declared here rather than where
@@ -593,7 +652,7 @@ export function createHandoffDelivery(options: {
                   forwardedProps: { [RUN_ASSERTION_PROP]: assertion },
                 },
               }),
-              deadlineMs,
+              hop.deadlineMs,
               AbortSignal.any([paused, lockLost.signal]),
               () => {
                 return runner
@@ -608,7 +667,13 @@ export function createHandoffDelivery(options: {
                 }`,
               (error) => onlyStopped(runId, error),
             ),
-          );
+          ).catch(async (error: unknown) => {
+            const done =
+              hop.deadlineMs === null &&
+              error instanceof BotPausedError &&
+              (await workIsDone?.({ actorId: work.actorId, runId }));
+            if (!done) throw error;
+          });
           // Stopped because its person's access went, it ends like one that answered, with half of it said.
           // An answer carried home is whole already, whatever was cut since.
           if (!spoken)
@@ -619,6 +684,7 @@ export function createHandoffDelivery(options: {
             }));
           // What it had said is carried back, marked as half of an answer.
           if (stopped && said.length > 0) said.unshift(RUN_ENDED_EARLY);
+          hop.cutShort = stopped;
           answered = true;
           /*
            * The model the hop ran on, on the row its card reads (story H4) — the gate never saw it.
@@ -648,6 +714,7 @@ export function createHandoffDelivery(options: {
               agentId: work.toBotId,
               text: said.join("\n\n"),
               ...(spoken ? { answeredBy: work.fromBotId } : {}),
+              ...(work.fixed ? { fixed: work.fixed } : {}),
             }).catch(() => {
               // The turn happened. A roster that has not caught up is worth less than a hop reported
               // as failed and run a second time.
@@ -661,14 +728,25 @@ export function createHandoffDelivery(options: {
            * deadline, and on a pause, so anything that did not come back answered is a hop that did not
            * finish. The write never replaces the hop's own outcome -- the throw still goes up to the
            * runner, which is what puts the hop back on the queue or relays the failure.
+           *
+           * Not where the turn only went into an external employee's queue (`acp.queued`), nor where its
+           * computer went away and the work goes on over there: the run that follows the work from then on
+           * finishes this card (`adoptRunnerCard`).
            */
-          if (board && card) {
-            await board
-              .finished({
+          if (board && card && !hop.queued && !workGoesOn(runId)) {
+            const close = () =>
+              board.finished({
                 tenantId: work.actorId,
                 runRef: runId,
                 failed: !answered,
                 stopped,
+              });
+            await close()
+              // An external employee's work may have gone on for long, and no sweep looks at a hop's card.
+              .catch(async (error) => {
+                if (hop.deadlineMs !== null) throw error;
+                await Bun.sleep(CLOSE_AGAIN_MS);
+                await close();
               })
               .catch(() => {});
           }
@@ -689,7 +767,7 @@ export function createHandoffDelivery(options: {
             .catch(() => {});
         }
       } finally {
-        if (lightsAskingChannel) {
+        if (lightsAskingChannel && !hop.letGo) {
           await setBusy?.({ threadId: work.threadId, busy: false }).catch(
             () => {},
           );
@@ -703,7 +781,102 @@ export function createHandoffDelivery(options: {
       return { answer: said.length > 0 ? said.join("\n\n") : null };
     },
   };
+
+  return {
+    async deliver(input) {
+      const { work } = input;
+      const name = work.answerIn
+        ? null
+        : ((await externalEmployee?.(work.toBotId)) ?? null);
+      const hop: HopTurn = { deadlineMs: name ? null : deadlineMs };
+      const ended = inFull.deliver(input, hop);
+      if (!name) return ended;
+      /** What to say of work that went wrong: as far as it got, and why. */
+      const wentWrong = (error: unknown) =>
+        [
+          ...(hop.said ?? []),
+          hop.error ??
+            (error instanceof BotPausedError
+              ? pausedHalfway(name)
+              : couldNotFinish(name)),
+        ].join("\n\n");
+      let waited: ReturnType<typeof setTimeout> | undefined;
+      const inTime = await Promise.race([
+        ended.catch((error: unknown) => ({ answer: wentWrong(error), error })),
+        new Promise<null>((resolve) => {
+          waited = setTimeout(() => resolve(null), deadlineMs);
+        }),
+      ]).finally(() => clearTimeout(waited));
+      if (inTime) {
+        if ("error" in inTime) return { ...inTime, external: true };
+        if (hop.queued) return { ...inTime, external: true, waiting: true };
+        if (workGoesOn(hop.runId ?? "")) return atIt(name);
+        return {
+          ...inTime,
+          external: true,
+          ...(hop.cutShort ? { cutShort: true } : {}),
+        };
+      }
+
+      hop.letGo = true;
+      await setBusy?.({ threadId: work.threadId, busy: false }).catch(() => {});
+      void ended
+        .then(({ answer }) => answer ?? doneWithoutAWord(name), wentWrong)
+        .then((text) =>
+          comesBack?.({
+            actorId: work.actorId,
+            runId: hop.runId ?? "",
+            text,
+            goesOn: workGoesOn(hop.runId ?? ""),
+          }),
+        )
+        .catch((error: unknown) =>
+          console.warn(
+            "Could not bring home the answer of work that outlasted its hop.",
+            error,
+          ),
+        );
+      return atIt(name);
+    },
+  };
 }
+
+/** When the card of an external employee's hop is closed once more, where the database did not take it. */
+const CLOSE_AGAIN_MS = 500;
+
+const atIt = (name: string) => ({
+  answer: stillAtIt(name),
+  external: true,
+  waiting: true,
+});
+
+/** One hop's turn, as the wait for it and the turn itself both see it. */
+type HopTurn = {
+  /** When the turn is given up on. Null: never here, it is bounded by itself. */
+  deadlineMs: number | null;
+  /** The run it became, which its card is filed under. */
+  runId?: string;
+  /** It went into an external employee's queue and has not begun. */
+  queued?: boolean;
+  /** The hop is over and the work goes on. */
+  letGo?: boolean;
+  /** It ended before it was done. */
+  cutShort?: boolean;
+  /** What was said, and what the run said went wrong. */
+  said?: string[];
+  error?: string;
+};
+
+/** An external employee is at work on what was handed to it, and the hop does not wait any longer. */
+export const stillAtIt = (name: string) =>
+  `${name}还没做完这件活，做完会在这里告诉你。`;
+
+/** It did the work and left no words to bring home. */
+export const doneWithoutAWord = (name: string) => `${name}做完了这件活。`;
+
+/** It was paused while it was at work on what was handed to it. Its computer may have done it all the same. */
+export const pausedHalfway = (name: string) =>
+  `${name}已经暂停，这件活停了。做没做完请先核对。`;
 
 /**
  * The conversation, as a person would read it, with the asking Bot's tool traffic left out.
@@ -877,7 +1050,8 @@ const BUSY_RETRY_FIRST_MS = 250;
 const BUSY_RETRY_MAX_MS = 2_000;
 
 /**
- * The lock, taken as soon as the conversation is free, or null if it is still busy after `waitMs`.
+ * The lock, taken as soon as the conversation is free, or null if it is still busy after `waitMs`, or
+ * the hop is no longer due (`stillDue`).
  *
  * Gives up at once, with the pause's own reason, when the person pauses the Bot while it waits: the
  * same way a paused run ends.
@@ -886,13 +1060,18 @@ async function acquireWhenFree(
   acquire: () => Promise<{ runId: string } | null>,
   waitMs: number,
   paused: AbortSignal,
+  stillDue?: () => Promise<boolean>,
 ): Promise<{ runId: string } | null> {
   const giveUpAt = Date.now() + waitMs;
   let delayMs = BUSY_RETRY_FIRST_MS;
+  let waited = false;
   for (;;) {
     paused.throwIfAborted();
+    // What a hop had to say may have been overtaken while it waited (`interimOver` in handoff-wiring.ts).
+    if (waited && (await stillDue?.()) === false) return null;
     const held = await acquire();
     if (held) return held;
+    waited = true;
     const left = giveUpAt - Date.now();
     if (left <= 0) return null;
     await new Promise<void>((resolve) => {
@@ -929,7 +1108,7 @@ const DEFAULT_DELIVERY_DEADLINE_MS = 5 * 60_000;
  */
 function settled(
   events: Observable<BaseEvent>,
-  deadlineMs: number,
+  deadlineMs: number | null,
   /**
    * Aborts when the person pauses the Bot or the conversation's lock is lost; the run is stopped and
    * the hop fails with the reason.
@@ -976,9 +1155,12 @@ function settled(
       subscription?.unsubscribe();
       settle();
     };
-    const timer = setTimeout(() => {
-      finish(() => reject(new Error(timedOut())));
-    }, deadlineMs);
+    const timer =
+      deadlineMs === null
+        ? undefined
+        : setTimeout(() => {
+            finish(() => reject(new Error(timedOut())));
+          }, deadlineMs);
     if (paused.aborted) {
       onPause();
       return;

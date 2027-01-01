@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { type BaseEvent, EventType } from "@ag-ui/client";
+import type { Unfinished } from "../../threads/making-way";
 
 /**
  * What an external employee's agent says (`session/update`, carried up in `acp.update`), as the
@@ -22,7 +23,8 @@ import { type BaseEvent, EventType } from "@ag-ui/client";
  *   call whose diff came before it ended gets one more, `{toolCallId, files: [], status}`, when it
  *   ends (`completed`, `failed`) with a status other than its last diff's. Only the diffs of a call
  *   that `completed` are a change (`tasks/diff-summary.ts` `editedFiles`): the board's deliverable
- *   sums those per file (`deliverableFromEvents`), and an external employee hands in those.
+ *   sums those per file (`deliverableFromEvents`), and an external employee hands in those. A call that
+ *   outlived the run it was reported to (`unfinished`) reports its diff again with the first word of it here.
  * - a call that ends (`completed`, `failed`) with a duration in its raw output (`rawOutput.elapsedMs`,
  *   a number the device measured) → one `CUSTOM acp.elapsed` `{toolCallId, elapsedMs}`, just before
  *   its RESULT. What the agent did not report is not sent: nothing here stops a clock, and a call with
@@ -39,6 +41,8 @@ export type AcpTranslator = {
   close(): BaseEvent[];
   /** Ends the message still open, so something else can be said mid-turn; the next chunk opens another. */
   pause(): BaseEvent[];
+  /** The diffs of the calls that have not ended: for the run that follows the turn after this one. */
+  unfinished(): Unfinished;
 };
 
 export type AcpDiffFile = { path: string; added: number; removed: number };
@@ -215,7 +219,7 @@ function argsOf(call: Loose): string {
 }
 
 export function createAcpTranslator(
-  options: { idPrefix?: string } = {},
+  options: { idPrefix?: string; unfinished?: Unfinished } = {},
 ): AcpTranslator {
   const prefix = options.idPrefix ?? randomUUID();
   let messages = 0;
@@ -224,6 +228,8 @@ export function createAcpTranslator(
   const calls = new Map<string, boolean>();
   /** toolCallId → the status its latest `acp.diff` said, for a call that reported a diff. */
   const diffed = new Map<string, string | null>();
+  /** The agent's id of a call that has not ended → the files its diffs named, this run's or the one's before. */
+  const unfinished = new Map(options.unfinished);
 
   const endMessage = (): BaseEvent[] => {
     if (!open) return [];
@@ -250,7 +256,8 @@ export function createAcpTranslator(
     // one: the run's prefix keeps two turns' calls apart in the thread's history.
     const toolCallId = `${prefix}:${agentCallId}`;
     const events: BaseEvent[] = [];
-    if (!calls.has(toolCallId)) {
+    const fresh = !calls.has(toolCallId);
+    if (fresh) {
       events.push(...endMessage());
       calls.set(toolCallId, false);
       events.push(
@@ -268,7 +275,17 @@ export function createAcpTranslator(
       );
     }
     const status = str(update.status);
-    const files = diffsIn(update.content);
+    const reported = diffsIn(update.content);
+    const all = [
+      ...(unfinished.get(agentCallId) ?? []).filter(
+        ({ path }) => !reported.some((file) => file.path === path),
+      ),
+      ...reported,
+    ];
+    const files = fresh ? all : reported;
+    if (status === "completed" || status === "failed")
+      unfinished.delete(agentCallId);
+    else if (all.length > 0) unfinished.set(agentCallId, all);
     if (files.length > 0) {
       diffed.set(toolCallId, status);
       events.push({
@@ -346,6 +363,7 @@ export function createAcpTranslator(
       }
     },
     pause: endMessage,
+    unfinished: () => new Map(unfinished),
     close() {
       const events = endMessage();
       for (const [toolCallId, answered] of calls)

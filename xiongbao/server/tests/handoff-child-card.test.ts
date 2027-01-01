@@ -4,8 +4,8 @@ import type { AbstractAgent, BaseEvent } from "@ag-ui/client";
 import { asc, eq } from "drizzle-orm";
 import { Observable } from "rxjs";
 import { createHandoffDelivery } from "../src/agents/handoff-delivery";
-import { serverTurnAdmission } from "../src/agents/turn-admission";
 import type { HandoffWork } from "../src/agents/handoff-runner";
+import { serverTurnAdmission } from "../src/agents/turn-admission";
 import { createDatabase } from "../src/db/client";
 import { tasks } from "../src/db/schema";
 import { createTaskProjector } from "../src/tasks/projector";
@@ -268,4 +268,43 @@ test("the board reads the chain oldest first, so a parent is filed before its ch
       .where(eq(tasks.id, rows[0]?.id ?? "")),
   );
   expect(survivors).toHaveLength(1);
+});
+
+/** Only an external employee's card is closed once more (`tests/handoff-external-employee.integration.test.ts`). */
+test("a hop whose card cannot be closed is not held up by it, nor is that tried again", async () => {
+  let closes = 0;
+  await runAsTenant(person, () =>
+    createHandoffDelivery({
+      admission: serverTurnAdmission,
+      board: {
+        ...board,
+        finished: async () => {
+          closes += 1;
+          throw new Error("the connection to the database was lost");
+        },
+      },
+      agentFor: async () => stubAgent(),
+      history: async () => [],
+      newRunId: () => `${hopRunId}-close`,
+      mintThreadId: () => `scratch-${suite}`,
+      lock: {
+        acquire: async () => ({ runId: `${hopRunId}-close` }),
+        renew: async () => {},
+        release: async () => {},
+      },
+      runner: {
+        run: () =>
+          new Observable<BaseEvent>((subscriber) => {
+            for (const event of FINISHED) subscriber.next(event);
+            subscriber.complete();
+          }),
+      },
+    }).deliver({
+      work: { ...WORK, runId: `${WORK.runId}-close` },
+      message: "worker was asked to find the outage window",
+      shown: "Ask worker: find the outage window",
+      assertion: "signed",
+    }),
+  );
+  expect(closes).toBe(1);
 });

@@ -510,6 +510,7 @@ tests/handoff-availability-prompt.test.ts
 tests/handoff-caps-defaults.test.ts
 tests/handoff-child-card.test.ts
 tests/handoff-computer-changed.integration.test.ts
+tests/handoff-external-employee.integration.test.ts
 tests/handoff-fanout-cap.integration.test.ts
 tests/handoff-origin.test.ts
 tests/hard-model-routes.test.ts

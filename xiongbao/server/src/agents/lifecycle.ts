@@ -308,6 +308,11 @@ export function createBotLifecycleStore(
   database: Database,
   /** What waited for these computers was given up by a pause: the conversations it came from are told. */
   onGivenUp?: (computers: DispatchTarget[]) => void,
+  /**
+   * Ends what goes on with no run of it known here: work handed to an external employee, which goes on at its
+   * computer after a restart, and for longer than a run is tracked. In the person's frame. Returns how many.
+   */
+  endUnderWay?: (ownerUserId: string, agentId: string) => Promise<number>,
 ) {
   const upsert = (
     ownerUserId: string,
@@ -396,7 +401,14 @@ export function createBotLifecycleStore(
       });
       const stopped = stopRunningTurns(keyOf(ownerUserId, agentId));
       if (givenUp.length > 0) onGivenUp?.(givenUp);
-      return stopped;
+      // The same work, as a rule, seen from its other end.
+      const ended = await endUnderWay?.(ownerUserId, agentId).catch(
+        (error: unknown) => {
+          console.error("What a paused Bot was at could not be ended.", error);
+          return 0;
+        },
+      );
+      return Math.max(stopped, ended ?? 0);
     },
 
     async resume(ownerUserId: string, agentId: string): Promise<void> {

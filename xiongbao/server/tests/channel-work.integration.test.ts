@@ -132,7 +132,10 @@ async function hop(
     toName?: string;
     key?: string;
     answerIn?: string;
+    /** The hop this answers, where its key is the run's. */
+    hop?: string;
     fromBotId?: string;
+    fromName?: string;
     attempts?: number;
     claimed?: boolean;
     finished?: boolean;
@@ -146,6 +149,7 @@ async function hop(
       key,
       payload: {
         fromBotId: input.fromBotId ?? "assistant",
+        ...(input.fromName ? { fromName: input.fromName } : {}),
         toBotId: input.toBotId ?? "ana",
         ...(input.toName ? { toName: input.toName } : {}),
         actorId: "someone",
@@ -154,6 +158,7 @@ async function hop(
         depth: 1,
         task: "find the outage window",
         ...(input.answerIn ? { answerIn: input.answerIn } : {}),
+        ...(input.hop ? { hop: input.hop } : {}),
       },
       attempts: input.attempts ?? 0,
       ...(input.claimed
@@ -301,33 +306,55 @@ describe("what a conversation is waiting on", () => {
     expect(await workFor(owner, channel)).toHaveLength(1);
   });
 
-  test("an answer on its way back is the same wait, with the same clock", async () => {
+  test.each(["the hop's", "the run's"])(
+    "an answer on its way back, under %s key, is the same wait, with the same clock",
+    async (whose) => {
+      const { owner, channel } = await setup();
+      const askedAt = new Date(Date.now() - 30_000);
+      const key = await hop(owner, {
+        threadId: channel.threadId,
+        toName: "Ana",
+        finished: true,
+        createdAt: askedAt,
+      });
+      await hop(owner, {
+        threadId: channel.threadId,
+        ...(whose === "the hop's"
+          ? { key: `relay:${key}` }
+          : { key: `relay:run-${randomUUID()}`, hop: key }),
+        fromBotId: "ana",
+        toBotId: "assistant",
+        answerIn: channel.threadId,
+      });
+
+      const work = await workFor(owner, channel);
+
+      expect(work).toHaveLength(1);
+      expect(work[0]).toMatchObject({
+        kind: "handoff",
+        key,
+        botId: "ana",
+        botName: "Ana",
+      });
+      expect(work[0]?.since.getTime()).toBe(askedAt.getTime());
+    },
+  );
+
+  test("an answer that outlasted its hop, filed under the run that gave it: the wait for the one that answers", async () => {
     const { owner, channel } = await setup();
-    const askedAt = new Date(Date.now() - 30_000);
-    const key = await hop(owner, {
-      threadId: channel.threadId,
-      toName: "Ana",
-      finished: true,
-      createdAt: askedAt,
-    });
+    const runId = `run-${randomUUID()}`;
     await hop(owner, {
       threadId: channel.threadId,
-      key: `relay:${key}`,
+      key: `relay:${runId}`,
       fromBotId: "ana",
+      fromName: "Ana",
       toBotId: "assistant",
+      toName: "Assistant",
       answerIn: channel.threadId,
     });
-
-    const work = await workFor(owner, channel);
-
-    expect(work).toHaveLength(1);
-    expect(work[0]).toMatchObject({
-      kind: "handoff",
-      key,
-      botId: "ana",
-      botName: "Ana",
-    });
-    expect(work[0]?.since.getTime()).toBe(askedAt.getTime());
+    expect(await workFor(owner, channel)).toMatchObject([
+      { kind: "handoff", key: runId, botId: "ana", botName: "Ana" },
+    ]);
   });
 
   test("not once the answer is being given", async () => {

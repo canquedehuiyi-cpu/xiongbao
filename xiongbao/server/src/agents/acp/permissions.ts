@@ -1500,9 +1500,8 @@ export function createAcpPermissionBridge(
       const key = keyOf(request, requestId);
       const known = entries.get(key);
       if (known) {
-        // Reported first with no run to carry it, now by the run that follows the turn: its voice.
-        if (!known.request.say && request.say)
-          known.request = { ...known.request, say: request.say };
+        // By the run that follows the turn now: its voice, whoever had it before.
+        if (request.say) known.request = { ...known.request, say: request.say };
         await again(known).catch((error: unknown) =>
           log(
             `acp permissions: ${error instanceof Error ? error.message : String(error)}`,

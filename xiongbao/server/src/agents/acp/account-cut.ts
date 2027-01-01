@@ -71,6 +71,43 @@ export async function dropAcpTurnsOf(
     );
 }
 
+/** `runRef` 这一轮没开始就作废了，而且记着说过。 */
+const toldOf = (tenantId: string, runRef: string) =>
+  and(
+    eq(acpTurns.tenantId, tenantId),
+    eq(acpTurns.status, "cancelled"),
+    sql`${acpTurns.prompt}->>'runRef' = ${runRef}`,
+    sql`${cutMark} = ${told}`,
+  );
+
+export const toldOfDropped = async (
+  database: Pick<Database, "select">,
+  tenantId: string,
+  runRef: string,
+): Promise<boolean> =>
+  (
+    await database
+      .select({ turnId: acpTurns.turnId })
+      .from(acpTurns)
+      .where(toldOf(tenantId, runRef))
+      .limit(1)
+  ).length > 0;
+
+/**
+ * 记着说过、其实没说成的（说之前服务器就没了），改回没说，`createDroppedTurnNotices` 再说一次。真说过的再说也只有一条：
+ * 那一句的编号是这一轮的。
+ */
+export async function untellDropped(
+  database: Pick<Database, "update">,
+  tenantId: string,
+  runRef: string,
+): Promise<void> {
+  await database
+    .update(acpTurns)
+    .set({ prompt: promptMarked(untold) })
+    .where(toldOf(tenantId, runRef));
+}
+
 /** 转交给他的活，第一次没做成、等着再试时电脑变了：可能已经做了一部分，先请本人核对。 */
 export const HOP_OF_CHANGED_COMPUTER =
   "转交出去的这件活还没做完，它用的那台电脑就被移除或换了账号，停在这里，不会自己接着做。可能已经做了一部分，请先核对，需要的话再重新交代。";
@@ -96,6 +133,11 @@ const TELL_AGAIN_TIMES = 30;
 export function createDroppedTurnNotices(deps: {
   database: Database;
   closeCard: (tenantId: string, runRef: string) => Promise<void>;
+  /** 电脑移除而作废的，在跟的卡上也写明（`left-work.ts` 的 `endOnCard`）：`closeCard` 不动在跟的卡。 */
+  endOnCard?: (
+    turn: DroppedTurn & { runRef: string },
+    error: string,
+  ) => Promise<void>;
   /** 答说没说成。 */
   tell: (turn: DroppedTurn) => Promise<boolean>;
   tellAgainMs?: number;
@@ -139,6 +181,8 @@ export function createDroppedTurnNotices(deps: {
       const text = computerRemoved ? TURN_OF_REMOVED_COMPUTER : DROPPED_TURN;
       try {
         if (runRef) await deps.closeCard(tenantId, runRef);
+        if (runRef && computerRemoved)
+          await deps.endOnCard?.({ ...row, text, runRef }, text);
         if (await deps.tell({ ...row, runRef, text })) continue;
       } catch (error) {
         console.error(

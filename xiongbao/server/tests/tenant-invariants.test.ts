@@ -159,6 +159,9 @@ const SRC_DOORS: Record<string, Record<string, number>> = {
   "src/agents/acp/external.ts": { "asPlatform(": 1 },
   "src/agents/bot-owner.ts": { "asPlatform(": 2 },
   "src/agents/handoff-runner.ts": { 'runAsTenant("platform"': 1 },
+  // 交给外部员工的活做完了，结果还没带回原来那段对话，服务就停了：每分钟跨所有人找一遍，只读编号、主人和怎么结束的，
+  // 带回去、改记号都在各自主人的帧里。
+  "src/agents/handoff-wiring.ts": { 'runAsTenant("platform"': 1 },
   // A Bot's audit trail for an administrator holding the capability (D07): finding another person's
   // private Bot as `platform` (as GET /api/agents/:agentId does), and reading its rows across tenants.
   "src/agents/lifecycle-routes.ts": { "asAdminPlatform(": 2 },

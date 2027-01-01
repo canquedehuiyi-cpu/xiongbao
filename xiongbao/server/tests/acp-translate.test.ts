@@ -366,6 +366,42 @@ describe("translateUpdate", () => {
     expect(diffCounts("a\nb\nc", "c\nb\na")).toEqual({ added: 2, removed: 2 });
   });
 
+  test("a change that waits for permission while a run takes over is told whole, and once, by the run after it", () => {
+    const edit = (id: string, path: string, status: string) => ({
+      sessionUpdate: "tool_call",
+      toolCallId: id,
+      title: `Edit ${path}`,
+      kind: "edit",
+      status,
+      content: [{ type: "diff", path, oldText: "a\n", newText: "a\nb\n" }],
+    });
+    const later = (id: string, status: string) => ({
+      sessionUpdate: "tool_call_update",
+      toolCallId: id,
+      status,
+    });
+    const first = createAcpTranslator({ idPrefix: "run-5" });
+    const begun = [
+      ...first.update(edit("allowed", "src/a.ts", "pending")),
+      ...first.update(edit("refused", "src/b.ts", "pending")),
+      ...first.update(edit("over", "src/c.ts", "completed")),
+    ];
+    const next = createAcpTranslator({
+      idPrefix: "run-6",
+      unfinished: first.unfinished(),
+    });
+    const ended = [
+      ...next.update(later("allowed", "in_progress")),
+      ...next.update(later("allowed", "completed")),
+      ...next.update(later("refused", "failed")),
+    ];
+    expect(editedFiles([...begun, ...first.close(), ...ended])).toEqual([
+      { path: "src/c.ts", added: 1, removed: 0 },
+      { path: "src/a.ts", added: 1, removed: 0 },
+    ]);
+    expect(next.unfinished().size).toBe(0);
+  });
+
   test("only an edit that completed counts as changed: a failed or unfinished call's diff is not", () => {
     const edit = (id: string, path: string, status?: string) => ({
       sessionUpdate: "tool_call",

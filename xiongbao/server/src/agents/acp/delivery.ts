@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { type BaseEvent, EventType } from "@ag-ui/client";
+import { RUN_ENDED_EARLY } from "@xiongbao/shared/run-stop";
 import type { Delivery } from "../../tasks/delivery";
 import {
   DEFAULT_TIME_ZONE,
@@ -14,7 +15,8 @@ import {
   type DeliveryItem,
   type EvidenceGate,
 } from "../../tasks/evidence-gate";
-import { roundOnCard } from "../../tasks/turn-cards";
+import { roundOnCard, turnInFlight } from "../../tasks/turn-cards";
+import { workGoesOn } from "../../threads/making-way";
 import { emitRunEvent } from "../../threads/run-side-events";
 import type { AcpRelay } from "./relay";
 import type { AcpTurnStore } from "./turns";
@@ -322,13 +324,17 @@ export function createAcpDelivery(options: {
       undefined as string | undefined,
       async (turn: AcpDeliveryTurn) => {
         const card = await cardOf(turn);
-        return card?.tracked && card.acceptedAt === null
+        // Work it was handed has a conversation of its own at each try, also where an earlier one took the card on.
+        return card?.tracked &&
+          (card.acceptedAt === null ||
+            card.runRef === (turn.cardRef ?? turn.runId))
           ? externalProtocol()
           : undefined;
       },
     ),
 
     started: guarded("started", undefined, async (turn: AcpDeliveryTurn) => {
+      const running = turnInFlight(turn.runId);
       const card = await cardOf(turn);
       if (!card?.tracked) return;
       if (card.acceptedAt === null) {
@@ -351,6 +357,13 @@ export function createAcpDelivery(options: {
       } else await delivery.attachRun(turn.tenantId, card.id, turn.runId);
       // This round is the card's: its end is written there when the turn ends (`endTurn`).
       roundOnCard(turn.runId, turn.tenantId, card.id);
+      // Stopped while the lines above were written: it ended without knowing of this card.
+      if (running && !turnInFlight(turn.runId) && !workGoesOn(turn.runId))
+        await delivery.runEnded(turn.tenantId, card.id, {
+          runId: turn.runId,
+          failed: true,
+          error: RUN_ENDED_EARLY,
+        });
     }),
 
     reported: guarded(
@@ -414,7 +427,7 @@ export function createAcpDelivery(options: {
           items,
           checks,
           criteria: card.criteria,
-          externalRun: turn.runId,
+          externalRun: { runId: turn.runId, files },
         });
         if (!verdict.ok) {
           const bouncedLine = randomUUID();
@@ -439,6 +452,7 @@ export function createAcpDelivery(options: {
           agentId: turn.agentId,
           actor: actor(turn),
           deliverable: verdict.ref,
+          behindItsRun: true,
         });
         if (merged)
           said(turn.runId, DELIVERY_EVENTS.delivered, {
@@ -456,23 +470,39 @@ export function createAcpDelivery(options: {
 /**
  * 取消 reaches an external employee's turns too (spec §6: 外部员工排队或进行中的轮次一并取消): every turn of
  * the employee on the card's thread that is not over -- queued, on the computer, waiting for an answer
- * -- is cancelled through the relay's own stop (`cancelTurn`), as its hirer's stop would. What
+ * -- is cancelled through the relay's own stop (`cancelTurn`), as its hirer's stop would, but for the
+ * rounds of another card that is followed and open: those are that card's. So is the one the
+ * card's round or the card's work began, wherever it runs: the card of work another employee handed over is
+ * followed in the employee's conversation with its person, and done in one of its own. What
  * `createCardTurns`'s `cancelExternalTurn` is given.
  */
 export function cancelExternalTurns(deps: {
-  turns: Pick<AcpTurnStore, "openInThread">;
+  turns: Pick<AcpTurnStore, "openInThread" | "openFor">;
   relay: Pick<AcpRelay, "cancelTurn">;
 }): (
   tenantId: string,
-  turn: { threadId: string; agentId: string },
+  turn: {
+    threadId: string;
+    agentId: string;
+    runId: string | null;
+    runRef?: string;
+  },
 ) => Promise<void> {
-  return async (tenantId, turn) => {
-    const open = await deps.turns.openInThread(
-      tenantId,
-      turn.threadId,
-      turn.agentId,
+  return async (tenantId, { threadId, agentId, runId, runRef }) => {
+    // By now the card is over, or another employee's: what is another card's here is not this one's to stop.
+    const open = await deps.turns.openInThread(tenantId, threadId, agentId, {
+      ofNoOpenCard: true,
+    });
+    for (const run of [runId, runRef])
+      if (run) open.push(...(await deps.turns.openFor(tenantId, run)));
+    // Each of them, whatever becomes of another.
+    const stopped = await Promise.allSettled(
+      [...new Set(open.map(({ turnId }) => turnId))].map((id) =>
+        deps.relay.cancelTurn(tenantId, id),
+      ),
     );
-    for (const row of open) await deps.relay.cancelTurn(tenantId, row.turnId);
+    for (const each of stopped)
+      if (each.status === "rejected") throw each.reason;
   };
 }
 

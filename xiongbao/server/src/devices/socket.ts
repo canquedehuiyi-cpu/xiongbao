@@ -49,7 +49,7 @@ export type RunnerSocketData = {
 export type RunnerStore = Pick<DeviceStore, "heartbeat" | "isCurrent">;
 export type RunnerChannel = Pick<
   DeviceChannel,
-  "attach" | "detach" | "flush" | "isAttached" | "settle"
+  "attach" | "detach" | "flush" | "isAttached" | "settle" | "turnAway"
 >;
 
 /** Frames held while a socket opens, at most; past that it is closed and the runner tries again. */
@@ -229,9 +229,20 @@ export async function runnerMessage(
     }
     return;
   }
-  if (!(await store.isCurrent(ws.data.runner).catch(() => false))) {
-    if (ws.data.connection) channel.detach(ws.data.connection);
-    ws.close?.(1008, "Device access was revoked.");
+  // Undefined: it could not be asked. Closed as well, but nothing is stopped for it.
+  const current = await store.isCurrent(ws.data.runner).catch(() => undefined);
+  if (!current) {
+    const { connection, runner } = ws.data;
+    const { tenantId, deviceId } = runner;
+    const wasAttached =
+      connection !== undefined && channel.isAttached(connection);
+    await channel.turnAway(
+      { tenantId, deviceId },
+      connection,
+      current === false ? false : undefined,
+    );
+    if (connection) channel.detach(connection);
+    if (!wasAttached) ws.close?.(1008, "Device access was revoked.");
     return;
   }
   const frame = early;
