@@ -26,6 +26,7 @@ import {
   users,
   workItems,
 } from "../src/db/schema";
+import { WORDS_ONLY } from "../src/tasks/answer-only";
 import { createDelivery } from "../src/tasks/delivery";
 import { createEvidenceGate } from "../src/tasks/evidence-gate";
 import { createTaskProjector } from "../src/tasks/projector";
@@ -362,6 +363,45 @@ describe("群聊：漏交付时自动进等验收，带上这一轮写过的工�
       const [card] = await cardsOf(who.ownerId, who.ada);
       expect(card?.status).toBe(stopped ? "failed" : "awaiting_review");
     }
+  });
+
+  test("等批准的一轮，批准后只答了一段话：群里再收一次卡，卡上写的「只答了一段话」还在", async () => {
+    const who = await setup("carried-words");
+    const approvalId = `${prefix}-approval-words`;
+    let runRef = "";
+    const group = conversations(who, async ({ runId }) => {
+      runRef = runId ?? "";
+      throw new HeadlessToolSuspension("等你批准", {
+        kind: "approval",
+        approvalId,
+      });
+    });
+    await runAsTenant(who.ownerId, () =>
+      group.service.send(who.ownerId, who.channel.id, {
+        id: `${prefix}-m-carried-words`,
+        text: "@Ada 查一下报价",
+      }),
+    );
+    await runAsTenant("platform", () => group.drain());
+    const words = {
+      kind: "deliverable" as const,
+      notes: [WORDS_ONLY, "三家的报价都在这里。"],
+      wordsOnly: true as const,
+    };
+    await runAsTenant(who.ownerId, () =>
+      group.service.continueWaiting(approvalId, async () => {
+        // 接着做的那一轮说完时，自己先收了卡（`threads/postgres-runner.ts`）。
+        await projector.finished({
+          tenantId: who.ownerId,
+          runRef,
+          deliverableRef: words,
+        });
+        return { replyText: "三家的报价都在这里。" };
+      }),
+    );
+    const [card] = await cardsOf(who.ownerId, who.ada);
+    expect(card?.status).toBe("awaiting_review");
+    expect(card?.deliverableRef).toEqual(words);
   });
 
   test.each([true, false])(

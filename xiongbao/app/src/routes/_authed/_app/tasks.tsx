@@ -539,7 +539,8 @@ export const STATUS_FILTERS = [
  *
  * Adjusted since: a followed card (`isFollowed`) at `awaiting_review` is 已提交，待验收. It waits for
  * you to accept it or send it back, so it is not over: the bar counts it under 需要操作, not here (see
- * `statLaneOf`). An unfollowed card at `awaiting_review` is 待查收 and still counts as ended.
+ * `statLaneOf`). An unfollowed card at `awaiting_review` is 待查收 and still counts as ended, unless
+ * its turn only said something (`wordsOnlyOf`).
  */
 export const ENDED_STATUSES = [
   "done",
@@ -554,17 +555,22 @@ export type StatLane = "running" | "needs_action" | "ended";
  * Which of the stat bar's three parts a card belongs to: the one rule the four numbers, the filter a
  * number sets and the 任务状态分布 strip all read, so no two of them can file a card differently.
  *
- * 需要操作 is a card parked on a person (`needs_action`) or a followed card that was handed in and waits
- * for you to accept it (`awaiting_review` while `isFollowed`). 已结束 is every other status in
+ * 需要操作 is a card parked on a person (`needs_action`), a followed card that was handed in and waits
+ * for you to accept it (`awaiting_review` while `isFollowed`), or one whose turn only said something,
+ * which only you can tell is enough. 已结束 is every other status in
  * `ENDED_STATUSES`. A status this release has no word for is in none of them (`null`).
  */
 export const statLaneOf = (task: {
   status: string;
   tracked?: boolean;
+  deliverableRef?: unknown;
 }): StatLane | null => {
   if (task.status === "running") return "running";
   if (task.status === "needs_action") return "needs_action";
-  if (task.status === "awaiting_review" && isFollowed(task))
+  if (
+    task.status === "awaiting_review" &&
+    (isFollowed(task) || wordsOnlyOf(task.deliverableRef))
+  )
     return "needs_action";
   return ENDED_STATUSES.includes(task.status) ? "ended" : null;
 };

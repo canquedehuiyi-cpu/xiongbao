@@ -461,15 +461,18 @@ function page(who: Person) {
     async () => who.actor,
     { localRunner: runner },
   );
-  const open = (messages: Message[], signal?: AbortSignal) =>
-    Promise.resolve(
+  const runIds: string[] = [];
+  const open = (messages: Message[], signal?: AbortSignal) => {
+    const runId = randomUUID();
+    runIds.push(runId);
+    return Promise.resolve(
       handler.fetch(
         new Request(`http://127.0.0.1/api/runtime/agent/${who.agentId}/run`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             threadId: who.threadId,
-            runId: randomUUID(),
+            runId,
             state: {},
             messages,
             tools: [],
@@ -480,6 +483,7 @@ function page(who: Person) {
         }),
       ),
     );
+  };
   const post = (messages: Message[], signal?: AbortSignal) =>
     open(messages, signal)
       .then((response) => response.text())
@@ -494,7 +498,15 @@ function page(who: Person) {
         ),
       ),
     ).then((response) => response.json());
-  return { called, loading, open, post, stop, close: () => bot.stop(true) };
+  return {
+    called,
+    loading,
+    runIds,
+    open,
+    post,
+    stop,
+    close: () => bot.stop(true),
+  };
 }
 
 for (const heard of [false, true])
@@ -602,6 +614,32 @@ test.each([
   },
   15_000,
 );
+
+test("网页上平常按的停止，写明了停哪一轮：员工过了一分多钟才准备好，也不会开始", async () => {
+  const who = await person();
+  const { called, loading, runIds, post, close } = page(who);
+  try {
+    const open = Promise.withResolvers<void>();
+    loading.until = open.promise;
+    const words = said("把报价发给客户");
+    const sent = post([words]);
+    await until(async () => (await ask(who, [words.id]))?.running === true);
+    const runId = runIds.at(-1);
+    expect(
+      await runAsTenant(who.id, () =>
+        runner.stop({ threadId: who.threadId, runId }),
+      ),
+    ).toBe(true);
+    setSystemTime(Date.now() + 70_000);
+    open.resolve();
+    await sent;
+    await until(async () => (await ask(who, [words.id]))?.running === false);
+    expect(called).toEqual([]);
+  } finally {
+    setSystemTime();
+    close();
+  }
+}, 15_000);
 
 test("那一轮已经做完，只是回话还没读完：按停止，答的是没有在跑的，不说停下了", async () => {
   const who = await person();

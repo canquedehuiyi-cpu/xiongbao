@@ -32,7 +32,6 @@ import {
   xiongbaoAccountLinks,
 } from "../db/schema";
 import { TEAM_TENANT } from "../db/schema/tenant";
-import { isAccessRevoked } from "../tenant/access";
 import { asPlatform, runAsTenant } from "../tenant/context";
 import {
   configureQueuedSignIn,
@@ -90,6 +89,8 @@ const state: {
   accountOnly?: boolean;
   /** 那时仍可用原来的登录应急进来的管理员。 */
   initialAdminEmails?: readonly string[];
+  /** 这个人是不是整个停着（`tenant/access.ts`）。接进来问：那边要从这里引，不能互相引。 */
+  accessRevokedOf?: (userId: string) => Promise<boolean>;
 } = {};
 
 /** 启动时接上一次。没接的（测试里）一律答 `unknown`。 */
@@ -98,6 +99,7 @@ export function configureSignIn(options: typeof state) {
   state.signedIn = options.signedIn;
   state.accountOnly = options.accountOnly;
   state.initialAdminEmails = options.initialAdminEmails;
+  state.accessRevokedOf = options.accessRevokedOf;
   const { database } = options;
   configureQueuedSignIn({
     stoppedAtCut:
@@ -403,7 +405,7 @@ export async function cutSinceAsked(
   const { database } = state;
   const since = workSince();
   if (!database) return false;
-  if (await isAccessRevoked(database, userId)) return true;
+  if (await state.accessRevokedOf?.(userId)) return true;
   const everyWay = await ownAlsoEnds(userId);
   if (via === "own" && !everyWay) return false;
   return (

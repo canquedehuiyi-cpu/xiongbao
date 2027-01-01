@@ -1494,6 +1494,19 @@ describe("本人没来，员工用一段话作答", () => {
     });
   }, 30_000);
 
+  test("群组流程的一步，他不批准以后员工答全了：流程收这一步时，卡上那句话还在", async () => {
+    const s = await start("群组流程", ["看一眼", "交出答复"], true, ASK);
+    await s.carriesOn(() => s.approve("deny"));
+    for (let i = 0; i < 100 && (await s.look()).流程 === "running"; i += 1)
+      await Bun.sleep(20);
+    // 流程记下这一步以后，才再收一次卡（`pipeline/store.ts` `closeCard`）。
+    await Bun.sleep(200);
+    expect(await s.look()).toMatchObject({
+      卡: ANSWERED.卡,
+      交了: ANSWERED.交了,
+    });
+  }, 30_000);
+
   test("怎么写才算答全了，只在他没来、不批准以后告诉员工；后来他来了就不说了", async () => {
     const s = await start(
       "自动任务",

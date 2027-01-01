@@ -432,11 +432,11 @@ export function noteOnTheirWay(
   };
 }
 
-/** The runner has the turn `runId` from here on. True when it was stopped on its way. */
-function cameIn(threadId: string, runId: string): boolean {
+/** The runner has the turn `runId` of `tenant` from here on. True when it was stopped on its way. */
+function cameIn(tenant: string, threadId: string, runId: string): boolean {
   let stopped = false;
   for (const note of onTheirWay.get(threadId) ?? [])
-    if (note.runId === runId) {
+    if (note.tenant === tenant && note.runId === runId) {
       note.here = true;
       stopped ||= note.stopped === true;
     }
@@ -1226,7 +1226,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
        */
       const threadId = request.threadId;
       const runId = request.input.runId;
-      const stoppedOnItsWay = cameIn(threadId, runId);
+      const stoppedOnItsWay = cameIn(tenant, threadId, runId);
       // A held turn is on the list already, and may have been stopped since.
       const arriving: EnteringTurn = enteringRuns.get(threadId)?.get(runId) ?? {
         tenant,
@@ -1273,7 +1273,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         runId,
         request.input.messages.map(({ id }) => id),
       );
-      cameIn(threadId, runId);
+      cameIn(tenant, threadId, runId);
       // The turn is over, or never began: gone once what there is to write of it is written.
       const ended = () =>
         void Promise.resolve(persisting.get(runId)).then(settled, settled);
@@ -2029,7 +2029,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
             deliverableRef:
               answered && onlyTalked
                 ? wordsOnly(events, unsure)
-                : deliverableRef,
+                : (deliverableRef ?? null),
             // A card that failed stays failed until something is done.
             ...(undone ? { keepFailed: true } : {}),
             ...(crewRunId ? { crewStep: { runId: crewRunId, undone } } : {}),
@@ -2854,11 +2854,14 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       return stoppedEntering;
     if (runId && isTenantFramed() && !runIsLive(threadId, runId))
       stopAhead(runId, currentTenant(), threadId);
-    // A page that lost its connection names no run: the turn it means may still be getting its agent ready.
+    // Its agent may still be getting ready. A page that lost its connection names no run.
     const stoppedOnItsWay =
-      !runId && !keepOwn && isTenantFramed()
+      !keepOwn && isTenantFramed()
         ? [...(onTheirWay.get(threadId) ?? [])].filter(
-            (note) => note.tenant === currentTenant() && !note.here,
+            (note) =>
+              note.tenant === currentTenant() &&
+              !note.here &&
+              (!runId || note.runId === runId),
           )
         : [];
     for (const note of stoppedOnItsWay) note.stopped = true;

@@ -14,7 +14,11 @@ import { computerActionOrigin } from "../src/computer/action-identity";
 import { groupBotThreads, threads } from "../src/db/schema";
 import { endAskedElsewhere } from "../src/devices/asked-elsewhere";
 import { createDeviceChannel } from "../src/devices/channel";
-import { ASKED_ACTION_CUT, createDeviceQueue } from "../src/devices/queue";
+import {
+  ACTION_CUT,
+  ASKED_ACTION_CUT,
+  createDeviceQueue,
+} from "../src/devices/queue";
 import {
   createQueuedResultNotices,
   createThreadResultPoster,
@@ -97,6 +101,18 @@ async function away(asker: Person, owner: Person) {
       for (let i = 0; i < 100 && (await queue.pending(target)) > 0; i += 1)
         await Bun.sleep(20);
       await results.announce(target);
+    },
+    /** 电脑连到了另一个服务进程，收下了排着的，还没做完。 */
+    startsElsewhere: async () => {
+      const there = createDeviceChannel({ queue });
+      there.attach(target, {
+        send(raw) {
+          const { type, payload } = JSON.parse(raw);
+          if (type === "action") ran.push(payload.command);
+        },
+      });
+      void there.flush(target).catch(() => undefined);
+      for (let i = 0; i < 100 && ran.length === 0; i += 1) await Bun.sleep(20);
     },
     /** 电脑又关了。 */
     close: () => channel.detach(connection),
@@ -240,6 +256,32 @@ test("断开以前已经做过的一步，断开以后同一个编号又来一�
   expect(await again("done")).toEqual({ exitCode: 0, stdout: "做了" });
   await expect(again("new")).rejects.toThrow(ASKED_ACTION_CUT);
 });
+
+test.each(["同事的电脑", "自己的电脑"])(
+  "%s，断开以前发出去、还没有结果的一步，同一个编号又来一次：不说没有执行；还没发就作废了的，才说没有执行",
+  async (whose) => {
+    const [asker, colleague] = [
+      await person({ bound: true }),
+      await person({ bound: true }),
+    ];
+    const owner = whose === "同事的电脑" ? colleague : asker;
+    const [at, asleep] = [await away(asker, owner), await away(asker, owner)];
+    const notDone = whose === "同事的电脑" ? ASKED_ACTION_CUT : ACTION_CUT;
+    const ask = (to: typeof at, key: string) =>
+      to.ask(`echo ${key}`, "xiongbao", asker.id, undefined, key);
+    await ask(at, "sent");
+    await at.startsElsewhere();
+    expect(at.ran).toEqual(["echo sent"]);
+    await ask(asleep, "waiting");
+    await asker.cut();
+    expect(await ask(at, "sent")).toEqual({ queued: true, key: "sent" });
+    await expect(ask(asleep, "waiting")).rejects.toThrow(notDone);
+    await expect(ask(asleep, "new")).rejects.toThrow(notDone);
+    // 恢复以后再问，答的还是那一步怎么了。
+    await asker.uncut();
+    await expect(ask(asleep, "waiting")).rejects.toThrow(notDone);
+  },
+);
 
 test("同事自己断开：别人请他的员工做的，凭什么登录请的不算数，照旧按看不出的作废", async () => {
   const [asker, owner] = [

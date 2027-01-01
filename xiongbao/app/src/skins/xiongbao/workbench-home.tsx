@@ -1028,7 +1028,7 @@ export function WorkbenchHome({ now: fixedNow }: { now?: Date } = {}) {
                 actionLabel="去验收 →"
                 className="col-span-1 md:col-span-6"
                 featured
-                hint="员工已提交交付物，点开核验"
+                hint="员工交来的结果，点开核验"
                 label={HEADLINES.toAccept.label}
                 toggle={toggleOf("toAccept")}
                 value={toAcceptVal}

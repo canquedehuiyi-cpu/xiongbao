@@ -103,11 +103,9 @@ const made: string[] = [];
 
 /** `accountOnly`：只留熊宝账号登录，这时绑着的老用户也是整个人停下。 */
 export function setUp(accountOnly = false) {
-  configureSignIn({ database, accountOnly });
-  configureBotLifecycle({
-    database,
-    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
-  });
+  const accessRevokedOf = (userId: string) => isAccessRevoked(database, userId);
+  configureSignIn({ database, accountOnly, accessRevokedOf });
+  configureBotLifecycle({ database, accessRevokedOf });
 }
 
 export async function tearDown() {

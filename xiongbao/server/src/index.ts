@@ -1597,6 +1597,7 @@ await startupLifecycle.run(async (startup) => {
     accountOnly: config.xiongbaoAccount?.only === true,
     initialAdminEmails: config.auth?.initialAdminEmails ?? [],
     signedIn: (headers) => sessionFor(headers),
+    accessRevokedOf: (userId) => isAccessRevoked(database, userId),
   });
   const { resolveRequestActor, identifyUser, identifyActor } =
     createRequestActor({

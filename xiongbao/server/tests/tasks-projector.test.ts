@@ -432,6 +432,59 @@ test("workspace files handed in with a finished run stay on the card", async () 
   });
 });
 
+/*
+ * The turn closes its card first; the group, or the crew whose step it was, closes it again right after
+ * with nothing of its own to say.
+ */
+test("that a turn only said something stays on the card through a later close, and only that does", async () => {
+  const words = {
+    kind: "deliverable",
+    notes: ["这一轮只答了一段话"],
+    wordsOnly: true,
+  };
+  const files = { kind: "deliverable", workspaceFiles: ["reports/对比.xlsx"] };
+  const closes: [string, unknown, object, unknown][] = [
+    ["a later close with nothing to add", words, {}, words],
+    [
+      "a later close that hands something in",
+      words,
+      { deliverableRef: files },
+      files,
+    ],
+    [
+      "a later turn of its own that left nothing",
+      words,
+      { deliverableRef: null },
+      null,
+    ],
+    ["a later close that failed", words, { failed: true }, null],
+    ["files, as before", files, {}, null],
+  ];
+  for (const [index, [when, before, later, after]] of closes.entries()) {
+    const runRef = `run-words-${index}-${suite}`;
+    const id = await projector.opened({
+      tenantId: tenant,
+      title: "查一下报价",
+      executorAgentId: agent,
+      source: "chat",
+      runRef,
+    });
+    await projector.finished({
+      tenantId: tenant,
+      runRef,
+      deliverableRef: before,
+    });
+    await projector.finished({ tenantId: tenant, runRef, ...later });
+    const [row] = await runAsTenant(tenant, () =>
+      database
+        .select({ deliverableRef: tasks.deliverableRef })
+        .from(tasks)
+        .where(eq(tasks.id, id)),
+    );
+    expect([when, row?.deliverableRef]).toEqual([when, after]);
+  }
+});
+
 afterAll(async () => {
   await runAsTenant(tenant, () => database.delete(tasks));
   await database.$client.close();

@@ -115,6 +115,11 @@ export type TaskProjector = {
   finished(input: {
     tenantId: string;
     runRef: string;
+    /**
+     * What it left to look at. Left out by an entry that closes the card after its turn has (a group, a
+     * crew's step) and has nothing of its own to add: that the turn only said something
+     * ({@link DeliverableRef.wordsOnly}) then stays on the card. Null when the turn itself left nothing.
+     */
     deliverableRef?: unknown;
     failed?: boolean;
     /**
@@ -672,7 +677,9 @@ export function createTaskProjector(
                 input.keepFailed
                 ? sql`${tasks.deliverableRef}`
                 : null
-              : (input.deliverableRef ?? null),
+              : input.deliverableRef === undefined && !input.failed
+                ? sql`case when ${tasks.deliverableRef} -> 'wordsOnly' = 'true'::jsonb then ${tasks.deliverableRef} end`
+                : (input.deliverableRef ?? null),
             pendingApprovalId: waiting ?? null,
             updatedAt: new Date(),
           })

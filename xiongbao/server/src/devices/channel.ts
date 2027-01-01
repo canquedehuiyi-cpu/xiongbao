@@ -4,6 +4,7 @@ import { computerActionOrigin } from "../computer/action-identity";
 import { consentDue } from "../legal/gate";
 import { arrangedNow, cutSinceAsked } from "../xiongbao-account/sign-in";
 import {
+  ACTION_CUT,
   ASKED_ACTION_CUT,
   actionFingerprint,
   DEVICE_PAUSED,
@@ -505,13 +506,8 @@ export function createDeviceChannel(options?: {
               origin?.actorId === target.tenantId ? undefined : origin?.actorId;
             const askedWith = asker ? await arrangedNow(asker) : undefined;
             if (asker && askedWith && (await cutSinceAsked(asker, askedWith))) {
-              // One that was sent before, and may have been done, is answered as what became of it, below.
-              const before = (await queue.receipt(target, key))?.state;
-              if (
-                before !== "completed" &&
-                before !== "unknown" &&
-                before !== "failed"
-              )
+              // One that is there already, and may have been done, is answered as what became of it, below.
+              if (!(await queue.receipt(target, key)))
                 throw new DeviceDeliveryError(ASKED_ACTION_CUT, false);
             }
             await queue.enqueue(target, {
@@ -524,6 +520,11 @@ export function createDeviceChannel(options?: {
               ...(timeoutMs ? { timeoutMs } : {}),
             });
             const receipt = await queue.receipt(target, key);
+            if (receipt?.dropped)
+              throw new DeviceDeliveryError(
+                asker ? ASKED_ACTION_CUT : ACTION_CUT,
+                false,
+              );
             if (receipt?.state === "completed") return receipt.output as T;
             if (receipt?.state === "unknown" || receipt?.state === "failed")
               throw new DeviceDeliveryError(

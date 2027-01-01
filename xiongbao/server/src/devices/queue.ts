@@ -153,6 +153,8 @@ export class DeviceDeliveryError extends Error {
 export type ActionReceipt = {
   state: "waiting" | "running" | "completed" | "unknown" | "failed";
   output?: unknown;
+  /** Taken back while it waited (`droppedAtCut`): never sent. */
+  dropped?: true;
 };
 export type DeviceActionReview = {
   key: string;
@@ -423,6 +425,9 @@ export function createDeviceQueue(
     ...(row.finishedAt && !row.lastError
       ? { output: (row.payload as Record<string, unknown>).result ?? null }
       : {}),
+    ...((row.payload as Record<string, unknown>).droppedAtCut
+      ? { dropped: true as const }
+      : {}),
   });
   const replay = <T>(receipt: ActionReceipt): T => {
     if (receipt.state === "completed") return receipt.output as T;
@@ -476,11 +481,11 @@ export function createDeviceQueue(
        * 凭熊宝登录要做的，先等得到正在提交的断开，再拿电脑的锁：断开时也是这个顺序。断开以后排进来的，就没有谁再来
        * 作废它了。
        */
-      const refused =
+      let refused = false;
+      const asksFirst =
         signedInWith === "xiongbao"
           ? async (tx: Transaction) => {
-              if (await refusedAtCut(tx, target.tenantId, signedInWith))
-                throw new DeviceDeliveryError(ACTION_CUT, false);
+              refused = await refusedAtCut(tx, target.tenantId, signedInWith);
             }
           : undefined;
       return withDevice(
@@ -504,6 +509,8 @@ export function createDeviceQueue(
               );
             return "already";
           }
+          // Not before: one that is there already may have been sent, and done, before the cut.
+          if (refused) throw new DeviceDeliveryError(ACTION_CUT, false);
           await assertUnpaused(tx, target);
           const origin = originOf(item.origin);
           await tx.insert(workItems).values({
@@ -530,7 +537,7 @@ export function createDeviceQueue(
           });
           return "queued";
         },
-        refused,
+        asksFirst,
       );
     },
     async receipt(target, key) {
