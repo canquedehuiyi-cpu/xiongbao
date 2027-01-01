@@ -67,6 +67,9 @@ let taken: (ids: string[]) => Taken | Promise<Taken>;
 let stops: string[] = [];
 /** 员工在等本人回答的、等他批准的。没给就读不到。 */
 let inbox: { requests?: unknown[]; questions?: { id: string }[] } | null;
+/** 读这段对话：默认马上读到 `stored`。 */
+let readStored: () => Response | Promise<Response>;
+const asStored = () => NativeResponse.json({ messages: stored });
 let originalFetch: typeof fetch;
 
 const frame = (event: unknown) => `data: ${JSON.stringify(event)}\n\n`;
@@ -188,7 +191,7 @@ beforeAll(() => {
         return NativeResponse.json({ stopped: true });
       }
       if (/\/threads\/[^/]+\/messages$/.test(pathname))
-        return NativeResponse.json({ messages: stored });
+        return await readStored();
       return NativeResponse.json(
         { error: "not in the fixture" },
         { status: 404 },
@@ -202,6 +205,7 @@ beforeEach(() => {
   runs = [];
   stops = [];
   inbox = null;
+  readStored = asStored;
   stored = [opening];
   answerRun = finished;
   taken = () => ({});
@@ -871,77 +875,204 @@ test("断线的时候没等到回话，重新读到了：那句「没等到」�
   await waitFor(() => expect(page.queryByText(/网络断了/)).toBeNull());
 });
 
-for (const status of [500, 503])
-  test(`网页上的一步做完，服务器答 ${status} 没接着做：写明做完了一步，不把机器话给人看`, async () => {
+for (const [status, error, reads] of [
+  [500, "busy", "（HTTP 500）"],
+  [503, "busy", "（HTTP 503）"],
+  [402, "这个月的额度用完了。", "：这个月的额度用完了。先看看"],
+] as const)
+  test(`网页上的一步做完，服务器答 ${status} 没接着做：写明做完了一步，不把机器话给人看，也不叫人重新发送`, async () => {
     answerRun = (input) =>
       runs.length === 1
         ? looks(input)
-        : NativeResponse.json({ error: "busy" }, { status });
+        : NativeResponse.json({ error }, { status });
     taken = (ids) => ({ taken: ids });
     const page = openWithTool();
     await page.findByText(opening.content);
     await say(page, "给全部客户发报价");
     await page.findByText(/员工做完一步，服务器没有接着往下做/);
     await settleReactWork();
-    page.getByText(/要它接着做就说一句「继续」/);
+    const line = page.getByText(/要它接着做就说一句「继续」/).textContent;
+    expect(line).toContain(reads);
+    expect(line).not.toContain("重新发送");
+    expect(page.getByRole("textbox", { name: "消息" }).textContent).toBe("");
     expect(page.queryByText(/"error"|busy/)).toBeNull();
     expect(page.queryByRole("button", { name: /重试|重发/ })).toBeNull();
   });
 
-for (const waits of [false, true])
-  test(`断线以后员工停在要网页做的一步上${waits ? "，那一步在等本人批准：有它的卡，不另外说" : "：说明它没有接着做，不一直写进行中"}`, async () => {
+/** 员工最后停在要网页做的一步上，服务器存着的就到这里。 */
+const onAStep = (): Message[] => [
+  opening,
+  { id: "asked", role: "user", content: "给全部客户发报价" },
+  {
+    id: "step",
+    role: "assistant",
+    content: "我先看一眼页面",
+    toolCalls: [
+      {
+        id: "look-1",
+        type: "function",
+        function: { name: "look_here", arguments: "{}" },
+      },
+    ],
+  },
+];
+const askedFor = (status: string) => ({
+  id: "ap-1",
+  status,
+  createdAt: new Date().toISOString(),
+  action: {
+    botId: "lost-bot",
+    toolRef: "look_here",
+    effect: "write",
+    scope: "here",
+    threadId: channel.threadId,
+    toolCallId: "look-1",
+    args: {},
+    target: null,
+  },
+});
+const STOPPED_THERE = /断线的时候员工停在这一步上，没有接着做/;
+
+for (const [how, says] of [
+  ["没有接着做", true],
+  ["那一步在等本人批准", false],
+  ["那一步在别处批准了，服务器正接着做", false],
+  ["不知道有没有在等批准", false],
+  ["这段对话这时读不到", false],
+  ["是本人按的停止", false],
+] as const)
+  test(`断线以后员工停在要网页做的一步上，${how}：${says ? "写明它没有接着做，接着说了一句就收掉" : "不说它没有接着做"}`, async () => {
     answerRun = (input) => cutOff(input);
     let running = true;
     taken = (ids) => ({ running, taken: ids });
-    inbox = {
-      requests: waits
-        ? [
-            {
-              id: "ap-1",
-              status: "pending",
-              createdAt: "2026-12-26T00:00:00.000Z",
-              action: {
-                botId: "lost-bot",
-                toolRef: "look_here",
-                effect: "write",
-                scope: "here",
-                threadId: channel.threadId,
-                toolCallId: "look-1",
-                args: {},
-                target: null,
-              },
-            },
-          ]
-        : [],
-    };
     const page = openWithTool();
     await page.findByText(opening.content);
     await say(page, "给全部客户发报价");
     await page.findByText(/收到了，还在做/);
-    stored = [
-      opening,
-      { id: "asked", role: "user", content: "给全部客户发报价" },
-      {
-        id: "step",
-        role: "assistant",
-        content: "我先看一眼页面",
-        toolCalls: [
-          {
-            id: "look-1",
-            type: "function",
-            function: { name: "look_here", arguments: "{}" },
-          },
-        ],
-      },
-    ];
+    inbox = how.startsWith("不知道")
+      ? null
+      : {
+          requests: how.includes("批准")
+            ? [askedFor(how.includes("等") ? "pending" : "approved")]
+            : [],
+        };
+    if (how.includes("停止"))
+      (await page.findByRole("button", { name: "停止员工" })).click();
+    const readable = !how.includes("读不到");
+    if (!readable)
+      readStored = () =>
+        NativeResponse.json({ error: "busy" }, { status: 503 });
+    stored = onAStep();
     running = false;
-    await page.findByText("我先看一眼页面", undefined, { timeout: 8_000 });
-    if (waits) {
-      await new Promise((resolve) => setTimeout(resolve, 1_000));
-      expect(page.queryByText(/停在这一步上/)).toBeNull();
-    } else await page.findByText(/断线的时候员工停在这一步上，没有接着做/);
+    if (readable)
+      await page.findByText("我先看一眼页面", undefined, { timeout: 8_000 });
+    else
+      await waitFor(() => expect(page.queryByText(/还在做/)).toBeNull(), {
+        timeout: 8_000,
+      });
+    if (says) await page.findByText(STOPPED_THERE);
+    else {
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      expect(page.queryByText(STOPPED_THERE)).toBeNull();
+    }
     expect(runs).toHaveLength(1);
+    if (!says) return;
+    answerRun = finished;
+    await say(page, "继续");
+    await waitFor(() => expect(runs).toHaveLength(2));
+    await waitFor(() => expect(page.queryByText(STOPPED_THERE)).toBeNull());
+  }, 20_000);
+
+test("断线以后重新读对话，读到一半又来了新消息：等后一次读完再说，员工答完了就不说它停在一步上", async () => {
+  answerRun = (input) => cutOff(input);
+  let running = true;
+  taken = (ids) => ({ running, taken: ids });
+  inbox = {};
+  const page = openWithTool();
+  await page.findByText(opening.content);
+  await say(page, "给全部客户发报价");
+  stored = onAStep();
+  turnFinishedAway(channel.id);
+  await page.findByText("我先看一眼页面");
+
+  let reads = 0;
+  readStored = async () => {
+    reads += 1;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return asStored();
+  };
+  stored = [
+    ...onAStep(),
+    { id: "seen", role: "tool", toolCallId: "look-1", content: "看过了" },
+    { id: "done", role: "assistant", content: "报价都发好了" },
+  ];
+  running = false;
+  await waitFor(() => expect(reads).toBe(1), { timeout: 8_000 });
+  turnFinishedAway(channel.id);
+  let wrong = false;
+  const until = Date.now() + 2_000;
+  while (Date.now() < until) {
+    wrong ||= page.queryByText(STOPPED_THERE) !== null;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  await page.findByText("报价都发好了");
+  expect(wrong).toBe(false);
+}, 20_000);
+
+for (const at of ["第一趟", "第二趟"])
+  test(`员工叫网页做一步，${at}说完、连接就断了，网页没有做：写明停在这一步上，不悄悄写进行中`, async () => {
+    const asks = (input: RunAgentInput, toolCallId: string) =>
+      thenReset([
+        started(input),
+        { type: "TOOL_CALL_START", toolCallId, toolCallName: "look_here" },
+        { type: "TOOL_CALL_ARGS", toolCallId, delta: "{}" },
+        { type: "TOOL_CALL_END", toolCallId },
+        { ...started(input), type: "RUN_FINISHED" },
+      ]);
+    const total = at === "第一趟" ? 1 : 2;
+    answerRun = (input) =>
+      runs.length < total ? looks(input) : asks(input, "look-2");
+    taken = (ids) => ({ taken: ids });
+    inbox = {};
+    const page = openWithTool();
+    await page.findByText(opening.content);
+    await say(page, "给全部客户发报价");
+    await page.findByText(STOPPED_THERE, undefined, { timeout: 5_000 });
+    expect(runs).toHaveLength(total);
+    expect(page.queryByText(/网络断了/)).toBeNull();
+    expect(page.queryByRole("button", { name: /重试|重发/ })).toBeNull();
   }, 15_000);
+
+test("这一趟停在等本人批准的一步上，连接才断：有它的卡，不说没等到回话", async () => {
+  answerRun = (input) =>
+    thenReset([
+      started(input),
+      {
+        type: "TOOL_CALL_START",
+        toolCallId: "look-1",
+        toolCallName: "look_here",
+      },
+      { type: "TOOL_CALL_ARGS", toolCallId: "look-1", delta: "{}" },
+      { type: "TOOL_CALL_END", toolCallId: "look-1" },
+      {
+        ...started(input),
+        type: "RUN_FINISHED",
+        outcome: {
+          type: "interrupt",
+          interrupts: [{ id: "i-1", reason: "approval" }],
+        },
+      },
+    ]);
+  taken = (ids) => ({ taken: ids });
+  inbox = { requests: [askedFor("pending")] };
+  const page = openWithTool();
+  await page.findByText(opening.content);
+  await say(page, "给全部客户发报价");
+  await waitFor(() => expect(runs).toHaveLength(1));
+  await new Promise((resolve) => setTimeout(resolve, 2_500));
+  expect(page.queryByText(/网络断了/)).toBeNull();
+  expect(page.queryByText(STOPPED_THERE)).toBeNull();
+}, 15_000);
 
 test("断线以后服务器说不准收到没有：列成说不准，不跟着下一句再交一遍", async () => {
   answerRun = (input) => cutOff(input);
@@ -1070,6 +1201,42 @@ for (const from of ["输入框里发的", "通话里交代的"])
       await waitFor(() => expect(runs).toHaveLength(3));
       expect(said(runs[1])).toEqual([first]);
       expect(said(runs[2])).toEqual([first, "改好发给客户"]);
+    } finally {
+      call.over();
+    }
+  }, 15_000);
+
+for (const again of ["服务器还在忙", "服务器说明原因退回"])
+  test(`前一句没收下、后面排着一句，又在通话里交代了一件，${again}也没收下：排着的还是等前一句`, async () => {
+    const call = onTheCall();
+    try {
+      const first = "把合同里的甲方改成新公司";
+      let refuse: () => void = () => undefined;
+      answerRun = () =>
+        new Promise((resolve) => {
+          refuse = () => resolve(busyServer());
+        });
+      const page = open();
+      await page.findByText(opening.content);
+      await say(page, first);
+      await waitFor(() => expect(runs).toHaveLength(1));
+      await say(page, "改好发给客户", "排队发送");
+      await page.findByText("排队中");
+      answerRun = (input) =>
+        again === "服务器还在忙"
+          ? busyServer()
+          : sse([
+              started(input),
+              { type: "RUN_ERROR", message: "没有可用的模型。" },
+            ]);
+      refuse();
+      await page.findByRole("button", { name: /重试发送/ });
+      await call.asks("再查一下库存");
+      expect(runs).toHaveLength(2);
+      answerRun = finished;
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      expect(runs).toHaveLength(2);
+      await page.findByText("排队中");
     } finally {
       call.over();
     }

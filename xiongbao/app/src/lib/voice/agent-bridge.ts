@@ -58,7 +58,7 @@ export async function askChannelAgent(
   // The one on the call asks again when it is only told of an error, and the work would be done twice.
   if (failed instanceof SendFailureError && failed.outcome === "unsent")
     throw new Error(
-      "The agent did not receive this. The chat lists it as not sent, ahead of what the caller typed after it. Ask the caller to press retry there, and do not send it again yourself.",
+      "The agent did not receive this. The chat lists it as not sent, and what is queued there waits. Ask the caller to press retry there, and do not send it again yourself.",
     );
   if (failed !== undefined)
     throw new Error(

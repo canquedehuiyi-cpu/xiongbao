@@ -8,6 +8,7 @@ export const GROUP_TRANSCRIPT_HEADER =
 
 /** 群组里每一轮的话都以「You are 谁」加这一句开头（`groupFraming`），后面空一行才是这一轮要说的。 */
 export const GROUP_ROLE = ", one of several Bots in this group conversation";
+const YOU_ARE = "You are ";
 
 /**
  * A peer's hop carries the paragraph that named it and the rest of the reply as context (`addressedPart`).
@@ -32,16 +33,19 @@ const HANDED_ON =
   /^[^\n]+ addressed you in this group conversation: [^\n]*\n\nWhat [^\n]+ asks of you:\n([\s\S]*?)(?:\n\nThe rest of [^\n]+'s reply, for context:\n[\s\S]*)?$/;
 
 /**
- * 群组一轮的 user 消息里，这一轮要说的那几句：去掉开头的身份说明、后面拼着的群聊记录，和别的员工转过来时的说明、它其余的话。
- * 别的消息原样返回。
+ * 群组一轮的 user 消息里，这一轮要说的那几句：去掉开头的身份说明、后面拼着的群聊记录，和别的员工转过来时的说明、它其余的话，
+ * 还有点到这个员工的名字。别的消息原样返回。
  */
 export function groupWords(text: string): string {
   const at = text.indexOf(`\n\n${GROUP_TRANSCRIPT_HEADER}\n`);
   const own = at < 0 ? text : text.slice(0, at);
   const [role = "", ...rest] = own.split("\n\n");
-  if (!role.startsWith("You are ") || !role.includes(GROUP_ROLE)) return own;
+  const named = role.indexOf(GROUP_ROLE);
+  if (!role.startsWith(YOU_ARE) || named < 0) return own;
   const said = rest.join("\n\n");
-  return HANDED_ON.exec(said)?.[1] ?? said;
+  return (HANDED_ON.exec(said)?.[1] ?? said)
+    .replaceAll(`@${role.slice(YOU_ARE.length, named)}`, "")
+    .replace(/^[\s，,：:、]+/, "");
 }
 
 /** 群聊记录里人说的话的说话人（员工用名字）。 */

@@ -1129,9 +1129,10 @@ test("a step nobody comes back to says why while it is parked, and no longer onc
       initiatedBy: tenant,
     });
     const { steps } = await pipeline.advance({ tenantId: tenant, runId });
+    // Beginning anew would do the steps before it again, and the line on this one says so.
     expect([steps[1]?.state, steps[1]?.error]).toEqual([
       "awaiting_action",
-      note,
+      `${note}${STEPS_BEFORE}`,
     ]);
     return { tenantId: tenant, runId };
   };
@@ -1155,7 +1156,6 @@ test("a step nobody comes back to says why while it is parked, and no longer onc
     });
   await say("晚了", 0);
   await say("熊宝账号断开了。", 1);
-  // Beginning anew would do the steps before it again, and the line on this one says so.
   expect((await pipeline.inspect(run))?.steps[1]?.error).toBe(
     `熊宝账号断开了。${STEPS_BEFORE}`,
   );

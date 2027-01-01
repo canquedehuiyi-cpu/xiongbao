@@ -106,6 +106,12 @@ export const stepCalledOff = ({ tenantId, runId, runRef }: CrewStep) =>
 /** 前面还有步骤的，接在后面说：流程重新开是从第一步来，做过的会再做一遍。 */
 export const STEPS_BEFORE =
   "前面的步骤已经走过了，从头重新开会把它们再做一遍。";
+/** 停在第 `cursor` 步（从 0 数）时写的话。WakerFlow 的从停下的那一步重试，不用说。 */
+export const noteAtStep = (
+  note: string,
+  cursor: number,
+  flowId: string | null | undefined,
+): string => (cursor > 0 && !flowId ? `${note}${STEPS_BEFORE}` : note);
 
 /**
  * 群组流程停在等本人的那一步，写上员工为什么不会自己接着做。流程照样停着，本人自己决定怎么办；已经往下走了的，停着的

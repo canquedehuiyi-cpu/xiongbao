@@ -15,8 +15,8 @@ import {
   type Message,
   type RunAgentInput,
 } from "@ag-ui/client";
-import { READ_ONLY_PHRASES, uncheckedPhysical } from "./physical-gate";
-import { whereWorkBegan, wordsOf } from "./work-began";
+import { uncheckedPhysical } from "./physical-gate";
+import { QUESTION, saidSoFar } from "./work-began";
 
 /** 员工写在最后一行的话：三样都得当着本人的面说死，没答全的、还要动手的、要文件的都说不出口。 */
 export const ANSWERED_IN_FULL =
@@ -46,30 +46,38 @@ export function withAnswerAsked(
   };
 }
 
+/** 话里要的是表格、文件这类实物：和 `deliver_task` 只交文字时同一条规矩（`physical-gate.ts`）。 */
+const namesFile = (title: string): boolean =>
+  uncheckedPhysical({
+    items: [{ kind: "note", ref: "" }],
+    criteria: null,
+    title,
+    messages: [],
+  });
+
+/** 明明白白地说不：员工问「要做成表格吗？」，这样答的才不算要。 */
+const REFUSES =
+  /^(?:不用|不要|不需要|不必|没必要|算了|不|no)[了的吧]?(?=$|[\s，,。.！!、；;])/i;
+
+/** 另外要的一句答复，自己就说全了；先答应一声再说的，可能还是前面那件。 */
+const LOOKS_UP = /查|看一?看|看一?下|告诉我|问一?问|问一?下|说说|统计/;
+const AGREES_FIRST =
+  /^(?:可以|好|行|嗯|[对對]|是|需要|当然|[没沒]问题|就这[样么]|那就|ok|yes|sure)[的了吧啊呀嘛]*[\s，,。.！!]/i;
+const asksAnew = (words: string): boolean =>
+  (QUESTION.test(words) || LOOKS_UP.test(words)) && !AGREES_FIRST.test(words);
+
 /**
- * 交代里要的是表格、文件这类实物，只说话不算交了（和 `deliver_task` 只交文字时同一条规矩，`physical-gate.ts`）。看这件活从头
- * 到现在本人说过的每一句，一句一句看：前面说过「只读」，后面只提到哪张表格的，不是要表格；又要「做成表格」的，才是。
+ * 交代里要表格、文件的，只说话不算交了。拿不准就当要：说过一次就一直算，连同员工问他要不要、他没有说不的；直到他另外
+ * 要了一句答复，或者到点交代的又说了一遍。看多了，最多是答全了的也记没做完，话还在对话里；看漏了，没交的就成了待查收。
  */
 function wantsFile(messages: readonly Message[]): boolean {
-  let readOnly = false;
-  return messages
-    .slice(whereWorkBegan(messages))
-    .filter(({ role }) => role === "user")
-    .map(wordsOf)
-    .some((title) => {
-      const named = uncheckedPhysical({
-        items: [{ kind: "note", ref: "" }],
-        criteria: null,
-        title,
-        messages: [],
-      });
-      readOnly ||= READ_ONLY_PHRASES.some((phrase) => title.includes(phrase));
-      return named && (!readOnly || MAKES.test(title));
-    });
+  let wanted = false;
+  for (const { words, answers, piece, fired } of saidSoFar(messages)) {
+    if (piece === "new" && (fired || asksAnew(words))) wanted = false;
+    wanted ||= namesFile(words) || (!REFUSES.test(words) && namesFile(answers));
+  }
+  return wanted;
 }
-/** 要员工做出一份来的说法。 */
-const MAKES =
-  /[做写整理导输存]成|[做写整理导输给]出|生成|制作|导出|[做写出给][我你]?[一两]?[份张个]/;
 
 /** 员工最后说的那一段话：最后一次用工具以后、分几段说的只看最后一段。前面写过、后来又改口的不算。 */
 function lastWordsOf(events: readonly BaseEvent[]): string {

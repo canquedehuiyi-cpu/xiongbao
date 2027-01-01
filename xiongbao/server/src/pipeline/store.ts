@@ -32,6 +32,7 @@ import {
 } from "../xiongbao-account/sign-in";
 import type { ActionStepRunner } from "./action-step";
 import { decide, routeAfter, stepBudget } from "./decision";
+import { noteAtStep } from "./parked";
 import { reapAbandonedPipelineRuns } from "./reap";
 
 /**
@@ -1802,7 +1803,9 @@ export function createPipelineStore(options: {
               state: "awaiting_action",
               ...(approvalId ? { approvalId } : {}),
               ...(question ? { question } : {}),
-              ...(result.note ? { error: result.note } : {}),
+              ...(result.note
+                ? { error: noteAtStep(result.note, cursor, run.flowId) }
+                : {}),
             };
             if (
               !(await writeRun(

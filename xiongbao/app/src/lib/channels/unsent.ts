@@ -719,14 +719,14 @@ function sentFrom(channelId: string): Map<string, string> {
   return sent;
 }
 
-/** 员工接着做的是这个编号的一句（不忙，放行了）：以前没送到的那些，不再拦着它后面的。 */
-export function turnBegins(channelId: string, sentAs: string): void {
+/** 这个编号的一句，员工接下做完了：本人已经往下走了，以前没送到的那些不再拦着后面的。没收下的不算，照样拦着。 */
+export function turnWentThrough(channelId: string, sentAs: string): void {
   const sent = sentFromHere.get(channelId);
   for (const [id, as] of sent ?? []) if (as !== sentAs) sent?.delete(id);
 }
 
 /**
- * 排着的这一句还不能自己走：比它先打的一句没送到，或者说不准。等那一句送到了、删掉了，或者又开始了别的一轮。
+ * 排着的这一句还不能自己走：比它先打的一句没送到，或者说不准。等那一句送到了、删掉了，或者又做完了别的一轮。
  */
 export function waitsBehind(place: UnsentPlace, id: string): boolean {
   const sent = sentFromHere.get(place.channelId);

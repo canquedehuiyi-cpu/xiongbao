@@ -4,6 +4,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
+import { PUT_TO } from "@xiongbao/shared/handoff-markers";
 import { groupFraming, groupTurnMessage } from "../src/channels/group";
 import { handedOn } from "../src/channels/group-transcript";
 import {
@@ -18,7 +19,7 @@ const ANSWER = "没等到你登录，我查了公开的：明天北京晴，最�
 const CHECKED = "自查：看了中国天气网的公开页面，日期对得上。";
 const HANDED_IN = `${ANSWER}\n\n${CHECKED}\n${ANSWERED_IN_FULL}`;
 
-/** 上一件活要过表格，说完了；这一件是 `content`。 */
+/** 上一件活要过表格，说完了；这一件是 `contents`，员工每回反问一句。 */
 const asked = (...contents: unknown[]): Message[] =>
   [
     { id: "s", role: "system", content: "做成表格" },
@@ -26,7 +27,7 @@ const asked = (...contents: unknown[]): Message[] =>
     { id: "a0", role: "assistant", content: "给过你了。" },
     ...contents.flatMap((content, at) => [
       { id: `u${at + 1}`, role: "user", content },
-      { id: `a${at + 1}`, role: "assistant", content: "用哪一版的文件？" },
+      { id: `a${at + 1}`, role: "assistant", content: "用哪一版？" },
     ]),
   ] as Message[];
 let messages = 0;
@@ -166,57 +167,136 @@ describe("要的是实物，写了也不算", () => {
     expect(handed(HANDED_IN, `${ASK}，只读，不要改`, "再做成表格")).toBe(false);
   });
 
-  test("前面写明只读，后面只说是哪一张：不是要表格", () => {
-    expect(
-      handed(
-        HANDED_IN,
-        "看看订单表格，上周有几单，只读，不要改",
-        "共享盘里 2026 年的订单表格",
-      ),
-    ).toBe(true);
+  test.each([
+    ...["按周，结果发我一个表格", "整理到表格里", "我还要一份文档", "弄成表格"],
+    // 说的是看哪一张，也当要：拿不准的都记没做完。
+    "共享盘里 2026 年的订单表格",
+  ])("前面写明只读，后面说「%s」：当他要表格", (then) => {
+    expect(handed(HANDED_IN, "看看后台上周有几单，只读，不要改", then)).toBe(
+      false,
+    );
   });
 
-  test("要过表格，员工说了打算怎么做，他短短地答应：还是要表格", () => {
-    for (const plan of [
-      "我先登录后台把订单导出来，再整理。",
-      "需要的话，我现在登录后台去导出，可以吗？",
-      "后台有问题，要你先登录一下，现在登录可以吗？",
+  const told = (...turns: [Message["role"], string][]) =>
+    answerHandedIn(
+      turns.map(([role, content], at) => ({
+        id: `t${at}`,
+        role,
+        content,
+      })) as Message[],
+      [...says(HANDED_IN), ends("stop")],
+    );
+
+  test.each([
+    "我先登录后台把订单导出来，再整理。",
+    "需要的话，我现在登录后台去导出，可以吗？",
+    "后台有问题，要你先登录一下，现在登录可以吗？",
+  ])("要过表格，员工说「%s」，他怎么答应都还是要表格", (plan) => {
+    for (const words of [
+      ...["可以。", "好", "行，做吧", "就这么办", "ok", "麻烦你了", "前者"],
+      "可以的，麻烦你尽快弄好发给我",
+      "好的，你先登录后台查一下订单再整理给我",
     ])
-      for (const words of ["可以。", "好", "行，做吧", "就这么办", "ok"])
-        expect(
-          answerHandedIn(
-            [
-              { id: "u1", role: "user", content: "把上周的订单做成表格" },
-              { id: "a1", role: "assistant", content: plan },
-              { id: "u2", role: "user", content: words },
-            ] as Message[],
-            [...says(HANDED_IN), ends("stop")],
-          ),
-        ).toBe(false);
+      expect(
+        told(
+          ["user", "把上周的订单做成表格"],
+          ["assistant", plan],
+          ["user", words],
+        ),
+      ).toBe(false);
   });
 
-  test("上一件要过表格，说完了客气了一句：再交代的是新的一件，要的不是表格", () => {
-    const told = (closing: string) =>
+  test("员工问要不要整理成表格：说不要才不算，别的怎么答都算要", () => {
+    const answered = (words: string) =>
+      told(
+        ["user", "上周有几单？"],
+        ["assistant", "一共三张单。需要我整理成表格发给你吗？"],
+        ["user", words],
+      );
+    for (const words of [
+      ...["需要", "需要的", "当然要", "要的，谢谢", "要，发我邮箱", "做"],
+      ...["必须的", "麻烦你了", "可以的，麻烦你尽快弄好发给我"],
+    ])
+      expect(answered(words)).toBe(false);
+    for (const words of ["不用，说个数就行", "不用了", "不要", "no, thanks"])
+      expect(answered(words)).toBe(true);
+  });
+
+  test("用提问的工具问的，没当成回答发出去的那一句也一样", () => {
+    const answered = (words: string) =>
       answerHandedIn(
         [
-          { id: "u1", role: "user", content: "把上周的订单做成表格" },
-          { id: "a1", role: "assistant", content: closing },
-          { id: "u2", role: "user", content: ASK },
+          { id: "u1", role: "user", content: "上周有几单？" },
+          {
+            id: "a1",
+            role: "assistant",
+            toolCalls: [
+              {
+                id: "c1",
+                type: "function",
+                function: {
+                  name: "ask_person",
+                  arguments: JSON.stringify({ question: "要不要做成表格？" }),
+                },
+              },
+            ],
+          },
+          {
+            id: "r1",
+            role: "tool",
+            toolCallId: "c1",
+            content: `${PUT_TO}本人`,
+          },
+          { id: "u2", role: "user", content: words },
         ] as Message[],
         [...says(HANDED_IN), ends("stop")],
       );
-    expect(told("表格放在工作区里了。还需要别的吗？")).toBe(true);
-    expect(told("表格放在工作区里了，有问题告诉我。")).toBe(true);
-    expect(told("表格按天还是按周？")).toBe(false);
+    expect(answered("要")).toBe(false);
+    expect(answered("不用，说个数就行")).toBe(true);
+  });
+
+  test("上一件要过表格，说完了客气了一句：再交代的是新的一件，要的不是表格", () => {
+    const after = (closing: string, then = ASK) =>
+      told(
+        ["user", "把上周的订单做成表格"],
+        ["assistant", closing],
+        ["user", then],
+      );
+    for (const closing of [
+      "表格放在工作区里了。",
+      "表格放在工作区里了。还需要别的吗？",
+      "表格放在工作区里了。\n\n**还需要其他帮助吗？**",
+      "表格放在工作区里了，有问题告诉我。",
+      "表格放在工作区里了。如果还有其他问题，请随时告诉我！",
+      "表格放在工作区里了。如果有需要修改的地方，随时告诉我。",
+    ])
+      expect([closing, after(closing)]).toEqual([closing, true]);
+    expect(after("表格放在工作区里了。", "上周有几单？")).toBe(true);
+    expect(after("表格按天还是按周？")).toBe(false);
+    // 没说清是不是另一件的，当还是那一件。
+    expect(after("表格放在工作区里了。", "把乙的也加上")).toBe(false);
+  });
+
+  test("空行、空格很多的长回复也看得快：一直占着，别人的活都得等", () => {
+    const started = performance.now();
+    for (const filler of ["\n".repeat(20_000), " \n".repeat(20_000)])
+      told(
+        ["user", "把上周的订单做成表格"],
+        ["assistant", `表格放好了。${filler}还需要别的吗，${filler}有问题`],
+        ["user", `${filler}上周有几单？${" ".repeat(50_000)}好`],
+        ["assistant", "，有问题".repeat(10_000)],
+        ["user", "上周有几单？"],
+      );
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   test("群组里：别人说的、开头的说明不算他要的；他自己说的算", () => {
-    const inGroup = (said: string) =>
+    const inGroup = (said: string, self = "小王") =>
       answerHandedIn(
         [
           groupTurnMessage(
             "group-user:1",
-            `${groupFraming("小王", ["小李"])}\n\n${said}`,
+            `${groupFraming(self, ["小李"])}\n\n${said}`,
             [{ id: "g1", agentId: null, text: "小李把订单做成表格" }],
           ),
         ],
@@ -224,12 +304,16 @@ describe("要的是实物，写了也不算", () => {
       );
     expect(inGroup(`@小王 ${ASK}`)).toBe(true);
     expect(inGroup(`@小王 ${ASK}，做成表格`)).toBe(false);
-    expect(inGroup("@文档助手 上周有几单？说个数就行")).toBe(true);
-    // 答员工问的：问的那一句不算他要的，他答应了才算。
+    for (const gap of ["", " ", "，", "："])
+      expect(inGroup(`@小王${gap}把上周的订单做成表格`)).toBe(false);
+    // 员工自己的名字不算他要的。
+    expect(inGroup("@文档助手，上周有几单？", "文档助手")).toBe(true);
+    // 员工问要不要的，说不要才不算。
     const answers = (said: string) =>
       inGroup(`In response to your question: 要做成表格吗？\n\n${said}`);
     expect(answers("不用，说个数就行")).toBe(true);
     expect(answers("要")).toBe(false);
+    expect(answers("需要")).toBe(false);
     // 别的员工转过来的：只看叫它做的那一段。
     const handed = (said: string) =>
       inGroup(
