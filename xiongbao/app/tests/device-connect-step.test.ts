@@ -357,3 +357,21 @@ test("a runner that comes back under the page has its lists read again, and what
   await page.came({ state: "online" });
   expect(page.shell.calls).not.toContain("list_roots");
 });
+
+test("opened again: until the runner has answered nothing is said about folders, then they are there", async () => {
+  const page = await openWindow({ paired: true, standing: "connected" });
+  const none = page.read("folder-empty");
+  expect(none).not.toBe("");
+  const roots = [{ ref: "fld_a", name: "甲的合同", path: "/a" }];
+  let answers = () => {};
+  page.shell.does.list_roots = () =>
+    new Promise((done) => (answers = () => done({ roots })));
+  await page.came({ state: "starting" });
+  await page.came({ state: "online" });
+  expect(page.read("folder-list")).toBe("");
+  expect(page.read("folder-empty")).toBe("");
+  answers();
+  await page.came({ state: "online" });
+  expect(page.read("folder-list")).toContain("甲的合同");
+  expect(page.read("folder-empty")).toBe("");
+});

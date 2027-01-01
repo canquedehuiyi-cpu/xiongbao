@@ -304,9 +304,10 @@ export function createResponsibilityStore(
             reviewNeeded(REOPEN_NEEDS_REVIEW),
           );
         // Nor one the server pauses after too many failures (`pauseAfterFailures`): nobody took that back.
-        if (status === "paused" && !byItself)
+        if (status !== "active" && !byItself)
           await writeTakenBack(transaction, ownerUserId, `goal:${id}`, {
             why: "goal",
+            agentId: existing.agentId,
             ...(before ? { before } : {}),
           });
         if (status === "active")

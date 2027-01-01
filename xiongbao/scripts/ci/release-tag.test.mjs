@@ -1,6 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -39,7 +45,11 @@ const CHANGELOG = [
   "",
 ].join("\n");
 
-function fixture({ version = "0.2.0", changelog = CHANGELOG } = {}) {
+function fixture({
+  version = "0.2.0",
+  changelog = CHANGELOG,
+  migrations = [0, 1, 2],
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), "release-tag-"));
   dirs.push(dir);
   writeFileSync(
@@ -47,6 +57,12 @@ function fixture({ version = "0.2.0", changelog = CHANGELOG } = {}) {
     JSON.stringify({ name: "xiongbao", version }),
   );
   if (changelog !== null) writeFileSync(join(dir, "CHANGELOG.md"), changelog);
+  const journal = join(dir, "server/drizzle/meta");
+  mkdirSync(journal, { recursive: true });
+  writeFileSync(
+    join(journal, "_journal.json"),
+    JSON.stringify({ entries: migrations.map((idx) => ({ idx })) }),
+  );
   return dir;
 }
 
@@ -190,6 +206,16 @@ test("rejects a missing or empty CHANGELOG section", () => {
   const result = run(missing, ["v0.2.0"]);
   expect(result.status).toBe(1);
   expect(result.stderr).toContain('no "## 0.2.0" section');
+});
+
+test("rejects a release that would skip a migration still to be merged", () => {
+  expect(() => verifyRelease("v0.2.0", fixture())).not.toThrow();
+  const skipping = fixture({ migrations: [0, 1, 3, 6] });
+  for (const tag of ["v0.2.0", "v0.2.0-rc.1"]) {
+    const result = run(skipping, [tag]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("skips migration 0002, 0004, 0005:");
+  }
 });
 
 test("changelog section tolerates CRLF and ends at the next version heading", () => {

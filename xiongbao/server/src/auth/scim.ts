@@ -5,28 +5,39 @@
  * the bearer token in `SCIM_BEARER_TOKEN`. From then on:
  *
  * - Creating a user there creates the XiongBao user, with the `user` role (or `admin` for an address
- *   in INITIAL_ADMIN_EMAILS). They still sign in through the company's SSO; SCIM never creates a
- *   password or any other way in.
+ *   in INITIAL_ADMIN_EMAILS). They still sign in through the company's SSO, which is matched to them
+ *   in `directory-sign-in.ts`; SCIM never creates a password or any other way in. Somebody who has an
+ *   account here already is taken over, when their company sign-in proves it (`directory-takeover.ts`).
  * - Group membership there becomes `users.groups` here, which is what per-group capability switches
  *   and per-group network policies read (and what `channels.allowed_groups` was always waiting for).
  * - Deactivating or deleting the user there ends their sessions (the plugin does that) and, here,
  *   deny-lists the address, retires every connector credential they granted, and stops their Bots'
  *   computers. Reactivating them lifts a deny-list entry SCIM wrote, never one an administrator did.
+ * - Changing the address there changes it here, and a deny-list entry goes along, whoever wrote it.
  *
  * `SCIM_BEARER_TOKEN_NEXT` is accepted alongside the current token for rotation. Off entirely when
  * `SCIM_BEARER_TOKEN` is unset.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { SCIMOptions } from "@better-auth/scim";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { enterpriseControls } from "../admin/controls";
 import { type AuditStore, recordPersonAuditEvent } from "../audit";
 import type { Database } from "../db/client";
-import { revokedAccess, userRoles, users } from "../db/schema";
+import {
+  revokedAccess,
+  scimSubjects,
+  sessions,
+  userRoles,
+  users,
+} from "../db/schema";
 import { assertPersonTenant, runAsTenant } from "../tenant/context";
+import { SCIM_REVOKED_BY_PREFIX, STOPPED_WITH_ANOTHER } from "./deny-list";
+import { createDirectoryTakeover } from "./directory-takeover";
 import { roleForEmail } from "./roles";
 import { withdrawInvitationsOf } from "./withdraw-invitations";
 
-export const SCIM_REVOKED_BY_PREFIX = "scim:";
+export { SCIM_REVOKED_BY_PREFIX };
 
 export function scimStatus(env: Record<string, string | undefined>) {
   const configured = Boolean(env.SCIM_BEARER_TOKEN?.trim());
@@ -34,6 +45,8 @@ export function scimStatus(env: Record<string, string | undefined>) {
   return {
     configured,
     connectionId: env.SCIM_CONNECTION_ID?.trim() || "directory",
+    /** Which company sign-in the directory's people use, when there are several. */
+    signInProvider: env.SCIM_SIGN_IN_PROVIDER?.trim() || undefined,
     baseUrl: base ? `${base}/api/auth/scim/v2` : null,
     rotating: Boolean(env.SCIM_BEARER_TOKEN_NEXT?.trim()),
   };
@@ -43,9 +56,101 @@ export type ScimDeps = {
   database: Database;
   auditStore?: AuditStore;
   initialAdminEmails: readonly string[];
+  /** The company sign-ins set in the environment (`directory-takeover.ts`). */
+  signIns?: { okta?: string | undefined; microsoft?: string | undefined };
 };
 
-async function personOf(database: Database, userId: string) {
+type Statements = Pick<Database, "select" | "insert" | "update" | "delete">;
+
+/** The transaction Better Auth is writing a directory's change in. */
+const directoryChange = new AsyncLocalStorage<{
+  database: Statements;
+  /** Settled when that transaction ends: whether the change stands. */
+  committed: Promise<boolean>;
+  /** Whom it is about, and their address before it wrote that (`keepAddress`). */
+  before?: { userId: string; email: string }[];
+}>();
+
+/**
+ * The database as Better Auth's adapter is given it when SCIM is on, so that `reconcileDirectoryState`
+ * can join the transaction it is called in. The plugin hands its hook an adapter that knows Better
+ * Auth's own tables only, and any other connection still sees the person as they were before.
+ *
+ * One transaction at a time, because a directory changes many people at the same moment. Creating
+ * somebody asks a second connection while the transaction holds one, so a pool's worth of them together
+ * would each wait for a connection that none gives back, and the whole server with them. And whoever
+ * leaves hands their shared groups to a member who still has access, which two people leaving together
+ * cannot see of each other: the groups would go to somebody just deactivated.
+ *
+ * One that takes longer than `turnMs` goes on, and the next starts beside it: when the database stops
+ * answering on the connection it holds, everybody who signs up and every deactivation would wait for it.
+ */
+export function withDirectoryChanges(
+  database: Database,
+  turnMs = 5_000,
+): Database {
+  const open: Database["transaction"] = async (work, config) => {
+    const { promise: committed, resolve } = Promise.withResolvers<boolean>();
+    try {
+      const result = await database.transaction(
+        (opened) =>
+          directoryChange.run({ database: opened, committed }, () =>
+            work(opened),
+          ),
+        config,
+      );
+      resolve(true);
+      return result;
+    } catch (error) {
+      resolve(false);
+      throw error;
+    }
+  };
+  let last: Promise<unknown> = Promise.resolve();
+  const transaction: Database["transaction"] = (work, config) => {
+    const { promise: over, resolve: next } = Promise.withResolvers<void>();
+    const turn = last.then(async () => {
+      // From when it starts, not from when it was asked for: a long line would come through all at once.
+      const limit = setTimeout(next, turnMs);
+      try {
+        return await open(work, config);
+      } finally {
+        clearTimeout(limit);
+        next();
+      }
+    });
+    last = over;
+    return turn;
+  };
+  return new Proxy(database, {
+    get: (target, property) =>
+      property === "transaction" ? transaction : Reflect.get(target, property),
+  });
+}
+
+/**
+ * Keep the address of whoever the directory's change is about, just before Better Auth writes their row
+ * (`user.update.before`).
+ *
+ * This early because nothing in the transaction can read the old address afterwards, and asking another
+ * connection then can hang the server: a new address locks the person's row, whatever is being written
+ * for them waits for that with a connection in hand, and those may be all the connections there are.
+ *
+ * Better Auth does not say whom it is about to write. The plugin does: it marks the person as being
+ * changed (`scim_subjects`) first, so theirs is the row there from this very transaction. All that match
+ * are kept: transaction numbers start over after four billion, and an old row may carry this one's.
+ */
+export async function keepAddress(): Promise<void> {
+  const change = directoryChange.getStore();
+  if (!change) return;
+  change.before = await change.database
+    .select({ userId: users.id, email: users.email })
+    .from(scimSubjects)
+    .innerJoin(users, eq(users.id, scimSubjects.userId))
+    .where(sql`${scimSubjects}.xmin = pg_current_xact_id()::xid`);
+}
+
+async function personOf(database: Statements, userId: string) {
   const [row] = await database
     .select({ id: users.id, email: users.email })
     .from(users)
@@ -54,19 +159,59 @@ async function personOf(database: Database, userId: string) {
   return row;
 }
 
+const normalize = (email: string) => email.trim().toLowerCase();
+
+const byDirectory = (entry: { revokedBy: string }) =>
+  entry.revokedBy.startsWith(SCIM_REVOKED_BY_PREFIX);
+
 /**
- * React to a person becoming inactive or active in the directory.
+ * Take somebody's deny-list entry along to the address they have from now on. Moved, not copied: the
+ * old address is nobody's any more, and an entry left on it would refuse whoever is given it next. An
+ * update rather than a new row, because a new row is what makes a person leave their shared groups.
+ */
+async function carryRevocation(
+  database: Statements,
+  from: string,
+  to: string,
+): Promise<void> {
+  const entries = await database
+    .select()
+    .from(revokedAccess)
+    .where(inArray(revokedAccess.email, [from, to]));
+  const theirs = entries.find((entry) => entry.email === from);
+  if (!theirs) return;
+  const already = entries.find((entry) => entry.email === to);
+  // One entry per address, and an administrator's is the one that must not be lost.
+  const keepsAlready =
+    already !== undefined && (!byDirectory(already) || byDirectory(theirs));
+  if (already)
+    await database
+      .delete(revokedAccess)
+      .where(eq(revokedAccess.email, keepsAlready ? from : to));
+  if (!keepsAlready)
+    await database
+      .update(revokedAccess)
+      .set({ email: to })
+      .where(eq(revokedAccess.email, from));
+}
+
+/**
+ * React to a person becoming inactive or active in the directory, or getting another address there.
  *
- * Called inside the plugin's transaction, so nothing here touches the rows that transaction holds
- * (`users`, `sessions`, the SCIM tables): the deny-list is its own table, and everything slower runs
- * after the hook returns. Deny-listing before the transaction commits errs toward refusing; a
- * rolled-back deactivation is undone by the directory's next retry setting them active again.
+ * Called inside the plugin's transaction, and the deny-list is written in that same one
+ * (`withDirectoryChanges`). The list is keyed on the address and the same update may have changed it,
+ * which no other connection can see yet: asked outside, it was the old address that got denied. It
+ * also means the two stand or fall together. What either sets off waits for the commit.
  */
 export async function reconcileDirectoryState(
   deps: ScimDeps,
   state: { userId: string; active: boolean },
+  /** Written down as who stopped them. */
+  revokedBy = `${SCIM_REVOKED_BY_PREFIX}directory`,
 ): Promise<void> {
-  const person = await personOf(deps.database, state.userId);
+  const change = directoryChange.getStore();
+  const database = change?.database ?? deps.database;
+  const person = await personOf(database, state.userId);
   if (!person) return;
   const { email } = person;
   /*
@@ -77,17 +222,36 @@ export async function reconcileDirectoryState(
    * filed `person.deprovisioned`, address included, where every tenant's trail could read it.
    */
   const tenant = assertPersonTenant(person.id);
-  const normalized = email.trim().toLowerCase();
+  const normalized = normalize(email);
   const by = `${SCIM_REVOKED_BY_PREFIX}directory`;
 
+  const before = change?.before?.find(({ userId }) => userId === person.id);
+  if (before && normalize(before.email) !== normalized)
+    await carryRevocation(database, normalize(before.email), normalized);
+
   if (!state.active) {
-    const inserted = await deps.database
+    const inserted = await database
       .insert(revokedAccess)
-      .values({ email: normalized, revokedBy: by })
+      .values({ email: normalized, revokedBy })
       .onConflictDoNothing()
       .returning({ email: revokedAccess.email });
+    // Out on its own account from now on, so that the other one being active again does not undo it.
+    if (revokedBy !== STOPPED_WITH_ANOTHER)
+      await database
+        .update(revokedAccess)
+        .set({ revokedBy })
+        .where(
+          and(
+            eq(revokedAccess.email, normalized),
+            eq(revokedAccess.revokedBy, STOPPED_WITH_ANOTHER),
+          ),
+        );
     setTimeout(() => {
       void runAsTenant(tenant, async () => {
+        if (change && !(await change.committed)) return;
+        // Again, for a sign-in let through just before the deny-list row could be seen. One that is
+        // written only after this finds that row itself (`session.create.after`).
+        await deps.database.delete(sessions).where(eq(sessions.userId, tenant));
         await enterpriseControls()?.offboard(tenant, by);
         if (deps.auditStore && inserted.length > 0) {
           await recordPersonAuditEvent(deps.auditStore, tenant, {
@@ -113,40 +277,53 @@ export async function reconcileDirectoryState(
     return;
   }
 
-  const [entry] = await deps.database
+  const [entry] = await database
     .select({ revokedBy: revokedAccess.revokedBy })
     .from(revokedAccess)
     .where(eq(revokedAccess.email, normalized))
     .limit(1);
   // An administrator's removal stands until an administrator lifts it.
-  if (entry?.revokedBy.startsWith(SCIM_REVOKED_BY_PREFIX)) {
-    await deps.database.transaction(async (tx) => {
+  if (entry && byDirectory(entry)) {
+    // Together: in the directory's own transaction, or in one of their own.
+    const lift = async (tx: Pick<Database, "delete" | "update">) => {
       await tx.delete(revokedAccess).where(eq(revokedAccess.email, normalized));
       // One they were sending as the directory stopped them.
       await withdrawInvitationsOf(tx, person.id);
-    });
-    if (deps.auditStore) {
-      await recordPersonAuditEvent(deps.auditStore, tenant, {
-        eventType: "person.reprovisioned",
-        targetType: "person",
-        targetId: state.userId,
-        payload: { email, via: "SCIM" },
-      }).catch(() => undefined);
+    };
+    await (change ? lift(change.database) : deps.database.transaction(lift));
+    const { auditStore } = deps;
+    if (auditStore) {
+      const record = () =>
+        recordPersonAuditEvent(auditStore, tenant, {
+          eventType: "person.reprovisioned",
+          targetType: "person",
+          targetId: state.userId,
+          payload: { email, via: "SCIM" },
+        }).catch(() => undefined);
+      if (!change) await record();
+      else
+        void change.committed.then((stands) => (stands ? record() : undefined));
     }
   }
 }
 
-/** The plugin's options, or undefined when SCIM is not configured. */
+/** The plugin's options, and what goes with it, or undefined when SCIM is not configured. */
 export function scimOptions(
   deps: ScimDeps,
   env: Record<string, string | undefined> = process.env,
-): SCIMOptions | undefined {
+) {
   const token = env.SCIM_BEARER_TOKEN?.trim();
   if (!token) return undefined;
   const next = env.SCIM_BEARER_TOKEN_NEXT?.trim();
-  const connectionId = env.SCIM_CONNECTION_ID?.trim() || "directory";
+  const { connectionId, signInProvider } = scimStatus(env);
+  const takeover = createDirectoryTakeover({
+    connectionId,
+    signInProvider,
+    environment: deps.signIns ?? {},
+    auditStore: deps.auditStore,
+  });
 
-  return {
+  const options: SCIMOptions = {
     connections: [
       {
         id: connectionId,
@@ -165,8 +342,35 @@ export function scimOptions(
       },
     ],
     identity: {
-      reconcileUser: async (state) => {
+      resolveUser: takeover.resolveUser,
+      reconcileUser: async (state, { database }) => {
         await reconcileDirectoryState(deps, state);
+        const { active } = state;
+        // Whoever the directory means is stopped, whatever a sign-in set up wrongly does to the rest.
+        const others = await takeover
+          .alsoTheirs(state, database)
+          .catch((error): string[] => {
+            console.error(
+              JSON.stringify({
+                type: "scim-second-account-not-looked-up",
+                error: String(error),
+              }),
+            );
+            return [];
+          });
+        for (const userId of others) {
+          await reconcileDirectoryState(
+            deps,
+            { userId, active },
+            STOPPED_WITH_ANOTHER,
+          );
+          // The plugin ends the sessions of the person it is about, and knows of no other.
+          if (!active)
+            await database.deleteMany({
+              model: "session",
+              where: [{ field: "userId", value: userId }],
+            });
+        }
       },
     },
     /*
@@ -193,6 +397,7 @@ export function scimOptions(
     },
     compatibility: { microsoftEntra: { acceptLegacyGroupSchema: true } },
   };
+  return { options, recorder: takeover.recorder };
 }
 
 /**
