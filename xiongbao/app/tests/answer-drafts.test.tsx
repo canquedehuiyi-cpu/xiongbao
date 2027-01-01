@@ -27,6 +27,7 @@ import {
 } from "@/components/tasks/approval-actions";
 import { authKeys } from "@/lib/auth/queries";
 import { queryClient } from "@/query-client";
+import { fillStorage } from "./full-storage";
 import { settleReactWork } from "./settle-react-work";
 
 /**
@@ -190,6 +191,25 @@ for (const [name, Screen, button] of places) {
       await waitFor(() => expect(localStorage.length).toBe(0));
     });
 }
+
+for (const [name, Screen] of places)
+  test(`${name}：浏览器存不下时，框子旁边说关掉就没了；存下了就不说`, async () => {
+    const note = /浏览器存不下它/;
+    const page = show(Screen);
+    const box = await answerBox(page, Screen);
+    await user().type(box, "华东");
+    expect(page.queryByText(note)).toBeNull();
+    const restore = fillStorage();
+    try {
+      await user().type(box, "三家");
+      await page.findByText(note);
+      expect(box.value).toBe("华东三家");
+    } finally {
+      restore();
+    }
+    await user().type(box, "都要");
+    await waitFor(() => expect(page.queryByText(note)).toBeNull());
+  });
 
 test("换了账号：看不到上一个人写的；他回来时还在，三十天以后才没有", async () => {
   const Screen = () => <WaitingForYou />;

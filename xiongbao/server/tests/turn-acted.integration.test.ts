@@ -6,6 +6,11 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { type BaseEvent, EventType, type Message } from "@ag-ui/client";
+import {
+  ALREADY_WAITING,
+  CUT_OFF_BEFORE_START,
+  DECLINED_BY_PERSON,
+} from "@xiongbao/shared/approval-outcomes";
 import { PUT_TO } from "@xiongbao/shared/handoff-markers";
 import { Glob } from "bun";
 import { eq } from "drizzle-orm";
@@ -23,6 +28,7 @@ import {
 } from "../src/tasks/acted";
 import { askedBeforeWait, toolsAsked } from "../src/tasks/delivery-stream";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
+import { COMPACTION_SUMMARY_CONTEXT } from "../src/threads/context-usage";
 import { TEST_POOL, testDatabaseUrl } from "./support/database";
 
 const database = createDatabase(testDatabaseUrl(), TEST_POOL);
@@ -193,41 +199,85 @@ test.each([
   },
 );
 
-/** 请本人来以前的对话：`人`是一句交代或回答，别的是员工叫过的工具，冒号后面是它的答复。 */
+/**
+ * 请本人来以前的对话：`人` 是一句交代或回答，`人:` 后面是这句话的编号开头；`说` 是员工把话说完了；别的是员工叫过的工具，
+ * 冒号后面是它的答复，`没轮到` 是还没有答复。
+ */
 const talked = (...turns: string[]): Message[] =>
   turns.flatMap((turn, at): Message[] => {
-    if (turn === "人")
-      return [{ id: `${at}`, role: "user", content: "说的话" }];
-    const [name = "", content = "ok"] = turn.split(":");
-    return [
-      {
-        id: `${at}`,
-        role: "assistant",
-        content: "",
-        toolCalls: [
-          {
-            id: `call-${at}`,
-            type: "function",
-            function: { name, arguments: "{}" },
-          },
-        ],
-      },
-      { id: `${at}-r`, role: "tool", toolCallId: `call-${at}`, content },
-    ];
+    const [name = "", ...rest] = turn.split(":");
+    const content = rest.join(":") || "ok";
+    if (name === "人")
+      return [
+        {
+          id: rest.length > 0 ? `${content}:${at}` : `${at}`,
+          role: "user",
+          content: "说的话",
+        },
+      ];
+    if (name === "说")
+      return [{ id: `${at}`, role: "assistant", content: "做好了" }];
+    const call = {
+      id: `${at}`,
+      role: "assistant" as const,
+      content: "",
+      toolCalls: [
+        {
+          id: `call-${at}`,
+          type: "function" as const,
+          function: { name, arguments: "{}" },
+        },
+      ],
+    };
+    return content === "没轮到"
+      ? [call]
+      : [
+          call,
+          { id: `${at}-r`, role: "tool", toolCallId: `call-${at}`, content },
+        ];
   });
 
 test.each([
   ["只看过", ["人", "computer_snapshot"], false],
   ["发过邮件", ["人", "mail_send", "computer_snapshot"], true],
-  ["上一件活发过，这一件没有", ["人", "mail_send", "人", "look"], false],
+  [
+    "上一件活发过、也说完了，这一件没有",
+    ["人", "mail_send", "说", "人", "look"],
+    false,
+  ],
+  [
+    "发过以后没说完就断了，再来一遍：还是同一件活",
+    ["人", "mail_send", "人", "look"],
+    true,
+  ],
   [
     "发过以后问了他一句，他答了：还是同一件活",
     ["人", "mail_send", `ask_person:${PUT_TO}本人`, "人", "look"],
     true,
   ],
   [
+    "问他的时候又说了一句，也是同一件活",
+    ["人", "mail_send", `ask_person:${PUT_TO}本人`, "说", "人", "look"],
+    true,
+  ],
+  [
     "再往前那一件发过，问答只连着这一件",
-    ["人", "mail_send", "人", `ask_person:${PUT_TO}本人`, "人", "look"],
+    ["人", "mail_send", "说", "人", `ask_person:${PUT_TO}本人`, "人", "look"],
+    false,
+  ],
+  [
+    "发过、说完了，后来催办叫起来的",
+    ["人", "mail_send", "说", "人:task-nudge", "look"],
+    true,
+  ],
+  [
+    "发过、说完了，本人在卡上又回了一句",
+    ["人", "mail_send", "说", "人:card-user", "look"],
+    true,
+  ],
+  [
+    "和停下来等的那一步同一口气叫的，还没有轮到",
+    ["人", "look", "mail_send:没轮到"],
     false,
   ],
 ])("请本人来以前动过手没有：%s", (_name, turns, sent) => {
@@ -235,6 +285,28 @@ test.each([
     askedBeforeWait(talked(...turns)).some(({ name }) => name === "mail_send"),
   ).toBe(sent);
 });
+
+test("前面压缩成了摘要，看不出动过手没有：按可能动过算，直到又新交代了一件", async () => {
+  const context = [{ description: COMPACTION_SUMMARY_CONTEXT, value: "摘要" }];
+  const far = async (...turns: string[]) =>
+    gotTo(database, askedBeforeWait(talked(...turns), context));
+  expect(await far("computer_snapshot")).toBe("unclear");
+  expect(await far("人", "computer_snapshot")).toBe("unclear");
+  expect(await far("说", "人", "computer_snapshot")).not.toBe("unclear");
+});
+
+test.each([
+  ["本人不批准，再来一遍会再问他一次", DECLINED_BY_PERSON, "not begun"],
+  ["一样的还在等他批准", ALREADY_WAITING, "not begun"],
+  ["停下时还没开始", CUT_OFF_BEFORE_START, "same again"],
+  ["还没轮到", "Not run: an earlier step is waiting", "same again"],
+  ["被规则挡下", "Refused. Not allowed here.", "same again"],
+] as [string, string, GotTo][])(
+  "答复写明没有做的，不算动过手：%s",
+  async (_, result, then) => {
+    expect(await gotTo(database, [{ name: app("send"), result }])).toBe(then);
+  },
+);
 
 test("查不到工具会不会改东西的，按可能动过手算", async () => {
   const broken = {

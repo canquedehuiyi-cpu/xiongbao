@@ -5,11 +5,12 @@
  * 和 TOOL_CALL_RESULT 配对；答复是 `delivered: true` 才算。被挡回、被拒、读不懂的都不算。
  * 服务器判这一轮成败（`threads/postgres-runner.ts`）和复盘（`learning/retrospect.ts`）都用这一处。
  */
-import type { BaseEvent, Message } from "@ag-ui/client";
+import type { BaseEvent, Message, RunAgentInput } from "@ag-ui/client";
 import { EventType } from "@ag-ui/client";
 import type { AskedTool } from "@xiongbao/toolkit/run-turn";
 import { askedPerson } from "../agents/ask-end";
 import { answerFailed } from "../learning/tool-outcome";
+import { COMPACTION_SUMMARY_CONTEXT } from "../threads/context-usage";
 import { acceptedDelivery } from "./delivery-end";
 
 type ToolEvent = BaseEvent & {
@@ -60,30 +61,57 @@ export function toolsAsked(events: readonly BaseEvent[]): AskedTool[] {
   return [...asked.values()];
 }
 
+/** 对话前面那一段压缩成了摘要，叫过哪些工具看不见了。哪里都不认识它，所以按可能动过手算（`acted.ts`）。 */
+export const SUMMARISED_AWAY = "(summarised away)";
+
+/** 服务器为一张卡叫起的一轮，和本人在卡上回的话（`card-turns.ts`）：还是那件活。 */
+const SAME_CARD = /^(?:task-nudge|card-user):/;
+
 /**
- * 请本人来以前，从这件活交代下来起叫过的工具：接着做的一轮带着整段对话，停下以前做过什么都在里面。员工问了一句、本人答的那句
- * 不是新交代的，再往前看。
+ * 请本人来以前，为这件活叫过的工具：接着做的一轮带着整段对话，停下以前做过什么都在里面。
+ *
+ * 只有新交代的一件活才从头算。下面这些都不是新交代的，再往前看：员工问了一句、本人答的那句；催办和卡上的话；上一轮没说完
+ * 就断了，再来一遍或者「继续」。分不清的多算一段：说成动过手，顶多请本人多看一眼。
  */
-export function askedBeforeWait(messages: readonly Message[]): AskedTool[] {
-  const asked = new Map<string, AskedTool>();
+export function askedBeforeWait(
+  messages: readonly Message[],
+  context: RunAgentInput["context"] = [],
+): AskedTool[] {
+  let asked = new Map<string, AskedTool>();
+  let begins = !context.some(
+    ({ description }) => description === COMPACTION_SUMMARY_CONTEXT,
+  );
+  /** 上一段说完了：最后是员工的一段话，不是工具，也没有在问本人。 */
+  let finished = false;
   let questioned = false;
   for (const message of messages)
     if (message.role === "user") {
-      if (!questioned) asked.clear();
-      questioned = false;
-    } else if (message.role === "assistant")
-      for (const call of message.toolCalls ?? [])
+      if (finished && !questioned && !SAME_CARD.test(message.id)) {
+        asked = new Map();
+        begins = true;
+      }
+      finished = questioned = false;
+    } else if (message.role === "assistant") {
+      const calls = message.toolCalls ?? [];
+      finished = calls.length === 0;
+      for (const call of calls)
         asked.set(call.id, { name: call.function.name });
-    else if (message.role === "tool") {
+    } else if (message.role === "tool") {
       const name = asked.get(message.toolCallId)?.name ?? "";
       const result =
         typeof message.content === "string"
           ? message.content
           : JSON.stringify(message.content);
       asked.set(message.toolCallId, { name, result });
+      finished = false;
       questioned ||= askedPerson(name, result);
     }
-  return [...asked.values()];
+  // 和停下来等的那一步同一口气叫的，没有轮到。
+  const last = messages.findLast(({ role }) => role === "assistant");
+  if (last?.role === "assistant")
+    for (const { id } of last.toolCalls ?? [])
+      if (asked.get(id)?.result === undefined) asked.delete(id);
+  return [...(begins ? [] : [{ name: SUMMARISED_AWAY }]), ...asked.values()];
 }
 
 /** 第一个被接受的 `deliver_task` 答复在事件里的下标；没有是 -1。 */

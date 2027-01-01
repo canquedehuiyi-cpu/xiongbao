@@ -1357,6 +1357,8 @@ export function ChannelChat({
    * is read.
    */
   const [following, setFollowing] = useState<"taken" | "asking" | null>(null);
+  const followingRef = useRef(following);
+  followingRef.current = following;
   const readAgain = useCallback(() => {
     pullHistoryRef.current?.();
     void queryClient.invalidateQueries({
@@ -1593,7 +1595,15 @@ export function ChannelChat({
     let onServer = false;
     let over = true;
     let missed: SendFailureError | null = null;
+    /** The Bot said or did something in this turn. Not read off the messages: others' arrive meanwhile. */
+    let begun = false;
     const watching = target.subscribe({
+      onTextMessageStartEvent: () => {
+        begun = true;
+      },
+      onToolCallStartEvent: () => {
+        begun = true;
+      },
       onRunInitialized: () => {
         started = true;
       },
@@ -1652,14 +1662,7 @@ export function ChannelChat({
        * they had never left. When the Bot had begun on them, sending them again does the same work
        * twice, so it is said, here and to whoever sent them.
        */
-      const begun =
-        broke.ended &&
-        !broke.accountCut &&
-        target.messages.some(
-          (message) =>
-            message.role === "assistant" && !existingMessageIds.has(message.id),
-        );
-      if (!begun) throw broke;
+      if (!begun || !broke.ended || broke.accountCut) throw broke;
       const reason = begunBeforeItBroke(broke.message);
       setRunError((shown) => (shown === broke.message ? reason : shown));
       throw new SendFailureError(reason, broke);
@@ -1673,6 +1676,12 @@ export function ChannelChat({
       .filter(Boolean)
       .join("\n\n");
   };
+
+  /** A turn of this conversation is going: here, or on the server after this screen lost sight of it. */
+  const isBusy = () =>
+    turnsRef.current > 0 ||
+    agentRef.current.isRunning ||
+    followingRef.current !== null;
 
   /**
    * Send a user turn through the channel, including activity reporting and history repair.
@@ -1695,7 +1704,7 @@ export function ChannelChat({
     if (!trimmed && attachments.length === 0) return "";
 
     // Voice and typed requests share this turn boundary, including gaps between frontend tools.
-    if (turnsRef.current > 0 || agentRef.current.isRunning) {
+    if (isBusy()) {
       throw new SendFailureError("这位员工还在忙。等它做完，或者先让它停下。", {
         outcome: "unsent",
         ended: true,
@@ -1969,7 +1978,7 @@ export function ChannelChat({
     if (!asked) return;
     const sent = answerMessage(asked, text);
     sending?.as(sent.id);
-    const idle = turnsRef.current === 0 && !agentRef.current.isRunning;
+    const idle = !isBusy();
     const continueHere = await answer.mutateAsync({
       id: asked.id,
       response: text,
@@ -2038,8 +2047,11 @@ export function ChannelChat({
       text: string,
       attachments: Attachment[] = [],
       kept?: UnsentMessage,
-      /** Refused, it throws and the words go back to what sent them, which offers them again itself. */
-      { back = false }: { back?: boolean } = {},
+      /**
+       * Refused, it throws and the words go back to what sent them, which offers them again itself: asked
+       * at that moment, as it may be gone by then.
+       */
+      { back }: { back?: () => boolean } = {},
     ): Promise<{ reply: string; failed?: unknown }> => {
       const came: { reply: string; failed?: unknown } = { reply: "" };
       const send = async (sending?: Sending) => {
@@ -2059,7 +2071,10 @@ export function ChannelChat({
         const message = kept ?? newUnsent({ text, attachments });
         await sendUnsent(place, [message], send, {
           ...(back
-            ? { box: () => (onScreen.current ? message.id : undefined) }
+            ? {
+                box: () =>
+                  onScreen.current && back() ? message.id : undefined,
+              }
             : {}),
           tell: onSettled,
         });
@@ -2084,9 +2099,11 @@ export function ChannelChat({
     askAgent: async (request, signal) => {
       const started = stopEpoch.current;
       const answer = await askChannelAgent(request, signal, {
-        busy: () => turnsRef.current > 0 || agentRef.current.isRunning,
+        busy: isBusy,
         // Kept as typed words are: a connection that drops takes nothing the person asked for with it.
-        send: (text) => sayKept(text, [], undefined, { back: true }),
+        // Refused, they go back to the one on the call; once it has hung up nobody would offer them again.
+        send: (text) =>
+          sayKept(text, [], undefined, { back: () => !signal.aborted }),
       });
       if (started !== stopEpoch.current)
         throw new Error("The user stopped this task before it completed.");
@@ -2247,7 +2264,7 @@ export function ChannelChat({
                       onResend: (card: { key: string; prompt: string }) => {
                         setAcpResent((shown) => new Set(shown).add(card.key));
                         return sayKept(card.prompt, [], undefined, {
-                          back: true,
+                          back: () => true,
                         }).catch((error: unknown) => {
                           setAcpResent((shown) => {
                             const next = new Set(shown);
@@ -2278,7 +2295,7 @@ export function ChannelChat({
                */
               ...turnStopNotes({
                 stop: serverRuns ? turnStop : null,
-                busy: agent.isRunning || turnsInFlight > 0 || carryingOn,
+                busy: working,
                 ...(channel.active
                   ? {
                       onContinue: () =>
@@ -2286,7 +2303,9 @@ export function ChannelChat({
                           turnStopTracker,
                           async (text) => {
                             await runModel.beforeSend();
-                            return sayKept(text, [], undefined, { back: true });
+                            return sayKept(text, [], undefined, {
+                              back: () => true,
+                            });
                           },
                         ),
                     }
@@ -2297,7 +2316,7 @@ export function ChannelChat({
               // 跑满步数被收尾的一轮，回答末尾的「已用完 N 步 · 继续」：按下以你的身份发「继续」。
               ...stepLimitNotes({
                 steps: stepLimit,
-                busy: agent.isRunning || turnsInFlight > 0 || carryingOn,
+                busy: working,
                 ...(channel.active
                   ? {
                       onContinue: () =>
@@ -2305,7 +2324,9 @@ export function ChannelChat({
                           stepLimitTracker,
                           async (text) => {
                             await runModel.beforeSend();
-                            return sayKept(text, [], undefined, { back: true });
+                            return sayKept(text, [], undefined, {
+                              back: () => true,
+                            });
                           },
                         ),
                     }

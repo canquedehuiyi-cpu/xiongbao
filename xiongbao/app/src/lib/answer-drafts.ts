@@ -129,10 +129,10 @@ function watch(listener: () => void): () => void {
   };
 }
 
-/** 一个问题下面那个回答框里的字，和改它的办法。 */
+/** 一个问题下面那个回答框里的字，和改它的办法。`hereOnly`：浏览器没存下，关掉这一页就没了，框子旁边要说一声。 */
 export function useAnswerDraft(
   questionId: string,
-): [text: string, write: (text: string) => void] {
+): [text: string, write: (text: string) => void, hereOnly: boolean] {
   const accountId = usePageAccount();
   const key = keyOf(accountId, questionId);
   const text = useSyncExternalStore(
@@ -146,5 +146,7 @@ export function useAnswerDraft(
       (next: string) => write(accountId, key, next),
       [accountId, key],
     ),
+    // 还不知道是谁的那一会儿不说：认出来以后写的就存下了。
+    accountId !== undefined && text !== "" && memory.has(key),
   ];
 }

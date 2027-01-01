@@ -8,6 +8,7 @@ import {
   acpRawText,
   decisionErrorText,
 } from "@/components/channels/acp-cards";
+import { HERE_ONLY_NOTE } from "@/components/channels/composer/queue-recovery";
 import { Tag } from "@/components/resources/resource-kit";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -41,7 +42,7 @@ function AnswerBox({
   pending: boolean;
   onAnswer: (response: string) => void;
 }) {
-  const [text, setText] = useAnswerDraft(questionId);
+  const [text, setText, hereOnly] = useAnswerDraft(questionId);
   return (
     <>
       <Textarea
@@ -50,6 +51,11 @@ function AnswerBox({
         placeholder="你的回答"
         value={text}
       />
+      {hereOnly ? (
+        <p className="text-destructive text-sm" role="alert">
+          {HERE_ONLY_NOTE}
+        </p>
+      ) : null}
       <div>
         <Button
           disabled={pending || !text.trim()}

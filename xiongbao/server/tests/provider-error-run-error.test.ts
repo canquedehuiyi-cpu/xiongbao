@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { type BaseEvent, EventType } from "@ag-ui/client";
 import { Observable } from "rxjs";
+import { refusalSentence } from "../src/agents/provider-refusal";
 import { notBegun } from "../src/passwords/resume";
 import {
   lastingRefusal,
@@ -205,6 +206,32 @@ describe("只是模型太忙，还是别的出错", () => {
     expect(rateLimited(new Error("socket hang up"))).toBe(false);
     expect(rateLimited("429")).toBe(false);
   });
+
+  test.each([
+    ["rate_limit", true, false],
+    ["provider_down", false, false],
+    ["other", false, false],
+    ["key", false, true],
+    ["billing", false, true],
+    ["model", false, true],
+    ["too_many_tools", false, true],
+    ["too_long", false, true],
+    ["too_large", false, true],
+  ] as const)(
+    "员工真的会遇到的那句（%s）：限流 %p，等也等不好 %p",
+    (kind, limited, lasting) => {
+      for (const provider of ["DeepSeek", "Your model provider"])
+        for (const signIn of [true, false]) {
+          const error = new Error(
+            refusalSentence({ kind } as never, { provider, signIn } as never),
+          );
+          expect(rateLimited(error)).toBe(limited);
+          expect(Boolean(lastingRefusal(error))).toBe(lasting);
+          // 说给本人听的是中文，不带服务商的名字。
+          expect(lastingRefusal(error) ?? "").not.toMatch(/[a-z]{3}/i);
+        }
+    },
+  );
 
   test("服务商的原话里碰巧有 429 或 rate limit，认的是状态码，不是那句话", async () => {
     for (const [status, body] of [

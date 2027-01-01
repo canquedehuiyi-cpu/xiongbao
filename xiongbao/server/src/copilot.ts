@@ -4334,12 +4334,14 @@ async function arrivedWith(
   if (
     !isPlainObject(body) ||
     typeof body.threadId !== "string" ||
+    typeof body.runId !== "string" ||
     !Array.isArray(body.messages)
   )
     return () => {};
   return noteOnTheirWay(
     tenant,
     body.threadId,
+    body.runId,
     body.messages.flatMap((message: unknown) =>
       isPlainObject(message) && typeof message.id === "string"
         ? [message.id]

@@ -64,6 +64,7 @@ import {
   notBegun,
   STOPPED_HALF_WAY,
   STOPPED_HALF_WAY_FOLLOWED,
+  stillFollowed,
 } from "../src/passwords/resume";
 import { createSignInService } from "../src/passwords/service";
 import { createPasswordStore } from "../src/passwords/store";
@@ -74,6 +75,7 @@ import { createPipelineStepRunner } from "../src/pipeline/turn-channel";
 import { createTurnRunner } from "../src/routines/run-turn";
 import { createDelivery } from "../src/tasks/delivery";
 import { deliveryTools } from "../src/tasks/delivery-tools";
+import { NUDGE_RUN_PREFIX } from "../src/tasks/initiator";
 import { createTaskProjector } from "../src/tasks/projector";
 import { asPlatform, runAsTenant } from "../src/tenant/context";
 import { NeverBeganError } from "../src/threads/one-at-a-time";
@@ -129,6 +131,31 @@ const until = async (happened: () => boolean, what: string) => {
     await Bun.sleep(10);
   }
 };
+
+/** 一张接下了、还在跟的卡。 */
+async function followedCard({
+  bot,
+  ...card
+}: {
+  tenantId: string;
+  threadRef: string;
+  bot: string;
+  acceptedAt: Date;
+  runRef?: string;
+  status?: "running" | "needs_action";
+}): Promise<string> {
+  const [row] = await database
+    .insert(tasks)
+    .values({
+      title: "另一件活",
+      source: "chat",
+      tracked: true,
+      executorAgentId: bot,
+      ...card,
+    })
+    .returning({ id: tasks.id });
+  return row.id;
+}
 
 const LIMITED = "429 Too Many Requests";
 
@@ -772,6 +799,11 @@ async function start(
           .where(eq(tasks.title, "整理报价")),
       ),
     anotherCard,
+    /** 这段对话里以前接下、还在跟的另一件活。 */
+    followsAnother: (acceptedAt = new Date(Date.now() - 60_000)) =>
+      own(() =>
+        followedCard({ tenantId: id, threadRef: threadId, bot, acceptedAt }),
+      ),
     cardOf,
     askApproval,
     /** 等本人决定的那个动作，后来写着什么。 */
@@ -1148,6 +1180,71 @@ describe("活早就接下了、卡还在跟，他来了以后员工还没动手�
     expect(s.told[0]).toContain("不用重新交代");
     expect(await s.takenOn()).toMatchObject([{ 还在跟: true }]);
   }, 30_000);
+
+  test("跟着的是这段对话里的另一件活：这一件没有人会再叫，照实写还没开始", async () => {
+    const s = await start("自动任务", [
+      "请他来",
+      ...Array.from({ length: MAX_RESUME_ATTEMPTS }, () => "模型断了" as const),
+    ]);
+    await s.followsAnother();
+    for (let tried = 1; tried <= MAX_RESUME_ATTEMPTS; tried += 1) {
+      await s.answers("completed")();
+      await Bun.sleep(50);
+    }
+    expect(s.told).toEqual([notBegun(new Error(LIMITED), false)]);
+    expect(s.told[0]).not.toContain("不用重新交代");
+  }, 30_000);
+
+  test("认的是这件活自己的卡：这一轮的，催办叫起来的，或者最后接下的；等本人的不算还在跟", async () => {
+    const id = `late-${randomUUID()}`;
+    made.push(id);
+    await asPlatform(() =>
+      database.insert(users).values({ id, email: `${id}@example.test` }),
+    );
+    const at = (minute: number) => new Date(Date.UTC(2027, 0, 1, 0, minute));
+    await runAsTenant(id, async () => {
+      const card = (
+        minute: number,
+        more: { runRef?: string; status?: "running" | "needs_action" } = {},
+      ) =>
+        followedCard({
+          tenantId: id,
+          threadRef: "room",
+          bot: "bot",
+          acceptedAt: at(minute),
+          ...more,
+        });
+      const first = await card(1);
+      const waiting = await card(2, { status: "needs_action" });
+      await card(3, { runRef: "round" });
+      const followed = (
+        snapshot: object,
+        tookOn = false,
+        until = at(9),
+      ): Promise<boolean> =>
+        stillFollowed(
+          database,
+          { ownerUserId: id, botId: "bot" } as never,
+          { threadId: "room", runId: "none", ...snapshot } as never,
+          tookOn,
+          until,
+        );
+      const nudged = (taskId: string) => ({
+        initiator: { kind: "routine", id: `${NUDGE_RUN_PREFIX}${taskId}` },
+      });
+      expect(await followed({})).toBe(false);
+      expect(await followed({ runId: "round" })).toBe(true);
+      expect(await followed({ cardRef: "round" })).toBe(true);
+      expect(await followed(nudged(first))).toBe(true);
+      expect(await followed(nudged(waiting))).toBe(false);
+      // 最后接下的那一张，不是随便哪一张。
+      expect(await followed({}, true)).toBe(true);
+      expect(await followed({}, true, at(2))).toBe(false);
+      expect(await followed({}, true, at(1))).toBe(true);
+      expect(await followed({}, true, at(0))).toBe(false);
+      expect(await followed({ threadId: "elsewhere" }, true)).toBe(false);
+    });
+  });
 
   test("群组流程：那一步上写先不要重新开，免得做两遍", async () => {
     const s = await start("群组流程", ["接下活", "请他登录", "模型断了"]);

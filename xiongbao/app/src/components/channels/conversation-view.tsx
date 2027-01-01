@@ -41,6 +41,7 @@ import {
   attachmentRow,
   forgetUnsent,
   heldHere,
+  isHereOnly,
   keepAsking,
   keepUnsent,
   leaveUnsent,
@@ -498,11 +499,16 @@ export function ConversationView({
    * One being asked after that the transcript already shows is not drawn twice: where it stands is said
    * under the transcript until the answer comes.
    */
-  const waiting = queued.filter(
-    (message) =>
-      message.status !== "checking" ||
-      !(message as UnsentMessage).sentAs.some((id) => drawn.has(id)),
-  );
+  const waiting = queued
+    .filter(
+      (message) =>
+        message.status !== "checking" ||
+        !(message as UnsentMessage).sentAs.some((id) => drawn.has(id)),
+    )
+    // One still in line goes with this page too, when the browser could not store it.
+    .map((message) =>
+      isHereOnly(place, message.id) ? { ...message, hereOnly: true } : message,
+    );
 
   /*
    * The conversation stands at a message the server kept and no coworker was given: 熊宝 was cut before

@@ -1,10 +1,11 @@
 import { RUN_ENDED_EARLY, replyShown } from "@xiongbao/shared/run-stop";
 import { HeadlessToolSuspension } from "@xiongbao/toolkit/headless-tools";
 import {
+  type AskedTool,
   askedForAToolBefore,
   toolsAskedBefore,
 } from "@xiongbao/toolkit/run-turn";
-import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { askedPerson } from "../agents/ask-end";
 import { arrangedBy } from "../approvals/arranged-by";
 import {
@@ -45,10 +46,13 @@ import {
   noteOnParkedStep,
   runCalledOff,
 } from "../pipeline/parked";
+import { REFUSAL_MARKER } from "../plugins/tools";
 import { lastingRefusal, rateLimited } from "../provider-error";
 import { endAnsweredRun } from "../responsibilities/account-cut";
 import { gotTo } from "../tasks/acted";
-import { askedBeforeWait } from "../tasks/delivery-stream";
+import { askedBeforeWait, SUMMARISED_AWAY } from "../tasks/delivery-stream";
+import { ACCEPT_TASK } from "../tasks/delivery-tools";
+import { NUDGE_RUN_PREFIX } from "../tasks/initiator";
 import type { TaskProjector } from "../tasks/projector";
 import {
   currentSignIn,
@@ -153,27 +157,69 @@ export type WaitAnswer = {
   lastTry?: boolean;
 };
 
-/** A followed card of this conversation goes on by itself: its person is not to hand the work out anew. */
-async function stillFollowed(
-  database: Pick<Database, "select">,
+/**
+ * The card of this work goes on by itself: its person is not to hand the work out anew. Only a card that is
+ * nudged (`running`, `delivery-checker.ts`) and only this work's own, as the conversation may have others
+ * that are followed: the one its run stands for, the one a round was started for, or the one it took on
+ * (`tookOn`), which is the last that was taken on here before `until`.
+ */
+export async function stillFollowed(
+  database: Database,
   { ownerUserId, botId }: WaitAnswer,
-  threadId: string,
+  snapshot: ApprovalContinuation,
+  tookOn: boolean,
+  until: Date,
 ): Promise<boolean> {
+  const here = and(
+    eq(tasks.tenantId, ownerUserId),
+    eq(tasks.threadRef, snapshot.threadId),
+    eq(tasks.executorAgentId, botId),
+  );
+  const { initiator } = snapshot;
+  const round =
+    initiator?.kind === "routine" && initiator.id.startsWith(NUDGE_RUN_PREFIX)
+      ? initiator.id.slice(NUDGE_RUN_PREFIX.length)
+      : undefined;
+  const lastTakenOn = database
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(and(here, lte(tasks.acceptedAt, until)))
+    .orderBy(desc(tasks.acceptedAt))
+    .limit(1);
   const [card] = await database
     .select({ id: tasks.id })
     .from(tasks)
     .where(
       and(
-        eq(tasks.tenantId, ownerUserId),
+        here,
         eq(tasks.tracked, true),
-        eq(tasks.threadRef, threadId),
-        eq(tasks.executorAgentId, botId),
-        inArray(tasks.status, ["running", "needs_action"]),
+        eq(tasks.status, "running"),
+        // Not one that was taken on after that: it goes with the turn that took it on.
+        or(isNull(tasks.acceptedAt), lte(tasks.acceptedAt, until)),
+        or(
+          inArray(
+            tasks.runRef,
+            [snapshot.runId, snapshot.cardRef].filter(
+              (ref) => ref !== undefined,
+            ),
+          ),
+          ...(round ? [sql`${tasks.id}::text = ${round}`] : []),
+          ...(tookOn ? [inArray(tasks.id, lastTakenOn)] : []),
+        ),
       ),
     )
     .limit(1);
   return card !== undefined;
 }
+
+/** Whether work was taken on among these, or may have been. */
+const tookWorkOn = (tools: readonly AskedTool[]): boolean =>
+  tools.some(
+    ({ name, result }) =>
+      name === SUMMARISED_AWAY ||
+      (name === ACCEPT_TASK &&
+        !(result ?? "").trimStart().startsWith(REFUSAL_MARKER)),
+  );
 
 export function createWaitResumer(deps: {
   database: Database;
@@ -363,9 +409,8 @@ export function createWaitResumer(deps: {
     let asked = false;
     /** It goes on by itself on a card that is still followed: its person is not to have it done anew. */
     let followed = false;
-    const isFollowed = () =>
-      stillFollowed(deps.database, answer, snapshot.threadId);
-    const followedBefore = await isFollowed();
+    const before = askedBeforeWait(snapshot.messages, snapshot.context);
+    const cameAt = new Date();
     try {
       outcome = await inAccount();
     } catch (error) {
@@ -387,17 +432,22 @@ export function createWaitResumer(deps: {
         // Carrying on from the wait repeats nothing of what came before it; handing the work out anew does.
         if (
           gotAsFarAs === "not begun" &&
-          (await gotTo(deps.database, askedBeforeWait(snapshot.messages))) ===
-            "unclear"
+          (await gotTo(deps.database, before)) === "unclear"
         )
           gotAsFarAs = "acted before";
         asked = tools.some(({ name, result }) =>
           askedPerson(name, result ?? ""),
         );
         // One it took on only now is closed with a turn that had not begun (`notBegun` in `tasks/delivery.ts`),
-        // and followed after any other.
-        followed =
-          gotAsFarAs === "not begun" ? followedBefore : await isFollowed();
+        // and followed after any other. Not knowing it must not lose the error, nor have the turn run again.
+        const onlyNow = gotAsFarAs !== "not begun";
+        followed = await stillFollowed(
+          deps.database,
+          answer,
+          snapshot,
+          tookWorkOn(onlyNow ? [...before, ...tools] : before),
+          onlyNow ? new Date() : cameAt,
+        ).catch(() => false);
         gaveUp =
           gotAsFarAs === undefined
             ? unheard

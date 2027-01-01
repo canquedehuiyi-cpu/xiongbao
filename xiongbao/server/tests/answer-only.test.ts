@@ -17,24 +17,108 @@ import {
 const ASK = "查一下明天北京的天气";
 const ANSWER = "查到了：公开网页上写着，明天北京晴，最高 8 度，最低零下 3 度。";
 
+/** 说的正是交代的那件事，又有数目：不该算的，就只因为交代里还有别的。 */
+const answering = (ask: string) =>
+  `关于「${ask.replace(/[，,。？?\n]|有没有|log in/gi, "")}」：一共 12 项，最高 8 元，周五 9 点。`;
+
 test.each([
-  ASK,
-  "明天北京会下雨吗？",
-  "登录后台看看今天有多少订单",
-  "登录后台，查一下订单有多少",
-  "打开官网，查一下客服电话，谢谢",
-  "对比一下 A 和 B 两个套餐，推荐一个",
-  "看看合同里有没有违约条款",
-  "总结一下今天的行业新闻，告诉我",
+  [ASK, ANSWER],
+  ["明天北京会下雨吗？", "会下雨：下午 3 点开始。"],
+  ["今天天气怎么样", "晴，8 度。"],
+  ["登录后台看看今天有多少订单", "今天一共 32 单，其中已付款 28 单。"],
+  ["登录后台，查一下订单有多少", "今天到现在是三十二单。"],
+  ["登录后台，看看会员到期时间", "会员 3 月 31 日到期。"],
+  ["登录网银，查一下余额", "余额 1,280.50 元"],
+  ["登录日历，查一下明天几点开会", "明天 10:00 开会，在 3 号会议室。"],
+  ["药店几点开门", "9 点开门。"],
+  ["打开官网，查一下客服电话，谢谢", "客服电话：95338"],
+  ["客服电话是多少", "400-820-8820"],
+  ["给客户的报价是多少", "报价 299 元。"],
+  ["大家都喜欢哪款", "大家喜欢的是第二款：卖了 320 件。"],
+  ["看看快递到哪了", "快递在上海转运中心，预计明天 18 点前送达。"],
+  ["快递到了吗", "到了，今天 10:20 放在 3 号柜。"],
+  ["看看有没有新订单", "没有新订单。"],
+  ["看看合同里有没有违约条款", "有违约条款：第 8 条，逾期每天 0.05%。"],
+  ["看看这个商品有没有货，多少钱", "有货，199 元。"],
+  ["谁负责这个项目", "负责人是李明。"],
+  ["合同什么时候到期", "合同 2027 年 3 月 31 日到期。"],
+  ["为什么天空是蓝色的", "因为大气对蓝光散射更强：波长越短，散射越强。"],
+  ["解释一下什么是复利", "复利是利息也算进本金再生息。"],
+  ["对比一下 A 和 B 两个套餐，推荐一个", "推荐 B：一年省 120 元，流量多 20G。"],
+  ["对比这两家的报价，哪家便宜", "甲报价 300 元，乙 280 元：乙便宜。"],
+  ["推荐一家附近的餐厅", "推荐老王饺子馆：人均 45 元，走路 6 分钟。"],
+  ["总结一下今天的行业新闻，告诉我", "今天的要点：1. 降准。2. 油价下调。"],
+  ["这份报告里的结论是什么", "报告的结论是：第三季度可以扩产。"],
+  ["看看公司的研发投入占多少", "研发投入占 12%。"],
+  ["把这段话翻译成英文", "译文：The meeting is moved to Friday."],
+  [
+    "What is the weather in Beijing tomorrow?",
+    "Sunny in Beijing, high of 8 tomorrow.",
+  ],
+  ["How much is the subscription?", "The total is $1,280."],
+  ["What time does the store close?", "The store closes at 9 pm."],
+  [
+    "Check the weather in Beijing and tell me whether it will rain",
+    "Rain in Beijing from 3 pm.",
+  ],
+])("要的就是一个答复，也答了：%s ← %s", (ask, said) => {
+  expect(answersInFull(ask, said)).toBe(true);
+});
+
+test.each([
+  // 一次要好几样的，少说一样看不出来。
   "统计上个月每个部门的销售额",
-  "这份报告里的结论是什么",
-  "报名截止时间是哪天",
-  "对比这两家的报价，哪家便宜",
-  "把这段话翻译成英文",
-  "看看公司的研发投入占多少",
-  "What is the weather in Beijing tomorrow?",
-])("要的就是一个答复：%s", (ask) => {
-  expect(answersInFull(ask, ANSWER)).toBe(true);
+  "登录后台，查一下今天三家店各有多少订单",
+  "看看未来三天的天气",
+  // 一小句里先问后做、先做后问，或者根本不是问本人要的。
+  "看看电费多少交了",
+  "看看库存不够的补上",
+  "看看会员多少钱续上",
+  "看看账单多少付掉",
+  "看看是不是欠费交了",
+  "看看哪天有票抢一张",
+  "把价格降到 99",
+  "价格降到 99",
+  "上架这个商品看看",
+  "上架新款看看有多少人买",
+  "登录后台看看有没有差评，逐条解释",
+  "看看有没有差评删掉",
+  "看完合同签了",
+  "找搬家公司周六上门",
+  "找一下王总的电话打过去",
+  "查电话打过去问价格",
+  "去群里说一下明天放假",
+  "去群里说一下会议时间",
+  "去群里讲一下这周的安排",
+  "跟客户解释一下为什么晚到",
+  "告诉客户什么时候到货",
+  "问一下客户要什么颜色",
+  "选最便宜的那个多少钱",
+  "推荐一个就选它",
+  "对比两家报价签便宜的合同",
+  "翻译这段话贴到群里",
+  "和对方确认什么时候到货",
+  "帮我请假几天",
+  // 客气地叫人做，不是问。
+  "能帮我把电费交了吗",
+  "电费帮我交了好吗",
+  "可以续上会员吗",
+  // 空一行、换一行写的另一句。
+  "登录后台查一下库存。\n\n不够的补货。",
+  "登录后台，看看会员多少钱。\n点一下续费按钮。",
+  "查一下库存\n\n任务：不够的补上",
+  "查一下库存\n\n注意：不够的补上",
+  "登录后台",
+  "登录后台，签到，告诉我结果",
+  "关注这家公司",
+  "Renew the plan and tell me how much it costs",
+  "Can you renew it?",
+  "Tell me when it is done",
+  "Find out who is free and invite them",
+  "Check the balance and top it up",
+])("不只是要一个答复，哪怕话说得再全：%s", (ask) => {
+  for (const content of [ask, automationInstruction("查一查", undefined, ask)])
+    expect(answersInFull(askOf(user(content)), answering(ask))).toBe(false);
 });
 
 test.each([
@@ -76,7 +160,7 @@ test.each([
   "Check the stock and restock if it is low",
   "Compare the vendors and give me a spreadsheet",
 ])("还要动手，或者要一份东西：%s", (ask) => {
-  expect(answersInFull(ask, ANSWER)).toBe(false);
+  expect(answersInFull(ask, answering(ask))).toBe(false);
 });
 
 test.each([
@@ -135,9 +219,44 @@ test.each([
   expect(answersInFull(ask, said)).toBe(true);
 });
 
+const ORDERS = "登录后台，看看今天有多少订单";
+test.each([
+  "一号店 32 单，二号店 18 单，三号店暂缺。",
+  "试了 3 次，后台都拒绝访问。",
+  "会话已过期：页面要求重新登录。",
+  "按上周的规律推算，今天约 60 单。",
+  "今天大约有 30 个订单。",
+  "页面提示：请先登录。",
+  "后台进去要扫码：二维码在登录框里。",
+  "订单数据只有店主可见：公开页上仅有评分 4.8。",
+  "网络断了，试了 3 次。",
+  "页面转了 30 秒还是白屏。",
+  "看到一个弹窗：请完成人机识别。",
+  "需要短信码：已发到尾号 1234。",
+  "后台今天维护到 18 点。",
+  "我这边看到的是游客页面：共 3 个商品。",
+  "账号被风控了，要等 24 小时。",
+  "昨天是 32 单，今天的还看不到。",
+  "你没有登录，订单没有看。公开页上写的评分是 4.8。",
+  "计划如下：1. 登录 2. 看订单 3. 汇总",
+  "今天的订单分别是",
+  "今天的订单 3",
+  "今天的订单有 32 单，其中已付款",
+  "今天的订单看过了，都正常。",
+  "Session expired, 2 attempts left.",
+  "The dashboard is private: only the rating 4.8 is shown.",
+  "It looks like about 30 orders, based on last week.",
+])("没进去、没看见、猜的、只说了一半，或者说的是别的事：%s", (said) => {
+  expect(answersInFull(ORDERS, said)).toBe(false);
+});
+
 test.each([
   ["length", true],
+  ["content-filter", true],
+  ["error", true],
+  ["other", true],
   ["stop", false],
+  ["tool-calls", false],
   [undefined, false],
 ])("模型收尾的原因是 %p：话被截断了没有 %p", (finishReason, then) => {
   const events = [
@@ -189,6 +308,37 @@ test.each([
   const ask = askOf(user(content));
   expect(ask).toStartWith(ASK);
   expect(answersInFull(ask, ANSWER)).toBe(true);
+});
+
+test.each([
+  "负责查看后台的订单和库存，统计每天的数据。",
+  "数据分析员。\n\n查看订单，统计数据。",
+])("流程里给了角色的，看的还是这一步的交代：%s", (rolePrompt) => {
+  const step = (instruction: string) =>
+    askOf(
+      user(
+        `这是组里一次流程派给你的一个步骤，不是定时例行。做完这一步，直接说结果。\n\n${stepInstruction(
+          {
+            record: { instruction, rolePrompt } as never,
+            task: "看看会员的事",
+            inputs: {},
+            earlier: [],
+            prior: [],
+            missing: [],
+          },
+        )}`,
+      ),
+    );
+  for (const act of [
+    "登录后台，点一下续费按钮，看看多少钱",
+    "登录后台，看看会员多少钱。\n\n点一下续费按钮。",
+    "看看会员多少钱。\n\n任务：续上。",
+  ])
+    expect(answersInFull(step(act), "会员 299 元一年。")).toBe(false);
+  // 角色自己空了一行的，分不清哪句是交代：宁可漏。
+  expect(
+    answersInFull(step("登录后台，看看会员多少钱"), "会员 299 元一年。"),
+  ).toBe(!rolePrompt.includes("\n"));
 });
 
 test("流程的整件事要动手，这一步只看一眼也不算", () => {

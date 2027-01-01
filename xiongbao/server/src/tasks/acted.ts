@@ -1,4 +1,9 @@
 import type { BaseEvent } from "@ag-ui/client";
+import {
+  ALREADY_WAITING,
+  CUT_OFF_BEFORE_START,
+  DECLINED_BY_PERSON,
+} from "@xiongbao/shared/approval-outcomes";
 import { resultText } from "@xiongbao/shared/tool-result";
 import type { AskedTool } from "@xiongbao/toolkit/run-turn";
 import { inArray } from "drizzle-orm";
@@ -113,26 +118,39 @@ export const mayHaveActed = (
  */
 export type GotTo = "same again" | "not begun" | "unclear";
 
+const opensWith =
+  (...starts: readonly string[]) =>
+  ({ result }: AskedTool): boolean => {
+    const said = resultText(result ?? "").trimStart();
+    return starts.some((start) => said.startsWith(start));
+  };
+
+/** 没有做，可是已经问过本人：他不批准，或者一样的还在等他。再来一遍会再问他一次。 */
+const onlyPutToPerson = opensWith(DECLINED_BY_PERSON, ALREADY_WAITING);
+
+/** 答复写明一定没有做的：被拒的，问过本人没有做的，还没轮到、没有开始的。 */
+const surelyNotDone = opensWith(
+  REFUSAL_MARKER,
+  DECLINED_BY_PERSON,
+  ALREADY_WAITING,
+  CUT_OFF_BEFORE_START,
+  "Not run:",
+);
+
 /**
  * 停下以前叫过这些工具的，走到哪了。比 {@link mayHaveActed} 严：工具答的是没做成，也算可能做过：子代理发完邮件才出错，
- * 云端电脑点了没等到答复，答的都是没做成。只有开头写明被拒的，才一定没有做。查不到的，按做过算。
+ * 云端电脑点了没等到答复，答的都是没做成。只有写明一定没有做的（{@link surelyNotDone}）不算。查不到的，按做过算。
  */
 export async function gotTo(
   database: Pick<Database, "select">,
   tools: readonly AskedTool[],
 ): Promise<GotTo> {
   const asked = new Set(
-    tools
-      .filter(
-        ({ result }) =>
-          !resultText(result ?? "")
-            .trimStart()
-            .startsWith(REFUSAL_MARKER),
-      )
-      .map(({ name }) => name),
+    tools.filter((tool) => !surelyNotDone(tool)).map(({ name }) => name),
   );
   try {
-    if (!(await anyMayAct(database, asked, sameAgain))) return "same again";
+    if (!(await anyMayAct(database, asked, sameAgain)))
+      return tools.some(onlyPutToPerson) ? "not begun" : "same again";
     return (await anyMayAct(database, asked, changesNothing))
       ? "unclear"
       : "not begun";

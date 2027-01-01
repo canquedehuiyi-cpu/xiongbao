@@ -403,16 +403,17 @@ async function whenThreadPersisted(
  */
 const onTheirWay = new Map<
   string,
-  Set<{ tenant: string; ids: ReadonlySet<string> }>
+  Set<{ tenant: string; ids: ReadonlySet<string>; runId: string }>
 >();
 
 /** Note them. The caller says when they are on record, or when the turn came to nothing. */
 export function noteOnTheirWay(
   tenant: string,
   threadId: string,
+  runId: string,
   ids: readonly string[],
 ): () => void {
-  const note = { tenant, ids: new Set(ids) };
+  const note = { tenant, ids: new Set(ids), runId };
   const notes = onTheirWay.get(threadId) ?? new Set();
   notes.add(note);
   onTheirWay.set(threadId, notes);
@@ -1249,6 +1250,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       const settled = noteOnTheirWay(
         tenant,
         threadId,
+        runId,
         request.input.messages.map(({ id }) => id),
       );
       // The turn is over, or never began: gone once what there is to write of it is written.
@@ -1868,7 +1870,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
           brokeAtComputer &&
           (await runAsTenant(tenant, () =>
             gotTo(this.database, [
-              ...askedBeforeWait(request.input.messages),
+              ...askedBeforeWait(request.input.messages, request.input.context),
               ...toolsAsked(events),
             ]),
           )) === "not begun";
@@ -2670,6 +2672,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         .where(eq(threads.id, threadId)),
       this.database
         .select({
+          id: threadRuns.id,
           live: sql<boolean>`coalesce(${threadRunLiveness.status} = 'running' and ${threadRunLiveness.heartbeatAt} > now() - make_interval(secs => ${staleSecs}), false)`,
         })
         .from(threadRuns)
@@ -2696,11 +2699,18 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         (begunElsewhere || here.some((note) => note.ids.has(id))),
     );
     return {
-      // One whose agent is still being got ready is about to run.
-      running: running || arriving.length > 0,
+      // One whose agent is still being got ready is about to run, whether or not it was asked about. A note
+      // may outlive its turn (the response nobody reads any more), so only one that is not on record counts.
+      running:
+        running ||
+        arriving.length > 0 ||
+        here.some((note) => [...note.ids].some((id) => !seen.has(id))),
       taken: ids.filter((id) => seen.has(id)),
-      // One that is running has written nothing yet: it will have by the next time it is asked.
-      unclear: !running && unrecorded.length > 0,
+      // One that is running has written nothing yet: it will have by the next time it is asked. Another
+      // that went down is no clearer for it.
+      unclear: running
+        ? unrecorded.some(({ live, id }) => !live && !runIsLive(threadId, id))
+        : unrecorded.length > 0,
       arriving,
     };
   }
@@ -2800,6 +2810,17 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
       return stoppedEntering;
     if (runId && isTenantFramed() && !runIsLive(threadId, runId))
       stopAhead(runId, currentTenant(), threadId);
+    // A page that lost its connection names no run: the turn it means may still be getting its agent ready.
+    const stoppedOnItsWay =
+      !runId && !keepOwn && isTenantFramed()
+        ? [...(onTheirWay.get(threadId) ?? [])].filter(
+            (note) =>
+              note.tenant === currentTenant() &&
+              !runIsLive(threadId, note.runId),
+          )
+        : [];
+    for (const note of stoppedOnItsWay)
+      stopAhead(note.runId, currentTenant(), threadId);
     const stoppedLocally = await super.stop({
       ...request,
       ...storeScope(request.threadId),
@@ -2815,7 +2836,7 @@ export class PostgresAgentRunner extends InMemoryAgentRunner {
         return stoppedThere || stoppedEntering;
       }
     }
-    return stoppedLocally || stoppedEntering;
+    return stoppedLocally || stoppedEntering || stoppedOnItsWay.length > 0;
   }
 
   /**

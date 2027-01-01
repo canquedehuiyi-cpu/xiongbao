@@ -753,7 +753,7 @@ export function Queued({
           ) : (
             <span role="status">排队中</span>
           )}
-          {hereOnly && (isUnknown || isUnsent || status === "checking") ? (
+          {hereOnly ? (
             <span className="ml-2 text-destructive" role="alert">
               {HERE_ONLY_NOTE}
             </span>

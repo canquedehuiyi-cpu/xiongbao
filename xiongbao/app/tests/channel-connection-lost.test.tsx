@@ -4,6 +4,7 @@ import {
   beforeAll,
   beforeEach,
   expect,
+  spyOn,
   test,
 } from "bun:test";
 import type { Message, RunAgentInput } from "@ag-ui/core";
@@ -17,8 +18,11 @@ import { ChannelChat } from "@/components/channels/channel-chat";
 import { stashFirstMessage } from "@/components/channels/transcript-messages";
 import { authKeys } from "@/lib/auth/queries";
 import type { AgentChannel } from "@/lib/channels/queries";
+import { turnFinishedAway } from "@/lib/channels/turns-finished-away";
 import { unsentAt } from "@/lib/channels/unsent";
+import * as voiceCall from "@/lib/voice/use-voice-call";
 import { queryClient } from "@/query-client";
+import { fillStorage } from "./full-storage";
 import { settleReactWork } from "./settle-react-work";
 
 /**
@@ -337,6 +341,161 @@ for (const begun of [true, false])
         ? "模型限流了，请稍后再试。这一轮员工已经开始了，先看看做到哪了，再决定要不要重新发送。"
         : "模型限流了，请稍后再试。",
     );
+  });
+
+test("出错那一轮员工什么都没说，只是别的员工的话这时到了：不说已经开始了", async () => {
+  let end: () => void = () => undefined;
+  answerRun = (input) =>
+    new NativeResponse(
+      new ReadableStream({
+        start(controller) {
+          const write = (event: unknown) =>
+            controller.enqueue(new TextEncoder().encode(frame(event)));
+          write(started(input));
+          end = () => {
+            write({
+              type: "RUN_ERROR",
+              message: "模型限流了，请稍后再试。",
+            });
+            controller.close();
+          };
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  const page = open();
+  await page.findByText(opening.content);
+  await say(page, "给全部客户发报价");
+  await waitFor(() => expect(runs).toHaveLength(1));
+  stored = [
+    opening,
+    { id: "other", role: "assistant", content: "另一位员工：合同看过了" },
+  ];
+  turnFinishedAway(channel.id);
+  await page.findByText("另一位员工：合同看过了");
+  end();
+  await page.findByText("模型限流了，请稍后再试。");
+  await settleReactWork();
+  expect(page.queryByText(/已经开始了/)).toBeNull();
+});
+
+test("没有送到，在跑的是别的一轮：马上写未发送、可以重发，不请人去停那一轮", async () => {
+  answerRun = () => {
+    throw new TypeError("Failed to fetch");
+  };
+  taken = () => ({ running: true });
+  const page = open();
+  await page.findByText(opening.content);
+  await say(page, "把报价发给客户");
+  await page.findByRole("button", { name: /重试发送/ });
+  expect(page.queryByText(/正在确认/)).toBeNull();
+  expect(page.queryByRole("button", { name: "停止员工" })).toBeNull();
+});
+
+test("升级时旧的进程不说有没有在路上：有一轮在跑就先等，不叫人重发", async () => {
+  answerRun = () => {
+    throw new TypeError("Failed to fetch");
+  };
+  taken = () => ({ running: true, arriving: undefined });
+  const page = open();
+  await page.findByText(opening.content);
+  await say(page, "把报价发给客户");
+  await page.findByText(/正在确认/);
+  await settleReactWork();
+  expect(page.queryByRole("button", { name: /重试|重发/ })).toBeNull();
+});
+
+test("浏览器存不下：排着队的那一句也说关掉就没了", async () => {
+  const restore = fillStorage();
+  try {
+    let release: () => void = () => undefined;
+    answerRun = (input) =>
+      new Promise((resolve) => {
+        release = () => resolve(finished(input));
+      });
+    const page = open();
+    await page.findByText(opening.content);
+    await say(page, "整理 300 个文件");
+    await waitFor(() => expect(runs).toHaveLength(1));
+    await say(page, "做完告诉我", "排队发送");
+    await page.findByText("排队中");
+    expect(page.getAllByText(/浏览器存不下它/)).toHaveLength(1);
+    answerRun = finished;
+    release();
+    await waitFor(() => expect(runs).toHaveLength(2));
+    await waitFor(() => expect(page.queryByText(/浏览器存不下它/)).toBeNull());
+  } finally {
+    restore();
+  }
+});
+
+/** 通话里替本人交代一件活，和语音那一头按下去是同一个函数。 */
+function onTheCall() {
+  const real = voiceCall.useVoiceCall;
+  let options: Parameters<typeof real>[0] | undefined;
+  const hook = spyOn(voiceCall, "useVoiceCall").mockImplementation((given) => {
+    options = given;
+    return real(given);
+  });
+  return {
+    asks: (words: string, signal = new AbortController().signal) => {
+      if (!options) throw new Error("还没有通话");
+      return options.askAgent(words, signal).then(
+        (reply) => reply,
+        (error: Error) => error.message,
+      );
+    },
+    over: () => hook.mockRestore(),
+  };
+}
+
+test("通话里交代的断了线、员工还在做：再交代一件先等它做完，不会一起做", async () => {
+  const call = onTheCall();
+  try {
+    answerRun = (input) => cutOff(input);
+    let running = true;
+    taken = (ids) => ({ running, taken: ids });
+    const page = open();
+    await page.findByText(opening.content);
+    expect(await call.asks("给全部客户发报价")).toContain("not known yet");
+    await page.findByText(/收到了，还在做/);
+    expect(await call.asks("给全部客户发报价")).toContain("still working");
+    expect(runs).toHaveLength(1);
+
+    answerRun = finished;
+    running = false;
+    await waitFor(() => expect(page.queryByText(/还在做/)).toBeNull(), {
+      timeout: 8_000,
+    });
+    await call.asks("再查一下库存");
+    expect(runs).toHaveLength(2);
+  } finally {
+    call.over();
+  }
+}, 15_000);
+
+for (const hungUp of [true, false])
+  test(`通话里交代的，服务器太忙没收下${hungUp ? "，这时已经挂断：留在未发送里" : "：交还给通话那一头，不留两份"}`, async () => {
+    const call = onTheCall();
+    try {
+      const line = new AbortController();
+      answerRun = async () => {
+        if (hungUp) line.abort();
+        return NativeResponse.json({ error: "busy" }, { status: 503 });
+      };
+      const page = open();
+      await page.findByText(opening.content);
+      await call.asks("给全部客户发报价", line.signal);
+      await settleReactWork();
+      expect(
+        unsentAt({ accountId: "user-a", channelId: channel.id }),
+      ).toMatchObject(
+        hungUp ? [{ text: "给全部客户发报价", status: "unsent" }] : [],
+      );
+      if (hungUp) await page.findByRole("button", { name: /重试发送/ });
+    } finally {
+      call.over();
+    }
   });
 
 test("走开以后才断的：回来时列成未发送，没有悄悄没了", async () => {

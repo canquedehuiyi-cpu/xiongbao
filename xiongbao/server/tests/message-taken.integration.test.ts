@@ -430,7 +430,7 @@ function page(who: Person) {
     async () => who.actor,
     { localRunner: runner },
   );
-  const post = (messages: Message[], signal?: AbortSignal) =>
+  const open = (messages: Message[], signal?: AbortSignal) =>
     Promise.resolve(
       handler.fetch(
         new Request(`http://127.0.0.1/api/runtime/agent/${who.agentId}/run`, {
@@ -448,10 +448,22 @@ function page(who: Person) {
           ...(signal ? { signal } : {}),
         }),
       ),
-    )
+    );
+  const post = (messages: Message[], signal?: AbortSignal) =>
+    open(messages, signal)
       .then((response) => response.text())
       .catch(String);
-  return { called, loading, post, close: () => bot.stop(true) };
+  /** 断了线的页面按「停止」：说得出是哪段对话，说不出是哪一轮。 */
+  const stop = () =>
+    Promise.resolve(
+      handler.fetch(
+        new Request(
+          `http://127.0.0.1/api/runtime/agent/${who.agentId}/stop/${who.threadId}`,
+          { method: "POST" },
+        ),
+      ),
+    ).then((response) => response.json());
+  return { called, loading, open, post, stop, close: () => bot.stop(true) };
 }
 
 for (const heard of [false, true])
@@ -485,6 +497,71 @@ for (const heard of [false, true])
       close();
     }
   }, 15_000);
+
+test("话在路上、还在读员工名单：不带编号地问也说在跑，排着的下一句不会自己先发；做完了就不再说在跑", async () => {
+  const who = await person();
+  const { called, loading, post, close } = page(who);
+  try {
+    const open = Promise.withResolvers<void>();
+    loading.until = open.promise;
+    const words = said("把报价发给客户");
+    const sent = post([words]);
+    await until(async () => (await ask(who, []))?.running === true);
+    // 别人问，什么都看不到。
+    const other = await person();
+    expect(
+      await runAsTenant(other.id, () =>
+        runner.tookMessages(who.threadId, [], Date.now() - 1000),
+      ),
+    ).toMatchObject({ running: false });
+    open.resolve();
+    await sent;
+    expect(called).toEqual([words.id]);
+    await until(async () => (await ask(who, []))?.running === false);
+  } finally {
+    close();
+  }
+}, 15_000);
+
+test("回话没有人读了，那一轮早做完了：不会一直说还在跑", async () => {
+  const who = await person();
+  const { called, open, close } = page(who);
+  try {
+    const words = said("把报价发给客户");
+    const unread = await open([words]);
+    await until(async () => (await ask(who, [words.id]))?.taken.length === 1);
+    await until(async () => (await ask(who, []))?.running === false);
+    expect(called).toEqual([words.id]);
+    await unread.body?.cancel();
+  } finally {
+    close();
+  }
+}, 15_000);
+
+test("话在路上就按了停止：员工不会开始，说没收到，可以重新发", async () => {
+  const who = await person();
+  const { called, loading, post, stop, close } = page(who);
+  try {
+    const open = Promise.withResolvers<void>();
+    loading.until = open.promise;
+    const words = said("把报价发给客户");
+    const sent = post([words]);
+    await until(async () => (await ask(who, [words.id]))?.running === true);
+    // 读名单的只有前一句卡着，停止这个请求不卡。
+    loading.until = Promise.resolve();
+    expect(await stop()).toMatchObject({ stopped: true });
+    open.resolve();
+    await sent;
+    await until(async () => (await ask(who, [words.id]))?.running === false);
+    expect(called).toEqual([]);
+    // 停的是那一句，不是这段对话：重新发的照样做。
+    const again = said("把报价发给客户");
+    await post([again]);
+    expect(called).toEqual([again.id]);
+  } finally {
+    close();
+  }
+}, 15_000);
 
 test("派给别的员工的、发在群组里的：按本人发出时的编号认得出", async () => {
   const who = await person();

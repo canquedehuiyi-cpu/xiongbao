@@ -405,6 +405,10 @@ export function unsentAt(place: UnsentPlace): UnsentMessage[] {
     .sort((a, b) => a.at - b.at);
 }
 
+/** 浏览器没存下、只在这一页里的：关掉页面就没了。还不知道是谁的那一会儿不算，认出来以后会再存。 */
+export const isHereOnly = (place: UnsentPlace, id: string): boolean =>
+  !place.pageOnly && memory.has(keyOf(place, id));
+
 /** 一个人在哪几段对话里有没发出去的，各有几条。首页用它带人回去。 */
 export function unsentPlaces(
   accountId: string,
@@ -505,7 +509,8 @@ export async function settleUnsent(
   });
   const taken = new Set(answer.taken);
   const gone = new Set(answer.gone);
-  // 不答这一项的，有一轮在跑就当它正在路上：宁可多等一会儿，不能请人再发一遍。
+  // 不答这一项的（升级时旧的进程），有一轮在跑就当它正在路上：宁可多等一会儿，不能请人再发一遍。答了又不在里面的，在跑的
+  // 是别的一轮：不用等它，更不该请人去停它。
   const arriving = new Set(answer.arriving ?? (answer.running ? ids : []));
   const settled: Settled = { taken: [], missing: [], running: false };
   for (const message of asking) {
@@ -534,13 +539,11 @@ export async function settleUnsent(
         ? { status: "checking", reason: ASKING_REASON }
         : status === "unsent" || message.untraceable
           ? { status, reason }
-          : answer.running
-            ? status === "unknown"
-              ? { status, reason }
-              : { status: "checking", reason: ASKING_REASON }
-            : answer.unclear
+          : !answer.unclear && (!answer.running || answer.arriving)
+            ? { status: "unsent", reason: NOT_TAKEN_REASON }
+            : !answer.running || status === "unknown"
               ? { status: "unknown", reason: UNCLEAR_REASON }
-              : { status: "unsent", reason: NOT_TAKEN_REASON };
+              : { status: "checking", reason: ASKING_REASON };
     if (verdict.status === "checking") settled.running = true;
     else settled.missing.push(...message.sentAs);
     keepUnsent(place, {

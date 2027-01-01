@@ -10,6 +10,7 @@ import { offersStandingRule } from "@xiongbao/shared/standing-rule";
 import { approvalDetails, approvalWords } from "@xiongbao/shared/tool-name";
 import { Fragment, type ReactNode, useState } from "react";
 import { BotOrb } from "@/components/agents/bot-orb";
+import { HERE_ONLY_NOTE } from "@/components/channels/composer/queue-recovery";
 import { PageRows } from "@/components/layout/page-shell";
 import { BoardRow } from "@/components/needs-you/board-row";
 import { Button } from "@/components/ui/button";
@@ -108,7 +109,7 @@ function QuestionRow({
   question: WaitingQuestion;
   botName: string;
 }) {
-  const [text, setText] = useAnswerDraft(question.id);
+  const [text, setText, hereOnly] = useAnswerDraft(question.id);
   const answer = useMutation(answerPersonQuestionMutationOptions(queryClient));
   return (
     <Item size="sm">
@@ -133,6 +134,11 @@ function QuestionRow({
           placeholder="你的回答"
           value={text}
         />
+        {hereOnly ? (
+          <p role="alert" className="text-sm text-destructive">
+            {HERE_ONLY_NOTE}
+          </p>
+        ) : null}
         <Button
           disabled={answer.isPending || !text.trim()}
           onClick={() => answer.mutate({ id: question.id, response: text })}
@@ -414,7 +420,7 @@ function AnswerDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const [text, setText] = useAnswerDraft(question.id);
+  const [text, setText, hereOnly] = useAnswerDraft(question.id);
   const answer = useMutation(answerPersonQuestionMutationOptions(queryClient));
   const agents = useQuery(agentListQueryOptions());
   const asker = question.conversationBotId ?? question.botId;
@@ -496,6 +502,11 @@ function AnswerDialog({
             </InputGroupButton>
           </InputGroupAddon>
         </InputGroup>
+        {hereOnly ? (
+          <p role="alert" className="text-sm text-destructive">
+            {HERE_ONLY_NOTE}
+          </p>
+        ) : null}
       </DialogContent>
     </Dialog>
   );
