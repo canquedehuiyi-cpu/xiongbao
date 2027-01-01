@@ -80,6 +80,8 @@ if (verb === "sign-up") {
         .join(","),
     );
   } else if (verb === "pair-check") {
+    // First, because looking at a code waits for the agreement too.
+    await agreeIfNeeded();
     for (const code of name ? [name, ...more] : []) {
       const { response, value } = await call("/api/devices/pair/status", {
         cookie,
@@ -88,7 +90,6 @@ if (verb === "sign-up") {
       requireNoStore(response, "/api/devices/pair/status");
       console.log(value.state);
     }
-    await agreeIfNeeded();
     const minted = await call("/api/devices/pair", { cookie, body: {} });
     requireNoStore(minted.response, "/api/devices/pair");
     if (
