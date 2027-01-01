@@ -1,5 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  or,
+  sql,
+} from "drizzle-orm";
 import { englishName } from "../brand";
 import type { Database } from "../db/client";
 import { agents } from "../db/schema/core";
@@ -34,10 +44,11 @@ export function createDeliveryStore(database: Database) {
     kind: string,
     key: string,
     runAt?: Date,
+    payload: Record<string, unknown> = {},
   ) {
     await db
       .insert(workItems)
-      .values({ kind, key, payload: {}, ...(runAt ? { runAt } : {}) })
+      .values({ kind, key, payload, ...(runAt ? { runAt } : {}) })
       .onConflictDoNothing();
     await db.execute(sql`select pg_notify('xiongbao_work_offered', ${kind})`);
   }
@@ -503,8 +514,85 @@ export function createDeliveryStore(database: Database) {
           .onConflictDoNothing()
           .returning();
         if (!row) return { queued: false };
-        await enqueue(tx, "delivery.inbound", row.id);
+        // The conversation's messages are done in the order they came (`router.ts` `sweep`).
+        await enqueue(tx, "delivery.inbound", row.id, undefined, {
+          threadId: row.threadId,
+        });
         return { queued: true, id: row.id };
+      });
+    },
+    /**
+     * 一条在本进程里等着开工的消息，在工作队列里留个底：和排着队的一样，只是由 `owner` 领着，续着租就没有人来动它。进程
+     * 没了，租约到期，就从队列里接着做（`router.ts` `deliver`）。`payload`：到时候除了这一行还要知道的。又有话并进来时
+     * 再调一次。
+     */
+    async parkInbox(
+      id: string,
+      {
+        owner,
+        leaseMs,
+        payload,
+      }: { owner: string; leaseMs: number; payload: Record<string, unknown> },
+    ) {
+      await database.transaction(async (tx) => {
+        await tx
+          .update(deliveryInbox)
+          .set({ state: "queued", error: null })
+          .where(
+            and(eq(deliveryInbox.id, id), eq(deliveryInbox.state, "running")),
+          );
+        const held = {
+          claimedBy: owner,
+          leaseUntil: sql`now() + make_interval(secs => ${leaseMs / 1000})`,
+          finishedAt: null,
+          updatedAt: sql`now()`,
+        };
+        await tx
+          .insert(workItems)
+          .values({ kind: "delivery.inbound", key: id, payload, ...held })
+          .onConflictDoUpdate({
+            target: [workItems.kind, workItems.key],
+            set: {
+              ...held,
+              // Added to, not replaced: a mark left on it meanwhile (`accountCut`) stays.
+              payload: sql`${workItems.payload} || ${JSON.stringify(payload)}::text::jsonb`,
+            },
+            setWhere: or(
+              isNotNull(workItems.finishedAt),
+              eq(workItems.claimedBy, owner),
+            ),
+          });
+      });
+    },
+    /** 轮到它了：从队列里拿回来，由本进程开工。答 false 是它已经不归 `owner` 了，别处在做，或者已经作废。 */
+    async takeInbox(id: string, owner: string) {
+      return database.transaction(async (tx) => {
+        const [mine] = await tx
+          .update(workItems)
+          .set({
+            finishedAt: sql`now()`,
+            claimedBy: null,
+            leaseUntil: null,
+            updatedAt: sql`now()`,
+          })
+          .where(
+            and(
+              eq(workItems.kind, "delivery.inbound"),
+              eq(workItems.key, id),
+              eq(workItems.claimedBy, owner),
+              isNull(workItems.finishedAt),
+            ),
+          )
+          .returning({ key: workItems.key });
+        if (!mine) return false;
+        const waiting = await tx
+          .update(deliveryInbox)
+          .set({ state: "running" })
+          .where(
+            and(eq(deliveryInbox.id, id), eq(deliveryInbox.state, "queued")),
+          )
+          .returning({ id: deliveryInbox.id });
+        return waiting.length > 0;
       });
     },
     async setInbox(

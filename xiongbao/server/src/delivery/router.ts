@@ -16,6 +16,14 @@ import {
   TenantContextError,
 } from "../tenant/context";
 import { stoppedInQueue, withQueuedSignIn } from "../tenant/sign-in-frame";
+import {
+  backToWaiting,
+  conversationBusy,
+  NEVER_FREE_REASON,
+  surelyWritten,
+  WAIT_AT_MOST_MS,
+  waitingFrom,
+} from "../threads/one-at-a-time";
 import type { QuietUntil } from "../user-preferences";
 import type { WorkItem, WorkQueue } from "../work/queue";
 import { endedAtCut, QUEUED_CUT_REASON } from "../xiongbao-account/sign-in";
@@ -25,7 +33,12 @@ import {
   type PersonImTransport,
   personImLabel,
 } from "./cards";
-import { type CoalesceOptions, createCoalescer, joinedText } from "./coalesce";
+import {
+  type CoalescedPiece,
+  type CoalesceOptions,
+  createCoalescer,
+  joinedText,
+} from "./coalesce";
 import type { ExpoPushTransport } from "./push";
 import type { DeliveryStore } from "./store";
 import {
@@ -63,7 +76,8 @@ export type ConverseResult =
   | { kind: "unbound" }
   | { kind: "duplicate"; binding: DeliveryBinding }
   /**
-   * 并进了同一会话前一条消息的那一轮（`delivery/coalesce.ts`）：那一轮会一起回答，这条自己不跑、不回。
+   * 并进了同一会话前一条消息的那一轮（`delivery/coalesce.ts`）：那一轮会一起回答，这条自己不跑、不回。还等着前一件的时候
+   * 服务停了、留给工作队列去做的也答这个：那边做完另外回。
    */
   | { kind: "merged"; binding: DeliveryBinding; inboxId: string }
   | {
@@ -107,6 +121,8 @@ type RouterStore = Pick<
   | "latestInbox"
   | "inbox"
   | "setInbox"
+  | "parkInbox"
+  | "takeInbox"
   | "closeWaitingInbox"
   | "offerOutbox"
   | "outbox"
@@ -118,6 +134,34 @@ type RouterStore = Pick<
   | "setSmsOptOut"
   | "botIdentity"
 >;
+/** 从聊天软件里来的：那边有人等着回话。短信和手机 App 的一直走队列，回话走它们原来的路。 */
+const isChatSource = (source: DeliveryInbox["source"]): boolean =>
+  source !== "sms" && source !== "native";
+
+/** 聊天软件里的一句，轮到它时那一轮没做完：原来等着它的那次对话已经没了，在这里说一声。 */
+const TURN_LEFT_UNDONE =
+  "你刚才发的这件事没有做完。请先打开这段对话看看做到了哪一步，再决定要不要重新交代。";
+
+/** 只说了「停下」的一句。聊天软件里没有停止键，这么说就是在按它。 */
+const SAYS_STOP =
+  /^(?:请|快|先|赶紧)?(?:停|停止|停下|停下来|停一下|取消|别做了|别弄了|不要做了|不用做了|stop)(?:吧|了)?[\s。.!！~～]*$/iu;
+
+/** 等着开工的一批，隔多久看一次对话空出来没有。 */
+const LOOK_AGAIN_MS = 1_000;
+
+/** 这一轮停下来等人（批准、到电脑前），不是没做成：答它等的是什么。 */
+function waitingOn(
+  error: unknown,
+): { kind: string; requestId?: string; approvalId?: string } | undefined {
+  return error instanceof Error &&
+    error.name === "HeadlessToolSuspension" &&
+    "waiting" in error &&
+    error.waiting &&
+    typeof error.waiting === "object"
+    ? (error.waiting as { kind: string })
+    : undefined;
+}
+
 /** The title of a push that carries no heading of its own. */
 export function defaultPushTitle(): string {
   return productName();
@@ -161,6 +205,8 @@ export function createDeliveryRouter(deps: {
        * without the person's private memory (`delivery/im-group.ts`). Absent is the person's own chat.
        */
       audience?: "im_group";
+      /** Told once the turn is running: from then on `ownWork` sees it. */
+      onStarted?: () => void;
     },
   ): Promise<{
     replyText: string;
@@ -169,6 +215,13 @@ export function createDeliveryRouter(deps: {
     /** Its person stopped it before it was finished; see `TurnRunner`. */
     stopped?: true;
   }>;
+  /**
+   * Whether work the person asked for is still going on in the conversation (`PostgresAgentRunner.ownWork`):
+   * what they send meanwhile is kept until it is over, instead of ending it. Absent, nothing waits.
+   */
+  ownWork?(scope: DeliveryScope): Promise<boolean>;
+  /** Stops what runs in the conversation, as the page's stop button does. */
+  stopWork?(scope: DeliveryScope): Promise<unknown>;
   /** Says one line in a Bot's own conversation, no model asked. */
   say?(input: {
     tenantId: string;
@@ -247,6 +300,182 @@ export function createDeliveryRouter(deps: {
    * than also sent as a second, proactive message to the same person.
    */
   const inline = new Map<string, InlineTurnExtras>();
+  /** 本进程里等着开工的那几批，在工作队列里用这个名字领着：和 `sweep` 领的分开，它不会把自己等着的又领走。 */
+  const waiter = `${deps.owner}:waiting`;
+  /** 同一个会话里收好了、还在等的一批：这时又来的话并进它，不另开一轮。 */
+  const waitingBatches = new Map<
+    string,
+    { add(pieces: CoalescedPiece[]): Promise<void> }
+  >();
+  /** 每段对话里要开工的几批，一批等前一批真的开始：先说的先做。 */
+  const lines = new Map<string, Promise<void>>();
+  /** 本人交代的上一件还在做吗。问不到就当还在做，过会儿再问。 */
+  async function stillAtWork(scope: DeliveryScope): Promise<boolean> {
+    try {
+      return (await deps.ownWork?.(scope)) ?? false;
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          type: "delivery-own-work-unread",
+          error: error instanceof Error ? error.name : "UnknownError",
+        }),
+      );
+      return true;
+    }
+  }
+  /**
+   * 收好的一批话，等到能开工再交给员工：同一段对话里排在前面的都开工了，本人交代的上一件也做完了。停在审批上的一轮已经
+   * 结束，不算在做；在等本人到电脑前的也不算，他这时说话就是在答它。所以等的只是真在干活的那一轮，一轮最多二十五分钟；
+   * 等满 `WAIT_AT_MOST_MS` 就不等了，告诉本人。
+   *
+   * 要等的，在工作队列里留着底（`parkInbox`），本进程续着租。进程没了（更新、崩了）租约到期，`deliver` 从队列里接着做，
+   * 回复走发件箱；正常关停时马上交出去。不用等的一句不多写库。
+   *
+   * `start` 开工。它到了运行器那里才发现对话又忙起来的（`conversationBusy`），什么都没做，回来接着等。答 undefined 是这几句
+   * 留在了队列里，由那边接着做、那边回。
+   */
+  async function inTurn(
+    batch: {
+      /** 领头那条：这一轮的编号，也是队列里那一项的。 */
+      id: string;
+      scope: DeliveryScope;
+      pieces: CoalescedPiece[];
+      /** 等着的时候，这个会话里又来的话并进来；没有就各等各的（群聊、微信、Slack）。 */
+      joinedBy?: string;
+      audience?: "im_group";
+      signal: AbortSignal;
+    },
+    start: (
+      pieces: CoalescedPiece[],
+      onStarted: () => void,
+    ) => Promise<ConverseResult>,
+    neverFree: (pieces: CoalescedPiece[]) => Promise<ConverseResult>,
+  ): Promise<ConverseResult | undefined> {
+    if (!deps.ownWork) return start(batch.pieces, () => {});
+    const { id, scope, signal, joinedBy } = batch;
+    const key = { kind: "delivery.inbound", key: id, owner: waiter };
+    const since = Date.now();
+    let { pieces } = batch;
+    /** 在队列里留了底。没写成的照样等着，过会儿再写。 */
+    let kept = false;
+    let wasKept = false;
+    /** 等过。没等过的，停机时和以前一样按已收的内容开工。 */
+    let waited = false;
+    let writtenAt = 0;
+    /** 一次一笔，照先后写。 */
+    let writing: Promise<void> = Promise.resolve();
+    const keep = () => {
+      writtenAt = Date.now();
+      writing = writing
+        .then(async () => {
+          await deps.store.parkInbox(id, {
+            owner: waiter,
+            leaseMs,
+            payload: {
+              threadId: scope.threadId,
+              batch: pieces.map((piece) => piece.id),
+              ...(batch.audience ? { audience: batch.audience } : {}),
+            },
+          });
+          kept = true;
+          wasKept = true;
+        })
+        .catch((error) =>
+          console.error(
+            JSON.stringify({
+              type: "delivery-inbox-park-failed",
+              inboxId: id,
+              error: error instanceof Error ? error.name : "UnknownError",
+            }),
+          ),
+        );
+      return writing;
+    };
+    const mine = {
+      add: (more: CoalescedPiece[]) => {
+        pieces = [...pieces, ...more];
+        return keep();
+      },
+    };
+    /** 从这里起不再并话进来：又来的另排一批，跟在后面。 */
+    const close = async () => {
+      if (joinedBy && waitingBatches.get(joinedBy) === mine)
+        waitingBatches.delete(joinedBy);
+      await writing;
+    };
+    /** 从队列里拿回来。答 false 是它已经归别处了，或者没拿成、留在队列里由那边做：这里不做，免得做两遍。 */
+    const takeBack = async (): Promise<boolean> => {
+      await close();
+      if (!kept) return true;
+      kept = false;
+      return surelyWritten(() => deps.store.takeInbox(id, waiter)).catch(
+        () => false,
+      );
+    };
+    const before = lines.get(scope.threadId);
+    let ahead = before !== undefined;
+    void before?.then(() => {
+      ahead = false;
+    });
+    const { promise: begun, resolve: onStarted } =
+      Promise.withResolvers<void>();
+    lines.set(scope.threadId, begun);
+    try {
+      for (;;) {
+        while (ahead || (await stillAtWork(scope))) {
+          waited = true;
+          if (joinedBy && !waitingBatches.has(joinedBy))
+            waitingBatches.set(joinedBy, mine);
+          if (!kept) await keep();
+          if (signal.aborted) break;
+          if (Date.now() - since >= WAIT_AT_MOST_MS)
+            return (await takeBack()) ? neverFree(pieces) : undefined;
+          await Bun.sleep(LOOK_AGAIN_MS);
+          if (kept && Date.now() - writtenAt >= leaseMs / 3) {
+            writtenAt = Date.now();
+            const ours = await deps.queue
+              .renew({ ...key, leaseMs })
+              .catch(() => true);
+            if (!ours) {
+              await close();
+              return undefined;
+            }
+          }
+        }
+        // 停机时在做的那一轮也一起停了，对话看着是空的：等着的不在这里开工，交给队列。
+        if (signal.aborted && waited) {
+          if (!kept) await keep();
+          await close();
+          // 没留成底的，和以前一样由叫它来的那一处请本人再发一次。
+          if (!kept) signal.throwIfAborted();
+          await deps.queue
+            .release({
+              ...key,
+              delayMs: 0,
+              uncounted: true,
+              reason: "the server it waited in has stopped",
+            })
+            .catch(() => false);
+          return undefined;
+        }
+        if (!(await takeBack())) return undefined;
+        const begin = () => start(pieces, onStarted);
+        try {
+          // 排过队的和队列里别的活一样：等着的时候熊宝账号断开了，轮到了也不再开始（`stoppedInQueue`）。
+          return await (wasKept
+            ? withQueuedSignIn(key, scope.ownerUserId, begin)
+            : begin());
+        } catch (error) {
+          if (!conversationBusy(error)) throw error;
+          waited = true;
+        }
+      }
+    } finally {
+      onStarted();
+      await close();
+      if (lines.get(scope.threadId) === begun) lines.delete(scope.threadId);
+    }
+  }
   /**
    * 微信那一行能不能写：时间窗开着。关着时（只有提醒类才算漏发，回复不算）记一笔漏发，`noted` 保证同一次
    * 通知只记一笔。
@@ -315,6 +544,12 @@ export function createDeliveryRouter(deps: {
       away?: { push: boolean; chat: boolean; chatText: string };
       /** Not held for the person's quiet hours (only an `away` notice is held at all). */
       urgent?: boolean;
+      /**
+       * The binding whose own message this `reply` answers, when its turn ran from the queue and not where the
+       * message came in ({@link inTurn}): it goes there as that turn's answer would have, whatever the routing
+       * for replies says.
+       */
+      answers?: string;
     },
     includeBindings = true,
   ) {
@@ -397,10 +632,12 @@ export function createDeliveryRouter(deps: {
         )
           continue;
         let roundToClose: string | null = null;
+        const answered = binding.id === input.answers;
         if (
           isPersonImTransport(binding.transport) &&
           input.kind === "reply" &&
-          !away
+          !away &&
+          !answered
         ) {
           /*
            * 网页里发起的普通回复不推到 IM：回复只发给入站来源为同一 IM、还停在等人处理的那一轮（在该 IM 里停下等
@@ -420,6 +657,7 @@ export function createDeliveryRouter(deps: {
             continue;
           }
         } else if (
+          !answered &&
           // Teams is a chat surface like Slack; routing names chat transports as `slack` until the
           // lifecycle lane lists `teams` separately.
           !route.allows(
@@ -883,32 +1121,77 @@ export function createDeliveryRouter(deps: {
      * 这条直接返回，由领头那条用合起来的文字跑一轮；那一轮的结局也记到这几行上。群聊里的不合并：那里每条 @ 是一件
      * 单独的事，合起来的文字也分不清是谁说的。
      */
-    let text = input.text;
-    let followers: string[] = [];
-    if (
-      coalescer &&
+    const merges =
+      coalescer !== null &&
       COALESCED_TRANSPORTS.has(input.transport) &&
-      input.audience === undefined
-    ) {
+      input.audience === undefined;
+    const merged = { kind: "merged" as const, binding, inboxId: row.id };
+    let pieces: CoalescedPiece[] = [{ id: row.id, text: input.text }];
+    if (merges) {
       const joined = coalescer.join(
         binding.id,
         { id: row.id, text: input.text, sentAt: input.sentAt },
         input.signal,
       );
-      if (!joined.leader) return { kind: "merged", binding, inboxId: row.id };
+      if (!joined.leader) return merged;
       // 按发送的先后排好了；领头的这条不一定排第一。
-      const pieces = await joined.batch;
-      text = joinedText(pieces);
-      followers = pieces
-        .filter((piece) => piece.id !== row.id)
-        .map((piece) => piece.id);
+      pieces = await joined.batch;
     }
+    // 叫停的话不能排在要停的那件后面。停了以后它照常开工，由员工答他。
+    if (
+      input.audience === undefined &&
+      pieces.some(({ text }) => SAYS_STOP.test(text.trim()))
+    )
+      await deps.stopWork?.(scope);
+    if (merges) {
+      const waiting = waitingBatches.get(binding.id);
+      if (waiting) {
+        await waiting.add(pieces);
+        return merged;
+      }
+    }
+    const done = await inTurn(
+      {
+        id: row.id,
+        scope,
+        pieces,
+        signal: input.signal,
+        ...(merges ? { joinedBy: binding.id } : {}),
+        ...(input.audience ? { audience: input.audience } : {}),
+      },
+      (batch, onStarted) =>
+        answer(binding, scope, row.id, input, batch, onStarted),
+      async (batch) => {
+        for (const { id } of batch)
+          await deps.store.setInbox(id, "failed", NEVER_FREE_REASON);
+        return { ...merged, kind: "failed", message: NEVER_FREE_REASON };
+      },
+    );
+    return done ?? merged;
+  }
+  /** 一批话的那一轮：跑完，答给它来的地方。对话忙着、没有开始的（`conversationBusy`）抛出来，什么都没记。 */
+  async function answer(
+    binding: NonNullable<Awaited<ReturnType<RouterStore["findBinding"]>>>,
+    scope: DeliveryScope,
+    /** 领头那条，也是这一轮的编号。 */
+    inboxId: string,
+    input: {
+      transport: ChatTransport | PersonImTransport;
+      signal: AbortSignal;
+      audience?: "im_group";
+    },
+    pieces: CoalescedPiece[],
+    onStarted: () => void,
+  ): Promise<ConverseResult> {
+    const followers = pieces
+      .filter((piece) => piece.id !== inboxId)
+      .map((piece) => piece.id);
     /*
      * 这一轮的结局记到它带的每一行上。领头那行照旧：写不进去就和以前一样当这一轮出了错。并进来的几行尽力而为：
      * 写失败只记日志，不能把已经跑完、已经有回答的一轮改判成失败（那会叫人重发，同一件事再做一遍）。
      */
     const settle = async (state: DeliveryState, error?: string) => {
-      await deps.store.setInbox(row.id, state, error);
+      await deps.store.setInbox(inboxId, state, error);
       for (const id of followers)
         await deps.store.setInbox(id, state, error).catch((failure) =>
           console.error(
@@ -929,41 +1212,33 @@ export function createDeliveryRouter(deps: {
       const result = await deps.runTurn({
         ...scope,
         tenantId: binding.tenantId,
-        runId: row.id,
-        text,
+        runId: inboxId,
+        text: joinedText(pieces),
         signal: input.signal,
         source: input.transport,
         ...(input.audience ? { audience: input.audience } : {}),
+        onStarted,
       });
       await settle("sent");
       await deps.audit?.({
         ...scope,
-        id: row.id,
+        id: inboxId,
         kind: "inbound",
         state: "sent",
       });
       return {
         kind: extras.approvals.length || result.waiting ? "waiting" : "replied",
         binding,
-        inboxId: row.id,
+        inboxId,
         replyText: replyShown(result),
         ...(result.components?.length ? { components: result.components } : {}),
         extras,
       };
     } catch (error) {
+      if (conversationBusy(error)) throw error;
       // The governed turn stopped for a person: a durable approval or hand-off is now pending.
-      if (
-        error instanceof Error &&
-        error.name === "HeadlessToolSuspension" &&
-        "waiting" in error &&
-        error.waiting &&
-        typeof error.waiting === "object"
-      ) {
-        const waiting = error.waiting as {
-          kind: string;
-          requestId?: string;
-          approvalId?: string;
-        };
+      const waiting = waitingOn(error);
+      if (waiting) {
         const pending = waiting.approvalId ?? waiting.requestId;
         if (
           waiting.kind === "approval" &&
@@ -975,7 +1250,7 @@ export function createDeliveryRouter(deps: {
         return {
           kind: "waiting",
           binding,
-          inboxId: row.id,
+          inboxId,
           replyText: "",
           extras,
           waiting,
@@ -984,20 +1259,34 @@ export function createDeliveryRouter(deps: {
       const message =
         error instanceof DeliveryRefusedError
           ? error.message
-          : (await endedAtCut(binding.ownerUserId, row.id))
+          : (await endedAtCut(binding.ownerUserId, inboxId))
             ? QUEUED_CUT_REASON
             : "The agent turn failed. Inspect the conversation before retrying.";
       await settle("failed", message);
       await deps.audit?.({
         ...scope,
-        id: row.id,
+        id: inboxId,
         kind: "inbound",
         state: "failed",
       });
-      return { kind: "failed", binding, inboxId: row.id, message };
+      return { kind: "failed", binding, inboxId, message };
     } finally {
       if (inline.get(binding.id) === extras) inline.delete(binding.id);
     }
+  }
+  /** 排着队的这一条，和它等着的时候并进来的那几条（`inTurn` 记在队列里的），照先后。 */
+  async function waitedTogether(
+    item: WorkItem,
+    row: DeliveryInbox,
+  ): Promise<{ id: string; text: string }[]> {
+    const ids: unknown[] = Array.isArray(item.payload.batch)
+      ? item.payload.batch
+      : [];
+    const rows = await Promise.all(
+      ids.map((id) => (id === row.id ? row : deps.store.inbox(String(id)))),
+    );
+    const batch = rows.filter((one) => one !== null);
+    return batch.some(({ id }) => id === row.id) ? batch : [row];
   }
   /**
    * One claimed delivery, run inside `tenant`: the tenant stamped on the claimed work item. The
@@ -1080,6 +1369,39 @@ export function createDeliveryRouter(deps: {
         }
       }
       if (await cut()) return;
+      /*
+       * 聊天软件里来的，原本在收到它的那个进程里等着，那个进程没了才由这里接着做（{@link inTurn}）：等着的时候并进来的几条
+       * 一起，回复发到它来的地方。
+       */
+      const chat = isChatSource(row.source);
+      const answers =
+        chat && row.bindingId ? { answers: row.bindingId } : undefined;
+      const batch = await waitedTogether(item, row);
+      const settle = async (state: DeliveryState, error?: string) => {
+        for (const { id } of batch) await deps.store.setInbox(id, state, error);
+      };
+      /*
+       * 本人交代的上一件还在做：什么都没开始，放回队列，过一会儿再来。在这里等的话，别人的消息也跟着等。等太久的，告诉本人。
+       */
+      const waitMore = async () => {
+        const since = waitingFrom(item.payload);
+        if (Date.now() - since < WAIT_AT_MOST_MS) {
+          await backToWaiting(
+            deps.queue,
+            { kind: item.kind, key: item.key, owner: deps.owner },
+            { since },
+          );
+          return;
+        }
+        await settle("failed", NEVER_FREE_REASON);
+        await notify(row, {
+          id: row.id,
+          text: NEVER_FREE_REASON,
+          kind: "reply",
+          ...answers,
+        });
+      };
+      if (await stillAtWork(row)) return waitMore();
       await deps.store.setInbox(row.id, "running");
       try {
         const result = await deps.runTurn({
@@ -1089,9 +1411,12 @@ export function createDeliveryRouter(deps: {
           threadId: row.threadId,
           tenantId: row.tenantId,
           runId: row.id,
-          text: row.text,
+          text: joinedText(batch),
           signal,
           source: row.source,
+          ...(item.payload.audience === "im_group"
+            ? { audience: "im_group" as const }
+            : {}),
         });
         if (!(await owns())) return;
         if (result.replyText)
@@ -1099,8 +1424,9 @@ export function createDeliveryRouter(deps: {
             id: row.id,
             text: replyShown(result),
             kind: "reply",
+            ...answers,
           });
-        await deps.store.setInbox(row.id, "sent");
+        await settle("sent");
         await deps.audit?.({
           ownerUserId: row.ownerUserId,
           channelId: row.channelId,
@@ -1110,18 +1436,43 @@ export function createDeliveryRouter(deps: {
         });
       } catch (error) {
         if (!(await owns())) return;
+        if (conversationBusy(error)) {
+          await deps.store.setInbox(row.id, "queued");
+          return waitMore();
+        }
         if (await cut().catch(() => false)) return;
-        await deps.store.setInbox(
-          row.id,
+        // Stopped for its person: what it waits for was sent to them already, and the answer follows theirs.
+        if (chat && waitingOn(error)) {
+          await settle("accepted", "Waiting for a person's decision.");
+          return;
+        }
+        await settle(
           "failed",
           error instanceof DeliveryRefusedError
             ? error.message
             : "The agent turn failed. Inspect the conversation before retrying.",
         );
+        // Over, and not tried again: put back for a while, it would keep the conversation's next message waiting.
+        await deps.queue.finish({
+          kind: item.kind,
+          key: item.key,
+          owner: deps.owner,
+        });
         // A reason meant for the person is sent back the way their message came: an SMS has no reply to
-        // carry it.
-        if (error instanceof DeliveryRefusedError)
-          await notify(row, { id: row.id, text: error.message, kind: "reply" });
+        // carry it. Nor does a chat app's message whose turn ran from here.
+        const told =
+          error instanceof DeliveryRefusedError
+            ? error.message
+            : chat
+              ? TURN_LEFT_UNDONE
+              : undefined;
+        if (told)
+          await notify(row, {
+            id: row.id,
+            text: told,
+            kind: "reply",
+            ...answers,
+          });
         throw error;
       }
       return;
@@ -1376,6 +1727,8 @@ export function createDeliveryRouter(deps: {
         leaseMs,
         limit: 1,
         maxAttempts: 5,
+        // 同一段对话里的几条，先来的先做完，后来的才轮到；本进程里等着的那一批（`inTurn`）也算在里面。
+        ...(kind === "delivery.inbound" ? { oneAtATimeBy: "threadId" } : {}),
       })) {
         /*
          * WHOSE DELIVERY THIS IS comes from the claimed row (G01): the tenant the database stamped

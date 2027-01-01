@@ -64,8 +64,17 @@ waits when another turn has it (`threads/one-at-a-time.ts`): on its queue where 
 none of it. Two wait in the server's memory, and a restart ends that wait: an automation, whose firing is
 closed as not done, and a board task on its second and last try, which then reads as not done. A routine or
 a goal is charged to the month only once the conversation is its own. A process that dies holding a
-conversation frees it when its heartbeat is 30 seconds old. A person's own message does not wait: it goes
-ahead of whatever runs, as before.
+conversation frees it when its heartbeat is 30 seconds old.
+
+A person's own message goes ahead of such work, as before; what the turn that made way was asked and had
+written stays in the conversation. It does not cut short what the person asked for themselves
+(`PostgresAgentRunner.ownWork`). A page's message sent meanwhile is refused with a reason (`RUN_ERROR`,
+`CONVERSATION_BUSY`): held on the server it would be written nowhere, and lost with the page or the
+process. A chat app's or a text's waits until the earlier work is over, two hours at most, and then says it
+never began. While it waits it is on the work queue, under a lease the waiting process renews: after a
+restart another process does it from there, once, and answers where it was written. A chat app has no stop
+button, so a message there that says no more than 「停止」 (or 「停下」, 「别做了」) is not kept waiting: it
+stops the work first.
 
 **Several replicas.** A turn's live stream (the events a page that is watching receives) is held in the
 memory of the process running it. Another replica can read what has been written, but not follow the

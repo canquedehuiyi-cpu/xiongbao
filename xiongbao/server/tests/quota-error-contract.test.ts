@@ -9,6 +9,7 @@ import {
   quotaRunError,
   withQuotaRunErrors,
 } from "../src/quota/limits";
+import { ThreadBusyError } from "../src/threads/postgres-runner";
 
 // Serialization contract only: no quota service, database or provider is started.
 const metrics: readonly { metric: QuotaMetric; words: string }[] = [
@@ -164,10 +165,28 @@ describe("a chat turn refused for quota says so on its stream", () => {
     ]);
   });
 
+  test("a message that came while earlier work was going on is told so in Chinese, and ends normally", async () => {
+    const wrapped = withQuotaRunErrors({
+      run: (_turn: unknown) => throwError(() => new ThreadBusyError()),
+    });
+    const { events, failure } = await drained(wrapped.run(turn));
+    expect(failure).toBeUndefined();
+    expect(events).toEqual([
+      {
+        type: EventType.RUN_ERROR,
+        message:
+          "这位员工还在忙，这句话没有交给它。等它做完再发，或者先让它停下。",
+        code: "XIONGBAO_CONVERSATION_BUSY",
+      } as BaseEvent,
+    ]);
+  });
+
   test("any other failure still fails the stream, untouched", async () => {
     const broken = new Error("database gone");
     const { events, failure } = await drained(
-      withQuotaRunErrors({ run: (_turn: unknown) => throwError(() => broken) }).run(turn),
+      withQuotaRunErrors({
+        run: (_turn: unknown) => throwError(() => broken),
+      }).run(turn),
     );
     expect(events).toEqual([]);
     expect(failure).toBe(broken);

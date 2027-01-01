@@ -13,7 +13,10 @@
  * Everything that is asked as work starts (paused, disabled, cancelled, cut off) is asked again then,
  * which is what lets a person call off work that is only waiting.
  *
- * A PERSON'S OWN MESSAGE DOES NOT WAIT. It goes ahead of whatever runs, as it always has.
+ * A PERSON'S OWN MESSAGE DOES NOT WAIT FOR SUCH WORK. It goes ahead of it, as it always has; what the turn
+ * that made way was asked and had said stays in the conversation. It does wait for work they asked for
+ * themselves that is going on (`PostgresAgentRunner.ownWork`): a page is told so ({@link STILL_AT_WORK}), and
+ * what came from a chat app or as a text is kept until it is over (`delivery/router.ts`).
  */
 import { createHash, randomUUID } from "node:crypto";
 import type { WorkQueue } from "../work/queue";
@@ -98,6 +101,10 @@ export function backToWaiting(
 /** What the person reads on work that was called off because its conversation never came free. */
 export const NEVER_FREE_REASON =
   "这段对话一直有别的任务在进行，等了两个小时还没轮到，这次没有开始。";
+
+/** What the page answers a message with that came while the person's earlier work was still going on. */
+export const STILL_AT_WORK =
+  "这位员工还在忙，这句话没有交给它。等它做完再发，或者先让它停下。";
 
 /** A turn that is over without having taken its conversation: nothing of it was done, and nothing will be. */
 export class NeverBeganError extends Error {

@@ -472,7 +472,7 @@ export function createWechatInbound(deps: WechatInboundDeps) {
       const signed = (line: string) => `【${agent.name}】${line}`;
       switch (result.kind) {
         case "duplicate":
-        // 微信不做连发合并（轮询器逐条等上一轮），这里只为类型完整。
+        // 微信不做连发合并（轮询器逐条等上一轮）；这里是还等着前一件、服务就停了，由队列接着做、另外回。
         case "merged":
           return;
         case "unbound":

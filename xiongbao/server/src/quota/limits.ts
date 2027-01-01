@@ -14,6 +14,8 @@ import { LegalConsentRequiredError } from "../legal/gate";
 import { ModelNotConnectedError } from "../models/model-not-connected";
 import { runAsTenant } from "../tenant/context";
 import { avatarAgentId } from "../tenant/provisioning";
+import { conversationBusy, STILL_AT_WORK } from "../threads/one-at-a-time";
+import { runErrorCode } from "../wire-codes";
 
 /**
  * What a tenant's plan allows, and what they have used (ticket 022, spec K1/K4).
@@ -196,6 +198,13 @@ export function quotaRefusalAsRunError(
 ): Observable<BaseEvent> {
   return stream.pipe(
     catchError((error: unknown) => {
+      // 本人交代的上一件还在做，这一句没有开始：说清楚，页面把话放回输入框，由他决定等还是停。
+      if (conversationBusy(error))
+        return of({
+          type: EventType.RUN_ERROR,
+          message: STILL_AT_WORK,
+          code: runErrorCode("CONVERSATION_BUSY"),
+        } as BaseEvent);
       if (error instanceof QuotaExceeded) return of(quotaRunError(error));
       // F03：开卡前就因为没有模型可调而拒绝的一轮，同样要在对话里说出来，而不是一条静悄悄关掉的流。
       // 还没同意协议的一轮也是在开卡前拒绝的，同样要在对话里说出来。

@@ -23,7 +23,11 @@ import { currentSignIn, withWorkSignIn } from "../../tenant/sign-in-frame";
 import { markModelFree } from "../../threads/model-free";
 import { adoptRunnerCard } from "../../threads/postgres-runner";
 import { withRunSideEvents } from "../../threads/run-side-events";
-import { saidItsLast, stoppedOnItsOwn } from "../../threads/stopped-runs";
+import {
+  linesUpItself,
+  saidItsLast,
+  stoppedOnItsOwn,
+} from "../../threads/stopped-runs";
 import {
   clearPersonChat,
   onlyOnIdleThread,
@@ -633,6 +637,7 @@ class AcpRun {
       threadId: this.input.threadId,
       runId: this.input.runId,
     } as BaseEvent);
+    linesUpItself(this.input.runId);
     const waitingMs = this.config.waitingMs ?? ACP_WAITING_MS;
     this.stopWaiting = (this.config.every ?? defaultEvery)(waitingMs, () => {
       this.emit({

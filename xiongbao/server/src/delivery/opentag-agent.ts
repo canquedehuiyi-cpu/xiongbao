@@ -410,7 +410,8 @@ async function answerAsBinding(
   });
   if (result.kind === "unbound")
     return { text: linkInstructions(sender.transport) };
-  // Slack、Teams 不做连发合并（每条都在等自己的回答）；`merged` 只为类型完整，答法同重复消息。
+  // Slack、Teams 不做连发合并（每条都在等自己的回答）；`merged` 是还等着前一件、服务就停了，由队列接着做、另外回，
+  // 答法同重复消息。
   if (result.kind === "duplicate" || result.kind === "merged")
     return { text: "这条消息已经转给你的员工了。" };
   if (result.kind === "failed")
