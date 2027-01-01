@@ -24,6 +24,31 @@ const REFUSALS: Record<string, string> = {
     "没有登录：你取消了授权，或者那边没有给你开通。请再试一次，还是不行就联系管理员。",
 };
 
+/** What the password form is refused with besides, in the words of the library that checks passwords. */
+const PASSWORD_REFUSALS: Record<string, string> = {
+  INVALID_EMAIL_OR_PASSWORD: "邮箱或密码不对。",
+  INVALID_EMAIL: "这个邮箱地址写得不对，请检查一下。",
+  USER_ALREADY_EXISTS: "这个邮箱已经有账号了，请直接登录。",
+  USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL: "这个邮箱已经有账号了，请直接登录。",
+};
+
+/**
+ * What to say when the password form was refused: always in Chinese. Our own server mostly says it that
+ * way already, and more exactly than its code does; the rest is English and goes by the code.
+ */
+export function passwordRefusal(
+  error: { code?: string; message?: string; status?: number },
+  otherwise: string,
+): string {
+  if (error.message && /\p{Script=Han}/u.test(error.message))
+    return error.message;
+  if (error.status === 429) return "试得太频繁了，请过一会儿再试。";
+  const words = { ...REFUSALS, ...PASSWORD_REFUSALS };
+  return error.code && Object.hasOwn(words, error.code)
+    ? (words[error.code] ?? otherwise)
+    : otherwise;
+}
+
 /**
  * A refusal that arrived inside another value of our address, taken out of it. A company's sign-in puts
  * `?error=` behind whatever it was given, also behind an address that has a query already, and some of its

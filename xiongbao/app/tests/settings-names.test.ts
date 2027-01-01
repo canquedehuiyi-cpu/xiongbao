@@ -163,8 +163,8 @@ const KEPT: readonly Kept[] = [
     reason: "说的是改网站密码这一类动作总交给本人，不是已保存的登录那一页",
   },
   {
-    file: "app/src/lib/auth/client.ts",
-    text: "用这个邮箱地址和密码没能登录。",
+    file: "app/src/lib/auth/sign-in-refusal.ts",
+    text: "邮箱或密码不对。",
     reason: "登录失败的提示，说的是账号密码",
   },
   {
